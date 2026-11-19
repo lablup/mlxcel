@@ -11,9 +11,9 @@ returns the eager chain's bits and why a naive port does not, the op-level
 microbenchmark, and the image-prefill A/B the issue names as its acceptance.
 
 The issue asks for a new section of
-`docs/benchmark_results/gelu-erf-vs-tanh-2026-10-23.md`. #2949 condensed that
-file into the v0.8.0 archive, so this is a standalone record under the
-retention rule in `docs/benchmarks.md`.
+[`docs/benchmark_results/gelu-erf-vs-tanh-2026-10-23.md`](https://github.com/lablup/mlxcel/blob/2dc8ed47b30dc204d892328098e8cc34ec02ddc1/docs/benchmark_results/gelu-erf-vs-tanh-2026-10-23.md).
+#2949 condensed that file into the v0.8.0 archive, so this is a standalone
+record under the retention rule in `docs/benchmarks.md`.
 
 ## Environment
 
