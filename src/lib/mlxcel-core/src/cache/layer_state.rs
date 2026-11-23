@@ -31,8 +31,13 @@
 
 use cxx::UniquePtr;
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use super::paged_sliding::PagedSlidingKVCache;
 use super::{
-    ChunkedKVCache, KVCache, KVCacheMode, KvAttention, RotatingKVCache, flush_decode_undo_rows,
+    ChunkedKVCache, KVCache, KVCacheMode, KvAttention, PagedBlockPool, PagedSequenceState,
+    RotatingKVCache, flush_decode_undo_rows, paged_batch_decode_attention,
 };
 use crate::ffi::{self, MlxArray};
 
@@ -247,6 +252,8 @@ impl RecurrentState {
 /// Attention goes through [`KvAttention`] by matching to the inner cache
 /// (ADR 0008, ADR 0009), so the storage behind a layer picks its kernel.
 pub enum LayerState {
+    /// A full-attention layer: a dense [`KVCache`], or a pool-backed one on a
+    /// paged sliding sequence (issue #3256).
     Kv(KVCache),
     /// Full-attention KV cache paired with per-layer auxiliary tensors (for
     /// example Qwen4-Exp's QSA sparse-attention index).
@@ -255,6 +262,8 @@ pub enum LayerState {
         aux: RecurrentState,
     },
     Rotating(RotatingKVCache),
+    /// A sliding layer stored as window-bounded paged blocks (issue #3256).
+    PagedSliding(PagedSlidingKVCache),
     Chunked(ChunkedKVCache),
     Recurrent(RecurrentState),
     KvAndRecurrent {
@@ -328,6 +337,49 @@ impl LayerState {
             .collect()
     }
 
+    /// The pool-backed state of a paged sliding sequence (issue #3256):
+    /// every `Full` layer a pool-backed [`KVCache`], every `Sliding` layer a
+    /// [`PagedSlidingKVCache`] over the same sequence state, and `None`
+    /// layers empty. `state`'s sliding layers must carry their windows.
+    ///
+    /// # Errors
+    ///
+    /// A kind other than `Full`, `Sliding` or `None`: chunked and recurrent
+    /// layers have no paged storage.
+    pub fn pool_backed(
+        kinds: &[LayerStateKind],
+        pool: &Rc<RefCell<PagedBlockPool>>,
+        state: &Rc<RefCell<PagedSequenceState>>,
+    ) -> Result<Vec<Self>, String> {
+        kinds
+            .iter()
+            .enumerate()
+            .map(|(layer_idx, kind)| match kind {
+                LayerStateKind::Full => Ok(Self::Kv(KVCache::new_paged(
+                    pool.clone(),
+                    state.clone(),
+                    layer_idx,
+                ))),
+                LayerStateKind::Sliding { window } => Ok(Self::PagedSliding(
+                    PagedSlidingKVCache::new(pool.clone(), state.clone(), layer_idx, *window),
+                )),
+                LayerStateKind::None => Ok(Self::Empty),
+                other => Err(format!(
+                    "layer {layer_idx}: a {other:?} layer has no paged storage"
+                )),
+            })
+            .collect()
+    }
+
+    /// Whether this layer reads and writes the shared paged pool.
+    pub fn is_pool_backed(&self) -> bool {
+        match self {
+            Self::Kv(cache) => cache.is_paged_backed(),
+            Self::PagedSliding(_) => true,
+            _ => false,
+        }
+    }
+
     /// Whether this state is the storage [`Self::new`] builds for `kind`.
     pub fn matches_kind(&self, kind: &LayerStateKind) -> bool {
         match (self, kind) {
@@ -338,6 +390,9 @@ impl LayerState {
             | (Self::Empty, LayerStateKind::None) => true,
             (Self::Rotating(cache), LayerStateKind::Sliding { window }) => {
                 cache.max_size == *window
+            }
+            (Self::PagedSliding(cache), LayerStateKind::Sliding { window }) => {
+                cache.window() == *window
             }
             (Self::Chunked(cache), LayerStateKind::Chunked { chunk }) => cache.chunk_size == *chunk,
             (Self::Composite(states), LayerStateKind::Composite(kinds)) => {
@@ -357,6 +412,7 @@ impl LayerState {
             Self::Kv(_) => "full",
             Self::KvWithAux { .. } => "full+aux",
             Self::Rotating(_) => "sliding",
+            Self::PagedSliding(_) => "paged sliding",
             Self::Chunked(_) => "chunked",
             Self::Recurrent(_) => "recurrent",
             Self::KvAndRecurrent { .. } => "full+recurrent",
@@ -370,6 +426,7 @@ impl LayerState {
         match self {
             Self::Kv(cache) | Self::KvWithAux { kv: cache, .. } => cache.offset,
             Self::Rotating(cache) => cache.offset,
+            Self::PagedSliding(cache) => cache.offset(),
             Self::Chunked(cache) => cache.offset,
             Self::Recurrent(state) => state.offset,
             Self::KvAndRecurrent { kv, recurrent } => kv.offset.max(recurrent.offset),
@@ -387,6 +444,7 @@ impl LayerState {
             | Self::KvWithAux { kv: cache, .. }
             | Self::KvAndRecurrent { kv: cache, .. } => cache.seq_len().max(0) as usize,
             Self::Rotating(cache) => cache.visible_len().max(0) as usize,
+            Self::PagedSliding(cache) => cache.visible_len(),
             Self::Chunked(cache) => (cache.offset - cache.get_start_position()).max(0) as usize,
             Self::Composite(parts) => parts.iter().map(Self::visible_len).max().unwrap_or(0),
             Self::Recurrent(_) | Self::Empty => 0,
@@ -403,6 +461,7 @@ impl LayerState {
             Self::Kv(cache) => cache.nbytes(),
             Self::KvWithAux { kv, aux } => kv.nbytes() + aux.nbytes(),
             Self::Rotating(cache) => pair(&cache.keys, &cache.values),
+            Self::PagedSliding(cache) => cache.nbytes(),
             Self::Chunked(cache) => pair(&cache.keys, &cache.values),
             Self::Recurrent(state) => state.nbytes(),
             Self::KvAndRecurrent { kv, recurrent } => kv.nbytes() + recurrent.nbytes(),
@@ -416,7 +475,7 @@ impl LayerState {
     /// refusal leaves earlier parts untouched.
     fn supports_rewind(&self) -> Result<(), &'static str> {
         match self {
-            Self::Kv(_) | Self::Rotating(_) | Self::Empty => Ok(()),
+            Self::Kv(_) | Self::Rotating(_) | Self::PagedSliding(_) | Self::Empty => Ok(()),
             Self::KvWithAux { .. }
             | Self::Chunked(_)
             | Self::Recurrent(_)
@@ -452,6 +511,12 @@ impl LayerState {
                 }
             }
             Self::Rotating(cache) => cache.rewind_padded_prefill(excess),
+            Self::PagedSliding(cache) => match cache.rewind(excess)? {
+                trimmed if trimmed == excess => Ok(()),
+                trimmed => Err(format!(
+                    "paged sliding layer dropped {trimmed} of {excess} pad positions"
+                )),
+            },
             Self::Empty => Ok(()),
             Self::Composite(parts) => {
                 for part in parts.iter() {
@@ -496,6 +561,12 @@ impl LayerState {
                 }
             }
             Self::Rotating(cache) => cache.rewind_decode_writes(n),
+            Self::PagedSliding(cache) => match cache.rewind(n)? {
+                trimmed if trimmed == n => Ok(()),
+                trimmed => Err(format!(
+                    "paged sliding decode rewind of {n}: trimmed {trimmed}"
+                )),
+            },
             Self::Empty => Ok(()),
             Self::Composite(parts) => {
                 for part in parts.iter() {
@@ -639,6 +710,12 @@ impl KvAttention for LayerState {
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         match self {
+            // A lone pool-backed decode step gathers the window and runs the
+            // dense SDPA (issue #3256); several rows take the whole-batch
+            // launch in [`LayerState::attend_batched`].
+            Self::Kv(cache) if cache.is_paged_backed() => {
+                cache.attend_gathered(q, new_keys, new_values, scale, mask)
+            }
             Self::Kv(cache)
             | Self::KvWithAux { kv: cache, .. }
             | Self::KvAndRecurrent { kv: cache, .. } => {
@@ -647,6 +724,7 @@ impl KvAttention for LayerState {
             Self::Rotating(cache) => {
                 RotatingKVCache::attend(cache, q, new_keys, new_values, scale, mask)
             }
+            Self::PagedSliding(cache) => cache.attend(q, new_keys, new_values, scale, mask),
             Self::Chunked(cache) => {
                 KvAttention::attend(cache, q, new_keys, new_values, scale, mask)
             }
@@ -655,6 +733,40 @@ impl KvAttention for LayerState {
                 self.storage_name()
             ),
         }
+    }
+}
+
+impl LayerState {
+    /// One layer of a batched decode step over `rows`, one layer state per
+    /// sequence. Pool-backed rows of one paged sequence family take the
+    /// whole-batch paged launch (the CSR kernel, with each sliding row's
+    /// window as its first page offset, issue #3256); every other batch runs
+    /// row by row through [`KvAttention::attend`].
+    ///
+    /// `q` is `[B, Hq, 1, D]` and `keys` / `values` `[B, Hkv, 1, D]`.
+    pub fn attend_batched(
+        q: &MlxArray,
+        keys: &MlxArray,
+        values: &MlxArray,
+        rows: &mut [&mut LayerState],
+        scale: f32,
+    ) -> UniquePtr<MlxArray> {
+        if rows.len() > 1 && rows.iter().all(|row| row.is_pool_backed()) {
+            let mut caches: Vec<&mut KVCache> = rows
+                .iter_mut()
+                .filter_map(|row| match &mut **row {
+                    Self::Kv(cache) => Some(cache),
+                    Self::PagedSliding(cache) => Some(cache.kv_mut()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(out) =
+                paged_batch_decode_attention(q, keys, values, &mut caches, scale, 0.0)
+            {
+                return out;
+            }
+        }
+        super::attend_batched_rows(q, keys, values, rows, scale, None)
     }
 }
 

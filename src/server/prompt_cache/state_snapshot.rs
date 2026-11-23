@@ -77,7 +77,7 @@ fn composite_uses_flat_prefix_states(parts: &[LayerState]) -> bool {
     for state in parts {
         match state {
             LayerState::Kv(_) => full += 1,
-            LayerState::Rotating(_) => sliding += 1,
+            LayerState::Rotating(_) | LayerState::PagedSliding(_) => sliding += 1,
             LayerState::Chunked(_) => chunked += 1,
             LayerState::Recurrent(_) => recurrent += 1,
             LayerState::KvWithAux { .. } | LayerState::KvAndRecurrent { .. } => {
@@ -582,6 +582,7 @@ impl StatePolicy {
                 Ok(())
             }
             LayerState::KvWithAux { .. }
+            | LayerState::PagedSliding(_)
             | LayerState::Recurrent(_)
             | LayerState::KvAndRecurrent { .. } => {
                 Err("this storage cannot be truncated".to_string())
