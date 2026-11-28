@@ -5,6 +5,8 @@ import {
   Boxes,
   ChartNoAxesColumn,
   Check,
+  ChevronLeft,
+  ChevronRight,
   CircleQuestionMark,
   Command,
   Copy,
@@ -29,7 +31,7 @@ import {
   X,
 } from 'lucide-react';
 
-export type IconName = 'models' | 'chat' | 'activity' | 'settings' | 'gallery' | 'command' | 'help' | 'menu' | 'close' | 'search' | 'warning' | 'key' | 'schema' | 'list' | 'attach' | 'copy' | 'edit' | 'retry' | 'trash' | 'info' | 'details' | 'more' | 'stop' | 'check' | 'sidebar';
+export type IconName = 'models' | 'chat' | 'activity' | 'settings' | 'gallery' | 'command' | 'help' | 'menu' | 'close' | 'search' | 'warning' | 'key' | 'schema' | 'list' | 'attach' | 'copy' | 'edit' | 'retry' | 'trash' | 'info' | 'details' | 'more' | 'stop' | 'check' | 'sidebar' | 'forward' | 'back';
 
 /**
  * The lucide glyph behind each name: the family the Astryx components draw their own icons with.
@@ -64,6 +66,8 @@ export const iconGlyphs: Readonly<Record<IconName, LucideIcon>> = {
   stop: Square,
   check: Check,
   sidebar: PanelLeft,
+  forward: ChevronRight,
+  back: ChevronLeft,
 };
 
 export function Icon(props: { name: IconName; className?: string }): React.JSX.Element {

@@ -30,9 +30,8 @@ function readyModels(names: ReadonlyArray<string>): (catalog: CatalogPage) => Ca
 }
 
 async function shellGeometry(page: Page): Promise<ShellGeometry> {
-  return page.evaluate(async () => {
-    // Measure a settled frame: a route that has just mounted folds its header actions within its first frame.
-    for (let frame = 0; frame < 2; frame += 1) await new Promise((resolve) => requestAnimationFrame(resolve));
+  return page.evaluate(() => {
+    // Measured on the frame the route is visible in, with no wait for a settled frame: a one-frame overflow while the header folds is a failure, not noise.
     const visible = (element: Element): boolean => {
       const rect = element.getBoundingClientRect();
       const style = window.getComputedStyle(element);

@@ -16,6 +16,8 @@ Models: search and filter the local catalog, inspect source, support, completene
 
 Changing the selected model never reroutes an in-flight conversation. Closing a browser tab never stops a shared model. The Models search, filters and sort survive route changes within a tab session; a reload, logout or a different server instance starts from the defaults, and nothing is persisted. Other tasks such as embeddings, rerank, audio and image generation appear as capabilities and copyable API examples, not misleading chat buttons.
 
+Settings rows hold one setting each, with the control on the inline end and stacking below a 38 rem panel width (a container query, not a viewport breakpoint); a section's own on/off switch sits in its header; advanced settings are one drill-down level in, with Back returning focus to the row that opened the level. A search above the tabs filters rows across every tab, in English and Korean at once and by internal name, and moves focus to the chosen row's control. Choosing is saving for browser-local settings: appearance, request defaults and the next-run profile save as each control changes, with no Save button, and a value outside its range is kept on screen as not saved. Two exceptions are recorded here: live server settings keep their draft, Apply and conflict-refresh flow, because they change shared server state another client may be editing (#3526 decision 9); startup values stay read-only under the restart note. [settings.md](settings.md#rows-levels-and-search) holds the details.
+
 ## Copy and terminology
 
 - The UI says Run / Stop / Preparing, not Load / Unload. A model that is serving is a "Running model".

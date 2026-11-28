@@ -15,8 +15,8 @@ async function render(): Promise<void> { await act(async () => { root.render(<Pr
 const button = (label: string): HTMLButtonElement | undefined => [...host.querySelectorAll('button')].find((item) => item.textContent === label);
 const status = (): string | undefined => host.querySelector('[role="status"]:not(button [role="status"])')?.textContent ?? undefined;
 
-// "Show as CLI flags" holds the button behind a <details> disclosure; its content stays in the DOM
-// (only visually hidden) so it does not need to be opened first to be queried or clicked here.
+// "Show as CLI flags" opens a Dialog; its body stays in the DOM while closed, so the copy button can be
+// queried and clicked here without opening it first.
 describe('profile "Show as CLI flags" copy button', () => {
   it('reports success once the Clipboard API resolves', async () => {
     const writeText = (): Promise<void> => Promise.resolve();
@@ -40,3 +40,25 @@ describe('profile "Show as CLI flags" copy button', () => {
     expect(status()).toBe('Copy failed. Select the flags and copy them instead.');
   });
 });
+describe('profile saves on choice', () => {
+  const field = (label: string): HTMLInputElement => { const element = [...host.querySelectorAll('label')].find((item) => item.textContent === label); return host.querySelector<HTMLInputElement>(`[id="${element?.htmlFor ?? ''}"]`) as HTMLInputElement; };
+  const type = async (input: HTMLInputElement, value: string): Promise<void> => { await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, value); input.dispatchEvent(new Event('input', { bubbles: true })); }); };
+  const stored = (): unknown => JSON.parse(localStorage.getItem('mlxcel.webui.load-profiles.v1') ?? 'null');
+  it('stores a valid value as it is typed, keeps an out-of-range one unsaved, and opens the CLI flags in a dialog', async () => {
+    await render();
+    expect(button('Save pending profile')).toBeUndefined();
+    await type(field('Context size (1–262144)'), '4096');
+    expect(stored()).toMatchObject({ reusable: { ctx_size: 4096 } });
+    await type(field('Parallel slots (1–32)'), '64');
+    expect(stored()).toMatchObject({ reusable: { ctx_size: 4096 } });
+    expect((stored() as { reusable: Record<string, unknown> }).reusable.n_parallel).toBeUndefined();
+    expect(host.textContent).toContain('Not saved: enter a whole number');
+    expect(field('Parallel slots (1–32)').value).toBe('64');
+    const dialog = host.querySelector<HTMLDialogElement>('[data-testid="settings-profile-cli-dialog"]');
+    expect(dialog?.open).toBe(false);
+    await act(async () => { button('Show as CLI flags')?.click(); });
+    expect(host.querySelector<HTMLDialogElement>('[data-testid="settings-profile-cli-dialog"]')?.open).toBe(true);
+    expect(host.querySelector('[data-testid="settings-profile-cli"]')?.textContent).toContain('--ctx-size 4096');
+  });
+});
+
