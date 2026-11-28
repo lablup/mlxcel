@@ -117,14 +117,45 @@ fn the_boundary_pre_tokenizer_is_keyed_on_plamo3_tokenizer() {
     let dir = tempfile::tempdir().expect("temp dir");
     let config = dir.path().join("tokenizer_config.json");
     std::fs::write(&config, r#"{"tokenizer_class": "PlamoTokenizer"}"#).unwrap();
-    assert!(plamo3_pre_tokenizer(dir.path()).is_null());
+    assert!(plamo3_pre_tokenizer(dir.path()).unwrap().is_null());
     std::fs::write(
         &config,
         r#"{"tokenizer_class": "Plamo3Tokenizer", "break_around_consecutive_spaces_threshold": 2, "break_around_repeated_chars_threshold": 4}"#,
     )
     .unwrap();
-    let pre = plamo3_pre_tokenizer(dir.path());
+    let pre = plamo3_pre_tokenizer(dir.path()).unwrap();
     let steps = pre["pretokenizers"].as_array().unwrap();
     assert_eq!(steps.len(), 2);
     assert_eq!(steps[1]["pattern"]["Regex"], r"(.)\1{3,}| {2,}");
+}
+
+/// An oversized threshold would build `(.)\1{n-1,}`, which is quadratic on
+/// long runs, so it is rejected with a named error; the cap itself is allowed.
+#[test]
+fn oversized_break_thresholds_are_rejected() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = dir.path().join("tokenizer_config.json");
+    for key in [
+        "break_around_repeated_chars_threshold",
+        "break_around_consecutive_spaces_threshold",
+    ] {
+        std::fs::write(
+            &config,
+            format!(r#"{{"tokenizer_class": "Plamo3Tokenizer", "{key}": 100000}}"#),
+        )
+        .unwrap();
+        let err = plamo3_pre_tokenizer(dir.path()).unwrap_err().to_string();
+        assert!(
+            err.contains(key) && err.contains("exceeds the maximum"),
+            "{err}"
+        );
+    }
+    std::fs::write(
+        &config,
+        format!(
+            r#"{{"tokenizer_class": "Plamo3Tokenizer", "break_around_repeated_chars_threshold": {PLAMO3_MAX_BREAK_THRESHOLD}}}"#
+        ),
+    )
+    .unwrap();
+    assert!(plamo3_pre_tokenizer(dir.path()).is_ok());
 }

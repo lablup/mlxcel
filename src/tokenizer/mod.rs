@@ -1336,7 +1336,7 @@ fn build_plamo_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer> {
             .iter()
             .map(|(id, content)| plamo_added_token(*id, content)),
     );
-    let pre_tokenizer = plamo3_pre_tokenizer(model_path);
+    let pre_tokenizer = plamo3_pre_tokenizer(model_path)?;
 
     // Raw text in, raw text out: no normalizer and no pre-tokenizer (PLaMo
     // tokens carry literal spaces, e.g. " of"/"  ", not SentencePiece `_`
@@ -1382,6 +1382,10 @@ fn build_plamo_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer> {
     Ok(tokenizer)
 }
 
+/// Largest `break_around_*_threshold` accepted from `tokenizer_config.json`
+/// (shipped checkpoints use 4 and 2).
+const PLAMO3_MAX_BREAK_THRESHOLD: u64 = 256;
+
 /// The boundary splits `Plamo3Tokenizer` inserts before its Unigram pass, as
 /// a `tokenizers` pre-tokenizer, or `null` for any other PLaMo tokenizer.
 ///
@@ -1397,18 +1401,33 @@ fn build_plamo_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer> {
 /// keyed on `tokenizer_class == "Plamo3Tokenizer"` and PLaMo 2 keeps no
 /// pre-tokenizer.
 ///
+/// A threshold above [`PLAMO3_MAX_BREAK_THRESHOLD`] is an error, not a clamp:
+/// the repeated-character pattern `(.)\1{n-1,}` backtracks quadratically on
+/// long runs, so an unbounded `tokenizer_config.json` value is a denial of
+/// service against the tokenizer.
+///
 /// Used by: `build_plamo_tokenizer`.
-fn plamo3_pre_tokenizer(model_path: &Path) -> serde_json::Value {
+fn plamo3_pre_tokenizer(model_path: &Path) -> Result<serde_json::Value> {
     let Some(config) = std::fs::read_to_string(model_path.join("tokenizer_config.json"))
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
     else {
-        return serde_json::Value::Null;
+        return Ok(serde_json::Value::Null);
     };
     if config.get("tokenizer_class").and_then(|v| v.as_str()) != Some("Plamo3Tokenizer") {
-        return serde_json::Value::Null;
+        return Ok(serde_json::Value::Null);
     }
-    let threshold = |key: &str| config.get(key).and_then(|v| v.as_u64()).filter(|&n| n >= 1);
+    let threshold = |key: &str| -> Result<Option<u64>> {
+        let Some(n) = config.get(key).and_then(|v| v.as_u64()) else {
+            return Ok(None);
+        };
+        if n > PLAMO3_MAX_BREAK_THRESHOLD {
+            anyhow::bail!(
+                "tokenizer_config.json {key} = {n} exceeds the maximum of {PLAMO3_MAX_BREAK_THRESHOLD}"
+            );
+        }
+        Ok(Some(n).filter(|&n| n >= 1))
+    };
     let split = |pattern: String| {
         serde_json::json!({
             "type": "Split",
@@ -1419,16 +1438,16 @@ fn plamo3_pre_tokenizer(model_path: &Path) -> serde_json::Value {
     };
     let mut steps = vec![split(r"<\|plamo:[^|\s]{0,64}\|>".to_string())];
     let mut runs = Vec::new();
-    if let Some(n) = threshold("break_around_repeated_chars_threshold") {
+    if let Some(n) = threshold("break_around_repeated_chars_threshold")? {
         runs.push(format!(r"(.)\1{{{},}}", n - 1));
     }
-    if let Some(n) = threshold("break_around_consecutive_spaces_threshold") {
+    if let Some(n) = threshold("break_around_consecutive_spaces_threshold")? {
         runs.push(format!(" {{{n},}}"));
     }
     if !runs.is_empty() {
         steps.push(split(runs.join("|")));
     }
-    serde_json::json!({"type": "Sequence", "pretokenizers": steps})
+    Ok(serde_json::json!({"type": "Sequence", "pretokenizers": steps}))
 }
 
 /// Added tokens a PLaMo checkpoint declares beyond its `tokenizer.jsonl`
