@@ -15,8 +15,9 @@
 //! Laya (`model_type: laya`, `nativ-community/laya`).
 //!
 //! A ModernBERT encoder with a two-layer decision head that scores one
-//! marker per option, every question of a request in one right-padded
-//! batch. Port of mlx-vlm's `mlx_vlm/models/laya/laya.py`:
+//! marker per option, the questions of a request in right-padded batches
+//! (one unless the request exceeds [`MAX_BATCH_TOKENS`]). Port of
+//! mlx-vlm's `mlx_vlm/models/laya/laya.py`:
 //!
 //! - `encoder.*` loads through [`ModernBertEncoder`], with the
 //!   `rope_parameters` thetas mapped onto `global_rope_theta` /
@@ -30,6 +31,7 @@
 //! - Rows are upstream's `_sequence` ([`super::laya_sequence`]); logits are
 //!   calibrated per type and option-count bucket.
 
+use std::ops::Range;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -39,7 +41,9 @@ use serde_json::{Map, Value, json};
 
 use super::decider2_rows::{calibrated_softmax, round_to};
 use super::head_layers::{Linear, Weights, gelu};
-use super::laya_sequence::{Budget, LayaTokenizer, qtype, sequence, state_text, type_token};
+use super::laya_sequence::{
+    Budget, LayaTokenizer, Row, qtype, request_rows, state_text, type_token,
+};
 use super::marker_head::{
     DecisionHead, MarkerBatch, MarkerScorer, add_type_embedding, clamp_temperature,
     entropy_confidence, option_bucket, sanitize_marker_head,
@@ -62,6 +66,43 @@ const LAYA_TYPES: &[QuestionKind] = &[
     QuestionKind::Bool,
 ];
 const LAYA_MEDIA: &[MediaKind] = &[];
+
+/// Most row tokens one request may score, summed over its questions:
+/// Decider-2b's bound (2^20, 2048 full 512-token rows).
+///
+/// Rows are at most `max_len` tokens each, but the shared validation does
+/// not bound the question count, so a large body of short questions would
+/// otherwise become one `[questions, max_len]` batch on the decision worker.
+pub(crate) const MAX_REQUEST_TOKENS: usize = super::decider2::MAX_REQUEST_TOKENS;
+
+/// Most padded tokens (`rows * longest row`) one encoder forward holds:
+/// 128 full 512-token rows. A request over it runs as consecutive batches,
+/// which bounds peak activation memory. Padding is masked out of the
+/// encoder, the head and the scorer, so a row's result moves only by f16
+/// kernel rounding at the other batch shape (`laya_parity_tests`).
+pub(crate) const MAX_BATCH_TOKENS: usize = 1 << 16;
+
+/// Consecutive row ranges whose padded size (`rows * longest row`) stays
+/// within `max_tokens`; a row longer than that still runs, alone.
+pub(crate) fn batch_ranges(rows: &[Row], max_tokens: usize) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let mut longest = 0;
+    for (index, (ids, _)) in rows.iter().enumerate() {
+        let widened = longest.max(ids.len());
+        if index > start && (index - start + 1).saturating_mul(widened) > max_tokens {
+            ranges.push(start..index);
+            start = index;
+            longest = ids.len();
+        } else {
+            longest = widened;
+        }
+    }
+    if start < rows.len() {
+        ranges.push(start..rows.len());
+    }
+    ranges
+}
 
 fn internal(error: impl std::fmt::Display) -> DecisionError {
     DecisionError::Internal(format!("laya: {error}"))
@@ -191,6 +232,8 @@ pub(crate) struct LayaModel {
     scorer: MarkerScorer,
     act_head: [Linear; 2],
     tokenizer: LayaTokenizer,
+    /// Padded tokens per forward, [`MAX_BATCH_TOKENS`] outside tests.
+    max_batch_tokens: usize,
 }
 
 // SAFETY: the decision worker and `mlxcel decide` both build the scorer and
@@ -233,11 +276,10 @@ impl LayaModel {
             );
         }
         let head = DecisionHead::from_weights(&w, "head.layers", laya.head_layers, width)?;
-        let scorer = MarkerScorer::from_weights(&w, "scorer.layers")?;
-        let act_head = [
-            w.linear("act_head.layers.0", true)?,
-            w.linear("act_head.layers.2", true)?,
-        ];
+        let scorer = MarkerScorer::from_weights(&w, "scorer.layers", width)?;
+        let (act_hidden, act_width) = w.linear_shaped("act_head.layers.0", width + 4, None)?;
+        let (act_out, _) = w.linear_shaped("act_head.layers.2", act_width, Some(2))?;
+        let act_head = [act_hidden, act_out];
         let tokenizer = LayaTokenizer::load(model_dir)
             .with_context(|| format!("loading the Laya tokenizer from {}", model_dir.display()))?;
         Ok(Self {
@@ -248,7 +290,15 @@ impl LayaModel {
             scorer,
             act_head,
             tokenizer,
+            max_batch_tokens: MAX_BATCH_TOKENS,
         })
+    }
+
+    /// Split requests into forwards of at most `tokens` padded tokens.
+    #[cfg(test)]
+    pub(crate) fn with_max_batch_tokens(mut self, tokens: usize) -> Self {
+        self.max_batch_tokens = tokens;
+        self
     }
 
     /// `act_head(concat(h[:, 0], features))`: the four features are the top
@@ -303,6 +353,11 @@ impl LayaModel {
         batch: &MarkerBatch,
         qtypes: &[i32],
     ) -> Result<(Vec<f32>, Vec<f32>), DecisionError> {
+        // `act` reads the top two option probabilities; validation gives
+        // every question at least two options, so this guards the slice.
+        if batch.options < 2 {
+            return Err(internal("a batch needs at least two options per row"));
+        }
         let (ids, attention) = batch.arrays();
         let hidden = self.encoder.encode(&ids, &attention).map_err(internal)?;
         let hidden = add_type_embedding(&hidden, &self.type_emb, qtypes);
@@ -317,7 +372,9 @@ impl LayaModel {
             .map(|row| row.iter().filter(|&&flag| flag).count().max(2) as f32)
             .collect();
         let act = self.act(&hidden, &logits, &counts);
-        for array in [&logits, &act] {
+        // `act` depends on `logits`, so evaluating it first materializes
+        // both in one pass; the second call only checks for an error.
+        for array in [&act, &logits] {
             mlxcel_core::try_eval(array).map_err(|error| internal(format!("forward: {error}")))?;
         }
         Ok((
@@ -404,32 +461,40 @@ impl DecisionModel for LayaModel {
         _media: DecisionMedia,
     ) -> Result<DecisionResult, DecisionError> {
         let state = self.tokenizer.encode(&state_text(state))?;
-        let rows = questions
-            .iter()
-            .map(|(_, question)| sequence(&self.tokenizer, self.config.budget, &state, question))
-            .collect::<Result<Vec<_>, _>>()?;
-        let batch = MarkerBatch::pad(&rows, self.tokenizer.pad_id).map_err(internal)?;
+        let rows = request_rows(
+            &self.tokenizer,
+            self.config.budget,
+            &state,
+            questions,
+            MAX_REQUEST_TOKENS,
+        )?;
         let qtypes: Vec<i32> = questions.iter().map(|(_, q)| qtype(q.kind)).collect();
-        let (logits, act) = self.forward(&batch, &qtypes)?;
         let mut answers = Vec::with_capacity(questions.len());
-        for (row, ((name, question), (_, markers))) in questions.iter().zip(&rows).enumerate() {
-            let count = markers.len();
-            let start = row * batch.options;
-            let values = logits
-                .get(start..start + count)
-                .ok_or_else(|| internal("the head returned too few logits"))?;
-            let p = calibrated_softmax(values, self.config.temperature(question.kind, count));
-            let act_probability = act
-                .get(row * 2)
-                .copied()
-                .ok_or_else(|| internal("the action head returned too few values"))?;
-            answers.push((name.clone(), laya_answer(question, &p, act_probability)?));
+        let mut input_tokens = 0;
+        for range in batch_ranges(&rows, self.max_batch_tokens) {
+            let chunk = &rows[range.clone()];
+            let batch = MarkerBatch::pad(chunk, self.tokenizer.pad_id).map_err(internal)?;
+            let (logits, act) = self.forward(&batch, &qtypes[range.clone()])?;
+            for (row, ((name, question), (_, markers))) in
+                questions[range].iter().zip(chunk).enumerate()
+            {
+                let count = markers.len();
+                let start = row * batch.options;
+                let values = logits
+                    .get(start..start + count)
+                    .ok_or_else(|| internal("the head returned too few logits"))?;
+                let p = calibrated_softmax(values, self.config.temperature(question.kind, count));
+                let act_probability = act
+                    .get(row * 2)
+                    .copied()
+                    .ok_or_else(|| internal("the action head returned too few values"))?;
+                answers.push((name.clone(), laya_answer(question, &p, act_probability)?));
+            }
+            input_tokens += batch.lengths.iter().sum::<usize>();
         }
         Ok(DecisionResult {
             answers,
-            usage: DecisionUsage {
-                input_tokens: batch.lengths.iter().sum(),
-            },
+            usage: DecisionUsage { input_tokens },
         })
     }
 }

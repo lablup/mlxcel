@@ -43,11 +43,15 @@
 
 use serde_json::Value;
 
+use super::laya::LayaModel;
 use super::laya_tests::{checkpoint, fixture};
 use super::{DecisionMedia, load_decision_model, predict};
 
 /// The acceptance bound on every number of both requests.
 const TOLERANCE: f64 = 1e-3;
+
+/// The bound between a request run in one batch and run row by row.
+const SPLIT_TOLERANCE: f64 = 5e-3;
 
 /// Assert `actual` matches `expected`; returns the largest number gap.
 fn close(actual: &Value, expected: &Value, path: &str, tolerance: f64) -> f64 {
@@ -97,5 +101,40 @@ fn laya_matches_mlx_vlm_on_the_published_checkpoint() {
         eprintln!("{name}: {}", response["answers"]);
         let gap = close(&response["answers"], &expected["answers"], name, TOLERANCE);
         eprintln!("{name}: largest gap to mlx-vlm {gap:.6} (tolerance {TOLERANCE})");
+    }
+}
+
+/// A request split into one forward per row (the path a request over
+/// `MAX_BATCH_TOKENS` takes) keeps the usage and every label of the single
+/// padded batch, and every number within [`SPLIT_TOLERANCE`] of it. Padding
+/// is masked out of every layer, so the rows are the same computation; only
+/// f16 kernel rounding at the other batch shapes moves the numbers (measured
+/// 1e-3 on the README request, 2.7e-3 on the mixed score's expected value,
+/// which sums level index times probability).
+#[test]
+fn laya_split_batches_answer_like_one_batch() {
+    let Some(dir) = checkpoint(true) else {
+        return;
+    };
+    let mut whole = LayaModel::load(&dir).expect("laya loads");
+    let mut split = LayaModel::load(&dir)
+        .expect("laya loads")
+        .with_max_batch_tokens(1);
+    for request in fixture()["requests"].as_array().expect("requests") {
+        let name = request["name"].as_str().unwrap_or("request");
+        let run = |model: &mut LayaModel| {
+            predict(
+                model,
+                Some(&request["state"]),
+                &request["questions"],
+                DecisionMedia::default(),
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+            .to_response_json("models/laya")
+        };
+        let (one, rows) = (run(&mut whole), run(&mut split));
+        assert_eq!(rows["usage"], one["usage"], "{name}: usage");
+        let gap = close(&rows["answers"], &one["answers"], name, SPLIT_TOLERANCE);
+        eprintln!("{name}: split vs one batch {gap:.6} (tolerance {SPLIT_TOLERANCE})");
     }
 }

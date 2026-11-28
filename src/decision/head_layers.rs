@@ -106,6 +106,97 @@ impl Weights<'_> {
         ))
     }
 
+    /// Fail unless `tensor` (the checkpoint's `key`) has shape `expected`.
+    ///
+    /// A misshaped head tensor would otherwise reach the first forward,
+    /// where MLX throws from an FFI call that cannot return the error and
+    /// the process aborts; checking at load turns it into a load error.
+    fn expect_shape(&self, key: &str, tensor: &MlxArray, expected: &[usize]) -> Result<()> {
+        let shape = mlxcel_core::array_shape(tensor);
+        let matches = shape.len() == expected.len()
+            && shape
+                .iter()
+                .zip(expected)
+                .all(|(&have, &want)| usize::try_from(have).is_ok_and(|have| have == want));
+        if !matches {
+            bail!(
+                "{} head tensor `{key}` has shape {shape:?}, expected {expected:?}",
+                self.family
+            );
+        }
+        Ok(())
+    }
+
+    /// [`Self::linear`] with a bias, checked to map `in_features` to
+    /// `out_features` (read from the weight when `None`): the weight must be
+    /// `[out, in_features]` and the bias `[out]`. Returns the layer and its
+    /// output width.
+    pub(crate) fn linear_shaped(
+        &self,
+        prefix: &str,
+        in_features: usize,
+        out_features: Option<usize>,
+    ) -> Result<(Linear, usize)> {
+        let key = format!("{prefix}.weight");
+        let weight = self.tensor(&key)?;
+        let rows = mlxcel_core::array_shape(&weight)
+            .first()
+            .and_then(|&rows| usize::try_from(rows).ok())
+            .unwrap_or(0);
+        let out = out_features.unwrap_or(rows);
+        if out == 0 {
+            bail!("{} head tensor `{key}` has no output rows", self.family);
+        }
+        self.expect_shape(&key, &weight, &[out, in_features])?;
+        let bias_key = format!("{prefix}.bias");
+        let bias = self.tensor(&bias_key)?;
+        self.expect_shape(&bias_key, &bias, &[out])?;
+        Ok((
+            Linear {
+                weight,
+                bias: Some(bias),
+            },
+            out,
+        ))
+    }
+
+    /// [`Self::norm`] checked to be `width` wide.
+    pub(crate) fn norm_shaped(&self, prefix: &str, width: usize) -> Result<LayerNorm> {
+        let mut parts = Vec::with_capacity(2);
+        for name in ["weight", "bias"] {
+            let key = format!("{prefix}.{name}");
+            let tensor = self.tensor(&key)?;
+            self.expect_shape(&key, &tensor, &[width])?;
+            parts.push(tensor);
+        }
+        let bias = parts.pop();
+        let weight = parts
+            .pop()
+            .ok_or_else(|| anyhow!("{} norm `{prefix}` has no weight", self.family))?;
+        Ok(LayerNorm::new(weight, bias, LAYER_NORM_EPS))
+    }
+
+    /// [`Self::attention`] with every projection checked to be
+    /// `[width, width]` (bias `[width]`).
+    pub(crate) fn attention_shaped(
+        &self,
+        prefix: &str,
+        heads: usize,
+        width: usize,
+    ) -> Result<Attention> {
+        let projection = |name: &str| {
+            self.linear_shaped(&format!("{prefix}.{name}"), width, Some(width))
+                .map(|(linear, _)| linear)
+        };
+        Ok(Attention {
+            query: projection("query_proj")?,
+            key: projection("key_proj")?,
+            value: projection("value_proj")?,
+            out: projection("out_proj")?,
+            heads: i32::try_from(heads)?,
+        })
+    }
+
     pub(crate) fn attention(&self, prefix: &str, heads: usize) -> Result<Attention> {
         Ok(Attention {
             query: self.linear(&format!("{prefix}.query_proj"), true)?,

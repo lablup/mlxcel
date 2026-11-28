@@ -47,13 +47,17 @@ pub(crate) struct DecisionLayer {
 }
 
 impl DecisionLayer {
-    fn from_weights(w: &Weights<'_>, prefix: &str, heads: usize) -> Result<Self> {
+    /// Every tensor is checked against `width` at load (the feed-forward
+    /// width is read from `linear1`).
+    fn from_weights(w: &Weights<'_>, prefix: &str, heads: usize, width: usize) -> Result<Self> {
+        let (linear1, inner) = w.linear_shaped(&format!("{prefix}.linear1"), width, None)?;
+        let (linear2, _) = w.linear_shaped(&format!("{prefix}.linear2"), inner, Some(width))?;
         Ok(Self {
-            attention: w.attention(&format!("{prefix}.attention"), heads)?,
-            norm1: w.norm(&format!("{prefix}.norm1"))?,
-            norm2: w.norm(&format!("{prefix}.norm2"))?,
-            linear1: w.linear(&format!("{prefix}.linear1"), true)?,
-            linear2: w.linear(&format!("{prefix}.linear2"), true)?,
+            attention: w.attention_shaped(&format!("{prefix}.attention"), heads, width)?,
+            norm1: w.norm_shaped(&format!("{prefix}.norm1"), width)?,
+            norm2: w.norm_shaped(&format!("{prefix}.norm2"), width)?,
+            linear1,
+            linear2,
         })
     }
 
@@ -90,7 +94,9 @@ impl DecisionHead {
             );
         }
         let layers = (0..count)
-            .map(|i| DecisionLayer::from_weights(w, &format!("{prefix}.{i}"), width / HEAD_WIDTH))
+            .map(|i| {
+                DecisionLayer::from_weights(w, &format!("{prefix}.{i}"), width / HEAD_WIDTH, width)
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self { layers })
     }
@@ -114,11 +120,14 @@ pub(crate) struct MarkerScorer {
 }
 
 impl MarkerScorer {
-    pub(crate) fn from_weights(w: &Weights<'_>, prefix: &str) -> Result<Self> {
+    /// The scorer of a head `width` wide, every tensor shape-checked.
+    pub(crate) fn from_weights(w: &Weights<'_>, prefix: &str, width: usize) -> Result<Self> {
         Ok(Self {
-            norm: w.norm(&format!("{prefix}.0"))?,
-            first: w.linear(&format!("{prefix}.1"), true)?,
-            second: w.linear(&format!("{prefix}.3"), true)?,
+            norm: w.norm_shaped(&format!("{prefix}.0"), width)?,
+            first: w
+                .linear_shaped(&format!("{prefix}.1"), width, Some(width))?
+                .0,
+            second: w.linear_shaped(&format!("{prefix}.3"), width, Some(1))?.0,
         })
     }
 

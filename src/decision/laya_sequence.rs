@@ -32,6 +32,12 @@ use super::{DecisionError, Question, QuestionKind};
 /// Most tokens of one option after its marker (upstream's `[:48]`).
 pub(crate) const OPTION_TOKENS: usize = 48;
 
+/// Upstream's refusal of a row whose markers do not fit `max_len`.
+pub(crate) const BUDGET_ERROR: &str = "Options do not fit the Laya question budget";
+
+/// One row: its ids and the marker position of each option.
+pub(crate) type Row = (Vec<u32>, Vec<usize>);
+
 const BOOL_FALSE: &str = "no, the statement does not hold";
 const BOOL_TRUE: &str = "yes, the statement holds";
 
@@ -298,6 +304,13 @@ pub(crate) fn sequence(
         type_token(question.kind)
     ))?;
     let texts = option_texts(question);
+    // Every option takes at least its marker after `[CLS]` and `[SEP]`, so
+    // `max_len` options or more always end in the budget refusal below:
+    // refuse before tokenizing them (the request body alone bounds the
+    // label count).
+    if texts.len() >= budget.max_len {
+        return Err(invalid(BUDGET_ERROR));
+    }
     let mut options = Vec::with_capacity(texts.len());
     for text in &texts {
         let mut ids = vec![tok.mask_id];
@@ -326,8 +339,39 @@ pub(crate) fn sequence(
     ids.extend(state.iter().take(state_room));
     ids.push(tok.sep_id);
     if markers.iter().any(|&position| position >= budget.max_len) {
-        return Err(invalid("Options do not fit the Laya question budget"));
+        return Err(invalid(BUDGET_ERROR));
     }
     ids.truncate(budget.max_len);
     Ok((ids, markers))
+}
+
+/// Every question's [`sequence`], refusing a request whose rows need more
+/// than `max_tokens` together.
+///
+/// Each row is at most `max_len` tokens, but nothing upstream of `predict`
+/// bounds how many questions a request holds, and every row repeats the
+/// state. Building stops at the first row past the limit, so a refused
+/// request never tokenizes or holds more than the budget. The refusal is
+/// [`DecisionError::InvalidInput`] (a 400).
+pub(crate) fn request_rows(
+    tok: &LayaTokenizer,
+    budget: Budget,
+    state: &[u32],
+    questions: &[(String, Question)],
+    max_tokens: usize,
+) -> Result<Vec<Row>, DecisionError> {
+    let mut rows = Vec::with_capacity(questions.len().min(max_tokens));
+    let mut total = 0usize;
+    for (_, question) in questions {
+        let row = sequence(tok, budget, state, question)?;
+        total = total.saturating_add(row.0.len());
+        if total > max_tokens {
+            return Err(invalid(format!(
+                "The questions need more than {max_tokens} input tokens in total; \
+                 send fewer questions or a shorter state"
+            )));
+        }
+        rows.push(row);
+    }
+    Ok(rows)
 }

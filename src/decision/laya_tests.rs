@@ -26,12 +26,18 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-use super::laya::{LayaConfig, encoder_config, laya_answer, split_weights};
+use super::head_layers::Weights;
+use super::laya::{
+    LayaConfig, MAX_BATCH_TOKENS, MAX_REQUEST_TOKENS, batch_ranges, encoder_config, laya_answer,
+    split_weights,
+};
 use super::laya_sequence::{
-    Budget, LayaTokenizer, option_texts, python_dumps, qtype, sequence, state_text, type_token,
+    BUDGET_ERROR, Budget, LayaTokenizer, Row, option_texts, python_dumps, qtype, request_rows,
+    sequence, state_text, type_token,
 };
 use super::marker_head::{
-    MarkerBatch, clamp_temperature, entropy_confidence, option_bucket, sanitize_marker_head,
+    DecisionHead, MarkerBatch, MarkerScorer, clamp_temperature, entropy_confidence, option_bucket,
+    sanitize_marker_head,
 };
 use super::{
     Answer, DecisionError, DecisionKind, MediaPresence, Question, QuestionKind,
@@ -407,4 +413,127 @@ fn answers_follow_upstream_shapes() {
     assert_eq!(wire["value"], true);
     assert_eq!(wire["probability"], json!(0.8766));
     assert!(wire["metadata"].get("confidence").is_none());
+}
+
+#[test]
+fn request_rows_refuse_a_request_over_the_token_budget() {
+    let Some(dir) = checkpoint(false) else {
+        return;
+    };
+    let tokenizer = LayaTokenizer::load(&dir).expect("tokenizer loads");
+    let budget = Budget {
+        max_len: 512,
+        head_max_len: 192,
+    };
+    let state = tokenizer.encode("refund my charge").expect("state");
+    let questions: Value = (0..40)
+        .map(|i| {
+            (
+                format!("q{i}"),
+                json!({"type": "bool", "instructions": "Refund?"}),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    let questions = validated(&questions);
+    let rows = request_rows(&tokenizer, budget, &state, &questions, MAX_REQUEST_TOKENS)
+        .expect("fits the default budget");
+    assert_eq!(rows.len(), 40);
+    let one_row = rows[0].0.len();
+    // Every row is the same length here, so a budget of 39 rows refuses.
+    let refused = request_rows(&tokenizer, budget, &state, &questions, one_row * 39);
+    assert!(
+        matches!(&refused, Err(DecisionError::InvalidInput(message)) if message.contains("input tokens in total")),
+        "{refused:?}"
+    );
+    assert!(request_rows(&tokenizer, budget, &state, &questions, one_row * 40).is_ok());
+}
+
+#[test]
+fn more_options_than_row_positions_are_refused_before_tokenizing() {
+    let Some(dir) = checkpoint(false) else {
+        return;
+    };
+    let tokenizer = LayaTokenizer::load(&dir).expect("tokenizer loads");
+    let budget = Budget {
+        max_len: 16,
+        head_max_len: 8,
+    };
+    let labels: Vec<String> = (0..16).map(|i| format!("label {i}")).collect();
+    let question = one(json!({"instructions": "pick", "criteria": labels}));
+    assert_eq!(
+        sequence(&tokenizer, budget, &[], &question),
+        Err(DecisionError::InvalidInput(BUDGET_ERROR.to_string()))
+    );
+}
+
+#[test]
+fn batch_ranges_bound_the_padded_size_and_keep_every_row() {
+    let row = |len: usize| -> Row { (vec![0; len], vec![1, 2]) };
+    let rows = vec![row(4), row(4), row(8), row(2), row(2), row(20)];
+    let ranges = batch_ranges(&rows, 16);
+    // [4, 4] pads to 8; adding 8 would pad 3 rows to 24 > 16. [8, 2] pads to
+    // 16; [2] then [20] alone (longer than the bound, still scored).
+    assert_eq!(ranges, [0..2, 2..4, 4..5, 5..6]);
+    let covered: Vec<usize> = ranges.into_iter().flatten().collect();
+    assert_eq!(covered, (0..rows.len()).collect::<Vec<_>>());
+    assert!(batch_ranges(&[], 16).is_empty());
+    // The README request (two short rows) stays one batch.
+    let readme = batch_ranges(&[row(40), row(30)], MAX_BATCH_TOKENS);
+    assert_eq!(readme.len(), 1);
+    assert_eq!(readme[0], 0..2);
+    assert_eq!(MAX_BATCH_TOKENS / 512, 128);
+}
+
+#[test]
+fn misshaped_head_tensors_fail_at_load_naming_the_key() {
+    let tensor = |shape: &[i32]| {
+        let count = shape.iter().product::<i32>() as usize;
+        mlxcel_core::from_slice_f32(&vec![0.5; count], shape)
+    };
+    let width = 64usize;
+    let build = |linear1_in: i32| {
+        let mut map = mlxcel_core::weights::WeightMap::new();
+        let p = "head.layers.0";
+        for name in ["query_proj", "key_proj", "value_proj", "out_proj"] {
+            map.insert(format!("{p}.attention.{name}.weight"), tensor(&[64, 64]));
+            map.insert(format!("{p}.attention.{name}.bias"), tensor(&[64]));
+        }
+        for name in ["norm1", "norm2"] {
+            map.insert(format!("{p}.{name}.weight"), tensor(&[64]));
+            map.insert(format!("{p}.{name}.bias"), tensor(&[64]));
+        }
+        map.insert(format!("{p}.linear1.weight"), tensor(&[128, linear1_in]));
+        map.insert(format!("{p}.linear1.bias"), tensor(&[128]));
+        map.insert(format!("{p}.linear2.weight"), tensor(&[64, 128]));
+        map.insert(format!("{p}.linear2.bias"), tensor(&[64]));
+        map.insert("scorer.layers.0.weight".to_string(), tensor(&[64]));
+        map.insert("scorer.layers.0.bias".to_string(), tensor(&[64]));
+        map.insert("scorer.layers.1.weight".to_string(), tensor(&[64, 64]));
+        map.insert("scorer.layers.1.bias".to_string(), tensor(&[64]));
+        map.insert("scorer.layers.3.weight".to_string(), tensor(&[2, 64]));
+        map.insert("scorer.layers.3.bias".to_string(), tensor(&[2]));
+        map
+    };
+    let good = build(64);
+    let w = Weights {
+        map: &good,
+        family: "laya",
+    };
+    assert!(DecisionHead::from_weights(&w, "head.layers", 1, width).is_ok());
+    let error = MarkerScorer::from_weights(&w, "scorer.layers", width)
+        .err()
+        .expect("a two-row scorer output is refused")
+        .to_string();
+    assert!(error.contains("scorer.layers.3.weight"), "{error}");
+    let bad = build(32);
+    let w = Weights {
+        map: &bad,
+        family: "laya",
+    };
+    let error = DecisionHead::from_weights(&w, "head.layers", 1, width)
+        .err()
+        .expect("a linear1 reading 32 features is refused")
+        .to_string();
+    assert!(error.contains("head.layers.0.linear1.weight"), "{error}");
 }
