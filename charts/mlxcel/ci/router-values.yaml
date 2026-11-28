@@ -1,0 +1,7 @@
+# Multi-model router mode.
+model:
+  name: ""
+router:
+  enabled: true
+  modelsDir: /models
+  modelsMax: 2

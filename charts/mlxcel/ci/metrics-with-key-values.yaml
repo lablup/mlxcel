@@ -1,0 +1,11 @@
+# /metrics behind the API key, scraped by a ServiceMonitor with the same key.
+apiKey:
+  existingSecret: mlxcel-api-key
+  key: api-key
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+    interval: 15s
+    labels:
+      release: prometheus
