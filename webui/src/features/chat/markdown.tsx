@@ -1,11 +1,13 @@
 // Copyright 2025-2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
-import { lazy, memo, Suspense, useState, type ReactNode } from 'react';
-import { Button } from '../../design-system/primitives';
+import { lazy, memo, Suspense, type ReactNode } from 'react';
+import { Button, useButtonFeedback } from '../../design-system/primitives';
+import { t, type Locale } from '../../i18n/catalog';
 const HighlightedCode = lazy(() => import('./code-highlight'));
 const MAX_MARKDOWN_CHARS = 65_536;
 const MAX_BLOCKS = 512;
 
-// A deliberately small Markdown subset, not CommonMark: paragraphs, headings,
+// Rendered with the WebUI's own components on the type scale and the code surface (chat.css);
+// no rendering package. A deliberately small Markdown subset, not CommonMark: paragraphs, headings,
 // unordered lists, fenced code, inline code/emphasis and HTTP(S) links. HTML is
 // always escaped text. Images never render, irrespective of their URL scheme.
 function inline(text: string): ReactNode[] {
@@ -38,15 +40,12 @@ function inlineChunk(text: string): ReactNode[] {
   parts.push(text.slice(offset));
   return parts;
 }
-const CodeBlock = memo(function CodeBlock({ code, language, complete }: { code: string; language: string; complete: boolean }) {
-  const [copyState, setCopyState] = useState('Copy code');
-  async function copy() {
-    try { await navigator.clipboard.writeText(code); setCopyState('Copied'); }
-    catch { setCopyState('Copy failed'); }
-  }
-  return <div className="chat-code-block"><div className="chat-code-toolbar"><span>{language || 'Plain text'}</span><Button tone="ghost" onClick={() => void copy()}>{copyState}</Button></div><pre>{complete ? <Suspense fallback={<code>{code}</code>}><HighlightedCode code={code} language={language} /></Suspense> : <code>{code}</code>}</pre></div>;
+const CodeBlock = memo(function CodeBlock({ code, language, complete, locale }: { code: string; language: string; complete: boolean; locale: Locale }) {
+  // The button reports the copy in its own icon slot and announces it once (design-system.md#buttons).
+  const { feedback, run } = useButtonFeedback(() => navigator.clipboard.writeText(code));
+  return <div className="chat-code-block"><div className="chat-code-toolbar"><span className="chat-code-language">{language || t(locale, 'chat.code.plain')}</span><Button tone="ghost" icon="copy" feedback={feedback} feedbackLabel={t(locale, feedback === 'error' ? 'feedback.error' : 'feedback.success')} onClick={run}>{t(locale, 'chat.code.copy')}</Button></div><pre>{complete ? <Suspense fallback={<code>{code}</code>}><HighlightedCode code={code} language={language} /></Suspense> : <code>{code}</code>}</pre></div>;
 });
-export const SafeMarkdown = memo(function SafeMarkdown({ text, streaming = false }: { text: string; streaming?: boolean }) {
+export const SafeMarkdown = memo(function SafeMarkdown({ text, streaming = false, locale }: { text: string; streaming?: boolean; locale: Locale }) {
   const lines = text.slice(0, MAX_MARKDOWN_CHARS).split('\n');
   const blocks: ReactNode[] = [];
   let cursor = 0;
@@ -63,7 +62,7 @@ export const SafeMarkdown = memo(function SafeMarkdown({ text, streaming = false
         if (trimmed.length >= fence[1].length && [...trimmed].every(char => char === fence[1][0])) { closed = true; break; }
         code.push(candidate);
       }
-      blocks.push(<CodeBlock key={start} code={code.join('\n')} language={fence[2].slice(0, 40)} complete={closed || (!streaming && text.length <= MAX_MARKDOWN_CHARS)} />);
+      blocks.push(<CodeBlock key={start} code={code.join('\n')} language={fence[2].slice(0, 40)} complete={closed || (!streaming && text.length <= MAX_MARKDOWN_CHARS)} locale={locale} />);
     } else if (/^#{1,6} /.test(line)) {
       blocks.push(<p className="chat-markdown-heading" key={start}><strong>{inline(line.replace(/^#{1,6} /, ''))}</strong></p>);
     } else if (/^[-*] /.test(line)) {
@@ -72,5 +71,5 @@ export const SafeMarkdown = memo(function SafeMarkdown({ text, streaming = false
       blocks.push(<ul key={start}>{items.map((item, index) => <li key={index}>{inline(item)}</li>)}</ul>);
     } else if (line.trim()) blocks.push(<p key={start}>{inline(line)}</p>);
   }
-  return <div className="chat-markdown">{blocks}{(text.length > MAX_MARKDOWN_CHARS || cursor < lines.length) && <p>Display truncated for performance. Copy the message to read its full text.</p>}</div>;
+  return <div className="chat-markdown">{blocks}{(text.length > MAX_MARKDOWN_CHARS || cursor < lines.length) && <p className="chat-markdown-note">{t(locale, 'chat.markdown.truncated')}</p>}</div>;
 });

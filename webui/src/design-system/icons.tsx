@@ -19,9 +19,12 @@ import {
   PanelLeft,
   Paperclip,
   Pencil,
+  Plus,
   RefreshCw,
   Search,
   Settings,
+  ShieldCheck,
+  SlidersHorizontal,
   Square,
   SwatchBook,
   Trash,
@@ -29,7 +32,7 @@ import {
   X,
 } from 'lucide-react';
 
-export type IconName = 'models' | 'chat' | 'activity' | 'settings' | 'gallery' | 'command' | 'help' | 'menu' | 'close' | 'search' | 'warning' | 'key' | 'schema' | 'list' | 'attach' | 'copy' | 'edit' | 'retry' | 'trash' | 'info' | 'details' | 'more' | 'stop' | 'check' | 'sidebar';
+export type IconName = 'models' | 'chat' | 'activity' | 'settings' | 'gallery' | 'command' | 'help' | 'menu' | 'close' | 'search' | 'warning' | 'key' | 'schema' | 'list' | 'attach' | 'copy' | 'edit' | 'retry' | 'trash' | 'info' | 'details' | 'more' | 'stop' | 'check' | 'sidebar' | 'add' | 'parameters' | 'privacy';
 
 /**
  * The lucide glyph behind each name: the family the Astryx components draw their own icons with.
@@ -64,6 +67,9 @@ export const iconGlyphs: Readonly<Record<IconName, LucideIcon>> = {
   stop: Square,
   check: Check,
   sidebar: PanelLeft,
+  add: Plus,
+  parameters: SlidersHorizontal,
+  privacy: ShieldCheck,
 };
 
 export function Icon(props: { name: IconName; className?: string }): React.JSX.Element {

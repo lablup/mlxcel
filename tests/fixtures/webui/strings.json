@@ -1946,14 +1946,14 @@
     },
     {
       "key": "chat.model.group.unloaded",
-      "en": "Not loaded",
-      "ko": "로드되지 않음",
+      "en": "Not running",
+      "ko": "실행 중이 아님",
       "test_id": "chat-model-group-unloaded"
     },
     {
       "key": "chat.model.group.failed",
-      "en": "Load failed",
-      "ko": "로드 실패",
+      "en": "Run failed",
+      "ko": "실행 실패",
       "test_id": "chat-model-group-failed"
     },
     {
@@ -1970,14 +1970,14 @@
     },
     {
       "key": "chat.model.hint.load",
-      "en": "Not loaded. Load it to chat; selecting a model never loads it.",
-      "ko": "로드되지 않았습니다. 대화하려면 로드하세요. 모델을 선택하는 것만으로는 로드하지 않습니다.",
+      "en": "Not running. Run it to chat; selecting a model never runs it.",
+      "ko": "실행 중이 아닙니다. 대화하려면 실행하세요. 모델을 선택하는 것만으로는 실행하지 않습니다.",
       "test_id": "chat-model-hint-load"
     },
     {
       "key": "chat.model.hint.cannot_load",
-      "en": "This model cannot be loaded from here. Open Models for the reason.",
-      "ko": "여기에서는 이 모델을 로드할 수 없습니다. 모델 화면에서 이유를 확인하세요.",
+      "en": "This model cannot be run from here. Open Models for the reason.",
+      "ko": "여기에서는 이 모델을 실행할 수 없습니다. 모델 화면에서 이유를 확인하세요.",
       "test_id": "chat-model-hint-cannot-load"
     },
     {
@@ -1994,20 +1994,20 @@
     },
     {
       "key": "chat.load.confirm.title",
-      "en": "Load {model}?",
-      "ko": "{model} 모델을 로드할까요?",
+      "en": "Run {model}?",
+      "ko": "{model} 모델을 실행할까요?",
       "test_id": "chat-load-confirm-title"
     },
     {
       "key": "chat.load.confirm.body",
-      "en": "Selecting a model never loads it. Loading starts a server operation that reserves memory for this model and keeps running if you leave Chat.",
-      "ko": "모델을 선택하는 것만으로는 로드하지 않습니다. 로드는 이 모델에 메모리를 예약하는 서버 작업을 시작하며, 대화 화면을 떠나도 계속 진행됩니다.",
+      "en": "Selecting a model never runs it. Running starts a server operation that reserves memory for this model and keeps going if you leave Chat.",
+      "ko": "모델을 선택하는 것만으로는 실행하지 않습니다. 실행하면 이 모델에 메모리를 예약하는 서버 작업이 시작되며, 대화 화면을 떠나도 계속 진행됩니다.",
       "test_id": "chat-load-confirm-body"
     },
     {
       "key": "chat.load.requested",
-      "en": "Load requested. Send turns on when the model is ready.",
-      "ko": "로드를 요청했습니다. 모델이 준비되면 보내기가 켜집니다.",
+      "en": "Run requested. Send turns on when the model is ready.",
+      "ko": "실행을 요청했습니다. 모델이 준비되면 보내기가 켜집니다.",
       "test_id": "chat-load-requested"
     },
     {
@@ -2018,15 +2018,9 @@
     },
     {
       "key": "chat.settings.summary",
-      "en": "Conversation settings",
-      "ko": "대화 설정",
+      "en": "Conversation",
+      "ko": "대화",
       "test_id": "chat-settings-summary"
-    },
-    {
-      "key": "chat.settings.name",
-      "en": "Conversation name",
-      "ko": "대화 이름",
-      "test_id": "chat-settings-name"
     },
     {
       "key": "chat.settings.system_prompt",
@@ -2042,14 +2036,14 @@
     },
     {
       "key": "chat.settings.title",
-      "en": "Chat settings",
-      "ko": "대화 화면 설정",
+      "en": "Conversation parameters",
+      "ko": "대화 매개변수",
       "test_id": "chat-settings-title"
     },
     {
       "key": "chat.settings.none",
-      "en": "Start or select a conversation to name it and set its system prompt.",
-      "ko": "대화를 시작하거나 선택하면 이름과 시스템 프롬프트를 지정할 수 있습니다.",
+      "en": "Start or select a conversation to set its system prompt.",
+      "ko": "대화를 시작하거나 선택하면 시스템 프롬프트를 지정할 수 있습니다.",
       "test_id": "chat-settings-none"
     },
     {
@@ -2114,7 +2108,7 @@
     },
     {
       "key": "chat.error.title",
-      "en": "Chat could not continue",
+      "en": "The conversation could not continue",
       "ko": "대화를 계속할 수 없습니다",
       "test_id": "chat-error-title"
     },
@@ -2204,8 +2198,8 @@
     },
     {
       "key": "chat.announce.aborted_unobserved",
-      "en": "Request aborted. Backend cancellation could not be observed; inspect Activity before unloading.",
-      "ko": "요청을 중단했습니다. 백엔드 취소를 확인할 수 없으니 언로드하기 전에 활동 화면을 확인하세요.",
+      "en": "Request aborted. Backend cancellation could not be observed; inspect Activity before stopping the model.",
+      "ko": "요청을 중단했습니다. 백엔드 취소를 확인할 수 없으니 모델을 중지하기 전에 활동 화면을 확인하세요.",
       "test_id": "chat-announce-aborted-unobserved"
     },
     {
@@ -2234,8 +2228,8 @@
     },
     {
       "key": "chat.transcript.empty",
-      "en": "No messages yet. Start with a prompt after loading a model.",
-      "ko": "아직 메시지가 없습니다. 모델을 로드한 뒤 프롬프트를 입력해 시작하세요.",
+      "en": "No messages yet. Start with a prompt once a model is running.",
+      "ko": "아직 메시지가 없습니다. 모델이 실행 중이면 프롬프트를 입력해 시작하세요.",
       "test_id": "chat-transcript-empty"
     },
     {
@@ -2633,6 +2627,126 @@
       "en": "Replace with imported history",
       "ko": "가져온 기록으로 바꾸기",
       "test_id": "chat-privacy-replace-import-confirm"
+    },
+    {
+      "key": "chat.list.back",
+      "en": "Back to conversation",
+      "ko": "대화로 돌아가기",
+      "test_id": "chat-list-back"
+    },
+    {
+      "key": "chat.params.changed_system",
+      "en": "System prompt set",
+      "ko": "시스템 프롬프트 설정됨",
+      "test_id": "chat-params-changed-system"
+    },
+    {
+      "key": "chat.privacy.changed",
+      "en": "Saving on this device",
+      "ko": "이 기기에 저장 중",
+      "test_id": "chat-privacy-changed"
+    },
+    {
+      "key": "chat.composer.add",
+      "en": "Add to message",
+      "ko": "메시지에 추가",
+      "test_id": "chat-composer-add"
+    },
+    {
+      "key": "chat.message.more_prompt",
+      "en": "More prompt actions",
+      "ko": "프롬프트 추가 작업",
+      "test_id": "chat-message-more-prompt"
+    },
+    {
+      "key": "chat.message.more_response",
+      "en": "More response actions",
+      "ko": "응답 추가 작업",
+      "test_id": "chat-message-more-response"
+    },
+    {
+      "key": "chat.message.reuse_prompt",
+      "en": "Reuse prompt",
+      "ko": "프롬프트 다시 사용",
+      "test_id": "chat-message-reuse-prompt"
+    },
+    {
+      "key": "chat.message.regenerate",
+      "en": "Regenerate response",
+      "ko": "응답 다시 생성",
+      "test_id": "chat-message-regenerate"
+    },
+    {
+      "key": "chat.message.regenerate.confirm.title",
+      "en": "Regenerate this response?",
+      "ko": "이 응답을 다시 생성할까요?",
+      "test_id": "chat-message-regenerate-confirm-title"
+    },
+    {
+      "key": "chat.message.regenerate.confirm.body",
+      "en": "This response and all later turns in this conversation are discarded, then its prompt runs again with the same history.",
+      "ko": "이 응답과 이 대화의 이후 모든 턴이 삭제되고, 같은 기록으로 이 프롬프트를 다시 실행합니다.",
+      "test_id": "chat-message-regenerate-confirm-body"
+    },
+    {
+      "key": "chat.message.regenerate.confirm",
+      "en": "Discard and regenerate",
+      "ko": "삭제하고 다시 생성",
+      "test_id": "chat-message-regenerate-confirm"
+    },
+    {
+      "key": "chat.transcript.details_show",
+      "en": "Show response details",
+      "ko": "응답 상세 보기",
+      "test_id": "chat-transcript-details-show"
+    },
+    {
+      "key": "chat.transcript.details_hide",
+      "en": "Hide response details",
+      "ko": "응답 상세 숨기기",
+      "test_id": "chat-transcript-details-hide"
+    },
+    {
+      "key": "chat.draft.discard.confirm.title",
+      "en": "Discard your draft?",
+      "ko": "작성 중인 메시지를 삭제할까요?",
+      "test_id": "chat-draft-discard-confirm-title"
+    },
+    {
+      "key": "chat.draft.discard.confirm.body",
+      "en": "The message you have not sent and its attached images are removed.",
+      "ko": "보내지 않은 메시지와 첨부한 이미지가 삭제됩니다.",
+      "test_id": "chat-draft-discard-confirm-body"
+    },
+    {
+      "key": "chat.draft.discard.confirm",
+      "en": "Discard draft",
+      "ko": "초안 삭제",
+      "test_id": "chat-draft-discard-confirm"
+    },
+    {
+      "key": "chat.draft.discard.note",
+      "en": "Your unsent draft is replaced.",
+      "ko": "보내지 않은 초안은 대체됩니다.",
+      "test_id": "chat-draft-discard-note"
+    },
+    {
+      "key": "chat.code.plain",
+      "en": "Plain text",
+      "ko": "일반 텍스트",
+      "test_id": "chat-code-plain"
+    },
+    {
+      "key": "chat.code.copy",
+      "en": "Copy code",
+      "ko": "코드 복사",
+      "test_id": "chat-code-copy"
+    },
+    {
+      "key": "chat.markdown.truncated",
+      "en": "Display truncated for performance. Copy the message to read its full text.",
+      "ko": "성능을 위해 표시를 줄였습니다. 전체 내용은 메시지를 복사해 확인하세요.",
+      "test_id": "chat-markdown-truncated"
     },
     {
       "key": "settings.server.privacy.body",

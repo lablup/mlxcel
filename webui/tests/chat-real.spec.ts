@@ -46,19 +46,34 @@ test('real bundled chat Stop releases the selected model request lease', async (
   expect(csp).not.toContain("'unsafe-inline'"); expect(csp).not.toContain("'unsafe-eval'");
   await page.getByLabel(/Session key|세션 키/i).fill(token);
   await page.getByRole('button', {name:/Connect|연결/i}).click();
+  // Every Chat request body, so the parameter change and Regenerate can be checked on the wire.
+  const sent: Array<{ max_tokens?: number; messages: unknown }> = [];
+  page.on('request', (outgoing) => { if (outgoing.method() === 'POST' && new URL(outgoing.url()).pathname.endsWith('/v1/chat/completions')) sent.push(outgoing.postDataJSON() as { max_tokens?: number; messages: unknown }); });
   await page.getByRole('combobox',{name:'Model for next turn'}).click();
   await page.getByRole('option',{name:`${initial?.identity.display_name} Ready to chat`, exact:true}).click();
-  // Next-turn parameters live in the settings drawer; close it again before composing.
-  await page.getByRole('button', {name:'Chat settings', exact:true}).click();
-  await page.getByLabel('Next turn max_tokens', { exact: true }).fill('64');
+  // Next-turn parameters live in the Parameters dialog behind the header tool; close it again before composing.
+  await page.getByRole('button', {name:'Conversation parameters', exact:true}).click();
+  await page.getByLabel('Next turn max_tokens', { exact: true }).fill('256');
   await page.keyboard.press('Escape');
   const imagePath = process.env.MLXCEL_CHAT_REAL_IMAGE_FILE;
   if (imagePath) await page.locator('input[type="file"][accept^="image/"]').setInputFiles(imagePath);
-  await page.getByRole('textbox',{name:'Message',exact:true}).fill(imagePath ? 'Describe what is visible in this image in one short sentence.' : 'Say Hello in one short sentence.');
+  await page.getByRole('textbox',{name:'Message',exact:true}).fill(imagePath ? 'Describe what is visible in this image in one short sentence.' : 'Reply with one short sentence in **bold**, then a fenced Python code block that prints Hello.');
   await page.getByRole('button',{name:'Send',exact:true}).click();
   await expect(page.locator('.chat-turn .chat-status')).toHaveText('Done', {timeout:90000});
   const reply = await page.locator('.chat-markdown').innerText();
-  await saveArtifact('real-response.json', JSON.stringify({model_id:modelId,image_input:Boolean(imagePath),reply,evaluation:'Output captured; root must review whether the content is sensible.'}), 'application/json');
+  // The parameter set before this turn reached it, and only it.
+  expect(sent).toHaveLength(1); expect(sent[0].max_tokens).toBe(256);
+  if (!imagePath) await expect(page.locator('.chat-markdown .chat-code-block pre code')).not.toHaveCount(0);
+  await saveArtifact('real-markdown.png', await page.locator('.chat-turn').screenshot(), 'image/png');
+  // Regenerate re-runs that answer through the same request with the same history, in place.
+  await page.getByRole('button',{name:'Regenerate response',exact:true}).click();
+  await expect.poll(() => sent.length).toBe(2);
+  await expect(page.locator('.chat-turn .chat-status')).toHaveText('Done', {timeout:90000});
+  await expect(page.locator('.chat-turn')).toHaveCount(1);
+  expect(sent[1].messages).toEqual(sent[0].messages); expect(sent[1].max_tokens).toBeUndefined();
+  const regenerated = await page.locator('.chat-markdown').innerText();
+  expect(regenerated.trim().length).toBeGreaterThan(0);
+  await saveArtifact('real-response.json', JSON.stringify({model_id:modelId,image_input:Boolean(imagePath),reply,regenerated,parameters:{first:sent[0].max_tokens ?? null,regenerated:sent[1].max_tokens ?? null},evaluation:'Output captured; root must review whether the content is sensible.'}), 'application/json');
   expect(reply.trim().length).toBeGreaterThan(0);
   await expectSafeLayout(page); await expectAxeClean(page);
   await page.evaluate(() => {
@@ -67,8 +82,8 @@ test('real bundled chat Stop releases the selected model request lease', async (
   });
   await saveArtifact('real-chat-viewport.png', await page.screenshot(), 'image/png');
   await saveArtifact('real-chat-render.png', await page.screenshot({ fullPage: true }), 'image/png');
-  await page.getByRole('button',{name:'New conversation',exact:true}).click();
-  await page.getByRole('button', {name:'Chat settings', exact:true}).click();
+  await page.getByRole('navigation',{name:'Conversations',exact:true}).getByRole('button',{name:'New conversation',exact:true}).click();
+  await page.getByRole('button', {name:'Conversation parameters', exact:true}).click();
   await page.getByLabel('Next turn max_tokens', { exact: true }).fill('1024');
   await page.keyboard.press('Escape');
   await page.getByRole('textbox',{name:'Message',exact:true}).fill('Write a very long numbered explanation of integers from 1 to 10000, without stopping early.');

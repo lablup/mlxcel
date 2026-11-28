@@ -13,7 +13,8 @@ type Confirmation =
   | { kind: 'clear' }
   | { kind: 'replace-import'; imported: ChatConversation[]; operation: number; trigger: HTMLElement };
 
-export function HistoryControls({ conversations, busy, onPending, limits, onReplace, locale }: { conversations: ChatConversation[]; busy: boolean; onPending: (pending: boolean) => void; limits: MediaImageLimits | undefined; onReplace: (next: ChatConversation[]) => void; locale: Locale }): React.JSX.Element {
+/** `onChanged` reports whether saving differs from the memory-only default, for the header tool's dot. */
+export function HistoryControls({ conversations, busy, onPending, limits, onReplace, onChanged, locale }: { conversations: ChatConversation[]; busy: boolean; onPending: (pending: boolean) => void; limits: MediaImageLimits | undefined; onReplace: (next: ChatConversation[]) => void; onChanged?: (changed: boolean) => void; locale: Locale }): React.JSX.Element {
   const repository = useRef(createHistoryRepository());
   const [pending, setPending] = useState(false);
   const busyRef = useRef(busy); busyRef.current = busy;
@@ -29,6 +30,8 @@ export function HistoryControls({ conversations, busy, onPending, limits, onRepl
   // button, never from a timer that can fire while the button is still disabled.
   const [refocusClear, setRefocusClear] = useState(false);
   const epoch = useRef(0);
+  const onChangedRef = useRef(onChanged); onChangedRef.current = onChanged;
+  useEffect(() => { onChangedRef.current?.(enabled || includeImages); }, [enabled, includeImages]);
   useEffect(() => {
     if (!enabled) return;
     const timer = setTimeout(() => { void repository.current.save(conversations, { includeImages }).catch(() => setMessage('chat.privacy.save_failed')); }, 300);
@@ -89,9 +92,8 @@ export function HistoryControls({ conversations, busy, onPending, limits, onRepl
   const dialog = (kind: Confirmation['kind'], title: StringKey, body: StringKey, confirmLabel: StringKey, testId: string): React.JSX.Element | null => confirmation?.kind === kind
     ? <ConfirmDialog open title={t(locale, title)} body={t(locale, body)} confirmLabel={t(locale, confirmLabel)} cancelLabel={t(locale, 'common.cancel')} closeLabel={t(locale, 'common.close')} tone="danger" testId={testId} onConfirm={() => answer(true)} onClose={() => answer(false)} />
     : null;
-  // The section heading belongs to the caller (the Chat settings drawer). The dialogs are
-  // portalled to <body>: inside the drawer panel, Escape in a dialog would bubble to the
-  // shared Drawer's own keydown handler and close the drawer beneath it as well.
+  // The title belongs to the caller (Chat's privacy dialog). The confirmations are portalled
+  // to <body>, so each is its own top-level modal rather than a dialog nested in another.
   return <><div className="chat-privacy"><p>{t(locale, 'chat.privacy.body')}</p>
     <label className="toggle"><input type="checkbox" checked={enabled} disabled={busy || pending} onChange={(event) => { void toggle(event.target.checked, event.currentTarget); }} />{t(locale, 'chat.privacy.save')}</label>
     <label className="toggle"><input type="checkbox" checked={includeImages} disabled={busy || pending} onChange={(event) => setIncludeImages(event.target.checked)} />{t(locale, 'chat.privacy.include_images')}</label>

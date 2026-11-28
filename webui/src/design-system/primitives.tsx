@@ -17,6 +17,8 @@ export { Select } from './common-select';
 // Kept for the screens that have not moved to sized dialogs yet (#3521 to #3524); #3525 removes it.
 export { Drawer } from './common-drawer';
 export { Tooltip } from './common-overlays';
+export { ActionMenu } from './common-menu';
+export type { ActionMenuProps, MenuAction } from './common-menu';
 export { ErrorBanner, LoadingStatus, NoticeBanner } from './common-feedback';
 export { notify, dismissNotice } from './notices';
 export type { Notice, NoticeTone } from './notices';
