@@ -20,7 +20,8 @@
 //!
 //! Pipeline:
 //! 1. (Optional) preemphasis: `y[0] = x[0]`, `y[i] = x[i] - α x[i-1]`
-//! 2. Periodic Hann window of length `win_length`, zero-padded into a
+//! 2. Periodic Hann window of length `win_length` (symmetric under
+//!    `with_mlx_audio_stft`, as current mlx-audio), zero-padded into a
 //!    centered `n_fft`-wide window.
 //! 3. STFT with `n_fft`-point FFT, hop `hop_length`, constant zero-pad.
 //! 4. Power spectrogram (`|X|^2`).
@@ -77,6 +78,12 @@ pub struct NemotronOmniFeatureExtractor {
     window: Vec<f32>,
     /// `[num_mel_bins, n_fft/2 + 1]` Slaney-norm mel filterbank.
     mel_filters: Vec<f32>,
+    /// Frame count of the padded clip: `padded_len / hop` (`false`, the
+    /// default) or mlx-audio's `1 + (padded_len - n_fft) / hop` (`true`, see
+    /// [`Self::with_mlx_audio_stft`]).
+    mlx_audio_frames: bool,
+    /// Hann window length before centering (`<= n_fft`).
+    win_length: usize,
 }
 
 impl NemotronOmniFeatureExtractor {
@@ -123,7 +130,27 @@ impl NemotronOmniFeatureExtractor {
             preemphasis,
             window,
             mel_filters,
+            mlx_audio_frames: false,
+            win_length,
         }
+    }
+
+    /// Frame the clip exactly as current mlx-audio's `stft` does on
+    /// mlx-vlm's `SoundFeatureExtractor` path: a symmetric Hann window
+    /// (`hanning(win_length, periodic=False)`, denominator `win_length - 1`)
+    /// and `1 + (padded_len - n_fft) / hop` frames.
+    ///
+    /// Opt-in so the Nemotron-H Nano Omni features keep their current
+    /// periodic window and frame count; the d1-omni audio path needs the
+    /// mlx-audio form for parity (with the periodic window its log-mel
+    /// features differ from mlx-vlm's by up to 0.15).
+    ///
+    /// Used by: `crate::decision::d1_omni::audio`.
+    #[must_use]
+    pub(crate) fn with_mlx_audio_stft(mut self) -> Self {
+        self.window = centered_hann_window(self.win_length, self.n_fft, true);
+        self.mlx_audio_frames = true;
+        self
     }
 
     pub fn sampling_rate(&self) -> u32 {
@@ -153,7 +180,12 @@ impl NemotronOmniFeatureExtractor {
         let Some(padded_len) = waveform.len().checked_add(2 * half_window) else {
             return (vec![0.0; self.num_mel_bins], 1);
         };
-        let num_frames = padded_len / self.hop_length;
+        let num_frames = if self.mlx_audio_frames {
+            // mlx-audio `stft`: `1 + (padded_len - n_fft) // hop`.
+            1 + padded_len.saturating_sub(self.n_fft) / self.hop_length
+        } else {
+            padded_len / self.hop_length
+        };
         if num_frames == 0 {
             // Edge case: extremely short clip. Match upstream's
             // behaviour of returning a single zero-mel frame.
@@ -272,6 +304,13 @@ fn apply_preemphasis(waveform: &[f32], alpha: f32) -> Vec<f32> {
 }
 
 fn build_centered_hann_window(win_length: usize, n_fft: usize) -> Vec<f32> {
+    centered_hann_window(win_length, n_fft, false)
+}
+
+/// The Hann window of [`build_centered_hann_window`] with denominator
+/// `win_length` (periodic, `symmetric = false`) or `win_length - 1`
+/// (symmetric, mlx-audio's `hanning(N, periodic=False)`).
+fn centered_hann_window(win_length: usize, n_fft: usize, symmetric: bool) -> Vec<f32> {
     // Periodic Hann (matches upstream `mlx_audio.dsp.hanning(... periodic=False)`
     // semantics — note the `periodic=False` parameter in upstream is the
     // **NumPy** convention which is the symmetric/periodic (depending on
@@ -293,7 +332,11 @@ fn build_centered_hann_window(win_length: usize, n_fft: usize) -> Vec<f32> {
         }
         return padded;
     }
-    let denom = win_length as f64;
+    let denom = if symmetric && win_length > 1 {
+        (win_length - 1) as f64
+    } else {
+        win_length as f64
+    };
     for (i, slot) in win.iter_mut().enumerate().take(win_length) {
         *slot = (0.5 - 0.5 * ((2.0 * PI * i as f64) / denom).cos()) as f32;
     }
@@ -551,5 +594,31 @@ mod tests {
         let (features, frames) = extractor.extract_clip(&tone);
         assert_eq!(features.len(), frames * extractor.num_mel_bins());
         assert!(features.iter().all(|value| value.is_finite()));
+    }
+
+    /// The mlx-audio opt-in swaps the periodic Hann window for the symmetric
+    /// one (denominator `win_length - 1`, last tap back at zero); the default
+    /// stays periodic, so Nemotron-H Nano Omni features do not move.
+    #[test]
+    fn mlx_audio_stft_uses_a_symmetric_window_and_the_default_stays_periodic() {
+        let cfg = make_config();
+        let pad = (cfg.n_fft - cfg.win_length) / 2;
+        let last = pad + cfg.win_length - 1;
+        let periodic = NemotronOmniFeatureExtractor::new(&cfg);
+        let symmetric = NemotronOmniFeatureExtractor::new(&cfg).with_mlx_audio_stft();
+        assert!(!periodic.mlx_audio_frames);
+        assert!(symmetric.mlx_audio_frames);
+        assert!(periodic.window[last] > 1e-5, "periodic tap n-1 is not zero");
+        assert!(
+            symmetric.window[last].abs() < 1e-6,
+            "symmetric tap n-1 is zero"
+        );
+        assert_eq!(periodic.window[pad], 0.0);
+        assert_eq!(symmetric.window[pad], 0.0);
+        let mid = pad + cfg.win_length / 2;
+        let expected = (0.5
+            - 0.5 * (2.0 * PI * (cfg.win_length / 2) as f64 / (cfg.win_length - 1) as f64).cos())
+            as f32;
+        assert!((symmetric.window[mid] - expected).abs() < 1e-6);
     }
 }

@@ -72,6 +72,10 @@ pub(crate) use super::conv_decode::{build_conv_decode_weight, short_conv_decode_
 /// layer internals without widening their visibility.
 #[path = "lfm2_speculative.rs"]
 mod speculative;
+
+#[path = "lfm2_media_prefix.rs"]
+mod media_prefix;
+pub(crate) use media_prefix::MediaPrefixState;
 pub use speculative::{ConvRollbackSnapshot, VerifyOutput};
 
 // Configuration.

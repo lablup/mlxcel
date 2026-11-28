@@ -46,6 +46,7 @@ use serde_json::Value;
 use super::laya::LayaModel;
 use super::laya_tests::{checkpoint, fixture};
 use super::{DecisionMedia, load_decision_model, predict};
+use crate::test_support::checkpoint_serial::decision_checkpoint_serial;
 
 /// The acceptance bound on every number of both requests.
 const TOLERANCE: f64 = 1e-3;
@@ -81,6 +82,7 @@ fn close(actual: &Value, expected: &Value, path: &str, tolerance: f64) -> f64 {
 
 #[test]
 fn laya_matches_mlx_vlm_on_the_published_checkpoint() {
+    let _serial = decision_checkpoint_serial();
     let Some(dir) = checkpoint(true) else {
         return;
     };
@@ -113,6 +115,7 @@ fn laya_matches_mlx_vlm_on_the_published_checkpoint() {
 /// which sums level index times probability).
 #[test]
 fn laya_split_batches_answer_like_one_batch() {
+    let _serial = decision_checkpoint_serial();
     let Some(dir) = checkpoint(true) else {
         return;
     };

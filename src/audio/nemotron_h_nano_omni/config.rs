@@ -123,6 +123,14 @@ pub struct NemotronOmniAudioConfig {
     pub max_position_embeddings: usize,
     #[serde(default = "default_scale_input")]
     pub scale_input: bool,
+    /// Add the subsampling convolutions' biases (`nn.Conv2d`'s default in
+    /// upstream `ParakeetEncoderSubsamplingConv2D`). Not a `config.json`
+    /// key: `false` keeps the Nemotron-H Nano Omni sound encoder as it has
+    /// run so far (its checkpoints ship the biases but this path has never
+    /// added them); the d1-omni audio tower sets it, for parity with
+    /// mlx-vlm.
+    #[serde(default)]
+    pub subsampling_conv_bias: bool,
     #[serde(default = "default_projection_hidden_size")]
     pub projection_hidden_size: usize,
     #[serde(default = "default_projection_bias")]
@@ -161,6 +169,7 @@ impl Default for NemotronOmniAudioConfig {
             subsampling_conv_stride: default_subsampling_conv_stride(),
             max_position_embeddings: default_max_position_embeddings(),
             scale_input: default_scale_input(),
+            subsampling_conv_bias: false,
             projection_hidden_size: default_projection_hidden_size(),
             projection_bias: default_projection_bias(),
             sampling_rate: default_sampling_rate(),

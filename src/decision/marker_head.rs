@@ -19,8 +19,8 @@
 //! per option, plus the per-option-count calibration shared by the families
 //! that use it.
 //!
-//! Used by: Laya (`laya.rs`). Written so the LiquidAI d1-omni head (#2368),
-//! which upstream builds from the same layers, reuses it unchanged.
+//! Used by: Laya (`laya.rs`) and LiquidAI d1-omni (`d1_omni/mod.rs`, which
+//! reads it over the text slice of its trunk output).
 
 use anyhow::{Result, bail};
 use mlxcel_core::layers::LayerNorm;
