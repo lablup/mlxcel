@@ -1,4 +1,5 @@
-# Build context for docker/Dockerfile.cuda, which needs only docker/.
+# Build context for docker/Dockerfile.cuda, which reads docker/ and
+# scripts/ci/nvrtc_header_allowlist.txt, LICENSE and NOTICE.
 models/
 references/
 target/

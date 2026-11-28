@@ -27,8 +27,8 @@
 #      slices): nothing to copy;
 #   2. provided by the host driver through the NVIDIA container toolkit
 #      (libcuda.so.1, libnvidia-ml.so.1): skipped;
-#   3. the CUDA toolkit libraries -> <rootfs>/usr/local/cuda/lib64;
-#   4. cuDNN -> <rootfs>/usr/lib/<multiarch>;
+#   3. the CUDA libraries (NVIDIA apt packages) -> <rootfs>/usr/local/cuda/lib64;
+#   4. cuDNN (NVIDIA apt package) -> <rootfs>/usr/lib/<multiarch>;
 #   5. the OpenBLAS packages -> <rootfs>/opt/mlxcel/lib.
 # Anything else fails the build, as does a binary that needs a newer glibc or
 # libstdc++ symbol version than the rootfs provides.

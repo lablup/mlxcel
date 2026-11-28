@@ -475,6 +475,28 @@ A `..` in `MLX_PTX_CACHE_DIR` is resolved before any directory is created. A cac
 
 Entries from the earlier flat layout directly under the cache root are no longer read. Publish temporaries are created with `O_EXCL` and `O_NOFOLLOW`, and ones older than an hour are swept.
 
+### CUDA container image
+
+[`docker/Dockerfile.cuda`](../docker/Dockerfile.cuda) builds an image of the release binaries for `linux/amd64` and `linux/arm64`:
+
+```bash
+docker buildx build -f docker/Dockerfile.cuda --platform linux/arm64 \
+  --build-arg MLXCEL_VERSION=vX.Y.Z --target runtime -t mlxcel:cuda13 --load .
+docker run --rm --gpus all -p 8080:8080 \
+  -v mlxcel-models:/models -v mlxcel-cache:/cache \
+  mlxcel:cuda13 -m mlx-community/Qwen3-4B-4bit
+docker run --rm --gpus all -v mlxcel-models:/models -v mlxcel-cache:/cache \
+  --entrypoint mlxcel mlxcel:cuda13 generate -m mlx-community/Qwen3-4B-4bit -p Hello -n 20
+```
+
+- `runtime` (the default) is a chiseled Ubuntu rootfs with no shell or package manager. It holds `/opt/mlxcel/{bin,include}`, the shared libraries the binaries load, and in `/usr/local/cuda/include` exactly the headers in [`scripts/ci/nvrtc_header_allowlist.txt`](../scripts/ci/nvrtc_header_allowlist.txt); the build fails if any other file lands there. The CUDA and cuDNN files come from NVIDIA's CUDA apt repository, and `/opt/mlxcel/share/cuda-packages.txt` lists their versions. See [`NOTICE`](../NOTICE) for the terms they are distributed under.
+- `debug` is the `nvidia/cuda` `cudnn-devel` image with the same binaries, user, environment and entrypoint, plus a shell and the full toolkit.
+- The Ubuntu release and CUDA version follow the release runners: arm64 uses Ubuntu 24.04 with CUDA 13.0, amd64 uses Ubuntu 26.04 with CUDA 13.5, because the x86_64 release binaries since v0.9.0 need glibc 2.43. Override them with `ARM64_UBUNTU_VERSION`, `ARM64_CUDA_VERSION`, `AMD64_UBUNTU_VERSION` and `AMD64_CUDA_VERSION`; the build stops, naming the symbol version, if a binary needs a newer glibc or libstdc++ than the chosen release has.
+- `--build-arg MLXCEL_SOURCE=local --build-context mlxcel-dist=<dir>` takes the two zips and their `.sha256` files from `<dir>` instead of the GitHub release.
+- The container runs as uid and gid 65532 with `HOME=/cache`, listens on `0.0.0.0:8080`, and reads models from `/models` (`MLXCEL_MODELS_DIR`). Compiled kernels go to `/cache/mlxcel` (`MLXCEL_CACHE_DIR`) with `MLXCEL_CACHE_TRUSTED_ROOT=/cache`, so a named volume, a bind-mounted directory writable by 65532 (for example `root:root 0777`), or one group-owned by 65532 with mode `2775` keeps the kernel cache across starts.
+- `docker stop` sends SIGTERM; the server drains for `--shutdown-timeout` (default 30 s) and exits 0.
+- Readiness: with `-m`, the server binds its port only after the model is loaded and warmed up, so `GET /health` first fails to connect and then returns 200. It returns 503 `Loading model` only while the listener is up and no model is loaded. The image has no shell or HTTP client, so it declares no `HEALTHCHECK`; probe `/health` from outside (a Kubernetes `httpGet` probe, for example).
+
 ### C++ ISA baseline (`MLXCEL_CXX_MARCH`)
 
 In release builds the C++ bridge defaults to `-march=native`, which tunes for
