@@ -19,10 +19,10 @@ let root: Root;
 beforeEach(() => { vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true); host = document.createElement('div'); document.body.append(host); root = createRoot(host); });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.clearAllMocks(); vi.unstubAllGlobals(); });
 
-function show(state: Operation['state']): HTMLOListElement {
+function show(state: Operation['state']): HTMLElement {
   snapshot = { ...initialSnapshot(), connection: 'ready', operations: new Map([[operation.operation_id, { ...operation, state }]]) };
   act(() => root.render(<ActivityPage locale="en" />));
-  const list = host.querySelector<HTMLOListElement>('ol.activity-operations');
+  const list = host.querySelector<HTMLElement>('[data-testid="activity-operations-table"]');
   if (!list) throw new Error('Missing operations list');
   return list;
 }

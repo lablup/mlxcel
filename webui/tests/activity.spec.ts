@@ -183,8 +183,8 @@ test('Activity scrolls more than eight slots inside the named table region, not 
 test('Activity status page reads in Korean without English copy', async ({ page }) => {
   await openStatusPage(page, 390, 'ko');
   const tiles = page.getByTestId('runtime-summary').locator('.activity-metric');
-  await expect(tiles).toHaveCount(4);
-  for (const [index, key] of ['activity.metric.active_requests', 'activity.metric.completed_requests_total', 'activity.metric.completion_tokens_total', 'activity.metric.queued_requests'].entries()) await expect(tiles.nth(index)).toContainText(fixtureString('ko', key));
+  await expect(tiles).toHaveCount(5);
+  for (const [index, key] of ['status.throughput.label', 'activity.metric.active_requests', 'activity.metric.completed_requests_total', 'activity.metric.completion_tokens_total', 'activity.metric.queued_requests'].entries()) await expect(tiles.nth(index)).toContainText(fixtureString('ko', key));
   await expect(page.locator('details.activity-measurement-details > summary')).toHaveText(`${fixtureString('ko', 'activity.metric_details')} ${fixtureString('ko', 'activity.unavailable_badge', { count: '12' })}`);
   for (const key of ['activity.slots', 'activity.idle', 'activity.kind.model_load', 'activity.state.running', 'activity.occupancy']) {
     const { shown, hidden } = localizedPair('ko', key);
@@ -193,5 +193,44 @@ test('Activity status page reads in Korean without English copy', async ({ page 
   }
   await expect(page.getByTestId('activity-page')).not.toContainText('N/A');
   await expect(page.getByTestId('activity-page')).not.toContainText(/\brequests\b|\btokens\b|\bunknown\b/);
+  await expectSafeLayout(page);
+});
+
+// One runtime source (webui/src/state/runtime.ts): with no model selected, the provider observes
+// the running model on its own, and the status bar and the rate card read the same samples.
+test('Activity and the status bar read one runtime source, without a selection', async ({ page }) => {
+  await installMockApi(page, 'happy', { catalog: readyCatalog });
+  const { modelName, body } = statusRuntime();
+  let polls = 0;
+  await page.route('**/ui-api/v1/runtime*', (route) => {
+    polls += 1;
+    // Each poll decoded 80 more tokens in 2 s of decode time: 40 tokens/s, while slot 0 decodes.
+    const measurements = { ...body.measurements, decode_tokens_total: { ...body.measurements.completion_tokens_total, unit: 'tokens', value: 80 * polls }, decode_time_us_total: { ...body.measurements.completion_tokens_total, unit: 'us', value: 2_000_000 * polls } };
+    const items = body.slots.items.map((slot) => slot.id === 0 ? { ...slot, processing: true, prompt_tokens: 512, decoded_tokens: 10 * polls } : slot);
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ...body, snapshot_sequence: polls, measurements, slots: { ...body.slots, items } }) });
+  });
+  await bootProduct(page, { ...productVariants[1], width: 1440, height: 900, appearance: { ...productVariants[1].appearance, theme: 'light', locale: 'en' } });
+  await loginWithMockApi(page);
+  await page.evaluate(() => { location.hash = '#activity'; });
+  const rate = page.getByTestId('activity-rate').locator('.uic-stat-card__value');
+  const bar = page.getByTestId('status-bar-throughput');
+  await expect(rate).toHaveText('40 tokens/s', { timeout: 10_000 });
+  await expect(bar).toHaveText('40 tokens/s');
+  await expect(bar).toHaveAttribute('data-busy', 'true');
+  await expect(page.getByTestId('status-bar')).toHaveAttribute('data-state', 'ready');
+  // Nothing was selected: the picker's empty option names the automatic choice.
+  await expect(page.locator('.app-content').getByRole('combobox')).toContainText(fixtureString('en', 'activity.auto', { name: modelName }));
+  // The slot occupancy comes from the same sample as the card.
+  await expect(page.getByTestId('activity-slot-table').getByText(fixtureString('en', 'activity.slot_progress', { used: '512', total: '40,960' }), { exact: true })).toHaveCount(1);
+  // Selecting the observed model keeps its samples: the rate stays instead of starting over.
+  await page.locator('.app-content').getByRole('combobox').click();
+  await page.getByRole('option', { name: modelName, exact: true }).click();
+  await expect(bar).toHaveText('40 tokens/s');
+  await expect(rate).toHaveText('40 tokens/s');
+  // Dashboard: the header is the shell's fixed header and the main landmark is the one scroller.
+  const header = await page.locator('.app-header').boundingBox();
+  await page.locator('.app-shell [role="main"]').evaluate((element) => { element.scrollTop = element.scrollHeight; });
+  expect(await page.locator('.app-header').boundingBox()).toEqual(header);
+  await expectAxeClean(page);
   await expectSafeLayout(page);
 });

@@ -34,7 +34,7 @@ describe('runtime tiles through the shared StatCard', () => {
     // One sample of the selected model, as the reducer records it: without one, a live page waits.
     snapshot = { ...initialSnapshot(), connection: 'ready', selectedModelId: runtime.model_id, runtimes: new Map([[runtime.model_id, sample]]), runtimeHistory: [{ receivedAt: 1, runtime: sample }], lastUpdatedAt: 1 };
     const element = mount(<ActivityPage locale="en" />);
-    const summary = [...element.querySelectorAll('[data-testid="runtime-summary"] .activity-metric')];
+    const summary = [...element.querySelectorAll('[data-testid="runtime-summary"] .activity-metric:not(.activity-metric--rate)')];
     expect(summary).toHaveLength(4);
     expect(summary[0].textContent).toContain('Active requests');
     expect(summary[0].textContent).toContain('2 requests');

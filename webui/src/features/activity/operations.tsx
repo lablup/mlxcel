@@ -1,13 +1,13 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 import React, { useId, useMemo, useState } from 'react';
 import type { ErrorCode, Operation, OperationKind, OperationState } from '../../api/types';
-import { Button, EmptyState, ErrorBanner, IconButton, ProgressBar, SmoothHeight, StatusBadge, Tooltip, type LifecycleState } from '../../design-system/primitives';
+import { Button, DataTable, EmptyState, IconButton, ProgressBar, SmoothHeight, StatusBadge, Timestamp, Tooltip, type DataTableColumn, type LifecycleState } from '../../design-system/primitives';
 import { formatBytes } from '../../design-system/format';
 import { useWebUiActions } from '../../state';
 import { isTerminal } from '../../state/observation';
 import { t, type Locale, type StringKey } from '../../i18n/catalog';
 import { Disclosure } from './disclosure';
-import { dateTime, operationProgress, relativeTime } from './format';
+import { dateTime, operationProgress } from './format';
 
 const KIND_KEYS: Record<OperationKind, StringKey> = {
   catalog_refresh: 'activity.kind.catalog_refresh',
@@ -69,28 +69,65 @@ function targetLabel(operation: Operation, names: ReadonlyMap<string, string>, l
 }
 
 type OperationsProps = { operations: ReadonlyMap<string, Operation>; names: ReadonlyMap<string, string>; locale: Locale; stale: boolean; now: number };
+type OperationRow = { operation: Operation; target: string | null };
+
+// Server time against client time: an event is never later than the instant the list renders
+// against, so a browser clock behind the server reads "just now" instead of a future time.
+const renderedAt = (operation: Operation, now: number): number => { const at = Date.parse(operation.updated_at); return Number.isFinite(at) ? Math.max(now, at) : now; };
+
+function operationColumns(locale: Locale, stale: boolean, now: number): DataTableColumn<OperationRow>[] {
+  return [
+    { id: 'operation', header: t(locale, 'activity.col.operation'), className: 'activity-operation-col-operation', render: ({ operation, target }) => <OperationCell operation={operation} target={target} locale={locale} /> },
+    { id: 'state', header: t(locale, 'activity.col.state'), className: 'activity-operation-col-state', render: ({ operation }) => <StateCell operation={operation} locale={locale} stale={stale} /> },
+    { id: 'updated', header: t(locale, 'activity.col.updated'), className: 'activity-operation-col-updated', render: ({ operation }) => <Timestamp value={operation.updated_at} locale={locale} now={renderedAt(operation, now)} /> },
+  ];
+}
 
 export function Operations({ operations, names, locale, stale, now }: OperationsProps): React.JSX.Element {
   const headingId = useId();
   // Every 2 s poll re-renders with a new `now`; sort and count only when the operations or locale change.
-  const { entries, counts } = useMemo(() => {
+  const { rows, counts } = useMemo(() => {
     const sorted = [...operations.values()].sort((a, b) => Number(isTerminal(a)) - Number(isTerminal(b)) || b.updated_at.localeCompare(a.updated_at));
-    return { entries: sorted, counts: t(locale, 'activity.operations.counts', { active: String(sorted.filter((operation) => !isTerminal(operation)).length), failed: String(sorted.filter((operation) => operation.state === 'failed').length) }) };
-  }, [operations, locale]);
+    return {
+      rows: sorted.map((operation) => ({ operation, target: targetLabel(operation, names, locale) })),
+      counts: t(locale, 'activity.operations.counts', { active: String(sorted.filter((operation) => !isTerminal(operation)).length), failed: String(sorted.filter((operation) => operation.state === 'failed').length) }),
+    };
+  }, [operations, names, locale]);
+  const columns = useMemo(() => operationColumns(locale, stale, now), [locale, stale, now]);
   return <section className="activity-operations-section" aria-labelledby={headingId}>
     <div className="activity-section-head">
       <h2 id={headingId}>{t(locale, 'activity.operations')}</h2>
       <p className="activity-counts" role="status" aria-live="polite">{counts}</p>
-      {entries.length > 0 ? <Tooltip content={t(locale, 'activity.session')}><IconButton icon="help" label={t(locale, 'activity.session_help')} /></Tooltip> : null}
+      {rows.length > 0 ? <Tooltip content={t(locale, 'activity.session')}><IconButton icon="help" label={t(locale, 'activity.session_help')} /></Tooltip> : null}
     </div>
-    <SmoothHeight animate={entries.some((operation) => !isTerminal(operation))}>{entries.length === 0
+    <SmoothHeight animate={rows.some(({ operation }) => !isTerminal(operation))}>{rows.length === 0
       ? <EmptyState title={t(locale, 'activity.operations.empty.title')} body={t(locale, 'activity.session')} />
-      : <ol className="activity-operations">{entries.map((operation) => <OperationRow key={operation.operation_id} operation={operation} target={targetLabel(operation, names, locale)} locale={locale} stale={stale} now={now} />)}</ol>}
+      : <div className="activity-operations"><DataTable columns={columns} rows={rows} getRowKey={({ operation }) => operation.operation_id} rowClassName={() => 'activity-operation'} ariaLabel={t(locale, 'activity.operations')} testId="activity-operations-table" overflowRegionLabel={t(locale, 'activity.operations')} /></div>}
     </SmoothHeight>
   </section>;
 }
 
-function OperationRow({ operation, target, locale, stale, now }: { operation: Operation; target: string | null; locale: Locale; stale: boolean; now: number }): React.JSX.Element {
+// What ran and on what, its download progress, and its identifiers behind a disclosure.
+function OperationCell({ operation, target, locale }: { operation: Operation; target: string | null; locale: Locale }): React.JSX.Element {
+  const progress = operation.progress;
+  const modelId = operation.target.target_kind === 'download' ? null : operation.target.model_id ?? null;
+  return <div className="activity-operation__cell">
+    <span className="activity-operation__kind">{operationKindLabel(operation.kind, locale)}</span>
+    {target === null ? null : <span className="activity-operation__target">{target}</span>}
+    {!isTerminal(operation) && operation.kind === 'download' ? <ProgressBar label={t(locale, 'activity.bytes')} value={operationProgress(operation)} detail={progress.total_bytes === null ? t(locale, 'activity.progress.indeterminate', { bytes: formatBytes(progress.completed_bytes, locale) }) : t(locale, 'activity.download_progress', { completed: formatBytes(progress.completed_bytes, locale), total: formatBytes(progress.total_bytes, locale) })} /> : null}
+    {/* Identifiers are diagnostics, not copy: they appear only inside this disclosure. */}
+    <Disclosure className="activity-disclosure activity-operation__details" summary={t(locale, 'activity.details')}>{() => <ul className="activity-raw-list">
+      <li><code>{t(locale, 'activity.details.operation_id', { id: operation.operation_id })}</code></li>
+      {modelId === null ? null : <li><code>{t(locale, 'activity.details.model_id', { id: modelId })}</code></li>}
+      {operation.error === null ? null : <li><code>{t(locale, 'activity.details.error_code', { code: operation.error.code })}</code></li>}
+      <li>{t(locale, 'activity.details.updated', { time: dateTime(operation.updated_at, locale) })}</li>
+    </ul>}</Disclosure>
+  </div>;
+}
+
+// The state badge, then what the reader can do or needs to know about it: cancel, the
+// cancellation in flight, or the localized reason it failed.
+function StateCell({ operation, locale, stale }: { operation: Operation; locale: Locale; stale: boolean }): React.JSX.Element {
   const actions = useWebUiActions();
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -99,24 +136,11 @@ function OperationRow({ operation, target, locale, stale, now }: { operation: Op
     setBusy(true); setFailed(false);
     try { await actions.cancelOperation(operation.operation_id); } catch { setFailed(true); } finally { setBusy(false); }
   };
-  const progress = operation.progress;
-  const modelId = operation.target.target_kind === 'download' ? null : operation.target.model_id ?? null;
-  return <li className="activity-operation">
-    <span className="activity-operation__kind">{operationKindLabel(operation.kind, locale)}</span>
-    {target === null ? null : <span className="activity-operation__target">{target}</span>}
+  return <div className="activity-operation__cell">
     <StatusBadge state={badgeState(operation)}>{operationStateLabel(operation.state, locale)}</StatusBadge>
-    <time className="activity-muted" dateTime={operation.updated_at}>{relativeTime(operation.updated_at, now, locale)}</time>
-    {!terminal && operation.kind === 'download' ? <ProgressBar label={t(locale, 'activity.bytes')} value={operationProgress(operation)} detail={progress.total_bytes === null ? t(locale, 'activity.progress.indeterminate', { bytes: formatBytes(progress.completed_bytes, locale) }) : t(locale, 'activity.download_progress', { completed: formatBytes(progress.completed_bytes, locale), total: formatBytes(progress.total_bytes, locale) })} /> : null}
+    {operation.state === 'failed' ? <><p className="activity-operation__reason">{errorLabel(operation.error, locale)}</p><p className="activity-note">{t(locale, 'activity.failure')}</p></> : null}
     {operation.state === 'cancelling' ? <span className="activity-muted" role="status">{t(locale, 'activity.cancelling')}</span> : null}
     {!terminal && operation.state !== 'cancelling' ? operation.cancellable ? <Button disabled={stale} busy={busy} onClick={() => { void cancel(); }}>{t(locale, 'activity.cancel')}</Button> : <span className="activity-muted">{t(locale, 'activity.cancel_unsupported')}</span> : null}
-    {/* Identifiers are diagnostics, not copy: they appear only inside this disclosure. */}
-    <Disclosure className="activity-disclosure activity-operation__details" summary={t(locale, 'activity.details')}>{() => <ul className="activity-raw-list">
-      <li><code>{t(locale, 'activity.details.operation_id', { id: operation.operation_id })}</code></li>
-      {modelId === null ? null : <li><code>{t(locale, 'activity.details.model_id', { id: modelId })}</code></li>}
-      {operation.error === null ? null : <li><code>{t(locale, 'activity.details.error_code', { code: operation.error.code })}</code></li>}
-      <li>{t(locale, 'activity.details.updated', { time: dateTime(operation.updated_at, locale) })}</li>
-    </ul>}</Disclosure>
-    {operation.state === 'failed' ? <ErrorBanner title={t(locale, 'activity.failure')} body={errorLabel(operation.error, locale)} /> : null}
-    {failed ? <ErrorBanner title={t(locale, 'activity.cancel_failed')} body={t(locale, 'activity.refresh')} /> : null}
-  </li>;
+    {failed ? <p className="activity-operation__reason" role="alert">{t(locale, 'activity.cancel_failed')}</p> : null}
+  </div>;
 }

@@ -47,7 +47,7 @@ export function formatBytes(bytes: number, locale: Locale): string {
 
 export function formatTokensPerSecond(value: number | null, locale: Locale): string {
   if (value === null) return t(locale, 'format.not_measured');
-  return `${numberFormat(locale, 1).format(value)} tokens/s`;
+  return t(locale, 'status.throughput.value', { value: numberFormat(locale, 1).format(value) });
 }
 
 const exactFormats = new Map<Locale, Intl.DateTimeFormat>();
