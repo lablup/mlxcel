@@ -12,8 +12,8 @@
     "gpu": "NVIDIA GB10, 580.178.04, 12.1",
     "host": "Linux 7.0.0-1019-nvidia aarch64",
     "cuda_toolkit": "Build cuda_13.0.r13.0/compiler.36424714_0",
-    "mlxcel_commit": "3da507f52d5b35eda25dc05e008bf56c55528a08",
-    "run_date_utc": "2026-11-28T16:57:25Z",
+    "mlxcel_commit": "efd82ff8dd1c392a57c9f80ba852a596391cd83d",
+    "run_date_utc": "2026-11-28T16:59:18Z",
     "gpu_lock": "/usr/local/bin/gpu-lock",
     "gpu_lock_kind": "unspecified"
   },
