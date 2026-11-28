@@ -2501,7 +2501,9 @@ jobs:
             "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
           chmod +x "$HOME/.local/bin/kind"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          python3 -m pip install pyyaml==6.0.2
+          # chart-testing-action exports VIRTUAL_ENV and puts its uv-built venv
+          # (no pip) first on PATH, so python3 is that venv; install with uv.
+          uv pip install pyyaml==6.0.2
 
       - name: helm lint
         run: |
