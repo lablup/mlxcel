@@ -504,3 +504,12 @@ License (https://developer.nvidia.com/ngc/nvidia-deep-learning-container-license
 The NVIDIA driver libraries (libcuda, libnvidia-ml, libnvidia-ptxjitcompiler)
 are not in either image; the NVIDIA container toolkit mounts them from the
 host at run time.
+
+LFM3
+----
+
+The LFM3 text backbone in src/models/lfm3.rs derives from mlx-vlm
+(https://github.com/Blaizzy/mlx-vlm, MIT project license) and its LFM3
+module, adapted from the LFM3 checkpoint reference implementation,
+Copyright 2026 The HuggingFace Team, licensed under the Apache License,
+Version 2.0 (mlx_vlm/models/lfm3/LICENSE).
