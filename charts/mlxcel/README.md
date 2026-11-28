@@ -21,6 +21,8 @@ Exactly one mode renders; any other combination fails `helm install` with a mess
 | Pre-populated volume | `model.name`, `model.source: pvc` | The snapshot must already be at `/models/<owner>/<name>`; the server starts offline and exits with an error if it is missing. |
 | Router | `router.enabled: true`, `router.modelsDir`, `router.modelsMax`, `model.name: ""` | `--models-dir` and `--models-max`; see `docs/server-features.md` in the repository. `HF_TOKEN` goes to the server here, since the router downloads (`POST /models`) and deletes (`DELETE /models`) models on request; with `model.hfToken` the chart therefore requires `apiKey.existingSecret`. |
 
+In `hf` mode the download step contacts the HuggingFace API on every pod start before it skips the files already present, so a HuggingFace outage or a cluster without internet access blocks a restart; switch to `model.source: pvc` once the volume is populated if that matters.
+
 `model.revision` is passed to the download only. The server resolves `/models/<owner>/<name>` without a revision, so changing `model.revision` on a volume that already holds the model does not fetch the new revision (files with the same names are skipped); delete the snapshot directory or use a new volume.
 
 The download initContainer uses the same image, and its binary links the NVIDIA driver library, so by default it gets the server's `resources` (and therefore the GPU runtime); kubelet hands the same device on to the server container. Set `model.download.useServerResources: false` and `model.download.resources` to change that.
@@ -41,7 +43,7 @@ The kernel cache refuses directories other users could write. The chart keeps it
 - Every container, the download initContainer included, runs as `65532:65532` with `fsGroup: 65532`, so volume roots are writable without an init `chown`. There is no root container and no values switch that adds one.
 - `/cache` itself is the trusted root, so a root-owned, group- or world-writable volume root is accepted (an emptyDir root is `2777 root:65532`; a `local` PV with `fsGroup` is `2775 root:65532`; kind's `local-path` hostPath PV is `777 root:root`). Everything below it is created `0700` by the server and owner-checked.
 - `fsGroupChangePolicy: OnRootMismatch` is the default. With `Always`, kubelet re-applies group write to everything on the volume at each mount (measured on kind: directories `2770`, entries `660`). Below the trusted root the cache accepts only directories and entries no group can write, so from the second pod on the cache would be refused with `CUDA kernel disk cache disabled` and every kernel compiled again (from the cache rules in the source; not observed with the server).
-- Do not share the cache volume, the pod's `fsGroup`, `runAsGroup` or `supplementalGroups` with a container or workload that runs as another uid. The cache's private-group check reads only the image's account files and cannot see such sharing.
+- Mount the cache volume into no other workload. Another uid that can write the volume root can only turn the cache off or cold, but a workload running as the same uid passes every owner check below the root and could plant compiled kernels the server loads; 65532 is also the default uid of distroless images. For the same reason do not reuse a cache PVC across releases you do not control. Group sharing (`fsGroup`, `runAsGroup`, `supplementalGroups`) does not open the cache while `MLXCEL_CACHE_TRUSTED_ROOT` is set, because everything below the root must be unwritable by its group, but keep those private to the pod anyway.
 
 `HF_HOME` and `HF_HUB_CACHE` point into the model volume (`/models/.huggingface`). With `HOME=/cache`, the model resolver would otherwise look for a HuggingFace cache snapshot under `/cache/.cache/huggingface/hub` before `/models`, without an owner check, so anyone able to write the cache volume could substitute the model.
 
@@ -66,7 +68,7 @@ The Deployment uses `strategy: Recreate` with one replica: a rolling update woul
 
 ## Security context
 
-The pod and every container satisfy the `restricted` Pod Security Standard: `runAsNonRoot`, uid and gid 65532, `seccompProfile: RuntimeDefault`, `allowPrivilegeEscalation: false`, all capabilities dropped, a read-only root filesystem, no service account token and no service link variables. The container security context is fixed; `podSecurityContext` can change the uid, gid and `fsGroup`, but a zero uid or `runAsNonRoot: false` fails rendering.
+The pod and every container satisfy the `restricted` Pod Security Standard: `runAsNonRoot`, uid and gid 65532, `seccompProfile: RuntimeDefault`, `allowPrivilegeEscalation: false`, all capabilities dropped, a read-only root filesystem, no service account token and no service link variables. The container security context is fixed; `podSecurityContext` can change the uid, gid and `fsGroup`, but a zero uid, gid or `fsGroup`, or `runAsNonRoot: false`, fails rendering.
 
 ## Testing
 

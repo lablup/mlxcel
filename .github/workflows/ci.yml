@@ -2440,26 +2440,6 @@ jobs:
           $lib | ForEach-Object { '{0} ({1:N1} MiB)' -f $_.FullName, ($_.Length / 1MB) }
 
   # ============================================================================
-  # Workflow lint (hosted)
-  # ============================================================================
-  # Every path filter used to list `.github/workflows/ci.yml`, so a workflow
-  # edit re-ran the heavy self-hosted jobs. The stated reason was to validate a
-  # CI change before merge, but it was aimed at the wrong failure.
-  #
-  # Workflow changes break in two ways. A schema or expression error makes
-  # GitHub reject the whole file and run nothing, so re-running heavy jobs
-  # catches nothing: the run just reports "This run likely failed because of a
-  # workflow file issue." That is not hypothetical, it happened on #1989 from a
-  # single invalid `permissions` key. And an error in a job's own script, which
-  # only running that job can catch, and which the `ci:full` label now opts
-  # into deliberately.
-  #
-  # This job covers the first class properly, in seconds, on a hosted runner.
-  # `actionlint` rejects the exact key that broke #1989 by name. The repository
-  # is clean against it, which took a `.github/actionlint.yaml` listing the
-  # self-hosted runner labels: without that, seven `runner-label` findings would
-  # have made this job red on arrival and therefore worthless.
-  # ============================================================================
   # Helm chart (hosted, no GPU)
   # ============================================================================
   # charts/mlxcel: helm lint, ct lint, helm template over the default and every
@@ -2521,6 +2501,26 @@ jobs:
           kind create cluster --name helm-chart --wait 120s
           scripts/ci/check_helm_chart_kind.sh charts/mlxcel
 
+  # ============================================================================
+  # Workflow lint (hosted)
+  # ============================================================================
+  # Every path filter used to list `.github/workflows/ci.yml`, so a workflow
+  # edit re-ran the heavy self-hosted jobs. The stated reason was to validate a
+  # CI change before merge, but it was aimed at the wrong failure.
+  #
+  # Workflow changes break in two ways. A schema or expression error makes
+  # GitHub reject the whole file and run nothing, so re-running heavy jobs
+  # catches nothing: the run just reports "This run likely failed because of a
+  # workflow file issue." That is not hypothetical, it happened on #1989 from a
+  # single invalid `permissions` key. And an error in a job's own script, which
+  # only running that job can catch, and which the `ci:full` label now opts
+  # into deliberately.
+  #
+  # This job covers the first class properly, in seconds, on a hosted runner.
+  # `actionlint` rejects the exact key that broke #1989 by name. The repository
+  # is clean against it, which took a `.github/actionlint.yaml` listing the
+  # self-hosted runner labels: without that, seven `runner-label` findings would
+  # have made this job red on arrival and therefore worthless.
   workflow-lint:
     name: workflow lint
     needs: changes

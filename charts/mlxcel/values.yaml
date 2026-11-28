@@ -89,8 +89,9 @@ models:
 # Kernel cache mounted at /cache (HOME; MLXCEL_CACHE_DIR=/cache/mlxcel).
 # The default emptyDir survives container restarts but not pod replacement
 # (a Recreate upgrade, eviction or rescheduling), so compiled CUDA kernels are
-# rebuilt on every new pod. Set existingClaim or size to keep them; do not share
-# that volume with workloads running as another uid.
+# rebuilt on every new pod. Set existingClaim or size to keep them. Mount that
+# volume into no other workload: one running as the same uid (65532 is also the
+# distroless default) passes the cache's owner checks and could plant kernels.
 cache:
   persistence:
     existingClaim: ""
@@ -121,9 +122,9 @@ priorityClassName: ""
 podAnnotations: {}
 podLabels: {}
 
-# Every container runs as this uid and gid; there is no root container. Keep
-# fsGroup and runAsGroup private to this pod: the kernel cache trusts its group
-# only while no other uid holds it.
+# Every container runs as this uid and gid; there is no root container. The
+# kernel cache owner-checks everything below /cache against this uid, so do not
+# reuse it for other workloads that can reach the cache volume.
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532

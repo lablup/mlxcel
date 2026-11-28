@@ -54,6 +54,11 @@ the Deployment so every install fails early with a readable message.
 {{- if or (not $sc.runAsUser) (eq (int $sc.runAsUser) 0) }}
 {{- fail "podSecurityContext.runAsUser must be a non-zero uid" }}
 {{- end }}
+{{- range $field := list "runAsGroup" "fsGroup" }}
+{{- if and (hasKey $sc $field) (eq (int (index $sc $field)) 0) }}
+{{- fail (printf "podSecurityContext.%s must not be 0 (the root group)" $field) }}
+{{- end }}
+{{- end }}
 {{- if .Values.router.enabled }}
 {{- if .Values.model.name }}
 {{- fail "router.enabled is true and model.name is set: router mode serves the models under router.modelsDir, so set model.name to \"\"" }}

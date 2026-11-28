@@ -171,6 +171,11 @@ FAILURE_CASES = [
         "runAsUser",
     ),
     (
+        "root group",
+        ["--set", "podSecurityContext.fsGroup=0", "--skip-schema-validation"],
+        "fsGroup",
+    ),
+    (
         "runAsNonRoot false",
         ["--set", "podSecurityContext.runAsNonRoot=false", "--skip-schema-validation"],
         "runAsNonRoot",
