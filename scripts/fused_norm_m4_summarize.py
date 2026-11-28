@@ -35,7 +35,10 @@ Arms, at bf16 and width 2048:
   graph        binary_vv + rms_norm, the second bar
 
 The fused kernel passes a shape when it is at or below the earlier fused time
-or below `graph`. The summary's `bar` rows carry both comparisons.
+or below `graph`. The summary's `bar` rows carry both comparisons, on the
+medians. Every arm of a capture runs in one process, so the `paired` row
+counts the captures in which the fused kernel was below that capture's own
+`binary_vv` + `rms_norm`.
 """
 
 from __future__ import annotations
@@ -93,6 +96,23 @@ def capture_medians(paths: list[str]) -> dict[tuple[str, int], list[float]]:
     return medians
 
 
+def captures_below_graph(paths: list[str], rows: int) -> tuple[int, int]:
+    """(captures with the fused kernel below its own graph pair, captures)."""
+    below = total = 0
+    for path in paths:
+        captures: dict[str, dict[str, float]] = {}
+        with open(path, newline="", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                key = arm_of(row)
+                if key is not None and key[1] == rows:
+                    captures.setdefault(row["label"], {})[key[0]] = float(row["median_us"])
+        for arms in captures.values():
+            if {"fused", "binary_vv", "rms_norm"} <= arms.keys():
+                total += 1
+                below += arms["fused"] < arms["binary_vv"] + arms["rms_norm"]
+    return below, total
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--before", required=True)
@@ -110,7 +130,7 @@ def main() -> int:
 
     failed = 0
     with open(args.out, "w", newline="", encoding="utf-8") as fh:
-        out = csv.writer(fh)
+        out = csv.writer(fh, lineterminator="\n")
         out.writerow(["record", "rows", "name", "captures", "median_us", "min_us", "max_us", "verdict"])
         for rows in ROWS:
             for arm in arms:
@@ -128,6 +148,8 @@ def main() -> int:
             verdict = "pass" if below_earlier or below_graph else "miss"
             failed += verdict == "miss"
             out.writerow(["bar", rows, "either", "", f"{fused:.3f}", "", "", verdict])
+            below, total = captures_below_graph(args.sets, rows)
+            out.writerow(["paired", rows, "fused_below_graph", total, "", "", "", f"{below} of {total}"])
             print(f"rows={rows:5d} fused={fused:8.3f} oxide={statistics.median(now[('oxide', rows)]):8.3f} "
                   f"before_3510={earlier:8.3f} graph={graph:8.3f} {verdict}")
     return 2 if failed else 0
