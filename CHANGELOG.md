@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- The MLX pin advances from `fc344c98` to `5a48f9cc`, the head of upstream `main` on 2026-11-28 (87 commits, past the v0.32.5 release and the 0.33.0 version bump). The CPU quantized-matmul overlay (#2248) is retired because upstream now accumulates in float (ml-explore/mlx#4879); 24 Metal and CUDA overlays are rebased, among them the CUDA row-reduce, SDPA (sliding-window support from #4927) and `qmm_sm80` (128-row tile from #4851) files; and the ROCm overlay follows upstream's split of `mlx/compile.cpp`. On M5, MLX now quantizes the activations of large affine quantized matmuls to int8 by default (#4802, `MLX_ENABLE_INT8_QMM=0` turns it off). See `docs/mlxcelverse/mlx-pin-2026-11-28.md`.
+
 ## [v0.9.0-beta.3] - 2026-11-28
 
 ### Added

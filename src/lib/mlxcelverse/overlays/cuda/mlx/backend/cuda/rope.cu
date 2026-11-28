@@ -1,5 +1,5 @@
 // Copyright © 2025 Apple Inc.
-// Modified from upstream MLX fc344c986c4169d99f76b5d95ae6b4a58a359a63 mlx/backend/cuda/rope.cu
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/rope.cu
 // Modified by mlxcel: a broadcast input (a zero stride on an axis longer than
 // one, as `tile` and `broadcast_to` produce) is copied into a dense output and
 // rotated there. Upstream rotates a donatable input in place and otherwise
@@ -264,6 +264,11 @@ void RoPE::eval_gpu(
   auto& in = inputs[0];
   auto& offset = inputs[1];
   auto& out = outputs[0];
+
+  if (in.size() == 0) {
+    out.set_data(cu::malloc_async(0, encoder));
+    return;
+  }
 
   cuda::std::array<int64_t, 4> strides;
   cuda::std::array<int64_t, 4> out_strides;

@@ -14,7 +14,7 @@
 // one 2D weight into rows in QuantizedMatmul so batched decode reads the
 // weight once instead of once per batch entry (lablup/mlxcel#2690).
 //
-// Modified from upstream MLX 243bdf09c0cccbb85ca6a686dab3cc0102cf1f7e mlx/backend/cuda/quantized/quantized.cpp
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/quantized/quantized.cpp
 //
 // Between 81ba1c6a and 59d600b5e upstream touched this file in
 // ml-explore/mlx#4507, plumbing `global_scale` into GatherQMM::eval_gpu for
@@ -30,6 +30,7 @@
 #include "mlx/backend/cuda/gemms/grouped_gemm.h"
 #include "mlx/backend/cuda/quantized/qmm/qmm.h"
 #include "mlx/backend/cuda/quantized/quantized_utils.h"
+#include "mlx/backend/gpu/copy.h"
 #include "mlx/dtype_utils.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/primitives.h"
@@ -179,6 +180,19 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   nvtx3::scoped_range r("QuantizedMatmul::eval_gpu");
   auto& s = stream();
   auto& encoder = cu::get_command_encoder(s);
+
+  if (out.size() == 0) {
+    out.set_data(cu::malloc_async(0, encoder));
+    return;
+  }
+
+  // Return 0s if x is empty
+  if (inputs[0].size() == 0) {
+    array zero(0, out.dtype());
+    encoder.add_temporary(zero);
+    fill_gpu(zero, out, s);
+    return;
+  }
 
   // Ensure row-contiguous inputs so that all dispatch paths can accept them.
   // Without this, 3D batched weights (e.g. MLA embed_q [heads, latent, packed])
@@ -423,6 +437,19 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   nvtx3::scoped_range r("GatherQMM::eval_gpu");
   auto& s = stream();
   auto& encoder = cu::get_command_encoder(s);
+
+  if (out.size() == 0) {
+    out.set_data(cu::malloc_async(0, encoder));
+    return;
+  }
+
+  // Return 0s if x is empty
+  if (inputs[0].size() == 0) {
+    array zero(0, out.dtype());
+    encoder.add_temporary(zero);
+    fill_gpu(zero, out, s);
+    return;
+  }
 
   array x = ensure_row_contiguous(inputs[0], encoder, s);
   const array& w = inputs[1];
@@ -692,6 +719,12 @@ void fast::Quantize::eval_gpu(
   nvtx3::scoped_range r("Quantize::eval_gpu");
   auto& s = stream();
   auto& enc = cu::get_command_encoder(s);
+  if (inputs[0].size() == 0) {
+    for (auto& out : outputs) {
+      out.set_data(cu::malloc_async(out.nbytes(), enc));
+    }
+    return;
+  }
   if (dequantize_) {
     auto wq = ensure_row_contiguous(inputs[0], enc, s);
     auto scales = ensure_row_contiguous(inputs[1], enc, s);

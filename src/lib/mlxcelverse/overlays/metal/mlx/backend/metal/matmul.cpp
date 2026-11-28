@@ -1,6 +1,6 @@
 // Copyright © 2024 Apple Inc.
 // Patched by mlxcel: few-row dense products keep GEMV on GPU generations 13/14.
-// Modified from upstream MLX 7ca40033132dae444d45f7fc3daae57e24c13f6c mlx/backend/metal/matmul.cpp
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/metal/matmul.cpp
 //
 // Why it exists (lablup/mlxcel#2587). Generation 15 and later send a dense
 // float16/bfloat16 product with M >= 2 rows to `gemv_wide`. Older generations
@@ -1256,7 +1256,17 @@ void gemv_axbpy(
   std::ostringstream kname;
 
   if (transpose_mat) {
-    if (in_vector_len >= 8192 && out_vector_len >= 2048) {
+    // Specialized kernel for very small outputs
+    tn = out_vector_len < tn ? 1 : tn;
+
+    // A long K with few outputs launches too few simdgroups to fill the GPU,
+    // so split K or use smaller threadgroups
+    bool large_mat = in_vector_len >= 8192 && out_vector_len >= 2048;
+    size_t n_simdgroups =
+        batch_size_out * ceildiv(out_vector_len, (large_mat ? 8 : 4) * tn);
+    bool few_simdgroups = tn == 4 && in_vector_len >= 256 && n_simdgroups < 128;
+
+    if (large_mat && !few_simdgroups) {
       sm = 4;
       sn = 8;
     } else {
@@ -1264,16 +1274,18 @@ void gemv_axbpy(
       sn = 4;
     }
 
-    if (out_vector_len >= 2048) {
+    if (few_simdgroups && out_vector_len < 1024) {
+      bm = 4;
+      bn = 2;
+    } else if (few_simdgroups && large_mat) {
+      bn = 8;
+    } else if (out_vector_len >= 2048) {
       bn = 16;
     } else if (out_vector_len >= 512) {
       bn = 4;
     } else {
       bn = 2;
     }
-
-    // Specialized kernel for very small outputs
-    tn = out_vector_len < tn ? 1 : tn;
 
     n_out_per_tgp = bn * sn * tn;
     kname << "gemv_t_" << type_to_name(out);
@@ -2991,6 +3003,11 @@ void GatherMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& lhs_indices = inputs[2];
   auto& rhs_indices = inputs[3];
 
+  if (out.size() == 0) {
+    out.set_data(allocator::malloc(0));
+    return;
+  }
+
   // Return 0s if either input is empty
   if (a.size() == 0 || b.size() == 0) {
     array zero = array(0, a.dtype());
@@ -3215,6 +3232,19 @@ void SegmentedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& b = inputs[1];
   auto& segments = inputs[2];
 
+  if (out.size() == 0) {
+    out.set_data(allocator::malloc(0));
+    return;
+  }
+
+  // Return 0s if either input is empty
+  if (a.size() == 0 || b.size() == 0) {
+    array zero = array(0, a.dtype());
+    fill_gpu(zero, out, s);
+    metal::get_command_encoder(s).add_temporary(std::move(zero));
+    return;
+  }
+
   out.set_data(allocator::malloc(out.nbytes()));
 
   // Extract shapes from inputs.
@@ -3223,6 +3253,10 @@ void SegmentedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   int K = a.shape(-1);
 
   segmented_mm(a, b, segments, out, M, N, K, d, s);
+}
+
+void GroupedMM::eval_gpu(const std::vector<array>&, array&) {
+  throw std::runtime_error("[GroupedMM::eval_gpu] Metal grouped_mm NYI.");
 }
 
 } // namespace mlx::core

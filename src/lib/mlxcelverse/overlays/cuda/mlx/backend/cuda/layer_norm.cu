@@ -1,12 +1,9 @@
 // Copyright © 2025 Apple Inc.
-// Modified from upstream MLX 7ca40033132dae444d45f7fc3daae57e24c13f6c mlx/backend/cuda/layer_norm.cu
-// Modified by mlxcel: BlockBroadcastReduce::Reduce synchronizes the block
-// after reading its shared partials, so a kernel that reduces twice through
-// one buffer (layer_norm: mean then variance; layer_norm_vjp: mean then the
-// three factors through a union) cannot overwrite a slot another warp has
-// not read yet (lablup/mlxcel#2696). The tail branch of layer_norm_vjp's
-// second reduction indexes its per-thread vectors by in-vector offset
-// (lablup/mlxcel#2759).
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/layer_norm.cu
+// Modified by mlxcel: the tail branch of layer_norm_vjp's second reduction
+// indexes its per-thread vectors by in-vector offset (lablup/mlxcel#2759).
+// The BlockBroadcastReduce::Reduce block sync this overlay used to add
+// (lablup/mlxcel#2696) is upstream as ml-explore/mlx#4866.
 
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/kernel_utils.cuh"
@@ -49,10 +46,10 @@ struct BlockBroadcastReduce {
     block.sync();
     x = warp.thread_rank() < warp.meta_group_size() ? temp[warp.thread_rank()]
                                                     : init_value;
-    // lablup/mlxcel#2696: every warp must finish reading `temp` before any
-    // warp's next reduction through the same storage writes its partial.
+    x = cg::reduce(warp, x, op);
+    // All warps must finish reading temp before the next reduction writes it.
     block.sync();
-    return cg::reduce(warp, x, op);
+    return x;
   }
 
   __device__ T Sum(const T& input) {
@@ -245,6 +242,11 @@ void LayerNorm::eval_gpu(
   auto& out = outputs[0];
   auto& encoder = cu::get_command_encoder(s);
 
+  if (out.size() == 0) {
+    out.set_data(cu::malloc_async(0, encoder));
+    return;
+  }
+
   // Make sure that the last dimension is contiguous.
   auto set_output = [&s, &out, &encoder](const array& x) {
     bool no_copy = x.flags().contiguous && x.strides()[x.ndim() - 1] == 1;
@@ -310,6 +312,16 @@ void LayerNormVJP::eval_gpu(
   nvtx3::scoped_range r("LayerNormVJP::eval_gpu");
   auto& s = stream();
   auto& encoder = cu::get_command_encoder(s);
+
+  // Return 0s if the input is empty
+  if (inputs[0].size() == 0) {
+    array zero(0, outputs[0].dtype());
+    for (auto& out : outputs) {
+      fill_gpu(zero, out, s);
+    }
+    encoder.add_temporary(std::move(zero));
+    return;
+  }
 
   // Ensure row contiguity. We could relax this step by checking that the array
   // is contiguous (no broadcasts or holes) and that the input strides are the
@@ -378,6 +390,11 @@ void LayerNormVJP::eval_gpu(
     ReductionPlan plan(
         ReductionOpType::ContiguousStridedReduce, {n_rows}, {axis_size});
     col_reduce(encoder, g, gb, Reduce::ReduceType::Sum, {0}, plan);
+  } else {
+    gb.set_data(cu::malloc_async(gb.nbytes(), encoder));
+  }
+  if (!has_w) {
+    gw.set_data(cu::malloc_async(gw.nbytes(), encoder));
   }
 
   // Insert dependency if `g` was donated

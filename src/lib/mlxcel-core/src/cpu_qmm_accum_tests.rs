@@ -16,11 +16,12 @@
 //!
 //! Without Accelerate's SIMD header (every Linux build, x86 macOS), MLX's
 //! `simd::max_size` is 1 and every quantized matmul on the CPU stream runs the
-//! scalar loops in `mlx/backend/cpu/quantized.cpp`. Upstream they keep the
+//! scalar loops in `mlx/backend/cpu/quantized.cpp`. Upstream used to keep the
 //! running sum in the activation type, so a bf16 projection summed its 2048
-//! products in an 8-bit mantissa. The overlay in
-//! `src/lib/mlxcelverse/overlays/cpu/mlx/backend/cpu/quantized.cpp` accumulates in
-//! f32 and rounds once on store.
+//! products in an 8-bit mantissa. mlxcel carried a CPU overlay that
+//! accumulated in f32 until upstream did the same (ml-explore/mlx#4803 for
+//! affine, #4879 for the fp formats); the overlay was retired at MLX pin
+//! 5a48f9cc and these tests now guard the upstream loops.
 //!
 //! Each case runs on the CPU stream against a host f64 reference built from
 //! the exact values the device holds (activations, scales and biases read back
