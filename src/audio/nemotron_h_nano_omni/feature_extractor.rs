@@ -595,4 +595,30 @@ mod tests {
         assert_eq!(features.len(), frames * extractor.num_mel_bins());
         assert!(features.iter().all(|value| value.is_finite()));
     }
+
+    /// The mlx-audio opt-in swaps the periodic Hann window for the symmetric
+    /// one (denominator `win_length - 1`, last tap back at zero); the default
+    /// stays periodic, so Nemotron-H Nano Omni features do not move.
+    #[test]
+    fn mlx_audio_stft_uses_a_symmetric_window_and_the_default_stays_periodic() {
+        let cfg = make_config();
+        let pad = (cfg.n_fft - cfg.win_length) / 2;
+        let last = pad + cfg.win_length - 1;
+        let periodic = NemotronOmniFeatureExtractor::new(&cfg);
+        let symmetric = NemotronOmniFeatureExtractor::new(&cfg).with_mlx_audio_stft();
+        assert!(!periodic.mlx_audio_frames);
+        assert!(symmetric.mlx_audio_frames);
+        assert!(periodic.window[last] > 1e-5, "periodic tap n-1 is not zero");
+        assert!(
+            symmetric.window[last].abs() < 1e-6,
+            "symmetric tap n-1 is zero"
+        );
+        assert_eq!(periodic.window[pad], 0.0);
+        assert_eq!(symmetric.window[pad], 0.0);
+        let mid = pad + cfg.win_length / 2;
+        let expected = (0.5
+            - 0.5 * (2.0 * PI * (cfg.win_length / 2) as f64 / (cfg.win_length - 1) as f64).cos())
+            as f32;
+        assert!((symmetric.window[mid] - expected).abs() < 1e-6);
+    }
 }
