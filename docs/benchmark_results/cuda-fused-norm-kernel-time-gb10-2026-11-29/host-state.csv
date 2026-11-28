@@ -1,0 +1,3 @@
+stage,started_utc,ended_utc,load1_start,load1_end,exit_status,busy_samples,idle
+issue3518-s3,2026-11-28T17:47:51Z,2026-11-28T17:48:18Z,20.08,20.79,0,0,true
+issue3518-s4,2026-11-28T17:48:23Z,2026-11-28T17:48:51Z,20.73,21.04,0,0,true

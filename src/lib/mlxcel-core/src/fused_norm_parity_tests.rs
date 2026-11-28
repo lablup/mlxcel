@@ -692,3 +692,7 @@ fn fused_add_rms_norm_keeps_the_rocm_graph_sign_of_zero() {
 // CUDA: byte-identical to the graph for every dtype pair and dim (#3510).
 #[path = "fused_norm_parity_tests/cuda_byte_identity.rs"]
 mod cuda_byte_identity;
+
+// The launcher and the eligibility check refuse a non-float dtype (#3518).
+#[path = "fused_norm_parity_tests/dtype_guard.rs"]
+mod dtype_guard;

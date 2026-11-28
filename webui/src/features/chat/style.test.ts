@@ -12,7 +12,7 @@ const css = read('./chat.css');
 
 describe('chat shared theme authority', () => {
   it('reads real stylesheets', () => {
-    expect(tokens).toContain('--mx-space-1');
+    expect(tokens).toContain('--mx-padding-1');
     expect(css).toMatch(/var\(--/);
   });
 

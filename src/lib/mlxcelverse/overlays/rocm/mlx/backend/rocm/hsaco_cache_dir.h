@@ -26,6 +26,23 @@
 // program linking MLX gets it, not only mlxcel and mlxcel-server. Include this
 // header after the backend's own headers: on Windows it brings in <windows.h>
 // through hsaco_cache_dir_win.h, which holds the Windows half of these functions.
+//
+// Two rules accept a directory the walk would refuse, such as a container
+// volume root the process cannot chmod (lablup/mlxcel#3527, POSIX only, the
+// rules of the CUDA overlay's #3503):
+//
+// - Rule 1, no opt-in. A component that its group can write, and others
+//   cannot, passes when that group is the trusted gid handed over through
+//   set_hsaco_cache_trusted_group. mlxcel's binaries pass the effective gid only
+//   when mlxcel-core's private_group.rs proves from /etc/nsswitch.conf,
+//   /etc/group and /etc/passwd that no other account is in it. The proof does
+//   not see a group granted another way (a pod's fsGroup, runAsGroup or
+//   supplementalGroups given to a container that runs as another uid, an NFS
+//   export where another host uses the gid); such a member can write the
+//   accepted component and swap what is below it, also while the process runs.
+// - Rule 2, opt-in. MLXCEL_CACHE_TRUSTED_ROOT names an ancestor of the cache
+//   directory; hsaco_cache_dir_trust.h holds the descent that replaces the walk
+//   below it, and its threat model.
 
 #pragma once
 
@@ -49,6 +66,8 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#include "mlx/backend/rocm/hsaco_cache_dir_trust.h"
 #endif
 
 namespace mlx::core::rocm {
@@ -65,7 +84,12 @@ struct HsacoCacheEnv {
 struct HsacoCacheDir {
   std::filesystem::path dir;
   std::string refusal;
+  // Why MLXCEL_CACHE_TRUSTED_ROOT was ignored, for its own notice (POSIX).
+  std::string ignored;
 };
+
+// "No trusted group": every group-writable component is refused.
+inline constexpr std::int64_t kNoHsacoCacheTrustedGroup = -1;
 
 // One path component, as the POSIX trust check sees it.
 struct CacheDirComponent {
@@ -73,6 +97,7 @@ struct CacheDirComponent {
   bool is_directory;
   std::uint32_t uid;
   std::uint32_t mode;
+  std::uint32_t gid;
 };
 
 // Where the cache goes: `base` is the directory the user or the home directory
@@ -181,14 +206,16 @@ inline std::filesystem::path deepest_existing_ancestor(
 // not. Whoever can write a component, or replace it through a parent they can
 // write, can plant kernels, so each component must be owned by `euid` or by root
 // and must not be group- or other-writable, unless it is root-owned with the
-// sticky bit set (/tmp). A symlink is refused: canonicalizing resolved every
-// link, so one seen here was swapped in since. `leaf` is the cache directory
-// itself, which must be a directory. Pure, so a different owner is testable
-// without a second account.
+// sticky bit set (/tmp), or only its group can write it besides the owner and
+// that group is `trusted_gid` (Rule 1 of #3527; kNoHsacoCacheTrustedGroup for
+// none). A symlink is refused: canonicalizing resolved every link, so one seen
+// here was swapped in since. `leaf` is the cache directory itself, which must be
+// a directory. Pure, so a different owner is testable without a second account.
 inline const char* cache_component_refusal(
     const CacheDirComponent& c,
     std::uint32_t euid,
-    bool leaf) {
+    bool leaf,
+    std::int64_t trusted_gid = kNoHsacoCacheTrustedGroup) {
   if (c.is_symlink) {
     return "is a symbolic link";
   }
@@ -198,8 +225,11 @@ inline const char* cache_component_refusal(
   if (c.uid != euid && c.uid != 0) {
     return "is not owned by the current user";
   }
-  const bool shared_write = (c.mode & 0022) != 0;
   const bool root_sticky = c.uid == 0 && (c.mode & 01000) != 0;
+  const bool group_trusted =
+      trusted_gid >= 0 && static_cast<std::int64_t>(c.gid) == trusted_gid;
+  const bool shared_write =
+      (c.mode & 0002) != 0 || ((c.mode & 0020) != 0 && !group_trusted);
   if (shared_write && !root_sticky) {
     return "is group- or other-writable";
   }
@@ -246,11 +276,26 @@ inline HsacoCacheEnv hsaco_cache_env_from_process() {
   return {read("MLX_HSACO_CACHE_DIR"), read("MLXCEL_CACHE_DIR"), home};
 }
 
+// MLXCEL_CACHE_TRUSTED_ROOT, or an empty path when unset or empty (#3527).
+inline std::filesystem::path hsaco_cache_trusted_root_from_process() {
+  const char* value = std::getenv("MLXCEL_CACHE_TRUSTED_ROOT");
+  return (value && *value) ? std::filesystem::path(value)
+                           : std::filesystem::path();
+}
+
 // Create each missing component of the absolute `dir` with mode 0700. Existing
 // components are left as they are: cache_dir_is_trusted decides whether they
 // are acceptable. False when a component can neither be created nor found as a
-// directory.
+// directory. [#3527] Below a directory pinned under a trusted root they are
+// created through its descriptor, and a pinned directory itself exists, so
+// nothing is created by a path that may lead elsewhere by now.
 inline bool make_private_directories(const std::filesystem::path& dir) {
+  if (hsaco_cache_dir_is_pinned(dir)) {
+    return true;
+  }
+  if (const auto ref = hsaco_cache_entry_ref(dir); ref.dir_fd != AT_FDCWD) {
+    return make_private_directories_at(ref.dir_fd, ref.name);
+  }
   std::filesystem::path partial;
   for (const auto& part : dir) {
     partial /= part;
@@ -270,12 +315,13 @@ inline bool make_private_directories(const std::filesystem::path& dir) {
 // (trusting the leaf alone is not enough, since the owner of a parent can
 // rename the leaf away and put their own in its place). On success `resolved`
 // holds the canonical path, which callers use from then on. On failure `reason`
-// names the offending component.
+// names the offending component. `trusted_gid` is Rule 1's group.
 inline bool cache_dir_is_trusted(
     const std::filesystem::path& dir,
     std::uint32_t euid,
     std::filesystem::path& resolved,
-    std::string& reason) {
+    std::string& reason,
+    std::int64_t trusted_gid = kNoHsacoCacheTrustedGroup) {
   std::error_code error;
   auto canonical = std::filesystem::canonical(dir, error);
   if (error) {
@@ -293,8 +339,10 @@ inline bool cache_dir_is_trusted(
         S_ISLNK(st.st_mode),
         S_ISDIR(st.st_mode),
         static_cast<std::uint32_t>(st.st_uid),
-        static_cast<std::uint32_t>(st.st_mode)};
-    if (const char* refusal = cache_component_refusal(view, euid, leaf)) {
+        static_cast<std::uint32_t>(st.st_mode),
+        static_cast<std::uint32_t>(st.st_gid)};
+    if (const char* refusal =
+            cache_component_refusal(view, euid, leaf, trusted_gid)) {
       reason = component.string() + " " + refusal;
       return false;
     }
@@ -336,14 +384,15 @@ struct CacheFd {
 // the group-write bit is cleared through the descriptor on a directory `euid`
 // owns, which is what a umask of 002 leaves behind. Other-write is not something
 // a umask explains: that directory is left as it is and refused. Returns an
-// invalid descriptor with `reason` set on refusal.
+// invalid descriptor with `reason` set on refusal. `trusted_gid` is Rule 1's.
 inline CacheFd open_owned_component(
     int parent,
     const std::string& name,
     const std::filesystem::path& shown,
     bool repair,
     std::uint32_t euid,
-    std::string& reason) {
+    std::string& reason,
+    std::int64_t trusted_gid) {
   if (::mkdirat(parent, name.c_str(), 0700) != 0 && errno != EEXIST) {
     reason = shown.string() + " cannot be created";
     return CacheFd();
@@ -380,8 +429,10 @@ inline CacheFd open_owned_component(
       false,
       S_ISDIR(st.st_mode),
       static_cast<std::uint32_t>(st.st_uid),
-      static_cast<std::uint32_t>(st.st_mode)};
-  if (const char* refusal = cache_component_refusal(view, euid, true)) {
+      static_cast<std::uint32_t>(st.st_mode),
+      static_cast<std::uint32_t>(st.st_gid)};
+  if (const char* refusal =
+          cache_component_refusal(view, euid, true, trusted_gid)) {
     reason = shown.string() + " " + refusal;
     return CacheFd();
   }
@@ -403,17 +454,60 @@ inline CacheFd open_owned_component(
 // nothing above the root is touched. ~/.cache/mlxcel may itself be a symlink (to
 // a larger disk, say): the Rust side creates that directory too, so the link is
 // judged by its target, which is not repaired.
+//
+// [#3527] `trust` carries Rule 1's gid, used by every check here, and Rule 2's
+// MLXCEL_CACHE_TRUSTED_ROOT. A valid trusted root replaces all of the above by
+// the descent of hsaco_cache_dir_trust.h, taken on the path as given before
+// anything is resolved, created or repaired; an unusable one is reported in
+// `ignored` and the walk applies.
+struct HsacoCacheTrust {
+  std::int64_t trusted_gid = kNoHsacoCacheTrustedGroup;
+  std::filesystem::path trusted_root;
+  // Kept across architectures by the caller; nullptr for a one-off call.
+  HsacoTrustedParent* parent = nullptr;
+};
+
 inline HsacoCacheDir resolve_hsaco_cache_dir(
     const HsacoCacheEnv& env,
     std::string_view version,
     std::string_view arch,
-    std::uint32_t euid) {
+    std::uint32_t euid,
+    const HsacoCacheTrust& trust = HsacoCacheTrust()) {
   HsacoCacheDir result;
   result.refusal = hsaco_env_refusal(env);
   if (!result.refusal.empty()) {
     return result;
   }
   const HsacoCacheLayout layout = hsaco_cache_layout(env, version, arch);
+  const std::int64_t trusted_gid = trust.trusted_gid;
+
+  {
+    HsacoTrustedParent local;
+    HsacoTrustedParent& held = trust.parent != nullptr ? *trust.parent : local;
+    bool below_root = held.decided();
+    if (!below_root && !trust.trusted_root.empty()) {
+      HsacoTrustedRoot root;
+      if (resolve_hsaco_trusted_root(
+              trust.trusted_root,
+              hsaco_cache_path(env, version, arch),
+              root,
+              result.ignored)) {
+        below_root = true;
+        open_hsaco_trusted_parent(root, euid, held);
+      }
+    }
+    if (below_root) {
+      std::filesystem::path dir;
+      if (open_hsaco_arch_below_parent(
+              held, std::string(arch), euid, dir, result.refusal)) {
+        result.dir = std::move(dir);
+      }
+      if (trust.parent == nullptr && local.fd >= 0) {
+        ::close(local.fd);
+      }
+      return result;
+    }
+  }
 
   // Everything a walk starts from; for the home default, the root itself is
   // examined without following a link, so normalize only its parent.
@@ -431,7 +525,11 @@ inline HsacoCacheDir resolve_hsaco_cache_dir(
 
   std::filesystem::path resolved;
   if (!cache_dir_is_trusted(
-          deepest_existing_ancestor(start), euid, resolved, result.refusal)) {
+          deepest_existing_ancestor(start),
+          euid,
+          resolved,
+          result.refusal,
+          trusted_gid)) {
     return result;
   }
   if (!make_private_directories(start)) {
@@ -455,13 +553,15 @@ inline HsacoCacheDir resolve_hsaco_cache_dir(
           base,
           /*repair=*/true,
           euid,
-          result.refusal);
+          result.refusal,
+          trusted_gid);
       if (root.fd < 0) {
         return result;
       }
     }
   }
-  if (!cache_dir_is_trusted(base, euid, resolved, result.refusal)) {
+  if (!cache_dir_is_trusted(
+          base, euid, resolved, result.refusal, trusted_gid)) {
     return result;
   }
 
@@ -479,13 +579,15 @@ inline HsacoCacheDir resolve_hsaco_cache_dir(
         shown,
         /*repair=*/!layout.explicit_override,
         euid,
-        result.refusal);
+        result.refusal,
+        trusted_gid);
     if (next.fd < 0) {
       return result;
     }
     current = std::move(next);
   }
-  if (!cache_dir_is_trusted(shown, euid, resolved, result.refusal)) {
+  if (!cache_dir_is_trusted(
+          shown, euid, resolved, result.refusal, trusted_gid)) {
     return result;
   }
   result.dir = std::move(resolved);
@@ -498,13 +600,18 @@ inline HsacoCacheDir resolve_hsaco_cache_dir(
 // restored backup or an earlier umask. The file is opened without following a
 // symlink (O_NONBLOCK so a FIFO cannot block the open) and checked through the
 // descriptor, so the file read is the file checked. A short read is a miss.
+// [#3527] An entry of a directory pinned under a trusted root is opened through
+// that directory's descriptor, not by its path.
 inline bool read_trusted_cache_entry(
     const std::filesystem::path& path,
     std::string& contents,
     std::uint32_t euid = cache_current_euid()) {
   contents.clear();
-  CacheFd guard(
-      ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+  const auto entry = hsaco_cache_entry_ref(path);
+  CacheFd guard(::openat(
+      entry.dir_fd,
+      entry.name.c_str(),
+      O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
   if (guard.fd < 0) {
     return false;
   }
@@ -556,6 +663,8 @@ inline std::atomic<std::uint64_t>& cache_publish_counter() {
 // A name already taken moves on to the next counter: a process killed mid-publish
 // leaves an orphan, and a later process with the same pid would otherwise fail on
 // it and recompile the module on every run. The orphan itself is left in place.
+// [#3527] In a directory pinned under a trusted root the temporary is created,
+// renamed and removed through its descriptor (hsaco_cache_entry_ref).
 inline bool publish_cache_entry(
     const std::filesystem::path& path,
     const char* data,
@@ -586,10 +695,15 @@ inline bool publish_cache_entry(
 #else
   constexpr int kMaxNameAttempts = 64;
   int fd = -1;
+  HsacoCacheEntryRef tmp_ref{AT_FDCWD, {}};
   for (int attempt = 0; attempt < kMaxNameAttempts; ++attempt) {
     tmp = temporary();
-    fd = ::open(
-        tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    tmp_ref = hsaco_cache_entry_ref(tmp);
+    fd = ::openat(
+        tmp_ref.dir_fd,
+        tmp_ref.name.c_str(),
+        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+        0600);
     if (fd >= 0 || errno != EEXIST) {
       break;
     }
@@ -613,7 +727,19 @@ inline bool publish_cache_entry(
   if (::close(fd) != 0) {
     written = false;
   }
+  const auto path_ref = hsaco_cache_entry_ref(path);
+  if (written &&
+      ::renameat(
+          tmp_ref.dir_fd,
+          tmp_ref.name.c_str(),
+          path_ref.dir_fd,
+          path_ref.name.c_str()) == 0) {
+    return true;
+  }
+  ::unlinkat(tmp_ref.dir_fd, tmp_ref.name.c_str(), 0);
+  return false;
 #endif
+#if defined(_WIN32)
   std::error_code error;
   if (written) {
     std::filesystem::rename(tmp, path, error);
@@ -623,6 +749,7 @@ inline bool publish_cache_entry(
   }
   std::filesystem::remove(tmp, error);
   return false;
+#endif
 }
 
 } // namespace mlx::core::rocm

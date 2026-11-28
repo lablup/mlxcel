@@ -27,8 +27,8 @@
     "compile_options": 0,
     "payload_kind": "ptx",
     "payload_name": "cuda_oxide_fused_norm.ptx",
-    "payload_bytes": 79488,
-    "payload_sha256": "ed470a19c4848893a680223db9c6861363c4cb180a5c229a63307afc305357f4",
+    "payload_bytes": 122792,
+    "payload_sha256": "fb873d30443256e61b5cdcabbb6a0b0189531c19a2d52968f0c16e4b2b795d0f",
     "entries": [
       {
         "kind": 1,
@@ -93,6 +93,12 @@
       {
         "kind": 2,
         "kind_name": "device-function",
+        "symbol": "<cuda_oxide_fused_norm::Bf16Conv as cuda_oxide_fused_norm::Conv<u16>>::from_bits",
+        "has_metadata": false
+      },
+      {
+        "kind": 2,
+        "kind_name": "device-function",
         "symbol": "<cuda_oxide_fused_norm::Bf16Conv as cuda_oxide_fused_norm::Conv<u16>>::load",
         "has_metadata": false
       },
@@ -100,6 +106,18 @@
         "kind": 2,
         "kind_name": "device-function",
         "symbol": "<cuda_oxide_fused_norm::Bf16Conv as cuda_oxide_fused_norm::Conv<u16>>::store",
+        "has_metadata": false
+      },
+      {
+        "kind": 2,
+        "kind_name": "device-function",
+        "symbol": "<cuda_oxide_fused_norm::Bf16Conv as cuda_oxide_fused_norm::Conv<u16>>::to_bits",
+        "has_metadata": false
+      },
+      {
+        "kind": 2,
+        "kind_name": "device-function",
+        "symbol": "<cuda_oxide_fused_norm::F16Conv as cuda_oxide_fused_norm::Conv<u16>>::from_bits",
         "has_metadata": false
       },
       {
@@ -117,6 +135,18 @@
       {
         "kind": 2,
         "kind_name": "device-function",
+        "symbol": "<cuda_oxide_fused_norm::F16Conv as cuda_oxide_fused_norm::Conv<u16>>::to_bits",
+        "has_metadata": false
+      },
+      {
+        "kind": 2,
+        "kind_name": "device-function",
+        "symbol": "<cuda_oxide_fused_norm::F32Conv as cuda_oxide_fused_norm::Conv<f32>>::from_bits",
+        "has_metadata": false
+      },
+      {
+        "kind": 2,
+        "kind_name": "device-function",
         "symbol": "<cuda_oxide_fused_norm::F32Conv as cuda_oxide_fused_norm::Conv<f32>>::load",
         "has_metadata": false
       },
@@ -124,6 +154,12 @@
         "kind": 2,
         "kind_name": "device-function",
         "symbol": "<cuda_oxide_fused_norm::F32Conv as cuda_oxide_fused_norm::Conv<f32>>::store",
+        "has_metadata": false
+      },
+      {
+        "kind": 2,
+        "kind_name": "device-function",
+        "symbol": "<cuda_oxide_fused_norm::F32Conv as cuda_oxide_fused_norm::Conv<f32>>::to_bits",
         "has_metadata": false
       },
       {
@@ -137,14 +173,14 @@
   "artifacts": {
     "ptx": {
       "path": "artifacts/fused_add_rms_norm.sm_121.ptx",
-      "sha256": "ed470a19c4848893a680223db9c6861363c4cb180a5c229a63307afc305357f4",
-      "bytes": 79488,
+      "sha256": "fb873d30443256e61b5cdcabbb6a0b0189531c19a2d52968f0c16e4b2b795d0f",
+      "bytes": 122792,
       "format": "PTX"
     },
     "cubin": {
       "path": "artifacts/fused_add_rms_norm.sm_121.cubin",
-      "sha256": "390fcc2833e532ef5bffb7d8699c2f43a0fd7dc53775079b9b2c6be938a558cd",
-      "bytes": 92000,
+      "sha256": "c30e3a6ac78600d79959bff9bc3884274242119aee23c2a160e9d009eb92cb04",
+      "bytes": 123464,
       "format": "cubin",
       "producer": "Cuda compilation tools, release 13.0, V13.0.88"
     }

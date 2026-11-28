@@ -2997,6 +2997,10 @@ uint64_t cuda_graph_counted_input_elements(
 // A no-op without the CUDA backend and on Windows.
 void set_ptx_cache_trusted_group(int64_t gid);
 
+// The same for the ROCm overlay's hsaco disk cache (#3527). A no-op without
+// the ROCm backend and on Windows.
+void set_hsaco_cache_trusted_group(int64_t gid);
+
 std::unique_ptr<MlxArray> inplace_slice_write(
     const MlxArray& dst,
     const MlxArray& rows,

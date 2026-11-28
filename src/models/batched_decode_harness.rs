@@ -653,6 +653,16 @@ fn assert_rows_absolute(
         let actual = mlxcel_core::utils::slice_axis(actual, 0, row as i32, row as i32 + 1);
         let difference = mlxcel_core::subtract(&actual, expected);
         let values = mlxcel_core::utils::array_to_vec_f32(&difference);
+        // f32 rounding grows with the logit magnitude, so the bound is
+        // `tolerance` per unit of the reference row's largest magnitude once
+        // that exceeds 1. B=1 and B=2 forwards take different GEMM kernels and
+        // differ by accumulated rounding (about 20 ulps after several layers
+        // on ROCm), not by a wrong result.
+        let scale = mlxcel_core::utils::array_to_vec_f32(expected)
+            .iter()
+            .filter(|value| value.is_finite())
+            .fold(1.0_f32, |scale, value| scale.max(value.abs()));
+        let bound = tolerance * scale;
         // A non-finite element makes `max` skip it, so report it as infinite
         // rather than as a small delta.
         let worst = values.iter().fold(0.0_f32, |worst, value| {
@@ -665,8 +675,8 @@ fn assert_rows_absolute(
         assert!(
             values
                 .iter()
-                .all(|value| value.is_finite() && value.abs() <= tolerance),
-            "{context} row {row} exceeds absolute tolerance {tolerance}: max |diff| {worst:e}, values {values:?}"
+                .all(|value| value.is_finite() && value.abs() <= bound),
+            "{context} row {row} exceeds tolerance {tolerance} x logit scale {scale:e} = {bound:e}: max |diff| {worst:e}, values {values:?}"
         );
     }
 }

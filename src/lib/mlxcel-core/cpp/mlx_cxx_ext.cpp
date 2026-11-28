@@ -20,6 +20,10 @@
 #endif
 #elif defined(MLXCEL_BRIDGE_ROCM_BACKEND)
 #include "mlx/backend/rocm/load_staging.h"  // weight upload counters (#1564).
+#if !defined(_WIN32)
+// hsaco cache trusted group (#3527). POSIX only, as for CUDA.
+#include "mlx/backend/rocm/hsaco_cache_dir_trust.h"
+#endif
 #endif
 
 #ifdef MLXCEL_BRIDGE_CUDA_BACKEND
@@ -453,6 +457,14 @@ std::unique_ptr<MlxArray> array_weak_upgrade(const MlxWeakArray& w) {
 void set_ptx_cache_trusted_group(int64_t gid) {
 #if defined(MLXCEL_BRIDGE_CUDA_BACKEND) && !defined(_WIN32)
     mlx::core::cu::set_ptx_cache_trusted_group(gid);
+#else
+    (void)gid;
+#endif
+}
+
+void set_hsaco_cache_trusted_group(int64_t gid) {
+#if defined(MLXCEL_BRIDGE_ROCM_BACKEND) && !defined(_WIN32)
+    mlx::core::rocm::set_hsaco_cache_trusted_group(gid);
 #else
     (void)gid;
 #endif

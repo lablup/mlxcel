@@ -1,35 +1,64 @@
 // Copyright 2025-2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
+// Portions of this file are derived from backend.ai-go
+// (https://github.com/lablup/backend.ai-go), Copyright 2025-2026 Lablup Inc.,
+// licensed under the Apache License, Version 2.0. See the top-level NOTICE file.
+//
 // The product palette as Astryx tokens, shared by the two theme sources
-// (mlxcel.theme.ts, glass.theme.ts). Read only by `astryx theme build`; the app
+// (mlxcel.theme.ts, glass.theme.ts), plus the type scale and the two shadows of
+// docs/webui/design-system.md. Read only by `astryx theme build`; the app
 // imports the built modules under ./built/, never this file.
 import type { DefineThemeInput } from '@lablup/ui-common/theme';
 
 /** A `[light, dark]` pair; `astryx theme build` turns it into `light-dark(light, dark)`. */
 type Pair = [light: string, dark: string];
 
-/** The values a product family chooses. Every Astryx role below derives from them. */
+/**
+ * The values a product family chooses, named after the roles in the palette
+ * table of docs/webui/design-system.md. Every Astryx role below derives from them.
+ */
 export interface ProductPalette {
-  /** The page canvas behind the shell. */
-  canvas: Pair;
-  /** Cards, tables, popovers, dialogs, form fields. */
-  surface: Pair;
-  /** Recessed fills: tab strips, progress tracks. */
-  recessed: Pair;
+  /** Background layout: the page canvas behind the shell (body). */
+  layout: Pair;
+  /** Background container: cards, tables, fields and panels on the canvas. */
+  container: Pair;
+  /** Background elevated: popovers, menus, dialogs, toasts. Always opaque. */
+  elevated: Pair;
   text: Pair;
   textSecondary: Pair;
+  /** The lowest text step. Only on the three background tiers, never on a fill. */
+  textTertiary: Pair;
   border: Pair;
-  /** Links, focus rings, accent text and icons. */
+  /** The hairline around cards on the canvas and between rows. */
+  borderSecondary: Pair;
+  /** Recessed fills: tab strips, progress tracks, the neutral secondary button. */
+  fillSecondary: Pair;
+  fillTertiary: Pair;
+  fillQuaternary: Pair;
+  /** The accent for borders, the focus ring and fills that carry no text. */
+  accent: Pair;
+  /** The solid fill under a label (primary button, checked control); its label is `onAccent`. */
+  accentSolid: Pair;
+  accentHover: Pair;
+  /** Links and accent text; reaches 4.5:1 on every background tier. */
   accentText: Pair;
-  /** The solid primary fill (white text on it in both schemes). */
-  accentFill: Pair;
-  /** Hover and selected-row tint. */
+  onAccent: Pair;
+  /** Hover tint over any surface. */
+  hover: Pair;
+  /** Selected-row and accent-muted tint. */
   selection: Pair;
-  warning: Pair;
-  warningMuted: Pair;
-  error: Pair;
-  errorMuted: Pair;
+  info: Pair;
+  infoMuted: Pair;
   success: Pair;
   successMuted: Pair;
+  warning: Pair;
+  warningMuted: Pair;
+  /** Error fills, icons and borders. */
+  error: Pair;
+  /** Error as text; reaches 4.5:1 on every background tier and on `errorMuted`. */
+  errorText: Pair;
+  errorMuted: Pair;
+  /** The label on a solid status fill (error, success, warning). */
+  onStatus: Pair;
   /** The modal and drawer scrim. */
   scrim: Pair;
 }
@@ -37,57 +66,127 @@ export interface ProductPalette {
 /** System fonts only: the WebUI loads nothing from another origin. */
 const SYSTEM_FONT = { family: '-apple-system', fallbacks: 'BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif' };
 
-/** The neutral theme's typography with the system font; scale, weights and code font are neutral's. */
+/** The system font for every role, headings at 600. The sizes and line heights are `TYPE_SCALE`. */
 export const productTypography: DefineThemeInput['typography'] = {
-  scale: { base: 14, ratio: 1.2 },
   body: SYSTEM_FONT,
-  heading: { ...SYSTEM_FONT, weights: { 3: 'bold', 4: 'bold' } },
+  heading: { ...SYSTEM_FONT, weight: 'semibold' },
   code: { family: 'ui-monospace', fallbacks: '"SF Mono", Monaco, Consolas, "Liberation Mono", "Courier New", monospace' },
 };
 
-const ON_DARK_TEXT: Pair = ['#ffffff', '#111111'];
+/**
+ * The contract's type scale on Astryx's size tokens. The root is 0.875rem, so
+ * each value computes to 7/8 of its nominal size: headings 2 / 1.5 / 1.25 / 1 /
+ * 0.875 rem (Astryx headings 1 to 5 read 2xl, xl, lg, base and sm), 1rem names
+ * and values, 0.875rem supporting text, 0.75rem captions and validation messages.
+ */
+const TYPE_SCALE = {
+  '--font-size-xs': '0.75rem',
+  '--font-size-sm': '0.875rem',
+  '--font-size-base': '1rem',
+  '--font-size-lg': '1.25rem',
+  '--font-size-xl': '1.5rem',
+  '--font-size-2xl': '2rem',
+  '--text-body-leading': '1.5715',
+  '--text-label-leading': '1.5715',
+  '--text-supporting-leading': '1.5715',
+  '--text-heading-1-leading': '1.25',
+  '--text-heading-2-leading': '1.25',
+  '--text-heading-3-leading': '1.25',
+  '--text-heading-4-leading': '1.25',
+  '--text-heading-5-leading': '1.25',
+  '--text-heading-6-leading': '1.25',
+  '--text-heading-1-weight': 'var(--font-weight-semibold)',
+  '--text-heading-2-weight': 'var(--font-weight-semibold)',
+  '--text-heading-3-weight': 'var(--font-weight-semibold)',
+  '--text-heading-4-weight': 'var(--font-weight-semibold)',
+  '--text-heading-5-weight': 'var(--font-weight-semibold)',
+  '--text-heading-6-weight': 'var(--font-weight-semibold)',
+} as const;
+
+/**
+ * The neutral theme enlarges its type scale for a compact coarse-pointer
+ * screen; the contract has one scale, so the same values are written there
+ * again (adaptation rules apply in order and a later match wins).
+ */
+export const productAdaptations: DefineThemeInput['adaptations'] = {
+  rules: [{ when: { width: { below: 'lg' }, pointer: 'coarse' }, value: { tokens: TYPE_SCALE } }],
+};
+
+/** One shadow layer whose color alpha differs between the schemes (light-dark() takes colors only). */
+const layer = (geometry: string, light: number, dark: number): string => `${geometry} light-dark(rgba(0, 0, 0, ${light}), rgba(0, 0, 0, ${dark}))`;
+
+/** The two shadows on Astryx's low and medium shadow tokens: resting and raised. */
+const SHADOWS = {
+  '--shadow-low': [layer('0 1px 2px 0', 0.03, 0.15), layer('0 1px 6px -1px', 0.02, 0.1), layer('0 2px 4px 0', 0.02, 0.1)].join(', '),
+  '--shadow-med': [layer('0 6px 16px 0', 0.08, 0.2), layer('0 3px 6px -4px', 0.12, 0.24), layer('0 9px 28px 8px', 0.05, 0.15)].join(', '),
+} as const;
 
 /** Astryx's semantic roles, each set from the product role that means the same thing. */
 export function productTokens(palette: ProductPalette): NonNullable<DefineThemeInput['tokens']> {
   return {
-    '--color-background-body': palette.canvas,
-    '--color-background-surface': palette.surface,
-    '--color-background-card': palette.surface,
-    '--color-background-popover': palette.surface,
-    '--color-background-muted': palette.recessed,
+    ...TYPE_SCALE,
+    ...SHADOWS,
+    '--color-background-body': palette.layout,
+    '--color-background-surface': palette.container,
+    '--color-background-card': palette.container,
+    '--color-background-popover': palette.elevated,
+    '--color-background-muted': palette.fillSecondary,
     '--color-text-primary': palette.text,
     '--color-text-secondary': palette.textSecondary,
     '--color-icon-primary': palette.text,
     '--color-icon-secondary': palette.textSecondary,
     '--color-border': palette.border,
-    '--color-accent': palette.accentFill,
-    '--color-on-accent': ['#ffffff', '#ffffff'],
+    '--color-accent': palette.accentSolid,
+    '--color-on-accent': palette.onAccent,
     '--color-accent-muted': palette.selection,
     '--color-text-accent': palette.accentText,
     '--color-icon-accent': palette.accentText,
-    '--focus-outline-color': palette.accentText,
-    '--color-overlay-hover': palette.selection,
+    '--focus-outline-color': palette.accent,
+    '--color-overlay-hover': palette.hover,
     '--color-overlay': palette.scrim,
+    '--color-info': palette.info,
+    '--color-info-muted': palette.infoMuted,
+    '--color-text-info': palette.info,
+    '--color-icon-info': palette.info,
+    '--color-border-info': palette.info,
     '--color-warning': palette.warning,
     '--color-warning-muted': palette.warningMuted,
+    '--color-text-warning': palette.warning,
+    '--color-icon-warning': palette.warning,
+    '--color-border-warning': palette.warning,
+    '--color-on-warning': palette.onStatus,
     '--color-error': palette.error,
     '--color-error-muted': palette.errorMuted,
-    '--color-on-error': ON_DARK_TEXT,
+    '--color-text-error': palette.errorText,
+    '--color-icon-error': palette.errorText,
+    '--color-border-error': palette.error,
+    '--color-on-error': palette.onStatus,
     '--color-success': palette.success,
     '--color-success-muted': palette.successMuted,
-    '--color-on-success': ON_DARK_TEXT,
+    '--color-text-success': palette.success,
+    '--color-icon-success': palette.success,
+    '--color-border-success': palette.success,
+    '--color-on-success': palette.onStatus,
   };
 }
 
 /**
- * The neutral theme's own status fills (theme-local tokens it enrolls), which
- * Astryx components use for solid accent, success and error fills.
+ * Theme-local values: the neutral theme's own status fills (which Astryx
+ * components use for solid accent, success and error fills), and, as
+ * `--mx-color-*`, the palette roles Astryx has no token for.
  */
 export function productLocalTokens(palette: ProductPalette): NonNullable<DefineThemeInput['localTokens']> {
   return {
-    '--astryx-theme-neutral-color-status-fill-accent': palette.accentFill,
+    '--astryx-theme-neutral-color-status-fill-accent': palette.accentSolid,
     '--astryx-theme-neutral-color-status-fill-success': palette.success,
     '--astryx-theme-neutral-color-status-fill-error': palette.error,
     '--astryx-theme-neutral-color-status-muted-accent': palette.selection,
+    '--mx-color-background-elevated': palette.elevated,
+    '--mx-color-text-tertiary': palette.textTertiary,
+    '--mx-color-border-secondary': palette.borderSecondary,
+    '--mx-color-fill-tertiary': palette.fillTertiary,
+    '--mx-color-fill-quaternary': palette.fillQuaternary,
+    '--mx-color-accent': palette.accent,
+    '--mx-color-accent-hover': palette.accentHover,
   };
 }

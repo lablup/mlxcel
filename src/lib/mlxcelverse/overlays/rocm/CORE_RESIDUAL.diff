@@ -37,7 +37,7 @@
 # note mlx/allocator.h: LOCAL_FIXES.md item 47 (owned ROCm asynchronous Data allocation friendship).
 # note mlx/backend/common/compiled.cpp: LOCAL_FIXES.md item 1: resolves the pin/fork conflict, keeping upstream's negative_strides tracking and the fork's constant-input skipping.
 # note mlx/backend/gpu/primitives.cpp: LOCAL_FIXES.md items 24 and 50: DynamicSliceUpdate copies through copy_gpu (donates only when is_donatable holds) and drops the fork's graph_active() forced donation; AsStrided donates its contiguous copy as upstream does since 9f806b36, and only the ROCm device-header include is still local.
-# note mlx/compile/fuse.cpp: LOCAL_FIXES.md item 76: the fork's raised compile fusion limits (16/32), moved from mlx/compile.cpp after ml-explore/mlx#4953.
+# note mlx/compile/fuse.cpp: LOCAL_FIXES.md item 77: the fork's raised compile fusion limits (16/32), moved from mlx/compile.cpp after ml-explore/mlx#4953.
 # note mlx/device.cpp: LOCAL_FIXES.md item 75: per-thread default device and mlxcel_set_process_default_device, shared with overlays/core/mlx/device.cpp.
 # note mlx/fast.cpp: LOCAL_FIXES.md item 5: retain window/array mask composition while keeping the fork's four-dimensional repeated-head GQA fallback.
 # note mlx/fast.h: LOCAL_FIXES.md item 1: resolves the pin/fork conflict, keeping upstream's precompiled_cuda_kernel and the fork's hip_kernel.

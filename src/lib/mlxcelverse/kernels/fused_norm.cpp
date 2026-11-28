@@ -31,6 +31,8 @@
 #include <mlx/backend/cuda/cuda.h>
 #include <mlx/backend/metal/metal.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -196,6 +198,15 @@ const std::vector<std::string>& fused_norm_input_names() {
     return names;
 }
 
+// The CUDA body also takes the row count, which it walks grid-stride
+// (`fused_norm_cuda.h`, #3518). Its own list, so the Metal and ROCm kernels
+// keep their five inputs, their signatures and their cache keys.
+const std::vector<std::string>& fused_norm_cuda_input_names() {
+    static const std::vector<std::string> names = {
+        "x", "residual", "weight", "eps", "weight_bias", "n_rows"};
+    return names;
+}
+
 const std::vector<std::string>& fused_norm_output_names() {
     static const std::vector<std::string> names = {"normed", "new_residual"};
     return names;
@@ -234,7 +245,7 @@ struct FusedNormKernelHolderCuda {
         std::call_once(init_flag, [this] {
             kernel = mlx::core::fast::cuda_kernel(
                 "mlxcel_fused_add_rms_norm",
-                fused_norm_input_names(),
+                fused_norm_cuda_input_names(),
                 fused_norm_output_names(),
                 std::string(FUSED_ADD_RMS_NORM_CUDA_SOURCE));
         });
@@ -345,8 +356,21 @@ std::vector<mlx::core::array> fused_add_rms_norm(
         throw std::invalid_argument(
             "[fused_add_rms_norm] x size is not a multiple of its last dim.");
     }
+    // Every backend's body is written for these three dtypes, and on CUDA the
+    // vector width comes from the promoted dtype's size, so anything else is
+    // refused here, before the promotion and the cuda-oxide route (#3518).
+    // `fast::rms_norm` refuses a non-floating input too, so the graph path
+    // does not serve an integer either.
+    const auto fused_dtype = [](Dtype dtype) {
+        return dtype == mlx::core::float32 || dtype == mlx::core::float16 ||
+            dtype == mlx::core::bfloat16;
+    };
+    if (!fused_dtype(x.dtype()) || !fused_dtype(weight.dtype())) {
+        throw std::invalid_argument(
+            "[fused_add_rms_norm] x and weight must be float32, float16 or bfloat16.");
+    }
 
-    const int rows = static_cast<int>(x.size() / dim);
+    const auto rows = static_cast<std::int64_t>(x.size() / dim);
     // Threads per row. Metal: enough lanes to cover the row at `N_READS` each.
     // ROCm: the overlay's `rms_norm_kernel` block of 256 (`rms_norm.hip`),
     // whose per-thread strided sums and 32-wide folds the HIP body then
@@ -357,13 +381,16 @@ std::vector<mlx::core::array> fused_add_rms_norm(
     // graph's bit for bit too (#3510). A ROCm or CUDA build has no other GPU
     // backend, so the build flag is the backend here, as in
     // `fused_add3_layer_norm`. `Threads` is a template arg, so each width
-    // compiles and caches apart.
+    // compiles and caches apart. So is CUDA's `Chunks`, the vectors a thread
+    // keeps in registers on the small path (#3518); it is a function of `Dim`
+    // and `Threads`, so it adds no kernel of its own.
 #if defined(MLXCEL_BRIDGE_ROCM_BACKEND)
     const int threads = FUSED_NORM_ROCM_THREADS;
 #elif defined(MLXCEL_BRIDGE_CUDA_BACKEND)
     const Dtype compute = mlx::core::promote_types(x.dtype(), weight.dtype());
-    const int threads = fused_norm_cuda_block(
-        dim, fused_norm_cuda_n_reads(mlx::core::size_of(compute)));
+    const int n_reads = fused_norm_cuda_n_reads(mlx::core::size_of(compute));
+    const int threads = fused_norm_cuda_block(dim, n_reads);
+    const int chunks = fused_norm_cuda_chunks(dim, n_reads, threads);
 #else
     const int threads = fused_norm_threads(dim);
 #endif
@@ -397,6 +424,7 @@ std::vector<mlx::core::array> fused_add_rms_norm(
     // (see `fused_norm_cuda.h`). The Metal and ROCm bodies take none of
     // these, so their template args and cache keys are unchanged.
     template_args.emplace_back("TC", compute);
+    template_args.emplace_back("Chunks", chunks);
     template_args.emplace_back("RoundX", compute != x.dtype() ? 1 : 0);
     template_args.emplace_back("RoundW", compute != weight.dtype() ? 1 : 0);
 #endif
@@ -413,12 +441,26 @@ std::vector<mlx::core::array> fused_add_rms_norm(
     std::vector<Shape> output_shapes = {x.shape(), x.shape()};
     std::vector<Dtype> output_dtypes = {x.dtype(), x.dtype()};
 
+#if defined(MLXCEL_BRIDGE_CUDA_BACKEND) && !defined(MLXCEL_BRIDGE_ROCM_BACKEND)
+    // CUDA walks the rows grid-stride on x (#3518). A row per block on z, as
+    // Metal and ROCm launch below, stops at CUDA's 65535 blocks on that axis,
+    // and one block per row on x would overflow the `int` thread count this
+    // grid is given in. So at most `FUSED_NORM_CUDA_MAX_BLOCKS` blocks start
+    // and the body takes the row count from `n_rows`, a 1-element int64 input
+    // like `eps`, not a template arg, which would compile a kernel per count.
+    const std::int64_t blocks = std::min<std::int64_t>(rows, FUSED_NORM_CUDA_MAX_BLOCKS);
+    inputs.push_back(mlx::core::array({rows}));
+    const auto grid = std::make_tuple(threads * static_cast<int>(blocks), 1, 1);
+#else
+    const auto grid = std::make_tuple(threads, 1, static_cast<int>(rows));
+#endif
+
     return kernel(
         inputs,
         output_shapes,
         output_dtypes,
-        std::make_tuple(threads, 1, rows), // grid
-        std::make_tuple(threads, 1, 1),    // threadgroup
+        grid,
+        std::make_tuple(threads, 1, 1), // threadgroup
         template_args,
         std::nullopt,
         false,

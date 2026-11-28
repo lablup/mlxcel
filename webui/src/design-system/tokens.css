@@ -1,30 +1,55 @@
 /* Copyright 2025-2026 Lablup Inc. Licensed under the Apache License, Version 2.0. */
+/* Portions of this file are derived from backend.ai-go
+ * (https://github.com/lablup/backend.ai-go), Copyright 2025-2026 Lablup Inc.,
+ * licensed under the Apache License, Version 2.0. See the top-level NOTICE
+ * file for the attribution. */
 /*
  * Theme-independent product tokens (all `--mx-*`) and the accessibility
- * overrides every theme obeys. Colors are Astryx tokens from the built family
+ * overrides every theme obeys: the shared scale of docs/webui/design-system.md
+ * (#3526), mapped onto an Astryx token wherever one exists. Colors are Astryx tokens from the built family
  * themes (themes/built/, scoped by data-astryx-theme); the product-only
  * materials, shadows and fills are per family in themes/mlxcel.css and
  * themes/glass.css. color-scheme follows data-theme through the built theme CSS.
  */
 :root {
+  /* The root: every rem token computes to 7/8 of its nominal value (14 px at the browser default). */
+  font-size: 0.875rem;
   font-family: var(--font-family-body);
-  --mx-space-1: 4px;
-  --mx-space-2: 8px;
-  --mx-space-3: 12px;
-  --mx-space-4: 16px;
-  --mx-space-5: 20px;
-  --mx-space-6: 24px;
-  --mx-space-8: 32px;
-  --mx-radius-xs: 8px;
-  --mx-radius-sm: 12px;
-  --mx-radius-md: 16px;
-  --mx-radius-lg: 18px;
-  --mx-radius-xl: 24px;
-  --mx-radius-xxl: 28px;
-  --mx-motion-fast: 120ms;
-  --mx-motion-standard: 160ms;
-  --mx-motion-slow: 180ms;
-  --mx-focus-ring: 0 0 0 3px color-mix(in srgb, var(--color-text-accent) 42%, transparent);
+  /* Padding inside a box. Never aliased to the gap ladder; both sit on Astryx's spacing scale. */
+  --mx-padding-0-5: var(--spacing-0-5);
+  --mx-padding-1: var(--spacing-1);
+  --mx-padding-2: var(--spacing-2);
+  --mx-padding-3: var(--spacing-3);
+  --mx-padding-4: var(--spacing-4);
+  --mx-padding-6: var(--spacing-6);
+  --mx-padding-8: var(--spacing-8);
+  /* Gap or margin between boxes. */
+  --mx-gap-1: var(--spacing-1);
+  --mx-gap-2: var(--spacing-2);
+  --mx-gap-3: var(--spacing-3);
+  --mx-gap-4: var(--spacing-4);
+  --mx-gap-6: var(--spacing-6);
+  /* Control heights: 2.25rem default, 2rem small. Astryx's element sizes are px, so these stand alone. */
+  --mx-control-height: 2.25rem;
+  --mx-control-height-sm: 2rem;
+  /* Radius ladder plus pill. Cards and panels lg, dialogs and menus xl. */
+  --mx-radius-xs: 0.125rem;
+  --mx-radius-sm: 0.25rem;
+  --mx-radius-md: 0.375rem;
+  --mx-radius-lg: 0.5rem;
+  --mx-radius-xl: 0.75rem;
+  --mx-radius-pill: var(--radius-full);
+  /* The two shadows; their values are Astryx's low and medium shadows, set by palette.ts. */
+  --mx-shadow-resting: var(--shadow-low);
+  --mx-shadow-raised: var(--shadow-med);
+  /* Motion: fast and mid, and the theme-switch cross-fade. */
+  --mx-motion-fast: 100ms;
+  --mx-motion-mid: 200ms;
+  --mx-motion-theme: 250ms;
+  --mx-motion-rise: 10px;
+  /* Lucide outline icons, non-scaling. */
+  --mx-icon-stroke: 1.25px;
+  --mx-focus-ring: 0 0 0 2px var(--mx-color-accent);
   --mx-material-glass-alpha: 0.72;
   --mx-material-glass-blur: 18px;
   --mx-material-glass-saturation: 118%;
@@ -43,12 +68,13 @@
  * writes both elements, so the values agree whenever no override applies).
  */
 [data-astryx-theme]:not(:root) { --color-border: inherit; --color-overlay-hover: inherit; }
-:root[data-material="tinted"] { --mx-material-glass-bg: color-mix(in srgb, var(--color-background-surface) 64%, #6f87ff 12%); }
+:root[data-material="tinted"] { --mx-material-glass-bg: color-mix(in srgb, var(--color-background-surface) 64%, var(--mx-color-accent) 12%); }
 :root[data-material="opaque"], :root[data-reduce-transparency="true"], :root[data-backdrop-filter="unsupported"] { --mx-material-glass-bg: var(--color-background-surface); }
 :root[data-high-contrast="on"] { --color-border: currentColor; --color-overlay-hover: color-mix(in srgb, var(--color-text-accent) 30%, transparent); --mx-material-glass-bg: var(--color-background-surface); }
 
 @media (prefers-contrast: more) { :root:not([data-high-contrast="off"]) { --color-border: currentColor; --mx-material-glass-bg: var(--color-background-surface); --color-overlay-hover: color-mix(in srgb, var(--color-text-accent) 30%, transparent); } }
 @media (prefers-reduced-transparency: reduce) { :root[data-theme] { --mx-material-glass-bg: var(--color-background-surface); } }
-@media (prefers-reduced-motion: reduce) { :root { --mx-motion-fast: 1ms; --mx-motion-standard: 1ms; --mx-motion-slow: 1ms; --mx-button-press-transform: none; } }
-:root[data-reduce-motion="true"] { --mx-motion-fast: 1ms; --mx-motion-standard: 1ms; --mx-motion-slow: 1ms; --mx-button-press-transform: none; }
+@media (prefers-reduced-motion: reduce) { :root { --mx-motion-fast: 1ms; --mx-motion-mid: 1ms; --mx-motion-theme: 1ms; --mx-motion-rise: 0px; --mx-button-press-transform: none; } }
+:root[data-reduce-motion="true"] { --mx-motion-fast: 1ms; --mx-motion-mid: 1ms; --mx-motion-theme: 1ms; --mx-motion-rise: 0px; --mx-button-press-transform: none; }
+/* 200% of the browser default (32 px): 2.29 times the 14 px root, so the case is stricter than doubling the product root. */
 :root[data-test-text-scale="200"] { font-size: 200%; }

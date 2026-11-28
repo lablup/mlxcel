@@ -288,18 +288,28 @@ Astryx and other WebUI runtime packages
 Through @lablup/ui-common, the bundled WebUI assets under src/webui/assets/ also include code and stylesheets from @astryxdesign/core 0.7.0, @astryxdesign/theme-neutral 0.7.0 and @astryxdesign/lab 0.7.0-canary.97a0d31 (Astryx, https://github.com/facebook/astryx, Copyright (c) 2026 Meta Platforms, Inc., MIT License), the @stylexjs/stylex 0.19.0 runtime (https://github.com/facebook/stylex, Copyright (c) Meta Platforms, Inc. and affiliates, MIT License), lucide-react 1.59.0 (also a direct WebUI dependency, pinned to the same version, for the WebUI's own icons; https://github.com/lucide-icons/lucide, Copyright (c) 2026 Lucide Icons and Contributors, ISC License, with icons derived from Feather, Copyright (c) 2013-present Cole Bemis, MIT License), intl-messageformat 11.2.15 (https://github.com/formatjs/formatjs, Copyright (c) 2023, Oath Inc., BSD 3-Clause License), and @formatjs/icu-messageformat-parser 3.5.18, @formatjs/icu-skeleton-parser 2.1.11 and @formatjs/fast-memoize 3.1.7 (Copyright (c) 2023 FormatJS, MIT License). Their license texts are shipped verbatim inside the offline WebUI bundle as part of third-party-licenses.txt.
 
 
-backend.ai-go (WebUI glass theme)
----------------------------------
+backend.ai-go (WebUI themes, palette and shared tokens)
+-------------------------------------------------------
 
-Portions of the WebUI glass theme in
-webui/src/design-system/themes/glass.theme.ts (its system-color palette, also
-compiled into webui/src/design-system/themes/built/mlxcel-glass.*) and
-webui/src/design-system/themes/glass.css (the filled-button highlight
-gradients, and the translucent surface, fill and chrome-highlight values) are derived from the glass theme tokens of
+Portions of the WebUI themes are derived from the theme tokens of
 backend.ai-go (https://github.com/lablup/backend.ai-go), Copyright 2025-2026
-Lablup Inc., licensed under the Apache License, Version 2.0. Colors were
-adjusted where needed to meet WCAG 2.2 AA against mlxcel's own surfaces. The
-theme is compiled into the bundled WebUI assets under src/webui/assets/.
+Lablup Inc., licensed under the Apache License, Version 2.0:
+
+- the mlxcel family palette in webui/src/design-system/themes/mlxcel.theme.ts
+  (its violet accent and neutral surface, text, border, fill and status
+  values), and the Astryx role mapping, type scale and shadow values in
+  webui/src/design-system/themes/palette.ts;
+- the shared token values in webui/src/design-system/tokens.css (the padding
+  and gap ladders, control heights, radius ladder, motion durations and icon
+  stroke);
+- the glass family in webui/src/design-system/themes/glass.theme.ts (its
+  system-color palette) and webui/src/design-system/themes/glass.css (the
+  filled-button highlight gradients, and the translucent surface, fill and
+  chrome-highlight values).
+
+The themes are compiled into webui/src/design-system/themes/built/ and into the
+bundled WebUI assets under src/webui/assets/. Colors were adjusted where needed
+to meet WCAG 2.2 AA against mlxcel's own surfaces.
 backend.ai-go ships no NOTICE file, so there is no upstream notice text to
 carry forward under Section 4(d); the Apache License, Version 2.0 text is in
 this repository's LICENSE.

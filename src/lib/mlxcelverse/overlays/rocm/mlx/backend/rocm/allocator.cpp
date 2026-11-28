@@ -1146,7 +1146,7 @@ bool can_reuse_alien_buffer(void* /*ptr*/) {
   return true;
 }
 
-// mlxcel (LOCAL_FIXES.md item 77): hooks the pin's allocator.h declares.
+// mlxcel (LOCAL_FIXES.md item 78): hooks the pin's allocator.h declares.
 // Upstream CUDA moves a host-written buffer to device memory and throttles the
 // scheduler above the memory limit. Here a host write already goes through
 // raw_ptr's dirty shadow above, and the scheduler kept its old behavior
