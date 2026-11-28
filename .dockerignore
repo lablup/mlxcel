@@ -1,0 +1,9 @@
+# Build context for docker/Dockerfile.cuda, which needs only docker/.
+models/
+references/
+target/
+bench-results/
+benchmarks/
+site/
+.git/
+**/*.safetensors
