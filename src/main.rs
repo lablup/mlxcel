@@ -3814,6 +3814,7 @@ const FAMILY_ORDER: &[&str] = &[
     "LFM2",
     "Inkling",
     "PLaMo",
+    "Spark",
     "Aleph Alpha",
     "RWKV",
     "Z1T",
