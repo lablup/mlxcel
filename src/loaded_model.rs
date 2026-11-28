@@ -225,6 +225,7 @@ pub enum LoadedModel {
     // Two cache sets per layer (dense pass 1 + rotating pass 2), owned by
     // the wrapper's per-sequence model-owned state.
     IQuestLoopCoder(models::IQuestLoopCoderWrapper),
+    Flint(models::LagunaWrapper),
     Laguna(models::LagunaWrapper),
     // Sliding/global caches owned per sequence by the wrapper.
     Limite(models::LimiteWrapper),
@@ -421,6 +422,7 @@ macro_rules! delegate_language_model {
             LoadedModel::TeleChat3(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::StarCoder2(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Mellum(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::Flint(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Laguna(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Limite(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::MiniCPM(inner) => LanguageModel::$method(inner, $($arg),*),

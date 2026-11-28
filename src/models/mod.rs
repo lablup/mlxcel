@@ -204,6 +204,9 @@ pub mod exaone_moe;
 pub mod falcon_h1;
 pub mod falcon_ocr;
 pub mod falcon_ocr_rope;
+pub mod flint;
+mod flint_config;
+mod flint_sanitize;
 pub mod florence2;
 pub mod gemma;
 pub mod gemma2;
@@ -679,7 +682,8 @@ pub enum ModelType {
     Mixtral,
     Qwen2Moe,
     OLMoE,
-    Dbrx, // Databricks DBRX (fused clipped QKV, norm-attn-norm, w1/v1/w2 experts)
+    Dbrx,  // Databricks DBRX (fused clipped QKV, norm-attn-norm, w1/v1/w2 experts)
+    Flint, // RecursiveSI Flint (Laguna-shaped sliding/full MoE, sinks on every layer, FP32 head)
 
     // DeepSeek family
     DeepSeek,
@@ -998,6 +1002,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Qwen2Moe,
     ModelType::OLMoE,
     ModelType::Dbrx,
+    ModelType::Flint,
     // DeepSeek family
     ModelType::DeepSeek,
     ModelType::DeepSeekV2,
@@ -1485,6 +1490,7 @@ impl ModelType {
             ),
             ModelType::StarCoder2 => ("StarCoder 2", "Specialized"),
             ModelType::Mellum => ("Mellum 2 (JetBrains code)", "Specialized"),
+            ModelType::Flint => ("Flint (RecursiveSI hybrid MoE)", "MoE (other)"),
             ModelType::Laguna => ("Laguna XS / S (Poolside code, hybrid MoE)", "Specialized"),
             ModelType::Limite => ("Paradigma Limite (MUDD, sliding/global)", "Specialized"),
             ModelType::StableLM => ("StableLM", "Specialized"),
@@ -1771,6 +1777,7 @@ mod metadata_tests {
             Talkie,
             StarCoder2,
             Mellum,
+            Flint,
             Laguna,
             Limite,
             Helium,
@@ -2041,3 +2048,6 @@ mod mixed_cache_batched_decode_tests;
 #[cfg(test)]
 #[path = "model_owned_kv_mode_tests.rs"]
 mod model_owned_kv_mode_tests;
+
+#[cfg(test)]
+mod flint_tests;

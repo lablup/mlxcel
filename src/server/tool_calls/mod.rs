@@ -55,6 +55,10 @@ pub fn infer_default_tool_call_format(
         || model_id.is_some_and(is_muse_glimmer_identity)
     {
         Some(ToolCallFormat::Atem)
+    } else if template_source.is_some_and(|t| {
+        t.contains("macro flint_text(") && t.contains("<arg_key>") && t.contains("<arg_value>")
+    }) {
+        Some(ToolCallFormat::Glm47)
     } else {
         None
     }

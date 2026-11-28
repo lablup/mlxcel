@@ -24,14 +24,14 @@ use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-fn patterned(shape: &[i32], seed: usize) -> UniquePtr<MlxArray> {
+pub(super) fn patterned(shape: &[i32], seed: usize) -> UniquePtr<MlxArray> {
     let len: i32 = shape.iter().product();
     let data: Vec<f32> = (0..len as usize)
         .map(|i| (((i * 37 + seed * 17) % 101) as f32 - 50.0) * 0.003)
         .collect();
     mlxcel_core::from_slice_f32(&data, shape)
 }
-fn dense_weights() -> WeightMap {
+pub(super) fn dense_weights() -> WeightMap {
     let mut weights = WeightMap::new();
     weights.insert("model.embed_tokens.weight".into(), patterned(&[16, 8], 1));
     weights.insert("lm_head.weight".into(), patterned(&[16, 8], 2));
@@ -75,7 +75,7 @@ fn dense_weights() -> WeightMap {
     }
     weights
 }
-fn dense_config() -> serde_json::Value {
+pub(super) fn dense_config() -> serde_json::Value {
     serde_json::json!({"model_type":"test", "hidden_size":8, "num_hidden_layers":2,
         "num_attention_heads":2,"num_key_value_heads":1,"num_attention_groups":1,
         "head_dim":4,"intermediate_size":16,"vocab_size":16,"rms_norm_eps":1e-6,
