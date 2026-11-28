@@ -2052,6 +2052,14 @@ mod ffi {
         /// on a build without the CUDA backend and on Windows.
         fn set_ptx_cache_trusted_group(gid: i64);
 
+        /// Hand the ROCm overlay's hsaco disk cache the gid whose write
+        /// access on a cache path component counts as the user's own, or a
+        /// negative value for none, which is also the state when this is
+        /// never called (#3527). Read when an architecture's cache directory
+        /// is first resolved. A no-op on a build without the ROCm backend and
+        /// on Windows.
+        fn set_hsaco_cache_trusted_group(gid: i64);
+
         /// `dst` with `rows` written at `start`, sharing `dst`'s buffer
         /// instead of copying it (#1959). Sound only when no reader of `dst`
         /// needs the written region's old contents and the caller owns the
@@ -4261,6 +4269,29 @@ pub fn ensure_persistent_ptx_cache() {
         // before the first CUDA NVRTC JIT compile, any model load, or any worker
         // thread touches the environment, so no other thread is accessing it here.
         unsafe { native_env::set_native_var("MLX_PTX_CACHE_DIR", &dir) };
+    }
+}
+
+/// Hand the ROCm overlay's hsaco kernel disk cache the group whose write
+/// access on a cache path component counts as the user's own (Rule 1 of
+/// #3527, the rule [`ensure_persistent_ptx_cache`] applies for CUDA): the
+/// effective gid, and only when `private_group` proves no other account is in
+/// it; otherwise nothing is handed over and the overlay refuses every
+/// group-writable component. The overlay resolves the cache directory itself,
+/// so this is all mlxcel's binaries do for it; `MLXCEL_CACHE_TRUSTED_ROOT` is
+/// read by the overlay. No-op on non-ROCm builds and off Linux. Call once at
+/// startup before the first kernel is compiled or loaded.
+pub fn ensure_hsaco_cache_trust() {
+    if !cfg!(feature = "rocm") {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: getegid has no preconditions and cannot fail.
+        let egid = unsafe { libc::getegid() };
+        let trusted =
+            ptx_cache_dirs::ptx_cache_trusted_gid(private_group::own_group_is_private(), egid);
+        ffi::set_hsaco_cache_trusted_group(trusted.map_or(-1, i64::from));
     }
 }
 
