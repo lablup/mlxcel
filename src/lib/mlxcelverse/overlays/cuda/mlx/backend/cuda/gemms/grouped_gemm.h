@@ -1,8 +1,12 @@
 // Copyright © 2025 Apple Inc.
-// Modified by mlxcel: Added cutlass_gather_mm for general GatherMM support.
+// Modified by mlxcel: Added cutlass_gather_mm for general GatherMM support,
+// which needs <cstdint> for its int64_t strides.
 // Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/gemms/grouped_gemm.h
 
 #pragma once
+
+#include <cstdint>
+
 namespace mlx::core {
 
 namespace cu {
