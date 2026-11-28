@@ -274,6 +274,16 @@ impl Plamo3Model {
         let lm_head = if args.tie_word_embeddings {
             None
         } else {
+            // An untied head of the wrong shape would otherwise load and then
+            // throw inside MLX's matmul at the first forward.
+            crate::models::afmoe::validate_projection(
+                weights,
+                "lm_head",
+                args.vocab_size,
+                args.hidden_size,
+                gs,
+                bits,
+            )?;
             Some(UnifiedLinear::from_weights(weights, "lm_head", gs, bits)?)
         };
         let internal_caches = layers

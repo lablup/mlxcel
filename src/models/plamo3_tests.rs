@@ -196,6 +196,27 @@ fn unsupported_configs_are_refused_by_name() {
 }
 
 #[test]
+fn a_misshapen_untied_lm_head_is_a_load_error() {
+    let args = args_from(config_json());
+    assert!(!args.tie_word_embeddings);
+    for shape in [
+        vec![args.vocab_size as i32, args.hidden_size as i32 + 1],
+        vec![args.vocab_size as i32 - 1, args.hidden_size as i32],
+    ] {
+        let mut weights = checkpoint(&args, false);
+        let n: i32 = shape.iter().product();
+        weights.insert(
+            "lm_head.weight".into(),
+            mlxcel_core::from_slice_f32(&noise(n as usize, 7), &shape),
+        );
+        let err = Plamo3Model::from_weights(&weights, &args)
+            .err()
+            .expect("a misshapen lm_head must not load");
+        assert!(err.contains("lm_head.weight"), "{err}");
+    }
+}
+
+#[test]
 fn plamo3_is_detected_from_its_model_type() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.json"), config_json().to_string()).unwrap();
