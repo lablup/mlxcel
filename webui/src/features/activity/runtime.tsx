@@ -34,10 +34,12 @@ type RuntimeViewProps = { observation: RuntimeObservation; points: readonly Hist
  */
 function RateCard({ observation, locale }: { observation: RuntimeObservation; locale: Locale }): React.JSX.Element {
   const rate = observation.tokensPerSecond;
-  // No rate can exist while an endpoint is off or the model is not running: say why, never 0.
+  // No rate is shown while an endpoint is off or the model is not running: say why, never 0.
+  // A blocker outranks a rate left in the samples (a model stopped after a measurement, slots
+  // off with metrics on), with the status bar's precedence, so the card and the bar agree.
   const blocked = observation.blockers.length > 0 ? observation.blockers.map((blocker) => t(locale, BLOCKER_KEYS[blocker])).join(' ') : !observation.running ? t(locale, 'activity.reason.not_loaded') : null;
   const hint = blocked ?? (rate === null ? t(locale, 'activity.rate_pending') : t(locale, observation.busy ? 'activity.rate_busy' : 'activity.rate_last'));
-  const value = rate !== null ? formatTokensPerSecond(rate, locale) : blocked !== null ? t(locale, 'format.unknown') : t(locale, 'format.not_measured');
+  const value = blocked !== null ? t(locale, 'format.unknown') : rate !== null ? formatTokensPerSecond(rate, locale) : t(locale, 'format.not_measured');
   return <StatCard className="activity-metric activity-metric--rate" label={t(locale, 'status.throughput.label')} value={value} hint={hint} testId="activity-rate" />;
 }
 

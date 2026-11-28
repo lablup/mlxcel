@@ -174,6 +174,18 @@ describe('tokens per second, shared with the status bar', () => {
     expect(rate?.textContent).toContain(t('en', 'activity.reason.metrics_disabled'));
     expect(shellThroughput('en', snapshot)).toMatchObject({ state: 'unavailable', reason: t('en', 'activity.reason.metrics_disabled') });
   });
+  it('shows no rate when the status bar shows none, even with a measurable rate in the samples', () => {
+    const rateValue = (): string | null | undefined => mount().querySelector('[data-testid="activity-rate"] .uic-stat-card__value')?.textContent;
+    // Slots off, metrics on: the counters still bracket a request, but the bar reads unavailable.
+    const slotsOff = [sample(1, 100, 1_000_000), sample(2_001, 140, 2_000_000)].map((item) => ({ ...item, runtime: { ...item.runtime, slots: { ...item.runtime.slots, available: false, reason: 'slots disabled; restart with --slots', items: [] } } }));
+    snapshot = live(true, slotsOff);
+    expect(shellThroughput('en', snapshot)).toMatchObject({ state: 'unavailable', reason: t('en', 'activity.slots_reason.disabled') });
+    expect(rateValue()).toBe(t('en', 'format.unknown'));
+    // The selected model stopped after a rate was measured: its samples remain, the bar reads unavailable.
+    snapshot = { ...live(true, [sample(1, 100, 1_000_000), sample(2_001, 140, 2_000_000)]), catalog: [entry('unloaded'), { ...entry('ready'), identity: { ...entry('ready').identity, id: 'mdl_running', display_name: 'Other Model' } }] };
+    expect(shellThroughput('en', snapshot)).toMatchObject({ state: 'unavailable', reason: t('en', 'status.throughput.unobserved') });
+    expect(rateValue()).toBe(t('en', 'format.unknown'));
+  });
 });
 
 describe('All measurements and sources', () => {
