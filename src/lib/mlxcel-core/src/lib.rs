@@ -5061,8 +5061,10 @@ mod fused_moe_parity_tests;
 mod fused_moe_relu2_parity_tests;
 
 // Which fused decode-MoE launches cut the CUDA graph they are encoded into
-// (issue #3387): the byte-budget charge for a partly read input at its
-// boundaries, and the encoder's graph count around launches over the budget.
+// (issue #3387), and the builtin `take` and `gather_qmm` launches over a pool
+// slab or an expert stack (issue #3495): the byte-budget charge for a partly
+// read input at its boundaries, and the encoder's graph count around launches
+// over the budget.
 // CUDA-only: the counter lives in the CUDA `device.cpp` overlay. The launch
 // tests skip on a device whose byte budget the test stacks do not exceed.
 #[cfg(all(test, feature = "cuda"))]

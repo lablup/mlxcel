@@ -53,6 +53,10 @@
 //     one command, which is what #1543 will need when it gives Volta a
 //     tensor-core MMA to re-measure the wide tile against. Unset, neither has
 //     any effect.
+// (5) A gathered launch (one given `rhs_indices`) registers the weight, scale
+//     and bias stacks for the experts that index names rather than whole
+//     (lablup/mlxcel#3495). `qmm_naive_kernel` reads only the batch
+//     `b_batch = rhs_indices[l_coord]` of `B`, `S` and `Z`.
 //
 // Everything else is byte-identical upstream at the current pin (81ba1c6a).
 
@@ -207,6 +211,14 @@ void trace_kernel_occupancy(
 
 } // namespace
 
+namespace cu {
+// Defined in the device.cpp overlay.
+void set_input_stack_rows_read(
+    CommandEncoder& encoder,
+    const array& stack,
+    uint64_t experts_read);
+} // namespace cu
+
 void qmm_naive(
     const array& x,
     const array& w,
@@ -329,11 +341,21 @@ void qmm_naive(
         false, jit_source_qmm_naive, std::vector{kernel_name});
   });
 
+  // [mlxcel] Gathered, grid.z slice `l` reads expert `rhs_indices[l]` of the
+  // stacks, so they count for `rhs_indices.size()` experts; a plain quantized
+  // matmul reads them whole (lablup/mlxcel#3495).
+  auto set_stack = [&](const array& stack) {
+    if (rhs_indices) {
+      cu::set_input_stack_rows_read(encoder, stack, rhs_indices->size());
+    } else {
+      encoder.set_input_array(stack);
+    }
+  };
   encoder.set_input_array(x);
-  encoder.set_input_array(w);
-  encoder.set_input_array(scales);
+  set_stack(w);
+  set_stack(scales);
   if (biases) {
-    encoder.set_input_array(*biases);
+    set_stack(*biases);
   }
   if (global_scale) {
     encoder.set_input_array(*global_scale);
