@@ -290,7 +290,7 @@ Each async state of the bar is `data-state` on `data-testid="status-bar"`, and e
 |---|---|---|
 | `ready` | the server is reachable and a running model is observed | none needed |
 | `partial` | the rate is not available (an endpoint is off, or no running model is selected) | `status-bar-throughput-reason`: the reason, naming the flag to restart with or the model to open |
-| `empty` | no model is running | `status-bar-models-action`: Open Models |
+| `empty` | no model is running | `status-bar-models-action`: Open Models (omitted on the Models route itself, where the screen is already open and carries its own empty state and load actions) |
 | `loading` | the session is starting or the catalog has not arrived | `status-bar-recover`: Retry |
 | `stale`, `offline`, `error` | the server stopped answering, or answered with an error | `status-bar-recover`: Retry (Reload on a schema mismatch) |
 | `unauthorized` | signed out, or the session key was rejected | `status-bar-recover`: Enter key, which opens the session-key form |

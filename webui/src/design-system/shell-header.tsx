@@ -88,7 +88,7 @@ export function HeaderActions(props: { moreLabel: string; children: React.ReactN
         if (open && event.relatedTarget instanceof Element && !event.currentTarget.contains(event.relatedTarget) && !inModal(event.relatedTarget)) close(false);
       }}
     >
-      {folded ? <IconButton ref={trigger} label={props.moreLabel} icon="more" aria-expanded={open} aria-haspopup aria-controls={panelId} onClick={() => setOpen((value) => !value)} data-testid="header-more" /> : null}
+      {folded ? <IconButton ref={trigger} label={props.moreLabel} icon="more" aria-expanded={open} aria-controls={panelId} onClick={() => setOpen((value) => !value)} data-testid="header-more" /> : null}
       <div id={panelId} className="ds-header-actions__items" role={folded ? 'group' : undefined} aria-label={folded ? props.moreLabel : undefined} hidden={folded && !open}>{props.children}</div>
     </div>
   );

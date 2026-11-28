@@ -17,10 +17,9 @@ export function DesignGallery(props: { locale: Locale }): React.JSX.Element {
         { id: 'states', label: t(props.locale, 'gallery.tab.states'), panel: <StatePanel locale={props.locale} /> },
         { id: 'data', label: t(props.locale, 'gallery.tab.data'), panel: <DataPanel locale={props.locale} /> },
       ]} />
-      <Dialog open={dialogOpen} title={t(props.locale, 'models.delete.confirm.title')} onClose={() => setDialogOpen(false)} testId="gallery-dialog" closeLabel={t(props.locale, 'common.close')}>
+      <Dialog open={dialogOpen} title={t(props.locale, 'models.delete.confirm.title')} onClose={() => setDialogOpen(false)} testId="gallery-dialog" closeLabel={t(props.locale, 'common.close')} footer={<><Button onClick={() => setDialogOpen(false)}>{t(props.locale, 'common.cancel')}</Button><Button tone="danger">{t(props.locale, 'common.delete')}</Button></>}>
         <p data-testid={testId('models.delete.confirm.body')}>{t(props.locale, 'models.delete.confirm.body', { model: fieldValue })}</p>
         <Field label={t(props.locale, 'models.delete.confirm.token_label')} value="" placeholder={t(props.locale, 'gallery.delete_token')} />
-        <div className="dialog-actions"><Button onClick={() => setDialogOpen(false)}>{t(props.locale, 'common.cancel')}</Button><Button tone="danger">{t(props.locale, 'common.delete')}</Button></div>
       </Dialog>
     </div>
   );

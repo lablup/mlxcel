@@ -47,6 +47,17 @@ describe('model start notices', () => {
     expect(seen).toEqual([]);
   });
 
+  it('does not re-post an unchanged Preparing notice on later catalog updates', () => {
+    render(signedIn([entry('a', 'alpha', 'unloaded')]));
+    render(signedIn([entry('a', 'alpha', 'loading')]));
+    const first = seen;
+    render(signedIn([entry('a', 'alpha', 'loading'), entry('b', 'beta', 'unloaded')]));
+    expect(seen).toBe(first);
+    // A changed title (renamed model) is a real change and is posted.
+    render(signedIn([entry('a', 'alpha two', 'loading')]));
+    expect(seen).toEqual([{ key: 'model-start:a', title: 'Preparing alpha two', progress: 'indeterminate' }]);
+  });
+
   it('keeps a failed start until dismissed, with the way to Models, in the appearance locale', () => {
     render(signedIn([entry('a', '알파', 'loading')]), 'ko');
     expect(seen[0]?.title).toBe('알파 준비 중');

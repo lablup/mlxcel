@@ -16,6 +16,7 @@ const noticeKey = (id: string): string => `model-start:${id}`;
  */
 export function useModelStartNotices(locale: Locale, snapshot: WebUiSnapshot, openModels: () => void): void {
   const seen = useRef(new Map<string, ModelLifecycleState>());
+  const posted = useRef(new Map<string, string>());
   const openModelsRef = useRef(openModels);
   useEffect(() => { openModelsRef.current = openModels; });
   const known = snapshot.auth.status === 'authenticated' && snapshot.catalogSequence !== null;
@@ -23,6 +24,7 @@ export function useModelStartNotices(locale: Locale, snapshot: WebUiSnapshot, op
     if (!known) {
       if (seen.current.size > 0) clearNotices();
       seen.current = new Map();
+      posted.current = new Map();
       return;
     }
     const next = new Map<string, ModelLifecycleState>();
@@ -32,15 +34,21 @@ export function useModelStartNotices(locale: Locale, snapshot: WebUiSnapshot, op
       const previous = seen.current.get(id);
       next.set(id, state);
       const model = entry.identity.display_name;
+      if (state !== 'loading') posted.current.delete(id);
       if (state === 'loading') {
-        notify({ key: noticeKey(id), title: t(locale, 'notice.model.preparing', { model }), progress: 'indeterminate' });
+        // The catalog updates while a model loads; the same notice is posted once, not on every update.
+        const title = t(locale, 'notice.model.preparing', { model });
+        if (posted.current.get(id) !== title) {
+          posted.current.set(id, title);
+          notify({ key: noticeKey(id), title, progress: 'indeterminate' });
+        }
       } else if (previous === 'loading') {
         if (state === 'ready') notify({ key: noticeKey(id), title: t(locale, 'notice.model.running', { model }), tone: 'success', duration: 6 });
         else if (state === 'failed') notify({ key: noticeKey(id), title: t(locale, 'notice.model.failed', { model }), tone: 'error', action: { label: t(locale, 'status.models.open'), onAction: () => openModelsRef.current() } });
         else dismissNotice(noticeKey(id));
       }
     }
-    for (const [id, state] of seen.current) if (state === 'loading' && !next.has(id)) dismissNotice(noticeKey(id));
+    for (const [id, state] of seen.current) if (state === 'loading' && !next.has(id)) { dismissNotice(noticeKey(id)); posted.current.delete(id); }
     seen.current = next;
   }, [known, snapshot.catalog, locale]);
 }
