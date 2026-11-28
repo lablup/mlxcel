@@ -26,6 +26,9 @@ use crate::models::llama3;
 /// Upper bound on `effective_num_loops * num_hidden_layers`, the KV cache
 /// count one sequence allocates. The published checkpoint needs 44; the bound
 /// only stops a corrupt loop count from allocating millions of caches.
+/// `cache_slots` rejects a zero-layer config, so with at least one layer the
+/// cap also bounds the loop count (and the per-loop graph the forward pass
+/// builds) to `MAX_CACHE_SLOTS`.
 pub const MAX_CACHE_SLOTS: usize = 1 << 16;
 
 /// The flags of the reference implementation that have no weights of their
@@ -93,6 +96,14 @@ impl ModelArgs {
         if loops == 0 {
             return Err(
                 "nanbeige config: effective_num_loops is 0 (num_loops must be at least 1)"
+                    .to_string(),
+            );
+        }
+        // Zero layers would make the product 0 for any loop count, letting an
+        // unbounded loop count through to the forward pass.
+        if self.base.num_hidden_layers == 0 {
+            return Err(
+                "nanbeige config: num_hidden_layers is 0 (a zero-layer model is not runnable)"
                     .to_string(),
             );
         }

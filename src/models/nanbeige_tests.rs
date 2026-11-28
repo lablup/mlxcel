@@ -248,6 +248,18 @@ fn zero_loops_and_overflowing_cache_counts_are_rejected() {
 }
 
 #[test]
+fn zero_layer_configs_are_rejected_whatever_the_loop_count() {
+    let zero_layers = || with(base_config(), "num_hidden_layers", json!(0));
+    let err = parse(with(zero_layers(), "num_loops", json!(1u64 << 40))).unwrap_err();
+    assert!(err.contains("num_hidden_layers is 0"), "{err}");
+    let err = parse(with(zero_layers(), "num_loops", json!(1))).unwrap_err();
+    assert!(err.contains("num_hidden_layers is 0"), "{err}");
+    let weights = json!(vec![1.0; 1 << 20]);
+    let err = parse(with(zero_layers(), "loop_loss_weights", weights)).unwrap_err();
+    assert!(err.contains("num_hidden_layers is 0"), "{err}");
+}
+
+#[test]
 fn the_llama_fields_parse_through_the_shared_reader() {
     let args = parse(base_config()).unwrap();
     assert_eq!(args.base.num_hidden_layers, 2);
