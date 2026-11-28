@@ -98,8 +98,8 @@ export async function expectSafeLayout(page: Page): Promise<void> {
       const scrollLockHeld = (): boolean => document.querySelector('dialog.astryx-mobile-nav[open], dialog[open][aria-modal="true"]') !== null;
       if (element === document.documentElement) return !scrollLockHeld() || properties.some((key) => !['overflow', 'overflow-x', 'overflow-y', 'overscroll-behavior-y', 'scrollbar-gutter', 'padding-right', 'padding-inline-end'].includes(key));
       if (element === document.body) return !scrollLockHeld() || properties.some((key) => !['overflow', 'overflow-x', 'overflow-y', 'overscroll-behavior-y', 'position', 'top', 'left', 'right', 'padding-right'].includes(key));
-      // NoticeBanner and a toast (both Astryx Banner): the negative margins of the wrapping action row, as StyleX custom properties.
-      if (element.matches('.ds-notice .astryx-banner div, .ds-toast-stack .astryx-banner div')) return onlyCustom();
+      // NoticeBanner and a toast (both Astryx Banner): the negative margins of the action row (the header's last child, Banner's end area), as StyleX custom properties.
+      if (element.matches('.ds-notice .astryx-banner > div:last-child, .ds-toast-stack .astryx-banner > div:last-child')) return onlyCustom();
       // CountBadge's overlay (ui-common): its corner offset, as its own custom properties.
       if (element.matches('.ds-count-badge .uic-count-badge__overlay')) return properties.some((key) => !key.startsWith('--count-badge-offset-'));
       // Shared SmoothHeight: the measured content height while active. Scoped to the product
