@@ -1222,17 +1222,19 @@ jobs:
 
       - name: Check the tag carries the image definition
         id: dockerfile
-        # A self-healing dispatch for a tag older than issue #3484 checks out a
-        # tree without docker/Dockerfile.cuda. There is nothing to build for
-        # it, which is not a release failure.
+        # A self-healing dispatch for an older tag checks out a tree without
+        # docker/Dockerfile.cuda (before #3484) or without the scripts this job
+        # runs (before #3485). There is nothing to publish for it, which is not
+        # a release failure.
         run: |
           set -euo pipefail
-          if [ -f docker/Dockerfile.cuda ]; then
+          if [ -f docker/Dockerfile.cuda ] && [ -f scripts/ci/docker_image_tags.sh ] \
+            && [ -f scripts/ci/free_docker_disk.sh ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
             echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice title=No container image::${RELEASE_TAG} has no docker/Dockerfile.cuda; no image is published for it."
+            echo "::notice title=No container image::${RELEASE_TAG} predates the CUDA image (no docker/Dockerfile.cuda or publish scripts); no image is published for it."
           fi
 
       - name: Compute image tags
@@ -1256,16 +1258,9 @@ jobs:
 
       - name: Free disk space
         if: steps.dockerfile.outputs.present == 'true'
-        # The debug target pulls the cudnn-devel image of both arches, several
-        # GB each, into the builder. The hosted image's preinstalled SDKs are
-        # what make room for it.
-        run: |
-          set -euo pipefail
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
-            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          docker system prune -af
-          df -h /
+        # The spark1 dry run measured the builder at 28.9 GB after the
+        # two-platform runtime build and 47.5 GB after the debug build.
+        run: bash scripts/ci/free_docker_disk.sh
 
       - name: Set up Docker Buildx
         if: steps.dockerfile.outputs.present == 'true'

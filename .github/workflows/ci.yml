@@ -357,6 +357,7 @@ jobs:
               - 'docker/**'
               - '.dockerignore'
               - 'scripts/ci/nvrtc_header_allowlist.txt'
+              - 'scripts/ci/free_docker_disk.sh'
             # The image tag rule of release.yml's publish-images job.
             docker_tags:
               - 'scripts/ci/docker_image_tags*'
@@ -2459,11 +2460,11 @@ jobs:
   # no secret: the token is the read-only default, used only to list releases,
   # so the job is safe on a fork PR.
   #
-  # The runtime target is built for both platforms because this is the only
-  # place before a release where an amd64 host builds the arm64 image (the
-  # ports.ubuntu.com and sbsa repository branches). The debug target is built
-  # for amd64 only: it is the cudnn-devel image plus files the runtime build
-  # already checked, and both arches would need twice the disk.
+  # Both targets are built for both platforms, as publish-images does: this
+  # is the only place before a release where an amd64 host builds the arm64
+  # image (the ports.ubuntu.com and sbsa repository branches), and where the
+  # disk peak of the two-platform debug build (47.5 GB of builder storage in
+  # the spark1 dry run) meets a hosted runner.
   docker-build:
     name: Docker image build
     needs: changes
@@ -2500,12 +2501,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Free disk space
-        run: |
-          set -euo pipefail
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
-            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          docker system prune -af
-          df -h /
+        run: bash scripts/ci/free_docker_disk.sh
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -2523,12 +2519,12 @@ jobs:
           docker buildx prune -af
           df -h /
 
-      - name: Build the debug image (linux/amd64)
+      - name: Build the debug image (linux/amd64, linux/arm64)
         env:
           MLXCEL_VERSION: ${{ steps.release.outputs.tag }}
         run: |
           docker buildx build -f docker/Dockerfile.cuda \
-            --platform linux/amd64 --target debug \
+            --platform linux/amd64,linux/arm64 --target debug \
             --build-arg MLXCEL_VERSION="$MLXCEL_VERSION" .
 
   # The tag rule of release.yml's publish-images job: which release moves
