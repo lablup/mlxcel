@@ -38,19 +38,19 @@
 # architecture rather than in the cudnn-devel image, and why libraries are
 # found with readelf instead of ldd (docker/collect-runtime-libs.sh).
 #
-# The runtime base is a chiseled Ubuntu rootfs because the binaries need a
-# glibc newer than any distroless image offers: up to GLIBC_2.39 for builds
-# on Ubuntu 24.04 (gcr.io/distroless/cc-debian12 has 2.36), and GLIBC_2.43 for
-# the x86_64 v0.9.0 beta releases, whose runner moved to Ubuntu 26.04
-# (distroless cc-debian13 has 2.41). The Ubuntu release and the CUDA version
-# can be set per architecture for that reason; the build fails, naming the
-# symbol version, when a binary needs a newer glibc or libstdc++ than the
+# The runtime base is a chiseled Ubuntu rootfs. Builds made on Ubuntu 24.04
+# need up to GLIBC_2.39 (gcr.io/distroless/cc-debian12 has 2.36). The x86_64
+# v0.9.0 beta releases need GLIBC_2.43 because their runner moved to Ubuntu
+# 26.04, which rules out the distroless cc-debian13 fallback as well (Debian
+# 13 ships 2.41; not checked in that image). The Ubuntu release and the CUDA
+# version can therefore be set per architecture, and the build fails, naming
+# the symbol version, when a binary needs a newer glibc or libstdc++ than the
 # chosen release has.
 
-# CUDA_VERSION: the toolkit the aarch64 release job builds with (nvcc
-# 13.0.r13.0 on the GB10 runner). The x86_64 job's toolkit minor is not
-# printed in its logs and was not measured; its v0.9.0 beta binaries need
-# GLIBC_2.43, so that architecture needs AMD64_UBUNTU_VERSION=26.04 and an
+# CUDA_VERSION: CUDA 13.0, the toolkit on the GB10 build host this image
+# was validated on (nvcc 13.0.r13.0). Neither release job prints its toolkit
+# minor, so that match is not verified. The x86_64 v0.9.0 beta binaries
+# need GLIBC_2.43, so that architecture needs AMD64_UBUNTU_VERSION=26.04 and an
 # AMD64_CUDA_VERSION that nvidia/cuda publishes for 26.04 (13.3.1 or later).
 ARG CUDA_VERSION=13.0.2
 ARG UBUNTU_VERSION=24.04

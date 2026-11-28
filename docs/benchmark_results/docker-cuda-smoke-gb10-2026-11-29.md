@@ -16,7 +16,7 @@ Issue: [#3484](https://github.com/lablup/mlxcel/issues/3484), epic [#3488](https
 
 One run per cell; timings are from a loaded host and are not GB10 start-up numbers.
 
-| Cell | `/cache` | Environment | Start | JIT notice | Refusal or `ignored` line | Cache files after | Second start changed files | Ready (s) | First token from start (s) | `docker stop` (s) | Exit code |
+| Cell | `/cache` | Environment | Start | JIT notice | Refusal or `ignored` line | Cache files after | Second start changed files | Ready (s) | Chat response from start (s) | `docker stop` (s) | Exit code |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | A | named volume (image `/cache`, `65532` `0700`) | image defaults | 1st | yes | no | 24 | | 8.5 | 23.6 | 1.43 | 0 |
 | A | same | image defaults | 2nd | no | no | 24 | no (identical) | 2.3 | 2.9 | 0.74 | 0 |
@@ -28,21 +28,21 @@ One run per cell; timings are from a loaded host and are not GB10 start-up numbe
 - Every container ran as `65532:65532`. `mlxcel` created `/cache/mlxcel`, `/cache/mlxcel/cuda-ptx` and `/cache/mlxcel/cuda-ptx/<mlx-commit>` as `0700`, owned by 65532.
 - Cell C shows Rule 1 of #3503 succeeding inside the image: the shipped `/etc/passwd`, `/etc/group` and files-only `/etc/nsswitch.conf` prove group 65532 private, and an empty `MLXCEL_CACHE_TRUSTED_ROOT` is treated as unset (no `ignored` line).
 - Each `docker stop` logged `shutdown signal received: SIGTERM` and exited 0 well inside the 30 s drain default.
-- Chat completions returned text. Qwen3 spent the 24 tokens in `reasoning_content`, so `content` was empty.
+- Chat completions (non-streaming, 24 tokens) returned text; the response column is the time from `docker run` to the full response. Qwen3 spent the 24 tokens in `reasoning_content`, so `content` was empty.
 - `docker run --entrypoint mlxcel ... generate -m mlx-community/Qwen3-4B-4bit -p Hello -n 20` exited 0 with the warm cache (no JIT notice).
 - `docker run --entrypoint sh` failed with exit 127: the image has no shell (an export of the rootfs contains no `sh`, `bash` or `dash`).
-- `/health` never answered 503 in these runs: the port answered only once it was ready (200). Model load took 0.75 s, so the 503 window, if the listener is up during it, is shorter than the poll interval. Not settled here.
+- `/health` never answered 503: no poll before the first 200 got any HTTP response. The server log shows why: in this single-model start the listener comes up only after the model is loaded and warmed (`Warmup complete`, then `Starting mlxcel server on http://0.0.0.0:8080`), so the 503 `Loading model` answer the issue expects does not occur here. Readiness probes therefore see connection refused, then 200.
 
 ## Image contents
 
 - Runtime image size (arm64, local binaries for `sm_121` only): 2.34 GB. The debug target built (cache-only) but was not loaded, so its size was not measured; it is the 7.04 GB `cudnn-devel` image plus `/opt/mlxcel`.
 - Shared libraries the binaries need, from `readelf -d` (NEEDED, recursive) plus a cold-cache `LD_DEBUG=libs` run in the devel image: `libcudart.so.13 libcublasLt.so.13 libcublas.so.13 libcufft.so.12 libcusolver.so.12 libcusparse.so.12 libnvJitLink.so.13 libnvrtc.so.13 libnvrtc-builtins.so.13.0`, cuDNN `libcudnn.so.9` with `libcudnn_graph libcudnn_heuristic libcudnn_engines_precompiled libcudnn_engines_runtime_compiled` (loaded) and `libcudnn_adv libcudnn_cnn libcudnn_ops` (kept), `libopenblas.so.0 libgfortran.so.5`, and from chisel slices `libc libm libstdc++ libgcc_s libssl libcrypto libz`. From the driver: `libcuda.so.1`, `libnvidia-ml.so.1`, `libnvidia-ptxjitcompiler.so.1`, all injected by the toolkit and resolved without an `ldconfig` binary in the image. NCCL was not loaded and is not shipped.
-- CUDA toolkit headers NVRTC opened from `/usr/local/cuda/include` in that run (strace): `cooperative_groups.h`, `cooperative_groups/details/{driver_abi,helpers,info,invoke,memory,partitioning,sync}.h`, `cuComplex.h`, `cuda_bf16.h`, `cuda_fp16.h`, `cuda_fp4.h`, `cuda_fp4.hpp`, `cuda_fp6.h`, `cuda_fp6.hpp`, `cuda_fp8.h`, `cuda_fp8.hpp`, `cuda_runtime_api.h`, `cuda_runtime.h`, `math_constants.h`, `vector_types.h`. All other headers came from the bundled `include/{cccl,cute,cutlass}`.
+- CUDA toolkit headers NVRTC opened from `/usr/local/cuda/include` in that run (strace, in a `cudnn-devel` probe container running the same binaries, not in the runtime image): `cooperative_groups.h`, `cooperative_groups/details/{driver_abi,helpers,info,invoke,memory,partitioning,sync}.h`, `cuComplex.h`, `cuda_bf16.h`, `cuda_fp16.h`, `cuda_fp4.h`, `cuda_fp4.hpp`, `cuda_fp6.h`, `cuda_fp6.hpp`, `cuda_fp8.h`, `cuda_fp8.hpp`, `cuda_runtime_api.h`, `cuda_runtime.h`, `math_constants.h`, `vector_types.h`. All other headers came from the bundled `include/{cccl,cute,cutlass}`.
 
 ## License gate
 
 - [CUDA EULA](https://docs.nvidia.com/cuda/eula/index.html) (page updated 2026-11-02), Attachment A, lists as distributable every library above, and these headers: `nvrtc.h`, `cuda_occupancy.h`, the floating point type headers (`cuda_fp16`, `cuda_bf16`, `cuda_fp8`, `cuda_fp6`, `cuda_fp4`, `.h` and `.hpp`) and "CUDA Headers for Runtime Compilation" (`crt/host_defines.h`, `cuComplex.h`, `cuda_awbarrier*.h`, `cuda_pipeline*.h`, `cuda_runtime_api.h`, `cuda.h`, `cuda/std/{tuple,type_traits,utility}`, `device_types.h`, `vector_functions.h`, `vector_types.h`).
-- Not listed: `cuda_runtime.h`, `cooperative_groups.h` with `cooperative_groups/details/*`, and `math_constants.h`. Their file banners say reproduction to third parties needs NVIDIA's written consent. They are reached from mlxcel's own JIT sources: `cooperative_groups.h` from the generated source in the overlay's `compiled.cpp` and `custom_kernel.cpp`, `math_constants.h` from MLX's `device/unary_ops.cuh`.
+- Not listed: `cuda_runtime.h`, `cooperative_groups.h` with `cooperative_groups/details/*`, and `math_constants.h`. They are reached from mlxcel's own JIT sources: `cooperative_groups.h` from the generated source in the overlay's `compiled.cpp` and `custom_kernel.cpp`, `math_constants.h` from MLX's `device/unary_ops.cuh`.
 - The [NVIDIA Deep Learning Container License](https://developer.nvidia.com/ngc/nvidia-deep-learning-container-license) that covers the `nvidia/cuda` images allows distributing a derived container only when it "includes the entire CONTAINER" (1.c) and forbids distributing portions of it otherwise (4.c), so copying files out of the devel image into a chiseled rootfs needs a basis of its own for every file.
 - [cuDNN SLA](https://docs.nvidia.com/deeplearning/cudnn/latest/reference/eula.html): the runtime `.so` files are distributable with an application.
 
@@ -55,7 +55,9 @@ One run per cell; timings are from a loaded host and are not GB10 start-up numbe
 ## Not measured
 
 - Any amd64 container run, and any x86_64 GPU. The amd64 library set comes from `readelf` only; its dlopen set was assumed equal to arm64's.
-- The x86_64 release job's CUDA toolkit minor (its logs do not print it).
+- The CUDA toolkit minor of either release job. Their logs do not print it; 13.0.2 matches spark1's toolkit (13.0), and spark1 was not confirmed to be the aarch64 release runner.
+- The `AMD64_UBUNTU_VERSION=26.04` path (chisel `ubuntu-26.04` slices, OpenBLAS package names there, a CUDA 13.3.1+ base), the combined `--platform linux/amd64,linux/arm64` build, and the amd64 debug target.
+- The glibc of `gcr.io/distroless/cc-debian13` (2.41 is the Debian 13 version, not checked in the image).
 - The release binaries at run time: every container run used the local `main` build, because no release yet has #3508 and #3509.
 - The debug image at run time and its size.
 - A 503 from `/health` during model load (see above).
