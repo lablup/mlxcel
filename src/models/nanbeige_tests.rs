@@ -204,6 +204,44 @@ fn skip_loop_final_norm_changes_the_hidden_states() {
     );
 }
 
+#[test]
+fn norm_runs_exactly_once_after_every_loop_when_not_skipped() {
+    // The reference is an explicit unroll: a two-layer Llama whose
+    // `hidden_states` ends in the shared norm, run once per loop on the
+    // previous loop's output, then the LM head. A missing norm after the last
+    // loop, an extra one at the end, or a missing inter-loop norm all move the
+    // result far past the tolerance.
+    let _guard = mlx_test_guard();
+    let looped = model(base_config());
+    let stack = unrolled_llama(1);
+    let mut a = LanguageModel::make_caches(&looped);
+    let (mut c1, mut c2) = (stack.make_caches(), stack.make_caches());
+    let ids = ids(&PROMPT);
+    let h1 = stack.hidden_states(&ids, None, &mut c1, None);
+    let h2 = stack.hidden_states(&ids, Some(&h1), &mut c2, None);
+    let want = stack.logits_from_hidden(&h2);
+    let got = LanguageModel::forward(&looped, &ids, &mut a, None);
+    assert!(max_abs_diff(&got, &want) < 1e-4, "norm placement differs");
+    let hidden = looped.hidden_states(&ids, None, &mut looped.make_caches(), None);
+    assert!(max_abs_diff(&hidden, &h2) < 1e-4, "hidden states differ");
+}
+
+#[test]
+fn one_loop_with_the_norm_every_loop_equals_a_plain_llama_stack() {
+    // One loop: the only norm is the final one, whichever flag is set.
+    let _guard = mlx_test_guard();
+    let llama = unrolled_llama(1);
+    let mut want_caches = llama.make_caches();
+    let want = Llama3Model::forward(&llama, &ids(&PROMPT), &mut want_caches, None);
+    for skip in [false, true] {
+        let config = with(base_config(), "num_loops", json!(1));
+        let m = model(with(config, "skip_loop_final_norm", json!(skip)));
+        let mut caches = LanguageModel::make_caches(&m);
+        let got = LanguageModel::forward(&m, &ids(&PROMPT), &mut caches, None);
+        assert!(max_abs_diff(&got, &want) < 1e-4, "skip={skip}");
+    }
+}
+
 // Config.
 
 #[test]
