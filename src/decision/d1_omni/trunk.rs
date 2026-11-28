@@ -30,6 +30,11 @@
 //! (`trunk_tests` checks this). Every row of one batch follows the same
 //! prefix (the questions of one request share its media), so the text is
 //! the slice `prefix .. prefix + text_len` of every row.
+//!
+//! Because the prefix never reads the text, a request with several
+//! questions runs it once ([`Trunk::prefix_state`]) and each batch of its
+//! rows runs only the text after it ([`Trunk::text_hidden_after`]), as
+//! upstream's `_run` does for rows that share a media prefix.
 
 use anyhow::{Result, anyhow};
 use mlxcel_core::weights::WeightMap;
@@ -38,7 +43,7 @@ use serde_json::{Value, json};
 
 use crate::decision::marker_head::MarkerBatch;
 use crate::embeddings::loader::QuantizationParams;
-use crate::models::lfm2::{Lfm2Model, ModelArgs};
+use crate::models::lfm2::{Lfm2Model, MediaPrefixState, ModelArgs};
 
 /// The LFM2 config the trunk is built from: `text_config` with the keys
 /// `ModelArgs` needs and d1-omni's checkpoints leave out (no conv bias, the
@@ -111,24 +116,79 @@ impl Trunk {
         Ok(mlxcel_core::multiply(&text, &text_pad))
     }
 
-    /// The trunk output over every position, `[B, P + T, D]`, and `P`.
-    pub(crate) fn hidden(
+    /// Upstream `prefix_state`: the per-layer state text after the `[P, D]`
+    /// media `prefix` reads, evaluated.
+    pub(crate) fn prefix_state(&self, prefix: &MlxArray) -> Result<MediaPrefixState, String> {
+        let shape = mlxcel_core::array_shape(prefix);
+        let media = mlxcel_core::reshape(
+            &mlxcel_core::astype(prefix, self.dtype),
+            &[1, shape[0], shape[1]],
+        );
+        let state = self
+            .model
+            .media_prefix_state(&media)
+            .ok_or_else(|| "the d1-omni trunk must be bidirectional".to_string())?;
+        state.eval();
+        Ok(state)
+    }
+
+    /// [`Self::text_hidden`] for rows that all follow the media prefix of
+    /// `state`: only the text runs (upstream `after`). `[B, T, D]`, zero at
+    /// padding.
+    pub(crate) fn text_hidden_after(
         &self,
-        prefix: Option<&MlxArray>,
+        state: &MediaPrefixState,
         batch: &MarkerBatch,
-    ) -> Result<(UniquePtr<MlxArray>, i32), String> {
-        let (ids, attention) = batch.arrays();
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let (text, attention, text_pad) = self.text_embeddings(batch);
         let rows = batch.rows as i32;
         let text_len = batch.length as i32;
+        let prefix_len = state.length();
+        let real = mlxcel_core::not_equal(&attention, &mlxcel_core::from_slice_i32(&[0], &[]));
+        // Text sees every prefix key and its own real keys.
+        let prefix_keys = mlxcel_core::ones(&[rows, prefix_len], dtype::BOOL);
+        let mask = mlxcel_core::reshape(
+            &mlxcel_core::concatenate(&prefix_keys, &real, 1),
+            &[rows, 1, 1, prefix_len + text_len],
+        );
+        let hidden = self
+            .model
+            .forward_embeds_after_media_prefix(&text, state, &mask, &text_pad)?;
+        Ok(mlxcel_core::multiply(&hidden, &text_pad))
+    }
+
+    /// The text embeddings of `batch` (zero at padding, in the trunk dtype),
+    /// its `[B, T]` int attention and its `[B, T, 1]` padding multiplier.
+    fn text_embeddings(
+        &self,
+        batch: &MarkerBatch,
+    ) -> (
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+    ) {
+        let (ids, attention) = batch.arrays();
         let text_pad = mlxcel_core::reshape(
             &mlxcel_core::astype(&attention, self.dtype),
-            &[rows, text_len, 1],
+            &[batch.rows as i32, batch.length as i32, 1],
         );
         // Upstream pads with zeros, not with the pad token's embedding.
         let text = mlxcel_core::multiply(
             &mlxcel_core::astype(&self.model.input_embeddings(&ids), self.dtype),
             &text_pad,
         );
+        (text, attention, text_pad)
+    }
+
+    /// The trunk output over every position, `[B, P + T, D]`, and `P`.
+    pub(crate) fn hidden(
+        &self,
+        prefix: Option<&MlxArray>,
+        batch: &MarkerBatch,
+    ) -> Result<(UniquePtr<MlxArray>, i32), String> {
+        let (text, attention, _) = self.text_embeddings(batch);
+        let rows = batch.rows as i32;
+        let text_len = batch.length as i32;
         let (embeds, pad, prefix_len) = match prefix {
             Some(prefix) => {
                 let shape = mlxcel_core::array_shape(prefix);

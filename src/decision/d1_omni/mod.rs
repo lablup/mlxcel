@@ -33,7 +33,8 @@
 //! A request carries images or audio, not both; the check is this model's
 //! (upstream moved it out of the shared gate). Each question is one row,
 //! the media prefix in front of its text; the image or audio encoders run
-//! once per request.
+//! once per request, and so does the trunk over the prefix when the request
+//! has several questions (the rows continue its state).
 
 pub(crate) mod audio;
 pub(crate) mod prompt;
@@ -313,15 +314,15 @@ impl D1OmniModel {
         Ok((Prefix::Text, None, 0))
     }
 
-    /// Marker logits `[B * M]` (row-major) for one batch.
-    fn forward(
+    /// Marker logits `[B * M]` (row-major) for one batch from the trunk's
+    /// text hidden states.
+    fn head_logits(
         &self,
-        prefix: Option<&MlxArray>,
+        text: &MlxArray,
         batch: &MarkerBatch,
         qtypes: &[i32],
     ) -> Result<Vec<f32>, DecisionError> {
-        let text = self.trunk.text_hidden(prefix, batch).map_err(internal)?;
-        let hidden = add_type_embedding(&text, &self.type_emb, qtypes);
+        let hidden = add_type_embedding(text, &self.type_emb, qtypes);
         let mask = batch.key_padding_mask(self.trunk.dtype());
         let hidden = self.head.forward(&hidden, &mask);
         let logits = self
@@ -396,9 +397,23 @@ impl D1OmniModel {
             rows.push(row);
         }
         let lengths: Vec<usize> = rows.iter().map(|(ids, _)| positions + ids.len()).collect();
+        // Upstream `_run`: the questions of one media request share its
+        // prefix, which then runs once and each batch runs only the text
+        // after it; a lone question runs with its prefix.
+        let shared = match prefix.as_deref() {
+            Some(prefix) if rows.len() > 1 => {
+                Some(self.trunk.prefix_state(prefix).map_err(internal)?)
+            }
+            _ => None,
+        };
+        let widths: Vec<usize> = if shared.is_some() {
+            rows.iter().map(|(ids, _)| ids.len()).collect()
+        } else {
+            lengths.clone()
+        };
         let calibrate = kind == Prefix::Text;
         let mut out: Vec<Option<Vec<f64>>> = vec![None; rows.len()];
-        for batch_rows in rows::batches(&lengths, self.token_budget) {
+        for batch_rows in rows::batches(&lengths, &widths, self.token_budget) {
             let chunk: Vec<(Vec<u32>, Vec<usize>)> =
                 batch_rows.iter().map(|&i| rows[i].clone()).collect();
             let batch = MarkerBatch::pad(&chunk, 0).map_err(internal)?;
@@ -406,7 +421,12 @@ impl D1OmniModel {
                 .iter()
                 .map(|&i| qtype(questions[i].1.kind))
                 .collect();
-            let logits = self.forward(prefix.as_deref(), &batch, &qtypes)?;
+            let text = match &shared {
+                Some(state) => self.trunk.text_hidden_after(state, &batch),
+                None => self.trunk.text_hidden(prefix.as_deref(), &batch),
+            }
+            .map_err(internal)?;
+            let logits = self.head_logits(&text, &batch, &qtypes)?;
             for (row, &index) in batch_rows.iter().enumerate() {
                 let start = row * batch.options;
                 let values = logits

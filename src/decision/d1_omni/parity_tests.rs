@@ -41,6 +41,7 @@ use super::D1OmniModel;
 use super::mod_tests::{checkpoint, fixture, request_media, validated};
 use crate::decision::{DecisionKind, detect_decision_kind, load_decision_model, predict};
 use crate::embeddings::loader::read_embedding_config;
+use crate::test_support::checkpoint_serial::decision_checkpoint_serial as serial;
 
 /// The acceptance bound on every probability and answer number.
 const TOLERANCE: f64 = 1e-4;
@@ -152,6 +153,7 @@ fn f32_model() -> Option<D1OmniModel> {
 
 #[test]
 fn d1_omni_text_matches_mlx_vlm_in_f32() {
+    let _serial = serial();
     let Some(mut model) = f32_model() else {
         return;
     };
@@ -161,6 +163,7 @@ fn d1_omni_text_matches_mlx_vlm_in_f32() {
 
 #[test]
 fn d1_omni_cats_image_matches_mlx_vlm_in_f32() {
+    let _serial = serial();
     let Some(mut model) = f32_model() else {
         return;
     };
@@ -169,6 +172,7 @@ fn d1_omni_cats_image_matches_mlx_vlm_in_f32() {
 
 #[test]
 fn d1_omni_speech_matches_mlx_vlm_in_f32() {
+    let _serial = serial();
     let Some(mut model) = f32_model() else {
         return;
     };
@@ -180,6 +184,7 @@ fn d1_omni_speech_matches_mlx_vlm_in_f32() {
 /// scorer.
 #[test]
 fn d1_omni_split_batches_answer_like_one_batch() {
+    let _serial = serial();
     let Some(dir) = checkpoint("d1-omni-600m") else {
         return;
     };
@@ -209,6 +214,7 @@ fn d1_omni_split_batches_answer_like_one_batch() {
 /// the README text request with upstream's f32 argmax on every question.
 #[test]
 fn d1_omni_8bit_keeps_the_f32_argmax() {
+    let _serial = serial();
     let Some(dir) = checkpoint("d1-omni-600m-mlx-8bit") else {
         return;
     };

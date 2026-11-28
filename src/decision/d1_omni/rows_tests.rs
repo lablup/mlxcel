@@ -24,19 +24,43 @@ use crate::decision::Answer;
 fn batches_run_longest_first_under_the_budget() {
     // Longest first, ties in request order.
     assert_eq!(
-        batches(&[10, 40, 40, 25], 1000),
+        batches(&[10, 40, 40, 25], &[10, 40, 40, 25], 1000),
         vec![vec![1, 2, 3]]
             .into_iter()
             .chain([vec![0]])
             .collect::<Vec<_>>()
     );
     // `(size + 1) * longest <= budget`.
-    assert_eq!(batches(&[40, 40, 40], 80), vec![vec![0, 1], vec![2]]);
+    assert_eq!(
+        batches(&[40, 40, 40], &[40, 40, 40], 80),
+        vec![vec![0, 1], vec![2]]
+    );
     // A row over the budget still runs, alone.
-    assert_eq!(batches(&[500, 10], 100), vec![vec![0], vec![1]]);
+    assert_eq!(batches(&[500, 10], &[500, 10], 100), vec![vec![0], vec![1]]);
     // No row padded past twice its length.
-    assert_eq!(batches(&[100, 50, 49], 1000), vec![vec![0, 1], vec![2]]);
-    assert!(batches(&[], 10).is_empty());
+    assert_eq!(
+        batches(&[100, 50, 49], &[100, 50, 49], 1000),
+        vec![vec![0, 1], vec![2]]
+    );
+    assert!(batches(&[], &[], 10).is_empty());
+}
+
+/// Rows that continue a shared media prefix apply the twice-the-length rule
+/// to their text, as upstream's `shared` batches do, while the order and
+/// the budget still count the prefix.
+#[test]
+fn shared_prefix_batches_compare_text_widths() {
+    // 1000 prefix positions: the full lengths are within 2x, the texts not.
+    assert_eq!(
+        batches(&[1100, 1040], &[100, 40], 10_000),
+        vec![vec![0], vec![1]]
+    );
+    assert_eq!(batches(&[1100, 1060], &[100, 60], 10_000), vec![vec![0, 1]]);
+    // The budget counts the prefix: 2 * 1100 > 2000.
+    assert_eq!(
+        batches(&[1100, 1060], &[100, 60], 2_000),
+        vec![vec![0], vec![1]]
+    );
 }
 
 #[test]

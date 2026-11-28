@@ -133,3 +133,52 @@ fn text_rows_match_the_bidirectional_lfm2_forward() {
         assert!(gap <= 1e-5, "row {row}: {gap}");
     }
 }
+
+/// Rows that continue a media prefix run once (`prefix_state`, then
+/// `text_hidden_after`) get the text outputs of the full forward over prefix
+/// plus text, padded rows included: the shared prefix is an optimization,
+/// not a different model.
+#[test]
+fn shared_prefix_text_matches_the_full_forward() {
+    let trunk = trunk();
+    let media = media();
+    let rows = vec![
+        (vec![3u32, 9, 4, 11, 6], vec![1]),
+        (vec![5u32, 2], vec![0]),
+        (vec![7u32, 8, 1], vec![2]),
+    ];
+    let batch = MarkerBatch::pad(&rows, 0).expect("batch");
+    let full = values(
+        &trunk
+            .text_hidden(Some(&media), &batch)
+            .expect("full forward"),
+    );
+    let state = trunk.prefix_state(&media).expect("prefix state");
+    assert_eq!(state.length() as usize, PREFIX);
+    let shared = values(
+        &trunk
+            .text_hidden_after(&state, &batch)
+            .expect("shared forward"),
+    );
+    assert_eq!(full.len(), shared.len());
+    // Measured 9.3e-10. Dropping the conv's prefix tap moves the tiny
+    // model's text by only 1e-6 to 3e-6 (its attention layer reads the
+    // prefix either way), so the bound sits well below that.
+    let gap = max_gap(&full, &shared);
+    assert!(gap <= 1e-7, "shared prefix vs full forward: {gap}");
+    // The state is reusable: a second batch over it reads the same prefix.
+    let again = values(
+        &trunk
+            .text_hidden_after(&state, &batch)
+            .expect("second batch"),
+    );
+    assert_eq!(max_gap(&shared, &again), 0.0);
+    // And it is the prefix's: another prefix moves the text outputs.
+    let other = trunk.prefix_state(&media_with(13)).expect("prefix state");
+    let moved = values(
+        &trunk
+            .text_hidden_after(&other, &batch)
+            .expect("other prefix"),
+    );
+    assert!(max_gap(&shared, &moved) > 1e-4);
+}

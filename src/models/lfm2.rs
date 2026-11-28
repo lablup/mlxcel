@@ -75,6 +75,7 @@ mod speculative;
 
 #[path = "lfm2_media_prefix.rs"]
 mod media_prefix;
+pub(crate) use media_prefix::MediaPrefixState;
 pub use speculative::{ConvRollbackSnapshot, VerifyOutput};
 
 // Configuration.

@@ -27,11 +27,13 @@ use crate::decision::{Answer, DecisionError, Question, QuestionKind};
 pub(crate) const TOKEN_BUDGET: usize = 16_384;
 
 /// `_batches`: the row indices in batches, longest first. A batch grows
-/// while `(size + 1) * longest <= budget` and the next row is at least half
-/// the longest; a row over the budget runs alone. `lengths` are the full
-/// row lengths (prefix plus text). Ties keep request order, as Python's
-/// stable `sorted(..., reverse=True)` does.
-pub(crate) fn batches(lengths: &[usize], budget: usize) -> Vec<Vec<usize>> {
+/// while `(size + 1) * longest <= budget` and the next row's width is at
+/// least half the longest row's; a row over the budget runs alone.
+/// `lengths` are the full row lengths (prefix plus text) and set the order
+/// and the budget; `widths` are what the rows run (`lengths` again, or the
+/// text lengths when the rows continue a shared media prefix). Ties keep
+/// request order, as Python's stable `sorted(..., reverse=True)` does.
+pub(crate) fn batches(lengths: &[usize], widths: &[usize], budget: usize) -> Vec<Vec<usize>> {
     let mut order: Vec<usize> = (0..lengths.len()).collect();
     order.sort_by(|&a, &b| lengths[b].cmp(&lengths[a]));
     let mut out = Vec::new();
@@ -41,7 +43,7 @@ pub(crate) fn batches(lengths: &[usize], budget: usize) -> Vec<Vec<usize>> {
         let mut size = 1;
         while size < rest.len()
             && (size + 1).saturating_mul(longest) <= budget
-            && 2 * lengths[rest[size]] >= longest
+            && 2 * widths[rest[size]] >= widths[first]
         {
             size += 1;
         }
