@@ -117,6 +117,14 @@
 //   validated against its manifest, and a cache hit would load bytes that were
 //   never compared to it. The parameter is trailing and defaults to
 //   DiskCache::Use.
+// - Redistributable headers only (lablup/mlxcel#3538): mlxcel_grid.cuh joins
+//   the embedded device headers, and two more embedded texts answer to the
+//   toolkit names cuda_runtime.h and mma.h (mlxcel_cuda_runtime_shim.h,
+//   mlxcel_mma_shim.h), which the bundled CUTLASS includes. With them the JIT
+//   reads only CUDA toolkit headers the CUDA EULA lists as redistributable;
+//   scripts/ci/check_nvrtc_headers.py holds that line. The disk cache keeps
+//   the modules compiled from the earlier sources, which compute the same
+//   results, so no module name changes.
 
 #include "mlx/backend/cuda/jit_module.h"
 #include "mlx/backend/cuda/device.h"
@@ -1208,6 +1216,7 @@ constexpr const char* g_include_names[] = {
     INCLUDE_PREFIX "gemm_sm70.cuh",
     INCLUDE_PREFIX "hadamard.cuh",
     INCLUDE_PREFIX "indexing.cuh",
+    INCLUDE_PREFIX "mlxcel_grid.cuh",
     INCLUDE_PREFIX "qmm_naive.cuh",
     INCLUDE_PREFIX "qmm_sm80.cuh",
     INCLUDE_PREFIX "qmm_sm90.cuh",
@@ -1215,6 +1224,12 @@ constexpr const char* g_include_names[] = {
     INCLUDE_PREFIX "unary_ops.cuh",
     INCLUDE_PREFIX "ternary_ops.cuh",
     INCLUDE_PREFIX "utils.cuh",
+    // Stand-ins for the toolkit headers of these names, which the bundled
+    // CUTLASS includes and which mlxcel may not ship. NVRTC takes an include
+    // from these names before it searches the include path, so the toolkit's
+    // copies are not opened even where one is installed (lablup/mlxcel#3538).
+    "cuda_runtime.h",
+    "mma.h",
 };
 
 #undef INCLUDE_PREFIX
@@ -1230,6 +1245,7 @@ constexpr const char* g_headers[] = {
     jit_source_gemm_sm70,
     jit_source_hadamard,
     jit_source_indexing,
+    jit_source_mlxcel_grid,
     jit_source_qmm_naive,
     jit_source_qmm_sm80,
     jit_source_qmm_sm90,
@@ -1237,6 +1253,8 @@ constexpr const char* g_headers[] = {
     jit_source_unary_ops,
     jit_source_ternary_ops,
     jit_source_utils,
+    jit_source_mlxcel_cuda_runtime_shim,
+    jit_source_mlxcel_mma_shim,
 };
 
 void compile(

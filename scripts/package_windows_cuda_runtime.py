@@ -95,28 +95,24 @@ CUDNN_DLLS = (
 )
 
 # Toolkit headers the NVRTC JIT reaches from the kernels MLX compiles at run
-# time (cooperative_groups.h, cuda_bf16.h, cuda_fp16.h, cuda_fp8.h,
-# math_constants.h, and cuda_runtime.h and mma.h through CUTLASS/CuTe, with
-# their includes). Checked by compiling each header MLX embeds for the JIT
-# with NVRTC 13.4 (sm_120a, sm_90a for qmm_sm90) against only a staged
-# bundle's include/, which needs no GPU. The CUDA EULA's Attachment A lists
-# cuComplex.h, the floating-point type headers, crt/host_defines.h,
-# cuda_runtime_api.h, device_types.h, vector_functions.h and vector_types.h
-# as redistributable; the others below are not on that list (see
-# docs/installation.md).
+# time (cuda_bf16.h, cuda_fp16.h, cuda_fp8.h, and cuComplex.h and vector_types.h
+# through CUTLASS/CuTe, with their includes). The JIT sources no longer include
+# cooperative_groups.h or math_constants.h, and jit_module.cpp answers the
+# bundled CUTLASS's <cuda_runtime.h> and <mma.h> with embedded stand-ins
+# (lablup/mlxcel#3538), so those headers and their own includes are not copied.
+#
+# The CUDA EULA's Attachment A lists cuComplex.h, the floating-point type
+# headers, crt/host_defines.h, cuda_runtime_api.h, device_types.h,
+# vector_functions.h and vector_types.h as redistributable. builtin_types.h,
+# cuda_device_runtime_api.h, driver_types.h, surface_types.h, texture_types.h
+# and vector_functions.hpp are not on that list. They were needed when this
+# list was checked with NVRTC 13.4 on Windows (sm_120a, sm_90a for qmm_sm90,
+# against only a staged bundle's include/), before the stand-ins existed, and
+# stay until that check is repeated on Windows: on Linux, NVRTC 13.0 compiles
+# every JIT root without them (scripts/ci/check_nvrtc_headers.py).
 JIT_HEADERS = (
     "builtin_types.h",
-    "cooperative_groups.h",
-    "cooperative_groups/details/driver_abi.h",
-    "cooperative_groups/details/helpers.h",
-    "cooperative_groups/details/info.h",
-    "cooperative_groups/details/invoke.h",
-    "cooperative_groups/details/memory.h",
-    "cooperative_groups/details/partitioning.h",
-    "cooperative_groups/details/sync.h",
     "crt/host_defines.h",
-    "crt/mma.h",
-    "crt/mma.hpp",
     "cuComplex.h",
     "cuda_bf16.h",
     "cuda_bf16.hpp",
@@ -125,12 +121,9 @@ JIT_HEADERS = (
     "cuda_fp16.hpp",
     "cuda_fp8.h",
     "cuda_fp8.hpp",
-    "cuda_runtime.h",
     "cuda_runtime_api.h",
     "device_types.h",
     "driver_types.h",
-    "math_constants.h",
-    "mma.h",
     "surface_types.h",
     "texture_types.h",
     "vector_functions.h",

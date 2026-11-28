@@ -385,10 +385,24 @@ available on the deployment host, not only the runtime libraries:
   builds fall back to the build tree automatically. Without these headers the
   first quantized-model run fails with
   `cannot open source file "cute/numeric/numeric_types.hpp"`.
-- **CUDA toolkit headers** (`cuda_runtime.h` and friends) come from the host.
-  Install the CUDA toolkit and set `CUDA_HOME` (or `CUDA_PATH`) if it is not at
-  `/usr/local/cuda`. Without them the first NVRTC compile fails with
-  `cannot open source file` errors.
+- **CUDA toolkit headers** come from the host. Install the CUDA toolkit and set
+  `CUDA_HOME` (or `CUDA_PATH`) if it is not at `/usr/local/cuda`. Without them
+  the first NVRTC compile fails with `cannot open source file` errors. The JIT
+  reads only a few of them. With CUDA 13.0 on GB10 a cold-cache run opens
+  `cuda_fp16.h`, `cuda_bf16.h`, `cuda_fp8.h`, `cuda_fp6.h`, `cuda_fp4.h` (and
+  the `.hpp` files of the last three), `cuComplex.h`, `cuda_runtime_api.h` and
+  `vector_types.h`, and nothing else from the toolkit. All of these are in the
+  CUDA EULA's Attachment A ("CUDA Floating Point Type Headers" and "CUDA
+  Headers for Runtime Compilation"), so a host without the toolkit, such as a
+  slim container image, can carry just the headers in
+  [`scripts/ci/nvrtc_header_allowlist.txt`](../scripts/ci/nvrtc_header_allowlist.txt)
+  in a directory `$CUDA_HOME/include`. The kernels no longer need
+  `cuda_runtime.h`, `cooperative_groups.h`, `math_constants.h` or `mma.h`,
+  which are not on that list. `scripts/ci/check_nvrtc_headers.py` compiles
+  every JIT kernel source against the listed headers alone and runs in the
+  release workflow; the record is
+  [`nvrtc-headers-gb10-2026-11-29.md`](benchmark_results/nvrtc-headers-gb10-2026-11-29.md).
+  It has run with NVRTC 13.0 on Linux aarch64 only.
 - **CUDA shared libraries** come from the host toolkit too. The binary links
   `cudart`, `cublas`, `cublasLt`, `cufft`, `cusolver`, `nvrtc` and cuDNN
   dynamically. cuSOLVER joined that list when the MLX pin moved to `81ba1c6a`
@@ -659,7 +673,7 @@ This writes `dist\mlxcel-cuda-runtime-<version>-win-<x64|arm64>.zip`:
   sub-libraries (for CUDA 13.4 and cuDNN 9.27), and the build's OpenBLAS DLL.
   `bin\` is the runtime directory.
 - `include\` holds the headers the NVRTC kernel compiler needs: the CUDA
-  headers the JIT kernels reach (`cuda_fp16.h`, `cooperative_groups.h`, ...),
+  headers the JIT kernels reach (`cuda_fp16.h`, `cuda_bf16.h`, `cuComplex.h`, ...),
   CCCL (`include\cccl`, the release the build fetched) and CUTLASS (`cute\`,
   `cutlass\`). The binaries use it when it sits in or beside the runtime
   directory.
@@ -699,11 +713,17 @@ Notes:
   no license file, so pass `LICENSE` from the matching `NVIDIA/cccl` release
   tag with `--cccl-license`.
 - Headers and redistribution. The CUDA EULA (Attachment A) lists the CUDA
-  DLLs above and some headers (`cuda_fp16.h`, `cuda_bf16.h`, `cuda_fp8.h`,
-  `cuda_runtime_api.h`, `vector_types.h`, ...) as redistributable, but not
-  every header the JIT kernels include (`cooperative_groups.h`,
-  `math_constants.h`, `cuda_runtime.h`, `mma.h`, `driver_types.h`, ...). The bundle is meant for your own
-  machines; confirm the terms with NVIDIA before publishing one.
+  DLLs above and the headers the JIT kernels include (`cuda_fp16.h`,
+  `cuda_bf16.h`, `cuda_fp8.h`, `cuComplex.h`, `cuda_runtime_api.h`,
+  `vector_types.h`, ...) as redistributable. The kernels no longer include
+  `cooperative_groups.h`, `math_constants.h`, `cuda_runtime.h` or `mma.h`, and
+  the bundle no longer copies them. It still copies six headers Attachment A
+  does not list (`builtin_types.h`, `cuda_device_runtime_api.h`,
+  `driver_types.h`, `surface_types.h`, `texture_types.h`,
+  `vector_functions.hpp`): NVRTC on Linux compiles every kernel without them,
+  and they stay until the same check has run with NVRTC on Windows. The bundle
+  is meant for your own machines; confirm the terms with NVIDIA before
+  publishing one.
 - `CUDA_HOME` outranks the bundle's headers; `CUDA_PATH`, which the CUDA
   installer sets machine-wide, does not.
 - The runtime directory, the bundle's `include\` and the folder holding

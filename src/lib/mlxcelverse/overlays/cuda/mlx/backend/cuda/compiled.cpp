@@ -7,6 +7,10 @@
 // with "no suitable conversion function from complex64_t to float" (issue
 // #2739, the CUDA analog of the ROCm fix in #2613). CastOp keeps the real
 // part, and tests both parts for bool, as MLX does on every backend.
+// Modified by mlxcel: the generated kernels take their index from
+// grid_thread_rank() (device/mlxcel_grid.cuh) and no longer include
+// cooperative_groups.h, a CUDA toolkit header that is not on the CUDA EULA's
+// redistributable list (lablup/mlxcel#3538).
 
 #include "mlx/backend/common/compiled.h"
 #include "mlx/backend/cuda/device.h"
@@ -81,7 +85,7 @@ struct FusedKernelBuilder {
     // Index. For non contiguous kernels we create a separate index
     // variable per variable otherwise everyone uses `index`.
     os +=
-        "  IdxT index = cg::this_grid().thread_rank() * work_per_thread;\n"
+        "  IdxT index = grid_thread_rank() * work_per_thread;\n"
         "  if (index >= size) {\n"
         "    return;\n"
         "  }\n";
@@ -224,11 +228,10 @@ struct FusedKernelBuilder {
 constexpr const char* g_jit_includes = R"(
 #include "mlx/backend/cuda/device/binary_ops.cuh"
 #include "mlx/backend/cuda/device/cast_op.cuh"
+#include "mlx/backend/cuda/device/mlxcel_grid.cuh"
 #include "mlx/backend/cuda/device/ternary_ops.cuh"
 #include "mlx/backend/cuda/device/unary_ops.cuh"
 #include "mlx/backend/cuda/device/utils.cuh"
-
-#include <cooperative_groups.h>
 )";
 
 void Compiled::eval_gpu(
@@ -252,9 +255,7 @@ void Compiled::eval_gpu(
     // Build source code.
     cu::FusedKernelBuilder builder{
         g_jit_includes, lib_name(), inputs_, outputs_, tape_, is_constant_};
-    builder.os +=
-        "namespace mlx::core::cu {\n\n"
-        "namespace cg = cooperative_groups;\n\n";
+    builder.os += "namespace mlx::core::cu {\n\n";
     builder.build("_contiguous", true);
     builder.os += "\n";
     builder.build("_strided", false);

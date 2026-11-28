@@ -5,6 +5,10 @@
 // Modified by mlxcel: the expert stacks of the fused decode-MoE kernels count
 // for the experts their index names, since they read only those
 // (lablup/mlxcel#3387).
+// Modified by mlxcel: the default header no longer includes
+// cooperative_groups.h, a CUDA toolkit header that is not on the CUDA EULA's
+// redistributable list, and the `cg` namespace alias is gone with it; it
+// includes device/mlxcel_grid.cuh instead (lablup/mlxcel#3538).
 // Modified from upstream MLX fc344c986c4169d99f76b5d95ae6b4a58a359a63 mlx/backend/cuda/custom_kernel.cpp
 
 #include <iostream>
@@ -92,10 +96,14 @@ std::vector<RowsRead> rows_read_of_inputs(
   return counted;
 }
 
+// No CUDA toolkit header here: a custom kernel has to compile from the
+// headers mlxcel may ship (lablup/mlxcel#3538). grid_thread_rank() from
+// mlxcel_grid.cuh replaces the `cg::this_grid().thread_rank()` that
+// cooperative_groups.h and the `cg` alias used to offer, and warp-level
+// reductions are written with the `__shfl_*_sync` builtins.
 constexpr const char* default_header = R"(
+#include "mlx/backend/cuda/device/mlxcel_grid.cuh"
 #include "mlx/backend/cuda/device/utils.cuh"
-
-#include <cooperative_groups.h>
 
 )";
 
@@ -113,9 +121,7 @@ std::string build_kernel(
   kernel_source.reserve(header.size() + source.size() + 8192);
   kernel_source += default_header;
   kernel_source += header;
-  kernel_source +=
-      "namespace mlx::core::cu {\n\n"
-      "namespace cg = cooperative_groups;\n\n";
+  kernel_source += "namespace mlx::core::cu {\n\n";
 
   kernel_source += "__global__ void ";
   kernel_source += func_name;

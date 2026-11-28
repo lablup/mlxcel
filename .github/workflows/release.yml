@@ -737,6 +737,17 @@ jobs:
           package_one mlxcel "${CLI_ASSET}"
           package_one mlxcel-server "${SERVER_ASSET}"
 
+      - name: Check the JIT needs only redistributable CUDA headers
+        # Compiles every runtime-JIT root with NVRTC against the CCCL and
+        # CUTLASS/CuTe headers just packaged and a directory holding only the
+        # CUDA toolkit headers the CUDA EULA lets a release carry
+        # (scripts/ci/nvrtc_header_allowlist.txt, issue #3538). It uses the
+        # build tree under CARGO_TARGET_DIR and no GPU.
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/check_nvrtc_headers.py --require-nvrtc \
+            --bundle-include "package/${CLI_ASSET}/include"
+
       - name: Generate checksums
         run: |
           set -euo pipefail
@@ -939,8 +950,9 @@ jobs:
           # this build machine's path and is useless elsewhere, so bundle the
           # headers in MLX's native runtime layout: the JIT looks for
           # <exe-dir>/../include/cccl, hence bin/ + include/cccl/. Only cuda/ and
-          # nv/ are needed (MLX installs exactly those), ~8.8 MB. Host CUDA runtime
-          # headers (cuda_runtime.h etc.) still come from the node's CUDA_HOME.
+          # nv/ are needed (MLX installs exactly those), ~8.8 MB. The CUDA toolkit
+          # headers the JIT reads (cuda_fp16.h etc., all in
+          # scripts/ci/nvrtc_header_allowlist.txt) still come from the node's CUDA_HOME.
           CCCL_INC=$(find "$BIN_DIR/build" -type d -path '*/_deps/cccl-src/include' 2>/dev/null | head -1)
           if [ -z "$CCCL_INC" ] || [ ! -d "$CCCL_INC/cuda" ] || [ ! -d "$CCCL_INC/nv" ]; then
             echo "::error::CCCL headers not found under the build tree (expected _deps/cccl-src/include/{cuda,nv})"
@@ -987,6 +999,17 @@ jobs:
 
           package_one mlxcel "${CLI_ASSET}"
           package_one mlxcel-server "${SERVER_ASSET}"
+
+      - name: Check the JIT needs only redistributable CUDA headers
+        # Compiles every runtime-JIT root with NVRTC against the CCCL and
+        # CUTLASS/CuTe headers just packaged and a directory holding only the
+        # CUDA toolkit headers the CUDA EULA lets a release carry
+        # (scripts/ci/nvrtc_header_allowlist.txt, issue #3538). It uses the
+        # build tree under CARGO_TARGET_DIR and no GPU.
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/check_nvrtc_headers.py --require-nvrtc \
+            --bundle-include "package/${CLI_ASSET}/include"
 
       - name: Generate checksums
         run: |
