@@ -1287,7 +1287,13 @@ when you own them: `<arch>`, `<version>`, `hsaco`, plus `~/.cache/mlxcel` itself
 when `MLXCEL_CACHE_DIR` is unset. A directory that is other-writable is not repaired
 and is refused. A group-writable explicit `MLX_HSACO_CACHE_DIR` or
 `MLXCEL_CACHE_DIR`, or a group-writable `~/.cache`, is left as it is and still
-refused.
+refused, unless only its group can write it and that group is provably yours
+alone, by the rule and with the limit of the CUDA cache above (lablup/mlxcel#3527).
+On a container volume whose root you cannot make private, `MLXCEL_CACHE_TRUSTED_ROOT`
+works for this cache as it does for the CUDA one: set it to the volume root and put
+mlxcel one level down (`MLXCEL_CACHE_DIR=/cache/mlxcel` with
+`MLXCEL_CACHE_TRUSTED_ROOT=/cache`); everything below the root must then be a real
+directory you own that no one else can write, and is never repaired.
 
 A cache entry (`.hsaco`, `.txt` or `.hip`) is used only if it is a regular file,
 not a symlink, owned by you or by root with no group or other write access, and

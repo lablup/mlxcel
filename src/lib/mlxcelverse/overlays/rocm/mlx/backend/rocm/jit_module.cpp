@@ -310,6 +310,27 @@ const std::string& rocm_include_dir() {
 
 std::string get_gpu_arch();
 
+#if !defined(_WIN32)
+// [mlxcel #3527] The gid Rule 1 trusts, or -1. See hsaco_cache_dir_trust.h.
+std::atomic<std::int64_t>& hsaco_trusted_group_storage() {
+  static std::atomic<std::int64_t> gid{-1};
+  return gid;
+}
+
+// [mlxcel #3527] Say once per process that MLXCEL_CACHE_TRUSTED_ROOT was not
+// used and why; the strict walk applies instead. Kept apart from
+// report_hsaco_cache_disabled, whose single notice a refusal by the walk may
+// still need.
+void report_hsaco_trusted_root_ignored(const std::string& detail) {
+  static std::once_flag once;
+  std::call_once(once, [&]() {
+    std::fprintf(
+        stderr, "mlxcel: MLXCEL_CACHE_TRUSTED_ROOT ignored: %s\n", detail.c_str());
+    std::fflush(stderr);
+  });
+}
+#endif
+
 // [mlxcel #2641] Say once per process that the disk cache is off and why, so a
 // user can see why every run compiles again and fix the directory. A refused
 // cache is a configuration problem, not progress noise.
@@ -345,8 +366,25 @@ const std::filesystem::path& hsaco_cache_dir() {
   // shared <tmp>/mlx could be created first by another user, who could then
   // plant kernels for everyone else. An empty path turns the cache off;
   // compilation still works.
+#if defined(_WIN32)
   HsacoCacheDir cache = resolve_hsaco_cache_dir(
       hsaco_cache_env_from_process(), version(), arch, cache_current_euid());
+#else
+  // [mlxcel #3527] Rule 1's gid and Rule 2's trusted root. Under a trusted
+  // root the directory above <arch> is opened once and kept, so every arch is
+  // opened from the directory the first descent checked; entries are read and
+  // published through the pinned <arch> descriptor.
+  static HsacoTrustedParent trusted_parent;
+  HsacoCacheTrust trust;
+  trust.trusted_gid = hsaco_trusted_group_storage().load();
+  trust.trusted_root = hsaco_cache_trusted_root_from_process();
+  trust.parent = &trusted_parent;
+  HsacoCacheDir cache = resolve_hsaco_cache_dir(
+      hsaco_cache_env_from_process(), version(), arch, cache_current_euid(), trust);
+  if (!cache.ignored.empty()) {
+    report_hsaco_trusted_root_ignored(cache.ignored);
+  }
+#endif
   if (!cache.refusal.empty()) {
     report_hsaco_cache_disabled(cache.refusal);
   }
@@ -591,6 +629,12 @@ void load_module(
 }
 
 } // namespace
+
+#if !defined(_WIN32)
+void set_hsaco_cache_trusted_group(std::int64_t gid) {
+  hsaco_trusted_group_storage().store(gid < 0 ? -1 : gid);
+}
+#endif
 
 JitModule::JitModule(
     Device& device,

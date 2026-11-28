@@ -12,11 +12,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Cold against warm time to first token of mlxcel-server over a PTX cache dir.
+"""Cold against warm time to first token of mlxcel-server over a kernel cache dir.
 
-Used for issue #3503: does a CUDA kernel cache under a container volume root
-(a 0777 root with MLXCEL_CACHE_TRUSTED_ROOT, or a group-writable root of a
-private group) actually get hit on the second start.
+Used for issues #3503 (CUDA PTX cache) and #3527 (ROCm hsaco cache, with
+--backend rocm): does a kernel cache under a container volume root (a 0777
+root with MLXCEL_CACHE_TRUSTED_ROOT, or a group-writable root of a private
+group) actually get hit on the second start.
 
 One run starts the server with the given environment, waits for /health,
 sends one streaming chat request, takes the time of the first content token,
@@ -30,6 +31,8 @@ directory was created, replaced or touched. A cold run must show both; a warm
 run must show neither; an arm declared with --expect refused must print the
 refusal line on every run. When a run disagrees with its arm the script exits
 non-zero and prints no table, so a table always compares a miss with a hit.
+The ROCm backend prints no JIT notice, so with --backend rocm the file signal
+alone decides: a miss in an accepted cache always publishes its entries.
 
 Run it under the GPU lock on a GB10 host:
 
@@ -55,11 +58,17 @@ import time
 import urllib.error
 import urllib.request
 
-JIT_NOTICE = "Compiling CUDA kernels"
-REFUSAL = "mlxcel: CUDA kernel disk cache disabled: "
+# Per backend: the JIT notice (None when the backend prints none) and the
+# refusal line.
+BACKENDS = {
+    "cuda": ("Compiling CUDA kernels", "mlxcel: CUDA kernel disk cache disabled: "),
+    "rocm": (None, "mlxcel: ROCm kernel disk cache disabled: "),
+}
+JIT_NOTICE, REFUSAL = BACKENDS["cuda"]
 IGNORED = "mlxcel: MLXCEL_CACHE_TRUSTED_ROOT ignored: "
 SCRUBBED = (
     "MLX_PTX_CACHE_DIR",
+    "MLX_HSACO_CACHE_DIR",
     "MLXCEL_CACHE_DIR",
     "MLXCEL_CACHE_TRUSTED_ROOT",
     "MLXCEL_QUIET_JIT",
@@ -171,7 +180,8 @@ def one_run(
         "start_to_ready_s": ready,
         "request_to_first_token_s": request,
         "start_to_first_token_s": total,
-        "jit_notice": JIT_NOTICE in stderr,
+        # None when the backend prints no notice: not a signal there.
+        "jit_notice": None if JIT_NOTICE is None else JIT_NOTICE in stderr,
         "refusals": [line for line in stderr.splitlines() if REFUSAL in line],
         "ignored": [line for line in stderr.splitlines() if IGNORED in line],
         "files_before": len(before),
@@ -184,8 +194,10 @@ def one_run(
 def check_attribution(run: dict, expect: str) -> None:
     """Fail unless the hit-only signals agree with what the run claims to be."""
     what = f"{run['mode']} run ({expect})"
+    compiled = run["jit_notice"] is not False
+    hit_notice = run["jit_notice"] is True
     if expect == "refused":
-        if len(run["refusals"]) != 1 or not run["jit_notice"] or run["files_after"]:
+        if len(run["refusals"]) != 1 or not compiled or run["files_after"]:
             raise HarnessError(
                 f"{what}: expected one refusal, a compile and no entries: {run}"
             )
@@ -193,10 +205,16 @@ def check_attribution(run: dict, expect: str) -> None:
     if run["refusals"] or run["ignored"]:
         raise HarnessError(f"{what}: the cache was refused: {run}")
     if run["mode"] == "cold":
-        if not run["jit_notice"] or not run["files_changed"] or run["files_before"]:
+        if not compiled or not run["files_changed"] or run["files_before"]:
             raise HarnessError(f"{what}: a cold run must compile and publish: {run}")
-    elif run["jit_notice"] or run["files_changed"] or not run["files_before"]:
+    elif hit_notice or run["files_changed"] or not run["files_before"]:
         raise HarnessError(f"{what}: a warm run must hit and write nothing: {run}")
+
+
+def jit_count(runs: list[dict]) -> str:
+    if any(run["jit_notice"] is None for run in runs):
+        return "n/a"
+    return f"{sum(run['jit_notice'] for run in runs)}/{len(runs)}"
 
 
 def summarize(runs: list[dict], key: str) -> str:
@@ -212,8 +230,9 @@ def main() -> int:
     parser.add_argument("--server", required=True, help="mlxcel-server binary")
     parser.add_argument("--model", required=True, help="model directory")
     parser.add_argument(
-        "--cache-dir", required=True, help="directory holding the PTX entries"
+        "--cache-dir", required=True, help="directory holding the kernel cache entries"
     )
+    parser.add_argument("--backend", choices=sorted(BACKENDS), default="cuda")
     parser.add_argument(
         "--env", action="append", default=[], help="KEY=VALUE for the server"
     )
@@ -224,6 +243,8 @@ def main() -> int:
     parser.add_argument("--label", default="arm")
     parser.add_argument("--json", help="write every run here")
     args = parser.parse_args()
+    global JIT_NOTICE, REFUSAL
+    JIT_NOTICE, REFUSAL = BACKENDS[args.backend]
 
     log_dir = pathlib.Path(tempfile.mkdtemp(prefix="ptx-cache-trust-"))
     modes = [True] if args.expect == "refused" else [True, False]
@@ -255,7 +276,7 @@ def main() -> int:
             f"{mode}: start to first token {summarize(subset, 'start_to_first_token_s')} s; "
             f"start to ready {summarize(subset, 'start_to_ready_s')} s; "
             f"request to first token {summarize(subset, 'request_to_first_token_s')} s; "
-            f"jit notice {sum(run['jit_notice'] for run in subset)}/{len(subset)}; "
+            f"jit notice {jit_count(subset)}; "
             f"runs that wrote cache files {sum(run['files_changed'] for run in subset)}/{len(subset)}; "
             f"load {min(loads):.2f}-{max(loads):.2f}"
         )

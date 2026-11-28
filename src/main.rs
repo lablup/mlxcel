@@ -3695,6 +3695,9 @@ fn main() -> anyhow::Result<()> {
     // Default the CUDA kernel JIT cache to a persistent, MLX-pin-scoped dir so
     // the first-run kernel compilation is paid once per machine, not every boot.
     mlxcel_core::ensure_persistent_ptx_cache();
+    // Rule 1 of the ROCm kernel disk cache's trust check (#3527): its own
+    // group, when provably private, counts as the user's on a cache path.
+    mlxcel_core::ensure_hsaco_cache_trust();
 
     // Raise MLX_MAX_OPS_PER_BUFFER on pre-M5 Apple Silicon to close decode
     // command-buffer dispatch-gap idle (#353). Hardware-gated, a no-op when the

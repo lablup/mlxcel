@@ -109,7 +109,7 @@ void test_path_choice() {
 
 void test_component_rules() {
   auto refusal = [](bool link, bool dir, std::uint32_t uid, std::uint32_t mode) {
-    return cache_component_refusal({link, dir, uid, mode}, kMe, false);
+    return cache_component_refusal({link, dir, uid, mode, kMe}, kMe, false);
   };
   check(refusal(false, true, kMe, 040700) == nullptr, "own private directory");
   check(refusal(false, true, 0, 040755) == nullptr, "root-owned parent");
@@ -132,7 +132,7 @@ void test_component_rules() {
   check(refusal(false, true, kMe, 040702) != nullptr, "other-writable");
   check(refusal(true, false, kMe, 0120700) != nullptr, "a symlink component");
   check(
-      cache_component_refusal({false, false, kMe, 0100700}, kMe, true) !=
+      cache_component_refusal({false, false, kMe, 0100700, kMe}, kMe, true) !=
           nullptr,
       "the leaf must be a directory");
 }
@@ -198,6 +198,7 @@ void test_write_then_read(const fs::path& base) {
 #include "rocm_hsaco_cache_test_win.inc"
 #else
 #include "rocm_hsaco_cache_test_posix.inc"
+#include "rocm_hsaco_cache_test_trust.inc"
 #endif
 
 } // namespace
@@ -225,6 +226,9 @@ int main(int argc, char** argv) {
     return 1;
   }
   test_platform(base);
+#if !defined(_WIN32)
+  test_trust(base);
+#endif
   test_write_then_read(base);
   if (failures != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", failures);
