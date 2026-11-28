@@ -172,3 +172,163 @@ fn declarations_are_choice_score_bool_over_images_and_audio() {
     assert_eq!(D1_OMNI_MEDIA, &[MediaKind::Image, MediaKind::Audio]);
     assert_eq!(MEDIA_EXCLUSIVE, fixture()["exclusivity_error"]);
 }
+
+/// A quantized head triple is checked against its declared packing at
+/// load: a scales plane that matches no packing is an error naming the
+/// tensor (before the fix it reached MLX's `dequantize`, whose C++ exception
+/// aborts the process).
+#[test]
+fn a_misshaped_quantized_head_tensor_fails_at_load() {
+    let mut head = mlxcel_core::weights::WeightMap::new();
+    let prefix = "head.head.layers.0.linear1";
+    // 8-bit, group 64: `[8, 16]` packed words are 64 inputs, one group.
+    head.insert(
+        format!("{prefix}.weight"),
+        mlxcel_core::zeros(&[8, 16], mlxcel_core::dtype::UINT32),
+    );
+    head.insert(
+        format!("{prefix}.scales"),
+        mlxcel_core::zeros(&[8, 3], mlxcel_core::dtype::FLOAT32),
+    );
+    head.insert(
+        format!("{prefix}.biases"),
+        mlxcel_core::zeros(&[8, 5], mlxcel_core::dtype::FLOAT32),
+    );
+    let error = super::dequantize_head(head, 64, 8)
+        .err()
+        .expect("a misshaped head triple is refused");
+    assert!(error.to_string().contains(prefix), "{error}");
+}
+
+/// A well-formed quantized head triple still dequantizes to its dense
+/// `[out, in]` weight, with the scales and biases dropped.
+#[test]
+fn a_quantized_head_tensor_dequantizes_to_its_dense_weight() {
+    let dense: Vec<f32> = (0..8 * 64).map(|i| (i % 7) as f32 * 0.25 - 0.5).collect();
+    let dense = mlxcel_core::from_slice_f32(&dense, &[8, 64]);
+    let packed = mlxcel_core::quantize_weights(&dense, 64, 8);
+    let prefix = "head.head.layers.0.linear1";
+    let mut head = mlxcel_core::weights::WeightMap::new();
+    head.insert(
+        format!("{prefix}.weight"),
+        mlxcel_core::quantized_weights_w(&packed),
+    );
+    head.insert(
+        format!("{prefix}.scales"),
+        mlxcel_core::quantized_weights_scales(&packed),
+    );
+    head.insert(
+        format!("{prefix}.biases"),
+        mlxcel_core::quantized_weights_biases(&packed),
+    );
+    let head = super::dequantize_head(head, 64, 8).expect("a valid triple dequantizes");
+    assert!(!head.contains_key(&format!("{prefix}.scales")));
+    assert!(!head.contains_key(&format!("{prefix}.biases")));
+    let weight = &head[&format!("{prefix}.weight")];
+    assert_eq!(mlxcel_core::array_shape(weight), [8, 64]);
+    let got = mlxcel_core::utils::array_to_vec_f32(weight);
+    let want = mlxcel_core::utils::array_to_vec_f32(&dense);
+    let worst = got
+        .iter()
+        .zip(&want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(worst < 1e-2, "dequantized weight is off by {worst}");
+}
+
+/// The f32 checkpoint for the request-limit tests, serialized with the
+/// other checkpoint tests.
+fn limits_model() -> Option<super::D1OmniModel> {
+    let dir = checkpoint("d1-omni-600m")?;
+    Some(super::D1OmniModel::load(&dir).expect("d1-omni f32 loads"))
+}
+
+fn bool_questions(media: MediaPresence) -> Vec<(String, Question)> {
+    validated(
+        &json!({"q": {"type": "bool", "instructions": "Is anyone speaking?"}}),
+        media,
+    )
+}
+
+/// A 1 x 400000 strip fits the 16384 positions but would run one SigLIP2
+/// crop of about 40000 patches: it is refused as invalid input before the tower.
+#[test]
+fn a_narrow_strip_image_is_refused_before_the_tower() {
+    let _serial = crate::test_support::checkpoint_serial::decision_checkpoint_serial();
+    let Some(model) = limits_model() else {
+        return;
+    };
+    let strip = image::DynamicImage::new_rgb8(400_000, 1);
+    let media = DecisionMedia {
+        images: vec![strip],
+        ..DecisionMedia::default()
+    };
+    let questions = bool_questions(MediaPresence {
+        images: true,
+        ..MediaPresence::default()
+    });
+    match model.distributions(None, &questions, &media) {
+        Err(DecisionError::InvalidInput(message)) => {
+            assert!(message.starts_with("images[0]: "), "{message}");
+            assert!(message.contains("too narrow"), "{message}");
+        }
+        other => panic!("expected InvalidInput, got {:?}", other.map(|r| r.1)),
+    }
+}
+
+/// A NaN or infinite sample is the caller's input error (400), not a NaN
+/// answer the shared result check reports as a 500.
+#[test]
+fn non_finite_audio_is_invalid_input() {
+    let _serial = crate::test_support::checkpoint_serial::decision_checkpoint_serial();
+    let Some(model) = limits_model() else {
+        return;
+    };
+    let questions = bool_questions(MediaPresence {
+        audio: true,
+        ..MediaPresence::default()
+    });
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut samples = vec![0.01f32; 16_000];
+        samples[4_000] = bad;
+        let media = DecisionMedia {
+            audio: Some(samples),
+            ..DecisionMedia::default()
+        };
+        match model.distributions(None, &questions, &media) {
+            Err(DecisionError::InvalidInput(message)) => {
+                assert_eq!(message, super::audio::NON_FINITE_AUDIO);
+            }
+            other => panic!("{bad}: expected InvalidInput, got {:?}", other.map(|r| r.1)),
+        }
+    }
+}
+
+/// An all-zero clip (numerically ill-conditioned upstream) and a clip
+/// shorter than half a second are scored without a crash, and the planned
+/// prefix length is the one the audio tower produces.
+#[test]
+fn silent_and_short_audio_do_not_crash() {
+    let _serial = crate::test_support::checkpoint_serial::decision_checkpoint_serial();
+    let Some(model) = limits_model() else {
+        return;
+    };
+    let questions = bool_questions(MediaPresence {
+        audio: true,
+        ..MediaPresence::default()
+    });
+    for samples in [vec![0.0f32; 32_000], vec![0.05f32; 10]] {
+        let len = samples.len();
+        let media = DecisionMedia {
+            audio: Some(samples),
+            ..DecisionMedia::default()
+        };
+        match model.distributions(None, &questions, &media) {
+            Ok((p, _)) => assert_eq!(p[0].len(), 2, "{len} samples"),
+            Err(DecisionError::InvalidInput(message)) => {
+                assert_eq!(message, super::audio::NON_FINITE_AUDIO, "{len} samples");
+            }
+            Err(error) => panic!("{len} samples: {error:?}"),
+        }
+    }
+}

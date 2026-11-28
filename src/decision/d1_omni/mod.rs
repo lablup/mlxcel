@@ -45,6 +45,7 @@ pub(crate) mod vision;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
+use mlxcel_core::layers::UnifiedLinear;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde_json::{Map, Value};
@@ -52,7 +53,7 @@ use serde_json::{Map, Value};
 use self::audio::{Audio, sanitize_audio};
 use self::prompt::{D1OmniTokenizer, Prefix, check_question, encode_row, serialize_state};
 use self::trunk::{Trunk, trunk_args};
-use self::vision::{Vision, image_tokens};
+use self::vision::{Vision, check_image};
 use super::head_layers::Weights;
 use super::laya_sequence::qtype;
 use super::marker_head::{
@@ -145,6 +146,12 @@ impl D1OmniConfig {
 /// marker head (`head.head.*`) reads float linears, so each quantized
 /// `{weight, scales, biases}` triple is dequantized once at load. `head.type_emb`
 /// and `head.scorer` are never quantized upstream.
+///
+/// Each triple loads through [`UnifiedLinear`], which reconciles the declared
+/// `group_size` / `bits` with the stored shapes and refuses a plane that
+/// matches no packing, so a malformed checkpoint fails here naming the
+/// tensor instead of aborting inside MLX's `dequantize` (a C++ exception
+/// cannot cross the FFI).
 fn dequantize_head(head: WeightMap, group_size: i32, bits: i32) -> Result<WeightMap> {
     let quantized: Vec<String> = head
         .keys()
@@ -152,21 +159,14 @@ fn dequantize_head(head: WeightMap, group_size: i32, bits: i32) -> Result<Weight
         .collect();
     let mut head = head;
     for prefix in quantized {
-        let weight = head
-            .remove(&format!("{prefix}.weight"))
-            .ok_or_else(|| anyhow!("d1-omni head tensor `{prefix}.weight` is missing"))?;
-        let scales = head
-            .remove(&format!("{prefix}.scales"))
-            .ok_or_else(|| anyhow!("d1-omni head tensor `{prefix}.scales` is missing"))?;
-        let biases = head.remove(&format!("{prefix}.biases"));
-        let biases_ptr = biases
-            .as_ref()
-            .map_or(std::ptr::null(), |b| &**b as *const MlxArray);
-        // SAFETY: weight, scales and the optional biases are live arrays for
-        // the call; a null biases pointer is the documented "no biases".
-        let dense = unsafe {
-            mlxcel_core::dequantize(&weight, &scales, biases_ptr, group_size, bits, "affine")
-        };
+        if !head.contains_key(&format!("{prefix}.weight")) {
+            bail!("d1-omni head tensor `{prefix}.weight` is missing");
+        }
+        let dense = UnifiedLinear::from_weights(&head, &prefix, group_size, bits)
+            .map_err(|error| anyhow!("d1-omni head `{prefix}`: {error}"))?
+            .dequantized_weight();
+        head.remove(&format!("{prefix}.scales"));
+        head.remove(&format!("{prefix}.biases"));
         head.insert(format!("{prefix}.weight"), dense);
     }
     Ok(head)
@@ -281,37 +281,58 @@ impl D1OmniModel {
         self
     }
 
-    /// The media prefix of a request and its kind, after the length checks.
-    fn media_prefix(
-        &self,
-        media: &DecisionMedia,
-    ) -> Result<(Prefix, Option<UniquePtr<MlxArray>>, usize), DecisionError> {
+    /// The kind of a request's media and the prefix positions it takes,
+    /// after the exclusivity and length checks, without running a tower:
+    /// [`Self::distributions`] tokenizes every row and applies
+    /// [`MAX_REQUEST_TOKENS`] before any GPU work.
+    fn media_plan(&self, media: &DecisionMedia) -> Result<(Prefix, usize), DecisionError> {
         if !media.images.is_empty() && media.audio.is_some() {
             return Err(invalid(MEDIA_EXCLUSIVE));
         }
         if !media.images.is_empty() {
             let mut positions = 0usize;
-            for image in &media.images {
-                let tokens = image_tokens(image.width() as usize, image.height() as usize)
-                    .ok_or_else(|| invalid("empty image"))?;
+            for (index, image) in media.images.iter().enumerate() {
+                let tokens = check_image(image.width() as usize, image.height() as usize)
+                    .map_err(|error| invalid(format!("images[{index}]: {error}")))?;
                 positions = positions.saturating_add(tokens);
             }
-            // Refuse before the tower runs when the images leave no room.
             self.config.text_length(Prefix::Images, positions)?;
-            let prefix = self
-                .vision
-                .forward(&media.images)
-                .ok_or_else(|| invalid("empty image"))?;
-            return Ok((Prefix::Images, Some(prefix), positions));
+            return Ok((Prefix::Images, positions));
         }
         if let Some(samples) = &media.audio {
             let positions = self.audio.prefix_length(samples.len());
             self.config.text_length(Prefix::Audio, positions)?;
-            let prefix = self.audio.forward(samples).map_err(internal)?;
-            let length = mlxcel_core::array_shape(&prefix)[0] as usize;
-            return Ok((Prefix::Audio, Some(prefix), length));
+            return Ok((Prefix::Audio, positions));
         }
-        Ok((Prefix::Text, None, 0))
+        Ok((Prefix::Text, 0))
+    }
+
+    /// The `[P, D]` media prefix of a planned request (`None` for text),
+    /// refusing a tower output whose length differs from the plan.
+    fn media_prefix(
+        &self,
+        media: &DecisionMedia,
+        kind: Prefix,
+        planned: usize,
+    ) -> Result<Option<UniquePtr<MlxArray>>, DecisionError> {
+        let prefix = match kind {
+            Prefix::Text => return Ok(None),
+            Prefix::Images => self
+                .vision
+                .forward(&media.images)
+                .ok_or_else(|| invalid("empty image"))?,
+            Prefix::Audio => {
+                let samples = media.audio.as_deref().unwrap_or_default();
+                self.audio.forward(samples)?
+            }
+        };
+        let length = mlxcel_core::array_shape(&prefix)[0] as usize;
+        if length != planned {
+            return Err(internal(format!(
+                "the media prefix has {length} positions, planned {planned}"
+            )));
+        }
+        Ok(Some(prefix))
     }
 
     /// Marker logits `[B * M]` (row-major) for one batch from the trunk's
@@ -373,7 +394,7 @@ impl D1OmniModel {
         for (_, question) in questions {
             check_question(question)?;
         }
-        let (kind, prefix, positions) = self.media_prefix(media)?;
+        let (kind, positions) = self.media_plan(media)?;
         let max_len = self.config.text_length(kind, positions)?;
         // An audio request's null state reads as `{}`, as audio was trained;
         // any other null state as the empty string.
@@ -396,6 +417,7 @@ impl D1OmniModel {
             }
             rows.push(row);
         }
+        let prefix = self.media_prefix(media, kind, positions)?;
         let lengths: Vec<usize> = rows.iter().map(|(ids, _)| positions + ids.len()).collect();
         // Upstream `_run`: the questions of one media request share its
         // prefix, which then runs once and each batch runs only the text

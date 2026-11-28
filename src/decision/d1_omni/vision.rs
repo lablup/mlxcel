@@ -275,6 +275,9 @@ fn crop_tokens(grid: (usize, usize)) -> usize {
     grid.0.div_ceil(DOWNSAMPLE) * grid.1.div_ceil(DOWNSAMPLE)
 }
 
+/// Most prefix positions one crop may take: LFM2-VL's `max_image_tokens`.
+pub(crate) const MAX_CROP_TOKENS: usize = 256;
+
 /// Prefix positions an image takes, from its layout alone (no resize), so
 /// a request over the position budget is refused before the tower runs.
 pub(crate) fn image_tokens(width: usize, height: usize) -> Option<usize> {
@@ -284,7 +287,32 @@ pub(crate) fn image_tokens(width: usize, height: usize) -> Option<usize> {
     } else {
         0
     };
-    Some(tiles + crop_tokens((plan.thumbnail.0 / PATCH, plan.thumbnail.1 / PATCH)))
+    Some(tiles + thumbnail_tokens(&plan))
+}
+
+fn thumbnail_tokens(plan: &Layout) -> usize {
+    crop_tokens((plan.thumbnail.0 / PATCH, plan.thumbnail.1 / PATCH))
+}
+
+/// [`image_tokens`] for an image the tower may run, or why it may not.
+///
+/// The smart resize keeps a thumbnail within [`MAX_CROP_TOKENS`] except
+/// past an aspect ratio of about 256:1, where it clamps the short side to
+/// 32 pixels and the long side keeps growing: a 1 x 400000 strip, a few
+/// hundred bytes as a PNG, becomes one SigLIP2 crop of about 40000 patches that
+/// still fits the 16384 positions, and a single attention pass over it
+/// would exhaust the decision worker's memory. Upstream has no bound; every
+/// image whose thumbnail stays within the trained token range is unchanged.
+pub(crate) fn check_image(width: usize, height: usize) -> Result<usize, String> {
+    let plan = layout(width, height).ok_or_else(|| "empty image".to_string())?;
+    let thumbnail = thumbnail_tokens(&plan);
+    if thumbnail > MAX_CROP_TOKENS {
+        return Err(format!(
+            "a {width}x{height} image is too narrow for the vision tower: its \
+             thumbnail would take {thumbnail} positions, at most {MAX_CROP_TOKENS}"
+        ));
+    }
+    image_tokens(width, height).ok_or_else(|| "empty image".to_string())
 }
 
 /// The SigLIP2 tower and the projector.

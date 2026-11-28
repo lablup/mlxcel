@@ -33,12 +33,16 @@ use serde_json::Value;
 use crate::audio::nemotron_h_nano_omni::{
     NemotronOmniAudioConfig, NemotronOmniFeatureExtractor, NemotronOmniSoundEncoder,
 };
+use crate::decision::DecisionError;
 use crate::decision::head_layers::{LAYER_NORM_EPS, gelu};
 
 /// Samples per second, the shortest clip (0.5 s) and the longest (30 s).
 pub(crate) const SAMPLE_RATE: usize = 16_000;
 pub(crate) const MIN_SAMPLES: usize = 8_000;
 pub(crate) const MAX_SECONDS: usize = 30;
+
+/// The refusal of a clip the front end cannot featurize.
+pub(crate) const NON_FINITE_AUDIO: &str = "the audio holds non-finite samples (NaN or infinity)";
 
 /// `RENAMES`: NeMo names to the encoder's.
 const RENAMES: [(&str, &str); 10] = [
@@ -233,14 +237,24 @@ impl Audio {
 
     /// `Audio.__call__`: one clip to `[P, D]` prefix embeddings, `P` the
     /// encoder's valid frames.
-    pub(crate) fn forward(&self, samples: &[f32]) -> Result<UniquePtr<MlxArray>, String> {
+    ///
+    /// A clip whose log-mel features are not all finite (a NaN or infinite
+    /// sample within the 30 s read) is [`DecisionError::InvalidInput`]: upstream would score it as NaN, which
+    /// the shared result check could only report as an internal error.
+    pub(crate) fn forward(&self, samples: &[f32]) -> Result<UniquePtr<MlxArray>, DecisionError> {
         let clip = waveform(samples);
         let features = self.frontend.extract_batch(&[&clip]);
+        if !features.features.iter().all(|value| value.is_finite()) {
+            return Err(DecisionError::InvalidInput(NON_FINITE_AUDIO.to_string()));
+        }
         let mel = mlxcel_core::from_slice_f32(&features.features, &features.features_shape);
         let mel = mlxcel_core::astype(&mel, self.dtype);
         let mask =
             mlxcel_core::from_slice_i32(&features.attention_mask, &features.attention_mask_shape);
-        let hidden = self.encoder.forward(&mel, Some(&mask))?;
+        let hidden = self
+            .encoder
+            .forward(&mel, Some(&mask))
+            .map_err(|error| DecisionError::Internal(format!("d1-omni audio: {error}")))?;
         let frames: i32 = features.attention_mask.iter().sum();
         let valid = self
             .config

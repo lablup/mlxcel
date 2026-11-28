@@ -118,3 +118,38 @@ fn the_cats_prefix_length_matches_upstream() {
         Some(8 * 256 + (tiled.thumbnail.0 / 32) * (tiled.thumbnail.1 / 32))
     );
 }
+
+/// Past an aspect ratio of about 256:1 the smart resize stops bounding the
+/// thumbnail: a 1 x 400000 strip still fits the 16384 positions but makes
+/// one crop of about 40000 patches. `check_image` refuses it and passes every image
+/// whose crops stay within the trained 256 tokens unchanged.
+#[test]
+fn check_image_refuses_a_crop_past_the_token_range() {
+    use super::{MAX_CROP_TOKENS, check_image};
+    let strip = image_tokens(400_000, 1).expect("layout");
+    assert!(
+        strip <= 16_384 - 64,
+        "the strip passes the length check: {strip}"
+    );
+    let error = check_image(400_000, 1).expect_err("the strip is refused");
+    assert!(error.contains("10119 positions"), "{error}");
+    assert!(check_image(1, 400_000).is_err());
+    assert_eq!(check_image(0, 10), Err("empty image".to_string()));
+    for (width, height) in [(640, 480), (1920, 1080), (8192, 32), (1, 1), (4000, 4000)] {
+        assert_eq!(
+            check_image(width, height).ok(),
+            image_tokens(width, height),
+            "{width}x{height}"
+        );
+    }
+    // The widest strip the trained range admits is still accepted.
+    let widest = (1..=1024usize)
+        .map(|ratio| (ratio * 64, 64))
+        .take_while(|&(w, h)| check_image(w, h).is_ok())
+        .last()
+        .expect("square-ish strips pass");
+    assert!(widest.0 / widest.1 >= 200, "{widest:?}");
+    assert!(
+        image_tokens(widest.0, widest.1).expect("layout") <= 10 * MAX_CROP_TOKENS + MAX_CROP_TOKENS
+    );
+}
