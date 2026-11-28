@@ -1909,6 +1909,19 @@ mod ffi {
         /// [`paged_attention_kernels_available`].
         fn paged_attention_decode_available() -> bool;
 
+        fn turbo_packed_attention_available() -> bool;
+        fn turbo_packed_attention(
+            q: &MlxArray,
+            k: &MlxArray,
+            kn: &MlxArray,
+            vp: &MlxArray,
+            vr: &MlxArray,
+            hot: &MlxArray,
+            cb: &MlxArray,
+            scale: f32,
+            packed_k: bool,
+        ) -> Result<UniquePtr<MlxArray>>;
+
         /// True when the resolved GPU backend has ports of both v2 kernels,
         /// the partial kernel ([`paged_attention_decode_v2_partial`]) and the
         /// merge kernel, which the flat, cascade and sparse v2 launches use
@@ -2017,6 +2030,27 @@ mod ffi {
         /// `mlx::core::cu::LoadTransferStats`. Returns false, leaving `out`
         /// untouched, on a build without the CUDA backend.
         fn weight_load_transfer_stats(out: &mut [u64]) -> bool;
+
+        /// Fill `out` with the CUDA graphs this process has launched so far,
+        /// then the op budget and the byte budget (in MLX's unit, input
+        /// elements `>> 20`) that cut a graph on the default GPU device
+        /// (lablup/mlxcel#3387). Returns false, leaving `out` untouched, on a
+        /// build without the CUDA backend or with no CUDA device.
+        fn cuda_graph_commit_stats(out: &mut [u64]) -> bool;
+
+        /// What the CUDA encoder counts toward a graph's byte budget for an
+        /// input of `data_size` elements of which a kernel reads `rows_read`
+        /// of its `rows` leading rows (lablup/mlxcel#3387): the encoder's own
+        /// function, bridged so its boundaries can be tested without a GPU
+        /// launch. Returns `data_size` on a build without the CUDA backend.
+        fn cuda_graph_counted_input_elements(data_size: u64, rows_read: u64, rows: u64) -> u64;
+
+        /// Hand the CUDA overlay's PTX disk cache the gid whose write access
+        /// on a cache path component counts as the user's own, or a negative
+        /// value for none, which is also the state when this is never called
+        /// (#3503). Read when the cache directory is first resolved. A no-op
+        /// on a build without the CUDA backend and on Windows.
+        fn set_ptx_cache_trusted_group(gid: i64);
 
         /// `dst` with `rows` written at `start`, sharing `dst`'s buffer
         /// instead of copying it (#1959). Sound only when no reader of `dst`
@@ -4164,6 +4198,20 @@ pub fn ensure_persistent_ptx_cache() {
     if !cfg!(feature = "cuda") {
         return;
     }
+    // Rule 1 of #3503: tell the overlay which group's write access on a cache
+    // path component is the user's own. That is the effective gid, and only
+    // when private_group proves no other account is in it; otherwise nothing
+    // is handed over and the overlay refuses every group-writable component,
+    // as it does when this function is never called. Done before the
+    // MLX_PTX_CACHE_DIR check below so an explicit directory gets the rule too.
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: getegid has no preconditions and cannot fail.
+        let egid = unsafe { libc::getegid() };
+        let trusted =
+            ptx_cache_dirs::ptx_cache_trusted_gid(private_group::own_group_is_private(), egid);
+        ffi::set_ptx_cache_trusted_group(trusted.map_or(-1, i64::from));
+    }
     // An empty value counts as unset, as in the overlay (#2797).
     if std::env::var_os("MLX_PTX_CACHE_DIR").is_some_and(|value| !value.is_empty()) {
         return;
@@ -4183,11 +4231,23 @@ pub fn ensure_persistent_ptx_cache() {
     // releases is repaired: on the directories mlxcel manages, plus the root
     // when it is the default (an explicit MLXCEL_CACHE_DIR is left as the user
     // set it). On Windows the overlay checks ACLs and nothing is repaired.
+    //
+    // With MLXCEL_CACHE_TRUSTED_ROOT set (#3503) nothing is created or
+    // repaired here. The overlay then creates each missing directory below
+    // the trusted root itself, with mode 0700 and without following a
+    // symlink, and refuses rather than repairs one that is not private.
+    // Creating them here by path first would follow a symlink that someone
+    // who can write the root put at `cuda-ptx`.
+    let overlay_creates = cfg!(target_os = "linux")
+        && std::env::var_os("MLXCEL_CACHE_TRUSTED_ROOT").is_some_and(|value| !value.is_empty());
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    if builder.create(&dir).is_ok() {
+    if overlay_creates {
+        // SAFETY: as for the call below.
+        unsafe { native_env::set_native_var("MLX_PTX_CACHE_DIR", &dir) };
+    } else if builder.create(&dir).is_ok() {
         #[cfg(unix)]
         ptx_cache_dirs::tighten_persistent_ptx_dirs(
             &root,
@@ -4965,6 +5025,15 @@ mod fused_moe_parity_tests;
 #[cfg(test)]
 #[path = "fused_moe_relu2_parity_tests.rs"]
 mod fused_moe_relu2_parity_tests;
+
+// Which fused decode-MoE launches cut the CUDA graph they are encoded into
+// (issue #3387): the byte-budget charge for a partly read input at its
+// boundaries, and the encoder's graph count around launches over the budget.
+// CUDA-only: the counter lives in the CUDA `device.cpp` overlay. The launch
+// tests skip on a device whose byte budget the test stacks do not exceed.
+#[cfg(all(test, feature = "cuda"))]
+#[path = "cuda_graph_commit_tests.rs"]
+mod cuda_graph_commit_tests;
 
 // Statistical-correctness, determinism, and routing tests for the Gumbel-max
 // sampling kernel (#900). The kernel replaces `random::categorical` with a

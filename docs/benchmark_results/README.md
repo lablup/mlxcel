@@ -28,11 +28,16 @@ These remain standalone because their reports leave a substantive measurement ga
 
 - [MLA absorbed decode](mla-absorbed-decode-m1ultra-2026-08-02.md): real-checkpoint token parity was not available; default-on is not justified by synthetic memory savings.
 - [Scheduler-owned sequence state, decode rate on GB10](scheduler-owned-state-decode-gb10-2026-11-23.md): main against the #3254 branch for Gemma 3 and Qwen 3.5 with a null arm; no cell shows a decode regression. Gemma 3 at `B = 4` was 2% to 4% below main on a loaded host and is at or above main (+3% to +6%) on a quiet one.
+- [Turbo3Asym KV host readbacks and the on-device codec on GB10](turbo3-readback-share-gb10-2026-11-27.md): the readback share before #3274 (76% / 78% / 82% of a decode step) and decode after it (4.1x / 3.8x / 4.4x); no Apple Silicon run, and no batched (B>1) decode step was timed.
+- [CUDA graph commits per decode step on GB10](cuda-graph-commit-audit-gb10-2026-11-27.md): which launches pay the graph byte budget for a buffer they read part of (#3387), and the decode rate after the fused decode-MoE kernels stop paying it. MiniMax-M3 and `gemma4` were not measured on a checkpoint, the sparse path only at batch 1 on synthetic tensors, and Metal and ROCm not at all; the builtin gathers it found are left to a follow-up.
 - [Qwen3.8 snapshot capacity](qwen38-snapshot-capacity-default-2026-08-30.md): sizing unit tests are not a rerun of the Apple Silicon multi-turn benchmark.
 - [GB10 fused decode-MoE Dff crossover](fused-moe-dff-crossover-gb10-2026-11-11.md): the 8192 bound is confirmed by the decision rule, but no fused-path model has been measured between Dff 6400 and 14336, and the fast models' run-to-run spread is unexplained.
 - [ROCm flash prefill](sdpa-flash-prefill-gfx1151-2026-10-13.md): kernel timings exist, but model-level before/after was not measured.
+- [PTX cache under a container volume root, GB10](ptx-cache-trust-gb10-2026-11-28.md): both trust rules of #3503 turn a refused kernel cache into a second-start hit (about 2 s against 18 s to first token for Qwen3-4B), on directories shaped like volume roots; a real Kubernetes pod and a minimal image were not run.
 - [Fused tanh-GELU f32 on CUDA](fused-gelu-tanh-f32-cuda-gb10-2026-11-11.md): the `xla-iree` StableHLO twin re-check was not run on the measuring host, and the new tests were not run on Metal.
 - [cuda-oxide fused residual-add + RMSNorm on GB10](../mlxcelverse/cuda-oxide-benchmark-evidence.md) ([raw rows and commands](cuda-oxide-fused-norm-gb10-2026-11-27/)): same kernel time as the existing fused kernel, no end-to-end effect, recommendation stop (#2834). Hardware counters, a CPU profile of the host path and an idle host were not available; one end-to-end cell could not resolve the 2 % threshold.
+- [Fused add+RMSNorm greedy divergence on Llama 3.2 1B, GB10](issue-3501-fused-norm-divergence-gb10-2026-11-28/README.md): the graph and fused paths differ by the fp32 summation order of the sum of squares (a near-tie, not a defect); the fused kernel is not byte-identical to MLX's CUDA `rms_norm` (#3501). One model, one prompt, one host; the two-ulp output bound exceeds the issue's one-ulp budget.
+- [CUDA fused add+RMSNorm made byte-identical to the graph, GB10](cuda-fused-norm-byte-identity-gb10-2026-11-28/README.md): after #3510 the fused kernel, the regenerated cuda-oxide artifact and the graph path give the same bytes and the same greedy tokens on Llama 3.2 1B; the fused kernel now takes 1.3 to 2 times its earlier kernel time at the five model shapes, which leaves the graph path the faster one. One model, one host, kernel time not repeated on an idle host; Compute Sanitizer and the Metal parity tests were not rerun.
 
 ## Release decision archives
 
@@ -56,6 +61,9 @@ One concise file per release containing completed investigations, including nega
 The ordinary model/embedding/image sweeps also retain their CSVs under [`benchmarks/`](../../benchmarks/), linked from the final reports. Below are the smaller evidence sets kept with this directory. CSVs preserve observations, including warmup/status fields where present; do not silently filter or pool them. Compact legacy JSON preserves nested correctness/provenance fields rather than forcing them into a lossy table. Paths to retired captures inside those unchanged JSON objects refer to the frozen tree below.
 
 - [data/fused-moe-dff-crossover-gb10-2026-11-11/runs.csv](data/fused-moe-dff-crossover-gb10-2026-11-11/runs.csv)
+- [data/turbo3-readback-share-gb10-2026-11-27/bench_decode.csv](data/turbo3-readback-share-gb10-2026-11-27/bench_decode.csv)
+- [data/turbo3-readback-share-gb10-2026-11-27/example.csv](data/turbo3-readback-share-gb10-2026-11-27/example.csv)
+- [data/turbo3-readback-share-gb10-2026-11-27/server.csv](data/turbo3-readback-share-gb10-2026-11-27/server.csv)
 - [data/native-batched-decode-m3ultra-2026-10-27/gpt-oss-20b.json](data/native-batched-decode-m3ultra-2026-10-27/gpt-oss-20b.json)
 - [data/native-batched-decode-m3ultra-2026-10-27/linear-attention.json](data/native-batched-decode-m3ultra-2026-10-27/linear-attention.json)
 - [data/native-batched-decode-m3ultra-2026-10-27/mamba2-families.json](data/native-batched-decode-m3ultra-2026-10-27/mamba2-families.json)
