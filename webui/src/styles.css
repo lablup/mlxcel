@@ -1,22 +1,22 @@
 /* Copyright 2025-2026 Lablup Inc. Licensed under the Apache License, Version 2.0. */
 * { box-sizing: border-box; }
-/* The header is sticky and the status bar fixed: a control scrolled to by focus or by a link stays clear of both (WCAG 2.2 SC 2.4.11). */
-html { background: var(--color-background-body); color: var(--color-text-primary); scroll-padding-block: var(--mx-shell-header-height) var(--mx-shell-status-height); }
+html { background: var(--color-background-body); color: var(--color-text-primary); }
 /* No min-width: the layout holds down to 195 CSS px (a 390 px window at 200 percent zoom). */
 body { margin: 0; min-height: 100vh; background: var(--color-background-body); }
 a { color: inherit; text-decoration: none; }
 button { cursor: pointer; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 /* The shell is ui-common AppShell (design-system/common-app-shell.tsx): it owns the skip link, the
-   banner and main landmarks, the sticky header and side navigation, and the compact drawer. These
+   banner and main landmarks, the header and side navigation, and the compact drawer. These
    rules give it the contract's geometry (docs/webui/design-system.md#shell): a 200 px sidebar that
    collapses to a 64 px rail, a 52 px header and a 28 px status bar fixed along the bottom. The
    sizes are pixel values because the contract states them in pixels; text inside still scales. */
-/* AppShell fills the viewport (min-height 100dvh); the fixed status bar takes its height off the end, so a short page does not scroll. */
-.app-shell.astryx-app-shell { min-height: calc(100dvh - var(--mx-shell-status-height)); margin-bottom: var(--mx-shell-status-height); background: var(--color-background-body); }
+/* AppShell fills the viewport above the fixed status bar (height="fill"): the header, the side navigation and the status bar
+   stay where they are and the main landmark is the one region that scrolls, so content never passes under the chrome
+   and a control scrolled to by focus or by a link is never covered by it (WCAG 2.2 SC 2.4.11). */
+.app-shell.astryx-app-shell { height: calc(100dvh - var(--mx-shell-status-height)); margin-bottom: var(--mx-shell-status-height); background: var(--color-background-body); }
+.app-shell [role="main"] { scrollbar-gutter: stable; }
 .app-sidebar { min-width: 0; color: var(--color-text-primary); }
-/* AppShell sizes the sticky wrapper around its side navigation to the viewport under the header; the status bar takes its own height off the end. */
-.app-shell div:has(> .astryx-app-shell-sidenav) { height: calc(100dvh - var(--_app-shell-header-height, var(--mx-shell-header-height)) - var(--mx-shell-status-height)); }
 /* AppShell draws the hairline between its regions (variant "section"); it is part of the 200 px, 64 px and 52 px the contract states, so the product boxes are one pixel less. */
 .app-shell .astryx-app-shell-header, .app-shell .astryx-app-shell-sidenav { border-color: var(--mx-color-border-secondary); }
 /* .material-glass (components.css, later in the cascade) frames whatever carries it; the two-class selectors below keep the shell's own edges. */
@@ -106,8 +106,8 @@ kbd { padding: 2px 6px; border: 1px solid var(--color-border); border-radius: va
 @media (width < 1024px) {
   .app-header.material-glass { padding: 0 var(--mx-padding-3); gap: var(--mx-gap-2); }
   .app-header .ds-icon-button { min-width: 44px; min-height: 44px; }
-  /* The route's actions are header controls too, in the bar or in its overflow menu: buttons and the trigger of a Select among them are 44 px targets. */
-  .app-header .ds-header-actions .ds-button, .app-header .ds-header-actions .ds-common-select .astryx-selector { min-height: 44px; }
+  /* The route's actions are header controls too, in the bar or in its overflow menu: 44 px targets. */
+  .app-header .ds-header-actions .ds-button { min-height: 44px; }
   .app-content-grid { grid-template-columns: 1fr; padding: var(--mx-padding-4); }
   /* The bar is exactly the token (44 px, set in tokens.css): its hairline is drawn inside it, so its one 44 px item fits. */
   .app-status-bar.material-glass { padding: 0 var(--mx-padding-3); border-top-width: 0; box-shadow: inset 0 1px 0 var(--mx-color-border-secondary); }
@@ -118,6 +118,5 @@ kbd { padding: 2px 6px; border: 1px solid var(--color-border); border-radius: va
   .app-status-bar .ds-button.status-model, .app-status-bar .ds-button.status-action { flex: none; min-width: 44px; min-height: 44px; max-width: min(16rem, 80%); }
 }
 @media (max-width: 560px) { .app-sidebar-footer { font-size: 0.75rem; } .app-content-grid { padding: var(--mx-padding-4); } .gallery-grid, .settings-grid { grid-template-columns: minmax(0, 1fr); } .surface-card { padding: var(--mx-padding-4); } .ds-table { min-width: 520px; } .composer { grid-template-columns: 1fr; } }
-/* Below the 320 px WCAG reflow width, down to 195 CSS px: the header stops being sticky so it cannot
-   eat a short viewport, and its own actions take a row under the title. */
-@media (max-width: 319px) { .app-shell .astryx-app-shell-header { position: static; } .app-header.material-glass { flex-wrap: wrap; padding-block: var(--mx-padding-1); } .app-header .app-header-actions { flex: 1 1 100%; } }
+/* Below the 320 px WCAG reflow width, down to 195 CSS px: the route title wraps and the header's own actions take a row under it. */
+@media (max-width: 319px) { .app-header.material-glass { flex-wrap: wrap; padding-block: var(--mx-padding-1); } .app-header .app-header-actions { flex: 1 1 100%; } }

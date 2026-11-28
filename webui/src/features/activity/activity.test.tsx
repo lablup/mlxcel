@@ -52,8 +52,9 @@ describe('Activity page', () => {
     expect(element.querySelector('h1')?.textContent).toBe('Activity');
     expect(element.textContent).toContain('No operations in this session');
     expect(element.querySelectorAll('[role="combobox"]')).toHaveLength(1);
-    // The model picker is a header action, beside Refresh and Export.
-    expect(element.querySelector('.uic-page-header__actions [role="combobox"]')).not.toBeNull();
+    // The model picker scopes the page: it is the first row of the content, not a header action that could fold.
+    expect(element.querySelector('.uic-page-header__actions [role="combobox"]')).toBeNull();
+    expect(element.querySelector('.activity-model-picker [role="combobox"]')).not.toBeNull();
     expect(actions.refresh).not.toHaveBeenCalled();
     expect(actions.selectModel).not.toHaveBeenCalled();
     expect(element.textContent).not.toContain('Show recent history');

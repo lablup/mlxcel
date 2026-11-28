@@ -60,6 +60,8 @@
 .ds-common-select .astryx-field { gap: var(--mx-gap-2); }
 .ds-common-select .ds-common-select-label { color: var(--color-text-primary); font-size: var(--text-label-size); font-weight: 500; }
 .ds-common-select .astryx-selector { min-width: 0; min-height: var(--mx-control-height); border-radius: var(--mx-radius-md); font: inherit; }
+/* A select draws the focus ring (design-system.md, Focus) around its whole box: the trigger is a button inside it that the ring rules above do not match. */
+.ds-common-select .astryx-selector:has([role="combobox"]:focus-visible) { box-shadow: var(--mx-focus-ring); }
 /* The trigger is the box's one text line; on the 14 px root that line is 21 px, so it keeps the 24 px target floor. */
 .ds-common-select [role="combobox"] { min-width: 0; min-height: 24px; font: inherit; }
 .ds-common-select [role="combobox"] span, .astryx-selector-option span { white-space: normal; overflow-wrap: anywhere; }
@@ -108,8 +110,6 @@
 .ds-page-header-bar .uic-page-header__title { min-width: 0; margin: 0; color: var(--color-text-primary); font-size: var(--font-size-lg); font-weight: 600; line-height: 1.35; letter-spacing: normal; white-space: nowrap; }
 .ds-page-header-bar:has(.ds-header-actions[data-folded="true"]) .uic-page-header__text, .ds-page-header-bar:not(:has(.ds-header-actions)) .uic-page-header__text { flex: 0 1 auto; }
 .ds-page-header-bar:has(.ds-header-actions[data-folded="true"]) .uic-page-header__title, .ds-page-header-bar:not(:has(.ds-header-actions)) .uic-page-header__title { white-space: normal; overflow-wrap: anywhere; }
-/* A field among the header's actions shows no label above it, so the bar keeps its height; the label stays the field's accessible name. Folded into the overflow menu, the label is back. */
-.ds-header-actions[data-folded="false"] .ds-common-select-label { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 .ds-page-header-bar .uic-page-header__actions { flex: none; flex-wrap: nowrap; align-items: center; min-width: 0; max-width: 100%; }
 /* A route's actions: one row in the bar, or the panel of the one overflow menu when they do not fit. */
 .ds-header-actions { display: flex; align-items: center; }

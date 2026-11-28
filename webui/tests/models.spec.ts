@@ -3,6 +3,7 @@ import { expect, test, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { expectAxeClean, expectSafeLayout } from './browser-assertions';
 import { revealHeaderActions } from './browser-fixtures';
+import { horizontalOverflow } from './ui-common-helpers';
 import { model, runtime, bootstrap, loadValidator } from './models-fixtures';
 import type { CatalogEntry, ModelActionRequest, Operation } from '../src/api/types';
 import { isolate } from '../src/features/models/labels';
@@ -264,7 +265,7 @@ for (const variant of [
     await page.getByTestId('models-search').fill('模型-119');
     await expect(page.locator('[data-testid="models-table"] tbody tr')).toHaveCount(1);
     expect(api.posts).toEqual([]);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    expect(await horizontalOverflow(page)).toBeLessThanOrEqual(1);
     expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
   });
 }

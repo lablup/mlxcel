@@ -2,7 +2,7 @@
 import { AxeBuilder } from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
 import { expectAxeClean, expectSafeLayout } from './browser-assertions';
-import { bootGallery, bootProduct, installMockApi, loginWithMockApi, productVariants, revealHeaderActions, selectGalleryTab, submitSessionKey, variants } from './browser-fixtures';
+import { bootGallery, bootProduct, installMockApi, loginWithMockApi, productVariants, selectGalleryTab, submitSessionKey, variants } from './browser-fixtures';
 import { horizontalOverflow, runtimeForFirstCatalogEntry, shownTooltips, text } from './ui-common-helpers';
 
 // Each case asserts the product behavior first and the shared ui-common DOM
@@ -105,8 +105,7 @@ async function openActivityRuntime(page: Page, width: number): Promise<void> {
   await bootProduct(page, { ...productVariants[0], width, appearance: { ...productVariants[0].appearance, locale: 'en' } });
   await loginWithMockApi(page);
   await page.evaluate(() => { window.location.hash = '#activity'; });
-  await revealHeaderActions(page);
-  await page.locator('.app-header').getByRole('combobox').click();
+  await page.locator('.app-content').getByRole('combobox').click();
   await page.getByRole('option', { name: modelName, exact: true }).click();
   // The waiting tiles already carry the labels; wait for a measured value.
   await expect(page.getByTestId('runtime-summary')).toContainText('98,765,432 tokens');

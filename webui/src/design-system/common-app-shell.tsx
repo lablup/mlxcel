@@ -25,15 +25,17 @@ export interface ShellFrameProps {
 
 /**
  * ui-common AppShell: the skip link, the banner and main landmarks, the inline side navigation
- * and the compact drawer. The page scrolls (`height="auto"`) with the bar and the side navigation
- * held in place; the product stylesheets paint them (`variant="section"` keeps AppShell's own
- * backgrounds neutral). The drawer is controlled so the shell can close it from its shortcuts.
+ * and the compact drawer. The shell fills the viewport (`height="fill"`): the main landmark is the
+ * one region that scrolls, so content never passes under the bar, the side navigation or the
+ * status bar, and AppShell makes main a keyboard stop while it overflows. The product stylesheets
+ * paint the chrome (`variant="section"` keeps AppShell's own backgrounds neutral). The drawer is
+ * controlled so the shell can close it from its shortcuts.
  */
 export function ShellFrame(props: ShellFrameProps): React.JSX.Element {
   return (
     <CommonAppShell
       className="app-shell"
-      height="auto"
+      height="fill"
       variant="section"
       contentPadding={0}
       topNav={props.topBar}

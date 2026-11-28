@@ -6,7 +6,7 @@
 .activity-note { margin: 0; color: var(--color-text-secondary); overflow-wrap: anywhere; }
 .activity-raw { color: var(--color-text-secondary); font-size: 0.85rem; overflow-wrap: anywhere; }
 
-/* Header: the model picker sits beside Refresh and Export; its visible label stays above the trigger. */
+/* The model picker: the first row of the content column under the page description, its visible label above the trigger. */
 .activity-model-picker { width: 18rem; max-width: 100%; min-width: 0; }
 
 /* Sections */

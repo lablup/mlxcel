@@ -17,7 +17,9 @@ for (const width of [1440, 390]) {
     await revealHeaderActions(page);
     await expect(page.getByRole('button', { name: 'Export sanitized diagnostics' })).toBeVisible();
     await expect(page.getByRole('combobox')).toHaveCount(1);
-    await expect(page.locator('.app-header .uic-page-header__actions').getByRole('combobox')).toBeVisible();
+    // The model picker scopes the page: it stays in the content column, never behind the header's overflow menu.
+    await expect(page.locator('.app-content').getByRole('combobox')).toBeVisible();
+    await expect(page.locator('.app-header').getByRole('combobox')).toHaveCount(0);
     await expect(page.getByRole('button', { name: /recent history/i })).toHaveCount(0);
     await expectAxeClean(page);
     await expectSafeLayout(page);
@@ -85,8 +87,7 @@ async function openStatusPage(page: Page, width: number, locale: FixtureLocale =
   await bootProduct(page, { ...productVariants[1], width, height: width === 1440 ? 900 : 844, appearance: { ...productVariants[1].appearance, theme: width === 390 ? 'dark' : 'light', locale } });
   await loginWithMockApi(page);
   await page.evaluate(() => { location.hash = '#activity'; });
-  await revealHeaderActions(page);
-  await page.locator('.app-header').getByRole('combobox').click();
+  await page.locator('.app-content').getByRole('combobox').click();
   await page.getByRole('option', { name: modelName, exact: true }).click();
   // Wait for measured values, not labels: the waiting tiles already show the labels.
   await expect(page.getByTestId('runtime-summary')).toContainText(fixtureString(locale, 'activity.unit.tokens', { value: '42' }));
@@ -95,8 +96,8 @@ async function openStatusPage(page: Page, width: number, locale: FixtureLocale =
 }
 
 // Polled: a focus ring may still be transitioning in when focus lands.
-async function expectVisibleFocus(locator: Locator): Promise<void> {
-  await expect(locator).toBeFocused();
+async function expectVisibleFocus(locator: Locator, focused: Locator = locator): Promise<void> {
+  await expect(focused).toBeFocused();
   await expect.poll(() => locator.evaluate((element) => {
     const style = window.getComputedStyle(element);
     return (style.outlineStyle !== 'none' && Number.parseFloat(style.outlineWidth) > 0) || style.boxShadow !== 'none' ? 'visible' : `${element.outerHTML.slice(0, 100)} outline=${style.outlineStyle} ${style.outlineWidth} shadow=${style.boxShadow} focus-visible=${element.matches(':focus-visible')}`;
@@ -109,11 +110,13 @@ test('Activity fits one 1440x900 screen with four idle slots and one operation',
   await expect(page.locator('.activity-operation')).toHaveCount(1);
   // Measure the tallest steady state: the active-request sparkline appears from the second sample.
   await expect(page.locator('[data-testid="runtime-summary"] .activity-sparkline')).toBeVisible({ timeout: 10_000 });
-  const height = await page.evaluate(() => document.documentElement.scrollHeight);
+  // The main landmark is the shell's one scroller (AppShell height="fill"): the route fits when main does not scroll.
   // scrollHeight never reads below the viewport; the page's own bottom edge shows the margin left.
-  const contentBottom = await page.getByTestId('activity-page').evaluate((element) => Math.ceil(element.getBoundingClientRect().bottom + window.scrollY));
-  console.log(`WEBUI_ACTIVITY_SCROLL_HEIGHT ${JSON.stringify({ width: 1440, height: 900, scrollHeight: height, contentBottom })}`);
-  expect(height).toBeLessThanOrEqual(900);
+  const main = await page.locator('.app-shell [role="main"]').evaluate((element) => ({ scrollHeight: element.scrollHeight, clientHeight: element.clientHeight, bottom: Math.ceil(element.getBoundingClientRect().bottom) }));
+  const contentBottom = await page.getByTestId('activity-page').evaluate((element) => Math.ceil(element.getBoundingClientRect().bottom + (element.closest('[role="main"]')?.scrollTop ?? 0)));
+  console.log(`WEBUI_ACTIVITY_SCROLL_HEIGHT ${JSON.stringify({ width: 1440, height: 900, scrollHeight: main.scrollHeight, clientHeight: main.clientHeight, mainBottom: main.bottom, contentBottom })}`);
+  expect(main.scrollHeight).toBeLessThanOrEqual(main.clientHeight);
+  expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBeLessThanOrEqual(900);
 });
 
 for (const width of [1440, 390]) {
@@ -133,15 +136,14 @@ for (const width of [1440, 390]) {
     await page.mouse.move(0, 0);
     // The route's actions are in the shell header (or its overflow menu), ahead of the content in the tab order.
     await revealHeaderActions(page);
-    await page.locator('.app-header').getByRole('combobox').focus();
-    for (const target of [
-      page.getByRole('button', { name: fixtureString('en', 'activity.refresh'), exact: true }),
-      page.getByRole('button', { name: fixtureString('en', 'activity.export'), exact: true }),
-    ]) {
-      await page.keyboard.press('Tab');
-      await expectVisibleFocus(target);
-    }
-    // The shell's own actions and the navigation come next; then the content, in reading order.
+    await page.getByRole('button', { name: fixtureString('en', 'activity.refresh'), exact: true }).focus();
+    await page.keyboard.press('Tab');
+    await expectVisibleFocus(page.getByRole('button', { name: fixtureString('en', 'activity.export'), exact: true }));
+    // The shell's own actions and the navigation come next; then the content, in reading order, from the model picker.
+    for (let step = 0; step < 24 && !(await page.locator('.app-content').getByRole('combobox').evaluate((element) => element === document.activeElement)); step += 1) await page.keyboard.press('Tab');
+    // The trigger is a button inside the select's box, and the ring is drawn around the box.
+    await expect(page.locator('.app-content').getByRole('combobox')).toBeFocused();
+    await expectVisibleFocus(page.locator('.app-content .ds-common-select .astryx-selector'), page.locator('.app-content').getByRole('combobox'));
     for (let step = 0; step < 24 && !(await summary.evaluate((element) => element === document.activeElement)); step += 1) await page.keyboard.press('Tab');
     await expectVisibleFocus(summary);
     for (const target of [

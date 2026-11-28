@@ -3,6 +3,7 @@ import { expect, test, type Locator, type Page } from '@playwright/test';
 import { expectAxeClean, expectCompactToolbarHitTargets, expectSafeLayout } from './browser-assertions';
 import { bootGallery, bootProduct, installMockApi, loginWithMockApi, readyCatalog, revealHeaderActions, selectGalleryTab, type CatalogPage } from './browser-fixtures';
 import { fixtureString, type FixtureLocale } from './strings-fixture';
+import { horizontalOverflow } from './ui-common-helpers';
 
 /** Activates a route action in the header, opening the overflow menu first when the actions are folded into it. */
 async function pageAction(page: Page, name: string): Promise<void> {
@@ -44,7 +45,7 @@ async function shellGeometry(page: Page): Promise<ShellGeometry> {
         return other.left < box.right - 0.5 && other.right > box.left + 0.5 && other.top < box.bottom - 0.5 && other.bottom > box.top + 0.5;
       })
       .map((element) => element.getAttribute('aria-label') ?? element.className);
-    return { overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth, collisions };
+    return { overflow: Math.max(document.documentElement.scrollWidth - document.documentElement.clientWidth, ((main) => main === null ? 0 : main.scrollWidth - main.clientWidth)(document.querySelector('.app-shell [role="main"]'))), collisions };
   });
 }
 
@@ -228,7 +229,7 @@ for (const [width, height] of [[400, 844], [700, 900]] as const) {
     console.log(`SHELL_COMPACT_STATUS viewport=${width} one_model_bar=${oneChip} four_model_bar=${fourChips}`);
     expect(fourChips).toBeLessThanOrEqual(oneChip + 1);
     expect((await chips.first().boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+    expect(await horizontalOverflow(page)).toBeLessThanOrEqual(1);
     await expectAxeClean(page);
     // The third item ends past the row's visible edge; tabbing onto it scrolls it into view.
     const region = page.getByTestId('toolbar-loaded');
@@ -242,7 +243,7 @@ for (const [width, height] of [[400, 844], [700, 900]] as const) {
     if (third === null) throw new Error('The third item has no box.');
     expect(third.x).toBeGreaterThanOrEqual(0);
     expect(third.x + third.width).toBeLessThanOrEqual(Math.min(width, await rowRight()) + 1);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+    expect(await horizontalOverflow(page)).toBeLessThanOrEqual(1);
   });
 }
 
@@ -318,7 +319,7 @@ test('header actions that do not fit fold into one overflow menu and keep workin
   await expect(more).toBeVisible();
   await expect(more).toHaveAttribute('aria-expanded', 'false');
   await expect(refresh).toBeHidden();
-  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+  expect(await horizontalOverflow(page)).toBeLessThanOrEqual(1);
   await more.click();
   await expect(more).toHaveAttribute('aria-expanded', 'true');
   await expect(page.getByRole('group', { name: 'More actions' })).toBeVisible();
