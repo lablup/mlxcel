@@ -2622,8 +2622,11 @@ namespace {
     // over. So each step runs the graph's ops in T and in the graph's order:
     // correctly rounded multiplies and adds that the compiler may not fuse,
     // MLX's own `Exp` device op, and for y_t the graph's gemv (float products,
-    // `cg::reduce` over the 32 lanes with lanes past N contributing 0, since
-    // gemv's n_per_thread is 1 for K = N < 64, then rounded to T). With
+    // summed over the 32 lanes of the warp with lanes past N contributing 0,
+    // since gemv's n_per_thread is 1 for K = N < 64, then rounded to T). gemv
+    // sums with `cg::reduce`; `mamba1_warp_sum` below adds the lanes in the
+    // same pairing, without cooperative_groups.h, which the NVRTC JIT may not
+    // rely on (lablup/mlxcel#3538). With
     // uniform-dtype inputs the result is bit-identical to the graph scan
     // (`mamba1_scan_parity_tests` checks this on CUDA). The one mixed case is
     // f16 activations with a float32 `A` (TA = float, issue #3125), which
@@ -2631,9 +2634,24 @@ namespace {
     static const char* MAMBA1_SCAN_CUDA_HEADER = R"(
 #include "mlx/backend/cuda/device/unary_ops.cuh"
 
-#include <cooperative_groups/reduce.h>
-
 namespace mlx::core::cu {
+// The sum of one float per lane over the calling warp, returned to every lane.
+// Five shuffle-and-add steps with lane distances 16, 8, 4, 2, 1: step k adds
+// the partial sum of the lane `distance` away, so lane 0 ends with
+//   (((v0+v16)+(v8+v24)) + ((v4+v20)+(v12+v28))) + ... ,
+// the pairing the graph's gemv gets from `cg::reduce` on a 32-lane tile. Float
+// addition is not associative, so another order (1, 2, ..., 16 for one) gives
+// different bits; a 200000-row comparison against `cg::reduce` on GB10 found
+// no differing bit for this order
+// (docs/benchmark_results/nvrtc-headers-gb10-2026-11-29.md).
+// All 32 lanes must call it together: the scan's block is 32 lanes wide, so a
+// warp is one channel row and returns whole when the row is past Dm.
+__device__ __forceinline__ float mamba1_warp_sum(float v) {
+  for (int distance = 16; distance > 0; distance >>= 1) {
+    v += __shfl_xor_sync(0xffffffffu, v, distance);
+  }
+  return v;
+}
 // The graph runs each multiply and add as its own kernel, so every product is
 // rounded before it is added. Inlined here, `a * b + c` would be contracted
 // into one fma (nvrtc's default --fmad=true) and round once. The `_rn` forms
@@ -2678,13 +2696,11 @@ __device__ __forceinline__ T mamba1_decay(T dt, TA a) {
 )";
 
     static const char* MAMBA1_SCAN_CUDA_SOURCE = R"(
-        auto block = cg::this_thread_block();
-        auto warp = cg::tiled_partition<32>(block);
         const int lane = threadIdx.x;
         const int d = blockIdx.y * blockDim.y + threadIdx.y;
         const int b = blockIdx.z;
         // d is uniform across a warp, so a warp returns whole and the
-        // reduction below never sees a partial warp.
+        // warp sum below never sees a partial warp.
         if (d >= Dm) {
             return;
         }
@@ -2712,7 +2728,7 @@ __device__ __forceinline__ T mamba1_decay(T dt, TA a) {
                 s = mamba1_add(mamba1_mul(s, decay), input);
                 contrib = static_cast<float>(s) * static_cast<float>(Cm[row * N + lane]);
             }
-            const float y = cg::reduce(warp, contrib, cg::plus<float>{});
+            const float y = mamba1_warp_sum(contrib);
             if (lane == 0) {
                 // y = (state @ C) + D * x
                 Y[row * Dm + d] = mamba1_add(static_cast<T>(y), mamba1_mul(dp, xv));

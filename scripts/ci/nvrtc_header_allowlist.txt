@@ -1,0 +1,45 @@
+# CUDA toolkit headers the NVRTC JIT is allowed to reach, read by
+# scripts/ci/check_nvrtc_headers.py. Paths are relative to the toolkit's
+# include directory.
+#
+# These are the files the CUDA EULA names as redistributable in Attachment A,
+# under "CUDA Floating Point Type Headers" and "CUDA Headers for Runtime
+# Compilation" (https://docs.nvidia.com/cuda/eula/index.html, read on 2026-11-29;
+# the agreement there says "Last updated: January 26, 2026"). mlxcel may ship them in a release archive, a Windows runtime
+# bundle or a container image; it may not ship any other toolkit header.
+#
+# Add a header only when the EULA lists it. A kernel that needs something else
+# has to stop needing it (see mlxcel_grid.cuh and mlxcel_cuda_runtime_shim.h in
+# the CUDA overlay's device/ directory for how that was done in issue #3538).
+#
+# The same component also lists cuda/std/tuple, cuda/std/type_traits and
+# cuda/std/utility. Those are CCCL headers, which mlxcel bundles from the CCCL
+# release it builds with (Apache-2.0 with LLVM exceptions), not from the
+# toolkit, so they are not repeated here.
+
+# CUDA Floating Point Type Headers
+cuda_fp16.h
+cuda_fp16.hpp
+cuda_bf16.h
+cuda_bf16.hpp
+cuda_fp8.h
+cuda_fp8.hpp
+cuda_fp6.h
+cuda_fp6.hpp
+cuda_fp4.h
+cuda_fp4.hpp
+
+# CUDA Headers for Runtime Compilation
+crt/host_defines.h
+cuComplex.h
+cuda_awbarrier_helpers.h
+cuda_awbarrier_primitives.h
+cuda_awbarrier.h
+cuda_pipeline_helpers.h
+cuda_pipeline_primitives.h
+cuda_pipeline.h
+cuda_runtime_api.h
+cuda.h
+device_types.h
+vector_functions.h
+vector_types.h

@@ -134,7 +134,11 @@ class PackageTest(unittest.TestCase):
         self.assertIn("bin/cudnn_engines_runtime_compiled64_9.dll", dests)
         self.assertIn("bin/libopenblas.dll", dests)
         self.assertIn("include/cuda_fp16.h", dests)
-        self.assertIn("include/cooperative_groups/details/sync.h", dests)
+        self.assertIn("include/crt/host_defines.h", dests)
+        # The JIT no longer reaches these (lablup/mlxcel#3538), and the CUDA
+        # EULA does not list them as redistributable.
+        for gone in ("cooperative_groups.h", "math_constants.h", "cuda_runtime.h", "mma.h", "crt/mma.h"):
+            self.assertNotIn(f"include/{gone}", dests)
         self.assertIn("include/cccl/cuda/std/tuple", dests)
         self.assertIn("include/cccl/nv/target", dests)
         self.assertIn("include/cute/tensor.hpp", dests)
@@ -180,11 +184,11 @@ class PackageTest(unittest.TestCase):
 
     def test_every_missing_file_is_named(self):
         (self.cuda / "bin" / "x64" / "cufft64_12.dll").unlink()
-        (self.cuda / "include" / "math_constants.h").unlink()
+        (self.cuda / "include" / "vector_types.h").unlink()
         with self.assertRaises(pkg.PackagingError) as cm:
             self.plan()
         self.assertIn("cufft64_*.dll", str(cm.exception))
-        self.assertIn("math_constants.h", str(cm.exception))
+        self.assertIn("vector_types.h", str(cm.exception))
 
     def test_missing_header_fails_and_names_it(self):
         (self.cuda / "include" / "cuda_bf16.hpp").unlink()

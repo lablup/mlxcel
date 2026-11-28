@@ -187,6 +187,8 @@ fn glu_last_axis(x: &MlxArray) -> UniquePtr<MlxArray> {
 /// after the loader applies the upstream `transpose(0,2,3,1)` tweak.
 struct SubsamplingConv2DLayer {
     weight: UniquePtr<MlxArray>,
+    /// `[C]` bias, added only under `subsampling_conv_bias`.
+    bias: Option<UniquePtr<MlxArray>>,
     stride: i32,
     padding: i32,
     groups: i32,
@@ -211,6 +213,10 @@ impl SubsamplingConv2DLayer {
             self.groups,
         )
         .map_err(|e| format!("nemotron subsampling conv2d failed: {e}"))
+        .map(|out| match &self.bias {
+            Some(bias) => mlxcel_core::add(&out, &mlxcel_core::reshape(bias, &[1, 1, 1, -1])),
+            None => out,
+        })
     }
 }
 
@@ -235,7 +241,16 @@ impl ParakeetSubsamplingConv2D {
         weights: &WeightMap,
         prefix: &str,
         config: &NemotronOmniAudioConfig,
+        group_size: i32,
+        bits: i32,
     ) -> Result<Self, String> {
+        let bias = |index: usize| -> Result<Option<UniquePtr<MlxArray>>, String> {
+            if config.subsampling_conv_bias {
+                copy_weight(weights, &format!("{prefix}.layers.{index}.bias")).map(Some)
+            } else {
+                Ok(None)
+            }
+        };
         let stride = config.subsampling_conv_stride as i32;
         let kernel = config.subsampling_conv_kernel_size as i32;
         let padding = (kernel - 1) / 2;
@@ -253,6 +268,7 @@ impl ParakeetSubsamplingConv2D {
         // Layer 0: Conv2d(1 -> channels, stride=2, padding, groups=1).
         layers.push(SubsamplingConv2DLayer {
             weight: copy_weight(weights, &format!("{prefix}.layers.0.weight"))?,
+            bias: bias(0)?,
             stride,
             padding,
             groups: 1,
@@ -282,6 +298,7 @@ impl ParakeetSubsamplingConv2D {
             // Depthwise conv (stride=2).
             layers.push(SubsamplingConv2DLayer {
                 weight: copy_weight(weights, &format!("{prefix}.layers.{layer_idx}.weight"))?,
+                bias: bias(layer_idx)?,
                 stride,
                 padding,
                 groups: config.subsampling_conv_channels as i32,
@@ -292,6 +309,7 @@ impl ParakeetSubsamplingConv2D {
             // Pointwise conv (1x1, stride=1).
             layers.push(SubsamplingConv2DLayer {
                 weight: copy_weight(weights, &format!("{prefix}.layers.{layer_idx}.weight"))?,
+                bias: bias(layer_idx)?,
                 stride: 1,
                 padding: 0,
                 groups: 1,
@@ -310,12 +328,12 @@ impl ParakeetSubsamplingConv2D {
         let linear = UnifiedLinear::from_weights(
             weights,
             &format!("{prefix}.linear"),
-            // The released checkpoint quantizes audio linears with the
-            // model defaults; group_size/bits=0 disables quantization
-            // detection but `from_weights` falls back to the
-            // non-quantized branch when scales are absent.
-            64,
-            4,
+            // The checkpoint's quantization, as every other audio linear
+            // reads it (the released Nemotron-H Nano Omni export is 64/4;
+            // `from_weights` falls back to the non-quantized branch when
+            // scales are absent).
+            group_size,
+            bits,
         )?;
         let _ = in_features; // documented by the linear's input weight shape.
 
@@ -936,6 +954,8 @@ impl NemotronOmniSoundEncoder {
             weights,
             &format!("{inner}.subsampling"),
             config,
+            group_size,
+            bits,
         )?;
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for layer_idx in 0..config.num_hidden_layers {
@@ -1060,6 +1080,7 @@ mod abort_safety_tests {
         let weight = mlxcel_core::from_slice_f32(&vec![0.0f32; 8 * 3 * 3 * 3], &[8, 3, 3, 3]);
         let layer = SubsamplingConv2DLayer {
             weight,
+            bias: None,
             stride: 2,
             padding: 1,
             groups: 1,

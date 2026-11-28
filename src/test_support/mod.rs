@@ -18,6 +18,7 @@
 //! `cfg(test)` at the crate root so it compiles only inside the test binary;
 //! production builds never see it.
 
+pub(crate) mod checkpoint_serial;
 pub(crate) mod env_lock;
 pub(crate) mod last_logits;
 pub(crate) mod pinned_checkpoint;

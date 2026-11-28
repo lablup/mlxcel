@@ -2683,6 +2683,26 @@ fn laya_is_refused_with_the_decision_entry_points() {
     );
 }
 
+/// d1-omni is a decision model too (#2368).
+#[test]
+fn d1_omni_is_refused_with_the_decision_entry_points() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(
+        directory.path().join("config.json"),
+        r#"{"model_type": "d1_omni", "architectures": ["D1OmniModel"]}"#,
+    )
+    .unwrap();
+    let error = super::detection::get_model_type(directory.path())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "d1_omni is a decision model; use `mlxcel decide` or `mlxcel-server --decision-model`"
+        ),
+        "{error}"
+    );
+}
+
 #[test]
 fn longcat_flash_sparse_is_detected_with_and_without_model_type() {
     // The original `meituan-longcat/LongCat-Flash-Lite-Sparse` config omits

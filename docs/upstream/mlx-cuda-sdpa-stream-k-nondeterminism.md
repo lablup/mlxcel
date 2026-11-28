@@ -8,7 +8,7 @@ Once a KV cache reaches 256 positions, `fast::scaled_dot_product_attention` with
 
 On GB10 (sm_121) with cuDNN 9.27, for the head_dim 128 graph of a 16-query-head, 8-KV-head model, that first plan is `eng8_k40=0_k41=2_k24=2_k38=1_k27=0`. Knob 38 is `CUDNN_KNOB_TYPE_STREAM_K`. The output of that engine rounds differently on about 1 call in 100 (up to 7.6e-6 in a float16 output, ULP level, so a change of summation order rather than of the data read). A contributor's analysis on lablup/mlxcel#2128 (a standalone cuDNN reproducer on cuDNN 9.13.0 and 9.24.1, without MLX) locates the order dependence in an unordered cross-warp FP32 reduction of the softmax denominator through a shared-memory CAS loop: forcing a fixed order inside the kernel made the output stable, and replaying the measured partial sums in two warp orders reproduced the two observed outputs. cuDNN does not tag the engine `CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC`, so `deselect_numeric_notes({NONDETERMINISTIC})` keeps it. The second candidate, `eng8_k40=2_k41=1_k24=1_k38=0_k27=0` (stream-K off), was bit-identical over 4000 calls of the same shape; whether that holds for every shape was not established. It also differs in its tile and kernel-config knobs (40, 41, 24), so knob 38 is the measured correlate, not an isolated cause.
 
-Observable effect: temperature-0 decoding of Qwen3 (0.6B, 1.7B, 4B, 4-bit) differs from run to run and within one process once the context passes 256 tokens, because a 1-in-100 rounding change per call over 28 layers and hundreds of steps eventually flips a near-tied argmax. Llama-3.2-1B (head_dim 64) and Gemma-3-1B (head_dim 256, which cuDNN SDPA does not take) were byte-identical over 5 runs of an 800-token generation here; the contributor reports Llama variability in other runs, cause not established.
+Observable effect: temperature-0 decoding of Qwen3 (0.6B, 1.7B, 4B, 4-bit) differs from run to run and within one process once the context passes 256 tokens, because a 1-in-100 rounding change per call over 28 layers and hundreds of steps eventually flips a near-tied argmax. Llama-3.2-1B (head_dim 64) and Gemma-3-1B (head_dim 256, which cuDNN SDPA does not take) were byte-identical over 5 runs of an 800-token generation here; a contributor later reproduced Llama variability on the default path and recorded it as a fixture covered by the opt-in (see "Llama-3.2-1B fixture" below; `lablup/mlxcel#2174`), cause not established.
 
 Environment: GB10 (DGX Spark, sm_121), CUDA 13, cuDNN 9.27.0, cudnn-frontend 1.16.0 as fetched by MLX's CMake.
 
@@ -28,6 +28,20 @@ Repeated identical call, fresh output each time, output byte-hashed (`tests/cuda
 | head_dim 64, 32/8 heads, 300 in 512 | heuristics' first | 1 over 2000 |
 
 Model level, Qwen3-1.7B 4-bit, greedy, logits hashed per step with fresh caches: prefill and the first 224 decode steps were bit-identical between repeats, and every comparison diverged between decode steps 225 and 247 (prompt 34 tokens, so the cache had just passed 256). With cuDNN SDPA disabled, or with stream-K engines barred, 400 steps were bit-identical in all repeats, in-process and across processes. With the switch on, 5 separate processes of an 800-token greedy generation gave one output each for Qwen3-0.6B, 1.7B and 4B, Llama-3.2-1B and Gemma-3-1B, with CUDA graphs on and off.
+
+### Llama-3.2-1B fixture (lablup/mlxcel#2174)
+
+A contributor reproduced fresh-process variability with `mlx-community/Llama-3.2-1B-Instruct-4bit` (revision `08231374eeacb049a0eade7922910865b8fce912`, head_dim 64) on mlxcel `e466f5118b8e25d0c9a295ab017468db77b87313`, a post-#2162 snapshot that contains the opt-in and is not a claim about the latest main. Hardware and runtime: NVIDIA GB10 (sm_121), Linux aarch64, CUDA 13.0.88, cuDNN 9.13.0 at runtime (not the 9.27 environment above). Command: `mlxcel generate` at temperature 0 with `-n 800` and the prompt "Write a short story of about 600 words about a lighthouse keeper who finds a message in a bottle. Use vivid but plain language. /no_think" (67 prompt tokens after the chat template), one fresh process per run, five runs per arm. All 25 runs exited successfully with 800 tokens.
+
+| Arm | Outputs over five fresh processes |
+|---|---|
+| `MLXCEL_SDPA_DETERMINISTIC=0`, graphs default | A 5/5 |
+| `MLXCEL_SDPA_DETERMINISTIC=0`, `MLX_USE_CUDA_GRAPHS=0` | two distinct outputs, A 4 and C 1 (first difference at generated token index 546, zero-based) |
+| `MLXCEL_SDPA_DETERMINISTIC=1`, graphs default | A 5/5 |
+| `MLXCEL_SDPA_DETERMINISTIC=1`, `MLX_USE_CUDA_GRAPHS=0` | A 5/5 |
+| `MLX_CUDA_USE_CUDNN_SDPA=0`, `MLX_USE_CUDA_GRAPHS=0`, switch unset | A 5/5 |
+
+The default path varied and the opt-in did not, which is the intended behavior: the default stays performance-first and this is not a bug in the opt-in. This fixture is covered by `MLXCEL_SDPA_DETERMINISTIC=1`. The limits are the reporter's: five identical runs are a bounded observation and not proof of determinism, the 4 to 1 split is not a frequency estimate, and the internal Llama operator behind the default-path divergence is not localized. Per-run outputs, token arrays, manifests and the repeat script are in the [contributor's evidence bundle](https://github.com/Jaeyeong-CHOI/mlxcel/tree/547a1f458b9e56872bf8f22e549d7fe92564eb68/issue-evidence/2128-llama-cache-followup).
 
 ## Cost, and what mlxcel does
 

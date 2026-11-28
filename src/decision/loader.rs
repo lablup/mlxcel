@@ -29,8 +29,9 @@
 //!    [`DecisionModel`](super::DecisionModel) scorer.
 //!
 //! Families: LiquidAI d1 (`lfm2_vl` with a `D1Model` auto_map, #2367),
-//! Decider-2b (`decider2`, #2359), Clef (`clef`, #2365) and Laya (`laya`,
-//! #2363), plus the `#[cfg(test)]` stub.
+//! Decider-2b (`decider2`, #2359), Clef (`clef`, #2365), Laya (`laya`,
+//! #2363) and LiquidAI d1-omni (`d1_omni`, #2368), plus the `#[cfg(test)]`
+//! stub.
 //!
 //! A checkpoint no arm recognizes fails with "<path> is not a decision
 //! checkpoint".
@@ -57,6 +58,8 @@ pub enum DecisionKind {
     Clef,
     /// Laya (`model_type: laya`), `src/decision/laya.rs`.
     Laya,
+    /// LiquidAI d1-omni (`model_type: d1_omni`), `src/decision/d1_omni/`.
+    D1Omni,
     /// The deterministic test model in `src/decision/stub.rs`.
     #[cfg(test)]
     Stub,
@@ -71,6 +74,7 @@ impl DecisionKind {
             DecisionKind::Decider2 => "decider2",
             DecisionKind::Clef => "clef",
             DecisionKind::Laya => "laya",
+            DecisionKind::D1Omni => "d1_omni",
             #[cfg(test)]
             DecisionKind::Stub => "stub",
         }
@@ -113,6 +117,9 @@ pub fn detect_decision_kind(config: &Value) -> Result<DecisionKind> {
     }
     if model_type == super::laya::LAYA_MODEL_TYPE {
         return Ok(DecisionKind::Laya);
+    }
+    if model_type == super::d1_omni::D1_OMNI_MODEL_TYPE {
+        return Ok(DecisionKind::D1Omni);
     }
     #[cfg(test)]
     if model_type == super::stub::STUB_MODEL_TYPE {
@@ -165,6 +172,7 @@ fn construct(kind: DecisionKind, model_dir: &Path) -> Result<Box<dyn DecisionMod
         DecisionKind::Decider2 => Ok(Box::new(super::decider2::Decider2Model::load(model_dir)?)),
         DecisionKind::Clef => Ok(Box::new(super::clef::ClefModel::load(model_dir)?)),
         DecisionKind::Laya => Ok(Box::new(super::laya::LayaModel::load(model_dir)?)),
+        DecisionKind::D1Omni => Ok(Box::new(super::d1_omni::D1OmniModel::load(model_dir)?)),
         #[cfg(test)]
         DecisionKind::Stub => Ok(Box::new(super::stub::StubDecisionModel::load(model_dir))),
     }

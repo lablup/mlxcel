@@ -1311,6 +1311,12 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
             "laya is a decision model; use `mlxcel decide` or `mlxcel-server --decision-model` (checkpoint {})",
             model_path.display()
         )),
+        // d1-omni scores option markers over a bidirectional LFM2 trunk with
+        // an image or audio prefix and never generates (#2368).
+        "d1_omni" => Err(anyhow::anyhow!(
+            "d1_omni is a decision model; use `mlxcel decide` or `mlxcel-server --decision-model` (checkpoint {})",
+            model_path.display()
+        )),
         // A split-out MTP drafter (`gemma4_assistant`, `gemma4_unified_assistant`,
         // `qwen3_5_mtp`, ...) only runs bound to its target, through
         // `--draft-model`. Name that instead of "Unsupported model type".
