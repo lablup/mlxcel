@@ -3,9 +3,9 @@ import React, { useState } from 'react';
 import type { CatalogEntry, Operation, WebUiSnapshot } from '../../api/types';
 import { actionVerb, Button, Dialog, Field, Select } from '../../design-system/primitives';
 import { t, type Locale } from '../../i18n/catalog';
-import { lifecycleLabel } from '../../provider-surfaces';
 import { ModelsErrorBanner } from './error-banner';
 import { isolate, sourceLabel } from './labels';
+import { stateLabel } from './state-label';
 import { evictionCandidates, validRepo, validRevision } from './policy';
 
 export type Confirmation =
@@ -107,7 +107,7 @@ export function ConfirmAction({
               .filter((entry) => ['ready', 'loading', 'draining', 'unloading'].includes(entry.lifecycle.state))
               .map((entry) => (
                 <li key={entry.identity.id} className="models-wrap">
-                  <bdi>{entry.identity.display_name}</bdi> · {lifecycleLabel(locale, entry.lifecycle.state)} · {t(locale, 'models.library.active')}:{' '}
+                  <bdi>{entry.identity.display_name}</bdi> · {stateLabel(locale, entry.lifecycle.state)} · {t(locale, 'models.library.active')}:{' '}
                   {entry.lifecycle.active_requests}
                 </li>
               ))}

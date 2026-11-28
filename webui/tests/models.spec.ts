@@ -290,6 +290,20 @@ for (const variant of [
     await page.keyboard.press('Escape');
     await expect(dialog).toBeHidden();
     await expect(inspectButton).toBeFocused();
+    // The row's overflow menu, open: anchored in the top layer, CSP-safe, inside the viewport.
+    const firstRow = page.locator('[data-testid="models-table"] tbody tr').first();
+    await firstRow.getByTestId('models-row-more').click();
+    const menu = page.getByRole('menu');
+    await expect(menu).toBeVisible();
+    await expect(menu.getByRole('menuitem', { name: 'Delete', exact: true })).toBeVisible();
+    const box = await menu.boundingBox();
+    expect((box?.x ?? -1) >= 0 && (box?.x ?? 0) + (box?.width ?? 0) <= variant.width).toBe(true);
+    expect(await horizontalOverflow(page)).toBeLessThanOrEqual(1);
+    await expectSafeLayout(page);
+    await expectAxeClean(page);
+    await page.keyboard.press('Escape');
+    await expect(menu).toBeHidden();
+    await expect(firstRow.getByTestId('models-row-more')).toBeFocused();
     await page.getByTestId('models-search').fill('模型-119');
     await expect(page.locator('[data-testid="models-table"] tbody tr')).toHaveCount(1);
     expect(api.posts).toEqual([]);
@@ -522,6 +536,17 @@ test.describe('Models row actions', () => {
       }).length,
     );
     expect(inView).toBeGreaterThanOrEqual(15);
+    // The list page's top (summary, toolbar) stays in place while the main landmark scrolls the list.
+    const top = page.locator('.models-top');
+    await expect(page.getByTestId('models-summary')).toHaveText(/120 models/);
+    const before = await top.boundingBox();
+    await page.locator('[role="main"]').evaluate((main) => { main.scrollTop = 600; });
+    await expect.poll(() => page.locator('[role="main"]').evaluate((main) => main.scrollTop)).toBeGreaterThan(0);
+    const after = await top.boundingBox();
+    const mainTop = await page.locator('[role="main"]').evaluate((main) => main.getBoundingClientRect().top);
+    expect(after?.y ?? -1).toBeGreaterThanOrEqual(mainTop - 1);
+    expect(after?.y ?? 0).toBeLessThanOrEqual((before?.y ?? 0) + 1);
+    await expect(page.getByTestId('models-search')).toBeInViewport();
     // A long name stays one line: truncated, with the full name in its title and the Inspect button's name.
     const name = page.locator('[data-testid="models-table"] tbody tr').first().locator('.truncate');
     await expect(name).toHaveAttribute('title', entries[0].identity.display_name);
@@ -636,6 +661,23 @@ test.describe('Models row actions', () => {
     await expect(download.getByRole('button', { name: 'Cancel download', exact: true })).toBeVisible();
     await expectSafeLayout(page);
     await expectAxeClean(page);
+  });
+
+  test('Enter in the Add model dialog submits it once consent is given, and only then', async ({ page }) => {
+    const api = await installLibrary(page, []);
+    await login(page);
+    await openAddModel(page);
+    const dialog = page.getByTestId('models-add-dialog');
+    await expect(dialog).toHaveAttribute('data-size', 'medium');
+    await page.getByTestId('models-repo').fill('mlx-community/SmolLM-135M-Instruct-4bit');
+    await page.getByTestId('models-repo').press('Enter');
+    await expect(dialog).toBeVisible();
+    expect(api.posts).toEqual([]);
+    await page.getByTestId('models-public-repo').check();
+    await page.getByTestId('models-repo').press('Enter');
+    await expect.poll(() => api.posts.length).toBe(1);
+    expect(api.posts[0].path).toBe('/ui-api/v1/downloads');
+    await expect(dialog).toHaveCount(0);
   });
 
   test('an empty library at 390 px has no unreachable scroll region and offers the configured roots', async ({ page }) => {

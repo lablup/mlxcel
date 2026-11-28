@@ -549,6 +549,8 @@ describe('library row actions', () => {
     expect(inRow('alpha', 'models-row-load')?.textContent).toContain(t('en', 'status.model.preparing'));
     expect(inRow('alpha', 'models-row-load')?.getAttribute('aria-label')).toBe(t('en', 'notice.model.preparing', { model: isolate('alpha') }));
     expect(rowMenuItem(row('alpha'), 'models-row-delete')?.getAttribute('aria-disabled')).toBe('true');
+    // The State column says Preparing too, the word the pill and the status bar use for a starting model.
+    expect(row('alpha').querySelector('.models-col-state')?.textContent).toBe(t('en', 'status.model.preparing'));
     if (!state.bootstrap) throw new Error('Missing fixture');
     state = { ...state, catalog: [model(), { ...ready(), identity: { ...model().identity, id: 'id_ready', display_name: 'ready-one' } }], bootstrap: { ...state.bootstrap, server: { ...state.bootstrap.server, mode: 'single_model' } } };
     render();

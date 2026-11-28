@@ -2,9 +2,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { CatalogEntry, LoadProfile, WebUiSnapshot } from '../../api/types';
 import { actionVerb, Badge, Button, Dialog, StatusBadge, useTabStrip } from '../../design-system/primitives';
-import { lifecycleLabel } from '../../provider-surfaces';
 import { t, type Locale } from '../../i18n/catalog';
 import { sourceLabel, taskLabel } from './labels';
+import { stateLabel } from './state-label';
 import { NextLoadProfile } from './next-load-profile';
 import { bytes, canChat, canDelete, quantizationValue } from './policy';
 import { RootsHelp, RootsList } from './roots';
@@ -117,7 +117,7 @@ function DetailOverview({ entry, state, locale }: { entry: CatalogEntry; state: 
   ];
   return (
     <>
-      <StatusBadge state={entry.lifecycle.state}>{lifecycleLabel(locale, entry.lifecycle.state)}</StatusBadge>
+      <StatusBadge state={entry.lifecycle.state}>{stateLabel(locale, entry.lifecycle.state)}</StatusBadge>
       <dl className="models-overview">
         {overview.map(([label, value]) => (
           <React.Fragment key={label}>

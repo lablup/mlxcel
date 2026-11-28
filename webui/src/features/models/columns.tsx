@@ -15,10 +15,10 @@ import {
   type OverflowMenuItem,
 } from '../../design-system/primitives';
 import { t, type Locale } from '../../i18n/catalog';
-import { lifecycleLabel } from '../../provider-surfaces';
 import type { Confirmation } from './dialogs';
 import type { ModelAction } from './detail-dialog';
 import { downloadBadgeState, downloadStateLabel, isolate, taskLabel } from './labels';
+import { stateLabel } from './state-label';
 import {
   allowed,
   bytes,
@@ -201,7 +201,7 @@ export function libraryColumns(context: LibraryColumnsContext): DataTableColumn<
             {flag ? <Badge tone="warning">{t(locale, flag)}</Badge> : null}
             {/* Shown only once the State column has given way to a narrow list. */}
             <span className="models-name-state">
-              <StatusBadge state={entry.lifecycle.state}>{lifecycleLabel(locale, entry.lifecycle.state)}</StatusBadge>
+              <StatusBadge state={entry.lifecycle.state}>{stateLabel(locale, entry.lifecycle.state)}</StatusBadge>
             </span>
           </span>
         );
@@ -244,7 +244,7 @@ export function libraryColumns(context: LibraryColumnsContext): DataTableColumn<
       className: 'models-col-state',
       ...sortable,
       render: (row) =>
-        row.kind === 'download' ? downloadBadge(row.op) : <StatusBadge state={row.entry.lifecycle.state}>{lifecycleLabel(locale, row.entry.lifecycle.state)}</StatusBadge>,
+        row.kind === 'download' ? downloadBadge(row.op) : <StatusBadge state={row.entry.lifecycle.state}>{stateLabel(locale, row.entry.lifecycle.state)}</StatusBadge>,
     },
     {
       id: 'actions',
