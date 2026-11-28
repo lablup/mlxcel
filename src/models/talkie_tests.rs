@@ -88,7 +88,8 @@ fn config_defaults_match_13b() {
     assert_eq!(args.intermediate_size, 13696);
     assert_eq!(args.vocab_size, 65540);
     assert_eq!(args.rope_theta, 1_000_000.0);
-    assert_eq!(args.rms_norm_eps, 1.1920928955078125e-07);
+    // 1.1920928955078125e-07, the fp32 machine epsilon.
+    assert_eq!(args.rms_norm_eps, f32::EPSILON);
     assert_eq!(args.eos_token_ids(), TALKIE_EOS_TOKEN_IDS.to_vec());
     args.validate().unwrap();
 }
@@ -214,7 +215,7 @@ fn qk_norm_follows_rope_and_head_gain_follows_the_norm() {
     let (qn, kn) = attn.rotate_norm_gain(&q, &k, offset);
     let (qn, kn) = (to_vec(&qn), to_vec(&kn));
 
-    for h in 0..heads {
+    for (h, &g) in gains.iter().enumerate() {
         let span = h * head_dim..(h + 1) * head_dim;
         let rq = rms_ref(
             &talkie_rope_ref(&qv[span.clone()], offset as f32, 10000.0),
@@ -224,7 +225,7 @@ fn qk_norm_follows_rope_and_head_gain_follows_the_norm() {
             &talkie_rope_ref(&kv[span.clone()], offset as f32, 10000.0),
             EPS,
         );
-        let want_q: Vec<f32> = rq.iter().map(|v| v * gains[h]).collect();
+        let want_q: Vec<f32> = rq.iter().map(|v| v * g).collect();
         assert!(max_diff(&qn[span.clone()], &want_q) < 1e-4, "q head {h}");
         // Keys get the norm but no gain: unit RMS per head.
         assert!(max_diff(&kn[span.clone()], &rk) < 1e-4, "k head {h}");
@@ -234,7 +235,7 @@ fn qk_norm_follows_rope_and_head_gain_follows_the_norm() {
         let gain_first = rms_ref(
             &talkie_rope_ref(&qv[span.clone()], offset as f32, 10000.0)
                 .iter()
-                .map(|v| v * gains[h])
+                .map(|v| v * g)
                 .collect::<Vec<_>>(),
             EPS,
         );
