@@ -87,7 +87,7 @@ PR 본문과 리뷰 기준: `typecheck`, `lint`, `check:theme-selectors`, `check
 
 - **갤러리에서만 쓰이는 새 프리미티브.** `useConfirm`, `ActionButton`, `useButtonFeedback`, `NoticeBanner`, `CountBadge`, `StatSummary`, `StatCardRow`, `Timestamp`는 아직 화면 호출자가 없습니다. 이슈가 화면 이전을 #3521부터 #3524로 한정하므로 통합은 거기서 이루어지며, 리뷰도 이를 열린 항목으로 기록했습니다.
 - **속도는 선택된 모델만 관찰.** 프로바이더는 모델 하나만 샘플링하고 상태 표시줄은 모델을 선택하지 않으므로, 새 세션은 모델을 열 때까지 `partial`에 머물고, 그 모델의 첫 샘플까지 사유는 "no running model is selected"로 읽히며, 단위는 한국어에서도 "tokens/s"입니다. 상태 표시줄 내용은 #3523 담당입니다.
-- **전부 아니면 전무인 접기.** 390 px에서 아직 이전되지 않은 화면들은 New conversation, Add model, Activity의 모델 선택기를 More actions 뒤에 둡니다.
+- **전부 아니면 전무인 접기.** 390 px에서 아직 이전되지 않은 화면들은 New conversation과 Add model을 More actions 뒤에 둡니다. 화면 범위를 정하는 선택기(Activity의 모델 선택기, Chat과 Settings의 선택기와 같음)는 본문 열에 있어 접히지 않습니다.
 - **컴팩트에서 숨는 사유.** 1024 px 미만에서는 상태 표시줄이 실행 중인 모델만 보여 주므로 `partial` 사유 컨트롤에 닿을 수 없습니다. Models 라우트에서는 그 라우트가 이미 복구 화면이므로 `empty`에 동작이 없습니다.
 - **모션 목표.** 레이아웃 경우들이 첫 프레임에서 axe를 돌리고 테마 스펙이 전환 직후 색을 읽기 때문에, 테마 크로스페이드와 rise-in은 목표로 표시된 채 남습니다. 둘 다 모션을 먼저 기다리는 헬퍼가 필요합니다.
 - **허용 목록 증가.** safe-layout 검사는 새로 채택한 라이브러리 컴포넌트가 CSSOM으로 쓰는 커스텀 프로퍼티 스타일 세 가지(배너의 동작 행, 토스트의 진행 채움, 카운트 배지 오프셋) 항목을 얻었습니다. "새 인라인 스타일 없음"은 이 항목들이 들어간 목록을 기준으로 측정됩니다.
