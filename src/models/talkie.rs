@@ -190,6 +190,9 @@ pub struct TalkieModel {
     pub blocks: Vec<TransformerBlock>,
     pub lm_head: UnifiedLinear,
     /// `lm_head_gain.w_g`; `None` when the checkpoint omits it (gain 1.0).
+    /// The DWQ pack omits it because it folds the 3.89 gain into its
+    /// `lm_head` weights (dequantized row-norm ratio to the q8 pack 3.893,
+    /// std 0.005), so gain 1.0 reproduces the upstream logits, not just argmax.
     pub lm_head_gain: Option<UniquePtr<MlxArray>>,
     pub eps: f32,
     eos_token_ids: Vec<i32>,
