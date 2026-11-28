@@ -25,6 +25,13 @@
 
 set -euo pipefail
 
+# It deletes system directories with sudo and prunes every Docker object, which
+# is only acceptable on a throwaway hosted runner, never on a self-hosted one.
+if [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
+    echo "error: free_docker_disk.sh runs only on GitHub-hosted runners (RUNNER_ENVIRONMENT=${RUNNER_ENVIRONMENT:-unset})" >&2
+    exit 1
+fi
+
 df -h / /mnt 2>/dev/null || df -h /
 
 sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
