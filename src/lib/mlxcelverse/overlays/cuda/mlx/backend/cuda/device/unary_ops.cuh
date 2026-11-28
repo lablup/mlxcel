@@ -3,7 +3,7 @@
 // instead of CUDART_LN2_F from math_constants.h, a CUDA toolkit header that
 // is not on the CUDA EULA's redistributable list, so the NVRTC JIT no longer
 // needs it (lablup/mlxcel#3538).
-// Modified from upstream MLX fc344c986c4169d99f76b5d95ae6b4a58a359a63 mlx/backend/cuda/device/unary_ops.cuh
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/device/unary_ops.cuh
 
 #pragma once
 
@@ -283,6 +283,13 @@ struct Sign {
     } else {
       return (x > T(0)) - (x < T(0));
     }
+  }
+};
+
+struct SignBit {
+  template <typename T>
+  __device__ bool operator()(T x) {
+    return cuda::std::signbit(x);
   }
 };
 
