@@ -397,39 +397,44 @@ fn layout_b_quantized_head_without_gain_uses_gain_one() {
     assert!(max_diff(&lb, &prefill(&dense, &IDS)) < 0.5);
 }
 
+/// Run the model's blocks by hand from a chosen stream start and skip input,
+/// then the final norm and the head.
+fn manual_logits(model: &TalkieModel, start: &MlxArray, skip: &MlxArray) -> Vec<f32> {
+    let mut caches: Vec<KVCache> = (0..model.blocks.len()).map(|_| KVCache::new()).collect();
+    let mut h = mlxcel_core::copy(start);
+    for (block, cache) in model.blocks.iter().zip(caches.iter_mut()) {
+        h = block.forward(&h, skip, cache, None);
+    }
+    let h = mlxcel_core::fast_rms_norm_no_weight(&h, EPS);
+    to_vec(&model.logits_from_hidden(&h))
+}
+
 #[test]
 fn embed_skip_adds_the_normalized_embedding() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    // Zero sublayer gains leave only the skip: h = e_x + 2 * e_x with
-    // e_x = rms(embed). The embedding is scaled well away from unit RMS, so
-    // starting from or skipping the raw embedding changes the result.
-    let args = tiny_args(1);
-    let mut w = body_weights(1, (0.0, 0.0, 2.0), 3.0);
+    // The embedding is scaled well away from unit RMS, so using the raw
+    // embedding as the stream start or as the skip changes the logits.
+    let args = tiny_args(2);
+    let mut w = body_weights(2, (0.4, 0.6, 0.8), 3.0);
     w.insert("lm_head.weight".into(), head_dense());
     let model = TalkieModel::from_weights(&w, &args).unwrap();
     let got = prefill(&model, &IDS);
 
-    let embed = lcg(VOCAB * H, 101, 3.0);
-    let head = lcg(VOCAB * H, 77, 0.3);
-    for (pos, &id) in IDS.iter().enumerate() {
-        let raw = &embed[id as usize * H..(id as usize + 1) * H];
-        let e_x = rms_ref(raw, EPS);
-        let h: Vec<f32> = e_x.iter().map(|v| v * 3.0).collect();
-        let out = rms_ref(&h, EPS);
-        let want: Vec<f32> = (0..VOCAB)
-            .map(|t| (0..H).map(|j| out[j] * head[t * H + j]).sum())
-            .collect();
-        let row = &got[pos * VOCAB..(pos + 1) * VOCAB];
-        assert!(max_diff(row, &want) < 1e-3, "position {pos}");
+    let x = mlxcel_core::from_slice_i32(&IDS, &[1, IDS.len() as i32]);
+    let raw = model.embed.forward(&x);
+    let e_x = mlxcel_core::fast_rms_norm_no_weight(&raw, EPS);
+    let want = manual_logits(&model, &e_x, &e_x);
+    assert!(max_diff(&got, &want) < 1e-4);
 
-        // The raw-embedding variant is far from it.
-        let raw_skip: Vec<f32> = e_x.iter().zip(raw).map(|(e, r)| e + 2.0 * r).collect();
-        let out = rms_ref(&raw_skip, EPS);
-        let wrong: Vec<f32> = (0..VOCAB)
-            .map(|t| (0..H).map(|j| out[j] * head[t * H + j]).sum())
-            .collect();
-        assert!(max_diff(&want, &wrong) > 0.05, "position {pos}");
-    }
+    // Neither wrong wiring is close: a raw-embedding skip, or a stream that
+    // starts from the raw embedding.
+    let raw_skip = manual_logits(&model, &e_x, &raw);
+    assert!(max_diff(&got, &raw_skip) > 0.05, "raw skip must differ");
+    let raw_start = manual_logits(&model, &raw, &e_x);
+    assert!(
+        max_diff(&got, &raw_start) > 0.05,
+        "raw stream start must differ"
+    );
 }
 
 #[test]
