@@ -35,9 +35,12 @@
 // redirects a running process. Not covered: before the process first resolves
 // the cache (its first kernel compile or load), it can rename another directory
 // of this user that sits directly in the root to the cache's first component,
-// and files there named and placed like cache entries would load. Putting
-// MLXCEL_CACHE_DIR one level below the trusted root keeps mlxcel's directories,
-// the model store included, inside that first component.
+// and files there named and placed like cache entries would load. When
+// MLX_HSACO_CACHE_DIR is the trusted root itself, each <arch> is such a first
+// component, so the window reopens whenever a new architecture is first
+// resolved. Putting MLXCEL_CACHE_DIR one level below the trusted root keeps
+// mlxcel's directories, the model store included, inside one first component
+// that is pinned from the first resolve on.
 
 #pragma once
 
@@ -86,7 +89,8 @@ struct HsacoTrustedRoot {
 // following a symlink. Splitting the canonical path would accept <root>/mlxcel
 // after someone who can write the root replaced it with a symlink to another
 // directory of this user. The shortest matching prefix is used, so a symlink
-// below the root that points back at the root is refused by the descent too.
+// below the root that points back at the root is refused by the descent too. `cache_dir` is
+// normalized lexically; a `..` in it is not resolved through symlinks.
 inline bool resolve_hsaco_trusted_root(
     const std::filesystem::path& value,
     const std::filesystem::path& cache_dir,
