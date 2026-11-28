@@ -500,3 +500,88 @@ fn prefill_is_causal_and_decode_matches_it() {
 }
 
 crate::models::last_row_logits_harness::last_row_case!(talkie_last_row_logits, tiny_model);
+
+/// The load error for `weights`, which must not load.
+fn load_err(weights: &WeightMap) -> String {
+    TalkieModel::from_weights(weights, &tiny_args(2))
+        .err()
+        .expect("a checkpoint that breaks the shape contract must not load")
+}
+
+#[test]
+fn shape_contract_rejects_a_short_embedding_table() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    // A table shorter than `vocab_size` would let a valid token id gather past
+    // its end, so it fails at load instead.
+    let mut w = layout_a(2, 1.0);
+    let short = lcg((VOCAB - 1) * H, 5, 0.5);
+    w.insert(
+        "model.embed.weight".into(),
+        mlxcel_core::from_slice_f32(&short, &[VOCAB as i32 - 1, H as i32]),
+    );
+    assert!(load_err(&w).contains("model.embed.weight"));
+}
+
+#[test]
+fn shape_contract_rejects_mis_sized_projections_and_heads() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let dense = |rows: usize, cols: usize| {
+        mlxcel_core::from_slice_f32(&lcg(rows * cols, 9, 0.2), &[rows as i32, cols as i32])
+    };
+    for (key, rows, cols) in [
+        ("model.blocks.1.attn.attn_query.weight", H - 32, H),
+        ("model.blocks.0.attn.attn_resid.weight", H, H + 32),
+        ("model.blocks.1.mlp.mlp_resid.weight", H, INTER - 64),
+        ("lm_head", VOCAB - 1, H),
+    ] {
+        let mut w = layout_a(2, 1.0);
+        w.insert(key.into(), dense(rows, cols));
+        let err = load_err(&w);
+        let want = key.strip_suffix(".weight").unwrap_or(key);
+        assert!(err.contains(want), "{key}: {err}");
+    }
+
+    // A quantized head is checked at its logical width: the 4-bit pack of a
+    // too-wide head fails, while `layout_b` (the right width) loads above.
+    let mut w = layout_b(2);
+    let wide = mlxcel_core::quantize_weights(&dense(VOCAB, H + 64), 64, 4);
+    w.insert(
+        "lm_head.weight".into(),
+        mlxcel_core::quantized_weights_w(&wide),
+    );
+    w.insert(
+        "lm_head.scales".into(),
+        mlxcel_core::quantized_weights_scales(&wide),
+    );
+    w.insert(
+        "lm_head.biases".into(),
+        mlxcel_core::quantized_weights_biases(&wide),
+    );
+    assert!(load_err(&w).contains("lm_head.weight"));
+}
+
+#[test]
+fn shape_contract_rejects_mis_sized_gains() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let pair = || mlxcel_core::from_slice_f32(&[0.5, 0.5], &[2]);
+    for key in [
+        "model.blocks.0.attn_gain.a_g",
+        "model.blocks.1.mlp_gain.a_g",
+        "model.blocks.0.embed_skip.a_g",
+        "lm_head_gain.w_g",
+    ] {
+        let mut w = layout_a(2, 1.0);
+        w.insert(key.into(), pair());
+        assert!(load_err(&w).contains(key), "{key}");
+    }
+    // One element per head, in rank 0 or 1.
+    let mut w = layout_a(2, 1.0);
+    let key = "model.blocks.1.attn.head_gain.head_g";
+    w.insert(key.into(), mlxcel_core::from_slice_f32(&[1.0; 3], &[3]));
+    assert!(load_err(&w).contains(key));
+    w.insert(
+        key.into(),
+        mlxcel_core::from_slice_f32(&[1.0, 1.0], &[1, 2]),
+    );
+    assert!(load_err(&w).contains(key));
+}

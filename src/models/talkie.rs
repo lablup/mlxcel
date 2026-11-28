@@ -46,6 +46,8 @@ use std::path::Path;
 mod attention;
 #[path = "talkie_config.rs"]
 mod config;
+#[path = "talkie_shapes.rs"]
+mod shapes;
 pub use attention::Attention;
 pub use config::{EosTokenId, ModelArgs, Quantization, TALKIE_EOS_TOKEN_IDS};
 
@@ -62,12 +64,13 @@ fn apply_gain(x: &MlxArray, gain: &MlxArray) -> UniquePtr<MlxArray> {
     mlxcel_core::multiply(x, &gain)
 }
 
-/// A required gain tensor, copied at checkpoint dtype.
-fn gain(weights: &WeightMap, key: &str) -> Result<UniquePtr<MlxArray>, String> {
-    weights
+/// A required gain tensor of `n` elements, copied at checkpoint dtype.
+fn gain(weights: &WeightMap, key: &str, n: usize) -> Result<UniquePtr<MlxArray>, String> {
+    let w = weights
         .get(key)
-        .map(|w| mlxcel_core::copy(w))
-        .ok_or_else(|| format!("talkie: missing gain tensor {key}"))
+        .ok_or_else(|| format!("talkie: missing gain tensor {key}"))?;
+    shapes::expect_gain_len(key, w, n)?;
+    Ok(mlxcel_core::copy(w))
 }
 
 // SwiGLU MLP: `mlp_resid(silu(mlp_gate(x)) * mlp_linear(x))`.
@@ -172,9 +175,9 @@ impl TransformerBlock {
         Ok(Self {
             attn: Attention::from_weights(weights, args, &format!("{prefix}.attn"))?,
             mlp: MLP::from_weights(weights, args, &format!("{prefix}.mlp"))?,
-            attn_gain: gain(weights, &format!("{prefix}.attn_gain.a_g"))?,
-            mlp_gain: gain(weights, &format!("{prefix}.mlp_gain.a_g"))?,
-            embed_skip: gain(weights, &format!("{prefix}.embed_skip.a_g"))?,
+            attn_gain: gain(weights, &format!("{prefix}.attn_gain.a_g"), 1)?,
+            mlp_gain: gain(weights, &format!("{prefix}.mlp_gain.a_g"), 1)?,
+            embed_skip: gain(weights, &format!("{prefix}.embed_skip.a_g"), 1)?,
             eps: args.rms_norm_eps,
         })
     }
@@ -289,21 +292,27 @@ impl TalkieModel {
         // Both head layouts reach this point as `lm_head.weight` (plus
         // `scales` / `biases` when quantized), so one builder serves both.
         let lm_head = UnifiedLinear::from_weights(weights, "lm_head", gs, bits)?;
-        let lm_head_gain = weights.get(LM_HEAD_GAIN).map(|g| mlxcel_core::copy(g));
+        let lm_head_gain = match weights.get(LM_HEAD_GAIN) {
+            Some(_) => Some(gain(weights, LM_HEAD_GAIN, 1)?),
+            None => None,
+        };
         if lm_head_gain.is_none() {
             tracing::debug!(
                 "talkie: checkpoint has no {LM_HEAD_GAIN}; using an output gain of 1.0"
             );
         }
 
-        Ok(Self {
+        let model = Self {
             embed,
             blocks,
             lm_head,
             lm_head_gain,
             eps: args.rms_norm_eps,
             eos_token_ids: args.eos_token_ids(),
-        })
+        };
+        // Before any op runs on the tensors: building the layers only copies.
+        shapes::check_matrices(&model, args)?;
+        Ok(model)
     }
 }
 

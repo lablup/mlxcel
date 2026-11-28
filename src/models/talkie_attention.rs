@@ -115,16 +115,11 @@ impl Attention {
             UnifiedLinear::from_weights(weights, &format!("{prefix}.{name}"), gs, bits)
         };
         let num_heads = args.num_attention_heads as i32;
-        let head_gain = gain(weights, &format!("{prefix}.head_gain.head_g"))?;
-        let gain_len: i64 = mlxcel_core::array_shape(&head_gain)
-            .iter()
-            .map(|&d| i64::from(d))
-            .product();
-        if gain_len != i64::from(num_heads) {
-            return Err(format!(
-                "talkie: {prefix}.head_gain.head_g has {gain_len} entries, expected {num_heads}"
-            ));
-        }
+        let head_gain = gain(
+            weights,
+            &format!("{prefix}.head_gain.head_g"),
+            args.num_attention_heads,
+        )?;
         Ok(Self {
             attn_query: lin("attn_query")?,
             attn_key: lin("attn_key")?,
