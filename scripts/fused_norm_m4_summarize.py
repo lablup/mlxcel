@@ -100,12 +100,12 @@ def captures_below_graph(paths: list[str], rows: int) -> tuple[int, int]:
     """(captures with the fused kernel below its own graph pair, captures)."""
     below = total = 0
     for path in paths:
-        captures: dict[str, dict[str, float]] = {}
+        captures: dict[tuple[str, str], dict[str, float]] = {}
         with open(path, newline="", encoding="utf-8") as fh:
             for row in csv.DictReader(fh):
                 key = arm_of(row)
                 if key is not None and key[1] == rows:
-                    captures.setdefault(row["label"], {})[key[0]] = float(row["median_us"])
+                    captures.setdefault((row["stage"], row["label"]), {})[key[0]] = float(row["median_us"])
         for arms in captures.values():
             if {"fused", "binary_vv", "rms_norm"} <= arms.keys():
                 total += 1

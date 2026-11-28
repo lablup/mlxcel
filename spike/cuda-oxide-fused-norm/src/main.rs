@@ -313,6 +313,9 @@ fn fused_add_rms_norm_row<A: Copy, W: Copy, C: Copy, CA: Conv<A>, CW: Conv<W>, C
     // `load_vector` test, taken once per row. Every buffer must hold the whole
     // row, because a word access is not bounds-checked as an indexed one is,
     // and the row must start on a word boundary in each of them.
+    // A packed vector is at most two 64-bit words (`vector.0`, `vector.1`), so
+    // `n <= 2 * per_word` must hold. It is not tested here: `n_reads` is
+    // `16 / sizeof(compute)` at every call site, which is exactly 16 bytes.
     let row_end = base + dim_u;
     let wide = n.is_multiple_of(per_word)
         && row_end <= x.len()

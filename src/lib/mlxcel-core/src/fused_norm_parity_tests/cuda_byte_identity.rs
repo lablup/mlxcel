@@ -373,6 +373,33 @@ fn fused_add_rms_norm_launches_more_rows_than_a_grid_axis() {
     assert_no_failures(&failures);
 }
 
+/// The grid-stride walk with the wider bodies (#3518). The test above runs
+/// dim 8, where each block's second row is the only thing that changes. Here
+/// 70000 rows at width 2048 give the `Chunks` bodies of 2 and more a second
+/// row per block, and 66000 rows at width 8200 (above the 8 * 1024 elements a
+/// 1024-thread bf16 row covers in one vector each) run the looped body for
+/// every row.
+#[test]
+fn fused_add_rms_norm_walks_extra_rows_with_wide_and_looped_bodies() {
+    let Some(_device) = cuda_or_skip() else {
+        return;
+    };
+    let mut failures = Vec::new();
+    for (i, &(rows, dim)) in [(70_000, 2048), (66_000, 8200)].iter().enumerate() {
+        let (delta, residual, weight) = random_case(9970 + i as u64, rows, dim, BF16);
+        check(
+            &mut failures,
+            &format!("bf16/bf16 rows={rows} dim={dim}"),
+            &delta,
+            &residual,
+            &weight,
+            EPS,
+            Gain::Plain,
+        );
+    }
+    assert_no_failures(&failures);
+}
+
 /// Signed zeros: an element that underflows in the activation dtype, and a
 /// zero weight times a negative element. The graph multiplies in the compute
 /// dtype, which keeps IEEE's sign of zero. Same inputs as the ROCm pin.
