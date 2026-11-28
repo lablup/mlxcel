@@ -94,6 +94,13 @@ The proxy must forward `/lab/` to `http://127.0.0.1:8080/lab/`, send `Host: 127.
 
 `--api-prefix` moves the API and the WebUI under that path (`/lab/webui/`, `/lab/ui-api/v1/...`), while the health check at `/` stays at the root and needs no key.
 
+## Finding your way around
+
+- **Sidebar.** Models, Chat, Activity and Settings. The arrow at its foot collapses it to a strip of icons and expands it again; the choice is remembered in this browser. On a narrow window the sidebar becomes a menu behind the button at the top left.
+- **Header.** The current page's title and its actions. When the window is too narrow for the actions, they move into one **More actions** menu (the three dots).
+- **Status bar.** Along the bottom: the models the server is running (select one to open it in Models), the tokens per second of the last answer of the running model you have open, and whether the server is reachable. When the server stops answering, the bar says so and offers **Retry**. Tokens per second needs `--metrics` and `--slots`; without them the bar says which flag is missing when you point at the information mark. On a narrow window the bar shows only its most important item.
+- A model that is starting shows as **Preparing** in the status bar and as one notice at the bottom right, which then tells you that it is running or that it did not start.
+
 ## Signing in and keys
 
 - The key you paste is held in the page's memory only. It is not stored in cookies, local storage, IndexedDB, or the URL, so a reload or a new tab asks for it again, and **Clear key** forgets it immediately.
