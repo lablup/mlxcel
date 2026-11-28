@@ -50,7 +50,7 @@ One run per cell; timings are from a loaded host and are not GB10 start-up numbe
 
 - Runtime image size (arm64, local binaries for `sm_121` only): 2.82 GB. The previous run's 2.34 GB copied cuDNN 9 from the 13.0.2 devel image; cuDNN 9.28 from the apt repository adds two sub-libraries and is larger.
 - Shared libraries in the image: CUDA `libcudart.so.13 libcublasLt.so.13 libcublas.so.13 libcufft.so.12 libcusolver.so.12 libcusparse.so.12 libnvJitLink.so.13 libnvrtc.so.13 libnvrtc-builtins.so.13.0`; cuDNN `libcudnn.so.9` and `libcudnn_{adv,cnn,engines_precompiled,engines_runtime_compiled,engines_tensor_ir,ext,graph,heuristic,ops}.so.9`; `libopenblas.so.0 libgfortran.so.5` from the Ubuntu archive; `libc libm libstdc++ libgcc_s libssl libcrypto libz` from chisel slices. The driver libraries (`libcuda.so.1`, `libnvidia-ml.so.1`, `libnvidia-ptxjitcompiler.so.1`) are injected by the toolkit and resolve without an `ldconfig` binary in the image. NCCL is not shipped.
-- `/opt/mlxcel/share/{LICENSE,NOTICE,cuda-packages.txt}`.
+- `/opt/mlxcel/share/{LICENSE,NOTICE,cuda-packages.txt,copyright}`, the last holding the Debian copyright files of the OpenBLAS packages.
 
 ## License basis
 
