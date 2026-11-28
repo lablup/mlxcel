@@ -479,7 +479,9 @@ Entries from the earlier flat layout directly under the cache root are no longer
 
 ### CUDA container image
 
-[`docker/Dockerfile.cuda`](../docker/Dockerfile.cuda) builds an image of the release binaries for `linux/amd64` and `linux/arm64`:
+[`docker/Dockerfile.cuda`](../docker/Dockerfile.cuda) builds an image of the release binaries for `linux/amd64` and `linux/arm64`.
+
+The release workflow publishes it to `ghcr.io/lablup/mlxcel` for every release whose tag has the Dockerfile, as one manifest list holding both platforms: `vX.Y.Z-cuda13` (runtime) and `vX.Y.Z-cuda13-debug`. A stable `vX.Y.Z` release that is the newest of its line also moves `vX.Y-cuda13` and `latest-cuda13` and their `-debug` twins; prereleases (any `-suffix`) and manual workflow runs never move them. Each image carries BuildKit SBOM and provenance attestations plus a GitHub build provenance attestation, which `gh attestation verify oci://ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 --repo lablup/mlxcel` checks. To build it yourself:
 
 ```bash
 docker buildx build -f docker/Dockerfile.cuda --platform linux/arm64 \
