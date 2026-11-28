@@ -102,6 +102,7 @@ const EXPECTED_NATIVE: &[&str] = &[
     "MolmoPointVLModel@src/vision/molmo_point_vl.rs",
     "Moondream2Model@src/models/moondream2.rs",
     "Moondream3Model@src/models/moondream3.rs",
+    "NanbeigeModel@src/models/nanbeige.rs",
     "NanoChatModel@src/models/nanochat.rs",
     "NemotronHModel@src/models/nemotron_h.rs",
     "NemotronModel@src/models/nemotron.rs",
