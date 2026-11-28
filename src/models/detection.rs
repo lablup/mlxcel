@@ -1085,6 +1085,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "openelm" => Ok(ModelType::OpenElm),
         "gpt2" => Ok(ModelType::Gpt2),
         "nanochat" => Ok(ModelType::NanoChat),
+        "talkie" => Ok(ModelType::Talkie),
         "gpt_bigcode" => Ok(ModelType::GptBigCode),
         "gpt_neox" => Ok(ModelType::GptNeoX),
         "helium" => Ok(ModelType::Helium),
@@ -1302,6 +1303,12 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         // VLM and never generates: `decision::loader` serves it (#2365).
         "clef" => Err(anyhow::anyhow!(
             "clef is a decision model; use `mlxcel decide` or `mlxcel-server --decision-model` (checkpoint {})",
+            model_path.display()
+        )),
+        // Laya scores option markers with a decision head over a ModernBERT
+        // encoder and never generates: `decision::loader` serves it (#2363).
+        "laya" => Err(anyhow::anyhow!(
+            "laya is a decision model; use `mlxcel decide` or `mlxcel-server --decision-model` (checkpoint {})",
             model_path.display()
         )),
         // A split-out MTP drafter (`gemma4_assistant`, `gemma4_unified_assistant`,
