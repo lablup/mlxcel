@@ -2812,3 +2812,24 @@ fn nanbeige_model_type_is_detected() {
 
     fs::remove_dir_all(model_dir).unwrap();
 }
+
+#[test]
+fn oxr_detects_original_and_converted_configs() {
+    for (text, vision) in [
+        ("llm_config", "vit_config"),
+        ("text_config", "vision_config"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.json"),
+            json!({
+                "model_type": "oxr", "architectures": ["OXR"],
+                (text): {"model_type": "qwen3"}, (vision): {"model_type": "siglip2_navit"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let family = super::detection::get_model_type(dir.path()).unwrap();
+        assert_eq!(family, ModelType::OxrVL);
+    }
+}
