@@ -1,0 +1,51 @@
+record,rows,name,captures,median_us,min_us,max_us,verdict
+arm,1,fused,6,2.304,2.304,2.304,
+arm,1,oxide,6,4.096,4.096,4.096,
+arm,1,oxide_alone,6,4.096,4.064,4.096,
+arm,1,binary_vv,6,1.024,0.992,1.024,
+arm,1,rms_norm,6,1.440,1.408,1.440,
+arm,1,graph,,2.464,,,
+bar,1,fused_before_3510,3,2.208,,,miss
+bar,1,graph,,2.464,,,pass
+bar,1,either,,2.304,,,pass
+paired,1,fused_below_graph,6,,,,6 of 6
+arm,4,fused,6,2.272,2.272,2.304,
+arm,4,oxide,6,4.096,4.096,4.096,
+arm,4,oxide_alone,6,4.096,4.096,4.096,
+arm,4,binary_vv,6,1.472,1.440,1.472,
+arm,4,rms_norm,6,1.440,1.408,1.440,
+arm,4,graph,,2.912,,,
+bar,4,fused_before_3510,3,2.592,,,pass
+bar,4,graph,,2.912,,,pass
+bar,4,either,,2.272,,,pass
+paired,4,fused_below_graph,6,,,,6 of 6
+arm,128,fused,6,2.816,2.816,2.880,
+arm,128,oxide,6,4.800,4.800,4.832,
+arm,128,oxide_alone,6,4.800,4.800,4.800,
+arm,128,binary_vv,6,1.632,1.600,1.664,
+arm,128,rms_norm,6,1.888,1.856,1.888,
+arm,128,graph,,3.520,,,
+bar,128,fused_before_3510,3,6.528,,,pass
+bar,128,graph,,3.520,,,pass
+bar,128,either,,2.816,,,pass
+paired,128,fused_below_graph,6,,,,6 of 6
+arm,512,fused,6,6.816,6.720,6.848,
+arm,512,oxide,6,10.880,10.848,10.976,
+arm,512,oxide_alone,6,10.880,10.816,10.880,
+arm,512,binary_vv,6,4.480,4.416,4.512,
+arm,512,rms_norm,6,3.936,3.840,4.192,
+arm,512,graph,,8.416,,,
+bar,512,fused_before_3510,3,24.128,,,pass
+bar,512,graph,,8.416,,,pass
+bar,512,either,,6.816,,,pass
+paired,512,fused_below_graph,6,,,,6 of 6
+arm,2048,fused,6,140.112,137.376,142.144,
+arm,2048,oxide,6,141.712,138.624,143.552,
+arm,2048,oxide_alone,6,110.272,102.976,117.664,
+arm,2048,binary_vv,6,112.240,109.952,114.464,
+arm,2048,rms_norm,6,31.584,30.656,34.560,
+arm,2048,graph,,143.824,,,
+bar,2048,fused_before_3510,3,139.680,,,miss
+bar,2048,graph,,143.824,,,pass
+bar,2048,either,,140.112,,,pass
+paired,2048,fused_below_graph,6,,,,6 of 6

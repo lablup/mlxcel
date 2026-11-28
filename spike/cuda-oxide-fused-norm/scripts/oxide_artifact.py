@@ -96,7 +96,14 @@ def fused_norm_cuda_block(dim: int, n_reads: int) -> int:
 
 def compute_dtype(act: str, weight: str) -> str:
     """`promote_types(act, weight)` under mlxcel's table: bf16 with f32 is
-    bf16, f16 with anything else is f32."""
+    bf16, f16 with anything else is f32.
+
+    A copy, kept so this package stays MLX-free. The reference is
+    `Lane::compute_under` in `src/lib/mlxcel-core/src/cuda_oxide_abi.rs`, which
+    a test pins to MLX's own promotion; mlxcel's validator checks the
+    `compute_dtype` and `n_reads` this function writes into the manifests
+    against it, so a copy that drifts produces an artifact mlxcel refuses.
+    """
     if act == weight:
         return act
     if {act, weight} == {"bf16", "f32"}:

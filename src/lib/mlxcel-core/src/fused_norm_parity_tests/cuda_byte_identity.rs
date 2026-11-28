@@ -273,6 +273,133 @@ fn fused_add_rms_norm_is_byte_identical_to_the_cuda_graph() {
     assert_no_failures(&failures);
 }
 
+/// `values` from element 1 on, reshaped: a view whose base is 2 or 4 bytes
+/// past an allocation, so never a multiple of a vector's size. `values` must
+/// already be evaluated in its final dtype, because a cast or a copy after the
+/// slice would hand back an aligned allocation; the address check keeps the
+/// case from passing on an aligned buffer if MLX ever copies here.
+fn view_from_element_one(values: &MlxArray, shape: &[i32]) -> UniquePtr<MlxArray> {
+    eval(values);
+    let count = array_shape(values)[0];
+    let view = reshape(&slice(values, &[1], &[count]), shape);
+    eval(&view);
+    assert_ne!(
+        array_data_address(&view) % 8,
+        0,
+        "the view is aligned, so this case would not reach the element-wise loads"
+    );
+    view
+}
+
+/// `count + 1` standard-normal elements in `dt`, for [`view_from_element_one`].
+fn random_flat(seed: u64, count: i32, dt: i32) -> UniquePtr<MlxArray> {
+    random_seed(seed);
+    let normal = unsafe { random_normal(&[count + 1], F32, std::ptr::null()) };
+    astype(&normal, dt)
+}
+
+/// Rows whose base is not vector-aligned take the element-wise branch of
+/// MLX's `load_vector` and `store_vector` (#3518). The fused kernel reads and
+/// writes whole vectors only when the row pointer allows it, which the
+/// launcher cannot know, so the same kernel must produce the graph's bytes
+/// from a view into the middle of a buffer: `x`, `residual` and the weight
+/// here all start at element 1 of theirs. Widths: whole 128-thread chunks, a
+/// ragged tail, and the looped kernel at 16 bits.
+#[test]
+fn fused_add_rms_norm_is_byte_identical_on_unaligned_views() {
+    let Some(_device) = cuda_or_skip() else {
+        return;
+    };
+    let rows = 33;
+    let mut failures = Vec::new();
+    for (p, &(act, w)) in PAIRS.iter().enumerate() {
+        for (i, &dim) in [2048, 2049, 8193].iter().enumerate() {
+            let seed = 9900 + (p * 10 + i) as u64 * 3;
+            let shape = [rows, dim];
+            let delta = view_from_element_one(&random_flat(seed, rows * dim, act), &shape);
+            let residual = view_from_element_one(&random_flat(seed + 1, rows * dim, act), &shape);
+            // Near 1, as a checkpoint's norm weight is.
+            let near_one = add(
+                &full_f32(&[1], 1.0, F32),
+                &multiply(&random_flat(seed + 2, dim, F32), &full_f32(&[1], 0.1, F32)),
+            );
+            let weight_view = view_from_element_one(&astype(&near_one, w), &[dim]);
+            for (gain, name) in [(Gain::Plain, "plain"), (Gain::Gemma, "gemma")] {
+                check(
+                    &mut failures,
+                    &format!(
+                        "{}/{} unaligned views {name} rows={rows} dim={dim}",
+                        dtype_name(act),
+                        dtype_name(w)
+                    ),
+                    &delta,
+                    &residual,
+                    &weight_view,
+                    EPS,
+                    gain,
+                );
+            }
+        }
+    }
+    assert_no_failures(&failures);
+}
+
+/// More rows than one grid axis holds (#3518). Before, a row was a block on
+/// grid z, which CUDA caps at 65535, so these launches failed when they were
+/// evaluated. The kernel now walks the rows grid-stride from at most 65535
+/// blocks: 65536 rows give the first block a second row, 70000 give 4465 of
+/// them one, and 65535 is still a row per block.
+#[test]
+fn fused_add_rms_norm_launches_more_rows_than_a_grid_axis() {
+    let Some(_device) = cuda_or_skip() else {
+        return;
+    };
+    let dim = 8;
+    let mut failures = Vec::new();
+    for (p, &dt) in [BF16, F32].iter().enumerate() {
+        for (i, &rows) in [65_535, 65_536, 70_000].iter().enumerate() {
+            let (delta, residual, weight) = random_case(9950 + (p * 10 + i) as u64, rows, dim, dt);
+            check(
+                &mut failures,
+                &format!("{0}/{0} rows={rows} dim={dim}", dtype_name(dt)),
+                &delta,
+                &residual,
+                &weight,
+                EPS,
+                Gain::Plain,
+            );
+        }
+    }
+    assert_no_failures(&failures);
+}
+
+/// The grid-stride walk with the wider bodies (#3518). The test above runs
+/// dim 8, where each block's second row is the only thing that changes. Here
+/// 70000 rows at width 2048 give the `Chunks` bodies of 2 and more a second
+/// row per block, and 66000 rows at width 8200 (above the 8 * 1024 elements a
+/// 1024-thread bf16 row covers in one vector each) run the looped body for
+/// every row.
+#[test]
+fn fused_add_rms_norm_walks_extra_rows_with_wide_and_looped_bodies() {
+    let Some(_device) = cuda_or_skip() else {
+        return;
+    };
+    let mut failures = Vec::new();
+    for (i, &(rows, dim)) in [(70_000, 2048), (66_000, 8200)].iter().enumerate() {
+        let (delta, residual, weight) = random_case(9970 + i as u64, rows, dim, BF16);
+        check(
+            &mut failures,
+            &format!("bf16/bf16 rows={rows} dim={dim}"),
+            &delta,
+            &residual,
+            &weight,
+            EPS,
+            Gain::Plain,
+        );
+    }
+    assert_no_failures(&failures);
+}
+
 /// Signed zeros: an element that underflows in the activation dtype, and a
 /// zero weight times a negative element. The graph multiplies in the compute
 /// dtype, which keeps IEEE's sign of zero. Same inputs as the ROCm pin.

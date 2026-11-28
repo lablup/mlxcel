@@ -7,15 +7,15 @@
   "criteria": "normed within the activation dtype parity budget of both the existing fused CUDA kernel and the graph path; new_residual bit-identical to the fused kernel and within the graph add budget; non-finite rows class-exact in every path",
   "notes": {
     "target_arch": "sm_121",
-    "ptx_sha256": "ed470a19c4848893a680223db9c6861363c4cb180a5c229a63307afc305357f4",
-    "cubin_sha256": "390fcc2833e532ef5bffb7d8699c2f43a0fd7dc53775079b9b2c6be938a558cd",
+    "ptx_sha256": "fb873d30443256e61b5cdcabbb6a0b0189531c19a2d52968f0c16e4b2b795d0f",
+    "cubin_sha256": "c30e3a6ac78600d79959bff9bc3884274242119aee23c2a160e9d009eb92cb04",
     "gpu": "NVIDIA GB10, 580.178.04, 12.1",
     "host": "Linux 7.0.0-1019-nvidia aarch64",
     "cuda_toolkit": "Build cuda_13.0.r13.0/compiler.36424714_0",
-    "mlxcel_commit": "2e9c078d753caf6acf52306c2f3e2c5e636cdf24",
-    "run_date_utc": "2026-11-28T13:47:39Z",
+    "mlxcel_commit": "efd82ff8dd1c392a57c9f80ba852a596391cd83d",
+    "run_date_utc": "2026-11-28T16:59:18Z",
     "gpu_lock": "/usr/local/bin/gpu-lock",
-    "gpu_lock_kind": "gpu-lock"
+    "gpu_lock_kind": "unspecified"
   },
   "oracle": {
     "backend": "Cuda",
