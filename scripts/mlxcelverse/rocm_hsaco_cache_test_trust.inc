@@ -322,6 +322,45 @@ void test_trusted_root_second_arch(const fs::path& base) {
   check(b.dir.empty() && b.refusal == a.refusal, "arch: the refusal repeats");
 }
 
+// MLX_HSACO_CACHE_DIR equal to the trusted root: <arch> is its first
+// component, and the kept parent is the root's own descriptor.
+void test_trusted_root_direct_parent(const fs::path& base) {
+  const auto euid = cache_current_euid();
+  const std::string source = "src";
+  const auto open = private_dir(base / "direct-open", 0777);
+  HsacoTrustedParent parent;
+  const auto got = resolve_hsaco_cache_dir(
+      {open, {}, {}}, kVersion, kArch, euid, with_root(open, &parent));
+  check(got.dir == open / kArch, "direct: the cache path: " + got.refusal);
+  check(parent.dir == open, "direct: the parent is the root itself");
+  check(perm_of(open / kArch) == 0700, "direct: <arch> created 0700");
+  const std::vector<std::pair<std::string, std::string>> names = {{"k", "m"}};
+  write_cached_hsaco(got.dir, kModule, "BLOB", names, source);
+  // Someone who can write the root swaps <arch> for a directory of this user
+  // holding a planted entry.
+  const auto shaped = private_dir(base / "direct-shaped");
+  plant_entry(shaped, source);
+  ::chmod(shaped.c_str(), 0700);
+  check(
+      ::rename((open / kArch).c_str(), (open / "real").c_str()) == 0 &&
+          ::rename(shaped.c_str(), (open / kArch).c_str()) == 0,
+      "direct: swap <arch>");
+  check(read_entry(got.dir) == "BLOB", "direct: the checked entry is read");
+  write_cached_hsaco(got.dir, kModule, "NEW", names, source);
+  check(read_entry(open / "real") == "NEW", "direct: published to the checked one");
+  std::string planted;
+  {
+    std::ifstream file(
+        open / kArch / (std::string(kModule) + ".hsaco"), std::ios::binary);
+    std::getline(file, planted);
+  }
+  check(planted == "PLANTED", "direct: the swapped-in directory is not written");
+  // A second architecture opens from the root's kept descriptor.
+  const auto second = resolve_hsaco_cache_dir(
+      {open, {}, {}}, kVersion, "gfx1201", euid, with_root(open, &parent));
+  check(second.dir == open / "gfx1201", "direct: a second arch: " + second.refusal);
+}
+
 // What someone who can write the root can put at the first component, and
 // what the descent refuses below the root.
 void test_trusted_root_refusals(const fs::path& base) {
@@ -437,6 +476,7 @@ void test_trust(const fs::path& base) {
   test_trusted_root_value(base);
   test_trusted_root_descent(base);
   test_trusted_root_second_arch(base);
+  test_trusted_root_direct_parent(base);
   test_trusted_root_refusals(base);
   test_entry_refs();
 }

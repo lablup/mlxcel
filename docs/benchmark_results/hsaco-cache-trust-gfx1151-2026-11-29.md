@@ -30,10 +30,12 @@ Seconds, median (min, max), n = 5 per cell.
 
 Refused arms printed `mlxcel: ROCm kernel disk cache disabled: <root> is group- or other-writable` once per run and created nothing. In arm A `mlxcel`, `hsaco`, `<version>` and `gfx1151` were created `0700`; in arm B `hsaco`, `<version>` and `gfx1151` came out `2700` (setgid inherited from the root, no group write) and the root kept `2775`.
 
+`mlxcel generate` (the `src/main.rs` start-up path) was checked the same way under a `2775` root of the private group: the first run published the three files with no refusal, the second left their inodes and mtimes unchanged, and `main` refused the same kind of directory.
+
 ## Reading
 
 - Both rules turn a refused cache into a hit: on `main` (D, E) and on the branch without the opt-in (C) nothing is cached, and with the rule that applies the second start reads the entries and writes nothing.
-- For this model the hit saves no measurable time. Qwen3-4B-4bit JIT-compiles a single module on gfx1151 and the other kernels are prebuilt, so cold and warm medians sit within 0.06 s of each other and inside each cell's spread. The value of the cache on ROCm scales with how many modules a model JIT-compiles; none was measured that compiles more.
+- For this model the hit saves no measurable time. A cold run of Qwen3-4B-4bit on gfx1151 published one module (a fused sigmoid-multiply kernel), so cold and warm medians sit within 0.06 s of each other and inside each cell's spread. The value of the cache on ROCm scales with how many modules a model JIT-compiles; none was measured that compiles more.
 
 ## Not measured
 
