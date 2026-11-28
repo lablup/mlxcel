@@ -2746,3 +2746,34 @@ fn longcat_flash_sparse_is_detected_with_and_without_model_type() {
     assert!(err.to_string().contains("model_type"), "{err}");
     fs::remove_dir_all(model_dir).unwrap();
 }
+
+#[test]
+fn nanbeige_model_type_is_detected() {
+    // Nanbeige4.2 is a Llama-shaped config plus loop fields; detection must
+    // route it to the looped decoder, not to plain Llama.
+    let model_dir = temp_path("nanbeige_text");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        r#"{
+            "model_type": "nanbeige",
+            "architectures": ["NanbeigeForCausalLM"],
+            "hidden_size": 3072,
+            "head_dim": 128,
+            "num_attention_heads": 48,
+            "num_key_value_heads": 8,
+            "num_hidden_layers": 22,
+            "intermediate_size": 10752,
+            "vocab_size": 166144,
+            "num_loops": 2,
+            "loop_loss_weights": [],
+            "enable_depth_attention": null
+        }"#,
+    )
+    .unwrap();
+
+    let detected = super::detection::get_model_type(&model_dir).unwrap();
+    assert_eq!(detected, ModelType::Nanbeige);
+
+    fs::remove_dir_all(model_dir).unwrap();
+}

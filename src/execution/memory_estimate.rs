@@ -1352,6 +1352,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::GptNeoX => "gpt_neox",
         ModelType::NanoChat => "nanochat",
         ModelType::Talkie => "talkie",
+        ModelType::Nanbeige => "nanbeige",
         ModelType::StarCoder2 => "starcoder2",
         ModelType::Mellum => "mellum",
         ModelType::Laguna => "laguna",

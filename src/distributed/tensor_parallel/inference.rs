@@ -324,6 +324,10 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // key names and scalar gains have no shard rules, so the planner
         // rejects this string. It keeps the dispatch table total.
         ModelType::Talkie => "talkie",
+        // Nanbeige is not tensor-parallel enabled: its looped stack reuses
+        // every layer `num_loops` times with its own caches, which the shard
+        // planner does not model. It keeps the dispatch table total.
+        ModelType::Nanbeige => "nanbeige",
         // GPT-BigCode shares GPT-2's fused `c_attn` key names, and its
         // multi-query KV block cannot be split across ranks anyway, but this
         // string is not rejected here: `generate_shard_plan`'s architecture
