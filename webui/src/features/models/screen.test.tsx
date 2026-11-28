@@ -328,11 +328,11 @@ describe('reviewed asynchronous recovery paths', () => {
       t('en', 'models.library.rescan'),
       'Refresh server state',
     ]);
-    expect(header.querySelector('.uic-page-header__error')).toBeNull();
+    expect(header.querySelector('.ds-page-error')).toBeNull();
     await click('models-rescan');
     const actionError = requireValue(host.querySelector<HTMLElement>('[data-testid="models-action-error"]'));
-    expect(actionError.matches('.ds-page-header .uic-page-header__error[role="alert"]')).toBe(true);
-    expect(actionError.querySelector('.uic-page-header__error-text')?.textContent).toBe(t('en', 'models.library.error'));
+    expect(actionError.matches('.ds-page-header .ds-page-error[role="alert"]')).toBe(true);
+    expect(actionError.querySelector('.ds-page-error__text')?.textContent).toBe(t('en', 'models.library.error'));
     const retry = requireValue(actionError.querySelector<HTMLButtonElement>('button'));
     expect(retry.textContent).toBe('Refresh server state');
     await act(async () => retry.click());
@@ -341,13 +341,13 @@ describe('reviewed asynchronous recovery paths', () => {
     state = { ...state, connection: 'stale', error: { code: 'stale', message: 'server restarted', retryable: true } };
     render();
     const stale = requireValue(host.querySelector<HTMLElement>('[data-testid="connection-error-title"]'));
-    expect(stale.matches('.ds-page-header .uic-page-header__error[role="alert"]')).toBe(true);
-    expect(stale.querySelector('.uic-page-header__error-text')?.textContent).toBe(t('en', 'models.library.stale'));
-    expect(stale.querySelector('.uic-page-header__error-detail')?.textContent).toBe('server restarted');
+    expect(stale.matches('.ds-page-header .ds-page-error[role="alert"]')).toBe(true);
+    expect(stale.querySelector('.ds-page-error__text')?.textContent).toBe(t('en', 'models.library.stale'));
+    expect(stale.querySelector('.ds-page-error__detail')?.textContent).toBe('server restarted');
     expect(button('models-rescan').disabled).toBe(true);
     await act(async () => requireValue(stale.querySelector<HTMLButtonElement>('button')).click());
     expect(actions.refresh).toHaveBeenCalledTimes(2);
-    expect(host.querySelectorAll('.uic-page-header__error')).toHaveLength(1);
+    expect(host.querySelectorAll('.ds-page-error')).toHaveLength(1);
   });
   it('keeps rescan and lifecycle read-only in single-model mode', () => {
     if (!state.bootstrap) throw new Error('Missing fixture');

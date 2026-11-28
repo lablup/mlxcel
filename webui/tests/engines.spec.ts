@@ -2,7 +2,7 @@
 import { writeFile } from 'node:fs/promises';
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
 import { expectAxeClean, expectSafeLayout } from './browser-assertions';
-import { bootProduct, browserStorageDump, installMockApi, loginWithMockApi } from './browser-fixtures';
+import { bootProduct, browserStorageDump, installMockApi, loginWithMockApi, revealHeaderActions } from './browser-fixtures';
 
 
 async function attachJsonEvidence(testInfo: TestInfo, name: string, value: Record<string, unknown>): Promise<void> {
@@ -90,6 +90,8 @@ for (const variant of engineVariants) {
 
     await navigate(page, 'nav-activity', /#activity$/);
     await expect(page.getByTestId('activity-page')).toBeVisible();
+    // The route's actions sit in the shell header, or in its overflow menu when the header is too narrow for them.
+    await revealHeaderActions(page);
     await expect(page.getByRole('button', { name: /Export sanitized diagnostics|진단 내보내기/i })).toBeVisible();
     await expectAxeClean(page);
     await expectSafeLayout(page);

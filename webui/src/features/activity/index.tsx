@@ -39,7 +39,6 @@ export function ActivityPage({ locale }: { locale: Locale }): React.JSX.Element 
       description={`${t(locale, 'activity.intro')} ${lastSnapshot}`}
       descriptionTestId={testId('activity.intro')}
       actions={<>
-        <div className="activity-model-picker"><Select locale={locale} label={t(locale, 'activity.model')} value={snapshot.selectedModelId ?? ''} onChange={(id) => actions.selectModel(id || null)} options={options} testId={testId('activity.model')} /></div>
         <Button onClick={() => { void actions.refresh(); }} data-testid={testId('activity.refresh')}>{t(locale, 'activity.refresh')}</Button>
         <Button onClick={() => downloadDiagnostics(snapshot)} data-testid={testId('activity.export')}>{t(locale, 'activity.export')}</Button>
       </>}
@@ -48,6 +47,8 @@ export function ActivityPage({ locale }: { locale: Locale }): React.JSX.Element 
       onRetry={() => { void actions.refresh(); }}
       retryLabel={t(locale, 'activity.refresh')}
     />
+    {/* The model picker scopes the whole page, so it stays in the content column at every width rather than among the header actions, which fold behind the overflow menu when the bar is narrow. */}
+    <div className="activity-model-picker"><Select locale={locale} label={t(locale, 'activity.model')} value={snapshot.selectedModelId ?? ''} onChange={(id) => actions.selectModel(id || null)} options={options} testId={testId('activity.model')} /></div>
     {snapshot.selectedModelId === null ? <EmptyState title={t(locale, 'activity.select')} body={t(locale, 'activity.select_body')} /> : <RuntimeView runtime={runtime} points={points} historyEnd={latestRuntimeAt} locale={locale} stale={stale} runtimeStale={runtimeStale} />}
     <Operations operations={snapshot.operations} names={names} locale={locale} stale={stale} now={snapshot.lastUpdatedAt ?? Date.now()} />
   </div>;

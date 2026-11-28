@@ -6,12 +6,8 @@
 .activity-note { margin: 0; color: var(--color-text-secondary); overflow-wrap: anywhere; }
 .activity-raw { color: var(--color-text-secondary); font-size: 0.85rem; overflow-wrap: anywhere; }
 
-/* Header: the model picker sits beside Refresh and Export; its visible label stays above the trigger. */
-.activity-header .uic-page-header { margin-bottom: 0; }
-.activity-header .uic-page-header__actions { align-items: flex-end; }
-.activity-model-picker { width: min(100%, 18rem); min-width: 0; }
-/* The package stacks the header below 768px; the picker then takes the full column. */
-@media (max-width: 767px) { .activity-model-picker { width: 100%; } }
+/* The model picker: the first row of the content column under the page description, its visible label above the trigger. */
+.activity-model-picker { width: 18rem; max-width: 100%; min-width: 0; }
 
 /* Sections */
 .activity-runtime, .activity-operations-section, .activity-slots { display: grid; gap: var(--mx-gap-3); min-width: 0; }

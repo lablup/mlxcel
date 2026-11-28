@@ -87,7 +87,8 @@ test.describe('shared BaseCard', () => {
     await expect(dataCard).toBeFocused();
     expect(await dataCard.evaluate((element) => window.getComputedStyle(element).outlineStyle)).not.toBe('none');
     await expectAxeClean(page);
-    await expect(page.locator('.surface-card.astryx-card')).toHaveCount(1);
+    // The Data tab's cards: the sample table, the figures and the typed table.
+    await expect(page.locator('.surface-card.astryx-card')).toHaveCount(3);
   });
 });
 
@@ -104,7 +105,7 @@ async function openActivityRuntime(page: Page, width: number): Promise<void> {
   await bootProduct(page, { ...productVariants[0], width, appearance: { ...productVariants[0].appearance, locale: 'en' } });
   await loginWithMockApi(page);
   await page.evaluate(() => { window.location.hash = '#activity'; });
-  await page.getByTestId('activity-page').getByRole('combobox').click();
+  await page.locator('.app-content').getByRole('combobox').click();
   await page.getByRole('option', { name: modelName, exact: true }).click();
   // The waiting tiles already carry the labels; wait for a measured value.
   await expect(page.getByTestId('runtime-summary')).toContainText('98,765,432 tokens');

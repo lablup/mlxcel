@@ -119,7 +119,7 @@ test.describe('theme system', () => {
       const [family, scheme] = id.split('-');
       expect(early).toEqual({ theme: scheme, astryxTheme: ASTRYX_THEME[family], family, preference, canvas: CANVAS[id], colorScheme: scheme, mounted: 0 });
       release();
-      await expect(page.getByTestId('app-title')).toBeVisible();
+      await expect(page.getByTestId('status-bar')).toBeVisible();
       // The mounted root <Theme> writes the same two attributes the bootstrap did.
       await expectRootTheme(page, family, scheme);
       expect(await page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor)).toBe(CANVAS[id]);

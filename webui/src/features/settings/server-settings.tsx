@@ -24,13 +24,13 @@ const liveDisabled = (locale: Locale): React.JSX.Element => <ErrorBanner tone="i
 /** Model tab: the selection, the next-load profile, then the live mutable values of a Ready model. */
 export function ModelSettings({ locale }: { locale: Locale }): React.JSX.Element {
   const target = useSettingsTarget();
-  if (!target.connected) return <div className="screen-stack settings-sections">{unavailable(locale)}</div>;
+  if (!target.signedIn) return <div className="screen-stack settings-sections">{unavailable(locale)}</div>;
   const { selected, readyId, scope } = target;
   return (
     <div className="screen-stack settings-sections">
       <ModelSelector locale={locale} target={target} />
       <ProfileSettings key={selected?.identity.id ?? 'reusable'} model={selected} locale={locale} single={target.single} />
-      {readyId === null ? noModel(locale) : target.liveEnabled ? <LiveSettings key={readyId} modelId={readyId} scope={scope} locale={locale} /> : liveDisabled(locale)}
+      {!target.connected ? unavailable(locale) : readyId === null ? noModel(locale) : target.liveEnabled ? <LiveSettings key={readyId} modelId={readyId} scope={scope} locale={locale} /> : liveDisabled(locale)}
     </div>
   );
 }
@@ -138,7 +138,7 @@ export function ServerSettings({ locale }: { locale: Locale }): React.JSX.Elemen
     return () => controller.abort();
   // The scope object is rebuilt on every render; its fields are the real dependency.
   }, [actions, readyId, scope?.instance, scope?.revision, liveEnabled]);
-  if (!target.connected) return <div className="screen-stack settings-sections">{unavailable(locale)}</div>;
+  if (!target.signedIn) return <div className="screen-stack settings-sections">{unavailable(locale)}</div>;
   const unknown = t(locale, 'settings.server.unknown');
   // /props reports the same spelling as the kv_cache_mode startup value, so it reads from the same labels.
   const kvCacheMode = props?.kvCacheMode ?? null;
@@ -146,7 +146,7 @@ export function ServerSettings({ locale }: { locale: Locale }): React.JSX.Elemen
   return (
     <div className="screen-stack settings-sections">
       <ModelSelector locale={locale} target={target} />
-      {readyId === null ? noModel(locale) : <>
+      {!target.connected ? unavailable(locale) : readyId === null ? noModel(locale) : <>
         <section className="screen-stack" aria-labelledby={contextTitleId}>
           <div className="settings-heading"><h2 id={contextTitleId}>{t(locale, 'settings.server.context.title')}</h2><HelpTip label={t(locale, 'settings.help.context')} content={t(locale, 'settings.server.context.n_ctx_hint')} /></div>
           {propsFailed ? <ErrorBanner tone="info" title={t(locale, 'settings.server.props_unavailable.title')} body={t(locale, 'settings.server.props_unavailable.body')} testId="settings-props-unavailable" /> : null}

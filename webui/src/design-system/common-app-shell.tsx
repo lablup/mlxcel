@@ -25,15 +25,17 @@ export interface ShellFrameProps {
 
 /**
  * ui-common AppShell: the skip link, the banner and main landmarks, the inline side navigation
- * and the compact drawer. The page scrolls (`height="auto"`) with the bar and the side navigation
- * held in place; the product stylesheets paint them (`variant="section"` keeps AppShell's own
- * backgrounds neutral). The drawer is controlled so the shell can close it from its shortcuts.
+ * and the compact drawer. The shell fills the viewport (`height="fill"`): the main landmark is the
+ * one region that scrolls, so content never passes under the bar, the side navigation or the
+ * status bar, and AppShell makes main a keyboard stop while it overflows. The product stylesheets
+ * paint the chrome (`variant="section"` keeps AppShell's own backgrounds neutral). The drawer is
+ * controlled so the shell can close it from its shortcuts.
  */
 export function ShellFrame(props: ShellFrameProps): React.JSX.Element {
   return (
     <CommonAppShell
       className="app-shell"
-      height="auto"
+      height="fill"
       variant="section"
       contentPadding={0}
       topNav={props.topBar}
@@ -45,6 +47,14 @@ export function ShellFrame(props: ShellFrameProps): React.JSX.Element {
   );
 }
 
+/** The desktop rail: 200 px, or the 64 px icon rail while `isCollapsed`. Controlled, so the shell can store it. */
+export interface ShellNavCollapse {
+  readonly isCollapsed: boolean;
+  readonly onCollapsedChange: (isCollapsed: boolean) => void;
+  /** The localized name of ui-common's built-in collapse button. */
+  readonly buttonLabel: string;
+}
+
 type NavContainerProps = {
   readonly label: string;
   readonly header?: React.ReactNode;
@@ -54,9 +64,14 @@ type NavContainerProps = {
   readonly children: React.ReactNode;
 };
 
-/** ui-common SideNav as the desktop navigation landmark, named by `label`. */
-export const ShellSideNav = React.forwardRef<HTMLElement, NavContainerProps>((props, ref) => (
-  <SideNav ref={ref} aria-label={props.label} header={props.header} footer={props.footer} className={props.className} onKeyDown={props.onKeyDown}>
+/**
+ * ui-common SideNav as the desktop navigation landmark, named by `label`. `collapse` is SideNav's
+ * own `collapsible` option in its controlled form: SideNav renders the toggle and the icon-only
+ * rail (each item named by its label, with a tooltip), and `data-collapsed` lets the product
+ * stylesheet size the rail.
+ */
+export const ShellSideNav = React.forwardRef<HTMLElement, NavContainerProps & { readonly collapse?: ShellNavCollapse }>((props, ref) => (
+  <SideNav ref={ref} aria-label={props.label} header={props.header} footer={props.footer} className={props.className} onKeyDown={props.onKeyDown} collapsible={props.collapse ?? false} data-collapsed={props.collapse?.isCollapsed ? 'true' : 'false'}>
     {props.children}
   </SideNav>
 ));

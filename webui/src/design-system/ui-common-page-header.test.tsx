@@ -44,7 +44,8 @@ function expectPageTitle(titleId: string, title: string, descriptionId?: string,
 }
 const expectSharedHeader = (titleId: string, descriptionId?: string): void => {
   expect(byTestId(titleId).matches('.uic-page-header .uic-page-header__title')).toBe(true);
-  if (descriptionId) expect(byTestId(descriptionId).matches('.uic-page-header .uic-page-header__description')).toBe(true);
+  // The description stays in the content column, in the adapter's own markup.
+  if (descriptionId) expect(byTestId(descriptionId).matches('.ds-page-header > p.ds-page-description')).toBe(true);
 };
 
 describe('PageHeader adoption', () => {
@@ -98,10 +99,11 @@ describe('PageHeader adoption', () => {
     expect(byTestId('route-title').hasAttribute('data-dialog-focus-fallback')).toBe(true);
     expect(byTestId('route-title').tabIndex).toBe(-1);
     expect(document.querySelector('.uic-page-header__actions')?.textContent).toBe('Act');
-    expect(document.querySelector('.uic-page-header__error')).toBeNull();
+    expect(document.querySelector('.ds-page-error')).toBeNull();
     for (const message of ['First failure', 'Second failure']) {
       act(() => root.render(header(message)));
-      expect(byTestId('route-error').matches('.uic-page-header__error[role="alert"]')).toBe(true);
+      expect(byTestId('route-error').matches('.ds-page-header > .ds-page-error[role="alert"]')).toBe(true);
+      expect(byTestId('route-error').querySelector('button')?.textContent).toBe('Refresh route');
       expect(byTestId('route-error').textContent).toContain(message);
       act(() => byTestId('route-error').querySelector<HTMLButtonElement>('button')?.click());
       act(() => root.render(header(null)));
