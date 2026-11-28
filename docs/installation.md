@@ -396,8 +396,10 @@ available on the deployment host, not only the runtime libraries:
   Headers for Runtime Compilation"), so a host without the toolkit, such as a
   slim container image, should need just the headers in
   [`scripts/ci/nvrtc_header_allowlist.txt`](../scripts/ci/nvrtc_header_allowlist.txt)
-  in a directory `$CUDA_HOME/include`. That is compile-checked (below); a run
-  of the binaries with only those headers present has not been done yet. The
+  in a directory `$CUDA_HOME/include`. That is compile-checked (below), and the
+  [CUDA container image](#cuda-container-image) ships only those headers: a
+  cold-cache Qwen3 run in it opened the same 11 and nothing else from the
+  toolkit ([record](benchmark_results/docker-cuda-smoke-gb10-2026-11-29.md)). The
   kernels no longer need `cuda_runtime.h`, `cooperative_groups.h`,
   `math_constants.h` or `mma.h`, which are not on that list. `scripts/ci/check_nvrtc_headers.py` compiles
   every JIT kernel source against the listed headers alone and runs in the
