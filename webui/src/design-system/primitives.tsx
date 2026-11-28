@@ -6,16 +6,21 @@
 // command-palette.tsx) import the individual seam modules instead: the bundler keeps whatever a
 // barrel re-exports in the chunk that imports the barrel, so importing it from the entry would
 // pull every screen's controls (Table, Selector, TabList) into the first bundle.
-export { Button, IconButton, StatusBadge, ProgressBar, EmptyState } from './common-adapters';
-export type { ButtonProps, ButtonTone, LifecycleState } from './common-adapters';
-export { Tabs } from './common-tabs';
+export { Button, IconButton, StatusBadge, ProgressBar, EmptyState, useButtonFeedback } from './common-adapters';
+export type { ButtonFeedback, ButtonProps, ButtonTone, LifecycleState } from './common-adapters';
+export { ACTION_VERBS, ActionButton, actionVerb } from './action-button';
+export type { ActionVerb } from './action-button';
+export { Tabs, useTabStrip } from './common-tabs';
 export { DataTable, ROW_PRIMARY_CLASS, useOverflowRegion } from './common-table';
 export type { DataTableColumn, SortDirection } from './common-table';
 export { Select } from './common-select';
+// Kept for the screens that have not moved to sized dialogs yet (#3521 to #3524); #3525 removes it.
 export { Drawer } from './common-drawer';
 export { Tooltip } from './common-overlays';
-export { ErrorBanner, LoadingStatus } from './common-feedback';
+export { ErrorBanner, LoadingStatus, NoticeBanner } from './common-feedback';
+export { notify, dismissNotice } from './notices';
+export type { Notice, NoticeTone } from './notices';
 export { Card, PageHeader, PageLayout, SmoothHeight } from './common-layout';
-export { Badge, StatCard } from './common-data';
-export { Field, Dialog, ConfirmDialog, Inspector, StaticTable, DenseList, AuthGate, LoginView, SchemaMismatchView, Toggle } from './local-components';
-export type { ConfirmDialogProps } from './local-components';
+export { Badge, CountBadge, StatCard, StatCardRow, StatSummary, Timestamp } from './common-data';
+export { Field, Dialog, ConfirmDialog, useConfirm, Inspector, StaticTable, DenseList, AuthGate, LoginView, SchemaMismatchView, Toggle } from './local-components';
+export type { ConfirmDialogProps, ConfirmRequest, DialogProps, DialogSize, DialogTabs } from './local-components';

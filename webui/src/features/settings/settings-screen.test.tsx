@@ -25,7 +25,7 @@ function renderAt(hash: string): void {
   act(() => root.render(<WebUiProvider fetchImpl={(() => { throw new Error('Unexpected API request'); }) as typeof fetch}><App /></WebUiProvider>));
 }
 const activeTab = (): string => visibleText(host.querySelector('[role="tab"][aria-selected="true"]'));
-const description = (): string | null | undefined => host.querySelector('.uic-page-header__description')?.textContent;
+const description = (): string | null | undefined => host.querySelector('.ds-page-description')?.textContent;
 
 describe('Settings route sections', () => {
   it('parses #settings/<section> into the settings route with that section', () => {

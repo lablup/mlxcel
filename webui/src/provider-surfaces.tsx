@@ -7,6 +7,8 @@ import { Button } from './design-system/common-adapters';
 import { ErrorBanner } from './design-system/common-feedback';
 import { PageHeader } from './design-system/common-layout';
 import { LoginView, SchemaMismatchView } from './design-system/local-components';
+import { formatTokensPerSecond } from './design-system/format';
+import type { ShellReachability, ShellThroughput } from './design-system/status-bar';
 import type { Locale, StringKey } from './i18n/catalog';
 import { t, testId } from './i18n/catalog';
 
@@ -63,6 +65,98 @@ const SERVER_MODE_KEYS: Readonly<Record<ServerMode, StringKey>> = {
 /** The localized name of the server's bootstrap mode; a mode this bundle does not know reads as a generic label, never the raw identifier. */
 export function serverModeLabel(locale: Locale, mode: string): string {
   return t(locale, Object.hasOwn(SERVER_MODE_KEYS, mode) ? SERVER_MODE_KEYS[mode as ServerMode] : 'connection.mode.unknown');
+}
+
+// The server's own words for an endpoint that is switched off (src/server/webui/runtime.rs);
+// features/activity/reasons.test.ts fails if that wording drifts.
+const METRICS_DISABLED = 'metrics disabled; restart with --metrics';
+const SLOTS_DISABLED = 'slots disabled; restart with --slots';
+
+type RuntimeSample = WebUiSnapshot['runtimeHistory'][number];
+const counter = (sample: RuntimeSample, name: string): number | null => {
+  const value = sample.runtime.measurements[name]?.value;
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+};
+
+/**
+ * Tokens per second over the most recent interval in which the observed model finished
+ * decoding: the growth of the server's cumulative decode counters between two runtime samples
+ * (decode-only time first, then the route-reported generation time a single-stream provider
+ * publishes). The server reports no instantaneous rate, and a lifetime average is not "current",
+ * so this is null until two samples bracket a completed request. A counter the server has not
+ * published yet counts as zero against the first sample that carries it.
+ */
+export function currentTokensPerSecond(history: WebUiSnapshot['runtimeHistory']): number | null {
+  for (const [tokens, time, unitsPerSecond] of [['decode_tokens_total', 'decode_time_us_total', 1_000_000], ['completion_tokens_total', 'generation_time_ms_total', 1_000]] as const) {
+    for (let index = history.length - 1; index > 0; index -= 1) {
+      const after = [counter(history[index], tokens), counter(history[index], time)];
+      if (after[0] === null || after[1] === null) continue;
+      const decoded = after[0] - (counter(history[index - 1], tokens) ?? 0);
+      const elapsed = after[1] - (counter(history[index - 1], time) ?? 0);
+      if (decoded > 0 && elapsed > 0) return decoded / (elapsed / unitsPerSecond);
+    }
+  }
+  return null;
+}
+
+/**
+ * The status bar's tokens-per-second item, from the runtime samples of the selected model: the
+ * one model the provider observes, and the same samples Activity reads. Nothing here selects a
+ * model or starts a request: a selection change restarts observation and clears the history.
+ */
+export function shellThroughput(locale: Locale, snapshot: WebUiSnapshot): ShellThroughput {
+  if (snapshot.auth.status !== 'authenticated' || snapshot.catalogSequence === null) return { state: 'hidden' };
+  const running = snapshot.catalog.filter((entry) => isLoadedState(entry.lifecycle.state));
+  if (running.length === 0) return { state: 'hidden' };
+  const label = t(locale, 'status.throughput.label');
+  const runtime = snapshot.selectedModelId !== null && running.some((entry) => entry.identity.id === snapshot.selectedModelId) ? snapshot.runtimes.get(snapshot.selectedModelId) : undefined;
+  if (runtime === undefined) return { state: 'unavailable', label, reason: t(locale, 'status.throughput.unobserved') };
+  const reasons = [
+    Object.values(runtime.measurements).some((metric) => metric.reason === METRICS_DISABLED) ? t(locale, 'activity.reason.metrics_disabled') : null,
+    !runtime.slots.available && runtime.slots.reason === SLOTS_DISABLED ? t(locale, 'activity.slots_reason.disabled') : null,
+  ].filter((reason): reason is string => reason !== null);
+  if (reasons.length > 0) return { state: 'unavailable', label, reason: reasons.join(' ') };
+  const rate = currentTokensPerSecond(snapshot.runtimeHistory);
+  if (rate === null) return { state: 'pending', label, text: t(locale, 'status.throughput.pending') };
+  return { state: 'live', label, text: formatTokensPerSecond(rate, locale), busy: runtime.slots.items.some((slot) => slot.processing) };
+}
+
+const REACHABILITY: Readonly<Record<ConnectionPhase, ShellReachability['kind']>> = {
+  idle: 'connecting',
+  bootstrapping: 'connecting',
+  ready: 'live',
+  streaming: 'live',
+  polling: 'live',
+  offline: 'offline',
+  stale: 'stale',
+  unauthorized: 'unauthorized',
+  forbidden: 'unauthorized',
+  'schema-mismatch': 'error',
+  error: 'error',
+};
+const REACHABILITY_KEYS: Readonly<Record<ShellReachability['kind'], StringKey>> = {
+  live: 'status.reachability.live',
+  connecting: 'status.reachability.connecting',
+  'signed-out': 'status.reachability.signed_out',
+  offline: 'status.reachability.offline',
+  stale: 'status.reachability.stale',
+  unauthorized: 'status.reachability.unauthorized',
+  error: 'status.reachability.error',
+};
+
+/**
+ * The status bar's reachability item and its recovery action. Signed out, the shell has asked
+ * the server nothing, so it says so and offers the session-key form; a server that stopped
+ * answering offers Retry; a schema mismatch offers Reload.
+ */
+export function shellReachability(locale: Locale, snapshot: WebUiSnapshot, recover: { readonly retry: () => void; readonly signIn: () => void; readonly reload: () => void }): ShellReachability {
+  const phase = snapshot.connection;
+  const kind = snapshot.auth.status === 'signed-out' ? 'signed-out' : REACHABILITY[phase];
+  const base = { kind, phase, text: t(locale, REACHABILITY_KEYS[kind]), title: connectionFooterLabel(locale, snapshot) };
+  if (kind === 'live') return base;
+  if (kind === 'signed-out' || kind === 'unauthorized') return { ...base, recovery: { label: t(locale, 'common.enter_key'), onRecover: recover.signIn } };
+  if (phase === 'schema-mismatch') return { ...base, recovery: { label: t(locale, 'common.reload'), onRecover: recover.reload } };
+  return { ...base, recovery: { label: t(locale, 'common.retry'), onRecover: recover.retry } };
 }
 
 export function connectionFooterLabel(locale: Locale, snapshot: WebUiSnapshot): string {

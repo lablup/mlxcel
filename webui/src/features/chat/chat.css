@@ -15,7 +15,7 @@
    195 and 320 CSS px floors, 200 percent zoom, short landscape phones) the page flows and
    scrolls normally, with the message list given a usable minimum height. */
 @media (min-width: 320px) and (min-height: 560px) {
-  .app-content-grid:has(.chat-screen) { height: calc(100dvh - var(--_app-shell-header-height, 0px)); min-height: 0; grid-template-rows: minmax(0, 1fr); }
+  .app-content-grid:has(.chat-screen) { height: calc(100dvh - var(--_app-shell-header-height, 0px) - var(--mx-shell-status-height)); min-height: 0; grid-template-rows: minmax(0, 1fr); }
   .app-content-grid:has(.chat-screen) .app-content { min-height: 0; height: 100%; }
   .chat-screen, .chat-body { flex: 1 1 auto; min-height: 0; }
   .chat-transcript { min-height: 0; }

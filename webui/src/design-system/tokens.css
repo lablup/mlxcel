@@ -32,6 +32,11 @@
   /* Control heights: 2.25rem default, 2rem small. Astryx's element sizes are px, so these stand alone. */
   --mx-control-height: 2.25rem;
   --mx-control-height-sm: 2rem;
+  /* Shell geometry, in pixels as the contract states it: sidebar, its icon rail, header, status bar. */
+  --mx-shell-sidebar-width: 200px;
+  --mx-shell-rail-width: 64px;
+  --mx-shell-header-height: 52px;
+  --mx-shell-status-height: 28px;
   /* Radius ladder plus pill. Cards and panels lg, dialogs and menus xl. */
   --mx-radius-xs: 0.125rem;
   --mx-radius-sm: 0.25rem;

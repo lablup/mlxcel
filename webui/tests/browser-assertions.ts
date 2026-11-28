@@ -64,7 +64,8 @@ export async function expectSafeLayout(page: Page): Promise<void> {
       const onlyCustom = (): boolean => properties.some((key) => !key.startsWith('--'));
       // ProgressBar fill: since Astryx 0.7.11 its percentage, motion and indeterminate pulse travel
       // as the bar's own `--_progress-bar-*` custom properties instead of an inline width.
-      if (element.matches('.ds-progress .astryx-progress-bar-fill')) return properties.some((key) => !key.startsWith('--_progress-bar-'));
+      // The same bar inside a toast (ui-common NotificationStack) reports a task's progress.
+      if (element.matches('.ds-progress .astryx-progress-bar-fill, .ds-toast-stack .astryx-progress-bar-fill')) return properties.some((key) => !key.startsWith('--_progress-bar-'));
       // Popover layers (Selector list, Tooltip, TabList keyboard hint): CSS anchor positioning.
       if (element.matches('[popover]')) return properties.some((key) => !(key.startsWith('--') || key.startsWith('position-') || ['margin-block-start', 'margin-block-end', 'margin-inline-start', 'margin-inline-end', 'justify-self', 'align-self'].includes(key)));
       // A popover's anchor: the Selector trigger box, or a Button carrying a tooltip.
@@ -97,6 +98,10 @@ export async function expectSafeLayout(page: Page): Promise<void> {
       const scrollLockHeld = (): boolean => document.querySelector('dialog.astryx-mobile-nav[open], dialog[open][aria-modal="true"]') !== null;
       if (element === document.documentElement) return !scrollLockHeld() || properties.some((key) => !['overflow', 'overflow-x', 'overflow-y', 'overscroll-behavior-y', 'scrollbar-gutter', 'padding-right', 'padding-inline-end'].includes(key));
       if (element === document.body) return !scrollLockHeld() || properties.some((key) => !['overflow', 'overflow-x', 'overflow-y', 'overscroll-behavior-y', 'position', 'top', 'left', 'right', 'padding-right'].includes(key));
+      // NoticeBanner and a toast (both Astryx Banner): the negative margins of the wrapping action row, as StyleX custom properties.
+      if (element.matches('.ds-notice .astryx-banner div, .ds-toast-stack .astryx-banner div')) return onlyCustom();
+      // CountBadge's overlay (ui-common): its corner offset, as its own custom properties.
+      if (element.matches('.ds-count-badge .uic-count-badge__overlay')) return properties.some((key) => !key.startsWith('--count-badge-offset-'));
       // Shared SmoothHeight: the measured content height while active. Scoped to the product
       // adapter's class, so an unadapted SmoothHeight use elsewhere cannot pass by class name alone.
       if (element.matches('.uic-smooth-height.ds-smooth-height')) return properties.join(',') !== 'height' || !/^\d+px$/.test(element.style.height);
@@ -117,7 +122,7 @@ export async function expectSafeLayout(page: Page): Promise<void> {
 }
 
 export async function expectCompactToolbarHitTargets(page: Page): Promise<void> {
-  const targets = await page.evaluate(() => Array.from(document.querySelectorAll<HTMLElement>('.app-toolbar .ds-icon-button')).filter((element) => {
+  const targets = await page.evaluate(() => Array.from(document.querySelectorAll<HTMLElement>('.app-header .ds-icon-button')).filter((element) => {
     const rect = element.getBoundingClientRect();
     const style = window.getComputedStyle(element);
     return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
@@ -135,16 +140,17 @@ export async function expectCompactToolbarHitTargets(page: Page): Promise<void> 
 export async function expectTextScalePanelsReflow(page: Page): Promise<void> {
   const selectors = [
     '.app-shell [role="main"]',
-    '.app-toolbar',
+    '.app-header',
     '.app-content-grid',
     '.app-content',
     '.uic-page-layout',
-    '.toolbar-title',
-    '.toolbar-loaded',
+    '.app-header-page',
+    '.app-status-bar',
+    '.status-reachability',
     '.screen-stack',
     '.uic-page-header',
     '.uic-page-header__title',
-    '.uic-page-header__description',
+    '.ds-page-description',
     '.uic-page-header__actions',
     '.ds-tabs',
     '.ds-tabs [role="tablist"]',
@@ -214,7 +220,7 @@ export async function expectTextScaleLabelsReachable(page: Page): Promise<void> 
 }
 
 export async function reportFontDiagnostics(page: Page, label: string): Promise<void> {
-  const selectors = ['.brand-mark', '.toolbar-title p', '.toolbar-title span', '.uic-page-header__title', '.uic-page-header__description', '.desktop-sidebar a[aria-current]', '.ds-tabs [role="tab"]', '.ds-button', '.ds-field > span'];
+  const selectors = ['.brand-mark', '.app-status-bar .status-text', '.uic-page-header__title', '.ds-page-description', '.desktop-sidebar a[aria-current]', '.ds-tabs [role="tab"]', '.ds-button', '.ds-field > span'];
   const client = await page.context().newCDPSession(page);
   try {
     await client.send('DOM.enable');

@@ -189,7 +189,7 @@ export async function bootGallery(page: Page, variant: Variant): Promise<void> {
   await page.setViewportSize({ width: variant.width, height: variant.height });
   await page.addInitScript((appearance) => localStorage.setItem('mlxcel.webui.appearance', JSON.stringify(appearance)), variant.appearance);
   await page.goto('/#gallery');
-  await expect(page.getByTestId('app-title')).toBeVisible();
+  await expect(page.getByTestId('status-bar')).toBeVisible();
   await expectThemeApplied(page, variant.appearance);
   if (variant.textScale) await page.evaluate((scale) => { document.documentElement.dataset.testTextScale = scale; }, variant.textScale);
   await selectGalleryTab(page, variant.tab);
@@ -200,8 +200,18 @@ export async function bootProduct(page: Page, variant: ProductVariant): Promise<
   await page.setViewportSize({ width: variant.width, height: variant.height });
   await page.addInitScript((appearance) => localStorage.setItem('mlxcel.webui.appearance', JSON.stringify(appearance)), variant.appearance);
   await page.goto('/#models');
-  await expect(page.getByTestId('app-title')).toBeVisible();
+  await expect(page.getByTestId('status-bar')).toBeVisible();
   await expectThemeApplied(page, variant.appearance);
+}
+
+/**
+ * A route's header actions fold into one overflow menu when the header is too narrow for them.
+ * Opens that menu when it is there and closed, so the next step can reach an action; a no-op
+ * while the actions sit in the header.
+ */
+export async function revealHeaderActions(page: Page): Promise<void> {
+  const more = page.getByTestId('header-more');
+  if (await more.count() > 0 && (await more.getAttribute('aria-expanded')) !== 'true') await more.click();
 }
 
 export async function submitSessionKey(page: Page, token: string): Promise<void> {

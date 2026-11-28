@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import type { MeasuredValue, RuntimeSnapshot } from '../src/api/types';
-import { bootProduct, installMockApi, loginWithMockApi, productVariants, readyCatalog, type ApiCall } from './browser-fixtures';
+import { bootProduct, installMockApi, loginWithMockApi, productVariants, readyCatalog, revealHeaderActions, type ApiCall } from './browser-fixtures';
 import { expectAxeClean, expectSafeLayout } from './browser-assertions';
 import { fixtureString, localizedPair, type FixtureLocale } from './strings-fixture';
 import { runtimeForFirstCatalogEntry } from './ui-common-helpers';
@@ -13,9 +13,11 @@ for (const width of [1440, 390]) {
     await page.evaluate(() => { location.hash = '#activity'; });
     await expect(page.getByTestId('activity-page')).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Activity', exact: true })).toBeVisible();
+    // The route's actions sit in the shell header, or in its overflow menu when the header is too narrow for them.
+    await revealHeaderActions(page);
     await expect(page.getByRole('button', { name: 'Export sanitized diagnostics' })).toBeVisible();
     await expect(page.getByRole('combobox')).toHaveCount(1);
-    await expect(page.locator('.uic-page-header__actions').getByRole('combobox')).toBeVisible();
+    await expect(page.locator('.app-header .uic-page-header__actions').getByRole('combobox')).toBeVisible();
     await expect(page.getByRole('button', { name: /recent history/i })).toHaveCount(0);
     await expectAxeClean(page);
     await expectSafeLayout(page);
@@ -34,6 +36,7 @@ test('Activity renders catalog copy in Korean', async ({ page }) => {
   await expect(page.getByTestId('activity-page')).toBeVisible();
   await expect(page.getByRole('heading', { name: localizedPair('ko', 'activity.title').shown, exact: true })).toBeVisible();
   await expect(page.getByTestId('activity-intro')).toContainText(localizedPair('ko', 'activity.intro').shown);
+  await revealHeaderActions(page);
   for (const key of ['activity.export', 'activity.operations', 'activity.kind.model_load', 'activity.state.running', 'activity.target.unknown_model', 'activity.details']) {
     const { shown, hidden } = localizedPair('ko', key);
     await expect(page.getByText(shown, { exact: true }).first()).toBeVisible();
@@ -82,7 +85,8 @@ async function openStatusPage(page: Page, width: number, locale: FixtureLocale =
   await bootProduct(page, { ...productVariants[1], width, height: width === 1440 ? 900 : 844, appearance: { ...productVariants[1].appearance, theme: width === 390 ? 'dark' : 'light', locale } });
   await loginWithMockApi(page);
   await page.evaluate(() => { location.hash = '#activity'; });
-  await page.getByTestId('activity-page').getByRole('combobox').click();
+  await revealHeaderActions(page);
+  await page.locator('.app-header').getByRole('combobox').click();
   await page.getByRole('option', { name: modelName, exact: true }).click();
   // Wait for measured values, not labels: the waiting tiles already show the labels.
   await expect(page.getByTestId('runtime-summary')).toContainText(fixtureString(locale, 'activity.unit.tokens', { value: '42' }));
@@ -127,15 +131,23 @@ for (const width of [1440, 390]) {
     await expect(scroller).not.toHaveAttribute('role');
     // Keyboard only from here: a pointer left resting on a control would hover it.
     await page.mouse.move(0, 0);
-    await page.getByTestId('activity-page').getByRole('combobox').focus();
-    const order = [
+    // The route's actions are in the shell header (or its overflow menu), ahead of the content in the tab order.
+    await revealHeaderActions(page);
+    await page.locator('.app-header').getByRole('combobox').focus();
+    for (const target of [
       page.getByRole('button', { name: fixtureString('en', 'activity.refresh'), exact: true }),
       page.getByRole('button', { name: fixtureString('en', 'activity.export'), exact: true }),
-      summary,
+    ]) {
+      await page.keyboard.press('Tab');
+      await expectVisibleFocus(target);
+    }
+    // The shell's own actions and the navigation come next; then the content, in reading order.
+    for (let step = 0; step < 24 && !(await summary.evaluate((element) => element === document.activeElement)); step += 1) await page.keyboard.press('Tab');
+    await expectVisibleFocus(summary);
+    for (const target of [
       page.getByRole('button', { name: fixtureString('en', 'activity.session_help'), exact: true }),
       page.locator('.activity-operation__details > summary'),
-    ];
-    for (const target of order) {
+    ]) {
       await page.keyboard.press('Tab');
       await expectVisibleFocus(target);
     }

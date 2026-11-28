@@ -1,9 +1,12 @@
 // Copyright 2025-2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Card as CommonCard } from '@lablup/ui-common/Card';
 import { PageHeader as CommonPageHeader } from '@lablup/ui-common/components/PageHeader';
 import { PageLayout as CommonPageLayout } from '@lablup/ui-common/components/PageLayout';
 import { SmoothHeight as CommonSmoothHeight } from '@lablup/ui-common/components/SmoothHeight';
+import { Button } from './common-adapters';
+import { HeaderActions, PageHeaderSlotContext } from './shell-header';
 
 // Astryx Card renders a role-less div, so product cards pass their landmark role
 // (an aria-label on a role-less div is an axe aria-prohibited-attr failure).
@@ -12,7 +15,7 @@ export function Card(props: { children: React.ReactNode; className?: string; rol
 }
 
 // The shell's content column. PageLayout is a width container only: "wide" caps it
-// at 1400px and centers it; the shell keeps .app-shell, .app-toolbar and the grid.
+// at 1400px and centers it; the shell keeps .app-shell, .app-header and the grid.
 export function PageLayout(props: { children: React.ReactNode; className?: string }): React.JSX.Element {
   return <CommonPageLayout variant="wide" className={`ds-page-layout ${props.className ?? ''}`.trim()}>{props.children}</CommonPageLayout>;
 }
@@ -26,36 +29,44 @@ export type PageHeaderProps = {
   titleTestId?: string;
   descriptionTestId?: string;
   className?: string;
-  /** Route actions, rendered in the header's action slot beside the title. */
+  /** Route actions, rendered in the shell header beside the title; the ones that do not fit fold into its overflow menu. */
   actions?: React.ReactNode;
-  /** The route's stale or action error, shown in the header's alert block. */
+  /** The route's stale or action error, shown as an inline error banner at the top of the content column. */
   error?: string | null;
   errorDetail?: string | null;
-  /** Test id for the `.uic-page-header__error` alert block. */
+  /** Test id for the error banner. */
   errorTestId?: string;
 } & PageHeaderRetry;
 
 // Shell contract: every route renders exactly one PageHeader as the first child of the
-// shell's PageLayout, and its h1 is always the route's dialog focus fallback
-// (tabIndex=-1 plus data-dialog-focus-fallback), so restoreModalFocus always finds one
-// named landing target when a dialog closes after its opener is gone. PageHeader
-// forwards only className, and its h1, description and error block take no other
-// attributes, so the ref bridge applies the fallback and the product test ids. It runs
-// on every render because the error block mounts and unmounts with `error`. There is no
-// eyebrow slot and no dismiss control (the package's dismiss label is English).
+// shell's PageLayout. Its title (the route's one h1) and its actions go to the shell's 52 px
+// header through PageHeaderSlotContext; its description and its error stay here, in the content
+// column. Rendered without a shell (a screen on its own), the bar renders in place instead.
+// The h1 is always the route's dialog focus fallback (tabIndex=-1 plus
+// data-dialog-focus-fallback), so restoreModalFocus always finds one named landing target
+// when a dialog closes after its opener is gone. ui-common PageHeader forwards only
+// className and its h1 takes no other attributes, so the ref bridge applies the fallback and
+// the product test id. There is no eyebrow slot and no dismiss control.
 export function PageHeader(props: PageHeaderProps): React.JSX.Element {
-  return <div className={`ds-page-header ${props.className ?? ''}`.trim()} ref={(element) => {
+  const slot = React.useContext(PageHeaderSlotContext);
+  // A <section> without a name is no landmark, and it scopes ui-common's <header> back to a plain
+  // header: inside the shell's banner it would otherwise be a second, nested banner.
+  const bar = <section className="ds-page-header-bar" data-header-bar="" ref={(element) => {
     const heading = element?.querySelector<HTMLElement>('.uic-page-header__title');
-    const description = element?.querySelector<HTMLElement>('.uic-page-header__description');
-    const error = element?.querySelector<HTMLElement>('.uic-page-header__error');
-    if (heading) {
-      heading.tabIndex = -1;
-      heading.setAttribute('data-dialog-focus-fallback', '');
-      if (props.titleTestId) heading.dataset.testid = props.titleTestId;
-    }
-    if (description && props.descriptionTestId) description.dataset.testid = props.descriptionTestId;
-    if (error && props.errorTestId) error.dataset.testid = props.errorTestId;
-  }}><CommonPageHeader title={props.title} description={props.description} actions={props.actions} error={props.error} errorDetail={props.errorDetail} onRetry={props.onRetry} retryLabel={props.retryLabel} /></div>;
+    if (!heading) return;
+    heading.tabIndex = -1;
+    heading.setAttribute('data-dialog-focus-fallback', '');
+    heading.title = props.title;
+    if (props.titleTestId) heading.dataset.testid = props.titleTestId;
+  }}><CommonPageHeader title={props.title} actions={props.actions ? <HeaderActions moreLabel={slot?.moreLabel ?? ''}>{props.actions}</HeaderActions> : undefined} /></section>;
+  return <div className={`ds-page-header ${props.className ?? ''}`.trim()}>
+    {slot === undefined ? bar : slot.element ? createPortal(bar, slot.element) : null}
+    {props.description ? <p className="ds-page-description" data-testid={props.descriptionTestId}>{props.description}</p> : null}
+    {props.error ? <div className="ds-page-error" role="alert" data-testid={props.errorTestId}>
+      <div className="ds-page-error__body"><p className="ds-page-error__text">{props.error}</p>{props.errorDetail ? <p className="ds-page-error__detail">{props.errorDetail}</p> : null}</div>
+      {props.onRetry ? <Button onClick={props.onRetry}>{props.retryLabel}</Button> : null}
+    </div> : null}
+  </div>;
 }
 
 // Covers the package transition (motion-standard) with margin for the last change.

@@ -61,7 +61,7 @@ describe('Activity page', () => {
   it('puts the last snapshot time in the header description instead of a separate line', () => {
     snapshot = { ...initialSnapshot(), connection: 'ready', lastSuccessfulAt: Date.parse('2026-09-15T01:02:03Z') };
     const element = mount();
-    const description = element.querySelector('.uic-page-header__description')?.textContent ?? '';
+    const description = element.querySelector('.ds-page-description')?.textContent ?? '';
     expect(description.startsWith(t('en', 'activity.intro'))).toBe(true);
     expect(description).toContain('Last snapshot');
     expect(element.querySelector('.activity-updated')).toBeNull();
