@@ -126,6 +126,8 @@ jobs:
       workflows: ${{ steps.filter.outputs.workflows }}
       webui_bundle: ${{ steps.filter.outputs.webui_bundle }}
       webui_installed: ${{ steps.filter.outputs.webui_installed }}
+      docker: ${{ steps.filter.outputs.docker }}
+      docker_tags: ${{ steps.filter.outputs.docker_tags }}
       helm_chart: ${{ steps.filter.outputs.helm_chart }}
     steps:
       - uses: actions/checkout@v7
@@ -348,6 +350,19 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'Makefile'
+            # What docker/Dockerfile.cuda reads from the build context (see
+            # .dockerignore). Gates `docker-build`, which builds the image from
+            # the newest published release zips; it reads no Rust source, so a
+            # code change cannot move its result (issue #3485).
+            docker:
+              - 'docker/**'
+              - '.dockerignore'
+              - 'scripts/ci/nvrtc_header_allowlist.txt'
+              - 'scripts/ci/free_docker_disk.sh'
+            # The image tag rule of release.yml's publish-images job.
+            docker_tags:
+              - 'scripts/ci/docker_image_tags*'
+              - '.github/workflows/release.yml'
             # The Helm chart and the scripts that check it. Gates `helm-chart`.
             helm_chart:
               - 'charts/**'
@@ -2438,6 +2453,101 @@ jobs:
           $lib = Get-ChildItem "$env:CARGO_TARGET_DIR/debug/build/mlxcel-core-*/out/build/_deps/mlx-build/mlx/backend/rocm/mlx_rocm_kernels.lib" -ErrorAction SilentlyContinue
           if (-not $lib) { throw 'cargo check finished without building mlx_rocm_kernels.lib' }
           $lib | ForEach-Object { '{0} ({1:N1} MiB)' -f $_.FullName, ($_.Length / 1MB) }
+
+  # ============================================================================
+  # CUDA container image build (hosted, no push)
+  # ============================================================================
+  # Builds docker/Dockerfile.cuda the way release.yml's publish-images job
+  # does, without a registry login or a push, so a Dockerfile change is
+  # exercised before a release depends on it (issue #3485). The binaries are
+  # the newest non-draft release that carries both Linux CUDA zips; the
+  # Dockerfile downloads them and checks each against its .sha256. No GPU and
+  # no secret: the token is the read-only default, used only to list releases,
+  # so the job is safe on a fork PR.
+  #
+  # Both targets are built for both platforms, as publish-images does: this
+  # is the only place before a release where an amd64 host builds the arm64
+  # image (the ports.ubuntu.com and sbsa repository branches), and where the
+  # disk peak of the two-platform debug build (47.5 GB of builder storage in
+  # the spark1 dry run) meets a hosted runner.
+  docker-build:
+    name: Docker image build
+    needs: changes
+    if: needs.changes.outputs.docker == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Pick the newest release with both Linux CUDA archives
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # First non-draft release (newest first) with both zips of both
+          # arches and their .sha256 files.
+          PICK: >-
+            [.[] | select(.draft | not)
+                 | select([.assets[].name] as $a
+                     | ["mlxcel-linux-x86_64-cuda13.zip", "mlxcel-server-linux-x86_64-cuda13.zip",
+                        "mlxcel-linux-aarch64-cuda13.zip", "mlxcel-server-linux-aarch64-cuda13.zip"]
+                     | all(. as $n | ($a | index($n)) and ($a | index($n + ".sha256"))))
+            ][0].tag_name // empty
+        run: |
+          set -euo pipefail
+          # The release URL in the Dockerfile is lablup/mlxcel's, also on a
+          # fork, so list that repository's releases.
+          tag=$(gh api 'repos/lablup/mlxcel/releases?per_page=30' --jq "$PICK")
+          [ -n "$tag" ] || { echo "::error::no release carries all four Linux CUDA archives"; exit 1; }
+          echo "Building from release $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Free disk space
+        run: bash scripts/ci/free_docker_disk.sh
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the runtime image (linux/amd64, linux/arm64)
+        env:
+          MLXCEL_VERSION: ${{ steps.release.outputs.tag }}
+        run: |
+          docker buildx build -f docker/Dockerfile.cuda \
+            --platform linux/amd64,linux/arm64 --target runtime \
+            --build-arg MLXCEL_VERSION="$MLXCEL_VERSION" .
+
+      - name: Drop the runtime build cache
+        run: |
+          docker buildx prune -af
+          df -h /
+
+      - name: Build the debug image (linux/amd64, linux/arm64)
+        env:
+          MLXCEL_VERSION: ${{ steps.release.outputs.tag }}
+        run: |
+          docker buildx build -f docker/Dockerfile.cuda \
+            --platform linux/amd64,linux/arm64 --target debug \
+            --build-arg MLXCEL_VERSION="$MLXCEL_VERSION" .
+
+  # The tag rule of release.yml's publish-images job: which release moves
+  # latest-cuda13 and vX.Y-cuda13. Seconds, no toolchain.
+  docker-image-tags:
+    name: Docker image tags
+    needs: changes
+    if: needs.changes.outputs.docker_tags == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check the image tag rule
+        run: bash scripts/ci/docker_image_tags_test.sh
 
   # ============================================================================
   # Helm chart (hosted, no GPU)

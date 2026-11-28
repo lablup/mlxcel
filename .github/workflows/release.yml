@@ -1157,3 +1157,264 @@ jobs:
           SBOM_FILE="sbom-${VERSION}.cyclonedx.json.gz"
           mv sbom.cyclonedx.json.gz "$SBOM_FILE"
           gh release upload "$TAG" "$SBOM_FILE" --clobber --repo "${{ github.repository }}"
+
+  # ============================================================================
+  # CUDA container images (ghcr.io/lablup/mlxcel)
+  # ============================================================================
+  # Builds docker/Dockerfile.cuda for linux/amd64 and linux/arm64 from the
+  # release zips the two Linux CUDA jobs just uploaded, so the image carries
+  # exactly the shipped binaries (the Dockerfile downloads each zip and checks
+  # it against its .sha256), and pushes one manifest list per target (issue
+  # #3485). Both arches are required because one manifest carries both: a
+  # failed build job skips the job instead of pushing one arch, and a dispatch
+  # narrower than `targets=all` skips it too. There is no pull_request trigger
+  # on this workflow, so a fork can never reach this job or its token.
+  #
+  # Tags: `<tag>-cuda13` and `<tag>-cuda13-debug` for every published tag. The
+  # moving tags `vX.Y-cuda13`, `latest-cuda13` and their `-debug` twins are
+  # added last, after both images and their attestations are pushed, and only
+  # for a stable vX.Y.Z full release that is the newest of its line; a
+  # workflow_dispatch never moves them. scripts/ci/docker_image_tags.sh holds
+  # that rule and docker_image_tags_test.sh covers it.
+  #
+  # Every RUN in the Dockerfile executes on the build platform and the
+  # target-architecture stages are only copied from, so no QEMU is needed on
+  # this amd64 runner for the arm64 image.
+  #
+  # The GHCR package must be public. The first push creates it private; set
+  # its visibility once in the package settings.
+  publish-images:
+    name: Publish CUDA container images
+    needs: [build-linux-cuda, build-linux-x86_64-cuda, promote-release]
+    if: |
+      !cancelled() && github.repository == 'lablup/mlxcel' &&
+      needs.build-linux-cuda.result == 'success' &&
+      needs.build-linux-x86_64-cuda.result == 'success' && (
+        github.event_name == 'release' ||
+        (github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '' && github.event.inputs.targets == 'all')
+      )
+    runs-on: ubuntu-latest
+    # Two runs for the same tag must not interleave their pushes. Runs for
+    # different tags may: each re-reads the release list just before it moves
+    # latest-cuda13 and moves it only when its tag is still the newest, so an
+    # older release that finishes last leaves it alone.
+    concurrency:
+      group: publish-images-${{ github.event.release.tag_name || github.event.inputs.release_tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    timeout-minutes: 240
+    env:
+      IMAGE: ghcr.io/lablup/mlxcel
+      RELEASE_TAG: ${{ github.event.release.tag_name || github.event.inputs.release_tag }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Don't leave GITHUB_TOKEN in .git/config; this job only reads source.
+          persist-credentials: false
+          # The build context is the released tag's tree: its Dockerfile, its
+          # header allow-list and its LICENSE and NOTICE.
+          ref: ${{ github.event.release.tag_name || github.event.inputs.release_tag || github.sha }}
+
+      - name: Check the tag carries the image definition
+        id: dockerfile
+        # A self-healing dispatch for an older tag checks out a tree without
+        # docker/Dockerfile.cuda (before #3484) or without the scripts this job
+        # runs (before #3485). There is nothing to publish for it, which is not
+        # a release failure.
+        run: |
+          set -euo pipefail
+          if [ -f docker/Dockerfile.cuda ] && [ -f scripts/ci/docker_image_tags.sh ] \
+            && [ -f scripts/ci/free_docker_disk.sh ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=No container image::${RELEASE_TAG} predates the CUDA image (no docker/Dockerfile.cuda or publish scripts); no image is published for it."
+          fi
+
+      - name: Compute image tags
+        id: tags
+        if: steps.dockerfile.outputs.present == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PROMOTE_RESULT: ${{ needs.promote-release.result }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          set -euo pipefail
+          # Every non-draft release, read after promote-release so a promoted
+          # tag is listed. The script decides from tag names which are stable.
+          gh release list --repo "${{ github.repository }}" --exclude-drafts \
+            --limit 1000 --json tagName -q '.[].tagName' > "$RUNNER_TEMP/published-tags"
+          PUBLISHED_TAGS_FILE="$RUNNER_TEMP/published-tags" \
+            bash scripts/ci/docker_image_tags.sh > "$RUNNER_TEMP/image-tags"
+          cat "$RUNNER_TEMP/image-tags"
+          cat "$RUNNER_TEMP/image-tags" >> "$GITHUB_OUTPUT"
+
+      - name: Free disk space
+        if: steps.dockerfile.outputs.present == 'true'
+        # The spark1 dry run measured the builder at 28.9 GB after the
+        # two-platform runtime build and 47.5 GB after the debug build.
+        run: bash scripts/ci/free_docker_disk.sh
+
+      - name: Set up Docker Buildx
+        if: steps.dockerfile.outputs.present == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        if: steps.dockerfile.outputs.present == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Versioned tags only. The moving tags are added at the end, so a failed
+      # debug build or attestation cannot leave latest-cuda13 moved alone.
+      - name: Build and push the runtime image
+        id: runtime
+        if: steps.dockerfile.outputs.present == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile.cuda
+          target: runtime
+          platforms: linux/amd64,linux/arm64
+          build-args: MLXCEL_VERSION=${{ env.RELEASE_TAG }}
+          tags: ${{ steps.tags.outputs.runtime_tags }}
+          labels: |
+            org.opencontainers.image.title=mlxcel
+            org.opencontainers.image.description=mlxcel and mlxcel-server for Linux CUDA 13
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.RELEASE_TAG }}
+            org.opencontainers.image.revision=${{ steps.dockerfile.outputs.revision }}
+            org.opencontainers.image.licenses=Apache-2.0
+          # GHCR reads the description and the repository link of a manifest
+          # list from its index annotations, not from the per-arch labels.
+          annotations: |
+            index:org.opencontainers.image.description=mlxcel and mlxcel-server for Linux CUDA 13
+            index:org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            index:org.opencontainers.image.version=${{ env.RELEASE_TAG }}
+            index:org.opencontainers.image.revision=${{ steps.dockerfile.outputs.revision }}
+            index:org.opencontainers.image.licenses=Apache-2.0
+          push: true
+          sbom: true
+          provenance: mode=max
+
+      - name: Attest the runtime image
+        if: steps.dockerfile.outputs.present == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.runtime.outputs.digest }}
+          push-to-registry: true
+          # A storage record needs the artifact-metadata permission; the
+          # attestation itself does not.
+          create-storage-record: false
+
+      - name: Drop the runtime build cache
+        if: steps.dockerfile.outputs.present == 'true'
+        run: |
+          docker buildx prune -af
+          df -h /
+
+      - name: Build and push the debug image
+        id: debug
+        if: steps.dockerfile.outputs.present == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile.cuda
+          target: debug
+          platforms: linux/amd64,linux/arm64
+          build-args: MLXCEL_VERSION=${{ env.RELEASE_TAG }}
+          tags: ${{ steps.tags.outputs.debug_tags }}
+          labels: |
+            org.opencontainers.image.title=mlxcel-debug
+            org.opencontainers.image.description=mlxcel and mlxcel-server on the NVIDIA CUDA 13 cudnn-devel image
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.RELEASE_TAG }}
+            org.opencontainers.image.revision=${{ steps.dockerfile.outputs.revision }}
+          annotations: |
+            index:org.opencontainers.image.description=mlxcel and mlxcel-server on the NVIDIA CUDA 13 cudnn-devel image
+            index:org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            index:org.opencontainers.image.version=${{ env.RELEASE_TAG }}
+            index:org.opencontainers.image.revision=${{ steps.dockerfile.outputs.revision }}
+          push: true
+          sbom: true
+          provenance: mode=max
+
+      - name: Attest the debug image
+        if: steps.dockerfile.outputs.present == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.debug.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Move the latest and minor tags
+        id: move
+        if: steps.dockerfile.outputs.present == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PROMOTE_RESULT: ${{ needs.promote-release.result }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+          RUNTIME_DIGEST: ${{ steps.runtime.outputs.digest }}
+          DEBUG_DIGEST: ${{ steps.debug.outputs.digest }}
+        # The tags are decided again here, from a fresh release list, because
+        # the builds above take about an hour and a newer release may have been
+        # published meanwhile. A single-source imagetools create copies the
+        # manifest list as it is, attestation manifests included, so each
+        # moving tag resolves to the same digest as the versioned tag.
+        run: |
+          set -euo pipefail
+          gh release list --repo "${{ github.repository }}" --exclude-drafts \
+            --limit 1000 --json tagName -q '.[].tagName' > "$RUNNER_TEMP/published-tags"
+          PUBLISHED_TAGS_FILE="$RUNNER_TEMP/published-tags" \
+            bash scripts/ci/docker_image_tags.sh > "$RUNNER_TEMP/image-tags-final"
+          RUNTIME_ALIAS_TAGS=$(sed -n 's/^runtime_alias_tags=//p' "$RUNNER_TEMP/image-tags-final")
+          DEBUG_ALIAS_TAGS=$(sed -n 's/^debug_alias_tags=//p' "$RUNNER_TEMP/image-tags-final")
+          echo "runtime_alias_tags=$RUNTIME_ALIAS_TAGS" >> "$GITHUB_OUTPUT"
+          echo "debug_alias_tags=$DEBUG_ALIAS_TAGS" >> "$GITHUB_OUTPUT"
+          retag() {
+            local digest=$1 aliases=$2 args=() t
+            [ -n "$aliases" ] || return 0
+            IFS=, read -ra list <<< "$aliases"
+            for t in "${list[@]}"; do args+=(--tag "$t"); done
+            docker buildx imagetools create "${args[@]}" "${IMAGE}@${digest}"
+          }
+          if [ -z "$RUNTIME_ALIAS_TAGS" ]; then
+            echo "No moving tags for ${RELEASE_TAG} (${GITHUB_EVENT_NAME}); latest-cuda13 is unchanged."
+          fi
+          retag "$RUNTIME_DIGEST" "$RUNTIME_ALIAS_TAGS"
+          retag "$DEBUG_DIGEST" "$DEBUG_ALIAS_TAGS"
+
+      - name: Summarize the published images
+        if: steps.dockerfile.outputs.present == 'true'
+        env:
+          RUNTIME_TAGS: ${{ steps.tags.outputs.runtime_tags }}
+          DEBUG_TAGS: ${{ steps.tags.outputs.debug_tags }}
+          RUNTIME_DIGEST: ${{ steps.runtime.outputs.digest }}
+          DEBUG_DIGEST: ${{ steps.debug.outputs.digest }}
+          RUNTIME_ALIAS_TAGS: ${{ steps.move.outputs.runtime_alias_tags }}
+          DEBUG_ALIAS_TAGS: ${{ steps.move.outputs.debug_alias_tags }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### CUDA container images"
+            echo
+            echo "| Target | Tags | Digest |"
+            echo "|---|---|---|"
+            echo "| runtime | \`${RUNTIME_TAGS}\` ${RUNTIME_ALIAS_TAGS:+\`${RUNTIME_ALIAS_TAGS}\`} | \`${RUNTIME_DIGEST}\` |"
+            echo "| debug | \`${DEBUG_TAGS}\` ${DEBUG_ALIAS_TAGS:+\`${DEBUG_ALIAS_TAGS}\`} | \`${DEBUG_DIGEST}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect "$RUNTIME_TAGS"
+          docker buildx imagetools inspect "$DEBUG_TAGS"
