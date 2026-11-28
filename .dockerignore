@@ -8,3 +8,7 @@ benchmarks/
 site/
 .git/
 **/*.safetensors
+
+# Large local directories the Dockerfile never reads.
+.work/
+**/node_modules/

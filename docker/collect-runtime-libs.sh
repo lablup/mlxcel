@@ -114,7 +114,12 @@ for bin in "$@"; do
   QUEUE+=("$bin")
 done
 
-for pattern in ${DLOPEN_LIBS:-}; do
+# Split DLOPEN_LIBS on spaces without expanding the globs against the
+# current directory; they are expanded per library directory below.
+set -f
+read -r -a DLOPEN_PATTERNS <<<"${DLOPEN_LIBS:-}"
+set +f
+for pattern in "${DLOPEN_PATTERNS[@]}"; do
   matched=0
   for dir in "$CUDA_LIBDIR" "$CUDNN_LIBDIR"; do
     for path in "$dir"/$pattern; do

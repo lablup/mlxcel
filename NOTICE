@@ -490,8 +490,14 @@ that has material additional functionality, to be accessed only by that
 application, and only for use on systems with NVIDIA GPUs (CUDA EULA 1.1.2 and
 2.1). Your use of them is subject to those agreements.
 
-The debug target of docker/Dockerfile.cuda is the unmodified nvidia/cuda
-cudnn-devel image with mlxcel added, under the NVIDIA Deep Learning Container
+The runtime target also carries OpenBLAS (BSD-3-Clause) and the GCC Fortran
+and quad-precision math runtime libraries (GPL-3.0 with the GCC Runtime
+Library Exception), unpacked from Ubuntu packages; their Debian copyright
+files are in /opt/mlxcel/share/copyright inside the image.
+
+The debug target of docker/Dockerfile.cuda is the nvidia/cuda cudnn-devel
+image with mlxcel added and one account line appended to /etc/passwd and
+/etc/group, under the NVIDIA Deep Learning Container
 License (https://developer.nvidia.com/ngc/nvidia-deep-learning-container-license).
 
 The NVIDIA driver libraries (libcuda, libnvidia-ml, libnvidia-ptxjitcompiler)

@@ -149,13 +149,15 @@ RUN set -eu; \
     apt-get download $pkgs; \
     mkdir -p /cuda/lib /cuda/cudnn /cuda/include /nvroot; \
     for deb in *.deb; do \
-      dpkg-deb -W --showformat='${Package} ${Version} ${Architecture}\n' "$deb"; \
+      dpkg-deb -W --showformat='${Package} ${Version} ${Architecture}\n' "$deb" >> /cuda/packages.unsorted; \
       dpkg-deb -x "$deb" /nvroot; \
-    done | sort > /cuda/packages.txt; \
+    done; \
+    sort /cuda/packages.unsorted > /cuda/packages.txt; rm /cuda/packages.unsorted; \
     echo "NVIDIA packages (${repo}):"; cat /cuda/packages.txt; \
     find /nvroot/usr/local -path '*/targets/*/lib/*' -name 'lib*.so*' \( -type f -o -type l \) -exec cp -P {} /cuda/lib/ \; ; \
     find /nvroot/usr/lib -name 'libcudnn*.so*' \( -type f -o -type l \) -exec cp -P {} /cuda/cudnn/ \; ; \
     inc=$(find /nvroot/usr/local -type d -path '*/targets/*/include' | head -1); \
+    [ -n "$inc" ] || { echo "error: no CUDA include directory in the packages" >&2; exit 1; }; \
     cp -a "$inc/." /cuda/include/; \
     test -e /cuda/lib/libcudart.so.${major}; test -e /cuda/cudnn/libcudnn.so.9; \
     rm -rf /debs /nvroot /var/lib/apt/lists/*
@@ -241,6 +243,18 @@ RUN set -eu; \
     apt-get download "libquadmath0:$TARGETARCH" 2>/dev/null || true; \
     for deb in *.deb; do dpkg-deb -x "$deb" /blasroot; done; \
     find /blasroot/usr/lib -name '*.so*' \( -type f -o -type l \) -exec cp -P {} /sysroot/blas/ \; ; \
+    for deb in *.deb; do \
+      pkg=$(dpkg-deb -f "$deb" Package); \
+      mkdir -p "/sysroot/blas-doc/$pkg"; \
+      if [ -f "/blasroot/usr/share/doc/$pkg/copyright" ]; then \
+        cp "/blasroot/usr/share/doc/$pkg/copyright" "/sysroot/blas-doc/$pkg/"; \
+      else \
+        apt-get download "$(dpkg-deb -f "$deb" Source | cut -d' ' -f1)-base:$TARGETARCH" 2>/dev/null || true; \
+        for b in *-base_*.deb; do [ -e "$b" ] && dpkg-deb -x "$b" /baseroot; done; \
+        for c in /baseroot/usr/share/doc/*/copyright; do [ -f "$c" ] && cp "$c" "/sysroot/blas-doc/$pkg/"; break; done; \
+        [ -f "/sysroot/blas-doc/$pkg/copyright" ] || { echo "error: no copyright file for $pkg" >&2; exit 1; }; \
+      fi; \
+    done; \
     rm -rf /var/lib/apt/lists/* /debs
 RUN set -eu; \
     case "$TARGETARCH" in amd64) multiarch=x86_64-linux-gnu ;; arm64) multiarch=aarch64-linux-gnu ;; esac; \
@@ -253,6 +267,7 @@ RUN set -eu; \
       /sysroot/cuda-include /rootfs/usr/local/cuda/include; \
     mkdir -p /rootfs/opt/mlxcel/share; \
     cp /sysroot/cuda-packages.txt /rootfs/opt/mlxcel/share/cuda-packages.txt; \
+    mkdir -p /rootfs/opt/mlxcel/share/copyright; cp -R /sysroot/blas-doc/. /rootfs/opt/mlxcel/share/copyright/; \
     printf 'mlxcel:x:65532:65532:mlxcel:/cache:/nonexistent\n' >> /rootfs/etc/passwd; \
     printf 'mlxcel:x:65532:\n' >> /rootfs/etc/group; \
     printf 'passwd: files\ngroup: files\n' > /rootfs/etc/nsswitch.conf; \

@@ -41,6 +41,10 @@ if [ "${1:-}" = "--check" ]; then
   [ "$#" -eq 2 ] || usage
   ALLOWLIST=$1
   DEST=$2
+  if [ ! -d "$DEST" ]; then
+    echo "error: $DEST is not a directory" >&2
+    exit 1
+  fi
 else
   [ "$#" -eq 3 ] || usage
   ALLOWLIST=$1
