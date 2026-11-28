@@ -129,6 +129,17 @@ fn rope_mapping_falls_back_to_existing_keys_then_defaults() {
     let encoder = encoder_config(&config).expect("maps");
     assert_eq!(encoder["global_rope_theta"], json!(160_000.0));
     assert_eq!(encoder["local_rope_theta"], json!(10_000.0));
+    // An absent `rope_parameters` still applies the fallbacks (upstream's
+    // `.get("rope_parameters", {})`); without them the local layers would
+    // rotate with the global theta.
+    let encoder_map = config["encoder_config"].as_object_mut().expect("object");
+    encoder_map.remove("rope_parameters");
+    encoder_map.remove("global_rope_theta");
+    let encoder = encoder_config(&config).expect("maps");
+    assert_eq!(encoder["global_rope_theta"], json!(160_000.0));
+    assert_eq!(encoder["local_rope_theta"], json!(10_000.0));
+    let parsed = LayaConfig::from_config(&config).expect("config parses");
+    assert_eq!(parsed.encoder.local_rope_theta, Some(10_000.0));
 }
 
 #[test]

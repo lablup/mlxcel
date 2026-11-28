@@ -23,17 +23,17 @@
 //! choice in the `11+` bucket and a described bool), five rows of different
 //! lengths and option counts in one padded batch. The usage must be exact and
 //! every choice label identical. Every probability, value and metadata number
-//! (`act_probability` included) must be within 1e-3 of upstream's on the
-//! README request (measured: 1e-4) and within 1.5e-2 on the mixed one
-//! (measured: 1.21e-2, on `line`).
+//! (`act_probability` included) must be within 1e-3 of upstream's on both
+//! (measured: 4e-4 on the README request, 5e-4 on the mixed one).
 //!
-//! The mixed bound is wider because the published f16 weights leave the
-//! result sensitive to rounding order on long rows, and the `11+` bucket's
-//! temperature (0.1, clamped to 0.5) doubles every logit gap: mlx-vlm's own
-//! f16 and f32 runs differ by 3.1e-3 on `line` and 2.6e-3 on the score value.
-//! On an f32 copy of the checkpoint both implementations agree exactly on the
-//! README request and within 8e-4 on the mixed one (measured through
-//! `POST /v1/decisions`; the f32 copy is not committed). Skips when the
+//! The mixed request is the sensitive one: long rows, and the `11+` bucket's
+//! temperature (0.1, clamped to 0.5) doubles every logit gap. With the erf
+//! GELU in the encoder MLP (mlxcel's ModernBERT default) instead of mlx-vlm's
+//! tanh `nn.gelu_approx` it drifted by 1.2e-2 on `line`, and with the tanh
+//! cube rounded twice in f16 (`x * x * x` instead of `x**3`) by 3.3e-3. On an
+//! f32 copy of the checkpoint the two implementations agree to four places on
+//! both requests when mlx-vlm runs with `MLX_ENABLE_TF32=0` (the test
+//! binaries pin it; the f32 copy is not committed). Skips when the
 //! checkpoint is absent (fails under `MLXCEL_REQUIRE_MODELS=1`).
 //! Run it alone under the GPU lock:
 //!
@@ -46,10 +46,8 @@ use serde_json::Value;
 use super::laya_tests::{checkpoint, fixture};
 use super::{DecisionMedia, load_decision_model, predict};
 
-/// The acceptance bound on every number of the README request.
+/// The acceptance bound on every number of both requests.
 const TOLERANCE: f64 = 1e-3;
-/// The bound on the mixed request (see the module docs).
-const MIXED_TOLERANCE: f64 = 1.5e-2;
 
 /// Assert `actual` matches `expected`; returns the largest number gap.
 fn close(actual: &Value, expected: &Value, path: &str, tolerance: f64) -> f64 {
@@ -97,12 +95,7 @@ fn laya_matches_mlx_vlm_on_the_published_checkpoint() {
         let expected = &request["expected"];
         assert_eq!(response["usage"], expected["usage"], "{name}: usage");
         eprintln!("{name}: {}", response["answers"]);
-        let tolerance = if name == "readme" {
-            TOLERANCE
-        } else {
-            MIXED_TOLERANCE
-        };
-        let gap = close(&response["answers"], &expected["answers"], name, tolerance);
-        eprintln!("{name}: largest gap to mlx-vlm {gap:.6} (tolerance {tolerance})");
+        let gap = close(&response["answers"], &expected["answers"], name, TOLERANCE);
+        eprintln!("{name}: largest gap to mlx-vlm {gap:.6} (tolerance {TOLERANCE})");
     }
 }

@@ -18,9 +18,10 @@
 //! marker per option, every question of a request in one right-padded
 //! batch. Port of mlx-vlm's `mlx_vlm/models/laya/laya.py`:
 //!
-//! - `encoder.*` loads through [`ModernBertEncoder`] unchanged, with the
+//! - `encoder.*` loads through [`ModernBertEncoder`], with the
 //!   `rope_parameters` thetas mapped onto `global_rope_theta` /
-//!   `local_rope_theta` here (upstream `config.py`).
+//!   `local_rope_theta` here (upstream `config.py`) and the MLP GELU set to
+//!   the tanh form mlx-vlm's ModernBERT uses (`approx="precise"`).
 //! - The head is the shared marker head ([`super::marker_head`]): the type
 //!   embedding, two pre-norm layers with a key padding mask, the scorer at
 //!   the markers. The action head reads `h[:, 0]` and four features of the
@@ -48,7 +49,9 @@ use super::{
     Question, QuestionKind,
 };
 use crate::embeddings::loader::quantization_params;
-use crate::models::modernbert::{ModernBertArgs, ModernBertEncoder, sanitize_modernbert_weights};
+use crate::models::modernbert::{
+    MlpActivation, ModernBertArgs, ModernBertEncoder, sanitize_modernbert_weights,
+};
 
 /// `config.json` `model_type` the loader detects.
 pub(crate) const LAYA_MODEL_TYPE: &str = "laya";
@@ -67,18 +70,21 @@ fn internal(error: impl std::fmt::Display) -> DecisionError {
 /// `encoder_config` with upstream's `__post_init__` applied: the
 /// `rope_parameters` thetas copied onto `global_rope_theta` (full attention)
 /// and `local_rope_theta` (sliding attention), falling back to the existing
-/// keys and then to 160000 / 10000.
+/// keys and then to 160000 / 10000, also when `rope_parameters` is absent.
 pub(crate) fn encoder_config(config: &Value) -> Result<Value> {
     let mut encoder = config
         .get("encoder_config")
         .and_then(Value::as_object)
         .cloned()
         .ok_or_else(|| anyhow!("laya config.json has no encoder_config object"))?;
-    if let Some(rope) = encoder
-        .get("rope_parameters")
-        .and_then(Value::as_object)
-        .cloned()
-    {
+    // Upstream reads `encoder_config.get("rope_parameters", {})`: an absent
+    // key still applies the fallbacks, a non-object value skips the mapping.
+    let rope = match encoder.get("rope_parameters") {
+        None => Some(Map::new()),
+        Some(Value::Object(rope)) => Some(rope.clone()),
+        Some(_) => None,
+    };
+    if let Some(rope) = rope {
         for (kind, key, default) in [
             ("full_attention", "global_rope_theta", 160_000.0),
             ("sliding_attention", "local_rope_theta", 10_000.0),
@@ -207,7 +213,12 @@ impl LayaModel {
             &laya.encoder,
             quantization_params(&config),
         )
-        .map_err(|error| anyhow!("loading the Laya encoder: {error}"))?;
+        .map_err(|error| anyhow!("loading the Laya encoder: {error}"))?
+        // mlx-vlm's ModernBERT (the encoder upstream Laya builds) runs its
+        // MLP with `nn.GELU(approx="precise")`, the tanh form, where HF and
+        // mlxcel's embedding and rerank paths use erf. Laya follows upstream:
+        // with erf the mixed parity request drifts by 1.2e-2.
+        .with_mlp_activation(MlpActivation::MlxGeluApprox);
         drop(encoder_weights);
         let width = encoder.hidden_size();
         let w = Weights {
