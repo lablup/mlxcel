@@ -394,11 +394,12 @@ available on the deployment host, not only the runtime libraries:
   `vector_types.h`, and nothing else from the toolkit. All of these are in the
   CUDA EULA's Attachment A ("CUDA Floating Point Type Headers" and "CUDA
   Headers for Runtime Compilation"), so a host without the toolkit, such as a
-  slim container image, can carry just the headers in
+  slim container image, should need just the headers in
   [`scripts/ci/nvrtc_header_allowlist.txt`](../scripts/ci/nvrtc_header_allowlist.txt)
-  in a directory `$CUDA_HOME/include`. The kernels no longer need
-  `cuda_runtime.h`, `cooperative_groups.h`, `math_constants.h` or `mma.h`,
-  which are not on that list. `scripts/ci/check_nvrtc_headers.py` compiles
+  in a directory `$CUDA_HOME/include`. That is compile-checked (below); a run
+  of the binaries with only those headers present has not been done yet. The
+  kernels no longer need `cuda_runtime.h`, `cooperative_groups.h`,
+  `math_constants.h` or `mma.h`, which are not on that list. `scripts/ci/check_nvrtc_headers.py` compiles
   every JIT kernel source against the listed headers alone and runs in the
   release workflow; the record is
   [`nvrtc-headers-gb10-2026-11-29.md`](benchmark_results/nvrtc-headers-gb10-2026-11-29.md).

@@ -124,13 +124,58 @@ write_root "$(case_root table)" '' '' '' ''
 expect "an unpaired embedded-header table is an error, not a pass" 2 "they must pair up" \
   --static-only --root "$(case_root table)"
 
+# Ways an include could slip past a scanner that only knew `R"(` literals. Each
+# replaces the kernel source of a clean root with one spelling of the same
+# forbidden include; the last keeps the file and adds a .cu beside it.
+evade() {
+  local name="$1" file="$2" body="$3" root
+  root="$(case_root "evade-$name")"
+  write_root "$root" '' '' ''
+  printf '%s\n' "$body" > "$root/src/lib/mlxcel-core/cpp/$file"
+  expect "an include is seen through $name" 1 "includes <cooperative_groups.h>" --static-only --root "$root"
+}
+evade "a raw string with a digit in its delimiter" kernels.cpp \
+  'static const char* H = R"K1(
+#include <cooperative_groups.h>
+)K1";'
+evade "a raw string with a punctuation delimiter" kernels.cpp \
+  'static const char* H = R"--(
+#include <cooperative_groups.h>
+)--";'
+evade "an ordinary string literal" kernels.cpp \
+  'static const char* H = "#include <cooperative_groups.h>\n";'
+evade "include_next" kernels.cpp \
+  'static const char* H = R"(
+#include_next <cooperative_groups.h>
+)";'
+evade "a literal that also includes a ROCm header" kernels.cpp \
+  'static const char* H = R"(
+#include "mlx/backend/rocm/device/utils.hip"
+#include <cooperative_groups.h>
+)";'
+evade "a .cu file" extra.cu \
+  'static const char* H = R"(
+#include <cooperative_groups.h>
+)";'
+
+write_root "$(case_root backend)" '' '' ''
+cat > "$(case_root backend)/$overlay/hadamard.cu" <<'CPP'
+static const char* program = R"(
+#include "mlx/backend/cuda/device/utils.cuh"
+#include <math_constants.h>
+)";
+CPP
+expect "a program literal in the CUDA backend is scanned" 1 "hadamard.cu:1: includes <math_constants.h>" \
+  --static-only --root "$(case_root backend)"
+
 expect "the repository passes the static layer" 0 "check_nvrtc_headers: OK" --static-only
 
-# NVRTC cases. `--require-nvrtc --static-only` cannot probe the prerequisites,
-# so ask for one architecture and read the status: 2 means they are missing.
+# NVRTC cases. Ask for one architecture and read the outcome: status 2 with the
+# "cannot run" notice means the prerequisites are missing, which skips these
+# cases; any other status 2 is a broken check and fails below.
 probe_status=0
 python3 "$under_test" --require-nvrtc --arch sm_90a > "$work/probe.out" 2>&1 || probe_status=$?
-if [ "$probe_status" -eq 2 ]; then
+if [ "$probe_status" -eq 2 ] && grep -q "the NVRTC layer cannot run" "$work/probe.out"; then
   echo "skip NVRTC cases: $(grep -m 1 "^check_nvrtc_headers:" "$work/probe.out")"
 else
   if [ "$probe_status" -eq 0 ]; then
@@ -163,6 +208,11 @@ else
     failures=$((failures + 1))
   fi
   deps_dir="$(sed -n 's/^deps: //p' "$work/probe.out" | head -n 1)"
+  if [ -z "$deps_dir" ]; then
+    echo "FAIL the probe printed no build tree (deps:) line"
+    failures=$((failures + 1))
+    deps_dir="$work/missing"
+  fi
   expect "NVRTC: without the stand-in, CUTLASS reaches cuda_runtime.h" 1 "reaches <cuda_runtime.h>" \
     --require-nvrtc --arch sm_90a --root "$noshim" --deps-dir "$deps_dir"
 fi

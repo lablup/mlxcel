@@ -4,8 +4,8 @@
 #
 # These are the files the CUDA EULA names as redistributable in Attachment A,
 # under "CUDA Floating Point Type Headers" and "CUDA Headers for Runtime
-# Compilation" (https://docs.nvidia.com/cuda/eula/index.html, as published on
-# 2026-11-02). mlxcel may ship them in a release archive, a Windows runtime
+# Compilation" (https://docs.nvidia.com/cuda/eula/index.html, read on 2026-11-29;
+# the agreement there says "Last updated: January 26, 2026"). mlxcel may ship them in a release archive, a Windows runtime
 # bundle or a container image; it may not ship any other toolkit header.
 #
 # Add a header only when the EULA lists it. A kernel that needs something else

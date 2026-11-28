@@ -97,9 +97,9 @@ Misuse of the stand-in fails at compile time on this NVRTC: a kernel that calls 
 
 ## The check
 
-`python3 scripts/ci/check_nvrtc_headers.py --require-nvrtc` on this host, on the final tree: 34 roots (20 embedded headers by include, the 5 indexing programs, 6 instantiated kernels, the two preludes and the Mamba1 header) compile for `sm_80`, `sm_90a` and `sm_120a` against the bundled CCCL and CUTLASS/CuTe and a directory holding only the 23 allow-listed headers; exit 0 in 1 min 43 s. The same with `--bundle-include` pointing at an `include/` laid out as the release job packages it: exit 0.
+`python3 scripts/ci/check_nvrtc_headers.py --require-nvrtc` on this host, on the final tree: 38 roots (20 embedded headers by include, the 5 indexing programs, 6 instantiated kernels, the two preludes, the Mamba1 header and the 4 distinct include sets of the program literals in the CUDA backend's own sources) compile for `sm_80`, `sm_90a` and `sm_120a` against the bundled CCCL and CUTLASS/CuTe and a directory holding only the 23 allow-listed headers; exit 0 in 1 min 48 s. The same with `--bundle-include` pointing at an `include/` laid out as the release job packages it: exit 0.
 
-`bash scripts/ci/check_nvrtc_headers_test.sh`: 11 cases pass. The four NVRTC cases include the real tree with the `cuda_runtime.h` stand-in taken out of `jit_module.cpp`, which fails with `reaches <cuda_runtime.h>` from the CUTLASS roots. No source of ours names that header, so only the compile sees it.
+`bash scripts/ci/check_nvrtc_headers_test.sh`: 18 cases pass. The 14 static ones include six spellings that a simpler scanner would miss (raw strings with other delimiters, an ordinary string literal, `#include_next`, a literal that also includes a ROCm header, a `.cu` file). The four NVRTC cases include the real tree with the `cuda_runtime.h` stand-in taken out of `jit_module.cpp`, which fails with `reaches <cuda_runtime.h>` from the CUTLASS roots. No source of ours names that header, so only the compile sees it.
 
 A scratch copy of the tree with `#include <cooperative_groups.h>` added to `device/gather.cuh` fails in both layers, exit 1:
 
@@ -162,4 +162,5 @@ Raw rows (seconds; `load` is the 1-minute load average read before the cold run)
 - No run with a toolkit directory that holds only the allow-listed headers under the product binary. The check compiles every JIT root that way with NVRTC; the product runs above had the whole toolkit on the include path and show by strace that nothing else was opened. A container smoke with only those headers belongs to #3484.
 - The `scatter`, `masked_scatter` and `slice_update` kernels were not launched on the device. The check instantiates them; nothing compared their output before and after.
 - `qmm_sm90` was compiled, not run: it needs a compute capability 9.x device.
+- The `gather_gemm` kernels (`gemm_sm70.cuh`) were neither launched nor instantiated; the check compiles that header by inclusion only. If one of them needed WMMA, the `mma.h` stand-in would make it fail at compile time, not compute a wrong result.
 - Timings on a quiet host. The absolute numbers come from a shared machine that another job loaded from iteration 4 on; the comparison is the within-iteration difference between the two arms.

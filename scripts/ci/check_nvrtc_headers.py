@@ -14,31 +14,28 @@
 # limitations under the License.
 """Keep the CUDA kernels compiled at run time within redistributable headers.
 
-Rationale
----------
 The CUDA backend compiles kernels with NVRTC on the user's machine, and NVRTC
-reads CUDA toolkit headers while it does. A binary release, a Windows runtime
-bundle or a container image can only carry the toolkit headers the CUDA EULA
-names as redistributable (Attachment A; ``nvrtc_header_allowlist.txt`` is that
-list). A kernel source that reaches any other toolkit header works on a
-developer machine, which has the whole toolkit, and fails for everyone who has
-only what mlxcel shipped (issue #3538).
+reads CUDA toolkit headers while it does. A release, a Windows runtime bundle
+or a container image can only carry the toolkit headers the CUDA EULA names as
+redistributable (Attachment A; ``nvrtc_header_allowlist.txt`` is that list). A
+kernel source that reaches any other toolkit header works where the whole
+toolkit is installed and fails for everyone who has only what mlxcel shipped
+(issue #3538).
 
-Two layers
-----------
-1. Static, needs nothing but Python. Every ``#include`` written in a JIT source
-   of this repository (the device headers under the CUDA overlay, the two
-   generated-source preludes in ``compiled.cpp`` and ``custom_kernel.cpp``, and
-   the kernel header literals passed to ``cuda_kernel``) must name an embedded
-   header, a bundled CCCL or CUTLASS/CuTe header, or an allow-listed toolkit
-   header. This runs on every pull request.
+Two layers:
+
+1. Static, needs only Python. Every ``#include`` written in a JIT source (the
+   device headers, the preludes of ``compiled.cpp`` and ``custom_kernel.cpp``,
+   and string literals with includes in the kernel sources and the CUDA
+   backend) must name an embedded header, a bundled CCCL or CUTLASS/CuTe
+   header, or an allow-listed toolkit header. On a pull request this sees the
+   files of this repository; with a build tree it also sees upstream MLX's.
 2. NVRTC, needs libnvrtc, a CUDA toolkit and a CUDA build tree (no GPU). It
-   stages a directory holding only the allow-listed toolkit headers and
-   compiles every JIT root against it with the flags and embedded headers
-   ``jit_module.cpp`` uses. This is the layer that sees headers reached through
-   another header, such as the ones the bundled CUTLASS includes. Without
-   ``--require-nvrtc`` a missing prerequisite skips the layer with a notice;
-   the release workflow passes the flag.
+   compiles every JIT root, with the flags and embedded headers of
+   ``jit_module.cpp``, against a directory holding only the allow-listed
+   headers. Only this layer sees headers reached through another header, such
+   as those the bundled CUTLASS includes. Without ``--require-nvrtc`` a missing
+   prerequisite skips it with a notice; the release workflow passes the flag.
 
 Exit status: 0 clean, 1 a violation, 2 a prerequisite or usage error.
 """
@@ -60,11 +57,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CUDA_OVERLAY = "src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda"
 DEVICE_PREFIX = "mlx/backend/cuda/device/"
 KERNEL_SOURCE_DIRS = ("src/lib/mlxcel-core/cpp", "src/lib/mlxcelverse/kernels")
-KERNEL_SOURCE_SUFFIXES = (".cpp", ".cc", ".h", ".hpp")
+KERNEL_SOURCE_SUFFIXES = (".cpp", ".cc", ".h", ".hpp", ".cu", ".cuh")
 # Include prefixes served by headers mlxcel bundles next to the binary: CCCL
 # (cuda/, nv/) and CUTLASS/CuTe (cute/, cutlass/).
 BUNDLED_PREFIXES = ("cuda/", "nv/", "cute/", "cutlass/")
-# A kernel literal that includes one of these is Metal or ROCm source.
+# An include of one of these belongs to Metal or ROCm source and is not judged.
 FOREIGN_INCLUDE = re.compile(r"metal_|rocm|hip/")
 # Architectures to compile for, in order; one this NVRTC rejects is skipped.
 # The 9.0 target is required: it is the only one that compiles qmm_sm90.cuh.
@@ -97,8 +94,10 @@ INSTANTIATIONS = (
 )
 # fmt: on
 
-INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"]+)[>"]', re.MULTILINE)
-RAW_STRING_RE = re.compile(r'R"([A-Za-z_]{0,16})\((.*?)\)\1"', re.DOTALL)
+INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include(?:_next)?[ \t]*[<"]([^>"]+)[>"]', re.MULTILINE)
+# A raw string literal, or an ordinary one that spells an include directive.
+RAW_STRING_RE = re.compile(r'R"([^()\\\s"]{0,16})\((.*?)\)\1"', re.DOTALL)
+PLAIN_STRING_RE = re.compile(r'"((?:[^"\\\n]|\\.)*#[ \t]*include(?:[^"\\\n]|\\.)*)"')
 MISSING_HEADER_RE = re.compile(r'cannot open source file "([^"]+)"')
 
 
@@ -171,24 +170,28 @@ def device_files(root: Path, mlx_src: Path | None) -> dict[str, str]:
     return files
 
 
-def kernel_header_literals(root: Path) -> list[JitSource]:
-    """Raw string literals with includes in the files that call cuda_kernel."""
+def include_literals(base: Path, root: Path) -> list[JitSource]:
+    """String literals under `base` that spell an include directive, as JIT sources."""
     found = []
-    for rel in KERNEL_SOURCE_DIRS:
-        base = root / rel
-        if not base.is_dir():
+    for path in sorted(base.rglob("*")) if base.is_dir() else []:
+        if path.suffix not in KERNEL_SOURCE_SUFFIXES or not path.is_file() or path.name.startswith("."):
             continue
-        for path in sorted(base.rglob("*")):
-            if path.suffix not in KERNEL_SOURCE_SUFFIXES or not path.is_file():
-                continue
-            text = read_text(path)
-            for m in RAW_STRING_RE.finditer(text):
-                includes = INCLUDE_RE.findall(m.group(2))
-                if not includes or any(FOREIGN_INCLUDE.search(i) for i in includes):
-                    continue
-                line = text.count("\n", 0, m.start()) + 1
-                found.append(JitSource(f"{path.relative_to(root)}:{line}", m.group(2)))
+        text = read_text(path)
+        raw = [(m.start(), m.group(2)) for m in RAW_STRING_RE.finditer(text)]
+        plain = [
+            (m.start(), m.group(1).replace("\\n", "\n").replace('\\"', '"')) for m in PLAIN_STRING_RE.finditer(text)
+        ]
+        for start, literal in raw + plain:
+            if any(not FOREIGN_INCLUDE.search(i) for i in INCLUDE_RE.findall(literal)):
+                origin = path.relative_to(root) if root in path.parents else path
+                found.append(JitSource(f"{origin}:{text.count(chr(10), 0, start) + 1}", literal))
     return found
+
+
+def include_lines(text: str) -> str:
+    """The include directives of a literal, minus Metal and ROCm ones."""
+    lines = [m.group(0).strip() for m in INCLUDE_RE.finditer(text) if not FOREIGN_INCLUDE.search(m.group(1))]
+    return "\n".join(lines) + "\n"
 
 
 @dataclass
@@ -197,8 +200,9 @@ class Sources:
     embedded: list[tuple[str, str]]  # (include name, device file name)
     fused_prelude: JitSource
     custom_prelude: JitSource
-    kernel_headers: list[JitSource]
-    complete: bool  # device headers include the upstream ones
+    kernel_headers: list[JitSource]  # header literals handed to cuda_kernel
+    programs: list[JitSource]  # literals in the CUDA backend itself (call-site programs)
+    complete: bool  # device headers and programs include the upstream ones
 
 
 def collect(root: Path, mlx_src: Path | None) -> Sources:
@@ -224,7 +228,9 @@ def collect(root: Path, mlx_src: Path | None) -> Sources:
             f"{custom} (default_header)",
             raw_string_constant(read_text(root / custom), "default_header", custom),
         ),
-        kernel_headers=kernel_header_literals(root),
+        kernel_headers=[lit for rel in KERNEL_SOURCE_DIRS for lit in include_literals(root / rel, root)],
+        # The build tree's backend directory already holds the overlay's files.
+        programs=include_literals(mlx_src / "mlx/backend/cuda" if mlx_src is not None else overlay, root),
         complete=mlx_src is not None,
     )
 
@@ -232,7 +238,7 @@ def collect(root: Path, mlx_src: Path | None) -> Sources:
 def static_violations(src: Sources, allow: set[str]) -> list[str]:
     embedded_names = {name for name, _ in src.embedded}
     texts = [JitSource(f"device/{name}", text) for name, text in sorted(src.devices.items())]
-    texts += [src.fused_prelude, src.custom_prelude, *src.kernel_headers]
+    texts += [src.fused_prelude, src.custom_prelude, *src.kernel_headers, *src.programs]
     out = []
     for item in texts:
         for name in INCLUDE_RE.findall(item.text):
@@ -240,7 +246,7 @@ def static_violations(src: Sources, allow: set[str]) -> list[str]:
                 if src.complete and name[len(DEVICE_PREFIX) :] not in src.devices:
                     out.append(f'{item.origin}: includes "{name}", which is not a device header')
                 continue
-            if name in embedded_names or name in allow or name.startswith(BUNDLED_PREFIXES):
+            if name in embedded_names | allow or name.startswith(BUNDLED_PREFIXES) or FOREIGN_INCLUDE.search(name):
                 continue
             out.append(
                 f"{item.origin}: includes <{name}>, which is neither embedded, bundled "
@@ -265,6 +271,12 @@ def roots(src: Sources, extra: list[Path]) -> list[JitSource]:
     out += [src.fused_prelude, src.custom_prelude]
     for header in src.kernel_headers:
         out.append(JitSource(header.origin, src.custom_prelude.text + header.text))
+    seen = set()
+    for program in src.programs:  # format strings do not compile; their include lines do
+        lines = include_lines(program.text)
+        if lines not in seen:
+            seen.add(lines)
+            out.append(JitSource(program.origin, lines))
     for path in extra:
         out.append(JitSource(f"extra root {path}", read_text(path)))
     return out
@@ -282,11 +294,7 @@ class Nvrtc:
         self.version = f"{major.value}.{minor.value}"
 
     def compile(
-        self,
-        source: str,
-        headers: list[tuple[str, str]],
-        options: list[str],
-        name_expression: str | None = None,
+        self, source: str, headers: list[tuple[str, str]], options: list[str], name_expression: str | None = None
     ) -> tuple[int, str]:
         prog = ctypes.c_void_p()
         n = len(headers)
@@ -328,19 +336,21 @@ def find_nvrtc(explicit: str | None, cuda_include: Path | None) -> str | None:
 
 def find_deps(target_dir: Path) -> Path | None:
     """The newest CUDA build tree's _deps directory under a cargo target directory."""
-    hits = [
-        p
-        for p in target_dir.glob("*/build/mlxcel-core-*/out/build/_deps")
-        if (p / "mlx-src/mlx/backend/cuda/device").is_dir()
-        and (p / "cccl-src/include/cuda").is_dir()
-        and (p / "cutlass-src/include/cutlass").is_dir()
-    ]
-    return max(hits, key=lambda p: (p / "mlx-src/mlx/backend/cuda/device").stat().st_mtime, default=None)
+    need = ("mlx-src/mlx/backend/cuda/device", "cccl-src/include/cuda", "cutlass-src/include/cutlass")
+    hits = [p for p in target_dir.glob("*/build/mlxcel-core-*/out/build/_deps") if all((p / n).is_dir() for n in need)]
+
+    def built(p: Path) -> float:  # the library the build wrote last, not a directory's mtime
+        lib = p.parent / "lib/libmlx.a"
+        return (lib if lib.is_file() else p / need[0]).stat().st_mtime
+
+    return max(hits, key=built, default=None)
 
 
 def stage_allowlisted(cuda_include: Path, allow: list[str], stage: Path) -> list[str]:
     staged = []
     for name in allow:
+        if Path(name).is_absolute() or ".." in Path(name).parts:
+            raise CheckError(f"allow-list entry `{name}` must be a path inside the toolkit include directory")
         source = cuda_include / name
         if source.is_file():
             target = stage / name
@@ -348,20 +358,12 @@ def stage_allowlisted(cuda_include: Path, allow: list[str], stage: Path) -> list
             shutil.copyfile(source, target)
             staged.append(name)
     if not staged:
-        raise CheckError(
-            f"{cuda_include} holds none of the allow-listed headers; is it a CUDA toolkit include directory?"
-        )
+        raise CheckError(f"{cuda_include} holds none of the allow-listed headers; is it a toolkit include directory?")
     return staged
 
 
-def nvrtc_violations(
-    nvrtc: Nvrtc,
-    programs: list[JitSource],
-    headers: list[tuple[str, str]],
-    include_dirs: list[Path],
-    archs: tuple[str, ...],
-    verbose: bool,
-) -> tuple[list[str], list[str]]:
+def nvrtc_violations(nvrtc, programs, headers, include_dirs, archs, verbose) -> tuple[list[str], list[str]]:
+    """Compile each program for each architecture; (violations, architectures compiled)."""
     out, compiled_archs = [], []
     for arch in archs:
         options = ["--device-as-default-execution-space", f"--gpu-architecture={arch}"]
@@ -389,6 +391,8 @@ def nvrtc_violations(
             else:
                 first = next((line for line in log.splitlines() if "error" in line), log.strip()[:300])
                 out.append(f"{program.origin} ({arch}): does not compile: {first}")
+    if not compiled_archs:
+        out.append(f"NVRTC {nvrtc.version} supports none of {', '.join(archs)}; nothing was compiled")
     if REQUIRED_ARCH in archs and REQUIRED_ARCH not in compiled_archs:
         out.append(f"NVRTC {nvrtc.version} cannot target {REQUIRED_ARCH}, so qmm_sm90.cuh was not checked")
     return out, compiled_archs
@@ -428,7 +432,7 @@ def main() -> int:
         violations = static_violations(src, set(allow))
         print(
             f"static: {len(src.devices)} device headers ({'overlay and build tree' if src.complete else 'overlay only'}), "
-            f"2 preludes, {len(src.kernel_headers)} kernel header literals"
+            f"2 preludes, {len(src.kernel_headers)} kernel header literals, {len(src.programs)} backend literals"
         )
 
         skipped = None
@@ -482,10 +486,8 @@ def main() -> int:
         for v in sorted(set(violations)):
             print(f"ERROR: {v}", file=sys.stderr)
         print(
-            "\nA kernel compiled at run time may include only embedded device headers, the bundled\n"
-            "CCCL and CUTLASS/CuTe, and the CUDA toolkit headers in scripts/ci/nvrtc_header_allowlist.txt\n"
-            "(the ones the CUDA EULA lets mlxcel ship). Replace the header's use; do not extend the list\n"
-            "unless the EULA names the header.",
+            "\nA run-time kernel may include only embedded device headers, the bundled CCCL and CUTLASS/CuTe, and the\n"
+            "toolkit headers in scripts/ci/nvrtc_header_allowlist.txt. Replace the use; extend the list only from the EULA.",
             file=sys.stderr,
         )
         return 1

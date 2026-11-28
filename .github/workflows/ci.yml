@@ -773,9 +773,10 @@ jobs:
         run: bash scripts/ci/check_cuda_arch_lists_test.sh
       # The static layer of the redistributable-header rule (issue #3538): no
       # JIT source may include a CUDA toolkit header outside
-      # scripts/ci/nvrtc_header_allowlist.txt. The NVRTC layer, which also sees
-      # headers reached through the bundled CUTLASS, needs a CUDA build tree
-      # and runs in both Linux CUDA jobs of release.yml.
+      # scripts/ci/nvrtc_header_allowlist.txt. Here it reads this repository's
+      # files only. The NVRTC layer, which also reads upstream MLX's sources
+      # and sees headers reached through the bundled CUTLASS, needs a CUDA
+      # build tree and runs in both Linux CUDA jobs of release.yml.
       - name: JIT sources include only redistributable CUDA headers
         run: python3 scripts/ci/check_nvrtc_headers.py --static-only
       - name: Check the header guard still fails on a non-listed include
