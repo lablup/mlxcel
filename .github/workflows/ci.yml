@@ -126,6 +126,7 @@ jobs:
       workflows: ${{ steps.filter.outputs.workflows }}
       webui_bundle: ${{ steps.filter.outputs.webui_bundle }}
       webui_installed: ${{ steps.filter.outputs.webui_installed }}
+      helm_chart: ${{ steps.filter.outputs.helm_chart }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -347,6 +348,10 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'Makefile'
+            # The Helm chart and the scripts that check it. Gates `helm-chart`.
+            helm_chart:
+              - 'charts/**'
+              - 'scripts/ci/check_helm_chart*'
 
   deny:
     name: cargo-deny
@@ -2454,6 +2459,66 @@ jobs:
   # is clean against it, which took a `.github/actionlint.yaml` listing the
   # self-hosted runner labels: without that, seven `runner-label` findings would
   # have made this job red on arrival and therefore worthless.
+  # ============================================================================
+  # Helm chart (hosted, no GPU)
+  # ============================================================================
+  # charts/mlxcel: helm lint, ct lint, helm template over the default and every
+  # ci/*-values.yaml through kubeconform plus the chart invariants, then an
+  # install on kind into a namespace enforcing the restricted Pod Security
+  # Standard. The pod is only required to be admitted; kind has no GPU and the
+  # chart's image tag may not be published yet.
+  helm-chart:
+    name: helm chart
+    needs: changes
+    if: needs.changes.outputs.helm_chart == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    env:
+      HELM_VERSION: v3.22.1
+      KUBECONFORM_VERSION: v0.8.0
+      KIND_VERSION: v0.33.0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: azure/setup-helm@v5
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - uses: helm/chart-testing-action@v2.9.0
+
+      - name: Install kubeconform, kind and PyYAML
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -sSLo kubeconform.tar.gz \
+            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          tar xzf kubeconform.tar.gz -C "$HOME/.local/bin" kubeconform
+          curl -sSLo "$HOME/.local/bin/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          chmod +x "$HOME/.local/bin/kind"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          python3 -m pip install pyyaml==6.0.2
+
+      - name: helm lint
+        run: |
+          helm lint --strict charts/mlxcel
+          for f in charts/mlxcel/ci/*-values.yaml; do helm lint --strict charts/mlxcel -f "$f"; done
+
+      - name: ct lint
+        run: ct lint --config charts/ct.yaml --charts charts/mlxcel
+
+      - name: helm template, kubeconform and chart invariants
+        run: python3 scripts/ci/check_helm_chart.py --chart charts/mlxcel
+
+      - name: Install on kind under restricted Pod Security
+        run: |
+          kind create cluster --name helm-chart --wait 120s
+          scripts/ci/check_helm_chart_kind.sh charts/mlxcel
+
   workflow-lint:
     name: workflow lint
     needs: changes
