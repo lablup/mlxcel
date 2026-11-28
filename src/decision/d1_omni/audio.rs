@@ -169,6 +169,8 @@ pub(crate) fn encoder_config(config: &Value) -> NemotronOmniAudioConfig {
         conv_kernel_size: get("conv_kernel_size", 9),
         subsampling_conv_channels: get("subsampling_conv_channels", 256),
         num_mel_bins: get("feat_in", 128),
+        // Upstream's subsampling convolutions carry biases.
+        subsampling_conv_bias: true,
         ..NemotronOmniAudioConfig::default()
     }
 }
@@ -211,7 +213,9 @@ impl Audio {
                 mlxcel_core::array_dtype(weight)
             });
         Ok(Self {
-            frontend: NemotronOmniFeatureExtractor::new(&config),
+            // mlx-vlm's front end runs on current mlx-audio's STFT (symmetric
+            // Hann, `1 + len / hop` frames); the shared default differs.
+            frontend: NemotronOmniFeatureExtractor::new(&config).with_mlx_audio_stft(),
             config,
             encoder,
             adapter,

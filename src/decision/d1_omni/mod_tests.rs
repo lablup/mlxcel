@@ -138,7 +138,8 @@ fn config_reads_the_lengths_and_temperatures() {
     assert_eq!(config.image_text_length, 896);
     assert_eq!(config.audio_text_length, 15360);
     assert_eq!(config.head_layers, 2);
-    assert_eq!(config.temperatures["choice:2"], json!(1.7465145587921143));
+    let choice = config.temperatures["choice:2"].as_f64().expect("number");
+    assert!((choice - 1.746_514_558_792_114_3).abs() < 1e-12, "{choice}");
 }
 
 #[test]

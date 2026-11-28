@@ -39,7 +39,8 @@ use serde_json::Value;
 
 use super::D1OmniModel;
 use super::mod_tests::{checkpoint, fixture, request_media, validated};
-use crate::decision::{load_decision_model, predict};
+use crate::decision::{DecisionKind, detect_decision_kind, load_decision_model, predict};
+use crate::embeddings::loader::read_embedding_config;
 
 /// The acceptance bound on every probability and answer number.
 const TOLERANCE: f64 = 1e-4;
@@ -137,8 +138,15 @@ fn check_requests(model: &mut D1OmniModel, group: &str) -> f64 {
     largest
 }
 
+/// The f32 checkpoint, after checking the decision loader routes it here
+/// (without the `d1_omni` arm every parity test fails at this point).
 fn f32_model() -> Option<D1OmniModel> {
     let dir = checkpoint("d1-omni-600m")?;
+    let config = read_embedding_config(&dir).expect("config reads");
+    assert_eq!(
+        detect_decision_kind(&config).expect("a decision checkpoint"),
+        DecisionKind::D1Omni
+    );
     Some(D1OmniModel::load(&dir).expect("d1-omni f32 loads"))
 }
 

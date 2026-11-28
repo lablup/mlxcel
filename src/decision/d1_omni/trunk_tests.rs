@@ -38,12 +38,16 @@ fn trunk() -> Trunk {
     Trunk::from_weights(tiny_args(), encoder_weights()).expect("tiny trunk builds")
 }
 
-fn media() -> UniquePtr<MlxArray> {
+fn media_with(seed: usize) -> UniquePtr<MlxArray> {
     let width = tiny_args().hidden_size;
     let values: Vec<f32> = (0..PREFIX * width)
-        .map(|i| ((i * 37 % 101) as f32 / 101.0) - 0.5)
+        .map(|i| (((i + seed) * 37 % 101) as f32 / 101.0) - 0.5)
         .collect();
     mlxcel_core::from_slice_f32(&values, &[PREFIX as i32, width as i32])
+}
+
+fn media() -> UniquePtr<MlxArray> {
+    media_with(0)
 }
 
 fn values(array: &MlxArray) -> Vec<f32> {
@@ -95,7 +99,7 @@ fn prefix_outputs_do_not_depend_on_the_text() {
 fn text_outputs_read_the_prefix() {
     let trunk = trunk();
     let media = media();
-    let shifted = mlxcel_core::multiply_scalar(&media, 2.0);
+    let shifted = media_with(13);
     let ids = [3u32, 9, 4];
     let width = tiny_args().hidden_size;
     let (a, _) = hidden(&trunk, Some(&media), &ids);

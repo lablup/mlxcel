@@ -44,7 +44,23 @@ fn encoder_config_maps_the_nemo_fields() {
     assert_eq!(config.num_mel_bins, 128);
     assert!(!config.scale_input);
     assert_eq!(config.subsampling_factor, 8);
+    assert!(config.subsampling_conv_bias);
     let _ = json!(null);
+}
+
+/// mlx-audio's STFT frames a padded clip `1 + len / hop` times; the shared
+/// Nemotron default frames it `(len + n_fft) / hop` times.
+#[test]
+fn the_front_end_frames_like_mlx_audio() {
+    use crate::audio::nemotron_h_nano_omni::NemotronOmniFeatureExtractor;
+    let config = encoder_config(&published_config()["audio_config"]);
+    let clip = waveform(&speech());
+    let (_, ours) = NemotronOmniFeatureExtractor::new(&config)
+        .with_mlx_audio_stft()
+        .extract_clip(&clip);
+    assert_eq!(ours, 1 + clip.len() / 160);
+    let (_, shared) = NemotronOmniFeatureExtractor::new(&config).extract_clip(&clip);
+    assert_eq!(shared, (clip.len() + 512) / 160);
 }
 
 fn shape(weights: &WeightMap, key: &str) -> Vec<i32> {

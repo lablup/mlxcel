@@ -2,7 +2,7 @@
 
 A decision model answers named questions about a state with calibrated probabilities instead of generated text: route a ticket to `billing`, rate a screenshot from `low` to `high`, say whether a transcript asks for a refund. mlxcel serves them through `POST /v1/decisions`, the `--decision-model` server flag, and the offline `mlxcel decide` command. The contract is mlx-vlm's shared decision API ([`decision.py`](https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/decision.py), [`decide.py`](https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/decide.py), [`server/decisions.py`](https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/server/decisions.py)), including its validation messages, so a client written against mlx-vlm sees the same responses.
 
-**Current status.** The API surface (request validation, the worker, the route, the server flag, the CLI) is implemented. Four families are ported, LiquidAI d1-3B (#2367), Decider-2b (#2359), Clef (#2365) and Laya (#2363), see [Supported decision models](#supported-decision-models). A checkpoint no family recognizes is refused with `<path> is not a decision checkpoint`.
+**Current status.** The API surface (request validation, the worker, the route, the server flag, the CLI) is implemented. Five families are ported, LiquidAI d1-3B (#2367), Decider-2b (#2359), Clef (#2365), Laya (#2363) and LiquidAI d1-omni (#2368), see [Supported decision models](#supported-decision-models). A checkpoint no family recognizes is refused with `<path> is not a decision checkpoint`.
 
 ## Supported decision models
 
@@ -12,6 +12,7 @@ A decision model answers named questions about a state with calibrated probabili
 | Decider-2b | `model_type` `decider2` | [`nativ-community/decider-2b`](https://huggingface.co/nativ-community/decider-2b) (bf16, validated) | `choice` (2 to 255 options), `score` (2 to 10 levels), `bool` (`noul`) | none |
 | Clef, Clef-Flash | `model_type` `clef` | [`nativ-community/clef-flash-MLX-8bit`](https://huggingface.co/nativ-community/clef-flash-MLX-8bit) (validated), [`nativ-community/clef-MLX-8bit`](https://huggingface.co/nativ-community/clef-MLX-8bit) (loads and answers; not parity-tested); the `-MLX-NVFP4` / `-MLX-MXFP4` builds load through the same path but were not run | `choice`, `score`, `bool` (`noul`) | `images`, `videos` |
 | Laya | `model_type` `laya` | [`nativ-community/laya`](https://huggingface.co/nativ-community/laya) (f16, validated) | `choice`, `score`, `bool` (`noul`) | none |
+| LiquidAI d1-omni | `model_type` `d1_omni` | [`LiquidAI/d1-omni-600M`](https://huggingface.co/LiquidAI/d1-omni-600M) (f32, validated), [`LiquidAI/d1-omni-600M-MLX-8bit`](https://huggingface.co/LiquidAI/d1-omni-600M-MLX-8bit) (same answers on the README text request); `-MLX-fp16` loads through the same path but was not run. Prefer 8-bit over 4-bit, which upstream measures changing a noticeable share of answers | `choice`, `score` (2 to 10 levels), `bool` (`noul`) | `images`, `audio` (one or the other per request) |
 
 ### LiquidAI d1-3B
 

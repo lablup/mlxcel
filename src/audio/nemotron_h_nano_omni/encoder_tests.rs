@@ -43,6 +43,7 @@ fn small_audio_config() -> NemotronOmniAudioConfig {
         subsampling_conv_stride: 2,
         max_position_embeddings: 256,
         scale_input: false,
+        subsampling_conv_bias: false,
         projection_hidden_size: 32,
         projection_bias: false,
         sampling_rate: 16_000,
