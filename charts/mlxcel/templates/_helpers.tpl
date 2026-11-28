@@ -61,6 +61,9 @@ the Deployment so every install fails early with a readable message.
 {{- if not .Values.router.modelsDir }}
 {{- fail "router.enabled requires router.modelsDir" }}
 {{- end }}
+{{- if and .Values.model.hfToken.existingSecret (not .Values.apiKey.existingSecret) }}
+{{- fail "router.enabled with model.hfToken.existingSecret requires apiKey.existingSecret: the router downloads (POST /models) and deletes (DELETE /models) models on request, so without an API key any client that reaches the Service can spend the HuggingFace token" }}
+{{- end }}
 {{- else }}
 {{- if not .Values.model.name }}
 {{- fail "set model.name (owner/name) or enable router mode with router.enabled" }}

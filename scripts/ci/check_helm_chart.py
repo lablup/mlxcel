@@ -201,6 +201,18 @@ FAILURE_CASES = [
         "LLAMA_ARG_PORT",
     ),
     (
+        "router with an HF token and no API key",
+        [
+            "--set",
+            "router.enabled=true",
+            "--set",
+            "model.name=",
+            "--set",
+            "model.hfToken.existingSecret=hf-token",
+        ],
+        "apiKey.existingSecret",
+    ),
+    (
         "revision with pvc",
         ["--set", "model.source=pvc", "--set", "model.revision=main"],
         "model.revision",

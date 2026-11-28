@@ -19,7 +19,7 @@ Exactly one mode renders; any other combination fails `helm install` with a mess
 |---|---|---|
 | Download (default) | `model.name`, `model.source: hf`, optional `model.revision`, `model.hfToken.existingSecret` | A `download` initContainer runs `mlxcel-server download <name> --models-dir /models` (files already present are skipped), then the server starts with `--model <name> --offline`. |
 | Pre-populated volume | `model.name`, `model.source: pvc` | The snapshot must already be at `/models/<owner>/<name>`; the server starts offline and exits with an error if it is missing. |
-| Router | `router.enabled: true`, `router.modelsDir`, `router.modelsMax`, `model.name: ""` | `--models-dir` and `--models-max`; see `docs/server-features.md` in the repository. `HF_TOKEN` goes to the server here, since the router downloads on request. |
+| Router | `router.enabled: true`, `router.modelsDir`, `router.modelsMax`, `model.name: ""` | `--models-dir` and `--models-max`; see `docs/server-features.md` in the repository. `HF_TOKEN` goes to the server here, since the router downloads (`POST /models`) and deletes (`DELETE /models`) models on request; with `model.hfToken` the chart therefore requires `apiKey.existingSecret`. |
 
 `model.revision` is passed to the download only. The server resolves `/models/<owner>/<name>` without a revision, so changing `model.revision` on a volume that already holds the model does not fetch the new revision (files with the same names are skipped); delete the snapshot directory or use a new volume.
 
