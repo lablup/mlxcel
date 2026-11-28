@@ -153,6 +153,7 @@ fn cases() -> Vec<(&'static str, ParseTheta)> {
         case!(minimax::ModelArgs),
         case!(minimax_m3::ModelArgs),
         case!(nanochat::ModelArgs),
+        case!(lille_130m::ModelArgs),
         case!(talkie::ModelArgs),
         case!(nanbeige::ModelArgs, |c| c.base.rope_theta.theta()),
         case!(nemotron::ModelArgs),
