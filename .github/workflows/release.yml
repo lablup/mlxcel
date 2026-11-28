@@ -1187,7 +1187,7 @@ jobs:
     name: Publish CUDA container images
     needs: [build-linux-cuda, build-linux-x86_64-cuda, promote-release]
     if: |
-      always() && github.repository == 'lablup/mlxcel' &&
+      !cancelled() && github.repository == 'lablup/mlxcel' &&
       needs.build-linux-cuda.result == 'success' &&
       needs.build-linux-x86_64-cuda.result == 'success' && (
         github.event_name == 'release' ||
@@ -1195,8 +1195,9 @@ jobs:
       )
     runs-on: ubuntu-latest
     # Two runs for the same tag must not interleave their pushes. Runs for
-    # different tags may: each one decides on its own whether it is the newest
-    # release, so they cannot both move latest-cuda13.
+    # different tags may: each re-reads the release list just before it moves
+    # latest-cuda13 and moves it only when its tag is still the newest, so an
+    # older release that finishes last leaves it alone.
     concurrency:
       group: publish-images-${{ github.event.release.tag_name || github.event.inputs.release_tag }}
       cancel-in-progress: false
@@ -1359,17 +1360,30 @@ jobs:
           create-storage-record: false
 
       - name: Move the latest and minor tags
+        id: move
         if: steps.dockerfile.outputs.present == 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PROMOTE_RESULT: ${{ needs.promote-release.result }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
           RUNTIME_DIGEST: ${{ steps.runtime.outputs.digest }}
           DEBUG_DIGEST: ${{ steps.debug.outputs.digest }}
-          RUNTIME_ALIAS_TAGS: ${{ steps.tags.outputs.runtime_alias_tags }}
-          DEBUG_ALIAS_TAGS: ${{ steps.tags.outputs.debug_alias_tags }}
-        # A single-source imagetools create copies the manifest list as it is,
-        # attestation manifests included, so each moving tag resolves to the
-        # same digest as the versioned tag pushed and attested above.
+        # The tags are decided again here, from a fresh release list, because
+        # the builds above take about an hour and a newer release may have been
+        # published meanwhile. A single-source imagetools create copies the
+        # manifest list as it is, attestation manifests included, so each
+        # moving tag resolves to the same digest as the versioned tag.
         run: |
           set -euo pipefail
+          gh release list --repo "${{ github.repository }}" --exclude-drafts \
+            --limit 1000 --json tagName -q '.[].tagName' > "$RUNNER_TEMP/published-tags"
+          PUBLISHED_TAGS_FILE="$RUNNER_TEMP/published-tags" \
+            bash scripts/ci/docker_image_tags.sh > "$RUNNER_TEMP/image-tags-final"
+          RUNTIME_ALIAS_TAGS=$(sed -n 's/^runtime_alias_tags=//p' "$RUNNER_TEMP/image-tags-final")
+          DEBUG_ALIAS_TAGS=$(sed -n 's/^debug_alias_tags=//p' "$RUNNER_TEMP/image-tags-final")
+          echo "runtime_alias_tags=$RUNTIME_ALIAS_TAGS" >> "$GITHUB_OUTPUT"
+          echo "debug_alias_tags=$DEBUG_ALIAS_TAGS" >> "$GITHUB_OUTPUT"
           retag() {
             local digest=$1 aliases=$2 args=() t
             [ -n "$aliases" ] || return 0
@@ -1390,8 +1404,8 @@ jobs:
           DEBUG_TAGS: ${{ steps.tags.outputs.debug_tags }}
           RUNTIME_DIGEST: ${{ steps.runtime.outputs.digest }}
           DEBUG_DIGEST: ${{ steps.debug.outputs.digest }}
-          RUNTIME_ALIAS_TAGS: ${{ steps.tags.outputs.runtime_alias_tags }}
-          DEBUG_ALIAS_TAGS: ${{ steps.tags.outputs.debug_alias_tags }}
+          RUNTIME_ALIAS_TAGS: ${{ steps.move.outputs.runtime_alias_tags }}
+          DEBUG_ALIAS_TAGS: ${{ steps.move.outputs.debug_alias_tags }}
         run: |
           set -euo pipefail
           {
