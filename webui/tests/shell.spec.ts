@@ -380,6 +380,27 @@ test('a server that stops answering turns the status bar stale with Retry, and a
   await expect(recover).toHaveCount(0);
 });
 
+test('toasts stack bottom right above the status bar, 360 px wide and three at most, with 44 px controls in the compact layout', async ({ page }) => {
+  for (const width of [1440, 390]) {
+    await bootGallery(page, { name: `toasts-${width}`, width, height: 844, appearance: appearance('en'), tab: 'controls' });
+    // dispatchEvent: on a narrow page the growing stack may sit over the gallery button.
+    for (let index = 0; index < 5; index += 1) await page.getByTestId('gallery-toast-progress').dispatchEvent('click');
+    const stack = page.getByTestId('toast-stack');
+    await expect(stack.getByTestId('notification-title')).toHaveCount(3);
+    const frame = await stack.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      const bar = document.querySelector('[data-testid="status-bar"]')?.getBoundingClientRect();
+      const buttons = Array.from(element.querySelectorAll<HTMLElement>('button')).map((button) => button.getBoundingClientRect()).filter((box) => box.width > 0);
+      return { width: rect.width, right: window.innerWidth - rect.right, bottom: rect.bottom, barTop: bar?.top ?? 0, smallest: Math.min(...buttons.map((box) => Math.min(box.width, box.height))) };
+    });
+    expect(frame.width).toBeLessThanOrEqual(360);
+    expect(frame.right).toBeLessThanOrEqual(1);
+    expect(frame.bottom).toBeLessThanOrEqual(frame.barTop + 1);
+    expect(frame.smallest).toBeGreaterThanOrEqual(width < 1024 ? 44 : 24);
+    await expectSafeLayout(page);
+  }
+});
+
 test('the command palette finds a model by name substring and opens its inspector without a model action', async ({ page }) => {
   const mock = await installMockApi(page, 'happy');
   await bootProduct(page, { name: 'palette', width: 1024, height: 768, signedIn: false, appearance: appearance('en') });

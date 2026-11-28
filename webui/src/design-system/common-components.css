@@ -182,6 +182,8 @@
 /* Toast stack over ui-common NotificationStack: bottom right, 360 px wide, clear of the status bar. */
 .ds-toast-stack.uic-notification-stack { width: 360px; max-width: calc(100vw - 2 * var(--mx-gap-4)); padding: var(--mx-padding-4); inset-block-end: var(--mx-shell-status-height); gap: var(--mx-gap-2); }
 .ds-toast-stack .astryx-banner { border-radius: var(--mx-radius-lg); box-shadow: var(--mx-shadow-raised); }
+/* Compact layout: a toast's dismiss and action buttons are 44 px targets, like every other control there. */
+@media (width < 1024px) { .ds-toast-stack .astryx-banner button { min-width: 44px; min-height: 44px; } }
 /* The command palette, on the dialog and field rules: its results are rows, not pills. */
 .command-list .ds-button { justify-content: flex-start; width: 100%; border-radius: var(--mx-radius-md); background: transparent; font-weight: 400; text-align: start; }
 .command-list .ds-button:hover:where(:not(:disabled, [aria-disabled="true"])) { background: var(--color-overlay-hover); }
