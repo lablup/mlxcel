@@ -73,6 +73,57 @@ fn embedding_dims(e: &UnifiedEmbedding) -> Option<(i64, i64)> {
     }
 }
 
+/// The planes of a quantized matrix: `(weight, scales, biases, group_size)`.
+type Planes<'a> = (&'a MlxArray, &'a MlxArray, Option<&'a MlxArray>, i32);
+
+fn linear_planes(l: &UnifiedLinear) -> Option<Planes<'_>> {
+    match l {
+        UnifiedLinear::Quantized { weight: q, .. } => Some((
+            &q.weight,
+            &q.scales,
+            q.biases.as_ref().and_then(|b| b.as_ref()),
+            q.group_size,
+        )),
+        UnifiedLinear::Regular(_) => None,
+    }
+}
+
+fn embedding_planes(e: &UnifiedEmbedding) -> Option<Planes<'_>> {
+    match e {
+        UnifiedEmbedding::Quantized(q) => Some((
+            &q.weight,
+            &q.scales,
+            q.biases.as_ref().and_then(|b| b.as_ref()),
+            q.group_size,
+        )),
+        UnifiedEmbedding::Regular(_) => None,
+    }
+}
+
+/// A quantized matrix's `scales` / `biases` must match `weight` on the row
+/// axis and describe exactly `cols` inputs. The gather and qmv kernels index
+/// `scales` by row without a bounds check, so a short `scales` reads past its
+/// buffer on the GPU; the embedding loader does not check this itself (the
+/// linear loader does). A group count that disagrees with the unpacked width
+/// makes MLX throw at the first forward, which aborts the process.
+fn check_packing(label: &str, planes: Option<Planes<'_>>, cols: usize) -> Result<(), String> {
+    let Some((weight, scales, biases, group_size)) = planes else {
+        return Ok(());
+    };
+    let w = mlxcel_core::array_shape(weight);
+    let s = mlxcel_core::array_shape(scales);
+    let b = biases.map(mlxcel_core::array_shape);
+    mlxcel_core::layers::check_scales_leading_axes(label, &w, &s, b.as_deref())
+        .map_err(|e| format!("lille-130m: {e}"))?;
+    let groups = s.last().copied().map_or(0, i64::from);
+    if groups * i64::from(group_size) != cols as i64 {
+        return Err(format!(
+            "lille-130m: {label}.scales has {groups} groups at group_size {group_size}, expected {cols} inputs"
+        ));
+    }
+    Ok(())
+}
+
 /// `n` elements in rank 1. Any other extent broadcasts the activation it
 /// scales into a different shape, or aborts on the broadcast.
 pub(super) fn expect_norm_len(name: &str, w: &MlxArray, n: usize) -> Result<(), String> {
@@ -105,17 +156,27 @@ pub(super) fn check_matrices(model: &Lille130mModel, args: &ModelArgs) -> Result
         hidden,
         "",
     )?;
+    check_packing(
+        "transformer.tok_embeddings",
+        embedding_planes(&model.tok_embeddings),
+        hidden,
+    )?;
     expect_norm_len("transformer.norm.weight", &model.norm.weight, hidden)?;
     for (i, layer) in model.layers.iter().enumerate() {
         let p = format!("transformer.layers.{i}");
         let (attn, ffn) = (&layer.attention, &layer.feed_forward);
-        let qkv = attn.qkv.qkv_proj.fused().and_then(linear_dims);
+        let qkv = attn.qkv.qkv_proj.fused();
         expect_dims(
             &format!("{p}.attention.qkv_proj.weight"),
-            qkv,
+            qkv.and_then(linear_dims),
             qkv_rows,
             hidden,
             "",
+        )?;
+        check_packing(
+            &format!("{p}.attention.qkv_proj"),
+            qkv.and_then(linear_planes),
+            hidden,
         )?;
         for (name, layer, rows, cols, hint) in [
             ("attention.out_proj", &attn.out_proj, hidden, q_dim, ""),
@@ -148,6 +209,7 @@ pub(super) fn check_matrices(model: &Lille130mModel, args: &ModelArgs) -> Result
                 cols,
                 hint,
             )?;
+            check_packing(&format!("{p}.{name}"), linear_planes(layer), cols)?;
         }
         expect_norm_len(
             &format!("{p}.attention.norm.weight"),

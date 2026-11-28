@@ -2652,8 +2652,9 @@ pub struct QuantizedTensorShapes<'a> {
 ///
 /// Used by: [`validate_quantized_packing`],
 ///          [`UnifiedLinear::from_weights_with_mode`], SwitchLayers
-///          (`SwitchLinear::from_stacked_parts`) and Raon1MiniQuant
-///          (`check_scales_match_weight`)
+///          (`SwitchLinear::from_stacked_parts`), Raon1MiniQuant
+///          (`check_scales_match_weight`) and Lille130mShapes
+///          (`check_packing`, which also covers the quantized embedding)
 pub fn check_scales_leading_axes(
     label: &str,
     weight_shape: &[i32],

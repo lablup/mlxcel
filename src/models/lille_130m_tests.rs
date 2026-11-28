@@ -583,6 +583,32 @@ fn quantized_checkpoint_loads_and_tracks_the_dense_model() {
     assert!(err.contains(key), "{err}");
 }
 
+/// A quantized embedding whose `scales` / `biases` have fewer rows than its
+/// `weight` must fail at load: the gather and the tied head index `scales` by
+/// row without a bounds check, so it would read past the buffer on the GPU.
+#[test]
+fn quantized_embedding_with_short_scales_is_a_load_error() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args: ModelArgs = args_from(&format!(
+        r#"{{"model_type": "lille-130m", "n_embd": {N_EMBD}, "n_head": {N_HEAD},
+            "n_kv_heads": {N_KV}, "n_layer": 2, "vocab_size": {VOCAB},
+            "quantization": {{"group_size": 64, "bits": 8}}}}"#
+    ));
+    let mut w = quantized(&body_weights(2));
+    let short = mlxcel_core::quantize_weights(&mat(VOCAB / 2, N_EMBD, 9, 0.2), 64, 8);
+    let key = "transformer.tok_embeddings";
+    w.insert(
+        format!("{key}.scales"),
+        mlxcel_core::quantized_weights_scales(&short),
+    );
+    w.insert(
+        format!("{key}.biases"),
+        mlxcel_core::quantized_weights_biases(&short),
+    );
+    let err = Lille130mModel::from_weights(&w, &args).err().unwrap();
+    assert!(err.contains("tok_embeddings.scales"), "{err}");
+}
+
 #[test]
 fn eos_ids_come_from_the_config() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
