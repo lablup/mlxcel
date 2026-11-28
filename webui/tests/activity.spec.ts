@@ -200,7 +200,8 @@ test('Activity status page reads in Korean without English copy', async ({ page 
 // the running model on its own, and the status bar and the rate card read the same samples.
 test('Activity and the status bar read one runtime source, without a selection', async ({ page }) => {
   await installMockApi(page, 'happy', { catalog: readyCatalog });
-  const { modelName, body } = statusRuntime();
+  // 32 slots, so the main landmark overflows and the fixed-header check below has something to scroll.
+  const { modelName, body } = statusRuntime(32);
   let polls = 0;
   await page.route('**/ui-api/v1/runtime*', (route) => {
     polls += 1;
@@ -228,8 +229,11 @@ test('Activity and the status bar read one runtime source, without a selection',
   await expect(bar).toHaveText('40 tokens/s');
   await expect(rate).toHaveText('40 tokens/s');
   // Dashboard: the header is the shell's fixed header and the main landmark is the one scroller.
+  const main = page.locator('.app-shell [role="main"]');
   const header = await page.locator('.app-header').boundingBox();
-  await page.locator('.app-shell [role="main"]').evaluate((element) => { element.scrollTop = element.scrollHeight; });
+  expect(await main.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(true);
+  await main.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+  expect(await main.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
   expect(await page.locator('.app-header').boundingBox()).toEqual(header);
   await expectAxeClean(page);
   await expectSafeLayout(page);

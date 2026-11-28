@@ -103,7 +103,8 @@ export function operationProgress(operation: Operation): number | undefined {
 // slots, operation error messages, target repo names and paths are excluded.
 export function diagnostics(snapshot: WebUiSnapshot): string {
   // The observed model's runtime: the one the page and the status bar show.
-  const runtime = runtimeObservation(snapshot).runtime;
+  const observation = runtimeObservation(snapshot);
+  const runtime = observation.runtime;
   return JSON.stringify({
     format: 'mlxcel-webui-diagnostics-v1',
     connection: snapshot.connection,
@@ -111,7 +112,7 @@ export function diagnostics(snapshot: WebUiSnapshot): string {
     operation_counts: Object.fromEntries(['queued', 'running', 'cancelling', 'succeeded', 'failed', 'cancelled'].map((state) => [state, [...snapshot.operations.values()].filter((op) => op.state === state).length])),
     catalog_count: snapshot.catalog.length,
     runtime_present: runtime !== undefined,
-    history_samples: snapshot.runtimeHistory.length,
+    history_samples: observation.history.length,
     // Export only numeric value and availability, not server-provided strings.
     measurements: runtime === undefined ? [] : Object.values(runtime.measurements).map((metric) => ({ value: metric.value, available: metric.value !== null })),
   }, null, 2);
