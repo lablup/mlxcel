@@ -1,17 +1,22 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { CatalogEntry, LoadProfile, WebUiSnapshot } from '../../api/types';
-import { Badge, Button, Drawer, Inspector, StatusBadge } from '../../design-system/primitives';
+import { actionVerb, Badge, Button, Dialog, StatusBadge, useTabStrip } from '../../design-system/primitives';
 import { lifecycleLabel } from '../../provider-surfaces';
 import { t, type Locale } from '../../i18n/catalog';
 import { sourceLabel, taskLabel } from './labels';
 import { NextLoadProfile } from './next-load-profile';
-import { bytes, canChat, canDelete, canLoad, canUnload, quantizationValue } from './policy';
+import { bytes, canChat, canDelete, quantizationValue } from './policy';
 import { RootsHelp, RootsList } from './roots';
+import { RunStopPill } from './run-stop';
 
 export type ModelAction = 'load' | 'unload' | 'delete';
+type DetailTab = 'overview' | 'capabilities' | 'advanced';
 
-type InspectorProps = {
+/** The detail dialog's test id: the value the inspector drawer had, so specs and tooling did not change. */
+export const DETAIL_TEST_ID = 'models-inspector-drawer';
+
+type DetailProps = {
   entry: CatalogEntry;
   profile: LoadProfile;
   state: WebUiSnapshot;
@@ -19,25 +24,81 @@ type InspectorProps = {
   busy: boolean;
   onAction: (kind: ModelAction, entry: CatalogEntry) => void;
   onChat: (entry: CatalogEntry) => void;
+  onClose: () => void;
 };
 
 /**
- * The selected model: a right pane at 1100 px and wider, a drawer below it. Everything that is an
- * opaque identifier, a raw server reason or an internal counter sits in the closed Details
- * disclosure, and is not rendered at all until it is opened.
+ * The selected model in a sized dialog titled with its name, its sections in pill tabs:
+ * Overview, Capabilities and Advanced. The footer holds the model's actions: Use in Chat, Delete
+ * for a cache entry, and the Run / Stop pill. Everything that is an opaque identifier, a raw
+ * server reason or an internal counter sits in Advanced, inside the closed Details disclosure,
+ * and is not rendered at all until that is opened.
  */
-export function ModelInspector(props: InspectorProps & { variant: 'pane' } | InspectorProps & { variant: 'drawer'; open: boolean; onClose: () => void }): React.JSX.Element {
-  const title = t(props.locale, 'models.library.details');
-  const body = <InspectorBody {...props} />;
-  if (props.variant === 'pane') return <Inspector title={title}>{body}</Inspector>;
+export function ModelDetailDialog({ entry, profile, state, locale, busy, onAction, onChat, onClose }: DetailProps): React.JSX.Element {
+  const [tab, setTab] = useState<DetailTab>('overview');
+  const tabs = useTabStrip({
+    tabs: [
+      { id: 'overview', label: t(locale, 'models.library.overview') },
+      { id: 'capabilities', label: t(locale, 'models.library.capabilities') },
+      { id: 'advanced', label: t(locale, 'models.detail.advanced') },
+    ],
+    active: tab,
+    onChange: (id) => setTab(id as DetailTab),
+    label: t(locale, 'models.library.details'),
+  });
+  // A pill that the action it started disables (Run turns into a disabled Preparing) drops focus
+  // to <body>, outside the open dialog. Put it back on the pill, or on the dialog's close button
+  // while the pill is still disabled, so the keyboard stays in the dialog. Only the pill's own
+  // loss is handled here: a confirmation opened from the footer returns focus itself.
+  const lastFocused = useRef<string | null>(null);
+  useEffect(() => {
+    const active = document.activeElement;
+    if ((active !== null && active !== document.body) || (lastFocused.current !== 'models-load' && lastFocused.current !== 'models-unload')) return;
+    const dialog = document.querySelector<HTMLDialogElement>(`dialog[data-testid="${DETAIL_TEST_ID}"]`);
+    if (!dialog?.open || document.querySelector(`dialog[open]:not([data-testid="${DETAIL_TEST_ID}"])`)) return;
+    const pill = dialog.querySelector<HTMLButtonElement>('[data-testid="models-load"], [data-testid="models-unload"]');
+    (pill && !pill.disabled ? pill : dialog.querySelector<HTMLButtonElement>('[data-testid="dialog-close"]'))?.focus();
+  });
+  const footer = (
+    // No box of its own (display: contents): it only notes which footer control last had focus.
+    <span
+      className="models-detail-actions"
+      onFocusCapture={(event) => {
+        lastFocused.current = event.target instanceof HTMLElement ? (event.target.dataset.testid ?? null) : null;
+      }}
+    >
+      <Button data-testid="models-use-chat" disabled={busy || !canChat(state, entry)} onClick={() => onChat(entry)}>
+        {t(locale, 'models.library.chat')}
+      </Button>
+      {entry.identity.source === 'cache' ? (
+        <Button tone="danger" icon="trash" data-testid="models-delete" disabled={busy || !canDelete(state, entry)} onClick={() => onAction('delete', entry)}>
+          {actionVerb(locale, 'delete')}
+        </Button>
+      ) : null}
+      <RunStopPill
+        entry={entry}
+        state={state}
+        locale={locale}
+        busy={busy}
+        runTestId="models-load"
+        stopTestId="models-unload"
+        onRun={() => onAction('load', entry)}
+        onStop={() => onAction('unload', entry)}
+      />
+    </span>
+  );
   return (
-    <Drawer open={props.open} onClose={props.onClose} title={title} closeLabel={t(props.locale, 'common.close')} testId="models-inspector-drawer" width="medium" side="end">
-      {body}
-    </Drawer>
+    <Dialog open title={entry.identity.display_name} size="medium" tabs={tabs} footer={footer} onClose={onClose} closeLabel={t(locale, 'common.close')} testId={DETAIL_TEST_ID}>
+      <div className="models-detail">
+        {tab === 'overview' ? <DetailOverview entry={entry} state={state} locale={locale} /> : null}
+        {tab === 'capabilities' ? <DetailCapabilities entry={entry} locale={locale} /> : null}
+        {tab === 'advanced' ? <DetailAdvanced key={entry.identity.id} entry={entry} profile={profile} state={state} locale={locale} /> : null}
+      </div>
+    </Dialog>
   );
 }
 
-function InspectorBody({ entry, profile, state, locale, busy, onAction, onChat }: InspectorProps): React.JSX.Element {
+function DetailOverview({ entry, state, locale }: { entry: CatalogEntry; state: WebUiSnapshot; locale: Locale }): React.JSX.Element {
   const m = entry.metadata;
   const runtime = state.runtimes.get(entry.identity.id);
   const context = runtime?.revision === entry.identity.revision ? runtime.settings.effective.ctx_size : null;
@@ -47,35 +108,16 @@ function InspectorBody({ entry, profile, state, locale, busy, onAction, onChat }
     [t(locale, 'models.library.architecture'), m.architecture ?? t(locale, 'models.library.unknown')],
     [t(locale, 'models.library.size'), bytes(m.disk_bytes, locale)],
     [t(locale, 'models.library.quantization'), quantizationValue(entry) ?? t(locale, 'models.library.unknown')],
-    // An unloaded model's runtime keeps its revision but reports ctx_size 0: no context, not zero.
+    // A stopped model's runtime keeps its revision but reports ctx_size 0: no context, not zero.
     ...(typeof context === 'number' && context > 0 ? [[t(locale, 'models.library.context'), context.toLocaleString(locale)] as [string, string]] : []),
     ...(m.memory_estimate_bytes !== null ? [[t(locale, 'models.library.memory'), bytes(m.memory_estimate_bytes, locale)] as [string, string]] : []),
     [t(locale, 'models.library.support'), t(locale, m.support.architecturally_supported ? 'models.library.supported' : 'models.library.unsupported')],
     [t(locale, 'models.library.files'), t(locale, entry.complete ? 'models.library.complete' : 'models.library.incomplete')],
     [t(locale, 'models.library.backend'), bool(m.support.runnable_on_backend)],
   ];
-  const tasks = [...new Map(entry.capabilities.map((cap) => [cap.task, cap])).values()];
   return (
-    <div className="models-inspector">
-      <h3 className="models-inspector-name">{entry.identity.display_name}</h3>
+    <>
       <StatusBadge state={entry.lifecycle.state}>{lifecycleLabel(locale, entry.lifecycle.state)}</StatusBadge>
-      <div className="button-row">
-        <Button data-testid="models-load" disabled={busy || !canLoad(state, entry)} onClick={() => onAction('load', entry)}>
-          {t(locale, 'models.load')}
-        </Button>
-        <Button data-testid="models-use-chat" disabled={busy || !canChat(state, entry)} onClick={() => onChat(entry)}>
-          {t(locale, 'models.library.chat')}
-        </Button>
-        <Button data-testid="models-unload" disabled={busy || !canUnload(state, entry)} onClick={() => onAction('unload', entry)}>
-          {t(locale, 'models.unload')}
-        </Button>
-        {entry.identity.source === 'cache' ? (
-          <Button tone="danger" data-testid="models-delete" disabled={busy || !canDelete(state, entry)} onClick={() => onAction('delete', entry)}>
-            {t(locale, 'models.library.delete')}
-          </Button>
-        ) : null}
-      </div>
-      <h4>{t(locale, 'models.library.overview')}</h4>
       <dl className="models-overview">
         {overview.map(([label, value]) => (
           <React.Fragment key={label}>
@@ -84,20 +126,24 @@ function InspectorBody({ entry, profile, state, locale, busy, onAction, onChat }
           </React.Fragment>
         ))}
       </dl>
-      <h4>{t(locale, 'models.library.capabilities')}</h4>
-      <ul className="models-capabilities">
-        {tasks.map((cap) => (
-          <li key={cap.task}>
-            <Badge tone={cap.available ? 'neutral' : 'warning'}>{taskLabel(locale, cap.task)}</Badge>
-          </li>
-        ))}
-      </ul>
-      <InspectorDetails key={entry.identity.id} entry={entry} profile={profile} state={state} locale={locale} />
-    </div>
+    </>
   );
 }
 
-function InspectorDetails({ entry, profile, state, locale }: { entry: CatalogEntry; profile: LoadProfile; state: WebUiSnapshot; locale: Locale }): React.JSX.Element {
+function DetailCapabilities({ entry, locale }: { entry: CatalogEntry; locale: Locale }): React.JSX.Element {
+  const tasks = [...new Map(entry.capabilities.map((cap) => [cap.task, cap])).values()];
+  return (
+    <ul className="models-capabilities">
+      {tasks.map((cap) => (
+        <li key={cap.task}>
+          <Badge tone={cap.available ? 'neutral' : 'warning'}>{taskLabel(locale, cap.task)}</Badge>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function DetailAdvanced({ entry, profile, state, locale }: { entry: CatalogEntry; profile: LoadProfile; state: WebUiSnapshot; locale: Locale }): React.JSX.Element {
   // Controlled so the content mounts only while open: ids and reasons are not in the document otherwise.
   const [open, setOpen] = useState(false);
   const m = entry.metadata;
@@ -147,7 +193,7 @@ function InspectorDetails({ entry, profile, state, locale }: { entry: CatalogEnt
           ) : null}
           {Object.keys(profile).length ? <NextLoadProfile locale={locale} /> : null}
           {!canChat(state, entry) ? <p>{t(locale, 'models.library.chat_reason')}</p> : null}
-          <h5>{t(locale, 'models.library.reasons')}</h5>
+          <h3>{t(locale, 'models.library.reasons')}</h3>
           <p>{t(locale, 'models.library.tested_help')}</p>
           <ul>
             {reasons.map((reason) => (
@@ -158,7 +204,7 @@ function InspectorDetails({ entry, profile, state, locale }: { entry: CatalogEnt
           </ul>
           {!entry.removal.eligible && (entry.removal.reason || entry.removal.instructions) ? (
             <>
-              <h5>{t(locale, 'models.library.removal')}</h5>
+              <h3>{t(locale, 'models.library.removal')}</h3>
               <p className="models-wrap">
                 {entry.removal.reason} {entry.removal.instructions}
               </p>
@@ -166,7 +212,7 @@ function InspectorDetails({ entry, profile, state, locale }: { entry: CatalogEnt
           ) : null}
           {unavailable.length ? (
             <>
-              <h5>{t(locale, 'models.library.server_actions')}</h5>
+              <h3>{t(locale, 'models.library.server_actions')}</h3>
               <ul>
                 {unavailable.map(([name, action]) => (
                   <li key={name} className="models-wrap">
@@ -176,7 +222,7 @@ function InspectorDetails({ entry, profile, state, locale }: { entry: CatalogEnt
               </ul>
             </>
           ) : null}
-          <h5>{t(locale, 'models.library.roots')}</h5>
+          <h3>{t(locale, 'models.library.roots')}</h3>
           <RootsList state={state} locale={locale} />
           <RootsHelp locale={locale} />
           <p>

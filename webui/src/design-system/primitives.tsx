@@ -24,3 +24,5 @@ export { Card, PageHeader, PageLayout, SmoothHeight } from './common-layout';
 export { Badge, CountBadge, StatCard, StatCardRow, StatSummary, Timestamp } from './common-data';
 export { Field, Dialog, ConfirmDialog, useConfirm, Inspector, StaticTable, DenseList, AuthGate, LoginView, SchemaMismatchView, Toggle } from './local-components';
 export type { ConfirmDialogProps, ConfirmRequest, DialogProps, DialogSize, DialogTabs } from './local-components';
+export { OverflowMenu } from './common-menu';
+export type { OverflowMenuItem } from './common-menu';

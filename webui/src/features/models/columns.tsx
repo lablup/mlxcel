@@ -3,18 +3,21 @@
 import React from 'react';
 import type { CatalogEntry, Operation, WebUiSnapshot } from '../../api/types';
 import {
+  actionVerb,
   Badge,
   Button,
   IconButton,
+  OverflowMenu,
   ProgressBar,
   ROW_PRIMARY_CLASS,
   StatusBadge,
   type DataTableColumn,
+  type OverflowMenuItem,
 } from '../../design-system/primitives';
 import { t, type Locale } from '../../i18n/catalog';
 import { lifecycleLabel } from '../../provider-surfaces';
 import type { Confirmation } from './dialogs';
-import type { ModelAction } from './inspector';
+import type { ModelAction } from './detail-dialog';
 import { downloadBadgeState, downloadStateLabel, isolate, taskLabel } from './labels';
 import {
   allowed,
@@ -22,7 +25,6 @@ import {
   canChat,
   canDelete,
   canLoad,
-  canUnload,
   capacityFailed,
   compareEntries,
   current,
@@ -32,6 +34,7 @@ import {
   type InventorySort,
 } from './policy';
 import type { RegisterRowControl } from './row-focus';
+import { RunStopPill } from './run-stop';
 
 /** A library row: a catalog entry, or a download that has no entry yet (in flight, failed or cancelled). */
 export type LibraryRow = { kind: 'model'; entry: CatalogEntry } | { kind: 'download'; op: Operation };
@@ -63,7 +66,7 @@ const own = (run: () => void) => (event: React.MouseEvent<HTMLButtonElement>): v
   run();
 };
 
-const ACTIONS_COLUMN_WIDTH = 248;
+const ACTIONS_COLUMN_WIDTH = 184;
 
 export function libraryColumns(context: LibraryColumnsContext): DataTableColumn<LibraryRow>[] {
   const {
@@ -91,30 +94,37 @@ export function libraryColumns(context: LibraryColumnsContext): DataTableColumn<
   const modelActions = (entry: CatalogEntry): React.ReactNode => {
     // Isolated: a name holding bidi controls (U+202E) must not reorder the words around it.
     const name = isolate(entry.identity.display_name);
+    // The row's one pill is Run / Preparing / Stop; everything else it can do is in its overflow
+    // menu. Stop follows the lifecycle, not chat: a running embedding, rerank or transcription
+    // model is stopped from its row too.
+    const menu: OverflowMenuItem[] = [
+      ...(canChat(state, entry)
+        ? [{ id: 'chat', label: t(locale, 'models.library.chat'), disabled: busy, onSelect: () => openChat(entry), testId: 'models-row-chat' }]
+        : []),
+      ...(!readOnly && capacityFailed(state, entry.identity.id)
+        ? [{ id: 'capacity', label: t(locale, 'models.library.load_evict'), disabled: busy || !canLoad(state, entry), onSelect: () => openCapacity(entry), testId: 'models-row-capacity' }]
+        : []),
+      ...(!readOnly && entry.identity.source === 'cache'
+        ? [{ id: 'delete', label: actionVerb(locale, 'delete'), destructive: true, disabled: busy || !canDelete(state, entry), onSelect: () => openAction('delete', entry, 'row'), testId: 'models-row-delete' }]
+        : []),
+    ];
     return (
       <div className="models-row-actions">
-        {canChat(state, entry) ? (
-          <Button tone="primary" data-testid="models-row-chat" aria-label={t(locale, 'models.library.chat_named', { name })} disabled={busy} onClick={own(() => openChat(entry))} ref={register(entry.identity.id, 'chat')}>
-            {t(locale, 'models.library.chat')}
-          </Button>
-        ) : null}
-        {/* Unload follows the lifecycle, not chat: a Ready embedding, rerank or transcription model is
-            released from its row too. Every other state keeps Load in place, disabled until the entry
-            can load, so a loading, draining or unloading row cannot submit twice. */}
-        {readOnly ? null : entry.lifecycle.state === 'ready' ? (
-          <Button key="unload" data-testid="models-row-unload" aria-label={t(locale, 'models.library.unload_named', { name })} disabled={busy || !canUnload(state, entry)} onClick={own(() => openAction('unload', entry, 'row'))} ref={register(entry.identity.id, 'unload')}>
-            {t(locale, 'models.unload')}
-          </Button>
-        ) : (
-          <Button key="load" data-testid="models-row-load" aria-label={t(locale, 'models.library.load_named', { name })} disabled={busy || !canLoad(state, entry)} onClick={own(() => openAction('load', entry, 'row'))} ref={register(entry.identity.id, 'load')}>
-            {t(locale, 'models.load')}
-          </Button>
+        {readOnly ? null : (
+          <RunStopPill
+            entry={entry}
+            state={state}
+            locale={locale}
+            busy={busy}
+            named
+            runTestId="models-row-load"
+            stopTestId="models-row-unload"
+            onRun={() => openAction('load', entry, 'row')}
+            onStop={() => openAction('unload', entry, 'row')}
+            onClick={own}
+            register={(slot) => register(entry.identity.id, slot)}
+          />
         )}
-        {!readOnly && capacityFailed(state, entry.identity.id) ? (
-          <Button data-testid="models-row-capacity" aria-label={t(locale, 'models.library.load_evict_named', { name })} disabled={busy || !canLoad(state, entry)} onClick={own(() => openCapacity(entry))}>
-            {t(locale, 'models.library.load_evict')}
-          </Button>
-        ) : null}
         <IconButton
           icon="info"
           label={t(locale, 'models.library.inspect', { name })}
@@ -122,16 +132,7 @@ export function libraryColumns(context: LibraryColumnsContext): DataTableColumn<
           onClick={own(() => inspect(entry))}
           ref={register(entry.identity.id, 'inspect')}
         />
-        {!readOnly && entry.identity.source === 'cache' ? (
-          <IconButton
-            icon="trash"
-            tone="danger"
-            label={t(locale, 'models.library.delete_named', { name })}
-            data-testid="models-row-delete"
-            disabled={busy || !canDelete(state, entry)}
-            onClick={own(() => openAction('delete', entry, 'row'))}
-          />
-        ) : null}
+        <OverflowMenu label={t(locale, 'models.library.more_named', { name })} items={menu} testId="models-row-more" />
       </div>
     );
   };
@@ -249,8 +250,8 @@ export function libraryColumns(context: LibraryColumnsContext): DataTableColumn<
       id: 'actions',
       header: t(locale, 'models.library.actions'),
       noResize: true,
-      // Wide enough for a ready row's Use in Chat, Unload, Inspect and Delete on one line; a
-      // longer set wraps inside the cell instead of truncating a label.
+      // Wide enough for a row's pill (the longest is Korean Preparing), Inspect and the overflow
+      // menu on one line; a longer set wraps inside the cell instead of truncating a label.
       fixedWidth: ACTIONS_COLUMN_WIDTH,
       className: 'models-col-actions',
       render: (row) => (row.kind === 'download' ? downloadActions(row.op) : modelActions(row.entry)),
