@@ -3820,6 +3820,7 @@ const FAMILY_ORDER: &[&str] = &[
     "Aleph Alpha",
     "RWKV",
     "Z1T",
+    "Spark",
     "BitNet",
     "Speech-to-text",
     "Text-to-speech",
