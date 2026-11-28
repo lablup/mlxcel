@@ -192,6 +192,17 @@ resize_checks = {
     "crop_upscale_64x96_first_row": small[0, :8].reshape(-1).tolist(),
 }
 
+# Upstream's log-mel features of the speech clip at a few frames, so the
+# front end is pinned below the saturated speech answers.
+from mlx_vlm.models.d1_omni.audio import waveform as d1_waveform
+
+mel, _, _ = model.audio.frontend([d1_waveform(speech)])
+mel = np.array(mel[0].astype(mx.float32))
+speech_mel = {
+    "frames": int(mel.shape[0]),
+    "rows": {str(t): mel[t].tolist() for t in (0, 100, 500, 1042)},
+}
+
 image_prefix = model.vision([cats])
 audio_prefix = model.audio(speech)[0]
 mx.eval(image_prefix, audio_prefix)
@@ -293,6 +304,7 @@ fixture = {
     "layouts": layouts,
     "resize": resize_checks,
     "prefixes": prefixes,
+    "speech_mel": speech_mel,
     "requests": requests,
     "exclusivity_error": exclusivity,
 }

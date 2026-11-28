@@ -15,9 +15,11 @@
 //! d1-omni audio clip handling and weight mapping.
 
 use mlxcel_core::weights::WeightMap;
+
+use crate::audio::nemotron_h_nano_omni::NemotronOmniFeatureExtractor;
 use serde_json::json;
 
-use super::super::mod_tests::{published_config, speech};
+use super::super::mod_tests::{fixture, published_config, speech};
 use super::{MAX_SECONDS, MIN_SAMPLES, SAMPLE_RATE, encoder_config, sanitize_audio, waveform};
 
 #[test]
@@ -52,7 +54,6 @@ fn encoder_config_maps_the_nemo_fields() {
 /// Nemotron default frames it `(len + n_fft) / hop` times.
 #[test]
 fn the_front_end_frames_like_mlx_audio() {
-    use crate::audio::nemotron_h_nano_omni::NemotronOmniFeatureExtractor;
     let config = encoder_config(&published_config()["audio_config"]);
     let clip = waveform(&speech());
     let (_, ours) = NemotronOmniFeatureExtractor::new(&config)
@@ -61,6 +62,35 @@ fn the_front_end_frames_like_mlx_audio() {
     assert_eq!(ours, 1 + clip.len() / 160);
     let (_, shared) = NemotronOmniFeatureExtractor::new(&config).extract_clip(&clip);
     assert_eq!(shared, (clip.len() + 512) / 160);
+}
+
+/// The log-mel features of the speech clip match upstream's (mlx-vlm on
+/// mlx-audio, f32) to 1e-3 at the pinned frames; measured 7.8e-5 over the
+/// whole clip. With the shared periodic Hann window they are off by up to
+/// 0.15, which the saturated speech answers alone would not show.
+#[test]
+fn speech_log_mel_matches_upstream() {
+    let fixture = fixture();
+    let expected = &fixture["speech_mel"];
+    let config = encoder_config(&published_config()["audio_config"]);
+    let (features, frames) = NemotronOmniFeatureExtractor::new(&config)
+        .with_mlx_audio_stft()
+        .extract_clip(&waveform(&speech()));
+    assert_eq!(frames as u64, expected["frames"].as_u64().expect("frames"));
+    let mut gap = 0.0f32;
+    for (frame, row) in expected["rows"].as_object().expect("rows") {
+        let t: usize = frame.parse().expect("frame index");
+        for (bin, want) in row.as_array().expect("row").iter().enumerate() {
+            let ours = features[t * 128 + bin];
+            let diff = (ours - want.as_f64().expect("number") as f32).abs();
+            assert!(
+                diff <= 1e-3,
+                "frame {t} bin {bin}: {ours} vs upstream {want}"
+            );
+            gap = gap.max(diff);
+        }
+    }
+    eprintln!("speech log-mel: largest gap to mlx-vlm {gap:.3e}");
 }
 
 fn shape(weights: &WeightMap, key: &str) -> Vec<i32> {

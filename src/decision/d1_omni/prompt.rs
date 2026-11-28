@@ -225,7 +225,7 @@ pub(crate) fn render_options(question: &Question, prefix: Prefix) -> Vec<String>
                 .into_iter()
                 .enumerate()
                 .map(|(index, (label, value))| {
-                    let described = (!is_blank(value)).then(|| value).flatten();
+                    let described = value.filter(|v| !is_blank(Some(v)));
                     match (prefix, described) {
                         (Prefix::Audio, Some(value)) => {
                             format!("option_{index:03}: {}", render_criterion(value))

@@ -18,7 +18,9 @@
 //! the dtype of its inputs with upstream's rounding points.
 //!
 //! Used by: the Clef joint schema head (`clef_head.rs`, `clef_layers.rs`)
-//! and the marker decision head (`marker_head.rs`, read by Laya).
+//! and the marker decision head (`marker_head.rs`, read by Laya and
+//! d1-omni); `gelu` and `LAYER_NORM_EPS` also by the d1-omni audio adapter
+//! (`d1_omni/audio.rs`).
 
 use std::collections::HashMap;
 
