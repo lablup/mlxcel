@@ -50,7 +50,7 @@ One run per cell; timings are from a loaded host and are not GB10 start-up numbe
 
 - Runtime image size (arm64, local binaries for `sm_121` only): 2.82 GB. The previous run's 2.34 GB copied cuDNN 9 from the 13.0.2 devel image; cuDNN 9.28 from the apt repository adds two sub-libraries and is larger.
 - Shared libraries in the image: CUDA `libcudart.so.13 libcublasLt.so.13 libcublas.so.13 libcufft.so.12 libcusolver.so.12 libcusparse.so.12 libnvJitLink.so.13 libnvrtc.so.13 libnvrtc-builtins.so.13.0`; cuDNN `libcudnn.so.9` and `libcudnn_{adv,cnn,engines_precompiled,engines_runtime_compiled,engines_tensor_ir,ext,graph,heuristic,ops}.so.9`; `libopenblas.so.0 libgfortran.so.5` from the Ubuntu archive; `libc libm libstdc++ libgcc_s libssl libcrypto libz` from chisel slices. The driver libraries (`libcuda.so.1`, `libnvidia-ml.so.1`, `libnvidia-ptxjitcompiler.so.1`) are injected by the toolkit and resolve without an `ldconfig` binary in the image. NCCL is not shipped.
-- `/opt/mlxcel/share/{LICENSE,NOTICE,cuda-packages.txt,copyright}`, the last holding the Debian copyright files of the OpenBLAS packages.
+- `/opt/mlxcel/share/{LICENSE,NOTICE,cuda-packages.txt}` in the image that was run. A review follow-up (commit `3ab35c1f`) then added `/opt/mlxcel/share/copyright` with the Debian copyright files of the OpenBLAS, libgfortran5 and libquadmath0 packages and hardened several build steps; that version was rebuilt to the build cache only (amd64 from v0.9.0-beta.3, arm64 from v0.8.1, both with the same 21 libraries and 23 headers) and was not run on the GPU.
 
 ## License basis
 
@@ -68,10 +68,12 @@ Recorded for owner review; not a legal opinion.
 - `linux/amd64` runtime from the v0.8.1 release zips: builds on the same 26.04 base (glibc 2.43, 21 libraries).
 - The glibc guard is kept: it rejected v0.9.0-beta.3 on a 24.04 base in the first run (`bin/mlxcel needs GLIBC_2.43 but the rootfs provides GLIBC_2.39`).
 
+- The literal combined build, `--platform linux/amd64,linux/arm64 --build-arg MLXCEL_VERSION=v0.8.1`, cache-only, after the review follow-ups: the `runtime` target and the `debug` target both build (amd64 on the 13.5.0 `cudnn-devel` Ubuntu 26.04 base, arm64 on 13.0.2 Ubuntu 24.04).
+
 ## Not measured
 
 - Any amd64 container run and any x86_64 GPU. The amd64 library set comes from `readelf` only and its dlopen set was assumed equal to arm64's; NVRTC 13.5 against the allow-listed headers was not run.
 - The release binaries at run time: every container run used the local `main` build, because no release has #3508, #3509 and #3540 yet.
-- The amd64 debug target and the combined `--platform linux/amd64,linux/arm64` build. The arm64 debug target built (cache-only) from the same local zips but was not loaded or run, so its size is not measured; it is the 13.0.2 `cudnn-devel` image plus `/opt/mlxcel`.
+- Either debug image at run time and its size; both were built to the build cache only.
 - Kernels other than those Qwen3-4B-4bit reaches (scatter, slice update, `gather_gemm`, Hopper `qmm_sm90`) inside the image.
 - A 503 from `/health` (see above), a quiet host, repeated runs per cell.

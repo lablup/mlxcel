@@ -486,9 +486,10 @@ an nvidia/cuda container image; the exact package versions are listed in
   whose supplement makes "the runtime files .so and .dll" distributable.
 
 Both agreements allow these files to be distributed only with an application
-that has material additional functionality, to be accessed only by that
-application, and only for use on systems with NVIDIA GPUs (CUDA EULA 1.1.2 and
-2.1). Your use of them is subject to those agreements.
+that has material additional functionality, and only to be accessed by that
+application (CUDA EULA 1.1.2 and the same distribution requirements in the
+cuDNN license); the CUDA EULA also limits use to systems with NVIDIA GPUs
+(2.1). Your use of them is subject to those agreements.
 
 The runtime target also carries OpenBLAS (BSD-3-Clause) and the GCC Fortran
 and quad-precision math runtime libraries (GPL-3.0 with the GCC Runtime
