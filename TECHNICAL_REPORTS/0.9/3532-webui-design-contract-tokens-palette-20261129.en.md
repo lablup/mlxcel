@@ -80,7 +80,6 @@ Real-binary validation: a release build of `mlxcel-server --webui` with a small 
 - **Primitives still at product sizes.** The page header h1 renders at 24.5 px and weight 700, icons draw at a 2 px stroke, and `--mx-control-height` is not yet bound to Button or Field. #3520 binds these.
 - **Rem-sized product CSS shrinks with the root.** Declarations written in rem outside the token set (for example `.ds-status` at `0.82rem`) now compute 7/8 smaller. Only the chip cap and the select trigger were compensated; other such values were accepted as part of the density change and are covered by the layout and hit-target specs, but not individually reviewed against the contract.
 - **Radius steps remapped, not preserved.** Old reads of `--mx-radius-xs` (8 px) and `--mx-radius-sm` (12 px) now read `--mx-radius-md` (5.25 px) and `--mx-radius-lg` (7 px), so bubbles, fields and focus outlines are visibly tighter. This follows the new ladder by design.
-- **Duplicated sentence in the contract.** The Focus section of `docs/webui/design-system.md` states "The text-field border-color focus is a target, built by later sub-issues of #3526: `components.css` still draws the ring on text fields." twice in a row. It is a text defect introduced by the second commit and worth removing before merge.
 - **Screenshots not in the PR.** The real-binary cases were captured locally but not attached, so a reviewer cannot inspect them from the PR.
 
 ## 6. Learning Points

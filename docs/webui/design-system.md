@@ -72,7 +72,7 @@ The geometry is the same in both schemes, so each layer's color is one `light-da
 
 ## Focus
 
-A focus ring in the accent color (`--mx-focus-ring`, a 2 px ring of `--mx-color-accent`) on every control except text fields, which show a border-color change to the accent instead of a ring (#3526 decision 8, WCAG 2.4.7). The text-field border-color focus is a target, built by later sub-issues of #3526: `components.css` still draws the ring on text fields. The text-field border-color focus is a target, built by later sub-issues of #3526: `components.css` still draws the ring on text fields.
+A focus ring in the accent color (`--mx-focus-ring`, a 2 px ring of `--mx-color-accent`) on every control except text fields, which show a border-color change to the accent instead of a ring (#3526 decision 8, WCAG 2.4.7). The text-field border-color focus is a target, built by later sub-issues of #3526: `components.css` still draws the ring on text fields.
 
 ## Icons
 

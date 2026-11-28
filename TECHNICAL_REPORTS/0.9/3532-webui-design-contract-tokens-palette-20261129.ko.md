@@ -80,7 +80,6 @@ PR 본문 기록: `typecheck`, `lint`, `check:theme-selectors`, `check:themes`, 
 - **프리미티브는 아직 제품 크기.** 페이지 헤더 h1은 24.5 px, 굵기 700으로 렌더링되고, 아이콘은 2 px 선으로 그려지며, `--mx-control-height`는 아직 Button이나 Field에 연결되지 않았습니다. #3520이 연결합니다.
 - **rem으로 쓴 제품 CSS는 루트와 함께 줄어듦.** 토큰 집합 밖에서 rem으로 쓴 선언(예: `0.82rem`인 `.ds-status`)은 이제 7/8로 작게 계산됩니다. 보정한 것은 칩 상한과 select 트리거뿐입니다. 나머지는 밀도 변화의 일부로 받아들였고 레이아웃과 히트 타깃 스펙이 덮지만, 계약과 하나씩 대조하지는 않았습니다.
 - **radius 단계는 보존이 아니라 재매핑.** 기존 `--mx-radius-xs`(8 px)와 `--mx-radius-sm`(12 px) 사용처는 이제 `--mx-radius-md`(5.25 px)와 `--mx-radius-lg`(7 px)를 읽으므로, 말풍선, 필드, focus 외곽선이 눈에 띄게 각집니다. 새 사다리를 따르는 의도된 변화입니다.
-- **계약 문서의 중복 문장.** `docs/webui/design-system.md`의 Focus 섹션에 "The text-field border-color focus is a target, built by later sub-issues of #3526: `components.css` still draws the ring on text fields."가 연달아 두 번 들어가 있습니다. 두 번째 커밋에서 생긴 텍스트 결함이며 머지 전에 지우는 것이 좋습니다.
 - **스크린샷이 PR에 없음.** 실제 바이너리 케이스는 로컬에서 캡처했지만 첨부하지 않아서, 리뷰어가 PR에서 직접 확인할 수 없습니다.
 
 ## 6. 학습 포인트
