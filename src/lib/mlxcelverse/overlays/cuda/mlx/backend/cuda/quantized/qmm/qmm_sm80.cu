@@ -2,15 +2,15 @@
 // Patched by mlxcel.
 // Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/quantized/qmm/qmm_sm80.cu
 // Changes:
-// (1) #637: raise the CTA tile_m cap to 128 on consumer Blackwell
-//     (sm_120/121) for large-M prefill shapes (mlxcel_tile_m_cap), alongside
-//     upstream's own 128-row choice (use_128_row_tiles, ml-explore/mlx#4851),
-//     with MLXCEL_QMM_TILE_{M,N,K} env overrides applied to the launched tile
-//     only (apply_tile_override), under a module name of their own;
+// (1) MLXCEL_QMM_TILE_{M,N,K} env overrides (the #637 spike's escape hatch,
+//     also written by `mlxcel tune`) applied to the launched tile only
+//     (apply_tile_override), under a module name of their own. The CTA tile_m
+//     cap itself is upstream's (`large_tiles ? 128 : 64`): #637's 128 cap on
+//     sm_120/121 was dropped at this pin, because after ml-explore/mlx#4851 it
+//     no longer sped up 2048- or 8192-token prefill on GB10 (lablup/mlxcel#3517);
 // (2) #910: bump the JIT module name to "qmm_sm80_r2" so PTX caches compiled
 //     from the pre-fix device/qmm_sm80.cuh (shared-memory epilogue race) are
 //     never reused (the cache is keyed by module name only, not source hash).
-//     The gather module carries the same marker for #4851's 128-row kernel.
 
 #include "mlx/backend/cuda/device/qmm_sm80.cuh"
 
@@ -33,18 +33,6 @@ inline auto make_cta_tiler(int m, int group_size, int tile_m_max) {
   int tile_n = 128;
   int tile_k = std::max(64, group_size);
   return cute::make_shape(tile_m, tile_n, tile_k);
-}
-
-// #637 (mlxcel overlay): on consumer Blackwell (sm_120/121, cc major >= 12)
-// a 128-row CTA tile fills the SMs far better for large-M (prefill / batched)
-// shapes; the upstream Ampere cap of 64 leaves them underutilized there (ncu:
-// ~35-47% SM throughput). Measured on GB10 before ml-explore/mlx#4851: +38%
-// prefill @8192 on llama-3.1-8b-4bit and +31% on qwen2.5-7b-4bit,
-// greedy-parity identical, no decode regression (decode m=1 takes the qmv path
-// and never reaches here). Other architectures keep upstream's choice: 64, or
-// 128 where `use_128_row_tiles` (#4851) picks it.
-inline int mlxcel_tile_m_cap(cu::Device& device) {
-  return device.compute_capability_major() >= 12 ? 128 : 64;
 }
 
 // Optional env overrides retained as a tuning / escape hatch (#637 spike;
@@ -134,21 +122,15 @@ void qmm_sm80(
   auto tile_override = qmm_tile_override();
   bool large_tiles = !lhs_indices && !rhs_indices &&
       use_128_row_tiles(m, n, k, l, encoder.device());
-  int tile_m_max = large_tiles ? 128 : mlxcel_tile_m_cap(encoder.device());
   auto cta_tiler = apply_tile_override(
-      make_cta_tiler(m, group_size, tile_m_max), tile_override);
+      make_cta_tiler(m, group_size, large_tiles ? 128 : 64), tile_override);
   int tile_m = cute::size<0>(cta_tiler);
   // An overridden tile can have any shape, so its module carries that one
   // kernel only.
   bool grouped_tiles =
       !tile_override.any() && !lhs_indices && !rhs_indices && tile_m >= 64;
-  // Upstream builds a 128-row kernel only in the grouped module. The #637 cap
-  // also builds one alone, for a gathered call on sm_120/121, and before
-  // #4851 changed that kernel this module was named "m128"; "128p2" (pipeline
-  // depth 2) keeps a PTX cached under the old name from being reused.
   std::string tile_tag = grouped_tiles ? std::string("64_128")
       : tile_override.any()            ? override_tile_tag(cta_tiler)
-      : tile_m == 128                  ? std::string("128p2")
                                        : std::to_string(tile_m);
 
   // [mlxcel #910] The "r2" revision marker invalidates PTX caches compiled
@@ -291,20 +273,13 @@ void gather_qmm_rhs_sm80(
   int group_count = get_quantized_batch_count(w);
   auto tile_override = qmm_tile_override();
   auto cta_tiler = apply_tile_override(
-      make_cta_tiler(m, group_size, mlxcel_tile_m_cap(encoder.device())),
-      tile_override);
+      make_cta_tiler(m, group_size, 64), tile_override);
   std::string tile_tag = tile_override.any()
       ? override_tile_tag(cta_tiler)
       : std::to_string(cute::size<0>(cta_tiler));
 
-  // [mlxcel] The "r2" revision marker invalidates PTX caches compiled before
-  // ml-explore/mlx#4851 changed the 128-row kernel (pipeline depth 2 and a
-  // 1x4 MMA layout). The launcher below sizes shared memory from the current
-  // header, so a cached pre-#4851 m128 module, which sm_120/121 builds by the
-  // #637 cap above, would run with the wrong shared-memory size.
-
   std::string module_name = fmt::format(
-      "gather_qmm_rhs_sm80_r2_tn_{}_m{}_b{}_g{}_{}",
+      "gather_qmm_rhs_sm80_tn_{}_m{}_b{}_g{}_{}",
       dtype_to_string(x.dtype()),
       tile_tag,
       bits,
