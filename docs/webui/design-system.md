@@ -94,9 +94,10 @@ A focus ring in the accent color (`--mx-focus-ring`, a 2 px ring of `--mx-color-
 |---|---|---|
 | Sidebar | 200 px (`--mx-shell-sidebar-width`) | Collapses to a 64 px icon rail (`--mx-shell-rail-width`). |
 | Header | 52 px (`--mx-shell-header-height`) | The route's title and actions, then the shell's own actions. |
-| Status bar | 28 px (`--mx-shell-status-height`) | Fixed along the bottom edge. 44 px below 1024 px. |
+| Status bar | 28 px (`--mx-shell-status-height`) | Fixed along the bottom edge. 44 px below 1024 px (the same token). |
 
 - Each size includes the one-pixel hairline (border secondary) between the region and the content.
+- The header is sticky and the status bar fixed, so the document sets `scroll-padding-block` to their heights: a control scrolled to by focus or by a link stays clear of both.
 - The header and the status bar are minimum heights: at 200% text or below 320 px their content wraps and the bar grows; it never clips.
 - The route title is heading 3 (1.25 rem, weight 600) on one line. The route's actions sit beside it. When title and actions are wider than the header, all of the route's actions fold into one overflow menu behind a horizontal ellipsis ("More actions"), and they return once the header is as wide as they need. A field among the actions shows no label above it in the bar (the label stays its accessible name) and shows it again inside the menu.
 - Below 1024 px (the compact layout): the sidebar is the mobile navigation drawer, header controls are 44 px targets, and the status bar shows one item, 44 px tall so that it meets the hit-target floor: the reachability with its recovery action while the server is not live, otherwise the running models.
@@ -120,6 +121,7 @@ Dialogs replace the side drawers and the inspector column. The primitive is `Dia
 - Pill tabs (`tabs`, from `useTabStrip`) sit between the title and the body; the body is then the active tab's panel.
 - The body and the footer are slots that own their padding. Only the body scrolls (`scrollbar-gutter: stable`); the title, the tabs and the footer stay in place.
 - Focus moves into the dialog when it opens, stays inside it, and returns to the opener when it closes: to the opener, else to an open Drawer's close button, else to the route's title.
+- A body that scrolls is a keyboard stop of its own (and, without tabs, a region named by the title), so it can be scrolled when nothing inside it takes focus; a body that fits is neither.
 - A confirmation is `ConfirmDialog`, a small dialog with its two actions in the footer.
 
 ## Buttons

@@ -90,6 +90,9 @@ for (const width of [390, 1440]) {
     await expect(page.getByRole('dialog')).toBeVisible(); await page.keyboard.press('Escape');
     await expect(page.getByRole('dialog')).toBeHidden();
     await expect(page.getByRole('button', { name: 'Reset request defaults…', exact: true })).toBeFocused();
+    // The page is scrolled to its end here. axe's target-size counts a control that is half under the sticky
+    // header as obscured by the header's buttons, at whatever offset the scroll happened to stop; measure from the top.
+    await page.evaluate(() => window.scrollTo(0, 0));
     await expectAxeClean(page); await expectSafeLayout(page);
     await page.getByTestId('toolbar-logout').click();
     await expect(page.getByRole('heading', { name: 'Generation · next request' })).toBeVisible();

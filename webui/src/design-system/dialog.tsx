@@ -50,6 +50,32 @@ export function Dialog(props: DialogProps): React.JSX.Element {
   const closingFromProp = useRef(false);
   const onCloseRef = useRef(props.onClose);
   onCloseRef.current = props.onClose;
+  const body = useRef<HTMLDivElement>(null);
+  const tabbed = props.tabs !== undefined;
+
+  // A body that scrolls is a keyboard stop of its own, so it can be scrolled when nothing inside
+  // it takes focus (axe scrollable-region-focusable); without tabs it is then a region named by
+  // the title. A body that fits gets neither. It keeps its stop while it has focus, since
+  // removing it would drop focus to <body>.
+  useEffect(() => {
+    const element = body.current;
+    if (!element || !props.open) return;
+    const apply = (): void => {
+      if (element.scrollHeight > element.clientHeight + 1) {
+        element.tabIndex = 0;
+        if (!tabbed) { element.setAttribute('role', 'region'); element.setAttribute('aria-labelledby', titleId); }
+      } else if (document.activeElement !== element) {
+        element.removeAttribute('tabindex');
+        if (!tabbed) { element.removeAttribute('role'); element.removeAttribute('aria-labelledby'); }
+      }
+    };
+    apply();
+    const mutations = new MutationObserver(apply);
+    mutations.observe(element, { childList: true, subtree: true, characterData: true });
+    const resizes = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(apply);
+    resizes?.observe(element);
+    return () => { mutations.disconnect(); resizes?.disconnect(); };
+  }, [props.open, tabbed, titleId]);
 
   // Escape closes the dialog through Astryx's layer stack, like a user-initiated close.
   const dismiss = useCallback(() => ref.current?.close(), []);
@@ -116,8 +142,7 @@ export function Dialog(props: DialogProps): React.JSX.Element {
         <IconButton label={props.closeLabel ?? libraryClose} icon="close" onClick={() => { const target = previousFocus.current; closingFromProp.current = true; onCloseRef.current(); ref.current?.close(); window.setTimeout(() => { const dialog = ref.current; if (dialog) restoreModalFocus(dialog, target); }, 0); }} data-testid="dialog-close" />
       </header>
       {props.tabs ? <div className="ds-dialog__tabs">{props.tabs.strip}</div> : null}
-      {/* A scrolling body with no focusable content is a keyboard stop of its own, so it can be scrolled. */}
-      <div className="ds-dialog__body" {...props.tabs?.panelProps}>{props.children}</div>
+      <div className="ds-dialog__body" ref={body} {...props.tabs?.panelProps}>{props.children}</div>
       {props.footer ? <footer className="ds-dialog__footer">{props.footer}</footer> : null}
     </dialog>
   );

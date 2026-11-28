@@ -151,7 +151,10 @@ const REACHABILITY_KEYS: Readonly<Record<ShellReachability['kind'], StringKey>> 
  */
 export function shellReachability(locale: Locale, snapshot: WebUiSnapshot, recover: { readonly retry: () => void; readonly signIn: () => void; readonly reload: () => void }): ShellReachability {
   const phase = snapshot.connection;
-  const kind = snapshot.auth.status === 'signed-out' ? 'signed-out' : REACHABILITY[phase];
+  // A session that answers but has not delivered its catalog yet is still being reached: the
+  // bar says so and offers Retry, so no state of it is left without a recovery action.
+  const reached = REACHABILITY[phase] === 'live' && snapshot.catalogSequence === null ? 'connecting' : REACHABILITY[phase];
+  const kind = snapshot.auth.status === 'signed-out' ? 'signed-out' : reached;
   const base = { kind, phase, text: t(locale, REACHABILITY_KEYS[kind]), title: connectionFooterLabel(locale, snapshot) };
   if (kind === 'live') return base;
   if (kind === 'signed-out' || kind === 'unauthorized') return { ...base, recovery: { label: t(locale, 'common.enter_key'), onRecover: recover.signIn } };

@@ -76,6 +76,7 @@ export type StatusBarState = 'loading' | 'ready' | 'empty' | 'partial' | 'stale'
 export function statusBarState(reachability: ReachabilityKind, models: ReadonlyArray<ShellLoadedModel> | null, throughput: ShellThroughput['state']): StatusBarState {
   if (reachability === 'offline' || reachability === 'stale' || reachability === 'error') return reachability;
   if (reachability === 'unauthorized' || reachability === 'signed-out') return 'unauthorized';
+  // App derives `connecting` whenever a signed-in session does not know the models yet, so `loading` always carries Retry.
   if (reachability === 'connecting' || models === null) return 'loading';
   if (models.length === 0) return 'empty';
   return throughput === 'unavailable' ? 'partial' : 'ready';

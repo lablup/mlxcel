@@ -228,6 +228,8 @@ describe('status bar data', () => {
     expect(shellReachability('en', initialSnapshot(), recover)).toMatchObject({ kind: 'signed-out', text: 'No session key', recovery: { label: 'Enter key' } });
     expect(at('streaming')).toMatchObject({ kind: 'live', text: 'Server reachable' });
     expect(at('streaming').recovery).toBeUndefined();
+    // A session that answers before its catalog has arrived is still being reached, and keeps Retry.
+    expect(shellReachability('en', { ...observed([]), connection: 'ready', catalogSequence: null }, recover)).toMatchObject({ kind: 'connecting', text: 'Reaching server', recovery: { label: 'Retry' } });
     for (const phase of ['bootstrapping', 'offline', 'stale', 'error'] as const) {
       const reachability = at(phase);
       expect(reachability.recovery?.label, phase).toBe('Retry');

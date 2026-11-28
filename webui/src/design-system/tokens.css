@@ -80,6 +80,8 @@
 @media (prefers-contrast: more) { :root:not([data-high-contrast="off"]) { --color-border: currentColor; --mx-material-glass-bg: var(--color-background-surface); --color-overlay-hover: color-mix(in srgb, var(--color-text-accent) 30%, transparent); } }
 @media (prefers-reduced-transparency: reduce) { :root[data-theme] { --mx-material-glass-bg: var(--color-background-surface); } }
 @media (prefers-reduced-motion: reduce) { :root { --mx-motion-fast: 1ms; --mx-motion-mid: 1ms; --mx-motion-theme: 1ms; --mx-motion-rise: 0px; --mx-button-press-transform: none; } }
+/* Compact layout, below 1024 px: the status bar shows one item, a 44 px hit target. Declared here, after the base value, so everything that takes the bar's height off the viewport follows it. */
+@media (width < 1024px) { :root { --mx-shell-status-height: 44px; } }
 :root[data-reduce-motion="true"] { --mx-motion-fast: 1ms; --mx-motion-mid: 1ms; --mx-motion-theme: 1ms; --mx-motion-rise: 0px; --mx-button-press-transform: none; }
 /* 200% of the browser default (32 px): 2.29 times the 14 px root, so the case is stricter than doubling the product root. */
 :root[data-test-text-scale="200"] { font-size: 200%; }

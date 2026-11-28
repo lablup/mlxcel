@@ -56,6 +56,7 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 .ds-dialog__header h2 { min-width: 0; margin: 0; font-size: var(--text-body-size); font-weight: 600; line-height: 1.5715; overflow-wrap: anywhere; }
 .ds-dialog__tabs { flex: none; padding: var(--mx-padding-1) var(--mx-padding-6) var(--mx-padding-2); }
 .ds-dialog__body { flex: 1 1 auto; min-height: 0; overflow: auto; scrollbar-gutter: stable; padding: var(--mx-padding-2) var(--mx-padding-6) var(--mx-padding-6); }
+.ds-dialog__body:focus-visible { outline: 2px solid var(--mx-color-accent); outline-offset: -2px; }
 .ds-dialog__body > :first-child { margin-top: 0; }
 .ds-dialog__body > :last-child { margin-bottom: 0; }
 .ds-dialog__footer { flex: none; display: flex; flex-wrap: wrap; align-items: stretch; justify-content: flex-end; gap: var(--mx-gap-2); padding: var(--mx-padding-2) var(--mx-padding-6) var(--mx-padding-4); }

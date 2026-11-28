@@ -84,9 +84,12 @@ for (const theme of ['light', 'dark'] as const) {
       await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click();
       await expect(sidebar).toHaveAttribute('data-collapsed', 'true');
       await expect.poll(async () => Math.round((await sidebar.boundingBox())?.width ?? 0)).toBeLessThanOrEqual(64);
+      // SideNav plays its rail motion over an inert copy of the content area, placed through CSSOM; the copy is gone once the motion ends.
+      await expect(page.locator('div[aria-hidden="true"][inert]')).toHaveCount(0);
       await expectSafeLayout(page); await expectAxeClean(page);
       await page.getByRole('button', { name: 'Expand sidebar', exact: true }).click();
       await expect(sidebar).toHaveAttribute('data-collapsed', 'false');
+      await expect(page.locator('div[aria-hidden="true"][inert]')).toHaveCount(0);
     }
     // The shared Tooltip is an Astryx popover placed with CSS anchor positioning (its slide rules
     // come from the linked astryx-layer-slide-rules.css, never an inserted <style>). Keyboard focus shows it.

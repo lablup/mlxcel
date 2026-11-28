@@ -1,6 +1,7 @@
 /* Copyright 2025-2026 Lablup Inc. Licensed under the Apache License, Version 2.0. */
 * { box-sizing: border-box; }
-html { background: var(--color-background-body); color: var(--color-text-primary); }
+/* The header is sticky and the status bar fixed: a control scrolled to by focus or by a link stays clear of both (WCAG 2.2 SC 2.4.11). */
+html { background: var(--color-background-body); color: var(--color-text-primary); scroll-padding-block: var(--mx-shell-header-height) var(--mx-shell-status-height); }
 /* No min-width: the layout holds down to 195 CSS px (a 390 px window at 200 percent zoom). */
 body { margin: 0; min-height: 100vh; background: var(--color-background-body); }
 a { color: inherit; text-decoration: none; }
@@ -18,8 +19,9 @@ button { cursor: pointer; }
 .app-shell div:has(> .astryx-app-shell-sidenav) { height: calc(100dvh - var(--_app-shell-header-height, var(--mx-shell-header-height)) - var(--mx-shell-status-height)); }
 /* AppShell draws the hairline between its regions (variant "section"); it is part of the 200 px, 64 px and 52 px the contract states, so the product boxes are one pixel less. */
 .app-shell .astryx-app-shell-header, .app-shell .astryx-app-shell-sidenav { border-color: var(--mx-color-border-secondary); }
-.desktop-sidebar { width: calc(var(--mx-shell-sidebar-width) - 1px); height: 100%; border: 0; border-radius: 0; box-shadow: none; transition: width var(--mx-motion-mid) ease-in-out; }
-.desktop-sidebar[data-collapsed="true"] { width: calc(var(--mx-shell-rail-width) - 1px); }
+/* .material-glass (components.css, later in the cascade) frames whatever carries it; the two-class selectors below keep the shell's own edges. */
+.desktop-sidebar.material-glass { width: calc(var(--mx-shell-sidebar-width) - 1px); height: 100%; border: 0; border-radius: 0; box-shadow: none; transition: width var(--mx-motion-mid) ease-in-out; }
+.desktop-sidebar.material-glass[data-collapsed="true"] { width: calc(var(--mx-shell-rail-width) - 1px); }
 .brand-mark { min-height: var(--mx-control-height); display: flex; align-items: center; gap: var(--mx-gap-2); min-width: 0; color: var(--color-text-primary); font-weight: 600; }
 /* The monogram is decoration: as text it would be visible text missing from the link's accessible name (WCAG 2.5.3). */
 .brand-symbol::before { content: 'mx'; }
@@ -43,12 +45,12 @@ button { cursor: pointer; }
 /* Glass belongs to chrome in the glass family. The mlxcel family paints its chrome (header, sidebar, status bar) on the opaque container surface, whatever the material preference. */
 :root[data-theme-family="mlxcel"] .app-header, :root[data-theme-family="mlxcel"] .desktop-sidebar, :root[data-theme-family="mlxcel"] .app-status-bar { background: var(--color-background-surface); -webkit-backdrop-filter: none; backdrop-filter: none; }
 /* Header: the route's title and actions (sent here by its PageHeader) between the compact menu toggle and the shell's own actions. min-height, not height: at 200% text or below 320 px its rows grow instead of clipping. */
-.app-header { position: relative; min-height: calc(var(--mx-shell-header-height) - 1px); display: flex; align-items: center; gap: var(--mx-gap-3); padding: 0 var(--mx-padding-4); border: 0; border-radius: 0; box-shadow: none; }
+.app-header.material-glass { position: relative; min-height: calc(var(--mx-shell-header-height) - 1px); display: flex; align-items: center; gap: var(--mx-gap-3); padding: 0 var(--mx-padding-4); border: 0; border-radius: 0; box-shadow: none; }
 .app-header-page { flex: 1 1 0; min-width: 0; display: flex; align-items: center; }
 .app-header-actions, .control-row, .dialog-actions { display: flex; align-items: center; gap: var(--mx-gap-2); flex-wrap: wrap; }
 .app-header .app-header-actions { flex: none; flex-wrap: nowrap; }
 /* Status bar: fixed along the bottom, above the content and under every dialog and toast. One row; the running models take the room the other items leave and scroll sideways inside themselves. */
-.app-status-bar { position: fixed; inset: auto 0 0 0; z-index: 30; min-height: var(--mx-shell-status-height); display: flex; align-items: center; gap: var(--mx-gap-4); padding: 0 var(--mx-padding-4); border-width: 1px 0 0; border-color: var(--mx-color-border-secondary); border-radius: 0; box-shadow: none; color: var(--color-text-secondary); font-size: var(--text-supporting-size); line-height: 1.35; }
+.app-status-bar.material-glass { position: fixed; inset: auto 0 0 0; z-index: 30; min-height: var(--mx-shell-status-height); display: flex; align-items: center; gap: var(--mx-gap-4); padding: 0 var(--mx-padding-4); border-width: 1px 0 0; border-color: var(--mx-color-border-secondary); border-radius: 0; box-shadow: none; color: var(--color-text-secondary); font-size: var(--text-supporting-size); line-height: 1.35; }
 /* Item columns start at zero and grow in equal shares up to their natural width, so a tight row truncates every name alike instead of starving the shortest one, as proportional flex shrinking would. */
 .status-models { flex: 1 1 0; min-width: 0; display: grid; grid-auto-flow: column; grid-template-columns: max-content; grid-auto-columns: minmax(0, max-content); justify-content: start; align-items: center; gap: var(--mx-gap-2); }
 .status-text { flex: none; white-space: nowrap; }
@@ -102,11 +104,11 @@ kbd { padding: 2px 6px; border: 1px solid var(--color-border); border-radius: va
    important item (the reachability and its recovery action while the server is not live,
    otherwise the running models), 44 px tall so that item meets the hit-target floor. */
 @media (width < 1024px) {
-  :root { --mx-shell-status-height: 44px; }
-  .app-header { padding: 0 var(--mx-padding-3); gap: var(--mx-gap-2); }
+  .app-header.material-glass { padding: 0 var(--mx-padding-3); gap: var(--mx-gap-2); }
   .app-header .ds-icon-button { min-width: 44px; min-height: 44px; }
   .app-content-grid { grid-template-columns: 1fr; padding: var(--mx-padding-4); }
-  .app-status-bar { padding: 0 var(--mx-padding-3); }
+  /* The bar is exactly the token (44 px, set in tokens.css): its hairline is drawn inside it, so its one 44 px item fits. */
+  .app-status-bar.material-glass { padding: 0 var(--mx-padding-3); border-top-width: 0; box-shadow: inset 0 1px 0 var(--mx-color-border-secondary); }
   .app-status-bar[data-primary="models"] .status-throughput, .app-status-bar[data-primary="models"] .status-reachability, .app-status-bar[data-primary="reachability"] .status-models, .app-status-bar[data-primary="reachability"] .status-throughput { display: none; }
   .app-status-bar .status-reachability { flex: 1 1 0; }
   /* The running models scroll sideways inside the bar instead of wrapping, so the bar stays one row however many run; the padding, cancelled by an equal negative margin, keeps focus rings inside the scrollport. */
@@ -116,4 +118,4 @@ kbd { padding: 2px 6px; border: 1px solid var(--color-border); border-radius: va
 @media (max-width: 560px) { .app-sidebar-footer { font-size: 0.75rem; } .app-content-grid { padding: var(--mx-padding-4); } .gallery-grid, .settings-grid { grid-template-columns: minmax(0, 1fr); } .surface-card { padding: var(--mx-padding-4); } .ds-table { min-width: 520px; } .composer { grid-template-columns: 1fr; } }
 /* Below the 320 px WCAG reflow width, down to 195 CSS px: the header stops being sticky so it cannot
    eat a short viewport, and its own actions take a row under the title. */
-@media (max-width: 319px) { .app-shell .astryx-app-shell-header { position: static; } .app-header { flex-wrap: wrap; padding-block: var(--mx-padding-1); } .app-header .app-header-actions { flex: 1 1 100%; } }
+@media (max-width: 319px) { .app-shell .astryx-app-shell-header { position: static; } .app-header.material-glass { flex-wrap: wrap; padding-block: var(--mx-padding-1); } .app-header .app-header-actions { flex: 1 1 100%; } }

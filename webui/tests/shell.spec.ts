@@ -273,6 +273,8 @@ for (const [width, height] of [[390, 844], [1024, 768], [1440, 900]] as const) {
       await expect(sidebar).toHaveAttribute('data-collapsed', 'true');
       await expect.poll(async () => page.evaluate(() => document.querySelector('.astryx-app-shell-sidenav')?.getBoundingClientRect().width)).toBe(64);
       await expect(sidebar.getByRole('link', { name: 'Settings', exact: true })).toBeVisible();
+      // SideNav plays its rail motion over an inert copy of the content area, placed through CSSOM; the copy is gone once the motion ends.
+      await expect(page.locator('div[aria-hidden="true"][inert]')).toHaveCount(0);
       await expectAxeClean(page);
       await expectSafeLayout(page);
       // The choice is stored with the appearance preferences.
@@ -282,7 +284,7 @@ for (const [width, height] of [[390, 844], [1024, 768], [1440, 900]] as const) {
     } else {
       // Compact: the sidebar is the mobile navigation, and the bar's one item is a 44 px target.
       expect(frame.sidebar).toBe(0);
-      expect(frame.status).toBeGreaterThanOrEqual(44);
+      expect(frame.status).toBe(44);
       await expect(page.getByTestId('toolbar-menu')).toBeVisible();
       await expectAxeClean(page);
       await expectSafeLayout(page);
