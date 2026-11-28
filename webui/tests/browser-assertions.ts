@@ -121,8 +121,9 @@ export async function expectSafeLayout(page: Page): Promise<void> {
   expect(result.smallTargets).toEqual([]);
 }
 
+// The header's icon buttons and the route's actions in it (in the bar or its open overflow menu): 44 px targets below 1024 px.
 export async function expectCompactToolbarHitTargets(page: Page): Promise<void> {
-  const targets = await page.evaluate(() => Array.from(document.querySelectorAll<HTMLElement>('.app-header .ds-icon-button')).filter((element) => {
+  const targets = await page.evaluate(() => Array.from(document.querySelectorAll<HTMLElement>('.app-header .ds-icon-button, .app-header .ds-header-actions .ds-button, .app-header .ds-header-actions .ds-common-select .astryx-selector')).filter((element) => {
     const rect = element.getBoundingClientRect();
     const style = window.getComputedStyle(element);
     return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';

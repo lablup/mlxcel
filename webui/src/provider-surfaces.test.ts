@@ -8,6 +8,7 @@ import { paletteModelMatches, PALETTE_MODEL_LIMIT } from './command-palette';
 import { model, snapshot } from './features/models/test-fixtures';
 import contractText from '../../docs/webui/api.yaml?raw';
 import { connectedDetail, connectionFooterDetails, connectionFooterLabel, currentTokensPerSecond, loadedModels, modelSelectionFor, serverModeLabel, shellReachability, shellThroughput } from './provider-surfaces';
+import { appendRuntimeHistory } from './state/observation';
 import { initialSnapshot } from './state/reducer';
 
 function entry(id: string, name: string, state: ModelLifecycleState): CatalogEntry {
@@ -195,6 +196,35 @@ describe('status bar data', () => {
       sample(1, { decode_tokens_total: null, decode_time_us_total: null, completion_tokens_total: 10, generation_time_ms_total: 1_000 }),
       sample(2, { decode_tokens_total: null, decode_time_us_total: null, completion_tokens_total: 40, generation_time_ms_total: 2_500 }),
     ])).toBe(20);
+  });
+
+  it('skips an interval in which the counters fell or no time passed, and never divides by zero', () => {
+    // The counters are loaded-provider lifetime totals: a model reloaded on the same server instance starts them again from zero.
+    const reloaded = [
+      sample(1, { decode_tokens_total: 100, decode_time_us_total: 2_000_000 }),
+      sample(2, { decode_tokens_total: 160, decode_time_us_total: 3_000_000 }),
+      sample(3, { decode_tokens_total: 20, decode_time_us_total: 500_000 }),
+    ];
+    // The fall from 160 to 20 is no interval at all; the latest one that grew is still 60 tokens in 1 s.
+    expect(currentTokensPerSecond(reloaded)).toBe(60);
+    // Tokens with no decode time, or no new tokens with more time, are no rate.
+    expect(currentTokensPerSecond([sample(1, { decode_tokens_total: 10, decode_time_us_total: 1_000 }), sample(2, { decode_tokens_total: 40, decode_time_us_total: 1_000 })])).toBeNull();
+    expect(currentTokensPerSecond([sample(1, { decode_tokens_total: 10, decode_time_us_total: 1_000 }), sample(2, { decode_tokens_total: 10, decode_time_us_total: 9_000 })])).toBeNull();
+    expect(currentTokensPerSecond([sample(1, { decode_tokens_total: 0, decode_time_us_total: 0 }), sample(2, { decode_tokens_total: 0, decode_time_us_total: 0 })])).toBeNull();
+    // Every result is finite and positive.
+    for (const history of [reloaded, reloaded.slice(1), reloaded.slice(0, 2)]) {
+      const rate = currentTokensPerSecond(history);
+      if (rate !== null) expect(Number.isFinite(rate) && rate > 0).toBe(true);
+    }
+  });
+
+  it('reads the samples of the current server instance only: a restart clears the history the rate is taken from', () => {
+    const before = sample(1, { decode_tokens_total: 5_000, decode_time_us_total: 50_000_000 });
+    const after = { ...sample(2, { decode_tokens_total: 30, decode_time_us_total: 1_000_000 }), runtime: { ...sample(2, { decode_tokens_total: 30, decode_time_us_total: 1_000_000 }).runtime, server_instance_id: 'srv-restarted' } };
+    const history = appendRuntimeHistory(appendRuntimeHistory([], before.runtime, 10_000), after.runtime, 14_000);
+    expect(history.map((entry) => entry.runtime.server_instance_id)).toEqual(['srv-restarted']);
+    // One sample of the new instance brackets nothing yet.
+    expect(currentTokensPerSecond(history)).toBeNull();
   });
 
   it('is hidden until an authenticated session knows a running model, and never selects one', () => {

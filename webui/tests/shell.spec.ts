@@ -1,6 +1,6 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { expectAxeClean, expectSafeLayout } from './browser-assertions';
+import { expectAxeClean, expectCompactToolbarHitTargets, expectSafeLayout } from './browser-assertions';
 import { bootGallery, bootProduct, installMockApi, loginWithMockApi, readyCatalog, revealHeaderActions, selectGalleryTab, type CatalogPage } from './browser-fixtures';
 import { fixtureString, type FixtureLocale } from './strings-fixture';
 
@@ -322,6 +322,8 @@ test('header actions that do not fit fold into one overflow menu and keep workin
   await more.click();
   await expect(more).toHaveAttribute('aria-expanded', 'true');
   await expect(page.getByRole('group', { name: 'More actions' })).toBeVisible();
+  // The actions in the open menu are header controls, so they are 44 px targets in the compact layout.
+  await expectCompactToolbarHitTargets(page);
   await expectAxeClean(page);
   await expectSafeLayout(page);
   const before = mock.calls.length;
