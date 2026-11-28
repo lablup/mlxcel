@@ -290,6 +290,9 @@ int main(int argc, char** argv) {
                             &d_normed, &len, &d_newres, &len};
         // `n_reads = 16 / sizeof(compute)`, compute = promote(act, weight):
         // bf16 under an f32 weight computes in bf16, f16 under one in f32.
+        // A copy of `Lane::compute_under` (mlxcel-core `cuda_oxide_abi.rs`),
+        // the reference, for the five pairs the artifact has; the manifests'
+        // `n_reads` is what mlxcel validates against it.
         bool sixteen = s.act == s.weight ? s.act != Dtype::F32 : s.act == Dtype::BF16;
         unsigned n_reads = sixteen ? 8u : 4u;
         unsigned block = fused_norm_cuda_block(s.dim, n_reads);

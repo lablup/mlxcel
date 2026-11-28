@@ -360,32 +360,79 @@ fn an_unsupported_dtype_or_a_duplicate_pair_is_refused() {
     manifest_error(validate(&ptx, &documents), "already serves");
 }
 
+/// Every pair of lanes, activation first.
+const LANES: [Lane; 3] = [Lane::F32, Lane::F16, Lane::Bf16];
+
+/// `Lane::compute_under` is MLX's `promote_types` (#3518). The dtype of a lazy
+/// `add` of two arrays is the promotion MLX applies, so this reads the table
+/// the running build was compiled with (`overlays/*/mlx/dtype.cpp`) rather
+/// than a copy of it; nothing is evaluated, so no GPU is needed.
+#[test]
+fn lane_promotion_matches_mlx_promote_types() {
+    for activation in LANES {
+        for weight in LANES {
+            let promoted = crate::ffi::array_dtype(&crate::ffi::add(
+                &crate::ffi::zeros(&[1], activation.mlx_dtype()),
+                &crate::ffi::zeros(&[1], weight.mlx_dtype()),
+            ));
+            let compute = activation.compute_under(weight);
+            assert_eq!(
+                compute.mlx_dtype(),
+                promoted,
+                "{activation:?} under a {weight:?} weight: compute_under says {compute:?}, MLX promotes to dtype {promoted}"
+            );
+            let bytes = if compute == Lane::F32 { 4 } else { 2 };
+            assert_eq!(activation.n_reads_under(weight), 16 / bytes);
+        }
+    }
+}
+
 /// The block width depends on the vector width, so an entry compiled for
 /// another one is refused even when its manifest and schema agree. Entry 4 is
 /// bf16 under an f32 weight, which computes in bf16 (8 per vector) under
-/// mlxcel's promotion table, not in f32 (4).
+/// mlxcel's promotion table, not in f32 (4). What the right width is comes
+/// from MLX itself: `lane_promotion_matches_mlx_promote_types`.
 #[test]
 fn an_entry_compiled_for_another_vector_width_is_refused() {
-    let (ptx, documents) = committed();
-    let artifact = validate(&ptx, &documents).expect("valid");
-    for entry in &artifact.entries {
-        let sixteen = entry.activation != Lane::F32 && entry.weight != Lane::F32
-            || entry.activation == Lane::Bf16;
-        assert_eq!(
-            entry.activation.n_reads_under(entry.weight),
-            if sixteen { 8 } else { 4 },
-            "{}",
-            entry.symbol
-        );
-    }
-    assert_eq!(Lane::F32.n_reads_under(Lane::Bf16), 8);
-    assert_eq!(Lane::F32.n_reads_under(Lane::F16), 4);
-    assert_eq!(Lane::F16.n_reads_under(Lane::Bf16), 4);
-
-    let mut documents = documents;
+    let (ptx, mut documents) = committed();
     edit_manifest(&mut documents, 4, |m| m["launch"]["n_reads"] = json!(4));
     edit_schema(&mut documents, 4, |s| s["launch"]["n_reads"] = json!(4));
     manifest_error(validate(&ptx, &documents), "n_reads 4");
+}
+
+/// The manifest's `compute_dtype` is checked too, not only the vector width
+/// derived from it: entry 4 claiming f32 with the bf16 width of 8 is refused,
+/// and so is a manifest that says so while its schema does not.
+#[test]
+fn an_entry_with_another_compute_dtype_is_refused() {
+    let (ptx, committed_documents) = committed();
+    let mut documents = committed_documents.clone();
+    edit_manifest(&mut documents, 4, |m| {
+        m["launch"]["compute_dtype"] = json!("f32");
+    });
+    edit_schema(&mut documents, 4, |s| {
+        s["launch"]["compute_dtype"] = json!("f32");
+    });
+    let refused = validate(&ptx, &documents);
+    match &refused {
+        Err(ArtifactError::Manifest { entry, detail }) => {
+            assert_eq!(entry, ENTRIES[4]);
+            for needle in [ENTRIES[4], "\"f32\"", "bf16"] {
+                assert!(detail.contains(needle), "{detail:?} lacks {needle:?}");
+            }
+        }
+        other => panic!("expected a manifest refusal, got {other:?}"),
+    }
+    manifest_error(refused, "compute_dtype");
+
+    let mut documents = committed_documents;
+    edit_manifest(&mut documents, 4, |m| {
+        m["launch"]["compute_dtype"] = json!("f32");
+    });
+    assert!(matches!(
+        validate(&ptx, &documents),
+        Err(ArtifactError::Schema { .. })
+    ));
 }
 
 #[test]

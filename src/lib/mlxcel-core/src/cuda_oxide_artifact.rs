@@ -131,6 +131,8 @@ pub enum ArtifactError {
 struct Launch {
     grid_dim_rule: String,
     block_dim_rule: String,
+    /// The dtype the entry computes in, `promote_types(activation, weight)`.
+    compute_dtype: String,
     /// Elements per vector the entry was compiled for.
     n_reads: u32,
     shared_mem_bytes: u64,
@@ -400,6 +402,18 @@ pub fn validate(
             return Err(bad(
                 "another entry already serves this dtype pair".to_string()
             ));
+        }
+        // The dtype the entry says it computes in, not only the vector width
+        // that follows from it (#3518).
+        let compute = activation.compute_under(weight);
+        if Lane::parse(&manifest.launch.compute_dtype) != Some(compute) {
+            return Err(bad(format!(
+                "{expected}: launch rule has compute_dtype {:?} for {:?} under a {:?} weight; MLX promotes that pair to {}",
+                manifest.launch.compute_dtype,
+                activation,
+                weight,
+                compute.name()
+            )));
         }
         let roles = argument_roles(&manifest.arguments, activation, weight).map_err(&bad)?;
         entries.push(EntrySpec {

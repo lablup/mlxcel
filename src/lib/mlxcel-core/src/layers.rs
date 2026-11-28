@@ -1270,8 +1270,9 @@ fn gpu_port_available(ported: &std::sync::OnceLock<()>, predicate: fn() -> bool)
 /// The launcher throws on a contract violation rather than returning an error,
 /// and an exception crossing the cxx boundary is not recoverable, so the
 /// eligibility test lives here and the fused branch is only taken when the
-/// launcher cannot throw: matching shapes and dtypes, a 1-D weight whose length
-/// is the trailing dimension, and a backend that has a port of this kernel on
+/// launcher cannot throw: matching shapes and dtypes, activations and a weight
+/// in f32, f16 or bf16, a 1-D weight whose length is the trailing dimension,
+/// and a backend that has a port of this kernel on
 /// the current default device (false on a CPU-only build and on the CPU device
 /// of a GPU build).
 ///
@@ -1280,8 +1281,33 @@ fn gpu_port_available(ported: &std::sync::OnceLock<()>, predicate: fn() -> bool)
 /// declaration `Result`, so that case is recoverable. The check stays here
 /// anyway, because deciding before building the call is cheaper than letting
 /// the launcher refuse, and because the other classes still cannot be.
-fn fused_add_rms_norm_eligible(delta: &MlxArray, residual: &MlxArray, weight: &MlxArray) -> bool {
-    if !fused_add_rms_norm_backend_available() || ffi::array_ndim(weight) != 1 {
+pub(crate) fn fused_add_rms_norm_eligible(
+    delta: &MlxArray,
+    residual: &MlxArray,
+    weight: &MlxArray,
+) -> bool {
+    fused_add_rms_norm_backend_available()
+        && fused_add_rms_norm_inputs_eligible(delta, residual, weight)
+}
+
+/// The dtypes the fused kernel is written for, activation and weight alike
+/// (#3518). The launcher refuses any other (an integer, f64, complex), which
+/// then takes the graph path and whatever `fast::rms_norm` makes of it.
+fn fused_norm_dtype(dtype: i32) -> bool {
+    matches!(
+        dtype,
+        crate::dtype::FLOAT32 | crate::dtype::FLOAT16 | crate::dtype::BFLOAT16
+    )
+}
+
+/// The input half of [`fused_add_rms_norm_eligible`]: every contract the
+/// launcher throws on, with no backend or device question in it.
+pub(crate) fn fused_add_rms_norm_inputs_eligible(
+    delta: &MlxArray,
+    residual: &MlxArray,
+    weight: &MlxArray,
+) -> bool {
+    if ffi::array_ndim(weight) != 1 {
         return false;
     }
     let d_shape = ffi::array_shape(delta);
@@ -1295,6 +1321,8 @@ fn fused_add_rms_norm_eligible(delta: &MlxArray, residual: &MlxArray, weight: &M
         && ffi::array_shape(weight)[0] == trailing
         && ffi::array_shape(residual) == d_shape
         && ffi::array_dtype(delta) == ffi::array_dtype(residual)
+        && fused_norm_dtype(ffi::array_dtype(delta))
+        && fused_norm_dtype(ffi::array_dtype(weight))
 }
 
 /// Destination layout for the fused RoPE + KV-append kernel (#905).

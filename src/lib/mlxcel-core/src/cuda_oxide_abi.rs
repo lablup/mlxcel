@@ -43,23 +43,53 @@ impl Lane {
         }
     }
 
-    /// Elements per 16-byte vector of the compute dtype of an activation in
-    /// `self` under a weight in `weight`: 8 when that dtype is 16 bits wide,
-    /// 4 when it is f32.
+    /// The compute dtype of an activation in `self` under a weight in
+    /// `weight`: MLX's `promote_types` with this tree's table
+    /// (`overlays/*/mlx/dtype.cpp`), which `fast::rms_norm` applies to its
+    /// inputs. Equal dtypes stay, bf16 with f32 is bf16 either way round, and
+    /// f16 with either other dtype is f32.
     ///
-    /// The compute dtype is MLX's `promote_types` with this tree's table
-    /// (`overlays/*/mlx/dtype.cpp`), which `fast::rms_norm` applies: equal
-    /// dtypes stay, bf16 with f32 is bf16, and f16 with either other dtype is
-    /// f32. The launch width `fused_norm_cuda_block(dim, n_reads)` depends on
-    /// it, so the manifest's `n_reads` is checked against this.
+    /// This is the one Rust statement of that table (#3518). The validator
+    /// checks every manifest's `compute_dtype` and `n_reads` against it, and
+    /// `lane_promotion_matches_mlx_promote_types` pins it to the promotion MLX
+    /// performs at run time, so the copies the spike package keeps for its
+    /// MLX-free harness (`Case::compute` in `src/main.rs`, `compute_dtype` in
+    /// `scripts/oxide_artifact.py`, the standalone bench) cannot drift from
+    /// MLX without the artifact they emit being refused here.
+    #[must_use]
+    pub fn compute_under(self, weight: Self) -> Self {
+        match (self, weight) {
+            (a, w) if a == w => a,
+            (Self::Bf16, Self::F32) | (Self::F32, Self::Bf16) => Self::Bf16,
+            _ => Self::F32,
+        }
+    }
+
+    /// The name manifests and schemas use for this element type.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F16 => "f16",
+            Self::Bf16 => "bf16",
+        }
+    }
+
+    /// Bytes of one element.
+    fn bytes(self) -> u32 {
+        match self {
+            Self::F32 => 4,
+            Self::F16 | Self::Bf16 => 2,
+        }
+    }
+
+    /// Elements per 16-byte vector of [`Self::compute_under`]: 8 when that
+    /// dtype is 16 bits wide, 4 when it is f32. The launch width
+    /// `fused_norm_cuda_block(dim, n_reads)` depends on it, so the manifest's
+    /// `n_reads` is checked against this.
     #[must_use]
     pub fn n_reads_under(self, weight: Self) -> u32 {
-        let sixteen_bit = match (self, weight) {
-            (a, w) if a == w => a != Self::F32,
-            (Self::Bf16, Self::F32) | (Self::F32, Self::Bf16) => true,
-            _ => false,
-        };
-        if sixteen_bit { 8 } else { 4 }
+        16 / self.compute_under(weight).bytes()
     }
 
     /// How the kernel sees one element: 16-bit lanes travel as bit patterns.
