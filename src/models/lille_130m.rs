@@ -14,9 +14,8 @@
 
 //! Lille 130M (`lille-130m`, `LilleForCausalLM`) text model implementation.
 //!
-//! Reference: the `Nikity/lille-130m-*` model cards and weights. No mlx-lm
-//! implementation exists, so the module layout is a reconstruction from the
-//! checkpoint key inventory and the published architecture notes.
+//! Reference: `mlx_lm/models/lille-130m.py` (mlx-lm 0.32.2) and the
+//! `Nikity/lille-130m-*` checkpoints.
 //!
 //! A small Llama-style dense decoder with three layout quirks:
 //!
@@ -393,7 +392,7 @@ impl Lille130mModel {
 
 // Weight sanitation.
 
-/// The bf16 original stores RoPE buffers (`rotary_emb.cos_cached`,
+/// The f32 original stores RoPE buffers (`rotary_emb.cos_cached`,
 /// `sin_cached`, `inv_freq`); RoPE is recomputed from `rope_theta`.
 fn is_dropped(key: &str) -> bool {
     key.contains("rotary_emb") || key.starts_with("lm_head.")
