@@ -110,11 +110,17 @@ reproduces the old numbers within 1%:
 | `qwen3-4b-4bit` (control) | 190.11 | 191.19 | 0.99 | 186.47 |
 | `llama-3.1-8b-4bit` (control) | 116.32 | 114.92 | 1.01 | 114.63 |
 
-No code changed under these models between `b2ff1eee` and `a50ff440`. What the
-comparison does show is a real and previously invisible property: Qwen VL decode
-loses 26% going from a 6-token to a 512-token context where a plain Qwen decoder
-loses 2%. That is a standing optimization target for the M-RoPE attention path,
-and the old condition was hiding it rather than the new one inventing it.
+No code changed under these models between `b2ff1eee` and `a50ff440`. What the comparison did show is a real and previously invisible property: Qwen VL decode lost 26% going from a 6-token to a 512-token context where a plain Qwen decoder lost 2%, and the old condition was hiding it rather than the new one inventing it.
+
+That falloff is resolved (#1686, commit `5946fa58`). The Qwen VL attention paths ran `repeat_kv` on the fetched K and V before the fused SDPA, which broadcasts KV heads itself, so every decode step wrote an n_rep-sized copy of the whole live cache and the cost grew with context. Dropping the expansion, skipping the all-zero causal mask at decode width, and (in `qwen2_vl` only) building the M-RoPE cos/sin once per forward instead of once per layer gives this M5 Max decode curve (tok/s, 128 decoded tokens, by prompt length):
+
+| Model | 64 | 128 | 512 | 2048 | 64 to 2048 falloff |
+|-------|----|-----|-----|------|--------------------|
+| `qwen2.5-vl-3b-4bit` | 169.83 | 170.71 | 163.45 | 155.77 | 8.3% (was 40.3%: 161.90, -, 139.71, 96.63) |
+| `qwen3-vl-4b-4bit` | 191.84 | 190.57 | 182.07 | 167.72 | 12.6% |
+| `qwen2-vl-2b-4bit` | 289.51 | 288.89 | 273.39 | 258.67 | 10.6% |
+
+mlx-lm loses 9 to 11% over the same range, so the 8 to 13% left here is the ordinary cost of a longer KV cache, not a Qwen VL specific term. The pp512/tg128 column above predates the fix. The `repeat_kv` removal is nearly all of the gain; the mask guard and the per-forward M-RoPE build are worth 1 to 3% each. `qwen3_vl` and `qwen3_vl_moe` got the same per-forward M-RoPE build later (PR #3545), which only matters for image prompts, since their text-only runs take the plain RoPE fast path.
 
 All twelve models that moved more than 10% were also re-measured individually on
 an idle machine; every one reproduced its sweep value within 3%, so no row here
