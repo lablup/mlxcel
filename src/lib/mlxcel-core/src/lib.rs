@@ -4282,11 +4282,14 @@ pub fn ensure_persistent_ptx_cache() {
 /// read by the overlay. No-op on non-ROCm builds and off Linux. Call once at
 /// startup before the first kernel is compiled or loaded.
 pub fn ensure_hsaco_cache_trust() {
-    if !cfg!(feature = "rocm") {
-        return;
-    }
+    // The feature check sits inside the Linux block: off Linux a lone
+    // `if ... { return; }` would be the whole body, which clippy's
+    // needless_return rejects under `-D warnings`.
     #[cfg(target_os = "linux")]
     {
+        if !cfg!(feature = "rocm") {
+            return;
+        }
         // SAFETY: getegid has no preconditions and cannot fail.
         let egid = unsafe { libc::getegid() };
         let trusted =
