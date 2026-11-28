@@ -30,7 +30,9 @@ function readyModels(names: ReadonlyArray<string>): (catalog: CatalogPage) => Ca
 }
 
 async function shellGeometry(page: Page): Promise<ShellGeometry> {
-  return page.evaluate(() => {
+  return page.evaluate(async () => {
+    // Measure a settled frame: a route that has just mounted folds its header actions within its first frame.
+    for (let frame = 0; frame < 2; frame += 1) await new Promise((resolve) => requestAnimationFrame(resolve));
     const visible = (element: Element): boolean => {
       const rect = element.getBoundingClientRect();
       const style = window.getComputedStyle(element);
@@ -45,7 +47,7 @@ async function shellGeometry(page: Page): Promise<ShellGeometry> {
         return other.left < box.right - 0.5 && other.right > box.left + 0.5 && other.top < box.bottom - 0.5 && other.bottom > box.top + 0.5;
       })
       .map((element) => element.getAttribute('aria-label') ?? element.className);
-    return { overflow: Math.max(document.documentElement.scrollWidth - document.documentElement.clientWidth, ((main) => main === null ? 0 : main.scrollWidth - main.clientWidth)(document.querySelector('.app-shell [role="main"]'))), collisions };
+    return { overflow: Math.max(document.documentElement.scrollWidth - document.documentElement.clientWidth, ...['.app-shell', '.app-shell [role="main"]'].map((selector) => ((box) => box === null ? 0 : box.scrollWidth - box.clientWidth)(document.querySelector(selector)))), collisions };
   });
 }
 

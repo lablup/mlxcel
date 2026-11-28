@@ -53,7 +53,7 @@ export async function expectAxeClean(page: Page): Promise<void> {
 
 export async function expectSafeLayout(page: Page): Promise<void> {
   const result = await page.evaluate(() => ({
-    overflow: Math.max(document.documentElement.scrollWidth - document.documentElement.clientWidth, ((main) => main === null ? 0 : main.scrollWidth - main.clientWidth)(document.querySelector('.app-shell [role="main"]'))),
+    overflow: Math.max(document.documentElement.scrollWidth - document.documentElement.clientWidth, ...['.app-shell', '.app-shell [role="main"]'].map((selector) => ((box) => box === null ? 0 : box.scrollWidth - box.clientWidth)(document.querySelector(selector)))),
     unexpectedStyles: Array.from(document.querySelectorAll<HTMLElement>('[style]')).filter((element) => {
       // Screenshot caret cleanup can leave style="". Only trim-empty raw text is inert;
       // do not accept nonempty invalid CSS merely because CSSOM has no properties.
@@ -183,13 +183,14 @@ export async function expectTextScalePanelsReflow(page: Page): Promise<void> {
     return {
       documentOverflow: Math.ceil(document.documentElement.scrollWidth - document.documentElement.clientWidth),
       bodyOverflow: Math.ceil(document.body.scrollWidth - document.body.clientWidth),
-      mainOverflow: ((main) => main === null ? 0 : Math.ceil(main.scrollWidth - main.clientWidth))(document.querySelector<HTMLElement>('.app-shell [role="main"]')),
+      // AppShell (fill mode) clips its own box and main scrolls on its own, so overflow inside either never reaches the document.
+      shellOverflow: Math.max(...['.app-shell', '.app-shell [role="main"]'].map((selector) => ((box) => box === null ? 0 : Math.ceil(box.scrollWidth - box.clientWidth))(document.querySelector<HTMLElement>(selector)))),
       failures,
     };
   }, selectors);
   expect(result.documentOverflow, JSON.stringify(result.failures)).toBeLessThanOrEqual(1);
   expect(result.bodyOverflow, JSON.stringify(result.failures)).toBeLessThanOrEqual(1);
-  expect(result.mainOverflow, JSON.stringify(result.failures)).toBeLessThanOrEqual(1);
+  expect(result.shellOverflow, JSON.stringify(result.failures)).toBeLessThanOrEqual(1);
   expect(result.failures).toEqual([]);
 }
 

@@ -24,10 +24,11 @@ export async function shownTooltips(page: Page): Promise<string[]> {
   }).map((element) => element.textContent?.trim() ?? ''));
 }
 
-// Horizontal overflow of the page: the document's, and the main landmark's, which is the shell's one
-// scrolling region (AppShell height="fill"), so content wider than the column scrolls inside it rather than the document.
+// Horizontal overflow of the page: the document's, the shell's and the main landmark's. In its fill mode AppShell
+// clips its own box, so a header wider than the viewport never reaches the document, and main is the shell's one
+// scrolling region, so content wider than the column scrolls inside it rather than the document.
 export async function horizontalOverflow(page: Page): Promise<number> {
-  return page.evaluate(() => Math.max(document.documentElement.scrollWidth - document.documentElement.clientWidth, ((main) => main === null ? 0 : main.scrollWidth - main.clientWidth)(document.querySelector('.app-shell [role="main"]'))));
+  return page.evaluate(() => Math.max(document.documentElement.scrollWidth - document.documentElement.clientWidth, ...['.app-shell', '.app-shell [role="main"]'].map((selector) => ((box) => box === null ? 0 : box.scrollWidth - box.clientWidth)(document.querySelector(selector)))));
 }
 
 function fixture<T>(name: string): T {
