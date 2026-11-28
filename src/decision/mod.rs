@@ -35,6 +35,9 @@
 //!   schema head, its sequence and its video sampling.
 //! - `laya*`: the Laya scorer (`laya`): a ModernBERT encoder read by the
 //!   marker head, and its rows.
+//! - `d1_omni`: the LiquidAI d1-omni scorer (`d1_omni`): a bidirectional
+//!   LFM2 trunk over a media prefix (images or audio) read by the marker
+//!   head.
 //! - `head_layers`, `marker_head`: head building blocks shared across
 //!   families (linear, GELU, masked multi-head attention; the pre-norm
 //!   marker decision head and its calibration).
@@ -72,6 +75,7 @@ pub(crate) mod clef_media;
 pub(crate) mod clef_sequence;
 pub mod cli;
 pub(crate) mod d1;
+pub(crate) mod d1_omni;
 pub(crate) mod d1_prompt;
 pub(crate) mod decider2;
 pub(crate) mod decider2_prompt;
