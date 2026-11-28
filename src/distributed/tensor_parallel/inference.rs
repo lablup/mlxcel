@@ -373,6 +373,11 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // config through `to_llama3_args`, which is a change to how the runtime
         // builds its config and not something deserializing a key can deliver.
         ModelType::Helium => "helium",
+        // Lille 130M is not tensor-parallel enabled: its fused `qkv_proj`
+        // under `attention.` and the in-sublayer norm key names have no shard
+        // rules, so the planner rejects this string. It keeps the dispatch
+        // table total.
+        ModelType::Lille130m => "lille_130m",
         // Not "llama": the TP runtime parses `config.json` straight into
         // `llama3::ModelArgs` and would skip `K2HorizonConfig::validate`, so a
         // grouped-norm or MoE variant would shard and decode wrongly. The
