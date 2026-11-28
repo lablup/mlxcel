@@ -256,6 +256,7 @@ pub mod laguna_sanitize;
 pub mod laguna_speculative;
 pub mod lfm2;
 pub mod lfm2_embedding;
+pub mod lille_130m;
 pub mod limite;
 pub(crate) mod limite_layers;
 pub mod llada2_moe;
@@ -293,6 +294,7 @@ pub mod muse_glimmer;
 pub(crate) mod muse_glimmer_cache;
 pub mod muse_glimmer_config;
 pub(crate) mod muse_glimmer_layers;
+pub mod nanbeige;
 pub mod nanochat;
 pub mod nemotron;
 pub mod nemotron_h;
@@ -457,6 +459,7 @@ pub use klear::KlearModel;
 pub use kolibri1::Kolibri1Model;
 pub use laguna::{LagunaModel, LagunaWrapper};
 pub use lfm2::Lfm2Model;
+pub use lille_130m::Lille130mModel;
 pub use limite::{LimiteModel, LimiteWrapper};
 pub use llada2_moe::Llada2MoeModel;
 pub use llama3::Llama3Model;
@@ -485,6 +488,7 @@ pub use muse_glimmer::{
     DEFAULT_IMAGE_TOKEN_ID, MuseGlimmerConfig, MuseGlimmerTextConfig, MuseGlimmerTextModel,
     MuseGlimmerTextWrapper, MuseGlimmerVisionConfig,
 };
+pub use nanbeige::NanbeigeModel;
 pub use nanochat::NanoChatModel;
 pub use nemotron::NemotronModel;
 pub use nemotron_h::NemotronHModel;
@@ -780,6 +784,7 @@ pub enum ModelType {
     GptBigCode, // GPT-BigCode (StarCoder / SantaCoder: GPT-2 block with multi-query attention)
     GptNeoX,    // GPT-NeoX (EleutherAI Pythia: interleaved per-head QKV, partial RoPE)
     NanoChat,   // nanochat (weightless RMSNorm, relu^2 MLP, mirrored RoPE, softcapped logits)
+    Nanbeige,   // Nanbeige4.2 looped Llama decoder (shared layer stack run num_loops times)
     Talkie,     // talkie-lm Talkie (weightless RMSNorm, negated RoPE, scalar gains, embedding skip)
 
     // Code models
@@ -790,6 +795,7 @@ pub enum ModelType {
     Limite, // Paradigma Limite (MUDD dense connections, sliding/NoPE-global, sigmoid-softcapped head)
 
     // Other Transformer models
+    Lille130m, // Lille 130M (fused-QKV GQA, in-sublayer RMSNorm, traditional RoPE)
     Helium,    // Kyutai Helium (Llama-shaped dense decoder with traditional RoPE)
     K2Horizon, // IFM K2-Horizon dense (Llama-shaped decoder with YaRN RoPE)
     TeleChat3, // TeleAI TeleChat3 (Llama-shaped dense decoder with YaRN RoPE scaling)
@@ -1057,6 +1063,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::GptNeoX,
     ModelType::NanoChat,
     ModelType::Talkie,
+    ModelType::Nanbeige,
     // Code models
     ModelType::StarCoder2,
     ModelType::Mellum,
@@ -1064,6 +1071,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Limite,
     // Other Transformer models
     ModelType::Helium,
+    ModelType::Lille130m,
     ModelType::K2Horizon,
     ModelType::TeleChat3,
     ModelType::MiniCPM,
@@ -1466,12 +1474,20 @@ impl ModelType {
                 "Talkie (weightless RMSNorm, negated RoPE, scalar gains)",
                 "Specialized",
             ),
+            ModelType::Nanbeige => (
+                "Nanbeige4.2 (looped Llama decoder, per-loop KV caches)",
+                "Specialized",
+            ),
             ModelType::GptBigCode => (
                 "GPT-BigCode (StarCoder / SantaCoder, multi-query attention)",
                 "Specialized",
             ),
             ModelType::GptNeoX => (
                 "GPT-NeoX (EleutherAI Pythia, partial RoPE, parallel residual)",
+                "Specialized",
+            ),
+            ModelType::Lille130m => (
+                "Lille 130M (fused-QKV GQA, in-sublayer RMSNorm, traditional RoPE)",
                 "Specialized",
             ),
             ModelType::Helium => (
@@ -1769,11 +1785,13 @@ mod metadata_tests {
             GptNeoX,
             NanoChat,
             Talkie,
+            Nanbeige,
             StarCoder2,
             Mellum,
             Laguna,
             Limite,
             Helium,
+            Lille130m,
             K2Horizon,
             TeleChat3,
             MiniCPM,

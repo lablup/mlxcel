@@ -109,6 +109,39 @@ fn context_window_is_none_when_absent_or_zero() {
 }
 
 #[test]
+fn context_window_reads_block_size_for_lille_130m_only() {
+    // Lille 130M names its context length `block_size` (512 on the published
+    // checkpoints), in either `model_type` spelling.
+    for model_type in ["lille-130m", "lille_130m", "Lille-130M"] {
+        assert_eq!(
+            context_window_from_config(&json!({ "model_type": model_type, "block_size": 512 })),
+            Some(512),
+            "{model_type}"
+        );
+    }
+    // The key name is generic: any other config keeps ignoring it.
+    assert_eq!(
+        context_window_from_config(&json!({ "model_type": "llama", "block_size": 512 })),
+        None
+    );
+    assert_eq!(
+        context_window_from_config(&json!({ "block_size": 512 })),
+        None
+    );
+    // An explicit standard key still wins, and a zero block_size is no limit.
+    assert_eq!(
+        context_window_from_config(&json!({
+            "model_type": "lille-130m", "block_size": 512, "max_position_embeddings": 1024
+        })),
+        Some(1024)
+    );
+    assert_eq!(
+        context_window_from_config(&json!({ "model_type": "lille-130m", "block_size": 0 })),
+        None
+    );
+}
+
+#[test]
 fn read_model_context_window_returns_none_for_missing_file() {
     let missing_dir = temp_path("missing_config_json");
     assert_eq!(read_model_context_window(&missing_dir), None);

@@ -317,13 +317,13 @@ describe('provider-backed WebUI shell', () => {
     renderApp(mock.fetchImpl);
     const region = document.querySelector<HTMLElement>('[data-testid="toolbar-loaded"]');
     expect(region?.getAttribute('role')).toBe('group');
-    expect(region?.getAttribute('aria-label')).toBe('Loaded models');
+    expect(region?.getAttribute('aria-label')).toBe('Running models');
     // Signed out, nothing has been read from the server, so the toolbar claims nothing about it.
-    expect(region?.textContent).toBe('Loaded models unknown');
+    expect(region?.textContent).toBe('Running models unknown');
     expect(region?.querySelector('[data-testid="toolbar-loaded-unknown"]')).not.toBeNull();
     expect(region?.querySelector('[data-testid="toolbar-loaded-none"]')).toBeNull();
     await submitSessionKey('good-key');
-    await waitFor(() => expect(document.querySelector('[data-testid="toolbar-loaded-count"]')?.textContent).toBe('1 loaded'));
+    await waitFor(() => expect(document.querySelector('[data-testid="toolbar-loaded-count"]')?.textContent).toBe('1 running'));
     const chips = document.querySelectorAll<HTMLButtonElement>('[data-testid="toolbar-loaded-chip"]');
     expect(chips).toHaveLength(1);
     expect(chips[0].textContent).toBe('alpha Ready');
@@ -361,10 +361,10 @@ describe('provider-backed WebUI shell', () => {
     // Authenticated, but the catalog snapshot has not arrived: still unknown, not "none".
     await waitFor(() => expect(document.querySelector('[data-testid="connection-authenticated-detail"]')?.textContent).toContain('catalog pending'));
     expect(document.querySelector('[data-testid="toolbar-logout"]')).not.toBeNull();
-    expect(region()?.textContent).toBe('Loaded models unknown');
+    expect(region()?.textContent).toBe('Running models unknown');
     await act(async () => { releaseCatalog?.(); await Promise.resolve(); });
     await waitFor(() => expect(document.querySelector('[data-testid="connection-authenticated-detail"]')?.textContent).toContain('catalog 2'));
-    expect(region()?.textContent).toBe('No model loaded');
+    expect(region()?.textContent).toBe('No running model');
     expect(region()?.querySelector('[data-testid="toolbar-loaded-none"]')).not.toBeNull();
     expect(region()?.querySelectorAll('[data-testid="toolbar-loaded-chip"]')).toHaveLength(0);
   });
@@ -376,7 +376,7 @@ describe('provider-backed WebUI shell', () => {
     const mock = createMockFetch('happy', readyCatalog);
     renderApp(mock.fetchImpl);
     await submitSessionKey('good-key');
-    await waitFor(() => expect(document.querySelector('[data-testid="toolbar-loaded-count"]')?.textContent).toBe('1 loaded'));
+    await waitFor(() => expect(document.querySelector('[data-testid="toolbar-loaded-count"]')?.textContent).toBe('1 running'));
     expect(selectionChanged).not.toHaveBeenCalled();
     act(() => document.querySelector<HTMLButtonElement>('[data-testid="toolbar-loaded-chip"]')?.click());
     await waitFor(() => expect(document.querySelector('aside[aria-label="Model details"]')?.textContent).toContain('alpha'));

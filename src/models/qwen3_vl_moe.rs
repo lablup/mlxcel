@@ -310,7 +310,6 @@ struct Attention {
     o_proj: UnifiedLinear,
     q_norm: RMSNorm,
     k_norm: RMSNorm,
-    mrope: InterleavedMRoPE,
     num_heads: i32,
     num_kv_heads: i32,
     head_dim: i32,
@@ -416,14 +415,11 @@ impl Attention {
             config.rms_norm_eps,
         )?;
 
-        let mrope = InterleavedMRoPE::new(head_dim, config.rope_theta, config.mrope_section());
-
         Ok(Self {
             qkv_proj,
             o_proj,
             q_norm,
             k_norm,
-            mrope,
             num_heads,
             num_kv_heads,
             head_dim: head_dim as i32,
@@ -432,12 +428,15 @@ impl Attention {
         })
     }
 
+    /// `cos`/`sin` are the interleaved MRoPE tables the model builds once per
+    /// forward (`Qwen3VLMoeModel::mrope`), shared by every layer.
     fn forward(
         &self,
         x: &MlxArray,
         cache: &mut KVCache,
         mask: Option<&MlxArray>,
-        position_ids: &MlxArray,
+        cos: &MlxArray,
+        sin: &MlxArray,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let b = shape[0];
@@ -460,8 +459,7 @@ impl Attention {
         let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
 
         // Apply interleaved MRoPE
-        let (cos, sin) = self.mrope.forward(position_ids);
-        let (q, k) = apply_multimodal_rotary_pos_emb(&q, &k, &cos, &sin);
+        let (q, k) = apply_multimodal_rotary_pos_emb(&q, &k, cos, sin);
 
         // KV cache
         let (k, v) = cache.update_and_fetch(k, v);
@@ -778,11 +776,12 @@ impl DecoderLayer {
         x: &MlxArray,
         cache: &mut KVCache,
         mask: Option<&MlxArray>,
-        position_ids: &MlxArray,
+        cos: &MlxArray,
+        sin: &MlxArray,
     ) -> UniquePtr<MlxArray> {
         let r = self
             .attn
-            .forward(&self.input_layernorm.forward(x), cache, mask, position_ids);
+            .forward(&self.input_layernorm.forward(x), cache, mask, cos, sin);
         let h = mlxcel_core::add(x, &r);
         let r = self.mlp.forward(&self.post_attention_layernorm.forward(&h));
         mlxcel_core::add(&h, &r)
@@ -845,6 +844,10 @@ pub struct Qwen3VLMoeModel {
     layers: Vec<DecoderLayer>,
     norm: RMSNorm,
     lm_head: UnifiedLinear,
+    /// Interleaved MRoPE shared by every layer. The tables depend only on the
+    /// position ids, so the model builds them once per forward and threads
+    /// `(cos, sin)` into each layer (#1686), as `qwen2_vl.rs` and mlx-vlm do.
+    mrope: InterleavedMRoPE,
     _config: Qwen3VLMoeConfig,
     /// Per-sequence MRoPE state (mlx-vlm PR #1095). Each row
     /// in a server batch needs its own delta — the legacy fallback slot
@@ -895,6 +898,11 @@ impl Qwen3VLMoeModel {
             layers,
             norm,
             lm_head,
+            mrope: InterleavedMRoPE::new(
+                config.head_dim(),
+                config.rope_theta,
+                config.mrope_section(),
+            ),
             _config: config.clone(),
             mrope_state: MRopeState::new(),
             deepstack_state: DeepStackState::new(),
@@ -1238,10 +1246,16 @@ impl Qwen3VLMoeModel {
             None
         };
 
+        // MRoPE tables, built once per forward from this sequence's
+        // `position_ids` rather than once per layer. Every layer's rope config
+        // is identical, so the per-layer builds this replaces recomputed the
+        // same arrays `num_hidden_layers` times per decoded token (#1686).
+        let (cos, sin) = self.mrope.forward(&position_ids);
+
         // This sequence's DeepStack entry (the fallback for the CLI).
         self.deepstack_state.with_entry(seq_id, |deepstack| {
             for (layer_idx, layer) in self.layers.iter().enumerate() {
-                h = layer.forward(&h, &mut caches[layer_idx], mask, &position_ids);
+                h = layer.forward(&h, &mut caches[layer_idx], mask, &cos, &sin);
 
                 // DeepStack: inject visual features after this layer
                 if let Some(entry) = deepstack
@@ -1469,14 +1483,7 @@ impl Qwen3VLMoeModel {
         positions: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         let mut h = self.embed_tokens.forward(input_ids);
-        let tables = positions.map(|positions| {
-            self.layers
-                .first()
-                .expect("Qwen3VLMoe native decode requires at least one layer")
-                .attn
-                .mrope
-                .forward(positions)
-        });
+        let tables = positions.map(|positions| self.mrope.forward(positions));
         for layer_idx in 0..self.layers.len() {
             let mut layer_caches = crate::models::batched_decode_cache::collect_layer_caches(
                 batch_caches,

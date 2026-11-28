@@ -47,7 +47,7 @@ const stubCompactViewport = (): void => {
 const isPanelOpen = (): boolean => panel().hasAttribute('open');
 
 function Shell({ connectionLabel }: { connectionLabel: string }): React.JSX.Element {
-  return <AppShell locale="en" route="models" onRouteChange={() => undefined} onCommand={() => undefined} onHelp={() => undefined} onNewChat={() => undefined} onOpenModel={() => undefined} loadedModels={[]} connection={{ label: connectionLabel, state: 'streaming', details: null }}><p>Route content</p></AppShell>;
+  return <AppShell locale="en" route="models" onRouteChange={() => undefined} onCommand={() => undefined} onHelp={() => undefined} onNewChat={() => undefined} onOpenModel={() => undefined} loadedModels={[]} throughput={{ state: 'hidden' }} reachability={{ kind: 'live', phase: 'streaming', text: 'Server reachable', title: connectionLabel }} sidebarCollapsed={false} onSidebarCollapsedChange={() => undefined} connection={{ label: connectionLabel, state: 'streaming', details: null }}><p>Route content</p></AppShell>;
 }
 
 describe('navigation drawer adoption', () => {

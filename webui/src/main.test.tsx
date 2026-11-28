@@ -313,11 +313,12 @@ describe('mlxcel WebUI shell', () => {
     const fallbacks = document.querySelectorAll<HTMLElement>('[data-dialog-focus-fallback]');
     expect(fallbacks).toHaveLength(1);
     expect(fallbacks[0].dataset.testid).toBe(titleId);
-    expect(fallbacks[0].matches('.app-content .ds-page-header h1.uic-page-header__title')).toBe(true);
+    // The title is the route's h1, sent to the shell header by its PageHeader.
+    expect(fallbacks[0].matches('.app-header .ds-page-header-bar h1.uic-page-header__title')).toBe(true);
     expect(fallbacks[0].tabIndex).toBe(-1);
   });
 
-  it('lands focus on the route PageHeader title inside the shell PageLayout when a dialog closes after its trigger was detached', async () => {
+  it('lands focus on the route PageHeader title in the shell header when a dialog closes after its trigger was detached', async () => {
     renderApp();
     const trigger = document.createElement('button');
     trigger.textContent = 'Temporary trigger';
@@ -332,6 +333,7 @@ describe('mlxcel WebUI shell', () => {
     const title = element('[data-testid="models-title"]');
     expect(document.activeElement).toBe(title);
     expect(title.hasAttribute('data-dialog-focus-fallback')).toBe(true);
-    expect(title.closest('.app-content.uic-page-layout')).not.toBeNull();
+    expect(title.closest('.app-header .app-header-page')).not.toBeNull();
+    expect(document.querySelector('.app-content.uic-page-layout .ds-page-header')).not.toBeNull();
   });
 });

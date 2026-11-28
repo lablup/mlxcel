@@ -2,7 +2,7 @@ import { expect, test, type Locator, type Page } from '@playwright/test';
 import catalog from '../../tests/fixtures/webui/examples/catalog.page.json' with { type: 'json' };
 import bootstrap from '../../tests/fixtures/webui/examples/bootstrap.model-free.json' with { type: 'json' };
 import runtime from '../../tests/fixtures/webui/examples/runtime.snapshot.json' with { type: 'json' };
-import { bootProduct, browserStorageDump, installMockApi, loginWithMockApi, productVariants, readyCatalog, type CatalogPage } from './browser-fixtures';
+import { bootProduct, browserStorageDump, installMockApi, loginWithMockApi, productVariants, readyCatalog, revealHeaderActions, type CatalogPage } from './browser-fixtures';
 import { expectAxeClean, expectSafeLayout } from './browser-assertions';
 import { fixtureString, localizedPair, type FixtureLocale } from './strings-fixture';
 
@@ -92,6 +92,7 @@ for (const width of [1440, 390]) {
     expect(await browserStorageDump(page)).not.toContain('안녕하세요');
     // Conversation settings, next-turn parameters and local history sit behind one header control.
     const settings = page.getByRole('button',{name:text('chat.settings.title'),exact:true});
+    await revealHeaderActions(page);
     await settings.click();
     const drawer = page.getByTestId('chat-settings-drawer');
     await expect(drawer).toBeVisible(); await settled(drawer);
@@ -119,6 +120,7 @@ for (const width of [1440, 390]) {
     await page.keyboard.press('Escape');
     await expect(editDialog).toBeHidden(); await expect(edit).toBeFocused(); await expect(page.locator('.chat-turn')).toHaveCount(1);
     await testInfo.attach(`chat-${width}.png`,{body:await page.screenshot({fullPage:true}),contentType:'image/png'});
+    await revealHeaderActions(page);
     await page.getByRole('button',{name:text('chat.new_conversation'),exact:true}).click();
     await expect(composer).toBeEnabled();
     await expect(page.locator('.chat-turn')).toHaveCount(0);

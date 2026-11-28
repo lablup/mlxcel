@@ -24,6 +24,8 @@ export type AppearancePreferences = {
   reduceTransparency: boolean;
   highContrast: ContrastPreference;
   locale: Locale;
+  /** The desktop sidebar as its 64 px icon rail. Appearance stored before this field reads as expanded. */
+  sidebarCollapsed: boolean;
 };
 
 export const DEFAULT_APPEARANCE: AppearancePreferences = {
@@ -35,10 +37,13 @@ export const DEFAULT_APPEARANCE: AppearancePreferences = {
   reduceTransparency: false,
   highContrast: 'system',
   locale: 'en',
+  sidebarCollapsed: false,
 };
 
 // Also read by public/theme-bootstrap.js before the app mounts; keep the key and
-// the family/scheme fields in step with it (theme-bootstrap.test.ts checks).
+// the family/scheme fields in step with it (theme-bootstrap.test.ts checks). The
+// bootstrap reads no other field: the sidebar's collapse state is applied by the
+// first React render, which reads it synchronously from this same record.
 export const APPEARANCE_STORAGE_KEY = 'mlxcel.webui.appearance';
 
 function clampIntensity(value: unknown): number {
@@ -99,6 +104,7 @@ export function loadAppearance(): AppearancePreferences {
       reduceTransparency: parsed.reduceTransparency === true,
       highContrast: normalizeContrast(parsed.highContrast),
       locale: isLocale(parsed.locale) ? parsed.locale : DEFAULT_APPEARANCE.locale,
+      sidebarCollapsed: parsed.sidebarCollapsed === true,
     };
   } catch {
     return DEFAULT_APPEARANCE;

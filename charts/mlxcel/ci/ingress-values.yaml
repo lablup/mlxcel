@@ -1,0 +1,25 @@
+# Ingress with TLS, a PDB, and pass-through flags.
+apiKey:
+  existingSecret: mlxcel-api-key
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  hosts:
+    - host: llm.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: llm-example-tls
+      hosts:
+        - llm.example.com
+pdb:
+  enabled: true
+extraArgs:
+  - --ctx-size
+  - "8192"
+extraEnv:
+  - name: LLAMA_ARG_N_PARALLEL
+    value: "4"

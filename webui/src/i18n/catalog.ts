@@ -2,6 +2,7 @@ import { modelStrings } from '../features/models/strings';
 import { chatStrings } from '../features/chat/strings';
 import { settingsStrings } from '../features/settings/strings';
 import { activityStrings } from '../features/activity/strings';
+import { shellStrings } from '../design-system/strings';
 
 export type Locale = 'en' | 'ko';
 
@@ -9,6 +10,7 @@ export type StringKey = typeof modelStrings[number]['key']
   | typeof chatStrings[number]['key']
   | typeof settingsStrings[number]['key']
   | typeof activityStrings[number]['key']
+  | typeof shellStrings[number]['key']
   | 'app.title'
   | 'app.subtitle'
   | 'nav.models'
@@ -219,12 +221,12 @@ export const entries: Entry[] = [
   { key: 'toolbar.help', en: 'Keyboard help', ko: '키보드 도움말', test_id: 'toolbar-help' },
   { key: 'toolbar.logout', en: 'Clear WebUI session', ko: 'WebUI 세션 지우기', test_id: 'toolbar-logout' },
   { key: 'toolbar.menu', en: 'Open navigation', ko: '내비게이션 열기', test_id: 'toolbar-menu' },
-  { key: 'toolbar.loaded.label', en: 'Loaded models', ko: '로드된 모델', test_id: 'toolbar-loaded' },
-  { key: 'toolbar.loaded.none', en: 'No model loaded', ko: '로드된 모델 없음', test_id: 'toolbar-loaded-none' },
-  { key: 'toolbar.loaded.unknown', en: 'Loaded models unknown', ko: '로드된 모델 알 수 없음', test_id: 'toolbar-loaded-unknown' },
-  { key: 'toolbar.loaded.count', en: '{count} loaded', ko: '{count}개 로드됨', test_id: 'toolbar-loaded-count' },
+  { key: 'toolbar.loaded.label', en: 'Running models', ko: '실행 중인 모델', test_id: 'toolbar-loaded' },
+  { key: 'toolbar.loaded.none', en: 'No running model', ko: '실행 중인 모델 없음', test_id: 'toolbar-loaded-none' },
+  { key: 'toolbar.loaded.unknown', en: 'Running models unknown', ko: '실행 중인 모델 알 수 없음', test_id: 'toolbar-loaded-unknown' },
+  { key: 'toolbar.loaded.count', en: '{count} running', ko: '{count}개 실행 중', test_id: 'toolbar-loaded-count' },
   { key: 'toolbar.loaded.more', en: '+{count}', ko: '+{count}', test_id: 'toolbar-loaded-more' },
-  { key: 'toolbar.loaded.more_label', en: '+{count}, show all loaded models', ko: '+{count}, 로드된 모델 모두 보기', test_id: 'toolbar-loaded-more-label' },
+  { key: 'toolbar.loaded.more_label', en: '+{count}, show all running models', ko: '+{count}, 실행 중인 모델 모두 보기', test_id: 'toolbar-loaded-more-label' },
   { key: 'connection.ready', en: 'Shell loaded; local API not connected', ko: '셸 로드됨; 로컬 API 미연결', test_id: 'connection-ready' },
   { key: 'connection.offline', en: 'Server connection is offline', ko: '서버 연결이 오프라인입니다', test_id: 'connection-offline' },
   { key: 'connection.prompt.title', en: 'Connect to the local WebUI API', ko: '로컬 WebUI API에 연결하세요', test_id: 'connection-prompt-title' },
@@ -404,6 +406,8 @@ export const entries: Entry[] = [
   ...chatStrings,
   ...settingsStrings,
   ...activityStrings,
+  // Widened first: one more literal tuple in this array is more than the checker can unify.
+  ...(shellStrings as ReadonlyArray<Entry>),
 ];
 
 const table = new Map(entries.map((entry) => [entry.key, entry]));
