@@ -134,7 +134,7 @@ export const mlxcelGlassTheme = {
     "--color-on-accent": "light-dark(#ffffff, #ffffff)",
     "--color-on-success": "light-dark(#ffffff, #111111)",
     "--color-on-error": "light-dark(#ffffff, #111111)",
-    "--color-on-warning": "#111111",
+    "--color-on-warning": "light-dark(#ffffff, #111111)",
     "--color-info": "light-dark(#0058b9, #6cb2ff)",
     "--color-info-muted": "light-dark(rgba(0, 88, 185, 0.10), rgba(64, 156, 255, 0.14))",
     "--color-on-info": "light-dark(#ffffff, #111111)",

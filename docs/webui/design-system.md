@@ -64,15 +64,15 @@ The geometry is the same in both schemes, so each layer's color is one `light-da
 
 ## Motion
 
-- Durations are `--mx-motion-fast` 100 ms and `--mx-motion-mid` 200 ms, replacing 120 / 160 / 180 ms. A theme switch cross-fades over `--mx-motion-theme`, 250 ms ease-in-out.
-- Loaded content fades in while rising `--mx-motion-rise` (10 px).
-- Decorative animations run a finite number of times.
+- Durations are `--mx-motion-fast` 100 ms and `--mx-motion-mid` 200 ms, replacing 120 / 160 / 180 ms. A theme switch cross-fades over `--mx-motion-theme`, 250 ms ease-in-out (target, built by later sub-issues of #3526: the token is defined and nothing reads it yet).
+- Loaded content fades in while rising `--mx-motion-rise` (10 px) (target, built by later sub-issues of #3526: the token is defined and nothing reads it yet).
+- Decorative animations run a finite number of times (target, built by later sub-issues of #3526: the status pulse and the indeterminate slide still repeat indefinitely).
 - Every animation has a reduced-motion path: `prefers-reduced-motion` and the in-app `data-reduce-motion` both set the durations to 1 ms and the rise to 0, and stop transitions and animations globally (`components.css`).
 - Scroll containers use `scrollbar-gutter: stable`.
 
 ## Focus
 
-A focus ring in the accent color (`--mx-focus-ring`, a 2 px ring of `--mx-color-accent`) on every control except text fields, which show a border-color change to the accent instead of a ring (#3526 decision 8, WCAG 2.4.7).
+A focus ring in the accent color (`--mx-focus-ring`, a 2 px ring of `--mx-color-accent`) on every control except text fields, which show a border-color change to the accent instead of a ring (#3526 decision 8, WCAG 2.4.7). The text-field border-color focus is a target, built by later sub-issues of #3526: `components.css` still draws the ring on text fields. The text-field border-color focus is a target, built by later sub-issues of #3526: `components.css` still draws the ring on text fields.
 
 ## Icons
 

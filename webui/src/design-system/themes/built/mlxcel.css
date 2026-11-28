@@ -201,7 +201,7 @@
     --color-on-accent: light-dark(#ffffff, #141414);
     --color-on-success: light-dark(#ffffff, #0d0b16);
     --color-on-error: light-dark(#ffffff, #0d0b16);
-    --color-on-warning: #111111;
+    --color-on-warning: light-dark(#ffffff, #0d0b16);
     --color-info: light-dark(#0066cc, #009bdd);
     --color-info-muted: light-dark(#e8f1fb, rgba(0, 155, 221, 0.14));
     --color-on-info: light-dark(#ffffff, #111111);

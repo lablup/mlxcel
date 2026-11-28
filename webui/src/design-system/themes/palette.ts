@@ -57,7 +57,7 @@ export interface ProductPalette {
   /** Error as text; reaches 4.5:1 on every background tier and on `errorMuted`. */
   errorText: Pair;
   errorMuted: Pair;
-  /** The label on a solid status fill (error, success). */
+  /** The label on a solid status fill (error, success, warning). */
   onStatus: Pair;
   /** The modal and drawer scrim. */
   scrim: Pair;
@@ -154,6 +154,7 @@ export function productTokens(palette: ProductPalette): NonNullable<DefineThemeI
     '--color-text-warning': palette.warning,
     '--color-icon-warning': palette.warning,
     '--color-border-warning': palette.warning,
+    '--color-on-warning': palette.onStatus,
     '--color-error': palette.error,
     '--color-error-muted': palette.errorMuted,
     '--color-text-error': palette.errorText,

@@ -3,7 +3,7 @@ import React, { useCallback, useId, useRef } from 'react';
 import { Drawer as CommonDrawer } from '@lablup/ui-common/Drawer';
 import { IconButton } from './common-adapters';
 
-// The approved 4185 off-canvas sheet: 320 px (520 px for `medium`), inset 12 px; CSS keeps
+// The off-canvas sheet: 320 px (520 px for `medium`), inset 12 px; CSS keeps
 // the inset and the rounded sheet. `side` picks the edge it slides from.
 const SHEET_WIDTHS = { narrow: 320, medium: 520 } as const;
 
