@@ -7,8 +7,8 @@ const STORAGE_KEY = 'mlxcel.webui.appearance';
 
 // The color each family and scheme paints on <html> before anything mounts (--color-background-body).
 const CANVAS: Record<string, string> = {
-  'mlxcel-light': 'rgb(243, 244, 246)',
-  'mlxcel-dark': 'rgb(14, 17, 23)',
+  'mlxcel-light': 'rgb(251, 251, 253)',
+  'mlxcel-dark': 'rgb(13, 11, 22)',
   'glass-light': 'rgb(230, 235, 243)',
   'glass-dark': 'rgb(11, 13, 18)',
 };
@@ -51,7 +51,7 @@ async function holdAppModule(page: Page): Promise<() => void> {
 
 async function preMountState(page: Page): Promise<{ theme: string | null; astryxTheme: string | null; family: string | null; preference: string | null; canvas: string; colorScheme: string; mounted: number }> {
   // Wait for the stylesheet (a theme-independent :root token), not for a theme to apply.
-  await page.waitForFunction(() => getComputedStyle(document.documentElement).getPropertyValue('--mx-space-1').trim() !== '');
+  await page.waitForFunction(() => getComputedStyle(document.documentElement).getPropertyValue('--mx-padding-1').trim() !== '');
   return page.evaluate(() => ({
     theme: document.documentElement.getAttribute('data-theme'),
     astryxTheme: document.documentElement.getAttribute('data-astryx-theme'),
@@ -172,18 +172,45 @@ test.describe('theme system', () => {
     await expect(page.getByTestId('settings-title')).toBeVisible();
   });
 
-  test('keeps the mlxcel baseline values unchanged, now as the Astryx tokens Astryx components read', async ({ page }) => {
-    for (const [scheme, expected] of [
-      // The pre-#1903 :root values (--color-bg, --color-text, --color-focus, --color-bg-elevated, --color-separator, --material-content-bg).
-      ['light', { '--color-background-body': 'rgb(243, 244, 246)', '--color-text-primary': 'rgb(21, 26, 36)', '--color-text-accent': 'rgb(36, 91, 216)', '--color-accent': 'rgb(36, 91, 216)', '--mx-button-primary-fill': 'rgb(36, 91, 216)', '--mx-button-danger-fill': 'rgb(198, 53, 43)', '--color-background-surface': 'rgb(255, 255, 255)', '--color-border': 'rgba(33, 42, 61, 0.12)', '--mx-material-content-bg': 'rgba(255, 255, 255, 0.82)' }],
-      ['dark', { '--color-background-body': 'rgb(14, 17, 23)', '--color-text-primary': 'rgb(245, 247, 251)', '--color-text-accent': 'rgb(157, 189, 255)', '--color-accent': 'rgb(36, 91, 216)', '--mx-button-primary-fill': 'rgb(36, 91, 216)', '--mx-button-danger-fill': 'rgb(198, 53, 43)', '--color-background-surface': 'rgb(24, 29, 39)', '--color-border': 'rgba(255, 255, 255, 0.12)', '--mx-material-content-bg': 'rgba(25, 29, 38, 0.84)' }],
+  test('paints the mlxcel palette of the design contract, as the Astryx tokens Astryx components read', async ({ page }) => {
+    for (const [scheme, expected, primary] of [
+      // docs/webui/design-system.md#palette (#3526): layout, text, accent as text, the solid accent under a label, the error fill, container, border.
+      ['light', { '--color-background-body': 'rgb(251, 251, 253)', '--color-text-primary': 'rgb(20, 20, 20)', '--color-text-accent': 'rgb(124, 58, 237)', '--color-accent': 'rgb(124, 58, 237)', '--focus-outline-color': 'rgb(139, 92, 246)', '--mx-button-primary-fill': 'rgb(124, 58, 237)', '--mx-button-danger-fill': 'rgb(200, 35, 51)', '--color-background-surface': 'rgb(255, 255, 255)', '--color-border': 'rgb(220, 220, 228)', '--mx-material-content-bg': 'rgb(255, 255, 255)', '--color-text-error': 'rgb(200, 35, 51)' }, { color: 'rgb(124, 58, 237)', label: 'rgb(255, 255, 255)' }],
+      ['dark', { '--color-background-body': 'rgb(13, 11, 22)', '--color-text-primary': 'rgb(255, 255, 255)', '--color-text-accent': 'rgb(167, 139, 250)', '--color-accent': 'rgb(167, 139, 250)', '--focus-outline-color': 'rgb(167, 139, 250)', '--mx-button-primary-fill': 'rgb(167, 139, 250)', '--mx-button-danger-fill': 'rgb(200, 35, 51)', '--color-background-surface': 'rgb(21, 18, 31)', '--color-border': 'rgb(58, 51, 82)', '--mx-material-content-bg': 'rgb(21, 18, 31)', '--color-text-error': 'rgb(228, 109, 111)' }, { color: 'rgb(167, 139, 250)', label: 'rgb(20, 20, 20)' }],
     ] as const) {
       await bootFresh(page, `baseline-${scheme}`, { colorScheme: scheme, material: 'glass', locale: 'en', glassIntensity: 35, highContrast: 'off' });
       expect(await resolvedColors(page, Object.keys(expected))).toEqual(expected);
       // Inside the root <Theme> wrapper too, where Astryx re-declares its tokens.
       expect(await resolvedColors(page, Object.keys(expected), '[data-astryx-theme]:not(html)')).toEqual(expected);
-      expect(await buttonFill(page, '.ds-button-primary')).toEqual({ color: 'rgb(36, 91, 216)', image: 'none' });
-      expect(await buttonFill(page, '.ds-button-danger')).toEqual({ color: 'rgb(198, 53, 43)', image: 'none' });
+      expect(await buttonFill(page, '.ds-button-primary')).toEqual({ color: primary.color, image: 'none' });
+      expect(await page.locator('.ds-button-primary').first().evaluate((element) => getComputedStyle(element).color)).toBe(primary.label);
+      expect(await buttonFill(page, '.ds-button-danger')).toEqual({ color: 'rgb(200, 35, 51)', image: 'none' });
+    }
+  });
+
+  test('sets the 0.875rem root, so every rem token computes to 7/8 of its nominal value', async ({ page }) => {
+    for (const themeFamily of ['mlxcel', 'glass'] as const) {
+      await bootFresh(page, `root-${themeFamily}`, { themeFamily, colorScheme: 'light', material: 'glass', locale: 'en', glassIntensity: 35, highContrast: 'off' });
+      const sizes = await page.evaluate(() => {
+        const probe = (property: string): number => {
+          const element = document.createElement('div');
+          element.style.setProperty('width', `var(${property})`);
+          document.querySelector('[data-astryx-theme]:not(html)')?.append(element);
+          const width = element.getBoundingClientRect().width;
+          element.remove();
+          return width;
+        };
+        return {
+          root: getComputedStyle(document.documentElement).fontSize,
+          body: probe('--text-body-size'),
+          supporting: probe('--text-supporting-size'),
+          heading1: probe('--text-heading-1-size'),
+          paddingStep: probe('--mx-padding-4'),
+          gapStep: probe('--mx-gap-6'),
+          control: probe('--mx-control-height'),
+        };
+      });
+      expect(sizes, themeFamily).toEqual({ root: '14px', body: 14, supporting: 12.25, heading1: 28, paddingStep: 14, gapStep: 21, control: 31.5 });
     }
   });
 
@@ -247,7 +274,7 @@ test.describe('theme system', () => {
     };
     const moving = await transform(false);
     expect(moving.press).toMatch(/^scale\(0?\.985\)$/);
-    expect(moving.fast).toBe(120);
+    expect(moving.fast).toBe(100);
     expect(await transform(true)).toEqual({ press: 'none', fast: 1 });
     await page.emulateMedia({ reducedMotion: 'reduce' });
     expect(await transform(false)).toEqual({ press: 'none', fast: 1 });

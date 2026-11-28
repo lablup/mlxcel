@@ -1,33 +1,30 @@
 /* Copyright 2025-2026 Lablup Inc. Licensed under the Apache License, Version 2.0. */
 /*
- * mlxcel family: the product-only tokens of the approved 4185 baseline, the
- * default family. Its colors are the Astryx theme in mlxcel.theme.ts (built into
- * built/mlxcel.css); what stays here has no Astryx role: the chrome and content
- * materials, the two shadows and the solid button fills.
+ * mlxcel family: the product-only tokens of the default family. Its colors are
+ * the Astryx theme in mlxcel.theme.ts (built into built/mlxcel.css); what stays
+ * here has no Astryx role: the chrome and content materials, the card and
+ * chrome shadows and the solid button fills. Content surfaces are the opaque
+ * container tier and cards on the canvas carry no shadow
+ * (docs/webui/design-system.md#elevation).
  *
  * These rules are the base for every family, keyed on :root; glass.css overrides
  * them under [data-theme-family="glass"]. Colors use light-dark(), which follows
- * the color-scheme the built theme sets from data-theme; only a value whose
- * geometry differs between schemes is keyed on data-theme.
+ * the color-scheme the built theme sets from data-theme.
  */
 :root {
-  --mx-material-glass-bg: light-dark(rgba(248, 249, 251, var(--mx-material-glass-alpha)), rgba(24, 28, 36, var(--mx-material-glass-alpha)));
-  --mx-material-content-bg: light-dark(rgba(255, 255, 255, 0.82), rgba(25, 29, 38, 0.84));
-  --mx-material-control-bg: light-dark(rgba(255, 255, 255, 0.58), rgba(255, 255, 255, 0.08));
-  --mx-shadow-chrome: 0 1px 0 light-dark(rgba(255, 255, 255, 0.62), rgba(255, 255, 255, 0.08)) inset;
-  --mx-shadow-card: 0 12px 36px rgba(31, 37, 52, 0.07);
-  --mx-button-primary-solid: #245bd8;
+  --mx-material-glass-bg: light-dark(rgba(251, 251, 253, var(--mx-material-glass-alpha)), rgba(21, 18, 31, var(--mx-material-glass-alpha)));
+  --mx-material-content-bg: var(--color-background-surface);
+  --mx-material-control-bg: var(--color-background-muted);
+  --mx-shadow-chrome: none;
+  --mx-shadow-card: none;
+  --mx-button-primary-solid: var(--color-accent);
   --mx-button-primary-fill: var(--mx-button-primary-solid);
-  --mx-button-primary-fill-active: #1c4dbc;
-  --mx-button-danger-solid: #c6352b;
+  --mx-button-primary-fill-active: light-dark(#6d28d9, #9575fa);
+  --mx-button-danger-solid: #c82333;
   --mx-button-danger-fill: var(--mx-button-danger-solid);
-  --mx-button-danger-fill-active: #aa2b23;
+  --mx-button-danger-fill-active: #a51d2a;
   --mx-button-primary-border: var(--mx-button-primary-solid);
   --mx-button-danger-border: var(--mx-button-danger-solid);
   --mx-button-primary-shadow: none;
   --mx-button-danger-shadow: none;
-}
-
-:root[data-theme="dark"] {
-  --mx-shadow-card: 0 14px 40px rgba(0, 0, 0, 0.22);
 }

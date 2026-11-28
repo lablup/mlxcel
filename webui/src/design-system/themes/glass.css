@@ -4,8 +4,8 @@
  * licensed under the Apache License, Version 2.0. See the top-level NOTICE
  * file for the attribution. */
 /*
- * glass family: the product-only tokens of the frosted-glass look in the macOS
- * 27 design language epic #1834 set. Its colors are the Astryx theme in
+ * glass family: the product-only tokens of the frosted-glass family, on the
+ * shared tokens of docs/webui/design-system.md (#3526). Its colors are the Astryx theme in
  * glass.theme.ts (built into built/mlxcel-glass.css); this file holds the
  * translucent chrome with a top light reflection, soft translucent borders,
  * tinted glass controls and gradient highlights on filled buttons, while
@@ -37,7 +37,7 @@
   --mx-glass-highlight: linear-gradient(180deg, light-dark(rgba(255, 255, 255, 0.18), rgba(255, 255, 255, 0.15)) 0%, light-dark(rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.04)) 40%, transparent 100%);
   --mx-glass-button-shadow: 0 1px 3px light-dark(rgba(0, 88, 185, 0.2), rgba(0, 0, 0, 0.35));
   --mx-glass-danger-shadow: 0 1px 3px light-dark(rgba(179, 38, 30, 0.2), rgba(0, 0, 0, 0.35));
-  --mx-button-primary-solid: light-dark(#0058b9, #0a5bc0);
+  --mx-button-primary-solid: var(--color-accent);
   --mx-button-primary-fill: var(--mx-glass-highlight), var(--mx-button-primary-solid);
   --mx-button-primary-fill-active: light-dark(#004a9c, #0a4ea6);
   --mx-button-danger-solid: #b3261e;
