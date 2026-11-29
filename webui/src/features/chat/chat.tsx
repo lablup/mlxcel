@@ -85,6 +85,7 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
   const composer = useRef<HTMLTextAreaElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
   const listPaneRef = useRef<HTMLElement>(null);
+  const conversationRef = useRef<HTMLElement>(null);
   const imageEpoch = useRef(0);
   const composing = useRef(false);
   const statusEpoch = useRef(0);
@@ -109,21 +110,29 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
       request.flush();
     }
   }, []);
-  // Narrowing to one pane keeps the pane that holds focus, so focus never lands on a hidden control.
+  // Narrowing to one pane shows the pane that holds focus, so focus never lands on a hidden
+  // control; a pane left over from an earlier narrow window does not win over it.
   useEffect(() => {
     if (!compact) return;
     const focused = document.activeElement;
-    if (focused && listPaneRef.current?.contains(focused)) setPane('list');
+    setPane(focused && listPaneRef.current?.contains(focused) ? 'list' : 'conversation');
   }, [compact]);
 
+  // Each pane's focus target skips controls a running request disables, so focus never drops to <body>.
   const focusList = (): void => {
-    (listRef.current?.querySelector<HTMLElement>('[aria-current="true"]') ?? listPaneRef.current?.querySelector<HTMLElement>('button:not(:disabled)'))?.focus();
+    (listRef.current?.querySelector<HTMLElement>('[aria-current="true"]:not(:disabled)') ?? listPaneRef.current?.querySelector<HTMLElement>('button:not(:disabled)'))?.focus();
+  };
+  const focusConversation = (): void => {
+    const field = composer.current;
+    if (field && !field.disabled) { field.focus(); return; }
+    const pane = conversationRef.current;
+    (pane?.querySelector<HTMLElement>('.chat-composer-bar > button:not(:disabled)') ?? pane?.querySelector<HTMLElement>('.chat-messages'))?.focus();
   };
   // At one pane a time, the pane switch moves focus into the pane that is now shown.
   const showPane = (next: Pane): void => {
     setPane(next);
     if (!compact) return;
-    window.requestAnimationFrame(() => { if (next === 'list') focusList(); else composer.current?.focus(); });
+    window.requestAnimationFrame(() => { if (next === 'list') focusList(); else focusConversation(); });
   };
   // Discarding a draft (its text or attached images) asks first; nothing to lose runs at once.
   const discardingDraft = (run: () => void): void => {
@@ -271,17 +280,17 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
     else setPendingRegenerate({ conversationId: current.id, turnId, index });
   };
   // Answer-time checks drop a stale conversation, a stale turn at that index or a started request.
-  const stalePending = (pending: PendingTurn | null): pending is null => pending === null || locked || current === null || current.id !== pending.conversationId || current.turns[pending.index]?.id !== pending.turnId;
+  const stalePending = (pending: PendingTurn | null): boolean => pending === null || locked || current === null || current.id !== pending.conversationId || current.turns[pending.index]?.id !== pending.turnId;
   const confirmRegenerate = (): void => {
     const pending = pendingRegenerate;
     setPendingRegenerate(null);
-    if (stalePending(pending) || current === null) return;
+    if (pending === null || stalePending(pending) || current === null) return;
     rerun(current, pending.index);
   };
   const confirmEdit = (): void => {
     const pending = pendingEdit;
     setPendingEdit(null);
-    if (stalePending(pending) || current === null) return;
+    if (pending === null || stalePending(pending) || current === null) return;
     const { index } = pending;
     setDraft(current.turns[index].prompt); setImages(current.turns[index].images);
     updateConversation({ ...current, turns: current.turns.slice(0, index) });
@@ -351,7 +360,7 @@ export function Chat({ locale }: { locale: Locale }): React.JSX.Element {
         </div>
         <ConversationList locale={locale} conversations={conversations} currentId={currentId} disabled={locked} atLimit={atLimit} onSelect={select} onRename={rename} onDelete={(id) => { const item = conversations.find((entry) => entry.id === id); if (item && !locked) setPendingDelete({ id, title: item.title }); }} listRef={listRef} />
       </nav>
-      <section className="chat-conversation" aria-labelledby={titleId}>
+      <section className="chat-conversation" aria-labelledby={titleId} ref={conversationRef}>
         <header className="chat-conversation-header">
           <IconButton className="chat-pane-toggle" label={t(locale, 'chat.list.open')} icon="list" onClick={() => showPane('list')} data-testid="chat-list-open" />
           <h2 className="chat-conversation-title" id={titleId}>{current?.title ?? t(locale, 'chat.conversation.default_title')}</h2>

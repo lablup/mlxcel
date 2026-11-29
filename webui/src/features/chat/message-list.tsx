@@ -65,7 +65,7 @@ function UserMessage({ turn, index, busy, locale, onEdit, onReuse }: { turn: Cha
       <div className="chat-message-actions" role="group" aria-label={t(locale, 'chat.message.prompt_actions')}>
         <IconButton label={t(locale, 'chat.message.copy_prompt')} icon="copy" onClick={() => copy(turn.prompt, 'chat.message.copied_prompt', 'chat.message.copy_prompt_failed')} />
         <IconButton label={t(locale, 'chat.transcript.edit')} icon="edit" disabled={busy} onClick={() => onEdit(index)} />
-        <ActionMenu label={t(locale, 'chat.message.more_prompt')} actions={[{ id: 'reuse', label: t(locale, 'chat.message.reuse_prompt'), icon: 'edit', disabled: busy, onSelect: () => onReuse(index) }]} />
+        <ActionMenu label={t(locale, 'chat.message.more_prompt')} actions={[{ id: 'reuse', label: t(locale, 'chat.message.reuse_prompt'), disabled: busy, onSelect: () => onReuse(index) }]} />
       </div>
       <span className="chat-copy-status" role="status">{copyStatus === null ? '' : t(locale, copyStatus)}</span>
     </div>

@@ -352,14 +352,14 @@ describe('conversation view', () => {
   act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(prompt, 'Be brief.'); prompt.dispatchEvent(new Event('input', { bubbles: true })); });
   expect(description()).toBe(t('en', 'chat.params.changed_system'));
  });
- it('marks the privacy tool with a dot while saving on this device is on', () => {
+ it('names the privacy tool and keeps its dot off while only image inclusion is checked', () => {
   const tool = (): HTMLButtonElement | null => host.querySelector<HTMLButtonElement>('[data-testid="chat-privacy-open"]');
   expect(tool()?.getAttribute('aria-label')).toBe(t('en', 'chat.privacy.summary'));
   expect(tool()?.closest('.chat-scope-tool')?.hasAttribute('data-changed')).toBe(false);
+  // Including images alone saves nothing, so it is no change from memory-only.
   const images = Array.from(host.querySelectorAll<HTMLInputElement>('[data-testid="chat-privacy-dialog"] input[type="checkbox"]'))[1];
   act(() => images.click());
-  expect(tool()?.closest('.chat-scope-tool')?.hasAttribute('data-changed')).toBe(true);
-  expect(document.getElementById(tool()?.getAttribute('aria-describedby') ?? '')?.textContent).toBe(t('en', 'chat.privacy.changed'));
+  expect(tool()?.closest('.chat-scope-tool')?.hasAttribute('data-changed')).toBe(false);
  });
  it('keeps the system prompt and next-turn parameters in the Parameters dialog, local history in its own dialog, and no drawer or details in the main column', () => {
   act(() => replaceConversations([conversation('Settings', 1_000)]));
@@ -445,6 +445,18 @@ describe('conversation view', () => {
   const edit = document.querySelector('dialog[data-testid="chat-edit-dialog"]');
   expect(edit?.textContent).toContain(t('en', 'chat.draft.discard.note'));
   await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="chat-edit-dialog-cancel"]')?.click());
+ });
+ it('keeps focus on an enabled control when panes switch while a request runs', async () => {
+  vi.stubGlobal('matchMedia', vi.fn((query: string) => ({ matches: query === '(max-width: 960px)', media: query, addEventListener: () => undefined, removeEventListener: () => undefined })));
+  act(() => root.render(<><DefaultsControl/><Chat locale="en"/></>));
+  mocked.stream.mockImplementation(() => new Promise<void>(() => undefined));
+  input('Hello'); await act(async () => button('Send').click());
+  await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="chat-list-open"]')?.click());
+  await frames(2);
+  expect(document.activeElement).toBe(host.querySelector('[data-testid="chat-list-back"]'));
+  await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="chat-list-back"]')?.click());
+  await frames(2);
+  expect(document.activeElement).toBe(button(t('en', 'chat.stop')));
  });
  it('shows one pane at a time at 960px and below, switching from the conversation header and on selection', async () => {
   const listeners = new Set<() => void>();

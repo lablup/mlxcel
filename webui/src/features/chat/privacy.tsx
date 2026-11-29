@@ -13,7 +13,7 @@ type Confirmation =
   | { kind: 'clear' }
   | { kind: 'replace-import'; imported: ChatConversation[]; operation: number; trigger: HTMLElement };
 
-/** `onChanged` reports whether saving differs from the memory-only default, for the header tool's dot. */
+/** `onChanged` reports whether saving is on (the memory-only default is off), for the header tool's dot. */
 export function HistoryControls({ conversations, busy, onPending, limits, onReplace, onChanged, locale }: { conversations: ChatConversation[]; busy: boolean; onPending: (pending: boolean) => void; limits: MediaImageLimits | undefined; onReplace: (next: ChatConversation[]) => void; onChanged?: (changed: boolean) => void; locale: Locale }): React.JSX.Element {
   const repository = useRef(createHistoryRepository());
   const [pending, setPending] = useState(false);
@@ -31,7 +31,7 @@ export function HistoryControls({ conversations, busy, onPending, limits, onRepl
   const [refocusClear, setRefocusClear] = useState(false);
   const epoch = useRef(0);
   const onChangedRef = useRef(onChanged); onChangedRef.current = onChanged;
-  useEffect(() => { onChangedRef.current?.(enabled || includeImages); }, [enabled, includeImages]);
+  useEffect(() => { onChangedRef.current?.(enabled); }, [enabled]);
   useEffect(() => {
     if (!enabled) return;
     const timer = setTimeout(() => { void repository.current.save(conversations, { includeImages }).catch(() => setMessage('chat.privacy.save_failed')); }, 300);

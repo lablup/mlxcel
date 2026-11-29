@@ -2709,13 +2709,13 @@
     {
       "key": "chat.draft.discard.confirm.title",
       "en": "Discard your draft?",
-      "ko": "작성 중인 메시지를 삭제할까요?",
+      "ko": "초안을 삭제할까요?",
       "test_id": "chat-draft-discard-confirm-title"
     },
     {
       "key": "chat.draft.discard.confirm.body",
       "en": "The message you have not sent and its attached images are removed.",
-      "ko": "보내지 않은 메시지와 첨부한 이미지가 삭제됩니다.",
+      "ko": "보내지 않은 초안과 첨부한 이미지가 삭제됩니다.",
       "test_id": "chat-draft-discard-confirm-body"
     },
     {
