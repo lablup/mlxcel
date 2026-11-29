@@ -139,7 +139,11 @@ test('the status bar names the running model and its item opens the inspector wi
   await page.getByRole('link', { name: 'Settings' }).first().click();
   await chip.click();
   await expect(page).toHaveURL(/#models$/);
-  await expect(page.getByRole('complementary', { name: 'Model details' })).toContainText('alpha');
+  // The chip opens the model's detail dialog, titled with its name; it is modal, so close it before using the sidebar.
+  const details = page.getByRole('dialog', { name: 'alpha', exact: true });
+  await expect(details).toContainText('alpha');
+  await page.keyboard.press('Escape');
+  await expect(details).toBeHidden();
   // The footer keeps identity and hides the internal counters in a collapsed disclosure.
   const footer = page.locator('.desktop-sidebar footer');
   await expect(footer.getByTestId('connection-ready')).toHaveText(/^Multi-model, no models · \S+ · v0\.7\.0$/);
@@ -225,6 +229,11 @@ for (const [width, height] of [[400, 844], [700, 900]] as const) {
     names = LONG_NAMES;
     await pageAction(page, 'Refresh server state');
     await expect(page.getByTestId('toolbar-loaded-count')).toHaveText('4 running');
+    // Close the header's overflow menu again: left open, its panel covers the top of the Models list.
+    if (await page.getByTestId('header-more').count() > 0) {
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('header-more')).toHaveAttribute('aria-expanded', 'false');
+    }
     const chips = page.getByTestId('toolbar-loaded-chip');
     await expect(chips).toHaveCount(3);
     const fourChips = (await bar.boundingBox())?.height ?? Infinity;
@@ -404,7 +413,7 @@ test('toasts stack bottom right above the status bar, 360 px wide and three at m
   }
 });
 
-test('the command palette finds a model by name substring and opens its inspector without a model action', async ({ page }) => {
+test('the command palette finds a model by name substring and opens its detail dialog without a model action', async ({ page }) => {
   const mock = await installMockApi(page, 'happy');
   await bootProduct(page, { name: 'palette', width: 1024, height: 768, signedIn: false, appearance: appearance('en') });
   await loginWithMockApi(page);
@@ -421,8 +430,8 @@ test('the command palette finds a model by name substring and opens its inspecto
   await dialog.getByTestId('command-model').click();
   await expect(dialog).toBeHidden();
   await expect(page).toHaveURL(/#models$/);
-  // Below 1100 px the inspector is a drawer, opened on the palette's request (#1918).
-  await expect(page.getByRole('dialog', { name: 'Model details' })).toContainText('alpha');
+  // The model's detail dialog opens on the palette's request (#1918), titled with its name.
+  await expect(page.getByRole('dialog', { name: 'alpha', exact: true })).toContainText('alpha');
   await expect(page.getByRole('complementary', { name: 'Model details' })).toHaveCount(0);
   expect(mock.calls.map((call) => call.url).join('\n')).not.toContain('/ui-api/v1/model-actions');
   expect(mock.calls.filter((call) => call.method !== 'GET')).toEqual([]);

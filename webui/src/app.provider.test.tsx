@@ -312,7 +312,7 @@ describe('provider-backed WebUI shell', () => {
     expect(urls).not.toContain('/ui-api/v1/downloads');
   });
 
-  it('names the server-loaded model in the toolbar with no browser selection and opens its inspector from the chip', async () => {
+  it('names the server-loaded model in the toolbar with no browser selection and opens its detail dialog from the chip', async () => {
     const mock = createMockFetch('happy', readyCatalog);
     renderApp(mock.fetchImpl);
     const region = document.querySelector<HTMLElement>('[data-testid="toolbar-loaded"]');
@@ -332,11 +332,11 @@ describe('provider-backed WebUI shell', () => {
     expect(accessibleName(chips[0])).toBe('alpha Ready');
     expect(chips[0].querySelector('.ds-status-wrap[data-state="ready"]')?.textContent).toBe('Ready');
     expect(document.querySelector('[data-testid="toolbar-loaded-more"]')).toBeNull();
-    expect(document.querySelector('aside[aria-label="Model details"]')).toBeNull();
+    expect(document.querySelector('dialog[data-testid="models-inspector-drawer"][open]')).toBeNull();
     act(() => document.querySelector<HTMLAnchorElement>('[data-testid="nav-settings"]')?.click());
     expect(window.location.hash).toBe('#settings');
     act(() => document.querySelector<HTMLButtonElement>('[data-testid="toolbar-loaded-chip"]')?.click());
-    await waitFor(() => expect(document.querySelector('aside[aria-label="Model details"]')?.textContent).toContain('alpha'));
+    await waitFor(() => expect(document.querySelector('dialog[data-testid="models-inspector-drawer"][open]')?.textContent).toContain('alpha'));
     expect(window.location.hash).toBe('#models');
     expect(mock.calls.map((call) => call.url).join('\n')).not.toContain('/ui-api/v1/model-actions');
   });
@@ -379,7 +379,7 @@ describe('provider-backed WebUI shell', () => {
     await waitFor(() => expect(document.querySelector('[data-testid="toolbar-loaded-count"]')?.textContent).toBe('1 running'));
     expect(selectionChanged).not.toHaveBeenCalled();
     act(() => document.querySelector<HTMLButtonElement>('[data-testid="toolbar-loaded-chip"]')?.click());
-    await waitFor(() => expect(document.querySelector('aside[aria-label="Model details"]')?.textContent).toContain('alpha'));
+    await waitFor(() => expect(document.querySelector('dialog[data-testid="models-inspector-drawer"][open]')?.textContent).toContain('alpha'));
     expect(selectionChanged).toHaveBeenCalledTimes(1);
     act(() => document.querySelector<HTMLAnchorElement>('[data-testid="nav-settings"]')?.click());
     act(() => document.querySelector<HTMLButtonElement>('[data-testid="toolbar-loaded-chip"]')?.click());
@@ -433,7 +433,7 @@ describe('provider-backed WebUI shell', () => {
     expect(mock.calls.map((call) => call.url).join('\n')).not.toContain('/v1/chat/completions');
   });
 
-  it('finds a catalog model in the command palette and opens its inspector without any model action', async () => {
+  it('finds a catalog model in the command palette and opens its detail dialog without any model action', async () => {
     const mock = createMockFetch('happy');
     renderApp(mock.fetchImpl);
     await submitSessionKey('good-key');
@@ -451,7 +451,7 @@ describe('provider-backed WebUI shell', () => {
     act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, catalogFixture.items[0].identity.id.slice(4, 14)); search?.dispatchEvent(new Event('input', { bubbles: true })); });
     expect(dialog?.querySelectorAll('[data-testid="command-model"]')).toHaveLength(1);
     act(() => dialog?.querySelector<HTMLButtonElement>('[data-testid="command-model"]')?.click());
-    await waitFor(() => expect(document.querySelector('aside[aria-label="Model details"]')?.textContent).toContain('alpha'));
+    await waitFor(() => expect(document.querySelector('dialog[data-testid="models-inspector-drawer"][open]')?.textContent).toContain('alpha'));
     expect(window.location.hash).toBe('#models');
     expect(dialog?.hasAttribute('open')).toBe(false);
     expect(mock.calls.filter((call) => call.method !== 'GET')).toEqual([]);

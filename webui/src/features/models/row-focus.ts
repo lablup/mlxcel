@@ -1,10 +1,10 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
-// Focus that follows a row action (Load, Unload) to the control that replaces the one used.
+// Focus that follows a row action (Run, Stop) to the control that replaces the one used.
 import { useEffect, useRef, type RefObject } from 'react';
 import type { CatalogEntry } from '../../api/types';
 
 /** A row control that focus can follow an action to. */
-export type RowTarget = 'load' | 'chat' | 'unload';
+export type RowTarget = 'load' | 'unload';
 /**
  * After a row action, the row controls that should take focus once one can, in order of
  * preference: the first that exists and is enabled wins. `from` is the control the action started
@@ -15,8 +15,8 @@ export type RowTarget = 'load' | 'chat' | 'unload';
 // `page`: the page the row was last seen on, so a re-sort that moves it is told apart from the
 // user turning the page away from it.
 export type RowFocus = { id: string; want: readonly RowTarget[]; from: Element | null; once?: boolean; page?: number };
-/** After a Load: Use in Chat for a chat model; Unload for one without chat (embedding, rerank, transcription). */
-export const AFTER_LOAD: readonly RowTarget[] = ['chat', 'unload'];
+/** After a Run: the row's Stop pill, which replaces Run once the model is running (Use in Chat is in the row's menu). */
+export const AFTER_LOAD: readonly RowTarget[] = ['unload'];
 export const AFTER_UNLOAD: readonly RowTarget[] = ['load'];
 
 /** A callback ref for one row control, stable across renders. */

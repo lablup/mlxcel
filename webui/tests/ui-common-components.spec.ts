@@ -219,7 +219,7 @@ test.describe('shared Badge', () => {
         expect((await row.boundingBox())?.height ?? 0).toBeLessThanOrEqual(48);
         expect(await tasks.evaluateAll((nodes) => nodes.filter((node) => window.getComputedStyle(node).textTransform !== 'none').length)).toBe(0);
       } else {
-        // Narrow: tasks, size and quantization give way to the inspector; name, state and actions stay.
+        // Narrow: tasks, size and quantization give way to the detail dialog; name, state and actions stay.
         await expect(row.locator('td.models-col-tasks')).toBeHidden();
         await expect(row.locator('td.models-col-quantization')).toBeHidden();
         await expect(row.locator('.models-name-state .ds-status')).toBeVisible();

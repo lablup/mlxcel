@@ -251,7 +251,7 @@ Controls are built on the pinned `@lablup/ui-common@0.2.0-alpha.21` (Astryx 0.7.
 |---|---|
 | Actions | `Button`, `IconButton`, `ActionButton` with `actionVerb` and `ACTION_VERBS` (the [fixed verb table](#buttons)), `useButtonFeedback`, `useConfirm` |
 | Fields | `Field`, `Toggle`, `Select` |
-| Dialogs and overlays | `Dialog` (sizes, `tabs`, `footer`), `ConfirmDialog`, `useTabStrip`, `Tooltip`, `ActionMenu` (an icon-only trigger over a short action menu), and `Drawer` until #3525 removes it |
+| Dialogs and overlays | `Dialog` (sizes, `tabs`, `footer`), `ConfirmDialog`, `useTabStrip`, `Tooltip`, `ActionMenu` (an icon-only trigger over a short action menu), `OverflowMenu` (a list row's actions besides its pill), and `Drawer` until #3525 removes it |
 | Notices | `NoticeBanner`, `ErrorBanner`, `notify` and `dismissNotice` (the toast stack), `LoadingStatus` |
 | Data display | `DataTable`, `StaticTable`, `DenseList`, `StatCard`, `StatCardRow`, `StatSummary`, `CountBadge`, `Badge`, `StatusBadge`, `ProgressBar`, `Timestamp` |
 | Layout | `PageHeader`, `PageLayout`, `Card`, `Tabs`, `SmoothHeight`, `EmptyState`, and `Inspector` until #3525 removes it |

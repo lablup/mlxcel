@@ -47,9 +47,9 @@ The library lists checkpoints from three sources, in increasing precedence when 
 | `mlxcel-server --webui --models-dir ~/models/mlx` | Every direct subdirectory of `~/models/mlx` that holds a `config.json`, plus the managed store. |
 | `mlxcel-server --webui` | Only the managed store, `${MLXCEL_CACHE_DIR:-$HOME/.cache/mlxcel}/models`. A store that does not exist yet is an empty library, not an error. |
 | `mlxcel-server --webui --model-store-root /data/mlxcel-models` | The managed store at an explicit root. **Add model** downloads land here. An explicit root that cannot be read stops startup (see [Troubleshooting](#troubleshooting)). |
-| `mlxcel-server --webui -m ~/models/mlx/qwen3-0.6b-4bit` | Single-model mode: that one checkpoint, loaded at startup. Load, Unload, Add model, and Delete are read-only; the model inspector lists the server's reason ("single-model mode does not own the router lifecycle pool" or "... the router managed cache") and the instruction to restart without `-m`/`--model`. |
+| `mlxcel-server --webui -m ~/models/mlx/qwen3-0.6b-4bit` | Single-model mode: that one checkpoint, loaded at startup. Run, Stop, Add model, and Delete are read-only; the Advanced tab of the model's detail dialog lists the server's reason ("single-model mode does not own the router lifecycle pool" or "... the router managed cache") and the instruction to restart without `-m`/`--model`. |
 
-With `--models-dir` or the managed store, the server starts with no model loaded and never loads one implicitly: browsing, filtering, selecting a model, opening Activity, and sending a chat request to an unloaded model all leave it unloaded. A model is loaded only when you press **Load**. The two exceptions are explicit: single-model mode loads its `-m` checkpoint at startup, and a preset section with `load-on-startup = true` starts loading before the server begins serving.
+With `--models-dir` or the managed store, the server starts with no model loaded and never loads one implicitly: browsing, filtering, selecting a model, opening Activity, and sending a chat request to an unloaded model all leave it unloaded. A model is loaded only when you press **Run**. The two exceptions are explicit: single-model mode loads its `-m` checkpoint at startup, and a preset section with `load-on-startup = true` starts loading before the server begins serving.
 
 ### Offline use
 
@@ -109,21 +109,27 @@ The proxy must forward `/lab/` to `http://127.0.0.1:8080/lab/`, send `Host: 127.
 - A key the server rejects shows "The session key was rejected. Copy the latest key printed by the local server terminal." A generated key stops working when the server restarts, so copy the new one.
 - Never put the key in a link, a screenshot, or a bug report. No example in this documentation contains a real key.
 
-## Models: supported, downloaded, and loaded
+## Models: supported, downloaded, and running
+
+Models is a list page. Its top holds one summary line (how many models, how many are running, and their size on disk), the notices, and the search and filters; on a wide, tall enough window it stays in place while the list scrolls under it. The header holds **Add model**, **Rescan local roots** and **Refresh server state**. While the library is empty, its empty state holds **Add model** and the configured roots instead.
+
+Each row has one pill, **Run**, **Preparing** or **Stop**, an information button that opens the model's details, and a **More actions** menu (the three dots) with the rest of what the row can do: **Use in Chat**, **Run with eviction** after a capacity failure, and **Delete** for a managed-store entry. Selecting a row, or its information button, opens the model's detail dialog. Its tabs are **Overview** (source, architecture, size, quantization, context, support), **Capabilities**, and **Advanced**, where a closed **Details** disclosure keeps the internal IDs, the server's raw reasons and the configured roots. The dialog's footer holds Use in Chat, Delete and the same Run / Stop pill.
 
 Models keeps separate facts that are easy to conflate:
 
-- **Downloaded / complete** describes files on disk. A complete checkpoint has the expected file layout; that is not proof that it loads.
+- **Downloaded / complete** describes files on disk. A complete checkpoint has the expected file layout; that is not proof that it runs.
 - **Supported** means mlxcel's architecture registry recognizes the checkpoint, and **runnable** means that architecture is supported on this server's GPU backend (Metal, CUDA, or ROCm). Neither is a measured inference result.
-- **Loaded / Ready** is the live state of the server's model worker. Only a Ready model can answer chat requests.
+- **Running / Ready** is the live state of the server's model worker. Only a running model can answer chat requests.
 
-Selecting a model in Models or Chat only selects it. **Load** starts a server operation: the button returning means the request was accepted, not that the model is ready, and the badge moves through Loading to Ready (or Failed with a reason). When `--models-max` is reached, Load asks which loaded model to evict and evicts only the one you confirmed.
+Selecting a model in Models or Chat only selects it. **Run** starts a server operation: the button returning means the request was accepted, not that the model is running. The pill reads **Preparing** while the server starts the model, and the state badge moves on to Ready (or Failed with a reason). When `--models-max` is reached, Run asks which running model to stop to make room and stops only the one you confirmed.
 
-**Unload** stops new requests to the model, waits for the active ones to finish (draining), and only then releases the worker. Its memory counts as in use until the server observes the worker exit. Closing a browser tab never unloads a model.
+**Stop** stops new requests to the model, waits for the active ones to finish (draining), and only then releases the worker. Its memory counts as in use until the server observes the worker exit. Closing a browser tab never stops a model.
 
-**Delete** removes a checkpoint's files from the managed store. It is a different action from Unload: Unload keeps the files, Delete removes them. Only managed-store entries can be deleted, never `--models-dir` directories or preset paths, never a model that is loading, loaded, downloading, or draining, and only after you type the model's opaque ID (shown in the dialog, starting with `mdl_`), not its name, in the confirmation.
+**Delete** removes a checkpoint's files from the managed store. It is a different action from Stop: Stop keeps the files, Delete removes them. Only managed-store entries can be deleted, never `--models-dir` directories or preset paths, never a model that is starting, running, downloading, or draining, and only after you type the model's opaque ID (shown in the dialog, starting with `mdl_`), not its name, in the confirmation.
 
-**Add model** downloads a public Hugging Face repository by its `owner/name` id into the managed store. URLs and local paths are refused before any request is made. Downloads are anonymous: the server sends no Hugging Face token, even when `HF_TOKEN` is set, so a private or gated repository fails at its metadata check, before any file is written. Private Hub authentication is not part of this release. A download can be cancelled; the cancellation finishes only once the downloader has stopped, and a partial download is never shown as complete. Loads and unloads cannot be cancelled once accepted.
+**Add model** downloads a public Hugging Face repository by its `owner/name` id into the managed store. URLs and local paths are refused before any request is made. Downloads are anonymous: the server sends no Hugging Face token, even when `HF_TOKEN` is set, so a private or gated repository fails at its metadata check, before any file is written. Private Hub authentication is not part of this release. A download can be cancelled; the cancellation finishes only once the downloader has stopped, and a partial download is never shown as complete. Run and Stop cannot be cancelled once accepted.
+
+An action that fails shows an inline error banner above the list with **Refresh server state**; the server's own message is inside the banner's **Details** disclosure.
 
 Capabilities gate actions. The chat picker lists only chat-capable models, image attachment appears only after a loaded model confirms vision input, and other tasks (embeddings, reranking, audio, image generation) are listed as capabilities with API examples rather than as chat buttons.
 
