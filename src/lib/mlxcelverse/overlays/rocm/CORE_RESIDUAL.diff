@@ -15,28 +15,29 @@
 # replace: an overlay that silently drops part of an upstream change shows up
 # here as a new hunk, even if it was wrong before the bump.
 #
-# pin: fc344c986c4169d99f76b5d95ae6b4a58a359a63
+# pin: 5a48f9cc2631804ea985c4289e34f0b1e4f66c60
 # fork: 75915908dfe5028335d318b10340313744fd3a8d
 # fork_upstream_merge_base: 39886de461d4f014cd60a3a68ad42fd8d776754a
-# overlay-sha256: b52b05433752bfccc1a728ba37ce12572db68b1040eea4c5ff87d03f653e86ee CMakeLists.txt
-# overlay-sha256: 81a535cdd3513b84be8ed2fed87732919cde79c468ccb50c89db46e90ea1b209 mlx/CMakeLists.txt
-# overlay-sha256: ad763b276761ddc82f8ca371bc3a228456aba29ed9cd894f0396baa06a819cee mlx/allocator.h
+# overlay-sha256: f32d69735efc14fe8abc85a54011a6f5f1676e2a5787b975e557cd932ab53e4b CMakeLists.txt
+# overlay-sha256: 3f87ea16c6cdb9609ed02660308980c5ebd2c50a9bb7ef2e3c2ef17617776cc6 mlx/CMakeLists.txt
+# overlay-sha256: 22a4c27f02fa0d7ab986c4f60e3afb259e28717adb9a7d55586a25d5fb1f04f3 mlx/allocator.h
 # overlay-sha256: c255fb0f18fb597cd7ba1708dcc5799ea26ee8541820dedb8997a279d9257496 mlx/backend/common/buffer_cache.h
 # overlay-sha256: 6755397b3410b82fe451c1aa0455ba722d4106a67d72fb9ce6a4eecda61ca920 mlx/backend/common/compiled.cpp
 # overlay-sha256: 28759d52cd6ec6f55a6ba85ae6e594e24c042fc55bfe139ac1856e556ee42e10 mlx/backend/common/compiled.h
-# overlay-sha256: 611dc5085fc0d9bf380ad783e6fd13d9247deccdb384f46703c0c3631bac7b54 mlx/backend/gpu/primitives.cpp
-# overlay-sha256: 849838a3e3354496e7c4e571b98491e7c80f94f4b84fe9e642093f332069fc8a mlx/compile.cpp
+# overlay-sha256: ae1ac1992f5e662f0d67e2bb8ca9604876ef60816afb2c295a8175f291902d5f mlx/backend/gpu/primitives.cpp
+# overlay-sha256: 06ce1504ad0b14ab49314add631bceb6dbc95e9efad59123b96587e13918c4a3 mlx/compile/fuse.cpp
 # overlay-sha256: 01ba46c9da6975a969244b627da653242e0610350d6741cccd5d4e31bcbf9137 mlx/device.cpp
-# overlay-sha256: f59907ff5aa3d975d221f23251d130e10a1bc24774ce45a82811b1f736381670 mlx/fast.cpp
+# overlay-sha256: b96c98bf2c708b26170f12d519c008727b21f9748e9221e215db484868dfe5cf mlx/fast.cpp
 # overlay-sha256: de553936d1369d93ba235dcf27d1b8d1e723970b1a4227bd5f0009511073277d mlx/fast.h
-# overlay-sha256: 83292e0d6c2fffbcc375543b2b96e10e512e9343a9d1c9aec9b3c1e1fc5a6c9f mlx/fast_primitives.h
+# overlay-sha256: f7cab1ee1c9354b5bea6c3a4ec5adbd8d3784198aa2d7bc4eb62cdce2c54b564 mlx/fast_primitives.h
 # overlay-sha256: 9f5490b128aac1e7ca64eae9f0c90b46b0486680da1ad656661d5248e0eb703f mlx/io/safetensors.cpp
-# overlay-sha256: e45878035ee4309d73c0b24cc8570af781648c82f415a4bd801213a7616455d8 mlx/ops.cpp
-# overlay-sha256: 72460429404514138f52b4da91a6ad59c60014be76acd2918f32ff0f35a0f45d mlx/primitives.cpp
+# overlay-sha256: dcc9f2b30357d6237f74a4d14333ea3bba989b9ce981cc3c2c9ecc6ca0401fa6 mlx/ops.cpp
+# overlay-sha256: 01723b4317d4edb04cd20c3b1cc4140e63080410fe37ba640b85b2b82a7b3686 mlx/primitives.cpp
 # overlay-sha256: 5223221a04503b7f9ab5215fc594e57884b1388a1ca84e6b2ad33edb451d2525 mlx/stream.cpp
 # note mlx/allocator.h: LOCAL_FIXES.md item 47 (owned ROCm asynchronous Data allocation friendship).
 # note mlx/backend/common/compiled.cpp: LOCAL_FIXES.md item 1: resolves the pin/fork conflict, keeping upstream's negative_strides tracking and the fork's constant-input skipping.
 # note mlx/backend/gpu/primitives.cpp: LOCAL_FIXES.md items 24 and 50: DynamicSliceUpdate copies through copy_gpu (donates only when is_donatable holds) and drops the fork's graph_active() forced donation; AsStrided donates its contiguous copy as upstream does since 9f806b36, and only the ROCm device-header include is still local.
+# note mlx/compile/fuse.cpp: LOCAL_FIXES.md item 77: the fork's raised compile fusion limits (16/32), moved from mlx/compile.cpp after ml-explore/mlx#4953.
 # note mlx/device.cpp: LOCAL_FIXES.md item 75: per-thread default device and mlxcel_set_process_default_device, shared with overlays/core/mlx/device.cpp.
 # note mlx/fast.cpp: LOCAL_FIXES.md item 5: retain window/array mask composition while keeping the fork's four-dimensional repeated-head GQA fallback.
 # note mlx/fast.h: LOCAL_FIXES.md item 1: resolves the pin/fork conflict, keeping upstream's precompiled_cuda_kernel and the fork's hip_kernel.
@@ -58,7 +59,7 @@
  
  namespace mlx::core::allocator {
  
-@@ -122,6 +127,7 @@
+@@ -125,6 +130,7 @@
    explicit Data(Buffer buffer) : buffer_(buffer), owned_(true) {}
    friend Data malloc(size_t size);
    friend Data cu::malloc_async(size_t size, cu::CommandEncoder& encoder);
@@ -166,6 +167,23 @@
  
    auto out_offset =
        compute_dynamic_offset(start_indices, out.strides(), axes_, s);
+--- a/mlx/compile/fuse.cpp
++++ b/mlx/compile/fuse.cpp
+@@ -13,8 +13,12 @@
+ 
+ namespace mlx::core::detail {
+ 
+-constexpr int max_compile_depth = 11;
+-constexpr int max_compile_arrays = 24;
++// Depth/array limits gate how large an elementwise chain becomes one Compiled
++// kernel. Metal/CUDA use the same compile.cpp policy; raise slightly so ROCm
++// train graphs (AdamW cast glue, residual chains) collapse more launches
++// without blowing hiprtc compile time. Was 11/24.
++constexpr int max_compile_depth = 16;
++constexpr int max_compile_arrays = 32;
+ 
+ inline int max_fuse_distance() {
+   return config::get("MLX_MAX_FUSE_DISTANCE", 0);
 --- a/mlx/device.cpp
 +++ b/mlx/device.cpp
 @@ -1,6 +1,12 @@
@@ -263,7 +281,7 @@
    switch (d.type) {
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -874,8 +874,6 @@
+@@ -875,8 +875,6 @@
          return inputs[3];
        };
        auto mask = make_or_fetch_mask();
@@ -272,7 +290,7 @@
        // If we have an array mask on top of a built mask
        if ((do_causal || window_size > 0) && has_arr_mask) {
          auto arr_mask = inputs[3];
-@@ -887,16 +885,7 @@
+@@ -888,16 +886,7 @@
            mask = where(mask, arr_mask, minarr, s);
          }
        }
@@ -288,8 +306,8 @@
 ->>>>>>> fork
 +      // K/V heads are repeated above, so scores and masks stay four-dimensional.
        if (mask.dtype() == bool_) {
-         scores = where(
-             mask, scores, array(finfo(scores.dtype()).min, scores.dtype()), s);
+         if (!has_sinks) {
+           has_visible_key = any(mask, -1, true, s);
 --- a/mlx/fast.h
 +++ b/mlx/fast.h
 @@ -107,10 +107,6 @@
@@ -315,7 +333,7 @@
      const std::string& compiled_source,
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -515,11 +515,8 @@
+@@ -519,11 +519,8 @@
        std::vector<ScalarArg> scalar_arguments,
        bool is_precompiled,
        int shared_memory,
@@ -328,7 +346,7 @@
        : Primitive(stream),
          name_(std::move(name)),
          source_(std::move(source)),
-@@ -532,11 +529,8 @@
+@@ -536,11 +533,8 @@
          scalar_arguments_(std::move(scalar_arguments)),
          is_precompiled_(is_precompiled),
          shared_memory_(shared_memory),
@@ -341,7 +359,7 @@
  
    void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
        override {
-@@ -575,12 +569,9 @@
+@@ -579,12 +573,9 @@
    std::vector<ScalarArg> scalar_arguments_;
    bool is_precompiled_;
    int shared_memory_;
@@ -410,7 +428,7 @@
  #include <numeric>
  #include <set>
  #include <sstream>
-@@ -5697,6 +5698,31 @@
+@@ -5696,6 +5697,31 @@
    };
  
  #if defined(MLX_USE_ROCM)

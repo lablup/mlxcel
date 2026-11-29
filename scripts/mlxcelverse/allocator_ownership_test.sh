@@ -22,6 +22,17 @@ trap 'rm -rf "$test_dir"' EXIT
 mkdir -p "$test_dir/mlx"
 # api.h only supplies symbol visibility; the actual allocator header is tested.
 printf '#pragma once\n#define MLX_API\n' > "$test_dir/mlx/api.h"
+# The pin's allocator.h includes stream.h for StreamOrDevice, its only use.
+cat > "$test_dir/mlx/stream.h" <<'EOF_STREAM'
+#pragma once
+#include <variant>
+#include "mlx/api.h"
+namespace mlx::core {
+struct Device {};
+struct Stream {};
+using StreamOrDevice = std::variant<std::monostate, Stream, Device>;
+} // namespace mlx::core
+EOF_STREAM
 awk '
   /^allocator::Data malloc_async\(size_t size, CommandEncoder& encoder\) \{/ { copying = 1 }
   copying { print }

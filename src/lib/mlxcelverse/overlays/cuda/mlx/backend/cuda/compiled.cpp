@@ -1,5 +1,5 @@
 // Copyright © 2025 Apple Inc.
-// Modified from upstream MLX 7ca40033132dae444d45f7fc3daae57e24c13f6c mlx/backend/cuda/compiled.cpp
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/compiled.cpp
 // Modified by mlxcel: fused AsType emits cast_to<T>() (device/cast_op.cuh),
 // the cast eager AsType uses, instead of static_cast<T>(). complex64_t has no
 // conversion to real types, so a compiled graph that casts complex64 to a
@@ -239,6 +239,15 @@ void Compiled::eval_gpu(
     std::vector<array>& outputs) {
   nvtx3::scoped_range r("Compiled::eval_gpu");
   auto& s = stream();
+
+  // All outputs have the same shape
+  if (outputs[0].size() == 0) {
+    auto& encoder = cu::get_command_encoder(s);
+    for (auto& out : outputs) {
+      out.set_data(cu::malloc_async(0, encoder));
+    }
+    return;
+  }
 
   // Determine the work per thread for the vectorized reads/writes. We take it
   // as 16 over the max itemsize for the outputs. Another heuristic could be

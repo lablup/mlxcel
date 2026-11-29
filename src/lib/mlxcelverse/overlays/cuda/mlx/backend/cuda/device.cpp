@@ -8,7 +8,7 @@
 // kernel reads of it, and graph_launch_count and default_graph_limits let a
 // test see whether a launch cut the graph it was encoded into
 // (lablup/mlxcel#3387).
-// Modified from upstream MLX 9f806b3606eaa9f7c807238f6bd465185cd94d6d mlx/backend/cuda/device.cpp
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/device.cpp
 
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/worker.h"
@@ -598,6 +598,9 @@ std::pair<std::string, bool> subgraph_to_key(cudaGraph_t graph) {
   // Also checks if the sub-graph is updatable as CUDA graphs do not get
   // updated correctly if a kernel node getting updated has a different cluster
   // shape than the node it's being updated with.
+  // On NVIDIA drivers older than 595.112.07, updating a kernel node to a
+  // different function can also retain the old function's launch settings
+  // (cuBLAS nvjet 2x2f to 2x1 keeps 4-CTA clusters and hangs).
   std::string key = "(";
   size_t num_nodes = 0;
   CHECK_CUDA_ERROR(cudaGraphGetNodes(graph, nullptr, &num_nodes));

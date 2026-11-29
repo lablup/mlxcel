@@ -98,6 +98,8 @@
 .ds-page-header-bar .uic-page-header__title { min-width: 0; margin: 0; color: var(--color-text-primary); font-size: var(--font-size-lg); font-weight: 600; line-height: 1.35; letter-spacing: normal; white-space: nowrap; }
 .ds-page-header-bar:has(.ds-header-actions[data-folded="true"]) .uic-page-header__text, .ds-page-header-bar:not(:has(.ds-header-actions)) .uic-page-header__text { flex: 0 1 auto; }
 .ds-page-header-bar:has(.ds-header-actions[data-folded="true"]) .uic-page-header__title, .ds-page-header-bar:not(:has(.ds-header-actions)) .uic-page-header__title { white-space: normal; overflow-wrap: anywhere; }
+/* The fold must take effect in the frame HeaderActions measures it. Under reduced motion every element gets a 1 ms transition-duration (the reduce-motion rules in components.css) over the default transition-property `all`, so without this the title column kept `flex-shrink: 0` for at least one frame after folding, and a title wider than its share (DejaVu Sans on Linux at 195 px) pushed the More actions trigger 4 px past the viewport. */
+.ds-page-header-bar :is(.uic-page-header__text, .uic-page-header__title) { transition-property: none; }
 .ds-page-header-bar .uic-page-header__actions { flex: none; flex-wrap: nowrap; align-items: center; min-width: 0; max-width: 100%; }
 /* A route's actions: one row in the bar, or the panel of the one overflow menu when they do not fit. */
 .ds-header-actions { display: flex; align-items: center; }

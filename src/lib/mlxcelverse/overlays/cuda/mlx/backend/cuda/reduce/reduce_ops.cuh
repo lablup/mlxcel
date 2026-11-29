@@ -2,7 +2,7 @@
 //
 // CUDA patch: bf16 reduce accumulation optimization
 //
-// Modified from upstream MLX ce45c525 mlx/backend/cuda/reduce/reduce_ops.cuh
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/reduce/reduce_ops.cuh
 //
 // Changes:
 //   - Added ReduceResult<Sum, __nv_bfloat16> specialization: accumulate in fp32
@@ -212,6 +212,35 @@ struct ReduceOutput<Sum, __nv_bfloat16> {
 template <>
 struct ReduceOutput<Prod, __nv_bfloat16> {
   using type = __nv_bfloat16;
+};
+
+// Traits to get the accumulator type of reduce op (ml-explore/mlx#4916). Half
+// precision sums and products accumulate in float32 to keep precision on long
+// reductions. The row reduce kernels accumulate in this type and write
+// ReduceOutput; for bf16 it agrees with the widened ReduceResult above.
+template <typename Op, typename T>
+struct ReduceAccum {
+  using type = typename ReduceResult<Op, T>::type;
+};
+
+template <>
+struct ReduceAccum<Sum, __half> {
+  using type = float;
+};
+
+template <>
+struct ReduceAccum<Sum, __nv_bfloat16> {
+  using type = float;
+};
+
+template <>
+struct ReduceAccum<Prod, __half> {
+  using type = float;
+};
+
+template <>
+struct ReduceAccum<Prod, __nv_bfloat16> {
+  using type = float;
 };
 
 // Traits to get the init value of reduce op.

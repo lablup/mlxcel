@@ -1,8 +1,11 @@
 // Copyright © 2025 Apple Inc.
-// Modified by mlxcel: Added cutlass_gather_mm for general GatherMM support.
-// Modified from upstream MLX b98831ad mlx/backend/cuda/gemms/grouped_gemm.h
+// Modified by mlxcel: Added cutlass_gather_mm for general GatherMM support,
+// which needs <cstdint> for its int64_t strides.
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/gemms/grouped_gemm.h
 
 #pragma once
+
+#include <cstdint>
 
 namespace mlx::core {
 
@@ -35,6 +38,20 @@ void cutlass_segmented_mm(
     const array& a,
     const array& b,
     const array& segments,
+    array& out,
+    cu::CommandEncoder& encoder);
+
+void cudnn_grouped_mm(
+    const array& x,
+    const array& w,
+    const array& token_offsets,
+    array& out,
+    cu::CommandEncoder& encoder);
+
+void grouped_mm(
+    const array& a,
+    const array& b,
+    const array& offsets,
     array& out,
     cu::CommandEncoder& encoder);
 

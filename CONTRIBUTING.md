@@ -166,7 +166,7 @@ Before and after bumping `GIT_TAG`, run the drift check against an `ml-explore/m
 ```bash
 MLX_SRC=<ml-explore/mlx clone, or $OUT_DIR/build/_deps/mlx-src>
 PIN=$(bash scripts/ci/mlx_pinned_commit.sh)
-for f in $(find src/lib/mlxcelverse/overlays/core src/lib/mlxcelverse/overlays/cpu src/lib/mlxcelverse/overlays/metal src/lib/mlxcelverse/overlays/cuda -type f ! -name README.md); do
+for f in $(find src/lib/mlxcelverse/overlays/core src/lib/mlxcelverse/overlays/metal src/lib/mlxcelverse/overlays/cuda -type f ! -name README.md); do
   up="${f#src/lib/mlxcelverse/overlays/*/}"
   base=$(sed -n 's|^// *Modified from upstream MLX \([0-9a-f]\{7,40\}\).*|\1|p' "$f" | head -1)
   [ -n "$base" ] || { echo "NO BASE $f"; continue; }

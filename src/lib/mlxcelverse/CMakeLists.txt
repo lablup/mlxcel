@@ -128,31 +128,12 @@ function(mlx_apply_source_overlays mlx_source_dir)
   endforeach()
   message(STATUS "Applied Metal kernel patches")
 
-  # CPU backend patches, applied on every build (Metal, CUDA, ROCm, CPU-only),
-  # because every build compiles MLX's CPU backend and every one of them can
-  # run a quantized matmul on the CPU stream (MLXCEL_DEVICE=cpu, or the CPU
-  # stream a GPU build still has). quantized.cpp carries one delta, issue
-  # #2248: the scalar `fp_qmm` and `fp_qmm_t` loops, which every build without
-  # Accelerate's SIMD header runs (all of Linux, x86 macOS), accumulate in
-  # float instead of the activation type, and read the activation row and the
-  # output accumulator from local buffers. Upstream accumulates in float for
-  # the affine `_qmm` / `_qmm_t` loops as of ml-explore/mlx#4803, so those two
-  # are upstream verbatim at this pin and the overlay keeps only the fp bodies.
-  # Same refresh rule as the Metal files: take the new upstream file and
-  # re-apply the two bodies marked `mlxcel:`. The NripeshN/mlx fork does not
-  # change this file, so the ROCm overlay below never replaces it.
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/overlays/cpu/mlx/backend/cpu")
-    file(GLOB_RECURSE _cpu_patch_files
-         RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/overlays/cpu"
-         "${CMAKE_CURRENT_SOURCE_DIR}/overlays/cpu/mlx/backend/cpu/*")
-    foreach(_patch_file ${_cpu_patch_files})
-      configure_file(
-        "${CMAKE_CURRENT_SOURCE_DIR}/overlays/cpu/${_patch_file}"
-        "${mlx_source_dir}/${_patch_file}"
-        COPYONLY)
-    endforeach()
-    message(STATUS "Applied CPU backend patches (${_cpu_patch_files})")
-  endif()
+  # The CPU backend overlay (mlx/backend/cpu/quantized.cpp, float accumulation
+  # in the scalar quantized matmul, issue #2248) was retired at pin 5a48f9cc:
+  # upstream accumulates in float for the affine loops since
+  # ml-explore/mlx#4803 and for the fp loops since #4879. A pin bump refetches
+  # _deps/mlx-src, so no cached copy of the overlaid file survives it.
+  # mlxcel-core's cpu_qmm_accum_tests guard the upstream loops.
 
   # Core patches, applied on every build before the backend blocks below.
   # mlx/device.cpp makes the default device per thread (upstream already keeps
@@ -337,7 +318,7 @@ else()
     #     `)` as ending the declaration, so one there would hide the tag
     #     instead of being read past.
     # Both parsers fail loudly rather than guess when the shape does not hold.
-    GIT_TAG fc344c986c4169d99f76b5d95ae6b4a58a359a63)
+    GIT_TAG 5a48f9cc2631804ea985c4289e34f0b1e4f66c60)
 
   # Use FetchContent_Populate + add_subdirectory so we can apply source
   # overlays before the MLX build system processes the files.

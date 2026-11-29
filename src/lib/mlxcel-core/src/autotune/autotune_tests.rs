@@ -952,17 +952,17 @@ fn qmm_tile_default_mirrors_the_kernel_formula() {
     assert_eq!(default_tile_m(1, TILE_M_CAP_DEFAULT), TILE_M_MIN);
     assert_eq!(default_tile_m(100, TILE_M_CAP_DEFAULT), 64);
     assert_eq!(default_tile_m(8192, TILE_M_CAP_DEFAULT), 64);
-    assert_eq!(default_tile_m(8192, TILE_M_CAP_BLACKWELL), 128);
+    assert_eq!(default_tile_m(8192, TILE_M_CAP_BLACKWELL), 64);
     assert_eq!(default_tile_m(33, TILE_M_CAP_BLACKWELL), 64);
+    // A 128 cap (the pre-#3517 consumer-Blackwell value) still rounds up.
+    assert_eq!(default_tile_m(8192, 128), 128);
 }
 
 #[test]
 fn qmm_tile_candidates_stop_at_the_arch_cap() {
     assert_eq!(tile_m_candidates(TILE_M_CAP_DEFAULT), vec![16, 32, 64]);
-    assert_eq!(
-        tile_m_candidates(TILE_M_CAP_BLACKWELL),
-        vec![16, 32, 64, 128]
-    );
+    assert_eq!(tile_m_candidates(TILE_M_CAP_BLACKWELL), vec![16, 32, 64]);
+    assert_eq!(tile_m_candidates(128), vec![16, 32, 64, 128]);
     // A nonsense cap still yields the minimum tile rather than an empty set.
     assert_eq!(tile_m_candidates(0), vec![16]);
 }

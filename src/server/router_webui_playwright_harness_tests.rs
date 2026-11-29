@@ -370,14 +370,16 @@ fn start_scripted_stream_feeder(
                     completed_by_handle.resize(guard.len(), [false; STOPPED_GENERATION + 1]);
                 }
                 for (index, handle) in guard.iter().enumerate() {
-                    for generation in 0..COMPLETING_GENERATIONS {
-                        if handle.cancellation_flag(generation).is_some()
-                            && !completed_by_handle[index][generation]
-                        {
+                    for (generation, completed) in completed_by_handle[index]
+                        .iter_mut()
+                        .enumerate()
+                        .take(COMPLETING_GENERATIONS)
+                    {
+                        if handle.cancellation_flag(generation).is_some() && !*completed {
                             handle.token("router ");
                             handle.token("harness");
                             handle.finish();
-                            completed_by_handle[index][generation] = true;
+                            *completed = true;
                         }
                     }
                     if let Some(cancelled) = handle.cancellation_flag(STOPPED_GENERATION)

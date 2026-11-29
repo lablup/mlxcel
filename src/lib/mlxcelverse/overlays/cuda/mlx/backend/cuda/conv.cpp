@@ -1,5 +1,5 @@
 // Copyright © 2025 Apple Inc.
-// Modified from upstream MLX 9f806b3606eaa9f7c807238f6bd465185cd94d6d mlx/backend/cuda/conv.cpp
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/conv.cpp
 // Modified by mlxcel: a cuDNN graph that prepares but has no execution plan
 // falls back to the gemm convolution instead of throwing (issue #2739). With
 // MLX_ENABLE_TF32=0, deselecting the tensor-core notes leaves no plan for f32
@@ -276,17 +276,30 @@ void init_cudnn_conv_cache() {
   conv_cache();
 }
 
+void clear_cudnn_conv_cache() {
+  conv_cache().clear();
+}
+
 void Convolution::eval_gpu(const std::vector<array>& inputs, array& out_) {
   nvtx3::scoped_range r("Convolution::eval_gpu");
-  if (out_.size() == 0) {
-    return;
-  }
   auto& s = stream();
   auto& encoder = cu::get_command_encoder(s);
+  if (out_.size() == 0) {
+    out_.set_data(cu::malloc_async(0, encoder));
+    return;
+  }
 
   assert(inputs.size() == 2);
   array in = inputs[0];
   array wt = inputs[1];
+
+  // Return 0s if either input is empty
+  if (in.size() == 0 || wt.size() == 0) {
+    array zero(0, out_.dtype());
+    fill_gpu(zero, out_, s);
+    encoder.add_temporary(std::move(zero));
+    return;
+  }
   array out = out_;
   out.set_data(cu::malloc_async(out.nbytes(), encoder));
   Dtype dtype = out.dtype();
