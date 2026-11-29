@@ -30,9 +30,8 @@ function readyModels(names: ReadonlyArray<string>): (catalog: CatalogPage) => Ca
 }
 
 async function shellGeometry(page: Page): Promise<ShellGeometry> {
-  return page.evaluate(async () => {
-    // Measure a settled frame: a route that has just mounted folds its header actions within its first frame.
-    for (let frame = 0; frame < 2; frame += 1) await new Promise((resolve) => requestAnimationFrame(resolve));
+  return page.evaluate(() => {
+    // Measured on the frame the route is visible in, with no wait for a settled frame: a one-frame overflow while the header folds is a failure, not noise.
     const visible = (element: Element): boolean => {
       const rect = element.getBoundingClientRect();
       const style = window.getComputedStyle(element);
@@ -121,12 +120,13 @@ test('the status bar names the running model and its item opens the inspector wi
   await expect(region.getByTestId('toolbar-loaded-count')).toHaveText('1 running');
   await expect(bar.getByTestId('status-bar-reachability')).toContainText('Server reachable');
   await expect(bar.getByTestId('status-bar-recover')).toHaveCount(0);
-  // No running model is selected yet, so the rate is not observed; the bar says why on hover and focus.
+  // Nothing is selected, so the bar observes the running model on its own (state/runtime.ts). This
+  // mock server runs with the slots endpoint off, so the rate is partial and the bar says why on hover and focus.
   await expect(bar).toHaveAttribute('data-state', 'partial');
   const reason = bar.getByTestId('status-bar-throughput-reason');
   await reason.hover();
-  await expect(page.getByRole('tooltip')).toContainText('No running model is selected');
-  await expect(reason).toHaveAccessibleDescription(/No running model is selected/);
+  await expect(page.getByRole('tooltip')).toContainText(fixtureString('en', 'activity.slots_reason.disabled'));
+  await expect(reason).toHaveAccessibleDescription(fixtureString('en', 'activity.slots_reason.disabled'));
   await page.keyboard.press('Escape');
   const chip = region.getByRole('button', { name: 'alpha Ready', exact: true });
   await expect(chip).toBeVisible();
@@ -139,7 +139,11 @@ test('the status bar names the running model and its item opens the inspector wi
   await page.getByRole('link', { name: 'Settings' }).first().click();
   await chip.click();
   await expect(page).toHaveURL(/#models$/);
-  await expect(page.getByRole('complementary', { name: 'Model details' })).toContainText('alpha');
+  // The chip opens the model's detail dialog, titled with its name; it is modal, so close it before using the sidebar.
+  const details = page.getByRole('dialog', { name: 'alpha', exact: true });
+  await expect(details).toContainText('alpha');
+  await page.keyboard.press('Escape');
+  await expect(details).toBeHidden();
   // The footer keeps identity and hides the internal counters in a collapsed disclosure.
   const footer = page.locator('.desktop-sidebar footer');
   await expect(footer.getByTestId('connection-ready')).toHaveText(/^Multi-model, no models · \S+ · v0\.7\.0$/);
@@ -225,6 +229,11 @@ for (const [width, height] of [[400, 844], [700, 900]] as const) {
     names = LONG_NAMES;
     await pageAction(page, 'Refresh server state');
     await expect(page.getByTestId('toolbar-loaded-count')).toHaveText('4 running');
+    // Close the header's overflow menu again: left open, its panel covers the top of the Models list.
+    if (await page.getByTestId('header-more').count() > 0) {
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('header-more')).toHaveAttribute('aria-expanded', 'false');
+    }
     const chips = page.getByTestId('toolbar-loaded-chip');
     await expect(chips).toHaveCount(3);
     const fourChips = (await bar.boundingBox())?.height ?? Infinity;
@@ -404,7 +413,7 @@ test('toasts stack bottom right above the status bar, 360 px wide and three at m
   }
 });
 
-test('the command palette finds a model by name substring and opens its inspector without a model action', async ({ page }) => {
+test('the command palette finds a model by name substring and opens its detail dialog without a model action', async ({ page }) => {
   const mock = await installMockApi(page, 'happy');
   await bootProduct(page, { name: 'palette', width: 1024, height: 768, signedIn: false, appearance: appearance('en') });
   await loginWithMockApi(page);
@@ -421,8 +430,8 @@ test('the command palette finds a model by name substring and opens its inspecto
   await dialog.getByTestId('command-model').click();
   await expect(dialog).toBeHidden();
   await expect(page).toHaveURL(/#models$/);
-  // Below 1100 px the inspector is a drawer, opened on the palette's request (#1918).
-  await expect(page.getByRole('dialog', { name: 'Model details' })).toContainText('alpha');
+  // The model's detail dialog opens on the palette's request (#1918), titled with its name.
+  await expect(page.getByRole('dialog', { name: 'alpha', exact: true })).toContainText('alpha');
   await expect(page.getByRole('complementary', { name: 'Model details' })).toHaveCount(0);
   expect(mock.calls.map((call) => call.url).join('\n')).not.toContain('/ui-api/v1/model-actions');
   expect(mock.calls.filter((call) => call.method !== 'GET')).toEqual([]);

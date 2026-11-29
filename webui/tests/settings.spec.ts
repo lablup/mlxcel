@@ -65,7 +65,15 @@ for (const width of [390, 1440]) {
     await expect(page.getByRole('heading', { name: 'Loaded model · live server values' })).toBeVisible();
     // Typed controls: an f32 float reads as typed, an enum is a Select, a null value is an unset toggle, never the text null.
     await expect(page.getByLabel('Temperature', { exact: true })).toHaveValue('0.8');
+    // Groups other than Sampling sit one drill-down level in; Apply stays above the level.
+    await expect(page.getByTestId('setting-diffusion_sampler')).toBeHidden();
+    await page.getByTestId('settings-drill-model-live-diffusion').click();
+    await expect(page.getByRole('heading', { name: fixtureString('en', 'settings.live.group.diffusion'), exact: true })).toBeFocused();
     await expect(page.getByTestId('setting-diffusion_sampler').getByRole('combobox')).toBeVisible();
+    await expect(page.getByRole('button', { name: fixtureString('en', 'settings.live.apply'), exact: true })).toBeVisible();
+    await expectAxeClean(page); await expectSafeLayout(page);
+    await page.getByTestId('settings-level-back').click();
+    await expect(page.getByTestId('settings-drill-model-live-diffusion')).toBeFocused();
     await expect(page.getByTestId('setting-default_seed-unset')).toBeChecked();
     await expect(page.getByTestId('setting-default_seed')).toHaveValue('');
     await expect(page.getByTestId('setting-default_seed')).toBeDisabled();
@@ -80,9 +88,10 @@ for (const width of [390, 1440]) {
     await tab(page, 'Requests').click();
     await expect(page.getByTestId('settings-requests-server')).toHaveText(fixtureString('en', 'settings.requests.server_from', { model: entry.identity.display_name }));
     await expect(page.getByTestId('settings-request-temperature').locator('xpath=..')).toContainText('Next request: 0.8 (server default)');
+    // Choosing is saving: there is no Save button for browser-local values.
     await page.getByLabel('Temperature', { exact: true }).fill('0.5');
-    await page.getByRole('button', { name: 'Save session defaults', exact: true }).click();
     await expect(page.getByTestId('settings-request-temperature').locator('xpath=..')).toContainText('Next request: 0.5 (session default)');
+    await expect(page.getByRole('button', { name: /save/i })).toHaveCount(0);
     const observation = calls.filter((call) => call.path === '/props' || call.path === '/settings' || call.path === '/ui-api/v1/runtime');
     expect(observation.length).toBeGreaterThanOrEqual(2); expect(observation.every((call) => call.autoload === 'false' && call.method === 'GET')).toBe(true);
     expect(calls.some((call) => call.path === '/ui-api/v1/model-actions' || call.path.startsWith('/v1/'))).toBe(false);
@@ -94,7 +103,7 @@ for (const width of [390, 1440]) {
     await page.getByTestId('toolbar-logout').click();
     await expect(page.getByRole('heading', { name: 'Generation · next request' })).toBeVisible();
     await tab(page, 'Model').click();
-    await expect(page.getByRole('heading', { name: 'Next load · browser profile' })).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'Next run · browser profile' })).toHaveCount(0);
     await expect(page.getByText(fixtureString('en', 'settings.server.unavailable.title'), { exact: true })).toBeVisible();
   });
 }
@@ -164,7 +173,7 @@ test('Settings renders catalog copy in Korean', async ({ page }) => {
   await loginWithMockApi(page);
   await page.evaluate(() => { window.location.hash = '#settings/requests'; });
   await expect(page.getByRole('heading', { name: localizedPair('ko', 'settings.generation.title').shown, exact: true })).toBeVisible();
-  for (const key of ['settings.generation.title', 'settings.generation.save', 'settings.section.requests.description', 'settings.section.appearance', 'settings.section.server']) {
+  for (const key of ['settings.generation.title', 'settings.level.requests_advanced.description', 'settings.section.requests.description', 'settings.section.appearance', 'settings.section.server']) {
     const { shown, hidden } = localizedPair('ko', key);
     await expect(page.getByText(shown, { exact: true }).first()).toBeVisible();
     await expect(page.getByText(hidden, { exact: true })).toHaveCount(0);
@@ -180,3 +189,64 @@ test('Settings renders catalog copy in Korean', async ({ page }) => {
   await expect(page.getByText(profile.hidden, { exact: true })).toHaveCount(0);
   await expectAxeClean(page); await expectSafeLayout(page);
 });
+
+// One setting per row: the control sits on the inline end of a wide panel and below its label in a panel narrower than 38 rem.
+for (const [width, stacked] of [[390, true], [1024, false], [1440, false]] as const) {
+  test(`Settings rows ${stacked ? 'stack' : 'keep the control on the inline end'} at ${width}`, async ({ page }) => {
+    await installMockApi(page, 'happy');
+    await bootProduct(page, { ...productVariants[0], width, height: 900 });
+    await page.evaluate(() => { window.location.hash = '#settings/appearance'; });
+    const row = page.locator('[data-setting-row="appearance.theme"]');
+    await expect(row).toBeVisible();
+    const geometry = await row.evaluate((element) => {
+      const label = element.querySelector('.ds-common-select-label')?.getBoundingClientRect();
+      const control = element.querySelector('[role="combobox"]')?.getBoundingClientRect();
+      const panel = element.closest('.settings-screen')?.getBoundingClientRect();
+      const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+      return label && control && panel ? { below: control.top >= label.bottom - 1, after: control.left >= label.right - 1, panelRem: panel.width / rem } : null;
+    });
+    expect(geometry).not.toBeNull();
+    // The container query, not the viewport, decides: the panel width says which side of 38 rem it is on.
+    expect(geometry?.panelRem ?? 0).toBeLessThan(stacked ? 38 : Number.POSITIVE_INFINITY);
+    if (!stacked) expect(geometry?.panelRem ?? 0).toBeGreaterThanOrEqual(38);
+    expect(geometry?.below).toBe(stacked);
+    expect(geometry?.after).toBe(!stacked);
+    await expectAxeClean(page); await expectSafeLayout(page);
+  });
+}
+
+test('Settings search reaches a row by keyboard in English and Korean, and an appearance choice survives a reload', async ({ page }) => {
+  await installMockApi(page, 'happy');
+  await bootProduct(page, productVariants[1]);
+  await page.evaluate(() => { window.location.hash = '#settings/requests'; });
+  const search = page.getByTestId('settings-search');
+  await search.focus();
+  await page.keyboard.type(fixtureString('ko', 'settings.color_scheme'));
+  await expect(page.getByTestId('settings-search-results')).toContainText(fixtureString('en', 'settings.color_scheme'));
+  await expect(page.getByRole('tablist')).toBeHidden();
+  await expectAxeClean(page); await expectSafeLayout(page);
+  await page.keyboard.press('Enter');
+  await expect(page).toHaveURL(/#settings\/appearance$/);
+  const scheme = page.getByTestId('settings-color-scheme').getByRole('combobox');
+  await expect(scheme).toBeFocused();
+  // Choosing is saving: pick Dark from the keyboard, then reload.
+  await page.keyboard.press('Enter');
+  await page.getByRole('option', { name: fixtureString('en', 'settings.color_scheme.dark'), exact: true }).click();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  // bootProduct seeds the stored appearance on every load of its page, so reload in a second page of the same browser context.
+  const reloaded = await page.context().newPage();
+  await reloaded.goto('/#settings/appearance');
+  await expect(reloaded.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await expect(reloaded.getByTestId('settings-color-scheme')).toContainText(fixtureString('en', 'settings.color_scheme.dark'));
+  await reloaded.close();
+  // Nothing matches: the empty state carries its recovery action.
+  await search.fill('zzzz no such setting');
+  await expect(page.getByTestId('settings-search-empty')).toBeVisible();
+  // The field no longer points at a results list that is gone.
+  await expect(search).not.toHaveAttribute('aria-controls', /.+/);
+  await expectAxeClean(page);
+  await page.getByTestId('settings-search-empty').getByRole('button', { name: fixtureString('en', 'settings.search.clear'), exact: true }).click();
+  await expect(search).toBeFocused();
+  await expect(page.getByRole('tablist')).toBeVisible();
+});
+

@@ -29,7 +29,7 @@ describe('Models library row metadata', () => {
     // No pill, no Selected label, no source or quantization line in the name cell. The lifecycle
     // badge there is the State column's, shown only once a narrow list hides that column.
     expect(name.querySelectorAll('button, a[href], input, select, textarea, [tabindex], .ds-badge')).toHaveLength(0);
-    expect(name.querySelector('.models-name-state .ds-status')?.textContent).toBe(t('en', 'models.status.unloaded'));
+    expect(name.querySelector('.models-name-state .ds-status')?.textContent).toBe(t('en', 'models.state.stopped'));
     expect(quantization.textContent).toBe(entry.metadata.quantization);
     // Delivered by the shared component: asserted last so a pre-swap run fails here.
     expect([...tasks.querySelectorAll('.ds-badge.astryx-badge')].map((node) => node.textContent)).toEqual(

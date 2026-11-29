@@ -335,6 +335,8 @@ test.describe('Rust router harness', () => {
     const downloaded = requireCatalogItem((await catalog(request, ctx)).find(item => item.identity.id === downloadResult?.model_id) ?? (await catalog(request, ctx)).find(item => item.identity.inference_id === SUCCESS_DOWNLOAD_REPO), 'downloaded fake');
     await page.getByRole('button', { name: new RegExp(`Inspect .*${downloaded.identity.display_name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`) }).click();
     await page.getByTestId('models-load').click();
+    // The detail dialog is modal; close it so the header's Refresh is reachable again.
+    await page.getByTestId('models-inspector-drawer').getByTestId('dialog-close').click();
     const loadAccepted = await waitOperationKind(request, ctx, 'model_load');
     await waitOperation(request, ctx, loadAccepted);
     const cancelFinished = await request.post(`${ctx.target.origin}${ctx.apiBase}/ui-api/v1/operations/${loadAccepted}/cancel`, { headers: ctx.auth });

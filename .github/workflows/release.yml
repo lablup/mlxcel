@@ -1207,6 +1207,10 @@ jobs:
       id-token: write
       attestations: write
     timeout-minutes: 240
+    outputs:
+      # true only when this run pushed the versioned images; publish-chart
+      # publishes a chart only for a tag whose default image exists.
+      published: ${{ steps.dockerfile.outputs.present }}
     env:
       IMAGE: ghcr.io/lablup/mlxcel
       RELEASE_TAG: ${{ github.event.release.tag_name || github.event.inputs.release_tag }}
@@ -1418,3 +1422,144 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           docker buildx imagetools inspect "$RUNTIME_TAGS"
           docker buildx imagetools inspect "$DEBUG_TAGS"
+
+  # ============================================================================
+  # Helm chart (oci://ghcr.io/lablup/charts/mlxcel)
+  # ============================================================================
+  # Packages charts/mlxcel with version and appVersion set to the release tag
+  # without its leading v, whatever Chart.yaml in the tree says, and pushes it
+  # as an OCI artifact (issue #3487). The chart's default image is
+  # v<appVersion>-cuda13, so it runs only after publish-images pushed that
+  # image for the same tag: a skipped or failed publish-images, or a tag that
+  # predates the image (published=false), publishes no chart. A tag whose tree
+  # has no chart or no packaging script is skipped with a notice. Prereleases
+  # publish under their semver prerelease version, which `helm pull` without
+  # --version does not select. A workflow_dispatch test tag publishes a test
+  # chart version; delete it from the GHCR package after checking it.
+  # scripts/ci/helm_chart_package.sh checks the packaged .tgz before the push
+  # and helm_chart_package_test.sh covers it.
+  #
+  # The GHCR package (charts/mlxcel) is created private by the first push; set
+  # its visibility to public once in the package settings, as for the image.
+  publish-chart:
+    name: Publish Helm chart
+    needs: [publish-images]
+    if: |
+      !cancelled() && github.repository == 'lablup/mlxcel' &&
+      needs.publish-images.result == 'success' &&
+      needs.publish-images.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-chart-${{ github.event.release.tag_name || github.event.inputs.release_tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    timeout-minutes: 15
+    env:
+      CHART_REPO: oci://ghcr.io/lablup/charts
+      RELEASE_TAG: ${{ github.event.release.tag_name || github.event.inputs.release_tag }}
+      HELM_VERSION: v3.22.1
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.release.tag_name || github.event.inputs.release_tag || github.sha }}
+
+      - name: Check the tag carries the chart
+        id: chart
+        run: |
+          set -euo pipefail
+          if [ -f charts/mlxcel/Chart.yaml ] && [ -f scripts/ci/helm_chart_package.sh ] \
+            && [ -f scripts/ci/docker_image_tags.sh ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=No Helm chart::${RELEASE_TAG} predates the published chart (no charts/mlxcel or packaging script); no chart is published for it."
+          fi
+
+      - name: Set up Helm
+        if: steps.chart.outputs.present == 'true'
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Package and check the chart
+        id: package
+        if: steps.chart.outputs.present == 'true'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/chart" bash scripts/ci/helm_chart_package.sh > "$RUNNER_TEMP/chart-outputs"
+          cat "$RUNNER_TEMP/chart-outputs"
+          cat "$RUNNER_TEMP/chart-outputs" >> "$GITHUB_OUTPUT"
+          VERSION=$(sed -n 's/^chart_version=//p' "$RUNNER_TEMP/chart-outputs")
+          COMMITTED=$(sed -n 's/^committed_version=//p' "$RUNNER_TEMP/chart-outputs")
+          if [ "$COMMITTED" != "$VERSION" ]; then
+            echo "::notice title=Chart version set at package time::charts/mlxcel/Chart.yaml in ${RELEASE_TAG} says ${COMMITTED}; the published chart is ${VERSION}."
+          fi
+
+      - name: Push the chart to GHCR
+        id: push
+        if: steps.chart.outputs.present == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHART_FILE: ${{ steps.package.outputs.chart_file }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GITHUB_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          # Helm 3 reports the pushed digest on stderr.
+          helm push "$CHART_FILE" "$CHART_REPO" 2>&1 | tee "$RUNNER_TEMP/helm-push.log"
+          DIGEST=$(sed -n 's/^Digest: \(sha256:[0-9a-f]\{64\}\)$/\1/p' "$RUNNER_TEMP/helm-push.log")
+          if [ -z "$DIGEST" ]; then
+            echo "::error::helm push printed no sha256 digest; not attesting an unknown artifact."
+            exit 1
+          fi
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      # After the tag tree's scripts have run, so they never see the token.
+      # actions/attest pushes the attestation with the credentials in
+      # ~/.docker/config.json only; `helm registry login` writes Helm's own
+      # registry config, which the attest step cannot read.
+      - name: Log in to GHCR for the attestation push
+        if: steps.chart.outputs.present == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Attest the chart
+        if: steps.chart.outputs.present == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/lablup/charts/mlxcel
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Verify and summarize the published chart
+        if: steps.chart.outputs.present == 'true'
+        env:
+          VERSION: ${{ steps.package.outputs.chart_version }}
+          IMAGE_REF: ${{ steps.package.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          # Read back what the registry serves, not the local .tgz.
+          helm show chart "$CHART_REPO/mlxcel" --version "$VERSION" > "$RUNNER_TEMP/published-chart"
+          cat "$RUNNER_TEMP/published-chart"
+          grep -qx "version: $VERSION" "$RUNNER_TEMP/published-chart"
+          grep -qxE "appVersion: \"?$VERSION\"?" "$RUNNER_TEMP/published-chart"
+          {
+            echo "### Helm chart"
+            echo
+            echo "| Chart | Version | Default image | Digest |"
+            echo "|---|---|---|---|"
+            echo "| \`${CHART_REPO}/mlxcel\` | \`${VERSION}\` | \`${IMAGE_REF}\` | \`${DIGEST}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -4,7 +4,6 @@
 import type { CatalogSourceKind, Operation, RootSummary, TaskKind } from '../../api/types';
 import type { LifecycleState } from '../../design-system/primitives';
 import { t, type Locale } from '../../i18n/catalog';
-
 export function sourceLabel(locale: Locale, source: CatalogSourceKind | RootSummary['kind']): string {
   return t(locale, `models.source.${source}`);
 }

@@ -1,9 +1,10 @@
 // Copyright 2025-2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 // The shell's bottom status bar: the models the server is running, the current tokens per
 // second and the server's reachability. It replaces the toolbar's loaded-model chips. App hands
-// it plain data, derived from the same snapshot Activity reads (the catalog's lifecycle states,
-// the selected model's runtime samples and their slots), so the bar imports neither the provider
-// nor the catalog and starts no timer of its own. Part of the first bundle: no package import.
+// it plain data, derived from the runtime source Activity reads too (state/runtime.ts: the
+// catalog's lifecycle states, the observed model's runtime samples and their slots), so the bar
+// imports neither the provider nor the catalog and starts no timer of its own. Part of the first
+// bundle: no package import.
 import React from 'react';
 import { Button, StatusBadge } from './common-adapters';
 import { Icon } from './icons';
@@ -22,11 +23,12 @@ export interface ShellLoadedModel {
 /**
  * The tokens-per-second item.
  * - `live`: a measured rate; `busy` while a slot is decoding.
- * - `pending`: the endpoints are on and nothing has been measured yet.
- * - `unavailable`: the server runs without the metrics or the slots endpoint (or the selected
- *   model publishes neither); the bar then shows reachability and running models only, and
- *   `reason` says why on hover and focus.
- * - `hidden`: nothing to say (signed out, or no running model is being observed).
+ * - `pending`: the endpoints are on and nothing has been measured yet, including before the
+ *   first sample of a model just observed.
+ * - `unavailable`: the server runs without the metrics or the slots endpoint, or the browser
+ *   selected a model the server is not running; the bar then shows reachability and running
+ *   models only, and `reason` says why on hover and focus.
+ * - `hidden`: nothing to say (signed out, or no model is running).
  */
 export type ShellThroughput =
   | { readonly state: 'live'; readonly text: string; readonly busy: boolean; readonly label: string }

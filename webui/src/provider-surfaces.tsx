@@ -1,6 +1,6 @@
 import React from 'react';
 import { WebUiHttpError } from './api/client';
-import type { CatalogEntry, ConnectionPhase, ModelId, ModelLifecycleState, ServerMode, WebUiSnapshot } from './api/types';
+import type { CatalogEntry, ConnectionPhase, ModelId, ServerMode, WebUiSnapshot } from './api/types';
 import { ValidationError } from './api/validation';
 // The first bundle imports seam modules directly, not the primitives barrel (see primitives.tsx).
 import { Button } from './design-system/common-adapters';
@@ -11,6 +11,7 @@ import { formatTokensPerSecond } from './design-system/format';
 import type { ShellReachability, ShellThroughput } from './design-system/status-bar';
 import type { Locale, StringKey } from './i18n/catalog';
 import { t, testId } from './i18n/catalog';
+import { compareByLoadedThenName, currentTokensPerSecond, isLoadedState, runtimeObservation, type RateBlocker } from './state/runtime';
 
 export type AuthFailure = 'wrong-key' | 'offline' | 'forbidden' | 'schema' | 'generic';
 
@@ -25,21 +26,9 @@ export function classifyAuthFailure(error: unknown): AuthFailure {
   return 'generic';
 }
 
-// Lifecycle states that hold a worker, and so memory, on the server. `failed` and
-// `unloaded` never count as loaded.
-const LOADED_STATES: ReadonlySet<ModelLifecycleState> = new Set<ModelLifecycleState>(['ready', 'loading', 'draining', 'unloading']);
-
-export function isLoadedState(state: ModelLifecycleState): boolean {
-  return LOADED_STATES.has(state);
-}
-
-/** Ready before the other loaded states, then loaded before the rest, then by display name and id. */
-export function compareByLoadedThenName(left: CatalogEntry, right: CatalogEntry): number {
-  const rank = (entry: CatalogEntry): number => (entry.lifecycle.state === 'ready' ? 0 : isLoadedState(entry.lifecycle.state) ? 1 : 2);
-  return rank(left) - rank(right)
-    || left.identity.display_name.localeCompare(right.identity.display_name)
-    || left.identity.id.localeCompare(right.identity.id);
-}
+// The loaded-state rules and the rate live with the shared runtime source (state/runtime.ts);
+// they stay exported here for the callers that import them from this module.
+export { compareByLoadedThenName, currentTokensPerSecond, isLoadedState };
 
 /** The models the server holds right now (not the browser's selection), in toolbar order. */
 export function loadedModels(snapshot: WebUiSnapshot): ReadonlyArray<CatalogEntry> {
@@ -67,59 +56,29 @@ export function serverModeLabel(locale: Locale, mode: string): string {
   return t(locale, Object.hasOwn(SERVER_MODE_KEYS, mode) ? SERVER_MODE_KEYS[mode as ServerMode] : 'connection.mode.unknown');
 }
 
-// The server's own words for an endpoint that is switched off (src/server/webui/runtime.rs);
-// features/activity/reasons.test.ts fails if that wording drifts.
-const METRICS_DISABLED = 'metrics disabled; restart with --metrics';
-const SLOTS_DISABLED = 'slots disabled; restart with --slots';
-
-type RuntimeSample = WebUiSnapshot['runtimeHistory'][number];
-const counter = (sample: RuntimeSample, name: string): number | null => {
-  const value = sample.runtime.measurements[name]?.value;
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-};
-
 /**
- * Tokens per second over the most recent interval in which the observed model finished
- * decoding: the growth of the server's cumulative decode counters between two runtime samples
- * (decode-only time first, then the route-reported generation time a single-stream provider
- * publishes). The server reports no instantaneous rate, and a lifetime average is not "current",
- * so this is null until two samples bracket a completed request. A counter the server has not
- * published yet counts as zero against the first sample that carries it.
- */
-export function currentTokensPerSecond(history: WebUiSnapshot['runtimeHistory']): number | null {
-  for (const [tokens, time, unitsPerSecond] of [['decode_tokens_total', 'decode_time_us_total', 1_000_000], ['completion_tokens_total', 'generation_time_ms_total', 1_000]] as const) {
-    for (let index = history.length - 1; index > 0; index -= 1) {
-      const after = [counter(history[index], tokens), counter(history[index], time)];
-      if (after[0] === null || after[1] === null) continue;
-      const decoded = after[0] - (counter(history[index - 1], tokens) ?? 0);
-      const elapsed = after[1] - (counter(history[index - 1], time) ?? 0);
-      if (decoded > 0 && elapsed > 0) return decoded / (elapsed / unitsPerSecond);
-    }
-  }
-  return null;
-}
-
-/**
- * The status bar's tokens-per-second item, from the runtime samples of the selected model: the
- * one model the provider observes, and the same samples Activity reads. Nothing here selects a
- * model or starts a request: a selection change restarts observation and clears the history.
+ * The status bar's tokens-per-second item, from the shared runtime observation Activity reads
+ * too (state/runtime.ts): the selected model, or the first running model when nothing is
+ * selected. Nothing here selects a model or starts a request.
  */
 export function shellThroughput(locale: Locale, snapshot: WebUiSnapshot): ShellThroughput {
   if (snapshot.auth.status !== 'authenticated' || snapshot.catalogSequence === null) return { state: 'hidden' };
-  const running = snapshot.catalog.filter((entry) => isLoadedState(entry.lifecycle.state));
-  if (running.length === 0) return { state: 'hidden' };
+  if (!snapshot.catalog.some((entry) => isLoadedState(entry.lifecycle.state))) return { state: 'hidden' };
   const label = t(locale, 'status.throughput.label');
-  const runtime = snapshot.selectedModelId !== null && running.some((entry) => entry.identity.id === snapshot.selectedModelId) ? snapshot.runtimes.get(snapshot.selectedModelId) : undefined;
-  if (runtime === undefined) return { state: 'unavailable', label, reason: t(locale, 'status.throughput.unobserved') };
-  const reasons = [
-    Object.values(runtime.measurements).some((metric) => metric.reason === METRICS_DISABLED) ? t(locale, 'activity.reason.metrics_disabled') : null,
-    !runtime.slots.available && runtime.slots.reason === SLOTS_DISABLED ? t(locale, 'activity.slots_reason.disabled') : null,
-  ].filter((reason): reason is string => reason !== null);
-  if (reasons.length > 0) return { state: 'unavailable', label, reason: reasons.join(' ') };
-  const rate = currentTokensPerSecond(snapshot.runtimeHistory);
-  if (rate === null) return { state: 'pending', label, text: t(locale, 'status.throughput.pending') };
-  return { state: 'live', label, text: formatTokensPerSecond(rate, locale), busy: runtime.slots.items.some((slot) => slot.processing) };
+  const observation = runtimeObservation(snapshot);
+  // Models run, but the browser chose one that does not: the bar never overrides the selection.
+  if (!observation.running) return { state: 'unavailable', label, reason: t(locale, 'status.throughput.unobserved') };
+  if (observation.blockers.length > 0) return { state: 'unavailable', label, reason: observation.blockers.map((blocker) => t(locale, BLOCKER_KEYS[blocker])).join(' ') };
+  // Until two samples bracket a completed request, including before the first sample of a model just chosen.
+  if (observation.tokensPerSecond === null) return { state: 'pending', label, text: t(locale, 'status.throughput.pending') };
+  return { state: 'live', label, text: formatTokensPerSecond(observation.tokensPerSecond, locale), busy: observation.busy };
 }
+
+/** The localized reason for an endpoint that is off, in the words Activity uses. */
+export const BLOCKER_KEYS: Readonly<Record<RateBlocker, StringKey>> = {
+  'metrics-disabled': 'activity.reason.metrics_disabled',
+  'slots-disabled': 'activity.slots_reason.disabled',
+};
 
 const REACHABILITY: Readonly<Record<ConnectionPhase, ShellReachability['kind']>> = {
   idle: 'connecting',

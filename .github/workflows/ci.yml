@@ -362,6 +362,9 @@ jobs:
             helm_chart:
               - 'charts/**'
               - 'scripts/ci/check_helm_chart*'
+              # The release packaging rule and the image tag rule it agrees with.
+              - 'scripts/ci/helm_chart_package*'
+              - 'scripts/ci/docker_image_tags.sh'
 
   deny:
     name: cargo-deny
@@ -2597,6 +2600,9 @@ jobs:
 
       - name: ct lint
         run: ct lint --config charts/ct.yaml --charts charts/mlxcel
+
+      - name: Release packaging (version, appVersion and image tag agree)
+        run: bash scripts/ci/helm_chart_package_test.sh
 
       - name: helm template, kubeconform and chart invariants
         run: python3 scripts/ci/check_helm_chart.py --chart charts/mlxcel

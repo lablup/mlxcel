@@ -3006,7 +3006,7 @@
             "items": {
               "$ref": "#/components/schemas/StringContract"
             },
-            "maxItems": 1024
+            "maxItems": 2048
           }
         }
       },
