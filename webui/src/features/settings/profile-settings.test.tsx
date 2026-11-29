@@ -1,6 +1,7 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { t } from '../../i18n/catalog';
 import { ProfileSettings } from './profile-settings';
 
 let host: HTMLDivElement; let root: Root;
@@ -62,3 +63,17 @@ describe('profile saves on choice', () => {
   });
 });
 
+
+describe('profile fields save on choice', () => {
+  const typeInto = async (input: HTMLInputElement, value: string): Promise<void> => { await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, value); input.dispatchEvent(new Event('input', { bubbles: true })); }); };
+  it('keeps an unsaved out-of-range value and its notice when another field saves', async () => {
+    await render();
+    const [ctx, parallel] = [...host.querySelectorAll<HTMLInputElement>('input[type="number"]')];
+    await typeInto(ctx, '999999999');
+    expect(host.textContent).toContain(t('en', 'settings.profile.not_saved'));
+    await typeInto(parallel, '4');
+    expect(parallel.value).toBe('4');
+    expect(ctx.value).toBe('999999999');
+    expect(host.textContent).toContain(t('en', 'settings.profile.not_saved'));
+  });
+});

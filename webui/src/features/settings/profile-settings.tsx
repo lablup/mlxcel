@@ -2,7 +2,7 @@
 // The next-run profile is browser-local, so choosing is saving: each valid field is saved as it
 // changes (a saved profile is pending, never active, until an explicit run). The CLI view and the
 // import and export flow open in dialogs; Reset asks through the shared confirmation.
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Button, Dialog, ErrorBanner, Select, useConfirm } from '../../design-system/primitives';
 import type { CatalogEntry } from '../../api/types';
 import { t, type Locale } from '../../i18n/catalog';
@@ -25,13 +25,17 @@ export function ProfileSettings({ model, locale, single }: { model: CatalogEntry
   const [dialog, setDialog] = useState<'cli' | 'transfer' | null>(null);
   const [copy, setCopy] = useState<CopyState>('idle');
   const confirm = useConfirm();
-  useEffect(() => { setText({}); setErrors({}); }, [scopedProfile]);
+  // A profile replaced from elsewhere (scope switch, import, reset) clears the typed text; this form's own
+  // save does not, so a valid edit in one field keeps another field's unsaved text and its "Not saved".
+  const ownSave = useRef(false);
+  useEffect(() => { if (ownSave.current) { ownSave.current = false; return; } setText({}); setErrors({}); }, [scopedProfile]);
   const failure = (error: unknown): string => error instanceof Error ? error.message : t(locale, 'settings.profile.failed');
   const save = (field: ProfileField, value: number | string | undefined, raw?: string): void => {
     if (raw !== undefined) setText((old) => ({ ...old, [field]: raw }));
     try {
       if (typeof value === 'number' && !Number.isFinite(value)) throw new Error(t(locale, 'settings.profile.not_saved'));
       store.save(validateLoadProfile({ ...scopedProfile, [field]: value }), scope);
+      ownSave.current = true;
       setErrors((old) => ({ ...old, [field]: undefined }));
     } catch (error) { setErrors((old) => ({ ...old, [field]: field === 'kv_cache_mode' ? failure(error) : t(locale, 'settings.profile.not_saved') })); }
   };
