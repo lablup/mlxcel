@@ -109,8 +109,12 @@ test('no source file carries a file-wide disable that names no rule', () => {
       else if (/\.(?:ts|tsx|js|mjs)$/.test(entry.name)) files.push(full);
     }
   };
+  const BARE = /\/\*\s*eslint-disable\s*\*\/|\/\/\s*eslint-disable\s*$/m;
+  // The scan itself fails on a planted file-wide disable, and leaves the named and reasoned forms alone.
+  assert.ok(BARE.test("/* eslint-disable */\nexport {};\n") && BARE.test("// eslint-disable\nexport {};\n"));
+  assert.ok(!BARE.test('/* eslint-disable design-grammar/no-raw-controls -- reason */') && !BARE.test('// eslint-disable-next-line -- reason'));
   walk(resolve(cwd, 'src'));
-  const bare = files.filter((file) => /\/\*\s*eslint-disable\s*\*\/|\/\/\s*eslint-disable\s*$/m.test(readFileSync(file, 'utf8')));
+  const bare = files.filter((file) => BARE.test(readFileSync(file, 'utf8')));
   assert.deepEqual(bare, []);
 });
 
