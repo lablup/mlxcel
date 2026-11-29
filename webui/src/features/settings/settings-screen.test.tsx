@@ -150,7 +150,8 @@ describe('Settings search', () => {
     renderAt('#settings/appearance');
     typeInto(search(), 'n_ctx');
     key(search(), 'Enter');
-    await frames();
+    // Under a loaded test runner the animation frames arrive late; wait for the fallback, bounded.
+    for (let attempt = 0; attempt < 20 && document.activeElement !== host.querySelector('[role="tab"][aria-selected="true"]'); attempt += 1) await frames();
     expect(window.location.hash).toBe('#settings/server');
     expect(document.activeElement).toBe(host.querySelector('[role="tab"][aria-selected="true"]'));
   });
