@@ -1,10 +1,10 @@
 /* Activity: a dashboard. Its header is the shell's fixed header and the body scrolls under it in the main landmark. Tokens only; no inline styles (CSP style-src 'self'). */
 .screen-stack.activity-page { gap: var(--mx-gap-4); }
-.activity-page h2 { margin: 0; font-size: 1.1rem; }
-.activity-page h3 { margin: 0; font-size: 1rem; }
+.activity-page h2 { margin: 0; font-size: var(--text-heading-4-size); }
+.activity-page h3 { margin: 0; font-size: var(--text-heading-4-size); }
 .activity-muted { color: var(--color-text-secondary); }
 .activity-note { margin: 0; color: var(--color-text-secondary); overflow-wrap: anywhere; }
-.activity-raw { color: var(--color-text-secondary); font-size: 0.85rem; overflow-wrap: anywhere; }
+.activity-raw { color: var(--color-text-secondary); font-size: var(--text-supporting-size); overflow-wrap: anywhere; }
 
 /* The model picker: the first row of the content column under the page description, its visible label above the trigger. */
 .activity-model-picker { width: 18rem; max-width: 100%; min-width: 0; }
@@ -53,7 +53,7 @@
 .activity-slot-scroll .activity-slot-col-decoded, .activity-slot-scroll .activity-slot-col-cached { width: 18%; }
 @container (max-width: 48rem) {
   .activity-slot-scroll :is(th, td) { padding: var(--mx-padding-2) var(--mx-padding-1); }
-  .activity-slot-scroll th { font-size: 0.8rem; }
+  .activity-slot-scroll th { font-size: var(--text-supporting-size); }
   .activity-slot-scroll .ds-status { gap: 3px; padding: 2px 6px; }
   .activity-slot-scroll .activity-slot-col-slot { width: 11%; }
   .activity-slot-scroll .activity-slot-col-state { width: 32%; }

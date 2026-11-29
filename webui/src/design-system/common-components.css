@@ -27,17 +27,17 @@
 .ds-icon-button.ds-icon-button-danger { color: var(--color-text-error); }
 
 /* StatusBadge: the lifecycle pill, a StatusDot beside the visible label. */
-.ds-status { display: inline-flex; align-items: center; text-transform: none; min-height: 24px; gap: var(--mx-gap-1); padding: 3px 9px; font-size: 0.82rem; font-weight: 700; border: 1px solid var(--color-border); border-radius: 999px; color: var(--color-text-primary); background: transparent; }
+.ds-status { display: inline-flex; align-items: center; text-transform: none; min-height: 24px; gap: var(--mx-gap-1); padding: 3px 9px; font-size: var(--text-supporting-size); font-weight: 700; border: 1px solid var(--color-border); border-radius: 999px; color: var(--color-text-primary); background: transparent; }
 /* The dot takes the pill's color (Astryx sets its own `color` to the icon ink). */
 .ds-status__dot { flex: none; color: inherit; background-color: currentColor; }
 .ds-status-wrap[data-state="ready"] .ds-status { color: var(--color-success); background: var(--color-success-muted); }
 .ds-status-wrap[data-state="failed"] .ds-status { color: var(--color-text-error); background: var(--color-error-muted); }
 .ds-status-wrap[data-state="loading"] .ds-status, .ds-status-wrap[data-state="draining"] .ds-status, .ds-status-wrap[data-state="unloading"] .ds-status { color: var(--color-warning); background: var(--color-warning-muted); }
 .ds-status-wrap[data-state="loading"] .ds-status__dot, .ds-status-wrap[data-state="draining"] .ds-status__dot, .ds-status-wrap[data-state="unloading"] .ds-status__dot { animation: pulse var(--mx-motion-mid) ease-in-out 6 alternate; }
-.ds-status-wrap--inline .ds-status, .ds-status-wrap--inline[data-state] .ds-status { min-height: 0; padding: 0; border: 0; background: transparent; font-size: 0.8rem; font-weight: 650; }
+.ds-status-wrap--inline .ds-status, .ds-status-wrap--inline[data-state] .ds-status { min-height: 0; padding: 0; border: 0; background: transparent; font-size: var(--text-supporting-size); font-weight: 650; }
 
 /* ProgressBar: the product gradient fill; an indeterminate bar (no measured width) slides a 48% fill. */
-.ds-progress .astryx-progress-bar-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #2f6cff, #7b61ff); }
+.ds-progress .astryx-progress-bar-fill { height: 100%; border-radius: inherit; background: var(--mx-progress-fill); }
 /* Indeterminate: the track carries no aria-valuenow (since Astryx 0.7.11 both fills carry a style). The slide repeats for as long as the task runs: it reports a state, so it is not one of the decorative animations that run a finite number of times. */
 .ds-progress [role="progressbar"]:not([aria-valuenow]) .astryx-progress-bar-fill { display: block; width: 48%; animation: slide var(--mx-motion-mid) ease-in-out infinite alternate; }
 
@@ -69,18 +69,6 @@
 
 /* Tooltip: the wrapper adds no box around its control. */
 .ds-tooltip-trigger { display: contents; }
-
-/* Drawer: the approved off-canvas sheet, inset 12px and rounded, over ui-common's lab Drawer (a
-   native modal dialog). Astryx writes the sheet width inline; !important outranks that. */
-.ds-drawer.astryx-drawer { inset-block: 12px; inset-inline-start: 12px; inset-inline-end: auto; width: min(320px, calc(100vw - 32px)) !important; max-width: calc(100vw - 32px); height: auto; max-height: calc(100dvh - 24px); color: var(--color-text-primary); background: var(--color-background-surface); border: 1px solid var(--color-border); border-radius: var(--mx-radius-xl); box-shadow: 0 30px 120px rgba(0, 0, 0, 0.32); overflow: hidden; }
-.ds-drawer.ds-drawer--medium { width: min(520px, calc(100vw - 32px)) !important; }
-.ds-drawer.ds-drawer--end { inset-inline-start: auto; inset-inline-end: 12px; }
-.ds-drawer > div { display: flex; flex-direction: column; min-height: 0; max-height: calc(100dvh - 26px); overflow: auto; }
-.ds-drawer__header { display: flex; align-items: center; justify-content: space-between; gap: var(--mx-gap-3); padding: var(--mx-padding-4) var(--mx-padding-6); border-bottom: 1px solid var(--color-border); }
-/* The title shrinks and wraps before it can push the close button out of a 163 px drawer (a 195 CSS px viewport) in a wide font. */
-.ds-drawer__title { min-width: 0; margin: 0; color: var(--color-text-primary); font-size: 1.1rem; overflow-wrap: anywhere; }
-.ds-drawer__close { flex: none; color: var(--color-text-primary); }
-.ds-drawer__content { padding: var(--mx-padding-6); }
 
 /* Badge: metadata keeps its authored casing and wraps rather than overflowing a narrow cell. */
 .ds-badge { min-height: 20px; letter-spacing: normal; text-transform: none; white-space: normal; overflow-wrap: anywhere; }
@@ -129,8 +117,8 @@
 /* StatCard: labels and values wrap instead of truncating, keep their authored casing, and the non-interactive tile does not lift on hover. */
 .ds-stat-card .uic-stat-card__label, .ds-stat-card .uic-stat-card__value { min-width: 0; overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
 .ds-stat-card .uic-stat-card__label { color: var(--color-text-secondary); font-size: var(--text-supporting-size); letter-spacing: normal; text-transform: none; }
-.ds-stat-card .uic-stat-card__value { color: var(--color-text-primary); font-size: 1.25rem; }
-.ds-stat-card .uic-stat-card__hint { color: var(--color-text-secondary); font-size: 0.75rem; }
+.ds-stat-card .uic-stat-card__value { color: var(--color-text-primary); font-size: var(--font-size-lg); }
+.ds-stat-card .uic-stat-card__hint { color: var(--color-text-secondary); font-size: var(--font-size-xs); }
 .ds-stat-card .uic-stat-card__hint p { margin: var(--mx-gap-1) 0 0; }
 .ds-stat-card:hover { box-shadow: none; transform: none; }
 /* One row of stat cards; the tiles wrap to more rows on a narrow column. */
@@ -140,7 +128,7 @@
 .ds-stat-summary__item strong { color: var(--color-text-primary); font-weight: 600; font-variant-numeric: tabular-nums; }
 .ds-stat-summary__item + .ds-stat-summary__item::before { content: '\00b7'; margin-inline-end: var(--mx-gap-2); color: var(--mx-color-text-tertiary); }
 /* Count badge: the count pill, inline beside the label it counts or (ui-common CountBadge) at the corner of the control it belongs to. */
-.ds-count-badge:not(.ds-count-badge--overlay) { display: inline-flex; align-items: center; justify-content: center; min-width: 1.5rem; padding: 0 var(--mx-padding-2); border-radius: var(--mx-radius-pill); color: var(--color-text-secondary); background: var(--color-background-muted); font-size: 0.75rem; font-weight: 500; line-height: 1.5715; font-variant-numeric: tabular-nums; }
+.ds-count-badge:not(.ds-count-badge--overlay) { display: inline-flex; align-items: center; justify-content: center; min-width: 1.5rem; padding: 0 var(--mx-padding-2); border-radius: var(--mx-radius-pill); color: var(--color-text-secondary); background: var(--color-background-muted); font-size: var(--font-size-xs); font-weight: 500; line-height: 1.5715; font-variant-numeric: tabular-nums; }
 .ds-timestamp { white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 /* LoadingStatus: decorative Skeleton rows under one visible, localized status line. */

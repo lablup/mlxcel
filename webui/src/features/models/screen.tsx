@@ -18,7 +18,7 @@ import { libraryColumns, type LibraryRow } from './columns';
 import { AddModel, ConfirmAction, type Confirmation } from './dialogs';
 import { ModelDetailDialog, DETAIL_TEST_ID, type ModelAction } from './detail-dialog';
 import { ModelsErrorBanner } from './error-banner';
-import { consumeInspectorRequest, useInspectorRequest } from './inspect-request';
+import { consumeDetailRequest, useDetailRequest } from './detail-request';
 import { setLibraryFilter, setLibrarySort, useLibraryView } from './library-view';
 import { submitLoad } from './load-action';
 import {
@@ -44,14 +44,14 @@ import { LibraryToolbar } from './toolbar';
 
 const PAGE_SIZE = 25;
 /** Where an action started, so focus can follow it once the lifecycle settles. */
-type Origin = 'row' | 'inspector';
+type Origin = 'row' | 'detail';
 /** The control in the detail dialog that opened a confirmation, so focus can return to it. */
 const DETAIL_OPENERS: Readonly<Record<Exclude<ModelAction, 'load'>, string>> = { unload: 'models-unload', delete: 'models-delete' };
 
 export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element {
   const state = useWebUi();
   const actions = useWebUiActions();
-  const inspectRequest = useInspectorRequest();
+  const inspectRequest = useDetailRequest();
   // Search, filters and sort outlive this component: the router remounts it on every route change.
   const { filter, sort } = useLibraryView(state.serverInstanceId);
   const [page, setPage] = useState(0);
@@ -59,11 +59,11 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
   const busyRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
-  const confirmationOrigin = useRef<Origin>('inspector');
+  const confirmationOrigin = useRef<Origin>('detail');
   const [add, setAdd] = useState<{ repo: string; revision: string } | null>(null);
   const [rootsOpen, setRootsOpen] = useState(false);
   // The detail dialog opens on an explicit Inspect, a row activation or a request from the
-  // toolbar or palette, never merely because a selection is remembered.
+  // status bar or palette, never merely because a selection is remembered.
   const [detailOpen, setDetailOpen] = useState(false);
   // The detail control that opened the pending confirmation, for focus on its return trip.
   const confirmationOpener = useRef<string | null>(null);
@@ -83,7 +83,7 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
     [...state.pendingReconciliations.values()].some((item) => item.kind === 'catalog-refresh');
 
   useEffect(() => {
-    if (consumeInspectorRequest()) setDetailOpen(true);
+    if (consumeDetailRequest()) setDetailOpen(true);
   }, [inspectRequest]);
 
   const { rowFocus, register } = useRowFocus({ rows, pageSize: PAGE_SIZE, visiblePage, setPage });
@@ -154,7 +154,7 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
   // never evicts), Stop and Delete always go through their confirmation.
   const openAction = (kind: ModelAction, entry: CatalogEntry, origin: Origin): void => {
     confirmationOrigin.current = origin;
-    confirmationOpener.current = origin === 'inspector' && kind !== 'load' ? DETAIL_OPENERS[kind] : null;
+    confirmationOpener.current = origin === 'detail' && kind !== 'load' ? DETAIL_OPENERS[kind] : null;
     if (kind === 'load') {
       if (origin === 'row') rowFocus.current = { id: entry.identity.id, want: AFTER_LOAD, from: document.activeElement };
       load(entry);
@@ -430,7 +430,7 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
           state={state}
           locale={locale}
           busy={busy}
-          onAction={(kind, entry) => openAction(kind, entry, 'inspector')}
+          onAction={(kind, entry) => openAction(kind, entry, 'detail')}
           onChat={openChat}
           onClose={() => setDetailOpen(false)}
         />

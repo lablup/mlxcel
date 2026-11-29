@@ -4,8 +4,8 @@ import { useLayerDismissal } from '@lablup/ui-common/Layer';
 
 /**
  * Joins a native modal <dialog> the product renders itself (Dialog, ConfirmDialog) to Astryx's
- * layer stack, so one Escape closes only the top-most layer: a confirmation opened from the
- * Drawer closes, the Drawer under it stays open. Astryx answers the Escape keydown (and
+ * layer stack, so one Escape closes only the top-most layer: a confirmation opened from a
+ * dialog closes, the dialog under it stays open. Astryx answers the Escape keydown (and
  * prevents its default, so the browser raises no cancel of its own); a close request that
  * still arrives as a native `cancel` is routed through the same check.
  */

@@ -3,7 +3,7 @@
  * mlxcel family: the product-only tokens of the default family. Its colors are
  * the Astryx theme in mlxcel.theme.ts (built into built/mlxcel.css); what stays
  * here has no Astryx role: the chrome and content materials, the card and
- * chrome shadows and the solid button fills. Content surfaces are the opaque
+ * chrome shadows, the solid button fills and the progress fill. Content surfaces are the opaque
  * container tier and cards on the canvas carry no shadow
  * (docs/webui/design-system.md#elevation).
  *
@@ -17,6 +17,8 @@
   --mx-material-control-bg: var(--color-background-muted);
   --mx-shadow-chrome: none;
   --mx-shadow-card: none;
+  /* The progress bar's fill, the same in every family and scheme. */
+  --mx-progress-fill: linear-gradient(90deg, #2f6cff, #7b61ff);
   --mx-button-primary-solid: var(--color-accent);
   --mx-button-primary-fill: var(--mx-button-primary-solid);
   --mx-button-primary-fill-active: light-dark(#6d28d9, #9575fa);

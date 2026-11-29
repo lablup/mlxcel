@@ -121,18 +121,6 @@
       "test_id": "connection-ready"
     },
     {
-      "key": "connection.offline",
-      "en": "Server connection is offline",
-      "ko": "서버 연결이 오프라인입니다",
-      "test_id": "connection-offline"
-    },
-    {
-      "key": "connection.prompt.title",
-      "en": "Connect to the local WebUI API",
-      "ko": "로컬 WebUI API에 연결하세요",
-      "test_id": "connection-prompt-title"
-    },
-    {
       "key": "connection.prompt.body",
       "en": "The shell is loaded, but catalog, chat and activity data wait for the authenticated local server connection.",
       "ko": "셸은 로드되었지만 카탈로그, 대화, 활동 데이터는 인증된 로컬 서버 연결을 기다립니다.",
@@ -355,12 +343,6 @@
       "test_id": "models-load"
     },
     {
-      "key": "models.unload",
-      "en": "Stop",
-      "ko": "중지",
-      "test_id": "models-unload"
-    },
-    {
       "key": "models.status.ready",
       "en": "Ready",
       "ko": "준비됨",
@@ -427,18 +409,6 @@
       "test_id": "chat-title"
     },
     {
-      "key": "chat.placeholder",
-      "en": "Type a message; IME composition is preserved.",
-      "ko": "메시지를 입력하세요. IME 조합은 보존됩니다.",
-      "test_id": "chat-placeholder"
-    },
-    {
-      "key": "chat.streaming.status",
-      "en": "Streaming tokens from the selected ready model.",
-      "ko": "선택한 준비 모델에서 토큰을 스트리밍 중입니다.",
-      "test_id": "chat-streaming-status"
-    },
-    {
       "key": "chat.reasoning",
       "en": "Reasoning",
       "ko": "추론",
@@ -467,12 +437,6 @@
       "en": "Downloaded {bytes}; total size is not known yet.",
       "ko": "{bytes} 다운로드됨; 전체 크기는 아직 알 수 없습니다.",
       "test_id": "activity-progress-indeterminate"
-    },
-    {
-      "key": "activity.sse_reset",
-      "en": "Event stream reset; take a fresh snapshot before resuming updates.",
-      "ko": "이벤트 스트림이 재설정되었습니다. 업데이트를 재개하기 전에 새 스냅샷을 가져오세요.",
-      "test_id": "activity-sse-reset"
     },
     {
       "key": "settings.title",
@@ -535,22 +499,10 @@
       "test_id": "settings-locale"
     },
     {
-      "key": "settings.partial_success",
-      "en": "Some settings changed; fields controlled by CLI or the loaded worker were left unchanged.",
-      "ko": "일부 설정만 변경되었습니다. CLI 또는 로드된 워커가 제어하는 필드는 변경되지 않았습니다.",
-      "test_id": "settings-partial-success"
-    },
-    {
       "key": "settings.browser_only",
       "en": "Browser appearance only",
       "ko": "브라우저 표시 설정 전용",
       "test_id": "settings-browser-only"
-    },
-    {
-      "key": "settings.browser_only.body",
-      "en": "These preferences stay in this browser and do not claim server or worker settings changed.",
-      "ko": "이 설정은 이 브라우저에만 남으며 서버나 워커 설정 변경을 의미하지 않습니다.",
-      "test_id": "settings-browser-only-body"
     },
     {
       "key": "settings.clear_history.confirm.body",
@@ -569,12 +521,6 @@
       "en": "Enter the session key printed by the local server terminal.",
       "ko": "로컬 서버 터미널에 한 번 표시된 세션 키를 입력하세요.",
       "test_id": "state-unauthorized-body"
-    },
-    {
-      "key": "state.offline.title",
-      "en": "Server offline",
-      "ko": "서버 오프라인",
-      "test_id": "state-offline-title"
     },
     {
       "key": "state.offline.body",
@@ -599,12 +545,6 @@
       "en": "Command palette",
       "ko": "명령 팔레트",
       "test_id": "command-title"
-    },
-    {
-      "key": "select.search",
-      "en": "Search options",
-      "ko": "옵션 검색",
-      "test_id": "select-search"
     },
     {
       "key": "select.no_options",
@@ -703,12 +643,6 @@
       "test_id": "gallery-long-cjk"
     },
     {
-      "key": "common.unavailable",
-      "en": "Unavailable until server adapters connect",
-      "ko": "서버 어댑터 연결 전에는 사용할 수 없습니다",
-      "test_id": "common-unavailable"
-    },
-    {
       "key": "common.cancel",
       "en": "Cancel",
       "ko": "취소",
@@ -761,36 +695,6 @@
       "en": "Send",
       "ko": "보내기",
       "test_id": "common-send"
-    },
-    {
-      "key": "adapters.pending.title",
-      "en": "Local API is not connected yet",
-      "ko": "로컬 API가 아직 연결되지 않았습니다",
-      "test_id": "adapters-pending-title"
-    },
-    {
-      "key": "adapters.pending.body",
-      "en": "This route shows the production shell only. Catalog, lifecycle, and runtime data will come from the shared typed client in the integration wave.",
-      "ko": "이 경로는 프로덕션 셸만 보여줍니다. 카탈로그, 수명주기, 런타임 데이터는 통합 웨이브의 공유 typed client에서 제공됩니다.",
-      "test_id": "adapters-pending-body"
-    },
-    {
-      "key": "chat.pending.body",
-      "en": "Chat controls stay disabled until an authenticated ready model is selected by the shared state provider.",
-      "ko": "공유 상태 provider가 인증된 준비 모델을 선택하기 전까지 대화 컨트롤은 비활성화됩니다.",
-      "test_id": "chat-pending-body"
-    },
-    {
-      "key": "activity.empty.title",
-      "en": "No active operations",
-      "ko": "활성 작업 없음",
-      "test_id": "activity-empty-title"
-    },
-    {
-      "key": "activity.empty.body",
-      "en": "Loads, downloads, drains and SSE resets appear here after the lifecycle adapter connects.",
-      "ko": "수명주기 어댑터가 연결된 뒤 로드, 다운로드, drain, SSE reset이 여기에 표시됩니다.",
-      "test_id": "activity-empty-body"
     },
     {
       "key": "gallery.tab.sections",
@@ -929,12 +833,6 @@
       "en": "Rate",
       "ko": "속도",
       "test_id": "gallery-data-rate"
-    },
-    {
-      "key": "gallery.data.inspector",
-      "en": "Inspector",
-      "ko": "인스펙터",
-      "test_id": "gallery-data-inspector"
     },
     {
       "key": "gallery.sample.reasoning_body",
@@ -1085,12 +983,6 @@
       "en": "Clear key",
       "ko": "키 지우기",
       "test_id": "login-logout"
-    },
-    {
-      "key": "login.error.sample",
-      "en": "Sample error: the key was not accepted by the local API.",
-      "ko": "샘플 오류: 로컬 API가 키를 허용하지 않았습니다.",
-      "test_id": "login-error-sample"
     },
     {
       "key": "login.error.wrong_key",

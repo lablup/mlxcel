@@ -20,7 +20,7 @@ export interface PageHeaderSlot {
  */
 export const PageHeaderSlotContext = React.createContext<PageHeaderSlot | undefined>(undefined);
 
-// An action in the menu may open a dialog or a drawer. The menu stays open under it (the page is
+// An action in the menu may open a dialog. The menu stays open under it (the page is
 // inert meanwhile), so the surface returns focus to its opener when it closes, not to nothing.
 const inModal = (element: Element): boolean => element.closest('dialog, [role="dialog"]') !== null;
 

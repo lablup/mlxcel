@@ -11,7 +11,7 @@ import { ProductTheme } from './design-system/common-theme';
 import { Button, IconButton } from './design-system/common-adapters';
 import { ErrorBanner } from './design-system/common-feedback';
 import { Dialog } from './design-system/local-components';
-import { requestInspector } from './features/models/inspect-request';
+import { requestDetail } from './features/models/detail-request';
 import { classifyAuthFailure, connectedDetail, connectionFooterDetails, connectionFooterLabel, lifecycleLabel, loadedModels, modelSelectionFor, ProductConnectionSurface, shellReachability, shellThroughput, type AuthFailure } from './provider-surfaces';
 import { useWebUi, useWebUiActions } from './state';
 import { t, testId } from './i18n/catalog';
@@ -25,7 +25,7 @@ const routes: RouteId[] = ['models', 'chat', 'activity', 'settings', 'gallery'];
 // lives in memory only, so every load starts signed out) and the connection surfaces. Each
 // screen behind it is its own chunk, fetched the first time it renders: the Models library once
 // signed in, Chat, Activity, Settings and the gallery (the initial JavaScript budget in
-// scripts/webui/build_bundle.py). The shell, toolbar and connection state stay in place while a
+// scripts/webui/build_bundle.py). The shell, its header and the connection state stay in place while a
 // chunk loads. Once a chunk has arrived its screen renders synchronously, without suspending.
 function splitRoute<P extends object>(load: () => Promise<React.ComponentType<P>>): { Route: (props: P) => React.JSX.Element; preload: () => Promise<React.ComponentType<P>> } {
   type Chunk = Promise<React.ComponentType<P>>;
@@ -193,15 +193,15 @@ export function App(): React.JSX.Element {
     logout();
     window.location.reload();
   };
-  // Chip and palette: select the model and open its inspector on Models. A model that
-  // left the catalog in the meantime opens Models with no inspector. Never loads. Opening
+  // Status bar and palette: select the model and open its detail dialog on Models. A model that
+  // left the catalog in the meantime opens Models with no dialog. Never runs a model. Opening
   // the model that is already selected dispatches nothing: a selection change cancels
   // observation and refetches (the runtime history is cleared only when the observed model changes, state/runtime.ts).
   const openModel = (id: ModelId): void => {
     const target = modelSelectionFor(snapshot, id);
     if (target !== snapshot.selectedModelId) actions.selectModel(target);
-    // Below 1100 px the inspector is a drawer that opens only on request.
-    if (target !== null) requestInspector();
+    // The detail dialog opens only on request, so arriving at Models never covers the list.
+    if (target !== null) requestDetail();
     navigate('models');
     setOverlay(null);
   };

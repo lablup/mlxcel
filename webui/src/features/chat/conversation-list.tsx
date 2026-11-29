@@ -2,12 +2,12 @@
 // The conversation list: one row per conversation, newest activity first. Selecting,
 // renaming and asking to delete are callbacks; Chat owns the state and the guards.
 import React, { memo, useCallback, useMemo, useRef, useState } from 'react';
-import { EmptyState, IconButton } from '../../design-system/primitives';
+import { EmptyState, IconButton, RowButton } from '../../design-system/primitives';
 import { t, type Locale } from '../../i18n/catalog';
 import type { ChatConversation } from './history';
 import { formatRelative, isoTime, useNow } from './time';
 
-/** The longest title a conversation keeps, here and in the settings drawer. */
+/** The longest title a conversation keeps, here and in the Parameters dialog. */
 export const TITLE_LIMIT = 120;
 // Relative times are coarse (minutes and up), so a half-minute refresh is enough.
 const REFRESH_MS = 30_000;
@@ -52,8 +52,8 @@ const Row = memo(function Row({ item, current, disabled, now, locale, onSelect, 
         onChange={(event) => setValue(event.currentTarget.value)}
         onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }}
         onBlur={() => finish(true, false)}
-        // Capture phase: an Escape that cancels the rename must not also reach the list
-        // drawer's own Escape handler (a native listener on the drawer panel) and close it.
+        // Capture phase: an Escape that cancels the rename must not also reach the dialog
+        // around the list (Astryx's layer stack listens on it) and close it.
         onKeyDownCapture={(event) => {
           if (event.key !== 'Escape' && event.key !== 'Enter') return;
           if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -61,10 +61,10 @@ const Row = memo(function Row({ item, current, disabled, now, locale, onSelect, 
           event.stopPropagation();
           finish(event.key === 'Enter', true);
         }} />
-      : <button ref={selectRef} type="button" className="chat-row-select" aria-current={current ? 'true' : undefined} disabled={disabled} onClick={() => onSelect(item.id)}>
+      : <RowButton ref={selectRef} className="chat-row-select" aria-current={current ? 'true' : undefined} disabled={disabled} onClick={() => onSelect(item.id)}>
         <span className="chat-row-title">{item.title}</span>
         <span className="chat-row-meta"><span>{last ? last.modelName : t(locale, 'chat.list.no_messages')}</span><time dateTime={isoTime(item.updatedAt)}>{formatRelative(item.updatedAt, now, locale)}</time></span>
-      </button>}
+      </RowButton>}
     <div className="chat-row-actions">
       <IconButton label={t(locale, 'chat.list.rename', { title: item.title })} icon="edit" disabled={disabled || editing} onClick={start} />
       <IconButton label={t(locale, 'chat.list.delete', { title: item.title })} icon="trash" disabled={disabled} onClick={() => onDelete(item.id)} />

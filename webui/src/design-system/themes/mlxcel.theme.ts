@@ -23,13 +23,10 @@ export const mlxcelPalette: ProductPalette = {
   border: ['#dcdce4', '#3a3352'],
   borderSecondary: ['#ebebf0', '#29233b'],
   fillSecondary: ['#f2f2f6', '#231d33'],
-  fillTertiary: ['#f7f7fa', '#19152a'],
-  fillQuaternary: ['#fafafc', 'rgba(255, 255, 255, 0.04)'],
   accent: ['#8b5cf6', '#a78bfa'],
   // #8b5cf6 reaches only 4.23:1 under white and 4.35:1 under #141414, so a
   // label never sits on it: solid fills under text use the accent-text violet.
   accentSolid: ['#7c3aed', '#a78bfa'],
-  accentHover: ['#7c3aed', '#9575fa'],
   accentText: ['#7c3aed', '#a78bfa'],
   onAccent: ['#ffffff', '#141414'],
   hover: ['rgba(20, 20, 40, 0.05)', 'rgba(255, 255, 255, 0.06)'],

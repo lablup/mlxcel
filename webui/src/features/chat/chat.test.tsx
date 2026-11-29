@@ -371,7 +371,7 @@ describe('conversation view', () => {
   expect(parameters?.querySelector('input[type="checkbox"]')).toBeNull();
   expect(privacy?.querySelector('h2')?.textContent).toBe(t('en', 'chat.privacy.summary'));
   expect(privacy?.querySelector('input[type="checkbox"]')).not.toBeNull();
-  expect(host.querySelector('.ds-drawer, .astryx-drawer')).toBeNull();
+  expect(host.querySelector('.astryx-drawer')).toBeNull();
   expect(host.querySelectorAll('.chat-panes details')).toHaveLength(0);
   expect(parameters?.querySelectorAll('details')).toHaveLength(0);
  });

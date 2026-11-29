@@ -2,7 +2,7 @@
 // jsdom has no matchMedia, and Astryx components read media queries while rendering (the
 // Selector's popover-or-sheet choice). This default answers as a 1440 px desktop with no
 // user preferences, which is what the product's own "no matchMedia" fallbacks assume (wide
-// Models inspector, non-compact shell and Chat). A test that needs another answer still
+// Models list, non-compact shell and Chat). A test that needs another answer still
 // stubs window.matchMedia itself.
 const VIEWPORT_WIDTH = 1440;
 

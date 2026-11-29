@@ -914,6 +914,11 @@ jobs:
         run: pnpm --dir webui run typecheck
       - name: Lint WebUI
         run: pnpm --dir webui run lint
+      # Issue #3525: every token read resolves in each family and scheme,
+      # padding and gap read their own ladders, and product CSS carries no raw
+      # hex or font size (docs/webui/design-system.md#tokens).
+      - name: Check WebUI design tokens
+        run: pnpm --dir webui run check:tokens
       # Issue #1903: data-theme is always <family>-<scheme>, so a selector keyed
       # on a bare mode (or on the host OS scheme) silently stops applying. The
       # gate evaluates every theme selector against the ids theme.ts ships.

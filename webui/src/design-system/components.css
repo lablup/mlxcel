@@ -25,10 +25,10 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 /* Text fields: the control height and the field radius (md), on the container surface. */
 .ds-field input, textarea { width: 100%; min-width: 0; min-height: var(--mx-control-height); padding: var(--mx-padding-1) var(--mx-padding-3); border-radius: var(--mx-radius-md); border: 1px solid var(--color-border); color: var(--color-text-primary); background: var(--color-background-surface); overflow-wrap: anywhere; transition: border-color var(--mx-motion-fast); }
 .ds-field input[aria-invalid="true"] { border-color: var(--color-error); }
-.ds-field small { font-size: 0.75rem; }
+.ds-field small { font-size: var(--font-size-xs); }
 .ds-field small[data-tone="error"] { color: var(--color-text-error); }
 .ds-field small[data-tone="hint"] { color: var(--color-text-secondary); }
-.ds-status { display: inline-flex; align-items: center; min-height: 24px; gap: var(--mx-gap-1); padding: 3px 9px; border-radius: 999px; font-size: 0.82rem; font-weight: 700; border: 1px solid var(--color-border); }
+.ds-status { display: inline-flex; align-items: center; min-height: 24px; gap: var(--mx-gap-1); padding: 3px 9px; border-radius: 999px; font-size: var(--text-supporting-size); font-weight: 700; border: 1px solid var(--color-border); }
 .ds-status[data-state="ready"] { color: var(--color-success); background: var(--color-success-muted); }
 .ds-status[data-state="failed"] { color: var(--color-text-error); background: var(--color-error-muted); }
 .ds-status[data-state="loading"], .ds-status[data-state="draining"], .ds-status[data-state="unloading"] { color: var(--color-warning); background: var(--color-warning-muted); }
@@ -36,7 +36,7 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 .ds-progress { display: grid; gap: var(--mx-gap-2); }
 .ds-progress [role="progressbar"] { height: 10px; overflow: hidden; border-radius: 999px; background: var(--color-background-muted); border: 1px solid var(--color-border); }
 /* Cards on the canvas: the container surface, a secondary-border hairline and the family's card shadow (none in the mlxcel family). */
-.ds-empty, .surface-card, .ds-inspector, .ds-banner, .ds-table, .ds-list, .ds-login { background: var(--mx-material-content-bg); border: 1px solid var(--mx-color-border-secondary); box-shadow: var(--mx-shadow-card); border-radius: var(--mx-radius-lg); }
+.ds-empty, .surface-card, .ds-banner, .ds-table, .ds-list, .ds-login { background: var(--mx-material-content-bg); border: 1px solid var(--mx-color-border-secondary); box-shadow: var(--mx-shadow-card); border-radius: var(--mx-radius-lg); }
 .ds-empty { display: grid; place-items: center; text-align: center; gap: var(--mx-gap-2); padding: var(--mx-padding-8) var(--mx-padding-6); }
 /* One 64 px icon, at rest: no tile behind it and no motion. */
 .ds-empty .astryx-empty-state > div:first-child { display: grid; place-items: center; color: var(--mx-color-text-tertiary); }
@@ -67,8 +67,6 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 .ds-tabs [role="tablist"] { display: flex; flex-wrap: wrap; gap: var(--mx-gap-1); padding: var(--mx-padding-1); border: 0; border-radius: var(--mx-radius-pill); background: var(--color-background-muted); width: 100%; max-width: 100%; overflow: visible; }
 .ds-tabs [role="tab"] { flex: 1 1 8rem; min-width: 0; min-height: var(--mx-control-height-sm); border: 0; border-radius: var(--mx-radius-pill); padding: var(--mx-padding-1) var(--mx-padding-3); color: var(--color-text-secondary); background: transparent; font: inherit; font-weight: 500; white-space: normal; overflow-wrap: anywhere; }
 .ds-tabs [aria-selected="true"] { color: var(--color-text-primary); background: var(--color-background-surface); box-shadow: inset 0 0 0 1px var(--color-border); }
-.ds-inspector { align-self: start; padding: var(--mx-padding-6); min-width: 0; }
-.ds-inspector h2 { margin-top: 0; font-size: 1rem; }
 .ds-table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; overflow: hidden; }
 .ds-table caption { text-align: left; padding: var(--mx-padding-2) var(--mx-padding-4); color: var(--color-text-secondary); }
 .ds-table th, .ds-table td { padding: var(--mx-padding-2) var(--mx-padding-4); text-align: left; border-bottom: 1px solid var(--mx-color-border-secondary); overflow: hidden; }
@@ -85,5 +83,5 @@ input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [typ
 @keyframes slide { from { transform: translateX(-60%); } to { transform: translateX(120%); } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition-duration: 1ms !important; } }
 :root[data-reduce-motion="true"] *, :root[data-reduce-motion="true"] *::before, :root[data-reduce-motion="true"] *::after, :root[data-document-hidden="true"] *, :root[data-document-hidden="true"] *::before, :root[data-document-hidden="true"] *::after { animation: none !important; transition-duration: 1ms !important; }
-:root[data-high-contrast="on"] .ds-button, :root[data-high-contrast="on"] .ds-icon-button, :root[data-high-contrast="on"] .surface-card, :root[data-high-contrast="on"] .ds-empty, :root[data-high-contrast="on"] .ds-inspector, :root[data-high-contrast="on"] .ds-banner { border-width: 2px; }
-@media (prefers-contrast: more) { :root:not([data-high-contrast="off"]) .ds-button, :root:not([data-high-contrast="off"]) .ds-icon-button, :root:not([data-high-contrast="off"]) .surface-card, :root:not([data-high-contrast="off"]) .ds-empty, :root:not([data-high-contrast="off"]) .ds-inspector, :root:not([data-high-contrast="off"]) .ds-banner { border-width: 2px; } }
+:root[data-high-contrast="on"] .ds-button, :root[data-high-contrast="on"] .ds-icon-button, :root[data-high-contrast="on"] .surface-card, :root[data-high-contrast="on"] .ds-empty, :root[data-high-contrast="on"] .ds-banner { border-width: 2px; }
+@media (prefers-contrast: more) { :root:not([data-high-contrast="off"]) .ds-button, :root:not([data-high-contrast="off"]) .ds-icon-button, :root:not([data-high-contrast="off"]) .surface-card, :root:not([data-high-contrast="off"]) .ds-empty, :root:not([data-high-contrast="off"]) .ds-banner { border-width: 2px; } }

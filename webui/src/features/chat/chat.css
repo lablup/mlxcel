@@ -136,7 +136,7 @@
 /* Parameters and privacy dialogs. */
 .chat-settings { min-width: 0; display: grid; gap: var(--mx-gap-6); }
 .chat-settings-section { min-width: 0; display: grid; gap: var(--mx-gap-3); }
-.chat-settings-section h3 { margin: 0; font-size: 1rem; }
+.chat-settings-section h3 { margin: 0; font-size: var(--text-heading-4-size); }
 .chat-settings-section h3:focus-visible { outline: none; box-shadow: var(--mx-focus-ring); border-radius: var(--mx-radius-md); }
 .chat-settings-section p { margin: 0; }
 .chat-settings-hint { color: var(--color-text-secondary); }
@@ -157,7 +157,7 @@
 .chat-markdown ul { padding-inline-start: var(--mx-padding-6); }
 .chat-markdown-heading { font-size: var(--font-size-base); }
 .chat-markdown-note { color: var(--color-text-secondary); font-size: var(--text-supporting-size); }
-.chat-markdown code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }
+.chat-markdown code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; } /* design-token-allow: inline code scales with the text around it (a heading, a list item or a paragraph), which a fixed scale token cannot */
 .chat-markdown :not(pre) > code { padding: 0 var(--mx-padding-1); border-radius: var(--mx-radius-sm); background: var(--color-background-muted); }
 .chat-markdown a { display: inline-block; min-height: 24px; min-width: 24px; font-weight: 500; }
 .chat-code-block { min-width: 0; overflow: hidden; border: 1px solid var(--mx-color-border-secondary); border-radius: var(--mx-radius-lg); background: var(--color-background-muted); }

@@ -154,7 +154,6 @@ describe('theme stylesheets', () => {
       '@lablup/ui-common/reset.css',
       '@lablup/ui-common/astryx.css',
       '@lablup/ui-common/ui-common.css',
-      '@lablup/ui-common/lab/lab.css',
     ]);
     expect(entry).not.toContain('fonts.css');
     for (const family of THEME_FAMILIES) expect(builtCss(family)).not.toMatch(/@import|@font-face|url\(/);

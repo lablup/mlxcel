@@ -43,6 +43,8 @@ API 변경은 생산자 스키마(`docs/webui/api.yaml`), 생성된 선언, 픽�
 pnpm --dir webui install --frozen-lockfile
 pnpm --dir webui run typecheck
 pnpm --dir webui run lint
+pnpm --dir webui run check:tokens
+pnpm --dir webui run check:theme-selectors
 pnpm --dir webui run check:agents
 pnpm --dir webui run unit
 python3 scripts/webui/build_bundle.py
@@ -65,6 +67,8 @@ Cargo는 `src/webui/assets/`에 커밋된 파일을 임베드할 뿐 Node를 실
 ## 검증
 
 `make verify-webui`는 CPU만으로 도는 종합 검사입니다. 계약 드리프트, 검증 도우미 테스트, 프런트엔드 타입·린트·단위·브라우저 검사, 번들 재현성, 범위를 좁힌 Rust WebUI 테스트를 실행합니다. 설치 산출물, 리버스 프록시, 시작 시간, 실제 모델, CUDA 근거는 [통합 매트릭스](../webui-integration-matrix.md)에 나열된 별도 대상이며, 릴리스에 무엇이 필요한지도 그 문서에 있습니다. Rust 변경은 저장소 전체의 `test-fast`, clippy, fmt 검사도 통과해야 합니다.
+
+프런트엔드 부분(`make verify-webui-frontend`와 CI의 `webui-bundle` 작업)은 `webui/`에서 다음을 실행합니다. `pnpm run typecheck`, 디자인 문법까지 검사하는 `lint`(기능 모듈은 `@lablup/ui-common`을 가져오지 않고, `src/design-system/` 밖에서는 `<button>`, `<select>`, `<dialog>`, 체크박스 `<input>`을 직접 쓰지 않음), `check:tokens`(모든 토큰 읽기가 각 계열과 색 구성표에서 정의되고, 패딩과 간격은 각자의 단계를 쓰며, 날 hex 색과 글꼴 크기가 없음), `check:theme-selectors`, `check:themes`, `check:agents`, `unit`, `browser`, `browser:all`입니다. 실제 서버에 대한 CSP 스펙(`playwright.csp.config.ts`)도 있습니다. 두 디자인 문법 검사와 예외 주석은 [design-system.md](design-system.md#enforcement)에 있습니다.
 
 ## 라이선스
 

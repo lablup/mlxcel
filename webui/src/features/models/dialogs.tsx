@@ -1,7 +1,7 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 import React, { useState } from 'react';
 import type { CatalogEntry, Operation, WebUiSnapshot } from '../../api/types';
-import { actionVerb, Button, Dialog, Field, Select } from '../../design-system/primitives';
+import { actionVerb, Button, Dialog, Field, Select, Toggle } from '../../design-system/primitives';
 import { t, type Locale } from '../../i18n/catalog';
 import { ModelsErrorBanner } from './error-banner';
 import { isolate, sourceLabel } from './labels';
@@ -200,18 +200,11 @@ export function AddModel({
           onChange={setRevision}
           testId="models-revision"
         />
-        <label className="toggle">
-          <input
-            type="checkbox"
-            checked={publicRepo}
-            onChange={(event) => setPublicRepo(event.currentTarget.checked)}
-            data-testid="models-public-repo"
-          />
-          <span>{t(locale, 'models.library.public')}</span>
-        </label>
+        <Toggle label={t(locale, 'models.library.public')} checked={publicRepo} onChange={setPublicRepo} testId="models-public-repo" />
         <p>{t(locale, 'models.library.private')}</p>
         <pre className="models-wrap">hf download OWNER/REPO --local-dir /path/to/models/checkpoint</pre>
         {/* A form needs a submit control for Enter to submit it; the visible one is in the footer. */}
+        {/* eslint-disable-next-line design-grammar/no-raw-controls -- a hidden, unfocusable submit control so Enter submits the form; it renders nothing and the visible submit is the footer's Button */}
         <button type="submit" hidden tabIndex={-1} aria-hidden="true" />
       </form>
     </Dialog>
