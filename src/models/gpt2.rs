@@ -937,7 +937,9 @@ pub(crate) fn dim_eq(dim: i32, expected: usize) -> bool {
 /// Used by: BailingMoe, Gpt2, GptBigCode, GptNeoX, Mamba, Mamba2, Florence2 (through
 ///          `crate::models::florence2::layers::embedding_table_rows`, for the shared
 ///          token table, both BART position tables, and the two fusion-stage
-///          2-D image position tables)
+///          2-D image position tables), Raon1Mini and Raon1Nano (through
+///          `crate::models::raon1_mini::check_embedding_table`, for a quantized
+///          token table and nano's per-layer table)
 pub(crate) fn validate_embedding_table(
     table: &UnifiedEmbedding,
     key: &str,

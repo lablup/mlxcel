@@ -540,6 +540,34 @@ fn raon1_mini_model_type_is_detected() {
 }
 
 #[test]
+fn raon1_nano_model_type_is_detected() {
+    // The bf16 release and its MLX export (`raon_weight_format: mlx`, an
+    // affine `quantization` block) share the model_type (#3438).
+    let release: serde_json::Value =
+        serde_json::from_str(include_str!("raon1_nano_config_fixture.json")).unwrap();
+    let mut mlx = release.clone();
+    mlx["raon_weight_format"] = json!("mlx");
+    mlx["model_file"] = json!("raon_mlx_model.py");
+    mlx["quantization"] =
+        json!({"bits": 4, "embedding_bits": 4, "group_size": 64, "mode": "affine", "gptq": true});
+    for (name, config) in [("raon1_nano", release), ("raon1_nano_mlx", mlx)] {
+        let model_dir = temp_path(name);
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::write(
+            model_dir.join("config.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+
+        let detected = super::detection::get_model_type(&model_dir).unwrap();
+        assert_eq!(detected, ModelType::Raon1Nano, "{name}");
+        assert_eq!(detected.registry_id(), "raon1_nano", "{name}");
+
+        fs::remove_dir_all(model_dir).unwrap();
+    }
+}
+
+#[test]
 fn gpt_bigcode_model_type_is_detected() {
     // GPT-BigCode reuses GPT-2's config field names and its `architectures`
     // entry starts with the same `GPT` prefix, so detection must key off

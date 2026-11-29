@@ -1164,6 +1164,9 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         // The vendor MLX export shares this model_type; `Raon1MiniConfig`
         // rejects it by name at load (#3437).
         "raon1_mini" => Ok(ModelType::Raon1Mini),
+        // The MLX export (`raon_weight_format: mlx`) shares this model_type
+        // and loads as an affine-quantized checkpoint (#3438).
+        "raon1_nano" => Ok(ModelType::Raon1Nano),
         "kimi_vl" => Ok(ModelType::KimiVL),
         "kimi_k25" => Ok(ModelType::KimiK25),
         // LocateAnything: MoonViT tower + MLP connector + Qwen2 text decoder.

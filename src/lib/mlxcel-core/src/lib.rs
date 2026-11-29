@@ -801,7 +801,7 @@ mod ffi {
         /// in the same order as the eager `models::raon_mhc` path, so the
         /// outputs are bit-identical. Fixed-shape compile: call it for
         /// single-position steps only.
-        /// Used by: Raon1Mini (`RaonMhc::enter`)
+        /// Used by: Raon1Mini, Raon1Nano (`RaonMhc::enter`)
         #[allow(clippy::too_many_arguments)]
         fn raon_mhc_route_aggregate(
             streams: &MlxArray,
@@ -823,7 +823,7 @@ mod ffi {
         /// The Raon_mHC write-back `h_res @ streams + h_post * branch` in
         /// float32, rounded once to the stream dtype, as one compiled graph
         /// (issue #3458). Bit-identical to the eager `raon_mhc::mix`.
-        /// Used by: Raon1Mini (`RaonMhc::leave`)
+        /// Used by: Raon1Mini, Raon1Nano (`RaonMhc::leave`)
         fn raon_mhc_mix(
             streams: &MlxArray,
             branch: &MlxArray,

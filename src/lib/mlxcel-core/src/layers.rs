@@ -2976,7 +2976,8 @@ impl UnifiedLinear {
     /// prefix, and the error names `{label}.weight` and both widths.
     ///
     /// Used by: Raon1Mini (every RDA, MLA, MLP, shared expert and `lm_head`
-    ///          projection)
+    ///          projection), Raon1Nano (the same RDA and MLA projections,
+    ///          its SiLU MLP and per-layer embedding projections)
     pub fn check_input_width(&self, label: &str, in_features: usize) -> Result<(), String> {
         match self {
             Self::Quantized { weight, .. } => {

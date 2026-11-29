@@ -159,7 +159,7 @@ impl Raon1MiniModel {
             .iter()
             .filter_map(|layer| match &layer.ffn {
                 Ffn::Moe(moe) => moe.steering_vector().map(|v| (layer.layer_idx, v)),
-                Ffn::Dense(_) => None,
+                Ffn::Dense(_) | Ffn::Silu(_) => None,
             })
             .collect()
     }

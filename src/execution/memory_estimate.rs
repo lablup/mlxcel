@@ -1389,6 +1389,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::KimiLinear => "kimi_linear",
         ModelType::KimiK3 => "kimi_k3",
         ModelType::Raon1Mini => "raon1_mini",
+        ModelType::Raon1Nano => "raon1_nano",
         ModelType::KimiK3VLM => "kimi_k3_vlm",
         ModelType::KimiVL => "kimi_vl",
         ModelType::KimiK25 => "kimi_k25",
