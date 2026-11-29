@@ -6,10 +6,22 @@ import { t, type Locale } from '../../i18n/catalog';
 import { lifecycleLabel } from '../../provider-surfaces';
 
 /**
- * A lifecycle state as Models shows it. A model the server is starting reads Preparing, the word
- * its Run / Stop pill and the status bar use (status.model.preparing); every other state keeps the
- * shared lifecycle label, which the shell, Chat and Settings share.
+ * A lifecycle state as Models shows it, in the Run / Stop words: a model the server is starting
+ * reads Preparing (status.model.preparing, the word the pill and the status bar use), a serving one
+ * Running, and a stopped or stopping one Stopped or Stopping. Draining and Failed keep the shared
+ * lifecycle label, which the shell, Chat and Settings still use for every state.
  */
 export function stateLabel(locale: Locale, state: LifecycleState): string {
-  return state === 'loading' ? t(locale, 'status.model.preparing') : lifecycleLabel(locale, state);
+  switch (state) {
+    case 'loading':
+      return t(locale, 'status.model.preparing');
+    case 'ready':
+      return t(locale, 'models.state.running');
+    case 'unloaded':
+      return t(locale, 'models.state.stopped');
+    case 'unloading':
+      return t(locale, 'models.state.stopping');
+    default:
+      return lifecycleLabel(locale, state);
+  }
 }

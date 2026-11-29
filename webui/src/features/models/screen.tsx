@@ -385,7 +385,7 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
           emptyState={
             <EmptyState
               title={t(locale, state.catalog.length === 0 ? 'models.empty.title' : 'models.library.filtered')}
-              body={t(locale, state.catalog.length === 0 ? 'models.empty.body' : 'models.library.filtered_body')}
+              body={t(locale, state.catalog.length === 0 ? 'models.empty.run_body' : 'models.library.filtered_body')}
               testId="models-empty"
               action={
                 state.catalog.length === 0 ? (

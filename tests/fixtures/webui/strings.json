@@ -1657,28 +1657,10 @@
       "test_id": "models-library-unload-named"
     },
     {
-      "key": "models.library.chat_named",
-      "en": "Use in Chat: {name}",
-      "ko": "{name} 채팅에서 사용",
-      "test_id": "models-library-chat-named"
-    },
-    {
-      "key": "models.library.delete_named",
-      "en": "Delete cached files: {name}",
-      "ko": "{name} 캐시 파일 삭제",
-      "test_id": "models-library-delete-named"
-    },
-    {
       "key": "models.library.load_evict",
       "en": "Run with eviction",
       "ko": "교체 후 실행",
       "test_id": "models-library-load-evict"
-    },
-    {
-      "key": "models.library.load_evict_named",
-      "en": "Run with eviction: {name}",
-      "ko": "{name} 교체 후 실행",
-      "test_id": "models-library-load-evict-named"
     },
     {
       "key": "models.library.flag_unsupported",
@@ -1877,6 +1859,36 @@
       "en": "Advanced",
       "ko": "고급",
       "test_id": "models-detail-advanced"
+    },
+    {
+      "key": "models.state.running",
+      "en": "Running",
+      "ko": "실행 중",
+      "test_id": "models-state-running"
+    },
+    {
+      "key": "models.state.stopped",
+      "en": "Stopped",
+      "ko": "중지됨",
+      "test_id": "models-state-stopped"
+    },
+    {
+      "key": "models.state.stopping",
+      "en": "Stopping",
+      "ko": "중지 중",
+      "test_id": "models-state-stopping"
+    },
+    {
+      "key": "models.empty.run_body",
+      "en": "Browse, download, and run models explicitly. The shell never starts a model on its own.",
+      "ko": "모델을 명시적으로 탐색, 다운로드, 실행하세요. 셸은 모델을 스스로 시작하지 않습니다.",
+      "test_id": "models-empty-run-body"
+    },
+    {
+      "key": "models.next_run.body",
+      "en": "Pending browser profile; not applied yet. Explicit CLI/environment settings take precedence. Read effective values once the model is running.",
+      "ko": "대기 중인 브라우저 프로필이며 아직 적용되지 않았습니다. 명시적 CLI/환경 설정이 우선합니다. 실제 값은 모델이 실행된 뒤 확인하세요.",
+      "test_id": "models-next-run-body"
     },
     {
       "key": "format.unknown",
