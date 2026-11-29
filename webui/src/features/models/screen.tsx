@@ -244,8 +244,9 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
     if (op.target.target_kind === 'download') setAdd({ repo: op.target.repo_id, revision: op.target.revision ?? '' });
   };
   const inspect = (entry: CatalogEntry): void => {
-    // Re-selecting the already-open row is a no-op: selectModel always aborts the live stream,
-    // forces a full snapshot refetch and clears runtimeHistory, even for the same id.
+    // Re-selecting the already-open row is a no-op: selectModel always cancels the in-flight
+    // observation and reschedules a sync tick, even for the same id. The observed model's
+    // runtime history survives it (state/runtime.ts), so skipping it only saves the refetch.
     if (entry.identity.id !== state.selectedModelId) actions.selectModel(entry.identity.id);
     setDetailOpen(true);
   };

@@ -350,14 +350,14 @@
     },
     {
       "key": "models.load",
-      "en": "Load",
-      "ko": "로드",
+      "en": "Run",
+      "ko": "실행",
       "test_id": "models-load"
     },
     {
       "key": "models.unload",
-      "en": "Unload",
-      "ko": "언로드",
+      "en": "Stop",
+      "ko": "중지",
       "test_id": "models-unload"
     },
     {
@@ -2012,14 +2012,14 @@
     },
     {
       "key": "chat.model.group.unloaded",
-      "en": "Not loaded",
-      "ko": "로드되지 않음",
+      "en": "Not running",
+      "ko": "실행 중이 아님",
       "test_id": "chat-model-group-unloaded"
     },
     {
       "key": "chat.model.group.failed",
-      "en": "Load failed",
-      "ko": "로드 실패",
+      "en": "Run failed",
+      "ko": "실행 실패",
       "test_id": "chat-model-group-failed"
     },
     {
@@ -2036,14 +2036,14 @@
     },
     {
       "key": "chat.model.hint.load",
-      "en": "Not loaded. Load it to chat; selecting a model never loads it.",
-      "ko": "로드되지 않았습니다. 대화하려면 로드하세요. 모델을 선택하는 것만으로는 로드하지 않습니다.",
+      "en": "Not running. Run it to chat; selecting a model never runs it.",
+      "ko": "실행 중이 아닙니다. 대화하려면 실행하세요. 모델을 선택하는 것만으로는 실행하지 않습니다.",
       "test_id": "chat-model-hint-load"
     },
     {
       "key": "chat.model.hint.cannot_load",
-      "en": "This model cannot be loaded from here. Open Models for the reason.",
-      "ko": "여기에서는 이 모델을 로드할 수 없습니다. 모델 화면에서 이유를 확인하세요.",
+      "en": "This model cannot be run from here. Open Models for the reason.",
+      "ko": "여기에서는 이 모델을 실행할 수 없습니다. 모델 화면에서 이유를 확인하세요.",
       "test_id": "chat-model-hint-cannot-load"
     },
     {
@@ -2060,20 +2060,20 @@
     },
     {
       "key": "chat.load.confirm.title",
-      "en": "Load {model}?",
-      "ko": "{model} 모델을 로드할까요?",
+      "en": "Run {model}?",
+      "ko": "{model} 모델을 실행할까요?",
       "test_id": "chat-load-confirm-title"
     },
     {
       "key": "chat.load.confirm.body",
-      "en": "Selecting a model never loads it. Loading starts a server operation that reserves memory for this model and keeps running if you leave Chat.",
-      "ko": "모델을 선택하는 것만으로는 로드하지 않습니다. 로드는 이 모델에 메모리를 예약하는 서버 작업을 시작하며, 대화 화면을 떠나도 계속 진행됩니다.",
+      "en": "Selecting a model never runs it. Running starts a server operation that reserves memory for this model and keeps going if you leave Chat.",
+      "ko": "모델을 선택하는 것만으로는 실행하지 않습니다. 실행하면 이 모델에 메모리를 예약하는 서버 작업이 시작되며, 대화 화면을 떠나도 계속 진행됩니다.",
       "test_id": "chat-load-confirm-body"
     },
     {
       "key": "chat.load.requested",
-      "en": "Load requested. Send turns on when the model is ready.",
-      "ko": "로드를 요청했습니다. 모델이 준비되면 보내기가 켜집니다.",
+      "en": "Run requested. Send turns on when the model is ready.",
+      "ko": "실행을 요청했습니다. 모델이 준비되면 보내기가 켜집니다.",
       "test_id": "chat-load-requested"
     },
     {
@@ -2084,15 +2084,9 @@
     },
     {
       "key": "chat.settings.summary",
-      "en": "Conversation settings",
-      "ko": "대화 설정",
+      "en": "Conversation",
+      "ko": "대화",
       "test_id": "chat-settings-summary"
-    },
-    {
-      "key": "chat.settings.name",
-      "en": "Conversation name",
-      "ko": "대화 이름",
-      "test_id": "chat-settings-name"
     },
     {
       "key": "chat.settings.system_prompt",
@@ -2108,14 +2102,14 @@
     },
     {
       "key": "chat.settings.title",
-      "en": "Chat settings",
-      "ko": "대화 화면 설정",
+      "en": "Conversation parameters",
+      "ko": "대화 매개변수",
       "test_id": "chat-settings-title"
     },
     {
       "key": "chat.settings.none",
-      "en": "Start or select a conversation to name it and set its system prompt.",
-      "ko": "대화를 시작하거나 선택하면 이름과 시스템 프롬프트를 지정할 수 있습니다.",
+      "en": "Start or select a conversation to set its system prompt.",
+      "ko": "대화를 시작하거나 선택하면 시스템 프롬프트를 지정할 수 있습니다.",
       "test_id": "chat-settings-none"
     },
     {
@@ -2180,7 +2174,7 @@
     },
     {
       "key": "chat.error.title",
-      "en": "Chat could not continue",
+      "en": "The conversation could not continue",
       "ko": "대화를 계속할 수 없습니다",
       "test_id": "chat-error-title"
     },
@@ -2270,8 +2264,8 @@
     },
     {
       "key": "chat.announce.aborted_unobserved",
-      "en": "Request aborted. Backend cancellation could not be observed; inspect Activity before unloading.",
-      "ko": "요청을 중단했습니다. 백엔드 취소를 확인할 수 없으니 언로드하기 전에 활동 화면을 확인하세요.",
+      "en": "Request aborted. Backend cancellation could not be observed; inspect Activity before stopping the model.",
+      "ko": "요청을 중단했습니다. 백엔드 취소를 확인할 수 없으니 모델을 중지하기 전에 활동 화면을 확인하세요.",
       "test_id": "chat-announce-aborted-unobserved"
     },
     {
@@ -2300,8 +2294,8 @@
     },
     {
       "key": "chat.transcript.empty",
-      "en": "No messages yet. Start with a prompt after loading a model.",
-      "ko": "아직 메시지가 없습니다. 모델을 로드한 뒤 프롬프트를 입력해 시작하세요.",
+      "en": "No messages yet. Start with a prompt once a model is running.",
+      "ko": "아직 메시지가 없습니다. 모델이 실행 중이면 프롬프트를 입력해 시작하세요.",
       "test_id": "chat-transcript-empty"
     },
     {
@@ -2701,9 +2695,129 @@
       "test_id": "chat-privacy-replace-import-confirm"
     },
     {
+      "key": "chat.list.back",
+      "en": "Back to conversation",
+      "ko": "대화로 돌아가기",
+      "test_id": "chat-list-back"
+    },
+    {
+      "key": "chat.params.changed_system",
+      "en": "System prompt set",
+      "ko": "시스템 프롬프트 설정됨",
+      "test_id": "chat-params-changed-system"
+    },
+    {
+      "key": "chat.privacy.changed",
+      "en": "Saving on this device",
+      "ko": "이 기기에 저장 중",
+      "test_id": "chat-privacy-changed"
+    },
+    {
+      "key": "chat.composer.add",
+      "en": "Add to message",
+      "ko": "메시지에 추가",
+      "test_id": "chat-composer-add"
+    },
+    {
+      "key": "chat.message.more_prompt",
+      "en": "More prompt actions",
+      "ko": "프롬프트 추가 작업",
+      "test_id": "chat-message-more-prompt"
+    },
+    {
+      "key": "chat.message.more_response",
+      "en": "More response actions",
+      "ko": "응답 추가 작업",
+      "test_id": "chat-message-more-response"
+    },
+    {
+      "key": "chat.message.reuse_prompt",
+      "en": "Reuse prompt",
+      "ko": "프롬프트 다시 사용",
+      "test_id": "chat-message-reuse-prompt"
+    },
+    {
+      "key": "chat.message.regenerate",
+      "en": "Regenerate response",
+      "ko": "응답 다시 생성",
+      "test_id": "chat-message-regenerate"
+    },
+    {
+      "key": "chat.message.regenerate.confirm.title",
+      "en": "Regenerate this response?",
+      "ko": "이 응답을 다시 생성할까요?",
+      "test_id": "chat-message-regenerate-confirm-title"
+    },
+    {
+      "key": "chat.message.regenerate.confirm.body",
+      "en": "This response and all later turns in this conversation are discarded, then its prompt runs again with the same history.",
+      "ko": "이 응답과 이 대화의 이후 모든 턴이 삭제되고, 같은 기록으로 이 프롬프트를 다시 실행합니다.",
+      "test_id": "chat-message-regenerate-confirm-body"
+    },
+    {
+      "key": "chat.message.regenerate.confirm",
+      "en": "Discard and regenerate",
+      "ko": "삭제하고 다시 생성",
+      "test_id": "chat-message-regenerate-confirm"
+    },
+    {
+      "key": "chat.transcript.details_show",
+      "en": "Show response details",
+      "ko": "응답 상세 보기",
+      "test_id": "chat-transcript-details-show"
+    },
+    {
+      "key": "chat.transcript.details_hide",
+      "en": "Hide response details",
+      "ko": "응답 상세 숨기기",
+      "test_id": "chat-transcript-details-hide"
+    },
+    {
+      "key": "chat.draft.discard.confirm.title",
+      "en": "Discard your draft?",
+      "ko": "초안을 삭제할까요?",
+      "test_id": "chat-draft-discard-confirm-title"
+    },
+    {
+      "key": "chat.draft.discard.confirm.body",
+      "en": "The message you have not sent and its attached images are removed.",
+      "ko": "보내지 않은 초안과 첨부한 이미지가 삭제됩니다.",
+      "test_id": "chat-draft-discard-confirm-body"
+    },
+    {
+      "key": "chat.draft.discard.confirm",
+      "en": "Discard draft",
+      "ko": "초안 삭제",
+      "test_id": "chat-draft-discard-confirm"
+    },
+    {
+      "key": "chat.draft.discard.note",
+      "en": "Your unsent draft is replaced.",
+      "ko": "보내지 않은 초안은 대체됩니다.",
+      "test_id": "chat-draft-discard-note"
+    },
+    {
+      "key": "chat.code.plain",
+      "en": "Plain text",
+      "ko": "일반 텍스트",
+      "test_id": "chat-code-plain"
+    },
+    {
+      "key": "chat.code.copy",
+      "en": "Copy code",
+      "ko": "코드 복사",
+      "test_id": "chat-code-copy"
+    },
+    {
+      "key": "chat.markdown.truncated",
+      "en": "Display truncated for performance. Copy the message to read its full text.",
+      "ko": "성능을 위해 표시를 줄였습니다. 전체 내용은 메시지를 복사해 확인하세요.",
+      "test_id": "chat-markdown-truncated"
+    },
+    {
       "key": "settings.server.privacy.body",
-      "en": "Appearance and explicitly saved load profiles use this browser’s preferences. Request defaults stay in memory; API credentials and system prompts are never stored by Settings. Conversation history is controlled separately in Chat.",
-      "ko": "모양과 명시적으로 저장한 로드 프로필은 브라우저 환경설정을 사용합니다. 요청 기본값은 메모리에만 유지하며 API 자격 증명과 시스템 프롬프트는 설정에서 저장하지 않습니다. 대화 기록은 대화 화면에서 별도로 관리합니다.",
+      "en": "Appearance and saved run profiles use this browser’s preferences. Request defaults stay in memory; API credentials and system prompts are never stored by Settings. Conversation history is controlled separately in Chat.",
+      "ko": "화면 표시와 저장한 실행 프로필은 브라우저 환경설정을 사용합니다. 요청 기본값은 메모리에만 유지하며 API 자격 증명과 시스템 프롬프트는 설정에서 저장하지 않습니다. 대화 기록은 대화 화면에서 별도로 관리합니다.",
       "test_id": "settings-server-privacy-body"
     },
     {
@@ -2732,8 +2846,8 @@
     },
     {
       "key": "settings.server.model.hint",
-      "en": "Selection changes browser context only. It never loads, unloads or reroutes an existing request.",
-      "ko": "선택은 브라우저 문맥만 변경하며 모델을 로드하거나 언로드하거나 기존 요청의 대상을 변경하지 않습니다.",
+      "en": "Selection changes browser context only. It never runs or stops a model, or reroutes an existing request.",
+      "ko": "선택은 브라우저 문맥만 변경하며 모델을 실행하거나 중지하거나 기존 요청의 대상을 변경하지 않습니다.",
       "test_id": "settings-server-model-hint"
     },
     {
@@ -2798,8 +2912,8 @@
     },
     {
       "key": "settings.server.no_model.body",
-      "en": "Selection never loads a model. Load explicitly from Models to read live settings.",
-      "ko": "모델 선택은 로드를 수행하지 않습니다. 모델 화면에서 명시적으로 로드하여 실시간 설정을 확인하세요.",
+      "en": "Selection never runs a model. Run one explicitly from Models to read live settings.",
+      "ko": "모델 선택은 모델을 실행하지 않습니다. 모델 화면에서 명시적으로 실행한 뒤 실시간 설정을 확인하세요.",
       "test_id": "settings-server-no-model-body"
     },
     {
@@ -2827,24 +2941,6 @@
       "test_id": "settings-generation-body"
     },
     {
-      "key": "settings.generation.invalid",
-      "en": "Invalid defaults",
-      "ko": "잘못된 기본값",
-      "test_id": "settings-generation-invalid"
-    },
-    {
-      "key": "settings.generation.error_title",
-      "en": "Invalid request defaults",
-      "ko": "잘못된 요청 기본값",
-      "test_id": "settings-generation-error-title"
-    },
-    {
-      "key": "settings.generation.save",
-      "en": "Save session defaults",
-      "ko": "세션 기본값 저장",
-      "test_id": "settings-generation-save"
-    },
-    {
       "key": "settings.generation.reset_open",
       "en": "Reset request defaults…",
       "ko": "요청 기본값 초기화…",
@@ -2858,8 +2954,8 @@
     },
     {
       "key": "settings.generation.reset.body",
-      "en": "Only browser-session request defaults will be cleared. Server and next-load profiles remain unchanged.",
-      "ko": "브라우저 세션 요청 기본값만 지워집니다. 서버와 다음 로드 프로필은 변경되지 않습니다.",
+      "en": "Only browser-session request defaults will be cleared. Server and next-run profiles remain unchanged.",
+      "ko": "브라우저 세션 요청 기본값만 지워집니다. 서버와 다음 실행 프로필은 변경되지 않습니다.",
       "test_id": "settings-generation-reset-body"
     },
     {
@@ -2978,20 +3074,20 @@
     },
     {
       "key": "settings.profile.title",
-      "en": "Next load · browser profile",
-      "ko": "다음 로드 · 브라우저 프로필",
+      "en": "Next run · browser profile",
+      "ko": "다음 실행 · 브라우저 프로필",
       "test_id": "settings-profile-title"
     },
     {
       "key": "settings.profile.body",
-      "en": "Explicit CLI settings take precedence over this profile; the profile overrides a preset only where CLI has not pinned a value. Effective resolved values must be read after loading. Saving is not loading. A loaded model requires an explicit unload and load from Models; failed loads retain this pending profile.",
-      "ko": "명시적 CLI 설정이 프로필보다 우선합니다. CLI로 고정되지 않은 값에만 프로필이 프리셋보다 우선합니다. 실제 값은 로드 후 확인하세요. 저장은 로드가 아닙니다. 로드된 모델은 모델 화면에서 명시적으로 언로드 후 로드해야 하며, 실패 시 프로필은 대기 상태로 남습니다.",
+      "en": "Explicit CLI settings take precedence over this profile; the profile overrides a preset only where CLI has not pinned a value. Effective resolved values must be read once the model runs. Saving is not running. A running model requires an explicit Stop and Run from Models; a failed run keeps this pending profile.",
+      "ko": "명시적 CLI 설정이 프로필보다 우선합니다. CLI로 고정되지 않은 값에만 프로필이 프리셋보다 우선합니다. 실제 값은 모델 실행 후 확인하세요. 저장은 실행이 아닙니다. 실행 중인 모델은 모델 화면에서 명시적으로 중지한 뒤 다시 실행해야 하며, 실행에 실패해도 프로필은 대기 상태로 남습니다.",
       "test_id": "settings-profile-body"
     },
     {
       "key": "settings.profile.saved",
-      "en": "Browser profile saved. Nothing loaded or changed on the server.",
-      "ko": "브라우저 프로필을 저장했습니다. 서버에서 로드하거나 변경한 내용은 없습니다.",
+      "en": "Browser profile saved. Nothing was run or changed on the server.",
+      "ko": "브라우저 프로필을 저장했습니다. 서버에서 실행하거나 변경한 내용은 없습니다.",
       "test_id": "settings-profile-saved"
     },
     {
@@ -3008,8 +3104,8 @@
     },
     {
       "key": "settings.profile.single.body",
-      "en": "These preferences cannot be applied to this running worker. Restart with validated CLI flags, or start model-free mode to use load operations.",
-      "ko": "실행 중인 워커에 적용할 수 없습니다. 검증된 CLI 플래그로 재시작하거나 모델 없는 모드에서 로드 작업을 사용하세요.",
+      "en": "These preferences cannot be applied to this running worker. Restart with validated CLI flags, or start model-free mode to run models from the WebUI.",
+      "ko": "실행 중인 워커에 적용할 수 없습니다. 검증된 CLI 플래그로 재시작하거나 모델 없는 모드에서 WebUI로 모델을 실행하세요.",
       "test_id": "settings-profile-single-body"
     },
     {
@@ -3032,8 +3128,8 @@
     },
     {
       "key": "settings.profile.parallel_hint",
-      "en": "Scheduler/worker geometry changes only on the next explicit load.",
-      "ko": "스케줄러/워커 구성은 다음 명시적 로드에서만 변경됩니다.",
+      "en": "Scheduler/worker geometry changes only on the next explicit run.",
+      "ko": "스케줄러/워커 구성은 다음 명시적 실행에서만 변경됩니다.",
       "test_id": "settings-profile-parallel-hint"
     },
     {
@@ -3047,18 +3143,6 @@
       "en": "Profile result",
       "ko": "프로필 결과",
       "test_id": "settings-profile-result-title"
-    },
-    {
-      "key": "settings.profile.save",
-      "en": "Save pending profile",
-      "ko": "대기 프로필 저장",
-      "test_id": "settings-profile-save"
-    },
-    {
-      "key": "settings.profile.discard",
-      "en": "Discard draft",
-      "ko": "초안 취소",
-      "test_id": "settings-profile-discard"
     },
     {
       "key": "settings.profile.reset_open",
@@ -3212,8 +3296,8 @@
     },
     {
       "key": "settings.section.model.description",
-      "en": "Next-load profile and live values for the selected model.",
-      "ko": "선택한 모델의 다음 로드 프로필과 실시간 값입니다.",
+      "en": "Next-run profile and live values for the selected model.",
+      "ko": "선택한 모델의 다음 실행 프로필과 실시간 값입니다.",
       "test_id": "settings-section-model-description"
     },
     {
@@ -3236,8 +3320,8 @@
     },
     {
       "key": "settings.help.profile",
-      "en": "About next-load profiles",
-      "ko": "다음 로드 프로필 안내",
+      "en": "About next-run profiles",
+      "ko": "다음 실행 프로필 안내",
       "test_id": "settings-help-profile"
     },
     {
@@ -4874,8 +4958,8 @@
     },
     {
       "key": "activity.intro",
-      "en": "Operations and runtime observations. Browsing never loads a model.",
-      "ko": "작업과 런타임 관측입니다. 조회는 모델을 로드하지 않습니다.",
+      "en": "Operations and runtime observations. Browsing never runs a model.",
+      "ko": "작업과 런타임 관측입니다. 조회는 모델을 실행하지 않습니다.",
       "test_id": "activity-intro"
     },
     {
@@ -4946,14 +5030,14 @@
     },
     {
       "key": "activity.kind.model_load",
-      "en": "Model load",
-      "ko": "모델 로드",
+      "en": "Model run",
+      "ko": "모델 실행",
       "test_id": "activity-kind-model-load"
     },
     {
       "key": "activity.kind.model_unload",
-      "en": "Model unload",
-      "ko": "모델 언로드",
+      "en": "Model stop",
+      "ko": "모델 중지",
       "test_id": "activity-kind-model-unload"
     },
     {
@@ -5179,9 +5263,33 @@
       "test_id": "activity-details-updated"
     },
     {
+      "key": "activity.col.operation",
+      "en": "Operation",
+      "ko": "작업",
+      "test_id": "activity-col-operation"
+    },
+    {
+      "key": "activity.col.state",
+      "en": "State",
+      "ko": "상태",
+      "test_id": "activity-col-state"
+    },
+    {
+      "key": "activity.col.updated",
+      "en": "Updated",
+      "ko": "갱신",
+      "test_id": "activity-col-updated"
+    },
+    {
+      "key": "activity.col.time",
+      "en": "Time",
+      "ko": "시각",
+      "test_id": "activity-col-time"
+    },
+    {
       "key": "activity.runtime",
-      "en": "Selected model runtime",
-      "ko": "선택한 모델 런타임",
+      "en": "Observed model runtime",
+      "ko": "관측 모델 런타임",
       "test_id": "activity-runtime"
     },
     {
@@ -5197,9 +5305,39 @@
       "test_id": "activity-select"
     },
     {
+      "key": "activity.auto",
+      "en": "Automatic: {name}",
+      "ko": "자동: {name}",
+      "test_id": "activity-auto"
+    },
+    {
+      "key": "activity.figures",
+      "en": "Runtime figures",
+      "ko": "런타임 수치",
+      "test_id": "activity-figures"
+    },
+    {
+      "key": "activity.rate_pending",
+      "en": "Measured once a request completes",
+      "ko": "요청이 완료되면 측정합니다",
+      "test_id": "activity-rate-pending"
+    },
+    {
+      "key": "activity.rate_last",
+      "en": "Last completed request",
+      "ko": "마지막으로 완료된 요청",
+      "test_id": "activity-rate-last"
+    },
+    {
+      "key": "activity.rate_busy",
+      "en": "Decoding now",
+      "ko": "디코드 중",
+      "test_id": "activity-rate-busy"
+    },
+    {
       "key": "activity.select_body",
-      "en": "Use the model picker. Selection does not load the model.",
-      "ko": "모델 선택기를 사용하세요. 선택만으로 모델을 로드하지 않습니다.",
+      "en": "No model is running. Choose one in the model picker to observe it; choosing does not run it.",
+      "ko": "실행 중인 모델이 없습니다. 모델 선택기에서 관측할 모델을 고르세요. 선택만으로 모델을 실행하지 않습니다.",
       "test_id": "activity-select-body"
     },
     {
@@ -5240,8 +5378,8 @@
     },
     {
       "key": "activity.reason.not_loaded",
-      "en": "The model is not loaded, so there are no live counters.",
-      "ko": "모델이 로드되지 않아 실시간 카운터가 없습니다.",
+      "en": "The model is not running, so there are no live counters.",
+      "ko": "모델이 실행 중이 아니어서 실시간 카운터가 없습니다.",
       "test_id": "activity-reason-not-loaded"
     },
     {
@@ -5342,8 +5480,8 @@
     },
     {
       "key": "activity.chart.title",
-      "en": "Active requests (requests, selected model)",
-      "ko": "활성 요청 (요청 수, 선택한 모델)",
+      "en": "Active requests (requests, observed model)",
+      "ko": "활성 요청 (요청 수, 관측 모델)",
       "test_id": "activity-chart-title"
     },
     {
@@ -5456,8 +5594,8 @@
     },
     {
       "key": "activity.slots_reason.not_loaded",
-      "en": "The model is not loaded, so no slots are observed.",
-      "ko": "모델이 로드되지 않아 슬롯을 관측할 수 없습니다.",
+      "en": "The model is not running, so no slots are observed.",
+      "ko": "모델이 실행 중이 아니어서 슬롯을 관측할 수 없습니다.",
       "test_id": "activity-slots-reason-not-loaded"
     },
     {
@@ -5707,6 +5845,12 @@
       "test_id": "status-throughput-label"
     },
     {
+      "key": "status.throughput.value",
+      "en": "{value} tokens/s",
+      "ko": "초당 {value} 토큰",
+      "test_id": "status-throughput-value"
+    },
+    {
       "key": "status.throughput.pending",
       "en": "tokens/s not yet measured",
       "ko": "토큰/초 아직 측정되지 않음",
@@ -5714,8 +5858,8 @@
     },
     {
       "key": "status.throughput.unobserved",
-      "en": "No running model is selected. Open one from the status bar to see its tokens per second.",
-      "ko": "선택된 실행 중인 모델이 없습니다. 상태 표시줄에서 모델을 열면 초당 토큰을 볼 수 있습니다.",
+      "en": "The selected model is not running. Select a running model to see its tokens per second.",
+      "ko": "선택한 모델이 실행 중이 아닙니다. 실행 중인 모델을 선택하면 초당 토큰을 볼 수 있습니다.",
       "test_id": "status-throughput-unobserved"
     },
     {
@@ -6095,6 +6239,132 @@
       "en": "Typed table rows",
       "ko": "형식 지정 표 행",
       "test_id": "gallery-figures-rows"
+    },
+    {
+      "key": "settings.appearance.title",
+      "en": "Appearance · this browser",
+      "ko": "화면 표시 · 이 브라우저",
+      "test_id": "settings-appearance-title"
+    },
+    {
+      "key": "settings.level.back",
+      "en": "Back to {section}",
+      "ko": "{section}(으)로 돌아가기",
+      "test_id": "settings-level-back"
+    },
+    {
+      "key": "settings.level.glass",
+      "en": "Glass material",
+      "ko": "유리 재질",
+      "test_id": "settings-level-glass"
+    },
+    {
+      "key": "settings.level.glass.description",
+      "en": "Material and glass intensity",
+      "ko": "재질과 유리 강도",
+      "test_id": "settings-level-glass-description"
+    },
+    {
+      "key": "settings.level.requests_advanced",
+      "en": "Advanced sampling",
+      "ko": "고급 샘플링",
+      "test_id": "settings-level-requests-advanced"
+    },
+    {
+      "key": "settings.level.requests_advanced.description",
+      "en": "Min P, repetition penalty and seed",
+      "ko": "Min P, 반복 페널티, 시드",
+      "test_id": "settings-level-requests-advanced-description"
+    },
+    {
+      "key": "settings.level.server_details",
+      "en": "Details and internal names",
+      "ko": "세부 정보와 내부 이름",
+      "test_id": "settings-level-server-details"
+    },
+    {
+      "key": "settings.level.server_details.description",
+      "en": "Context geometry, values under internal names, and why values are read-only",
+      "ko": "컨텍스트 구성, 내부 이름으로 표시되는 값, 읽기 전용인 이유",
+      "test_id": "settings-level-server-details-description"
+    },
+    {
+      "key": "settings.live.pending",
+      "en": "{count} unapplied changes",
+      "ko": "적용하지 않은 변경 {count}개",
+      "test_id": "settings-live-pending"
+    },
+    {
+      "key": "settings.live.group.count",
+      "en": "{count} settings",
+      "ko": "설정 {count}개",
+      "test_id": "settings-live-group-count"
+    },
+    {
+      "key": "settings.live.group.changed",
+      "en": "{count} unapplied",
+      "ko": "미적용 {count}개",
+      "test_id": "settings-live-group-changed"
+    },
+    {
+      "key": "settings.live.group.invalid",
+      "en": "{count} to fix",
+      "ko": "수정 필요 {count}개",
+      "test_id": "settings-live-group-invalid"
+    },
+    {
+      "key": "settings.live.invalid_draft",
+      "en": "Not applied: {count} draft values are not valid. Fix the marked values, then apply again.",
+      "ko": "적용하지 않았습니다. 초안 값 {count}개가 올바르지 않습니다. 표시된 값을 수정한 후 다시 적용하세요.",
+      "test_id": "settings-live-invalid-draft"
+    },
+    {
+      "key": "settings.requests.not_saved",
+      "en": "Not saved: enter a value in the supported range, or leave it blank to inherit.",
+      "ko": "저장하지 않았습니다. 지원 범위의 값을 입력하거나 비워 두어 상속하세요.",
+      "test_id": "settings-requests-not-saved"
+    },
+    {
+      "key": "settings.profile.not_saved",
+      "en": "Not saved: enter a whole number in the range shown, or leave it blank to inherit.",
+      "ko": "저장하지 않았습니다. 표시된 범위의 정수를 입력하거나 비워 두어 상속하세요.",
+      "test_id": "settings-profile-not-saved"
+    },
+    {
+      "key": "settings.search.label",
+      "en": "Search settings",
+      "ko": "설정 검색",
+      "test_id": "settings-search-label"
+    },
+    {
+      "key": "settings.search.clear",
+      "en": "Clear search",
+      "ko": "검색어 지우기",
+      "test_id": "settings-search-clear"
+    },
+    {
+      "key": "settings.search.count",
+      "en": "{count} matching settings",
+      "ko": "일치하는 설정 {count}개",
+      "test_id": "settings-search-count"
+    },
+    {
+      "key": "settings.search.empty.title",
+      "en": "No matching settings",
+      "ko": "일치하는 설정 없음",
+      "test_id": "settings-search-empty-title"
+    },
+    {
+      "key": "settings.search.empty.body",
+      "en": "Search by a setting’s name in English or Korean, or by its internal name.",
+      "ko": "설정 이름을 영어나 한국어로, 또는 내부 이름으로 검색하세요.",
+      "test_id": "settings-search-empty-body"
+    },
+    {
+      "key": "settings.search.needs_model",
+      "en": "Shown while a model is running",
+      "ko": "모델이 실행 중일 때 표시됩니다",
+      "test_id": "settings-search-needs-model"
     }
   ]
 }

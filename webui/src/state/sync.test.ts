@@ -319,6 +319,31 @@ describe('WebUI synchronizer', () => {
     sync.dispose();
   });
 
+  it('observes the first running model without selecting it, and nothing while no model runs', async () => {
+    const methods: string[] = [];
+    const running = (state: 'ready' | 'unloaded'): typeof fetch => async (input, init) => {
+      const url = String(input);
+      if (url.includes('/catalog')) {
+        methods.push(`${init?.method ?? 'GET'} ${url}`);
+        return new Response(JSON.stringify({ ...catalogFixture, items: catalogFixture.items.map((entry, i) => i === 0 ? { ...entry, identity: { ...entry.identity, id: runtimeFixture.model_id }, lifecycle: { ...entry.lifecycle, state } } : entry) }));
+      }
+      return makeImmediateFetch(methods)(input, init);
+    };
+    let snapshot = reduceWebUiSnapshot(initialSnapshot(), { type: 'login-success', bootstrap, now: 0 });
+    let sync = new WebUiSynchronizer({ client: new WebUiApiClient({ fetchImpl: running('unloaded') }), getSnapshot: () => snapshot, dispatch: (action) => { snapshot = reduceWebUiSnapshot(snapshot, action); } });
+    await sync.refresh();
+    expect(methods.some((call) => call.includes('/runtime'))).toBe(false);
+    sync.dispose();
+    methods.length = 0;
+    snapshot = reduceWebUiSnapshot(initialSnapshot(), { type: 'login-success', bootstrap, now: 0 });
+    sync = new WebUiSynchronizer({ client: new WebUiApiClient({ fetchImpl: running('ready') }), getSnapshot: () => snapshot, dispatch: (action) => { snapshot = reduceWebUiSnapshot(snapshot, action); } });
+    await sync.refresh();
+    expect(methods.filter((call) => call.includes('/runtime'))).toEqual([`GET /ui-api/v1/runtime?model_id=${encodeURIComponent(runtimeFixture.model_id)}&autoload=false`]);
+    expect(snapshot.selectedModelId).toBeNull();
+    expect(snapshot.runtimeHistory.map((sample) => sample.runtime.model_id)).toEqual([runtimeFixture.model_id]);
+    sync.dispose();
+  });
+
   it('rejects operation pagination that crosses a server restart', async () => {
     const firstOperations = { ...structuredClone(operations), pagination: { limit: 50, next_cursor: 'ops_1', total_known: 2 } };
     const secondOperations = { ...structuredClone(operations), server_instance_id: 'srv_after_restart' };

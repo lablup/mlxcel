@@ -196,7 +196,7 @@ export function App(): React.JSX.Element {
   // Chip and palette: select the model and open its inspector on Models. A model that
   // left the catalog in the meantime opens Models with no inspector. Never loads. Opening
   // the model that is already selected dispatches nothing: a selection change cancels
-  // observation, refetches and clears the runtime history.
+  // observation and refetches (the runtime history is cleared only when the observed model changes, state/runtime.ts).
   const openModel = (id: ModelId): void => {
     const target = modelSelectionFor(snapshot, id);
     if (target !== snapshot.selectedModelId) actions.selectModel(target);

@@ -9,7 +9,8 @@ import { model, snapshot } from './features/models/test-fixtures';
 import contractText from '../../docs/webui/api.yaml?raw';
 import { connectedDetail, connectionFooterDetails, connectionFooterLabel, currentTokensPerSecond, loadedModels, modelSelectionFor, serverModeLabel, shellReachability, shellThroughput } from './provider-surfaces';
 import { appendRuntimeHistory } from './state/observation';
-import { initialSnapshot } from './state/reducer';
+import { initialSnapshot, reduceWebUiSnapshot } from './state/reducer';
+import { observedModelId, runtimeObservation } from './state/runtime';
 
 function entry(id: string, name: string, state: ModelLifecycleState): CatalogEntry {
   const base = model();
@@ -227,11 +228,41 @@ describe('status bar data', () => {
     expect(currentTokensPerSecond(history)).toBeNull();
   });
 
-  it('is hidden until an authenticated session knows a running model, and never selects one', () => {
+  it('is hidden until an authenticated session knows a running model, and observes one without selecting it', () => {
     expect(shellThroughput('en', initialSnapshot())).toEqual({ state: 'hidden' });
     expect(shellThroughput('en', observed([], 'unloaded'))).toEqual({ state: 'hidden' });
-    const unselected = { ...observed([sample(1, { decode_tokens_total: 1, decode_time_us_total: 1 })]), selectedModelId: null };
-    expect(shellThroughput('en', unselected)).toEqual({ state: 'unavailable', label: 'Tokens per second', reason: t('en', 'status.throughput.unobserved') });
+    // A fresh session selects nothing: the bar reads the running model the provider observes on its own.
+    const history = [sample(1, { decode_tokens_total: 0, decode_time_us_total: 0 }), sample(2, { decode_tokens_total: 80, decode_time_us_total: 2_000_000 })];
+    const unselected = { ...observed(history), selectedModelId: null };
+    expect(observedModelId(unselected)).toBe('mdl_ready');
+    expect(shellThroughput('en', unselected)).toEqual({ state: 'live', label: 'Tokens per second', text: '40 tokens/s', busy: false });
+    expect(unselected.selectedModelId).toBeNull();
+    // Before the first sample of that model the rate is pending, not "nothing selected".
+    expect(shellThroughput('en', { ...unselected, runtimes: new Map(), runtimeHistory: [] })).toEqual({ state: 'pending', label: 'Tokens per second', text: t('en', 'status.throughput.pending') });
+    // A selection the server does not run is never overridden: the bar says so.
+    const stopped = { ...unselected, catalog: [...unselected.catalog, entry('mdl_stopped', 'beta', 'unloaded')], selectedModelId: 'mdl_stopped' };
+    expect(shellThroughput('en', stopped)).toEqual({ state: 'unavailable', label: 'Tokens per second', reason: t('en', 'status.throughput.unobserved') });
+  });
+
+  it('observes the selection first, otherwise the first running model in status-bar order, and nothing when none runs', () => {
+    const base = { ...observed([]), selectedModelId: null };
+    const catalog = [entry('mdl_b', 'bravo', 'ready'), entry('mdl_l', 'aaa', 'loading'), entry('mdl_a', 'alpha', 'ready'), entry('mdl_u', 'aardvark', 'unloaded')];
+    expect(observedModelId({ ...base, catalog })).toBe('mdl_a');
+    expect(observedModelId({ ...base, catalog: [entry('mdl_l', 'aaa', 'loading'), entry('mdl_u', 'aardvark', 'unloaded')] })).toBe('mdl_l');
+    expect(observedModelId({ ...base, catalog: [entry('mdl_u', 'aardvark', 'unloaded')] })).toBeNull();
+    expect(observedModelId({ ...base, catalog, selectedModelId: 'mdl_u' })).toBe('mdl_u');
+  });
+
+  it('keeps the history when the automatic model is selected, and drops it when the observed model changes', () => {
+    const history = [sample(1, { decode_tokens_total: 0, decode_time_us_total: 0 }), sample(2, { decode_tokens_total: 80, decode_time_us_total: 2_000_000 })];
+    const unselected = { ...observed(history), selectedModelId: null };
+    const chosen = reduceWebUiSnapshot(unselected, { type: 'select-model', modelId: 'mdl_ready' });
+    expect(chosen.runtimeHistory).toBe(unselected.runtimeHistory);
+    expect(shellThroughput('en', chosen)).toMatchObject({ state: 'live', text: '40 tokens/s' });
+    const other = reduceWebUiSnapshot({ ...chosen, catalog: [...chosen.catalog, entry('mdl_other', 'zulu', 'ready')] }, { type: 'select-model', modelId: 'mdl_other' });
+    expect(other.runtimeHistory).toEqual([]);
+    // A sample of a model observed earlier is never read as the current model's.
+    expect(runtimeObservation({ ...other, runtimeHistory: history }).history).toEqual([]);
   });
 
   it('says why when the server runs without the metrics or the slots endpoint, in the same words Activity uses', () => {
