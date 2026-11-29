@@ -16,10 +16,15 @@
 
 /* One stat-card row (StatCardRow): the rate, then the four counters. */
 .activity-metric { margin: 0; padding: var(--mx-padding-3); overflow-wrap: anywhere; }
-/* The sparkline moves below the value when the tile is too narrow for both, instead of squeezing the value. */
+/* The sparkline gives way before the value does: it narrows from 7.5 rem toward 3 rem beside the
+   value, and moves below the value only when even 3 rem does not fit, instead of squeezing the
+   value. Its flex basis is the 3 rem floor, so a value a few pixels wider in another platform's
+   font narrows the plot instead of wrapping it and adding a line to the tile. */
 .activity-metric .uic-stat-card__value-line { flex-wrap: wrap; }
-.activity-sparkline { display: block; width: 7.5rem; max-width: 100%; height: 2rem; color: var(--color-text-accent); }
-.activity-sparkline path { fill: none; stroke: currentColor; stroke-width: 4; stroke-linecap: round; }
+.activity-metric .uic-stat-card__sparkline { flex: 1 1 3rem; min-width: 3rem; max-width: 7.5rem; justify-content: flex-end; }
+.activity-sparkline { display: block; width: 100%; height: 2rem; color: var(--color-text-accent); }
+/* The plot stretches to its box (preserveAspectRatio="none"); the dots keep their size because the stroke does not scale. */
+.activity-sparkline path { fill: none; stroke: currentColor; stroke-width: 3.5px; stroke-linecap: round; vector-effect: non-scaling-stroke; }
 
 /* Native disclosures: the measurement list, per-operation identifiers, an unrecognized slot reason. */
 .activity-disclosure > summary { cursor: pointer; padding: var(--mx-padding-1) var(--mx-padding-2); border-radius: var(--mx-radius-md); overflow-wrap: anywhere; }

@@ -38,7 +38,7 @@ export function Sparkline({ points, end, locale }: { points: readonly HistoryPoi
     const y = HEIGHT - INSET - point.value / max * (HEIGHT - 2 * INSET);
     return `M${x.toFixed(1)} ${y.toFixed(1)}h0`;
   }).join('');
-  return <svg className="activity-sparkline" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label={t(locale, 'activity.chart.label')}><path d={d} /></svg>;
+  return <svg className="activity-sparkline" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} preserveAspectRatio="none" role="img" aria-label={t(locale, 'activity.chart.label')}><path d={d} /></svg>;
 }
 
 const historyColumns = (locale: Locale): DataTableColumn<HistoryPoint>[] => [
