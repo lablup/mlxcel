@@ -280,9 +280,13 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
   const empty = catalogKnown && state.catalog.length === 0 && downloads.length === 0;
   const addDisabled = busy || downloadPending || !allowed(state, 'download');
   const openAdd = (): void => setAdd({ repo: '', revision: '' });
-  const running = state.catalog.filter((entry) => entry.lifecycle.state === 'ready').length;
-  const sizes = state.catalog.map((entry) => entry.metadata.disk_bytes).filter((value): value is number => value !== null);
-  const totalSize = sizes.length > 0 || state.catalog.length === 0 ? sizes.reduce((sum, value) => sum + value, 0) : null;
+  // Runtime and operation events re-render the page without touching the catalog; skip the recount.
+  const { running, totalSize } = useMemo(() => {
+    const ready = state.catalog.filter((entry) => entry.lifecycle.state === 'ready').length;
+    const sizes = state.catalog.map((entry) => entry.metadata.disk_bytes).filter((value): value is number => value !== null);
+    const total = sizes.length > 0 || state.catalog.length === 0 ? sizes.reduce((sum, value) => sum + value, 0) : null;
+    return { running: ready, totalSize: total };
+  }, [state.catalog]);
   const refreshAfterError = (): void => {
     setError(null);
     void actions.refresh();
