@@ -115,4 +115,7 @@ test('the escape hatch needs a written reason on the same or the preceding line'
     '.d { color: #fff; } /* design-token-allow */',
   ].join('\n');
   assert.deepEqual(rules('allow comments', scan('src/features/example.css', source)), ['allow-without-reason@4', 'raw-font-size@4', 'allow-without-reason@5', 'raw-hex@5']);
+  // A marker trailing one declaration does not carry over to the next line.
+  const trailing = '.a { font-size: 0.8rem; } /* design-token-allow: only this line */\n.b { font-size: 0.9rem; }';
+  assert.deepEqual(rules('trailing allow comment', scan('src/features/example.css', trailing)), ['raw-font-size@2']);
 });

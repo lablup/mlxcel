@@ -49,7 +49,8 @@
  * The ladder and font-size rules apply to all product CSS. Reads in TypeScript
  * sources (a 'var(--x)' string) are checked for resolution too.
  *
- * Escape hatch: a written reason on the same line or the line before it,
+ * Escape hatch: a written reason on the same line, or alone on the line
+ * before it (a line that holds nothing but the comment),
  *
  *     design-token-allow: the root font size defines the rem scale
  *
@@ -338,6 +339,11 @@ export function collectLoadedStylesheets(webuiRoot, entries = ENTRY_STYLESHEETS)
   return seen;
 }
 
+/** True when the line holds nothing but comments (CSS, line or JSX comments). */
+function isCommentOnly(line) {
+  return line.replace(/\/\*.*?\*\//g, '').replace(/\/\/.*$/, '').replace(/[{}]/g, '').trim() === '' && /\/\*|\/\//.test(line);
+}
+
 function makeWorld(options) {
   const families = options.families ?? THEME_FAMILIES;
   const schemes = options.schemes ?? COLOR_SCHEMES;
@@ -386,7 +392,8 @@ export function findTokenViolations(sources, loaded = [], options = {}) {
       const line = toLine(offset);
       const own = lines[line - 1] ?? '';
       const above = lines[line - 2] ?? '';
-      const allow = ALLOW_RE.exec(own) ?? ALLOW_RE.exec(above);
+      // A marker trailing a declaration exempts that line only; one above must stand alone.
+      const allow = ALLOW_RE.exec(own) ?? (isCommentOnly(above) ? ALLOW_RE.exec(above) : null);
       if (rule !== 'allow-without-reason' && allow && allow[1].trim().length > 0) return;
       violations.push({ path, line, rule, message, text: own.trim().slice(0, 200) });
     };
