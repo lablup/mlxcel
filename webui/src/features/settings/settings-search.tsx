@@ -38,7 +38,7 @@ export function SettingsSearch(props: { locale: Locale; query: string; onQuery: 
           placeholder={label}
           autoComplete="off"
           spellCheck={false}
-          aria-controls={props.query ? props.listId : undefined}
+          aria-controls={props.results.length > 0 ? props.listId : undefined}
           data-testid="settings-search"
           onChange={(event) => props.onQuery(event.currentTarget.value)}
           onKeyDown={(event) => {

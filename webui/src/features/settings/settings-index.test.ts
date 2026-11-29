@@ -16,6 +16,13 @@ describe('Settings search index', () => {
     }
   });
 
+  it('returns results in the order the list shows them, by tab first, so Enter picks the result shown first', () => {
+    const entry = (section: 'appearance' | 'server', anchor: string, label: string, description: string | null) => ({ anchor, section, level: null, label: { en: label, ko: label }, description: description === null ? null : { en: description, ko: description }, raw: null, needsModel: false });
+    // A label match on a later tab and a description match on an earlier one: the earlier tab is listed first.
+    const entries = [entry('server', 'server.knob', 'Widget knob', null), entry('appearance', 'appearance.other', 'Other', 'Changes the widget')];
+    expect(anchors('widget', entries)).toEqual(['appearance:appearance.other', 'server:server.knob']);
+  });
+
   it('finds a row by its English label, its Korean label or its internal name, whatever the UI locale', () => {
     expect(anchors('contrast')).toEqual(['appearance:appearance.high_contrast']);
     expect(anchors(t('ko', 'settings.high_contrast'))).toEqual(['appearance:appearance.high_contrast']);

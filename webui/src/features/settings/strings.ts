@@ -139,6 +139,8 @@ const settingsBaseStrings = [
   { key: 'settings.live.pending', en: '{count} unapplied changes', ko: '적용하지 않은 변경 {count}개', test_id: 'settings-live-pending' },
   { key: 'settings.live.group.count', en: '{count} settings', ko: '설정 {count}개', test_id: 'settings-live-group-count' },
   { key: 'settings.live.group.changed', en: '{count} unapplied', ko: '미적용 {count}개', test_id: 'settings-live-group-changed' },
+  { key: 'settings.live.group.invalid', en: '{count} to fix', ko: '수정 필요 {count}개', test_id: 'settings-live-group-invalid' },
+  { key: 'settings.live.invalid_draft', en: 'Not applied: {count} draft values are not valid. Fix the marked values, then apply again.', ko: '적용하지 않았습니다. 초안 값 {count}개가 올바르지 않습니다. 표시된 값을 수정한 후 다시 적용하세요.', test_id: 'settings-live-invalid-draft' },
   { key: 'settings.requests.not_saved', en: 'Not saved: enter a value in the supported range, or leave it blank to inherit.', ko: '저장하지 않았습니다. 지원 범위의 값을 입력하거나 비워 두어 상속하세요.', test_id: 'settings-requests-not-saved' },
   { key: 'settings.profile.not_saved', en: 'Not saved: enter a whole number in the range shown, or leave it blank to inherit.', ko: '저장하지 않았습니다. 표시된 범위의 정수를 입력하거나 비워 두어 상속하세요.', test_id: 'settings-profile-not-saved' },
   { key: 'settings.search.label', en: 'Search settings', ko: '설정 검색', test_id: 'settings-search-label' },

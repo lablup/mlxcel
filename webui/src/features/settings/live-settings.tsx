@@ -106,7 +106,9 @@ export function LiveSettings({ modelId, scope, locale }: { modelId: string; scop
       try { values[spec.name] = parseSettingInput(spec, draft[spec.name]); } catch (error) { invalid[spec.name] = error instanceof Error ? error.message : t(locale, 'settings.live.invalid_value'); }
     }
     setErrors(invalid);
-    if (Object.keys(invalid).length > 0) return;
+    // The invalid row may sit on a level that is not shown, so say why nothing was sent.
+    const invalidCount = Object.keys(invalid).length;
+    if (invalidCount > 0) { setMessage(t(localeRef.current, 'settings.live.invalid_draft', { count: String(invalidCount) })); return; }
     setBusy(true);
     try {
       const fresh = await actions.getSettings(modelId, controller.signal);
@@ -149,7 +151,9 @@ export function LiveSettings({ modelId, scope, locale }: { modelId: string; scop
         if (group === 'sampling') return specs.map((spec) => row(spec, level !== null));
         const groupLevel = LIVE_GROUP_LEVEL[group];
         const changed = specs.filter((spec) => Object.hasOwn(draft, spec.name)).length;
-        const description = [t(locale, 'settings.live.group.count', { count: String(specs.length) }), changed > 0 ? t(locale, 'settings.live.group.changed', { count: String(changed) }) : null].filter(Boolean).join(' · ');
+        // A rejected or invalid value inside a closed level is named on the row that opens it.
+        const invalid = specs.filter((spec) => errorFor(errors, spec.name) !== undefined).length;
+        const description = [t(locale, 'settings.live.group.count', { count: String(specs.length) }), changed > 0 ? t(locale, 'settings.live.group.changed', { count: String(changed) }) : null, invalid > 0 ? t(locale, 'settings.live.group.invalid', { count: String(invalid) }) : null].filter(Boolean).join(' · ');
         return (
           <React.Fragment key={group}>
             <DrillRow level={groupLevel} label={t(locale, GROUP_LABEL[group])} description={description} hidden={level !== null} />

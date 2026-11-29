@@ -146,6 +146,33 @@ describe('Settings search', () => {
     expect(document.activeElement).toBe(search());
   });
 
+  it('falls back to the tab at once when the chosen row needs a Ready model and none is Ready', async () => {
+    renderAt('#settings/appearance');
+    typeInto(search(), 'n_ctx');
+    key(search(), 'Enter');
+    await frames();
+    expect(window.location.hash).toBe('#settings/server');
+    expect(document.activeElement).toBe(host.querySelector('[role="tab"][aria-selected="true"]'));
+  });
+
+  it('stops waiting for a row once the person moves on, so focus is not taken back later', async () => {
+    renderAt('#settings/appearance');
+    typeInto(search(), 'n_ctx');
+    act(() => host.querySelector<HTMLButtonElement>('.settings-result')?.click());
+    // Before the fallback fires, the person clicks into the search field again.
+    act(() => { search().dispatchEvent(new Event('pointerdown', { bubbles: true })); search().focus(); });
+    await frames();
+    expect(document.activeElement).toBe(search());
+  });
+
+  it('points the field at the results list only while there is one', () => {
+    renderAt('#settings');
+    typeInto(search(), 'contrast');
+    expect(document.getElementById(search().getAttribute('aria-controls') ?? '')).not.toBeNull();
+    typeInto(search(), 'no such setting anywhere');
+    expect(search().hasAttribute('aria-controls')).toBe(false);
+  });
+
   it('indexes every row the browser-local tabs render, at both levels', () => {
     renderAt('#settings/appearance');
     for (const section of ['appearance', 'requests'] as const) {

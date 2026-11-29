@@ -242,6 +242,9 @@ test('Settings search reaches a row by keyboard in English and Korean, and an ap
   // Nothing matches: the empty state carries its recovery action.
   await search.fill('zzzz no such setting');
   await expect(page.getByTestId('settings-search-empty')).toBeVisible();
+  // The field no longer points at a results list that is gone.
+  await expect(search).not.toHaveAttribute('aria-controls', /.+/);
+  await expectAxeClean(page);
   await page.getByTestId('settings-search-empty').getByRole('button', { name: fixtureString('en', 'settings.search.clear'), exact: true }).click();
   await expect(search).toBeFocused();
   await expect(page.getByRole('tablist')).toBeVisible();

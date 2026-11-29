@@ -11,7 +11,7 @@ import { AppearanceSettings } from './appearance-settings';
 import { GenerationSettings } from './generation-settings';
 import { SETTINGS_SECTIONS, type SettingsSection } from './sections';
 import { ModelSettings, ServerSettings } from './server-settings';
-import { useServerSettingsRecord } from './server-defaults';
+import { recordServerSettings, useServerSettingsRecord } from './server-defaults';
 import { HelpTip } from './setting-control';
 import { schemaIndex, searchSettings, STATIC_INDEX, type IndexEntry } from './settings-index';
 import { drillAnchor, rowAnchorId, SettingsLevelProvider, type SettingsLevel } from './settings-layout';
@@ -31,6 +31,8 @@ function panel(section: SettingsSection, locale: Locale, appearance: AppearanceP
 
 // Frames to wait for a row that renders after a server read (live and startup rows) before giving up.
 const FOCUS_FRAMES = 240;
+// A row that needs a Ready model while none is Ready will not appear: fall back on the next frames.
+const NO_MODEL_FRAMES = 2;
 const FOCUSABLE = 'input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), button:not([disabled]), [role="combobox"]:not([aria-disabled="true"]), summary, a[href]';
 
 /** Moves focus into a row once it is rendered and visible; a row with no control of its own takes focus itself. */
@@ -51,7 +53,8 @@ export function SettingsScreen(props: { appearance: AppearancePreferences; setAp
   const [query, setQuery] = useState('');
   const [at, setAt] = useState<{ section: SettingsSection; level: SettingsLevel | null }>({ section: props.section, level: null });
   const level = at.section === props.section ? at.level : null;
-  const [pending, setPending] = useState<string | null>(null);
+  // The row to focus once it renders, and how many frames to wait for it.
+  const [pending, setPending] = useState<{ anchor: string; frames: number } | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listId = useId();
   const tabsRef = useRef<HTMLDivElement>(null);
@@ -63,28 +66,44 @@ export function SettingsScreen(props: { appearance: AppearancePreferences; setAp
     if (pending === null) return undefined;
     let frame = 0;
     let handle = 0;
+    // Someone who has moved on (clicked or typed elsewhere) keeps their focus: stop waiting for the row.
+    const stop = (): void => { cancelAnimationFrame(handle); setPending(null); };
     const attempt = (): void => {
-      if (focusRow(pending)) { setPending(null); return; }
+      if (focusRow(pending.anchor)) { setPending(null); return; }
       frame += 1;
       // The row never appeared (no Ready model, --settings off): focus the active tab instead.
-      if (frame > FOCUS_FRAMES) { tabsRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus(); setPending(null); return; }
+      if (frame > pending.frames) { tabsRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus(); setPending(null); return; }
       handle = requestAnimationFrame(attempt);
     };
     handle = requestAnimationFrame(attempt);
-    return () => cancelAnimationFrame(handle);
+    document.addEventListener('pointerdown', stop, true);
+    document.addEventListener('keydown', stop, true);
+    return () => { cancelAnimationFrame(handle); document.removeEventListener('pointerdown', stop, true); document.removeEventListener('keydown', stop, true); };
   }, [pending, props.section, level]);
+
+  // Live and startup rows are indexed from the last /settings read. A search that starts on a tab
+  // that does not read it (Appearance) reads it once, as the Model and Server tabs would.
+  const { actions, readyId, scope, liveEnabled } = target;
+  const needsRead = searching && record === null && readyId !== null && scope !== null && liveEnabled;
+  useEffect(() => {
+    if (!needsRead || readyId === null || scope === null) return undefined;
+    const controller = new AbortController();
+    void actions.getSettings(readyId, controller.signal).then((response) => { if (!controller.signal.aborted) recordServerSettings(scope, response); }).catch(() => undefined);
+    return () => controller.abort();
+  // The scope object is rebuilt on every render; its fields are the real dependency.
+  }, [needsRead, actions, readyId, scope?.instance, scope?.revision]);
 
   const levelContext = useMemo(() => ({
     level,
     open: (next: SettingsLevel) => setAt({ section: props.section, level: next }),
-    back: () => { const from = level; setAt({ section: props.section, level: null }); if (from !== null) setPending(drillAnchor(from)); },
+    back: () => { const from = level; setAt({ section: props.section, level: null }); if (from !== null) setPending({ anchor: drillAnchor(from), frames: FOCUS_FRAMES }); },
   }), [level, props.section]);
 
   const pick = (entry: IndexEntry): void => {
     setQuery('');
     setAt({ section: entry.section, level: entry.level });
     if (entry.section !== props.section) props.onSectionChange(entry.section);
-    setPending(entry.anchor);
+    setPending({ anchor: entry.anchor, frames: entry.needsModel && target.readyId === null ? NO_MODEL_FRAMES : FOCUS_FRAMES });
   };
 
   return (

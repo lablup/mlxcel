@@ -10,7 +10,7 @@ import { GENERATION_FIELDS, type GenerationField } from './generation-defaults';
 import { liveSettingGroup, type LiveSettingGroup } from './live-settings-groups';
 import { drillAnchor, type SettingsLevel } from './settings-layout';
 import { settingHelp, settingLabel, startupLabel } from './setting-control';
-import type { SettingsSection } from './sections';
+import { SETTINGS_SECTIONS, type SettingsSection } from './sections';
 import { hasUnknownSpelling } from './value-text';
 
 const LOCALES: readonly Locale[] = ['en', 'ko'];
@@ -144,7 +144,11 @@ export function schemaIndex(response: SettingsResponse | null): IndexEntry[] {
 
 const normalize = (text: string): string => text.normalize('NFKC').toLocaleLowerCase();
 
-/** Entries whose labels, descriptions (either locale) or raw key contain every word of the query, labels first. */
+/**
+ * Entries whose labels, descriptions (either locale) or raw key contain every word of the query,
+ * in the order the results list shows them: by tab, then label matches first within a tab, so the
+ * first result Enter picks and the first one Down reaches are the one shown first.
+ */
 export function searchSettings(query: string, entries: readonly IndexEntry[]): IndexEntry[] {
   const terms = normalize(query).split(/\s+/).filter(Boolean);
   if (terms.length === 0) return [];
@@ -157,5 +161,6 @@ export function searchSettings(query: string, entries: readonly IndexEntry[]): I
   });
   // One result per anchor (the details level lists every unlabelled startup value under one row).
   const seen = new Set<string>();
-  return scored.sort((a, b) => a.rank - b.rank || a.order - b.order).map(({ entry }) => entry).filter((entry) => { const key = `${entry.section}:${entry.anchor}`; if (seen.has(key)) return false; seen.add(key); return true; });
+  const tab = (entry: IndexEntry): number => SETTINGS_SECTIONS.indexOf(entry.section);
+  return scored.sort((a, b) => tab(a.entry) - tab(b.entry) || a.rank - b.rank || a.order - b.order).map(({ entry }) => entry).filter((entry) => { const key = `${entry.section}:${entry.anchor}`; if (seen.has(key)) return false; seen.add(key); return true; });
 }
