@@ -256,6 +256,7 @@ pub mod laguna_sanitize;
 pub mod laguna_speculative;
 pub mod lfm2;
 pub mod lfm2_embedding;
+pub mod lille_130m;
 pub mod limite;
 pub(crate) mod limite_layers;
 pub mod llada2_moe;
@@ -458,6 +459,7 @@ pub use klear::KlearModel;
 pub use kolibri1::Kolibri1Model;
 pub use laguna::{LagunaModel, LagunaWrapper};
 pub use lfm2::Lfm2Model;
+pub use lille_130m::Lille130mModel;
 pub use limite::{LimiteModel, LimiteWrapper};
 pub use llada2_moe::Llada2MoeModel;
 pub use llama3::Llama3Model;
@@ -793,6 +795,7 @@ pub enum ModelType {
     Limite, // Paradigma Limite (MUDD dense connections, sliding/NoPE-global, sigmoid-softcapped head)
 
     // Other Transformer models
+    Lille130m, // Lille 130M (fused-QKV GQA, in-sublayer RMSNorm, traditional RoPE)
     Helium,    // Kyutai Helium (Llama-shaped dense decoder with traditional RoPE)
     K2Horizon, // IFM K2-Horizon dense (Llama-shaped decoder with YaRN RoPE)
     TeleChat3, // TeleAI TeleChat3 (Llama-shaped dense decoder with YaRN RoPE scaling)
@@ -1068,6 +1071,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Limite,
     // Other Transformer models
     ModelType::Helium,
+    ModelType::Lille130m,
     ModelType::K2Horizon,
     ModelType::TeleChat3,
     ModelType::MiniCPM,
@@ -1482,6 +1486,10 @@ impl ModelType {
                 "GPT-NeoX (EleutherAI Pythia, partial RoPE, parallel residual)",
                 "Specialized",
             ),
+            ModelType::Lille130m => (
+                "Lille 130M (fused-QKV GQA, in-sublayer RMSNorm, traditional RoPE)",
+                "Specialized",
+            ),
             ModelType::Helium => (
                 "Kyutai Helium (dense Llama shape, traditional RoPE)",
                 "Specialized",
@@ -1783,6 +1791,7 @@ mod metadata_tests {
             Laguna,
             Limite,
             Helium,
+            Lille130m,
             K2Horizon,
             TeleChat3,
             MiniCPM,

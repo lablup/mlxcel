@@ -7,7 +7,7 @@ let host: HTMLDivElement;
 let root: Root;
 beforeEach(() => { vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true); host = document.createElement('div'); document.body.append(host); root = createRoot(host); });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); });
-async function render(text: string, streaming = false) { await act(async () => { root.render(<SafeMarkdown text={text} streaming={streaming} />); }); }
+async function render(text: string, streaming = false) { await act(async () => { root.render(<SafeMarkdown text={text} streaming={streaming} locale="en" />); }); }
 it('keeps hostile HTML inert, blocks every image scheme and permits only credential-free HTTP(S) links', async () => {
   await render('<img src=x onerror=alert(1)>\n![remote](https://tracker.test/image) ![inline](data:image/png;base64,eA==)\n[bad](javascript:alert) [file](file:///etc/passwd) [relative](/x) [credentials](https://user:secret@example.test) [good](https://example.test/a)');
   expect(host.querySelectorAll('img,script,iframe,svg')).toHaveLength(0);
@@ -24,7 +24,7 @@ it('leaves unfinished streaming code plain and copies via the shared ui-common b
   await render('```js\nconst x = "<script>";', true);
   expect(host.querySelector('pre code')?.textContent).toBe('const x = "<script>";'); expect(host.querySelectorAll('pre span')).toHaveLength(0);
   const button = host.querySelector('button'); if (!button) throw new Error('Missing copy button'); expect(button.classList.contains('astryx-button')).toBe(true);
-  await act(async () => button.click()); expect(writeText).toHaveBeenCalledWith('const x = "<script>";'); expect(button.textContent).toBe('Copied');
+  await act(async () => { button.click(); await Promise.resolve(); await Promise.resolve(); }); expect(writeText).toHaveBeenCalledWith('const x = "<script>";'); expect(button.textContent).toBe('Copy code'); expect(button.getAttribute('data-feedback')).toBe('success');
 });
 it('bounds display of large input and pathological unmatched delimiters', async () => {
   await render('['.repeat(100_000)); expect(host.textContent?.length).toBeLessThan(66_000); expect(host.textContent).toContain('Display truncated');

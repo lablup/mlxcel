@@ -82,6 +82,7 @@ const EXPECTED_NATIVE: &[&str] = &[
     "Kolibri1Model@src/models/kolibri1_lm.rs",
     "LagunaWrapper@src/models/laguna.rs",
     "Lfm2Model@src/models/lfm2.rs",
+    "Lille130mModel@src/models/lille_130m.rs",
     "LimiteWrapper@src/models/limite_wrapper.rs",
     "Llama3Model@src/models/llama3.rs",
     "Llama4Wrapper@src/models/llama4.rs",
