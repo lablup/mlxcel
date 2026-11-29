@@ -61,9 +61,10 @@ BINARY_SNIFF_BYTES = 8000
 # Depth Anything, SAM 3.1, Objects, PP-DocLayoutV3, SAM 3D Body,
 # RF-DETR, FLUX.2, Z-Image, Bonsai, ERNIE-Image, Mage-Flow, Qwen-Image,
 # and Ideogram 4 fixture bytes, the 31,464 bytes the cuda-oxide fused
-# RMSNorm cubin grew by in #3518 (92,000 to 123,464), and the 527,776-byte
-# Depth Pro 2 reference (#3226).
-TOTAL_BUDGET_BYTES = 43_308_939
+# RMSNorm cubin grew by in #3518 (92,000 to 123,464), the 183,318-byte
+# d1-omni speech clip from #3533, and the 527,776-byte Depth Pro 2
+# reference (#3226).
+TOTAL_BUDGET_BYTES = 43_492_257
 
 
 @dataclasses.dataclass(frozen=True)
@@ -492,6 +493,17 @@ DECLARED = (
             "NaViT dynamic-resolution probe for the Kimi K3 vision tower. Its "
             "dimensions pick the tile grid under test, so it cannot be generated "
             "at an arbitrary size at run time."
+        ),
+    ),
+    Rule(
+        pattern="tests/fixtures/audio/speech.flac",
+        max_bytes=192 * 1024,
+        why=(
+            "10.4 s of read English speech (LibriSpeech, CC BY 4.0; attribution "
+            "and SHA-256 in tests/fixtures/audio/README.md), the clip the "
+            "LiquidAI/d1-omni-600M README uses. The d1-omni speech parity "
+            "tests (#3533) compare against reference outputs computed from "
+            "these exact samples, so the clip cannot be synthesized at run time."
         ),
     ),
     Rule(
