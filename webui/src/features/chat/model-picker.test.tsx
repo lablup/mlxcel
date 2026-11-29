@@ -31,7 +31,7 @@ describe('pickerOptions', () => {
   it('lists Ready chat models first, then loading, then loadable, each by name, and leaves out models without chat', () => {
     const options = pickerOptions(catalog, beta, 'en');
     expect(options.map((option) => option.label)).toEqual(['alpha', 'beta', 'gamma', 'delta', 'zeta']);
-    expect(options.map((option) => option.description)).toEqual(['Ready to chat', 'Ready to chat', 'Loading', 'Load failed', 'Not loaded']);
+    expect(options.map((option) => option.description)).toEqual(['Ready to chat', 'Ready to chat', 'Loading', 'Run failed', 'Not running']);
     expect(options.every((option) => option.value !== '')).toBe(true);
   });
   it('keeps a selection that cannot chat, last, and adds the placeholder only when nothing is selected', () => {

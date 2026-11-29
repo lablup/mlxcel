@@ -1,8 +1,10 @@
 // Copyright 2026 Lablup Inc. Licensed under Apache-2.0.
-// The pinned composer: attach, message, Send or Stop, then one helper line. Chat owns the
-// draft, the images, the keyboard handling and every send guard; this is the markup.
+// The pinned composer: everything one turn needs. The message field, then one bar with the
+// `+` menu (attach images), the model for the next turn and Send or Stop, then one helper
+// line. Chat owns the draft, the images, the keyboard handling and every send guard; this
+// is the markup.
 import React, { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Button, IconButton, Tooltip } from '../../design-system/primitives';
+import { ActionMenu, Button, IconButton, Tooltip } from '../../design-system/primitives';
 import { localeTag } from '../../design-system/format';
 import { t, type Locale } from '../../i18n/catalog';
 import type { ChatTurn } from './history';
@@ -20,6 +22,8 @@ export interface ComposerProps {
   readonly onRemoveImage: (index: number) => void;
   readonly canImage: boolean;
   readonly onAddImages: (files: FileList) => void;
+  /** The model for the next turn (ModelPicker), in the composer's bar. */
+  readonly picker: React.ReactNode;
   /** A request, history operation or image load is running. */
   readonly disabled: boolean;
   /** A request is running: Stop replaces Send. */
@@ -64,19 +68,24 @@ export function Composer(props: ComposerProps): React.JSX.Element {
   const number = useMemo(() => new Intl.NumberFormat(localeTag(locale)), [locale]);
   return <div className="chat-composer">
     {props.images.length ? <div className="chat-images">{props.images.map((image, index) => <figure key={`${image.name}-${index}`}><img src={image.dataUrl} alt={image.name} /><Button disabled={props.disabled} onClick={() => props.onRemoveImage(index)}>{t(locale, 'chat.images.remove', { name: image.name })}</Button></figure>)}</div> : null}
-    <div className="chat-composer-row">
-      {props.canImage ? <>
-        <IconButton label={t(locale, 'chat.images.attach')} icon="attach" disabled={props.disabled} onClick={() => fileRef.current?.click()} />
-        <input ref={fileRef} className="chat-file-input" type="file" aria-label={t(locale, 'chat.images.label')} accept="image/png,image/jpeg,image/webp" multiple disabled={props.disabled} onChange={(event) => {
-          const files = event.target.files;
-          if (files) props.onAddImages(files);
-          event.target.value = '';
-        }} />
-      </> : null}
+    <div className="chat-composer-box">
       <textarea ref={props.textareaRef} rows={rows} aria-label={t(locale, 'chat.composer.label')} aria-describedby={countId} value={props.draft} maxLength={MAX_PROMPT_CHARACTERS} disabled={props.disabled} onChange={(event) => props.onDraftChange(event.target.value)} onCompositionStart={props.onCompositionStart} onCompositionEnd={props.onCompositionEnd} onKeyDown={props.onKeyDown} />
-      {props.running
-        ? <Button onClick={props.onStop}>{t(locale, 'chat.stop')}</Button>
-        : <Button tone="primary" disabled={!props.canSend} onClick={props.onSend}>{t(locale, 'common.send')}</Button>}
+      <div className="chat-composer-bar">
+        {/* The `+` menu exists only while the model accepts images; the file input it opens
+            stays outside the menu, so it is mounted whether or not the menu is open. */}
+        {props.canImage ? <>
+          <ActionMenu label={t(locale, 'chat.composer.add')} icon="add" placement="above" disabled={props.disabled} testId="chat-composer-add" actions={[{ id: 'attach', label: t(locale, 'chat.images.attach'), icon: 'attach', onSelect: () => fileRef.current?.click() }]} />
+          <input ref={fileRef} className="chat-file-input" type="file" aria-label={t(locale, 'chat.images.label')} accept="image/png,image/jpeg,image/webp" multiple disabled={props.disabled} onChange={(event) => {
+            const files = event.target.files;
+            if (files) props.onAddImages(files);
+            event.target.value = '';
+          }} />
+        </> : null}
+        <div className="chat-composer-picker">{props.picker}</div>
+        {props.running
+          ? <Button icon="stop" onClick={props.onStop}>{t(locale, 'chat.stop')}</Button>
+          : <Button tone="primary" disabled={!props.canSend} onClick={props.onSend}>{t(locale, 'common.send')}</Button>}
+      </div>
     </div>
     <div className="chat-composer-help">
       <span className="chat-count" id={countId} data-full={full || undefined}>{t(locale, 'chat.composer.count', { count: number.format(props.draft.length), max: number.format(MAX_PROMPT_CHARACTERS) })}{full ? ` · ${t(locale, 'chat.composer.limit')}` : ''}</span>

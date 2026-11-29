@@ -727,8 +727,26 @@ pub fn context_window_from_config(config: &serde_json::Value) -> Option<usize> {
                 return usize::try_from(value).ok();
             }
         }
+        // Lille 130M's only context key is `block_size`. The key name is too
+        // generic to read for every family, so it is honored only when this
+        // config declares the Lille model type.
+        if is_lille_130m(obj)
+            && let Some(value) = obj.get("block_size").and_then(serde_json::Value::as_u64)
+            && value > 0
+        {
+            return usize::try_from(value).ok();
+        }
     }
     None
+}
+
+/// Whether a config object declares the Lille 130M model type (either
+/// spelling; detection lowercases `model_type` the same way).
+fn is_lille_130m(config: &serde_json::Value) -> bool {
+    config
+        .get("model_type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|t| matches!(t.to_lowercase().as_str(), "lille-130m" | "lille_130m"))
 }
 
 /// Force CUDA graph capture off for model families whose captured decode

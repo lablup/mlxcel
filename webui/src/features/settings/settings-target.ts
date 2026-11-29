@@ -11,7 +11,7 @@ export interface SettingsTarget {
   readonly connected: boolean;
   /**
    * Signed in. A session that briefly leaves the live phases (a
-   * stale observation, a tab coming back into view) keeps its selector and its next-load profile
+   * stale observation, a tab coming back into view) keeps its selector and its next-run profile
    * mounted, so an open list or an edit in progress survives the blip; only what reads the live
    * server is replaced by the unavailable banner meanwhile.
    */

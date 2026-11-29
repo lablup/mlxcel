@@ -219,6 +219,7 @@ pub enum LoadedModel {
     Talkie(models::TalkieModel),
     Nanbeige(models::NanbeigeModel),
     Helium(models::HeliumModel),
+    Lille130m(models::Lille130mModel),
     TeleChat3(models::TeleChat3Model),
     StarCoder2(models::StarCoder2Model),
     // Mixed full/sliding caches use a wrapper
@@ -420,6 +421,7 @@ macro_rules! delegate_language_model {
             LoadedModel::Talkie(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Nanbeige(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Helium(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::Lille130m(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::TeleChat3(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::StarCoder2(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Mellum(inner) => LanguageModel::$method(inner, $($arg),*),

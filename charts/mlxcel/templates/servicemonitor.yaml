@@ -1,0 +1,36 @@
+{{- if and .Values.metrics.enabled .Values.metrics.serviceMonitor.enabled }}
+{{- $sm := .Values.metrics.serviceMonitor }}
+{{- $tokenName := default .Values.apiKey.existingSecret $sm.bearerTokenSecret.name }}
+{{- $tokenKey := default .Values.apiKey.key $sm.bearerTokenSecret.key }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "mlxcel.fullname" . }}
+  labels:
+    {{- include "mlxcel.labels" . | nindent 4 }}
+    {{- with $sm.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "mlxcel.selectorLabels" . | nindent 6 }}
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace }}
+  endpoints:
+    - port: http
+      path: /metrics
+      scheme: http
+      {{- with $sm.interval }}
+      interval: {{ . }}
+      {{- end }}
+      {{- with $sm.scrapeTimeout }}
+      scrapeTimeout: {{ . }}
+      {{- end }}
+      {{- if $tokenName }}
+      bearerTokenSecret:
+        name: {{ $tokenName }}
+        key: {{ $tokenKey }}
+      {{- end }}
+{{- end }}

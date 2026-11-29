@@ -44,6 +44,7 @@ Current GitHub-facing docs:
 28. `dense-prediction.md` - the `mlxcel predict` image/video CLI, tensor and preview file contract, shared interpolation/preprocessing APIs, and family-registration guide.
 29. `macos-memory.md` - macOS memory guardrails: the available-now figure and reserve, footprint metrics, optional weight wiring, stepped growth, and the soak procedure.
 30. `decisions.md` - the typed decisions API (`POST /v1/decisions`, `--decision-model`, `mlxcel decide`): the request schema, the eight validation rules with their exact messages, the answer shapes, error codes, and how a decision model registers.
+31. `docker.md` and `kubernetes.md` (Korean: `docker.ko.md`, `kubernetes.ko.md`) - the CUDA container image and the Helm chart: tags, GPU host requirements, volumes and the kernel cache trust rules, health, shutdown, API keys, router mode, metrics, installing the chart from `oci://ghcr.io/lablup/charts/mlxcel`, and what has not been validated.
 
 ## mlxcelverse maintenance
 

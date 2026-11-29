@@ -1,0 +1,7 @@
+# chart-testing configuration for charts/. The chart version follows the mlxcel
+# release (lockstep), so a chart edit between releases does not bump it.
+chart-dirs:
+  - charts
+target-branch: main
+check-version-increment: false
+validate-maintainers: false
