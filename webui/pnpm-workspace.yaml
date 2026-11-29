@@ -4,7 +4,6 @@ allowBuilds:
   "@astryxdesign/core": false
   "@astryxdesign/cli": false
 
-# @astryxdesign/lab peers on a core canary; without this the lab Drawer runs on a second
-# copy of @astryxdesign/core with its own theme and layer contexts.
-overrides:
-  "@astryxdesign/lab>@astryxdesign/core": "0.7.11"
+# Optional peers stay uninstalled unless declared: ui-common lists @astryxdesign/lab, which
+# peers on a canary of Astryx core and is not used.
+autoInstallPeers: false

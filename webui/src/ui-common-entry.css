@@ -7,7 +7,7 @@
  * - reset.css, astryx.css: Astryx's reset and component styles (layers reset, astryx-base).
  * - ui-common.css: the global scrollbar rules carried over from the 0.1 base.css.
  *
- * No lab component is rendered, so lab/lab.css is not loaded.
+ * No lab component is used and @astryxdesign/lab is not installed, so lab/lab.css is not loaded.
  *
  * The theme follows in design-system/themes/index.css: the pre-built product families
  * (Astryx themes over the neutral theme, whose fonts.css is never loaded: the WebUI loads
