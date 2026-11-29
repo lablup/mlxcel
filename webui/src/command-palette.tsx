@@ -36,7 +36,7 @@ export interface CommandPaletteProps {
   readonly open: boolean;
   readonly locale: Locale;
   readonly catalog: ReadonlyArray<CatalogEntry>;
-  /** The toolbar's loaded models, listed while the query is empty. */
+  /** The running models of the status bar, listed while the query is empty. */
   readonly loaded: ReadonlyArray<CatalogEntry>;
   readonly onClose: () => void;
   readonly onNavigate: (route: Exclude<RouteId, 'gallery'>) => void;

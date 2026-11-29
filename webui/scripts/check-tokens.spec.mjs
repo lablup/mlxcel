@@ -86,9 +86,9 @@ test('padding reads the padding ladder, and gap, margin and inset read the gap l
 });
 
 test('a raw hex color fails in product CSS and is allowed only as a token definition in the theme files', () => {
-  const violations = scan('src/features/example.css', '.a { color: #ff0000; }\n.b { --mx-local: #123; }\n.c { background: url(#mask); }');
+  const violations = scan('src/features/example.css', '.a { color: #ff0000; }\n.b { --mx-local: #abc; }\n.c { background: url(#mask); }');
   assert.deepEqual(rules('raw hex in a feature stylesheet', violations), ['raw-hex@1', 'raw-hex@2']);
-  const theme = scan('src/design-system/themes/mlxcel.css', ':root { --mx-x: light-dark(#ffffff, #000000); }\n:root { color: #ffffff; }');
+  const theme = scan('src/design-system/themes/mlxcel.css', ':root { --mx-x: light-dark(#ffffff, #abcdef); }\n:root { color: #ffffff; }');
   assert.deepEqual(rules('raw hex outside a token definition', theme), ['raw-hex@2']);
   // A hex in a comment is not a color.
   assert.deepEqual(scan('src/features/example.css', '/* #3526 */ .a { color: var(--color-text-primary); }'), []);

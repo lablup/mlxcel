@@ -30,7 +30,7 @@ export function classifyAuthFailure(error: unknown): AuthFailure {
 // they stay exported here for the callers that import them from this module.
 export { compareByLoadedThenName, currentTokensPerSecond, isLoadedState };
 
-/** The models the server holds right now (not the browser's selection), in toolbar order. */
+/** The models the server holds right now (not the browser's selection), in status-bar order. */
 export function loadedModels(snapshot: WebUiSnapshot): ReadonlyArray<CatalogEntry> {
   return snapshot.catalog.filter((entry) => isLoadedState(entry.lifecycle.state)).sort(compareByLoadedThenName);
 }

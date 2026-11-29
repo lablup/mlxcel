@@ -63,7 +63,7 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
   const [add, setAdd] = useState<{ repo: string; revision: string } | null>(null);
   const [rootsOpen, setRootsOpen] = useState(false);
   // The detail dialog opens on an explicit Inspect, a row activation or a request from the
-  // toolbar or palette, never merely because a selection is remembered.
+  // status bar or palette, never merely because a selection is remembered.
   const [detailOpen, setDetailOpen] = useState(false);
   // The detail control that opened the pending confirmation, for focus on its return trip.
   const confirmationOpener = useRef<string | null>(null);

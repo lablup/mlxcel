@@ -940,7 +940,7 @@ describe('detail dialog', () => {
     expect(detail()).toBeNull();
     expect(actions.selectModel).not.toHaveBeenCalled();
   });
-  it('opens on a request from the toolbar or the command palette', async () => {
+  it('opens on a request from the status bar or the command palette', async () => {
     render();
     expect(detail()).toBeNull();
     act(() => requestDetail());

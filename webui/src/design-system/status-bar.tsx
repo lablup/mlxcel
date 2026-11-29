@@ -1,7 +1,6 @@
 // Copyright 2025-2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 // The shell's bottom status bar: the models the server is running, the current tokens per
-// second and the server's reachability. It replaces the toolbar's loaded-model chips. App hands
-// it plain data, derived from the runtime source Activity reads too (state/runtime.ts: the
+// second and the server's reachability. App hands it plain data, derived from the runtime source Activity reads too (state/runtime.ts: the
 // catalog's lifecycle states, the observed model's runtime samples and their slots), so the bar
 // imports neither the provider nor the catalog and starts no timer of its own. Part of the first
 // bundle: no package import.

@@ -25,7 +25,7 @@ const routes: RouteId[] = ['models', 'chat', 'activity', 'settings', 'gallery'];
 // lives in memory only, so every load starts signed out) and the connection surfaces. Each
 // screen behind it is its own chunk, fetched the first time it renders: the Models library once
 // signed in, Chat, Activity, Settings and the gallery (the initial JavaScript budget in
-// scripts/webui/build_bundle.py). The shell, toolbar and connection state stay in place while a
+// scripts/webui/build_bundle.py). The shell, its header and the connection state stay in place while a
 // chunk loads. Once a chunk has arrived its screen renders synchronously, without suspending.
 function splitRoute<P extends object>(load: () => Promise<React.ComponentType<P>>): { Route: (props: P) => React.JSX.Element; preload: () => Promise<React.ComponentType<P>> } {
   type Chunk = Promise<React.ComponentType<P>>;
