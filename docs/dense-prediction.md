@@ -4,7 +4,7 @@
 
 The same interface also exposes standalone image-encoder features. DINOv2 is the first active family in the registry; later dense-model ports reuse its encoder and the shared file contract.
 
-The offline vision surface includes eight `predict` families plus RF-DETR on
+The offline vision surface includes nine `predict` families plus RF-DETR on
 `detect`. The task is selected from the checkpoint or input kind.
 
 ```bash
@@ -27,6 +27,11 @@ mlxcel predict \
   --output outputs/depth
 
 mlxcel predict \
+  --model models/DepthPro2-S \
+  --image photo.jpg \
+  --output outputs/metric-depth
+
+mlxcel predict \
   --model models/sam3-bf16 \
   --image cats.jpg \
   --prompt "a cat" \
@@ -40,6 +45,7 @@ mlxcel predict \
 | Sapiens2 | `predict`; `sapiens2` | `pose`, `seg`, `normal`, `pointmap`, `matting`, `backbone` | Every task writes `result.safetensors` and `meta.json`; non-empty pose also writes `keypoints.json`; `seg` writes `segmentation.png`; `normal` writes `normal.png` |
 | SAM 3 | `predict`; `sam3_video`, `sam3` | Image: `detect`, `segment`; tracker checkpoint: `detect`, `segment`, `track` | `result.safetensors`, `meta.json`, `instances.json`; image masks such as `masks/000.png`; video masks such as `masks/f000012_o003.png`; `detect` writes no mask PNG |
 | Video Depth Anything | `predict`; `video_depth_anything` | `depth` | `result.safetensors`, `meta.json`; still image `depth.png`; video frames `depth/000000.png`, `depth/000001.png`, ... |
+| Depth Pro 2 | `predict`; `depth_pro_2` | `depth` | `result.safetensors` (`depth` in metres, `inverse_depth`), `meta.json` (`focallength_px`); still image `depth.png`; video frames `depth/000000.png`, `depth/000001.png`, ... |
 | MoGe3 | `predict`; `moge3` | `geometry` | `result.safetensors`, `meta.json`, `depth.png`, `normal.png`, `mask.png` |
 | SAM 3.1 | `predict`; `sam3.1_video`, `sam3.1` | `detect`, `segment`, `track` | `result.safetensors`, `meta.json`, `instances.json`; image masks such as `masks/000.png`; video masks such as `masks/f000012_o003.png`; `detect` writes no mask PNG |
 | SAM 3D Objects | `predict`; `sam3d_objects` | `mesh` | Always `result.safetensors`, `meta.json`; selected format writes `mesh.obj` or `gaussian.ply`, optionally `gaussian_4.ply` |
@@ -52,7 +58,7 @@ table calls out instance and mask paths where they are part of the family task.
 
 DINOv2 accepts both standard Hugging Face checkpoints and checkpoints with register tokens. The predictor follows the checkpoint's `preprocessor_config.json`: it converts to RGB, resizes the shortest edge with Pillow-compatible bicubic uint8 rounding, center crops, rescales, and normalizes with the configured channel statistics. When that file is absent, it uses the public checkpoint defaults of a 256-pixel shortest edge, a 224-by-224 center crop, division by 255, and ImageNet normalization. `last_hidden_state` retains the class token and any register tokens, `pooler_output` is the normalized class token, and `hidden_patch_tokens` contains only spatial patches. Video input is rejected.
 
-Exactly one of `--image` and `--video` is required. `--task` may be omitted when the selected family declares a default for that input. `--prompt` is repeatable. `--boxes` is also repeatable and accepts pixel `x1,y1,x2,y2` boxes separated by semicolons. Families without prompt support reject both flags. `--opts` must be a JSON object; the command adds the selected task under `task`, prompt strings under `prompts`, and parsed numeric boxes under `boxes` before calling the predictor. Video sampling keeps at most 32 frames by default; `--max-frames` changes that cap. Without `--target-fps`, Video Depth Anything and SAM tracking keep a consecutive prefix up to that cap; supplying `--target-fps` uses time-based uniform sampling. The command rejects a sampled set whose decoded RGBA worst-case size exceeds 512 MiB before ffmpeg decodes it. The output directory is created when absent. Existing files with the standard names are replaced, while unrelated files are retained.
+Exactly one of `--image` and `--video` is required. `--task` may be omitted when the selected family declares a default for that input. `--prompt` is repeatable. `--boxes` is also repeatable and accepts pixel `x1,y1,x2,y2` boxes separated by semicolons. Families without prompt support reject both flags. `--opts` must be a JSON object; the command adds the selected task under `task`, prompt strings under `prompts`, and parsed numeric boxes under `boxes` before calling the predictor. Video sampling keeps at most 32 frames by default; `--max-frames` changes that cap. Without `--target-fps`, Video Depth Anything, Depth Pro 2 and SAM tracking keep a consecutive prefix up to that cap; supplying `--target-fps` uses time-based uniform sampling. The command rejects a sampled set whose decoded RGBA worst-case size exceeds 512 MiB before ffmpeg decodes it. The output directory is created when absent. Existing files with the standard names are replaced, while unrelated files are retained.
 
 Sapiens2 accepts still images. A task checkpoint exposes exactly its own task, so `--task` is optional. Pose accepts up to 16 `boxes` as an array of pixel-space `xyxy` boxes and `flip_test` as a boolean. It processes boxes one at a time to bound peak activation memory. When `boxes` is omitted, pose runs on the full image. An empty array produces valid empty pose tensors. mlxcel clips boxes to the image and rejects malformed, non-finite, or degenerate boxes. The pose path preserves the upstream aspect-ratio crop, affine warp, flip-pair remapping, DARK refinement, and unbiased data processing (UDP) coordinate transform. It does not run a person detector.
 
@@ -123,6 +129,33 @@ Input integers are converted using the full range of their source dtype. A direc
 For video, each available preview is written as `<tensor-key>/000000.png`, `<tensor-key>/000001.png`, and so on. Preview normalization uses the same whole-tensor range recorded in `meta.json`.
 
 The instance writer requires every mask row to be referenced exactly once by an instance's `mask_index`. When a predictor supplies `boxes` or `scores` tensors, their values must match the instance records; when it omits them, the writer synthesizes the tensors from those records.
+
+## Depth Pro 2 metric depth
+
+Depth Pro 2 (`depth_pro_2`) predicts metric depth for a still image or a video clip. It is ported from mlx-vlm's `depth_pro_2` (Blaizzy/mlx-vlm#2777), which follows Apple's reference code; the checkpoints are the `nativ-community/DepthPro2-S`, `-B`, `-L` and `-H` MLX conversions, which bundle Apple's focal-length estimator (`fov: true`) and store F32 weights. The network is a DINOv3 ViT (S, B and L with GELU MLPs, H+ with SwiGLU) whose cross-frame blocks attend jointly over the frames of a clip, a DPT decoder, and a head that returns focal-normalized inverse depth at the input resolution.
+
+```bash
+mlxcel predict --model models/DepthPro2-S --image photo.jpg --output outputs/photo
+mlxcel predict --model models/DepthPro2-S --image photo.jpg --opts '{"f_px": 1200}' --output outputs/photo
+mlxcel predict --model models/DepthPro2-S --video clip.mp4 --max-frames 64 \
+  --opts '{"window": 16, "overlap": 4}' --output outputs/clip
+```
+
+Input is RGB scaled to `[0, 1]` (8-bit by 255, 16-bit by 65535, float images as is), alpha dropped, then ImageNet-normalized and edge-padded to multiples of 32; outputs are cropped back. `result.safetensors` holds `depth` in metres and `inverse_depth`, `(H, W)` for an image and `(T, H, W)` for video, with `depth = f_px / (W * inverse_depth)`, so zero inverse depth is infinite depth (the preview writes it as 0). `meta.json` records `focallength_px`, `focal_source` (`estimated` or `f_px`), the estimator's per-frame `fov_degrees` (`[horizontal, vertical]`) when it ran, and for video `mode`, `window` and `overlap`.
+
+`--opts` accepts:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `f_px` | estimated | Focal length in pixels; a positive finite number. Skips the focal estimator. |
+| `window` | 16 | Video frames attended jointly per clip (buffered) or kept in the attention ring (unbuffered); at least 1. |
+| `overlap` | 4 | Buffered mode only: frames each clip re-predicts from the previous one and crossfades with a linear ramp; must be smaller than `window`. |
+| `mode` | `buffered` | `buffered` predicts overlapping clips; `unbuffered` predicts one frame at a time against a ring of the last `window` frames' prefixes and patch keys and values. |
+| `focal_checkpoint` | none | Directory of `apple/DepthPro2-focal`, for a checkpoint without a bundled estimator (`fov: false`). A bundled estimator takes precedence. |
+
+Any other key is rejected by name. Without `f_px`, an image's focal length comes from the estimator on that image, and a video's from the median over its first `window` frames (the lower middle frame for an even count). A checkpoint with neither a bundled estimator nor `focal_checkpoint` needs `f_px`. All frames of a video must share one size. The PyTorch-layout `apple/DepthPro2-*` checkpoints load through the same convolution relayout (a kernel already in MLX layout is never transposed again); their `config.json` has no `model_type`, so the directory needs `"model_type": "depth_pro_2"` added before `mlxcel predict` recognizes it.
+
+Before running, the predictor estimates the device working set of its largest phase (the focal estimator's pass, the trunk with one attention score block, or the decoder with the full-resolution head, plus the streaming cache) from the backbone, the decoder width, the padded size and the clip length. It refuses an input whose estimate exceeds 3 G values (12 GiB as f32), or whose host buffers exceed 512 M values, with a message naming `window` or `--max-frames`. The decoder term is calibrated against device peaks measured on GB10, and the estimate is conservative there: measured peaks were 0.12 to 0.77 of it, from 640x480 stills to 3840x2160 and 16-frame clips. The cap is a fixed constant; it does not follow the device's memory or `MLXCEL_MEMORY_LIMIT`. By the estimate, S takes a 12-megapixel still (3024x4032 in either orientation) and a 16-frame joint window at 1080p; B takes a 4K still but not a 12-megapixel one; L takes a 1080p still but not a 4K one; H+ takes a 1080p still but not a 4K still or a 16-frame window at 1080p. On a machine whose GPU memory is below 12 GiB plus the weights an accepted input can still run out of memory, and on a large-memory machine the cap refuses inputs that would fit. With the default `MLX_ENABLE_TF32` S runs a 4K still on GB10; at 12 megapixels (3024x4032, either orientation) a cuDNN convolution plan asks for a 3,137,901,712-byte workspace, which MLX's CUDA backend does not allocate correctly (it keeps the size in a 32-bit `int`), and the process aborts with `cudaMallocAsync ... out of memory` although memory is free. With `MLX_ENABLE_TF32=0` on CUDA, cuDNN can be left with only FFT convolution plans whose multi-gigabyte workspaces MLX does not allocate correctly, and on GB10 a B input from about 1760x990 or an S input at 4K then aborts the process. Attention splits its queries into chunks once a score block would exceed 2^28 values, which bounds memory where MLX materializes the scores.
 
 ## Promptable segmentation and tracking
 

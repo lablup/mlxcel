@@ -94,6 +94,32 @@ they are reproduced below:
     SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
+Depth Pro 2 (mlx-vlm, Apple ml-depth-pro-2)
+-------------------------------------------
+
+The Depth Pro 2 port in src/vision/dense/depth_pro_2/ is translated from
+mlx-vlm's mlx_vlm/models/depth_pro_2 (Blaizzy/mlx-vlm#2777), covered by the
+MIT notice in the mlx-lm, mlx-vlm, and mlx-audio section above. mlx-vlm in
+turn implements the architecture of Apple's reference code
+(https://github.com/apple-aiml-research/ml-depth-pro-2), Copyright (C) 2026
+Apple Inc. No Apple source file is copied or redistributed here. Apple's
+software license grants the right to use, reproduce, modify and redistribute
+the Apple Software with or without modifications, requires its notice only
+when the Apple Software is redistributed in its entirety and without
+modifications, and does not permit the use of Apple's name, trademarks,
+service marks or logos to endorse or promote derived products.
+
+No model weights are part of this repository. The published checkpoints
+(apple/DepthPro2-S, -B, -L, -H, apple/DepthPro2-focal, and the
+nativ-community/DepthPro2-* MLX conversions) are licensed separately under the
+Apple Machine Learning Research Model License Agreement, which limits them to
+non-commercial scientific research and academic development. Your use of
+them is subject to that agreement. The test fixture
+tests/fixtures/depth_pro_2/reference.safetensors holds no weights, but its
+inverse-depth, depth, focal-length and field-of-view values are outputs that
+mlx-vlm computed with those checkpoints, on crops of the DAVIS frames already
+committed for Video Depth Anything.
+
 Inkling 2 Mini Metal kernels (mlx-vlm, mlx-dspark, MLX)
 -------------------------------------------------------
 

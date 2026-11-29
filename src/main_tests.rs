@@ -464,6 +464,23 @@ fn arch_json_output_is_stable_registry_json() {
     assert_eq!(rf_detr["output"], "boxes");
     assert_eq!(rf_detr["tensor_parallel"], false);
     assert_eq!(rf_detr["pipeline_parallel"], false);
+
+    let depth_pro_2 = families
+        .iter()
+        .find(|family| family["id"] == "depth_pro_2")
+        .unwrap();
+    assert_eq!(depth_pro_2["display_name"], "Depth Pro 2");
+    assert_eq!(depth_pro_2["category"], "dense_prediction");
+    assert_eq!(
+        depth_pro_2["model_types"],
+        serde_json::json!(["depth_pro_2"])
+    );
+    assert_eq!(depth_pro_2["runtimes"], serde_json::json!(["predict"]));
+    assert_eq!(
+        depth_pro_2["modalities_in"],
+        serde_json::json!(["image", "video"])
+    );
+    assert_eq!(depth_pro_2["output"], "dense_map");
 }
 
 #[test]
@@ -478,6 +495,10 @@ fn supported_models_output_lists_sapiens2_dense_prediction() {
     assert!(
         dense.lines().any(|line| line == "  - sapiens2"),
         "missing Sapiens2 dense family: {out}"
+    );
+    assert!(
+        dense.lines().any(|line| line == "  - depth_pro_2"),
+        "missing Depth Pro 2 dense family: {out}"
     );
 }
 
