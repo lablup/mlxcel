@@ -61,8 +61,9 @@ BINARY_SNIFF_BYTES = 8000
 # Depth Anything, SAM 3.1, Objects, PP-DocLayoutV3, SAM 3D Body,
 # RF-DETR, FLUX.2, Z-Image, Bonsai, ERNIE-Image, Mage-Flow, Qwen-Image,
 # and Ideogram 4 fixture bytes, and the 31,464 bytes the cuda-oxide fused
-# RMSNorm cubin grew by in #3518 (92,000 to 123,464).
-TOTAL_BUDGET_BYTES = 42_781_163
+# RMSNorm cubin grew by in #3518 (92,000 to 123,464), and the 183,318-byte
+# LibriSpeech clip the d1-omni speech parity tests read (#3533).
+TOTAL_BUDGET_BYTES = 42_964_481
 
 
 @dataclasses.dataclass(frozen=True)
@@ -491,6 +492,16 @@ DECLARED = (
             "One second of a pure tone in WAV, MP3 and FLAC. The three encodings "
             "are the point: they cover the decoder branches behind /v1/audio, "
             "and the MP3 and FLAC framing cannot be synthesized in the test."
+        ),
+    ),
+    Rule(
+        pattern="tests/fixtures/audio/speech.flac",
+        max_bytes=184 * 1024,
+        why=(
+            "10.4 s of LibriSpeech read speech (CC BY 4.0, unmodified; see "
+            "tests/fixtures/audio/README.md) for the d1-omni speech parity "
+            "tests and their fixture generator. Real speech is the input under "
+            "test, so it cannot be synthesized."
         ),
     ),
     Rule(
