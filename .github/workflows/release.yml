@@ -1488,6 +1488,17 @@ jobs:
         with:
           version: ${{ env.HELM_VERSION }}
 
+      # actions/attest pushes the attestation with the credentials in
+      # ~/.docker/config.json only; `helm registry login` writes Helm's own
+      # registry config, which the attest step cannot read.
+      - name: Log in to GHCR for the attestation push
+        if: steps.chart.outputs.present == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Package and check the chart
         id: package
         if: steps.chart.outputs.present == 'true'
