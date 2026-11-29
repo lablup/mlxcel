@@ -274,6 +274,8 @@ Linux/NVIDIA builds require the CUDA toolkit and MLX's CUDA system dependencies:
 cargo build --release --features cuda
 ```
 
+A CUDA container image for `linux/amd64` and `linux/arm64` builds from [`docker/Dockerfile.cuda`](docker/Dockerfile.cuda); see [CUDA container image](docs/installation.md#cuda-container-image). Its runtime target carries NVIDIA CUDA and cuDNN libraries and the CUDA headers the kernel JIT reads, taken from NVIDIA's apt repository and distributed under the CUDA EULA and the cuDNN license as described in [NOTICE](NOTICE); they are not under mlxcel's Apache-2.0 license.
+
 Linux/AMD builds are supported and need a ROCm installation with its HIP, rocBLAS, rocWMMA, hipBLASLt, and hipRTC CMake packages:
 
 ```bash
@@ -408,4 +410,5 @@ Apache License 2.0 unless otherwise noted. See [LICENSE](LICENSE). Third-party a
 - [backend.ai-go](https://github.com/lablup/backend.ai-go), whose theme tokens the bundled WebUI's mlxcel palette, shared tokens and glass theme are derived from under Apache-2.0. See [NOTICE](NOTICE).
 - [moonshotai/Kimi-K3](https://huggingface.co/moonshotai/Kimi-K3), whose tiktoken pre-tokenization pattern and XTML chat grammar are reimplemented in Rust under the Kimi K3 License. See [NOTICE](NOTICE).
 - [FlashInfer](https://github.com/flashinfer-ai/flashinfer), whose paged-attention, split-KV, cascade state-merge, and sampling designs inform mlxcel's serving kernels.
+- [CCCL](https://github.com/NVIDIA/cccl) (Apache-2.0 with LLVM exceptions) and [CUTLASS](https://github.com/NVIDIA/cutlass) (BSD-3-Clause), whose headers the Linux CUDA archives and container image bundle for the runtime kernel JIT. See [NOTICE](NOTICE).
 - [IREE](https://github.com/iree-org/iree) and [StableHLO](https://github.com/openxla/stablehlo), the runtime and graph format behind the alpha OpenXLA backend: mlxcel emits StableHLO, `iree-compile` lowers it, and the IREE runtime executes it under the opt-in `xla-iree` build. See [NOTICE](NOTICE).

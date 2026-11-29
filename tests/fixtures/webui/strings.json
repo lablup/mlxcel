@@ -80,26 +80,26 @@
     },
     {
       "key": "toolbar.loaded.label",
-      "en": "Loaded models",
-      "ko": "로드된 모델",
+      "en": "Running models",
+      "ko": "실행 중인 모델",
       "test_id": "toolbar-loaded"
     },
     {
       "key": "toolbar.loaded.none",
-      "en": "No model loaded",
-      "ko": "로드된 모델 없음",
+      "en": "No running model",
+      "ko": "실행 중인 모델 없음",
       "test_id": "toolbar-loaded-none"
     },
     {
       "key": "toolbar.loaded.unknown",
-      "en": "Loaded models unknown",
-      "ko": "로드된 모델 알 수 없음",
+      "en": "Running models unknown",
+      "ko": "실행 중인 모델 알 수 없음",
       "test_id": "toolbar-loaded-unknown"
     },
     {
       "key": "toolbar.loaded.count",
-      "en": "{count} loaded",
-      "ko": "{count}개 로드됨",
+      "en": "{count} running",
+      "ko": "{count}개 실행 중",
       "test_id": "toolbar-loaded-count"
     },
     {
@@ -110,8 +110,8 @@
     },
     {
       "key": "toolbar.loaded.more_label",
-      "en": "+{count}, show all loaded models",
-      "ko": "+{count}, 로드된 모델 모두 보기",
+      "en": "+{count}, show all running models",
+      "ko": "+{count}, 실행 중인 모델 모두 보기",
       "test_id": "toolbar-loaded-more-label"
     },
     {
@@ -1946,14 +1946,14 @@
     },
     {
       "key": "chat.model.group.unloaded",
-      "en": "Not loaded",
-      "ko": "로드되지 않음",
+      "en": "Not running",
+      "ko": "실행 중이 아님",
       "test_id": "chat-model-group-unloaded"
     },
     {
       "key": "chat.model.group.failed",
-      "en": "Load failed",
-      "ko": "로드 실패",
+      "en": "Run failed",
+      "ko": "실행 실패",
       "test_id": "chat-model-group-failed"
     },
     {
@@ -1970,14 +1970,14 @@
     },
     {
       "key": "chat.model.hint.load",
-      "en": "Not loaded. Load it to chat; selecting a model never loads it.",
-      "ko": "로드되지 않았습니다. 대화하려면 로드하세요. 모델을 선택하는 것만으로는 로드하지 않습니다.",
+      "en": "Not running. Run it to chat; selecting a model never runs it.",
+      "ko": "실행 중이 아닙니다. 대화하려면 실행하세요. 모델을 선택하는 것만으로는 실행하지 않습니다.",
       "test_id": "chat-model-hint-load"
     },
     {
       "key": "chat.model.hint.cannot_load",
-      "en": "This model cannot be loaded from here. Open Models for the reason.",
-      "ko": "여기에서는 이 모델을 로드할 수 없습니다. 모델 화면에서 이유를 확인하세요.",
+      "en": "This model cannot be run from here. Open Models for the reason.",
+      "ko": "여기에서는 이 모델을 실행할 수 없습니다. 모델 화면에서 이유를 확인하세요.",
       "test_id": "chat-model-hint-cannot-load"
     },
     {
@@ -1994,20 +1994,20 @@
     },
     {
       "key": "chat.load.confirm.title",
-      "en": "Load {model}?",
-      "ko": "{model} 모델을 로드할까요?",
+      "en": "Run {model}?",
+      "ko": "{model} 모델을 실행할까요?",
       "test_id": "chat-load-confirm-title"
     },
     {
       "key": "chat.load.confirm.body",
-      "en": "Selecting a model never loads it. Loading starts a server operation that reserves memory for this model and keeps running if you leave Chat.",
-      "ko": "모델을 선택하는 것만으로는 로드하지 않습니다. 로드는 이 모델에 메모리를 예약하는 서버 작업을 시작하며, 대화 화면을 떠나도 계속 진행됩니다.",
+      "en": "Selecting a model never runs it. Running starts a server operation that reserves memory for this model and keeps going if you leave Chat.",
+      "ko": "모델을 선택하는 것만으로는 실행하지 않습니다. 실행하면 이 모델에 메모리를 예약하는 서버 작업이 시작되며, 대화 화면을 떠나도 계속 진행됩니다.",
       "test_id": "chat-load-confirm-body"
     },
     {
       "key": "chat.load.requested",
-      "en": "Load requested. Send turns on when the model is ready.",
-      "ko": "로드를 요청했습니다. 모델이 준비되면 보내기가 켜집니다.",
+      "en": "Run requested. Send turns on when the model is ready.",
+      "ko": "실행을 요청했습니다. 모델이 준비되면 보내기가 켜집니다.",
       "test_id": "chat-load-requested"
     },
     {
@@ -2018,15 +2018,9 @@
     },
     {
       "key": "chat.settings.summary",
-      "en": "Conversation settings",
-      "ko": "대화 설정",
+      "en": "Conversation",
+      "ko": "대화",
       "test_id": "chat-settings-summary"
-    },
-    {
-      "key": "chat.settings.name",
-      "en": "Conversation name",
-      "ko": "대화 이름",
-      "test_id": "chat-settings-name"
     },
     {
       "key": "chat.settings.system_prompt",
@@ -2042,14 +2036,14 @@
     },
     {
       "key": "chat.settings.title",
-      "en": "Chat settings",
-      "ko": "대화 화면 설정",
+      "en": "Conversation parameters",
+      "ko": "대화 매개변수",
       "test_id": "chat-settings-title"
     },
     {
       "key": "chat.settings.none",
-      "en": "Start or select a conversation to name it and set its system prompt.",
-      "ko": "대화를 시작하거나 선택하면 이름과 시스템 프롬프트를 지정할 수 있습니다.",
+      "en": "Start or select a conversation to set its system prompt.",
+      "ko": "대화를 시작하거나 선택하면 시스템 프롬프트를 지정할 수 있습니다.",
       "test_id": "chat-settings-none"
     },
     {
@@ -2114,7 +2108,7 @@
     },
     {
       "key": "chat.error.title",
-      "en": "Chat could not continue",
+      "en": "The conversation could not continue",
       "ko": "대화를 계속할 수 없습니다",
       "test_id": "chat-error-title"
     },
@@ -2204,8 +2198,8 @@
     },
     {
       "key": "chat.announce.aborted_unobserved",
-      "en": "Request aborted. Backend cancellation could not be observed; inspect Activity before unloading.",
-      "ko": "요청을 중단했습니다. 백엔드 취소를 확인할 수 없으니 언로드하기 전에 활동 화면을 확인하세요.",
+      "en": "Request aborted. Backend cancellation could not be observed; inspect Activity before stopping the model.",
+      "ko": "요청을 중단했습니다. 백엔드 취소를 확인할 수 없으니 모델을 중지하기 전에 활동 화면을 확인하세요.",
       "test_id": "chat-announce-aborted-unobserved"
     },
     {
@@ -2234,8 +2228,8 @@
     },
     {
       "key": "chat.transcript.empty",
-      "en": "No messages yet. Start with a prompt after loading a model.",
-      "ko": "아직 메시지가 없습니다. 모델을 로드한 뒤 프롬프트를 입력해 시작하세요.",
+      "en": "No messages yet. Start with a prompt once a model is running.",
+      "ko": "아직 메시지가 없습니다. 모델이 실행 중이면 프롬프트를 입력해 시작하세요.",
       "test_id": "chat-transcript-empty"
     },
     {
@@ -2633,6 +2627,126 @@
       "en": "Replace with imported history",
       "ko": "가져온 기록으로 바꾸기",
       "test_id": "chat-privacy-replace-import-confirm"
+    },
+    {
+      "key": "chat.list.back",
+      "en": "Back to conversation",
+      "ko": "대화로 돌아가기",
+      "test_id": "chat-list-back"
+    },
+    {
+      "key": "chat.params.changed_system",
+      "en": "System prompt set",
+      "ko": "시스템 프롬프트 설정됨",
+      "test_id": "chat-params-changed-system"
+    },
+    {
+      "key": "chat.privacy.changed",
+      "en": "Saving on this device",
+      "ko": "이 기기에 저장 중",
+      "test_id": "chat-privacy-changed"
+    },
+    {
+      "key": "chat.composer.add",
+      "en": "Add to message",
+      "ko": "메시지에 추가",
+      "test_id": "chat-composer-add"
+    },
+    {
+      "key": "chat.message.more_prompt",
+      "en": "More prompt actions",
+      "ko": "프롬프트 추가 작업",
+      "test_id": "chat-message-more-prompt"
+    },
+    {
+      "key": "chat.message.more_response",
+      "en": "More response actions",
+      "ko": "응답 추가 작업",
+      "test_id": "chat-message-more-response"
+    },
+    {
+      "key": "chat.message.reuse_prompt",
+      "en": "Reuse prompt",
+      "ko": "프롬프트 다시 사용",
+      "test_id": "chat-message-reuse-prompt"
+    },
+    {
+      "key": "chat.message.regenerate",
+      "en": "Regenerate response",
+      "ko": "응답 다시 생성",
+      "test_id": "chat-message-regenerate"
+    },
+    {
+      "key": "chat.message.regenerate.confirm.title",
+      "en": "Regenerate this response?",
+      "ko": "이 응답을 다시 생성할까요?",
+      "test_id": "chat-message-regenerate-confirm-title"
+    },
+    {
+      "key": "chat.message.regenerate.confirm.body",
+      "en": "This response and all later turns in this conversation are discarded, then its prompt runs again with the same history.",
+      "ko": "이 응답과 이 대화의 이후 모든 턴이 삭제되고, 같은 기록으로 이 프롬프트를 다시 실행합니다.",
+      "test_id": "chat-message-regenerate-confirm-body"
+    },
+    {
+      "key": "chat.message.regenerate.confirm",
+      "en": "Discard and regenerate",
+      "ko": "삭제하고 다시 생성",
+      "test_id": "chat-message-regenerate-confirm"
+    },
+    {
+      "key": "chat.transcript.details_show",
+      "en": "Show response details",
+      "ko": "응답 상세 보기",
+      "test_id": "chat-transcript-details-show"
+    },
+    {
+      "key": "chat.transcript.details_hide",
+      "en": "Hide response details",
+      "ko": "응답 상세 숨기기",
+      "test_id": "chat-transcript-details-hide"
+    },
+    {
+      "key": "chat.draft.discard.confirm.title",
+      "en": "Discard your draft?",
+      "ko": "초안을 삭제할까요?",
+      "test_id": "chat-draft-discard-confirm-title"
+    },
+    {
+      "key": "chat.draft.discard.confirm.body",
+      "en": "The message you have not sent and its attached images are removed.",
+      "ko": "보내지 않은 초안과 첨부한 이미지가 삭제됩니다.",
+      "test_id": "chat-draft-discard-confirm-body"
+    },
+    {
+      "key": "chat.draft.discard.confirm",
+      "en": "Discard draft",
+      "ko": "초안 삭제",
+      "test_id": "chat-draft-discard-confirm"
+    },
+    {
+      "key": "chat.draft.discard.note",
+      "en": "Your unsent draft is replaced.",
+      "ko": "보내지 않은 초안은 대체됩니다.",
+      "test_id": "chat-draft-discard-note"
+    },
+    {
+      "key": "chat.code.plain",
+      "en": "Plain text",
+      "ko": "일반 텍스트",
+      "test_id": "chat-code-plain"
+    },
+    {
+      "key": "chat.code.copy",
+      "en": "Copy code",
+      "ko": "코드 복사",
+      "test_id": "chat-code-copy"
+    },
+    {
+      "key": "chat.markdown.truncated",
+      "en": "Display truncated for performance. Copy the message to read its full text.",
+      "ko": "성능을 위해 표시를 줄였습니다. 전체 내용은 메시지를 복사해 확인하세요.",
+      "test_id": "chat-markdown-truncated"
     },
     {
       "key": "settings.server.privacy.body",
@@ -5597,6 +5711,438 @@
       "en": "Prompt cache entries",
       "ko": "프롬프트 캐시 항목",
       "test_id": "activity-metric-prompt-cache-entries"
+    },
+    {
+      "key": "header.more",
+      "en": "More actions",
+      "ko": "추가 작업",
+      "test_id": "header-more"
+    },
+    {
+      "key": "nav.collapse",
+      "en": "Collapse sidebar",
+      "ko": "사이드바 접기",
+      "test_id": "nav-collapse"
+    },
+    {
+      "key": "nav.expand",
+      "en": "Expand sidebar",
+      "ko": "사이드바 펼치기",
+      "test_id": "nav-expand"
+    },
+    {
+      "key": "status.label",
+      "en": "Status bar",
+      "ko": "상태 표시줄",
+      "test_id": "status-label"
+    },
+    {
+      "key": "status.models.open",
+      "en": "Open Models",
+      "ko": "모델 열기",
+      "test_id": "status-models-open"
+    },
+    {
+      "key": "status.model.preparing",
+      "en": "Preparing",
+      "ko": "준비 중",
+      "test_id": "status-model-preparing"
+    },
+    {
+      "key": "status.throughput.label",
+      "en": "Tokens per second",
+      "ko": "초당 토큰",
+      "test_id": "status-throughput-label"
+    },
+    {
+      "key": "status.throughput.pending",
+      "en": "tokens/s not yet measured",
+      "ko": "토큰/초 아직 측정되지 않음",
+      "test_id": "status-throughput-pending"
+    },
+    {
+      "key": "status.throughput.unobserved",
+      "en": "No running model is selected. Open one from the status bar to see its tokens per second.",
+      "ko": "선택된 실행 중인 모델이 없습니다. 상태 표시줄에서 모델을 열면 초당 토큰을 볼 수 있습니다.",
+      "test_id": "status-throughput-unobserved"
+    },
+    {
+      "key": "status.reachability.live",
+      "en": "Server reachable",
+      "ko": "서버 응답 중",
+      "test_id": "status-reachability-live"
+    },
+    {
+      "key": "status.reachability.connecting",
+      "en": "Reaching server",
+      "ko": "서버 확인 중",
+      "test_id": "status-reachability-connecting"
+    },
+    {
+      "key": "status.reachability.signed_out",
+      "en": "No session key",
+      "ko": "세션 키 없음",
+      "test_id": "status-reachability-signed-out"
+    },
+    {
+      "key": "status.reachability.offline",
+      "en": "Server unreachable",
+      "ko": "서버 응답 없음",
+      "test_id": "status-reachability-offline"
+    },
+    {
+      "key": "status.reachability.stale",
+      "en": "Server state is stale",
+      "ko": "서버 상태가 오래됨",
+      "test_id": "status-reachability-stale"
+    },
+    {
+      "key": "status.reachability.unauthorized",
+      "en": "Session key rejected",
+      "ko": "세션 키 거부됨",
+      "test_id": "status-reachability-unauthorized"
+    },
+    {
+      "key": "status.reachability.error",
+      "en": "Server error",
+      "ko": "서버 오류",
+      "test_id": "status-reachability-error"
+    },
+    {
+      "key": "notice.model.preparing",
+      "en": "Preparing {model}",
+      "ko": "{model} 준비 중",
+      "test_id": "notice-model-preparing"
+    },
+    {
+      "key": "notice.model.running",
+      "en": "{model} is running",
+      "ko": "{model} 실행 중",
+      "test_id": "notice-model-running"
+    },
+    {
+      "key": "notice.model.failed",
+      "en": "{model} did not start",
+      "ko": "{model} 시작 실패",
+      "test_id": "notice-model-failed"
+    },
+    {
+      "key": "common.stop",
+      "en": "Stop",
+      "ko": "중지",
+      "test_id": "common-stop"
+    },
+    {
+      "key": "common.remove",
+      "en": "Remove",
+      "ko": "제거",
+      "test_id": "common-remove"
+    },
+    {
+      "key": "common.disconnect",
+      "en": "Disconnect",
+      "ko": "연결 해제",
+      "test_id": "common-disconnect"
+    },
+    {
+      "key": "feedback.success",
+      "en": "Done",
+      "ko": "완료",
+      "test_id": "feedback-success"
+    },
+    {
+      "key": "feedback.error",
+      "en": "Failed",
+      "ko": "실패",
+      "test_id": "feedback-error"
+    },
+    {
+      "key": "time.now",
+      "en": "just now",
+      "ko": "방금",
+      "test_id": "time-now"
+    },
+    {
+      "key": "gallery.buttons.feedback",
+      "en": "Save",
+      "ko": "저장",
+      "test_id": "gallery-buttons-feedback"
+    },
+    {
+      "key": "gallery.buttons.feedback_fail",
+      "en": "Save and fail",
+      "ko": "저장 실패 예시",
+      "test_id": "gallery-buttons-feedback-fail"
+    },
+    {
+      "key": "gallery.buttons.ghost",
+      "en": "Ghost",
+      "ko": "고스트",
+      "test_id": "gallery-buttons-ghost"
+    },
+    {
+      "key": "gallery.buttons.disabled",
+      "en": "Disabled",
+      "ko": "비활성",
+      "test_id": "gallery-buttons-disabled"
+    },
+    {
+      "key": "gallery.buttons.verbs",
+      "en": "Destructive and stop actions",
+      "ko": "삭제와 중지 동작",
+      "test_id": "gallery-buttons-verbs"
+    },
+    {
+      "key": "gallery.confirm.title",
+      "en": "Remove this sample?",
+      "ko": "이 샘플을 제거할까요?",
+      "test_id": "gallery-confirm-title"
+    },
+    {
+      "key": "gallery.confirm.body",
+      "en": "The sample row is removed from this page only.",
+      "ko": "샘플 행은 이 페이지에서만 제거됩니다.",
+      "test_id": "gallery-confirm-body"
+    },
+    {
+      "key": "gallery.confirm.result",
+      "en": "Last answer: {answer}",
+      "ko": "마지막 응답: {answer}",
+      "test_id": "gallery-confirm-result"
+    },
+    {
+      "key": "gallery.confirm.confirmed",
+      "en": "confirmed",
+      "ko": "확인함",
+      "test_id": "gallery-confirm-confirmed"
+    },
+    {
+      "key": "gallery.confirm.cancelled",
+      "en": "cancelled",
+      "ko": "취소함",
+      "test_id": "gallery-confirm-cancelled"
+    },
+    {
+      "key": "gallery.confirm.none",
+      "en": "none yet",
+      "ko": "아직 없음",
+      "test_id": "gallery-confirm-none"
+    },
+    {
+      "key": "gallery.field.empty",
+      "en": "Display name",
+      "ko": "표시 이름",
+      "test_id": "gallery-field-empty"
+    },
+    {
+      "key": "gallery.field.placeholder",
+      "en": "Optional",
+      "ko": "선택 사항",
+      "test_id": "gallery-field-placeholder"
+    },
+    {
+      "key": "gallery.field.disabled",
+      "en": "Read-only field",
+      "ko": "읽기 전용 필드",
+      "test_id": "gallery-field-disabled"
+    },
+    {
+      "key": "gallery.toggle",
+      "en": "Sample switch",
+      "ko": "샘플 스위치",
+      "test_id": "gallery-toggle"
+    },
+    {
+      "key": "gallery.dialog.sizes",
+      "en": "Dialog sizes",
+      "ko": "다이얼로그 크기",
+      "test_id": "gallery-dialog-sizes"
+    },
+    {
+      "key": "gallery.dialog.small",
+      "en": "Small",
+      "ko": "작게",
+      "test_id": "gallery-dialog-small"
+    },
+    {
+      "key": "gallery.dialog.medium",
+      "en": "Medium",
+      "ko": "보통",
+      "test_id": "gallery-dialog-medium"
+    },
+    {
+      "key": "gallery.dialog.large",
+      "en": "Large",
+      "ko": "크게",
+      "test_id": "gallery-dialog-large"
+    },
+    {
+      "key": "gallery.dialog.fullscreen",
+      "en": "Fullscreen",
+      "ko": "전체 화면",
+      "test_id": "gallery-dialog-fullscreen"
+    },
+    {
+      "key": "gallery.dialog.sample_title",
+      "en": "Sample dialog",
+      "ko": "샘플 다이얼로그",
+      "test_id": "gallery-dialog-sample-title"
+    },
+    {
+      "key": "gallery.dialog.tabs",
+      "en": "Dialog sections",
+      "ko": "다이얼로그 섹션",
+      "test_id": "gallery-dialog-tabs"
+    },
+    {
+      "key": "gallery.dialog.tab_overview",
+      "en": "Overview",
+      "ko": "개요",
+      "test_id": "gallery-dialog-tab-overview"
+    },
+    {
+      "key": "gallery.dialog.tab_details",
+      "en": "Details",
+      "ko": "세부 정보",
+      "test_id": "gallery-dialog-tab-details"
+    },
+    {
+      "key": "gallery.dialog.body",
+      "en": "The body scrolls on its own; the title, the tabs and the footer stay in place.",
+      "ko": "본문만 스크롤되고 제목, 탭, 바닥글은 제자리에 있습니다.",
+      "test_id": "gallery-dialog-body"
+    },
+    {
+      "key": "gallery.dialog.details",
+      "en": "Paragraph {index} of the scrolling body.",
+      "ko": "스크롤되는 본문의 {index}번째 문단입니다.",
+      "test_id": "gallery-dialog-details"
+    },
+    {
+      "key": "gallery.notices.title",
+      "en": "Notices",
+      "ko": "알림",
+      "test_id": "gallery-notices-title"
+    },
+    {
+      "key": "gallery.notices.info",
+      "en": "A new revision is available",
+      "ko": "새 리비전이 있습니다",
+      "test_id": "gallery-notices-info"
+    },
+    {
+      "key": "gallery.notices.info_body",
+      "en": "Refresh to read the latest server state.",
+      "ko": "새로고침하면 최신 서버 상태를 읽습니다.",
+      "test_id": "gallery-notices-info-body"
+    },
+    {
+      "key": "gallery.notices.warning",
+      "en": "The server restarts for this setting",
+      "ko": "이 설정은 서버를 다시 시작해야 합니다",
+      "test_id": "gallery-notices-warning"
+    },
+    {
+      "key": "gallery.notices.warning_body",
+      "en": "Running models stop while it restarts.",
+      "ko": "다시 시작하는 동안 실행 중인 모델이 중지됩니다.",
+      "test_id": "gallery-notices-warning-body"
+    },
+    {
+      "key": "gallery.notices.success",
+      "en": "Settings applied",
+      "ko": "설정을 적용했습니다",
+      "test_id": "gallery-notices-success"
+    },
+    {
+      "key": "gallery.notices.success_body",
+      "en": "The running model uses the new values from the next request.",
+      "ko": "실행 중인 모델은 다음 요청부터 새 값을 사용합니다.",
+      "test_id": "gallery-notices-success-body"
+    },
+    {
+      "key": "gallery.notices.toast",
+      "en": "Show a toast",
+      "ko": "토스트 표시",
+      "test_id": "gallery-notices-toast"
+    },
+    {
+      "key": "gallery.notices.toast_progress",
+      "en": "Show a progress toast",
+      "ko": "진행 토스트 표시",
+      "test_id": "gallery-notices-toast-progress"
+    },
+    {
+      "key": "gallery.notices.toast_title",
+      "en": "Sample notice {index}",
+      "ko": "샘플 알림 {index}",
+      "test_id": "gallery-notices-toast-title"
+    },
+    {
+      "key": "gallery.figures.title",
+      "en": "Figures and time",
+      "ko": "수치와 시간",
+      "test_id": "gallery-figures-title"
+    },
+    {
+      "key": "gallery.figures.summary_models",
+      "en": "models",
+      "ko": "모델",
+      "test_id": "gallery-figures-summary-models"
+    },
+    {
+      "key": "gallery.figures.summary_running",
+      "en": "running",
+      "ko": "실행 중",
+      "test_id": "gallery-figures-summary-running"
+    },
+    {
+      "key": "gallery.figures.summary_failed",
+      "en": "failed",
+      "ko": "실패",
+      "test_id": "gallery-figures-summary-failed"
+    },
+    {
+      "key": "gallery.figures.summary_label",
+      "en": "Sample model counts",
+      "ko": "샘플 모델 수",
+      "test_id": "gallery-figures-summary-label"
+    },
+    {
+      "key": "gallery.figures.cards_label",
+      "en": "Sample measurements",
+      "ko": "샘플 측정값",
+      "test_id": "gallery-figures-cards-label"
+    },
+    {
+      "key": "gallery.figures.count",
+      "en": "Conversations",
+      "ko": "대화",
+      "test_id": "gallery-figures-count"
+    },
+    {
+      "key": "gallery.figures.count_label",
+      "en": "{count} conversations",
+      "ko": "대화 {count}개",
+      "test_id": "gallery-figures-count-label"
+    },
+    {
+      "key": "gallery.figures.relative",
+      "en": "Relative, in a list",
+      "ko": "목록용 상대 시간",
+      "test_id": "gallery-figures-relative"
+    },
+    {
+      "key": "gallery.figures.exact",
+      "en": "Exact",
+      "ko": "정확한 시간",
+      "test_id": "gallery-figures-exact"
+    },
+    {
+      "key": "gallery.figures.rows",
+      "en": "Typed table rows",
+      "ko": "형식 지정 표 행",
+      "test_id": "gallery-figures-rows"
     }
   ]
 }

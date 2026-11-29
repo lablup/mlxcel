@@ -396,8 +396,10 @@ available on the deployment host, not only the runtime libraries:
   Headers for Runtime Compilation"), so a host without the toolkit, such as a
   slim container image, should need just the headers in
   [`scripts/ci/nvrtc_header_allowlist.txt`](../scripts/ci/nvrtc_header_allowlist.txt)
-  in a directory `$CUDA_HOME/include`. That is compile-checked (below); a run
-  of the binaries with only those headers present has not been done yet. The
+  in a directory `$CUDA_HOME/include`. That is compile-checked (below), and the
+  [CUDA container image](#cuda-container-image) ships only those headers: a
+  cold-cache Qwen3 run in it opened the same 11 and nothing else from the
+  toolkit ([record](benchmark_results/docker-cuda-smoke-gb10-2026-11-29.md)). The
   kernels no longer need `cuda_runtime.h`, `cooperative_groups.h`,
   `math_constants.h` or `mma.h`, which are not on that list. `scripts/ci/check_nvrtc_headers.py` compiles
   every JIT kernel source against the listed headers alone and runs in the
@@ -474,6 +476,33 @@ Since lablup/mlxcel#2797 `mlxcel` and `mlxcel-server` on Windows use `.cache\mlx
 A `..` in `MLX_PTX_CACHE_DIR` is resolved before any directory is created. A cache entry (`.ptx` or `.txt`) is used only if it is a regular file, not a symlink, owned by you or by root with no group or other write access; otherwise the kernel is compiled again and the entry is replaced. Entries that an earlier release wrote under a `umask` of `002` are therefore recompiled once.
 
 Entries from the earlier flat layout directly under the cache root are no longer read. Publish temporaries are created with `O_EXCL` and `O_NOFOLLOW`, and ones older than an hour are swept.
+
+### CUDA container image
+
+[`docker/Dockerfile.cuda`](../docker/Dockerfile.cuda) builds an image of the release binaries for `linux/amd64` and `linux/arm64`.
+
+The release workflow publishes it to `ghcr.io/lablup/mlxcel` for every release whose tag has the Dockerfile and publish scripts (older tags are skipped with a notice) and only when both Linux CUDA builds succeed, even if an unrelated job failed, as one manifest list holding both platforms: `vX.Y.Z-cuda13` (runtime) and `vX.Y.Z-cuda13-debug`. A stable `vX.Y.Z` full release also moves `vX.Y-cuda13`, `latest-cuda13` and their `-debug` twins, but only after both images and attestations are pushed and only if it is still the newest of its line (or overall) when the move happens, so an older release that finishes last leaves them alone; prereleases (any `-suffix`) and manual workflow runs never move them. Each image carries BuildKit SBOM and provenance attestations plus a GitHub build provenance attestation, which `gh attestation verify oci://ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13 --repo lablup/mlxcel` checks. To build it yourself:
+
+```bash
+docker buildx build -f docker/Dockerfile.cuda --platform linux/arm64 \
+  --build-arg MLXCEL_VERSION=vX.Y.Z --target runtime -t mlxcel:cuda13 --load .
+docker run --rm --gpus all -p 127.0.0.1:8080:8080 \
+  -v mlxcel-models:/models -v mlxcel-cache:/cache \
+  mlxcel:cuda13 -m mlx-community/Qwen3-4B-4bit
+docker run --rm --gpus all -v mlxcel-models:/models -v mlxcel-cache:/cache \
+  --entrypoint mlxcel mlxcel:cuda13 generate -m mlx-community/Qwen3-4B-4bit -p Hello -n 20
+```
+
+- `runtime` (the default) is a chiseled Ubuntu rootfs with no shell or package manager. It holds `/opt/mlxcel/{bin,include,lib,share}` (`share` has `LICENSE`, `NOTICE`, `cuda-packages.txt` and the OpenBLAS `copyright` files), the shared libraries the binaries load, and in `/usr/local/cuda/include` exactly the headers in [`scripts/ci/nvrtc_header_allowlist.txt`](../scripts/ci/nvrtc_header_allowlist.txt); the build fails if any other file lands there. The CUDA and cuDNN files come from NVIDIA's CUDA apt repository, and `/opt/mlxcel/share/cuda-packages.txt` lists their versions. See [`NOTICE`](../NOTICE) for the terms they are distributed under.
+- `debug` is the `nvidia/cuda` `cudnn-devel` image with the same binaries, user, environment and entrypoint, plus a shell and the full toolkit.
+- The Ubuntu release and CUDA version follow the release runners: arm64 uses Ubuntu 24.04 with CUDA 13.0, amd64 uses Ubuntu 26.04 with CUDA 13.5, because the x86_64 v0.9.0 beta binaries need glibc 2.43 and are built with CUDA 13.5. Override them with `ARM64_UBUNTU_VERSION`, `ARM64_CUDA_VERSION`, `AMD64_UBUNTU_VERSION` and `AMD64_CUDA_VERSION`; the patch level of the CUDA version pins only the `debug` base image, while `runtime` takes the newest packages of that CUDA minor and the cuDNN version in `CUDNN_VERSION`. `CHISEL_VERSION` and `MLXCEL_RELEASE_URL` are also build arguments; the build stops, naming the symbol version, if a binary needs a newer glibc or libstdc++ than the chosen release has.
+- The server has no API key by default, so the example publishes the port on loopback only. Before exposing it on another interface, set `LLAMA_API_KEY` or mount a key file and pass `--api-key-file`.
+- The example lets the server download the model into the `/models` volume. The validation run bind-mounted an existing checkpoint instead, so an in-container download has not been measured.
+- `--build-arg MLXCEL_SOURCE=local --build-context mlxcel-dist=<dir>` takes the two zips and their `.sha256` files from `<dir>` instead of the GitHub release.
+- The container runs as uid and gid 65532 with `HOME=/cache`, listens on `0.0.0.0:8080`, and reads models from `/models` (`MLXCEL_MODELS_DIR`). Compiled kernels go to `/cache/mlxcel` (`MLXCEL_CACHE_DIR`) with `MLXCEL_CACHE_TRUSTED_ROOT=/cache`, so a named volume, a bind-mounted directory owned by 65532 (`chown 65532:65532`, mode `0700`), or one group-owned by 65532 with mode `2775` keeps the kernel cache across starts. A `0777` bind (as in the validation record) also keeps the kernel cache, because the trusted root only waives the checks on `/cache` itself and the directories and entries below it are still owner-checked, but avoid it on a host with other users: `/cache` is also `HOME`, and the model resolver reads the HuggingFace cache at `/cache/.cache/huggingface/hub` without owner checks and before the `/models` store, so another host uid could plant a snapshot there that `-m <owner>/<name>` loads in place of the model in `/models`.
+- `docker stop` sends SIGTERM; the server drains for `--shutdown-timeout` (default 30 s) and exits 0.
+- Readiness: with `-m`, the server binds its port only after the model is loaded and warmed up, so `GET /health` first fails to connect and then returns 200. It returns 503 `Loading model` only while the listener is up and no model is loaded. The image has no shell or HTTP client, so it declares no `HEALTHCHECK`; probe `/health` from outside (a Kubernetes `httpGet` probe, for example).
+- To run the image on Kubernetes, see the Helm chart in [`charts/mlxcel`](../charts/mlxcel/README.md).
 
 ### C++ ISA baseline (`MLXCEL_CXX_MARCH`)
 

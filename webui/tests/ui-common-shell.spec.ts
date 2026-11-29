@@ -179,7 +179,7 @@ async function columnMetrics(page: Page): Promise<{ left: number; right: number;
       right: box.right - Number.parseFloat(style.paddingRight) - content.right,
       column: column.scrollWidth - column.clientWidth,
       route: route.scrollWidth - route.clientWidth,
-      document: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      document: Math.max(document.documentElement.scrollWidth - document.documentElement.clientWidth, ...['.app-shell', '.app-shell [role="main"]'].map((selector) => ((box) => box === null ? 0 : box.scrollWidth - box.clientWidth)(document.querySelector(selector)))),
       width: inner.width,
     };
   });

@@ -1,0 +1,12 @@
+# Download a pinned revision with a token from an existing Secret.
+model:
+  name: mlx-community/Qwen3-4B-4bit
+  source: hf
+  revision: main
+  hfToken:
+    existingSecret: hf-token
+    key: HF_TOKEN
+  download:
+    extraEnv:
+      - name: HF_ENDPOINT
+        value: https://huggingface.co

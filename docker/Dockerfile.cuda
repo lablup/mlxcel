@@ -1,0 +1,331 @@
+# Copyright 2025-2026 Lablup Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# CUDA container image with mlxcel and mlxcel-server (issue #3484).
+#
+#   docker buildx build -f docker/Dockerfile.cuda \
+#     --platform linux/amd64,linux/arm64 \
+#     --build-arg MLXCEL_VERSION=v0.8.1 --target runtime -t mlxcel:cuda13 .
+#
+# Targets:
+#   runtime (default, last stage): Ubuntu chiseled rootfs, no shell, no
+#     package manager. Carries /opt/mlxcel, the CUDA toolkit headers NVRTC
+#     needs at run time and exactly the shared libraries the binaries load.
+#   debug: the nvidia/cuda cudnn-devel image with the same /opt/mlxcel, user,
+#     environment, volumes and entrypoint, plus a shell.
+#
+# Binaries come from the GitHub release named by MLXCEL_VERSION (both zips,
+# each checked against its .sha256). MLXCEL_SOURCE=local takes the same four
+# files (zips and .sha256) from a build context named mlxcel-dist instead, for
+# images of an unreleased build:
+#   --build-arg MLXCEL_SOURCE=local --build-context mlxcel-dist=<dir>
+#
+# Every RUN executes on the build machine (--platform=$BUILDPLATFORM) and the
+# target-architecture stages are only copied from, so a cross build such as
+# linux/amd64 on an arm64 host needs no emulation. That is why the download,
+# chisel and library steps run in an Ubuntu tools stage of the build
+# architecture rather than in the cudnn-devel image, and why libraries are
+# found with readelf instead of ldd (docker/collect-runtime-libs.sh).
+#
+# Where the NVIDIA files come from. The runtime target takes the CUDA and
+# cuDNN libraries and the CUDA headers from NVIDIA's CUDA apt repository
+# (developer.download.nvidia.com/compute/cuda/repos), whose packages are
+# covered by the CUDA EULA and the cuDNN license, and unpacks them without
+# installing. It copies nothing out of an nvidia/cuda image: those images are
+# under the NVIDIA Deep Learning Container License, which allows a derived
+# container only when it includes the entire container (1.c) and forbids
+# distributing portions of it (4.c). The debug target is the whole
+# cudnn-devel image plus mlxcel, which is the case 1.c describes. See NOTICE.
+#
+# The runtime base is a chiseled Ubuntu rootfs whose release follows the glibc
+# the release binaries need, per architecture:
+#   arm64: the build-linux-cuda job (GB10 runner, Ubuntu 24.04) links against
+#     CUDA 13.0 ("release 13.0" in the v0.9.0-beta.3 binary) and needs at most
+#     GLIBC_2.39, so Ubuntu 24.04 with CUDA 13.0.
+#   amd64: the build-linux-x86_64-cuda job moved to an Ubuntu 26.04 runner with
+#     CUDA 13.5 ("release 13.5" in the v0.9.0-beta.3 binary) and GCC 15.2, and
+#     its binaries need GLIBC_2.43 (math symbols such as log10f), so Ubuntu
+#     26.04 with CUDA 13.5. v0.8.1 and older x86_64 releases need only
+#     GLIBC_2.39 and also run on it.
+# gcr.io/distroless/cc-debian12 (glibc 2.36) and cc-debian13 (2.41) are too
+# old for the amd64 binaries. collect-runtime-libs.sh fails the build, naming
+# the symbol version, when a binary needs a newer glibc or libstdc++ than the
+# chosen release has.
+
+ARG AMD64_CUDA_VERSION=13.5.0
+ARG AMD64_UBUNTU_VERSION=26.04
+ARG ARM64_CUDA_VERSION=13.0.2
+ARG ARM64_UBUNTU_VERSION=24.04
+# cuDNN 9 for CUDA 13, as the libcudnn9-cuda-13 package version. Validated on
+# GB10 (driver 580) with the arm64 defaults.
+ARG CUDNN_VERSION=9.28.1.4-1
+# Fingerprints of the NVIDIA CUDA apt repository signing keys, as shipped in
+# each repository's cuda-keyring_1.1-1_all.deb: ...3BF863CC signs ubuntu2404,
+# ...60DF8A40 signs ubuntu2604. The keyring package is fetched over HTTPS and
+# every key in it must be one of these before apt trusts the repository.
+ARG CUDA_KEYRING_FINGERPRINTS="EB693B3035CD5710E231E123A4B469963BF863CC 14BAFBC7562AD710CA04E69905FBB6DA60DF8A40"
+ARG CHISEL_VERSION=v1.5.1
+ARG MLXCEL_SOURCE=release
+
+# ---------------------------------------------------------------------------
+# Target-architecture CUDA images, the base of the debug target only.
+FROM nvidia/cuda:${AMD64_CUDA_VERSION}-cudnn-devel-ubuntu${AMD64_UBUNTU_VERSION} AS cuda-amd64
+FROM nvidia/cuda:${ARM64_CUDA_VERSION}-cudnn-devel-ubuntu${ARM64_UBUNTU_VERSION} AS cuda-arm64
+FROM cuda-${TARGETARCH} AS cuda
+
+# ---------------------------------------------------------------------------
+# Build-machine tools, on the same Ubuntu release as the target rootfs.
+FROM --platform=$BUILDPLATFORM ubuntu:${AMD64_UBUNTU_VERSION} AS tools-amd64
+FROM --platform=$BUILDPLATFORM ubuntu:${ARM64_UBUNTU_VERSION} AS tools-arm64
+FROM tools-${TARGETARCH} AS tools
+ARG BUILDARCH
+ARG TARGETARCH
+ARG CHISEL_VERSION
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends binutils ca-certificates curl gpg unzip \
+ && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    cd /tmp; \
+    tarball="chisel_${CHISEL_VERSION}_linux_${BUILDARCH}.tar.gz"; \
+    curl -fsSLO "https://github.com/canonical/chisel/releases/download/${CHISEL_VERSION}/${tarball}"; \
+    curl -fsSLO "https://github.com/canonical/chisel/releases/download/${CHISEL_VERSION}/${tarball}.sha384"; \
+    sha384sum -c "${tarball}.sha384"; \
+    tar -xzf "${tarball}" -C /usr/local/bin chisel; \
+    rm -f "${tarball}" "${tarball}.sha384"; \
+    chisel version
+
+# ---------------------------------------------------------------------------
+# CUDA and cuDNN runtime files from NVIDIA's apt repository for the target
+# architecture, unpacked (not installed) into /cuda. The package list is the
+# runtime libraries the binaries load plus the two header packages that hold
+# the allow-listed headers (cuda-cudart-dev, cuda-crt); the assemble stage
+# keeps only the libraries it resolves and the allow-listed headers.
+FROM tools AS cuda-debs
+ARG BUILDARCH
+ARG TARGETARCH
+ARG AMD64_CUDA_VERSION
+ARG ARM64_CUDA_VERSION
+ARG CUDNN_VERSION
+ARG CUDA_KEYRING_FINGERPRINTS
+RUN set -eu; \
+    . /etc/os-release; \
+    case "$TARGETARCH" in \
+      amd64) cuda=$AMD64_CUDA_VERSION; repoarch=x86_64 ;; \
+      arm64) cuda=$ARM64_CUDA_VERSION; repoarch=sbsa ;; \
+      *) echo "error: unsupported TARGETARCH $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    minor=$(echo "$cuda" | cut -d. -f1-2 | tr . -); major=${cuda%%.*}; \
+    repo="https://developer.download.nvidia.com/compute/cuda/repos/ubuntu$(echo "$VERSION_ID" | tr -d .)/${repoarch}"; \
+    key=/usr/share/keyrings/cuda-archive-keyring.gpg; \
+    curl -fsSLo /tmp/cuda-keyring.deb "$repo/cuda-keyring_1.1-1_all.deb"; \
+    dpkg-deb -x /tmp/cuda-keyring.deb /tmp/cuda-keyring; \
+    cp "/tmp/cuda-keyring$key" "$key"; \
+    fprs=$(gpg --show-keys --with-colons "$key" | awk -F: '$1 == "pub" { want = 1 } $1 == "fpr" && want { print $10; want = 0 }'); \
+    [ -n "$fprs" ] || { echo "error: no key in the cuda-keyring package" >&2; exit 1; }; \
+    for fpr in $fprs; do \
+      case " $CUDA_KEYRING_FINGERPRINTS " in *" $fpr "*) ;; \
+        *) echo "error: cuda-keyring key $fpr is not in CUDA_KEYRING_FINGERPRINTS" >&2; exit 1 ;; esac; \
+    done; \
+    if [ "$TARGETARCH" != "$BUILDARCH" ]; then dpkg --add-architecture "$TARGETARCH"; fi; \
+    rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*; \
+    echo "deb [arch=$TARGETARCH signed-by=$key] $repo/ /" > /etc/apt/sources.list.d/cuda.list; \
+    apt-get update; \
+    mkdir -p /debs; cd /debs; \
+    pkgs="libcudnn9-cuda-${major}:${TARGETARCH}=${CUDNN_VERSION}"; \
+    for p in cuda-cudart cuda-nvrtc libcublas libcufft libcusolver libcusparse libnvjitlink cuda-cudart-dev cuda-crt; do \
+      pkgs="$pkgs ${p}-${minor}:${TARGETARCH}"; \
+    done; \
+    apt-get download $pkgs; \
+    mkdir -p /cuda/lib /cuda/cudnn /cuda/include /nvroot; \
+    for deb in *.deb; do \
+      dpkg-deb -W --showformat='${Package} ${Version} ${Architecture}\n' "$deb" >> /cuda/packages.unsorted; \
+      dpkg-deb -x "$deb" /nvroot; \
+    done; \
+    sort /cuda/packages.unsorted > /cuda/packages.txt; rm /cuda/packages.unsorted; \
+    echo "NVIDIA packages (${repo}):"; cat /cuda/packages.txt; \
+    find /nvroot/usr/local -path '*/targets/*/lib/*' -name 'lib*.so*' \( -type f -o -type l \) -exec cp -P {} /cuda/lib/ \; ; \
+    find /nvroot/usr/lib -name 'libcudnn*.so*' \( -type f -o -type l \) -exec cp -P {} /cuda/cudnn/ \; ; \
+    inc=$(find /nvroot/usr/local -type d -path '*/targets/*/include' | head -1); \
+    [ -n "$inc" ] || { echo "error: no CUDA include directory in the packages" >&2; exit 1; }; \
+    cp -a "$inc/." /cuda/include/; \
+    test -e /cuda/lib/libcudart.so.${major}; test -e /cuda/cudnn/libcudnn.so.9; \
+    rm -rf /debs /nvroot /var/lib/apt/lists/*
+
+# ---------------------------------------------------------------------------
+# mlxcel binaries: the release zips, or the same files from a build context.
+FROM scratch AS mlxcel-dist
+
+FROM tools AS dist-release
+ARG MLXCEL_VERSION
+ARG MLXCEL_RELEASE_URL=https://github.com/lablup/mlxcel/releases/download
+ARG TARGETARCH
+RUN set -eu; \
+    if [ -z "${MLXCEL_VERSION:-}" ]; then \
+      echo "error: set --build-arg MLXCEL_VERSION=vX.Y.Z (or MLXCEL_SOURCE=local)" >&2; exit 1; \
+    fi; \
+    case "$TARGETARCH" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; \
+      *) echo "error: unsupported TARGETARCH $TARGETARCH" >&2; exit 1 ;; esac; \
+    mkdir -p /dist; cd /dist; \
+    for asset in "mlxcel-linux-${arch}-cuda13" "mlxcel-server-linux-${arch}-cuda13"; do \
+      curl -fsSLO "${MLXCEL_RELEASE_URL}/${MLXCEL_VERSION}/${asset}.zip"; \
+      curl -fsSLO "${MLXCEL_RELEASE_URL}/${MLXCEL_VERSION}/${asset}.zip.sha256"; \
+    done
+
+FROM tools AS dist-local
+COPY --from=mlxcel-dist / /dist/
+
+FROM dist-${MLXCEL_SOURCE} AS fetch
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; esac; \
+    cd /dist; mkdir -p /opt/mlxcel; \
+    for asset in "mlxcel-linux-${arch}-cuda13" "mlxcel-server-linux-${arch}-cuda13"; do \
+      sha256sum -c "${asset}.zip.sha256"; \
+      unzip -q "${asset}.zip" -d /unpack; \
+      cp -R "/unpack/${asset}/." /opt/mlxcel/; \
+    done; \
+    for f in bin/mlxcel bin/mlxcel-server include/cccl/cuda/std/tuple include/cute/numeric/numeric_types.hpp include/cutlass/cutlass.h; do \
+      test -e "/opt/mlxcel/$f" || { echo "error: /opt/mlxcel/$f missing from the archives" >&2; exit 1; }; \
+    done; \
+    rm -rf /unpack
+
+# ---------------------------------------------------------------------------
+# Runtime rootfs: chiseled Ubuntu plus mlxcel, its libraries and headers.
+FROM tools AS assemble
+ARG BUILDARCH
+ARG TARGETARCH
+# Libraries the binaries open with dlopen(), which readelf cannot see,
+# measured with LD_DEBUG=libs on a cold-cache Qwen3-4B-4bit generation on GB10:
+# libcublas, libnvrtc-builtins and the cuDNN graph, heuristic and engine
+# sub-libraries. All cuDNN sub-libraries are kept because cuDNN loads them
+# per operation, and one model does not reach every operation.
+ARG DLOPEN_LIBS="libcudnn*.so* libnvrtc-builtins.so* libcublas.so*"
+COPY --from=cuda-debs /cuda/lib/ /sysroot/cuda/
+COPY --from=cuda-debs /cuda/cudnn/ /sysroot/cudnn/
+COPY --from=cuda-debs /cuda/include/ /sysroot/cuda-include/
+COPY --from=cuda-debs /cuda/packages.txt /sysroot/cuda-packages.txt
+COPY --from=fetch /opt/mlxcel/ /rootfs/opt/mlxcel/
+COPY docker/collect-runtime-libs.sh /usr/local/bin/collect-runtime-libs
+COPY docker/copy-cuda-headers.sh /usr/local/bin/copy-cuda-headers
+COPY scripts/ci/nvrtc_header_allowlist.txt /usr/local/share/nvrtc_header_allowlist.txt
+COPY LICENSE NOTICE /rootfs/opt/mlxcel/share/
+RUN set -eu; \
+    . /etc/os-release; \
+    chisel cut --arch "$TARGETARCH" --release "ubuntu-${VERSION_ID}" --root /rootfs \
+      base-files_base base-files_release-info base-passwd_data ca-certificates_data \
+      libc6_libs libgcc-s1_libs libssl3t64_libs libstdc++6_libs zlib1g_libs
+# OpenBLAS has no chisel slice: take the target-architecture packages from
+# the Ubuntu archive and unpack them without installing.
+RUN set -eu; \
+    . /etc/os-release; \
+    if [ "$TARGETARCH" != "$BUILDARCH" ]; then \
+      case "$TARGETARCH" in amd64) uri=http://archive.ubuntu.com/ubuntu ;; *) uri=http://ports.ubuntu.com/ubuntu-ports ;; esac; \
+      sed -i "/^Types:/a Architectures: $BUILDARCH" /etc/apt/sources.list.d/ubuntu.sources; \
+      printf 'Types: deb\nURIs: %s\nSuites: %s %s-updates %s-security\nComponents: main universe\nArchitectures: %s\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' \
+        "$uri" "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" "$TARGETARCH" \
+        > /etc/apt/sources.list.d/target.sources; \
+      dpkg --add-architecture "$TARGETARCH"; \
+    fi; \
+    apt-get update; \
+    mkdir -p /debs /blasroot /sysroot/blas; cd /debs; \
+    apt-get download "libopenblas0-pthread:$TARGETARCH" "libgfortran5:$TARGETARCH"; \
+    apt-get download "libquadmath0:$TARGETARCH" 2>/dev/null || true; \
+    for deb in *.deb; do dpkg-deb -x "$deb" /blasroot; done; \
+    find /blasroot/usr/lib -name '*.so*' \( -type f -o -type l \) -exec cp -P {} /sysroot/blas/ \; ; \
+    for deb in *.deb; do \
+      pkg=$(dpkg-deb -f "$deb" Package); \
+      mkdir -p "/sysroot/blas-doc/$pkg"; \
+      if [ -f "/blasroot/usr/share/doc/$pkg/copyright" ]; then \
+        cp "/blasroot/usr/share/doc/$pkg/copyright" "/sysroot/blas-doc/$pkg/"; \
+      else \
+        apt-get download "$(dpkg-deb -f "$deb" Source | cut -d' ' -f1)-base:$TARGETARCH" 2>/dev/null || true; \
+        for b in *-base_*.deb; do [ -e "$b" ] && dpkg-deb -x "$b" /baseroot; done; \
+        for c in /baseroot/usr/share/doc/*/copyright; do [ -f "$c" ] && cp "$c" "/sysroot/blas-doc/$pkg/"; break; done; \
+        [ -f "/sysroot/blas-doc/$pkg/copyright" ] || { echo "error: no copyright file for $pkg" >&2; exit 1; }; \
+      fi; \
+    done; \
+    rm -rf /var/lib/apt/lists/* /debs
+RUN set -eu; \
+    case "$TARGETARCH" in amd64) multiarch=x86_64-linux-gnu ;; arm64) multiarch=aarch64-linux-gnu ;; esac; \
+    DLOPEN_LIBS="$DLOPEN_LIBS" collect-runtime-libs /rootfs "$multiarch" \
+      /sysroot/cuda /sysroot/cudnn /sysroot/blas \
+      /rootfs/opt/mlxcel/bin/mlxcel /rootfs/opt/mlxcel/bin/mlxcel-server; \
+    # The CUDA headers NVRTC may read: exactly the allow-list the JIT sources
+    # are held to (issue #3538), and the build fails on any other file there.
+    copy-cuda-headers /usr/local/share/nvrtc_header_allowlist.txt \
+      /sysroot/cuda-include /rootfs/usr/local/cuda/include; \
+    mkdir -p /rootfs/opt/mlxcel/share; \
+    cp /sysroot/cuda-packages.txt /rootfs/opt/mlxcel/share/cuda-packages.txt; \
+    mkdir -p /rootfs/opt/mlxcel/share/copyright; cp -R /sysroot/blas-doc/. /rootfs/opt/mlxcel/share/copyright/; \
+    printf 'mlxcel:x:65532:65532:mlxcel:/cache:/nonexistent\n' >> /rootfs/etc/passwd; \
+    printf 'mlxcel:x:65532:\n' >> /rootfs/etc/group; \
+    printf 'passwd: files\ngroup: files\n' > /rootfs/etc/nsswitch.conf; \
+    mkdir -p /rootfs/cache /rootfs/models /rootfs/tmp; \
+    chown 65532:65532 /rootfs/cache /rootfs/models; \
+    chmod 0700 /rootfs/cache; chmod 0755 /rootfs/models; chmod 1777 /rootfs/tmp; \
+    rm -rf /sysroot; \
+    copy-cuda-headers --check /usr/local/share/nvrtc_header_allowlist.txt /rootfs/usr/local/cuda/include
+# The debug image keeps the devel image's account files and adds the same
+# 65532 user and group to them. A stage of its own, so building the runtime
+# target never pulls the devel image.
+FROM assemble AS debug-assemble
+COPY --from=cuda /etc/passwd /etc/group /debug-root/etc/
+RUN set -eu; \
+    printf 'mlxcel:x:65532:65532:mlxcel:/cache:/usr/sbin/nologin\n' >> /debug-root/etc/passwd; \
+    printf 'mlxcel:x:65532:\n' >> /debug-root/etc/group; \
+    cp -a /rootfs/cache /rootfs/models /debug-root/; \
+    mkdir -p /debug-root/opt/mlxcel; cp -a /rootfs/opt/mlxcel/lib /rootfs/opt/mlxcel/share /debug-root/opt/mlxcel/; \
+    rm /debug-root/opt/mlxcel/share/cuda-packages.txt
+
+# ---------------------------------------------------------------------------
+FROM cuda AS debug
+COPY --from=fetch /opt/mlxcel/ /opt/mlxcel/
+COPY --from=debug-assemble /debug-root/ /
+ENV PATH=/opt/mlxcel/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    LD_LIBRARY_PATH=/opt/mlxcel/lib:/usr/local/cuda/lib64 \
+    CUDA_HOME=/usr/local/cuda \
+    HOME=/cache \
+    LLAMA_ARG_HOST=0.0.0.0 \
+    LLAMA_ARG_PORT=8080 \
+    MLXCEL_MODELS_DIR=/models \
+    MLXCEL_CACHE_DIR=/cache/mlxcel \
+    MLXCEL_CACHE_TRUSTED_ROOT=/cache \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+USER 65532:65532
+EXPOSE 8080
+VOLUME ["/models", "/cache"]
+ENTRYPOINT ["mlxcel-server"]
+CMD []
+
+# ---------------------------------------------------------------------------
+FROM scratch AS runtime
+COPY --from=assemble /rootfs/ /
+# MLXCEL_CACHE_DIR sits one level below the trusted root so the model store
+# and cuda-ptx do not share the root other uids may write (#3503).
+ENV PATH=/opt/mlxcel/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    LD_LIBRARY_PATH=/opt/mlxcel/lib:/usr/local/cuda/lib64 \
+    CUDA_HOME=/usr/local/cuda \
+    HOME=/cache \
+    LLAMA_ARG_HOST=0.0.0.0 \
+    LLAMA_ARG_PORT=8080 \
+    MLXCEL_MODELS_DIR=/models \
+    MLXCEL_CACHE_DIR=/cache/mlxcel \
+    MLXCEL_CACHE_TRUSTED_ROOT=/cache \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+USER 65532:65532
+EXPOSE 8080
+VOLUME ["/models", "/cache"]
+ENTRYPOINT ["mlxcel-server"]

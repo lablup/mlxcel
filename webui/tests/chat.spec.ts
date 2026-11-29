@@ -2,7 +2,7 @@ import { expect, test, type Locator, type Page } from '@playwright/test';
 import catalog from '../../tests/fixtures/webui/examples/catalog.page.json' with { type: 'json' };
 import bootstrap from '../../tests/fixtures/webui/examples/bootstrap.model-free.json' with { type: 'json' };
 import runtime from '../../tests/fixtures/webui/examples/runtime.snapshot.json' with { type: 'json' };
-import { bootProduct, browserStorageDump, installMockApi, loginWithMockApi, productVariants, readyCatalog, type CatalogPage } from './browser-fixtures';
+import { bootProduct, browserStorageDump, installMockApi, loginWithMockApi, productVariants, readyCatalog, revealHeaderActions, type CatalogPage } from './browser-fixtures';
 import { expectAxeClean, expectSafeLayout } from './browser-assertions';
 import { fixtureString, localizedPair, type FixtureLocale } from './strings-fixture';
 
@@ -90,17 +90,17 @@ for (const width of [1440, 390]) {
     expect(sides.userEnd).toBeLessThan(32); expect(sides.userStart).toBeGreaterThan(64); expect(sides.assistantStart).toBeLessThan(32);
     await expectAxeClean(page);await expectSafeLayout(page);
     expect(await browserStorageDump(page)).not.toContain('안녕하세요');
-    // Conversation settings, next-turn parameters and local history sit behind one header control.
+    // Conversation-scoped tools are icon-only header buttons: Parameters (system prompt and
+    // next-turn overrides) and local history, each a sized dialog.
     const settings = page.getByRole('button',{name:text('chat.settings.title'),exact:true});
+    await revealHeaderActions(page);
     await settings.click();
     const drawer = page.getByTestId('chat-settings-drawer');
     await expect(drawer).toBeVisible(); await settled(drawer);
-    for (const key of ['chat.settings.summary', 'chat.params.summary', 'chat.privacy.summary']) await expect(drawer.getByRole('heading',{name:text(key),exact:true})).toBeVisible();
-    await expect(drawer.getByLabel(text('chat.settings.name'),{exact:true})).toBeVisible();
+    for (const key of ['chat.settings.summary', 'chat.params.summary']) await expect(drawer.getByRole('heading',{name:text(key),exact:true})).toBeVisible();
     await expect(drawer.getByLabel(text('chat.settings.system_prompt'),{exact:true})).toBeVisible();
     await expect(drawer.getByLabel(text('chat.params.field',{name:'max_tokens'}),{exact:true})).toBeVisible();
-    await expect(drawer.getByRole('checkbox',{name:text('chat.privacy.save'),exact:true})).toBeVisible();
-    if (locale === 'ko') for (const key of ['chat.intro', 'chat.params.summary', 'chat.privacy.summary']) {
+    if (locale === 'ko') for (const key of ['chat.intro', 'chat.params.summary']) {
       const { shown, hidden } = localizedPair(locale, key);
       await expect(page.getByText(shown, {exact:true}).first()).toBeVisible();
       await expect(page.getByText(hidden, {exact:true})).toHaveCount(0);
@@ -108,6 +108,16 @@ for (const width of [1440, 390]) {
     await expectAxeClean(page);await expectSafeLayout(page);
     await page.keyboard.press('Escape');
     await expect(drawer).toBeHidden(); await expect(settings).toBeFocused();
+    const privacyTool = page.getByRole('button',{name:text('chat.privacy.summary'),exact:true});
+    await revealHeaderActions(page);
+    await privacyTool.click();
+    const privacy = page.getByTestId('chat-privacy-dialog');
+    await expect(privacy).toBeVisible(); await settled(privacy);
+    await expect(privacy.getByRole('heading',{name:text('chat.privacy.summary'),exact:true})).toBeVisible();
+    await expect(privacy.getByRole('checkbox',{name:text('chat.privacy.save'),exact:true})).toBeVisible();
+    await expectAxeClean(page);await expectSafeLayout(page);
+    await page.keyboard.press('Escape');
+    await expect(privacy).toBeHidden(); await expect(privacyTool).toBeFocused();
     // No disclosure is left in the conversation column; only a message's own reasoning.
     await expect(page.locator('.chat-screen details:not(.chat-reasoning)')).toHaveCount(0);
     // Edit asks through the design-system dialog; Escape keeps the turn and returns focus.
@@ -118,24 +128,33 @@ for (const width of [1440, 390]) {
     await expect(editDialog).toBeVisible(); await expect(editDialog).toContainText(text('chat.transcript.edit.confirm.body'));
     await page.keyboard.press('Escape');
     await expect(editDialog).toBeHidden(); await expect(edit).toBeFocused(); await expect(page.locator('.chat-turn')).toHaveCount(1);
+    // The response's overflow menu holds its details; the menu is a popover anchored to its trigger.
+    await page.getByRole('button',{name:text('chat.message.more_response'),exact:true}).click();
+    await page.getByRole('menuitem',{name:text('chat.transcript.details_show'),exact:true}).click();
+    await expect(page.getByRole('region',{name:text('chat.transcript.details'),exact:true})).toBeVisible();
+    await expectAxeClean(page);await expectSafeLayout(page);
     await testInfo.attach(`chat-${width}.png`,{body:await page.screenshot({fullPage:true}),contentType:'image/png'});
-    await page.getByRole('button',{name:text('chat.new_conversation'),exact:true}).click();
+    // Conversation navigation lives in the list. A workspace shows both panes from 961 px and
+    // one at a time below it, switched from the conversation header and back on selection.
+    const listPane = page.getByRole('navigation',{name:text('chat.list.label'),exact:true});
+    if (width === 390) {
+      await expect(listPane).toBeHidden();
+      await page.getByRole('button',{name:text('chat.list.open'),exact:true}).click();
+      await expect(listPane).toBeVisible();
+      await expect(page.getByRole('textbox',{name:text('chat.composer.label'),exact:true})).toBeHidden();
+    }
+    await listPane.getByRole('button',{name:text('chat.new_conversation'),exact:true}).click();
+    await expect(composer).toBeVisible();
     await expect(composer).toBeEnabled();
     await expect(page.locator('.chat-turn')).toHaveCount(0);
-    // Switching back is one click in the list: a pane beside the conversation from 961 px,
-    // a Drawer opened from the header below it, which closes on selection.
     if (width === 390) {
-      await expect(page.getByRole('navigation',{name:text('chat.list.label'),exact:true})).toHaveCount(0);
+      await expect(composer).toBeFocused();
       await page.getByRole('button',{name:text('chat.list.open'),exact:true}).click();
-      const listDrawer = page.getByTestId('chat-list-drawer');
-      await expect(listDrawer).toBeVisible(); await settled(listDrawer);
       await expectAxeClean(page); await expectSafeLayout(page);
       await testInfo.attach('chat-390-list.png',{body:await page.screenshot(),contentType:'image/png'});
-      await listDrawer.locator('button.chat-row-select').nth(1).click();
-      await expect(listDrawer).toBeHidden();
-    } else {
-      await page.getByRole('navigation',{name:text('chat.list.label'),exact:true}).locator('button.chat-row-select').nth(1).click();
     }
+    await listPane.locator('button.chat-row-select').nth(1).click();
+    await expect(composer).toBeVisible();
     await expect(page.locator('.chat-turn')).toHaveCount(1);
     await expect(page.locator('button.chat-row-select[aria-current="true"]')).toContainText('안녕하세요');
     // At 1440 the pointer still rests on the row it just selected: a hovered current row keeps
@@ -176,16 +195,16 @@ test('chat picker lists the Ready chat model first and loads only after a confir
   await expect(options.nth(0)).toHaveText('Select a model');
   // An option is named by its label, then its state description.
   await expect(options.nth(1)).toHaveAccessibleName('alpha Ready to chat');
-  await expect(options.nth(2)).toHaveAccessibleName('able-unloaded Not loaded');
+  await expect(options.nth(2)).toHaveAccessibleName('able-unloaded Not running');
   await options.nth(2).click();
   await expect(page.getByTestId('chat-load')).toBeVisible();
-  await expect(page.getByTestId('chat-model-status')).toHaveText('Not loaded. Load it to chat; selecting a model never loads it.');
+  await expect(page.getByTestId('chat-model-status')).toHaveText('Not running. Run it to chat; selecting a model never runs it.');
   expect(posts).toEqual([]);
   await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
   await page.getByTestId('chat-load').click();
   const dialog = page.getByTestId('chat-load-dialog');
   await expect(dialog).toBeVisible();
-  await expect(dialog).toContainText('Load able-unloaded?');
+  await expect(dialog).toContainText('Run able-unloaded?');
   expect(posts).toEqual([]);
   await expectAxeClean(page);
   await page.getByTestId('chat-load-dialog-confirm').click();
@@ -215,9 +234,9 @@ test('chat streaming status counts elapsed seconds until the answer arrives', as
     await expect(status).toHaveText(/^Generating · [0-9]+ s$/);
     await expect(status).toHaveText(/^Generating · [2-9] s$/, { timeout: 6000 });
     await expect(page.getByRole('button', { name: 'Stop', exact: true })).toBeEnabled();
-    // The settings drawer's trailing controls are disabled while the answer streams; Tab
-    // must still cycle inside the modal drawer rather than reach the page behind it.
-    await page.getByRole('button', { name: 'Chat settings', exact: true }).click();
+    // The Parameters dialog's leading controls are disabled while the answer streams; Tab
+    // must still cycle inside the modal dialog rather than reach the page behind it.
+    await page.getByRole('button', { name: 'Conversation parameters', exact: true }).click();
     const drawer = page.getByTestId('chat-settings-drawer');
     const close = drawer.getByRole('button', { name: 'Close', exact: true });
     const lastUsable = drawer.getByRole('button', { name: 'Clear next-turn overrides', exact: true });
@@ -232,6 +251,67 @@ test('chat streaming status counts elapsed seconds until the answer arrives', as
   } finally { release(); }
   await expect(page.locator('.chat-status')).toHaveText('Done');
   await expect(page.locator('.chat-markdown')).toHaveText('Held reply.');
+});
+
+test('regenerate re-runs an assistant turn through the same request with the same history, and a draft is never dropped silently', async ({ page }) => {
+  await installMockApi(page, 'happy', { catalog: readyCatalog });
+  await runtimeRoute(page);
+  const bodies: Array<{ messages: Array<{ role: string; content: unknown }>; max_tokens?: number }> = [];
+  let reply = 0;
+  await page.route('**/v1/chat/completions?autoload=false', async (route) => {
+    bodies.push(route.request().postDataJSON() as (typeof bodies)[number]);
+    reply++;
+    await route.fulfill({ status: 200, contentType: 'text/event-stream', body: shortReply(`Reply ${reply}.`) });
+  });
+  await openChat(page, 1440);
+  await page.getByRole('combobox', { name: 'Model for next turn' }).click();
+  await page.getByRole('option', { name: 'alpha Ready to chat', exact: true }).click();
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true });
+  // No vision capability: the composer has no + menu at all.
+  await expect(page.getByRole('button', { name: 'Add to message', exact: true })).toHaveCount(0);
+  await composer.fill('First prompt.'); await composer.press('Enter');
+  await expect(page.locator('.chat-markdown').last()).toHaveText('Reply 1.');
+  // A parameter set in the Parameters dialog marks the tool and reaches the next turn only.
+  await page.getByRole('button', { name: 'Conversation parameters', exact: true }).click();
+  await page.getByLabel('Next turn max_tokens', { exact: true }).fill('33');
+  await page.keyboard.press('Escape');
+  const tool = page.getByRole('button', { name: 'Conversation parameters', exact: true });
+  await expect(tool).toHaveAccessibleDescription('Overrides: max_tokens');
+  await expect(page.locator('.chat-scope-tool[data-changed]')).toHaveCount(1);
+  await composer.fill('Second prompt.'); await composer.press('Enter');
+  await expect(page.locator('.chat-markdown').last()).toHaveText('Reply 2.');
+  expect(bodies[1].max_tokens).toBe(33);
+  await expect(page.locator('.chat-scope-tool[data-changed]')).toHaveCount(0);
+  // Regenerate the last answer: same history, replaced in place, nothing asked.
+  await page.getByRole('button', { name: 'Regenerate response', exact: true }).nth(1).click();
+  await expect(page.locator('.chat-markdown').last()).toHaveText('Reply 3.');
+  expect(bodies[2].messages).toEqual(bodies[1].messages);
+  expect(bodies[2].max_tokens).toBeUndefined();
+  await expect(page.locator('article.chat-turn')).toHaveCount(2);
+  // An earlier answer discards the turns after it, so it asks first.
+  await page.getByRole('button', { name: 'Regenerate response', exact: true }).first().click();
+  const regenerate = page.getByTestId('chat-regenerate-dialog');
+  await expect(regenerate).toBeVisible();
+  await expectAxeClean(page);
+  await regenerate.getByRole('button', { name: 'Discard and regenerate', exact: true }).click();
+  await expect(page.locator('article.chat-turn')).toHaveCount(1);
+  await expect(page.locator('.chat-markdown').last()).toHaveText('Reply 4.');
+  expect(bodies[3].messages).toEqual(bodies[0].messages);
+  // Reuse prompt from the prompt's overflow menu; with a draft present it asks before replacing it.
+  await composer.fill('Unsent draft.');
+  await page.getByRole('button', { name: 'More prompt actions', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Reuse prompt', exact: true }).click();
+  const discard = page.getByTestId('chat-discard-draft-dialog');
+  await expect(discard).toBeVisible();
+  await discard.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(composer).toHaveValue('Unsent draft.');
+  await page.getByRole('button', { name: 'New conversation', exact: true }).click();
+  await expect(discard).toBeVisible();
+  await discard.getByRole('button', { name: 'Discard draft', exact: true }).click();
+  await expect(composer).toHaveValue('');
+  await expect(page.locator('article.chat-turn')).toHaveCount(0);
+  expect(bodies).toHaveLength(4);
+  await expectSafeLayout(page);
 });
 
 test('a 30-turn conversation at 1440x900 keeps the composer pinned and only the messages scroll', async ({ page }, testInfo) => {
@@ -290,7 +370,7 @@ test('the capacity dialog opens its eviction select inside the modal dialog', as
   await expect(page.getByTestId('connection-authenticated-detail')).toContainText(/catalog 2/i);
   await page.evaluate(() => { window.location.hash = 'chat'; });
   await page.getByRole('combobox', { name: 'Model for next turn' }).click();
-  await page.getByRole('option', { name: 'able-unloaded Not loaded' }).click();
+  await page.getByRole('option', { name: 'able-unloaded Not running' }).click();
   await page.getByTestId('chat-load').click();
   await page.getByTestId('chat-load-dialog-confirm').click();
   const dialog = page.getByTestId('models-confirm');

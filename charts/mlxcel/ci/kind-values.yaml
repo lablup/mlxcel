@@ -1,0 +1,8 @@
+# kind cluster without a GPU: the API server must accept the Deployment and
+# Pod (restricted Pod Security), the pod itself is not expected to run.
+resources:
+  limits:
+    nvidia.com/gpu: 0
+models:
+  persistence:
+    size: 1Gi

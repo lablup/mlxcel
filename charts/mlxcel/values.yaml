@@ -1,0 +1,186 @@
+# Default values for the mlxcel chart. See README.md for the full reference.
+
+image:
+  repository: ghcr.io/lablup/mlxcel
+  # Empty means v<appVersion>-cuda13, the runtime image of the matching release.
+  tag: ""
+  # Optional sha256 digest; when set it pins the image instead of the tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Single-model mode. Set model.name to "" when router.enabled is true.
+model:
+  # HuggingFace repository id (owner/name), passed to the server as --model.
+  name: mlx-community/Qwen3-4B-4bit
+  # hf:  a "download" initContainer fetches the snapshot into /models/<owner>/<name>
+  #      (files already present are skipped), then the server starts offline.
+  # pvc: the snapshot must already be at /models/<owner>/<name>; the server
+  #      starts offline and fails if it is missing.
+  source: hf
+  # Branch, tag or commit for the download (source: hf only). Changing it on an
+  # existing volume does not re-fetch files that are already present.
+  revision: ""
+  # Secret holding a HuggingFace token for gated or private repositories.
+  # Mounted as HF_TOKEN into the download initContainer (and the router).
+  hfToken:
+    existingSecret: ""
+    key: HF_TOKEN
+  download:
+    # The binary links the NVIDIA driver library, so the initContainer needs the
+    # GPU runtime too. By default it gets the server's resources; kubelet hands
+    # the same device on to the server container.
+    useServerResources: true
+    resources: {}
+    # Extra EnvVar entries for the initContainer (for example HF_ENDPOINT).
+    extraEnv: []
+
+# Multi-model router mode (--models-dir / --models-max). /health always
+# answers 200 in this mode, so the probes do not track model loads.
+router:
+  enabled: false
+  modelsDir: /models
+  modelsMax: 1
+
+server:
+  port: 8080
+  # Drain budget after SIGTERM (MLXCEL_SHUTDOWN_TIMEOUT).
+  shutdownTimeoutSeconds: 30
+  # Added to shutdownTimeoutSeconds for terminationGracePeriodSeconds, so the
+  # worker join after the drain finishes before SIGKILL.
+  terminationGraceExtraSeconds: 15
+  # Explicit override; must exceed shutdownTimeoutSeconds. 0 means computed.
+  terminationGracePeriodSeconds: 0
+
+# Secret with the API key (LLAMA_API_KEY). Without it the API is open to
+# anything that can reach the Service.
+apiKey:
+  existingSecret: ""
+  key: api-key
+
+metrics:
+  # Adds --metrics. /metrics requires the API key when one is configured.
+  enabled: false
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: ""
+    labels: {}
+    # Defaults to apiKey.existingSecret / apiKey.key when an API key is set.
+    bearerTokenSecret:
+      name: ""
+      key: ""
+
+# Model store mounted at /models. existingClaim wins; otherwise a PVC of size
+# is created; size "" uses an emptyDir (re-downloaded on every new pod).
+models:
+  persistence:
+    existingClaim: ""
+    size: 50Gi
+    # "" uses the cluster default class, "-" sets storageClassName: "".
+    storageClass: ""
+    accessModes:
+      - ReadWriteOnce
+    annotations: {}
+
+# Kernel cache mounted at /cache (HOME; MLXCEL_CACHE_DIR=/cache/mlxcel).
+# The default emptyDir survives container restarts but not pod replacement
+# (a Recreate upgrade, eviction or rescheduling), so compiled CUDA kernels are
+# rebuilt on every new pod. Set existingClaim or size to keep them. Mount that
+# volume into no other workload: one running as the same uid (65532 is also the
+# distroless default) passes the cache's owner checks and could plant kernels.
+cache:
+  persistence:
+    existingClaim: ""
+    size: ""
+    storageClass: ""
+    accessModes:
+      - ReadWriteOnce
+    annotations: {}
+  emptyDir:
+    sizeLimit: ""
+
+tmp:
+  sizeLimit: 1Gi
+
+# /dev/shm, memory-backed.
+shm:
+  sizeLimit: 8Gi
+
+resources:
+  limits:
+    nvidia.com/gpu: 1
+
+runtimeClassName: ""
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+podAnnotations: {}
+podLabels: {}
+
+# Every container runs as this uid and gid; there is no root container. The
+# kernel cache owner-checks everything below /cache against this uid, so do not
+# reuse it for other workloads that can reach the cache volume.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  # Always would relabel cache entries group-writable on every mount.
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+# With -m the server binds only after the model is loaded and warmed up, so
+# the startup probe sees connection refused until then (30 min budget).
+startupProbe:
+  httpGet:
+    path: /health
+    port: http
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 180
+readinessProbe:
+  httpGet:
+    path: /health
+    port: http
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
+livenessProbe:
+  httpGet:
+    path: /health
+    port: http
+  periodSeconds: 30
+  timeoutSeconds: 10
+  failureThreshold: 6
+
+service:
+  type: ClusterIP
+  port: 8080
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: mlxcel.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+# With one replica, minAvailable: 1 blocks voluntary evictions such as node drains.
+pdb:
+  enabled: false
+  minAvailable: 1
+
+# Appended to the server args (llama-server flags).
+extraArgs: []
+# Appended to the server env (for example LLAMA_ARG_* variables).
+extraEnv: []

@@ -13,7 +13,7 @@ test('a route chunk that fails to load keeps the shell and recovers on reload', 
   await page.evaluate(() => { window.location.hash = '#settings'; });
   await expect(page.getByTestId('route-load-failed-title')).toBeVisible();
   await expect(page.getByTestId('route-load-failed-title')).toContainText(fixtureString('en', 'route.load_failed.title'));
-  await expect(page.getByTestId('app-title')).toBeVisible();
+  await expect(page.getByTestId('status-bar')).toBeVisible();
   await expect(page.getByRole('navigation', { name: /Primary navigation/i })).toBeVisible();
 
   // A reload fetches the chunk again; the browser keeps the failed import until then.

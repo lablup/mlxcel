@@ -1,0 +1,189 @@
+{{- include "mlxcel.validate" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "mlxcel.fullname" . }}
+  labels:
+    {{- include "mlxcel.labels" . | nindent 4 }}
+spec:
+  # One pod per release. A rolling update would deadlock when the new pod
+  # needs the only GPU or the ReadWriteOnce volume the old pod still holds.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "mlxcel.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "mlxcel.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      # Service links would inject <SERVICE>_PORT style variables, which for a
+      # release named mlxcel land in the MLXCEL_ namespace.
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ include "mlxcel.terminationGracePeriodSeconds" . }}
+      {{- with .Values.runtimeClassName }}
+      runtimeClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if and (not .Values.router.enabled) (eq .Values.model.source "hf") }}
+      initContainers:
+        - name: download
+          image: {{ include "mlxcel.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["mlxcel-server"]
+          args:
+            - download
+            - {{ .Values.model.name | quote }}
+            - --models-dir
+            - /models
+            {{- with .Values.model.revision }}
+            - --revision
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            {{- include "mlxcel.commonEnv" . | nindent 12 }}
+            {{- with include "mlxcel.hfTokenEnv" . | trim }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- with .Values.model.download.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          securityContext:
+            {{- include "mlxcel.containerSecurityContext" . | nindent 12 }}
+          {{- $dlResources := .Values.model.download.resources }}
+          {{- if .Values.model.download.useServerResources }}
+          {{- $dlResources = .Values.resources }}
+          {{- end }}
+          {{- with $dlResources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: models
+              mountPath: /models
+            - name: cache
+              mountPath: /cache
+            - name: tmp
+              mountPath: /tmp
+      {{- end }}
+      containers:
+        - name: server
+          image: {{ include "mlxcel.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            {{- include "mlxcel.serverArgs" . | trim | nindent 12 }}
+          env:
+            - name: LLAMA_ARG_HOST
+              value: "0.0.0.0"
+            - name: LLAMA_ARG_PORT
+              value: {{ .Values.server.port | quote }}
+            {{- include "mlxcel.commonEnv" . | nindent 12 }}
+            - name: MLXCEL_SHUTDOWN_TIMEOUT
+              value: {{ .Values.server.shutdownTimeoutSeconds | quote }}
+            {{- if .Values.apiKey.existingSecret }}
+            - name: LLAMA_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.apiKey.existingSecret }}
+                  key: {{ .Values.apiKey.key }}
+            {{- end }}
+            {{- if .Values.router.enabled }}
+            {{- with include "mlxcel.hfTokenEnv" . | trim }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.server.port }}
+              protocol: TCP
+          {{- with .Values.startupProbe }}
+          startupProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.readinessProbe }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- include "mlxcel.containerSecurityContext" . | nindent 12 }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: models
+              mountPath: /models
+            - name: cache
+              mountPath: /cache
+            - name: tmp
+              mountPath: /tmp
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: models
+          {{- if or .Values.models.persistence.existingClaim .Values.models.persistence.size }}
+          persistentVolumeClaim:
+            claimName: {{ include "mlxcel.modelsClaim" . }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: cache
+          {{- if or .Values.cache.persistence.existingClaim .Values.cache.persistence.size }}
+          persistentVolumeClaim:
+            claimName: {{ include "mlxcel.cacheClaim" . }}
+          {{- else }}
+          emptyDir:
+            {{- with .Values.cache.emptyDir.sizeLimit }}
+            sizeLimit: {{ . }}
+            {{- else }} {}
+            {{- end }}
+          {{- end }}
+        - name: tmp
+          emptyDir:
+            {{- with .Values.tmp.sizeLimit }}
+            sizeLimit: {{ . }}
+            {{- else }} {}
+            {{- end }}
+        - name: shm
+          emptyDir:
+            medium: Memory
+            {{- with .Values.shm.sizeLimit }}
+            sizeLimit: {{ . }}
+            {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

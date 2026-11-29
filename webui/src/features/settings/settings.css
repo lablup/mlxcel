@@ -5,6 +5,8 @@
 .settings-grid.settings-grid-dense { grid-template-columns: repeat(auto-fill, minmax(min(15rem, 100%), 1fr)); gap: var(--mx-gap-3) var(--mx-gap-4); align-items: start; }
 .settings-heading { display: flex; flex-wrap: wrap; align-items: center; gap: var(--mx-gap-2); min-width: 0; }
 .settings-heading > .settings-actions { margin-inline-start: auto; }
+/* Compact layout, below 1024 px: the help buttons beside a heading and in the header are 44 px targets, like the rest of the compact controls. */
+@media (width < 1024px) { .ds-icon-button.settings-help { min-width: 44px; min-height: 44px; } }
 /* Grid items keep their margins; the stack gap alone spaces the headings. */
 .settings-sections h2, .settings-heading h2 { margin: 0; min-width: 0; }
 .settings-sections p { margin: 0; }

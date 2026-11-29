@@ -94,6 +94,13 @@ The proxy must forward `/lab/` to `http://127.0.0.1:8080/lab/`, send `Host: 127.
 
 `--api-prefix` moves the API and the WebUI under that path (`/lab/webui/`, `/lab/ui-api/v1/...`), while the health check at `/` stays at the root and needs no key.
 
+## Finding your way around
+
+- **Sidebar.** Models, Chat, Activity and Settings. The arrow at its foot collapses it to a strip of icons and expands it again; the choice is remembered in this browser. On a narrow window the sidebar becomes a menu behind the button at the top left.
+- **Header.** The current page's title and its actions. When the window is too narrow for the actions, they move into one **More actions** menu (the three dots).
+- **Status bar.** Along the bottom: the models the server is running (select one to open it in Models), the tokens per second of the last answer of the running model you have open, and whether the server is reachable. When the server stops answering, the bar says so and offers **Retry**. Tokens per second needs the metrics endpoint (`--metrics`) and the slots endpoint (on unless the server was started with `--no-slots`); without one of them the bar says which is off when you point at the information mark. On a narrow window the bar shows only its most important item.
+- A model that is starting shows as **Preparing** in the status bar and as one notice at the bottom right, which then tells you that it is running or that it did not start.
+
 ## Signing in and keys
 
 - The key you paste is held in the page's memory only. It is not stored in cookies, local storage, IndexedDB, or the URL, so a reload or a new tab asks for it again, and **Clear key** forgets it immediately.
@@ -131,7 +138,7 @@ Settings separates values by how long they live and who they affect:
 | Settings, **Model**, next-load profile | The next Load of that model | Saved in this browser. Only `ctx_size`, `n_parallel`, and the KV cache mode. Explicit server command-line flags win over it. |
 | Settings, **Server** | The running server | Read-only startup values; changing them needs a restart. |
 
-Chat history is kept in memory by default and disappears on reload or sign-out. **Save conversations on this device (IndexedDB)**, under **Local history and privacy** in the Chat settings drawer, is an opt-in that saves conversations in this browser's IndexedDB for this origin; it has to be re-enabled after a reload before saved data is read. Turning saving off stops new writes but keeps old data; **Clear All** deletes saved and in-memory conversations. **Export JSON** writes a file you choose to save; import validates the file and asks before replacing current history. Images are saved only with separate consent. Keys and system prompts are never written by Settings.
+Chat history is kept in memory by default and disappears on reload or sign-out. **Save conversations on this device (IndexedDB)**, in the **Local history and privacy** dialog (the shield button in Chat's header), is an opt-in that saves conversations in this browser's IndexedDB for this origin; it has to be re-enabled after a reload before saved data is read. Turning saving off stops new writes but keeps old data; **Clear All** deletes saved and in-memory conversations. **Export JSON** writes a file you choose to save; import validates the file and asks before replacing current history. Images are saved only with separate consent. Keys and system prompts are never written by Settings.
 
 The WebUI sends no telemetry and contacts no third-party server: the only requests it makes go to the server that served it. Model output is rendered as untrusted text (no raw HTML, no remote images). Tool calls a model emits are displayed and marked as not executed; neither the WebUI nor the server runs them. **Stop** ends the stream and keeps the partial answer; it is not a guarantee that generation already stopped on the server.
 

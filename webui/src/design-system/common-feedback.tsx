@@ -2,6 +2,7 @@
 import React from 'react';
 import { ErrorState, type ErrorTone } from '@lablup/ui-common/components/ErrorState';
 import { Skeleton } from '@lablup/ui-common/Skeleton';
+import { Banner } from '@lablup/ui-common/Banner';
 
 type BannerTone = 'error' | 'warning' | 'info';
 const errorTones: Record<BannerTone, ErrorTone> = { error: 'danger', warning: 'warning', info: 'accent' };
@@ -21,6 +22,15 @@ export function ErrorBanner(props: { title: string; body: string; action?: React
     state?.removeAttribute('aria-live');
     element?.querySelector('.uic-error-state__title')?.setAttribute('role', 'none');
   }}><ErrorState tone={errorTones[tone]} title={props.title} message={props.body} showIcon={false} />{props.action}</section>;
+}
+
+/**
+ * A notice banner over Astryx Banner: information, a warning or a success that belongs to the
+ * view under it. Errors are not notices: they are the inline error banner (ErrorBanner). The
+ * banner is a polite status, its optional action sits at its end, and it has no collapsible body.
+ */
+export function NoticeBanner(props: { tone: 'info' | 'warning' | 'success'; title: string; body?: string; action?: React.ReactNode; testId?: string }): React.JSX.Element {
+  return <div className="ds-notice" data-tone={props.tone} data-testid={props.testId}><Banner status={props.tone} title={props.title} description={props.body} endContent={props.action} collapsible={false} /></div>;
 }
 
 // One announced status for a whole waiting region, with the localized label kept

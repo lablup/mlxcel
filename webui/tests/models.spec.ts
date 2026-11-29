@@ -2,6 +2,8 @@
 import { expect, test, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { expectAxeClean, expectSafeLayout } from './browser-assertions';
+import { revealHeaderActions } from './browser-fixtures';
+import { horizontalOverflow } from './ui-common-helpers';
 import { model, runtime, bootstrap, loadValidator } from './models-fixtures';
 import type { CatalogEntry, ModelActionRequest, Operation } from '../src/api/types';
 import { isolate } from '../src/features/models/labels';
@@ -159,15 +161,21 @@ async function login(page: Page): Promise<void> {
   await page.getByRole('button', { name: 'Connect', exact: true }).click();
   await expect(page.getByTestId('models-table')).toBeVisible();
 }
+// The library's header actions sit in the shell header, or in its overflow menu when the header is too narrow for them.
 async function refresh(page: Page): Promise<void> {
+  await revealHeaderActions(page);
   await page.getByRole('button', { name: 'Refresh server state', exact: true }).first().click();
+}
+async function openAddModel(page: Page): Promise<void> {
+  await revealHeaderActions(page);
+  await page.getByTestId('models-add').click();
 }
 
 test('library journey observes operations before load/chat/unload/cache removal', async ({ page }) => {
   const api = await installLibrary(page);
   await login(page);
   await expect(page.getByTestId('models-empty')).toBeVisible();
-  await page.getByTestId('models-add').click();
+  await openAddModel(page);
   await page.getByTestId('models-repo').fill('mlx-community/SmolLM-135M-Instruct-4bit');
   await expect(page.getByTestId('models-download-submit')).toBeDisabled();
   await page.getByTestId('models-public-repo').check();
@@ -257,7 +265,7 @@ for (const variant of [
     await page.getByTestId('models-search').fill('模型-119');
     await expect(page.locator('[data-testid="models-table"] tbody tr')).toHaveCount(1);
     expect(api.posts).toEqual([]);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    expect(await horizontalOverflow(page)).toBeLessThanOrEqual(1);
     expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
   });
 }
@@ -575,7 +583,7 @@ test.describe('Models row actions', () => {
     await page.setViewportSize({ width: 390, height: 844 });
     const api = await installLibrary(page, []);
     await login(page);
-    await page.getByTestId('models-add').click();
+    await openAddModel(page);
     await page.getByTestId('models-repo').fill('mlx-community/SmolLM-135M-Instruct-4bit');
     await page.getByTestId('models-public-repo').check();
     await page.getByTestId('models-download-submit').click();

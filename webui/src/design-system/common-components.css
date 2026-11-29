@@ -2,12 +2,14 @@
 /* Scope overrides to adapters; no page may restyle generic library class names.
    This sheet sits in @layer components (see app.css), above every Astryx and ui-common layer. */
 
-/* Buttons: the product's compact pill over Astryx Button. Astryx fixes a 32px height; the product
-   keeps a 32px minimum and lets long labels wrap. */
-.ds-button, .ds-icon-button { height: auto; min-height: 32px; border: 1px solid var(--color-border); border-radius: 999px; line-height: normal; font: inherit; font-weight: 650; }
-.ds-button { padding: 7px 14px; gap: var(--mx-gap-2); justify-content: center; white-space: normal; overflow-wrap: anywhere; }
+/* Buttons: the product's pill over Astryx Button, at the control height. Astryx fixes a pixel
+   height; the product keeps the control height as a minimum and lets long labels wrap. Nothing
+   rises or scales on hover. */
+.ds-button, .ds-icon-button { height: auto; min-height: var(--mx-control-height); border: 1px solid transparent; border-radius: var(--mx-radius-pill); line-height: 1.35; font: inherit; font-weight: 500; }
+.ds-button { padding: var(--mx-padding-1) var(--mx-padding-4); gap: var(--mx-gap-2); justify-content: center; white-space: normal; overflow-wrap: anywhere; }
 .ds-button > span:first-child { white-space: normal; overflow-wrap: anywhere; }
-.ds-icon-button { min-width: 32px; padding: 0 9px; aspect-ratio: auto; justify-content: center; }
+.ds-icon-button { min-width: var(--mx-control-height); padding: 0; aspect-ratio: auto; justify-content: center; }
+.ds-button:hover, .ds-icon-button:hover { transform: none; }
 .ds-button-secondary, .ds-icon-button { color: var(--color-text-primary); }
 .ds-button-primary { color: var(--color-on-accent); }
 .ds-button-danger { color: white; }
@@ -17,7 +19,11 @@
 .ds-button-primary:hover:where(:not(:disabled, [aria-disabled="true"])) { background: var(--mx-button-primary-fill-active); }
 .ds-button-danger:hover:where(:not(:disabled, [aria-disabled="true"])) { background: var(--mx-button-danger-fill-active); }
 .ds-button .astryx-spinner { width: 14px; height: 14px; }
-/* Danger icon button: an outlined control with the glyph in the error color. */
+.ds-button .ds-icon { width: 16px; height: 16px; }
+/* Feedback: the check or cross that follows the spinner takes the status color on a neutral button and the label color on a filled one. */
+.ds-button[data-feedback="success"]:where(.ds-button-secondary, .ds-button-ghost) .ds-icon { color: var(--color-text-success); }
+.ds-button[data-feedback="error"]:where(.ds-button-secondary, .ds-button-ghost) .ds-icon { color: var(--color-text-error); }
+/* Danger icon button: the neutral control with the glyph in the error color. */
 .ds-icon-button.ds-icon-button-danger { color: var(--color-text-error); }
 
 /* StatusBadge: the lifecycle pill, a StatusDot beside the visible label. */
@@ -27,33 +33,35 @@
 .ds-status-wrap[data-state="ready"] .ds-status { color: var(--color-success); background: var(--color-success-muted); }
 .ds-status-wrap[data-state="failed"] .ds-status { color: var(--color-text-error); background: var(--color-error-muted); }
 .ds-status-wrap[data-state="loading"] .ds-status, .ds-status-wrap[data-state="draining"] .ds-status, .ds-status-wrap[data-state="unloading"] .ds-status { color: var(--color-warning); background: var(--color-warning-muted); }
-.ds-status-wrap[data-state="loading"] .ds-status__dot, .ds-status-wrap[data-state="draining"] .ds-status__dot, .ds-status-wrap[data-state="unloading"] .ds-status__dot { animation: pulse var(--mx-motion-mid) ease-in-out infinite alternate; }
+.ds-status-wrap[data-state="loading"] .ds-status__dot, .ds-status-wrap[data-state="draining"] .ds-status__dot, .ds-status-wrap[data-state="unloading"] .ds-status__dot { animation: pulse var(--mx-motion-mid) ease-in-out 6 alternate; }
 .ds-status-wrap--inline .ds-status, .ds-status-wrap--inline[data-state] .ds-status { min-height: 0; padding: 0; border: 0; background: transparent; font-size: 0.8rem; font-weight: 650; }
 
 /* ProgressBar: the product gradient fill; an indeterminate bar (no measured width) slides a 48% fill. */
 .ds-progress .astryx-progress-bar-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #2f6cff, #7b61ff); }
-/* Indeterminate: the track carries no aria-valuenow (since Astryx 0.7.11 both fills carry a style). */
+/* Indeterminate: the track carries no aria-valuenow (since Astryx 0.7.11 both fills carry a style). The slide repeats for as long as the task runs: it reports a state, so it is not one of the decorative animations that run a finite number of times. */
 .ds-progress [role="progressbar"]:not([aria-valuenow]) .astryx-progress-bar-fill { display: block; width: 48%; animation: slide var(--mx-motion-mid) ease-in-out infinite alternate; }
 
 /* EmptyState: compact inside the product's bordered section. */
 .ds-empty .astryx-empty-state { padding: 0; min-height: 0; width: 100%; gap: var(--mx-gap-2); }
-.ds-empty .astryx-empty-state-title { font-size: 1.5em; font-weight: bold; line-height: normal; margin: 0; color: var(--color-text-primary); }
-.ds-empty .astryx-empty-state-description { color: var(--color-text-primary); line-height: normal; overflow-wrap: anywhere; }
+.ds-empty .astryx-empty-state-title { font-size: var(--text-body-size); font-weight: 600; line-height: 1.5715; margin: 0; color: var(--color-text-primary); }
+.ds-empty .astryx-empty-state-description { color: var(--color-text-secondary); font-size: var(--text-supporting-size); line-height: 1.5715; overflow-wrap: anywhere; }
 
 /* Tabs: the product's segmented control over Astryx TabList (an underlined strip by default). */
 .ds-tabs { display: grid; gap: var(--mx-gap-4); min-width: 0; }
 .ds-tabs__list { min-width: 0; }
 .ds-tabs__list [role="tablist"] { overflow: visible; }
-.ds-tabs__list [role="tab"] { min-height: 34px; height: auto; }
-.ds-tabs__list [role="tab"][aria-selected="true"] { background: var(--color-background-surface); box-shadow: inset 0 0 0 1px var(--color-border), var(--mx-shadow-chrome); }
+.ds-tabs__list [role="tab"] { min-height: var(--mx-control-height-sm); height: auto; }
+.ds-tabs__list [role="tab"][aria-selected="true"] { color: var(--color-text-primary); background: var(--color-background-surface); box-shadow: var(--mx-shadow-resting); }
 .ds-tabs__list [role="tab"]:focus-visible { outline: none; box-shadow: var(--mx-focus-ring); }
 .ds-tabs__list .astryx-tab-indicator { display: none; }
 .ds-tabs__panel { min-width: 0; }
 
 /* Select: the product field over Astryx Selector. */
 .ds-common-select .astryx-field { gap: var(--mx-gap-2); }
-.ds-common-select .ds-common-select-label { color: var(--color-text-primary); font-size: 0.9rem; font-weight: 650; }
-.ds-common-select .astryx-selector { min-width: 0; min-height: 36px; font: inherit; }
+.ds-common-select .ds-common-select-label { color: var(--color-text-primary); font-size: var(--text-label-size); font-weight: 500; }
+.ds-common-select .astryx-selector { min-width: 0; min-height: var(--mx-control-height); border-radius: var(--mx-radius-md); font: inherit; }
+/* A select draws the focus ring (design-system.md, Focus) around its whole box: the trigger is a button inside it that the ring rules above do not match. */
+.ds-common-select .astryx-selector:has([role="combobox"]:focus-visible) { box-shadow: var(--mx-focus-ring); }
 /* The trigger is the box's one text line; on the 14 px root that line is 21 px, so it keeps the 24 px target floor. */
 .ds-common-select [role="combobox"] { min-width: 0; min-height: 24px; font: inherit; }
 .ds-common-select [role="combobox"] span, .astryx-selector-option span { white-space: normal; overflow-wrap: anywhere; }
@@ -89,30 +97,51 @@
 /* PageLayout: .app-content-grid already pads the column; drop the package's inline padding. */
 .ds-page-layout { padding-inline: 0; }
 
-/* PageHeader: the product's page-title typography; .screen-stack owns the vertical rhythm. */
-.ds-page-header { min-width: 0; max-width: 100%; }
-.ds-page-header .uic-page-header { margin: 0; }
-.ds-page-header .uic-page-header__title { margin: 0; color: var(--color-text-primary); font-size: clamp(1.45rem, 2.6vw, 1.75rem); font-weight: 700; line-height: 1.12; letter-spacing: -0.025em; overflow-wrap: anywhere; }
-.ds-page-header .uic-page-header__description { margin: 1em 0 0; color: var(--color-text-secondary); font-size: 1rem; line-height: 1.55; overflow-wrap: anywhere; }
-/* Route actions sit in the header's action slot; cap each at the column and let its label wrap. */
-.ds-page-header .uic-page-header__actions { max-width: 100%; }
-.ds-page-header .uic-page-header__actions > * { max-width: 100%; }
-/* The header error is the route's stale or action alert: drawn like the product's error banner, wrapping its Retry below the text when narrow. */
-.ds-page-header .uic-page-header__error { flex-wrap: wrap; margin-top: var(--mx-gap-4); padding: var(--mx-padding-3) var(--mx-padding-4); color: var(--color-text-error); background: var(--color-error-muted); border: 1px solid var(--color-border); border-radius: var(--mx-radius-lg); font-size: 1rem; }
-.ds-page-header .uic-page-header__error-body { flex: 1 1 12rem; min-width: 0; }
-.ds-page-header .uic-page-header__error-text { color: inherit; font-weight: 700; overflow-wrap: anywhere; }
-.ds-page-header .uic-page-header__error-detail { color: var(--color-text-primary); font-size: 0.9rem; overflow-wrap: anywhere; }
-.ds-page-header .uic-page-header__error-actions { flex-shrink: 1; min-width: 0; max-width: 100%; padding-left: 0; }
-.ds-page-header .uic-page-header__error-retry { height: auto; min-height: 32px; max-width: 100%; padding: 7px 14px; border: 1px solid var(--color-border); border-radius: 999px; color: var(--color-text-primary); background: var(--mx-material-control-bg); font: inherit; font-weight: 650; line-height: normal; white-space: normal; overflow-wrap: anywhere; }
-.ds-page-header .uic-page-header__error-retry:focus-visible { outline: none; box-shadow: var(--mx-focus-ring); }
+/* PageHeader. Its bar (the route's h1 and actions over ui-common PageHeader) renders in the shell
+   header; the description and the error banner stay in the content column, where .screen-stack
+   owns the vertical rhythm. */
+.ds-page-header { min-width: 0; max-width: 100%; display: grid; gap: var(--mx-gap-2); }
+.ds-page-header:empty { display: none; }
+.ds-page-header-bar { flex: 1 1 0; min-width: 0; }
+.ds-page-header-bar .uic-page-header { margin: 0; min-width: 0; }
+.ds-page-header-bar .uic-page-header__content { display: flex; flex-direction: row; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: var(--mx-gap-3); min-width: 0; }
+/* Heading 3 at weight 600. While the actions sit in the bar the title keeps its width on one line, so the bar's overflow says when they no longer fit; once they are folded (or there are none) the title may wrap, and the header grows instead of clipping it. */
+.ds-page-header-bar .uic-page-header__text { flex: none; min-width: 0; }
+.ds-page-header-bar .uic-page-header__title { min-width: 0; margin: 0; color: var(--color-text-primary); font-size: var(--font-size-lg); font-weight: 600; line-height: 1.35; letter-spacing: normal; white-space: nowrap; }
+.ds-page-header-bar:has(.ds-header-actions[data-folded="true"]) .uic-page-header__text, .ds-page-header-bar:not(:has(.ds-header-actions)) .uic-page-header__text { flex: 0 1 auto; }
+.ds-page-header-bar:has(.ds-header-actions[data-folded="true"]) .uic-page-header__title, .ds-page-header-bar:not(:has(.ds-header-actions)) .uic-page-header__title { white-space: normal; overflow-wrap: anywhere; }
+.ds-page-header-bar .uic-page-header__actions { flex: none; flex-wrap: nowrap; align-items: center; min-width: 0; max-width: 100%; }
+/* A route's actions: one row in the bar, or the panel of the one overflow menu when they do not fit. */
+.ds-header-actions { display: flex; align-items: center; }
+.ds-header-actions__items { display: flex; align-items: center; gap: var(--mx-gap-2); flex-wrap: nowrap; }
+.ds-header-actions__items[hidden] { display: none; }
+.ds-header-actions__items > * { flex: none; }
+.ds-header-actions[data-folded="true"] .ds-header-actions__items { position: absolute; inset-block-start: calc(100% + var(--mx-gap-1)); inset-inline-end: var(--mx-gap-2); z-index: 40; flex-direction: column; align-items: stretch; gap: var(--mx-gap-2); width: max-content; max-width: calc(100vw - 2 * var(--mx-gap-2)); max-height: calc(100dvh - var(--mx-shell-header-height) - var(--mx-shell-status-height) - 2 * var(--mx-gap-2)); overflow: auto; padding: var(--mx-padding-3); color: var(--color-text-primary); background: var(--color-background-popover); border: 1px solid var(--mx-color-border-secondary); border-radius: var(--mx-radius-xl); box-shadow: var(--mx-shadow-raised); }
+.ds-header-actions[data-folded="true"] .ds-header-actions__items > * { flex: none; max-width: 100%; }
+.ds-page-description { margin: 0; color: var(--color-text-secondary); font-size: var(--text-supporting-size); line-height: 1.5715; overflow-wrap: anywhere; }
+/* The route's stale or action error: the inline error banner, wrapping its Retry below the text when narrow. */
+.ds-page-error { display: flex; flex-wrap: wrap; align-items: center; gap: var(--mx-gap-3); padding: var(--mx-padding-3) var(--mx-padding-4); color: var(--color-text-error); background: var(--color-error-muted); border: 1px solid var(--mx-color-border-secondary); border-radius: var(--mx-radius-lg); }
+.ds-page-error__body { flex: 1 1 12rem; min-width: 0; }
+.ds-page-error__text { margin: 0; color: inherit; font-weight: 600; overflow-wrap: anywhere; }
+.ds-page-error__detail { margin: 0; color: var(--color-text-primary); font-size: var(--text-supporting-size); overflow-wrap: anywhere; }
+.ds-page-error > .ds-button { flex: none; max-width: 100%; }
 
 /* StatCard: labels and values wrap instead of truncating, keep their authored casing, and the non-interactive tile does not lift on hover. */
 .ds-stat-card .uic-stat-card__label, .ds-stat-card .uic-stat-card__value { min-width: 0; overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
-.ds-stat-card .uic-stat-card__label { color: var(--color-text-primary); font-size: 0.9rem; letter-spacing: normal; text-transform: none; }
+.ds-stat-card .uic-stat-card__label { color: var(--color-text-secondary); font-size: var(--text-supporting-size); letter-spacing: normal; text-transform: none; }
 .ds-stat-card .uic-stat-card__value { color: var(--color-text-primary); font-size: 1.25rem; }
-.ds-stat-card .uic-stat-card__hint { color: var(--color-text-secondary); font-size: 0.85rem; }
+.ds-stat-card .uic-stat-card__hint { color: var(--color-text-secondary); font-size: 0.75rem; }
 .ds-stat-card .uic-stat-card__hint p { margin: var(--mx-gap-1) 0 0; }
 .ds-stat-card:hover { box-shadow: none; transform: none; }
+/* One row of stat cards; the tiles wrap to more rows on a narrow column. */
+.ds-stat-card-row { min-width: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: var(--mx-gap-4); }
+/* The stat summary line: counts on one line under a list page's title, separated by a middle dot. */
+.ds-stat-summary { margin: 0; display: flex; flex-wrap: wrap; column-gap: var(--mx-gap-2); row-gap: var(--mx-gap-1); color: var(--color-text-secondary); font-size: var(--text-supporting-size); line-height: 1.5715; }
+.ds-stat-summary__item strong { color: var(--color-text-primary); font-weight: 600; font-variant-numeric: tabular-nums; }
+.ds-stat-summary__item + .ds-stat-summary__item::before { content: '\00b7'; margin-inline-end: var(--mx-gap-2); color: var(--mx-color-text-tertiary); }
+/* Count badge: the count pill, inline beside the label it counts or (ui-common CountBadge) at the corner of the control it belongs to. */
+.ds-count-badge:not(.ds-count-badge--overlay) { display: inline-flex; align-items: center; justify-content: center; min-width: 1.5rem; padding: 0 var(--mx-padding-2); border-radius: var(--mx-radius-pill); color: var(--color-text-secondary); background: var(--color-background-muted); font-size: 0.75rem; font-weight: 500; line-height: 1.5715; font-variant-numeric: tabular-nums; }
+.ds-timestamp { white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 /* LoadingStatus: decorative Skeleton rows under one visible, localized status line. */
 .ds-loading { display: grid; gap: var(--mx-gap-2); }
@@ -128,7 +157,9 @@
 .ds-table-scroll { min-width: 0; max-width: 100%; overflow-x: auto; border-radius: var(--mx-radius-lg); }
 .ds-table-scroll:focus-visible { outline: 2px solid var(--color-text-accent); outline-offset: 2px; }
 .ds-common-table { color: var(--color-text-primary); background: var(--mx-material-content-bg); border-radius: var(--mx-radius-lg); }
-.ds-common-table th { color: var(--color-text-secondary); }
+.ds-common-table th { color: var(--color-text-secondary); font-weight: 500; }
+/* Row padding from the contract: 0.5 rem block, 1 rem inline. */
+.ds-common-table th, .ds-common-table td { padding: var(--mx-padding-2) var(--mx-padding-4); }
 .ds-common-table th button { min-height: 24px; font: inherit; color: inherit; }
 /* Row activation: the wrapper adds no box. A row with an enabled primary control gets a pointer and
    hover fill (kept at zero extra specificity so a caller's selected-row background still wins), and
@@ -138,8 +169,21 @@
 .ds-row-activation :where(tbody > tr:has(.ds-row-primary:not(:disabled, [aria-disabled="true"])):hover) { background-color: var(--color-background-muted); }
 .ds-row-activation tbody > tr:has(:focus-visible) { outline: 2px solid var(--color-text-accent); outline-offset: -2px; }
 
-@media (max-width: 560px), (pointer: coarse) { .app-toolbar .ds-icon-button { min-width: 44px; min-height: 44px; } }
-:root[data-high-contrast="on"] .ds-button, :root[data-high-contrast="on"] .ds-icon-button, :root[data-high-contrast="on"] .ds-page-header .uic-page-header__error-retry, :root[data-high-contrast="on"] .ds-page-header .uic-page-header__error { border-width: 2px; }
-@media (prefers-contrast: more) { :root:not([data-high-contrast="off"]) .ds-button, :root:not([data-high-contrast="off"]) .ds-icon-button, :root:not([data-high-contrast="off"]) .ds-page-header .uic-page-header__error-retry, :root:not([data-high-contrast="off"]) .ds-page-header .uic-page-header__error { border-width: 2px; } }
+@media (max-width: 560px), (pointer: coarse) { .app-header .ds-icon-button { min-width: 44px; min-height: 44px; } }
+:root[data-high-contrast="on"] .ds-button, :root[data-high-contrast="on"] .ds-icon-button, :root[data-high-contrast="on"] .ds-page-error { border-width: 2px; border-color: currentColor; }
+@media (prefers-contrast: more) { :root:not([data-high-contrast="off"]) .ds-button, :root:not([data-high-contrast="off"]) .ds-icon-button, :root:not([data-high-contrast="off"]) .ds-page-error { border-width: 2px; border-color: currentColor; } }
 
-.gallery-progress-samples { min-width: 0; display: grid; align-content: start; gap: var(--mx-gap-4); }
+.gallery-progress-samples, .gallery-notices { min-width: 0; display: grid; align-content: start; gap: var(--mx-gap-4); }
+.gallery-notices { gap: var(--mx-gap-2); margin-bottom: var(--mx-gap-4); }
+
+/* Notice banner (info, warning, success) over Astryx Banner: the muted status fill, a secondary hairline and the card radius. */
+.ds-notice { min-width: 0; }
+.ds-notice .astryx-banner { border: 1px solid var(--mx-color-border-secondary); border-radius: var(--mx-radius-lg); }
+/* Toast stack over ui-common NotificationStack: bottom right, 360 px wide, clear of the status bar. */
+.ds-toast-stack.uic-notification-stack { width: 360px; max-width: calc(100vw - 2 * var(--mx-gap-4)); padding: var(--mx-padding-4); inset-block-end: var(--mx-shell-status-height); gap: var(--mx-gap-2); }
+.ds-toast-stack .astryx-banner { border-radius: var(--mx-radius-lg); box-shadow: var(--mx-shadow-raised); }
+/* Compact layout: a toast's dismiss and action buttons are 44 px targets, like every other control there. */
+@media (width < 1024px) { .ds-toast-stack .astryx-banner button { min-width: 44px; min-height: 44px; } }
+/* The command palette, on the dialog and field rules: its results are rows, not pills. */
+.command-list .ds-button { justify-content: flex-start; width: 100%; border-radius: var(--mx-radius-md); background: transparent; font-weight: 400; text-align: start; }
+.command-list .ds-button:hover:where(:not(:disabled, [aria-disabled="true"])) { background: var(--color-overlay-hover); }

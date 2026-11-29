@@ -1,0 +1,19 @@
+apiVersion: v2
+name: mlxcel
+description: mlxcel-server, an OpenAI and llama-server compatible inference server, on NVIDIA GPU nodes
+type: application
+# version and appVersion move in lockstep with the mlxcel release (no leading v).
+version: 0.9.0-beta.3
+appVersion: "0.9.0-beta.3"
+kubeVersion: ">=1.25.0-0"
+home: https://github.com/lablup/mlxcel
+sources:
+  - https://github.com/lablup/mlxcel
+keywords:
+  - llm
+  - inference
+  - cuda
+  - openai
+maintainers:
+  - name: Lablup Inc.
+    url: https://github.com/lablup

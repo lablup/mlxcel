@@ -1071,7 +1071,7 @@ impl TransformerBlock {
     /// `x` has shape `[B, T, hidden_dim]`, `caches[i]` is the KVCache for
     /// the i-th sequence. Returns `[B, T, hidden_dim]`.
     ///
-    /// Used by: Llama3Model::forward_batched
+    /// Used by: Llama3Model::forward_batched, NanbeigeModel::forward_batched_impl
     pub fn forward_batched(
         &self,
         x: &MlxArray,
