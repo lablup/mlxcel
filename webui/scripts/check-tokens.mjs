@@ -222,7 +222,7 @@ export function parseStylesheet(source, world) {
   const declarations = [];
   const imports = [];
   const properties = [];
-  const walk = (start, end, cells) => {
+  const walk = (start, end, cells, keyframe = false) => {
     let index = start;
     let segment = start;
     while (index < end) {
@@ -247,7 +247,7 @@ export function parseStylesheet(source, world) {
           if (colon !== -1) {
             const property = text.slice(0, colon).trim().toLowerCase();
             const offset = segment + text.indexOf(text.trimStart()[0] ?? '');
-            declarations.push({ property, value: text.slice(colon + 1).replace(/!important\s*$/i, '').trim(), offset, valueOffset: segment + colon + 1, cells });
+            declarations.push({ property, value: text.slice(colon + 1).replace(/!important\s*$/i, '').trim(), offset, valueOffset: segment + colon + 1, cells, keyframe });
           }
         }
         index += 1;
@@ -273,7 +273,8 @@ export function parseStylesheet(source, world) {
         } else if (!prelude.startsWith('@')) {
           inner = preludeCells(prelude, cells, world);
         }
-        if (!prelude.startsWith('@property') && !prelude.startsWith('@keyframes')) walk(index + 1, close - 1, inner);
+        // A keyframe's reads are checked like any other; its custom properties animate a value and define nothing.
+        if (!prelude.startsWith('@property')) walk(index + 1, close - 1, inner, keyframe || /^@(?:-[a-z]+-)?keyframes\b/.test(prelude));
         index = close;
         segment = index;
         continue;
@@ -283,7 +284,7 @@ export function parseStylesheet(source, world) {
     const text = css.slice(segment, end);
     const colon = text.indexOf(':');
     if (text.trim() && colon !== -1 && !text.trim().startsWith('@')) {
-      declarations.push({ property: text.slice(0, colon).trim().toLowerCase(), value: text.slice(colon + 1).trim(), offset: segment + text.indexOf(text.trimStart()[0]), valueOffset: segment + colon + 1, cells });
+      declarations.push({ property: text.slice(0, colon).trim().toLowerCase(), value: text.slice(colon + 1).trim(), offset: segment + text.indexOf(text.trimStart()[0]), valueOffset: segment + colon + 1, cells, keyframe });
     }
   };
   walk(0, css.length, world.cells);
@@ -368,7 +369,7 @@ export function findTokenViolations(sources, loaded = [], options = {}) {
   for (const file of [...loaded, ...sources.filter((source) => source.path.endsWith('.css'))]) {
     const sheet = parseStylesheet(file.source, world);
     parsed.set(file, sheet);
-    for (const declaration of sheet.declarations) if (declaration.property.startsWith('--')) cover(declaration.property, declaration.cells);
+    for (const declaration of sheet.declarations) if (declaration.property.startsWith('--') && !declaration.keyframe) cover(declaration.property, declaration.cells);
     for (const name of sheet.properties) cover(name, world.cells);
   }
   const resolvedCells = (name, fallback, cells, depth = 0) => {

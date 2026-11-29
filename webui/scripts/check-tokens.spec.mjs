@@ -69,6 +69,11 @@ test('a fallback resolves a read only when the fallback itself resolves', () => 
   assert.deepEqual(varReads('var(--a, var(--b, 1px)) var(--c)').map((read) => [read.name, read.fallback?.trim()]), [['--a', 'var(--b, 1px)'], ['--c', undefined]]);
 });
 
+test('a read inside @keyframes must resolve too, and a keyframe defines no token', () => {
+  const violations = scan('src/features/example.css', '@keyframes k { from { color: var(--mx-kf-missing); --mx-kf-only: red; } }\n.row { color: var(--mx-kf-only); }');
+  assert.deepEqual(rules('keyframe read', violations), ['unresolved-token@1', 'unresolved-token@2']);
+});
+
 test('a token read in TypeScript must resolve too', () => {
   const violations = scan('src/features/example.tsx', "export const fill = 'var(--mx-not-defined)';");
   assert.deepEqual(rules('TypeScript read', violations), ['unresolved-token@1']);

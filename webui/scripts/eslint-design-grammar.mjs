@@ -18,7 +18,8 @@
  *
  *   design-grammar/disable-needs-reason
  *       An eslint-disable comment that silences one of the rules above
- *       without a reason after ` -- `.
+ *       without a reason after ` -- `, including one that names no rule
+ *       (which disables every rule, these included).
  *
  * A justified exception is an `eslint-disable-next-line <rule> -- <reason>`
  * comment; the reason is what review reads.
@@ -101,17 +102,19 @@ const disableNeedsReason = {
   meta: {
     type: 'problem',
     docs: { description: 'A comment that disables a design-grammar rule states why.' },
-    messages: { reason: 'This comment disables a design-grammar rule without a reason; write it as `eslint-disable-next-line <rule> -- <reason>`.' },
+    messages: { reason: 'This comment disables a design-grammar rule (or, naming no rule, every rule) without a reason; write it as `eslint-disable-next-line <rule> -- <reason>`.' },
     schema: [],
   },
   create(context) {
     return {
       Program() {
         for (const comment of context.sourceCode.getAllComments()) {
-          const text = comment.value.trim();
-          if (!/^eslint-disable(?:-next-line|-line)?\b/.test(text) || !text.includes('design-grammar/')) continue;
-          const reason = text.split(/\s--\s/)[1];
-          if (!reason || reason.trim().length === 0) context.report({ loc: comment.loc, messageId: 'reason' });
+          const directive = /^eslint-disable(?:-next-line|-line)?(?:\s+([\s\S]*))?$/.exec(comment.value.trim());
+          if (!directive) continue;
+          const [rules, reason] = (directive[1] ?? '').split(/\s--\s/);
+          // A directive that names no rule disables every rule, the design-grammar ones included.
+          const silencesGrammar = rules.trim() === '' || rules.includes('design-grammar/');
+          if (silencesGrammar && (!reason || reason.trim().length === 0)) context.report({ loc: comment.loc, messageId: 'reason' });
         }
       },
     };

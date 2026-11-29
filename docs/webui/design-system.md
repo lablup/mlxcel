@@ -250,7 +250,7 @@ Two gates keep the grammar from drifting, both in `make verify-webui-frontend` a
 
 The only escape is a `design-token-allow: <reason>` comment on the same line, or alone on the line before; a marker without a reason is itself a violation. Today three carry one: the root font size in `tokens.css`, the test-only 200% text-scale root beside it, and Chat's inline code, which is sized in `em` so it follows the text around it.
 
-`pnpm --dir webui run lint` carries two design-grammar rules (`webui/scripts/eslint-design-grammar.mjs`): feature modules (`src/features/**`, `src/gallery.tsx`) never import `@lablup/ui-common` in any form, and no file outside `src/design-system/` renders a raw `<button>`, `<select>`, `<dialog>` or checkbox `<input>` (test files are exempt, since they render raw elements as fixtures). An exception is an `eslint-disable-next-line <rule> -- <reason>` comment, and a third rule rejects one without a reason; the one in the tree is the hidden submit control of the Add model form.
+`pnpm --dir webui run lint` carries two design-grammar rules (`webui/scripts/eslint-design-grammar.mjs`): feature modules (`src/features/**`, `src/gallery.tsx`) never import `@lablup/ui-common` in any form, and no file outside `src/design-system/` renders a raw `<button>`, `<select>`, `<dialog>` or checkbox `<input>` (test files are exempt, since they render raw elements as fixtures). An exception is an `eslint-disable-next-line <rule> -- <reason>` comment, and a third rule rejects one without a reason, including a disable that names no rule (it silences these rules too); the one in the tree is the hidden submit control of the Add model form.
 
 ## Components
 

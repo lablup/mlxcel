@@ -4,7 +4,8 @@
 // and the path globs that apply them. Typed linting needs a path inside the TypeScript project,
 // hence existing files with replaced text rather than invented names.
 import assert from 'node:assert/strict';
-import { resolve } from 'node:path';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -87,6 +88,30 @@ test('a disable comment without a reason is itself a finding', async () => {
   const text = RAW.replace('    <button type="button">Go</button>', '    {/* eslint-disable-next-line design-grammar/no-raw-controls */}\n    <button type="button">Go</button>');
   const findings = await grammar('disable without a reason', FEATURE, text);
   assert.ok(findings.includes('design-grammar/disable-needs-reason@4'), findings.join(', '));
+});
+
+test('a disable comment that names no rule needs a reason too, since it silences every rule', async () => {
+  const text = RAW.replace('    <button type="button">Go</button>', '    {/* eslint-disable-next-line */}\n    <button type="button">Go</button>');
+  const findings = await grammar('bare disable without a reason', FEATURE, text);
+  assert.ok(findings.includes('design-grammar/disable-needs-reason@4'), findings.join(', '));
+  const reasoned = RAW.replace('    <button type="button">Go</button>', '    {/* eslint-disable-next-line -- planted reason */}\n    <button type="button">Go</button>');
+  assert.ok(!(await grammar('bare disable with a reason', FEATURE, reasoned)).includes('design-grammar/disable-needs-reason@4'));
+});
+
+test('no source file carries a file-wide disable that names no rule', () => {
+  // `/* eslint-disable */` also silences disable-needs-reason for the file it opens, so the lint
+  // cannot report it; this scan does.
+  const files = [];
+  const walk = (directory) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const full = join(directory, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (/\.(?:ts|tsx|js|mjs)$/.test(entry.name)) files.push(full);
+    }
+  };
+  walk(resolve(cwd, 'src'));
+  const bare = files.filter((file) => /\/\*\s*eslint-disable\s*\*\/|\/\/\s*eslint-disable\s*$/m.test(readFileSync(file, 'utf8')));
+  assert.deepEqual(bare, []);
 });
 
 test('the checked-in tree is clean under both rules', async () => {
