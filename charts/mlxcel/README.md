@@ -4,10 +4,13 @@ Runs `mlxcel-server` from the `ghcr.io/lablup/mlxcel` CUDA image on a Kubernetes
 
 ```bash
 kubectl create secret generic mlxcel-api-key --from-literal=api-key="$(openssl rand -hex 24)"
-helm install llm charts/mlxcel --set apiKey.existingSecret=mlxcel-api-key
+helm install llm oci://ghcr.io/lablup/charts/mlxcel --version X.Y.Z \
+  --set apiKey.existingSecret=mlxcel-api-key
 kubectl port-forward svc/llm-mlxcel 8080:8080
 curl http://127.0.0.1:8080/health
 ```
+
+Each mlxcel release publishes the chart with `version` and `appVersion` equal to the release version (no leading `v`), so its default image `ghcr.io/lablup/mlxcel:v<appVersion>-cuda13` is the image of that release. Prerelease charts need an explicit `--version` or `--devel`. Installing from a source checkout (`helm install llm charts/mlxcel`) uses the checkout's `appVersion`, whose image may not be published; set `image.tag` there. The operator guide is `docs/kubernetes.md` in the repository.
 
 The defaults download `mlx-community/Qwen3-4B-4bit` into a 50Gi PVC and serve it on one `nvidia.com/gpu`. The node needs the NVIDIA device plugin; set `runtimeClassName` (for example `nvidia`) when the NVIDIA runtime is not the node default.
 
