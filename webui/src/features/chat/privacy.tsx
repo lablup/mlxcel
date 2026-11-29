@@ -26,6 +26,7 @@ export function HistoryControls({ conversations, busy, onPending, limits, onRepl
   const confirmationRef = useRef<Confirmation | null>(null);
   const ask = (next: Confirmation): void => { confirmationRef.current = next; setConfirmation(next); };
   const clearButtonRef = useRef<HTMLButtonElement>(null);
+  const saveToggle = useRef<HTMLInputElement>(null);
   // Set when a Clear All settles; the refocus runs after the commit that re-enables the
   // button, never from a timer that can fire while the button is still disabled.
   const [refocusClear, setRefocusClear] = useState(false);
@@ -95,7 +96,7 @@ export function HistoryControls({ conversations, busy, onPending, limits, onRepl
   // The title belongs to the caller (Chat's privacy dialog). The confirmations are portalled
   // to <body>, so each is its own top-level modal rather than a dialog nested in another.
   return <><div className="chat-privacy"><p>{t(locale, 'chat.privacy.body')}</p>
-    <Toggle label={t(locale, 'chat.privacy.save')} checked={enabled} disabled={busy || pending} onChange={(checked, input) => { void toggle(checked, input); }} />
+    <Toggle label={t(locale, 'chat.privacy.save')} checked={enabled} disabled={busy || pending} ref={saveToggle} onChange={(checked) => { if (saveToggle.current) void toggle(checked, saveToggle.current); }} />
     <Toggle label={t(locale, 'chat.privacy.include_images')} checked={includeImages} disabled={busy || pending} onChange={setIncludeImages} />
     <p>{t(locale, 'chat.privacy.note')}</p>
     <div className="chat-toolbar"><Button disabled={busy || pending} onClick={() => {
