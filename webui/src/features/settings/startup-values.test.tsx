@@ -103,8 +103,11 @@ describe('Settings > Server startup values', () => {
     expect(texts.filter(debugShaped)).toEqual([]);
     expect(texts).toContain('x, y');
     expect(texts).toContain('a.test');
-    // A field this UI has no label for keeps its raw name, but only inside the disclosure.
-    expect(rendered.host.querySelector('[data-testid="settings-startup-other"] > summary')?.textContent).toBe(t('en', 'settings.server.startup.other'));
+    // A field this UI has no label for keeps its raw name, but only one drill-down level in.
+    const other = rendered.host.querySelector('[data-testid="settings-startup-other"]');
+    expect(other?.querySelector('h2')?.textContent).toBe(t('en', 'settings.server.startup.other'));
+    expect(other?.closest('[hidden]')).not.toBeNull();
+    expect(other?.querySelector('dt')?.textContent).toBe('nested_probe');
     expect(visibleLabels(rendered.host)).toEqual([]);
   });
 

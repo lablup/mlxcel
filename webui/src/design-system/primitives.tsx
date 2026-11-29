@@ -23,6 +23,8 @@ export { ErrorBanner, LoadingStatus, NoticeBanner } from './common-feedback';
 export { notify, dismissNotice } from './notices';
 export type { Notice, NoticeTone } from './notices';
 export { Card, PageHeader, PageLayout, SmoothHeight } from './common-layout';
+export { Icon } from './icons';
+export type { IconName } from './icons';
 export { Badge, CountBadge, StatCard, StatCardRow, StatSummary, Timestamp } from './common-data';
 export { Field, Dialog, ConfirmDialog, useConfirm, Inspector, StaticTable, DenseList, AuthGate, LoginView, SchemaMismatchView, Toggle } from './local-components';
 export type { ConfirmDialogProps, ConfirmRequest, DialogProps, DialogSize, DialogTabs } from './local-components';
