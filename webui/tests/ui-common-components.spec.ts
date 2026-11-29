@@ -87,8 +87,8 @@ test.describe('shared BaseCard', () => {
     await expect(dataCard).toBeFocused();
     expect(await dataCard.evaluate((element) => window.getComputedStyle(element).outlineStyle)).not.toBe('none');
     await expectAxeClean(page);
-    // The Data tab's cards: the sample table, the figures and the typed table.
-    await expect(page.locator('.surface-card.astryx-card')).toHaveCount(3);
+    // The Data tab's cards: the sample table, the sample fixture, the figures and the typed table.
+    await expect(page.locator('.surface-card.astryx-card')).toHaveCount(4);
   });
 });
 

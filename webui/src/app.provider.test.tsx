@@ -312,13 +312,13 @@ describe('provider-backed WebUI shell', () => {
     expect(urls).not.toContain('/ui-api/v1/downloads');
   });
 
-  it('names the server-loaded model in the toolbar with no browser selection and opens its detail dialog from the chip', async () => {
+  it('names the running model in the status bar with no browser selection and opens its detail dialog from its item', async () => {
     const mock = createMockFetch('happy', readyCatalog);
     renderApp(mock.fetchImpl);
     const region = document.querySelector<HTMLElement>('[data-testid="toolbar-loaded"]');
     expect(region?.getAttribute('role')).toBe('group');
     expect(region?.getAttribute('aria-label')).toBe('Running models');
-    // Signed out, nothing has been read from the server, so the toolbar claims nothing about it.
+    // Signed out, nothing has been read from the server, so the status bar claims nothing about it.
     expect(region?.textContent).toBe('Running models unknown');
     expect(region?.querySelector('[data-testid="toolbar-loaded-unknown"]')).not.toBeNull();
     expect(region?.querySelector('[data-testid="toolbar-loaded-none"]')).toBeNull();
@@ -369,7 +369,7 @@ describe('provider-backed WebUI shell', () => {
     expect(region()?.querySelectorAll('[data-testid="toolbar-loaded-chip"]')).toHaveLength(0);
   });
 
-  it('does not restart observation when a chip or the palette opens the model that is already selected', async () => {
+  it('does not restart observation when a status-bar item or the palette opens the model that is already selected', async () => {
     // Every selection change reaches the synchronizer through selectionChanged, which cancels
     // observation, refetches and (with the reducer) clears the runtime history.
     const selectionChanged = vi.spyOn(WebUiSynchronizer.prototype, 'selectionChanged');

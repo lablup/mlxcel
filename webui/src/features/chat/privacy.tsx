@@ -1,7 +1,7 @@
 // Copyright 2026 Lablup Inc. Licensed under Apache-2.0.
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Button, ConfirmDialog, ErrorBanner } from '../../design-system/primitives';
+import { Button, ConfirmDialog, ErrorBanner, Toggle } from '../../design-system/primitives';
 import { t, type Locale, type StringKey } from '../../i18n/catalog';
 import { loadLocalImages, type MediaImageLimits } from './images';
 import { createHistoryRepository, exportConversations, importConversations, type ChatConversation } from './history';
@@ -26,6 +26,7 @@ export function HistoryControls({ conversations, busy, onPending, limits, onRepl
   const confirmationRef = useRef<Confirmation | null>(null);
   const ask = (next: Confirmation): void => { confirmationRef.current = next; setConfirmation(next); };
   const clearButtonRef = useRef<HTMLButtonElement>(null);
+  const saveToggle = useRef<HTMLInputElement>(null);
   // Set when a Clear All settles; the refocus runs after the commit that re-enables the
   // button, never from a timer that can fire while the button is still disabled.
   const [refocusClear, setRefocusClear] = useState(false);
@@ -95,8 +96,8 @@ export function HistoryControls({ conversations, busy, onPending, limits, onRepl
   // The title belongs to the caller (Chat's privacy dialog). The confirmations are portalled
   // to <body>, so each is its own top-level modal rather than a dialog nested in another.
   return <><div className="chat-privacy"><p>{t(locale, 'chat.privacy.body')}</p>
-    <label className="toggle"><input type="checkbox" checked={enabled} disabled={busy || pending} onChange={(event) => { void toggle(event.target.checked, event.currentTarget); }} />{t(locale, 'chat.privacy.save')}</label>
-    <label className="toggle"><input type="checkbox" checked={includeImages} disabled={busy || pending} onChange={(event) => setIncludeImages(event.target.checked)} />{t(locale, 'chat.privacy.include_images')}</label>
+    <Toggle label={t(locale, 'chat.privacy.save')} checked={enabled} disabled={busy || pending} ref={saveToggle} onChange={(checked) => { if (saveToggle.current) void toggle(checked, saveToggle.current); }} />
+    <Toggle label={t(locale, 'chat.privacy.include_images')} checked={includeImages} disabled={busy || pending} onChange={setIncludeImages} />
     <p>{t(locale, 'chat.privacy.note')}</p>
     <div className="chat-toolbar"><Button disabled={busy || pending} onClick={() => {
       try {

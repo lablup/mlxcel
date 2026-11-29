@@ -24,7 +24,7 @@ export function StatCard(props: { label: string; value: string; hint?: React.Rea
   return <CommonStatCard label={props.label} value={props.value} hint={props.hint} loading={props.loading} sparkline={props.sparkline} className={`ds-stat-card ${props.className ?? ''}`.trim()} testId={props.testId} />;
 }
 
-// Secondary metadata chip. Lifecycle state keeps using StatusBadge (StatusDot).
+// Secondary metadata badge. Lifecycle state keeps using StatusBadge (StatusDot).
 // `warning` flags a fact that blocks an action (an unsupported checkpoint, an unavailable task).
 const badgeVariants: Record<'neutral' | 'accent' | 'warning', BadgeVariant> = { neutral: 'neutral', accent: 'info', warning: 'warning' };
 export function Badge(props: { children: React.ReactNode; tone?: keyof typeof badgeVariants }): React.JSX.Element {

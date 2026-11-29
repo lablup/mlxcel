@@ -3,16 +3,16 @@
 import React from 'react';
 import type { CatalogEntry, Operation, WebUiSnapshot } from '../../api/types';
 import {
+  ActionMenu,
   actionVerb,
   Badge,
   Button,
   IconButton,
-  OverflowMenu,
   ProgressBar,
   ROW_PRIMARY_CLASS,
   StatusBadge,
   type DataTableColumn,
-  type OverflowMenuItem,
+  type MenuAction,
 } from '../../design-system/primitives';
 import { t, type Locale } from '../../i18n/catalog';
 import type { Confirmation } from './dialogs';
@@ -97,7 +97,7 @@ export function libraryColumns(context: LibraryColumnsContext): DataTableColumn<
     // The row's one pill is Run / Preparing / Stop; everything else it can do is in its overflow
     // menu. Stop follows the lifecycle, not chat: a running embedding, rerank or transcription
     // model is stopped from its row too.
-    const menu: OverflowMenuItem[] = [
+    const menu: MenuAction[] = [
       ...(canChat(state, entry)
         ? [{ id: 'chat', label: t(locale, 'models.library.chat'), disabled: busy, onSelect: () => openChat(entry), testId: 'models-row-chat' }]
         : []),
@@ -132,12 +132,12 @@ export function libraryColumns(context: LibraryColumnsContext): DataTableColumn<
           onClick={own(() => inspect(entry))}
           ref={register(entry.identity.id, 'inspect')}
         />
-        <OverflowMenu label={t(locale, 'models.library.more_named', { name })} items={menu} testId="models-row-more" />
+        <ActionMenu label={t(locale, 'models.library.more_named', { name })} actions={menu} testId="models-row-more" />
       </div>
     );
   };
   // A download row draws its state and progress in two places: its State and Size columns, and a
-  // fallback under its name for when the narrowing list hides those columns (it has no inspector).
+  // fallback under its name for when the narrowing list hides those columns (it has no detail dialog).
   const downloadBadge = (op: Operation): React.ReactNode => (
     <StatusBadge state={downloadBadgeState(op.state)}>{downloadStateLabel(locale, op.state)}</StatusBadge>
   );

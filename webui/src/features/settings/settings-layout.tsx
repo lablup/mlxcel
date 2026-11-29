@@ -4,7 +4,7 @@
 // 38 rem panel width, a container query in settings.css). Advanced settings sit one drill-down
 // level in: a drill row opens the level in place of the section's top level, and Back returns.
 import React, { createContext, useContext, useEffect, useId, useRef } from 'react';
-import { Button, Icon, Toggle } from '../../design-system/primitives';
+import { Button, Icon, RowButton, Toggle } from '../../design-system/primitives';
 import { t, type Locale } from '../../i18n/catalog';
 
 /** A drill-down level inside one Settings tab. Levels are not in the hash: Back leaves Settings, as for tabs. */
@@ -56,10 +56,10 @@ export function DrillRow(props: { level: SettingsLevel; label: string; descripti
   const descriptionId = useId();
   return (
     <div className="settings-row settings-row-drill" id={rowAnchorId(drillAnchor(props.level))} data-setting-row={drillAnchor(props.level)} hidden={props.hidden}>
-      <button type="button" className="settings-drill" aria-describedby={props.description ? descriptionId : undefined} data-testid={`settings-drill-${props.level.replace(/\./g, '-')}`} onClick={() => open(props.level)}>
+      <RowButton className="settings-drill" aria-describedby={props.description ? descriptionId : undefined} data-testid={`settings-drill-${props.level.replace(/\./g, '-')}`} onClick={() => open(props.level)}>
         <span className="settings-drill-text"><span className="settings-drill-label">{props.label}</span>{props.description ? <small id={descriptionId}>{props.description}</small> : null}</span>
         <Icon name="forward" />
-      </button>
+      </RowButton>
     </div>
   );
 }

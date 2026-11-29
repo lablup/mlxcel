@@ -2,10 +2,10 @@
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { consumeInspectorRequest, requestInspector, useInspectorRequest } from './inspect-request';
+import { consumeDetailRequest, requestDetail, useDetailRequest } from './detail-request';
 
 function Token(): React.JSX.Element {
-  return React.createElement('output', null, String(useInspectorRequest()));
+  return React.createElement('output', null, String(useDetailRequest()));
 }
 
 let host: HTMLDivElement;
@@ -19,19 +19,19 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe('inspector request', () => {
+describe('detail request', () => {
   it('tells subscribers when a pending request is consumed', () => {
     const root = createRoot(host);
     act(() => root.render(React.createElement(Token)));
     expect(host.textContent).toBe('0');
-    act(() => requestInspector());
+    act(() => requestDetail());
     expect(host.textContent).not.toBe('0');
     let consumed = false;
-    act(() => { consumed = consumeInspectorRequest(); });
+    act(() => { consumed = consumeDetailRequest(); });
     expect(consumed).toBe(true);
     expect(host.textContent).toBe('0');
     // Nothing pending: consuming again reports nothing and changes nothing.
-    expect(consumeInspectorRequest()).toBe(false);
+    expect(consumeDetailRequest()).toBe(false);
     act(() => root.unmount());
   });
 });

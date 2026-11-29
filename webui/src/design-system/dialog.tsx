@@ -1,7 +1,7 @@
 // Copyright 2025-2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 // The one modal-dialog primitive: a sized dialog with an optional pill-tab strip between its
 // title and its scrolling body, and body and footer slots that own their padding and scroll. It
-// replaces the side Drawer and the inspector column (docs/webui/design-system.md#dialogs).
+// is the only modal container for detail views and secondary flows (docs/webui/design-system.md#dialogs).
 // Part of the first bundle (the command palette and keyboard help use it): no package import
 // beyond the seam modules it already shares with them.
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
@@ -153,18 +153,10 @@ function restoreModalFocus(dialog: HTMLDialogElement, target: HTMLElement | null
   if (dialog.isConnected && dialog.open) return;
   const active = document.activeElement;
   if (active && active !== document.body && active !== document.documentElement && !dialog.contains(active)) return;
-  // Another dialog took over; an open Drawer (also a native <dialog>) is where focus may return.
-  if (document.querySelector('dialog[open]:not(.astryx-drawer)')) return;
+  // Another dialog took over (a confirmation, or the navigation sheet); it owns focus now.
+  if (document.querySelector('dialog[open]')) return;
   const usable = (element: HTMLElement | null): element is HTMLElement => !!element?.isConnected && element !== document.body && !element.matches(':disabled, [aria-disabled="true"]') && !element.closest('[inert], [hidden]');
   if (usable(target)) { target.focus(); return; }
-  // A dialog opened from an open Drawer whose opener went away (a confirmed Stop disables it):
-  // focus stays in the Drawer, at its close button, rather than on the inert page behind it.
-  const host = Array.from(document.querySelectorAll<HTMLElement>('dialog[open][aria-modal="true"]')).filter((element) => element !== dialog).at(-1);
-  if (host) {
-    const inHost = host.querySelector<HTMLElement>('[data-autofocus]') ?? host.querySelector<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled)');
-    if (usable(inHost)) inHost.focus();
-    return;
-  }
   const fallback = document.querySelector<HTMLElement>('[data-dialog-focus-fallback]') ?? document.querySelector<HTMLElement>('main button:not(:disabled)');
   if (usable(fallback)) fallback.focus();
 }

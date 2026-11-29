@@ -296,13 +296,9 @@
     --astryx-theme-neutral-color-status-fill-success: light-dark(#007a63, #03a487);
     --astryx-theme-neutral-color-status-fill-error: light-dark(#c82333, #dc4446);
     --astryx-theme-neutral-color-status-muted-accent: light-dark(rgba(139, 92, 246, 0.10), rgba(167, 139, 250, 0.16));
-    --mx-color-background-elevated: light-dark(#ffffff, #1c1829);
     --mx-color-text-tertiary: light-dark(#737373, #8c8c8c);
     --mx-color-border-secondary: light-dark(#ebebf0, #29233b);
-    --mx-color-fill-tertiary: light-dark(#f7f7fa, #19152a);
-    --mx-color-fill-quaternary: light-dark(#fafafc, rgba(255, 255, 255, 0.04));
     --mx-color-accent: light-dark(#8b5cf6, #a78bfa);
-    --mx-color-accent-hover: light-dark(#7c3aed, #9575fa);
   }
 
   :scope {

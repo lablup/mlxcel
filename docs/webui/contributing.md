@@ -43,6 +43,8 @@ The toolchain is pinned exactly: Node 26.5.1 and pnpm 12.23.0. From the reposito
 pnpm --dir webui install --frozen-lockfile
 pnpm --dir webui run typecheck
 pnpm --dir webui run lint
+pnpm --dir webui run check:tokens
+pnpm --dir webui run check:theme-selectors
 pnpm --dir webui run check:agents
 pnpm --dir webui run unit
 python3 scripts/webui/build_bundle.py
@@ -65,6 +67,8 @@ Cargo embeds the committed files in `src/webui/assets/`; it never runs Node or d
 ## Gates
 
 `make verify-webui` runs the CPU-safe aggregate gate: contract drift, verifier helper tests, frontend type/lint/unit and browser checks, bundle reproducibility, and the scoped Rust WebUI tests. Installed-artifact, reverse-proxy, startup, real-model, and CUDA evidence are separate targets listed in the [integration matrix](../webui-integration-matrix.md), which also says which of them a release needs. Rust changes still go through the repository-wide `test-fast`, clippy, and fmt gates.
+
+The frontend part (`make verify-webui-frontend`, and the `webui-bundle` CI job) runs, from `webui/`: `pnpm run typecheck`; `lint`, which also enforces the design grammar (feature modules never import `@lablup/ui-common`, and no raw `<button>`, `<select>`, `<dialog>` or checkbox `<input>` outside `src/design-system/`); `check:tokens` (every token read resolves in each family and scheme, padding and gap read their own ladders, no raw hex or font size); `check:theme-selectors`; `check:themes`; `check:agents`; `unit`; `browser` and `browser:all`. The served-CSP spec (`playwright.csp.config.ts`) runs against a real server. The two design-grammar checks and their escape comments are described in [design-system.md](design-system.md#enforcement).
 
 ## Licenses
 
