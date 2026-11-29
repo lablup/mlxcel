@@ -18,7 +18,7 @@ helm show chart oci://ghcr.io/lablup/charts/mlxcel --version X.Y.Z
 gh attestation verify oci://ghcr.io/lablup/charts/mlxcel:X.Y.Z --repo lablup/mlxcel
 ```
 
-Helm treats a prerelease version as a development version: `helm install`, `helm pull` and `helm show` without `--version` pick the newest stable chart and skip prereleases, and while only prereleases are published they fail with `Could not locate a version matching provided version string`. Pass the exact `--version X.Y.Z-rc.1`, or `--devel` to accept the newest prerelease. Always pass `--version` in automation.
+Helm treats a prerelease version as a development version: `helm install`, `helm pull` and `helm show` without `--version` pick the newest stable chart and skip prereleases, and while only prereleases are published they fail with `Could not locate a version matching provided version string`. Pass the exact `--version X.Y.Z-rc.1`, or `--devel` to accept the newest prerelease. Always pass `--version` in automation. A chart is published for every tag that published images, including a manual workflow run for a stable-looking tag and a release that was never promoted from prerelease, neither of which moves `latest-cuda13`; Helm still picks the highest stable semver, so a bare `helm install` can select a chart that the image tags do not call latest.
 
 GitHub creates the `charts/mlxcel` package private on its first push, and the maintainers then make it public once in the package settings, as for the image. While it is private, `helm pull` answers `denied` or `unauthorized`; report it, or run `helm registry login ghcr.io` with a token that has `read:packages` and can see the package. A private image package shows up later, as `ImagePullBackOff` on the pod.
 
@@ -141,7 +141,7 @@ The Deployment uses `strategy: Recreate`: a rolling update would wait forever wh
 
 ## API key, exposure and metrics
 
-- `apiKey.existingSecret` and `apiKey.key` set `LLAMA_API_KEY` from a Secret. Without it the API is open to anything that can reach the Service, and the install notes warn about it. With a key, only `/`, `/health` and `/v1/health` are public.
+- `apiKey.existingSecret` and `apiKey.key` set `LLAMA_API_KEY` from a Secret. Without it the API is open to anything that can reach the Service, and the install notes warn about it. With a key, only `/`, `/health` and `/v1/health` are public (plus the static `/webui` files when `--webui` is passed through `extraArgs`).
 - The Service is `ClusterIP` by default. Do not change `service.type` to `LoadBalancer` or `NodePort`, or enable `ingress`, without an API key. `ingress.enabled` renders a `networking.k8s.io/v1` Ingress; streaming responses need a long proxy read timeout on most controllers.
 - `metrics.enabled` adds `--metrics`. `/metrics` requires the API key when one is set.
 - `metrics.serviceMonitor.enabled` renders a `monitoring.coreos.com/v1` ServiceMonitor (the Prometheus Operator CRD must exist) on port `http`, path `/metrics`, with `bearerTokenSecret` taken from `apiKey` or from `metrics.serviceMonitor.bearerTokenSecret`. That secret key must hold a single API key.

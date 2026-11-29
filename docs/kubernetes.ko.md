@@ -18,7 +18,7 @@ helm show chart oci://ghcr.io/lablup/charts/mlxcel --version X.Y.Z
 gh attestation verify oci://ghcr.io/lablup/charts/mlxcel:X.Y.Z --repo lablup/mlxcel
 ```
 
-Helm은 프리릴리스 버전을 개발 버전으로 취급합니다. `--version` 없이 실행한 `helm install`, `helm pull`, `helm show`는 프리릴리스를 건너뛰고 최신 안정 차트를 고르며, 프리릴리스만 게시된 동안에는 `Could not locate a version matching provided version string`으로 실패합니다. 정확한 `--version X.Y.Z-rc.1`을 주거나, 최신 프리릴리스를 받으려면 `--devel`을 주세요. 자동화에서는 항상 `--version`을 지정하는 편이 안전합니다.
+Helm은 프리릴리스 버전을 개발 버전으로 취급합니다. `--version` 없이 실행한 `helm install`, `helm pull`, `helm show`는 프리릴리스를 건너뛰고 최신 안정 차트를 고르며, 프리릴리스만 게시된 동안에는 `Could not locate a version matching provided version string`으로 실패합니다. 정확한 `--version X.Y.Z-rc.1`을 주거나, 최신 프리릴리스를 받으려면 `--devel`을 주세요. 자동화에서는 항상 `--version`을 지정하는 편이 안전합니다. 차트는 이미지를 게시한 모든 태그에 대해 게시되는데, 안정 버전처럼 보이는 태그로 돌린 수동 워크플로 실행이나 프리릴리스에서 승격되지 않은 릴리스도 여기에 들어가고 이 둘은 `latest-cuda13`을 움직이지 않습니다. Helm은 여전히 가장 높은 안정 semver를 고르므로, `--version` 없는 `helm install`이 이미지 태그 기준으로는 최신이 아닌 차트를 고를 수 있습니다.
 
 GitHub는 `charts/mlxcel` 패키지를 처음 푸시할 때 비공개로 만들고, 메인테이너가 이미지와 마찬가지로 패키지 설정에서 한 번 공개로 바꿉니다. 비공개인 동안에는 `helm pull`이 `denied`나 `unauthorized`를 돌려주므로 문제를 알리거나, 패키지를 볼 수 있고 `read:packages` 권한이 있는 토큰으로 `helm registry login ghcr.io`를 하세요. 이미지 패키지가 비공개이면 나중에 파드에서 `ImagePullBackOff`로 나타납니다.
 
@@ -141,7 +141,7 @@ Deployment는 `strategy: Recreate`를 씁니다. 롤링 업데이트에서는 �
 
 ## API 키, 외부 노출, 메트릭
 
-- `apiKey.existingSecret`과 `apiKey.key`는 Secret에서 `LLAMA_API_KEY`를 설정합니다. 키가 없으면 Service에 닿을 수 있는 누구나 API를 쓸 수 있고, 설치 안내문이 이를 경고합니다. 키를 설정하면 `/`, `/health`, `/v1/health`만 공개됩니다.
+- `apiKey.existingSecret`과 `apiKey.key`는 Secret에서 `LLAMA_API_KEY`를 설정합니다. 키가 없으면 Service에 닿을 수 있는 누구나 API를 쓸 수 있고, 설치 안내문이 이를 경고합니다. 키를 설정하면 `/`, `/health`, `/v1/health`만 공개됩니다(`extraArgs`로 `--webui`를 넘기면 정적 `/webui` 파일도 공개).
 - Service는 기본적으로 `ClusterIP`입니다. API 키 없이 `service.type`을 `LoadBalancer`나 `NodePort`로 바꾸거나 `ingress`를 켜지 마세요. `ingress.enabled`는 `networking.k8s.io/v1` Ingress를 렌더링하며, 스트리밍 응답을 쓰려면 대부분의 컨트롤러에서 프록시 읽기 타임아웃을 길게 잡아야 합니다.
 - `metrics.enabled`는 `--metrics`를 추가합니다. 키를 설정했다면 `/metrics`에도 API 키가 필요합니다.
 - `metrics.serviceMonitor.enabled`는 `monitoring.coreos.com/v1` ServiceMonitor(Prometheus Operator CRD가 있어야 함)를 `http` 포트, `/metrics` 경로로 렌더링하고, `bearerTokenSecret`은 `apiKey`나 `metrics.serviceMonitor.bearerTokenSecret`에서 가져옵니다. 이 Secret 키에는 API 키가 하나만 들어 있어야 합니다.

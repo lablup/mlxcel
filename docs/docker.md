@@ -115,7 +115,7 @@ What works for `/cache`:
 |---|---|---|
 | named volume (`-v mlxcel-cache:/cache`) | kept | Docker copies the image's `/cache` (65532, `0700`). Measured. |
 | bind mount owned by 65532, mode `0700` (`sudo install -d -o 65532 -g 65532 -m 0700 /srv/mlxcel-cache`) | kept | The safest bind mount. |
-| bind mount owned by `65532:65532`, mode `2775` | kept | Works with the trusted root unset too (private-group rule). Measured. |
+| bind mount owned by `65532:65532`, mode `2775` | kept | Works with the trusted root unset too (private-group rule). Measured. Any host account in gid 65532 can write `/cache`, with the HuggingFace cache risk below. |
 | bind mount `root:root`, mode `0777` | kept | Measured, but avoid it on a host with other users (see the HuggingFace cache below). |
 
 What the trusted root gives up: another uid that can write `/cache` can delete or rename the cache, or put its own directory or a symlink in its place, which turns the cache off or cold but never gets a file it owns loaded. Before the server first compiles or loads a kernel, it could also rename another directory owned by 65532 that sits directly in `/cache` into the cache's place, and files there named like cache entries would be loaded. That is why the image puts the cache one level down (`/cache/mlxcel`) instead of using `/cache` itself. Do not mount the cache volume into another container that runs as uid 65532 (it is also the default uid of distroless images): such a container passes every owner check below the root. The full rule is in the [`MLXCEL_CACHE_TRUSTED_ROOT`](environment-variables.md) entry and in [Prebuilt CUDA artifact: runtime requirements](installation.md#prebuilt-cuda-artifact-runtime-requirements).
@@ -142,7 +142,7 @@ Docker's own stop timeout defaults to 10 s, after which it sends SIGKILL in the 
 
 ## API key and exposure
 
-The server has no API key by default, and the image listens on `0.0.0.0` inside the container, so the examples publish the port on loopback only (`-p 127.0.0.1:8080:8080`). Before publishing it on another interface, configure a key. With keys enabled, only `/`, `/health` and `/v1/health` are public.
+The server has no API key by default, and the image listens on `0.0.0.0` inside the container, so the examples publish the port on loopback only (`-p 127.0.0.1:8080:8080`). Before publishing it on another interface, configure a key. With keys enabled, only `/`, `/health` and `/v1/health` are public (plus the static `/webui` files when the server runs with `--webui`).
 
 ```bash
 # Key from a file (keeps it out of `docker inspect`).

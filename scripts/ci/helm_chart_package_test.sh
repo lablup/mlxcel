@@ -127,6 +127,11 @@ sed -i.bak 's/^  tag: ""$/  tag: "latest-cuda13"/' "$work/pinned/values.yaml"
 grep -q '^  tag: "latest-cuda13"$' "$work/pinned/values.yaml" || { echo "error: could not pin the image tag in the copy" >&2; exit 1; }
 CHART="$work/pinned" expect_reject "default image tag not derived from appVersion" "want '$img:v1.2.3-cuda13'" -- RELEASE_TAG=v1.2.3
 
+# Negative: a renamed chart would be pushed somewhere the attestation does not cover.
+cp -R "$chart" "$work/renamed"
+sed -i.bak 's/^name: mlxcel$/name: other/' "$work/renamed/Chart.yaml"
+CHART="$work/renamed" expect_reject "chart renamed" "chart name is 'other'" -- RELEASE_TAG=v1.2.3
+
 # Negative: an image repository that differs from the one publish-images pushes.
 expect_reject "image repository mismatch" "want 'ghcr.io/example/other:v1.2.3-cuda13'" -- RELEASE_TAG=v1.2.3 IMAGE=ghcr.io/example/other
 

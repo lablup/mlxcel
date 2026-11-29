@@ -27,6 +27,8 @@
 #   EVENT_NAME    github.event_name, default release (passed on to
 #                 docker_image_tags.sh; it does not change the versioned tag)
 #   HELM          helm binary, default helm
+#   CHART_NAME    required chart name, default mlxcel (the job pushes and
+#                 attests ghcr.io/lablup/charts/mlxcel)
 #
 # The chart's version and appVersion are set from the tag at package time
 # (leading v stripped), whatever Chart.yaml in the tree says, so the published
@@ -73,7 +75,7 @@ top_level() {
 
 committed_version=$(top_level version < "$CHART_DIR/Chart.yaml")
 chart_name=$(top_level name < "$CHART_DIR/Chart.yaml")
-[[ -n $chart_name ]] || die "Chart.yaml in '$CHART_DIR' has no name"
+[[ $chart_name == "${CHART_NAME:-mlxcel}" ]] || die "chart name is '$chart_name', want '${CHART_NAME:-mlxcel}' (the push and attestation target)"
 
 expected_image=$(env IMAGE="$IMAGE" RELEASE_TAG="$RELEASE_TAG" EVENT_NAME="$EVENT_NAME" \
     PUBLISHED_TAGS_FILE=/dev/null bash "$script_dir/docker_image_tags.sh" \
