@@ -41,7 +41,7 @@ export interface CommandPaletteProps {
   readonly onClose: () => void;
   readonly onNavigate: (route: Exclude<RouteId, 'gallery'>) => void;
   readonly onNewChat: () => void;
-  /** Selects the model and opens its inspector on Models; never loads it. */
+  /** Selects the model and opens its detail dialog on Models; never runs it. */
   readonly onOpenModel: (id: ModelId) => void;
 }
 

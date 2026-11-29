@@ -13,7 +13,7 @@
  */
 :root {
   /* The root: every rem token computes to 7/8 of its nominal value (14 px at the browser default). */
-  font-size: 0.875rem;
+  font-size: 0.875rem; /* design-token-allow: the root font size defines the rem scale every token computes from */
   font-family: var(--font-family-body);
   /* Padding inside a box. Never aliased to the gap ladder; both sit on Astryx's spacing scale. */
   --mx-padding-0-5: var(--spacing-0-5);
@@ -84,4 +84,4 @@
 @media (width < 1024px) { :root { --mx-shell-status-height: 44px; } }
 :root[data-reduce-motion="true"] { --mx-motion-fast: 1ms; --mx-motion-mid: 1ms; --mx-motion-theme: 1ms; --mx-motion-rise: 0px; --mx-button-press-transform: none; }
 /* 200% of the browser default (32 px): 2.29 times the 14 px root, so the case is stricter than doubling the product root. */
-:root[data-test-text-scale="200"] { font-size: 200%; }
+:root[data-test-text-scale="200"] { font-size: 200%; } /* design-token-allow: the test-only 200% text-scale root (browser specs), not product type */

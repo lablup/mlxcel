@@ -70,7 +70,7 @@
 .models-library .models-table th {
   text-transform: none;
   letter-spacing: normal;
-  font-size: 0.8rem;
+  font-size: var(--text-supporting-size);
 }
 .models-library .models-name {
   display: flex;
@@ -239,7 +239,7 @@
 }
 .models-detail .models-overview dt {
   color: var(--color-text-secondary);
-  font-size: 0.85rem;
+  font-size: var(--text-supporting-size);
 }
 .models-detail .models-overview dd {
   margin: 0;

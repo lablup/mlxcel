@@ -70,8 +70,8 @@ export async function expectSafeLayout(page: Page): Promise<void> {
       if (element.matches('[popover]')) return properties.some((key) => !(key.startsWith('--') || key.startsWith('position-') || ['margin-block-start', 'margin-block-end', 'margin-inline-start', 'margin-inline-end', 'justify-self', 'align-self'].includes(key)));
       // A popover's anchor: the Selector trigger box, or a Button carrying a tooltip.
       if (element.matches('.astryx-selector, .astryx-button')) return properties.join(',') !== 'anchor-name' || !/^--/.test(element.style.getPropertyValue('anchor-name'));
-      // StyleX dynamic values (field and skeleton sizes, the Drawer's sheet width) travel as custom properties.
-      if (element.matches('.astryx-field, .astryx-skeleton, dialog.astryx-drawer.ds-drawer')) return onlyCustom();
+      // StyleX dynamic values (field and skeleton sizes) travel as custom properties.
+      if (element.matches('.astryx-field, .astryx-skeleton')) return onlyCustom();
       // A layer's anchor marker: a decorative box placed for CSS anchor positioning. Since Astryx
       // 0.7.11 it carries its `anchor-name` only while its layer is shown.
       if (element.matches('span[aria-hidden="true"]:empty')) {

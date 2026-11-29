@@ -36,8 +36,8 @@ export function loadedModels(snapshot: WebUiSnapshot): ReadonlyArray<CatalogEntr
 }
 
 /**
- * What opening a model from a toolbar chip or the palette selects: the model while it is still in
- * the catalog, otherwise nothing, so Models opens with no inspector. The caller dispatches only
+ * What opening a model from a status-bar item or the palette selects: the model while it is still in
+ * the catalog, otherwise nothing, so Models opens with no detail dialog. The caller dispatches only
  * when this differs from the current selection, because a selection change restarts observation
  * and clears the runtime history.
  */

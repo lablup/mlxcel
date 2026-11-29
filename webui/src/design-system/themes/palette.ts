@@ -32,13 +32,10 @@ export interface ProductPalette {
   borderSecondary: Pair;
   /** Recessed fills: tab strips, progress tracks, the neutral secondary button. */
   fillSecondary: Pair;
-  fillTertiary: Pair;
-  fillQuaternary: Pair;
   /** The accent for borders, the focus ring and fills that carry no text. */
   accent: Pair;
   /** The solid fill under a label (primary button, checked control); its label is `onAccent`. */
   accentSolid: Pair;
-  accentHover: Pair;
   /** Links and accent text; reaches 4.5:1 on every background tier. */
   accentText: Pair;
   onAccent: Pair;
@@ -59,7 +56,7 @@ export interface ProductPalette {
   errorMuted: Pair;
   /** The label on a solid status fill (error, success, warning). */
   onStatus: Pair;
-  /** The modal and drawer scrim. */
+  /** The modal dialog and navigation sheet scrim. */
   scrim: Pair;
 }
 
@@ -181,12 +178,8 @@ export function productLocalTokens(palette: ProductPalette): NonNullable<DefineT
     '--astryx-theme-neutral-color-status-fill-success': palette.success,
     '--astryx-theme-neutral-color-status-fill-error': palette.error,
     '--astryx-theme-neutral-color-status-muted-accent': palette.selection,
-    '--mx-color-background-elevated': palette.elevated,
     '--mx-color-text-tertiary': palette.textTertiary,
     '--mx-color-border-secondary': palette.borderSecondary,
-    '--mx-color-fill-tertiary': palette.fillTertiary,
-    '--mx-color-fill-quaternary': palette.fillQuaternary,
     '--mx-color-accent': palette.accent,
-    '--mx-color-accent-hover': palette.accentHover,
   };
 }

@@ -3,7 +3,7 @@
 // matching rows across every tab, grouped by tab; choosing one opens its tab (and drill-down
 // level) and moves focus to that row's control.
 import React, { useId, useRef } from 'react';
-import { Button, EmptyState, Icon, IconButton } from '../../design-system/primitives';
+import { Button, EmptyState, Icon, IconButton, RowButton } from '../../design-system/primitives';
 import { t, type Locale, type StringKey } from '../../i18n/catalog';
 import { LEVEL_TITLE, type IndexEntry } from './settings-index';
 import { SETTINGS_SECTIONS, type SettingsSection } from './sections';
@@ -76,12 +76,12 @@ export function SettingsSearchResults(props: { locale: Locale; results: readonly
                 const description = entry.description?.[locale];
                 return (
                   <li key={`${entry.section}:${entry.anchor}:${entry.raw ?? ''}`} className="settings-row">
-                    <button type="button" className="settings-result" data-anchor={entry.anchor} onClick={() => props.onPick(entry)}>
+                    <RowButton className="settings-result" data-anchor={entry.anchor} onClick={() => props.onPick(entry)}>
                       <span className="settings-result-label">{entry.label[locale]}</span>
                       <small>{path}{entry.raw && entry.raw !== entry.label[locale] ? ` · ${entry.raw}` : ''}</small>
                       {description && description !== entry.label[locale] ? <small className="settings-result-description">{description}</small> : null}
                       {entry.needsModel && !props.modelReady ? <small>{t(locale, 'settings.search.needs_model')}</small> : null}
-                    </button>
+                    </RowButton>
                   </li>
                 );
               })}

@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 // The first bundle imports seam modules directly, not the primitives barrel (see primitives.tsx).
 import { IconButton } from './common-adapters';
-import { SHELL_COMPACT_QUERY, ShellDrawerNav, ShellFrame, ShellMenuToggle, ShellNavItem, ShellSideNav } from './common-app-shell';
+import { SHELL_COMPACT_QUERY, ShellFrame, ShellMenuToggle, ShellNavItem, ShellNavSheet, ShellSideNav } from './common-app-shell';
 import { PageLayout } from './common-layout';
 import { PageHeaderSlotContext, type PageHeaderSlot } from './shell-header';
 import { STATUS_BAR_MODEL_LIMIT, StatusBar, type ShellLoadedModel, type ShellReachability, type ShellThroughput, type StatusBarStrings } from './status-bar';
@@ -42,7 +42,7 @@ export interface GlobalShortcut {
 /**
  * The single source for the help dialog. Cmd/Ctrl+K, Cmd/Ctrl+N and ? are handled by
  * AppShell below; Cmd/Ctrl+Enter (and Cmd/Ctrl+N again) by the chat composer; Esc by
- * Dialog and Drawer; [ and ] by the sidebar. Add an entry here when a handler changes.
+ * Dialog and the navigation sheet; [ and ] by the sidebar. Add an entry here when a handler changes.
  */
 export const globalShortcuts: ReadonlyArray<GlobalShortcut> = [
   { id: 'command', keys: ['⌘/Ctrl', 'K'], separator: '+', key: 'help.shortcut.command' },
@@ -95,7 +95,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
     const handleKeyDown = (event: KeyboardEvent): void => {
       const target = event.target;
       const editable = target instanceof HTMLElement && (target.isContentEditable || Boolean(target.closest('[role="combobox"], [role="listbox"]')) || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
-      // The navigation drawer and the product dialogs are native modal dialogs; match the ARIA form too.
+      // The navigation sheet and the product dialogs are native modal dialogs; match the ARIA form too.
       const inModal = target instanceof HTMLElement && Boolean(target.closest('dialog[open], [role="dialog"][aria-modal="true"]'));
       if (event.isComposing || event.altKey || editable || inModal) return;
       const command = event.metaKey || event.ctrlKey;
@@ -124,7 +124,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   }, []);
   useEffect(() => {
     if (!navOpen || typeof window.matchMedia !== 'function') return;
-    // The drawer exists only below the AppShell breakpoint. Widening past it unmounts the drawer
+    // The navigation sheet exists only below the AppShell breakpoint. Widening past it unmounts the sheet
     // (its modal dialog closes and focus falls to <body>) and mounts the desktop side navigation:
     // close the state and move focus to the current route's link there.
     const compact = window.matchMedia(SHELL_COMPACT_QUERY);
@@ -202,9 +202,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
       <ShellFrame
         topBar={topBar}
         sideNav={<ShellSideNav ref={sidebarRef} label={t(props.locale, 'nav.primary')} header={brand} footer={<ConnectionFooter locale={props.locale} connection={props.connection} />} className="app-sidebar desktop-sidebar material-glass" onKeyDown={handleNavKey} collapse={{ isCollapsed: props.sidebarCollapsed, onCollapsedChange: props.onSidebarCollapsedChange, buttonLabel: t(props.locale, props.sidebarCollapsed ? 'nav.expand' : 'nav.collapse') }}>{items}</ShellSideNav>}
-        drawer={<ShellDrawerNav label={t(props.locale, 'nav.primary')} topContent={brand} footer={<ConnectionFooter locale={props.locale} connection={props.connection} />} className="app-sidebar sheet-sidebar" testId="mobile-nav-sheet" onKeyDown={handleNavKey}>{items}</ShellDrawerNav>}
-        drawerOpen={navOpen}
-        onDrawerOpenChange={setNavOpen}
+        navSheet={<ShellNavSheet label={t(props.locale, 'nav.primary')} topContent={brand} footer={<ConnectionFooter locale={props.locale} connection={props.connection} />} className="app-sidebar sheet-sidebar" testId="mobile-nav-sheet" onKeyDown={handleNavKey}>{items}</ShellNavSheet>}
+        navSheetOpen={navOpen}
+        onNavSheetOpenChange={setNavOpen}
       >
         {/* AppShell's main landmark is a role="main" div, so a route's <header> would map to a
             banner; an unnamed <section> scopes it back to a plain header and adds no landmark. */}
@@ -218,13 +218,13 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
 }
 
 // The product mark, a link home named by the application title: at the top of the side navigation
-// and at the top of the compact drawer. AppShell renders one or the other, never both. The
+// and at the top of the compact navigation sheet. AppShell renders one or the other, never both. The
 // collapsed rail shows the monogram and hides the name visually only, so the link keeps its name.
 function BrandMark(props: { locale: Locale; onHome: () => void; className?: string }): React.JSX.Element {
   return <a className={props.className ?? 'brand-mark'} href="#models" title={t(props.locale, 'nav.home')} onClick={(event) => { event.preventDefault(); props.onHome(); }}><span className="brand-symbol" aria-hidden="true" /><span className="brand-name" title={t(props.locale, 'app.subtitle')} data-testid={testId('app.title')}>{t(props.locale, 'app.title')}</span></a>;
 }
 
-// AppShell renders the side navigation above its breakpoint and the drawer below it, never both,
+// AppShell renders the side navigation above its breakpoint and the navigation sheet below it, never both,
 // so the one footer on the page carries the test ids.
 function ConnectionFooter(props: { locale: Locale; connection: ShellConnection }): React.JSX.Element {
   return (

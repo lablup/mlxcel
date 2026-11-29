@@ -13,7 +13,7 @@ import { RunStopPill } from './run-stop';
 export type ModelAction = 'load' | 'unload' | 'delete';
 type DetailTab = 'overview' | 'capabilities' | 'advanced';
 
-/** The detail dialog's test id: the value the inspector drawer had, so specs and tooling did not change. */
+/** The detail dialog's test id, kept from the earlier side panel so specs and tooling did not change. */
 export const DETAIL_TEST_ID = 'models-inspector-drawer';
 
 type DetailProps = {

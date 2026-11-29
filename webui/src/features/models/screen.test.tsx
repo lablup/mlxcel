@@ -7,7 +7,7 @@ import type { WebUiSnapshot, Operation, RuntimeSnapshot } from '../../api/types'
 import { validateRuntime } from '../../api/validation';
 import { WebUiHttpError } from '../../api/client';
 import { t } from '../../i18n/catalog';
-import { requestInspector } from './inspect-request';
+import { requestDetail } from './detail-request';
 import { isolate } from './labels';
 import { resetLibraryView } from './library-view';
 import { ModelsLibrary } from './screen';
@@ -461,7 +461,7 @@ describe('library row activation', () => {
   const rowCell = (row: number, column: number): HTMLElement =>
     requireValue(host.querySelectorAll('[data-testid="models-table"] tbody tr')[row]?.querySelectorAll<HTMLElement>('td')[column] ?? null);
 
-  it('opens the inspector from a non-name cell without loading, exactly once per click', async () => {
+  it('opens the detail dialog from a non-name cell without loading, exactly once per click', async () => {
     state = { ...state, catalog: entries, selectedModelId: null };
     render();
     await act(async () => rowCell(1, 1).click());
@@ -512,7 +512,7 @@ describe('library row actions', () => {
     );
   const inRow = (name: string, id: string): HTMLButtonElement | null => row(name).querySelector<HTMLButtonElement>(`[data-testid="${id}"]`);
 
-  it('loads, opens Chat and unloads from the row, without selecting or opening the inspector first', async () => {
+  it('loads, opens Chat and unloads from the row, without selecting or opening the detail dialog first', async () => {
     const other = { ...model(), identity: { ...model().identity, id: `mdl_${'e'.repeat(43)}`, display_name: 'bravo' } };
     state = { ...state, catalog: [model(), other], selectedModelId: null };
     render();
@@ -589,7 +589,7 @@ describe('library row actions', () => {
     expect(actions.loadModel).toHaveBeenCalledTimes(1);
     render();
     expect(document.activeElement).toBe(inRow('alpha', 'models-row-load'));
-    // Ready through another path (another tab, the inspector): the failed intent must not fire.
+    // Ready through another path (another tab, the detail dialog): the failed intent must not fire.
     act(() => (document.activeElement as HTMLElement | null)?.blur());
     state = { ...state, catalog: [{ ...ready(), identity: { ...model().identity, revision: 6 } }] };
     render();
@@ -848,7 +848,7 @@ describe('library rows and view state', () => {
 });
 
 // #1918: internal identifiers and raw reasons are not user copy outside the Details disclosure.
-describe('inspector Details disclosure', () => {
+describe('detail dialog Details disclosure', () => {
   it('renders no opaque id, operation id or raw reason until Details is opened', async () => {
     const entry = model();
     const reasons = {
@@ -934,8 +934,8 @@ describe('detail dialog', () => {
     expect(detail()?.getAttribute('data-size')).toBe('medium');
     expect(detail()?.querySelector('h2')?.textContent).toBe(model().identity.display_name);
     expect(actions.selectModel).not.toHaveBeenCalled();
-    // No inspector column and nothing inert: the native modal dialog keeps the page behind it out of reach.
-    expect(host.querySelector('.ds-inspector, aside, [inert]')).toBeNull();
+    // No side column and nothing inert: the native modal dialog keeps the page behind it out of reach.
+    expect(host.querySelector('aside, [inert]')).toBeNull();
     await act(async () => requireValue(detail()?.querySelector<HTMLButtonElement>('[data-testid="dialog-close"]') ?? null).click());
     expect(detail()).toBeNull();
     expect(actions.selectModel).not.toHaveBeenCalled();
@@ -943,7 +943,7 @@ describe('detail dialog', () => {
   it('opens on a request from the toolbar or the command palette', async () => {
     render();
     expect(detail()).toBeNull();
-    act(() => requestInspector());
+    act(() => requestDetail());
     render();
     expect(detail()?.open).toBe(true);
   });
