@@ -120,12 +120,13 @@ test('the status bar names the running model and its item opens the inspector wi
   await expect(region.getByTestId('toolbar-loaded-count')).toHaveText('1 running');
   await expect(bar.getByTestId('status-bar-reachability')).toContainText('Server reachable');
   await expect(bar.getByTestId('status-bar-recover')).toHaveCount(0);
-  // No running model is selected yet, so the rate is not observed; the bar says why on hover and focus.
+  // Nothing is selected, so the bar observes the running model on its own (state/runtime.ts). This
+  // mock server runs with the slots endpoint off, so the rate is partial and the bar says why on hover and focus.
   await expect(bar).toHaveAttribute('data-state', 'partial');
   const reason = bar.getByTestId('status-bar-throughput-reason');
   await reason.hover();
-  await expect(page.getByRole('tooltip')).toContainText('No running model is selected');
-  await expect(reason).toHaveAccessibleDescription(/No running model is selected/);
+  await expect(page.getByRole('tooltip')).toContainText(fixtureString('en', 'activity.slots_reason.disabled'));
+  await expect(reason).toHaveAccessibleDescription(fixtureString('en', 'activity.slots_reason.disabled'));
   await page.keyboard.press('Escape');
   const chip = region.getByRole('button', { name: 'alpha Ready', exact: true });
   await expect(chip).toBeVisible();

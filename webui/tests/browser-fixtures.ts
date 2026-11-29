@@ -11,6 +11,7 @@ export interface ApiCall { readonly url: string; readonly method: string; readon
 const bootstrapFixture = loadFixture<typeof import('../../tests/fixtures/webui/examples/bootstrap.model-free.json')>('../../tests/fixtures/webui/examples/bootstrap.model-free.json');
 const catalogFixture = loadFixture<typeof import('../../tests/fixtures/webui/examples/catalog.page.json')>('../../tests/fixtures/webui/examples/catalog.page.json');
 const operationsFixture = loadFixture<typeof import('../../tests/fixtures/webui/examples/operations.list.json')>('../../tests/fixtures/webui/examples/operations.list.json');
+const runtimeFixture = loadFixture<typeof import('../../tests/fixtures/webui/examples/runtime.snapshot.json')>('../../tests/fixtures/webui/examples/runtime.snapshot.json');
 
 function loadFixture<T>(relativePath: string): T {
   return JSON.parse(readFileSync(fileURLToPath(new URL(relativePath, import.meta.url)), 'utf8')) as T;
@@ -88,6 +89,15 @@ function makeOperations(): typeof operationsFixture {
   const page = withoutSchemaName(operationsFixture);
   page.server_instance_id = bootstrapFixture.server.server_instance_id;
   return page;
+}
+
+// The runtime of the requested model, as a server with metrics and slots off reports it. With no
+// selection the provider observes the first running model on its own (state/runtime.ts), so every
+// signed-in route with a running model polls this; a spec that needs other figures routes it itself.
+function makeRuntime(modelId: string): typeof runtimeFixture {
+  const runtime = withoutSchemaName(runtimeFixture);
+  const entry = catalogFixture.items.find((item) => item.identity.id === modelId);
+  return { ...runtime, server_instance_id: bootstrapFixture.server.server_instance_id, model_id: modelId, revision: entry?.identity.revision ?? runtime.revision, snapshot_sequence: catalogFixture.snapshot_sequence };
 }
 
 async function fulfillJson(route: Route, body: unknown, status = 200): Promise<void> {
@@ -174,6 +184,10 @@ export async function installMockApi(page: Page, mode: MockMode = 'happy', optio
     if (path === '/ui-api/v1/operations') {
       if (mode === 'sync-401') await fulfillJson(route, { error: { code: 'unauthorized', message: 'stale session', retryable: false }, request_id: 'req_sync_401' }, 401);
       else await fulfillJson(route, makeOperations());
+      return;
+    }
+    if (path === '/ui-api/v1/runtime') {
+      await fulfillJson(route, makeRuntime(url.searchParams.get('model_id') ?? ''));
       return;
     }
     if (path === '/ui-api/v1/events') {

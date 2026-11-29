@@ -4892,8 +4892,8 @@
     },
     {
       "key": "activity.intro",
-      "en": "Operations and runtime observations. Browsing never loads a model.",
-      "ko": "작업과 런타임 관측입니다. 조회는 모델을 로드하지 않습니다.",
+      "en": "Operations and runtime observations. Browsing never runs a model.",
+      "ko": "작업과 런타임 관측입니다. 조회는 모델을 실행하지 않습니다.",
       "test_id": "activity-intro"
     },
     {
@@ -4964,14 +4964,14 @@
     },
     {
       "key": "activity.kind.model_load",
-      "en": "Model load",
-      "ko": "모델 로드",
+      "en": "Model run",
+      "ko": "모델 실행",
       "test_id": "activity-kind-model-load"
     },
     {
       "key": "activity.kind.model_unload",
-      "en": "Model unload",
-      "ko": "모델 언로드",
+      "en": "Model stop",
+      "ko": "모델 중지",
       "test_id": "activity-kind-model-unload"
     },
     {
@@ -5197,9 +5197,33 @@
       "test_id": "activity-details-updated"
     },
     {
+      "key": "activity.col.operation",
+      "en": "Operation",
+      "ko": "작업",
+      "test_id": "activity-col-operation"
+    },
+    {
+      "key": "activity.col.state",
+      "en": "State",
+      "ko": "상태",
+      "test_id": "activity-col-state"
+    },
+    {
+      "key": "activity.col.updated",
+      "en": "Updated",
+      "ko": "갱신",
+      "test_id": "activity-col-updated"
+    },
+    {
+      "key": "activity.col.time",
+      "en": "Time",
+      "ko": "시각",
+      "test_id": "activity-col-time"
+    },
+    {
       "key": "activity.runtime",
-      "en": "Selected model runtime",
-      "ko": "선택한 모델 런타임",
+      "en": "Observed model runtime",
+      "ko": "관측 모델 런타임",
       "test_id": "activity-runtime"
     },
     {
@@ -5215,9 +5239,39 @@
       "test_id": "activity-select"
     },
     {
+      "key": "activity.auto",
+      "en": "Automatic: {name}",
+      "ko": "자동: {name}",
+      "test_id": "activity-auto"
+    },
+    {
+      "key": "activity.figures",
+      "en": "Runtime figures",
+      "ko": "런타임 수치",
+      "test_id": "activity-figures"
+    },
+    {
+      "key": "activity.rate_pending",
+      "en": "Measured once a request completes",
+      "ko": "요청이 완료되면 측정합니다",
+      "test_id": "activity-rate-pending"
+    },
+    {
+      "key": "activity.rate_last",
+      "en": "Last completed request",
+      "ko": "마지막으로 완료된 요청",
+      "test_id": "activity-rate-last"
+    },
+    {
+      "key": "activity.rate_busy",
+      "en": "Decoding now",
+      "ko": "디코드 중",
+      "test_id": "activity-rate-busy"
+    },
+    {
       "key": "activity.select_body",
-      "en": "Use the model picker. Selection does not load the model.",
-      "ko": "모델 선택기를 사용하세요. 선택만으로 모델을 로드하지 않습니다.",
+      "en": "No model is running. Choose one in the model picker to observe it; choosing does not run it.",
+      "ko": "실행 중인 모델이 없습니다. 모델 선택기에서 관측할 모델을 고르세요. 선택만으로 모델을 실행하지 않습니다.",
       "test_id": "activity-select-body"
     },
     {
@@ -5258,8 +5312,8 @@
     },
     {
       "key": "activity.reason.not_loaded",
-      "en": "The model is not loaded, so there are no live counters.",
-      "ko": "모델이 로드되지 않아 실시간 카운터가 없습니다.",
+      "en": "The model is not running, so there are no live counters.",
+      "ko": "모델이 실행 중이 아니어서 실시간 카운터가 없습니다.",
       "test_id": "activity-reason-not-loaded"
     },
     {
@@ -5360,8 +5414,8 @@
     },
     {
       "key": "activity.chart.title",
-      "en": "Active requests (requests, selected model)",
-      "ko": "활성 요청 (요청 수, 선택한 모델)",
+      "en": "Active requests (requests, observed model)",
+      "ko": "활성 요청 (요청 수, 관측 모델)",
       "test_id": "activity-chart-title"
     },
     {
@@ -5474,8 +5528,8 @@
     },
     {
       "key": "activity.slots_reason.not_loaded",
-      "en": "The model is not loaded, so no slots are observed.",
-      "ko": "모델이 로드되지 않아 슬롯을 관측할 수 없습니다.",
+      "en": "The model is not running, so no slots are observed.",
+      "ko": "모델이 실행 중이 아니어서 슬롯을 관측할 수 없습니다.",
       "test_id": "activity-slots-reason-not-loaded"
     },
     {
@@ -5725,6 +5779,12 @@
       "test_id": "status-throughput-label"
     },
     {
+      "key": "status.throughput.value",
+      "en": "{value} tokens/s",
+      "ko": "초당 {value} 토큰",
+      "test_id": "status-throughput-value"
+    },
+    {
       "key": "status.throughput.pending",
       "en": "tokens/s not yet measured",
       "ko": "토큰/초 아직 측정되지 않음",
@@ -5732,8 +5792,8 @@
     },
     {
       "key": "status.throughput.unobserved",
-      "en": "No running model is selected. Open one from the status bar to see its tokens per second.",
-      "ko": "선택된 실행 중인 모델이 없습니다. 상태 표시줄에서 모델을 열면 초당 토큰을 볼 수 있습니다.",
+      "en": "The selected model is not running. Select a running model to see its tokens per second.",
+      "ko": "선택한 모델이 실행 중이 아닙니다. 실행 중인 모델을 선택하면 초당 토큰을 볼 수 있습니다.",
       "test_id": "status-throughput-unobserved"
     },
     {

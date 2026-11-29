@@ -2,13 +2,16 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initialSnapshot } from '../../state/reducer';
-import type { MeasuredValue, RuntimeSnapshot, WebUiSnapshot } from '../../api/types';
+import type { CatalogEntry, MeasuredValue, RuntimeSnapshot, WebUiSnapshot } from '../../api/types';
+import catalogFixture from '../../../../tests/fixtures/webui/examples/catalog.page.json';
+import { shellThroughput } from '../../provider-surfaces';
 import runtimeFixture from '../../../../tests/fixtures/webui/examples/runtime.snapshot.json';
 import { validateRuntime } from '../../api/validation';
 import { t } from '../../i18n/catalog';
-import { ActivityPage } from './index';
+import { ActivityPage, modelOptions } from './index';
 import { RuntimeView } from './runtime';
 import { visibleText } from '../../test-dom';
+import type { RuntimeObservation } from '../../state/runtime';
 
 let snapshot: WebUiSnapshot = initialSnapshot();
 const actions = { refresh: vi.fn(async () => undefined), cancelOperation: vi.fn(async () => undefined), selectModel: vi.fn() };
@@ -35,7 +38,9 @@ function observe(measurements: Record<string, MeasuredValue>, extra: Partial<Web
   snapshot = { ...initialSnapshot(), connection: 'ready', selectedModelId: runtime.model_id, runtimes: new Map([[runtime.model_id, runtime]]), runtimeHistory: [{ receivedAt: Date.parse(at), runtime }], lastUpdatedAt: Date.parse(at), ...extra };
   return runtime;
 }
-const tiles = (element: Element): Element[] => [...element.querySelectorAll('[data-testid="runtime-summary"] .activity-metric')];
+// The four counter cards; the tokens-per-second card leads the row and is checked on its own.
+const tiles = (element: Element): Element[] => [...element.querySelectorAll('[data-testid="runtime-summary"] .activity-metric:not(.activity-metric--rate)')];
+const observationOf = (runtime: RuntimeSnapshot, history: WebUiSnapshot['runtimeHistory'] = []): RuntimeObservation => ({ modelId: runtime.model_id, selected: true, running: true, runtime, history, tokensPerSecond: null, busy: false, blockers: [] });
 
 describe('runtime summary tiles', () => {
   it.each(['en', 'ko'] as const)('always shows four %s tiles in order, keeping measured zero and unknown apart', (locale) => {
@@ -90,16 +95,17 @@ describe('runtime summary tiles', () => {
     const lastX = xs.at(-1) ?? width;
     expect(lastX).toBeLessThan(width * 0.85);
   });
-  it('shows four decorative loading tiles under one localized status until the first sample', () => {
+  it('shows five decorative loading cards under one localized status until the first sample', () => {
     const runtime = validateRuntime(runtimeFixture);
     snapshot = { ...initialSnapshot(), connection: 'polling', selectedModelId: runtime.model_id };
     const element = mount('ko');
     expect(tiles(element)).toHaveLength(4);
+    expect(element.querySelectorAll('[data-testid="runtime-summary"] .activity-metric--rate')).toHaveLength(1);
     const statuses = [...element.querySelectorAll('.activity-runtime [role="status"]')];
     expect(statuses.map((status) => status.textContent)).toEqual([t('ko', 'activity.waiting')]);
     expect(element.querySelector('[aria-label="Loading"]')).toBeNull();
     const shapes = [...element.querySelectorAll('[data-testid="runtime-summary"] .astryx-skeleton')];
-    expect(shapes.length).toBeGreaterThanOrEqual(4);
+    expect(shapes.length).toBeGreaterThanOrEqual(5);
     for (const shape of shapes) expect(shape.getAttribute('aria-hidden')).toBe('true');
     expect(element.textContent).not.toContain('N/A');
   });
@@ -108,14 +114,14 @@ describe('runtime summary tiles', () => {
     const runtime = validateRuntime(runtimeFixture);
     const element = document.createElement('div'); document.body.append(element);
     const root = createRoot(element);
-    act(() => root.render(<RuntimeView runtime={runtime} points={[]} historyEnd={null} locale="en" stale={false} runtimeStale />));
+    act(() => root.render(<RuntimeView observation={observationOf(runtime)} points={[]} historyEnd={null} locale="en" stale={false} runtimeStale />));
     cleanup = () => { act(() => root.unmount()); element.remove(); };
     expect([...element.querySelectorAll('.activity-runtime [role="status"]')].map((status) => status.textContent)).toEqual([t('en', 'activity.waiting')]);
     expect(element.textContent).not.toContain(t('en', 'activity.stale'));
     expect(element.textContent).not.toContain(t('en', 'activity.runtime_stale'));
     expect(element.querySelector('.uic-stat-card__value')?.textContent ?? '').toBe('');
     // The first sample brings the tiles.
-    act(() => root.render(<RuntimeView runtime={runtime} points={[]} historyEnd={1} locale="en" stale={false} runtimeStale={false} />));
+    act(() => root.render(<RuntimeView observation={observationOf(runtime, [{ receivedAt: 1, runtime }])} points={[]} historyEnd={1} locale="en" stale={false} runtimeStale={false} />));
     expect(element.querySelector('.activity-runtime [role="status"]')).toBeNull();
     expect(tiles(element)).toHaveLength(4);
     expect(element.querySelector('[data-testid="runtime-summary"]')?.getAttribute('aria-busy')).toBeNull();
@@ -127,6 +133,58 @@ describe('runtime summary tiles', () => {
     expect(tiles(element)).toHaveLength(0);
     expect(element.textContent).toContain(t('en', 'activity.unavailable'));
     expect(element.textContent).not.toContain('N/A');
+  });
+});
+
+describe('tokens per second, shared with the status bar', () => {
+  const entry = (state: 'ready' | 'unloaded') => ({ ...catalogFixture.items[0], identity: { ...catalogFixture.items[0].identity, id: validateRuntime(runtimeFixture).model_id, display_name: 'Observed Model' }, lifecycle: { ...catalogFixture.items[0].lifecycle, state } }) as CatalogEntry;
+  const sample = (receivedAt: number, tokens: number, us: number, processing = false): WebUiSnapshot['runtimeHistory'][number] => {
+    const runtime = validateRuntime(runtimeFixture);
+    return { receivedAt, runtime: { ...runtime, measurements: { ...runtime.measurements, decode_tokens_total: measured(tokens, 'tokens'), decode_time_us_total: measured(us, 'us') }, slots: { ...runtime.slots, available: true, reason: null, items: [{ id: 0, processing, prompt_tokens: null, cached_prompt_tokens: null, decoded_tokens: null }] } } };
+  };
+  function live(selected: boolean, history: WebUiSnapshot['runtimeHistory']): WebUiSnapshot {
+    const runtime = history.at(-1)?.runtime ?? validateRuntime(runtimeFixture);
+    return { ...initialSnapshot(), auth: { status: 'authenticated', tokenPresent: true }, connection: 'ready', catalog: [entry('ready')], catalogSequence: 1, selectedModelId: selected ? runtime.model_id : null, runtimes: new Map([[runtime.model_id, runtime]]), runtimeHistory: history, lastUpdatedAt: history.at(-1)?.receivedAt ?? null };
+  }
+  it.each(['en', 'ko'] as const)('leads the row with the status bar\'s own %s figure, without a selection', (locale) => {
+    snapshot = live(false, [sample(1, 100, 1_000_000), sample(2_001, 140, 2_000_000, true)]);
+    const element = mount(locale);
+    const rate = element.querySelector('[data-testid="activity-rate"]');
+    const bar = shellThroughput(locale, snapshot);
+    expect(bar.state).toBe('live');
+    expect(rate?.querySelector('.uic-stat-card__value')?.textContent).toBe(bar.state === 'live' ? bar.text : '');
+    expect(rate?.textContent).toContain(t(locale, 'activity.rate_busy'));
+    // The picker's empty option names the model observed automatically; the selection stays empty.
+    expect(modelOptions(snapshot.catalog, locale, 'Observed Model')[0].label).toBe(t(locale, 'activity.auto', { name: 'Observed Model' }));
+    expect(actions.selectModel).not.toHaveBeenCalled();
+  });
+  it('reads not yet measured before two samples bracket a completed request, as the status bar does', () => {
+    snapshot = live(true, [sample(1, 100, 1_000_000)]);
+    const rate = mount().querySelector('[data-testid="activity-rate"]');
+    expect(rate?.querySelector('.uic-stat-card__value')?.textContent).toBe(t('en', 'format.not_measured'));
+    expect(rate?.textContent).toContain(t('en', 'activity.rate_pending'));
+    expect(shellThroughput('en', snapshot)).toMatchObject({ state: 'pending' });
+  });
+  it('says why when metrics are off, in the words the status bar uses', () => {
+    const base = sample(1, 0, 0);
+    const off = { ...base, runtime: { ...base.runtime, measurements: { ...base.runtime.measurements, decode_tokens_total: missing('tokens', 'metrics disabled; restart with --metrics') } } };
+    snapshot = live(true, [off]);
+    const rate = mount().querySelector('[data-testid="activity-rate"]');
+    expect(rate?.querySelector('.uic-stat-card__value')?.textContent).toBe(t('en', 'format.unknown'));
+    expect(rate?.textContent).toContain(t('en', 'activity.reason.metrics_disabled'));
+    expect(shellThroughput('en', snapshot)).toMatchObject({ state: 'unavailable', reason: t('en', 'activity.reason.metrics_disabled') });
+  });
+  it('shows no rate when the status bar shows none, even with a measurable rate in the samples', () => {
+    const rateValue = (): string | null | undefined => mount().querySelector('[data-testid="activity-rate"] .uic-stat-card__value')?.textContent;
+    // Slots off, metrics on: the counters still bracket a request, but the bar reads unavailable.
+    const slotsOff = [sample(1, 100, 1_000_000), sample(2_001, 140, 2_000_000)].map((item) => ({ ...item, runtime: { ...item.runtime, slots: { ...item.runtime.slots, available: false, reason: 'slots disabled; restart with --slots', items: [] } } }));
+    snapshot = live(true, slotsOff);
+    expect(shellThroughput('en', snapshot)).toMatchObject({ state: 'unavailable', reason: t('en', 'activity.slots_reason.disabled') });
+    expect(rateValue()).toBe(t('en', 'format.unknown'));
+    // The selected model stopped after a rate was measured: its samples remain, the bar reads unavailable.
+    snapshot = { ...live(true, [sample(1, 100, 1_000_000), sample(2_001, 140, 2_000_000)]), catalog: [entry('unloaded'), { ...entry('ready'), identity: { ...entry('ready').identity, id: 'mdl_running', display_name: 'Other Model' } }] };
+    expect(shellThroughput('en', snapshot)).toMatchObject({ state: 'unavailable', reason: t('en', 'status.throughput.unobserved') });
+    expect(rateValue()).toBe(t('en', 'format.unknown'));
   });
 });
 

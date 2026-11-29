@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import { appendRuntimeHistory, boundOperations } from './observation';
+import { observedModelId } from './runtime';
 import { WEBUI_SCHEMA_VERSION } from '../api/types';
 import type { BootstrapResponse, CatalogEntry, CatalogListResponse, ModelId, Operation, OperationId, OperationsListResponse, PendingReconciliation, RuntimeSnapshot, UiClientError, UiEvent, WebUiSnapshot } from '../api/types';
 
@@ -38,7 +39,12 @@ export function reduceWebUiSnapshot(state: WebUiSnapshot, action: WebUiAction): 
   if (action.type === 'login-start') return { ...state, auth: { status: 'authenticating', tokenPresent: true }, connection: 'bootstrapping', error: null };
   if (action.type === 'login-success') return loginSuccess(state, action.bootstrap, action.now);
   if (action.type === 'logout') return { ...initialSnapshot(), lastUpdatedAt: action.now };
-  if (action.type === 'select-model') return { ...state, selectedModelId: action.modelId, runtimeHistory: [] };
+  if (action.type === 'select-model') {
+    // History follows the observed model, not the selection: choosing the model that was already
+    // observed automatically keeps its samples (and so its rate) instead of starting over.
+    const next = { ...state, selectedModelId: action.modelId };
+    return observedModelId(next) === observedModelId(state) ? next : { ...next, runtimeHistory: [] };
+  }
   if (action.type === 'catalog') return applyCatalog(state, action.response, action.now);
   if (action.type === 'operations-snapshot') return applyOperationsSnapshot(state, action.response, action.now);
   if (action.type === 'operation') return applyOperation(state, action.operation, action.sequence, action.now);
@@ -95,7 +101,7 @@ function applyRuntimeSnapshot(state: WebUiSnapshot, runtime: RuntimeSnapshot, se
   if (sequence !== null && previousFence !== undefined && sequence < previousFence) return state;
   const fences = sequence === null ? state.resourceFences.runtimes : mapSet(state.resourceFences.runtimes, runtime.model_id, sequence);
   const resourceFences = { ...state.resourceFences, runtimes: fences };
-  return markSuccessful({ ...state, runtimes: mapSet(state.runtimes, runtime.model_id, runtime), runtimeHistory: runtime.model_id === state.selectedModelId ? appendRuntimeHistory(state.runtimeHistory, runtime, now) : state.runtimeHistory, serverInstanceId: runtime.server_instance_id, lastSequence: minReplaySequence(resourceFences), error: null, resourceFences }, now);
+  return markSuccessful({ ...state, runtimes: mapSet(state.runtimes, runtime.model_id, runtime), runtimeHistory: runtime.model_id === observedModelId(state) ? appendRuntimeHistory(state.runtimeHistory, runtime, now) : state.runtimeHistory, serverInstanceId: runtime.server_instance_id, lastSequence: minReplaySequence(resourceFences), error: null, resourceFences }, now);
 }
 
 function applyEvent(state: WebUiSnapshot, event: UiEvent, now: number): WebUiSnapshot {
@@ -128,7 +134,7 @@ function applyRuntime(state: WebUiSnapshot, event: Extract<UiEvent, { type: 'run
   const previousFence = state.resourceFences.runtimes.get(runtime.model_id);
   if (previousFence !== undefined && event.sequence <= previousFence) return state;
   const resourceFences = { ...state.resourceFences, runtimes: mapSet(state.resourceFences.runtimes, runtime.model_id, event.sequence) };
-  return markSuccessful({ ...state, runtimes: mapSet(state.runtimes, runtime.model_id, runtime), runtimeHistory: runtime.model_id === state.selectedModelId ? appendRuntimeHistory(state.runtimeHistory, runtime, now) : state.runtimeHistory, serverInstanceId: event.server_instance_id, lastEventId: event.event_id, lastSequence: minReplaySequence(resourceFences), connection: 'streaming', resourceFences }, now);
+  return markSuccessful({ ...state, runtimes: mapSet(state.runtimes, runtime.model_id, runtime), runtimeHistory: runtime.model_id === observedModelId(state) ? appendRuntimeHistory(state.runtimeHistory, runtime, now) : state.runtimeHistory, serverInstanceId: event.server_instance_id, lastEventId: event.event_id, lastSequence: minReplaySequence(resourceFences), connection: 'streaming', resourceFences }, now);
 }
 
 function resetForResnapshot(state: WebUiSnapshot, event: Extract<UiEvent, { type: 'server_restart' | 'gap' | 'reset' }>, now: number): WebUiSnapshot {
