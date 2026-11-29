@@ -53,6 +53,8 @@ export function SettingsScreen(props: { appearance: AppearancePreferences; setAp
   const [query, setQuery] = useState('');
   const [at, setAt] = useState<{ section: SettingsSection; level: SettingsLevel | null }>({ section: props.section, level: null });
   const level = at.section === props.section ? at.level : null;
+  // A level belongs to one visit of its tab: leaving the tab by any route (a tab, a link, the hash) closes it.
+  useEffect(() => { setAt((old) => (old.section === props.section ? old : { section: props.section, level: null })); }, [props.section]);
   // The row to focus once it renders, and how many frames to wait for it.
   const [pending, setPending] = useState<{ anchor: string; frames: number } | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);

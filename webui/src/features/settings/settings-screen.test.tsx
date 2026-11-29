@@ -198,6 +198,15 @@ describe('Settings drill-down levels', () => {
     expect(document.activeElement).toBe(host.querySelector('[data-testid="settings-drill-appearance-glass"]'));
   });
 
+  it('leaves the level when the hash moves to another tab and back', () => {
+    renderAt('#settings/requests');
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="settings-drill-requests-advanced"]')?.click());
+    expect(visible(row('requests.seed'))).toBe(true);
+    for (const next of ['#settings/appearance', '#settings/requests']) act(() => { window.history.replaceState(null, '', next); window.dispatchEvent(new HashChangeEvent('hashchange')); });
+    expect(visible(row('requests.seed'))).toBe(false);
+    expect(visible(row('requests.temperature'))).toBe(true);
+  });
+
   it('leaves the level when the tab changes', () => {
     renderAt('#settings/requests');
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="settings-drill-requests-advanced"]')?.click());
