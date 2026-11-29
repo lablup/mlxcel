@@ -10,7 +10,7 @@ const webui = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const lockfile = readFileSync(join(webui, 'pnpm-lock.yaml'), 'utf8');
 
 describe('ui-common 0.2 dependency boundary', () => {
-  it('resolves exactly one copy of Astryx core, so lab components share its theme and layer contexts', () => {
+  it('resolves exactly one copy of Astryx core, so every layer shares its theme and layer contexts', () => {
     // A second resolution of core (another version, or the same version under another peer
     // set) would give a second copy of every theme and layer context. The lockfile's snapshot keys list each one;
     // pnpm 12 writes a leading environment document with its own snapshots, so take the last.
@@ -18,7 +18,8 @@ describe('ui-common 0.2 dependency boundary', () => {
     const cores = Array.from(snapshots.matchAll(/^ {2}'?@astryxdesign\/core@([^:']+)'?:$/gm), (match) => match[1]);
     expect(cores).toHaveLength(1);
     expect(cores[0]).toMatch(/^0\.7\.11\(/);
-    expect(lockfile).toMatch(/^ {2}'@astryxdesign\/lab>@astryxdesign\/core': 0\.7\.11$/m);
+    // The lab canary peers on a second core; it is not installed, and no subpath that needs it is imported.
+    expect(lockfile).not.toMatch(/@astryxdesign\/lab@/);
   });
 
   it('ships the Astryx popover slide rules as the stylesheet index.html links', async () => {
