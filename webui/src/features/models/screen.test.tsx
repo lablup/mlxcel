@@ -7,6 +7,7 @@ import type { WebUiSnapshot, Operation, RuntimeSnapshot } from '../../api/types'
 import { validateRuntime } from '../../api/validation';
 import { WebUiHttpError } from '../../api/client';
 import { t } from '../../i18n/catalog';
+import { requestDetail } from './detail-request';
 import { isolate } from './labels';
 import { resetLibraryView } from './library-view';
 import { ModelsLibrary } from './screen';
@@ -61,6 +62,25 @@ async function input(id: string, value: string): Promise<void> {
     node.dispatchEvent(new Event('input', { bubbles: true }));
   });
 }
+const DETAIL = 'dialog[data-testid="models-inspector-drawer"]';
+const detail = (): HTMLDialogElement | null => host.querySelector<HTMLDialogElement>(DETAIL);
+/** Opens the detail dialog of the selected model (or the first row) through its row's Inspect button. */
+async function openDetails(): Promise<void> {
+  if (detail()?.open) return;
+  const selected = state.catalog.find((entry) => entry.identity.id === state.selectedModelId);
+  const buttons = [...host.querySelectorAll<HTMLButtonElement>('[aria-label^="Inspect"]')];
+  const inspect = buttons.find((item) => selected !== undefined && item.getAttribute('aria-label') === `Inspect ${isolate(selected.identity.display_name)}`) ?? buttons[0];
+  await act(async () => requireValue(inspect ?? null).click());
+}
+async function openTab(value: 'overview' | 'capabilities' | 'advanced'): Promise<void> {
+  await act(async () => requireValue(host.querySelector<HTMLElement>(`${DETAIL} [role="tab"][data-tab-value="${value}"]`)).click());
+}
+/** A row's overflow menu item: the menu is anchored in the top layer, outside the row's cell. */
+function rowMenuItem(row: HTMLTableRowElement, id: string): HTMLElement | null {
+  const trigger = row.querySelector<HTMLElement>('[data-testid="models-row-more"]');
+  const menu = trigger ? document.getElementById(trigger.getAttribute('aria-controls') ?? '') : null;
+  return menu?.querySelector<HTMLElement>(`[data-testid="${id}"]`) ?? null;
+}
 const runtimeFixture = validateRuntime(Object.fromEntries(Object.entries(runtimeJson).filter(([key]) => key !== '$schemaName')));
 const download: Operation = {
   operation_id: 'op_download',
@@ -90,6 +110,10 @@ describe('Models workflows', () => {
     };
     render();
     expect(host.querySelector('[data-testid="models-empty"]')).not.toBeNull();
+    // The empty state owns the primary action: Add model is there, and only there.
+    expect(host.querySelectorAll('[data-testid="models-add"]')).toHaveLength(1);
+    expect(host.querySelector('[data-testid="models-empty"] [data-testid="models-add"]')).not.toBeNull();
+    expect(host.querySelector('.ds-page-header [data-testid="models-add"]')).toBeNull();
     // Roots are the empty state's action, not a permanent disclosure on the page.
     expect(host.textContent).not.toContain('--models-dir /path/to/models');
     await click('models-roots');
@@ -128,6 +152,7 @@ describe('Models workflows', () => {
   });
   it('rejects a stale delete confirmation after another tab changes the revision', async () => {
     render();
+    await openDetails();
     await click('models-delete');
     await input('models-confirm-name', model().identity.id);
     state = { ...state, catalog: [{ ...model(), identity: { ...model().identity, revision: 5 } }] };
@@ -139,6 +164,7 @@ describe('Models workflows', () => {
   });
   it('tells the user to type the opaque model ID shown in the delete dialog, not the model name', async () => {
     render();
+    await openDetails();
     await click('models-delete');
     const dialog = requireValue(host.querySelector('[data-testid="models-confirm"]'));
     const body = requireValue(dialog.querySelector('p'));
@@ -153,6 +179,7 @@ describe('Models workflows', () => {
   });
   it('requires exact typed managed-cache identity and distinguishes unload from disk deletion', async () => {
     render();
+    await openDetails();
     await click('models-delete');
     await input('models-confirm-name', 'DELETE');
     expect(button('models-confirm-submit').disabled).toBe(true);
@@ -171,9 +198,10 @@ describe('Models workflows', () => {
       }),
     );
     render();
+    await openDetails();
     await click('models-load');
     expect(host.querySelector('[data-testid="models-confirm"]')).not.toBeNull();
-    expect(host.textContent).toContain('Do not repeatedly load');
+    expect(host.textContent).toContain('Do not run it again and again');
     expect(button('models-confirm-submit').disabled).toBe(true);
     expect(actions.loadModel).toHaveBeenCalledTimes(1);
   });
@@ -221,6 +249,7 @@ describe('Models workflows', () => {
   );
   it('freezes confirmations across a server restart and disables stale mutations', async () => {
     render();
+    await openDetails();
     await click('models-delete');
     await input('models-confirm-name', model().identity.id);
     state = { ...state, serverInstanceId: 'srv_new', connection: 'stale' };
@@ -263,6 +292,7 @@ describe('reviewed asynchronous recovery paths', () => {
     };
     state = { ...state, catalog: [model(), ready, busy] };
     render();
+    await openDetails();
     await click('models-load');
     expect(actions.loadModel).toHaveBeenCalledTimes(1);
     const failed: Operation = {
@@ -275,7 +305,9 @@ describe('reviewed asynchronous recovery paths', () => {
     };
     state = { ...state, operations: new Map([[failed.operation_id, failed]]) };
     render();
-    const recovery = button('models-row-capacity');
+    const alphaRow = requireValue([...host.querySelectorAll<HTMLTableRowElement>('[data-testid="models-table"] tbody tr')].find((item) => item.querySelector('.truncate')?.textContent === model().identity.display_name) ?? null);
+    const recovery = requireValue(rowMenuItem(alphaRow, 'models-row-capacity'));
+    expect(recovery.getAttribute('role')).toBe('menuitem');
     expect(recovery.textContent).toBe(t('en', 'models.library.load_evict'));
     await act(async () => recovery.click());
     const listed = Array.from(host.querySelectorAll('[data-testid="models-confirm"] li'));
@@ -310,7 +342,7 @@ describe('reviewed asynchronous recovery paths', () => {
     expect(host.querySelector('[data-testid="models-add-dialog"]')?.textContent).toContain('revision not found');
     expect(host.querySelector<HTMLInputElement>('[data-testid="models-repo"]')?.value).toBe('owner/repo');
   });
-  it('keeps the library actions in the PageHeader and the stale and action errors in its error slot', async () => {
+  it('keeps the library actions in the PageHeader and the stale and action errors in inline banners with the raw reason in Details', async () => {
     actions.refreshCatalog.mockRejectedValue(
       new WebUiHttpError(409, {
         request_id: 'req_busy',
@@ -328,11 +360,17 @@ describe('reviewed asynchronous recovery paths', () => {
       t('en', 'models.library.rescan'),
       'Refresh server state',
     ]);
-    expect(header.querySelector('.uic-page-header__error')).toBeNull();
+    // The list page has no subtitle: the sticky top holds the one summary line of counts.
+    expect(host.querySelector('.ds-page-description')).toBeNull();
+    expect(host.querySelector('.ds-banner')).toBeNull();
     await click('models-rescan');
     const actionError = requireValue(host.querySelector<HTMLElement>('[data-testid="models-action-error"]'));
-    expect(actionError.matches('.ds-page-header .uic-page-header__error[role="alert"]')).toBe(true);
-    expect(actionError.querySelector('.uic-page-header__error-text')?.textContent).toBe(t('en', 'models.library.error'));
+    expect(actionError.matches('.models-top .ds-banner[role="alert"]')).toBe(true);
+    expect(actionError.textContent).toContain(t('en', 'models.library.error'));
+    // The server's own message is not user copy: it sits in the closed Details disclosure.
+    const reason = requireValue(actionError.querySelector<HTMLDetailsElement>('details.models-error-details'));
+    expect(reason.open).toBe(false);
+    expect(reason.querySelector('p')?.textContent).toBe('catalog refresh already running');
     const retry = requireValue(actionError.querySelector<HTMLButtonElement>('button'));
     expect(retry.textContent).toBe('Refresh server state');
     await act(async () => retry.click());
@@ -341,15 +379,28 @@ describe('reviewed asynchronous recovery paths', () => {
     state = { ...state, connection: 'stale', error: { code: 'stale', message: 'server restarted', retryable: true } };
     render();
     const stale = requireValue(host.querySelector<HTMLElement>('[data-testid="connection-error-title"]'));
-    expect(stale.matches('.ds-page-header .uic-page-header__error[role="alert"]')).toBe(true);
-    expect(stale.querySelector('.uic-page-header__error-text')?.textContent).toBe(t('en', 'models.library.stale'));
-    expect(stale.querySelector('.uic-page-header__error-detail')?.textContent).toBe('server restarted');
+    expect(stale.matches('.models-top .ds-banner[role="alert"]')).toBe(true);
+    expect(stale.textContent).toContain(t('en', 'models.library.stale'));
+    expect(stale.querySelector('details.models-error-details p')?.textContent).toBe('server restarted');
     expect(button('models-rescan').disabled).toBe(true);
     await act(async () => requireValue(stale.querySelector<HTMLButtonElement>('button')).click());
     expect(actions.refresh).toHaveBeenCalledTimes(2);
-    expect(host.querySelectorAll('.uic-page-header__error')).toHaveLength(1);
+    expect(host.querySelectorAll('.ds-banner')).toHaveLength(1);
   });
-  it('keeps rescan and lifecycle read-only in single-model mode', () => {
+  it('sums the library in one line: models, running models and their size on disk', () => {
+    const running = { ...model(), identity: { ...model().identity, id: 'id_running', display_name: 'running-one' }, lifecycle: { ...model().lifecycle, state: 'ready' as const }, metadata: { ...model().metadata, disk_bytes: 2048 } };
+    state = { ...state, catalog: [{ ...model(), metadata: { ...model().metadata, disk_bytes: 1024 } }, running] };
+    render();
+    const summary = requireValue(host.querySelector<HTMLElement>('[data-testid="models-summary"]'));
+    expect(summary.getAttribute('aria-label')).toBe(t('en', 'models.summary.label'));
+    expect(summary.textContent).toBe('2 models1 running3 KiB on disk');
+    // It sits above the toolbar, in the list page's top.
+    expect(summary.parentElement?.classList.contains('models-top')).toBe(true);
+    state = { ...state, catalog: [model()] };
+    render();
+    expect(host.querySelector('[data-testid="models-summary"]')?.textContent).toContain('1 model');
+  });
+  it('keeps rescan and lifecycle read-only in single-model mode', async () => {
     if (!state.bootstrap) throw new Error('Missing fixture');
     state = {
       ...state,
@@ -365,6 +416,7 @@ describe('reviewed asynchronous recovery paths', () => {
       },
     };
     render();
+    await openDetails();
     expect(button('models-rescan').disabled).toBe(true);
     expect(button('models-load').disabled).toBe(true);
     expect(button('models-add').disabled).toBe(true);
@@ -375,6 +427,7 @@ describe('reviewed destructive identity fences', () => {
   it('requires the exact cache ID rather than a duplicate display name or another entry ID', async () => {
     const duplicate = { ...model(), identity: { ...model().identity, id: `mdl_${'d'.repeat(43)}` } };
     state = { ...state, catalog: [model(), duplicate] }; render();
+    await openDetails();
     await click('models-delete');
     expect(host.querySelector('[data-testid="models-confirm"]')?.textContent).toContain(model().identity.id);
     await input('models-confirm-name', model().identity.display_name);
@@ -390,7 +443,7 @@ describe('reviewed destructive identity fences', () => {
     const idle = { ...model(), identity: { ...model().identity, id: 'idle-target' }, lifecycle: { ...model().lifecycle, state: 'ready' as const } };
     state = { ...state, catalog: [model(), idle] };
     actions.loadModel.mockRejectedValueOnce(new WebUiHttpError(409, { request_id: 'req_full', error: { code: 'conflict', message: 'capacity full', retryable: false } }));
-    render(); await click('models-load');
+    render(); await openDetails(); await click('models-load');
     await chooseOption(requireValue(host.querySelector('[data-testid="models-eviction-target"]')), idle.identity.display_name);
     expect(button('models-confirm-submit').disabled).toBe(false);
     state = { ...state, catalog: [model(), { ...idle, identity: { ...idle.identity, revision: idle.identity.revision + 1 } }] }; render();
@@ -408,7 +461,7 @@ describe('library row activation', () => {
   const rowCell = (row: number, column: number): HTMLElement =>
     requireValue(host.querySelectorAll('[data-testid="models-table"] tbody tr')[row]?.querySelectorAll<HTMLElement>('td')[column] ?? null);
 
-  it('opens the inspector from a non-name cell without loading, exactly once per click', async () => {
+  it('opens the detail dialog from a non-name cell without loading, exactly once per click', async () => {
     state = { ...state, catalog: entries, selectedModelId: null };
     render();
     await act(async () => rowCell(1, 1).click());
@@ -459,12 +512,12 @@ describe('library row actions', () => {
     );
   const inRow = (name: string, id: string): HTMLButtonElement | null => row(name).querySelector<HTMLButtonElement>(`[data-testid="${id}"]`);
 
-  it('loads, opens Chat and unloads from the row, without selecting or opening the inspector first', async () => {
+  it('loads, opens Chat and unloads from the row, without selecting or opening the detail dialog first', async () => {
     const other = { ...model(), identity: { ...model().identity, id: `mdl_${'e'.repeat(43)}`, display_name: 'bravo' } };
     state = { ...state, catalog: [model(), other], selectedModelId: null };
     render();
-    expect(host.querySelector('aside[aria-label="Model details"]')).toBeNull();
-    expect(inRow('bravo', 'models-row-chat')).toBeNull();
+    expect(detail()).toBeNull();
+    expect(rowMenuItem(row('bravo'), 'models-row-chat')).toBeNull();
     await act(async () => inRow('bravo', 'models-row-load')?.click());
     expect(actions.loadModel).toHaveBeenCalledTimes(1);
     expect(actions.loadModel.mock.calls[0][0]).toMatchObject({ action: 'load', model_id: other.identity.id, expected_revision: 4 });
@@ -472,29 +525,39 @@ describe('library row actions', () => {
     state = { ...state, catalog: [model(), ready(other)] };
     render();
     expect(inRow('bravo', 'models-row-load')).toBeNull();
-    expect(inRow('bravo', 'models-row-chat')?.getAttribute('aria-label')).toBe(t('en', 'models.library.chat_named', { name: isolate('bravo') }));
+    // Use in Chat is in the row's overflow menu, which the trigger names after the model.
+    expect(rowMenuItem(row('bravo'), 'models-row-chat')?.textContent).toBe(t('en', 'models.library.chat'));
+    expect(inRow('bravo', 'models-row-more')?.getAttribute('aria-label')).toBe(t('en', 'models.library.more_named', { name: isolate('bravo') }));
+    expect(inRow('bravo', 'models-row-unload')?.textContent).toBe(t('en', 'common.stop'));
     await act(async () => inRow('bravo', 'models-row-unload')?.click());
     expect(actions.unloadModel).not.toHaveBeenCalled();
     await click('models-confirm-submit');
     expect(actions.unloadModel).toHaveBeenCalledWith(expect.objectContaining({ action: 'unload', model_id: other.identity.id }));
     window.location.hash = '';
-    await act(async () => inRow('bravo', 'models-row-chat')?.click());
+    await act(async () => rowMenuItem(row('bravo'), 'models-row-chat')?.click());
     expect(actions.selectModel).toHaveBeenCalledWith(other.identity.id);
     expect(window.location.hash).toBe('#chat');
-    expect(host.querySelector('aside[aria-label="Model details"]')).toBeNull();
+    expect(detail()).toBeNull();
   });
 
   it('keeps a loading row in place with Load disabled, and hides lifecycle controls in single-model mode', () => {
     const loading = { ...model(), lifecycle: { ...model().lifecycle, state: 'loading' as const, busy: true } };
     state = { ...state, catalog: [loading], selectedModelId: null };
     render();
+    // Preparing holds the Run slot, disabled, so a starting model cannot be submitted twice.
     expect(inRow('alpha', 'models-row-load')?.disabled).toBe(true);
-    expect(inRow('alpha', 'models-row-delete')?.disabled).toBe(true);
+    expect(inRow('alpha', 'models-row-load')?.textContent).toContain(t('en', 'status.model.preparing'));
+    expect(inRow('alpha', 'models-row-load')?.getAttribute('aria-label')).toBe(t('en', 'notice.model.preparing', { model: isolate('alpha') }));
+    expect(rowMenuItem(row('alpha'), 'models-row-delete')?.getAttribute('aria-disabled')).toBe('true');
+    // The State column says Preparing too, the word the pill and the status bar use for a starting model.
+    expect(row('alpha').querySelector('.models-col-state')?.textContent).toBe(t('en', 'status.model.preparing'));
     if (!state.bootstrap) throw new Error('Missing fixture');
     state = { ...state, catalog: [model(), { ...ready(), identity: { ...model().identity, id: 'id_ready', display_name: 'ready-one' } }], bootstrap: { ...state.bootstrap, server: { ...state.bootstrap.server, mode: 'single_model' } } };
     render();
-    for (const id of ['models-row-load', 'models-row-unload', 'models-row-delete']) expect(host.querySelector(`[data-testid="${id}"]`)).toBeNull();
-    expect(inRow('ready-one', 'models-row-chat')).not.toBeNull();
+    for (const id of ['models-row-load', 'models-row-unload', 'models-row-delete']) expect(document.querySelector(`[data-testid="${id}"]`)).toBeNull();
+    expect(rowMenuItem(row('ready-one'), 'models-row-chat')).not.toBeNull();
+    // A row with nothing in its menu shows no ellipsis that would open empty.
+    expect(inRow('alpha', 'models-row-more')).toBeNull();
     expect(host.querySelectorAll('[aria-label^="Inspect"]')).toHaveLength(2);
   });
 
@@ -526,11 +589,11 @@ describe('library row actions', () => {
     expect(actions.loadModel).toHaveBeenCalledTimes(1);
     render();
     expect(document.activeElement).toBe(inRow('alpha', 'models-row-load'));
-    // Ready through another path (another tab, the inspector): the failed intent must not fire.
+    // Ready through another path (another tab, the detail dialog): the failed intent must not fire.
     act(() => (document.activeElement as HTMLElement | null)?.blur());
     state = { ...state, catalog: [{ ...ready(), identity: { ...model().identity, revision: 6 } }] };
     render();
-    expect(document.activeElement).not.toBe(inRow('alpha', 'models-row-chat'));
+    expect(document.activeElement).not.toBe(inRow('alpha', 'models-row-unload'));
     expect(document.activeElement).toBe(document.body);
   });
 
@@ -538,7 +601,7 @@ describe('library row actions', () => {
     const embedding = { ...ready(), capabilities: [{ task: 'embedding' as const, phase: 'provider_ready' as const, available: true, reason: null }] };
     state = { ...state, catalog: [embedding], selectedModelId: null };
     render();
-    expect(inRow('alpha', 'models-row-chat')).toBeNull();
+    expect(rowMenuItem(row('alpha'), 'models-row-chat')).toBeNull();
     expect(inRow('alpha', 'models-row-load')).toBeNull();
     const unload = requireValue(inRow('alpha', 'models-row-unload'));
     expect(unload.disabled).toBe(false);
@@ -566,7 +629,7 @@ describe('library row actions', () => {
     expect(document.activeElement).toBe(inspect);
     state = { ...state, catalog: [{ ...ready(embedding), identity: { ...embedding.identity, revision: 6 }, capabilities: [{ task: 'embedding' as const, phase: 'provider_ready' as const, available: true, reason: null }] }] };
     render();
-    expect(inRow('alpha', 'models-row-chat')).toBeNull();
+    expect(rowMenuItem(row('alpha'), 'models-row-chat')).toBeNull();
     expect(document.activeElement).toBe(inRow('alpha', 'models-row-unload'));
   });
 
@@ -651,7 +714,8 @@ describe('library row actions', () => {
     state = { ...state, pendingReconciliations: new Map([['idem', { kind: 'model-action' as const, idempotencyKey: 'idem', operationId: null, modelId: model().identity.id, createdAt: 1 }]]) };
     render();
     const pending = requireValue(host.querySelector('[data-testid="models-pending"]'));
-    expect(pending.getAttribute('role')).toBe('status');
+    expect(pending.classList.contains('ds-notice')).toBe(true);
+    expect(pending.textContent).toContain(t('en', 'models.library.pending'));
     expect(pending.compareDocumentPosition(requireValue(host.querySelector('[data-testid="models-table"]'))) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
@@ -659,7 +723,7 @@ describe('library row actions', () => {
     const hostile = { ...model(), identity: { ...model().identity, display_name: 'evil‮ledom' } };
     state = { ...state, catalog: [hostile] };
     render();
-    await act(async () => inRow('evil‮ledom', 'models-row-delete')?.click());
+    await act(async () => rowMenuItem(row('evil‮ledom'), 'models-row-delete')?.click());
     const body = host.querySelector('[data-testid="models-confirm"] p')?.textContent ?? '';
     expect(body).toContain('⁨evil‮ledom⁩');
     expect(body).toContain(t('en', 'models.source.cache'));
@@ -687,8 +751,8 @@ describe('library rows and view state', () => {
     expect(inspect.getAttribute('aria-label')).toBe('Inspect ⁨a‮b⁩');
     expect(inspect.getAttribute('title')).toBe('Inspect ⁨a‮b⁩');
     expect(inRow(name, 'models-row-load')?.getAttribute('aria-label')).toBe(t('en', 'models.library.load_named', { name: '⁨a‮b⁩' }));
-    expect(inRow(name, 'models-row-delete')?.getAttribute('aria-label')).toBe(t('en', 'models.library.delete_named', { name: '⁨a‮b⁩' }));
-    expect(inRow(name, 'models-row-delete')?.getAttribute('title')).toBe(t('en', 'models.library.delete_named', { name: '⁨a‮b⁩' }));
+    expect(inRow(name, 'models-row-more')?.getAttribute('aria-label')).toBe(t('en', 'models.library.more_named', { name: '⁨a‮b⁩' }));
+    expect(inRow(name, 'models-row-more')?.getAttribute('title')).toBe(t('en', 'models.library.more_named', { name: '⁨a‮b⁩' }));
   });
 
   it('follows a row Unload to the page the row re-sorts onto and focuses its Load there', async () => {
@@ -779,12 +843,12 @@ describe('library rows and view state', () => {
     } finally {
       deleted.mockRestore();
     }
-    expect(inRow('ready-one', 'models-row-chat')).not.toBeNull();
+    expect(rowMenuItem(row('ready-one'), 'models-row-chat')).not.toBeNull();
   });
 });
 
 // #1918: internal identifiers and raw reasons are not user copy outside the Details disclosure.
-describe('inspector Details disclosure', () => {
+describe('detail dialog Details disclosure', () => {
   it('renders no opaque id, operation id or raw reason until Details is opened', async () => {
     const entry = model();
     const reasons = {
@@ -820,7 +884,11 @@ describe('inspector Details disclosure', () => {
     };
     render();
     const page = (): string => document.body.textContent ?? '';
-    expect(host.querySelector('aside[aria-label="Model details"]')).not.toBeNull();
+    await openDetails();
+    expect(detail()?.open).toBe(true);
+    for (const value of [entry.identity.id, loadOp.operation_id, ...Object.values(reasons)]) expect(page()).not.toContain(value);
+    // The Advanced tab holds the disclosure, still closed.
+    await openTab('advanced');
     for (const value of [entry.identity.id, loadOp.operation_id, ...Object.values(reasons)]) expect(page()).not.toContain(value);
     expect(page()).not.toMatch(/mdl_|op_/);
     await act(async () => {
@@ -834,12 +902,13 @@ describe('inspector Details disclosure', () => {
     expect(page()).not.toContain(loadOp.operation_id);
   });
 
-  it('shows context only for the runtime revision that matches, and memory only when estimated', () => {
+  it('shows context only for the runtime revision that matches, and memory only when estimated', async () => {
     const entry = { ...model(), metadata: { ...model().metadata, memory_estimate_bytes: null } };
     const runtime = (revision: number): RuntimeSnapshot => ({ ...runtimeFixture, model_id: entry.identity.id, revision, settings: { ...runtimeFixture.settings, effective: { ctx_size: 40960 } } });
     state = { ...state, catalog: [entry], runtimes: new Map([[entry.identity.id, runtime(entry.identity.revision - 1)]]) };
     render();
-    const overview = (): string => host.querySelector('.models-inspector > .models-overview')?.textContent ?? '';
+    await openDetails();
+    const overview = (): string => host.querySelector(`${DETAIL} .models-detail > .models-overview`)?.textContent ?? '';
     expect(overview()).not.toContain(t('en', 'models.library.context'));
     expect(overview()).not.toContain(t('en', 'models.library.memory'));
     state = { ...state, catalog: [{ ...entry, metadata: { ...entry.metadata, memory_estimate_bytes: 2048 } }], runtimes: new Map([[entry.identity.id, runtime(entry.identity.revision)]]) };
@@ -854,55 +923,83 @@ describe('inspector Details disclosure', () => {
   });
 });
 
-describe('inspector below 1100 px', () => {
-  afterEach(() => vi.unstubAllGlobals());
-  const narrow = (): void => {
-    vi.stubGlobal('matchMedia', (query: string) => ({ matches: !query.includes('min-width: 1100px'), media: query, addEventListener: () => undefined, removeEventListener: () => undefined }));
-  };
-  it('does not leave a drawer to open later when Inspect was used in a wide window', async () => {
+describe('detail dialog', () => {
+  it('opens from Inspect, never from a remembered selection, and closing keeps the selection', async () => {
     render();
-    await act(async () => requireValue(host.querySelector<HTMLButtonElement>('[aria-label^="Inspect"]')).click());
-    expect(host.querySelector('aside[aria-label="Model details"]')).not.toBeNull();
-    narrow();
-    render();
-    await act(async () => { await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))); });
-    expect(requireValue(host.querySelector<HTMLElement>('dialog.ds-drawer')).hasAttribute('open')).toBe(false);
-  });
-  it('makes the page behind the open drawer inert, and only while it is open or narrow', async () => {
-    const layout = (): Element => requireValue(host.querySelector('.models-layout'));
-    const inspect = async (): Promise<void> => { await act(async () => requireValue(host.querySelector<HTMLButtonElement>('[aria-label^="Inspect"]')).click()); };
-    // 1100 px and wider: the inspector is a pane beside the list, and nothing is inert.
-    render();
-    await inspect();
-    expect(layout().closest('[inert]')).toBeNull();
-    act(() => root.unmount());
-    root = createRoot(host);
-    narrow();
-    render();
-    expect(layout().closest('[inert]')).toBeNull();
-    await inspect();
-    expect(layout().closest('[inert]')).not.toBeNull();
-    expect(host.querySelector('.models-toolbar')?.closest('[inert]')).not.toBeNull();
-    expect(host.querySelector('.models-pagination')?.closest('[inert]')).not.toBeNull();
-    expect(host.querySelector('dialog.ds-drawer')?.closest('[inert]')).toBeNull();
-    await act(async () => requireValue(host.querySelector<HTMLButtonElement>('dialog.ds-drawer .ds-drawer__close')).click());
-    expect(layout().closest('[inert]')).toBeNull();
-  });
-  it('opens as a drawer dialog from Inspect, never from a remembered selection, and closing keeps the selection', async () => {
-    vi.stubGlobal('matchMedia', (query: string) => ({ matches: !query.includes('min-width: 1100px'), media: query, addEventListener: () => undefined, removeEventListener: () => undefined }));
-    render();
-    expect(host.querySelector('aside[aria-label="Model details"]')).toBeNull();
-    const drawer = (): HTMLElement => requireValue(host.querySelector<HTMLElement>('dialog.ds-drawer'));
-    expect(drawer().getAttribute('aria-modal')).toBe('true');
-    expect(drawer().hasAttribute('open')).toBe(false);
-    await act(async () => requireValue(host.querySelector<HTMLButtonElement>('[aria-label^="Inspect"]')).click());
-    await act(async () => { await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))); });
-    expect(drawer().hasAttribute('open')).toBe(true);
-    expect(drawer().textContent).toContain(t('en', 'models.library.details'));
+    // A remembered selection: the row is marked, the dialog stays closed.
+    expect(detail()).toBeNull();
+    expect(host.querySelector('.models-selected')).not.toBeNull();
+    await openDetails();
+    expect(detail()?.open).toBe(true);
+    expect(detail()?.getAttribute('data-size')).toBe('medium');
+    expect(detail()?.querySelector('h2')?.textContent).toBe(model().identity.display_name);
     expect(actions.selectModel).not.toHaveBeenCalled();
-    await act(async () => requireValue(drawer().querySelector<HTMLButtonElement>('.ds-drawer__close')).click());
-    await act(async () => { await new Promise<void>((resolve) => window.setTimeout(resolve, 400)); });
-    expect(drawer().hasAttribute('open')).toBe(false);
+    // No side column and nothing inert: the native modal dialog keeps the page behind it out of reach.
+    expect(host.querySelector('aside, [inert]')).toBeNull();
+    await act(async () => requireValue(detail()?.querySelector<HTMLButtonElement>('[data-testid="dialog-close"]') ?? null).click());
+    expect(detail()).toBeNull();
     expect(actions.selectModel).not.toHaveBeenCalled();
+  });
+  it('opens on a request from the status bar or the command palette', async () => {
+    render();
+    expect(detail()).toBeNull();
+    act(() => requestDetail());
+    render();
+    expect(detail()?.open).toBe(true);
+  });
+  it('groups the sections in Overview, Capabilities and Advanced tabs with the actions in the footer', async () => {
+    render();
+    await openDetails();
+    const dialog = requireValue(detail());
+    expect([...dialog.querySelectorAll('[role="tab"]')].map((tab) => tab.getAttribute('data-tab-value'))).toEqual(['overview', 'capabilities', 'advanced']);
+    expect(dialog.querySelector('.models-overview')).not.toBeNull();
+    await openTab('capabilities');
+    expect(dialog.querySelector('.models-overview')).toBeNull();
+    expect(dialog.querySelector('.models-capabilities')?.textContent).toContain(t('en', 'models.task.chat'));
+    await openTab('advanced');
+    expect(dialog.querySelector('[data-testid="models-details"]')).not.toBeNull();
+    // The footer stays in place whichever tab is open.
+    const footer = requireValue(dialog.querySelector('.ds-dialog__footer'));
+    expect([...footer.querySelectorAll('button')].map((item) => item.dataset.testid)).toEqual(['models-use-chat', 'models-delete', 'models-load']);
+    expect(footer.querySelector('.models-detail-actions')).not.toBeNull();
+    expect(button('models-load').textContent).toBe(t('en', 'models.run'));
+  });
+  it('shows one Run / Preparing / Stop pill that follows the lifecycle, with the API names unchanged', async () => {
+    render();
+    await openDetails();
+    expect(button('models-load').textContent).toBe('Run');
+    await click('models-load');
+    expect(actions.loadModel.mock.calls[0][0]).toMatchObject({ action: 'load', model_id: model().identity.id });
+    state = { ...state, catalog: [{ ...model(), lifecycle: { ...model().lifecycle, state: 'loading' as const, busy: true } }] };
+    render();
+    expect(button('models-load').getAttribute('aria-label')).toBe('Preparing');
+    expect(button('models-load').textContent).toContain('Preparing');
+    expect(button('models-load').disabled).toBe(true);
+    expect(host.querySelector('[data-testid="models-unload"]')).toBeNull();
+    state = { ...state, catalog: [{ ...model(), lifecycle: { ...model().lifecycle, state: 'ready' as const } }] };
+    render();
+    expect(host.querySelector('[data-testid="models-load"]')).toBeNull();
+    expect(button('models-unload').textContent).toBe('Stop');
+    await click('models-unload');
+    const confirmation = requireValue(host.querySelector('[data-testid="models-confirm"]'));
+    expect(confirmation.getAttribute('data-size')).toBe('small');
+    expect(confirmation.querySelector('h2')?.textContent).toBe(t('en', 'models.library.unload_named', { name: isolate(model().identity.display_name) }));
+    expect(button('models-confirm-submit').textContent).toBe('Stop');
+    await click('models-confirm-submit');
+    expect(actions.unloadModel).toHaveBeenCalledWith(expect.objectContaining({ action: 'unload', model_id: model().identity.id }));
+  });
+  it('returns focus into the dialog when a confirmation opened from it closes', async () => {
+    render();
+    await openDetails();
+    const remove = button('models-delete');
+    act(() => remove.focus());
+    await act(async () => remove.click());
+    expect(host.querySelector('[data-testid="models-confirm"]')).not.toBeNull();
+    // The confirmation goes away while focus is on <body> (jsdom does not move it), as an unmount does.
+    act(() => (document.activeElement as HTMLElement | null)?.blur());
+    await act(async () => requireValue([...host.querySelectorAll<HTMLButtonElement>('[data-testid="models-confirm"] .ds-dialog__footer button')][0] ?? null).click());
+    await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 0)); });
+    expect(host.querySelector('[data-testid="models-confirm"]')).toBeNull();
+    expect(document.activeElement).toBe(button('models-delete'));
   });
 });

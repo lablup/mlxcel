@@ -335,6 +335,8 @@ test.describe('Rust router harness', () => {
     const downloaded = requireCatalogItem((await catalog(request, ctx)).find(item => item.identity.id === downloadResult?.model_id) ?? (await catalog(request, ctx)).find(item => item.identity.inference_id === SUCCESS_DOWNLOAD_REPO), 'downloaded fake');
     await page.getByRole('button', { name: new RegExp(`Inspect .*${downloaded.identity.display_name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`) }).click();
     await page.getByTestId('models-load').click();
+    // The detail dialog is modal; close it so the header's Refresh is reachable again.
+    await page.getByTestId('models-inspector-drawer').getByTestId('dialog-close').click();
     const loadAccepted = await waitOperationKind(request, ctx, 'model_load');
     await waitOperation(request, ctx, loadAccepted);
     const cancelFinished = await request.post(`${ctx.target.origin}${ctx.apiBase}/ui-api/v1/operations/${loadAccepted}/cancel`, { headers: ctx.auth });
@@ -356,14 +358,33 @@ test.describe('Rust router harness', () => {
     expect(unknownField.status()).toBe(400);
 
     await page.goto(`${ctx.target.href}#chat`);
+    // The request body each Chat send carries, path and messages, so Regenerate can be compared with the send it repeats.
+    const chatRequests: Array<{ path: string; model: unknown; messages: unknown }> = [];
+    page.on('request', (sent) => {
+      const url = new URL(sent.url());
+      if (sent.method() !== 'POST' || !url.pathname.endsWith('/v1/chat/completions')) return;
+      const body = sent.postDataJSON() as { model?: unknown; messages?: unknown };
+      chatRequests.push({ path: `${url.pathname}${url.search}`, model: body.model, messages: body.messages });
+    });
     await page.getByRole('combobox', { name: 'Model for next turn' }).click();
     await page.getByRole('option', { name: new RegExp(ready.identity.display_name) }).click();
     await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Say hello from the router harness.');
     await page.getByRole('button', { name: 'Send', exact: true }).click();
     await expect(page.locator('.chat-turn .chat-status')).toHaveText('Done', { timeout: 30000 });
     await expect(page.locator('.chat-markdown')).toContainText(/router harness/i);
+    // Regenerate re-runs the answer through the same request with the same history, in place.
+    const firstRequest = chatRequests.at(-1);
+    const regenerated = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith('/v1/chat/completions'));
+    await page.getByRole('button', { name: 'Regenerate response', exact: true }).click();
+    await regenerated;
+    await expect(page.locator('.chat-turn .chat-status')).toHaveText('Done', { timeout: 30000 });
+    await expect(page.locator('.chat-turn')).toHaveCount(1);
+    await expect(page.locator('.chat-markdown')).toContainText(/router harness/i);
+    expect(chatRequests).toHaveLength(2);
+    expect(chatRequests[1]).toEqual(firstRequest);
 
-    await page.getByRole('button', { name: 'New conversation', exact: true }).click();
+    // Conversation navigation lives in the conversation list.
+    await page.getByRole('navigation', { name: 'Conversations', exact: true }).getByRole('button', { name: 'New conversation', exact: true }).click();
     await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Stream until this browser presses Stop.');
     await page.getByRole('button', { name: 'Send', exact: true }).click();
     let observedActiveRequests = 0;

@@ -1,0 +1,14 @@
+# Build context for docker/Dockerfile.cuda, which reads docker/ and
+# scripts/ci/nvrtc_header_allowlist.txt, LICENSE and NOTICE.
+models/
+references/
+target/
+bench-results/
+benchmarks/
+site/
+.git/
+**/*.safetensors
+
+# Large local directories the Dockerfile never reads.
+.work/
+**/node_modules/

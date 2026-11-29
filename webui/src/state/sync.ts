@@ -15,6 +15,7 @@
 import type { EventReplayCursor, WebUiApiClient } from '../api/client';
 import type { CatalogListResponse, OperationsListResponse, PendingReconciliation, UiEvent, WebUiSnapshot } from '../api/types';
 import { minReplaySequence, type WebUiAction } from './reducer';
+import { observedModelId } from './runtime';
 
 export interface SyncClock {
   readonly setTimeout: (callback: () => void, milliseconds: number) => ReturnType<typeof globalThis.setTimeout>;
@@ -41,7 +42,7 @@ const observationTimeoutMs = 10_000;
 const maxBackoffMs = 30_000;
 const reconciliationTtlMs = 60_000;
 // The contract makes polling a fallback to the event stream, so the 2 s tick may only carry what
-// genuinely changes on its own: pending operations and the selected model's runtime. Server
+// genuinely changes on its own: pending operations and the observed model's runtime. Server
 // identity and the model inventory change on events the stream already delivers, and re-reading
 // them every tick made a 200-entry library cost seven requests every two seconds, five of them
 // catalog pages. They are re-read when the stream cannot be trusted: before it is connected, when
@@ -109,7 +110,7 @@ export class WebUiSynchronizer {
   }
 
   /// True when this tick must re-read server identity and the whole inventory rather than only
-  /// the pending operations and the selected model's runtime.
+  /// the pending operations and the observed model's runtime.
   ///
   /// The first condition reads the published state rather than an internal flag on purpose.
   /// Clearing the session and a server-instance change both reset the snapshot, and a
@@ -202,7 +203,7 @@ export class WebUiSynchronizer {
       if (selectedAbsent) {
         this.dispatch({ type: 'select-model', modelId: null });
       }
-      if (!selectedAbsent) await this.refreshSelectedRuntime(controller.signal, generation);
+      if (!selectedAbsent) await this.refreshObservedRuntime(controller.signal, generation);
       if (full) {
         this.needsFullSnapshot = false;
         this.lastFullSnapshotAt = now;
@@ -294,8 +295,10 @@ export class WebUiSynchronizer {
     }
   }
 
-  private async refreshSelectedRuntime(signal: AbortSignal, generation: number): Promise<void> {
-    const modelId = this.getSnapshot().selectedModelId;
+  // The observed model (state/runtime.ts): the selection, or the first running model when nothing
+  // is selected. One runtime request per tick either way; the status bar and Activity read it.
+  private async refreshObservedRuntime(signal: AbortSignal, generation: number): Promise<void> {
+    const modelId = observedModelId(this.getSnapshot());
     if (modelId === null) return;
     let runtime;
     try {
@@ -303,11 +306,11 @@ export class WebUiSynchronizer {
     } catch (error) {
       // Removal can commit between catalog and runtime reads. The next complete
       // catalog reconciles selection; this is stale observation, not offline.
-      if (typeof error === 'object' && error !== null && 'status' in error && error.status === 404) throw new SnapshotConsistencyError('Selected model changed during observation; refreshing the catalog.');
+      if (typeof error === 'object' && error !== null && 'status' in error && error.status === 404) throw new SnapshotConsistencyError('Observed model changed during observation; refreshing the catalog.');
       throw error;
     }
     if (signal.aborted || this.generation !== generation) return;
-    if (this.getSnapshot().selectedModelId !== modelId) return;
+    if (observedModelId(this.getSnapshot()) !== modelId) return;
     this.dispatch({ type: 'runtime', runtime, sequence: runtime.snapshot_sequence, now: this.clock.now() });
   }
 

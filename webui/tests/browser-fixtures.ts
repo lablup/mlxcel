@@ -11,6 +11,7 @@ export interface ApiCall { readonly url: string; readonly method: string; readon
 const bootstrapFixture = loadFixture<typeof import('../../tests/fixtures/webui/examples/bootstrap.model-free.json')>('../../tests/fixtures/webui/examples/bootstrap.model-free.json');
 const catalogFixture = loadFixture<typeof import('../../tests/fixtures/webui/examples/catalog.page.json')>('../../tests/fixtures/webui/examples/catalog.page.json');
 const operationsFixture = loadFixture<typeof import('../../tests/fixtures/webui/examples/operations.list.json')>('../../tests/fixtures/webui/examples/operations.list.json');
+const runtimeFixture = loadFixture<typeof import('../../tests/fixtures/webui/examples/runtime.snapshot.json')>('../../tests/fixtures/webui/examples/runtime.snapshot.json');
 
 function loadFixture<T>(relativePath: string): T {
   return JSON.parse(readFileSync(fileURLToPath(new URL(relativePath, import.meta.url)), 'utf8')) as T;
@@ -28,7 +29,7 @@ export const variants: Variant[] = [
   { name: '1440-light-gallery-data', width: 1440, height: 900, tab: 'data', appearance: { theme: 'light', material: 'opaque', locale: 'en', glassIntensity: 0, highContrast: 'system' } },
   { name: '1440-dark-gallery-controls', width: 1440, height: 900, tab: 'controls', appearance: { theme: 'dark', material: 'glass', locale: 'en', glassIntensity: 45, highContrast: 'system' } },
   { name: '1440-dark-gallery-data', width: 1440, height: 900, tab: 'data', appearance: { theme: 'dark', material: 'opaque', locale: 'en', glassIntensity: 0, highContrast: 'system' } },
-  { name: '1024-tinted-gallery-data-inspector', width: 1024, height: 768, tab: 'data', appearance: { theme: 'light', material: 'tinted', locale: 'ko', glassIntensity: 45, highContrast: 'system' } },
+  { name: '1024-tinted-gallery-data-ko', width: 1024, height: 768, tab: 'data', appearance: { theme: 'light', material: 'tinted', locale: 'ko', glassIntensity: 45, highContrast: 'system' } },
   { name: '390-opaque-gallery-controls-drawer-cjk', width: 390, height: 844, tab: 'controls', openDrawer: true, appearance: { theme: 'light', material: 'opaque', locale: 'ko', glassIntensity: 0, highContrast: 'system' } },
   { name: '1440-highcontrast-gallery-states', width: 1440, height: 900, tab: 'states', appearance: { theme: 'light', material: 'opaque', highContrast: 'on', locale: 'en', glassIntensity: 0 } },
   { name: '390-dark-opaque-textscale200-gallery-controls', width: 390, height: 844, tab: 'controls', appearance: { theme: 'dark', material: 'opaque', reduceTransparency: true, reduceMotion: true, locale: 'ko', glassIntensity: 100, highContrast: 'off' }, textScale: '200' },
@@ -88,6 +89,15 @@ function makeOperations(): typeof operationsFixture {
   const page = withoutSchemaName(operationsFixture);
   page.server_instance_id = bootstrapFixture.server.server_instance_id;
   return page;
+}
+
+// The runtime of the requested model, as a server with metrics and slots off reports it. With no
+// selection the provider observes the first running model on its own (state/runtime.ts), so every
+// signed-in route with a running model polls this; a spec that needs other figures routes it itself.
+function makeRuntime(modelId: string): typeof runtimeFixture {
+  const runtime = withoutSchemaName(runtimeFixture);
+  const entry = catalogFixture.items.find((item) => item.identity.id === modelId);
+  return { ...runtime, server_instance_id: bootstrapFixture.server.server_instance_id, model_id: modelId, revision: entry?.identity.revision ?? runtime.revision, snapshot_sequence: catalogFixture.snapshot_sequence };
 }
 
 async function fulfillJson(route: Route, body: unknown, status = 200): Promise<void> {
@@ -176,6 +186,10 @@ export async function installMockApi(page: Page, mode: MockMode = 'happy', optio
       else await fulfillJson(route, makeOperations());
       return;
     }
+    if (path === '/ui-api/v1/runtime') {
+      await fulfillJson(route, makeRuntime(url.searchParams.get('model_id') ?? ''));
+      return;
+    }
     if (path === '/ui-api/v1/events') {
       await route.fulfill({ status: 200, contentType: 'text/event-stream', body: 'data: [DONE]\n\n' });
       return;
@@ -189,7 +203,7 @@ export async function bootGallery(page: Page, variant: Variant): Promise<void> {
   await page.setViewportSize({ width: variant.width, height: variant.height });
   await page.addInitScript((appearance) => localStorage.setItem('mlxcel.webui.appearance', JSON.stringify(appearance)), variant.appearance);
   await page.goto('/#gallery');
-  await expect(page.getByTestId('app-title')).toBeVisible();
+  await expect(page.getByTestId('status-bar')).toBeVisible();
   await expectThemeApplied(page, variant.appearance);
   if (variant.textScale) await page.evaluate((scale) => { document.documentElement.dataset.testTextScale = scale; }, variant.textScale);
   await selectGalleryTab(page, variant.tab);
@@ -200,8 +214,18 @@ export async function bootProduct(page: Page, variant: ProductVariant): Promise<
   await page.setViewportSize({ width: variant.width, height: variant.height });
   await page.addInitScript((appearance) => localStorage.setItem('mlxcel.webui.appearance', JSON.stringify(appearance)), variant.appearance);
   await page.goto('/#models');
-  await expect(page.getByTestId('app-title')).toBeVisible();
+  await expect(page.getByTestId('status-bar')).toBeVisible();
   await expectThemeApplied(page, variant.appearance);
+}
+
+/**
+ * A route's header actions fold into one overflow menu when the header is too narrow for them.
+ * Opens that menu when it is there and closed, so the next step can reach an action; a no-op
+ * while the actions sit in the header.
+ */
+export async function revealHeaderActions(page: Page): Promise<void> {
+  const more = page.getByTestId('header-more');
+  if (await more.count() > 0 && (await more.getAttribute('aria-expanded')) !== 'true') await more.click();
 }
 
 export async function submitSessionKey(page: Page, token: string): Promise<void> {

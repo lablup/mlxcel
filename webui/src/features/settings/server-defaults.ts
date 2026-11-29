@@ -28,6 +28,8 @@ export function serverDefaultsScope(snapshot: WebUiSnapshot, entry: CatalogEntry
 // Bounded: one entry per worker read in this page session. Memory only.
 const MAX_RECORDS = 32;
 const records = new Map<string, ServerGenerationDefaults>();
+// The last /settings read per worker, for the Settings search: live and startup rows exist only in a schema.
+const responses = new Map<string, SettingsResponse>();
 const listeners = new Set<() => void>();
 function subscribe(listener: () => void): () => void { listeners.add(listener); return () => listeners.delete(listener); }
 const recordKey = (scope: ServerDefaultsScope): string => JSON.stringify([scope.instance, scope.modelId, scope.revision]);
@@ -46,10 +48,14 @@ export function recordServerSettings(scope: ServerDefaultsScope, response: Setti
   const key = recordKey(scope);
   records.delete(key);
   records.set(key, serverGenerationDefaults(response));
-  while (records.size > MAX_RECORDS) {
-    const oldest = records.keys().next();
-    if (oldest.done) break;
-    records.delete(oldest.value);
+  responses.delete(key);
+  responses.set(key, response);
+  for (const map of [records, responses] as const) {
+    while (map.size > MAX_RECORDS) {
+      const oldest = map.keys().next();
+      if (oldest.done) break;
+      map.delete(oldest.value);
+    }
   }
   for (const listener of listeners) listener();
 }
@@ -57,6 +63,12 @@ export function recordServerSettings(scope: ServerDefaultsScope, response: Setti
 export function useServerGenerationDefaults(scope: ServerDefaultsScope | null): ServerGenerationDefaults | null {
   const key = scope === null ? null : recordKey(scope);
   return useSyncExternalStore(subscribe, () => key === null ? null : records.get(key) ?? null, () => null);
+}
+
+/** The last /settings response read for this worker, or null before the first read. */
+export function useServerSettingsRecord(scope: ServerDefaultsScope | null): SettingsResponse | null {
+  const key = scope === null ? null : recordKey(scope);
+  return useSyncExternalStore(subscribe, () => key === null ? null : responses.get(key) ?? null, () => null);
 }
 
 /** The record for the model selected across the app, the one Chat sends to and Settings reads. */

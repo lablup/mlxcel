@@ -1,50 +1,117 @@
 /* Layout only: control appearance and material tokens remain shared. */
+/* The rows stack below a 38 rem panel width: a container query on the Settings panel, not a viewport breakpoint. */
+.settings-screen { container: settings-panel / inline-size; min-width: 0; }
 .settings-sections { min-width: 0; overflow-wrap: anywhere; }
-.settings-sections .ds-field { min-width: 0; }
-/* Up to four columns on a wide screen, one below 15rem; min() keeps a narrow column from overflowing. */
-.settings-grid.settings-grid-dense { grid-template-columns: repeat(auto-fill, minmax(min(15rem, 100%), 1fr)); gap: var(--mx-gap-3) var(--mx-gap-4); align-items: start; }
-.settings-heading { display: flex; flex-wrap: wrap; align-items: center; gap: var(--mx-gap-2); min-width: 0; }
-.settings-heading > .settings-actions { margin-inline-start: auto; }
-/* Grid items keep their margins; the stack gap alone spaces the headings. */
-.settings-sections h2, .settings-heading h2 { margin: 0; min-width: 0; }
-.settings-sections p { margin: 0; }
+.settings-tabs, .settings-level-host { min-width: 0; }
+.settings-sections p, .settings-results p { margin: 0; }
 .settings-note { margin: 0; color: var(--color-text-secondary); }
+
+/* Search: one field above the tabs; the results replace the tabs while it holds a query. */
+.settings-search { display: flex; align-items: center; gap: var(--mx-gap-2); min-width: 0; color: var(--color-text-secondary); }
+.settings-search > .ds-icon { flex: none; }
+.settings-search-field { flex: 1 1 auto; min-width: 0; }
+.settings-search-field input::-webkit-search-cancel-button { display: none; }
+
+/* A section: its heading row (heading, help, its own on/off switch, actions), any status, then the rows. */
+.settings-section { display: grid; gap: var(--mx-gap-2); min-width: 0; }
+.settings-section-header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--mx-gap-2); min-width: 0; }
+.settings-section-header h2, .settings-level-header h2 { margin: 0; min-width: 0; }
+.settings-section-header > .settings-section-switch, .settings-section-header > .settings-actions { margin-inline-start: auto; }
+.settings-section-switch + .settings-actions { margin-inline-start: 0; }
 .settings-actions { display: flex; flex-wrap: wrap; gap: var(--mx-gap-2); }
-.settings-group { min-width: 0; margin: 0; padding: var(--mx-padding-3) 0 0; border: 0; border-top: 1px solid var(--color-border); }
-.settings-group > legend { padding: 0 var(--mx-padding-2) 0 0; color: var(--color-text-primary); font-weight: 650; }
-.setting-control { display: grid; gap: var(--mx-gap-1); min-width: 0; }
-.settings-live-groups { display: flex; flex-wrap: wrap; gap: var(--mx-gap-4) var(--mx-gap-6); min-width: 0; }
-.settings-live-groups > .settings-group { flex: 1 1 100%; }
-.settings-live-groups > .settings-group[data-size="small"] { flex: 1 1 30rem; }
-.settings-disclosures { display: flex; flex-wrap: wrap; align-items: start; gap: var(--mx-gap-3) var(--mx-gap-6); min-width: 0; }
-.settings-disclosures > .settings-disclosure { flex: 1 1 20rem; }
+/* Compact layout, below 1024 px: the help buttons beside a heading and in the header are 44 px targets, like the rest of the compact controls. */
+@media (width < 1024px) { .ds-icon-button.settings-help { min-width: 44px; min-height: 44px; } }
+
+/* Rows: one setting each, on the container surface with a hairline between rows. */
+.settings-rows { display: grid; min-width: 0; margin: 0; padding: 0; list-style: none; border: 1px solid var(--mx-color-border-secondary); border-radius: var(--mx-radius-lg); background: var(--color-background-card); }
+.settings-row { min-width: 0; padding: var(--mx-padding-3) var(--mx-padding-4); }
+.settings-row:not([hidden]) ~ .settings-row:not([hidden]), .settings-values + .settings-row:not([hidden]) { border-top: 1px solid var(--mx-color-border-secondary); }
+.settings-row > .setting-control { display: grid; gap: var(--mx-gap-2); min-width: 0; }
+
+/* A field-shaped control (Field, Select, number, range) lays out as label and description on the start side, the control on the end. */
+:is(.settings-row, .settings-row > .setting-control) > .ds-field { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 18rem); align-items: center; gap: 0 var(--mx-gap-4); min-width: 0; }
+:is(.settings-row, .settings-row > .setting-control) > .ds-field > :first-child { grid-column: 1; grid-row: 1; }
+:is(.settings-row, .settings-row > .setting-control) > .ds-field > :not(:first-child, small) { grid-column: 2; grid-row: 1 / span 3; min-width: 0; }
+:is(.settings-row, .settings-row > .setting-control) > .ds-field > small[data-tone="hint"], :is(.settings-row, .settings-row > .setting-control) > .toggle > small[data-tone="hint"] { grid-column: 1; grid-row: 2; margin-block-start: var(--mx-gap-1); }
+:is(.settings-row, .settings-row > .setting-control) > .ds-field > small[data-tone="error"], :is(.settings-row, .settings-row > .setting-control) > .toggle > small[data-tone="error"] { grid-column: 1; grid-row: 3; margin-block-start: var(--mx-gap-1); }
+/* A checkbox stays at the end at every width. */
+:is(.settings-row, .settings-row > .setting-control) > .toggle { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0 var(--mx-gap-4); min-width: 0; min-height: 0; }
+:is(.settings-row, .settings-row > .setting-control) > .toggle > input { grid-column: 2; grid-row: 1 / span 3; margin: 0; }
+:is(.settings-row, .settings-row > .setting-control) > .toggle > span { grid-column: 1; grid-row: 1; }
+/* A row whose control is an action button. */
+.settings-row-action { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--mx-gap-2) var(--mx-gap-4); min-width: 0; color: var(--color-text-secondary); }
+.settings-row-action > .settings-row-control { grid-column: 2; display: flex; flex-wrap: wrap; justify-content: end; gap: var(--mx-gap-2); }
+.settings-row-action > small { grid-column: 1; font-size: var(--text-supporting-size); }
+
+/* Wide rows (JSON values, the context check, internal names) keep the control below the label at every width. */
+.settings-row[data-wide] { display: grid; gap: var(--mx-gap-2); }
+.settings-row[data-wide] > .setting-control > .ds-field { grid-template-columns: minmax(0, 1fr); }
+.settings-row[data-wide] > .setting-control > .ds-field > :not(:first-child, small) { grid-column: 1; grid-row: 2; margin-block-start: var(--mx-gap-2); }
+.settings-row[data-wide] > .setting-control > .ds-field > small[data-tone="hint"] { grid-row: 3; }
+.settings-row[data-wide] > .setting-control > .ds-field > small[data-tone="error"] { grid-row: 4; }
+.settings-row[data-wide] .settings-values { border: 0; }
+
+@container settings-panel (width < 38rem) {
+  :is(.settings-row, .settings-row > .setting-control) > .ds-field { grid-template-columns: minmax(0, 1fr); }
+  :is(.settings-row, .settings-row > .setting-control) > .ds-field > :not(:first-child, small) { grid-column: 1; grid-row: 2; margin-block-start: var(--mx-gap-2); }
+  :is(.settings-row, .settings-row > .setting-control) > .ds-field > small[data-tone="hint"] { grid-row: 3; }
+  :is(.settings-row, .settings-row > .setting-control) > .ds-field > small[data-tone="error"] { grid-row: 4; }
+  .settings-row-action { grid-template-columns: minmax(0, 1fr); }
+  .settings-row-action > .settings-row-control { grid-column: 1; justify-content: start; }
+  .settings-values > div { grid-template-columns: minmax(0, 1fr); }
+  .settings-values dd { text-align: start; }
+}
+
 /* A field whose label row also holds a toggle: the label keeps the Field typography. */
 .setting-label-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 var(--mx-gap-2); min-width: 0; }
-.setting-label-row > label { min-width: 0; color: var(--color-text-primary); font-size: 0.9rem; font-weight: 650; overflow-wrap: anywhere; }
-.setting-label-row .toggle { flex-wrap: nowrap; gap: var(--mx-gap-1); min-height: 24px; font-size: 0.85rem; font-weight: 400; }
+.setting-label-row > label { min-width: 0; color: var(--color-text-primary); font-size: var(--text-label-size); font-weight: 500; overflow-wrap: anywhere; }
+.setting-label-row .toggle { display: flex; flex-wrap: nowrap; gap: var(--mx-gap-1); min-height: 24px; font-size: var(--text-supporting-size); font-weight: 400; }
 /* .ds-field sizes every input as a text box; the label-row checkbox keeps the Toggle size. */
 .setting-label-row .toggle input { flex: none; width: 24px; height: 24px; min-width: 0; min-height: 0; margin: 0; padding: 0; }
 /* Only the disabled control dims: its label and hint stay readable (and keep AA contrast) beside the enabled unset toggle. */
 .setting-field[data-inner-disabled="true"] > :is(input, textarea) { opacity: 0.56; cursor: not-allowed; }
-.settings-disclosure { display: grid; gap: var(--mx-gap-2); min-width: 0; }
-.settings-disclosure > summary { cursor: pointer; color: var(--color-text-primary); font-weight: 650; }
+
+/* A drill row opens a level; it is one button over the whole row. */
+.settings-row-drill { padding: 0; }
+.settings-drill { display: flex; align-items: center; gap: var(--mx-gap-4); width: 100%; min-width: 0; min-height: var(--mx-control-height); padding: var(--mx-padding-3) var(--mx-padding-4); border: 0; border-radius: inherit; background: none; color: var(--color-text-primary); font: inherit; text-align: start; cursor: pointer; }
+.settings-drill:hover { background: var(--color-overlay-hover); }
+.settings-drill-text { display: grid; gap: var(--mx-gap-1); flex: 1 1 auto; min-width: 0; }
+.settings-drill-label { font-weight: 500; }
+.settings-drill small, .settings-result small { color: var(--color-text-secondary); font-size: var(--text-supporting-size); }
+.settings-drill > .ds-icon { flex: none; color: var(--color-text-secondary); }
+.settings-level-header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--mx-gap-2) var(--mx-gap-4); min-width: 0; }
+
+/* Search results: one button per matching row. */
+.settings-result-list > .settings-row { padding: 0; }
+.settings-result { display: grid; gap: var(--mx-gap-1); width: 100%; min-width: 0; min-height: var(--mx-control-height); padding: var(--mx-padding-3) var(--mx-padding-4); border: 0; background: none; color: var(--color-text-primary); font: inherit; text-align: start; cursor: pointer; }
+.settings-result:hover { background: var(--color-overlay-hover); }
+.settings-result-label { font-weight: 500; }
+/* Below 1024 px every row target is at least 44 px. */
+@media (width < 1024px) { .settings-drill, .settings-result { min-height: 44px; } }
+
 .settings-cli { display: block; min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
-/* Read-only values: a name and its value on one line where they fit, several per row. */
-.settings-values { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(17rem, 100%), 1fr)); gap: var(--mx-gap-1) var(--mx-gap-4); margin: 0; }
-.settings-values > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 var(--mx-gap-2); min-width: 0; padding: 2px 0; border-bottom: 1px solid var(--color-border); }
-.settings-values dt { min-width: 0; color: var(--color-text-secondary); font-size: 0.85rem; overflow-wrap: anywhere; }
-.settings-values.settings-keys dt { font-family: ui-monospace, monospace; }
-.settings-values dd { min-width: 0; margin: 0; color: var(--color-text-primary); font-size: 0.9rem; text-align: end; overflow-wrap: anywhere; }
+.settings-disclosure { display: grid; gap: var(--mx-gap-2); min-width: 0; }
+.settings-disclosure > summary { cursor: pointer; color: var(--color-text-primary); font-weight: 500; }
+
+/* Read-only values: one per row, the name on the start side and the value on the end. */
+.settings-values { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; }
+.settings-values > div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, auto); align-items: baseline; gap: var(--mx-gap-1) var(--mx-gap-4); min-width: 0; padding: var(--mx-padding-3) var(--mx-padding-4); }
+.settings-values > div + div { border-top: 1px solid var(--mx-color-border-secondary); }
+.settings-values dt { min-width: 0; color: var(--color-text-primary); overflow-wrap: anywhere; }
+.settings-values.settings-keys dt { font-family: ui-monospace, monospace; color: var(--color-text-secondary); }
+.settings-values dd { min-width: 0; margin: 0; color: var(--color-text-primary); text-align: end; overflow-wrap: anywhere; }
 /* A structured startup value spans the row and lists its fields as sub-rows. */
-/* Block, not a wrapping column flexbox: that sizes its height from the sub-row grid at min-content width. */
-.settings-values > .settings-value-group { grid-column: 1 / -1; display: block; }
+.settings-values > .settings-value-group { grid-template-columns: minmax(0, 1fr); }
 .settings-values > .settings-value-group > dd { text-align: start; }
-.settings-subvalues { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(14rem, 100%), 1fr)); gap: 0 var(--mx-gap-4); margin: 0; padding-inline-start: var(--mx-padding-2); }
-.settings-subvalues > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 var(--mx-gap-2); min-width: 0; padding: 1px 0; }
-.settings-values .settings-subvalues dt { font-size: 0.8rem; }
-.settings-values .settings-subvalues dd { font-size: 0.85rem; text-align: end; }
+.settings-subvalues { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; margin: 0; padding-inline-start: var(--mx-padding-4); }
+.settings-subvalues > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 var(--mx-gap-2); min-width: 0; padding: var(--mx-padding-1) 0; }
+.settings-values .settings-subvalues dt { color: var(--color-text-secondary); font-size: var(--text-supporting-size); }
+.settings-values .settings-subvalues dd { text-align: end; }
 /* A sub-field disclosure inside a sub-row takes the full row and reads from the start. */
 .settings-subvalues .settings-disclosure { flex-basis: 100%; text-align: start; }
 .settings-reasons { display: grid; gap: var(--mx-gap-2); margin: 0; }
-.settings-reasons dt { color: var(--color-text-primary); font-weight: 650; }
-.settings-reasons dd { margin: 0; color: var(--color-text-secondary); font-family: ui-monospace, monospace; font-size: 0.85rem; overflow-wrap: anywhere; }
+.settings-reasons dt { color: var(--color-text-primary); font-weight: 500; }
+.settings-reasons dd { margin: 0; color: var(--color-text-secondary); font-family: ui-monospace, monospace; font-size: var(--text-supporting-size); overflow-wrap: anywhere; }
+
+/* Levels and search switch content with the hidden attribute; the display rules above would otherwise override it. Last, so it wins ties. */
+.settings-screen [hidden] { display: none; }

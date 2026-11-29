@@ -2,6 +2,7 @@
 import type { MeasuredValue, Operation, WebUiSnapshot } from '../../api/types';
 import { cached, formatBytes, localeTag } from '../../design-system/format';
 import { t, type Locale, type StringKey } from '../../i18n/catalog';
+import { runtimeObservation } from '../../state/runtime';
 
 // Server units with a catalog template, as [plural "one", every other count]. `bytes`
 // goes through formatBytes; any other unit is shown raw after the localized number,
@@ -20,7 +21,6 @@ const UNIT_KEYS: ReadonlyMap<string, UnitKeys> = new Map<string, UnitKeys>([
 // Formatters are cached per locale: every 2 s runtime poll formats every tile and row.
 const numberFormats = new Map<Locale, Intl.NumberFormat>();
 const pluralRules = new Map<Locale, Intl.PluralRules>();
-const relativeFormats = new Map<Locale, Intl.RelativeTimeFormat>();
 const timeFormats = new Map<Locale, Intl.DateTimeFormat>();
 const dateTimeFormats = new Map<Locale, Intl.DateTimeFormat>();
 
@@ -40,10 +40,25 @@ export function pluralKey(value: number, [one, other]: UnitKeys, locale: Locale)
   return cached(pluralRules, locale, () => new Intl.PluralRules(localeTag(locale), COUNT_OPTIONS)).select(value) === 'one' ? one : other;
 }
 
-export function metricValue(metric: MeasuredValue, locale: Locale): string {
+const roundedFormats = new Map<Locale, Intl.NumberFormat>();
+
+/**
+ * A figure outside the details disclosure: compact and rounded to one fraction digit
+ * ("1.2M", "98.8K"; Korean "123.5만"). Below a thousand it reads as the count itself.
+ */
+export function formatRounded(value: number, locale: Locale): string {
+  if (!Number.isFinite(value)) return t(locale, 'format.unknown');
+  return cached(roundedFormats, locale, () => new Intl.NumberFormat(localeTag(locale), { notation: 'compact', maximumFractionDigits: 1 })).format(value);
+}
+
+/**
+ * A measurement with its unit. `rounded` is the stat-card form (formatRounded); the default is
+ * the exact value the details disclosure lists. Tokens per second is never rounded this way.
+ */
+export function metricValue(metric: MeasuredValue, locale: Locale, rounded = false): string {
   if (metric.value === null || !Number.isFinite(metric.value)) return t(locale, 'format.unknown');
   if (metric.unit === 'bytes') return formatBytes(metric.value, locale);
-  const value = formatCount(metric.value, locale);
+  const value = rounded ? formatRounded(metric.value, locale) : formatCount(metric.value, locale);
   const keys = UNIT_KEYS.get(metric.unit);
   return keys === undefined ? `${value} ${metric.unit}` : t(locale, pluralKey(metric.value, keys, locale), { value });
 }
@@ -78,28 +93,6 @@ export function dateTime(at: string | number | null, locale: Locale): string {
   return date === null ? t(locale, 'activity.unknown_time') : cached(dateTimeFormats, locale, () => new Intl.DateTimeFormat(localeTag(locale), { dateStyle: 'medium', timeStyle: 'medium' })).format(date);
 }
 
-const RELATIVE_STEPS: ReadonlyArray<[Intl.RelativeTimeFormatUnit, number]> = [['second', 60], ['minute', 60], ['hour', 24], ['day', Number.POSITIVE_INFINITY]];
-
-/**
- * "3 minutes ago" for `iso` seen from `now`. `now` comes from the render, never a timer.
- * `iso` is server time and `now` client time, so a browser clock behind the server would put
- * recent events in the future; an event is never later than now, so it reads "now" instead.
- * Each step truncates rather than rounds: 23.6 hours reads "23 hours ago", not "yesterday".
- */
-export function relativeTime(iso: string, now: number, locale: Locale): string {
-  const at = Date.parse(iso);
-  if (!Number.isFinite(at) || !Number.isFinite(now)) return t(locale, 'format.unknown');
-  const format = cached(relativeFormats, locale, () => new Intl.RelativeTimeFormat(localeTag(locale), { numeric: 'auto' }));
-  let value = Math.min(0, (at - now) / 1000);
-  for (const [unit, size] of RELATIVE_STEPS) {
-    // `+ 0` turns -0 into 0, which Intl formats as "now" rather than "0 seconds ago".
-    const whole = Math.trunc(value) + 0;
-    if (Math.abs(whole) < size) return format.format(whole, unit);
-    value /= size;
-  }
-  return t(locale, 'format.unknown');
-}
-
 export function operationProgress(operation: Operation): number | undefined {
   const progress = operation.progress;
   return !progress.indeterminate && progress.total_bytes !== null && progress.total_bytes > 0
@@ -109,7 +102,9 @@ export function operationProgress(operation: Operation): number | undefined {
 // Export an allowlist, never a redacted copy of the server snapshot: even debug
 // slots, operation error messages, target repo names and paths are excluded.
 export function diagnostics(snapshot: WebUiSnapshot): string {
-  const runtime = snapshot.selectedModelId === null ? undefined : snapshot.runtimes.get(snapshot.selectedModelId);
+  // The observed model's runtime: the one the page and the status bar show.
+  const observation = runtimeObservation(snapshot);
+  const runtime = observation.runtime;
   return JSON.stringify({
     format: 'mlxcel-webui-diagnostics-v1',
     connection: snapshot.connection,
@@ -117,7 +112,7 @@ export function diagnostics(snapshot: WebUiSnapshot): string {
     operation_counts: Object.fromEntries(['queued', 'running', 'cancelling', 'succeeded', 'failed', 'cancelled'].map((state) => [state, [...snapshot.operations.values()].filter((op) => op.state === state).length])),
     catalog_count: snapshot.catalog.length,
     runtime_present: runtime !== undefined,
-    history_samples: snapshot.runtimeHistory.length,
+    history_samples: observation.history.length,
     // Export only numeric value and availability, not server-provided strings.
     measurements: runtime === undefined ? [] : Object.values(runtime.measurements).map((metric) => ({ value: metric.value, available: metric.value !== null })),
   }, null, 2);

@@ -298,7 +298,7 @@ foreach(hip_src ${HIP_SOURCES})
     COMMAND
       ${CMAKE_HIP_COMPILER} -c ${hip_src} -o ${hip_obj} ${HIP_PIC_FLAGS}
       ${HIP_PLATFORM_FLAGS} -DMLX_USE_ROCM ${HIP_ARCH_FLAGS} ${HIP_INCLUDE_FLAGS}
-      -std=c++17 -parallel-jobs=${NPROC}
+      -std=c++20 -parallel-jobs=${NPROC}
       ${hip_dep_flags}
     DEPENDS ${hip_src} ${HIP_HEADER_DEPS}
     ${hip_depfile_arg}

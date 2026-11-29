@@ -324,6 +324,10 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // key names and scalar gains have no shard rules, so the planner
         // rejects this string. It keeps the dispatch table total.
         ModelType::Talkie => "talkie",
+        // Nanbeige is not tensor-parallel enabled: its looped stack reuses
+        // every layer `num_loops` times with its own caches, which the shard
+        // planner does not model. It keeps the dispatch table total.
+        ModelType::Nanbeige => "nanbeige",
         // GPT-BigCode shares GPT-2's fused `c_attn` key names, and its
         // multi-query KV block cannot be split across ranks anyway, but this
         // string is not rejected here: `generate_shard_plan`'s architecture
@@ -369,6 +373,11 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // config through `to_llama3_args`, which is a change to how the runtime
         // builds its config and not something deserializing a key can deliver.
         ModelType::Helium => "helium",
+        // Lille 130M is not tensor-parallel enabled: its fused `qkv_proj`
+        // under `attention.` and the in-sublayer norm key names have no shard
+        // rules, so the planner rejects this string. It keeps the dispatch
+        // table total.
+        ModelType::Lille130m => "lille_130m",
         // Not "llama": the TP runtime parses `config.json` straight into
         // `llama3::ModelArgs` and would skip `K2HorizonConfig::validate`, so a
         // grouped-norm or MoE variant would shard and decode wrongly. The

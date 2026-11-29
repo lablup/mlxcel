@@ -47,5 +47,24 @@ export function formatBytes(bytes: number, locale: Locale): string {
 
 export function formatTokensPerSecond(value: number | null, locale: Locale): string {
   if (value === null) return t(locale, 'format.not_measured');
-  return `${numberFormat(locale, 1).format(value)} tokens/s`;
+  return t(locale, 'status.throughput.value', { value: numberFormat(locale, 1).format(value) });
+}
+
+const exactFormats = new Map<Locale, Intl.DateTimeFormat>();
+/** The exact form of a timestamp: the full date and time in the appearance locale. */
+export function formatExactTime(value: Date, locale: Locale): string {
+  if (!Number.isFinite(value.getTime())) return t(locale, 'format.unknown');
+  return cached(exactFormats, locale, () => new Intl.DateTimeFormat(localeTag(locale), { dateStyle: 'medium', timeStyle: 'medium' })).format(value);
+}
+
+const RELATIVE_STEPS: ReadonlyArray<readonly [Intl.RelativeTimeFormatUnit, number]> = [['year', 31_536_000], ['month', 2_592_000], ['day', 86_400], ['hour', 3_600], ['minute', 60]];
+const relativeFormats = new Map<Locale, Intl.RelativeTimeFormat>();
+/** The list form of a timestamp: "just now" inside a minute, then the largest whole unit ("5 minutes ago"). */
+export function formatRelativeTime(value: Date, now: number, locale: Locale): string {
+  const seconds = (value.getTime() - now) / 1000;
+  if (!Number.isFinite(seconds)) return t(locale, 'format.unknown');
+  if (Math.abs(seconds) < 60) return t(locale, 'time.now');
+  const format = cached(relativeFormats, locale, () => new Intl.RelativeTimeFormat(localeTag(locale), { numeric: 'always' }));
+  for (const [unit, size] of RELATIVE_STEPS) if (Math.abs(seconds) >= size) return format.format(Math.trunc(seconds / size), unit);
+  return t(locale, 'time.now');
 }

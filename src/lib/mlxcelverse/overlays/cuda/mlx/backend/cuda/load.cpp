@@ -1,5 +1,5 @@
 // Copyright © 2023 Apple Inc.
-// Modified from upstream MLX 243bdf09c0cccbb85ca6a686dab3cc0102cf1f7e mlx/backend/cuda/load.cpp
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/load.cpp
 // Modified by mlxcel (lablup/mlxcel#1564):
 // - Weights are uploaded through a small, reused pool of pinned host staging
 //   slots instead of one pageable `malloc` per tensor. The read into a slot
@@ -255,8 +255,12 @@ void Load::eval_gpu(const std::vector<array>& inputs, array& out) {
   out.set_data(cu::malloc_async(nbytes, encoder));
   c.tensors += 1;
   c.bytes += nbytes;
+  if (nbytes == 0) {
+    c.total_ns += elapsed_ns(start);
+    return;
+  }
 
-  if (nbytes > 0 && pinned_load_enabled()) {
+  if (pinned_load_enabled()) {
     auto& pools = staging_pools();
     // One upload at a time per process: the slots are shared, and two loads
     // reading the same disk concurrently would not finish sooner.

@@ -12,11 +12,12 @@ const turn = (id: string, patch: Partial<ChatTurn> = {}): ChatTurn => ({ id, mod
 let host: HTMLDivElement;
 let root: Root;
 const onEdit = vi.fn();
-const onRetry = vi.fn();
-function render(turns: ChatTurn[], busy = false, locale: 'en' | 'ko' = 'en', canSend = true): void { act(() => root.render(<MessageList turns={turns} onEdit={onEdit} onRetry={onRetry} busy={busy} canSend={canSend} locale={locale} />)); }
+const onReuse = vi.fn();
+const onRegenerate = vi.fn();
+function render(turns: ChatTurn[], busy = false, locale: 'en' | 'ko' = 'en', canSend = true): void { act(() => root.render(<MessageList turns={turns} onEdit={onEdit} onReuse={onReuse} onRegenerate={onRegenerate} busy={busy} canSend={canSend} locale={locale} />)); }
 const named = (label: string): HTMLButtonElement[] => [...host.querySelectorAll<HTMLButtonElement>('button')].filter((button) => button.getAttribute('aria-label') === label);
 
-beforeEach(() => { vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true); onEdit.mockReset(); onRetry.mockReset(); host = document.createElement('div'); document.body.append(host); root = createRoot(host); });
+beforeEach(() => { vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true); onEdit.mockReset(); onReuse.mockReset(); onRegenerate.mockReset(); host = document.createElement('div'); document.body.append(host); root = createRoot(host); });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('MessageList', () => {
@@ -70,36 +71,52 @@ describe('MessageList', () => {
     expect(status()).toBe(t('en', 'chat.transcript.status.complete'));
     expect(vi.getTimerCount()).toBe(0);
   });
-  it('offers Retry only on the last turn when it failed or did not finish', () => {
+  it('offers Regenerate on every finished answer, named Retry on a last turn that did not finish', () => {
     const retry = t('en', 'chat.message.retry');
+    const regenerate = t('en', 'chat.message.regenerate');
     render([turn('a', { status: 'error' }), turn('b')]);
     expect(named(retry)).toHaveLength(0);
+    expect(named(regenerate)).toHaveLength(2);
     render([turn('a'), turn('b', { status: 'cancelled' })]);
     expect(named(retry)).toHaveLength(0);
+    expect(named(regenerate)).toHaveLength(2);
     render([turn('a'), turn('b', { status: 'interrupted' })]);
     expect(named(retry)).toHaveLength(1);
+    expect(named(regenerate)).toHaveLength(1);
+    // A streaming answer has nothing to run again yet.
+    render([turn('a'), turn('b', { status: 'streaming', content: '', finishReason: null, elapsedMs: null })]);
+    expect(named(regenerate)).toHaveLength(1);
+    expect(named(retry)).toHaveLength(0);
     render([turn('a'), turn('b', { status: 'error', error: 'Generation failed' })]);
     act(() => named(retry)[0].click());
-    expect(onRetry).toHaveBeenCalledExactlyOnceWith('b');
+    expect(onRegenerate).toHaveBeenCalledExactlyOnceWith('b');
+    act(() => named(regenerate)[0].click());
+    expect(onRegenerate).toHaveBeenLastCalledWith('a');
     render([turn('a'), turn('b', { status: 'error' })], true);
     expect(named(retry)[0].disabled).toBe(true);
-    // Retry sends, so without a model Send would accept it is disabled like Send.
+    expect(named(regenerate)[0].disabled).toBe(true);
+    // Regenerate sends, so without a model Send would accept it is disabled like Send.
     render([turn('a'), turn('b', { status: 'error' })], false, 'en', false);
     expect(named(retry)[0].disabled).toBe(true);
+    expect(named(regenerate)[0].disabled).toBe(true);
     expect(named(t('en', 'chat.transcript.edit'))[1].disabled).toBe(false);
   });
-  it('keeps the edit, copy and details actions per message, named by what they act on', () => {
+  it('keeps one action bar per message: copy, its own action and an overflow menu, named by what they act on', () => {
     render([turn('a'), turn('b')]);
     expect(named(t('en', 'chat.transcript.edit'))).toHaveLength(2);
     expect(named(t('en', 'chat.message.copy_prompt'))).toHaveLength(2);
     expect(named(t('en', 'chat.transcript.copy'))).toHaveLength(2);
+    expect(named(t('en', 'chat.message.more_prompt'))).toHaveLength(2);
+    expect(named(t('en', 'chat.message.more_response'))).toHaveLength(2);
+    for (const bar of host.querySelectorAll('.chat-message-actions')) expect(bar.getAttribute('role')).toBe('group');
     act(() => named(t('en', 'chat.transcript.edit'))[1].click());
     expect(onEdit).toHaveBeenCalledExactlyOnceWith(1);
-    const details = named(t('en', 'chat.transcript.details'))[0];
-    const panel = document.getElementById(details.getAttribute('aria-controls') ?? '');
-    expect(details.getAttribute('aria-expanded')).toBe('false'); expect(panel?.hidden).toBe(true);
-    act(() => details.click());
-    expect(details.getAttribute('aria-expanded')).toBe('true'); expect(panel?.hidden).toBe(false);
+    const more = named(t('en', 'chat.message.more_response'))[0];
+    expect(more.getAttribute('aria-haspopup')).toBe('menu');
+    // The details panel is closed until its overflow item opens it (browser spec).
+    const panel = host.querySelector<HTMLElement>('.chat-details');
+    expect(panel?.hidden).toBe(true);
+    expect(panel?.getAttribute('aria-label')).toBe(t('en', 'chat.transcript.details'));
     expect(panel?.querySelector('dl.chat-metrics')).not.toBeNull();
   });
   it('keeps reasoning collapsed as plain text and shows tool calls as inert cards', () => {

@@ -28,11 +28,24 @@ function node<T extends Element>(selector: string): T {
   if (!found) throw new Error(`Missing ${selector}`);
   return found;
 }
+// The detail dialog opens on Inspect; the selected model's row opens it when it is not open yet.
+async function openDialog(): Promise<void> {
+  if (host.querySelector('dialog[data-testid="models-inspector-drawer"][open]')) return;
+  const selected = state.catalog.find((entry) => entry.identity.id === state.selectedModelId);
+  const inspect = [...host.querySelectorAll<HTMLButtonElement>('[aria-label^="Inspect"]')].find((item) => selected && item.getAttribute('aria-label')?.includes(selected.identity.display_name));
+  if (!inspect) throw new Error('Missing the selected row');
+  await act(async () => inspect.click());
+}
 async function click(id: string): Promise<void> {
+  if (id === 'models-load') await openDialog();
   await act(async () => node<HTMLButtonElement>(`[data-testid="${id}"]`).click());
 }
-// The profile note and value live in the inspector's Details disclosure, rendered only while open.
+// The profile note and value live in the dialog's Advanced tab, inside its Details disclosure,
+// rendered only while open.
 async function openDetails(): Promise<void> {
+  await openDialog();
+  const tab = node<HTMLElement>('[role="tab"][data-tab-value="advanced"]');
+  if (tab.getAttribute('aria-selected') !== 'true') await act(async () => tab.click());
   const details = node<HTMLDetailsElement>('[data-testid="models-details"]');
   if (details.open) return;
   // The toggle event is queued as a task after the attribute flips.

@@ -5,9 +5,10 @@ import {
   Button,
   DataTable,
   EmptyState,
-  ErrorBanner,
   LoadingStatus,
+  NoticeBanner,
   PageHeader,
+  StatSummary,
   type SortDirection,
 } from '../../design-system/primitives';
 import { t, testId, type Locale } from '../../i18n/catalog';
@@ -15,12 +16,14 @@ import { useWebUi, useWebUiActions } from '../../state';
 import { loadProfileFor, useLoadProfile } from '../settings/load-profiles';
 import { libraryColumns, type LibraryRow } from './columns';
 import { AddModel, ConfirmAction, type Confirmation } from './dialogs';
-import { consumeInspectorRequest, useInspectorRequest, useWideInspector } from './inspect-request';
-import { ModelInspector, type ModelAction } from './inspector';
+import { ModelDetailDialog, DETAIL_TEST_ID, type ModelAction } from './detail-dialog';
+import { ModelsErrorBanner } from './error-banner';
+import { consumeDetailRequest, useDetailRequest } from './detail-request';
 import { setLibraryFilter, setLibrarySort, useLibraryView } from './library-view';
 import { submitLoad } from './load-action';
 import {
   allowed,
+  bytes,
   canChat,
   canDelete,
   canLoad,
@@ -41,13 +44,14 @@ import { LibraryToolbar } from './toolbar';
 
 const PAGE_SIZE = 25;
 /** Where an action started, so focus can follow it once the lifecycle settles. */
-type Origin = 'row' | 'inspector';
+type Origin = 'row' | 'detail';
+/** The control in the detail dialog that opened a confirmation, so focus can return to it. */
+const DETAIL_OPENERS: Readonly<Record<Exclude<ModelAction, 'load'>, string>> = { unload: 'models-unload', delete: 'models-delete' };
 
 export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element {
   const state = useWebUi();
   const actions = useWebUiActions();
-  const wide = useWideInspector();
-  const inspectRequest = useInspectorRequest();
+  const inspectRequest = useDetailRequest();
   // Search, filters and sort outlive this component: the router remounts it on every route change.
   const { filter, sort } = useLibraryView(state.serverInstanceId);
   const [page, setPage] = useState(0);
@@ -55,12 +59,14 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
   const busyRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
-  const confirmationOrigin = useRef<Origin>('inspector');
+  const confirmationOrigin = useRef<Origin>('detail');
   const [add, setAdd] = useState<{ repo: string; revision: string } | null>(null);
   const [rootsOpen, setRootsOpen] = useState(false);
-  // Below 1100 px the inspector is a modal drawer: it opens on an explicit Inspect (or a request
-  // from the toolbar or palette), not merely because a selection is remembered.
-  const [drawerOpen, setDrawerOpen] = useState(false);
+  // The detail dialog opens on an explicit Inspect, a row activation or a request from the
+  // status bar or palette, never merely because a selection is remembered.
+  const [detailOpen, setDetailOpen] = useState(false);
+  // The detail control that opened the pending confirmation, for focus on its return trip.
+  const confirmationOpener = useRef<string | null>(null);
   const selected = state.catalog.find((entry) => entry.identity.id === state.selectedModelId);
   const { profile: selectedProfile } = useLoadProfile(selected?.identity.id ?? null);
   // Runtime and operation events re-render the page without touching the catalog; skip the re-sort.
@@ -77,13 +83,8 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
     [...state.pendingReconciliations.values()].some((item) => item.kind === 'catalog-refresh');
 
   useEffect(() => {
-    if (consumeInspectorRequest() && !wide) setDrawerOpen(true);
-  }, [inspectRequest, wide]);
-  // The drawer unmounts at the wide breakpoint; forget it was open so narrowing the window
-  // again does not reopen it over the list without a request.
-  useEffect(() => {
-    if (wide) setDrawerOpen(false);
-  }, [wide]);
+    if (consumeDetailRequest()) setDetailOpen(true);
+  }, [inspectRequest]);
 
   const { rowFocus, register } = useRowFocus({ rows, pageSize: PAGE_SIZE, visiblePage, setPage });
 
@@ -149,10 +150,11 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
       returnFocus,
     );
   };
-  // The one path from a row or the inspector into a lifecycle action: Load runs at once (it
-  // never evicts), Unload and Delete always go through their confirmation.
+  // The one path from a row or the detail dialog into a lifecycle action: Run starts at once (it
+  // never evicts), Stop and Delete always go through their confirmation.
   const openAction = (kind: ModelAction, entry: CatalogEntry, origin: Origin): void => {
     confirmationOrigin.current = origin;
+    confirmationOpener.current = origin === 'detail' && kind !== 'load' ? DETAIL_OPENERS[kind] : null;
     if (kind === 'load') {
       if (origin === 'row') rowFocus.current = { id: entry.identity.id, want: AFTER_LOAD, from: document.activeElement };
       load(entry);
@@ -160,6 +162,7 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
   };
   const openCapacity = (entry: CatalogEntry): void => {
     confirmationOrigin.current = 'row';
+    confirmationOpener.current = null;
     if (canLoad(state, entry)) setConfirmation({ kind: 'capacity', entry, instance: state.serverInstanceId });
   };
   const confirm = (evictionTarget?: string, evictionRevision?: number): void => {
@@ -220,23 +223,32 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
       else setError(t(locale, 'models.library.stale'));
     }
     setConfirmation(null);
-    // A confirmation opened from the inspector drawer returns focus to the drawer, not to the
-    // page heading behind it, when the control that opened it is now disabled.
-    if (confirmationOrigin.current === 'inspector' && !wide && drawerOpen)
-      window.setTimeout(() => {
-        const panel = document.querySelector<HTMLElement>('[data-testid="models-inspector-drawer"]');
-        if (panel && !panel.contains(document.activeElement)) panel.querySelector<HTMLElement>('.ds-drawer__close')?.focus();
-      }, 0);
+    returnToDetail();
+  };
+  // A confirmation opened from the detail dialog hands focus back to the control that opened
+  // it, or to the dialog's close button when that control is now disabled (a confirmed Stop
+  // disables the pill), never to the page behind the dialog. The shared Dialog leaves focus
+  // alone while another dialog is open, so the return trip into this one is the screen's.
+  const returnToDetail = (): void => {
+    const opener = confirmationOpener.current;
+    confirmationOpener.current = null;
+    if (opener === null) return;
+    window.setTimeout(() => {
+      const detail = document.querySelector<HTMLDialogElement>(`dialog[data-testid="${DETAIL_TEST_ID}"]`);
+      if (!detail?.open || detail.contains(document.activeElement)) return;
+      const control = detail.querySelector<HTMLButtonElement>(`[data-testid="${opener}"]`);
+      (control && !control.disabled ? control : detail.querySelector<HTMLButtonElement>('[data-testid="dialog-close"]'))?.focus();
+    }, 0);
   };
   const retryDownload = (op: Operation): void => {
     if (op.target.target_kind === 'download') setAdd({ repo: op.target.repo_id, revision: op.target.revision ?? '' });
   };
   const inspect = (entry: CatalogEntry): void => {
-    // Re-selecting the already-open row is a no-op: selectModel always aborts the live stream,
-    // forces a full snapshot refetch and clears runtimeHistory, even for the same id.
+    // Re-selecting the already-open row is a no-op: selectModel always cancels the in-flight
+    // observation and reschedules a sync tick, even for the same id. The observed model's
+    // runtime history survives it (state/runtime.ts), so skipping it only saves the refetch.
     if (entry.identity.id !== state.selectedModelId) actions.selectModel(entry.identity.id);
-    // At 1100 px and wider the pane follows the selection; the drawer state is for narrow windows only.
-    if (!wide) setDrawerOpen(true);
+    setDetailOpen(true);
   };
   const openChat = (entry: CatalogEntry): void => {
     if (!canChat(state, entry)) return;
@@ -262,132 +274,166 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
     ...downloads.map((op) => ({ kind: 'download' as const, op })),
     ...rows.slice(visiblePage * PAGE_SIZE, (visiblePage + 1) * PAGE_SIZE).map((entry) => ({ kind: 'model' as const, entry })),
   ];
-  const inspectorProps = {
-    profile: selectedProfile,
-    state,
-    locale,
-    busy,
-    onAction: (kind: ModelAction, entry: CatalogEntry) => openAction(kind, entry, 'inspector'),
-    onChat: openChat,
+  const catalogKnown = state.catalogSequence !== null;
+  // While the library is empty its empty state owns the primary action (Add model), so the header
+  // does not show it a second time. A download in flight is a row, so the list is not empty then.
+  const empty = catalogKnown && state.catalog.length === 0 && downloads.length === 0;
+  const addDisabled = busy || downloadPending || !allowed(state, 'download');
+  const openAdd = (): void => setAdd({ repo: '', revision: '' });
+  // Runtime and operation events re-render the page without touching the catalog; skip the recount.
+  const { running, totalSize } = useMemo(() => {
+    const ready = state.catalog.filter((entry) => entry.lifecycle.state === 'ready').length;
+    const sizes = state.catalog.map((entry) => entry.metadata.disk_bytes).filter((value): value is number => value !== null);
+    const total = sizes.length > 0 || state.catalog.length === 0 ? sizes.reduce((sum, value) => sum + value, 0) : null;
+    return { running: ready, totalSize: total };
+  }, [state.catalog]);
+  const refreshAfterError = (): void => {
+    setError(null);
+    void actions.refresh();
   };
   return (
     <div className="screen-stack models-library" data-testid="models-library">
-      {/* Below 1100 px the open inspector drawer is modal: everything behind it is inert. The
-          wrapper adds no box (display: contents), so the page keeps its .screen-stack rhythm. */}
-      <div className="models-page" inert={!wide && drawerOpen && selected !== undefined}>
-        <PageHeader
-          title={t(locale, 'models.title')}
-          titleTestId={testId('models.title')}
-          description={t(locale, 'models.library.subtitle')}
-          actions={
-            <>
-              <Button
-                tone="primary"
-                onClick={() => setAdd({ repo: '', revision: '' })}
-                disabled={busy || downloadPending || !allowed(state, 'download')}
-                data-testid="models-add"
-              >
+      <PageHeader
+        title={t(locale, 'models.title')}
+        titleTestId={testId('models.title')}
+        actions={
+          <>
+            {empty ? null : (
+              <Button tone="primary" onClick={openAdd} disabled={addDisabled} data-testid="models-add">
                 {t(locale, 'models.library.add')}
               </Button>
-              <Button
-                disabled={busy || rescanPending || !current(state) || readOnly}
-                onClick={() => {
-                  void execute(() => actions.refreshCatalog(crypto.randomUUID()));
-                }}
-                data-testid="models-rescan"
-              >
-                {t(locale, 'models.library.rescan')}
-              </Button>
-              <Button
-                onClick={() => {
-                  void actions.refresh();
-                }}
-                disabled={busy}
-              >
-                {t(locale, 'models.library.refresh')}
-              </Button>
-            </>
-          }
-          // A stale snapshot takes precedence over a local action error: actions are refused
-          // until it is refreshed. Retry (shown only with an error) clears it and refreshes.
-          error={!current(state) ? t(locale, 'models.library.stale') : error === null ? null : t(locale, 'models.library.error')}
-          errorDetail={!current(state) ? (state.error?.message ?? t(locale, 'models.library.waiting')) : error}
-          errorTestId={current(state) ? 'models-action-error' : 'connection-error-title'}
-          onRetry={() => {
-            setError(null);
-            void actions.refresh();
-          }}
-          retryLabel={t(locale, 'models.library.refresh')}
-        />
-        {readOnly ? (
-          <ErrorBanner tone="info" title={t(locale, 'models.library.single')} body="mlxcel-server --webui" testId="models-read-only" />
+            )}
+            <Button
+              disabled={busy || rescanPending || !current(state) || readOnly}
+              onClick={() => {
+                void execute(() => actions.refreshCatalog(crypto.randomUUID()));
+              }}
+              data-testid="models-rescan"
+            >
+              {t(locale, 'models.library.rescan')}
+            </Button>
+            <Button
+              onClick={() => {
+                void actions.refresh();
+              }}
+              disabled={busy}
+            >
+              {t(locale, 'models.library.refresh')}
+            </Button>
+          </>
+        }
+      />
+      {/* The list page's top: one summary line of counts, the notices, then the toolbar. It
+          stays in place over the scrolling list where the viewport has the height for it. */}
+      <div className="models-top">
+        {catalogKnown ? (
+          <StatSummary
+            label={t(locale, 'models.summary.label')}
+            testId="models-summary"
+            items={[
+              { value: state.catalog.length.toLocaleString(locale), label: t(locale, state.catalog.length === 1 ? 'models.summary.model' : 'models.summary.models') },
+              { value: running.toLocaleString(locale), label: t(locale, 'models.summary.running') },
+              { value: bytes(totalSize, locale), label: t(locale, 'models.summary.size') },
+            ]}
+          />
         ) : null}
+        {/* A stale snapshot takes precedence over a local action error: actions are refused until
+            it is refreshed. The raw reason stays in the banner's Details disclosure. */}
+        {!current(state) ? (
+          <ModelsErrorBanner
+            locale={locale}
+            title={t(locale, 'models.library.stale')}
+            body={t(locale, state.error ? 'models.library.recover' : 'models.library.waiting')}
+            detail={state.error?.message}
+            testId="connection-error-title"
+            onRetry={refreshAfterError}
+          />
+        ) : error !== null ? (
+          <ModelsErrorBanner
+            locale={locale}
+            title={t(locale, 'models.library.error')}
+            body={t(locale, 'models.library.recover')}
+            detail={error}
+            testId="models-action-error"
+            onRetry={refreshAfterError}
+          />
+        ) : null}
+        {readOnly ? <NoticeBanner tone="info" title={t(locale, 'models.library.single')} body="mlxcel-server --webui" testId="models-read-only" /> : null}
         <LibraryToolbar locale={locale} catalog={state.catalog} filter={filter} onChange={set} />
         {state.pendingReconciliations.size ? (
-          <p role="status" data-testid="models-pending" className="models-pending">
-            {t(locale, 'models.library.pending')}
-          </p>
+          <NoticeBanner tone="info" title={t(locale, 'models.library.pending')} testId="models-pending" />
         ) : null}
-        <div className="models-layout">
-          <section className="models-list">
-            <DataTable
-              columns={columns}
-              rows={pageRows}
-              getRowKey={(row) => (row.kind === 'download' ? `op:${row.op.operation_id}` : row.entry.identity.id)}
-              ariaLabel={t(locale, 'models.title')}
-              testId="models-table"
-              className="models-table"
-              activateRowPrimary
-              overflowRegionLabel={t(locale, 'models.title')}
-              sortColumnId={sort.column}
-              sortDirection={sort.direction}
-              onSortChange={(column, direction) => {
-                // The third header activation clears the sort (ui-common 0.2); the library always has
-                // one, so a cleared sort returns to the default name order.
-                setLibrarySort(state.serverInstanceId, column && direction ? { column: column as SortColumn, direction: direction as SortDirection } : DEFAULT_SORT);
-                setPage(0);
-              }}
-              rowClassName={(row) =>
-                row.kind === 'download' ? 'models-download-row' : row.entry.identity.id === state.selectedModelId ? 'models-selected' : undefined
-              }
-              loading={state.catalogSequence === null}
-              loadingState={<LoadingStatus label={t(locale, 'models.library.waiting')} rows={8} />}
-              emptyState={
-                <EmptyState
-                  title={t(locale, state.catalog.length === 0 ? 'models.empty.title' : 'models.library.filtered')}
-                  body={t(locale, state.catalog.length === 0 ? 'models.empty.body' : 'models.library.filtered_body')}
-                  testId="models-empty"
-                  action={
-                    state.catalog.length === 0 ? (
-                      <Button onClick={() => setRootsOpen(true)} data-testid="models-roots">
-                        {t(locale, 'models.library.roots')}
-                      </Button>
-                    ) : undefined
-                  }
-                />
+      </div>
+      <section className="models-list">
+        <DataTable
+          columns={columns}
+          rows={pageRows}
+          getRowKey={(row) => (row.kind === 'download' ? `op:${row.op.operation_id}` : row.entry.identity.id)}
+          ariaLabel={t(locale, 'models.title')}
+          testId="models-table"
+          className="models-table"
+          activateRowPrimary
+          overflowRegionLabel={t(locale, 'models.title')}
+          sortColumnId={sort.column}
+          sortDirection={sort.direction}
+          onSortChange={(column, direction) => {
+            // The third header activation clears the sort (ui-common 0.2); the library always has
+            // one, so a cleared sort returns to the default name order.
+            setLibrarySort(state.serverInstanceId, column && direction ? { column: column as SortColumn, direction: direction as SortDirection } : DEFAULT_SORT);
+            setPage(0);
+          }}
+          rowClassName={(row) =>
+            row.kind === 'download' ? 'models-download-row' : row.entry.identity.id === state.selectedModelId ? 'models-selected' : undefined
+          }
+          loading={!catalogKnown}
+          loadingState={<LoadingStatus label={t(locale, 'models.library.waiting')} rows={8} />}
+          emptyState={
+            <EmptyState
+              title={t(locale, state.catalog.length === 0 ? 'models.empty.title' : 'models.library.filtered')}
+              body={t(locale, state.catalog.length === 0 ? 'models.empty.run_body' : 'models.library.filtered_body')}
+              testId="models-empty"
+              action={
+                state.catalog.length === 0 ? (
+                  <>
+                    <Button tone="primary" onClick={openAdd} disabled={addDisabled} data-testid="models-add">
+                      {t(locale, 'models.library.add')}
+                    </Button>
+                    <Button onClick={() => setRootsOpen(true)} data-testid="models-roots">
+                      {t(locale, 'models.library.roots')}
+                    </Button>
+                  </>
+                ) : undefined
               }
             />
-            <nav className="models-pagination" aria-label={t(locale, 'models.title')}>
-              <Button disabled={visiblePage === 0} onClick={() => setPage(visiblePage - 1)}>
-                {t(locale, 'models.library.previous')}
-              </Button>
-              <span role="status">
-                {t(locale, 'models.library.page', {
-                  page: String(visiblePage + 1),
-                  pages: String(pages),
-                  count: String(rows.length),
-                })}
-              </span>
-              <Button disabled={visiblePage >= pages - 1} onClick={() => setPage(visiblePage + 1)}>
-                {t(locale, 'models.library.next')}
-              </Button>
-            </nav>
-          </section>
-          {selected && wide ? <ModelInspector variant="pane" entry={selected} {...inspectorProps} /> : null}
-        </div>
-      </div>
-      {selected && !wide ? (
-        <ModelInspector variant="drawer" entry={selected} open={drawerOpen} onClose={() => setDrawerOpen(false)} {...inspectorProps} />
+          }
+        />
+        <nav className="models-pagination" aria-label={t(locale, 'models.title')}>
+          <Button disabled={visiblePage === 0} onClick={() => setPage(visiblePage - 1)}>
+            {t(locale, 'models.library.previous')}
+          </Button>
+          <span role="status">
+            {t(locale, 'models.library.page', {
+              page: String(visiblePage + 1),
+              pages: String(pages),
+              count: String(rows.length),
+            })}
+          </span>
+          <Button disabled={visiblePage >= pages - 1} onClick={() => setPage(visiblePage + 1)}>
+            {t(locale, 'models.library.next')}
+          </Button>
+        </nav>
+      </section>
+      {selected && detailOpen ? (
+        <ModelDetailDialog
+          entry={selected}
+          profile={selectedProfile}
+          state={state}
+          locale={locale}
+          busy={busy}
+          onAction={(kind, entry) => openAction(kind, entry, 'detail')}
+          onChat={openChat}
+          onClose={() => setDetailOpen(false)}
+        />
       ) : null}
       {confirmation ? (
         <ConfirmAction
@@ -397,9 +443,10 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
           locale={locale}
           busy={busy}
           onClose={() => {
-            // Cancelled: a capacity confirmation after a row Load conflict leaves nothing to follow.
+            // Cancelled: a capacity confirmation after a row Run conflict leaves nothing to follow.
             rowFocus.current = null;
             setConfirmation(null);
+            returnToDetail();
           }}
           onConfirm={confirm}
         />
@@ -411,7 +458,7 @@ export function ModelsLibrary({ locale }: { locale: Locale }): React.JSX.Element
           state={state}
           initial={add}
           error={error}
-          busy={busy || downloadPending || !allowed(state, 'download')}
+          busy={addDisabled}
           onClose={() => setAdd(null)}
           onDownload={(repo, revision) => {
             if (!allowed(state, 'download') || downloadPending) return;

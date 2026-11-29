@@ -1,8 +1,9 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
-import React from 'react';
+import React, { useId, useMemo } from 'react';
+import { DataTable, Timestamp, useOverflowRegion, type DataTableColumn } from '../../design-system/primitives';
 import type { WebUiSnapshot } from '../../api/types';
 import { t, type Locale } from '../../i18n/catalog';
-import { clockTime, formatCount, pluralKey } from './format';
+import { formatCount, pluralKey } from './format';
 
 type Samples = WebUiSnapshot['runtimeHistory'];
 export type HistoryPoint = { readonly time: number; readonly value: number };
@@ -37,14 +38,24 @@ export function Sparkline({ points, end, locale }: { points: readonly HistoryPoi
     const y = HEIGHT - INSET - point.value / max * (HEIGHT - 2 * INSET);
     return `M${x.toFixed(1)} ${y.toFixed(1)}h0`;
   }).join('');
-  return <svg className="activity-sparkline" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label={t(locale, 'activity.chart.label')}><path d={d} /></svg>;
+  return <svg className="activity-sparkline" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} preserveAspectRatio="none" role="img" aria-label={t(locale, 'activity.chart.label')}><path d={d} /></svg>;
 }
 
-/** The text alternative: every sample with its local time, rendered only inside the open disclosure. */
-export function HistoryList({ points, locale }: { points: readonly HistoryPoint[]; locale: Locale }): React.JSX.Element {
+const historyColumns = (locale: Locale): DataTableColumn<HistoryPoint>[] => [
+  { id: 'time', header: t(locale, 'activity.col.time'), render: (point) => <Timestamp value={point.time} locale={locale} form="exact" />, className: 'activity-history-col-time' },
+  { id: 'value', header: t(locale, 'activity.metric.active_requests'), render: (point) => t(locale, pluralKey(point.value, ['activity.chart.point_one', 'activity.chart.point'], locale), { value: formatCount(point.value, locale) }), className: 'activity-history-col-value' },
+];
+
+/** The text alternative: every sample with its exact time, rendered only inside the open disclosure. */
+export function HistoryTable({ points, locale }: { points: readonly HistoryPoint[]; locale: Locale }): React.JSX.Element {
+  const headingId = useId();
+  const columns = useMemo(() => historyColumns(locale), [locale]);
+  const region = useOverflowRegion({ labelledBy: headingId });
   return <>
-    <h3>{t(locale, 'activity.chart.title')}</h3>
+    <h3 id={headingId}>{t(locale, 'activity.chart.title')}</h3>
     <p>{t(locale, 'activity.history.note')}</p>
-    {points.length === 0 ? <p>{t(locale, 'activity.history.empty')}</p> : <ol className="activity-history">{points.map((point) => <li key={point.time}><time dateTime={new Date(point.time).toISOString()}>{clockTime(point.time, locale)}</time> {t(locale, pluralKey(point.value, ['activity.chart.point_one', 'activity.chart.point'], locale), { value: formatCount(point.value, locale) })}</li>)}</ol>}
+    {points.length === 0 ? <p>{t(locale, 'activity.history.empty')}</p> : <div className="activity-history" ref={region}>
+      <DataTable columns={columns} rows={[...points]} getRowKey={(point) => String(point.time)} ariaLabel={t(locale, 'activity.chart.title')} testId="activity-history-table" />
+    </div>}
   </>;
 }

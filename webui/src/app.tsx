@@ -2,6 +2,8 @@ import React, { Suspense, use, useEffect, useLayoutEffect, useRef, useState } fr
 import type { ModelId, WebUiSnapshot } from './api/types';
 import { CommandPalette } from './command-palette';
 import { AppShell, globalShortcuts, type RouteId, type ShellLoadedModel } from './design-system/shell';
+import { useNotices } from './design-system/notices';
+import { useModelStartNotices } from './model-notices';
 import { applyAppearance, DEFAULT_APPEARANCE, loadAppearance, saveAppearance, type AppearancePreferences } from './design-system/preferences';
 import { getSystemColorScheme, onSystemColorSchemeChange, resolveColorScheme } from './design-system/theme';
 import { ProductTheme } from './design-system/common-theme';
@@ -9,8 +11,8 @@ import { ProductTheme } from './design-system/common-theme';
 import { Button, IconButton } from './design-system/common-adapters';
 import { ErrorBanner } from './design-system/common-feedback';
 import { Dialog } from './design-system/local-components';
-import { requestInspector } from './features/models/inspect-request';
-import { classifyAuthFailure, connectedDetail, connectionFooterDetails, connectionFooterLabel, lifecycleLabel, loadedModels, modelSelectionFor, ProductConnectionSurface, type AuthFailure } from './provider-surfaces';
+import { requestDetail } from './features/models/detail-request';
+import { classifyAuthFailure, connectedDetail, connectionFooterDetails, connectionFooterLabel, lifecycleLabel, loadedModels, modelSelectionFor, ProductConnectionSurface, shellReachability, shellThroughput, type AuthFailure } from './provider-surfaces';
 import { useWebUi, useWebUiActions } from './state';
 import { t, testId } from './i18n/catalog';
 import { replaceConversations, requestNewConversation } from './features/chat/session';
@@ -23,7 +25,7 @@ const routes: RouteId[] = ['models', 'chat', 'activity', 'settings', 'gallery'];
 // lives in memory only, so every load starts signed out) and the connection surfaces. Each
 // screen behind it is its own chunk, fetched the first time it renders: the Models library once
 // signed in, Chat, Activity, Settings and the gallery (the initial JavaScript budget in
-// scripts/webui/build_bundle.py). The shell, toolbar and connection state stay in place while a
+// scripts/webui/build_bundle.py). The shell, its header and the connection state stay in place while a
 // chunk loads. Once a chunk has arrived its screen renders synchronously, without suspending.
 function splitRoute<P extends object>(load: () => Promise<React.ComponentType<P>>): { Route: (props: P) => React.JSX.Element; preload: () => Promise<React.ComponentType<P>> } {
   type Chunk = Promise<React.ComponentType<P>>;
@@ -59,6 +61,9 @@ const Chat = chat.Route;
 const ActivityPage = activity.Route;
 const SettingsScreen = settings.Route;
 const DesignGallery = gallery.Route;
+// The toast stack (ui-common NotificationStack) is fetched the first time a notice exists, so
+// the first bundle does not carry it.
+const ToastStack = React.lazy(() => import('./design-system/common-toasts').then((module) => ({ default: module.ToastStack })));
 
 // A route chunk that fails to arrive (server unreachable, or replaced under an open tab) would
 // otherwise unmount the whole root; this keeps the shell up in its place. Browsers keep a failed
@@ -188,15 +193,15 @@ export function App(): React.JSX.Element {
     logout();
     window.location.reload();
   };
-  // Chip and palette: select the model and open its inspector on Models. A model that
-  // left the catalog in the meantime opens Models with no inspector. Never loads. Opening
+  // Status bar and palette: select the model and open its detail dialog on Models. A model that
+  // left the catalog in the meantime opens Models with no dialog. Never runs a model. Opening
   // the model that is already selected dispatches nothing: a selection change cancels
-  // observation, refetches and clears the runtime history.
+  // observation and refetches (the runtime history is cleared only when the observed model changes, state/runtime.ts).
   const openModel = (id: ModelId): void => {
     const target = modelSelectionFor(snapshot, id);
     if (target !== snapshot.selectedModelId) actions.selectModel(target);
-    // Below 1100 px the inspector is a drawer that opens only on request.
-    if (target !== null) requestInspector();
+    // The detail dialog opens only on request, so arriving at Models never covers the list.
+    if (target !== null) requestDetail();
     navigate('models');
     setOverlay(null);
   };
@@ -209,14 +214,18 @@ export function App(): React.JSX.Element {
   };
   const loaded = loadedModels(snapshot);
   // Unknown until an authenticated session holds a catalog snapshot (signed out, the window
-  // before the first page, and the reset after a server restart): the toolbar must not claim
-  // "No model loaded" about a server it has not read.
+  // before the first page, and the reset after a server restart): the status bar must not claim
+  // "No running model" about a server it has not read. A model that is starting reads
+  // "Preparing" there, and is one notification entry (useModelStartNotices), never a card.
   const catalogKnown = snapshot.auth.status === 'authenticated' && snapshot.catalogSequence !== null;
-  const shellLoaded: ShellLoadedModel[] | null = catalogKnown ? loaded.map((entry) => ({ id: entry.identity.id, name: entry.identity.display_name, state: entry.lifecycle.state, stateLabel: lifecycleLabel(appearance.locale, entry.lifecycle.state) })) : null;
+  const shellLoaded: ShellLoadedModel[] | null = catalogKnown ? loaded.map((entry) => ({ id: entry.identity.id, name: entry.identity.display_name, state: entry.lifecycle.state, stateLabel: entry.lifecycle.state === 'loading' ? t(appearance.locale, 'status.model.preparing') : lifecycleLabel(appearance.locale, entry.lifecycle.state) })) : null;
+  useModelStartNotices(appearance.locale, snapshot, () => navigate('models'));
+  const notices = useNotices();
+  const reachability = shellReachability(appearance.locale, snapshot, { retry, signIn: () => navigate('models'), reload: () => window.location.reload() });
   const body = renderRoute(hashLocation, appearance, setAppearance, selectSettingsSection, { snapshot, authFailure, login, logout, retry, recoverSchema });
   return (
     <ProductTheme family={appearance.themeFamily} scheme={scheme} locale={appearance.locale}>
-      <AppShell locale={appearance.locale} route={route} onRouteChange={navigate} onCommand={() => setOverlay('command')} onHelp={() => setOverlay('help')} onNewChat={newChat} onOpenModel={openModel} loadedModels={shellLoaded} connection={{ label: connectionFooterLabel(appearance.locale, snapshot), state: snapshot.connection, details: connectionFooterDetails(appearance.locale, snapshot), summary: snapshot.bootstrap === null ? null : connectedDetail(appearance.locale, snapshot) }} sessionAction={snapshot.auth.tokenPresent ? <IconButton label={t(appearance.locale, 'toolbar.logout')} icon="key" onClick={logout} data-testid={testId('toolbar.logout')} /> : null} inspector={null}>
+      <AppShell locale={appearance.locale} route={route} onRouteChange={navigate} onCommand={() => setOverlay('command')} onHelp={() => setOverlay('help')} onNewChat={newChat} onOpenModel={openModel} loadedModels={shellLoaded} throughput={shellThroughput(appearance.locale, snapshot)} reachability={reachability} connection={{ label: connectionFooterLabel(appearance.locale, snapshot), state: snapshot.connection, details: connectionFooterDetails(appearance.locale, snapshot), summary: snapshot.bootstrap === null ? null : connectedDetail(appearance.locale, snapshot) }} sessionAction={snapshot.auth.tokenPresent ? <IconButton label={t(appearance.locale, 'toolbar.logout')} icon="key" onClick={logout} data-testid={testId('toolbar.logout')} /> : null} sidebarCollapsed={appearance.sidebarCollapsed} onSidebarCollapsedChange={(sidebarCollapsed) => setAppearance((current) => ({ ...current, sidebarCollapsed }))}>
         <RouteLoadBoundary locale={appearance.locale} resetKey={route}><Suspense fallback={null}>{body}</Suspense></RouteLoadBoundary>
       </AppShell>
       <CommandPalette open={overlay === 'command'} locale={appearance.locale} catalog={snapshot.catalog} loaded={loaded} onClose={() => setOverlay(null)} onNavigate={(next) => { navigate(next); setOverlay(null); }} onNewChat={newChat} onOpenModel={openModel} />
@@ -231,6 +240,7 @@ export function App(): React.JSX.Element {
           ))}
         </ul>
       </Dialog>
+      {notices.length > 0 ? <Suspense fallback={null}><ToastStack /></Suspense> : null}
     </ProductTheme>
   );
 }

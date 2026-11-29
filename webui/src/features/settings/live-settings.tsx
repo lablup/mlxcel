@@ -1,26 +1,21 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
-import { Button, Dialog, ErrorBanner } from '../../design-system/primitives';
+// Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
+// Live server values keep their draft, Apply and conflict-refresh flow (#3526 decision 9): they
+// change shared server state another client may be editing, so choosing is not saving here.
+// Sampling rows sit on the top level; DRY, Diffusion, Template and Other are one level in. The
+// draft, its pending count, Apply and the result notice stay above the level switch, so a level
+// shows what Apply will send from every group.
+import React, { useEffect, useRef, useState } from 'react';
+import { Button, ErrorBanner, useConfirm } from '../../design-system/primitives';
 import { formatSettingValue, parseSettingInput, settingInput, type SettingSpec, type SettingsResponse } from '../../api/settings';
 import { useWebUiActions } from '../../state';
-import { t, type Locale, type StringKey } from '../../i18n/catalog';
+import { t, type Locale } from '../../i18n/catalog';
 import { recordServerSettings, type ServerDefaultsScope } from './server-defaults';
 import { HelpTip, SettingControl } from './setting-control';
+import { GROUP_LABEL, groupLiveSettings } from './live-settings-groups';
+import { LIVE_GROUP_LEVEL } from './settings-index';
+import { DrillRow, SettingRow, SettingsSection, useSettingsLevel } from './settings-layout';
 
-export type LiveSettingGroup = 'sampling' | 'dry' | 'diffusion' | 'template' | 'other';
-const GROUP_ORDER: readonly LiveSettingGroup[] = ['sampling', 'dry', 'diffusion', 'template', 'other'];
-const GROUP_LABEL: Readonly<Record<LiveSettingGroup, StringKey>> = { sampling: 'settings.live.group.sampling', dry: 'settings.live.group.dry', diffusion: 'settings.live.group.diffusion', template: 'settings.live.group.template', other: 'settings.live.group.other' };
-
-/** Group by name prefix, never by a fixed list: the schema may hold up to 256 entries and grow. */
-export function liveSettingGroup(name: string): LiveSettingGroup {
-  if (name.startsWith('default_dry_')) return 'dry';
-  if (name.startsWith('default_')) return 'sampling';
-  if (name.startsWith('diffusion_')) return 'diffusion';
-  if (name === 'chat_template_kwargs' || name === 'lang_bias_config' || name.includes('template') || name.includes('bias')) return 'template';
-  return 'other';
-}
-export function groupLiveSettings(specs: readonly SettingSpec[]): { group: LiveSettingGroup; specs: SettingSpec[] }[] {
-  return GROUP_ORDER.map((group) => ({ group, specs: specs.filter((spec) => liveSettingGroup(spec.name) === group) })).filter((entry) => entry.specs.length > 0);
-}
+export { groupLiveSettings, liveSettingGroup, type LiveSettingGroup } from './live-settings-groups';
 
 /** Reset stages a startup default as display text when that text still reads back as the same value, else as exact JSON. */
 export function stagedDefault(spec: SettingSpec): string {
@@ -82,10 +77,10 @@ export function LiveSettings({ modelId, scope, locale }: { modelId: string; scop
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
-  const [resetOpen, setResetOpen] = useState(false);
+  const confirm = useConfirm();
+  const { level } = useSettingsLevel();
   const request = useRef<AbortController | null>(null);
   const localeRef = useRef(locale); localeRef.current = locale;
-  const titleId = useId();
   // Every read also refreshes the server defaults the Requests tab and the Chat hint resolve against.
   const setCurrent = (value: SettingsResponse): void => { setCurrentState(value); if (scope) recordServerSettings(scope, value); };
   const setCurrentRef = useRef(setCurrent); setCurrentRef.current = setCurrent;
@@ -105,13 +100,16 @@ export function LiveSettings({ modelId, scope, locale }: { modelId: string; scop
     const controller = request.current;
     if (controller === null || controller.signal.aborted) return;
     if (current === null) return;
-    const values: Record<string, unknown> = {};
-    const invalid: Record<string, string> = {};
+    // Null-prototype records: a server name such as `__proto__` stays an own key of the PATCH body and of the error count.
+    const values: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    const invalid: Record<string, string> = Object.create(null) as Record<string, string>;
     for (const spec of current.schema) if (Object.hasOwn(draft, spec.name)) {
       try { values[spec.name] = parseSettingInput(spec, draft[spec.name]); } catch (error) { invalid[spec.name] = error instanceof Error ? error.message : t(locale, 'settings.live.invalid_value'); }
     }
     setErrors(invalid);
-    if (Object.keys(invalid).length > 0) return;
+    // The invalid row may sit on a level that is not shown, so say why nothing was sent.
+    const invalidCount = Object.keys(invalid).length;
+    if (invalidCount > 0) { setMessage(t(localeRef.current, 'settings.live.invalid_draft', { count: String(invalidCount) })); return; }
     setBusy(true);
     try {
       const fresh = await actions.getSettings(modelId, controller.signal);
@@ -128,22 +126,43 @@ export function LiveSettings({ modelId, scope, locale }: { modelId: string; scop
   };
   const edit = (name: string, value: string | undefined): void => setDraft((old) => value !== undefined ? { ...old, [name]: value } : Object.fromEntries(Object.entries(old).filter(([key]) => key !== name)));
   const mutable = current?.schema.filter((spec) => spec.mutable) ?? [];
+  const pending = Object.keys(draft).length;
+  const reset = async (): Promise<void> => {
+    if (!await confirm.ask({ title: t(locale, 'settings.live.reset.title'), body: t(locale, 'settings.live.reset.body'), confirmLabel: t(locale, 'settings.live.reset.confirm'), cancelLabel: t(locale, 'common.cancel'), closeLabel: t(locale, 'common.close'), tone: 'primary', testId: 'settings-live-reset' })) return;
+    if (current !== null) setDraft(Object.fromEntries(current.schema.filter((spec) => spec.mutable).map((spec) => [spec.name, stagedDefault(spec)])));
+    setErrors({});
+  };
+  const row = (spec: SettingSpec, hidden: boolean): React.JSX.Element => (
+    <SettingRow key={spec.name} anchor={`live.${spec.name}`} hidden={hidden} wide={/^(array|object)/.test(spec.type)}>
+      <SettingControl spec={spec} value={currentValueFor(current, spec.name)} draft={Object.hasOwn(draft, spec.name) ? draft[spec.name] : undefined} onChange={(value) => edit(spec.name, value)} error={errorFor(errors, spec.name)} disabled={busy} locale={locale} />
+    </SettingRow>
+  );
   return (
-    <section className="screen-stack settings-live" aria-labelledby={titleId}>
-      <div className="settings-heading"><h2 id={titleId}>{t(locale, 'settings.live.title')}</h2><HelpTip label={t(locale, 'settings.help.live')} content={t(locale, 'settings.live.body')} /><div className="control-row settings-actions"><Button onClick={() => void refresh()} disabled={busy}>{t(locale, 'settings.live.refresh')}</Button><Button tone="primary" onClick={() => void apply()} disabled={busy || Object.keys(draft).length === 0}>{t(locale, 'settings.live.apply')}</Button><Button onClick={() => setResetOpen(true)} disabled={busy || current === null}>{t(locale, 'settings.live.reset_open')}</Button></div></div>
-      {message ? <ErrorBanner tone="warning" title={t(locale, 'settings.live.result_title')} body={message} testId="settings-live-result" /> : null}
-      <div className="settings-live-groups">
-        {groupLiveSettings(mutable).map(({ group, specs }) => (
-          // Groups of one or two share a row where there is room for both.
-          <fieldset key={group} className="settings-group" data-group={group} data-size={specs.length <= 2 ? 'small' : 'large'}>
-            <legend>{t(locale, GROUP_LABEL[group])}</legend>
-            <div className="settings-grid settings-grid-dense">
-              {specs.map((spec) => <SettingControl key={spec.name} spec={spec} value={currentValueFor(current, spec.name)} draft={Object.hasOwn(draft, spec.name) ? draft[spec.name] : undefined} onChange={(value) => edit(spec.name, value)} error={errorFor(errors, spec.name)} disabled={busy} locale={locale} />)}
-            </div>
-          </fieldset>
-        ))}
-      </div>
-      <Dialog open={resetOpen} title={t(locale, 'settings.live.reset.title')} closeLabel={t(locale, 'common.close')} onClose={() => setResetOpen(false)}><p>{t(locale, 'settings.live.reset.body')}</p><Button onClick={() => { if (current !== null) setDraft(Object.fromEntries(current.schema.filter((spec) => spec.mutable).map((spec) => [spec.name, stagedDefault(spec)]))); setErrors({}); setResetOpen(false); }}>{t(locale, 'settings.live.reset.confirm')}</Button></Dialog>
-    </section>
+    <SettingsSection
+      className="settings-live"
+      title={t(locale, 'settings.live.title')}
+      help={<HelpTip label={t(locale, 'settings.help.live')} content={t(locale, 'settings.live.body')} />}
+      actions={<><Button onClick={() => void refresh()} disabled={busy}>{t(locale, 'settings.live.refresh')}</Button><Button tone="primary" onClick={() => void apply()} disabled={busy || pending === 0}>{t(locale, 'settings.live.apply')}</Button><Button onClick={() => void reset()} disabled={busy || current === null}>{t(locale, 'settings.live.reset_open')}</Button></>}
+      status={<>
+        {pending > 0 ? <p className="settings-note" role="status" data-testid="settings-live-pending">{t(locale, 'settings.live.pending', { count: String(pending) })}</p> : null}
+        {message ? <ErrorBanner tone="warning" title={t(locale, 'settings.live.result_title')} body={message} testId="settings-live-result" /> : null}
+      </>}
+    >
+      {groupLiveSettings(mutable).map(({ group, specs }) => {
+        if (group === 'sampling') return specs.map((spec) => row(spec, level !== null));
+        const groupLevel = LIVE_GROUP_LEVEL[group];
+        const changed = specs.filter((spec) => Object.hasOwn(draft, spec.name)).length;
+        // A rejected or invalid value inside a closed level is named on the row that opens it.
+        const invalid = specs.filter((spec) => errorFor(errors, spec.name) !== undefined).length;
+        const description = [t(locale, 'settings.live.group.count', { count: String(specs.length) }), changed > 0 ? t(locale, 'settings.live.group.changed', { count: String(changed) }) : null, invalid > 0 ? t(locale, 'settings.live.group.invalid', { count: String(invalid) }) : null].filter(Boolean).join(' · ');
+        return (
+          <React.Fragment key={group}>
+            <DrillRow level={groupLevel} label={t(locale, GROUP_LABEL[group])} description={description} hidden={level !== null} />
+            {specs.map((spec) => row(spec, level !== groupLevel))}
+          </React.Fragment>
+        );
+      })}
+      {confirm.dialog}
+    </SettingsSection>
   );
 }

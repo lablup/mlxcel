@@ -4,7 +4,7 @@
 
 `mlxcel-server --webui` and `mlxcel serve --webui` serve a browser interface from the server binary itself: a model library (Models), a local chat client (Chat), runtime observations (Activity), and scoped settings (Settings). The interface is compiled into the binary, so it needs no Node.js, no CDN, and no network access beyond the server you started. It is opt-in and still marked experimental: without `--webui` the server exposes only its HTTP APIs, exactly as before.
 
-The WebUI is an administrator surface. Anyone holding its key can load, unload, download, and delete models on that server, so treat the key like a root password for the model server.
+The WebUI is an administrator surface. Anyone holding its key can run, stop, download, and delete models on that server, so treat the key like a root password for the model server.
 
 ## Quickstart
 
@@ -47,9 +47,9 @@ The library lists checkpoints from three sources, in increasing precedence when 
 | `mlxcel-server --webui --models-dir ~/models/mlx` | Every direct subdirectory of `~/models/mlx` that holds a `config.json`, plus the managed store. |
 | `mlxcel-server --webui` | Only the managed store, `${MLXCEL_CACHE_DIR:-$HOME/.cache/mlxcel}/models`. A store that does not exist yet is an empty library, not an error. |
 | `mlxcel-server --webui --model-store-root /data/mlxcel-models` | The managed store at an explicit root. **Add model** downloads land here. An explicit root that cannot be read stops startup (see [Troubleshooting](#troubleshooting)). |
-| `mlxcel-server --webui -m ~/models/mlx/qwen3-0.6b-4bit` | Single-model mode: that one checkpoint, loaded at startup. Load, Unload, Add model, and Delete are read-only; the model inspector lists the server's reason ("single-model mode does not own the router lifecycle pool" or "... the router managed cache") and the instruction to restart without `-m`/`--model`. |
+| `mlxcel-server --webui -m ~/models/mlx/qwen3-0.6b-4bit` | Single-model mode: that one checkpoint, running from startup. Run, Stop, Add model, and Delete are read-only; the Advanced tab of the model's detail dialog lists the server's reason ("single-model mode does not own the router lifecycle pool" or "... the router managed cache") and the instruction to restart without `-m`/`--model`. |
 
-With `--models-dir` or the managed store, the server starts with no model loaded and never loads one implicitly: browsing, filtering, selecting a model, opening Activity, and sending a chat request to an unloaded model all leave it unloaded. A model is loaded only when you press **Load**. The two exceptions are explicit: single-model mode loads its `-m` checkpoint at startup, and a preset section with `load-on-startup = true` starts loading before the server begins serving.
+With `--models-dir` or the managed store, the server starts with no model running and never runs one implicitly: browsing, filtering, selecting a model, opening Activity, and sending a chat request to a model that is not running all leave it stopped. A model runs only when you press **Run**. The two exceptions are explicit: single-model mode runs its `-m` checkpoint at startup, and a preset section with `load-on-startup = true` starts preparing its model before the server begins serving.
 
 ### Offline use
 
@@ -57,7 +57,7 @@ With `--models-dir` or the managed store, the server starts with no model loaded
 mlxcel-server --webui --api-key-file ~/.config/mlxcel/webui.key --models-dir ~/models/mlx --offline
 ```
 
-`--offline` (or `LLAMA_ARG_OFFLINE`) keeps the server off the network. Local checkpoints load and chat as usual; **Add model** is disabled with the reason "offline mode is enabled". The WebUI itself never needs the network: all of its scripts, styles, and license text are embedded in the binary.
+`--offline` (or `LLAMA_ARG_OFFLINE`) keeps the server off the network. Local checkpoints run and chat as usual; **Add model** is disabled with the reason "offline mode is enabled". The WebUI itself never needs the network: all of its scripts, styles, and license text are embedded in the binary.
 
 ### Live settings, metrics, and slots
 
@@ -94,6 +94,14 @@ The proxy must forward `/lab/` to `http://127.0.0.1:8080/lab/`, send `Host: 127.
 
 `--api-prefix` moves the API and the WebUI under that path (`/lab/webui/`, `/lab/ui-api/v1/...`), while the health check at `/` stays at the root and needs no key.
 
+## Finding your way around
+
+- **Sidebar.** Models, Chat, Activity and Settings. The arrow at its foot collapses it to a strip of icons and expands it again; the choice is remembered in this browser. On a narrow window the sidebar becomes a menu behind the button at the top left.
+- **Header.** The current page's title and its actions. When the window is too narrow for the actions, they move into one **More actions** menu (the three dots).
+- **Status bar.** Along the bottom: the models the server is running (select one to open it in Models), the tokens per second of the last answer of the observed model (the running model you have open, or the first running model when you have not chosen one), and whether the server is reachable. When the server stops answering, the bar says so and offers **Retry**. Tokens per second needs the metrics endpoint (`--metrics`) and the slots endpoint (on unless the server was started with `--no-slots`); without one of them the bar says which is off when you point at the information mark. On a narrow window the bar shows only its most important item.
+- **Activity.** A dashboard under the header: the observed model (pick one, or leave the picker on **Automatic** to follow the first running model), one row of figures led by the same tokens per second as the status bar, the request slots, and the operations of this server session. The figures are rounded; **All measurements and sources** lists the exact values and where each one comes from.
+- A model that is starting shows as **Preparing** in the status bar and as one notice at the bottom right, which then tells you that it is running or that it did not start.
+
 ## Signing in and keys
 
 - The key you paste is held in the page's memory only. It is not stored in cookies, local storage, IndexedDB, or the URL, so a reload or a new tab asks for it again, and **Clear key** forgets it immediately.
@@ -101,23 +109,29 @@ The proxy must forward `/lab/` to `http://127.0.0.1:8080/lab/`, send `Host: 127.
 - A key the server rejects shows "The session key was rejected. Copy the latest key printed by the local server terminal." A generated key stops working when the server restarts, so copy the new one.
 - Never put the key in a link, a screenshot, or a bug report. No example in this documentation contains a real key.
 
-## Models: supported, downloaded, and loaded
+## Models: supported, downloaded, and running
+
+Models is a list page. Its top holds one summary line (how many models, how many are running, and their size on disk), the notices, and the search and filters; on a wide, tall enough window it stays in place while the list scrolls under it. The header holds **Add model**, **Rescan local roots** and **Refresh server state**. While the library is empty, its empty state holds **Add model** and the configured roots instead.
+
+Each row has one pill, **Run**, **Preparing** or **Stop**, an information button that opens the model's details, and a **More actions** menu (the three dots) with the rest of what the row can do: **Use in Chat**, **Run with eviction** after a capacity failure, and **Delete** for a managed-store entry. Selecting a row, or its information button, opens the model's detail dialog. Its tabs are **Overview** (source, architecture, size, quantization, context, support), **Capabilities**, and **Advanced**, where a closed **Details** disclosure keeps the internal IDs, the server's raw reasons and the configured roots. The dialog's footer holds Use in Chat, Delete and the same Run / Stop pill.
 
 Models keeps separate facts that are easy to conflate:
 
-- **Downloaded / complete** describes files on disk. A complete checkpoint has the expected file layout; that is not proof that it loads.
+- **Downloaded / complete** describes files on disk. A complete checkpoint has the expected file layout; that is not proof that it runs.
 - **Supported** means mlxcel's architecture registry recognizes the checkpoint, and **runnable** means that architecture is supported on this server's GPU backend (Metal, CUDA, or ROCm). Neither is a measured inference result.
-- **Loaded / Ready** is the live state of the server's model worker. Only a Ready model can answer chat requests.
+- **Running / Ready** is the live state of the server's model worker. Only a running model can answer chat requests.
 
-Selecting a model in Models or Chat only selects it. **Load** starts a server operation: the button returning means the request was accepted, not that the model is ready, and the badge moves through Loading to Ready (or Failed with a reason). When `--models-max` is reached, Load asks which loaded model to evict and evicts only the one you confirmed.
+Selecting a model in Models or Chat only selects it. **Run** starts a server operation: the button returning means the request was accepted, not that the model is running. The pill reads **Preparing** while the server starts the model, and the state badge moves on to Ready (or Failed with a reason). When `--models-max` is reached, Run asks which running model to stop to make room and stops only the one you confirmed.
 
-**Unload** stops new requests to the model, waits for the active ones to finish (draining), and only then releases the worker. Its memory counts as in use until the server observes the worker exit. Closing a browser tab never unloads a model.
+**Stop** stops new requests to the model, waits for the active ones to finish (draining), and only then releases the worker. Its memory counts as in use until the server observes the worker exit. Closing a browser tab never stops a model.
 
-**Delete** removes a checkpoint's files from the managed store. It is a different action from Unload: Unload keeps the files, Delete removes them. Only managed-store entries can be deleted, never `--models-dir` directories or preset paths, never a model that is loading, loaded, downloading, or draining, and only after you type the model's opaque ID (shown in the dialog, starting with `mdl_`), not its name, in the confirmation.
+**Delete** removes a checkpoint's files from the managed store. It is a different action from Stop: Stop keeps the files, Delete removes them. Only managed-store entries can be deleted, never `--models-dir` directories or preset paths, never a model that is starting, running, downloading, or draining, and only after you type the model's opaque ID (shown in the dialog, starting with `mdl_`), not its name, in the confirmation.
 
-**Add model** downloads a public Hugging Face repository by its `owner/name` id into the managed store. URLs and local paths are refused before any request is made. Downloads are anonymous: the server sends no Hugging Face token, even when `HF_TOKEN` is set, so a private or gated repository fails at its metadata check, before any file is written. Private Hub authentication is not part of this release. A download can be cancelled; the cancellation finishes only once the downloader has stopped, and a partial download is never shown as complete. Loads and unloads cannot be cancelled once accepted.
+**Add model** downloads a public Hugging Face repository by its `owner/name` id into the managed store. URLs and local paths are refused before any request is made. Downloads are anonymous: the server sends no Hugging Face token, even when `HF_TOKEN` is set, so a private or gated repository fails at its metadata check, before any file is written. Private Hub authentication is not part of this release. A download can be cancelled; the cancellation finishes only once the downloader has stopped, and a partial download is never shown as complete. Run and Stop cannot be cancelled once accepted.
 
-Capabilities gate actions. The chat picker lists only chat-capable models, image attachment appears only after a loaded model confirms vision input, and other tasks (embeddings, reranking, audio, image generation) are listed as capabilities with API examples rather than as chat buttons.
+An action that fails shows an inline error banner above the list with **Refresh server state**; the server's own message is inside the banner's **Details** disclosure.
+
+Capabilities gate actions. The chat picker lists only chat-capable models, image attachment appears only after a running model confirms vision input, and other tasks (embeddings, reranking, audio, image generation) are listed as capabilities with API examples rather than as chat buttons.
 
 ## Chat, settings, and privacy
 
@@ -126,12 +140,14 @@ Settings separates values by how long they live and who they affect:
 | Where | Scope | Lifetime |
 |---|---|---|
 | Settings, **Appearance** | This browser | Browser preferences (theme, glass, motion, contrast). Never sent to the server. |
-| Settings, **Requests**, and Chat's **Parameters for next turn** | Your future requests | Memory only. Sent with each request; they never change the loaded model or other users. |
-| Settings, **Model**, live values | The selected loaded model, for everyone | Applied on the server through `/settings` (needs `--settings`). Affects newly admitted requests. A partial apply reports which fields were rejected. |
-| Settings, **Model**, next-load profile | The next Load of that model | Saved in this browser. Only `ctx_size`, `n_parallel`, and the KV cache mode. Explicit server command-line flags win over it. |
+| Settings, **Requests**, and Chat's **Parameters for next turn** | Your future requests | Memory only. Sent with each request; they never change the running model or other users. |
+| Settings, **Model**, live values | The selected running model, for everyone | Applied on the server through `/settings` (needs `--settings`). Affects newly admitted requests. A partial apply reports which fields were rejected. |
+| Settings, **Model**, next-run profile | The next Run of that model | Saved in this browser. Only `ctx_size`, `n_parallel`, and the KV cache mode. Explicit server command-line flags win over it. |
 | Settings, **Server** | The running server | Read-only startup values; changing them needs a restart. |
 
-Chat history is kept in memory by default and disappears on reload or sign-out. **Save conversations on this device (IndexedDB)**, under **Local history and privacy** in the Chat settings drawer, is an opt-in that saves conversations in this browser's IndexedDB for this origin; it has to be re-enabled after a reload before saved data is read. Turning saving off stops new writes but keeps old data; **Clear All** deletes saved and in-memory conversations. **Export JSON** writes a file you choose to save; import validates the file and asks before replacing current history. Images are saved only with separate consent. Keys and system prompts are never written by Settings.
+Each setting is one row. Browser-local values (Appearance, Requests and the next-run profile) are saved as soon as you choose them; there is no Save button, and a value outside its range says it was not saved. Live values on the **Model** tab work differently, because they change the server for everyone: edits stay a draft until **Apply live draft**, and if another client changed the settings in the meantime, Settings shows the new values and asks you to apply again. Less common settings (glass material, advanced sampling, the DRY, Diffusion, Template and Other live groups, and the server details) sit one level in: open the row, and use **Back** to return. **Search settings**, above the tabs, finds any setting by its English or Korean name, or by an internal name such as `top_k`; press Enter or choose a result to jump to it.
+
+Conversations are kept in memory by default and disappears on reload or sign-out. **Save conversations on this device (IndexedDB)**, in the **Local history and privacy** dialog (the shield button in Chat's header), is an opt-in that saves conversations in this browser's IndexedDB for this origin; it has to be re-enabled after a reload before saved data is read. Turning saving off stops new writes but keeps old data; **Clear All** deletes saved and in-memory conversations. **Export JSON** writes a file you choose to save; import validates the file and asks before replacing current history. Images are saved only with separate consent. Keys and system prompts are never written by Settings.
 
 The WebUI sends no telemetry and contacts no third-party server: the only requests it makes go to the server that served it. Model output is rendered as untrusted text (no raw HTML, no remote images). Tool calls a model emits are displayed and marked as not executed; neither the WebUI nor the server runs them. **Stop** ends the stream and keeps the partial answer; it is not a guarantee that generation already stopped on the server.
 
@@ -161,7 +177,7 @@ In the browser:
 | "The session key was rejected. ..." | Wrong key, or a generated key from before a restart. |
 | "Could not reach the local WebUI API. Check that mlxcel-server is still running with --webui." | The server stopped or cannot be reached. |
 | "The key authenticated, but this UI endpoint is forbidden for the current server session." | The server refused the request's `Host`, `Origin`, or fetch metadata: the page was opened through an address the server did not bind, or a reverse proxy did not rewrite `Host` and `Origin` as described above. |
-| A metric reads "unknown" or "not yet measured" | The value is not available (missing `--metrics`, no loaded model, no sample yet). It is never shown as zero. |
+| A metric reads "unknown" or "not yet measured" | The value is not available (missing `--metrics`, no running model, no sample yet). It is never shown as zero. |
 
 A request to a UI endpoint without a key returns HTTP 401 with this body:
 

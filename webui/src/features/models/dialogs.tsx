@@ -1,10 +1,11 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 import React, { useState } from 'react';
 import type { CatalogEntry, Operation, WebUiSnapshot } from '../../api/types';
-import { Button, Dialog, Field, Select } from '../../design-system/primitives';
+import { actionVerb, Button, Dialog, Field, Select, Toggle } from '../../design-system/primitives';
 import { t, type Locale } from '../../i18n/catalog';
-import { lifecycleLabel } from '../../provider-surfaces';
+import { ModelsErrorBanner } from './error-banner';
 import { isolate, sourceLabel } from './labels';
+import { stateLabel } from './state-label';
 import { evictionCandidates, validRepo, validRevision } from './policy';
 
 export type Confirmation =
@@ -34,16 +35,10 @@ export function ConfirmAction({
         ? value.operation.target.repo_id
         : value.operation.operation_id
       : value.entry.identity.display_name;
-  const title = t(
-    locale,
-    value.kind === 'delete'
-      ? 'models.library.delete'
-      : value.kind === 'unload'
-        ? 'models.unload'
-        : value.kind === 'cancel'
-          ? 'models.library.cancel_download'
-          : 'models.library.capacity',
-  );
+  const title =
+    value.kind === 'unload'
+      ? t(locale, 'models.library.unload_named', { name: isolate(name) })
+      : t(locale, value.kind === 'delete' ? 'models.library.delete' : value.kind === 'cancel' ? 'models.library.cancel_download' : 'models.library.capacity');
   const body =
     value.kind === 'capacity'
       ? t(locale, 'models.library.capacity_body')
@@ -66,8 +61,33 @@ export function ConfirmAction({
     (value.kind === 'delete'
       ? token === value.entry.identity.id
       : value.kind !== 'capacity' || candidates.some((entry) => entry.identity.id === token && entry.identity.revision === victimRevision));
+  const confirmLabel =
+    value.kind === 'capacity'
+      ? t(locale, 'models.library.evict_load')
+      : value.kind === 'delete'
+        ? actionVerb(locale, 'delete')
+        : value.kind === 'unload'
+          ? actionVerb(locale, 'stop')
+          : t(locale, 'models.library.confirm');
+  // A confirmation is a small dialog with its two actions in the footer; the capacity one lists
+  // the running models and holds a selector, so it takes the medium width.
+  const footer = (
+    <>
+      <Button onClick={onClose}>{t(locale, 'models.library.cancel')}</Button>
+      <Button
+        tone={value.kind === 'capacity' ? 'primary' : value.kind === 'unload' ? 'secondary' : 'danger'}
+        icon={value.kind === 'delete' ? 'trash' : value.kind === 'unload' ? 'stop' : undefined}
+        data-testid="models-confirm-submit"
+        busy={busy}
+        disabled={!valid || busy}
+        onClick={() => onConfirm(value.kind === 'capacity' ? token : undefined, victimRevision)}
+      >
+        {confirmLabel}
+      </Button>
+    </>
+  );
   return (
-    <Dialog open title={title} onClose={onClose} closeLabel={t(locale, 'common.close')} testId="models-confirm">
+    <Dialog open title={title} size={value.kind === 'capacity' ? 'medium' : 'small'} footer={footer} onClose={onClose} closeLabel={t(locale, 'common.close')} testId="models-confirm">
       <p className="models-wrap">{body}</p>
       {value.kind === 'delete' ? <code className="models-wrap">{value.entry.identity.id}</code> : null}
       {value.kind === 'capacity' && token && !valid ? <p role="alert">{t(locale, 'models.library.stale')}</p> : null}
@@ -87,7 +107,7 @@ export function ConfirmAction({
               .filter((entry) => ['ready', 'loading', 'draining', 'unloading'].includes(entry.lifecycle.state))
               .map((entry) => (
                 <li key={entry.identity.id} className="models-wrap">
-                  <bdi>{entry.identity.display_name}</bdi> · {lifecycleLabel(locale, entry.lifecycle.state)} · {t(locale, 'models.library.active')}:{' '}
+                  <bdi>{entry.identity.display_name}</bdi> · {stateLabel(locale, entry.lifecycle.state)} · {t(locale, 'models.library.active')}:{' '}
                   {entry.lifecycle.active_requests}
                 </li>
               ))}
@@ -105,18 +125,6 @@ export function ConfirmAction({
           />
         </>
       ) : null}
-      <div className="dialog-actions">
-        <Button onClick={onClose}>{t(locale, 'models.library.cancel')}</Button>
-        <Button
-          tone="danger"
-          data-testid="models-confirm-submit"
-          busy={busy}
-          disabled={!valid || busy}
-          onClick={() => onConfirm(value.kind === 'capacity' ? token : undefined, victimRevision)}
-        >
-          {t(locale, value.kind === 'capacity' ? 'models.library.evict_load' : 'models.library.confirm')}
-        </Button>
-      </div>
     </Dialog>
   );
 }
@@ -142,6 +150,9 @@ export function AddModel({
   const [revision, setRevision] = useState(initial?.revision ?? '');
   const [publicRepo, setPublicRepo] = useState(false);
   const valid = validRepo(repo.trim()) && validRevision(revision.trim());
+  const submit = (): void => {
+    if (valid && publicRepo && !busy) onDownload(repo.trim(), revision.trim());
+  };
   return (
     <Dialog
       open
@@ -149,14 +160,25 @@ export function AddModel({
       onClose={onClose}
       closeLabel={t(locale, 'common.close')}
       testId="models-add-dialog"
+      size="medium"
+      footer={
+        <>
+          <Button onClick={onClose}>{t(locale, 'models.library.cancel')}</Button>
+          <Button tone="primary" busy={busy} disabled={!valid || !publicRepo || busy} data-testid="models-download-submit" onClick={submit}>
+            {t(locale, 'models.library.add')}
+          </Button>
+        </>
+      }
     >
+      {/* Enter in a field submits; the footer's Add runs the same check. */}
       <form
+        className="models-add-form"
         onSubmit={(event) => {
           event.preventDefault();
-          if (valid && publicRepo && !busy) onDownload(repo.trim(), revision.trim());
+          submit();
         }}
       >
-        {error ? <p role="alert">{error}</p> : null}
+        {error ? <ModelsErrorBanner locale={locale} title={t(locale, 'models.library.error')} body={t(locale, 'models.library.add_error_body')} detail={error} testId="models-add-error" /> : null}
         <p>{t(locale, 'models.library.network')}</p>
         <ul>
           {state.bootstrap?.roots
@@ -178,29 +200,12 @@ export function AddModel({
           onChange={setRevision}
           testId="models-revision"
         />
-        <label className="toggle">
-          <input
-            type="checkbox"
-            checked={publicRepo}
-            onChange={(event) => setPublicRepo(event.currentTarget.checked)}
-            data-testid="models-public-repo"
-          />
-          <span>{t(locale, 'models.library.public')}</span>
-        </label>
+        <Toggle label={t(locale, 'models.library.public')} checked={publicRepo} onChange={setPublicRepo} testId="models-public-repo" />
         <p>{t(locale, 'models.library.private')}</p>
         <pre className="models-wrap">hf download OWNER/REPO --local-dir /path/to/models/checkpoint</pre>
-        <div className="dialog-actions">
-          <Button onClick={onClose}>{t(locale, 'models.library.cancel')}</Button>
-          <Button
-            type="submit"
-            tone="primary"
-            busy={busy}
-            disabled={!valid || !publicRepo || busy}
-            data-testid="models-download-submit"
-          >
-            {t(locale, 'models.library.add')}
-          </Button>
-        </div>
+        {/* A form needs a submit control for Enter to submit it; the visible one is in the footer. */}
+        {/* eslint-disable-next-line design-grammar/no-raw-controls -- a hidden, unfocusable submit control so Enter submits the form; it renders nothing and the visible submit is the footer's Button */}
+        <button type="submit" hidden tabIndex={-1} aria-hidden="true" />
       </form>
     </Dialog>
   );

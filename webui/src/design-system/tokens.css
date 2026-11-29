@@ -13,7 +13,7 @@
  */
 :root {
   /* The root: every rem token computes to 7/8 of its nominal value (14 px at the browser default). */
-  font-size: 0.875rem;
+  font-size: 0.875rem; /* design-token-allow: the root font size defines the rem scale every token computes from */
   font-family: var(--font-family-body);
   /* Padding inside a box. Never aliased to the gap ladder; both sit on Astryx's spacing scale. */
   --mx-padding-0-5: var(--spacing-0-5);
@@ -32,6 +32,11 @@
   /* Control heights: 2.25rem default, 2rem small. Astryx's element sizes are px, so these stand alone. */
   --mx-control-height: 2.25rem;
   --mx-control-height-sm: 2rem;
+  /* Shell geometry, in pixels as the contract states it: sidebar, its icon rail, header, status bar. */
+  --mx-shell-sidebar-width: 200px;
+  --mx-shell-rail-width: 64px;
+  --mx-shell-header-height: 52px;
+  --mx-shell-status-height: 28px;
   /* Radius ladder plus pill. Cards and panels lg, dialogs and menus xl. */
   --mx-radius-xs: 0.125rem;
   --mx-radius-sm: 0.25rem;
@@ -75,6 +80,8 @@
 @media (prefers-contrast: more) { :root:not([data-high-contrast="off"]) { --color-border: currentColor; --mx-material-glass-bg: var(--color-background-surface); --color-overlay-hover: color-mix(in srgb, var(--color-text-accent) 30%, transparent); } }
 @media (prefers-reduced-transparency: reduce) { :root[data-theme] { --mx-material-glass-bg: var(--color-background-surface); } }
 @media (prefers-reduced-motion: reduce) { :root { --mx-motion-fast: 1ms; --mx-motion-mid: 1ms; --mx-motion-theme: 1ms; --mx-motion-rise: 0px; --mx-button-press-transform: none; } }
+/* Compact layout, below 1024 px: the status bar shows one item, a 44 px hit target. Declared here, after the base value, so everything that takes the bar's height off the viewport follows it. */
+@media (width < 1024px) { :root { --mx-shell-status-height: 44px; } }
 :root[data-reduce-motion="true"] { --mx-motion-fast: 1ms; --mx-motion-mid: 1ms; --mx-motion-theme: 1ms; --mx-motion-rise: 0px; --mx-button-press-transform: none; }
 /* 200% of the browser default (32 px): 2.29 times the 14 px root, so the case is stricter than doubling the product root. */
-:root[data-test-text-scale="200"] { font-size: 200%; }
+:root[data-test-text-scale="200"] { font-size: 200%; } /* design-token-allow: the test-only 200% text-scale root (browser specs), not product type */

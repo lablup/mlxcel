@@ -1,0 +1,11 @@
+# Snapshot already on an existing claim; kernel cache kept on a PVC.
+model:
+  name: mlx-community/Qwen3-4B-4bit
+  source: pvc
+models:
+  persistence:
+    existingClaim: mlxcel-models
+cache:
+  persistence:
+    size: 5Gi
+    storageClass: standard

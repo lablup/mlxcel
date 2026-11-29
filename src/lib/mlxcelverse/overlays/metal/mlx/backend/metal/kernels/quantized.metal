@@ -1,7 +1,7 @@
 // Copyright © 2023-2024 Apple Inc.
 // Patched by mlxcel: adds `mlxcel_affine_qmm_t_rows`, a transposed affine
 // quantized matmul for up to 8 activation rows.
-// Modified from upstream MLX 9f806b3606eaa9f7c807238f6bd465185cd94d6d mlx/backend/metal/kernels/quantized.metal
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/metal/kernels/quantized.metal
 //
 // Why it exists. On GPU generations 13 and 14 (M1 and M2 class) an affine
 // quantized matmul with 2 <= M < get_qmv_batch_limit runs `qmv_fast` once per
@@ -254,7 +254,11 @@
   instantiate_quantized_all(type, group_size, 5)         \
   instantiate_quantized_all(type, group_size, 6)         \
   instantiate_quantized_all(type, group_size, 8)         \
+  instantiate_qmv_mma_all(type, group_size, 2)           \
+  instantiate_qmv_mma_all(type, group_size, 3)           \
   instantiate_qmv_mma_all(type, group_size, 4)           \
+  instantiate_qmv_mma_all(type, group_size, 5)           \
+  instantiate_qmv_mma_all(type, group_size, 6)           \
   instantiate_qmv_mma_all(type, group_size, 8)
 
 #define instantiate_quantized_all_groups(type) \

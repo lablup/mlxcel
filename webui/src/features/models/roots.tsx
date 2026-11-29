@@ -53,7 +53,7 @@ export function RootsHelp({ locale }: { locale: Locale }): React.JSX.Element {
 
 export function RootsDialog({ state, locale, onClose }: { state: WebUiSnapshot; locale: Locale; onClose: () => void }): React.JSX.Element {
   return (
-    <Dialog open title={t(locale, 'models.library.roots')} onClose={onClose} closeLabel={t(locale, 'common.close')} testId="models-roots-dialog">
+    <Dialog open size="medium" title={t(locale, 'models.library.roots')} onClose={onClose} closeLabel={t(locale, 'common.close')} testId="models-roots-dialog">
       <RootsList state={state} locale={locale} />
       <RootsHelp locale={locale} />
     </Dialog>

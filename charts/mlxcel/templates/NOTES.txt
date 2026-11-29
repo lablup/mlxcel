@@ -1,0 +1,33 @@
+mlxcel-server {{ .Chart.AppVersion }} is deploying as {{ include "mlxcel.fullname" . }} in {{ .Release.Namespace }}.
+{{- if .Values.router.enabled }}
+
+Router mode: models are discovered under {{ .Values.router.modelsDir }} (at most {{ .Values.router.modelsMax }} resident).
+/health answers 200 as soon as the router listens, so Ready does not mean a model is loaded.
+{{- else }}
+
+Model: {{ .Values.model.name }} (source: {{ .Values.model.source }}).
+{{- if eq .Values.model.source "hf" }}
+The "download" initContainer fetches it first; follow it with:
+  kubectl -n {{ .Release.Namespace }} logs -f deploy/{{ include "mlxcel.fullname" . }} -c download
+{{- end }}
+The server listens only after the model is loaded and warmed up, so the pod
+stays unready until then.
+{{- with .Values.startupProbe }}
+Startup probe budget: {{ mul (int (default 10 .periodSeconds)) (int (default 3 .failureThreshold)) }} s.
+{{- end }}
+{{- end }}
+
+Reach the API:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "mlxcel.fullname" . }} 8080:{{ .Values.service.port }}
+  curl http://127.0.0.1:8080/health
+{{- if not .Values.apiKey.existingSecret }}
+
+WARNING: no API key is configured (apiKey.existingSecret). Anything that can
+reach the Service or Ingress can use the API.
+{{- end }}
+{{- if not (or .Values.cache.persistence.existingClaim .Values.cache.persistence.size) }}
+
+The kernel cache at /cache is an emptyDir: compiled CUDA kernels survive
+container restarts but are rebuilt on every new pod. Set cache.persistence.size
+or cache.persistence.existingClaim to keep them across pod replacement.
+{{- end }}

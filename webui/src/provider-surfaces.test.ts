@@ -1,11 +1,16 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
-import { describe, expect, it } from 'vitest';
-import type { CatalogEntry, ModelLifecycleState, WebUiSnapshot } from './api/types';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import type { CatalogEntry, MeasuredValue, ModelLifecycleState, RuntimeSnapshot, WebUiSnapshot } from './api/types';
+import { t } from './i18n/catalog';
 import { paletteModelMatches, PALETTE_MODEL_LIMIT } from './command-palette';
 import { model, snapshot } from './features/models/test-fixtures';
 import contractText from '../../docs/webui/api.yaml?raw';
-import { connectedDetail, connectionFooterDetails, connectionFooterLabel, loadedModels, modelSelectionFor, serverModeLabel } from './provider-surfaces';
-import { initialSnapshot } from './state/reducer';
+import { connectedDetail, connectionFooterDetails, connectionFooterLabel, currentTokensPerSecond, loadedModels, modelSelectionFor, serverModeLabel, shellReachability, shellThroughput } from './provider-surfaces';
+import { appendRuntimeHistory } from './state/observation';
+import { initialSnapshot, reduceWebUiSnapshot } from './state/reducer';
+import { observedModelId, runtimeObservation } from './state/runtime';
 
 function entry(id: string, name: string, state: ModelLifecycleState): CatalogEntry {
   const base = model();
@@ -151,5 +156,153 @@ describe('paletteModelMatches', () => {
     expect(PALETTE_MODEL_LIMIT).toBe(20);
     expect(hits[0].identity.id).toBe('mdl_29');
     expect(paletteModelMatches(many, 'model', 3)).toHaveLength(3);
+  });
+});
+
+// The status bar's data, derived from the snapshot Activity reads (#3520).
+describe('status bar data', () => {
+  type Sample = WebUiSnapshot['runtimeHistory'][number];
+  const measured = (value: number | null, unit: string, reason: string | null = null): MeasuredValue => ({ value, unit, scope: 'model', measured_at: value === null ? null : '2026-11-29T00:00:00Z', reason });
+  const sample = (receivedAt: number, counters: Record<string, number | null>, slots: Partial<RuntimeSnapshot['slots']> = {}, reason: string | null = null): Sample => ({
+    receivedAt,
+    runtime: {
+      schema_version: 'webui.ui-api.v1', server_instance_id: 'srv', model_id: 'mdl_ready', revision: 1, snapshot_sequence: receivedAt,
+      measurements: Object.fromEntries(Object.entries(counters).map(([name, value]) => [name, measured(value, 'tokens', value === null ? reason : null)])),
+      settings: {} as RuntimeSnapshot['settings'],
+      slots: { available: true, reason: null, measured_at: null, configured_parallelism: 1, effective_parallelism: 1, request_context_tokens: null, shared_pool_context_tokens: null, items: [], ...slots },
+    },
+  });
+  const observed = (history: Sample[], state: ModelLifecycleState = 'ready'): WebUiSnapshot => ({
+    ...snapshot(), auth: { status: 'authenticated', tokenPresent: true }, connection: 'streaming', catalogSequence: 1,
+    catalog: [entry('mdl_ready', 'alpha', state)], selectedModelId: 'mdl_ready',
+    runtimes: new Map(history.slice(-1).map((latest) => [latest.runtime.model_id, latest.runtime])), runtimeHistory: history,
+  });
+
+  it('derives tokens per second from the growth of the decode counters between two samples', () => {
+    const history = [
+      sample(1, { decode_tokens_total: 100, decode_time_us_total: 4_000_000 }),
+      sample(2, { decode_tokens_total: 100, decode_time_us_total: 4_000_000 }),
+      sample(3, { decode_tokens_total: 180, decode_time_us_total: 6_000_000 }),
+      sample(4, { decode_tokens_total: 180, decode_time_us_total: 6_000_000 }),
+    ];
+    // 80 tokens in 2 s, the most recent interval that decoded anything; never the lifetime average (30/s).
+    expect(currentTokensPerSecond(history)).toBe(40);
+    expect(currentTokensPerSecond(history.slice(0, 2))).toBeNull();
+    expect(currentTokensPerSecond([])).toBeNull();
+  });
+
+  it('counts a counter the server had not published yet as zero, and falls back to the route counters of a single-stream provider', () => {
+    expect(currentTokensPerSecond([sample(1, { decode_tokens_total: null, decode_time_us_total: null }), sample(2, { decode_tokens_total: 50, decode_time_us_total: 1_000_000 })])).toBe(50);
+    expect(currentTokensPerSecond([
+      sample(1, { decode_tokens_total: null, decode_time_us_total: null, completion_tokens_total: 10, generation_time_ms_total: 1_000 }),
+      sample(2, { decode_tokens_total: null, decode_time_us_total: null, completion_tokens_total: 40, generation_time_ms_total: 2_500 }),
+    ])).toBe(20);
+  });
+
+  it('skips an interval in which the counters fell or no time passed, and never divides by zero', () => {
+    // The counters are loaded-provider lifetime totals: a model reloaded on the same server instance starts them again from zero.
+    const reloaded = [
+      sample(1, { decode_tokens_total: 100, decode_time_us_total: 2_000_000 }),
+      sample(2, { decode_tokens_total: 160, decode_time_us_total: 3_000_000 }),
+      sample(3, { decode_tokens_total: 20, decode_time_us_total: 500_000 }),
+    ];
+    // The fall from 160 to 20 is no interval at all; the latest one that grew is still 60 tokens in 1 s.
+    expect(currentTokensPerSecond(reloaded)).toBe(60);
+    // Tokens with no decode time, or no new tokens with more time, are no rate.
+    expect(currentTokensPerSecond([sample(1, { decode_tokens_total: 10, decode_time_us_total: 1_000 }), sample(2, { decode_tokens_total: 40, decode_time_us_total: 1_000 })])).toBeNull();
+    expect(currentTokensPerSecond([sample(1, { decode_tokens_total: 10, decode_time_us_total: 1_000 }), sample(2, { decode_tokens_total: 10, decode_time_us_total: 9_000 })])).toBeNull();
+    expect(currentTokensPerSecond([sample(1, { decode_tokens_total: 0, decode_time_us_total: 0 }), sample(2, { decode_tokens_total: 0, decode_time_us_total: 0 })])).toBeNull();
+    // Every result is finite and positive.
+    for (const history of [reloaded, reloaded.slice(1), reloaded.slice(0, 2)]) {
+      const rate = currentTokensPerSecond(history);
+      if (rate !== null) expect(Number.isFinite(rate) && rate > 0).toBe(true);
+    }
+  });
+
+  it('reads the samples of the current server instance only: a restart clears the history the rate is taken from', () => {
+    const before = sample(1, { decode_tokens_total: 5_000, decode_time_us_total: 50_000_000 });
+    const after = { ...sample(2, { decode_tokens_total: 30, decode_time_us_total: 1_000_000 }), runtime: { ...sample(2, { decode_tokens_total: 30, decode_time_us_total: 1_000_000 }).runtime, server_instance_id: 'srv-restarted' } };
+    const history = appendRuntimeHistory(appendRuntimeHistory([], before.runtime, 10_000), after.runtime, 14_000);
+    expect(history.map((entry) => entry.runtime.server_instance_id)).toEqual(['srv-restarted']);
+    // One sample of the new instance brackets nothing yet.
+    expect(currentTokensPerSecond(history)).toBeNull();
+  });
+
+  it('is hidden until an authenticated session knows a running model, and observes one without selecting it', () => {
+    expect(shellThroughput('en', initialSnapshot())).toEqual({ state: 'hidden' });
+    expect(shellThroughput('en', observed([], 'unloaded'))).toEqual({ state: 'hidden' });
+    // A fresh session selects nothing: the bar reads the running model the provider observes on its own.
+    const history = [sample(1, { decode_tokens_total: 0, decode_time_us_total: 0 }), sample(2, { decode_tokens_total: 80, decode_time_us_total: 2_000_000 })];
+    const unselected = { ...observed(history), selectedModelId: null };
+    expect(observedModelId(unselected)).toBe('mdl_ready');
+    expect(shellThroughput('en', unselected)).toEqual({ state: 'live', label: 'Tokens per second', text: '40 tokens/s', busy: false });
+    expect(unselected.selectedModelId).toBeNull();
+    // Before the first sample of that model the rate is pending, not "nothing selected".
+    expect(shellThroughput('en', { ...unselected, runtimes: new Map(), runtimeHistory: [] })).toEqual({ state: 'pending', label: 'Tokens per second', text: t('en', 'status.throughput.pending') });
+    // A selection the server does not run is never overridden: the bar says so.
+    const stopped = { ...unselected, catalog: [...unselected.catalog, entry('mdl_stopped', 'beta', 'unloaded')], selectedModelId: 'mdl_stopped' };
+    expect(shellThroughput('en', stopped)).toEqual({ state: 'unavailable', label: 'Tokens per second', reason: t('en', 'status.throughput.unobserved') });
+  });
+
+  it('observes the selection first, otherwise the first running model in status-bar order, and nothing when none runs', () => {
+    const base = { ...observed([]), selectedModelId: null };
+    const catalog = [entry('mdl_b', 'bravo', 'ready'), entry('mdl_l', 'aaa', 'loading'), entry('mdl_a', 'alpha', 'ready'), entry('mdl_u', 'aardvark', 'unloaded')];
+    expect(observedModelId({ ...base, catalog })).toBe('mdl_a');
+    expect(observedModelId({ ...base, catalog: [entry('mdl_l', 'aaa', 'loading'), entry('mdl_u', 'aardvark', 'unloaded')] })).toBe('mdl_l');
+    expect(observedModelId({ ...base, catalog: [entry('mdl_u', 'aardvark', 'unloaded')] })).toBeNull();
+    expect(observedModelId({ ...base, catalog, selectedModelId: 'mdl_u' })).toBe('mdl_u');
+  });
+
+  it('keeps the history when the automatic model is selected, and drops it when the observed model changes', () => {
+    const history = [sample(1, { decode_tokens_total: 0, decode_time_us_total: 0 }), sample(2, { decode_tokens_total: 80, decode_time_us_total: 2_000_000 })];
+    const unselected = { ...observed(history), selectedModelId: null };
+    const chosen = reduceWebUiSnapshot(unselected, { type: 'select-model', modelId: 'mdl_ready' });
+    expect(chosen.runtimeHistory).toBe(unselected.runtimeHistory);
+    expect(shellThroughput('en', chosen)).toMatchObject({ state: 'live', text: '40 tokens/s' });
+    const other = reduceWebUiSnapshot({ ...chosen, catalog: [...chosen.catalog, entry('mdl_other', 'zulu', 'ready')] }, { type: 'select-model', modelId: 'mdl_other' });
+    expect(other.runtimeHistory).toEqual([]);
+    // A sample of a model observed earlier is never read as the current model's.
+    expect(runtimeObservation({ ...other, runtimeHistory: history }).history).toEqual([]);
+  });
+
+  it('says why when the server runs without the metrics or the slots endpoint, in the same words Activity uses', () => {
+    const metricsOff = observed([sample(1, { decode_tokens_total: null, decode_time_us_total: null }, {}, 'metrics disabled; restart with --metrics')]);
+    expect(shellThroughput('en', metricsOff)).toEqual({ state: 'unavailable', label: 'Tokens per second', reason: t('en', 'activity.reason.metrics_disabled') });
+    const bothOff = observed([sample(1, { decode_tokens_total: null }, { available: false, reason: 'slots disabled; restart with --slots' }, 'metrics disabled; restart with --metrics')]);
+    expect(shellThroughput('ko', bothOff)).toMatchObject({ state: 'unavailable', reason: `${t('ko', 'activity.reason.metrics_disabled')} ${t('ko', 'activity.slots_reason.disabled')}` });
+    // The wording must still be the server's: the mapping is by exact string.
+    const source = readFileSync(join(import.meta.dirname, '../../src/server/webui/runtime.rs'), 'utf8');
+    for (const reason of ['metrics disabled; restart with --metrics', 'slots disabled; restart with --slots']) expect(source).toContain(`"${reason}"`);
+    for (const counter of ['decode_tokens_total', 'decode_time_us_total', 'completion_tokens_total', 'generation_time_ms_total']) expect(source).toContain(`"${counter}"`);
+  });
+
+  it('is pending before a completed request is bracketed, then live, and busy while a slot is decoding', () => {
+    expect(shellThroughput('en', observed([sample(1, { decode_tokens_total: null, decode_time_us_total: null })]))).toEqual({ state: 'pending', label: 'Tokens per second', text: t('en', 'status.throughput.pending') });
+    const decoding = { id: 0, processing: true } as RuntimeSnapshot['slots']['items'][number];
+    const history = [sample(1, { decode_tokens_total: 0, decode_time_us_total: 0 }), sample(2, { decode_tokens_total: 79, decode_time_us_total: 2_000_000 }, { items: [decoding] })];
+    expect(shellThroughput('en', observed(history))).toEqual({ state: 'live', label: 'Tokens per second', text: '39.5 tokens/s', busy: true });
+  });
+
+  it('gives every reachability other than live a recovery action that matches it', () => {
+    const recover = { retry: vi.fn(), signIn: vi.fn(), reload: vi.fn() };
+    const at = (connection: WebUiSnapshot['connection']): ReturnType<typeof shellReachability> => shellReachability('en', { ...observed([]), connection }, recover);
+    expect(shellReachability('en', initialSnapshot(), recover)).toMatchObject({ kind: 'signed-out', text: 'No session key', recovery: { label: 'Enter key' } });
+    expect(at('streaming')).toMatchObject({ kind: 'live', text: 'Server reachable' });
+    expect(at('streaming').recovery).toBeUndefined();
+    // A session that answers before its catalog has arrived is still being reached, and keeps Retry.
+    expect(shellReachability('en', { ...observed([]), connection: 'ready', catalogSequence: null }, recover)).toMatchObject({ kind: 'connecting', text: 'Reaching server', recovery: { label: 'Retry' } });
+    for (const phase of ['bootstrapping', 'offline', 'stale', 'error'] as const) {
+      const reachability = at(phase);
+      expect(reachability.recovery?.label, phase).toBe('Retry');
+      reachability.recovery?.onRecover();
+    }
+    expect(recover.retry).toHaveBeenCalledTimes(4);
+    at('unauthorized').recovery?.onRecover();
+    expect(recover.signIn).toHaveBeenCalledOnce();
+    expect(at('schema-mismatch').recovery?.label).toBe('Reload');
+    at('schema-mismatch').recovery?.onRecover();
+    expect(recover.reload).toHaveBeenCalledOnce();
+    // No recovery label may read as the login form's Connect button, which the router harness finds by /Connect|연결/.
+    for (const locale of ['en', 'ko'] as const) for (const key of ['common.retry', 'common.enter_key', 'common.reload', 'status.models.open'] as const) expect(t(locale, key)).not.toMatch(/Connect|연결/i);
   });
 });

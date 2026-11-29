@@ -4,8 +4,8 @@ import React from 'react';
 import type { CatalogEntry } from '../../api/types';
 import { Field, Select } from '../../design-system/primitives';
 import { t, type Locale } from '../../i18n/catalog';
-import { lifecycleLabel } from '../../provider-surfaces';
 import { sourceLabel, taskLabel } from './labels';
+import { stateLabel } from './state-label';
 import type { InventoryFilter } from './policy';
 
 const LIFECYCLE_FILTERS = ['unloaded', 'loading', 'ready', 'draining', 'unloading', 'failed'] as const;
@@ -50,7 +50,7 @@ export function LibraryToolbar({ locale, catalog, filter, onChange }: LibraryToo
         onChange={(status) => onChange({ status })}
         options={[
           { value: '', label: t(locale, 'models.library.all') },
-          ...LIFECYCLE_FILTERS.map((value) => ({ value, label: lifecycleLabel(locale, value) })),
+          ...LIFECYCLE_FILTERS.map((value) => ({ value, label: stateLabel(locale, value) })),
         ]}
       />
     </div>

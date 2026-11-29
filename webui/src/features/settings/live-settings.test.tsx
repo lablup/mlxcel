@@ -3,6 +3,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LiveSettings } from './live-settings';
 import type { SettingsResponse } from '../../api/settings';
+import { t } from '../../i18n/catalog';
+import { SettingsLevelProvider, SettingsSection, type SettingsLevel } from './settings-layout';
 const actions = vi.hoisted(() => ({ getSettings: vi.fn(), patchSettings: vi.fn() }));
 vi.mock('../../state', () => ({ useWebUiActions: () => actions }));
 let host: HTMLDivElement; let root: Root;
@@ -19,6 +21,20 @@ describe('live settings partial/stale/reset behavior', () => {
   it('preserves rejected input, removes applied input and refetches effective values', async () => { actions.getSettings.mockResolvedValueOnce(make()).mockResolvedValueOnce(make()).mockResolvedValueOnce(make('b', 0.5)); actions.patchSettings.mockResolvedValue({ applied: { default_temperature: 0.5 }, rejected: [{ name: 'default_top_p', reason: 'must be between zero and one' }], current: {}, fingerprint: 'b'.repeat(64) }); await render(); await edit('Temperature', '0.5'); await edit('Top P', '2'); await button('Apply live draft'); expect(host.textContent).toContain('1 applied; 1 rejected'); expect(host.textContent).toContain('must be between zero and one'); expect(actions.getSettings).toHaveBeenCalledTimes(3); expect(actions.patchSettings.mock.calls[0][1]).toEqual({ default_temperature: 0.5, default_top_p: 2 }); });
   it('requires reconfirmation after another client edit and stages reset without PATCH', async () => { actions.getSettings.mockResolvedValueOnce(make()).mockResolvedValue(make('b', 0.2)); await render(); await edit('Temperature', '0.5'); await button('Apply live draft'); expect(actions.patchSettings).not.toHaveBeenCalled(); expect(host.textContent).toContain('Another client changed'); await button('Reset live draft…'); await button('Reset draft'); expect(actions.patchSettings).not.toHaveBeenCalled(); expect(input('Temperature')?.value).toBe('0.8'); expect(input('Top P')?.value).toBe('0.9'); });
   it('ignores a stale fetch after model binding changes', async () => { let resolve: ((value: SettingsResponse) => void) | undefined; actions.getSettings.mockImplementationOnce(() => new Promise<SettingsResponse>((done) => { resolve = done; })).mockResolvedValueOnce(make('b', 0.7)); await render(); await render('model-b'); await act(async () => resolve?.(make('a', 99))); expect(input('Temperature')?.value).toBe('0.7'); });
+});
+describe('live values one level in', () => {
+  it('says why Apply sent nothing when the invalid value sits on a level that is not shown, and names it on the drill row', async () => {
+    const response: SettingsResponse = { schema: [{ name: 'default_temperature', type: 'float', default: 0.8, mutable: true, allowed: null, help: 'Temperature' }, { name: 'default_dry_base', type: 'float', default: 1.75, mutable: true, allowed: null, help: 'DRY base' }], current: { default_temperature: 0.8, default_dry_base: 1.75 }, fingerprint: 'a'.repeat(64) };
+    actions.getSettings.mockResolvedValue(response);
+    await render();
+    // Cleared at the DRY level, then Apply pressed from the top level, where the DRY row is hidden.
+    await edit('DRY base', '');
+    expect(input('DRY base')?.closest('[hidden]')).not.toBeNull();
+    await button('Apply live draft');
+    expect(actions.patchSettings).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-testid="settings-live-result"]')?.textContent).toContain(t('en', 'settings.live.invalid_draft', { count: '1' }));
+    expect(host.querySelector('[data-testid="settings-drill-model-live-dry"]')?.textContent).toContain(t('en', 'settings.live.group.invalid', { count: '1' }));
+  });
 });
 describe('live draft across Settings tab switches', () => {
   it('keeps an unapplied draft when the tab unmounts and returns, per worker only', async () => {
@@ -93,3 +109,40 @@ describe('schema names that collide with Object.prototype', () => {
     expect(host.querySelector('[data-tone="error"]')).toBeNull();
   });
 });
+describe('live settings across drill-down levels', () => {
+  const withDry = (): SettingsResponse => { const base = make(); return { ...base, schema: [...base.schema, { name: 'default_dry_base', type: 'float', default: 1.75, mutable: true, allowed: null, help: 'DRY base' }], current: { ...base.current, default_dry_base: 1.75 } }; };
+  const at = async (level: SettingsLevel | null): Promise<void> => { await act(async () => { root.render(<SettingsLevelProvider value={{ level, open: () => undefined, back: () => undefined }}><LiveSettings modelId="model-a" locale="en" /></SettingsLevelProvider>); }); };
+  const shown = (name: string): boolean => { const field = input(name); return field !== null && field.closest('[hidden]') === null; };
+  it('keeps Sampling on the top level, DRY one level in, and Apply, the pending count and the result above both', async () => {
+    actions.getSettings.mockResolvedValue(withDry());
+    actions.patchSettings.mockResolvedValue({ applied: { default_dry_base: 2, default_temperature: 0.5 }, rejected: [], current: {}, fingerprint: 'b'.repeat(64) });
+    await at(null);
+    expect(shown('Temperature')).toBe(true);
+    expect(shown('DRY base')).toBe(false);
+    const drill = host.querySelector('[data-testid="settings-drill-model-live-dry"]');
+    expect(drill?.textContent).toContain('1 settings');
+    await edit('Temperature', '0.5');
+    await at('model.live.dry');
+    expect(shown('Temperature')).toBe(false);
+    expect(shown('DRY base')).toBe(true);
+    await edit('DRY base', '2');
+    expect(host.querySelector('[data-testid="settings-live-pending"]')?.textContent).toBe('2 unapplied changes');
+    await at(null);
+    expect(host.querySelector('[data-testid="settings-drill-model-live-dry"]')?.textContent).toContain('1 unapplied');
+    // Apply sends the drafts of every group, including one the person is not looking at.
+    await button('Apply live draft');
+    expect(actions.patchSettings.mock.calls[0][1]).toEqual({ default_temperature: 0.5, default_dry_base: 2 });
+    expect(host.querySelector('[data-testid="settings-live-pending"]')).toBeNull();
+  });
+});
+describe('section header', () => {
+  it('puts a section on/off switch in the header row, beside the heading', async () => {
+    const onChange = vi.fn();
+    await act(async () => { root.render(<SettingsSection title="Section" toggle={{ label: 'Enabled', checked: false, onChange, testId: 'section-switch' }} />); });
+    const toggle = host.querySelector<HTMLInputElement>('[data-testid="section-switch"]');
+    expect(toggle?.closest('.settings-section-header')?.querySelector('h2')?.textContent).toBe('Section');
+    await act(async () => toggle?.click());
+    expect(onChange).toHaveBeenCalledWith(true);
+  });
+});
+

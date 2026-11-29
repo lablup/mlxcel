@@ -1,7 +1,7 @@
 // Copyright 2026 Lablup Inc. Licensed under Apache-2.0.
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Button, ConfirmDialog, ErrorBanner } from '../../design-system/primitives';
+import { Button, ConfirmDialog, ErrorBanner, Toggle } from '../../design-system/primitives';
 import { t, type Locale, type StringKey } from '../../i18n/catalog';
 import { loadLocalImages, type MediaImageLimits } from './images';
 import { createHistoryRepository, exportConversations, importConversations, type ChatConversation } from './history';
@@ -13,7 +13,8 @@ type Confirmation =
   | { kind: 'clear' }
   | { kind: 'replace-import'; imported: ChatConversation[]; operation: number; trigger: HTMLElement };
 
-export function HistoryControls({ conversations, busy, onPending, limits, onReplace, locale }: { conversations: ChatConversation[]; busy: boolean; onPending: (pending: boolean) => void; limits: MediaImageLimits | undefined; onReplace: (next: ChatConversation[]) => void; locale: Locale }): React.JSX.Element {
+/** `onChanged` reports whether saving is on (the memory-only default is off), for the header tool's dot. */
+export function HistoryControls({ conversations, busy, onPending, limits, onReplace, onChanged, locale }: { conversations: ChatConversation[]; busy: boolean; onPending: (pending: boolean) => void; limits: MediaImageLimits | undefined; onReplace: (next: ChatConversation[]) => void; onChanged?: (changed: boolean) => void; locale: Locale }): React.JSX.Element {
   const repository = useRef(createHistoryRepository());
   const [pending, setPending] = useState(false);
   const busyRef = useRef(busy); busyRef.current = busy;
@@ -25,10 +26,13 @@ export function HistoryControls({ conversations, busy, onPending, limits, onRepl
   const confirmationRef = useRef<Confirmation | null>(null);
   const ask = (next: Confirmation): void => { confirmationRef.current = next; setConfirmation(next); };
   const clearButtonRef = useRef<HTMLButtonElement>(null);
+  const saveToggle = useRef<HTMLInputElement>(null);
   // Set when a Clear All settles; the refocus runs after the commit that re-enables the
   // button, never from a timer that can fire while the button is still disabled.
   const [refocusClear, setRefocusClear] = useState(false);
   const epoch = useRef(0);
+  const onChangedRef = useRef(onChanged); onChangedRef.current = onChanged;
+  useEffect(() => { onChangedRef.current?.(enabled); }, [enabled]);
   useEffect(() => {
     if (!enabled) return;
     const timer = setTimeout(() => { void repository.current.save(conversations, { includeImages }).catch(() => setMessage('chat.privacy.save_failed')); }, 300);
@@ -89,12 +93,11 @@ export function HistoryControls({ conversations, busy, onPending, limits, onRepl
   const dialog = (kind: Confirmation['kind'], title: StringKey, body: StringKey, confirmLabel: StringKey, testId: string): React.JSX.Element | null => confirmation?.kind === kind
     ? <ConfirmDialog open title={t(locale, title)} body={t(locale, body)} confirmLabel={t(locale, confirmLabel)} cancelLabel={t(locale, 'common.cancel')} closeLabel={t(locale, 'common.close')} tone="danger" testId={testId} onConfirm={() => answer(true)} onClose={() => answer(false)} />
     : null;
-  // The section heading belongs to the caller (the Chat settings drawer). The dialogs are
-  // portalled to <body>: inside the drawer panel, Escape in a dialog would bubble to the
-  // shared Drawer's own keydown handler and close the drawer beneath it as well.
+  // The title belongs to the caller (Chat's privacy dialog). The confirmations are portalled
+  // to <body>, so each is its own top-level modal rather than a dialog nested in another.
   return <><div className="chat-privacy"><p>{t(locale, 'chat.privacy.body')}</p>
-    <label className="toggle"><input type="checkbox" checked={enabled} disabled={busy || pending} onChange={(event) => { void toggle(event.target.checked, event.currentTarget); }} />{t(locale, 'chat.privacy.save')}</label>
-    <label className="toggle"><input type="checkbox" checked={includeImages} disabled={busy || pending} onChange={(event) => setIncludeImages(event.target.checked)} />{t(locale, 'chat.privacy.include_images')}</label>
+    <Toggle label={t(locale, 'chat.privacy.save')} checked={enabled} disabled={busy || pending} ref={saveToggle} onChange={(checked) => { if (saveToggle.current) void toggle(checked, saveToggle.current); }} />
+    <Toggle label={t(locale, 'chat.privacy.include_images')} checked={includeImages} disabled={busy || pending} onChange={setIncludeImages} />
     <p>{t(locale, 'chat.privacy.note')}</p>
     <div className="chat-toolbar"><Button disabled={busy || pending} onClick={() => {
       try {

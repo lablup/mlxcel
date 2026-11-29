@@ -2,6 +2,7 @@ import { modelStrings } from '../features/models/strings';
 import { chatStrings } from '../features/chat/strings';
 import { settingsStrings } from '../features/settings/strings';
 import { activityStrings } from '../features/activity/strings';
+import { shellStrings } from '../design-system/strings';
 
 export type Locale = 'en' | 'ko';
 
@@ -9,6 +10,7 @@ export type StringKey = typeof modelStrings[number]['key']
   | typeof chatStrings[number]['key']
   | typeof settingsStrings[number]['key']
   | typeof activityStrings[number]['key']
+  | typeof shellStrings[number]['key']
   | 'app.title'
   | 'app.subtitle'
   | 'nav.models'
@@ -22,14 +24,12 @@ export type StringKey = typeof modelStrings[number]['key']
   | 'toolbar.help'
   | 'toolbar.logout'
   | 'connection.ready'
-  | 'connection.offline'
   | 'models.title'
   | 'models.empty.title'
   | 'models.empty.body'
   | 'models.long_name'
   | 'models.unsupported.reason'
   | 'models.load'
-  | 'models.unload'
   | 'models.status.ready'
   | 'models.status.unloaded'
   | 'models.status.failed'
@@ -38,14 +38,11 @@ export type StringKey = typeof modelStrings[number]['key']
   | 'models.delete.confirm.token_label'
   | 'models.unload.confirm.body'
   | 'chat.title'
-  | 'chat.placeholder'
-  | 'chat.streaming.status'
   | 'chat.reasoning'
   | 'chat.tool_call'
   | 'downloads.cancel.confirm.body'
   | 'activity.title'
   | 'activity.progress.indeterminate'
-  | 'activity.sse_reset'
   | 'settings.title'
   | 'settings.appearance'
   | 'settings.theme'
@@ -56,14 +53,11 @@ export type StringKey = typeof modelStrings[number]['key']
   | 'settings.reduce_transparency'
   | 'settings.high_contrast'
   | 'settings.locale'
-  | 'settings.partial_success'
   | 'settings.clear_history.confirm.body'
   | 'state.unauthorized.title'
   | 'state.unauthorized.body'
-  | 'state.offline.title'
   | 'state.offline.body'
   | 'command.title'
-  | 'select.search'
   | 'select.no_options'
   | 'command.search'
   | 'command.no_results'
@@ -80,18 +74,12 @@ export type StringKey = typeof modelStrings[number]['key']
   | 'gallery.title'
   | 'gallery.subtitle'
   | 'gallery.long_cjk'
-  | 'common.unavailable'
   | 'common.cancel'
   | 'common.delete'
   | 'common.retry'
   | 'common.enter_key'
   | 'common.add_model'
   | 'common.send'
-  | 'adapters.pending.title'
-  | 'adapters.pending.body'
-  | 'chat.pending.body'
-  | 'activity.empty.title'
-  | 'activity.empty.body'
   | 'gallery.tab.sections'
   | 'gallery.tab.controls'
   | 'gallery.tab.states'
@@ -114,7 +102,6 @@ export type StringKey = typeof modelStrings[number]['key']
   | 'gallery.data.name'
   | 'gallery.data.status'
   | 'gallery.data.rate'
-  | 'gallery.data.inspector'
   | 'gallery.sample.reasoning_body'
   | 'gallery.sample.tool_preview'
   | 'common.close'
@@ -141,7 +128,6 @@ export type StringKey = typeof modelStrings[number]['key']
   | 'models.status.draining'
   | 'models.status.unloading'
   | 'settings.browser_only'
-  | 'settings.browser_only.body'
   | 'settings.high_contrast.system'
   | 'settings.high_contrast.on'
   | 'settings.high_contrast.off'
@@ -154,7 +140,6 @@ export type StringKey = typeof modelStrings[number]['key']
   | 'gallery.lifecycle.samples'
   | 'gallery.sample.caption'
   | 'gallery.sample.label'
-  | 'connection.prompt.title'
   | 'connection.prompt.body'
   | 'connection.prompt.detail'
   | 'connection.footer.connected'
@@ -190,7 +175,6 @@ export type StringKey = typeof modelStrings[number]['key']
   | 'login.token.help'
   | 'login.submit'
   | 'login.logout'
-  | 'login.error.sample'
   | 'login.error.wrong_key'
   | 'login.error.offline'
   | 'login.error.forbidden'
@@ -219,15 +203,13 @@ export const entries: Entry[] = [
   { key: 'toolbar.help', en: 'Keyboard help', ko: '키보드 도움말', test_id: 'toolbar-help' },
   { key: 'toolbar.logout', en: 'Clear WebUI session', ko: 'WebUI 세션 지우기', test_id: 'toolbar-logout' },
   { key: 'toolbar.menu', en: 'Open navigation', ko: '내비게이션 열기', test_id: 'toolbar-menu' },
-  { key: 'toolbar.loaded.label', en: 'Loaded models', ko: '로드된 모델', test_id: 'toolbar-loaded' },
-  { key: 'toolbar.loaded.none', en: 'No model loaded', ko: '로드된 모델 없음', test_id: 'toolbar-loaded-none' },
-  { key: 'toolbar.loaded.unknown', en: 'Loaded models unknown', ko: '로드된 모델 알 수 없음', test_id: 'toolbar-loaded-unknown' },
-  { key: 'toolbar.loaded.count', en: '{count} loaded', ko: '{count}개 로드됨', test_id: 'toolbar-loaded-count' },
+  { key: 'toolbar.loaded.label', en: 'Running models', ko: '실행 중인 모델', test_id: 'toolbar-loaded' },
+  { key: 'toolbar.loaded.none', en: 'No running model', ko: '실행 중인 모델 없음', test_id: 'toolbar-loaded-none' },
+  { key: 'toolbar.loaded.unknown', en: 'Running models unknown', ko: '실행 중인 모델 알 수 없음', test_id: 'toolbar-loaded-unknown' },
+  { key: 'toolbar.loaded.count', en: '{count} running', ko: '{count}개 실행 중', test_id: 'toolbar-loaded-count' },
   { key: 'toolbar.loaded.more', en: '+{count}', ko: '+{count}', test_id: 'toolbar-loaded-more' },
-  { key: 'toolbar.loaded.more_label', en: '+{count}, show all loaded models', ko: '+{count}, 로드된 모델 모두 보기', test_id: 'toolbar-loaded-more-label' },
+  { key: 'toolbar.loaded.more_label', en: '+{count}, show all running models', ko: '+{count}, 실행 중인 모델 모두 보기', test_id: 'toolbar-loaded-more-label' },
   { key: 'connection.ready', en: 'Shell loaded; local API not connected', ko: '셸 로드됨; 로컬 API 미연결', test_id: 'connection-ready' },
-  { key: 'connection.offline', en: 'Server connection is offline', ko: '서버 연결이 오프라인입니다', test_id: 'connection-offline' },
-  { key: 'connection.prompt.title', en: 'Connect to the local WebUI API', ko: '로컬 WebUI API에 연결하세요', test_id: 'connection-prompt-title' },
   { key: 'connection.prompt.body', en: 'The shell is loaded, but catalog, chat and activity data wait for the authenticated local server connection.', ko: '셸은 로드되었지만 카탈로그, 대화, 활동 데이터는 인증된 로컬 서버 연결을 기다립니다.', test_id: 'connection-prompt-body' },
   { key: 'connection.prompt.detail', en: 'Start mlxcel-server with --webui, enter the terminal session key when prompted, then refresh this view.', ko: 'mlxcel-server를 --webui로 시작하고, 요청되면 터미널 세션 키를 입력한 뒤 이 화면을 새로고침하세요.', test_id: 'connection-prompt-detail' },
   { key: 'connection.footer.connected', en: '{mode} · {status} · v{version}', ko: '{mode} · {status} · v{version}', test_id: 'connection-footer-connected' },
@@ -264,8 +246,7 @@ export const entries: Entry[] = [
   { key: 'models.empty.body', en: 'Browse, download, and load models explicitly. The shell never autoloads a checkpoint.', ko: '모델을 명시적으로 탐색, 다운로드, 로드하세요. 셸은 체크포인트를 자동 로드하지 않습니다.', test_id: 'models-empty-body' },
   { key: 'models.long_name', en: 'Qwen3-Very-Long-Local-Checkpoint-Name-With-Mixed-English-and-한국어-모델-이름', ko: 'Qwen3-Very-Long-Local-Checkpoint-Name-With-Mixed-English-and-한국어-모델-이름', test_id: 'models-long-name' },
   { key: 'models.unsupported.reason', en: 'Vision input is unavailable for this backend; chat remains text-only.', ko: '이 백엔드에서는 비전 입력을 사용할 수 없어 대화는 텍스트 전용입니다.', test_id: 'models-unsupported-reason' },
-  { key: 'models.load', en: 'Load', ko: '로드', test_id: 'models-load' },
-  { key: 'models.unload', en: 'Unload', ko: '언로드', test_id: 'models-unload' },
+  { key: 'models.load', en: 'Run', ko: '실행', test_id: 'models-load' },
   { key: 'models.status.ready', en: 'Ready', ko: '준비됨', test_id: 'models-status-ready' },
   { key: 'models.status.unloaded', en: 'Unloaded', ko: '언로드됨', test_id: 'models-status-unloaded' },
   { key: 'models.status.failed', en: 'Failed', ko: '실패', test_id: 'models-status-failed' },
@@ -277,14 +258,11 @@ export const entries: Entry[] = [
   { key: 'models.delete.confirm.token_label', en: 'Type DELETE to confirm', ko: '확인하려면 DELETE를 입력하세요', test_id: 'dialog-delete-model-token' },
   { key: 'models.unload.confirm.body', en: 'Unload {model} after active requests drain; browser tabs will keep their selected model.', ko: '활성 요청이 비워진 뒤 {model} 모델을 언로드합니다. 브라우저 탭의 선택 모델은 유지됩니다.', test_id: 'dialog-unload-model-body' },
   { key: 'chat.title', en: 'Chat', ko: '대화', test_id: 'chat-title' },
-  { key: 'chat.placeholder', en: 'Type a message; IME composition is preserved.', ko: '메시지를 입력하세요. IME 조합은 보존됩니다.', test_id: 'chat-placeholder' },
-  { key: 'chat.streaming.status', en: 'Streaming tokens from the selected ready model.', ko: '선택한 준비 모델에서 토큰을 스트리밍 중입니다.', test_id: 'chat-streaming-status' },
   { key: 'chat.reasoning', en: 'Reasoning', ko: '추론', test_id: 'chat-reasoning' },
   { key: 'chat.tool_call', en: 'Tool call preview', ko: '도구 호출 미리보기', test_id: 'chat-tool-call' },
   { key: 'downloads.cancel.confirm.body', en: 'Cancel this download only after the server acknowledges worker shutdown.', ko: '서버가 작업자 중지를 확인한 뒤에만 이 다운로드를 취소합니다.', test_id: 'dialog-cancel-download-body' },
   { key: 'activity.title', en: 'Activity', ko: '활동', test_id: 'activity-title' },
   { key: 'activity.progress.indeterminate', en: 'Downloaded {bytes}; total size is not known yet.', ko: '{bytes} 다운로드됨; 전체 크기는 아직 알 수 없습니다.', test_id: 'activity-progress-indeterminate' },
-  { key: 'activity.sse_reset', en: 'Event stream reset; take a fresh snapshot before resuming updates.', ko: '이벤트 스트림이 재설정되었습니다. 업데이트를 재개하기 전에 새 스냅샷을 가져오세요.', test_id: 'activity-sse-reset' },
   { key: 'settings.title', en: 'Settings', ko: '설정', test_id: 'settings-title' },
   { key: 'settings.appearance', en: 'Appearance preferences', ko: '화면 표시 설정', test_id: 'settings-appearance' },
   { key: 'settings.theme', en: 'Theme', ko: '테마', test_id: 'settings-theme' },
@@ -295,18 +273,14 @@ export const entries: Entry[] = [
   { key: 'settings.reduce_transparency', en: 'Reduce transparency', ko: '투명도 줄이기', test_id: 'settings-reduce-transparency' },
   { key: 'settings.high_contrast', en: 'High contrast', ko: '고대비', test_id: 'settings-high-contrast' },
   { key: 'settings.locale', en: 'Language', ko: '언어', test_id: 'settings-locale' },
-  { key: 'settings.partial_success', en: 'Some settings changed; fields controlled by CLI or the loaded worker were left unchanged.', ko: '일부 설정만 변경되었습니다. CLI 또는 로드된 워커가 제어하는 필드는 변경되지 않았습니다.', test_id: 'settings-partial-success' },
   { key: 'settings.browser_only', en: 'Browser appearance only', ko: '브라우저 표시 설정 전용', test_id: 'settings-browser-only' },
-  { key: 'settings.browser_only.body', en: 'These preferences stay in this browser and do not claim server or worker settings changed.', ko: '이 설정은 이 브라우저에만 남으며 서버나 워커 설정 변경을 의미하지 않습니다.', test_id: 'settings-browser-only-body' },
   { key: 'settings.clear_history.confirm.body', en: 'Clear only the explicit local browser history store; API keys are never persisted there.', ko: '명시적으로 켠 로컬 브라우저 기록 저장소만 지웁니다. API 키는 그곳에 저장하지 않습니다.', test_id: 'dialog-clear-history-body' },
   { key: 'state.unauthorized.title', en: 'Authentication required', ko: '인증이 필요합니다', test_id: 'state-unauthorized-title' },
   { key: 'state.unauthorized.body', en: 'Enter the session key printed by the local server terminal.', ko: '로컬 서버 터미널에 한 번 표시된 세션 키를 입력하세요.', test_id: 'state-unauthorized-body' },
-  { key: 'state.offline.title', en: 'Server offline', ko: '서버 오프라인', test_id: 'state-offline-title' },
   { key: 'state.offline.body', en: 'The shell is available, but model data waits for the local API.', ko: '셸은 사용할 수 있지만 모델 데이터는 로컬 API를 기다립니다.', test_id: 'state-offline-body' },
   { key: 'state.schema_mismatch.title', en: 'UI schema mismatch', ko: 'UI 스키마 불일치', test_id: 'state-schema-mismatch-title' },
   { key: 'state.schema_mismatch.body', en: 'The shell loaded, but the server reports a different UI API schema version; refresh after updating the bundle or server.', ko: '셸은 로드되었지만 서버가 다른 UI API 스키마 버전을 보고했습니다. 번들이나 서버를 업데이트한 뒤 새로고침하세요.', test_id: 'state-schema-mismatch-body' },
   { key: 'command.title', en: 'Command palette', ko: '명령 팔레트', test_id: 'command-title' },
-  { key: 'select.search', en: 'Search options', ko: '옵션 검색', test_id: 'select-search' },
   { key: 'select.no_options', en: 'No matching options.', ko: '일치하는 옵션이 없습니다.', test_id: 'select-no-options' },
   { key: 'command.search', en: 'Search commands and models', ko: '명령과 모델 검색', test_id: 'command-search' },
   { key: 'command.no_results', en: 'No commands or models match this search.', ko: '검색과 일치하는 명령이나 모델이 없습니다.', test_id: 'command-no-results' },
@@ -324,7 +298,6 @@ export const entries: Entry[] = [
   { key: 'gallery.subtitle', en: 'Shared tokens, controls, states, and viewport fixtures for page implementers.', ko: '페이지 구현자를 위한 공유 토큰, 컨트롤, 상태, 뷰포트 픽스처입니다.', test_id: 'gallery-subtitle' },
   { key: 'gallery.long_cjk', en: 'Long English and 한국어 labels truncate with accessible full labels.', ko: '긴 English 및 한국어 레이블은 접근 가능한 전체 레이블을 유지하며 줄임표 처리됩니다.', test_id: 'gallery-long-cjk' },
 
-  { key: 'common.unavailable', en: 'Unavailable until server adapters connect', ko: '서버 어댑터 연결 전에는 사용할 수 없습니다', test_id: 'common-unavailable' },
   { key: 'common.cancel', en: 'Cancel', ko: '취소', test_id: 'common-cancel' },
   { key: 'common.delete', en: 'Delete', ko: '삭제', test_id: 'common-delete' },
   { key: 'common.retry', en: 'Retry', ko: '다시 시도', test_id: 'common-retry' },
@@ -334,11 +307,6 @@ export const entries: Entry[] = [
   { key: 'common.enter_key', en: 'Enter key', ko: '키 입력', test_id: 'common-enter-key' },
   { key: 'common.add_model', en: 'Add model', ko: '모델 추가', test_id: 'common-add-model' },
   { key: 'common.send', en: 'Send', ko: '보내기', test_id: 'common-send' },
-  { key: 'adapters.pending.title', en: 'Local API is not connected yet', ko: '로컬 API가 아직 연결되지 않았습니다', test_id: 'adapters-pending-title' },
-  { key: 'adapters.pending.body', en: 'This route shows the production shell only. Catalog, lifecycle, and runtime data will come from the shared typed client in the integration wave.', ko: '이 경로는 프로덕션 셸만 보여줍니다. 카탈로그, 수명주기, 런타임 데이터는 통합 웨이브의 공유 typed client에서 제공됩니다.', test_id: 'adapters-pending-body' },
-  { key: 'chat.pending.body', en: 'Chat controls stay disabled until an authenticated ready model is selected by the shared state provider.', ko: '공유 상태 provider가 인증된 준비 모델을 선택하기 전까지 대화 컨트롤은 비활성화됩니다.', test_id: 'chat-pending-body' },
-  { key: 'activity.empty.title', en: 'No active operations', ko: '활성 작업 없음', test_id: 'activity-empty-title' },
-  { key: 'activity.empty.body', en: 'Loads, downloads, drains and SSE resets appear here after the lifecycle adapter connects.', ko: '수명주기 어댑터가 연결된 뒤 로드, 다운로드, drain, SSE reset이 여기에 표시됩니다.', test_id: 'activity-empty-body' },
   { key: 'gallery.tab.sections', en: 'Gallery sections', ko: '갤러리 섹션', test_id: 'gallery-tab-sections' },
   { key: 'gallery.tab.controls', en: 'Controls', ko: '컨트롤', test_id: 'gallery-tab-controls' },
   { key: 'gallery.tab.states', en: 'States', ko: '상태', test_id: 'gallery-tab-states' },
@@ -362,7 +330,6 @@ export const entries: Entry[] = [
   { key: 'gallery.data.name', en: 'Name', ko: '이름', test_id: 'gallery-data-name' },
   { key: 'gallery.data.status', en: 'Status', ko: '상태', test_id: 'gallery-data-status' },
   { key: 'gallery.data.rate', en: 'Rate', ko: '속도', test_id: 'gallery-data-rate' },
-  { key: 'gallery.data.inspector', en: 'Inspector', ko: '인스펙터', test_id: 'gallery-data-inspector' },
   { key: 'gallery.sample.reasoning_body', en: 'Reasoning text is visually separated from answer content.', ko: '추론 텍스트는 답변 본문과 시각적으로 분리됩니다.', test_id: 'gallery-sample-reasoning-body' },
   { key: 'gallery.sample.tool_preview', en: '{ "tool": "display_only" }', ko: '{ "tool": "표시_전용" }', test_id: 'gallery-sample-tool-preview' },
 
@@ -389,7 +356,6 @@ export const entries: Entry[] = [
   { key: 'login.token.help', en: 'Use the key printed once by the local server. It stays in memory only.', ko: '로컬 서버가 한 번 출력한 키를 사용하세요. 키는 메모리에만 유지됩니다.', test_id: 'login-token-help' },
   { key: 'login.submit', en: 'Connect', ko: '연결', test_id: 'login-submit' },
   { key: 'login.logout', en: 'Clear key', ko: '키 지우기', test_id: 'login-logout' },
-  { key: 'login.error.sample', en: 'Sample error: the key was not accepted by the local API.', ko: '샘플 오류: 로컬 API가 키를 허용하지 않았습니다.', test_id: 'login-error-sample' },
   { key: 'login.error.wrong_key', en: 'The session key was rejected. Copy the latest key printed by the local server terminal.', ko: '세션 키가 거부되었습니다. 로컬 서버 터미널에 표시된 최신 키를 복사하세요.', test_id: 'login-error-wrong-key' },
   { key: 'login.error.offline', en: 'Could not reach the local WebUI API. Check that mlxcel-server is still running with --webui.', ko: '로컬 WebUI API에 연결할 수 없습니다. mlxcel-server가 --webui로 계속 실행 중인지 확인하세요.', test_id: 'login-error-offline' },
   { key: 'login.error.forbidden', en: 'The key authenticated, but this UI endpoint is forbidden for the current server session.', ko: '키 인증은 되었지만 현재 서버 세션에서 이 UI 엔드포인트가 금지되어 있습니다.', test_id: 'login-error-forbidden' },
@@ -404,6 +370,8 @@ export const entries: Entry[] = [
   ...chatStrings,
   ...settingsStrings,
   ...activityStrings,
+  // Widened first: one more literal tuple in this array is more than the checker can unify.
+  ...(shellStrings as ReadonlyArray<Entry>),
 ];
 
 const table = new Map(entries.map((entry) => [entry.key, entry]));

@@ -416,3 +416,91 @@ below:
     CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
     For any questions regarding this license, please contact <license@moonshot.ai>.
+
+CCCL headers bundled with the Linux CUDA builds
+-----------------------------------------------
+
+The Linux CUDA release archives and the container image built from
+docker/Dockerfile.cuda carry the libcu++ headers of CCCL v3.1.3
+(https://github.com/NVIDIA/cccl) under include/cccl/{cuda,nv}, which MLX's
+runtime NVRTC compiler reads. Copyright (c) NVIDIA CORPORATION & AFFILIATES,
+licensed under the Apache License v2.0 with LLVM Exceptions
+(SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception,
+https://llvm.org/LICENSE.txt); each file keeps its own license header.
+
+CUTLASS and CuTe headers bundled with the Linux CUDA builds
+-----------------------------------------------------------
+
+The same archives and image carry the CUTLASS v4.4.2 headers
+(https://github.com/NVIDIA/cutlass) under include/{cutlass,cute}, licensed
+under the BSD 3-Clause License, reproduced as required:
+
+    Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+    SPDX-License-Identifier: BSD-3-Clause
+
+    Redistribution and use in source and binary forms, with or without
+    modification, are permitted provided that the following conditions are met:
+
+    1. Redistributions of source code must retain the above copyright notice, this
+    list of conditions and the following disclaimer.
+
+    2. Redistributions in binary form must reproduce the above copyright notice,
+    this list of conditions and the following disclaimer in the documentation
+    and/or other materials provided with the distribution.
+
+    3. Neither the name of the copyright holder nor the names of its
+    contributors may be used to endorse or promote products derived from
+    this software without specific prior written permission.
+
+    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+    AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+    IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+    DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+    FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+    DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+    SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+    CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+    OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+    OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+NVIDIA CUDA and cuDNN files in the CUDA container image
+-------------------------------------------------------
+
+The runtime target of docker/Dockerfile.cuda carries NVIDIA CUDA and cuDNN
+files that are not part of mlxcel and are not covered by its Apache-2.0
+license. They are unpacked, unmodified, from NVIDIA's CUDA apt repository
+(https://developer.download.nvidia.com/compute/cuda/repos/), not copied out of
+an nvidia/cuda container image; the exact package versions are listed in
+/opt/mlxcel/share/cuda-packages.txt inside the image.
+
+- CUDA libraries (libcudart, libcublas, libcublasLt, libcufft, libcusolver,
+  libcusparse, libnvJitLink, libnvrtc, libnvrtc-builtins) and the CUDA headers
+  in /usr/local/cuda/include are distributed under the NVIDIA CUDA Toolkit
+  End User License Agreement (https://docs.nvidia.com/cuda/eula/index.html),
+  which lists each of them as distributable in Attachment A (section 2.2). The
+  headers are exactly scripts/ci/nvrtc_header_allowlist.txt, the Attachment A
+  "CUDA Floating Point Type Headers" and "CUDA Headers for Runtime
+  Compilation"; the image build fails on any other header.
+- cuDNN runtime libraries (libcudnn*.so) are distributed under the NVIDIA cuDNN
+  license (https://docs.nvidia.com/deeplearning/cudnn/latest/reference/eula.html),
+  whose supplement makes "the runtime files .so and .dll" distributable.
+
+Both agreements allow these files to be distributed only with an application
+that has material additional functionality, and only to be accessed by that
+application (CUDA EULA 1.1.2 and the same distribution requirements in the
+cuDNN license); the CUDA EULA also limits use to systems with NVIDIA GPUs
+(2.1). Your use of them is subject to those agreements.
+
+The runtime target also carries OpenBLAS (BSD-3-Clause) and the GCC Fortran
+and quad-precision math runtime libraries (GPL-3.0 with the GCC Runtime
+Library Exception), unpacked from Ubuntu packages; their Debian copyright
+files are in /opt/mlxcel/share/copyright inside the image.
+
+The debug target of docker/Dockerfile.cuda is the nvidia/cuda cudnn-devel
+image with mlxcel added and one account line appended to /etc/passwd and
+/etc/group, under the NVIDIA Deep Learning Container
+License (https://developer.nvidia.com/ngc/nvidia-deep-learning-container-license).
+
+The NVIDIA driver libraries (libcuda, libnvidia-ml, libnvidia-ptxjitcompiler)
+are not in either image; the NVIDIA container toolkit mounts them from the
+host at run time.

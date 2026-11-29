@@ -54,3 +54,33 @@ it('shows the /props-unavailable banner and falls back to "Unknown" context valu
     expect(host.querySelector('[data-testid="settings-context-n-ctx"]')?.textContent).toBe('Unknown');
   } finally { act(() => root.unmount()); host.remove(); }
 });
+it('keeps the model selector mounted through a stale phase and replaces only the live section', async () => {
+  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() });
+  const entry = structuredClone(catalog.items[0]) as unknown as CatalogEntry;
+  const ready = { ...entry, lifecycle: { ...entry.lifecycle, state: 'ready' as const, worker_exit_observed: false } };
+  const connectedBootstrap = { ...bootstrap, server: { ...bootstrap.server, mode: 'router_pool' as const } };
+  mocks.snapshot = { ...initialSnapshot(), auth: { status: 'authenticated', tokenPresent: true }, connection: 'ready', bootstrap: connectedBootstrap as unknown as BootstrapResponse, catalog: [ready] };
+  mocks.actions.getModelProps.mockResolvedValue({ nCtx: 2048, totalSlots: 1, kvCacheMode: 'fp16', geometry: null });
+  const host = document.createElement('div'); document.body.append(host); const root = createRoot(host);
+  const trigger = (): Element | null => host.querySelector('[data-testid="settings-model-selector"] [role="combobox"]');
+  try {
+    for (const render of [() => <ModelSettings locale="en" />, () => <ServerSettings locale="en" />]) {
+      mocks.snapshot = { ...mocks.snapshot, connection: 'ready' };
+      await act(async () => root.render(render()));
+      const before = trigger();
+      expect(before).not.toBeNull();
+      expect(host.textContent).not.toContain('Server controls unavailable');
+      // A blip out of the live phases (a stale observation, a tab coming back into view) must not unmount the selector: an open list would close and never return.
+      mocks.snapshot = { ...mocks.snapshot, connection: 'stale' };
+      await act(async () => root.render(render()));
+      expect(trigger()).toBe(before);
+      expect(host.textContent).toContain('Server controls unavailable');
+      expect(host.textContent).not.toContain('No ready model selected');
+    }
+    // Signed out, the panel is the banner alone.
+    mocks.snapshot = { ...initialSnapshot() };
+    await act(async () => root.render(<ModelSettings locale="en" />));
+    expect(trigger()).toBeNull();
+    expect(host.textContent).toContain('Server controls unavailable');
+  } finally { act(() => root.unmount()); host.remove(); }
+});

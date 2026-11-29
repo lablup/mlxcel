@@ -396,8 +396,10 @@ available on the deployment host, not only the runtime libraries:
   Headers for Runtime Compilation"), so a host without the toolkit, such as a
   slim container image, should need just the headers in
   [`scripts/ci/nvrtc_header_allowlist.txt`](../scripts/ci/nvrtc_header_allowlist.txt)
-  in a directory `$CUDA_HOME/include`. That is compile-checked (below); a run
-  of the binaries with only those headers present has not been done yet. The
+  in a directory `$CUDA_HOME/include`. That is compile-checked (below), and the
+  [CUDA container image](#cuda-container-image) ships only those headers: a
+  cold-cache Qwen3 run in it opened the same 11 and nothing else from the
+  toolkit ([record](benchmark_results/docker-cuda-smoke-gb10-2026-11-29.md)). The
   kernels no longer need `cuda_runtime.h`, `cooperative_groups.h`,
   `math_constants.h` or `mma.h`, which are not on that list. `scripts/ci/check_nvrtc_headers.py` compiles
   every JIT kernel source against the listed headers alone and runs in the
@@ -474,6 +476,10 @@ Since lablup/mlxcel#2797 `mlxcel` and `mlxcel-server` on Windows use `.cache\mlx
 A `..` in `MLX_PTX_CACHE_DIR` is resolved before any directory is created. A cache entry (`.ptx` or `.txt`) is used only if it is a regular file, not a symlink, owned by you or by root with no group or other write access; otherwise the kernel is compiled again and the entry is replaced. Entries that an earlier release wrote under a `umask` of `002` are therefore recompiled once.
 
 Entries from the earlier flat layout directly under the cache root are no longer read. Publish temporaries are created with `O_EXCL` and `O_NOFOLLOW`, and ones older than an hour are swept.
+
+### CUDA container image
+
+The release workflow publishes `ghcr.io/lablup/mlxcel:vX.Y.Z-cuda13` (and a `-debug` variant) for `linux/amd64` and `linux/arm64`, built from [`docker/Dockerfile.cuda`](../docker/Dockerfile.cuda), and the Helm chart `oci://ghcr.io/lablup/charts/mlxcel`. [Running mlxcel in Docker](docker.md) covers the tags, GPU host requirements, volumes and the kernel cache trust rules, health, shutdown, API keys and building the image yourself; [Running mlxcel on Kubernetes](kubernetes.md) covers the chart. Both list what has and has not been validated.
 
 ### C++ ISA baseline (`MLXCEL_CXX_MARCH`)
 

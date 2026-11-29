@@ -279,6 +279,26 @@ fn per_layer_config_elems(text: &Value, dims: &AttnDims) -> Option<u64> {
     )
 }
 
+/// How many times a looped decoder runs its layer stack, 1 for every other
+/// family. Nanbeige's `effective_num_loops`: `len(loop_loss_weights) + 1`
+/// when the list is non-empty, `num_loops` (default 1) otherwise.
+///
+/// Used by: [`classify`].
+fn nanbeige_loop_count(text: &Value, model_type: &str) -> u64 {
+    if model_type != "nanbeige" {
+        return 1;
+    }
+    let weights = text
+        .get("loop_loss_weights")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len) as u64;
+    if weights > 0 {
+        weights.saturating_add(1)
+    } else {
+        get_u64(text, &["num_loops"]).unwrap_or(1).max(1)
+    }
+}
+
 /// Count the attention (KV-holding) layers of a hybrid model, trying each
 /// layer-typing scheme mlxcel's hybrid models use. Returns `None` when no
 /// hybrid scheme is present (the model is not hybrid).
@@ -563,6 +583,9 @@ fn classify(
         Some(codes) => codes.len() as u64,
         None => get_u64(text, LAYER_COUNT_KEYS)?,
     };
+    // Nanbeige runs its layer stack once per loop, each loop with its own KV
+    // caches, so it holds `loops x num_hidden_layers` of them (issue #2373).
+    let num_layers = num_layers.saturating_mul(nanbeige_loop_count(text, &mt));
     let owned_text = apply_gemma3_defaults(text, &mt);
     let text = &owned_text;
 
@@ -1122,6 +1145,35 @@ mod tests {
         // 32 layers × 2 × 8 kv heads × 128 × 8192 × 2 bytes.
         assert_eq!(e.total_bytes, 32 * 2 * 8 * 128 * 8192 * FP16);
         assert_eq!(e.marginal_bytes_per_token, 32 * 2 * 8 * 128 * FP16);
+    }
+
+    #[test]
+    fn nanbeige_counts_one_kv_cache_per_layer_per_loop() {
+        // The published 3B config: 22 layers run twice hold 44 caches.
+        let cfg = json!({
+            "model_type": "nanbeige",
+            "num_hidden_layers": 22,
+            "num_attention_heads": 48,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "num_loops": 2,
+            "loop_loss_weights": [],
+        });
+        let e = est(&cfg, 1024);
+        assert_eq!(e.kind, KvArchKind::Standard);
+        assert_eq!(e.marginal_bytes_per_token, 44 * 2 * 8 * 128 * FP16);
+        let mut weighted = cfg.clone();
+        weighted["loop_loss_weights"] = json!([0.3, 0.3]);
+        assert_eq!(
+            est(&weighted, 1024).marginal_bytes_per_token,
+            66 * 2 * 8 * 128 * FP16
+        );
+        let mut llama = cfg;
+        llama["model_type"] = json!("llama");
+        assert_eq!(
+            est(&llama, 1024).marginal_bytes_per_token,
+            22 * 2 * 8 * 128 * FP16
+        );
     }
 
     #[test]

@@ -4,9 +4,13 @@ import {
   Activity,
   Boxes,
   ChartNoAxesColumn,
+  Check,
+  ChevronLeft,
+  ChevronRight,
   CircleQuestionMark,
   Command,
   Copy,
+  Ellipsis,
   FileCode,
   Info,
   KeyRound,
@@ -14,20 +18,31 @@ import {
   type LucideIcon,
   Menu,
   MessageSquare,
+  PanelLeft,
   Paperclip,
   Pencil,
+  Plus,
   RefreshCw,
   Search,
   Settings,
+  ShieldCheck,
+  SlidersHorizontal,
+  Square,
   SwatchBook,
   Trash,
   TriangleAlert,
   X,
 } from 'lucide-react';
 
-export type IconName = 'models' | 'chat' | 'activity' | 'settings' | 'gallery' | 'command' | 'help' | 'menu' | 'close' | 'search' | 'warning' | 'key' | 'schema' | 'list' | 'attach' | 'copy' | 'edit' | 'retry' | 'trash' | 'info' | 'details';
+export type IconName = 'models' | 'chat' | 'activity' | 'settings' | 'gallery' | 'command' | 'help' | 'menu' | 'close' | 'search' | 'warning' | 'key' | 'schema' | 'list' | 'attach' | 'copy' | 'edit' | 'retry' | 'trash' | 'info' | 'details' | 'more' | 'stop' | 'check' | 'sidebar' | 'forward' | 'back' | 'add' | 'parameters' | 'privacy';
 
-/** The lucide glyph behind each name: the same family, at lucide's default stroke, as the Astryx components' own icons. */
+/**
+ * The lucide glyph behind each name: the family the Astryx components draw their own icons with.
+ * components.css draws every lucide svg at the contract's `--mx-icon-stroke` (1.25 px,
+ * non-scaling), so the `stroke-width` attribute lucide writes is only the fallback. One
+ * horizontal ellipsis (`more`) is every overflow menu, a square (`stop`) is Stop and the trash
+ * can is Delete (docs/webui/design-system.md#icons).
+ */
 export const iconGlyphs: Readonly<Record<IconName, LucideIcon>> = {
   models: Boxes,
   chat: MessageSquare,
@@ -50,6 +65,15 @@ export const iconGlyphs: Readonly<Record<IconName, LucideIcon>> = {
   trash: Trash,
   info: Info,
   details: ChartNoAxesColumn,
+  more: Ellipsis,
+  stop: Square,
+  check: Check,
+  sidebar: PanelLeft,
+  forward: ChevronRight,
+  back: ChevronLeft,
+  add: Plus,
+  parameters: SlidersHorizontal,
+  privacy: ShieldCheck,
 };
 
 export function Icon(props: { name: IconName; className?: string }): React.JSX.Element {

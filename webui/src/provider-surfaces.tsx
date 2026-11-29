@@ -1,14 +1,17 @@
 import React from 'react';
 import { WebUiHttpError } from './api/client';
-import type { CatalogEntry, ConnectionPhase, ModelId, ModelLifecycleState, ServerMode, WebUiSnapshot } from './api/types';
+import type { CatalogEntry, ConnectionPhase, ModelId, ServerMode, WebUiSnapshot } from './api/types';
 import { ValidationError } from './api/validation';
 // The first bundle imports seam modules directly, not the primitives barrel (see primitives.tsx).
 import { Button } from './design-system/common-adapters';
 import { ErrorBanner } from './design-system/common-feedback';
 import { PageHeader } from './design-system/common-layout';
 import { LoginView, SchemaMismatchView } from './design-system/local-components';
+import { formatTokensPerSecond } from './design-system/format';
+import type { ShellReachability, ShellThroughput } from './design-system/status-bar';
 import type { Locale, StringKey } from './i18n/catalog';
 import { t, testId } from './i18n/catalog';
+import { compareByLoadedThenName, currentTokensPerSecond, isLoadedState, runtimeObservation, type RateBlocker } from './state/runtime';
 
 export type AuthFailure = 'wrong-key' | 'offline' | 'forbidden' | 'schema' | 'generic';
 
@@ -23,30 +26,18 @@ export function classifyAuthFailure(error: unknown): AuthFailure {
   return 'generic';
 }
 
-// Lifecycle states that hold a worker, and so memory, on the server. `failed` and
-// `unloaded` never count as loaded.
-const LOADED_STATES: ReadonlySet<ModelLifecycleState> = new Set<ModelLifecycleState>(['ready', 'loading', 'draining', 'unloading']);
+// The loaded-state rules and the rate live with the shared runtime source (state/runtime.ts);
+// they stay exported here for the callers that import them from this module.
+export { compareByLoadedThenName, currentTokensPerSecond, isLoadedState };
 
-export function isLoadedState(state: ModelLifecycleState): boolean {
-  return LOADED_STATES.has(state);
-}
-
-/** Ready before the other loaded states, then loaded before the rest, then by display name and id. */
-export function compareByLoadedThenName(left: CatalogEntry, right: CatalogEntry): number {
-  const rank = (entry: CatalogEntry): number => (entry.lifecycle.state === 'ready' ? 0 : isLoadedState(entry.lifecycle.state) ? 1 : 2);
-  return rank(left) - rank(right)
-    || left.identity.display_name.localeCompare(right.identity.display_name)
-    || left.identity.id.localeCompare(right.identity.id);
-}
-
-/** The models the server holds right now (not the browser's selection), in toolbar order. */
+/** The models the server holds right now (not the browser's selection), in status-bar order. */
 export function loadedModels(snapshot: WebUiSnapshot): ReadonlyArray<CatalogEntry> {
   return snapshot.catalog.filter((entry) => isLoadedState(entry.lifecycle.state)).sort(compareByLoadedThenName);
 }
 
 /**
- * What opening a model from a toolbar chip or the palette selects: the model while it is still in
- * the catalog, otherwise nothing, so Models opens with no inspector. The caller dispatches only
+ * What opening a model from a status-bar item or the palette selects: the model while it is still in
+ * the catalog, otherwise nothing, so Models opens with no detail dialog. The caller dispatches only
  * when this differs from the current selection, because a selection change restarts observation
  * and clears the runtime history.
  */
@@ -63,6 +54,71 @@ const SERVER_MODE_KEYS: Readonly<Record<ServerMode, StringKey>> = {
 /** The localized name of the server's bootstrap mode; a mode this bundle does not know reads as a generic label, never the raw identifier. */
 export function serverModeLabel(locale: Locale, mode: string): string {
   return t(locale, Object.hasOwn(SERVER_MODE_KEYS, mode) ? SERVER_MODE_KEYS[mode as ServerMode] : 'connection.mode.unknown');
+}
+
+/**
+ * The status bar's tokens-per-second item, from the shared runtime observation Activity reads
+ * too (state/runtime.ts): the selected model, or the first running model when nothing is
+ * selected. Nothing here selects a model or starts a request.
+ */
+export function shellThroughput(locale: Locale, snapshot: WebUiSnapshot): ShellThroughput {
+  if (snapshot.auth.status !== 'authenticated' || snapshot.catalogSequence === null) return { state: 'hidden' };
+  if (!snapshot.catalog.some((entry) => isLoadedState(entry.lifecycle.state))) return { state: 'hidden' };
+  const label = t(locale, 'status.throughput.label');
+  const observation = runtimeObservation(snapshot);
+  // Models run, but the browser chose one that does not: the bar never overrides the selection.
+  if (!observation.running) return { state: 'unavailable', label, reason: t(locale, 'status.throughput.unobserved') };
+  if (observation.blockers.length > 0) return { state: 'unavailable', label, reason: observation.blockers.map((blocker) => t(locale, BLOCKER_KEYS[blocker])).join(' ') };
+  // Until two samples bracket a completed request, including before the first sample of a model just chosen.
+  if (observation.tokensPerSecond === null) return { state: 'pending', label, text: t(locale, 'status.throughput.pending') };
+  return { state: 'live', label, text: formatTokensPerSecond(observation.tokensPerSecond, locale), busy: observation.busy };
+}
+
+/** The localized reason for an endpoint that is off, in the words Activity uses. */
+export const BLOCKER_KEYS: Readonly<Record<RateBlocker, StringKey>> = {
+  'metrics-disabled': 'activity.reason.metrics_disabled',
+  'slots-disabled': 'activity.slots_reason.disabled',
+};
+
+const REACHABILITY: Readonly<Record<ConnectionPhase, ShellReachability['kind']>> = {
+  idle: 'connecting',
+  bootstrapping: 'connecting',
+  ready: 'live',
+  streaming: 'live',
+  polling: 'live',
+  offline: 'offline',
+  stale: 'stale',
+  unauthorized: 'unauthorized',
+  forbidden: 'unauthorized',
+  'schema-mismatch': 'error',
+  error: 'error',
+};
+const REACHABILITY_KEYS: Readonly<Record<ShellReachability['kind'], StringKey>> = {
+  live: 'status.reachability.live',
+  connecting: 'status.reachability.connecting',
+  'signed-out': 'status.reachability.signed_out',
+  offline: 'status.reachability.offline',
+  stale: 'status.reachability.stale',
+  unauthorized: 'status.reachability.unauthorized',
+  error: 'status.reachability.error',
+};
+
+/**
+ * The status bar's reachability item and its recovery action. Signed out, the shell has asked
+ * the server nothing, so it says so and offers the session-key form; a server that stopped
+ * answering offers Retry; a schema mismatch offers Reload.
+ */
+export function shellReachability(locale: Locale, snapshot: WebUiSnapshot, recover: { readonly retry: () => void; readonly signIn: () => void; readonly reload: () => void }): ShellReachability {
+  const phase = snapshot.connection;
+  // A session that answers but has not delivered its catalog yet is still being reached: the
+  // bar says so and offers Retry, so no state of it is left without a recovery action.
+  const reached = REACHABILITY[phase] === 'live' && snapshot.catalogSequence === null ? 'connecting' : REACHABILITY[phase];
+  const kind = snapshot.auth.status === 'signed-out' ? 'signed-out' : reached;
+  const base = { kind, phase, text: t(locale, REACHABILITY_KEYS[kind]), title: connectionFooterLabel(locale, snapshot) };
+  if (kind === 'live') return base;
+  if (kind === 'signed-out' || kind === 'unauthorized') return { ...base, recovery: { label: t(locale, 'common.enter_key'), onRecover: recover.signIn } };
+  if (phase === 'schema-mismatch') return { ...base, recovery: { label: t(locale, 'common.reload'), onRecover: recover.reload } };
+  return { ...base, recovery: { label: t(locale, 'common.retry'), onRecover: recover.retry } };
 }
 
 export function connectionFooterLabel(locale: Locale, snapshot: WebUiSnapshot): string {

@@ -230,26 +230,18 @@ export const mlxcelTheme = {
     "--astryx-theme-neutral-color-status-fill-success": "light-dark(#007a63, #03a487)",
     "--astryx-theme-neutral-color-status-fill-error": "light-dark(#c82333, #dc4446)",
     "--astryx-theme-neutral-color-status-muted-accent": "light-dark(rgba(139, 92, 246, 0.10), rgba(167, 139, 250, 0.16))",
-    "--mx-color-background-elevated": "light-dark(#ffffff, #1c1829)",
     "--mx-color-text-tertiary": "light-dark(#737373, #8c8c8c)",
     "--mx-color-border-secondary": "light-dark(#ebebf0, #29233b)",
-    "--mx-color-fill-tertiary": "light-dark(#f7f7fa, #19152a)",
-    "--mx-color-fill-quaternary": "light-dark(#fafafc, rgba(255, 255, 255, 0.04))",
-    "--mx-color-accent": "light-dark(#8b5cf6, #a78bfa)",
-    "--mx-color-accent-hover": "light-dark(#7c3aed, #9575fa)"
+    "--mx-color-accent": "light-dark(#8b5cf6, #a78bfa)"
   },
   __localTokenOwners: {
     "--astryx-theme-neutral-color-status-fill-accent": "neutral",
     "--astryx-theme-neutral-color-status-fill-success": "mlxcel",
     "--astryx-theme-neutral-color-status-fill-error": "mlxcel",
     "--astryx-theme-neutral-color-status-muted-accent": "mlxcel",
-    "--mx-color-background-elevated": "mlxcel",
     "--mx-color-text-tertiary": "mlxcel",
     "--mx-color-border-secondary": "mlxcel",
-    "--mx-color-fill-tertiary": "mlxcel",
-    "--mx-color-fill-quaternary": "mlxcel",
-    "--mx-color-accent": "mlxcel",
-    "--mx-color-accent-hover": "mlxcel"
+    "--mx-color-accent": "mlxcel"
   },
   __localTokenLineage: ["neutral","mlxcel"],
   components: {

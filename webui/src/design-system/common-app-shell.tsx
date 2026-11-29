@@ -6,7 +6,7 @@ import { MobileNavToggle } from '@lablup/ui-common/MobileNav';
 import { glyph, Icon, type IconName } from './icons';
 
 /**
- * Below this width the side navigation moves into the mobile drawer: ui-common AppShell's `lg`
+ * Below this width the side navigation moves into the navigation sheet: ui-common AppShell's `lg`
  * breakpoint (1024 px under the neutral theme), which switches to the wide layout at equality.
  */
 export const SHELL_COMPACT_QUERY = '(width < 1024px)';
@@ -16,33 +16,43 @@ export interface ShellFrameProps {
   readonly topBar: React.ReactNode;
   /** The desktop side navigation (`ShellSideNav`); AppShell renders it only above the breakpoint. */
   readonly sideNav: React.ReactNode;
-  /** The compact drawer (`ShellDrawerNav`); AppShell renders it only below the breakpoint. */
-  readonly drawer: React.ReactNode;
-  readonly drawerOpen: boolean;
-  readonly onDrawerOpenChange: (open: boolean) => void;
+  /** The compact navigation sheet (`ShellNavSheet`); AppShell renders it only below the breakpoint. */
+  readonly navSheet: React.ReactNode;
+  readonly navSheetOpen: boolean;
+  readonly onNavSheetOpenChange: (open: boolean) => void;
   readonly children: React.ReactNode;
 }
 
 /**
  * ui-common AppShell: the skip link, the banner and main landmarks, the inline side navigation
- * and the compact drawer. The page scrolls (`height="auto"`) with the bar and the side navigation
- * held in place; the product stylesheets paint them (`variant="section"` keeps AppShell's own
- * backgrounds neutral). The drawer is controlled so the shell can close it from its shortcuts.
+ * and the compact navigation sheet. The shell fills the viewport (`height="fill"`): the main landmark is the
+ * one region that scrolls, so content never passes under the bar, the side navigation or the
+ * status bar, and AppShell makes main a keyboard stop while it overflows. The product stylesheets
+ * paint the chrome (`variant="section"` keeps AppShell's own backgrounds neutral). The sheet is
+ * controlled so the shell can close it from its shortcuts.
  */
 export function ShellFrame(props: ShellFrameProps): React.JSX.Element {
   return (
     <CommonAppShell
       className="app-shell"
-      height="auto"
+      height="fill"
       variant="section"
       contentPadding={0}
       topNav={props.topBar}
       sideNav={props.sideNav}
-      mobileNav={{ breakpoint: 'lg', hasToggle: false, isOpen: props.drawerOpen, onOpenChange: props.onDrawerOpenChange, content: props.drawer }}
+      mobileNav={{ breakpoint: 'lg', hasToggle: false, isOpen: props.navSheetOpen, onOpenChange: props.onNavSheetOpenChange, content: props.navSheet }}
     >
       {props.children}
     </CommonAppShell>
   );
+}
+
+/** The desktop rail: 200 px, or the 64 px icon rail while `isCollapsed`. Controlled, so the shell can store it. */
+export interface ShellNavCollapse {
+  readonly isCollapsed: boolean;
+  readonly onCollapsedChange: (isCollapsed: boolean) => void;
+  /** The localized name of ui-common's built-in collapse button. */
+  readonly buttonLabel: string;
 }
 
 type NavContainerProps = {
@@ -54,19 +64,24 @@ type NavContainerProps = {
   readonly children: React.ReactNode;
 };
 
-/** ui-common SideNav as the desktop navigation landmark, named by `label`. */
-export const ShellSideNav = React.forwardRef<HTMLElement, NavContainerProps>((props, ref) => (
-  <SideNav ref={ref} aria-label={props.label} header={props.header} footer={props.footer} className={props.className} onKeyDown={props.onKeyDown}>
+/**
+ * ui-common SideNav as the desktop navigation landmark, named by `label`. `collapse` is SideNav's
+ * own `collapsible` option in its controlled form: SideNav renders the toggle and the icon-only
+ * rail (each item named by its label, with a tooltip), and `data-collapsed` lets the product
+ * stylesheet size the rail.
+ */
+export const ShellSideNav = React.forwardRef<HTMLElement, NavContainerProps & { readonly collapse?: ShellNavCollapse }>((props, ref) => (
+  <SideNav ref={ref} aria-label={props.label} header={props.header} footer={props.footer} className={props.className} onKeyDown={props.onKeyDown} collapsible={props.collapse ?? false} data-collapsed={props.collapse?.isCollapsed ? 'true' : 'false'}>
     {props.children}
   </SideNav>
 ));
 ShellSideNav.displayName = 'ShellSideNav';
 
 /**
- * The same SideNav in its drawer rendering: a ui-common MobileNav (a native modal dialog that
+ * The same SideNav as the compact navigation sheet (SideNav's `drawer` rendering): a ui-common MobileNav (a native modal dialog that
  * traps focus, closes on Escape and returns focus to its opener) titled by `label`.
  */
-export function ShellDrawerNav(props: Omit<NavContainerProps, 'header'> & { readonly testId?: string; readonly topContent?: React.ReactNode }): React.JSX.Element {
+export function ShellNavSheet(props: Omit<NavContainerProps, 'header'> & { readonly testId?: string; readonly topContent?: React.ReactNode }): React.JSX.Element {
   return (
     <SideNavRenderContext value="drawer">
       <SideNav header={props.label} topContent={props.topContent} footer={props.footer} className={props.className} onKeyDown={props.onKeyDown} data-testid={props.testId}>
@@ -103,7 +118,7 @@ export function ShellNavItem(props: ShellNavItemProps): React.JSX.Element {
   );
 }
 
-/** ui-common MobileNavToggle: renders only below the breakpoint and opens the AppShell drawer. */
+/** ui-common MobileNavToggle: renders only below the breakpoint and opens the navigation sheet. */
 export function ShellMenuToggle(props: { readonly label: string; readonly testId?: string; readonly className?: string }): React.JSX.Element {
   return <MobileNavToggle label={props.label} data-testid={props.testId} className={props.className}><Icon name="menu" /></MobileNavToggle>;
 }

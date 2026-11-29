@@ -2423,6 +2423,41 @@ fn talkie_model_type_is_detected() {
     fs::remove_dir_all(model_dir).unwrap();
 }
 
+#[test]
+fn lille_130m_model_type_is_detected() {
+    // The published `model_type` has a hyphen; the underscore spelling is
+    // accepted too, and `LilleForCausalLM` is not consulted.
+    for (name, model_type) in [
+        ("lille_hyphen", "lille-130m"),
+        ("lille_underscore", "lille_130m"),
+        ("lille_upper", "Lille-130M"),
+    ] {
+        let model_dir = temp_path(name);
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::write(
+            model_dir.join("config.json"),
+            format!(
+                r#"{{
+                    "model_type": "{model_type}",
+                    "architectures": ["LilleForCausalLM"],
+                    "n_embd": 640,
+                    "n_head": 10,
+                    "n_kv_heads": 2,
+                    "n_layer": 24,
+                    "vocab_size": 32768,
+                    "block_size": 512
+                }}"#
+            ),
+        )
+        .unwrap();
+
+        let detected = super::detection::get_model_type(&model_dir).unwrap();
+        assert_eq!(detected, ModelType::Lille130m, "{model_type}");
+
+        fs::remove_dir_all(model_dir).unwrap();
+    }
+}
+
 /// Write `config` to a fresh model dir and detect it.
 fn detect_config(name: &str, config: serde_json::Value) -> ModelType {
     let model_dir = temp_path(name);
@@ -2744,5 +2779,36 @@ fn longcat_flash_sparse_is_detected_with_and_without_model_type() {
     .unwrap();
     let err = super::detection::get_model_type(&model_dir).unwrap_err();
     assert!(err.to_string().contains("model_type"), "{err}");
+    fs::remove_dir_all(model_dir).unwrap();
+}
+
+#[test]
+fn nanbeige_model_type_is_detected() {
+    // Nanbeige4.2 is a Llama-shaped config plus loop fields; detection must
+    // route it to the looped decoder, not to plain Llama.
+    let model_dir = temp_path("nanbeige_text");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        r#"{
+            "model_type": "nanbeige",
+            "architectures": ["NanbeigeForCausalLM"],
+            "hidden_size": 3072,
+            "head_dim": 128,
+            "num_attention_heads": 48,
+            "num_key_value_heads": 8,
+            "num_hidden_layers": 22,
+            "intermediate_size": 10752,
+            "vocab_size": 166144,
+            "num_loops": 2,
+            "loop_loss_weights": [],
+            "enable_depth_attention": null
+        }"#,
+    )
+    .unwrap();
+
+    let detected = super::detection::get_model_type(&model_dir).unwrap();
+    assert_eq!(detected, ModelType::Nanbeige);
+
     fs::remove_dir_all(model_dir).unwrap();
 }

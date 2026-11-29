@@ -3,7 +3,7 @@
 // CUDA patch: preserve float32 precision in random distributions under
 // bf16+fp32 -> bf16 promotion (issues #2958, #2971)
 //
-// Modified from upstream MLX 9f806b3606eaa9f7c807238f6bd465185cd94d6d mlx/random.cpp
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/random.cpp
 //
 // overlays/cuda/mlx/dtype.cpp overrides promote_types(bfloat16, float32) and
 // promote_types(uint32, bfloat16) to return bfloat16 so binary ops in the LLM
@@ -29,6 +29,8 @@
 // CMakeLists.txt; Metal, ROCm, and CPU-only builds compile upstream verbatim.
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <sstream>
 
@@ -41,6 +43,15 @@
 namespace mlx::core::random {
 
 KeySequence::KeySequence(uint64_t seed) : key_(key(seed)) {}
+
+uint64_t KeySequence::default_seed() {
+  static const uint64_t time_seed =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  static std::atomic<uint64_t> count{0};
+  return time_seed + count++;
+}
 
 void KeySequence::seed(uint64_t seed) {
   key_ = key((seed));

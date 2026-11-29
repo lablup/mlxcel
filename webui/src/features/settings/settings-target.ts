@@ -9,6 +9,13 @@ export interface SettingsTarget {
   readonly actions: ReturnType<typeof useWebUiActions>;
   readonly selected: CatalogEntry | null;
   readonly connected: boolean;
+  /**
+   * Signed in. A session that briefly leaves the live phases (a
+   * stale observation, a tab coming back into view) keeps its selector and its next-run profile
+   * mounted, so an open list or an edit in progress survives the blip; only what reads the live
+   * server is replaced by the unavailable banner meanwhile.
+   */
+  readonly signedIn: boolean;
   /** Selection never loads: a model that is not Ready is never observed. */
   readonly readyId: string | null;
   readonly revision: number | null;
@@ -30,6 +37,7 @@ export function useSettingsTarget(): SettingsTarget {
     actions,
     selected,
     connected,
+    signedIn: snapshot.auth.status === 'authenticated',
     readyId,
     revision: readyId === null || selected === null ? null : selected.identity.revision,
     scope: readyId === null ? null : serverDefaultsScope(snapshot, selected),

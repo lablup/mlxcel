@@ -28,9 +28,13 @@ const mocked = vi.hoisted(() => ({ snapshot: null as WebUiSnapshot | null, strea
 vi.mock('../../state', () => ({useWebUi:()=>mocked.snapshot,useWebUiActions:()=>({streamChatCompletions:mocked.stream,selectModel:mocked.select,refreshRuntime:mocked.runtime,loadModel:mocked.load})}));
 let host: HTMLDivElement, root: Root;
 function button(name:string): HTMLButtonElement { const value=Array.from(host.querySelectorAll('button')).find(item=>item.textContent===name);if(!value)throw new Error(`Missing ${name}`);return value; }
+// The draft guard's confirmation: answer it, then let the resolved promise run its action.
+async function answerDiscard(confirm: boolean): Promise<void> { const dialog = document.querySelector('[data-testid="chat-discard-draft-dialog"]'); if (!dialog) throw new Error('Missing discard dialog'); await act(async () => { document.querySelector<HTMLButtonElement>(`[data-testid="chat-discard-draft-dialog-${confirm ? 'confirm' : 'cancel'}"]`)?.click(); }); }
 function input(text:string): HTMLTextAreaElement {const field=host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]');if(!field)throw new Error('Missing composer');act(()=>{Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')?.set?.call(field,text);field.dispatchEvent(new Event('input',{bubbles:true}));});return field;}
 beforeEach(()=>{
  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT',true);replaceConversations([]);
+ HTMLDialogElement.prototype.showModal = function showModal(this: HTMLDialogElement) { this.setAttribute('open', ''); };
+ HTMLDialogElement.prototype.close = function close(this: HTMLDialogElement) { if (!this.hasAttribute('open')) return; this.removeAttribute('open'); this.dispatchEvent(new Event('close')); };
  const entry={...catalog.items[0],lifecycle:{...catalog.items[0].lifecycle,state:'ready'},capabilities:[{task:'chat',phase:'provider_ready',available:true,reason:null}]};
  mocked.snapshot={...initialSnapshot(),auth:{status:'authenticated',tokenPresent:true},bootstrap,connection:'ready',catalog:[entry],selectedModelId:entry.identity.id} as WebUiSnapshot;
  mocked.stream.mockReset();mocked.runtime.mockReset();mocked.runtime.mockResolvedValue({measurements:{}});mocked.load.mockReset();mocked.select.mockReset();
@@ -156,12 +160,18 @@ describe('Chat real component composition',()=>{
    await act(async () => { key(field, { key: 'Enter', metaKey: true }); });
    expect(mocked.stream).not.toHaveBeenCalled();
   });
-  it('starts a new empty conversation with Ctrl+N from the composer on a non-Apple platform, but not mid-composition or with an extra modifier', () => {
+  it('starts a new empty conversation with Ctrl+N from the composer on a non-Apple platform, but not mid-composition or with an extra modifier', async () => {
    renderChat();
    expect(conversationCount).toBe(0);
    input('draft text');
    const first = key(composer(), { key: 'n', ctrlKey: true });
    expect(first.defaultPrevented).toBe(true);
+   // The draft is not discarded silently: Cancel keeps it, Discard starts the conversation.
+   await answerDiscard(false);
+   expect(conversationCount).toBe(0);
+   expect(composer().value).toBe('draft text');
+   key(composer(), { key: 'n', ctrlKey: true });
+   await answerDiscard(true);
    expect(conversationCount).toBe(1);
    expect(composer().value).toBe('');
    key(composer(), { key: 'n', ctrlKey: true, isComposing: true });
@@ -169,7 +179,7 @@ describe('Chat real component composition',()=>{
    key(composer(), { key: 'n', ctrlKey: true, shiftKey: true });
    expect(conversationCount).toBe(1);
   });
-  it('creates with Meta+N but leaves Ctrl+N as the native caret-movement binding on an Apple platform', () => {
+  it('creates with Meta+N but leaves Ctrl+N as the native caret-movement binding on an Apple platform', async () => {
    const platform = vi.spyOn(window.navigator, 'platform', 'get').mockReturnValue('MacIntel');
    try {
     renderChat();
@@ -182,19 +192,22 @@ describe('Chat real component composition',()=>{
     expect(composer().value).toBe('draft text');
     const metaEvent = key(composer(), { key: 'N', metaKey: true });
     expect(metaEvent.defaultPrevented).toBe(true);
+    await answerDiscard(true);
     expect(conversationCount).toBe(1);
     expect(composer().value).toBe('');
    } finally {
     platform.mockRestore();
    }
   });
-  it('ignores a held key repeat for the composer new-conversation shortcut', () => {
+  it('ignores a held key repeat for the composer new-conversation shortcut', async () => {
    renderChat();
    input('draft text');
    key(composer(), { key: 'n', ctrlKey: true, repeat: true });
    expect(conversationCount).toBe(0);
+   expect(document.querySelector('[data-testid="chat-discard-draft-dialog"]')).toBeNull();
    expect(composer().value).toBe('draft text');
    key(composer(), { key: 'n', ctrlKey: true });
+   await answerDiscard(true);
    expect(conversationCount).toBe(1);
   });
   it('consumes a pending request exactly once on mount under StrictMode', () => {
@@ -240,14 +253,23 @@ describe('conversation view', () => {
   HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
   HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); this.dispatchEvent(new Event('close')); };
  });
- it('lists conversations newest first, marks the current one and switches in one click', () => {
+ it('lists conversations newest first, marks the current one and switches in one click, asking before it drops a draft', async () => {
   act(() => replaceConversations([conversation('Older', 1_000), conversation('Newer', 5_000)]));
   expect(titles()).toEqual(['Newer', 'Older']);
   expect(host.querySelector('nav.chat-list-pane')?.getAttribute('aria-label')).toBe(t('en', 'chat.list.label'));
+  // Conversation navigation lives in the list: New conversation heads it.
+  expect(host.querySelector('nav.chat-list-pane')?.contains(button(t('en', 'chat.new_conversation')))).toBe(true);
   expect(host.querySelector('[aria-current="true"]')).toBeNull();
   expect(rows()[1].textContent).toContain(t('en', 'chat.list.no_messages'));
+  act(() => rows()[0].click());
+  expect(heading()).toBe('Newer');
   input('draft text');
   act(() => rows()[1].click());
+  await answerDiscard(false);
+  expect(heading()).toBe('Newer');
+  expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')?.value).toBe('draft text');
+  act(() => rows()[1].click());
+  await answerDiscard(true);
   expect(rows()[1].getAttribute('aria-current')).toBe('true');
   expect(heading()).toBe('Older');
   expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')?.value).toBe('');
@@ -309,55 +331,65 @@ describe('conversation view', () => {
   expect(button(t('en', 'chat.new_conversation')).disabled).toBe(true);
   expect(host.querySelector('[data-testid="chat-list-limit"]')?.textContent).toBe(t('en', 'chat.list.limit'));
  });
- it('lists next-turn overrides in a header badge that opens the settings drawer on the parameters', async () => {
-  expect(host.querySelector('[data-testid="chat-overrides"]')).toBeNull();
+ it('marks the Parameters tool with a dot while overrides or a system prompt differ from the defaults, and says so in its description', async () => {
+  const tool = (): HTMLButtonElement | null => host.querySelector<HTMLButtonElement>('[data-testid="chat-settings-open"]');
+  const description = (): string => document.getElementById(tool()?.getAttribute('aria-describedby') ?? '')?.textContent ?? '';
+  expect(tool()?.getAttribute('aria-label')).toBe(t('en', 'chat.settings.title'));
+  expect(tool()?.closest('.chat-scope-tool')?.hasAttribute('data-changed')).toBe(false);
+  expect(tool()?.hasAttribute('aria-describedby')).toBe(false);
   parameter('seed', '7'); parameter('max_tokens', '64');
-  const badge = host.querySelector<HTMLButtonElement>('[data-testid="chat-overrides"]');
-  expect(badge?.textContent).toBe(t('en', 'chat.overrides', { keys: 'max_tokens, seed' }));
-  await act(async () => badge?.click());
-  expect(host.querySelector('.chat-body')?.hasAttribute('inert')).toBe(true);
-  await frames(6);
-  expect(document.activeElement?.textContent).toBe(t('en', 'chat.params.summary'));
-  expect(document.activeElement?.closest('[data-testid="chat-settings-drawer"]')).not.toBeNull();
- });
- it('falls back focus to the settings control when clearing overrides removes the badge that opened the drawer', async () => {
-  parameter('seed', '7');
-  const badge = host.querySelector<HTMLButtonElement>('[data-testid="chat-overrides"]');
-  await act(async () => badge?.click());
-  await frames(6);
-  expect(document.activeElement?.textContent).toBe(t('en', 'chat.params.summary'));
+  expect(tool()?.closest('.chat-scope-tool')?.hasAttribute('data-changed')).toBe(true);
+  expect(description()).toBe(t('en', 'chat.overrides', { keys: 'max_tokens, seed' }));
+  expect(host.querySelector('[data-testid="chat-overrides"]')?.textContent).toBe(description());
+  // The name never changes with the state.
+  expect(tool()?.getAttribute('aria-label')).toBe(t('en', 'chat.settings.title'));
   await act(async () => button(t('en', 'chat.params.clear')).click());
-  expect(host.querySelector('[data-testid="chat-overrides"]')).toBeNull();
-  // jsdom does not run the browser's inert focus-fixup rule, so drop focus to <body>
-  // the way a real close would once the opener (the overrides badge) is gone from the DOM.
-  act(() => (document.activeElement as HTMLElement | null)?.blur());
-  await act(async () => labelled(t('en', 'common.close')).click());
-  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
-  expect(document.activeElement).toBe(host.querySelector('[data-testid="chat-settings-open"]'));
+  expect(tool()?.closest('.chat-scope-tool')?.hasAttribute('data-changed')).toBe(false);
+  act(() => replaceConversations([conversation('Prompted', 1_000)]));
+  act(() => rows()[0].click());
+  const prompt = Array.from(host.querySelectorAll('[data-testid="chat-settings-drawer"] label')).find((label) => label.textContent?.startsWith(t('en', 'chat.settings.system_prompt')))?.querySelector('textarea');
+  if (!prompt) throw new Error('Missing system prompt');
+  act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(prompt, 'Be brief.'); prompt.dispatchEvent(new Event('input', { bubbles: true })); });
+  expect(description()).toBe(t('en', 'chat.params.changed_system'));
  });
- it('keeps conversation settings, next-turn parameters and local history in one drawer, and no details in the main column', () => {
+ it('names the privacy tool and keeps its dot off while only image inclusion is checked', () => {
+  const tool = (): HTMLButtonElement | null => host.querySelector<HTMLButtonElement>('[data-testid="chat-privacy-open"]');
+  expect(tool()?.getAttribute('aria-label')).toBe(t('en', 'chat.privacy.summary'));
+  expect(tool()?.closest('.chat-scope-tool')?.hasAttribute('data-changed')).toBe(false);
+  // Including images alone saves nothing, so it is no change from memory-only.
+  const images = Array.from(host.querySelectorAll<HTMLInputElement>('[data-testid="chat-privacy-dialog"] input[type="checkbox"]'))[1];
+  act(() => images.click());
+  expect(tool()?.closest('.chat-scope-tool')?.hasAttribute('data-changed')).toBe(false);
+ });
+ it('keeps the system prompt and next-turn parameters in the Parameters dialog, local history in its own dialog, and no drawer or details in the main column', () => {
   act(() => replaceConversations([conversation('Settings', 1_000)]));
   act(() => rows()[0].click());
-  const drawer = host.querySelector('[data-testid="chat-settings-drawer"]');
-  const headings = Array.from(drawer?.querySelectorAll('h3') ?? []).map((item) => item.textContent);
-  expect(headings).toEqual([t('en', 'chat.settings.summary'), t('en', 'chat.params.summary'), t('en', 'chat.privacy.summary')]);
-  expect(drawer?.querySelector('input[type="checkbox"]')).not.toBeNull();
-  expect(Array.from(drawer?.querySelectorAll('label') ?? []).some((label) => label.textContent?.startsWith(t('en', 'chat.settings.system_prompt')))).toBe(true);
-  expect(host.querySelectorAll('.chat-body details')).toHaveLength(0);
-  expect(drawer?.querySelectorAll('details')).toHaveLength(0);
+  const parameters = host.querySelector('dialog[data-testid="chat-settings-drawer"]');
+  const privacy = host.querySelector('dialog[data-testid="chat-privacy-dialog"]');
+  expect(Array.from(parameters?.querySelectorAll('h3') ?? []).map((item) => item.textContent)).toEqual([t('en', 'chat.settings.summary'), t('en', 'chat.params.summary')]);
+  expect(Array.from(parameters?.querySelectorAll('label') ?? []).some((label) => label.textContent?.startsWith(t('en', 'chat.settings.system_prompt')))).toBe(true);
+  expect(parameters?.querySelector('input[type="checkbox"]')).toBeNull();
+  expect(privacy?.querySelector('h2')?.textContent).toBe(t('en', 'chat.privacy.summary'));
+  expect(privacy?.querySelector('input[type="checkbox"]')).not.toBeNull();
+  expect(host.querySelector('.astryx-drawer')).toBeNull();
+  expect(host.querySelectorAll('.chat-panes details')).toHaveLength(0);
+  expect(parameters?.querySelectorAll('details')).toHaveLength(0);
  });
- it('keeps the settings drawer open on an Escape that only ends an IME composition, and closes on a plain Escape', async () => {
-  act(() => replaceConversations([conversation('Drawer', 1_000)]));
+ it('keeps the Parameters dialog open on an Escape that only ends an IME composition, and closes on a plain Escape', async () => {
+  act(() => replaceConversations([conversation('Dialog', 1_000)]));
   act(() => rows()[0].click());
   await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="chat-settings-open"]')?.click());
   await frames();
-  const prompt = Array.from(host.querySelectorAll('[data-testid="chat-settings-drawer"] label')).find((label) => label.textContent?.startsWith(t('en', 'chat.settings.system_prompt')))?.querySelector('textarea');
+  const dialog = host.querySelector<HTMLDialogElement>('dialog[data-testid="chat-settings-drawer"]');
+  expect(dialog?.open).toBe(true);
+  const prompt = Array.from(dialog?.querySelectorAll('label') ?? []).find((label) => label.textContent?.startsWith(t('en', 'chat.settings.system_prompt')))?.querySelector('textarea');
   if (!prompt) throw new Error('Missing system prompt');
   act(() => prompt.focus());
   await act(async () => { key(prompt, { key: 'Escape', isComposing: true }); key(prompt, { key: 'Escape', keyCode: 229 }); });
-  expect(host.querySelector('.chat-body')?.hasAttribute('inert')).toBe(true);
+  expect(dialog?.open).toBe(true);
   await act(async () => { key(prompt, { key: 'Escape' }); });
-  expect(host.querySelector('.chat-body')?.hasAttribute('inert')).toBe(false);
+  expect(dialog?.open).toBe(false);
+  expect(host.querySelector('[data-testid="chat-settings-open"]')?.getAttribute('aria-expanded')).toBe('false');
  });
  it('retries a failed last turn with its stored prompt, in place, without touching the draft', async () => {
   mocked.stream.mockRejectedValueOnce(new Error('disconnect'));
@@ -372,17 +404,81 @@ describe('conversation view', () => {
   expect(host.querySelector('.chat-status')?.getAttribute('data-status')).toBe('complete');
   expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')?.value).toBe('unsent draft');
  });
- it('moves the list into a drawer below 960px that closes on selection', async () => {
+ it('regenerates the last answer in place with the same history, leaving the draft alone', async () => {
+  mocked.stream.mockImplementation(completion);
+  input('First'); await act(async () => button('Send').click());
+  input('Second'); await act(async () => button('Send').click());
+  input('unsent draft');
+  const regenerate = (): HTMLButtonElement[] => Array.from(host.querySelectorAll<HTMLButtonElement>('button')).filter((item) => item.getAttribute('aria-label') === t('en', 'chat.message.regenerate'));
+  expect(regenerate()).toHaveLength(2);
+  await act(async () => regenerate()[1].click());
+  expect(document.querySelector('[data-testid="chat-regenerate-dialog"]')).toBeNull();
+  expect(mocked.stream).toHaveBeenCalledTimes(3);
+  // The same request path and the same history: the first turn, then the second prompt again.
+  expect(mocked.stream.mock.calls[2][1]).toMatchObject({ model: 'alpha', stream: true, messages: [{ role: 'user', content: 'First' }, { role: 'assistant', content: 'Hello' }, { role: 'user', content: 'Second' }] });
+  expect(host.querySelectorAll('article.chat-turn')).toHaveLength(2);
+  expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')?.value).toBe('unsent draft');
+ });
+ it('asks before regenerating an earlier answer, which discards the turns after it', async () => {
+  mocked.stream.mockImplementation(completion);
+  input('First'); await act(async () => button('Send').click());
+  input('Second'); await act(async () => button('Send').click());
+  const regenerate = (): HTMLButtonElement[] => Array.from(host.querySelectorAll<HTMLButtonElement>('button')).filter((item) => item.getAttribute('aria-label') === t('en', 'chat.message.regenerate'));
+  await act(async () => regenerate()[0].click());
+  const dialog = document.querySelector<HTMLDialogElement>('dialog[data-testid="chat-regenerate-dialog"]');
+  expect(dialog?.open).toBe(true);
+  expect(dialog?.textContent).toContain(t('en', 'chat.message.regenerate.confirm.body'));
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="chat-regenerate-dialog-cancel"]')?.click());
+  expect(mocked.stream).toHaveBeenCalledTimes(2);
+  expect(host.querySelectorAll('article.chat-turn')).toHaveLength(2);
+  await act(async () => regenerate()[0].click());
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="chat-regenerate-dialog-confirm"]')?.click());
+  expect(mocked.stream).toHaveBeenCalledTimes(3);
+  expect(mocked.stream.mock.calls[2][1]).toMatchObject({ messages: [{ role: 'user', content: 'First' }] });
+  expect(host.querySelectorAll('article.chat-turn')).toHaveLength(1);
+ });
+ it('notes on the edit confirmation that the unsent draft is replaced', async () => {
+  mocked.stream.mockImplementation(completion);
+  input('First'); await act(async () => button('Send').click());
+  input('draft text');
+  await act(async () => labelled(t('en', 'chat.transcript.edit')).click());
+  const edit = document.querySelector('dialog[data-testid="chat-edit-dialog"]');
+  expect(edit?.textContent).toContain(t('en', 'chat.draft.discard.note'));
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="chat-edit-dialog-cancel"]')?.click());
+ });
+ it('keeps focus on an enabled control when panes switch while a request runs', async () => {
+  vi.stubGlobal('matchMedia', vi.fn((query: string) => ({ matches: query === '(max-width: 960px)', media: query, addEventListener: () => undefined, removeEventListener: () => undefined })));
+  act(() => root.render(<><DefaultsControl/><Chat locale="en"/></>));
+  mocked.stream.mockImplementation(() => new Promise<void>(() => undefined));
+  input('Hello'); await act(async () => button('Send').click());
+  await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="chat-list-open"]')?.click());
+  await frames(2);
+  expect(document.activeElement).toBe(host.querySelector('[data-testid="chat-list-back"]'));
+  await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="chat-list-back"]')?.click());
+  await frames(2);
+  expect(document.activeElement).toBe(button(t('en', 'chat.stop')));
+ });
+ it('shows one pane at a time at 960px and below, switching from the conversation header and on selection', async () => {
   const listeners = new Set<() => void>();
   vi.stubGlobal('matchMedia', vi.fn((query: string) => ({ matches: query === '(max-width: 960px)', media: query, addEventListener: (_: string, listener: () => void) => listeners.add(listener), removeEventListener: (_: string, listener: () => void) => listeners.delete(listener) })));
   act(() => root.render(<><DefaultsControl/><Chat locale="en"/></>));
   act(() => replaceConversations([conversation('Mobile', 1_000)]));
-  expect(host.querySelector('nav.chat-list-pane')).toBeNull();
+  const panes = (): string | null => host.querySelector('.chat-panes')?.getAttribute('data-pane') ?? null;
+  expect(panes()).toBe('conversation');
+  expect(host.querySelector('nav.chat-list-pane')).not.toBeNull();
   await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="chat-list-open"]')?.click());
-  expect(host.querySelector('.chat-body')?.hasAttribute('inert')).toBe(true);
-  expect(host.querySelector('[data-testid="chat-list-drawer"]')?.contains(rows()[0])).toBe(true);
+  expect(panes()).toBe('list');
+  await frames(2);
+  expect(document.activeElement).toBe(button(t('en', 'chat.new_conversation')));
   await act(async () => rows()[0].click());
-  expect(host.querySelector('.chat-body')?.hasAttribute('inert')).toBe(false);
+  expect(panes()).toBe('conversation');
   expect(heading()).toBe('Mobile');
+  await frames(2);
+  expect(document.activeElement).toBe(host.querySelector('textarea[aria-label="Message"]'));
+  await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="chat-list-open"]')?.click());
+  await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="chat-list-back"]')?.click());
+  expect(panes()).toBe('conversation');
+  expect(host.querySelector('[data-testid="chat-list-drawer"]')).toBeNull();
  });
+
 });

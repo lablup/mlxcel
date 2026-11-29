@@ -73,8 +73,11 @@ pub const QMM_TILE_M_ENV: &str = "MLXCEL_QMM_TILE_M";
 /// Upstream MLX Ampere CTA `tile_m` cap, kept on sm_80/sm_90.
 pub const TILE_M_CAP_DEFAULT: i64 = 64;
 
-/// mlxcel's consumer-Blackwell (sm_120/121) CTA `tile_m` cap from issue #637.
-pub const TILE_M_CAP_BLACKWELL: i64 = 128;
+/// Consumer-Blackwell (sm_120/121) CTA `tile_m` cap the tuner sweeps within.
+/// Upstream's 64 since MLX 5a48f9cc: #637's 128 cap was dropped from the
+/// `qmm_sm80` overlay there (#3517), so the tuner must match it, or the
+/// entries it writes would not be found at startup.
+pub const TILE_M_CAP_BLACKWELL: i64 = 64;
 
 /// Smallest CTA `tile_m` `make_cta_tiler` will produce.
 pub const TILE_M_MIN: i64 = 16;

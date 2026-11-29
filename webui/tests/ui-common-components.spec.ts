@@ -87,7 +87,8 @@ test.describe('shared BaseCard', () => {
     await expect(dataCard).toBeFocused();
     expect(await dataCard.evaluate((element) => window.getComputedStyle(element).outlineStyle)).not.toBe('none');
     await expectAxeClean(page);
-    await expect(page.locator('.surface-card.astryx-card')).toHaveCount(1);
+    // The Data tab's cards: the sample table, the sample fixture, the figures and the typed table.
+    await expect(page.locator('.surface-card.astryx-card')).toHaveCount(4);
   });
 });
 
@@ -104,17 +105,18 @@ async function openActivityRuntime(page: Page, width: number): Promise<void> {
   await bootProduct(page, { ...productVariants[0], width, appearance: { ...productVariants[0].appearance, locale: 'en' } });
   await loginWithMockApi(page);
   await page.evaluate(() => { window.location.hash = '#activity'; });
-  await page.getByTestId('activity-page').getByRole('combobox').click();
+  await page.locator('.app-content').getByRole('combobox').click();
   await page.getByRole('option', { name: modelName, exact: true }).click();
-  // The waiting tiles already carry the labels; wait for a measured value.
-  await expect(page.getByTestId('runtime-summary')).toContainText('98,765,432 tokens');
+  // The waiting tiles already carry the labels; wait for a measured value (rounded on the card).
+  await expect(page.getByTestId('runtime-summary')).toContainText('98.8M tokens');
 }
 
 test.describe('shared StatCard', () => {
   for (const width of [390, 1440]) {
     test(`Activity runtime tiles show full labels and values without hover lift at ${width}`, async ({ page }) => {
       await openActivityRuntime(page, width);
-      const tiles = page.getByTestId('runtime-summary').locator('.activity-metric');
+      // The four counter cards; the tokens-per-second card leads the row.
+      const tiles = page.getByTestId('runtime-summary').locator('.activity-metric:not(.activity-metric--rate)');
       await expect(tiles).toHaveCount(4);
       const report = await tiles.evaluateAll((elements) => elements.map((tile) => {
         const leaves = Array.from(tile.querySelectorAll<HTMLElement>('*')).filter((node) => node.childElementCount === 0 && (node.textContent ?? '').trim() !== '');
@@ -124,7 +126,7 @@ test.describe('shared StatCard', () => {
           transformed: leaves.filter((node) => window.getComputedStyle(node).textTransform !== 'none').map((node) => node.textContent),
         };
       }));
-      for (const [index, [label, value]] of [['Active requests', '2 requests'], ['Total completed requests', '1,234,567 requests'], ['Total completion tokens', '98,765,432 tokens'], ['Queued requests', '0 requests']].entries()) {
+      for (const [index, [label, value]] of [['Active requests', '2 requests'], ['Total completed requests', '1.2M requests'], ['Total completion tokens', '98.8M tokens'], ['Queued requests', '0 requests']].entries()) {
         expect(report[index].text).toContain(label);
         expect(report[index].text).toContain(value);
         expect(report[index].clipped).toEqual([]);
@@ -134,7 +136,11 @@ test.describe('shared StatCard', () => {
       await expect(tiles.first()).toHaveCSS('transform', 'none');
       expect(await horizontalOverflow(page)).toBeLessThanOrEqual(1);
       await expectAxeClean(page);
-      await expect(page.getByTestId('runtime-summary').locator('.activity-metric.uic-stat-card')).toHaveCount(4);
+      await expect(page.getByTestId('runtime-summary').locator('.activity-metric.uic-stat-card')).toHaveCount(5);
+      // The exact values are in the details disclosure.
+      await page.locator('details.activity-measurement-details > summary').click();
+      await expect(page.locator('.activity-measurements')).toContainText('98,765,432 tokens');
+      await expect(page.locator('.activity-measurements')).toContainText('1,234,567 requests');
     });
   }
 });
@@ -169,7 +175,7 @@ test.describe('shared SmoothHeight', () => {
       await bootProduct(page, { ...productVariants[0], width, appearance: { ...productVariants[0].appearance, locale: 'en' } });
       await loginWithMockApi(page);
       await page.evaluate(() => { window.location.hash = '#activity'; });
-      const list = page.locator('ol.activity-operations');
+      const list = page.locator('.activity-operations');
       await expect(list).toContainText(text('activity.state.running'));
       const controls = list.locator('summary, button:not([disabled]), a[href]');
       const count = await controls.count();
@@ -213,7 +219,7 @@ test.describe('shared Badge', () => {
         expect((await row.boundingBox())?.height ?? 0).toBeLessThanOrEqual(48);
         expect(await tasks.evaluateAll((nodes) => nodes.filter((node) => window.getComputedStyle(node).textTransform !== 'none').length)).toBe(0);
       } else {
-        // Narrow: tasks, size and quantization give way to the inspector; name, state and actions stay.
+        // Narrow: tasks, size and quantization give way to the detail dialog; name, state and actions stay.
         await expect(row.locator('td.models-col-tasks')).toBeHidden();
         await expect(row.locator('td.models-col-quantization')).toBeHidden();
         await expect(row.locator('.models-name-state .ds-status')).toBeVisible();

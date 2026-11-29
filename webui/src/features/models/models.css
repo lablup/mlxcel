@@ -5,35 +5,46 @@
   grid-template-columns: minmax(0, 1fr);
   gap: var(--mx-gap-4, 16px);
 }
-/* The wrapper that goes inert behind the inspector drawer adds no box: its children stay
-   the stack's grid items, with the stack's gap between them. */
-.models-library > .models-page {
-  display: contents;
-}
-.models-library > *,
-.models-library > .models-page > * {
+.models-library > * {
   min-width: 0;
   max-width: 100%;
 }
-.models-layout {
+/* The list page's top: the summary line, the notices and the toolbar, over the list. It stays
+   in place while the main landmark scrolls the list under it, where the viewport is tall enough
+   for that not to crowd the rows out (the compact layout and short windows scroll it away). */
+.models-library .models-top {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(260px, 320px);
-  gap: var(--mx-gap-6, 24px);
-  align-items: start;
-}
-.models-layout:not(:has(.ds-inspector)) {
   grid-template-columns: minmax(0, 1fr);
-}
-.models-layout > * {
+  gap: var(--mx-gap-3, 12px);
   min-width: 0;
 }
-/* Below 1100 px the inspector is a drawer (useWideInspector matches min-width: 1100px). */
-@media (width < 1100px) {
-  .models-layout {
-    grid-template-columns: minmax(0, 1fr);
+@media (min-width: 1024px) and (min-height: 640px) {
+  .models-library .models-top {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    padding-block: var(--mx-padding-2, 8px);
+    background: var(--color-background-body);
   }
 }
-
+.models-library .models-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mx-gap-3, 12px);
+}
+.models-library .models-error-details {
+  flex: 1 1 12rem;
+  min-width: 0;
+  color: var(--color-text-primary);
+}
+.models-library .models-error-details summary {
+  cursor: pointer;
+  min-height: 24px;
+}
+.models-library .models-error-details p {
+  margin: var(--mx-gap-1, 4px) 0 0;
+}
 .models-library .models-toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -42,9 +53,6 @@
 }
 .models-toolbar > .ds-field {
   flex: 1 1 150px;
-}
-.models-library .models-pending {
-  margin: 0;
 }
 
 /* The list: one line per row. Cells never wrap; the Actions column is fixed and the others share
@@ -62,7 +70,7 @@
 .models-library .models-table th {
   text-transform: none;
   letter-spacing: normal;
-  font-size: 0.8rem;
+  font-size: var(--text-supporting-size);
 }
 .models-library .models-name {
   display: flex;
@@ -130,9 +138,9 @@
 .models-library .models-selected {
   background: var(--color-overlay-hover);
 }
-/* Columns give way as the list narrows, and the inspector keeps everything they held: tasks
+/* Columns give way as the list narrows, and the detail dialog keeps everything they held: tasks
    first, then quantization and size, then the State column, whose badge moves under the name.
-   A download row has no inspector, so its progress moves under its name with the Size column.
+   A download row has no detail dialog, so its progress moves under its name with the Size column.
    The fallbacks are display: none until then, so one progress bar and one state are ever exposed.
    A column that gives way keeps its slot in the fixed table layout at zero width and hidden:
    with display: none, the loading and empty rows' full-width cell would hand its slot a share. */
@@ -205,46 +213,40 @@
   outline-offset: 2px;
 }
 
-/* Inspector: pane and drawer share the body. */
-.models-library .ds-inspector {
-  position: static;
-  width: auto;
+/* The detail dialog: a long or CJK model name wraps in the title instead of widening the dialog. */
+.models-library .ds-dialog:has(.models-detail) .ds-dialog__header h2 {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
-.models-inspector {
+.models-detail {
   display: grid;
   gap: var(--mx-gap-3, 12px);
   min-width: 0;
 }
-.models-inspector h3,
-.models-inspector h4,
-.models-inspector h5 {
-  margin: 0;
+.models-detail > .ds-status-wrap {
+  justify-self: start;
+}
+.models-detail h3 {
+  margin: var(--mx-gap-2, 8px) 0 0;
+  font-size: var(--text-supporting-size, 0.9rem);
   overflow-wrap: anywhere;
 }
-.models-inspector h4 {
-  margin-top: var(--mx-gap-2, 8px);
-  font-size: 0.95rem;
-}
-.models-inspector h5 {
-  margin-top: var(--mx-gap-2, 8px);
-  font-size: 0.9rem;
-}
-.models-inspector .models-overview {
+.models-detail .models-overview {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 4px 12px;
   margin: 0;
 }
-.models-inspector .models-overview dt {
+.models-detail .models-overview dt {
   color: var(--color-text-secondary);
-  font-size: 0.85rem;
+  font-size: var(--text-supporting-size);
 }
-.models-inspector .models-overview dd {
+.models-detail .models-overview dd {
   margin: 0;
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.models-inspector .models-capabilities {
+.models-detail .models-capabilities {
   display: flex;
   flex-wrap: wrap;
   gap: var(--mx-gap-1, 4px);
@@ -252,37 +254,37 @@
   padding: 0;
   list-style: none;
 }
-.models-inspector .models-details summary {
+.models-detail .models-details summary {
   cursor: pointer;
   min-height: 24px;
   padding-block: 8px;
   font-weight: 650;
 }
-.models-inspector .models-details-body {
+.models-detail .models-details-body {
   display: grid;
   gap: var(--mx-gap-2, 8px);
   min-width: 0;
 }
-.models-inspector .models-details-body p,
-.models-inspector .models-details-body ul {
+.models-detail .models-details-body p,
+.models-detail .models-details-body ul {
   margin: 0;
 }
 .models-library .models-wrap,
 .models-library pre,
-.models-library code,
-.ds-drawer .models-wrap,
-.ds-drawer .models-inspector pre,
-.ds-drawer .models-inspector code {
+.models-library code {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.models-library .button-row,
-.ds-drawer .models-inspector .button-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+/* The add dialog's form: the same rhythm as the dialog body it sits in. */
+.models-library .models-add-form {
+  display: grid;
+  gap: var(--mx-gap-3, 12px);
+  min-width: 0;
 }
-.models-inspector [data-testid="models-pending-profile"] a {
+.models-library .models-add-form :is(p, ul, pre) {
+  margin: 0;
+}
+.models-detail [data-testid="models-pending-profile"] a {
   display: inline-block;
   min-height: 24px;
   padding-block: 2px;
@@ -291,4 +293,7 @@
   margin: 0;
   padding-left: var(--mx-padding-6, 20px);
   overflow-wrap: anywhere;
+}
+.models-detail-actions {
+  display: contents;
 }

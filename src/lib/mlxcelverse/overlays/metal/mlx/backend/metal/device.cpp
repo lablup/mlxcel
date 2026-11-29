@@ -1,7 +1,7 @@
 // Copyright © 2023-2024 Apple Inc.
 // Patched by mlxcel: a runtime override for the per-command-buffer input
-// budget. Synced to upstream 9f806b36.
-// Modified from upstream MLX 9f806b3606eaa9f7c807238f6bd465185cd94d6d mlx/backend/metal/device.cpp
+// budget. Synced to upstream 5a48f9cc.
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/metal/device.cpp
 // The delta is three hunks: the <atomic> include below, the override read in
 // `CommandEncoder::needs_commit`, and the two bridge entry points
 // `mlxcel_set_mb_per_buffer_override()` /
@@ -942,6 +942,12 @@ MTL::Library* Device::get_library(
   std::unique_lock wlock(library_mtx_);
   if (auto it = library_map_.find(name); it != library_map_.end()) {
     return it->second.get();
+  }
+
+  if (!config::get("MLX_METAL_RUNTIME_COMPILE", 1)) {
+    throw std::runtime_error(
+        "[metal::Device] Library " + name +
+        " is not loaded and runtime compilation is disabled.");
   }
 
   auto mtl_lib = build_library_(builder(), compile_options);

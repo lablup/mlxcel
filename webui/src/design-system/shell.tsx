@@ -1,11 +1,15 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 // The first bundle imports seam modules directly, not the primitives barrel (see primitives.tsx).
-import { Button, IconButton, StatusBadge } from './common-adapters';
-import { SHELL_COMPACT_QUERY, ShellDrawerNav, ShellFrame, ShellMenuToggle, ShellNavItem, ShellSideNav } from './common-app-shell';
+import { IconButton } from './common-adapters';
+import { SHELL_COMPACT_QUERY, ShellFrame, ShellMenuToggle, ShellNavItem, ShellNavSheet, ShellSideNav } from './common-app-shell';
 import { PageLayout } from './common-layout';
+import { PageHeaderSlotContext, type PageHeaderSlot } from './shell-header';
+import { STATUS_BAR_MODEL_LIMIT, StatusBar, type ShellLoadedModel, type ShellReachability, type ShellThroughput, type StatusBarStrings } from './status-bar';
 import type { StringKey, Locale } from '../i18n/catalog';
-import type { ConnectionPhase, ModelId, ModelLifecycleState } from '../api/types';
+import type { ConnectionPhase, ModelId } from '../api/types';
 import { t, testId } from '../i18n/catalog';
+
+export type { ShellLoadedModel, ShellReachability, ShellThroughput } from './status-bar';
 
 export type RouteId = 'models' | 'chat' | 'activity' | 'settings' | 'gallery';
 
@@ -18,15 +22,6 @@ export const navItems: NavItem[] = [
   { id: 'settings', key: 'nav.settings', icon: 'settings' },
 ];
 
-/** A model the server holds, as the toolbar shows it. App maps catalog entries to this, so the shell imports neither the provider nor the catalog. */
-export interface ShellLoadedModel {
-  readonly id: ModelId;
-  readonly name: string;
-  readonly state: ModelLifecycleState;
-  /** The localized lifecycle label for `state`. */
-  readonly stateLabel: string;
-}
-
 /** The sidebar footer: the connection summary, plus internal identifiers kept in a collapsed disclosure (null before bootstrap). */
 export interface ShellConnection {
   readonly label: string;
@@ -35,9 +30,6 @@ export interface ShellConnection {
   /** The provider summary (backend, build, phase, catalog and operation counts, snapshot); shown only inside the disclosure. */
   readonly summary?: string | null;
 }
-
-/** Chips shown before the rest collapse into a "+n" chip that opens the command palette. */
-export const TOOLBAR_CHIP_LIMIT = 3;
 
 /** One keyboard shortcut as the help dialog lists it. `keys` are symbols, not translated. */
 export interface GlobalShortcut {
@@ -50,7 +42,7 @@ export interface GlobalShortcut {
 /**
  * The single source for the help dialog. Cmd/Ctrl+K, Cmd/Ctrl+N and ? are handled by
  * AppShell below; Cmd/Ctrl+Enter (and Cmd/Ctrl+N again) by the chat composer; Esc by
- * Dialog and Drawer; [ and ] by the sidebar. Add an entry here when a handler changes.
+ * Dialog and the navigation sheet; [ and ] by the sidebar. Add an entry here when a handler changes.
  */
 export const globalShortcuts: ReadonlyArray<GlobalShortcut> = [
   { id: 'command', keys: ['⌘/Ctrl', 'K'], separator: '+', key: 'help.shortcut.command' },
@@ -69,18 +61,22 @@ export interface AppShellProps {
   readonly onHelp: () => void;
   /** Cmd/Ctrl+N outside edit fields and dialogs. */
   readonly onNewChat: () => void;
-  /** A loaded-model chip was activated; App selects it and opens Models. */
+  /** A running model in the status bar was activated; App selects it and opens Models. */
   readonly onOpenModel: (id: ModelId) => void;
   readonly children: React.ReactNode;
-  readonly inspector?: React.ReactNode;
   /**
-   * The server's loaded models in display order (never the browser's selection). `null` means
-   * the shell does not know them (signed out, or no catalog snapshot yet), and the toolbar says
-   * so instead of claiming that nothing is loaded; an empty array means none is loaded.
+   * The server's running models in display order (never the browser's selection). `null` means
+   * the shell does not know them (signed out, or no catalog snapshot yet), and the status bar says
+   * so instead of claiming that nothing is running; an empty array means none is running.
    */
   readonly loadedModels: ReadonlyArray<ShellLoadedModel> | null;
+  readonly throughput: ShellThroughput;
+  readonly reachability: ShellReachability;
   readonly connection: ShellConnection;
   readonly sessionAction?: React.ReactNode;
+  /** The desktop sidebar as its icon rail; stored in the appearance preferences by App. */
+  readonly sidebarCollapsed: boolean;
+  readonly onSidebarCollapsedChange: (collapsed: boolean) => void;
 }
 
 export function AppShell(props: AppShellProps): React.JSX.Element {
@@ -89,6 +85,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   const onHelpRef = useRef(props.onHelp);
   const onNewChatRef = useRef(props.onNewChat);
   const [navOpen, setNavOpen] = useState(false);
+  const [pageSlotElement, setPageSlotElement] = useState<HTMLDivElement | null>(null);
   useEffect(() => {
     onCommandRef.current = props.onCommand;
     onHelpRef.current = props.onHelp;
@@ -98,7 +95,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
     const handleKeyDown = (event: KeyboardEvent): void => {
       const target = event.target;
       const editable = target instanceof HTMLElement && (target.isContentEditable || Boolean(target.closest('[role="combobox"], [role="listbox"]')) || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
-      // The navigation drawer and the product dialogs are native modal dialogs; match the ARIA form too.
+      // The navigation sheet and the product dialogs are native modal dialogs; match the ARIA form too.
       const inModal = target instanceof HTMLElement && Boolean(target.closest('dialog[open], [role="dialog"][aria-modal="true"]'));
       if (event.isComposing || event.altKey || editable || inModal) return;
       const command = event.metaKey || event.ctrlKey;
@@ -127,7 +124,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   }, []);
   useEffect(() => {
     if (!navOpen || typeof window.matchMedia !== 'function') return;
-    // The drawer exists only below the AppShell breakpoint. Widening past it unmounts the drawer
+    // The navigation sheet exists only below the AppShell breakpoint. Widening past it unmounts the sheet
     // (its modal dialog closes and focus falls to <body>) and mounts the desktop side navigation:
     // close the state and move focus to the current route's link there.
     const compact = window.matchMedia(SHELL_COMPACT_QUERY);
@@ -167,84 +164,67 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   const items = navItems.map((item) => (
     <ShellNavItem key={item.id} label={t(props.locale, item.key)} icon={item.icon} href={`#${item.id}`} isSelected={props.route === item.id} testId={testId(item.key)} onSelect={() => handleRoute(item.id)} />
   ));
+  const models = props.loadedModels;
+  const modelsStatus: StatusBarStrings['modelsStatus'] = models === null
+    ? { text: t(props.locale, 'toolbar.loaded.unknown'), testId: testId('toolbar.loaded.unknown') }
+    : models.length === 0
+      ? { text: t(props.locale, 'toolbar.loaded.none'), testId: testId('toolbar.loaded.none'), action: props.route === 'models' ? undefined : { label: t(props.locale, 'status.models.open'), onAction: () => handleRoute('models') } }
+      : null;
+  const hidden = Math.max(0, (models?.length ?? 0) - STATUS_BAR_MODEL_LIMIT);
+  const statusStrings: StatusBarStrings = {
+    label: t(props.locale, 'status.label'),
+    modelsLabel: t(props.locale, 'toolbar.loaded.label'),
+    modelsStatus,
+    count: t(props.locale, 'toolbar.loaded.count', { count: String(models?.length ?? 0) }),
+    countTestId: testId('toolbar.loaded.count'),
+    more: t(props.locale, 'toolbar.loaded.more', { count: String(hidden) }),
+    moreLabel: t(props.locale, 'toolbar.loaded.more_label', { count: String(hidden) }),
+    moreTestId: testId('toolbar.loaded.more'),
+  };
+  const pageSlot = useMemo<PageHeaderSlot>(() => ({ element: pageSlotElement, moreLabel: t(props.locale, 'header.more') }), [pageSlotElement, props.locale]);
+  // The header replaces the glass toolbar: the route's title and actions (sent here by its
+  // PageHeader) between the compact menu toggle and the shell's own actions. `material-glass`
+  // keeps the chrome translucent in the glass family; styles.css paints it opaque in the mlxcel family.
   const topBar = (
-    <div className="app-toolbar material-glass">
+    <div className="app-header material-glass">
       <ShellMenuToggle label={t(props.locale, 'toolbar.menu')} testId={testId('toolbar.menu')} className="ds-icon-button mobile-menu-button" />
-      <BrandMark locale={props.locale} className="brand-mark toolbar-brand" onHome={() => handleRoute('models')} />
-      <div className="toolbar-title">
-        <p id="app-title" title={t(props.locale, 'app.title')} data-testid={testId('app.title')}>{t(props.locale, 'app.title')}</p>
-        <span title={t(props.locale, 'app.subtitle')} data-testid={testId('app.subtitle')}>{t(props.locale, 'app.subtitle')}</span>
-      </div>
-      <LoadedModels locale={props.locale} models={props.loadedModels} onOpenModel={props.onOpenModel} onMore={props.onCommand} />
-      <div className="toolbar-actions">
+      <div className="app-header-page" ref={setPageSlotElement} />
+      <div className="app-header-actions">
         {props.sessionAction}
         <IconButton label={t(props.locale, 'toolbar.command')} icon="command" onClick={props.onCommand} data-testid={testId('toolbar.command')} />
         <IconButton label={t(props.locale, 'toolbar.help')} icon="help" onClick={props.onHelp} data-testid={testId('toolbar.help')} />
       </div>
     </div>
   );
+  const brand = <BrandMark locale={props.locale} onHome={() => handleRoute('models')} />;
   return (
-    <ShellFrame
-      topBar={topBar}
-      sideNav={<ShellSideNav ref={sidebarRef} label={t(props.locale, 'nav.primary')} footer={<ConnectionFooter locale={props.locale} connection={props.connection} />} className="app-sidebar desktop-sidebar material-glass" onKeyDown={handleNavKey}>{items}</ShellSideNav>}
-      drawer={<ShellDrawerNav label={t(props.locale, 'nav.primary')} topContent={<BrandMark locale={props.locale} onHome={() => handleRoute('models')} />} footer={<ConnectionFooter locale={props.locale} connection={props.connection} />} className="app-sidebar sheet-sidebar" testId="mobile-nav-sheet" onKeyDown={handleNavKey}>{items}</ShellDrawerNav>}
-      drawerOpen={navOpen}
-      onDrawerOpenChange={setNavOpen}
-    >
-      {/* AppShell's main landmark is a role="main" div, so a route's <header> (the PageHeader) would
-          map to a banner; an unnamed <section> scopes it back to a plain header and adds no landmark. */}
-      <section className={`app-content-grid ${props.inspector ? 'has-inspector' : ''}`.trim()}>
-        <PageLayout className="app-content">{props.children}</PageLayout>
-        {props.inspector}
-      </section>
-    </ShellFrame>
+    <PageHeaderSlotContext value={pageSlot}>
+      <ShellFrame
+        topBar={topBar}
+        sideNav={<ShellSideNav ref={sidebarRef} label={t(props.locale, 'nav.primary')} header={brand} footer={<ConnectionFooter locale={props.locale} connection={props.connection} />} className="app-sidebar desktop-sidebar material-glass" onKeyDown={handleNavKey} collapse={{ isCollapsed: props.sidebarCollapsed, onCollapsedChange: props.onSidebarCollapsedChange, buttonLabel: t(props.locale, props.sidebarCollapsed ? 'nav.expand' : 'nav.collapse') }}>{items}</ShellSideNav>}
+        navSheet={<ShellNavSheet label={t(props.locale, 'nav.primary')} topContent={brand} footer={<ConnectionFooter locale={props.locale} connection={props.connection} />} className="app-sidebar sheet-sidebar" testId="mobile-nav-sheet" onKeyDown={handleNavKey}>{items}</ShellNavSheet>}
+        navSheetOpen={navOpen}
+        onNavSheetOpenChange={setNavOpen}
+      >
+        {/* AppShell's main landmark is a role="main" div, so a route's <header> would map to a
+            banner; an unnamed <section> scopes it back to a plain header and adds no landmark. */}
+        <section className="app-content-grid">
+          <PageLayout className="app-content">{props.children}</PageLayout>
+        </section>
+      </ShellFrame>
+      <StatusBar strings={statusStrings} models={models} throughput={props.throughput} reachability={props.reachability} onOpenModel={props.onOpenModel} onMore={props.onCommand} />
+    </PageHeaderSlotContext>
   );
 }
 
-// The server's loaded models: a count and up to TOOLBAR_CHIP_LIMIT chips, then a "+n"
-// chip that opens the command palette, whose empty query lists every loaded model. A chip
-// only selects and inspects; it never loads or unloads. Its accessible name is its
-// visible text (name and lifecycle), so it takes no aria-label (WCAG 2.5.3). Unknown
-// (null) and none loaded (empty) are different claims, so each has its own text.
-function LoadedModels(props: { locale: Locale; models: ReadonlyArray<ShellLoadedModel> | null; onOpenModel: (id: ModelId) => void; onMore: () => void }): React.JSX.Element {
-  const models = props.models ?? [];
-  const shown = models.slice(0, TOOLBAR_CHIP_LIMIT);
-  const hidden = models.length - shown.length;
-  const status = props.models === null ? 'toolbar.loaded.unknown' : models.length === 0 ? 'toolbar.loaded.none' : null;
-  return (
-    <div className="toolbar-loaded" role="group" aria-label={t(props.locale, 'toolbar.loaded.label')} data-testid={testId('toolbar.loaded.label')} onFocus={revealFocusedChip}>
-      {status !== null ? <span className="toolbar-loaded-count" data-testid={testId(status)}>{t(props.locale, status)}</span> : <>
-        <span className="toolbar-loaded-count" data-testid={testId('toolbar.loaded.count')}>{t(props.locale, 'toolbar.loaded.count', { count: String(models.length) })}</span>
-        {shown.map((model) => (
-          <Button key={model.id} tone="ghost" className="toolbar-chip" title={model.name} data-testid="toolbar-loaded-chip" onClick={() => props.onOpenModel(model.id)}>
-            <span className="toolbar-chip-content">
-              <span className="truncate">{model.name}</span>{' '}
-              <StatusBadge state={model.state} appearance="inline">{model.stateLabel}</StatusBadge>
-            </span>
-          </Button>
-        ))}
-        {hidden > 0 ? <Button tone="ghost" className="toolbar-chip toolbar-chip-more" aria-label={t(props.locale, 'toolbar.loaded.more_label', { count: String(hidden) })} data-testid={testId('toolbar.loaded.more')} onClick={props.onMore}>{t(props.locale, 'toolbar.loaded.more', { count: String(hidden) })}</Button> : null}
-      </>}
-    </div>
-  );
-}
-
-// Below 960 px the chip row scrolls sideways. Chromium's own focus scrolling leaves an element
-// that is already partly visible where it is, so a keyboard-focused chip half past the row's
-// edge stays clipped; scroll it fully into view. Pointer focus is left alone, so a chip never
-// moves between mousedown and mouseup.
-function revealFocusedChip(event: React.FocusEvent<HTMLDivElement>): void {
-  const target = event.target;
-  if (target instanceof HTMLElement && typeof target.scrollIntoView === 'function' && target.matches(':focus-visible')) target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-}
-
-// The product mark, a link home: in the bar beside the side navigation, and at the top of the
-// compact drawer (the bar hides its copy there). Neither copy carries a test id.
+// The product mark, a link home named by the application title: at the top of the side navigation
+// and at the top of the compact navigation sheet. AppShell renders one or the other, never both. The
+// collapsed rail shows the monogram and hides the name visually only, so the link keeps its name.
 function BrandMark(props: { locale: Locale; onHome: () => void; className?: string }): React.JSX.Element {
-  return <a className={props.className ?? 'brand-mark'} href="#models" aria-label={t(props.locale, 'nav.home')} onClick={(event) => { event.preventDefault(); props.onHome(); }}><span className="brand-symbol" aria-hidden="true" /><span className="brand-name">mlxcel</span></a>;
+  return <a className={props.className ?? 'brand-mark'} href="#models" title={t(props.locale, 'nav.home')} onClick={(event) => { event.preventDefault(); props.onHome(); }}><span className="brand-symbol" aria-hidden="true" /><span className="brand-name" title={t(props.locale, 'app.subtitle')} data-testid={testId('app.title')}>{t(props.locale, 'app.title')}</span></a>;
 }
 
-// AppShell renders the side navigation above its breakpoint and the drawer below it, never both,
+// AppShell renders the side navigation above its breakpoint and the navigation sheet below it, never both,
 // so the one footer on the page carries the test ids.
 function ConnectionFooter(props: { locale: Locale; connection: ShellConnection }): React.JSX.Element {
   return (

@@ -2,7 +2,7 @@
 // The conversation's messages: each turn is a user message (inline-end) and an assistant
 // message (inline-start), in the one scrolling region of the conversation pane.
 import React, { memo, useCallback, useEffect, useId, useRef, useState } from 'react';
-import { Badge, Button, IconButton } from '../../design-system/primitives';
+import { ActionMenu, Badge, Button, IconButton } from '../../design-system/primitives';
 import { t, type Locale, type StringKey } from '../../i18n/catalog';
 import type { ChatTurn } from './history';
 import { SafeMarkdown } from './markdown';
@@ -21,6 +21,13 @@ const STATUS_KEYS: Record<ChatTurn['status'], StringKey> = {
 /** Retry is offered only on a conversation's last turn, and only when it did not finish cleanly. */
 export function canRetry(turn: ChatTurn, last: boolean): boolean {
   return last && (turn.status === 'error' || turn.status === 'interrupted');
+}
+/**
+ * Every assistant turn that is not streaming can run again with the history before it. On the
+ * last turn that did not finish cleanly the same action is named Retry; elsewhere Regenerate.
+ */
+export function canRegenerate(turn: ChatTurn): boolean {
+  return turn.status !== 'streaming';
 }
 
 function Clock({ at, locale }: { at: number; locale: Locale }): React.JSX.Element | null {
@@ -45,7 +52,8 @@ function useCopy(): [StringKey | null, (text: string, done: StringKey, failed: S
   return [status, copy];
 }
 
-function UserMessage({ turn, index, busy, locale, onEdit }: { turn: ChatTurn; index: number; busy: boolean; locale: Locale; onEdit: (index: number) => void }): React.JSX.Element {
+// One action bar per message: copy, the message's own action, then its overflow menu.
+function UserMessage({ turn, index, busy, locale, onEdit, onReuse }: { turn: ChatTurn; index: number; busy: boolean; locale: Locale; onEdit: (index: number) => void; onReuse: (index: number) => void }): React.JSX.Element {
   const [copyStatus, copy] = useCopy();
   return <div className="chat-message chat-message--user" data-role="user">
     <div className="chat-message-meta"><span className="chat-role">{t(locale, 'chat.message.you')}</span><Clock at={turn.startedAt} locale={locale} /></div>
@@ -57,13 +65,14 @@ function UserMessage({ turn, index, busy, locale, onEdit }: { turn: ChatTurn; in
       <div className="chat-message-actions" role="group" aria-label={t(locale, 'chat.message.prompt_actions')}>
         <IconButton label={t(locale, 'chat.message.copy_prompt')} icon="copy" onClick={() => copy(turn.prompt, 'chat.message.copied_prompt', 'chat.message.copy_prompt_failed')} />
         <IconButton label={t(locale, 'chat.transcript.edit')} icon="edit" disabled={busy} onClick={() => onEdit(index)} />
+        <ActionMenu label={t(locale, 'chat.message.more_prompt')} actions={[{ id: 'reuse', label: t(locale, 'chat.message.reuse_prompt'), disabled: busy, onSelect: () => onReuse(index) }]} />
       </div>
       <span className="chat-copy-status" role="status">{copyStatus === null ? '' : t(locale, copyStatus)}</span>
     </div>
   </div>;
 }
 
-function AssistantMessage({ turn, last, busy, canSend, locale, onRetry }: { turn: ChatTurn; last: boolean; busy: boolean; canSend: boolean; locale: Locale; onRetry: (turnId: string) => void }): React.JSX.Element {
+function AssistantMessage({ turn, last, busy, canSend, locale, onRegenerate }: { turn: ChatTurn; last: boolean; busy: boolean; canSend: boolean; locale: Locale; onRegenerate: (turnId: string) => void }): React.JSX.Element {
   const [copyStatus, copy] = useCopy();
   const [details, setDetails] = useState(false);
   const detailsId = useId();
@@ -80,7 +89,7 @@ function AssistantMessage({ turn, last, busy, canSend, locale, onRetry }: { turn
     <div className="chat-bubble chat-bubble--assistant">
       {turn.reasoning ? <details className="chat-reasoning"><summary>{streaming && !turn.content ? t(locale, 'chat.transcript.reasoning_thinking') : t(locale, 'chat.reasoning')}</summary><p className="chat-reasoning-text">{turn.reasoning}</p></details> : null}
       {streaming && !turn.content ? <p className="chat-waiting">{turn.reasoning ? t(locale, 'chat.transcript.thinking') : t(locale, 'chat.transcript.waiting')}</p> : null}
-      <SafeMarkdown text={turn.content} streaming={streaming} />
+      <SafeMarkdown text={turn.content} streaming={streaming} locale={locale} />
       {turn.tools.map((tool) => {
         const name = tool.name || t(locale, 'chat.transcript.tool_name_pending');
         return <div key={tool.index} className="chat-tool" role="group" aria-label={t(locale, 'chat.transcript.tool_call', { name })}>
@@ -93,12 +102,12 @@ function AssistantMessage({ turn, last, busy, canSend, locale, onRetry }: { turn
     <div className="chat-message-tools">
       <div className="chat-message-actions" role="group" aria-label={t(locale, 'chat.message.response_actions')}>
         <IconButton label={t(locale, 'chat.transcript.copy')} icon="copy" onClick={() => copy(turn.content, 'chat.transcript.copied', 'chat.transcript.copy_failed')} />
-        {canRetry(turn, last) ? <IconButton label={t(locale, 'chat.message.retry')} icon="retry" disabled={busy || !canSend} onClick={() => onRetry(turn.id)} /> : null}
-        <IconButton label={t(locale, 'chat.transcript.details')} icon="details" aria-expanded={details} aria-controls={detailsId} onClick={() => setDetails(!details)} />
+        {canRegenerate(turn) ? <IconButton label={t(locale, canRetry(turn, last) ? 'chat.message.retry' : 'chat.message.regenerate')} icon="retry" disabled={busy || !canSend} onClick={() => onRegenerate(turn.id)} /> : null}
+        <ActionMenu label={t(locale, 'chat.message.more_response')} actions={[{ id: 'details', label: t(locale, details ? 'chat.transcript.details_hide' : 'chat.transcript.details_show'), icon: 'details', onSelect: () => setDetails(!details) }]} />
       </div>
       <span className="chat-copy-status" role="status">{copyStatus === null ? '' : t(locale, copyStatus)}</span>
     </div>
-    <div className="chat-details" id={detailsId} hidden={!details}>
+    <div className="chat-details" id={detailsId} role="region" aria-label={t(locale, 'chat.transcript.details')} hidden={!details}>
       <dl className="chat-metrics"><dt>{t(locale, 'chat.transcript.finish_reason')}</dt><dd>{turn.finishReason ?? unknown}</dd><dt>{t(locale, 'chat.transcript.usage')}</dt><dd>{turn.usage ? t(locale, 'chat.transcript.usage_value', { prompt: String(turn.usage.prompt_tokens), completion: String(turn.usage.completion_tokens), total: String(turn.usage.total_tokens) }) : unknown}</dd><dt>{t(locale, 'chat.transcript.first_delta')}</dt><dd>{turn.ttftMs === null ? unknown : `${Math.round(turn.ttftMs)} ms`}</dd><dt>{t(locale, 'chat.transcript.decode_rate')}</dt><dd>{rate === null ? unknown : `${rate.toFixed(1)} tokens/s`}</dd></dl>
       <p>{t(locale, 'chat.transcript.metrics_note')}</p>
       <pre>{JSON.stringify(turn.parameters, null, 2)}</pre>
@@ -107,21 +116,23 @@ function AssistantMessage({ turn, last, busy, canSend, locale, onRetry }: { turn
 }
 
 // Historical turns are immutable, so memo keeps them out of every 50 ms stream flush.
-const Turn = memo(function Turn({ turn, index, last, busy, canSend, locale, onEdit, onRetry }: { turn: ChatTurn; index: number; last: boolean; busy: boolean; canSend: boolean; locale: Locale; onEdit: (index: number) => void; onRetry: (turnId: string) => void }): React.JSX.Element {
+const Turn = memo(function Turn({ turn, index, last, busy, canSend, locale, onEdit, onReuse, onRegenerate }: { turn: ChatTurn; index: number; last: boolean; busy: boolean; canSend: boolean; locale: Locale; onEdit: (index: number) => void; onReuse: (index: number) => void; onRegenerate: (turnId: string) => void }): React.JSX.Element {
   return <article className="chat-turn" aria-label={t(locale, 'chat.transcript.turn_label', { model: turn.modelName })}>
-    <UserMessage turn={turn} index={index} busy={busy} locale={locale} onEdit={onEdit} />
-    <AssistantMessage turn={turn} last={last} busy={busy} canSend={canSend} locale={locale} onRetry={onRetry} />
+    <UserMessage turn={turn} index={index} busy={busy} locale={locale} onEdit={onEdit} onReuse={onReuse} />
+    <AssistantMessage turn={turn} last={last} busy={busy} canSend={canSend} locale={locale} onRegenerate={onRegenerate} />
   </article>;
 });
 
 // `canSend` is whether Send would be admitted now (a Ready chat model on a live connection):
-// Retry sends, so it is disabled exactly when Send is, rather than doing nothing on click.
-export function MessageList({ turns, onEdit, onRetry, busy, canSend = true, locale }: { turns: readonly ChatTurn[]; onEdit: (index: number) => void; onRetry: (turnId: string) => void; busy: boolean; canSend?: boolean; locale: Locale }): React.JSX.Element {
+// Regenerate and Retry send, so they are disabled exactly when Send is, rather than doing nothing on click.
+export function MessageList({ turns, onEdit, onReuse, onRegenerate, busy, canSend = true, locale }: { turns: readonly ChatTurn[]; onEdit: (index: number) => void; onReuse: (index: number) => void; onRegenerate: (turnId: string) => void; busy: boolean; canSend?: boolean; locale: Locale }): React.JSX.Element {
   // Stable callbacks, so a parent re-render does not re-render every memoized turn.
   const editRef = useRef(onEdit); editRef.current = onEdit;
-  const retryRef = useRef(onRetry); retryRef.current = onRetry;
+  const reuseRef = useRef(onReuse); reuseRef.current = onReuse;
+  const regenerateRef = useRef(onRegenerate); regenerateRef.current = onRegenerate;
   const editAt = useCallback((index: number) => editRef.current(index), []);
-  const retryAt = useCallback((turnId: string) => retryRef.current(turnId), []);
+  const reuseAt = useCallback((index: number) => reuseRef.current(index), []);
+  const regenerateAt = useCallback((turnId: string) => regenerateRef.current(turnId), []);
   const scroll = useRef<HTMLDivElement>(null);
   const following = useRef(true);
   const [showJump, setShowJump] = useState(false);
@@ -136,7 +147,7 @@ export function MessageList({ turns, onEdit, onRetry, busy, canSend = true, loca
       if (!node) return;
       following.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80;
       setShowJump(!following.current);
-    }}>{turns.length ? turns.map((turn, index) => <Turn key={turn.id} turn={turn} index={index} last={index === turns.length - 1} busy={busy} canSend={canSend} locale={locale} onEdit={editAt} onRetry={retryAt} />) : <p className="chat-empty">{t(locale, 'chat.transcript.empty')}</p>}</div>
+    }}>{turns.length ? turns.map((turn, index) => <Turn key={turn.id} turn={turn} index={index} last={index === turns.length - 1} busy={busy} canSend={canSend} locale={locale} onEdit={editAt} onReuse={reuseAt} onRegenerate={regenerateAt} />) : <p className="chat-empty">{t(locale, 'chat.transcript.empty')}</p>}</div>
     {showJump ? <Button className="chat-jump" onClick={() => { following.current = true; if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight; setShowJump(false); }}>{t(locale, 'chat.transcript.jump')}</Button> : null}
   </section>;
 }

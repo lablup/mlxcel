@@ -1,12 +1,6 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 export const modelStrings = [
   {
-    key: 'models.library.subtitle',
-    en: 'Inspect local checkpoints. Selecting never loads a model.',
-    ko: '로컬 체크포인트를 확인하세요. 선택만으로 모델을 로드하지 않습니다.',
-    test_id: 'models-library-subtitle',
-  },
-  {
     key: 'models.library.search',
     en: 'Search local models',
     ko: '로컬 모델 검색',
@@ -176,8 +170,8 @@ export const modelStrings = [
   },
   {
     key: 'models.library.profile',
-    en: 'Next-load profile',
-    ko: '다음 로드 프로필',
+    en: 'Next run profile',
+    ko: '다음 실행 프로필',
     test_id: 'models-library-profile',
   },
   {
@@ -206,8 +200,8 @@ export const modelStrings = [
   },
   {
     key: 'models.library.chat_reason',
-    en: 'Chat requires a ready provider with an available chat capability. Other tasks remain available through their API.',
-    ko: '채팅에는 준비된 제공자와 사용 가능한 채팅 기능이 필요합니다. 다른 작업은 API로 사용하세요.',
+    en: 'Chat requires a running model with an available chat capability. Other tasks remain available through their API.',
+    ko: '채팅에는 실행 중인 모델과 사용 가능한 채팅 기능이 필요합니다. 다른 작업은 API로 사용하세요.',
     test_id: 'models-library-chat-reason',
   },
   {
@@ -224,8 +218,8 @@ export const modelStrings = [
   },
   {
     key: 'models.library.delete_body',
-    en: 'Permanently delete the managed cache entry {name} ({source}). This removes files from disk, unlike Unload. To confirm, type the model ID shown below, not the model name.',
-    ko: '관리 캐시 항목 {name} ({source})을 영구 삭제합니다. 언로드와 달리 디스크 파일을 제거합니다. 확인하려면 모델 이름이 아니라 아래에 표시된 모델 ID를 입력하세요.',
+    en: 'Permanently delete the managed cache entry {name} ({source}). This removes files from disk, unlike Stop. To confirm, type the model ID shown below, not the model name.',
+    ko: '관리 캐시 항목 {name} ({source})을 영구 삭제합니다. 중지와 달리 디스크 파일을 제거합니다. 확인하려면 모델 이름이 아니라 아래에 표시된 모델 ID를 입력하세요.',
     test_id: 'models-library-delete-body',
   },
   {
@@ -236,8 +230,8 @@ export const modelStrings = [
   },
   {
     key: 'models.library.unload_body',
-    en: 'Unload {name} ({source}): {count} active requests must drain before the worker exits. Files remain on disk. A timeout is a failure, not a completed unload.',
-    ko: '{name} ({source}) 언로드: 활성 요청 {count}개를 배출한 뒤 작업자가 종료됩니다. 디스크 파일은 유지됩니다. 시간 초과는 완료가 아닌 실패입니다.',
+    en: 'Stop {name} ({source}): {count} active requests must finish before the worker exits. Files remain on disk. A timeout is a failure, not a completed stop.',
+    ko: '{name} ({source}) 중지: 활성 요청 {count}개가 끝난 뒤 작업자가 종료됩니다. 디스크 파일은 유지됩니다. 시간 초과는 완료가 아닌 실패입니다.',
     test_id: 'models-library-unload-body',
   },
   {
@@ -338,8 +332,8 @@ export const modelStrings = [
   },
   {
     key: 'models.library.capacity_body',
-    en: 'Do not repeatedly load. Review active models below. If capacity is full, explicitly choose an idle ready model to unload before this load. Busy models are never offered as eviction targets. Eviction is not rolled back if the new load fails.',
-    ko: '반복해서 로드하지 마세요. 아래 활성 모델을 확인하세요. 용량이 가득 차면 이번 로드 전에 언로드할 유휴 준비 모델을 명시적으로 선택하세요. 사용 중인 모델은 교체 대상으로 제공되지 않습니다. 새 로드 실패 시 교체는 되돌려지지 않습니다.',
+    en: 'Do not run it again and again. Review the running models below. If capacity is full, explicitly choose an idle running model to stop before this run. Busy models are never offered as eviction targets. Eviction is not rolled back if the new run fails.',
+    ko: '반복해서 실행하지 마세요. 아래 실행 중인 모델을 확인하세요. 용량이 가득 차면 이번 실행 전에 중지할 유휴 실행 모델을 명시적으로 선택하세요. 사용 중인 모델은 교체 대상으로 제공되지 않습니다. 새 실행이 실패해도 교체는 되돌려지지 않습니다.',
     test_id: 'models-library-capacity-body',
   },
   {
@@ -356,8 +350,8 @@ export const modelStrings = [
   },
   {
     key: 'models.library.evict_load',
-    en: 'Unload target and load',
-    ko: '대상 언로드 후 로드',
+    en: 'Stop target and run',
+    ko: '대상 중지 후 실행',
     test_id: 'models-library-evict-load',
   },
   {
@@ -524,39 +518,21 @@ export const modelStrings = [
   },
   {
     key: 'models.library.load_named',
-    en: 'Load {name}',
-    ko: '{name} 로드',
+    en: 'Run {name}',
+    ko: '{name} 실행',
     test_id: 'models-library-load-named',
   },
   {
     key: 'models.library.unload_named',
-    en: 'Unload {name}',
-    ko: '{name} 언로드',
+    en: 'Stop {name}',
+    ko: '{name} 중지',
     test_id: 'models-library-unload-named',
   },
   {
-    key: 'models.library.chat_named',
-    en: 'Use in Chat: {name}',
-    ko: '{name} 채팅에서 사용',
-    test_id: 'models-library-chat-named',
-  },
-  {
-    key: 'models.library.delete_named',
-    en: 'Delete cached files: {name}',
-    ko: '{name} 캐시 파일 삭제',
-    test_id: 'models-library-delete-named',
-  },
-  {
     key: 'models.library.load_evict',
-    en: 'Load with eviction',
-    ko: '교체 후 로드',
+    en: 'Run with eviction',
+    ko: '교체 후 실행',
     test_id: 'models-library-load-evict',
-  },
-  {
-    key: 'models.library.load_evict_named',
-    en: 'Load with eviction: {name}',
-    ko: '{name} 교체 후 로드',
-    test_id: 'models-library-load-evict-named',
   },
   {
     key: 'models.library.flag_unsupported',
@@ -683,5 +659,96 @@ export const modelStrings = [
     en: 'Cancelled',
     ko: '취소됨',
     test_id: 'models-download-cancelled',
+  },
+  // #3521: the list page summary, Run / Stop and the detail dialog.
+  {
+    key: 'models.run',
+    en: 'Run',
+    ko: '실행',
+    test_id: 'models-run',
+  },
+  {
+    key: 'models.summary.label',
+    en: 'Library summary',
+    ko: '라이브러리 요약',
+    test_id: 'models-summary',
+  },
+  {
+    key: 'models.summary.model',
+    en: 'model',
+    ko: '모델',
+    test_id: 'models-summary-model',
+  },
+  {
+    key: 'models.summary.models',
+    en: 'models',
+    ko: '모델',
+    test_id: 'models-summary-models',
+  },
+  {
+    key: 'models.summary.running',
+    en: 'running',
+    ko: '실행 중',
+    test_id: 'models-summary-running',
+  },
+  {
+    key: 'models.summary.size',
+    en: 'on disk',
+    ko: '디스크 사용',
+    test_id: 'models-summary-size',
+  },
+  {
+    key: 'models.library.more_named',
+    en: 'More actions for {name}',
+    ko: '{name} 작업 더 보기',
+    test_id: 'models-library-more-named',
+  },
+  {
+    key: 'models.library.recover',
+    en: 'Refresh the server state, then try again.',
+    ko: '서버 상태를 새로고침한 뒤 다시 시도하세요.',
+    test_id: 'models-library-recover',
+  },
+  {
+    key: 'models.library.add_error_body',
+    en: 'Check the repository ID and revision, then try again.',
+    ko: '저장소 ID와 리비전을 확인한 뒤 다시 시도하세요.',
+    test_id: 'models-library-add-error-body',
+  },
+  {
+    key: 'models.detail.advanced',
+    en: 'Advanced',
+    ko: '고급',
+    test_id: 'models-detail-advanced',
+  },
+  {
+    key: 'models.state.running',
+    en: 'Running',
+    ko: '실행 중',
+    test_id: 'models-state-running',
+  },
+  {
+    key: 'models.state.stopped',
+    en: 'Stopped',
+    ko: '중지됨',
+    test_id: 'models-state-stopped',
+  },
+  {
+    key: 'models.state.stopping',
+    en: 'Stopping',
+    ko: '중지 중',
+    test_id: 'models-state-stopping',
+  },
+  {
+    key: 'models.empty.run_body',
+    en: 'Browse, download, and run models explicitly. The shell never starts a model on its own.',
+    ko: '모델을 명시적으로 탐색, 다운로드, 실행하세요. 셸은 모델을 스스로 시작하지 않습니다.',
+    test_id: 'models-empty-run-body',
+  },
+  {
+    key: 'models.next_run.body',
+    en: 'Pending browser profile; not applied yet. Explicit CLI/environment settings take precedence. Read effective values once the model is running.',
+    ko: '대기 중인 브라우저 프로필이며 아직 적용되지 않았습니다. 명시적 CLI/환경 설정이 우선합니다. 실제 값은 모델이 실행된 뒤 확인하세요.',
+    test_id: 'models-next-run-body',
   },
 ] as const;

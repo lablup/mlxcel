@@ -21,8 +21,8 @@ const render = (element: React.ReactNode): SVGSVGElement => {
 const names = Object.keys(iconGlyphs) as IconName[];
 
 describe('WebUI icons', () => {
-  it('maps all 21 names to distinct lucide glyphs', () => {
-    expect(names).toHaveLength(21);
+  it('maps all 30 names to distinct lucide glyphs', () => {
+    expect(names).toHaveLength(30);
     expect(new Set(names.map((name) => iconGlyphs[name])).size).toBe(names.length);
   });
 

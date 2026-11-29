@@ -53,6 +53,44 @@ for (const theme of ['light', 'dark'] as const) {
       await expectSafeLayout(page); await expectAxeClean(page);
       await page.keyboard.press('Escape'); await expect(drawer).toBeHidden();
     }
+    // The sized Dialog is the product's native <dialog>: its tab strip, scrolling body and footer
+    // render under the served CSP with no style write of their own, and it is modal in the top layer.
+    for (const size of ['small', 'fullscreen'] as const) {
+      const opener = page.getByTestId(`gallery-dialog-${size}`);
+      await opener.click();
+      const dialog = page.getByTestId('gallery-sized-dialog');
+      await expect(dialog).toBeVisible();
+      expect(await dialog.evaluate((element) => element.matches('dialog:modal'))).toBe(true);
+      await dialog.getByRole('tab', { name: 'Details', exact: true }).click();
+      await expect(dialog.getByRole('tabpanel')).toContainText('Paragraph 24');
+      const bounds = await dialog.evaluate((element) => ({ height: element.getBoundingClientRect().height, viewport: window.innerHeight, bodyScrolls: (element.querySelector('.ds-dialog__body')?.scrollHeight ?? 0) > (element.querySelector('.ds-dialog__body')?.clientHeight ?? 0) + 1 }));
+      expect(bounds.height).toBeLessThanOrEqual(bounds.viewport - 28 + 1);
+      expect(bounds.bodyScrolls).toBe(true);
+      await expectSafeLayout(page); await expectAxeClean(page);
+      await page.keyboard.press('Escape'); await expect(dialog).toBeHidden(); await expect(opener).toBeFocused();
+    }
+    // The notice banner, the shared confirmation (useConfirm) and a button's feedback state.
+    await expect(page.getByTestId('gallery-notice-info')).toBeVisible();
+    await page.getByTestId('gallery-confirm-open').click();
+    await expect(page.getByTestId('gallery-confirm')).toBeVisible();
+    await expectSafeLayout(page);
+    await page.getByTestId('gallery-confirm-confirm').click();
+    await expect(page.getByTestId('gallery-confirm-result')).toHaveText('Last answer: confirmed');
+    await page.getByTestId('gallery-feedback-success').click();
+    await expect(page.getByTestId('gallery-feedback-success')).toHaveAttribute('data-feedback', 'success');
+    if (theme === 'light') {
+      // 1440px: the sidebar collapses to its icon rail through ui-common SideNav's own toggle.
+      const sidebar = page.getByRole('navigation', { name: 'Primary navigation', exact: true });
+      await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click();
+      await expect(sidebar).toHaveAttribute('data-collapsed', 'true');
+      await expect.poll(async () => Math.round((await sidebar.boundingBox())?.width ?? 0)).toBeLessThanOrEqual(64);
+      // SideNav plays its rail motion over an inert copy of the content area, placed through CSSOM; the copy is gone once the motion ends.
+      await expect(page.locator('div[aria-hidden="true"][inert]')).toHaveCount(0);
+      await expectSafeLayout(page); await expectAxeClean(page);
+      await page.getByRole('button', { name: 'Expand sidebar', exact: true }).click();
+      await expect(sidebar).toHaveAttribute('data-collapsed', 'false');
+      await expect(page.locator('div[aria-hidden="true"][inert]')).toHaveCount(0);
+    }
     // The shared Tooltip is an Astryx popover placed with CSS anchor positioning (its slide rules
     // come from the linked astryx-layer-slide-rules.css, never an inserted <style>). Keyboard focus shows it.
     const tooltipTrigger = page.getByRole('button', { name: 'Hover or focus', exact: true });
@@ -78,6 +116,14 @@ for (const theme of ['light', 'dark'] as const) {
     expect(Math.abs(ratio.actual - ratio.expected)).toBeLessThan(1);
     await expectSafeLayout(page); await expectAxeClean(page);
     await expect(page.locator('.ds-progress [role="progressbar"]:not([aria-valuenow]) .astryx-progress-bar-fill').first()).toHaveCSS('animation-name', 'none');
+    // The toast stack is ui-common NotificationStack, fetched as its own chunk on the first notice:
+    // its stylesheet arrives as a same-origin <link>, and it sits bottom right, 360 px wide at most.
+    await page.getByRole('tab', { name: 'Controls', exact: true }).click();
+    await page.getByTestId('gallery-toast').click();
+    await page.getByTestId('gallery-toast-progress').click();
+    const toasts = page.getByTestId('toast-stack');
+    await expect(toasts.getByTestId('notification-title')).toHaveText(['Sample notice 1', 'Sample notice 2']);
+    await expectSafeLayout(page); await expectAxeClean(page);
     const violations = await page.evaluate(() => Reflect.get(window, '__webuiCspViolations'));
     expect(violations).toEqual([]); expect(external).toEqual([]);
     // Nothing inserted a <style> element (the CSP would have blocked it), and Astryx found the

@@ -351,31 +351,43 @@ fn install_model_app_factory(pool: &RouterPool, handles: Arc<Mutex<Vec<ScriptedS
     })));
 }
 
+/// Generations the harness's Chat runs per model, in dispatch order: the first send and the
+/// Regenerate of that answer (the same request path with the same history) each complete with
+/// "router harness"; the send after New conversation streams until the browser presses Stop.
+const COMPLETING_GENERATIONS: usize = 2;
+const STOPPED_GENERATION: usize = COMPLETING_GENERATIONS;
+
 fn start_scripted_stream_feeder(
     handles: Arc<Mutex<Vec<ScriptedStreamHandle>>>,
 ) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_thread = stop.clone();
     let thread = std::thread::spawn(move || {
-        let mut completed_by_handle: Vec<[bool; 2]> = Vec::new();
+        let mut completed_by_handle: Vec<[bool; STOPPED_GENERATION + 1]> = Vec::new();
         while !stop_for_thread.load(Ordering::Relaxed) {
             if let Ok(guard) = handles.lock() {
                 if completed_by_handle.len() < guard.len() {
-                    completed_by_handle.resize(guard.len(), [false, false]);
+                    completed_by_handle.resize(guard.len(), [false; STOPPED_GENERATION + 1]);
                 }
                 for (index, handle) in guard.iter().enumerate() {
-                    if handle.cancellation_flag(0).is_some() && !completed_by_handle[index][0] {
-                        handle.token("router ");
-                        handle.token("harness");
-                        handle.finish();
-                        completed_by_handle[index][0] = true;
+                    for (generation, completed) in completed_by_handle[index]
+                        .iter_mut()
+                        .enumerate()
+                        .take(COMPLETING_GENERATIONS)
+                    {
+                        if handle.cancellation_flag(generation).is_some() && !*completed {
+                            handle.token("router ");
+                            handle.token("harness");
+                            handle.finish();
+                            *completed = true;
+                        }
                     }
-                    if let Some(cancelled) = handle.cancellation_flag(1)
-                        && !completed_by_handle[index][1]
+                    if let Some(cancelled) = handle.cancellation_flag(STOPPED_GENERATION)
+                        && !completed_by_handle[index][STOPPED_GENERATION]
                     {
                         if cancelled.load(Ordering::Relaxed) {
                             handle.finish();
-                            completed_by_handle[index][1] = true;
+                            completed_by_handle[index][STOPPED_GENERATION] = true;
                         } else {
                             handle.token("streaming ");
                         }

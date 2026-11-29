@@ -2,6 +2,8 @@
 import { expect, test, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { expectAxeClean, expectSafeLayout } from './browser-assertions';
+import { revealHeaderActions } from './browser-fixtures';
+import { horizontalOverflow } from './ui-common-helpers';
 import { model, runtime, bootstrap, loadValidator } from './models-fixtures';
 import type { CatalogEntry, ModelActionRequest, Operation } from '../src/api/types';
 import { isolate } from '../src/features/models/labels';
@@ -159,15 +161,39 @@ async function login(page: Page): Promise<void> {
   await page.getByRole('button', { name: 'Connect', exact: true }).click();
   await expect(page.getByTestId('models-table')).toBeVisible();
 }
+// The library's header actions sit in the shell header, or in its overflow menu when the header is too narrow for them.
 async function refresh(page: Page): Promise<void> {
+  await revealHeaderActions(page);
   await page.getByRole('button', { name: 'Refresh server state', exact: true }).first().click();
+}
+async function openAddModel(page: Page): Promise<void> {
+  await revealHeaderActions(page);
+  await page.getByTestId('models-add').click();
+}
+// The detail dialog is modal: the page behind it (the header's Refresh included) is out of reach
+// until it closes.
+const detail = (page: Page) => page.getByTestId('models-inspector-drawer');
+async function inspect(page: Page, name: string): Promise<void> {
+  await page.getByRole('button', { name: `Inspect ${isolate(name)}`, exact: true }).click();
+  await expect(detail(page)).toBeVisible();
+}
+async function closeDetail(page: Page): Promise<void> {
+  await detail(page).getByTestId('dialog-close').click();
+  await expect(detail(page)).toHaveCount(0);
+}
+// A row's overflow menu: Use in Chat, Run with eviction and Delete live there.
+async function rowMenu(page: Page, row: ReturnType<Page['locator']>, item: string): Promise<void> {
+  await row.getByTestId('models-row-more').click();
+  await page.getByRole('menuitem', { name: item, exact: true }).click();
 }
 
 test('library journey observes operations before load/chat/unload/cache removal', async ({ page }) => {
   const api = await installLibrary(page);
   await login(page);
   await expect(page.getByTestId('models-empty')).toBeVisible();
-  await page.getByTestId('models-add').click();
+  // While the library is empty its empty state owns Add model.
+  await expect(page.getByTestId('models-empty').getByTestId('models-add')).toBeVisible();
+  await openAddModel(page);
   await page.getByTestId('models-repo').fill('mlx-community/SmolLM-135M-Instruct-4bit');
   await expect(page.getByTestId('models-download-submit')).toBeDisabled();
   await page.getByTestId('models-public-repo').check();
@@ -177,24 +203,38 @@ test('library journey observes operations before load/chat/unload/cache removal'
   await expect(page.getByRole('progressbar')).not.toHaveAttribute('aria-valuenow');
   api.finish('download');
   await refresh(page);
-  await page.getByRole('button', { name: `Inspect ${isolate(model().identity.display_name)}`, exact: true }).click();
+  const name = model().identity.display_name;
+  await inspect(page, name);
   await expect(page.getByTestId('models-load')).toBeEnabled();
+  await expect(page.getByTestId('models-load')).toHaveText('Run');
   await page.getByTestId('models-load').click();
   await expect.poll(() => api.posts.length).toBe(2);
+  await closeDetail(page);
   await refresh(page);
+  // Starting: the row's pill reads Preparing, and the dialog's Use in Chat waits for it.
+  await expect(page.getByTestId('models-row-load')).toHaveAccessibleName(/^Preparing/);
+  await expect(page.getByTestId('models-row-load')).toBeDisabled();
+  await inspect(page, name);
+  await expect(page.getByTestId('models-load')).toHaveAccessibleName(/^Preparing/);
   await expect(page.getByTestId('models-use-chat')).toBeDisabled();
+  await closeDetail(page);
   api.finish('load');
   await refresh(page);
+  await inspect(page, name);
   await expect(page.getByTestId('models-use-chat')).toBeEnabled();
   await page.getByTestId('models-use-chat').click();
   await expect(page).toHaveURL(/#chat$/);
   await page.getByRole('link', { name: 'Models', exact: true }).first().click();
+  await inspect(page, name);
+  await expect(page.getByTestId('models-unload')).toHaveText('Stop');
   await page.getByTestId('models-unload').click();
   await expect(page.getByTestId('models-confirm')).toContainText('Files remain on disk');
   await page.getByTestId('models-confirm-submit').click();
   await expect.poll(() => api.posts.length).toBe(3);
   api.finish('unload');
+  await closeDetail(page);
   await refresh(page);
+  await inspect(page, name);
   await expect(page.getByTestId('models-delete')).toBeEnabled();
   await page.getByTestId('models-delete').click();
   await page.getByTestId('models-confirm-name').fill(model().identity.id);
@@ -240,24 +280,34 @@ for (const variant of [
     const api = await installLibrary(page, entries);
     await login(page);
     await expect(page.locator('[data-testid="models-table"] tbody tr')).toHaveCount(25);
-    const inspect = page.getByRole('button', { name: /^Inspect / }).first();
-    await inspect.focus();
+    const inspectButton = page.getByRole('button', { name: /^Inspect / }).first();
+    await inspectButton.focus();
     await page.keyboard.press('Enter');
-    if (variant.width >= 1100) await expect(page.getByRole('complementary', { name: 'Model details' })).toBeVisible();
-    else {
-      // Below 1100 px the inspector is a modal drawer: a dialog with the same name, closed with Escape.
-      const drawer = page.getByRole('dialog', { name: 'Model details' });
-      await expect(drawer).toBeVisible();
-      await expect(page.getByRole('complementary', { name: 'Model details' })).toHaveCount(0);
-      await expect(drawer.getByRole('heading', { level: 3 })).toHaveText(/-0-long_readable/);
-      await page.keyboard.press('Escape');
-      await expect(drawer).toBeHidden();
-      await expect(inspect).toBeFocused();
-    }
+    // At every width the details are a modal dialog titled with the model's name, closed with Escape.
+    const dialog = page.getByRole('dialog', { name: /-0-long_readable/ });
+    await expect(dialog).toBeVisible();
+    expect(await horizontalOverflow(page)).toBeLessThanOrEqual(1);
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    await expect(inspectButton).toBeFocused();
+    // The row's overflow menu, open: anchored in the top layer, CSP-safe, inside the viewport.
+    const firstRow = page.locator('[data-testid="models-table"] tbody tr').first();
+    await firstRow.getByTestId('models-row-more').click();
+    const menu = page.getByRole('menu');
+    await expect(menu).toBeVisible();
+    await expect(menu.getByRole('menuitem', { name: 'Delete', exact: true })).toBeVisible();
+    const box = await menu.boundingBox();
+    expect((box?.x ?? -1) >= 0 && (box?.x ?? 0) + (box?.width ?? 0) <= variant.width).toBe(true);
+    expect(await horizontalOverflow(page)).toBeLessThanOrEqual(1);
+    await expectSafeLayout(page);
+    await expectAxeClean(page);
+    await page.keyboard.press('Escape');
+    await expect(menu).toBeHidden();
+    await expect(firstRow.getByTestId('models-row-more')).toBeFocused();
     await page.getByTestId('models-search').fill('模型-119');
     await expect(page.locator('[data-testid="models-table"] tbody tr')).toHaveCount(1);
     expect(api.posts).toEqual([]);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    expect(await horizontalOverflow(page)).toBeLessThanOrEqual(1);
     expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
   });
 }
@@ -276,12 +326,12 @@ test.describe('Models row activation', () => {
   const bodyRows = (page: Page) => page.locator('[data-testid="models-table"] tbody tr');
   // State stays visible at every width the list reaches here, including beside the inspector pane.
   const stateCell = (page: Page, index: number) => bodyRows(page).nth(index).locator('td.models-col-state');
-  const inspector = (page: Page) => page.getByRole('complementary', { name: 'Model details' });
-  const inspected = (page: Page) => inspector(page).getByRole('heading', { level: 3 });
-  const inspect = (page: Page, entry: CatalogEntry) =>
+  const inspector = (page: Page) => detail(page);
+  const inspected = (page: Page) => inspector(page).getByRole('heading', { level: 2 });
+  const inspectButton = (page: Page, entry: CatalogEntry) =>
     page.getByRole('button', { name: `Inspect ${isolate(entry.identity.display_name)}`, exact: true });
 
-  test('clicking a non-name cell opens that entry and reaches Load, Use in Chat and Unload', async ({ page }) => {
+  test('clicking a non-name cell opens that entry and reaches Run, Use in Chat and Stop', async ({ page }) => {
     const catalog = entries();
     const api = await installLibrary(page, catalog);
     await login(page);
@@ -293,6 +343,8 @@ test.describe('Models row activation', () => {
     await expect(bodyRows(page).nth(1)).toHaveClass(/models-selected/);
     await expect(bodyRows(page).nth(0)).not.toHaveClass(/models-selected/);
     expect(api.posts).toEqual([]);
+    await page.keyboard.press('Escape');
+    await expect(inspector(page)).toHaveCount(0);
     await bodyRows(page).nth(1).locator('td.models-col-name').click();
     await expect(inspected(page)).toHaveText(catalog[1].identity.display_name);
     expect(api.posts).toEqual([]);
@@ -300,7 +352,9 @@ test.describe('Models row activation', () => {
     await expect.poll(() => api.posts.length).toBe(1);
     expect(api.posts[0].body).toMatchObject({ action: 'load', model_id: catalog[1].identity.id });
     api.finish('load');
+    await closeDetail(page);
     await refresh(page);
+    await inspectButton(page, catalog[1]).click();
     await expect(page.getByTestId('models-use-chat')).toBeEnabled();
     await expect(page.getByTestId('models-unload')).toBeEnabled();
   });
@@ -317,10 +371,10 @@ test.describe('Models row activation', () => {
           return { style: style.outlineStyle, width: Number.parseFloat(style.outlineWidth) };
         });
     const row = (index: number) => bodyRows(page).nth(index);
-    await inspect(page, catalog[0]).focus();
-    // Row order: Load, Inspect, Delete; the next row begins with its Load.
+    await inspectButton(page, catalog[0]).focus();
+    // Row order: Run, Inspect, More actions; the next row begins with its Run.
     await page.keyboard.press('Tab');
-    await expect(row(0).getByTestId('models-row-delete')).toBeFocused();
+    await expect(row(0).getByTestId('models-row-more')).toBeFocused();
     await page.keyboard.press('Tab');
     await expect(row(1).getByTestId('models-row-load')).toBeFocused();
     const focused = await outline(1);
@@ -328,11 +382,14 @@ test.describe('Models row activation', () => {
     expect(focused.width).toBeGreaterThan(0);
     expect((await outline(0)).style).toBe('none');
     await page.keyboard.press('Tab');
-    await expect(inspect(page, catalog[1])).toBeFocused();
+    await expect(inspectButton(page, catalog[1])).toBeFocused();
     await page.keyboard.press('Space');
     await expect(inspected(page)).toHaveText(catalog[1].identity.display_name);
+    // Escape closes the dialog and hands focus back to the Inspect button that opened it.
+    await page.keyboard.press('Escape');
+    await expect(inspectButton(page, catalog[1])).toBeFocused();
     for (let step = 0; step < 3; step += 1) await page.keyboard.press('Tab');
-    await expect(inspect(page, catalog[2])).toBeFocused();
+    await expect(inspectButton(page, catalog[2])).toBeFocused();
     expect((await outline(2)).style).not.toBe('none');
     await page.keyboard.press('Enter');
     await expect(inspected(page)).toHaveText(catalog[2].identity.display_name);
@@ -344,8 +401,6 @@ test.describe('Models row activation', () => {
     const catalog = entries();
     await installLibrary(page, catalog);
     await login(page);
-    await inspect(page, catalog[0]).click();
-    await expect(inspected(page)).toHaveText(catalog[0].identity.display_name);
     const name = bodyRows(page).nth(2).locator('td.models-col-name .truncate');
     await name.scrollIntoViewIfNeeded();
     const line = await name.evaluate((cell) => {
@@ -360,7 +415,7 @@ test.describe('Models row activation', () => {
     await page.mouse.up();
     expect((await page.evaluate(() => window.getSelection()?.toString() ?? '')).trim()).not.toBe('');
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await expect(inspected(page)).toHaveText(catalog[0].identity.display_name);
+    await expect(inspector(page)).toHaveCount(0);
     await expect(bodyRows(page).nth(2)).not.toHaveClass(/models-selected/);
     // Control: with the selection gone, a click on the same point activates the row, so the drag did land inside it.
     await page.evaluate(() => window.getSelection()?.removeAllRanges());
@@ -407,6 +462,9 @@ test.describe('Models row activation', () => {
           await expect(page.locator('html')).toHaveAttribute('data-theme', colorScheme);
           await stateCell(page, 0).click();
           await expect(bodyRows(page).nth(0)).toHaveClass(/models-selected/);
+          // The row stays selected once its detail dialog closes; the hover needs the page live again.
+          await page.keyboard.press('Escape');
+          await expect(inspector(page)).toHaveCount(0);
           await stateCell(page, 1).hover();
           const results = await new AxeBuilder({ page }).include('[data-testid="models-table"]').withRules(['color-contrast']).analyze();
           for (const violation of results.violations)
@@ -425,7 +483,7 @@ test.describe('Models row actions', () => {
     }));
   const row = (page: Page, name: string) => page.locator('[data-testid="models-table"] tbody tr').filter({ has: page.getByTitle(name, { exact: true }) });
 
-  test('load, Use in Chat and unload run from the row buttons alone', async ({ page }) => {
+  test('Run, Use in Chat and Stop run from the row alone: its pill and its overflow menu', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     const entries = catalog();
     const api = await installLibrary(page, entries);
@@ -434,15 +492,17 @@ test.describe('Models row actions', () => {
     await bravo().getByTestId('models-row-load').click();
     await expect.poll(() => api.posts.length).toBe(1);
     expect(api.posts[0].body).toMatchObject({ action: 'load', model_id: entries[1].identity.id });
-    // Nothing was selected: the inspector never opened on the way.
-    await expect(page.getByRole('complementary', { name: 'Model details' })).toHaveCount(0);
+    // Nothing was selected: the detail dialog never opened on the way.
+    await expect(detail(page)).toHaveCount(0);
     await refresh(page);
     await expect(bravo().getByTestId('models-row-load')).toBeDisabled();
+    await expect(bravo().getByTestId('models-row-load')).toHaveAccessibleName(/^Preparing/);
     api.finish('load');
     await refresh(page);
     await expect(bravo().getByTestId('models-row-load')).toHaveCount(0);
-    await expect(page.getByRole('complementary', { name: 'Model details' })).toHaveCount(0);
-    await bravo().getByTestId('models-row-chat').click();
+    await expect(bravo().getByTestId('models-row-unload')).toHaveText('Stop');
+    await expect(detail(page)).toHaveCount(0);
+    await rowMenu(page, bravo(), 'Use in Chat');
     await expect(page).toHaveURL(/#chat$/);
     await page.getByRole('link', { name: 'Models', exact: true }).first().click();
     await bravo().getByTestId('models-row-unload').click();
@@ -476,13 +536,24 @@ test.describe('Models row actions', () => {
       }).length,
     );
     expect(inView).toBeGreaterThanOrEqual(15);
+    // The list page's top (summary, toolbar) stays in place while the main landmark scrolls the list.
+    const top = page.locator('.models-top');
+    await expect(page.getByTestId('models-summary')).toHaveText(/120 models/);
+    const before = await top.boundingBox();
+    await page.locator('[role="main"]').evaluate((main) => { main.scrollTop = 600; });
+    await expect.poll(() => page.locator('[role="main"]').evaluate((main) => main.scrollTop)).toBeGreaterThan(0);
+    const after = await top.boundingBox();
+    const mainTop = await page.locator('[role="main"]').evaluate((main) => main.getBoundingClientRect().top);
+    expect(after?.y ?? -1).toBeGreaterThanOrEqual(mainTop - 1);
+    expect(after?.y ?? 0).toBeLessThanOrEqual((before?.y ?? 0) + 1);
+    await expect(page.getByTestId('models-search')).toBeInViewport();
     // A long name stays one line: truncated, with the full name in its title and the Inspect button's name.
     const name = page.locator('[data-testid="models-table"] tbody tr').first().locator('.truncate');
     await expect(name).toHaveAttribute('title', entries[0].identity.display_name);
     expect(await name.evaluate((element) => element.scrollWidth > element.clientWidth)).toBe(true);
   });
 
-  test('below 1100 px a confirmation opened from the inspector drawer returns focus to the drawer', async ({ page }) => {
+  test('at 390 px a confirmation opened from the detail dialog returns focus into the dialog', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     const entries = catalog();
     entries[1] = {
@@ -492,90 +563,90 @@ test.describe('Models row actions', () => {
     };
     const api = await installLibrary(page, entries);
     await login(page);
-    await page.getByRole('button', { name: `Inspect ${isolate('alpha-4bit')}`, exact: true }).click();
-    const drawer = page.getByRole('dialog', { name: 'Model details' });
-    await expect(drawer).toBeVisible();
-    // The page behind the open drawer is inert; the drawer and the confirmation above it are not.
-    await expect(page.locator('.models-layout')).toBeVisible();
-    expect(await page.locator('.models-layout').evaluate((element) => element.closest('[inert]') !== null)).toBe(true);
-    // inert holds through the display: contents wrapper: a control behind the drawer cannot take focus.
+    await inspect(page, 'alpha-4bit');
+    const dialog = detail(page);
+    await expect(dialog.getByRole('heading', { level: 2 })).toHaveText('alpha-4bit');
+    // Native modal: a control behind the dialog cannot take focus, with no inert wrapper of our own.
+    await expect(page.locator('[inert]')).toHaveCount(0);
     expect(await page.getByTestId('models-search').evaluate((element) => { (element as HTMLElement).focus(); return document.activeElement === element; })).toBe(false);
-    await drawer.getByTestId('models-delete').click();
+    await dialog.getByTestId('models-delete').click();
     await expect(page.getByTestId('models-confirm')).toBeVisible();
     await page.getByTestId('models-confirm').getByRole('button', { name: 'Cancel', exact: true }).click();
     await expect(page.getByTestId('models-confirm')).toHaveCount(0);
-    await expect(drawer.getByTestId('models-delete')).toBeFocused();
-    await drawer.getByRole('button', { name: 'Close', exact: true }).click();
-    await expect(drawer).toBeHidden();
-    // Closed, the page is live again and focus is back on the Inspect button that opened the drawer,
-    // even though that button sat under the inert wrapper while the drawer was open.
-    expect(await page.locator('.models-layout').evaluate((element) => element.closest('[inert]') === null)).toBe(true);
+    await expect(dialog.getByTestId('models-delete')).toBeFocused();
+    await closeDetail(page);
+    // Closed, focus is back on the Inspect button that opened the dialog.
     await expect(page.getByRole('button', { name: `Inspect ${isolate('alpha-4bit')}`, exact: true })).toBeFocused();
-    // A confirmed Unload disables the control that opened it; focus stays in the drawer, not on the page behind it.
-    await page.getByRole('button', { name: `Inspect ${isolate('bravo-4bit')}`, exact: true }).click();
-    await expect(drawer.getByRole('heading', { level: 3 })).toHaveText('bravo-4bit');
-    await drawer.getByTestId('models-unload').click();
+    // A confirmed Stop disables the control that opened it; focus stays in the dialog, not on the page behind it.
+    await inspect(page, 'bravo-4bit');
+    await expect(dialog.getByRole('heading', { level: 2 })).toHaveText('bravo-4bit');
+    await dialog.getByTestId('models-unload').click();
     await page.getByTestId('models-confirm-submit').click();
     await expect.poll(() => api.posts.length).toBe(1);
-    await expect(drawer.getByRole('button', { name: 'Close', exact: true })).toBeFocused();
+    await expect.poll(() => page.evaluate(() => Boolean(document.activeElement?.closest('[data-testid="models-inspector-drawer"]')))).toBe(true);
     await expectSafeLayout(page);
-    // WCAG rules only: the shared Drawer renders <aside role="dialog">, which axe's best-practice
-    // aria-allowed-role flags on the navigation sheet as well.
     await expectAxeClean(page);
   });
 
-  test('below 1100 px Escape in a drawer confirmation closes only the confirmation, and Tab reaches the Details disclosure', async ({ page }) => {
+  test('at 390 px the detail dialog switches its tabs, Escape in a confirmation closes only the confirmation, and Tab stays in the dialog', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await installLibrary(page, catalog());
     await login(page);
-    await page.getByRole('button', { name: `Inspect ${isolate('alpha-4bit')}`, exact: true }).click();
-    const drawer = page.getByRole('dialog', { name: 'Model details' });
-    await expect(drawer).toBeVisible();
-    const remove = drawer.getByTestId('models-delete');
+    await inspect(page, 'alpha-4bit');
+    const dialog = detail(page);
+    const tabs = dialog.getByRole('tab');
+    await expect(tabs).toHaveCount(3);
+    for (const [index, name] of ['Overview', 'Capabilities', 'Advanced'].entries()) await expect(tabs.nth(index)).toHaveAccessibleName(name);
+    await expect(dialog.getByRole('tab', { name: 'Overview', exact: true })).toHaveAttribute('aria-selected', 'true');
+    await dialog.getByRole('tab', { name: 'Capabilities', exact: true }).click();
+    await expect(dialog.getByRole('tab', { name: 'Capabilities', exact: true })).toHaveAttribute('aria-selected', 'true');
+    await expect(dialog.locator('.models-capabilities')).toBeVisible();
+    expect(await horizontalOverflow(page)).toBeLessThanOrEqual(1);
+    const remove = dialog.getByTestId('models-delete');
     await remove.click();
     await expect(page.getByTestId('models-confirm')).toBeVisible();
-    // The native confirmation owns this Escape: it closes itself and hands focus back to the
-    // drawer's Delete, and the drawer beneath it stays open.
+    // The confirmation owns this Escape: it closes itself and hands focus back to the dialog's
+    // Delete, and the dialog beneath it stays open.
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('models-confirm')).toHaveCount(0);
-    await expect(drawer).toBeVisible();
-    await expect(drawer).toHaveAttribute('open', '');
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toHaveAttribute('open', '');
     await expect(remove).toBeFocused();
-    // The Details disclosure holds the ids, reasons, roots and docs link, which nothing else on
-    // the page shows below 1100 px, so it and everything inside it must be in the Tab cycle.
-    await page.keyboard.press('Tab');
-    await expect(drawer.locator('summary')).toBeFocused();
-    await expect(drawer.locator('summary')).toHaveText('Details');
+    // The Advanced tab holds the ids, reasons, roots and docs link inside the Details disclosure,
+    // which nothing else on the page shows, so it and everything inside it must be in the Tab cycle.
+    await dialog.getByRole('tab', { name: 'Advanced', exact: true }).click();
+    await dialog.locator('summary').focus();
+    await expect(dialog.locator('summary')).toHaveText('Details');
     await page.keyboard.press('Enter');
-    await expect(drawer.getByTestId('models-details')).toHaveJSProperty('open', true);
+    await expect(dialog.getByTestId('models-details')).toHaveJSProperty('open', true);
     // The body mounts from the async toggle event, a task after `open` flips; wait for it.
-    await expect(drawer.getByRole('link', { name: 'API task documentation', exact: true })).toBeVisible();
+    await expect(dialog.getByRole('link', { name: 'API task documentation', exact: true })).toBeVisible();
     const reached: string[] = [];
-    for (let step = 0; step < 12 && reached.at(-1) !== 'Close'; step += 1) {
+    for (let step = 0; step < 16 && reached.at(-1) !== 'Close'; step += 1) {
       await page.keyboard.press('Tab');
       const focus = await page.evaluate(() => {
         const active = document.activeElement;
-        return { inDrawer: Boolean(active?.closest('[data-testid="models-inspector-drawer"]')), name: active?.getAttribute('aria-label') ?? active?.textContent?.trim() ?? '' };
+        return { inDialog: Boolean(active?.closest('[data-testid="models-inspector-drawer"]')), name: active?.getAttribute('aria-label') ?? active?.textContent?.trim() ?? '' };
       });
-      expect(focus.inDrawer, `Tab ${step + 1} left the drawer`).toBe(true);
+      expect(focus.inDialog, `Tab ${step + 1} left the dialog`).toBe(true);
       reached.push(focus.name);
     }
     expect(reached).toContain('Copy command');
-    // The docs link is the drawer's last stop: Tab from it wraps to Close, and Shift+Tab comes back.
-    expect(reached.slice(-2)).toEqual(['API task documentation', 'Close']);
-    await expect(drawer.getByRole('button', { name: 'Close', exact: true })).toBeFocused();
+    expect(reached).toContain('API task documentation');
+    // The footer's actions come last; Tab from the pill wraps to Close, and Shift+Tab comes back.
+    expect(reached.slice(-2)).toEqual(['Run', 'Close']);
     await page.keyboard.press('Shift+Tab');
-    await expect(drawer.getByRole('link', { name: 'API task documentation', exact: true })).toBeFocused();
+    await expect(dialog.getByTestId('models-load')).toBeFocused();
     await expectAxeClean(page);
   });
 
-  // A download row has no inspector to recover what the narrow list hides, so its name cell carries
+  // A download row has no detail dialog to recover what the narrow list hides, so its name cell carries
   // the progress and state that the Size and State columns hold at wider widths.
   test('at 390 px a download row still shows its progress, its state and Cancel', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     const api = await installLibrary(page, []);
     await login(page);
-    await page.getByTestId('models-add').click();
+    await openAddModel(page);
     await page.getByTestId('models-repo').fill('mlx-community/SmolLM-135M-Instruct-4bit');
     await page.getByTestId('models-public-repo').check();
     await page.getByTestId('models-download-submit').click();
@@ -592,11 +663,29 @@ test.describe('Models row actions', () => {
     await expectAxeClean(page);
   });
 
+  test('Enter in the Add model dialog submits it once consent is given, and only then', async ({ page }) => {
+    const api = await installLibrary(page, []);
+    await login(page);
+    await openAddModel(page);
+    const dialog = page.getByTestId('models-add-dialog');
+    await expect(dialog).toHaveAttribute('data-size', 'medium');
+    await page.getByTestId('models-repo').fill('mlx-community/SmolLM-135M-Instruct-4bit');
+    await page.getByTestId('models-repo').press('Enter');
+    await expect(dialog).toBeVisible();
+    expect(api.posts).toEqual([]);
+    await page.getByTestId('models-public-repo').check();
+    await page.getByTestId('models-repo').press('Enter');
+    await expect.poll(() => api.posts.length).toBe(1);
+    expect(api.posts[0].path).toBe('/ui-api/v1/downloads');
+    await expect(dialog).toHaveCount(0);
+  });
+
   test('an empty library at 390 px has no unreachable scroll region and offers the configured roots', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await installLibrary(page, []);
     await login(page);
     await expect(page.getByTestId('models-empty')).toBeVisible();
+    await expect(page.getByTestId('models-empty').getByTestId('models-add')).toBeVisible();
     expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
     await page.getByTestId('models-roots').click();
     await expect(page.getByTestId('models-roots-dialog')).toContainText('--models-dir /path/to/models');

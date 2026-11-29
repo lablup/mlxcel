@@ -1,5 +1,9 @@
+// Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
+// The Model and Server tabs. Model: the selection, the next-run profile, then the live values of
+// a Ready model (draft and Apply). Server: read-only facts, one per row, with the restart note;
+// the geometry, values under internal names and the read-only reasons sit one level in.
 import { ContextCheck } from './context-check';
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { t, type Locale } from '../../i18n/catalog';
 import { lifecycleLabel } from '../../provider-surfaces';
 import { ErrorBanner, Select } from '../../design-system/primitives';
@@ -9,6 +13,8 @@ import { ProfileSettings } from './profile-settings';
 import { recordServerSettings } from './server-defaults';
 import { HelpTip, startupLabel } from './setting-control';
 import { useSettingsTarget, type SettingsTarget } from './settings-target';
+import { LEVEL_TITLE } from './settings-index';
+import { DrillRow, LevelHeader, rowAnchorId, SettingRow, SettingsSection, useSettingsLevel, type SettingsLevel } from './settings-layout';
 import { containsRecord, hasUnknownSpelling, plainValueText, startupStringText, type ValuePath } from './value-text';
 
 /** The app-wide model selection, scoped here to what Settings observes. Selecting never loads. */
@@ -21,16 +27,20 @@ const unavailable = (locale: Locale): React.JSX.Element => <ErrorBanner tone="wa
 const noModel = (locale: Locale): React.JSX.Element => <ErrorBanner tone="info" title={t(locale, 'settings.server.no_model.title')} body={t(locale, 'settings.server.no_model.body')} />;
 const liveDisabled = (locale: Locale): React.JSX.Element => <ErrorBanner tone="info" title={t(locale, 'settings.server.live_disabled.title')} body={t(locale, 'settings.server.live_disabled.body')} />;
 
-/** Model tab: the selection, the next-load profile, then the live mutable values of a Ready model. */
+/** Model tab: the selection, the next-run profile, then the live mutable values of a Ready model. */
 export function ModelSettings({ locale }: { locale: Locale }): React.JSX.Element {
   const target = useSettingsTarget();
-  if (!target.connected) return <div className="screen-stack settings-sections">{unavailable(locale)}</div>;
+  const { level } = useSettingsLevel();
+  const liveLevel: SettingsLevel | null = level !== null && level.startsWith('model.live.') ? level : null;
+  if (!target.signedIn) return <div className="screen-stack settings-sections">{unavailable(locale)}</div>;
   const { selected, readyId, scope } = target;
+  // Positions stay fixed whatever the connection does, so the selector and the profile survive a stale blip.
   return (
     <div className="screen-stack settings-sections">
-      <ModelSelector locale={locale} target={target} />
-      <ProfileSettings key={selected?.identity.id ?? 'reusable'} model={selected} locale={locale} single={target.single} />
-      {readyId === null ? noModel(locale) : target.liveEnabled ? <LiveSettings key={readyId} modelId={readyId} scope={scope} locale={locale} /> : liveDisabled(locale)}
+      <LevelHeader locale={locale} parent={t(locale, 'settings.section.model')} title={liveLevel === null ? '' : t(locale, LEVEL_TITLE[liveLevel])} hidden={liveLevel === null} />
+      <div className="settings-rows" hidden={liveLevel !== null}><SettingRow anchor="model.selector"><ModelSelector locale={locale} target={target} /></SettingRow></div>
+      <div className="settings-level-host" hidden={liveLevel !== null}><ProfileSettings key={selected?.identity.id ?? 'reusable'} model={selected} locale={locale} single={target.single} /></div>
+      {!target.connected ? unavailable(locale) : readyId === null ? noModel(locale) : target.liveEnabled ? <LiveSettings key={readyId} modelId={readyId} scope={scope} locale={locale} /> : liveDisabled(locale)}
     </div>
   );
 }
@@ -57,13 +67,16 @@ const rowLabel = (locale: Locale, path: readonly string[], value: unknown): stri
  * Values the catalog has no label for (a field or sub-field newer than this UI), under their raw
  * names. Internal identifiers are not user copy, so they appear only inside this disclosure (#2334).
  */
-function RawValues({ locale, rows, testId }: { locale: Locale; rows: readonly (readonly [string, unknown, React.ReactNode])[]; testId?: string }): React.JSX.Element {
+function RawValues({ locale, rows }: { locale: Locale; rows: readonly (readonly [string, unknown, React.ReactNode])[] }): React.JSX.Element {
   return (
-    <details className="settings-disclosure" data-testid={testId}>
+    <details className="settings-disclosure">
       <summary>{t(locale, 'settings.server.startup.other')}</summary>
-      <dl className="settings-values settings-keys">{rows.map(([key, value, text]) => <div key={key} className={isStructured(value) ? 'settings-value-group' : undefined}><dt>{key}</dt><dd>{text}</dd></div>)}</dl>
+      <RawList rows={rows} />
     </details>
   );
+}
+function RawList({ rows }: { rows: readonly (readonly [string, unknown, React.ReactNode])[] }): React.JSX.Element {
+  return <dl className="settings-values settings-keys">{rows.map(([key, value, text]) => <div key={key} className={isStructured(value) ? 'settings-value-group' : undefined}><dt>{key}</dt><dd>{text}</dd></div>)}</dl>;
 }
 
 /** A structured startup value (tensor parallel, prompt cache, CORS, ...) as labelled sub-rows rather than a JSON string. */
@@ -79,9 +92,8 @@ function StartupSubValues({ locale, value, path }: { locale: Locale; value: Read
   );
 }
 
-/** Startup values as text: a disabled input per value would make the tab several screens tall. */
-function StartupValues({ locale, specs, current }: { locale: Locale; specs: readonly SettingSpec[]; current: Readonly<Record<string, unknown>> }): React.JSX.Element {
-  const titleId = useId();
+/** Startup values as text, one per row: a disabled input per value would make the tab several screens tall. */
+function StartupValues({ locale, specs, current, details }: { locale: Locale; specs: readonly SettingSpec[]; current: Readonly<Record<string, unknown>>; details: boolean }): React.JSX.Element {
   const reasons = new Map<string, string[]>();
   for (const spec of specs) {
     const reason = spec.reason ?? spec.help;
@@ -95,19 +107,28 @@ function StartupValues({ locale, specs, current }: { locale: Locale; specs: read
   const rows = specs.map((spec) => { const value = valueOf(spec); return { spec, value, label: rowLabel(locale, [spec.name], value) }; });
   const raw = rows.filter((row) => row.label === null);
   return (
-    <section className="screen-stack" aria-labelledby={titleId}>
-      <h2 id={titleId}>{t(locale, 'settings.live.startup')}</h2>
-      <dl className="settings-values" data-testid="settings-startup-values">
-        {rows.filter((row) => row.label !== null).map(({ spec, value, label }) => <div key={spec.name} data-setting={spec.name} className={isStructured(value) ? 'settings-value-group' : undefined}><dt>{label}</dt><dd>{text(spec, value, [spec.name])}</dd></div>)}
-      </dl>
-      {raw.length > 0 ? <RawValues locale={locale} testId="settings-startup-other" rows={raw.map(({ spec, value }) => [spec.name, value, text(spec, value, null)] as const)} /> : null}
-      {/* Server reason strings are internal wording, kept inside an explicit disclosure. */}
-      <details className="settings-disclosure">
-        <summary>{t(locale, 'settings.server.startup.reasons')}</summary>
-        <dl className="settings-reasons">{[...reasons].map(([reason, names]) => <div key={reason}><dt>{reason}</dt><dd>{names.join(', ')}</dd></div>)}</dl>
-      </details>
-    </section>
+    <>
+      <SettingsSection title={t(locale, 'settings.live.startup')} hidden={details}>
+        <dl className="settings-values" data-testid="settings-startup-values">
+          {rows.filter((row) => row.label !== null).map(({ spec, value, label }) => <div key={spec.name} id={rowAnchorId(`startup.${spec.name}`)} data-setting-row={`startup.${spec.name}`} data-setting={spec.name} className={isStructured(value) ? 'settings-value-group' : undefined}><dt>{label}</dt><dd>{text(spec, value, [spec.name])}</dd></div>)}
+        </dl>
+      </SettingsSection>
+      {raw.length > 0 ? (
+        <SettingsSection title={t(locale, 'settings.server.startup.other')} hidden={!details} testId="settings-startup-other">
+          <SettingRow anchor="server.other" wide><RawList rows={raw.map(({ spec, value }) => [spec.name, value, text(spec, value, null)] as const)} /></SettingRow>
+        </SettingsSection>
+      ) : null}
+      {/* Server reason strings are internal wording, kept one level in. */}
+      <SettingsSection title={t(locale, 'settings.server.startup.reasons')} hidden={!details}>
+        <SettingRow anchor="server.reasons" wide><dl className="settings-reasons">{[...reasons].map(([reason, names]) => <div key={reason}><dt>{reason}</dt><dd>{names.join(', ')}</dd></div>)}</dl></SettingRow>
+      </SettingsSection>
+    </>
   );
+}
+
+/** A read-only fact as a row: its name on the start side, its value on the end. */
+function ValueRow({ anchor, label, children, testId }: { anchor: string; label: string; children: React.ReactNode; testId?: string }): React.JSX.Element {
+  return <div id={rowAnchorId(anchor)} data-setting-row={anchor}><dt>{label}</dt><dd data-testid={testId}>{children}</dd></div>;
 }
 
 /** Server tab: read-only facts about the selected Ready model's server. */
@@ -118,7 +139,6 @@ export function ServerSettings({ locale }: { locale: Locale }): React.JSX.Elemen
   const [propsFailed, setPropsFailed] = useState(false);
   const [startup, setStartup] = useState<SettingsResponse | null>(null);
   const [startupFailed, setStartupFailed] = useState(false);
-  const contextTitleId = useId();
   useEffect(() => {
     setProps(null); setPropsFailed(false);
     if (readyId === null) return;
@@ -138,31 +158,35 @@ export function ServerSettings({ locale }: { locale: Locale }): React.JSX.Elemen
     return () => controller.abort();
   // The scope object is rebuilt on every render; its fields are the real dependency.
   }, [actions, readyId, scope?.instance, scope?.revision, liveEnabled]);
-  if (!target.connected) return <div className="screen-stack settings-sections">{unavailable(locale)}</div>;
+  const { level } = useSettingsLevel();
+  const details = level === 'server.details';
+  if (!target.signedIn) return <div className="screen-stack settings-sections">{unavailable(locale)}</div>;
   const unknown = t(locale, 'settings.server.unknown');
   // /props reports the same spelling as the kv_cache_mode startup value, so it reads from the same labels.
   const kvCacheMode = props?.kvCacheMode ?? null;
   const readOnly = startup?.schema.filter((spec) => !spec.mutable) ?? [];
+  const detailsTitle = t(locale, LEVEL_TITLE['server.details']);
   return (
     <div className="screen-stack settings-sections">
-      <ModelSelector locale={locale} target={target} />
-      {readyId === null ? noModel(locale) : <>
-        <section className="screen-stack" aria-labelledby={contextTitleId}>
-          <div className="settings-heading"><h2 id={contextTitleId}>{t(locale, 'settings.server.context.title')}</h2><HelpTip label={t(locale, 'settings.help.context')} content={t(locale, 'settings.server.context.n_ctx_hint')} /></div>
-          {propsFailed ? <ErrorBanner tone="info" title={t(locale, 'settings.server.props_unavailable.title')} body={t(locale, 'settings.server.props_unavailable.body')} testId="settings-props-unavailable" /> : null}
+      <LevelHeader locale={locale} parent={t(locale, 'settings.section.server')} title={detailsTitle} hidden={!details} />
+      <div className="settings-rows" hidden={details}><SettingRow anchor="server.selector"><ModelSelector locale={locale} target={target} /></SettingRow></div>
+      {!target.connected ? unavailable(locale) : readyId === null ? noModel(locale) : <>
+        <SettingsSection title={t(locale, 'settings.server.context.title')} help={<HelpTip label={t(locale, 'settings.help.context')} content={t(locale, 'settings.server.context.n_ctx_hint')} />} status={propsFailed ? <ErrorBanner tone="info" title={t(locale, 'settings.server.props_unavailable.title')} body={t(locale, 'settings.server.props_unavailable.body')} testId="settings-props-unavailable" /> : null} hidden={details}>
           <dl className="settings-values" data-testid="settings-context-values">
-            <div><dt>{t(locale, 'settings.server.context.n_ctx')}</dt><dd data-testid="settings-context-n-ctx">{props?.nCtx?.toString() ?? unknown}</dd></div>
-            <div><dt>{t(locale, 'settings.server.context.slots')}</dt><dd>{props?.totalSlots?.toString() ?? unknown}</dd></div>
-            <div><dt>{t(locale, 'settings.server.context.kv_mode')}</dt><dd>{kvCacheMode === null ? unknown : startupStringText(locale, ['kv_cache_mode'], kvCacheMode) ?? kvCacheMode}</dd></div>
+            <ValueRow anchor="server.n_ctx" label={t(locale, 'settings.server.context.n_ctx')} testId="settings-context-n-ctx">{props?.nCtx?.toString() ?? unknown}</ValueRow>
+            <ValueRow anchor="server.slots" label={t(locale, 'settings.server.context.slots')}>{props?.totalSlots?.toString() ?? unknown}</ValueRow>
+            <ValueRow anchor="server.kv_mode" label={t(locale, 'settings.server.context.kv_mode')}>{kvCacheMode === null ? unknown : startupStringText(locale, ['kv_cache_mode'], kvCacheMode) ?? kvCacheMode}</ValueRow>
           </dl>
-          <details className="settings-disclosure">
-            <summary>{t(locale, 'settings.server.context.geometry')}</summary>
+          <SettingRow anchor="server.context_check" wide><ContextCheck key={readyId} modelId={readyId} nCtx={props?.nCtx ?? null} locale={locale} /></SettingRow>
+        </SettingsSection>
+        {!liveEnabled ? (details ? null : liveDisabled(locale)) : startupFailed ? (details ? null : <ErrorBanner tone="warning" title={t(locale, 'settings.server.startup.failed')} body={t(locale, 'settings.live.unavailable')} />) : startup === null ? null : <StartupValues locale={locale} specs={readOnly} current={startup.current} details={details} />}
+        <div className="settings-rows" hidden={details}><DrillRow level="server.details" label={detailsTitle} description={t(locale, 'settings.level.server_details.description')} /></div>
+        <SettingsSection title={t(locale, 'settings.server.context.geometry')} hidden={!details}>
+          <SettingRow anchor="server.geometry" wide>
             <p className="settings-note">{t(locale, 'settings.server.context.source')}</p>
             <code className="settings-cli">{props === null || props.geometry === null ? t(locale, 'settings.server.context.geometry_unknown') : JSON.stringify(props.geometry)}</code>
-          </details>
-          <ContextCheck key={readyId} modelId={readyId} nCtx={props?.nCtx ?? null} locale={locale} />
-        </section>
-        {!liveEnabled ? liveDisabled(locale) : startupFailed ? <ErrorBanner tone="warning" title={t(locale, 'settings.server.startup.failed')} body={t(locale, 'settings.live.unavailable')} /> : startup === null ? null : <StartupValues locale={locale} specs={readOnly} current={startup.current} />}
+          </SettingRow>
+        </SettingsSection>
       </>}
     </div>
   );

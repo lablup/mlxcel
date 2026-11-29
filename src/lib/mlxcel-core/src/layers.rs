@@ -2652,8 +2652,9 @@ pub struct QuantizedTensorShapes<'a> {
 ///
 /// Used by: [`validate_quantized_packing`],
 ///          [`UnifiedLinear::from_weights_with_mode`], SwitchLayers
-///          (`SwitchLinear::from_stacked_parts`) and Raon1MiniQuant
-///          (`check_scales_match_weight`)
+///          (`SwitchLinear::from_stacked_parts`), Raon1MiniQuant
+///          (`check_scales_match_weight`) and Lille130mShapes
+///          (`check_packing`, which also covers the quantized embedding)
 pub fn check_scales_leading_axes(
     label: &str,
     weight_shape: &[i32],
@@ -5108,7 +5109,7 @@ pub fn compiled_swiglu_mlp_fp16(
 /// differing layouts, or a ModelOpt per-tensor `global_scale` the kernel has
 /// no argument for), so callers can preserve their existing fallback path.
 ///
-/// Used by: SmolLM3, StableLM, Exaone4, Jamba and Talkie
+/// Used by: SmolLM3, StableLM, Exaone4, Jamba, Talkie and Lille130m
 pub fn compiled_swiglu_mlp(
     x: &MlxArray,
     gate_proj: &UnifiedLinear,
