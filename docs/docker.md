@@ -89,7 +89,7 @@ Override any of them with `-e`. `MLXCEL_SHUTDOWN_TIMEOUT`, `LLAMA_API_KEY` and t
 
 ## User, shell and filesystem
 
-The container runs as uid and gid 65532 (`nonroot`). The runtime image has no shell: `docker exec mlxcel sh` fails, and `docker run --entrypoint sh` exits with 127. Use the `-debug` tag when you need a shell; it is a different image built on the full CUDA toolkit.
+The container runs as uid and gid 65532 (account `mlxcel` in the image's `/etc/passwd` and `/etc/group`). The runtime image has no shell: `docker exec mlxcel sh` fails, and `docker run --entrypoint sh` exits with 127. Use the `-debug` tag when you need a shell; it is a different image built on the full CUDA toolkit.
 
 Everything the server writes goes to `/models`, `/cache` and `/tmp`. The Helm chart runs it with a read-only root filesystem and an `emptyDir` on `/tmp`; with Docker the equivalent is `--read-only --tmpfs /tmp`, which has not been run with Docker.
 

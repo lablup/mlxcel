@@ -104,7 +104,7 @@ helm upgrade --install llm oci://ghcr.io/lablup/charts/mlxcel --version X.Y.Z -f
 - `/cache` 자체가 신뢰 루트라서 root 소유이거나 그룹 또는 모두가 쓸 수 있는 볼륨 루트도 받아들입니다. 그 아래는 서버가 `0700`으로 만들고 uid 65532 기준으로 소유자를 검사하며, 캐시 항목은 65532가 소유하고 그룹과 기타 사용자의 쓰기 권한이 없어야 합니다.
 - 기본값 `fsGroupChangePolicy: OnRootMismatch`는 그대로 두세요. `Always`이면 소유권 관리를 지원하는 볼륨에서 kubelet이 마운트할 때마다 모든 파일에 그룹 쓰기 권한을 다시 부여하고, 캐시는 두 번째 파드부터 그룹이 쓸 수 있게 된 디렉터리와 항목을 거부합니다.
 
-kind(v1.37)에서 `fsGroup: 65532`로 kubelet이 `/cache`에 적용한 결과는 [차트 검증 기록](benchmark_results/helm-chart-kind-2026-11-29.md)에 있습니다.
+kind v0.33.0(Kubernetes v1.37)에서 `fsGroup: 65532`로 kubelet이 `/cache`에 적용한 결과는 [차트 검증 기록](benchmark_results/helm-chart-kind-2026-11-29.md)에 있습니다.
 
 | 볼륨 | 정책 | 볼륨 루트 | 다음 파드의 캐시 디렉터리 | 다음 파드의 캐시 항목 |
 |---|---|---|---|---|
@@ -181,7 +181,7 @@ extraEnv:
 
 - CI에서 `helm lint`, `ct lint`, 기본값과 모든 `ci/*-values.yaml`의 `helm template` 결과를 `kubeconform`과 차트 불변 조건으로 검사(`scripts/ci/check_helm_chart.py`).
 - kind에서 `restricted` Pod Security Standard 승인과 위의 볼륨 모드([기록](benchmark_results/helm-chart-kind-2026-11-29.md)). kind에는 GPU가 없고 차트의 이미지도 게시되지 않아서 mlxcel을 실행한 파드는 없었습니다.
-- 릴리스 패키징. `scripts/ci/helm_chart_package_test.sh`가 안정, 프리릴리스, 수동 실행 태그로 차트를 패키징하고, 패키지의 `version`, `appVersion`, 렌더링된 모든 `image:`가 릴리스가 게시하는 이미지 태그와 일치하는지 확인합니다. 패키지를 로컬 OCI 레지스트리에 푸시한 뒤 `helm show chart`, `helm pull`, `helm template`(Helm 3.22.1과 4.3.2)으로 다시 읽었고, 위에서 설명한 프리릴리스 동작도 여기서 확인했습니다. 이 패키지를 로컬 레지스트리에서 `restricted` Pod Security Standard를 강제하는 kind 네임스페이스에 `helm install`하자 두 컨테이너 모두 `ghcr.io/lablup/mlxcel:v<version>-cuda13` 이미지로 파드가 승인 실패 없이 생성됐습니다. 이미지가 존재하지 않아 파드는 `Pending`에 머물렀습니다.
+- 릴리스 패키징. `scripts/ci/helm_chart_package_test.sh`가 안정, 프리릴리스, 수동 실행 태그로 차트를 패키징하고, 패키지의 `version`, `appVersion`, 렌더링된 모든 `image:`가 릴리스가 게시하는 이미지 태그와 일치하는지 확인합니다. 패키지를 로컬 OCI 레지스트리에 푸시한 뒤 `helm show chart`, `helm pull`, `helm template`(Helm 3.22.1과 4.3.2)으로 다시 읽었고, 위에서 설명한 프리릴리스 동작도 여기서 확인했습니다([기록](benchmark_results/helm-chart-oci-publish-2026-11-29.md)). 이 패키지를 로컬 레지스트리에서 `restricted` Pod Security Standard를 강제하는 kind 네임스페이스에 `helm install`하자 두 컨테이너 모두 `ghcr.io/lablup/mlxcel:v<version>-cuda13` 이미지로 파드가 승인 실패 없이 생성됐습니다. 이미지가 존재하지 않아 파드는 `Pending`에 머물렀습니다.
 
 검증하지 않은 항목:
 

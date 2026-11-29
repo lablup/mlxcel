@@ -104,7 +104,7 @@ The kernel cache refuses directories that other users could write, since whoever
 - `/cache` itself is the trusted root, so a root-owned, group- or world-writable volume root is accepted. Everything below it is created `0700` by the server and owner-checked against uid 65532; each cache entry must be owned by 65532 with no group or other write access.
 - `fsGroupChangePolicy: OnRootMismatch` is the default and should stay. With `Always`, kubelet re-applies group write to everything on a volume that supports ownership management at each mount, and the cache then refuses the group-writable directories and entries from the second pod on.
 
-What kubelet did to `/cache` on kind (v1.37) with `fsGroup: 65532`, from the [chart validation record](benchmark_results/helm-chart-kind-2026-11-29.md):
+What kubelet did to `/cache` on kind v0.33.0 (Kubernetes v1.37) with `fsGroup: 65532`, from the [chart validation record](benchmark_results/helm-chart-kind-2026-11-29.md):
 
 | Volume | Policy | Volume root | Cache directories in the next pod | Cache entry in the next pod |
 |---|---|---|---|---|
@@ -181,7 +181,7 @@ The pod and every container satisfy the `restricted` Pod Security Standard: `run
 
 - `helm lint`, `ct lint`, and `helm template` of the default and every `ci/*-values.yaml` through `kubeconform` plus the chart invariants (`scripts/ci/check_helm_chart.py`), in CI.
 - Admission under the `restricted` Pod Security Standard on kind, and the volume modes above ([record](benchmark_results/helm-chart-kind-2026-11-29.md)). kind has no GPU and the chart's image was not published, so no pod ran mlxcel.
-- The release packaging: `scripts/ci/helm_chart_package_test.sh` packages the chart for stable, prerelease and manual-dispatch tags and checks that the packaged `version`, `appVersion` and every rendered `image:` agree with the image tag the release publishes. The package was pushed to a local OCI registry and read back with `helm show chart`, `helm pull` and `helm template` (Helm 3.22.1 and 4.3.2), including the prerelease behavior described above. `helm install` of that package from the local registry into a kind namespace enforcing the `restricted` Pod Security Standard created the pod with `ghcr.io/lablup/mlxcel:v<version>-cuda13` in both containers and no admission failure; the image does not exist, so the pod stayed `Pending`.
+- The release packaging: `scripts/ci/helm_chart_package_test.sh` packages the chart for stable, prerelease and manual-dispatch tags and checks that the packaged `version`, `appVersion` and every rendered `image:` agree with the image tag the release publishes. The package was pushed to a local OCI registry and read back with `helm show chart`, `helm pull` and `helm template` (Helm 3.22.1 and 4.3.2), including the prerelease behavior described above ([record](benchmark_results/helm-chart-oci-publish-2026-11-29.md)). `helm install` of that package from the local registry into a kind namespace enforcing the `restricted` Pod Security Standard created the pod with `ghcr.io/lablup/mlxcel:v<version>-cuda13` in both containers and no admission failure; the image does not exist, so the pod stayed `Pending`.
 
 Not validated:
 

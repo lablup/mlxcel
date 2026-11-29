@@ -89,7 +89,7 @@ docker run -d --name mlxcel --gpus all -p 127.0.0.1:8080:8080 --stop-timeout 45 
 
 ## 사용자, 셸, 파일시스템
 
-컨테이너는 uid와 gid 65532(`nonroot`)로 실행됩니다. runtime 이미지에는 셸이 없어서 `docker exec mlxcel sh`는 실패하고 `docker run --entrypoint sh`는 종료 코드 127로 끝납니다. 셸이 필요하면 `-debug` 태그를 쓰되, 전체 CUDA 툴킷 위에 만든 별개의 이미지라는 점을 감안하세요.
+컨테이너는 uid와 gid 65532(이미지의 `/etc/passwd`와 `/etc/group`에 있는 `mlxcel` 계정)로 실행됩니다. runtime 이미지에는 셸이 없어서 `docker exec mlxcel sh`는 실패하고 `docker run --entrypoint sh`는 종료 코드 127로 끝납니다. 셸이 필요하면 `-debug` 태그를 쓰되, 전체 CUDA 툴킷 위에 만든 별개의 이미지라는 점을 감안하세요.
 
 서버가 쓰는 위치는 `/models`, `/cache`, `/tmp`뿐입니다. Helm 차트는 루트 파일시스템을 읽기 전용으로 두고 `/tmp`에 `emptyDir`를 붙여 실행하는데, Docker에서 같은 구성은 `--read-only --tmpfs /tmp`이고 Docker로는 아직 실행해 보지 않았습니다.
 
