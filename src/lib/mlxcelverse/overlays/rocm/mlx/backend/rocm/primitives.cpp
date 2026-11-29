@@ -42,6 +42,9 @@ NO_GPU_MULTI(Eig)
 NO_GPU_MULTI(Eigh)
 // Added upstream after the fork's merge base; no ROCm kernels yet.
 NO_GPU(GatherQQMM)
+// Added upstream at pin 5a48f9cc (LOCAL_FIXES.md item 79); no ROCm kernels yet.
+NO_GPU(GroupedMM)
+NO_GPU(SignBit)
 // SearchSorted is implemented in sort.hip (mlxcelverse, lablup/mlxcel#1825).
 
 namespace fast {

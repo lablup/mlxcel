@@ -45,6 +45,15 @@
 //! wiring) and not kernel rounding. They also require that the drafter
 //! actually had proposals accepted, so "equal" cannot be reached by a
 //! drafter that proposes nothing useful.
+//!
+//! On CUDA, "classic decode's arithmetic" is one fixed arithmetic only under
+//! `MLXCEL_SDPA_DETERMINISTIC=1`. Without it, decode attention takes cuDNN's
+//! stream-K engine, which does not reduce in a fixed order, and which engine
+//! a shape gets depends on what the process ran before: an earlier sink-SDPA
+//! test in the same lib binary was enough to flip a near-tie on the 290-token
+//! MiniCPM5 prompt at MLX 5a48f9cc. A CUDA build therefore skips these gates
+//! without the flag (and fails under `MLXCEL_REQUIRE_MODELS=1`), the way
+//! `scheduler_real_batch_parity_tests.rs` does.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -90,6 +99,23 @@ fn local_checkpoint(repo_id: &str, store_names: &[&str]) -> Option<PathBuf> {
         eprintln!("skipping real-checkpoint gate: {reason}");
     }
     found
+}
+
+/// `false` skips the test on a CUDA build that runs without
+/// `MLXCEL_SDPA_DETERMINISTIC=1` (see the module docs), unless
+/// `MLXCEL_REQUIRE_MODELS` is set, which makes it a failure instead.
+fn deterministic_attention() -> bool {
+    if !cfg!(feature = "cuda") || std::env::var("MLXCEL_SDPA_DETERMINISTIC").is_ok_and(|v| v == "1")
+    {
+        return true;
+    }
+    let reason = "run with MLXCEL_SDPA_DETERMINISTIC=1: CUDA decode attention does not \
+                  reduce in a fixed order without it";
+    if std::env::var("MLXCEL_REQUIRE_MODELS").is_ok_and(|v| v != "0") {
+        panic!("MLXCEL_REQUIRE_MODELS is set: {reason}");
+    }
+    eprintln!("skipping real-checkpoint gate: {reason}");
+    false
 }
 
 fn input(tokens: &[i32]) -> UniquePtr<MlxArray> {
@@ -335,6 +361,9 @@ fn qwen3_4b_with_the_speculators_dspark_drafter_emits_classic_tokens() {
     ) else {
         return;
     };
+    if !deterministic_attention() {
+        return;
+    }
     let _runtime = crate::initialize_runtime();
     let (target, _args) = Qwen3Model::load(&target_dir).expect("Qwen3-4B loads");
     check_pairing("qwen3-4b", &target, &target_dir, &drafter_dir);
@@ -348,6 +377,9 @@ fn minicpm5_2b_with_the_openbmb_dspark_drafter_emits_classic_tokens() {
     ) else {
         return;
     };
+    if !deterministic_attention() {
+        return;
+    }
     let _runtime = crate::initialize_runtime();
     let (target, _args) = Llama3Model::load(&target_dir).expect("MiniCPM5-2B loads");
     check_pairing("minicpm5-2b", &target, &target_dir, &drafter_dir);

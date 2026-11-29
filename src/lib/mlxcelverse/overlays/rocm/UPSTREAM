@@ -2,7 +2,7 @@ source: https://github.com/NripeshN/mlx
 branch: rocm-support
 commit: 75915908dfe5028335d318b10340313744fd3a8d
 fork_upstream_merge_base: 39886de461d4f014cd60a3a68ad42fd8d776754a
-retargeted_to_mlx_pin: fc344c986c4169d99f76b5d95ae6b4a58a359a63
+retargeted_to_mlx_pin: 5a48f9cc2631804ea985c4289e34f0b1e4f66c60
 license: MIT (see the MLX LICENSE and NOTICE)
 copied_when: MLX_BUILD_ROCM=ON (cargo feature `rocm`)
 local_fixes: LOCAL_FIXES.md

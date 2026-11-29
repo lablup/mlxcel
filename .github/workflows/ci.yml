@@ -206,8 +206,7 @@ jobs:
               # and this is the heaviest job on the shared GB10 runner. Most of
               # epic #1801's pull requests touch only `overlays/rocm/`, so before
               # this exclusion every one of them woke the CUDA job
-              # (lablup/mlxcel#1992). `overlays/cpu/` is not excluded because
-              # every build compiles it (#2248).
+              # (lablup/mlxcel#1992).
               - '!src/lib/mlxcelverse/overlays/rocm/**'
               - '!src/lib/mlxcelverse/overlays/metal/**'
               - 'src/lib/mlxcel-core/build.rs'
@@ -221,8 +220,7 @@ jobs:
             rocm:
               - 'src/lib/mlxcelverse/**'
               # The mirror of the exclusion above: neither the Metal overlay nor
-              # the CUDA overlay reaches a HIP compile. `overlays/cpu/` is not
-              # excluded: the ROCm build compiles it too (#2248).
+              # the CUDA overlay reaches a HIP compile.
               - '!src/lib/mlxcelverse/overlays/metal/**'
               - '!src/lib/mlxcelverse/overlays/cuda/**'
               - 'src/lib/mlxcel-core/build.rs'
@@ -281,9 +279,6 @@ jobs:
             # job costs seconds warm, unlike the CUDA jobs those excludes
             # protect.
             cpu_link:
-              # The CPU backend overlay compiles into every build, this one
-              # included (#2248).
-              - 'src/lib/mlxcelverse/overlays/cpu/**'
               - '**/*.rs'
               - '**/Cargo.toml'
               - 'Cargo.lock'
