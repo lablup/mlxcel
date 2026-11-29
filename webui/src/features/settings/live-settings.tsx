@@ -100,8 +100,9 @@ export function LiveSettings({ modelId, scope, locale }: { modelId: string; scop
     const controller = request.current;
     if (controller === null || controller.signal.aborted) return;
     if (current === null) return;
-    const values: Record<string, unknown> = {};
-    const invalid: Record<string, string> = {};
+    // Null-prototype records: a server name such as `__proto__` stays an own key of the PATCH body and of the error count.
+    const values: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    const invalid: Record<string, string> = Object.create(null) as Record<string, string>;
     for (const spec of current.schema) if (Object.hasOwn(draft, spec.name)) {
       try { values[spec.name] = parseSettingInput(spec, draft[spec.name]); } catch (error) { invalid[spec.name] = error instanceof Error ? error.message : t(locale, 'settings.live.invalid_value'); }
     }

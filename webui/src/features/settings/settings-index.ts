@@ -143,6 +143,17 @@ export function schemaIndex(response: SettingsResponse | null): IndexEntry[] {
 }
 
 const normalize = (text: string): string => text.normalize('NFKC').toLocaleLowerCase();
+// Each entry's normalized text, computed once per entry rather than on every keystroke (server help text is unbounded).
+const haystacks = new WeakMap<IndexEntry, { readonly label: string; readonly all: string }>();
+function haystack(entry: IndexEntry): { readonly label: string; readonly all: string } {
+  let cached = haystacks.get(entry);
+  if (cached === undefined) {
+    const label = normalize(`${entry.label.en} ${entry.label.ko} ${entry.raw ?? ''}`);
+    cached = { label, all: `${label} ${normalize(entry.description ? `${entry.description.en} ${entry.description.ko}` : '')}` };
+    haystacks.set(entry, cached);
+  }
+  return cached;
+}
 
 /**
  * Entries whose labels, descriptions (either locale) or raw key contain every word of the query,
@@ -154,8 +165,7 @@ export function searchSettings(query: string, entries: readonly IndexEntry[]): I
   if (terms.length === 0) return [];
   const scored: { entry: IndexEntry; rank: number; order: number }[] = [];
   entries.forEach((entry, order) => {
-    const label = normalize(`${entry.label.en} ${entry.label.ko} ${entry.raw ?? ''}`);
-    const all = `${label} ${normalize(entry.description ? `${entry.description.en} ${entry.description.ko}` : '')}`;
+    const { label, all } = haystack(entry);
     if (!terms.every((term) => all.includes(term))) return;
     scored.push({ entry, rank: terms.every((term) => label.includes(term)) ? 0 : 1, order });
   });
