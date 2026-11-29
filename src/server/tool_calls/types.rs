@@ -125,6 +125,24 @@ pub enum ToolCallFormat {
     /// `<longcat_tool_call>`, `<longcat_arg_key>`, and `<longcat_arg_value>`; a
     /// block body that starts with `{` is treated as a raw JSON tool object.
     Longcat,
+    /// DeepSeek-V4 DSML (#3205): a `<｜DSML｜tool_calls>` block (the `｜` is
+    /// U+FF5C, not ASCII `|`) wrapping one `<｜DSML｜invoke name="NAME">`
+    /// element per call, each holding
+    /// `<｜DSML｜parameter name="KEY" string="true|false">VALUE</｜DSML｜parameter>`
+    /// elements:
+    ///
+    /// ```text
+    /// <｜DSML｜tool_calls>
+    /// <｜DSML｜invoke name="get_weather">
+    /// <｜DSML｜parameter name="city" string="true">Paris</｜DSML｜parameter>
+    /// <｜DSML｜parameter name="days" string="false">3</｜DSML｜parameter>
+    /// </｜DSML｜invoke>
+    /// </｜DSML｜tool_calls>
+    /// ```
+    ///
+    /// A `string="true"` value is the string verbatim; any other value is JSON,
+    /// kept as raw text when it does not parse.
+    DeepSeekV4,
 }
 
 impl ToolCallFormat {
@@ -153,6 +171,7 @@ impl ToolCallFormat {
             Self::Pythonic => "pythonic",
             Self::Glm47 => "glm47",
             Self::Longcat => "longcat",
+            Self::DeepSeekV4 => "deepseek_v4",
         }
     }
 }
@@ -190,6 +209,7 @@ impl FromStr for ToolCallFormat {
             "pythonic" => Ok(Self::Pythonic),
             "glm47" | "glm4.7" | "glm-4.7" => Ok(Self::Glm47),
             "longcat" => Ok(Self::Longcat),
+            "deepseek_v4" | "deepseek-v4" | "dsml" => Ok(Self::DeepSeekV4),
             _ => Err(()),
         }
     }

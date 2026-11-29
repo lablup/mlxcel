@@ -596,3 +596,134 @@ async fn chat_input_tokens_counts_the_native_kimi_k3_ids_not_a_reencode() {
         "a message body's control-token spellings must not change the native K3 token count"
     );
 }
+
+// ---------------------------------------------------------------------------
+// DeepSeek-V4 native prompt encoder (#3205)
+// ---------------------------------------------------------------------------
+
+/// Same shape as `post()`, but the model directory declares
+/// `model_type: deepseek_v4` and the template is that checkpoint's, so
+/// `AppState::new` attaches the native DeepSeek-V4 encoder.
+async fn post_with_deepseek_v4(
+    path: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("config.json"),
+        br#"{"model_type": "deepseek_v4"}"#,
+    )
+    .expect("config.json");
+    let (options_tx, _options_rx) = mpsc::channel();
+    let provider = Arc::new(ModelProvider::recording_for_route_tests(options_tx));
+    let batch_metrics = provider.batch_metrics().clone();
+    let state = AppState::new(
+        provider,
+        ServerConfig::default(),
+        ChatTemplateProcessor::with_template(
+            crate::server::chat_request::deepseek_v4_tests::CHECKPOINT_TEMPLATE.to_string(),
+        ),
+        MlxcelTokenizer::stub_with_byte_fallback(),
+        dir.path().to_path_buf(),
+        batch_metrics,
+    );
+    assert!(state.chat_template.deepseek_v4().is_some());
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request builds");
+    let response = create_app(state)
+        .oneshot(request)
+        .await
+        .expect("router responds");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body collects");
+    let parsed = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, parsed)
+}
+
+fn deepseek_v4_weather_body(extra: serde_json::Value) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "model": "prompt-inspection-test-model",
+        "messages": [{"role": "user", "content": "Weather in Paris for 3 days?"}],
+        "tools": [{"type": "function", "function": {"name": "get_weather", "parameters":
+            {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}}]
+    });
+    if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            body.insert(key.clone(), value.clone());
+        }
+    }
+    body
+}
+
+#[tokio::test]
+async fn apply_template_uses_the_native_deepseek_v4_encoder() {
+    let (status, body) = post_with_deepseek_v4(
+        "/apply-template",
+        deepseek_v4_weather_body(serde_json::json!({
+            "chat_template_kwargs": {"enable_thinking": false}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let prompt = body["prompt"].as_str().expect("prompt");
+    assert!(
+        prompt.starts_with("<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>\n\n## Tools"),
+        "{prompt:?}"
+    );
+    assert!(prompt.contains("\"name\": \"get_weather\""));
+    assert!(!prompt.contains("Reasoning Effort"));
+    assert!(prompt.ends_with(
+        "<\u{ff5c}User\u{ff5c}>Weather in Paris for 3 days?<\u{ff5c}Assistant\u{ff5c}></think>"
+    ));
+    // Text, like a Jinja render: no native id count.
+    assert!(body.get("prompt_token_count").is_none(), "{body}");
+
+    // Thinking on with `high`: the effort paragraph leads the prompt.
+    let (status, body) = post_with_deepseek_v4(
+        "/apply-template",
+        deepseek_v4_weather_body(serde_json::json!({"reasoning_effort": "high"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let prompt = body["prompt"].as_str().expect("prompt");
+    assert!(
+        prompt.contains("Reasoning Effort: Absolute maximum"),
+        "{prompt:?}"
+    );
+    assert!(prompt.ends_with("<\u{ff5c}Assistant\u{ff5c}><think>"));
+
+    // An unknown level is a 400 on the inspection route too.
+    let (status, body) = post_with_deepseek_v4(
+        "/apply-template",
+        deepseek_v4_weather_body(serde_json::json!({"reasoning_effort": "bogus"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
+async fn chat_input_tokens_count_the_native_deepseek_v4_prompt() {
+    let body = deepseek_v4_weather_body(serde_json::json!({}));
+    let (status, rendered) = post_with_deepseek_v4("/apply-template", body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+    let prompt = rendered["prompt"].as_str().expect("prompt").to_string();
+    let (status, counted) = post_with_deepseek_v4("/chat/completions/input_tokens", body).await;
+    assert_eq!(status, StatusCode::OK, "{counted}");
+    let expected = crate::server::model_provider::tokenize_prompt_for_generation(
+        &MlxcelTokenizer::stub_with_byte_fallback(),
+        &prompt,
+    )
+    .expect("tokenize")
+    .len() as u64;
+    assert_eq!(
+        counted["input_tokens"].as_u64(),
+        Some(expected),
+        "{counted}"
+    );
+}

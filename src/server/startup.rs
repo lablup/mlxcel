@@ -1730,12 +1730,14 @@ pub(super) fn resolve_chat_template(
                  wins (llama-server applies whichever came last on the command line)"
             );
         }
-        return Ok(ChatTemplateProcessor::with_template(template.to_string()));
+        return Ok(ChatTemplateProcessor::with_override_template(
+            template.to_string(),
+        ));
     }
     if let Some(path) = template_file {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read chat template file: {:?}", path))?;
-        return Ok(ChatTemplateProcessor::with_template(content));
+        return Ok(ChatTemplateProcessor::with_override_template(content));
     }
     Ok(ChatTemplateProcessor::from_model_path(model_path)?.unwrap_or_default())
 }

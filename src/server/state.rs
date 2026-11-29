@@ -732,6 +732,11 @@ fn build_slot_registry(config: &ServerConfig, slots_debug: bool) -> Arc<SlotRegi
 /// `server::startup` means every construction path (the server, the
 /// disaggregated worker, and every route test that builds an `AppState`) gets
 /// the same wiring from the same two values it already owns.
+///
+/// DeepSeek-V4 (#3205) does ship a template, but one that never reads tools,
+/// tool history or `reasoning_effort`; its native encoder is attached here
+/// too, from the model directory, and only over the checkpoint's own
+/// template (see [`deepseek_v4_uses_native_encoder`]).
 #[cfg(test)]
 pub(crate) fn attach_native_chat_renderer(
     tokenizer: MlxcelTokenizer,
@@ -801,7 +806,41 @@ pub(crate) fn attach_native_chat_renderer_for_model(
         );
         chat_template.mark_kimi_k3_family_unrenderable();
     }
+    if let Some(dir) = model_dir
+        && deepseek_v4_uses_native_encoder(dir, &chat_template)
+    {
+        tracing::info!(
+            "DeepSeek-V4 checkpoint template detected; using the native DeepSeek-V4 prompt \
+             encoder (tools, tool history and reasoning_effort)"
+        );
+        chat_template.attach_deepseek_v4(Arc::new(
+            super::deepseek_v4_chat::DeepSeekV4Renderer::new(Arc::clone(&tokenizer)),
+        ));
+    }
     (tokenizer, chat_template)
+}
+
+/// Whether a `deepseek_v4` checkpoint renders through the native encoder
+/// (#3205) rather than its Jinja template.
+///
+/// Only the checkpoint's own template is replaced, as in mlx-vlm, where only
+/// the built-in template uses the reference encoder and a custom template
+/// keeps Jinja: an operator `--chat-template` / `--chat-template-file`
+/// override keeps the Jinja path, and so does a checkpoint template that
+/// already renders DSML itself (`｜DSML｜` in its source), which a future
+/// release may ship.
+fn deepseek_v4_uses_native_encoder(
+    model_dir: &std::path::Path,
+    chat_template: &ChatTemplateProcessor,
+) -> bool {
+    !chat_template.template_is_override()
+        && !chat_template
+            .template_source()
+            .contains(super::deepseek_v4_chat::DSML_TOKEN)
+        && matches!(
+            crate::models::get_model_type(model_dir),
+            Ok(crate::models::ModelType::DeepSeekV4)
+        )
 }
 
 impl AppState {
