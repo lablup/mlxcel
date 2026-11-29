@@ -93,6 +93,11 @@ const noRawControls = {
         if (!isCreateElement) return;
         const tag = literalValue(node.arguments[0]);
         if (typeof tag === 'string' && RAW_TAGS.has(tag)) report(node, tag);
+        else if (tag === 'input') {
+          const props = node.arguments[1];
+          const type = props?.type === 'ObjectExpression' && props.properties.find((prop) => prop.type === 'Property' && !prop.computed && (prop.key.name === 'type' || prop.key.value === 'type'));
+          if (type && String(literalValue(type.value)).toLowerCase() === 'checkbox') report(node, 'checkbox');
+        }
       },
     };
   },

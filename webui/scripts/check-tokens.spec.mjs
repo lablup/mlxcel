@@ -1,7 +1,9 @@
 // Copyright 2026 Lablup Inc. Licensed under the Apache License, Version 2.0.
 /* global URL, console */
 import assert from 'node:assert/strict';
-import { resolve } from 'node:path';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -123,4 +125,18 @@ test('the escape hatch needs a written reason on the same or the preceding line'
   // A marker trailing one declaration does not carry over to the next line.
   const trailing = '.a { font-size: 0.8rem; } /* design-token-allow: only this line */\n.b { font-size: 0.9rem; }';
   assert.deepEqual(rules('trailing allow comment', scan('src/features/example.css', trailing)), ['raw-font-size@2']);
+});
+
+test('a symlinked directory loop under src/ is not followed', () => {
+  const root = mkdtempSync(join(tmpdir(), 'check-tokens-loop-'));
+  try {
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'src', 'a.css'), '.a { color: red; }\n');
+    symlinkSync(join(root, 'src'), join(root, 'src', 'loop'), 'dir');
+    const paths = collectSources(root).map((source) => source.path);
+    console.log(`[self-test] symlink loop: collected ${paths.join(', ')}`);
+    assert.deepEqual(paths, ['src/a.css']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

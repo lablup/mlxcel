@@ -42,6 +42,8 @@ const RAW = [
   '    <dialog open />',
   '    <input type="text" />',
   "    {React.createElement('button', null, 'Go')}",
+  "    {React.createElement('input', { type: 'checkbox' })}",
+  "    {React.createElement('input', { type: 'text' })}",
   '  </>;',
   '}',
   '',
@@ -67,7 +69,7 @@ test('a feature module may not import @lablup/ui-common in any form', async () =
 
 test('raw <button>, <select>, checkbox <input> and <dialog> fail outside src/design-system/', async () => {
   const rule = 'design-grammar/no-raw-controls';
-  const expected = [`${rule}@4`, `${rule}@5`, `${rule}@6`, `${rule}@7`, `${rule}@8`, `${rule}@10`];
+  const expected = [`${rule}@4`, `${rule}@5`, `${rule}@6`, `${rule}@7`, `${rule}@8`, `${rule}@10`, `${rule}@11`];
   assert.deepEqual(await grammar('raw controls in a feature', FEATURE, RAW), expected);
   assert.deepEqual(await grammar('raw controls in a first-paint module', SHELL, RAW), expected);
 });
@@ -80,7 +82,7 @@ test('the same raw controls pass inside src/design-system/ and in test files', a
 test('a disable comment silences the raw-control rule only for its line', async () => {
   const text = RAW.replace('    <button type="button">Go</button>', '    {/* eslint-disable-next-line design-grammar/no-raw-controls -- planted reason */}\n    <button type="button">Go</button>');
   const findings = await grammar('raw controls with one disable', FEATURE, text);
-  assert.equal(findings.length, 5);
+  assert.equal(findings.length, 6);
   assert.ok(!findings.includes('design-grammar/no-raw-controls@5'));
 });
 

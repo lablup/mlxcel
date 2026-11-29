@@ -64,7 +64,7 @@
  * GitHub ::error annotation on the offending line.
  */
 
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, lstatSync, realpathSync } from 'node:fs';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -439,7 +439,8 @@ function collectFiles(directory, files) {
   for (const entry of readdirSync(directory)) {
     if (entry === 'node_modules' || entry.startsWith('.')) continue;
     const full = join(directory, entry);
-    if (statSync(full).isDirectory()) collectFiles(full, files);
+    // lstat, so a symlinked directory (possibly a loop) is not followed.
+    if (lstatSync(full).isDirectory()) collectFiles(full, files);
     else if (entry.endsWith('.css') || (SCRIPT_EXTENSIONS.has(extname(entry)) && !/\.test\.tsx?$/.test(entry))) files.push(full);
   }
   return files;
