@@ -279,7 +279,8 @@ fn locate_reuses_hf_cache_snapshot() {
     restore_env("HF_HUB_CACHE", prev_hf_cache);
     restore_env("HF_HOME", prev_hf_home);
 
-    assert_eq!(hit, Some(snap));
+    // A trusted snapshot comes back by its canonical path (issue #3570).
+    assert_eq!(hit, Some(fs::canonicalize(&snap).unwrap()));
 }
 
 /// Issue #3570: a hub cache another account can write is never reused; the
@@ -325,6 +326,43 @@ fn locate_skips_writable_hf_cache_and_uses_store() {
         assert_eq!(hit, Some(store_dir), "hub mode {writable_mode:o}");
         assert_eq!(direct, None, "hub mode {writable_mode:o}");
     }
+}
+
+/// Issue #3570: the walk judges the canonical path, so the returned path must
+/// be that canonical path. A repo folder that is a symlink inside a writable
+/// hub must not come back through the writable hub, where another account
+/// could retarget the link between the check and the load.
+#[cfg(unix)]
+#[test]
+fn hf_snapshot_is_returned_by_its_checked_canonical_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let private = tmp.path().join("private");
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let real_repo = private.join("models--owner--model");
+    let snap = real_repo.join("snapshots").join(sha);
+    make_complete_snapshot(&snap);
+    let refs = real_repo.join("refs");
+    fs::create_dir_all(&refs).unwrap();
+    fs::write(refs.join("main"), sha).unwrap();
+    set_dir_modes(tmp.path(), &snap, 0o755);
+
+    let hub = tmp.path().join("hf");
+    fs::create_dir(&hub).unwrap();
+    std::os::unix::fs::symlink(&real_repo, hub.join("models--owner--model")).unwrap();
+    set_dir_modes(tmp.path(), &hub, 0o777);
+
+    let _guard = env_lock();
+    let prev_hf_cache = std::env::var("HF_HUB_CACHE").ok();
+    let prev_hf_home = std::env::var("HF_HOME").ok();
+    unsafe {
+        std::env::set_var("HF_HUB_CACHE", &hub);
+        std::env::remove_var("HF_HOME");
+    }
+    let found = store::hf_cache_snapshot("owner/model", None);
+    restore_env("HF_HUB_CACHE", prev_hf_cache);
+    restore_env("HF_HOME", prev_hf_home);
+
+    assert_eq!(found, Some(fs::canonicalize(&snap).unwrap()));
 }
 
 // ── locate_cached_snapshot: branch 2c (mlxcel global store) ──────────────────

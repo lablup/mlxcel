@@ -73,8 +73,11 @@ fn component_rule_matches_the_ptx_cache_walk() {
 #[test]
 fn user_owned_0755_repo_is_trusted() {
     let tmp = private_tempdir();
-    let (repo, snap) = make_repo(tmp.path());
-    assert_eq!(snapshot_refusal(&repo, &snap), None);
+    let (_repo, snap) = make_repo(tmp.path());
+    assert_eq!(
+        trusted_snapshot(&snap),
+        Ok(fs::canonicalize(&snap).unwrap())
+    );
 }
 
 #[test]
@@ -86,7 +89,10 @@ fn repo_without_blobs_dir_is_judged_by_the_snapshot_path() {
     for dir in [&repo, &repo.join("snapshots"), &snap] {
         chmod(dir, 0o755);
     }
-    assert_eq!(snapshot_refusal(&repo, &snap), None);
+    assert_eq!(
+        trusted_snapshot(&snap),
+        Ok(fs::canonicalize(&snap).unwrap())
+    );
 }
 
 #[test]
@@ -95,9 +101,9 @@ fn writable_ancestor_of_the_snapshot_is_refused() {
         let tmp = private_tempdir();
         let hub = tmp.path().join("hub");
         fs::create_dir(&hub).unwrap();
-        let (repo, snap) = make_repo(&hub);
+        let (_repo, snap) = make_repo(&hub);
         chmod(&hub, mode);
-        let reason = snapshot_refusal(&repo, &snap).expect("writable hub must be refused");
+        let reason = trusted_snapshot(&snap).expect_err("writable hub must be refused");
         assert!(reason.contains("group- or other-writable"), "{reason}");
         assert!(reason.contains(&format!("mode {mode:o}")), "{reason}");
     }
@@ -108,7 +114,7 @@ fn writable_blobs_dir_is_refused() {
     let tmp = private_tempdir();
     let (repo, snap) = make_repo(tmp.path());
     chmod(&repo.join("blobs"), 0o777);
-    let reason = snapshot_refusal(&repo, &snap).expect("writable blobs/ must be refused");
+    let reason = trusted_snapshot(&snap).expect_err("writable blobs/ must be refused");
     assert!(reason.contains("blobs"), "{reason}");
 }
 
@@ -126,7 +132,7 @@ fn blobs_symlinked_into_a_writable_dir_is_refused() {
     fs::remove_dir_all(repo.join("blobs")).unwrap();
     std::os::unix::fs::symlink(&target, repo.join("blobs")).unwrap();
 
-    let reason = snapshot_refusal(&repo, &snap).expect("blobs/ in a writable dir must be refused");
+    let reason = trusted_snapshot(&snap).expect_err("blobs/ in a writable dir must be refused");
     assert!(reason.contains("shared"), "{reason}");
 }
 
@@ -142,5 +148,5 @@ fn snapshot_symlinked_into_a_writable_dir_is_refused() {
     let link = repo.join("snapshots").join("planted");
     std::os::unix::fs::symlink(&planted, &link).unwrap();
 
-    assert!(snapshot_refusal(&repo, &link).is_some());
+    assert!(trusted_snapshot(&link).is_err());
 }

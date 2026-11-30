@@ -19,8 +19,9 @@
 //! path (a shared `/cache` volume in the CUDA image, a group-writable home), it
 //! could plant a snapshot that `-m <owner>/<name>` loads instead of the model
 //! the operator put in the store. Before reuse, every component of the
-//! canonical snapshot directory and of the repo's `blobs/` directory (the HF
-//! snapshot files are symlinks into it) must pass the rules of the PTX kernel
+//! canonical snapshot directory and of the `blobs/` directory beside its repo
+//! (the HF snapshot files are relative symlinks into it, which the kernel
+//! resolves from the canonical location) must pass the rules of the PTX kernel
 //! cache walk in
 //! `src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/ptx_cache_trust.h`:
 //! owned by the effective uid or by root, and writable by neither group nor
@@ -32,38 +33,44 @@
 //! `MLXCEL_CACHE_TRUSTED_ROOT` is not honored (it names the kernel cache volume,
 //! which is exactly the shared location this check exists to refuse).
 //!
-//! Residual: the check runs once, before the path is returned; a component
-//! swapped between the check and the model load is not detected. Closing that
-//! would need descriptor-anchored loading through the whole model loader.
+//! The caller gets the canonical snapshot path that was checked, never the
+//! lexical one, so a symlink inside a writable hub cannot be retargeted after
+//! the check. Residual: a trusted component is trusted because only the user
+//! or root can change it, but the check still runs once, before the path is
+//! returned, and a file-level swap between the check and the model load is
+//! not detected. Closing that would need descriptor-anchored loading through
+//! the whole model loader.
 //!
 //! Unix only; on other platforms every snapshot is accepted, as before.
 
 use std::path::{Path, PathBuf};
 
-/// Why the snapshot at `snapshot` (inside `repo_dir`) must not be reused, or
-/// `None` when it passes. The reason names the offending component, its owner
-/// and mode, and the fix.
+/// Check the snapshot directory `snapshot` (`<repo>/snapshots/<sha>`).
+///
+/// Returns the canonical snapshot path, which callers use from then on, or
+/// the reason it must not be reused: the offending component with its owner
+/// and mode.
 #[cfg(unix)]
-pub(super) fn snapshot_refusal(repo_dir: &Path, snapshot: &Path) -> Option<String> {
+pub(super) fn trusted_snapshot(snapshot: &Path) -> Result<PathBuf, String> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
-    if let Err(reason) = walk(snapshot, euid) {
-        return Some(reason);
+    let canonical = walk(snapshot, euid)?;
+    // `<repo>/snapshots/<sha>` -> `<repo>/blobs`, taken from the canonical
+    // path because that is where the snapshot's relative links resolve.
+    if let Some(repo) = canonical.parent().and_then(Path::parent) {
+        let blobs = repo.join("blobs");
+        // A hub written by HF tooling always has blobs/; a hand-made snapshot
+        // of plain files has none, and then nothing links into it.
+        if std::fs::symlink_metadata(&blobs).is_ok() {
+            walk(&blobs, euid)?;
+        }
     }
-    let blobs = repo_dir.join("blobs");
-    // A hub written by HF tooling always has blobs/; a hand-made snapshot of
-    // plain files has none, and then nothing links into it.
-    if std::fs::symlink_metadata(&blobs).is_ok()
-        && let Err(reason) = walk(&blobs, euid)
-    {
-        return Some(reason);
-    }
-    None
+    Ok(canonical)
 }
 
 #[cfg(not(unix))]
-pub(super) fn snapshot_refusal(_repo_dir: &Path, _snapshot: &Path) -> Option<String> {
-    None
+pub(super) fn trusted_snapshot(snapshot: &Path) -> Result<PathBuf, String> {
+    Ok(snapshot.to_path_buf())
 }
 
 /// Report a refused snapshot once per path per process, so a server that
@@ -83,15 +90,16 @@ pub(super) fn warn_refused(snapshot: &Path, reason: &str) {
             "[mlxcel] warning: not reusing HuggingFace cache snapshot {}: {reason}. \
              Another account could have placed it there. Remove group and other \
              write access (chmod go-w) from that directory, or set HF_HUB_CACHE to \
-             a directory only you can write. Falling back to the mlxcel store.",
+             a directory only you can write.",
             snapshot.display(),
         );
     }
 }
 
 /// The walk: every component of the canonical `dir`, from the leaf up to `/`.
+/// Returns the canonical path on success.
 #[cfg(unix)]
-fn walk(dir: &Path, euid: u32) -> Result<(), String> {
+fn walk(dir: &Path, euid: u32) -> Result<PathBuf, String> {
     use std::os::unix::fs::MetadataExt;
 
     let canonical = std::fs::canonicalize(dir)
@@ -117,7 +125,7 @@ fn walk(dir: &Path, euid: u32) -> Result<(), String> {
         }
         leaf = false;
     }
-    Ok(())
+    Ok(canonical)
 }
 
 /// Why one component with this owner and mode fails the walk, or `None`.

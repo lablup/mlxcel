@@ -253,19 +253,23 @@ fn hf_repo_folder(repo_id: &str) -> String {
 /// `blobs/` directory must be owned by the current user or root and not group-
 /// or other-writable (see [`super::hf_cache_trust`]). An untrusted snapshot is
 /// skipped with a one-time warning and the caller falls through to the mlxcel
-/// store. Every caller (resolver steps 2b and the landed-snapshot probe, the
-/// download short-circuit, `remove`) inherits the check from here. The check
-/// runs before the path is returned; a swap between it and the model load is
-/// a residual the loader does not detect.
+/// store. A trusted snapshot is returned by its canonical path (the one that
+/// was checked), so on macOS a `/var/...` hub comes back as `/private/var/...`.
+/// Every caller (resolver steps 2b and the landed-snapshot probe, the download
+/// short-circuit, `remove`) inherits the check from here. The check runs
+/// before the path is returned; a swap between it and the model load is a
+/// residual the loader does not detect.
 pub fn hf_cache_snapshot(repo_id: &str, revision: Option<&str>) -> Option<PathBuf> {
     let hub = hf_hub_cache_dir()?;
     let repo_dir = hub.join(hf_repo_folder(repo_id));
     let snapshot = hf_cache_complete_snapshot(&repo_dir, revision)?;
-    if let Some(reason) = super::hf_cache_trust::snapshot_refusal(&repo_dir, &snapshot) {
-        super::hf_cache_trust::warn_refused(&snapshot, &reason);
-        return None;
+    match super::hf_cache_trust::trusted_snapshot(&snapshot) {
+        Ok(canonical) => Some(canonical),
+        Err(reason) => {
+            super::hf_cache_trust::warn_refused(&snapshot, &reason);
+            None
+        }
     }
-    Some(snapshot)
 }
 
 /// The complete snapshot of the repo at `repo_dir` for `revision`, without the
@@ -1028,7 +1032,9 @@ mod tests {
         assert_eq!(
             found,
             Some(
-                hub.join(hf_repo_folder("mlx-community/Qwen3-4B-4bit"))
+                std::fs::canonicalize(&hub)
+                    .unwrap()
+                    .join(hf_repo_folder("mlx-community/Qwen3-4B-4bit"))
                     .join("snapshots")
                     .join(sha)
             )
@@ -1057,7 +1063,9 @@ mod tests {
         assert_eq!(
             found,
             Some(
-                hub.join(hf_repo_folder("owner/model"))
+                std::fs::canonicalize(&hub)
+                    .unwrap()
+                    .join(hf_repo_folder("owner/model"))
                     .join("snapshots")
                     .join(sha)
             )
@@ -1087,7 +1095,9 @@ mod tests {
         assert_eq!(
             found,
             Some(
-                hub.join(hf_repo_folder("owner/model"))
+                std::fs::canonicalize(&hub)
+                    .unwrap()
+                    .join(hf_repo_folder("owner/model"))
                     .join("snapshots")
                     .join(sha)
             )
@@ -1259,7 +1269,9 @@ mod tests {
         let hub = hf_tmp.path().join("hub");
         let sha = "3333333333333333333333333333333333333333";
         make_hf_cache(&hub, "owner/cached", sha, "main", true);
-        let expected_hf = hub
+        // The trusted snapshot comes back by its canonical path (issue #3570).
+        let expected_hf = std::fs::canonicalize(&hub)
+            .unwrap()
             .join(hf_repo_folder("owner/cached"))
             .join("snapshots")
             .join(sha);
