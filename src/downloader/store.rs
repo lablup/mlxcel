@@ -985,6 +985,17 @@ mod tests {
 
     // ── hf_cache_snapshot ────────────────────────────────────────────────────
 
+    /// The hub path a trusted snapshot comes back under: canonical on Unix,
+    /// where the ownership check (issue #3570) returns the checked path, and
+    /// unchanged elsewhere.
+    fn checked_hub(hub: &Path) -> PathBuf {
+        if cfg!(unix) {
+            std::fs::canonicalize(hub).unwrap()
+        } else {
+            hub.to_path_buf()
+        }
+    }
+
     /// Build a fake HF hub cache for `repo_id` with a single snapshot named by
     /// `sha`, a `refs/<branch>` pointer, and a `config.json` inside the
     /// snapshot. Returns the hub root.
@@ -1053,8 +1064,7 @@ mod tests {
         assert_eq!(
             found,
             Some(
-                std::fs::canonicalize(&hub)
-                    .unwrap()
+                checked_hub(&hub)
                     .join(hf_repo_folder("mlx-community/Qwen3-4B-4bit"))
                     .join("snapshots")
                     .join(sha)
@@ -1084,8 +1094,7 @@ mod tests {
         assert_eq!(
             found,
             Some(
-                std::fs::canonicalize(&hub)
-                    .unwrap()
+                checked_hub(&hub)
                     .join(hf_repo_folder("owner/model"))
                     .join("snapshots")
                     .join(sha)
@@ -1116,8 +1125,7 @@ mod tests {
         assert_eq!(
             found,
             Some(
-                std::fs::canonicalize(&hub)
-                    .unwrap()
+                checked_hub(&hub)
                     .join(hf_repo_folder("owner/model"))
                     .join("snapshots")
                     .join(sha)
@@ -1291,8 +1299,7 @@ mod tests {
         let sha = "3333333333333333333333333333333333333333";
         make_hf_cache(&hub, "owner/cached", sha, "main", true);
         // The trusted snapshot comes back by its canonical path (issue #3570).
-        let expected_hf = std::fs::canonicalize(&hub)
-            .unwrap()
+        let expected_hf = checked_hub(&hub)
             .join(hf_repo_folder("owner/cached"))
             .join("snapshots")
             .join(sha);

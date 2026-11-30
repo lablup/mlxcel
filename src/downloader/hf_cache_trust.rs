@@ -172,11 +172,14 @@ pub(crate) fn trusted_snapshot(
 ) -> Result<PathBuf, Refusal> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
+    // Refused paths are canonical, so the repo named in the advice must be
+    // too (a hub reached through a symlink, such as macOS `/var`).
     let repo = snapshot
         .strip_prefix(hub)
         .ok()
         .and_then(|rel| rel.components().next())
-        .map(|first| hub.join(first));
+        .map(|first| hub.join(first))
+        .map(|repo| std::fs::canonicalize(&repo).unwrap_or(repo));
     let mut walker = unix::Walker::new(euid, repo);
     let canonical = walker.lookup_chain(hub, snapshot)?;
     if let Some(ref_file) = ref_file {
@@ -299,14 +302,31 @@ pub(super) fn hub_file_bytes_with(
             }),
         }
     }
-    let tmp = PrivateTempDir::new().context("Failed to create a private temporary directory")?;
-    let path = fetch(&tmp.0.join("hub"))?;
+    let tmp = PrivateTempDir::new().with_context(|| {
+        format!(
+            "Failed to create a private temporary directory under {}",
+            std::env::temp_dir().display()
+        )
+    })?;
+    let path = fetch(&tmp.path.join("hub"))?;
+    let path = tmp.verify_inside(&path).map_err(|reason| {
+        anyhow::anyhow!(
+            "Refusing {} fetched into {}: {reason}",
+            path.display(),
+            tmp.path.display()
+        )
+    })?;
     std::fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))
 }
 
 /// A directory only the current user can access, created exclusively under
 /// the system temporary directory and removed on drop.
-struct PrivateTempDir(PathBuf);
+struct PrivateTempDir {
+    path: PathBuf,
+    /// `(dev, ino)` at creation, to notice the directory being replaced.
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
 
 impl PrivateTempDir {
     fn new() -> std::io::Result<Self> {
@@ -318,6 +338,7 @@ impl PrivateTempDir {
                 .map(|elapsed| elapsed.subsec_nanos())
                 .unwrap_or(0);
             let path = base.join(format!("mlxcel-hf-{pid}-{nanos:08x}-{attempt}"));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -326,7 +347,19 @@ impl PrivateTempDir {
             }
             // A plain mkdir fails on any existing name, a symlink included.
             match builder.create(&path) {
-                Ok(()) => return Ok(Self(path)),
+                Ok(()) => {
+                    #[cfg(unix)]
+                    let identity = {
+                        use std::os::unix::fs::MetadataExt;
+                        let meta = std::fs::symlink_metadata(&path)?;
+                        (meta.dev(), meta.ino())
+                    };
+                    return Ok(Self {
+                        path,
+                        #[cfg(unix)]
+                        identity,
+                    });
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(err),
             }
@@ -336,11 +369,44 @@ impl PrivateTempDir {
             "no unused temporary directory name",
         ))
     }
+
+    /// Check, before `file` is read, that the directory is still the one
+    /// created (same inode, owned by the user, `0700`) and that `file`
+    /// resolves inside it to a regular file owned by the user. A system temp
+    /// directory that is not sticky (a Kubernetes `emptyDir` at `/tmp` is
+    /// `0777`) lets whoever shares it rename the directory away; this catches a
+    /// swap made before the check. Returns the canonical file path.
+    #[cfg(unix)]
+    fn verify_inside(&self, file: &Path) -> Result<PathBuf, String> {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let dir = std::fs::symlink_metadata(&self.path).map_err(|err| err.to_string())?;
+        if !dir.is_dir()
+            || (dir.dev(), dir.ino()) != self.identity
+            || dir.uid() != euid
+            || dir.mode() & 0o077 != 0
+        {
+            return Err("the temporary directory was replaced".to_string());
+        }
+        let root = std::fs::canonicalize(&self.path).map_err(|err| err.to_string())?;
+        let canonical = std::fs::canonicalize(file).map_err(|err| err.to_string())?;
+        let meta = std::fs::symlink_metadata(&canonical).map_err(|err| err.to_string())?;
+        if !canonical.starts_with(&root) || !meta.is_file() || meta.uid() != euid {
+            return Err("it does not resolve to a file of ours inside it".to_string());
+        }
+        Ok(canonical)
+    }
+
+    #[cfg(not(unix))]
+    fn verify_inside(&self, file: &Path) -> Result<PathBuf, String> {
+        Ok(file.to_path_buf())
+    }
 }
 
 impl Drop for PrivateTempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 

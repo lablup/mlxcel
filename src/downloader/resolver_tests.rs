@@ -336,8 +336,13 @@ fn locate_reuses_hf_cache_snapshot() {
     restore_env("HF_HUB_CACHE", prev_hf_cache);
     restore_env("HF_HOME", prev_hf_home);
 
-    // A trusted snapshot comes back by its canonical path (issue #3570).
-    assert_eq!(hit, Some(fs::canonicalize(&snap).unwrap()));
+    // A trusted snapshot comes back by its canonical path on Unix (issue #3570).
+    let expected = if cfg!(unix) {
+        fs::canonicalize(&snap).unwrap()
+    } else {
+        snap
+    };
+    assert_eq!(hit, Some(expected));
 }
 
 /// Issue #3570: a hub cache another account can write is never reused; the

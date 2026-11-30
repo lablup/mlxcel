@@ -165,6 +165,15 @@ fn group_writable_blob_is_refused() {
     let refusal = check(tmp.path(), &snap).expect_err("group-writable blob");
     assert_eq!(refusal.kind, RefusalKind::WritableFile);
     assert!(refusal.path.ends_with("deadbeef"), "{refusal}");
+    // The advice names the repo even when the hub is reached through a
+    // symlink (macOS `/var` -> `/private/var`), where the refused path is
+    // canonical and the lexical repo path is not.
+    let fix = refusal.fix().unwrap();
+    let repo = fs::canonicalize(&repo).unwrap();
+    assert!(
+        fix.contains(&format!("chmod -R go-w {}", repo.display())),
+        "{fix}"
+    );
 }
 
 #[test]
@@ -372,4 +381,43 @@ fn hub_file_bytes_reads_a_trusted_copy_and_refetches_an_untrusted_one() {
         private.display()
     );
     assert!(!private.exists(), "{}", private.display());
+}
+
+/// The private refetch only reads a file that resolves inside the directory it
+/// created, so a link planted out of it is not followed.
+#[test]
+fn hub_file_refetch_refuses_a_file_outside_its_private_dir() {
+    let tmp = private_tempdir();
+    let outside = tmp.path().join("outside.json");
+    fs::write(&outside, b"planted").unwrap();
+    let err = hub_file_bytes_with(None, |cache_dir| {
+        fs::create_dir_all(cache_dir).unwrap();
+        let link = cache_dir.join("tokenizer.json");
+        symlink(&outside, &link).unwrap();
+        Ok(link)
+    })
+    .expect_err("a file outside the private dir");
+    assert!(err.to_string().contains("does not resolve"), "{err}");
+}
+
+/// A tokenizer that `hf_hub` itself wrote into the user's real cache passes,
+/// read without a network fetch when it is already cached. Ignored: it
+/// depends on the machine having fetched the starmie tokenizer before.
+#[test]
+#[ignore = "needs moondream/starmie-v1 in ~/.cache/huggingface/hub"]
+fn real_hf_hub_cache_tokenizer_passes() {
+    let Some(home) = dirs::home_dir() else { return };
+    let hub = home.join(".cache").join("huggingface").join("hub");
+    let repo = hub.join("models--moondream--starmie-v1");
+    let Ok(sha) = fs::read_to_string(repo.join("refs").join("main")) else {
+        eprintln!("skipping: starmie tokenizer not cached");
+        return;
+    };
+    let file = repo
+        .join("snapshots")
+        .join(sha.trim())
+        .join("tokenizer.json");
+    let checked = trusted_hub_file(&hub, &file).expect("hf_hub's own layout passes");
+    let bytes = trusted_hub_file_bytes("moondream/starmie-v1", "tokenizer.json").unwrap();
+    assert_eq!(bytes, fs::read(checked).unwrap());
 }
