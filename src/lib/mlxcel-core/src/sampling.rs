@@ -372,6 +372,29 @@ pub fn sample_token_optimized(
     sample_token_optimized_core(logits, config, token_history, None)
 }
 
+/// Sample the first token of each speculative row from its last prefill logits.
+/// Use the original, unpadded prompts for penalties; otherwise keep the fused draw.
+pub fn sample_seed_rows(
+    logits: &MlxArray,
+    sampler: &SamplingConfig,
+    prompts: &[Vec<i32>],
+) -> Vec<i32> {
+    if !sampler.needs_token_history() {
+        let (tokens, _) = sample_token_optimized(logits, sampler, &[]);
+        ffi::eval(&tokens);
+        return crate::drafter::dflash::materialize_argmax_i32_vec(&tokens, prompts.len());
+    }
+    prompts
+        .iter()
+        .enumerate()
+        .map(|(row, prompt)| {
+            let logits = crate::utils::slice_axis(logits, 0, row as i32, row as i32 + 1);
+            let (token, _) = sample_token_optimized(&logits, sampler, prompt);
+            ffi::item_i32(&token)
+        })
+        .collect()
+}
+
 /// Incremental-state variant of [`sample_token_optimized`].
 ///
 /// Sampling behavior is identical, but the repetition and frequency/presence

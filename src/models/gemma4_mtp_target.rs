@@ -2060,9 +2060,8 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
         // bonus is sampled from the uniform last position — the same op
         // sequence as the equal-length path. At temperature 0 each row's bonus
         // is byte-identical to that row's standalone B = 1 seed.
-        let (token_arr, _) = sample_token_optimized(&logits, sampler, &[]);
-        mlxcel_core::eval(&token_arr);
-        let first_bonus_per_row = scalar_tokens_per_row(&token_arr, self.batch_size);
+        let first_bonus_per_row =
+            mlxcel_core::sampling::sample_seed_rows(&logits, sampler, prompt_tokens_per_row);
 
         let next_hidden = self.last_position_draft_hidden(&hidden_full);
 
@@ -2120,7 +2119,7 @@ impl<'a> MtpTarget for Gemma4MtpBatchedTargetAdapter<'a> {
     // The B = 1 surface is required by the trait but never driven on the
     // batched adapter — the batched round-loop driver only calls the
     // `*_batched` methods. We panic rather than silently mis-routing so a
-    // wiring bug surfaces loudly in tests. (`token_history` is part of the B = 1 signature since and `logprobs_config` since the batched path's history-aware and logprobs-aware sampling is gated at the scheduler's window collector — see `prefill_and_seed_batched` below.)
+    // wiring bug surfaces loudly in tests.
     fn prefill_and_seed(
         &self,
         _prompt_tokens: &[i32],
@@ -2216,16 +2215,8 @@ impl<'a> MtpTarget for Gemma4MtpBatchedTargetAdapter<'a> {
         let (logits, hidden_full, shared_kv) = self.batched_sink_forward(&prompt_arr);
         self.enable_rotating_cache_buffer();
 
-        // Sample the per-row first bonus. `sample_token_optimized`
-        // internally slices the last position of the [B, prompt_len,
-        // vocab] logits down to [B, vocab] and returns one token per
-        // row — the exact op sequence the B = 1 adapter
-        // (`Gemma4MtpTargetAdapter::prefill_and_seed`) uses, so at
-        // temperature 0 each row's bonus is byte-identical to the B = 1
-        // seed sample.
-        let (token_arr, _) = sample_token_optimized(&logits, sampler, &[]);
-        mlxcel_core::eval(&token_arr);
-        let first_bonus_per_row = scalar_tokens_per_row(&token_arr, self.batch_size);
+        let first_bonus_per_row =
+            mlxcel_core::sampling::sample_seed_rows(&logits, sampler, prompt_tokens_per_row);
 
         // Build the seed MtpBatchedVerifyOutput. After prefill every row
         // has `prompt_len` cache entries; the bonus token is NOT yet in
@@ -2745,28 +2736,6 @@ impl<'a> MtpTarget for Gemma4UnifiedMtpBatchedTargetAdapter<'a> {
         self.inner
             .verify_finalize_batched(accepted_per_row, block_size, captured)
     }
-}
-
-/// Materialise a per-row `Vec<i32>` from a `[B]` / `[B, 1]` token tensor
-/// produced by `sample_token_optimized`. The sampler returns one token
-/// per batch row; we extract them cell-by-cell.
-fn scalar_tokens_per_row(token_arr: &MlxArray, batch_size: usize) -> Vec<i32> {
-    let shape = mlxcel_core::array_shape(token_arr);
-    // `sample_token_optimized` may return `[B]`, `[B, 1]`, or `[B, 1, 1]`
-    // depending on the input rank; reshape to a flat `[B]` so the
-    // per-row extraction is uniform.
-    let flat = mlxcel_core::reshape(token_arr, &[batch_size as i32]);
-    debug_assert!(
-        shape.iter().product::<i32>() == batch_size as i32,
-        "sample output must carry exactly batch_size tokens, got shape {shape:?}"
-    );
-    let mut out: Vec<i32> = Vec::with_capacity(batch_size);
-    for r in 0..batch_size as i32 {
-        let cell = mlxcel_core::slice(&flat, &[r], &[r + 1]);
-        let scalar = mlxcel_core::reshape(&cell, &[]);
-        out.push(mlxcel_core::item_i32(&scalar));
-    }
-    out
 }
 
 #[cfg(test)]
