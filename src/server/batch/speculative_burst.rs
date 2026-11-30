@@ -3133,6 +3133,9 @@ pub(crate) fn sampling_config_eq(a: &SamplingConfig, b: &SamplingConfig) -> bool
         && a.effective_top_n_sigma().to_bits() == b.effective_top_n_sigma().to_bits()
         && a.effective_p_less() == b.effective_p_less()
         && a.effective_typical_p().to_bits() == b.effective_typical_p().to_bits()
+        // XTC can change even a greedy draw; keep its RNG per request.
+        && a.xtc_probability == 0.0
+        && b.xtc_probability == 0.0
         && a.seed == b.seed
         && a.stop_token_ids == b.stop_token_ids
         && a.token_bias.is_empty()

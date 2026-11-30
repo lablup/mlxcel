@@ -2029,6 +2029,11 @@ fn sampling_config_eq_admits_matching_history_dependent_penalties() {
 
     for other in [
         SamplingConfig {
+            xtc_probability: 1.0,
+            xtc_threshold: 0.01,
+            ..head.clone()
+        },
+        SamplingConfig {
             repetition_penalty: 1.1,
             ..head.clone()
         },

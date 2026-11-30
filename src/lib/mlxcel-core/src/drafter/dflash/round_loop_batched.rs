@@ -534,6 +534,12 @@ impl DFlashBatchedGenerator {
         let sampled_verify =
             super::sampled_verify::uses_sampled_verify(self.drafter.as_ref(), &self.sampler);
         let needs_history = sampled_verify && self.sampler.needs_token_history();
+        if needs_history && prompt_tokens_per_row.is_empty() {
+            return Err(DrafterError::DraftFailed {
+                reason: "history-dependent verification requires run_batched_with_prompt_tokens"
+                    .into(),
+            });
+        }
         let block_size_cfg = self.block_size as usize;
         let capture_layer_ids = self
             .drafter
@@ -659,11 +665,7 @@ impl DFlashBatchedGenerator {
                         // Reconstruct from emitted output, not the previous walk:
                         // a uniform clamp can discard correctly predicted tokens.
                         let history = if needs_history {
-                            let prompt = prompt_tokens_per_row
-                                .get(r)
-                                .map(Vec::as_slice)
-                                .unwrap_or_default();
-                            prompt
+                            prompt_tokens_per_row[r]
                                 .iter()
                                 .chain(std::iter::once(&first_bonus[r]))
                                 .chain(&tokens_out[r])
@@ -1444,6 +1446,30 @@ mod tests {
                 assert_eq!(out.tokens, [vec![100; 4], vec![100; 4]]);
             }
         }
+    }
+
+    #[test]
+    fn batched_sampled_verify_rejects_missing_history() {
+        let target = SyntheticTarget::new(1, |_, _, _| 0);
+        let mut drafter = SyntheticBatchedDrafter::new(|_, _| unreachable!());
+        drafter.sampled_verify = true;
+        let sampler = SamplingConfig {
+            presence_penalty: 1.5,
+            ..SamplingConfig::greedy()
+        };
+        let mut generator = DFlashBatchedGenerator::with_drafter(Box::new(drafter), sampler);
+        let result = generator.run_batched(
+            &target,
+            &EmbedOnlyLm,
+            &mut [],
+            &[1, 2],
+            UniquePtr::null(),
+            &[],
+            2,
+        );
+        assert!(
+            matches!(result, Err(DrafterError::DraftFailed { reason }) if reason.contains("run_batched_with_prompt_tokens"))
+        );
     }
 
     #[test]
