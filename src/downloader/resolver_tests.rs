@@ -47,6 +47,23 @@ fn make_complete_snapshot(dir: &Path) {
     fs::write(dir.join("model.safetensors"), b"weights").unwrap();
 }
 
+/// Set `mode` on `leaf` and every directory between it and `base` (exclusive),
+/// and `0700` on `base`, so HF-cache fixtures do not depend on the process
+/// umask (issue #3570); tempfile derives the tempdir's own mode from it.
+#[cfg(unix)]
+fn set_dir_modes(base: &Path, leaf: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(base, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut dir = leaf;
+    while dir != base {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        dir = dir.parent().unwrap();
+    }
+}
+
+#[cfg(not(unix))]
+fn set_dir_modes(_base: &Path, _leaf: &Path, _mode: u32) {}
+
 // ── is_repo_id_shape ────────────────────────────────────────────────────────
 
 #[test]
@@ -240,6 +257,7 @@ fn locate_reuses_hf_cache_snapshot() {
     let refs = repo_dir.join("refs");
     fs::create_dir_all(&refs).unwrap();
     fs::write(refs.join("main"), sha).unwrap();
+    set_dir_modes(tmp.path(), &snap, 0o755);
 
     // Empty legacy + empty mlxcel store so only the HF cache can hit.
     let cwd_models = tmp.path().join("no-models");
@@ -262,6 +280,51 @@ fn locate_reuses_hf_cache_snapshot() {
     restore_env("HF_HOME", prev_hf_home);
 
     assert_eq!(hit, Some(snap));
+}
+
+/// Issue #3570: a hub cache another account can write is never reused; the
+/// resolver falls through to the mlxcel store copy instead.
+#[cfg(unix)]
+#[test]
+fn locate_skips_writable_hf_cache_and_uses_store() {
+    for writable_mode in [0o775, 0o777] {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = tmp.path().join("hf");
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let repo_dir = hub.join("models--owner--model");
+        let snap = repo_dir.join("snapshots").join(sha);
+        make_complete_snapshot(&snap);
+        let refs = repo_dir.join("refs");
+        fs::create_dir_all(&refs).unwrap();
+        fs::write(refs.join("main"), sha).unwrap();
+        set_dir_modes(tmp.path(), &snap, 0o755);
+        set_dir_modes(tmp.path(), &hub, writable_mode);
+
+        let store_root = tmp.path().join("store");
+        let store_dir = store_root.join("models").join("owner").join("model");
+        make_complete_snapshot(&store_dir);
+        let cwd_models = tmp.path().join("no-models");
+
+        let _guard = env_lock();
+        let prev_cache_dir = std::env::var("MLXCEL_CACHE_DIR").ok();
+        let prev_hf_cache = std::env::var("HF_HUB_CACHE").ok();
+        let prev_hf_home = std::env::var("HF_HOME").ok();
+        unsafe {
+            std::env::set_var("MLXCEL_CACHE_DIR", &store_root);
+            std::env::set_var("HF_HUB_CACHE", &hub);
+            std::env::remove_var("HF_HOME");
+        }
+
+        let hit = locate_cached_snapshot("owner/model", None, &cwd_models, None);
+        let direct = store::hf_cache_snapshot("owner/model", None);
+
+        restore_env("MLXCEL_CACHE_DIR", prev_cache_dir);
+        restore_env("HF_HUB_CACHE", prev_hf_cache);
+        restore_env("HF_HOME", prev_hf_home);
+
+        assert_eq!(hit, Some(store_dir), "hub mode {writable_mode:o}");
+        assert_eq!(direct, None, "hub mode {writable_mode:o}");
+    }
 }
 
 // ── locate_cached_snapshot: branch 2c (mlxcel global store) ──────────────────

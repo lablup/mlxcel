@@ -115,14 +115,14 @@ MLX는 일부 CUDA 커널을 처음 실행할 때 NVRTC로 컴파일하고 mlxce
 |---|---|---|
 | 이름 있는 볼륨(`-v mlxcel-cache:/cache`) | 유지 | Docker가 이미지의 `/cache`(65532, `0700`)를 복사합니다. 측정함. |
 | 65532 소유, 모드 `0700` 바인드 마운트(`sudo install -d -o 65532 -g 65532 -m 0700 /srv/mlxcel-cache`) | 유지 | 가장 안전한 바인드 마운트입니다. |
-| `65532:65532` 소유, 모드 `2775` 바인드 마운트 | 유지 | 신뢰 루트를 비워도 개인 그룹 규칙으로 동작합니다. 측정함. 호스트에서 gid 65532에 속한 계정은 `/cache`에 쓸 수 있으므로 아래 HuggingFace 캐시 위험이 그대로 적용됩니다. |
-| `root:root`, 모드 `0777` 바인드 마운트 | 유지 | 측정했지만 다른 사용자가 있는 호스트에서는 피하세요(아래 HuggingFace 캐시 참고). |
+| `65532:65532` 소유, 모드 `2775` 바인드 마운트 | 유지 | 신뢰 루트를 비워도 개인 그룹 규칙으로 동작합니다. 측정함. 호스트에서 gid 65532에 속한 계정은 `/cache`에 쓸 수 있으므로 모델 리졸버는 그곳의 HuggingFace 캐시를 쓰지 않습니다(아래 참고). |
+| `root:root`, 모드 `0777` 바인드 마운트 | 유지 | 측정했지만 다른 사용자가 있는 호스트에서는 피하세요. 모델 리졸버는 그곳의 HuggingFace 캐시를 쓰지 않습니다(아래 참고). |
 
 신뢰 루트를 쓰면 포기하는 것도 있습니다. `/cache`에 쓸 수 있는 다른 uid는 캐시를 지우거나 이름을 바꾸거나 자기 디렉터리나 심볼릭 링크로 바꿔치기할 수 있는데 그 결과는 캐시가 꺼지거나 비는 것이고 그 uid가 소유한 파일이 로드되지는 않습니다. 다만 서버가 커널을 처음 컴파일하거나 로드하기 전에, `/cache` 바로 아래에 있는 65532 소유의 다른 디렉터리를 캐시 자리로 옮겨 놓을 수 있고 그 안에 캐시 항목 이름을 가진 파일이 있으면 로드됩니다. 이미지가 `/cache` 자체가 아니라 한 단계 아래(`/cache/mlxcel`)에 캐시를 두는 이유입니다. uid 65532로 실행되는 다른 컨테이너(distroless 이미지의 기본 uid이기도 합니다)에 캐시 볼륨을 마운트하지 마세요. 그런 컨테이너는 루트 아래의 모든 소유자 검사를 통과합니다. 전체 규칙은 [`MLXCEL_CACHE_TRUSTED_ROOT`](environment-variables.md) 항목과 [Prebuilt CUDA artifact: runtime requirements](installation.md#prebuilt-cuda-artifact-runtime-requirements)에 있습니다.
 
 ### `/cache` 아래의 HuggingFace 캐시
 
-`HOME`이 `/cache`이고 모델 리졸버는 `$HOME/.cache/huggingface/hub`의 HuggingFace 캐시를 소유자 검사 없이 `/models` 저장소보다 먼저 읽습니다. 따라서 `/cache`에 쓸 수 있는 사람은 그곳에 스냅샷을 넣어 `-m <owner>/<name>`이 `/models`의 모델 대신 그 스냅샷을 로드하게 만들 수 있습니다. `/cache`를 65532만 쓸 수 있게 두거나(이름 있는 볼륨 또는 `0700` 바인드 마운트), Helm 차트처럼 HuggingFace 캐시를 모델 볼륨으로 옮기세요.
+`HOME`이 `/cache`이므로 기본 HuggingFace 캐시는 `/cache/.cache/huggingface/hub`이고 모델 리졸버는 `/models` 저장소보다 먼저 이곳을 찾습니다. 리졸버는 스냅샷 경로와 저장소의 `blobs/` 디렉터리를 `/`까지 거슬러 올라가며 모든 디렉터리가 서버 uid(65532)나 root 소유이고 그룹과 다른 사용자가 쓸 수 없을 때만 그 스냅샷을 재사용합니다(`/tmp`처럼 root 소유의 sticky 디렉터리는 통과합니다). `2775`나 `0777` 마운트에서는 다른 계정이 스냅샷을 넣어 두었을 수 있으므로 리졸버는 그 스냅샷을 건너뛰고 문제의 디렉터리를 밝히는 경고를 출력한 뒤 `/models`에서 모델을 찾습니다(없으면 그곳에 내려받습니다). 그룹 예외는 없고 `MLXCEL_CACHE_TRUSTED_ROOT`도 이 검사를 넓히지 않습니다. mlxcel 자신은 HuggingFace 캐시에 쓰지 않으며 다운로드는 `/models/<owner>/<name>`에 저장됩니다. HuggingFace 캐시를 `/cache` 밖에 두려면 Helm 차트처럼 모델 볼륨을 가리키게 하세요.
 
 ```bash
 docker run ... -e HF_HOME=/models/.huggingface -e HF_HUB_CACHE=/models/.huggingface/hub ...

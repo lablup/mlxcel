@@ -246,9 +246,31 @@ fn hf_repo_folder(repo_id: &str) -> String {
 ///    passes a commit hash).
 /// 2. The SHA recorded in `refs/<revision>` (works for branch/tag names like
 ///    `main`), then the snapshot directory named by that SHA.
+///
+/// # Ownership (issue #3570)
+/// On Unix a complete snapshot is returned only when another account cannot
+/// have planted it: every directory of its canonical path and of the repo's
+/// `blobs/` directory must be owned by the current user or root and not group-
+/// or other-writable (see [`super::hf_cache_trust`]). An untrusted snapshot is
+/// skipped with a one-time warning and the caller falls through to the mlxcel
+/// store. Every caller (resolver steps 2b and the landed-snapshot probe, the
+/// download short-circuit, `remove`) inherits the check from here. The check
+/// runs before the path is returned; a swap between it and the model load is
+/// a residual the loader does not detect.
 pub fn hf_cache_snapshot(repo_id: &str, revision: Option<&str>) -> Option<PathBuf> {
     let hub = hf_hub_cache_dir()?;
     let repo_dir = hub.join(hf_repo_folder(repo_id));
+    let snapshot = hf_cache_complete_snapshot(&repo_dir, revision)?;
+    if let Some(reason) = super::hf_cache_trust::snapshot_refusal(&repo_dir, &snapshot) {
+        super::hf_cache_trust::warn_refused(&snapshot, &reason);
+        return None;
+    }
+    Some(snapshot)
+}
+
+/// The complete snapshot of the repo at `repo_dir` for `revision`, without the
+/// ownership check. See [`hf_cache_snapshot`] for the revision resolution.
+fn hf_cache_complete_snapshot(repo_dir: &Path, revision: Option<&str>) -> Option<PathBuf> {
     if !repo_dir.is_dir() {
         return None;
     }
@@ -971,6 +993,17 @@ mod tests {
         let refs = repo_dir.join("refs");
         std::fs::create_dir_all(&refs).unwrap();
         std::fs::write(refs.join(branch), sha).unwrap();
+        // Pin the modes the ownership check (issue #3570) accepts, so the
+        // fixture does not depend on the process umask. The hub's parent is
+        // the test's tempdir, whose mode tempfile derives from the umask.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tempdir = hub.parent().unwrap();
+            for dir in [tempdir, hub, &repo_dir, &repo_dir.join("snapshots"), &snap] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
         repo_dir
     }
 

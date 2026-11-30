@@ -89,6 +89,7 @@ mod cli;
 mod completeness;
 mod errors;
 mod filters;
+mod hf_cache_trust;
 mod model_format;
 mod progress;
 mod resolver;

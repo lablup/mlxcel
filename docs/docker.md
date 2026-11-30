@@ -115,14 +115,14 @@ What works for `/cache`:
 |---|---|---|
 | named volume (`-v mlxcel-cache:/cache`) | kept | Docker copies the image's `/cache` (65532, `0700`). Measured. |
 | bind mount owned by 65532, mode `0700` (`sudo install -d -o 65532 -g 65532 -m 0700 /srv/mlxcel-cache`) | kept | The safest bind mount. |
-| bind mount owned by `65532:65532`, mode `2775` | kept | Works with the trusted root unset too (private-group rule). Measured. Any host account in gid 65532 can write `/cache`, with the HuggingFace cache risk below. |
-| bind mount `root:root`, mode `0777` | kept | Measured, but avoid it on a host with other users (see the HuggingFace cache below). |
+| bind mount owned by `65532:65532`, mode `2775` | kept | Works with the trusted root unset too (private-group rule). Measured. Any host account in gid 65532 can write `/cache`, so the model resolver ignores a HuggingFace cache there (see below). |
+| bind mount `root:root`, mode `0777` | kept | Measured, but avoid it on a host with other users. The model resolver ignores a HuggingFace cache there (see below). |
 
 What the trusted root gives up: another uid that can write `/cache` can delete or rename the cache, or put its own directory or a symlink in its place, which turns the cache off or cold but never gets a file it owns loaded. Before the server first compiles or loads a kernel, it could also rename another directory owned by 65532 that sits directly in `/cache` into the cache's place, and files there named like cache entries would be loaded. That is why the image puts the cache one level down (`/cache/mlxcel`) instead of using `/cache` itself. Do not mount the cache volume into another container that runs as uid 65532 (it is also the default uid of distroless images): such a container passes every owner check below the root. The full rule is in the [`MLXCEL_CACHE_TRUSTED_ROOT`](environment-variables.md) entry and in [Prebuilt CUDA artifact: runtime requirements](installation.md#prebuilt-cuda-artifact-runtime-requirements).
 
 ### The HuggingFace cache under `/cache`
 
-`HOME` is `/cache`, and the model resolver reads a HuggingFace cache at `$HOME/.cache/huggingface/hub` without owner checks and before the `/models` store. Whoever can write `/cache` can therefore place a snapshot there that `-m <owner>/<name>` loads instead of the model in `/models`. Keep `/cache` writable by 65532 alone (a named volume or a `0700` bind mount), or move the HuggingFace cache into the model volume as the Helm chart does:
+`HOME` is `/cache`, so the default HuggingFace cache is `/cache/.cache/huggingface/hub`, which the model resolver consults before the `/models` store. It reuses a snapshot there only when every directory of the snapshot path and of the repository's `blobs/` directory, up to `/`, is owned by the server's uid (65532) or root and writable by neither group nor others (a root-owned sticky directory such as `/tmp` passes). On a `2775` or `0777` mount another account could have planted the snapshot, so the resolver skips it, prints a warning naming the directory, and resolves the model from `/models` instead (downloading it there if it is missing). There is no group exception and `MLXCEL_CACHE_TRUSTED_ROOT` does not widen this check. mlxcel itself never writes into the HuggingFace cache; its downloads land in `/models/<owner>/<name>`. To keep a HuggingFace cache out of `/cache`, point it into the model volume as the Helm chart does:
 
 ```bash
 docker run ... -e HF_HOME=/models/.huggingface -e HF_HUB_CACHE=/models/.huggingface/hub ...
