@@ -341,6 +341,27 @@ fn advice_matches_the_refusal() {
     assert!(warning.contains("HF_HUB_CACHE"), "{warning}");
 }
 
+#[test]
+fn refusal_warning_is_printed_once_per_path() {
+    use std::cell::Cell;
+
+    let calls = Cell::new(0);
+    let key = Path::new("/hub/models--warn-once-test/snapshots/abc");
+    let other = Path::new("/hub/models--warn-once-test/snapshots/def");
+    for _ in 0..3 {
+        warn_once(key, || {
+            calls.set(calls.get() + 1);
+            "refused".to_string()
+        });
+    }
+    assert_eq!(calls.get(), 1, "the same path must warn once");
+    warn_once(other, || {
+        calls.set(calls.get() + 1);
+        "refused".to_string()
+    });
+    assert_eq!(calls.get(), 2, "a different path warns again");
+}
+
 /// The starmie tokenizer path: a cached file that passes is read in place; one
 /// that fails is fetched again into a private temporary cache, never read.
 #[test]
