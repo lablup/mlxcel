@@ -59,6 +59,7 @@ const EXPECTED_NATIVE: &[&str] = &[
     "GlmOcrModel@src/vision/glm_ocr.rs",
     "Gpt2Model@src/models/gpt2.rs",
     "GptBigCodeModel@src/models/gpt_bigcode.rs",
+    "GptJModel@src/models/gptj.rs",
     "GptNeoxModel@src/models/gpt_neox.rs",
     "GptOssWrapper@src/models/gpt_oss.rs",
     "GraniteModel@src/models/granite.rs",

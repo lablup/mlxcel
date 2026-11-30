@@ -1352,6 +1352,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::OpenElm => "openelm",
         ModelType::Gpt2 => "gpt2",
         ModelType::GptBigCode => "gpt_bigcode",
+        ModelType::GptJ => "gptj",
         ModelType::GptNeoX => "gpt_neox",
         ModelType::NanoChat => "nanochat",
         ModelType::Talkie => "talkie",

@@ -230,6 +230,7 @@ pub mod gpt_bigcode;
 pub mod gpt_neox;
 pub mod gpt_oss;
 pub(crate) mod gpt_oss_common;
+pub mod gptj;
 pub mod granite;
 pub mod granitemoehybrid;
 pub mod helium;
@@ -448,6 +449,7 @@ pub use gpt_bigcode::GptBigCodeModel;
 pub use gpt_neox::GptNeoxModel;
 pub use gpt_oss::{GptOssModel, GptOssWrapper};
 pub use gpt2::Gpt2Model;
+pub use gptj::GptJModel;
 pub use granite::GraniteModel;
 pub use granitemoehybrid::GraniteMoeHybridModel;
 pub use helium::HeliumModel;
@@ -795,6 +797,7 @@ pub enum ModelType {
     // GPT-2 lineage
     Gpt2,       // GPT-2 (learned absolute position embeddings, Conv1D weight layout)
     GptBigCode, // GPT-BigCode (StarCoder / SantaCoder: GPT-2 block with multi-query attention)
+    GptJ,       // GPT-J (shared norm, parallel residual, partial traditional RoPE)
     GptNeoX,    // GPT-NeoX (EleutherAI Pythia: interleaved per-head QKV, partial RoPE)
     NanoChat,   // nanochat (weightless RMSNorm, relu^2 MLP, mirrored RoPE, softcapped logits)
     Nanbeige,   // Nanbeige4.2 looped Llama decoder (shared layer stack run num_loops times)
@@ -1082,6 +1085,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     // GPT-2 lineage
     ModelType::Gpt2,
     ModelType::GptBigCode,
+    ModelType::GptJ,
     ModelType::GptNeoX,
     ModelType::NanoChat,
     ModelType::Talkie,
@@ -1515,6 +1519,7 @@ impl ModelType {
                 "GPT-BigCode (StarCoder / SantaCoder, multi-query attention)",
                 "Specialized",
             ),
+            ModelType::GptJ => ("GPT-J (EleutherAI GPT-J and GPT4All-J)", "Specialized"),
             ModelType::GptNeoX => (
                 "GPT-NeoX (EleutherAI Pythia, partial RoPE, parallel residual)",
                 "Specialized",
@@ -1827,6 +1832,7 @@ mod metadata_tests {
             OpenElm,
             Gpt2,
             GptBigCode,
+            GptJ,
             GptNeoX,
             NanoChat,
             Talkie,
