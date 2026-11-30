@@ -93,17 +93,33 @@ fn null_rope_parameters_use_the_default_periods_and_rotary_factors() {
     );
 }
 
+/// Int8 attention state is carried by prompt-cache snapshots since #3498: a
+/// restored copy continues exactly like the donor. A full-attention layer in
+/// `Turbo4Delegated` still has no stored form, so that table donates nothing.
 #[test]
-fn int8_attention_skips_snapshot_donation() {
+fn int8_snapshot_round_trips_and_uncarried_modes_skip_donation() {
     let _guard = mlx_test_guard();
     let model = load(&tiny_config(), weights(false)).unwrap();
     model.set_kv_cache_layer_modes(vec![mlxcel_core::cache::KVCacheMode::Int8; 4]);
-    let seq = SequenceId::from_raw(17);
+    let (donor, copy) = (SequenceId::from_raw(17), SequenceId::from_raw(18));
+    model.prepare_sequence_state(donor);
+    assert!(model.snapshot_sequence_state(donor, 0).is_some());
+    let prompt = ids_array(&[1, 2, 3], 1, 3);
+    mlxcel_core::eval(&model.forward_with_sequence_id(&prompt, Some(donor), &mut [], None));
+    let snapshot = model
+        .snapshot_sequence_state(donor, 3)
+        .expect("int8 attention state is donated");
+    model.restore_sequence_state(copy, &snapshot).unwrap();
+    let next = ids_array(&[4], 1, 1);
+    let expected = to_vec(&model.forward_with_sequence_id(&next, Some(donor), &mut [], None));
+    let actual = to_vec(&model.forward_with_sequence_id(&next, Some(copy), &mut [], None));
+    assert_eq!(actual, expected);
+
+    model.set_kv_cache_layer_modes(vec![mlxcel_core::cache::KVCacheMode::Turbo4Delegated; 4]);
+    let seq = SequenceId::from_raw(19);
     model.prepare_sequence_state(seq);
-    assert!(model.snapshot_sequence_state(seq, 0).is_some());
-    let logits = model.forward_with_sequence_id(&ids_array(&[1], 1, 1), Some(seq), &mut [], None);
-    mlxcel_core::eval(&logits);
-    assert!(model.snapshot_sequence_state(seq, 1).is_none());
+    mlxcel_core::eval(&model.forward_with_sequence_id(&prompt, Some(seq), &mut [], None));
+    assert!(model.snapshot_sequence_state(seq, 3).is_none());
 }
 
 fn weights(converted: bool) -> WeightMap {
