@@ -1,6 +1,6 @@
 {
   "budgets": {
-    "embedded_asset_bytes": 2137416,
+    "embedded_asset_bytes": 2137281,
     "embedded_asset_limit_bytes": 5242880,
     "initial_js_gzip_bytes": 320711,
     "initial_js_gzip_limit_bytes": 393216,
@@ -261,16 +261,15 @@
       "sha256": "c79443e2236c300c9ab852aa0366a5a3661839b21f40b3d5cd112d0a8c77ab91"
     },
     {
-      "bytes": 25604,
-      "gzip_bytes": 7030,
+      "bytes": 25519,
+      "gzip_bytes": 7005,
       "path": "third-party-licenses.txt",
-      "sha256": "8b8f18b39945e7067f791825747cc647bb6c36b7200db172432b5fb546b83938"
+      "sha256": "84473de46ae7650063ae1b84f22ca7bd2226ffb5fbce27cc5a774a9f622b4d83"
     }
   ],
   "node_version": "v26.5.1",
   "package_manager": "pnpm@12.23.0",
   "packages": {
-    "@astryxdesign/lab": "0.7.11-canary.d810271",
     "@axe-core/playwright": "4.14.0",
     "@eslint/js": "10.0.1",
     "@lablup/ui-common": "0.2.0-alpha.21",
@@ -293,5 +292,5 @@
   },
   "pnpm_version": "12.23.0",
   "schema_version": 1,
-  "source_digest_sha256": "c7bfcec5757542a333e2764ca69724f0e046ee79092bb24965fe7428580a071b"
+  "source_digest_sha256": "081f663c6a2dd83615cf3583f12cea2e6a4edb01cb25aa1f0c64c032c80f239d"
 }
