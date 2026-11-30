@@ -395,6 +395,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::TeleChat3 => "telechat3",
         ModelType::StarCoder2 => "starcoder2",
         ModelType::Mellum => "mellum",
+        ModelType::Flint => "flint",
         ModelType::Laguna => "laguna",
         ModelType::Limite => "limite",
         ModelType::MiniCPM | ModelType::MiniCPMOVLM => "minicpm",
@@ -409,6 +410,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::Jamba => "jamba",
         ModelType::FalconH1 => "falcon_h1",
         ModelType::Lfm2 => "lfm2",
+        ModelType::Lfm3 => "lfm3",
         ModelType::Lfm2Moe => "lfm2_moe",
         // LFM2-VL's text backbone is LFM2; TP is refused for VLM-kind models
         // earlier, this keeps the dispatch table total.
@@ -522,6 +524,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // MiniCPM-V 4.6 uses Qwen3.5 backbone; TP is not supported for VLM-kind
         // models and the loader refuses TP routing earlier. Return placeholder.
         ModelType::MiniCPMV46VLM => "minicpmv4_6",
+        ModelType::MiniCPMOcrVLM => "minicpm_ocr",
         // DiffusionGemma is not supported by tensor-parallel inference (the
         // planner's supported-architecture validation rejects this string
         // before any TP load is attempted).

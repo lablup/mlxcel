@@ -230,6 +230,7 @@ pub enum LoadedModel {
     // Two cache sets per layer (dense pass 1 + rotating pass 2), owned by
     // the wrapper's per-sequence model-owned state.
     IQuestLoopCoder(models::IQuestLoopCoderWrapper),
+    Flint(models::LagunaWrapper),
     Laguna(models::LagunaWrapper),
     // Sliding/global caches owned per sequence by the wrapper.
     Limite(models::LimiteWrapper),
@@ -246,6 +247,7 @@ pub enum LoadedModel {
     Jamba(models::JambaModel),
     FalconH1(models::FalconH1Model),
     Lfm2(models::Lfm2Model),
+    Lfm3(models::Lfm3Model),
     Lfm2Moe(models::Lfm2Model),
     Inkling(models::InklingModel),
     Plamo2(models::Plamo2Model),
@@ -433,6 +435,7 @@ macro_rules! delegate_language_model {
             LoadedModel::TeleChat3(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::StarCoder2(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Mellum(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::Flint(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Laguna(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Limite(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::MiniCPM(inner) => LanguageModel::$method(inner, $($arg),*),
@@ -447,6 +450,7 @@ macro_rules! delegate_language_model {
             LoadedModel::Jamba(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::FalconH1(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Lfm2(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::Lfm3(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Lfm2Moe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Inkling(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Plamo2(inner) => LanguageModel::$method(inner, $($arg),*),

@@ -681,6 +681,7 @@ impl UnifiedEmbedding {
 
 /// RMS Normalization layer
 pub struct RMSNorm {
+    keep_input_dtype: bool,
     pub weight: UniquePtr<MlxArray>,
     pub eps: f32,
 }
@@ -688,12 +689,29 @@ pub struct RMSNorm {
 impl RMSNorm {
     /// Create a new RMS norm layer
     pub fn new(weight: UniquePtr<MlxArray>, eps: f32) -> Self {
-        Self { weight, eps }
+        Self {
+            weight,
+            eps,
+            keep_input_dtype: false,
+        }
     }
 
-    /// Forward pass using fast RMS norm kernel
+    /// Keep the shifted scale in float32 while returning the activation dtype.
+    /// Used by: MiniCPM-OCR's Qwen3.5 decoder and Qwen3NextAttention Q/K norms.
+    pub fn preserve_input_dtype(&mut self) {
+        self.keep_input_dtype = true;
+    }
+
+    /// Forward pass using the fast RMS norm kernel. When
+    /// [`Self::preserve_input_dtype`] is set, the result is cast back to the
+    /// input dtype so a float32 scale does not promote the activations.
     pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
-        ffi::fast_rms_norm(x, &self.weight, self.eps)
+        let y = ffi::fast_rms_norm(x, &self.weight, self.eps);
+        if self.keep_input_dtype {
+            ffi::astype(&y, ffi::array_dtype(x))
+        } else {
+            y
+        }
     }
 }
 
@@ -1850,7 +1868,7 @@ pub struct ReconciledQuant {
 ///          reconciler; every family-local MoE expert loader through
 ///          `crate::models::switch_layers::validate_expert_quantization_params`
 ///          (issue #958); plus family-level early diagnostics and config
-///          validators, BailingMoe, GptNeoX, Helium and GptOss among them.
+///          validators, Flint, BailingMoe, GptNeoX, Helium and GptOss among them.
 ///          The files that call it directly are too many to enumerate by name
 ///          without going stale. Regenerate the exact list with
 ///          `grep -rln '\bvalidate_quantization_params(' src --include='*.rs'
@@ -2975,9 +2993,9 @@ impl UnifiedLinear {
     /// loaded with; a dense one by its last axis. `label` is the tensor
     /// prefix, and the error names `{label}.weight` and both widths.
     ///
-    /// Used by: Raon1Mini (every RDA, MLA, MLP, shared expert and `lm_head`
-    ///          projection), Raon1Nano (the same RDA and MLA projections,
-    ///          its SiLU MLP and per-layer embedding projections)
+    /// Used by: Flint, Raon1Mini (every RDA, MLA, MLP, shared expert and
+    ///          `lm_head` projection), Raon1Nano (the same RDA and MLA
+    ///          projections, its SiLU MLP and per-layer embedding projections)
     pub fn check_input_width(&self, label: &str, in_features: usize) -> Result<(), String> {
         match self {
             Self::Quantized { weight, .. } => {

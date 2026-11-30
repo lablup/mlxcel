@@ -14,6 +14,7 @@
 
 //! Shared infrastructure for models that produce maps, keypoints, or scored instances.
 
+pub mod depth_pro_2;
 pub mod dinov2;
 mod dinov2_resize;
 pub mod geometry_io;

@@ -1395,7 +1395,7 @@ pub(crate) fn refuse_mismatched_expert_parts(
 /// (`NemotronHModel::sanitize_weights`), Gemma 4's
 /// `stack_gemma4_per_expert_planes` (`src/models/sanitize.rs`), ERNIE 4.5 text
 /// (`Ernie45MoeModel::prepare_checkpoint_weights`), Kolibri-1 (`kolibri1_weights::sanitize_weights`),
-/// and Raon1Mini's ModelOpt NVFP4 experts (`raon1_mini_quant::sanitize_export`)
+/// Flint, and Raon1Mini's ModelOpt NVFP4 experts (`raon1_mini_quant::sanitize_export`)
 pub(crate) fn drain_numbered_expert_planes(
     weights: &mut WeightMap,
     experts_root: &str,
@@ -1768,7 +1768,7 @@ impl SwitchGLU {
     /// `up_proj` take `hidden`, `down_proj` takes `intermediate`. `prefix` is
     /// the `switch_mlp` key the stacks were loaded from.
     ///
-    /// Used by: Raon1Mini (`RaonMoe::check_input_widths`)
+    /// Used by: Flint, Raon1Mini (`RaonMoe::check_input_widths`)
     pub fn check_input_widths(
         &self,
         prefix: &str,
@@ -2282,28 +2282,26 @@ impl SwitchGLU {
         bits: i32,
         mode: &str,
     ) -> Result<Self, String> {
+        Self::from_projections(|leaf| {
+            SwitchLinear::from_weights_with_mode(
+                weights,
+                &format!("{prefix}.{leaf}"),
+                group_size,
+                bits,
+                mode,
+            )
+        })
+    }
+
+    /// Load each stack using its own quantization override where supplied.
+    /// Used by: Flint, `SwitchGLU::from_weights_with_mode`.
+    pub(crate) fn from_projections(
+        mut load: impl FnMut(&str) -> Result<SwitchLinear, String>,
+    ) -> Result<Self, String> {
         Ok(Self {
-            gate_proj: SwitchLinear::from_weights_with_mode(
-                weights,
-                &format!("{prefix}.gate_proj"),
-                group_size,
-                bits,
-                mode,
-            )?,
-            up_proj: SwitchLinear::from_weights_with_mode(
-                weights,
-                &format!("{prefix}.up_proj"),
-                group_size,
-                bits,
-                mode,
-            )?,
-            down_proj: SwitchLinear::from_weights_with_mode(
-                weights,
-                &format!("{prefix}.down_proj"),
-                group_size,
-                bits,
-                mode,
-            )?,
+            gate_proj: load("gate_proj")?,
+            up_proj: load("up_proj")?,
+            down_proj: load("down_proj")?,
             activation: SwitchGluActivation::SwiGlu,
         })
     }

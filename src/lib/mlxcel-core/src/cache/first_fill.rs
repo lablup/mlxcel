@@ -114,6 +114,32 @@ impl RotatingKVCache {
         (new_seq_len > keep).then_some(keep)
     }
 
+    /// Release extra chronological KV rows after attention has taken its
+    /// input. For decoders that never rewind a padded or speculative append,
+    /// the next query needs at most the last full window. A wrapped single
+    /// token write already has `idx <= max_size`.
+    ///
+    /// Used by: Flint's full and chunked prefills.
+    pub fn discard_prefill_rewind_slack(&mut self) {
+        if self.idx <= self.max_size || self.buffer_size != 0 || FullFirstFillScope::is_active() {
+            return;
+        }
+        for plane in [
+            &mut self.keys,
+            &mut self.values,
+            &mut self.v_packed,
+            &mut self.v_norms,
+            &mut self.v_rescale,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *plane = Self::first_fill_tail(plane, self.max_size);
+        }
+        self.idx = self.max_size;
+        self.inplace_marker = None;
+    }
+
     /// The newest `keep` slots of a first-fill array along the time axis, as
     /// a fresh buffer that does not hold the full array alive.
     ///

@@ -398,6 +398,26 @@ const STANDALONE_ARCHITECTURE_FAMILIES: &[StandaloneArchitectureFamily] = &[
         kv_modes: KV_FP16,
     },
     StandaloneArchitectureFamily {
+        id: "depth_pro_2",
+        display_name: "Depth Pro 2",
+        category: "dense_prediction",
+        model_types: &["depth_pro_2"],
+        aliases: EMPTY_KEYS,
+        runtimes: PREDICT,
+        modalities_in: IMAGE_VIDEO,
+        output: OutputKind::DenseMap,
+        // Parity was measured on CUDA (GB10); no Metal run has been recorded.
+        backends: BackendSupport {
+            metal: BackendStatus::Partial,
+            cuda: BackendStatus::Supported,
+            rocm: ROCM_FIRST_PASS,
+        },
+        tensor_parallel: false,
+        pipeline_parallel: false,
+        drafters: NO_DRAFTERS,
+        kv_modes: KV_FP16,
+    },
+    StandaloneArchitectureFamily {
         id: "sam3",
         display_name: "SAM 3",
         category: "segmentation",
@@ -741,6 +761,7 @@ impl ModelType {
             ModelType::Idefics2 => "idefics2",
             ModelType::MiniCPMOVLM => "minicpmo_vlm",
             ModelType::MiniCPMV46VLM => "minicpmv4_6_vlm",
+            ModelType::MiniCPMOcrVLM => "minicpm_ocr_vlm",
             ModelType::Moondream3VLM => "moondream3_vlm",
             ModelType::Moondream2VLM => "moondream2_vlm",
             ModelType::Florence2VLM => "florence2_vlm",
@@ -821,6 +842,7 @@ impl ModelType {
             ModelType::Nanbeige => "nanbeige",
             ModelType::StarCoder2 => "starcoder2",
             ModelType::Mellum => "mellum",
+            ModelType::Flint => "flint",
             ModelType::Laguna => "laguna",
             ModelType::Limite => "limite",
             ModelType::Helium => "helium",
@@ -843,6 +865,7 @@ impl ModelType {
             ModelType::NemotronNAS => "nemotron_nas",
             ModelType::FalconH1 => "falcon_h1",
             ModelType::Lfm2 => "lfm2",
+            ModelType::Lfm3 => "lfm3",
             ModelType::Lfm2Moe => "lfm2_moe",
             ModelType::Lfm2VL => "lfm2_vl",
             ModelType::Inkling => "inkling",
@@ -1018,6 +1041,7 @@ impl ModelType {
             | ModelType::NemotronH
             | ModelType::FalconH1
             | ModelType::Lfm2
+            | ModelType::Lfm3
             | ModelType::Lfm2Moe
             | ModelType::Qwen35
             | ModelType::Plamo2
@@ -1056,6 +1080,7 @@ impl ModelType {
             | ModelType::PhiMoe
             | ModelType::Phixtral
             | ModelType::Step3p5
+            | ModelType::Flint
             | ModelType::MiMo
             | ModelType::MiMoV2Flash => "moe",
             _ => {
@@ -1241,6 +1266,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::TeleChat3 => &["telechat3"],
         ModelType::StarCoder2 => &["starcoder2"],
         ModelType::Mellum => &["mellum"],
+        ModelType::Flint => &["flint"],
         ModelType::Laguna => &["laguna"],
         ModelType::Limite => &["limite"],
         ModelType::MiniCPM => &["minicpm"],
@@ -1256,6 +1282,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Jamba => &["jamba"],
         ModelType::FalconH1 => &["falcon_h1"],
         ModelType::Lfm2 => &["lfm2"],
+        ModelType::Lfm3 => &["lfm3"],
         ModelType::Lfm2VL => &["lfm2_vl", "lfm2-vl"],
         ModelType::Lfm2Moe => &["lfm2_moe"],
         ModelType::Inkling | ModelType::InklingVLM => &["inkling_mm_model", "inkling"],
@@ -1307,6 +1334,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Idefics2 => &["idefics2"],
         ModelType::MiniCPMOVLM => &["minicpmo"],
         ModelType::MiniCPMV46VLM => &["minicpmv4_6"],
+        ModelType::MiniCPMOcrVLM => &["minicpm_ocr"],
         ModelType::Moondream3VLM => &["moondream3"],
         ModelType::Moondream2VLM => &["moondream2", "moondream1"],
         ModelType::GraniteVisionVLM => &["granite_vision"],
@@ -1473,6 +1501,7 @@ fn supports_turbo_kv(model_type: ModelType) -> bool {
             | ModelType::Step3p5
             | ModelType::Step3p7
             | ModelType::Mellum
+            | ModelType::Flint
             | ModelType::Laguna
             | ModelType::Limite
             | ModelType::NemotronNAS
@@ -1687,6 +1716,29 @@ mod tests {
         assert_eq!(vda.output, OutputKind::DenseMap);
         assert!(!vda.tensor_parallel);
         assert!(!vda.pipeline_parallel);
+    }
+
+    #[test]
+    fn depth_pro_2_reports_image_video_depth_capabilities() {
+        let family = build_architecture_registry("test")
+            .families
+            .into_iter()
+            .find(|family| family.id == "depth_pro_2")
+            .unwrap();
+        assert_eq!(family.display_name, "Depth Pro 2");
+        assert_eq!(family.category, "dense_prediction");
+        assert_eq!(family.model_types, ["depth_pro_2"]);
+        assert_eq!(family.runtimes, PREDICT);
+        assert_eq!(family.modalities_in, IMAGE_VIDEO);
+        assert_eq!(family.output, OutputKind::DenseMap);
+        assert!(!family.tensor_parallel);
+        assert!(!family.pipeline_parallel);
+        assert_eq!(family.drafters, NO_DRAFTERS);
+        assert_eq!(family.kv_modes, KV_FP16);
+        // Parity was measured on CUDA only; promoting Metal is a deliberate edit.
+        assert_eq!(family.backends.metal, BackendStatus::Partial);
+        assert_eq!(family.backends.cuda, BackendStatus::Supported);
+        assert_eq!(family.backends.rocm, ROCM_FIRST_PASS);
     }
 
     #[test]
@@ -1936,6 +1988,7 @@ mod tests {
             ModelType::Step3p5,
             ModelType::Step3p7,
             ModelType::Mellum,
+            ModelType::Flint,
             ModelType::Laguna,
             ModelType::Limite,
             ModelType::NemotronNAS,

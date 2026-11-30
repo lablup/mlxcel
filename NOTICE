@@ -61,6 +61,9 @@ Portions of mlxcel's model architectures, tokenizer handling, batch
 scheduler, and server API translators are ported from or mirror mlx-lm
 (https://github.com/ml-explore/mlx-lm), Copyright 2023 Apple Inc., and
 mlx-vlm (https://github.com/Blaizzy/mlx-vlm), Copyright 2025 Prince Canuma.
+The MiniCPM-OCR slicing and placeholder modules derive from
+mlx_vlm/models/minicpm_ocr and minicpmv4_6 (commit 230fc308), including
+the image processor adapted from OpenBMB's Apache-2.0 MiniCPM-OCR.
 Portions of mlxcel's audio model coverage and DSP (text-to-speech and
 speech-to-text feature extraction) are ported from or mirror mlx-audio
 (https://github.com/Blaizzy/mlx-audio), Copyright 2024 Prince Canuma.
@@ -93,6 +96,32 @@ they are reproduced below:
     TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
     SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+
+Depth Pro 2 (mlx-vlm, Apple ml-depth-pro-2)
+-------------------------------------------
+
+The Depth Pro 2 port in src/vision/dense/depth_pro_2/ is translated from
+mlx-vlm's mlx_vlm/models/depth_pro_2 (Blaizzy/mlx-vlm#2777), covered by the
+MIT notice in the mlx-lm, mlx-vlm, and mlx-audio section above. mlx-vlm in
+turn implements the architecture of Apple's reference code
+(https://github.com/apple-aiml-research/ml-depth-pro-2), Copyright (C) 2026
+Apple Inc. No Apple source file is copied or redistributed here. Apple's
+software license grants the right to use, reproduce, modify and redistribute
+the Apple Software with or without modifications, requires its notice only
+when the Apple Software is redistributed in its entirety and without
+modifications, and does not permit the use of Apple's name, trademarks,
+service marks or logos to endorse or promote derived products.
+
+No model weights are part of this repository. The published checkpoints
+(apple/DepthPro2-S, -B, -L, -H, apple/DepthPro2-focal, and the
+nativ-community/DepthPro2-* MLX conversions) are licensed separately under the
+Apple Machine Learning Research Model License Agreement, which limits them to
+non-commercial scientific research and academic development. Your use of
+them is subject to that agreement. The test fixture
+tests/fixtures/depth_pro_2/reference.safetensors holds no weights, but its
+inverse-depth, depth, focal-length and field-of-view values are outputs that
+mlx-vlm computed with those checkpoints, on crops of the DAVIS frames already
+committed for Video Depth Anything.
 
 Inkling 2 Mini Metal kernels (mlx-vlm, mlx-dspark, MLX)
 -------------------------------------------------------
@@ -773,3 +802,12 @@ IN NO EVENT SHALL THE PROVIDERS OF THE MODEL MATERIALS BE LIABLE FOR ANY CLAIM,
 DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE MODEL MATERIALS, THE
 USE THEREOF OR OTHER DEALINGS THEREIN.
+
+LFM3
+----
+
+The LFM3 text backbone in src/models/lfm3.rs derives from mlx-vlm
+(https://github.com/Blaizzy/mlx-vlm, MIT project license) and its LFM3
+module, adapted from the LFM3 checkpoint reference implementation,
+Copyright 2026 The HuggingFace Team, licensed under the Apache License,
+Version 2.0 (mlx_vlm/models/lfm3/LICENSE).

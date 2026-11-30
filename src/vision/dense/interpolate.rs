@@ -18,7 +18,8 @@
 //! `models/interpolate.py`. Tap tables are small host values; gathering and
 //! weighted reduction remain MLX graph operations on the input device.
 //!
-//! Used by: VideoDepthAnything, MoGe3, Sapiens2, Sam3dObjects.
+//! Used by: VideoDepthAnything, MoGe3, Sapiens2, Sam3dObjects, Sam3, DepthPro2,
+//! RfDetr, PpDocLayoutV3, Dinov2, Inkling2Vit.
 
 use anyhow::{Result, bail, ensure};
 use mlxcel_core::{MlxArray, UniquePtr};
