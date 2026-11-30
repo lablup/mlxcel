@@ -24,6 +24,14 @@ the two it is, which is the decision that kept getting skipped.
 
 As of v0.6.0 ``INDEPENDENT`` is empty: every member tracks the root.
 
+The Helm chart (``charts/mlxcel/Chart.yaml``) tracks the root too: its
+``version`` and ``appVersion`` both carry the root version without a leading
+``v``. The release job repackages the chart with the tag's version, so a stale
+value never reaches the published chart, but ``helm install ./charts/mlxcel``
+from a checkout picks the default image tag ``v<appVersion>-cuda13`` from the
+committed file. ``--set`` rewrites both fields and the check fails when either
+drifts.
+
 Usage
 -----
     python3 scripts/ci/check_crate_versions.py          # check
@@ -62,6 +70,40 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 INDEPENDENT: dict[str, str] = {}
 
 VERSION_RE = re.compile(r'^version = "(?P<version>[^"]+)"$', re.MULTILINE)
+
+CHART_PATH = REPO_ROOT / "charts" / "mlxcel" / "Chart.yaml"
+# Top-level keys only (anchored at column 0), so nested `version:` keys under
+# `dependencies:` would never match. `appVersion` is quoted because a bare
+# value like 1.10 would otherwise parse as a float.
+CHART_FIELDS = {
+    "version": (re.compile(r"^version: *(?P<version>\S+) *$", re.MULTILINE), "version: {v}"),
+    "appVersion": (
+        re.compile(r'^appVersion: *"?(?P<version>[^"\s]+)"? *$', re.MULTILINE),
+        'appVersion: "{v}"',
+    ),
+}
+
+
+def _read_chart() -> dict[str, str]:
+    """Return the chart's top-level ``version`` and ``appVersion``."""
+    text = CHART_PATH.read_text()
+    found = {}
+    for key, (pattern, _) in CHART_FIELDS.items():
+        match = pattern.search(text)
+        if match is None:
+            raise SystemExit(f"{CHART_PATH.relative_to(REPO_ROOT)}: no top-level `{key}:` line found")
+        found[key] = match.group("version")
+    return found
+
+
+def _rewrite_chart(new_version: str) -> None:
+    """Set the chart's ``version`` and ``appVersion`` to ``new_version``."""
+    text = CHART_PATH.read_text()
+    for key, (pattern, template) in CHART_FIELDS.items():
+        text, count = pattern.subn(template.format(v=new_version), text, count=1)
+        if count != 1:
+            raise SystemExit(f"{CHART_PATH.relative_to(REPO_ROOT)}: no top-level `{key}:` line found")
+    CHART_PATH.write_text(text)
 
 
 def _manifest_paths() -> list[Path]:
@@ -135,21 +177,27 @@ def main() -> int:
         target = args.set
         for path in [root_path] + [p for p, _, _ in tracking]:
             _rewrite(path, target)
+        _rewrite_chart(target)
         names = ["mlxcel"] + [name for _, name, _ in tracking]
         print(f"set version {target} in {len(names)} crates: {', '.join(names)}")
+        print(f"set version and appVersion {target} in {CHART_PATH.relative_to(REPO_ROOT)}")
         for note in skipped:
             print(f"  left alone: {note}")
         print("  next: cargo update " + " ".join(f"-p {n}" for n in names))
         return 0
 
     drifted = [(path, name, version) for path, name, version in tracking if version != root_version]
-    if drifted:
-        print(f"crate versions disagree with the root `mlxcel` version {root_version}:", file=sys.stderr)
+    chart = _read_chart()
+    chart_drift = {key: value for key, value in chart.items() if value != root_version}
+    if drifted or chart_drift:
+        print(f"versions disagree with the root `mlxcel` version {root_version}:", file=sys.stderr)
         for path, name, version in drifted:
             print(f"  {name}: {version}  ({path.relative_to(REPO_ROOT)})", file=sys.stderr)
+        for key, value in chart_drift.items():
+            print(f"  chart {key}: {value}  ({CHART_PATH.relative_to(REPO_ROOT)})", file=sys.stderr)
         print(
-            "\nEvery workspace member must either carry the root version or be listed in\n"
-            "INDEPENDENT in this script with a reason. Fix with:\n"
+            "\nEvery workspace member and the Helm chart must carry the root version (a member\n"
+            "may instead be listed in INDEPENDENT in this script with a reason). Fix with:\n"
             f"  python3 scripts/ci/check_crate_versions.py --set {root_version}",
             file=sys.stderr,
         )
@@ -157,6 +205,7 @@ def main() -> int:
 
     names = ", ".join(name for _, name, _ in tracking)
     print(f"crate versions OK: mlxcel {root_version} == {names}")
+    print(f"chart versions OK: {CHART_PATH.relative_to(REPO_ROOT)} version and appVersion == {root_version}")
     for note in skipped:
         print(f"  skipped: {note}")
     return 0

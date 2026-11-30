@@ -21,7 +21,6 @@ mod thinking;
 mod tiktoken;
 
 use anyhow::Result;
-use hf_hub::api::sync::Api;
 use sentencepiece::SentencePieceProcessor;
 use std::collections::HashMap;
 use std::path::Path;
@@ -1187,17 +1186,11 @@ fn download_remote_tokenizer(repo_id: &str) -> Result<tokenizers::Tokenizer> {
     // an air-gapped `--offline` run of a starmie-era moondream2 checkpoint
     // still tried to reach huggingface.co and failed to start.
     crate::downloader::ensure_online(&format!("the tokenizer for '{repo_id}'"))?;
-    let api = Api::new()
-        .map_err(|err| anyhow::anyhow!("Failed to initialize Hugging Face API: {}", err))?;
-    let repo = api.model(repo_id.to_string());
-    let tokenizer_path = repo.get("tokenizer.json").map_err(|err| {
-        anyhow::anyhow!(
-            "Failed to download tokenizer.json from {}: {}",
-            repo_id,
-            err
-        )
-    })?;
-    tokenizers::Tokenizer::from_file(tokenizer_path).map_err(|err| anyhow::anyhow!(err))
+    // Read through hf-hub's cache only when another account cannot have
+    // planted or changed the cached copy (issue #3570); otherwise it is
+    // fetched again into a private temporary directory.
+    let bytes = crate::downloader::trusted_hub_file_bytes(repo_id, "tokenizer.json")?;
+    tokenizers::Tokenizer::from_bytes(bytes).map_err(|err| anyhow::anyhow!(err))
 }
 
 /// Build a JSON object for one of PLaMo's four special tokens, in the shape the

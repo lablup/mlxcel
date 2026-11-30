@@ -38,7 +38,8 @@ use super::config::{
     BcdtNorm, Config, DeepStackConfig, ExpertAct, MoeScoring, MropeLayout, NormStyle, SsmConfig,
     SsmKind,
 };
-use super::moe::{self, MoeLayerW, MoeSharedW};
+use super::moe::{self, ExpertProj, MoeDispatch, MoeLayerW, MoeSharedW};
+use super::moe_packed::PackedProj;
 use super::rope;
 use super::ssm::{self, BcdtNormW, Mamba1MixerW, Mamba2MixerW, SsmLayerState, SsmMixerW};
 use super::ssm_scan::SsmPrefillForm;
@@ -923,12 +924,70 @@ fn take_layer_weights(
 /// when the family has a shared expert, its `[Is, H]` / `[Is, H]` / `[H, Is]` SwiGLU
 /// plus, for a gated shared expert (Qwen2-MoE), its `[1, H]` gate. The order mirrors
 /// `weight_specs` (`weights.rs`) so the loaded buffers line up with the emitted args.
+///
+/// With the packed expert bank (issue #3585, `Config::packed_expert_bank`) each
+/// routed and shared-expert projection is instead the MLX affine triple, packed
+/// then scales then biases, in the same position: a routed bank flattened to
+/// `[E, out * in_packed]` / `[E, out * n_groups]`, a shared projection
+/// `[out, in_packed]` / `[out, n_groups]`. The router and the shared expert's
+/// sigmoid gate stay f32 in both modes.
 fn take_moe_weights(decls: &mut Vec<ArgDecl>, idx: &mut usize, c: &Config, li: usize) -> MoeLayerW {
     let m = c.moe.as_ref().expect("a MoE layer has a MoeConfig");
     let h = c.hidden;
     let e = m.n_experts;
     let i = m.intermediate;
     let p = |k: &str| format!("params['layers'][{}]['{}']", li, k);
+    let packed = c.packed_expert_bank().then(|| {
+        c.quantization
+            .expect("the packed expert bank requires a quantized checkpoint")
+    });
+    // One routed (`experts = Some(E)`) or shared (`None`) `[out, in]` projection.
+    let proj = |decls: &mut Vec<ArgDecl>,
+                idx: &mut usize,
+                experts: Option<usize>,
+                out: usize,
+                in_: usize,
+                loc: String| match packed {
+        None => {
+            let shape = match experts {
+                Some(e) => vec![e, out, in_],
+                None => vec![out, in_],
+            };
+            ExpertProj::Dense(take_arg(decls, idx, Ty::f32(shape), loc))
+        }
+        Some(qc) => {
+            let in_packed = in_ * qc.bits / 32;
+            let n_groups = in_ / qc.group_size;
+            let shape = |cols: usize| match experts {
+                Some(e) => vec![e, out * cols],
+                None => vec![out, cols],
+            };
+            let scale_elt = c.quant_scale_dtype.elt();
+            let packed = take_arg(decls, idx, Ty::new(shape(in_packed), "ui32"), loc.clone());
+            let scales = take_arg(
+                decls,
+                idx,
+                Ty::new(shape(n_groups), scale_elt),
+                format!("{loc}.scales"),
+            );
+            let biases = take_arg(
+                decls,
+                idx,
+                Ty::new(shape(n_groups), scale_elt),
+                format!("{loc}.biases"),
+            );
+            ExpertProj::Packed(PackedProj {
+                packed,
+                scales,
+                biases,
+                experts,
+                out,
+                in_,
+                bits: qc.bits,
+                group_size: qc.group_size,
+            })
+        }
+    };
     let router = take_arg(decls, idx, Ty::f32(vec![e, h]), p("moe_router"));
     let correction_bias = matches!(
         m.scoring,
@@ -938,16 +997,16 @@ fn take_moe_weights(decls: &mut Vec<ArgDecl>, idx: &mut usize, c: &Config, li: u
         }
     )
     .then(|| take_arg(decls, idx, Ty::f32(vec![e]), p("moe_correction_bias")));
-    let w_gate = (m.expert_act == ExpertAct::SwiGlu)
-        .then(|| take_arg(decls, idx, Ty::f32(vec![e, i, h]), p("moe_gate")));
-    let w_up = take_arg(decls, idx, Ty::f32(vec![e, i, h]), p("moe_up"));
-    let w_down = take_arg(decls, idx, Ty::f32(vec![e, h, i]), p("moe_down"));
+    let w_gate =
+        (m.expert_act == ExpertAct::SwiGlu).then(|| proj(decls, idx, Some(e), i, h, p("moe_gate")));
+    let w_up = proj(decls, idx, Some(e), i, h, p("moe_up"));
+    let w_down = proj(decls, idx, Some(e), h, i, p("moe_down"));
     let shared = if let Some(sh) = m.shared {
         let is = sh.intermediate;
         let gate = (m.expert_act == ExpertAct::SwiGlu)
-            .then(|| take_arg(decls, idx, Ty::f32(vec![is, h]), p("moe_shared_gate")));
-        let up = take_arg(decls, idx, Ty::f32(vec![is, h]), p("moe_shared_up"));
-        let down = take_arg(decls, idx, Ty::f32(vec![h, is]), p("moe_shared_down"));
+            .then(|| proj(decls, idx, None, is, h, p("moe_shared_gate")));
+        let up = proj(decls, idx, None, is, h, p("moe_shared_up"));
+        let down = proj(decls, idx, None, h, is, p("moe_shared_down"));
         let expert_gate = if sh.gated {
             Some(take_arg(
                 decls,
@@ -1693,11 +1752,22 @@ fn emit_ffn_body(
     match layout {
         AttnLayout::Single { .. } => {
             let hn1 = b.reshape(hn, vec![1, h]);
-            let out = moe::moe_block(b, c, m, mw, k, &hn1, 1);
+            let out = moe::moe_block(b, c, m, mw, k, &hn1, 1, MoeDispatch::Decode);
             b.reshape(&out, vec![h])
         }
-        AttnLayout::Ragged { bsz, .. } => moe::moe_block(b, c, m, mw, k, hn, *bsz),
-        AttnLayout::Prefill { lp, .. } => moe::moe_block(b, c, m, mw, k, hn, *lp),
+        AttnLayout::Ragged { bsz, .. } => {
+            moe::moe_block(b, c, m, mw, k, hn, *bsz, MoeDispatch::Decode)
+        }
+        AttnLayout::Prefill { lp, .. } => moe::moe_block(
+            b,
+            c,
+            m,
+            mw,
+            k,
+            hn,
+            *lp,
+            MoeDispatch::Prefill { chunk: None },
+        ),
     }
 }
 
@@ -3744,7 +3814,7 @@ fn emit_decode_batched_impl(c: &Config, bsz: usize, sample: bool, precision: Pre
                 bsz,
                 h,
             );
-            let moe_out = moe::moe_block(&mut b, c, m, mw, &k, &hn2, bsz);
+            let moe_out = moe::moe_block(&mut b, c, m, mw, &k, &hn2, bsz, MoeDispatch::Decode);
             x = b.add(&x, &moe_out);
         } else {
             let hn2 = rms_norm_seq(
@@ -4952,8 +5022,21 @@ pub(crate) fn emit_moe_probe(c: &Config, n: usize) -> String {
     emit_moe_probe_with(c, n, precision_from_env())
 }
 
-/// Emit the MoE FFN block probe at an explicit contraction precision.
+/// Emit the MoE FFN block probe at an explicit contraction precision. The f32
+/// bank always takes the masked-dense dispatch; a packed bank (issue #3585) takes
+/// the prefill (chunked masked-dense) dispatch here, and
+/// [`emit_moe_probe_dispatch`] selects the decode one.
 pub(crate) fn emit_moe_probe_with(c: &Config, n: usize, precision: Precision) -> String {
+    emit_moe_probe_dispatch(c, n, precision, MoeDispatch::Prefill { chunk: None })
+}
+
+/// Emit the MoE FFN block probe with an explicit packed-bank dispatch.
+pub(crate) fn emit_moe_probe_dispatch(
+    c: &Config,
+    n: usize,
+    precision: Precision,
+    dispatch: MoeDispatch,
+) -> String {
     let m = c
         .moe
         .as_ref()
@@ -4970,7 +5053,7 @@ pub(crate) fn emit_moe_probe_with(c: &Config, n: usize, precision: Precision) ->
         .with_precision(precision)
         .with_projection_layout(c.projection_layout);
     let k = emit_consts(&mut b, c);
-    let out = moe::moe_block(&mut b, c, m, &mw, &k, &hn, n);
+    let out = moe::moe_block(&mut b, c, m, &mw, &k, &hn, n, dispatch);
 
     let sig = render_signature(&decls);
     let out_ty = Ty::f32(vec![n, h]).render();

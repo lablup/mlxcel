@@ -796,6 +796,13 @@ pub struct Config {
     /// the loader from `MLXCEL_XLA_QUANT`; off for every test config, so the
     /// committed goldens stay byte-identical.
     pub packed_args: bool,
+    /// Whether the MoE expert bank keeps the checkpoint's packed affine tensors
+    /// resident and dequantizes them in the graph (issue #3585). Set by the
+    /// loader (`builder::packed_experts_requested`, on by default for a quantized
+    /// MoE checkpoint off Metal) after it confirms every expert tensor is packed;
+    /// off for every parsed config, so the committed goldens stay byte-identical.
+    /// Read only through [`Config::packed_expert_bank`].
+    pub packed_experts: bool,
     /// Whether the LM head is also declared packed (issue #2891): the checkpoint
     /// stores it 4-bit, so the native decode graph reads it through the GEMV and
     /// prefill dequantizes the same tensors in the graph. Set by the loader after
@@ -888,6 +895,7 @@ impl Config {
             phi4_lora: None,
             projection_layout: ProjectionLayout::OutIn,
             packed_args: false,
+            packed_experts: false,
             native_head: false,
             quant_scale_dtype: super::QuantScaleDtype::F16,
             ssm: None,
@@ -2081,6 +2089,7 @@ impl Config {
             phi4_lora,
             projection_layout: ProjectionLayout::OutIn,
             packed_args: false,
+            packed_experts: false,
             native_head: false,
             quant_scale_dtype: super::QuantScaleDtype::F16,
             ssm: None,
@@ -2129,6 +2138,22 @@ impl Config {
             // The SSM mixer contracts in_proj / out_proj with the sequence
             // helpers, which have no single-row native path (issue #3338).
             && self.ssm.is_none()
+    }
+
+    /// Whether an MLX affine-quantized MoE expert bank can stay packed on device
+    /// (issue #3585): a quantized checkpoint with a MoE config. Independent of
+    /// [`Self::supports_packed_quant`], which excludes MoE and SSM configs for the
+    /// attention / MLP projections; the expert bank is a separate gate so a hybrid
+    /// such as Nemotron-H keeps its other weights f32 while the bank stays packed.
+    pub(crate) fn supports_packed_experts(&self) -> bool {
+        self.quantization.is_some() && self.moe.is_some()
+    }
+
+    /// The single expert-bank packing decision both the emitter
+    /// (`take_moe_weights`) and the loader (`weights::weight_specs`) read, so the
+    /// declared args and the uploaded buffers always agree (issue #3585).
+    pub(crate) fn packed_expert_bank(&self) -> bool {
+        self.packed_experts && self.supports_packed_experts()
     }
 
     /// Whether the checkpoint's packing matches the native ROCm GEMV kernel

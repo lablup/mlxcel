@@ -246,9 +246,42 @@ fn hf_repo_folder(repo_id: &str) -> String {
 ///    passes a commit hash).
 /// 2. The SHA recorded in `refs/<revision>` (works for branch/tag names like
 ///    `main`), then the snapshot directory named by that SHA.
+///
+/// # Ownership (issue #3570)
+/// On Unix a complete snapshot is returned only when another account can
+/// neither have planted it nor steered the lookup to it: the hub, every
+/// directory looked up on the way to the snapshot and to the `refs/` file that
+/// chose it, the ref file, and every file of the snapshot (and the blob each
+/// link resolves to) must be owned by the current user or root and not group-
+/// or other-writable (see [`super::hf_cache_trust`] for the exact rule). An
+/// untrusted snapshot is skipped with a one-time warning and the caller falls
+/// through to the mlxcel store. A trusted snapshot is returned by its
+/// canonical path (the one that was checked), so on macOS a `/var/...` hub
+/// comes back as `/private/var/...`. Every caller (resolver steps 2b and the
+/// landed-snapshot probe, the download short-circuit, `remove`) inherits the
+/// check from here. The check runs once, before the path is returned; a later
+/// change by the user or root is not detected.
 pub fn hf_cache_snapshot(repo_id: &str, revision: Option<&str>) -> Option<PathBuf> {
     let hub = hf_hub_cache_dir()?;
     let repo_dir = hub.join(hf_repo_folder(repo_id));
+    let (snapshot, ref_file) = hf_cache_complete_snapshot(&repo_dir, revision)?;
+    match super::hf_cache_trust::trusted_snapshot(&hub, &snapshot, ref_file.as_deref()) {
+        Ok(canonical) => Some(canonical),
+        Err(refusal) => {
+            super::hf_cache_trust::warn_refused(&snapshot, &refusal);
+            None
+        }
+    }
+}
+
+/// The complete snapshot of the repo at `repo_dir` for `revision`, without the
+/// ownership check, plus the `refs/<revision>` file that selected it (`None`
+/// when the revision named the snapshot directly). See [`hf_cache_snapshot`]
+/// for the revision resolution.
+fn hf_cache_complete_snapshot(
+    repo_dir: &Path,
+    revision: Option<&str>,
+) -> Option<(PathBuf, Option<PathBuf>)> {
     if !repo_dir.is_dir() {
         return None;
     }
@@ -258,7 +291,7 @@ pub fn hf_cache_snapshot(repo_id: &str, revision: Option<&str>) -> Option<PathBu
     // 1. Direct: revision is already a snapshot dir name (commit hash).
     let direct = snapshots.join(revision);
     if snapshot_is_complete(&direct) {
-        return Some(direct);
+        return Some((direct, None));
     }
 
     // 2. Indirect: resolve refs/<revision> -> commit SHA, then snapshots/<sha>.
@@ -268,7 +301,7 @@ pub fn hf_cache_snapshot(repo_id: &str, revision: Option<&str>) -> Option<PathBu
         if !sha.is_empty() {
             let by_sha = snapshots.join(sha);
             if snapshot_is_complete(&by_sha) {
-                return Some(by_sha);
+                return Some((by_sha, Some(ref_path)));
             }
         }
     }
@@ -952,6 +985,17 @@ mod tests {
 
     // ── hf_cache_snapshot ────────────────────────────────────────────────────
 
+    /// The hub path a trusted snapshot comes back under: canonical on Unix,
+    /// where the ownership check (issue #3570) returns the checked path, and
+    /// unchanged elsewhere.
+    fn checked_hub(hub: &Path) -> PathBuf {
+        if cfg!(unix) {
+            std::fs::canonicalize(hub).unwrap()
+        } else {
+            hub.to_path_buf()
+        }
+    }
+
     /// Build a fake HF hub cache for `repo_id` with a single snapshot named by
     /// `sha`, a `refs/<branch>` pointer, and a `config.json` inside the
     /// snapshot. Returns the hub root.
@@ -971,6 +1015,31 @@ mod tests {
         let refs = repo_dir.join("refs");
         std::fs::create_dir_all(&refs).unwrap();
         std::fs::write(refs.join(branch), sha).unwrap();
+        // Pin the modes the ownership check (issue #3570) accepts, so the
+        // fixture does not depend on the process umask. The hub's parent is
+        // the test's tempdir, whose mode tempfile derives from the umask.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tempdir = hub.parent().unwrap();
+            for dir in [
+                tempdir,
+                hub,
+                &repo_dir,
+                &repo_dir.join("snapshots"),
+                &snap,
+                &refs,
+            ] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            // Files too: `fs::write` creates `0664` under `umask 002`.
+            for file in [refs.join(branch), snap.join("config.json")] {
+                if file.exists() {
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))
+                        .unwrap();
+                }
+            }
+        }
         repo_dir
     }
 
@@ -995,7 +1064,8 @@ mod tests {
         assert_eq!(
             found,
             Some(
-                hub.join(hf_repo_folder("mlx-community/Qwen3-4B-4bit"))
+                checked_hub(&hub)
+                    .join(hf_repo_folder("mlx-community/Qwen3-4B-4bit"))
                     .join("snapshots")
                     .join(sha)
             )
@@ -1024,7 +1094,8 @@ mod tests {
         assert_eq!(
             found,
             Some(
-                hub.join(hf_repo_folder("owner/model"))
+                checked_hub(&hub)
+                    .join(hf_repo_folder("owner/model"))
                     .join("snapshots")
                     .join(sha)
             )
@@ -1054,7 +1125,8 @@ mod tests {
         assert_eq!(
             found,
             Some(
-                hub.join(hf_repo_folder("owner/model"))
+                checked_hub(&hub)
+                    .join(hf_repo_folder("owner/model"))
                     .join("snapshots")
                     .join(sha)
             )
@@ -1226,7 +1298,8 @@ mod tests {
         let hub = hf_tmp.path().join("hub");
         let sha = "3333333333333333333333333333333333333333";
         make_hf_cache(&hub, "owner/cached", sha, "main", true);
-        let expected_hf = hub
+        // The trusted snapshot comes back by its canonical path (issue #3570).
+        let expected_hf = checked_hub(&hub)
             .join(hf_repo_folder("owner/cached"))
             .join("snapshots")
             .join(sha);

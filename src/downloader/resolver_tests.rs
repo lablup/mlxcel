@@ -47,6 +47,80 @@ fn make_complete_snapshot(dir: &Path) {
     fs::write(dir.join("model.safetensors"), b"weights").unwrap();
 }
 
+/// Pin the modes the HF-cache ownership check (issue #3570) accepts on every
+/// entry below `base`: `base` itself `0700`, directories `0755`, regular files
+/// `0644`, symlinks untouched. Fixtures then do not depend on the process
+/// umask (tempfile derives the tempdir's own mode from it, and `fs::write`
+/// creates `0664` files under `umask 002`).
+#[cfg(unix)]
+fn pin_tree(base: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fn pin(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                pin(&path);
+            } else if meta.is_file() {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+    }
+    fs::set_permissions(base, fs::Permissions::from_mode(0o700)).unwrap();
+    pin(base);
+}
+
+#[cfg(not(unix))]
+fn pin_tree(_base: &Path) {}
+
+#[cfg(unix)]
+fn chmod(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Probe `store::hf_cache_snapshot` with `HF_HUB_CACHE` pointed at `hub`.
+#[cfg(unix)]
+fn hf_snapshot_in(hub: &Path, repo_id: &str, revision: Option<&str>) -> Option<PathBuf> {
+    let _guard = env_lock();
+    let prev_hf_cache = std::env::var("HF_HUB_CACHE").ok();
+    let prev_hf_home = std::env::var("HF_HOME").ok();
+    unsafe {
+        std::env::set_var("HF_HUB_CACHE", hub);
+        std::env::remove_var("HF_HOME");
+    }
+    let found = store::hf_cache_snapshot(repo_id, revision);
+    restore_env("HF_HUB_CACHE", prev_hf_cache);
+    restore_env("HF_HOME", prev_hf_home);
+    found
+}
+
+/// A repo laid out the way HuggingFace tooling writes it: content in `blobs/`,
+/// `snapshots/<sha>/` holding relative symlinks into it (including one in a
+/// subdirectory), and `refs/main` naming `<sha>`. Returns `(repo, snapshot)`.
+#[cfg(unix)]
+fn make_hf_layout(repo: &Path, sha: &str) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::symlink;
+    let blobs = repo.join("blobs");
+    let snap = repo.join("snapshots").join(sha);
+    fs::create_dir_all(&blobs).unwrap();
+    fs::create_dir_all(snap.join("sub")).unwrap();
+    fs::write(blobs.join("c0nf1g"), b"{}").unwrap();
+    fs::write(blobs.join("we1ghts"), b"weights").unwrap();
+    fs::write(blobs.join("t0k"), b"{}").unwrap();
+    symlink("../../blobs/c0nf1g", snap.join("config.json")).unwrap();
+    symlink("../../blobs/we1ghts", snap.join("model.safetensors")).unwrap();
+    symlink(
+        "../../../blobs/t0k",
+        snap.join("sub").join("tokenizer.json"),
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join("refs")).unwrap();
+    fs::write(repo.join("refs").join("main"), sha).unwrap();
+    (repo.to_path_buf(), snap)
+}
+
 // ── is_repo_id_shape ────────────────────────────────────────────────────────
 
 #[test]
@@ -240,6 +314,7 @@ fn locate_reuses_hf_cache_snapshot() {
     let refs = repo_dir.join("refs");
     fs::create_dir_all(&refs).unwrap();
     fs::write(refs.join("main"), sha).unwrap();
+    pin_tree(tmp.path());
 
     // Empty legacy + empty mlxcel store so only the HF cache can hit.
     let cwd_models = tmp.path().join("no-models");
@@ -261,7 +336,184 @@ fn locate_reuses_hf_cache_snapshot() {
     restore_env("HF_HUB_CACHE", prev_hf_cache);
     restore_env("HF_HOME", prev_hf_home);
 
-    assert_eq!(hit, Some(snap));
+    // A trusted snapshot comes back by its canonical path on Unix (issue #3570).
+    let expected = if cfg!(unix) {
+        fs::canonicalize(&snap).unwrap()
+    } else {
+        snap
+    };
+    assert_eq!(hit, Some(expected));
+}
+
+/// Issue #3570: a hub cache another account can write is never reused; the
+/// resolver falls through to the mlxcel store copy instead.
+#[cfg(unix)]
+#[test]
+fn locate_skips_writable_hf_cache_and_uses_store() {
+    for writable_mode in [0o775, 0o777] {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = tmp.path().join("hf");
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let repo_dir = hub.join("models--owner--model");
+        let snap = repo_dir.join("snapshots").join(sha);
+        make_complete_snapshot(&snap);
+        let refs = repo_dir.join("refs");
+        fs::create_dir_all(&refs).unwrap();
+        fs::write(refs.join("main"), sha).unwrap();
+        pin_tree(tmp.path());
+        chmod(&hub, writable_mode);
+
+        let store_root = tmp.path().join("store");
+        let store_dir = store_root.join("models").join("owner").join("model");
+        make_complete_snapshot(&store_dir);
+        let cwd_models = tmp.path().join("no-models");
+
+        let _guard = env_lock();
+        let prev_cache_dir = std::env::var("MLXCEL_CACHE_DIR").ok();
+        let prev_hf_cache = std::env::var("HF_HUB_CACHE").ok();
+        let prev_hf_home = std::env::var("HF_HOME").ok();
+        unsafe {
+            std::env::set_var("MLXCEL_CACHE_DIR", &store_root);
+            std::env::set_var("HF_HUB_CACHE", &hub);
+            std::env::remove_var("HF_HOME");
+        }
+
+        let hit = locate_cached_snapshot("owner/model", None, &cwd_models, None);
+        let direct = store::hf_cache_snapshot("owner/model", None);
+
+        restore_env("MLXCEL_CACHE_DIR", prev_cache_dir);
+        restore_env("HF_HUB_CACHE", prev_hf_cache);
+        restore_env("HF_HOME", prev_hf_home);
+
+        assert_eq!(hit, Some(store_dir), "hub mode {writable_mode:o}");
+        assert_eq!(direct, None, "hub mode {writable_mode:o}");
+    }
+}
+
+/// Issue #3570: a repo entry that is a symlink inside a hub another account
+/// can write is refused even when its target tree is private. Whoever can
+/// write the hub can swap the entry for a link to any other tree, steering
+/// `owner/model` to a different snapshot than the one requested.
+#[cfg(unix)]
+#[test]
+fn hf_repo_symlinked_from_a_writable_hub_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let real_repo = tmp.path().join("private").join("models--owner--model");
+    make_hf_layout(&real_repo, sha);
+    let hub = tmp.path().join("hf");
+    fs::create_dir(&hub).unwrap();
+    std::os::unix::fs::symlink(&real_repo, hub.join("models--owner--model")).unwrap();
+    pin_tree(tmp.path());
+
+    // The same layout through a private hub resolves, by its canonical path.
+    let snap = fs::canonicalize(real_repo.join("snapshots").join(sha)).unwrap();
+    assert_eq!(hf_snapshot_in(&hub, "owner/model", None), Some(snap));
+
+    chmod(&hub, 0o777);
+    assert_eq!(hf_snapshot_in(&hub, "owner/model", None), None);
+}
+
+/// Issue #3570: a HuggingFace-layout snapshot (symlinks into `blobs/`, a
+/// subdirectory) in a private hub still resolves.
+#[cfg(unix)]
+#[test]
+fn hf_private_layout_with_blobs_and_subdirs_resolves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = tmp.path().join("hf");
+    let sha = "1111111111111111111111111111111111111111";
+    let (_repo, snap) = make_hf_layout(&hub.join("models--owner--model"), sha);
+    pin_tree(tmp.path());
+    assert_eq!(
+        hf_snapshot_in(&hub, "owner/model", None),
+        Some(fs::canonicalize(&snap).unwrap())
+    );
+}
+
+/// Issue #3570: the `refs/<revision>` file picks the snapshot, so a ref file
+/// or `refs/` directory another account can write is refused, even when every
+/// snapshot it could name is private.
+#[cfg(unix)]
+#[test]
+fn hf_writable_ref_is_refused() {
+    let sha = "2222222222222222222222222222222222222222";
+    for (what, mode) in [
+        ("refs/main", 0o666),
+        ("refs/main", 0o664),
+        ("refs", 0o777),
+        ("refs", 0o775),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = tmp.path().join("hf");
+        let (repo, _snap) = make_hf_layout(&hub.join("models--owner--model"), sha);
+        pin_tree(tmp.path());
+        chmod(&repo.join(what), mode);
+        assert_eq!(
+            hf_snapshot_in(&hub, "owner/model", None),
+            None,
+            "{what} mode {mode:o}"
+        );
+    }
+}
+
+/// Issue #3570: a snapshot that is a symlink inside a writable `snapshots/`
+/// directory is refused even when the target is private: the entry itself can
+/// be swapped by another account.
+#[cfg(unix)]
+#[test]
+fn hf_symlinked_snapshot_in_writable_snapshots_dir_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sha = "3333333333333333333333333333333333333333";
+    let (_elsewhere_repo, real_snap) = make_hf_layout(
+        &tmp.path().join("elsewhere").join("models--owner--model"),
+        sha,
+    );
+    let hub = tmp.path().join("hf");
+    let repo = hub.join("models--owner--model");
+    fs::create_dir_all(repo.join("snapshots")).unwrap();
+    fs::create_dir_all(repo.join("refs")).unwrap();
+    fs::write(repo.join("refs").join("main"), sha).unwrap();
+    std::os::unix::fs::symlink(&real_snap, repo.join("snapshots").join(sha)).unwrap();
+    pin_tree(tmp.path());
+    assert!(hf_snapshot_in(&hub, "owner/model", None).is_some());
+
+    chmod(&repo.join("snapshots"), 0o777);
+    assert_eq!(hf_snapshot_in(&hub, "owner/model", None), None);
+}
+
+/// Issue #3570: private directories do not protect a file another account can
+/// rewrite in place. A group- or other-writable snapshot file, blob, or file
+/// in a snapshot subdirectory is refused.
+#[cfg(unix)]
+#[test]
+fn hf_writable_file_in_snapshot_is_refused() {
+    let sha = "4444444444444444444444444444444444444444";
+    for (file, mode) in [
+        ("blobs/we1ghts", 0o664),
+        ("blobs/c0nf1g", 0o646),
+        ("blobs/t0k", 0o666),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = tmp.path().join("hf");
+        let (repo, _snap) = make_hf_layout(&hub.join("models--owner--model"), sha);
+        pin_tree(tmp.path());
+        chmod(&repo.join(file), mode);
+        assert_eq!(
+            hf_snapshot_in(&hub, "owner/model", None),
+            None,
+            "{file} mode {mode:o}"
+        );
+    }
+
+    // A plain (non-symlink) file directly in the snapshot.
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = tmp.path().join("hf");
+    let snap = hub.join("models--owner--model").join("snapshots").join(sha);
+    make_complete_snapshot(&snap);
+    pin_tree(tmp.path());
+    assert!(hf_snapshot_in(&hub, "owner/model", Some(sha)).is_some());
+    chmod(&snap.join("model.safetensors"), 0o664);
+    assert_eq!(hf_snapshot_in(&hub, "owner/model", Some(sha)), None);
 }
 
 // ── locate_cached_snapshot: branch 2c (mlxcel global store) ──────────────────

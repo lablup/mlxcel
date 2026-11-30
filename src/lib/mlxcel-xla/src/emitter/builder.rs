@@ -137,6 +137,43 @@ pub fn quant_in_graph() -> bool {
     matches!(std::env::var("MLXCEL_XLA_QUANT").as_deref(), Ok("packed"))
 }
 
+/// Environment switch for the packed MoE expert bank (issue #3585): `packed`
+/// keeps it packed, `dequant` dequantizes it at load. Unset, the device default
+/// applies ([`packed_experts_default`]).
+pub const PACKED_EXPERTS_ENV: &str = "MLXCEL_XLA_QUANT_EXPERTS";
+
+/// Whether a quantized MoE checkpoint keeps its expert bank packed by default on
+/// `device` (issue #3585): yes on CUDA, HIP and the CPU targets, where the packed
+/// in-graph dequant runs. Not on Metal, whose HAL driver faults on the packed
+/// dequant command buffers (issue #613), so Metal keeps the dequant-at-load bank.
+#[must_use]
+pub fn packed_experts_default(device: &str) -> bool {
+    device != "metal"
+}
+
+/// [`packed_experts_requested`] with the raw [`PACKED_EXPERTS_ENV`] value passed
+/// in, so unit tests cover every branch without mutating the process env. An
+/// explicit `packed` never overrides the Metal exclusion; an unrecognised value
+/// keeps the device default.
+#[must_use]
+pub fn packed_experts_with_override(device: &str, raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some("packed") => packed_experts_default(device),
+        Some("dequant") => false,
+        _ => packed_experts_default(device),
+    }
+}
+
+/// Whether the loader should try to keep a quantized MoE expert bank packed on
+/// `device` (issue #3585), from [`PACKED_EXPERTS_ENV`]. The loader still falls
+/// back to the dequant-at-load bank when the checkpoint's expert tensors are not
+/// all packed with one metadata dtype.
+#[must_use]
+pub fn packed_experts_requested(device: &str) -> bool {
+    let raw = std::env::var(PACKED_EXPERTS_ENV).ok();
+    packed_experts_with_override(device, raw.as_deref())
+}
+
 /// The default contraction precision for a HAL device when `MLXCEL_XLA_PRECISION`
 /// is unset: `f16` on the GPU devices (`metal`, `cuda`, `hip`), whose runtimes and
 /// the pinned iree-compile handle f16 well and where it is ~2x, and `f32` on the

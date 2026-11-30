@@ -89,6 +89,7 @@ mod cli;
 mod completeness;
 mod errors;
 mod filters;
+mod hf_cache_trust;
 mod model_format;
 mod progress;
 mod resolver;
@@ -102,6 +103,7 @@ pub use cli::DownloadArgs;
 pub(crate) use completeness::missing_indexed_shards;
 pub use errors::map_hf_error;
 pub use filters::{is_wanted_file, repo_basename};
+pub(crate) use hf_cache_trust::trusted_hub_file_bytes;
 pub use model_format::{
     UnsupportedModelReference, classify_model_reference, ensure_mlx_model_reference,
     huggingface_repo_from_url, redact_url_userinfo,

@@ -189,6 +189,8 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_DUMP_CONFIG",
         "MLXCEL_DUMP_DIR",
         "MLXCEL_DUMP_OUT",
+        "MLXCEL_DUMP_PACKED_EXPERTS",
+        "MLXCEL_MOE_DISPATCH",
         "MLXCEL_MOE_N",
         "MLXCEL_SSM_MODE",
         "MLXCEL_SSM_T",

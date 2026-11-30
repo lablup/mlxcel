@@ -46,22 +46,74 @@
 //! mlx-lm stacked `switch_mlp` weights) and weights each by its combine entry.
 //! This is numerically identical to gathering only the `top_k` selected experts
 //! (`0 * y == 0` and `x + 0 == x` exactly in IEEE-754), so the primitive is
-//! token-exact; a sparse gather/scatter that computes only the selected experts is
-//! a throughput follow-up (it does not change the result).
+//! token-exact. The router itself lives in `moe_routing.rs`.
+//!
+//! # Packed selected-expert dispatch (issue #3585)
+//!
+//! An MLX affine-quantized expert bank can stay packed on device instead
+//! ([`ExpertProj::Packed`], gated by `Config::packed_expert_bank`). The packed
+//! dispatch (`moe_packed.rs`) dequantizes in the graph and, on the decode graphs,
+//! gathers and computes only the `top_k` selected experts. The f32 bank keeps
+//! the masked-dense dispatch here, byte-for-byte unchanged.
 
 use super::builder::{Builder, Val};
-use super::config::{Config, ExpertAct, MoeConfig, MoeScoring};
-use super::model::{Consts, attn_softmax};
+use super::config::{Config, ExpertAct, MoeConfig};
+use super::model::Consts;
+use super::moe_packed::{self, PackedProj};
+use super::moe_routing;
+
+/// Which expert dispatch a graph uses for a packed bank (issue #3585). Chosen by
+/// graph kind, never by row count, so the single-sequence and ragged decode
+/// graphs sum the selected experts in the same order and stay reference-exact
+/// with each other. The f32 bank ignores it (always masked-dense).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MoeDispatch {
+    /// Decode graphs (single-token, ragged, uniform batched): gather and compute
+    /// only the selected experts.
+    Decode,
+    /// Prefill graphs: masked-dense over expert chunks, each dequantized in turn.
+    /// `chunk` fixes the experts per chunk; `None` takes the
+    /// `MLXCEL_XLA_MOE_PREFILL_CHUNK` override or the transient budget.
+    Prefill { chunk: Option<usize> },
+}
+
+/// One routed-bank or shared-expert projection operand.
+pub(crate) enum ExpertProj {
+    /// The f32 weight the loader dequantized or widened: `[E, out, in]` for a
+    /// routed bank, `[out, in]` for a shared-expert projection.
+    Dense(Val),
+    /// The MLX affine-quantized weight kept packed (issue #3585).
+    Packed(PackedProj),
+}
+
+impl ExpertProj {
+    /// The f32 operand of a [`ExpertProj::Dense`] projection.
+    pub(crate) fn dense(&self) -> &Val {
+        match self {
+            Self::Dense(w) => w,
+            Self::Packed(_) => unreachable!("the masked-dense dispatch takes an f32 expert bank"),
+        }
+    }
+
+    /// The `[out, in]` f32 weight of a shared-expert projection: the arg itself,
+    /// or its in-graph dequant when packed. Emits no op for the f32 arg.
+    pub(crate) fn weight(&self, b: &mut Builder) -> Val {
+        match self {
+            Self::Dense(w) => w.clone(),
+            Self::Packed(p) => p.dequant_matrix(b),
+        }
+    }
+}
 
 /// One MoE layer's shared-expert weight handles (Qwen2-MoE / DeepSeek), taken in
 /// `emitter/model.rs` (which owns the arg schema) and consumed here.
 pub(crate) struct MoeSharedW {
     /// Shared-expert gate projection `[Is, H]`.
-    pub gate: Option<Val>,
+    pub gate: Option<ExpertProj>,
     /// Shared-expert up projection `[Is, H]`.
-    pub up: Val,
+    pub up: ExpertProj,
     /// Shared-expert down projection `[H, Is]`.
-    pub down: Val,
+    pub down: ExpertProj,
     /// The sigmoid gate weight `[1, H]` (Qwen2-MoE `shared_expert_gate`); `None`
     /// for an ungated shared expert (DeepSeek).
     pub expert_gate: Option<Val>,
@@ -77,18 +129,18 @@ pub(crate) struct MoeLayerW {
     /// Selection-only score correction `[E]` for biased sigmoid routing.
     pub correction_bias: Option<Val>,
     /// Stacked expert gate projection `[E, I, H]`.
-    pub w_gate: Option<Val>,
+    pub w_gate: Option<ExpertProj>,
     /// Stacked expert up projection `[E, I, H]`.
-    pub w_up: Val,
+    pub w_up: ExpertProj,
     /// Stacked expert down projection `[E, H, I]`.
-    pub w_down: Val,
+    pub w_down: ExpertProj,
     /// The shared-expert branch, when the family has one.
     pub shared: Option<MoeSharedW>,
 }
 
 /// SiLU(x) = x * sigmoid(x), elementwise over any-shape `x` (sigmoid via
 /// `1 / (1 + e^-x)`), the SwiGLU activation the experts use.
-fn silu(b: &mut Builder, k: &Consts, x: &Val) -> Val {
+pub(crate) fn silu(b: &mut Builder, k: &Consts, x: &Val) -> Val {
     let one_b = b.broadcast(&k.one, &[], x.ty.shape.clone());
     let neg = b.negate(x);
     let ex = b.exponential(&neg);
@@ -98,277 +150,12 @@ fn silu(b: &mut Builder, k: &Consts, x: &Val) -> Val {
 }
 
 /// sigmoid(x) = 1 / (1 + e^-x), elementwise, for the Qwen2-MoE shared-expert gate.
-fn sigmoid(b: &mut Builder, k: &Consts, x: &Val) -> Val {
+pub(crate) fn sigmoid(b: &mut Builder, k: &Consts, x: &Val) -> Val {
     let one_b = b.broadcast(&k.one, &[], x.ty.shape.clone());
     let neg = b.negate(x);
     let ex = b.exponential(&neg);
     let denom = b.add(&one_b, &ex);
     b.divide(&one_b, &denom)
-}
-
-/// The `[N, E]` top-k combine-weight matrix: for each row, the (renormalized,
-/// scaled) routing probability of each selected expert, 0 for unselected experts.
-/// See the module docs for the routing steps; the returned matrix drives the
-/// masked-dense expert combine.
-fn topk_combine(b: &mut Builder, moe: &MoeConfig, k: &Consts, logits: &Val, n: usize) -> Val {
-    let e = moe.n_experts;
-    let probs = attn_softmax(b, k, logits, 1); // [N, E], softmax over all experts
-
-    // entry[n,e] = e, for the one-hot compare against the argmax index each pick.
-    let iota_e = b.iota(e); // [E] i32
-    let iota_ne = b.broadcast(&iota_e, &[1], vec![n, e]); // [N, E]
-    let zeros = b.broadcast(&k.zero, &[], vec![n, e]);
-    let neg_inf = b.broadcast(&k.neg_inf, &[], vec![n, e]);
-
-    // iterative top-k: each pick is the per-row argmax of the remaining pool; mask
-    // it to -inf so the next argmax skips it (torch.topk lower-index tie-break).
-    let mut pool = probs;
-    let mut onehots: Vec<Val> = Vec::with_capacity(moe.top_k);
-    let mut vals: Vec<Val> = Vec::with_capacity(moe.top_k);
-    for _ in 0..moe.top_k {
-        let idx = b.argmax_batched(&pool); // [N] i32
-        let idx_ne = b.broadcast(&idx, &[0], vec![n, e]); // [N, E]
-        let oneh = b.compare("EQ", &iota_ne, &idx_ne, "SIGNED"); // [N, E] i1
-        let picked = b.select(&oneh, &pool, &zeros); // [N, E] = pool at the pick, else 0
-        let val = b.reduce_add(&picked, 1, &k.zero); // [N], the picked prob per row
-        pool = b.select(&oneh, &neg_inf, &pool); // remove the pick from the pool
-        onehots.push(oneh);
-        vals.push(val);
-    }
-
-    // renormalize the selected probs to sum to one (norm_topk_prob).
-    let weights: Vec<Val> = if moe.norm_topk_prob {
-        let mut denom = vals[0].clone();
-        for v in &vals[1..] {
-            denom = b.add(&denom, v); // [N]
-        }
-        vals.iter().map(|v| b.divide(v, &denom)).collect()
-    } else {
-        vals.clone()
-    };
-    // optional routed scaling (1.0 for Mixtral / Qwen2-MoE, so usually no op).
-    let weights: Vec<Val> = if moe.routed_scaling_factor != 1.0 {
-        let s = b.const_f32(moe.routed_scaling_factor as f32);
-        weights
-            .iter()
-            .map(|w| {
-                let sb = b.broadcast(&s, &[], vec![n]);
-                b.multiply(w, &sb)
-            })
-            .collect()
-    } else {
-        weights
-    };
-
-    // scatter the per-pick weights into a dense [N, E] combine matrix.
-    let mut combine = b.broadcast(&k.zero, &[], vec![n, e]); // [N, E]
-    for (oneh, w) in onehots.iter().zip(weights.iter()) {
-        let wb = b.broadcast(w, &[0], vec![n, e]); // [N] -> [N, E]
-        let term = b.select(oneh, &wb, &zeros);
-        combine = b.add(&combine, &term);
-    }
-    combine
-}
-
-/// Row-wise routing argmax over `[N, E]` using only single-result reductions.
-///
-/// The pinned IREE compiler cannot bufferize the tuple-reduction argmax when
-/// aggressive fusion pulls the grouped sigmoid router into one CUDA dispatch.
-/// Routing scores are therefore reduced separately: NaNs select the first NaN,
-/// otherwise the row maximum selects its first occurrence. This is identical to
-/// [`Builder::argmax_batched`], including its NaN precedence and lower-index tie
-/// break, without changing the shared sampling argmax or legacy softmax routing.
-fn routing_argmax_batched(b: &mut Builder, k: &Consts, scores: &Val, n: usize, e: usize) -> Val {
-    let iota_e = b.iota(e);
-    let iota_ne = b.broadcast(&iota_e, &[1], vec![n, e]);
-    let sentinel = b.const_i32(i32::MAX);
-    let sentinels_ne = b.broadcast(&sentinel, &[], vec![n, e]);
-    let sentinels_n = b.broadcast(&sentinel, &[], vec![n]);
-
-    let is_nan = b.compare("NE", scores, scores, "FLOAT");
-    let nan_candidates = b.select(&is_nan, &iota_ne, &sentinels_ne);
-    let first_nan = b.reduce_min(&nan_candidates, 1, &sentinel);
-    let has_nan = b.compare("LT", &first_nan, &sentinels_n, "SIGNED");
-
-    let neg_inf = b.broadcast(&k.neg_inf, &[], vec![n, e]);
-    let finite_scores = b.select(&is_nan, &neg_inf, scores);
-    let maximum = b.reduce_max(&finite_scores, 1, &k.neg_inf);
-    let maximum = b.broadcast(&maximum, &[0], vec![n, e]);
-    let is_max = b.compare("EQ", &finite_scores, &maximum, "FLOAT");
-    let max_candidates = b.select(&is_max, &iota_ne, &sentinels_ne);
-    let first_max = b.reduce_min(&max_candidates, 1, &sentinel);
-    b.select(&has_nan, &first_nan, &first_max)
-}
-
-/// Select `count` distinct row-wise maxima from `[N, E]`, returning one `[N, E]`
-/// one-hot per pick. [`routing_argmax_batched`] resolves exact ties to the lower
-/// index, matching MLX's stable expert and group ordering.
-fn topk_onehots(
-    b: &mut Builder,
-    k: &Consts,
-    selection: &Val,
-    n: usize,
-    e: usize,
-    count: usize,
-) -> Vec<Val> {
-    let iota_e = b.iota(e);
-    let iota_ne = b.broadcast(&iota_e, &[1], vec![n, e]);
-    let neg_inf = b.broadcast(&k.neg_inf, &[], vec![n, e]);
-    let mut pool = selection.clone();
-    let mut onehots = Vec::with_capacity(count);
-    for _ in 0..count {
-        let idx = routing_argmax_batched(b, k, &pool, n, e);
-        let idx_ne = b.broadcast(&idx, &[0], vec![n, e]);
-        let oneh = b.compare("EQ", &iota_ne, &idx_ne, "SIGNED");
-        pool = b.select(&oneh, &neg_inf, &pool);
-        onehots.push(oneh);
-    }
-    onehots
-}
-
-/// Gather one value per row from `scores` for each one-hot selection mask.
-fn selected_values(
-    b: &mut Builder,
-    k: &Consts,
-    scores: &Val,
-    onehots: &[Val],
-    n: usize,
-    e: usize,
-) -> Vec<Val> {
-    let zeros = b.broadcast(&k.zero, &[], vec![n, e]);
-    onehots
-        .iter()
-        .map(|oneh| {
-            let picked = b.select(oneh, scores, &zeros);
-            b.reduce_add(&picked, 1, &k.zero)
-        })
-        .collect()
-}
-
-/// Keep only experts in the `topk_group` groups. Each contiguous expert group is
-/// scored by the sum of its top two corrected scores, exactly as Nemotron-H.
-fn grouped_selection(
-    b: &mut Builder,
-    k: &Consts,
-    corrected: &Val,
-    n: usize,
-    e: usize,
-    n_group: usize,
-    topk_group: usize,
-) -> Val {
-    if topk_group == n_group {
-        return corrected.clone();
-    }
-    let per_group = e / n_group;
-    let mut group_scores: Option<Val> = None;
-    for group in 0..n_group {
-        let start = group * per_group;
-        let scores = b.slice(corrected, &[(0, n), (start, start + per_group)]);
-        let picks = topk_onehots(b, k, &scores, n, per_group, 2);
-        let vals = selected_values(b, k, &scores, &picks, n, per_group);
-        let sum = b.add(&vals[0], &vals[1]);
-        let sum = b.reshape(&sum, vec![n, 1]);
-        group_scores = Some(match group_scores {
-            Some(ref accumulated) => b.concatenate(accumulated, &sum, 1),
-            None => sum,
-        });
-    }
-    let group_scores = group_scores.expect("n_group is validated as positive");
-    let chosen_groups = topk_onehots(b, k, &group_scores, n, n_group, topk_group);
-    let neg_inf = b.broadcast(&k.neg_inf, &[], vec![n, e]);
-    let mut masked = neg_inf;
-    for chosen in chosen_groups {
-        let mut expert_mask: Option<Val> = None;
-        for group in 0..n_group {
-            let selected = b.slice(&chosen, &[(0, n), (group, group + 1)]);
-            let selected = b.reshape(&selected, vec![n]);
-            let selected = b.broadcast(&selected, &[0], vec![n, per_group]);
-            expert_mask = Some(match expert_mask {
-                Some(ref accumulated) => b.concatenate(accumulated, &selected, 1),
-                None => selected,
-            });
-        }
-        masked = b.select(
-            &expert_mask.expect("n_group is validated as positive"),
-            corrected,
-            &masked,
-        );
-    }
-    masked
-}
-
-/// Nemotron-H's grouped sigmoid router. Corrected scores participate only in
-/// selection; the returned combine matrix contains uncorrected sigmoid scores.
-fn sigmoid_topk_combine(
-    b: &mut Builder,
-    moe: &MoeConfig,
-    mw: &MoeLayerW,
-    k: &Consts,
-    logits: &Val,
-    n: usize,
-) -> Val {
-    let MoeScoring::Sigmoid {
-        correction_bias,
-        n_group,
-        topk_group,
-        routed_scaling_factor,
-        norm_topk_prob,
-    } = moe.scoring
-    else {
-        unreachable!("sigmoid_topk_combine called for a softmax router")
-    };
-    let e = moe.n_experts;
-    let scores = sigmoid(b, k, logits);
-    let corrected = if correction_bias {
-        let bias = mw
-            .correction_bias
-            .as_ref()
-            .expect("correction-bias routing requires the correction-bias weight");
-        let bias = b.broadcast(bias, &[1], vec![n, e]);
-        b.add(&scores, &bias)
-    } else {
-        scores.clone()
-    };
-    let selection = grouped_selection(b, k, &corrected, n, e, n_group, topk_group);
-    let onehots = topk_onehots(b, k, &selection, n, e, moe.top_k);
-    let vals = selected_values(b, k, &scores, &onehots, n, e);
-    let weights = if norm_topk_prob {
-        let mut denom = vals[0].clone();
-        for value in &vals[1..] {
-            denom = b.add(&denom, value);
-        }
-        // HF/MLX add this guard before dividing. It is normally invisible for
-        // sigmoid scores, but keeps the graph defined when very negative f32
-        // logits underflow every selected score to zero.
-        let epsilon = b.const_f32(1e-20);
-        let epsilon = b.broadcast(&epsilon, &[], vec![n]);
-        denom = b.add(&denom, &epsilon);
-        vals.iter()
-            .map(|value| b.divide(value, &denom))
-            .collect::<Vec<_>>()
-    } else {
-        vals
-    };
-    let weights = if routed_scaling_factor != 1.0 {
-        let scale = b.const_f32(routed_scaling_factor);
-        weights
-            .iter()
-            .map(|weight| {
-                let scale = b.broadcast(&scale, &[], vec![n]);
-                b.multiply(weight, &scale)
-            })
-            .collect::<Vec<_>>()
-    } else {
-        weights
-    };
-    let zeros = b.broadcast(&k.zero, &[], vec![n, e]);
-    let mut combine = zeros.clone();
-    for (oneh, weight) in onehots.iter().zip(&weights) {
-        let weight = b.broadcast(weight, &[0], vec![n, e]);
-        let term = b.select(oneh, &weight, &zeros);
-        combine = b.add(&combine, &term);
-    }
-    combine
 }
 
 /// The routed experts' masked-dense combine: compute every expert's SwiGLU over
@@ -395,26 +182,51 @@ fn routed_experts(
                 &hn_e,
                 mw.w_gate
                     .as_ref()
-                    .expect("SwiGLU experts require the gate projection"),
+                    .expect("SwiGLU experts require the gate projection")
+                    .dense(),
                 &[0],
                 &[0],
                 &[2],
                 &[2],
                 vec![e, n, i],
             );
-            let up = b.dot_general(&hn_e, &mw.w_up, &[0], &[0], &[2], &[2], vec![e, n, i]);
+            let up = b.dot_general(
+                &hn_e,
+                mw.w_up.dense(),
+                &[0],
+                &[0],
+                &[2],
+                &[2],
+                vec![e, n, i],
+            );
             let act = silu(b, k, &gate);
             b.multiply(&act, &up)
         }
         ExpertAct::Relu2 => {
-            let up = b.dot_general(&hn_e, &mw.w_up, &[0], &[0], &[2], &[2], vec![e, n, i]);
+            let up = b.dot_general(
+                &hn_e,
+                mw.w_up.dense(),
+                &[0],
+                &[0],
+                &[2],
+                &[2],
+                vec![e, n, i],
+            );
             let zeros = b.broadcast(&k.zero, &[], vec![e, n, i]);
             let relu = b.maximum(&up, &zeros);
             b.multiply(&relu, &relu)
         }
     };
     // down: [E,N,H] = sum_i act[e,n,i] * w_down[e,h,i]  (batch e, contract i)
-    let down = b.dot_general(&act, &mw.w_down, &[0], &[0], &[2], &[2], vec![e, n, h]);
+    let down = b.dot_general(
+        &act,
+        mw.w_down.dense(),
+        &[0],
+        &[0],
+        &[2],
+        &[2],
+        vec![e, n, h],
+    );
     // combine: out[N,H] = sum_e combine[n,e] * down[e,n,h]  (batch n, contract e)
     b.dot_general(combine, &down, &[0], &[1], &[1], &[0], vec![n, h])
 }
@@ -432,24 +244,27 @@ fn shared_expert(
 ) -> Val {
     let act = match moe.expert_act {
         ExpertAct::SwiGlu => {
-            let sg = b.linear_seq(
-                hn,
-                sh.gate
-                    .as_ref()
-                    .expect("SwiGLU shared experts require the gate projection"),
-            );
-            let su = b.linear_seq(hn, &sh.up); // [N, Is]
+            let wg = sh
+                .gate
+                .as_ref()
+                .expect("SwiGLU shared experts require the gate projection")
+                .weight(b);
+            let sg = b.linear_seq(hn, &wg);
+            let wu = sh.up.weight(b);
+            let su = b.linear_seq(hn, &wu); // [N, Is]
             let act = silu(b, k, &sg);
             b.multiply(&act, &su)
         }
         ExpertAct::Relu2 => {
-            let su = b.linear_seq(hn, &sh.up); // [N, Is]
+            let wu = sh.up.weight(b);
+            let su = b.linear_seq(hn, &wu); // [N, Is]
             let zeros = b.broadcast(&k.zero, &[], su.ty.shape.clone());
             let relu = b.maximum(&su, &zeros);
             b.multiply(&relu, &relu)
         }
     };
-    let down = b.linear_seq(&act, &sh.down); // [N, H]
+    let wd = sh.down.weight(b);
+    let down = b.linear_seq(&act, &wd); // [N, H]
     match &sh.expert_gate {
         Some(wg) => {
             let g = b.linear_seq(hn, wg); // [N, 1]
@@ -466,6 +281,9 @@ fn shared_expert(
 /// softmax + top-k combine of the routed experts, plus the shared-expert branch.
 /// No pre-norm and no residual (the decoder layer owns those), matching an HF MoE
 /// block's forward, so it is the unit the standalone execution probe compares.
+/// `dispatch` selects the packed bank's expert dispatch for this graph kind; the
+/// f32 bank always takes the masked-dense dispatch.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_block(
     b: &mut Builder,
     c: &Config,
@@ -474,14 +292,17 @@ pub(crate) fn moe_block(
     k: &Consts,
     hn: &Val,
     n: usize,
+    dispatch: MoeDispatch,
 ) -> Val {
     let h = c.hidden;
     let logits = b.linear_seq(hn, &mw.router); // [N, E]
-    let combine = match moe.scoring {
-        MoeScoring::Softmax => topk_combine(b, moe, k, &logits, n),
-        MoeScoring::Sigmoid { .. } => sigmoid_topk_combine(b, moe, mw, k, &logits, n),
+    let route = moe_routing::route(b, moe, mw, k, &logits, n);
+    let routed = if matches!(mw.w_up, ExpertProj::Packed(_)) {
+        moe_packed::routed_experts(b, moe, mw, k, hn, &route, n, h, dispatch)
+    } else {
+        let combine = moe_routing::combine_matrix(b, k, &route, n, moe.n_experts);
+        routed_experts(b, moe, mw, k, hn, &combine, n, h) // [N, H]
     };
-    let routed = routed_experts(b, moe, mw, k, hn, &combine, n, h); // [N, H]
     match &mw.shared {
         Some(sh) => {
             let s = shared_expert(b, moe, k, sh, hn, n, h);

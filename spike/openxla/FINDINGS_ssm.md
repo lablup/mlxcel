@@ -405,3 +405,81 @@ Prefill cost at capacity 4096 (real_len 3584, f32, fresh cache per arm):
 | `hip` | whole-model uncached prefill compile | 2.52 s | 3.51 s |
 
 Correctness is unchanged on both backends: the probe error against HF is identical, the two `hip` arms differ by at most 1.07e-4 on last-token logits with the same argmax, and decode logits are bitwise identical. The extra shifted-add passes over `[nc,H,q,q]` cost about 22 to 26% of a single SSM layer's prefill on CUDA (the main `d43915fa` rows were run after the merge-base pair; the Mamba2 scan and the probe are unchanged between the two bases, and the review's estimate of up to 7x the memory traffic on those passes does not show up as 7x wall time) and about 3% of a whole-model prefill on ROCm; decode is unaffected. The device-agnostic form is kept. If prefill throughput on CUDA becomes a target, gating the shifted-add form to `metal` and restoring `reduce_window` elsewhere is the known alternative.
+
+## Phase 3 hybrids on IREE-CUDA (issue #3350)
+
+Host `NVIDIA GB10` (`sm_121`, driver 580.178.04), main `4d09a1bd`, IREE `3.12.0rc20260721`, oracle venv torch 2.12.1+cpu and transformers 5.12.1, default precision (the recurrent pin resolves f32 for every family here). Each family ran `gpu-lock run --tag xla-ssm -- scripts/xla/validate_arch.sh --model <dir> --device cuda --batch 4 --requests 8 --maxcap 24` with a fresh `MLXCEL_CACHE_DIR`, so every module compiled uncached. Oracles: the HF fp32 continuations recorded by #3344, #3346 and #3349, the MLX eager oracle recorded by #3347 for Plamo2 (`--oracle`), and a fresh HF fp32 continuation for `mamba-130m-hf`. A wrapper around `iree-compile` added `--iree-hal-dump-executable-sources-to` to each production compile (flags otherwise unchanged).
+
+| family | checkpoint | structural | token-exact (40) | serve reference-exact | B=1 tok/s | B=4 tok/s | scatter in dumps | peak RSS GiB | wall |
+|--------|------------|------------|------------------|-----------------------|----------:|----------:|-----------------:|-------------:|-----:|
+| Mamba1 | `state-spaces/mamba-130m-hf` | PASS | PASS | PASS | 47.2 | 56.3 | 0 of 6 modules | 1.1 | 2:24 |
+| Nemotron-H | `nvidia/Nemotron-H-4B-Base-8K` @ `faba3b73` | PASS | PASS | PASS | 5.8 | 4.8 | 0 of 6 | 6.9 | 2:38 |
+| Falcon-H1 | `tiiuae/Falcon-H1-Tiny-90M-Instruct` @ `e6389502` | PASS | PASS | PASS | 65.5 | 94.6 | 0 of 6 | 0.4 | 1:14 |
+| Plamo2 | `pfnet/plamo-2-1b` @ `92c75fd6` | PASS | PASS (MLX oracle) | PASS | 19.8 | 16.2 | 0 of 6 | 4.3 | 1:19 |
+| Jamba | `ai21labs/AI21-Jamba-Reasoning-3B` @ `75243704` | PASS | PASS | PASS | 6.5 | 5.4 | 0 of 6 | 4.8 | 2:45 |
+
+B=1 is the bench's sequential single-sequence baseline and B=4 its batched rate, both generation only over the same 8 requests (170 tokens). Peak RSS is the largest process of the run (`/usr/bin/time -v`). Wall is the whole script, including the structural cargo test and the oracle.
+
+Uncached compile time per module at capacity 256 (seconds, from the dump timestamps, so it includes the dump overhead):
+
+| family | prefill | decode | prefill_logits | decode_ragged_logits B=4 |
+|--------|--------:|-------:|---------------:|-------------------------:|
+| Mamba1 | 4.6 to 5.8 | 2.6 to 2.8 | 4.8 | 3.5 |
+| Nemotron-H | 6.6 to 6.8 | 4.2 to 4.5 | 6.4 | 6.7 |
+| Falcon-H1 | 8.4 | 7.1 to 7.2 | 8.3 | 11.6 |
+| Plamo2 | 4.7 to 4.8 | 4.2 to 4.3 | 4.6 | 5.1 |
+| Jamba | 8.2 to 8.5 | 5.4 to 5.6 | 7.7 | 7.2 |
+
+No lowering fix was needed. Batching does not pay on the three larger f32 models (Nemotron-H 4B, Plamo2 1B, Jamba 3B run at 0.8x the sequential rate), and Nemotron-H 4B and Jamba 3B decode far below the GB10 bandwidth bound for their f32 weights; neither is a gate here.
+
+Nemotron-3-Nano-30B-A3B (`nvidia-nemotron-3-nano-30b-a3b-4bit`) was not run. Its f32 weights at load are 117.6 GiB, 111 GiB of them the MoE expert bank, which is f32-resident at every precision (`take_moe_weights`) and excluded from the packed path (`supports_packed_quant`), against 110 GiB available on GB10. The packed expert bank is #3585; the 30B gates follow it, with mlxcel's MLX eager model as the approved oracle in place of the f32 one that does not fit.
+
+## Packed MoE expert bank on IREE-CUDA (issue #3585)
+
+Host `NVIDIA GB10` (`sm_121`, driver 580.178.04), branch at `c7e4e97d`, IREE `3.12.0rc20260721`. Every GPU command ran under `gpu-lock`; every module compiled uncached into a fresh `MLXCEL_CACHE_DIR`.
+
+### Design
+
+The MoE expert bank of an MLX affine-quantized checkpoint stays packed on the device (`ui32` weights plus the checkpoint's f16 or bf16 scales and biases) and is dequantized in the graph. Decode graphs (single sequence, uniform batch, ragged) gather the top-k selected experts' rows and dequantize only those. Prefill graphs run the masked-dense combine over the bank in expert chunks (`MLXCEL_XLA_MOE_PREFILL_CHUNK`, default a 512 MiB f32 transient budget, 12 experts per chunk for the 30B at capacity 256). The gate is `MLXCEL_XLA_QUANT_EXPERTS` (default packed off Metal, `dequant` restores the f32 bank), resolved once by both loaders and mirrored by the emitter and the weight specs.
+
+Prefill form. A gather-based prefill at capacity 256 would dequantize 256 x 6 expert slices per projection (about 61 GB of f32 per layer for the 30B), so prefill keeps the masked-dense form and bounds memory by chunking. Measured on a one-layer 30B-dims probe (n = 256, relu2): compile 2.81 s, run 1.79 s, device peak 1.84 GB (0.73 GB of it inputs) against about 5 GiB for one layer's whole f32 bank. The cost is compute: every one of the 128 experts runs over all 256 static positions, so a full-model prefill takes about 17.5 s at capacity 256 whatever the prompt length (CLI: wall minus load minus decode; teacher-forcing probe: 8 ragged slot prefills plus 6 decode steps in 142 s). The cost scales with the static capacity; at the server's 4096 bucket it would be roughly 16 times larger (extrapolated, not measured).
+
+### Signed i32 reductions on CUDA (fixed here)
+
+The first 30B decode probe hung on CUDA and ran on `local-task`. `compute-sanitizer` showed the expert gather reading 397,312 bytes before its allocation: the routing ids were `-1`. The grouped sigmoid router's first-index argmax reduced `select(mask, iota, i32::MAX)` with a signed `minimum`. On this IREE build, a minimal `stablehlo.reduce` over `[1, w]` i32 rows of `5, 6, ...` returns 5 for `w = 16` and `-1` for `w = 32, 64, 128` (f32 and ui32 `minimum` are correct at every width). A signed `maximum` with init `i32::MIN` over negative rows returns 0. The warp reduction pads with the unsigned identity once a row reaches 32 lanes. On main this made every Nemotron-H router with 32 or more experts pick expert `-1` on CUDA: a silently dropped pick on the dense path. The argmax now reduces the non-negative reversed rank `E - i` with `maximum` and init 0, which is exact under either identity. This changes the emitted sigmoid-router graph for every Nemotron-H MoE config, packed or not; no registered golden contained it, and the 8-expert fixtures below do not reach 32 lanes, so only the 30B exercises the fixed case. After the fix the 30B-dims decode probe matches `local-task` to 8.1e-6 (output scale 7.2).
+
+### Fixtures
+
+`spike/openxla/packed_moe_fixture.py` widens the seeded Jamba (softmax router, SwiGLU experts) and Nemotron-H (grouped sigmoid router, relu2 experts plus a shared expert) MoE fixtures to hidden 64, quantizes every routed and shared expert to MLX affine 4-bit (group 64, f16 scales), and writes an HF fp32 oracle over the exact dequantized weights. `scripts/xla/validate_arch.sh --device cuda --batch 4 --requests 8 --maxcap 24 --oracle <fixture oracle>`:
+
+| fixture | `MLXCEL_XLA_QUANT_EXPERTS` | structural | token-exact (12) | serve reference-exact | B=1 tok/s | B=4 tok/s |
+|---------|-----------|------------|------------------|-----------------------|----------:|----------:|
+| Nemotron-H MoE q4 | packed | PASS | PASS | PASS | 800.3 | 870.6 |
+| Nemotron-H MoE q4 | dequant | PASS | PASS | PASS | 1033.7 | 719.1 |
+| Jamba MoE q4 | packed | PASS | PASS | PASS | 886.4 | 818.4 |
+| Jamba MoE q4 | dequant | PASS | PASS | PASS | 776.0 | 579.5 |
+
+The same four pass token-exact on `local-task` (Nemotron-H rerun after the routing change below), and the packed runs pass the serve gate there too (3895.9 and 6231.4 tok/s at B=4). Every packed compile carries `ui32` arguments; no dequant compile does. With `MLXCEL_XLA_MOE_PREFILL_CHUNK=3` (three chunks over 8 experts) the packed Nemotron-H fixture passes token-exact and serve on CUDA (B=4 756.1 tok/s), the only independent-oracle evidence for multi-chunk accumulation. The packed Jamba fixture's four production modules have no `iree_linalg_ext.scatter` in their dumps. Regressions with the path inert (no quantized MoE bank): `jamba-moe-tiny` (f32) and `AI21-Jamba-Reasoning-3B` (`num_experts = 1`) pass all three gates on CUDA; Jamba-3B runs at 6.5 tok/s B=1 and 5.4 tok/s B=4, the #3350 rates.
+
+### Nemotron-3-Nano-30B-A3B 4-bit
+
+Oracle: mlxcel's MLX eager model on CUDA (`--features cuda` release build, `Runtime device: NVIDIA GPU (CUDA)`), `generate -p 'The capital of France is' -n 40 --temp 0 --no-chat-template`, run to exit before any XLA run. Greedy generation stops at EOS after 16 tokens, so the oracle holds 16. This gate is mlxcel XLA against mlxcel MLX on the same 4-bit checkpoint, not an independent reference.
+
+- Fit: 23,758,109,952 bytes uploaded (585 tensors) against 117.6 GiB for the f32 bank load. Host RSS peak 6.0 GB; system `MemAvailable` fell from 116.1 GB to a minimum of 90.1 GB across the batch bench and the CLI run (GB10 memory is unified).
+- Token-exact: MISMATCH at index 5 (first 5 tokens equal). Teacher-forced to that step, MLX's bf16 logits tie exactly (3403 and 34315 both 24.375, margin 0.0, lower id wins); XLA picks 34315 over 3403 by 0.1007 on the decode path and 0.1007 on the prefill path. At that magnitude MLX's logits sit on a 0.125 grid, so the XLA margin is below MLX's resolution. Margins at steps 0 to 6 (MLX / XLA): 4.375 / 3.909, 0.625 / 0.651, 0.250 / 0.078, 3.000 / 2.980, 5.625 / 5.304, 0.000 / 0.101, 1.750 / 1.570, with the same top-1 except at step 5. XLA's prefill and decode paths agree to about 5e-5 at every step.
+- Serve reference-exact (`xla_batch_bench --batch 4 --requests 8 --maxcap 24`): PASS, 170 tokens, 0.94 tok/s sequential and 0.96 tok/s batched, both dominated by prefill: derived from the prefill time above, about 140 s of the roughly 177 s of generation are the 8 prefills.
+- CLI B=1, the task's command with the default request-sized capacity (it resolves to 256 for 5 + 40 tokens): ids equal the `xla_oracle_check` stream (diverging from the oracle at index 5 as above); 40 tokens of decode in 11.32 s, 3.54 tok/s (MLX on CUDA: 7.40 tok/s); wall 83 s, of which 54.2 s load (42.2 s compile). A second run pinned with `MLXCEL_XLA_CONTEXT_CAPACITY=256` gave the same ids and 3.56 tok/s.
+- Uncached compile at capacity 256 (seconds, from dump timestamps): prefill 29.0, decode about 10.5, prefill_logits 26.9, decode_ragged_logits B=4 about 20. Weight upload about 11.6 s from the NFS-backed store.
+- Scatter: 0 of 6 production modules (prefill, decode, prefill_logits, decode_ragged_logits B=4, and the CLI's prefill and decode) contain `iree_linalg_ext.scatter` in the executable-source dumps.
+
+Throughput cause. In the production dumps the decode dequant does not fuse into the expert matvec: the gathered `[6, 623616]` words are unpacked (`3741696x8`) and scaled (`467712x64`) in separate elementwise dispatches that materialize the f32 `[6, 1856, 2688]` slice before `matvec_like_6x2688x1856`, and the shared expert is dequantized whole every step. Prefill does the same per chunk before `batch_matmul_12x256x2688x1856`. This is the dequant-then-matmul fusion gap recorded for the dense packed path (#574); a fused quantized matmul in IREE is the lever, not the emitter. No compile flag was tried beyond the production set.
+
+Reproduce (paths are this host's):
+
+```bash
+eval "$(scripts/iree/setup-cuda.sh --env)"
+M=models/nvidia-nemotron-3-nano-30b-a3b-4bit
+O=nano30b-mlx-oracle.json   # mlxcel MLX on CUDA, see above
+gpu-lock run --tag x -- target/release/examples/xla_oracle_check --model $M --oracle $O --device cuda
+gpu-lock run --tag x -- target/release/examples/xla_batch_bench --model $M --prompts $O --device cuda --batch 4 --requests 8 --maxcap 24
+```
