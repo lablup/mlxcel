@@ -877,7 +877,7 @@ verify-rocm-held: ## ROCm gate for a shared host: build unlocked, then run verif
 	@bash scripts/rocm_gpu_guard.sh --hold -- $(MAKE) verify-rocm
 
 .PHONY: verify-versions
-verify-versions: ## Assert every version-tracking workspace crate carries the root `mlxcel` version
+verify-versions: ## Assert every version-tracking workspace crate and the Helm chart carry the root `mlxcel` version
 	@echo "$(CYAN)[verify] workspace crate versions...$(RESET)"
 	@python3 scripts/ci/check_crate_versions.py
 
@@ -1157,7 +1157,7 @@ verify-webui-cuda: ## Validate root-run CUDA installed-artifact evidence JSON; s
 	@$(WEBUI_EVIDENCE_PY) scripts/ci/check_webui_evidence.py cuda --evidence "$(WEBUI_CUDA_EVIDENCE)"
 
 .PHONY: bump-version
-bump-version: ## Release: set every version-tracking crate to VERSION and sync Cargo.lock (make bump-version VERSION=0.5.0)
+bump-version: ## Release: set every version-tracking crate and the Helm chart to VERSION and sync Cargo.lock (make bump-version VERSION=0.5.0)
 	@test -n "$(VERSION)" || { echo "$(RED)usage: make bump-version VERSION=0.5.0$(RESET)"; exit 1; }
 	@python3 scripts/ci/check_crate_versions.py --set "$(VERSION)"
 	@$(CARGO) update $$(python3 scripts/ci/check_crate_versions.py --print-update-args)
