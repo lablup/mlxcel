@@ -217,8 +217,8 @@ impl Audio {
                 mlxcel_core::array_dtype(weight)
             });
         Ok(Self {
-            // mlx-vlm's front end runs on current mlx-audio's STFT (symmetric
-            // Hann, `1 + len / hop` frames); the shared default differs.
+            // The shared extractor already frames like mlx-audio's STFT
+            // (symmetric Hann, `1 + len / hop` frames), as mlx-vlm does.
             frontend: NemotronOmniFeatureExtractor::new(&config),
             config,
             encoder,
