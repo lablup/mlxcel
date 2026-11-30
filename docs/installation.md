@@ -337,7 +337,7 @@ reason above, with the hardware converter added to one translation unit by
 CMake. For each target the `mlxcel` CLI and the
 `mlxcel-server` are published as separate archives (`mlxcel-...` and
 `mlxcel-server-...`, each roughly 347 MB) so a consumer downloads only the one
-it needs. Every published release also ships a CycloneDX SBOM named
+it needs. A third Linux target, x86_64 ROCm, is built on a self-hosted gfx1151 runner for the seven RDNA targets listed under [GPU targets for distributable builds](#gpu-targets-for-distributable-builds) (`mlxcel-linux-x86_64-rocm` and `mlxcel-server-linux-x86_64-rocm`). Those archives carry only `bin/` and a `BUILD_INFO.txt` naming the HIP version and ROCm libraries they were built against: the deployment host needs a ROCm 10 install at `/opt/rocm`, which the binaries find through their RPATH and whose headers the hiprtc JIT compiles against, plus the system OpenBLAS (`libopenblas.so.0`, Debian and Ubuntu package `libopenblas0`) and OpenSSL 3. Only `gfx1151` is run in the release job. Every published release also ships a CycloneDX SBOM named
 `sbom-<version>.cyclonedx.json.gz` for supply-chain transparency and
 vulnerability scanning. Treat other GPU/OS combinations as source builds that
 need local validation.
