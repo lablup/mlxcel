@@ -405,3 +405,31 @@ Prefill cost at capacity 4096 (real_len 3584, f32, fresh cache per arm):
 | `hip` | whole-model uncached prefill compile | 2.52 s | 3.51 s |
 
 Correctness is unchanged on both backends: the probe error against HF is identical, the two `hip` arms differ by at most 1.07e-4 on last-token logits with the same argmax, and decode logits are bitwise identical. The extra shifted-add passes over `[nc,H,q,q]` cost about 22 to 26% of a single SSM layer's prefill on CUDA (the main `d43915fa` rows were run after the merge-base pair; the Mamba2 scan and the probe are unchanged between the two bases, and the review's estimate of up to 7x the memory traffic on those passes does not show up as 7x wall time) and about 3% of a whole-model prefill on ROCm; decode is unaffected. The device-agnostic form is kept. If prefill throughput on CUDA becomes a target, gating the shifted-add form to `metal` and restoring `reduce_window` elsewhere is the known alternative.
+
+## Phase 3 hybrids on IREE-CUDA (issue #3350)
+
+Host `NVIDIA GB10` (`sm_121`, driver 580.178.04), main `4d09a1bd`, IREE `3.12.0rc20260721`, oracle venv torch 2.12.1+cpu and transformers 5.12.1, default precision (the recurrent pin resolves f32 for every family here). Each family ran `gpu-lock run --tag xla-ssm -- scripts/xla/validate_arch.sh --model <dir> --device cuda --batch 4 --requests 8 --maxcap 24` with a fresh `MLXCEL_CACHE_DIR`, so every module compiled uncached. Oracles: the HF fp32 continuations recorded by #3344, #3346 and #3349, the MLX eager oracle recorded by #3347 for Plamo2 (`--oracle`), and a fresh HF fp32 continuation for `mamba-130m-hf`. A wrapper around `iree-compile` added `--iree-hal-dump-executable-sources-to` to each production compile (flags otherwise unchanged).
+
+| family | checkpoint | structural | token-exact (40) | serve reference-exact | B=1 tok/s | B=4 tok/s | scatter in dumps | peak RSS GiB | wall |
+|--------|------------|------------|------------------|-----------------------|----------:|----------:|-----------------:|-------------:|-----:|
+| Mamba1 | `state-spaces/mamba-130m-hf` | PASS | PASS | PASS | 47.2 | 56.3 | 0 of 6 modules | 1.1 | 2:24 |
+| Nemotron-H | `nvidia/Nemotron-H-4B-Base-8K` @ `faba3b73` | PASS | PASS | PASS | 5.8 | 4.8 | 0 of 6 | 6.9 | 2:38 |
+| Falcon-H1 | `tiiuae/Falcon-H1-Tiny-90M-Instruct` @ `e6389502` | PASS | PASS | PASS | 65.5 | 94.6 | 0 of 6 | 0.4 | 1:14 |
+| Plamo2 | `pfnet/plamo-2-1b` @ `92c75fd6` | PASS | PASS (MLX oracle) | PASS | 19.8 | 16.2 | 0 of 6 | 4.3 | 1:19 |
+| Jamba | `ai21labs/AI21-Jamba-Reasoning-3B` @ `75243704` | PASS | PASS | PASS | 6.5 | 5.4 | 0 of 6 | 4.8 | 2:45 |
+
+B=1 is the bench's sequential single-sequence baseline and B=4 its batched rate, both generation only over the same 8 requests (170 tokens). Peak RSS is the largest process of the run (`/usr/bin/time -v`). Wall is the whole script, including the structural cargo test and the oracle.
+
+Uncached compile time per module at capacity 256 (seconds, from the dump timestamps, so it includes the dump overhead):
+
+| family | prefill | decode | prefill_logits | decode_ragged_logits B=4 |
+|--------|--------:|-------:|---------------:|-------------------------:|
+| Mamba1 | 4.6 to 5.8 | 2.6 to 2.8 | 4.8 | 3.5 |
+| Nemotron-H | 6.6 to 6.8 | 4.2 to 4.5 | 6.4 | 6.7 |
+| Falcon-H1 | 8.4 | 7.1 to 7.2 | 8.3 | 11.6 |
+| Plamo2 | 4.7 to 4.8 | 4.2 to 4.3 | 4.6 | 5.1 |
+| Jamba | 8.2 to 8.5 | 5.4 to 5.6 | 7.7 | 7.2 |
+
+No lowering fix was needed. Batching does not pay on the three larger f32 models (Nemotron-H 4B, Plamo2 1B, Jamba 3B run at 0.8x the sequential rate), and Nemotron-H 4B and Jamba 3B decode far below the GB10 bandwidth bound for their f32 weights; neither is a gate here.
+
+Nemotron-3-Nano-30B-A3B (`nvidia-nemotron-3-nano-30b-a3b-4bit`) was not run. Its f32 weights at load are 117.6 GiB, 111 GiB of them the MoE expert bank, which is f32-resident at every precision (`take_moe_weights`) and excluded from the packed path (`supports_packed_quant`), against 110 GiB available on GB10. The packed expert bank is #3585; the 30B gates follow it, with mlxcel's MLX eager model as the approved oracle in place of the f32 one that does not fit.
