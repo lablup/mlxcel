@@ -1709,12 +1709,12 @@ fn build_qwen2_bpe_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer>
 /// - pre-tokenizer and decoder: `ByteLevel(add_prefix_space, trim_offsets =
 ///   true, use_regex = true)`, so the GPT-2 split regex runs inside ByteLevel;
 /// - post-processor: `ByteLevel(trim_offsets = false)`, or, when
-///   `add_bos_token` is true, the `TemplateProcessing` transformers installs
-///   (`bos $A` single, `bos $A bos:1 $B:1` pair).
+///   `add_bos_token` / `add_eos_token` is true, the `TemplateProcessing`
+///   transformers installs (see [`gpt2_bos_eos_template`]).
 ///
-/// `add_prefix_space` and `add_bos_token` come from `tokenizer_config.json`
-/// and default to `false`, as `GPT2Tokenizer` does. `bos_token` defaults to
-/// `<|endoftext|>`, the class default. Lille sets `add_prefix_space: true`,
+/// `add_prefix_space`, `add_bos_token` and `add_eos_token` come from
+/// `tokenizer_config.json` and default to `false`, as `GPT2Tokenizer` does.
+/// The named specials are resolved by [`gpt2_named_special_tokens`]. Lille sets `add_prefix_space: true`,
 /// which is why `Hello` encodes as `ĠHello` (18435) there.
 ///
 /// GPT-2 exports often list their specials in `vocab.json` as well as in
@@ -1745,38 +1745,95 @@ fn build_gpt2_bpe_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer> 
     let specials = gpt2_named_special_tokens(model_path);
     register_named_specials_in_vocab(&mut tokenizer, &specials.all, model_path)?;
 
-    if tokenizer_config_bool(model_path, "add_bos_token").unwrap_or(false) {
-        let bos_token = specials.bos.ok_or_else(|| {
-            anyhow::anyhow!(
-                "{:?} sets add_bos_token but declares no bos_token",
-                model_path.join("tokenizer_config.json")
-            )
-        })?;
-        let bos_id = tokenizer.token_to_id(&bos_token).ok_or_else(|| {
-            anyhow::anyhow!(
-                "{:?} sets add_bos_token but its bos_token {:?} is not in the vocabulary",
-                model_path.join("tokenizer_config.json"),
-                bos_token
-            )
-        })?;
-        let template = tokenizers::processors::template::TemplateProcessing::builder()
-            .try_single(format!("{bos_token}:0 $A:0"))
-            .and_then(|builder| builder.try_pair(format!("{bos_token}:0 $A:0 {bos_token}:1 $B:1")))
-            .and_then(|builder| {
-                builder
-                    .special_tokens(vec![(bos_token.clone(), bos_id)])
-                    .build()
-                    .map_err(|e| e.to_string())
-            })
-            .map_err(|e| anyhow::anyhow!("Failed to build the GPT-2 BOS post-processor: {e}"))?;
-        tokenizer.with_post_processor(Some(template));
-    } else {
-        tokenizer.with_post_processor(Some(
-            tokenizers::processors::byte_level::ByteLevel::default().trim_offsets(false),
-        ));
+    let add_bos = tokenizer_config_bool(model_path, "add_bos_token").unwrap_or(false);
+    let add_eos = tokenizer_config_bool(model_path, "add_eos_token").unwrap_or(false);
+    match gpt2_bos_eos_template(&tokenizer, model_path, &specials, add_bos, add_eos)? {
+        Some(template) => {
+            tokenizer.with_post_processor(Some(template));
+        }
+        None => {
+            tokenizer.with_post_processor(Some(
+                tokenizers::processors::byte_level::ByteLevel::default().trim_offsets(false),
+            ));
+        }
     }
 
     Ok(tokenizer)
+}
+
+/// The `TemplateProcessing` transformers' `update_post_processor` installs for
+/// `add_bos_token` / `add_eos_token`: `{bos:0 }$A:0{ eos:0}` single and
+/// `<single>{ bos:1} $B:1{ eos:1}` pair. `None` when neither flag applies.
+///
+/// As in transformers, a flag whose token is not declared (`null`) is dropped
+/// with a warning. A declared token that is not in the vocabulary is refused:
+/// transformers would append it under a new id the weights never saw.
+fn gpt2_bos_eos_template(
+    tokenizer: &tokenizers::Tokenizer,
+    model_path: &Path,
+    specials: &Gpt2NamedSpecials,
+    add_bos: bool,
+    add_eos: bool,
+) -> Result<Option<tokenizers::processors::template::TemplateProcessing>> {
+    let resolve =
+        |enabled: bool, flag: &str, token: &Option<String>| -> Result<Option<(String, u32)>> {
+            if !enabled {
+                return Ok(None);
+            }
+            let Some(token) = token else {
+                tracing::warn!(
+                    model_path = %model_path.display(),
+                    "{flag} is set but no matching special token is declared; ignoring {flag}"
+                );
+                return Ok(None);
+            };
+            let id = tokenizer.token_to_id(token).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{:?} sets {flag} but its token {:?} is not in the vocabulary",
+                    model_path.join("tokenizer_config.json"),
+                    token
+                )
+            })?;
+            Ok(Some((token.clone(), id)))
+        };
+    let bos = resolve(add_bos, "add_bos_token", &specials.bos)?;
+    let eos = resolve(add_eos, "add_eos_token", &specials.eos)?;
+    if bos.is_none() && eos.is_none() {
+        return Ok(None);
+    }
+
+    let piece = |token: &Option<(String, u32)>, seq: u8| {
+        token
+            .as_ref()
+            .map(|(content, _)| format!("{content}:{seq}"))
+    };
+    let single: Vec<String> = [piece(&bos, 0), Some("$A:0".to_string()), piece(&eos, 0)]
+        .into_iter()
+        .flatten()
+        .collect();
+    let pair: Vec<String> = single
+        .iter()
+        .cloned()
+        .chain(
+            [piece(&bos, 1), Some("$B:1".to_string()), piece(&eos, 1)]
+                .into_iter()
+                .flatten(),
+        )
+        .collect();
+    let mut special_tokens: Vec<(String, u32)> = bos.iter().chain(eos.iter()).cloned().collect();
+    special_tokens.dedup();
+
+    tokenizers::processors::template::TemplateProcessing::builder()
+        .try_single(single.join(" "))
+        .and_then(|builder| builder.try_pair(pair.join(" ")))
+        .and_then(|builder| {
+            builder
+                .special_tokens(special_tokens)
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("Failed to build the GPT-2 BOS/EOS post-processor: {e}"))
 }
 
 /// The named special tokens of a GPT-2 slow tokenizer, resolved the way
@@ -1784,25 +1841,43 @@ fn build_gpt2_bpe_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer> 
 struct Gpt2NamedSpecials {
     /// `bos_token`, for the `add_bos_token` template.
     bos: Option<String>,
+    /// `eos_token`, for the `add_eos_token` template.
+    eos: Option<String>,
     /// Every named special: `bos_token`, `eos_token`, `unk_token`,
-    /// `pad_token` and `additional_special_tokens`, deduplicated.
+    /// `pad_token`, the extra special tokens and any model-specific ones,
+    /// deduplicated in first-seen order.
     all: Vec<String>,
 }
 
-/// Read the named special tokens from `tokenizer_config.json`, falling back to
-/// `special_tokens_map.json` for a key the config does not carry.
-/// `bos_token`, `eos_token` and `unk_token` default to `<|endoftext|>`, the
-/// `GPT2Tokenizer` defaults, when neither file has the key; an explicit `null`
-/// means none. Each entry is a string or an `AddedToken`-style object.
+/// Resolve the named special tokens as transformers 5.x does.
+///
+/// `tokenizer_config.json` is the source. Only when it has no
+/// `added_tokens_decoder` (the legacy layout) is `special_tokens_map.json`
+/// read as well, and its values then override the config's. `bos_token`,
+/// `eos_token` and `unk_token` default to `<|endoftext|>`, the
+/// `GPT2Tokenizer` defaults, when no source has the key; an explicit `null`
+/// means none. The extra specials are `extra_special_tokens` when it is a
+/// non-empty list, otherwise the older `additional_special_tokens`; a dict
+/// `extra_special_tokens` holds model-specific named tokens, whose values are
+/// specials too. Each entry is a string or an `AddedToken`-style object.
 fn gpt2_named_special_tokens(model_path: &Path) -> Gpt2NamedSpecials {
     let read = |name: &str| {
         std::fs::read_to_string(model_path.join(name))
             .ok()
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
     };
+    let config = read("tokenizer_config.json");
+    let legacy = config
+        .as_ref()
+        .is_none_or(|cfg| cfg.get("added_tokens_decoder").is_none());
+    // Highest precedence first.
     let sources: Vec<serde_json::Value> = [
-        read("tokenizer_config.json"),
-        read("special_tokens_map.json"),
+        if legacy {
+            read("special_tokens_map.json")
+        } else {
+            None
+        },
+        config,
     ]
     .into_iter()
     .flatten()
@@ -1823,27 +1898,47 @@ fn gpt2_named_special_tokens(model_path: &Path) -> Gpt2NamedSpecials {
     };
 
     let bos = named("bos_token", Some("<|endoftext|>"));
-    let mut all: Vec<String> = Vec::new();
-    for token in [
+    let eos = named("eos_token", Some("<|endoftext|>"));
+    let mut extras: Vec<String> = Vec::new();
+    for source in &sources {
+        let extra = source.get("extra_special_tokens");
+        match extra {
+            Some(serde_json::Value::Array(list)) if !list.is_empty() => {
+                extras.extend(list.iter().filter_map(content));
+            }
+            Some(serde_json::Value::Object(map)) => {
+                extras.extend(map.values().filter_map(content));
+                if let Some(list) = source
+                    .get("additional_special_tokens")
+                    .and_then(|v| v.as_array())
+                {
+                    extras.extend(list.iter().filter_map(content));
+                }
+            }
+            _ => {
+                if let Some(list) = source
+                    .get("additional_special_tokens")
+                    .and_then(|v| v.as_array())
+                {
+                    extras.extend(list.iter().filter_map(content));
+                }
+            }
+        }
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let all: Vec<String> = [
         bos.clone(),
-        named("eos_token", Some("<|endoftext|>")),
+        eos.clone(),
         named("unk_token", Some("<|endoftext|>")),
         named("pad_token", None),
     ]
     .into_iter()
     .flatten()
-    .chain(
-        sources
-            .iter()
-            .filter_map(|source| source.get("additional_special_tokens")?.as_array())
-            .flatten()
-            .filter_map(content),
-    ) {
-        if !all.contains(&token) {
-            all.push(token);
-        }
-    }
-    Gpt2NamedSpecials { bos, all }
+    .chain(extras)
+    .filter(|token| seen.insert(token.clone()))
+    .collect();
+    Gpt2NamedSpecials { bos, eos, all }
 }
 
 /// Register as special every named special token that `vocab.json` already
@@ -2749,6 +2844,79 @@ mod tests {
         );
         assert_eq!(tokenizer.decode(&[5, 3, 2, 4, 6], true).unwrap(), " hi");
         assert_eq!(tokenizer.vocab_size(), 7, "no id is invented");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `add_eos_token` appends EOS like transformers' `update_post_processor`,
+    /// a flag whose token is `null` is dropped instead of failing the load, and
+    /// in the legacy layout (no `added_tokens_decoder`) `special_tokens_map.json`
+    /// overrides the config while a non-empty `extra_special_tokens` list
+    /// replaces `additional_special_tokens`.
+    #[test]
+    fn gpt2_slow_tokenizer_honors_add_eos_and_the_legacy_special_tokens_map() {
+        let dir = temp_dir("gpt2-eos");
+        write_qwen2_dir_with_vocab(
+            &dir,
+            &[
+                ("Ġ", 0),
+                ("h", 1),
+                ("i", 2),
+                ("Ġh", 3),
+                ("<|endoftext|>", 4),
+                ("<|eos|>", 5),
+                ("<|extra|>", 6),
+                ("<|old|>", 7),
+            ],
+            serde_json::json!({}),
+        );
+        let write_config = |config: serde_json::Value| {
+            std::fs::write(
+                dir.join("tokenizer_config.json"),
+                serde_json::to_string(&config).unwrap(),
+            )
+            .unwrap();
+        };
+        write_config(serde_json::json!({
+            "tokenizer_class": "GPT2Tokenizer",
+            "add_bos_token": true,
+            "add_eos_token": true,
+            "bos_token": null,
+            "eos_token": "<|endoftext|>",
+            "extra_special_tokens": ["<|extra|>"],
+            "additional_special_tokens": ["<|old|>"],
+        }));
+        std::fs::write(
+            dir.join("special_tokens_map.json"),
+            r#"{"eos_token": {"content": "<|eos|>"}}"#,
+        )
+        .unwrap();
+
+        let tokenizer = load_tokenizer(&dir).expect("a null bos_token must not fail the load");
+        // The map's eos wins in the legacy layout; no BOS since bos is null.
+        assert_eq!(tokenizer.encode(" hi", true).unwrap(), vec![3, 2, 5]);
+        assert_eq!(tokenizer.encode(" hi", false).unwrap(), vec![3, 2]);
+        // `<|extra|>` is special. `<|old|>` was replaced, so it is ordinary
+        // text, and with no unk token its unknown bytes encode to nothing,
+        // exactly as transformers 5.24.1 gives `[]` for this fixture.
+        assert_eq!(tokenizer.encode("<|extra|>", false).unwrap(), vec![6]);
+        assert_eq!(
+            tokenizer.encode("<|old|>", false).unwrap(),
+            Vec::<u32>::new()
+        );
+
+        // With an `added_tokens_decoder`, the map is not read: eos is the
+        // config's `<|endoftext|>`.
+        write_config(serde_json::json!({
+            "tokenizer_class": "GPT2Tokenizer",
+            "add_eos_token": true,
+            "eos_token": "<|endoftext|>",
+            "added_tokens_decoder": {
+                "4": {"content": "<|endoftext|>", "special": true}
+            },
+        }));
+        let tokenizer = load_tokenizer(&dir).expect("build");
+        assert_eq!(tokenizer.encode(" hi", true).unwrap(), vec![3, 2, 4]);
 
         let _ = std::fs::remove_dir_all(dir);
     }
