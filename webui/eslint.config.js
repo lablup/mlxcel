@@ -19,11 +19,11 @@ export default tseslint.config(
   },
   {
     // Astryx is reached only through @lablup/ui-common (which mirrors @astryxdesign/core/<X> as
-    // @lablup/ui-common/<X> and lab as @lablup/ui-common/lab), so one copy of core serves the
+    // @lablup/ui-common/<X>), so one copy of core serves the
     // whole app and its theme and layer contexts.
     files: ['**/*.{ts,tsx,js,jsx,mjs,cjs}'],
     rules: {
-      'no-restricted-imports': ['error', { patterns: [{ group: ['@astryxdesign/*'], message: 'Import Astryx through @lablup/ui-common/<Component> (or @lablup/ui-common/lab).' }] }],
+      'no-restricted-imports': ['error', { patterns: [{ group: ['@astryxdesign/*'], message: 'Import Astryx through @lablup/ui-common/<Component>.' }] }],
       'no-restricted-syntax': [
         'error',
         { selector: "ImportExpression[source.value=/^@astryxdesign\\//]", message: 'Import Astryx through @lablup/ui-common.' },

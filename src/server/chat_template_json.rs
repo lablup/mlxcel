@@ -201,6 +201,37 @@ pub fn python_tojson(value: Value, indent: Option<Value>, kwargs: Kwargs) -> Res
     Ok(Value::from_safe_string(out))
 }
 
+/// `json.dumps(value, ensure_ascii=False)` with CPython's default separators,
+/// for a `serde_json::Value` rather than a template value.
+///
+/// The same writer as [`python_tojson`], so a native renderer that ports a
+/// Python encoder emits the bytes the reference's `json.dumps` does: `", "` /
+/// `": "` spacing, `1.0` for an integral float, `1e-05` exponent forms, and
+/// non-ASCII text unescaped. Integers and floats stay apart because
+/// `serde_json` keeps them apart (`1` against `1.0`); an integer too large for
+/// `u64` / `i64` has already been read as a float by `serde_json`, which is the
+/// one place this differs from CPython's unbounded `int`.
+///
+/// # Errors
+///
+/// Fails only past [`MAX_DEPTH`] levels of nesting or [`MAX_OUTPUT_BYTES`] of
+/// output, the same ceilings the template filter enforces.
+///
+/// Used by: `server::deepseek_v4_chat` (tool schemas and DSML argument values).
+pub(crate) fn python_json_dumps(value: &serde_json::Value) -> anyhow::Result<String> {
+    let options = DumpOptions {
+        ensure_ascii: false,
+        indent: None,
+        item_separator: ", ".to_string(),
+        key_separator: ": ".to_string(),
+        sort_keys: false,
+    };
+    let mut out = String::new();
+    let value = Value::from(minijinja::value::Serde(value));
+    write_value(&mut out, &value, &options, 0).map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok(out)
+}
+
 /// Serialize one value at nesting depth `level`.
 fn write_value(
     out: &mut String,

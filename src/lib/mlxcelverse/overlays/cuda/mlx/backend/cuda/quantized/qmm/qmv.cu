@@ -23,6 +23,12 @@
 // on. `qmv_accumulator` below promotes that case to float behind a
 // `__CUDA_ARCH__ < 800` guard; sm_80 and later are untouched. Everything else is
 // byte-identical upstream (pin 57c66cac, v0.32.0-1).
+//
+// Third mlxcel change (lablup/mlxcel#3495), in the host `gather_qmv` only: the
+// weight, scale and bias stacks are registered for the experts `rhs_indices`
+// names rather than whole. `gather_qmv_kernel` reads expert
+// `w_idx = rhs_indices[l]` of each stack, through `qmv_kernel_impl`'s
+// `(row + n * w_batch)` offset, and nothing else of it.
 
 #include "mlx/backend/cuda/device/cute_dequant.cuh"
 #include "mlx/backend/cuda/kernel_utils.cuh"
@@ -1271,6 +1277,14 @@ void qmv(
   });
 }
 
+namespace cu {
+// Defined in the device.cpp overlay.
+void set_input_stack_rows_read(
+    CommandEncoder& encoder,
+    const array& stack,
+    uint64_t experts_read);
+} // namespace cu
+
 void gather_qmv(
     const array& x,
     const array& w,
@@ -1297,11 +1311,15 @@ void gather_qmv(
         mode,
         tag,
         [&]<typename Q, typename S, int group_size>() {
+          // [mlxcel] Each grid.z slice `l` reads expert `rhs_indices[l]` of
+          // the stacks, so they count for `rhs_indices.size()` experts
+          // (lablup/mlxcel#3495).
+          const uint64_t experts_read = rhs_indices.size();
           encoder.set_input_array(x);
-          encoder.set_input_array(w);
-          encoder.set_input_array(scales);
+          cu::set_input_stack_rows_read(encoder, w, experts_read);
+          cu::set_input_stack_rows_read(encoder, scales, experts_read);
           if (biases) {
-            encoder.set_input_array(*biases);
+            cu::set_input_stack_rows_read(encoder, *biases, experts_read);
           }
           if (global_scale) {
             encoder.set_input_array(*global_scale);

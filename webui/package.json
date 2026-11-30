@@ -21,7 +21,6 @@
     "verify-generated": "python3 ../scripts/webui/build_bundle.py --verify"
   },
   "dependencies": {
-    "@astryxdesign/lab": "0.7.11-canary.d810271",
     "@lablup/ui-common": "0.2.0-alpha.21",
     "@stylexjs/stylex": "0.19.2",
     "lucide-react": "1.78.0",
