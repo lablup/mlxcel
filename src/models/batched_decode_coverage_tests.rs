@@ -187,6 +187,7 @@ const EXPECTED_DELEGATING: &[&str] = &[
     "Moondream3VLModel@src/vision/moondream3_vl.rs",
     "MuseGlimmerVlmModel@src/vision/muse_glimmer_vlm.rs",
     "NemotronHNanoOmniVlModel@src/vision/nemotron_h_nano_omni_vl.rs",
+    "OxrVlModel@src/vision/oxr_vl.rs",
     "Phi3VLModel@src/vision/phi3_vl.rs",
     "Phi4SigLipVLModel@src/vision/phi4_siglip_vl.rs",
     "Plamo2VlModel@src/vision/plamo2_vl.rs",
@@ -202,6 +203,7 @@ const EXPECTED_PER_ROW_FALLBACK: &[&str] = &[
     "BaichuanModel@src/models/baichuan.rs",
     "Granite4VisionVLModel@src/vision/granite4_vision.rs",
     "HyV4Model@src/models/hy_v4.rs",
+    "Lfm3Model@src/models/lfm3.rs",
     "Llama4CxxModel@src/models/llama4.rs",
     "MuseGlimmerTextWrapper@src/models/muse_glimmer.rs",
     "NemotronParseV35VlModel@src/vision/nemotron_parse_v35.rs",
@@ -406,6 +408,7 @@ fn issue_2564_vlm_towers_and_wrappers_pin_the_native_decode_contract() {
         "src/vision/moondream2_vl.rs",
         "src/vision/moondream3_vl.rs",
         "src/vision/dots_ocr.rs",
+        "src/vision/oxr_vl.rs",
         "src/vision/minicpmo_vl.rs",
     ] {
         let source = fs::read_to_string(root.join(relative)).expect("wrapper source is readable");
