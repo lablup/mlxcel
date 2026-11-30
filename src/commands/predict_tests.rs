@@ -174,6 +174,14 @@ fn vda_keeps_consecutive_frames_without_target_fps() {
     assert!(!keep_all_video_frames("sapiens2", None));
 }
 
+#[test]
+fn depth_pro_2_keeps_consecutive_frames_without_target_fps() {
+    // The buffered stream crossfades neighbouring clips, so frames must stay
+    // consecutive rather than being resampled to the default rate.
+    assert!(keep_all_video_frames("depth_pro_2", None));
+    assert!(keep_all_video_frames("depth_pro_2", Some("depth")));
+}
+
 fn args(model: &Path, output: PathBuf) -> PredictArgs {
     PredictArgs {
         mask: None,

@@ -74,6 +74,12 @@ fn rotate_half(x: &MlxArray) -> Array {
     mx::concatenate(&mx::negative(&last), &first, -1)
 }
 
+/// Split-half RoPE on `q` and `k` (`[B, H, N, D]`), leaving the first
+/// `prefix` tokens unrotated.
+///
+/// Used by: SAM 3D Body (`backbone.rs`) and Depth Pro 2
+/// (`depth_pro_2/trunk.rs`), whose DINOv3 trunks share this rotation but
+/// build their own tables.
 pub fn apply_rope(
     q: &MlxArray,
     k: &MlxArray,
@@ -84,19 +90,19 @@ pub fn apply_rope(
     let dims = mx::array_shape(q);
     ensure!(
         dims.len() == 4 && dims.iter().all(|&n| n > 0) && dims[3] % 2 == 0,
-        "Body RoPE expects positive BHND with even D"
+        "SAM 3D Body / Depth Pro 2 RoPE expects positive BHND with even D"
     );
     shape(k, &dims, "RoPE key")?;
     ensure!(
         prefix < dims[2] as usize,
-        "Body RoPE prefix consumes all tokens"
+        "SAM 3D Body / Depth Pro 2 RoPE prefix consumes all tokens"
     );
     let table_shape = [dims[2] - prefix as i32, dims[3]];
     shape(sin, &table_shape, "RoPE sine")?;
     shape(cos, &table_shape, "RoPE cosine")?;
     ensure!(
         mx::array_dtype(sin) == mx::dtype::FLOAT32 && mx::array_dtype(cos) == mx::dtype::FLOAT32,
-        "Body RoPE tables must be F32"
+        "SAM 3D Body / Depth Pro 2 RoPE tables must be F32"
     );
     let sin = mx::reshape(sin, &[1, 1, table_shape[0], table_shape[1]]);
     let cos = mx::reshape(cos, &[1, 1, table_shape[0], table_shape[1]]);

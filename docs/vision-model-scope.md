@@ -64,6 +64,7 @@ family below is now implemented through one of those native runtimes.
 | `dinov2` | `dinov2` or `dinov2_with_registers` | `lablup/mlxcel#2350` | Native `mlxcel predict` feature tensors and metadata. |
 | `sapiens2` | `sapiens2` | `lablup/mlxcel#2371` | Native pose, segmentation, normal, pointmap, matting, and backbone prediction. |
 | `video_depth_anything` | `video_depth_anything` | `lablup/mlxcel#2352` | Native still-image and temporal depth prediction. |
+| `depth_pro_2` | `depth_pro_2` | `lablup/mlxcel#3226` | Native metric depth with focal-length estimation for still images and buffered or streamed video. |
 | `moge3` | `moge3` | `lablup/mlxcel#2355` | Native monocular geometry, depth, normal, validity, and intrinsics prediction. |
 | `sam3` | `sam3_video` or `sam3` | `lablup/mlxcel#2429` | Native `mlxcel predict` detector, instance masks and memory tracker with text or pixel-box prompts. |
 | `sam3_1` | `sam3.1_video` or `sam3.1` | `lablup/mlxcel#2430` | Same as `sam3`, plus Object Multiplex tracking of up to 16 objects per pass. The video checkpoint contains a `sam3.1` detector sub-config and shares most components with `sam3`. |
