@@ -44,7 +44,7 @@ impl Default for GptJConfig {
             n_head: 16,
             n_layer: 28,
             n_positions: 2048,
-            rotary_dim: None,
+            rotary_dim: Some(64),
             layer_norm_epsilon: 1e-5,
             vocab_size: 50400,
             eos_token_id: Some(EosTokenId::Single(50256)),

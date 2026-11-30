@@ -183,25 +183,31 @@ fn missing_output_bias_is_a_load_error() {
 }
 
 #[test]
-fn missing_and_null_rotary_dim_rotate_the_full_head() {
+fn omitted_rotary_dim_defaults_to_64() {
     let mut implicit = config();
     implicit.as_object_mut().unwrap().remove("rotary_dim");
+    implicit["n_embd"] = 256.into();
+    let args: ModelArgs = serde_json::from_value(implicit).unwrap();
+    assert_eq!(args.rotary_dim, Some(64));
+    args.validate().unwrap();
+}
+
+#[test]
+fn null_rotary_dim_rotates_the_full_head() {
     let mut null = config();
     null["rotary_dim"] = serde_json::Value::Null;
-    for cfg in [implicit, null] {
-        let args: ModelArgs = serde_json::from_value(cfg).unwrap();
-        let model = GptJModel::from_weights(&weights(), &args).unwrap();
-        let mut caches = model.make_caches();
-        let ids = from_slice_i32(&[3, 3], &[1, 2]);
-        let _ = model.forward(&ids, &mut caches, None);
-        let keys = caches[0].keys.as_ref().unwrap();
-        let values = caches[0].values.as_ref().unwrap();
-        let k6 = element(keys, &[0, 0, 1, 6]);
-        let v6 = element(values, &[0, 0, 1, 6]);
-        let v7 = element(values, &[0, 0, 1, 7]);
-        let (sin, cos) = 0.001_f32.sin_cos();
-        assert!((k6 - (v6 * cos - v7 * sin)).abs() < 1e-5);
-    }
+    let args: ModelArgs = serde_json::from_value(null).unwrap();
+    let model = GptJModel::from_weights(&weights(), &args).unwrap();
+    let mut caches = model.make_caches();
+    let ids = from_slice_i32(&[3, 3], &[1, 2]);
+    let _ = model.forward(&ids, &mut caches, None);
+    let keys = caches[0].keys.as_ref().unwrap();
+    let values = caches[0].values.as_ref().unwrap();
+    let k6 = element(keys, &[0, 0, 1, 6]);
+    let v6 = element(values, &[0, 0, 1, 6]);
+    let v7 = element(values, &[0, 0, 1, 7]);
+    let (sin, cos) = 0.001_f32.sin_cos();
+    assert!((k6 - (v6 * cos - v7 * sin)).abs() < 1e-5);
 }
 
 #[test]
