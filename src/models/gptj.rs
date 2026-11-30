@@ -293,6 +293,20 @@ impl GptJModel {
         })
     }
 
+    fn embed(&self, ids: &MlxArray) -> UniquePtr<MlxArray> {
+        let x = self.wte.forward(ids);
+        // MXFP4 embedding lookup returns bf16, but an fp32 affine norm
+        // promotes the reference block (including its residual) to fp32.
+        // CUDA's bf16-preserving promotion table otherwise rounds every block.
+        if mlxcel_core::array_dtype(&x) == mlxcel_core::dtype::BFLOAT16
+            && mlxcel_core::array_dtype(&self.blocks[0].ln_1.weight) == mlxcel_core::dtype::FLOAT32
+        {
+            mlxcel_core::astype(&x, mlxcel_core::dtype::FLOAT32)
+        } else {
+            x
+        }
+    }
+
     fn forward_rows(
         &self,
         ids: &MlxArray,
@@ -300,7 +314,7 @@ impl GptJModel {
         mask: Option<&MlxArray>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
-        let mut x = self.wte.forward(ids);
+        let mut x = self.embed(ids);
         for (idx, block) in self.blocks.iter().enumerate() {
             x = block.forward(&x, &mut caches[idx], mask);
         }
@@ -357,7 +371,7 @@ impl LanguageModel for GptJModel {
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         route_batched_decode(self, ids, batch_caches, |batch_caches| {
-            let mut x = self.wte.forward(ids);
+            let mut x = self.embed(ids);
             let len = mlxcel_core::array_shape(ids)[1];
             for (idx, block) in self.blocks.iter().enumerate() {
                 let mut caches =

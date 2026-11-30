@@ -101,6 +101,26 @@ fn normalize(input: &[f32]) -> Vec<f32> {
 }
 
 #[test]
+fn bf16_embeddings_promote_to_fp32_for_fp32_affine_norm() {
+    let mut mixed = weights();
+    let key = "model.wte.weight";
+    let bf16 = mlxcel_core::astype(&mixed[key], mlxcel_core::dtype::BFLOAT16);
+    mixed.insert(key.into(), bf16);
+    let model = GptJModel::from_weights(&mixed, &args()).unwrap();
+    let ids = from_slice_i32(&[2], &[1, 1]);
+    let logits = model.forward(&ids, &mut model.make_caches(), None);
+    let control = GptJModel::from_weights(&weights(), &args()).unwrap();
+    let expected = control.forward(&ids, &mut control.make_caches(), None);
+    assert_eq!(
+        mlxcel_core::array_dtype(&logits),
+        mlxcel_core::dtype::FLOAT32
+    );
+    for i in 0..WIDTH as i32 {
+        assert_eq!(element(&logits, &[0, 0, i]), element(&expected, &[0, 0, i]));
+    }
+}
+
+#[test]
 fn both_branches_read_the_affine_output_of_the_only_layer_norm() {
     let model = GptJModel::from_weights(&weights(), &args()).unwrap();
     let ids = from_slice_i32(&[2], &[1, 1]);
