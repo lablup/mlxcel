@@ -227,6 +227,11 @@ pub(crate) fn trusted_hub_file(hub: &Path, file: &Path) -> Result<PathBuf, Refus
 /// Report a refused snapshot once per path per process, so a server that
 /// resolves the same model repeatedly does not repeat the warning.
 pub(super) fn warn_refused(snapshot: &Path, refusal: &Refusal) {
+    warn_once(snapshot, || refusal_warning(snapshot, refusal));
+}
+
+/// Print `message()` as a warning the first time `key` is seen.
+fn warn_once(key: &Path, message: impl FnOnce() -> String) {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
 
@@ -234,10 +239,108 @@ pub(super) fn warn_refused(snapshot: &Path, refusal: &Refusal) {
     let first = WARNED
         .get_or_init(|| Mutex::new(HashSet::new()))
         .lock()
-        .map(|mut seen| seen.insert(snapshot.to_path_buf()))
+        .map(|mut seen| seen.insert(key.to_path_buf()))
         .unwrap_or(true);
     if first {
-        eprintln!("[mlxcel] warning: {}", refusal_warning(snapshot, refusal));
+        eprintln!("[mlxcel] warning: {}", message());
+    }
+}
+
+/// Read `filename` of the Hub model `repo_id` through `hf_hub`'s own cache,
+/// gated by the same ownership rule as [`trusted_snapshot`].
+///
+/// The cache is the one `hf_hub::api::sync::Api::new()` uses,
+/// `$HOME/.cache/huggingface/hub` (it ignores `HF_HOME` and `HF_HUB_CACHE`),
+/// made explicit so the directory checked is the directory read. When the
+/// cached copy fails the check, the file is fetched again into a private
+/// temporary cache that is removed afterwards, so the caller still gets the
+/// file and never one another account could have planted. Used for the
+/// moondream2 starmie tokenizer, which the loader fetches by repo id.
+pub(crate) fn trusted_hub_file_bytes(repo_id: &str, filename: &str) -> anyhow::Result<Vec<u8>> {
+    let hub = dirs::home_dir().map(|home| home.join(".cache").join("huggingface").join("hub"));
+    hub_file_bytes_with(hub.as_deref(), |cache_dir| {
+        let api =
+            hf_hub::api::sync::ApiBuilder::from_cache(hf_hub::Cache::new(cache_dir.to_path_buf()))
+                .build()
+                .map_err(|err| anyhow::anyhow!("Failed to initialize Hugging Face API: {err}"))?;
+        api.model(repo_id.to_string())
+            .get(filename)
+            .map_err(|err| anyhow::anyhow!("Failed to download {filename} from {repo_id}: {err}"))
+    })
+}
+
+/// [`trusted_hub_file_bytes`] with the fetch injected: `fetch(cache_dir)`
+/// returns the file's path inside the hub cache `cache_dir`, reusing a cached
+/// copy or downloading one.
+pub(super) fn hub_file_bytes_with(
+    hub: Option<&Path>,
+    fetch: impl Fn(&Path) -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<Vec<u8>> {
+    use anyhow::Context;
+
+    if let Some(hub) = hub {
+        let path = fetch(hub)?;
+        match trusted_hub_file(hub, &path) {
+            Ok(canonical) => {
+                return std::fs::read(&canonical)
+                    .with_context(|| format!("Failed to read {}", canonical.display()));
+            }
+            Err(refusal) => warn_once(&path, || {
+                let fix = refusal
+                    .fix()
+                    .map(|fix| format!(" To keep it cached, {fix}."))
+                    .unwrap_or_default();
+                format!(
+                    "not reusing {} from the HuggingFace cache: {refusal}. Another account \
+                     could have placed or changed it; fetching it into a private temporary \
+                     directory instead.{fix}",
+                    path.display()
+                )
+            }),
+        }
+    }
+    let tmp = PrivateTempDir::new().context("Failed to create a private temporary directory")?;
+    let path = fetch(&tmp.0.join("hub"))?;
+    std::fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))
+}
+
+/// A directory only the current user can access, created exclusively under
+/// the system temporary directory and removed on drop.
+struct PrivateTempDir(PathBuf);
+
+impl PrivateTempDir {
+    fn new() -> std::io::Result<Self> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for attempt in 0..16u32 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.subsec_nanos())
+                .unwrap_or(0);
+            let path = base.join(format!("mlxcel-hf-{pid}-{nanos:08x}-{attempt}"));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            // A plain mkdir fails on any existing name, a symlink included.
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "no unused temporary directory name",
+        ))
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

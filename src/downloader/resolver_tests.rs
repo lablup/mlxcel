@@ -81,6 +81,7 @@ fn chmod(path: &Path, mode: u32) {
 }
 
 /// Probe `store::hf_cache_snapshot` with `HF_HUB_CACHE` pointed at `hub`.
+#[cfg(unix)]
 fn hf_snapshot_in(hub: &Path, repo_id: &str, revision: Option<&str>) -> Option<PathBuf> {
     let _guard = env_lock();
     let prev_hf_cache = std::env::var("HF_HUB_CACHE").ok();

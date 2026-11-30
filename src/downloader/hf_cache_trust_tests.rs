@@ -331,3 +331,45 @@ fn advice_matches_the_refusal() {
     assert!(!warning.contains("chmod"), "{warning}");
     assert!(warning.contains("HF_HUB_CACHE"), "{warning}");
 }
+
+/// The starmie tokenizer path: a cached file that passes is read in place; one
+/// that fails is fetched again into a private temporary cache, never read.
+#[test]
+fn hub_file_bytes_reads_a_trusted_copy_and_refetches_an_untrusted_one() {
+    let tmp = private_tempdir();
+    let (repo, snap) = make_repo(tmp.path());
+    let cached = snap.join("config.json");
+    let fetched_into = std::cell::RefCell::new(Vec::<PathBuf>::new());
+    let fetch = |cache_dir: &Path| -> anyhow::Result<PathBuf> {
+        fetched_into.borrow_mut().push(cache_dir.to_path_buf());
+        if cache_dir == tmp.path() {
+            return Ok(cached.clone());
+        }
+        // A fresh download into the private temporary cache.
+        let file = cache_dir.join("fresh.json");
+        fs::create_dir_all(cache_dir).unwrap();
+        fs::write(&file, b"fresh").unwrap();
+        Ok(file)
+    };
+
+    assert_eq!(hub_file_bytes_with(Some(tmp.path()), fetch).unwrap(), b"{}");
+    assert_eq!(fetched_into.borrow().len(), 1);
+
+    fs::write(repo.join("blobs").join("deadbeef"), b"planted").unwrap();
+    chmod(&repo.join("blobs").join("deadbeef"), 0o666);
+    fetched_into.borrow_mut().clear();
+    assert_eq!(
+        hub_file_bytes_with(Some(tmp.path()), fetch).unwrap(),
+        b"fresh"
+    );
+    let dirs = fetched_into.borrow();
+    assert_eq!(dirs.len(), 2);
+    // The refetch went to a private directory that is gone afterwards.
+    let private = dirs[1].parent().unwrap();
+    assert!(
+        private.starts_with(std::env::temp_dir()),
+        "{}",
+        private.display()
+    );
+    assert!(!private.exists(), "{}", private.display());
+}
