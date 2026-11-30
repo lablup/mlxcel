@@ -2993,8 +2993,9 @@ impl UnifiedLinear {
     /// loaded with; a dense one by its last axis. `label` is the tensor
     /// prefix, and the error names `{label}.weight` and both widths.
     ///
-    /// Used by: Flint, Raon1Mini (every RDA, MLA, MLP, shared expert and `lm_head`
-    ///          projection)
+    /// Used by: Flint, Raon1Mini (every RDA, MLA, MLP, shared expert and
+    ///          `lm_head` projection), Raon1Nano (the same RDA and MLA
+    ///          projections, its SiLU MLP and per-layer embedding projections)
     pub fn check_input_width(&self, label: &str, in_features: usize) -> Result<(), String> {
         match self {
             Self::Quantized { weight, .. } => {

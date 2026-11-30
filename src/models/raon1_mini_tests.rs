@@ -23,11 +23,11 @@ use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
 pub(super) const VOCAB: usize = 32;
 pub(super) const HIDDEN: usize = 32;
-const STREAMS: usize = 4;
+pub(super) const STREAMS: usize = 4;
 pub(super) const RDA_HEADS: usize = 2;
 pub(super) const RDA_DIM: usize = 32;
 pub(super) const KERNEL: usize = 4;
-const DECAY_RANK: usize = 8;
+pub(super) const DECAY_RANK: usize = 8;
 pub(super) const MLA_HEADS: usize = 2;
 pub(super) const Q_LORA: usize = 16;
 pub(super) const KV_LORA: usize = 16;
@@ -36,7 +36,7 @@ pub(super) const ROPE: usize = 4;
 pub(super) const V_HEAD: usize = 8;
 pub(super) const EXPERTS: usize = 4;
 pub(super) const MOE_INTER: usize = 32;
-const DENSE_INTER: usize = 48;
+pub(super) const DENSE_INTER: usize = 48;
 
 /// Layers 0, 1, 3 are RDA (1-based 1, 2, 4), layer 2 is MLA; layer 0 is dense.
 pub(super) fn tiny_config() -> Raon1MiniConfig {
@@ -117,7 +117,7 @@ impl Fixture {
         );
     }
 
-    fn site(&mut self, p: &str) {
+    pub(super) fn site(&mut self, p: &str) {
         let w = STREAMS * HIDDEN;
         self.f32(&format!("{p}.phi_pre"), &[STREAMS, w], 0.2, 0.0);
         self.f32(&format!("{p}.phi_post"), &[STREAMS, w], 0.2, 0.0);
@@ -130,7 +130,7 @@ impl Fixture {
         self.f32(&format!("{p}.res.b_z"), &[9], 0.5, 0.0);
     }
 
-    fn rda(&mut self, p: &str, torch_conv_layout: bool) {
+    pub(super) fn rda(&mut self, p: &str, torch_conv_layout: bool) {
         let proj = RDA_HEADS * RDA_DIM;
         for leaf in ["q_proj", "k_proj", "v_proj", "g_proj"] {
             self.f32(&format!("{p}.{leaf}.weight"), &[proj, HIDDEN], 0.6, 0.0);
@@ -209,7 +209,7 @@ impl Fixture {
         );
     }
 
-    fn mlp(&mut self, p: &str, inter: usize) {
+    pub(super) fn mlp(&mut self, p: &str, inter: usize) {
         self.f32(&format!("{p}.gate_proj.weight"), &[inter, HIDDEN], 0.5, 0.0);
         self.f32(&format!("{p}.up_proj.weight"), &[inter, HIDDEN], 0.5, 0.0);
         self.f32(&format!("{p}.down_proj.weight"), &[HIDDEN, inter], 0.4, 0.0);
@@ -308,7 +308,7 @@ pub(super) fn ids(rows: &[&[i32]]) -> UniquePtr<MlxArray> {
 }
 
 /// Row `b`, positions `from..to` of `[B, L, V]` logits.
-fn rows_of(logits: &MlxArray, b: usize, from: usize, to: usize) -> Vec<f32> {
+pub(super) fn rows_of(logits: &MlxArray, b: usize, from: usize, to: usize) -> Vec<f32> {
     let shape = mlxcel_core::array_shape(logits);
     let v = shape[2] as usize;
     let all = values(logits);
@@ -316,7 +316,7 @@ fn rows_of(logits: &MlxArray, b: usize, from: usize, to: usize) -> Vec<f32> {
     all[base + from * v..base + to * v].to_vec()
 }
 
-fn assert_close(got: &[f32], want: &[f32], tol: f32, what: &str) {
+pub(super) fn assert_close(got: &[f32], want: &[f32], tol: f32, what: &str) {
     assert_eq!(got.len(), want.len(), "{what}: length");
     let worst = got
         .iter()

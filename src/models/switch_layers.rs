@@ -1242,8 +1242,8 @@ fn refuse_unstacked_expert_sidecars(
 /// scales or any other ratio, which the caller leaves on the affine path to
 /// refuse.
 ///
-/// Used by: [`resolve_mode`], and Raon1Mini's dense linears and `lm_head`
-/// (`raon1_mini_quant::linear`)
+/// Used by: [`resolve_mode`], and Raon1Mini's and Raon1Nano's dense linears
+/// and `lm_head` (`raon1_mini_quant::linear`)
 pub(crate) fn infer_block_float_layout(
     weight: &MlxArray,
     scales: &MlxArray,

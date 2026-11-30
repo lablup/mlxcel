@@ -34,6 +34,13 @@
 //! (`raon1_mini_effort.rs`). Alpha 0 (`max`, or a config without the block)
 //! skips the add, which is the steering-free model bit for bit.
 //!
+//! Raon-1 nano (#3438) runs on this model too: a `raon1_nano` config
+//! ([`RaonFamily::Nano`]) builds a dense SiLU MLP in every layer, the
+//! per-layer embeddings of `raon1_nano.rs` (computed once per forward by
+//! [`Raon1MiniModel::embed`], added after each layer's MLP site) and a head
+//! tied to `embed_tokens`; the residual, mixers, caches and serving paths are
+//! shared.
+//!
 //! Reference: https://huggingface.co/KRAFTON/Raon-1-mini/blob/6691a076/modeling_raon1_mini.py
 
 use super::kimi_k3::{KimiK3MLAAttention, NopeMlaSpec};
@@ -41,12 +48,13 @@ use super::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
 use super::raon_mhc::{self, RaonMhc};
 use super::raon_rda::{RaonDeltaAttention, RaonDeltaCache, RdaSpec};
 use super::raon1_mini_moe::{MoeSpec, RaonMoe, RaonSituMlp};
+use super::raon1_nano::{RaonPerLayerInputGate, RaonPerLayerInputs, RaonSiluMlp};
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use std::path::Path;
 
-pub use super::raon1_mini_config::Raon1MiniConfig;
+pub use super::raon1_mini_config::{Raon1MiniConfig, RaonFamily};
 
 #[path = "raon1_mini_lm.rs"]
 mod lm;
@@ -120,6 +128,8 @@ enum Mixer {
 enum Ffn {
     Dense(RaonSituMlp),
     Moe(RaonMoe),
+    /// Raon-1 nano's SiLU MLP (every layer).
+    Silu(RaonSiluMlp),
 }
 
 impl Ffn {
@@ -128,6 +138,7 @@ impl Ffn {
     fn forward(&self, x: &MlxArray, steer: Option<&MlxArray>) -> UniquePtr<MlxArray> {
         match (self, steer) {
             (Ffn::Dense(mlp), _) => mlp.forward(x),
+            (Ffn::Silu(mlp), _) => mlp.forward(x),
             (Ffn::Moe(moe), Some(alpha)) => moe.steer(moe.forward(x), alpha),
             (Ffn::Moe(moe), None) => moe.forward(x),
         }
@@ -143,9 +154,12 @@ pub(crate) struct Raon1MiniDecoderLayer {
     post_attention_layernorm: RMSNorm,
     attn_mhc: RaonMhc,
     mlp_mhc: RaonMhc,
+    /// Raon-1 nano's layer-level per-layer input, after the MLP site.
+    ple_gate: Option<RaonPerLayerInputGate>,
     /// Whether single-position steps take the compiled mHC site graphs
     /// (`MLXCEL_RAON_DECODE_FUSION`, issue #3458).
     compiled_mhc: bool,
+    family: RaonFamily,
 }
 
 impl Raon1MiniDecoderLayer {
@@ -155,8 +169,9 @@ impl Raon1MiniDecoderLayer {
         cache: &mut Raon1MiniLayerCache,
         masks: &StepMasks,
         steer: Option<&MlxArray>,
+        per_layer: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.forward_with_mixer(streams, steer, |mixer, x| match (mixer, cache) {
+        self.forward_with_mixer(streams, steer, per_layer, |mixer, x| match (mixer, cache) {
             (Mixer::Rda(attn), Raon1MiniLayerCache::Delta(c)) => {
                 attn.forward(x, c, masks.token_mask.as_deref())
             }
@@ -164,20 +179,24 @@ impl Raon1MiniDecoderLayer {
                 attn.forward(x, masks.mla_mask.as_deref(), c)
             }
             _ => panic!(
-                "raon1_mini: cache kind mismatch at layer {}",
+                "{}: cache kind mismatch at layer {}",
+                self.family.model_type(),
                 self.layer_idx
             ),
         })
     }
 
     /// Both mHC sites and the FFN around `mixer`, which runs the token
-    /// mixer (RDA or MLA) on the normalized branch input `x`. The single
-    /// sequence forward and the native batched decode differ only there.
-    /// `steer` is the per-row alpha (`None`: every row at 0).
+    /// mixer (RDA or MLA) on the normalized branch input `x`, then nano's
+    /// per-layer input. The single sequence forward and the native batched
+    /// decode differ only in the mixer. `steer` is the per-row alpha (`None`:
+    /// every row at 0); `per_layer` the model-level `[B, L, layers, d]` PLE
+    /// of [`Raon1MiniModel::embed`] (`None` on mini).
     fn forward_with_mixer(
         &self,
         streams: &MlxArray,
         steer: Option<&MlxArray>,
+        per_layer: Option<&MlxArray>,
         mixer: impl FnOnce(&Mixer, &MlxArray) -> UniquePtr<MlxArray>,
     ) -> UniquePtr<MlxArray> {
         let compiled = self.compiled_mhc;
@@ -189,7 +208,16 @@ impl Raon1MiniDecoderLayer {
         let y = self
             .ffn
             .forward(&self.post_attention_layernorm.forward(&x), steer);
-        self.mlp_mhc.leave(&streams, &y, &site)
+        let streams = self.mlp_mhc.leave(&streams, &y, &site);
+        match (&self.ple_gate, per_layer) {
+            (Some(gate), Some(per_layer)) => gate.forward(&streams, per_layer),
+            (None, _) => streams,
+            (Some(_), None) => panic!(
+                "{}: layer {} needs the per-layer inputs of its forward",
+                self.family.model_type(),
+                self.layer_idx
+            ),
+        }
     }
 
     fn from_weights(
@@ -199,6 +227,7 @@ impl Raon1MiniDecoderLayer {
         act_dtype: i32,
     ) -> Result<Self, String> {
         let prefix = format!("model.layers.{layer_idx}");
+        let family = config.family();
         let is_rda = config.is_rda_layer(layer_idx);
         let attn_prefix = format!("{prefix}.self_attn");
         let (group_size, bits) = config.dense_quant();
@@ -231,7 +260,7 @@ impl Raon1MiniDecoderLayer {
                 latent_norm_eps: config.mla_latent_norm_eps,
                 group_size,
                 bits,
-                family: "raon1_mini",
+                family: family.model_type(),
             };
             let mla = KimiK3MLAAttention::from_spec(weights, &spec, &attn_prefix)?;
             mla.check_input_widths(&spec, &attn_prefix)?;
@@ -261,6 +290,14 @@ impl Raon1MiniDecoderLayer {
                 config.moe_intermediate_size * config.num_shared_experts,
             )?;
             Ffn::Moe(moe)
+        } else if family == RaonFamily::Nano {
+            Ffn::Silu(RaonSiluMlp::from_weights(
+                weights,
+                &format!("{prefix}.mlp"),
+                config.hidden_size,
+                config.intermediate_size,
+                config.dense_quant(),
+            )?)
         } else {
             let mlp_prefix = format!("{prefix}.mlp");
             let mlp = RaonSituMlp::from_weights(
@@ -300,13 +337,44 @@ impl Raon1MiniDecoderLayer {
             post_attention_layernorm: norm("post_attention_layernorm")?,
             attn_mhc: site("self_attn_raon_mhc")?,
             mlp_mhc: site("mlp_raon_mhc")?,
+            ple_gate: (config.per_layer_embedding_dim > 0)
+                .then(|| RaonPerLayerInputGate::from_weights(weights, config, layer_idx))
+                .transpose()?,
             compiled_mhc: raon_mhc::DecodeFusion::from_env().mhc,
+            family,
         })
     }
 }
 
+/// The token table (or nano's per-layer table) as the config shapes it:
+/// `rows` rows of `width` (a quantized table's width is its dequantized
+/// one), so a lookup bounded by `vocab_size` stays inside the table and a
+/// wrong width fails by name instead of in the first reshape or norm.
+///
+/// Used by: Raon1Mini (a quantized `embed_tokens`), Raon1Nano
+/// (`per_layer_inputs.table`, `raon1_nano.rs`)
+pub(crate) fn check_embedding_table(
+    table: &UnifiedEmbedding,
+    key: &str,
+    rows: usize,
+    width: usize,
+    width_field: &str,
+) -> Result<(), String> {
+    let got =
+        super::gpt2::validate_embedding_table(table, key, rows, "vocab_size", width, width_field)?;
+    if got != rows {
+        return Err(format!(
+            "{key}.weight has {got} rows, expected vocab_size {rows}"
+        ));
+    }
+    Ok(())
+}
+
 pub struct Raon1MiniModel {
     pub embed_tokens: UnifiedEmbedding,
+    /// Raon-1 nano's model-level per-layer inputs.
+    per_layer_inputs: Option<RaonPerLayerInputs>,
+    family: RaonFamily,
     layers: Vec<Raon1MiniDecoderLayer>,
     norm: RMSNorm,
     lm_head: Option<UnifiedLinear>,
@@ -324,15 +392,27 @@ impl Raon1MiniModel {
         let config_str = std::fs::read_to_string(model_dir.join("config.json"))
             .map_err(|e| format!("Failed to read config.json: {e}"))?;
         let config = Raon1MiniConfig::from_json_str(&config_str)?;
-        tracing::info!(
-            "[Raon1Mini] {} layers ({} RDA, {} MLA), {} experts top-{}, {} mHC streams",
-            config.num_hidden_layers,
-            config.num_hidden_layers - config.mla_layer_indices().len(),
-            config.mla_layer_indices().len(),
-            config.num_experts,
-            config.num_experts_per_token,
-            config.raon_mhc_streams
-        );
+        match config.family() {
+            RaonFamily::Mini => tracing::info!(
+                "[Raon1Mini] {} layers ({} RDA, {} MLA), {} experts top-{}, {} mHC streams",
+                config.num_hidden_layers,
+                config.num_hidden_layers - config.mla_layer_indices().len(),
+                config.mla_layer_indices().len(),
+                config.num_experts,
+                config.num_experts_per_token,
+                config.raon_mhc_streams
+            ),
+            RaonFamily::Nano => tracing::info!(
+                "[Raon1Nano] {} layers ({} RDA, {} MLA), dense SiLU MLP {}, per-layer \
+                 embeddings {}, {} mHC streams",
+                config.num_hidden_layers,
+                config.num_hidden_layers - config.mla_layer_indices().len(),
+                config.mla_layer_indices().len(),
+                config.intermediate_size,
+                config.per_layer_embedding_dim,
+                config.raon_mhc_streams
+            ),
+        }
         let weights = crate::models::load_text_weights(model_dir, None)?;
         let weights = Self::sanitize_weights(weights, &config)?;
         let mut model = Self::from_weights(&weights, &config)?;
@@ -343,11 +423,15 @@ impl Raon1MiniModel {
         Ok((model, config))
     }
 
-    /// See `raon1_mini_sanitize.rs`. Idempotent.
+    /// See `raon1_mini_sanitize.rs` (and `raon1_nano_sanitize.rs` first for
+    /// a nano checkpoint). Idempotent.
     pub fn sanitize_weights(
-        weights: WeightMap,
+        mut weights: WeightMap,
         config: &Raon1MiniConfig,
     ) -> Result<WeightMap, String> {
+        if config.family() == RaonFamily::Nano {
+            super::raon1_nano_sanitize::sanitize_nano(&mut weights, config);
+        }
         super::raon1_mini_sanitize::sanitize_weights(weights, config)
     }
 
@@ -365,19 +449,41 @@ impl Raon1MiniModel {
 
     pub fn from_weights(weights: &WeightMap, config: &Raon1MiniConfig) -> Result<Self, String> {
         config.validate()?;
+        let family = config.family();
         let embed_key = "model.embed_tokens.weight";
         let embed = weights
             .get(embed_key)
             .ok_or_else(|| format!("Missing weight: {embed_key}"))?;
-        let shape = mlxcel_core::array_shape(embed);
-        if shape != [config.vocab_size as i32, config.hidden_size as i32] {
-            return Err(format!(
-                "{embed_key}: expected [vocab_size {}, hidden_size {}], got {shape:?}",
-                config.vocab_size, config.hidden_size
-            ));
-        }
-        let act_dtype = mlxcel_core::array_dtype(embed);
-        let embed_tokens = UnifiedEmbedding::from_weights(weights, "model.embed_tokens", 64, 4)?;
+        let (group_size, bits) = config.embedding_quant();
+        let embed_tokens =
+            UnifiedEmbedding::from_weights(weights, "model.embed_tokens", group_size, bits)?;
+        // A quantized table (the nano MLX export's) is checked at its
+        // dequantized width and computes in the dtype of its scales.
+        let act_dtype = match embed_tokens.quantized() {
+            Some(q) => {
+                check_embedding_table(
+                    &embed_tokens,
+                    "model.embed_tokens",
+                    config.vocab_size,
+                    config.hidden_size,
+                    "hidden_size",
+                )?;
+                mlxcel_core::array_dtype(&q.scales)
+            }
+            None => {
+                let shape = mlxcel_core::array_shape(embed);
+                if shape != [config.vocab_size as i32, config.hidden_size as i32] {
+                    return Err(format!(
+                        "{embed_key}: expected [vocab_size {}, hidden_size {}], got {shape:?}",
+                        config.vocab_size, config.hidden_size
+                    ));
+                }
+                mlxcel_core::array_dtype(embed)
+            }
+        };
+        let per_layer_inputs = (config.per_layer_embedding_dim > 0)
+            .then(|| RaonPerLayerInputs::from_weights(weights, config))
+            .transpose()?;
         let layers = (0..config.num_hidden_layers)
             .map(|i| Raon1MiniDecoderLayer::from_weights(weights, config, i, act_dtype))
             .collect::<Result<Vec<_>, _>>()?;
@@ -385,8 +491,20 @@ impl Raon1MiniModel {
             .get("model.norm.weight")
             .ok_or_else(|| "Missing weight: model.norm.weight".to_string())?;
         let lm_head = if weights.contains_key("lm_head.weight") {
-            let head = super::raon1_mini_quant::linear(weights, "lm_head")?;
-            head.check_input_width("lm_head", config.hidden_size)?;
+            let head = match family {
+                RaonFamily::Mini => {
+                    let head = super::raon1_mini_quant::linear(weights, "lm_head")?;
+                    head.check_input_width("lm_head", config.hidden_size)?;
+                    head
+                }
+                RaonFamily::Nano => super::raon1_nano::checked_linear(
+                    weights,
+                    "lm_head",
+                    config.vocab_size,
+                    config.hidden_size,
+                    config.dense_quant(),
+                )?,
+            };
             Some(head)
         } else if config.tie_word_embeddings {
             None
@@ -397,6 +515,8 @@ impl Raon1MiniModel {
         let internal = make_layer_caches(&layers, &kv_cache_layer_modes);
         Ok(Self {
             embed_tokens,
+            per_layer_inputs,
+            family,
             layers,
             norm: RMSNorm::new(mlxcel_core::copy(norm), config.rms_norm_eps),
             lm_head,
@@ -411,6 +531,27 @@ impl Raon1MiniModel {
 
     pub fn activation_dtype(&self) -> i32 {
         self.act_dtype
+    }
+
+    /// Raon-1 mini or nano.
+    pub fn family(&self) -> RaonFamily {
+        self.family
+    }
+
+    /// Token embeddings `[B, L, hidden]` and, on Raon-1 nano, the model-level
+    /// per-layer inputs `[B, L, layers, d]` every layer reads its slice of.
+    /// Every forward path embeds through here, as the per-layer inputs need
+    /// the token ids.
+    pub(crate) fn embed(
+        &self,
+        input_ids: &MlxArray,
+    ) -> (UniquePtr<MlxArray>, Option<UniquePtr<MlxArray>>) {
+        let h = self.embed_tokens.forward(input_ids);
+        let per_layer = self
+            .per_layer_inputs
+            .as_ref()
+            .map(|p| p.forward(input_ids, &h));
+        (h, per_layer)
     }
 
     pub fn make_layer_caches(&self) -> Vec<Raon1MiniLayerCache> {
@@ -437,15 +578,15 @@ impl Raon1MiniModel {
         };
         let rows = mlxcel_core::array_shape(input_ids)[0] as usize;
         let steer = self.steer_rows(&vec![self.effort.alpha(None); rows]);
-        let h = self.embed_tokens.forward(input_ids);
-        self.forward_hidden(h, caches, &masks, None, steer.as_deref())
+        self.forward_hidden(input_ids, caches, &masks, None, steer.as_deref())
     }
 
-    /// Decoder stack, stream reduction, final norm and head over embeddings
-    /// `h`, for every position (`row == None`) or only `row`.
+    /// Embeddings ([`Self::embed`]), decoder stack, stream reduction, final
+    /// norm and head over `input_ids`, for every position (`row == None`) or
+    /// only `row`.
     pub(crate) fn forward_hidden(
         &self,
-        h: UniquePtr<MlxArray>,
+        input_ids: &MlxArray,
         caches: &mut [Raon1MiniLayerCache],
         masks: &StepMasks,
         row: Option<usize>,
@@ -454,12 +595,14 @@ impl Raon1MiniModel {
         assert_eq!(
             caches.len(),
             self.layers.len(),
-            "raon1_mini: one cache per layer"
+            "{}: one cache per layer",
+            self.family.model_type()
         );
         let _rows = speculative::row_scope(false);
+        let (h, per_layer) = self.embed(input_ids);
         let mut streams = raon_mhc::expand_streams(&h, self.streams);
         for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
-            streams = layer.forward(&streams, cache, masks, steer);
+            streams = layer.forward(&streams, cache, masks, steer, per_layer.as_deref());
         }
         self.head(&streams, row)
     }
@@ -512,3 +655,7 @@ pub(crate) mod steering_tests;
 #[cfg(test)]
 #[path = "raon1_mini_export_tests.rs"]
 mod export_tests;
+
+#[cfg(test)]
+#[path = "raon1_nano_tests.rs"]
+mod nano_tests;

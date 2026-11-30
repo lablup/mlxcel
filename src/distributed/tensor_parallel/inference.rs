@@ -442,6 +442,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::KimiK3 | ModelType::KimiK3VLM => "kimi_k3",
         // Raon-1 mini is not TP-enabled; this arm keeps the dispatch table total.
         ModelType::Raon1Mini => "raon1_mini",
+        ModelType::Raon1Nano => "raon1_nano",
         // Kimi-VL / Kimi-VL 2.5 use a DeepSeek-V3-style MoE text backbone.
         ModelType::KimiVL | ModelType::KimiK25 => "deepseek_v3",
         ModelType::LongcatFlash | ModelType::LongcatFlashNgram => "longcat_flash",

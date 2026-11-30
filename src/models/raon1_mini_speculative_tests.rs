@@ -85,7 +85,13 @@ fn captured_features_are_tap_layer_streams_in_layer_then_stream_order() {
     let steer = model.steer_rows(&[model.reasoning_effort_alpha(None)]);
     let mut expected: Vec<Vec<f32>> = Vec::new();
     for (idx, (layer, cache)) in model.layers.iter().zip(plain.iter_mut()).enumerate() {
-        streams = layer.forward(&streams, cache, &StepMasks::default(), steer.as_deref());
+        streams = layer.forward(
+            &streams,
+            cache,
+            &StepMasks::default(),
+            steer.as_deref(),
+            None,
+        );
         if taps.contains(&idx) {
             expected.push(values(&streams)); // [1, n, STREAMS, HIDDEN]
         }

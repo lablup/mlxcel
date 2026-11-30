@@ -1102,7 +1102,8 @@ pub(crate) struct KimiK3MLAAttention {
 /// Geometry and options of one gated q-LoRA NoPE MLA layer, for a family
 /// that borrows [`KimiK3MLAAttention`] without a [`KimiK3TextConfig`].
 ///
-/// Used by: KimiK3 (through [`KimiK3MLAAttention::from_weights`]), Raon1Mini
+/// Used by: KimiK3 (through [`KimiK3MLAAttention::from_weights`]), Raon1Mini,
+/// Raon1Nano
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NopeMlaSpec {
     pub(crate) hidden_size: usize,
@@ -1127,7 +1128,8 @@ impl KimiK3MLAAttention {
     /// `num_attention_heads * v_head_dim`. `embed_q` / `unembed_out` are
     /// derived from `kv_b_proj` at sanitize and are not checked here.
     ///
-    /// Used by: Raon1Mini (`raon1_mini.rs`); Kimi K3 does not call it yet
+    /// Used by: Raon1Mini, Raon1Nano (`raon1_mini.rs`); Kimi K3 does not call
+    /// it yet
     pub(crate) fn check_input_widths(
         &self,
         spec: &NopeMlaSpec,
@@ -1171,8 +1173,8 @@ impl KimiK3MLAAttention {
     /// One decode token per row (`x` `[B, 1, hidden]`) against each row's
     /// own latent cache, which may differ in length.
     ///
-    /// Used by: KimiK3 (`forward_batched_attention`), Raon1Mini (native
-    /// batched decode, `raon1_mini_lm.rs`)
+    /// Used by: KimiK3 (`forward_batched_attention`), Raon1Mini and Raon1Nano
+    /// (native batched decode, `raon1_mini_lm.rs`)
     pub(crate) fn forward_batched_decode(
         &self,
         x: &MlxArray,
@@ -1475,7 +1477,7 @@ impl KimiK3MLAAttention {
 
     /// Load one layer from explicit geometry.
     ///
-    /// Used by: [`Self::from_weights`], Raon1Mini (`raon1_mini.rs`)
+    /// Used by: [`Self::from_weights`], Raon1Mini, Raon1Nano (`raon1_mini.rs`)
     pub(crate) fn from_spec(
         weights: &WeightMap,
         spec: &NopeMlaSpec,

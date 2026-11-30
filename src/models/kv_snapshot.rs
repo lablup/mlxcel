@@ -79,7 +79,8 @@ use mlxcel_core::{MlxArray, UniquePtr};
 /// `chunked` is not parameterized: Llama 4 is its only holder and it has no
 /// pre-existing spelling to preserve.
 ///
-/// Used by: Gemma 3, AFMoE, Kolibri-1, Gemma 4, Llama 4, Muse Glimmer, LFM3.
+/// Used by: Gemma 3, AFMoE, Kolibri-1, Gemma 4, Llama 4, Muse Glimmer, LFM3,
+/// Raon-1 mini and nano (`raon1_mini_snapshot.rs`, its MLA layers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KvSnapshotNames {
     /// Human-readable family label used in error messages, for example
