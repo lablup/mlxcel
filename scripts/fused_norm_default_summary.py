@@ -178,7 +178,8 @@ def summarize(a):
             writer.writerows(out_rows)
     if a.kept_out:
         with open(a.kept_out, "w", newline="") as fh:
-            fields = list(rows[0]) + ["kept"]
+            # The committed end-to-end.csv already carries a kept column; recompute it.
+            fields = [f for f in (list(rows[0]) if rows else []) if f != "kept"] + ["kept"]
             writer = csv.DictWriter(fh, fieldnames=fields, lineterminator="\n")
             writer.writeheader()
             for r in rows:
@@ -205,9 +206,3 @@ def print_digests(rows, model, kept, cells):
 def load_rows(path):
     with open(path, newline="") as fh:
         return list(csv.DictReader(fh))
-
-
-def load_rows(path):
-    with open(path, newline="") as fh:
-        return list(csv.DictReader(fh))
-

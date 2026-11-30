@@ -60,6 +60,7 @@ idle. A rerun of a dropped or partial round takes a new `--first-round`.
 The oxide experiment keeps its #2834 columns and its CI-job wait.
 """
 import argparse
+import contextlib
 import csv
 import json
 import math
@@ -146,7 +147,10 @@ def run_one(a, arm, cell, round_no, order):
     nvrm_start = host_state.gate.nvrm_counts()[1] if tracked(a) else 0
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                             env=env)
-    with host_state.Sampler(a.tag, a.max_load, proc) as sampler:
+    # The oxide experiment keeps main's run behavior: no 1 Hz host sampling.
+    sampler_ctx = (host_state.Sampler(a.tag, a.max_load, proc) if tracked(a)
+                   else contextlib.nullcontext())
+    with sampler_ctx as sampler:
         try:
             stdout, stderr = proc.communicate(timeout=a.run_timeout)
         except subprocess.TimeoutExpired:
