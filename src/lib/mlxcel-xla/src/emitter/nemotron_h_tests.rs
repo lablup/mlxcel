@@ -292,8 +292,15 @@ fn nemotron_h_moe_schedule_router_and_weight_schema() {
     assert!(graph.contains("stablehlo.logistic") || graph.contains("stablehlo.exponential"));
     assert!(graph.contains("stablehlo.maximum"), "relu2 maximum");
     assert!(
-        graph.contains("applies stablehlo.minimum across dimensions = [1]"),
+        graph.lines().any(
+            |l| l.contains("applies stablehlo.maximum across dimensions = [1]")
+                && l.contains("xi32>")
+        ),
         "sigmoid routing uses compiler-compatible first-index reductions"
+    );
+    assert!(
+        !graph.contains("applies stablehlo.minimum"),
+        "no signed i32 minimum reduction (CUDA pads it with -1 at 32+ lanes)"
     );
     assert!(
         !graph.contains(":2 = stablehlo.reduce("),

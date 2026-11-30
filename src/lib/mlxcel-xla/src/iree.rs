@@ -825,6 +825,44 @@ fn native_scale_dtype_check(model_dir: &Path, cfg: &RuntimeConfig) -> Result<(),
     }
 }
 
+/// The dtypes of the named checkpoint tensors (canonical or language-model
+/// wrapped name), from one pass over every shard's safetensors header. A name
+/// absent from every shard is absent from the map.
+fn checkpoint_tensor_dtypes(
+    model_dir: &Path,
+    wanted: &[String],
+) -> Result<std::collections::HashMap<String, Dtype>, String> {
+    let single = model_dir.join("model.safetensors");
+    let shards = if single.exists() {
+        vec![single]
+    } else {
+        checkpoint_candidate_shards(model_dir)?
+    };
+    let mut found: std::collections::HashMap<String, Dtype> = std::collections::HashMap::new();
+    for shard in shards {
+        let file =
+            File::open(&shard).map_err(|error| format!("open {}: {error}", shard.display()))?;
+        // Safety: the header is read-only for the lifetime of this scan.
+        let mmap = unsafe { Mmap::map(&file) }
+            .map_err(|error| format!("mmap {}: {error}", shard.display()))?;
+        let tensors = SafeTensors::deserialize(&mmap)
+            .map_err(|error| format!("parse {}: {error}", shard.display()))?;
+        for name in wanted {
+            if found.contains_key(name) {
+                continue;
+            }
+            let wrapped = language_model_tensor_name(name);
+            if let Some(t) = [name.as_str(), wrapped.as_str()]
+                .into_iter()
+                .find_map(|candidate| tensors.tensor(candidate).ok())
+            {
+                found.insert(name.clone(), t.dtype());
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// The element type of the affine `scales` / `biases` the packed path uploads
 /// raw (issue #603), read from the safetensors headers of every shard. `cfg`
 /// must already have its packed flags set, so the probed tensors are exactly
@@ -846,34 +884,7 @@ fn packed_scale_dtype(model_dir: &Path, cfg: &RuntimeConfig) -> Result<QuantScal
     if wanted.is_empty() {
         return Ok(QuantScaleDtype::default());
     }
-    let single = model_dir.join("model.safetensors");
-    let shards = if single.exists() {
-        vec![single]
-    } else {
-        checkpoint_candidate_shards(model_dir)?
-    };
-    let mut found: std::collections::HashMap<String, Dtype> = std::collections::HashMap::new();
-    for shard in shards {
-        let file =
-            File::open(&shard).map_err(|error| format!("open {}: {error}", shard.display()))?;
-        // Safety: the header is read-only for the lifetime of this scan.
-        let mmap = unsafe { Mmap::map(&file) }
-            .map_err(|error| format!("mmap {}: {error}", shard.display()))?;
-        let tensors = SafeTensors::deserialize(&mmap)
-            .map_err(|error| format!("parse {}: {error}", shard.display()))?;
-        for name in &wanted {
-            if found.contains_key(name) {
-                continue;
-            }
-            let wrapped = language_model_tensor_name(name);
-            if let Some(t) = [name.as_str(), wrapped.as_str()]
-                .into_iter()
-                .find_map(|candidate| tensors.tensor(candidate).ok())
-            {
-                found.insert(name.clone(), t.dtype());
-            }
-        }
-    }
+    let found = checkpoint_tensor_dtypes(model_dir, &wanted)?;
     let mut parts = Vec::with_capacity(wanted.len());
     for name in &wanted {
         let dtype = found
@@ -1029,6 +1040,22 @@ impl RuntimeConfig {
     fn set_packed_args(&mut self, packed: bool) {
         if let Self::Dense(config) = self {
             config.packed_args = packed;
+        }
+    }
+
+    /// Whether the checkpoint's MoE expert bank can stay packed (issue #3585).
+    fn supports_packed_experts(&self) -> bool {
+        match self {
+            Self::Dense(config) => config.supports_packed_experts(),
+            Self::Gemma3n(_) => false,
+        }
+    }
+
+    /// Keep the MoE expert bank packed (issue #3585); see
+    /// `iree_packed_experts::resolve_packed_experts`.
+    fn set_packed_experts(&mut self, packed: bool) {
+        if let Self::Dense(config) = self {
+            config.packed_experts = packed;
         }
     }
 
@@ -1726,6 +1753,9 @@ fn decode_compile_flags(cfg: &RuntimeConfig, flags: &[String]) -> Vec<String> {
     }
     decode_flags
 }
+
+#[path = "iree_packed_experts.rs"]
+mod packed_experts;
 
 #[cfg(test)]
 #[path = "iree_decode_flags_tests.rs"]
@@ -2876,13 +2906,20 @@ where
                             t.dtype()
                         ));
                     }
-                    let shape = t.shape();
-                    if shape.len() != 2 {
-                        return Err(format!(
-                            "quant part {name} is rank {} (expected 2)",
-                            shape.len()
-                        ));
-                    }
+                    // A projection's part is rank 2. A stacked MoE expert bank
+                    // (issue #3585) is rank 3 `[E, out, cols]` and uploads as the
+                    // same row-major bytes flattened to `[E, out * cols]`, the
+                    // shape `take_moe_weights` declares (one expert per row).
+                    let shape = match t.shape() {
+                        [rows, cols] => [*rows, *cols],
+                        [experts, out, cols] => [*experts, out * cols],
+                        other => {
+                            return Err(format!(
+                                "quant part {name} is rank {} (expected 2, or 3 for an expert bank)",
+                                other.len()
+                            ));
+                        }
+                    };
                     let mut dims = [0i64; 4];
                     dims[0] = checked_ffi_i64(shape[0], &format!("weight {name} dim 0"))?;
                     dims[1] = checked_ffi_i64(shape[1], &format!("weight {name} dim 1"))?;
@@ -3467,6 +3504,9 @@ impl IreeLlama {
                 }
             }
         }
+        // issue #3585: keep a quantized MoE expert bank packed, after the
+        // projection decision so the metadata dtype covers every packed part.
+        packed_experts::resolve_packed_experts(model_dir, &mut cfg, device);
         report_load_timing("language-config", load_started);
         runtime_ffi_dimensions(&cfg, cfg.weight_specs().len())?;
         let gemma3_vlm_contract = gemma3_vlm_compatibility(model_dir, &cfg)?;
@@ -4160,6 +4200,9 @@ impl IreeRaggedLlama {
                 }
             }
         }
+        // issue #3585: the ragged engine keeps the bank packed exactly as the
+        // single-sequence engine does, so their graphs and uploads match.
+        packed_experts::resolve_packed_experts(model_dir, &mut cfg, device);
         runtime_ffi_dimensions(&cfg, cfg.weight_specs().len())?;
         report_load_timing("ragged-config", load_started);
         // Emit the logits prefill + the ragged decode graph for this model + b_max

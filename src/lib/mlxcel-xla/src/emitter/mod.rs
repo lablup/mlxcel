@@ -65,6 +65,8 @@ mod jamba_config;
 mod mamba1_config;
 mod model;
 mod moe;
+mod moe_packed;
+mod moe_routing;
 mod molmo2_config;
 mod molmo2_vision;
 mod molmo_vision;
@@ -101,6 +103,8 @@ mod context_tests;
 mod falcon_h1_tests;
 #[cfg(test)]
 mod jamba_tests;
+#[cfg(test)]
+mod moe_packed_tests;
 #[cfg(test)]
 mod nemotron_h_tests;
 #[cfg(test)]
@@ -213,9 +217,10 @@ pub(crate) use ssm_scan::SsmPrefillForm;
 // superseded uniform-B Stage-1 graph) is re-exported for the validation harness.
 #[allow(unused_imports)]
 pub(crate) use builder::{
-    Precision, ProjectionLayout, check_packed_supported, default_precision, precision_env_override,
-    quant_in_graph, resolve_pinned_precision_with_override, resolve_precision,
-    resolve_precision_checked, target_flags_with_rocm_target,
+    PACKED_EXPERTS_ENV, Precision, ProjectionLayout, check_packed_supported, default_precision,
+    packed_experts_requested, precision_env_override, quant_in_graph,
+    resolve_pinned_precision_with_override, resolve_precision, resolve_precision_checked,
+    target_flags_with_rocm_target,
 };
 /// Test support only (issue #3060): toggle the single-sequence decode scalar ABI
 /// per thread so the device gate can compile and run both the scalar and the
@@ -3452,7 +3457,10 @@ mod tests {
     /// standalone MoE-block probe (`emit_moe_probe`) to `MLXCEL_DUMP_OUT`, so the
     /// `spike/openxla` harness (`moe_oracle.py`) can compile it with IREE and compare
     /// the block output to an HF MoE block's fp32 forward. Pure, scoped, no `iree`
-    /// cargo feature. `MLXCEL_MOE_N` sets the row count (default 4).
+    /// cargo feature. `MLXCEL_MOE_N` sets the row count (default 4). Issue #3585:
+    /// `MLXCEL_DUMP_PACKED_EXPERTS=1` emits the packed expert bank of a quantized
+    /// config, with `MLXCEL_MOE_DISPATCH=decode` for the selected-expert gather
+    /// (default: the chunked prefill dispatch).
     #[test]
     #[ignore = "opt-in: writes the MoE probe graph to disk for the spike/openxla execution check"]
     fn dump_moe_probe_for_execution_check() {
@@ -3465,8 +3473,14 @@ mod tests {
             .and_then(|s| s.parse().ok())
             .unwrap_or(4);
         let text = std::fs::read_to_string(&cfg_path).expect("read MLXCEL_DUMP_CONFIG");
-        let cfg = Config::from_json_str(&text).expect("parse MoE config.json");
-        std::fs::write(&out_path, emit_moe_probe(&cfg, n)).expect("write MLXCEL_DUMP_OUT");
+        let mut cfg = Config::from_json_str(&text).expect("parse MoE config.json");
+        cfg.packed_experts = std::env::var("MLXCEL_DUMP_PACKED_EXPERTS").as_deref() == Ok("1");
+        let dispatch = match std::env::var("MLXCEL_MOE_DISPATCH").as_deref() {
+            Ok("decode") => moe::MoeDispatch::Decode,
+            _ => moe::MoeDispatch::Prefill { chunk: None },
+        };
+        let mlir = model::emit_moe_probe_dispatch(&cfg, n, builder::precision_from_env(), dispatch);
+        std::fs::write(&out_path, mlir).expect("write MLXCEL_DUMP_OUT");
     }
 
     /// Opt-in graph dump for the out-of-crate SSM execution check (issue
