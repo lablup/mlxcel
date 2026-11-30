@@ -260,6 +260,7 @@ fn sampling_round_trips_through_the_serializable_mirror() {
     config.typical_p = 0.5;
     config.p_less = true;
     config.penalty_last_n = 32;
+    config.visual_prefix_len = 7;
     config.token_bias.insert(41, 0.25);
     config.token_bias.insert(42, f32::NEG_INFINITY);
     config.token_bias.insert_byte_fragment(43, -0.5);
@@ -291,6 +292,7 @@ fn sampling_round_trips_through_the_serializable_mirror() {
     assert!(restored.p_less);
     assert_eq!(restored.typical_p, 0.5);
     assert_eq!(restored.penalty_last_n, 32);
+    assert_eq!(restored.visual_prefix_len, 7);
     assert_eq!(
         restored.token_bias.get(&41).copied().map(f32::to_bits),
         Some(0.25f32.to_bits())
@@ -382,6 +384,25 @@ fn sampling_state_from_an_older_peer_without_penalty_last_n_defaults_to_full_his
         serde_json::from_value(value).expect("deserialize legacy sampling state");
     assert_eq!(state.penalty_last_n, -1);
     assert_eq!(sampling_from_serializable(&state).penalty_last_n, -1);
+}
+
+#[test]
+fn sampling_state_from_an_older_peer_without_visual_prefix_len_keeps_the_full_history() {
+    // A frame serialized before Nemotron 3.5 Parse carries no
+    // `visual_prefix_len`; the serde default must be 0 so the decode node
+    // penalizes the complete history exactly as the older prefill node did.
+    let mut config = SamplingConfig::greedy();
+    config.visual_prefix_len = 3329;
+    let mut value =
+        serde_json::to_value(sampling_to_serializable(&config)).expect("serialize sampling state");
+    value
+        .as_object_mut()
+        .expect("sampling state serializes as an object")
+        .remove("visual_prefix_len");
+    let state: SerializableSamplingState =
+        serde_json::from_value(value).expect("deserialize legacy sampling state");
+    assert_eq!(state.visual_prefix_len, 0);
+    assert_eq!(sampling_from_serializable(&state).visual_prefix_len, 0);
 }
 
 #[test]

@@ -8,6 +8,11 @@
 // kernel reads of it, and graph_launch_count and default_graph_limits let a
 // test see whether a launch cut the graph it was encoded into
 // (lablup/mlxcel#3387).
+// Modified by mlxcel: set_input_array_rows_read registers a row-contiguous
+// input of a gather for the rows its index names, and set_input_stack_rows_read
+// does the same for a GatherQMM weight, scale or bias stack by expert, so the
+// builtin Gather and the gather_qmv and qmm_naive GatherQMM launchers no
+// longer charge a whole pool slab or expert stack (lablup/mlxcel#3495).
 // Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/device.cpp
 
 #include "mlx/backend/cuda/device.h"
@@ -414,7 +419,8 @@ namespace {
 // Set by the custom-kernel overlay around an input of a kernel that reads
 // only part of it: the rows the kernel reads, out of the rows the input
 // holds. `1 of 1` is an input read whole, `0 of 1` one left out. Thread-local
-// because each stream encodes on its own thread.
+// because each stream encodes on its own thread. The builtin gathers set it
+// through `set_input_array_rows_read` below (lablup/mlxcel#3495).
 thread_local uint64_t input_rows_read = 1;
 thread_local uint64_t input_rows = 1;
 } // namespace
@@ -444,6 +450,67 @@ void set_input_rows_read(uint64_t rows_read, uint64_t rows) {
 
 void set_input_bytes_uncounted(bool uncounted) {
   set_input_rows_read(uncounted ? 0 : 1, 1);
+}
+
+// [mlxcel] Registers `arr`, an input a gather reads `rows_read` of the `rows`
+// equal leading slices of, and charges it for those slices only
+// (lablup/mlxcel#3495). `rows_read` is the length of the gather's index, so
+// an index that repeats a slice, or names every one, is charged whole by
+// `counted_input_elements`.
+//
+// Only a row-contiguous array is charged by slice. Its data is exactly its
+// logical elements in row-major order, so slice `r` holds the elements
+// `[r * data_size / rows, (r + 1) * data_size / rows)` and shares none of
+// them with another slice. Any other layout is charged whole, as before: a
+// broadcast array has every slice alias the same data, so one slice reads
+// all of it, and a strided view's data need not split into `rows` parts.
+//
+// Used by: `Gather::eval_gpu` (`indexing.cpp`, the take of pool slab and
+// embedding rows) and `set_input_stack_rows_read` below.
+void set_input_array_rows_read(
+    CommandEncoder& encoder,
+    const array& arr,
+    uint64_t rows_read,
+    uint64_t rows) {
+  if (arr.flags().row_contiguous) {
+    set_input_rows_read(rows_read, rows);
+  }
+  encoder.set_input_array(arr);
+  set_input_rows_read(1, 1);
+}
+
+// [mlxcel] `set_input_array_rows_read` for a weight, scale or bias stack of a
+// GatherQMM launch, `[..., n, k]`, whose slices are the `[n, k]` matrices of
+// its trailing two dims, one per expert (lablup/mlxcel#3495). The kernels of
+// the launchers below address expert `e` of a stack at `e * n * k` and read
+// only the experts their `rhs_indices` name, so `experts_read` is that
+// index's length. A stack of two dims or fewer is one matrix and is charged
+// whole.
+//
+// Used by: the GatherQMM launchers `gather_qmv` (`qmv.cu`) and `qmm_naive`
+// (`qmm_naive.cu`), when `rhs_indices` is given.
+//
+// Not used by `qmm_sm80` (`qmm_sm80.cu`), which runs the bf16 and f16
+// GatherQMM launches of 8 rows or more (MoE decode at more than one
+// request), although its kernel reads only the named experts too. On DGX
+// Spark, charged by expert, it shared larger graphs with the launches around
+// it and showed no consistent decode gain (measured at MLX fc344c98, before
+// the pin moved and upstream changed qmm_sm80): Qwen3-30B-A3B and Kimi-VL-A3B
+// at four requests stayed within main's run-to-run spread. It stays charged
+// whole, as lablup/mlxcel#3495 asks of a path that does not gain. Not used
+// either by `gather_qmm_rhs_sm80` and `fp_gather_qmv`, the floating-point-mode
+// launchers, whose stacks also still count whole.
+void set_input_stack_rows_read(
+    CommandEncoder& encoder,
+    const array& stack,
+    uint64_t experts_read) {
+  uint64_t experts = 1;
+  if (stack.ndim() > 2) {
+    const uint64_t matrix = static_cast<uint64_t>(stack.shape(-1)) *
+        static_cast<uint64_t>(stack.shape(-2));
+    experts = matrix == 0 ? 0 : stack.size() / matrix;
+  }
+  set_input_array_rows_read(encoder, stack, experts_read, experts);
 }
 
 void CommandEncoder::set_input_array(const array& arr) {

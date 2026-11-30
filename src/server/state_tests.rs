@@ -382,3 +382,82 @@ fn batch_metrics_cache_adapter_routes_evictions() {
         0
     );
 }
+
+// ------------------------------------------------------------------
+// DeepSeek-V4 native encoder attachment (#3205)
+// ------------------------------------------------------------------
+
+fn deepseek_v4_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("config.json"),
+        br#"{"model_type": "deepseek_v4"}"#,
+    )
+    .expect("config.json");
+    dir
+}
+
+fn attached(dir: &std::path::Path, template: super::ChatTemplateProcessor) -> bool {
+    let (_, processor) = super::attach_native_chat_renderer_for_model(
+        crate::tokenizer::MlxcelTokenizer::stub(),
+        template,
+        Some(dir),
+    );
+    processor.deepseek_v4().is_some()
+}
+
+#[test]
+fn deepseek_v4_renderer_not_attached_for_override_or_dsml_template() {
+    use super::ChatTemplateProcessor;
+    let template = crate::server::chat_request::deepseek_v4_tests::CHECKPOINT_TEMPLATE;
+    let dir = deepseek_v4_dir();
+
+    // The checkpoint's own template: the native encoder replaces it.
+    assert!(attached(
+        dir.path(),
+        ChatTemplateProcessor::with_template(template.to_string())
+    ));
+    // An operator `--chat-template` / `--chat-template-file` keeps Jinja.
+    assert!(!attached(
+        dir.path(),
+        ChatTemplateProcessor::with_override_template(template.to_string())
+    ));
+    // A checkpoint template that renders DSML itself keeps Jinja.
+    let dsml_template = format!("{template}{{# <\u{ff5c}DSML\u{ff5c}tool_calls> #}}");
+    assert!(!attached(
+        dir.path(),
+        ChatTemplateProcessor::with_template(dsml_template)
+    ));
+    // Another family, or no model directory, is untouched.
+    let other = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        other.path().join("config.json"),
+        br#"{"model_type": "deepseek_v3"}"#,
+    )
+    .expect("config.json");
+    assert!(!attached(
+        other.path(),
+        ChatTemplateProcessor::with_template(template.to_string())
+    ));
+    let (_, processor) = super::attach_native_chat_renderer(
+        crate::tokenizer::MlxcelTokenizer::stub(),
+        ChatTemplateProcessor::with_template(template.to_string()),
+    );
+    assert!(processor.deepseek_v4().is_none());
+}
+
+#[test]
+fn chat_template_overrides_are_recorded_as_overrides() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("t.jinja");
+    std::fs::write(&file, "{{ messages }}").expect("template file");
+    for processor in [
+        crate::server::startup::resolve_chat_template(Some("{{ messages }}"), None, dir.path()),
+        crate::server::startup::resolve_chat_template(None, Some(&file), dir.path()),
+    ] {
+        assert!(processor.expect("resolves").template_is_override());
+    }
+    let own =
+        crate::server::startup::resolve_chat_template(None, None, dir.path()).expect("default");
+    assert!(!own.template_is_override());
+}
