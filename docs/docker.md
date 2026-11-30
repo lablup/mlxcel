@@ -13,7 +13,7 @@ The release workflow publishes a CUDA 13 container image of `mlxcel` and `mlxcel
 | `vX.Y-cuda13`, `vX.Y-cuda13-debug` | newest stable `vX.Y.Z` of that minor line | on each stable full release that is the newest of its line |
 | `latest-cuda13`, `latest-cuda13-debug` | newest stable full release | on each stable full release that is the newest overall |
 
-A release gets images only when both of its Linux CUDA builds succeed. A prerelease (any `-suffix`) and a manual workflow run get only the versioned tags. Images exist only for releases whose tag tree contains `docker/Dockerfile.cuda` and the publish scripts, which rules out every tag up to and including `v0.9.0-beta.3`; the first image is published with the release after it. Pin a versioned tag (or a digest) in production; the moving tags point at a different image after each qualifying release.
+A release gets images only when both of its Linux CUDA builds succeed. A prerelease (any `-suffix`) and a manual workflow run get only the versioned tags. Images exist only for releases whose tag tree contains `docker/Dockerfile.cuda` and the publish scripts, which rules out every tag up to and including `v0.9.0-beta.3`; the first image is published with `v0.9.0`. Pin a versioned tag (or a digest) in production; the moving tags point at a different image after each qualifying release.
 
 Each image carries BuildKit SBOM and provenance attestations and a GitHub build provenance attestation:
 

@@ -6,7 +6,7 @@ The Helm chart at `oci://ghcr.io/lablup/charts/mlxcel` runs `mlxcel-server` from
 
 ## Chart versions
 
-The chart moves in lockstep with mlxcel: the release workflow packages it with `version` and `appVersion` both set to the release version without the leading `v`, and pushes it after the release's images are published. The chart's default image is therefore `ghcr.io/lablup/mlxcel:v<appVersion>-cuda13`, which exists for every published chart. A chart-only fix ships with the next release. Charts exist only for releases that published images, so the first one is the release after `v0.9.0-beta.3`.
+The chart moves in lockstep with mlxcel: the release workflow packages it with `version` and `appVersion` both set to the release version without the leading `v`, and pushes it after the release's images are published. The chart's default image is therefore `ghcr.io/lablup/mlxcel:v<appVersion>-cuda13`, which exists for every published chart. A chart-only fix ships with the next release. Charts exist only for releases that published images, so the first one is `v0.9.0`.
 
 | Release tag | Chart version | Default image |
 |---|---|---|
