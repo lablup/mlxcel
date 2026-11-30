@@ -447,8 +447,15 @@ impl ModelArgs {
     }
 }
 
-/// Laguna model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecoderFamily {
+    Laguna,
+    Flint,
+}
+
+/// Mixed full/sliding transformer used by Laguna and Flint.
 pub struct LagunaModel {
+    pub(crate) family: DecoderFamily,
     pub embed_tokens: UnifiedEmbedding,
     pub layers: Vec<DecoderLayer>,
     pub norm: RMSNorm,
@@ -471,7 +478,16 @@ impl LagunaModel {
                 caches.iter_mut().map(|row| &mut row[index]).collect();
             h = layer.forward_batched_decode(&h, &mut rows);
         }
-        let h = self.norm.forward(&h);
+        self.project(&h)
+    }
+
+    fn project(&self, hidden: &MlxArray) -> UniquePtr<MlxArray> {
+        let h = self.norm.forward(hidden);
+        let h = if self.family == DecoderFamily::Flint {
+            mlxcel_core::astype(&h, mlxcel_core::dtype::FLOAT32)
+        } else {
+            h
+        };
         match &self.lm_head {
             Some(head) => head.forward(&h),
             None => self.embed_tokens.as_linear(&h),
@@ -513,6 +529,11 @@ impl LagunaModel {
             (0..capture_layer_ids.len()).map(|_| None).collect();
         for (i, layer) in self.layers.iter().enumerate() {
             h = layer.forward(&h, &mut caches[i]);
+            if self.family == DecoderFamily::Flint
+                && let LagunaCache::Rotating(cache) = &mut caches[i]
+            {
+                cache.discard_prefill_rewind_slack();
+            }
             for (slot, &want) in capture_layer_ids.iter().enumerate() {
                 if want == i {
                     captured[slot] = Some(mlxcel_core::copy(&h));
@@ -525,12 +546,7 @@ impl LagunaModel {
             .map(|slot| slot.unwrap_or_else(|| mlxcel_core::zeros_like(&h)))
             .collect();
         let h = mlxcel_core::generate::select_row(h, row);
-        let h = self.norm.forward(&h);
-        let logits = match &self.lm_head {
-            Some(head) => head.forward(&h),
-            None => self.embed_tokens.as_linear(&h),
-        };
-        (logits, hidden)
+        (self.project(&h), hidden)
     }
 
     pub fn forward_with_caches(
@@ -656,6 +672,7 @@ impl LagunaModel {
         )?;
 
         Ok(Self {
+            family: DecoderFamily::Laguna,
             embed_tokens,
             layers,
             norm,

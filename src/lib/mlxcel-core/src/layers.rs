@@ -1868,7 +1868,7 @@ pub struct ReconciledQuant {
 ///          reconciler; every family-local MoE expert loader through
 ///          `crate::models::switch_layers::validate_expert_quantization_params`
 ///          (issue #958); plus family-level early diagnostics and config
-///          validators, BailingMoe, GptNeoX, Helium and GptOss among them.
+///          validators, Flint, BailingMoe, GptNeoX, Helium and GptOss among them.
 ///          The files that call it directly are too many to enumerate by name
 ///          without going stale. Regenerate the exact list with
 ///          `grep -rln '\bvalidate_quantization_params(' src --include='*.rs'
@@ -2993,7 +2993,7 @@ impl UnifiedLinear {
     /// loaded with; a dense one by its last axis. `label` is the tensor
     /// prefix, and the error names `{label}.weight` and both widths.
     ///
-    /// Used by: Raon1Mini (every RDA, MLA, MLP, shared expert and `lm_head`
+    /// Used by: Flint, Raon1Mini (every RDA, MLA, MLP, shared expert and `lm_head`
     ///          projection)
     pub fn check_input_width(&self, label: &str, in_features: usize) -> Result<(), String> {
         match self {

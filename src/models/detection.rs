@@ -1095,6 +1095,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "telechat3" => Ok(ModelType::TeleChat3),
         "starcoder2" => Ok(ModelType::StarCoder2),
         "mellum" => Ok(ModelType::Mellum),
+        "flint" => Ok(ModelType::Flint),
         "laguna" => Ok(ModelType::Laguna),
         "limite" => Ok(ModelType::Limite),
         "minicpm" => Ok(ModelType::MiniCPM),
@@ -1114,6 +1115,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "jamba" => Ok(ModelType::Jamba),
         "falcon_h1" => Ok(ModelType::FalconH1),
         "lfm2" => Ok(ModelType::Lfm2),
+        "lfm3" => Ok(ModelType::Lfm3),
         "lfm2_vl" | "lfm2-vl" => Ok(ModelType::Lfm2VL),
         "lfm2_moe" => Ok(ModelType::Lfm2Moe),
         // A directory holding only the native `mtp.safetensors` head (no
@@ -1183,6 +1185,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "qwen3_omni_moe" => Ok(ModelType::Qwen3OmniMoe),
         "paddleocr_vl" => Ok(ModelType::PaddleOcrVL),
         "dots_ocr" => Ok(ModelType::DotsOcrVL),
+        "oxr" => Ok(ModelType::OxrVL),
         "falcon_ocr" => Ok(ModelType::FalconOcrVL),
         // IndicOCR ships as a two-stage repository (layout + Qwen3.5 OCR) whose
         // root config carries `stages`, and as a flat OCR-stage config with

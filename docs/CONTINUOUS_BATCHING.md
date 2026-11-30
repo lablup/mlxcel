@@ -56,7 +56,7 @@ roofline, while per-request decode rate falls proportionally. The defaults:
   `supports_batching()` being true does not by itself mean a family runs one
   forward per tick: families with a native decode path include Llama 3,
   Llama 4, Qwen 3, Gemma 3, Gemma 3n text/VLM, Gemma 4 text/VLM/Unified,
-  Helium, Qwen3-MoE, Ministral 3, ExaOne 4, Mellum, Laguna, Step 3.5,
+  Helium, Qwen3-MoE, Ministral 3, ExaOne 4, Mellum, Laguna, Flint, Step 3.5,
   Step 3.7 VLM text decode, AFMoE (Trinity), Kolibri-1, PLaMo 3, DeepSeek V4,
   IQuestLoopCoder, Inkling text/VLM, and Inkling 2 text/VLM. The latter seven model-owned families batch projections and
   feed-forward operations while retaining sequence-local attention caches;
@@ -1152,7 +1152,7 @@ curl http://127.0.0.1:8300/v1/chat/completions \
 
 ### Mixed full/sliding cache families
 
-Ministral 3, ExaOne 4, Mellum, Laguna, and Step 3.5 keep separate model-owned
+Ministral 3, ExaOne 4, Mellum, Laguna, Flint, and Step 3.5 keep separate model-owned
 caches for each sequence. Their single-token decode shares projections, norms,
 feed-forward blocks and the LM head across rows; attention uses each row's own
 KV history and position. Step 3.7 VLM delegates text decode and embedding-prefill

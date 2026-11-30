@@ -14,7 +14,7 @@
 
 //! `--kv-cache-mode` on the batching families whose KV caches live in
 //! `ModelOwnedSequenceState` (#2766): ExaOne 4, GPT-OSS, Ministral 3,
-//! Step 3.5, Mellum and Laguna.
+//! Step 3.5, Mellum, Laguna and Flint.
 //!
 //! The server and CLI hand the resolved per-layer table to the model through
 //! `set_kv_cache_layer_modes`; the pool caches of these families are empty,
@@ -191,6 +191,35 @@ fn laguna_sequence_caches_take_the_injected_kv_mode() {
 #[test]
 fn laguna_int8_greedy_run_matches_fp16_first_token() {
     assert_int8_greedy_matches_fp16_first_token(laguna);
+}
+
+#[test]
+fn flint_sequence_caches_take_the_injected_kv_mode() {
+    let model = super::flint_tests::wrapper();
+    let modes = int8_sequence_modes(&model, |m, id| m.sequence_kv_modes(id));
+    assert!(all_int8(&modes, model.num_layers()), "got {modes:?}");
+}
+
+#[test]
+fn flint_int8_greedy_run_matches_fp16_first_token() {
+    assert_int8_greedy_matches_fp16_first_token(super::flint_tests::wrapper);
+}
+
+/// The fixture's sliding layer (layer 1) has a window of 4, not a multiple of
+/// 32, like Flint's 513: it stores FP16 under `int8` and `fp16+turbo4` while
+/// the full-attention layer takes the quantized mode.
+#[test]
+fn flint_sliding_layers_report_fp16_storage_under_quantized_modes() {
+    let model = super::flint_tests::wrapper();
+    for mode in [KVCacheMode::Int8, KVCacheMode::Turbo4Asym] {
+        model.set_kv_cache_layer_modes(vec![mode; model.num_layers()]);
+        let storage = model.kv_cache_storage_modes().expect("storage modes");
+        assert_eq!(
+            storage,
+            vec![Some(mode), Some(KVCacheMode::Fp16)],
+            "{mode:?}"
+        );
+    }
 }
 
 #[test]

@@ -303,3 +303,49 @@ fn a_snapshot_of_a_trimmed_first_fill_restores_and_decodes() {
         assert_eq!(to_f32(&ka), to_f32(&kb), "decode step {step}");
     }
 }
+
+/// `discard_prefill_rewind_slack` (Flint's prefill) keeps the last window of
+/// an over-window first fill, and keeps everything while a full first-fill
+/// scope or a speculative buffer still needs the extra rows.
+#[test]
+fn discarding_the_rewind_slack_keeps_rows_a_scope_or_buffer_still_needs() {
+    let window = 16;
+    let keep = window + FIRST_FILL_REWIND_SLACK;
+    let mut cache = RotatingKVCache::new(window);
+    let (k, _) = cache.update_and_fetch(tensor(200, 3), tensor(200, 4));
+    assert_eq!(stored_len(&cache), keep);
+    cache.discard_prefill_rewind_slack();
+    assert_eq!(stored_len(&cache), window);
+    assert_eq!(cache.idx, window);
+    assert_eq!(cache.offset, 200);
+    let tail = ffi::slice(&k, &[0, 0, 200 - window, 0], &[1, 2, 200, HEAD_DIM]);
+    assert_eq!(to_f32(cache.keys.as_ref().unwrap()), to_f32(&tail));
+
+    let mut scoped = RotatingKVCache::new(window);
+    {
+        let _scope = FullFirstFillScope::enter();
+        let _ = scoped.update_and_fetch(tensor(200, 3), tensor(200, 4));
+        scoped.discard_prefill_rewind_slack();
+    }
+    assert_eq!(
+        stored_len(&scoped),
+        200,
+        "a full first-fill scope keeps every row"
+    );
+    assert_eq!(scoped.idx, 200);
+
+    let mut buffered = RotatingKVCache::new(window);
+    buffered.enable_speculative_buffer(4).unwrap();
+    let _ = buffered.update_and_fetch(tensor(200, 3), tensor(200, 4));
+    let before = (stored_len(&buffered), buffered.idx);
+    assert!(
+        before.1 > window,
+        "the buffered fill keeps more than the window"
+    );
+    buffered.discard_prefill_rewind_slack();
+    assert_eq!(
+        (stored_len(&buffered), buffered.idx),
+        before,
+        "a speculative buffer keeps its slack"
+    );
+}

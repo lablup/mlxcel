@@ -204,6 +204,9 @@ pub mod exaone_moe;
 pub mod falcon_h1;
 pub mod falcon_ocr;
 pub mod falcon_ocr_rope;
+pub mod flint;
+mod flint_config;
+mod flint_sanitize;
 pub mod florence2;
 pub mod gemma;
 pub mod gemma2;
@@ -256,6 +259,7 @@ pub mod laguna_sanitize;
 pub mod laguna_speculative;
 pub mod lfm2;
 pub mod lfm2_embedding;
+pub mod lfm3;
 pub mod lille_130m;
 pub mod limite;
 pub(crate) mod limite_layers;
@@ -460,6 +464,7 @@ pub use klear::KlearModel;
 pub use kolibri1::Kolibri1Model;
 pub use laguna::{LagunaModel, LagunaWrapper};
 pub use lfm2::Lfm2Model;
+pub use lfm3::Lfm3Model;
 pub use lille_130m::Lille130mModel;
 pub use limite::{LimiteModel, LimiteWrapper};
 pub use llada2_moe::Llada2MoeModel;
@@ -624,6 +629,7 @@ pub enum ModelType {
     CohereCompassVLM,  // Cohere Compass / North-Micro-Vision (Qwen3-VL tower + Command decoder)
     PaddleOcrVL,       // PaddleOCR-VL (NaViT vision + ERNIE-4.5 w/ MRoPE)
     DotsOcrVL,         // dots.ocr (dots_vit ViT + Qwen2 text decoder)
+    OxrVL,             // OXR (SigLIP2 NaViT + Qwen3 text decoder)
     FalconOcrVL,       // Falcon-OCR (early-fusion patch projector, no vision tower)
     JinaVLM,           // Jina VLM (SigLIP-class ViT + Molmo-style connector + Qwen2 text)
     Glm4v,             // GLM-4V (GLM-4V ViT + GLM-4 text w/ sectioned MRoPE)
@@ -687,7 +693,8 @@ pub enum ModelType {
     Mixtral,
     Qwen2Moe,
     OLMoE,
-    Dbrx, // Databricks DBRX (fused clipped QKV, norm-attn-norm, w1/v1/w2 experts)
+    Dbrx,  // Databricks DBRX (fused clipped QKV, norm-attn-norm, w1/v1/w2 experts)
+    Flint, // RecursiveSI Flint (Laguna-shaped sliding/full MoE, sinks on every layer, FP32 head)
 
     // DeepSeek family
     DeepSeek,
@@ -827,6 +834,7 @@ pub enum ModelType {
 
     // Liquid Foundation Models (short-conv + attention hybrid)
     Lfm2,
+    Lfm3,
     Lfm2Moe,
     Lfm2VL, // LFM2-VL (lfm2_vl): packed-patch SigLIP2 ViT + LFM2 hybrid text
 
@@ -964,6 +972,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::CohereCompassVLM,
     ModelType::PaddleOcrVL,
     ModelType::DotsOcrVL,
+    ModelType::OxrVL,
     ModelType::FalconOcrVL,
     ModelType::JinaVLM,
     ModelType::Glm4v,
@@ -1010,6 +1019,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Qwen2Moe,
     ModelType::OLMoE,
     ModelType::Dbrx,
+    ModelType::Flint,
     // DeepSeek family
     ModelType::DeepSeek,
     ModelType::DeepSeekV2,
@@ -1099,6 +1109,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::FalconH1,
     // Liquid Foundation Models
     ModelType::Lfm2,
+    ModelType::Lfm3,
     ModelType::Lfm2Moe,
     ModelType::Lfm2VL,
     ModelType::Inkling,
@@ -1202,6 +1213,7 @@ impl ModelType {
             ModelType::CohereCompassVLM => ("Cohere Compass / North-Micro-Vision", "Other VLM"),
             ModelType::PaddleOcrVL => ("PaddleOCR-VL", "PaddleOCR VLM"),
             ModelType::DotsOcrVL => ("dots.ocr (dots_vit + Qwen2)", "Other VLM"),
+            ModelType::OxrVL => ("OXR (SigLIP2 NaViT + Qwen3)", "Other VLM"),
             ModelType::FalconOcrVL => ("Falcon-OCR (early fusion)", "Other VLM"),
             ModelType::JinaVLM => (
                 "Jina VLM (SigLIP-so400m + 2x2 attention pooling + Qwen2 text)",
@@ -1393,9 +1405,13 @@ impl ModelType {
             ModelType::FalconH1 => ("Falcon-H1 (Mamba2 + Attention parallel hybrid)", "Falcon"),
 
             // ----- Liquid Foundation Models -----
-            ModelType::Lfm2 => ("LFM2 (short-conv + attention hybrid)", "LFM2"),
-            ModelType::Lfm2Moe => ("LFM2-MoE (sigmoid-gated experts)", "LFM2"),
-            ModelType::Lfm2VL => ("LFM2-VL (packed-patch ViT + LFM2 hybrid text)", "LFM2"),
+            ModelType::Lfm2 => ("LFM2 (short-conv + attention hybrid)", "Liquid"),
+            ModelType::Lfm3 => (
+                "LFM3 (gated full/sliding attention and short conv)",
+                "Liquid",
+            ),
+            ModelType::Lfm2Moe => ("LFM2-MoE (sigmoid-gated experts)", "Liquid"),
+            ModelType::Lfm2VL => ("LFM2-VL (packed-patch ViT + LFM2 hybrid text)", "Liquid"),
             ModelType::Inkling => (
                 "Inkling (relative-bias attention + shared-expert MoE)",
                 "Inkling",
@@ -1507,6 +1523,7 @@ impl ModelType {
             ),
             ModelType::StarCoder2 => ("StarCoder 2", "Specialized"),
             ModelType::Mellum => ("Mellum 2 (JetBrains code)", "Specialized"),
+            ModelType::Flint => ("Flint (RecursiveSI hybrid MoE)", "MoE (other)"),
             ModelType::Laguna => ("Laguna XS / S (Poolside code, hybrid MoE)", "Specialized"),
             ModelType::Limite => ("Paradigma Limite (MUDD, sliding/global)", "Specialized"),
             ModelType::StableLM => ("StableLM", "Specialized"),
@@ -1707,6 +1724,7 @@ mod metadata_tests {
             CohereCompassVLM,
             PaddleOcrVL,
             DotsOcrVL,
+            OxrVL,
             FalconOcrVL,
             JinaVLM,
             Glm4v,
@@ -1804,6 +1822,7 @@ mod metadata_tests {
             Nanbeige,
             StarCoder2,
             Mellum,
+            Flint,
             Laguna,
             Limite,
             Helium,
@@ -1826,6 +1845,7 @@ mod metadata_tests {
             NemotronNAS,
             FalconH1,
             Lfm2,
+            Lfm3,
             Lfm2Moe,
             Lfm2VL,
             Inkling,
@@ -2075,3 +2095,6 @@ mod mixed_cache_batched_decode_tests;
 #[cfg(test)]
 #[path = "model_owned_kv_mode_tests.rs"]
 mod model_owned_kv_mode_tests;
+
+#[cfg(test)]
+mod flint_tests;

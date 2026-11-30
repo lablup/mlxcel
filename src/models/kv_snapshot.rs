@@ -79,7 +79,7 @@ use mlxcel_core::{MlxArray, UniquePtr};
 /// `chunked` is not parameterized: Llama 4 is its only holder and it has no
 /// pre-existing spelling to preserve.
 ///
-/// Used by: Gemma 3, AFMoE, Kolibri-1, Gemma 4, Llama 4, Muse Glimmer.
+/// Used by: Gemma 3, AFMoE, Kolibri-1, Gemma 4, Llama 4, Muse Glimmer, LFM3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KvSnapshotNames {
     /// Human-readable family label used in error messages, for example
@@ -251,7 +251,7 @@ pub(crate) fn restore_kv_sidecars(
 /// what it stored before quantized snapshots existed.
 ///
 /// Used by: Gemma 3, AFMoE, Kolibri-1, Gemma 4, Llama 4, Muse Glimmer,
-/// Qwen4-Exp, Raon-1 mini.
+/// Qwen4-Exp, Raon-1 mini, LFM3.
 pub(crate) fn snapshot_standard(
     cache: &KVCache,
     snapshot: &mut ModelStateSnapshot,
@@ -317,7 +317,7 @@ pub(crate) fn snapshot_standard(
 /// error rather than a silent reinterpretation of a quantized buffer.
 ///
 /// Used by: Gemma 3, AFMoE, Kolibri-1, Gemma 4, Llama 4, Muse Glimmer,
-/// Qwen4-Exp, Raon-1 mini.
+/// Qwen4-Exp, Raon-1 mini, LFM3.
 pub(crate) fn restore_standard(
     cache: &mut KVCache,
     snapshot: &ModelStateSnapshot,
@@ -469,7 +469,7 @@ pub(crate) fn truncate_standard(
 /// which keeps the label. An aligned `Turbo4Asym` ring has no `.values`: it
 /// stores `.v_packed`, `.v_norms` and `.v_rescale` beside its keys.
 ///
-/// Used by: Gemma 3, AFMoE, Kolibri-1, Gemma 4, Muse Glimmer.
+/// Used by: Gemma 3, AFMoE, Kolibri-1, Gemma 4, Muse Glimmer, LFM3.
 pub(crate) fn snapshot_rotating(
     cache: &RotatingKVCache,
     snapshot: &mut ModelStateSnapshot,
@@ -564,7 +564,7 @@ pub(crate) fn snapshot_rotating(
 /// that store the same plain rows: the label is model configuration, and a
 /// snapshot taken under another one came from another configuration.
 ///
-/// Used by: Gemma 3, AFMoE, Kolibri-1, Gemma 4, Muse Glimmer.
+/// Used by: Gemma 3, AFMoE, Kolibri-1, Gemma 4, Muse Glimmer, LFM3.
 pub(crate) fn restore_rotating(
     cache: &mut RotatingKVCache,
     snapshot: &ModelStateSnapshot,

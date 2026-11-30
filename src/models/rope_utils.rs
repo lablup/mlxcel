@@ -49,6 +49,7 @@
 //!
 //! Used by, for one helper rather than [`RopeScalingKind::resolve`]:
 //!
+//! - Flint reads `RopeScalingSpec` to reject unsupported scaling schemes.
 //! - Qwen 3.5 (`qwen3_5`, #3215): [`yarn_rope_setup`] builds the YaRN table a
 //!   `rope_parameters` block declares, so the `--yarn-*` knobs reach it. It is
 //!   not on the override seam: the four `--rope-*` flags above do not reach
