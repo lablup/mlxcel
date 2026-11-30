@@ -6568,6 +6568,20 @@ mod tests {
     }
 
     #[test]
+    fn a_visual_prefix_longer_than_the_history_leaves_the_logits_unpenalized() {
+        // The span arrives from the request or a disaggregated peer frame and
+        // is clamped to the history, so an oversized value cannot index past it.
+        let logits = ffi::from_slice_f32(&[2.0, 2.0, 2.0, 2.0], &[1, 1, 4]);
+        let sampling = SamplingConfig {
+            repetition_penalty: 2.0,
+            visual_prefix_len: usize::MAX,
+            ..SamplingConfig::greedy()
+        };
+        let (_, adjusted) = sample_token_optimized(&logits, &sampling, &[1, 2, 3]);
+        assert_eq!(to_vec_f32(&adjusted), [2.0, 2.0, 2.0, 2.0]);
+    }
+
+    #[test]
     fn windowed_penalties_match_full_history_when_the_window_covers_it() {
         let logits = ffi::from_slice_f32(&[2.0, 2.0, -1.0, 2.0], &[1, 1, 4]);
         let history = [0, 2, 1];

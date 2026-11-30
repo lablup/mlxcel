@@ -387,6 +387,25 @@ fn sampling_state_from_an_older_peer_without_penalty_last_n_defaults_to_full_his
 }
 
 #[test]
+fn sampling_state_from_an_older_peer_without_visual_prefix_len_keeps_the_full_history() {
+    // A frame serialized before Nemotron 3.5 Parse carries no
+    // `visual_prefix_len`; the serde default must be 0 so the decode node
+    // penalizes the complete history exactly as the older prefill node did.
+    let mut config = SamplingConfig::greedy();
+    config.visual_prefix_len = 3329;
+    let mut value =
+        serde_json::to_value(sampling_to_serializable(&config)).expect("serialize sampling state");
+    value
+        .as_object_mut()
+        .expect("sampling state serializes as an object")
+        .remove("visual_prefix_len");
+    let state: SerializableSamplingState =
+        serde_json::from_value(value).expect("deserialize legacy sampling state");
+    assert_eq!(state.visual_prefix_len, 0);
+    assert_eq!(sampling_from_serializable(&state).visual_prefix_len, 0);
+}
+
+#[test]
 fn sampling_state_from_an_older_peer_without_top_n_sigma_defaults_to_disabled() {
     // A frame serialized before #1375 carries no `top_n_sigma`; the
     // `#[serde(default)]` on the wire struct must resolve it to the disabled
