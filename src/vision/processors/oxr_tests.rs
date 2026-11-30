@@ -69,3 +69,52 @@ fn white_composite_and_merge_block_order() {
         );
     }
 }
+
+#[test]
+fn untrusted_image_sizes_stay_within_the_pixel_budget() {
+    // Request images are untrusted: every decodable size must either fail or
+    // land on a grid no larger than max_pixels allows (900 atoms by default),
+    // so the per-image attention and the 65,532-way product stay bounded.
+    let p = OxrImageProcessor::default();
+    let max_atoms = (p.max_pixels / (p.patch * p.patch) / 4) as usize;
+    let sides = [
+        1,
+        2,
+        15,
+        31,
+        32,
+        33,
+        100,
+        447,
+        448,
+        959,
+        960,
+        961,
+        6400,
+        65_535,
+        1 << 20,
+    ];
+    for &h in &sides {
+        for &w in &sides {
+            if let Ok(grid) = p.grid(h, w) {
+                assert!(grid.h > 0 && grid.w > 0 && grid.h % 2 == 0 && grid.w % 2 == 0);
+                assert!(
+                    grid.atoms() <= max_atoms,
+                    "{h}x{w} -> {}x{}",
+                    grid.h,
+                    grid.w
+                );
+            }
+        }
+    }
+    for (h, w) in [
+        (u32::MAX, 1),
+        (1, u32::MAX),
+        (u32::MAX, u32::MAX),
+        (31, 100_000),
+    ] {
+        if let Ok(grid) = p.grid(h, w) {
+            assert!(grid.atoms() <= max_atoms, "{h}x{w}");
+        }
+    }
+}
