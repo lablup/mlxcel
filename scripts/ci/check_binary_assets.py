@@ -62,9 +62,10 @@ BINARY_SNIFF_BYTES = 8000
 # RF-DETR, FLUX.2, Z-Image, Bonsai, ERNIE-Image, Mage-Flow, Qwen-Image,
 # and Ideogram 4 fixture bytes, the 31,464 bytes the cuda-oxide fused
 # RMSNorm cubin grew by in #3518 (92,000 to 123,464), the 183,318-byte
-# d1-omni speech clip from #3533, and the 527,776-byte Depth Pro 2
-# reference (#3226).
-TOTAL_BUDGET_BYTES = 43_492_257
+# d1-omni speech clip from #3533, the 527,776-byte Depth Pro 2
+# reference (#3226), and three full 128k-vocabulary LFM3 fp32 reference
+# rows (1,536,512 bytes, #3206).
+TOTAL_BUDGET_BYTES = 45_028_769
 
 
 @dataclasses.dataclass(frozen=True)
@@ -77,6 +78,11 @@ class Rule:
 
 
 DECLARED = (
+    Rule(
+        pattern="tests/fixtures/lfm3/last_logits.safetensors",
+        max_bytes=1_536_512,
+        why="Three full-vocabulary float32 last-row logits from mlx-vlm for LFM3.",
+    ),
     Rule(
         pattern="tests/fixtures/bonsai/generate_512_seed9909.safetensors",
         max_bytes=524_480,

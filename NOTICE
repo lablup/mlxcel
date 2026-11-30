@@ -799,3 +799,12 @@ IN NO EVENT SHALL THE PROVIDERS OF THE MODEL MATERIALS BE LIABLE FOR ANY CLAIM,
 DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE MODEL MATERIALS, THE
 USE THEREOF OR OTHER DEALINGS THEREIN.
+
+LFM3
+----
+
+The LFM3 text backbone in src/models/lfm3.rs derives from mlx-vlm
+(https://github.com/Blaizzy/mlx-vlm, MIT project license) and its LFM3
+module, adapted from the LFM3 checkpoint reference implementation,
+Copyright 2026 The HuggingFace Team, licensed under the Apache License,
+Version 2.0 (mlx_vlm/models/lfm3/LICENSE).
