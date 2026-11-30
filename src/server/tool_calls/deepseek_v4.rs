@@ -106,6 +106,11 @@ pub fn try_deepseek_v4(text: &str) -> Option<ToolCallParseResult> {
     if calls.is_empty() {
         return None;
     }
+    // A stray block close outside every block is a delimiter the stream
+    // filter drops, and `clean_content_markers` drops it on the no-call path.
+    if content.contains(DSML_BLOCK_CLOSE) {
+        content = content.replace(DSML_BLOCK_CLOSE, "");
+    }
     Some(ToolCallParseResult {
         format: Some(ToolCallFormat::DeepSeekV4),
         tool_calls: calls,

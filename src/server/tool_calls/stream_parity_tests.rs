@@ -1104,3 +1104,14 @@ fn dsml_calls_and_content_agree_streamed_and_non_streamed() {
     assert_eq!(reasoning, "Need the weather.");
     assert_eq!(calls.map(|c| c.len()), Some(2));
 }
+
+/// A stray `</｜DSML｜tool_calls>` outside any block is a delimiter the stream
+/// filter drops, so the non-streamed content of a parsed call drops it too.
+#[test]
+fn dsml_stray_block_close_is_dropped_streamed_and_non_streamed() {
+    let tools = [tool("get_weather"), tool("get_time")];
+    let raw = format!("Let me check.\n\n{DSML_TWO_CALLS}\nDone.</｜DSML｜tool_calls> Bye.");
+    let (content, _, calls) = assert_parity(&raw, Some(&tools));
+    assert!(!content.contains("DSML"), "{content:?}");
+    assert_eq!(calls.map(|c| c.len()), Some(2));
+}

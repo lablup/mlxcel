@@ -849,3 +849,31 @@ fn dsml_input_limit_counts_visible_bytes_across_fragments() {
         }
     }
 }
+
+/// A string value that crosses the argument cap ends the final parser's read
+/// of that invoke, so a repeated parameter name after it must not make the
+/// streamer discard a call the final parse keeps (which would shift the
+/// parsed call to a fresh index and orphan the streamed one).
+#[test]
+fn dsml_repeat_after_argument_cap_keeps_the_call_index() {
+    use crate::server::tool_calls::deepseek_v4::DSML_MAX_ARGUMENT_BYTES;
+    let tools = tools();
+    let long = "x".repeat(DSML_MAX_ARGUMENT_BYTES + 1);
+    let text = format!(
+        "<｜DSML｜tool_calls><｜DSML｜invoke name=\"get_weather\"><｜DSML｜parameter name=\"city\" string=\"true\">{long}</｜DSML｜parameter><｜DSML｜parameter name=\"tz\" string=\"true\">a</｜DSML｜parameter><｜DSML｜parameter name=\"tz\" string=\"true\">b</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"
+    );
+    let mut parsed = parse_tool_calls(&text, Some(&tools));
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].arguments, "{}");
+    for width in [1usize, 4096] {
+        let (streamer, events) = feed_pieces(&fixed_chunks(&text, width), &tools, None, false);
+        let calls = collect(&events);
+        assert_eq!(calls.len(), 1, "width {width}");
+        assert_eq!(calls[&0].name, "get_weather");
+        let plan = streamer.plan_final(&mut parsed.tool_calls, "req-dsml-cap");
+        assert!(plan.orphans.is_empty(), "width {width}: {plan:?}");
+        assert_eq!(plan.calls.len(), 1);
+        assert_eq!(plan.calls[0].index, 0, "width {width}: {plan:?}");
+        assert_eq!(plan.calls[0].streamed, Some(0));
+    }
+}

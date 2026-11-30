@@ -254,8 +254,11 @@ fn absorb(
             state.arg_bytes = state.arg_bytes.saturating_add(text.len());
             if state.arg_bytes > DSML_MAX_ARGUMENT_BYTES {
                 // The final parser stops before a parameter that crosses the
-                // argument cap; this one has partly streamed.
+                // argument cap; this one has partly streamed. It reads no
+                // later parameter either, so a repeated name after this point
+                // must not discard the call the final parser keeps.
                 state.ctx.bailed = true;
+                state.params_seen = DSML_MAX_PARAMS_PER_CALL;
                 return;
             }
             st.emit_args(&mut state.ctx, &json_string_body(text));
