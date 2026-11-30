@@ -70,8 +70,12 @@ import subprocess
 import sys
 import time
 
-import fused_norm_default_summary as default_summary
-import fused_norm_host_state as host_state
+# The sibling modules live next to this file; make them importable when the
+# script is loaded by path (tests load it through importlib).
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import fused_norm_default_summary as default_summary  # noqa: E402
+import fused_norm_host_state as host_state  # noqa: E402
 
 REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 MARK = "[oxide-ckpt-bench] "

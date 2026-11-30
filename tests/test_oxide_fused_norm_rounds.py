@@ -68,6 +68,8 @@ class Args:
     def __init__(self, csv_path, out):
         self.csv = str(csv_path)
         self.out = str(out)
+        # `summarize --experiment` defaults to `oxide` since #3586.
+        self.experiment = "oxide"
 
 
 def summarize(rows):
