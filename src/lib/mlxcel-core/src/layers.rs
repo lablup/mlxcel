@@ -407,6 +407,13 @@ impl QuantizedEmbedding {
         // mis-loaded.
         let w_shape = ffi::array_shape(&weight);
         let s_shape = ffi::array_shape(&scales);
+        // Before reconciliation, which reads the last axis only: the lookup
+        // takes `scales` and `biases` rows by token id (bounded only by the
+        // weight's row count) and the tied head indexes `scales` by output row
+        // in qmv, so a short row axis on either plane reads past its buffer
+        // (issue #3568, the embedding half of #3457).
+        let b_shape = biases.as_ref().map(|b| ffi::array_shape(b));
+        check_scales_leading_axes(prefix, &w_shape, &s_shape, b_shape.as_deref())?;
         let layout = reconcile_quantization_layout_logged(
             &w_shape, &s_shape, group_size, bits, mode, prefix,
         )?;
@@ -2669,7 +2676,10 @@ pub struct QuantizedTensorShapes<'a> {
 /// `{label}.weight` and `{label}.biases` as the checkpoint spells them.
 ///
 /// Used by: [`validate_quantized_packing`],
-///          [`UnifiedLinear::from_weights_with_mode`], SwitchLayers
+///          [`UnifiedLinear::from_weights_with_mode`],
+///          [`QuantizedEmbedding::from_weights_with_mode`] (and so
+///          `QuantizedEmbedding::from_weights` and
+///          `UnifiedEmbedding::from_weights`), SwitchLayers
 ///          (`SwitchLinear::from_stacked_parts`), Raon1MiniQuant
 ///          (`check_scales_match_weight`) and Lille130mShapes
 ///          (`check_packing`, which also covers the quantized embedding)

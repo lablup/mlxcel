@@ -103,9 +103,11 @@ fn embedding_planes(e: &UnifiedEmbedding) -> Option<Planes<'_>> {
 /// A quantized matrix's `scales` / `biases` must match `weight` on the row
 /// axis and describe exactly `cols` inputs. The gather and qmv kernels index
 /// `scales` by row without a bounds check, so a short `scales` reads past its
-/// buffer on the GPU; the embedding loader does not check this itself (the
-/// linear loader does). A group count that disagrees with the unpacked width
-/// makes MLX throw at the first forward, which aborts the process.
+/// buffer on the GPU. The shared embedding and linear loaders refuse a short
+/// row axis themselves (issues #3457 and #3568); this check stays because it
+/// also bounds the column count. A group count that disagrees with the
+/// unpacked width makes MLX throw at the first forward, which aborts the
+/// process.
 fn check_packing(label: &str, planes: Option<Planes<'_>>, cols: usize) -> Result<(), String> {
     let Some((weight, scales, biases, group_size)) = planes else {
         return Ok(());
