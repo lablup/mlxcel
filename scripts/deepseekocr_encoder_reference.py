@@ -16,17 +16,20 @@
 """Generate the reference signatures used by tests/deepseekocr_encoder_parity.rs."""
 
 import argparse
+from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
-from mlx_vlm import load
+from mlx_vlm.utils import load_model
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", help="Local mlx-community/DeepSeek-OCR-4bit checkpoint")
     args = parser.parse_args()
-    model, _ = load(args.checkpoint)
+    # Only the vision towers run here; load_model skips tokenizer and
+    # processor resolution, which depends on the installed transformers.
+    model = load_model(Path(args.checkpoint))
 
     pixels = (np.arange(1024 * 1024 * 3) % 255).astype(np.float32)
     pixels = ((pixels / 255 - 0.5) / 0.5).reshape(1, 1024, 1024, 3)

@@ -20,12 +20,16 @@
 
 use std::path::PathBuf;
 
+mod common;
+
 use mlxcel::vision::encoders::deepseekocr_clip::{ClipConfig, ClipEncoder};
 use mlxcel::vision::encoders::deepseekocr_sam::{SamConfig, SamEncoder};
 use mlxcel_core::MlxArray;
 
+/// Resolved through the shared checkpoint roots so `MLXCEL_REQUIRE_MODELS=1`
+/// turns a missing checkpoint into a failure instead of a silent skip.
 fn model_dir() -> Option<PathBuf> {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models/deepseek-ocr-4bit");
+    let dir = common::repo_model_dir("deepseek-ocr-4bit");
     dir.exists().then_some(dir)
 }
 
