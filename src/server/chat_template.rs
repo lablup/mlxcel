@@ -293,6 +293,24 @@ pub struct ChatTemplateProcessor {
     /// instead of the disaggregated router. `prepare_chat_request_with_cache`
     /// refuses the request instead of reaching that fallback when this is set.
     kimi_k3_family_unrenderable: bool,
+    /// The native DeepSeek-V4 prompt encoder (#3205), the Rust port of the
+    /// checkpoint family's official `encoding_dsv4.py`.
+    ///
+    /// The DeepSeek-V4 checkpoint template never reads `tools`, `tool_calls`,
+    /// tool results or `reasoning_effort`, so when this is `Some` the
+    /// request-preparation path renders through the encoder instead of
+    /// `self.template`. `self.template` stays the checkpoint's own (the
+    /// thinking-marker inference still reads it). Attached by `AppState` at
+    /// construction when the model is `deepseek_v4`, the template is the
+    /// checkpoint's own rather than an operator override, and that template
+    /// does not already render DSML itself; see
+    /// `state::attach_native_chat_renderer_for_model`.
+    deepseek_v4: Option<Arc<super::deepseek_v4_chat::DeepSeekV4Renderer>>,
+    /// The template came from `--chat-template` / `--chat-template-file`
+    /// rather than from the checkpoint. A native renderer that stands in for a
+    /// checkpoint's template (DeepSeek-V4) is not attached over an operator's
+    /// explicit choice.
+    template_is_override: bool,
     /// The checkpoint's `reasoning_effort_steering` block (Raon-1 mini,
     /// #3435): the effort levels the model steers by, read from
     /// `config.json` next to the template. `Some` means a request's
@@ -484,6 +502,7 @@ impl ChatTemplateProcessor {
             family,
             Some(
                 crate::models::ModelType::NemotronParseVLM
+                    | crate::models::ModelType::NemotronParseV35VLM
                     | crate::models::ModelType::UnlimitedOcrVLM
             )
         ) {
@@ -530,6 +549,8 @@ impl ChatTemplateProcessor {
             deepseek_vl2: None,
             kimi_k3: None,
             kimi_k3_family_unrenderable: false,
+            deepseek_v4: None,
+            template_is_override: false,
             reasoning_effort_steering: None,
             #[cfg(test)]
             template_compile_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -560,10 +581,28 @@ impl ChatTemplateProcessor {
             deepseek_vl2: None,
             kimi_k3: None,
             kimi_k3_family_unrenderable: false,
+            deepseek_v4: None,
+            template_is_override: false,
             reasoning_effort_steering: None,
             #[cfg(test)]
             template_compile_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    /// [`Self::with_template`] for an operator template override
+    /// (`--chat-template` / `--chat-template-file`). Recorded so a native
+    /// renderer that replaces a checkpoint's own template (DeepSeek-V4, #3205)
+    /// is not attached over the operator's explicit choice.
+    pub fn with_override_template(template: String) -> Self {
+        let mut processor = Self::with_template(template);
+        processor.template_is_override = true;
+        processor
+    }
+
+    /// Whether the template came from an operator override rather than the
+    /// checkpoint. See [`Self::with_override_template`].
+    pub fn template_is_override(&self) -> bool {
+        self.template_is_override
     }
 
     /// Whether this processor renders with the generic fallback template
@@ -671,6 +710,24 @@ impl ChatTemplateProcessor {
         self.kimi_k3_family_unrenderable
     }
 
+    /// Attach the native DeepSeek-V4 prompt encoder (#3205).
+    ///
+    /// Called once, at `AppState` construction. From then on this processor
+    /// reports itself as tool-capable and the request-preparation path
+    /// renders through [`Self::deepseek_v4`] rather than through the template.
+    pub(crate) fn attach_deepseek_v4(
+        &mut self,
+        renderer: Arc<super::deepseek_v4_chat::DeepSeekV4Renderer>,
+    ) {
+        self.deepseek_v4 = Some(renderer);
+    }
+
+    /// The native DeepSeek-V4 encoder, when one is attached: the single "is
+    /// the native DeepSeek-V4 path active" predicate for the server side.
+    pub(crate) fn deepseek_v4(&self) -> Option<&Arc<super::deepseek_v4_chat::DeepSeekV4Renderer>> {
+        self.deepseek_v4.as_ref()
+    }
+
     /// Set whether to add a generation prompt at the end
     pub fn set_add_generation_prompt(&mut self, add: bool) {
         self.add_generation_prompt = add;
@@ -765,9 +822,12 @@ impl ChatTemplateProcessor {
     ///
     /// Muse Glimmer's pinned template declares the ATEM grammar directly, so
     /// template identity is enough to select ATEM without relying on route-
-    /// local parser ordering.
+    /// local parser ordering. The native DeepSeek-V4 encoder teaches the
+    /// model DSML, so an attached encoder selects `deepseek_v4` (#3205), the
+    /// analogue of mlx-vlm's processor-declared `tool_parser_type`.
     pub fn default_tool_call_format(&self) -> Option<ToolCallFormat> {
-        tool_calls::infer_default_tool_call_format(None, None, Some(&self.template))
+        let model_type = self.deepseek_v4.is_some().then_some("deepseek_v4");
+        tool_calls::infer_default_tool_call_format(None, model_type, Some(&self.template))
     }
 
     /// Resolve a tool-call format while preserving an explicit operator choice.
@@ -775,7 +835,8 @@ impl ChatTemplateProcessor {
         &self,
         explicit: Option<ToolCallFormat>,
     ) -> Option<ToolCallFormat> {
-        tool_calls::resolve_tool_call_format(explicit, None, None, Some(&self.template))
+        let model_type = self.deepseek_v4.is_some().then_some("deepseek_v4");
+        tool_calls::resolve_tool_call_format(explicit, None, model_type, Some(&self.template))
     }
 
     /// The tool-call format a forced `tool_choice` (`"required"` or a named
@@ -789,6 +850,11 @@ impl ChatTemplateProcessor {
     /// [`default_tool_call_format`](Self::default_tool_call_format) reports
     /// `Atem`, returns `None` and gets the instruction and tool narrowing only.
     pub fn forced_tool_call_format(&self) -> Option<ToolCallFormat> {
+        // DSML has no JSON wire shape to force, and the template the marker
+        // scan read is not the one this request renders with (#3205).
+        if self.deepseek_v4.is_some() {
+            return None;
+        }
         self.forced_tool_call_format
     }
 
@@ -946,8 +1012,10 @@ impl ChatTemplateProcessor {
     /// Used by: routes/health
     pub fn supports_tools_hint(&self) -> bool {
         // The K3 XTML format renders tool declarations, tool calls and tool
-        // results natively, so there is no template text to probe.
-        self.kimi_k3.is_some() || self.template_mentions_tools()
+        // results natively, so there is no template text to probe. The native
+        // DeepSeek-V4 encoder does the same in DSML (#3205); its checkpoint
+        // template is the one that never reads `tools`.
+        self.kimi_k3.is_some() || self.deepseek_v4.is_some() || self.template_mentions_tools()
     }
 
     /// Conservative string-based heuristic for whether the Jinja template
@@ -969,7 +1037,7 @@ impl ChatTemplateProcessor {
     ///
     /// Falls back to the string-heuristic if template rendering fails.
     pub fn supports_tools(&mut self) -> bool {
-        if self.kimi_k3.is_some() {
+        if self.kimi_k3.is_some() || self.deepseek_v4.is_some() {
             return true;
         }
         if let Some(cached) = self.supports_tools_cached {
@@ -1067,6 +1135,13 @@ impl ChatTemplateProcessor {
                 name,
                 "thinking" | "enable_thinking" | "thinking_effort" | "reasoning_effort"
             );
+        }
+        // The native DeepSeek-V4 encoder (#3205) reads the same thinking pair
+        // and the portable `reasoning_effort`; its checkpoint template
+        // mentions none of them except through the `thinking_mode` sentinel,
+        // so answering from the template would drop a request's effort.
+        if self.deepseek_v4.is_some() {
+            return matches!(name, "thinking" | "enable_thinking" | "reasoning_effort");
         }
         self.template.contains(name)
     }
@@ -2348,7 +2423,8 @@ fn builtin_chat_template(family: Option<crate::models::ModelType>) -> Option<&'s
         crate::models::ModelType::Florence2VLM => Some(FLORENCE2_CHAT_TEMPLATE),
         // Same text-verbatim contract: the rendered text is the task prompt
         // that seeds the decoder, and the page travels out-of-band.
-        crate::models::ModelType::NemotronParseVLM => Some(FLORENCE2_CHAT_TEMPLATE),
+        crate::models::ModelType::NemotronParseVLM
+        | crate::models::ModelType::NemotronParseV35VLM => Some(FLORENCE2_CHAT_TEMPLATE),
         crate::models::ModelType::GotOcrVLM => Some(GOT_OCR_CHAT_TEMPLATE),
         crate::models::ModelType::Plamo2VLM => Some(PLAMO2_VL_CHAT_TEMPLATE),
         crate::models::ModelType::UnlimitedOcrVLM => Some(UNLIMITED_OCR_CHAT_TEMPLATE),
@@ -2422,6 +2498,8 @@ impl std::fmt::Debug for ChatTemplateProcessor {
             .field("forced_tool_call_format", &self.forced_tool_call_format)
             .field("compiled_template", &self.compiled_template.get().is_some())
             .field("kimi_k3", &self.kimi_k3.is_some())
+            .field("deepseek_v4", &self.deepseek_v4.is_some())
+            .field("template_is_override", &self.template_is_override)
             .finish_non_exhaustive()
     }
 }

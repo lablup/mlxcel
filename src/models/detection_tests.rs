@@ -2813,3 +2813,16 @@ fn nanbeige_model_type_is_detected() {
 
     fs::remove_dir_all(model_dir).unwrap();
 }
+
+#[test]
+fn nemotron_parse_v35_raw_and_converted_detection() {
+    for config in [
+        r#"{"model_type":"nemotron_parse","architectures":["Other","RadioMBartPrefixForCausalLM"]}"#,
+        r#"{"model_type":"nemotron_parse_v3_5","text_config":{}}"#,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("config.json"), config).unwrap();
+        let family = super::detection::get_model_type(dir.path()).unwrap();
+        assert_eq!(format!("{family:?}"), "NemotronParseV35VLM");
+    }
+}

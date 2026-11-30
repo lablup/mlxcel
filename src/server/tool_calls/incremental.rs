@@ -24,9 +24,10 @@
 //!
 //! Formats streamed: Hermes `<tool_call>{json}</tool_call>`, Mistral
 //! `[TOOL_CALLS]NAME[ARGS]{json}` and the `[TOOL_CALLS] [{..}]` list, Llama 3
-//! JSON (bare, or after `<|python_tag|>`), and Qwen3-Coder
-//! `<tool_call><function=..><parameter=..>` XML. Every other format produces no
-//! events, and the routes emit its calls in one shot as before.
+//! JSON (bare, or after `<|python_tag|>`), Qwen3-Coder
+//! `<tool_call><function=..><parameter=..>` XML, and DeepSeek-V4 DSML
+//! `<｜DSML｜tool_calls><｜DSML｜invoke name=..>` (#3205). Every other format
+//! produces no events, and the routes emit its calls in one shot as before.
 //!
 //! The streamer mirrors the final parsers' gates: thinking blocks are skipped,
 //! Mistral and bare JSON are claimed only at the start of the visible text,
@@ -37,6 +38,7 @@
 //!
 //! Used by: routes/chat, routes/responses
 
+mod dsml;
 mod json_call;
 mod mistral;
 mod qwen;
@@ -46,9 +48,11 @@ pub use self::reconcile::{FinalCallPlan, FinalPlan};
 
 use std::collections::HashSet;
 
+use self::dsml::DsmlState;
 use self::json_call::{JsonCallState, JsonContainer, JsonFamily};
 use self::mistral::MistralState;
 use self::qwen::QwenState;
+use super::deepseek_v4::{DSML_BLOCK_CLOSE, DSML_MAX_INPUT_BYTES, capped_prefix};
 use super::parser::{THINKING_MARKER_PAIRS, resolve_tool_name};
 use crate::server::types::request::Tool;
 
@@ -96,6 +100,7 @@ enum Family {
     Qwen3Coder,
     Mistral,
     Llama3,
+    DeepSeekV4,
 }
 
 /// Per-call bookkeeping shared by every format.
@@ -129,6 +134,7 @@ enum Mode {
     List(json_call::ListState),
     Mistral(Box<MistralState>),
     Qwen(Box<QwenState>),
+    Dsml(Box<DsmlState>),
     Done,
 }
 
@@ -155,6 +161,8 @@ pub struct IncrementalToolCallStreamer {
     family: Option<Family>,
     /// Tool-known calls seen so far (the next call's index).
     ordinals: usize,
+    /// Wire index occupied by a discarded DSML start. No further starts follow it.
+    discarded_index: Option<usize>,
     calls: Vec<StreamedToolCall>,
     tool_names: HashSet<String>,
     tools: Vec<Tool>,
@@ -163,6 +171,10 @@ pub struct IncrementalToolCallStreamer {
     seen_model_ids: HashSet<String>,
     /// Qwen3-Coder calls read, against `QWEN3_CODER_MAX_CALLS`.
     qwen_calls: usize,
+    /// Completed DSML invokes, before tool filtering and across all blocks.
+    dsml_calls: usize,
+    /// Remaining budget in the trimmed, non-thinking text the DSML parser sees.
+    dsml_bytes_left: usize,
     events: Vec<ToolCallStreamEvent>,
 }
 
@@ -189,12 +201,15 @@ impl IncrementalToolCallStreamer {
             at_start: true,
             family: None,
             ordinals: 0,
+            discarded_index: None,
             calls: Vec::new(),
             tool_names: tools.iter().map(|t| t.function.name.clone()).collect(),
             tools: tools.to_vec(),
             specific_function: specific_function.map(str::to_string),
             seen_model_ids: HashSet::new(),
             qwen_calls: 0,
+            dsml_calls: 0,
+            dsml_bytes_left: DSML_MAX_INPUT_BYTES,
             events: Vec::new(),
         }
     }
@@ -260,7 +275,20 @@ impl IncrementalToolCallStreamer {
         let mut pos = 0usize;
         while pos < input.len() {
             let mode = std::mem::replace(&mut self.mode, Mode::Done);
+            let thinking = matches!(mode, Mode::Thinking { .. });
             let (mode, progress) = self.step(mode, &input[pos..]);
+            if !thinking
+                && !matches!(mode, Mode::Thinking { .. })
+                && let Progress::Consumed(n) = progress
+            {
+                let consumed = &input[pos..pos + n];
+                let visible = if self.dsml_bytes_left == DSML_MAX_INPUT_BYTES {
+                    consumed.trim_start()
+                } else {
+                    consumed
+                };
+                self.dsml_bytes_left = self.dsml_bytes_left.saturating_sub(visible.len());
+            }
             self.mode = mode;
             match progress {
                 Progress::Consumed(n) => pos += n,
@@ -290,6 +318,22 @@ impl IncrementalToolCallStreamer {
             Mode::List(state) => json_call::step_list(self, state, s),
             Mode::Mistral(state) => mistral::step_mistral(self, state, s),
             Mode::Qwen(state) => qwen::step_qwen(self, state, s),
+            Mode::Dsml(state) => {
+                let prefix = capped_prefix(s, self.dsml_bytes_left);
+                if !prefix.is_empty() {
+                    let result = dsml::step_dsml(self, state, prefix);
+                    if !matches!(result.1, Progress::NeedMore) || s.len() < self.dsml_bytes_left {
+                        return result;
+                    }
+                }
+                // No further header or invoke close can fit in the budget.
+                (
+                    Mode::SkipUntil {
+                        marker: DSML_BLOCK_CLOSE,
+                    },
+                    Progress::Consumed(0),
+                )
+            }
             Mode::Done => (Mode::Done, Progress::Consumed(s.len())),
         }
     }
@@ -309,6 +353,10 @@ impl IncrementalToolCallStreamer {
             for (open, close) in THINKING_MARKER_PAIRS {
                 match prefix_state(rest, open) {
                     Prefix::Full => {
+                        // Charge preceding visible text, but not the thinking opener.
+                        if i != 0 {
+                            return (Mode::Outer, Progress::Consumed(i));
+                        }
                         return (
                             Mode::Thinking {
                                 closes: vec![close],
@@ -323,10 +371,18 @@ impl IncrementalToolCallStreamer {
             // Only the family the stream committed to can add calls: the
             // final dispatcher keeps one format's calls.
             let open_to = |f: Family| self.family.is_none_or(|locked| locked == f);
-            let mut openers: Vec<(&'static str, Mode)> = Vec::with_capacity(3);
+            let mut openers: Vec<(&'static str, Mode)> = Vec::with_capacity(4);
             openers.push((TOOL_CALL_OPEN, Mode::HermesBody));
             if open_to(Family::Llama3) {
                 openers.push((PYTHON_TAG, Mode::List(json_call::ListState::python_tag())));
+            }
+            // Only a `<` can start the DSML opener, so the state is not
+            // allocated for every other character of visible text.
+            if b == b'<' && open_to(Family::DeepSeekV4) {
+                openers.push((
+                    super::deepseek_v4::DSML_BLOCK_OPEN,
+                    Mode::Dsml(Box::default()),
+                ));
             }
             if self.at_start {
                 openers.push((TOOL_CALLS_MARKER, Mode::Mistral(Box::default())));

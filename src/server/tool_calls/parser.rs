@@ -20,7 +20,7 @@
 //! Used by: routes/chat, tool_calls::mod
 
 use super::types::{ParsedToolCall, ToolCallFormat, ToolCallParseResult};
-use super::{atem, formats, inkling};
+use super::{atem, deepseek_v4, formats, inkling};
 use crate::server::types::request::Tool;
 
 /// Strip thinking/reasoning blocks from model output before parsing.
@@ -142,6 +142,16 @@ fn clean_content_markers(text: &str) -> String {
     // which would otherwise keep the `]<]minimax[>[` token in front of the
     // embedded `<tool_call>` as content (#2464).
     let text = strip_blocks(&text, MINIMAX_M3_TOOL_OPEN, MINIMAX_M3_TOOL_CLOSE);
+    // DeepSeek-V4 DSML (#3205): a `<｜DSML｜tool_calls>` block that did not
+    // become a call (no-tools request, undeclared tool, malformed or
+    // unterminated invoke) is dropped whole, contents included, for the same
+    // reason as the Hermes block below. The streaming `CHAT_DELIMITERS` table
+    // suppresses the same block.
+    let text = strip_blocks(
+        &text,
+        deepseek_v4::DSML_BLOCK_OPEN,
+        deepseek_v4::DSML_BLOCK_CLOSE,
+    );
     let text = strip_hermes_tool_blocks(&text);
     // Llama 3.x: a `<|python_tag|>` call `try_llama3` did not parse (no-tools
     // request, unknown function, malformed JSON), dropped for the same reason
@@ -622,6 +632,21 @@ pub fn parse_tool_calls_with_context(
     // resembles MiniMax-M2's `<invoke name=...>` grammar, so ATEM gets the first
     // chance to own namespaced Muse output.
     if let Some(mut result) = atem::try_atem(text) {
+        if let Some(tools) = tools {
+            result.tool_calls = filter_by_tools(result.tool_calls, tools);
+        }
+        if result.has_tool_calls() {
+            return result;
+        }
+    }
+
+    // DeepSeek-V4 DSML (#3205). Its `<｜DSML｜tool_calls>` opener (U+FF5C
+    // fullwidth bars) is unique to the family, so it declines cleanly on
+    // every other format's output. It runs before MiniMax M3 and the marker
+    // loop with the same fall-through as ATEM: when its calls filter down to
+    // empty the dispatcher continues, and `clean_content_markers` drops the
+    // block from the content.
+    if let Some(mut result) = deepseek_v4::try_deepseek_v4(text) {
         if let Some(tools) = tools {
             result.tool_calls = filter_by_tools(result.tool_calls, tools);
         }

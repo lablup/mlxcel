@@ -8,12 +8,11 @@ The WebUI builds its controls on `@lablup/ui-common` 0.2, Lablup's layer over As
 |---|---|---|
 | `@lablup/ui-common` | `0.2.0-alpha.21` | Re-exports Astryx 0.7.11 one to one (`@lablup/ui-common/<Component>`, `@lablup/ui-common/lab`, `/i18n`, `/theme`) and adds Lablup's own components (PageHeader, PageLayout, ErrorState, StatCard, SmoothHeight, ...). Its form controls (`Selector`, `TextInput`, ...) are `Form.Item` wrappers that take no `label` of their own. |
 | `@lablup/ui-common-cli` | `0.2.0-alpha.21` (dev) | The `ui-common` bin: component and docs lookup, `ui-common agents` (the generated block in `webui/AGENTS.md`) and `ui-common astryx theme build`. |
-| `@astryxdesign/lab` | `0.7.11-canary.d810271` | Peer of ui-common; only its stylesheet ships. |
 | `@stylexjs/stylex` | `0.19.2` | The StyleX runtime. No StyleX compiler runs in this build: Astryx and ui-common ship compiled CSS. |
 
 Every version is exact. `@lablup/ui-common` and `@lablup/ui-common-cli` move together, to the same version, in one change: after a bump run `pnpm install`, `pnpm exec ui-common upgrade --from <old version>` (read the report; `--apply` is not part of the workflow), `node scripts/layer-slide-rules.mjs`, `pnpm run build:themes`, and regenerate the agent block with `pnpm exec ui-common agents --write AGENTS.md`, all from `webui/`. `pnpm --dir webui run check:agents` fails while the block is stale, and `check:themes` while the built themes are.
 
-`webui/pnpm-workspace.yaml` declines the Astryx postinstall scripts (pnpm 11 `allowBuilds`) and overrides `@astryxdesign/lab>@astryxdesign/core` to `0.7.11`, so there is one copy of Astryx core and every layer shares its theme and layer contexts; `src/design-system/ui-common-dependencies.test.ts` fails when the lockfile resolves a second core. The lockfile keeps the published tarball integrity; no source is vendored.
+`webui/pnpm-workspace.yaml` declines the Astryx postinstall scripts (pnpm 11 `allowBuilds`). `@astryxdesign/lab`, an optional peer of ui-common, is not installed: it peers on a canary of Astryx core, so it would bring a second copy with its own theme and layer contexts, and nothing imports `@lablup/ui-common/lab`. `src/design-system/ui-common-dependencies.test.ts` fails when the lockfile resolves a second core or installs lab. The lockfile keeps the published tarball integrity; no source is vendored.
 
 ## Import rules
 
