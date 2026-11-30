@@ -90,6 +90,11 @@ impl ModelArgs {
             .overrides
             .get(module)
             .or_else(|| q.overrides.get(&format!("language_model.{module}")))
+            // mlx-lm records a module its predicate skipped as `false` (and
+            // may record a default-quantized one as `true`). Neither changes
+            // the parameters: an unquantized module ships no `.scales` and
+            // loads dense.
+            .filter(|v| !v.is_boolean())
         {
             let entry: crate::models::config::QuantizationArgs =
                 serde_json::from_value(v.clone()).map_err(|e| format!("{module}: {e}"))?;

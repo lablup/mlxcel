@@ -174,6 +174,18 @@ fn vendor_embedding_bits_yield_to_explicit_module_overrides() {
     }
 }
 
+/// mlx-lm writes `false` for a module its quantization predicate skipped
+/// (the router gate) and may write `true`; both keep the top-level block.
+#[test]
+fn boolean_module_overrides_keep_the_top_level_parameters() {
+    let mut cfg = config();
+    cfg["quantization"] = json!({"group_size":64,"bits":4,
+        "model.layers.1.mlp.gate":false,"language_model.model.norm":true});
+    let args: super::flint::ModelArgs = serde_json::from_value(cfg).unwrap();
+    assert_eq!(args.quant("model.layers.1.mlp.gate").unwrap(), (64, 4));
+    assert_eq!(args.quant("model.norm").unwrap(), (64, 4));
+}
+
 #[test]
 fn packed_views_preserve_bytes_and_bias_aliases() {
     use mlxcel_core::{array_dtype, array_shape, array_to_raw_bytes, astype, dtype, eval};
