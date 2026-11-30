@@ -39,6 +39,8 @@
 //!   stream. The bare-JSON form carries no marker and is not held back.
 //! - ATEM (Muse/Onyx): `<atem:function_calls>` plus attribute-bearing
 //!   `<atem:invoke name=...>` / `<atem:parameter name=...>` tags
+//! - DeepSeek-V4 DSML: `<｜DSML｜tool_calls>` / `</｜DSML｜tool_calls>` (U+FF5C
+//!   fullwidth bars), suppressed whole like the Hermes block
 //! - gpt-oss Harmony: `<|channel|>NAME ...<|message|>` headers routed the way
 //!   `formats::try_harmony` routes them (`analysis` to reasoning, `final` and
 //!   recipient-less `commentary` to content, a `to=` recipient to a tool call),
@@ -537,6 +539,15 @@ const CHAT_DELIMITERS: &[(&str, DelimiterAction)] = &[
     // longest delimiter, so the partial-match window is unchanged.
     ("</longcat_tool_call>", DelimiterAction::ExitToolCall),
     ("<longcat_tool_call>", DelimiterAction::EnterToolCall),
+    // DeepSeek-V4 DSML (#3205): `<｜DSML｜tool_calls>...</｜DSML｜tool_calls>`,
+    // the bars being U+FF5C. Exit before enter, the Hermes convention. The
+    // markers part from every other `<`-prefixed entry at byte 1 (`<｜` is
+    // `<` then 0xEF, where the others continue `<t`, `<|`, `<a`, `<l`, ...,
+    // and `</` rows continue `/t`, `/l`, ... where this one continues
+    // `/｜`), so the partial-match window resolves them. They are 22 and 23
+    // bytes, under the longest delimiter, so `max_delim_len` is unchanged.
+    ("</｜DSML｜tool_calls>", DelimiterAction::ExitToolCall),
+    ("<｜DSML｜tool_calls>", DelimiterAction::EnterToolCall),
     // Kimi K3 XTML. Exit before enter, mirroring the Hermes convention above.
     // The `response` tags bracket the visible answer, so they are stripped
     // rather than suppressing what they contain.
