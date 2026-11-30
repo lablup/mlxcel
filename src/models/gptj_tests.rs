@@ -276,3 +276,30 @@ fn last_row_logits_match_full_and_chunked_prefill() {
         &[3, 1, 4, 1, 5, 2, 6],
     );
 }
+
+#[test]
+fn n_inner_sets_the_mlp_width_and_null_keeps_four_times_n_embd() {
+    let mut narrow = weights();
+    let inner = WIDTH * 2;
+    narrow.insert("model.h.0.mlp.fc_in.weight".into(), diagonal(inner, WIDTH));
+    narrow.insert(
+        "model.h.0.mlp.fc_in.bias".into(),
+        vector(&vec![0.25; inner]),
+    );
+    narrow.insert("model.h.0.mlp.fc_out.weight".into(), diagonal(WIDTH, inner));
+    assert!(GptJModel::from_weights(&narrow, &args()).is_err());
+
+    let mut config = config();
+    config["n_inner"] = serde_json::json!(inner);
+    let sized: ModelArgs = serde_json::from_value(config.clone()).unwrap();
+    assert_eq!(sized.inner_dim(), inner);
+    GptJModel::from_weights(&narrow, &sized).unwrap();
+
+    config["n_inner"] = serde_json::Value::Null;
+    let null: ModelArgs = serde_json::from_value(config.clone()).unwrap();
+    assert_eq!(null.inner_dim(), 4 * WIDTH);
+
+    config["n_inner"] = serde_json::json!(0);
+    let zero: ModelArgs = serde_json::from_value(config).unwrap();
+    assert!(zero.validate().unwrap_err().contains("n_inner"));
+}

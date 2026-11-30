@@ -30,6 +30,8 @@ pub struct GptJConfig {
     pub n_head: usize,
     pub n_layer: usize,
     pub n_positions: usize,
+    /// MLP width; HF `GPTJConfig` uses `4 * n_embd` when it is null or absent.
+    pub n_inner: Option<usize>,
     pub rotary_dim: Option<usize>,
     pub layer_norm_epsilon: f32,
     pub vocab_size: usize,
@@ -44,6 +46,7 @@ impl Default for GptJConfig {
             n_head: 16,
             n_layer: 28,
             n_positions: 2048,
+            n_inner: None,
             rotary_dim: Some(64),
             layer_norm_epsilon: 1e-5,
             vocab_size: 50400,
@@ -54,6 +57,10 @@ impl Default for GptJConfig {
 }
 
 impl GptJConfig {
+    pub fn inner_dim(&self) -> usize {
+        self.n_inner.unwrap_or(4 * self.n_embd)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         for (name, value, limit) in [
             ("n_embd", self.n_embd, 65536),
@@ -66,6 +73,14 @@ impl GptJConfig {
                     "GPT-J {name} ({value}) must be between 1 and {limit}"
                 ));
             }
+        }
+        if let Some(inner) = self.n_inner
+            && !(1..=1 << 20).contains(&inner)
+        {
+            return Err(format!(
+                "GPT-J n_inner ({inner}) must be between 1 and {}",
+                1 << 20
+            ));
         }
         if self.n_head == 0 || !self.n_embd.is_multiple_of(self.n_head) {
             return Err(format!(
@@ -239,6 +254,7 @@ impl GptJModel {
             .as_ref()
             .map_or((64, 4), |q| (q.group_size, q.bits));
         let dim = args.n_embd;
+        let inner = args.inner_dim();
         let head_dim = (dim / args.n_head) as i32;
         let wte_key = format!("{root}.wte");
         let wte = UnifiedEmbedding::from_weights(weights, &wte_key, group, bits)?;
@@ -271,8 +287,8 @@ impl GptJModel {
                 k_proj: attn("k_proj")?,
                 v_proj: attn("v_proj")?,
                 out_proj: attn("out_proj")?,
-                fc_in: linear(&format!("{prefix}.mlp.fc_in"), dim, 4 * dim, true)?,
-                fc_out: linear(&format!("{prefix}.mlp.fc_out"), 4 * dim, dim, true)?,
+                fc_in: linear(&format!("{prefix}.mlp.fc_in"), dim, inner, true)?,
+                fc_out: linear(&format!("{prefix}.mlp.fc_out"), inner, dim, true)?,
                 heads: args.n_head as i32,
                 head_dim,
                 rotary_dim: args.rotary_dim.map_or(head_dim, |d| d as i32),
