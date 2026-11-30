@@ -57,10 +57,14 @@ impl IncrementalToolCallStreamer {
     /// gets no further delta.
     pub fn plan_final(&self, parsed: &mut [ParsedToolCall], request_id: &str) -> FinalPlan {
         let mut matched = vec![false; self.calls.len()];
-        let mut next_free = parsed.len().max(self.ordinals);
+        let reserved = usize::from(self.discarded_index.is_some());
+        let mut next_free = (parsed.len() + reserved).max(self.ordinals);
         let mut plan = FinalPlan::default();
         for (i, call) in parsed.iter_mut().enumerate() {
-            let streamed = self.call_position(i);
+            // A discarded start cannot be retracted or reused. Shift its valid
+            // siblings together so their wire indices still reflect parsed order.
+            let index = i + usize::from(self.discarded_index.is_some_and(|slot| i >= slot));
+            let streamed = self.call_position(index);
             let entry = match streamed {
                 Some(pos) if self.calls[pos].name == call.name => {
                     matched[pos] = true;
@@ -82,7 +86,7 @@ impl IncrementalToolCallStreamer {
                     }
                     FinalCallPlan {
                         parsed_index: i,
-                        index: i,
+                        index,
                         streamed: Some(pos),
                         remainder,
                     }
@@ -107,7 +111,7 @@ impl IncrementalToolCallStreamer {
                 }
                 None => FinalCallPlan {
                     parsed_index: i,
-                    index: i,
+                    index,
                     streamed: None,
                     remainder: None,
                 },
@@ -117,7 +121,7 @@ impl IncrementalToolCallStreamer {
         for (pos, matched) in matched.iter().enumerate() {
             if !matched {
                 let call = &self.calls[pos];
-                if call.index >= parsed.len() {
+                if Some(call.index) == self.discarded_index || call.index >= parsed.len() {
                     tracing::warn!(
                         target: "mlxcel::tool_calls",
                         request_id,

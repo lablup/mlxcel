@@ -585,3 +585,295 @@ fn tail_call_in_unclosed_reasoning_is_left_to_the_final_emission() {
         }
     }
 }
+
+// ============================================================
+// DeepSeek-V4 DSML (#3205)
+// ============================================================
+
+/// The issue's two-invoke example, with the model's prose and the newline
+/// after `</think>` DeepSeek-V4 writes before a call.
+const DSML: &str = "Let me check.\n\n<｜DSML｜tool_calls>
+<｜DSML｜invoke name=\"get_weather\">
+<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>
+<｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter>
+</｜DSML｜invoke>
+<｜DSML｜invoke name=\"get_time\">
+<｜DSML｜parameter name=\"tz\" string=\"true\">Europe/Paris</｜DSML｜parameter>
+</｜DSML｜invoke>
+</｜DSML｜tool_calls>";
+
+fn fixed_chunks(text: &str, width: usize) -> Vec<&str> {
+    let bounds: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain([text.len()])
+        .collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < bounds.len() {
+        let j = (i + width).min(bounds.len() - 1);
+        out.push(&text[bounds[i]..bounds[j]]);
+        i = j;
+    }
+    out
+}
+
+/// The upstream `test_deepseek_streamed_tool_calls` shape: chunk sizes 1 and
+/// 17, fragments concatenating to the final `arguments`, and the streamed id
+/// kept by the final emission.
+#[test]
+fn dsml_streams_arguments() {
+    let tools = tools();
+    for width in [1usize, 17] {
+        let pieces = fixed_chunks(DSML, width);
+        assert_eq!(pieces.concat(), DSML);
+        let (streamer, events) = feed_pieces(&pieces, &tools, None, false);
+        let streamed = collect(&events);
+        let mut parsed = parse_tool_calls(DSML, Some(&tools));
+        assert_eq!(
+            parsed.format,
+            Some(crate::server::tool_calls::ToolCallFormat::DeepSeekV4)
+        );
+        assert_eq!(streamed.len(), 2, "width {width}: {events:?}");
+        assert_eq!(streamed[&0].name, "get_weather");
+        assert_eq!(streamed[&0].arguments, r#"{"city":"Paris","days":3}"#);
+        assert_eq!(streamed[&1].name, "get_time");
+        assert_eq!(streamed[&1].arguments, r#"{"tz":"Europe/Paris"}"#);
+        // A `string="true"` value streams as it is generated: fed one
+        // character at a time, `Paris` arrives in one delta per character
+        // (after `{` and `"city":"`, before `"`, the `days` member and `}`).
+        if width == 1 {
+            assert_eq!(streamed[&0].deltas, 10, "{events:?}");
+        }
+        let plan = streamer.plan_final(&mut parsed.tool_calls, "req-dsml");
+        assert!(plan.orphans.is_empty());
+        for (index, entry) in plan.calls.iter().enumerate() {
+            assert_eq!(entry.streamed, Some(index));
+            assert_eq!(entry.remainder.as_deref(), Some(""));
+            assert_eq!(
+                parsed.tool_calls[index].id.as_deref(),
+                Some(streamed[&index].id.as_str())
+            );
+        }
+    }
+    assert_streams_like_final(DSML, None, false);
+}
+
+/// A marker split at every character boundary between two fragments streams
+/// the same calls as the whole text.
+#[test]
+fn dsml_split_at_every_boundary_streams_like_final() {
+    let tools = tools();
+    let parsed = parse_tool_calls(DSML, Some(&tools));
+    for (at, _) in DSML.char_indices().skip(1) {
+        let (_, events) = feed_pieces(&[&DSML[..at], &DSML[at..]], &tools, None, false);
+        let calls = collect(&events);
+        assert_eq!(calls.len(), 2, "split at {at}");
+        for (index, call) in &calls {
+            assert_eq!(
+                call.arguments, parsed.tool_calls[*index].arguments,
+                "split at {at}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dsml_values_stream_like_final() {
+    for text in [
+        // Verbatim string with surrounding whitespace, quotes and a newline.
+        "<｜DSML｜tool_calls><｜DSML｜invoke name=\"get_weather\"><｜DSML｜parameter name=\"city\" string=\"true\">  \"New\"\nYork </｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>",
+        // No string attribute (JSON), raw fallback, nested JSON, non-ASCII.
+        "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"days\">7</｜DSML｜parameter>\n<｜DSML｜parameter name=\"city\" string=\"false\">東京</｜DSML｜parameter>\n<｜DSML｜parameter name=\"extra\" string=\"false\">{\"a\": [1, {\"b\": null}]}</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
+        // Tolerated whitespace inside the tags; an invoke with no parameters.
+        "<｜DSML｜tool_calls><｜DSML｜invoke\n name=\"get_time\" ></｜DSML｜invoke><｜DSML｜invoke name=\"get_weather\"><｜DSML｜parameter\tname=\"city\"\n string=\"true\" >Zoë 🌧</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>",
+        // A malformed header is skipped by both, and the next invoke still counts.
+        "<｜DSML｜tool_calls><｜DSML｜invoke name=get_time></｜DSML｜invoke><｜DSML｜invoke name=\"get_time\"><｜DSML｜parameter name=\"tz\" string=\"maybe\">x</｜DSML｜parameter><｜DSML｜parameter name=\"tz\" string=\"true\">UTC</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>",
+        // An unclosed block: the complete invoke still streams and parses.
+        "<｜DSML｜tool_calls><｜DSML｜invoke name=\"get_time\"><｜DSML｜parameter name=\"tz\" string=\"true\">UTC</｜DSML｜parameter></｜DSML｜invoke>",
+    ] {
+        let calls = assert_streams_like_final(text, None, false);
+        assert!(!calls.is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn dsml_unknown_tools_take_no_index_and_thinking_is_not_streamed() {
+    let unknown = "<｜DSML｜tool_calls><｜DSML｜invoke name=\"nope\"><｜DSML｜parameter name=\"x\" string=\"true\">1</｜DSML｜parameter></｜DSML｜invoke><｜DSML｜invoke name=\"get_time\"><｜DSML｜parameter name=\"tz\" string=\"true\">UTC</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>";
+    let calls = assert_streams_like_final(unknown, None, false);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[&0].name, "get_time");
+
+    let tools = tools();
+    let in_thinking = format!("<think>maybe {DSML} later</think>The answer.");
+    let (_, events) = feed_pieces(&per_char(&in_thinking), &tools, None, false);
+    assert!(events.is_empty(), "{events:?}");
+    // DeepSeek-V4's thinking prompt primes `<think>`: nothing streams until
+    // the model closes it.
+    let primed = format!("Reasoning about {DSML}</think>\n\n{DSML}");
+    let (_, events) = feed_pieces(&per_char(&primed), &tools, None, true);
+    assert_eq!(collect(&events).len(), 2);
+}
+
+#[test]
+fn dsml_malformed_output_feeds_and_plans() {
+    for text in [
+        // Repeated parameter: the final parse drops the invoke.
+        "<｜DSML｜tool_calls><｜DSML｜invoke name=\"get_time\"><｜DSML｜parameter name=\"tz\" string=\"true\">A</｜DSML｜parameter><｜DSML｜parameter name=\"tz\" string=\"true\">B</｜DSML｜parameter></｜DSML｜invoke><｜DSML｜invoke name=\"get_weather\"></｜DSML｜invoke></｜DSML｜tool_calls>",
+        // Invoke cut off by the block close, then by the end of the stream.
+        "<｜DSML｜tool_calls><｜DSML｜invoke name=\"get_time\"><｜DSML｜parameter name=\"tz\" string=\"true\">UT</｜DSML｜tool_calls>",
+        "<｜DSML｜tool_calls><｜DSML｜invoke name=\"get_time\"><｜DSML｜parameter name=\"tz\" string=\"true\">UT",
+        // Parameter cut off by the invoke close.
+        "<｜DSML｜tool_calls><｜DSML｜invoke name=\"get_weather\"><｜DSML｜parameter name=\"city\" string=\"true\">Par</｜DSML｜invoke></｜DSML｜tool_calls>",
+        "<｜DSML｜tool_calls><｜DSML｜invoke name=\"get_weather\"><｜DSML｜parameter name=\"days\">3</｜DSML｜invoke></｜DSML｜tool_calls>",
+        // Header never completes.
+        "<｜DSML｜tool_calls><｜DSML｜invoke name=\"get_weather",
+    ] {
+        assert_feeds_and_plans(text);
+    }
+}
+
+#[test]
+fn dsml_held_input_stays_bounded() {
+    let tools = tools();
+    let long = "x".repeat(50_000);
+    for text in [
+        format!(
+            "<｜DSML｜tool_calls><｜DSML｜invoke name=\"get_weather\"><｜DSML｜parameter name=\"city\" string=\"true\">{long}</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"
+        ),
+        format!(
+            "<｜DSML｜tool_calls><｜DSML｜invoke name=\"get_weather\"><｜DSML｜parameter name=\"city\">\"{long}\"</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"
+        ),
+    ] {
+        let mut streamer = IncrementalToolCallStreamer::new(&tools, None, false);
+        let mut sent = String::new();
+        for piece in per_char(&text) {
+            for event in streamer.feed(piece) {
+                if let ToolCallStreamEvent::ArgsDelta { delta, .. } = event {
+                    sent.push_str(&delta);
+                }
+            }
+            assert!(
+                streamer.pending.len() <= 32,
+                "held {}",
+                streamer.pending.len()
+            );
+        }
+        let parsed = parse_tool_calls(&text, Some(&tools));
+        assert_eq!(sent, parsed.tool_calls[0].arguments);
+    }
+    // A header that never decides is dropped past `MAX_NAME_BYTES`.
+    let endless = format!("<｜DSML｜tool_calls><｜DSML｜invoke name=\"{long}");
+    let mut streamer = IncrementalToolCallStreamer::new(&tools, None, false);
+    for piece in per_char(&endless) {
+        streamer.feed(piece);
+        assert!(streamer.pending.len() <= super::MAX_NAME_BYTES + 32);
+    }
+}
+
+#[test]
+fn dsml_call_limit_spans_blocks_and_keeps_prose() {
+    use crate::server::tool_calls::deepseek_v4::{
+        DSML_BLOCK_CLOSE, DSML_BLOCK_OPEN, DSML_MAX_CALLS,
+    };
+    let tools = tools();
+    let weather = "<｜DSML｜invoke name=\"get_weather\"></｜DSML｜invoke>";
+    let time = "<｜DSML｜invoke name=\"get_time\"></｜DSML｜invoke>";
+    let first = weather.repeat(DSML_MAX_CALLS - 1);
+    for extra in ["", weather] {
+        let text = format!(
+            "before{DSML_BLOCK_OPEN}{first}{DSML_BLOCK_CLOSE}between{DSML_BLOCK_OPEN}{time}{extra}{DSML_BLOCK_CLOSE}after"
+        );
+        let parsed = parse_tool_calls(&text, Some(&tools));
+        assert_eq!(parsed.content, "beforebetweenafter");
+        assert_eq!(parsed.tool_calls.len(), DSML_MAX_CALLS);
+        let (_, events) = feed_pieces(&fixed_chunks(&text, 17), &tools, None, false);
+        let calls = collect(&events);
+        assert_eq!(calls.len(), DSML_MAX_CALLS);
+        for (i, call) in parsed.tool_calls.iter().enumerate() {
+            let name = if i == DSML_MAX_CALLS - 1 {
+                "get_time"
+            } else {
+                "get_weather"
+            };
+            assert_eq!(call.name, name);
+            assert_eq!(calls[&i].name, name);
+            assert_eq!(call.arguments, "{}");
+            assert_eq!(calls[&i].arguments, "{}");
+        }
+    }
+}
+
+#[test]
+fn dsml_input_limit_counts_visible_bytes_across_fragments() {
+    use crate::server::tool_calls::deepseek_v4::{
+        DSML_BLOCK_CLOSE, DSML_BLOCK_OPEN, DSML_MAX_INPUT_BYTES,
+    };
+    let tools = tools();
+    let time = "<｜DSML｜invoke name=\"get_time\"><｜DSML｜parameter name=\"n\">2</｜DSML｜parameter></｜DSML｜invoke>";
+    let first = format!(
+        "before{DSML_BLOCK_OPEN}<｜DSML｜invoke name=\"get_weather\"></｜DSML｜invoke>{DSML_BLOCK_CLOSE}雪"
+    );
+    for extra in [0, 1] {
+        let padding = " ".repeat(
+            DSML_MAX_INPUT_BYTES + extra - first.len() - DSML_BLOCK_OPEN.len() - time.len(),
+        );
+        let pieces = [
+            "<think>ignored</think>  ",
+            &first,
+            &padding,
+            DSML_BLOCK_OPEN,
+            time,
+            DSML_BLOCK_CLOSE,
+            "after",
+            DSML_BLOCK_OPEN,
+            time,
+            DSML_BLOCK_CLOSE,
+            "!",
+        ];
+        let text = pieces.concat();
+        let parsed = parse_tool_calls(&text, Some(&tools));
+        assert_eq!(parsed.content, format!("before雪{padding}after!"));
+        let expected = if extra == 0 { 2 } else { 1 };
+        assert_eq!(parsed.tool_calls.len(), expected);
+        for fragments in [pieces.to_vec(), vec![text.as_str()]] {
+            let (_, events) = feed_pieces(&fragments, &tools, None, false);
+            let calls = collect(&events);
+            assert_eq!(calls.len(), expected);
+            assert_eq!(calls[&0].name, "get_weather");
+            assert_eq!(calls[&0].arguments, "{}");
+            if expected == 2 {
+                assert_eq!(calls[&1].name, "get_time");
+                assert_eq!(calls[&1].arguments, r#"{"n":2}"#);
+            }
+        }
+    }
+}
+
+/// A string value that crosses the argument cap ends the final parser's read
+/// of that invoke, so a repeated parameter name after it must not make the
+/// streamer discard a call the final parse keeps (which would shift the
+/// parsed call to a fresh index and orphan the streamed one).
+#[test]
+fn dsml_repeat_after_argument_cap_keeps_the_call_index() {
+    use crate::server::tool_calls::deepseek_v4::DSML_MAX_ARGUMENT_BYTES;
+    let tools = tools();
+    let long = "x".repeat(DSML_MAX_ARGUMENT_BYTES + 1);
+    let text = format!(
+        "<｜DSML｜tool_calls><｜DSML｜invoke name=\"get_weather\"><｜DSML｜parameter name=\"city\" string=\"true\">{long}</｜DSML｜parameter><｜DSML｜parameter name=\"tz\" string=\"true\">a</｜DSML｜parameter><｜DSML｜parameter name=\"tz\" string=\"true\">b</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"
+    );
+    let mut parsed = parse_tool_calls(&text, Some(&tools));
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].arguments, "{}");
+    for width in [1usize, 4096] {
+        let (streamer, events) = feed_pieces(&fixed_chunks(&text, width), &tools, None, false);
+        let calls = collect(&events);
+        assert_eq!(calls.len(), 1, "width {width}");
+        assert_eq!(calls[&0].name, "get_weather");
+        let plan = streamer.plan_final(&mut parsed.tool_calls, "req-dsml-cap");
+        assert!(plan.orphans.is_empty(), "width {width}: {plan:?}");
+        assert_eq!(plan.calls.len(), 1);
+        assert_eq!(plan.calls[0].index, 0, "width {width}: {plan:?}");
+        assert_eq!(plan.calls[0].streamed, Some(0));
+    }
+}
