@@ -133,7 +133,9 @@ pub(crate) struct PreparedChatRequest {
     /// directly; `prompt` holds the equivalent text for diagnostics, the
     /// prompt-cache key and the primed-thinking check, but is never the thing
     /// that gets tokenized. `None` for every template-rendered request, which
-    /// keeps the existing tokenize-the-string path exactly as it was.
+    /// keeps the existing tokenize-the-string path exactly as it was, and for
+    /// the native DeepSeek-V4 encoder (#3205), which renders text that is
+    /// tokenized the same way.
     pub(crate) prompt_token_ids: Option<Vec<i32>>,
     /// The reasoning effort the model itself runs this request at (#3435),
     /// from [`super::reasoning_steering::resolve_model_reasoning_effort`].
@@ -1070,7 +1072,36 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
         render_history_prefix && super::prompt_cache::system_root_min_prompt_tokens().is_some();
 
     let mut native_tokens = None;
-    let (prompt, history_render, root_render) = if let Some(renderer) = &processor.deepseek_vl2 {
+    let (prompt, history_render, root_render) = if processor.deepseek_v4().is_some() {
+        // DeepSeek-V4 renders through the native port of its official
+        // encoder (#3205) instead of the checkpoint template, which ignores
+        // tools, tool history and the reasoning effort. The encoder produces
+        // text, and the text is tokenized downstream exactly as a Jinja render
+        // is, so the history-boundary render, the prefill continuation and
+        // the prompt cache all work on it unchanged. Its reasoning handling is
+        // the reference's (`drop_thinking`), so `preserve_thinking` and the
+        // rolling-checkpoint stripping do not apply.
+        let messages = if prefill.is_some() {
+            &request.messages[..request.messages.len().saturating_sub(1)]
+        } else {
+            &request.messages[..]
+        };
+        let options = deepseek_v4_render_options(processor, &merged_kwargs)?;
+        let rendered =
+            super::deepseek_v4_chat::encode_prompt_text(messages, effective_tools, &options)?;
+        let history = render_history_prefix.then(|| {
+            history_boundary_render_attempted();
+            super::deepseek_v4_chat::encode_prompt_text(
+                messages,
+                effective_tools,
+                &super::deepseek_v4_chat::DsV4RenderOptions {
+                    add_generation_prompt: false,
+                    ..options
+                },
+            )
+        });
+        (rendered, history, None)
+    } else if let Some(renderer) = &processor.deepseek_vl2 {
         let mut messages = build_raw_json_messages_with_thinking(request, preserve_thinking, None);
         if prefill.is_some()
             && let Some(turns) = messages.as_array_mut()
@@ -1216,6 +1247,9 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
     let root_prompt = history_prompt
         .as_deref()
         .and_then(|history| system_root_prefix(root_render, history));
+
+    // Check the rendered markers against the request before fetching any images.
+    processor.validate_image_placeholders(&prompt, declared_images)?;
 
     // Validate the per-request soft-token budget before any image is fetched or
     // decoded: an unsupported `detail` / `max_soft_tokens` is a client error, so
@@ -1417,6 +1451,54 @@ fn prepare_kimi_k3_chat_request(
     })
 }
 
+/// The DeepSeek-V4 encoder options for one request (#3205).
+///
+/// `thinking` resolves exactly as Kimi K3's does: the family's own `thinking`
+/// kwarg, then mlxcel's cross-family `enable_thinking` (which
+/// `map_reasoning_control_kwargs` fills from a portable request reasoning
+/// control), then the processor's default (`chat_front::apply_thinking_default`
+/// turns it on from the vocabulary's `<think>` token). A disabled level
+/// (`"none"` and its spellings) written straight into `reasoning_effort` also
+/// means thinking off when no thinking kwarg says otherwise.
+///
+/// The effort comes from the `reasoning_effort` kwarg, which every portable
+/// spelling reaches (the Chat Completions field, `extra_body`,
+/// `chat_template_kwargs`, Responses `reasoning.effort`), through
+/// [`map_portable_reasoning_effort`](super::deepseek_v4_chat::map_portable_reasoning_effort).
+/// An unrecognized level is a 400 naming the accepted values rather than the
+/// reference processor's silent fallback to `low`, because a silently ignored
+/// effort is the defect #3205 fixes. With thinking off the effort is ignored,
+/// as the reference encoder ignores it.
+fn deepseek_v4_render_options(
+    processor: &ChatTemplateProcessor,
+    merged_kwargs: &ChatTemplateKwargs,
+) -> Result<super::deepseek_v4_chat::DsV4RenderOptions> {
+    let effort = kwarg_effort(merged_kwargs, "reasoning_effort")?.flatten();
+    let disables = effort.as_deref().is_some_and(|e| {
+        super::types::request::DISABLED_REASONING_EFFORTS
+            .contains(&e.trim().to_ascii_lowercase().as_str())
+    });
+    let thinking = kwarg_bool(merged_kwargs, "thinking")?
+        .or(kwarg_bool(merged_kwargs, "enable_thinking")?)
+        .unwrap_or(!disables && processor.default_enable_thinking());
+    let reasoning_effort = match effort {
+        Some(effort) if thinking && !disables => Some(
+            super::deepseek_v4_chat::map_portable_reasoning_effort(&effort).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unsupported reasoning_effort {effort:?} for DeepSeek-V4; accepted values \
+                     are minimal, low, medium, high, xhigh and max, or none to turn thinking off"
+                )
+            })?,
+        ),
+        _ => None,
+    };
+    Ok(super::deepseek_v4_chat::DsV4RenderOptions {
+        add_generation_prompt: processor.add_generation_prompt(),
+        thinking,
+        reasoning_effort,
+    })
+}
+
 /// One pre-encoded image prompt per resolved image, in request order, sized
 /// from the image header's pixel dimensions.
 ///
@@ -1574,6 +1656,15 @@ pub(crate) fn render_next_turn_history(
 ) -> Option<NextTurnHistory> {
     if reply.trim().is_empty() {
         tracing::debug!("warmup: empty reply");
+        return None;
+    }
+    // The probes below render through the Jinja template. A DeepSeek-V4
+    // request renders through the native encoder instead (#3205), so a probe
+    // of the checkpoint template would warm a prefix no request ever renders.
+    // Opt out, as Kimi K3 does in `routes::chat`; the #1143 boundary snapshot
+    // still covers the next turn.
+    if processor.deepseek_v4().is_some() {
+        tracing::debug!("warmup: native DeepSeek-V4 encoder");
         return None;
     }
     // Multimodal turns are excluded for the same reason the boundary render is:
@@ -2583,3 +2674,7 @@ mod reasoning_content_tests;
 #[cfg(test)]
 #[path = "chat_request_video_allowlist_tests.rs"]
 mod video_allowlist_tests;
+
+#[cfg(test)]
+#[path = "chat_request_deepseek_v4_tests.rs"]
+pub(crate) mod deepseek_v4_tests;

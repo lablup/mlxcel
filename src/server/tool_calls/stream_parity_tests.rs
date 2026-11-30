@@ -1046,3 +1046,72 @@ fn reasoning_after_in_reasoning_call_stays_reasoning() {
         }
     }
 }
+
+// -- DeepSeek-V4 DSML (#3205) --
+
+const DSML_TWO_CALLS: &str = "<｜DSML｜tool_calls>
+<｜DSML｜invoke name=\"get_weather\">
+<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>
+<｜DSML｜parameter name=\"days\" string=\"false\">3</｜DSML｜parameter>
+</｜DSML｜invoke>
+<｜DSML｜invoke name=\"get_time\">
+<｜DSML｜parameter name=\"tz\" string=\"true\">Europe/Paris</｜DSML｜parameter>
+</｜DSML｜invoke>
+</｜DSML｜tool_calls>";
+
+/// No-tools request: the DSML block is removed from `content` streamed (at
+/// chunk sizes 1, 3 and 17, and every other chunking `assert_parity` feeds)
+/// and non-streamed, closed or not.
+#[test]
+fn dsml_block_is_suppressed_without_tools() {
+    for raw in [
+        format!("Checking the weather.\n\n{DSML_TWO_CALLS}"),
+        format!("Checking the weather.\n\n{DSML_TWO_CALLS}\nDone."),
+        // Unterminated at end of stream.
+        "Checking.<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Par".to_string(),
+    ] {
+        let (content, _, _) = assert_parity(&raw, None);
+        assert!(!content.contains("DSML"), "{content:?}");
+        assert!(content.starts_with("Checking"), "{content:?}");
+        let bounds: Vec<usize> = raw.char_indices().map(|(i, _)| i).chain([raw.len()]).collect();
+        for width in [1usize, 3, 17] {
+            let pieces: Vec<&str> = bounds
+                .iter()
+                .step_by(width)
+                .zip(bounds.iter().step_by(width).skip(1).chain([&raw.len()]))
+                .map(|(a, b)| &raw[*a..*b])
+                .filter(|piece| !piece.is_empty())
+                .collect();
+            assert_eq!(pieces.concat(), raw);
+            assert_eq!(streamed(&pieces, None).0, content, "width {width}");
+        }
+    }
+}
+
+#[test]
+fn dsml_calls_and_content_agree_streamed_and_non_streamed() {
+    let tools = [tool("get_weather"), tool("get_time")];
+    let raw = format!("Let me check.\n\n{DSML_TWO_CALLS}");
+    let (content, _, calls) = assert_parity(&raw, Some(&tools));
+    assert_eq!(content, "Let me check.");
+    let calls = calls.expect("parsed");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].arguments, r#"{"city":"Paris","days":3}"#);
+    // DeepSeek-V4 thinking: the reasoning closes before the call.
+    let raw = format!("<think>Need the weather.</think>\n\n{DSML_TWO_CALLS}");
+    let (content, reasoning, calls) = assert_parity(&raw, Some(&tools));
+    assert_eq!(content, "");
+    assert_eq!(reasoning, "Need the weather.");
+    assert_eq!(calls.map(|c| c.len()), Some(2));
+}
+
+/// A stray `</｜DSML｜tool_calls>` outside any block is a delimiter the stream
+/// filter drops, so the non-streamed content of a parsed call drops it too.
+#[test]
+fn dsml_stray_block_close_is_dropped_streamed_and_non_streamed() {
+    let tools = [tool("get_weather"), tool("get_time")];
+    let raw = format!("Let me check.\n\n{DSML_TWO_CALLS}\nDone.</｜DSML｜tool_calls> Bye.");
+    let (content, _, calls) = assert_parity(&raw, Some(&tools));
+    assert!(!content.contains("DSML"), "{content:?}");
+    assert_eq!(calls.map(|c| c.len()), Some(2));
+}
