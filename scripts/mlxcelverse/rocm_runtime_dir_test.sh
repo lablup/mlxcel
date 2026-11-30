@@ -13,8 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Test the Windows ROCm runtime and include directory choice (#2606) on the
-# host, without HIP: the pure functions from the overlay's runtime_dir.h and
+# Test the Windows ROCm runtime and include directory choice (#2606) and the
+# Linux mixed-runtime guard and bundle include directory (#3594) on the host,
+# without HIP: the pure functions from the overlay's runtime_dir.h and
 # jit_module.cpp, the latter copied out by awk as allocator_ownership_test.sh
 # does. Run by `make verify-rocm-overlay` and, on every PR and push to main, by
 # the overlay-host-tests job in .github/workflows/ci.yml (#2642).
@@ -63,4 +64,18 @@ awk '
   "$repo_root/scripts/mlxcelverse/rocm_runtime_dir_test.cpp" \
   -o "$test_dir/rocm-runtime-dir-test"
 "$test_dir/rocm-runtime-dir-test"
-printf '[rocm-runtime-dir] runtime directory order, override errors, preload check and include order passed (host only; no HIP)\n'
+# The Linux guard is only useful if it runs: rocm.cpp must call it before the
+# first HIP call (#3594).
+rocm_cpp="$overlay/mlx/backend/rocm/rocm.cpp"
+if ! code_has "$rocm_cpp" 'mixed_runtime_error(loaded_runtime_libraries(' ||
+  ! code_has "$rocm_cpp" '(require_single_rocm_runtime(), true)'; then
+  printf 'rocm.cpp no longer runs the Linux mixed-runtime guard at load\n' >&2
+  exit 1
+fi
+"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror \
+  -I"$overlay" \
+  "$repo_root/scripts/mlxcelverse/rocm_linux_runtime_test.cpp" \
+  -o "$test_dir/rocm-linux-runtime-test"
+mkdir "$test_dir/scratch"
+"$test_dir/rocm-linux-runtime-test" "$test_dir/scratch"
+printf '[rocm-runtime-dir] runtime directory order, override errors, preload check, include order and Linux mixed-runtime guard passed (host only; no HIP)\n'

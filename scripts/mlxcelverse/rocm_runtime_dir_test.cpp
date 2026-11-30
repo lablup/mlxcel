@@ -209,6 +209,62 @@ void test_include_dir() {
           nullptr, "/opt/rocm-7", nullptr, "", false, nullptr, false, true) ==
           "/opt/rocm-7/include",
       "include: Linux ROCM_PATH unchanged");
+  // Linux with a runtime directory taken from where libamdhip64 was loaded
+  // (lablup/mlxcel#3594): below ROCM_HOME/ROCM_PATH, above /opt/rocm.
+  const std::string linux_bundle_inc = "/srv/mlxcel/include";
+  check(
+      choose_rocm_include_dir(
+          nullptr,
+          nullptr,
+          nullptr,
+          linux_bundle_inc,
+          true,
+          nullptr,
+          false,
+          true) ==
+          linux_bundle_inc,
+      "include: Linux bundle beats /opt/rocm");
+  check(
+      choose_rocm_include_dir(
+          nullptr,
+          nullptr,
+          nullptr,
+          linux_bundle_inc,
+          true,
+          nullptr,
+          false,
+          false) ==
+          linux_bundle_inc,
+      "include: Linux bundle without /opt/rocm");
+  check(
+      choose_rocm_include_dir(
+          nullptr,
+          "/opt/rocm",
+          nullptr,
+          linux_bundle_inc,
+          true,
+          nullptr,
+          false,
+          true) ==
+          "/opt/rocm/include",
+      "include: Linux ROCM_PATH beats the bundle");
+  check(
+      choose_rocm_include_dir(
+          "/h",
+          nullptr,
+          nullptr,
+          linux_bundle_inc,
+          true,
+          nullptr,
+          false,
+          true) ==
+          "/h/include",
+      "include: Linux ROCM_HOME beats the bundle");
+  check(
+      choose_rocm_include_dir(
+          "", "", nullptr, linux_bundle_inc, true, nullptr, false, true) ==
+          linux_bundle_inc,
+      "include: Linux empty ROCM_HOME/ROCM_PATH are unset");
 }
 
 void test_include_dir_notice() {

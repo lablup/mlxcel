@@ -53,6 +53,14 @@ mod windows_cuda;
 #[path = "build_support/windows_rocm.rs"]
 mod windows_rocm;
 
+// The ROCm DT_RUNPATH link argument (#1802, #3594), shared by path with the
+// root, mlxcel-surgery and mlxcel-xla build scripts; only `link_arg` is used
+// here, for this crate's own test and example binaries.
+#[cfg(feature = "rocm")]
+#[allow(dead_code)]
+#[path = "build_support/rocm_rpath.rs"]
+mod rocm_rpath;
+
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -994,10 +1002,11 @@ fn link_rocm(out_dir: &std::path::Path) {
     }
 
     // ROCm installs do not always register their library directory with the
-    // dynamic loader, so embed it. This covers this crate's own test and
-    // example binaries; the root build script adds the same for mlxcel's,
-    // because a dependency's link args do not reach the binary that links it.
-    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", rocm_lib.display());
+    // dynamic loader, so embed it, as a DT_RUNPATH that LD_LIBRARY_PATH can
+    // override (#3594). This covers this crate's own test and example
+    // binaries; the root build script adds the same for mlxcel's, because a
+    // dependency's link args do not reach the binary that links it.
+    println!("cargo:rustc-link-arg={}", rocm_rpath::link_arg(&rocm_lib));
 }
 
 // Used by the macOS configuration block above; dead on non-macOS targets.

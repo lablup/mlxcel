@@ -165,7 +165,8 @@ const char* getenv_nonempty(const char* name) {
 // (explicit overrides); then the include/ of the ROCm runtime directory the
 // DLLs were loaded from when that directory is a runtime bundle
 // (`runtime_is_bundle`: MLXCEL_ROCM_RUNTIME_DIR or the executable's
-// directory, Windows, lablup/mlxcel#2606) and holds hip/hip_runtime.h; then
+// directory, Windows, lablup/mlxcel#2606; on Linux the directory the loader
+// took libamdhip64 from, lablup/mlxcel#3594) and holds hip/hip_runtime.h; then
 // HIP_PATH (Windows), whose include/ is used, and which a bundle outranks
 // because the HIP SDK installer sets it machine-wide rather than per run
 // (lablup/mlxcel#2639); then the runtime directory's include/ when it is the
@@ -254,6 +255,21 @@ const std::string& rocm_include_dir() {
     RuntimeDirSource runtime_source = rocm_runtime_dir_source();
     bool runtime_is_bundle = runtime_source == RuntimeDirSource::Env ||
         runtime_source == RuntimeDirSource::ExeDir;
+#elif defined(__linux__)
+    // [mlxcel #3594] <dir>/../include of the directory the loader took
+    // libamdhip64 from, when it holds the HIP headers: a runtime bundle
+    // compiles against its own headers with ROCM_PATH unset, below the
+    // explicit ROCM_HOME/ROCM_PATH and above the /opt/rocm fallback.
+    std::string runtime_include = runtime_include_dir_for_library(
+        rocm_hip_library_path(), [](const std::string& include) {
+          std::error_code ec;
+          return std::filesystem::is_regular_file(
+              std::filesystem::path(include) / "hip" / "hip_runtime.h", ec);
+        });
+    RuntimeDirSource runtime_source = runtime_include.empty()
+        ? RuntimeDirSource::None
+        : RuntimeDirSource::LoadedLibrary;
+    bool runtime_is_bundle = !runtime_include.empty();
 #else
     std::string runtime_include;
     RuntimeDirSource runtime_source = RuntimeDirSource::None;
@@ -289,8 +305,9 @@ const std::string& rocm_include_dir() {
           "Environment variable ROCM_HOME or ROCM_PATH is not set.");
     }
     // One line when an environment variable and a runtime bundle offered
-    // different headers, naming both (always "" on Linux, where nothing is a
-    // bundle).
+    // different headers, naming both. On Linux ROCM_PATH=/opt/rocm/core-10.1
+    // and a runtime loaded through the /opt/rocm/lib symlink name one
+    // directory under two strings, so the file system has the last word.
     std::string notice = rocm_include_dir_notice(
         rocm_home_env,
         rocm_path_env,
@@ -299,6 +316,14 @@ const std::string& rocm_include_dir() {
         runtime_is_bundle,
         runtime_dir_source_name(runtime_source),
         chosen);
+#if defined(__linux__)
+    if (!notice.empty()) {
+      std::error_code ec;
+      if (std::filesystem::equivalent(chosen, runtime_include, ec)) {
+        notice.clear();
+      }
+    }
+#endif
     if (!notice.empty()) {
       std::fprintf(stderr, "%s\n", notice.c_str());
       std::fflush(stderr);
