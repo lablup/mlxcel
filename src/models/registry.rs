@@ -841,6 +841,7 @@ impl ModelType {
             ModelType::Nanbeige => "nanbeige",
             ModelType::StarCoder2 => "starcoder2",
             ModelType::Mellum => "mellum",
+            ModelType::Flint => "flint",
             ModelType::Laguna => "laguna",
             ModelType::Limite => "limite",
             ModelType::Helium => "helium",
@@ -1076,6 +1077,7 @@ impl ModelType {
             | ModelType::PhiMoe
             | ModelType::Phixtral
             | ModelType::Step3p5
+            | ModelType::Flint
             | ModelType::MiMo
             | ModelType::MiMoV2Flash => "moe",
             _ => {
@@ -1261,6 +1263,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::TeleChat3 => &["telechat3"],
         ModelType::StarCoder2 => &["starcoder2"],
         ModelType::Mellum => &["mellum"],
+        ModelType::Flint => &["flint"],
         ModelType::Laguna => &["laguna"],
         ModelType::Limite => &["limite"],
         ModelType::MiniCPM => &["minicpm"],
@@ -1493,6 +1496,7 @@ fn supports_turbo_kv(model_type: ModelType) -> bool {
             | ModelType::Step3p5
             | ModelType::Step3p7
             | ModelType::Mellum
+            | ModelType::Flint
             | ModelType::Laguna
             | ModelType::Limite
             | ModelType::NemotronNAS
@@ -1979,6 +1983,7 @@ mod tests {
             ModelType::Step3p5,
             ModelType::Step3p7,
             ModelType::Mellum,
+            ModelType::Flint,
             ModelType::Laguna,
             ModelType::Limite,
             ModelType::NemotronNAS,

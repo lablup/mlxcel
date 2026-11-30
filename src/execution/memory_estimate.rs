@@ -1357,6 +1357,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::Nanbeige => "nanbeige",
         ModelType::StarCoder2 => "starcoder2",
         ModelType::Mellum => "mellum",
+        ModelType::Flint => "flint",
         ModelType::Laguna => "laguna",
         ModelType::Limite => "limite",
         ModelType::Helium => "helium",

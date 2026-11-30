@@ -395,6 +395,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::TeleChat3 => "telechat3",
         ModelType::StarCoder2 => "starcoder2",
         ModelType::Mellum => "mellum",
+        ModelType::Flint => "flint",
         ModelType::Laguna => "laguna",
         ModelType::Limite => "limite",
         ModelType::MiniCPM | ModelType::MiniCPMOVLM => "minicpm",

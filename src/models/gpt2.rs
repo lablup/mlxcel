@@ -934,7 +934,7 @@ pub(crate) fn dim_eq(dim: i32, expected: usize) -> bool {
 /// `std::terminate` at the first forward pass. The reconstruction is shared with
 /// the dense projections via `mlxcel_core::layers::validate_quantized_packing`.
 ///
-/// Used by: BailingMoe, Gpt2, GptBigCode, GptNeoX, Mamba, Mamba2, Florence2 (through
+/// Used by: Flint, BailingMoe, Gpt2, GptBigCode, GptNeoX, Mamba, Mamba2, Florence2 (through
 ///          `crate::models::florence2::layers::embedding_table_rows`, for the shared
 ///          token table, both BART position tables, and the two fusion-stage
 ///          2-D image position tables)

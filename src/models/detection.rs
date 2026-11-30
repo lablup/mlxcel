@@ -1095,6 +1095,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "telechat3" => Ok(ModelType::TeleChat3),
         "starcoder2" => Ok(ModelType::StarCoder2),
         "mellum" => Ok(ModelType::Mellum),
+        "flint" => Ok(ModelType::Flint),
         "laguna" => Ok(ModelType::Laguna),
         "limite" => Ok(ModelType::Limite),
         "minicpm" => Ok(ModelType::MiniCPM),

@@ -60,6 +60,10 @@ pub fn infer_default_tool_call_format(
         // The native DeepSeek-V4 encoder teaches the model DSML (#3205); the
         // analogue of mlx-vlm's `DeepseekV4Processor.tool_parser_type`.
         Some(ToolCallFormat::DeepSeekV4)
+    } else if template_source.is_some_and(|t| {
+        t.contains("macro flint_text(") && t.contains("<arg_key>") && t.contains("<arg_value>")
+    }) {
+        Some(ToolCallFormat::Glm47)
     } else {
         None
     }
