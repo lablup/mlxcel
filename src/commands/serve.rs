@@ -930,6 +930,8 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         seed: args.seed,
         repeat_last_n: args.repeat_last_n,
         repeat_penalty: args.repeat_penalty,
+        repeat_penalty_was_set: long_cli_flag_was_set("repeat-penalty"),
+        repeat_last_n_was_set: long_cli_flag_was_set("repeat-last-n"),
         presence_penalty: args.presence_penalty,
         presence_penalty_was_set: long_cli_flag_was_set("presence-penalty"),
         frequency_penalty: args.frequency_penalty,
