@@ -16,7 +16,7 @@
 //!
 //! Gated on `models/deepseek-ocr-4bit` (vision weights are bf16 there). Feeds
 //! a deterministic input and prints the SAM / CLIP output signatures for a
-//! numeric diff against `scratchpad/ref_dsocr_enc2.py`.
+//! numeric diff against `scripts/deepseekocr_encoder_reference.py`.
 
 use std::path::PathBuf;
 
@@ -79,14 +79,15 @@ fn sam_and_clip_encoders_match_reference() {
 
     assert_eq!(mlxcel_core::array_shape(&sam_out), vec![1, 16, 16, 1024]);
     assert_eq!(mlxcel_core::array_shape(&clip_out), vec![1, 257, 1024]);
-    // Reference (mlx-vlm) on this deterministic input: SAM absmean 0.04304,
-    // CLIP absmean 0.14356. bf16 tolerance widens through the CLIP's 24 layers.
+    // mlx-vlm 0.8.1 with mlx-community/DeepSeek-OCR-4bit (4958b6b):
+    // quick GELU in the reference's 24 CLIP layers gives 0.13067; erf GELU
+    // on the same SAM output gives 0.14360 and must not pass this check.
     assert!(
         (sam_am - 0.04304).abs() < 0.002,
         "SAM absmean {sam_am} off reference"
     );
     assert!(
-        (clip_am - 0.14356).abs() < 0.005,
+        (clip_am - 0.13067).abs() < 0.005,
         "CLIP absmean {clip_am} off reference"
     );
 }
