@@ -2587,6 +2587,7 @@ fn flat_muse_glimmer_config_detects_as_the_text_model() {
 #[test]
 fn dense_checkpoint_redirects_generate_to_predict() {
     for model_type in [
+        "depth_pro_2",
         "moge3",
         "sapiens2",
         "sam3",

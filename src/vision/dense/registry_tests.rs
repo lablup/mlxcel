@@ -151,3 +151,22 @@ fn dense_config_reader_preserves_case_normalization_and_parse_errors() -> Result
     assert!(error.to_string().contains("parse"), "{error:#}");
     Ok(())
 }
+
+#[test]
+fn depth_pro_2_resolves_to_its_dense_loader() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"model_type":"depth_pro_2","backbone_preset":"vit_small_patch16_dinov3"}"#,
+    )
+    .unwrap();
+    assert!(is_dense_model_type("depth_pro_2"));
+    assert!(is_dense_model_type("Depth_Pro_2"));
+    let family = resolve_family(dir.path(), FAMILIES).unwrap();
+    assert_eq!(family.model_type, "depth_pro_2");
+    assert!(!family.supports_prompts && !family.supports_sidecars);
+    assert!(std::ptr::fn_addr_eq(
+        family.load,
+        crate::vision::dense::depth_pro_2::load as FamilyLoader
+    ));
+}

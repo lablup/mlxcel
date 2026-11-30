@@ -398,6 +398,26 @@ const STANDALONE_ARCHITECTURE_FAMILIES: &[StandaloneArchitectureFamily] = &[
         kv_modes: KV_FP16,
     },
     StandaloneArchitectureFamily {
+        id: "depth_pro_2",
+        display_name: "Depth Pro 2",
+        category: "dense_prediction",
+        model_types: &["depth_pro_2"],
+        aliases: EMPTY_KEYS,
+        runtimes: PREDICT,
+        modalities_in: IMAGE_VIDEO,
+        output: OutputKind::DenseMap,
+        // Parity was measured on CUDA (GB10); no Metal run has been recorded.
+        backends: BackendSupport {
+            metal: BackendStatus::Partial,
+            cuda: BackendStatus::Supported,
+            rocm: ROCM_FIRST_PASS,
+        },
+        tensor_parallel: false,
+        pipeline_parallel: false,
+        drafters: NO_DRAFTERS,
+        kv_modes: KV_FP16,
+    },
+    StandaloneArchitectureFamily {
         id: "sam3",
         display_name: "SAM 3",
         category: "segmentation",
@@ -1684,6 +1704,29 @@ mod tests {
         assert_eq!(vda.output, OutputKind::DenseMap);
         assert!(!vda.tensor_parallel);
         assert!(!vda.pipeline_parallel);
+    }
+
+    #[test]
+    fn depth_pro_2_reports_image_video_depth_capabilities() {
+        let family = build_architecture_registry("test")
+            .families
+            .into_iter()
+            .find(|family| family.id == "depth_pro_2")
+            .unwrap();
+        assert_eq!(family.display_name, "Depth Pro 2");
+        assert_eq!(family.category, "dense_prediction");
+        assert_eq!(family.model_types, ["depth_pro_2"]);
+        assert_eq!(family.runtimes, PREDICT);
+        assert_eq!(family.modalities_in, IMAGE_VIDEO);
+        assert_eq!(family.output, OutputKind::DenseMap);
+        assert!(!family.tensor_parallel);
+        assert!(!family.pipeline_parallel);
+        assert_eq!(family.drafters, NO_DRAFTERS);
+        assert_eq!(family.kv_modes, KV_FP16);
+        // Parity was measured on CUDA only; promoting Metal is a deliberate edit.
+        assert_eq!(family.backends.metal, BackendStatus::Partial);
+        assert_eq!(family.backends.cuda, BackendStatus::Supported);
+        assert_eq!(family.backends.rocm, ROCM_FIRST_PASS);
     }
 
     #[test]
