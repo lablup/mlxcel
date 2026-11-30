@@ -23,6 +23,16 @@ use super::{
 
 static CLI_ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+/// Every test that parses the CLI takes this lock: clap reads `MLXCEL_*`
+/// env defaults at parse time, and the env-mutating tests (`ScopedEnv`) set
+/// them process-wide while holding it.
+fn cli_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    CLI_ENV_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn parse_cli(args: &'static [&'static str]) -> Cli {
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
@@ -71,6 +81,7 @@ impl Drop for ScopedEnv {
 /// `generate`. This test pins the two together.
 #[test]
 fn run_defaults_match_clap_defaults() {
+    let _lock = cli_env_lock();
     let cli = Cli::try_parse_from(["mlxcel", "generate", "-m", "models/foo", "-p", "hi"])
         .expect("minimal generate must parse");
     let Commands::Generate(args) = cli.command else {
@@ -113,6 +124,7 @@ fn try_parse_cli(args: &'static [&'static str]) -> Result<Cli, clap::Error> {
 
 #[test]
 fn prompt_lookup_flags_parse_into_the_generator_config() {
+    let _lock = cli_env_lock();
     let cli = parse_cli(&[
         "mlxcel",
         "generate",
@@ -150,6 +162,7 @@ fn prompt_lookup_flags_parse_into_the_generator_config() {
 
 #[test]
 fn prompt_lookup_policy_auto_follows_the_build_and_names_override_it() {
+    let _lock = cli_env_lock();
     let pick = |args: &'static [&'static str]| {
         let Commands::Generate(args) = parse_cli(args).command else {
             panic!("expected generate command");
@@ -188,6 +201,7 @@ fn prompt_lookup_policy_auto_follows_the_build_and_names_override_it() {
 /// silently do nothing.
 #[test]
 fn prompt_lookup_tuning_flags_require_prompt_lookup() {
+    let _lock = cli_env_lock();
     for flag in [
         &["--prompt-lookup-ngram-max", "4"][..],
         &["--prompt-lookup-ngram-min", "1"][..],
@@ -209,6 +223,7 @@ fn prompt_lookup_tuning_flags_require_prompt_lookup() {
 
 #[test]
 fn prompt_lookup_conflicts_with_a_draft_model() {
+    let _lock = cli_env_lock();
     let err = try_parse_cli(&[
         "mlxcel",
         "generate",
@@ -504,6 +519,7 @@ fn supported_models_output_lists_sapiens2_dense_prediction() {
 
 #[test]
 fn predict_requires_exactly_one_image_or_video() {
+    let _lock = cli_env_lock();
     let missing = try_parse_cli(&["mlxcel", "predict", "-m", "model", "-o", "output"]).unwrap_err();
     assert_eq!(
         missing.kind(),
@@ -636,6 +652,7 @@ fn settings_cli_mlxcel_serve_help_exposes_flag() {
 
 #[test]
 fn settings_cli_mlxcel_serve_defaults_off_and_explicit_flag_enables() {
+    let _lock = cli_env_lock();
     let default = Cli::try_parse_from(["mlxcel", "serve", "-m", "models/foo"])
         .expect("serve defaults should parse");
     let Commands::Serve(default) = default.command else {
@@ -653,6 +670,7 @@ fn settings_cli_mlxcel_serve_defaults_off_and_explicit_flag_enables() {
 
 #[test]
 fn mlxcel_serve_no_models_autoload_reaches_the_resolved_toggle() {
+    let _lock = cli_env_lock();
     let resolved = |args: &'static [&'static str]| {
         let Commands::Serve(serve) = parse_cli(args).command else {
             panic!("expected serve command");
@@ -683,10 +701,7 @@ fn mlxcel_serve_no_models_autoload_reaches_the_resolved_toggle() {
 /// The variable is now read after parsing, and an explicit flag beats it.
 #[test]
 fn mlxcel_serve_models_autoload_env_yields_to_either_flag() {
-    let _lock = CLI_ENV_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .expect("CLI env lock");
+    let _lock = cli_env_lock();
     let resolved = |args: &'static [&'static str]| {
         let Commands::Serve(mut serve) = parse_cli(args).command else {
             panic!("expected serve command");
@@ -765,10 +780,7 @@ fn serve_with_cors_origin_env(args: &'static [&'static str]) -> crate::ServeArgs
 /// refused the other flag. The flag now wins over the other side's variable.
 #[test]
 fn mlxcel_serve_cors_origin_env_does_not_conflict_with_the_other_flag() {
-    let _lock = CLI_ENV_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .expect("CLI env lock");
+    let _lock = cli_env_lock();
 
     {
         let _env = ScopedEnv::set(&[("LLAMA_ARG_CORS_ORIGINS", "http://a.example")]);
@@ -839,10 +851,7 @@ fn mlxcel_serve_cors_origin_env_does_not_conflict_with_the_other_flag() {
 /// `argv.contains("--cors-origins")` check misses this form.
 #[test]
 fn mlxcel_serve_cors_origin_equals_form_wins_over_the_other_variable() {
-    let _lock = CLI_ENV_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .expect("CLI env lock");
+    let _lock = cli_env_lock();
 
     {
         let _env = ScopedEnv::set(&[("MLXCEL_ALLOWED_ORIGINS", "http://b.example")]);
@@ -892,6 +901,7 @@ fn mlxcel_serve_cors_origin_equals_form_wins_over_the_other_variable() {
 /// Two explicit flags are still refused by clap.
 #[test]
 fn mlxcel_serve_cors_origins_and_allowed_origins_flags_still_conflict() {
+    let _lock = cli_env_lock();
     let err = Cli::try_parse_from([
         "mlxcel",
         "serve",
@@ -910,10 +920,7 @@ fn mlxcel_serve_cors_origins_and_allowed_origins_flags_still_conflict() {
 /// the model reference is resolved, naming both variables.
 #[test]
 fn mlxcel_serve_both_cors_origin_envs_without_a_flag_fail_startup() {
-    let _lock = CLI_ENV_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .expect("CLI env lock");
+    let _lock = cli_env_lock();
     let _env = ScopedEnv::set(&[
         ("LLAMA_ARG_CORS_ORIGINS", "http://a.example"),
         ("MLXCEL_ALLOWED_ORIGINS", "http://b.example"),
@@ -1042,6 +1049,7 @@ fn family_order_has_no_orphans() {
 
 #[test]
 fn generate_command_parses_tensor_parallel_flags() {
+    let _lock = cli_env_lock();
     let cli = Cli::try_parse_from([
         "mlxcel",
         "generate",
@@ -1079,6 +1087,7 @@ fn generate_command_parses_tensor_parallel_flags() {
 #[cfg(feature = "surgery")]
 #[test]
 fn generate_command_accepts_surgery_flag_with_path() {
+    let _lock = cli_env_lock();
     let cli = Cli::try_parse_from([
         "mlxcel",
         "generate",
@@ -1105,6 +1114,7 @@ fn generate_command_accepts_surgery_flag_with_path() {
 #[cfg(feature = "surgery")]
 #[test]
 fn generate_command_surgery_flag_defaults_to_none() {
+    let _lock = cli_env_lock();
     // Baseline path: omitting the flag yields `None`, which keeps the
     // load path bit-exact with earlier main (acceptance criterion (e)).
     let cli = Cli::try_parse_from(["mlxcel", "generate", "-m", "models/foo", "-p", "hello"])
@@ -1123,6 +1133,7 @@ fn generate_command_surgery_flag_defaults_to_none() {
 #[cfg(feature = "surgery")]
 #[test]
 fn serve_command_accepts_surgery_flag_with_path() {
+    let _lock = cli_env_lock();
     let cli = Cli::try_parse_from([
         "mlxcel",
         "serve",
@@ -1147,6 +1158,7 @@ fn serve_command_accepts_surgery_flag_with_path() {
 #[cfg(feature = "surgery")]
 #[test]
 fn serve_command_surgery_flag_defaults_to_none() {
+    let _lock = cli_env_lock();
     let cli = Cli::try_parse_from(["mlxcel", "serve", "-m", "models/foo"])
         .expect("clap must accept serve without --surgery");
 
@@ -1168,6 +1180,7 @@ fn serve_command_surgery_flag_defaults_to_none() {
 
 #[test]
 fn serve_warmup_defaults_to_enabled_and_no_warmup_disables_it() {
+    let _lock = cli_env_lock();
     let cli = Cli::try_parse_from(["mlxcel", "serve", "-m", "models/foo"])
         .expect("clap must accept serve without --warmup");
     let Commands::Serve(args) = cli.command else {
@@ -1188,6 +1201,7 @@ fn serve_warmup_defaults_to_enabled_and_no_warmup_disables_it() {
 
 #[test]
 fn serve_accepts_every_b10621_model_source_flag() {
+    let _lock = cli_env_lock();
     let cli = Cli::try_parse_from([
         "mlxcel",
         "serve",
@@ -1234,6 +1248,7 @@ fn serve_accepts_every_b10621_model_source_flag() {
 
 #[test]
 fn serve_draft_model_and_model_draft_aliases_resolve_identically() {
+    let _lock = cli_env_lock();
     let primary = Cli::try_parse_from([
         "mlxcel",
         "serve",
@@ -1272,6 +1287,7 @@ fn serve_draft_model_and_model_draft_aliases_resolve_identically() {
 
 #[test]
 fn serve_temp_and_temperature_aliases_resolve_identically() {
+    let _lock = cli_env_lock();
     let primary = Cli::try_parse_from(["mlxcel", "serve", "-m", "models/foo", "--temp", "0.37"])
         .expect("--temp must parse");
     let Commands::Serve(primary_args) = primary.command else {
@@ -1294,10 +1310,7 @@ fn serve_temp_and_temperature_aliases_resolve_identically() {
 
 #[test]
 fn serve_canonical_llama_envs_and_endpoint_precedence_parse_together() {
-    let _lock = CLI_ENV_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = cli_env_lock();
     // See the sibling test in `src/bin/mlx_server.rs`: `LLAMA_ARG_LOG_FILE` is
     // set process-wide here and `--log-file` is bound to it through clap, so a
     // relative path leaves a zero-byte artifact in the repository root when
@@ -1386,6 +1399,7 @@ fn serve_canonical_llama_envs_and_endpoint_precedence_parse_together() {
 
 #[test]
 fn serve_draft_max_and_draft_aliases_resolve_identically() {
+    let _lock = cli_env_lock();
     let primary = Cli::try_parse_from(["mlxcel", "serve", "-m", "models/foo", "--draft-max", "24"])
         .expect("--draft-max must parse on `mlxcel serve`");
     let Commands::Serve(primary_args) = primary.command else {
@@ -1407,6 +1421,7 @@ fn serve_draft_max_and_draft_aliases_resolve_identically() {
 
 #[test]
 fn serve_slots_flags_use_last_occurrence() {
+    let _lock = cli_env_lock();
     let disabled = Cli::try_parse_from([
         "mlxcel",
         "serve",
@@ -1452,6 +1467,7 @@ fn serve_slots_flags_use_last_occurrence() {
 
 #[test]
 fn serve_reasoning_alias_field_defaults_parses_and_rejects_unknown_values() {
+    let _lock = cli_env_lock();
     let default = Cli::try_parse_from(["mlxcel", "serve", "-m", "models/foo"])
         .expect("default serve arguments must parse");
     let Commands::Serve(default) = default.command else {
@@ -1497,6 +1513,7 @@ fn serve_reasoning_alias_field_defaults_parses_and_rejects_unknown_values() {
 
 #[test]
 fn serve_n_parallel_and_parallel_aliases_resolve_identically() {
+    let _lock = cli_env_lock();
     let primary = Cli::try_parse_from(["mlxcel", "serve", "-m", "models/foo", "--n-parallel", "2"])
         .expect("--n-parallel must parse on `mlxcel serve`");
     let Commands::Serve(primary_args) = primary.command else {
@@ -1518,6 +1535,7 @@ fn serve_n_parallel_and_parallel_aliases_resolve_identically() {
 
 #[test]
 fn serve_n_predict_and_predict_aliases_resolve_identically() {
+    let _lock = cli_env_lock();
     let primary = Cli::try_parse_from(["mlxcel", "serve", "-m", "models/foo", "--n-predict", "64"])
         .expect("--n-predict must parse on `mlxcel serve`");
     let Commands::Serve(primary_args) = primary.command else {
@@ -1603,6 +1621,7 @@ fn duplicates<T: Clone + Ord>(items: &[T]) -> Vec<T> {
 /// than only the end that had to change.
 #[test]
 fn serve_adapter_and_lora_aliases_resolve_identically() {
+    let _lock = cli_env_lock();
     let primary = Cli::try_parse_from([
         "mlxcel",
         "serve",
@@ -1632,6 +1651,7 @@ fn serve_adapter_and_lora_aliases_resolve_identically() {
 
 #[test]
 fn serve_dry_sequence_breaker_singular_and_plural_aliases_resolve_identically() {
+    let _lock = cli_env_lock();
     let primary = Cli::try_parse_from([
         "mlxcel",
         "serve",
@@ -1672,6 +1692,7 @@ fn serve_dry_sequence_breaker_singular_and_plural_aliases_resolve_identically() 
 
 #[test]
 fn list_command_parses_to_list() {
+    let _lock = cli_env_lock();
     let cli = Cli::try_parse_from(["mlxcel", "list"]).expect("bare `list` must parse");
     let Commands::List(args) = cli.command else {
         panic!("expected list command");
@@ -1684,6 +1705,7 @@ fn list_command_parses_to_list() {
 
 #[test]
 fn list_ls_alias_parses_to_list() {
+    let _lock = cli_env_lock();
     let cli = Cli::try_parse_from(["mlxcel", "ls"]).expect("`ls` alias must parse");
     assert!(
         matches!(cli.command, Commands::List(_)),
@@ -1693,6 +1715,7 @@ fn list_ls_alias_parses_to_list() {
 
 #[test]
 fn list_command_accepts_models_dir() {
+    let _lock = cli_env_lock();
     let cli = Cli::try_parse_from(["mlxcel", "list", "--models-dir", "/tmp/x"])
         .expect("`list --models-dir` must parse");
     let Commands::List(args) = cli.command else {
@@ -1707,6 +1730,7 @@ fn list_command_accepts_models_dir() {
 
 #[test]
 fn list_command_defaults_output_flags() {
+    let _lock = cli_env_lock();
     use crate::commands::models::SortKey;
     let cli = Cli::try_parse_from(["mlxcel", "list"]).expect("bare `list` must parse");
     let Commands::List(args) = cli.command else {
@@ -1720,6 +1744,7 @@ fn list_command_defaults_output_flags() {
 
 #[test]
 fn list_command_parses_output_flags_and_sort() {
+    let _lock = cli_env_lock();
     use crate::commands::models::SortKey;
     let cli = Cli::try_parse_from(["mlxcel", "list", "-v", "--sort", "size"])
         .expect("`list -v --sort size` must parse");
@@ -1739,6 +1764,7 @@ fn list_command_parses_output_flags_and_sort() {
 
 #[test]
 fn list_command_quiet_short_flag() {
+    let _lock = cli_env_lock();
     let cli = Cli::try_parse_from(["mlxcel", "list", "-q"]).expect("`list -q` must parse");
     let Commands::List(args) = cli.command else {
         panic!("expected list command");
@@ -1748,6 +1774,7 @@ fn list_command_quiet_short_flag() {
 
 #[test]
 fn list_command_rejects_conflicting_output_modes() {
+    let _lock = cli_env_lock();
     // --json is mutually exclusive with --quiet and --verbose; --quiet with -v.
     assert!(
         Cli::try_parse_from(["mlxcel", "list", "--json", "--quiet"]).is_err(),
@@ -1770,6 +1797,7 @@ fn list_command_rejects_conflicting_output_modes() {
 
 #[test]
 fn list_command_rejects_unknown_sort() {
+    let _lock = cli_env_lock();
     assert!(
         Cli::try_parse_from(["mlxcel", "list", "--sort", "bogus"]).is_err(),
         "an unknown --sort value must be rejected"
@@ -1778,6 +1806,7 @@ fn list_command_rejects_unknown_sort() {
 
 #[test]
 fn list_command_rejects_removed_local_flag() {
+    let _lock = cli_env_lock();
     // The `--local` flag was removed (issue #138): local is now the default,
     // so clap must reject it as an unknown argument. This pins the removal so
     // the flag cannot silently return.
@@ -1789,6 +1818,7 @@ fn list_command_rejects_removed_local_flag() {
 
 #[test]
 fn arch_command_parses_to_arch() {
+    let _lock = cli_env_lock();
     let cli = parse_cli(&["mlxcel", "arch"]);
     assert!(
         matches!(cli.command, Commands::Arch(_)),
@@ -1798,6 +1828,7 @@ fn arch_command_parses_to_arch() {
 
 #[test]
 fn arch_json_flag_parses_to_arch() {
+    let _lock = cli_env_lock();
     let cli = parse_cli(&["mlxcel", "arch", "--json"]);
     match cli.command {
         Commands::Arch(args) => assert!(args.json),
@@ -1807,6 +1838,7 @@ fn arch_json_flag_parses_to_arch() {
 
 #[test]
 fn arch_supported_alias_parses_to_arch() {
+    let _lock = cli_env_lock();
     let cli = parse_cli(&["mlxcel", "supported"]);
     assert!(
         matches!(cli.command, Commands::Arch(_)),
@@ -1851,6 +1883,7 @@ fn parse_serve_args(rest: &[&str]) -> super::ServeArgs {
 
 #[test]
 fn serve_store_byte_budget_flags_parse() {
+    let _lock = cli_env_lock();
     let args = parse_serve_args(&[
         "--responses-store-max-bytes",
         "12345",
@@ -1864,10 +1897,7 @@ fn serve_store_byte_budget_flags_parse() {
 
 #[test]
 fn serve_store_byte_budget_envs_parse_when_flags_are_absent() {
-    let _lock = CLI_ENV_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = cli_env_lock();
     let _env = ScopedEnv::set(&[
         ("MLXCEL_RESPONSES_STORE_MAX_BYTES", "11111"),
         ("MLXCEL_CONVERSATION_STORE_MAX_BYTES", "22222"),
@@ -1884,10 +1914,7 @@ fn serve_video_frame_knobs_parse_from_flags_and_envs() {
     // Issue #2399: `--video-num-frames` / `--video-min-frames` are read on the
     // serve front, where the worker turns them into the native-video
     // `target_nframes` and sampling floor.
-    let _lock = CLI_ENV_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = cli_env_lock();
 
     let defaults = parse_serve_args(&[]);
     assert_eq!(defaults.video_num_frames, None);
@@ -1924,10 +1951,7 @@ fn generate_video_frame_knobs_parse_from_flags_and_envs() {
     // The one-shot front carries the same knob on the CLI's ordered-image
     // fallback (issue #2399); the fields live on the flattened
     // `GenerationOptions` group.
-    let _lock = CLI_ENV_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = cli_env_lock();
 
     let knobs = |rest: &'static [&'static str]| {
         let mut argv = vec!["mlxcel", "generate", "-m", "models/foo", "-p", "hi"];
@@ -1960,10 +1984,7 @@ fn generate_video_frame_knobs_parse_from_flags_and_envs() {
 
 #[test]
 fn serve_responses_background_flags_parse_with_defaults() {
-    let _lock = CLI_ENV_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = cli_env_lock();
 
     let defaults = parse_serve_args(&[]);
     assert_eq!(
@@ -1994,10 +2015,7 @@ fn serve_responses_background_flags_parse_with_defaults() {
 
 #[test]
 fn serve_responses_background_envs_parse_when_flags_are_absent() {
-    let _lock = CLI_ENV_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = cli_env_lock();
     let _env = ScopedEnv::set(&[
         ("MLXCEL_RESPONSES_BACKGROUND_MAX_JOBS", "3"),
         ("MLXCEL_RESPONSES_BACKGROUND_EPHEMERAL_TTL_SECS", "45"),
@@ -2013,10 +2031,7 @@ fn serve_responses_background_envs_parse_when_flags_are_absent() {
 
 #[test]
 fn serve_responses_background_ephemeral_ttl_zero_is_refused() {
-    let _lock = CLI_ENV_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = cli_env_lock();
 
     let err = serve_parse_error(
         &["--responses-background-ephemeral-ttl-secs", "0"],
@@ -2036,6 +2051,7 @@ fn serve_parse_error(rest: &[&str], expectation: &str) -> clap::Error {
 
 #[test]
 fn serve_accepts_a_space_separated_negative_number_on_every_value_taking_option() {
+    let _lock = cli_env_lock();
     let mut command = Cli::command();
     command.build();
     let serve = command
@@ -2100,6 +2116,7 @@ fn serve_accepts_a_space_separated_negative_number_on_every_value_taking_option(
 
 #[test]
 fn serve_negative_seed_predict_and_reasoning_budget_parse_in_space_form() {
+    let _lock = cli_env_lock();
     for rest in [&["--seed", "-1"][..], &["-s", "-1"][..]] {
         assert_eq!(
             parse_serve_args(rest).seed,
@@ -2131,6 +2148,7 @@ fn serve_negative_seed_predict_and_reasoning_budget_parse_in_space_form() {
 
 #[test]
 fn serve_accepts_a_negative_float_in_space_form() {
+    let _lock = cli_env_lock();
     let args = parse_serve_args(&["--presence-penalty", "-1.5"]);
     assert!(
         (args.presence_penalty - (-1.5)).abs() < f32::EPSILON,
@@ -2141,6 +2159,7 @@ fn serve_accepts_a_negative_float_in_space_form() {
 
 #[test]
 fn serve_equals_form_negative_values_still_parse() {
+    let _lock = cli_env_lock();
     assert_eq!(parse_serve_args(&["--seed=-7"]).seed, -7);
     assert_eq!(parse_serve_args(&["--n-predict=-7"]).n_predict, -7);
     assert_eq!(parse_serve_args(&["--predict=-7"]).n_predict, -7);
@@ -2152,6 +2171,7 @@ fn serve_equals_form_negative_values_still_parse() {
 
 #[test]
 fn serve_rejects_a_negative_value_in_the_value_parser_for_a_non_negative_option() {
+    let _lock = cli_env_lock();
     for (long, rest) in [
         ("--port", &["--port", "-1"][..]),
         ("--ctx-size", &["--ctx-size", "-1"][..]),
@@ -2205,6 +2225,7 @@ fn serve_resolves_a_negative_parallel_to_the_automatic_slot_count() {
 
 #[test]
 fn serve_still_rejects_a_negative_number_with_no_option_awaiting_a_value() {
+    let _lock = cli_env_lock();
     for rest in [
         &["-1"][..],
         // The seed consumes the first negative; the second has nothing pending
@@ -2225,6 +2246,7 @@ fn serve_still_rejects_a_negative_number_with_no_option_awaiting_a_value() {
 
 #[test]
 fn serve_reports_a_mistyped_flag_after_an_option_instead_of_swallowing_it() {
+    let _lock = cli_env_lock();
     // This is the whole reason the fix is `allow_negative_numbers` and not
     // `allow_hyphen_values`: the latter takes any `-`-leading token as the
     // pending option's value, so this typo would bind `--moldel` to the seed
@@ -2242,6 +2264,7 @@ fn serve_reports_a_mistyped_flag_after_an_option_instead_of_swallowing_it() {
 
 #[test]
 fn generate_accepts_space_separated_unlimited_max_tokens() {
+    let _lock = cli_env_lock();
     for flag in ["-n", "--max-tokens"] {
         let cli = Cli::try_parse_from(["mlxcel", "generate", "--model", "model", flag, "-1"])
             .expect("generate must accept a space-separated unlimited token budget");
@@ -2257,6 +2280,7 @@ fn generate_accepts_space_separated_unlimited_max_tokens() {
 
 #[test]
 fn embed_accepts_space_separated_no_normalization() {
+    let _lock = cli_env_lock();
     // The help documents `-1` as "none" and `--embd-normalize=-1` already
     // parsed, but the space-separated spelling `serve` takes (#1459) stopped
     // at clap with "unexpected argument '-1' found".
@@ -2279,6 +2303,7 @@ fn embed_accepts_space_separated_no_normalization() {
 
 #[test]
 fn serve_spec_draft_spellings_resolve_to_the_draft_controls() {
+    let _lock = cli_env_lock();
     // b10621 canonical spellings (#1433) on `mlxcel serve`, mirroring the
     // mlxcel-server assertions in src/bin/mlx_server.rs.
     let canonical = parse_serve_args(&["--spec-draft-model", "models/draft"]);
@@ -2332,5 +2357,67 @@ fn cli_tracing_filter_defaults_to_warn_and_honors_rust_log() {
     assert_eq!(
         super::cli_tracing_filter(Some(error.as_os_str())).max_level_hint(),
         Some(LevelFilter::ERROR)
+    );
+}
+
+/// Regression guard for the env race between `ScopedEnv` tests and CLI
+/// parsing tests: every `#[test]` here that parses the CLI, directly or
+/// through a helper in this file, must hold `cli_env_lock()`.
+#[test]
+fn every_cli_parsing_test_holds_the_env_lock() {
+    let src = include_str!("main_tests.rs");
+    let mut fns: Vec<(bool, &str, &str)> = Vec::new();
+    let mut attrs_test = false;
+    for line in src.lines() {
+        if line.starts_with("#[test]") {
+            attrs_test = true;
+            continue;
+        }
+        if line.starts_with("#[") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("fn ") {
+            let name = rest.split(['(', '<']).next().unwrap_or("");
+            let start = src.find(line).unwrap_or(0);
+            let end = src[start..].find("\n}\n").map_or(src.len(), |e| start + e);
+            fns.push((attrs_test, name, &src[start..end]));
+        }
+        attrs_test = false;
+    }
+    let parses = |body: &str| {
+        ["try_parse_from", "try_get_matches_from", "get_matches_from"]
+            .iter()
+            .any(|p| body.contains(p))
+    };
+    let mut parsing: Vec<&str> = fns
+        .iter()
+        .filter(|(_, _, b)| parses(b))
+        .map(|(_, n, _)| *n)
+        .collect();
+    loop {
+        let before = parsing.len();
+        for (_, name, body) in &fns {
+            if !parsing.contains(name) && parsing.iter().any(|p| body.contains(&format!("{p}("))) {
+                parsing.push(name);
+            }
+        }
+        if parsing.len() == before {
+            break;
+        }
+    }
+    let lock_call = ["cli_env_lock", "()"].concat();
+    let unlocked: Vec<&str> = fns
+        .iter()
+        .filter(|(is_test, name, body)| {
+            *is_test
+                && *name != "every_cli_parsing_test_holds_the_env_lock"
+                && parsing.contains(name)
+                && !body.contains(&lock_call)
+        })
+        .map(|(_, n, _)| *n)
+        .collect();
+    assert!(
+        unlocked.is_empty(),
+        "CLI parsing tests without cli_env_lock(): {unlocked:?}"
     );
 }
