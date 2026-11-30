@@ -86,7 +86,7 @@ echo "[rocm-smoke] generating on the GPU"
 # legitimately empty on a healthy run.
 (
     unset LD_LIBRARY_PATH
-    MLXCEL_DEBUG_KERNEL_BACKEND=1 ./target/release/mlxcel generate \
+    MLXCEL_DEBUG_KERNEL_BACKEND=1 "${CARGO_TARGET_DIR:-target}/release/mlxcel" generate \
         -m "$MODEL" -p "$PROMPT" -n 32 --temp 0 --show-reasoning \
         > "$OUT" 2> "$ERR"
 )
