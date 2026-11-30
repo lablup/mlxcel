@@ -1742,10 +1742,16 @@ fn build_gpt2_bpe_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer> 
         base_vocab_size,
         InVocabAddedTokens::AcceptSameEntry,
     )?;
+    let specials = gpt2_named_special_tokens(model_path);
+    register_named_specials_in_vocab(&mut tokenizer, &specials.all, model_path)?;
 
     if tokenizer_config_bool(model_path, "add_bos_token").unwrap_or(false) {
-        let bos_token = config_token_content(model_path, "bos_token")
-            .unwrap_or_else(|| "<|endoftext|>".to_string());
+        let bos_token = specials.bos.ok_or_else(|| {
+            anyhow::anyhow!(
+                "{:?} sets add_bos_token but declares no bos_token",
+                model_path.join("tokenizer_config.json")
+            )
+        })?;
         let bos_id = tokenizer.token_to_id(&bos_token).ok_or_else(|| {
             anyhow::anyhow!(
                 "{:?} sets add_bos_token but its bos_token {:?} is not in the vocabulary",
@@ -1773,17 +1779,110 @@ fn build_gpt2_bpe_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer> 
     Ok(tokenizer)
 }
 
-/// The content of a special-token entry in `tokenizer_config.json`, which is
-/// either a plain string or an `AddedToken`-style object with `content`.
-fn config_token_content(model_path: &Path, key: &str) -> Option<String> {
-    let raw = std::fs::read_to_string(model_path.join("tokenizer_config.json")).ok()?;
-    let config = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
-    let content = match config.get(key)? {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Object(o) => o.get("content")?.as_str()?.to_string(),
-        _ => return None,
+/// The named special tokens of a GPT-2 slow tokenizer, resolved the way
+/// transformers' `GPT2Tokenizer` resolves them.
+struct Gpt2NamedSpecials {
+    /// `bos_token`, for the `add_bos_token` template.
+    bos: Option<String>,
+    /// Every named special: `bos_token`, `eos_token`, `unk_token`,
+    /// `pad_token` and `additional_special_tokens`, deduplicated.
+    all: Vec<String>,
+}
+
+/// Read the named special tokens from `tokenizer_config.json`, falling back to
+/// `special_tokens_map.json` for a key the config does not carry.
+/// `bos_token`, `eos_token` and `unk_token` default to `<|endoftext|>`, the
+/// `GPT2Tokenizer` defaults, when neither file has the key; an explicit `null`
+/// means none. Each entry is a string or an `AddedToken`-style object.
+fn gpt2_named_special_tokens(model_path: &Path) -> Gpt2NamedSpecials {
+    let read = |name: &str| {
+        std::fs::read_to_string(model_path.join(name))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
     };
-    (!content.is_empty()).then_some(content)
+    let sources: Vec<serde_json::Value> = [
+        read("tokenizer_config.json"),
+        read("special_tokens_map.json"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let content = |value: &serde_json::Value| -> Option<String> {
+        let text = match value {
+            serde_json::Value::String(s) => s.as_str(),
+            serde_json::Value::Object(o) => o.get("content")?.as_str()?,
+            _ => return None,
+        };
+        (!text.is_empty()).then(|| text.to_string())
+    };
+    let named = |key: &str, default: Option<&str>| -> Option<String> {
+        match sources.iter().find_map(|source| source.get(key)) {
+            Some(value) => content(value),
+            None => default.map(str::to_string),
+        }
+    };
+
+    let bos = named("bos_token", Some("<|endoftext|>"));
+    let mut all: Vec<String> = Vec::new();
+    for token in [
+        bos.clone(),
+        named("eos_token", Some("<|endoftext|>")),
+        named("unk_token", Some("<|endoftext|>")),
+        named("pad_token", None),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(
+        sources
+            .iter()
+            .filter_map(|source| source.get("additional_special_tokens")?.as_array())
+            .flatten()
+            .filter_map(content),
+    ) {
+        if !all.contains(&token) {
+            all.push(token);
+        }
+    }
+    Gpt2NamedSpecials { bos, all }
+}
+
+/// Register as special every named special token that `vocab.json` already
+/// holds and the added tokens did not cover, as `GPT2Tokenizer` does. A
+/// checkpoint without `added_tokens_decoder` would otherwise BPE-split
+/// `<|endoftext|>` in text and keep it in `skip_special_tokens` decodes. The
+/// token keeps its vocab id. A named token missing from `vocab.json` is
+/// skipped with a warning rather than given an invented id.
+fn register_named_specials_in_vocab(
+    tokenizer: &mut tokenizers::Tokenizer,
+    specials: &[String],
+    model_path: &Path,
+) -> Result<()> {
+    let registered: std::collections::HashSet<String> = tokenizer
+        .get_added_tokens_decoder()
+        .into_values()
+        .map(|token| token.content)
+        .collect();
+    let mut tokens = Vec::new();
+    for content in specials {
+        if registered.contains(content) {
+            continue;
+        }
+        if tokenizers::Model::token_to_id(tokenizer.get_model(), content).is_none() {
+            tracing::warn!(
+                model_path = %model_path.display(),
+                token = %content,
+                "GPT-2 named special token is not in vocab.json; it is not registered"
+            );
+            continue;
+        }
+        tokens.push(tokenizers::AddedToken::from(content.clone(), true).normalized(false));
+    }
+    if !tokens.is_empty() {
+        tokenizer
+            .add_special_tokens(tokens)
+            .map_err(|err| anyhow::anyhow!("failed to register named special tokens: {err}"))?;
+    }
+    Ok(())
 }
 
 /// How [`register_slow_added_tokens`] treats an added token whose id falls
@@ -2608,6 +2707,50 @@ mod tests {
             assert!(message.contains(expected), "{message}");
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// Without `added_tokens_decoder`, the named specials (`bos`/`eos`/`unk`
+    /// default to `<|endoftext|>`, plus `pad_token` and
+    /// `additional_special_tokens`) that `vocab.json` holds are registered as
+    /// special at their vocab ids, as transformers' `GPT2Tokenizer` does.
+    #[test]
+    fn gpt2_slow_tokenizer_registers_named_specials_from_the_vocab() {
+        let dir = temp_dir("gpt2-named");
+        write_qwen2_dir_with_vocab(
+            &dir,
+            &[
+                ("Ġ", 0),
+                ("h", 1),
+                ("i", 2),
+                ("Ġh", 3),
+                ("<|endoftext|>", 4),
+                ("<|user|>", 5),
+                ("<|pad|>", 6),
+            ],
+            serde_json::json!({}),
+        );
+        let config = serde_json::json!({
+            "tokenizer_class": "GPT2Tokenizer",
+            "pad_token": {"content": "<|pad|>"},
+            "additional_special_tokens": ["<|user|>", "<|not-in-vocab|>"],
+        });
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            serde_json::to_string(&config).unwrap(),
+        )
+        .unwrap();
+
+        let tokenizer = load_tokenizer(&dir).expect("build");
+        assert_eq!(
+            tokenizer
+                .encode("<|user|> hi<|endoftext|><|pad|>", false)
+                .unwrap(),
+            vec![5, 3, 2, 4, 6]
+        );
+        assert_eq!(tokenizer.decode(&[5, 3, 2, 4, 6], true).unwrap(), " hi");
+        assert_eq!(tokenizer.vocab_size(), 7, "no id is invented");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

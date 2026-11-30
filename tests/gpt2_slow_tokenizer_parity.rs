@@ -143,6 +143,42 @@ fn lille_slow_files_match_transformers_gpt2_tokenizer() {
     assert_eq!(tokenizer.bos_token_id(), None, "add_bos_token is false");
 }
 
+/// transformers registers the named specials (`bos_token`, `eos_token`,
+/// `pad_token`, `additional_special_tokens`) even when
+/// `added_tokens_decoder` is absent; with it stripped from Lille's config its
+/// `GPT2Tokenizer` produces the same 28 fixture results, so mlxcel must too.
+#[test]
+fn lille_slow_files_without_added_tokens_decoder_still_split_specials() {
+    let Some(dir) = lille_dir() else { return };
+    let view = slow_only_view(&dir);
+    let config_path = view.path().join("tokenizer_config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert!(
+        config
+            .as_object_mut()
+            .unwrap()
+            .remove("added_tokens_decoder")
+            .is_some()
+    );
+    std::fs::write(&config_path, config.to_string()).unwrap();
+
+    let tokenizer = load_tokenizer(view.path()).expect("slow GPT-2 tokenizer loads");
+    for case in fixture_cases() {
+        let prompt = &case.prompt;
+        assert_eq!(
+            tokenizer.encode(prompt, false).unwrap(),
+            case.ids,
+            "ids {prompt:?}"
+        );
+        assert_eq!(
+            tokenizer.decode(&case.ids, true).unwrap(),
+            case.decoded_skip_special,
+            "skip-special decode {prompt:?}"
+        );
+    }
+}
+
 #[test]
 fn lille_slow_files_match_the_exported_tokenizer_json() {
     let Some(dir) = lille_dir() else { return };
