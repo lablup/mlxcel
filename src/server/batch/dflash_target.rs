@@ -830,9 +830,8 @@ fn first_context_start(rows: FirstHiddenRows, prompt_len: usize, first_hidden: &
 /// `token_history` is the history-dependent-penalty context for the
 /// first-bonus sample (repetition / frequency / presence / DRY); it is
 /// forwarded to `sample_token_optimized` so a penalty-bearing request's first
-/// bonus is byte-identical to the classic decode path. The round loop itself
-/// runs greedy at temp=0, so the per-round target argmax is unaffected; only
-/// the first bonus reads the history.
+/// bonus is byte-identical to the classic decode path. A drafter using
+/// sampled verify also needs this history for its later verify rows.
 ///
 /// `cancel` is checked once per round so a disconnected client's burst stops
 /// occupying the worker thread. `logprobs_config` controls per-token
@@ -1105,7 +1104,7 @@ pub(crate) type BatchedBurstTokens = Vec<Vec<i32>>;
 
 /// DFlash batched burst (B > 1) on any [`DFlashTargetModel`]: `[B, L]`
 /// prefill, per-row first-bonus and first-hidden extraction, then
-/// `DFlashBatchedGenerator::run_batched`.
+/// `DFlashBatchedGenerator::run_batched_with_prompt_tokens`.
 ///
 /// Mirrors [`run_dflash_on_target`] for the B > 1 path. The prompts are
 /// equal length (window-collector contract) so the `[B, L]` prefill is
@@ -1195,10 +1194,8 @@ where
         &[0, last_pos, 0],
         &[logits_shape[0], last_pos + 1, vocab],
     );
-    let (first_bonus_arr, _) =
-        mlxcel_core::sampling::sample_token_optimized(&last_logits, sampling, &[]);
-    mlxcel_core::eval(&first_bonus_arr);
-    let first_bonus_per_row = scalar_tokens_from_array(&first_bonus_arr, batch_size);
+    let first_bonus_per_row =
+        mlxcel_core::sampling::sample_seed_rows(&last_logits, sampling, prompts);
     // Target prefill done, first bonus sampled: round 0 starts here.
     let prefill_end = Instant::now();
 
@@ -1224,7 +1221,7 @@ where
         block_size,
         mlxcel_core::drafter::dflash::round_loop::DEFAULT_MASK_TOKEN_ID,
     );
-    let run = generator.run_batched(
+    let run = generator.run_batched_with_prompt_tokens(
         target,
         target as &dyn LanguageModel,
         &mut caches,
@@ -1232,6 +1229,7 @@ where
         first_hidden,
         eos_token_ids,
         max_tokens,
+        prompts,
     );
 
     let recovered = generator.into_drafter();
@@ -1262,22 +1260,6 @@ where
             "DFlash batched round loop failed: {e}"
         ))),
     }
-}
-
-/// Materialise a per-row `Vec<i32>` from a `[B]` / `[B, 1]` token tensor
-/// produced by `sample_token_optimized`. Mirrors the helper in
-/// `gemma4_mtp_target.rs`; duplicated rather than re-exported because the
-/// burst module is binary-side glue and the helper is a single-call
-/// utility.
-fn scalar_tokens_from_array(token_arr: &MlxArray, batch_size: usize) -> Vec<i32> {
-    let flat = mlxcel_core::reshape(token_arr, &[batch_size as i32]);
-    let mut out: Vec<i32> = Vec::with_capacity(batch_size);
-    for r in 0..batch_size as i32 {
-        let cell = mlxcel_core::slice(&flat, &[r], &[r + 1]);
-        let scalar = mlxcel_core::reshape(&cell, &[]);
-        out.push(mlxcel_core::item_i32(&scalar));
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1460,3 +1442,7 @@ mod tests {
 #[cfg(test)]
 #[path = "dflash_target_dense_tests.rs"]
 mod dense_tests;
+
+#[cfg(test)]
+#[path = "dflash_target_history_tests.rs"]
+mod history_tests;

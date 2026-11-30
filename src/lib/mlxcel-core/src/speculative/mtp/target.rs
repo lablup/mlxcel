@@ -485,7 +485,9 @@ pub trait MtpTarget {
     /// `prompt_tokens_per_row[r]` is row `r`'s prompt token sequence; rows
     /// may have **different prompt lengths**, so the implementation is
     /// responsible for left-padding into a `[B, max_prompt_len]` tensor and
-    /// populating the per-row prefill caches accordingly.
+    /// populating the per-row prefill caches accordingly. When sampling a seed
+    /// with history-dependent penalties, use that row's original prompt, not
+    /// the padded prefill tensor or another row's history.
     ///
     /// Returns `(first_bonus_per_row, seed)` where:
     /// - `first_bonus_per_row[r]` is row `r`'s sampled first bonus.

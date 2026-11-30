@@ -126,7 +126,12 @@ impl<'a> Gemma4MtpBatchedTargetAdapter<'a> {
             last = Some(logits);
         }
         let logits = last.expect("a non-empty prompt has at least one prefill range");
-        let (token, _) = sample_token_optimized(&logits, sampler, &[]);
+        let history = if sampler.needs_token_history() {
+            prompt
+        } else {
+            &[]
+        };
+        let (token, _) = sample_token_optimized(&logits, sampler, history);
         mlxcel_core::eval(&token);
         let bonus = mlxcel_core::item_i32(&token);
 

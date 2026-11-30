@@ -479,13 +479,15 @@ fn batched_hidden_at_positions_slices_per_row() {
 }
 
 #[test]
-fn batched_scalar_tokens_per_row_extracts_one_per_row() {
+fn batched_seed_extracts_one_token_per_row_without_penalties() {
     let _runtime = crate::initialize_runtime();
-    // A `[3, 1]` token tensor (the shape `sample_token_optimized`
-    // returns for a 3-row batch).
-    let token_arr = mlxcel_core::from_slice_i32(&[42, 7, 99], &[3, 1]);
-    let tokens = scalar_tokens_per_row(token_arr.as_ref().unwrap(), 3);
-    assert_eq!(tokens, vec![42, 7, 99]);
+    let logits = mlxcel_core::from_slice_f32(&[0., 1., 2., 1., 3., 0.], &[3, 1, 2]);
+    let tokens = mlxcel_core::sampling::sample_seed_rows(
+        &logits,
+        &SamplingConfig::greedy(),
+        &[vec![1], vec![0], vec![0]],
+    );
+    assert_eq!(tokens, [1, 0, 0]);
 }
 
 #[test]

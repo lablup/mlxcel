@@ -77,6 +77,44 @@ fn batched_adapter_marks_only_verify_forwards_as_mtp_verify() {
     }
 }
 
+#[test]
+fn batched_seed_uses_each_unpadded_prompt_for_presence_penalty() {
+    let _runtime = crate::initialize_runtime();
+    let mut sampler = SamplingConfig {
+        presence_penalty: 1.5,
+        ..SamplingConfig::greedy()
+    };
+    // The fixture's tied embedding gives token 7 roughly a 1.6-logit
+    // advantage over token 6. Bring them close enough that penalizing the
+    // one in each prompt makes the other win.
+    sampler.token_bias.insert(6, 1.5);
+    let logprobs = mlxcel_core::sampling::LogprobsConfig::default();
+    for prompts in [vec![vec![7, 3], vec![6, 3]], vec![vec![7], vec![6, 3]]] {
+        let expected: Vec<i32> = prompts
+            .iter()
+            .map(|prompt| {
+                let wrapper = build_synthetic_wrapper_with_layer("sliding_attention");
+                let single = Gemma4MtpTargetAdapter::new(&wrapper, None);
+                single
+                    .prefill_and_seed(prompt, &sampler, prompt, &logprobs)
+                    .0
+            })
+            .collect();
+        assert_eq!(expected, [6, 7]);
+        for row_wise in [false, true] {
+            let mut wrapper = build_synthetic_wrapper_with_layer("sliding_attention");
+            if row_wise {
+                wrapper.force_mtp_row_verify_for_test();
+            }
+            let batched = Gemma4MtpBatchedTargetAdapter::new(&wrapper, prompts.len());
+            let (seeds, _) = batched
+                .prefill_and_seed_batched(&prompts, &sampler)
+                .unwrap();
+            assert_eq!(seeds, expected, "row_wise={row_wise}, prompts={prompts:?}");
+        }
+    }
+}
+
 /// One forced-accept round for both the batched adapter and the per-row B = 1
 /// references, asserting every row's verify argmax and hidden state match.
 struct Lockstep<'w> {
