@@ -1088,6 +1088,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "talkie" => Ok(ModelType::Talkie),
         "nanbeige" => Ok(ModelType::Nanbeige),
         "gpt_bigcode" => Ok(ModelType::GptBigCode),
+        "gptj" => Ok(ModelType::GptJ),
         "gpt_neox" => Ok(ModelType::GptNeoX),
         "helium" => Ok(ModelType::Helium),
         "lille-130m" | "lille_130m" => Ok(ModelType::Lille130m),

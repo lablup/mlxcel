@@ -1525,7 +1525,7 @@ pub fn gelu_approx(x: &MlxArray) -> UniquePtr<MlxArray> {
 /// the input dtype as MLX does. Built on the C++ `gelu_tanh_approx` helper the
 /// fused Gemma GeGLU kernels use (the cube is `x * x * x`, never `power`).
 ///
-/// Used by: [`GeluActivation::Tanh`].
+/// Used by: [`GeluActivation::Tanh`], `GptJ` (`src/models/gptj.rs`).
 #[inline]
 pub fn gelu_tanh(x: &MlxArray) -> UniquePtr<MlxArray> {
     ffi::gelu_tanh(x)

@@ -599,6 +599,14 @@ fn gpt_bigcode_model_type_is_detected() {
 }
 
 #[test]
+fn gptj_model_type_is_detected() {
+    assert_eq!(
+        detect_config("gptj", json!({ "model_type": "gptj" })),
+        ModelType::GptJ
+    );
+}
+
+#[test]
 fn gpt_neox_model_type_is_detected() {
     // GPT-NeoX shares the `GPT` prefix in `architectures` with GPT-2 and
     // GPT-BigCode but uses the modern `hidden_size` / `num_attention_heads`

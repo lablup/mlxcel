@@ -340,6 +340,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // unsupported-architecture error before any TP load is attempted.
         // This arm keeps the dispatch table total.
         ModelType::GptBigCode => "gpt_bigcode",
+        ModelType::GptJ => "gptj",
         // GPT-NeoX is in the same position as GPT-BigCode above:
         // `generate_shard_plan` has no `gpt_neox` arm and falls into its
         // generic `_ =>` case, and the refusal comes from
