@@ -5,7 +5,7 @@
 // plain list as one comma-separated line (#2419). The fixtures are the server's own output for a
 // configured server, its full read-only field list and every enum spelling it can send;
 // src/server/runtime_settings_values_tests.rs asserts all three stay current.
-import React, { act } from 'react';
+import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import bootstrap from '../../../../tests/fixtures/webui/examples/bootstrap.model-free.json';
