@@ -235,6 +235,38 @@ fn build_synthetic_projection_weights(
 }
 
 #[test]
+fn default_subsampling_convolutions_use_checkpoint_biases() {
+    let defaults = NemotronOmniAudioConfig::default();
+    assert!(defaults.subsampling_conv_bias);
+    let parsed: NemotronOmniAudioConfig = serde_json::from_str("{}").unwrap();
+    assert!(parsed.subsampling_conv_bias);
+
+    let config = NemotronOmniAudioConfig {
+        subsampling_conv_bias: parsed.subsampling_conv_bias,
+        ..small_audio_config()
+    };
+    let input = rand_f32(&[1, 32, config.num_mel_bins as i32], 42);
+    let run = |bias: f32| {
+        let mut weights = build_synthetic_audio_weights(&config);
+        let channels = config.subsampling_conv_channels;
+        for layer in [0, 2, 3] {
+            weights.insert(
+                format!("sound_encoder.encoder.subsampling.layers.{layer}.bias"),
+                mlxcel_core::from_slice_f32(&vec![bias; channels], &[channels as i32]),
+            );
+        }
+        let encoder =
+            NemotronOmniSoundEncoder::from_weights(&weights, "sound_encoder", &config, 64, 4)
+                .unwrap();
+        let output = encoder.forward(&input, None).unwrap();
+        mlxcel_core::utils::array_to_vec_f32(&output)
+    };
+    let zero = run(0.0);
+    let nonzero = run(1.0);
+    assert!(zero.iter().zip(nonzero).any(|(a, b)| (a - b).abs() > 1e-4));
+}
+
+#[test]
 fn encoder_loads_and_produces_expected_shape() {
     let config = small_audio_config();
     let weights = build_synthetic_audio_weights(&config);

@@ -219,7 +219,7 @@ impl Audio {
         Ok(Self {
             // mlx-vlm's front end runs on current mlx-audio's STFT (symmetric
             // Hann, `1 + len / hop` frames); the shared default differs.
-            frontend: NemotronOmniFeatureExtractor::new(&config).with_mlx_audio_stft(),
+            frontend: NemotronOmniFeatureExtractor::new(&config),
             config,
             encoder,
             adapter,

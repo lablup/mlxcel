@@ -29,7 +29,7 @@
 //!
 //! Gemma 4's audio path uses a USM-style preprocessor and a custom
 //! Conformer (chunked attention, gradient clipping, residual_weight, etc.).
-//! Parakeet uses different DSP parameters (n_fft=512, periodic Hann,
+//! Parakeet uses different DSP parameters (n_fft=512, symmetric Hann,
 //! Slaney mel norm, regular preemphasis, per-clip normalization) and a
 //! different encoder topology (relative positional encoding, GLU +
 //! depthwise conv module, BatchNorm, no chunked attention). They are
