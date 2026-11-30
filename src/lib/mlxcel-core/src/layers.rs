@@ -1026,6 +1026,24 @@ fn dense_gemm(
 /// See `docs/benchmark_results/versions/v0.5.0.md#fused-norm-rope-m1ultra-2026-07-31` and
 /// `docs/benchmark_results/versions/v0.8.0.md#fused-add-rmsnorm-decode-m1ultra-2026-09-27`.
 ///
+/// CUDA: stays default-OFF because GB10 measured no win, and the maintainer
+/// kept it opt-in (#3586). The kernel is byte-identical to the graph pair
+/// (#3510) and faster than its two kernels with CUDA graphs off (#3518), but
+/// end to end with graphs on, over six checkpoints that reach a fused caller
+/// (Gemma 1.1 2B 4-bit, Qwen2.5 7B 8-bit, Llama 3.1 8B 4-bit and bf16,
+/// Mistral Small 3.1 24B 4-bit, IQuest Loop Coder 40B 4-bit; CLI B=1 and
+/// server B=1 and B=4 at 128 and 2048 prompt tokens), greedy output was
+/// token-identical in all 36 cells and no metric gained consistently (one
+/// B=4 decode cell of IQuest was 0.94 % faster in five rounds).
+/// The decision rule failed on B=1 decode, where the fused path was 0.19 to
+/// 0.31 % slower in every round in 4 cells of Qwen2.5 7B and Llama 3.1 8B
+/// 4-bit (0.13 to 0.64 % in 10 cells of the first five rounds), and on MLX
+/// peak memory, 2.8 to 58 MiB (0.02 to 0.63 %) higher in 19 cells of five
+/// models. TTFT and prefill showed no regression. Why B=1 decode is slower is
+/// open; the per-call 1-element `n_rows` input #3518 added is one unverified
+/// hypothesis. The evidence is from sm_121 only. See
+/// `docs/benchmark_results/cuda-fused-norm-default-gb10-2026-11-30/README.md`.
+///
 /// ROCm: default-ON (#2145). The HIP port (#2063, PR #2107) is byte-identical
 /// to the ROCm graph it replaces (every on/off logit-trace pair identical), and
 /// on gfx1151 it was never slower in a median: Llama 3.1 8B decode 37.85 tok/s
