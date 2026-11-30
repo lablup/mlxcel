@@ -17,6 +17,12 @@
 // jit_module.cpp compiles against its include/ when present. The selection is
 // a pure, header-only function so scripts/mlxcelverse/rocm_runtime_dir_test.sh
 // can test it on any host without HIP or Windows.
+//
+// On Linux the dynamic loader picks the directory (LD_LIBRARY_PATH, then the
+// binary's DT_RUNPATH `$ORIGIN/../lib:<ROCM_PATH>/lib`, lablup/mlxcel#3594);
+// the pure functions at the end of this header check after the fact that it
+// picked one directory for every ROCm library, and find the headers that
+// belong to it.
 
 #pragma once
 
@@ -33,6 +39,7 @@ enum class RuntimeDirSource {
   Env, // MLXCEL_ROCM_RUNTIME_DIR
   ExeDir, // the directory of the running executable
   Baked, // MLXCEL_ROCM_BIN_DIR, the SDK bin directory recorded at build time
+  LoadedLibrary, // Linux: the directory the loader took libamdhip64 from
 };
 
 enum class RuntimeDirError {
@@ -97,6 +104,8 @@ inline const char* runtime_dir_source_name(RuntimeDirSource source) {
       return "executable directory";
     case RuntimeDirSource::Baked:
       return "build-time ROCm SDK";
+    case RuntimeDirSource::LoadedLibrary:
+      return "directory libamdhip64 was loaded from";
     case RuntimeDirSource::None:
       break;
   }
@@ -243,6 +252,133 @@ inline std::string rocm_include_dir_notice(
   return "";
 }
 
+// --- Linux: one ROCm runtime per process (lablup/mlxcel#3594) ---
+//
+// The libraries that must all come from one directory. Each one either is
+// linked by mlxcel (DT_NEEDED) or is a dependency the HIP runtime and hiprtc
+// load by name; with two ROCm installations on the search path (a runtime
+// bundle in LD_LIBRARY_PATH and /opt/rocm, say) a missing file in one would
+// silently be taken from the other, and ROCm components of two releases are
+// not compatible with each other. This is the Linux form of the Windows rule
+// that every DLL comes from the chosen runtime directory.
+inline constexpr std::string_view kSingleRuntimeLibraries[] = {
+    "libamdhip64",
+    "librocblas",
+    "libhipblaslt",
+    "libhipfft",
+    "libhiprtc",
+    "libamd_comgr",
+    "libhsa-runtime64",
+};
+
+// Whether `filename` is the shared object of `lib`: `<lib>.so` or
+// `<lib>.so.<version>`. `libhiprtc-builtins.so.7` is not `libhiprtc`.
+inline bool is_shared_object_of(
+    std::string_view filename,
+    std::string_view lib) {
+  if (filename.size() < lib.size() + 3 ||
+      filename.substr(0, lib.size()) != lib) {
+    return false;
+  }
+  std::string_view rest = filename.substr(lib.size());
+  return rest == ".so" || rest.substr(0, 4) == ".so.";
+}
+
+// The part of `path` after its last '/'.
+inline std::string_view path_basename(std::string_view path) {
+  size_t slash = path.find_last_of('/');
+  return slash == std::string_view::npos ? path : path.substr(slash + 1);
+}
+
+// The part of `path` before its last '/' ("/" for a file in the root, "" for
+// a bare file name).
+inline std::string path_dirname(std::string_view path) {
+  size_t slash = path.find_last_of('/');
+  if (slash == std::string_view::npos) {
+    return "";
+  }
+  return std::string(slash == 0 ? path.substr(0, 1) : path.substr(0, slash));
+}
+
+struct LoadedRuntimeLibrary {
+  std::string file; // the file name the loader opened, e.g. libamdhip64.so.7
+  std::string dir; // the directory of its resolved path
+};
+
+// The objects among `loaded` (the paths of every object loaded in the
+// process, from dl_iterate_phdr) that are one of kSingleRuntimeLibraries,
+// each with the directory it really lives in: `resolve(path)` returns the
+// path with every symlink resolved (realpath), or "" when that fails, in
+// which case the path itself counts. Resolving makes /opt/rocm/lib and the
+// /opt/rocm/core-10.1/lib it links to one directory.
+inline std::vector<LoadedRuntimeLibrary> loaded_runtime_libraries(
+    const std::vector<std::string>& loaded,
+    const std::function<std::string(const std::string&)>& resolve) {
+  std::vector<LoadedRuntimeLibrary> libs;
+  for (const std::string& path : loaded) {
+    std::string_view file = path_basename(path);
+    for (std::string_view lib : kSingleRuntimeLibraries) {
+      if (is_shared_object_of(file, lib)) {
+        std::string real = resolve(path);
+        libs.push_back(
+            {std::string(file), path_dirname(real.empty() ? path : real)});
+        break;
+      }
+    }
+  }
+  return libs;
+}
+
+// "" when every library in `libs` lives in one directory, which includes a
+// process that has loaded only some of them (or none). Otherwise the error
+// to print, naming each library and its directory.
+inline std::string mixed_runtime_error(
+    const std::vector<LoadedRuntimeLibrary>& libs) {
+  std::vector<std::string> dirs;
+  for (const LoadedRuntimeLibrary& lib : libs) {
+    bool seen = false;
+    for (const std::string& dir : dirs) {
+      seen = seen || dir == lib.dir;
+    }
+    if (!seen) {
+      dirs.push_back(lib.dir);
+    }
+  }
+  if (dirs.size() <= 1) {
+    return "";
+  }
+  std::string out = "ROCm libraries were loaded from " +
+      std::to_string(dirs.size()) +
+      " directories; refusing to mix two ROCm installations:";
+  for (const LoadedRuntimeLibrary& lib : libs) {
+    out += "\n  " + lib.file + ": " + lib.dir;
+  }
+  out +=
+      "\nPoint LD_LIBRARY_PATH at one ROCm runtime (a runtime bundle's lib/ "
+      "directory or the system ROCm's lib/), or unset it.";
+  return out;
+}
+
+// The hiprtc include directory that belongs to the HIP runtime loaded from
+// `hip_library` (the path the loader opened libamdhip64 under, from dladdr):
+// `<its directory>/../include`, lexically, when `has_hip_runtime_h(include)`
+// says it holds hip/hip_runtime.h. The bundle and the SDK both keep include/
+// beside lib/. "" for a relative path or no headers.
+inline std::string runtime_include_dir_for_library(
+    const std::string& hip_library,
+    const std::function<bool(const std::string&)>& has_hip_runtime_h) {
+  if (hip_library.empty() || hip_library.front() != '/') {
+    return "";
+  }
+  std::string lib_dir = path_dirname(hip_library);
+  std::string root = path_dirname(lib_dir);
+  if (lib_dir.empty() || lib_dir == "/" || root.empty()) {
+    return "";
+  }
+  std::string include = (root == "/" ? "" : root) + "/include";
+  return has_hip_runtime_h(include) ? include : "";
+}
+
 #if defined(_WIN32)
 // The directory chosen for this process by delayload.cpp, or an empty path
 // when no candidate qualified (the first ROCm DLL load then fails).
@@ -252,6 +388,15 @@ const std::filesystem::path& rocm_runtime_dir();
 // candidate qualified. jit_module.cpp lets a bundle's headers (Env or ExeDir)
 // outrank HIP_PATH, but not the SDK the binary was built against (Baked).
 RuntimeDirSource rocm_runtime_dir_source();
+#elif defined(__linux__)
+// The path the dynamic loader opened libamdhip64 under (dladdr on
+// hipGetDeviceCount), or "" when it cannot tell. Defined in rocm.cpp.
+std::string rocm_hip_library_path();
+
+// Stop the process with mixed_runtime_error()'s message when the ROCm
+// libraries loaded in it come from more than one directory. Runs once, from
+// is_available() before the first HIP call. Defined in rocm.cpp.
+void require_single_rocm_runtime();
 #endif
 
 } // namespace mlx::core::rocm

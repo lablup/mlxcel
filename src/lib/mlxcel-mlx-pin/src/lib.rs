@@ -48,3 +48,8 @@ pub mod ptx_cache_test_hooks;
 // `mlxcel-core` for the same `OUT_DIR` reason.
 #[path = "../../mlxcel-core/build_support/cuda_oxide_fused_norm.rs"]
 pub mod cuda_oxide_fused_norm;
+
+// The ROCm DT_RUNPATH link argument every ROCm crate emits (#1802, #3594),
+// hosted here so its unit tests run without a ROCm build.
+#[path = "../../mlxcel-core/build_support/rocm_rpath.rs"]
+pub mod rocm_rpath;
