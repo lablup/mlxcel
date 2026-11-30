@@ -627,6 +627,7 @@ fn a_synthetic_model_builds_and_produces_finite_logits() {
 
 #[test]
 fn phixtral_native_batched_decode_contract() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = small_args();
     let model =
         PhixtralModel::from_weights(&filled_weights(&args), &args).expect("the model builds");

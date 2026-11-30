@@ -21,7 +21,6 @@ use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use std::sync::{Mutex, OnceLock, PoisonError};
 
 const HIDDEN: i32 = 8;
 const HEAD_DIM: i32 = 4;
@@ -29,11 +28,6 @@ const Q_OUT: i32 = 8;
 const KV_OUT: i32 = 4;
 const INTERMEDIATE: i32 = 16;
 const VOCAB: i32 = 32;
-
-fn test_guard() -> &'static Mutex<()> {
-    static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
-    GUARD.get_or_init(|| Mutex::new(()))
-}
 
 fn config<T: DeserializeOwned>(value: serde_json::Value) -> T {
     serde_json::from_value(value).expect("tiny dense config parses")
@@ -535,9 +529,10 @@ macro_rules! dense_contract {
     ($name:ident, $fixture:ident) => {
         #[test]
         fn $name() {
-            // A failing case must fail alone: `expect` here turned one panic
-            // into a `PoisonError` for every later case (#2937).
-            let _guard = test_guard().lock().unwrap_or_else(PoisonError::into_inner);
+            // A failing case must fail alone: the shared guard recovers from a
+            // poisoned lock, so one panic is not a `PoisonError` for every later
+            // case (#2937).
+            let _guard = crate::models::embedding_test_support::mlx_test_guard();
             assert_contract(&$fixture());
         }
     };

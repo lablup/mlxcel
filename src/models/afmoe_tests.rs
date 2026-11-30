@@ -996,6 +996,7 @@ fn afmoe_loaded_model_chunking_contract_is_safe() {
 
 #[test]
 fn model_owned_batched_multistep() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     crate::models::batched_decode_harness::assert_model_owned_multistep(|| {
         let args = small_args();
         AfmoeModel::from_weights(&filled_weights(&args), &args).unwrap()

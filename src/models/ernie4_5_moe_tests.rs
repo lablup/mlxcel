@@ -326,6 +326,7 @@ fn quantized_router_runs_in_f32_with_bf16_scales() {
 
 #[test]
 fn ernie_native_batched_decode_matches_three_routed_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_routed_args();
     let model = Ernie45MoeModel::from_weights(&tiny_routed_weights(&args), &args).unwrap();
     crate::models::batched_decode_harness::assert_batched_decode_matches_sequential(

@@ -317,6 +317,7 @@ fn forward_produces_vocab_sized_logits_and_advances_the_cache() {
 
 #[test]
 fn native_batched_decode_matches_three_unequal_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let model = TeleChat3Model::from_weights(&tiny_weights(&args), &args).expect("must build");
     crate::models::batched_decode_harness::assert_batched_decode_matches_sequential(

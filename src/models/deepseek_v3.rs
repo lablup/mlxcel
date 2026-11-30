@@ -2736,6 +2736,7 @@ pub(crate) mod tests {
 
     #[test]
     fn latent_mla_batched_decode_harness_covers_ragged_single_and_empty() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let _runtime = crate::initialize_runtime();
         let cfg = test_config_dense_direct_q();
         let weights = tiny_dense_model_weights(&cfg);

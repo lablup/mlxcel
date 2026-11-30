@@ -722,6 +722,7 @@ fn tiny_model_forward_threads_the_cache_offset() {
 
 #[test]
 fn native_batched_decode_matches_unequal_learned_positions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let model =
         Gpt2Model::from_weights(&mlx_converted_weights(&args), &args).expect("model builds");

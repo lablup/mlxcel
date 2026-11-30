@@ -200,6 +200,7 @@ pub(crate) fn tiny_random_weights_and_args(layers: usize) -> (WeightMap, ModelAr
 
 #[test]
 fn glm4_moe_lite_batched_decode_harness_covers_ragged_single_and_empty() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let model = tiny_batched_model();
     crate::models::batched_decode_harness::assert_batched_decode_matches_sequential(

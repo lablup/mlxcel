@@ -278,6 +278,7 @@ fn forward_produces_vocab_sized_logits_and_advances_the_cache() {
 
 #[test]
 fn dbrx_native_batched_decode_contract() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut args = tiny_args();
     args.attn_config.clip_qkv = Some(0.05);
     let model = DbrxModel::from_weights(&tiny_weights(&args), &args).expect("must build");

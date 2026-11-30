@@ -248,6 +248,7 @@ fn deepseek_v3_yarn_block_changes_q_pe_past_the_original_context() {
 /// batched decode path alike).
 #[test]
 fn deepseek_v3_yarn_block_reaches_every_layer_and_the_batched_decode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let model = |cfg: &DeepSeekV3Config| {
         DeepSeekV3Model::from_weights(&v3_weights(cfg), cfg).expect("tiny model must load")

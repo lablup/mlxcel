@@ -252,6 +252,7 @@ fn from_weights_builds_each_block_with_its_own_geometry() {
 
 #[test]
 fn native_batched_decode_matches_three_unequal_rows_with_per_layer_heads() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let model = OpenElmModel::from_weights(&tiny_weights(&args), &args).expect("must build");
     let prompts: &[&[i32]] = &[&[1], &[2, 3], &[4, 5, 6]];

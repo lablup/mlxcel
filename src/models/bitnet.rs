@@ -687,6 +687,7 @@ mod tests {
 
     #[test]
     fn native_batch_route_has_exact_b1_and_empty_contract_without_gpu_kernel() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model = cpu_safe_route_model();
         let prompts: &[&[i32]] = &[&[1], &[2, 3], &[4, 5, 6]];
         crate::models::batched_decode_harness::assert_batched_decode_matches_sequential(
@@ -716,6 +717,7 @@ mod tests {
     #[cfg(any(feature = "metal", feature = "cuda", feature = "rocm"))]
     #[test]
     fn full_native_batched_decode_runs_when_the_ternary_kernel_is_available() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         if !mlxcel_core::bitlinear_kernel_available() {
             return;
         }

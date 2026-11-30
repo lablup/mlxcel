@@ -168,6 +168,7 @@ fn tiny_cla_weights(args: &ModelArgs) -> WeightMap {
 
 #[test]
 fn hunyuan_cla_native_batch_uses_both_owner_groups_and_isolates_every_cache() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_cla_args();
     let model = HunyuanMoeModel::from_weights(&tiny_cla_weights(&args), &args).unwrap();
     assert!(model.layers[0].has_kv_proj);

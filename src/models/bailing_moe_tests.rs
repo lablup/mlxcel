@@ -1714,6 +1714,7 @@ fn a_tiny_model_prefills_then_decodes() {
 
 #[test]
 fn native_batched_decode_matches_three_routed_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let weights = tiny_weights(&args);
     let model = BailingMoeModel::from_weights(&weights, &args).unwrap();

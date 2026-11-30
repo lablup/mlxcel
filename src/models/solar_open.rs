@@ -1266,6 +1266,7 @@ mod tests {
 
     #[test]
     fn solar_open_native_batched_decode_matches_three_routed_rows() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let args = tiny_routed_args();
         let model = SolarOpenModel::from_weights(&routed_weights(&args), &args).unwrap();
         crate::models::batched_decode_harness::assert_batched_decode_matches_sequential(

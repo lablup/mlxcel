@@ -149,6 +149,7 @@ pub(crate) fn tiny_longrope_model() -> Phi3Model {
 
 #[test]
 fn longrope_native_batch_selects_short_and_long_tables_per_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_longrope_model();
     crate::models::batched_decode_harness::assert_batched_decode_matches_sequential(
         &model,
