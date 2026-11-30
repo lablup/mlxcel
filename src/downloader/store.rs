@@ -248,33 +248,40 @@ fn hf_repo_folder(repo_id: &str) -> String {
 ///    `main`), then the snapshot directory named by that SHA.
 ///
 /// # Ownership (issue #3570)
-/// On Unix a complete snapshot is returned only when another account cannot
-/// have planted it: every directory of its canonical path and of the repo's
-/// `blobs/` directory must be owned by the current user or root and not group-
-/// or other-writable (see [`super::hf_cache_trust`]). An untrusted snapshot is
-/// skipped with a one-time warning and the caller falls through to the mlxcel
-/// store. A trusted snapshot is returned by its canonical path (the one that
-/// was checked), so on macOS a `/var/...` hub comes back as `/private/var/...`.
-/// Every caller (resolver steps 2b and the landed-snapshot probe, the download
-/// short-circuit, `remove`) inherits the check from here. The check runs
-/// before the path is returned; a swap between it and the model load is a
-/// residual the loader does not detect.
+/// On Unix a complete snapshot is returned only when another account can
+/// neither have planted it nor steered the lookup to it: the hub, every
+/// directory looked up on the way to the snapshot and to the `refs/` file that
+/// chose it, the ref file, and every file of the snapshot (and the blob each
+/// link resolves to) must be owned by the current user or root and not group-
+/// or other-writable (see [`super::hf_cache_trust`] for the exact rule). An
+/// untrusted snapshot is skipped with a one-time warning and the caller falls
+/// through to the mlxcel store. A trusted snapshot is returned by its
+/// canonical path (the one that was checked), so on macOS a `/var/...` hub
+/// comes back as `/private/var/...`. Every caller (resolver steps 2b and the
+/// landed-snapshot probe, the download short-circuit, `remove`) inherits the
+/// check from here. The check runs once, before the path is returned; a later
+/// change by the user or root is not detected.
 pub fn hf_cache_snapshot(repo_id: &str, revision: Option<&str>) -> Option<PathBuf> {
     let hub = hf_hub_cache_dir()?;
     let repo_dir = hub.join(hf_repo_folder(repo_id));
-    let snapshot = hf_cache_complete_snapshot(&repo_dir, revision)?;
-    match super::hf_cache_trust::trusted_snapshot(&snapshot) {
+    let (snapshot, ref_file) = hf_cache_complete_snapshot(&repo_dir, revision)?;
+    match super::hf_cache_trust::trusted_snapshot(&hub, &snapshot, ref_file.as_deref()) {
         Ok(canonical) => Some(canonical),
-        Err(reason) => {
-            super::hf_cache_trust::warn_refused(&snapshot, &reason);
+        Err(refusal) => {
+            super::hf_cache_trust::warn_refused(&snapshot, &refusal);
             None
         }
     }
 }
 
 /// The complete snapshot of the repo at `repo_dir` for `revision`, without the
-/// ownership check. See [`hf_cache_snapshot`] for the revision resolution.
-fn hf_cache_complete_snapshot(repo_dir: &Path, revision: Option<&str>) -> Option<PathBuf> {
+/// ownership check, plus the `refs/<revision>` file that selected it (`None`
+/// when the revision named the snapshot directly). See [`hf_cache_snapshot`]
+/// for the revision resolution.
+fn hf_cache_complete_snapshot(
+    repo_dir: &Path,
+    revision: Option<&str>,
+) -> Option<(PathBuf, Option<PathBuf>)> {
     if !repo_dir.is_dir() {
         return None;
     }
@@ -284,7 +291,7 @@ fn hf_cache_complete_snapshot(repo_dir: &Path, revision: Option<&str>) -> Option
     // 1. Direct: revision is already a snapshot dir name (commit hash).
     let direct = snapshots.join(revision);
     if snapshot_is_complete(&direct) {
-        return Some(direct);
+        return Some((direct, None));
     }
 
     // 2. Indirect: resolve refs/<revision> -> commit SHA, then snapshots/<sha>.
@@ -294,7 +301,7 @@ fn hf_cache_complete_snapshot(repo_dir: &Path, revision: Option<&str>) -> Option
         if !sha.is_empty() {
             let by_sha = snapshots.join(sha);
             if snapshot_is_complete(&by_sha) {
-                return Some(by_sha);
+                return Some((by_sha, Some(ref_path)));
             }
         }
     }
@@ -1004,8 +1011,22 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let tempdir = hub.parent().unwrap();
-            for dir in [tempdir, hub, &repo_dir, &repo_dir.join("snapshots"), &snap] {
+            for dir in [
+                tempdir,
+                hub,
+                &repo_dir,
+                &repo_dir.join("snapshots"),
+                &snap,
+                &refs,
+            ] {
                 std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            // Files too: `fs::write` creates `0664` under `umask 002`.
+            for file in [refs.join(branch), snap.join("config.json")] {
+                if file.exists() {
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))
+                        .unwrap();
+                }
             }
         }
         repo_dir
