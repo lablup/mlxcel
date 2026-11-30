@@ -1,0 +1,310 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Packed MLX affine-quantized MoE expert bank (issue #3585).
+//!
+//! The loader keeps an expert bank's packed `U32` weight and its f16 / bf16
+//! `scales` / `biases` resident instead of dequantizing the bank to f32 at load
+//! (about 8x the device memory at 4 bits). Each routed bank arrives flattened to
+//! `[E, out * in_packed]` (packed) and `[E, out * n_groups]` (scales / biases),
+//! the row-major bytes of the checkpoint's `[E, out, ...]` tensors, so one row is
+//! one expert and the existing rank-2 row gather and [`Builder::dequant_affine`]
+//! serve it unchanged. A shared-expert projection keeps the plain rank-2
+//! `[out, in_packed]` triple.
+//!
+//! Two dispatches, chosen per graph kind ([`MoeDispatch`]):
+//!
+//! - **Decode** (single-token, ragged, uniform batched): gather only the `N * top_k`
+//!   selected experts' packed rows by index (`stablehlo.gather`, never a scatter),
+//!   dequantize them, run each row's expert, and combine the `top_k` outputs with
+//!   explicit adds in pick order. The per-row sum order is the same at any `N`, so
+//!   the single-sequence and ragged graphs agree.
+//! - **Prefill**: a gather would materialize `lp * top_k` dequantized experts (far
+//!   more than the bank itself at a real context capacity), so prefill keeps the
+//!   masked-dense combine and walks the bank in expert chunks, dequantizing one
+//!   chunk at a time. [`prefill_chunk_experts`] sizes the chunk from a transient
+//!   budget; `MLXCEL_XLA_MOE_PREFILL_CHUNK` overrides it for measurement.
+//!
+//! The in-graph dequant is bit-identical to the host `dequantize_affine`, so the
+//! only numeric difference from the f32 bank is the order the selected experts are
+//! summed in.
+
+use super::builder::{Builder, Val};
+use super::config::{ExpertAct, MoeConfig};
+use super::model::Consts;
+use super::moe::{ExpertProj, MoeDispatch, MoeLayerW, silu};
+use super::moe_routing::{self, Route};
+
+/// Environment override for the prefill expert chunk (experts per chunk).
+pub(crate) const PREFILL_CHUNK_ENV: &str = "MLXCEL_XLA_MOE_PREFILL_CHUNK";
+
+/// Transient f32 bytes one prefill chunk may need for its dequantized expert
+/// weights plus its activations (issue #3585). 512 MiB keeps the Nemotron-3-Nano
+/// 30B prefill near ten experts per chunk at the default context capacity.
+pub(crate) const PREFILL_CHUNK_BYTES: usize = 512 << 20;
+
+/// One MLX affine-quantized projection kept packed on device: a routed bank
+/// (`experts = Some(E)`, args flattened to `[E, out * cols]`) or a shared-expert
+/// projection (`experts = None`, args `[out, cols]`).
+pub(crate) struct PackedProj {
+    /// The packed `ui32` weight.
+    pub packed: Val,
+    /// The per-group scales (f16 or bf16).
+    pub scales: Val,
+    /// The per-group biases (f16 or bf16).
+    pub biases: Val,
+    /// Experts in a routed bank; `None` for a shared-expert projection.
+    pub experts: Option<usize>,
+    /// Output rows per expert.
+    pub out: usize,
+    /// Input columns per expert (the contraction width).
+    pub in_: usize,
+    /// Quantization bit width.
+    pub bits: usize,
+    /// Quantization group size along `in_`.
+    pub group_size: usize,
+}
+
+impl PackedProj {
+    fn in_packed(&self) -> usize {
+        self.in_ * self.bits / 32
+    }
+
+    fn n_groups(&self) -> usize {
+        self.in_ / self.group_size
+    }
+
+    /// Dequantize a shared-expert projection to its `[out, in]` f32 weight.
+    pub(crate) fn dequant_matrix(&self, b: &mut Builder) -> Val {
+        debug_assert!(
+            self.experts.is_none(),
+            "a routed bank is dequantized by rows"
+        );
+        b.dequant_affine(
+            &self.packed,
+            &self.scales,
+            &self.biases,
+            self.bits,
+            self.group_size,
+        )
+    }
+
+    /// Dequantize `m` routed-bank rows (already gathered or sliced to
+    /// `[m, out * cols]`) to the `[m, out, in]` f32 expert weights.
+    fn dequant_rows(&self, b: &mut Builder, rows: [Val; 3], m: usize) -> Val {
+        let [packed, scales, biases] = rows;
+        let flat = m * self.out;
+        let packed = b.reshape(&packed, vec![flat, self.in_packed()]);
+        let scales = b.reshape(&scales, vec![flat, self.n_groups()]);
+        let biases = b.reshape(&biases, vec![flat, self.n_groups()]);
+        let w = b.dequant_affine(&packed, &scales, &biases, self.bits, self.group_size);
+        b.reshape(&w, vec![m, self.out, self.in_])
+    }
+
+    /// The selected experts' `[M, out, in]` f32 weights for `idx` (`[M, 1]` i32).
+    fn gather(&self, b: &mut Builder, idx: &Val) -> Val {
+        let m = idx.ty.shape[0];
+        let rows = [&self.packed, &self.scales, &self.biases].map(|t| b.gather_rows_nd(t, idx));
+        self.dequant_rows(b, rows, m)
+    }
+
+    /// Experts `[e0, e1)` of the bank as `[e1 - e0, out, in]` f32 weights.
+    fn slice(&self, b: &mut Builder, e0: usize, e1: usize) -> Val {
+        let rows = [&self.packed, &self.scales, &self.biases].map(|t| {
+            let cols = t.ty.shape[1];
+            b.slice(t, &[(e0, e1), (0, cols)])
+        });
+        self.dequant_rows(b, rows, e1 - e0)
+    }
+}
+
+/// A routed bank projection's packed operand.
+fn packed(proj: &ExpertProj) -> &PackedProj {
+    match proj {
+        ExpertProj::Packed(p) => p,
+        ExpertProj::Dense(_) => unreachable!("a packed expert bank packs every routed projection"),
+    }
+}
+
+/// The routed experts' activation over their gate / up projections: SwiGLU
+/// `silu(gate) * up`, or Nemotron-H's `relu(up)^2`.
+fn expert_activation(
+    b: &mut Builder,
+    moe: &MoeConfig,
+    k: &Consts,
+    gate: Option<Val>,
+    up: Val,
+) -> Val {
+    match moe.expert_act {
+        ExpertAct::SwiGlu => {
+            let gate = gate.expect("SwiGLU experts require the gate projection");
+            let act = silu(b, k, &gate);
+            b.multiply(&act, &up)
+        }
+        ExpertAct::Relu2 => {
+            let zeros = b.broadcast(&k.zero, &[], up.ty.shape.clone());
+            let relu = b.maximum(&up, &zeros);
+            b.multiply(&relu, &relu)
+        }
+    }
+}
+
+/// Experts per prefill chunk for an `n`-row prefill: as many as fit
+/// [`PREFILL_CHUNK_BYTES`] of f32 dequantized weights plus activations, at least
+/// one and at most the whole bank. `override_chunk` (the
+/// [`PREFILL_CHUNK_ENV`] value) replaces the budget when it is a positive integer.
+pub(crate) fn prefill_chunk_experts(
+    moe: &MoeConfig,
+    n: usize,
+    h: usize,
+    override_chunk: Option<&str>,
+) -> usize {
+    let e = moe.n_experts;
+    if let Some(chunk) = override_chunk.and_then(|raw| raw.trim().parse::<usize>().ok())
+        && chunk > 0
+    {
+        return chunk.min(e);
+    }
+    let i = moe.intermediate;
+    let projections = match moe.expert_act {
+        ExpertAct::SwiGlu => 3,
+        ExpertAct::Relu2 => 2,
+    };
+    // f32 bytes per expert: its dequantized weights and its [N, I] / [N, H]
+    // activations (two [N, I] for SwiGLU's gate and up, plus the down output).
+    let per_expert = 4 * (projections * i * h + n * ((projections - 1) * i + h));
+    (PREFILL_CHUNK_BYTES / per_expert.max(1)).clamp(1, e)
+}
+
+/// The routed experts' output `[N, H]` from a packed bank, by `dispatch`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn routed_experts(
+    b: &mut Builder,
+    moe: &MoeConfig,
+    mw: &MoeLayerW,
+    k: &Consts,
+    hn: &Val,
+    route: &Route,
+    n: usize,
+    h: usize,
+    dispatch: MoeDispatch,
+) -> Val {
+    match dispatch {
+        MoeDispatch::Decode => selected_experts(b, moe, mw, k, hn, route, n, h),
+        MoeDispatch::Prefill { chunk } => {
+            let combine = moe_routing::combine_matrix(b, k, route, n, moe.n_experts);
+            let chunk = match chunk {
+                Some(chunk) => chunk.clamp(1, moe.n_experts),
+                None => {
+                    let raw = std::env::var(PREFILL_CHUNK_ENV).ok();
+                    prefill_chunk_experts(moe, n, h, raw.as_deref())
+                }
+            };
+            chunked_experts(b, moe, mw, k, hn, &combine, n, h, chunk)
+        }
+    }
+}
+
+/// Decode dispatch: gather the `N * top_k` selected experts by index, run each
+/// row's expert on its token, and sum the `top_k` outputs per row in pick order.
+#[allow(clippy::too_many_arguments)]
+fn selected_experts(
+    b: &mut Builder,
+    moe: &MoeConfig,
+    mw: &MoeLayerW,
+    k: &Consts,
+    hn: &Val,
+    route: &Route,
+    n: usize,
+    h: usize,
+) -> Val {
+    let top_k = moe.top_k;
+    let m = n * top_k;
+    // [N, top_k] expert ids in pick order, flattened row-major: row n*top_k + j.
+    let mut ids = b.reshape(&route.idx[0], vec![n, 1]);
+    for pick in &route.idx[1..] {
+        let col = b.reshape(pick, vec![n, 1]);
+        ids = b.concatenate(&ids, &col, 1);
+    }
+    let ids = b.reshape(&ids, vec![m, 1]);
+    // Each selected row sees its own token's hidden state.
+    let x = b.broadcast(hn, &[0, 2], vec![n, top_k, h]);
+    let x = b.reshape(&x, vec![m, h]);
+    let project = |b: &mut Builder, proj: &ExpertProj, x: &Val| {
+        let p = packed(proj);
+        let w = p.gather(b, &ids); // [M, out, in]
+        b.dot_general(x, &w, &[0], &[0], &[1], &[2], vec![m, p.out])
+    };
+    let gate = mw.w_gate.as_ref().map(|g| project(b, g, &x));
+    let up = project(b, &mw.w_up, &x);
+    let act = expert_activation(b, moe, k, gate, up); // [M, I]
+    let down = project(b, &mw.w_down, &act); // [M, H]
+    let down = b.reshape(&down, vec![n, top_k, h]);
+    let mut out: Option<Val> = None;
+    for (j, weight) in route.weights.iter().enumerate() {
+        let y = b.slice(&down, &[(0, n), (j, j + 1), (0, h)]);
+        let y = b.reshape(&y, vec![n, h]);
+        let wb = b.broadcast(weight, &[0], vec![n, h]);
+        let term = b.multiply(&y, &wb);
+        out = Some(match out {
+            Some(acc) => b.add(&acc, &term),
+            None => term,
+        });
+    }
+    out.expect("top_k is validated as positive")
+}
+
+/// Prefill dispatch: the masked-dense combine over expert chunks of `chunk`,
+/// each chunk's experts dequantized just before use.
+#[allow(clippy::too_many_arguments)]
+fn chunked_experts(
+    b: &mut Builder,
+    moe: &MoeConfig,
+    mw: &MoeLayerW,
+    k: &Consts,
+    hn: &Val,
+    combine: &Val,
+    n: usize,
+    h: usize,
+    chunk: usize,
+) -> Val {
+    let e = moe.n_experts;
+    let i = moe.intermediate;
+    let mut out: Option<Val> = None;
+    let mut e0 = 0;
+    while e0 < e {
+        let e1 = (e0 + chunk).min(e);
+        let c = e1 - e0;
+        // [N, H] x [C, out, H] -> [N, C, out]: no broadcast of hn over the chunk.
+        let project_in = |b: &mut Builder, proj: &ExpertProj| {
+            let w = packed(proj).slice(b, e0, e1);
+            b.dot_general(hn, &w, &[], &[], &[1], &[2], vec![n, c, i])
+        };
+        let gate = mw.w_gate.as_ref().map(|g| project_in(b, g));
+        let up = project_in(b, &mw.w_up);
+        let act = expert_activation(b, moe, k, gate, up); // [N, C, I]
+        // down: [N, C, I] x [C, H, I] (batch C, contract I) -> [C, N, H].
+        let wd = packed(&mw.w_down).slice(b, e0, e1);
+        let down = b.dot_general(&act, &wd, &[1], &[0], &[2], &[2], vec![c, n, h]);
+        // combine: [N, C] x [C, N, H] (batch N, contract C) -> [N, H].
+        let weights = b.slice(combine, &[(0, n), (e0, e1)]);
+        let part = b.dot_general(&weights, &down, &[0], &[1], &[1], &[0], vec![n, h]);
+        out = Some(match out {
+            Some(acc) => b.add(&acc, &part),
+            None => part,
+        });
+        e0 = e1;
+    }
+    out.expect("n_experts is validated as positive")
+}

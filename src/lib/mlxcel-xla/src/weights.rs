@@ -269,7 +269,9 @@ fn push_ssm_layer_specs(out: &mut Vec<WeightSpec>, cfg: &Config, p: &str, quant:
 /// [`weight_specs`] with the packed-path decision passed explicitly (so it is
 /// testable without the `MLXCEL_XLA_QUANT` env). `quant` already folds in
 /// [`Config::supports_packed_quant`], so it is `true` only for the standard Llama
-/// layout; the fused / dense / MoE branches below are therefore never quantized.
+/// layout; the fused / dense / MoE branches below are therefore never quantized
+/// by it. The MoE expert bank has its own gate, [`Config::packed_expert_bank`]
+/// (issue #3585), which the emitter's `take_moe_weights` reads too.
 pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
     let s = crate::weight_names::scheme_names(cfg.weight_scheme);
     let hd = cfg.head_dim;
@@ -552,6 +554,16 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
         if moe_layer {
             let m = cfg.moe.as_ref().expect("a MoE layer has a MoeConfig");
             let mp = m.weight_prefix;
+            // issue #3585: the routed and shared-expert projections are the raw
+            // affine triple when the bank stays packed, else one f32 `Whole`.
+            let packed = cfg.packed_expert_bank();
+            let expert = |out: &mut Vec<WeightSpec>, name: String| {
+                if packed {
+                    push_proj(out, name, true);
+                } else {
+                    out.push(WeightSpec::Whole(name));
+                }
+            };
             let router = crate::weight_names::moe_router_stem(cfg.weight_scheme);
             out.push(WeightSpec::Whole(format!("{p}{mp}.{router}.weight")));
             if matches!(
@@ -567,19 +579,13 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
             }
             match m.expert_act {
                 ExpertAct::SwiGlu => {
-                    out.push(WeightSpec::Whole(format!(
-                        "{p}{mp}.switch_mlp.gate_proj.weight"
-                    )));
-                    out.push(WeightSpec::Whole(format!(
-                        "{p}{mp}.switch_mlp.up_proj.weight"
-                    )));
-                    out.push(WeightSpec::Whole(format!(
-                        "{p}{mp}.switch_mlp.down_proj.weight"
-                    )));
+                    expert(&mut out, format!("{p}{mp}.switch_mlp.gate_proj.weight"));
+                    expert(&mut out, format!("{p}{mp}.switch_mlp.up_proj.weight"));
+                    expert(&mut out, format!("{p}{mp}.switch_mlp.down_proj.weight"));
                 }
                 ExpertAct::Relu2 => {
-                    out.push(WeightSpec::Whole(format!("{p}{mp}.switch_mlp.fc1.weight")));
-                    out.push(WeightSpec::Whole(format!("{p}{mp}.switch_mlp.fc2.weight")));
+                    expert(&mut out, format!("{p}{mp}.switch_mlp.fc1.weight"));
+                    expert(&mut out, format!("{p}{mp}.switch_mlp.fc2.weight"));
                 }
             }
             if let Some(sh) = m.shared {
@@ -589,14 +595,10 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
                     "shared_expert"
                 };
                 if m.expert_act == ExpertAct::SwiGlu {
-                    out.push(WeightSpec::Whole(format!(
-                        "{p}{mp}.{stem}.gate_proj.weight"
-                    )));
+                    expert(&mut out, format!("{p}{mp}.{stem}.gate_proj.weight"));
                 }
-                out.push(WeightSpec::Whole(format!("{p}{mp}.{stem}.up_proj.weight")));
-                out.push(WeightSpec::Whole(format!(
-                    "{p}{mp}.{stem}.down_proj.weight"
-                )));
+                expert(&mut out, format!("{p}{mp}.{stem}.up_proj.weight"));
+                expert(&mut out, format!("{p}{mp}.{stem}.down_proj.weight"));
                 if sh.gated {
                     out.push(WeightSpec::Whole(format!(
                         "{p}{mp}.shared_expert_gate.weight"
