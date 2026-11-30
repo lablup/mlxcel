@@ -15,9 +15,11 @@
 //! A quantized plane whose `scales` cover fewer output rows than its `weight`
 //! is refused at load (issue #3457). MLX validates only the batch axes and
 //! the last axis, so before the check such a plane loaded and its qmv kernel
-//! read past the scales buffer.
+//! read past the scales buffer. The quantized embedding loader takes the same
+//! check (issue #3568): its lookup gathers `scales` and `biases` rows by token
+//! id, and its tied head indexes `scales` by output row in qmv.
 
-use super::{UnifiedLinear, check_scales_leading_axes};
+use super::{QuantizedEmbedding, UnifiedEmbedding, UnifiedLinear, check_scales_leading_axes};
 use crate::{dtype, ffi, weights::WeightMap};
 
 /// A 4-bit affine plane: `[64, 8]` packed words describe 64 inputs, one group
@@ -64,4 +66,68 @@ fn leading_axes_check_names_each_mismatch() {
     );
     let biases = check_scales_leading_axes("p", &[64, 8], &[64, 1], Some(&[32, 1])).unwrap_err();
     assert!(biases.contains("p.biases"), "{biases}");
+}
+
+#[test]
+fn quantized_embedding_refuses_scales_with_fewer_rows_than_the_weight() {
+    let err = QuantizedEmbedding::from_weights_with_mode(&affine_plane(32), "p", 64, 4, "affine")
+        .err()
+        .expect("short scales must be refused");
+    assert!(err.contains("p.scales"), "{err}");
+    assert!(err.contains("[32, 1]") && err.contains("[64, 8]"), "{err}");
+
+    QuantizedEmbedding::from_weights_with_mode(&affine_plane(64), "p", 64, 4, "affine")
+        .expect("matching scales still load");
+}
+
+#[test]
+fn unified_embedding_refuses_scales_with_fewer_rows_than_the_weight() {
+    let err = UnifiedEmbedding::from_weights(&affine_plane(32), "p", 64, 4)
+        .err()
+        .expect("short scales must be refused through the auto-detecting loader");
+    assert!(err.contains("p.scales"), "{err}");
+    assert!(err.contains("[32, 1]") && err.contains("[64, 8]"), "{err}");
+
+    let table = UnifiedEmbedding::from_weights(&affine_plane(64), "p", 64, 4)
+        .expect("matching scales still load");
+    assert!(matches!(table, UnifiedEmbedding::Quantized(_)));
+}
+
+#[test]
+fn quantized_embedding_refuses_short_biases_under_matching_scales() {
+    let mut weights = affine_plane(64);
+    weights.insert("p.biases".into(), ffi::zeros(&[32, 1], dtype::FLOAT16));
+    let err = QuantizedEmbedding::from_weights_with_mode(&weights, "p", 64, 4, "affine")
+        .err()
+        .expect("short biases must be refused");
+    assert!(err.contains("p.biases") && err.contains("[32, 1]"), "{err}");
+    let err = UnifiedEmbedding::from_weights(&weights, "p", 64, 4)
+        .err()
+        .expect("short biases must be refused through the auto-detecting loader");
+    assert!(err.contains("p.biases") && err.contains("[32, 1]"), "{err}");
+}
+
+#[test]
+fn block_float_embedding_checks_scales_rows_without_biases() {
+    // mxfp4: 4-bit, group_size 32, no zero points. `[64, 8]` packed words
+    // describe 64 inputs, two groups of 32 per row.
+    let plane = |scale_rows: i32| {
+        let mut weights = WeightMap::new();
+        weights.insert("p.weight".into(), ffi::zeros(&[64, 8], dtype::UINT32));
+        weights.insert(
+            "p.scales".into(),
+            ffi::zeros(&[scale_rows, 2], dtype::UINT8),
+        );
+        weights
+    };
+    let table = UnifiedEmbedding::from_weights(&plane(64), "p", 32, 4)
+        .expect("a matching block-float table still loads");
+    match table {
+        UnifiedEmbedding::Quantized(q) => assert_eq!(q.mode, "mxfp4"),
+        UnifiedEmbedding::Regular(_) => panic!("a .scales table must load quantized"),
+    }
+    let err = UnifiedEmbedding::from_weights(&plane(16), "p", 32, 4)
+        .err()
+        .expect("short block-float scales must be refused");
+    assert!(err.contains("p.scales") && err.contains("[16, 2]"), "{err}");
 }
