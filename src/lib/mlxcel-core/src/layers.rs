@@ -702,7 +702,9 @@ impl RMSNorm {
         self.keep_input_dtype = true;
     }
 
-    /// MiniCPM-OCR opts into an activation-dtype result with float32 scales.
+    /// Forward pass using the fast RMS norm kernel. When
+    /// [`Self::preserve_input_dtype`] is set, the result is cast back to the
+    /// input dtype so a float32 scale does not promote the activations.
     pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
         let y = ffi::fast_rms_norm(x, &self.weight, self.eps);
         if self.keep_input_dtype {
