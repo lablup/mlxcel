@@ -59,6 +59,7 @@ fn tiny_batched_model() -> Phi3SmallModel {
 
 #[test]
 fn native_batched_decode_matches_sparse_and_dense_layers() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_batched_model();
     assert!(model.layers[0].self_attn.block_sparse);
     assert!(!model.layers[1].self_attn.block_sparse);

@@ -206,6 +206,7 @@ fn assert_native_batched_decode(num_kv_shared_layers: usize) {
 /// and beyond the four-token sliding boundary before their decode token.
 #[test]
 fn e2b_layout_native_batched_decode_crosses_sliding_boundary() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_native_batched_decode(1);
 }
 
@@ -213,6 +214,7 @@ fn e2b_layout_native_batched_decode_crosses_sliding_boundary() {
 /// attention after the same unequal-length concrete-cache prefills.
 #[test]
 fn e4b_layout_native_batched_decode_crosses_sliding_boundary() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_native_batched_decode(2);
 }
 

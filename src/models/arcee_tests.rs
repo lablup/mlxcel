@@ -361,6 +361,7 @@ crate::models::last_row_logits_harness::last_row_case!(arcee_last_row_logits, ti
 
 #[test]
 fn native_batched_decode_matches_three_unequal_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let prompts: &[&[i32]] = &[&[1], &[2, 3], &[4, 5, 6]];
     crate::models::batched_decode_harness::assert_batched_decode_matches_sequential(

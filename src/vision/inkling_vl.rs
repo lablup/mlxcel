@@ -452,6 +452,7 @@ mod tests {
 
     #[test]
     fn model_owned_batched_multistep() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         crate::models::batched_decode_harness::assert_model_owned_multistep(tiny_vlm);
     }
 

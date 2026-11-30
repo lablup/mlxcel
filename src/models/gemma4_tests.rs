@@ -952,6 +952,7 @@ mod cache_isolation {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma4_native_batched_decode_covers_mixed_layers_single_and_empty() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model = build_native_batch_wrapper();
         assert_eq!(
             model.batched_decode_kind(),

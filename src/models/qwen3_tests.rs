@@ -459,6 +459,7 @@ fn modelopt_only_config_reports_the_nvfp4_group_size() {
 
 #[test]
 fn qwen3_shared_batched_decode_harness_contract() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = args_with(None);
     let model = Qwen3Model::from_weights(&make_weight_map(), &args).unwrap();
     crate::models::batched_decode_harness::assert_batched_decode_matches_sequential(

@@ -65,6 +65,7 @@ fn filled(shape: &[i32]) -> UniquePtr<MlxArray> {
 
 #[test]
 fn llama3_shared_batched_decode_harness_contract() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = parse_llama_config("");
     let model = Llama3Model::from_weights(&tiny_weights(&args), &args).unwrap();
     crate::models::batched_decode_harness::assert_batched_decode_matches_sequential(

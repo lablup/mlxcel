@@ -175,6 +175,7 @@ fn routed_expert_grid_handles_shared_and_disjoint_expert_sets() {
 
 #[test]
 fn mixtral_native_batched_decode_contract() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use super::mixtral::{MixtralModel, ModelArgs};
 
     let args: ModelArgs = serde_json::from_value(serde_json::json!({
@@ -290,6 +291,7 @@ pub(super) fn tiny_phimoe_model() -> super::phimoe::PhiMoeModel {
 
 #[test]
 fn phimoe_native_batched_decode_contract() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_phimoe_model();
     assert_eq!(LanguageModel::rope_table_regime(&model, 2), Some(0));
     assert_eq!(LanguageModel::rope_table_regime(&model, 3), Some(1));
@@ -369,6 +371,7 @@ pub(super) fn tiny_qwen2_moe_model() -> super::qwen2_moe::Qwen2MoeModel {
 
 #[test]
 fn qwen2_moe_native_batched_decode_contract() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_qwen2_moe_model();
     assert_contract(&model);
 }
@@ -412,6 +415,7 @@ pub(super) fn tiny_olmoe_model() -> super::olmoe::OlmoeModel {
 
 #[test]
 fn olmoe_native_batched_decode_contract() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_olmoe_model();
     assert_contract(&model);
 }
@@ -499,6 +503,7 @@ pub(super) fn tiny_deepseek_model() -> super::deepseek::DeepSeekModel {
 
 #[test]
 fn deepseek_native_batched_decode_contract() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use super::deepseek::FeedForward;
 
     let model = tiny_deepseek_model();

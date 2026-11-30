@@ -581,6 +581,7 @@ mod batched_tests {
     crate::models::last_row_logits_harness::last_row_case!(olmo_last_row_logits, model);
     #[test]
     fn native_batched_decode_matches_three_unequal_rows() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model = model();
         let prompts: &[&[i32]] = &[&[1], &[2, 3], &[4, 5, 6]];
         crate::models::batched_decode_harness::assert_batched_decode_matches_sequential(

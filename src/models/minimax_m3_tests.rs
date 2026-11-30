@@ -148,6 +148,7 @@ pub(crate) fn batched_model() -> MiniMaxM3Model {
 
 #[test]
 fn native_batched_decode_matches_sparse_rows_with_mixed_cache_lengths() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = batched_model();
     let prompts: &[&[i32]] = &[&[1], &[2, 3, 4], &[5, 6, 7, 8, 9]];
     crate::models::batched_decode_harness::assert_batched_decode_matches_sequential(

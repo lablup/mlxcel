@@ -193,6 +193,7 @@ fn tiny_ocr() -> DeepSeekOcrVlModel {
 
 #[test]
 fn deepseek_ocr_delegates_actual_batched_decode_to_text_model() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_delegating_contract(&tiny_ocr());
 }
 
@@ -212,6 +213,7 @@ fn tiny_ocr2() -> DeepSeekOcr2VlModel {
 
 #[test]
 fn deepseek_ocr2_delegates_actual_batched_decode_to_text_model() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_delegating_contract(&tiny_ocr2());
 }
 

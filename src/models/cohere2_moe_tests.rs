@@ -653,6 +653,7 @@ fn tiny_model_forward_is_finite_and_prefill_matches_decode() {
 
 #[test]
 fn native_batched_decode_matches_three_rows_across_the_sliding_window() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard().lock().unwrap();
     let mut cfg = tiny_config("sigmoid", "sum");
     cfg.sliding_window = 4;

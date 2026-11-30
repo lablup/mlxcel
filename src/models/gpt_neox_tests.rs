@@ -1462,6 +1462,7 @@ fn tiny_model_prefills_then_decodes() {
 
 #[test]
 fn native_batched_decode_matches_unequal_partial_rope_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let model = GptNeoxModel::from_weights(&hf_weights(&args), &args).expect("model builds");
     let prompts: &[&[i32]] = &[&[1], &[2, 3], &[4, 5, 6]];

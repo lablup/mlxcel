@@ -260,6 +260,7 @@ fn tiny_weights(args: &ModelArgs) -> WeightMap {
 
 #[test]
 fn dots1_native_batched_decode_matches_three_routed_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let model = Dots1Model::from_weights(&tiny_weights(&args), &args).unwrap();
     crate::models::batched_decode_harness::assert_batched_decode_matches_sequential(

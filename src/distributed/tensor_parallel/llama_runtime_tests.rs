@@ -905,6 +905,7 @@ macro_rules! tp_batched_decode_test {
     ($name:ident, $builder:ident, $tp_size:literal) => {
         #[test]
         fn $name() {
+            let _guard = crate::models::embedding_test_support::mlx_test_guard();
             assert_tp_batched_decode_contract(&$builder($tp_size));
         }
     };

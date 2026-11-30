@@ -311,12 +311,14 @@ pub(super) fn contracts<M: LanguageModel>(
 }
 #[test]
 fn ministral3_native_isolation() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     contracts(ministral, |m, id| m.sequence_offsets(id));
 }
 /// YaRN rope (every released Ministral 3 checkpoint) through the batched
 /// decode path, with an attention factor other than 1.
 #[test]
 fn ministral3_yarn_native_isolation() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     contracts(
         || {
             let mut value = dense_config();
@@ -340,23 +342,28 @@ fn ministral3_yarn_native_isolation() {
 }
 #[test]
 fn exaone4_native_isolation() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     contracts(exaone, |m, id| m.sequence_offsets(id));
 }
 #[test]
 fn mellum_native_isolation() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     contracts(mellum, |m, id| m.sequence_offsets(id));
 }
 #[test]
 fn laguna_native_isolation() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     contracts(laguna, |m, id| m.sequence_offsets(id));
 }
 #[test]
 fn step3p5_native_isolation() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     contracts(step, |m, id| m.sequence_offsets(id));
 }
 
 #[test]
 fn laguna_sinks_and_gate_modes_preserve_batched_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for gate in [
         serde_json::json!(false),
         serde_json::json!("per-head"),
