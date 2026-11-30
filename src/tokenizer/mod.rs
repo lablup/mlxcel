@@ -1802,36 +1802,62 @@ fn gpt2_bos_eos_template(
         return Ok(None);
     }
 
-    let piece = |token: &Option<(String, u32)>, seq: u8| {
-        token
-            .as_ref()
-            .map(|(content, _)| format!("{content}:{seq}"))
+    // The template is built from structured pieces, not from the
+    // `"<token>:0 $A:0"` string form transformers uses. That string form
+    // splits on spaces and `:` and reads a leading `$` as a sequence, so a
+    // checkpoint whose `bos_token` is `$A` (or `$B`, `$0`, ...) would put the
+    // input sequence in the template twice and silently duplicate every
+    // encode, with or without special tokens, and a token holding a space or
+    // a `:` would fail the load.
+    let special = |token: &Option<(String, u32)>, type_id: u32| {
+        token.as_ref().map(
+            |(content, _)| tokenizers::processors::template::Piece::SpecialToken {
+                id: content.clone(),
+                type_id,
+            },
+        )
     };
-    let single: Vec<String> = [piece(&bos, 0), Some("$A:0".to_string()), piece(&eos, 0)]
-        .into_iter()
-        .flatten()
-        .collect();
-    let pair: Vec<String> = single
+    let sequence = |id: tokenizers::processors::template::Sequence, type_id: u32| {
+        Some(tokenizers::processors::template::Piece::Sequence { id, type_id })
+    };
+    let template = |pieces: Vec<tokenizers::processors::template::Piece>| {
+        serde_json::from_value::<tokenizers::processors::template::Template>(serde_json::to_value(
+            pieces,
+        )?)
+    };
+    let single_pieces: Vec<_> = [
+        special(&bos, 0),
+        sequence(tokenizers::processors::template::Sequence::A, 0),
+        special(&eos, 0),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let pair_pieces: Vec<_> = single_pieces
         .iter()
         .cloned()
         .chain(
-            [piece(&bos, 1), Some("$B:1".to_string()), piece(&eos, 1)]
-                .into_iter()
-                .flatten(),
+            [
+                special(&bos, 1),
+                sequence(tokenizers::processors::template::Sequence::B, 1),
+                special(&eos, 1),
+            ]
+            .into_iter()
+            .flatten(),
         )
         .collect();
+    let single = template(single_pieces)
+        .map_err(|e| anyhow::anyhow!("Failed to build the GPT-2 BOS/EOS template: {e}"))?;
+    let pair = template(pair_pieces)
+        .map_err(|e| anyhow::anyhow!("Failed to build the GPT-2 BOS/EOS template: {e}"))?;
     let mut special_tokens: Vec<(String, u32)> = bos.iter().chain(eos.iter()).cloned().collect();
     special_tokens.dedup();
 
     tokenizers::processors::template::TemplateProcessing::builder()
-        .try_single(single.join(" "))
-        .and_then(|builder| builder.try_pair(pair.join(" ")))
-        .and_then(|builder| {
-            builder
-                .special_tokens(special_tokens)
-                .build()
-                .map_err(|e| e.to_string())
-        })
+        .single(single)
+        .pair(pair)
+        .special_tokens(special_tokens)
+        .build()
         .map(Some)
         .map_err(|e| anyhow::anyhow!("Failed to build the GPT-2 BOS/EOS post-processor: {e}"))
 }
@@ -2919,6 +2945,62 @@ mod tests {
         assert_eq!(tokenizer.encode(" hi", true).unwrap(), vec![3, 2, 4]);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A BOS/EOS token whose text looks like template syntax (`$A`, a space,
+    /// a `:`) is still a single special token in the post-processor. Parsing
+    /// the transformers-style template string instead made `$A` a second copy
+    /// of the input sequence, duplicating every encode, and failed the load
+    /// for the other two.
+    #[test]
+    fn gpt2_slow_tokenizer_template_treats_bos_eos_text_literally() {
+        for (token, flag) in [
+            ("$A", "add_bos_token"),
+            ("$B", "add_eos_token"),
+            ("<a b>", "add_bos_token"),
+            ("<a:b>", "add_eos_token"),
+        ] {
+            let dir = temp_dir("gpt2-template-literal");
+            write_qwen2_dir_with_vocab(
+                &dir,
+                &[("Ġ", 0), ("h", 1), ("i", 2), ("Ġh", 3), (token, 4)],
+                serde_json::json!({}),
+            );
+            let token_key = if flag == "add_bos_token" {
+                "bos_token"
+            } else {
+                "eos_token"
+            };
+            let config = serde_json::json!({
+                "tokenizer_class": "GPT2Tokenizer",
+                flag: true,
+                token_key: token,
+            });
+            std::fs::write(
+                dir.join("tokenizer_config.json"),
+                serde_json::to_string(&config).unwrap(),
+            )
+            .unwrap();
+
+            let tokenizer =
+                load_tokenizer(&dir).unwrap_or_else(|err| panic!("{token:?} must load: {err:#}"));
+            let expected = if flag == "add_bos_token" {
+                vec![4, 3, 2]
+            } else {
+                vec![3, 2, 4]
+            };
+            assert_eq!(
+                tokenizer.encode(" hi", true).unwrap(),
+                expected,
+                "{token:?}"
+            );
+            assert_eq!(
+                tokenizer.encode(" hi", false).unwrap(),
+                vec![3, 2],
+                "{token:?}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
