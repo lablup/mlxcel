@@ -125,7 +125,7 @@ The full rule is in the [`MLXCEL_CACHE_TRUSTED_ROOT`](environment-variables.md) 
 
 ### The HuggingFace cache
 
-`HF_HOME` and `HF_HUB_CACHE` point into the model volume (`/models/.huggingface`). With `HOME=/cache`, the model resolver would otherwise look for a HuggingFace cache snapshot under `/cache/.cache/huggingface/hub`, without an owner check and before `/models`, so anyone able to write the cache volume could substitute the model. The chart rejects an `extraEnv` entry that tries to set them.
+`HF_HOME` and `HF_HUB_CACHE` point into the model volume (`/models/.huggingface`). With `HOME=/cache`, the model resolver would otherwise look for a HuggingFace cache snapshot under `/cache/.cache/huggingface/hub` before `/models`. It refuses a snapshot that another account can write or redirect the lookup to, so on a group-writable cache volume such a snapshot is skipped with a warning; pointing the HuggingFace cache into the model volume keeps the cache volume out of model resolution altogether. The `download` initContainer writes the model to `/models/<owner>/<name>`, never into the HuggingFace cache, so the server resolves it from there. The chart rejects an `extraEnv` entry that tries to set them.
 
 ## GPU scheduling
 
