@@ -198,7 +198,8 @@ fn median(values: &mut [f64]) -> f64 {
 const CSV_HEADER: &str = "label,model,path,batch,prompt_target_len,prompt_tokens,max_tokens,\
 generated_tokens,ttft_ms,prefill_tok_s,decode_ms,decode_tok_s,peak_memory_bytes,\
 active_memory_bytes,route,adapter_built,installed,oxide_routes,native_routes,launches,\
-last_fallback,env_fused,env_oxide,env_cuda_graphs,tokens_sha256_16,first_row_tokens";
+last_fallback,env_fused,env_oxide,env_cuda_graphs,tokens_sha256_16,first_row_tokens,\
+cuda_architectures";
 
 impl Pass {
     fn fields(&self, args: &Args) -> Vec<(&'static str, String, bool)> {
@@ -252,6 +253,13 @@ impl Pass {
             ("env_cuda_graphs", env("MLX_USE_CUDA_GRAPHS"), true),
             ("tokens_sha256_16", tokens_digest(&self.tokens), true),
             ("first_row_tokens", first_row, true),
+            // The build's CUDA architecture list, so a record states what the
+            // binary was compiled for (#3586 host-state).
+            (
+                "cuda_architectures",
+                mlxcel_core::cuda_arch::compiled_cuda_architectures().to_string(),
+                true,
+            ),
         ]
     }
 

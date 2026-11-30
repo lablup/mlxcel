@@ -40,8 +40,27 @@ delta against fused is worse than 2 %, it is worse in at least all but one
 round, and it exceeds the cell's null floor (the median absolute paired delta
 of fused-null against fused). A cell whose null floor is itself above 2 %
 cannot resolve the threshold and is reported as unresolved.
+
+`--experiment cuda-default` (#3586) measures the question the CUDA default of
+`MLXCEL_FUSED_ADD_RMSNORM` turns on, with the switch set explicitly in every
+arm so the result does not depend on the compiled default:
+
+  graph       MLXCEL_FUSED_ADD_RMSNORM=0  (expect route graph)
+  graph-null  MLXCEL_FUSED_ADD_RMSNORM=0  (the null arm against graph)
+  fused       MLXCEL_FUSED_ADD_RMSNORM=1  (expect route fused)
+
+`MLX_USE_CUDA_GRAPHS` and `MLXCEL_FUSED_ROPE_APPEND` are unset in every arm
+(production CUDA graphs on, RoPE append at its default), and the build must
+report `cuda_architectures` 121. Its summary and decision rule live in
+`fused_norm_default_summary.py`. It gates every run on an idle host and writes
+one row per measured process to `host-state.csv` next to `--out` (see
+`fused_norm_host_state.py`); the summary keeps only rounds whose every run was
+idle. A rerun of a dropped or partial round takes a new `--first-round`.
+
+The oxide experiment keeps its #2834 columns and its CI-job wait.
 """
 import argparse
+import contextlib
 import csv
 import json
 import math
@@ -51,6 +70,13 @@ import subprocess
 import sys
 import time
 
+# The sibling modules live next to this file; make them importable when the
+# script is loaded by path (tests load it through importlib).
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import fused_norm_default_summary as default_summary  # noqa: E402
+import fused_norm_host_state as host_state  # noqa: E402
+
 REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 MARK = "[oxide-ckpt-bench] "
 ARMS = {
@@ -59,8 +85,16 @@ ARMS = {
     "oxide": ({"MLXCEL_FUSED_ADD_RMSNORM": "1", "MLXCEL_CUDA_OXIDE_FUSED_NORM": "1"}, "oxide"),
     "fused-null": ({"MLXCEL_FUSED_ADD_RMSNORM": "1"}, "fused"),
 }
+DEFAULT_ARMS = {
+    "graph": ({"MLXCEL_FUSED_ADD_RMSNORM": "0"}, "graph"),
+    "graph-null": ({"MLXCEL_FUSED_ADD_RMSNORM": "0"}, "graph"),
+    "fused": ({"MLXCEL_FUSED_ADD_RMSNORM": "1"}, "fused"),
+}
+EXPERIMENTS = {"oxide": ARMS, "cuda-default": DEFAULT_ARMS}
 SWITCHES = ("MLXCEL_FUSED_ADD_RMSNORM", "MLXCEL_CUDA_OXIDE_FUSED_NORM",
             "MLXCEL_CUDA_OXIDE_FUSED_NORM_DIR")
+# Also unset in every cuda-default arm: production CUDA graphs, default RoPE append.
+DEFAULT_UNSET = ("MLX_USE_CUDA_GRAPHS", "MLXCEL_FUSED_ROPE_APPEND")
 # metric -> True when a larger value is better
 METRICS = {"ttft_ms": False, "decode_tok_s": True}
 THRESHOLD = 0.02
@@ -70,6 +104,14 @@ FIELDS = ["arm", "round", "order", "started_unix", "ci_job_running", "path", "ba
           "active_memory_bytes", "route", "adapter_built", "installed", "oxide_routes",
           "native_routes", "launches", "last_fallback", "env_fused", "env_oxide",
           "env_cuda_graphs", "tokens_sha256_16", "first_row_tokens"]
+# The #3586 experiments also record the model (several per CSV) and the build's
+# CUDA architecture list; the oxide experiment keeps its #2834 columns.
+TRACKED_FIELDS = ["model"] + FIELDS + ["cuda_architectures"]
+
+
+def tracked(a):
+    """Whether this experiment records host state and gates on an idle host."""
+    return a.experiment != "oxide"
 
 
 def ci_job_running():
@@ -88,41 +130,85 @@ def wait_for_runner(max_wait_s):
 
 
 def run_one(a, arm, cell, round_no, order):
-    env_add, expect = ARMS[arm]
-    env = {k: v for k, v in os.environ.items() if k not in SWITCHES}
+    env_add, expect = EXPERIMENTS[a.experiment][arm]
+    strip = SWITCHES + (DEFAULT_UNSET if tracked(a) else ())
+    env = {k: v for k, v in os.environ.items() if k not in strip}
     env.update(env_add)
     path, batch = cell
     cmd = ["gpu-lock", "run", "--tag", a.tag, "--", a.bin, "--model", a.model, "--path", path,
            "--batch", str(batch), "--prompt-tokens", ",".join(str(p) for p in a.prompt_tokens),
            "--max-tokens", str(a.max_tokens), "--warmup-tokens", str(a.warmup_tokens),
            "--label", arm, "--expect-route", expect]
-    waited = wait_for_runner(a.runner_wait)
+    if tracked(a):
+        waited = host_state.wait_idle(a.tag, a.max_load, a.gate_samples, 2.0, a.runner_wait,
+                                      sys.stdout)
+    else:
+        waited = wait_for_runner(a.runner_wait)
     busy = ci_job_running()
     started = time.time()
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=a.run_timeout)
+    started_utc = host_state.utc_now()
+    load_start = host_state.load1()
+    nvrm_start = host_state.gate.nvrm_counts()[1] if tracked(a) else 0
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            env=env)
+    # The oxide experiment keeps main's run behavior: no 1 Hz host sampling.
+    sampler_ctx = (host_state.Sampler(a.tag, a.max_load, proc) if tracked(a)
+                   else contextlib.nullcontext())
+    with sampler_ctx as sampler:
+        try:
+            stdout, stderr = proc.communicate(timeout=a.run_timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
+    proc = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
     rows = []
     for line in proc.stdout.splitlines():
         if line.startswith(MARK):
             rec = json.loads(line[len(MARK):])
-            rec.update(arm=arm, round=round_no, order=order, started_unix=f"{started:.0f}",
+            rec.update(model=a.model_label, arm=arm, round=round_no, order=order,
+                       started_unix=f"{started:.0f}",
                        ci_job_running=str(busy or ci_job_running()).lower())
             rows.append(rec)
+    if tracked(a):
+        arch = rows[0].get("cuda_architectures", "") if rows else ""
+        host_state.record(
+            os.path.join(os.path.dirname(os.path.abspath(a.out)), "host-state.csv"),
+            model=a.model_label, arm=arm, round_no=round_no, cell=f"{path}/B{batch}",
+            started=started_utc, ended=host_state.utc_now(), load_start=load_start,
+            sampler=sampler, cuda_arch=arch, nvrm_start=nvrm_start)
     if proc.returncode != 0 or len(rows) != len(a.prompt_tokens):
         sys.stderr.write(proc.stdout[-4000:] + proc.stderr[-4000:])
         raise SystemExit(f"arm {arm} round {round_no} cell {path}/B{batch} failed "
                          f"(exit {proc.returncode}, {len(rows)} records); the run is invalid, "
                          "not a data point")
-    if waited:
+    if tracked(a):
+        bad = [r for r in rows if r["env_cuda_graphs"] or r.get("cuda_architectures") != "121"]
+        if bad:
+            raise SystemExit(f"arm {arm} round {round_no} cell {path}/B{batch}: "
+                             f"env_cuda_graphs={bad[0]['env_cuda_graphs']!r} "
+                             f"cuda_architectures={bad[0].get('cuda_architectures')!r}; "
+                             "the run is invalid (graphs must be on, the build sm_121)")
+        if waited:
+            print(f"  (waited {waited:.0f} s for an idle host)")
+    elif waited:
         print(f"  (waited {waited} s for a CI job on this host)")
     return rows
 
 
 def cmd_run(a):
     cells = [("cli", 1), ("server", 1), ("server", a.batch)]
-    names = list(ARMS)
+    names = list(EXPERIMENTS[a.experiment])
+    fields = TRACKED_FIELDS if tracked(a) else FIELDS
     new = not os.path.exists(a.out)
+    if not new:
+        with open(a.out, newline="") as fh:
+            header = next(csv.reader(fh), [])
+        if header != fields:
+            raise SystemExit(f"{a.out} has another header than this experiment writes; "
+                             "append to a CSV of the same experiment, or use a new file")
     with open(a.out, "a", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=FIELDS, extrasaction="ignore",
+        writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore",
                                 lineterminator="\n")
         if new:
             writer.writeheader()
@@ -137,7 +223,7 @@ def cmd_run(a):
                         print(f"round {r} {arm:<10} {rec['path']:<6} B{rec['batch']} prompt "
                               f"{rec['prompt_target_len']:>5} route {rec['route']:<5} "
                               f"TTFT {rec['ttft_ms']:.2f} ms  decode {rec['decode_tok_s']:.2f} tok/s  "
-                              f"peak {rec['peak_memory_bytes'] / 2**30:.2f} GiB")
+                              f"peak {rec['peak_memory_bytes'] / 2**30:.2f} GiB", flush=True)
 
 
 def load(path):
@@ -162,6 +248,9 @@ def paired(rows, arm, ref, cell, metric):
 
 
 def cmd_summarize(a):
+    if a.experiment == "cuda-default":
+        default_summary.summarize(a)
+        return
     rows = load(a.csv)
     cells = sorted({(r["path"], r["batch"], r["prompt_target_len"]) for r in rows},
                    key=lambda c: (c[0], int(c[1]), int(c[2])))
@@ -248,6 +337,8 @@ def main():
     run.add_argument("--bin", default=os.path.join(
         REPO, "target", "release", "examples", "oxide_fused_norm_checkpoint_bench"))
     run.add_argument("--model", required=True)
+    run.add_argument("--model-label",
+                     help="value of the CSV's model column (default: the model directory name)")
     run.add_argument("--out", required=True, help="CSV, one row per measured pass (appended)")
     run.add_argument("--rounds", type=int, default=7)
     run.add_argument("--first-round", type=int, default=0)
@@ -258,13 +349,32 @@ def main():
     run.add_argument("--tag", default="issue-2834-e2e")
     run.add_argument("--run-timeout", type=float, default=900.0)
     run.add_argument("--runner-wait", type=int, default=1800,
-                     help="seconds to wait for a CI job on this host before each run")
+                     help="seconds to wait for an idle host before each run, then stop")
+    run.add_argument("--max-load", type=float, default=6.0,
+                     help="one-minute load above which the host is not idle")
+    run.add_argument("--gate-samples", type=int, default=5,
+                     help="consecutive idle checks, 2 s apart, before each run")
     run.set_defaults(func=cmd_run)
     summ = sub.add_parser("summarize")
     summ.add_argument("csv")
     summ.add_argument("--out", help="write the per-cell summary as CSV")
+    summ.add_argument("--host-state", help="cuda-default: host-state CSV "
+                      "(default: host-state.csv next to the input)")
+    summ.add_argument("--kept-out", help="cuda-default: write the input rows plus a kept column")
+    summ.add_argument("--base-rounds", type=int, default=5,
+                      help="cuda-default: planned rounds per model; a flagged cell is a "
+                      "reproducible regression once it has this many + 3 kept rounds")
+    summ.add_argument("--first-pass", help="cuda-default: the summary CSV written before a "
+                      "flagged model's 3 extra rounds; only a cell flagged there can be a "
+                      "reproducible regression")
+    summ.add_argument("--base-rounds-for", nargs="*", default=[], metavar="MODEL=N",
+                      help="cuda-default: per-model override of --base-rounds")
     summ.set_defaults(func=cmd_summarize)
+    for p in (run, summ):
+        p.add_argument("--experiment", choices=sorted(EXPERIMENTS), default="oxide")
     a = ap.parse_args()
+    if a.command == "run" and not a.model_label:
+        a.model_label = os.path.basename(os.path.normpath(a.model))
     a.func(a)
 
 

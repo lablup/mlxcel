@@ -467,6 +467,17 @@ opt-in through `MLXCEL_FUSED_ADD_RMSNORM=1` / `MLXCEL_FUSED_ROPE_APPEND=1`
 instead of removing it. Both constants are `cfg!(feature = "rocm")`: off on
 Metal and CUDA builds, on in a ROCm build (#2145).
 
+On CUDA the norm fusion stays off after an end-to-end measurement on GB10
+(#3586): six checkpoints that reach a fused caller, CUDA graphs on, CLI B=1 and
+server B=1 and B=4 at 128 and 2048 prompt tokens. Greedy output was
+token-identical in all 36 cells. B=1 decode was 0.13 to 0.64 % slower with the
+fusion in 10 cells of the first five rounds, slower in at least four of the
+five rounds and above the null spread (4 cells of Qwen2.5 7B and Llama 3.1 8B
+4-bit stayed reproducible after three more), MLX peak memory was 2.8 to 58 MiB
+(0.02 to 0.63 %) higher in 19 cells of five models, and TTFT and prefill did not
+change beyond the noise. The maintainer kept the fusion opt-in
+([results](benchmark_results/cuda-fused-norm-default-gb10-2026-11-30/README.md)).
+
 The op-level number is a lower bound on the end-to-end effect. Both fusions also
 remove a full-width intermediate from the MLX graph per call, which shows up as
 allocator and dependency-tracking pressure rather than as kernel time, so the
