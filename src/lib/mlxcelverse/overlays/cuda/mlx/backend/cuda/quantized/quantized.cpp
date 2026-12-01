@@ -32,6 +32,8 @@
 #include "mlx/backend/cuda/quantized/quantized.h"
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/gemms/cublas_gemm.h"
+#include "mlx/backend/cuda/quantized/qqmm_impl.h"
+#include "mlx/backend/cuda/quantized/qqmm_utils.h"
 #include "mlx/backend/cuda/gemms/grouped_gemm.h"
 #include "mlx/backend/cuda/quantized/qmm/qmm.h"
 #include "mlx/backend/cuda/quantized/quantized_utils.h"
@@ -49,6 +51,13 @@
 #include <cstdlib>
 
 namespace mlx::core {
+
+// Defined in the mlxcel overlay of qmm/fp_qmv.cu.
+void mlxcel_nvfp4_tensor_amax(
+    const array& x,
+    array& amax,
+    array& unit,
+    cu::CommandEncoder& encoder);
 
 namespace {
 
@@ -234,6 +243,90 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   int N = out.shape(-1);
   int K = x.shape(-1);
   int B = out.size() / M / N;
+
+  // [mlxcel] Opt-in W4A4 NVFP4 prefill on compute capability 10.x
+  // (MLXCEL_NVFP4_W4A4_PREFILL=1): quantize the activations to NVFP4 with a
+  // per-call tensor amax, swizzle both scale planes into cuBLASLt's tiled
+  // layout and run the block-scaled FP4 GEMM, as upstream QQMatmul does. The
+  // weight carries no global scale here (a ModelOpt weight_scale_2 is applied
+  // by the caller), so its block scales are used as absolute values and
+  // alpha = amax(x) / (448 * 6). This changes the numerics (the activations
+  // lose precision), so it is off by default. Same row threshold as the
+  // dequantize path below.
+  {
+    static const bool w4a4 = [] {
+      const char* e = std::getenv("MLXCEL_NVFP4_W4A4_PREFILL");
+      return e && e[0] == '1' && e[1] == '\0';
+    }();
+    static const int w4a4_min_rows = [] {
+      const char* e = std::getenv("MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS");
+      if (!e || !*e) {
+        return 64;
+      }
+      return std::atoi(e);
+    }();
+    const int64_t rows = static_cast<int64_t>(x.size()) / K;
+    if (w4a4 && w4a4_min_rows > 0 && rows >= w4a4_min_rows &&
+        mode_ == QuantizationMode::Nvfp4 && inputs.size() == 3 && transpose_ &&
+        w.ndim() == 2 && (x.dtype() == bfloat16 || x.dtype() == float16) &&
+        out.dtype() == x.dtype() && K % 64 == 0 &&
+        encoder.device().compute_capability_major() == 10) {
+      // x is row-contiguous, so the rowwise quantizer and the amax kernel take
+      // it as is.
+      const array& x2 = x;
+      // Scalars are 16-byte buffers: the CUDA allocator places 8-byte and
+      // smaller requests in its managed-memory small pool, where the amax
+      // atomics and cuBLASLt's device-pointer alpha cost milliseconds per call.
+      array amax(cu::malloc_async(4 * sizeof(float), encoder), {4}, float32);
+      array unit(cu::malloc_async(4 * sizeof(float), encoder), {4}, float32);
+      encoder.add_temporary(amax);
+      encoder.add_temporary(unit);
+      mlxcel_nvfp4_tensor_amax(x2, amax, unit, encoder);
+
+      const int scales_inner = K / group_size_;
+      auto [pad_outer, pad_inner] =
+          get_padded_scale_dims(static_cast<int>(rows), scales_inner);
+      array x_q(
+          cu::malloc_async(x2.size() * bits_ / 8, encoder),
+          {static_cast<int>(rows), K * bits_ / 32},
+          uint32);
+      array scales_x(
+          cu::malloc_async(int64_t(pad_outer) * pad_inner, encoder),
+          {pad_outer, scales_inner},
+          uint8);
+      encoder.add_temporary(x_q);
+      encoder.add_temporary(scales_x);
+      fp_quantize(x2, x_q, scales_x, group_size_, bits_, amax, encoder, s);
+      array scales_x_tiled = pad_and_swizzle_scales(scales_x, encoder, s);
+      array scales_w_tiled = pad_and_swizzle_scales(scales, encoder, s);
+
+      array alpha(cu::malloc_async(4 * sizeof(float), encoder), {4}, float32);
+      array beta(cu::malloc_async(4 * sizeof(float), encoder), {4}, float32);
+      compute_qqmm_pointers(alpha, beta, amax, unit, encoder);
+      encoder.add_temporary(alpha);
+      encoder.add_temporary(beta);
+      GemmScalars scalars{alpha, beta};
+
+      out.set_data(cu::malloc_async(out.nbytes(), encoder));
+      qqmm_impl(
+          encoder,
+          static_cast<int>(rows),
+          N,
+          K,
+          /* a_transposed = */ false,
+          /* lda = */ K,
+          /* b_transposed = */ true,
+          /* ldb = */ K,
+          out,
+          x_q,
+          w,
+          scales_x_tiled,
+          scales_w_tiled,
+          mode_,
+          scalars);
+      return;
+    }
+  }
 
   // [mlxcel] NVFP4 prefill on compute capability 10.x: dequantize the weight
   // to the activation dtype once and run a cuBLASLt GEMM. qmm_sm80 is an

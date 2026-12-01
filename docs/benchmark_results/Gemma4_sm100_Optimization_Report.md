@@ -175,6 +175,24 @@ Validation: with the path forced from 2 rows (so the short validation prompts ta
 
 The native FP4 tensor-core path (W4A4 through cuBLASLt block-scaled `qqmm`, with the checkpoint's `input_scale`) is the next step for prefill; the GEMM above runs on bf16 tensor cores, and B200's FP4 rate is about four times that.
 
+## Step 7: native FP4 prefill (W4A4), opt-in
+
+`MLXCEL_NVFP4_W4A4_PREFILL=1` sends the same prefill-sized NVFP4 calls to the block-scaled FP4 tensor cores, following upstream `QQMatmul`: a device-side tensor amax of x, `fp_quantize` of x to NVFP4 with that amax as its global scale, both scale planes swizzled into cuBLASLt's 128 x 4 tiles, and `qqmm_impl` with alpha = amax / (448 x 6). The weight's own e4m3 block scales are absolute here because the ModelOpt `weight_scale_2` stays outside, so the weight side gets a unit global scale of 448 x 6.
+
+Two defects showed up on the way, and both generalise beyond this model:
+
+- **Scalars in the managed small pool.** The CUDA allocator serves 8-byte and smaller requests from a `cudaMallocManaged` pool. With 4-byte amax, alpha and beta buffers, the amax atomics took 7.5 ms per call and every GEMM added synchronous copies: 364 tok/s for pp512. The scalars are now 16-byte buffers. Upstream `QQMatmul` allocates its alpha and beta with `sizeof(float)` the same way.
+- **One node per registration.** The CUDA encoder clears its registered inputs and outputs every time it adds a node, and orders nodes by those registrations. Registering the amax buffer once for two launches left the reduction unordered against its initialisation and against the kernel writing x, so on some calls amax was 0 and the GEMM returned zeros; the model output collapsed. Each launch now registers its own inputs and outputs.
+
+`src/lib/mlxcel-core/examples/nvfp4_w4a4_probe.rs` checks the NVFP4 `QuantizedMatmul` paths against `x @ dequantize(w).T` in f32 for 1, 4, 64 and 256 rows (`PROBE_SHAPES`, `PROBE_ROWS`, `PROBE_OUTLIER` adjust it). With W4A4 off, every path (single-row and multi-row tensor-core GEMV, dequantize + cuBLASLt) measures 1.66e-3, the bf16 rounding of the output. With W4A4 on, the error is 9.5e-2 for gaussian x and 5.2e-2 to 6.9e-2 with 100x outlier channels, the cost of 4-bit activations, consistent over repeated runs.
+
+| Workload | W4A16 (Step 6) | W4A4 |
+|----------|----------------|------|
+| pp512 prefill | 4552 tok/s | **10069 tok/s** (2.2x) |
+| pp2048 prefill | 7662 tok/s | **11253 tok/s** (1.47x) |
+
+Greedy output with W4A4 forced from 2 rows is coherent for all 8 prompts and identical to the W4A16 arm for 2; the others first differ at tokens 5 to 25, earlier than any W4A16-preserving step, because every prompt token's MLP input is now 4-bit. Whether that costs quality needs a teacher-forced measurement, which the broken Gemma 4 logit trace cannot give yet, so W4A4 stays off by default.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -200,7 +218,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Small kernels around attention: RMSNorm (hidden and per-head), RoPE, elementwise; fusion candidates | open; needs a per-kernel view of the captured step |
 | bf16 attention GEMVs: q/k/v in one launch, small-N shapes at 4.1 to 4.7 TB/s | open |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
-| Native NVFP4 (W4A4) prefill through cuBLASLt `qqmm`, using the checkpoint's `input_scale` | open; changes numerics |
+| Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |
 | Prefill `ternary_g_nd` (11% of a 2048-token prefill) | open |
 | Reduced-precision attention projections and `lm_head` (over half the decode bytes) | open; changes numerics |
 | Arch-specific builds (`100a`, `103a`); B300 compile check | partly done: `fp_qmv.cu` and `fp_quantize.cu` already get the arch-specific image |

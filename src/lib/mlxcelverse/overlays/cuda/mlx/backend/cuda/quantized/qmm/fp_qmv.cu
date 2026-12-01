@@ -641,6 +641,69 @@ int fp_qmv_n_per_thread(
   return 1;
 }
 
+// [mlxcel] Device-side tensor amax for the opt-in W4A4 NVFP4 prefill in the
+// quantized overlay: amax[0] = max |x| (as the global scale fp_quantize
+// expects), and unit[0] = 448 * 6, the global scale that makes a weight's own
+// e4m3 block scales absolute in compute_qqmm_pointers.
+namespace cu {
+
+__global__ void mlxcel_amax_init(float* amax, float* unit) {
+  amax[0] = 0.0f;
+  unit[0] = F8E4M3_MAX * F4E2M1_MAX;
+}
+
+template <typename T>
+__global__ void mlxcel_amax(const T* __restrict__ x, int64_t n, float* amax) {
+  float m = 0.0f;
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += int64_t(gridDim.x) * blockDim.x) {
+    m = fmaxf(m, fabsf(static_cast<float>(x[i])));
+  }
+  for (int o = WARP_SIZE / 2; o > 0; o /= 2) {
+    m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+  }
+  if (threadIdx.x % WARP_SIZE == 0) {
+    // Non-negative floats order like their bit patterns.
+    atomicMax(reinterpret_cast<unsigned int*>(amax), __float_as_uint(m));
+  }
+}
+
+} // namespace cu
+
+void mlxcel_nvfp4_tensor_amax(
+    const array& x,
+    array& amax,
+    array& unit,
+    cu::CommandEncoder& encoder) {
+  // The encoder clears its registered inputs and outputs at every node, so
+  // each launch registers its own; that orders the reduction after both the
+  // initialisation and the kernel that writes x.
+  encoder.set_output_array(amax);
+  encoder.set_output_array(unit);
+  encoder.add_kernel_node(
+      cu::mlxcel_amax_init,
+      dim3{1},
+      dim3{1},
+      gpu_ptr<float>(amax),
+      gpu_ptr<float>(unit));
+  encoder.set_input_array(x);
+  encoder.set_output_array(amax);
+  dispatch_float_types(x.dtype(), "mlxcel_amax", [&](auto type_tag) {
+    using T = cuda_type_t<MLX_GET_TYPE(type_tag)>;
+    if constexpr (!std::is_same_v<T, double>) {
+      int64_t n = x.size();
+      uint32_t blocks = uint32_t(std::min<int64_t>((n + 1023) / 1024, 1024));
+      encoder.add_kernel_node(
+          cu::mlxcel_amax<T>,
+          dim3{std::max<uint32_t>(blocks, 1)},
+          dim3{256},
+          gpu_ptr<T>(x),
+          n,
+          gpu_ptr<float>(amax));
+    }
+  });
+}
+
 // [mlxcel] Whether the tensor-core kernel takes this call; see the file header.
 bool fp_qmv_tc_enabled() {
   static const bool enabled = [] {

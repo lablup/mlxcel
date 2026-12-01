@@ -95,3 +95,11 @@ s6-02,2026-12-02,6-prefill-dequant-gemm,model,dequant + cuBLASLt from 64 rows,te
 s6-03,2026-12-02,6-prefill-dequant-gemm,model,MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS=0 (qmm_sm80),test-fast,default,pp2048/tg32,prefill,4429.72,tok/s,
 s6-04,2026-12-02,6-prefill-dequant-gemm,model,dequant + cuBLASLt from 64 rows,test-fast,default,pp2048/tg32,prefill,7660.94,tok/s,+73%
 s6-v1,2026-12-02,6-prefill-dequant-gemm,model,dequant GEMM from 2 rows vs qmm_sm80 greedy,test-fast,default,8 prompts x 200 tokens,identical_sequences,4,of 8,others first differ at tokens 117/150/154/167 on near-ties
+s7-a1,2026-12-02,7-w4a4-prefill,model,W4A4 first attempt (4-byte scalars in the small pool),test-fast,default,pp512/tg16,prefill,364.02,tok/s,amax kernel 7.5 ms per call on managed memory; synchronous copies
+s7-a2,2026-12-02,7-w4a4-prefill,model,W4A4 with 16-byte scalars but unordered amax launches,test-fast,default,8 prompts greedy,coherent_outputs,0,of 8,amax raced its initialisation; output collapsed
+s7-p1,2026-12-02,7-w4a4-prefill,microbench,nvfp4_w4a4_probe W4A16 paths (rows 1/4/64/256),test-fast,n/a,21504x5376 and 5376x21504,relative_error,1.66e-3,ratio,matrix-vector single and multi-row and dequant+cuBLASLt all at bf16 rounding
+s7-p2,2026-12-02,7-w4a4-prefill,microbench,nvfp4_w4a4_probe W4A4 gaussian x,test-fast,n/a,rows 64 to 512,relative_error,9.5e-2,ratio,inherent FP4 activation error on gaussian input
+s7-p3,2026-12-02,7-w4a4-prefill,microbench,nvfp4_w4a4_probe W4A4 with 100x outlier channels,test-fast,n/a,rows 64 and 256,relative_error,6.9e-2,ratio,5.2e-2 to 6.9e-2
+s7-01,2026-12-02,7-w4a4-prefill,model,W4A4 prefill (MLXCEL_NVFP4_W4A4_PREFILL=1),test-fast,default,pp512/tg16,prefill,10069.33,tok/s,W4A16 dequant path 4552
+s7-02,2026-12-02,7-w4a4-prefill,model,W4A4 prefill (MLXCEL_NVFP4_W4A4_PREFILL=1),test-fast,default,pp2048/tg16,prefill,11252.69,tok/s,W4A16 dequant path 7662
+s7-v1,2026-12-02,7-w4a4-prefill,model,W4A4 vs W4A16 prefill greedy (forced from 2 rows),test-fast,default,8 prompts x 200 tokens,identical_sequences,2,of 8,others first differ at tokens 5 to 25; all 8 outputs coherent
