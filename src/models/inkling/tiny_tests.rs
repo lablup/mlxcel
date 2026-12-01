@@ -363,13 +363,15 @@ fn mtp_partial_accept_keeps_the_single_token_chain_state_on_metal() {
 #[test]
 fn model_owned_batched_multistep() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    crate::models::batched_decode_harness::assert_model_owned_multistep(tiny_model);
+    crate::models::batched_decode_harness::assert_model_owned_multistep(|| {
+        crate::models::pooled_model::Pooled::new(tiny_model())
+    });
 }
 
 #[test]
 fn batched_decode_initializes_absent_convolution_tails() {
     use mlxcel_core::cache::SequenceId;
-    let model = tiny_model();
+    let model = crate::models::pooled_model::Pooled::new(tiny_model());
     let ids = [SequenceId::from_raw(71), SequenceId::from_raw(72)];
     for id in ids {
         model.prepare_sequence_state(id);

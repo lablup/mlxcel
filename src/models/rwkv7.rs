@@ -15,16 +15,20 @@
 // RWKV7: Recurrent neural network with time mixing and channel mixing
 // Reference: https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/rwkv7.py
 
-use mlxcel_core::cache::{CachePool, SequenceId, SequenceStateLayout};
-use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode_with_ids};
+use mlxcel_core::cache::{
+    LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind, LayerStateSnapshotSpec,
+    RecurrentState, SequenceId,
+};
+use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::path::Path;
 
-use super::model_owned::ModelOwnedSequenceState;
 use super::recurrent_batch::{optional_rows_uniform, split_rows, stack_optional_rows};
+use super::ssm_layer_state::{LayerStateCodec, LentStates, check_forward_rows, refuse_sequence_id};
 
 // Configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -964,13 +968,62 @@ impl Rwkv7Model {
     }
 }
 
+const RWKV7_SLOTS: [&str; 3] = ["token_shift_cache", "state_cache", "ffn_cache"];
+
+pub(crate) const RWKV7_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec = LayerStateSnapshotSpec {
+    family: "rwkv7",
+    label: "RWKV7",
+    encoding: LayerStateEncoding::RecurrentHybrid {
+        attention: None,
+        attention_modes: false,
+        rotating: None,
+        recurrent: None,
+        skip_empty_index: false,
+    },
+};
+
+impl LayerStateCodec for Rwkv7Cache {
+    fn check_layer_state(layer: &LayerState, layer_idx: usize) -> Result<(), String> {
+        if matches!(layer, LayerState::Recurrent(_)) {
+            Ok(())
+        } else {
+            Err(format!(
+                "RWKV7 forward over a {} layer {layer_idx}: expected recurrent state",
+                layer.storage_name()
+            ))
+        }
+    }
+
+    fn take_from_layer_state(layer: &mut LayerState) -> Self {
+        match layer {
+            LayerState::Recurrent(state) => Self {
+                token_shift_cache: state.take(RWKV7_SLOTS[0]),
+                state_cache: state.take(RWKV7_SLOTS[1]),
+                ffn_cache: state.take(RWKV7_SLOTS[2]),
+            },
+            _ => unreachable!("every layer was checked above"),
+        }
+    }
+
+    fn return_to_layer_state(self, layer: &mut LayerState) {
+        match layer {
+            LayerState::Recurrent(state) => {
+                state.put(RWKV7_SLOTS[0], self.token_shift_cache);
+                state.put(RWKV7_SLOTS[1], self.state_cache);
+                state.put(RWKV7_SLOTS[2], self.ffn_cache);
+            }
+            _ => unreachable!("layer kind does not change while lent"),
+        }
+    }
+}
+
 // Full RWKV7 Language Model.
 #[allow(dead_code)]
 pub struct Rwkv7 {
     config: Rwkv7Config,
     model: Rwkv7Model,
     lm_head: Option<UnifiedLinear>,
-    sequence_state: ModelOwnedSequenceState<Rwkv7Cache>,
+    fallback: RefCell<Vec<Rwkv7Cache>>,
     eos_token_ids: Vec<i32>,
 }
 
@@ -996,7 +1049,7 @@ impl Rwkv7 {
             config,
             model,
             lm_head,
-            sequence_state: ModelOwnedSequenceState::new(internal_caches),
+            fallback: RefCell::new(internal_caches),
             eos_token_ids,
         })
     }
@@ -1031,6 +1084,14 @@ impl Rwkv7 {
         self.forward_rows_for_sequence(input_ids, seq_id, None)
     }
 
+    fn project_hidden(&self, h: &MlxArray) -> UniquePtr<MlxArray> {
+        if let Some(ref lm_head) = self.lm_head {
+            lm_head.forward(h)
+        } else {
+            self.model.embeddings.as_linear(h)
+        }
+    }
+
     /// [`Self::forward_for_sequence`] projecting every position
     /// (`row == None`) or only position `row` (`[B, 1, vocab]`).
     fn forward_rows_for_sequence(
@@ -1039,29 +1100,16 @@ impl Rwkv7 {
         seq_id: Option<SequenceId>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
+        if let Some(id) = seq_id {
+            refuse_sequence_id("RWKV7", id);
+        }
         let seq_len = mlxcel_core::array_shape(input_ids)[1];
-        if seq_id.is_none() && seq_len > 1 {
-            self.sequence_state
-                .replace_internal(self.make_rwkv7_cache());
+        let mut fallback = self.fallback.borrow_mut();
+        if seq_len > 1 {
+            *fallback = self.make_rwkv7_cache();
         }
-
-        let h = if let Some(seq_id) = seq_id {
-            self.sequence_state
-                .with_existing_sequence_state(seq_id, |internal| {
-                    self.model.forward_rows(input_ids, internal, row)
-                })
-                .unwrap_or_else(|err| panic!("RWKV7 {err}"))
-        } else {
-            self.sequence_state.with_sequence_state(None, |internal| {
-                self.model.forward_rows(input_ids, internal, row)
-            })
-        };
-
-        if let Some(ref lm_head) = self.lm_head {
-            lm_head.forward(&h)
-        } else {
-            self.model.embeddings.as_linear(&h)
-        }
+        let h = self.model.forward_rows(input_ids, &mut fallback, row);
+        self.project_hidden(&h)
     }
 
     fn batch_states_uniform(&self, rows: &[Vec<Rwkv7Cache>]) -> bool {
@@ -1167,8 +1215,7 @@ impl LanguageModel for Rwkv7 {
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
-        self.sequence_state
-            .replace_internal(self.make_rwkv7_cache());
+        *self.fallback.borrow_mut() = self.make_rwkv7_cache();
         (0..self.config.num_hidden_layers)
             .map(|_| KVCache::new())
             .collect()
@@ -1178,11 +1225,30 @@ impl LanguageModel for Rwkv7 {
         self.config.num_hidden_layers
     }
 
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(vec![
+            LayerStateKind::Recurrent;
+            self.config.num_hidden_layers
+        ])
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(
+            (0..self.config.num_hidden_layers)
+                .map(|_| LayerState::Recurrent(RecurrentState::with_slots(&RWKV7_SLOTS)))
+                .collect(),
+        )
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(RWKV7_LAYER_STATE_SNAPSHOT)
+    }
+
     /// No mode table: report the real storage so the server does not fall back to the configured
     /// table (issue #2790). Every layer is RWKV state, no KV.
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<mlxcel_core::cache::KVCacheMode>>> {
         crate::models::model_owned::table_less_storage_modes(self.config.num_hidden_layers, |_| {
-            mlxcel_core::cache::LayerStateKind::None
+            LayerStateKind::Recurrent
         })
     }
 
@@ -1192,7 +1258,7 @@ impl LanguageModel for Rwkv7 {
 
     fn supports_chunked_prefill(&self) -> bool {
         // A multi-token forward without a sequence ID deliberately starts an
-        // independent prompt by replacing the model-owned recurrent state.
+        // independent prompt by replacing the fallback recurrent state.
         // DirectEngine supplies a stable ID and does not hit that reset, but
         // the capability must also be safe for legacy no-ID callers. Returning
         // false makes every caller that honors the capability, DirectEngine
@@ -1202,26 +1268,67 @@ impl LanguageModel for Rwkv7 {
     }
 
     fn supports_batching(&self) -> bool {
-        true // Recurrent state is model-owned and isolated by sequence id.
+        true
     }
 
     fn batched_decode_kind(&self) -> BatchedDecodeKind {
         BatchedDecodeKind::Native
     }
 
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.config.num_hidden_layers)
+    fn supports_snapshot_reuse(&self) -> bool {
+        true
     }
 
-    fn sync_sequence_storage(
+    fn forward_layer_state(
         &self,
-        seq_id: SequenceId,
-        cache_pool: &mut CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_existing_sequence_state(seq_id, |state| {
-                cache_pool.sync_paged_state_with_lengths(seq_id, &vec![0; state.len()])
-            })?
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        check_forward_rows("RWKV7", &shape, rows, self.num_layers())?;
+        if let [state] = rows {
+            let mut caches = LentStates::<Rwkv7Cache>::take(state)?;
+            let h = self
+                .model
+                .forward_rows(request.input_ids, &mut caches, request.last_pos);
+            return Ok(self.project_hidden(&h));
+        }
+        if request.input_embeddings.is_some() || request.last_pos.is_some() {
+            return Err(
+                "RWKV7 forward: a multi-row batch takes token ids and returns every position"
+                    .to_string(),
+            );
+        }
+        let mut lent: Vec<LentStates<'_, Rwkv7Cache>> = rows
+            .iter_mut()
+            .map(|state| LentStates::<Rwkv7Cache>::take(state))
+            .collect::<Result<_, _>>()?;
+        let mut typed: Vec<Vec<Rwkv7Cache>> = lent.iter_mut().map(LentStates::take_vec).collect();
+        let logits = if shape[1] != 1
+            || request.mask.is_some()
+            || !self.batch_states_uniform(&typed)
+        {
+            let outputs: Vec<_> = typed
+                .iter_mut()
+                .enumerate()
+                .map(|(row, caches)| {
+                    let input = mlxcel_core::slice(
+                        request.input_ids,
+                        &[row as i32, 0],
+                        &[row as i32 + 1, shape[1]],
+                    );
+                    let h = self.model.forward_rows(&input, caches, None);
+                    self.project_hidden(&h)
+                })
+                .collect();
+            mlxcel_core::concatenate_many(&outputs.iter().map(|row| &**row).collect::<Vec<_>>(), 0)
+        } else {
+            self.forward_batched_decode_with_caches(request.input_ids, &mut typed)
+        };
+        for (row, caches) in lent.iter_mut().zip(typed) {
+            row.replace(caches);
+        }
+        Ok(logits)
     }
 
     fn forward_batched(
@@ -1238,91 +1345,22 @@ impl LanguageModel for Rwkv7 {
         input_ids: &MlxArray,
         seq_ids: Option<&[SequenceId]>,
         batch_caches: &mut [&mut [KVCache]],
-        mask: Option<&MlxArray>,
+        _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input_ids);
-        assert_eq!(shape.len(), 2, "RWKV7 batched input must have rank two");
-        assert_eq!(
-            shape[0] as usize,
+        let seq_len = crate::models::ssm_layer_state::check_legacy_batched_with_ids(
+            "RWKV7",
+            input_ids,
+            seq_ids,
             batch_caches.len(),
-            "RWKV7 input/cache row mismatch"
         );
-        if let Some(ids) = seq_ids {
-            assert_eq!(
-                ids.len(),
-                batch_caches.len(),
-                "RWKV7 input/sequence-id row mismatch"
-            );
+        if batch_caches.is_empty() {
+            return crate::models::ssm_layer_state::empty_batched_logits(seq_len);
         }
-        route_batched_decode_with_ids(self, input_ids, seq_ids, batch_caches, |batch_caches| {
-            let ids = seq_ids.expect("RWKV7 model-owned batched decode requires sequence ids");
-            self.sequence_state
-                .validate_sequence_states(ids)
-                .unwrap_or_else(|err| panic!("RWKV7 batched decode: {err}"));
-            let initialized = ids
-                .iter()
-                .map(|id| {
-                    self.sequence_state
-                        .with_sequence_state_ref(*id, |state| {
-                            assert_eq!(
-                                state.len(),
-                                self.model.layers.len(),
-                                "RWKV7 batched decode cache cardinality must match layer count"
-                            );
-                            state
-                                .iter()
-                                .map(|cache| {
-                                    (
-                                        cache.token_shift_cache.is_some(),
-                                        cache.state_cache.is_some(),
-                                        cache.ffn_cache.is_some(),
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .expect("validated RWKV7 sequence state")
-                })
-                .collect::<Vec<_>>();
-            let mixed = initialized.windows(2).any(|rows| rows[0] != rows[1]);
-            if shape[1] != 1 || mask.is_some() || mixed {
-                let outputs = batch_caches
-                    .iter_mut()
-                    .enumerate()
-                    .map(|(row, caches)| {
-                        let input = mlxcel_core::slice(
-                            input_ids,
-                            &[row as i32, 0],
-                            &[row as i32 + 1, shape[1]],
-                        );
-                        self.forward_with_sequence_id(&input, Some(ids[row]), caches, mask)
-                    })
-                    .collect::<Vec<_>>();
-                return mlxcel_core::concatenate_many(
-                    &outputs.iter().map(|row| &**row).collect::<Vec<_>>(),
-                    0,
-                );
-            }
-            self.sequence_state
-                .with_batched_sequence_states(ids, |rows| {
-                    assert!(self.batch_states_uniform(rows));
-                    self.forward_batched_decode_with_caches(input_ids, rows)
-                })
-                .unwrap_or_else(|err| panic!("RWKV7 batched decode: {err}"))
-        })
+        self.forward_for_sequence(input_ids, None)
     }
 
     fn reset_runtime_state(&self) {
-        self.sequence_state
-            .replace_internal(self.make_rwkv7_cache());
-    }
-
-    fn prepare_sequence_state(&self, seq_id: SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, self.make_rwkv7_cache());
-    }
-
-    fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
+        *self.fallback.borrow_mut() = self.make_rwkv7_cache();
     }
 
     fn forward_with_sequence_id(
@@ -1362,12 +1400,12 @@ fn make_rwkv7_cache(num_hidden_layers: usize) -> Vec<Rwkv7Cache> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Rwkv7, Rwkv7Cache, Rwkv7Config, make_rwkv7_cache};
+    use super::{Rwkv7, Rwkv7Cache, Rwkv7Config};
     use crate::models::batched_decode_harness::{
         assert_model_owned_fresh_mixed_and_transition,
-        assert_strict_model_owned_multistep_with_paged_lengths,
+        assert_model_owned_multistep_with_paged_lengths,
     };
-    use crate::models::model_owned::ModelOwnedSequenceState;
+    use crate::models::pooled_model::Pooled;
     use mlxcel_core::cache::SequenceId;
     use mlxcel_core::generate::{LanguageModel, ModelStateSnapshot};
     use mlxcel_core::weights::WeightMap;
@@ -1459,14 +1497,17 @@ mod tests {
         Rwkv7::from_weights(weights, config.clone()).expect("RWKV7 test model must load")
     }
 
-    fn batching_rwkv7() -> Rwkv7 {
-        build_rwkv7_test_model(&rwkv7_test_weights(), &rwkv7_test_config())
+    fn batching_rwkv7() -> Pooled<Rwkv7> {
+        Pooled::new(build_rwkv7_test_model(
+            &rwkv7_test_weights(),
+            &rwkv7_test_config(),
+        ))
     }
 
     #[test]
     fn rwkv7_model_owned_native_batched_decode() {
         let _guard = crate::models::embedding_test_support::mlx_test_guard();
-        assert_strict_model_owned_multistep_with_paged_lengths(batching_rwkv7, &[0]);
+        assert_model_owned_multistep_with_paged_lengths(batching_rwkv7, &[0]);
     }
 
     #[test]
@@ -1526,7 +1567,7 @@ mod tests {
             "a new no-ID prompt after stale state",
         );
 
-        let continued = build_rwkv7_test_model(&weights, &config);
+        let continued = Pooled::new(build_rwkv7_test_model(&weights, &config));
         let mut continued_caches = continued.make_caches();
         let continued_id = SequenceId::from_raw(2_286_001);
         continued.prepare_sequence_state(continued_id);
@@ -1546,7 +1587,7 @@ mod tests {
             None,
         );
 
-        let one_pass = build_rwkv7_test_model(&weights, &config);
+        let one_pass = Pooled::new(build_rwkv7_test_model(&weights, &config));
         let mut one_pass_caches = one_pass.make_caches();
         let one_pass_id = SequenceId::from_raw(2_286_002);
         one_pass.prepare_sequence_state(one_pass_id);
@@ -1625,47 +1666,17 @@ mod tests {
     }
 
     #[test]
-    fn rwkv7_model_owned_sequence_state_preserves_greedy_decode_cache() {
-        let state = ModelOwnedSequenceState::new(make_rwkv7_cache(2));
-        let seq = SequenceId::from_raw(1220);
-
-        state.prepare_sequence_state(seq, make_rwkv7_cache(2));
-        state
-            .with_existing_sequence_state(seq, |caches| {
-                caches[0].token_shift_cache = Some(mlxcel_core::zeros(&[1, 8], dtype::FLOAT32));
-            })
-            .expect("prepared RWKV7 sequence must exist");
-
-        state
-            .with_existing_sequence_state(seq, |caches| {
-                assert!(
-                    caches[0].token_shift_cache.is_some(),
-                    "decode must see the cache populated by the previous token"
-                );
-                caches[1].ffn_cache = Some(mlxcel_core::zeros(&[1, 8], dtype::FLOAT32));
-            })
-            .expect("prepared RWKV7 sequence must still exist");
-
-        state
-            .with_existing_sequence_state(seq, |caches| {
-                assert!(
-                    caches[1].ffn_cache.is_some(),
-                    "cache writes must survive across consecutive greedy steps"
-                );
-            })
-            .expect("prepared RWKV7 sequence must still exist");
-    }
-
-    #[test]
-    fn rwkv7_model_owned_sequence_state_refuses_missing_sequence_id() {
-        let state = ModelOwnedSequenceState::new(make_rwkv7_cache(1));
-        let seq = SequenceId::from_raw(1220);
-
-        let err = state
-            .with_existing_sequence_state(seq, |_| {})
-            .expect_err("unprepared RWKV7 sequence must fail closed");
-
-        assert!(err.contains("missing model-owned sequence state"));
+    #[should_panic(expected = "forward_layer_state")]
+    fn rwkv7_refuses_sequence_id_on_legacy_kv_slice_forward() {
+        let model = build_rwkv7_test_model(&rwkv7_test_weights(), &rwkv7_test_config());
+        let mut caches = model.make_caches();
+        let input = mlxcel_core::from_slice_i32(&[1], &[1, 1]);
+        let _ = model.forward_with_sequence_id(
+            &input,
+            Some(SequenceId::from_raw(1220)),
+            &mut caches,
+            None,
+        );
     }
 
     // The prefill's last-row projection (#3070).

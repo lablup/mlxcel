@@ -23,20 +23,25 @@ use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::InklingModel;
-use super::tiny_tests::tiny_model_with_real_heads;
+use super::tiny_tests::tiny_model_with_real_heads as raw_tiny_model_with_real_heads;
+use crate::models::pooled_model::Pooled;
 use crate::models::speculative_exactness_draws::position_bytes;
+
+fn tiny_model_with_real_heads() -> Pooled<InklingModel> {
+    Pooled::new(raw_tiny_model_with_real_heads())
+}
 
 fn seq() -> SequenceId {
     SequenceId::from_raw(7)
 }
 
-fn opened(model: &InklingModel) -> Vec<mlxcel_core::layers::KVCache> {
+fn opened(model: &Pooled<InklingModel>) -> Vec<mlxcel_core::layers::KVCache> {
     model.prepare_sequence_state(seq());
     model.make_caches()
 }
 
 fn step(
-    model: &InklingModel,
+    model: &Pooled<InklingModel>,
     caches: &mut [mlxcel_core::layers::KVCache],
     tokens: &[i32],
 ) -> UniquePtr<MlxArray> {
@@ -47,7 +52,7 @@ fn step(
 }
 
 fn verify(
-    model: &InklingModel,
+    model: &Pooled<InklingModel>,
     caches: &mut [mlxcel_core::layers::KVCache],
     block: &[i32],
 ) -> UniquePtr<MlxArray> {

@@ -256,14 +256,14 @@ fn sequence_ids_keep_isolated_state_on_token_and_embedding_paths() {
     use mlxcel_core::cache::{SequenceId, SequenceStateLayout};
     use mlxcel_core::generate::BatchedDecodeKind;
 
-    let model = tiny_wrapper();
+    let model = crate::models::pooled_model::Pooled::new(tiny_wrapper());
     assert!(model.supports_batching());
     assert_eq!(model.batched_decode_kind(), BatchedDecodeKind::Native);
     assert!(!model.supports_padded_prefill());
     assert_eq!(
         model.sequence_state_layout(),
-        SequenceStateLayout::model_owned(model.num_layers()),
-        "wrapper must report the text model's model-owned layout"
+        SequenceStateLayout::scheduler_owned(model.num_layers()),
+        "wrapper must report the text model's scheduler-owned layout"
     );
     assert!(model.supports_snapshot_reuse());
 
@@ -345,5 +345,7 @@ fn sequence_ids_keep_isolated_state_on_token_and_embedding_paths() {
 #[test]
 fn nemotron_vlm_native_batch_delegation() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    crate::models::batched_decode_harness::assert_model_owned_multistep(tiny_wrapper);
+    crate::models::batched_decode_harness::assert_model_owned_multistep(|| {
+        crate::models::pooled_model::Pooled::new(tiny_wrapper())
+    });
 }

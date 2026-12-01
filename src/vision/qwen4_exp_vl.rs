@@ -197,37 +197,32 @@ impl LanguageModel for Qwen4ExpVLModel {
         self.text_model.supports_snapshot_reuse()
     }
 
-    fn snapshot_sequence_state(
-        &self,
-        seq_id: SequenceId,
-        token_len: usize,
-    ) -> Option<mlxcel_core::generate::ModelStateSnapshot> {
-        self.text_model.snapshot_sequence_state(seq_id, token_len)
+    fn layer_state_kinds(&self) -> Option<Vec<mlxcel_core::cache::LayerStateKind>> {
+        self.text_model.layer_state_kinds()
     }
 
-    fn restore_sequence_state(
-        &self,
-        seq_id: SequenceId,
-        snapshot: &mlxcel_core::generate::ModelStateSnapshot,
-    ) -> Result<(), String> {
-        self.text_model.restore_sequence_state(seq_id, snapshot)
+    fn make_layer_state(&self) -> Option<Vec<mlxcel_core::cache::LayerState>> {
+        self.text_model.make_layer_state()
     }
 
-    fn state_checkpoint_from_snapshot(
-        &self,
-        snapshot: &mlxcel_core::generate::ModelStateSnapshot,
-    ) -> Option<mlxcel_core::generate::ModelStateSnapshot> {
-        self.text_model.state_checkpoint_from_snapshot(snapshot)
+    fn layer_state_snapshot_spec(&self) -> Option<mlxcel_core::cache::LayerStateSnapshotSpec> {
+        self.text_model.layer_state_snapshot_spec()
     }
 
-    fn restore_sequence_state_from_checkpoint(
+    fn forward_layer_state(
         &self,
-        seq_id: SequenceId,
-        checkpoint: &mlxcel_core::generate::ModelStateSnapshot,
-        donor: &mlxcel_core::generate::ModelStateSnapshot,
-    ) -> Result<(), String> {
-        self.text_model
-            .restore_sequence_state_from_checkpoint(seq_id, checkpoint, donor)
+        request: &mlxcel_core::cache::LayerStateForward<'_>,
+        rows: &mut [&mut [mlxcel_core::cache::LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        self.text_model.forward_layer_state(request, rows)
+    }
+
+    fn can_snapshot_sequence(&self, seq_id: SequenceId) -> bool {
+        self.text_model.can_snapshot_sequence(seq_id)
+    }
+
+    fn on_layer_state_restored(&self, seq_id: SequenceId) {
+        self.text_model.on_layer_state_restored(seq_id)
     }
 
     fn embed_tokens(&self, input_ids: &MlxArray) -> Option<UniquePtr<MlxArray>> {
@@ -249,13 +244,18 @@ impl LanguageModel for Qwen4ExpVLModel {
     }
 
     // Prompt lookup admits the family on this capability and unwinds a
-    // rejected verify tail through the rewind (issue #2880).
+    // rejected verify tail through the rewind (issue #2880, #3327).
     fn supports_speculative_verify_rewind(&self) -> bool {
         self.text_model.supports_speculative_verify_rewind()
     }
 
-    fn rewind_decode_appends(&self, seq_id: SequenceId, n: i32) -> Result<(), String> {
-        self.text_model.rewind_decode_appends(seq_id, n)
+    fn rewind_layer_state(
+        &self,
+        seq_id: SequenceId,
+        layers: &mut [mlxcel_core::cache::LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        self.text_model.rewind_layer_state(seq_id, layers, n)
     }
 
     fn make_caches(&self) -> Vec<KVCache> {

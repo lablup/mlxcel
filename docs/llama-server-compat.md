@@ -184,7 +184,26 @@ Every b10621 speculative option parses on both server binaries. `--spec-draft-mo
 
 A model whose KV caches live inside the model (a `ModelOwned` sequence-state layout: Gemma 3/4, Qwen 3.5, ExaOne 4, GPT-OSS, Ministral 3, Step 3.5, Mellum, Laguna, Nemotron-NAS, LongCat and the other families listed in [`docs/supported-models.md`](supported-models.md#kv-cache-modes-on-model-owned-families)) has no pool cache for the shift to trim. When a per-slot KV bound is in force (`--max-kv-size`, or the `--ctx-size` window), the server serves such a model with context shifting off and logs one warning per model when its scheduler first starts (a model woken from `--sleep-idle-seconds` does not repeat it, and every affected model of a multi-model server logs its own), so the bound holds by admission refusal and the `truncated: true` stop instead of growing silently to the context window (#2766, #2783).
 
-The same issue closed the batching and slot-count entries, and #1815 finished the upstream auto-context behavior: `--parallel` accepts b10621's whole domain with `-1` (auto) as the default, resolving to 4 slots exactly as upstream's own auto does, and auto enables `kv_unified` by default. Under unified context budgeting every slot sees the whole `--ctx-size` window while the scheduler enforces one shared live-token budget across the active sequences. An explicit `--parallel N` or explicit `--max-batch-size` keeps split per-slot windows unless `--kv-unified` is also explicit; `--no-kv-unified` forces split windows. `--batch-size` is classified `aliased` onto `--prefill-chunk-size` (same logical prefill batch and, since ADR 0007, the same 2048 default as upstream); `--ubatch-size` is `not_applicable` (no physical micro-batch exists on unified memory; the value is accepted, noticed at startup, and reported in `/props`); and `--swa-full` is `not_applicable` and refused when set, because sliding-window families build their own ring caches from the checkpoint's `sliding_window` and the state operations the flag purchases upstream are gated on scheduler-owned caches, not ring size. The `-np`, `-kvu`, `-no-kvu`, and `-ub` single-dash spellings rewrite through the argv pre-pass.
+The same issue closed the batching and slot-count entries, and #1815 finished the upstream auto-context behavior: `--parallel` accepts b10621's whole domain with `-1` (auto) as the default, resolving to 4 slots exactly as upstream's own auto does, and auto enables `kv_unified` by default. Under unified context budgeting every slot sees the whole `--ctx-size` window while the scheduler enforces one shared live-token budget across the active sequences. An explicit `--parallel N` or explicit `--max-batch-size` keeps split per-slot windows unless `--kv-unified` is also explicit; `--no-kv-unified` forces split windows. `--batch-size` is classified `aliased` onto `--prefill-chunk-size` (same logical prefill batch and, since ADR 0007, the same 2048 default as upstream); `--ubatch-size` is `not_applicable` (no physical micro-batch exists on unified memory; the value is accepted, noticed at startup, and reported in `/props`); and `--swa-full` (`LLAMA_ARG_SWA_FULL`, default `false`) is `supported` (#3257). The `-np`, `-kvu`, `-no-kvu`, and `-ub` single-dash spellings rewrite through the argv pre-pass.
+
+#### Full-size sliding-window KV retention (`--swa-full`, #3257)
+
+By default (`--swa-full false`), scheduler-owned sliding-window families (such as Gemma 3 and Gemma 4 text/VL/Unified, #3256) retire sliding blocks past the checkpoint's `sliding_window` into a budget-capped retired list. Under prompt-cache budget pressure, retired blocks can be evicted so a later divergence before the evicted range falls back (`sliding_window_evicted`).
+
+Passing `--swa-full` (or `LLAMA_ARG_SWA_FULL=1`) opts in to keeping every sliding block of a live sequence pinned until donation. `logical_start` still advances so attention numerics stay windowed and unchanged; only block retirement is skipped. Divergence at any block boundary then reuses as on a full-attention family for the lifetime of the prompt-cache entry under normal LRU eviction.
+
+Memory cost per sequence on `gemma-4-12b-it` (40 sliding layers at 320 KiB/token, K and V stored, window 1024):
+
+| Context length | Windowed default | With `--swa-full` |
+|----------------|------------------|-------------------|
+| 8k (8,192)     | 320 MiB          | 2.5 GiB           |
+| 32k (32,768)   | 320 MiB          | 10 GiB            |
+| 128k (131,072) | 320 MiB          | 40 GiB            |
+
+Notes:
+- At startup, mlxcel logs both the windowed and full-size sliding KV estimates at the resolved context length and feeds the full-size figure into the memory preflight estimator, so a context that does not fit at full size is refused by admission rather than silently windowed.
+- On a model with no scheduler-owned sliding layers, `--swa-full` logs one warning naming the model type and has no effect (it does not refuse startup, so one launch script works across models).
+- With the prompt cache disabled (`--no-prompt-cache` / `--no-cache-prompt`), `--swa-full` still keeps every sliding block for the live sequence only, so it is useful only for context shift.
 
 ### The prompt cache covers every text route (#1473)
 

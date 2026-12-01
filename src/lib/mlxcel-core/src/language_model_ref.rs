@@ -345,6 +345,10 @@ impl<M: LanguageModel + ?Sized> LanguageModel for &M {
         (**self).layer_state_kinds()
     }
 
+    fn supports_paged_sliding_state(&self) -> bool {
+        (**self).supports_paged_sliding_state()
+    }
+
     fn make_layer_state(&self) -> Option<Vec<crate::cache::LayerState>> {
         (**self).make_layer_state()
     }
@@ -353,12 +357,41 @@ impl<M: LanguageModel + ?Sized> LanguageModel for &M {
         (**self).layer_state_snapshot_spec()
     }
 
+    fn layer_state_paged_lengths(&self, layers: &[crate::cache::LayerState]) -> Vec<usize> {
+        (**self).layer_state_paged_lengths(layers)
+    }
+
     fn forward_layer_state(
         &self,
         request: &crate::cache::LayerStateForward<'_>,
         rows: &mut [&mut [crate::cache::LayerState]],
     ) -> Result<UniquePtr<MlxArray>, String> {
         (**self).forward_layer_state(request, rows)
+    }
+
+    fn can_snapshot_sequence(&self, seq_id: SequenceId) -> bool {
+        (**self).can_snapshot_sequence(seq_id)
+    }
+
+    fn on_layer_state_restored(&self, seq_id: SequenceId) {
+        (**self).on_layer_state_restored(seq_id)
+    }
+
+    fn rewind_layer_state(
+        &self,
+        seq_id: SequenceId,
+        layers: &mut [crate::cache::LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        (**self).rewind_layer_state(seq_id, layers, n)
+    }
+
+    fn rewind_layer_state_decode_appends(
+        &self,
+        layers: &mut [crate::cache::LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        (**self).rewind_layer_state_decode_appends(layers, n)
     }
 
     fn forward_batched_with_ids(

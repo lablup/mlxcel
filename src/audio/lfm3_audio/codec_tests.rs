@@ -17,6 +17,7 @@ use mlxcel_core::layers::Linear;
 
 #[test]
 fn fsq_digits_match_the_reference_place_values() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let levels = [8, 7, 6, 6];
     assert_eq!(fsq_digits(0, levels), [0, 0, 0, 0]);
     assert_eq!(fsq_digits(1, levels), [1, 0, 0, 0]);
@@ -26,6 +27,7 @@ fn fsq_digits_match_the_reference_place_values() {
 
 #[test]
 fn quantize_centers_code_zero_latents() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `project_out` is identity on its first 48 rows, so the first 48 outputs
     // are the raw latents: code 0 -> every digit 0 -> (0 - half) / half = -1.
     let mut weight = vec![0.0f32; 256 * 48];
@@ -51,6 +53,7 @@ fn quantize_centers_code_zero_latents() {
 
 #[test]
 fn codes_outside_the_codebook_are_rejected() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let size = CodecConfig::default().codebook_size() as i32;
     let valid = mlxcel_core::from_slice_i32(&[0, 2015], &[2, 1]);
     assert!(validate_code_range(&valid, size).is_ok());
@@ -63,6 +66,7 @@ fn codes_outside_the_codebook_are_rejected() {
 
 #[test]
 fn istft_of_one_speech_frame_is_1920_samples() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // One speech frame stacks six STFT frames; after the same-style trim the
     // iSTFT emits hop * frames = 320 * 6 = 1920 samples.
     let bins = 1280 / 2 + 1;

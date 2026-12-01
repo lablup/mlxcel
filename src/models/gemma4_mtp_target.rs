@@ -45,7 +45,7 @@
 
 use std::cell::RefCell;
 
-use mlxcel_core::cache::SequenceId;
+use mlxcel_core::cache::{LayerState, SequenceId};
 use mlxcel_core::drafter::DrafterError;
 use mlxcel_core::generate::SamplingConfig;
 use mlxcel_core::sampling::sample_token_optimized;
@@ -168,27 +168,33 @@ pub(crate) fn mtp_rotating_buffer_size(requested_block_size: usize) -> i32 {
 /// course of the round loop. The adapter does NOT own the wrapper — it
 /// only borrows it for the lifetime of the round-loop driver, which is
 /// strictly within a single decode tick on the worker thread.
+/// Where a [`Gemma4MtpTargetAdapter`]'s per-layer state lives (issue #3324).
+enum StateSource<'a> {
+    /// The wrapper's id-less fallback slot (offline CLI / single-row tests).
+    Fallback,
+    /// One scheduler sequence's layer state, borrowed from the pool for the
+    /// life of the adapter. In a `RefCell` because `MtpTarget` is `&self`-only.
+    Pool(RefCell<&'a mut [LayerState]>),
+    /// A scheduler sequence the pool held no layer state for.
+    Missing(SequenceId),
+}
+
 pub struct Gemma4MtpTargetAdapter<'a> {
-    /// Borrowed target wrapper. The wrapper owns the per-sequence cache
-    /// slot identified by `seq_id`; this adapter resolves into it on every
-    /// trait call without copying state.
+    /// Borrowed target wrapper.
     wrapper: &'a Gemma4Wrapper,
-    /// Per-sequence cache slot identifier. `None` selects the wrapper's
-    /// internal fallback slot (used by the CLI / single-row tests). The
-    /// server scheduler always passes `Some(seq_id)`.
-    seq_id: Option<SequenceId>,
+    /// Where the sequence's caches live (issue #3324).
+    state: StateSource<'a>,
     /// Buffered rotating-cache slack for MTP verify append + rollback.
     rotating_buffer_size: i32,
     /// Adopted prompt-cache prefix length (issue #518). When `> 0`,
     /// `prefill_and_seed` forwards only `prompt_tokens[prefill_start_offset..]`
-    /// and reuses the KV already resident in the per-sequence cache slot for
+    /// and reuses the KV already resident in the sequence's layer state for
     /// `[..prefill_start_offset]`. The slot is populated by the scheduler's APC
     /// snapshot restore (`restore_sequence_state`) BEFORE the burst runs, and
-    /// the same `ModelOwnedSequenceState[seq_id]` slot is what
-    /// `forward_with_speculative_sinks` resolves — so no double-prefill of the
-    /// cached tokens occurs and RoPE positions continue from the cache's
-    /// restored `offset`. `0` (the default) preserves the cold full-prompt
-    /// prefill byte-for-byte.
+    /// the same pool `LayerState` vector is borrowed into this adapter — so no
+    /// double-prefill of the cached tokens occurs and RoPE positions continue
+    /// from the cache's restored `offset`. `0` (the default) preserves the cold
+    /// full-prompt prefill byte-for-byte.
     prefill_start_offset: usize,
     /// Serving prefill geometry; zero keeps a single prompt forward.
     prefill_chunk_size: usize,
@@ -276,16 +282,18 @@ impl<'a> Gemma4MtpTargetAdapter<'a> {
         // nothing (measured on #1179, where a hidden-first "deferred" split
         // of this call was also retired for adding a bridge crossing without
         // deferring any work).
-        let raw_logits = self.wrapper.forward_with_speculative_sinks(
-            &verify_arr,
-            None,
-            None,
-            mask,
-            self.seq_id,
-            None,
-            Some(&mut sinks),
-            None,
-        );
+        let raw_logits = self.with_state(|state| {
+            self.wrapper.forward_with_speculative_sinks(
+                &verify_arr,
+                None,
+                None,
+                mask,
+                state,
+                None,
+                Some(&mut sinks),
+                None,
+            )
+        });
         // issue #350: mask the model's output-illegal placeholder ids on the
         // verify logits BEFORE the per-position argmax AND the logprob
         // extraction, so a suppressed id can never win a near-tie verify
@@ -358,28 +366,59 @@ impl<'a> Gemma4MtpTargetAdapter<'a> {
     /// Construct an adapter that routes every trait call through the
     /// per-sequence cache slot at `seq_id`.
     ///
-    /// The scheduler calls this once per speculative request and hands
-    /// the adapter to
-    /// [`mlxcel_core::speculative::mtp::MtpGenerator::new`].
-    pub fn new(wrapper: &'a Gemma4Wrapper, seq_id: Option<SequenceId>) -> Self {
-        Self::new_with_block_size(wrapper, seq_id, 4)
+    /// Construct an adapter over the wrapper's internal fallback slot (offline
+    /// CLI / single-row tests), using the default block size of 4.
+    pub fn fallback(wrapper: &'a Gemma4Wrapper) -> Self {
+        Self::fallback_with_block_size(wrapper, 4)
     }
 
-    /// Construct an adapter with the effective MTP block size requested by
-    /// the dispatch path. Used to size the upstream-style rotating-cache
-    /// rollback buffer.
-    pub fn new_with_block_size(
-        wrapper: &'a Gemma4Wrapper,
-        seq_id: Option<SequenceId>,
-        block_size: usize,
-    ) -> Self {
+    /// Construct an adapter over the wrapper's internal fallback slot with the
+    /// requested MTP block size.
+    pub fn fallback_with_block_size(wrapper: &'a Gemma4Wrapper, block_size: usize) -> Self {
         Self {
             wrapper,
-            seq_id,
+            state: StateSource::Fallback,
             rotating_buffer_size: mtp_rotating_buffer_size(block_size),
             prefill_start_offset: 0,
             prefill_chunk_size: mlxcel_core::generate::prefill_chunk_len(),
             prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits::NONE,
+        }
+    }
+
+    /// Construct an adapter over scheduler sequence `seq_id`, whose layer
+    /// state the caller borrows from the pool (`CachePool::layer_state_mut`).
+    ///
+    /// A sequence with no layer state is kept as such and refused at the first
+    /// call. It never falls back to the shared slot: that would run one
+    /// request on another's state.
+    pub fn for_sequence(
+        wrapper: &'a Gemma4Wrapper,
+        seq_id: SequenceId,
+        state: Option<&'a mut [LayerState]>,
+        block_size: usize,
+    ) -> Self {
+        Self {
+            wrapper,
+            state: match state {
+                Some(state) => StateSource::Pool(RefCell::new(state)),
+                None => StateSource::Missing(seq_id),
+            },
+            rotating_buffer_size: mtp_rotating_buffer_size(block_size),
+            prefill_start_offset: 0,
+            prefill_chunk_size: mlxcel_core::generate::prefill_chunk_len(),
+            prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits::NONE,
+        }
+    }
+
+    /// Run `f` over the sequence's layer state, or `None` for the fallback
+    /// slot.
+    fn with_state<R>(&self, f: impl FnOnce(Option<&mut [LayerState]>) -> R) -> R {
+        match &self.state {
+            StateSource::Pool(state) => f(Some(&mut **state.borrow_mut())),
+            StateSource::Fallback => f(None),
+            StateSource::Missing(seq_id) => {
+                panic!("Gemma 4 MTP target: sequence {seq_id} holds no scheduler-owned layer state")
+            }
         }
     }
 
@@ -692,10 +731,10 @@ impl<'a> MtpTarget for Gemma4MtpTargetAdapter<'a> {
         Option<mlxcel_core::sampling::TokenLogprobData>,
     ) {
         // Suffix-only prefill for an adopted prompt-cache prefix (issue #518).
-        // When `prefill_start_offset > 0` the per-sequence cache slot already
+        // When `prefill_start_offset > 0` the sequence's layer state already
         // holds the KV for `prompt_tokens[..offset]` (the scheduler's APC
-        // snapshot restore populated the same `ModelOwnedSequenceState[seq_id]`
-        // slot this forward resolves into), so forwarding the whole prompt
+        // snapshot restore populated the same pool `LayerState` vector this
+        // adapter borrows), so forwarding the whole prompt
         // would double-prefill and corrupt the cache. We forward only the
         // suffix; the cache's restored `offset` drives RoPE so the suffix
         // tokens rotate at their true absolute positions. `offset == 0` (cold)
@@ -725,7 +764,8 @@ impl<'a> MtpTarget for Gemma4MtpTargetAdapter<'a> {
             while let Some(chunk) = chunks.next() {
                 let input = mlxcel_core::from_slice_i32(chunk, &[1, chunk.len() as i32]);
                 let capture = chunks.peek().is_none().then_some(&mut sinks);
-                let logits = self.wrapper.prefill_mtp_chunk(&input, self.seq_id, capture);
+                let logits =
+                    self.with_state(|state| self.wrapper.prefill_mtp_chunk(&input, state, capture));
                 mlxcel_core::eval(&logits);
                 last = Some(logits);
             }
@@ -733,19 +773,23 @@ impl<'a> MtpTarget for Gemma4MtpTargetAdapter<'a> {
         } else {
             let prompt_arr =
                 mlxcel_core::from_slice_i32(forward_tokens, &[1, forward_tokens.len() as i32]);
-            self.wrapper.forward_with_speculative_sinks(
-                &prompt_arr,
-                None,
-                None,
-                None,
-                self.seq_id,
-                None,
-                Some(&mut sinks),
-                None,
-            )
+            self.with_state(|state| {
+                self.wrapper.forward_with_speculative_sinks(
+                    &prompt_arr,
+                    None,
+                    None,
+                    None,
+                    state,
+                    None,
+                    Some(&mut sinks),
+                    None,
+                )
+            })
         };
-        self.wrapper
-            .enable_mtp_rotating_cache_buffer(self.seq_id, self.rotating_buffer_size);
+        self.with_state(|state| {
+            self.wrapper
+                .enable_mtp_rotating_cache_buffer(state, self.rotating_buffer_size)
+        });
 
         // Sample the first bonus from the last-position logits.
         // `token_history` carries the history-dependent-penalty context
@@ -873,7 +917,9 @@ impl<'a> MtpTarget for Gemma4MtpTargetAdapter<'a> {
                 },
             );
         }
-        let offset = self.wrapper.sequence_kv_offset(self.seq_id).max(0) as usize;
+        let offset = self
+            .with_state(|state| self.wrapper.sequence_kv_offset(state))
+            .max(0) as usize;
         let nodes = tree.len();
         // MLX additive masks are f32 with 0 to attend; the blocking value is
         // a large negative rather than -inf so an all-masked row cannot turn
@@ -902,7 +948,7 @@ impl<'a> MtpTarget for Gemma4MtpTargetAdapter<'a> {
     /// returning a constant, and the round loop has to ask each round.
     fn tree_round_is_available(&self) -> bool {
         !self.wrapper.mtp_requires_linear_singleton()
-            && self.wrapper.can_gather_speculative_cache(self.seq_id)
+            && self.with_state(|state| self.wrapper.can_gather_speculative_cache(state))
     }
 
     /// Roll the target cache back to a draft tree's accepted **path**.
@@ -941,7 +987,7 @@ impl<'a> MtpTarget for Gemma4MtpTargetAdapter<'a> {
                 reason: "an accepted path always contains the root, so an empty one is a bug",
             });
         }
-        if !self.wrapper.can_gather_speculative_cache(self.seq_id) {
+        if !self.with_state(|state| self.wrapper.can_gather_speculative_cache(state)) {
             return Err(TreeVerifyUnsupported {
                 reason: "a Gemma 4 sliding-window ring has wrapped, so its verify block is no \
                          longer a contiguous tail that a path selection can address",
@@ -965,8 +1011,10 @@ impl<'a> MtpTarget for Gemma4MtpTargetAdapter<'a> {
 
         let kept: Vec<i32> = path.iter().map(|&node| node as i32).collect();
         if self
-            .wrapper
-            .gather_speculative_cache(self.seq_id, block_size as i32, &kept)
+            .with_state(|state| {
+                self.wrapper
+                    .gather_speculative_cache(state, block_size as i32, &kept)
+            })
             .is_err()
         {
             return Err(TreeVerifyUnsupported {
@@ -980,8 +1028,10 @@ impl<'a> MtpTarget for Gemma4MtpTargetAdapter<'a> {
         // offset, read from the wrapper rather than derived from the accept
         // count, so the drafter's RoPE anchor cannot drift.
         let kv_offset = self
-            .wrapper
-            .speculative_cache_offset(self.seq_id, "full_attention")
+            .with_state(|state| {
+                self.wrapper
+                    .speculative_cache_offset(state, "full_attention")
+            })
             .max(0) as usize;
         let bonus_position = mtp_draft_position(kv_offset);
 
@@ -1017,9 +1067,10 @@ impl<'a> MtpTarget for Gemma4MtpTargetAdapter<'a> {
         // `rollback_speculative_cache` is a no-op when `accepted.len() == 1`.
         let accepted_i32 = accepted as i32;
         let block_size_i32 = block_size as i32;
-        let _ =
+        let _ = self.with_state(|state| {
             self.wrapper
-                .rollback_speculative_cache(self.seq_id, &[accepted_i32], block_size_i32);
+                .rollback_speculative_cache(state, &[accepted_i32], block_size_i32)
+        });
 
         // Slice the captured shared K/V to the post-rollback length.
         let rejected = block_size - accepted - 1;
@@ -1031,14 +1082,16 @@ impl<'a> MtpTarget for Gemma4MtpTargetAdapter<'a> {
         // delta; the generator forwards this value verbatim to
         // `set_shared_kv`, so the drafter's RoPE position and
         // bidirectional masks drifted back to tiny offsets after the
-        // first verify round. Read the wrapper-owned cache directly so
+        // first verify round. Read the cache directly so
         // the Rust path mirrors the Python reference and keeps
         // `kv_valid_len == kv_len` in the no-padding fast path. The drafter
         // query/RoPE anchor itself is `kv_offset - 1`, matching upstream
         // `_mtp_draft_position(kv_offset)`.
         let kv_offset = self
-            .wrapper
-            .speculative_cache_offset(self.seq_id, "full_attention")
+            .with_state(|state| {
+                self.wrapper
+                    .speculative_cache_offset(state, "full_attention")
+            })
             .max(0) as usize;
         let bonus_position = mtp_draft_position(kv_offset);
 
@@ -1073,21 +1126,31 @@ pub struct Gemma4VLMtpTargetAdapter<'a> {
 }
 
 impl<'a> Gemma4VLMtpTargetAdapter<'a> {
-    /// Construct an adapter that routes every trait call through the
-    /// inner text model's per-sequence cache slot at `seq_id`.
-    pub fn new(vlm: &'a crate::vision::Gemma4VLModel, seq_id: Option<SequenceId>) -> Self {
-        Self::new_with_block_size(vlm, seq_id, 4)
+    /// Construct an adapter over the inner text model's fallback slot.
+    pub fn fallback(vlm: &'a crate::vision::Gemma4VLModel) -> Self {
+        Self::fallback_with_block_size(vlm, 4)
     }
 
-    /// Construct an adapter with the effective MTP block size requested by
-    /// the dispatch path.
-    pub fn new_with_block_size(
+    /// Construct an adapter over the inner text model's fallback slot with the
+    /// effective MTP block size.
+    pub fn fallback_with_block_size(
         vlm: &'a crate::vision::Gemma4VLModel,
-        seq_id: Option<SequenceId>,
         block_size: usize,
     ) -> Self {
         Self {
-            inner: Gemma4MtpTargetAdapter::new_with_block_size(&vlm.text_model, seq_id, block_size),
+            inner: Gemma4MtpTargetAdapter::fallback_with_block_size(&vlm.text_model, block_size),
+        }
+    }
+
+    /// Construct an adapter over scheduler sequence `seq_id`'s layer state.
+    pub fn for_sequence(
+        vlm: &'a crate::vision::Gemma4VLModel,
+        seq_id: SequenceId,
+        state: Option<&'a mut [LayerState]>,
+        block_size: usize,
+    ) -> Self {
+        Self {
+            inner: Gemma4MtpTargetAdapter::for_sequence(&vlm.text_model, seq_id, state, block_size),
         }
     }
 
@@ -1210,23 +1273,37 @@ pub struct Gemma4UnifiedMtpTargetAdapter<'a> {
 }
 
 impl<'a> Gemma4UnifiedMtpTargetAdapter<'a> {
-    /// Construct an adapter that routes every trait call through the inner
-    /// text model's per-sequence cache slot at `seq_id`.
-    pub fn new(unified: &'a crate::vision::Gemma4UnifiedModel, seq_id: Option<SequenceId>) -> Self {
-        Self::new_with_block_size(unified, seq_id, 4)
+    /// Construct an adapter over the inner text model's fallback slot.
+    pub fn fallback(unified: &'a crate::vision::Gemma4UnifiedModel) -> Self {
+        Self::fallback_with_block_size(unified, 4)
     }
 
-    /// Construct an adapter with the effective MTP block size requested by the
-    /// dispatch path.
-    pub fn new_with_block_size(
+    /// Construct an adapter over the inner text model's fallback slot with the
+    /// effective MTP block size.
+    pub fn fallback_with_block_size(
         unified: &'a crate::vision::Gemma4UnifiedModel,
-        seq_id: Option<SequenceId>,
         block_size: usize,
     ) -> Self {
         Self {
-            inner: Gemma4MtpTargetAdapter::new_with_block_size(
+            inner: Gemma4MtpTargetAdapter::fallback_with_block_size(
+                &unified.text_model,
+                block_size,
+            ),
+        }
+    }
+
+    /// Construct an adapter over scheduler sequence `seq_id`'s layer state.
+    pub fn for_sequence(
+        unified: &'a crate::vision::Gemma4UnifiedModel,
+        seq_id: SequenceId,
+        state: Option<&'a mut [LayerState]>,
+        block_size: usize,
+    ) -> Self {
+        Self {
+            inner: Gemma4MtpTargetAdapter::for_sequence(
                 &unified.text_model,
                 seq_id,
+                state,
                 block_size,
             ),
         }

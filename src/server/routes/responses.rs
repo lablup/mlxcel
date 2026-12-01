@@ -380,7 +380,7 @@ async fn non_stream_create_response(
         &render_request,
         live.chat_template_kwargs.as_ref(),
         prompt_cache_enabled,
-        state.should_render_history_boundary_snapshot(),
+        state.history_boundary_render(),
         state.prefill_assistant(),
         &state.thinking_markers,
         &state.video_dir_allowlist,
@@ -1282,6 +1282,40 @@ mod tests {
             ),
             Err("xtc_probability must be between 0.0 and 1.0")
         );
+    }
+
+    #[test]
+    fn responses_forwards_ignore_eos_into_generate_options() {
+        // #3386: the flattened `SamplingParams` carries `ignore_eos`, so
+        // `/v1/responses` resolves it like `/v1/chat/completions`.
+        use crate::server::ServerConfig;
+        use crate::server::routes::chat::build_generate_options;
+
+        for (default, body, expected) in [
+            (
+                false,
+                r#"{"model":"m","input":"hi","ignore_eos":true}"#,
+                true,
+            ),
+            (
+                true,
+                r#"{"model":"m","input":"hi","ignore_eos":false}"#,
+                false,
+            ),
+            (true, r#"{"model":"m","input":"hi"}"#, true),
+        ] {
+            let config = ServerConfig {
+                default_ignore_eos: default,
+                ..ServerConfig::default()
+            };
+            let request: CreateResponseRequest = serde_json::from_str(body).unwrap();
+            let translated = responses_request_to_chat(&request, None, None).unwrap();
+            assert_eq!(
+                build_generate_options(&translated.chat_request.params, &config, false).ignore_eos,
+                expected,
+                "{body}"
+            );
+        }
     }
 
     #[test]

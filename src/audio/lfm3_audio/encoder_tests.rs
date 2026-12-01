@@ -106,6 +106,7 @@ fn tiny_trunk_weights() -> WeightMap {
 
 #[test]
 fn the_downsampler_halves_the_lengths_to_one_row_per_eight_frames() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let weights = downsampler_weights();
     let geometry = EncoderGeometry {
         dim_in: NUM_MEL_BINS,
@@ -122,6 +123,7 @@ fn the_downsampler_halves_the_lengths_to_one_row_per_eight_frames() {
 
 #[test]
 fn trunk_padding_frames_do_not_change_valid_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = ModelArgs {
         model_type: "lfm2".into(),
         vocab_size: 2,

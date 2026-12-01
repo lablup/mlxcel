@@ -530,15 +530,16 @@ impl<M: LanguageModel> Engine<M> {
             }
         }
         if let Some(layers) = self.pool.layer_state_mut(id) {
-            // Scheduler-owned state is rewound here, layer by layer, with no
-            // model hook (issue #3254).
-            for (layer_idx, layer) in layers.iter_mut().enumerate() {
-                layer.rewind_decode_appends(n).map_err(|err| {
-                    EngineError::Rewind(format!(
-                        "decode rewind, sequence {id}, layer {layer_idx}: {err}"
-                    ))
+            // Scheduler-owned state is rewound through `rewind_layer_state`
+            // (overridden by families with per-sequence rollback state like
+            // Qwen4-Exp, and otherwise delegating to
+            // `rewind_layer_state_decode_appends` for Inkling verify-block
+            // rewind or per-layer `LayerState::rewind_decode_appends`).
+            self.model
+                .rewind_layer_state(id, layers, n)
+                .map_err(|err| {
+                    EngineError::Rewind(format!("decode rewind, sequence {id}: {err}"))
                 })?;
-            }
         } else if self.model.sequence_state_layout().backend == SequenceStateBackend::ModelOwned
             || !self.model.kv_cache_captures_sequence_state()
         {
@@ -593,8 +594,16 @@ impl<M: LanguageModel> Engine<M> {
     /// Mirror a model-owned family's sequence storage into the pool's paged
     /// bookkeeping (a no-op for a pure dense pool and for pool-backed rows).
     pub fn sync_sequence_storage(&mut self, id: SequenceId) {
-        let synced = if self.pool.layer_state(id).is_some() {
-            self.pool.sync_paged_state_with_layer_state(id)
+        let synced = if let Some(layers) = self.pool.layer_state(id) {
+            // Pool-backed layer state (e.g. paged sliding sequences, #3256)
+            // already updates its real `PagedSequenceState` in-place during
+            // `write_prefill` / `append_token`; mirroring `visible_len` back
+            // would truncate sliding layers' logical length down to `window`.
+            if layers.iter().any(crate::cache::LayerState::is_pool_backed) {
+                return;
+            }
+            let lens = self.model.layer_state_paged_lengths(layers);
+            self.pool.sync_paged_state_with_lengths(id, &lens)
         } else {
             self.model.sync_sequence_storage(id, &mut self.pool)
         };

@@ -48,7 +48,7 @@ fn mtp_rotating_buffer_size_matches_upstream_clamp() {
 fn gemma31b_adapter_disables_tree_rounds() {
     let _runtime = crate::initialize_runtime();
     let wrapper = crate::models::gemma4_tests::build_synthetic_wrapper_for_linear_mtp_only();
-    let adapter = Gemma4MtpTargetAdapter::new_with_block_size(&wrapper, None, 4);
+    let adapter = Gemma4MtpTargetAdapter::fallback_with_block_size(&wrapper, 4);
 
     assert!(!adapter.tree_round_is_available());
 }
@@ -57,7 +57,7 @@ fn gemma31b_adapter_disables_tree_rounds() {
 fn gemma31b_adapter_rejects_branched_tree_before_forward() {
     let _runtime = crate::initialize_runtime();
     let wrapper = crate::models::gemma4_tests::build_synthetic_wrapper_for_linear_mtp_only();
-    let adapter = Gemma4MtpTargetAdapter::new_with_block_size(&wrapper, None, 4);
+    let adapter = Gemma4MtpTargetAdapter::fallback_with_block_size(&wrapper, 4);
     let mut tree = mlxcel_core::speculative::mtp::tree::DraftTree::root(1);
     tree.push_child(0, 2);
     tree.push_child(0, 3);
@@ -179,7 +179,9 @@ fn prefill_and_seed_with_offset_reuses_prefix_and_matches_cold_full_prompt() {
 
     // --- Cold: a fresh slot prefills the whole prompt (offset defaults to 0). ---
     let seq_cold = SequenceId::from_raw(51_810);
-    let cold_adapter = Gemma4MtpTargetAdapter::new_with_block_size(&wrapper, Some(seq_cold), 4);
+    let mut cold_state = wrapper.make_layer_state().expect("layer state");
+    let cold_adapter =
+        Gemma4MtpTargetAdapter::for_sequence(&wrapper, seq_cold, Some(&mut cold_state), 4);
     let (bonus_cold, seed_cold, _) =
         cold_adapter.prefill_and_seed(&prompt, &sampler, &[], &logprobs);
 
@@ -187,11 +189,16 @@ fn prefill_and_seed_with_offset_reuses_prefix_and_matches_cold_full_prompt() {
     // APC snapshot restore), then the offset adapter forwards only the suffix. ---
     let seq_adopt = SequenceId::from_raw(51_811);
     let prefix_arr = mlxcel_core::from_slice_i32(&prompt[..offset], &[1, offset as i32]);
-    // `forward_with_sequence_id` resolves the same per-sequence slot the adapter
-    // later reads, and appends the prefix KV at absolute positions `[0..offset)`.
-    let _ = wrapper.forward_with_sequence_id(&prefix_arr, Some(seq_adopt), &mut [], None);
-    let adopt_adapter = Gemma4MtpTargetAdapter::new_with_block_size(&wrapper, Some(seq_adopt), 4)
-        .with_prefill_start_offset(offset);
+    let mut adopt_state = wrapper.make_layer_state().expect("layer state");
+    let _ = wrapper
+        .forward_layer_state(
+            &mlxcel_core::cache::LayerStateForward::tokens(&prefix_arr),
+            &mut [&mut adopt_state],
+        )
+        .expect("prefix prefill");
+    let adopt_adapter =
+        Gemma4MtpTargetAdapter::for_sequence(&wrapper, seq_adopt, Some(&mut adopt_state), 4)
+            .with_prefill_start_offset(offset);
     let (bonus_adopt, seed_adopt, _) =
         adopt_adapter.prefill_and_seed(&prompt, &sampler, &[], &logprobs);
 
@@ -775,12 +782,12 @@ fn run_ragged_vs_b1(
 
     // ---- Standalone B = 1 ground truth ----
     let w_short = build();
-    let a_short = Gemma4MtpTargetAdapter::new(&w_short, None);
+    let a_short = Gemma4MtpTargetAdapter::fallback(&w_short);
     let (b_short, _, _) = a_short.prefill_and_seed(short_row, &sampler, &[], &logprobs);
     let std_short = b1_greedy_extend(&a_short, b_short, eos, max_new, &sampler, &logprobs);
 
     let w_long = build();
-    let a_long = Gemma4MtpTargetAdapter::new(&w_long, None);
+    let a_long = Gemma4MtpTargetAdapter::fallback(&w_long);
     let (b_long, _, _) = a_long.prefill_and_seed(long_row, &sampler, &[], &logprobs);
     let std_long = b1_greedy_extend(&a_long, b_long, eos, max_new, &sampler, &logprobs);
 
@@ -875,7 +882,7 @@ fn ragged_end_to_end_greedy_parity_most_padded_row_hits_eos() {
     // The token the model greedily emits first becomes EOS, so the short row's
     // standalone greedy decode terminates on EOS within budget.
     let w_probe = crate::models::gemma4_tests::build_synthetic_wrapper();
-    let a_probe = Gemma4MtpTargetAdapter::new(&w_probe, None);
+    let a_probe = Gemma4MtpTargetAdapter::fallback(&w_probe);
     let (probe_bonus, _, _) = a_probe.prefill_and_seed(&short_row, &sampler, &[], &logprobs);
     let eos = probe_bonus;
 
@@ -962,7 +969,7 @@ fn ragged_most_padded_row_verify_hidden_has_no_padding_contamination() {
 
         // ---- Standalone B = 1 short row ----
         let w_short = build();
-        let a_short = Gemma4MtpTargetAdapter::new(&w_short, None);
+        let a_short = Gemma4MtpTargetAdapter::fallback(&w_short);
         let (mut b_short, _, _) = a_short.prefill_and_seed(&short_row, &sampler, &[], &logprobs);
         for _ in 0..warmup_rounds {
             let vout = a_short.verify_forward(&[b_short], &sampler, &logprobs);
@@ -1452,7 +1459,7 @@ fn mtp_multi_token_verify_at_window_does_not_panic() {
     let sampler = SamplingConfig::greedy();
     let logprobs = mlxcel_core::sampling::LogprobsConfig::default();
     let w = crate::models::gemma4_tests::build_synthetic_wrapper_with_layer("sliding_attention");
-    let a = Gemma4MtpTargetAdapter::new(&w, None);
+    let a = Gemma4MtpTargetAdapter::fallback(&w);
     let prompt: Vec<i32> = vec![1, 2, 3, 4, 5, 6, 7, 1]; // len 8 == sliding_window
     let (bonus, _seed, _lp) = a.prefill_and_seed(&prompt, &sampler, &[], &logprobs);
     // K = 2 verify block => query_len == 2 > 1, buffered sliding cache at

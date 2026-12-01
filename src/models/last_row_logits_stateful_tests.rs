@@ -18,13 +18,19 @@
 //! `[1, 1, vocab]` logits equal to the full forward's row.
 
 use crate::models::last_row_logits_harness::last_row_case;
+use crate::models::pooled_model::Pooled;
+
+last_row_case!(exaone4_last_row_logits, || {
+    Pooled::new(crate::models::mixed_cache_batched_decode_tests::exaone())
+});
+
+fn pooled_granitemoehybrid()
+-> crate::models::pooled_model::Pooled<crate::models::granitemoehybrid::GraniteMoeHybridModel> {
+    crate::models::pooled_model::Pooled::new(crate::models::granitemoehybrid_tests::batching_model())
+}
 
 last_row_case!(
-    exaone4_last_row_logits,
-    crate::models::mixed_cache_batched_decode_tests::exaone
-);
-last_row_case!(
     granitemoehybrid_last_row_logits,
-    crate::models::granitemoehybrid_tests::batching_model,
+    pooled_granitemoehybrid,
     embeddings
 );

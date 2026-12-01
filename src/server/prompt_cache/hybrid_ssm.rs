@@ -146,6 +146,14 @@ pub const HYBRID_SSM_MODEL_TYPES: &[&str] = &[
     "qwen3_5_moe",
     "qwen3_5_moe_text",
     "granitemoehybrid",
+    // Short-convolution and paired KV+conv hybrids migrated onto
+    // scheduler-owned layer state (#3328).
+    "lfm2",
+    "lfm2_vl",
+    "lfm2-vl",
+    "lfm2_moe",
+    "inkling",
+    "inkling_mm_model",
 ];
 
 /// Architecture-name fragments (matched case-insensitively against entries in
@@ -172,6 +180,8 @@ const HYBRID_SSM_ARCH_FRAGMENTS: &[&str] = &[
     // `Qwen3_5ForConditionalGeneration`, `Qwen3_5MoeForCausalLM`, ...
     "qwen35",
     "granitemoehybrid",
+    "lfm2",
+    "inkling",
 ];
 
 /// Return `true` when `model_type` (a value from `config.json`) corresponds to

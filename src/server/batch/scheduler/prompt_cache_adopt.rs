@@ -138,12 +138,44 @@ impl BatchScheduler {
             /// below can still adopt those.
             TakePath,
         }
-        let backend_is_paged = matches!(self.decode_storage_backend, DecodeStorageBackend::Paged);
+        // Paged sliding sequences are paged whatever the decode storage
+        // setting says (issue #3256).
+        let backend_is_paged = matches!(self.decode_storage_backend, DecodeStorageBackend::Paged)
+            || self.paged_sliding_family();
         let min_prefix = store.min_prefix_tokens().max(1);
         let cache_pool = self.engine.pool_mut();
         // `with_detached` itself returns `None` for a drained shell; the take
         // below then also yields `None` (cold prefill).
         let clone_attempt: Option<PagedCloneOutcome> = entry.with_detached(|set| match set {
+            DetachedKvSet::Paged(paged)
+                if backend_is_paged && paged.clone_eligible() && paged.has_sliding_layers() =>
+            {
+                // The largest block boundary whose sliding windows are all
+                // still held (issue #3256).
+                let block_size = paged.layout().block_size.max(1);
+                let wanted = (matched_len.min(paged.seq_len()) / block_size) * block_size;
+                let adoptable = paged.largest_reusable_prefix(matched_len);
+                if adoptable < min_prefix {
+                    let reason = if wanted >= min_prefix {
+                        PromptCacheRejectReason::SlidingWindowEvicted
+                    } else {
+                        PromptCacheRejectReason::BlockBoundaryFloor
+                    };
+                    return PagedCloneOutcome::Decline(
+                        reason,
+                        format!(
+                            "no sliding-window boundary at or past the minimum prefix {min_prefix} \
+                             (block-floored match {wanted})"
+                        ),
+                    );
+                }
+                match cache_pool.clone_detached_paged_prefix(paged, adoptable) {
+                    Ok(clone) => PagedCloneOutcome::Cloned(Box::new(clone), adoptable),
+                    Err(err) => {
+                        PagedCloneOutcome::Decline(PromptCacheRejectReason::LayoutConstraints, err)
+                    }
+                }
+            }
             DetachedKvSet::Paged(paged) if backend_is_paged && paged.clone_eligible() => {
                 let block_size = paged.layout().block_size.max(1);
                 // Floor BOTH the partial and the whole-entry match to the
@@ -223,9 +255,8 @@ impl BatchScheduler {
         // would corrupt the sequence, so fall through to a cold prefill (and
         // release any paged pins we took).
         let backend_mismatch = matches!(
-            (&detached, self.decode_storage_backend),
-            (DetachedKvSet::Dense(_), DecodeStorageBackend::Paged)
-                | (DetachedKvSet::Paged(_), DecodeStorageBackend::Dense)
+            (&detached, backend_is_paged),
+            (DetachedKvSet::Dense(_), true) | (DetachedKvSet::Paged(_), false)
         );
         if backend_mismatch {
             self.release_unused_detached(detached);

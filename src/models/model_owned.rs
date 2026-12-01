@@ -15,7 +15,9 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
-use mlxcel_core::cache::{KVCacheMode, LayerStateKind, RotatingKVCache, SequenceId};
+use mlxcel_core::cache::{
+    KVCacheMode, LayerState, LayerStateForward, LayerStateKind, RotatingKVCache, SequenceId,
+};
 
 pub(crate) struct ModelOwnedSequenceState<T> {
     internal: RefCell<Vec<T>>,
@@ -131,6 +133,135 @@ impl KvCacheLayerModes {
                 .collect(),
         )
     }
+
+    /// Fresh per-layer scheduler-owned state for `kinds` under the injected
+    /// mode table, routing sliding layers through [`Self::rotating_mode_for_layer`]
+    /// so misaligned `Turbo4Asym` windows fall back to FP16 with one warning.
+    ///
+    /// Used by: `kolibri1`, `mimo_v2_flash`, `gpt_oss`, `ministral3`, `exaone4`,
+    /// `mellum`, `laguna`, `step3p5`, `limite`.
+    pub(crate) fn build_layer_state(&self, kinds: &[LayerStateKind]) -> Vec<LayerState> {
+        kinds
+            .iter()
+            .enumerate()
+            .map(|(layer_idx, kind)| {
+                let mode = match kind {
+                    LayerStateKind::Sliding { window } => {
+                        self.rotating_mode_for_layer(layer_idx, *window)
+                    }
+                    _ => self.mode_for_layer(layer_idx),
+                };
+                LayerState::new(kind, mode)
+            })
+            .collect()
+    }
+
+    /// Whether every sliding layer in `kinds` can be rewound after padded
+    /// prefill (issue #1755). `Turbo4Asym` sliding storage packs V into
+    /// sidecars that `RotatingKVCache::rewind_padded_prefill` cannot unwind.
+    ///
+    /// Used by: `kolibri1`, `mimo_v2_flash`, `gpt_oss`, `ministral3`, `exaone4`,
+    /// `mellum`, `laguna`, `step3p5`, `limite`.
+    pub(crate) fn supports_padded_prefill(&self, kinds: &[LayerStateKind]) -> bool {
+        !kinds.iter().enumerate().any(|(layer_idx, kind)| {
+            matches!(kind, LayerStateKind::Sliding { .. })
+                && kind.stored_mode(self.mode_for_layer(layer_idx)) == Some(KVCacheMode::Turbo4Asym)
+        })
+    }
+}
+
+/// Panic when a `KVCache`-slice entry point on a scheduler-owned wrapper is
+/// called with a scheduler sequence id (ADR 0010).
+///
+/// Used by: `kolibri1`, `muse_glimmer`, `mimo_v2_flash`, `gpt_oss`,
+/// `ministral3`, `exaone4`, `mellum`, `laguna`, `step3p5`, `limite`.
+pub(crate) fn refuse_scheduler_owned_sequence_id(family: &str, seq_id: SequenceId) -> ! {
+    panic!(
+        "{family} state is scheduler-owned: sequence {seq_id} must be forwarded through \
+         forward_layer_state with its pool layer state"
+    )
+}
+
+/// Run an anonymous (`KVCache`-slice) `forward_batched` entry on a
+/// scheduler-owned wrapper that requires sequence ids for multi-row batches:
+/// empty and single-row batches run on the fallback slot, while multi-row
+/// batches panic (ADR 0010, #3325).
+///
+/// Used by: `kolibri1`, `gpt_oss`, `ministral3`, `exaone4`, `mellum`,
+/// `laguna`, `step3p5`, `limite`.
+pub(crate) fn forward_scheduler_owned_anonymous_batch<
+    M: mlxcel_core::generate::LanguageModel + ?Sized,
+>(
+    model: &M,
+    family: &str,
+    input_ids: &mlxcel_core::MlxArray,
+    batch_caches: &mut [&mut [mlxcel_core::layers::KVCache]],
+    mask: Option<&mlxcel_core::MlxArray>,
+) -> mlxcel_core::UniquePtr<mlxcel_core::MlxArray> {
+    match batch_caches {
+        [] => mlxcel_core::zeros(&[0, 1, 1], mlxcel_core::dtype::FLOAT32),
+        [row] => model.forward(input_ids, row, mask),
+        _ => panic!(
+            "{family} state is scheduler-owned: a multi-row batch needs sequence ids \
+             and must be forwarded through forward_layer_state"
+        ),
+    }
+}
+
+/// Rewind the id-less fallback slot after a CLI padded prefill, refusing
+/// `Some(seq_id)` because scheduler sequences are trimmed by the engine over
+/// their pool `LayerState` directly (issue #1755, ADR 0010).
+///
+/// Used by: `kolibri1`, `muse_glimmer`, `mimo_v2_flash`, `gpt_oss`,
+/// `ministral3`, `exaone4`, `mellum`, `laguna`, `step3p5`, `limite`.
+pub(crate) fn trim_fallback_layer_state(
+    family: &str,
+    fallback: &RefCell<Vec<LayerState>>,
+    seq: Option<SequenceId>,
+    excess: i32,
+) -> Result<(), String> {
+    if let Some(seq_id) = seq {
+        return Err(format!(
+            "{family} pad trim: sequence {seq_id} is scheduler-owned and is trimmed through \
+             its layer state"
+        ));
+    }
+    if excess <= 0 {
+        return Ok(());
+    }
+    for (layer_idx, layer) in fallback.borrow_mut().iter_mut().enumerate() {
+        layer
+            .rewind_padded_prefill(excess)
+            .map_err(|err| format!("{family} pad trim, layer {layer_idx}: {err}"))?;
+    }
+    Ok(())
+}
+
+/// Validate input rank/batch/layer counts for `LanguageModel::forward_layer_state`
+/// and return the input shape.
+///
+/// Used by: `kolibri1`, `muse_glimmer`, `mimo_v2_flash`, `gpt_oss`,
+/// `ministral3`, `exaone4`, `mellum`, `laguna`, `step3p5`, `limite`.
+pub(crate) fn validate_layer_state_forward(
+    family: &str,
+    n_layers: usize,
+    request: &LayerStateForward<'_>,
+    rows: &[&mut [LayerState]],
+) -> Result<Vec<i32>, String> {
+    let shape = mlxcel_core::array_shape(request.input_ids);
+    if shape.len() != 2 || shape[0] as usize != rows.len() {
+        return Err(format!(
+            "{family} forward: input shape {shape:?} does not match {} state rows",
+            rows.len()
+        ));
+    }
+    if let Some(row) = rows.iter().position(|row| row.len() != n_layers) {
+        return Err(format!(
+            "{family} forward: row {row} holds {} layers of state, the model has {n_layers}",
+            rows[row].len()
+        ));
+    }
+    Ok(shape)
 }
 
 impl Default for KvCacheLayerModes {

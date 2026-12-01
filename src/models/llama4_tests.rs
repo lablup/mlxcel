@@ -124,6 +124,7 @@ mod snapshot_prompt_cache {
     const SEQ_BASE: u64 = 1_335_000;
 
     use super::super::{Llama4Cache, Llama4CxxModel, Llama4Wrapper, TextArgs};
+    use crate::models::pooled_model::Pooled;
     use mlxcel_core::cache::{KVCacheMode, SequenceId};
     use mlxcel_core::generate::{LanguageModel, ModelStateSnapshot};
     use mlxcel_core::layers::{ChunkedKVCache, KVCache};
@@ -254,16 +255,24 @@ mod snapshot_prompt_cache {
         w
     }
 
-    pub(super) fn build_wrapper() -> Llama4Wrapper {
+    pub(super) fn build_wrapper() -> Pooled<Llama4Wrapper> {
         build_wrapper_with_layers(LAYERS)
     }
 
-    fn build_wrapper_with_layers(layers: usize) -> Llama4Wrapper {
-        let args = synthetic_args(layers);
-        let weights = synthetic_weights(layers);
+    pub(crate) fn build_raw_wrapper() -> Llama4Wrapper {
+        let args = synthetic_args(LAYERS);
+        let weights = synthetic_weights(LAYERS);
         Llama4Wrapper::new(
             Llama4CxxModel::from_weights(&weights, &args).expect("synthetic Llama 4 must load"),
         )
+    }
+
+    fn build_wrapper_with_layers(layers: usize) -> Pooled<Llama4Wrapper> {
+        let args = synthetic_args(layers);
+        let weights = synthetic_weights(layers);
+        Pooled::new(Llama4Wrapper::new(
+            Llama4CxxModel::from_weights(&weights, &args).expect("synthetic Llama 4 must load"),
+        ))
     }
 
     fn kv(start: i32, n: i32, base: f32) -> UniquePtr<MlxArray> {
@@ -291,13 +300,13 @@ mod snapshot_prompt_cache {
         range.map(|i| i.rem_euclid(VOCAB - 1) + 1).collect()
     }
 
-    pub(super) fn prefill(wrapper: &Llama4Wrapper, seq: SequenceId, tokens: &[i32]) {
+    pub(super) fn prefill(wrapper: &Pooled<Llama4Wrapper>, seq: SequenceId, tokens: &[i32]) {
         wrapper.prepare_sequence_state(seq);
         let prompt = mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32]);
         let _ = wrapper.forward_with_sequence_id(&prompt, Some(seq), &mut [], None);
     }
 
-    pub(super) fn decode(wrapper: &Llama4Wrapper, seq: SequenceId, token: i32) -> Vec<f32> {
+    pub(super) fn decode(wrapper: &Pooled<Llama4Wrapper>, seq: SequenceId, token: i32) -> Vec<f32> {
         let input = mlxcel_core::from_slice_i32(&[token], &[1, 1]);
         let logits = wrapper.forward_with_sequence_id(&input, Some(seq), &mut [], None);
         to_vec_f32(logits.as_ref().expect("logits"))
@@ -833,3 +842,8 @@ mod batched_decode_entry {
         }
     }
 }
+
+pub(crate) use snapshot_prompt_cache::build_raw_wrapper as synthetic_llama4_wrapper;
+
+#[path = "llama4_layer_state_tests.rs"]
+mod layer_state_tests;

@@ -137,6 +137,7 @@ mod tests {
     /// bf16 tensor, and this test fails loudly if either rule changes.
     #[test]
     fn mixed_bf16_f32_promotion_follows_the_build() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let x = rand(1, &[2, 16]);
         let w = bf16(&rand(2, &[16, 16]));
         let g = bf16(&rand(3, &[16]));
@@ -165,6 +166,7 @@ mod tests {
 
     #[test]
     fn precast_matmul_and_addmm_match_the_promoted_graph() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let w = bf16(&rand(1, &[48, 64]));
         let b = bf16(&rand(2, &[48]));
         let w32 = f32_of(&w);
@@ -189,6 +191,7 @@ mod tests {
 
     #[test]
     fn precast_conv_and_layer_norm_match_the_promoted_graph() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let x = rand(9, &[1, 12, 16]);
         for (shape, groups) in [([32, 1, 16], 1), ([16, 9, 1], 16)] {
             let w = bf16(&rand(10, &shape));
@@ -212,6 +215,7 @@ mod tests {
 
     #[test]
     fn promoted_subset_filters_by_prefix_and_predicate() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let mut w = WeightMap::new();
         w.insert("a.proj.weight".into(), bf16(&rand(1, &[2, 2])));
         w.insert("a.norm.weight".into(), bf16(&rand(2, &[2])));

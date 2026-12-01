@@ -27,12 +27,12 @@
 //! loader and the model-owned mixed cache.
 
 use crate::models::limite_layers::{
-    AttnGate, Cache, Lambdas, LimiteAttention, LimiteLayer, LimiteMlp, MuddWay, PartialRope,
-    ValueEmbed, Xsa, fold, mudd_combine, positions_from_offset, positions_from_offsets, rms_norm,
+    AttnGate, Lambdas, LimiteAttention, LimiteLayer, LimiteMlp, MuddWay, PartialRope, ValueEmbed,
+    Xsa, fold, mudd_combine, positions_from_offset, positions_from_offsets, rms_norm,
 };
 use crate::models::model_owned::KvCacheLayerModes;
-use mlxcel_core::cache::KVCacheMode;
-use mlxcel_core::layers::{KVCache, Linear, RotatingKVCache, UnifiedEmbedding};
+use mlxcel_core::cache::{KVCacheMode, LayerState, LayerStateKind};
+use mlxcel_core::layers::{Linear, UnifiedEmbedding};
 use mlxcel_core::utils::{
     PrefillAttention, SlidingPrefillKeys, prefill_causal_mask, prefill_sliding_window_mask,
 };
@@ -362,12 +362,25 @@ impl LimiteModel {
         (x, ve)
     }
 
+    pub(crate) fn layer_kinds(&self) -> Vec<LayerStateKind> {
+        self.layers
+            .iter()
+            .map(|layer| {
+                if layer.attn.is_global {
+                    LayerStateKind::Full
+                } else {
+                    LayerStateKind::sliding(self.sliding_keys)
+                }
+            })
+            .collect()
+    }
+
     /// Single-row forward over `caches`, projecting every position
     /// (`row == None`) or only `row` (the prefill's sampled row, #3070).
     pub(crate) fn forward_rows(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Cache],
+        caches: &mut [LayerState],
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(input_ids);
@@ -414,13 +427,13 @@ impl LimiteModel {
     fn forward_batched_decode(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Vec<Cache>],
+        caches: &mut [&mut [LayerState]],
     ) -> UniquePtr<MlxArray> {
         let offsets: Vec<i32> = caches.iter().map(|row| row[0].offset()).collect();
         let rope = self.rope.tables(&positions_from_offsets(&offsets));
         let (x, ve) = self.embed(input_ids);
         let h = self.decode_stack(x, |i, layer, attn_in| {
-            let mut rows: Vec<&mut Cache> = caches.iter_mut().map(|row| &mut row[i]).collect();
+            let mut rows: Vec<&mut LayerState> = caches.iter_mut().map(|row| &mut row[i]).collect();
             layer
                 .attn
                 .forward_batched_decode(attn_in, ve.as_deref(), &rope, &mut rows)
@@ -428,23 +441,19 @@ impl LimiteModel {
         self.head(h, None)
     }
 
-    /// Per-layer caches in the resolved KV cache modes; `None` keeps FP16.
-    pub(crate) fn make_caches_with_modes(&self, modes: Option<&KvCacheLayerModes>) -> Vec<Cache> {
-        self.layers
-            .iter()
-            .enumerate()
-            .map(|(i, layer)| {
-                if layer.attn.is_global {
-                    let mode = modes.map_or(KVCacheMode::Fp16, |m| m.mode_for_layer(i));
-                    Cache::Standard(KVCache::new_with_mode(mode))
-                } else {
-                    let window = self.sliding_keys;
-                    let mode =
-                        modes.map_or(KVCacheMode::Fp16, |m| m.rotating_mode_for_layer(i, window));
-                    Cache::Rotating(RotatingKVCache::new_with_mode(window, mode))
-                }
-            })
-            .collect()
+    /// Per-layer state in the resolved KV cache modes; `None` keeps FP16.
+    pub(crate) fn make_caches_with_modes(
+        &self,
+        modes: Option<&KvCacheLayerModes>,
+    ) -> Vec<LayerState> {
+        match modes {
+            Some(modes) => modes.build_layer_state(&self.layer_kinds()),
+            None => self
+                .layer_kinds()
+                .into_iter()
+                .map(|kind| LayerState::new(&kind, KVCacheMode::Fp16))
+                .collect(),
+        }
     }
 }
 

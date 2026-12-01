@@ -19,6 +19,24 @@
 use super::SequenceId;
 use crate::ffi::MlxArray;
 
+/// Shape and geometry parameters needed to validate and trim a Qwen4-Exp
+/// snapshot or checkpoint on the generic scheduler-owned path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Qwen4ExpSnapshotConfig {
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub indexer_head_dim: usize,
+    pub indexer_compress_ratio: usize,
+    pub indexer_block_topk: usize,
+    pub linear_num_value_heads: usize,
+    pub linear_value_head_dim: usize,
+    pub linear_key_head_dim: usize,
+    pub linear_num_key_heads: usize,
+    pub linear_conv_kernel_dim: usize,
+    pub ple_conv_kernel_size: usize,
+    pub ngram_size: usize,
+}
+
 /// How a family's per-layer state is named inside a
 /// [`crate::generate::ModelStateSnapshot`]. The encodings predate scheduler
 /// ownership, and stored snapshots must stay readable, so the generic
@@ -31,10 +49,44 @@ pub enum LayerStateEncoding {
         standard: &'static str,
         rotating: &'static str,
     },
+    /// `layer{i}.{standard}.*` for a full layer and `layer{i}.{chunked}.*`
+    /// for a chunked one, each with its own offset and chunk scalars.
+    Chunked {
+        standard: &'static str,
+        chunked: &'static str,
+    },
     /// `layer{i}.attention.{mode,keys,values}` for a full layer and
     /// `layer{i}.linear.{slot}` for a recurrent one; every offset is the
     /// snapshot's token length.
     Hybrid,
+    /// `qwen4_exp` snapshot encoding: top-level `layers`, per-layer `kind`,
+    /// `conv_state`/`state_cache`/`ple.{conv_state,contexts}` on linear layers,
+    /// and `kv.*` + `qsa.{raw_keys,positions,block_keys}` on attention layers.
+    Qwen4Exp(Qwen4ExpSnapshotConfig),
+    /// Parameterized recurrent / SSM / convolution hybrid encoding:
+    /// - `attention`: segment for `Full` KV (`"attention"` or `"attn"`), or
+    ///   `None` for pure-recurrent families.
+    /// - `attention_modes`: when `true`, attention layers serialize via
+    ///   `hybrid_snapshot` (`{prefix}.{attention}.{mode,keys,values}` +
+    ///   quantized sidecars); when `false`, plain FP16
+    ///   `{prefix}.{attention}.{keys,values}`.
+    /// - `rotating`: segment for `Sliding` rotating KV (`kv_snapshot` under
+    ///   `{prefix}.{rotating}.*`).
+    /// - `recurrent`: optional segment for `Recurrent` slots (`Some("mamba")`,
+    ///   `Some("conv")`, `Some("recurrent")`, or `None` for `{prefix}.{slot}`).
+    /// - `skip_empty_index`: when `true`, `Empty` layers are skipped when
+    ///   numbering `layer{idx}` (Nemotron-H).
+    RecurrentHybrid {
+        attention: Option<&'static str>,
+        attention_modes: bool,
+        rotating: Option<&'static str>,
+        recurrent: Option<&'static str>,
+        skip_empty_index: bool,
+    },
+    /// Paired live-window FP16 KV and recurrent slots per layer (Inkling):
+    /// `layer{i}.{keys,values,offset}` via `visible_state` /
+    /// `restore_fp16_live_window`, plus `layer{i}.{slot}`.
+    LiveWindowAndRecurrent,
 }
 
 /// The snapshot vocabulary of a scheduler-owned family.
