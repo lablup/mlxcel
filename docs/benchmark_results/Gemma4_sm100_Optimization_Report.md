@@ -237,6 +237,21 @@ Two defects showed up on the way, and both generalise beyond this model:
 
 Greedy output with W4A4 forced from 2 rows is coherent for all 8 prompts and identical to the W4A16 arm for 2; the others first differ at tokens 5 to 25, earlier than any W4A16-preserving step, because every prompt token's MLP input is now 4-bit. Whether that costs quality needs a teacher-forced measurement; until one is recorded here, W4A4 stays off by default.
 
+## Step 8: multi-row GEMV up to 32 rows for server batched decode
+
+nsys over 25 s of the server decoding 8 concurrent requests showed the GPU busy 25% of the time. Of the kernel time, 55% was `qmm_sm80_kernel` at 212.6 us per call: a batched decode step folds its rows into M = 8, which is not below the `qmv_below` cutoff of 8, so the MLP went to the Ampere-style GEMM. The host side spent 3.45 s in 43169 `cudaFree` calls and 2.93 s in `cudaGraphExecUpdate`.
+
+`fp_qmv_tc_multi` now carries up to four groups of eight B columns that share each dequantized A fragment, so 2 to 32 rows read and unpack the weights once. `QuantizedMatmul::eval_gpu` sends NVFP4 calls with 2 to 32 rows on compute capability 10.x to it ahead of the other paths, and the dequantize + cuBLASLt path now starts at 33 rows (`MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS` default 33). The probe confirms every row count from 1 to 32 at 1.66e-3 relative error, with each row bit-identical to the same row launched alone.
+
+| mlxcel-server, `--parallel 32 --ctx-size 65536` | c=1 | c=8 | c=32 |
+|-------------------------------------------------|-----|-----|------|
+| TPOT before | 22.54 ms | 74.89 ms | 187.55 ms |
+| TPOT after | 23.10 ms | **50.27 ms** | **144.02 ms** |
+| Output tok/s before | 42.1 | 99.5 | 153.0 |
+| Output tok/s after | 41.1 | **142.9** | **191.9** |
+
+The remaining gap to vLLM and SGLang (8 to 10 ms TPOT at the same concurrency) is host time: synchronous frees and per-step graph updates.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -266,7 +281,9 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Prefill `ternary_g_nd` (11% of a 2048-token prefill) | open |
 | Reduced-precision attention projections and `lm_head` (over half the decode bytes) | open; changes numerics |
 | Arch-specific builds (`100a`, `103a`); B300 compile check | partly done: `fp_qmv.cu` and `fp_quantize.cu` already get the arch-specific image |
-| Server batched decode: cost grows almost linearly with the batch (22.5 / 74.9 / 187.6 ms per step at 1 / 8 / 32 rows) | next; the largest gap to vLLM and SGLang |
+| Server batched decode: MLP rows 9 to 32 fell to qmm_sm80 | done, Step 8 (TPOT at c=8 74.9 to 50.3 ms) |
+| Server batched decode host time: `cudaFree` and per-step `cudaGraphExecUpdate` with the GPU 25% busy | next; the largest remaining gap to vLLM and SGLang |
+| tcgen05 `kind::f8f6f4` GEMV (FP4 weights expanded inside the tensor core, FP8 activations, W4A8) | planned; changes numerics, measured with the logit trace |
 | Server single-stream decode 22.5 ms against 12.0 ms on the engine path | next |
 | Paged KV slab sized as full attention at the slot window in fp16; sliding layers and FP8 KV not used; `auto` budget unrelated to free memory | open |
 | Teacher-forced logit trace for Gemma 4 | usable; an apparent defect turned out to be the instruction-tuned checkpoints' high loss on raw text (see Step 2 validation) |

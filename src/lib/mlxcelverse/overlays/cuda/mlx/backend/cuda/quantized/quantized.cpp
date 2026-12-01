@@ -58,6 +58,14 @@ void mlxcel_nvfp4_tensor_amax(
     array& amax,
     array& unit,
     cu::CommandEncoder& encoder);
+bool fp_qmv_tc_rows(
+    const array& x,
+    const array& w,
+    const array& scales,
+    array& out,
+    int bits,
+    int group_size,
+    cu::CommandEncoder& encoder);
 
 namespace {
 
@@ -244,6 +252,15 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   int K = x.shape(-1);
   int B = out.size() / M / N;
 
+  // [mlxcel] 2 to 32 NVFP4 rows on compute capability 10.x (speculative
+  // verify blocks, batched decode): the multi-row tensor-core kernel reads the
+  // weight once for every row, where qmm_sm80 took about 212 us for an 8-row
+  // Gemma 4 31B MLP projection in the server's batched decode.
+  if (mode_ == QuantizationMode::Nvfp4 && inputs.size() == 3 && transpose_ &&
+      fp_qmv_tc_rows(x, w, scales, out, bits_, group_size_, encoder)) {
+    return;
+  }
+
   // [mlxcel] Opt-in W4A4 NVFP4 prefill on compute capability 10.x
   // (MLXCEL_NVFP4_W4A4_PREFILL=1): quantize the activations to NVFP4 with a
   // per-call tensor amax, swizzle both scale planes into cuBLASLt's tiled
@@ -261,7 +278,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     static const int w4a4_min_rows = [] {
       const char* e = std::getenv("MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS");
       if (!e || !*e) {
-        return 64;
+        return 33;
       }
       return std::atoi(e);
     }();
@@ -334,14 +351,14 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // B200 it ran Gemma 4 31B's 2048 x 21504 x 5376 MLP projection in 1.72 ms
   // (about 275 TFLOPS). e2m1 times an e4m3 block scale is exact in bf16 and
   // f16, so the GEMM sees the same weights qmm_sm80 multiplies. Applied from
-  // MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS input rows (default 64, 0 disables) to
+  // MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS input rows (default 33, 0 disables; up to 32 rows take the multi-row matrix-vector kernel) to
   // a 2D transposed weight without a global scale; smaller row counts keep the
   // matrix-vector kernels.
   {
     static const int min_rows = [] {
       const char* e = std::getenv("MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS");
       if (!e || !*e) {
-        return 64;
+        return 33;
       }
       return std::atoi(e);
     }();

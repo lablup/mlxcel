@@ -77,7 +77,18 @@ fn main() {
             mlxcel_core::eval(&num);
             mlxcel_core::eval(&den);
             let rel = (mlxcel_core::item_f32(&num) / mlxcel_core::item_f32(&den)).sqrt();
-            println!("N={n} K={k} rows={rows}: relative error {rel:.3e}");
+            // Row-invariance: the last row computed alone against its row in the batch.
+            let last = mlxcel_core::slice(&x, &[0, rows - 1, 0], &[1, rows, k]);
+            let alone = unsafe {
+                mlxcel_core::quantized_matmul(&last, &w, &s, std::ptr::null(), true, 16, 4, "nvfp4")
+            };
+            let in_batch = mlxcel_core::slice(&y, &[0, rows - 1, 0], &[1, rows, n]);
+            let same = mlxcel_core::array_equal(&alone, &in_batch, false);
+            mlxcel_core::eval(&same);
+            let same = mlxcel_core::item_bool(&same);
+            println!(
+                "N={n} K={k} rows={rows}: relative error {rel:.3e}, last row bit-identical alone: {same}"
+            );
         }
     }
 }
