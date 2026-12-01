@@ -29,7 +29,8 @@ struct Reference {
 #[test]
 #[ignore = "requires the Unlimited-OCR-2-4bit checkpoint"]
 fn unlimited_ocr2_cli_matches_first_128_reference_tokens() {
-    let model = common::repo_model_dir("Unlimited-OCR-2-4bit");
+    // The GB10 model store keeps lowercase names; the Hub id is mixed case.
+    let model = common::repo_model_dir_any(&["unlimited-ocr-2-4bit", "Unlimited-OCR-2-4bit"]);
     if !model.exists() {
         eprintln!("Skipping: {} not found", model.display());
         return;
