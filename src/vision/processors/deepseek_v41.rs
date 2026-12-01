@@ -35,9 +35,28 @@ use mlxcel_core::{MlxArray, UniquePtr};
 /// Padding colour of `ImageOps.pad`, before normalization.
 const GRAY: u8 = 127;
 
-/// Integer ceiling division (the toolchain predates `div_ceil`).
+/// Upper bound on the patch edge. The published tower uses 14; anything near
+/// this only exists to bound the cell geometry a config can request.
+pub const MAX_PATCH_SIZE: i32 = 1024;
+
+/// Upper bound on the Aligner downsample ratio (published value: 3). Together
+/// with [`MAX_PATCH_SIZE`] this keeps `patch * downsample`, and the pixel
+/// sizes derived from it, well inside `i32`.
+pub const MAX_DOWNSAMPLE_RATIO: i32 = 64;
+
+/// Upper bound on the per-image span budget. The published config uses 1024;
+/// the cap keeps the worst-case canvas (`tokens * cell^2` pixels) finite even
+/// when a checkpoint ships an absurd `vision_max_image_tokens`.
+pub const MAX_IMAGE_TOKENS: i64 = 16_384;
+
+/// Upper bound on `vision_min_pixels` (16384 x 16384). The upscale target is a
+/// pure sizing step, so an unbounded value only feeds the closed-form shrink.
+pub const MAX_MIN_PIXELS: i64 = 268_435_456;
+
+/// Integer ceiling division (the toolchain predates `div_ceil`). Saturating so
+/// an extreme caller-supplied dimension cannot overflow the addition.
 fn ceil_div(value: i64, divisor: i64) -> i64 {
-    (value + divisor - 1) / divisor
+    value.saturating_add(divisor - 1) / divisor
 }
 
 /// Resize plan for one image: the LLM span grid plus the pixel size it came
@@ -72,18 +91,30 @@ impl ImageSpanType {
     }
 }
 
-/// Number of prompt positions an image span occupies.
+/// Number of prompt positions an image span occupies, computed in `i64` and
+/// saturated to `i32`, so an out-of-contract grid cannot wrap into a bogus
+/// (possibly negative) span length.
 pub fn num_image_tokens(n_llm_h: i32, n_llm_w: i32) -> i32 {
-    n_llm_h * (n_llm_w + 1) + 2
+    i32::try_from(num_image_tokens_i64(n_llm_h, n_llm_w)).unwrap_or(i32::MAX)
+}
+
+fn num_image_tokens_i64(n_llm_h: i32, n_llm_w: i32) -> i64 {
+    let h = i64::from(n_llm_h.max(0));
+    let w = i64::from(n_llm_w.max(0));
+    h.saturating_mul(w.saturating_add(1)).saturating_add(2)
 }
 
 /// Default span layout: the Aligner grid in reading order, one `IMAGE_NEW_LINE`
 /// per row, framed by `IMAGE_START` and `IMAGE_END`.
 pub fn image_token_types(n_llm_h: i32, n_llm_w: i32) -> Vec<ImageSpanType> {
-    let mut types = Vec::with_capacity(num_image_tokens(n_llm_h, n_llm_w) as usize);
+    let (rows, cols) = (n_llm_h.max(0), n_llm_w.max(0));
+    let capacity = usize::try_from(num_image_tokens_i64(rows, cols)).unwrap_or(0);
+    // A validated plan bounds the span; the clamp only keeps an out-of-contract
+    // grid from reserving an unbounded vector up front.
+    let mut types = Vec::with_capacity(capacity.min(1_048_576));
     types.push(ImageSpanType::Start);
-    for _ in 0..n_llm_h {
-        types.extend(std::iter::repeat_n(ImageSpanType::Image, n_llm_w as usize));
+    for _ in 0..rows {
+        types.extend(std::iter::repeat_n(ImageSpanType::Image, cols as usize));
         types.push(ImageSpanType::NewLine);
     }
     types.push(ImageSpanType::End);
@@ -105,6 +136,13 @@ impl PreparedImage {
     pub fn span_len(&self) -> i32 {
         num_image_tokens(self.n_llm_h, self.n_llm_w)
     }
+}
+
+/// Keep a planned edge inside `i32` without wrapping to a negative value. The
+/// validated config bounds make this a no-op for real configs; an
+/// out-of-contract value collapses to zero rather than a huge allocation.
+fn clamp_dimension(value: i64) -> i32 {
+    i32::try_from(value).unwrap_or(0)
 }
 
 /// DeepSeek-V4.1 image processor.
@@ -135,14 +173,41 @@ impl DeepSeekV41Processor {
         if self.patch_size <= 0 || self.downsample_ratio <= 0 {
             return Err("DeepSeek-V4.1 patch size and downsample ratio must be positive".into());
         }
-        if self.max_image_tokens < 3 {
+        if self.patch_size > MAX_PATCH_SIZE {
             return Err(format!(
-                "DeepSeek-V4.1 vision_max_image_tokens must be at least 3, got {}",
+                "DeepSeek-V4.1 patch size {} exceeds the supported maximum {}",
+                self.patch_size, MAX_PATCH_SIZE
+            ));
+        }
+        if self.downsample_ratio > MAX_DOWNSAMPLE_RATIO {
+            return Err(format!(
+                "DeepSeek-V4.1 downsample ratio {} exceeds the supported maximum {}",
+                self.downsample_ratio, MAX_DOWNSAMPLE_RATIO
+            ));
+        }
+        // The smallest Aligner grid is 1x1, which already reserves
+        // `1 * (1 + 1) + 2 = 4` positions; a smaller budget can only produce a
+        // zero-edge canvas.
+        if self.max_image_tokens < 4 {
+            return Err(format!(
+                "DeepSeek-V4.1 vision_max_image_tokens must be at least 4, got {}",
                 self.max_image_tokens
+            ));
+        }
+        if self.max_image_tokens > MAX_IMAGE_TOKENS {
+            return Err(format!(
+                "DeepSeek-V4.1 vision_max_image_tokens {} exceeds the supported maximum {}",
+                self.max_image_tokens, MAX_IMAGE_TOKENS
             ));
         }
         if self.min_pixels < 0 {
             return Err("DeepSeek-V4.1 vision_min_pixels must be non-negative".into());
+        }
+        if self.min_pixels > MAX_MIN_PIXELS {
+            return Err(format!(
+                "DeepSeek-V4.1 vision_min_pixels {} exceeds the supported maximum {}",
+                self.min_pixels, MAX_MIN_PIXELS
+            ));
         }
         if let Some(ratio) = self.max_wh_ratio
             && !(ratio.is_finite() && ratio > 0.0)
@@ -156,34 +221,39 @@ impl DeepSeekV41Processor {
 
     /// Cell size in pixels: one Aligner output position covers this many.
     fn cell(&self) -> i64 {
-        (self.patch_size * self.downsample_ratio) as i64
+        let patch = i64::from(self.patch_size.max(1));
+        let downsample = i64::from(self.downsample_ratio.max(1));
+        patch * downsample
     }
 
     /// Token grid the Aligner produces from a patch grid of this pixel size.
     /// Rounds up: a partial trailing block is zero-padded, not dropped.
     fn llm_grid(&self, best_h: i64, best_w: i64) -> (i32, i32) {
-        let p = self.patch_size as i64;
-        let r = self.downsample_ratio as i64;
-        let h = ceil_div(best_h / p, r) as i32;
-        let w = ceil_div(best_w / p, r) as i32;
+        let p = i64::from(self.patch_size.max(1));
+        let r = i64::from(self.downsample_ratio.max(1));
+        let h = i32::try_from(ceil_div(best_h.max(0) / p, r)).unwrap_or(i32::MAX);
+        let w = i32::try_from(ceil_div(best_w.max(0) / p, r)).unwrap_or(i32::MAX);
         (h, w)
     }
 
     /// Largest aspect-preserving pixel size whose token grid still fits in
     /// `max_image_tokens`.
     fn solve_resize_ratio(&self, height: i64, width: i64) -> (i64, i64) {
-        let max_n = self.max_image_tokens as f64;
+        let height = height.max(1);
+        let width = width.max(1);
+        let max_tokens = self.max_image_tokens.max(4);
+        let max_n = max_tokens as f64;
         let r = height as f64 / width as f64;
         let max_w_float = ((max_n - 2.0) / r + 0.25).sqrt() - 0.5;
         let max_h_float = max_w_float * r;
         let cell = self.cell();
         if max_w_float < 1.0 {
-            return ((self.max_image_tokens - 2) / 2 * cell, cell);
+            return ((max_tokens - 2) / 2 * cell, cell);
         }
         if max_h_float < 1.0 {
-            return (cell, (self.max_image_tokens - 3) * cell);
+            return (cell, (max_tokens - 3) * cell);
         }
-        let p = self.patch_size as f64;
+        let p = self.patch_size.max(1) as f64;
         let beta = (max_w_float.floor() * cell as f64 / width as f64)
             .min(max_h_float.floor() * cell as f64 / height as f64);
         (
@@ -194,18 +264,19 @@ impl DeepSeekV41Processor {
 
     /// Shrink the pixel size until the image costs at most `max_image_tokens`.
     fn safe_resize(&self, height: i64, width: i64, best_h: i64, best_w: i64) -> ImageGrid {
+        let max_tokens = self.max_image_tokens.max(4);
         let (n_llm_h, n_llm_w) = self.llm_grid(best_h, best_w);
-        if i64::from(num_image_tokens(n_llm_h, n_llm_w)) <= self.max_image_tokens {
+        if num_image_tokens_i64(n_llm_h, n_llm_w) <= max_tokens {
             return ImageGrid {
                 n_llm_h,
                 n_llm_w,
-                best_w: best_w as i32,
-                best_h: best_h as i32,
+                best_w: clamp_dimension(best_w),
+                best_h: clamp_dimension(best_h),
             };
         }
         let (mut best_h, mut best_w) = self.solve_resize_ratio(height, width);
         let (mut n_llm_h, mut n_llm_w) = self.llm_grid(best_h, best_w);
-        if i64::from(num_image_tokens(n_llm_h, n_llm_w)) > self.max_image_tokens {
+        if num_image_tokens_i64(n_llm_h, n_llm_w) > max_tokens {
             // The closed form assumes the reference's cell geometry; an
             // out-of-contract config (a tiny `max_image_tokens` combined with a
             // huge aspect ratio) can still overshoot. One cell always fits.
@@ -216,8 +287,8 @@ impl DeepSeekV41Processor {
         ImageGrid {
             n_llm_h,
             n_llm_w,
-            best_w: best_w as i32,
-            best_h: best_h as i32,
+            best_w: clamp_dimension(best_w),
+            best_h: clamp_dimension(best_h),
         }
     }
 
@@ -226,7 +297,7 @@ impl DeepSeekV41Processor {
     pub fn plan(&self, width: i32, height: i32) -> ImageGrid {
         let mut width = i64::from(width);
         let mut height = i64::from(height);
-        let p = i64::from(self.patch_size);
+        let p = i64::from(self.patch_size.max(1));
         if let Some(max_wh) = self.max_wh_ratio
             && (width as f64) > height as f64 * max_wh
         {
@@ -245,6 +316,13 @@ impl DeepSeekV41Processor {
     /// Resize preserving aspect to fit `(tw, th)`, then centre-pad with gray to
     /// exactly `tw x th` (`ImageOps.pad`).
     fn pad_to(&self, rgb: &RgbImage, tw: i32, th: i32) -> RgbImage {
+        let (tw, th) = (tw.max(0), th.max(0));
+        // `image::imageops::resize` cannot sample an empty source and a
+        // zero-edge target needs no resize; both are unreachable from a decoded
+        // image, but this keeps a malformed plan from panicking.
+        if tw == 0 || th == 0 || rgb.width() == 0 || rgb.height() == 0 {
+            return RgbImage::new(tw as u32, th as u32);
+        }
         let (w, h) = (rgb.width(), rgb.height());
         let scale = (tw as f64 / w as f64).min(th as f64 / h as f64);
         let new_w = ((w as f64 * scale).round() as u32).max(1);
@@ -263,8 +341,16 @@ impl DeepSeekV41Processor {
     /// reference gets from `reshape(3, n_vit_h, p, n_vit_w, p)
     /// .transpose(1, 3, 0, 2, 4)`.
     fn normalize_patchify(rgb: &RgbImage, p: i32, n_vit_h: i32, n_vit_w: i32) -> Vec<f32> {
-        let p = p as u32;
-        let mut out = Vec::with_capacity((n_vit_h * n_vit_w * 3 * (p * p) as i32) as usize);
+        let (n_vit_h, n_vit_w) = (n_vit_h.max(0), n_vit_w.max(0));
+        let p = p.max(1) as u32;
+        let capacity = usize::try_from(
+            i64::from(n_vit_h)
+                .saturating_mul(i64::from(n_vit_w))
+                .saturating_mul(3)
+                .saturating_mul(i64::from(p).saturating_mul(i64::from(p))),
+        )
+        .unwrap_or(0);
+        let mut out = Vec::with_capacity(capacity);
         for py in 0..n_vit_h as u32 {
             for px in 0..n_vit_w as u32 {
                 for channel in 0..3u32 {
@@ -286,7 +372,7 @@ impl DeepSeekV41Processor {
     pub fn prepare(&self, image: &image::DynamicImage) -> PreparedImage {
         let rgb = image.to_rgb8();
         let grid = self.plan(rgb.width() as i32, rgb.height() as i32);
-        let p = self.patch_size;
+        let p = self.patch_size.max(1);
         let n_vit_h = grid.best_h / p;
         let n_vit_w = grid.best_w / p;
         let resized = match self.max_wh_ratio {

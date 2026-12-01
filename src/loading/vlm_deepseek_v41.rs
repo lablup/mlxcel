@@ -71,13 +71,13 @@ pub(crate) fn load_deepseek_v41_vlm(model_path: &Path) -> Result<LoadedModel> {
     let vision_config = args.vision_config();
     let processor = args.image_processor();
     processor.validate().map_err(anyhow::Error::msg)?;
-    let vision_tower = DeepSeekV41Vit::from_weights(&sanitized, &vision_config)
-        .map_err(|e| anyhow::anyhow!("Failed to load the DeepSeek-V4.1 ViT: {e}"))?;
-    let aligner = DeepSeekV41Aligner::from_weights(&sanitized, &vision_config)
-        .map_err(|e| anyhow::anyhow!("Failed to load the DeepSeek-V4.1 Aligner: {e}"))?;
-
     let n_embed =
         i32::try_from(args.hidden_size).context("DeepSeek-V4.1 hidden_size does not fit in i32")?;
+    let vision_tower = DeepSeekV41Vit::from_weights(&sanitized, &vision_config)
+        .map_err(|e| anyhow::anyhow!("Failed to load the DeepSeek-V4.1 ViT: {e}"))?;
+    let aligner = DeepSeekV41Aligner::from_weights(&sanitized, &vision_config, n_embed)
+        .map_err(|e| anyhow::anyhow!("Failed to load the DeepSeek-V4.1 Aligner: {e}"))?;
+
     let shape = [n_embed];
     let image_start = vision::weights::load_dense_param(&sanitized, "image_start", &shape, None)
         .map_err(anyhow::Error::msg)?;

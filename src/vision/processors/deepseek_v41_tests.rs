@@ -19,7 +19,10 @@
 //! defaults (`patch_size = 14`, `downsample_ratio = 3`, `min_pixels = 295936`,
 //! `max_image_tokens = 1024`, no aspect-ratio clamp).
 
-use super::{DeepSeekV41Processor, ImageSpanType, ceil_div, image_token_types, num_image_tokens};
+use super::{
+    DeepSeekV41Processor, ImageSpanType, MAX_DOWNSAMPLE_RATIO, MAX_IMAGE_TOKENS, MAX_MIN_PIXELS,
+    MAX_PATCH_SIZE, ceil_div, image_token_types, num_image_tokens,
+};
 use crate::models::embedding_test_support::mlx_test_guard;
 use mlxcel_core::utils::array_to_vec_f32;
 
@@ -73,6 +76,85 @@ fn resize_plan_shrinks_a_span_that_would_exceed_max_image_tokens() {
         (grid.n_llm_h, grid.n_llm_w, grid.best_w, grid.best_h),
         (27, 36, 1512, 1134)
     );
+    assert!(num_image_tokens(grid.n_llm_h, grid.n_llm_w) <= 1024);
+}
+
+#[test]
+fn validate_rejects_out_of_range_vision_budgets() {
+    let mut too_small = processor();
+    too_small.max_image_tokens = 3;
+    assert!(
+        too_small.validate().is_err(),
+        "a budget below the 4-position minimum must fail"
+    );
+
+    let mut too_large = processor();
+    too_large.max_image_tokens = MAX_IMAGE_TOKENS + 1;
+    assert!(too_large.validate().is_err());
+
+    let mut huge_min_pixels = processor();
+    huge_min_pixels.min_pixels = MAX_MIN_PIXELS + 1;
+    assert!(huge_min_pixels.validate().is_err());
+
+    let mut huge_patch = processor();
+    huge_patch.patch_size = MAX_PATCH_SIZE + 1;
+    assert!(huge_patch.validate().is_err());
+
+    let mut huge_downsample = processor();
+    huge_downsample.downsample_ratio = MAX_DOWNSAMPLE_RATIO + 1;
+    assert!(huge_downsample.validate().is_err());
+
+    for ratio in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+        let mut bad_ratio = processor();
+        bad_ratio.max_wh_ratio = Some(ratio);
+        assert!(
+            bad_ratio.validate().is_err(),
+            "ratio {ratio} must be rejected"
+        );
+    }
+
+    assert!(processor().validate().is_ok());
+}
+
+#[test]
+fn num_image_tokens_saturates_instead_of_overflowing() {
+    assert_eq!(num_image_tokens(1, 1), 4);
+    // A huge grid must clamp, not wrap into a negative span.
+    assert_eq!(num_image_tokens(i32::MAX, i32::MAX), i32::MAX);
+    // Negative edges contribute nothing rather than a giant `as usize` span.
+    assert_eq!(num_image_tokens(-5, 7), 2);
+    assert_eq!(image_token_types(-5, 7).len(), 2);
+}
+
+#[test]
+fn extreme_aspect_ratios_stay_within_the_token_budget() {
+    for (width, height) in [(16_384, 1), (1, 16_384), (16_384, 2), (3, 16_384)] {
+        let grid = processor().plan(width, height);
+        assert!(
+            grid.best_w > 0 && grid.best_h > 0,
+            "{width}x{height} produced a zero pixel edge: {grid:?}"
+        );
+        assert!(
+            grid.n_llm_w > 0 && grid.n_llm_h > 0,
+            "{width}x{height} produced a zero span grid: {grid:?}"
+        );
+        assert!(
+            num_image_tokens(grid.n_llm_h, grid.n_llm_w) <= 1024,
+            "{width}x{height} span exceeds vision_max_image_tokens"
+        );
+    }
+}
+
+#[test]
+fn aspect_ratio_clamp_caps_the_wide_edge() {
+    let clamped = DeepSeekV41Processor {
+        max_wh_ratio: Some(2.0),
+        ..DeepSeekV41Processor::default()
+    };
+    let grid = clamped.plan(4000, 1000);
+    // The clamped image is at most 2:1, so the rendered grid cannot be wider
+    // than roughly twice its height (one cell of rounding allowed).
+    assert!(grid.best_w <= grid.best_h * 2 + 42, "{grid:?}");
     assert!(num_image_tokens(grid.n_llm_h, grid.n_llm_w) <= 1024);
 }
 

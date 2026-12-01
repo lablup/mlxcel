@@ -29,8 +29,14 @@ use mlxcel_core::layers::{Linear, RMSNorm};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
+use crate::vision::processors::deepseek_v41::{MAX_DOWNSAMPLE_RATIO, MAX_PATCH_SIZE};
+
 /// RMSNorm epsilon of every ViT block and the final norm.
 pub const VISION_NORM_EPS: f32 = 1e-6;
+
+/// Upper bound on the block count; the published tower has 32. This only keeps
+/// a bad config from sizing a `Vec` and a build loop without bound.
+const MAX_VISION_LAYERS: usize = 1024;
 
 /// Vision tower dimensions, parsed from `vision_config`.
 #[derive(Debug, Clone, PartialEq)]
@@ -74,6 +80,12 @@ impl DeepSeekV41VisionConfig {
         if self.num_layers == 0 {
             return Err("DeepSeek-V4.1 vision_num_layers must be positive".into());
         }
+        if self.num_layers > MAX_VISION_LAYERS {
+            return Err(format!(
+                "DeepSeek-V4.1 vision_num_layers {} exceeds the supported maximum {}",
+                self.num_layers, MAX_VISION_LAYERS
+            ));
+        }
         if self.hidden_size == 0 || self.num_heads == 0 {
             return Err("DeepSeek-V4.1 vision hidden size and head count must be positive".into());
         }
@@ -95,8 +107,20 @@ impl DeepSeekV41VisionConfig {
         if self.patch_size == 0 {
             return Err("DeepSeek-V4.1 vision_patch_size must be positive".into());
         }
+        if self.patch_size > MAX_PATCH_SIZE as usize {
+            return Err(format!(
+                "DeepSeek-V4.1 vision_patch_size {} exceeds the supported maximum {}",
+                self.patch_size, MAX_PATCH_SIZE
+            ));
+        }
         if self.downsample_ratio == 0 {
             return Err("DeepSeek-V4.1 vision_downsample_ratio must be positive".into());
+        }
+        if self.downsample_ratio > MAX_DOWNSAMPLE_RATIO as usize {
+            return Err(format!(
+                "DeepSeek-V4.1 vision_downsample_ratio {} exceeds the supported maximum {}",
+                self.downsample_ratio, MAX_DOWNSAMPLE_RATIO
+            ));
         }
         if !(self.rope_theta.is_finite() && self.rope_theta > 0.0) {
             return Err(format!(
@@ -110,6 +134,27 @@ impl DeepSeekV41VisionConfig {
 
 fn scalar_f32(value: f32) -> UniquePtr<MlxArray> {
     mlxcel_core::full_f32(&[1], value, mlxcel_core::dtype::FLOAT32)
+}
+
+/// Declared shape of a weight. Missing tensors are an error, never a panic.
+fn weight_shape(weights: &WeightMap, name: &str) -> Result<Vec<i32>, String> {
+    weights
+        .get(name)
+        .map(|value| mlxcel_core::array_shape(value))
+        .ok_or_else(|| format!("Weight not found: {name}"))
+}
+
+/// Refuse a tensor whose shape does not match the config before any forward
+/// runs. `Linear::from_weights` only checks presence, and an infallible matmul
+/// with a mismatched inner dimension aborts the process at graph-build time.
+fn expect_shape(weights: &WeightMap, name: &str, expected: &[i32]) -> Result<(), String> {
+    let shape = weight_shape(weights, name)?;
+    if shape != expected {
+        return Err(format!(
+            "{name}: expected {expected:?}, checkpoint ships {shape:?}"
+        ));
+    }
+    Ok(())
 }
 
 /// 2D RoPE tables for a `n_h x n_w` patch grid, `[n_h*n_w, 1, rope_dim]`.
@@ -299,6 +344,38 @@ impl VisionBlock {
         config: &DeepSeekV41VisionConfig,
         prefix: &str,
     ) -> Result<Self, String> {
+        let hidden = i32::try_from(config.hidden_size)
+            .map_err(|_| "DeepSeek-V4.1 vision hidden size exceeds i32".to_string())?;
+        let intermediate = i32::try_from(config.intermediate_size)
+            .map_err(|_| "DeepSeek-V4.1 vision intermediate size exceeds i32".to_string())?;
+        let three_hidden = hidden
+            .checked_mul(3)
+            .ok_or_else(|| "DeepSeek-V4.1 vision qkv width overflows i32".to_string())?;
+        let two_intermediate = intermediate
+            .checked_mul(2)
+            .ok_or_else(|| "DeepSeek-V4.1 vision MLP width overflows i32".to_string())?;
+        expect_shape(weights, &format!("{prefix}.norm1.weight"), &[hidden])?;
+        expect_shape(weights, &format!("{prefix}.norm2.weight"), &[hidden])?;
+        expect_shape(
+            weights,
+            &format!("{prefix}.attn.wqkv.weight"),
+            &[three_hidden, hidden],
+        )?;
+        expect_shape(
+            weights,
+            &format!("{prefix}.attn.wo.weight"),
+            &[hidden, hidden],
+        )?;
+        expect_shape(
+            weights,
+            &format!("{prefix}.mlp.w1.weight"),
+            &[two_intermediate, hidden],
+        )?;
+        expect_shape(
+            weights,
+            &format!("{prefix}.mlp.w2.weight"),
+            &[hidden, intermediate],
+        )?;
         let norm = || -> Result<RMSNorm, String> {
             let weight = weights
                 .get(&format!("{prefix}.norm1.weight"))
@@ -342,6 +419,20 @@ impl DeepSeekV41Vit {
         config: &DeepSeekV41VisionConfig,
     ) -> Result<Self, String> {
         config.validate()?;
+        let hidden = i32::try_from(config.hidden_size)
+            .map_err(|_| "DeepSeek-V4.1 vision hidden size exceeds i32".to_string())?;
+        let patch = i32::try_from(config.patch_size)
+            .map_err(|_| "DeepSeek-V4.1 vision patch size exceeds i32".to_string())?;
+        let patch_dim = patch
+            .checked_mul(patch)
+            .and_then(|value| value.checked_mul(3))
+            .ok_or_else(|| "DeepSeek-V4.1 vision patch width overflows i32".to_string())?;
+        expect_shape(
+            weights,
+            "vision.patch_embed.proj.weight",
+            &[hidden, patch_dim],
+        )?;
+        expect_shape(weights, "vision.norm.weight", &[hidden])?;
         let mut blocks = Vec::with_capacity(config.num_layers);
         for layer in 0..config.num_layers {
             blocks.push(VisionBlock::from_weights(
@@ -418,12 +509,28 @@ impl DeepSeekV41Aligner {
     pub fn from_weights(
         weights: &WeightMap,
         config: &DeepSeekV41VisionConfig,
+        text_hidden: i32,
     ) -> Result<Self, String> {
+        config.validate()?;
         let vision_hidden = i32::try_from(config.hidden_size)
             .map_err(|_| "DeepSeek-V4.1 vision hidden size exceeds i32".to_string())?;
+        let downsample_ratio = i32::try_from(config.downsample_ratio)
+            .map_err(|_| "DeepSeek-V4.1 vision downsample ratio exceeds i32".to_string())?;
+        let grouped = vision_hidden
+            .checked_mul(downsample_ratio)
+            .and_then(|value| value.checked_mul(downsample_ratio))
+            .ok_or_else(|| "DeepSeek-V4.1 Aligner input width overflows i32".to_string())?;
+        // `w1` consumes the channel-major `r * r` neighbourhood of each block;
+        // `w2` projects the Aligner width into the text hidden size.
+        let w1 = weight_shape(weights, "aligner.w1.weight")?;
+        if w1.len() != 2 || w1[1] != grouped {
+            return Err(format!(
+                "aligner.w1.weight: expected [_, {grouped}], checkpoint ships {w1:?}"
+            ));
+        }
+        expect_shape(weights, "aligner.w2.weight", &[text_hidden, w1[0]])?;
         Ok(Self {
-            downsample_ratio: i32::try_from(config.downsample_ratio)
-                .map_err(|_| "DeepSeek-V4.1 vision downsample ratio exceeds i32".to_string())?,
+            downsample_ratio,
             vision_hidden,
             w1: Linear::from_weights(weights, "aligner.w1")?,
             w2: Linear::from_weights(weights, "aligner.w2")?,

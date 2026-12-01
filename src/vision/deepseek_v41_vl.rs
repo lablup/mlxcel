@@ -61,8 +61,16 @@ pub(crate) fn build_span_rows(
     image_end: &MlxArray,
     dim: i32,
 ) -> UniquePtr<MlxArray> {
-    let mut rows: Vec<UniquePtr<MlxArray>> =
-        Vec::with_capacity((n_llm_h * (n_llm_w + 1) + 2) as usize);
+    let (n_llm_h, n_llm_w) = (n_llm_h.max(0), n_llm_w.max(0));
+    let capacity = usize::try_from(
+        i64::from(n_llm_h)
+            .saturating_mul(i64::from(n_llm_w).saturating_add(1))
+            .saturating_add(2),
+    )
+    .unwrap_or(0);
+    // A validated plan bounds the span, so this is a no-op for real configs; the
+    // clamp keeps an out-of-contract grid from reserving an unbounded vector.
+    let mut rows: Vec<UniquePtr<MlxArray>> = Vec::with_capacity(capacity.min(1_048_576));
     rows.push(mlxcel_core::reshape(image_start, &[1, dim]));
     let newline = mlxcel_core::reshape(image_newline, &[1, dim]);
     for row in 0..n_llm_h {

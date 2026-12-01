@@ -14,9 +14,29 @@
 
 //! Unit tests for the DeepSeek-V4.1 ViT and Aligner contracts.
 
-use super::{apply_rotary, space_to_depth, vision_cos_sin};
+use super::{
+    DeepSeekV41Aligner, DeepSeekV41VisionConfig, DeepSeekV41Vit, apply_rotary, space_to_depth,
+    vision_cos_sin,
+};
 use crate::models::embedding_test_support::mlx_test_guard;
 use mlxcel_core::utils::array_to_vec_f32;
+use mlxcel_core::weights::WeightMap;
+
+fn toy_vision_config() -> DeepSeekV41VisionConfig {
+    DeepSeekV41VisionConfig {
+        num_layers: 1,
+        hidden_size: 4,
+        num_heads: 1,
+        intermediate_size: 4,
+        patch_size: 1,
+        rope_theta: 10_000.0,
+        downsample_ratio: 1,
+    }
+}
+
+fn put(weights: &mut WeightMap, name: &str, values: &[f32], shape: &[i32]) {
+    weights.insert(name.to_string(), mlxcel_core::from_slice_f32(values, shape));
+}
 
 fn assert_close(actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len(), "length mismatch");
@@ -112,4 +132,40 @@ fn space_to_depth_is_channel_major_across_a_block() {
         &array_to_vec_f32(&out),
         &[1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0],
     );
+}
+
+/// A checkpoint whose vision tensor has the wrong inner width must fail the
+/// load, not reach an infallible matmul (which aborts the process).
+#[test]
+fn mismatched_patch_projection_shape_is_rejected_at_load() {
+    let _guard = mlx_test_guard();
+    let mut weights = WeightMap::new();
+    // Expected [hidden = 4, 3 * patch^2 = 3]; ship [2, 3].
+    put(
+        &mut weights,
+        "vision.patch_embed.proj.weight",
+        &[0.0; 6],
+        &[2, 3],
+    );
+    let error = match DeepSeekV41Vit::from_weights(&weights, &toy_vision_config()) {
+        Ok(_) => panic!("wrong patch projection width must not load"),
+        Err(error) => error,
+    };
+    assert!(error.contains("vision.patch_embed.proj.weight"), "{error}");
+}
+
+/// The Aligner's first projection consumes the channel-major `r * r`
+/// neighbourhood; a width the config does not imply is refused.
+#[test]
+fn aligner_rejects_a_projection_with_the_wrong_grouped_width() {
+    let _guard = mlx_test_guard();
+    let mut config = toy_vision_config();
+    config.downsample_ratio = 2; // grouped width = 4 * 2 * 2 = 16
+    let mut weights = WeightMap::new();
+    put(&mut weights, "aligner.w1.weight", &[0.0; 8], &[2, 4]);
+    let error = match DeepSeekV41Aligner::from_weights(&weights, &config, 4) {
+        Ok(_) => panic!("wrong grouped width must not load"),
+        Err(error) => error,
+    };
+    assert!(error.contains("aligner.w1.weight"), "{error}");
 }
