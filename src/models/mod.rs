@@ -1633,7 +1633,7 @@ impl ModelType {
                 "Other VLM",
             ),
             ModelType::UnlimitedOcrVLM => (
-                "Unlimited-OCR (SAM + CLIP + DeepSeek MoE, ring sliding decode)",
+                "Unlimited-OCR (SAM + CLIP + DeepSeek MoE; v1 ring sliding decode, v2 DASH page attention)",
                 "Other VLM",
             ),
             ModelType::DeepSeekVL2 => (

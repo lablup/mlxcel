@@ -118,6 +118,8 @@ mod qwen_vl_batched_decode_tests;
 pub mod smolvlm;
 pub mod step3p7;
 pub mod unlimited_ocr;
+pub(crate) mod unlimited_ocr_dash;
+pub(crate) mod unlimited_ocr_dash_attention;
 #[cfg(test)]
 pub(crate) mod vlm_family_batched_decode_tests;
 #[cfg(test)]
