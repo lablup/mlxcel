@@ -289,6 +289,7 @@ fn scheduler() -> BatchScheduler {
 
 fn options(max_tokens: usize) -> ServerGenerateOptions {
     ServerGenerateOptions {
+        diffusion: Default::default(),
         n_indent: 0,
         t_max_predict_ms: None,
         reasoning_budget_message: None,

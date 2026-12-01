@@ -215,6 +215,8 @@ pub(crate) struct WorkerSchedulerConfig {
     /// cap. Only the DiffusionGemma worker loop reads it; autoregressive
     /// models ignore it.
     pub max_denoising_steps: Option<usize>,
+    /// Number of denoising steps between streamed diffusion progress updates.
+    pub diffusing_interval: usize,
     /// serve-level `--diffusion-sampler` selection (diffusion models only).
     ///
     /// `"entropy-bound"` (default) or `"confidence-threshold"`; parsed once on
@@ -506,6 +508,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                             sampler,
                             confidence_threshold: sched_config.diffusion_threshold,
                             max_denoising_steps: sched_config.max_denoising_steps,
+                            diffusing_interval: sched_config.diffusing_interval,
                         };
                         crate::server::diffusion_worker::run_diffusion_worker_loop(
                             &diffusion,
@@ -1800,6 +1803,9 @@ pub(crate) fn prepare_request_vlm_embeddings(
         if !has_media {
             model.validate_image_placeholders(prompt, 0)?;
             match model {
+                LoadedModel::GraniteDoclingVLM(_) => {
+                    crate::multimodal::granite_docling_prompt::check_placeholders(prompt, 0)?;
+                }
                 LoadedModel::MuseGlimmerVLM(muse) => {
                     crate::multimodal::muse_glimmer_runtime::reject_muse_glimmer_text_fallback(
                         muse,

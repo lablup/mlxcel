@@ -1242,6 +1242,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::LlavaOnevisionVLM => "llava_onevision",
         ModelType::GraniteVisionVLM => "granite_vision_vlm",
         ModelType::Granite4VisionVLM => "granite4_vision_vlm",
+        ModelType::GraniteDoclingVLM => "granite_docling_vlm",
         ModelType::DeepSeekOcrVLM => "deepseek_ocr_vlm",
         ModelType::DeepSeekOcr2VLM => "deepseek_ocr2_vlm",
         ModelType::UnlimitedOcrVLM => "unlimited_ocr_vlm",

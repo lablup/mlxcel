@@ -24,6 +24,7 @@ fn defaults() -> DiffusionServeDefaults {
         sampler: DiffusionSamplerKind::ConfidenceThreshold,
         confidence_threshold: 0.75,
         max_denoising_steps: Some(24),
+        diffusing_interval: 1,
     }
 }
 
@@ -113,6 +114,7 @@ fn diffusion_serve_defaults_default_is_entropy_bound() {
     assert_eq!(d.sampler, DiffusionSamplerKind::EntropyBound);
     assert_eq!(d.confidence_threshold, 0.9);
     assert_eq!(d.max_denoising_steps, None);
+    assert_eq!(d.diffusing_interval, 1);
 }
 
 #[test]
@@ -190,4 +192,46 @@ fn llada2_finish_reason_maps_to_server_strings() {
         llada2_finish_reason_str(Llada2FinishReason::Aborted),
         "stop"
     );
+}
+
+#[test]
+fn diffusion_request_controls_reach_both_completion_endpoints() {
+    use crate::server::routes::chat::build_generate_options_with_live;
+    use crate::server::types::{ChatCompletionRequest, CompletionRequest};
+    use serde_json::json;
+
+    let mut body = json!({
+        "model": "diffusiongemma",
+        "prompt": "Hello",
+        "max_denoising_steps": 15,
+        "diffusion_sampler": "entropy-bound",
+        "diffusion_threshold": 0.25
+    });
+    let completion: CompletionRequest = serde_json::from_value(body.clone()).unwrap();
+    body["messages"] = json!([{"role":"user","content":"Hello"}]);
+    let chat: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+    let config = crate::server::ServerConfig::default();
+    for params in [chat.params, completion.params] {
+        let options =
+            build_generate_options_with_live(&params, &config, &config.live_settings(), false);
+        for (server_cap, expected) in [(Some(24), 15), (Some(8), 8), (None, 10)] {
+            let mut defaults = defaults();
+            defaults.max_denoising_steps = server_cap;
+            let engine = diffusion_options_from_server(&options, &defaults, &[], 10);
+            assert_eq!(engine.max_denoising_steps, Some(expected));
+            assert_eq!(engine.sampler, DiffusionSamplerKind::EntropyBound);
+            assert_eq!(engine.confidence_threshold, 0.25);
+        }
+    }
+
+    for (key, bad) in [
+        ("max_denoising_steps", json!(0)),
+        ("diffusion_sampler", json!("unknown")),
+        ("diffusion_threshold", json!(1.1)),
+    ] {
+        let mut invalid = body.clone();
+        invalid[key] = bad;
+        assert!(serde_json::from_value::<ChatCompletionRequest>(invalid.clone()).is_err());
+        assert!(serde_json::from_value::<CompletionRequest>(invalid).is_err());
+    }
 }

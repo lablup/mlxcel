@@ -181,6 +181,7 @@ fn enqueue_with_sampling(
     sampling: SamplingConfig,
 ) -> (mpsc::Receiver<GenerateEvent>, Arc<AtomicBool>) {
     let options = ServerGenerateOptions {
+        diffusion: Default::default(),
         n_indent: 0,
         t_max_predict_ms: None,
         reasoning_budget_message: None,

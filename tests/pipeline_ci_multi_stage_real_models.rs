@@ -255,6 +255,7 @@ fn assert_multi_stage_coordinator_matches_dense_baseline(
     wait_for_loaded(&remote_provider);
 
     let options = ServerGenerateOptions {
+        diffusion: Default::default(),
         n_indent: 0,
         t_max_predict_ms: None,
         reasoning_budget_message: None,

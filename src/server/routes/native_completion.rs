@@ -900,9 +900,12 @@ async fn stream_native_completion(
 
         let result = state
             .model_provider
-            .generate_streaming_native_reserved_live(
+            .generate_streaming_with_meta_reserved_live(
                 prompt,
                 options,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
                 MediaRequestMetadata::default(),
                 queue_reservation,
                 cancelled,

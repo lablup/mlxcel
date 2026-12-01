@@ -204,6 +204,9 @@ type ImageCountValidator = fn(&str, usize) -> Result<()>;
 
 fn image_count_validator_for(family: crate::models::ModelType) -> Option<ImageCountValidator> {
     match family {
+        crate::models::ModelType::GraniteDoclingVLM => {
+            Some(crate::multimodal::granite_docling_prompt::check_placeholders)
+        }
         crate::models::ModelType::OxrVL => Some(crate::vision::oxr_vl::check_placeholders),
         _ => None,
     }

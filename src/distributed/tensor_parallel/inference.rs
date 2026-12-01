@@ -497,7 +497,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         | ModelType::Idefics2 => "llama",
         // Granite Vision's text backbone is Granite; TP is refused for VLM-kind
         // models earlier, this keeps the dispatch table total.
-        ModelType::GraniteVisionVLM => "granite",
+        ModelType::GraniteVisionVLM | ModelType::GraniteDoclingVLM => "granite",
         // Granite 4 Vision's text backbone is granitemoehybrid; TP is refused for
         // VLM-kind models earlier, this keeps the dispatch table total.
         ModelType::Granite4VisionVLM => "granitemoehybrid",

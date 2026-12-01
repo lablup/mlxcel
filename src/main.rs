@@ -3494,7 +3494,8 @@ pub(crate) struct ServeArgs {
 ///
 /// A focused subset of [`DiffusionCliOptions`] exposing only the knobs that
 /// the single-stream diffusion serving loop honors per request
-/// (`--diffusion-sampler`, `--diffusion-threshold`, `--max-denoising-steps`).
+/// (`--diffusion-sampler`, `--diffusion-threshold`, `--max-denoising-steps`,
+/// and `--diffusing-interval`).
 /// They only affect diffusion models (e.g. DiffusionGemma); ordinary
 /// autoregressive models ignore them. Canvas-shaping flags from the generate
 /// CLI are intentionally not exposed in serve mode.
@@ -3505,6 +3506,10 @@ pub(crate) struct DiffusionServeOptions {
     /// default: the checkpoint's generation_config, typically 48)
     #[arg(long = "max-denoising-steps", value_name = "N")]
     pub(crate) max_denoising_steps: Option<usize>,
+
+    /// Emit a diffusion progress update every N denoising steps.
+    #[arg(long, value_name = "N", default_value = "1")]
+    pub(crate) diffusing_interval: std::num::NonZeroUsize,
 
     /// Per-step acceptance sampler for diffusion models
     #[arg(
@@ -3532,6 +3537,7 @@ impl Default for DiffusionServeOptions {
     fn default() -> Self {
         Self {
             max_denoising_steps: None,
+            diffusing_interval: std::num::NonZeroUsize::MIN,
             diffusion_sampler: "entropy-bound".to_string(),
             diffusion_threshold: 0.9,
         }

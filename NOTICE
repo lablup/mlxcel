@@ -849,3 +849,11 @@ licensed under the Apache License, Version 2.0
 LFM3-VL and LFM3-Audio ports; no new neural module is translated. The
 checkpoint weights (LiquidAI/LFM3-Omni-2B and its MLX conversions) are
 licensed separately; no model weights are part of this repository.
+
+Granite for Docling
+------------------
+
+The Granite for Docling vision tower, connector, page processor and
+DeepStack integration derive from mlx-vlm (https://github.com/Blaizzy/mlx-vlm,
+MIT license, mlx_vlm/models/granite_docling) and the Hugging Face
+Transformers Granite Docling processor (Apache License, Version 2.0).

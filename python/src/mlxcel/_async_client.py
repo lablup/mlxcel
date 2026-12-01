@@ -45,6 +45,7 @@ class AsyncLLM:
         self,
         model: Optional[str] = None,
         *,
+        model_id: Optional[str] = None,
         base_url: Optional[str] = None,
         socket: Optional[str] = None,
         api_key: Optional[str] = None,
@@ -69,6 +70,8 @@ class AsyncLLM:
         Args:
             model: Model to serve in managed mode (passed to ``mlxcel serve -m``): a
                 HuggingFace repo id or a local checkpoint path.
+            model_id: Model id sent in inference requests. When supplied, skip model
+                discovery; this does not change whether the client spawns a server.
             base_url: Base URL of a running server for connect mode, e.g.
                 ``"http://localhost:8080/v1"`` (a missing ``/v1`` suffix is added).
             socket: Unix domain socket path. With ``model`` it is the bind path for the
@@ -102,7 +105,7 @@ class AsyncLLM:
         self._closed = False
         self._server: Optional[ManagedServer] = None
         self._http_client: Optional[httpx.AsyncClient] = None
-        self._model: Optional[str] = None
+        self._model = model_id
         # Resolved API key, used to authorize native (/tokenize, /detokenize)
         # routes that bypass the OpenAI SDK's own Authorization injection. The
         # empty-or-None case stays unauthenticated to preserve the no-auth path.
@@ -110,7 +113,6 @@ class AsyncLLM:
         timeout = timeout or DEFAULT_TIMEOUT
 
         managed = is_managed(model, base_url, socket, transport)
-        model_override = server_kwargs.pop("model", None)
 
         try:
             if not managed:
@@ -135,7 +137,6 @@ class AsyncLLM:
                 http_client=self._http_client,
             )
             self._base_url = resolved_base
-            self._model_override = model_override
         except BaseException:
             # close() is a coroutine and cannot be awaited from __init__, so
             # perform synchronous cleanup directly. The managed subprocess is
@@ -213,9 +214,6 @@ class AsyncLLM:
     async def _resolve_model(self) -> str:
         if self._model is not None:
             return self._model
-        if self._model_override is not None:
-            self._model = self._model_override
-            return self._model
         data = await self._client.models.list()
         items = list(data.data)
         if not items:
@@ -231,11 +229,12 @@ class AsyncLLM:
 
         Raises:
             MlxcelError: if accessed before any request has resolved it. Await a
-                generation call (or :meth:`models`) first, or pass an explicit
-                ``model=`` override.
+                generation call first, or pass ``model_id=`` when constructing the client.
         """
         if self._model is None:
-            raise MlxcelError("Model id not resolved yet. Await a request first, or pass model=.")
+            raise MlxcelError(
+                "Model id not resolved yet. Await a generation call first, or pass model_id=."
+            )
         return self._model
 
     @property

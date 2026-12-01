@@ -220,6 +220,7 @@ pub(super) fn cache_ctx() -> PromptCacheRequestContext {
 
 pub(super) fn options() -> ServerGenerateOptions {
     ServerGenerateOptions {
+        diffusion: Default::default(),
         n_indent: 0,
         t_max_predict_ms: None,
         reasoning_budget_message: None,
