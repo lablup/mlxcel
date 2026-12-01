@@ -263,9 +263,13 @@ pub(crate) fn load_internvl_vlm(model_path: &Path) -> Result<LoadedModel> {
 
     // Resolve image-framing + EOS token ids from the tokenizer's added tokens
     // (parsed once), falling back to the InternVL3 defaults.
-    let added_tokens = std::fs::read_to_string(model_path.join("added_tokens.json"))
-        .ok()
-        .and_then(|content| serde_json::from_str::<Value>(&content).ok());
+    let added_tokens =
+        super::read_optional_model_json(model_path, "added_tokens.json").or_else(|| {
+            let tokenizer_config =
+                super::read_optional_model_json(model_path, "tokenizer_config.json")?;
+            let ids = super::llmjp_vl::added_token_ids(Some(&tokenizer_config));
+            serde_json::to_value(ids).ok()
+        });
     let image_context_token_id = resolve_added_token_id(
         added_tokens.as_ref(),
         "<IMG_CONTEXT>",
@@ -389,7 +393,9 @@ fn remap_hf_weights(weights: WeightMap) -> Result<WeightMap> {
             format!("language_model.model.{suffix}")
         } else if let Some(suffix) = key.strip_prefix("language_model.model.lm_head.") {
             format!("language_model.lm_head.{suffix}")
-        } else if let Some(suffix) = original.strip_prefix("model.language_model.") {
+        } else if let Some(suffix) = original.strip_prefix("model.language_model.")
+            && !suffix.starts_with("model.")
+        {
             format!("language_model.model.{suffix}")
         } else if let Some(suffix) = key.strip_prefix("lm_head.") {
             format!("language_model.lm_head.{suffix}")
