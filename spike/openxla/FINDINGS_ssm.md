@@ -405,3 +405,234 @@ Prefill cost at capacity 4096 (real_len 3584, f32, fresh cache per arm):
 | `hip` | whole-model uncached prefill compile | 2.52 s | 3.51 s |
 
 Correctness is unchanged on both backends: the probe error against HF is identical, the two `hip` arms differ by at most 1.07e-4 on last-token logits with the same argmax, and decode logits are bitwise identical. The extra shifted-add passes over `[nc,H,q,q]` cost about 22 to 26% of a single SSM layer's prefill on CUDA (the main `d43915fa` rows were run after the merge-base pair; the Mamba2 scan and the probe are unchanged between the two bases, and the review's estimate of up to 7x the memory traffic on those passes does not show up as 7x wall time) and about 3% of a whole-model prefill on ROCm; decode is unaffected. The device-agnostic form is kept. If prefill throughput on CUDA becomes a target, gating the shifted-add form to `metal` and restoring `reduce_window` elsewhere is the known alternative.
+
+## Phase 3 hybrids on IREE-CUDA (issue #3350)
+
+Host `NVIDIA GB10` (`sm_121`, driver 580.178.04), main `4d09a1bd`, IREE `3.12.0rc20260721`, oracle venv torch 2.12.1+cpu and transformers 5.12.1, default precision (the recurrent pin resolves f32 for every family here). Each family ran `gpu-lock run --tag xla-ssm -- scripts/xla/validate_arch.sh --model <dir> --device cuda --batch 4 --requests 8 --maxcap 24` with a fresh `MLXCEL_CACHE_DIR`, so every module compiled uncached. Oracles: the HF fp32 continuations recorded by #3344, #3346 and #3349, the MLX eager oracle recorded by #3347 for Plamo2 (`--oracle`), and a fresh HF fp32 continuation for `mamba-130m-hf`. A wrapper around `iree-compile` added `--iree-hal-dump-executable-sources-to` to each production compile (flags otherwise unchanged).
+
+| family | checkpoint | structural | token-exact (40) | serve reference-exact | B=1 tok/s | B=4 tok/s | scatter in dumps | peak RSS GiB | wall |
+|--------|------------|------------|------------------|-----------------------|----------:|----------:|-----------------:|-------------:|-----:|
+| Mamba1 | `state-spaces/mamba-130m-hf` | PASS | PASS | PASS | 47.2 | 56.3 | 0 of 6 modules | 1.1 | 2:24 |
+| Nemotron-H | `nvidia/Nemotron-H-4B-Base-8K` @ `faba3b73` | PASS | PASS | PASS | 5.8 | 4.8 | 0 of 6 | 6.9 | 2:38 |
+| Falcon-H1 | `tiiuae/Falcon-H1-Tiny-90M-Instruct` @ `e6389502` | PASS | PASS | PASS | 65.5 | 94.6 | 0 of 6 | 0.4 | 1:14 |
+| Plamo2 | `pfnet/plamo-2-1b` @ `92c75fd6` | PASS | PASS (MLX oracle) | PASS | 19.8 | 16.2 | 0 of 6 | 4.3 | 1:19 |
+| Jamba | `ai21labs/AI21-Jamba-Reasoning-3B` @ `75243704` | PASS | PASS | PASS | 6.5 | 5.4 | 0 of 6 | 4.8 | 2:45 |
+
+B=1 is the bench's sequential single-sequence baseline and B=4 its batched rate, both generation only over the same 8 requests (170 tokens). Peak RSS is the largest process of the run (`/usr/bin/time -v`). Wall is the whole script, including the structural cargo test and the oracle.
+
+Uncached compile time per module at capacity 256 (seconds, from the dump timestamps, so it includes the dump overhead):
+
+| family | prefill | decode | prefill_logits | decode_ragged_logits B=4 |
+|--------|--------:|-------:|---------------:|-------------------------:|
+| Mamba1 | 4.6 to 5.8 | 2.6 to 2.8 | 4.8 | 3.5 |
+| Nemotron-H | 6.6 to 6.8 | 4.2 to 4.5 | 6.4 | 6.7 |
+| Falcon-H1 | 8.4 | 7.1 to 7.2 | 8.3 | 11.6 |
+| Plamo2 | 4.7 to 4.8 | 4.2 to 4.3 | 4.6 | 5.1 |
+| Jamba | 8.2 to 8.5 | 5.4 to 5.6 | 7.7 | 7.2 |
+
+No lowering fix was needed. Batching does not pay on the three larger f32 models (Nemotron-H 4B, Plamo2 1B, Jamba 3B run at 0.8x the sequential rate), and Nemotron-H 4B and Jamba 3B decode far below the GB10 bandwidth bound for their f32 weights; neither is a gate here.
+
+Nemotron-3-Nano-30B-A3B (`nvidia-nemotron-3-nano-30b-a3b-4bit`) was not run. Its f32 weights at load are 117.6 GiB, 111 GiB of them the MoE expert bank, which is f32-resident at every precision (`take_moe_weights`) and excluded from the packed path (`supports_packed_quant`), against 110 GiB available on GB10. The packed expert bank is #3585; the 30B gates follow it, with mlxcel's MLX eager model as the approved oracle in place of the f32 one that does not fit.
+
+## Packed MoE expert bank on IREE-CUDA (issue #3585)
+
+Host `NVIDIA GB10` (`sm_121`, driver 580.178.04), branch at `c7e4e97d`, IREE `3.12.0rc20260721`. Every GPU command ran under `gpu-lock`; every module compiled uncached into a fresh `MLXCEL_CACHE_DIR`.
+
+### Design
+
+The MoE expert bank of an MLX affine-quantized checkpoint stays packed on the device (`ui32` weights plus the checkpoint's f16 or bf16 scales and biases) and is dequantized in the graph. Decode graphs (single sequence, uniform batch, ragged) gather the top-k selected experts' rows and dequantize only those. Prefill graphs run the masked-dense combine over the bank in expert chunks (`MLXCEL_XLA_MOE_PREFILL_CHUNK`, default a 512 MiB f32 transient budget, 12 experts per chunk for the 30B at capacity 256). The gate is `MLXCEL_XLA_QUANT_EXPERTS` (default packed off Metal, `dequant` restores the f32 bank), resolved once by both loaders and mirrored by the emitter and the weight specs.
+
+Prefill form. A gather-based prefill at capacity 256 would dequantize 256 x 6 expert slices per projection (about 61 GB of f32 per layer for the 30B), so prefill keeps the masked-dense form and bounds memory by chunking. Measured on a one-layer 30B-dims probe (n = 256, relu2): compile 2.81 s, run 1.79 s, device peak 1.84 GB (0.73 GB of it inputs) against about 5 GiB for one layer's whole f32 bank. The cost is compute: every one of the 128 experts runs over all 256 static positions, so a full-model prefill takes about 17.5 s at capacity 256 whatever the prompt length (CLI: wall minus load minus decode; teacher-forcing probe: 8 ragged slot prefills plus 6 decode steps in 142 s). The cost scales with the static capacity; at the server's 4096 bucket it would be roughly 16 times larger (extrapolated, not measured).
+
+### Signed i32 reductions on CUDA (fixed here)
+
+The first 30B decode probe hung on CUDA and ran on `local-task`. `compute-sanitizer` showed the expert gather reading 397,312 bytes before its allocation: the routing ids were `-1`. The grouped sigmoid router's first-index argmax reduced `select(mask, iota, i32::MAX)` with a signed `minimum`. On this IREE build, a minimal `stablehlo.reduce` over `[1, w]` i32 rows of `5, 6, ...` returns 5 for `w = 16` and `-1` for `w = 32, 64, 128` (f32 and ui32 `minimum` are correct at every width). A signed `maximum` with init `i32::MIN` over negative rows returns 0. The warp reduction pads with the unsigned identity once a row reaches 32 lanes. On main this made every Nemotron-H router with 32 or more experts pick expert `-1` on CUDA: a silently dropped pick on the dense path. The argmax now reduces the non-negative reversed rank `E - i` with `maximum` and init 0, which is exact under either identity. This changes the emitted sigmoid-router graph for every Nemotron-H MoE config, packed or not; no registered golden contained it, and the 8-expert fixtures below do not reach 32 lanes, so only the 30B exercises the fixed case. After the fix the 30B-dims decode probe matches `local-task` to 8.1e-6 (output scale 7.2).
+
+### Fixtures
+
+`spike/openxla/packed_moe_fixture.py` widens the seeded Jamba (softmax router, SwiGLU experts) and Nemotron-H (grouped sigmoid router, relu2 experts plus a shared expert) MoE fixtures to hidden 64, quantizes every routed and shared expert to MLX affine 4-bit (group 64, f16 scales), and writes an HF fp32 oracle over the exact dequantized weights. `scripts/xla/validate_arch.sh --device cuda --batch 4 --requests 8 --maxcap 24 --oracle <fixture oracle>`:
+
+| fixture | `MLXCEL_XLA_QUANT_EXPERTS` | structural | token-exact (12) | serve reference-exact | B=1 tok/s | B=4 tok/s |
+|---------|-----------|------------|------------------|-----------------------|----------:|----------:|
+| Nemotron-H MoE q4 | packed | PASS | PASS | PASS | 800.3 | 870.6 |
+| Nemotron-H MoE q4 | dequant | PASS | PASS | PASS | 1033.7 | 719.1 |
+| Jamba MoE q4 | packed | PASS | PASS | PASS | 886.4 | 818.4 |
+| Jamba MoE q4 | dequant | PASS | PASS | PASS | 776.0 | 579.5 |
+
+The same four pass token-exact on `local-task` (Nemotron-H rerun after the routing change below), and the packed runs pass the serve gate there too (3895.9 and 6231.4 tok/s at B=4). Every packed compile carries `ui32` arguments; no dequant compile does. With `MLXCEL_XLA_MOE_PREFILL_CHUNK=3` (three chunks over 8 experts) the packed Nemotron-H fixture passes token-exact and serve on CUDA (B=4 756.1 tok/s), the only independent-oracle evidence for multi-chunk accumulation. The packed Jamba fixture's four production modules have no `iree_linalg_ext.scatter` in their dumps. Regressions with the path inert (no quantized MoE bank): `jamba-moe-tiny` (f32) and `AI21-Jamba-Reasoning-3B` (`num_experts = 1`) pass all three gates on CUDA; Jamba-3B runs at 6.5 tok/s B=1 and 5.4 tok/s B=4, the #3350 rates.
+
+### Nemotron-3-Nano-30B-A3B 4-bit
+
+Oracle: mlxcel's MLX eager model on CUDA (`--features cuda` release build, `Runtime device: NVIDIA GPU (CUDA)`), `generate -p 'The capital of France is' -n 40 --temp 0 --no-chat-template`, run to exit before any XLA run. Greedy generation stops at EOS after 16 tokens, so the oracle holds 16. This gate is mlxcel XLA against mlxcel MLX on the same 4-bit checkpoint, not an independent reference.
+
+- Fit: 23,758,109,952 bytes uploaded (585 tensors) against 117.6 GiB for the f32 bank load. Host RSS peak 6.0 GB; system `MemAvailable` fell from 116.1 GB to a minimum of 90.1 GB across the batch bench and the CLI run (GB10 memory is unified).
+- Token-exact: MISMATCH at index 5 (first 5 tokens equal). Teacher-forced to that step, MLX's bf16 logits tie exactly (3403 and 34315 both 24.375, margin 0.0, lower id wins); XLA picks 34315 over 3403 by 0.1007 on the decode path and 0.1007 on the prefill path. At that magnitude MLX's logits sit on a 0.125 grid, so the XLA margin is below MLX's resolution. Margins at steps 0 to 6 (MLX / XLA): 4.375 / 3.909, 0.625 / 0.651, 0.250 / 0.078, 3.000 / 2.980, 5.625 / 5.304, 0.000 / 0.101, 1.750 / 1.570, with the same top-1 except at step 5. XLA's prefill and decode paths agree to about 5e-5 at every step.
+- Serve reference-exact (`xla_batch_bench --batch 4 --requests 8 --maxcap 24`): PASS, 170 tokens, 0.94 tok/s sequential and 0.96 tok/s batched, both dominated by prefill: derived from the prefill time above, about 140 s of the roughly 177 s of generation are the 8 prefills.
+- CLI B=1, the task's command with the default request-sized capacity (it resolves to 256 for 5 + 40 tokens): ids equal the `xla_oracle_check` stream (diverging from the oracle at index 5 as above); 40 tokens of decode in 11.32 s, 3.54 tok/s (MLX on CUDA: 7.40 tok/s); wall 83 s, of which 54.2 s load (42.2 s compile). A second run pinned with `MLXCEL_XLA_CONTEXT_CAPACITY=256` gave the same ids and 3.56 tok/s.
+- Uncached compile at capacity 256 (seconds, from dump timestamps): prefill 29.0, decode about 10.5, prefill_logits 26.9, decode_ragged_logits B=4 about 20. Weight upload about 11.6 s from the NFS-backed store.
+- Scatter: 0 of 6 production modules (prefill, decode, prefill_logits, decode_ragged_logits B=4, and the CLI's prefill and decode) contain `iree_linalg_ext.scatter` in the executable-source dumps.
+
+Throughput cause. In the production dumps the decode dequant does not fuse into the expert matvec: the gathered `[6, 623616]` words are unpacked (`3741696x8`) and scaled (`467712x64`) in separate elementwise dispatches that materialize the f32 `[6, 1856, 2688]` slice before `matvec_like_6x2688x1856`, and the shared expert is dequantized whole every step. Prefill does the same per chunk before `batch_matmul_12x256x2688x1856`. This is the dequant-then-matmul fusion gap recorded for the dense packed path (#574); a fused quantized matmul in IREE is the lever, not the emitter. No compile flag was tried beyond the production set.
+
+Reproduce (paths are this host's):
+
+```bash
+eval "$(scripts/iree/setup-cuda.sh --env)"
+M=models/nvidia-nemotron-3-nano-30b-a3b-4bit
+O=nano30b-mlx-oracle.json   # mlxcel MLX on CUDA, see above
+gpu-lock run --tag x -- target/release/examples/xla_oracle_check --model $M --oracle $O --device cuda
+gpu-lock run --tag x -- target/release/examples/xla_batch_bench --model $M --prompts $O --device cuda --batch 4 --requests 8 --maxcap 24
+```
+
+## Gated delta-rule primitive (issue #3352)
+
+Scope: the matrix-valued delta-rule recurrence that Qwen3-Next / Qwen3.5 (GatedDeltaNet) and Kimi-Linear (KDA) use in place of the selective scan (`src/lib/mlxcel-xla/src/emitter/delta.rs`, `delta_chunk.rs`), its one-layer probe (`emit_delta_probe`, `examples/xla_ssm_probe.rs --kernel delta`, `delta_oracle.py`, `delta_gate.sh`), and this record. Model wiring is #3353/#3354.
+
+### Design
+
+The one-step form follows HF `torch_recurrent_gated_delta_rule` in f32: optional per-head L2 norm on `q`/`k`, `q *= 1/sqrt(Dk)`, `S = S * exp(g)`, `kv = k^T S`, `delta = (v - kv) * beta`, `S += k outer delta`, `o = q^T S`. The state layout is `[Hv, Dk, Dv]` (key-major, the design record's order), so every contraction is `dot_general_keep_f32` and the recurrence stays f32 on any graph precision.
+
+The whole-prompt form is the chunked delta rule at `chunk = 64`, mirroring HF `torch_chunk_gated_delta_rule` and MLX `gated_delta_chunked`. Chunks are batched: `[T,Hv,*] -> [chunks,Hv,64,*]`, the inclusive log-gate cumsum is `prefix_add` (the same shifted-add form the Mamba2 scan uses, no `reduce_window`), and `(I + T) [Wv | R] = [beta*V | beta*gamma*K]` is solved by a fixed 64-step forward substitution vectorized over chunks and heads (row `r` is finished, then its strictly-lower column is removed from every later row). The inter-chunk state is a sequential `T/64` scan, `S' = exp(L_last) S + kd^T v_new` with `kd = k * exp(L_last - L)`. Padded rows (`t >= real_len`, and the zero tail to a whole chunk) get `g = 0`, `beta = 0`, and zero activations, so they never advance the state. The gate modes differ only in the gate shape and the decay broadcast: `Scalar` (`g [.., Hv]`, one log-decay per head) multiplies the whole `Dk x Dv` slab, `PerChannel` (`g [.., Hv, Dk]`) multiplies each key-channel row. For the per-channel mode the intra-chunk matrix is `sum_d exp(L_r,d - L_j,d) k_r,d k_j,d`, built from a `[chunks,Hv,64,64,Dk]` ratio tensor; that tensor is the memory lever to watch when #3353/#3354 emit it at production `Dk`.
+
+The probe's auxiliary module carries one unused `[1]` resident weight (`delta.unit`) because the probe ABI requires at least one; the primitive itself is weightless.
+
+### Lowering at context_capacity 256 and 4096
+
+Tiny probe dims (`Hk 2`, `Hv 4`, `Dk 8`, `Dv 8`), `real_len = capacity - capacity/8`. Compile columns are the emitted graph compiled directly by `iree-compile` (`seconds / peak compiler RSS MiB`), uncached; transient is the device scratch IREE plans for one call. Error is the max-abs against the fp32 reference (`delta_oracle.py`), worst over `o` and the final `S`.
+
+| gate | capacity | ops | dispatches | llvm-cpu compile | rocm compile | transient MiB | err local-task | err hip |
+|------|---------:|----:|-----------:|-----------------:|-------------:|--------------:|---------------:|--------:|
+| scalar | 256 | 597 | 115 | 4.41 / 176.5 | 1.20 / 203.8 | 1.0 | 5.66e-7 | 6.26e-7 |
+| scalar | 4096 | 1917 | 475 | 24.62 / 251.3 | 6.61 / 268.8 | 15.3 | 2.32e-6 | 2.62e-6 |
+| per_channel | 256 | 601 | 116 | 4.80 / 184.5 | 1.20 / 204.0 | 6.7 | 3.58e-7 | 4.77e-7 |
+| per_channel | 4096 | 1921 | 476 | 22.01 / 256.0 | 6.40 / 268.0 | 107.2 | 5.96e-7 | 5.96e-7 |
+
+The 64-step substitution is the fixed part of the graph, about 509 ops of the 597 at 256; capacity only adds the 22-op inter-chunk scan step per chunk (4 `dot_general`s plus slicing), so 4 chunks give 597 and 64 chunks give 1917. This is the opposite profile from the Mamba2 chunked SSD (157 ops flat in `T`): the risk the issue flagged, "graph size of the unrolled 64-step substitution per layer, measure at 4096", is bounded, and the growth that does happen is the `T/64` sequential inter-chunk scan. ROCm compiles the 4096 graph in under 7 s because the graph is a long straight-line sequence of small dispatches; llvm-cpu needs 22 to 25 s. The per-channel 4096 transient is 107 MiB against 15 MiB for scalar, all of it the `[64,4,64,64,8]` ratio tensor; a production `Dk` multiplies that by 16, which is why the per-channel chunk form should be revisited before it is wired at full width.
+
+Kimi-Linear's 48B-A3B KDA geometry (`Hk 32`, `Hv 32`, `Dk 128`, `Dv 128`, conv 4; `--dims kimi_prod`) was measured on `llvm-cpu` with the same script (issue #3354, raw rows in `kimi_linear_reference/delta-production-geometry.json`): 601 ops and 798.1 MiB transient at capacity 256, 1921 ops and 12,739.5 MiB (12.4 GiB) at capacity 4096, worst max-abs 3.58e-7 and 5.36e-7 against the fp32 reference. Correctness is not the problem at production width; the transient is. One KDA layer's prefill alone needs 12.4 GiB at 4096, which does not fit beside a 48B checkpoint on the 31 GiB host, so the chunk-64 form cannot be used at production width as it stands. The sanctioned fallbacks are a smaller `chunk` (transient grows about linearly in `chunk`: 32, 16 and 8 would land near 6.2, 3.1 and 1.5 GiB by the same ratio) or blocking the `Dk` axis of the ratio tensor; neither is implemented or validated here, and the primitive's probe has no `chunk` knob, so the Kimi-Linear wiring keeps MLX's chunk 64 and the limitation is recorded for the follow-up. The synthetic tiny checkpoint the runtime gates use is unaffected.
+
+### Acceptance results
+
+Every case of `spike/openxla/delta_gate.sh` on `local-task` (GB10 host, IREE llvm-cpu) and `hip` (gfx1151), tolerance `5e-5`. Scalar prefill is checked against both HF `torch_chunk_gated_delta_rule` and HF `torch_recurrent_gated_delta_rule`; the two agree, and the columns show the worse of the pair. Per-channel has no Transformers chunk reference, so it uses the naive fp32 recurrence in `delta_oracle.py`.
+
+| case | gate | o local-task | S local-task | o hip | S hip |
+|------|------|-------------:|-------------:|------:|------:|
+| decode, B=1 | scalar | 1.49e-8 | 1.19e-7 | 1.49e-8 | 2.38e-7 |
+| decode, B=3 | scalar | 2.98e-8 | 1.79e-7 | 2.98e-8 | 1.19e-7 |
+| decode, B=1 | per_channel | 1.12e-8 | 1.19e-7 | 1.49e-8 | 1.19e-7 |
+| decode, B=3 | per_channel | 5.96e-8 | 1.19e-7 | 5.96e-8 | 1.19e-7 |
+| prefill, real_len 100 < 256 | scalar | 5.36e-7 | 5.36e-7 | 5.36e-7 | 5.36e-7 |
+| prefill, real_len = 256 | scalar | 5.66e-7 | 8.05e-7 | 6.26e-7 | 8.05e-7 |
+| prefill, capacity 250, real_len 197 (not a 64 multiple) | scalar | 5.36e-7 | 2.38e-7 | 4.77e-7 | 3.58e-7 |
+| prefill, real_len 150, seed 11 (carried input state) | scalar | 5.07e-7 | 3.58e-7 | 5.66e-7 | 4.77e-7 |
+| prefill, real_len 100 < 256 | per_channel | 2.38e-7 | 4.17e-7 | 2.38e-7 | 5.36e-7 |
+| prefill, real_len = 256 | per_channel | 2.38e-7 | 8.34e-7 | 2.68e-7 | 9.54e-7 |
+| prefill, capacity 250, real_len 197 (not a 64 multiple) | per_channel | 2.38e-7 | 4.02e-7 | 3.58e-7 | 5.07e-7 |
+
+Both gates report `DELTA GATE: PASS` (11/11 cases per device), worst max-abs `9.54e-7` (hip, per-channel full) against the `5e-5` bar.
+
+Reproduce the gate (build once with the backend's IREE env loaded):
+
+```bash
+eval "$(scripts/iree/setup-cuda.sh --env)"     # or setup-rocm.sh on the ROCm host
+cargo build --release --features xla-iree --example xla_ssm_probe
+PY=spike/openxla/.venv/bin/python
+MLXCEL_ORACLE_PYTHON=$PY spike/openxla/delta_gate.sh /tmp/delta-gate-local local-task
+# ROCm host, under the host-wide GPU lock:
+MLXCEL_ORACLE_PYTHON=$PY scripts/rocm_gpu_guard.sh --hold -- \
+    spike/openxla/delta_gate.sh /tmp/delta-gate-hip hip
+```
+
+Reproduce the lowering table (one backend at a time):
+
+```bash
+$PY spike/openxla/delta_lowering_measure.py --out /tmp/delta-lowering \
+    --gates scalar,per_channel --capacities 256,4096 \
+    --targets llvm-cpu --devices local-task      # or --targets rocm --devices hip
+```
+
+### Notes for #3353/#3354
+
+- The primitive starts after the short causal conv; the model layer reuses `conv1d_causal_prefill`, `conv1d_tail` and `conv1d_causal_step` from `ssm.rs`. State order is `delta_s [L, Hv, Dk, Dv]` then `delta_conv [L, K-1, conv_dim]`, both f32.
+- `DeltaConfig::validate` enforces the `Hv` multiple of `Hk` head repeat, positive dims, `chunk <= 256`, and `conv_kernel >= 2`; `n_k_heads` is not read by the primitive because the caller passes `q`/`k` already repeated to `Hv`.
+- The probe computes f32 only. The HF fp32 gate is what this unit promises; an f16 path, if #3353 wants one, has to decide what happens to the per-channel ratio and the state precision first.
+
+## Phase 4 families on IREE-CUDA (issue #3357)
+
+Host `NVIDIA GB10` (`sm_121`, driver 580.178.04, kernel 7.0.0-1019-nvidia, 121 GiB unified memory), main `fc4a1a2be`, IREE `3.12.0rc20260721` (`@ dc9601f8`, LLVM 24.0.0git), oracle venv torch 2.12.1+cpu and transformers 5.12.1, default precision (the recurrent pin resolves f32 for every family here). Each family ran `gpu-lock run --tag xla-ssm -- scripts/xla/validate_arch.sh --model <dir> --device cuda --batch 4 --requests 8 --maxcap 24 [--oracle <json>]` with a fresh absolute `MLXCEL_CACHE_DIR`, so every module compiled uncached, and with `MLXCEL_XLA_IREE_COMPILE=spike/openxla/iree_dump_wrapper.sh`, which forwards every backend flag unchanged and adds only `--iree-hal-dump-executable-sources-to` to each production compile. The structural byte-exact pre-gate ran once, unlocked (`cargo test -p mlxcel-xla --lib validation::tests`, 10 passed, 0 failed). `spike/openxla/cuda_phase4_gates.sh` drives the runs; `spike/openxla/scatter_summary.py` counts `iree_linalg_ext.scatter` per module. Logs, per-module compile timings, the scatter summaries, the recorded oracle for RecurrentGemma and `provenance.json` are under `spike/openxla/cuda_phase4_reference/`.
+
+| family | checkpoint | structural | token-exact | serve reference-exact | B=1 tok/s | B=4 tok/s | scatter in dumps | wall |
+|--------|------------|------------|-------------|-----------------------|----------:|----------:|-----------------:|-----:|
+| Qwen3.5 | `Qwen/Qwen3.5-0.8B` @ `2fc06364` | PASS | PASS | PASS | 26.5 | 25.1 | 0 of 642 files | 1:21 |
+| Qwen3-Next | synthetic tiny | PASS | PASS | PASS | 453.2 | 476.2 | 0 of 526 | 0:25 |
+| Kimi-Linear | synthetic tiny (MLX oracle) | PASS | PASS | PASS | 563.6 | 621.0 | 0 of 474 | 0:36 |
+| RWKV7 | `fla-hub/rwkv7-0.1B-g1` @ `7450ee04` | PASS | PASS | PASS (MLX oracle) | 50.7 | 59.8 | 0 of 334 | 0:55 |
+| RecurrentGemma | `google/recurrentgemma-2b` @ `3620f4ca` | PASS | PASS | PASS | 10.5 | 8.1 | 0 of 350 | 2:19 |
+
+B=1 is the bench's sequential single-sequence baseline and B=4 its batched rate, both generation only over the same 8 requests (170 tokens). Wall is the whole `validate_arch` invocation, including the two engine loads and every compile. The scatter column counts the executable-source files that contain `iree_linalg_ext.scatter` against every dispatch file dumped for the family's four production modules (gate 1 and the batch engine). A first pass, before the cache path was made absolute, measured the same gates green with B=1/B=4 of 26.4/26.2 (Qwen3.5), 704.5/476.3 (Qwen3-Next), 730.2/652.1 (Kimi-Linear), 52.0/61.6 (RWKV7) and 11.1/8.4 (RecurrentGemma); the tiny synthetic and 0.1B families are launch-bound and vary run to run (Qwen3-Next's sequential baseline moved 453 to 704 tok/s), while the 0.8B model repeats within 3%.
+
+Uncached compile time per module at capacity 256 (seconds, from the dump wrapper's per-invocation timing, so it includes the dump overhead):
+
+| family | prefill | decode | prefill_logits | decode_ragged_logits B=4 |
+|--------|--------:|-------:|---------------:|-------------------------:|
+| Qwen3.5 | 20.6 | 5.4 | 21.2 | 7.1 |
+| Qwen3-Next | 7.1 | 2.6 | 7.1 | 4.7 |
+| Kimi-Linear | 16.7 | 3.5 | 9.5 | 4.0 |
+| RWKV7 | 16.8 | 4.5 | 17.5 | 4.6 |
+| RecurrentGemma | 11.8 | 8.4 | 13.8 | 15.9 |
+
+No lowering fix was needed. Every Phase 4 graph compiled for the CUDA target and ran unmodified, so the ROCm gates and the registered goldens are untouched; the only code this unit lands is measurement tooling (`delta_lowering_measure.py` gained the `cuda` target, plus the dump wrapper, the scatter summary and the driver script). The 64-step forward substitution the issue flagged as a compile risk is not one: the delta lowering table below shows the capacity-4096 graph compiling in 17.6 to 22.0 s on CUDA, against 22.0 to 24.6 s for llvm-cpu and 6.4 to 6.6 s for ROCm.
+
+### Delta probe on CUDA
+
+Every case of `spike/openxla/delta_gate.sh` on `cuda`, tolerance `5e-5`, 11/11 pass (`DELTA GATE: PASS`). Scalar prefill is checked against both HF chunked and recurrent references; per-channel uses the naive fp32 recurrence. Values are the max-abs over every reference for that case.
+
+| case | gate | o | S |
+|------|------|---:|---:|
+| decode, B=1 | scalar | 1.49e-8 | 1.19e-7 |
+| decode, B=3 | scalar | 5.96e-8 | 1.79e-7 |
+| decode, B=1 | per_channel | 1.49e-8 | 1.19e-7 |
+| decode, B=3 | per_channel | 5.96e-8 | 1.19e-7 |
+| prefill, real_len 100 < 256 | scalar | 4.77e-7 | 5.07e-7 |
+| prefill, real_len = 256 | scalar | 5.96e-7 | 7.75e-7 |
+| prefill, capacity 250, real_len 197 | scalar | 5.07e-7 | 1.79e-7 |
+| prefill, real_len 150, seed 11 (carried state) | scalar | 5.36e-7 | 4.17e-7 |
+| prefill, real_len 100 < 256 | per_channel | 2.53e-7 | 4.17e-7 |
+| prefill, real_len = 256 | per_channel | 2.98e-7 | 7.75e-7 |
+| prefill, capacity 250, real_len 197 | per_channel | 2.98e-7 | 5.36e-7 |
+
+Worst max-abs is 7.75e-7 (scalar and per-channel full prefill), against the `5e-5` bar. Per-case compile at the tiny dims is 0.3 to 3.0 s and per-case run 0.007 to 0.016 s, from the probe's own timing.
+
+`delta_lowering_measure.py --targets cuda --devices cuda` (tiny dims, `real_len = capacity - capacity/8`), uncached:
+
+| gate | capacity | ops | dispatches | cuda compile s / peak RSS MiB | transient MiB | err cuda |
+|------|---------:|----:|-----------:|------------------------------:|--------------:|---------:|
+| scalar | 256 | 597 | 115 | 3.81 / 184.2 | 1.0 | 5.96e-7 |
+| per_channel | 256 | 601 | 116 | 2.20 / 188.0 | 6.7 | 3.87e-7 |
+| scalar | 4096 | 1917 | 475 | 17.61 / 327.1 | 15.3 | 2.32e-6 |
+| per_channel | 4096 | 1921 | 476 | 22.02 / 323.0 | 107.2 | 8.34e-7 |
+
+The other columns match the llvm-cpu and ROCm rows above: the op and dispatch counts are target-independent, and the CUDA transient plan equals the other backends'. Raw rows are in `cuda_phase4_reference/delta-lowering-cuda.json`.
+
+Kimi-Linear's runtime probe dimensions, per-channel, on CUDA against the hip rows in `kimi_linear_reference/`:
+
+| dims | mode | cuda worst | hip worst |
+|------|------|-----------:|----------:|
+| `kda` (`Hv 4`, `Dk 16`) | decode, B=3 | 1.79e-7 | 1.19e-7 |
+| `kda` | prefill 256, real_len 200 | 3.58e-7 | 3.58e-7 |
+| `kimi_prod` (`Hv 32`, `Dk 128`) | decode, B=3 | 1.19e-7 | 1.19e-7 |
+| `kimi_prod` | prefill 256, real_len 200 | 2.83e-7 | 2.68e-7 |
+
+Probe compiles were 0.8 to 5.5 s at these dimensions; the `kimi_prod` prefill plans 798 MiB of transient, the same as the llvm-cpu measurement.
+
+### Throughput against hip
+
+On the real Qwen3.5-0.8B checkpoint CUDA and hip are at parity: 26.5 vs 29.4 tok/s sequential and 25.1 vs 18.0 tok/s at B=4, so batching pays on CUDA (0.9x) where it costs on hip (0.6x). On the tiny synthetic and 0.1B models CUDA decode is slower than hip (Kimi-Linear 621 vs 2115 tok/s at B=4, RWKV7 59.8 vs 85.4, Qwen3-Next 476 vs 1906 at hip's `--maxcap 12`), which is the small-graph launch path rather than the recurrent math. Batching ranges from 1.2x the sequential rate (RWKV7) to 0.8x (RecurrentGemma 2B); none of these is a gate.
+
+### Gates beyond validate_arch
+
+- RWKV7 synthetic parity on CUDA: `MLXCEL_RWKV7_FIXTURES=spike/openxla/rwkv7_reference/synthetic-fixture MLXCEL_XLA_PRECISION=f32 cargo test --profile test-fast --features xla-iree,test-utils --test xla_rwkv7 -- --ignored rwkv7_synthetic_parity` passes (1 passed, 6.05 s), the same committed float64 fixture and per-case logits tolerance the hip unit ran. Log: `cuda_phase4_reference/rwkv7-synthetic-parity-cuda.log`.
+- Qwen3.5 CLI and concurrent-server gate on CUDA (`spike/openxla/qwen3_5_cli_server_check.py --device cuda --bin-dir target/release`, the issue #3353 harness): `CLI/HF ORACLE: 40/40 TOKEN-EXACT PASS`, and 8/8 exact-text and token-count for four concurrent requests on both non-stream and SSE, each equal to its separate CLI reference (`result.json` `passed: true`). Evidence in `cuda_phase4_reference/server/`.
+- The Kimi-Linear and RWKV7 oracles are mlxcel's own MLX eager model (the issue's approved substitute for HF code that cannot run on CPU); the Qwen3.5, Qwen3-Next and RecurrentGemma oracles are HF transformers fp32.
+- Not run: any ROCm gate (there is no ROCm device on this host), the Kimi-Linear 48B-A3B checkpoint (its f32 load does not fit, as recorded under #3354), and the RWKV7 CLI/server harness. RecurrentGemma's gated licence is accepted on this account, so its real checkpoint ran.
+

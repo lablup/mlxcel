@@ -575,7 +575,7 @@ fn jamba_prefill_rows_match_token_by_token_decode() {
             .map(|i| (i * 5 + 1) % VOCAB)
             .collect();
 
-        let reference = build();
+        let reference = crate::models::pooled_model::Pooled::new(build());
         let seq_ref = SequenceId::from_raw(1_991_000 + case as u64);
         reference.prepare_sequence_state(seq_ref);
         let want: Vec<Vec<f32>> = tokens
@@ -586,7 +586,7 @@ fn jamba_prefill_rows_match_token_by_token_decode() {
             })
             .collect();
 
-        let model = build();
+        let model = crate::models::pooled_model::Pooled::new(build());
         let seq = SequenceId::from_raw(1_991_100 + case as u64);
         model.prepare_sequence_state(seq);
         if warm > 0 {
@@ -683,7 +683,7 @@ fn jamba_mamba_prefill_rows_match_token_by_token_decode() {
             .map(|i| (i * 7 + 3) % VOCAB)
             .collect();
 
-        let reference = build();
+        let reference = crate::models::pooled_model::Pooled::new(build());
         let seq_ref = SequenceId::from_raw(1_999_000 + case as u64);
         reference.prepare_sequence_state(seq_ref);
         let want: Vec<Vec<f32>> = tokens
@@ -694,7 +694,7 @@ fn jamba_mamba_prefill_rows_match_token_by_token_decode() {
             })
             .collect();
 
-        let model = build();
+        let model = crate::models::pooled_model::Pooled::new(build());
         let seq = SequenceId::from_raw(1_999_100 + case as u64);
         model.prepare_sequence_state(seq);
         if warm > 0 {
@@ -745,8 +745,10 @@ fn jamba_mamba_prefill_takes_the_fused_scan_where_a_port_exists() {
             .into_iter()
             .map(|(k, v)| (k, mlxcel_core::astype(&v, weight_dtype)))
             .collect();
-        let model = JambaModel::from_weights(mamba_config(), weights)
-            .expect("Mamba Jamba fixture must load");
+        let model = crate::models::pooled_model::Pooled::new(
+            JambaModel::from_weights(mamba_config(), weights)
+                .expect("Mamba Jamba fixture must load"),
+        );
         let seq = SequenceId::from_raw(1_981_000 + weight_dtype as u64);
         model.prepare_sequence_state(seq);
 
@@ -764,13 +766,18 @@ fn jamba_mamba_prefill_takes_the_fused_scan_where_a_port_exists() {
     }
 }
 
-fn batching_mamba_model() -> JambaModel {
-    JambaModel::from_weights(mamba_config(), mamba_weights()).expect("synthetic Mamba Jamba model")
+fn batching_mamba_model() -> crate::models::pooled_model::Pooled<JambaModel> {
+    crate::models::pooled_model::Pooled::new(
+        JambaModel::from_weights(mamba_config(), mamba_weights())
+            .expect("synthetic Mamba Jamba model"),
+    )
 }
 
-fn batching_attention_moe_model() -> JambaModel {
-    JambaModel::from_weights(moe_config(&quant_block(0, 0)), dense_expert_weights())
-        .expect("synthetic attention/MoE Jamba model")
+fn batching_attention_moe_model() -> crate::models::pooled_model::Pooled<JambaModel> {
+    crate::models::pooled_model::Pooled::new(
+        JambaModel::from_weights(moe_config(&quant_block(0, 0)), dense_expert_weights())
+            .expect("synthetic attention/MoE Jamba model"),
+    )
 }
 
 #[test]
@@ -854,8 +861,10 @@ fn jamba_forced_graph_scan_prefill_spans_blocks_and_matches_the_kernel() {
     let prompt: Vec<i32> = (0..len as i32).map(|i| (i * 7 + 3) % VOCAB).collect();
     let run = |forced: bool, seq: u64| {
         super::FORCE_GRAPH_SCAN.with(|f| f.set(forced));
-        let model = JambaModel::from_weights(mamba_config(), mamba_weights())
-            .expect("Mamba Jamba fixture must load");
+        let model = crate::models::pooled_model::Pooled::new(
+            JambaModel::from_weights(mamba_config(), mamba_weights())
+                .expect("Mamba Jamba fixture must load"),
+        );
         let seq = SequenceId::from_raw(seq);
         model.prepare_sequence_state(seq);
         let before = super::GRAPH_SCAN_STEPS.with(|n| n.get());
@@ -920,8 +929,10 @@ fn jamba_f16_cuda_kernel_matches_the_graph_scan_bit_for_bit() {
             .into_iter()
             .map(|(k, v)| (k, mlxcel_core::astype(&v, dtype::FLOAT16)))
             .collect();
-        let model = JambaModel::from_weights(mamba_config(), weights)
-            .expect("f16 Mamba Jamba fixture must load");
+        let model = crate::models::pooled_model::Pooled::new(
+            JambaModel::from_weights(mamba_config(), weights)
+                .expect("f16 Mamba Jamba fixture must load"),
+        );
         let seq = SequenceId::from_raw(seq);
         model.prepare_sequence_state(seq);
         super::FORCE_GRAPH_SCAN.with(|f| f.set(forced));
@@ -991,7 +1002,7 @@ fn jamba_ssm_a_is_float32_and_finite_for_an_f16_a_log() {
             .all(|(g, w)| g.is_finite() && ((g - w) / w).abs() < 1e-6),
         "A must equal -exp(A_log) in float32"
     );
-    assert_prefill_logits_finite(&model, "jamba");
+    assert_prefill_logits_finite(&crate::models::pooled_model::Pooled::new(model), "jamba");
 }
 
 /// Issue #3057, f16 activations: with every weight in f16, `scan_a` keeps `A`
@@ -1028,8 +1039,10 @@ fn jamba_f16_model_with_an_overflowing_a_log_keeps_finite_logits() {
             "model.layers.0.mamba.dt_proj.bias".into(),
             mlxcel_core::full_f32(&[i], ZERO_STEP_DT_BIAS, dtype::FLOAT16),
         );
-        let model = JambaModel::from_weights(mamba_config(), weights)
-            .expect("f16 Mamba Jamba fixture must load");
+        let model = crate::models::pooled_model::Pooled::new(
+            JambaModel::from_weights(mamba_config(), weights)
+                .expect("f16 Mamba Jamba fixture must load"),
+        );
         let seq = SequenceId::from_raw(3_057_100 + force_graph as u64);
         model.prepare_sequence_state(seq);
 

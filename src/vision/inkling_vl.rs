@@ -295,6 +295,43 @@ impl LanguageModel for InklingVlModel {
         LanguageModel::sequence_state_layout(&self.text)
     }
 
+    fn layer_state_kinds(&self) -> Option<Vec<mlxcel_core::cache::LayerStateKind>> {
+        LanguageModel::layer_state_kinds(&self.text)
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<mlxcel_core::cache::LayerState>> {
+        LanguageModel::make_layer_state(&self.text)
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<mlxcel_core::cache::LayerStateSnapshotSpec> {
+        LanguageModel::layer_state_snapshot_spec(&self.text)
+    }
+
+    fn forward_layer_state(
+        &self,
+        request: &mlxcel_core::cache::LayerStateForward<'_>,
+        rows: &mut [&mut [mlxcel_core::cache::LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        if let [state] = rows
+            && let Some(embeddings) = request.input_embeddings
+        {
+            return self.text.forward_prepared_embeddings_layer_state(
+                embeddings,
+                state,
+                request.last_pos,
+            );
+        }
+        LanguageModel::forward_layer_state(&self.text, request, rows)
+    }
+
+    fn rewind_layer_state_decode_appends(
+        &self,
+        layers: &mut [mlxcel_core::cache::LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        LanguageModel::rewind_layer_state_decode_appends(&self.text, layers, n)
+    }
+
     /// The text model owns the KV caches; forward what it stores (#2790).
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<mlxcel_core::cache::KVCacheMode>>> {
         LanguageModel::kv_cache_storage_modes(&self.text)
@@ -452,7 +489,10 @@ mod tests {
 
     #[test]
     fn model_owned_batched_multistep() {
-        crate::models::batched_decode_harness::assert_model_owned_multistep(tiny_vlm);
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        crate::models::batched_decode_harness::assert_model_owned_multistep(|| {
+            crate::models::pooled_model::Pooled::new(tiny_vlm())
+        });
     }
 
     fn tiny_vlm() -> InklingVlModel {
@@ -557,8 +597,9 @@ mod tests {
         let last_pos = mlxcel_core::array_shape(&prepared.inputs_embeds)[1] as usize - 1;
 
         let mut wrapper_caches = Vec::new();
+        let pooled = crate::models::pooled_model::Pooled::new(vlm);
         let wrapper_logits = LanguageModel::forward_last_logits_with_embeddings_and_sequence_id(
-            &vlm,
+            &pooled,
             &input_ids,
             Some(&prepared.inputs_embeds),
             Some(SequenceId::from_raw(901)),
@@ -566,11 +607,13 @@ mod tests {
             None,
             last_pos,
         );
-        let direct_logits = vlm.text.forward_last_prepared_embeddings_with_sequence_id(
-            &prepared.inputs_embeds,
-            Some(SequenceId::from_raw(902)),
-            last_pos,
-        );
+        let direct_logits = pooled
+            .text
+            .forward_last_prepared_embeddings_with_sequence_id(
+                &prepared.inputs_embeds,
+                None,
+                last_pos,
+            );
 
         if let Err(diff) = arrays_equal(&wrapper_logits, &direct_logits) {
             panic!(

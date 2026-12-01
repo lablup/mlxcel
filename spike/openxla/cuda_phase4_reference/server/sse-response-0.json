@@ -1,0 +1,649 @@
+{
+  "request": 0,
+  "mode": "sse",
+  "started": 1796125809.9864092,
+  "ended": 1796125814.5733948,
+  "body": {
+    "choices": [
+      {
+        "text": " Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe capital of France is",
+        "finish_reason": "length"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 5,
+      "completion_tokens": 40,
+      "total_tokens": 45
+    },
+    "sse_events": [
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125811,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Paris",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125811,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ".",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125811,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "\n",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "The",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " capital",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " of",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " France",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " is",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Paris",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ".",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "\n",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "The",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " capital",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " of",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " France",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " is",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Paris",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ".",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "\n",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "The",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " capital",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " of",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " France",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " is",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Paris",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ".",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "\n",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "The",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " capital",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " of",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " France",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " is",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Paris",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ".",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "\n",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "The",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " capital",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " of",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " France",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " is",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "",
+            "finish_reason": "length",
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-11defb29-ae19-468f-b37c-47df2a099837",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [],
+        "usage": {
+          "prompt_tokens": 5,
+          "completion_tokens": 40,
+          "total_tokens": 45
+        }
+      }
+    ]
+  }
+}

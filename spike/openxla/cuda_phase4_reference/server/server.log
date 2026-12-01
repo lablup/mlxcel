@@ -1,0 +1,30 @@
+2026-12-01T11:49:35.566336Z  WARN mlxcel::server::startup: CORS is set to allow all origins ('*') and no API key is set; this can be a security risk (cross-origin attacks). Set --api-key, or narrow --cors-origins / --allowed-origins
+2026-12-01T11:49:35.566515Z  INFO mlxcel::server::startup: effective KV cache mode kv_cache_mode=fp16 kv_bits=0 mla_latent_quant=auto
+2026-12-01T11:49:35.570753Z  INFO mlxcel::server::startup: resolved context and batch geometry (0 = the checkpoint's own trained context) ctx_size=2048 ctx_size_per_slot=512 context_slots=4 kv_unified=false n_parallel=4 prefill_chunk_size=2048 prefill_chunk_size_contended=512 max_kv_size=None
+2026-12-01T11:49:35.570867Z  INFO mlxcel::server::startup: Runtime device: CPU
+2026-12-01T11:49:35.859153Z  INFO mlxcel::server::startup: Tokenizer recognizes a think marker pair; defaulting chat_template kwarg `enable_thinking=true` (upstream PR #1114) marker_source="vocab" think_start=Some("<think>") think_end=Some("</think>") think_start_tokens_len=1 think_end_tokens_len=1
+2026-12-01T11:49:35.859235Z  INFO mlxcel::server::startup: DRY sequence breakers active (b10621 semantics: breaker token data derived from the vocabulary per request) breakers=["\n", ":", "\"", "*"]
+2026-12-01T11:49:35.859444Z  INFO mlxcel::server::xla_prompt_cache_guard: OpenXLA recurrent model (qwen3_5): prompt cache and APC disabled, because a saved token prefix cannot restore recurrent state model_type=qwen3_5
+2026-12-01T11:49:35.859730Z  INFO mlxcel::server::startup: Warming up model...
+2026-12-01T11:49:35.860055Z  INFO mlxcel::server::model_provider::model_worker: Model worker thread starting (OpenXLA continuous batching, B_max=4, capacities=[256], device=cuda), loading model... capacities=[256] capacity_pinned_by_operator=true image_floor=None
+2026-12-01T11:50:04.655055Z  INFO mlxcel::server::model_provider::model_worker: OpenXLA capacity buckets compiled capacities=[256]
+2026-12-01T11:50:04.655861Z  INFO mlxcel::server::model_provider::model_worker: OpenXLA model qwen3.5-0.8b loaded in 28.796s (B_max=4, capacities=[256], device=cuda) worker_model_id=qwen3.5-0.8b load_seconds=28.795554498
+2026-12-01T11:50:04.655873Z  INFO mlxcel::server::batch::xla_worker: OpenXLA serve worker starting (continuous batching, B_max=4, sampling, stop strings)
+2026-12-01T11:50:05.107380Z  INFO mlxcel::server::startup: Warmup complete
+2026-12-01T11:50:05.107620Z  INFO mlxcel::server::startup: model_type=Qwen35VLM: enabling native video_url content block support
+2026-12-01T11:50:05.108615Z  WARN mlxcel::server::startup: The loaded model accepts video input, but `ffmpeg` and `ffprobe` are not both on PATH, so every video request will be refused. The check is cached for the life of the process: restart the server after installing ffmpeg.
+2026-12-01T11:50:05.111138Z  INFO mlxcel::server::startup: Starting mlxcel server on http://127.0.0.1:43623
+2026-12-01T11:50:05.111146Z  INFO mlxcel::server::startup: Detected 1 GPU(s)
+2026-12-01T11:50:05.111149Z  INFO mlxcel::server::startup: Endpoints:
+2026-12-01T11:50:05.111151Z  INFO mlxcel::server::startup:   POST /v1/chat/completions  - OpenAI chat completions
+2026-12-01T11:50:05.111152Z  INFO mlxcel::server::startup:   POST /v1/completions       - OpenAI text completions
+2026-12-01T11:50:05.111154Z  INFO mlxcel::server::startup:   GET  /v1/models            - List models
+2026-12-01T11:50:05.111156Z  INFO mlxcel::server::startup:   POST /completion           - llama-server native completion
+2026-12-01T11:50:05.111158Z  INFO mlxcel::server::startup:   POST /tokenize             - Tokenize text
+2026-12-01T11:50:05.111160Z  INFO mlxcel::server::startup:   POST /detokenize           - Detokenize tokens
+2026-12-01T11:50:05.111161Z  INFO mlxcel::server::startup:   GET  /props                - Server properties
+2026-12-01T11:50:05.111163Z  INFO mlxcel::server::startup:   GET  /slots                - Slot status
+2026-12-01T11:50:05.111165Z  INFO mlxcel::server::startup:   GET  /health               - Health check
+2026-12-01T11:50:14.577166Z  INFO mlxcel::server::shutdown: shutdown signal received: SIGTERM
+2026-12-01T11:50:14.617828Z  INFO mlxcel::server::batch::xla_worker: OpenXLA serve worker stopped
+2026-12-01T11:50:14.800780Z  INFO mlxcel::server::startup: model worker exited before process exit

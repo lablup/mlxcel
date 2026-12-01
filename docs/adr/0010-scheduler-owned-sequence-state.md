@@ -63,7 +63,29 @@ The recorded reasons reduce to one: a sequence's state is a heterogeneous vector
 
 The vector is keyed on the model's natural layout, not on the allocated backend. Under the paged decode override every family is allocated as `PagedKvCache` for block accounting (#1346), and a scheduler-owned sequence still carries its layer state there, with the paged table a length mirror exactly as it was for the model-owned layout.
 
-`LayerState::new` is the only place that maps `Sliding` to a `RotatingKVCache`. Replacing that storage with window-bounded paged blocks (#3256) changes that constructor, the `Rotating` arms in `layer_state.rs`, and the `Rotating` arms of the snapshot code, and nothing in a model file.
+`LayerState::new` is the only place that maps `Sliding` to a `RotatingKVCache`. Replacing that storage with window-bounded paged blocks (#3256) adds `LayerState::PagedSliding(PagedSlidingKVCache)` backed by the shared `PagedBlockPool`, keeping `RotatingKVCache` for quantized KV modes and families that have not opted in.
+
+### Paged sliding-window storage and retired-block retention (issue #3256)
+
+FP16 sequences of an opted-in scheduler-owned sliding-window family (`LanguageModel::supports_paged_sliding_state()`, enabled for Gemma 3 and Gemma 4 — text, VL, and Unified — while quantized modes stay on `RotatingKVCache` and ring snapshots) live in the shared `PagedBlockPool` on every attention layer:
+
+- **One backend per sequence.** Full-attention layers are pool-backed `LayerState::Kv(KVCache)`, sliding-window layers are `LayerState::PagedSliding(PagedSlidingKVCache)`, and KV-shared layers (`LayerStateKind::None`, Gemma 4 E-series) stay `LayerState::Empty` and allocate no blocks.
+- **Window-bounded live table.** `PagedLayerState` tracks `block_base`, `window`, `retired`, and `anchors`. Before each append, the pool advances `logical_start` to `len - (window - 1)` and moves head blocks wholly before `logical_start` from `block_ids` to `retired`, so live blocks per sliding layer stay at or below `ceil(window / block_size) + 1` regardless of prompt length.
+- **Retired-block prompt-cache retention and anchor-aware eviction.** With the prompt cache off, retired blocks are released immediately except a one-block rewind reserve (`REWIND_RESERVE_BLOCKS`) for lookahead/speculative rewinds. With the prompt cache on, retired blocks stay pinned up to a per-layer cap derived from `PromptCacheConfig::capacity_bytes`, and the system-prompt root and history boundary are recorded as `anchors`. Both live retirement and store-level byte-budget eviction (`PromptCacheStore::enforce_caps` / `DetachedPagedCacheSet::evict_one_retired_block`) shed unanchored retired blocks oldest-first before anchored ones, preserving anchor reuse points under budget pressure.
+- **Prefix reuse at any block boundary.** A donated paged sliding sequence enters the radix-trie prompt cache instead of the snapshot bucket. Lookup adopts by clone at the largest block boundary `d` whose full layers hold `[0, d)` and whose sliding layers still hold the blocks covering `[d - window, d)`. When no such boundary reaches `min_prefix_tokens` even though the token match does, the request records `sliding_window_evicted`. Retired block counts and bytes are exposed on `/v1/cache/stats` as `sliding_retired_blocks`, `sliding_retired_bytes`, and `reject_sliding_window_evicted`.
+
+### Composite per-layer state (issue #3329)
+
+Families that hold more than one storage under a single layer index — DeepSeek V4 (a rotating local KV plus one or two pooling caches), IQuest-Coder Loop (a full pass-1 KV plus a rotating pass-2 KV), and future hybrids such as Falcon-H1 and Inkling (full KV plus SSM/convolution state) — use a recursive `LayerStateKind::Composite(Vec<LayerStateKind>)` and `LayerState::Composite(Vec<LayerState>)` variant.
+
+- `SequenceCacheSet` keeps `Option<Vec<LayerState>>` with `len() == num_layers()`, so single-storage families pay zero extra indirection and `LanguageModel::forward_layer_state` keeps its `&mut [&mut [LayerState]]` signature.
+- `LayerState::{matches_kind, offset, visible_len, nbytes, rewind_padded_prefill, rewind_decode_appends, flush_decode_undo}` compose recursively over the parts, with atomic rewind checks so a failing part leaves earlier parts untouched.
+- `state_snapshot` recurses into `Composite`: when all parts have disjoint encoder namespaces (`[Full, Sliding]` under `Windowed`, `[Full, Recurrent]` under `Hybrid`), they share the layer's `layer{i}` prefix; when multiple parts share a storage category, each part gets a `layer{i}.part{j}` sub-prefix so tensor names stay unique.
+- `LanguageModel::layer_state_paged_lengths` defaults to `LayerState::visible_len`, and families whose non-KV state grows with absolute position (DeepSeek V4's pooling caches) override it to mirror the monotonic `offset` into the paged shadow state.
+
+Rejected: replacing `Vec<LayerState>` with a per-layer group (`Vec<Vec<LayerState>>` or `Vec<LayerGroup>`) across `SequenceCacheSet` and `forward_layer_state`. That would force every single-storage family (Gemma 3, Qwen 3.5, and ~20 others) through an extra indirection and churn the trait signature for the benefit of ~4 composite families.
+
+Rejected: flattening composite layers into a `Vec<LayerState>` with `len() > num_layers()`. That breaks the 1-to-1 `layer_state.len() == num_layers()` invariant relied on by paged shadow accounting (`sync_paged_state_with_lengths`), per-layer storage-mode reporting, and `layer{i}` snapshot prefixes.
 
 ### How a forward reaches the state
 

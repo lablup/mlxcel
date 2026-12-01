@@ -139,44 +139,21 @@ help: ## Show this help message
 	@echo "$(BOLD)Usage:$(RESET)"
 	@echo "  make $(CYAN)<target>$(RESET) [VARIABLE=value]"
 	@echo ""
-	@echo "$(BOLD)Build Targets:$(RESET)"
-	@grep -E '^[a-zA-Z0-9_.-]+:.*?## .*$$' $(MAKEFILE_LIST) | grep -E '(build|release|debug)' | awk 'BEGIN {FS = ":.*?## "}; {printf "  $(CYAN)%-20s$(RESET) %s\n", $$1, $$2}'
-	@echo ""
-	@echo "$(BOLD)IREE Backend Targets:$(RESET)"
-	@grep -E '^[a-zA-Z0-9_.-]+:.*?## .*$$' $(MAKEFILE_LIST) | grep -E '(iree)' | awk 'BEGIN {FS = ":.*?## "}; {printf "  $(CYAN)%-20s$(RESET) %s\n", $$1, $$2}'
-	@echo ""
-	@echo "$(BOLD)Test Targets:$(RESET)"
-	@grep -E '^[a-zA-Z0-9_.-]+:.*?## .*$$' $(MAKEFILE_LIST) | grep -E '(test|check|lint|clippy)' | awk 'BEGIN {FS = ":.*?## "}; {printf "  $(CYAN)%-20s$(RESET) %s\n", $$1, $$2}'
-	@echo ""
-	@echo "$(BOLD)Run Targets:$(RESET)"
-	@grep -E '^[a-zA-Z0-9_.-]+:.*?## .*$$' $(MAKEFILE_LIST) | grep -E '(run|serve|generate)' | awk 'BEGIN {FS = ":.*?## "}; {printf "  $(CYAN)%-20s$(RESET) %s\n", $$1, $$2}'
-	@echo ""
-	@echo "$(BOLD)Help & Documentation:$(RESET)"
-	@grep -E '^[a-zA-Z0-9_.-]+:.*?## .*$$' $(MAKEFILE_LIST) | grep -E '(help|doc|info)' | awk 'BEGIN {FS = ":.*?## "}; {printf "  $(CYAN)%-20s$(RESET) %s\n", $$1, $$2}'
-	@echo ""
-	@echo "$(BOLD)Benchmark Targets:$(RESET)"
-	@grep -E '^[a-zA-Z0-9_.-]+:.*?## .*$$' $(MAKEFILE_LIST) | grep -E '(bench)' | awk 'BEGIN {FS = ":.*?## "}; {printf "  $(CYAN)%-20s$(RESET) %s\n", $$1, $$2}'
-	@echo ""
-	@echo "$(BOLD)Webpage Targets:$(RESET)"
-	@grep -E '^[a-zA-Z0-9_.-]+:.*?## .*$$' $(MAKEFILE_LIST) | grep -E '(webpage)' | awk 'BEGIN {FS = ":.*?## "}; {printf "  $(CYAN)%-20s$(RESET) %s\n", $$1, $$2}'
-	@echo ""
-	@echo "$(BOLD)Utility Targets:$(RESET)"
-	@grep -E '^[a-zA-Z0-9_.-]+:.*?## .*$$' $(MAKEFILE_LIST) | grep -E '(clean|fmt|install)' | grep -v '^bench' | awk 'BEGIN {FS = ":.*?## "}; {printf "  $(CYAN)%-20s$(RESET) %s\n", $$1, $$2}'
-	@echo ""
-	@echo "$(BOLD)Maintenance Targets:$(RESET)"
-	@grep -E '^[a-zA-Z0-9_.-]+:.*?## .*$$' $(MAKEFILE_LIST) | grep -E '^(update|tree|outdated|verify-versions|verify-kernel-dtype-keys|verify-used-by|verify-env-var-docs|verify-binary-assets|verify-windows-paths|verify-report-layout|reports-index|reports-index-current|verify-reports-index|bump-version):' | awk 'BEGIN {FS = ":.*?## "}; {printf "  $(CYAN)%-20s$(RESET) %s\n", $$1, $$2}'
-	@echo ""
+	@awk -v cyan="$(CYAN)" -v bold="$(BOLD)" -v reset="$(RESET)" -f scripts/make_help.awk $(firstword $(MAKEFILE_LIST))
 	@echo "$(BOLD)Variables:$(RESET)"
-	@echo "  $(CYAN)MODEL$(RESET)    Path to model directory (default: ./models/default)"
-	@echo "  $(CYAN)PROMPT$(RESET)   Generation prompt (default: \"Hello, world!\")"
-	@echo "  $(CYAN)HOST$(RESET)     Server host (default: 127.0.0.1)"
-	@echo "  $(CYAN)PORT$(RESET)     Server port (default: 8080)"
+	@echo "  $(CYAN)MODEL$(RESET)            Path to model directory (default: ./models/default)"
+	@echo "  $(CYAN)PROMPT$(RESET)           Generation prompt (default: \"Hello, world!\")"
+	@echo "  $(CYAN)HOST$(RESET)             Server host (default: 127.0.0.1)"
+	@echo "  $(CYAN)PORT$(RESET)             Server port (default: 8080)"
+	@echo "  $(CYAN)WEBUI_MODELS_DIR$(RESET) Model directory the WebUI lists (default: ./models)"
+	@echo "  $(CYAN)WEBUI_ARGS$(RESET)       Extra serve-webui flags, e.g. \"--api-key-file <path>\""
 	@echo ""
 	@echo "$(BOLD)Examples:$(RESET)"
 	@echo "  make build                           # Debug build"
 	@echo "  make release                         # Optimized release build"
 	@echo "  make run-generate MODEL=./models/llama PROMPT=\"Tell me a joke\""
 	@echo "  make serve MODEL=./models/qwen PORT=8000"
+	@echo "  make serve-webui                     # WebUI at http://127.0.0.1:8080/webui/"
 	@echo "  make test                            # Run all tests"
 	@echo "  make verify                          # macOS merge gate (fmt + clippy + test)"
 	@echo "  make verify-test-cuda                # Linux/NVIDIA merge gate (workspace, single threaded)"
@@ -428,7 +405,7 @@ run-generate-release: release-cli ## Run text generation (release mode)
 	./target/release/$(BIN_CLI) generate -m $(MODEL_ARG) -p $(PROMPT_ARG)
 
 .PHONY: run-list
-run-list: build-cli ## List supported models
+run-list: build-cli ## List checkpoints in the local download cache (`mlxcel list`; `mlxcel arch` lists supported architectures)
 	$(CARGO) run --bin $(BIN_CLI) -- list
 
 .PHONY: serve
@@ -440,6 +417,21 @@ serve: build-server ## Start the HTTP server
 serve-release: release-server ## Start the HTTP server (release mode)
 	@echo "$(CYAN)Starting server on $(HOST):$(PORT) (release)...$(RESET)"
 	./target/release/$(BIN_SERVER) --model $(MODEL_ARG) --host $(HOST) --port $(PORT)
+
+# The WebUI runs in router mode over WEBUI_MODELS_DIR, so models are started from
+# the browser. Passing MODEL=... on the command line or in the environment
+# switches to single-model mode instead (the WebUI then shows that one model).
+# Release build only: a debug build is too slow to chat with. Without an API key
+# the server prints a one-time session key and so refuses to start unless it runs
+# on an interactive terminal; pass WEBUI_ARGS="--api-key-file <path>" otherwise.
+WEBUI_MODELS_DIR ?= ./models
+WEBUI_ARGS ?=
+WEBUI_SOURCE_ARG = $(if $(filter-out undefined default file,$(origin MODEL)),--model $(MODEL_ARG),--models-dir $(call model_arg,$(value WEBUI_MODELS_DIR)))
+
+.PHONY: serve-webui
+serve-webui: release-server ## Start the release server with the WebUI at /webui/ (WEBUI_MODELS_DIR or MODEL)
+	@echo "$(CYAN)Starting server with WebUI at http://$(HOST):$(PORT)/webui/ ...$(RESET)"
+	./target/release/$(BIN_SERVER) --webui $(WEBUI_SOURCE_ARG) --host $(HOST) --port $(PORT) $(WEBUI_ARGS)
 
 # ============================================================================
 # Help & Documentation Targets
@@ -507,7 +499,7 @@ info: ## Show project information
 	@echo ""
 
 .PHONY: models
-models: run-list ## Alias for run-list (show supported models)
+models: run-list ## Alias for run-list (local download cache)
 
 # ============================================================================
 # Utility Targets
@@ -839,6 +831,13 @@ verify-clippy-rocm: ## ROCm lint: clippy --workspace --all-targets --features ro
 	@echo "$(CYAN)[verify] clippy (workspace, all targets, features=rocm)...$(RESET)"
 	$(CARGO) clippy --workspace --all-targets $(ROCM_JOBS) --features rocm -- -D warnings
 
+.PHONY: verify-clippy-xla verify-clippy-xla-iree
+verify-clippy-xla: ## Lint the standalone OpenXLA backend
+	$(CARGO) clippy --features xla-backend --all-targets -- -D warnings
+
+verify-clippy-xla-iree: ## Lint IREE and test utilities (load scripts/iree/setup-<platform>.sh --env first)
+	$(CARGO) clippy --features xla-iree,test-utils --all-targets -- -D warnings
+
 .PHONY: verify-rocm-smoke
 verify-rocm-smoke: ## ROCm smoke: build, link and generate on the GPU, asserting the device and the output (issue #1811)
 	@echo "$(CYAN)[verify] rocm smoke (build, link, generate)...$(RESET)"
@@ -877,7 +876,7 @@ verify-rocm-held: ## ROCm gate for a shared host: build unlocked, then run verif
 	@bash scripts/rocm_gpu_guard.sh --hold -- $(MAKE) verify-rocm
 
 .PHONY: verify-versions
-verify-versions: ## Assert every version-tracking workspace crate carries the root `mlxcel` version
+verify-versions: ## Assert every version-tracking workspace crate and the Helm chart carry the root `mlxcel` version
 	@echo "$(CYAN)[verify] workspace crate versions...$(RESET)"
 	@python3 scripts/ci/check_crate_versions.py
 
@@ -1157,7 +1156,7 @@ verify-webui-cuda: ## Validate root-run CUDA installed-artifact evidence JSON; s
 	@$(WEBUI_EVIDENCE_PY) scripts/ci/check_webui_evidence.py cuda --evidence "$(WEBUI_CUDA_EVIDENCE)"
 
 .PHONY: bump-version
-bump-version: ## Release: set every version-tracking crate to VERSION and sync Cargo.lock (make bump-version VERSION=0.5.0)
+bump-version: ## Release: set every version-tracking crate and the Helm chart to VERSION and sync Cargo.lock (make bump-version VERSION=0.5.0)
 	@test -n "$(VERSION)" || { echo "$(RED)usage: make bump-version VERSION=0.5.0$(RESET)"; exit 1; }
 	@python3 scripts/ci/check_crate_versions.py --set "$(VERSION)"
 	@$(CARGO) update $$(python3 scripts/ci/check_crate_versions.py --print-update-args)

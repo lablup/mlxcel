@@ -21,7 +21,6 @@ mod thinking;
 mod tiktoken;
 
 use anyhow::Result;
-use hf_hub::api::sync::Api;
 use sentencepiece::SentencePieceProcessor;
 use std::collections::HashMap;
 use std::path::Path;
@@ -1187,17 +1186,11 @@ fn download_remote_tokenizer(repo_id: &str) -> Result<tokenizers::Tokenizer> {
     // an air-gapped `--offline` run of a starmie-era moondream2 checkpoint
     // still tried to reach huggingface.co and failed to start.
     crate::downloader::ensure_online(&format!("the tokenizer for '{repo_id}'"))?;
-    let api = Api::new()
-        .map_err(|err| anyhow::anyhow!("Failed to initialize Hugging Face API: {}", err))?;
-    let repo = api.model(repo_id.to_string());
-    let tokenizer_path = repo.get("tokenizer.json").map_err(|err| {
-        anyhow::anyhow!(
-            "Failed to download tokenizer.json from {}: {}",
-            repo_id,
-            err
-        )
-    })?;
-    tokenizers::Tokenizer::from_file(tokenizer_path).map_err(|err| anyhow::anyhow!(err))
+    // Read through hf-hub's cache only when another account cannot have
+    // planted or changed the cached copy (issue #3570); otherwise it is
+    // fetched again into a private temporary directory.
+    let bytes = crate::downloader::trusted_hub_file_bytes(repo_id, "tokenizer.json")?;
+    tokenizers::Tokenizer::from_bytes(bytes).map_err(|err| anyhow::anyhow!(err))
 }
 
 /// Build a JSON object for one of PLaMo's four special tokens, in the shape the
@@ -1505,6 +1498,21 @@ fn plamo_extra_added_tokens(model_path: &Path, vocab_len: usize) -> Result<Vec<(
 /// a `Split(behavior="isolated")` pre-tokenizer.
 const QWEN2_PRETOKENIZE_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// The `tokenizer_class` a slow-tokenizer directory (`vocab.json` +
+/// `merges.txt`) declares in `tokenizer_config.json`, or `None` when either file
+/// is missing or the config cannot be read.
+fn slow_bpe_tokenizer_class(model_path: &Path) -> Option<String> {
+    if !model_path.join("vocab.json").exists() || !model_path.join("merges.txt").exists() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(model_path.join("tokenizer_config.json")).ok()?;
+    let config = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    config
+        .get("tokenizer_class")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
 /// Does this directory hold a Qwen2-family slow tokenizer (`vocab.json` +
 /// `merges.txt`) rather than an exported `tokenizer.json`?
 ///
@@ -1514,63 +1522,46 @@ const QWEN2_PRETOKENIZE_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}
 /// different normalizer, pre-tokenizer regex, or prefix-space convention) must
 /// not be silently tokenized with Qwen2's rules.
 fn is_qwen2_slow_tokenizer_dir(model_path: &Path) -> bool {
-    if !model_path.join("vocab.json").exists() || !model_path.join("merges.txt").exists() {
-        return false;
-    }
-    let Ok(raw) = std::fs::read_to_string(model_path.join("tokenizer_config.json")) else {
-        return false;
-    };
-    let Ok(config) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return false;
-    };
     matches!(
-        config.get("tokenizer_class").and_then(|v| v.as_str()),
+        slow_bpe_tokenizer_class(model_path).as_deref(),
         Some("Qwen2Tokenizer") | Some("Qwen2TokenizerFast")
     )
 }
 
-/// Build a HuggingFace [`tokenizers::Tokenizer`] from a Qwen2 slow-tokenizer
-/// directory (`vocab.json` + `merges.txt` + added tokens).
+/// Does this directory hold a GPT-2 slow tokenizer (`vocab.json` +
+/// `merges.txt` with `tokenizer_class` `GPT2Tokenizer` / `GPT2TokenizerFast`)?
 ///
-/// `nvidia/LocateAnything-3B` and its MLX conversions ship the slow-tokenizer
-/// files only, so `Tokenizer::from_file` has nothing to read. Transformers
-/// handles that by running `Qwen2Converter`
-/// (`transformers/convert_slow_tokenizer.py`) at load time; this is the same
-/// construction, component for component:
+/// `Nikity/lille-130m-instruct` ships exactly this (issue #3569). Like the
+/// Qwen2 check, the class must name GPT-2: the file pair alone says nothing
+/// about the normalizer or the split regex, so a directory of another family
+/// (or with no `tokenizer_config.json`) is left alone.
+fn is_gpt2_slow_tokenizer_dir(model_path: &Path) -> bool {
+    matches!(
+        slow_bpe_tokenizer_class(model_path).as_deref(),
+        Some("GPT2Tokenizer") | Some("GPT2TokenizerFast")
+    )
+}
+
+/// Read a boolean key from `tokenizer_config.json`, `None` when the file, the
+/// key, or a boolean value is absent.
+fn tokenizer_config_bool(model_path: &Path, key: &str) -> Option<bool> {
+    std::fs::read_to_string(model_path.join("tokenizer_config.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|cfg| cfg.get(key).and_then(|v| v.as_bool()))
+}
+
+/// Read `vocab.json` + `merges.txt` and build the byte-level `BPE` model both
+/// slow-tokenizer converters (`Qwen2Converter`, `GPT2Converter`) use: no unk
+/// token, no subword prefix or suffix, `fuse_unk = false`, `byte_fallback =
+/// false`. Returns the model and the base vocab size.
 ///
-/// - model: byte-level `BPE` from `vocab.json` / `merges.txt`, no unk token,
-///   no subword prefix or suffix, `fuse_unk = false`, `byte_fallback = false`;
-/// - normalizer: `NFC`;
-/// - pre-tokenizer: `Sequence[Split(PRETOKENIZE_REGEX, isolated), ByteLevel(add_prefix_space, use_regex = false)]`;
-/// - decoder: `ByteLevel`;
-/// - post-processor: `ByteLevel(trim_offsets = false)`.
-///
-/// `add_prefix_space` comes from `tokenizer_config.json` and defaults to
-/// `false`, matching `getattr(self.original_tokenizer, "add_prefix_space", False)`
-/// in the converter.
-///
-/// `vocab.json` is checked to be densely numbered (every id in `0..len` used
-/// exactly once) before anything else is built, and a checkpoint that fails
-/// that check is refused. `tokenizers` derives the first added-token id from
-/// `BPE::get_vocab_size()`, which is `vocab.len()` no matter which ids the file
-/// actually occupies, so a gap below `len` hands the first added token an id the
-/// base vocab already owns: both contents then resolve to that id and the base
-/// one stops decoding. The library exposes no way to steer that starting id, so
-/// recomputing a base size here would not help and a sparse `vocab.json` simply
-/// cannot be loaded soundly through this path.
-///
-/// The added tokens (`added_tokens.json`, or `added_tokens_decoder` in
-/// `tokenizer_config.json` when it carries per-token flags) are registered in
-/// ascending id order and then verified: `tokenizers` assigns added-token ids
-/// sequentially from the base vocab size, so an out-of-order id in the
-/// checkpoint would silently shift every later token. LocateAnything's 1038
-/// added tokens include the 1001 coordinate tokens `<0>`..`<1000>` that carry
-/// its box output, so an off-by-one there would corrupt every box rather than
-/// fail loudly. Registration is batched over consecutive runs of the same
-/// `special` flag; the loop comment records the measured cost of not doing that
-/// and why runs rather than two groups.
-fn build_qwen2_bpe_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer> {
-    use tokenizers::Tokenizer;
+/// `vocab.json` is checked to be densely numbered first (see
+/// [`validate_dense_vocab_ids`]); `family` only names the tokenizer in errors.
+fn build_slow_byte_level_bpe(
+    model_path: &Path,
+    family: &str,
+) -> Result<(tokenizers::models::bpe::BPE, u32)> {
     use tokenizers::models::bpe::BPE;
 
     let vocab_path = model_path.join("vocab.json");
@@ -1617,7 +1608,48 @@ fn build_qwen2_bpe_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer>
         .continuing_subword_prefix(String::new())
         .end_of_word_suffix(String::new())
         .build()
-        .map_err(|e| anyhow::anyhow!("Failed to build Qwen2 BPE model: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("Failed to build {family} BPE model: {}", e))?;
+    Ok((model, base_vocab_size))
+}
+
+/// Build a HuggingFace [`tokenizers::Tokenizer`] from a Qwen2 slow-tokenizer
+/// directory (`vocab.json` + `merges.txt` + added tokens).
+///
+/// `nvidia/LocateAnything-3B` and its MLX conversions ship the slow-tokenizer
+/// files only, so `Tokenizer::from_file` has nothing to read. Transformers
+/// handles that by running `Qwen2Converter`
+/// (`transformers/convert_slow_tokenizer.py`) at load time; this is the same
+/// construction, component for component:
+///
+/// - model: byte-level `BPE` from `vocab.json` / `merges.txt`, no unk token,
+///   no subword prefix or suffix, `fuse_unk = false`, `byte_fallback = false`;
+/// - normalizer: `NFC`;
+/// - pre-tokenizer: `Sequence[Split(PRETOKENIZE_REGEX, isolated), ByteLevel(add_prefix_space, use_regex = false)]`;
+/// - decoder: `ByteLevel`;
+/// - post-processor: `ByteLevel(trim_offsets = false)`.
+///
+/// `add_prefix_space` comes from `tokenizer_config.json` and defaults to
+/// `false`, matching `getattr(self.original_tokenizer, "add_prefix_space", False)`
+/// in the converter.
+///
+/// `vocab.json` is checked to be densely numbered (every id in `0..len` used
+/// exactly once) before anything else is built, and a checkpoint that fails
+/// that check is refused. `tokenizers` derives the first added-token id from
+/// `BPE::get_vocab_size()`, which is `vocab.len()` no matter which ids the file
+/// actually occupies, so a gap below `len` hands the first added token an id the
+/// base vocab already owns: both contents then resolve to that id and the base
+/// one stops decoding. The library exposes no way to steer that starting id, so
+/// recomputing a base size here would not help and a sparse `vocab.json` simply
+/// cannot be loaded soundly through this path.
+///
+/// The added tokens (`added_tokens.json`, or `added_tokens_decoder` in
+/// `tokenizer_config.json` when it carries per-token flags) go through
+/// [`register_slow_added_tokens`], and any of them claiming an id inside the
+/// base vocab is refused.
+fn build_qwen2_bpe_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer> {
+    use tokenizers::Tokenizer;
+
+    let (model, base_vocab_size) = build_slow_byte_level_bpe(model_path, "Qwen2")?;
 
     let mut tokenizer = Tokenizer::new(model);
     // Set before any token is added: since tokenizers 0.23 the normalizer is
@@ -1626,11 +1658,7 @@ fn build_qwen2_bpe_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer>
         .with_normalizer(Some(tokenizers::normalizers::unicode::NFC))
         .map_err(|e| anyhow::anyhow!("Failed to set Qwen2 NFC normalizer: {}", e))?;
 
-    let add_prefix_space = std::fs::read_to_string(model_path.join("tokenizer_config.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|cfg| cfg.get("add_prefix_space").and_then(|v| v.as_bool()))
-        .unwrap_or(false);
+    let add_prefix_space = tokenizer_config_bool(model_path, "add_prefix_space").unwrap_or(false);
 
     let split = tokenizers::pre_tokenizers::split::Split::new(
         tokenizers::pre_tokenizers::split::SplitPattern::Regex(QWEN2_PRETOKENIZE_REGEX.to_string()),
@@ -1652,14 +1680,375 @@ fn build_qwen2_bpe_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer>
         tokenizers::processors::byte_level::ByteLevel::default().trim_offsets(false),
     ));
 
+    register_slow_added_tokens(
+        &mut tokenizer,
+        model_path,
+        base_vocab_size,
+        InVocabAddedTokens::Refuse,
+    )?;
+
+    Ok(tokenizer)
+}
+
+/// Build a HuggingFace [`tokenizers::Tokenizer`] from a GPT-2 slow-tokenizer
+/// directory (`vocab.json` + `merges.txt` + added tokens), issue #3569.
+///
+/// This is what transformers' `GPT2Tokenizer` builds from the same files (in
+/// 5.x it constructs the `tokenizers` pipeline itself; 4.x ran
+/// `GPT2Converter`), component for component:
+///
+/// - model: byte-level `BPE`, as [`build_slow_byte_level_bpe`] builds it;
+/// - normalizer: none;
+/// - pre-tokenizer and decoder: `ByteLevel(add_prefix_space, trim_offsets =
+///   true, use_regex = true)`, so the GPT-2 split regex runs inside ByteLevel;
+/// - post-processor: `ByteLevel(trim_offsets = false)`, or, when
+///   `add_bos_token` / `add_eos_token` is true, the `TemplateProcessing`
+///   transformers installs (see [`gpt2_bos_eos_template`]).
+///
+/// `add_prefix_space`, `add_bos_token` and `add_eos_token` come from
+/// `tokenizer_config.json` and default to `false`, as `GPT2Tokenizer` does.
+/// The named specials are resolved by [`gpt2_named_special_tokens`]. Lille sets `add_prefix_space: true`,
+/// which is why `Hello` encodes as `ĠHello` (18435) there.
+///
+/// GPT-2 exports often list their specials in `vocab.json` as well as in
+/// `added_tokens_decoder` (Lille's five sit at 32763..32767 in both). Such an
+/// entry is accepted when `vocab.json` maps the same content to the same id
+/// and refused otherwise.
+fn build_gpt2_bpe_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer> {
+    use tokenizers::Tokenizer;
+
+    let (model, base_vocab_size) = build_slow_byte_level_bpe(model_path, "GPT-2")?;
+    let mut tokenizer = Tokenizer::new(model);
+
+    let add_prefix_space = tokenizer_config_bool(model_path, "add_prefix_space").unwrap_or(false);
+    let byte_level = tokenizers::pre_tokenizers::byte_level::ByteLevel::new(
+        add_prefix_space,
+        /* trim_offsets */ true,
+        /* use_regex */ true,
+    );
+    tokenizer.with_pre_tokenizer(Some(byte_level));
+    tokenizer.with_decoder(Some(byte_level));
+
+    register_slow_added_tokens(
+        &mut tokenizer,
+        model_path,
+        base_vocab_size,
+        InVocabAddedTokens::AcceptSameEntry,
+    )?;
+    let specials = gpt2_named_special_tokens(model_path);
+    register_named_specials_in_vocab(&mut tokenizer, &specials.all, model_path)?;
+
+    let add_bos = tokenizer_config_bool(model_path, "add_bos_token").unwrap_or(false);
+    let add_eos = tokenizer_config_bool(model_path, "add_eos_token").unwrap_or(false);
+    match gpt2_bos_eos_template(&tokenizer, model_path, &specials, add_bos, add_eos)? {
+        Some(template) => {
+            tokenizer.with_post_processor(Some(template));
+        }
+        None => {
+            tokenizer.with_post_processor(Some(
+                tokenizers::processors::byte_level::ByteLevel::default().trim_offsets(false),
+            ));
+        }
+    }
+
+    Ok(tokenizer)
+}
+
+/// The `TemplateProcessing` transformers' `update_post_processor` installs for
+/// `add_bos_token` / `add_eos_token`: `{bos:0 }$A:0{ eos:0}` single and
+/// `<single>{ bos:1} $B:1{ eos:1}` pair. `None` when neither flag applies.
+///
+/// As in transformers, a flag whose token is not declared (`null`) is dropped
+/// with a warning. A declared token that is not in the vocabulary is refused:
+/// transformers would append it under a new id the weights never saw.
+fn gpt2_bos_eos_template(
+    tokenizer: &tokenizers::Tokenizer,
+    model_path: &Path,
+    specials: &Gpt2NamedSpecials,
+    add_bos: bool,
+    add_eos: bool,
+) -> Result<Option<tokenizers::processors::template::TemplateProcessing>> {
+    let resolve =
+        |enabled: bool, flag: &str, token: &Option<String>| -> Result<Option<(String, u32)>> {
+            if !enabled {
+                return Ok(None);
+            }
+            let Some(token) = token else {
+                tracing::warn!(
+                    model_path = %model_path.display(),
+                    "{flag} is set but no matching special token is declared; ignoring {flag}"
+                );
+                return Ok(None);
+            };
+            let id = tokenizer.token_to_id(token).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{:?} sets {flag} but its token {:?} is not in the vocabulary",
+                    model_path.join("tokenizer_config.json"),
+                    token
+                )
+            })?;
+            Ok(Some((token.clone(), id)))
+        };
+    let bos = resolve(add_bos, "add_bos_token", &specials.bos)?;
+    let eos = resolve(add_eos, "add_eos_token", &specials.eos)?;
+    if bos.is_none() && eos.is_none() {
+        return Ok(None);
+    }
+
+    // The template is built from structured pieces, not from the
+    // `"<token>:0 $A:0"` string form transformers uses. That string form
+    // splits on spaces and `:` and reads a leading `$` as a sequence, so a
+    // checkpoint whose `bos_token` is `$A` (or `$B`, `$0`, ...) would put the
+    // input sequence in the template twice and silently duplicate every
+    // encode, with or without special tokens, and a token holding a space or
+    // a `:` would fail the load.
+    let special = |token: &Option<(String, u32)>, type_id: u32| {
+        token.as_ref().map(
+            |(content, _)| tokenizers::processors::template::Piece::SpecialToken {
+                id: content.clone(),
+                type_id,
+            },
+        )
+    };
+    let sequence = |id: tokenizers::processors::template::Sequence, type_id: u32| {
+        Some(tokenizers::processors::template::Piece::Sequence { id, type_id })
+    };
+    let template = |pieces: Vec<tokenizers::processors::template::Piece>| {
+        serde_json::from_value::<tokenizers::processors::template::Template>(serde_json::to_value(
+            pieces,
+        )?)
+    };
+    let single_pieces: Vec<_> = [
+        special(&bos, 0),
+        sequence(tokenizers::processors::template::Sequence::A, 0),
+        special(&eos, 0),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let pair_pieces: Vec<_> = single_pieces
+        .iter()
+        .cloned()
+        .chain(
+            [
+                special(&bos, 1),
+                sequence(tokenizers::processors::template::Sequence::B, 1),
+                special(&eos, 1),
+            ]
+            .into_iter()
+            .flatten(),
+        )
+        .collect();
+    let single = template(single_pieces)
+        .map_err(|e| anyhow::anyhow!("Failed to build the GPT-2 BOS/EOS template: {e}"))?;
+    let pair = template(pair_pieces)
+        .map_err(|e| anyhow::anyhow!("Failed to build the GPT-2 BOS/EOS template: {e}"))?;
+    let mut special_tokens: Vec<(String, u32)> = bos.iter().chain(eos.iter()).cloned().collect();
+    special_tokens.dedup();
+
+    tokenizers::processors::template::TemplateProcessing::builder()
+        .single(single)
+        .pair(pair)
+        .special_tokens(special_tokens)
+        .build()
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("Failed to build the GPT-2 BOS/EOS post-processor: {e}"))
+}
+
+/// The named special tokens of a GPT-2 slow tokenizer, resolved the way
+/// transformers' `GPT2Tokenizer` resolves them.
+struct Gpt2NamedSpecials {
+    /// `bos_token`, for the `add_bos_token` template.
+    bos: Option<String>,
+    /// `eos_token`, for the `add_eos_token` template.
+    eos: Option<String>,
+    /// Every named special: `bos_token`, `eos_token`, `unk_token`,
+    /// `pad_token`, the extra special tokens and any model-specific ones,
+    /// deduplicated in first-seen order.
+    all: Vec<String>,
+}
+
+/// Resolve the named special tokens as transformers 5.x does.
+///
+/// `tokenizer_config.json` is the source. Only when it has no
+/// `added_tokens_decoder` (the legacy layout) is `special_tokens_map.json`
+/// read as well, and its values then override the config's. `bos_token`,
+/// `eos_token` and `unk_token` default to `<|endoftext|>`, the
+/// `GPT2Tokenizer` defaults, when no source has the key; an explicit `null`
+/// means none. The extra specials are `extra_special_tokens` when it is a
+/// non-empty list, otherwise the older `additional_special_tokens`; a dict
+/// `extra_special_tokens` holds model-specific named tokens, whose values are
+/// specials too. Each entry is a string or an `AddedToken`-style object.
+fn gpt2_named_special_tokens(model_path: &Path) -> Gpt2NamedSpecials {
+    let read = |name: &str| {
+        std::fs::read_to_string(model_path.join(name))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    };
+    let config = read("tokenizer_config.json");
+    let legacy = config
+        .as_ref()
+        .is_none_or(|cfg| cfg.get("added_tokens_decoder").is_none());
+    // Highest precedence first.
+    let sources: Vec<serde_json::Value> = [
+        if legacy {
+            read("special_tokens_map.json")
+        } else {
+            None
+        },
+        config,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let content = |value: &serde_json::Value| -> Option<String> {
+        let text = match value {
+            serde_json::Value::String(s) => s.as_str(),
+            serde_json::Value::Object(o) => o.get("content")?.as_str()?,
+            _ => return None,
+        };
+        (!text.is_empty()).then(|| text.to_string())
+    };
+    let named = |key: &str, default: Option<&str>| -> Option<String> {
+        match sources.iter().find_map(|source| source.get(key)) {
+            Some(value) => content(value),
+            None => default.map(str::to_string),
+        }
+    };
+
+    let bos = named("bos_token", Some("<|endoftext|>"));
+    let eos = named("eos_token", Some("<|endoftext|>"));
+    let mut extras: Vec<String> = Vec::new();
+    for source in &sources {
+        let extra = source.get("extra_special_tokens");
+        match extra {
+            Some(serde_json::Value::Array(list)) if !list.is_empty() => {
+                extras.extend(list.iter().filter_map(content));
+            }
+            Some(serde_json::Value::Object(map)) => {
+                extras.extend(map.values().filter_map(content));
+                if let Some(list) = source
+                    .get("additional_special_tokens")
+                    .and_then(|v| v.as_array())
+                {
+                    extras.extend(list.iter().filter_map(content));
+                }
+            }
+            _ => {
+                if let Some(list) = source
+                    .get("additional_special_tokens")
+                    .and_then(|v| v.as_array())
+                {
+                    extras.extend(list.iter().filter_map(content));
+                }
+            }
+        }
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let all: Vec<String> = [
+        bos.clone(),
+        eos.clone(),
+        named("unk_token", Some("<|endoftext|>")),
+        named("pad_token", None),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(extras)
+    .filter(|token| seen.insert(token.clone()))
+    .collect();
+    Gpt2NamedSpecials { bos, eos, all }
+}
+
+/// Register as special every named special token that `vocab.json` already
+/// holds and the added tokens did not cover, as `GPT2Tokenizer` does. A
+/// checkpoint without `added_tokens_decoder` would otherwise BPE-split
+/// `<|endoftext|>` in text and keep it in `skip_special_tokens` decodes. The
+/// token keeps its vocab id. A named token missing from `vocab.json` is
+/// skipped with a warning rather than given an invented id.
+fn register_named_specials_in_vocab(
+    tokenizer: &mut tokenizers::Tokenizer,
+    specials: &[String],
+    model_path: &Path,
+) -> Result<()> {
+    let registered: std::collections::HashSet<String> = tokenizer
+        .get_added_tokens_decoder()
+        .into_values()
+        .map(|token| token.content)
+        .collect();
+    let mut tokens = Vec::new();
+    for content in specials {
+        if registered.contains(content) {
+            continue;
+        }
+        if tokenizers::Model::token_to_id(tokenizer.get_model(), content).is_none() {
+            tracing::warn!(
+                model_path = %model_path.display(),
+                token = %content,
+                "GPT-2 named special token is not in vocab.json; it is not registered"
+            );
+            continue;
+        }
+        tokens.push(tokenizers::AddedToken::from(content.clone(), true).normalized(false));
+    }
+    if !tokens.is_empty() {
+        tokenizer
+            .add_special_tokens(tokens)
+            .map_err(|err| anyhow::anyhow!("failed to register named special tokens: {err}"))?;
+    }
+    Ok(())
+}
+
+/// How [`register_slow_added_tokens`] treats an added token whose id falls
+/// inside the base `vocab.json`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InVocabAddedTokens {
+    /// Refuse every such token (Qwen2: its added tokens always sit above the
+    /// base vocab).
+    Refuse,
+    /// Accept it when `vocab.json` maps the same content to the same id, and
+    /// refuse it otherwise. GPT-2 exports such as Lille's list their specials
+    /// (32763..32767) in both `vocab.json` and `added_tokens_decoder`.
+    AcceptSameEntry,
+}
+
+/// Register the checkpoint's added tokens (`added_tokens_decoder` or
+/// `added_tokens.json`, see [`read_added_tokens_sorted`]) on a slow-tokenizer
+/// build and verify every one landed on the id the checkpoint declares.
+///
+/// The added tokens are registered in ascending id order and then verified:
+/// `tokenizers` assigns added-token ids sequentially from the base vocab size,
+/// so an out-of-order id in the checkpoint would silently shift every later
+/// token. LocateAnything's 1038 added tokens include the 1001 coordinate
+/// tokens `<0>`..`<1000>` that carry its box output, so an off-by-one there
+/// would corrupt every box rather than fail loudly. A token whose content is
+/// already in the base vocab keeps that vocab id, which is why
+/// [`InVocabAddedTokens::AcceptSameEntry`] requires the two to agree.
+fn register_slow_added_tokens(
+    tokenizer: &mut tokenizers::Tokenizer,
+    model_path: &Path,
+    base_vocab_size: u32,
+    in_vocab: InVocabAddedTokens,
+) -> Result<()> {
     let added = read_added_tokens_sorted(model_path)?;
     for (id, token) in &added {
-        if *id < base_vocab_size {
+        if *id >= base_vocab_size {
+            continue;
+        }
+        let base_id = tokenizers::Model::token_to_id(tokenizer.get_model(), &token.content);
+        let same_entry = base_id == Some(*id);
+        if in_vocab == InVocabAddedTokens::Refuse || !same_entry {
+            let detail = match (in_vocab, base_id) {
+                (InVocabAddedTokens::Refuse, _) => String::new(),
+                (_, Some(base_id)) => format!(", but vocab.json maps that content to {base_id}"),
+                (_, None) => ", but vocab.json does not contain that content".to_string(),
+            };
             return Err(anyhow::anyhow!(
-                "Added token {:?} claims id {} which is inside the {} entry base vocab",
+                "Added token {:?} claims id {} which is inside the {} entry base vocab{}",
                 token.content,
                 id,
-                base_vocab_size
+                base_vocab_size,
+                detail
             ));
         }
     }
@@ -1709,7 +2098,7 @@ fn build_qwen2_bpe_tokenizer(model_path: &Path) -> Result<tokenizers::Tokenizer>
         }
     }
 
-    Ok(tokenizer)
+    Ok(())
 }
 
 /// Reject a `vocab.json` whose ids are not exactly `0..len`.
@@ -2130,8 +2519,17 @@ pub fn load_tokenizer(model_path: &Path) -> Result<MlxcelTokenizer> {
         return Ok(MlxcelTokenizer::HuggingFace(tokenizer));
     }
 
+    // GPT-2 slow-tokenizer pair (issue #3569). Tried after every other format
+    // and after the model-type remote fallback, so it only claims directories
+    // nothing else loads, and only when `tokenizer_class` names GPT-2.
+    if is_gpt2_slow_tokenizer_dir(model_path) {
+        return Ok(MlxcelTokenizer::HuggingFace(build_gpt2_bpe_tokenizer(
+            model_path,
+        )?));
+    }
+
     Err(anyhow::anyhow!(
-        "No tokenizer found in {:?} (tried tokenizer.json, tokenizer.model, *.tiktoken, tokenizer.jsonl, and vocab.json + merges.txt)",
+        "No tokenizer found in {:?} (tried tokenizer.json, tokenizer.model, *.tiktoken, tokenizer.jsonl, and vocab.json + merges.txt with a Qwen2Tokenizer or GPT2Tokenizer tokenizer_class)",
         model_path
     ))
 }
@@ -2149,7 +2547,8 @@ mod thinking_markers_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        MlxcelTokenizer, build_qwen2_bpe_tokenizer, is_qwen2_slow_tokenizer_dir, load_tokenizer,
+        MlxcelTokenizer, build_gpt2_bpe_tokenizer, build_qwen2_bpe_tokenizer,
+        is_gpt2_slow_tokenizer_dir, is_qwen2_slow_tokenizer_dir, load_tokenizer,
         parse_special_tokens, read_added_tokens_sorted, remote_tokenizer_override_for_model,
         remote_tokenizer_repo_for_model, remote_tokenizer_repo_for_model_type,
     };
@@ -2282,6 +2681,318 @@ mod tests {
 
         for path in [dir, other, partial] {
             let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
+    /// Issue #3569: a `GPT2Tokenizer` slow-file directory (Lille 130M ships
+    /// only `vocab.json` + `merges.txt`) loads, and the Qwen2 detector still
+    /// refuses it so it is not tokenized with Qwen2's NFC + split regex.
+    #[test]
+    fn load_tokenizer_builds_a_gpt2_slow_tokenizer() {
+        let dir = temp_dir("gpt2-load");
+        write_qwen2_slow_tokenizer_dir(&dir, "GPT2Tokenizer");
+        assert!(is_gpt2_slow_tokenizer_dir(&dir));
+        assert!(!is_qwen2_slow_tokenizer_dir(&dir));
+
+        let tokenizer = load_tokenizer(&dir).expect("a GPT2Tokenizer directory must load");
+        let hf = tokenizer.hf_tokenizer().expect("HuggingFace backend");
+        assert_eq!(hf.token_to_id("<|im_start|>"), Some(7));
+        assert_eq!(hf.token_to_id("<0>"), Some(8));
+
+        // `add_prefix_space: false`: " hi" keeps its own space and merges.
+        let encoded = hf.encode(" hi", false).expect("encode");
+        assert_eq!(encoded.get_tokens(), &["Ġh".to_string(), "i".to_string()]);
+        assert_eq!(hf.decode(encoded.get_ids(), false).unwrap(), " hi");
+        // An added special is matched whole.
+        assert_eq!(tokenizer.encode("<0> hi", false).unwrap(), vec![8, 4, 2]);
+        // `add_bos_token` is unset, so nothing is prepended.
+        assert_eq!(tokenizer.encode(" hi", true).unwrap(), vec![4, 2]);
+        assert_eq!(tokenizer.bos_token_id(), None);
+
+        // Other classes and directories without the class are not GPT-2.
+        let qwen = temp_dir("gpt2-load-qwen");
+        write_qwen2_slow_tokenizer_dir(&qwen, "Qwen2Tokenizer");
+        assert!(!is_gpt2_slow_tokenizer_dir(&qwen));
+        let bare = temp_dir("gpt2-load-bare");
+        write_qwen2_slow_tokenizer_dir(&bare, "GPT2Tokenizer");
+        std::fs::remove_file(bare.join("tokenizer_config.json")).unwrap();
+        assert!(!is_gpt2_slow_tokenizer_dir(&bare));
+        let err = load_tokenizer(&bare).err().expect("no class, no tokenizer");
+        assert!(err.to_string().contains("No tokenizer found"), "{err}");
+
+        for path in [dir, qwen, bare] {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
+    /// `add_prefix_space` and `add_bos_token` from `tokenizer_config.json` are
+    /// honored, and a special listed in both `vocab.json` and
+    /// `added_tokens_decoder` under the same id (Lille's layout) is accepted
+    /// and treated as special.
+    #[test]
+    fn gpt2_slow_tokenizer_honors_prefix_space_bos_and_in_vocab_specials() {
+        let dir = temp_dir("gpt2-flags");
+        write_qwen2_dir_with_vocab(
+            &dir,
+            &[("Ġ", 0), ("h", 1), ("i", 2), ("Ġh", 3), ("<|bos|>", 4)],
+            serde_json::json!({
+                "4": { "content": "<|bos|>", "special": true, "normalized": false }
+            }),
+        );
+        let config = serde_json::json!({
+            "tokenizer_class": "GPT2Tokenizer",
+            "add_prefix_space": true,
+            "add_bos_token": true,
+            "bos_token": "<|bos|>",
+            "added_tokens_decoder": {
+                "4": { "content": "<|bos|>", "special": true, "normalized": false }
+            }
+        });
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            serde_json::to_string(&config).unwrap(),
+        )
+        .unwrap();
+
+        let tokenizer = load_tokenizer(&dir).expect("build");
+        // The prefix space turns "hi" into "Ġh i"; BOS leads with specials.
+        assert_eq!(tokenizer.encode("hi", false).unwrap(), vec![3, 2]);
+        assert_eq!(tokenizer.encode("hi", true).unwrap(), vec![4, 3, 2]);
+        assert_eq!(tokenizer.bos_token_id(), Some(4));
+        // The in-vocab special splits out of text and is skipped on decode.
+        assert_eq!(tokenizer.encode("<|bos|>hi", false).unwrap(), vec![4, 3, 2]);
+        assert_eq!(tokenizer.decode(&[4, 3, 2], true).unwrap(), " hi");
+
+        // `add_bos_token` naming a token the vocab lacks is refused.
+        let config = serde_json::json!({
+            "tokenizer_class": "GPT2Tokenizer",
+            "add_bos_token": true,
+            "bos_token": "<|missing|>",
+        });
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            serde_json::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        let err = build_gpt2_bpe_tokenizer(&dir).expect_err("unknown bos must be refused");
+        assert!(err.to_string().contains("<|missing|>"), "{err}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An added token whose id is inside the base vocab is accepted only when
+    /// `vocab.json` maps that content to the same id. A conflicting id would
+    /// otherwise leave the declared id decoding as the base entry while the
+    /// added content encodes to a different id.
+    #[test]
+    fn gpt2_slow_tokenizer_refuses_conflicting_in_vocab_added_tokens() {
+        let vocab: &[(&str, u32)] = &[("Ġ", 0), ("h", 1), ("i", 2), ("Ġh", 3), ("<|eot|>", 4)];
+        for (decoder, expected) in [
+            // Content not in vocab.json at all, id owned by "i".
+            (
+                serde_json::json!({"2": {"content": "<|x|>", "special": true}}),
+                "does not contain that content",
+            ),
+            // Content in vocab.json under a different id.
+            (
+                serde_json::json!({"1": {"content": "<|eot|>", "special": true}}),
+                "maps that content to 4",
+            ),
+        ] {
+            let dir = temp_dir("gpt2-conflict");
+            write_qwen2_dir_with_vocab(&dir, vocab, decoder.clone());
+            let config = serde_json::json!({
+                "tokenizer_class": "GPT2Tokenizer",
+                "added_tokens_decoder": decoder,
+            });
+            std::fs::write(
+                dir.join("tokenizer_config.json"),
+                serde_json::to_string(&config).unwrap(),
+            )
+            .unwrap();
+            let err = load_tokenizer(&dir)
+                .err()
+                .expect("a conflicting added-token id must be refused");
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("inside the 5 entry base vocab"),
+                "{message}"
+            );
+            assert!(message.contains(expected), "{message}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Without `added_tokens_decoder`, the named specials (`bos`/`eos`/`unk`
+    /// default to `<|endoftext|>`, plus `pad_token` and
+    /// `additional_special_tokens`) that `vocab.json` holds are registered as
+    /// special at their vocab ids, as transformers' `GPT2Tokenizer` does.
+    #[test]
+    fn gpt2_slow_tokenizer_registers_named_specials_from_the_vocab() {
+        let dir = temp_dir("gpt2-named");
+        write_qwen2_dir_with_vocab(
+            &dir,
+            &[
+                ("Ġ", 0),
+                ("h", 1),
+                ("i", 2),
+                ("Ġh", 3),
+                ("<|endoftext|>", 4),
+                ("<|user|>", 5),
+                ("<|pad|>", 6),
+            ],
+            serde_json::json!({}),
+        );
+        let config = serde_json::json!({
+            "tokenizer_class": "GPT2Tokenizer",
+            "pad_token": {"content": "<|pad|>"},
+            "additional_special_tokens": ["<|user|>", "<|not-in-vocab|>"],
+        });
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            serde_json::to_string(&config).unwrap(),
+        )
+        .unwrap();
+
+        let tokenizer = load_tokenizer(&dir).expect("build");
+        assert_eq!(
+            tokenizer
+                .encode("<|user|> hi<|endoftext|><|pad|>", false)
+                .unwrap(),
+            vec![5, 3, 2, 4, 6]
+        );
+        assert_eq!(tokenizer.decode(&[5, 3, 2, 4, 6], true).unwrap(), " hi");
+        assert_eq!(tokenizer.vocab_size(), 7, "no id is invented");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `add_eos_token` appends EOS like transformers' `update_post_processor`,
+    /// a flag whose token is `null` is dropped instead of failing the load, and
+    /// in the legacy layout (no `added_tokens_decoder`) `special_tokens_map.json`
+    /// overrides the config while a non-empty `extra_special_tokens` list
+    /// replaces `additional_special_tokens`.
+    #[test]
+    fn gpt2_slow_tokenizer_honors_add_eos_and_the_legacy_special_tokens_map() {
+        let dir = temp_dir("gpt2-eos");
+        write_qwen2_dir_with_vocab(
+            &dir,
+            &[
+                ("Ġ", 0),
+                ("h", 1),
+                ("i", 2),
+                ("Ġh", 3),
+                ("<|endoftext|>", 4),
+                ("<|eos|>", 5),
+                ("<|extra|>", 6),
+                ("<|old|>", 7),
+            ],
+            serde_json::json!({}),
+        );
+        let write_config = |config: serde_json::Value| {
+            std::fs::write(
+                dir.join("tokenizer_config.json"),
+                serde_json::to_string(&config).unwrap(),
+            )
+            .unwrap();
+        };
+        write_config(serde_json::json!({
+            "tokenizer_class": "GPT2Tokenizer",
+            "add_bos_token": true,
+            "add_eos_token": true,
+            "bos_token": null,
+            "eos_token": "<|endoftext|>",
+            "extra_special_tokens": ["<|extra|>"],
+            "additional_special_tokens": ["<|old|>"],
+        }));
+        std::fs::write(
+            dir.join("special_tokens_map.json"),
+            r#"{"eos_token": {"content": "<|eos|>"}}"#,
+        )
+        .unwrap();
+
+        let tokenizer = load_tokenizer(&dir).expect("a null bos_token must not fail the load");
+        // The map's eos wins in the legacy layout; no BOS since bos is null.
+        assert_eq!(tokenizer.encode(" hi", true).unwrap(), vec![3, 2, 5]);
+        assert_eq!(tokenizer.encode(" hi", false).unwrap(), vec![3, 2]);
+        // `<|extra|>` is special. `<|old|>` was replaced, so it is ordinary
+        // text, and with no unk token its unknown bytes encode to nothing,
+        // exactly as transformers 5.24.1 gives `[]` for this fixture.
+        assert_eq!(tokenizer.encode("<|extra|>", false).unwrap(), vec![6]);
+        assert_eq!(
+            tokenizer.encode("<|old|>", false).unwrap(),
+            Vec::<u32>::new()
+        );
+
+        // With an `added_tokens_decoder`, the map is not read: eos is the
+        // config's `<|endoftext|>`.
+        write_config(serde_json::json!({
+            "tokenizer_class": "GPT2Tokenizer",
+            "add_eos_token": true,
+            "eos_token": "<|endoftext|>",
+            "added_tokens_decoder": {
+                "4": {"content": "<|endoftext|>", "special": true}
+            },
+        }));
+        let tokenizer = load_tokenizer(&dir).expect("build");
+        assert_eq!(tokenizer.encode(" hi", true).unwrap(), vec![3, 2, 4]);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A BOS/EOS token whose text looks like template syntax (`$A`, a space,
+    /// a `:`) is still a single special token in the post-processor. Parsing
+    /// the transformers-style template string instead made `$A` a second copy
+    /// of the input sequence, duplicating every encode, and failed the load
+    /// for the other two.
+    #[test]
+    fn gpt2_slow_tokenizer_template_treats_bos_eos_text_literally() {
+        for (token, flag) in [
+            ("$A", "add_bos_token"),
+            ("$B", "add_eos_token"),
+            ("<a b>", "add_bos_token"),
+            ("<a:b>", "add_eos_token"),
+        ] {
+            let dir = temp_dir("gpt2-template-literal");
+            write_qwen2_dir_with_vocab(
+                &dir,
+                &[("Ġ", 0), ("h", 1), ("i", 2), ("Ġh", 3), (token, 4)],
+                serde_json::json!({}),
+            );
+            let token_key = if flag == "add_bos_token" {
+                "bos_token"
+            } else {
+                "eos_token"
+            };
+            let config = serde_json::json!({
+                "tokenizer_class": "GPT2Tokenizer",
+                flag: true,
+                token_key: token,
+            });
+            std::fs::write(
+                dir.join("tokenizer_config.json"),
+                serde_json::to_string(&config).unwrap(),
+            )
+            .unwrap();
+
+            let tokenizer =
+                load_tokenizer(&dir).unwrap_or_else(|err| panic!("{token:?} must load: {err:#}"));
+            let expected = if flag == "add_bos_token" {
+                vec![4, 3, 2]
+            } else {
+                vec![3, 2, 4]
+            };
+            assert_eq!(
+                tokenizer.encode(" hi", true).unwrap(),
+                expected,
+                "{token:?}"
+            );
+            assert_eq!(
+                tokenizer.encode(" hi", false).unwrap(),
+                vec![3, 2],
+                "{token:?}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 

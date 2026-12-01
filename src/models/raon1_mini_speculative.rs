@@ -151,13 +151,14 @@ impl Raon1MiniModel {
         verify: bool,
         last_row: bool,
     ) -> Raon1MiniVerifyOutput {
+        let tag = self.family.model_type();
         assert_eq!(
             caches.len(),
             self.layers.len(),
-            "raon1_mini: one cache per layer"
+            "{tag}: one cache per layer"
         );
         let shape = mlxcel_core::array_shape(input_ids);
-        assert_eq!(shape[0], 1, "raon1_mini speculative forward is B = 1");
+        assert_eq!(shape[0], 1, "{tag} speculative forward is B = 1");
         let l = shape[1];
         // Newest rows a prefill captures (the drafter window), when fewer
         // than the prompt.
@@ -170,7 +171,7 @@ impl Raon1MiniModel {
         let verify = verify && (2..=row_invariant::MAX_ROWS).contains(&l);
         let _rows = row_scope(verify);
         let steer = self.steer_rows(&[caches[0].alpha]);
-        let h = self.embed_tokens.forward(input_ids);
+        let (h, per_layer) = self.embed(input_ids);
         let mut streams = super::raon_mhc::expand_streams(&h, self.streams);
         let mut hidden_states = Vec::with_capacity(capture_layer_ids.len());
         let masks = StepMasks::default();
@@ -181,8 +182,11 @@ impl Raon1MiniModel {
                 ..
             } = cache;
             steps.clear();
-            streams = layer.forward_with_mixer(&streams, steer.as_deref(), |mixer, x| {
-                match (mixer, state) {
+            streams = layer.forward_with_mixer(
+                &streams,
+                steer.as_deref(),
+                per_layer.as_deref(),
+                |mixer, x| match (mixer, state) {
                     (Mixer::Rda(attn), Raon1MiniLayerCache::Delta(c)) => {
                         attn.forward_recording(x, c, None, verify.then_some(steps))
                     }
@@ -201,9 +205,9 @@ impl Raon1MiniModel {
                     (Mixer::Mla(attn), Raon1MiniLayerCache::Attn(kv)) => {
                         attn.forward(x, masks.mla_mask.as_deref(), kv)
                     }
-                    _ => panic!("raon1_mini: cache kind mismatch at layer {idx}"),
-                }
-            });
+                    _ => panic!("{tag}: cache kind mismatch at layer {idx}"),
+                },
+            );
             if capture_layer_ids.contains(&idx) {
                 let s = mlxcel_core::array_shape(&streams);
                 let captured = match tail {

@@ -16,6 +16,9 @@ self-hosted-runner:
     - self-hosted-linux-26.04-x64
     # The AMD gfx1151 runner the ROCm gate waits for (lablup/mlxcel#1811).
     - rocm-gfx1151
+    # The ROCm major on that runner; the x86_64 ROCm release build requires it
+    # together with rocm-gfx1151.
+    - rocm-10
     # Used as one element of a `[self-hosted, Linux, X64, CUDA]` label set.
     - CUDA
     # Apple Silicon runner with the macOS 27 SDK and Metal 4.

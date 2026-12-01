@@ -78,6 +78,7 @@ fn tiny_model() -> Gemma2Model {
 
 #[test]
 fn softcapped_native_batched_decode_matches_three_unequal_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     crate::models::batched_decode_harness::assert_batched_decode_matches_sequential(
         &model,

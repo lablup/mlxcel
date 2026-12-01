@@ -67,3 +67,26 @@ fn a_config_without_rda_config_adds_no_recurrent_state() {
     assert!(!e.detail.contains("RDA"), "{}", e.detail);
     assert_eq!(e.total_bytes, 25 * (512 + 64) * 2 * 2048);
 }
+
+/// Raon-1 nano (#3438): the latent pair of its six MLA layers per token, and
+/// 18 RDA layers of a 16-head, 128-wide state once per sequence, from the
+/// release `config.json`.
+#[test]
+fn raon1_nano_sizes_six_mla_layers_and_its_rda_state() {
+    let cfg: Value = serde_json::from_str(include_str!("../models/raon1_nano_config_fixture.json"))
+        .expect("fixture parses");
+    const RDA_STATE: u64 = 18 * (16 * 128 * 128 * 4 + 3 * 3 * 16 * 128 * 2);
+    assert_eq!(RDA_STATE, 19_537_920);
+    for batch in [1, 4] {
+        let e =
+            estimate_kv_arch_from_config(&cfg, 4096, KVCacheMode::Fp16, batch).expect("estimate");
+        assert_eq!(e.kind, KvArchKind::MlaCompressed);
+        assert_eq!(e.marginal_bytes_per_token, 6 * (512 + 64) * 2 * batch);
+        assert_eq!(
+            e.total_bytes,
+            6 * (512 + 64) * 2 * 4096 * batch + batch * RDA_STATE,
+            "batch {batch}"
+        );
+        assert!(e.detail.contains("RDA recurrent state"), "{}", e.detail);
+    }
+}

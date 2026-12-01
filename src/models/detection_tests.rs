@@ -540,6 +540,34 @@ fn raon1_mini_model_type_is_detected() {
 }
 
 #[test]
+fn raon1_nano_model_type_is_detected() {
+    // The bf16 release and its MLX export (`raon_weight_format: mlx`, an
+    // affine `quantization` block) share the model_type (#3438).
+    let release: serde_json::Value =
+        serde_json::from_str(include_str!("raon1_nano_config_fixture.json")).unwrap();
+    let mut mlx = release.clone();
+    mlx["raon_weight_format"] = json!("mlx");
+    mlx["model_file"] = json!("raon_mlx_model.py");
+    mlx["quantization"] =
+        json!({"bits": 4, "embedding_bits": 4, "group_size": 64, "mode": "affine", "gptq": true});
+    for (name, config) in [("raon1_nano", release), ("raon1_nano_mlx", mlx)] {
+        let model_dir = temp_path(name);
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::write(
+            model_dir.join("config.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+
+        let detected = super::detection::get_model_type(&model_dir).unwrap();
+        assert_eq!(detected, ModelType::Raon1Nano, "{name}");
+        assert_eq!(detected.registry_id(), "raon1_nano", "{name}");
+
+        fs::remove_dir_all(model_dir).unwrap();
+    }
+}
+
+#[test]
 fn gpt_bigcode_model_type_is_detected() {
     // GPT-BigCode reuses GPT-2's config field names and its `architectures`
     // entry starts with the same `GPT` prefix, so detection must key off
@@ -568,6 +596,29 @@ fn gpt_bigcode_model_type_is_detected() {
     assert_eq!(detected, ModelType::GptBigCode);
 
     fs::remove_dir_all(model_dir).unwrap();
+}
+
+#[test]
+fn gear_model_type_is_detected() {
+    // Gear is its own `model_type`; `architectures` is `GearForCausalLM`.
+    assert_eq!(
+        detect_config(
+            "gear",
+            json!({
+                "model_type": "gear",
+                "architectures": ["GearForCausalLM"]
+            })
+        ),
+        ModelType::Gear
+    );
+}
+
+#[test]
+fn gptj_model_type_is_detected() {
+    assert_eq!(
+        detect_config("gptj", json!({ "model_type": "gptj" })),
+        ModelType::GptJ
+    );
 }
 
 #[test]
@@ -2587,6 +2638,7 @@ fn flat_muse_glimmer_config_detects_as_the_text_model() {
 #[test]
 fn dense_checkpoint_redirects_generate_to_predict() {
     for model_type in [
+        "depth_pro_2",
         "moge3",
         "sapiens2",
         "sam3",
@@ -2810,5 +2862,104 @@ fn nanbeige_model_type_is_detected() {
     let detected = super::detection::get_model_type(&model_dir).unwrap();
     assert_eq!(detected, ModelType::Nanbeige);
 
+    fs::remove_dir_all(model_dir).unwrap();
+}
+
+#[test]
+fn minicpm_ocr_checkpoint_routes_to_ocr() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        json!({
+            "model_type": "minicpm_ocr",
+            "architectures": ["MiniCPMOcrForConditionalGeneration"],
+            "text_config": {"model_type":"qwen3_5_text"},
+            "vision_config": {"model_type":"minicpm_ocr_vision"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        format!(
+            "{:?}",
+            super::detection::get_model_type(dir.path()).unwrap()
+        ),
+        "MiniCPMOcrVLM"
+    );
+}
+
+#[test]
+fn oxr_detects_original_and_converted_configs() {
+    for (text, vision) in [
+        ("llm_config", "vit_config"),
+        ("text_config", "vision_config"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.json"),
+            json!({
+                "model_type": "oxr", "architectures": ["OXR"],
+                (text): {"model_type": "qwen3"}, (vision): {"model_type": "siglip2_navit"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let family = super::detection::get_model_type(dir.path()).unwrap();
+        assert_eq!(family, ModelType::OxrVL);
+    }
+}
+
+#[test]
+fn nemotron_parse_v35_raw_and_converted_detection() {
+    for config in [
+        r#"{"model_type":"nemotron_parse","architectures":["Other","RadioMBartPrefixForCausalLM"]}"#,
+        r#"{"model_type":"nemotron_parse_v3_5","text_config":{}}"#,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("config.json"), config).unwrap();
+        let family = super::detection::get_model_type(dir.path()).unwrap();
+        assert_eq!(format!("{family:?}"), "NemotronParseV35VLM");
+    }
+}
+
+#[test]
+fn internvl_hf_detection_uses_hf_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        json!({
+            "architectures": ["InternVLForConditionalGeneration"], "model_type": "internvl",
+            "vision_config": {"model_type": "internvl_vision"},
+            "text_config": {"model_type": "qwen3"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        super::detection::get_model_type(dir.path()).unwrap(),
+        ModelType::InternVLHfVLM
+    );
+}
+
+#[test]
+fn olmo_hybrid_model_type_is_detected() {
+    let model_dir = temp_path("olmo_hybrid");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        serde_json::to_vec(&json!({
+            "model_type": "olmo_hybrid",
+            "architectures": ["OlmoHybridForCausalLM"],
+            "hidden_size": 3840,
+            "num_hidden_layers": 32
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        super::detection::get_model_type(&model_dir).unwrap(),
+        ModelType::OlmoHybrid
+    );
     fs::remove_dir_all(model_dir).unwrap();
 }

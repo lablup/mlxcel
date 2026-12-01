@@ -399,6 +399,7 @@ fn tiny_dsa_model() -> super::DeepSeekV32Model {
 
 #[test]
 fn deepseek_v32_batched_decode_harness_covers_mixed_threshold_single_and_empty() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let model = tiny_dsa_model();
 

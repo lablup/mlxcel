@@ -99,6 +99,7 @@ crate::models::last_row_logits_harness::last_row_case!(
 
 #[test]
 fn text_only_decode_delegates_actual_native_batched_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_vl_model();
     assert_eq!(
         LanguageModel::batched_decode_kind(&model),

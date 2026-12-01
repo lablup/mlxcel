@@ -1,0 +1,25 @@
+{
+  "head": "45ee31712e0a4065e322674a65b5ad16af192ae0",
+  "binary_source_head": "45ee31712",
+  "server_ctx_size": 2048,
+  "checkpoint_revision": "7450ee04eb9c66baa7161b7a5c0fe09e5b2817d8",
+  "model": "/home/devops/Development/mlxcel/models/hf/rwkv7-0.1b",
+  "precision": "f32",
+  "device": "hip",
+  "context_capacity_override": 256,
+  "max_batch_size": 4,
+  "http_mode": "both",
+  "scope": "CLI 40-token oracle and four concurrent completions versus separate 40-token displayed CLI references",
+  "gpu_guard": "caller must hold gpu-lock on GB10 or rocm_gpu_guard on ROCm",
+  "binary_sha256": {
+    "mlxcel": "aed05e626031c5a71cbd5b24c88b3fa7bd15572aa07ab93264dce54bf878af56",
+    "mlxcel-server": "8ddc85656ad240c4da111a7a4914f5cc7bf8bab729ad086b981edea364b5e89f"
+  },
+  "environment": {
+    "MLXCEL_BACKEND": "xla",
+    "MLXCEL_XLA_DEVICE": "hip",
+    "MLXCEL_XLA_PRECISION": "f32",
+    "MLXCEL_XLA_CONTEXT_CAPACITY": "256",
+    "MLXCEL_CACHE_DIR": "/home/devops/Development/xla-wt/issue-3355/spike/openxla/rwkv7_reference/hip-cli-server/cache"
+  }
+}

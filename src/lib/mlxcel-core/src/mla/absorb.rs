@@ -149,6 +149,18 @@ impl MlaAbsorbedProjections {
                     None => dequantized,
                 }
             }
+            // The absorption identity folds `kv_b_proj` into the other
+            // projections as plain planes. A Hadamard plane's effective weight
+            // is only valid after the inverse rotation, and the identity does
+            // not carry the activation rotation through, so keep the
+            // decompressed path.
+            UnifiedLinear::HadamardQuantized { .. } => {
+                return Err(
+                    "mla: kv_b_proj is a Prism Hadamard packed plane, whose rotation the \
+                     absorption identity does not carry; keeping the decompressed path"
+                        .to_string(),
+                );
+            }
         };
         Self::from_dense(&dense, geometry)
     }

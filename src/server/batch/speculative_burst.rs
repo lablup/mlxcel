@@ -1386,11 +1386,21 @@ fn run_mtp_burst(
     let generation_start = Instant::now();
     let (output, stats) = match ctx.model {
         LoadedModel::Gemma4(wrapper) => {
-            let adapter =
-                Gemma4MtpTargetAdapter::new_with_block_size(wrapper, Some(seq.seq_id), block_size)
-                    .with_prefill_start_offset(prefill_start_offset)
-                    .with_prefill_chunk_size(ctx.prefill_chunk_size)
-                    .with_prefill_boundary(ctx.prefill_boundary);
+            let Some(layer_state) = ctx.layer_state.take() else {
+                return Err(BurstOutcome::Error(format!(
+                    "MTP burst: sequence {} holds no scheduler-owned layer state",
+                    seq.seq_id
+                )));
+            };
+            let adapter = Gemma4MtpTargetAdapter::for_sequence(
+                wrapper,
+                seq.seq_id,
+                Some(layer_state),
+                block_size,
+            )
+            .with_prefill_start_offset(prefill_start_offset)
+            .with_prefill_chunk_size(ctx.prefill_chunk_size)
+            .with_prefill_boundary(ctx.prefill_boundary);
             drive_mtp_generator(
                 adapter,
                 owned_drafter,
@@ -1405,15 +1415,21 @@ fn run_mtp_burst(
             )
         }
         LoadedModel::Gemma4VLM(vlm) => {
-            let adapter =
-                crate::models::gemma4_mtp_target::Gemma4VLMtpTargetAdapter::new_with_block_size(
-                    vlm,
-                    Some(seq.seq_id),
-                    block_size,
-                )
-                .with_prefill_start_offset(prefill_start_offset)
-                .with_prefill_chunk_size(ctx.prefill_chunk_size)
-                .with_prefill_boundary(ctx.prefill_boundary);
+            let Some(layer_state) = ctx.layer_state.take() else {
+                return Err(BurstOutcome::Error(format!(
+                    "MTP burst: sequence {} holds no scheduler-owned layer state",
+                    seq.seq_id
+                )));
+            };
+            let adapter = crate::models::gemma4_mtp_target::Gemma4VLMtpTargetAdapter::for_sequence(
+                vlm,
+                seq.seq_id,
+                Some(layer_state),
+                block_size,
+            )
+            .with_prefill_start_offset(prefill_start_offset)
+            .with_prefill_chunk_size(ctx.prefill_chunk_size)
+            .with_prefill_boundary(ctx.prefill_boundary);
             drive_mtp_generator(
                 adapter,
                 owned_drafter,
@@ -1428,10 +1444,17 @@ fn run_mtp_burst(
             )
         }
         LoadedModel::Gemma4Unified(unified) => {
+            let Some(layer_state) = ctx.layer_state.take() else {
+                return Err(BurstOutcome::Error(format!(
+                    "MTP burst: sequence {} holds no scheduler-owned layer state",
+                    seq.seq_id
+                )));
+            };
             let adapter =
-                crate::models::gemma4_mtp_target::Gemma4UnifiedMtpTargetAdapter::new_with_block_size(
+                crate::models::gemma4_mtp_target::Gemma4UnifiedMtpTargetAdapter::for_sequence(
                     unified,
-                    Some(seq.seq_id),
+                    seq.seq_id,
+                    Some(layer_state),
                     block_size,
                 )
                 .with_prefill_start_offset(prefill_start_offset)
@@ -1511,16 +1534,22 @@ fn run_mtp_burst(
                 profile_probe_rounds,
             )
         }
-        // Qwen3.8-Flash-Next (#2880): the adapter routes through the text
-        // backbone's per-sequence slot; its caches are plain growing
-        // KVCaches, so no block-size-derived constructor parameter.
+        // Qwen3.8-Flash-Next (#2880, #3327): state is the pool's.
         LoadedModel::Qwen4ExpVLM(vlm) => {
-            let adapter = crate::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter::new(
-                &vlm.text_model,
-                Some(seq.seq_id),
-            )
-            .with_prefill_start_offset(prefill_start_offset)
-            .with_prefill_chunk_size(ctx.prefill_chunk_size);
+            let Some(layer_state) = ctx.layer_state.take() else {
+                return Err(BurstOutcome::Error(format!(
+                    "MTP burst: sequence {} holds no scheduler-owned layer state",
+                    seq.seq_id
+                )));
+            };
+            let adapter =
+                crate::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter::for_sequence(
+                    &vlm.text_model,
+                    seq.seq_id,
+                    Some(layer_state),
+                )
+                .with_prefill_start_offset(prefill_start_offset)
+                .with_prefill_chunk_size(ctx.prefill_chunk_size);
             drive_mtp_generator(
                 adapter,
                 owned_drafter,
@@ -1558,9 +1587,15 @@ fn run_mtp_burst(
             )
         }
         LoadedModel::Inkling(inkling) => {
-            let adapter = crate::models::inkling_mtp_target::InklingMtpTargetAdapter::new(
+            let Some(layer_state) = ctx.layer_state.take() else {
+                return Err(BurstOutcome::Error(format!(
+                    "MTP burst: sequence {} holds no scheduler-owned layer state",
+                    seq.seq_id
+                )));
+            };
+            let adapter = crate::models::inkling_mtp_target::InklingMtpTargetAdapter::for_sequence(
                 inkling,
-                Some(seq.seq_id),
+                Some(layer_state),
             )
             .with_prefill_start_offset(prefill_start_offset);
             drive_mtp_generator(
@@ -1577,11 +1612,18 @@ fn run_mtp_burst(
             )
         }
         LoadedModel::InklingVLM(vlm) => {
-            let adapter = crate::models::inkling_mtp_target::InklingVLMtpTargetAdapter::new(
-                vlm,
-                Some(seq.seq_id),
-            )
-            .with_prefill_start_offset(prefill_start_offset);
+            let Some(layer_state) = ctx.layer_state.take() else {
+                return Err(BurstOutcome::Error(format!(
+                    "MTP burst: sequence {} holds no scheduler-owned layer state",
+                    seq.seq_id
+                )));
+            };
+            let adapter =
+                crate::models::inkling_mtp_target::InklingVLMtpTargetAdapter::for_sequence(
+                    vlm,
+                    Some(layer_state),
+                )
+                .with_prefill_start_offset(prefill_start_offset);
             drive_mtp_generator(
                 adapter,
                 owned_drafter,
@@ -3121,24 +3163,8 @@ fn run_dflash_burst_batched(
 ///   falls back to the B=1 burst, which is correct (just not batched).
 ///   The empty-bias case is the overwhelmingly common one.
 ///
-/// ## History-dependent penalties are excluded from the batched window
-///
-/// removed the `should_burst_for_sequence` decline gates for
-/// the four history-dependent penalty fields (`repetition_penalty`,
-/// `frequency_penalty`, `presence_penalty`, `dry_*`) — the **B=1** burst
-/// now threads `initial_token_history(&prompt, ..)` into its first-bonus
-/// sample so a penalty-bearing request is byte-identical to classic
-/// decode.
-///
-/// The **batched** path, however, samples each row's first bonus with an
-/// empty token history (`prefill_and_seed_batched` /
-/// `run_dflash_batched_on_qwen35` pass `&[]`): the batched `MtpTarget`
-/// trait method and `MtpBatchedGenerator` do not yet thread per-row
-/// token history. So `sampling_config_eq` requires **both** configs to
-/// have `needs_token_history() == false`. A penalty-bearing request
-/// therefore never joins a batched window — it falls back to the B=1
-/// burst, which honors its penalties correctly. Threading per-row token
-/// history through the batched round loop is a documented follow-up.
+/// - History-dependent sampling uses each row's own tokens, but the shared
+///   sampler must apply the same penalty parameters to those tokens.
 pub(crate) fn sampling_config_eq(a: &SamplingConfig, b: &SamplingConfig) -> bool {
     a.temperature.to_bits() == b.temperature.to_bits()
         && a.top_k == b.top_k
@@ -3149,15 +3175,25 @@ pub(crate) fn sampling_config_eq(a: &SamplingConfig, b: &SamplingConfig) -> bool
         && a.effective_top_n_sigma().to_bits() == b.effective_top_n_sigma().to_bits()
         && a.effective_p_less() == b.effective_p_less()
         && a.effective_typical_p().to_bits() == b.effective_typical_p().to_bits()
+        // XTC can change even a greedy draw; keep its RNG per request.
+        && a.xtc_probability == 0.0
+        && b.xtc_probability == 0.0
         && a.seed == b.seed
         && a.stop_token_ids == b.stop_token_ids
         && a.token_bias.is_empty()
         && b.token_bias.is_empty()
-        // The batched path's first-bonus sample uses an empty token
-        // history; a penalty-bearing request must not join a batched
-        // window (it runs as a B=1 burst, which threads token history correctly since).
-        && !a.needs_token_history()
-        && !b.needs_token_history()
+        && ((!a.needs_token_history() && !b.needs_token_history())
+            || (a.repetition_penalty.to_bits() == b.repetition_penalty.to_bits()
+                && a.frequency_penalty.to_bits() == b.frequency_penalty.to_bits()
+                && a.presence_penalty.to_bits() == b.presence_penalty.to_bits()
+                && a.penalty_last_n == b.penalty_last_n
+                && a.visual_prefix_len == b.visual_prefix_len
+                && a.dry_multiplier.to_bits() == b.dry_multiplier.to_bits()
+                && a.dry_base.to_bits() == b.dry_base.to_bits()
+                && a.dry_allowed_length == b.dry_allowed_length
+                && a.dry_penalty_last_n == b.dry_penalty_last_n
+                && a.dry_sequence_breakers == b.dry_sequence_breakers
+                && a.dry_breaker_heads == b.dry_breaker_heads))
         // #1485: mirostat and adaptive-p carry per-sequence feedback state,
         // and the extended chain (dynatemp / min_keep) is per-row Rust
         // arithmetic; none of them can share a batched speculative window.

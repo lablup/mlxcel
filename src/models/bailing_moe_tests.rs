@@ -53,7 +53,7 @@ use super::{
     Quantization, ScoreFunction, TokenIdField, load_lm_head, normalize_lm_head_weight,
     router_prefix, validate_weights,
 };
-use crate::models::switch_layers::group_mask_scores;
+use crate::models::switch_layers::{GroupMaskFill, group_mask_scores};
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::layers::UnifiedLinear;
 use mlxcel_core::weights::WeightMap;
@@ -1714,6 +1714,7 @@ fn a_tiny_model_prefills_then_decodes() {
 
 #[test]
 fn native_batched_decode_matches_three_routed_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let weights = tiny_weights(&args);
     let model = BailingMoeModel::from_weights(&weights, &args).unwrap();
@@ -2050,6 +2051,7 @@ fn identity_gate(num_experts: i32) -> BailingMoeGate {
         routed_scaling_factor: 1.0,
         norm_topk_prob: false,
         score_function: ScoreFunction::Softmax,
+        group_mask_fill: GroupMaskFill::Zero,
     }
 }
 

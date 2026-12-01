@@ -1022,6 +1022,20 @@ pub trait LanguageModel {
         None
     }
 
+    /// Per-layer token lengths mirrored into the paged shadow state for a
+    /// scheduler-owned sequence.
+    ///
+    /// The default reports [`crate::cache::LayerState::visible_len`] for each
+    /// layer. A family whose non-KV state grows with absolute position (for
+    /// example DeepSeek V4's pooling caches) overrides this to report the
+    /// monotonic token offset instead.
+    fn layer_state_paged_lengths(&self, layers: &[crate::cache::LayerState]) -> Vec<usize> {
+        layers
+            .iter()
+            .map(crate::cache::LayerState::visible_len)
+            .collect()
+    }
+
     /// The forward of a scheduler-owned family over the per-layer state the
     /// pool holds: `rows[i]` is the state of row `i` of `request.input_ids`.
     ///
@@ -1041,6 +1055,78 @@ pub trait LanguageModel {
         _rows: &mut [&mut [crate::cache::LayerState]],
     ) -> Result<UniquePtr<MlxArray>, String> {
         Err("model does not run on scheduler-owned layer state".to_string())
+    }
+
+    /// Whether sequence `seq_id` is eligible to donate a prompt-cache snapshot
+    /// on the generic scheduler-owned path. Defaults to `true`; a family that
+    /// declines snapshots while per-sequence side state (e.g. image/video
+    /// MRoPE positions) is present overrides this to return `false`.
+    fn can_snapshot_sequence(&self, _seq_id: crate::cache::SequenceId) -> bool {
+        true
+    }
+
+    /// Notification that scheduler-owned layer state for `seq_id` was just
+    /// replaced from a prompt-cache snapshot or checkpoint. Families that keep
+    /// per-sequence side state bound to the previous forward (such as a
+    /// speculative rollback log) clear it here.
+    fn on_layer_state_restored(&self, _seq_id: crate::cache::SequenceId) {}
+
+    /// Rewind the last `n` appended positions of scheduler-owned `layers` for
+    /// `seq_id`.
+    ///
+    /// By default this delegates to [`Self::rewind_layer_state_decode_appends`].
+    /// Families whose speculative rewind needs per-sequence side state keyed by
+    /// `seq_id` (such as Qwen4-Exp's rollback log) override this hook; families
+    /// whose rewind operates solely on `layers` (such as Inkling) override
+    /// [`Self::rewind_layer_state_decode_appends`].
+    fn rewind_layer_state(
+        &self,
+        _seq_id: crate::cache::SequenceId,
+        layers: &mut [crate::cache::LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        self.rewind_layer_state_decode_appends(layers, n)
+    }
+
+    /// Unwind the last `n` decode or speculative-verify appends over a
+    /// sequence's scheduler-owned layer state.
+    ///
+    /// The default rewinds each layer via [`crate::cache::LayerState::rewind_decode_appends`].
+    /// Families with custom verify-block rewind over paired KV + recurrent
+    /// state (such as Inkling) override this hook.
+    ///
+    /// Used by: [`Self::rewind_layer_state`], `Engine::unwind_appends`,
+    /// `Pooled::rewind_decode_appends`.
+    fn rewind_layer_state_decode_appends(
+        &self,
+        layers: &mut [crate::cache::LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        if n <= 0 {
+            return Ok(());
+        }
+        for (layer_idx, layer) in layers.iter_mut().enumerate() {
+            layer
+                .rewind_decode_appends(n)
+                .map_err(|err| format!("layer {layer_idx}: {err}"))?;
+        }
+        Ok(())
+    }
+
+    /// Whether a scheduler-owned sequence of this family is stored as
+    /// window-bounded paged blocks (issue #3256): every `Full` layer a
+    /// pool-backed `KVCache`, every `Sliding` layer a
+    /// [`crate::cache::PagedSlidingKVCache`], in the pool's shared block pool.
+    ///
+    /// `true` only for a family whose forward runs on those layer variants,
+    /// and only while every layer stores FP16 (Int8 and Turbo sequences are
+    /// never pool-backed). The pool then allocates the sequence on the paged
+    /// backend whatever the decode storage setting says, since one sequence
+    /// has one backend.
+    ///
+    /// Used by: `CachePool::allocate_with_layout`.
+    fn supports_paged_sliding_state(&self) -> bool {
+        false
     }
 
     /// Describe how one sequence's runtime state should be allocated.
@@ -1455,6 +1541,9 @@ pub struct SamplingConfig {
     /// over only the last `N` generated tokens, matching b10621's windowed
     /// penalty ring buffer. DRY has its own window (`dry_penalty_last_n`).
     pub penalty_last_n: i32,
+    /// Leading visual embeddings in the expanded prompt. They have KV positions
+    /// but no text token in the reference model's sampling history.
+    pub visual_prefix_len: usize,
     /// Mirostat mode, b10621's `--mirostat` (#1485): `0` disables (the
     /// default), `1` selects Mirostat, `2` selects Mirostat 2.0. A non-zero
     /// value REPLACES the whole sampler chain, exactly as b10621's
@@ -1547,6 +1636,7 @@ impl Default for SamplingConfig {
             p_less: false,
             typical_p: 1.0,
             penalty_last_n: -1,
+            visual_prefix_len: 0,
             mirostat: 0,
             mirostat_tau: 5.0,
             mirostat_eta: 0.1,
@@ -1587,6 +1677,7 @@ impl SamplingConfig {
             p_less: false,
             typical_p: 1.0,
             penalty_last_n: -1,
+            visual_prefix_len: 0,
             mirostat: 0,
             mirostat_tau: 5.0,
             mirostat_eta: 0.1,

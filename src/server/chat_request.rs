@@ -133,7 +133,9 @@ pub(crate) struct PreparedChatRequest {
     /// directly; `prompt` holds the equivalent text for diagnostics, the
     /// prompt-cache key and the primed-thinking check, but is never the thing
     /// that gets tokenized. `None` for every template-rendered request, which
-    /// keeps the existing tokenize-the-string path exactly as it was.
+    /// keeps the existing tokenize-the-string path exactly as it was, and for
+    /// the native DeepSeek-V4 encoder (#3205), which renders text that is
+    /// tokenized the same way.
     pub(crate) prompt_token_ids: Option<Vec<i32>>,
     /// The reasoning effort the model itself runs this request at (#3435),
     /// from [`super::reasoning_steering::resolve_model_reasoning_effort`].
@@ -832,12 +834,28 @@ pub(crate) async fn prepare_chat_request(
         request,
         server_default_kwargs,
         false,
-        false,
+        HistoryBoundaryRender::Off,
         false,
         &crate::tokenizer::ThinkingMarkers::default(),
         &[],
     )
     .await
+}
+
+/// Controls whether chat request preparation renders auxiliary history-boundary
+/// and system-root prefixes for prompt-cache reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryBoundaryRender {
+    /// Do not render history-boundary or system-root prompts.
+    Off,
+    /// Snapshot-reuse family: render history-boundary prompt (unless disabled
+    /// via `MLXCEL_PROMPT_CACHE_BOUNDARY_SNAPSHOT`), and render system-root
+    /// prompt only when `MLXCEL_PROMPT_CACHE_SYSTEM_ROOT` is on.
+    Snapshot,
+    /// Paged sliding-window family (issue #3256): render both history-boundary
+    /// and system-root prompts unconditionally so the scheduler can record
+    /// lightweight sliding-window block anchors without splitting prefill.
+    SlidingAnchors,
 }
 
 /// Test-only compatibility entry point for focused renderer tests that do not
@@ -854,12 +872,17 @@ pub(crate) async fn prepare_chat_request_with_cache(
     prefill_assistant: bool,
     thinking_markers: &crate::tokenizer::ThinkingMarkers,
 ) -> Result<PreparedChatRequest> {
+    let boundary_render = if snapshot_reuse_capable {
+        HistoryBoundaryRender::Snapshot
+    } else {
+        HistoryBoundaryRender::Off
+    };
     prepare_chat_request_with_cache_and_video_allowlist(
         processor,
         request,
         server_default_kwargs,
         prompt_cache_enabled,
-        snapshot_reuse_capable,
+        boundary_render,
         prefill_assistant,
         thinking_markers,
         &[],
@@ -884,7 +907,7 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
     request: &ChatCompletionRequest,
     server_default_kwargs: Option<&ChatTemplateKwargs>,
     prompt_cache_enabled: bool,
-    snapshot_reuse_capable: bool,
+    boundary_render: HistoryBoundaryRender,
     prefill_assistant: bool,
     thinking_markers: &crate::tokenizer::ThinkingMarkers,
     video_dir_allowlist: &[PathBuf],
@@ -1021,9 +1044,10 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
         );
     }
 
+    let anchors_only = boundary_render == HistoryBoundaryRender::SlidingAnchors;
     let render_history_prefix = prompt_cache_enabled
-        && snapshot_reuse_capable
-        && !super::prompt_cache::boundary_snapshot_disabled()
+        && boundary_render != HistoryBoundaryRender::Off
+        && (anchors_only || !super::prompt_cache::boundary_snapshot_disabled())
         && declared_images == 0
         && declared_audio == 0
         && declared_videos == 0
@@ -1065,13 +1089,48 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
             || !request.audio_inputs().is_empty());
 
     // The system-prompt root (#2885 Part B) rides the history render: same
-    // gates, plus its own opt-in switch.
-    let render_system_root_prefix =
-        render_history_prefix && super::prompt_cache::system_root_min_prompt_tokens().is_some();
+    // gates, plus its own opt-in switch for snapshot families (or always on
+    // for paged sliding-window families, where it only records a block anchor).
+    let render_system_root_prefix = render_history_prefix
+        && (anchors_only || super::prompt_cache::system_root_min_prompt_tokens().is_some());
 
     let mut native_tokens = None;
-    let (prompt, history_render, root_render) = if let Some(renderer) = &processor.deepseek_vl2 {
-        let mut messages = build_raw_json_messages_with_thinking(request, preserve_thinking, None);
+    let (prompt, history_render, root_render) = if processor.deepseek_v4().is_some() {
+        // DeepSeek-V4 renders through the native port of its official
+        // encoder (#3205) instead of the checkpoint template, which ignores
+        // tools, tool history and the reasoning effort. The encoder produces
+        // text, and the text is tokenized downstream exactly as a Jinja render
+        // is, so the history-boundary render, the prefill continuation and
+        // the prompt cache all work on it unchanged. Its reasoning handling is
+        // the reference's (`drop_thinking`), so `preserve_thinking` and the
+        // rolling-checkpoint stripping do not apply.
+        let messages = if prefill.is_some() {
+            &request.messages[..request.messages.len().saturating_sub(1)]
+        } else {
+            &request.messages[..]
+        };
+        let options = deepseek_v4_render_options(processor, &merged_kwargs)?;
+        let rendered =
+            super::deepseek_v4_chat::encode_prompt_text(messages, effective_tools, &options)?;
+        let history = render_history_prefix.then(|| {
+            history_boundary_render_attempted();
+            super::deepseek_v4_chat::encode_prompt_text(
+                messages,
+                effective_tools,
+                &super::deepseek_v4_chat::DsV4RenderOptions {
+                    add_generation_prompt: false,
+                    ..options
+                },
+            )
+        });
+        (rendered, history, None)
+    } else if let Some(renderer) = &processor.deepseek_vl2 {
+        let mut messages = build_raw_json_messages_with_thinking(
+            request,
+            preserve_thinking,
+            None,
+            processor.keeps_typed_media_content(),
+        );
         if prefill.is_some()
             && let Some(turns) = messages.as_array_mut()
         {
@@ -1096,6 +1155,7 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
             request,
             preserve_thinking,
             processor.numbered_image_tags(),
+            processor.keeps_typed_media_content(),
         );
         drop_unsupported_media_items(&mut raw_messages, processor);
         // Under a prefill the continuation message is not rendered by the
@@ -1111,6 +1171,7 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
             request,
             preserve_thinking,
             processor.numbered_image_tags(),
+            processor.keeps_typed_media_content(),
         );
         match processor.apply_raw_with_kwargs(&raw_messages, effective_tools, &merged_kwargs) {
             Ok(rendered) => {
@@ -1156,6 +1217,7 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
             request,
             preserve_thinking,
             processor.numbered_image_tags(),
+            processor.keeps_typed_media_content(),
         );
         if prefill.is_some() {
             messages.pop();
@@ -1216,6 +1278,9 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
     let root_prompt = history_prompt
         .as_deref()
         .and_then(|history| system_root_prefix(root_render, history));
+
+    // Check the rendered markers against the request before fetching any images.
+    processor.validate_image_placeholders(&prompt, declared_images)?;
 
     // Validate the per-request soft-token budget before any image is fetched or
     // decoded: an unsupported `detail` / `max_soft_tokens` is a client error, so
@@ -1417,6 +1482,54 @@ fn prepare_kimi_k3_chat_request(
     })
 }
 
+/// The DeepSeek-V4 encoder options for one request (#3205).
+///
+/// `thinking` resolves exactly as Kimi K3's does: the family's own `thinking`
+/// kwarg, then mlxcel's cross-family `enable_thinking` (which
+/// `map_reasoning_control_kwargs` fills from a portable request reasoning
+/// control), then the processor's default (`chat_front::apply_thinking_default`
+/// turns it on from the vocabulary's `<think>` token). A disabled level
+/// (`"none"` and its spellings) written straight into `reasoning_effort` also
+/// means thinking off when no thinking kwarg says otherwise.
+///
+/// The effort comes from the `reasoning_effort` kwarg, which every portable
+/// spelling reaches (the Chat Completions field, `extra_body`,
+/// `chat_template_kwargs`, Responses `reasoning.effort`), through
+/// [`map_portable_reasoning_effort`](super::deepseek_v4_chat::map_portable_reasoning_effort).
+/// An unrecognized level is a 400 naming the accepted values rather than the
+/// reference processor's silent fallback to `low`, because a silently ignored
+/// effort is the defect #3205 fixes. With thinking off the effort is ignored,
+/// as the reference encoder ignores it.
+fn deepseek_v4_render_options(
+    processor: &ChatTemplateProcessor,
+    merged_kwargs: &ChatTemplateKwargs,
+) -> Result<super::deepseek_v4_chat::DsV4RenderOptions> {
+    let effort = kwarg_effort(merged_kwargs, "reasoning_effort")?.flatten();
+    let disables = effort.as_deref().is_some_and(|e| {
+        super::types::request::DISABLED_REASONING_EFFORTS
+            .contains(&e.trim().to_ascii_lowercase().as_str())
+    });
+    let thinking = kwarg_bool(merged_kwargs, "thinking")?
+        .or(kwarg_bool(merged_kwargs, "enable_thinking")?)
+        .unwrap_or(!disables && processor.default_enable_thinking());
+    let reasoning_effort = match effort {
+        Some(effort) if thinking && !disables => Some(
+            super::deepseek_v4_chat::map_portable_reasoning_effort(&effort).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unsupported reasoning_effort {effort:?} for DeepSeek-V4; accepted values \
+                     are minimal, low, medium, high, xhigh and max, or none to turn thinking off"
+                )
+            })?,
+        ),
+        _ => None,
+    };
+    Ok(super::deepseek_v4_chat::DsV4RenderOptions {
+        add_generation_prompt: processor.add_generation_prompt(),
+        thinking,
+        reasoning_effort,
+    })
+}
+
 /// One pre-encoded image prompt per resolved image, in request order, sized
 /// from the image header's pixel dimensions.
 ///
@@ -1576,6 +1689,15 @@ pub(crate) fn render_next_turn_history(
         tracing::debug!("warmup: empty reply");
         return None;
     }
+    // The probes below render through the Jinja template. A DeepSeek-V4
+    // request renders through the native encoder instead (#3205), so a probe
+    // of the checkpoint template would warm a prefix no request ever renders.
+    // Opt out, as Kimi K3 does in `routes::chat`; the #1143 boundary snapshot
+    // still covers the next turn.
+    if processor.deepseek_v4().is_some() {
+        tracing::debug!("warmup: native DeepSeek-V4 encoder");
+        return None;
+    }
     // Multimodal turns are excluded for the same reason the boundary render is:
     // placeholder expansion rewrites the token stream after rendering.
     if !request.image_urls().is_empty()
@@ -1623,6 +1745,7 @@ pub(crate) fn render_next_turn_history(
                 req,
                 preserve_thinking,
                 processor.numbered_image_tags(),
+                processor.keeps_typed_media_content(),
             );
             if history {
                 processor.apply_raw_history_with_kwargs(&raw, effective_tools, &merged_kwargs)
@@ -1634,6 +1757,7 @@ pub(crate) fn render_next_turn_history(
                 req,
                 preserve_thinking,
                 processor.numbered_image_tags(),
+                processor.keeps_typed_media_content(),
             );
             if history {
                 processor.apply_history_with_kwargs(&msgs, effective_tools, &merged_kwargs)
@@ -2053,7 +2177,7 @@ fn message_has_effective_input(message: &Message) -> bool {
 /// stripping.
 #[cfg(test)]
 pub(super) fn build_raw_json_messages(request: &ChatCompletionRequest) -> serde_json::Value {
-    build_raw_json_messages_with_thinking(request, true, None)
+    build_raw_json_messages_with_thinking(request, true, None, false)
 }
 
 /// Content of the placeholder user turn the system-prompt root is rendered
@@ -2150,8 +2274,10 @@ fn build_raw_json_messages_with_thinking(
     request: &ChatCompletionRequest,
     preserve_thinking: bool,
     image_tags: Option<NumberedImageTags>,
+    keeps_typed_media_content: bool,
 ) -> serde_json::Value {
-    let mut ordered_media = OrderedMediaOrdinals::for_request(request, image_tags);
+    let mut ordered_media =
+        OrderedMediaOrdinals::for_request(request, image_tags, keeps_typed_media_content);
     // Decide which assistant messages (by index) need their think blocks
     // stripped. Empty set means "keep everything."
     let strip_indices: std::collections::HashSet<usize> = if preserve_thinking {
@@ -2314,10 +2440,19 @@ impl OrderedMediaOrdinals {
     /// The ordered representation a request needs, if any: private sentinels
     /// for a request with audio, numbered tags for a Phi-3V / Phi-4MM image
     /// request, and the typed content parts (`None`) for everything else.
+    ///
+    /// `keeps_typed_media_content` is set by a processor whose template renders
+    /// the typed media parts itself (LFM3-Omni, #3216): flattening those into
+    /// sentinels would hide the placeholder from that template, so the typed
+    /// parts are kept and no ordinals are needed.
     fn for_request(
         request: &ChatCompletionRequest,
         image_tags: Option<NumberedImageTags>,
+        keeps_typed_media_content: bool,
     ) -> Option<Self> {
+        if keeps_typed_media_content {
+            return None;
+        }
         if !request.audio_inputs().is_empty() {
             return Some(Self::default());
         }
@@ -2503,7 +2638,7 @@ fn normalize_tool_call_arguments(tool_calls: &mut serde_json::Value) {
 /// kwargs.
 #[cfg(test)]
 pub(super) fn build_chat_messages(request: &ChatCompletionRequest) -> Vec<ChatMessage> {
-    build_chat_messages_with_thinking(request, true, None)
+    build_chat_messages_with_thinking(request, true, None, false)
 }
 
 /// Security (H-1): produce the same "System: … User: … Assistant: …" fallback
@@ -2542,8 +2677,10 @@ fn build_chat_messages_with_thinking(
     request: &ChatCompletionRequest,
     preserve_thinking: bool,
     image_tags: Option<NumberedImageTags>,
+    keeps_typed_media_content: bool,
 ) -> Vec<ChatMessage> {
-    let mut ordered_media = OrderedMediaOrdinals::for_request(request, image_tags);
+    let mut ordered_media =
+        OrderedMediaOrdinals::for_request(request, image_tags, keeps_typed_media_content);
     let strip_indices: std::collections::HashSet<usize> = if preserve_thinking {
         std::collections::HashSet::new()
     } else {
@@ -2583,3 +2720,7 @@ mod reasoning_content_tests;
 #[cfg(test)]
 #[path = "chat_request_video_allowlist_tests.rs"]
 mod video_allowlist_tests;
+
+#[cfg(test)]
+#[path = "chat_request_deepseek_v4_tests.rs"]
+pub(crate) mod deepseek_v4_tests;

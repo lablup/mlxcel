@@ -249,6 +249,8 @@ pub struct ServerStartupInput {
     pub seed: i128,
     pub repeat_last_n: usize,
     pub repeat_penalty: f32,
+    pub repeat_penalty_was_set: bool,
+    pub repeat_last_n_was_set: bool,
     pub presence_penalty: f32,
     pub presence_penalty_was_set: bool,
     pub frequency_penalty: f32,
@@ -649,6 +651,8 @@ pub struct ServerStartupInput {
 
     /// `--max-denoising-steps` (issue #217 phase 3). Diffusion models only.
     pub max_denoising_steps: Option<usize>,
+    /// Number of denoising steps between streamed diffusion progress updates.
+    pub diffusing_interval: usize,
     /// `--diffusion-sampler` (issue #217 phase 3). Diffusion models only.
     pub diffusion_sampler: String,
     /// `--diffusion-threshold` (issue #217 phase 3). Diffusion models only.
@@ -660,9 +664,8 @@ pub struct ServerStartupInput {
     /// unserveable `--cache-reuse` is refused.
     pub cache_compat: crate::cli::cache_args::CacheCompatArgs,
     /// llama-server b10621 context-retention flags (`--context-shift`,
-    /// `--keep`, `--swa-full`), straight off the shared clap group (#1472).
-    /// Resolved (and refused, for `--swa-full`) by
-    /// [`ServerStartupInput::into_startup_config`].
+    /// `--keep`, `--swa-full`), straight off the shared clap group (#1472,
+    /// #3257). Resolved by [`ServerStartupInput::into_startup_config`].
     pub context_compat: crate::cli::context_args::ContextCompatArgs,
     /// llama-server b10621 slot-state, unified-KV and context-checkpoint flags
     /// (`--cache-idle-slots`, `--slot-prompt-similarity`, `--kv-unified`,
@@ -842,9 +845,7 @@ impl ServerStartupInput {
             .cache_compat
             .resolve()
             .map_err(|message| anyhow::anyhow!("{message}"))?;
-        // b10621's context-retention spellings (#1472). Resolved here so an
-        // unserveable `--swa-full` fails the command line on both binaries
-        // with one message.
+        // b10621's context-retention spellings (#1472, #3257).
         let context_compat = self
             .context_compat
             .resolve()
@@ -1266,6 +1267,8 @@ impl ServerStartupInput {
             seed: resolve_seed(self.seed),
             repeat_last_n: self.repeat_last_n,
             repeat_penalty: self.repeat_penalty,
+            repeat_penalty_was_set: self.repeat_penalty_was_set,
+            repeat_last_n_was_set: self.repeat_last_n_was_set,
             presence_penalty: self.presence_penalty,
             presence_penalty_was_set: self.presence_penalty_was_set,
             frequency_penalty: self.frequency_penalty,
@@ -1348,6 +1351,7 @@ impl ServerStartupInput {
             // the bound instead of silently front-trimming.
             context_shift: context_compat.context_shift,
             n_keep: context_compat.n_keep,
+            swa_full: context_compat.swa_full,
             // forward the paged KV block-budget directive verbatim (resolved
             // to a block count on the worker thread).
             kv_cache_budget: self.kv_cache_budget,
@@ -1374,6 +1378,7 @@ impl ServerStartupInput {
             surgery_config_path: self.surgery_config_path,
             // serve-level diffusion knobs (#217 phase 3).
             max_denoising_steps: self.max_denoising_steps,
+            diffusing_interval: self.diffusing_interval,
             diffusion_sampler: self.diffusion_sampler,
             diffusion_threshold: self.diffusion_threshold,
             rope_override,
@@ -1528,6 +1533,7 @@ pub fn kv_mode_for_batch(
             mode,
             fp16_last_layer: batch_kv_quant.skip_last_layer
                 && mode != mlxcel_core::cache::KVCacheMode::Fp16,
+            swa_full: false,
         }
     } else {
         kv_cache_mode.into()

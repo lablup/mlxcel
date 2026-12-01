@@ -68,6 +68,8 @@ pub(crate) enum SsmMixerW {
     Mamba2(Mamba2MixerW),
     Mamba1(Mamba1MixerW),
     Plamo2(Plamo2MixerW),
+    /// RecurrentGemma's RG-LRU mixer (issue #3356).
+    RgLru(super::ssm_rglru::RgLruMixerW),
 }
 
 /// One recurrent layer's carried state.

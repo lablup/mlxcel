@@ -59,6 +59,7 @@ const EXPECTED_NATIVE: &[&str] = &[
     "GlmOcrModel@src/vision/glm_ocr.rs",
     "Gpt2Model@src/models/gpt2.rs",
     "GptBigCodeModel@src/models/gpt_bigcode.rs",
+    "GptJModel@src/models/gptj.rs",
     "GptNeoxModel@src/models/gpt_neox.rs",
     "GptOssWrapper@src/models/gpt_oss.rs",
     "GraniteModel@src/models/granite.rs",
@@ -159,6 +160,7 @@ const EXPECTED_NATIVE: &[&str] = &[
 const EXPECTED_DELEGATING: &[&str] = &[
     "DeepSeekOcr2VlModel@src/vision/deepseekocr_2.rs",
     "DeepSeekOcrVlModel@src/vision/deepseekocr.rs",
+    "DeepSeekV41VlModel@src/vision/deepseek_v41_vl.rs",
     "DeepSeekVl2VlModel@src/vision/deepseek_vl2.rs",
     "DotsOcrVlModel@src/vision/dots_ocr.rs",
     "Gemma3nVLModel@src/vision/gemma3n_vl.rs",
@@ -173,6 +175,8 @@ const EXPECTED_DELEGATING: &[&str] = &[
     "KimiK3VLModel@src/vision/kimi_k3_vl.rs",
     "KimiVLModel@src/vision/kimi_vl.rs",
     "Lfm2VlModel@src/vision/lfm2_vl.rs",
+    "Lfm3OmniModel@src/models/lfm3_omni_language.rs",
+    "Lfm3VlModel@src/vision/lfm3_vl.rs",
     "LlmJpTextModel@src/vision/llmjp_vl_text.rs",
     "LlmJpVlModel@src/vision/llmjp_vl.rs",
     "LocateAnythingVLM@src/vision/locateanything.rs",
@@ -187,6 +191,7 @@ const EXPECTED_DELEGATING: &[&str] = &[
     "Moondream3VLModel@src/vision/moondream3_vl.rs",
     "MuseGlimmerVlmModel@src/vision/muse_glimmer_vlm.rs",
     "NemotronHNanoOmniVlModel@src/vision/nemotron_h_nano_omni_vl.rs",
+    "OxrVlModel@src/vision/oxr_vl.rs",
     "Phi3VLModel@src/vision/phi3_vl.rs",
     "Phi4SigLipVLModel@src/vision/phi4_siglip_vl.rs",
     "Plamo2VlModel@src/vision/plamo2_vl.rs",
@@ -200,10 +205,15 @@ const EXPECTED_DELEGATING: &[&str] = &[
 
 const EXPECTED_PER_ROW_FALLBACK: &[&str] = &[
     "BaichuanModel@src/models/baichuan.rs",
+    "BailingHybridModel@src/models/bailing_hybrid.rs",
+    "DeepSeekV41Model@src/models/deepseek_v41.rs",
     "Granite4VisionVLModel@src/vision/granite4_vision.rs",
     "HyV4Model@src/models/hy_v4.rs",
+    "Lfm3Model@src/models/lfm3.rs",
     "Llama4CxxModel@src/models/llama4.rs",
     "MuseGlimmerTextWrapper@src/models/muse_glimmer.rs",
+    "NemotronParseV35VlModel@src/vision/nemotron_parse_v35.rs",
+    "OlmoHybridModel@src/models/olmo_hybrid.rs",
     "PipelineServerModel@src/distributed/pipeline/server_runtime.rs",
     "Qwen4ExpModel@src/models/qwen4_exp.rs",
     "TensorParallelGemma4Model@src/distributed/tensor_parallel/llama_runtime.rs",
@@ -405,6 +415,7 @@ fn issue_2564_vlm_towers_and_wrappers_pin_the_native_decode_contract() {
         "src/vision/moondream2_vl.rs",
         "src/vision/moondream3_vl.rs",
         "src/vision/dots_ocr.rs",
+        "src/vision/oxr_vl.rs",
         "src/vision/minicpmo_vl.rs",
     ] {
         let source = fs::read_to_string(root.join(relative)).expect("wrapper source is readable");

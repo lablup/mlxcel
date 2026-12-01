@@ -798,15 +798,32 @@ fn cli_template_kwargs(
     }
 }
 
+#[allow(dead_code)]
 fn apply_user_chat_template(
     processor: &ChatTemplateProcessor,
     user_prompt: &str,
     kwargs: &ChatTemplateKwargs,
 ) -> Result<String> {
-    let messages = [ChatMessage {
+    apply_user_chat_template_with_system(processor, user_prompt, kwargs, None)
+}
+
+fn apply_user_chat_template_with_system(
+    processor: &ChatTemplateProcessor,
+    user_prompt: &str,
+    kwargs: &ChatTemplateKwargs,
+    system: Option<&str>,
+) -> Result<String> {
+    let mut messages = Vec::new();
+    if let Some(system) = system {
+        messages.push(ChatMessage {
+            role: "system".to_string(),
+            content: system.to_string(),
+        });
+    }
+    messages.push(ChatMessage {
         role: "user".to_string(),
         content: user_prompt.to_string(),
-    }];
+    });
 
     processor
         .apply_with_kwargs(&messages, None, kwargs)
@@ -817,6 +834,23 @@ fn apply_user_chat_template(
                 Ok(user_prompt.to_string())
             }
         })
+}
+
+/// The system message for the CLI turn: the user's `--system-prompt`, else the
+/// LFM3-Audio transcription default when the turn carries audio and does not
+/// ask for speech output.
+fn cli_system_prompt(args: &GenerateArgs) -> Option<String> {
+    if let Some(system) = &args.generation.system_prompt {
+        return Some(system.clone());
+    }
+    if args.generation.output_audio.is_some() || args.generation.audio.is_none() {
+        return None;
+    }
+    let is_lfm3_audio = matches!(
+        mlxcel::models::get_model_type(Path::new(&args.model.model)).ok(),
+        Some(mlxcel::models::ModelType::Lfm3Audio) | Some(mlxcel::models::ModelType::Lfm3Omni)
+    );
+    is_lfm3_audio.then(|| "Perform ASR in English.".to_string())
 }
 
 /// Where one clip the video-frames fallback turned into stills sits in the
@@ -902,10 +936,20 @@ impl CliPromptMedia {
 /// items only when it handles `type == 'video'`, audio items only when it
 /// handles `type == 'audio'`. A template with none of the three falls back to
 /// text-only.
+#[allow(dead_code)]
 fn apply_vlm_chat_template(
     processor: &ChatTemplateProcessor,
     user_prompt: &str,
     media: &CliPromptMedia,
+) -> Result<String> {
+    apply_vlm_chat_template_with_system(processor, user_prompt, media, None)
+}
+
+fn apply_vlm_chat_template_with_system(
+    processor: &ChatTemplateProcessor,
+    user_prompt: &str,
+    media: &CliPromptMedia,
+    system: Option<&str>,
 ) -> Result<String> {
     // The list shape follows the template as a whole, the way the server's
     // raw-render choice does: a typed content list is built when the template
@@ -919,7 +963,12 @@ fn apply_vlm_chat_template(
     let emit_audio = media.audios > 0 && processor.supports_audio_content();
     let kwargs = cli_template_kwargs(processor, media)?;
     if !(emit_image || processor.supports_video_content() || processor.supports_audio_content()) {
-        return apply_user_chat_template(processor, &media.flattened_text(user_prompt), &kwargs);
+        return apply_user_chat_template_with_system(
+            processor,
+            &media.flattened_text(user_prompt),
+            &kwargs,
+            system,
+        );
     }
 
     // Build a multimodal content list:
@@ -976,10 +1025,15 @@ fn apply_vlm_chat_template(
         }
     }
 
-    let messages = serde_json::json!([{
+    let mut messages = Vec::new();
+    if let Some(system) = system {
+        messages.push(serde_json::json!({"role": "system", "content": system}));
+    }
+    messages.push(serde_json::json!({
         "role": "user",
         "content": content_parts,
-    }]);
+    }));
+    let messages = serde_json::Value::Array(messages);
 
     processor
         .apply_raw_with_kwargs(&messages, None, &kwargs)
@@ -988,16 +1042,32 @@ fn apply_vlm_chat_template(
                 Err(rejection)
             } else {
                 // Fallback: text-only template
-                apply_user_chat_template(processor, &media.flattened_text(user_prompt), &kwargs)
+                apply_user_chat_template_with_system(
+                    processor,
+                    &media.flattened_text(user_prompt),
+                    &kwargs,
+                    system,
+                )
             }
         })
 }
 
+#[allow(dead_code)]
 fn resolve_cli_prompt(
     user_prompt: &str,
     no_chat_template: bool,
     processor: Option<&ChatTemplateProcessor>,
     media: &CliPromptMedia,
+) -> Result<String> {
+    resolve_cli_prompt_with_system(user_prompt, no_chat_template, processor, media, None)
+}
+
+fn resolve_cli_prompt_with_system(
+    user_prompt: &str,
+    no_chat_template: bool,
+    processor: Option<&ChatTemplateProcessor>,
+    media: &CliPromptMedia,
+    system: Option<&str>,
 ) -> Result<String> {
     if no_chat_template {
         return Ok(media.flattened_text(user_prompt));
@@ -1016,9 +1086,14 @@ fn resolve_cli_prompt(
             // (issue #436).
             let emit_audio = media.audios > 0 && processor.supports_audio_content();
             if media.image_placeholders() > 0 || media.videos > 0 || emit_audio {
-                apply_vlm_chat_template(processor, user_prompt, media)
+                apply_vlm_chat_template_with_system(processor, user_prompt, media, system)
             } else {
-                apply_user_chat_template(processor, &media.flattened_text(user_prompt), &kwargs)
+                apply_user_chat_template_with_system(
+                    processor,
+                    &media.flattened_text(user_prompt),
+                    &kwargs,
+                    system,
+                )
             }
         },
     )
@@ -1031,6 +1106,24 @@ pub(super) fn load_cli_prompt(
     no_chat_template: bool,
     media: &CliPromptMedia,
 ) -> Result<String> {
+    load_cli_prompt_with_system(
+        model_path,
+        tokenizer,
+        user_prompt,
+        no_chat_template,
+        media,
+        None,
+    )
+}
+
+pub(super) fn load_cli_prompt_with_system(
+    model_path: &Path,
+    tokenizer: &crate::MlxcelTokenizer,
+    user_prompt: &str,
+    no_chat_template: bool,
+    media: &CliPromptMedia,
+    system: Option<&str>,
+) -> Result<String> {
     // The template front the server renders with (`server::chat_front`,
     // #2176): the checkpoint's template with the `enable_thinking` default a
     // think-marker tokenizer gets (mlx-lm PR #1114), except for a Gemma 4
@@ -1041,12 +1134,18 @@ pub(super) fn load_cli_prompt(
         mlxcel::server::chat_front::load_model_chat_template(model_path, tokenizer)
     };
 
-    resolve_cli_prompt(user_prompt, no_chat_template, processor.as_ref(), media)
+    resolve_cli_prompt_with_system(
+        user_prompt,
+        no_chat_template,
+        processor.as_ref(),
+        media,
+        system,
+    )
 }
 
 /// Number of `<|video|>` content parts to render into the CLI chat prompt.
 ///
-/// Encoder-free `gemma4_unified` and Qwen-VL families expand a real
+/// Encoder-free `gemma4_unified`, `lfm3_vl` and Qwen-VL families expand a real
 /// `video_token_id` placeholder inside the user turn. Other families
 /// (including the ViT-backed `gemma4` VLM, which splices video frames after BOS
 /// via a sentinel) keep `0` so their prompt rendering stays byte-for-byte
@@ -1058,6 +1157,8 @@ fn cli_video_content_part_count(model_path: &Path, num_videos: usize) -> usize {
     match mlxcel::models::get_model_type(model_path) {
         Ok(
             mlxcel::models::ModelType::Gemma4Unified
+            | mlxcel::models::ModelType::Lfm3VL
+            | mlxcel::models::ModelType::Lfm3Omni
             | mlxcel::models::ModelType::Qwen2VL
             | mlxcel::models::ModelType::Qwen25VL
             | mlxcel::models::ModelType::Qwen3VL
@@ -1286,6 +1387,7 @@ struct CliSamplingFlagState {
     temperature: bool,
     top_p: bool,
     top_k: bool,
+    repetition_penalty: bool,
 }
 
 fn current_cli_sampling_flags() -> CliSamplingFlagState {
@@ -1293,6 +1395,7 @@ fn current_cli_sampling_flags() -> CliSamplingFlagState {
         temperature: mlxcel::server::long_cli_flag_was_set("temp") || short_cli_flag_was_set('t'),
         top_p: mlxcel::server::long_cli_flag_was_set("top-p"),
         top_k: mlxcel::server::long_cli_flag_was_set("top-k"),
+        repetition_penalty: mlxcel::server::long_cli_flag_was_set("repetition-penalty"),
     }
 }
 
@@ -1329,7 +1432,13 @@ fn resolved_cli_sampling_params(
         },
         min_p: args.sampling.min_p,
         seed: args.sampling.seed,
-        repetition_penalty: args.sampling.repetition_penalty,
+        repetition_penalty: if flags.repetition_penalty {
+            args.sampling.repetition_penalty
+        } else {
+            generation_defaults
+                .repetition_penalty
+                .unwrap_or(args.sampling.repetition_penalty)
+        },
         dry_multiplier: args.sampling.dry_multiplier,
         // b10621's CLI silently keeps the default when dry_base < 1.0
         // (#1436), and so does this path.
@@ -1980,6 +2089,7 @@ pub(super) fn run_generation_mode(
     kv_cache_mode: KVCacheMode,
     language_bias: TokenBiasMap,
 ) -> Result<(Vec<i32>, GenerationStats)> {
+    model.validate_generation_length(prompt_tokens.len(), max_tokens)?;
     // The request's effective token bias, composed once by the rule the server
     // uses too (#2169, `compose_token_bias`): `mlxcel generate` has no
     // per-request `logit_bias`, so the `--lang-bias` map applies, and the
@@ -2774,7 +2884,7 @@ fn run_offline_mtp(
     // fallback slot, the documented offline / single-row CLI usage.
     let (mut tokens, mut stats) = match model {
         LoadedModel::Gemma4(wrapper) => drive_offline_mtp(
-            Gemma4MtpTargetAdapter::new_with_block_size(wrapper, None, block_size),
+            Gemma4MtpTargetAdapter::fallback_with_block_size(wrapper, block_size),
             drafter,
             prompt_tokens,
             max_tokens,
@@ -2783,7 +2893,7 @@ fn run_offline_mtp(
             block_size,
         ),
         LoadedModel::Gemma4VLM(vlm) => drive_offline_mtp(
-            Gemma4VLMtpTargetAdapter::new_with_block_size(vlm, None, block_size),
+            Gemma4VLMtpTargetAdapter::fallback_with_block_size(vlm, block_size),
             drafter,
             prompt_tokens,
             max_tokens,
@@ -2792,7 +2902,7 @@ fn run_offline_mtp(
             block_size,
         ),
         LoadedModel::Gemma4Unified(unified) => drive_offline_mtp(
-            Gemma4UnifiedMtpTargetAdapter::new_with_block_size(unified, None, block_size),
+            Gemma4UnifiedMtpTargetAdapter::fallback_with_block_size(unified, block_size),
             drafter,
             prompt_tokens,
             max_tokens,
@@ -2821,12 +2931,11 @@ fn run_offline_mtp(
             &token_history,
             block_size,
         ),
-        // Qwen3.8-Flash-Next (#2880): the adapter runs on the text backbone's
-        // internal fallback slot, the offline / single-row CLI shape.
+        // Qwen3.8-Flash-Next (#2880, #3327): the adapter runs on the text
+        // backbone's internal fallback slot, the offline / single-row CLI shape.
         LoadedModel::Qwen4ExpVLM(vlm) => drive_offline_mtp(
-            mlxcel::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter::new(
+            mlxcel::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter::fallback(
                 &vlm.text_model,
-                None,
             ),
             drafter,
             prompt_tokens,
@@ -3253,11 +3362,19 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
             !args.generation.no_chat_template,
             "--output-audio requires the chat template; do not combine it with --no-chat-template"
         );
+        // LFM3-Audio and LFM3-Omni speak about the clip they heard, so their
+        // interleaved and speech-chat modes take one `--audio`; every other
+        // speech-output family is still text-only.
+        let lfm3_speech = matches!(
+            mlxcel::models::get_model_type(Path::new(&args.model.model)).ok(),
+            Some(mlxcel::models::ModelType::Lfm3Audio) | Some(mlxcel::models::ModelType::Lfm3Omni)
+        );
         ensure!(
             args.generation.image.is_empty()
-                && args.generation.audio.is_none()
-                && args.generation.video.is_empty(),
-            "--output-audio currently supports text-only prompts (no --image/--audio/--video)"
+                && args.generation.video.is_empty()
+                && (args.generation.audio.is_none() || lfm3_speech),
+            "--output-audio currently supports text-only prompts (no --image/--audio/--video), \
+             except LFM3-Audio and LFM3-Omni, which accept --audio"
         );
     }
 
@@ -3330,7 +3447,8 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
     };
 
     let tokenizer = load_tokenizer(&args.model.model)?;
-    let prompt = load_cli_prompt(
+    let system_prompt = cli_system_prompt(&args);
+    let prompt = load_cli_prompt_with_system(
         &args.model.model,
         &tokenizer,
         &user_prompt,
@@ -3342,6 +3460,7 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
             audios: usize::from(args.generation.audio.is_some()),
             reasoning_effort: args.generation.reasoning_effort.clone(),
         },
+        system_prompt.as_deref(),
     )?;
     let mut prompt_tokens = tokenize_prompt(&tokenizer, &prompt)?;
 
@@ -3358,18 +3477,25 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
     // every downstream consumer (the memory preflight below, plus the standard /
     // VLM / speculative / XLA / pipeline generators) reads a plain usize. An
     // explicit `-n N` passes through unchanged.
-    args.generation.max_tokens = resolve_cli_max_tokens(
-        args.generation.max_tokens,
-        &args.model.model,
-        prompt_tokens.len(),
-    );
+    if args.generation.max_tokens == mlxcel::cli::max_tokens::UNLIMITED_MAX_TOKENS
+        && !mlxcel::server::long_cli_flag_was_set("max-tokens")
+        && !short_cli_flag_was_set('n')
+        && let Some(n) = mlxcel::read_generation_config_defaults(&args.model.model).max_new_tokens
+    {
+        args.generation.max_tokens = n;
+    }
+    // Keep the requested budget: preflight sees only the rendered text, while
+    // Parse 3.5 inserts a variable-length page prefix after the model loads.
+    let requested_max_tokens = args.generation.max_tokens;
+    args.generation.max_tokens =
+        resolve_cli_max_tokens(requested_max_tokens, &args.model.model, prompt_tokens.len());
 
     // Memory preflight (issue #56). Runs after prompt rendering/tokenization so
     // long prompts are included in the KV-cache budget, but still before the
     // model weights are loaded.
     let preflight_estimate = run_memory_preflight(&args, prompt_tokens.len())?;
 
-    let sampling_config =
+    let mut sampling_config =
         build_cli_sampling_config(&args, mlxcel::read_eos_token_ids(&args.model.model));
 
     // Axis B (B8): resolve the parsed LangBiasConfig into a concrete
@@ -3555,14 +3681,36 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
             );
         }
         // --output-audio (issue #665): fail before generation when the loaded
-        // model carries no talker/code2wav speech stack.
+        // model carries no speech-output stack.
         if args.generation.output_audio.is_some()
-            && !matches!(model, mlxcel::LoadedModel::Qwen3OmniMoe(_))
+            && !matches!(
+                model,
+                mlxcel::LoadedModel::Qwen3OmniMoe(_)
+                    | mlxcel::LoadedModel::Lfm3Audio(_)
+                    | mlxcel::LoadedModel::Lfm3Omni(_)
+            )
         {
             anyhow::bail!(
-                "--output-audio is only supported for Qwen3-Omni models (this model has no \
-                 talker/code2wav speech stack)"
+                "--output-audio is only supported for Qwen3-Omni, LFM3-Audio and LFM3-Omni models \
+                 (this model has no speech-output stack)"
             );
+        }
+        // LFM3-Audio and LFM3-Omni generate text and speech in one interleaved
+        // slot loop, so --output-audio runs the loop here instead of after text
+        // generation.
+        if args.generation.output_audio.is_some()
+            && matches!(
+                model,
+                mlxcel::LoadedModel::Lfm3Audio(_) | mlxcel::LoadedModel::Lfm3Omni(_)
+            )
+        {
+            super::generate_lfm3_audio::run_speech_generation(
+                &model,
+                &args,
+                &tokenizer,
+                &prompt_tokens,
+            )?;
+            return Ok(());
         }
         // Block-diffusion models generate by canvas denoising, not
         // autoregressive decoding: route them to the diffusion engine BEFORE
@@ -3638,22 +3786,36 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
         // dispatch the model worker runs for a chat request with these bytes,
         // with Inkling audio and video kept on the layouts this prompt form
         // used before (Plain under --no-chat-template).
-        let vlm_embeddings = mlxcel::server::local_media::prepare_local_vlm_embeddings(
-            &model,
-            &tokenizer,
-            &prompt,
-            &mut prompt_tokens,
-            mlxcel::server::local_media::LocalMedia {
-                images: &args.generation.image,
-                audio: args.generation.audio.as_deref(),
-                videos: &args.generation.video,
-                fps: args.generation.fps,
-                video_num_frames: args.generation.video_num_frames,
-                video_min_frames: args.generation.video_min_frames,
-                image_soft_tokens,
-                no_chat_template: args.generation.no_chat_template,
-            },
-        )?;
+        let vlm_embeddings = if matches!(model, mlxcel::LoadedModel::Lfm3Audio(_)) {
+            super::generate_lfm3_audio::prepare_text_with_audio(&model, &args, &mut prompt_tokens)?
+        } else {
+            mlxcel::server::local_media::prepare_local_vlm_embeddings_with_prefix(
+                &model,
+                &tokenizer,
+                &prompt,
+                &mut prompt_tokens,
+                mlxcel::server::local_media::LocalMedia {
+                    images: &args.generation.image,
+                    audio: args.generation.audio.as_deref(),
+                    videos: &args.generation.video,
+                    fps: args.generation.fps,
+                    video_num_frames: args.generation.video_num_frames,
+                    video_min_frames: args.generation.video_min_frames,
+                    image_soft_tokens,
+                    no_chat_template: args.generation.no_chat_template,
+                },
+                &mut sampling_config.visual_prefix_len,
+            )?
+        };
+        if requested_max_tokens == mlxcel::cli::max_tokens::UNLIMITED_MAX_TOKENS
+            && let mlxcel::LoadedModel::NemotronParseV35VLM(parse) = &model
+        {
+            args.generation.max_tokens = parse.remaining_generation_budget(prompt_tokens.len());
+            println!(
+                "Max tokens with page prefix: {}",
+                args.generation.max_tokens
+            );
+        }
         print_generation_preamble(&user_prompt, prompt != user_prompt)?;
         let generation = run_generation_mode(
             &model,

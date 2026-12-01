@@ -17,6 +17,7 @@
 //! Provides the ImageProcessor trait and processor implementations.
 
 pub mod anyres;
+pub mod deepseek_v41;
 pub mod deepseek_vl2;
 pub mod deepseekocr;
 pub mod dots_ocr;
@@ -36,8 +37,12 @@ pub mod jina_vlm;
 pub mod kimi_k3;
 pub mod kimi_vl;
 pub mod lfm2_vl;
+pub mod lfm3_omni;
+pub mod lfm3_vl;
 pub mod locateanything;
+pub(crate) mod minicpm_ocr;
 pub mod minicpmo;
+pub(crate) mod minicpmv_slicing;
 pub mod minimax_m3;
 pub mod mllama;
 pub mod molmo;
@@ -46,6 +51,7 @@ pub mod molmo_point;
 pub mod moondream3;
 pub mod muse_glimmer;
 pub mod nemotron_h_nano_omni;
+pub mod oxr;
 pub mod paddleocr_vl;
 pub mod phi3_v;
 pub mod phi4_siglip;

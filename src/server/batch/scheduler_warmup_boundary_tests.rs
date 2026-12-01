@@ -58,9 +58,12 @@ const TURNS: usize = 8;
 fn tiny_sliding_gemma3() -> Gemma3Wrapper {
     let mut args = tiny_gemma3_args();
     args.sliding_window_pattern = 2;
+    // Ring storage: these tests pin the snapshot path, which paged sliding
+    // storage (issue #3256) replaces for FP16 sequences.
     Gemma3Wrapper::new(
         Gemma3Model::from_weights(&tiny_gemma3_weights(), &args).expect("tiny gemma3 loads"),
     )
+    .without_paged_sliding()
 }
 
 /// The warm-up target of a template whose history render extends the sampled

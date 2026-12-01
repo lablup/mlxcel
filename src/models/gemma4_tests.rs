@@ -57,6 +57,12 @@ pub(crate) fn build_synthetic_kv_shared_wrapper() -> super::Gemma4Wrapper {
     kv_shared_tail_trim::build_wrapper()
 }
 
+/// Like [`build_synthetic_kv_shared_wrapper`] with a caller-selected sliding
+/// window (e.g., 32 for the paged sliding-window prompt-cache tests, #3256).
+pub(crate) fn build_synthetic_kv_shared_wrapper_with_window(window: usize) -> super::Gemma4Wrapper {
+    kv_shared_tail_trim::build_wrapper_with_window(window)
+}
+
 /// Tiny weights with 31B capability metadata, for dispatch-only tests.
 /// Never run inference through this fixture: its dimensions intentionally
 /// describe the production capability without allocating production weights.
@@ -597,7 +603,8 @@ mod cache_isolation {
                 let d = max_diff(&array_to_vec_f32(plain.as_ref().unwrap()), &want);
                 assert!(d < 1e-4, "{layer_type} plain at {pos}: max |diff| {d}");
 
-                let model = build_wrapper_with_layer(layer_type);
+                let model =
+                    crate::models::pooled_model::Pooled::new(build_wrapper_with_layer(layer_type));
                 let mut caches = model.make_caches();
                 let seq = model.forward_last_logits_with_sequence_id(
                     &ids,
@@ -619,7 +626,8 @@ mod cache_isolation {
                     .forward_with_embeddings(&ids, Some(&embeds), &mut caches, None)
                     .as_ref()
                     .unwrap());
-                let model = build_wrapper_with_layer(layer_type);
+                let model =
+                    crate::models::pooled_model::Pooled::new(build_wrapper_with_layer(layer_type));
                 let mut caches = model.make_caches();
                 let emb = model.forward_last_logits_with_embeddings_and_sequence_id(
                     &ids,
@@ -730,25 +738,23 @@ mod cache_isolation {
     /// `RotatingKVCache` cannot be wired to scheduler-managed `KVCache`
     /// slices.
     #[test]
-    fn gemma4_wrapper_uses_model_owned_sequence_state_layout() {
+    fn gemma4_wrapper_uses_scheduler_owned_sequence_state_layout() {
         let wrapper = build_wrapper();
         let layout = wrapper.sequence_state_layout();
         assert_eq!(
             layout.backend,
-            SequenceStateBackend::ModelOwned,
-            "Gemma4Wrapper layout backend must be ModelOwned, got {:?}",
+            SequenceStateBackend::SchedulerOwned,
+            "Gemma4Wrapper layout backend must be SchedulerOwned, got {:?}",
             layout.backend
         );
-        let expected = SequenceStateLayout::model_owned(1);
+        let expected = SequenceStateLayout::scheduler_owned(1);
         assert_eq!(
             layout.backend, expected.backend,
-            "layout helper must emit a ModelOwned descriptor"
+            "layout helper must emit a SchedulerOwned descriptor"
         );
         assert!(
             wrapper.make_caches().is_empty(),
-            "Gemma4Wrapper::make_caches() must return an empty Vec for ModelOwned layout — \
-             the scheduler-side cache pool relies on this to allocate placeholder entries \
-             instead of full per-layer KV slices"
+            "Gemma4Wrapper::make_caches() must return an empty Vec for SchedulerOwned layout"
         );
     }
 
@@ -775,8 +781,10 @@ mod cache_isolation {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma4_per_sequence_cache_isolation_no_cross_contamination() {
+        use crate::models::pooled_model::Pooled;
+
         // ---- Reference (single-sequence) run for seq A only. ----
-        let reference = build_wrapper();
+        let reference = Pooled::new(build_wrapper());
         let seq_a_ref = SequenceId::from_raw(700);
         reference.prepare_sequence_state(seq_a_ref);
 
@@ -791,7 +799,7 @@ mod cache_isolation {
         let logits_a_reference_vec = array_to_vec_f32(logits_a_reference.as_ref().unwrap());
 
         // ---- Mixed-batch wrapper running BOTH seq A and seq B. ----
-        let mixed = build_wrapper();
+        let mixed = Pooled::new(build_wrapper());
         let seq_a = SequenceId::from_raw(701);
         let seq_b = SequenceId::from_raw(702);
         mixed.prepare_sequence_state(seq_a);
@@ -854,10 +862,11 @@ mod cache_isolation {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma4_mixed_length_batched_decode_matches_unbatched_baseline() {
+        use crate::models::pooled_model::Pooled;
         use crate::multimodal::batched_dispatch::forward_batched_with_seq_ids_dispatch;
 
         // ---- Unbatched baselines for two distinct sequences. ----
-        let baseline = build_wrapper();
+        let baseline = Pooled::new(build_wrapper());
         let seq_a = SequenceId::from_raw(900);
         let seq_b = SequenceId::from_raw(901);
         baseline.prepare_sequence_state(seq_a);
@@ -878,7 +887,7 @@ mod cache_isolation {
         let baseline_b_vec = array_to_vec_f32(baseline_b.as_ref().unwrap());
 
         // ---- Batched run via the per-row dispatch helper. ----
-        let batched = build_wrapper();
+        let batched = Pooled::new(build_wrapper());
         let seq_a_b = SequenceId::from_raw(910);
         let seq_b_b = SequenceId::from_raw(911);
         batched.prepare_sequence_state(seq_a_b);
@@ -952,7 +961,8 @@ mod cache_isolation {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma4_native_batched_decode_covers_mixed_layers_single_and_empty() {
-        let model = build_native_batch_wrapper();
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let model = crate::models::pooled_model::Pooled::new(build_native_batch_wrapper());
         assert_eq!(
             model.batched_decode_kind(),
             mlxcel_core::generate::BatchedDecodeKind::Native
@@ -1016,7 +1026,7 @@ mod cache_isolation {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma4_release_sequence_state_drops_cached_state() {
-        let wrapper = build_wrapper();
+        let wrapper = crate::models::pooled_model::Pooled::new(build_wrapper());
         let seq_id = SequenceId::from_raw(800);
         wrapper.prepare_sequence_state(seq_id);
 
@@ -1457,7 +1467,9 @@ mod snapshot_prompt_cache {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma4_snapshot_reuse_restores_decode_logits() {
-        let source = super::build_synthetic_wrapper();
+        use crate::models::pooled_model::Pooled;
+
+        let source = Pooled::new(super::build_synthetic_wrapper().without_paged_sliding());
         assert!(source.supports_snapshot_reuse());
         let seq_a = SequenceId::from_raw(910);
         source.prepare_sequence_state(seq_a);
@@ -1467,7 +1479,7 @@ mod snapshot_prompt_cache {
             .snapshot_sequence_state(seq_a, 3)
             .expect("Gemma 4 wrapper must donate a non-empty snapshot");
 
-        let restored = super::build_synthetic_wrapper();
+        let restored = Pooled::new(super::build_synthetic_wrapper().without_paged_sliding());
         let seq_b = SequenceId::from_raw(911);
         restored.prepare_sequence_state(seq_b);
         restored
@@ -1497,7 +1509,11 @@ mod snapshot_prompt_cache {
     // a prefill under 8 tokens leaves the ring unwrapped and a prefill past it
     // does not. That is the whole decision boundary in miniature.
 
-    fn prefill(wrapper: &super::super::Gemma4Wrapper, seq: SequenceId, ids: &[i32]) {
+    fn prefill(
+        wrapper: &crate::models::pooled_model::Pooled<super::super::Gemma4Wrapper>,
+        seq: SequenceId,
+        ids: &[i32],
+    ) {
         wrapper.prepare_sequence_state(seq);
         let prompt = mlxcel_core::from_slice_i32(ids, &[1, ids.len() as i32]);
         let _ = wrapper.forward_with_sequence_id(&prompt, Some(seq), &mut [], None);
@@ -1506,27 +1522,37 @@ mod snapshot_prompt_cache {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma31b_buffered_mtp_cache_cannot_donate_prompt_snapshot() {
-        let source = super::build_synthetic_wrapper();
+        use crate::models::pooled_model::Pooled;
+
+        let source = Pooled::new(super::build_synthetic_wrapper().without_paged_sliding());
         let seq = SequenceId::from_raw(919);
         prefill(&source, seq, &[1, 2, 3, 4, 5]);
         let snapshot = source.snapshot_sequence_state(seq, 5).unwrap();
 
         // Populate the dispatch-only geometry fixture from a valid tiny-model
         // snapshot. No forward call uses its synthetic head configuration.
-        let wrapper = super::build_synthetic_wrapper_for_linear_mtp_only();
+        let wrapper = Pooled::new(
+            super::build_synthetic_wrapper_for_linear_mtp_only().without_paged_sliding(),
+        );
         wrapper.restore_sequence_state(seq, &snapshot).unwrap();
         assert!(wrapper.mtp_requires_linear_singleton());
         assert!(wrapper.snapshot_sequence_state(seq, 5).is_some());
 
-        wrapper.enable_mtp_rotating_cache_buffer(Some(seq), 4);
+        wrapper.with_layer_state_mut(seq, |state| {
+            wrapper.enable_mtp_rotating_cache_buffer(Some(state), 4);
+        });
         assert!(wrapper.snapshot_sequence_state(seq, 5).is_none());
-        assert_eq!(wrapper.sequence_kv_offset(Some(seq)), 5);
+        let offset =
+            wrapper.with_layer_state_mut(seq, |state| wrapper.sequence_kv_offset(Some(state)));
+        assert_eq!(offset, 5);
     }
 
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma4_reports_truncatable_only_while_the_sliding_layer_is_unwrapped() {
-        let wrapper = super::build_synthetic_wrapper();
+        let wrapper = crate::models::pooled_model::Pooled::new(
+            super::build_synthetic_wrapper().without_paged_sliding(),
+        );
 
         let unwrapped = SequenceId::from_raw(920);
         prefill(&wrapper, unwrapped, &[1, 2, 3, 4, 5]);
@@ -1567,7 +1593,9 @@ mod snapshot_prompt_cache {
     fn gemma4_full_attention_layers_truncate_past_the_sliding_window() {
         // Full-attention layers keep every token, so the window bound that
         // constrains sliding layers does not apply to them.
-        let wrapper = super::build_synthetic_wrapper_with_layer("full_attention");
+        let wrapper = crate::models::pooled_model::Pooled::new(
+            super::build_synthetic_wrapper_with_layer("full_attention"),
+        );
         let seq = SequenceId::from_raw(930);
         prefill(&wrapper, seq, &[1, 2, 3, 4, 5, 6, 7, 1, 2, 3]);
         let snap = wrapper.snapshot_sequence_state(seq, 10).expect("snapshot");
@@ -1613,25 +1641,27 @@ mod snapshot_prompt_cache {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma4_truncated_restore_matches_a_cold_prefill_of_the_same_prefix() {
+        use crate::models::pooled_model::Pooled;
+
         // The correctness bar for issue #1145: adopting a snapshot truncated
         // to N tokens must decode identically to having only ever prefilled
         // those N tokens. Anything less makes the optimization a correctness
         // bug that only shows up as degraded output.
-        let source = super::build_synthetic_wrapper();
+        let source = Pooled::new(super::build_synthetic_wrapper().without_paged_sliding());
         let seq_full = SequenceId::from_raw(940);
         prefill(&source, seq_full, &[1, 2, 3, 4, 5]);
         let snap = source
             .snapshot_sequence_state(seq_full, 5)
             .expect("snapshot");
 
-        let adopted = super::build_synthetic_wrapper();
+        let adopted = Pooled::new(super::build_synthetic_wrapper().without_paged_sliding());
         let seq_adopted = SequenceId::from_raw(941);
         adopted.prepare_sequence_state(seq_adopted);
         adopted
             .restore_sequence_state_truncated(seq_adopted, &snap, 3)
             .expect("truncating restore must succeed for an unwrapped ring");
 
-        let control = super::build_synthetic_wrapper();
+        let control = Pooled::new(super::build_synthetic_wrapper().without_paged_sliding());
         let seq_control = SequenceId::from_raw(942);
         prefill(&control, seq_control, &[1, 2, 3]);
 
@@ -1875,12 +1905,10 @@ mod mtp_hooks {
     fn gemma4_speculative_sinks_populates_hidden_and_shared_kv() {
         use super::cache_isolation::build_wrapper;
         use crate::models::Gemma4SpeculativeSinks;
-        use mlxcel_core::cache::SequenceId;
         use mlxcel_core::generate::LanguageModel;
 
         let wrapper = build_wrapper();
-        let seq = SequenceId::from_raw(900);
-        wrapper.prepare_sequence_state(seq);
+        let mut layer_state = wrapper.make_layer_state().expect("layer state");
 
         let mut sinks = Gemma4SpeculativeSinks::with_hidden_and_shared_kv();
 
@@ -1892,7 +1920,7 @@ mod mtp_hooks {
             /*input_embeddings=*/ None,
             /*per_layer_inputs=*/ None,
             /*mask=*/ None,
-            Some(seq),
+            Some(&mut layer_state),
             /*capture_layer_ids=*/ None,
             Some(&mut sinks),
             /*per_row_valid_end=*/ None,
@@ -2005,7 +2033,7 @@ mod kv_shared_tail_trim {
     const PER_LAYER: i32 = 2;
     const LAYERS: usize = 4;
 
-    fn args() -> ModelArgs {
+    fn args_with_window(window: usize) -> ModelArgs {
         let mut rope_parameters: HashMap<String, Gemma4RopeParameters> = HashMap::new();
         rope_parameters.insert(
             "sliding_attention".to_string(),
@@ -2042,7 +2070,7 @@ mod kv_shared_tail_trim {
                 "hidden_size_per_layer_input": PER_LAYER,
                 "rope_traditional": false,
                 "rope_parameters": rope_parameters,
-                "sliding_window": 8,
+                "sliding_window": window,
                 "sliding_window_pattern": 2,
                 "max_position_embeddings": 4096,
                 "attention_k_eq_v": false,
@@ -2239,12 +2267,21 @@ mod kv_shared_tail_trim {
         weights
     }
 
+    fn build_model_with_window(window: usize) -> Gemma4Model {
+        Gemma4Model::from_weights(&weights(), &args_with_window(window))
+            .expect("kv-shared tail fixture must load")
+    }
+
     fn build_model() -> Gemma4Model {
-        Gemma4Model::from_weights(&weights(), &args()).expect("kv-shared tail fixture must load")
+        build_model_with_window(8)
     }
 
     pub(super) fn build_wrapper() -> Gemma4Wrapper {
         Gemma4Wrapper::new(build_model())
+    }
+
+    pub(super) fn build_wrapper_with_window(window: usize) -> Gemma4Wrapper {
+        Gemma4Wrapper::new(build_model_with_window(window))
     }
 
     fn array_to_vec_f32(arr: &mlxcel_core::MlxArray) -> Vec<f32> {
@@ -2706,4 +2743,271 @@ fn restated_per_layer_config_survives_an_edit_of_the_resolved_shape() {
     let mut legacy = per_layer_model_args(serde_json::json!({})).text_args();
     legacy.restate_per_layer_config();
     assert!(legacy.per_layer_config.is_none());
+}
+
+mod gemma4_layer_state_tests {
+    use super::{build_synthetic_kv_shared_wrapper, build_synthetic_wrapper};
+    use crate::models::gemma4::{Cache, Gemma4Wrapper};
+    use crate::models::pooled_model::Pooled;
+    use mlxcel_core::cache::{LayerState, LayerStateKind, SequenceId, SequenceStateBackend};
+    use mlxcel_core::generate::{LanguageModel, ModelStateSnapshot};
+    use mlxcel_core::{MlxArray, UniquePtr};
+
+    const SEQ_BASE: u64 = 3_324_200;
+    const DECODE_STEPS: i32 = 16;
+
+    fn ids(range: std::ops::Range<i32>) -> Vec<i32> {
+        range.map(|i| (i % 7) + 1).collect()
+    }
+
+    fn bytes(array: &MlxArray) -> Vec<u8> {
+        let evaluated = mlxcel_core::contiguous(array, false);
+        mlxcel_core::eval(&evaluated);
+        mlxcel_core::array_to_raw_bytes(&evaluated)
+    }
+
+    fn forward(
+        model: &Pooled<Gemma4Wrapper>,
+        seq: SequenceId,
+        tokens: &[i32],
+    ) -> UniquePtr<MlxArray> {
+        let input = mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32]);
+        let logits = model.forward_with_sequence_id(&input, Some(seq), &mut [], None);
+        mlxcel_core::eval(&logits);
+        logits
+    }
+
+    fn prefill_partition(
+        model: &Pooled<Gemma4Wrapper>,
+        seq: SequenceId,
+        tokens: &[i32],
+        partition: &[usize],
+    ) {
+        assert_eq!(partition.iter().sum::<usize>(), tokens.len());
+        model.prepare_sequence_state(seq);
+        let mut start = 0;
+        for &piece in partition {
+            let _ = forward(model, seq, &tokens[start..start + piece]);
+            start += piece;
+        }
+    }
+
+    fn decode_logits(model: &Pooled<Gemma4Wrapper>, seq: SequenceId, from: i32) -> Vec<Vec<u8>> {
+        ids(from..from + DECODE_STEPS)
+            .into_iter()
+            .map(|token| bytes(&forward(model, seq, &[token])))
+            .collect()
+    }
+
+    fn assert_bit_exact(got: &[Vec<u8>], want: &[Vec<u8>], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: step count");
+        for (step, (g, w)) in got.iter().zip(want).enumerate() {
+            assert!(g == w, "{what}: decode step {step} logits differ");
+        }
+    }
+
+    #[test]
+    fn gemma4_is_scheduler_owned_with_kv_shared_empty_layers() {
+        let model = build_synthetic_kv_shared_wrapper();
+        assert_eq!(
+            model.sequence_state_layout().backend,
+            SequenceStateBackend::SchedulerOwned
+        );
+        assert_eq!(
+            model.layer_state_kinds(),
+            Some(vec![
+                LayerStateKind::sliding(8),
+                LayerStateKind::Full,
+                LayerStateKind::None,
+                LayerStateKind::None,
+            ])
+        );
+        let state = model.make_layer_state().expect("layer state");
+        assert!(matches!(
+            state.as_slice(),
+            [
+                LayerState::Rotating(_),
+                LayerState::Kv(_),
+                LayerState::Empty,
+                LayerState::Empty,
+            ]
+        ));
+        assert!(model.supports_paged_sliding_state());
+        assert!(!model.supports_snapshot_reuse());
+        assert_eq!(
+            model.layer_state_snapshot_spec().map(|spec| spec.family),
+            Some("gemma4")
+        );
+        let ring_model = model.without_paged_sliding();
+        assert!(!ring_model.supports_paged_sliding_state());
+        assert!(ring_model.supports_snapshot_reuse());
+    }
+
+    #[test]
+    #[should_panic(expected = "Gemma 4 state is scheduler-owned")]
+    fn a_sequence_id_on_the_kv_slice_entry_is_refused() {
+        let model = build_synthetic_wrapper();
+        let input = mlxcel_core::from_slice_i32(&[1, 2], &[1, 2]);
+        let _ = model.forward_with_sequence_id(
+            &input,
+            Some(SequenceId::from_raw(SEQ_BASE)),
+            &mut [],
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Gemma 4 state is scheduler-owned")]
+    fn a_sequence_id_on_the_batched_kv_slice_entry_is_refused() {
+        let model = build_synthetic_wrapper();
+        let input = mlxcel_core::from_slice_i32(&[1, 2], &[2, 1]);
+        let seq_ids = [
+            SequenceId::from_raw(SEQ_BASE),
+            SequenceId::from_raw(SEQ_BASE + 1),
+        ];
+        let _ =
+            model.forward_batched_with_ids(&input, Some(&seq_ids), &mut [&mut [], &mut []], None);
+    }
+
+    fn round_trip(case: u64, prompt_len: i32, partition: &[usize]) -> ModelStateSnapshot {
+        let model = Pooled::new(build_synthetic_kv_shared_wrapper().without_paged_sliding());
+        let prompt = ids(0..prompt_len);
+        let (source, cold, restored) = (
+            SequenceId::from_raw(SEQ_BASE + case * 10 + 1),
+            SequenceId::from_raw(SEQ_BASE + case * 10 + 2),
+            SequenceId::from_raw(SEQ_BASE + case * 10 + 3),
+        );
+        prefill_partition(&model, source, &prompt, partition);
+        let snapshot = model
+            .snapshot_sequence_state(source, prompt.len())
+            .expect("Gemma 4 donates a snapshot");
+        assert_eq!(snapshot.family(), "gemma4");
+        assert_eq!(snapshot.token_len(), prompt.len());
+        assert!(
+            snapshot
+                .tensor_names()
+                .all(|name| !name.starts_with("layer2.") && !name.starts_with("layer3.")),
+            "KV-shared layers must store nothing in the snapshot"
+        );
+
+        prefill_partition(&model, cold, &prompt, partition);
+        let want = decode_logits(&model, cold, prompt_len);
+
+        model
+            .restore_sequence_state(restored, &snapshot)
+            .expect("restore");
+        let got = decode_logits(&model, restored, prompt_len);
+        assert_bit_exact(
+            &got,
+            &want,
+            &format!("prompt {prompt_len}, partition {partition:?}"),
+        );
+        snapshot
+    }
+
+    #[test]
+    fn an_unwrapped_ring_round_trips_bit_exact() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let snapshot = round_trip(1, 6, &[4, 2]);
+        let model = Pooled::new(build_synthetic_kv_shared_wrapper().without_paged_sliding());
+        assert!(model.snapshot_truncatable_to(&snapshot, 4));
+        assert!(model.state_checkpoint_from_snapshot(&snapshot).is_none());
+    }
+
+    #[test]
+    fn a_wrapped_ring_round_trips_bit_exact() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let snapshot = round_trip(2, 16, &[10, 6]);
+        let model = Pooled::new(build_synthetic_kv_shared_wrapper().without_paged_sliding());
+        assert!(!model.snapshot_truncatable_to(&snapshot, 10));
+        let checkpoint = model
+            .state_checkpoint_from_snapshot(&snapshot)
+            .expect("a wrapped ring has a checkpoint");
+        assert!(
+            checkpoint
+                .tensor_names()
+                .all(|name| name.starts_with("layer0.rotating."))
+        );
+    }
+
+    fn contents(snapshot: &ModelStateSnapshot) -> Vec<(String, Vec<i32>, i32, Vec<u8>)> {
+        snapshot
+            .tensor_names()
+            .map(|name| {
+                let tensor = snapshot.tensor(name).expect("named tensor");
+                (
+                    name.to_string(),
+                    mlxcel_core::array_shape(tensor),
+                    mlxcel_core::array_dtype(tensor),
+                    bytes(tensor),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_snapshot_has_the_tensors_the_model_owned_path_wrote() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        for (case, partition) in [(0u64, &[6usize][..]), (1, &[10, 6][..])] {
+            let model = Pooled::new(build_synthetic_kv_shared_wrapper().without_paged_sliding());
+            let len: usize = partition.iter().sum();
+            let prompt = ids(0..len as i32);
+            let seq = SequenceId::from_raw(SEQ_BASE + 50 + case);
+            prefill_partition(&model, seq, &prompt, partition);
+            for token in ids(len as i32..len as i32 + 3) {
+                let _ = forward(&model, seq, &[token]);
+            }
+            let got = model
+                .snapshot_sequence_state(seq, len + 3)
+                .expect("snapshot");
+
+            let mut caches: Vec<Cache> = model.make_speculative_caches();
+            let mut run = |tokens: &[i32]| {
+                let input = mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32]);
+                let logits = model.forward_with_speculative_sinks_explicit_cache(
+                    &input,
+                    None,
+                    None,
+                    None,
+                    &mut caches,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                mlxcel_core::eval(&logits);
+            };
+            let mut start = 0;
+            for &piece in partition {
+                run(&prompt[start..start + piece]);
+                start += piece;
+            }
+            for token in ids(len as i32..len as i32 + 3) {
+                run(&[token]);
+            }
+            let mut want = ModelStateSnapshot::new("gemma4", len + 3);
+            for (idx, cache) in caches.iter().enumerate() {
+                cache
+                    .snapshot_into(&mut want, &format!("layer{idx}"))
+                    .expect("model-owned snapshot");
+            }
+
+            assert_eq!(got.family(), want.family());
+            assert_eq!(got.token_len(), want.token_len());
+            let (got, want) = (contents(&got), contents(&want));
+            let name_list = |c: &[(String, Vec<i32>, i32, Vec<u8>)]| -> Vec<String> {
+                c.iter().map(|t| t.0.clone()).collect()
+            };
+            assert_eq!(
+                name_list(&got),
+                name_list(&want),
+                "partition {partition:?}: names"
+            );
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!(g.1, w.1, "partition {partition:?}: shape of {}", g.0);
+                assert_eq!(g.2, w.2, "partition {partition:?}: dtype of {}", g.0);
+                assert!(g.3 == w.3, "partition {partition:?}: contents of {}", g.0);
+            }
+        }
+    }
 }

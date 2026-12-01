@@ -371,6 +371,7 @@ async fn stream_completion(
         build_generate_options_with_live(&request.params, &state.config, &live, false);
     options.priority = priority;
     options.reasoning_budget = budget_override;
+    options.diffusion.diffusing = request.params.diffusion.diffusing;
     // see non_stream_completion — raw-text endpoint, no
     // `<think>\n` priming, so the scheduler must wait for the model to
     // emit `<think>` itself before counting reasoning tokens.
@@ -462,9 +463,10 @@ async fn stream_completion(
         let model_id_inner = model_id_clone.clone();
         let mut char_offset: usize = 0;
 
+        let mut snapshot_mode = false;
         let result = state
             .model_provider
-            .generate_streaming_with_logprobs_cancellable_videos_declared_reserved_live_with_prefill(
+            .generate_streaming_with_meta_reserved_live(
                 prompt,
                 options,
                 Vec::new(),
@@ -474,7 +476,24 @@ async fn stream_completion(
                 queue_reservation,
                 cancelled,
                 &live,
-                |token, lp_data| {
+                |token, meta, lp_data| {
+                    if meta.diffusion_snapshot {
+                        let first = !snapshot_mode;
+                        snapshot_mode = true;
+                        if first && token.is_empty() {
+                            return;
+                        }
+                        let chunk = CompletionChunk::content(
+                            request_id_inner.clone(),
+                            model_id_inner.clone(),
+                            token,
+                        );
+                        let _ = token_events.json(&chunk);
+                        return;
+                    }
+                    if token.is_empty() {
+                        return;
+                    }
                     slot.on_token(&token);
                     let logprobs = if logprobs_enabled {
                         lp_data.as_ref().map(|lp| {
@@ -527,11 +546,14 @@ async fn stream_completion(
             Ok(r) => r.finish_reason.clone(),
             Err(_) => "error".to_string(),
         };
-        let finish = CompletionChunk::finish(
+        let mut finish = CompletionChunk::finish(
             request_id_clone.clone(),
             model_id_clone.clone(),
             finish_reason,
         );
+        if snapshot_mode && let Ok(r) = &result {
+            finish.choices[0].text.clone_from(&r.text);
+        }
         let _ = finish_events.json(&finish);
 
         // Send usage chunk if requested (stream_options.include_usage)
@@ -561,6 +583,40 @@ async fn stream_completion(
 mod tests {
     use super::*;
     use crate::server::types::CompletionPrompt;
+
+    #[test]
+    fn openai_completions_resolve_ignore_eos_over_server_default() {
+        use crate::server::ServerConfig;
+        use crate::server::routes::chat::build_generate_options;
+        use crate::server::types::ChatCompletionRequest;
+        use serde_json::json;
+
+        for (default, requested, expected) in [
+            (false, Some(true), true),
+            (true, Some(false), false),
+            (true, None, true),
+            (false, None, false),
+        ] {
+            let config = ServerConfig {
+                default_ignore_eos: default,
+                ..ServerConfig::default()
+            };
+            let mut completion = json!({"model":"m","prompt":"hi"});
+            let mut chat = json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+            if let Some(value) = requested {
+                completion["ignore_eos"] = json!(value);
+                chat["ignore_eos"] = json!(value);
+            }
+            let completion: CompletionRequest = serde_json::from_value(completion).unwrap();
+            let chat: ChatCompletionRequest = serde_json::from_value(chat).unwrap();
+            for params in [&completion.params, &chat.params] {
+                assert_eq!(
+                    build_generate_options(params, &config, false).ignore_eos,
+                    expected
+                );
+            }
+        }
+    }
 
     // -- XTC (Exclude Top Choices) request validation on /v1/completions --
     //

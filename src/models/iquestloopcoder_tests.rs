@@ -856,7 +856,9 @@ fn forward_last_logits_matches_the_sliced_full_logits() {
 // Wrapper and server surface.
 
 #[test]
-fn wrapper_declares_model_owned_state_and_no_dense_caches() {
+fn wrapper_declares_scheduler_owned_state_and_no_dense_caches() {
+    use mlxcel_core::cache::{LayerStateKind, SequenceStateBackend};
+
     let args = tiny_args(4, 2);
     let wrapper = IQuestLoopCoderWrapper::new(tiny_model(&args));
 
@@ -867,18 +869,23 @@ fn wrapper_declares_model_owned_state_and_no_dense_caches() {
     );
 
     let layout = wrapper.sequence_state_layout();
-    assert_eq!(
-        layout.backend,
-        mlxcel_core::cache::SequenceStateBackend::ModelOwned,
-        "model-owned is what excludes this family from the prompt/prefix cache; the scheduler \
-         keys its bail on exactly this value"
-    );
+    assert_eq!(layout.backend, SequenceStateBackend::SchedulerOwned);
     assert_eq!(layout.num_layers, 2);
+    assert_eq!(
+        wrapper.layer_state_kinds(),
+        Some(vec![
+            LayerStateKind::composite([
+                LayerStateKind::Full,
+                LayerStateKind::sliding(args.loop_window_size as i32),
+            ]);
+            2
+        ])
+    );
     assert!(wrapper.supports_batching());
     assert!(!wrapper.supports_padded_prefill());
     assert!(
         !wrapper.supports_snapshot_reuse(),
-        "snapshot reuse is not wired for a dense + rotating cache pair"
+        "snapshot reuse stays off by design for IQuest-Coder Loop"
     );
     assert_eq!(wrapper.eos_token_ids(), vec![3]);
 }
@@ -888,7 +895,8 @@ fn wrapper_isolates_concurrent_sequences() {
     use mlxcel_core::cache::SequenceId;
 
     let args = tiny_args(4, 1);
-    let wrapper = IQuestLoopCoderWrapper::new(tiny_model(&args));
+    let wrapper =
+        crate::models::pooled_model::Pooled::new(IQuestLoopCoderWrapper::new(tiny_model(&args)));
     let mut unused: Vec<mlxcel_core::layers::KVCache> = Vec::new();
 
     let a = SequenceId::from_raw(1360);
@@ -946,9 +954,30 @@ fn reset_runtime_state_clears_the_fallback_caches() {
 
 #[test]
 fn model_owned_batched_multistep() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     crate::models::batched_decode_harness::assert_model_owned_multistep(|| {
-        IQuestLoopCoderWrapper::new(tiny_model(&tiny_args(4, 2)))
+        crate::models::pooled_model::Pooled::new(IQuestLoopCoderWrapper::new(tiny_model(
+            &tiny_args(4, 2),
+        )))
     });
+}
+
+#[test]
+#[should_panic(expected = "forward_layer_state")]
+fn iquestloopcoder_bare_wrapper_refuses_sequence_id() {
+    let args = tiny_args(4, 1);
+    let wrapper = IQuestLoopCoderWrapper::new(tiny_model(&args));
+    let mut unused: Vec<mlxcel_core::layers::KVCache> = Vec::new();
+    let _ = wrapper.forward_with_sequence_id(
+        &token_ids(2, 16),
+        Some(mlxcel_core::cache::SequenceId::from_raw(77)),
+        &mut unused,
+        None,
+    );
+}
+
+pub(crate) fn tiny_iquestloopcoder_wrapper() -> IQuestLoopCoderWrapper {
+    IQuestLoopCoderWrapper::new(tiny_model(&tiny_args(4, 2)))
 }
 
 // Issue #2798: the pass-2 ring window is validated, not only checked for zero.

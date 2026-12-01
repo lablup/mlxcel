@@ -1405,6 +1405,7 @@ mod batched_decode_tests {
 
     #[test]
     fn mistral4_batched_decode_harness_covers_ragged_single_and_empty() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let _runtime = crate::initialize_runtime();
         let model = tiny_model();
         crate::models::batched_decode_harness::assert_batched_decode_matches_sequential(

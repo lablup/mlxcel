@@ -801,7 +801,7 @@ mod ffi {
         /// in the same order as the eager `models::raon_mhc` path, so the
         /// outputs are bit-identical. Fixed-shape compile: call it for
         /// single-position steps only.
-        /// Used by: Raon1Mini (`RaonMhc::enter`)
+        /// Used by: Raon1Mini, Raon1Nano (`RaonMhc::enter`)
         #[allow(clippy::too_many_arguments)]
         fn raon_mhc_route_aggregate(
             streams: &MlxArray,
@@ -823,7 +823,7 @@ mod ffi {
         /// The Raon_mHC write-back `h_res @ streams + h_post * branch` in
         /// float32, rounded once to the stream dtype, as one compiled graph
         /// (issue #3458). Bit-identical to the eager `raon_mhc::mix`.
-        /// Used by: Raon1Mini (`RaonMhc::leave`)
+        /// Used by: Raon1Mini, Raon1Nano (`RaonMhc::leave`)
         fn raon_mhc_mix(
             streams: &MlxArray,
             branch: &MlxArray,
@@ -4686,6 +4686,8 @@ pub mod native_env;
 #[path = "native_env_tests.rs"]
 mod native_env_tests;
 
+/// Signed blockwise Hadamard rotation for Prism `prism_hadamard_qwen35` packs.
+pub mod hadamard;
 pub mod layers;
 
 // Cache state machines shared by attention families.
@@ -5061,8 +5063,10 @@ mod fused_moe_parity_tests;
 mod fused_moe_relu2_parity_tests;
 
 // Which fused decode-MoE launches cut the CUDA graph they are encoded into
-// (issue #3387): the byte-budget charge for a partly read input at its
-// boundaries, and the encoder's graph count around launches over the budget.
+// (issue #3387), and the builtin `take` and `gather_qmm` launches over a pool
+// slab or an expert stack (issue #3495): the byte-budget charge for a partly
+// read input at its boundaries, and the encoder's graph count around launches
+// over the budget.
 // CUDA-only: the counter lives in the CUDA `device.cpp` overlay. The launch
 // tests skip on a device whose byte budget the test stacks do not exceed.
 #[cfg(all(test, feature = "cuda"))]

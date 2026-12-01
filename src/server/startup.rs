@@ -347,6 +347,8 @@ pub struct ServerStartupConfig {
     pub seed: Option<u64>,
     pub repeat_last_n: usize,
     pub repeat_penalty: f32,
+    pub repeat_penalty_was_set: bool,
+    pub repeat_last_n_was_set: bool,
     pub presence_penalty: f32,
     /// `--presence-penalty` was passed; otherwise `generation_config.json`'s
     /// value, when present, is the server default (issue #3457).
@@ -611,6 +613,10 @@ pub struct ServerStartupConfig {
     /// request as `n_keep` on the native `/completion` route.
     pub n_keep: i64,
 
+    /// Opt-in full-size sliding-window KV retention (`--swa-full`, issue
+    /// #3257). Default `false`.
+    pub swa_full: bool,
+
     /// Paged KV pool block-budget directive (`--kv-cache-budget`). See the
     /// corresponding field on [`crate::server::ServerConfig`] for full
     /// semantics. `None` (the default) keeps the pool unbounded.
@@ -682,6 +688,8 @@ pub struct ServerStartupConfig {
     /// `--max-denoising-steps` (issue #217 phase 3). Serve-level diffusion
     /// step-cap override; `None` keeps the checkpoint default.
     pub max_denoising_steps: Option<usize>,
+    /// Number of denoising steps between streamed diffusion progress updates.
+    pub diffusing_interval: usize,
     /// `--diffusion-sampler` (issue #217 phase 3).
     pub diffusion_sampler: String,
     /// `--diffusion-threshold` (issue #217 phase 3).
@@ -822,6 +830,8 @@ impl Default for ServerStartupConfig {
             seed: None,
             repeat_last_n: 64,
             repeat_penalty: 1.0,
+            repeat_last_n_was_set: false,
+            repeat_penalty_was_set: false,
             presence_penalty: 0.0,
             presence_penalty_was_set: false,
             frequency_penalty: 0.0,
@@ -894,6 +904,7 @@ impl Default for ServerStartupConfig {
             max_kv_size: None,
             context_shift: false,
             n_keep: 0,
+            swa_full: false,
             // Serving-throughput default guard (#628): `auto` paged KV budget
             // pairs with the batched-decode default. Disable with
             // `--kv-cache-budget none`.
@@ -915,6 +926,7 @@ impl Default for ServerStartupConfig {
             #[cfg(feature = "surgery")]
             surgery_config_path: None,
             max_denoising_steps: None,
+            diffusing_interval: 1,
             diffusion_sampler: "entropy-bound".to_string(),
             diffusion_threshold: 0.9,
             rope_override: None,
@@ -1371,7 +1383,7 @@ pub(crate) fn detect_model_media_support(model_path: &Path) -> ModelMediaSupport
     // into a single token stream, which today is only the encoder-free Gemma 4
     // Unified model (issue #1349). Mirror `LoadedModel::supports_video_with_audio`
     // when another family gains it.
-    let video_with_audio = matches!(model_type, ModelType::Gemma4Unified);
+    let video_with_audio = matches!(model_type, ModelType::Gemma4Unified | ModelType::Lfm3Omni);
 
     // Every other checkpoint with a vision tower answers a `video_url` block by
     // decoding the clip and sending the sampled frames as ordered images
@@ -1384,8 +1396,12 @@ pub(crate) fn detect_model_media_support(model_path: &Path) -> ModelMediaSupport
     // the clip on the HTTP boundary alone would leave the two fronts
     // disagreeing about the same checkpoint. Lift both guards together when
     // the family is qualified for multi-image prompts.
-    let video_frames_fallback =
-        multimodal && !video_native && !matches!(model_type, ModelType::MuseGlimmerVLM);
+    let video_frames_fallback = multimodal
+        && !video_native
+        && !matches!(
+            model_type,
+            ModelType::MuseGlimmerVLM | ModelType::NemotronParseV35VLM
+        );
     if video_frames_fallback {
         tracing::info!(
             "model_type={:?}: no native video path; video_url content blocks will be served as \
@@ -1403,7 +1419,8 @@ pub(crate) fn detect_model_media_support(model_path: &Path) -> ModelMediaSupport
 
     ModelMediaSupport {
         image: multimodal,
-        audio: multimodal && !no_audio_encoder,
+        single_page_required: model_type == ModelType::NemotronParseV35VLM,
+        audio: multimodal && !no_audio_encoder && model_type != ModelType::NemotronParseV35VLM,
         video_native,
         video_frames_fallback,
         video_with_audio,
@@ -1730,12 +1747,14 @@ pub(super) fn resolve_chat_template(
                  wins (llama-server applies whichever came last on the command line)"
             );
         }
-        return Ok(ChatTemplateProcessor::with_template(template.to_string()));
+        return Ok(ChatTemplateProcessor::with_override_template(
+            template.to_string(),
+        ));
     }
     if let Some(path) = template_file {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read chat template file: {:?}", path))?;
-        return Ok(ChatTemplateProcessor::with_template(content));
+        return Ok(ChatTemplateProcessor::with_override_template(content));
     }
     Ok(ChatTemplateProcessor::from_model_path(model_path)?.unwrap_or_default())
 }
@@ -1995,13 +2014,11 @@ pub(super) fn build_server_config(
         default_xtc_threshold: startup.xtc_threshold,
         default_ignore_eos: startup.ignore_eos,
         default_stop_sequences: startup.reverse_prompt.clone(),
-        default_repetition_penalty: startup.repeat_penalty,
-        default_repetition_context_size: startup.repeat_last_n,
-        default_max_tokens: resolve_default_max_tokens(
-            startup.n_predict,
-            context_size,
-            &startup.model_path,
-        ),
+        default_repetition_penalty: sampling_defaults.repeat_penalty,
+        default_repetition_context_size: sampling_defaults.repeat_last_n,
+        default_max_tokens: sampling_defaults.max_new_tokens.unwrap_or_else(|| {
+            resolve_default_max_tokens(startup.n_predict, context_size, &startup.model_path)
+        }),
         default_seed: startup.seed,
         default_frequency_penalty: startup.frequency_penalty,
         default_presence_penalty: sampling_defaults.presence_penalty,
@@ -2112,6 +2129,7 @@ pub(super) fn build_server_config(
         // prefix when it shifts.
         context_shift: startup.context_shift,
         n_keep: startup.n_keep,
+        swa_full: startup.swa_full,
         // forward the paged KV block-budget directive verbatim; the worker
         // resolves it to a concrete block count once the model is loaded.
         kv_cache_budget: startup.kv_cache_budget,
@@ -2139,6 +2157,7 @@ pub(super) fn build_server_config(
         // serve-level diffusion knobs (#217 phase 3); consumed only by the
         // DiffusionGemma worker loop.
         max_denoising_steps: startup.max_denoising_steps,
+        diffusing_interval: startup.diffusing_interval,
         diffusion_sampler: startup.diffusion_sampler.clone(),
         diffusion_threshold: startup.diffusion_threshold,
         // Global loop-detection override (issue #432) from `MLXCEL_LOOP_DETECTION`.
@@ -2158,6 +2177,9 @@ pub(super) struct ResolvedGenerationSamplingDefaults {
     pub top_p: f32,
     pub top_k: i32,
     pub presence_penalty: f32,
+    pub repeat_penalty: f32,
+    pub repeat_last_n: usize,
+    pub max_new_tokens: Option<usize>,
 }
 
 pub(super) fn resolve_generation_sampling_defaults(
@@ -2180,6 +2202,22 @@ pub(super) fn resolve_generation_sampling_defaults(
         } else {
             config_defaults.top_k.unwrap_or(startup.top_k)
         },
+        repeat_penalty: if startup.repeat_penalty_was_set {
+            startup.repeat_penalty
+        } else {
+            config_defaults
+                .repetition_penalty
+                .unwrap_or(startup.repeat_penalty)
+        },
+        repeat_last_n: if config_defaults.full_repetition_history && !startup.repeat_last_n_was_set
+        {
+            i32::MAX as usize
+        } else {
+            startup.repeat_last_n
+        },
+        max_new_tokens: config_defaults
+            .max_new_tokens
+            .filter(|_| startup.n_predict < 0),
         presence_penalty: resolve_presence_penalty_default(
             startup,
             config_defaults.presence_penalty,
@@ -2300,12 +2338,9 @@ pub(crate) fn startup_warmup_skip_reason(
         ModelType::NemotronVoiceChat => {
             Some("Skipping text warmup for Nemotron VoiceChat (served on /v1/realtime)")
         }
-        // Florence-2 (issue #1073) and Nemotron-Parse (issue #1369) run on
-        // their seq2seq workers, which reject anything but a task marker with
-        // exactly one image, so the text literal "Hello" would only log a
-        // spurious failure. They warm on their first real request instead.
-        ModelType::Florence2VLM | ModelType::NemotronParseVLM => {
-            Some("Skipping text warmup for image-task seq2seq model (Florence-2 / Nemotron-Parse)")
+        // These tasks need an image, so their first page request warms the model.
+        ModelType::Florence2VLM | ModelType::NemotronParseVLM | ModelType::NemotronParseV35VLM => {
+            Some("Skipping text warmup for an image-task model that requires a page or image")
         }
         _ => None,
     }
@@ -2332,6 +2367,7 @@ pub(crate) fn warmup_model(model_provider: &ModelProvider) -> Result<()> {
     model_provider.generate(
         "Hello".to_string(),
         ServerGenerateOptions {
+            diffusion: Default::default(),
             admission_notification: None,
             count_prompt_only: false,
             // Inert: the generation bounds are native-route fields (#1477).
@@ -3549,6 +3585,7 @@ fn validate_settings_endpoint_exposure(
 /// the returned sizing carries so INT8 is not undercounted (#3153).
 fn prompt_cache_sizing_kv_mode(config: &ServerConfig) -> crate::execution::kv_arch::KvSizing {
     crate::server::kv_mode_for_batch(config.kv_cache_mode, &config.batch_kv_quant)
+        .with_swa_full(config.swa_full)
 }
 
 /// Resolve `--ctx-checkpoints` / `--checkpoint-min-step` against the
@@ -4024,8 +4061,39 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
             prefill_chunk_size = startup.prefill_chunk_size,
             prefill_chunk_size_contended = startup.prefill_chunk_size_contended,
             max_kv_size = ?startup.max_kv_size,
+            swa_full = startup.swa_full,
             "resolved context and batch geometry (0 = the checkpoint's own trained context)"
         );
+        // Issue #3257: when `--swa-full` is enabled, log both the windowed and
+        // full-size sliding KV estimates at the resolved context length.
+        if startup.swa_full && !startup.model_path.as_os_str().is_empty() {
+            let mut ctx_len = if per_slot > 0 {
+                per_slot as u64
+            } else {
+                crate::execution::memory_estimate::DEFAULT_CTX_LEN
+            };
+            if let Some(max_kv) = startup.max_kv_size.filter(|&n| n > 0) {
+                ctx_len = ctx_len.min(max_kv as u64);
+            }
+            let kv_sizing =
+                crate::server::kv_mode_for_batch(startup.kv_cache_mode, &startup.batch_kv_quant);
+            if let Some(est) = crate::execution::kv_arch::estimate_sliding_kv_from_model_dir(
+                &startup.model_path,
+                ctx_len.max(1),
+                kv_sizing,
+                1,
+            ) {
+                tracing::info!(
+                    ctx_len = ctx_len.max(1),
+                    sliding_windowed_bytes = est.windowed_bytes,
+                    sliding_full_bytes = est.full_bytes,
+                    total_kv_windowed_bytes = est.total_windowed_bytes,
+                    total_kv_full_bytes = est.total_full_bytes,
+                    "{}",
+                    crate::execution::kv_arch::format_swa_full_startup_log(ctx_len.max(1), &est),
+                );
+            }
+        }
     }
 
     if startup.ubatch_size_provided {
@@ -4619,6 +4687,23 @@ async fn serve_with_side_model_workers(
                     Ok(provider) => Some(Arc::new(provider)),
                     Err(err) => {
                         tracing::error!("Failed to load Whisper speech-to-text model: {err}");
+                        None
+                    }
+                }
+            }
+            Ok(crate::models::ModelType::Lfm3Audio) | Ok(crate::models::ModelType::Lfm3Omni) => {
+                tracing::info!(
+                    "Detected LFM3-Audio/Omni checkpoint; loading audio model for \
+                     /v1/audio/transcriptions and /v1/audio/speech"
+                );
+                match crate::server::lfm3_audio_provider::Lfm3AudioProvider::load(
+                    &startup.model_path,
+                    audio_queue_depth,
+                    audio_request_timeout,
+                ) {
+                    Ok(provider) => Some(Arc::new(provider)),
+                    Err(err) => {
+                        tracing::error!("Failed to load LFM3 speech model: {err}");
                         None
                     }
                 }

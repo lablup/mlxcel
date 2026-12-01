@@ -804,14 +804,12 @@ fn the_mup_scale_actually_reaches_the_hidden_state() {
 }
 
 // -----------------------------------------------------------------
-// Exact-prefix snapshot prompt-cache support (issue #1335).
+// Exact-prefix snapshot prompt-cache support (issue #1335, migrated to
+// scheduler-owned layer state in issue #3324).
 //
-// AFMoE reuses Gemma 3's `Cache` enum, so the serializers under test are the
-// shared ones. What is AFMoE's own is the family tag and the wiring from
-// `ModelOwnedSequenceState` into the five trait hooks, and that is what these
-// tests pin. The `small_args` fixture has `sliding_window = 8` across six
-// layers, four sliding and two full, so a 12-token prompt leaves the sliding
-// rings wrapped when the snapshot is taken.
+// The `small_args` fixture has `sliding_window = 8` across six layers, four
+// sliding and two full, so a 12-token prompt leaves the sliding rings wrapped
+// when the snapshot is taken.
 mod snapshot_prompt_cache {
     /// Sequence-id base for this module, so the ids stay readable as
     /// "issue 1335, sequence N" without tripping the inconsistent-digit-
@@ -819,22 +817,23 @@ mod snapshot_prompt_cache {
     const SEQ_BASE: u64 = 1_335_000;
 
     use super::{AfmoeModel, filled_weights, read_all, small_args};
+    use crate::models::pooled_model::Pooled;
     use mlxcel_core::cache::{KVCacheMode, SequenceId};
     use mlxcel_core::generate::{LanguageModel, ModelStateSnapshot};
 
-    fn model() -> AfmoeModel {
+    pub(super) fn model() -> Pooled<AfmoeModel> {
         let args = small_args();
         let weights = filled_weights(&args);
-        AfmoeModel::from_weights(&weights, &args).expect("the model builds")
+        Pooled::new(AfmoeModel::from_weights(&weights, &args).expect("the model builds"))
     }
 
-    fn prefill(model: &AfmoeModel, seq: SequenceId, tokens: &[i32]) {
+    fn prefill(model: &Pooled<AfmoeModel>, seq: SequenceId, tokens: &[i32]) {
         model.prepare_sequence_state(seq);
         let prompt = mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32]);
         let _ = model.forward_with_sequence_id(&prompt, Some(seq), &mut [], None);
     }
 
-    fn decode(model: &AfmoeModel, seq: SequenceId, token: i32) -> Vec<f32> {
+    fn decode(model: &Pooled<AfmoeModel>, seq: SequenceId, token: i32) -> Vec<f32> {
         let input = mlxcel_core::from_slice_i32(&[token], &[1, 1]);
         read_all(&model.forward_with_sequence_id(&input, Some(seq), &mut [], None))
     }
@@ -945,6 +944,7 @@ mod snapshot_prompt_cache {
 
 #[test]
 fn afmoe_loaded_model_chunking_contract_is_safe() {
+    use crate::models::pooled_model::Pooled;
     use mlxcel_core::cache::SequenceId;
 
     let args = small_args();
@@ -960,46 +960,44 @@ fn afmoe_loaded_model_chunking_contract_is_safe() {
     mlxcel_core::eval(&first);
     let second = language_model.forward(&three_tokens, &mut unused_caches, None);
     mlxcel_core::eval(&second);
-    model.sequence_state.with_sequence_state(None, |caches| {
+    {
+        let caches = model.fallback.borrow();
         assert_eq!(caches.len(), args.num_hidden_layers);
-        for cache in caches {
+        for cache in caches.iter() {
             assert_eq!(
                 cache.offset(),
                 3,
                 "independent no-ID prompts must reset each KV cache"
             );
         }
-    });
+    }
 
+    let pooled = Pooled::new(model);
     let seq = SequenceId::from_raw(2289);
-    language_model.prepare_sequence_state(seq);
-    let first =
-        language_model.forward_with_sequence_id(&two_tokens, Some(seq), &mut unused_caches, None);
+    pooled.prepare_sequence_state(seq);
+    let first = pooled.forward_with_sequence_id(&two_tokens, Some(seq), &mut unused_caches, None);
     mlxcel_core::eval(&first);
     let second =
-        language_model.forward_with_sequence_id(&three_tokens, Some(seq), &mut unused_caches, None);
+        pooled.forward_with_sequence_id(&three_tokens, Some(seq), &mut unused_caches, None);
     mlxcel_core::eval(&second);
-    model
-        .sequence_state
-        .with_sequence_state_ref(seq, |caches| {
-            assert_eq!(caches.len(), args.num_hidden_layers);
-            for cache in caches {
-                assert_eq!(
-                    cache.offset(),
-                    5,
-                    "stable-ID continuation must retain each KV cache"
-                );
-            }
-        })
-        .expect("the prepared sequence state must remain available");
+    let snapshot = pooled
+        .snapshot_sequence_state(seq, 5)
+        .expect("stable-ID continuation donates a snapshot");
+    assert_eq!(snapshot.token_len(), 5);
 }
 
 #[test]
 fn model_owned_batched_multistep() {
-    crate::models::batched_decode_harness::assert_model_owned_multistep(|| {
-        let args = small_args();
-        AfmoeModel::from_weights(&filled_weights(&args), &args).unwrap()
-    });
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    crate::models::batched_decode_harness::assert_model_owned_multistep_allowing_no_ids(
+        || {
+            let args = small_args();
+            crate::models::pooled_model::Pooled::new(
+                AfmoeModel::from_weights(&filled_weights(&args), &args).unwrap(),
+            )
+        },
+        &[3; 6],
+    );
 }
 
 #[test]
@@ -1008,8 +1006,301 @@ fn afmoe_last_row_logits_match_the_full_forward() {
     crate::models::last_row_logits_moe_tests::assert_last_row_logits_under_sequence_ids(
         || {
             let args = small_args();
-            AfmoeModel::from_weights(&filled_weights(&args), &args).expect("the model builds")
+            crate::models::pooled_model::Pooled::new(
+                AfmoeModel::from_weights(&filled_weights(&args), &args).expect("the model builds"),
+            )
         },
         crate::models::last_row_logits_harness::TOKENS,
     );
+}
+
+mod afmoe_layer_state_tests {
+    use super::snapshot_prompt_cache::model as build_pooled;
+    use super::{AfmoeModel, small_args};
+    use crate::models::gemma3::Cache;
+    use crate::models::kv_snapshot::KvSnapshotNames;
+    use crate::models::pooled_model::Pooled;
+    use mlxcel_core::cache::{LayerState, LayerStateKind, SequenceId, SequenceStateBackend};
+    use mlxcel_core::generate::{LanguageModel, ModelStateSnapshot};
+    use mlxcel_core::layers::{KVCache, RotatingKVCache};
+    use mlxcel_core::{MlxArray, UniquePtr};
+
+    const SEQ_BASE: u64 = 3_324_100;
+    const DECODE_STEPS: i32 = 16;
+
+    fn ids(range: std::ops::Range<i32>) -> Vec<i32> {
+        range.map(|i| (i % 90) + 1).collect()
+    }
+
+    fn bytes(array: &MlxArray) -> Vec<u8> {
+        let evaluated = mlxcel_core::contiguous(array, false);
+        mlxcel_core::eval(&evaluated);
+        mlxcel_core::array_to_raw_bytes(&evaluated)
+    }
+
+    fn forward(model: &Pooled<AfmoeModel>, seq: SequenceId, tokens: &[i32]) -> UniquePtr<MlxArray> {
+        let input = mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32]);
+        let logits = model.forward_with_sequence_id(&input, Some(seq), &mut [], None);
+        mlxcel_core::eval(&logits);
+        logits
+    }
+
+    fn prefill_partition(
+        model: &Pooled<AfmoeModel>,
+        seq: SequenceId,
+        tokens: &[i32],
+        partition: &[usize],
+    ) {
+        assert_eq!(partition.iter().sum::<usize>(), tokens.len());
+        model.prepare_sequence_state(seq);
+        let mut start = 0;
+        for &piece in partition {
+            let _ = forward(model, seq, &tokens[start..start + piece]);
+            start += piece;
+        }
+    }
+
+    fn decode_logits(model: &Pooled<AfmoeModel>, seq: SequenceId, from: i32) -> Vec<Vec<u8>> {
+        ids(from..from + DECODE_STEPS)
+            .into_iter()
+            .map(|token| bytes(&forward(model, seq, &[token])))
+            .collect()
+    }
+
+    fn assert_bit_exact(got: &[Vec<u8>], want: &[Vec<u8>], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: step count");
+        for (step, (g, w)) in got.iter().zip(want).enumerate() {
+            assert!(g == w, "{what}: decode step {step} logits differ");
+        }
+    }
+
+    #[test]
+    fn afmoe_is_scheduler_owned() {
+        let model = build_pooled();
+        assert_eq!(
+            model.sequence_state_layout().backend,
+            SequenceStateBackend::SchedulerOwned
+        );
+        let args = small_args();
+        let expected_kinds: Vec<LayerStateKind> = (0..args.num_hidden_layers)
+            .map(|idx| {
+                if args.is_sliding_layer(idx) {
+                    LayerStateKind::sliding(args.sliding_window as i32)
+                } else {
+                    LayerStateKind::Full
+                }
+            })
+            .collect();
+        assert_eq!(model.layer_state_kinds(), Some(expected_kinds));
+        let state = model.make_layer_state().expect("layer state");
+        for (idx, layer) in state.iter().enumerate() {
+            if args.is_sliding_layer(idx) {
+                assert!(matches!(layer, LayerState::Rotating(_)));
+            } else {
+                assert!(matches!(layer, LayerState::Kv(_)));
+            }
+        }
+        assert!(model.supports_snapshot_reuse());
+        assert_eq!(
+            model.layer_state_snapshot_spec().map(|spec| spec.family),
+            Some("afmoe")
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "AFMoE state is scheduler-owned")]
+    fn a_sequence_id_on_the_kv_slice_entry_is_refused() {
+        let model = build_pooled();
+        let input = mlxcel_core::from_slice_i32(&[1, 2], &[1, 2]);
+        let bare: &AfmoeModel = &model;
+        let _ = bare.forward_with_sequence_id(
+            &input,
+            Some(SequenceId::from_raw(SEQ_BASE)),
+            &mut [],
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "AFMoE state is scheduler-owned")]
+    fn a_sequence_id_on_the_batched_kv_slice_entry_is_refused() {
+        let model = build_pooled();
+        let input = mlxcel_core::from_slice_i32(&[1, 2], &[2, 1]);
+        let bare: &AfmoeModel = &model;
+        let seq_ids = [
+            SequenceId::from_raw(SEQ_BASE),
+            SequenceId::from_raw(SEQ_BASE + 1),
+        ];
+        let _ =
+            bare.forward_batched_with_ids(&input, Some(&seq_ids), &mut [&mut [], &mut []], None);
+    }
+
+    fn round_trip(case: u64, prompt_len: i32, partition: &[usize]) -> ModelStateSnapshot {
+        let model = build_pooled();
+        let prompt = ids(0..prompt_len);
+        let (source, cold, restored) = (
+            SequenceId::from_raw(SEQ_BASE + case * 10 + 1),
+            SequenceId::from_raw(SEQ_BASE + case * 10 + 2),
+            SequenceId::from_raw(SEQ_BASE + case * 10 + 3),
+        );
+        prefill_partition(&model, source, &prompt, partition);
+        let snapshot = model
+            .snapshot_sequence_state(source, prompt.len())
+            .expect("AFMoE donates a snapshot");
+        assert_eq!(snapshot.family(), "afmoe");
+        assert_eq!(snapshot.token_len(), prompt.len());
+
+        prefill_partition(&model, cold, &prompt, partition);
+        let want = decode_logits(&model, cold, prompt_len);
+
+        model
+            .restore_sequence_state(restored, &snapshot)
+            .expect("restore");
+        let got = decode_logits(&model, restored, prompt_len);
+        assert_bit_exact(
+            &got,
+            &want,
+            &format!("prompt {prompt_len}, partition {partition:?}"),
+        );
+        snapshot
+    }
+
+    #[test]
+    fn an_unwrapped_ring_round_trips_bit_exact() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let snapshot = round_trip(1, 6, &[4, 2]);
+        let model = build_pooled();
+        assert!(model.snapshot_truncatable_to(&snapshot, 4));
+        assert!(model.state_checkpoint_from_snapshot(&snapshot).is_none());
+    }
+
+    #[test]
+    fn a_wrapped_ring_round_trips_bit_exact() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let snapshot = round_trip(2, 16, &[10, 6]);
+        let model = build_pooled();
+        assert!(!model.snapshot_truncatable_to(&snapshot, 10));
+        let checkpoint = model
+            .state_checkpoint_from_snapshot(&snapshot)
+            .expect("a wrapped ring has a checkpoint");
+        assert!(
+            checkpoint
+                .tensor_names()
+                .all(|name| name.contains(".rotating."))
+        );
+    }
+
+    #[test]
+    fn a_ring_checkpoint_over_a_longer_donor_matches_the_boundary_bit_exact() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let model = build_pooled();
+        let prompt = ids(0..20);
+        let (source, cold, rebuilt) = (
+            SequenceId::from_raw(SEQ_BASE + 41),
+            SequenceId::from_raw(SEQ_BASE + 42),
+            SequenceId::from_raw(SEQ_BASE + 43),
+        );
+        prefill_partition(&model, source, &prompt[..12], &[12]);
+        let boundary = model.snapshot_sequence_state(source, 12).expect("boundary");
+        let checkpoint = model
+            .state_checkpoint_from_snapshot(&boundary)
+            .expect("ring checkpoint");
+        let _ = forward(&model, source, &prompt[12..]);
+        let donor = model.snapshot_sequence_state(source, 20).expect("donor");
+
+        prefill_partition(&model, cold, &prompt[..12], &[12]);
+        let want = decode_logits(&model, cold, 12);
+
+        model
+            .restore_sequence_state_from_checkpoint(rebuilt, &checkpoint, &donor)
+            .expect("checkpoint restore");
+        let got = decode_logits(&model, rebuilt, 12);
+        assert_bit_exact(&got, &want, "checkpoint at 12 over a 20-token donor");
+    }
+
+    fn contents(snapshot: &ModelStateSnapshot) -> Vec<(String, Vec<i32>, i32, Vec<u8>)> {
+        snapshot
+            .tensor_names()
+            .map(|name| {
+                let tensor = snapshot.tensor(name).expect("named tensor");
+                (
+                    name.to_string(),
+                    mlxcel_core::array_shape(tensor),
+                    mlxcel_core::array_dtype(tensor),
+                    bytes(tensor),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_snapshot_has_the_tensors_the_model_owned_path_wrote() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        let args = small_args();
+        for (case, partition) in [(0u64, &[6usize][..]), (1, &[10, 6][..])] {
+            let model = build_pooled();
+            let len: usize = partition.iter().sum();
+            let prompt = ids(0..len as i32);
+            let seq = SequenceId::from_raw(SEQ_BASE + 50 + case);
+            prefill_partition(&model, seq, &prompt, partition);
+            for token in ids(len as i32..len as i32 + 3) {
+                let _ = forward(&model, seq, &[token]);
+            }
+            let got = model
+                .snapshot_sequence_state(seq, len + 3)
+                .expect("snapshot");
+
+            let mut caches: Vec<Cache> = (0..args.num_hidden_layers)
+                .map(|idx| {
+                    if args.is_sliding_layer(idx) {
+                        Cache::Rotating(RotatingKVCache::new(args.sliding_window as i32))
+                    } else {
+                        Cache::Standard(KVCache::new())
+                    }
+                })
+                .collect();
+            let mut run = |tokens: &[i32]| {
+                let input = mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32]);
+                let logits = model.forward_rows(&input, &mut caches, None);
+                mlxcel_core::eval(&logits);
+            };
+            let mut start = 0;
+            for &piece in partition {
+                run(&prompt[start..start + piece]);
+                start += piece;
+            }
+            for token in ids(len as i32..len as i32 + 3) {
+                run(&[token]);
+            }
+            let names = KvSnapshotNames::new("AFMoE", "standard", "rotating");
+            let mut want = ModelStateSnapshot::new("afmoe", len + 3);
+            for (idx, cache) in caches.iter().enumerate() {
+                cache
+                    .snapshot_into(&mut want, &format!("layer{idx}"), names)
+                    .expect("model-owned snapshot");
+            }
+
+            assert_eq!(got.family(), want.family());
+            assert_eq!(got.token_len(), want.token_len());
+            let (got, want) = (contents(&got), contents(&want));
+            let name_list = |c: &[(String, Vec<i32>, i32, Vec<u8>)]| -> Vec<String> {
+                c.iter().map(|t| t.0.clone()).collect()
+            };
+            assert_eq!(
+                name_list(&got),
+                name_list(&want),
+                "partition {partition:?}: names"
+            );
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!(g.1, w.1, "partition {partition:?}: shape of {}", g.0);
+                assert_eq!(g.2, w.2, "partition {partition:?}: dtype of {}", g.0);
+                assert!(g.3 == w.3, "partition {partition:?}: contents of {}", g.0);
+            }
+        }
+    }
+}
+
+pub(crate) fn build_tiny_afmoe() -> AfmoeModel {
+    let args = small_args();
+    AfmoeModel::from_weights(&filled_weights(&args), &args).expect("the model builds")
 }

@@ -1163,34 +1163,23 @@ fn bailing_moe_linear_loaded_model_chunking_contract_is_safe() {
     let second_prompt = language_model.forward(&three_tokens, &mut unused_caches, None);
     mlxcel_core::eval(&second_prompt);
 
-    let fallback_offset =
-        model
-            .sequence_state
-            .with_sequence_state(None, |caches| match &caches[0] {
-                BailingLinearCache::Linear(cache) => cache.offset,
-                BailingLinearCache::Attention(_) => panic!("layer 0 must use linear recurrence"),
-            });
+    let fallback_offset = model.fallback.borrow()[0].offset();
     assert_eq!(
         fallback_offset, 3,
         "a second no-ID prompt must replace, rather than inherit, fallback state"
     );
 
+    let pooled = crate::models::pooled_model::Pooled::new(model);
     let seq = SequenceId::from_raw(2287);
-    language_model.prepare_sequence_state(seq);
+    pooled.prepare_sequence_state(seq);
     let first_chunk =
-        language_model.forward_with_sequence_id(&two_tokens, Some(seq), &mut unused_caches, None);
+        pooled.forward_with_sequence_id(&two_tokens, Some(seq), &mut unused_caches, None);
     mlxcel_core::eval(&first_chunk);
     let second_chunk =
-        language_model.forward_with_sequence_id(&three_tokens, Some(seq), &mut unused_caches, None);
+        pooled.forward_with_sequence_id(&three_tokens, Some(seq), &mut unused_caches, None);
     mlxcel_core::eval(&second_chunk);
 
-    let continued_offset = model
-        .sequence_state
-        .with_sequence_state_ref(seq, |caches| match &caches[0] {
-            BailingLinearCache::Linear(cache) => cache.offset,
-            BailingLinearCache::Attention(_) => panic!("layer 0 must use linear recurrence"),
-        })
-        .expect("the prepared sequence state must remain available");
+    let continued_offset = pooled.with_layer_state(seq, |layers| layers[0].offset());
     assert_eq!(
         continued_offset, 5,
         "consecutive chunks carrying one sequence id must retain their state"
@@ -1218,10 +1207,10 @@ fn the_cache_flavour_follows_the_layer_schedule() {
     }
     let model = BailingMoeLinearModel::from_weights(&weights, &args).expect("the model builds");
 
-    let caches = model.make_internal_caches();
+    let caches = model.make_layer_states();
     assert_eq!(caches.len(), args.num_hidden_layers);
     for (idx, cache) in caches.iter().enumerate() {
-        let is_attention = matches!(cache, BailingLinearCache::Attention(_));
+        let is_attention = matches!(cache, mlxcel_core::cache::LayerState::Kv(_));
         assert_eq!(
             is_attention,
             args.is_global_layer(idx),
@@ -1242,10 +1231,12 @@ fn issue_2572_bailing_linear_native_batched_decode() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let make = || {
         let args = small_args();
-        BailingMoeLinearModel::from_weights(&filled_weights(&args), &args)
-            .expect("the synthetic hybrid model builds")
+        crate::models::pooled_model::Pooled::new(
+            BailingMoeLinearModel::from_weights(&filled_weights(&args), &args)
+                .expect("the synthetic hybrid model builds"),
+        )
     };
-    crate::models::batched_decode_harness::assert_model_owned_multistep_with_paged_lengths(
+    crate::models::batched_decode_harness::assert_model_owned_multistep_allowing_no_ids(
         make,
         &[0, 0, 3, 0, 0, 3],
     );
@@ -1284,8 +1275,10 @@ fn bailing_moe_linear_last_row_logits_match_the_full_forward() {
     crate::models::last_row_logits_moe_tests::assert_last_row_logits_under_sequence_ids(
         || {
             let args = small_args();
-            BailingMoeLinearModel::from_weights(&filled_weights(&args), &args)
-                .expect("the model builds")
+            crate::models::pooled_model::Pooled::new(
+                BailingMoeLinearModel::from_weights(&filled_weights(&args), &args)
+                    .expect("the model builds"),
+            )
         },
         crate::models::last_row_logits_harness::TOKENS,
     );
@@ -1346,4 +1339,61 @@ fn a_bailing_attention_cache_round_trips_in_the_quantized_modes() {
         .snapshot_into(&mut snapshot, "layer1")
         .expect_err("Turbo4Delegated is not carried");
     assert!(err.contains("do not yet serialize"), "{err}");
+}
+
+#[test]
+fn issue_3327_bailing_moe_linear_snapshot_round_trip_16_tokens_bit_exact() {
+    use mlxcel_core::cache::SequenceStateBackend;
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = small_args();
+    let model = BailingMoeLinearModel::from_weights(&filled_weights(&args), &args)
+        .expect("the synthetic hybrid model builds");
+    assert_eq!(
+        model.sequence_state_layout().backend,
+        SequenceStateBackend::SchedulerOwned
+    );
+    let pooled = crate::models::pooled_model::Pooled::new(model);
+    let prompt_a = mlxcel_core::from_slice_i32(&[1, 2, 3, 4], &[1, 4]);
+    let prompt_b = mlxcel_core::from_slice_i32(&[5, 6, 7, 8], &[1, 4]);
+    let decode16: Vec<i32> = (0..16).map(|i| (i % 15) + 1).collect();
+
+    let seq_cold = SequenceId::from_raw(332711);
+    let seq_src = SequenceId::from_raw(332712);
+    let seq_dst = SequenceId::from_raw(332713);
+    for seq in [seq_cold, seq_src, seq_dst] {
+        pooled.prepare_sequence_state(seq);
+    }
+
+    let _ = pooled.forward_with_sequence_id(&prompt_a, Some(seq_cold), &mut [], None);
+    let _ = pooled.forward_with_sequence_id(&prompt_b, Some(seq_cold), &mut [], None);
+    let cold_bytes: Vec<Vec<u8>> = decode16
+        .iter()
+        .map(|&tok| {
+            let id = mlxcel_core::from_slice_i32(&[tok], &[1, 1]);
+            let out = pooled.forward_with_sequence_id(&id, Some(seq_cold), &mut [], None);
+            mlxcel_core::eval(&out);
+            mlxcel_core::array_to_raw_bytes(&out)
+        })
+        .collect();
+
+    let _ = pooled.forward_with_sequence_id(&prompt_a, Some(seq_src), &mut [], None);
+    let _ = pooled.forward_with_sequence_id(&prompt_b, Some(seq_src), &mut [], None);
+    let snap = pooled
+        .snapshot_sequence_state(seq_src, 8)
+        .expect("bailing snapshot");
+    pooled
+        .restore_sequence_state(seq_dst, &snap)
+        .expect("bailing restore");
+
+    for (step, (&tok, want)) in decode16.iter().zip(&cold_bytes).enumerate() {
+        let id = mlxcel_core::from_slice_i32(&[tok], &[1, 1]);
+        let out = pooled.forward_with_sequence_id(&id, Some(seq_dst), &mut [], None);
+        mlxcel_core::eval(&out);
+        assert_eq!(
+            mlxcel_core::array_to_raw_bytes(&out),
+            *want,
+            "bailing decode step {step} differs after snapshot restore"
+        );
+    }
 }

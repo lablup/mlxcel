@@ -12,22 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Single-layer Mamba2/Mamba1/Falcon-Mamba execution check (issues #3337, #3348).
+//! Single-layer Mamba2/Mamba1/Falcon-Mamba and gated delta-rule execution
+//! checks (issues #3337, #3348, #3352).
 //!
-//! Reads the inputs `spike/openxla/ssm_oracle.py --emit-inputs DIR` wrote,
-//! compiles the emitter's SSM probe for `--device`, runs it through the IREE
-//! shim, and writes `y.npy`, `h.npy`, `conv.npy` and `run.json` to `--out` for
-//! `ssm_oracle.py --check`. `--emit-only FILE` writes the StableHLO instead of
-//! running it (the lowering measurements compile that file directly).
+//! Reads the inputs `spike/openxla/ssm_oracle.py --emit-inputs DIR` (or
+//! `delta_oracle.py`, with `--kernel delta`) wrote, compiles the emitter's probe
+//! for `--device`, runs it through the IREE shim, and writes the outputs and
+//! `run.json` to `--out` for `--check`. `--emit-only FILE` writes the StableHLO
+//! instead of running it (the lowering measurements compile that file directly).
 //!
 //! ```text
 //! cargo run --release --features xla-iree --example xla_ssm_probe -- \
-//!     --inputs DIR --device hip --out DIR [--form chunked] [--chunk-size 128]
+//!     --inputs DIR --device hip --out DIR [--kernel delta]
 //! ```
 
 use std::path::{Path, PathBuf};
 
-use mlxcel_xla::{SsmProbeInputs, SsmProbeSpec, npy_f32_bytes, parse_npy_f32, run_ssm_probe};
+use mlxcel_xla::{
+    DeltaProbeInputs, DeltaProbeSpec, SsmProbeInputs, SsmProbeSpec, npy_f32_bytes, parse_npy_f32,
+    run_delta_probe, run_ssm_probe,
+};
 use serde_json::Value;
 
 struct Args {
@@ -37,6 +41,7 @@ struct Args {
     form: Option<String>,
     chunk_size: Option<usize>,
     emit_only: Option<PathBuf>,
+    kernel: String,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -47,6 +52,7 @@ fn parse_args() -> Result<Args, String> {
         form: None,
         chunk_size: None,
         emit_only: None,
+        kernel: "ssm".to_string(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -64,6 +70,7 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             "--emit-only" => args.emit_only = Some(PathBuf::from(value()?)),
+            "--kernel" => args.kernel = value()?,
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -72,6 +79,12 @@ fn parse_args() -> Result<Args, String> {
     }
     if args.out.is_none() && args.emit_only.is_none() {
         return Err("--out DIR (or --emit-only FILE) is required".to_string());
+    }
+    if !matches!(args.kernel.as_str(), "ssm" | "delta") {
+        return Err(format!(
+            "unknown --kernel {:?}; use ssm or delta",
+            args.kernel
+        ));
     }
     Ok(args)
 }
@@ -165,6 +178,89 @@ fn spec_from_meta(meta: &Value, args: &Args) -> Result<SsmProbeSpec, String> {
     })
 }
 
+fn spec_from_delta_meta(meta: &Value) -> Result<DeltaProbeSpec, String> {
+    let flag = |key: &str, default: bool| meta.get(key).and_then(Value::as_bool).unwrap_or(default);
+    Ok(DeltaProbeSpec {
+        n_k_heads: usize_field(meta, "n_k_heads")?,
+        n_v_heads: usize_field(meta, "n_v_heads")?,
+        head_k_dim: usize_field(meta, "head_k_dim")?,
+        head_v_dim: usize_field(meta, "head_v_dim")?,
+        gate: meta
+            .get("gate")
+            .and_then(Value::as_str)
+            .unwrap_or("scalar")
+            .to_string(),
+        use_qk_l2norm: flag("use_qk_l2norm", true),
+        chunk: meta.get("chunk").and_then(Value::as_u64).unwrap_or(64) as usize,
+        rows: usize_field(meta, "rows")?,
+        decode: field(meta, "mode")?.as_str() == Some("decode"),
+    })
+}
+
+/// The delta-rule probe path (`--kernel delta`).
+fn run_delta(args: &Args, meta: &Value) -> Result<(), String> {
+    let spec = spec_from_delta_meta(meta)?;
+    if let Some(path) = &args.emit_only {
+        return std::fs::write(path, spec.emit()?)
+            .map_err(|e| format!("write {}: {e}", path.display()));
+    }
+    let out = args.out.clone().expect("checked in parse_args");
+    let layout = spec.input_layout()?;
+    let mut tensors = Vec::with_capacity(layout.len());
+    for (name, shape) in &layout {
+        tensors.push(read_npy(&args.inputs.join(format!("{name}.npy")), shape)?);
+    }
+    let [q, k, v, g, beta, s0] =
+        <[Vec<f32>; 6]>::try_from(tensors).map_err(|_| "delta probe layout changed".to_string())?;
+    let real_len = if spec.decode {
+        0
+    } else {
+        let real_len = usize_field(meta, "real_len")?;
+        if real_len > spec.rows {
+            return Err(format!(
+                "meta.json real_len={real_len} exceeds rows={}",
+                spec.rows
+            ));
+        }
+        i32::try_from(real_len).map_err(|_| format!("real_len={real_len} does not fit i32"))?
+    };
+    let inputs = DeltaProbeInputs {
+        q,
+        k,
+        v,
+        g,
+        beta,
+        real_len,
+        s0,
+    };
+    let result = run_delta_probe(&args.device, &spec, &inputs)?;
+    let (o_shape, s_shape) = spec.output_shapes()?;
+    std::fs::create_dir_all(&out).map_err(|e| format!("create {}: {e}", out.display()))?;
+    write_npy(&out.join("o.npy"), &result.o, &o_shape)?;
+    write_npy(&out.join("s.npy"), &result.s, &s_shape)?;
+    let report = serde_json::json!({
+        "inputs": args.inputs.canonicalize().unwrap_or(args.inputs.clone()),
+        "device": args.device,
+        "kernel": "delta",
+        "gate": spec.gate,
+        "rows": spec.rows,
+        "compile_seconds": result.compile_seconds,
+        "run_seconds": result.run_seconds,
+    });
+    std::fs::write(out.join("run.json"), report.to_string())
+        .map_err(|e| format!("write run.json: {e}"))?;
+    println!(
+        "[xla_ssm_probe] kernel=delta device={} gate={} rows={} compile={:.2}s run={:.3}s -> {}",
+        args.device,
+        spec.gate,
+        spec.rows,
+        result.compile_seconds,
+        result.run_seconds,
+        out.display()
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
     let args = parse_args()?;
     let meta_path = args.inputs.join("meta.json");
@@ -173,6 +269,9 @@ fn main() -> Result<(), String> {
             .map_err(|e| format!("read {}: {e}", meta_path.display()))?,
     )
     .map_err(|e| format!("parse {}: {e}", meta_path.display()))?;
+    if args.kernel == "delta" {
+        return run_delta(&args, &meta);
+    }
     let spec = spec_from_meta(&meta, &args)?;
     if let Some(path) = &args.emit_only {
         return std::fs::write(path, spec.emit()?)

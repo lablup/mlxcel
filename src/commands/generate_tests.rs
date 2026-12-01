@@ -722,6 +722,8 @@ fn sample_generate_args(model_path: PathBuf) -> crate::GenerateArgs {
             video_num_frames: None,
             video_min_frames: None,
             output_audio: None,
+            system_prompt: None,
+            speech_mode: crate::SpeechModeArg::Auto,
             speaker: "ethan".to_string(),
             extra_decoding_seconds: 3.0,
             stream: false,
@@ -870,6 +872,7 @@ fn cli_sampling_explicit_flags_override_generation_config_per_key() {
             temperature: true,
             top_p: true,
             top_k: true,
+            ..Default::default()
         },
     );
 

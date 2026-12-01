@@ -19,9 +19,12 @@
 
 use crate::models::last_row_logits_harness::last_row_case;
 use crate::models::mixed_cache_batched_decode_tests as mixed;
+use crate::models::pooled_model::Pooled;
 use crate::vision::llmjp_vl_test_support as llmjp;
 
-last_row_case!(ministral3_last_row_logits, mixed::ministral);
+last_row_case!(ministral3_last_row_logits, || Pooled::new(
+    mixed::ministral()
+));
 
 /// The Mellum fixture has an eight-entry vocabulary, so the shared prompt
 /// (ids up to 9) does not fit; the window of 4 is shorter than the prompt.
@@ -29,12 +32,12 @@ last_row_case!(ministral3_last_row_logits, mixed::ministral);
 fn mellum_last_row_logits() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     crate::models::last_row_logits_harness::assert_last_row_logits(
-        mixed::mellum,
+        || Pooled::new(mixed::mellum()),
         &[3, 1, 4, 1, 5, 2, 6, 5, 3, 7],
     );
 }
 
-last_row_case!(laguna_last_row_logits, mixed::laguna);
+last_row_case!(laguna_last_row_logits, || Pooled::new(mixed::laguna()));
 
 // The LLM-jp text arm is an enum over two dense backbones, and the VLM
 // wrapper drops the sequence id before delegating to it.

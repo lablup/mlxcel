@@ -15,7 +15,7 @@
 use super::*;
 use mlxcel_core::weights::WeightMap;
 
-fn test_config() -> MuseGlimmerTextConfig {
+pub(crate) fn test_config() -> MuseGlimmerTextConfig {
     serde_json::from_value(serde_json::json!({
         "model_type": "muse_glimmer_text",
         "hidden_size": 4,
@@ -101,7 +101,7 @@ fn to_vec_f32(a: &mlxcel_core::MlxArray) -> Vec<f32> {
         .collect()
 }
 
-fn synthetic_weights(config: &MuseGlimmerTextConfig) -> WeightMap {
+pub(crate) fn synthetic_weights(config: &MuseGlimmerTextConfig) -> WeightMap {
     let mut weights = WeightMap::new();
     let root = "model.language_model";
     add_weight(

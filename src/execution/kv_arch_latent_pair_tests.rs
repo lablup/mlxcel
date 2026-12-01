@@ -76,6 +76,7 @@ fn deepseek_v3_int8_latent_with_an_fp16_last_layer() {
     let sizing = KvSizing {
         mode: KVCacheMode::Int8,
         fp16_last_layer: true,
+        swa_full: false,
     };
     let e =
         estimate_kv_arch_from_config(&v3_text("deepseek_v3"), 2048, sizing, 1).expect("estimate");
@@ -184,6 +185,7 @@ fn kda_hybrids_size_only_their_mla_layers() {
     let sizing = KvSizing {
         mode: KVCacheMode::Int8,
         fp16_last_layer: true,
+        swa_full: false,
     };
     let skip =
         estimate_kv_arch_from_config(&kimi_linear_text(), 2048, sizing, 1).expect("estimate");

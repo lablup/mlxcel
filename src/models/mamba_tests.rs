@@ -352,7 +352,7 @@ fn mamba_rejects_quantization_params_that_would_abort_the_embedding_lookup() {
         .expect("a float embedding table must not be gated on quantization params");
 }
 
-fn batching_model() -> super::MambaModel {
+fn batching_model() -> crate::models::pooled_model::Pooled<super::MambaModel> {
     use crate::models::embedding_test_support::Rng;
 
     let config = serde_json::from_value(serde_json::json!({
@@ -421,7 +421,9 @@ fn batching_model() -> super::MambaModel {
             mlxcel_core::ones(&[16], dtype::FLOAT32),
         );
     }
-    super::MambaModel::from_weights(config, weights).expect("synthetic Mamba model")
+    crate::models::pooled_model::Pooled::new(
+        super::MambaModel::from_weights(config, weights).expect("synthetic Mamba model"),
+    )
 }
 
 #[test]

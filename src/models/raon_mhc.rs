@@ -40,8 +40,9 @@
 //! Reference: `RaonMHC` in
 //! https://huggingface.co/KRAFTON/Raon-1-mini/blob/6691a076/modeling_raon1_mini.py
 //!
-//! Used by: Raon1Mini (both sites of every decoder layer); kept free of
-//! Raon-1-mini types so Raon-1 nano (#3438) can load it unchanged.
+//! Used by: Raon1Mini, Raon1Nano (both sites of every decoder layer; nano
+//! also reads the stream mean through [`reduce_streams`] for its per-layer
+//! input, #3438)
 
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};

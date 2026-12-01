@@ -483,7 +483,9 @@ fn locate_cached_snapshot(
     //     completeness gate keys on `config.json`; mlxcel never writes into that
     //     externally-managed layout, so it is left to HuggingFace tooling.
     //     This probe IS revision-aware, so it answers a revision-qualified
-    //     request correctly and is consulted either way.
+    //     request correctly and is consulted either way. It also refuses a
+    //     snapshot whose path another account can write (issue #3570), so a
+    //     shared or group-writable hub falls through to the store at 2c.
     if let Some(hf) = store::hf_cache_snapshot(repo_id, revision) {
         return Some(hf);
     }

@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-use mlxcel_core::cache::DetachedPagedCacheSet;
+use mlxcel_core::cache::{DetachedPagedCacheSet, PagedBlockId};
 use mlxcel_core::generate::ModelStateSnapshot;
 
 use super::apc_lookup::{ApcStoreStats, apc_consistent_prefix_len};
@@ -48,6 +48,10 @@ const MAX_SNAPSHOT_SELF_EVICTION_WARN_KEYS: usize = 4096;
 /// Internal entry bookkeeping.
 pub(super) struct EntrySlot {
     pub(super) entry: Arc<CacheEntry>,
+    /// Current resident byte count of this entry inside `Inner::total_bytes`.
+    /// Starts at `entry.size_bytes` and decreases when individual retired
+    /// sliding blocks are evicted under budget pressure (issue #3256).
+    resident_bytes: usize,
     /// Bucket identity for prefix-matching fallback paths. The digest is
     /// recoverable via the HashMap key, so we only keep the bucket key here.
     pub(super) bucket: BucketKey,
@@ -195,6 +199,11 @@ struct Inner {
     /// each set through `CachePool::release_detached_paged`. Held as the
     /// Send/Sync [`DetachedKvSetHolder`] so `Inner` stays `Send + Sync`.
     pending_paged_releases: Vec<DetachedKvSetHolder>,
+    /// Individual retired sliding blocks evicted from stored paged entries
+    /// under byte-budget pressure (issue #3256). Drained by the scheduler via
+    /// `drain_pending_paged_block_releases` into
+    /// `CachePool::release_detached_block_ids`.
+    pending_paged_block_releases: Vec<PagedBlockId>,
     /// Every checkpoint the orphan sweep asked for a donor, so tests can see
     /// that a sweep stays inside the conversation it was run for.
     #[cfg(test)]
@@ -232,6 +241,7 @@ impl Inner {
             state_checkpoint_hits: 0,
             state_checkpoint_evictions: 0,
             pending_paged_releases: Vec::new(),
+            pending_paged_block_releases: Vec::new(),
             #[cfg(test)]
             orphan_probes: Vec::new(),
         }
@@ -286,7 +296,7 @@ impl Inner {
         digest: &PromptCacheKeyDigest,
     ) -> Option<(BucketKey, Arc<CacheEntry>)> {
         let slot = self.entries.remove(digest)?;
-        self.total_bytes = self.total_bytes.saturating_sub(slot.entry.size_bytes);
+        self.total_bytes = self.total_bytes.saturating_sub(slot.resident_bytes);
 
         // Return any un-adopted paged block pins this entry holds to the
         // release queue before it drops (its `Drop` only warns). Covers every
@@ -425,17 +435,45 @@ impl Inner {
             .map(|(d, _)| *d);
         match oldest {
             Some(digest) => {
-                let freed = self
-                    .remove_entry(&digest)
-                    .map(|(_, e)| e.size_bytes)
-                    .unwrap_or(0);
-                if freed > 0 {
+                let before = self.total_bytes;
+                let removed = self.remove_entry(&digest).is_some();
+                let freed = before.saturating_sub(self.total_bytes);
+                if removed {
                     self.evictions_lru = self.evictions_lru.saturating_add(1);
                 }
                 freed
             }
             None => 0,
         }
+    }
+
+    /// Evict a single retired sliding block from the oldest (LRU) stored paged
+    /// entry that holds one, returning the bytes freed (issue #3256).
+    ///
+    /// When `unanchored_only` is `true`, only retired blocks outside every
+    /// anchor window are eligible so anchor hit points stay intact under
+    /// budget pressure.
+    fn evict_one_retired_block(&mut self, unanchored_only: bool) -> usize {
+        let mut order: Vec<(Instant, [u8; 32], PromptCacheKeyDigest)> = self
+            .entries
+            .iter()
+            .map(|(digest, slot)| (slot.entry.last_used(), *digest.as_bytes(), *digest))
+            .collect();
+        order.sort_by_key(|(last_used, bytes, _)| (*last_used, *bytes));
+
+        for (_, _, digest) in order {
+            let Some(slot) = self.entries.get_mut(&digest) else {
+                continue;
+            };
+            if let Some((block_id, freed)) = slot.entry.evict_one_retired_block(unanchored_only) {
+                let actual_freed = freed.min(slot.resident_bytes);
+                slot.resident_bytes = slot.resident_bytes.saturating_sub(actual_freed);
+                self.total_bytes = self.total_bytes.saturating_sub(actual_freed);
+                self.pending_paged_block_releases.push(block_id);
+                return actual_freed;
+            }
+        }
+        0
     }
 
     fn evict_oldest_snapshot(&mut self) -> Option<SnapshotEviction> {
@@ -546,6 +584,32 @@ impl Inner {
             freed += n;
         }
         while self.total_bytes > self.config.capacity_bytes {
+            // Tier 1: shed unanchored retired sliding blocks first (oldest
+            // entry first) so every entry's anchors stay intact.
+            let retired_freed = self.evict_one_retired_block(true);
+            if retired_freed > 0 {
+                freed += retired_freed;
+                continue;
+            }
+            // Tier 2: when multiple entries are resident, evict stale whole
+            // entries (LRU) before stripping anchored retired blocks from the
+            // remaining active entry.
+            if self.entries.len() > 1 {
+                let n = self.evict_oldest();
+                if n > 0 {
+                    metrics.record_evict_lru(n);
+                    freed += n;
+                    continue;
+                }
+            }
+            // Tier 3: only a single entry remains and still exceeds budget —
+            // shed anchored retired blocks (tail-window blocks stay protected)
+            // before falling back to evicting the last entry.
+            let anchored_freed = self.evict_one_retired_block(false);
+            if anchored_freed > 0 {
+                freed += anchored_freed;
+                continue;
+            }
             let n = self.evict_oldest();
             if n == 0 {
                 break;
@@ -703,14 +767,48 @@ impl PromptCacheStore {
             .unwrap_or(0)
     }
 
+    /// Fold `f` over every stored paged KV set (issue #3256: the scheduler
+    /// sums the retired sliding blocks they pin for `/v1/cache/stats`).
+    pub fn fold_paged_sets<T>(
+        &self,
+        init: T,
+        mut f: impl FnMut(T, &DetachedPagedCacheSet) -> T,
+    ) -> T {
+        let Ok(guard) = self.inner.read() else {
+            return init;
+        };
+        let mut acc = Some(init);
+        for slot in guard.entries.values() {
+            slot.entry.with_detached(|set| {
+                if let DetachedKvSet::Paged(paged) = set {
+                    acc = acc.take().map(|a| f(a, paged));
+                }
+            });
+        }
+        acc.expect("the accumulator is put back after every entry")
+    }
+
     /// Whether any paged detached sets are waiting to have their pool block
     /// pins released. Cheap read-lock check the scheduler uses to skip the
     /// write-locked drain on the common (empty) path.
     pub fn has_pending_paged_releases(&self) -> bool {
         self.inner
             .read()
-            .map(|g| !g.pending_paged_releases.is_empty())
+            .map(|g| {
+                !g.pending_paged_releases.is_empty() || !g.pending_paged_block_releases.is_empty()
+            })
             .unwrap_or(false)
+    }
+
+    /// Drain individual retired sliding blocks evicted from stored paged
+    /// entries under byte-budget pressure (issue #3256). The scheduler returns
+    /// each id's two pins via `CachePool::release_detached_block_ids`.
+    pub fn drain_pending_paged_block_releases(&self) -> Vec<PagedBlockId> {
+        let mut guard = match self.inner.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        std::mem::take(&mut guard.pending_paged_block_releases)
     }
 
     /// Drain the paged detached sets that eviction / rejection paths removed
@@ -824,6 +922,23 @@ impl PromptCacheStore {
             metrics.record_reject(PromptCacheRejectReason::PrefixTooShort, entry_bytes);
             return Err(InsertError::PrefixTooShort { got, min_required });
         }
+        let mut entry = entry;
+        let mut entry_bytes = entry_bytes;
+        while entry_bytes > guard.config.capacity_bytes {
+            let evicted = entry
+                .evict_one_retired_block(true)
+                .or_else(|| entry.evict_one_retired_block(false));
+            if let Some((block_id, freed)) = evicted {
+                guard.pending_paged_block_releases.push(block_id);
+                entry_bytes = entry_bytes.saturating_sub(freed);
+                entry.size_bytes = entry_bytes;
+                if freed == 0 {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
         if entry_bytes > guard.config.capacity_bytes {
             guard.rejections_oversized = guard.rejections_oversized.saturating_add(1);
             guard.stash_paged_pins_for_release(&entry);
@@ -872,6 +987,7 @@ impl PromptCacheStore {
         let tokens_for_trie = entry.tokens.clone();
         let slot = EntrySlot {
             entry: Arc::new(entry),
+            resident_bytes: entry_bytes,
             bucket,
             sessionless: sessionless.clone(),
         };
@@ -1775,7 +1891,8 @@ fn select_best_by_scan(
         // matched length to a block boundary via the APC discriminator
         // before adopting. With APC off, the legacy "stored prefix must
         // be fully contained in request" gate is preserved bit-exactly.
-        if !apc_partial_allowed {
+        let partial_allowed = apc_partial_allowed || slot.entry.allows_partial_prefix_match();
+        if !partial_allowed {
             if token_len > tokens.len() {
                 continue;
             }
@@ -1783,7 +1900,7 @@ fn select_best_by_scan(
                 continue;
             }
         }
-        let common = if apc_partial_allowed {
+        let common = if partial_allowed {
             common_prefix_len(slot.entry.tokens.as_slice(), tokens)
         } else {
             token_len

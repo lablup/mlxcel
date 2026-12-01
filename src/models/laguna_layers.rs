@@ -21,10 +21,72 @@
 
 use crate::models::laguna::{LayerRope, ModelArgs, QuantSpec, RouterScoreFunc};
 use crate::models::switch_layers::{SwitchGLU, fused_moe_enabled, moe_weighted_sum};
+use mlxcel_core::cache::LayerState;
 use mlxcel_core::cache::{KvAttention, attend_batched_rows};
 use mlxcel_core::layers::{KVCache, RMSNorm, RotatingKVCache, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+
+/// Per-layer cache surface shared between [`LagunaCache`] (DFlash speculative
+/// path) and scheduler-owned [`LayerState`] (issue #3325).
+pub(crate) trait LagunaLayerCache: KvAttention {
+    fn offset(&self) -> i32;
+    fn update_and_fetch(
+        &mut self,
+        k: UniquePtr<MlxArray>,
+        v: UniquePtr<MlxArray>,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>);
+    fn rotating_mut(&mut self) -> Option<&mut RotatingKVCache>;
+}
+
+impl LagunaLayerCache for LagunaCache {
+    fn offset(&self) -> i32 {
+        LagunaCache::offset(self)
+    }
+
+    fn update_and_fetch(
+        &mut self,
+        k: UniquePtr<MlxArray>,
+        v: UniquePtr<MlxArray>,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        LagunaCache::update_and_fetch(self, k, v)
+    }
+
+    fn rotating_mut(&mut self) -> Option<&mut RotatingKVCache> {
+        match self {
+            Self::Rotating(cache) => Some(cache),
+            Self::Standard(_) => None,
+        }
+    }
+}
+
+impl LagunaLayerCache for LayerState {
+    fn offset(&self) -> i32 {
+        LayerState::offset(self)
+    }
+
+    fn update_and_fetch(
+        &mut self,
+        k: UniquePtr<MlxArray>,
+        v: UniquePtr<MlxArray>,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        match self {
+            Self::Kv(cache) => cache.update_and_fetch(k, v),
+            Self::Rotating(cache) => cache.update_and_fetch(k, v),
+            other => panic!(
+                "Laguna forward over a {} layer: the layer state does not match layer_state_kinds()",
+                other.storage_name()
+            ),
+        }
+    }
+
+    fn rotating_mut(&mut self) -> Option<&mut RotatingKVCache> {
+        match self {
+            Self::Rotating(cache) => Some(cache),
+            _ => None,
+        }
+    }
+}
 
 /// Per-layer cache: dense `KVCache` on full-attention layers, rotating
 /// window cache on sliding layers.
@@ -127,7 +189,7 @@ pub struct Attention {
     pub rope_mscale: f32,
     /// `[head_dim]` f32 multiplier: `mscale` on the rotated dims and 1 on the
     /// pass-through dims. `None` when `mscale == 1`.
-    mscale_vec: Option<UniquePtr<MlxArray>>,
+    pub(crate) mscale_vec: Option<UniquePtr<MlxArray>>,
     /// Per-head attention sink logits (`self_attn.sink`, sliding layers with
     /// `swa_attention_sink_enabled`).
     pub sinks: Option<UniquePtr<MlxArray>>,
@@ -147,7 +209,11 @@ impl Attention {
     /// speculative rollback arms (which exposes up to `window + buffer` prior
     /// keys); a speculative verify keeps the explicit band. A single-token
     /// decode passes no mask.
-    pub fn forward(&self, x: &MlxArray, cache: &mut LagunaCache) -> UniquePtr<MlxArray> {
+    pub(crate) fn forward<C: LagunaLayerCache>(
+        &self,
+        x: &MlxArray,
+        cache: &mut C,
+    ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let b = shape[0];
         let l = shape[1];
@@ -209,10 +275,10 @@ impl Attention {
         self.o_proj.forward(&gated)
     }
 
-    pub fn forward_batched_decode(
+    pub(crate) fn forward_batched_decode<C: LagunaLayerCache>(
         &self,
         x: &MlxArray,
-        caches: &mut [&mut LagunaCache],
+        caches: &mut [&mut C],
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let b = shape[0];
@@ -283,6 +349,9 @@ impl Attention {
         k: UniquePtr<MlxArray>,
         offset: i32,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        if self.rope_dims == 0 {
+            return (q, k);
+        }
         match &self.rope_freqs {
             Some(freqs) => {
                 let (q, k) = match &self.mscale_vec {
@@ -327,6 +396,9 @@ impl Attention {
         k: UniquePtr<MlxArray>,
         offsets: &[i32],
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        if self.rope_dims == 0 {
+            return (q, k);
+        }
         match &self.rope_freqs {
             Some(freqs) => {
                 let (q, k) = match &self.mscale_vec {
@@ -517,7 +589,7 @@ impl Attention {
 
 /// Router scores from raw (already soft-capped) f32 logits.
 ///
-/// Used by: `SparseMoeBlock::forward`, `laguna_tests`
+/// Used by: Laguna and Flint through `SparseMoeBlock::forward`, `laguna_tests`, `flint_tests`
 pub(crate) fn router_scores(logits: &MlxArray, score_func: RouterScoreFunc) -> UniquePtr<MlxArray> {
     match score_func {
         RouterScoreFunc::Sigmoid => mlxcel_core::sigmoid(logits),
@@ -532,13 +604,14 @@ pub(crate) fn router_scores(logits: &MlxArray, score_func: RouterScoreFunc) -> U
 ///
 /// Returns `(indices [N, k], weights [N, k])`.
 ///
-/// Used by: `SparseMoeBlock::forward`, `laguna_tests`
+/// Used by: Laguna and Flint through `SparseMoeBlock::forward`, `laguna_tests`, `flint_tests`
 pub(crate) fn router_select(
     scores: &MlxArray,
     bias: Option<&MlxArray>,
     num_experts_per_tok: usize,
     norm_topk_prob: bool,
     routed_scaling_factor: f32,
+    normalization_epsilon: f32,
 ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
     let selection = match bias {
         Some(b) => mlxcel_core::add(scores, b),
@@ -567,6 +640,14 @@ pub(crate) fn router_select(
     let mut weights = mlxcel_core::take_along_axis(scores, &indices, -1);
     if norm_topk_prob {
         let denom = mlxcel_core::sum_axis(&weights, -1, true);
+        let denom = if normalization_epsilon == 0.0 {
+            denom
+        } else {
+            mlxcel_core::add(
+                &denom,
+                &mlxcel_core::full_f32(&[1], normalization_epsilon, mlxcel_core::dtype::FLOAT32),
+            )
+        };
         weights = mlxcel_core::divide(&weights, &denom);
     }
     if (routed_scaling_factor - 1.0).abs() > 1e-6 {
@@ -578,6 +659,8 @@ pub(crate) fn router_select(
 /// Sparse MoE block: `gate.proj` router, correction bias, routed `SwitchGLU`
 /// experts, and an always-on shared SwiGLU expert.
 pub struct SparseMoeBlock {
+    /// Flint reduces weighted expert outputs in FP32 before the residual add.
+    pub(crate) fp32_routing: bool,
     pub gate: UnifiedLinear,
     /// `e_score_correction_bias`, kept f32 `[num_experts]`.
     pub e_score_correction_bias: Option<UniquePtr<MlxArray>>,
@@ -603,13 +686,15 @@ pub struct SparseMoeBlock {
 /// [`crate::models::laguna_sanitize`] stacks exactly `num_experts` planes, and
 /// `num_experts` is a config key while the router width is a tensor shape.
 ///
-/// Used by: `SparseMoeBlock::from_weights`
-fn validate_router_geometry(
+/// Used by: `SparseMoeBlock::from_weights`, Flint
+pub(crate) fn validate_router_geometry(
     weights: &WeightMap,
     prefix: &str,
     num_experts_per_tok: usize,
+    gate: &str,
+    bias: &str,
 ) -> Result<(), String> {
-    let router_key = format!("{prefix}.gate.proj.weight");
+    let router_key = format!("{prefix}.{gate}.weight");
     let router = weights
         .get(&router_key)
         .ok_or_else(|| format!("Weight not found: {router_key}"))?;
@@ -646,7 +731,7 @@ fn validate_router_geometry(
             ));
         }
     }
-    let bias_key = format!("{prefix}.gate.e_score_correction_bias");
+    let bias_key = format!("{prefix}.{bias}");
     if let Some(bias) = weights.get(&bias_key) {
         let bias_shape = mlxcel_core::array_shape(bias);
         if bias_shape.len() != 1 || bias_shape[0] != router_width {
@@ -690,11 +775,15 @@ impl SparseMoeBlock {
             self.num_experts_per_tok,
             self.norm_topk_prob,
             self.routed_scaling_factor,
+            if self.fp32_routing { 1e-20 } else { 0.0 },
         );
 
         // Single-token decode tries the fused affine kernel; NVFP4 experts and
         // every other unsupported shape fall back to the gather path.
-        let fused = if mlxcel_core::array_shape(&x_flat)[0] == 1 && fused_moe_enabled() {
+        let fused = if !self.fp32_routing
+            && mlxcel_core::array_shape(&x_flat)[0] == 1
+            && fused_moe_enabled()
+        {
             self.switch_mlp
                 .forward_fused_kernel(&x_flat, &indices, &weights)
                 .map(|out| mlxcel_core::reshape(&out, &[1, hidden_dim]))
@@ -705,6 +794,11 @@ impl SparseMoeBlock {
             Some(out) => out,
             None => {
                 let expert_out = self.switch_mlp.forward(&x_flat, &indices);
+                let expert_out = if self.fp32_routing {
+                    mlxcel_core::astype(&expert_out, mlxcel_core::dtype::FLOAT32)
+                } else {
+                    expert_out
+                };
                 moe_weighted_sum(&expert_out, &weights, mlxcel_core::array_dtype(&x_flat))
             }
         };
@@ -726,7 +820,13 @@ impl SparseMoeBlock {
         quant: &QuantSpec,
         prefix: &str,
     ) -> Result<Self, String> {
-        validate_router_geometry(weights, prefix, args.num_experts_per_tok)?;
+        validate_router_geometry(
+            weights,
+            prefix,
+            args.num_experts_per_tok,
+            "gate.proj",
+            "gate.e_score_correction_bias",
+        )?;
         let gate = UnifiedLinear::from_weights_with_mode(
             weights,
             &format!("{prefix}.gate.proj"),
@@ -751,6 +851,7 @@ impl SparseMoeBlock {
             None
         };
         Ok(Self {
+            fp32_routing: false,
             gate,
             e_score_correction_bias,
             switch_mlp,
@@ -824,7 +925,11 @@ pub struct DecoderLayer {
 }
 
 impl DecoderLayer {
-    pub fn forward(&self, x: &MlxArray, cache: &mut LagunaCache) -> UniquePtr<MlxArray> {
+    pub(crate) fn forward<C: LagunaLayerCache>(
+        &self,
+        x: &MlxArray,
+        cache: &mut C,
+    ) -> UniquePtr<MlxArray> {
         let normed = self.input_layernorm.forward(x);
         let attn_out = self.self_attn.forward(&normed, cache);
         let h = mlxcel_core::add(x, &attn_out);
@@ -833,10 +938,10 @@ impl DecoderLayer {
         mlxcel_core::add(&h, &mlp_out)
     }
 
-    pub fn forward_batched_decode(
+    pub(crate) fn forward_batched_decode<C: LagunaLayerCache>(
         &self,
         x: &MlxArray,
-        caches: &mut [&mut LagunaCache],
+        caches: &mut [&mut C],
     ) -> UniquePtr<MlxArray> {
         let normed = self.input_layernorm.forward(x);
         let attn_out = self.self_attn.forward_batched_decode(&normed, caches);

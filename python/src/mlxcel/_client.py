@@ -56,6 +56,7 @@ class LLM:
         self,
         model: Optional[str] = None,
         *,
+        model_id: Optional[str] = None,
         base_url: Optional[str] = None,
         socket: Optional[str] = None,
         api_key: Optional[str] = None,
@@ -80,6 +81,8 @@ class LLM:
         Args:
             model: Model to serve in managed mode (passed to ``mlxcel serve -m``): a
                 HuggingFace repo id or a local checkpoint path.
+            model_id: Model id sent in inference requests. When supplied, skip model
+                discovery; this does not change whether the client spawns a server.
             base_url: Base URL of a running server for connect mode, e.g.
                 ``"http://localhost:8080/v1"`` (a missing ``/v1`` suffix is added).
             socket: Unix domain socket path. With ``model`` it is the bind path for the
@@ -126,8 +129,6 @@ class LLM:
         self._api_key = api_key
         timeout = timeout or DEFAULT_TIMEOUT
 
-        model_override = server_kwargs.pop("model", None)
-
         try:
             if not managed:
                 resolved_base = self._connect(base_url, socket, transport, timeout)
@@ -152,7 +153,7 @@ class LLM:
                 http_client=self._http_client,
             )
             self._base_url = resolved_base
-            self._model = model_override or self._discover_model()
+            self._model = self._discover_model() if model_id is None else model_id
         except BaseException:
             self.close()
             raise
@@ -232,7 +233,7 @@ class LLM:
 
     @property
     def model(self) -> str:
-        """The resolved model id, auto-discovered from ``/v1/models``."""
+        """The request model id, by default discovered from ``/v1/models``."""
         assert self._model is not None
         return self._model
 

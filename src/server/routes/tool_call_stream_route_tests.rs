@@ -68,8 +68,7 @@ fn app_generating(raw: &str) -> Router {
     ))
 }
 
-/// The `data:` payloads of an SSE response, with their `event:` names.
-async fn post_sse(app: Router, path: &str, body: Value) -> Vec<(Option<String>, Value)> {
+async fn post_bytes(app: Router, path: &str, body: Value) -> axum::body::Bytes {
     let request = Request::builder()
         .method(Method::POST)
         .uri(path)
@@ -77,10 +76,22 @@ async fn post_sse(app: Router, path: &str, body: Value) -> Vec<(Option<String>, 
         .body(Body::from(body.to_string()))
         .expect("request builds");
     let response = app.oneshot(request).await.expect("router responds");
-    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
         .expect("body collects");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{path}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    bytes
+}
+
+/// The `data:` payloads of an SSE response, with their `event:` names.
+async fn post_sse(app: Router, path: &str, body: Value) -> Vec<(Option<String>, Value)> {
+    let bytes = post_bytes(app, path, body).await;
     String::from_utf8_lossy(&bytes)
         .split("\n\n")
         .filter_map(|frame| {
@@ -117,6 +128,12 @@ async fn chat_stream(raw: &str, extra: Value) -> (BTreeMap<u64, ChatCall>, Optio
         body.extend(extra.clone());
     }
     let frames = post_sse(app_generating(raw), "/v1/chat/completions", body).await;
+    reconstruct_chat(&frames)
+}
+
+fn reconstruct_chat(
+    frames: &[(Option<String>, Value)],
+) -> (BTreeMap<u64, ChatCall>, Option<String>) {
     let mut calls: BTreeMap<u64, ChatCall> = BTreeMap::new();
     let mut finish_reason = None;
     for (_, chunk) in frames {
@@ -149,6 +166,82 @@ async fn chat_stream(raw: &str, extra: Value) -> (BTreeMap<u64, ChatCall>, Optio
         }
     }
     (calls, finish_reason)
+}
+
+const DISCARDED_DSML_SIBLING: &str = concat!(
+    r#"<｜DSML｜tool_calls><｜DSML｜invoke name="get_weather">"#,
+    r#"<｜DSML｜parameter name="x">1</｜DSML｜parameter>"#,
+    r#"<｜DSML｜parameter name="x">2</｜DSML｜parameter></｜DSML｜invoke>"#,
+    r#"<｜DSML｜invoke name="get_weather"><｜DSML｜parameter name="y">3</｜DSML｜parameter>"#,
+    "</｜DSML｜invoke></｜DSML｜tool_calls>",
+);
+
+#[tokio::test]
+async fn chat_keeps_valid_dsml_sibling_after_discarded_start() {
+    let (calls, finish_reason) = chat_stream(DISCARDED_DSML_SIBLING, json!({})).await;
+    assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(calls.len(), 2);
+    let speculative = &calls[&0];
+    let valid = &calls[&1];
+    assert_eq!(speculative.arguments, r#"{"x":1"#);
+    assert_eq!(valid.arguments, r#"{"y":3}"#);
+    assert_eq!(valid.name.as_deref(), Some("get_weather"));
+    assert!(speculative.id.is_some() && valid.id.is_some());
+    assert_ne!(speculative.id, valid.id);
+}
+
+#[tokio::test]
+async fn responses_keeps_valid_dsml_sibling_after_discarded_start() {
+    let body = json!({
+        "model": "tool-stream-test-model",
+        "stream": true,
+        "input": "weather?",
+        "tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object"}}]
+    });
+    let frames = post_sse(
+        app_generating(DISCARDED_DSML_SIBLING),
+        "/v1/responses",
+        body,
+    )
+    .await;
+    let (_, completed) = frames
+        .iter()
+        .find(|(_, data)| data["type"] == "response.completed")
+        .expect("completed response");
+    let calls: Vec<_> = completed["response"]["output"]
+        .as_array()
+        .expect("final items")
+        .iter()
+        .filter(|item| item["type"] == "function_call")
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["status"], "incomplete");
+    assert_eq!(calls[0]["arguments"], r#"{"x":1"#);
+    assert_eq!(calls[1]["status"], "completed");
+    assert_eq!(calls[1]["name"], "get_weather");
+    assert_eq!(calls[1]["arguments"], r#"{"y":3}"#);
+    assert_ne!(calls[0]["call_id"], calls[1]["call_id"]);
+    assert_ne!(calls[0]["id"], calls[1]["id"]);
+    for item in calls {
+        assert_eq!(item["name"], "get_weather");
+        let done = frames
+            .iter()
+            .find(|(_, e)| {
+                e["type"] == "response.output_item.done" && e["item"]["id"] == item["id"]
+            })
+            .expect("done item");
+        assert_eq!(&done.1["item"], item);
+        let arguments: String = frames
+            .iter()
+            .filter(|(_, e)| {
+                e["type"] == "response.function_call_arguments.delta"
+                    && e["item_id"] == item["id"]
+                    && e["output_index"] == done.1["output_index"]
+            })
+            .map(|(_, e)| e["delta"].as_str().unwrap())
+            .collect();
+        assert_eq!(arguments, item["arguments"].as_str().unwrap());
+    }
 }
 
 #[tokio::test]
@@ -340,3 +433,6 @@ async fn responses_completed_output_matches_the_streamed_items() {
         "{text:?}"
     );
 }
+
+#[path = "deepseek_v4_generation_route_tests.rs"]
+mod deepseek_v4_generation_route_tests;

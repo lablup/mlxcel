@@ -1,4 +1,4 @@
-import React, { act } from 'react';
+import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createRequire } from 'node:module';
 import { expect, it } from 'vitest';

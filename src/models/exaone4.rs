@@ -196,7 +196,7 @@ impl Attention {
     pub fn forward_batched_decode(
         &self,
         x: &MlxArray,
-        caches: &mut [&mut Cache],
+        caches: &mut [&mut LayerState],
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let b = shape[0];
@@ -221,10 +221,7 @@ impl Attention {
         let k = mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]);
         let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
 
-        let offsets: Vec<i32> = caches
-            .iter_mut()
-            .map(|c| c.as_interface().offset())
-            .collect();
+        let offsets: Vec<i32> = caches.iter().map(|c| c.offset()).collect();
 
         // Apply RoPE (local layers always, global layers only when no sliding window pattern)
         let (q, k) = if self.use_rope {
@@ -434,7 +431,7 @@ impl TransformerBlock {
     pub fn forward_batched_decode(
         &self,
         x: &MlxArray,
-        caches: &mut [&mut Cache],
+        caches: &mut [&mut LayerState],
     ) -> UniquePtr<MlxArray> {
         // Attention: norm output THEN add residual
         // Python: h = x + self.post_attention_layernorm(r)
@@ -526,26 +523,25 @@ impl CacheInterface for RotatingKVCache {
     }
 }
 
-pub enum Cache {
-    Standard(KVCache),
-    Rotating(RotatingKVCache),
-}
-
-impl Cache {
-    fn as_interface(&mut self) -> &mut dyn CacheInterface {
-        match self {
-            Cache::Standard(c) => c,
-            Cache::Rotating(c) => c,
-        }
-    }
-
-    fn visible_len(&self) -> usize {
-        match self {
-            Cache::Standard(c) => c.live_len().max(0) as usize,
-            Cache::Rotating(c) => c.visible_len().max(0) as usize,
-        }
+fn layer_state_as_interface(state: &mut LayerState) -> &mut dyn CacheInterface {
+    match state {
+        LayerState::Kv(c) => c,
+        LayerState::Rotating(c) => c,
+        other => panic!(
+            "EXAONE 4 forward over a {} layer: the layer state does not match layer_state_kinds()",
+            other.storage_name()
+        ),
     }
 }
+
+pub(crate) const EXAONE4_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec = LayerStateSnapshotSpec {
+    family: "exaone4",
+    label: "EXAONE 4",
+    encoding: LayerStateEncoding::Windowed {
+        standard: "standard",
+        rotating: "rotating",
+    },
+};
 
 // ExaOne4 Model.
 pub struct ExaOne4Model {
@@ -561,14 +557,28 @@ pub struct ExaOne4Model {
 }
 
 impl ExaOne4Model {
-    fn forward_batched_decode_with_caches(
+    fn layer_kinds(&self) -> Vec<LayerStateKind> {
+        self.layers
+            .iter()
+            .map(|layer| {
+                if layer.self_attn.is_local {
+                    LayerStateKind::sliding(self.sliding_cache_window)
+                } else {
+                    LayerStateKind::Full
+                }
+            })
+            .collect()
+    }
+
+    fn forward_batched_decode_with_state(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Vec<Cache>],
+        caches: &mut [&mut [LayerState]],
     ) -> UniquePtr<MlxArray> {
         let mut h = self.embed_tokens.forward(input_ids);
         for (index, layer) in self.layers.iter().enumerate() {
-            let mut rows: Vec<&mut Cache> = caches.iter_mut().map(|row| &mut row[index]).collect();
+            let mut rows: Vec<&mut LayerState> =
+                caches.iter_mut().map(|row| &mut row[index]).collect();
             h = layer.forward_batched_decode(&h, &mut rows);
         }
         let h = self.norm.forward(&h);
@@ -582,7 +592,7 @@ impl ExaOne4Model {
     pub fn forward(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Cache],
+        caches: &mut [LayerState],
         mask_local: Option<&MlxArray>,
         mask_global: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
@@ -594,7 +604,7 @@ impl ExaOne4Model {
     fn forward_rows(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Cache],
+        caches: &mut [LayerState],
         mask_local: Option<&MlxArray>,
         mask_global: Option<&MlxArray>,
         row: Option<usize>,
@@ -609,7 +619,7 @@ impl ExaOne4Model {
             } else {
                 mask_global
             };
-            h = layer.forward(&h, caches[i].as_interface(), mask);
+            h = layer.forward(&h, layer_state_as_interface(&mut caches[i]), mask);
         }
         let h = mlxcel_core::generate::select_row(h, row);
 
@@ -625,30 +635,24 @@ impl ExaOne4Model {
     }
 
     /// Create KV caches for all layers (local = RotatingKVCache, global = KVCache)
-    pub fn make_caches(&self) -> Vec<Cache> {
+    pub fn make_caches(&self) -> Vec<LayerState> {
         self.make_caches_with_modes(None)
     }
 
     /// [`Self::make_caches`] with every layer stored in its resolved KV cache
     /// mode; `None` keeps all layers FP16.
-    pub(crate) fn make_caches_with_modes(&self, modes: Option<&KvCacheLayerModes>) -> Vec<Cache> {
-        self.layers
-            .iter()
-            .enumerate()
-            .map(|(layer_idx, layer)| {
-                if layer.self_attn.is_local {
-                    let window = self.sliding_cache_window;
-                    let mode = modes.map_or(KVCacheMode::Fp16, |modes| {
-                        modes.rotating_mode_for_layer(layer_idx, window)
-                    });
-                    Cache::Rotating(RotatingKVCache::new_with_mode(window, mode))
-                } else {
-                    let mode =
-                        modes.map_or(KVCacheMode::Fp16, |modes| modes.mode_for_layer(layer_idx));
-                    Cache::Standard(KVCache::new_with_mode(mode))
-                }
-            })
-            .collect()
+    pub(crate) fn make_caches_with_modes(
+        &self,
+        modes: Option<&KvCacheLayerModes>,
+    ) -> Vec<LayerState> {
+        match modes {
+            Some(modes) => modes.build_layer_state(&self.layer_kinds()),
+            None => self
+                .layer_kinds()
+                .into_iter()
+                .map(|kind| LayerState::new(&kind, KVCacheMode::Fp16))
+                .collect(),
+        }
     }
 
     /// Load model from directory
@@ -810,18 +814,22 @@ fn compute_rope_freqs(args: &ModelArgs) -> Option<UniquePtr<MlxArray>> {
 }
 
 // LanguageModel trait implementation.
-use crate::models::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
-use mlxcel_core::cache::LayerStateKind;
-use mlxcel_core::cache::{
-    KVCacheMode, KvAttention, SequenceId, SequenceStateLayout, attend_batched_rows,
+use crate::models::model_owned::{
+    KvCacheLayerModes, forward_scheduler_owned_anonymous_batch, refuse_scheduler_owned_sequence_id,
+    trim_fallback_layer_state, validate_layer_state_forward,
 };
-use mlxcel_core::generate::{BatchedDecodeKind, route_batched_decode_with_ids};
+use mlxcel_core::cache::{
+    KVCacheMode, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
+    LayerStateSnapshotSpec, SequenceId, attend_batched_rows,
+};
+use mlxcel_core::generate::BatchedDecodeKind;
+use std::cell::RefCell;
 
 impl ExaOne4Model {
     pub fn forward_with_caches(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Cache],
+        caches: &mut [LayerState],
     ) -> UniquePtr<MlxArray> {
         self.forward_rows_with_caches(input_ids, caches, None)
     }
@@ -830,7 +838,7 @@ impl ExaOne4Model {
     fn forward_rows_with_caches(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Cache],
+        caches: &mut [LayerState],
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(input_ids);
@@ -848,8 +856,8 @@ impl ExaOne4Model {
             .position(|l| !l.self_attn.is_local)
             .unwrap_or(0);
 
-        let local_offset = caches[local_idx].as_interface().offset();
-        let global_offset = caches[global_idx].as_interface().offset();
+        let local_offset = caches[local_idx].offset();
+        let global_offset = caches[global_idx].offset();
 
         // Create masks (cast to bfloat16 to match model weights dtype for
         // SDPA). Each is `None` for a decode row and where a single row can
@@ -894,62 +902,31 @@ impl ExaOne4Model {
     }
 }
 
-/// Wrapper for ExaOne4Model that implements LanguageModel trait
-/// Uses internal cache management for sliding window attention
+/// Wrapper for ExaOne4Model that implements LanguageModel trait.
+/// Per-sequence sliding/full cache state is scheduler-owned (ADR 0010, #3325).
 pub struct ExaOne4Wrapper {
     model: ExaOne4Model,
-    sequence_state: ModelOwnedSequenceState<Cache>,
+    fallback: RefCell<Vec<LayerState>>,
     kv_cache_layer_modes: KvCacheLayerModes,
 }
 
 impl ExaOne4Wrapper {
-    #[cfg(test)]
-    pub(crate) fn sequence_offsets(&self, id: SequenceId) -> Vec<i32> {
-        self.sequence_state
-            .with_sequence_state_ref(id, |caches| {
-                caches
-                    .iter()
-                    .map(|cache| match cache {
-                        Cache::Standard(c) => c.offset,
-                        Cache::Rotating(c) => c.offset,
-                    })
-                    .collect()
-            })
-            .expect("test sequence exists")
-    }
-
-    #[cfg(test)]
-    pub(crate) fn sequence_kv_modes(&self, id: SequenceId) -> Vec<KVCacheMode> {
-        self.sequence_state
-            .with_sequence_state_ref(id, |caches| {
-                caches
-                    .iter()
-                    .map(|cache| match cache {
-                        Cache::Standard(c) => c.mode,
-                        Cache::Rotating(c) => c.mode,
-                    })
-                    .collect()
-            })
-            .expect("test sequence exists")
-    }
-
     pub fn new(model: ExaOne4Model) -> Self {
-        let caches = model.make_caches();
+        let fallback = RefCell::new(model.make_caches());
         Self {
             model,
-            sequence_state: ModelOwnedSequenceState::new(caches),
+            fallback,
             kv_cache_layer_modes: KvCacheLayerModes::new(),
         }
     }
 
-    /// Fresh caches in the KV cache modes the server or CLI injected.
-    fn fresh_caches(&self) -> Vec<Cache> {
+    fn fresh_state(&self) -> Vec<LayerState> {
         self.model
             .make_caches_with_modes(Some(&self.kv_cache_layer_modes))
     }
 
     pub fn reset_caches(&self) {
-        self.sequence_state.replace_internal(self.fresh_caches());
+        *self.fallback.borrow_mut() = self.fresh_state();
     }
 }
 
@@ -960,22 +937,70 @@ impl mlxcel_core::generate::LanguageModel for ExaOne4Wrapper {
         _caches: &mut [mlxcel_core::layers::KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_sequence_state(None, |caches| {
-            self.model.forward_with_caches(input_ids, caches)
-        })
+        let mut state = self.fallback.borrow_mut();
+        self.model.forward_with_caches(input_ids, &mut state)
     }
 
     fn make_caches(&self) -> Vec<mlxcel_core::layers::KVCache> {
-        // Reset internal caches
         self.reset_caches();
-        // Return dummy caches (won't be used - internal caches are used instead)
-        (0..self.model.layers.len())
-            .map(|_| mlxcel_core::layers::KVCache::new())
-            .collect()
+        Vec::new()
     }
 
     fn num_layers(&self) -> usize {
         self.model.layers.len()
+    }
+
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(self.model.layer_kinds())
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(self.fresh_state())
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(EXAONE4_LAYER_STATE_SNAPSHOT)
+    }
+
+    fn forward_layer_state(
+        &self,
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape =
+            validate_layer_state_forward("EXAONE 4", self.model.layers.len(), request, rows)?;
+        if let [state] = rows {
+            return Ok(self.model.forward_rows_with_caches(
+                request.input_ids,
+                state,
+                request.last_pos,
+            ));
+        }
+        if shape[1] != 1 || request.mask.is_some() {
+            if request.input_embeddings.is_some() || request.last_pos.is_some() {
+                return Err(
+                    "EXAONE 4 forward: a multi-row batch takes token ids and returns every position"
+                        .to_string(),
+                );
+            }
+            let mut result: Option<UniquePtr<MlxArray>> = None;
+            for (row_idx, state) in rows.iter_mut().enumerate() {
+                let input = mlxcel_core::slice(
+                    request.input_ids,
+                    &[row_idx as i32, 0],
+                    &[row_idx as i32 + 1, shape[1]],
+                );
+                let logits = self.model.forward_with_caches(&input, state);
+                result = Some(match result {
+                    Some(acc) => mlxcel_core::concatenate(&acc, &logits, 0),
+                    None => logits,
+                });
+            }
+            return result.ok_or_else(|| "EXAONE 4 forward: empty batch".to_string());
+        }
+        Ok(self
+            .model
+            .forward_batched_decode_with_state(request.input_ids, rows))
     }
 
     fn set_kv_cache_layer_modes(&self, modes: Vec<KVCacheMode>) {
@@ -1004,22 +1029,28 @@ impl mlxcel_core::generate::LanguageModel for ExaOne4Wrapper {
     fn supports_batching(&self) -> bool {
         true
     }
+
     fn supports_padded_prefill(&self) -> bool {
-        false
+        self.kv_cache_layer_modes
+            .supports_padded_prefill(&self.model.layer_kinds())
     }
+
+    fn trim_state(&self, seq: Option<SequenceId>, excess: i32) -> Result<(), String> {
+        trim_fallback_layer_state("EXAONE 4", &self.fallback, seq, excess)
+    }
+
+    fn supports_snapshot_reuse(&self) -> bool {
+        true
+    }
+
+    fn reset_runtime_state(&self) {
+        self.reset_caches();
+    }
+
     fn batched_decode_kind(&self) -> BatchedDecodeKind {
         BatchedDecodeKind::Native
     }
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.model.layers.len())
-    }
-    fn prepare_sequence_state(&self, seq_id: SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, self.fresh_caches());
-    }
-    fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
-    }
+
     fn forward_with_sequence_id(
         &self,
         input_ids: &MlxArray,
@@ -1027,12 +1058,13 @@ impl mlxcel_core::generate::LanguageModel for ExaOne4Wrapper {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.fresh_caches(),
-            |caches| self.model.forward_with_caches(input_ids, caches),
-        )
+        if let Some(seq_id) = seq_id {
+            refuse_scheduler_owned_sequence_id("EXAONE 4", seq_id);
+        }
+        let mut state = self.fallback.borrow_mut();
+        self.model.forward_with_caches(input_ids, &mut state)
     }
+
     fn last_row_logits(
         &self,
         input_ids: &MlxArray,
@@ -1042,37 +1074,27 @@ impl mlxcel_core::generate::LanguageModel for ExaOne4Wrapper {
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
+        if let Some(seq_id) = seq_id {
+            refuse_scheduler_owned_sequence_id("EXAONE 4", seq_id);
+        }
         // No embeddings path: decline so the default keeps its behavior.
         if input_embeddings.is_some() {
             return None;
         }
-        Some(self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.fresh_caches(),
-            |caches| {
-                self.model
-                    .forward_rows_with_caches(input_ids, caches, Some(last_pos))
-            },
-        ))
+        let mut state = self.fallback.borrow_mut();
+        Some(
+            self.model
+                .forward_rows_with_caches(input_ids, &mut state, Some(last_pos)),
+        )
     }
-    fn sync_sequence_storage(
-        &self,
-        seq_id: SequenceId,
-        cache_pool: &mut mlxcel_core::cache::CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_existing_sequence_state(seq_id, |caches| {
-                let visible_lens: Vec<_> = caches.iter().map(Cache::visible_len).collect();
-                cache_pool.sync_paged_state_with_lengths(seq_id, &visible_lens)
-            })?
-    }
+
     fn forward_batched(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [&mut [KVCache]],
+        batch_caches: &mut [&mut [KVCache]],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.forward_batched_with_ids(input_ids, None, caches, mask)
+        forward_scheduler_owned_anonymous_batch(self, "EXAONE 4", input_ids, batch_caches, mask)
     }
 
     fn forward_batched_with_ids(
@@ -1082,67 +1104,13 @@ impl mlxcel_core::generate::LanguageModel for ExaOne4Wrapper {
         batch_caches: &mut [&mut [KVCache]],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input_ids);
-        assert_eq!(
-            shape.len(),
-            2,
-            "exaone4 batched decode expects rank-2 input ids"
-        );
-        assert_eq!(
-            shape[0] as usize,
-            batch_caches.len(),
-            "exaone4 input batch must match cache rows"
-        );
-        if let Some(ids) = seq_ids {
-            assert_eq!(
-                ids.len(),
-                batch_caches.len(),
-                "exaone4 requires one sequence id per row"
-            );
+        if let Some(&seq_id) = seq_ids.and_then(|ids| ids.first()) {
+            refuse_scheduler_owned_sequence_id("EXAONE 4", seq_id);
         }
-        route_batched_decode_with_ids(self, input_ids, seq_ids, batch_caches, |batch_caches| {
-            let ids = seq_ids.expect("exaone4 model-owned batched decode requires sequence ids");
-            if shape[1] != 1 || mask.is_some() {
-                self.sequence_state
-                    .validate_sequence_states(ids)
-                    .unwrap_or_else(|err| panic!("exaone4 batched decode: {err}"));
-                let mut outputs = batch_caches.iter_mut().enumerate().map(|(row, caches)| {
-                    let input = mlxcel_core::slice(
-                        input_ids,
-                        &[row as i32, 0],
-                        &[row as i32 + 1, shape[1]],
-                    );
-                    self.forward_with_sequence_id(&input, Some(ids[row]), caches, mask)
-                });
-                let first = outputs.next().expect("nonempty batch");
-                return outputs.fold(first, |out, next| mlxcel_core::concatenate(&out, &next, 0));
-            }
-            self.sequence_state
-                .with_batched_sequence_states(ids, |caches| {
-                    self.model
-                        .forward_batched_decode_with_caches(input_ids, caches)
-                })
-                .unwrap_or_else(|err| panic!("exaone4 batched decode: {err}"))
-        })
+        self.forward_batched(input_ids, batch_caches, mask)
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
         vec![361] // ExaOne4 EOS token: [|endofturn|]
-    }
-}
-
-impl KvAttention for Cache {
-    fn attend(
-        &mut self,
-        q: &MlxArray,
-        k: UniquePtr<MlxArray>,
-        v: UniquePtr<MlxArray>,
-        scale: f32,
-        mask: Option<&MlxArray>,
-    ) -> UniquePtr<MlxArray> {
-        match self {
-            Self::Standard(c) => c.attend(q, k, v, scale, mask),
-            Self::Rotating(c) => c.attend(q, k, v, scale, mask),
-        }
     }
 }

@@ -113,13 +113,18 @@
 //! `std::terminate` at the first forward pass, not a Rust error, so a check that
 //! happens at the first forward pass is not a check.
 
-use mlxcel_core::cache::{CachePool, KVCacheMode, SequenceId, SequenceStateLayout};
-use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode_with_ids};
+use mlxcel_core::cache::{
+    KVCacheMode, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
+    LayerStateSnapshotSpec, RecurrentState, SequenceId,
+};
+use mlxcel_core::dtype;
+use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{PrefillAttention, prefill_causal_mask, slice_axis};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -127,8 +132,11 @@ use crate::models::bailing_moe::{
     BailingMoeGate, BailingMoeMLP, BailingMoeSparseBlock, ScoreFunction, router_prefix,
 };
 use crate::models::gpt2::{dim_eq, validate_embedding_table};
-use crate::models::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
-use crate::models::switch_layers::SwitchGLU;
+use crate::models::model_owned::KvCacheLayerModes;
+use crate::models::switch_layers::{GroupMaskFill, SwitchGLU};
+
+/// The GLA linear-attention tensor slot of a recurrent layer, in snapshot order.
+const BAILING_LINEAR_SLOTS: [&str; 1] = ["state"];
 
 /// Chunk length for [`gla_chunked`].
 ///
@@ -944,6 +952,9 @@ impl ModelArgs {
 /// are reproduced exactly; the fallback is unreachable on
 /// `Ring-mini-linear-2.0` (16 heads) and is the only part of this function a
 /// real checkpoint does not exercise.
+///
+/// Used by: [`layer_decay`] (`bailing_moe_linear`), [`layer_decay_unshifted`]
+/// (`bailing_hybrid`).
 pub fn alibi_slopes(n: usize) -> Vec<f32> {
     fn power_of_2_slopes(n: usize) -> Vec<f32> {
         let ratio = 2f64.powf(-(2f64.powf(-((n as f64).log2() - 3.0))));
@@ -975,10 +986,43 @@ pub fn alibi_slopes(n: usize) -> Vec<f32> {
 /// decays. Layer 0 and layer 1 share the same factor (the `max(0, ...)` clamps
 /// both to 0), and the last layer's factor is `1e-5`, a decay of essentially
 /// zero retention.
+///
+/// Used by: `bailing_moe_linear::LinearAttention`.
 pub fn layer_decay(num_heads: usize, layer_idx: usize, num_hidden_layers: usize) -> Vec<f32> {
     let denom = num_hidden_layers.max(2) - 1;
     let layer_pos = layer_idx.saturating_sub(1);
     let layer_factor = 1.0 - (layer_pos as f64 / denom as f64) + 1e-5;
+    alibi_slopes(num_heads)
+        .into_iter()
+        .map(|s| (-(s as f64) * layer_factor) as f32)
+        .collect()
+}
+
+/// The per-head decay exponent `g` for one linear layer of a stack that does
+/// **not** shift its schedule, upstream `bailing_hybrid`'s
+/// `LinearAttention._get_slopes` tail.
+///
+/// ```text
+/// layer_factor = 1 - layer_idx / max(1, num_hidden_layers - 1) + 1e-5
+/// g            = -slopes * layer_factor
+/// ```
+///
+/// The only difference from [`layer_decay`] is the missing
+/// `max(0, layer_idx - 1)` clamp. Reusing [`layer_decay`] here would shift
+/// every layer's decay one position toward the first layer, so layer 0 and
+/// layer 1 would share a factor (as they do on Ring) and every later layer
+/// would decay slower than the reference. Nothing in the checkpoint
+/// contradicts it: the decay comes from no tensor at all, and the model still
+/// decodes fluent text.
+///
+/// Used by: `bailing_hybrid::HybridLinearAttention`.
+pub fn layer_decay_unshifted(
+    num_heads: usize,
+    layer_idx: usize,
+    num_hidden_layers: usize,
+) -> Vec<f32> {
+    let denom = num_hidden_layers.max(2) - 1;
+    let layer_factor = 1.0 - (layer_idx as f64 / denom as f64) + 1e-5;
     alibi_slopes(num_heads)
         .into_iter()
         .map(|s| (-(s as f64) * layer_factor) as f32)
@@ -996,6 +1040,14 @@ pub fn layer_decay(num_heads: usize, layer_idx: usize, num_hidden_layers: usize)
 /// This is the decode path. It is separate from [`gla_chunked`] only because a
 /// chunk of length one costs about twice the ops for the same arithmetic, and
 /// decode runs it once per layer per token.
+///
+/// The caller chooses the state dtype: `bailing_moe_linear` carries it in the
+/// activation dtype, `bailing_hybrid` in float32 (upstream
+/// `recurrent_gla` initializes `h` in `mx.float32`), which makes `exp_g` a
+/// float32 tensor there.
+///
+/// Used by: `bailing_moe_linear::LinearAttention`, `bailing_hybrid`
+/// (`HybridLinearAttention`), through [`gla_sequential`].
 pub fn gla_step(
     q: &MlxArray,
     k: &MlxArray,
@@ -1033,6 +1085,10 @@ pub fn gla_step(
 ///
 /// The per-step outputs are joined with one `stack` rather than a chain of
 /// `concatenate` calls, which would copy the whole prefix `L` times.
+///
+/// Used by: `bailing_moe_linear::LinearAttention`, `bailing_hybrid`
+/// (`HybridLinearAttention`, which passes a float32 `exp_g` and state and casts
+/// the returned output back to the query dtype).
 pub fn gla_sequential(
     q: &MlxArray,
     k: &MlxArray,
@@ -1162,6 +1218,13 @@ pub(crate) fn chunked_prefill_enabled_from(value: Option<&str>) -> bool {
 
 /// See [`chunked_prefill_enabled`] for when this runs and why it is the
 /// default.
+///
+/// The state dtype follows `state`: absent, it is whatever `k^T v` produces in
+/// the activation dtype; `bailing_hybrid` passes a float32 state so the carry
+/// stays float32, matching upstream's `h = zeros(..., float32)`.
+///
+/// Used by: `bailing_moe_linear::LinearAttention`, `bailing_hybrid`
+/// (`HybridLinearAttention`).
 pub fn gla_chunked(
     q: &MlxArray,
     k: &MlxArray,
@@ -1267,6 +1330,9 @@ pub fn gla_chunked(
 /// **without** a weight, flattens back, and only then multiplies by the
 /// full-width weight. A plain RMSNorm over the whole axis is a different
 /// function whenever `groups > 1`, and produces finite output either way.
+///
+/// Used by: `bailing_moe_linear::LinearAttention`,
+/// `bailing_hybrid::HybridLinearAttention` (`g_norm`).
 pub struct GroupRMSNorm {
     pub weight: UniquePtr<MlxArray>,
     /// A ones vector of the per-group width. `fast_rms_norm` takes a weight
@@ -1553,6 +1619,9 @@ impl mlxcel_core::batched_decode::SplitAttention for Attention {
 /// `state` is `[B, H, head_dim, head_dim]`, absent until the first token. The
 /// offset is tracked so a restored snapshot and the model's own bookkeeping
 /// agree; RoPE on this path reads the *global* layers' offset, not this one.
+///
+/// Used by: `bailing_moe_linear::BailingLinearCache`,
+/// `bailing_hybrid::BailingHybridModel` (whose state is float32).
 pub struct LinearAttentionCache {
     pub state: Option<UniquePtr<MlxArray>>,
     pub offset: i32,
@@ -1575,6 +1644,10 @@ impl Default for LinearAttentionCache {
 
 /// Per-layer cache: a KV cache on the global layers, a recurrent state on the
 /// linear ones.
+///
+/// Used by: `bailing_moe_linear::BailingMoeLinearModel`,
+/// `bailing_hybrid::BailingHybridModel` (the MLA layers store a
+/// `(kv_latent, k_pe)` pair in the `KVCache`).
 pub enum BailingLinearCache {
     Attention(KVCache),
     Linear(LinearAttentionCache),
@@ -1588,7 +1661,7 @@ impl BailingLinearCache {
         }
     }
 
-    fn snapshot_into(
+    pub(crate) fn snapshot_into(
         &self,
         snapshot: &mut mlxcel_core::generate::ModelStateSnapshot,
         prefix: &str,
@@ -1608,7 +1681,7 @@ impl BailingLinearCache {
         }
     }
 
-    fn restore_from(
+    pub(crate) fn restore_from(
         &mut self,
         snapshot: &mlxcel_core::generate::ModelStateSnapshot,
         prefix: &str,
@@ -1936,6 +2009,7 @@ fn load_gate(
         routed_scaling_factor: args.routed_scaling_factor,
         norm_topk_prob: args.norm_topk_prob,
         score_function: args.score_function(),
+        group_mask_fill: GroupMaskFill::Zero,
     })
 }
 
@@ -2025,6 +2099,37 @@ impl DecoderLayer {
         };
         let h = mlxcel_core::add(x, &attn_out);
 
+        let normed = self.post_attention_layernorm.forward(&h);
+        let mlp_out = self.mlp.forward(&normed);
+        mlxcel_core::add(&h, &mlp_out)
+    }
+
+    fn forward_layer_state(
+        &self,
+        x: &MlxArray,
+        state: &mut LayerState,
+        mask: Option<&MlxArray>,
+        offset: i32,
+    ) -> UniquePtr<MlxArray> {
+        let normed = self.input_layernorm.forward(x);
+        let attn_out = match (&self.attention, state) {
+            (AttentionKind::Full(attn), LayerState::Kv(kv)) => attn.forward(&normed, kv, mask),
+            (AttentionKind::Linear(attn), LayerState::Recurrent(rec)) => {
+                let mut cache = LinearAttentionCache {
+                    state: rec.take(BAILING_LINEAR_SLOTS[0]),
+                    offset: rec.offset,
+                };
+                let out = attn.forward(&normed, &mut cache, offset);
+                rec.put(BAILING_LINEAR_SLOTS[0], cache.state);
+                rec.offset = cache.offset;
+                out
+            }
+            (_, other) => panic!(
+                "BailingMoeLinear layer state mismatch: got {} storage",
+                other.storage_name()
+            ),
+        };
+        let h = mlxcel_core::add(x, &attn_out);
         let normed = self.post_attention_layernorm.forward(&h);
         let mlp_out = self.mlp.forward(&normed);
         mlxcel_core::add(&h, &mlp_out)
@@ -2509,11 +2614,10 @@ pub struct BailingMoeLinearModel {
     /// non-empty stack.
     global_layer_index: Option<usize>,
     eos_token_ids: Vec<i32>,
-    /// The linear layers hold a recurrent state and the global ones a KV cache,
-    /// which does not fit the trait's homogeneous `&mut [KVCache]`. The model
-    /// owns the heterogeneous cache here and persists it across forward calls;
-    /// recreating it per call would make decode stateless.
-    sequence_state: ModelOwnedSequenceState<BailingLinearCache>,
+    /// Mixed layer state of the id-less single-sequence run (bare `forward`,
+    /// CLI and benchmarks). A scheduler sequence's state is the layer state its
+    /// pool entry holds (issue #3327).
+    fallback: RefCell<Vec<LayerState>>,
     kv_cache_layer_modes: KvCacheLayerModes,
 }
 
@@ -2573,44 +2677,102 @@ impl BailingMoeLinearModel {
         }
     }
 
-    fn validate_batch_cache_layout(&self, rows: &[Vec<BailingLinearCache>]) {
-        for (row_idx, row) in rows.iter().enumerate() {
-            assert_eq!(
-                row.len(),
-                self.layers.len(),
-                "BailingMoeLinear batched decode cache count mismatch for row {row_idx}"
-            );
-            for (layer_idx, (cache, layer)) in row.iter().zip(&self.layers).enumerate() {
-                assert!(
-                    matches!(
-                        (cache, layer.is_global()),
-                        (BailingLinearCache::Attention(_), true)
-                            | (BailingLinearCache::Linear(_), false)
-                    ),
-                    "BailingMoeLinear batched decode cache kind mismatch for row {row_idx}, layer {layer_idx}"
-                );
-            }
+    fn layer_kind(is_global: bool) -> LayerStateKind {
+        if is_global {
+            LayerStateKind::Full
+        } else {
+            LayerStateKind::Recurrent
         }
     }
 
-    fn batch_states_uniform(&self, rows: &[Vec<BailingLinearCache>]) -> bool {
+    fn make_layer_states(&self) -> Vec<LayerState> {
+        self.layers
+            .iter()
+            .enumerate()
+            .map(|(layer_idx, layer)| {
+                if layer.is_global() {
+                    LayerState::Kv(KVCache::new_with_mode(
+                        self.kv_cache_layer_modes.mode_for_layer(layer_idx),
+                    ))
+                } else {
+                    LayerState::Recurrent(RecurrentState::with_slots(&BAILING_LINEAR_SLOTS))
+                }
+            })
+            .collect()
+    }
+
+    fn check_state_row(&self, row_idx: usize, row: &[LayerState]) -> Result<(), String> {
+        if row.len() != self.layers.len() {
+            return Err(format!(
+                "BailingMoeLinear forward: row {row_idx} holds {} layers, model has {}",
+                row.len(),
+                self.layers.len()
+            ));
+        }
+        for (layer_idx, (state, layer)) in row.iter().zip(&self.layers).enumerate() {
+            let expected = Self::layer_kind(layer.is_global());
+            if !state.matches_kind(&expected) {
+                return Err(format!(
+                    "BailingMoeLinear forward: row {row_idx}, layer {layer_idx} holds {} storage, expected {expected:?}",
+                    state.storage_name()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn forward_positions_layer_state(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [LayerState],
+        mask: Option<&MlxArray>,
+        row: Option<usize>,
+    ) -> UniquePtr<MlxArray> {
+        let offset = self
+            .global_layer_index
+            .and_then(|idx| caches.get(idx))
+            .map(LayerState::offset)
+            .or_else(|| caches.first().map(LayerState::offset))
+            .unwrap_or(0);
+
+        let seq_len = mlxcel_core::array_shape(input_ids)[1];
+        let computed_mask = if mask.is_none() {
+            self.global_attention().and_then(|attention| {
+                let batch = mlxcel_core::array_shape(input_ids)[0];
+                let dtype = mlxcel_core::array_dtype(&self.norm.weight);
+                prefill_causal_mask(seq_len, offset, batch, attention, dtype)
+            })
+        } else {
+            None
+        };
+        let active_mask = mask.or(computed_mask.as_deref());
+
+        let mut h = self.word_embeddings.forward(input_ids);
+        for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
+            h = layer.forward_layer_state(&h, cache, active_mask, offset);
+        }
+        let h = mlxcel_core::generate::select_row(h, row);
+        let h = self.norm.forward(&h);
+        match &self.lm_head {
+            Some(head) => head.forward(&h),
+            None => self.word_embeddings.as_linear(&h),
+        }
+    }
+
+    fn batch_states_uniform(&self, rows: &[&mut [LayerState]]) -> bool {
         self.layers.iter().enumerate().all(|(layer_idx, layer)| {
             if layer.is_global() {
                 true
             } else {
                 let linear: Vec<_> = rows
                     .iter()
-                    .map(|row| match &row[layer_idx] {
-                        BailingLinearCache::Linear(cache) => cache,
-                        BailingLinearCache::Attention(_) => unreachable!("preflighted cache type"),
+                    .map(|row| {
+                        row[layer_idx]
+                            .as_recurrent()
+                            .expect("preflighted recurrent layer state")
                     })
                     .collect();
-                super::recurrent_batch::optional_rows_uniform(
-                    &linear
-                        .iter()
-                        .map(|state| state.state.as_deref())
-                        .collect::<Vec<_>>(),
-                )
+                super::recurrent_batch::recurrent_slots_uniform(&linear, &BAILING_LINEAR_SLOTS)
             }
         })
     }
@@ -2618,7 +2780,7 @@ impl BailingMoeLinearModel {
     fn forward_rows_with_states(
         &self,
         input_ids: &MlxArray,
-        rows: &mut [Vec<BailingLinearCache>],
+        rows: &mut [&mut [LayerState]],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(input_ids);
@@ -2628,7 +2790,7 @@ impl BailingMoeLinearModel {
             .map(|(row, state)| {
                 let input =
                     mlxcel_core::slice(input_ids, &[row as i32, 0], &[row as i32 + 1, shape[1]]);
-                self.forward(&input, state, mask)
+                self.forward_positions_layer_state(&input, state, mask, None)
             })
             .collect();
         mlxcel_core::concatenate_many(
@@ -2637,10 +2799,10 @@ impl BailingMoeLinearModel {
         )
     }
 
-    fn forward_batched_decode_with_caches(
+    fn forward_batched_decode_with_layer_states(
         &self,
         input_ids: &MlxArray,
-        rows: &mut [Vec<BailingLinearCache>],
+        rows: &mut [&mut [LayerState]],
     ) -> UniquePtr<MlxArray> {
         if !self.batch_states_uniform(rows) {
             return self.forward_rows_with_states(input_ids, rows, None);
@@ -2650,8 +2812,8 @@ impl BailingMoeLinearModel {
             .map(|row| {
                 self.global_layer_index
                     .and_then(|idx| row.get(idx))
-                    .map(BailingLinearCache::offset)
-                    .or_else(|| row.first().map(BailingLinearCache::offset))
+                    .map(LayerState::offset)
+                    .or_else(|| row.first().map(LayerState::offset))
                     .unwrap_or(0)
             })
             .collect();
@@ -2663,9 +2825,10 @@ impl BailingMoeLinearModel {
                 AttentionKind::Full(attn) => {
                     let mut caches: Vec<_> = rows
                         .iter_mut()
-                        .map(|row| match &mut row[layer_idx] {
-                            BailingLinearCache::Attention(cache) => cache,
-                            BailingLinearCache::Linear(_) => unreachable!("preflighted cache type"),
+                        .map(|row| {
+                            row[layer_idx]
+                                .as_kv_mut()
+                                .expect("preflighted attention layer state")
                         })
                         .collect();
                     attn.forward_batched_decode(&normed, &mut caches, layer_idx)
@@ -2673,20 +2836,17 @@ impl BailingMoeLinearModel {
                 AttentionKind::Linear(attn) => {
                     let states: Vec<_> = rows
                         .iter()
-                        .map(|row| match &row[layer_idx] {
-                            BailingLinearCache::Linear(cache) => cache,
-                            BailingLinearCache::Attention(_) => {
-                                unreachable!("preflighted cache type")
-                            }
+                        .map(|row| {
+                            row[layer_idx]
+                                .as_recurrent()
+                                .expect("preflighted recurrent layer state")
                         })
                         .collect();
-                    let previous_offsets: Vec<_> =
-                        states.iter().map(|state| state.offset).collect();
                     let mut stacked = LinearAttentionCache {
                         state: super::recurrent_batch::stack_optional_rows(
                             &states
                                 .iter()
-                                .map(|state| state.state.as_deref())
+                                .map(|state| state.get(BAILING_LINEAR_SLOTS[0]))
                                 .collect::<Vec<_>>(),
                         )
                         .into_option(),
@@ -2705,11 +2865,12 @@ impl BailingMoeLinearModel {
                             .collect::<Vec<_>>(),
                         None => (0..batch).map(|_| None).collect(),
                     };
-                    for ((row, state), offset) in rows.iter_mut().zip(split).zip(previous_offsets) {
-                        row[layer_idx] = BailingLinearCache::Linear(LinearAttentionCache {
-                            state,
-                            offset: offset + 1,
-                        });
+                    for (row, state) in rows.iter_mut().zip(split) {
+                        let rec = row[layer_idx]
+                            .as_recurrent_mut()
+                            .expect("preflighted recurrent layer state");
+                        rec.put(BAILING_LINEAR_SLOTS[0], state);
+                        rec.offset += 1;
                     }
                     output
                 }
@@ -2727,61 +2888,44 @@ impl BailingMoeLinearModel {
         }
     }
 
-    fn make_internal_caches(&self) -> Vec<BailingLinearCache> {
-        self.layers
-            .iter()
-            .enumerate()
-            .map(|(layer_idx, layer)| {
-                if layer.is_global() {
-                    BailingLinearCache::Attention(KVCache::new_with_mode(
-                        self.kv_cache_layer_modes.mode_for_layer(layer_idx),
-                    ))
-                } else {
-                    BailingLinearCache::Linear(LinearAttentionCache::new())
-                }
-            })
-            .collect()
+    fn refuse_sequence_id(seq_id: SequenceId) -> ! {
+        panic!(
+            "Bailing MoE Linear state is scheduler-owned: sequence {seq_id} must be forwarded \
+             through forward_layer_state with its pool layer state"
+        )
     }
 
-    /// Shared forward that routes through the model-owned heterogeneous cache.
-    ///
-    /// `seq_id = None` uses the fallback cache (offline CLI / benchmark), reset
-    /// on prefill so a new prompt does not inherit stale state. `Some(id)` uses
-    /// the scheduler's per-sequence state so concurrent server requests stay
-    /// isolated.
-    /// The single-sequence forward against the model-owned caches of
-    /// `seq_id`, projecting every position (`row == None`) or only position
-    /// `row` (`[B, 1, vocab]`, the prefill's sampled row, #3070).
     fn forward_for_sequence(
         &self,
         input: &MlxArray,
         seq_id: Option<SequenceId>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
-        let seq_len = mlxcel_core::array_shape(input)[1];
-        if seq_id.is_none() && seq_len > 1 {
-            self.sequence_state
-                .replace_internal(self.make_internal_caches());
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
         }
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_internal_caches(),
-            |caches| {
-                // One row: MLX's causal mode instead of the array where MLX
-                // fuses it (#3072). The hidden state takes the norm's dtype.
-                let mask = self.global_attention().and_then(|attention| {
-                    let offset = self
-                        .global_layer_index
-                        .and_then(|idx| caches.get(idx))
-                        .map(BailingLinearCache::offset)
-                        .unwrap_or(0);
-                    let batch = mlxcel_core::array_shape(input)[0];
-                    let dtype = mlxcel_core::array_dtype(&self.norm.weight);
-                    prefill_causal_mask(seq_len, offset, batch, attention, dtype)
-                });
-                self.forward_positions(input, caches, mask.as_deref(), row)
-            },
-        )
+        let seq_len = mlxcel_core::array_shape(input)[1];
+        let mut caches = self.fallback.borrow_mut();
+        if seq_len > 1 {
+            *caches = self.make_layer_states();
+        }
+        self.forward_positions_layer_state(input, &mut caches, None, row)
+    }
+
+    fn forward_batched_rows_sequential(
+        &self,
+        input_ids: &MlxArray,
+        batch_caches: &mut [&mut [KVCache]],
+    ) -> UniquePtr<MlxArray> {
+        let shape = mlxcel_core::array_shape(input_ids);
+        let input_0 = mlxcel_core::slice(input_ids, &[0, 0], &[1, shape[1]]);
+        let mut result = self.forward_with_sequence_id(&input_0, None, batch_caches[0], None);
+        for (i, caches) in batch_caches.iter_mut().enumerate().skip(1) {
+            let input_i = mlxcel_core::slice(input_ids, &[i as i32, 0], &[i as i32 + 1, shape[1]]);
+            let logits_i = self.forward_with_sequence_id(&input_i, None, caches, None);
+            result = mlxcel_core::concatenate(&result, &logits_i, 0);
+        }
+        result
     }
 
     pub fn load<P: AsRef<Path>>(model_dir: P) -> Result<(Self, ModelArgs), String> {
@@ -2836,13 +2980,13 @@ impl BailingMoeLinearModel {
             Some(load_lm_head(weights, args)?)
         };
 
-        let internal_caches: Vec<BailingLinearCache> = layers
+        let fallback: Vec<LayerState> = layers
             .iter()
             .map(|layer| {
                 if layer.is_global() {
-                    BailingLinearCache::Attention(KVCache::new())
+                    LayerState::Kv(KVCache::new())
                 } else {
-                    BailingLinearCache::Linear(LinearAttentionCache::new())
+                    LayerState::Recurrent(RecurrentState::with_slots(&BAILING_LINEAR_SLOTS))
                 }
             })
             .collect();
@@ -2854,11 +2998,19 @@ impl BailingMoeLinearModel {
             lm_head,
             global_layer_index: args.global_layer_index(),
             eos_token_ids: args.eos_token_ids(),
-            sequence_state: ModelOwnedSequenceState::new(internal_caches),
+            fallback: RefCell::new(fallback),
             kv_cache_layer_modes: KvCacheLayerModes::new(),
         })
     }
 }
+
+/// The `bailing_moe_linear` family tag and hybrid snapshot encoding (issue #3327).
+pub(crate) const BAILING_MOE_LINEAR_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec =
+    LayerStateSnapshotSpec {
+        family: "bailing_moe_linear",
+        label: "Bailing MoE Linear",
+        encoding: LayerStateEncoding::Hybrid,
+    };
 
 // LanguageModel trait implementation.
 
@@ -2882,6 +3034,40 @@ impl LanguageModel for BailingMoeLinearModel {
         self.forward_for_sequence(input_ids, seq_id, None)
     }
 
+    fn forward_layer_state(
+        &self,
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        if shape.len() != 2 || shape[0] as usize != rows.len() {
+            return Err(format!(
+                "BailingMoeLinear forward: input shape {shape:?} does not match {} state rows",
+                rows.len()
+            ));
+        }
+        for (row_idx, row) in rows.iter().enumerate() {
+            self.check_state_row(row_idx, row)?;
+        }
+        if let [state] = rows {
+            return Ok(self.forward_positions_layer_state(
+                request.input_ids,
+                state,
+                request.mask,
+                request.last_pos,
+            ));
+        }
+        if request.last_pos.is_some() {
+            return Err(
+                "BailingMoeLinear forward: a multi-row batch returns every position".to_string(),
+            );
+        }
+        if shape[1] != 1 || request.mask.is_some() {
+            return Ok(self.forward_rows_with_states(request.input_ids, rows, request.mask));
+        }
+        Ok(self.forward_batched_decode_with_layer_states(request.input_ids, rows))
+    }
+
     fn forward_batched(
         &self,
         input_ids: &MlxArray,
@@ -2896,7 +3082,7 @@ impl LanguageModel for BailingMoeLinearModel {
         input_ids: &MlxArray,
         seq_ids: Option<&[SequenceId]>,
         batch_caches: &mut [&mut [KVCache]],
-        mask: Option<&MlxArray>,
+        _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(input_ids);
         assert_eq!(
@@ -2915,24 +3101,22 @@ impl LanguageModel for BailingMoeLinearModel {
                 batch_caches.len(),
                 "BailingMoeLinear requires one sequence id per batch row"
             );
+            let mut unique = std::collections::HashSet::with_capacity(ids.len());
+            for &id in ids {
+                assert!(
+                    unique.insert(id),
+                    "BailingMoeLinear batched decode: duplicate sequence {id}"
+                );
+            }
         }
-        route_batched_decode_with_ids(self, input_ids, seq_ids, batch_caches, |_| {
-            let ids =
-                seq_ids.expect("BailingMoeLinear model-owned batched decode requires sequence ids");
-            self.sequence_state
-                .validate_sequence_states(ids)
-                .unwrap_or_else(|err| panic!("BailingMoeLinear batched decode: {err}"));
-            self.sequence_state
-                .with_batched_sequence_states(ids, |rows| {
-                    self.validate_batch_cache_layout(rows);
-                    if shape[1] != 1 || mask.is_some() {
-                        self.forward_rows_with_states(input_ids, rows, mask)
-                    } else {
-                        self.forward_batched_decode_with_caches(input_ids, rows)
-                    }
-                })
-                .unwrap_or_else(|err| panic!("BailingMoeLinear batched decode: {err}"))
-        })
+        if let Some(&seq_id) = seq_ids.and_then(|ids| ids.first()) {
+            Self::refuse_sequence_id(seq_id);
+        }
+        match batch_caches.len() {
+            0 => mlxcel_core::zeros(&[0, 1, 1], dtype::FLOAT32),
+            1 => self.forward_with_sequence_id(input_ids, None, batch_caches[0], None),
+            _ => self.forward_batched_rows_sequential(input_ids, batch_caches),
+        }
     }
 
     fn forward_with_embeddings_and_sequence_id(
@@ -2943,7 +3127,6 @@ impl LanguageModel for BailingMoeLinearModel {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        // Text-only family: there is no image-embedding prefill path.
         self.forward_for_sequence(input_ids, seq_id, None)
     }
 
@@ -2956,46 +3139,33 @@ impl LanguageModel for BailingMoeLinearModel {
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
-        // Text-only family: the embeddings entry runs the text forward too.
         Some(self.forward_for_sequence(input_ids, seq_id, Some(last_pos)))
     }
 
     fn reset_runtime_state(&self) {
-        self.sequence_state
-            .replace_internal(self.make_internal_caches());
+        *self.fallback.borrow_mut() = self.make_layer_states();
     }
 
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.layers.len())
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(
+            self.layers
+                .iter()
+                .map(|layer| Self::layer_kind(layer.is_global()))
+                .collect(),
+        )
     }
 
-    fn sync_sequence_storage(
-        &self,
-        seq_id: SequenceId,
-        cache_pool: &mut CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_existing_sequence_state(seq_id, |caches| {
-                let lengths: Vec<_> = caches
-                    .iter()
-                    .map(|cache| match cache {
-                        BailingLinearCache::Attention(kv) => kv.live_len().max(0) as usize,
-                        BailingLinearCache::Linear(_) => 0,
-                    })
-                    .collect();
-                cache_pool.sync_paged_state_with_lengths(seq_id, &lengths)
-            })?
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(self.make_layer_states())
     }
 
-    fn prepare_sequence_state(&self, seq_id: SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, self.make_internal_caches());
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(BAILING_MOE_LINEAR_LAYER_STATE_SNAPSHOT)
     }
 
     fn set_kv_cache_layer_modes(&self, modes: Vec<KVCacheMode>) {
         self.kv_cache_layer_modes.set(modes);
-        self.sequence_state
-            .replace_internal(self.make_internal_caches());
+        *self.fallback.borrow_mut() = self.make_layer_states();
     }
 
     fn kv_cache_layer_modes(&self) -> Option<Vec<KVCacheMode>> {
@@ -3006,61 +3176,17 @@ impl LanguageModel for BailingMoeLinearModel {
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<KVCacheMode>>> {
         self.kv_cache_layer_modes
             .storage_modes(|layer_idx| match self.layers.get(layer_idx) {
-                Some(layer) if layer.is_global() => mlxcel_core::cache::LayerStateKind::Full,
-                _ => mlxcel_core::cache::LayerStateKind::None,
+                Some(layer) => Self::layer_kind(layer.is_global()),
+                None => LayerStateKind::None,
             })
-    }
-
-    fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
     }
 
     fn supports_snapshot_reuse(&self) -> bool {
         true
     }
 
-    fn snapshot_sequence_state(
-        &self,
-        seq_id: SequenceId,
-        token_len: usize,
-    ) -> Option<mlxcel_core::generate::ModelStateSnapshot> {
-        self.sequence_state
-            .with_sequence_state_ref(seq_id, |state| {
-                let mut snapshot =
-                    mlxcel_core::generate::ModelStateSnapshot::new("bailing_moe_linear", token_len);
-                for (idx, cache) in state.iter().enumerate() {
-                    if let Err(err) = cache.snapshot_into(&mut snapshot, &format!("layer{idx}")) {
-                        tracing::warn!("Bailing MoE Linear prompt-cache snapshot skipped: {err}");
-                        return None;
-                    }
-                }
-                Some(snapshot)
-            })
-            .flatten()
-    }
-
-    fn restore_sequence_state(
-        &self,
-        seq_id: SequenceId,
-        snapshot: &mlxcel_core::generate::ModelStateSnapshot,
-    ) -> Result<(), String> {
-        if snapshot.family() != "bailing_moe_linear" {
-            return Err(format!(
-                "cannot restore {} snapshot into bailing_moe_linear",
-                snapshot.family()
-            ));
-        }
-        let mut state = self.make_internal_caches();
-        for (idx, cache) in state.iter_mut().enumerate() {
-            cache.restore_from(snapshot, &format!("layer{idx}"))?;
-        }
-        self.sequence_state.replace_sequence_state(seq_id, state);
-        Ok(())
-    }
-
     fn make_caches(&self) -> Vec<KVCache> {
-        // Compatibility only: the real state lives in `sequence_state`.
-        (0..self.layers.len()).map(|_| KVCache::new()).collect()
+        Vec::new()
     }
 
     fn num_layers(&self) -> usize {

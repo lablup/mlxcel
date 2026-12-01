@@ -61,14 +61,19 @@ fn expect_dims(
 
 pub(super) fn linear_dims(l: &UnifiedLinear) -> Option<(i64, i64)> {
     match l {
-        UnifiedLinear::Quantized { weight, .. } => logical_dims(&weight.weight, Some(weight.bits)),
+        UnifiedLinear::Quantized { weight, .. }
+        | UnifiedLinear::HadamardQuantized { weight, .. } => {
+            logical_dims(&weight.weight, Some(weight.bits))
+        }
         UnifiedLinear::Regular(lin) => logical_dims(&lin.weight, None),
     }
 }
 
 fn embedding_dims(e: &UnifiedEmbedding) -> Option<(i64, i64)> {
     match e {
-        UnifiedEmbedding::Quantized(q) => logical_dims(&q.weight, Some(q.bits)),
+        UnifiedEmbedding::Quantized(q) | UnifiedEmbedding::HadamardQuantized { table: q, .. } => {
+            logical_dims(&q.weight, Some(q.bits))
+        }
         UnifiedEmbedding::Regular(r) => logical_dims(&r.weight, None),
     }
 }
@@ -84,6 +89,9 @@ fn linear_planes(l: &UnifiedLinear) -> Option<Planes<'_>> {
             q.biases.as_ref().and_then(|b| b.as_ref()),
             q.group_size,
         )),
+        // A rotated plane's rows are not the effective weights; every caller
+        // of these planes runs a plain qmv, so it is not eligible.
+        UnifiedLinear::HadamardQuantized { .. } => None,
         UnifiedLinear::Regular(_) => None,
     }
 }
@@ -96,6 +104,9 @@ fn embedding_planes(e: &UnifiedEmbedding) -> Option<Planes<'_>> {
             q.biases.as_ref().and_then(|b| b.as_ref()),
             q.group_size,
         )),
+        // Same reasoning as `linear_planes`: the caller's gather does not
+        // apply the inverse rotation.
+        UnifiedEmbedding::HadamardQuantized { .. } => None,
         UnifiedEmbedding::Regular(_) => None,
     }
 }
@@ -103,9 +114,11 @@ fn embedding_planes(e: &UnifiedEmbedding) -> Option<Planes<'_>> {
 /// A quantized matrix's `scales` / `biases` must match `weight` on the row
 /// axis and describe exactly `cols` inputs. The gather and qmv kernels index
 /// `scales` by row without a bounds check, so a short `scales` reads past its
-/// buffer on the GPU; the embedding loader does not check this itself (the
-/// linear loader does). A group count that disagrees with the unpacked width
-/// makes MLX throw at the first forward, which aborts the process.
+/// buffer on the GPU. The shared embedding and linear loaders refuse a short
+/// row axis themselves (issues #3457 and #3568); this check stays because it
+/// also bounds the column count. A group count that disagrees with the
+/// unpacked width makes MLX throw at the first forward, which aborts the
+/// process.
 fn check_packing(label: &str, planes: Option<Planes<'_>>, cols: usize) -> Result<(), String> {
     let Some((weight, scales, biases, group_size)) = planes else {
         return Ok(());

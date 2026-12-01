@@ -38,7 +38,6 @@ use crate::multimodal::gemma3_vlm_prompt::{
 };
 use crate::multimodal::got_ocr_prompt::prepare_got_prompt_tokens;
 use crate::multimodal::llmjp_vl_prompt::{insert_llmjp_image_tokens, text_token_count};
-use crate::multimodal::minicpmv46_prompt::prepare_minicpmv46_prompt_tokens;
 use crate::multimodal::plamo2_vl_prompt::{Plamo2VlImageTokenIds, prepare_plamo2_vl_prompt_tokens};
 use crate::phi3v_prompt::prepare_phi3v_prompt_tokens;
 use crate::phi4_siglip_prompt::prepare_phi4_siglip_prompt_tokens;
@@ -178,6 +177,9 @@ pub fn resolve_inkling_audio_token_ids(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VlmPreparationSummary {
+    VisualPrefix {
+        prefix_len: usize,
+    },
     QwenVlm {
         image_blocks: usize,
         video_blocks: usize,
@@ -349,6 +351,12 @@ pub enum VlmPreparationSummary {
         image_blocks: usize,
         total_image_tokens: usize,
     },
+    /// LFM3-VL expanded each `<image>` into `t*h*w / merge^2` copies of the
+    /// placeholder.
+    Lfm3Vl {
+        image_blocks: usize,
+        total_image_tokens: usize,
+    },
     /// PLaMo 2.1 VL wrapped the text in its fixed instruction template and
     /// framed each image as `<siglip2:img> + <plamo:image> * (729 * tiles) +
     /// </siglip2:img>`. `pre_templated` records whether the text already
@@ -394,6 +402,11 @@ pub enum VlmPreparationSummary {
     },
     /// DeepSeek-VL2 expanded each `<image>` into its per-image placeholder run.
     DeepSeekVL2 {
+        image_blocks: usize,
+        total_image_tokens: i32,
+    },
+    /// DeepSeek-V4.1 expanded each `<image>` into its per-image span run.
+    DeepSeekV41 {
         image_blocks: usize,
         total_image_tokens: i32,
     },
@@ -1336,7 +1349,15 @@ where
             prompt_tokens,
         )?;
     }
+    // A text-only DeepSeek-V4.1 checkpoint cannot build image embeddings. Name
+    // the checkpoint and the fix instead of the generic non-VLM message.
+    if !images.is_empty() && matches!(model, LoadedModel::DeepSeekV41(_)) {
+        return Err(anyhow::anyhow!(
+            crate::vision::deepseek_v41_vl::missing_vision_tower_message()
+        ));
+    }
     if !should_prepare_vlm_embeddings(images.len(), model.is_vlm())? {
+        model.validate_image_placeholders(prompt, images.len())?;
         return Ok(None);
     }
 
@@ -1476,6 +1497,27 @@ where
                 preparation,
             }))
         }
+        VlmRuntimeRef::Oxr(model) => {
+            let grids = images
+                .iter()
+                .map(|image| model.processor.grid(image.height(), image.width()))
+                .collect::<Result<Vec<_>>>()?;
+            let total_image_tokens = i32::try_from(grids.iter().map(|g| g.atoms()).sum::<usize>())?;
+            let expanded = crate::vision::oxr_vl::expand_prompt(prompt, &grids)?;
+            *prompt_tokens = encode(&expanded, false);
+            let embeddings = model.embeddings(prompt_tokens, images, &grids)?;
+            // OXR has the same variable-length start/pad/end image blocks as
+            // Qwen-VL, so its preparation reports the same block and token counts.
+            Ok(Some(PreparedVlmEmbeddings {
+                embeddings,
+                preparation: Some(VlmPreparationSummary::QwenVlm {
+                    image_blocks: grids.len(),
+                    video_blocks: 0,
+                    total_image_tokens,
+                    total_video_tokens: 0,
+                }),
+            }))
+        }
         VlmRuntimeRef::DotsOcr(dots) => {
             let (pixel_values, grid_thw) = dots.processor.preprocess_with_grid(images);
             let preparation = insert_qwen_vl_image_tokens(
@@ -1590,19 +1632,8 @@ where
         // `minicpmv46_prompt`), and it runs a Qwen3.5 text backbone with the
         // VitMerger+Merger vision pipeline instead of the resampler.
         VlmRuntimeRef::MiniCPMV46(minicpmv46) => {
-            let processed_images = minicpmv46.processor.preprocess(images);
-            let image_feature_sizes: Vec<usize> = processed_images
-                .iter()
-                .map(|processed| {
-                    minicpmv46
-                        .image_feature_size_for_processed(processed)
-                        .map_err(|err| anyhow::anyhow!("{}", err))
-                })
-                .collect::<Result<Vec<_>>>()?;
-
-            let prepared =
-                prepare_minicpmv46_prompt_tokens(prompt, &image_feature_sizes, &mut encode)
-                    .map_err(|err| anyhow::anyhow!("{}", err))?;
+            let (processed_images, prepared) =
+                minicpmv46.prepare_images(images, prompt, &mut encode)?;
             *prompt_tokens = prepared.tokens;
 
             let input_ids_arr = prompt_ids_array(prompt_tokens);
@@ -1610,7 +1641,7 @@ where
                 &input_ids_arr,
                 &processed_images,
                 &prepared.image_bounds,
-            );
+            )?;
 
             Ok(Some(PreparedVlmEmbeddings {
                 embeddings,
@@ -2186,6 +2217,25 @@ where
                 }),
             }))
         }
+        VlmRuntimeRef::NemotronParseV35(model) => {
+            let [page] = images else {
+                anyhow::bail!("Nemotron 3.5 Parse requires one page image")
+            };
+            let control = if prompt.is_empty() {
+                "</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>"
+            } else {
+                prompt
+            };
+            *prompt_tokens = encode(control, false);
+            let text_len = prompt_tokens.len();
+            let embeddings = model.prepare(prompt_tokens, page)?;
+            Ok(Some(PreparedVlmEmbeddings {
+                embeddings,
+                preparation: Some(VlmPreparationSummary::VisualPrefix {
+                    prefix_len: prompt_tokens.len() - text_len,
+                }),
+            }))
+        }
         VlmRuntimeRef::GotOcr(got) => {
             // GOT ships no chat template of its own, so `prompt` is either the
             // raw `-p` instruction (CLI) or the render of the builtin GOT
@@ -2495,6 +2545,92 @@ where
                 preparation,
             }))
         }
+        VlmRuntimeRef::Lfm3Vl(lfm3vl) => {
+            // Images reuse the Qwen smart resize; the tower and projector run
+            // once over the request's patches and each `<|image|>` expands to
+            // `h*w / merge^2` placeholder rows.
+            let (pixel_values, grid_thw) = lfm3vl
+                .processor
+                .preprocess_images(images)
+                .map_err(anyhow::Error::msg)?;
+            let stats = crate::multimodal::lfm3_vl_prompt::expand_lfm3_vl_image_tokens(
+                prompt_tokens,
+                lfm3vl.image_token_id,
+                &grid_thw,
+                lfm3vl.spatial_merge_size,
+            )
+            .map(|stats| VlmPreparationSummary::Lfm3Vl {
+                image_blocks: stats.image_blocks,
+                total_image_tokens: stats.total_image_tokens,
+            })?;
+
+            // The opportunistic vision cache is not wired for the first
+            // integration (mirrors the SmolVLM / Idefics2 decision).
+            let _ = active_caches;
+            let _ = image_cache_keys;
+
+            let input_ids_arr = prompt_ids_array(prompt_tokens);
+            let pixels = crate::vision::lfm3_vl::Lfm3VlPixels {
+                pixel_values,
+                grid_thw,
+            };
+            let embeddings = lfm3vl
+                .get_input_embeddings(&input_ids_arr, Some(&pixels), None)
+                .map_err(anyhow::Error::msg)?;
+            Ok(Some(PreparedVlmEmbeddings {
+                embeddings,
+                preparation: Some(stats),
+            }))
+        }
+        VlmRuntimeRef::Lfm3Omni(omni) => {
+            // The same LFM3-VL image path, but the embedding pass scatters into
+            // the Omni model (vision first, then any speech the caller also
+            // supplied through the dedicated audio branch).
+            *prompt_tokens = crate::vision::processors::lfm3_omni::wrap_media_tokens(
+                std::mem::take(prompt_tokens),
+                omni.vision_start_token_id(),
+                omni.vision_end_token_id(),
+                &[
+                    omni.image_token_id(),
+                    omni.video_token_id(),
+                    omni.config.audio.audio_token_id,
+                ],
+            );
+            let (pixel_values, grid_thw) = omni
+                .processor
+                .preprocess_images(images)
+                .map_err(anyhow::Error::msg)?;
+            let stats = crate::multimodal::lfm3_vl_prompt::expand_lfm3_vl_image_tokens(
+                prompt_tokens,
+                omni.image_token_id(),
+                &grid_thw,
+                omni.spatial_merge_size(),
+            )
+            .map(|stats| VlmPreparationSummary::Lfm3Vl {
+                image_blocks: stats.image_blocks,
+                total_image_tokens: stats.total_image_tokens,
+            })?;
+            let _ = active_caches;
+            let _ = image_cache_keys;
+
+            let input_ids_arr = prompt_ids_array(prompt_tokens);
+            let pixels = crate::vision::lfm3_vl::Lfm3VlPixels {
+                pixel_values,
+                grid_thw,
+            };
+            let embeddings = omni
+                .get_input_embeddings(
+                    &input_ids_arr,
+                    Some(&pixels),
+                    None,
+                    &crate::audio::lfm3_audio::SlotMedia::default(),
+                )
+                .map_err(anyhow::Error::msg)?;
+            Ok(Some(PreparedVlmEmbeddings {
+                embeddings,
+                preparation: Some(stats),
+            }))
+        }
         VlmRuntimeRef::GraniteVision(granite) => {
             // AnyRes tiling: each image becomes `1 + n_tiles_h*n_tiles_w` tiles
             // (base tile + grid), and packs into `729 + H*(W+1)` merged tokens.
@@ -2620,16 +2756,57 @@ where
         VlmRuntimeRef::UnlimitedOcr(model) => {
             let pre = model.inner.processor.preprocess(images);
 
-            let preparation =
-                crate::multimodal::deepseekocr_prompt::insert_unlimited_ocr_image_tokens(
+            use crate::multimodal::deepseekocr_prompt::{
+                insert_deepseekocr_image_tokens, insert_unlimited_ocr_image_tokens,
+                insert_unlimited_ocr2_page_tokens,
+            };
+            let preparation = if let Some(page_token_id) = model.dash_page_token_id() {
+                if prompt_tokens.contains(&page_token_id) {
+                    // page_prompt preserves an authored <PAGE> layout. Upstream
+                    // still expands its literal <image> placeholders at tokenization.
+                    let placeholders = prompt_tokens
+                        .iter()
+                        .filter(|&&id| id == model.inner.image_token_id)
+                        .count();
+                    if placeholders == pre.placeholder_counts.len() {
+                        insert_deepseekocr_image_tokens(
+                            prompt_tokens,
+                            &pre.placeholder_counts,
+                            model.inner.image_token_id,
+                        )
+                    } else if placeholders == pre.placeholder_counts.iter().sum::<i32>() as usize {
+                        None // Already expanded.
+                    } else {
+                        anyhow::bail!(
+                            "Unlimited-OCR-2 marked prompt does not match the supplied pages"
+                        );
+                    }
+                } else {
+                    Some(
+                        insert_unlimited_ocr2_page_tokens(
+                            prompt_tokens,
+                            &pre.placeholder_counts,
+                            model.inner.image_token_id,
+                            page_token_id,
+                        )
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Unlimited-OCR-2 image placeholders do not match the supplied pages"
+                            )
+                        })?,
+                    )
+                }
+            } else {
+                insert_unlimited_ocr_image_tokens(
                     prompt_tokens,
                     &pre.placeholder_counts,
                     model.inner.image_token_id,
                 )
-                .map(|stats| VlmPreparationSummary::UnlimitedOcr {
-                    image_blocks: stats.image_blocks,
-                    total_image_tokens: stats.total_image_tokens,
-                });
+            }
+            .map(|stats| VlmPreparationSummary::UnlimitedOcr {
+                image_blocks: stats.image_blocks,
+                total_image_tokens: stats.total_image_tokens,
+            });
 
             let _ = active_caches;
             let _ = image_cache_keys;
@@ -2661,6 +2838,33 @@ where
 
             let input_ids_arr = prompt_ids_array(prompt_tokens);
             let embeddings = model.input_embeddings(&input_ids_arr, &pre);
+
+            Ok(Some(PreparedVlmEmbeddings {
+                embeddings,
+                preparation,
+            }))
+        }
+        VlmRuntimeRef::DeepSeekV41VLM(model) => {
+            let prepared = model.processor.preprocess(images);
+            let span_lengths: Vec<i32> = prepared.iter().map(|image| image.span_len()).collect();
+            let stats = crate::multimodal::deepseek_v41_prompt::insert_deepseek_v41_image_tokens(
+                prompt_tokens,
+                &span_lengths,
+                model.image_token_id,
+            )
+            .map_err(|error| anyhow::anyhow!(error))?;
+            let preparation = Some(VlmPreparationSummary::DeepSeekV41 {
+                image_blocks: stats.image_blocks,
+                total_image_tokens: stats.total_image_tokens,
+            });
+
+            let _ = active_caches;
+            let _ = image_cache_keys;
+
+            let input_ids_arr = prompt_ids_array(prompt_tokens);
+            let embeddings = model
+                .input_embeddings(&input_ids_arr, &prepared)
+                .map_err(anyhow::Error::msg)?;
 
             Ok(Some(PreparedVlmEmbeddings {
                 embeddings,

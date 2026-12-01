@@ -28,19 +28,24 @@ use crate::models::switch_layers::{
     validate_expert_quantization_params,
 };
 use mlxcel_core::batched_decode::{SplitAttention, SplitAttentionShape, forward_split_attention};
-use mlxcel_core::cache::{BatchedAttentionMetadata, CachePool, SequenceId, SequenceStateLayout};
-use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode_with_ids};
+use mlxcel_core::cache::{
+    BatchedAttentionMetadata, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
+    LayerStateSnapshotSpec, RecurrentState, SequenceId,
+};
+use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
 use mlxcel_core::layers::{KVCache, Linear, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{relu_squared, silu, slice_axis};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
 use serde::Deserialize;
+use std::cell::RefCell;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::model_owned::ModelOwnedSequenceState;
 use super::recurrent_snapshot::{push_optional, restore_optional};
 use super::ssd_scan::{SsdEval, chunked_ssd_scan};
+use super::ssm_layer_state::{check_forward_rows, refuse_sequence_id};
 
 static SSD_PREFILL_DISPATCH_LOGGED: AtomicBool = AtomicBool::new(false);
 
@@ -1167,7 +1172,8 @@ trait QuantizedWeightPtrs {
 impl QuantizedWeightPtrs for UnifiedLinear {
     fn weight_ptr(&self) -> *const MlxArray {
         match self {
-            UnifiedLinear::Quantized { weight, .. } => {
+            UnifiedLinear::Quantized { weight, .. }
+            | UnifiedLinear::HadamardQuantized { weight, .. } => {
                 weight.weight.as_ref().unwrap() as *const MlxArray
             }
             UnifiedLinear::Regular(l) => l.weight.as_ref().unwrap() as *const MlxArray,
@@ -1175,7 +1181,8 @@ impl QuantizedWeightPtrs for UnifiedLinear {
     }
     fn scales_ptr(&self) -> *const MlxArray {
         match self {
-            UnifiedLinear::Quantized { weight, .. } => {
+            UnifiedLinear::Quantized { weight, .. }
+            | UnifiedLinear::HadamardQuantized { weight, .. } => {
                 weight.scales.as_ref().unwrap() as *const MlxArray
             }
             _ => std::ptr::null(),
@@ -1183,7 +1190,8 @@ impl QuantizedWeightPtrs for UnifiedLinear {
     }
     fn biases_ptr(&self) -> *const MlxArray {
         match self {
-            UnifiedLinear::Quantized { weight, .. } => weight.biases_ptr(),
+            UnifiedLinear::Quantized { weight, .. }
+            | UnifiedLinear::HadamardQuantized { weight, .. } => weight.biases_ptr(),
             _ => std::ptr::null(),
         }
     }
@@ -1197,13 +1205,15 @@ trait QuantConfigAccessors {
 impl QuantConfigAccessors for UnifiedLinear {
     fn group_size(&self) -> i32 {
         match self {
-            UnifiedLinear::Quantized { weight, .. } => weight.group_size,
+            UnifiedLinear::Quantized { weight, .. }
+            | UnifiedLinear::HadamardQuantized { weight, .. } => weight.group_size,
             _ => 64,
         }
     }
     fn bits(&self) -> i32 {
         match self {
-            UnifiedLinear::Quantized { weight, .. } => weight.bits,
+            UnifiedLinear::Quantized { weight, .. }
+            | UnifiedLinear::HadamardQuantized { weight, .. } => weight.bits,
             _ => 4,
         }
     }
@@ -1512,6 +1522,134 @@ impl NemotronHBlock {
     }
 }
 
+const NEMOTRON_MAMBA_SLOTS: [&str; 2] = ["conv_state", "ssm_state"];
+
+pub(crate) const NEMOTRON_H_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec = LayerStateSnapshotSpec {
+    family: "nemotron_h",
+    label: "Nemotron-H",
+    encoding: LayerStateEncoding::RecurrentHybrid {
+        attention: Some("attention"),
+        attention_modes: false,
+        rotating: None,
+        recurrent: Some("mamba"),
+        skip_empty_index: true,
+    },
+};
+
+/// Borrows the non-empty (`Attention` and `Mamba`) entries of a Nemotron-H
+/// sequence's `[LayerState]` slice as a dense `Vec<NemotronLayerCache>` (skipping
+/// `Empty` MLP/MoE blocks), returning every cache to its original layer slot on
+/// drop.
+struct LentNemotronCaches<'a> {
+    state: &'a mut [LayerState],
+    block_types: &'a [BlockType],
+    caches: Vec<NemotronLayerCache>,
+}
+
+impl<'a> LentNemotronCaches<'a> {
+    fn take(state: &'a mut [LayerState], block_types: &'a [BlockType]) -> Result<Self, String> {
+        if state.len() != block_types.len() {
+            return Err(format!(
+                "Nemotron-H forward: {} layers of state, expected {}",
+                state.len(),
+                block_types.len()
+            ));
+        }
+        for (layer_idx, (layer, bt)) in state.iter().zip(block_types).enumerate() {
+            let ok = matches!(
+                (bt, layer),
+                (BlockType::Attention, LayerState::Kv(_))
+                    | (BlockType::Mamba, LayerState::Recurrent(_))
+                    | (BlockType::MLP | BlockType::MoE, LayerState::Empty)
+            );
+            if !ok {
+                return Err(format!(
+                    "Nemotron-H forward over a {} layer {layer_idx} for block {bt:?}",
+                    layer.storage_name()
+                ));
+            }
+        }
+        let mut caches = Vec::new();
+        for (layer, bt) in state.iter_mut().zip(block_types) {
+            match bt {
+                BlockType::Attention => match std::mem::replace(layer, LayerState::Empty) {
+                    LayerState::Kv(kv) => caches.push(NemotronLayerCache::Attention(kv)),
+                    _ => unreachable!("checked above"),
+                },
+                BlockType::Mamba => match layer {
+                    LayerState::Recurrent(rec) => {
+                        caches.push(NemotronLayerCache::Mamba(NemotronMambaCache {
+                            conv_state: rec.take(NEMOTRON_MAMBA_SLOTS[0]),
+                            ssm_state: rec.take(NEMOTRON_MAMBA_SLOTS[1]),
+                        }))
+                    }
+                    _ => unreachable!("checked above"),
+                },
+                BlockType::MLP | BlockType::MoE => {}
+            }
+        }
+        Ok(Self {
+            state,
+            block_types,
+            caches,
+        })
+    }
+
+    fn take_vec(&mut self) -> Vec<NemotronLayerCache> {
+        std::mem::take(&mut self.caches)
+    }
+
+    fn replace(&mut self, caches: Vec<NemotronLayerCache>) {
+        self.caches = caches;
+    }
+}
+
+impl Deref for LentNemotronCaches<'_> {
+    type Target = [NemotronLayerCache];
+
+    fn deref(&self) -> &[NemotronLayerCache] {
+        &self.caches
+    }
+}
+
+impl DerefMut for LentNemotronCaches<'_> {
+    fn deref_mut(&mut self) -> &mut [NemotronLayerCache] {
+        &mut self.caches
+    }
+}
+
+impl Drop for LentNemotronCaches<'_> {
+    fn drop(&mut self) {
+        let mut iter = self.caches.drain(..);
+        for (layer, bt) in self.state.iter_mut().zip(self.block_types) {
+            match bt {
+                BlockType::Attention => {
+                    if let Some(NemotronLayerCache::Attention(kv)) = iter.next() {
+                        *layer = LayerState::Kv(kv);
+                    }
+                }
+                BlockType::Mamba => {
+                    if let Some(NemotronLayerCache::Mamba(mc)) = iter.next() {
+                        match layer {
+                            LayerState::Recurrent(rec) => {
+                                rec.put(NEMOTRON_MAMBA_SLOTS[0], mc.conv_state);
+                                rec.put(NEMOTRON_MAMBA_SLOTS[1], mc.ssm_state);
+                            }
+                            other => {
+                                let mut rec = RecurrentState::with_slots(&NEMOTRON_MAMBA_SLOTS);
+                                rec.put(NEMOTRON_MAMBA_SLOTS[0], mc.conv_state);
+                                rec.put(NEMOTRON_MAMBA_SLOTS[1], mc.ssm_state);
+                                *other = LayerState::Recurrent(rec);
+                            }
+                        }
+                    }
+                }
+                BlockType::MLP | BlockType::MoE => {}
+            }
+        }
+    }
+}
+
 // Full Model.
 pub struct NemotronHModel {
     config: NemotronHConfig,
@@ -1520,9 +1658,8 @@ pub struct NemotronHModel {
     norm_f: RMSNorm,
     lm_head: UnifiedLinear,
     block_types: Vec<BlockType>,
-    /// Model-owned mixed caches keyed by scheduler sequence id, plus a
-    /// fallback slot for CLI / benchmark paths.
-    sequence_state: ModelOwnedSequenceState<NemotronLayerCache>,
+    /// Fallback slot for id-less bare `forward` calls (CLI / benchmarks).
+    fallback: RefCell<Vec<NemotronLayerCache>>,
     /// Opaque C++ handle for full-model decode (0 = not registered).
     /// When non-zero, `forward_with_caches` uses `nemotron_decode_step`
     /// for single-token decode instead of the Rust per-layer loop.
@@ -1641,7 +1778,10 @@ impl NemotronHModel {
     /// Loaded normalized dimensions for single-slot request admission.
     pub(crate) fn request_memory_config(&self) -> (&NemotronHConfig, u64) {
         let dtype = match &self.embeddings {
-            UnifiedEmbedding::Quantized(e) => mlxcel_core::array_dtype(&e.scales),
+            UnifiedEmbedding::Quantized(e)
+            | UnifiedEmbedding::HadamardQuantized { table: e, .. } => {
+                mlxcel_core::array_dtype(&e.scales)
+            }
             UnifiedEmbedding::Regular(e) => mlxcel_core::array_dtype(&e.weight),
         };
         let bytes = if dtype == mlxcel_core::dtype::FLOAT16 || dtype == mlxcel_core::dtype::BFLOAT16
@@ -2142,16 +2282,16 @@ impl NemotronHModel {
         inputs_embeds: &MlxArray,
         seq_id: Option<mlxcel_core::cache::SequenceId>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || NemotronHModel::make_caches(self),
-            |internal| self.forward_layer_stack(mlxcel_core::copy(inputs_embeds), internal),
-        )
+        if let Some(id) = seq_id {
+            refuse_sequence_id("Nemotron-H", id);
+        }
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_layer_stack(mlxcel_core::copy(inputs_embeds), &mut fallback)
     }
 
     /// Logits `[B, 1, vocab]` at `last_pos` for an embeddings prefill on the
-    /// state slot of `seq_id`. Slicing before the LM head keeps an
-    /// image-heavy prompt from materializing full-vocab logits per position.
+    /// fallback slot. Slicing before the LM head keeps an image-heavy prompt
+    /// from materializing full-vocab logits per position.
     ///
     /// Used by: Nemotron H Nano Omni VLM
     pub fn last_logits_with_inputs_embeds_and_sequence_id(
@@ -2160,15 +2300,13 @@ impl NemotronHModel {
         seq_id: Option<mlxcel_core::cache::SequenceId>,
         last_pos: usize,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || NemotronHModel::make_caches(self),
-            |internal| {
-                let h = self.hidden_layer_stack(mlxcel_core::copy(inputs_embeds), internal);
-                let row = mlxcel_core::generate::logits_at_position(&h, last_pos);
-                self.lm_head.forward(&row)
-            },
-        )
+        if let Some(id) = seq_id {
+            refuse_sequence_id("Nemotron-H", id);
+        }
+        let mut fallback = self.fallback.borrow_mut();
+        let h = self.hidden_layer_stack(mlxcel_core::copy(inputs_embeds), &mut fallback);
+        let row = mlxcel_core::generate::logits_at_position(&h, last_pos);
+        self.lm_head.forward(&row)
     }
 
     fn forward_layer_stack(
@@ -2715,7 +2853,7 @@ impl NemotronHModel {
             norm_f,
             lm_head,
             block_types,
-            sequence_state: ModelOwnedSequenceState::new(internal_caches),
+            fallback: RefCell::new(internal_caches),
             c_handle: 0,
         };
 
@@ -2832,7 +2970,8 @@ impl NemotronHModel {
 
         // ---- embedding & lm_head pointers ----
         let (emb_w, emb_s, emb_b) = match &self.embeddings {
-            UnifiedEmbedding::Quantized(q) => (
+            UnifiedEmbedding::Quantized(q)
+            | UnifiedEmbedding::HadamardQuantized { table: q, .. } => (
                 q.weight.as_ref().unwrap() as *const MlxArray,
                 q.scales.as_ref().unwrap() as *const MlxArray,
                 q.biases
@@ -2996,12 +3135,102 @@ fn load_linear(
 
 // LanguageModel trait implementation.
 impl LanguageModel for NemotronHModel {
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.num_layers())
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(
+            self.block_types
+                .iter()
+                .map(|bt| match bt {
+                    BlockType::Attention => LayerStateKind::Full,
+                    BlockType::Mamba => LayerStateKind::Recurrent,
+                    BlockType::MLP | BlockType::MoE => LayerStateKind::None,
+                })
+                .collect(),
+        )
     }
+
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(
+            self.block_types
+                .iter()
+                .map(|bt| match bt {
+                    BlockType::Attention => LayerState::Kv(KVCache::new()),
+                    BlockType::Mamba => {
+                        LayerState::Recurrent(RecurrentState::with_slots(&NEMOTRON_MAMBA_SLOTS))
+                    }
+                    BlockType::MLP | BlockType::MoE => LayerState::Empty,
+                })
+                .collect(),
+        )
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(NEMOTRON_H_LAYER_STATE_SNAPSHOT)
+    }
+
     fn batched_decode_kind(&self) -> BatchedDecodeKind {
         BatchedDecodeKind::Native
     }
+
+    fn forward_layer_state(
+        &self,
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        check_forward_rows("Nemotron-H", &shape, rows, self.num_layers())?;
+        if let [state] = rows {
+            let mut caches = LentNemotronCaches::take(state, &self.block_types)?;
+            return Ok(match (request.input_embeddings, request.last_pos) {
+                (Some(embeds), Some(last_pos)) => {
+                    let h = self.hidden_layer_stack(mlxcel_core::copy(embeds), &mut caches);
+                    let row = mlxcel_core::generate::logits_at_position(&h, last_pos);
+                    self.lm_head.forward(&row)
+                }
+                (Some(embeds), None) => {
+                    self.forward_layer_stack(mlxcel_core::copy(embeds), &mut caches)
+                }
+                (None, Some(last_pos)) => {
+                    self.last_logits_with_caches(request.input_ids, &mut caches, last_pos)
+                }
+                (None, None) => self.forward_with_caches(request.input_ids, &mut caches),
+            });
+        }
+        if request.input_embeddings.is_some() || request.last_pos.is_some() {
+            return Err(
+                "Nemotron-H forward: a multi-row batch takes token ids and returns every position"
+                    .to_string(),
+            );
+        }
+        let mut lent: Vec<LentNemotronCaches<'_>> = rows
+            .iter_mut()
+            .map(|state| LentNemotronCaches::take(state, &self.block_types))
+            .collect::<Result<_, _>>()?;
+        let mut typed: Vec<Vec<NemotronLayerCache>> =
+            lent.iter_mut().map(LentNemotronCaches::take_vec).collect();
+        let logits =
+            if shape[1] != 1 || request.mask.is_some() || !Self::batch_states_uniform(&typed) {
+                let outputs: Vec<_> = typed
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(row, state)| {
+                        let input = mlxcel_core::slice(
+                            request.input_ids,
+                            &[row as i32, 0],
+                            &[row as i32 + 1, shape[1]],
+                        );
+                        self.forward_with_caches(&input, state)
+                    })
+                    .collect();
+                mlxcel_core::concatenate_many(&outputs.iter().map(|v| &**v).collect::<Vec<_>>(), 0)
+            } else {
+                self.forward_native_batch(request.input_ids, &mut typed)
+            };
+        for (row, caches) in lent.iter_mut().zip(typed) {
+            row.replace(caches);
+        }
+        Ok(logits)
+    }
+
     fn forward_batched(
         &self,
         input_ids: &MlxArray,
@@ -3010,82 +3239,25 @@ impl LanguageModel for NemotronHModel {
     ) -> UniquePtr<MlxArray> {
         self.forward_batched_with_ids(input_ids, None, batch_caches, mask)
     }
+
     fn forward_batched_with_ids(
         &self,
         input_ids: &MlxArray,
         seq_ids: Option<&[SequenceId]>,
         batch_caches: &mut [&mut [KVCache]],
-        mask: Option<&MlxArray>,
+        _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input_ids);
-        assert_eq!(shape.len(), 2, "hybrid batch input must be rank 2");
-        assert_eq!(
-            shape[0] as usize,
+        let seq_len = crate::models::ssm_layer_state::check_legacy_batched_with_ids(
+            "Nemotron-H",
+            input_ids,
+            seq_ids,
             batch_caches.len(),
-            "hybrid input batch must match cache rows"
         );
-        if let Some(ids) = seq_ids {
-            assert_eq!(
-                ids.len(),
-                batch_caches.len(),
-                "one sequence id per row required"
-            );
+        if batch_caches.is_empty() {
+            return crate::models::ssm_layer_state::empty_batched_logits(seq_len);
         }
-        route_batched_decode_with_ids(self, input_ids, seq_ids, batch_caches, |_| {
-            let ids = seq_ids.expect("model-owned hybrid batch requires sequence ids");
-            self.sequence_state
-                .validate_sequence_states(ids)
-                .unwrap_or_else(|err| panic!("hybrid batch: {err}"));
-            self.sequence_state
-                .with_batched_sequence_states(ids, |states| {
-                    if shape[1] != 1 || mask.is_some() || !Self::batch_states_uniform(states) {
-                        let outputs: Vec<_> = states
-                            .iter_mut()
-                            .enumerate()
-                            .map(|(row, state)| {
-                                let input = mlxcel_core::slice(
-                                    input_ids,
-                                    &[row as i32, 0],
-                                    &[row as i32 + 1, shape[1]],
-                                );
-                                self.forward_with_caches(&input, state)
-                            })
-                            .collect();
-                        return mlxcel_core::concatenate_many(
-                            &outputs.iter().map(|v| &**v).collect::<Vec<_>>(),
-                            0,
-                        );
-                    }
-                    self.forward_native_batch(input_ids, states)
-                })
-                .unwrap_or_else(|err| panic!("hybrid batch: {err}"))
-        })
-    }
-    fn sync_sequence_storage(
-        &self,
-        seq_id: SequenceId,
-        cache_pool: &mut CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_existing_sequence_state(seq_id, |caches| {
-                let mut cache_idx = 0;
-                let lengths: Vec<_> = self
-                    .block_types
-                    .iter()
-                    .map(|kind| {
-                        if !kind.needs_cache() {
-                            return 0;
-                        }
-                        let len = match &caches[cache_idx] {
-                            NemotronLayerCache::Attention(kv) => kv.live_len().max(0) as usize,
-                            _ => 0,
-                        };
-                        cache_idx += 1;
-                        len
-                    })
-                    .collect();
-                cache_pool.sync_paged_state_with_lengths(seq_id, &lengths)
-            })?
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input_ids, &mut fallback)
     }
 
     fn forward(
@@ -3094,18 +3266,12 @@ impl LanguageModel for NemotronHModel {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        // NemotronH uses mixed cache types (KVCache + MambaCache)
-        self.sequence_state
-            .with_sequence_state(None, |internal| self.forward_with_caches(input, internal))
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input, &mut fallback)
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
-        // Reset fallback internal caches for new generation session
-        self.sequence_state
-            .replace_internal(NemotronHModel::make_caches(self));
-
-        // Return empty KV caches for trait compatibility
-        // Actual caching uses internal_caches
+        *self.fallback.borrow_mut() = NemotronHModel::make_caches(self);
         (0..self
             .block_types
             .iter()
@@ -3125,8 +3291,9 @@ impl LanguageModel for NemotronHModel {
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<mlxcel_core::cache::KVCacheMode>>> {
         crate::models::model_owned::table_less_storage_modes(self.config.num_hidden_layers, |idx| {
             match self.block_types.get(idx) {
-                Some(BlockType::Attention) => mlxcel_core::cache::LayerStateKind::Full,
-                _ => mlxcel_core::cache::LayerStateKind::None,
+                Some(BlockType::Attention) => LayerStateKind::Full,
+                Some(BlockType::Mamba) => LayerStateKind::Recurrent,
+                _ => LayerStateKind::None,
             }
         })
     }
@@ -3135,33 +3302,24 @@ impl LanguageModel for NemotronHModel {
         true
     }
 
-    fn prepare_sequence_state(&self, seq_id: mlxcel_core::cache::SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, NemotronHModel::make_caches(self));
-    }
-
-    fn release_sequence_state_by_id(&self, seq_id: mlxcel_core::cache::SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
+    fn reset_runtime_state(&self) {
+        *self.fallback.borrow_mut() = NemotronHModel::make_caches(self);
     }
 
     fn forward_with_sequence_id(
         &self,
         input_ids: &MlxArray,
-        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || NemotronHModel::make_caches(self),
-            |internal| self.forward_with_caches(input_ids, internal),
-        )
+        if let Some(id) = seq_id {
+            refuse_sequence_id("Nemotron-H", id);
+        }
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input_ids, &mut fallback)
     }
 
-    // The last-logits entry points mirror `forward` and
-    // `forward_with_sequence_id` (same sequence state) and slice before the
-    // head. The embeddings variant follows the trait defaults, which route an
-    // embeddings forward to plain `forward` for this model.
     fn forward_last_logits(
         &self,
         input_ids: &MlxArray,
@@ -3169,110 +3327,39 @@ impl LanguageModel for NemotronHModel {
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_sequence_state(None, |internal| {
-            self.last_logits_with_caches(input_ids, internal, last_pos)
-        })
+        let mut fallback = self.fallback.borrow_mut();
+        self.last_logits_with_caches(input_ids, &mut fallback, last_pos)
     }
 
     fn forward_last_logits_with_sequence_id(
         &self,
         input_ids: &MlxArray,
-        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || NemotronHModel::make_caches(self),
-            |internal| self.last_logits_with_caches(input_ids, internal, last_pos),
-        )
+        if let Some(id) = seq_id {
+            refuse_sequence_id("Nemotron-H", id);
+        }
+        let mut fallback = self.fallback.borrow_mut();
+        self.last_logits_with_caches(input_ids, &mut fallback, last_pos)
     }
 
     fn forward_last_logits_with_embeddings_and_sequence_id(
         &self,
         input_ids: &MlxArray,
         _input_embeddings: Option<&MlxArray>,
-        _seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         caches: &mut [KVCache],
         mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> UniquePtr<MlxArray> {
-        self.forward_last_logits(input_ids, caches, mask, last_pos)
+        self.forward_last_logits_with_sequence_id(input_ids, seq_id, caches, mask, last_pos)
     }
 
     fn supports_snapshot_reuse(&self) -> bool {
         true
-    }
-
-    fn snapshot_sequence_state(
-        &self,
-        seq_id: mlxcel_core::cache::SequenceId,
-        token_len: usize,
-    ) -> Option<mlxcel_core::generate::ModelStateSnapshot> {
-        self.sequence_state
-            .with_sequence_state_ref(seq_id, |state| {
-                let mut snapshot =
-                    mlxcel_core::generate::ModelStateSnapshot::new("nemotron_h", token_len);
-                for (idx, cache) in state.iter().enumerate() {
-                    cache.snapshot_into(&mut snapshot, &format!("layer{idx}"));
-                }
-                snapshot
-            })
-    }
-
-    fn restore_sequence_state(
-        &self,
-        seq_id: mlxcel_core::cache::SequenceId,
-        snapshot: &mlxcel_core::generate::ModelStateSnapshot,
-    ) -> Result<(), String> {
-        if snapshot.family() != "nemotron_h" {
-            return Err(format!(
-                "cannot restore {} snapshot into Nemotron-H",
-                snapshot.family()
-            ));
-        }
-        let mut state = NemotronHModel::make_caches(self);
-        for (idx, cache) in state.iter_mut().enumerate() {
-            cache.restore_from(snapshot, &format!("layer{idx}"));
-        }
-        self.sequence_state.replace_sequence_state(seq_id, state);
-        Ok(())
-    }
-
-    fn trim_state(
-        &self,
-        seq: Option<mlxcel_core::cache::SequenceId>,
-        excess: i32,
-    ) -> Result<(), String> {
-        if excess <= 0 {
-            return Ok(());
-        }
-        let trim = |internal: &mut [_]| {
-            for cache in internal.iter_mut() {
-                match cache {
-                    NemotronLayerCache::Attention(kv) => {
-                        kv.trim(excess);
-                    }
-                    NemotronLayerCache::Mamba(mc) => {
-                        // Mamba caches are recurrent state, not positional.
-                        // Reset them since the SSM/conv state was computed using
-                        // padding tokens and would corrupt subsequent decode steps.
-                        mc.conv_state = None;
-                        mc.ssm_state = None;
-                    }
-                }
-            }
-        };
-        match seq {
-            None => {
-                self.sequence_state.with_sequence_state(None, trim);
-                Ok(())
-            }
-            Some(seq_id) => self
-                .sequence_state
-                .with_existing_sequence_state(seq_id, trim),
-        }
     }
 
     fn supports_padded_prefill(&self) -> bool {

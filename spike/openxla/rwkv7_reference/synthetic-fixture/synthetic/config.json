@@ -1,0 +1,17 @@
+{
+  "model_type": "rwkv7",
+  "hidden_size": 8,
+  "intermediate_size": 16,
+  "num_hidden_layers": 2,
+  "vocab_size": 24,
+  "head_dim": 4,
+  "num_heads": 5,
+  "a_low_rank_dim": 3,
+  "v_low_rank_dim": 2,
+  "gate_low_rank_dim": 3,
+  "decay_low_rank_dim": 2,
+  "norm_eps": 1e-05,
+  "hidden_act": "sqrelu",
+  "tie_word_embeddings": false,
+  "xla_chunk_size": 4
+}

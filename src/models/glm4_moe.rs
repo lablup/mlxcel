@@ -1435,6 +1435,7 @@ mod tests {
 
     #[test]
     fn glm4_moe_native_batch_preserves_partial_rope_and_routed_rows() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let mut args = tiny_moe_args(8);
         args.vocab_size = 24;
         args.use_qk_norm = true;

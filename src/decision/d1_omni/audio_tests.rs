@@ -24,6 +24,7 @@ use super::{MAX_SECONDS, MIN_SAMPLES, SAMPLE_RATE, encoder_config, sanitize_audi
 
 #[test]
 fn clips_are_cut_to_thirty_seconds_and_padded_to_half_a_second() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_eq!(waveform(&[]).len(), MIN_SAMPLES);
     let short = waveform(&[0.5; 10]);
     assert_eq!(short.len(), MIN_SAMPLES);
@@ -36,6 +37,7 @@ fn clips_are_cut_to_thirty_seconds_and_padded_to_half_a_second() {
 
 #[test]
 fn encoder_config_maps_the_nemo_fields() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = encoder_config(&published_config()["audio_config"]);
     assert_eq!(config.hidden_size, 512);
     assert_eq!(config.num_attention_heads, 8);
@@ -50,32 +52,28 @@ fn encoder_config_maps_the_nemo_fields() {
     let _ = json!(null);
 }
 
-/// mlx-audio's STFT frames a padded clip `1 + len / hop` times; the shared
-/// Nemotron default frames it `(len + n_fft) / hop` times.
+/// The shared extractor uses mlx-audio's centered STFT framing.
 #[test]
 fn the_front_end_frames_like_mlx_audio() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = encoder_config(&published_config()["audio_config"]);
     let clip = waveform(&speech());
-    let (_, ours) = NemotronOmniFeatureExtractor::new(&config)
-        .with_mlx_audio_stft()
-        .extract_clip(&clip);
+    let (_, ours) = NemotronOmniFeatureExtractor::new(&config).extract_clip(&clip);
     assert_eq!(ours, 1 + clip.len() / 160);
-    let (_, shared) = NemotronOmniFeatureExtractor::new(&config).extract_clip(&clip);
-    assert_eq!(shared, (clip.len() + 512) / 160);
 }
 
 /// The log-mel features of the speech clip match upstream's (mlx-vlm on
 /// mlx-audio, f32) to 1e-3 at the pinned frames; measured 7.8e-5 over the
-/// whole clip. With the shared periodic Hann window they are off by up to
+/// whole clip. With the old periodic Hann window they are off by up to
 /// 0.15, which the saturated speech answers alone would not show.
 #[test]
 fn speech_log_mel_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture();
     let expected = &fixture["speech_mel"];
     let config = encoder_config(&published_config()["audio_config"]);
-    let (features, frames) = NemotronOmniFeatureExtractor::new(&config)
-        .with_mlx_audio_stft()
-        .extract_clip(&waveform(&speech()));
+    let (features, frames) =
+        NemotronOmniFeatureExtractor::new(&config).extract_clip(&waveform(&speech()));
     assert_eq!(frames as u64, expected["frames"].as_u64().expect("frames"));
     let mut gap = 0.0f32;
     for (frame, row) in expected["rows"].as_object().expect("rows") {
@@ -99,6 +97,7 @@ fn shape(weights: &WeightMap, key: &str) -> Vec<i32> {
 
 #[test]
 fn sanitize_renames_nemo_keys_and_moves_convs_to_mlx_layout() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let zeros = |shape: &[i32]| mlxcel_core::zeros(shape, mlxcel_core::dtype::FLOAT32);
     let mut raw = WeightMap::new();
     raw.insert(

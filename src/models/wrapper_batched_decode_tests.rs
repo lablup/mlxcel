@@ -40,21 +40,25 @@ fn assert_tower<M: LanguageModel>(model: &M) {
 
 #[test]
 fn molmo_tower_runs_native_batched_decode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_tower(&tiny_molmo_model());
 }
 
 #[test]
 fn molmo2_tower_runs_native_batched_decode_with_per_head_qk_norm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_tower(&tiny_molmo2_model());
 }
 
 #[test]
 fn moondream2_tower_runs_native_batched_decode_with_partial_rope() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_tower(&tiny_moondream2_model());
 }
 
 #[test]
 fn moondream3_tower_runs_native_batched_decode_when_rows_share_an_expert() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_moondream3_model();
     let tokens = mlxcel_core::from_slice_i32(NEXT, &[NEXT.len() as i32, 1]);
     let selected = experts_as_i32(&model.first_layer_selected_experts(&tokens));
@@ -64,6 +68,7 @@ fn moondream3_tower_runs_native_batched_decode_when_rows_share_an_expert() {
 
 #[test]
 fn moondream3_tower_runs_native_batched_decode_when_rows_split_across_experts() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_moondream3_model_with_router(true);
     let tokens = mlxcel_core::from_slice_i32(NEXT, &[NEXT.len() as i32, 1]);
     let selected = experts_as_i32(&model.first_layer_selected_experts(&tokens));
@@ -84,6 +89,7 @@ fn experts_as_i32(experts: &mlxcel_core::MlxArray) -> Vec<i32> {
 
 #[test]
 fn jina_vlm_tower_runs_native_batched_decode_with_per_head_qk_norm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_tower(&tiny_jina_vlm_text_model());
 }
 

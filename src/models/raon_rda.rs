@@ -37,8 +37,8 @@
 //! Reference: `Raon1MiniRDA` in
 //! https://huggingface.co/KRAFTON/Raon-1-mini/blob/6691a076/modeling_raon1_mini.py
 //!
-//! Used by: Raon1Mini; kept free of Raon-1-mini config types so Raon-1 nano
-//! (#3438) can load it unchanged.
+//! Used by: Raon1Mini, Raon1Nano (#3438, unchanged: the module takes no
+//! Raon-1 mini config type)
 
 use crate::models::gated_delta::{compute_g_lower_bounded, gated_delta_ops_precise};
 use mlxcel_core::layers::UnifiedLinear;

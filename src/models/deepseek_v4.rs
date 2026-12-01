@@ -38,10 +38,9 @@
 //!   `o_groups`-way grouped low-rank projection followed by `wo_b`.
 //!
 //! Heterogeneous per-layer state (rotating local KV plus one or two pooling
-//! caches) does not fit the trait's homogeneous `&mut [KVCache]`, so the
-//! model owns its state through [`ModelOwnedSequenceState`] the way
-//! [`crate::models::gemma3`] and [`crate::models::afmoe`] do;
-//! `make_caches` returns placeholder `KVCache`s for trait compatibility.
+//! caches) is scheduler-owned via [`LayerState::Composite`] (issue #3329,
+//! ADR 0010); the wrapper retains only a single id-less fallback slot for
+//! bare `forward` callers (CLI / benchmarks).
 //!
 //! Untrusted config: [`ModelArgs::validate`] rejects every scalar that could
 //! size an allocation, divide, or violate an MLX C++ precondition (an MLX
@@ -56,10 +55,10 @@
 //! sharding, and VLM wrapping.
 
 #[path = "deepseek_v4_rope.rs"]
-mod rope;
+pub(crate) mod rope;
 
 #[path = "deepseek_v4_hyper.rs"]
-mod hyper;
+pub(crate) mod hyper;
 
 #[path = "deepseek_v4_compress.rs"]
 mod compress;
@@ -68,7 +67,7 @@ mod compress;
 mod indexer;
 
 #[path = "deepseek_v4_moe.rs"]
-mod moe;
+pub(crate) mod moe;
 
 #[path = "deepseek_v4_attention.rs"]
 mod attention;
@@ -76,14 +75,18 @@ mod attention;
 #[path = "deepseek_v4_sanitize.rs"]
 mod sanitize;
 
+#[path = "deepseek_v4_layer_state.rs"]
+mod layer_state;
+
 #[cfg(test)]
 #[path = "deepseek_v4_tests.rs"]
-mod deepseek_v4_tests;
+pub(crate) mod deepseek_v4_tests;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
-use mlxcel_core::cache::{CachePool, SequenceId, SequenceStateLayout};
+use mlxcel_core::cache::{LayerState, LayerStateForward, LayerStateKind, SequenceId};
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::layers::{KVCache, RMSNorm, RotatingKVCache, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{
@@ -94,11 +97,11 @@ use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
 
 use crate::models::bailing_moe::TokenIdField;
-use crate::models::model_owned::ModelOwnedSequenceState;
 
 use attention::V4Attention;
 use compress::PoolingCache;
 use hyper::{HyperConnection, HyperHead, hc_expand};
+use layer_state::LentV4Caches;
 use moe::DeepseekV4MoE;
 
 /// The compress ratio that switches the compressor into overlap mode and the
@@ -768,8 +771,9 @@ pub struct DeepSeekV4Model {
     sliding_window: i32,
     compress_ratios: Vec<i32>,
     eos_token_ids: Vec<i32>,
-    /// Heterogeneous per-sequence cache state; see the module docs.
-    sequence_state: ModelOwnedSequenceState<V4LayerCache>,
+    /// Id-less fallback slot for bare `forward` callers (CLI, benchmarks).
+    /// Scheduler sequences keep their state in the pool (issue #3329, ADR 0010).
+    fallback: RefCell<Vec<LayerState>>,
 }
 
 impl DeepSeekV4Model {
@@ -828,25 +832,27 @@ impl DeepSeekV4Model {
         };
 
         let compress_ratios: Vec<i32> = args.compress_ratios.iter().map(|&r| r as i32).collect();
-        let model = Self {
+        let sliding_window = args.validated_sliding_window()?;
+        let fallback = RefCell::new(layer_state::make_layer_state(
+            sliding_window,
+            &compress_ratios,
+        ));
+        Ok(Self {
             embed_tokens,
             layers,
             norm,
             hc_head,
             lm_head,
             hc_mult: args.hc_mult as i32,
-            sliding_window: args.validated_sliding_window()?,
+            sliding_window,
             compress_ratios,
             eos_token_ids: args.eos_token_ids(),
-            sequence_state: ModelOwnedSequenceState::new(Vec::new()),
-        };
-        model
-            .sequence_state
-            .replace_internal(model.make_internal_caches());
-        Ok(model)
+            fallback,
+        })
     }
 
-    fn make_internal_caches(&self) -> Vec<V4LayerCache> {
+    #[cfg(test)]
+    pub(crate) fn make_internal_caches(&self) -> Vec<V4LayerCache> {
         self.compress_ratios
             .iter()
             .map(|&ratio| V4LayerCache {
@@ -857,6 +863,7 @@ impl DeepSeekV4Model {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn forward_with_caches(
         &self,
         input_ids: &MlxArray,
@@ -997,20 +1004,24 @@ impl DeepSeekV4Model {
         }
     }
 
-    fn forward_for_sequence(
-        &self,
-        input_ids: &MlxArray,
-        seq_id: Option<SequenceId>,
-    ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_internal_caches(),
-            |caches| self.forward_with_caches(input_ids, caches),
+    fn forward_fallback(&self, request: LayerStateForward<'_>) -> UniquePtr<MlxArray> {
+        let mut state = self.fallback.borrow_mut();
+        self.forward_layer_state(&request, &mut [&mut state])
+            .expect("DeepSeek V4 fallback forward")
+    }
+
+    /// A `KVCache`-slice entry reached with a scheduler sequence id. The
+    /// engine forwards a scheduler-owned sequence through
+    /// `forward_layer_state`, so this is a caller that bypassed the pool.
+    fn refuse_sequence_id(seq_id: SequenceId) -> ! {
+        panic!(
+            "DeepSeek V4 state is scheduler-owned: sequence {seq_id} must be forwarded through \
+             forward_layer_state with its pool layer state"
         )
     }
 }
 
-// LanguageModel trait implementation (model-owned state, gemma3 pattern).
+// LanguageModel trait implementation (scheduler-owned composite state, ADR 0010).
 
 impl LanguageModel for DeepSeekV4Model {
     fn forward(
@@ -1019,7 +1030,7 @@ impl LanguageModel for DeepSeekV4Model {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.forward_for_sequence(input_ids, None)
+        self.forward_fallback(LayerStateForward::tokens(input_ids))
     }
 
     fn forward_with_sequence_id(
@@ -1029,7 +1040,10 @@ impl LanguageModel for DeepSeekV4Model {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.forward_for_sequence(input_ids, seq_id)
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
+        self.forward_fallback(LayerStateForward::tokens(input_ids))
     }
 
     fn forward_with_embeddings_and_sequence_id(
@@ -1040,8 +1054,11 @@ impl LanguageModel for DeepSeekV4Model {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
         // Text-only family: there is no image-embedding prefill path.
-        self.forward_for_sequence(input_ids, seq_id)
+        self.forward_fallback(LayerStateForward::tokens(input_ids))
     }
 
     fn last_row_logits(
@@ -1053,59 +1070,104 @@ impl LanguageModel for DeepSeekV4Model {
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
-        // Text-only family: the embeddings entry runs the text forward too.
-        Some(self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_internal_caches(),
-            |caches| self.forward_rows_with_caches(input_ids, caches, Some(last_pos)),
-        ))
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
+        Some(
+            self.forward_fallback(
+                LayerStateForward::tokens(input_ids).with_last_pos(Some(last_pos)),
+            ),
+        )
     }
 
     fn reset_runtime_state(&self) {
-        self.sequence_state
-            .replace_internal(self.make_internal_caches());
+        *self.fallback.borrow_mut() =
+            layer_state::make_layer_state(self.sliding_window, &self.compress_ratios);
     }
 
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.layers.len())
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(
+            self.compress_ratios
+                .iter()
+                .map(|&ratio| layer_state::layer_kind(self.sliding_window, ratio))
+                .collect(),
+        )
     }
 
-    fn prepare_sequence_state(&self, seq_id: SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, self.make_internal_caches());
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(layer_state::make_layer_state(
+            self.sliding_window,
+            &self.compress_ratios,
+        ))
     }
 
-    fn sync_sequence_storage(
+    /// The local ring is bounded, but the attention and indexer pools keep
+    /// growing with absolute position. Mirror the monotonic token count
+    /// (`local.offset`) so long-context pooled state stays subject to paged
+    /// admission accounting.
+    fn layer_state_paged_lengths(&self, layers: &[LayerState]) -> Vec<usize> {
+        layers
+            .iter()
+            .map(|layer| layer.offset().max(0) as usize)
+            .collect()
+    }
+
+    fn forward_layer_state(
         &self,
-        seq_id: SequenceId,
-        cache_pool: &mut CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_sequence_state_ref(seq_id, |caches| {
-                let accounted_lens: Vec<_> = caches
-                    .iter()
-                    // The local ring is bounded, but the attention and indexer
-                    // pools keep growing with absolute position. Mirror the
-                    // monotonic token count so long-context pooled state stays
-                    // subject to paged admission accounting.
-                    .map(|cache| cache.local.offset.max(0) as usize)
-                    .collect();
-                cache_pool.sync_paged_state_with_lengths(seq_id, &accounted_lens)
-            })
-            .unwrap_or_else(|| {
-                Err(format!(
-                    "missing DeepSeek V4 sequence state while synchronizing sequence {seq_id}"
-                ))
-            })
-    }
-
-    fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        if shape.len() != 2 {
+            return Err(format!(
+                "DeepSeek V4 forward: input_ids must be rank 2, got {shape:?}"
+            ));
+        }
+        if shape[0] as usize != rows.len() {
+            return Err(format!(
+                "DeepSeek V4 forward: input batch {} does not match {} state rows",
+                shape[0],
+                rows.len()
+            ));
+        }
+        if let [row] = rows {
+            let mut lent = LentV4Caches::take(row, self.sliding_window, &self.compress_ratios)?;
+            return Ok(self.forward_rows_with_caches(
+                request.input_ids,
+                &mut lent,
+                request.last_pos,
+            ));
+        }
+        if shape[1] != 1 || request.mask.is_some() {
+            let mut outputs = Vec::with_capacity(rows.len());
+            for (row_idx, row) in rows.iter_mut().enumerate() {
+                let mut lent = LentV4Caches::take(row, self.sliding_window, &self.compress_ratios)?;
+                let input = mlxcel_core::utils::slice_axis(
+                    request.input_ids,
+                    0,
+                    row_idx as i32,
+                    row_idx as i32 + 1,
+                );
+                outputs.push(self.forward_rows_with_caches(&input, &mut lent, request.last_pos));
+            }
+            let output_refs: Vec<_> = outputs.iter().map(|output| &**output).collect();
+            return Ok(mlxcel_core::concatenate_many(&output_refs, 0));
+        }
+        let mut lent_rows: Vec<LentV4Caches<'_>> = rows
+            .iter_mut()
+            .map(|row| LentV4Caches::take(row, self.sliding_window, &self.compress_ratios))
+            .collect::<Result<_, _>>()?;
+        let mut states: Vec<Vec<V4LayerCache>> =
+            lent_rows.iter_mut().map(LentV4Caches::take_vec).collect();
+        let logits = self.forward_batched_decode_with_caches(request.input_ids, &mut states);
+        for (lent, caches) in lent_rows.iter_mut().zip(states) {
+            lent.replace(caches);
+        }
+        Ok(logits)
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
-        // Compatibility only: the real state lives in `sequence_state`.
-        (0..self.layers.len()).map(|_| KVCache::new()).collect()
+        Vec::new()
     }
 
     fn num_layers(&self) -> usize {
@@ -1115,8 +1177,8 @@ impl LanguageModel for DeepSeekV4Model {
     /// No mode table: report the real storage so the server does not fall back to the configured
     /// table (issue #2790). Every layer keeps an FP16 local `RotatingKVCache` (plus pooling).
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<mlxcel_core::cache::KVCacheMode>>> {
-        crate::models::model_owned::table_less_storage_modes(self.layers.len(), |_| {
-            mlxcel_core::cache::LayerStateKind::Full
+        crate::models::model_owned::table_less_storage_modes(self.layers.len(), |idx| {
+            layer_state::layer_kind(self.sliding_window, self.compress_ratios[idx])
         })
     }
 
@@ -1142,55 +1204,23 @@ impl LanguageModel for DeepSeekV4Model {
         input_ids: &MlxArray,
         seq_ids: Option<&[mlxcel_core::cache::SequenceId]>,
         batch_caches: &mut [&mut [mlxcel_core::layers::KVCache]],
-        mask: Option<&MlxArray>,
+        _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input_ids);
-        assert_eq!(shape.len(), 2, "deepseek_v4 batched input must be rank 2");
-        assert_eq!(
-            shape[0] as usize,
-            batch_caches.len(),
-            "deepseek_v4 input batch must match cache rows"
-        );
-        if let Some(ids) = seq_ids {
-            assert_eq!(
-                ids.len(),
-                batch_caches.len(),
-                "deepseek_v4 requires one sequence id per row"
-            );
+        if let Some(ids) = seq_ids
+            && let Some(&first) = ids.first()
+        {
+            Self::refuse_sequence_id(first);
         }
         mlxcel_core::generate::route_batched_decode_with_ids(
             self,
             input_ids,
             seq_ids,
             batch_caches,
-            |batch_caches| {
-                let ids =
-                    seq_ids.expect("deepseek_v4 model-owned batched decode requires sequence ids");
-                if shape[1] != 1 || mask.is_some() {
-                    self.sequence_state
-                        .validate_sequence_states(ids)
-                        .unwrap_or_else(|error| panic!("deepseek_v4 batched decode: {error}"));
-                    let outputs: Vec<_> = batch_caches
-                        .iter_mut()
-                        .enumerate()
-                        .map(|(row, caches)| {
-                            let input = mlxcel_core::utils::slice_axis(
-                                input_ids,
-                                0,
-                                row as i32,
-                                row as i32 + 1,
-                            );
-                            self.forward_with_sequence_id(&input, Some(ids[row]), caches, mask)
-                        })
-                        .collect();
-                    let output_refs: Vec<_> = outputs.iter().map(|output| &**output).collect();
-                    return mlxcel_core::concatenate_many(&output_refs, 0);
-                }
-                self.sequence_state
-                    .with_batched_sequence_states(ids, |states| {
-                        self.forward_batched_decode_with_caches(input_ids, states)
-                    })
-                    .unwrap_or_else(|error| panic!("deepseek_v4 batched decode: {error}"))
+            |_| {
+                panic!(
+                    "deepseek_v4 multi-sequence batched decode requires forward_layer_state with \
+                     pool layer state"
+                )
             },
         )
     }

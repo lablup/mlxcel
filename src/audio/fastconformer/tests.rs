@@ -199,6 +199,7 @@ pub(super) fn mel(frames: i32, feat: i32) -> UniquePtr<MlxArray> {
 
 #[test]
 fn subsampling_lengths_128_mel_frames_give_17() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = ConformerArgs::default();
     // Causal padding (2, 1): 128 -> 65 -> 33 -> 17 (both time and frequency).
     assert_eq!(args.subsampled_length(128), 17);
@@ -220,6 +221,7 @@ fn subsampling_lengths_128_mel_frames_give_17() {
 
 #[test]
 fn chunked_limited_mask_70_0_allows_self_and_70_left() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let t = 100usize;
     let mask = array_to_vec_f32(&chunked_limited_mask(t, 70, 0));
     assert_eq!(mask.len(), t * t);
@@ -251,6 +253,7 @@ fn chunked_limited_mask_70_0_allows_self_and_70_left() {
 
 #[test]
 fn rel_shift_matches_hand_indexing() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let values: Vec<f32> = (0..3)
         .flat_map(|i| (0..5).map(move |j| (10 * i + j) as f32))
         .collect();
@@ -273,6 +276,7 @@ fn rel_shift_matches_hand_indexing() {
 
 #[test]
 fn rel_pos_embedding_rows_run_from_l_minus_1_down() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let pe = rel_pos_embedding(4, 8);
     assert_eq!(mlxcel_core::array_shape(&pe), vec![1, 7, 8]);
     let v = array_to_vec_f32(&pe);
@@ -286,6 +290,7 @@ fn rel_pos_embedding_rows_run_from_l_minus_1_down() {
 
 #[test]
 fn block_output_shape_and_layout_gate_is_idempotent() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let torch = tiny_weights("enc");
     let mlx = to_mlx_layout(&torch);
     let args = tiny_args();
@@ -310,6 +315,7 @@ fn block_output_shape_and_layout_gate_is_idempotent() {
 
 #[test]
 fn perception_projects_and_returns_encoder_output() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut w = tiny_weights("p.encoder");
     let mut s = 5u64;
     put(&mut w, "p.proj.weight", &[12, 8], &mut s, 0.3);
@@ -323,6 +329,7 @@ fn perception_projects_and_returns_encoder_output() {
 
 #[test]
 fn bad_inputs_and_weights_fail_cleanly() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let w = tiny_weights("enc");
     let enc = FastConformerEncoder::from_weights(&w, "enc", &args, (64, 4)).unwrap();
@@ -345,6 +352,7 @@ fn bad_inputs_and_weights_fail_cleanly() {
 
 #[test]
 fn config_accepts_flat_and_nested_context_sizes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let nested: ConformerArgs =
         serde_json::from_str(r#"{"att_context_size": [[70, 0]], "dropout": 0.1}"#).unwrap();
     let flat: ConformerArgs = serde_json::from_str(r#"{"att_context_size": [70, 0]}"#).unwrap();
@@ -399,6 +407,7 @@ pub(crate) fn insert_quantized(
 
 #[test]
 fn attention_loads_non_default_quantization() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     const D: i32 = 64;
     let mut seed = 21u64;
     let mut dense_src = WeightMap::new();
@@ -462,6 +471,7 @@ fn attention_loads_non_default_quantization() {
 /// builds resolve bf16 + f32 to bf16 instead (issue #2087).
 #[test]
 fn perception_f32_weights_match_the_promoted_bf16_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut w = tiny_weights("p.encoder");
     let mut s = 5u64;
     put(&mut w, "p.proj.weight", &[12, 8], &mut s, 0.3);

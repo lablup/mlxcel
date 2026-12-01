@@ -1,0 +1,26 @@
+{
+  "request": 2,
+  "mode": "nonstream",
+  "started": 1796119860.7496374,
+  "ended": 1796119866.905382,
+  "body": {
+    "id": "cmpl-b1e028a5-697b-4372-a72a-0ab82784cf99",
+    "object": "text_completion",
+    "created": 1796119866,
+    "model": "qwen3.5-0.8b",
+    "system_fingerprint": null,
+    "choices": [
+      {
+        "index": 0,
+        "text": " Berlin.\nThe following is a list of the most recent changes to the following:\nThe following is a list of the most recent changes to the following:\nThe following is a list of the",
+        "finish_reason": "length",
+        "logprobs": null
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 5,
+      "completion_tokens": 40,
+      "total_tokens": 45
+    }
+  }
+}

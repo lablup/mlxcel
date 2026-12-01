@@ -6,7 +6,7 @@
 
 ## 차트 버전
 
-차트 버전은 mlxcel 릴리스와 함께 움직입니다. 릴리스 워크플로는 `version`과 `appVersion`을 모두 앞의 `v`를 뗀 릴리스 버전으로 설정해 차트를 패키징하고 그 릴리스의 이미지가 게시된 뒤에 푸시합니다. 그래서 차트의 기본 이미지 `ghcr.io/lablup/mlxcel:v<appVersion>-cuda13`은 게시된 모든 차트에 대해 실제로 존재합니다. 차트만 고친 내용은 다음 릴리스에 함께 나갑니다. 차트는 이미지를 게시한 릴리스에만 만들어지므로 첫 차트는 `v0.9.0-beta.3` 다음 릴리스입니다.
+차트 버전은 mlxcel 릴리스와 함께 움직입니다. 릴리스 워크플로는 `version`과 `appVersion`을 모두 앞의 `v`를 뗀 릴리스 버전으로 설정해 차트를 패키징하고 그 릴리스의 이미지가 게시된 뒤에 푸시합니다. 그래서 차트의 기본 이미지 `ghcr.io/lablup/mlxcel:v<appVersion>-cuda13`은 게시된 모든 차트에 대해 실제로 존재합니다. 차트만 고친 내용은 다음 릴리스에 함께 나갑니다. 차트는 이미지를 게시한 릴리스에만 만들어지므로 첫 차트는 `v0.9.0`입니다.
 
 | 릴리스 태그 | 차트 버전 | 기본 이미지 |
 |---|---|---|
@@ -125,7 +125,7 @@ kind v0.33.0(Kubernetes v1.37)에서 `fsGroup: 65532`로 kubelet이 `/cache`에 
 
 ### HuggingFace 캐시
 
-`HF_HOME`과 `HF_HUB_CACHE`는 모델 볼륨(`/models/.huggingface`)을 가리킵니다. 그렇지 않으면 `HOME=/cache` 때문에 모델 리졸버가 `/cache/.cache/huggingface/hub`의 HuggingFace 캐시 스냅샷을 소유자 검사 없이 `/models`보다 먼저 찾게 되고 캐시 볼륨에 쓸 수 있는 누구나 모델을 바꿔치기할 수 있습니다. 차트는 `extraEnv`로 이 두 변수를 설정하려는 시도를 거부합니다.
+`HF_HOME`과 `HF_HUB_CACHE`는 모델 볼륨(`/models/.huggingface`)을 가리킵니다. 그렇지 않으면 `HOME=/cache` 때문에 모델 리졸버가 `/cache/.cache/huggingface/hub`의 HuggingFace 캐시 스냅샷을 `/models`보다 먼저 찾습니다. 리졸버는 다른 계정이 쓰거나 조회를 돌릴 수 있는 스냅샷을 거부하므로 그룹 쓰기가 가능한 캐시 볼륨에서는 그런 스냅샷을 경고와 함께 건너뛰며, HuggingFace 캐시를 모델 볼륨으로 옮기면 캐시 볼륨이 모델 해석에 아예 관여하지 않습니다. `download` initContainer는 모델을 HuggingFace 캐시가 아니라 `/models/<owner>/<name>`에 쓰므로 서버는 그곳에서 모델을 찾습니다. 차트는 `extraEnv`로 이 두 변수를 설정하려는 시도를 거부합니다.
 
 ## GPU 스케줄링
 

@@ -1,0 +1,753 @@
+{
+ "source": "Nikity/lille-130m-instruct slow files via transformers GPT2Tokenizer",
+ "transformers": "5.24.1",
+ "tokenizers": "0.23.3",
+ "cases": [
+  {
+   "prompt": "Hello",
+   "ids": [
+    18435
+   ],
+   "ids_with_specials": [
+    18435
+   ],
+   "decoded": " Hello",
+   "decoded_skip_special": " Hello"
+  },
+  {
+   "prompt": "Hello, world!",
+   "ids": [
+    18435,
+    11,
+    995,
+    0
+   ],
+   "ids_with_specials": [
+    18435,
+    11,
+    995,
+    0
+   ],
+   "decoded": " Hello, world!",
+   "decoded_skip_special": " Hello, world!"
+  },
+  {
+   "prompt": "<|user|>Hi there<|assistant|>",
+   "ids": [
+    32766,
+    15902,
+    612,
+    32765
+   ],
+   "ids_with_specials": [
+    32766,
+    15902,
+    612,
+    32765
+   ],
+   "decoded": "<|user|> Hi there<|assistant|>",
+   "decoded_skip_special": " Hi there"
+  },
+  {
+   "prompt": "naïve café 123",
+   "ids": [
+    12385,
+    26884,
+    303,
+    19945,
+    2634,
+    17031
+   ],
+   "ids_with_specials": [
+    12385,
+    26884,
+    303,
+    19945,
+    2634,
+    17031
+   ],
+   "decoded": " naïve café 123",
+   "decoded_skip_special": " naïve café 123"
+  },
+  {
+   "prompt": " Hello",
+   "ids": [
+    18435
+   ],
+   "ids_with_specials": [
+    18435
+   ],
+   "decoded": " Hello",
+   "decoded_skip_special": " Hello"
+  },
+  {
+   "prompt": "  two leading spaces",
+   "ids": [
+    220,
+    734,
+    3756,
+    9029
+   ],
+   "ids_with_specials": [
+    220,
+    734,
+    3756,
+    9029
+   ],
+   "decoded": "  two leading spaces",
+   "decoded_skip_special": "  two leading spaces"
+  },
+  {
+   "prompt": "trailing spaces   ",
+   "ids": [
+    25462,
+    9029,
+    220,
+    220,
+    220
+   ],
+   "ids_with_specials": [
+    25462,
+    9029,
+    220,
+    220,
+    220
+   ],
+   "decoded": " trailing spaces   ",
+   "decoded_skip_special": " trailing spaces   "
+  },
+  {
+   "prompt": "tabs\tand\ttabs",
+   "ids": [
+    22524,
+    197,
+    392,
+    197,
+    8658,
+    82
+   ],
+   "ids_with_specials": [
+    22524,
+    197,
+    392,
+    197,
+    8658,
+    82
+   ],
+   "decoded": " tabs\tand\ttabs",
+   "decoded_skip_special": " tabs\tand\ttabs"
+  },
+  {
+   "prompt": "line one\nline two\n\nline four",
+   "ids": [
+    1627,
+    530,
+    198,
+    1370,
+    734,
+    198,
+    198,
+    1370,
+    1440
+   ],
+   "ids_with_specials": [
+    1627,
+    530,
+    198,
+    1370,
+    734,
+    198,
+    198,
+    1370,
+    1440
+   ],
+   "decoded": " line one\nline two\n\nline four",
+   "decoded_skip_special": " line one\nline two\n\nline four"
+  },
+  {
+   "prompt": "\n\nleading newlines",
+   "ids": [
+    220,
+    198,
+    198,
+    12294,
+    649,
+    6615
+   ],
+   "ids_with_specials": [
+    220,
+    198,
+    198,
+    12294,
+    649,
+    6615
+   ],
+   "decoded": " \n\nleading newlines",
+   "decoded_skip_special": " \n\nleading newlines"
+  },
+  {
+   "prompt": "CRLF\r\nline",
+   "ids": [
+    327,
+    7836,
+    37,
+    201,
+    198,
+    1370
+   ],
+   "ids_with_specials": [
+    327,
+    7836,
+    37,
+    201,
+    198,
+    1370
+   ],
+   "decoded": " CRLF\r\nline",
+   "decoded_skip_special": " CRLF\r\nline"
+  },
+  {
+   "prompt": "multiple     internal      spaces",
+   "ids": [
+    3294,
+    220,
+    220,
+    220,
+    220,
+    5387,
+    220,
+    220,
+    220,
+    220,
+    220,
+    9029
+   ],
+   "ids_with_specials": [
+    3294,
+    220,
+    220,
+    220,
+    220,
+    5387,
+    220,
+    220,
+    220,
+    220,
+    220,
+    9029
+   ],
+   "decoded": " multiple     internal      spaces",
+   "decoded_skip_special": " multiple     internal      spaces"
+  },
+  {
+   "prompt": "<|startoftext|>Once upon a time<|endoftext|>",
+   "ids": [
+    32767,
+    4874,
+    2402,
+    257,
+    640,
+    32764
+   ],
+   "ids_with_specials": [
+    32767,
+    4874,
+    2402,
+    257,
+    640,
+    32764
+   ],
+   "decoded": "<|startoftext|> Once upon a time<|endoftext|>",
+   "decoded_skip_special": " Once upon a time"
+  },
+  {
+   "prompt": "text<|endoftext|>more text",
+   "ids": [
+    2420,
+    32764,
+    517,
+    2420
+   ],
+   "ids_with_specials": [
+    2420,
+    32764,
+    517,
+    2420
+   ],
+   "decoded": " text<|endoftext|> more text",
+   "decoded_skip_special": " text more text"
+  },
+  {
+   "prompt": " <|user|> spaced special <|assistant|> ",
+   "ids": [
+    220,
+    32766,
+    599,
+    2286,
+    2041,
+    220,
+    32765,
+    220
+   ],
+   "ids_with_specials": [
+    220,
+    32766,
+    599,
+    2286,
+    2041,
+    220,
+    32765,
+    220
+   ],
+   "decoded": " <|user|> spaced special <|assistant|> ",
+   "decoded_skip_special": "  spaced special  "
+  },
+  {
+   "prompt": "<|pad|><|pad|>",
+   "ids": [
+    32763,
+    32763
+   ],
+   "ids_with_specials": [
+    32763,
+    32763
+   ],
+   "decoded": "<|pad|><|pad|>",
+   "decoded_skip_special": ""
+  },
+  {
+   "prompt": "Emoji 😀🎉 and CJK 中文字符 日本語 한국어",
+   "ids": [
+    2295,
+    31370,
+    30325,
+    222,
+    8582,
+    236,
+    231,
+    290,
+    27731,
+    42,
+    220,
+    10310,
+    255,
+    23877,
+    229,
+    27764,
+    245,
+    163,
+    105,
+    99,
+    10545,
+    245,
+    98,
+    17312,
+    105,
+    164,
+    103,
+    252,
+    220,
+    169,
+    243,
+    250,
+    166,
+    113,
+    255,
+    168,
+    244,
+    112
+   ],
+   "ids_with_specials": [
+    2295,
+    31370,
+    30325,
+    222,
+    8582,
+    236,
+    231,
+    290,
+    27731,
+    42,
+    220,
+    10310,
+    255,
+    23877,
+    229,
+    27764,
+    245,
+    163,
+    105,
+    99,
+    10545,
+    245,
+    98,
+    17312,
+    105,
+    164,
+    103,
+    252,
+    220,
+    169,
+    243,
+    250,
+    166,
+    113,
+    255,
+    168,
+    244,
+    112
+   ],
+   "decoded": " Emoji 😀🎉 and CJK 中文字符 日本語 한국어",
+   "decoded_skip_special": " Emoji 😀🎉 and CJK 中文字符 日本語 한국어"
+  },
+  {
+   "prompt": "Ünïcödé àccents: Ångström, Øre, façade",
+   "ids": [
+    6184,
+    250,
+    77,
+    26884,
+    66,
+    9101,
+    67,
+    2634,
+    28141,
+    535,
+    658,
+    25,
+    6184,
+    227,
+    782,
+    2536,
+    9101,
+    76,
+    11,
+    6184,
+    246,
+    260,
+    11,
+    24685,
+    16175,
+    671
+   ],
+   "ids_with_specials": [
+    6184,
+    250,
+    77,
+    26884,
+    66,
+    9101,
+    67,
+    2634,
+    28141,
+    535,
+    658,
+    25,
+    6184,
+    227,
+    782,
+    2536,
+    9101,
+    76,
+    11,
+    6184,
+    246,
+    260,
+    11,
+    24685,
+    16175,
+    671
+   ],
+   "decoded": " Ünïcödé àccents: Ångström, Øre, façade",
+   "decoded_skip_special": " Ünïcödé àccents: Ångström, Øre, façade"
+  },
+  {
+   "prompt": "Numbers 1234567890 and 3.14159 and 1,000,000",
+   "ids": [
+    27797,
+    17031,
+    2231,
+    30924,
+    3829,
+    290,
+    513,
+    13,
+    1415,
+    19707,
+    290,
+    352,
+    11,
+    830,
+    11,
+    830
+   ],
+   "ids_with_specials": [
+    27797,
+    17031,
+    2231,
+    30924,
+    3829,
+    290,
+    513,
+    13,
+    1415,
+    19707,
+    290,
+    352,
+    11,
+    830,
+    11,
+    830
+   ],
+   "decoded": " Numbers 1234567890 and 3.14159 and 1,000,000",
+   "decoded_skip_special": " Numbers 1234567890 and 3.14159 and 1,000,000"
+  },
+  {
+   "prompt": "Code: def f(x):\n    return x ** 2  # square",
+   "ids": [
+    6127,
+    25,
+    825,
+    277,
+    7,
+    87,
+    2599,
+    198,
+    220,
+    220,
+    220,
+    1441,
+    2124,
+    12429,
+    362,
+    220,
+    1303,
+    6616
+   ],
+   "ids_with_specials": [
+    6127,
+    25,
+    825,
+    277,
+    7,
+    87,
+    2599,
+    198,
+    220,
+    220,
+    220,
+    1441,
+    2124,
+    12429,
+    362,
+    220,
+    1303,
+    6616
+   ],
+   "decoded": " Code: def f(x):\n    return x ** 2  # square",
+   "decoded_skip_special": " Code: def f(x):\n    return x ** 2  # square"
+  },
+  {
+   "prompt": "I'm can't won't they're we've I'd you'll",
+   "ids": [
+    314,
+    1101,
+    460,
+    470,
+    1839,
+    470,
+    484,
+    821,
+    356,
+    1053,
+    314,
+    1549,
+    345,
+    1183
+   ],
+   "ids_with_specials": [
+    314,
+    1101,
+    460,
+    470,
+    1839,
+    470,
+    484,
+    821,
+    356,
+    1053,
+    314,
+    1549,
+    345,
+    1183
+   ],
+   "decoded": " I'm can't won't they're we've I'd you'll",
+   "decoded_skip_special": " I'm can't won't they're we've I'd you'll"
+  },
+  {
+   "prompt": "URL https://example.com/path?q=1&r=2",
+   "ids": [
+    10289,
+    3740,
+    1378,
+    20688,
+    13,
+    785,
+    14,
+    6978,
+    30,
+    80,
+    28,
+    16,
+    5,
+    81,
+    28,
+    17
+   ],
+   "ids_with_specials": [
+    10289,
+    3740,
+    1378,
+    20688,
+    13,
+    785,
+    14,
+    6978,
+    30,
+    80,
+    28,
+    16,
+    5,
+    81,
+    28,
+    17
+   ],
+   "decoded": " URL https://example.com/path?q=1&r=2",
+   "decoded_skip_special": " URL https://example.com/path?q=1&r=2"
+  },
+  {
+   "prompt": "Mixed nbsp em-space​zwsp",
+   "ids": [
+    337,
+    2966,
+    1849,
+    77,
+    24145,
+    447,
+    225,
+    368,
+    12,
+    13200,
+    9525,
+    89,
+    86,
+    2777
+   ],
+   "ids_with_specials": [
+    337,
+    2966,
+    1849,
+    77,
+    24145,
+    447,
+    225,
+    368,
+    12,
+    13200,
+    9525,
+    89,
+    86,
+    2777
+   ],
+   "decoded": " Mixed nbsp em-space​zwsp",
+   "decoded_skip_special": " Mixed nbsp em-space​zwsp"
+  },
+  {
+   "prompt": "Hello<|user|>",
+   "ids": [
+    18435,
+    32766
+   ],
+   "ids_with_specials": [
+    18435,
+    32766
+   ],
+   "decoded": " Hello<|user|>",
+   "decoded_skip_special": " Hello"
+  },
+  {
+   "prompt": "",
+   "ids": [],
+   "ids_with_specials": [],
+   "decoded": "",
+   "decoded_skip_special": ""
+  },
+  {
+   "prompt": " ",
+   "ids": [
+    220
+   ],
+   "ids_with_specials": [
+    220
+   ],
+   "decoded": " ",
+   "decoded_skip_special": " "
+  },
+  {
+   "prompt": "\n",
+   "ids": [
+    220,
+    198
+   ],
+   "ids_with_specials": [
+    220,
+    198
+   ],
+   "decoded": " \n",
+   "decoded_skip_special": " \n"
+  },
+  {
+   "prompt": "<|user|>What is the capital of France?<|assistant|>The capital of France is Paris.<|endoftext|>",
+   "ids": [
+    32766,
+    1867,
+    318,
+    262,
+    3139,
+    286,
+    4881,
+    30,
+    32765,
+    383,
+    3139,
+    286,
+    4881,
+    318,
+    6342,
+    13,
+    32764
+   ],
+   "ids_with_specials": [
+    32766,
+    1867,
+    318,
+    262,
+    3139,
+    286,
+    4881,
+    30,
+    32765,
+    383,
+    3139,
+    286,
+    4881,
+    318,
+    6342,
+    13,
+    32764
+   ],
+   "decoded": "<|user|> What is the capital of France?<|assistant|> The capital of France is Paris.<|endoftext|>",
+   "decoded_skip_special": " What is the capital of France? The capital of France is Paris."
+  }
+ ]
+}

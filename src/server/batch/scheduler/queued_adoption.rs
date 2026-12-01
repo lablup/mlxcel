@@ -73,11 +73,17 @@ impl BatchScheduler {
         {
             tracing::warn!("dropped adoption: reasoning effort not carried over: {err}");
         }
+        let prompt_len = self
+            .prefill_queue
+            .get_mut(old_id)
+            .map(|s| s.prompt_tokens.len())
+            .unwrap_or(0);
         if let Some(mut ctx) = self.prompt_cache_seq_ctx.remove(&old_id) {
             // The request now prefills every row itself, so nothing it stores
             // descends from the dropped prefix (issue #3047).
             ctx.snapshot_lineage = Default::default();
             self.prompt_cache_seq_ctx.insert(new_id, ctx);
+            self.install_sliding_anchors(new_id, prompt_len);
         }
         if let Some(seq) = self.prefill_queue.get_mut(old_id) {
             tracing::info!(

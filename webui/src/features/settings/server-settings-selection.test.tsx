@@ -1,4 +1,4 @@
-import React, { act } from 'react';
+import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import bootstrap from '../../../../tests/fixtures/webui/examples/bootstrap.model-free.json';

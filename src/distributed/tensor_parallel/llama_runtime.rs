@@ -493,6 +493,19 @@ impl TensorParallelQwen35Model {
         let config_str = crate::models::sanitize_config_json(&config_str);
         let config_json: serde_json::Value =
             serde_json::from_str(&config_str).context("failed to parse qwen3.5 config json")?;
+        // A Prism Hadamard pack rotates every packed projection on its input
+        // axis. Sharding the packed plane does not shard the sign vectors, so
+        // the per-rank rotation would be wrong. Reject rather than decode in
+        // the wrong basis.
+        if mlxcel_core::hadamard::manifest_from_config(&config_json)
+            .map_err(anyhow::Error::msg)?
+            .is_some()
+        {
+            bail!(
+                "prism_hadamard_qwen35 packs are not supported by tensor parallelism \
+                 (the Hadamard sign vectors are not sharded)"
+            );
+        }
         let mut text_config = config_json
             .get("text_config")
             .cloned()

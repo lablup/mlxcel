@@ -469,9 +469,11 @@ fn serve_preflight_kv_mode(
         args.batch_quant.kv_skip_last_layer,
     )
     .map_err(|e| anyhow::anyhow!("batch KV cache quant error: {e}"))?;
-    Ok(mlxcel::server::effective_serve_kv_cache_mode(
-        requested, batch, model_path,
-    ))
+    let swa_full = args.context_compat.swa_full.unwrap_or(false);
+    Ok(
+        mlxcel::server::effective_serve_kv_cache_mode(requested, batch, model_path)
+            .with_swa_full(swa_full),
+    )
 }
 
 fn serve_preflight_ctx_len(args: &crate::ServeArgs) -> u64 {
@@ -930,6 +932,8 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         seed: args.seed,
         repeat_last_n: args.repeat_last_n,
         repeat_penalty: args.repeat_penalty,
+        repeat_penalty_was_set: long_cli_flag_was_set("repeat-penalty"),
+        repeat_last_n_was_set: long_cli_flag_was_set("repeat-last-n"),
         presence_penalty: args.presence_penalty,
         presence_penalty_was_set: long_cli_flag_was_set("presence-penalty"),
         frequency_penalty: args.frequency_penalty,
@@ -1072,6 +1076,7 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         // serve-level block-diffusion knobs (#217 phase 3). Only diffusion
         // models read them; autoregressive models ignore them.
         max_denoising_steps: args.diffusion.max_denoising_steps,
+        diffusing_interval: args.diffusion.diffusing_interval.get(),
         diffusion_sampler: args.diffusion.diffusion_sampler,
         diffusion_threshold: args.diffusion.diffusion_threshold,
         rope: args.rope.clone(),

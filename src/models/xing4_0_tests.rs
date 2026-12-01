@@ -560,6 +560,7 @@ fn tiny_model_forward_is_finite_and_last_row_matches() {
 
 #[test]
 fn tiny_model_batched_decode_matches_sequential() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let model = tiny_model(&tiny_config(None));
     crate::models::batched_decode_harness::assert_batched_decode_matches_sequential(
@@ -587,6 +588,7 @@ fn yarn_block() -> serde_json::Value {
 /// batched decode path uses the same table as the single-sequence one.
 #[test]
 fn yarn_rope_scaling_installs_a_table_on_every_attention() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let plain = tiny_model(&tiny_config(None));
     assert!(

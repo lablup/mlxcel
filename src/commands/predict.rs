@@ -130,7 +130,7 @@ fn load_predict_video(
 }
 
 fn keep_all_video_frames(model_type: &str, task: Option<&str>) -> bool {
-    model_type == "video_depth_anything"
+    matches!(model_type, "video_depth_anything" | "depth_pro_2")
         || (task == Some("track")
             && matches!(
                 model_type,

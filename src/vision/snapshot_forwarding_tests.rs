@@ -90,12 +90,17 @@ fn every_snapshot_backbone_wrapper_forwards_snapshot_reuse() {
     );
 }
 
-/// Wrappers whose text backbone is scheduler-owned (issue #3254), or can be:
-/// `mod.rs` holds any `LoadedModel`, Gemma 3 among them.
+/// Wrappers whose text backbone is scheduler-owned (issues #3254, #3324, #3325),
+/// or can be: `mod.rs` holds any `LoadedModel`, Gemma 3 among them.
 const SCHEDULER_OWNED_WRAPPERS: &[(&str, &str)] = &[
+    ("gemma4_unified.rs", include_str!("gemma4_unified.rs")),
+    ("gemma4_vl.rs", include_str!("gemma4_vl.rs")),
+    ("mimo_v2_vl.rs", include_str!("mimo_v2_vl.rs")),
     ("minicpmv4_6_vl.rs", include_str!("minicpmv4_6_vl.rs")),
     ("mod.rs", include_str!("mod.rs")),
+    ("muse_glimmer_vlm.rs", include_str!("muse_glimmer_vlm.rs")),
     ("qwen3_5_vl.rs", include_str!("qwen3_5_vl.rs")),
+    ("step3p7.rs", include_str!("step3p7.rs")),
 ];
 
 /// A scheduler-owned backbone keeps its state in the pool entry. The pool

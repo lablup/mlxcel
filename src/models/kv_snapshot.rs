@@ -79,7 +79,8 @@ use mlxcel_core::{MlxArray, UniquePtr};
 /// `chunked` is not parameterized: Llama 4 is its only holder and it has no
 /// pre-existing spelling to preserve.
 ///
-/// Used by: Gemma 3, AFMoE, Kolibri-1, Gemma 4, Llama 4, Muse Glimmer.
+/// Used by: Gemma 3, AFMoE, Kolibri-1, Gemma 4, Llama 4, Muse Glimmer, LFM3,
+/// Raon-1 mini and nano (`raon1_mini_snapshot.rs`, its MLA layers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KvSnapshotNames {
     /// Human-readable family label used in error messages, for example
@@ -90,6 +91,9 @@ pub(crate) struct KvSnapshotNames {
     /// Tensor-name segment and error-message word for [`RotatingKVCache`]
     /// state.
     pub rotating: &'static str,
+    /// Tensor-name segment and error-message word for [`ChunkedKVCache`]
+    /// state.
+    pub chunked: &'static str,
 }
 
 impl KvSnapshotNames {
@@ -102,7 +106,13 @@ impl KvSnapshotNames {
             family,
             standard,
             rotating,
+            chunked: CHUNKED,
         }
+    }
+
+    pub(crate) const fn with_chunked(mut self, chunked: &'static str) -> Self {
+        self.chunked = chunked;
+        self
     }
 }
 
@@ -251,7 +261,7 @@ pub(crate) fn restore_kv_sidecars(
 /// what it stored before quantized snapshots existed.
 ///
 /// Used by: Gemma 3, AFMoE, Kolibri-1, Gemma 4, Llama 4, Muse Glimmer,
-/// Qwen4-Exp, Raon-1 mini.
+/// Qwen4-Exp, Raon-1 mini, LFM3.
 pub(crate) fn snapshot_standard(
     cache: &KVCache,
     snapshot: &mut ModelStateSnapshot,
@@ -317,7 +327,7 @@ pub(crate) fn snapshot_standard(
 /// error rather than a silent reinterpretation of a quantized buffer.
 ///
 /// Used by: Gemma 3, AFMoE, Kolibri-1, Gemma 4, Llama 4, Muse Glimmer,
-/// Qwen4-Exp, Raon-1 mini.
+/// Qwen4-Exp, Raon-1 mini, LFM3.
 pub(crate) fn restore_standard(
     cache: &mut KVCache,
     snapshot: &ModelStateSnapshot,
@@ -469,7 +479,7 @@ pub(crate) fn truncate_standard(
 /// which keeps the label. An aligned `Turbo4Asym` ring has no `.values`: it
 /// stores `.v_packed`, `.v_norms` and `.v_rescale` beside its keys.
 ///
-/// Used by: Gemma 3, AFMoE, Kolibri-1, Gemma 4, Muse Glimmer.
+/// Used by: Gemma 3, AFMoE, Kolibri-1, Gemma 4, Muse Glimmer, LFM3.
 pub(crate) fn snapshot_rotating(
     cache: &RotatingKVCache,
     snapshot: &mut ModelStateSnapshot,
@@ -564,7 +574,7 @@ pub(crate) fn snapshot_rotating(
 /// that store the same plain rows: the label is model configuration, and a
 /// snapshot taken under another one came from another configuration.
 ///
-/// Used by: Gemma 3, AFMoE, Kolibri-1, Gemma 4, Muse Glimmer.
+/// Used by: Gemma 3, AFMoE, Kolibri-1, Gemma 4, Muse Glimmer, LFM3.
 pub(crate) fn restore_rotating(
     cache: &mut RotatingKVCache,
     snapshot: &ModelStateSnapshot,
@@ -757,30 +767,26 @@ pub(crate) fn snapshot_chunked(
     prefix: &str,
     names: KvSnapshotNames,
 ) -> Result<(), String> {
-    let family = names.family;
+    let (family, kind) = (names.family, names.chunked);
     if cache.keys.is_none() && cache.values.is_none() {
         return Ok(());
     }
     if cache.keys.is_some() != cache.values.is_some() {
         return Err(format!(
-            "{family} snapshot {prefix}: {CHUNKED} cache has only one of keys/values"
+            "{family} snapshot {prefix}: {kind} cache has only one of keys/values"
         ));
     }
-    push_optional(snapshot, format!("{prefix}.{CHUNKED}.keys"), &cache.keys);
-    push_optional(
-        snapshot,
-        format!("{prefix}.{CHUNKED}.values"),
-        &cache.values,
-    );
+    push_optional(snapshot, format!("{prefix}.{kind}.keys"), &cache.keys);
+    push_optional(snapshot, format!("{prefix}.{kind}.values"), &cache.values);
     push_i32(
         snapshot,
-        format!("{prefix}.{CHUNKED}.chunk_size"),
+        format!("{prefix}.{kind}.chunk_size"),
         cache.chunk_size,
     );
-    push_i32(snapshot, format!("{prefix}.{CHUNKED}.offset"), cache.offset);
+    push_i32(snapshot, format!("{prefix}.{kind}.offset"), cache.offset);
     push_i32(
         snapshot,
-        format!("{prefix}.{CHUNKED}.start_position"),
+        format!("{prefix}.{kind}.start_position"),
         cache.start_position,
     );
     Ok(())
@@ -799,32 +805,32 @@ pub(crate) fn restore_chunked(
     prefix: &str,
     names: KvSnapshotNames,
 ) -> Result<(), String> {
-    let family = names.family;
-    let keys = restore_optional(snapshot, format!("{prefix}.{CHUNKED}.keys"));
-    let values = restore_optional(snapshot, format!("{prefix}.{CHUNKED}.values"));
+    let (family, kind) = (names.family, names.chunked);
+    let keys = restore_optional(snapshot, format!("{prefix}.{kind}.keys"));
+    let values = restore_optional(snapshot, format!("{prefix}.{kind}.values"));
     if keys.is_none() && values.is_none() {
         return Ok(());
     }
     if keys.is_some() != values.is_some() {
         return Err(format!(
-            "{family} restore {prefix}: {CHUNKED} snapshot has only one of keys/values"
+            "{family} restore {prefix}: {kind} snapshot has only one of keys/values"
         ));
     }
     let chunk_size =
-        restore_i32(snapshot, format!("{prefix}.{CHUNKED}.chunk_size")).unwrap_or(cache.chunk_size);
+        restore_i32(snapshot, format!("{prefix}.{kind}.chunk_size")).unwrap_or(cache.chunk_size);
     if chunk_size != cache.chunk_size {
         return Err(format!(
-            "{family} restore {prefix}: {CHUNKED} snapshot chunk size {chunk_size} does not match configured chunk size {}",
+            "{family} restore {prefix}: {kind} snapshot chunk size {chunk_size} does not match configured chunk size {}",
             cache.chunk_size
         ));
     }
-    let offset = restore_i32(snapshot, format!("{prefix}.{CHUNKED}.offset"))
+    let offset = restore_i32(snapshot, format!("{prefix}.{kind}.offset"))
         .unwrap_or(snapshot.token_len() as i32);
     let start_position =
-        restore_i32(snapshot, format!("{prefix}.{CHUNKED}.start_position")).unwrap_or(0);
+        restore_i32(snapshot, format!("{prefix}.{kind}.start_position")).unwrap_or(0);
     if start_position < 0 || offset < start_position {
         return Err(format!(
-            "{family} restore {prefix}: {CHUNKED} snapshot window [{start_position}, {offset}) is not a valid range"
+            "{family} restore {prefix}: {kind} snapshot window [{start_position}, {offset}) is not a valid range"
         ));
     }
     // A chunked buffer holds only the untrimmed part of the window, so the
@@ -834,7 +840,7 @@ pub(crate) fn restore_chunked(
         values.as_ref(),
         offset - start_position,
         family,
-        CHUNKED,
+        kind,
         prefix,
     )?;
     cache.keys = keys;
@@ -858,24 +864,23 @@ pub(crate) fn chunked_truncatable_to(
     snapshot: &ModelStateSnapshot,
     prefix: &str,
     target_len: i32,
+    names: KvSnapshotNames,
 ) -> bool {
+    let kind = names.chunked;
     if target_len < 0 {
         return false;
     }
-    if snapshot
-        .tensor(&format!("{prefix}.{CHUNKED}.keys"))
-        .is_none()
-    {
+    if snapshot.tensor(&format!("{prefix}.{kind}.keys")).is_none() {
         return true;
     }
-    let Some(start_position) = restore_i32(snapshot, format!("{prefix}.{CHUNKED}.start_position"))
+    let Some(start_position) = restore_i32(snapshot, format!("{prefix}.{kind}.start_position"))
     else {
         return false;
     };
     if start_position != 0 {
         return false;
     }
-    let Some(offset) = restore_i32(snapshot, format!("{prefix}.{CHUNKED}.offset")) else {
+    let Some(offset) = restore_i32(snapshot, format!("{prefix}.{kind}.offset")) else {
         return false;
     };
     target_len <= offset
@@ -897,12 +902,12 @@ pub(crate) fn truncate_chunked(
     if cache.keys.is_none() && cache.values.is_none() {
         return Ok(());
     }
-    let family = names.family;
+    let (family, kind) = (names.family, names.chunked);
     let offset = cache.offset;
     check_truncate_target(target_len, offset, names)?;
     if cache.start_position != 0 {
         return Err(format!(
-            "{family} truncate: {CHUNKED} cache has trimmed its front and cannot be truncated"
+            "{family} truncate: {kind} cache has trimmed its front and cannot be truncated"
         ));
     }
     if target_len == offset {
@@ -911,8 +916,8 @@ pub(crate) fn truncate_chunked(
     // Both slices are built before either is installed: a failure on the
     // second must not leave the cache holding a shortened key buffer beside a
     // full-length value buffer.
-    let keys = slice_leading_tokens(cache.keys.as_ref(), target_len, family, "keys")?;
-    let values = slice_leading_tokens(cache.values.as_ref(), target_len, family, "values")?;
+    let keys = slice_leading_tokens(cache.keys.as_ref(), target_len, family, kind, "keys")?;
+    let values = slice_leading_tokens(cache.values.as_ref(), target_len, family, kind, "values")?;
     cache.keys = Some(keys);
     cache.values = Some(values);
     cache.offset = target_len;
@@ -1034,20 +1039,21 @@ fn slice_leading_tokens(
     array: Option<&UniquePtr<MlxArray>>,
     target_len: i32,
     family: &str,
+    kind: &str,
     field: &str,
 ) -> Result<UniquePtr<MlxArray>, String> {
-    let array = array.and_then(|a| a.as_ref()).ok_or_else(|| {
-        format!("{family} truncate: {CHUNKED} cache is missing its {field} buffer")
-    })?;
+    let array = array
+        .and_then(|a| a.as_ref())
+        .ok_or_else(|| format!("{family} truncate: {kind} cache is missing its {field} buffer"))?;
     let shape = mlxcel_core::array_shape(array);
     if shape.len() != 4 {
         return Err(format!(
-            "{family} truncate: expected rank-4 {CHUNKED} {field}, got shape {shape:?}"
+            "{family} truncate: expected rank-4 {kind} {field}, got shape {shape:?}"
         ));
     }
     if target_len > shape[2] {
         return Err(format!(
-            "{family} truncate: target {target_len} exceeds {CHUNKED} {field} length {}",
+            "{family} truncate: target {target_len} exceeds {kind} {field} length {}",
             shape[2]
         ));
     }

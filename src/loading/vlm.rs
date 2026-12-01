@@ -40,6 +40,8 @@ use models::sanitize_config_json;
 
 #[path = "vlm_cohere_compass.rs"]
 mod cohere_compass;
+#[path = "vlm_deepseek_v41.rs"]
+mod deepseek_v41;
 #[path = "vlm_deepseek_vl2.rs"]
 mod deepseek_vl2;
 #[path = "vlm_deepseekocr.rs"]
@@ -82,6 +84,16 @@ mod kimi_k3_loader;
 mod kimi_vl_loader;
 #[path = "vlm_lfm2_vl.rs"]
 mod lfm2_vl;
+#[path = "vlm_lfm3_vl.rs"]
+mod lfm3_vl;
+// LFM3-Omni composes the LFM3-VL loader's sanitize chain and d1 guard rather
+// than copying them (issue #3216).
+pub(crate) use self::lfm3_vl::{
+    is_lfm3_d1_config, sanitize_lfm3_vl_weights, validate_lfm3_vl_quantization,
+};
+#[path = "vlm_lfm3_omni.rs"]
+mod lfm3_omni;
+pub(crate) use self::lfm3_omni::load_lfm3_omni;
 #[path = "vlm_llava.rs"]
 mod llava;
 #[path = "vlm_llmjp_vl.rs"]
@@ -105,6 +117,8 @@ mod muse_glimmer;
 mod nemotron_h_nano_omni;
 #[path = "vlm_nemotron_parse.rs"]
 mod nemotron_parse;
+#[path = "vlm_oxr.rs"]
+mod oxr;
 #[path = "vlm_paddleocr.rs"]
 mod paddleocr;
 #[path = "vlm_pixtral.rs"]
@@ -131,6 +145,7 @@ mod step3p7;
 mod youtu_vl_loader;
 
 pub(crate) use cohere_compass::load_cohere_compass_vlm;
+pub(crate) use deepseek_v41::load_deepseek_v41_vlm;
 pub(crate) use deepseek_vl2::{deepseek_vl2_language_config, load_deepseek_vl2_vlm};
 pub(crate) use deepseekocr::{
     load_deepseekocr_2_vlm, load_deepseekocr_vlm, load_unlimited_ocr_vlm,
@@ -158,6 +173,7 @@ pub(crate) use jina_vlm::load_jina_vlm;
 pub(crate) use kimi_k3_loader::load_kimi_k3_vlm;
 pub(crate) use kimi_vl_loader::load_kimi_vl_vlm;
 pub(crate) use lfm2_vl::load_lfm2_vl;
+pub(crate) use lfm3_vl::load_lfm3_vl;
 #[cfg(feature = "xla-iree")]
 pub(crate) use llava::load_llava_iree_host_preprocessor;
 pub(crate) use llava::{load_llava_bunny_vlm, load_llava_host_preprocessor, load_llava_vlm};
@@ -176,7 +192,8 @@ pub(crate) use muse_glimmer::{
     normalize_muse_glimmer_weights,
 };
 pub(crate) use nemotron_h_nano_omni::load_nemotron_h_nano_omni_vlm;
-pub(crate) use nemotron_parse::load_nemotron_parse_vlm;
+pub(crate) use nemotron_parse::{load_nemotron_parse_v35, load_nemotron_parse_vlm};
+pub(crate) use oxr::load_oxr_vl;
 pub(crate) use paddleocr::load_paddleocr_vl;
 pub(crate) use pixtral::{load_mistral3_vlm, load_pixtral_vlm};
 pub(crate) use plamo2_vl::load_plamo2_vl;
@@ -215,7 +232,7 @@ pub(crate) use step3p7::load_step3p7_vl;
 pub(crate) use youtu_vl_loader::load_youtu_vl_iree_host_preprocessor;
 pub(crate) use youtu_vl_loader::load_youtu_vl_vlm;
 
-fn read_sanitized_vlm_config(model_path: &Path) -> Result<(String, Value)> {
+pub(super) fn read_sanitized_vlm_config(model_path: &Path) -> Result<(String, Value)> {
     let config_path = model_path.join("config.json");
     let config_str = std::fs::read_to_string(&config_path)
         .map_err(|e| anyhow::anyhow!("Failed to read config.json: {}", e))?;
@@ -406,6 +423,11 @@ fn finish_vlm_weights_common(
                     weights,
                     crate::models::gemma3n_bf16_key,
                 )
+            } else if vlm_config.as_ref().is_some_and(is_minicpm_ocr) {
+                crate::models::convert_bf16_weights_with_keep(
+                    weights,
+                    crate::models::qwen3_5::is_shifted_norm,
+                )
             } else {
                 crate::models::convert_bf16_weights(weights)
             };
@@ -496,6 +518,13 @@ fn is_model_quantized(model_path: &Path) -> bool {
         }
     }
     false
+}
+
+/// Match detection's case-insensitive model type in both dtype policy and graph construction.
+fn is_minicpm_ocr(config: &Value) -> bool {
+    config["model_type"]
+        .as_str()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("minicpm_ocr"))
 }
 
 fn is_gemma3n_model(model_path: &Path) -> bool {

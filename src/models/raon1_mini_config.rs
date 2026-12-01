@@ -19,6 +19,12 @@
 //! rejects the configurations the reference forward cannot run, by name, and
 //! any quantization other than the original checkpoint's MXFP8 experts and the
 //! two NVFP4 exports (`raon1_mini_quant.rs`, #3437).
+//!
+//! A Raon-1 nano config (`model_type: "raon1_nano"`, #3438) parses into the
+//! same struct: its absent keys take `configuration_raon1_nano.py`'s defaults
+//! first (`raon1_nano.rs`), and [`Raon1MiniConfig::validate`] holds it to the
+//! nano rules (a dense SiLU MLP in every layer, per-layer embeddings layout 2,
+//! an MLX affine export at most).
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -43,7 +49,42 @@ pub struct RaonRdaConfig {
     pub mla_layers: Vec<usize>,
 }
 
-/// Text configuration of Raon-1 mini.
+/// Which Raon-1 model a config describes. Both run on
+/// [`super::Raon1MiniModel`]; nano replaces mini's MoE with a dense SiLU MLP in
+/// every layer, adds per-layer embeddings and ties the head (`raon1_nano.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaonFamily {
+    Mini,
+    Nano,
+}
+
+impl RaonFamily {
+    /// The `model_type` of the family, also the prefix of its load errors.
+    pub fn model_type(self) -> &'static str {
+        match self {
+            RaonFamily::Mini => "raon1_mini",
+            RaonFamily::Nano => "raon1_nano",
+        }
+    }
+
+    /// The family's display name.
+    pub fn name(self) -> &'static str {
+        match self {
+            RaonFamily::Mini => "Raon-1 mini",
+            RaonFamily::Nano => "Raon-1 nano",
+        }
+    }
+
+    fn of_model_type(model_type: Option<&str>) -> Self {
+        if model_type == Some("raon1_nano") {
+            RaonFamily::Nano
+        } else {
+            RaonFamily::Mini
+        }
+    }
+}
+
+/// Text configuration of Raon-1 mini, and of Raon-1 nano ([`RaonFamily`]).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Raon1MiniConfig {
     #[serde(default)]
@@ -118,6 +159,14 @@ pub struct Raon1MiniConfig {
     /// Reasoning-effort steering (#3435); `None` means alpha 0 everywhere.
     #[serde(default)]
     pub reasoning_effort_steering: Option<ReasoningEffortSteering>,
+    /// Raon-1 nano's per-layer embedding width (`raon1_nano.rs`); 0, the mini
+    /// default, builds no per-layer embeddings.
+    #[serde(default)]
+    pub per_layer_embedding_dim: usize,
+    /// Must be 2 when `per_layer_embedding_dim` is set, as the reference
+    /// requires.
+    #[serde(default)]
+    pub per_layer_embedding_layout_version: Option<u64>,
     /// Every other top-level key (`quantization_config`, the vendor MLX
     /// export's markers, ...), checked by [`Raon1MiniConfig::validate`].
     #[serde(flatten)]
@@ -180,15 +229,26 @@ pub const DEFAULT_EOS_TOKEN_IDS: [i32; 2] = [259202, 259200];
 impl Raon1MiniConfig {
     /// Parse and validate a `config.json`.
     pub fn from_json_str(json: &str) -> Result<Self, String> {
-        let value: Value =
-            serde_json::from_str(json).map_err(|e| format!("raon1_mini config.json: {e}"))?;
+        let mut value: Value =
+            serde_json::from_str(json).map_err(|e| format!("Raon-1 config.json: {e}"))?;
+        let family = RaonFamily::of_model_type(value.get("model_type").and_then(Value::as_str));
+        let tag = family.model_type();
+        if family == RaonFamily::Nano {
+            super::raon1_nano::apply_config_defaults(&mut value)
+                .map_err(|e| format!("{tag} config.json: {e}"))?;
+        }
         // The quantization check runs on the raw JSON first, so an unsupported
         // export whose other fields would not even parse still fails by name.
-        reject_unsupported_export(&value)?;
+        reject_unsupported_export(&value, family)?;
         let config: Self =
-            serde_json::from_value(value).map_err(|e| format!("raon1_mini config.json: {e}"))?;
+            serde_json::from_value(value).map_err(|e| format!("{tag} config.json: {e}"))?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// [`RaonFamily::Nano`] for `model_type: "raon1_nano"`, else mini.
+    pub fn family(&self) -> RaonFamily {
+        RaonFamily::of_model_type(Some(&self.model_type))
     }
 
     /// `head_dim`, or `hidden_size / num_attention_heads` when unset.
@@ -247,14 +307,22 @@ impl Raon1MiniConfig {
 
     /// The load errors the reference raises (or would silently run wrong).
     pub fn validate(&self) -> Result<(), String> {
-        reject_unsupported_export(&Value::Object(self.extra.clone()))?;
-        let fail = |msg: String| Err(format!("raon1_mini: {msg}"));
-        if self.hidden_act != "situ" {
+        let family = self.family();
+        reject_unsupported_export(&Value::Object(self.extra.clone()), family)?;
+        let tag = family.model_type();
+        let fail = |msg: String| Err(format!("{tag}: {msg}"));
+        let act = match family {
+            RaonFamily::Mini => "situ",
+            RaonFamily::Nano => "silu",
+        };
+        if self.hidden_act != act {
             return fail(format!(
-                "hidden_act {:?} is not supported; Raon-1 mini uses situ",
-                self.hidden_act
+                "hidden_act {:?} is not supported; {} uses {act}",
+                self.hidden_act,
+                family.name()
             ));
         }
+        self.validate_per_layer_embedding(family)?;
         if self.moe_router_activation_func != "sigmoid" {
             return fail(format!(
                 "moe_router_activation_func {:?} is not supported; the router is sigmoid",
@@ -308,7 +376,7 @@ impl Raon1MiniConfig {
         if let Some(steering) = &self.reasoning_effort_steering {
             steering
                 .validate(self.num_hidden_layers)
-                .map_err(|e| format!("raon1_mini: {e}"))?;
+                .map_err(|e| format!("{tag}: {e}"))?;
             if let Some(layer) = steering.layers.iter().find(|&&l| !self.is_moe_layer(l)) {
                 return fail(format!(
                     "reasoning_effort_steering lists layer {layer}, which is not a MoE layer"
@@ -319,7 +387,57 @@ impl Raon1MiniConfig {
             &self.rda_config.rda_layers,
             &self.rda_config.mla_layers,
             self.num_hidden_layers,
+            family,
         )
+    }
+
+    /// Nano is dense and carries layout-2 per-layer embeddings (or none, with
+    /// `per_layer_embedding_dim: 0`, as the reference allows); mini has no
+    /// per-layer embeddings.
+    fn validate_per_layer_embedding(&self, family: RaonFamily) -> Result<(), String> {
+        let fail = |msg: String| Err(format!("{}: {msg}", family.model_type()));
+        match family {
+            RaonFamily::Mini if self.per_layer_embedding_dim > 0 => fail(format!(
+                "per_layer_embedding_dim {} is a Raon-1 nano field; Raon-1 mini has no \
+                 per-layer embeddings",
+                self.per_layer_embedding_dim
+            )),
+            RaonFamily::Mini => Ok(()),
+            RaonFamily::Nano if self.num_experts > 0 => fail(format!(
+                "num_experts {} is not supported; Raon-1 nano runs a dense SiLU MLP in every \
+                 layer",
+                self.num_experts
+            )),
+            RaonFamily::Nano
+                if self.per_layer_embedding_dim > 0
+                    && self.per_layer_embedding_layout_version != Some(2) =>
+            {
+                fail(format!(
+                    "per_layer_embedding_layout_version {:?} is not supported; only layout 2 \
+                     (the per-layer input added after each layer's MLP) is",
+                    self.per_layer_embedding_layout_version
+                ))
+            }
+            RaonFamily::Nano => Ok(()),
+        }
+    }
+
+    /// `(group_size, bits)` of the token table and, on nano, the per-layer
+    /// table: an MLX block's `embedding_bits` (else its `bits`) on nano; mini
+    /// keeps the declared default its loader has always passed, as the
+    /// layout is reconciled from the tensor shapes anyway.
+    pub(crate) fn embedding_quant(&self) -> (i32, i32) {
+        let (group_size, bits) = self.dense_quant();
+        if self.family() == RaonFamily::Mini {
+            return (64, 4);
+        }
+        let embedding_bits = self
+            .extra
+            .get("quantization")
+            .and_then(|q| q.get("embedding_bits"))
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok());
+        (group_size, embedding_bits.unwrap_or(bits))
     }
 }
 
@@ -333,12 +451,19 @@ impl Raon1MiniConfig {
     /// [`MAX_MHC_STREAMS`] would size the `[n, n]` chart from the config
     /// alone.
     fn validate_geometry(&self) -> Result<(), String> {
-        let fail = |msg: String| Err(format!("raon1_mini: {msg}"));
+        let family = self.family();
+        let fail = |msg: String| Err(format!("{}: {msg}", family.model_type()));
+        // Nano has no MoE, so its `moe_intermediate_size` is the unused 0
+        // `raon1_nano::apply_config_defaults` fills in.
+        let moe_intermediate_size = match family {
+            RaonFamily::Mini => self.moe_intermediate_size,
+            RaonFamily::Nano => 1,
+        };
         let positive = [
             ("vocab_size", self.vocab_size),
             ("hidden_size", self.hidden_size),
             ("intermediate_size", self.intermediate_size),
-            ("moe_intermediate_size", self.moe_intermediate_size),
+            ("moe_intermediate_size", moe_intermediate_size),
             ("kv_lora_rank", self.kv_lora_rank),
             ("qk_nope_head_dim", self.qk_nope_head_dim),
             ("v_head_dim", self.v_head_dim),
@@ -355,7 +480,11 @@ impl Raon1MiniConfig {
             ));
         }
         let n = self.raon_mhc_streams;
-        let products: [(&str, &[usize]); 12] = [
+        let products: [(&str, &[usize]); 13] = [
+            (
+                "num_hidden_layers * per_layer_embedding_dim",
+                &[self.num_hidden_layers, self.per_layer_embedding_dim],
+            ),
             ("vocab_size", &[self.vocab_size]),
             ("num_experts", &[self.num_experts]),
             ("q_lora_rank", &[self.q_lora_rank]),
@@ -414,18 +543,20 @@ pub fn validate_layer_partition(
     rda_layers: &[usize],
     mla_layers: &[usize],
     num_layers: usize,
+    family: RaonFamily,
 ) -> Result<(), String> {
+    let tag = family.model_type();
     let listed = rda_layers.len() + mla_layers.len();
     let mut seen = std::collections::HashSet::with_capacity(listed);
     for &layer in rda_layers.iter().chain(mla_layers) {
         if layer == 0 || layer > num_layers {
             return Err(format!(
-                "raon1_mini: rda_config layer {layer} is outside 1..={num_layers} (the lists are 1-based)"
+                "{tag}: rda_config layer {layer} is outside 1..={num_layers} (the lists are 1-based)"
             ));
         }
         if !seen.insert(layer) {
             return Err(format!(
-                "raon1_mini: rda_config layer {layer} is listed twice in rda_layers / mla_layers"
+                "{tag}: rda_config layer {layer} is listed twice in rda_layers / mla_layers"
             ));
         }
     }
@@ -433,17 +564,21 @@ pub fn validate_layer_partition(
     // of them leave a gap within `1..=listed + 1`.
     if let Some(missing) = (1..=num_layers.min(listed + 1)).find(|l| !seen.contains(l)) {
         return Err(format!(
-            "raon1_mini: rda_config rda_layers and mla_layers do not cover layer {missing} of 1..={num_layers}"
+            "{tag}: rda_config rda_layers and mla_layers do not cover layer {missing} of 1..={num_layers}"
         ));
     }
     Ok(())
 }
 
 /// Refuse the checkpoints this port does not run, before any weight loads.
-/// The original checkpoint and both NVFP4 exports load (#3437); any other
-/// quantization fails by name (`raon1_mini_quant.rs`).
-fn reject_unsupported_export(config: &Value) -> Result<(), String> {
-    super::raon1_mini_quant::check_export(config)
+/// The original mini checkpoint and both mini NVFP4 exports load (#3437,
+/// `raon1_mini_quant.rs`), and the nano release and MLX affine exports
+/// (`raon1_nano.rs`); any other quantization fails by name.
+fn reject_unsupported_export(config: &Value, family: RaonFamily) -> Result<(), String> {
+    match family {
+        RaonFamily::Mini => super::raon1_mini_quant::check_export(config),
+        RaonFamily::Nano => super::raon1_nano::check_export(config),
+    }
 }
 
 #[cfg(test)]

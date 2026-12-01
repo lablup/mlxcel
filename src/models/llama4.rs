@@ -17,29 +17,45 @@
 //! This is a parallel implementation of Llama 4 using direct C++ bindings
 //! to leverage kernel fusion for the MoE layers.
 
+#[cfg(test)]
 use crate::models::kv_snapshot::{self, KvSnapshotNames};
 use crate::models::llama4_helpers::{
     Llama4Rope, create_chunked_attention_mask, get_weight_copy, load_quantized_linear,
 };
-use crate::models::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
+use crate::models::model_owned::KvCacheLayerModes;
 use crate::models::rope_utils::RopeScalingSpec;
 use crate::models::switch_layers::validate_expert_quantization_params;
 use mlxcel_core::cache::{
-    CachePool, KVCacheMode, KvAttention, SequenceId, SequenceStateLayout, attend_batched_rows,
+    KVCacheMode, KvAttention, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
+    LayerStateSnapshotSpec, SequenceId, attend_batched_rows,
 };
-use mlxcel_core::generate::{LanguageModel, ModelStateSnapshot};
+use mlxcel_core::generate::LanguageModel;
+#[cfg(test)]
+use mlxcel_core::generate::ModelStateSnapshot;
 use mlxcel_core::layers::{ChunkedKVCache, KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // Llama4 Cache Types.
-/// Tensor-name and error-message vocabulary Llama 4 hands to the shared
-/// serializers in [`crate::models::kv_snapshot`]. The `rotating` slot is unused
-/// here: Llama 4 pairs a chunked cache with a full-attention one and holds no
-/// [`mlxcel_core::layers::RotatingKVCache`].
+/// The `llama4` family tag and the tensor names Llama 4's layers are stored
+/// under, as the scheduler's generic snapshot code reads them (issue #3326).
+pub(crate) const LLAMA4_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec = LayerStateSnapshotSpec {
+    family: "llama4",
+    label: "Llama 4",
+    encoding: LayerStateEncoding::Chunked {
+        standard: "standard",
+        chunked: "chunked",
+    },
+};
+
+/// Tensor-name and error-message vocabulary Llama 4's legacy model-owned
+/// encoder handed to [`crate::models::kv_snapshot`]. Retained for tests that
+/// pin byte compatibility between the legacy and generic encoders.
+#[cfg(test)]
 const LLAMA4_KV_SNAPSHOT_NAMES: KvSnapshotNames =
     KvSnapshotNames::new("Llama 4", "standard", "rotating");
 
@@ -140,7 +156,9 @@ impl Llama4Cache {
 
     /// Copy this layer's state into `snapshot` under `prefix` (issue #1335).
     ///
-    /// Used by: Llama 4 `snapshot_sequence_state`.
+    /// Retained for tests that compare the legacy model-owned encoder with the
+    /// scheduler-owned `state_snapshot` path (issue #3326).
+    #[cfg(test)]
     pub(crate) fn snapshot_into(
         &self,
         snapshot: &mut ModelStateSnapshot,
@@ -157,8 +175,7 @@ impl Llama4Cache {
     }
 
     /// Restore this layer's state from `snapshot` under `prefix` (issue #1335).
-    ///
-    /// Used by: Llama 4 `restore_sequence_state`.
+    #[cfg(test)]
     pub(crate) fn restore_from(
         &mut self,
         snapshot: &ModelStateSnapshot,
@@ -176,22 +193,13 @@ impl Llama4Cache {
 
     /// Whether the layer state stored under `prefix` can be restored covering
     /// only its first `target_len` tokens (issue #1335).
-    ///
-    /// Dense layers keep every token at its own slot and truncate
-    /// unconditionally. Chunked layers only while their front is untrimmed: a
-    /// cold prefill of `target_len` tokens would hold the window
-    /// `[target_len - chunk_size, target_len)`, which a front-trimmed buffer
-    /// cannot cover.
-    ///
-    /// Used by: Llama 4 `snapshot_truncatable_to`.
+    #[cfg(test)]
     pub(crate) fn snapshot_truncatable_to(
         snapshot: &ModelStateSnapshot,
         prefix: &str,
         target_len: i32,
     ) -> bool {
-        // Each helper is vacuously true when its own tensors are absent, so
-        // the conjunction reduces to whichever arm this layer stored.
-        kv_snapshot::chunked_truncatable_to(snapshot, prefix, target_len)
+        kv_snapshot::chunked_truncatable_to(snapshot, prefix, target_len, LLAMA4_KV_SNAPSHOT_NAMES)
             && kv_snapshot::standard_truncatable_to(
                 snapshot,
                 prefix,
@@ -199,20 +207,51 @@ impl Llama4Cache {
                 LLAMA4_KV_SNAPSHOT_NAMES,
             )
     }
+}
 
-    /// Drop everything past `target_len` tokens, leaving the cache in the state
-    /// it would have had if only the first `target_len` tokens had ever been
-    /// processed (issue #1335).
-    ///
-    /// Used by: Llama 4 `restore_sequence_state_truncated`.
-    pub(crate) fn truncate_to(&mut self, target_len: i32) -> Result<(), String> {
+/// The per-layer cache a Llama 4 forward runs over: the legacy [`Llama4Cache`]
+/// enum and the scheduler-owned [`LayerState`] (issue #3326). Both hold a
+/// `ChunkedKVCache` on an iGQA chunked layer and a `KVCache` on a dense one,
+/// so the forward is written once.
+pub(crate) trait Llama4LayerCache: KvAttention {
+    fn layer_offset(&self) -> i32;
+    fn start_position(&self) -> i32;
+    fn maybe_trim_front(&mut self);
+}
+
+impl Llama4LayerCache for Llama4Cache {
+    fn layer_offset(&self) -> i32 {
+        self.offset()
+    }
+
+    fn start_position(&self) -> i32 {
+        Llama4Cache::start_position(self)
+    }
+
+    fn maybe_trim_front(&mut self) {
+        Llama4Cache::maybe_trim_front(self);
+    }
+}
+
+impl Llama4LayerCache for LayerState {
+    fn layer_offset(&self) -> i32 {
+        self.offset()
+    }
+
+    fn start_position(&self) -> i32 {
         match self {
-            Llama4Cache::Chunked(cache) => {
-                kv_snapshot::truncate_chunked(cache, target_len, LLAMA4_KV_SNAPSHOT_NAMES)
-            }
-            Llama4Cache::Regular(cache) => {
-                kv_snapshot::truncate_standard(cache, target_len, LLAMA4_KV_SNAPSHOT_NAMES)
-            }
+            LayerState::Chunked(c) => c.get_start_position(),
+            LayerState::Kv(_) => 0,
+            other => panic!(
+                "Llama 4 forward over a {} layer: the layer state does not match layer_state_kinds()",
+                other.storage_name()
+            ),
+        }
+    }
+
+    fn maybe_trim_front(&mut self) {
+        if let LayerState::Chunked(c) = self {
+            c.maybe_trim_front();
         }
     }
 }
@@ -601,11 +640,11 @@ pub struct CxxAttention {
 }
 
 impl CxxAttention {
-    /// Forward pass with Llama4Cache (supports both Chunked and Regular caches)
-    pub fn forward_llama4(
+    /// Forward pass with a Llama 4 layer cache (supports both Chunked and Regular caches)
+    pub(crate) fn forward_llama4<C: Llama4LayerCache>(
         &self,
         x: &MlxArray,
-        cache: &mut Llama4Cache,
+        cache: &mut C,
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
@@ -627,7 +666,7 @@ impl CxxAttention {
         let mut k = mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]);
         let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
 
-        let offset = cache.offset();
+        let offset = cache.layer_offset();
 
         // Apply RoPE if enabled
         if self.use_rope {
@@ -686,10 +725,10 @@ impl CxxAttention {
     /// loop. Before #2172 this route also required the scheduler's paged
     /// context, so on the dense backend every row projected on its own; the
     /// per-row attention is the same pair in both cases.
-    fn forward_batched_decode_rows(
+    fn forward_batched_decode_rows<C: Llama4LayerCache>(
         &self,
         x: &MlxArray,
-        caches: &mut [&mut Llama4Cache],
+        caches: &mut [&mut C],
     ) -> Option<UniquePtr<MlxArray>> {
         let shape = mlxcel_core::array_shape(x);
         if shape[1] != 1 || !self.use_rope {
@@ -711,7 +750,7 @@ impl CxxAttention {
         let mut k = mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]);
         let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
 
-        let offsets: Vec<i32> = caches.iter().map(|cache| cache.offset()).collect();
+        let offsets: Vec<i32> = caches.iter().map(|cache| cache.layer_offset()).collect();
         q = self.rope.apply_batched(&q, &offsets);
         k = self.rope.apply_batched(&k, &offsets);
 
@@ -964,11 +1003,11 @@ pub struct TransformerBlock {
 }
 
 impl TransformerBlock {
-    /// Forward pass with Llama4Cache for iGQA support
-    pub fn forward_llama4(
+    /// Forward pass with a Llama 4 layer cache for iGQA support
+    pub(crate) fn forward_llama4<C: Llama4LayerCache>(
         &self,
         x: &MlxArray,
-        cache: &mut Llama4Cache,
+        cache: &mut C,
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         // Pre-norm attention
@@ -982,10 +1021,10 @@ impl TransformerBlock {
         mlxcel_core::add(&h, &ff_out)
     }
 
-    fn forward_batched_decode_llama4(
+    fn forward_batched_decode_llama4<C: Llama4LayerCache>(
         &self,
         x: &MlxArray,
-        caches: &mut [&mut Llama4Cache],
+        caches: &mut [&mut C],
     ) -> UniquePtr<MlxArray> {
         let normed = self.input_layernorm.forward(x);
         if let Some(attn_out) = self.self_attn.forward_batched_decode_rows(&normed, caches) {
@@ -1003,7 +1042,7 @@ impl TransformerBlock {
                 &[batch_idx as i32, 0, 0],
                 &[batch_idx as i32 + 1, shape[1], shape[2]],
             );
-            outputs.push(self.forward_llama4(&x_i, cache, None));
+            outputs.push(self.forward_llama4(&x_i, *cache, None));
         }
 
         let mut out = outputs.remove(0);
@@ -1122,11 +1161,11 @@ impl Llama4CxxModel {
     /// causal mode instead of over this dense `[L, S]` array (#3100).
     /// Otherwise the array mask, the earlier dispatch. Call it after the
     /// front trim: the mask spans the visible keys from `start_position`.
-    fn chunked_prefill_mask(
+    fn chunked_prefill_mask<C: Llama4LayerCache>(
         &self,
         seq_len: i32,
         batch: i32,
-        caches: &[Llama4Cache],
+        caches: &[C],
     ) -> Option<UniquePtr<MlxArray>> {
         if seq_len <= 1 || mlxcel_core::utils::prefill_uses_causal_mode(seq_len, batch, false) {
             return None;
@@ -1134,16 +1173,17 @@ impl Llama4CxxModel {
         Some(create_chunked_attention_mask(
             seq_len,
             caches[0].start_position(),
-            caches[0].offset(),
+            caches[0].layer_offset(),
             self.attention_chunk_size,
         ))
     }
 
     /// Forward pass with iGQA (Interleaved GQA) pattern
-    pub fn forward_igqa(
+    #[cfg(test)]
+    pub(crate) fn forward_igqa<C: Llama4LayerCache>(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Llama4Cache],
+        caches: &mut [C],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         // Embed tokens
@@ -1162,7 +1202,7 @@ impl Llama4CxxModel {
         // The MoE (chunked) layers usually take no mask: their cache runs
         // the chunked attention per query chunk in MLX's causal mode (#3100).
         let chunk_mask = self.chunked_prefill_mask(seq_len, shape[0], caches);
-        let offset = caches[0].offset();
+        let offset = caches[0].layer_offset();
 
         // Create global mask for dense layers. A single row leaves causality
         // to MLX's causal mode where MLX fuses it (#3072); `KVCache::attend`
@@ -1185,26 +1225,14 @@ impl Llama4CxxModel {
         self.lm_head.forward(&h)
     }
 
-    /// Forward pass with iGQA that accepts optional pre-computed embeddings (for VLM)
-    pub fn forward_igqa_with_embeddings(
+    /// Forward pass with iGQA that accepts optional pre-computed embeddings
+    /// (for VLM), projecting every position (`row == None`) or only position
+    /// `row` (`[B, 1, vocab]`, the prefill's sampled row, #3070).
+    fn forward_igqa_rows<C: Llama4LayerCache>(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        caches: &mut [Llama4Cache],
-        _mask: Option<&MlxArray>,
-    ) -> UniquePtr<MlxArray> {
-        self.forward_igqa_rows(input_ids, input_embeddings, caches, None)
-    }
-
-    /// [`Self::forward_igqa_with_embeddings`] (which is [`Self::forward_igqa`]
-    /// when no embeddings are given) projecting every position
-    /// (`row == None`) or only position `row` (`[B, 1, vocab]`, the prefill's
-    /// sampled row, #3070).
-    fn forward_igqa_rows(
-        &self,
-        input_ids: &MlxArray,
-        input_embeddings: Option<&MlxArray>,
-        caches: &mut [Llama4Cache],
+        caches: &mut [C],
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
         // Use pre-computed embeddings if provided, otherwise embed tokens
@@ -1225,7 +1253,7 @@ impl Llama4CxxModel {
 
         // Chunked layers usually take no mask (#3100), as in `forward_igqa`.
         let chunk_mask = self.chunked_prefill_mask(seq_len, shape[0], caches);
-        let offset = caches[0].offset();
+        let offset = caches[0].layer_offset();
 
         let global_mask = self.global_prefill_mask(seq_len, offset, shape[0], &h);
 
@@ -1273,10 +1301,10 @@ impl Llama4CxxModel {
         self.lm_head.forward(&h)
     }
 
-    fn forward_batched_decode_with_caches(
+    fn forward_batched_decode_with_caches<C: Llama4LayerCache>(
         &self,
         input_ids: &MlxArray,
-        batch_caches: &mut [Vec<Llama4Cache>],
+        batch_caches: &mut [&mut [C]],
     ) -> UniquePtr<MlxArray> {
         let mut h = self.embed_tokens.forward(input_ids);
 
@@ -1289,7 +1317,7 @@ impl Llama4CxxModel {
         }
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let mut layer_caches: Vec<&mut Llama4Cache> = batch_caches
+            let mut layer_caches: Vec<&mut C> = batch_caches
                 .iter_mut()
                 .map(|caches| &mut caches[layer_idx])
                 .collect();
@@ -1720,32 +1748,90 @@ impl LanguageModel for Llama4CxxModel {
     }
 }
 
-/// Wrapper for Llama4CxxModel that implements LanguageModel trait
-/// Uses internal Llama4Cache management for iGQA (interleaved GQA) attention pattern
+/// Wrapper for [`Llama4CxxModel`] that implements [`LanguageModel`].
+///
+/// Scheduler sequences keep their chunked and dense caches in the
+/// [`LayerState`] vector their pool entry holds, built by
+/// [`LanguageModel::make_layer_state`] and handed to
+/// [`LanguageModel::forward_layer_state`] (issue #3326, ADR 0010). The wrapper
+/// keeps only the id-less fallback slot a bare `forward` runs on.
 pub struct Llama4Wrapper {
     model: Llama4CxxModel,
-    sequence_state: ModelOwnedSequenceState<Llama4Cache>,
+    /// State of the id-less single-sequence run (a bare `forward`, the CLI
+    /// drafter and benchmarks), which no pool entry backs.
+    fallback: RefCell<Vec<LayerState>>,
     kv_cache_layer_modes: KvCacheLayerModes,
 }
 
 impl Llama4Wrapper {
     pub fn new(model: Llama4CxxModel) -> Self {
-        let caches = model.make_llama4_caches();
+        let kv_cache_layer_modes = KvCacheLayerModes::new();
+        let fallback = RefCell::new(Self::build_layer_state(&model, &kv_cache_layer_modes));
         Self {
             model,
-            sequence_state: ModelOwnedSequenceState::new(caches),
-            kv_cache_layer_modes: KvCacheLayerModes::new(),
+            fallback,
+            kv_cache_layer_modes,
         }
     }
 
-    fn make_configured_caches(&self) -> Vec<Llama4Cache> {
-        self.model
-            .make_llama4_caches_with_modes(Some(&self.kv_cache_layer_modes))
+    /// What layer `layer_idx` keeps: a chunked cache on MoE layers or a full
+    /// cache on every fourth (dense) layer.
+    fn layer_kind(model: &Llama4CxxModel, layer_idx: usize) -> LayerStateKind {
+        if uses_chunked_cache(layer_idx) {
+            LayerStateKind::Chunked {
+                chunk: model.attention_chunk_size as i32,
+            }
+        } else {
+            LayerStateKind::Full
+        }
+    }
+
+    /// Fresh state for every layer under the injected modes. Chunked layers
+    /// store FP16 whatever the table says, logging one warning when a
+    /// non-FP16 mode is requested.
+    fn build_layer_state(model: &Llama4CxxModel, modes: &KvCacheLayerModes) -> Vec<LayerState> {
+        (0..model.layers.len())
+            .map(|layer_idx| {
+                let kind = Self::layer_kind(model, layer_idx);
+                let mode = modes.mode_for_layer(layer_idx);
+                if matches!(kind, LayerStateKind::Chunked { .. }) {
+                    warn_llama4_chunked_kv_mode_ignored(mode);
+                }
+                LayerState::new(&kind, mode)
+            })
+            .collect()
     }
 
     pub fn reset_caches(&self) {
-        self.sequence_state
-            .replace_internal(self.make_configured_caches());
+        *self.fallback.borrow_mut() =
+            Self::build_layer_state(&self.model, &self.kv_cache_layer_modes);
+    }
+
+    /// One sequence's forward over its layer state.
+    fn forward_row(
+        &self,
+        input_ids: &MlxArray,
+        request: &LayerStateForward<'_>,
+        state: &mut [LayerState],
+    ) -> UniquePtr<MlxArray> {
+        self.model
+            .forward_igqa_rows(input_ids, request.input_embeddings, state, request.last_pos)
+    }
+
+    /// The id-less forward over the fallback slot.
+    fn forward_fallback(&self, request: &LayerStateForward<'_>) -> UniquePtr<MlxArray> {
+        let mut state = self.fallback.borrow_mut();
+        self.forward_row(request.input_ids, request, &mut state)
+    }
+
+    /// A `KVCache`-slice entry reached with a scheduler sequence id. The
+    /// engine forwards a scheduler-owned sequence through
+    /// `forward_layer_state`, so this is a caller that bypassed the pool.
+    fn refuse_sequence_id(seq_id: SequenceId) -> ! {
+        panic!(
+            "Llama 4 state is scheduler-owned: sequence {seq_id} must be forwarded through \
+             forward_layer_state with its pool layer state"
+        )
     }
 }
 
@@ -1757,31 +1843,26 @@ impl LanguageModel for Llama4Wrapper {
     fn forward(
         &self,
         input_ids: &MlxArray,
-        _caches: &mut [KVCache],
+        caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state
-            .with_sequence_state(None, |sequence_caches| {
-                self.model.forward_igqa(input_ids, sequence_caches, None)
-            })
+        self.forward_with_sequence_id(input_ids, None, caches, None)
     }
 
     fn forward_with_embeddings(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        _caches: &mut [KVCache],
-        _mask: Option<&MlxArray>,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state
-            .with_sequence_state(None, |sequence_caches| {
-                self.model.forward_igqa_with_embeddings(
-                    input_ids,
-                    input_embeddings,
-                    sequence_caches,
-                    None,
-                )
-            })
+        self.forward_with_embeddings_and_sequence_id(
+            input_ids,
+            input_embeddings,
+            None,
+            caches,
+            mask,
+        )
     }
 
     fn embed_tokens(&self, input_ids: &MlxArray) -> Option<UniquePtr<MlxArray>> {
@@ -1803,39 +1884,45 @@ impl LanguageModel for Llama4Wrapper {
 
     /// Chunked (MoE) layers keep FP16 `ChunkedKVCache`s whatever the table
     /// says; only the dense layers store the injected mode (issue #2790).
+    /// Derived from the same table the pool allocates from.
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<KVCacheMode>>> {
-        self.kv_cache_layer_modes.storage_modes(|layer_idx| {
-            if uses_chunked_cache(layer_idx) {
-                mlxcel_core::cache::LayerStateKind::Chunked {
-                    chunk: self.model.attention_chunk_size as i32,
-                }
-            } else {
-                mlxcel_core::cache::LayerStateKind::Full
-            }
-        })
+        self.kv_cache_layer_modes
+            .storage_modes(|layer_idx| Self::layer_kind(&self.model, layer_idx))
     }
 
     fn num_layers(&self) -> usize {
         self.model.layers.len()
     }
 
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.model.layers.len())
+    /// Chunked attention on non-4th layers, full attention on every 4th layer
+    /// (issue #3326). The default `sequence_state_layout()` reads this and
+    /// answers scheduler-owned.
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(
+            (0..self.model.layers.len())
+                .map(|layer_idx| Self::layer_kind(&self.model, layer_idx))
+                .collect(),
+        )
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(Self::build_layer_state(
+            &self.model,
+            &self.kv_cache_layer_modes,
+        ))
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(LLAMA4_LAYER_STATE_SNAPSHOT)
     }
 
     fn supports_batching(&self) -> bool {
         true
     }
 
-    /// Opt out of NA tile-aligned padded prefill: the scheduler's post-pad trim
-    /// only reaches `CachePool` caches, and a `model_owned` family's pool entry
-    /// holds none, so the pad positions would stay in this model's own
-    /// `ChunkedKVCache` / `KVCache` set and push `offset` past the real token
-    /// count (issue #1335).
-    ///
-    /// Lifting this means implementing `LanguageModel::trim_state` for both
-    /// targets (issue #1755) with a rewind for `ChunkedKVCache`
-    /// that also handles a pad tail crossing a chunk boundary.
+    /// Opt out of NA tile-aligned padded prefill: `LayerState::rewind_padded_prefill`
+    /// still declines `LayerState::Chunked` because chunk-boundary rewind is not
+    /// enabled (issue #1335, #1755, #3326).
     fn supports_padded_prefill(&self) -> bool {
         false
     }
@@ -1848,127 +1935,74 @@ impl LanguageModel for Llama4Wrapper {
         true
     }
 
-    fn prepare_sequence_state(&self, seq_id: SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, self.make_configured_caches());
-    }
-
     fn reset_runtime_state(&self) {
-        // Used by: bare single-row runs outside an engine sequence (the engine
-        // resets through prepare_sequence_state / release_sequence_state_by_id). Llama 4 owns
-        // iGQA cache state inside `ModelOwnedSequenceState`; reset only the
-        // legacy fallback slot, leaving scheduler-owned per-sequence entries
-        // untouched.
+        // Used by: bare single-row runs outside an engine sequence. Reset the
+        // fallback slot before each fresh CLI / benchmark generation.
         self.reset_caches();
     }
 
-    fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id)
-    }
-
+    /// Snapshots are taken, restored and truncated by the prompt cache's
+    /// generic code over the sequence's layer state
+    /// (`server::prompt_cache::state_snapshot`), under
+    /// [`Self::layer_state_snapshot_spec`].
     fn supports_snapshot_reuse(&self) -> bool {
         true
     }
 
-    fn snapshot_sequence_state(
+    fn forward_layer_state(
         &self,
-        seq_id: SequenceId,
-        token_len: usize,
-    ) -> Option<ModelStateSnapshot> {
-        self.sequence_state
-            .with_sequence_state_ref(seq_id, |state| {
-                let mut snapshot = ModelStateSnapshot::new("llama4", token_len);
-                for (idx, cache) in state.iter().enumerate() {
-                    if let Err(error) = cache.snapshot_into(&mut snapshot, &format!("layer{idx}")) {
-                        tracing::warn!(
-                            error,
-                            layer_idx = idx,
-                            "Llama4 snapshot prompt-cache donation skipped"
-                        );
-                        return None;
-                    }
-                }
-                if snapshot.is_empty() {
-                    None
-                } else {
-                    Some(snapshot)
-                }
-            })
-            .flatten()
-    }
-
-    fn restore_sequence_state(
-        &self,
-        seq_id: SequenceId,
-        snapshot: &ModelStateSnapshot,
-    ) -> Result<(), String> {
-        if snapshot.family() != "llama4" {
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        if shape.len() != 2 || shape[0] as usize != rows.len() {
             return Err(format!(
-                "cannot restore {} snapshot into Llama 4",
-                snapshot.family()
+                "Llama 4 forward: input shape {shape:?} does not match {} state rows",
+                rows.len()
             ));
         }
-        let mut state = self.make_configured_caches();
-        for (idx, cache) in state.iter_mut().enumerate() {
-            cache.restore_from(snapshot, &format!("layer{idx}"))?;
-        }
-        self.sequence_state.replace_sequence_state(seq_id, state);
-        Ok(())
-    }
-
-    /// Llama 4 interleaves chunked and full-attention layers. A truncating
-    /// restore is possible only while every chunked layer still holds its
-    /// window from position zero, so the answer flips to false once the
-    /// conversation passes `attention_chunk_size` tokens and the front trim
-    /// starts (an exact-prefix restore keeps working past that point; only the
-    /// truncating variant stops).
-    fn snapshot_truncatable_to(&self, snapshot: &ModelStateSnapshot, target_len: usize) -> bool {
-        if snapshot.family() != "llama4" {
-            return false;
-        }
-        if target_len > snapshot.token_len() {
-            return false;
-        }
-        let Ok(target) = i32::try_from(target_len) else {
-            return false;
-        };
-        (0..self.num_layers()).all(|idx| {
-            Llama4Cache::snapshot_truncatable_to(snapshot, &format!("layer{idx}"), target)
-        })
-    }
-
-    fn restore_sequence_state_truncated(
-        &self,
-        seq_id: SequenceId,
-        snapshot: &ModelStateSnapshot,
-        target_len: usize,
-    ) -> Result<(), String> {
-        if snapshot.family() != "llama4" {
+        let n_layers = self.model.layers.len();
+        if let Some(row) = rows.iter().position(|row| row.len() != n_layers) {
             return Err(format!(
-                "cannot restore {} snapshot into Llama 4",
-                snapshot.family()
+                "Llama 4 forward: row {row} holds {} layers of state, the model has {n_layers}",
+                rows[row].len()
             ));
         }
-        let target = i32::try_from(target_len)
-            .map_err(|_| format!("Llama 4 truncated restore: target {target_len} out of range"))?;
-        // Re-check rather than trust the caller: installing a partially
-        // truncated state would corrupt generation silently, while an error
-        // here just falls back to a cold prefill.
-        if !self.snapshot_truncatable_to(snapshot, target_len) {
-            return Err(format!(
-                "Llama 4 truncated restore: snapshot cannot be truncated to {target_len} tokens"
-            ));
+        if let [state] = rows {
+            return Ok(self.forward_row(request.input_ids, request, state));
         }
-        let mut state = self.make_configured_caches();
-        for (idx, cache) in state.iter_mut().enumerate() {
-            let prefix = format!("layer{idx}");
-            cache.restore_from(snapshot, &prefix)?;
-            cache
-                .truncate_to(target)
-                .map_err(|err| format!("{prefix}: {err}"))?;
+        if shape[1] != 1 || request.mask.is_some() {
+            // A multi-token batch runs row by row, each over its own state.
+            if request.input_embeddings.is_some() || request.last_pos.is_some() {
+                return Err(
+                    "Llama 4 forward: a multi-row batch takes token ids and returns every position"
+                        .to_string(),
+                );
+            }
+            let mut result: Option<UniquePtr<MlxArray>> = None;
+            for (row_idx, state) in rows.iter_mut().enumerate() {
+                let input = mlxcel_core::slice(
+                    request.input_ids,
+                    &[row_idx as i32, 0],
+                    &[row_idx as i32 + 1, shape[1]],
+                );
+                let logits = self.forward_row(&input, request, state);
+                result = Some(match result {
+                    Some(acc) => mlxcel_core::concatenate(&acc, &logits, 0),
+                    None => logits,
+                });
+            }
+            return result.ok_or_else(|| "Llama 4 forward: empty batch".to_string());
         }
-        self.sequence_state.replace_sequence_state(seq_id, state);
-        Ok(())
+
+        tracing::debug!(
+            batch_size = rows.len(),
+            seq_len = shape[1],
+            "Llama4 scheduler-owned batched decode dispatch"
+        );
+        Ok(self
+            .model
+            .forward_batched_decode_with_caches(request.input_ids, rows))
     }
 
     fn forward_with_sequence_id(
@@ -1978,11 +2012,10 @@ impl LanguageModel for Llama4Wrapper {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_configured_caches(),
-            |sequence_caches| self.model.forward_igqa(input_ids, sequence_caches, None),
-        )
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
+        self.forward_fallback(&LayerStateForward::tokens(input_ids))
     }
 
     fn forward_with_embeddings_and_sequence_id(
@@ -1993,17 +2026,11 @@ impl LanguageModel for Llama4Wrapper {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_configured_caches(),
-            |sequence_caches| {
-                self.model.forward_igqa_with_embeddings(
-                    input_ids,
-                    input_embeddings,
-                    sequence_caches,
-                    None,
-                )
-            },
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
+        self.forward_fallback(
+            &LayerStateForward::tokens(input_ids).with_embeddings(input_embeddings),
         )
     }
 
@@ -2016,37 +2043,22 @@ impl LanguageModel for Llama4Wrapper {
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
-        // With no embeddings this is `forward_igqa`, whose body is the
-        // embeddings forward's with the token lookup.
-        Some(self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_configured_caches(),
-            |sequence_caches| {
-                self.model.forward_igqa_rows(
-                    input_ids,
-                    input_embeddings,
-                    sequence_caches,
-                    Some(last_pos),
-                )
-            },
-        ))
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
+        Some(
+            self.forward_fallback(
+                &LayerStateForward::tokens(input_ids)
+                    .with_embeddings(input_embeddings)
+                    .with_last_pos(Some(last_pos)),
+            ),
+        )
     }
 
-    fn sync_sequence_storage(
-        &self,
-        seq_id: SequenceId,
-        cache_pool: &mut CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_sequence_state(Some(seq_id), |sequence_caches| {
-                let visible_lens: Vec<usize> = sequence_caches
-                    .iter()
-                    .map(Llama4Cache::visible_len)
-                    .collect();
-                cache_pool.sync_paged_state_with_lengths(seq_id, &visible_lens)
-            })
-    }
-
+    /// Scheduler rows carry their state through `forward_layer_state`. The
+    /// trait default would drop the ids and run every row on the shared
+    /// fallback slot, so a caller with ids is refused like the single-row
+    /// entries. Without ids the default's row-by-row fallback forward stays.
     fn forward_batched_with_ids(
         &self,
         input_ids: &MlxArray,
@@ -2054,46 +2066,10 @@ impl LanguageModel for Llama4Wrapper {
         batch_caches: &mut [&mut [KVCache]],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input_ids);
-        if shape[1] != 1 || mask.is_some() {
-            let input_0 = mlxcel_core::slice(input_ids, &[0, 0], &[1, shape[1]]);
-            let mut result = self.forward_with_sequence_id(
-                &input_0,
-                seq_ids.and_then(|ids| ids.first().copied()),
-                batch_caches[0],
-                mask,
-            );
-            for (batch_idx, caches) in batch_caches.iter_mut().enumerate().skip(1) {
-                let input_i = mlxcel_core::slice(
-                    input_ids,
-                    &[batch_idx as i32, 0],
-                    &[batch_idx as i32 + 1, shape[1]],
-                );
-                let logits_i = self.forward_with_sequence_id(
-                    &input_i,
-                    seq_ids.and_then(|ids| ids.get(batch_idx).copied()),
-                    caches,
-                    mask,
-                );
-                result = mlxcel_core::concatenate(&result, &logits_i, 0);
-            }
-            return result;
+        if let Some(&seq_id) = seq_ids.and_then(|ids| ids.first()) {
+            Self::refuse_sequence_id(seq_id);
         }
-
-        tracing::debug!(
-            batch_size = batch_caches.len(),
-            seq_len = shape[1],
-            "Llama4 model-owned batched decode dispatch"
-        );
-        self.sequence_state
-            .with_batched_sequence_states(
-                seq_ids.expect("llama4 batched decode requires sequence ids"),
-                |sequence_caches| {
-                    self.model
-                        .forward_batched_decode_with_caches(input_ids, sequence_caches)
-                },
-            )
-            .expect("llama4 batched decode requires sequence-local cache state")
+        self.forward_batched(input_ids, batch_caches, mask)
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
@@ -2105,3 +2081,6 @@ impl LanguageModel for Llama4Wrapper {
 #[cfg(test)]
 #[path = "llama4_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::synthetic_llama4_wrapper;

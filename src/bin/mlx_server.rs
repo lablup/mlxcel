@@ -972,6 +972,10 @@ struct ServerArgs {
     #[arg(long = "max-denoising-steps", value_name = "N")]
     max_denoising_steps: Option<usize>,
 
+    /// Emit a diffusion progress update every N denoising steps.
+    #[arg(long, value_name = "N", default_value = "1")]
+    diffusing_interval: std::num::NonZeroUsize,
+
     /// Per-step acceptance sampler for diffusion models (diffusion models only)
     #[arg(
         long = "diffusion-sampler",
@@ -3069,6 +3073,8 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         seed: args.seed,
         repeat_last_n: args.repeat_last_n,
         repeat_penalty: args.repeat_penalty,
+        repeat_penalty_was_set: long_cli_flag_was_set("repeat-penalty"),
+        repeat_last_n_was_set: long_cli_flag_was_set("repeat-last-n"),
         presence_penalty: args.presence_penalty,
         presence_penalty_was_set: long_cli_flag_was_set("presence-penalty"),
         frequency_penalty: args.frequency_penalty,
@@ -3208,6 +3214,7 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         // serve-level block-diffusion knobs (#217 phase 3); diffusion models
         // only.
         max_denoising_steps: args.max_denoising_steps,
+        diffusing_interval: args.diffusing_interval.get(),
         diffusion_sampler: args.diffusion_sampler.clone(),
         diffusion_threshold: args.diffusion_threshold,
         rope: args.rope.clone(),
@@ -3394,6 +3401,17 @@ mod tests {
             "test argv should exercise legacy server-start mode"
         );
         cli.server
+    }
+
+    #[test]
+    fn diffusing_interval_requires_a_positive_step_count() {
+        let _lock = cli_env_lock();
+        let defaults = parse_server_args(&["mlxcel-server"]);
+        assert_eq!(defaults.diffusing_interval.get(), 1);
+        let args = parse_server_args(&["mlxcel-server", "--diffusing-interval", "3"]);
+        assert_eq!(args.diffusing_interval.get(), 3);
+        let err = try_parse_cli(&["mlxcel-server", "--diffusing-interval", "0"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
     #[test]

@@ -597,6 +597,7 @@ fn make_moe_expert_weight_map() -> WeightMap {
 /// update and the multi-token `gather_mm` path are all on the compared graph.
 #[test]
 fn qwen3_moe_batched_decode_matches_each_sequence_decoded_alone() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let weights = make_moe_expert_weight_map();
     let args = moe_expert_args();
     let model = Qwen3MoeModel::from_weights(&weights, &args).expect("routed model must load");
@@ -615,6 +616,7 @@ fn qwen3_moe_batched_decode_matches_each_sequence_decoded_alone() {
 /// byte-for-byte the same computation as `forward`.
 #[test]
 fn qwen3_moe_forward_batched_single_row_is_the_single_sequence_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let weights = make_moe_expert_weight_map();
     let args = moe_expert_args();
     let model = Qwen3MoeModel::from_weights(&weights, &args).expect("routed model must load");
@@ -630,6 +632,7 @@ fn qwen3_moe_forward_batched_single_row_is_the_single_sequence_forward() {
 /// forward: it returns the trait default's empty logits.
 #[test]
 fn qwen3_moe_forward_batched_empty_batch_returns_empty_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let weights = make_moe_expert_weight_map();
     let args = moe_expert_args();
     let model = Qwen3MoeModel::from_weights(&weights, &args).expect("routed model must load");

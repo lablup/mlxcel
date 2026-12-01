@@ -37,6 +37,13 @@
 #   MLXCEL_ROCM_SMOKE_MODEL  checkpoint to generate with; default is the small
 #                            Qwen3 used by CI.
 #   ROCM_JOBS                cargo parallelism flag, e.g. `-j 6`; see Makefile.
+#   MLXCEL_ROCM_SMOKE_BIN    run this mlxcel binary instead of building one,
+#                            with the caller's LD_LIBRARY_PATH left as it is:
+#                            the end-to-end check of a Linux runtime bundle
+#                            (issue #3594, docs/installation.md), where the
+#                            binary sits in the bundle's bin/ or the bundle's
+#                            lib/ is on LD_LIBRARY_PATH. Unset, the script
+#                            builds and unsets LD_LIBRARY_PATH as before.
 set -euo pipefail
 
 MODEL="${MLXCEL_ROCM_SMOKE_MODEL:-models/qwen3-0.6b-4bit}"
@@ -71,9 +78,33 @@ if [ -r /proc/meminfo ]; then
     fi
 fi
 
-echo "[rocm-smoke] building and linking with --features rocm"
-# shellcheck disable=SC2086
-cargo build --release $JOBS --features rocm
+BIN="${MLXCEL_ROCM_SMOKE_BIN:-}"
+if [ -z "$BIN" ]; then
+    echo "[rocm-smoke] building and linking with --features rocm"
+    # shellcheck disable=SC2086
+    cargo build --release $JOBS --features rocm
+    # The search order a runtime bundle relies on (issue #3594): DT_RUNPATH,
+    # which LD_LIBRARY_PATH precedes, never DT_RPATH, which would precede it;
+    # the bundle in the binary's prefix first; the system ROCm last.
+    built="${CARGO_TARGET_DIR:-target}/release/mlxcel"
+    rocm_lib="${ROCM_PATH:-/opt/rocm}/lib"
+    if readelf -d "$built" | grep -q '(RPATH)'; then
+        echo "[rocm-smoke] $built carries DT_RPATH; LD_LIBRARY_PATH could not override it" >&2
+        exit 1
+    fi
+    runpath="$(readelf -d "$built" | sed -n 's/.*(RUNPATH).*\[\(.*\)\]$/\1/p')"
+    case "$runpath" in
+        '$ORIGIN/../lib:'"$rocm_lib" | '$ORIGIN/../lib:'*":$rocm_lib") ;;
+        *) echo "[rocm-smoke] RUNPATH is '$runpath'; expected \$ORIGIN/../lib first and $rocm_lib last" >&2
+           exit 1 ;;
+    esac
+    echo "[rocm-smoke] RUNPATH: $runpath"
+elif [ ! -x "$BIN" ]; then
+    echo "MLXCEL_ROCM_SMOKE_BIN is not an executable: $BIN" >&2
+    exit 1
+else
+    echo "[rocm-smoke] running $BIN (LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-unset})"
+fi
 
 echo "[rocm-smoke] generating on the GPU"
 # stdout and stderr are kept apart on purpose. Merging them interleaves the
@@ -85,8 +116,10 @@ echo "[rocm-smoke] generating on the GPU"
 # the hidden channel on a prompt this short, leaving the content channel
 # legitimately empty on a healthy run.
 (
-    unset LD_LIBRARY_PATH
-    MLXCEL_DEBUG_KERNEL_BACKEND=1 ./target/release/mlxcel generate \
+    if [ -z "$BIN" ]; then
+        unset LD_LIBRARY_PATH
+    fi
+    MLXCEL_DEBUG_KERNEL_BACKEND=1 "${BIN:-${CARGO_TARGET_DIR:-target}/release/mlxcel}" generate \
         -m "$MODEL" -p "$PROMPT" -n 32 --temp 0 --show-reasoning \
         > "$OUT" 2> "$ERR"
 )

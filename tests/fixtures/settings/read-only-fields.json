@@ -383,6 +383,10 @@
       "sub_fields": []
     },
     {
+      "name": "swa_full",
+      "sub_fields": []
+    },
+    {
       "name": "kv_cache_budget",
       "sub_fields": []
     },

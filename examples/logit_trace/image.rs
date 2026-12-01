@@ -26,7 +26,9 @@
 //! The prompt is one forward with embeddings (its last row predicts the first
 //! continuation token) and the continuation is one forward over the remaining
 //! tokens against the same caches, the shape a generation prefill followed by
-//! a multi-token append runs at. Every continuation token is scored, and the
+//! a multi-token append runs at. A single-pass decoder that does not support
+//! chunked prefill instead receives one continuation token at a time. Every
+//! continuation token is scored, and the
 //! rows are written as chunk 0 in the same TSV the text arm writes, so
 //! `scripts/compare_logit_traces.py` reads a pair unmodified.
 //!
@@ -247,7 +249,21 @@ pub fn trace_prepared(
     let first = mlxcel_core::slice(&prompt_logits, &[0, shape[1] - 1, 0], &[1, shape[1], vocab]);
     eval(&first);
 
-    let logits = if !batched {
+    let logits = if !batched && !model.supports_chunked_prefill() {
+        // A multi-token append is not a decode for models with page/ring state.
+        // Advance that state just as a greedy generation would.
+        let mut rows = vec![mlxcel_core::astype(&first, mlxcel_core::dtype::FLOAT32)];
+        for token in &targets[..targets.len() - 1] {
+            let input = from_slice_i32(std::slice::from_ref(token), &[1, 1]);
+            let logits =
+                model.forward_with_sequence_id(&input, Some(seq_ids[0]), &mut caches, None);
+            let row = mlxcel_core::astype(&logits, mlxcel_core::dtype::FLOAT32);
+            eval(&row);
+            rows.push(row);
+        }
+        let refs: Vec<&MlxArray> = rows.iter().map(|row| &**row).collect();
+        mlxcel_core::concatenate_many(&refs, 1)
+    } else if !batched {
         let cont = &targets[..targets.len() - 1];
         let cont_arr = from_slice_i32(cont, &[1, cont.len() as i32]);
         let rest = model.forward_with_sequence_id(&cont_arr, Some(seq_ids[0]), &mut caches, None);

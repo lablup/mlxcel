@@ -646,6 +646,7 @@ fn a_synthetic_model_builds_and_produces_finite_logits() {
 
 #[test]
 fn native_batched_decode_matches_three_routed_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = small_args();
     let weights = filled_weights(&args);
     let model = KlearModel::from_weights(&weights, &args).expect("the routed model builds");

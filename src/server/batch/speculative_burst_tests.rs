@@ -2017,60 +2017,69 @@ fn sampling_config_eq_requires_empty_token_bias_on_both_sides() {
 }
 
 #[test]
-fn sampling_config_eq_excludes_history_dependent_penalty_configs() {
-    // lets penalty-bearing requests enter the burst path
-    // (the B=1 burst threads token history). But the BATCHED path
-    // samples each row's first bonus with an empty token history, so
-    // `sampling_config_eq` (the batched-window admission gate) must
-    // reject any config that `needs_token_history()`. A penalty
-    // request therefore never joins a batched window — it runs as a
-    // B=1 burst, which honors its penalties correctly.
-    let base = SamplingConfig::default();
+fn sampling_config_eq_admits_matching_history_dependent_penalties() {
+    use super::speculative_burst::sampling_config_eq;
 
-    // Even when both sides carry the SAME penalty, they must not be
-    // batched together (the batched first sample ignores history).
-    let both_rep = SamplingConfig {
-        repetition_penalty: 1.1,
+    let head = SamplingConfig {
+        presence_penalty: 1.5,
+        dry_multiplier: 0.8,
         ..SamplingConfig::default()
     };
-    let both_rep2 = SamplingConfig {
-        repetition_penalty: 1.1,
-        ..SamplingConfig::default()
-    };
-    assert!(
-        !super::speculative_burst::sampling_config_eq(&both_rep, &both_rep2),
-        "two identical repetition-penalty configs must NOT be batched — \
-         the batched first sample ignores token history"
-    );
+    assert!(sampling_config_eq(&head, &head.clone()));
 
-    // A penalty on either side alone also excludes the pair.
-    for penalised in [
+    for other in [
         SamplingConfig {
-            repetition_penalty: 1.2,
-            ..SamplingConfig::default()
+            xtc_probability: 1.0,
+            xtc_threshold: 0.01,
+            ..head.clone()
+        },
+        SamplingConfig {
+            repetition_penalty: 1.1,
+            ..head.clone()
         },
         SamplingConfig {
             frequency_penalty: 0.5,
-            ..SamplingConfig::default()
+            ..head.clone()
         },
         SamplingConfig {
-            presence_penalty: 0.3,
-            ..SamplingConfig::default()
+            presence_penalty: 0.0,
+            ..head.clone()
         },
         SamplingConfig {
-            dry_multiplier: 0.8,
-            ..SamplingConfig::default()
+            penalty_last_n: 2,
+            ..head.clone()
+        },
+        SamplingConfig {
+            visual_prefix_len: 1,
+            ..head.clone()
+        },
+        SamplingConfig {
+            dry_multiplier: 0.0,
+            ..head.clone()
+        },
+        SamplingConfig {
+            dry_base: 2.0,
+            ..head.clone()
+        },
+        SamplingConfig {
+            dry_allowed_length: 7,
+            ..head.clone()
+        },
+        SamplingConfig {
+            dry_penalty_last_n: 8,
+            ..head.clone()
+        },
+        SamplingConfig {
+            dry_sequence_breakers: vec![1],
+            ..head.clone()
+        },
+        SamplingConfig {
+            dry_breaker_heads: std::sync::Arc::new([(1, vec![vec![2]])].into()),
+            ..head.clone()
         },
     ] {
-        assert!(
-            !super::speculative_burst::sampling_config_eq(&base, &penalised),
-            "a history-dependent penalty on one side must exclude the pair \
-             from a batched window"
-        );
-        assert!(
-            !super::speculative_burst::sampling_config_eq(&penalised, &base),
-            "penalty exclusion must be symmetric"
-        );
+        assert!(!sampling_config_eq(&other, &head));
+        assert!(!sampling_config_eq(&head, &other));
     }
 }
 

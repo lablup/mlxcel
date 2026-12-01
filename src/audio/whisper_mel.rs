@@ -50,8 +50,8 @@ pub const WHISPER_N_FRAMES: usize = WHISPER_N_SAMPLES / WHISPER_HOP_LENGTH;
 ///
 /// This matches the window used by the reference front-end (the periodic form,
 /// denominator `n`, identical to the window built inline by the sibling USM
-/// extractor).
-fn periodic_hann(n: usize) -> Vec<f32> {
+/// extractor). Shared with the LFM3-Audio log-mel front end.
+pub(crate) fn periodic_hann(n: usize) -> Vec<f32> {
     (0..n)
         .map(|i| (0.5 - 0.5 * (2.0 * PI * i as f64 / n as f64).cos()) as f32)
         .collect()
@@ -84,7 +84,11 @@ pub(crate) fn mel_to_hz_slaney(mel: f64) -> f64 {
 /// Slaney-scale, Slaney-normalized triangular mel filterbank, stored row-major
 /// as `[n_freqs][n_mels]` (i.e. `filters.T` of the reference layout) so the mel
 /// projection is a plain `power[frame] . filters` dot product.
-fn whisper_mel_filters(n_mels: usize) -> Vec<f32> {
+///
+/// Published `mel_filters(norm="slaney", mel_scale="slaney", precise=True)` is
+/// the same bank the LFM3-Audio `preprocessor` block describes, so its log-mel
+/// front end reuses this.
+pub(crate) fn whisper_mel_filters(n_mels: usize) -> Vec<f32> {
     let n_freqs = WHISPER_N_FFT / 2 + 1; // 201
     let f_max = WHISPER_SAMPLE_RATE as f64 / 2.0; // 8000
 

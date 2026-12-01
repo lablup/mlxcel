@@ -191,8 +191,24 @@ pub struct ToolCallInMessage {
 pub struct ToolCallFunction {
     /// Function name
     pub name: String,
-    /// Stringified JSON arguments
+    /// Stringified JSON arguments. Also accept an object in incoming history.
+    #[serde(deserialize_with = "deserialize_tool_arguments")]
     pub arguments: String,
+}
+
+fn deserialize_tool_arguments<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(raw) => Ok(raw),
+        serde_json::Value::Object(map) => {
+            serde_json::to_string(&map).map_err(serde::de::Error::custom)
+        }
+        _ => Err(serde::de::Error::custom(
+            "tool arguments must be a string or an object",
+        )),
+    }
 }
 
 impl Role {
@@ -532,33 +548,29 @@ impl MessageContent {
         }
     }
 
-    /// Extract image data URIs/paths from multimodal content
+    /// Borrow image parts so cardinality checks need not copy base64 payloads.
+    pub(crate) fn iter_image_parts(&self) -> impl Iterator<Item = &ImageUrl> {
+        let parts = match self {
+            Self::Text(_) => &[][..],
+            Self::Parts(parts) => parts.as_slice(),
+        };
+        parts.iter().filter_map(|part| match part {
+            ContentPart::ImageUrl { image_url } => Some(image_url),
+            _ => None,
+        })
+    }
+
+    /// Extract image data URIs/paths from multimodal content.
     pub fn image_urls(&self) -> Vec<String> {
-        match self {
-            MessageContent::Text(_) => Vec::new(),
-            MessageContent::Parts(parts) => parts
-                .iter()
-                .filter_map(|p| match p {
-                    ContentPart::ImageUrl { image_url } => Some(image_url.url.clone()),
-                    _ => None,
-                })
-                .collect(),
-        }
+        self.iter_image_parts()
+            .map(|image| image.url.clone())
+            .collect()
     }
 
     /// Extract whole `image_url` content parts, preserving the per-part
     /// `detail` / `max_soft_tokens` fields that [`Self::image_urls`] drops.
     pub fn image_parts(&self) -> Vec<ImageUrl> {
-        match self {
-            MessageContent::Text(_) => Vec::new(),
-            MessageContent::Parts(parts) => parts
-                .iter()
-                .filter_map(|p| match p {
-                    ContentPart::ImageUrl { image_url } => Some(image_url.clone()),
-                    _ => None,
-                })
-                .collect(),
-        }
+        self.iter_image_parts().cloned().collect()
     }
 
     /// Extract audio input data from multimodal content
@@ -776,6 +788,29 @@ impl<'de> Deserialize<'de> for Message {
     }
 }
 
+/// Per-request DiffusionGemma controls. Autoregressive workers ignore these.
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(default)]
+pub struct DiffusionRequestOptions {
+    pub diffusing: bool,
+    pub max_denoising_steps: Option<std::num::NonZeroUsize>,
+    pub diffusion_sampler: Option<crate::models::diffusion_gemma::DiffusionSamplerKind>,
+    #[serde(deserialize_with = "deserialize_diffusion_threshold")]
+    pub diffusion_threshold: Option<f32>,
+}
+
+fn deserialize_diffusion_threshold<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f32>, D::Error> {
+    let threshold = Option::<f32>::deserialize(deserializer)?;
+    if threshold.is_some_and(|value| !(0.0..=1.0).contains(&value)) {
+        return Err(serde::de::Error::custom(
+            "diffusion_threshold must be in [0, 1]",
+        ));
+    }
+    Ok(threshold)
+}
+
 /// Sampling parameters shared across endpoints
 ///
 /// All parameters are optional. When not specified in the request,
@@ -784,6 +819,8 @@ impl<'de> Deserialize<'de> for Message {
 #[serde(default)]
 #[derive(Default)]
 pub struct SamplingParams {
+    #[serde(flatten)]
+    pub diffusion: DiffusionRequestOptions,
     /// Maximum number of tokens to generate. Server routes silently clamp an
     /// explicit value to the effective per-slot context window.
     #[serde(alias = "n_predict", alias = "max_completion_tokens")]
@@ -808,6 +845,8 @@ pub struct SamplingParams {
     pub repetition_context_size: Option<usize>,
     /// Logit bias for specific tokens
     pub logit_bias: Option<HashMap<String, f32>>,
+    /// Override the server-wide `--ignore-eos` setting for this request.
+    pub ignore_eos: Option<bool>,
     /// Stop sequences
     #[serde(deserialize_with = "deserialize_optional_stop")]
     pub stop: Option<Vec<String>>,
@@ -2019,6 +2058,33 @@ pub struct AudioTranscriptionRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_history_arguments_keep_wire_compatibility() {
+        let parse = |arguments| {
+            serde_json::from_value::<ToolCallFunction>(
+                serde_json::json!({"name": "lookup", "arguments": arguments}),
+            )
+        };
+        for raw in [" { malformed", "  {}", "", "[1]"] {
+            let call = parse(serde_json::json!(raw)).unwrap();
+            assert_eq!(call.arguments, raw);
+            assert_eq!(serde_json::to_value(call).unwrap()["arguments"], raw);
+        }
+        let object = serde_json::json!({"z": {"首": 1, "a": [true]}, "a": "서울"});
+        let call = parse(object).unwrap();
+        let compact = r#"{"z":{"首":1,"a":[true]},"a":"서울"}"#;
+        assert_eq!(call.arguments, compact);
+        assert_eq!(serde_json::to_value(call).unwrap()["arguments"], compact);
+        for value in [
+            serde_json::json!([]),
+            serde_json::json!(3),
+            serde_json::json!(false),
+            serde_json::Value::Null,
+        ] {
+            assert!(parse(value).is_err());
+        }
+    }
 
     fn declared_tools(names: &[&str]) -> Vec<Tool> {
         names

@@ -14,7 +14,7 @@ Apple Silicon is the primary target. Linux/CUDA is supported as a secondary targ
 
 ## Current main highlights
 
-The current `main` branch is v0.9.0-beta.3 plus unreleased work. Install from source to use features that have not reached the latest tagged release; see the [changelog](CHANGELOG.md) for the release-by-release record.
+The current `main` branch is v0.9.0 plus unreleased work. Install from source to use features that have not reached the latest tagged release; see the [changelog](CHANGELOG.md) for the release-by-release record.
 
 - **AMD GPU (ROCm) support, official since 0.8.** `--features rocm` builds mlxcel on Linux and on Windows x86_64 against an MLX ROCm backend vendored into the source tree as the ROCm part of mlxcelverse, applied on the same pinned MLX commit as the Metal and CUDA builds. Affine, mxfp8, and mxfp4 checkpoints, including gpt-oss MoE experts, run on RDNA 3.5 (`gfx1151`); the fused kernels with a HIP port (BitLinear, the samplers, the SSM update step, the Mamba1 scan, the decode-MoE kernels, xIELU, the add3 LayerNorm, and the fused add-RMSNorm and RoPE + append, which are on by default on ROCm) run natively and the rest fall back to MLX graphs. The backend is a source build; see [Linux with AMD ROCm](docs/installation.md#linux-with-amd-rocm) and [Windows with AMD ROCm](docs/installation.md#windows-with-amd-rocm) for the validated configurations and the open gaps.
 - **Bundled WebUI.** `--webui` serves a browser interface from `mlxcel serve` or `mlxcel-server`: a model library with download, load, unload, and delete; local streaming chat; runtime activity; and scoped settings with next-load profiles. See the [WebUI guide](docs/webui/README.md).
@@ -37,6 +37,8 @@ The current `main` branch is v0.9.0-beta.3 plus unreleased work. Install from so
 - **Raon-1 mini support.** KRAFTON's 28.8B `raon1_mini` hybrid runs from its original bf16 + MXFP8 checkpoint and from both NVFP4 exports, with per-request reasoning-effort steering, exact-prefix prompt-cache reuse on the server and DFlash2 drafting through `--draft-model KRAFTON/Raon-1-mini-dflash2`.
 - **Typed decision models.** `mlxcel decide` and `mlxcel-server --decision-model` (`POST /v1/decisions`) answer `choice`, `score` and `bool` questions about a text, image or video state, with Clef, Decider-2b and LiquidAI d1-3B ported from mlx-vlm.
 - **Server-side MCP tools on Responses.** With the `--mcp-tools` opt-in, `mlxcel-server` starts the stdio MCP servers of a Cursor-compatible `mcpServers` file and runs the tool loop for the built-in `mcp` tool of `POST /v1/responses`, with approval requests, per-call timeouts, output caps and a round limit. It is off by default and refused on a non-loopback listener without API keys. See [MCP tools](docs/responses-api.md#mcp-tools-server-side-tool-loop).
+- **Container images and a Helm chart.** Each release publishes multi-arch (`linux/amd64`, `linux/arm64`) CUDA images to `ghcr.io/lablup/mlxcel` and the `mlxcel` chart to `oci://ghcr.io/lablup/charts/mlxcel`. `mlxcel-server` drains in-flight requests on SIGTERM and SIGINT within `--shutdown-timeout`. See [Docker](docs/docker.md) and [Kubernetes](docs/kubernetes.md).
+- **Redesigned WebUI.** The shell, Chat, Models, Activity and Settings screens share one layout grammar and token scale, with a collapsible sidebar, a status bar on the same runtime source as Activity, and searchable one-setting rows in Settings.
 
 See [Server features](docs/server-features.md) for the route and deployment map and [llama-server compatibility](docs/llama-server-compat.md) for the exact b10621 boundary.
 
@@ -410,7 +412,7 @@ Apache License 2.0 unless otherwise noted. See [LICENSE](LICENSE). Third-party a
 - [mlx-lm](https://github.com/ml-explore/mlx-lm), [mlx-vlm](https://github.com/Blaizzy/mlx-vlm), and [mlx-audio](https://github.com/Blaizzy/mlx-audio), whose model coverage and behavior mlxcel ports and mirrors. See [NOTICE](NOTICE).
 - [MLX Community](https://huggingface.co/mlx-community), pre-converted MLX checkpoints.
 - [turboquant_plus](https://github.com/TheTom/turboquant_plus), whose TurboQuant KV-cache algorithms are ported under Apache-2.0. See [NOTICE](NOTICE).
-- [backend.ai-go](https://github.com/lablup/backend.ai-go), whose theme tokens the bundled WebUI's mlxcel palette, shared tokens and glass theme are derived from under Apache-2.0. See [NOTICE](NOTICE).
+- [backend.ai-go](https://github.com/lablup/backend.ai-go), source of the WebUI theme tokens (Apache-2.0). See [NOTICE](NOTICE).
 - [moonshotai/Kimi-K3](https://huggingface.co/moonshotai/Kimi-K3), whose tiktoken pre-tokenization pattern and XTML chat grammar are reimplemented in Rust under the Kimi K3 License. See [NOTICE](NOTICE).
 - [FlashInfer](https://github.com/flashinfer-ai/flashinfer), whose paged-attention, split-KV, cascade state-merge, and sampling designs inform mlxcel's serving kernels.
 - [CCCL](https://github.com/NVIDIA/cccl) (Apache-2.0 with LLVM exceptions) and [CUTLASS](https://github.com/NVIDIA/cutlass) (BSD-3-Clause), whose headers the Linux CUDA archives and container image bundle for the runtime kernel JIT. See [NOTICE](NOTICE).

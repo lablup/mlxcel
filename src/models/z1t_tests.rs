@@ -162,7 +162,7 @@ const TOKENS: &[i32] = &[3, 1, 4, 1, 5, 9, 2, 6, 5, 3];
 #[test]
 fn z1t_streaming_state_matches_flat_forward() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let model = model();
+    let model = crate::models::pooled_model::Pooled::new(model());
     let len = TOKENS.len();
     let ids = mlxcel_core::from_slice_i32(TOKENS, &[1, len as i32]);
 
@@ -199,7 +199,7 @@ fn z1t_unprepared_sequence_id_starts_from_fresh_state() {
     // `forward_with_sequence_id` with an id that was never prepared used to
     // panic with "missing model-owned sequence state" (#3299).
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let model = model();
+    let model = crate::models::pooled_model::Pooled::new(model());
     let len = TOKENS.len();
     let ids = mlxcel_core::from_slice_i32(TOKENS, &[1, len as i32]);
 
@@ -402,20 +402,24 @@ fn z1t_detection_and_eos_come_from_config() {
     assert!(!policy.supports_padded_prefill());
 }
 
+fn pooled_model() -> crate::models::pooled_model::Pooled<Z1t> {
+    crate::models::pooled_model::Pooled::new(model())
+}
+
 #[test]
 fn z1t_model_owned_native_batched_decode() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // B=1 with an unprepared id creates the state lazily, as siblings do (#3299).
-    assert_model_owned_multistep_with_paged_lengths(model, &[0; LAYERS]);
+    assert_model_owned_multistep_with_paged_lengths(pooled_model, &[0; LAYERS]);
 }
 
 #[test]
 fn z1t_fresh_mixed_and_native_scalar_native_transition() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    assert_model_owned_fresh_mixed_and_transition(model);
+    assert_model_owned_fresh_mixed_and_transition(pooled_model);
 }
 
-crate::models::last_row_logits_harness::last_row_case!(z1t_last_row_logits, model);
+crate::models::last_row_logits_harness::last_row_case!(z1t_last_row_logits, pooled_model);
 
 #[test]
 fn z1t_refuses_config_values_that_truncate_or_blow_up_state() {

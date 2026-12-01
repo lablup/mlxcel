@@ -1,0 +1,930 @@
+rocm_gpu_guard: 2026-12-01T19:02:59+0900 acquired guard lock /tmp/mlxcel-rocm-gpu-guard.lock after 0s
+rocm_gpu_guard: 2026-12-01T19:02:59+0900 holding the lock for: scripts/xla/validate_arch.sh --model models/hf/qwen3.5-0.8b --device hip --batch 4 --requests 8 --maxcap 24
+== [structural] byte-exact + per-family signature emitter gate (cargo test) ==
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.16
+   Compiling libc v0.2.191
+   Compiling serde_core v1.0.229
+   Compiling cfg-if v1.0.5
+   Compiling serde v1.0.229
+   Compiling crossbeam-utils v0.8.23
+   Compiling unicode-width v0.2.3
+   Compiling fnv v1.0.7
+   Compiling strsim v0.11.1
+   Compiling zerocopy v0.8.66
+   Compiling ident_case v1.0.1
+   Compiling typenum v1.20.1
+   Compiling crossbeam-epoch v0.9.21
+   Compiling memchr v2.8.3
+   Compiling hashbrown v0.17.2
+   Compiling getrandom v0.3.4
+   Compiling crossbeam-deque v0.8.8
+   Compiling equivalent v1.0.3
+   Compiling once_cell v1.21.4
+   Compiling thiserror v2.0.21
+   Compiling rayon-core v1.13.0
+   Compiling scratch v1.0.9
+   Compiling semver v1.0.28
+   Compiling pkg-config v0.3.34
+   Compiling getrandom v0.4.3
+   Compiling rustversion v1.0.23
+   Compiling either v1.19.0
+   Compiling termcolor v1.4.1
+   Compiling portable-atomic v1.15.0
+   Compiling scopeguard v1.2.0
+   Compiling const-oid v0.10.3
+   Compiling zmij v1.0.23
+   Compiling bitflags v2.13.2
+   Compiling version_check v0.9.5
+   Compiling cc v1.12.0
+   Compiling cxxbridge-flags v1.0.205
+   Compiling lock_api v0.4.14
+   Compiling regex-syntax v0.8.12
+   Compiling itoa v1.0.19
+   Compiling paste v1.0.15
+   Compiling byteorder v1.5.0
+   Compiling esaxx-rs v0.1.10
+   Compiling serde_json v1.0.154
+   Compiling minimal-lexical v0.2.1
+   Compiling cpufeatures v0.3.1
+   Compiling macro_rules_attribute-proc_macro v0.2.3
+   Compiling rustc_version v0.4.1
+   Compiling itertools v0.14.0
+   Compiling stable_deref_trait v1.2.1
+   Compiling pastey v0.2.3
+   Compiling libm v0.2.16
+   Compiling base64 v0.13.1
+   Compiling codespan-reporting v0.13.1
+   Compiling rustix v1.1.6
+   Compiling static_assertions v1.1.0
+   Compiling unicode-segmentation v1.13.3
+   Compiling ryu v1.0.23
+   Compiling option-ext v0.2.0
+   Compiling unit-prefix v0.5.2
+   Compiling ahash v0.8.15
+   Compiling hash32 v0.2.1
+   Compiling spin v0.9.9
+   Compiling tracing-core v0.1.36
+   Compiling foldhash v0.2.0
+   Compiling linux-raw-sys v0.12.1
+   Compiling unicode_categories v0.1.1
+   Compiling heapless v0.7.17
+   Compiling daachorse v3.0.3
+   Compiling log v0.4.35
+   Compiling pin-project-lite v0.2.18
+   Compiling fastrand v2.5.0
+   Compiling unicode-script v0.5.9
+   Compiling aho-corasick v1.1.5
+   Compiling nom v7.1.3
+   Compiling indexmap v2.14.2
+   Compiling macro_rules_attribute v0.2.3
+   Compiling castaway v0.2.4
+   Compiling syn v3.0.10
+   Compiling syn v2.0.119
+   Compiling hybrid-array v0.4.15
+   Compiling cmake v0.1.58
+   Compiling rayon v1.12.0
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling link-cplusplus v1.0.12
+   Compiling onig_sys v69.9.3
+   Compiling cxx v1.0.205
+   Compiling console v0.16.6
+   Compiling dirs-sys v0.5.0
+   Compiling rand_core v0.9.5
+   Compiling dirs v7.0.0
+   Compiling regex-automata v0.4.19
+   Compiling digest v0.11.3
+   Compiling indicatif v0.18.6
+   Compiling sha2 v0.11.2
+   Compiling tempfile v3.27.0
+   Compiling mlxcel-xla v0.9.0 (/home/devops/Development/xla-wt/wt-564-3353/src/lib/mlxcel-xla)
+   Compiling cxx-build v1.0.205
+   Compiling serde_derive v1.0.229
+   Compiling thiserror-impl v2.0.21
+   Compiling cxxbridge-macro v1.0.205
+   Compiling rayon-cond v0.4.0
+   Compiling darling_core v0.20.11
+   Compiling regex v1.13.2
+   Compiling ppv-lite86 v0.2.21
+   Compiling rand_chacha v0.9.0
+   Compiling monostate-impl v0.1.18
+   Compiling tracing-attributes v0.1.31
+   Compiling cobs v0.3.0
+   Compiling rand v0.9.5
+   Compiling monostate v0.1.18
+   Compiling onig v6.5.3
+   Compiling mlxcel-core v0.9.0 (/home/devops/Development/xla-wt/wt-564-3353/src/lib/mlxcel-core)
+   Compiling tracing v0.1.44
+   Compiling darling_macro v0.20.11
+   Compiling darling v0.20.11
+   Compiling derive_builder_core v0.20.2
+   Compiling smallvec v1.16.6
+   Compiling compact_str v0.9.1
+   Compiling spm_precompiled v0.1.4
+   Compiling dary_heap v0.3.9
+   Compiling unicode-normalization-alignments v0.1.12
+   Compiling derive_builder_macro v0.20.2
+   Compiling derive_builder v0.20.2
+   Compiling postcard v1.2.0
+   Compiling tokenizers v0.23.2
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp: In function 'std::unique_ptr<mlx_cxx::MlxArray> mlx_cxx::{anonymous}::run_fused_moe_two_kernel(const char*, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int)':
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4059:67: warning: possibly dangling reference to a temporary [-Wdangling-reference]
+warning: mlxcel-core@0.9.0:  4059 |                                 std::make_pair(&worst_rt, nrms_rt)}) {
+warning: mlxcel-core@0.9.0:       |                                                                   ^
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4058:47: note: the temporary was destroyed at the end of the full expression 'std::make_pair<atomic<double>*, double&>((& worst_ft), (* & nrms_ft))'
+warning: mlxcel-core@0.9.0:  4058 |         for (auto [w_ptr, v] : {std::make_pair(&worst_ft, nrms_ft),
+warning: mlxcel-core@0.9.0:       |                                 ~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4059:67: warning: possibly dangling reference to a temporary [-Wdangling-reference]
+warning: mlxcel-core@0.9.0:  4059 |                                 std::make_pair(&worst_rt, nrms_rt)}) {
+warning: mlxcel-core@0.9.0:       |                                                                   ^
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4059:47: note: the temporary was destroyed at the end of the full expression 'std::make_pair<atomic<double>*, double&>((& worst_rt), (* & nrms_rt))'
+warning: mlxcel-core@0.9.0:  4059 |                                 std::make_pair(&worst_rt, nrms_rt)}) {
+warning: mlxcel-core@0.9.0:       |                                 ~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp: At global scope:
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4473:24: warning: 'mlx_cxx::{anonymous}::ADD3_LN_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  4473 |     static const char* ADD3_LN_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:3710:24: warning: 'mlx_cxx::{anonymous}::MOE_FC1_RELU2_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  3710 |     static const char* MOE_FC1_RELU2_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:3532:24: warning: 'mlx_cxx::{anonymous}::MOE_DOWN_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  3532 |     static const char* MOE_DOWN_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:3395:24: warning: 'mlx_cxx::{anonymous}::MOE_GATEUP_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  3395 |     static const char* MOE_GATEUP_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:2776:24: warning: 'mlx_cxx::{anonymous}::MAMBA1_SCAN_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  2776 |     static const char* MAMBA1_SCAN_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:754:24: warning: 'mlx_cxx::{anonymous}::SSM_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:   754 |     static const char* SSM_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:457:24: warning: 'mlx_cxx::{anonymous}::XIELU_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:   457 |     static const char* XIELU_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:159:24: warning: 'mlx_cxx::{anonymous}::BITLINEAR_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:   159 |     static const char* BITLINEAR_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~~
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 03s
+     Running unittests src/lib.rs (target/debug/deps/mlxcel_xla-9fa00e3429d7e1a1)
+
+running 10 tests
+test validation::tests::freeze_moe_goldens ... ok
+test validation::tests::freeze_goldens ... ok
+test validation::tests::freeze_mamba1_goldens ... ok
+test validation::tests::precision_default_detection ... ok
+test validation::tests::check_arch_detects_drift ... ok
+test validation::tests::dense_pack_families_reuse_proven_graphs ... ok
+test validation::tests::structural_families_emit_expected_signature ... ok
+test validation::tests::emit_graphs_drives_a_golden_less_arch ... ok
+test validation::tests::emit_all_reproduces_registered_goldens ... ok
+test validation::tests::registered_fixtures_are_byte_exact ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 620 filtered out; finished in 0.11s
+
+[structural] PASS
+== validate_arch: model=models/hf/qwen3.5-0.8b device=hip ==
+== [oracle] oracle venv not found at /home/devops/Development/xla-wt/wt-564-3353/spike/openxla/.venv/bin/python; producing XLA local-task f32 continuation -> /tmp/xla_oracle.neqjtu.json ==
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp: In function 'std::unique_ptr<mlx_cxx::MlxArray> mlx_cxx::{anonymous}::run_fused_moe_two_kernel(const char*, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int)':
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4059:67: warning: possibly dangling reference to a temporary [-Wdangling-reference]
+warning: mlxcel-core@0.9.0:  4059 |                                 std::make_pair(&worst_rt, nrms_rt)}) {
+warning: mlxcel-core@0.9.0:       |                                                                   ^
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4058:47: note: the temporary was destroyed at the end of the full expression 'std::make_pair<atomic<double>*, double&>((& worst_ft), (* & nrms_ft))'
+warning: mlxcel-core@0.9.0:  4058 |         for (auto [w_ptr, v] : {std::make_pair(&worst_ft, nrms_ft),
+warning: mlxcel-core@0.9.0:       |                                 ~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4059:67: warning: possibly dangling reference to a temporary [-Wdangling-reference]
+warning: mlxcel-core@0.9.0:  4059 |                                 std::make_pair(&worst_rt, nrms_rt)}) {
+warning: mlxcel-core@0.9.0:       |                                                                   ^
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4059:47: note: the temporary was destroyed at the end of the full expression 'std::make_pair<atomic<double>*, double&>((& worst_rt), (* & nrms_rt))'
+warning: mlxcel-core@0.9.0:  4059 |                                 std::make_pair(&worst_rt, nrms_rt)}) {
+warning: mlxcel-core@0.9.0:       |                                 ~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp: At global scope:
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4473:24: warning: 'mlx_cxx::{anonymous}::ADD3_LN_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  4473 |     static const char* ADD3_LN_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:3710:24: warning: 'mlx_cxx::{anonymous}::MOE_FC1_RELU2_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  3710 |     static const char* MOE_FC1_RELU2_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:3532:24: warning: 'mlx_cxx::{anonymous}::MOE_DOWN_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  3532 |     static const char* MOE_DOWN_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:3395:24: warning: 'mlx_cxx::{anonymous}::MOE_GATEUP_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  3395 |     static const char* MOE_GATEUP_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:2776:24: warning: 'mlx_cxx::{anonymous}::MAMBA1_SCAN_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  2776 |     static const char* MAMBA1_SCAN_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:754:24: warning: 'mlx_cxx::{anonymous}::SSM_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:   754 |     static const char* SSM_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:457:24: warning: 'mlx_cxx::{anonymous}::XIELU_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:   457 |     static const char* XIELU_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:159:24: warning: 'mlx_cxx::{anonymous}::BITLINEAR_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:   159 |     static const char* BITLINEAR_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp: In function 'void mlx_cxx::nemotron_decode_step(uint64_t, const MlxArray&, rust::cxxbridge1::Slice<const MlxArray* const>, rust::cxxbridge1::Slice<const MlxArray* const>, rust::cxxbridge1::Slice<const MlxArray* const>, rust::cxxbridge1::Slice<const MlxArray* const>, rust::cxxbridge1::Slice<const int>, std::unique_ptr<MlxArray>&, rust::cxxbridge1::Slice<std::unique_ptr<MlxArray> >, rust::cxxbridge1::Slice<std::unique_ptr<MlxArray> >)':
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:189:16: warning: '*(int*)((char*)&id_shape + offsetof(mlx::core::SmallVector<int, 10, std::allocator<int> >,mlx::core::SmallVector<int, 10, std::allocator<int> >::inline_storage_[0]))' may be used uninitialized [-Wmaybe-uninitialized]
+warning: mlxcel-core@0.9.0:   189 |     h = reshape(h, {id_shape[0], id_shape[1], (int)h.shape().back()});
+warning: mlxcel-core@0.9.0:       |         ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:188:10: note: 'id_shape' declared here
+warning: mlxcel-core@0.9.0:   188 |     auto id_shape = input_ids.inner.shape();
+warning: mlxcel-core@0.9.0:       |          ^~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:189:16: warning: '*(int*)((char*)&id_shape + offsetof(mlx::core::SmallVector<int, 10, std::allocator<int> >,mlx::core::SmallVector<int, 10, std::allocator<int> >::inline_storage_[0]))' may be used uninitialized [-Wmaybe-uninitialized]
+warning: mlxcel-core@0.9.0:   189 |     h = reshape(h, {id_shape[0], id_shape[1], (int)h.shape().back()});
+warning: mlxcel-core@0.9.0:       |         ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:188:10: note: 'id_shape' declared here
+warning: mlxcel-core@0.9.0:   188 |     auto id_shape = input_ids.inner.shape();
+warning: mlxcel-core@0.9.0:       |          ^~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:277:28: warning: '*(int*)((char*)&ks + offsetof(mlx::core::SmallVector<int, 10, std::allocator<int> >,mlx::core::SmallVector<int, 10, std::allocator<int> >::inline_storage_[0]))' may be used uninitialized [-Wmaybe-uninitialized]
+warning: mlxcel-core@0.9.0:   277 |                 k = reshape(k, {ks[0], ks[1], 1, ks[2], ks[3]});
+warning: mlxcel-core@0.9.0:       |                     ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:276:22: note: 'ks' declared here
+warning: mlxcel-core@0.9.0:   276 |                 auto ks = k.shape();
+warning: mlxcel-core@0.9.0:       |                      ^~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:277:28: warning: '*(int*)((char*)&ks + offsetof(mlx::core::SmallVector<int, 10, std::allocator<int> >,mlx::core::SmallVector<int, 10, std::allocator<int> >::inline_storage_[0]))' may be used uninitialized [-Wmaybe-uninitialized]
+warning: mlxcel-core@0.9.0:   277 |                 k = reshape(k, {ks[0], ks[1], 1, ks[2], ks[3]});
+warning: mlxcel-core@0.9.0:       |                     ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:276:22: note: 'ks' declared here
+warning: mlxcel-core@0.9.0:   276 |                 auto ks = k.shape();
+warning: mlxcel-core@0.9.0:       |                      ^~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:281:28: warning: '*(int*)((char*)&vs + offsetof(mlx::core::SmallVector<int, 10, std::allocator<int> >,mlx::core::SmallVector<int, 10, std::allocator<int> >::inline_storage_[0]))' may be used uninitialized [-Wmaybe-uninitialized]
+warning: mlxcel-core@0.9.0:   281 |                 v = reshape(v, {vs[0], vs[1], 1, vs[2], vs[3]});
+warning: mlxcel-core@0.9.0:       |                     ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:280:22: note: 'vs' declared here
+warning: mlxcel-core@0.9.0:   280 |                 auto vs = v.shape();
+warning: mlxcel-core@0.9.0:       |                      ^~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:281:28: warning: '*(int*)((char*)&vs + offsetof(mlx::core::SmallVector<int, 10, std::allocator<int> >,mlx::core::SmallVector<int, 10, std::allocator<int> >::inline_storage_[0]))' may be used uninitialized [-Wmaybe-uninitialized]
+warning: mlxcel-core@0.9.0:   281 |                 v = reshape(v, {vs[0], vs[1], 1, vs[2], vs[3]});
+warning: mlxcel-core@0.9.0:       |                     ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:280:22: note: 'vs' declared here
+warning: mlxcel-core@0.9.0:   280 |                 auto vs = v.shape();
+warning: mlxcel-core@0.9.0:       |                      ^~
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/api.h:81,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:11,
+warning: mlxcel-xla@0.9.0:                  from csrc/xla_iree.c:34:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h: In function 'iree_host_size_floor_div':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:229:31: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   229 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                               ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:229:44: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   229 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                                            ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:230:32: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   230 |              ? -((-lhs + ((rhs < 0) ? 1 : -1)) / rhs) - 1
+warning: mlxcel-xla@0.9.0:       |                                ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h: In function 'iree_device_size_floor_div':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:245:31: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   245 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                               ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:245:44: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   245 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                                            ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:246:32: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   246 |              ? -((-lhs + ((rhs < 0) ? 1 : -1)) / rhs) - 1
+warning: mlxcel-xla@0.9.0:       |                                ^
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/queue.h:13,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/buffer.h:14,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/allocator.h:14,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/api.h:12,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:12:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h: In function 'iree_math_make_f32_from_bits':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:333:15: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   333 |   if (src_exp == src_exp_mask) {
+warning: mlxcel-xla@0.9.0:       |               ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:344:24: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   344 |       if (src_mantissa == src_mantissa_mask && !nan_as_neg_zero) {
+warning: mlxcel-xla@0.9.0:       |                        ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:348:49: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   348 |   } else if (have_nan && nan_as_neg_zero && src == src_sign_mask) {
+warning: mlxcel-xla@0.9.0:       |                                                 ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h: In function 'iree_math_truncate_f32_to_bits_rounding_to_nearest_even':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:474:37: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   474 |       if (!have_infinity && dst_exp > dst_exp_mask) {
+warning: mlxcel-xla@0.9.0:       |                                     ^
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/api.h:19,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:13:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/shims.h: In function 'iree_vm_abi_v_reset':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/shims.h:168:57: warning: unused parameter 'value' [-Wunused-parameter]
+warning: mlxcel-xla@0.9.0:   168 | static inline void iree_vm_abi_v_reset(iree_vm_abi_v_t* value) {}
+warning: mlxcel-xla@0.9.0:       |                                        ~~~~~~~~~~~~~~~~~^~~~~
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/api.h:93:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/tracing.h: At top level:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/tracing.h:318:14: warning: 'iree_tracing_obscure_ptr' defined but not used [-Wunused-function]
+warning: mlxcel-xla@0.9.0:   318 | static void* iree_tracing_obscure_ptr(void* ptr) { return ptr; }
+warning: mlxcel-xla@0.9.0:       |              ^~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/api.h:81,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:11,
+warning: mlxcel-xla@0.9.0:                  from csrc/xla_aux.c:29:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h: In function 'iree_host_size_floor_div':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:229:31: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   229 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                               ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:229:44: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   229 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                                            ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:230:32: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   230 |              ? -((-lhs + ((rhs < 0) ? 1 : -1)) / rhs) - 1
+warning: mlxcel-xla@0.9.0:       |                                ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h: In function 'iree_device_size_floor_div':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:245:31: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   245 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                               ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:245:44: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   245 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                                            ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:246:32: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   246 |              ? -((-lhs + ((rhs < 0) ? 1 : -1)) / rhs) - 1
+warning: mlxcel-xla@0.9.0:       |                                ^
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/queue.h:13,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/buffer.h:14,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/allocator.h:14,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/api.h:12,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:12:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h: In function 'iree_math_make_f32_from_bits':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:333:15: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   333 |   if (src_exp == src_exp_mask) {
+warning: mlxcel-xla@0.9.0:       |               ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:344:24: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   344 |       if (src_mantissa == src_mantissa_mask && !nan_as_neg_zero) {
+warning: mlxcel-xla@0.9.0:       |                        ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:348:49: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   348 |   } else if (have_nan && nan_as_neg_zero && src == src_sign_mask) {
+warning: mlxcel-xla@0.9.0:       |                                                 ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h: In function 'iree_math_truncate_f32_to_bits_rounding_to_nearest_even':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:474:37: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   474 |       if (!have_infinity && dst_exp > dst_exp_mask) {
+warning: mlxcel-xla@0.9.0:       |                                     ^
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/api.h:19,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:13:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/shims.h: In function 'iree_vm_abi_v_reset':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/shims.h:168:57: warning: unused parameter 'value' [-Wunused-parameter]
+warning: mlxcel-xla@0.9.0:   168 | static inline void iree_vm_abi_v_reset(iree_vm_abi_v_t* value) {}
+warning: mlxcel-xla@0.9.0:       |                                        ~~~~~~~~~~~~~~~~~^~~~~
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/api.h:93:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/tracing.h: At top level:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/tracing.h:318:14: warning: 'iree_tracing_obscure_ptr' defined but not used [-Wunused-function]
+warning: mlxcel-xla@0.9.0:   318 | static void* iree_tracing_obscure_ptr(void* ptr) { return ptr; }
+warning: mlxcel-xla@0.9.0:       |              ^~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/api.h:81,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:11,
+warning: mlxcel-xla@0.9.0:                  from csrc/xla_local_task.h:21,
+warning: mlxcel-xla@0.9.0:                  from csrc/xla_local_task.c:32:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h: In function 'iree_host_size_floor_div':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:229:31: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   229 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                               ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:229:44: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   229 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                                            ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:230:32: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   230 |              ? -((-lhs + ((rhs < 0) ? 1 : -1)) / rhs) - 1
+warning: mlxcel-xla@0.9.0:       |                                ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h: In function 'iree_device_size_floor_div':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:245:31: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   245 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                               ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:245:44: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   245 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                                            ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:246:32: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   246 |              ? -((-lhs + ((rhs < 0) ? 1 : -1)) / rhs) - 1
+warning: mlxcel-xla@0.9.0:       |                                ^
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/queue.h:13,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/buffer.h:14,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/allocator.h:14,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/api.h:12,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:12:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h: In function 'iree_math_make_f32_from_bits':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:333:15: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   333 |   if (src_exp == src_exp_mask) {
+warning: mlxcel-xla@0.9.0:       |               ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:344:24: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   344 |       if (src_mantissa == src_mantissa_mask && !nan_as_neg_zero) {
+warning: mlxcel-xla@0.9.0:       |                        ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:348:49: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   348 |   } else if (have_nan && nan_as_neg_zero && src == src_sign_mask) {
+warning: mlxcel-xla@0.9.0:       |                                                 ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h: In function 'iree_math_truncate_f32_to_bits_rounding_to_nearest_even':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:474:37: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   474 |       if (!have_infinity && dst_exp > dst_exp_mask) {
+warning: mlxcel-xla@0.9.0:       |                                     ^
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/api.h:19,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:13:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/shims.h: In function 'iree_vm_abi_v_reset':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/shims.h:168:57: warning: unused parameter 'value' [-Wunused-parameter]
+warning: mlxcel-xla@0.9.0:   168 | static inline void iree_vm_abi_v_reset(iree_vm_abi_v_t* value) {}
+warning: mlxcel-xla@0.9.0:       |                                        ~~~~~~~~~~~~~~~~~^~~~~
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/api.h:93:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/tracing.h: At top level:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/tracing.h:318:14: warning: 'iree_tracing_obscure_ptr' defined but not used [-Wunused-function]
+warning: mlxcel-xla@0.9.0:   318 | static void* iree_tracing_obscure_ptr(void* ptr) { return ptr; }
+warning: mlxcel-xla@0.9.0:       |              ^~~~~~~~~~~~~~~~~~~~~~~~
+   Compiling mlxcel v0.9.0 (/home/devops/Development/xla-wt/wt-564-3353)
+    Finished `release` profile [optimized] target(s) in 22.13s
+     Running `target/release/examples/xla_traj_dump --model models/hf/qwen3.5-0.8b --device local-task --prompt 'The capital of France is' --max-new 40 --out /tmp/xla_oracle.neqjtu.json`
+wrote /tmp/xla_oracle.neqjtu.json: 5 prompt tokens, 40 ref tokens (device=local-task)
+== [gate 1/2] token-exact single-seq (xla_oracle_check) ==
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp: In function 'std::unique_ptr<mlx_cxx::MlxArray> mlx_cxx::{anonymous}::run_fused_moe_two_kernel(const char*, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int)':
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4059:67: warning: possibly dangling reference to a temporary [-Wdangling-reference]
+warning: mlxcel-core@0.9.0:  4059 |                                 std::make_pair(&worst_rt, nrms_rt)}) {
+warning: mlxcel-core@0.9.0:       |                                                                   ^
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4058:47: note: the temporary was destroyed at the end of the full expression 'std::make_pair<atomic<double>*, double&>((& worst_ft), (* & nrms_ft))'
+warning: mlxcel-core@0.9.0:  4058 |         for (auto [w_ptr, v] : {std::make_pair(&worst_ft, nrms_ft),
+warning: mlxcel-core@0.9.0:       |                                 ~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4059:67: warning: possibly dangling reference to a temporary [-Wdangling-reference]
+warning: mlxcel-core@0.9.0:  4059 |                                 std::make_pair(&worst_rt, nrms_rt)}) {
+warning: mlxcel-core@0.9.0:       |                                                                   ^
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4059:47: note: the temporary was destroyed at the end of the full expression 'std::make_pair<atomic<double>*, double&>((& worst_rt), (* & nrms_rt))'
+warning: mlxcel-core@0.9.0:  4059 |                                 std::make_pair(&worst_rt, nrms_rt)}) {
+warning: mlxcel-core@0.9.0:       |                                 ~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp: At global scope:
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4473:24: warning: 'mlx_cxx::{anonymous}::ADD3_LN_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  4473 |     static const char* ADD3_LN_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:3710:24: warning: 'mlx_cxx::{anonymous}::MOE_FC1_RELU2_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  3710 |     static const char* MOE_FC1_RELU2_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:3532:24: warning: 'mlx_cxx::{anonymous}::MOE_DOWN_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  3532 |     static const char* MOE_DOWN_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:3395:24: warning: 'mlx_cxx::{anonymous}::MOE_GATEUP_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  3395 |     static const char* MOE_GATEUP_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:2776:24: warning: 'mlx_cxx::{anonymous}::MAMBA1_SCAN_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  2776 |     static const char* MAMBA1_SCAN_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:754:24: warning: 'mlx_cxx::{anonymous}::SSM_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:   754 |     static const char* SSM_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:457:24: warning: 'mlx_cxx::{anonymous}::XIELU_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:   457 |     static const char* XIELU_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:159:24: warning: 'mlx_cxx::{anonymous}::BITLINEAR_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:   159 |     static const char* BITLINEAR_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp: In function 'void mlx_cxx::nemotron_decode_step(uint64_t, const MlxArray&, rust::cxxbridge1::Slice<const MlxArray* const>, rust::cxxbridge1::Slice<const MlxArray* const>, rust::cxxbridge1::Slice<const MlxArray* const>, rust::cxxbridge1::Slice<const MlxArray* const>, rust::cxxbridge1::Slice<const int>, std::unique_ptr<MlxArray>&, rust::cxxbridge1::Slice<std::unique_ptr<MlxArray> >, rust::cxxbridge1::Slice<std::unique_ptr<MlxArray> >)':
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:189:16: warning: '*(int*)((char*)&id_shape + offsetof(mlx::core::SmallVector<int, 10, std::allocator<int> >,mlx::core::SmallVector<int, 10, std::allocator<int> >::inline_storage_[0]))' may be used uninitialized [-Wmaybe-uninitialized]
+warning: mlxcel-core@0.9.0:   189 |     h = reshape(h, {id_shape[0], id_shape[1], (int)h.shape().back()});
+warning: mlxcel-core@0.9.0:       |         ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:188:10: note: 'id_shape' declared here
+warning: mlxcel-core@0.9.0:   188 |     auto id_shape = input_ids.inner.shape();
+warning: mlxcel-core@0.9.0:       |          ^~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:189:16: warning: '*(int*)((char*)&id_shape + offsetof(mlx::core::SmallVector<int, 10, std::allocator<int> >,mlx::core::SmallVector<int, 10, std::allocator<int> >::inline_storage_[0]))' may be used uninitialized [-Wmaybe-uninitialized]
+warning: mlxcel-core@0.9.0:   189 |     h = reshape(h, {id_shape[0], id_shape[1], (int)h.shape().back()});
+warning: mlxcel-core@0.9.0:       |         ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:188:10: note: 'id_shape' declared here
+warning: mlxcel-core@0.9.0:   188 |     auto id_shape = input_ids.inner.shape();
+warning: mlxcel-core@0.9.0:       |          ^~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:277:28: warning: '*(int*)((char*)&ks + offsetof(mlx::core::SmallVector<int, 10, std::allocator<int> >,mlx::core::SmallVector<int, 10, std::allocator<int> >::inline_storage_[0]))' may be used uninitialized [-Wmaybe-uninitialized]
+warning: mlxcel-core@0.9.0:   277 |                 k = reshape(k, {ks[0], ks[1], 1, ks[2], ks[3]});
+warning: mlxcel-core@0.9.0:       |                     ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:276:22: note: 'ks' declared here
+warning: mlxcel-core@0.9.0:   276 |                 auto ks = k.shape();
+warning: mlxcel-core@0.9.0:       |                      ^~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:277:28: warning: '*(int*)((char*)&ks + offsetof(mlx::core::SmallVector<int, 10, std::allocator<int> >,mlx::core::SmallVector<int, 10, std::allocator<int> >::inline_storage_[0]))' may be used uninitialized [-Wmaybe-uninitialized]
+warning: mlxcel-core@0.9.0:   277 |                 k = reshape(k, {ks[0], ks[1], 1, ks[2], ks[3]});
+warning: mlxcel-core@0.9.0:       |                     ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:276:22: note: 'ks' declared here
+warning: mlxcel-core@0.9.0:   276 |                 auto ks = k.shape();
+warning: mlxcel-core@0.9.0:       |                      ^~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:281:28: warning: '*(int*)((char*)&vs + offsetof(mlx::core::SmallVector<int, 10, std::allocator<int> >,mlx::core::SmallVector<int, 10, std::allocator<int> >::inline_storage_[0]))' may be used uninitialized [-Wmaybe-uninitialized]
+warning: mlxcel-core@0.9.0:   281 |                 v = reshape(v, {vs[0], vs[1], 1, vs[2], vs[3]});
+warning: mlxcel-core@0.9.0:       |                     ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:280:22: note: 'vs' declared here
+warning: mlxcel-core@0.9.0:   280 |                 auto vs = v.shape();
+warning: mlxcel-core@0.9.0:       |                      ^~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:281:28: warning: '*(int*)((char*)&vs + offsetof(mlx::core::SmallVector<int, 10, std::allocator<int> >,mlx::core::SmallVector<int, 10, std::allocator<int> >::inline_storage_[0]))' may be used uninitialized [-Wmaybe-uninitialized]
+warning: mlxcel-core@0.9.0:   281 |                 v = reshape(v, {vs[0], vs[1], 1, vs[2], vs[3]});
+warning: mlxcel-core@0.9.0:       |                     ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:280:22: note: 'vs' declared here
+warning: mlxcel-core@0.9.0:   280 |                 auto vs = v.shape();
+warning: mlxcel-core@0.9.0:       |                      ^~
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/api.h:81,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:11,
+warning: mlxcel-xla@0.9.0:                  from csrc/xla_iree.c:34:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h: In function 'iree_host_size_floor_div':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:229:31: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   229 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                               ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:229:44: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   229 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                                            ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:230:32: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   230 |              ? -((-lhs + ((rhs < 0) ? 1 : -1)) / rhs) - 1
+warning: mlxcel-xla@0.9.0:       |                                ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h: In function 'iree_device_size_floor_div':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:245:31: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   245 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                               ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:245:44: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   245 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                                            ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:246:32: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   246 |              ? -((-lhs + ((rhs < 0) ? 1 : -1)) / rhs) - 1
+warning: mlxcel-xla@0.9.0:       |                                ^
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/queue.h:13,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/buffer.h:14,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/allocator.h:14,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/api.h:12,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:12:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h: In function 'iree_math_make_f32_from_bits':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:333:15: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   333 |   if (src_exp == src_exp_mask) {
+warning: mlxcel-xla@0.9.0:       |               ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:344:24: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   344 |       if (src_mantissa == src_mantissa_mask && !nan_as_neg_zero) {
+warning: mlxcel-xla@0.9.0:       |                        ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:348:49: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   348 |   } else if (have_nan && nan_as_neg_zero && src == src_sign_mask) {
+warning: mlxcel-xla@0.9.0:       |                                                 ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h: In function 'iree_math_truncate_f32_to_bits_rounding_to_nearest_even':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:474:37: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   474 |       if (!have_infinity && dst_exp > dst_exp_mask) {
+warning: mlxcel-xla@0.9.0:       |                                     ^
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/api.h:19,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:13:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/shims.h: In function 'iree_vm_abi_v_reset':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/shims.h:168:57: warning: unused parameter 'value' [-Wunused-parameter]
+warning: mlxcel-xla@0.9.0:   168 | static inline void iree_vm_abi_v_reset(iree_vm_abi_v_t* value) {}
+warning: mlxcel-xla@0.9.0:       |                                        ~~~~~~~~~~~~~~~~~^~~~~
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/api.h:93:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/tracing.h: At top level:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/tracing.h:318:14: warning: 'iree_tracing_obscure_ptr' defined but not used [-Wunused-function]
+warning: mlxcel-xla@0.9.0:   318 | static void* iree_tracing_obscure_ptr(void* ptr) { return ptr; }
+warning: mlxcel-xla@0.9.0:       |              ^~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/api.h:81,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:11,
+warning: mlxcel-xla@0.9.0:                  from csrc/xla_aux.c:29:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h: In function 'iree_host_size_floor_div':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:229:31: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   229 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                               ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:229:44: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   229 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                                            ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:230:32: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   230 |              ? -((-lhs + ((rhs < 0) ? 1 : -1)) / rhs) - 1
+warning: mlxcel-xla@0.9.0:       |                                ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h: In function 'iree_device_size_floor_div':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:245:31: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   245 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                               ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:245:44: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   245 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                                            ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:246:32: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   246 |              ? -((-lhs + ((rhs < 0) ? 1 : -1)) / rhs) - 1
+warning: mlxcel-xla@0.9.0:       |                                ^
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/queue.h:13,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/buffer.h:14,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/allocator.h:14,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/api.h:12,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:12:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h: In function 'iree_math_make_f32_from_bits':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:333:15: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   333 |   if (src_exp == src_exp_mask) {
+warning: mlxcel-xla@0.9.0:       |               ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:344:24: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   344 |       if (src_mantissa == src_mantissa_mask && !nan_as_neg_zero) {
+warning: mlxcel-xla@0.9.0:       |                        ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:348:49: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   348 |   } else if (have_nan && nan_as_neg_zero && src == src_sign_mask) {
+warning: mlxcel-xla@0.9.0:       |                                                 ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h: In function 'iree_math_truncate_f32_to_bits_rounding_to_nearest_even':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:474:37: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   474 |       if (!have_infinity && dst_exp > dst_exp_mask) {
+warning: mlxcel-xla@0.9.0:       |                                     ^
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/api.h:19,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:13:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/shims.h: In function 'iree_vm_abi_v_reset':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/shims.h:168:57: warning: unused parameter 'value' [-Wunused-parameter]
+warning: mlxcel-xla@0.9.0:   168 | static inline void iree_vm_abi_v_reset(iree_vm_abi_v_t* value) {}
+warning: mlxcel-xla@0.9.0:       |                                        ~~~~~~~~~~~~~~~~~^~~~~
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/api.h:93:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/tracing.h: At top level:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/tracing.h:318:14: warning: 'iree_tracing_obscure_ptr' defined but not used [-Wunused-function]
+warning: mlxcel-xla@0.9.0:   318 | static void* iree_tracing_obscure_ptr(void* ptr) { return ptr; }
+warning: mlxcel-xla@0.9.0:       |              ^~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/api.h:81,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:11,
+warning: mlxcel-xla@0.9.0:                  from csrc/xla_local_task.h:21,
+warning: mlxcel-xla@0.9.0:                  from csrc/xla_local_task.c:32:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h: In function 'iree_host_size_floor_div':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:229:31: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   229 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                               ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:229:44: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   229 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                                            ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:230:32: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   230 |              ? -((-lhs + ((rhs < 0) ? 1 : -1)) / rhs) - 1
+warning: mlxcel-xla@0.9.0:       |                                ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h: In function 'iree_device_size_floor_div':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:245:31: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   245 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                               ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:245:44: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   245 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                                            ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:246:32: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   246 |              ? -((-lhs + ((rhs < 0) ? 1 : -1)) / rhs) - 1
+warning: mlxcel-xla@0.9.0:       |                                ^
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/queue.h:13,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/buffer.h:14,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/allocator.h:14,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/api.h:12,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:12:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h: In function 'iree_math_make_f32_from_bits':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:333:15: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   333 |   if (src_exp == src_exp_mask) {
+warning: mlxcel-xla@0.9.0:       |               ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:344:24: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   344 |       if (src_mantissa == src_mantissa_mask && !nan_as_neg_zero) {
+warning: mlxcel-xla@0.9.0:       |                        ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:348:49: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   348 |   } else if (have_nan && nan_as_neg_zero && src == src_sign_mask) {
+warning: mlxcel-xla@0.9.0:       |                                                 ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h: In function 'iree_math_truncate_f32_to_bits_rounding_to_nearest_even':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:474:37: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   474 |       if (!have_infinity && dst_exp > dst_exp_mask) {
+warning: mlxcel-xla@0.9.0:       |                                     ^
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/api.h:19,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:13:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/shims.h: In function 'iree_vm_abi_v_reset':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/shims.h:168:57: warning: unused parameter 'value' [-Wunused-parameter]
+warning: mlxcel-xla@0.9.0:   168 | static inline void iree_vm_abi_v_reset(iree_vm_abi_v_t* value) {}
+warning: mlxcel-xla@0.9.0:       |                                        ~~~~~~~~~~~~~~~~~^~~~~
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/api.h:93:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/tracing.h: At top level:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/tracing.h:318:14: warning: 'iree_tracing_obscure_ptr' defined but not used [-Wunused-function]
+warning: mlxcel-xla@0.9.0:   318 | static void* iree_tracing_obscure_ptr(void* ptr) { return ptr; }
+warning: mlxcel-xla@0.9.0:       |              ^~~~~~~~~~~~~~~~~~~~~~~~
+    Finished `release` profile [optimized] target(s) in 0.14s
+     Running `target/release/examples/xla_oracle_check --model models/hf/qwen3.5-0.8b --oracle /tmp/xla_oracle.neqjtu.json --device hip`
+model = models/hf/qwen3.5-0.8b
+device = hip, prompt = 5 tokens, reference = 40 tokens
+RESULT: TOKEN-EXACT PASS (OpenXLA greedy == HF oracle)
+== [gate 2/2] serve reference-exact (xla_batch_bench) ==
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp: In function 'std::unique_ptr<mlx_cxx::MlxArray> mlx_cxx::{anonymous}::run_fused_moe_two_kernel(const char*, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, const mlx_cxx::MlxArray&, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int)':
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4059:67: warning: possibly dangling reference to a temporary [-Wdangling-reference]
+warning: mlxcel-core@0.9.0:  4059 |                                 std::make_pair(&worst_rt, nrms_rt)}) {
+warning: mlxcel-core@0.9.0:       |                                                                   ^
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4058:47: note: the temporary was destroyed at the end of the full expression 'std::make_pair<atomic<double>*, double&>((& worst_ft), (* & nrms_ft))'
+warning: mlxcel-core@0.9.0:  4058 |         for (auto [w_ptr, v] : {std::make_pair(&worst_ft, nrms_ft),
+warning: mlxcel-core@0.9.0:       |                                 ~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4059:67: warning: possibly dangling reference to a temporary [-Wdangling-reference]
+warning: mlxcel-core@0.9.0:  4059 |                                 std::make_pair(&worst_rt, nrms_rt)}) {
+warning: mlxcel-core@0.9.0:       |                                                                   ^
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4059:47: note: the temporary was destroyed at the end of the full expression 'std::make_pair<atomic<double>*, double&>((& worst_rt), (* & nrms_rt))'
+warning: mlxcel-core@0.9.0:  4059 |                                 std::make_pair(&worst_rt, nrms_rt)}) {
+warning: mlxcel-core@0.9.0:       |                                 ~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp: At global scope:
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:4473:24: warning: 'mlx_cxx::{anonymous}::ADD3_LN_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  4473 |     static const char* ADD3_LN_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:3710:24: warning: 'mlx_cxx::{anonymous}::MOE_FC1_RELU2_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  3710 |     static const char* MOE_FC1_RELU2_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:3532:24: warning: 'mlx_cxx::{anonymous}::MOE_DOWN_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  3532 |     static const char* MOE_DOWN_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:3395:24: warning: 'mlx_cxx::{anonymous}::MOE_GATEUP_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  3395 |     static const char* MOE_GATEUP_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:2776:24: warning: 'mlx_cxx::{anonymous}::MAMBA1_SCAN_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:  2776 |     static const char* MAMBA1_SCAN_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:754:24: warning: 'mlx_cxx::{anonymous}::SSM_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:   754 |     static const char* SSM_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:457:24: warning: 'mlx_cxx::{anonymous}::XIELU_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:   457 |     static const char* XIELU_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_kernels.cpp:159:24: warning: 'mlx_cxx::{anonymous}::BITLINEAR_HIP_SOURCE' defined but not used [-Wunused-variable]
+warning: mlxcel-core@0.9.0:   159 |     static const char* BITLINEAR_HIP_SOURCE = R"(
+warning: mlxcel-core@0.9.0:       |                        ^~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp: In function 'void mlx_cxx::nemotron_decode_step(uint64_t, const MlxArray&, rust::cxxbridge1::Slice<const MlxArray* const>, rust::cxxbridge1::Slice<const MlxArray* const>, rust::cxxbridge1::Slice<const MlxArray* const>, rust::cxxbridge1::Slice<const MlxArray* const>, rust::cxxbridge1::Slice<const int>, std::unique_ptr<MlxArray>&, rust::cxxbridge1::Slice<std::unique_ptr<MlxArray> >, rust::cxxbridge1::Slice<std::unique_ptr<MlxArray> >)':
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:189:16: warning: '*(int*)((char*)&id_shape + offsetof(mlx::core::SmallVector<int, 10, std::allocator<int> >,mlx::core::SmallVector<int, 10, std::allocator<int> >::inline_storage_[0]))' may be used uninitialized [-Wmaybe-uninitialized]
+warning: mlxcel-core@0.9.0:   189 |     h = reshape(h, {id_shape[0], id_shape[1], (int)h.shape().back()});
+warning: mlxcel-core@0.9.0:       |         ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:188:10: note: 'id_shape' declared here
+warning: mlxcel-core@0.9.0:   188 |     auto id_shape = input_ids.inner.shape();
+warning: mlxcel-core@0.9.0:       |          ^~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:189:16: warning: '*(int*)((char*)&id_shape + offsetof(mlx::core::SmallVector<int, 10, std::allocator<int> >,mlx::core::SmallVector<int, 10, std::allocator<int> >::inline_storage_[0]))' may be used uninitialized [-Wmaybe-uninitialized]
+warning: mlxcel-core@0.9.0:   189 |     h = reshape(h, {id_shape[0], id_shape[1], (int)h.shape().back()});
+warning: mlxcel-core@0.9.0:       |         ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:188:10: note: 'id_shape' declared here
+warning: mlxcel-core@0.9.0:   188 |     auto id_shape = input_ids.inner.shape();
+warning: mlxcel-core@0.9.0:       |          ^~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:277:28: warning: '*(int*)((char*)&ks + offsetof(mlx::core::SmallVector<int, 10, std::allocator<int> >,mlx::core::SmallVector<int, 10, std::allocator<int> >::inline_storage_[0]))' may be used uninitialized [-Wmaybe-uninitialized]
+warning: mlxcel-core@0.9.0:   277 |                 k = reshape(k, {ks[0], ks[1], 1, ks[2], ks[3]});
+warning: mlxcel-core@0.9.0:       |                     ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:276:22: note: 'ks' declared here
+warning: mlxcel-core@0.9.0:   276 |                 auto ks = k.shape();
+warning: mlxcel-core@0.9.0:       |                      ^~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:277:28: warning: '*(int*)((char*)&ks + offsetof(mlx::core::SmallVector<int, 10, std::allocator<int> >,mlx::core::SmallVector<int, 10, std::allocator<int> >::inline_storage_[0]))' may be used uninitialized [-Wmaybe-uninitialized]
+warning: mlxcel-core@0.9.0:   277 |                 k = reshape(k, {ks[0], ks[1], 1, ks[2], ks[3]});
+warning: mlxcel-core@0.9.0:       |                     ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:276:22: note: 'ks' declared here
+warning: mlxcel-core@0.9.0:   276 |                 auto ks = k.shape();
+warning: mlxcel-core@0.9.0:       |                      ^~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:281:28: warning: '*(int*)((char*)&vs + offsetof(mlx::core::SmallVector<int, 10, std::allocator<int> >,mlx::core::SmallVector<int, 10, std::allocator<int> >::inline_storage_[0]))' may be used uninitialized [-Wmaybe-uninitialized]
+warning: mlxcel-core@0.9.0:   281 |                 v = reshape(v, {vs[0], vs[1], 1, vs[2], vs[3]});
+warning: mlxcel-core@0.9.0:       |                     ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:280:22: note: 'vs' declared here
+warning: mlxcel-core@0.9.0:   280 |                 auto vs = v.shape();
+warning: mlxcel-core@0.9.0:       |                      ^~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:281:28: warning: '*(int*)((char*)&vs + offsetof(mlx::core::SmallVector<int, 10, std::allocator<int> >,mlx::core::SmallVector<int, 10, std::allocator<int> >::inline_storage_[0]))' may be used uninitialized [-Wmaybe-uninitialized]
+warning: mlxcel-core@0.9.0:   281 |                 v = reshape(v, {vs[0], vs[1], 1, vs[2], vs[3]});
+warning: mlxcel-core@0.9.0:       |                     ~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-core@0.9.0: cpp/mlx_cxx_nemotron.cpp:280:22: note: 'vs' declared here
+warning: mlxcel-core@0.9.0:   280 |                 auto vs = v.shape();
+warning: mlxcel-core@0.9.0:       |                      ^~
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/api.h:81,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:11,
+warning: mlxcel-xla@0.9.0:                  from csrc/xla_iree.c:34:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h: In function 'iree_host_size_floor_div':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:229:31: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   229 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                               ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:229:44: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   229 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                                            ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:230:32: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   230 |              ? -((-lhs + ((rhs < 0) ? 1 : -1)) / rhs) - 1
+warning: mlxcel-xla@0.9.0:       |                                ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h: In function 'iree_device_size_floor_div':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:245:31: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   245 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                               ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:245:44: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   245 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                                            ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:246:32: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   246 |              ? -((-lhs + ((rhs < 0) ? 1 : -1)) / rhs) - 1
+warning: mlxcel-xla@0.9.0:       |                                ^
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/queue.h:13,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/buffer.h:14,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/allocator.h:14,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/api.h:12,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:12:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h: In function 'iree_math_make_f32_from_bits':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:333:15: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   333 |   if (src_exp == src_exp_mask) {
+warning: mlxcel-xla@0.9.0:       |               ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:344:24: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   344 |       if (src_mantissa == src_mantissa_mask && !nan_as_neg_zero) {
+warning: mlxcel-xla@0.9.0:       |                        ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:348:49: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   348 |   } else if (have_nan && nan_as_neg_zero && src == src_sign_mask) {
+warning: mlxcel-xla@0.9.0:       |                                                 ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h: In function 'iree_math_truncate_f32_to_bits_rounding_to_nearest_even':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:474:37: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   474 |       if (!have_infinity && dst_exp > dst_exp_mask) {
+warning: mlxcel-xla@0.9.0:       |                                     ^
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/api.h:19,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:13:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/shims.h: In function 'iree_vm_abi_v_reset':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/shims.h:168:57: warning: unused parameter 'value' [-Wunused-parameter]
+warning: mlxcel-xla@0.9.0:   168 | static inline void iree_vm_abi_v_reset(iree_vm_abi_v_t* value) {}
+warning: mlxcel-xla@0.9.0:       |                                        ~~~~~~~~~~~~~~~~~^~~~~
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/api.h:93:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/tracing.h: At top level:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/tracing.h:318:14: warning: 'iree_tracing_obscure_ptr' defined but not used [-Wunused-function]
+warning: mlxcel-xla@0.9.0:   318 | static void* iree_tracing_obscure_ptr(void* ptr) { return ptr; }
+warning: mlxcel-xla@0.9.0:       |              ^~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/api.h:81,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:11,
+warning: mlxcel-xla@0.9.0:                  from csrc/xla_aux.c:29:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h: In function 'iree_host_size_floor_div':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:229:31: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   229 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                               ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:229:44: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   229 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                                            ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:230:32: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   230 |              ? -((-lhs + ((rhs < 0) ? 1 : -1)) / rhs) - 1
+warning: mlxcel-xla@0.9.0:       |                                ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h: In function 'iree_device_size_floor_div':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:245:31: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   245 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                               ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:245:44: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   245 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                                            ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:246:32: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   246 |              ? -((-lhs + ((rhs < 0) ? 1 : -1)) / rhs) - 1
+warning: mlxcel-xla@0.9.0:       |                                ^
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/queue.h:13,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/buffer.h:14,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/allocator.h:14,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/api.h:12,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:12:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h: In function 'iree_math_make_f32_from_bits':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:333:15: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   333 |   if (src_exp == src_exp_mask) {
+warning: mlxcel-xla@0.9.0:       |               ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:344:24: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   344 |       if (src_mantissa == src_mantissa_mask && !nan_as_neg_zero) {
+warning: mlxcel-xla@0.9.0:       |                        ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:348:49: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   348 |   } else if (have_nan && nan_as_neg_zero && src == src_sign_mask) {
+warning: mlxcel-xla@0.9.0:       |                                                 ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h: In function 'iree_math_truncate_f32_to_bits_rounding_to_nearest_even':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:474:37: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   474 |       if (!have_infinity && dst_exp > dst_exp_mask) {
+warning: mlxcel-xla@0.9.0:       |                                     ^
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/api.h:19,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:13:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/shims.h: In function 'iree_vm_abi_v_reset':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/shims.h:168:57: warning: unused parameter 'value' [-Wunused-parameter]
+warning: mlxcel-xla@0.9.0:   168 | static inline void iree_vm_abi_v_reset(iree_vm_abi_v_t* value) {}
+warning: mlxcel-xla@0.9.0:       |                                        ~~~~~~~~~~~~~~~~~^~~~~
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/api.h:93:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/tracing.h: At top level:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/tracing.h:318:14: warning: 'iree_tracing_obscure_ptr' defined but not used [-Wunused-function]
+warning: mlxcel-xla@0.9.0:   318 | static void* iree_tracing_obscure_ptr(void* ptr) { return ptr; }
+warning: mlxcel-xla@0.9.0:       |              ^~~~~~~~~~~~~~~~~~~~~~~~
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/api.h:81,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:11,
+warning: mlxcel-xla@0.9.0:                  from csrc/xla_local_task.h:21,
+warning: mlxcel-xla@0.9.0:                  from csrc/xla_local_task.c:32:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h: In function 'iree_host_size_floor_div':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:229:31: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   229 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                               ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:229:44: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   229 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                                            ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:230:32: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   230 |              ? -((-lhs + ((rhs < 0) ? 1 : -1)) / rhs) - 1
+warning: mlxcel-xla@0.9.0:       |                                ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h: In function 'iree_device_size_floor_div':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:245:31: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   245 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                               ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:245:44: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   245 |   return ((lhs != 0) && ((lhs < 0) != (rhs < 0)))
+warning: mlxcel-xla@0.9.0:       |                                            ^
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/alignment.h:246:32: warning: comparison of unsigned expression in '< 0' is always false [-Wtype-limits]
+warning: mlxcel-xla@0.9.0:   246 |              ? -((-lhs + ((rhs < 0) ? 1 : -1)) / rhs) - 1
+warning: mlxcel-xla@0.9.0:       |                                ^
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/queue.h:13,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/buffer.h:14,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/allocator.h:14,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/hal/api.h:12,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:12:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h: In function 'iree_math_make_f32_from_bits':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:333:15: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   333 |   if (src_exp == src_exp_mask) {
+warning: mlxcel-xla@0.9.0:       |               ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:344:24: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   344 |       if (src_mantissa == src_mantissa_mask && !nan_as_neg_zero) {
+warning: mlxcel-xla@0.9.0:       |                        ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:348:49: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   348 |   } else if (have_nan && nan_as_neg_zero && src == src_sign_mask) {
+warning: mlxcel-xla@0.9.0:       |                                                 ^~
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h: In function 'iree_math_truncate_f32_to_bits_rounding_to_nearest_even':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/internal/math.h:474:37: warning: comparison of integer expressions of different signedness: 'uint32_t' {aka 'unsigned int'} and 'int' [-Wsign-compare]
+warning: mlxcel-xla@0.9.0:   474 |       if (!have_infinity && dst_exp > dst_exp_mask) {
+warning: mlxcel-xla@0.9.0:       |                                     ^
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/api.h:19,
+warning: mlxcel-xla@0.9.0:                  from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/runtime/api.h:13:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/shims.h: In function 'iree_vm_abi_v_reset':
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/vm/shims.h:168:57: warning: unused parameter 'value' [-Wunused-parameter]
+warning: mlxcel-xla@0.9.0:   168 | static inline void iree_vm_abi_v_reset(iree_vm_abi_v_t* value) {}
+warning: mlxcel-xla@0.9.0:       |                                        ~~~~~~~~~~~~~~~~~^~~~~
+warning: mlxcel-xla@0.9.0: In file included from /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/api.h:93:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/tracing.h: At top level:
+warning: mlxcel-xla@0.9.0: /home/devops/.cache/mlxcel/iree-rocm-3.12.0rc20260721/src/runtime/src/iree/base/tracing.h:318:14: warning: 'iree_tracing_obscure_ptr' defined but not used [-Wunused-function]
+warning: mlxcel-xla@0.9.0:   318 | static void* iree_tracing_obscure_ptr(void* ptr) { return ptr; }
+warning: mlxcel-xla@0.9.0:       |              ^~~~~~~~~~~~~~~~~~~~~~~~
+    Finished `release` profile [optimized] target(s) in 0.16s
+     Running `target/release/examples/xla_batch_bench --model models/hf/qwen3.5-0.8b --prompts /tmp/xla_oracle.neqjtu.json --device hip --batch 4 --requests 8 --maxcap 24`
+model = models/hf/qwen3.5-0.8b
+device = hip, slots B_max = 4, requests N = 8, full prompt = 5, buckets = None, eos = []
+  req 0: len 5 cap 12  req 1: len 5 cap 23  req 2: len 5 cap 24  req 3: len 5 cap 17
+  req 4: len 5 cap 24  req 5: len 5 cap 24  req 6: len 5 cap 22  req 7: len 5 cap 24
+
+phase 1 load: reference engine (B_max=4, capacity 256) 2.40 s
+phase 1: captured 8 single-seq references (170 tokens, 29.42 tok/s sequential baseline, generation only)
+phase 2 load: batch engine (B_max=4, capacity 256) 1.54 s
+
+phase 2: 46 pump steps, 8 requests served, 170 tokens
+throughput: 18.01 tok/s batched (vs 29.42 tok/s sequential baseline, 0.6x)
+RESULT: REFERENCE-EXACT PASS (every request matches its single-seq reference)
+BENCH	device=hip	B=4	N=8	tok_s=18.013	pass=true
+
+== summary ==
+structural (byte-exact) : PASS
+token-exact single-seq  : PASS
+serve reference-exact   : PASS
+RESULT: PASS (both execution gates)
+rocm_gpu_guard: 2026-12-01T19:05:08+0900 held command exited 0: releasing /tmp/mlxcel-rocm-gpu-guard.lock
+EXIT:0

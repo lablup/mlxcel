@@ -267,7 +267,7 @@ fn image_block_ids(is_image: &MlxArray) -> UniquePtr<MlxArray> {
 /// * `inputs_embeds` - Text token embeddings [batch, seq_len, embed_dim]
 /// * `input_ids` - Token IDs [batch, seq_len]
 ///
-/// Used by: LLaVA/Bunny, Aya Vision, Pixtral, Mistral3, Gemma3n,
+/// Used by: OXR, LLaVA/Bunny, Aya Vision, Pixtral, Mistral3, Gemma3n,
 /// Qwen2/2.5/3/3.5-VL, Qwen3.8-Flash-Next, Phi3V, Molmo2, Llama4, Nemotron H Nano Omni
 /// (vision and audio modalities), and Kimi K3, which wraps this call in
 /// `vision::kimi_k3_vl::merge_media_features` so a placeholder count that
@@ -370,8 +370,10 @@ pub fn merge_llava_any(
 ///
 /// Port of masked_scatter from gemma3.py:54-72
 ///
-/// Used by: all merge helpers in this module
-fn masked_scatter(
+/// Used by: all merge helpers in this module, and the DeepSeek-V4.1 VLM
+/// wrapper, which builds its image-span rows in prompt order and scatters them
+/// through the same contract.
+pub(crate) fn masked_scatter(
     final_embedding: &MlxArray,
     image_mask_expanded: &MlxArray,
     scaled_image_features: &MlxArray,

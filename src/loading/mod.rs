@@ -98,6 +98,13 @@ pub(crate) use self::vlm::load_qwen3_vl;
 // LiquidAI d1 decisions (`src/decision/d1.rs`) run on the LFM2-VL stack
 // unchanged and only replace the head with an answer-slot readout.
 pub(crate) use self::vlm::load_lfm2_vl;
+pub(crate) use self::vlm::load_lfm3_omni;
+pub(crate) use self::vlm::load_lfm3_vl;
+// The LFM3-Omni model composes the LFM3-VL sanitize chain and d1 guard, and
+// its own loader reuses them (issue #3216).
+pub(crate) use self::vlm::{
+    is_lfm3_d1_config, sanitize_lfm3_vl_weights, validate_lfm3_vl_quantization,
+};
 // Clef decisions (`src/decision/clef.rs`) run on the Qwen3.5 VLM stack
 // unchanged and only add a joint schema head over its post-norm hidden.
 pub(crate) use self::vlm::load_qwen3_5_vlm;
@@ -270,6 +277,10 @@ fn tokenizer_json_eos_token_ids(
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GenerationConfigDefaults {
     pub eos_token_ids: Vec<i32>,
+    /// Opt-in defaults for prefix-causal document parsing.
+    pub repetition_penalty: Option<f32>,
+    pub max_new_tokens: Option<usize>,
+    pub full_repetition_history: bool,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub top_k: Option<i32>,
@@ -286,6 +297,7 @@ fn parse_generation_config_defaults(config: &serde_json::Value) -> GenerationCon
         top_p: parse_finite_f32_field(config, "top_p"),
         top_k: parse_i32_field(config, "top_k"),
         presence_penalty: parse_presence_penalty(config),
+        ..Default::default()
     }
 }
 
@@ -419,6 +431,7 @@ fn try_load_vlm_model_from_dir(
         ModelType::DeepSeekOcr2VLM => Some(load_deepseekocr_2_vlm(model_path)?),
         ModelType::UnlimitedOcrVLM => Some(load_unlimited_ocr_vlm(model_path)?),
         ModelType::DeepSeekVL2 => Some(load_deepseek_vl2_vlm(model_path)?),
+        ModelType::DeepSeekV41VLM => Some(load_deepseek_v41_vlm(model_path)?),
         ModelType::FastVLM => Some(load_fastvlm_vlm(model_path)?),
         ModelType::Ernie45MoeVLM => Some(load_ernie4_5_moe_vlm(model_path)?),
         ModelType::HunyuanVLM => Some(load_hunyuan_vlm(model_path)?),
@@ -440,17 +453,21 @@ fn try_load_vlm_model_from_dir(
         ModelType::PaddleOcrVL => Some(load_paddleocr_vl(model_path)?),
         ModelType::Step3p7 => Some(load_step3p7_vl(model_path)?),
         ModelType::DotsOcrVL => Some(load_dots_ocr_vl(model_path)?),
+        ModelType::OxrVL => Some(load_oxr_vl(model_path)?),
         ModelType::FalconOcrVL => Some(load_falcon_ocr_vl(model_path)?),
         ModelType::JinaVLM => Some(load_jina_vlm(model_path)?),
         ModelType::Glm4v => Some(load_glm4v(model_path)?),
         ModelType::Glm4vMoe => Some(load_glm4v_moe(model_path)?),
         ModelType::GlmOcr => Some(load_glm_ocr(model_path)?),
         ModelType::MiniCPMOVLM => Some(load_minicpmo_vlm(model_path)?),
-        ModelType::MiniCPMV46VLM => Some(load_minicpmv4_6_vlm(model_path)?),
+        ModelType::MiniCPMV46VLM | ModelType::MiniCPMOcrVLM => {
+            Some(load_minicpmv4_6_vlm(model_path)?)
+        }
         ModelType::Moondream3VLM => Some(load_moondream3_vlm(model_path)?),
         ModelType::Moondream2VLM => Some(load_moondream2_vlm(model_path)?),
         ModelType::Florence2VLM => Some(load_florence2_vlm(model_path)?),
         ModelType::NemotronParseVLM => Some(load_nemotron_parse_vlm(model_path)?),
+        ModelType::NemotronParseV35VLM => Some(vlm::load_nemotron_parse_v35(model_path)?),
         ModelType::NemotronVoiceChat => Some(LoadedModel::NemotronVoiceChat(
             crate::models::NemotronVoiceChatModel::load(model_path)?,
         )),
@@ -464,7 +481,9 @@ fn try_load_vlm_model_from_dir(
         ModelType::MiMoV2VLM => Some(load_mimo_v2_vlm(model_path)?),
         ModelType::NemotronHNanoOmniVLM => Some(load_nemotron_h_nano_omni_vlm(model_path)?),
         ModelType::YoutuVLM => Some(load_youtu_vl_vlm(model_path)?),
-        ModelType::InternVLChatVLM => Some(load_internvl_vlm(model_path)?),
+        ModelType::InternVLChatVLM | ModelType::InternVLHfVLM => {
+            Some(load_internvl_vlm(model_path)?)
+        }
         ModelType::KimiVL | ModelType::KimiK25 => Some(load_kimi_vl_vlm(model_path)?),
         ModelType::KimiK3VLM => Some(load_kimi_k3_vlm(model_path)?),
         ModelType::LlmJpVLM => Some(load_llmjp_vl(model_path)?),
@@ -474,6 +493,8 @@ fn try_load_vlm_model_from_dir(
         ModelType::SmolVLM => Some(load_smolvlm_vlm(model_path)?),
         ModelType::Idefics2 => Some(load_idefics2_vlm(model_path)?),
         ModelType::Lfm2VL => Some(load_lfm2_vl(model_path)?),
+        ModelType::Lfm3VL => Some(load_lfm3_vl(model_path)?),
+        ModelType::Lfm3Omni => Some(load_lfm3_omni(model_path)?),
         ModelType::Plamo2VLM => Some(load_plamo2_vl(model_path)?),
         _ => None,
     })
@@ -571,7 +592,21 @@ pub fn read_generation_config_defaults(model_dir: &Path) -> GenerationConfigDefa
     let Ok(config) = serde_json::from_str::<serde_json::Value>(&content) else {
         return GenerationConfigDefaults::default();
     };
-    parse_generation_config_defaults(&config)
+    let mut defaults = parse_generation_config_defaults(&config);
+    if vlm::read_sanitized_vlm_config(model_dir)
+        .is_ok_and(|(_, cfg)| models::nemotron_parse_v35::config::is_prefix_decoder(&cfg))
+    {
+        defaults.repetition_penalty =
+            parse_finite_f32_field(&config, "repetition_penalty").filter(|p| *p > 0.);
+        defaults.max_new_tokens = config["max_new_tokens"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok());
+        defaults.full_repetition_history = true;
+        if config["do_sample"] == false {
+            defaults.temperature = Some(0.);
+        }
+    }
+    defaults
 }
 
 /// Read EOS token IDs from the checkpoint sidecars.
@@ -714,12 +749,8 @@ pub fn context_window_from_config(config: &serde_json::Value) -> Option<usize> {
         "n_positions",
         "max_sequence_length",
     ];
-    let mut candidates: Vec<&serde_json::Value> = Vec::with_capacity(2);
-    if let Some(text) = config.get("text_config") {
-        candidates.push(text);
-    }
-    candidates.push(config);
-    for obj in candidates {
+    let decoder = crate::execution::config_fields::nested_text_config(config);
+    for obj in decoder.into_iter().chain(std::iter::once(config)) {
         for key in KEYS {
             if let Some(value) = obj.get(key).and_then(serde_json::Value::as_u64)
                 && value > 0

@@ -124,9 +124,11 @@ seccompProfile:
 
 {{/*
 Environment shared by the server and the download initContainer. HF_HOME and
-HF_HUB_CACHE point into the model volume: with HOME=/cache the resolver would
-otherwise read /cache/.cache/huggingface/hub ahead of /models without an owner
-check, which lets whoever can write the cache volume substitute the model.
+HF_HUB_CACHE point into the model volume so the resolver never consults
+/cache/.cache/huggingface/hub ahead of /models. The resolver also refuses a
+HuggingFace snapshot that another account can write or redirect the lookup to
+(#3570), and mlxcel's own download writes /models/<owner>/<name>, not the
+HuggingFace cache.
 */}}
 {{- define "mlxcel.commonEnv" -}}
 - name: HOME

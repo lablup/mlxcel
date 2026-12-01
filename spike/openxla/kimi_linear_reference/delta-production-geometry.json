@@ -1,0 +1,44 @@
+[
+ {
+  "gate": "per_channel",
+  "capacity": 256,
+  "real_len": 224,
+  "dims": "kimi_prod",
+  "stablehlo_ops": 601,
+  "mlir_kib": 58.3,
+  "compile_llvm-cpu": {
+   "status": 0,
+   "seconds": 4.4,
+   "peak_rss_mib": 181.6,
+   "dispatches": 116,
+   "transient_mib": 798.1
+  },
+  "error_local-task": {
+   "naive-recurrent": 3.58e-07
+  },
+  "worst_local-task": 3.5762786865234375e-07,
+  "pass_local-task": true,
+  "run_seconds_local-task": 0.2265
+ },
+ {
+  "gate": "per_channel",
+  "capacity": 4096,
+  "real_len": 3584,
+  "dims": "kimi_prod",
+  "stablehlo_ops": 1921,
+  "mlir_kib": 200.6,
+  "compile_llvm-cpu": {
+   "status": 0,
+   "seconds": 17.01,
+   "peak_rss_mib": 265.3,
+   "dispatches": 476,
+   "transient_mib": 12739.5
+  },
+  "error_local-task": {
+   "naive-recurrent": 5.36e-07
+  },
+  "worst_local-task": 5.364418029785156e-07,
+  "pass_local-task": true,
+  "run_seconds_local-task": 2.6525
+ }
+]

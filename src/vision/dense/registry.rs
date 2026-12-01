@@ -78,6 +78,12 @@ pub static FAMILIES: &[DenseFamily] = &[
         load: super::video_depth_anything::load,
     },
     DenseFamily {
+        model_type: "depth_pro_2",
+        supports_prompts: false,
+        supports_sidecars: false,
+        load: super::depth_pro_2::load,
+    },
+    DenseFamily {
         model_type: "sam3_video",
         supports_prompts: true,
         supports_sidecars: false,
@@ -105,6 +111,7 @@ pub static FAMILIES: &[DenseFamily] = &[
 
 /// Dense checkpoint types recognized even before their model ports land.
 pub const KNOWN_MODEL_TYPES: &[&str] = &[
+    "depth_pro_2",
     "dinov2",
     "dinov2_with_registers",
     "moge3",

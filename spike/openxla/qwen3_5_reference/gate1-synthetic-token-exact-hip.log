@@ -1,0 +1,5 @@
+== [SYN_GATE1] ./target/release/examples/xla_oracle_check --model models/hf/qwen3-next-tiny-synthetic --oracle spike/openxla/qwen3_next_tiny_synthetic_oracle.json --device hip
+model = models/hf/qwen3-next-tiny-synthetic
+device = hip, prompt = 12 tokens, reference = 16 tokens
+RESULT: TOKEN-EXACT PASS (OpenXLA greedy == HF oracle)
+SYN_GATE1 exit=0

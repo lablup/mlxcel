@@ -14,6 +14,7 @@ mod ops;
 mod predictor;
 mod preprocess;
 mod prompt_encoder;
-mod rope;
+// Depth Pro 2 shares `rope::apply_rope` with this backbone.
+pub(in crate::vision::dense) mod rope;
 mod sanitize;
 pub use predictor::load;

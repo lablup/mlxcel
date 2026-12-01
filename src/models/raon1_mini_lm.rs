@@ -42,14 +42,19 @@ impl Raon1MiniModel {
         let rows = mlxcel_core::array_shape(input_ids)[0] as usize;
         let steer = self.steer_rows(&vec![self.reasoning_effort_alpha(seq_id); rows]);
         let run = |caches: &mut [Raon1MiniLayerCache]| {
-            let h = self.embed_tokens.forward(input_ids);
-            self.forward_hidden(h, caches, &StepMasks::default(), row, steer.as_deref())
+            self.forward_hidden(
+                input_ids,
+                caches,
+                &StepMasks::default(),
+                row,
+                steer.as_deref(),
+            )
         };
         match seq_id {
             Some(id) => self
                 .sequence_state
                 .with_existing_sequence_state(id, run)
-                .unwrap_or_else(|err| panic!("raon1_mini {err}")),
+                .unwrap_or_else(|err| panic!("{} {err}", self.family.model_type())),
             None => self.sequence_state.with_sequence_state(None, run),
         }
     }
@@ -70,8 +75,13 @@ impl Raon1MiniModel {
                 let r = row as i32;
                 let input = mlxcel_core::slice(input_ids, &[r, 0], &[r + 1, shape[1]]);
                 let steer = self.steer_sequences(&ids[row..=row]);
-                let h = self.embed_tokens.forward(&input);
-                self.forward_hidden(h, caches, &StepMasks::default(), None, steer.as_deref())
+                self.forward_hidden(
+                    &input,
+                    caches,
+                    &StepMasks::default(),
+                    None,
+                    steer.as_deref(),
+                )
             })
             .collect();
         mlxcel_core::concatenate_many(&outputs.iter().map(|o| &**o).collect::<Vec<_>>(), 0)
@@ -82,7 +92,8 @@ impl Raon1MiniModel {
             assert_eq!(
                 row.len(),
                 self.layers.len(),
-                "raon1_mini batched decode cache count mismatch for row {row_idx}"
+                "{} batched decode cache count mismatch for row {row_idx}",
+                self.family.model_type()
             );
             for (layer_idx, (cache, layer)) in row.iter().zip(&self.layers).enumerate() {
                 assert!(
@@ -91,7 +102,8 @@ impl Raon1MiniModel {
                         (Raon1MiniLayerCache::Delta(_), true)
                             | (Raon1MiniLayerCache::Attn(_), false)
                     ),
-                    "raon1_mini batched decode cache kind mismatch for row {row_idx}, layer {layer_idx}"
+                    "{} batched decode cache kind mismatch for row {row_idx}, layer {layer_idx}",
+                    self.family.model_type()
                 );
             }
         }
@@ -164,11 +176,14 @@ impl Raon1MiniModel {
     ) -> UniquePtr<MlxArray> {
         let steer = self.steer_sequences(ids);
         let _rows = super::speculative::row_scope(false);
-        let h = self.embed_tokens.forward(input_ids);
+        let (h, per_layer) = self.embed(input_ids);
         let mut streams = super::raon_mhc::expand_streams(&h, self.streams);
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            streams =
-                layer.forward_with_mixer(&streams, steer.as_deref(), |mixer, x| match mixer {
+            streams = layer.forward_with_mixer(
+                &streams,
+                steer.as_deref(),
+                per_layer.as_deref(),
+                |mixer, x| match mixer {
                     Mixer::Rda(attn) => {
                         let states = Self::delta_states(rows, layer_idx);
                         let offsets: Vec<i32> = states.iter().map(|s| s.offset).collect();
@@ -193,7 +208,8 @@ impl Raon1MiniModel {
                             .collect();
                         attn.forward_batched_decode(x, &mut caches)
                     }
-                });
+                },
+            );
         }
         self.head(&streams, None)
     }
@@ -346,10 +362,15 @@ impl LanguageModel for Raon1MiniModel {
     ) -> Option<mlxcel_core::generate::ModelStateSnapshot> {
         self.sequence_state
             .with_sequence_state_ref(seq_id, |state| {
-                super::snapshot::snapshot_layers(state, token_len)
+                super::snapshot::snapshot_layers(state, token_len, self.family)
             })?
             .map_err(|error| {
-                tracing::debug!(error, seq_id = %seq_id, "raon1_mini prompt-cache snapshot skipped");
+                tracing::debug!(
+                    error,
+                    seq_id = %seq_id,
+                    family = self.family.model_type(),
+                    "Raon-1 prompt-cache snapshot skipped"
+                );
             })
             .ok()
     }
@@ -360,7 +381,7 @@ impl LanguageModel for Raon1MiniModel {
         snapshot: &mlxcel_core::generate::ModelStateSnapshot,
     ) -> Result<(), String> {
         let mut state = self.make_layer_caches();
-        super::snapshot::restore_layers(&mut state, snapshot)?;
+        super::snapshot::restore_layers(&mut state, snapshot, self.family)?;
         self.sequence_state.replace_sequence_state(seq_id, state);
         Ok(())
     }
@@ -420,22 +441,25 @@ impl LanguageModel for Raon1MiniModel {
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(input_ids);
-        assert_eq!(shape.len(), 2, "raon1_mini batched input must be rank 2");
+        let tag = self.family.model_type();
+        assert_eq!(shape.len(), 2, "{tag} batched input must be rank 2");
         assert_eq!(
             shape[0] as usize,
             batch_caches.len(),
-            "raon1_mini input/cache row mismatch"
+            "{tag} input/cache row mismatch"
         );
         route_batched_decode_with_ids(self, input_ids, seq_ids, batch_caches, |_| {
-            let ids = seq_ids.expect("raon1_mini model-owned batched decode requires sequence ids");
+            let ids = seq_ids.unwrap_or_else(|| {
+                panic!("{tag} model-owned batched decode requires sequence ids")
+            });
             assert_eq!(
                 ids.len(),
                 shape[0] as usize,
-                "raon1_mini: one sequence id per row"
+                "{tag}: one sequence id per row"
             );
             self.sequence_state
                 .validate_sequence_states(ids)
-                .unwrap_or_else(|err| panic!("raon1_mini batched decode: {err}"));
+                .unwrap_or_else(|err| panic!("{tag} batched decode: {err}"));
             self.sequence_state
                 .with_batched_sequence_states(ids, |rows| {
                     self.validate_batch_cache_layout(rows);
@@ -445,7 +469,7 @@ impl LanguageModel for Raon1MiniModel {
                         self.forward_batched_decode_with_caches(input_ids, rows, ids)
                     }
                 })
-                .unwrap_or_else(|err| panic!("raon1_mini batched decode: {err}"))
+                .unwrap_or_else(|err| panic!("{tag} batched decode: {err}"))
         })
     }
 }

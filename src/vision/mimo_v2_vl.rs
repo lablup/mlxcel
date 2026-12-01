@@ -213,6 +213,34 @@ impl LanguageModel for MimoV2VlModel {
         LanguageModel::sequence_state_layout(&self.text_model)
     }
 
+    fn layer_state_kinds(&self) -> Option<Vec<mlxcel_core::cache::LayerStateKind>> {
+        LanguageModel::layer_state_kinds(&self.text_model)
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<mlxcel_core::cache::LayerState>> {
+        LanguageModel::make_layer_state(&self.text_model)
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<mlxcel_core::cache::LayerStateSnapshotSpec> {
+        LanguageModel::layer_state_snapshot_spec(&self.text_model)
+    }
+
+    fn forward_layer_state(
+        &self,
+        request: &mlxcel_core::cache::LayerStateForward<'_>,
+        rows: &mut [&mut [mlxcel_core::cache::LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        LanguageModel::forward_layer_state(&self.text_model, request, rows)
+    }
+
+    fn set_kv_cache_layer_modes(&self, modes: Vec<mlxcel_core::cache::KVCacheMode>) {
+        LanguageModel::set_kv_cache_layer_modes(&self.text_model, modes);
+    }
+
+    fn kv_cache_layer_modes(&self) -> Option<Vec<mlxcel_core::cache::KVCacheMode>> {
+        LanguageModel::kv_cache_layer_modes(&self.text_model)
+    }
+
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<mlxcel_core::cache::KVCacheMode>>> {
         LanguageModel::kv_cache_storage_modes(&self.text_model)
     }

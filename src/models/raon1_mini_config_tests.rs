@@ -15,7 +15,7 @@
 //! Raon-1 mini config rules: the published layer lists and the named
 //! refusals.
 
-use super::{Raon1MiniConfig, validate_layer_partition};
+use super::{Raon1MiniConfig, RaonFamily, validate_layer_partition};
 
 #[test]
 fn published_layer_lists_map_to_the_zero_based_mla_layers() {
@@ -32,24 +32,24 @@ fn published_layer_lists_map_to_the_zero_based_mla_layers() {
 
     let rda = config.rda_config.rda_layers.clone();
     let mla = config.rda_config.mla_layers.clone();
-    assert!(validate_layer_partition(&rda, &mla, 25).is_ok());
+    assert!(validate_layer_partition(&rda, &mla, 25, RaonFamily::Mini).is_ok());
     let missing = &mla[..mla.len() - 1];
     assert!(
-        validate_layer_partition(&rda, missing, 25)
+        validate_layer_partition(&rda, missing, 25, RaonFamily::Mini)
             .unwrap_err()
             .contains("cover layer 25")
     );
     let mut dup = mla.clone();
     dup.push(1);
     assert!(
-        validate_layer_partition(&rda, &dup, 25)
+        validate_layer_partition(&rda, &dup, 25, RaonFamily::Mini)
             .unwrap_err()
             .contains("twice")
     );
     let rda0: Vec<usize> = rda.iter().map(|l| l - 1).collect();
     let mla0: Vec<usize> = mla.iter().map(|l| l - 1).collect();
     assert!(
-        validate_layer_partition(&rda0, &mla0, 25)
+        validate_layer_partition(&rda0, &mla0, 25, RaonFamily::Mini)
             .unwrap_err()
             .contains("1-based")
     );
@@ -165,7 +165,7 @@ fn oversized_or_zero_geometry_fails_by_name() {
     // A layer count far above the listed entries is refused by the
     // partition check without sizing anything from the count.
     assert!(
-        validate_layer_partition(&[1, 2], &[3], usize::MAX)
+        validate_layer_partition(&[1, 2], &[3], usize::MAX, RaonFamily::Mini)
             .unwrap_err()
             .contains("cover layer 4")
     );

@@ -272,7 +272,7 @@ mod greedy_margin {
             .ok()
             .and_then(|raw| raw.parse().ok())
             .unwrap_or(DEFAULT_STEPS);
-        assert!(steps >= 2 && steps <= MAX_STEPS);
+        assert!((2..=MAX_STEPS).contains(&steps));
 
         let (loaded, tokenizer) =
             crate::load_model(model_dir).expect("load pinned Gemma3 checkpoint");

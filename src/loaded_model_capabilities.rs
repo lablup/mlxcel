@@ -49,6 +49,7 @@ pub enum VlmRuntimeRef<'a> {
     /// Step-3.7 runtime (perception_encoder ViT + Step-3.5 MoE text).
     Step3p7(&'a vision::Step3p7VlModel),
     DotsOcr(&'a vision::DotsOcrVlModel),
+    Oxr(&'a vision::OxrVlModel),
     /// Falcon-OCR runtime (early-fusion patch projector, no vision tower).
     FalconOcr(&'a vision::FalconOcrVlModel),
     /// Jina VLM runtime (SigLIP-class ViT + Molmo-style connector + Qwen2 text).
@@ -62,6 +63,8 @@ pub enum VlmRuntimeRef<'a> {
     LlmJpVl(&'a vision::LlmJpVlModel),
     /// GOT-OCR 2.0 (GOT) runtime (SAM ViT-B + linear projector + Qwen2-0.5B).
     GotOcr(&'a vision::GotOcrVlModel),
+    /// Nemotron 3.5 Parse (C-RADIOv4 visual prefix and causal GQA decoder).
+    NemotronParseV35(&'a vision::NemotronParseV35VlModel),
     /// Mage-VL (mage_vl) runtime (Mage-ViT + 2x2 merger + plain Qwen3).
     MageVl(&'a vision::MageVlModel),
     /// Kimi-VL / Kimi-VL 2.5 (MoonViT) runtime.
@@ -78,6 +81,10 @@ pub enum VlmRuntimeRef<'a> {
     Idefics2(&'a vision::Idefics2Model),
     /// LFM2-VL (lfm2_vl) runtime.
     Lfm2Vl(&'a vision::Lfm2VlModel),
+    /// LFM3-VL (lfm3_vl) runtime.
+    Lfm3Vl(&'a vision::Lfm3VlModel),
+    /// LFM3-Omni (lfm3_omni) runtime: LFM3-VL vision plus LFM3-Audio speech.
+    Lfm3Omni(&'a crate::models::Lfm3OmniModel),
     /// PLaMo 2.1 VL (plamo2vl) runtime (SigLIP tiles + MLP adapter + PLaMo 2).
     Plamo2Vl(&'a vision::Plamo2VlModel),
     GraniteVision(&'a vision::GraniteVisionVLModel),
@@ -86,6 +93,8 @@ pub enum VlmRuntimeRef<'a> {
     DeepSeekOcr2(&'a vision::deepseekocr_2::DeepSeekOcr2VlModel),
     UnlimitedOcr(&'a vision::unlimited_ocr::UnlimitedOcrVlModel),
     DeepSeekVL2(&'a vision::deepseek_vl2::DeepSeekVl2VlModel),
+    /// DeepSeek-V4.1 VLM (ViT + space-to-depth Aligner + engram-masked decoder).
+    DeepSeekV41VLM(&'a vision::deepseek_v41_vl::DeepSeekV41VlModel),
     FastVLM(&'a vision::VisionModule),
     Ernie45MoeVl(&'a vision::ernie4_5_moe_vl::Ernie45MoeVlModel),
     Qwen3OmniMoe(&'a vision::qwen3_omni_moe::Qwen3OmniMoeModel),
@@ -167,6 +176,38 @@ pub(crate) fn image_token_block_info_from_runtime(
 }
 
 impl LoadedModel {
+    /// Validate a family's literal image markers before falling back to text.
+    ///
+    /// Used by: `vlm_runtime.rs` and `model_worker.rs` before text-only prefill.
+    pub(crate) fn validate_image_placeholders(
+        &self,
+        prompt: &str,
+        count: usize,
+    ) -> anyhow::Result<()> {
+        if matches!(self, Self::OxrVL(_)) {
+            crate::vision::oxr_vl::check_placeholders(prompt, count)?;
+        }
+        Ok(())
+    }
+
+    /// Validate a hard architecture limit against the expanded multimodal
+    /// sequence, before handing it to the autoregressive engine.
+    pub fn validate_generation_length(
+        &self,
+        prompt: usize,
+        generated: usize,
+    ) -> anyhow::Result<()> {
+        if let Self::NemotronParseV35VLM(model) = self {
+            let total = prompt.saturating_add(generated);
+            anyhow::ensure!(
+                total <= model.context_limit(),
+                "Nemotron 3.5 Parse prefix plus text length {total} exceeds {}",
+                model.context_limit()
+            );
+        }
+        Ok(())
+    }
+
     /// Check if this model is a vision-language model.
     pub fn is_vlm(&self) -> bool {
         self.vlm_runtime().is_some()
@@ -195,7 +236,9 @@ impl LoadedModel {
             | Self::Gemma4VLM(_)
             | Self::Gemma4Unified(_)
             | Self::NemotronHNanoOmniVLM(_)
-            | Self::Qwen3OmniMoe(_) => true,
+            | Self::Qwen3OmniMoe(_)
+            | Self::Lfm3Audio(_)
+            | Self::Lfm3Omni(_) => true,
             _ => false,
         }
     }
@@ -205,13 +248,14 @@ impl LoadedModel {
     ///
     /// Narrower than `supports_audio_input() && video support`: a family can
     /// consume each modality on its own and still have no merge path that
-    /// scatters both into one token stream. Only the encoder-free Gemma 4
-    /// Unified model reaches `merge_multimodal` with video frames and audio
-    /// frames together, so it is the only `true` here. Every other family keeps
-    /// the `Combined video and audio inputs are not supported` refusal.
+    /// scatters both into one token stream. Gemma 4 Unified reaches
+    /// `merge_multimodal` with video frames and audio frames together, and
+    /// LFM3-Omni scatters a separately supplied clip alongside the video frames
+    /// into the shared prompt stream; every other family keeps the
+    /// `Combined video and audio inputs are not supported` refusal.
     #[must_use]
     pub fn supports_video_with_audio(&self) -> bool {
-        matches!(self, Self::Gemma4Unified(_))
+        matches!(self, Self::Gemma4Unified(_) | Self::Lfm3Omni(_))
     }
 
     /// Get the vision module if this is a standard `VisionModule`-backed VLM.
@@ -241,6 +285,7 @@ impl LoadedModel {
             Self::PaddleOcrVL(model) => Some(VlmRuntimeRef::PaddleOcr(model)),
             Self::Step3p7VL(model) => Some(VlmRuntimeRef::Step3p7(model)),
             Self::DotsOcrVL(model) => Some(VlmRuntimeRef::DotsOcr(model)),
+            Self::OxrVL(model) => Some(VlmRuntimeRef::Oxr(model)),
             Self::FalconOcrVL(model) => Some(VlmRuntimeRef::FalconOcr(model)),
             Self::JinaVLM(model) => Some(VlmRuntimeRef::JinaVlm(model)),
             Self::MiniCPMOVLM(model) => Some(VlmRuntimeRef::MiniCPMO(model)),
@@ -261,6 +306,7 @@ impl LoadedModel {
             Self::InternVLChatVLM(model) => Some(VlmRuntimeRef::InternVL(model)),
             Self::LlmJpVL(model) => Some(VlmRuntimeRef::LlmJpVl(model)),
             Self::GotOcrVLM(model) => Some(VlmRuntimeRef::GotOcr(model)),
+            Self::NemotronParseV35VLM(model) => Some(VlmRuntimeRef::NemotronParseV35(model)),
             Self::MageVLM(model) => Some(VlmRuntimeRef::MageVl(model)),
             Self::KimiVL(model) => Some(VlmRuntimeRef::KimiVL(model)),
             Self::KimiK3VLM(model) => Some(VlmRuntimeRef::KimiK3(model)),
@@ -269,6 +315,8 @@ impl LoadedModel {
             Self::SmolVLM(model) => Some(VlmRuntimeRef::SmolVLM(model)),
             Self::Idefics2(model) => Some(VlmRuntimeRef::Idefics2(model)),
             Self::Lfm2VL(model) => Some(VlmRuntimeRef::Lfm2Vl(model)),
+            Self::Lfm3VL(model) => Some(VlmRuntimeRef::Lfm3Vl(model)),
+            Self::Lfm3Omni(model) => Some(VlmRuntimeRef::Lfm3Omni(model)),
             Self::Plamo2VLM(model) => Some(VlmRuntimeRef::Plamo2Vl(model)),
             Self::Gemma3VLM(vlm) => Some(VlmRuntimeRef::Standard(&vlm.vision)),
             Self::Llama4VLM(vlm) => Some(VlmRuntimeRef::Standard(&vlm.vision)),
@@ -285,6 +333,7 @@ impl LoadedModel {
             Self::DeepSeekOcr2VLM(model) => Some(VlmRuntimeRef::DeepSeekOcr2(model)),
             Self::UnlimitedOcrVLM(model) => Some(VlmRuntimeRef::UnlimitedOcr(model)),
             Self::DeepSeekVL2(model) => Some(VlmRuntimeRef::DeepSeekVL2(model)),
+            Self::DeepSeekV41VLM(model) => Some(VlmRuntimeRef::DeepSeekV41VLM(model)),
             Self::FastVLM(vlm) => Some(VlmRuntimeRef::FastVLM(&vlm.vision)),
             Self::Ernie45MoeVLM(model) => Some(VlmRuntimeRef::Ernie45MoeVl(model)),
             Self::HunyuanVLM(model) => Some(VlmRuntimeRef::HunyuanVl(model)),

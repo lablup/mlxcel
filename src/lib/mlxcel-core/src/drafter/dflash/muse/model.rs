@@ -229,7 +229,7 @@ impl MuseAssistantModel {
             UnifiedLinear::Regular(linear) => {
                 ffi::array_shape(&linear.weight).last().map(|&n| n as usize)
             }
-            UnifiedLinear::Quantized { .. } => None,
+            UnifiedLinear::Quantized { .. } | UnifiedLinear::HadamardQuantized { .. } => None,
         }
     }
 
@@ -240,7 +240,7 @@ impl MuseAssistantModel {
     fn dense_dtype(&self) -> Option<i32> {
         match &self.fc {
             UnifiedLinear::Regular(linear) => Some(ffi::array_dtype(&linear.weight)),
-            UnifiedLinear::Quantized { .. } => None,
+            UnifiedLinear::Quantized { .. } | UnifiedLinear::HadamardQuantized { .. } => None,
         }
     }
 

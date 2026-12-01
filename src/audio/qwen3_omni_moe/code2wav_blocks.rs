@@ -329,6 +329,7 @@ impl DecoderBlock {
 mod tests {
     #[test]
     fn causal_conv_padding_arithmetic() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // Stride-1 conv: left pad k_eff - 1, no extra right padding, so the
         // output length equals the input length.
         // k=7 d=1: k_eff 7, padding 6. k=7 d=9: k_eff 55, padding 54.
@@ -346,6 +347,7 @@ mod tests {
 
     #[test]
     fn snake_beta_with_zero_params_is_x_plus_sin_squared() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // alpha = beta = 0 => exp = 1 => y = x + sin(x)^2 / (1 + 1e-9).
         let mut weights = mlxcel_core::weights::WeightMap::new();
         weights.insert(

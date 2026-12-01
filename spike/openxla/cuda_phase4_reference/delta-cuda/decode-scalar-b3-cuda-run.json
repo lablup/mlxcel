@@ -1,0 +1,1 @@
+{"inputs":"/home/inureyes/Development/mlxcel/spike/openxla/cuda_phase4_reference/delta-cuda/decode-scalar-b3/inputs","device":"cuda","kernel":"delta","gate":"scalar","rows":3,"compile_seconds":0.435107744,"run_seconds":0.007568224}

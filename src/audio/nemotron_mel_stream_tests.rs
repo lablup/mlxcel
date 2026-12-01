@@ -58,6 +58,7 @@ fn stream_all(x: &[f32], chunk: usize, lookahead: Option<usize>) -> (Vec<f32>, u
 
 #[test]
 fn streaming_mel_joined_outputs_equal_offline() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = signal(16_000);
     let (offline, offline_frames) = log_mel_spectrogram(&x, &MelArgs::default()).unwrap();
     let (joined, frames, max_buffer) = stream_all(&x, 300, None);
@@ -73,6 +74,7 @@ fn streaming_mel_joined_outputs_equal_offline() {
 
 #[test]
 fn streaming_mel_with_frame_lookahead_emits_eight_hops_per_frame() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = signal(1280 * 6 + 700);
     let args = MelArgs::default();
     let mut stream = StreamingLogMel::new(&args, Some(1280)).unwrap();
@@ -94,6 +96,7 @@ fn streaming_mel_with_frame_lookahead_emits_eight_hops_per_frame() {
 
 #[test]
 fn streaming_mel_rejects_bad_settings_and_closed_push() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = MelArgs::default();
     assert!(StreamingLogMel::new(&args, Some(100)).is_err());
     let padded = MelArgs {

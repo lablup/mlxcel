@@ -47,6 +47,11 @@
 
 mod builder;
 mod config;
+mod delta;
+mod delta_chunk;
+mod delta_model;
+#[cfg(test)]
+mod delta_tests;
 mod falcon_h1_config;
 mod gemma3n;
 mod gemma3n_audio_attention;
@@ -62,9 +67,12 @@ mod gemma3n_qmv;
 mod gemma3n_schema;
 mod gemma3n_weights;
 mod jamba_config;
+mod kimi_linear_config;
 mod mamba1_config;
 mod model;
 mod moe;
+mod moe_packed;
+mod moe_routing;
 mod molmo2_config;
 mod molmo2_vision;
 mod molmo_vision;
@@ -79,14 +87,20 @@ pub(crate) mod production_probe_ops;
 mod quant_scale;
 mod qwen2_5_vl;
 mod qwen2_vl;
+mod qwen3_next_config;
 mod qwen3_vl;
 mod qwen3_vl_ops;
 mod recurrent_checkpoint;
 mod recurrent_config;
+mod recurrent_gemma_checkpoint;
+mod recurrent_gemma_config;
 mod rope;
+mod rwkv7_config;
 mod ssm;
 mod ssm_mamba1;
 mod ssm_plamo2;
+mod ssm_rglru;
+mod ssm_rwkv7;
 mod ssm_scan;
 #[cfg(test)]
 mod ssm_tests;
@@ -102,13 +116,21 @@ mod falcon_h1_tests;
 #[cfg(test)]
 mod jamba_tests;
 #[cfg(test)]
+mod kimi_linear_tests;
+#[cfg(test)]
+mod moe_packed_tests;
+#[cfg(test)]
 mod nemotron_h_tests;
 #[cfg(test)]
 mod plamo2_tests;
 #[cfg(test)]
+mod recurrent_gemma_tests;
+#[cfg(test)]
 mod recurrent_ragged_tests;
 #[cfg(test)]
 mod recurrent_tests;
+#[cfg(test)]
+mod rwkv7_tests;
 
 #[allow(unused_imports)]
 pub(crate) use config::{
@@ -205,7 +227,13 @@ pub(crate) use config::{BcdtNorm, SSM_DEFAULT_CHUNK_SIZE, SsmConfig, SsmKind};
 #[allow(unused_imports)]
 pub(crate) use config::{MixerKind, StateElem, StateTensorSpec};
 #[allow(unused_imports)]
+pub(crate) use rwkv7_config::Rwkv7Config;
+#[allow(unused_imports)]
 pub(crate) use ssm_scan::SsmPrefillForm;
+// Gated delta-rule types (issue #3352), consumed by the probe runner and the
+// #3353/#3354 model wiring.
+#[allow(unused_imports)]
+pub(crate) use delta::{DELTA_DEFAULT_CHUNK, DeltaConfig, DeltaGate};
 // `resolve_precision` and the precision-taking `*_with` emit variants are consumed
 // by the IREE execution path; the f32-default `emit_*` wrappers by the byte-exact
 // regression tests. Which set is live depends on the build cfg (`iree` vs `test`),
@@ -213,9 +241,10 @@ pub(crate) use ssm_scan::SsmPrefillForm;
 // superseded uniform-B Stage-1 graph) is re-exported for the validation harness.
 #[allow(unused_imports)]
 pub(crate) use builder::{
-    Precision, ProjectionLayout, check_packed_supported, default_precision, precision_env_override,
-    quant_in_graph, resolve_pinned_precision_with_override, resolve_precision,
-    resolve_precision_checked, target_flags_with_rocm_target,
+    PACKED_EXPERTS_ENV, Precision, ProjectionLayout, check_packed_supported, default_precision,
+    packed_experts_requested, precision_env_override, quant_in_graph,
+    resolve_pinned_precision_with_override, resolve_precision, resolve_precision_checked,
+    target_flags_with_rocm_target,
 };
 /// Test support only (issue #3060): toggle the single-sequence decode scalar ABI
 /// per thread so the device gate can compile and run both the scalar and the
@@ -227,12 +256,12 @@ pub(crate) use model::{
     PREFILL_EMBEDDINGS_MASKED_VALUE, PositionInputMode, PrefillEmbeddingsDType,
     PrefillEmbeddingsInputMetadata, ProbeMode, emit_decode, emit_decode_batched,
     emit_decode_buffer_abi, emit_decode_ragged, emit_decode_ragged_with,
-    emit_decode_ragged_with_native, emit_decode_with, emit_decode_with_native, emit_moe_probe,
-    emit_moe_probe_with, emit_prefill, emit_prefill_embeddings,
-    emit_prefill_embeddings_deepstack_diagnostics_with, emit_prefill_embeddings_deepstack_with,
-    emit_prefill_embeddings_with, emit_prefill_with, emit_ssm_probe, emit_ssm_probe_with,
-    mrope_axis_selector, validate_prefill_embeddings_attention_bias,
-    validate_prefill_embeddings_metadata,
+    emit_decode_ragged_with_native, emit_decode_with, emit_decode_with_native, emit_delta_probe,
+    emit_delta_probe_with, emit_moe_probe, emit_moe_probe_with, emit_prefill,
+    emit_prefill_embeddings, emit_prefill_embeddings_deepstack_diagnostics_with,
+    emit_prefill_embeddings_deepstack_with, emit_prefill_embeddings_with, emit_prefill_with,
+    emit_ssm_probe, emit_ssm_probe_with, mrope_axis_selector,
+    validate_prefill_embeddings_attention_bias, validate_prefill_embeddings_metadata,
 };
 #[allow(unused_imports)]
 pub(crate) use molmo_vision::emit_molmo_vision;
@@ -3452,7 +3481,10 @@ mod tests {
     /// standalone MoE-block probe (`emit_moe_probe`) to `MLXCEL_DUMP_OUT`, so the
     /// `spike/openxla` harness (`moe_oracle.py`) can compile it with IREE and compare
     /// the block output to an HF MoE block's fp32 forward. Pure, scoped, no `iree`
-    /// cargo feature. `MLXCEL_MOE_N` sets the row count (default 4).
+    /// cargo feature. `MLXCEL_MOE_N` sets the row count (default 4). Issue #3585:
+    /// `MLXCEL_DUMP_PACKED_EXPERTS=1` emits the packed expert bank of a quantized
+    /// config, with `MLXCEL_MOE_DISPATCH=decode` for the selected-expert gather
+    /// (default: the chunked prefill dispatch).
     #[test]
     #[ignore = "opt-in: writes the MoE probe graph to disk for the spike/openxla execution check"]
     fn dump_moe_probe_for_execution_check() {
@@ -3465,8 +3497,14 @@ mod tests {
             .and_then(|s| s.parse().ok())
             .unwrap_or(4);
         let text = std::fs::read_to_string(&cfg_path).expect("read MLXCEL_DUMP_CONFIG");
-        let cfg = Config::from_json_str(&text).expect("parse MoE config.json");
-        std::fs::write(&out_path, emit_moe_probe(&cfg, n)).expect("write MLXCEL_DUMP_OUT");
+        let mut cfg = Config::from_json_str(&text).expect("parse MoE config.json");
+        cfg.packed_experts = std::env::var("MLXCEL_DUMP_PACKED_EXPERTS").as_deref() == Ok("1");
+        let dispatch = match std::env::var("MLXCEL_MOE_DISPATCH").as_deref() {
+            Ok("decode") => moe::MoeDispatch::Decode,
+            _ => moe::MoeDispatch::Prefill { chunk: None },
+        };
+        let mlir = model::emit_moe_probe_dispatch(&cfg, n, builder::precision_from_env(), dispatch);
+        std::fs::write(&out_path, mlir).expect("write MLXCEL_DUMP_OUT");
     }
 
     /// Opt-in graph dump for the out-of-crate SSM execution check (issue
@@ -3492,5 +3530,33 @@ mod tests {
         let cfg = SsmConfig::tiny_mamba2();
         std::fs::write(&out_path, emit_ssm_probe(&cfg, 16, t, mode))
             .expect("write MLXCEL_DUMP_OUT");
+    }
+
+    /// Opt-in graph dump for the out-of-crate delta-rule execution check (issue
+    /// #3352). Ignored by default; with `--ignored` and `MLXCEL_DUMP_OUT` set it
+    /// writes the delta-rule probe (`emit_delta_probe`) for the tiny config.
+    /// `MLXCEL_DELTA_GATE` is `scalar` (default) or `per_channel`;
+    /// `MLXCEL_DELTA_MODE` is `prefill` (default) or `decode`; `MLXCEL_DELTA_T`
+    /// sets the rows (default 16). The executing check is
+    /// `examples/xla_ssm_probe.rs --kernel delta`.
+    #[test]
+    #[ignore = "opt-in: writes the delta probe graph to disk for the spike/openxla execution check"]
+    fn dump_delta_probe_for_execution_check() {
+        let out_path =
+            std::env::var("MLXCEL_DUMP_OUT").expect("set MLXCEL_DUMP_OUT to the target .mlir path");
+        let t: usize = std::env::var("MLXCEL_DELTA_T")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16);
+        let gate = match std::env::var("MLXCEL_DELTA_GATE").as_deref() {
+            Ok("per_channel") => DeltaGate::PerChannel,
+            _ => DeltaGate::Scalar,
+        };
+        let mode = match std::env::var("MLXCEL_DELTA_MODE").as_deref() {
+            Ok("decode") => ProbeMode::Decode,
+            _ => ProbeMode::Prefill,
+        };
+        let cfg = DeltaConfig::tiny(gate);
+        std::fs::write(&out_path, emit_delta_probe(&cfg, t, mode)).expect("write MLXCEL_DUMP_OUT");
     }
 }

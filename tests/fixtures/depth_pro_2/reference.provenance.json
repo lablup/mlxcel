@@ -1,0 +1,144 @@
+{
+  "mlx_vlm_commit": "e8035ae3b9740d5e3fc6cb0de4894132d60c8682",
+  "mlx_vlm_version": "0.8.1",
+  "mlx_version": "0.32.5",
+  "numpy_version": "2.5.5",
+  "device": "cpu",
+  "python": "3.12.3",
+  "inputs": {
+    "frames": "tests/fixtures/video_depth_anything/davis_40_frames.safetensors",
+    "frames_sha256": "d151179a89f32a879d0f94d8f95a4c4d5a8d11bf5cf6e16b725f6c10410b6555",
+    "image": "frame 0, rows 0:90, columns 0:120",
+    "clip": "frames 0:6, rows 28:68, columns 0:128",
+    "portrait": "image transposed to 120x90 (W < H)",
+    "portrait_tall": "clip frame 0 transposed to 128x40",
+    "clip_buffered": {
+      "window": 4,
+      "overlap": 2,
+      "mode": "buffered"
+    },
+    "clip_unbuffered": {
+      "window": 4,
+      "mode": "unbuffered"
+    }
+  },
+  "checkpoints": {
+    "DepthPro2-S": {
+      "revision": "afe5619f98faa2e3209819b775927fe901bef6a8",
+      "model.safetensors": "20deb1789eccbaf0f793909cf429982450d9a79746c6b1f1e8d20e463cf8c53b",
+      "config.json": "c83fe780e4b7cec262ad88ecfc232061fb07f54a42456d27391d6797001fc422"
+    },
+    "DepthPro2-B": {
+      "revision": "103a0df6e0372f25bc322893056e195c308b885c",
+      "model.safetensors": "60fd1e09d1858eb5428699d7bfd56ed66059a41cf60142dc3b3af5f08060cc1b",
+      "config.json": "ed17132d1c4418390eea0f0ba610c56c20f62c698749eb499d3649d7bcee3a2a"
+    },
+    "DepthPro2-L": {
+      "revision": "3fb644fbedac3d928d55dea37946526f595860fc",
+      "model.safetensors": "c409814e86e6dafce772674cd14d9e05a80f177d9aadd10e6e8307add21abad5",
+      "config.json": "55c17038995ba58c40bb39a894c3281e00d50f53c3e8e2933a0333fad35dae07"
+    },
+    "DepthPro2-H": {
+      "revision": "e38ec16bd7efa6db312fd37e5159952cb5954a98",
+      "model.safetensors": "3defdf6d9571df4ade39251f59ab6a70cdf0b61c8a71b5d21f8c5d9c36733d73",
+      "config.json": "49029b8e324210b82437ff63cb9a430b6635db47a05d89e66246fc4cf2e6f1e7"
+    }
+  },
+  "output_sha256": "1a4b3a55f6bf4925b2fea83740bab93f4e166454fe20637fb0ccbcc78c79dc46",
+  "tensors": {
+    "b.image.focallength_px": [
+      1
+    ],
+    "b.image.fov_degrees": [
+      1,
+      2
+    ],
+    "b.image.inverse_depth": [
+      90,
+      120
+    ],
+    "h.image.focallength_px": [
+      1
+    ],
+    "h.image.fov_degrees": [
+      1,
+      2
+    ],
+    "h.image.inverse_depth": [
+      90,
+      120
+    ],
+    "l.image.focallength_px": [
+      1
+    ],
+    "l.image.fov_degrees": [
+      1,
+      2
+    ],
+    "l.image.inverse_depth": [
+      90,
+      120
+    ],
+    "s.clip_buffered.focallength_px": [
+      1
+    ],
+    "s.clip_buffered.fov_degrees": [
+      4,
+      2
+    ],
+    "s.clip_buffered.inverse_depth": [
+      6,
+      40,
+      128
+    ],
+    "s.clip_unbuffered.focallength_px": [
+      1
+    ],
+    "s.clip_unbuffered.fov_degrees": [
+      4,
+      2
+    ],
+    "s.clip_unbuffered.inverse_depth": [
+      6,
+      40,
+      128
+    ],
+    "s.image.depth": [
+      90,
+      120
+    ],
+    "s.image.focallength_px": [
+      1
+    ],
+    "s.image.fov_degrees": [
+      1,
+      2
+    ],
+    "s.image.inverse_depth": [
+      90,
+      120
+    ],
+    "s.portrait.focallength_px": [
+      1
+    ],
+    "s.portrait.fov_degrees": [
+      1,
+      2
+    ],
+    "s.portrait.inverse_depth": [
+      120,
+      90
+    ],
+    "s.portrait_tall.focallength_px": [
+      1
+    ],
+    "s.portrait_tall.fov_degrees": [
+      1,
+      2
+    ],
+    "s.portrait_tall.inverse_depth": [
+      128,
+      40
+    ]
+  }
+}

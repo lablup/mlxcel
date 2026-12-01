@@ -210,6 +210,30 @@ impl LanguageModel for MuseGlimmerVlmModel {
         LanguageModel::sequence_state_layout(&self.text)
     }
 
+    fn layer_state_kinds(&self) -> Option<Vec<mlxcel_core::cache::LayerStateKind>> {
+        LanguageModel::layer_state_kinds(&self.text)
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<mlxcel_core::cache::LayerState>> {
+        LanguageModel::make_layer_state(&self.text)
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<mlxcel_core::cache::LayerStateSnapshotSpec> {
+        LanguageModel::layer_state_snapshot_spec(&self.text)
+    }
+
+    fn forward_layer_state(
+        &self,
+        request: &mlxcel_core::cache::LayerStateForward<'_>,
+        rows: &mut [&mut [mlxcel_core::cache::LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        LanguageModel::forward_layer_state(&self.text, request, rows)
+    }
+
+    fn trim_state(&self, seq: Option<SequenceId>, excess: i32) -> Result<(), String> {
+        LanguageModel::trim_state(&self.text, seq, excess)
+    }
+
     /// The text model owns the KV caches; forward what it stores (#2790).
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<mlxcel_core::cache::KVCacheMode>>> {
         LanguageModel::kv_cache_storage_modes(&self.text)

@@ -227,8 +227,7 @@ pub(crate) fn clamp_uniform_acceptance(
 /// walk can iterate without re-querying MLX for each cell.
 ///
 /// Mirrors upstream `sampler(verify_out.logits)` with the greedy
-/// `sampler = argmax(axis=-1)` — stochastic batched DFlash sampling is
-/// a follow-up.
+/// `sampler = argmax(axis=-1)` on the raw-verify path.
 fn argmax_logits_per_row(logits: &MlxArray, batch_size: i32, seq_len: i32) -> Vec<Vec<i32>> {
     let shape = ffi::array_shape(logits);
     debug_assert_eq!(shape.len(), 3, "expected [B, seq_len, vocab] logits");
@@ -442,6 +441,65 @@ impl DFlashBatchedGenerator {
         stop_tokens: &[i32],
         max_new_tokens: usize,
     ) -> Result<DFlashBatchedRunOutput, DrafterError> {
+        self.run_batched_inner(
+            target,
+            target_lm,
+            caches,
+            first_bonus,
+            first_hidden,
+            stop_tokens,
+            max_new_tokens,
+            &[],
+        )
+    }
+
+    /// Run with unpadded prompt tokens for each row. History-dependent target
+    /// sampling sees these tokens, the first bonus and only committed output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_batched_with_prompt_tokens<T: SpeculativeTarget>(
+        &mut self,
+        target: &T,
+        target_lm: &dyn crate::generate::LanguageModel,
+        caches: &mut [T::Cache],
+        first_bonus: &[i32],
+        first_hidden: UniquePtr<MlxArray>,
+        stop_tokens: &[i32],
+        max_new_tokens: usize,
+        prompt_tokens_per_row: &[Vec<i32>],
+    ) -> Result<DFlashBatchedRunOutput, DrafterError> {
+        if prompt_tokens_per_row.len() != first_bonus.len() {
+            return Err(DrafterError::DraftFailed {
+                reason: format!(
+                    "expected {} prompt rows for batched verify; got {}",
+                    first_bonus.len(),
+                    prompt_tokens_per_row.len()
+                ),
+            });
+        }
+        self.run_batched_inner(
+            target,
+            target_lm,
+            caches,
+            first_bonus,
+            first_hidden,
+            stop_tokens,
+            max_new_tokens,
+            prompt_tokens_per_row,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_batched_inner<T: SpeculativeTarget>(
+        &mut self,
+        target: &T,
+        target_lm: &dyn crate::generate::LanguageModel,
+        caches: &mut [T::Cache],
+        first_bonus: &[i32],
+        first_hidden: UniquePtr<MlxArray>,
+        stop_tokens: &[i32],
+        max_new_tokens: usize,
+        prompt_tokens_per_row: &[Vec<i32>],
+    ) -> Result<DFlashBatchedRunOutput, DrafterError> {
         // Bind + reset the drafter against the target.
         self.drafter.bind(target_lm)?;
         self.drafter.reset(target_lm)?;
@@ -473,6 +531,15 @@ impl DFlashBatchedGenerator {
 
         let decode_start = Instant::now();
 
+        let sampled_verify =
+            super::sampled_verify::uses_sampled_verify(self.drafter.as_ref(), &self.sampler);
+        let needs_history = sampled_verify && self.sampler.needs_token_history();
+        if needs_history && prompt_tokens_per_row.is_empty() {
+            return Err(DrafterError::DraftFailed {
+                reason: "history-dependent verification requires run_batched_with_prompt_tokens"
+                    .into(),
+            });
+        }
         let block_size_cfg = self.block_size as usize;
         let capture_layer_ids = self
             .drafter
@@ -550,9 +617,8 @@ impl DFlashBatchedGenerator {
             // Build the per-row bonus slice. For finished rows, we still
             // need a token to seed the verify-forward; reuse the last
             // bonus (it will be discarded on emit).
-            let bonus_arr: Vec<i32> = b.clone();
             let draft_tokens_per_row = self.drafter.draft_block_batched(
-                &bonus_arr,
+                &b,
                 Some(hidden.as_ref().expect("hidden must be Some")),
                 bs,
                 &self.sampler,
@@ -588,12 +654,43 @@ impl DFlashBatchedGenerator {
                 target.verify_forward_with_capture_layers(&verify_input, caches, &capture_layer_ids)
             };
 
-            // ---- Argmax sample (greedy at temp=0) of the per-row logits ----
-            let target_tokens_per_row = argmax_logits_per_row(
-                target.verify_logits(&verify_out),
-                batch_size as i32,
-                bs as i32,
-            );
+            let logits = target.verify_logits(&verify_out);
+            let target_tokens_per_row = if sampled_verify {
+                let vocab = ffi::array_shape(logits)[2];
+                (0..batch_size)
+                    .map(|r| {
+                        if finished[r] {
+                            return Vec::new();
+                        }
+                        // Reconstruct from emitted output, not the previous walk:
+                        // a uniform clamp can discard correctly predicted tokens.
+                        let history = if needs_history {
+                            prompt_tokens_per_row[r]
+                                .iter()
+                                .chain(std::iter::once(&first_bonus[r]))
+                                .chain(&tokens_out[r])
+                                .copied()
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let row_logits = ffi::slice(
+                            logits,
+                            &[r as i32, 0, 0],
+                            &[r as i32 + 1, bs as i32, vocab],
+                        );
+                        super::sampled_verify::sample_verify_rows(
+                            &row_logits,
+                            &draft_tokens_per_row[r],
+                            &self.sampler,
+                            history,
+                        )
+                        .0
+                    })
+                    .collect()
+            } else {
+                argmax_logits_per_row(logits, batch_size as i32, bs as i32)
+            };
 
             // ---- Walk (per-row) ----
             let budgets: Vec<usize> = (0..batch_size)
@@ -1178,17 +1275,23 @@ mod tests {
 
     struct SyntheticBatchedDrafter {
         propose: Box<SyntheticProposeBatchedFn>,
+        sampled_verify: bool,
     }
 
     impl SyntheticBatchedDrafter {
         fn new<F: FnMut(&[i32], usize) -> Vec<Vec<i32>> + 'static>(propose: F) -> Self {
             Self {
                 propose: Box::new(propose),
+                sampled_verify: false,
             }
         }
     }
 
     impl Drafter for SyntheticBatchedDrafter {
+        fn supports_sampled_verify(&self) -> bool {
+            self.sampled_verify
+        }
+
         fn bind(&mut self, target: &dyn LanguageModel) -> Result<(), DrafterError> {
             let dummy = ffi::from_slice_i32(&[0_i32], &[1, 1]);
             if target.embed_tokens(&dummy).is_none() {
@@ -1294,6 +1397,101 @@ mod tests {
     // ============================================================
     // Round-loop control-flow tests (B > 1)
     // ============================================================
+
+    #[test]
+    fn sampled_verify_uses_only_each_rows_committed_history_after_clamp() {
+        let mut sampler = SamplingConfig {
+            presence_penalty: 50.0,
+            ..SamplingConfig::greedy()
+        };
+        for token in 1..=8 {
+            sampler.token_bias.insert(token, (10 - token) as f32);
+        }
+
+        // The raw argmax is always the first bonus (100). The penalty
+        // eliminates it, so each row takes its highest-ranked unseen token.
+        for sampled_verify in [true, false] {
+            let target = SyntheticTarget::new(1, |_, _, _| 100);
+            let mut drafter = SyntheticBatchedDrafter::new(|bonus, bs| {
+                let next = if bonus[1] == 100 { 2 } else { bonus[1] + 1 };
+                vec![vec![999; bs - 1], (next..).take(bs - 1).collect()]
+            });
+            drafter.sampled_verify = sampled_verify;
+            let mut generator =
+                DFlashBatchedGenerator::new(Box::new(drafter), sampler.clone(), 4, 0)
+                    .with_per_row_accepts(false);
+            let out = generator
+                .run_batched_with_prompt_tokens(
+                    &target,
+                    &EmbedOnlyLm,
+                    &mut [SyntheticCache::default()],
+                    &[100, 100],
+                    ffi::zeros(&[2, 1, 1], crate::dtype::FLOAT32),
+                    &[],
+                    5,
+                    &[vec![3], vec![1]],
+                )
+                .unwrap();
+
+            if sampled_verify {
+                // Row 1 predicted 2,3,4 correctly in the first verify, but
+                // row 0 mismatched. Only 2 enters row 1's next-round history.
+                assert_eq!(out.accept_lens[1][0], 3);
+                assert_eq!(out.committed_accept_lens[1][0], 0);
+                assert!(out.clamped_rounds > 1);
+                assert_eq!(out.tokens, [vec![1, 2, 4, 5], vec![2, 3, 4, 5]]);
+            } else {
+                // Drafters without deterministic sampled verify (Qwen MTP)
+                // retain B=1's raw verify even with penalties and token bias.
+                assert_eq!(out.tokens, [vec![100; 4], vec![100; 4]]);
+            }
+        }
+    }
+
+    #[test]
+    fn batched_sampled_verify_rejects_missing_history() {
+        let target = SyntheticTarget::new(1, |_, _, _| 0);
+        let mut drafter = SyntheticBatchedDrafter::new(|_, _| unreachable!());
+        drafter.sampled_verify = true;
+        let sampler = SamplingConfig {
+            presence_penalty: 1.5,
+            ..SamplingConfig::greedy()
+        };
+        let mut generator = DFlashBatchedGenerator::with_drafter(Box::new(drafter), sampler);
+        let result = generator.run_batched(
+            &target,
+            &EmbedOnlyLm,
+            &mut [],
+            &[1, 2],
+            UniquePtr::null(),
+            &[],
+            2,
+        );
+        assert!(
+            matches!(result, Err(DrafterError::DraftFailed { reason }) if reason.contains("run_batched_with_prompt_tokens"))
+        );
+    }
+
+    #[test]
+    fn batched_verify_rejects_mismatched_prompt_rows_before_bind() {
+        let target = SyntheticTarget::new(1, |_, _, _| 0);
+        let drafter = SyntheticBatchedDrafter::new(|_, _| unreachable!());
+        let mut generator =
+            DFlashBatchedGenerator::with_drafter(Box::new(drafter), SamplingConfig::greedy());
+        let result = generator.run_batched_with_prompt_tokens(
+            &target,
+            &EmbedOnlyLm,
+            &mut [],
+            &[1, 2],
+            UniquePtr::null(),
+            &[],
+            1,
+            &[vec![3]],
+        );
+        assert!(
+            matches!(result, Err(DrafterError::DraftFailed { reason }) if reason.contains("expected 2 prompt rows"))
+        );
+    }
 
     /// All rows fully accept every round: rollback NEVER fires.
     #[test]

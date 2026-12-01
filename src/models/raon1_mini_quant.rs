@@ -186,7 +186,8 @@ impl Raon1MiniConfig {
 /// of `sanitize_export`), `linear` (dense MLP, shared experts, `lm_head`) and
 /// `RaonMoe::from_weights` (the routed `switch_mlp` stacks, including the
 /// original checkpoint's MXFP8 experts, which are stacked after
-/// `sanitize_export`).
+/// `sanitize_export`), and Raon1Nano's SiLU MLP and per-layer embedding
+/// linears (`raon1_nano.rs`).
 pub(crate) fn check_scales_match_weight(weights: &WeightMap, prefix: &str) -> Result<(), String> {
     let scales_key = format!("{prefix}.scales");
     let Some(scales) = weights.get(&scales_key) else {
@@ -328,14 +329,17 @@ fn check_global_scaled_linears(
     let Some(listed) = config.extra.get("raon_global_scaled_linears") else {
         return Ok(());
     };
+    let not_a_list = || {
+        format!(
+            "{}: raon_global_scaled_linears must be a list of module paths",
+            config.family().model_type()
+        )
+    };
     let listed: HashSet<&str> = listed
         .as_array()
-        .ok_or("raon1_mini: raon_global_scaled_linears must be a list of module paths")?
+        .ok_or_else(not_a_list)?
         .iter()
-        .map(|v| {
-            v.as_str()
-                .ok_or("raon1_mini: raon_global_scaled_linears must be a list of module paths")
-        })
+        .map(|v| v.as_str().ok_or_else(not_a_list))
         .collect::<Result<_, _>>()?;
     if let Some(stray) = weights.keys().find(|k| {
         k.strip_suffix(".global_scale")

@@ -504,6 +504,8 @@ pub struct BatchScheduler {
     max_batch_prefill_tokens: usize,
     /// Decode-time sequence-state backend used by this scheduler.
     decode_storage_backend: DecodeStorageBackend,
+    #[cfg(test)]
+    paged_block_size_override: Option<usize>,
 
     /// Server-wide KV cache quantization mode.
     ///
@@ -585,6 +587,19 @@ pub struct BatchScheduler {
     /// shares one flag across the schedulers it rebuilds on wake from idle
     /// sleep (see [`Self::with_context_shift_fallback_warned`]).
     context_shift_fallback_warned: Arc<AtomicBool>,
+
+    /// Opt-in full-size sliding-window KV retention (`--swa-full`, issue
+    /// #3257). Carried into `CachePool::set_swa_full`.
+    swa_full: bool,
+
+    /// Optional `model_type` string from `config.json` for naming the model in
+    /// the `--swa-full` no-effect warning.
+    swa_full_model_type: Option<String>,
+
+    /// Set once the `--swa-full` no-effect warning has been logged for this
+    /// model (shared across idle sleep/wake cycles, like
+    /// `context_shift_fallback_warned`).
+    swa_full_no_effect_warned: Arc<AtomicBool>,
 
     /// The sequence whose prefill last reset the single model-owned slot of
     /// a family that cannot batch (NemotronNAS, LongCat). Releasing exactly
@@ -1114,6 +1129,7 @@ mod handoff;
 mod mtp_dispatch;
 mod pad_trim;
 mod paged_layout;
+mod paged_sliding;
 mod planned_prefill;
 mod prefill;
 mod prompt_cache;
@@ -1165,6 +1181,9 @@ mod scheduler_muse_glimmer_parallel_tests;
 #[path = "../scheduler_model_owned_cache_tests.rs"]
 mod scheduler_model_owned_cache_tests;
 
+#[cfg(test)]
+#[path = "../scheduler_paged_sliding_tests.rs"]
+mod scheduler_paged_sliding_tests;
 #[cfg(test)]
 #[path = "../scheduler_warmup_boundary_tests.rs"]
 mod scheduler_warmup_boundary_tests;
@@ -1224,6 +1243,10 @@ mod scheduler_state_checkpoint_tests;
 #[cfg(test)]
 #[path = "../scheduler_model_owned_pad_trim_tests.rs"]
 mod scheduler_model_owned_pad_trim_tests;
+
+#[cfg(test)]
+#[path = "../scheduler_sliding_window_tests.rs"]
+mod scheduler_sliding_window_tests;
 
 #[cfg(test)]
 #[path = "../scheduler_model_owned_lookahead_tests.rs"]

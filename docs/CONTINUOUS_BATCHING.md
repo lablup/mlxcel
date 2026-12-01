@@ -56,7 +56,7 @@ roofline, while per-request decode rate falls proportionally. The defaults:
   `supports_batching()` being true does not by itself mean a family runs one
   forward per tick: families with a native decode path include Llama 3,
   Llama 4, Qwen 3, Gemma 3, Gemma 3n text/VLM, Gemma 4 text/VLM/Unified,
-  Helium, Qwen3-MoE, Ministral 3, ExaOne 4, Mellum, Laguna, Step 3.5,
+  Helium, Qwen3-MoE, Ministral 3, ExaOne 4, Mellum, Laguna, Flint, Step 3.5,
   Step 3.7 VLM text decode, AFMoE (Trinity), Kolibri-1, PLaMo 3, DeepSeek V4,
   IQuestLoopCoder, Inkling text/VLM, and Inkling 2 text/VLM. The latter seven model-owned families batch projections and
   feed-forward operations while retaining sequence-local attention caches;
@@ -697,6 +697,8 @@ Gemma 3 and Qwen 3.5 are scheduler-owned since #3254 ([ADR 0010](adr/0010-schedu
 
 The sliding-window families (Gemma 3, Gemma 4, AFMoE) have the same problem in another form (#3255). Their whole snapshot cuts back to a shorter prefix only while every sliding ring is unwrapped (#1145), and past the window the rings have wrapped, so an edit before the end of the newest snapshot is a full miss. Their full-attention layers still truncate, so the part a longer snapshot cannot give back is the rings: a ring checkpoint keeps every sliding layer's ring at a history boundary. A ring captured right after a prefill piece holds the newest `window - 1` rows plus the whole piece, so on `gemma-4-12b-it` at the default 2,048-token chunk a checkpoint is up to 960 MiB (the window alone is 320 MiB), against about 1 GB for a whole snapshot at 14K tokens, and a restore takes the sliding layers from the checkpoint and the full-attention layers from the newest snapshot cut back, under the same donor and lineage rules. No checkpoint is stored while every ring is still unwrapped, since the whole snapshot truncates then. The default budget is 12 such checkpoints, sized from the window plus the prefill chunk and capped at an eighth of the memory left after the model. Ring checkpoints are off by default and turned on with `--ctx-checkpoints N` (`N > 0`), which also keeps the previous turn's restore point and caps each branch of a conversation at `N` state checkpoints (a regenerated turn forks the conversation, and a fork keeps up to `N` per branch, with the checkpoint byte budget as the bound across branches); `--checkpoint-min-step M` sets the periodic checkpoint interval and the minimum spacing between state checkpoints. See [llama-server-compat.md](llama-server-compat.md) for the flags' precedence over the environment switches.
 
+For FP16 Gemma 3 and Gemma 4 (text, VL, and Unified), #3256 replaces the ring-snapshot path with **window-bounded paged sliding-window storage** (`LayerState::PagedSliding`) in the shared `PagedBlockPool` (quantized KV modes keep `RotatingKVCache` and ring snapshots). Every full-attention layer is pool-backed, every sliding layer keeps at most `ceil(window / block_size) + 1` live blocks, and KV-shared layers (`LayerStateKind::None`) allocate nothing. When the prompt cache is enabled, head blocks that leave a sliding window move to the sequence's retired list instead of being freed immediately, counted against `PromptCacheConfig::capacity_bytes`. The request's system-prompt root and history boundary are installed as anchors; under budget pressure, both live retirement and store-level eviction shed unanchored retired blocks oldest-first before anchored ones, releasing evicted block pins back to the pool. On lookup, a stored entry is adopted by clone at the largest block boundary `d` whose full layers hold `[0, d)` and whose sliding layers still hold the blocks covering `[d - window, d)`, allowing edits, regenerations, and cross-session system-prompt reuse past ring wrap without snapshot truncation limits. When a prefix matches in the trie but its sliding window blocks were evicted, the request falls back to cold prefill and increments `reject_sliding_window_evicted`; `/v1/cache/stats` also reports `sliding_retired_blocks` and `sliding_retired_bytes`.
+
 On the live-replies replay (M3 Ultra, `--turn-tokens 3072 --edit-turn 9`), an edit one turn back drops from 17.1 to 1.7 s TTFT on `qwen3.5-4b-4bit` at a 16 GB limit and from 87.0 to 7.9 s on `qwen3.8-27b-4bit` at 32 GB. An edit three turns back drops from 16.8 to 5.2 s and from 85.6 to 25.0 s. The checkpoints hold 151 MB and 449 MB, and the whole-snapshot budget is unchanged. Served completions match a run that held the whole snapshot byte for byte, and on `Qwen3.8-Flash-Next-OptiQ-2bit` all 16 match their cold runs; raw rows in [the #3047 replay](benchmark_results/hybrid-turn-state-checkpoints-replay-m3ultra-2026-11-15.md).
 
 For multimodal servers, `--enable-vlm-prefix-cache` opts image requests into
@@ -1152,7 +1154,7 @@ curl http://127.0.0.1:8300/v1/chat/completions \
 
 ### Mixed full/sliding cache families
 
-Ministral 3, ExaOne 4, Mellum, Laguna, and Step 3.5 keep separate model-owned
+Ministral 3, ExaOne 4, Mellum, Laguna, Flint, and Step 3.5 keep separate model-owned
 caches for each sequence. Their single-token decode shares projections, norms,
 feed-forward blocks and the LM head across rows; attention uses each row's own
 KV history and position. Step 3.7 VLM delegates text decode and embedding-prefill

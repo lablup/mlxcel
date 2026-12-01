@@ -204,6 +204,7 @@ impl ModelProvider {
             created_at: 0,
             loaded,
             snapshot_reuse_capable: Arc::new(AtomicBool::new(false)),
+            paged_sliding_capable: Arc::new(AtomicBool::new(false)),
             chat_unavailable: Arc::new(AtomicBool::new(false)),
             batch_metrics,
             batch_observability,
@@ -248,6 +249,7 @@ impl ModelProvider {
             created_at: 0,
             loaded: Arc::new(AtomicBool::new(loaded)),
             snapshot_reuse_capable: Arc::new(AtomicBool::new(false)),
+            paged_sliding_capable: Arc::new(AtomicBool::new(false)),
             chat_unavailable: Arc::new(AtomicBool::new(chat_unavailable)),
             batch_metrics,
             batch_observability: Arc::new(BatchObservability::new()),
@@ -287,6 +289,7 @@ impl ModelProvider {
             created_at: 0,
             loaded: Arc::new(AtomicBool::new(true)),
             snapshot_reuse_capable: Arc::new(AtomicBool::new(false)),
+            paged_sliding_capable: Arc::new(AtomicBool::new(false)),
             chat_unavailable: Arc::new(AtomicBool::new(false)),
             batch_metrics: Arc::new(BatchMetrics::new()),
             batch_observability: Arc::new(BatchObservability::new()),
@@ -388,6 +391,18 @@ impl ModelProvider {
                                     let _ = response_tx
                                         .send(GenerateEvent::Token(token, TokenMeta::default()));
                                 }
+                                ScriptedStreamStep::Snapshot(preview) => {
+                                    let meta = TokenMeta {
+                                        diffusion_snapshot: true,
+                                        ..Default::default()
+                                    };
+                                    let _ = response_tx.send(GenerateEvent::Token(preview, meta));
+                                }
+                                ScriptedStreamStep::Commit(committed) => {
+                                    text = committed;
+                                    tokens_emitted = 1;
+                                    break;
+                                }
                                 ScriptedStreamStep::Fail(message) => {
                                     failure = Some(message);
                                     break;
@@ -435,6 +450,7 @@ impl ModelProvider {
             created_at: 0,
             loaded,
             snapshot_reuse_capable: Arc::new(AtomicBool::new(false)),
+            paged_sliding_capable: Arc::new(AtomicBool::new(false)),
             chat_unavailable: Arc::new(AtomicBool::new(false)),
             batch_metrics,
             batch_observability,
@@ -462,6 +478,10 @@ impl ModelProvider {
 pub(crate) enum ScriptedStreamStep {
     /// Emit one token to the live stream.
     Token(String),
+    /// Replace a preview without contributing any committed tokens.
+    Snapshot(String),
+    /// End a snapshot stream with committed text carried only by Done.
+    Commit(String),
     /// End the current request with a successful `Done`.
     Finish,
     /// End it as a generation that hit its output limit (`length`).
@@ -485,6 +505,18 @@ impl ScriptedStreamHandle {
         let _ = self
             .step_tx
             .send(ScriptedStreamStep::Token(token.to_string()));
+    }
+
+    pub(crate) fn snapshot(&self, text: &str) {
+        let _ = self
+            .step_tx
+            .send(ScriptedStreamStep::Snapshot(text.to_owned()));
+    }
+
+    pub(crate) fn commit(&self, text: &str) {
+        let _ = self
+            .step_tx
+            .send(ScriptedStreamStep::Commit(text.to_owned()));
     }
 
     pub(crate) fn finish(&self) {

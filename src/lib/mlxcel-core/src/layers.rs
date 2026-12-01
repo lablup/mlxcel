@@ -407,6 +407,13 @@ impl QuantizedEmbedding {
         // mis-loaded.
         let w_shape = ffi::array_shape(&weight);
         let s_shape = ffi::array_shape(&scales);
+        // Before reconciliation, which reads the last axis only: the lookup
+        // takes `scales` and `biases` rows by token id (bounded only by the
+        // weight's row count) and the tied head indexes `scales` by output row
+        // in qmv, so a short row axis on either plane reads past its buffer
+        // (issue #3568, the embedding half of #3457).
+        let b_shape = biases.as_ref().map(|b| ffi::array_shape(b));
+        check_scales_leading_axes(prefix, &w_shape, &s_shape, b_shape.as_deref())?;
         let layout = reconcile_quantization_layout_logged(
             &w_shape, &s_shape, group_size, bits, mode, prefix,
         )?;
@@ -498,9 +505,41 @@ impl QuantizedEmbedding {
     }
 }
 
+/// The signs a rotated layer must carry when its block is non-zero.
+///
+/// Loaders only ever build `block > 0` together with a `Some(signs)`, so an
+/// absent vector means a hand-built variant. Panicking here keeps such a layer
+/// from silently skipping the rotation and reading the packed plane in the
+/// wrong basis.
+///
+/// Returns `None` when `block <= 0`, which is not rotated.
+fn rotation_signs<'a>(
+    what: &str,
+    block: i32,
+    signs: Option<&'a UniquePtr<MlxArray>>,
+) -> Option<&'a MlxArray> {
+    if block <= 0 {
+        return None;
+    }
+    let signs = signs
+        .unwrap_or_else(|| panic!("{what} declares rotation block {block} but carries no signs"));
+    Some(signs.as_ref().expect("non-null Hadamard sign vector"))
+}
+
 /// Unified embedding that auto-detects quantization
 pub enum UnifiedEmbedding {
     Quantized(QuantizedEmbedding),
+    /// A packed table whose rows live in a signed Hadamard-rotated basis
+    /// (`prism_hadamard_qwen35` packs).
+    ///
+    /// The lookup dequantizes the selected rows, casts to float16, and applies
+    /// the inverse rotation, matching mlx-vlm. The tied head is the forward
+    /// rotation followed by the packed matmul.
+    HadamardQuantized {
+        table: QuantizedEmbedding,
+        block: i32,
+        signs: Option<UniquePtr<MlxArray>>,
+    },
     Regular(Embedding),
 }
 
@@ -519,16 +558,59 @@ impl UnifiedEmbedding {
         bits: i32,
     ) -> Result<Self, String> {
         let scales_name = format!("{}.scales", prefix);
+        // A rotated table is claimed before the shape decides the branch, so a
+        // manifest path that is not packed is an error rather than a dense
+        // table in the wrong basis.
+        let hadamard = crate::hadamard::claim(prefix, crate::hadamard::HadamardKind::Embedding)?;
 
         let mut embedding = if weights.contains_key(&scales_name) {
             // Quantized embedding
-            Self::Quantized(QuantizedEmbedding::from_weights(
-                weights, prefix, group_size, bits,
-            )?)
+            let table = QuantizedEmbedding::from_weights(weights, prefix, group_size, bits)?;
+            if let Some(claim) = hadamard {
+                // A packed table cannot carry runtime LoRA terms either: the
+                // rotation and the low-rank update do not commute in the way
+                // the lookup applies them.
+                let terms = crate::runtime_lora::claim_embedding(prefix);
+                if !terms.is_empty() {
+                    return Err(format!(
+                        "Hadamard packed embedding {prefix} cannot carry runtime LoRA terms; \
+                         reload without the adapter or use the dense base table"
+                    ));
+                }
+                let shape = ffi::array_shape(&table.scales);
+                let width = shape[1].checked_mul(table.group_size).ok_or_else(|| {
+                    format!(
+                        "Hadamard packed embedding {prefix} has a scales width that overflows \
+                             i32 ({} x {})",
+                        shape[1], table.group_size
+                    )
+                })?;
+                let width = usize::try_from(width).map_err(|_| {
+                    format!("Hadamard packed embedding {prefix} has invalid width {width}")
+                })?;
+                crate::hadamard::validate_hadamard_width(prefix, width, claim.block)?;
+                let signs = crate::hadamard::load_signs(weights, prefix, claim.block, width)?;
+                Self::HadamardQuantized {
+                    table,
+                    block: claim.block,
+                    signs,
+                }
+            } else {
+                Self::Quantized(table)
+            }
         } else {
+            if hadamard.is_some() {
+                return Err(format!(
+                    "Hadamard pack module {prefix} is not packed (missing {scales_name}); the \
+                     manifest named a module that is not a quantized embedding"
+                ));
+            }
             // Regular embedding
             Self::Regular(Embedding::from_weights(weights, prefix)?)
         };
+        if hadamard.is_some() {
+            return Ok(embedding);
+        }
         let terms = crate::runtime_lora::claim_embedding(prefix);
         if !terms.is_empty() {
             // The logical table shape: a packed table's width is its group
@@ -538,7 +620,7 @@ impl UnifiedEmbedding {
                     let shape = ffi::array_shape(&e.weight);
                     (shape[0], shape[1])
                 }
-                Self::Quantized(e) => {
+                Self::Quantized(e) | Self::HadamardQuantized { table: e, .. } => {
                     let shape = ffi::array_shape(&e.scales);
                     (shape[0], shape[1] * e.group_size)
                 }
@@ -546,6 +628,7 @@ impl UnifiedEmbedding {
             let terms = crate::runtime_lora::EmbeddingLoraTerms::new(prefix, terms, rows, width)?;
             match &mut embedding {
                 Self::Quantized(e) => e.runtime_loras = Some(Box::new(terms)),
+                Self::HadamardQuantized { .. } => {}
                 Self::Regular(e) => e.runtime_loras = Some(Box::new(terms)),
             }
         }
@@ -561,6 +644,8 @@ impl UnifiedEmbedding {
     pub fn has_active_runtime_lora(&self) -> bool {
         match self {
             Self::Quantized(e) => e.runtime_loras.as_ref().is_some_and(|t| t.is_active()),
+            // A Hadamard table refuses runtime LoRA terms at load.
+            Self::HadamardQuantized { .. } => false,
             Self::Regular(e) => e.runtime_loras.as_ref().is_some_and(|t| t.is_active()),
         }
     }
@@ -569,6 +654,22 @@ impl UnifiedEmbedding {
     pub fn forward(&self, indices: &MlxArray) -> UniquePtr<MlxArray> {
         match self {
             Self::Quantized(e) => e.forward(indices),
+            Self::HadamardQuantized {
+                table,
+                block,
+                signs,
+            } => {
+                // mlx-vlm casts the lookup to float16 before the inverse
+                // rotation, and a `block == 0` table returns that lookup
+                // unchanged.
+                let lookup = ffi::astype(&table.forward(indices), crate::dtype::FLOAT16);
+                match rotation_signs("Hadamard packed embedding", *block, signs.as_ref()) {
+                    Some(signs) => {
+                        crate::hadamard::prism_hadamard_rotate(&lookup, *block, signs, true)
+                    }
+                    None => lookup,
+                }
+            }
             Self::Regular(e) => e.forward(indices),
         }
     }
@@ -577,13 +678,26 @@ impl UnifiedEmbedding {
     pub fn as_linear(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
         match self {
             Self::Quantized(e) => e.as_linear(x),
+            Self::HadamardQuantized {
+                table,
+                block,
+                signs,
+            } => {
+                let rotated = rotation_signs("Hadamard packed embedding", *block, signs.as_ref())
+                    .map(|signs| crate::hadamard::prism_hadamard_rotate(x, *block, signs, false));
+                let input = rotated
+                    .as_ref()
+                    .map(|rotated| rotated.as_ref().expect("non-null rotated embedding input"))
+                    .unwrap_or(x);
+                table.as_linear(input)
+            }
             Self::Regular(e) => e.as_linear(x),
         }
     }
 
     /// Check if this is a quantized embedding
     pub fn is_quantized(&self) -> bool {
-        matches!(self, Self::Quantized(_))
+        matches!(self, Self::Quantized(_) | Self::HadamardQuantized { .. })
     }
 
     /// Borrow the quantized table, or `None` for the non-quantized variant.
@@ -602,6 +716,7 @@ impl UnifiedEmbedding {
     pub fn quantized(&self) -> Option<&QuantizedEmbedding> {
         match self {
             Self::Quantized(e) => Some(e),
+            Self::HadamardQuantized { table, .. } => Some(table),
             Self::Regular(_) => None,
         }
     }
@@ -622,6 +737,15 @@ impl UnifiedEmbedding {
     pub fn clone_shared(&self) -> Self {
         match self {
             Self::Quantized(e) => Self::Quantized(e.clone_shared()),
+            Self::HadamardQuantized {
+                table,
+                block,
+                signs,
+            } => Self::HadamardQuantized {
+                table: table.clone_shared(),
+                block: *block,
+                signs: signs.as_ref().map(|signs| ffi::copy(signs)),
+            },
             Self::Regular(e) => Self::Regular(e.clone_shared()),
         }
     }
@@ -643,6 +767,10 @@ impl UnifiedEmbedding {
     pub fn weight(&self) -> &MlxArray {
         match self {
             Self::Quantized(e) => e.weight.as_ref().expect("non-null quantized weight"),
+            Self::HadamardQuantized { table, .. } => table
+                .weight
+                .as_ref()
+                .expect("non-null quantized Hadamard weight"),
             Self::Regular(e) => e.weight.as_ref().expect("non-null embedding weight"),
         }
     }
@@ -675,12 +803,38 @@ impl UnifiedEmbedding {
                     &e.mode,
                 )
             },
+            // The rows of a rotated table live in the rotated basis; return
+            // them in the embedding basis so a consumer that multiplies by this
+            // matrix gets the same values the lookup produces.
+            Self::HadamardQuantized {
+                table,
+                block,
+                signs,
+            } => {
+                let dense = unsafe {
+                    ffi::dequantize(
+                        &table.weight,
+                        &table.scales,
+                        table.biases_ptr(),
+                        table.group_size,
+                        table.bits,
+                        &table.mode,
+                    )
+                };
+                match rotation_signs("Hadamard packed embedding", *block, signs.as_ref()) {
+                    Some(signs) => {
+                        crate::hadamard::prism_hadamard_rotate(&dense, *block, signs, true)
+                    }
+                    None => dense,
+                }
+            }
         }
     }
 }
 
 /// RMS Normalization layer
 pub struct RMSNorm {
+    keep_input_dtype: bool,
     pub weight: UniquePtr<MlxArray>,
     pub eps: f32,
 }
@@ -688,12 +842,29 @@ pub struct RMSNorm {
 impl RMSNorm {
     /// Create a new RMS norm layer
     pub fn new(weight: UniquePtr<MlxArray>, eps: f32) -> Self {
-        Self { weight, eps }
+        Self {
+            weight,
+            eps,
+            keep_input_dtype: false,
+        }
     }
 
-    /// Forward pass using fast RMS norm kernel
+    /// Keep the shifted scale in float32 while returning the activation dtype.
+    /// Used by: MiniCPM-OCR's Qwen3.5 decoder and Qwen3NextAttention Q/K norms.
+    pub fn preserve_input_dtype(&mut self) {
+        self.keep_input_dtype = true;
+    }
+
+    /// Forward pass using the fast RMS norm kernel. When
+    /// [`Self::preserve_input_dtype`] is set, the result is cast back to the
+    /// input dtype so a float32 scale does not promote the activations.
     pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
-        ffi::fast_rms_norm(x, &self.weight, self.eps)
+        let y = ffi::fast_rms_norm(x, &self.weight, self.eps);
+        if self.keep_input_dtype {
+            ffi::astype(&y, ffi::array_dtype(x))
+        } else {
+            y
+        }
     }
 }
 
@@ -723,7 +894,7 @@ pub fn rms_norm_round_once(x: &MlxArray, weight: &MlxArray, eps: f32) -> UniqueP
 
 /// Gemma-style RMS Normalization layer with (1 + weight) pattern
 /// Gemma-style RMS normalization with (1 + weight) adjustment.
-/// Used by: Gemma, Gemma2, Gemma3, Gemma3n
+/// Used by: Gemma, Gemma2, Gemma3, Gemma3n, Gear
 pub struct GemmaRMSNorm {
     pub weight: UniquePtr<MlxArray>,
     /// Pre-computed (1 + weight) to avoid per-forward allocation
@@ -1000,6 +1171,24 @@ fn dense_gemm(
 /// parallel block. Flip this constant only on a backend that measures a win.
 /// See `docs/benchmark_results/versions/v0.5.0.md#fused-norm-rope-m1ultra-2026-07-31` and
 /// `docs/benchmark_results/versions/v0.8.0.md#fused-add-rmsnorm-decode-m1ultra-2026-09-27`.
+///
+/// CUDA: stays default-OFF because GB10 measured no win, and the maintainer
+/// kept it opt-in (#3586). The kernel is byte-identical to the graph pair
+/// (#3510) and faster than its two kernels with CUDA graphs off (#3518), but
+/// end to end with graphs on, over six checkpoints that reach a fused caller
+/// (Gemma 1.1 2B 4-bit, Qwen2.5 7B 8-bit, Llama 3.1 8B 4-bit and bf16,
+/// Mistral Small 3.1 24B 4-bit, IQuest Loop Coder 40B 4-bit; CLI B=1 and
+/// server B=1 and B=4 at 128 and 2048 prompt tokens), greedy output was
+/// token-identical in all 36 cells and no metric gained consistently (one
+/// B=4 decode cell of IQuest was 0.94 % faster in five rounds).
+/// The decision rule failed on B=1 decode, where the fused path was 0.19 to
+/// 0.31 % slower in every round in 4 cells of Qwen2.5 7B and Llama 3.1 8B
+/// 4-bit (0.13 to 0.64 % in 10 cells of the first five rounds), and on MLX
+/// peak memory, 2.8 to 58 MiB (0.02 to 0.63 %) higher in 19 cells of five
+/// models. TTFT and prefill showed no regression. Why B=1 decode is slower is
+/// open; the per-call 1-element `n_rows` input #3518 added is one unverified
+/// hypothesis. The evidence is from sm_121 only. See
+/// `docs/benchmark_results/cuda-fused-norm-default-gb10-2026-11-30/README.md`.
 ///
 /// ROCm: default-ON (#2145). The HIP port (#2063, PR #2107) is byte-identical
 /// to the ROCm graph it replaces (every on/off logit-trace pair identical), and
@@ -1850,7 +2039,7 @@ pub struct ReconciledQuant {
 ///          reconciler; every family-local MoE expert loader through
 ///          `crate::models::switch_layers::validate_expert_quantization_params`
 ///          (issue #958); plus family-level early diagnostics and config
-///          validators, BailingMoe, GptNeoX, Helium and GptOss among them.
+///          validators, Flint, BailingMoe, GptNeoX, Helium and GptOss among them.
 ///          The files that call it directly are too many to enumerate by name
 ///          without going stale. Regenerate the exact list with
 ///          `grep -rln '\bvalidate_quantization_params(' src --include='*.rs'
@@ -2086,7 +2275,8 @@ pub fn validate_one_bit_layout(
 ///          declared mode only to refuse anything its affine-only loaders would
 ///          silently reinterpret),
 ///          `QuantizationArgs::get_mode` in `models/config.rs`,
-///          the DeepSeekV4 config and Gemma4's `validate_quantization_scheme`.
+///          the DeepSeekV4 config, the DeepSeekV41 config and Gemma4's
+///          `validate_quantization_scheme`.
 pub fn validate_quantization_mode(mode: &str) -> Result<(), String> {
     if SUPPORTED_QUANTIZATION_MODES.contains(&mode) {
         return Ok(());
@@ -2293,7 +2483,7 @@ pub fn validate_quantization_biases(mode: &str, has_biases: bool) -> Result<(), 
 /// `prefix` names the offending tensor in every error.
 ///
 /// Used by: DeepSeek V3, DeepSeek V3.2, KimiLinear, LongCat Flash NGram,
-///          Youtu-VL (MLA `kv_b_proj` decomposition)
+///          Bailing Hybrid, Youtu-VL (MLA `kv_b_proj` decomposition)
 pub fn infer_mla_quantization_params(
     weight_shape: &[i32],
     scales_shape: &[i32],
@@ -2651,7 +2841,10 @@ pub struct QuantizedTensorShapes<'a> {
 /// `{label}.weight` and `{label}.biases` as the checkpoint spells them.
 ///
 /// Used by: [`validate_quantized_packing`],
-///          [`UnifiedLinear::from_weights_with_mode`], SwitchLayers
+///          [`UnifiedLinear::from_weights_with_mode`],
+///          [`QuantizedEmbedding::from_weights_with_mode`] (and so
+///          `QuantizedEmbedding::from_weights` and
+///          `UnifiedEmbedding::from_weights`), SwitchLayers
 ///          (`SwitchLinear::from_stacked_parts`), Raon1MiniQuant
 ///          (`check_scales_match_weight`) and Lille130mShapes
 ///          (`check_packing`, which also covers the quantized embedding)
@@ -2827,6 +3020,17 @@ pub enum UnifiedLinear {
         weight: QuantizedWeight,
         bias: Option<UniquePtr<MlxArray>>,
     },
+    /// A quantized plane with a signed blockwise Walsh-Hadamard rotation folded
+    /// into its input axis (`prism_hadamard_qwen35` packs).
+    ///
+    /// `block == 0` means the projection is listed in the pack's manifest but
+    /// not rotated; `signs` is then `None`. Upstream forbids a bias on a packed
+    /// linear, so the variant carries none.
+    HadamardQuantized {
+        weight: QuantizedWeight,
+        block: i32,
+        signs: Option<UniquePtr<MlxArray>>,
+    },
     Regular(Linear),
 }
 
@@ -2873,6 +3077,10 @@ impl UnifiedLinear {
         mode: &str,
     ) -> Result<Self, String> {
         let scales_name = format!("{}.scales", prefix);
+        // A rotated plane is claimed before the shape decides the branch, so a
+        // manifest path that is not packed is an error rather than a dense
+        // layer built from rotated rows.
+        let hadamard = crate::hadamard::claim(prefix, crate::hadamard::HadamardKind::Linear)?;
 
         if weights.contains_key(&scales_name) {
             // Quantized path
@@ -2953,6 +3161,39 @@ impl UnifiedLinear {
             };
 
             let bias_name = format!("{}.bias", prefix);
+            if let Some(claim) = hadamard {
+                if weights.contains_key(&bias_name) {
+                    return Err(format!(
+                        "Hadamard packed linear {prefix} declares {bias_name}, but a packed linear \
+                         with an output bias is unsupported"
+                    ));
+                }
+                if qweight.global_scale.is_some() {
+                    // The rotated forward path never applies the sidecar, so a
+                    // claimed plane that ships one would be silently unscaled.
+                    return Err(format!(
+                        "Hadamard packed linear {prefix} declares a global_scale sidecar, which \
+                         the rotated forward path does not apply"
+                    ));
+                }
+                if !qweight.runtime_loras.is_empty() {
+                    return Err(format!(
+                        "Hadamard packed linear {prefix} cannot carry runtime LoRA terms; the \
+                         rotation is applied outside the packed projection"
+                    ));
+                }
+                let in_features = usize::try_from(in_features).map_err(|_| {
+                    format!("Hadamard packed linear {prefix} has invalid input width {in_features}")
+                })?;
+                crate::hadamard::validate_hadamard_width(prefix, in_features, claim.block)?;
+                let signs = crate::hadamard::load_signs(weights, prefix, claim.block, in_features)?;
+                return Ok(Self::HadamardQuantized {
+                    weight: qweight,
+                    block: claim.block,
+                    signs,
+                });
+            }
+
             let bias = weights.get(&bias_name).map(|w| ffi::copy(w));
 
             Ok(Self::Quantized {
@@ -2960,6 +3201,12 @@ impl UnifiedLinear {
                 bias,
             })
         } else {
+            if hadamard.is_some() {
+                return Err(format!(
+                    "Hadamard pack module {prefix} is not packed (missing {scales_name}); the \
+                     manifest named a module that is not a quantized linear"
+                ));
+            }
             // Fallback to regular linear (non-quantized model)
             Ok(Self::Regular(Linear::from_weights(weights, prefix)?))
         }
@@ -2975,11 +3222,12 @@ impl UnifiedLinear {
     /// loaded with; a dense one by its last axis. `label` is the tensor
     /// prefix, and the error names `{label}.weight` and both widths.
     ///
-    /// Used by: Raon1Mini (every RDA, MLA, MLP, shared expert and `lm_head`
-    ///          projection)
+    /// Used by: Flint, Raon1Mini (every RDA, MLA, MLP, shared expert and
+    ///          `lm_head` projection), Raon1Nano (the same RDA and MLA
+    ///          projections, its SiLU MLP and per-layer embedding projections)
     pub fn check_input_width(&self, label: &str, in_features: usize) -> Result<(), String> {
         match self {
-            Self::Quantized { weight, .. } => {
+            Self::Quantized { weight, .. } | Self::HadamardQuantized { weight, .. } => {
                 let w_shape = ffi::array_shape(&weight.weight);
                 let s_shape = ffi::array_shape(&weight.scales);
                 let b_shape = weight.biases.as_ref().map(|b| ffi::array_shape(b));
@@ -3021,6 +3269,8 @@ impl UnifiedLinear {
             Self::Quantized { weight, .. } => {
                 crate::runtime_lora::any_active(&weight.runtime_loras)
             }
+            // A Hadamard plane refuses runtime LoRA terms at load.
+            Self::HadamardQuantized { .. } => false,
             Self::Regular(linear) => linear.has_active_runtime_lora(),
         }
     }
@@ -3043,6 +3293,10 @@ impl UnifiedLinear {
             // `quantized_matmul`, which has no 1-bit kernel (issue #1370).
             UnifiedLinear::Quantized { weight, .. } if weight.is_one_bit() => None,
             UnifiedLinear::Quantized { weight, .. } => Some(weight),
+            // The packed plane is rotated on the input axis. Fused consumers
+            // take the triple straight to `quantized_matmul` and would miss
+            // the rotation, so they must fall back to the generic `forward`.
+            UnifiedLinear::HadamardQuantized { .. } => None,
             UnifiedLinear::Regular(_) => None,
         }
     }
@@ -3061,6 +3315,31 @@ impl UnifiedLinear {
                     &weight.mode,
                 )
             },
+            // Rows of a rotated plane live in the rotated basis. The effective
+            // dense matrix is `W H diag(signs)`, so the inverse rotation is
+            // applied to the rows before the result is handed out.
+            Self::HadamardQuantized {
+                weight,
+                block,
+                signs,
+            } => {
+                let dense = unsafe {
+                    ffi::dequantize(
+                        &weight.weight,
+                        &weight.scales,
+                        weight.biases_ptr(),
+                        weight.group_size,
+                        weight.bits,
+                        &weight.mode,
+                    )
+                };
+                match rotation_signs("Hadamard packed linear", *block, signs.as_ref()) {
+                    Some(signs) => {
+                        crate::hadamard::prism_hadamard_rotate(&dense, *block, signs, true)
+                    }
+                    None => dense,
+                }
+            }
             Self::Regular(linear) => ffi::copy(&linear.weight),
         }
     }
@@ -3157,6 +3436,33 @@ impl UnifiedLinear {
                     )
                 }
             }
+            Self::HadamardQuantized {
+                weight,
+                block,
+                signs,
+            } => {
+                let rotated = rotation_signs("Hadamard packed linear", *block, signs.as_ref())
+                    .map(|signs| crate::hadamard::prism_hadamard_rotate(x, *block, signs, false));
+                let input = rotated
+                    .as_ref()
+                    .map(|rotated| rotated.as_ref().expect("non-null rotated input"))
+                    .unwrap_or(x);
+                // No dense bias, no global scale, and no prefill dense-GEMM
+                // path: each of those would consume the packed plane without
+                // the input rotation.
+                unsafe {
+                    ffi::quantized_linear_forward(
+                        input,
+                        &weight.weight,
+                        &weight.scales,
+                        weight.biases_ptr(),
+                        std::ptr::null(),
+                        weight.group_size,
+                        weight.bits,
+                        &weight.mode,
+                    )
+                }
+            }
             Self::Regular(linear) => linear.forward(x),
         }
     }
@@ -3179,7 +3485,7 @@ impl UnifiedLinear {
     ) -> Result<(), String> {
         match self {
             Self::Regular(linear) => linear.set_lora_named(name, a, b, scale),
-            Self::Quantized { .. } => Err(format!(
+            Self::Quantized { .. } | Self::HadamardQuantized { .. } => Err(format!(
                 "runtime LoRA adapter {name} is not supported on a quantized base linear"
             )),
         }
@@ -3189,8 +3495,10 @@ impl UnifiedLinear {
     pub fn select_lora(&self, name: Option<&str>) -> Result<(), String> {
         match self {
             Self::Regular(linear) => linear.select_lora(name),
-            Self::Quantized { .. } if name.is_none() => Ok(()),
-            Self::Quantized { .. } => Err("runtime LoRA is unavailable on quantized linear".into()),
+            Self::Quantized { .. } | Self::HadamardQuantized { .. } if name.is_none() => Ok(()),
+            Self::Quantized { .. } | Self::HadamardQuantized { .. } => {
+                Err("runtime LoRA is unavailable on quantized linear".into())
+            }
         }
     }
 
@@ -3203,7 +3511,10 @@ impl UnifiedLinear {
 
     /// Check if this is a quantized linear layer
     pub fn is_quantized(&self) -> bool {
-        matches!(self, Self::Quantized { .. })
+        matches!(
+            self,
+            Self::Quantized { .. } | Self::HadamardQuantized { .. }
+        )
     }
 
     /// Get a reference to the inner QuantizedWeight (if quantized)
@@ -3221,6 +3532,9 @@ impl UnifiedLinear {
             // No MLX 1-bit kernel behind the compiled consumers (issue #1370).
             Self::Quantized { weight, .. } if weight.is_one_bit() => None,
             Self::Quantized { weight, .. } => Some(weight),
+            // The rotation lives outside the packed plane, so the compiled and
+            // fused consumers that take this triple cannot use it.
+            Self::HadamardQuantized { .. } => None,
             Self::Regular(_) => None,
         }
     }
@@ -3284,6 +3598,9 @@ impl UnifiedLinear {
                 }
                 Some((q, k, v))
             }
+            // The fused launcher reads the packed plane without the input
+            // rotation, so a rotated plane takes the caller's graph path.
+            Self::HadamardQuantized { .. } => None,
             Self::Regular(_) => None,
         }
     }
@@ -3293,7 +3610,7 @@ impl UnifiedLinear {
     pub fn regular_weight(&self) -> Option<&Linear> {
         match self {
             Self::Regular(linear) => Some(linear),
-            Self::Quantized { .. } => None,
+            Self::Quantized { .. } | Self::HadamardQuantized { .. } => None,
         }
     }
 
@@ -3306,6 +3623,15 @@ impl UnifiedLinear {
             Self::Quantized { weight, bias } => Self::Quantized {
                 weight: weight.clone_shared(),
                 bias: bias.as_ref().map(|b| ffi::copy(b)),
+            },
+            Self::HadamardQuantized {
+                weight,
+                block,
+                signs,
+            } => Self::HadamardQuantized {
+                weight: weight.clone_shared(),
+                block: *block,
+                signs: signs.as_ref().map(|signs| ffi::copy(signs)),
             },
             Self::Regular(linear) => Self::Regular(linear.clone_shared()),
         }
@@ -3953,7 +4279,8 @@ impl FusedQKVLinear {
         // to its own plane's widths (issue #2437). A packed plane is served at
         // the group size the concatenated weight carries.
         let fused_group_size = match &qkv_proj {
-            UnifiedLinear::Quantized { weight, .. } => Some(weight.group_size),
+            UnifiedLinear::Quantized { weight, .. }
+            | UnifiedLinear::HadamardQuantized { weight, .. } => Some(weight.group_size),
             UnifiedLinear::Regular(_) => None,
         };
         let claim_plane = |plane: &str| {
@@ -8266,6 +8593,9 @@ mod tests {
                     .biases
                     .expect("quantization biases should still be preserved");
                 assert_eq!(ffi::array_shape(&quant_biases).as_slice(), &[16, 1]);
+            }
+            UnifiedLinear::HadamardQuantized { .. } => {
+                panic!("fused QKV cannot produce a rotated plane")
             }
             UnifiedLinear::Regular(_) => panic!("expected quantized fused QKV"),
         }

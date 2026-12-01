@@ -37,7 +37,8 @@ pub const DEFAULT_MIN_CANVAS_LENGTH: usize = 64;
 pub const DEFAULT_PREFILL_CHUNK_SIZE: usize = 512;
 
 /// Which per-step acceptance rule the denoising loop uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum DiffusionSamplerKind {
     /// Accept the largest low-entropy prefix whose summed entropy stays
     /// within the checkpoint's `entropy_bound` (default).
@@ -381,6 +382,39 @@ impl CanvasRng {
 // Engine
 // ---------------------------------------------------------------------------
 
+/// Receives the committed prefix followed by the provisional canvas (no EOS
+/// or out-of-budget positions). Returning false cancels the generation.
+pub(crate) type SnapshotCallback<'a> = &'a mut dyn FnMut(&[i32]) -> bool;
+
+/// Read the canvas back from the accelerator only for a scheduled snapshot.
+/// Reuse the prefix buffer, without letting a provisional stop or revision
+/// change the committed state.
+pub(super) fn emit_step_snapshot(
+    snapshots: &mut Option<(std::num::NonZeroUsize, SnapshotCallback<'_>)>,
+    step: usize,
+    committed: &mut Vec<i32>,
+    remaining: usize,
+    eos_ids: &[i32],
+    read_canvas: impl FnOnce() -> Vec<i32>,
+) -> bool {
+    let Some((interval, emit)) = snapshots.as_mut() else {
+        return true;
+    };
+    if !step.is_multiple_of(interval.get()) {
+        return true;
+    }
+    let prefix_len = committed.len();
+    committed.extend(
+        read_canvas()
+            .into_iter()
+            .take(remaining)
+            .take_while(|id| !eos_ids.contains(id)),
+    );
+    let keep_going = emit(committed);
+    committed.truncate(prefix_len);
+    keep_going
+}
+
 struct DenoiseOutcome {
     /// Committed canvas ids for this block.
     commit: UniquePtr<MlxArray>,
@@ -409,7 +443,18 @@ impl DiffusionGemmaModel {
         prompt_tokens: &[i32],
         options: &DiffusionGenerateOptions,
         vision: Option<&DiffusionVisionPrefill>,
+        on_token: F,
+    ) -> Result<DiffusionGenerationStats, String> {
+        self.generate_diffusion_with_snapshots(prompt_tokens, options, vision, on_token, None)
+    }
+
+    pub(crate) fn generate_diffusion_with_snapshots<F: FnMut(i32) -> bool>(
+        &self,
+        prompt_tokens: &[i32],
+        options: &DiffusionGenerateOptions,
+        vision: Option<&DiffusionVisionPrefill>,
         mut on_token: F,
+        mut snapshots: Option<(std::num::NonZeroUsize, SnapshotCallback<'_>)>,
     ) -> Result<DiffusionGenerationStats, String> {
         if prompt_tokens.is_empty() {
             return Err("DiffusionGemma: prompt must contain at least one token".to_string());
@@ -500,6 +545,7 @@ impl DiffusionGemmaModel {
         let mut blocks = 0usize;
         let mut stopped = false;
         let mut finish_reason = DiffusionFinishReason::Length;
+        let mut committed_prefix = Vec::new();
         let mut pending_commit: Option<UniquePtr<MlxArray>> = None;
 
         while generated_tokens < max_new_tokens && !stopped {
@@ -526,6 +572,16 @@ impl DiffusionGemmaModel {
                 &soft_embedding_table,
                 table_dtype,
                 &mut rng,
+                |step, canvas| {
+                    emit_step_snapshot(
+                        &mut snapshots,
+                        denoising_steps + step,
+                        &mut committed_prefix,
+                        remaining,
+                        &eos_ids,
+                        || to_vec_i32(canvas),
+                    )
+                },
             )?;
             canvas_tokens += canvas_len;
             denoising_steps += outcome.steps;
@@ -554,6 +610,9 @@ impl DiffusionGemmaModel {
                     stopped = true;
                     finish_reason = DiffusionFinishReason::Stop;
                     break;
+                }
+                if snapshots.is_some() {
+                    committed_prefix.push(token_id);
                 }
                 if !on_token(token_id) {
                     stopped = true;
@@ -603,6 +662,7 @@ impl DiffusionGemmaModel {
         soft_embedding_table: &MlxArray,
         table_dtype: i32,
         rng: &mut CanvasRng,
+        mut on_step: impl FnMut(usize, &MlxArray) -> bool,
     ) -> Result<DenoiseOutcome, String> {
         let generation_config = &self.generation_config;
         let entropy_bound = generation_config.entropy_bound;
@@ -652,6 +712,13 @@ impl DiffusionGemmaModel {
             let argmax_canvas =
                 mlxcel_core::astype(&mlxcel_core::argmax(&logits, -1, false), dtype::INT32);
             commit = mlxcel_core::copy(&argmax_canvas);
+            if !on_step(steps, &argmax_canvas) {
+                return Ok(DenoiseOutcome {
+                    commit,
+                    steps,
+                    aborted: true,
+                });
+            }
             if cur_step == 1 {
                 break;
             }

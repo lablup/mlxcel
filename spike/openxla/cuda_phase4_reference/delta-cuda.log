@@ -1,0 +1,226 @@
+delta oracle: wrote spike/openxla/cuda_phase4_reference/delta-cuda/decode-scalar/inputs (scalar, decode, rows=1)
+== decode-scalar on cuda
+[mlxcel-xla] refusing the compiled-artifact cache at /tmp/xla-3357/delta-cache: /tmp/xla-3357/delta-cache is group- or world-writable (mode 775); compiling into a fresh private directory instead (fix the ownership or permissions, or remove it)
+[xla_ssm_probe] kernel=delta device=cuda gate=scalar rows=1 compile=0.48s run=0.007s -> spike/openxla/cuda_phase4_reference/delta-cuda/decode-scalar/cuda
+{
+  "gate": "scalar",
+  "mode": "decode",
+  "rows": 1,
+  "real_len": 1,
+  "tolerance": 5e-05,
+  "references": {
+    "hf-recurrent": {
+      "o_max_abs": 1.4901161193847656e-08,
+      "s_max_abs": 1.1920928955078125e-07
+    }
+  },
+  "worst_max_abs": 1.1920928955078125e-07,
+  "pass": true
+}
+delta oracle: wrote spike/openxla/cuda_phase4_reference/delta-cuda/decode-scalar-b3/inputs (scalar, decode, rows=3)
+== decode-scalar-b3 on cuda
+[mlxcel-xla] refusing the compiled-artifact cache at /tmp/xla-3357/delta-cache: /tmp/xla-3357/delta-cache is group- or world-writable (mode 775); compiling into a fresh private directory instead (fix the ownership or permissions, or remove it)
+[xla_ssm_probe] kernel=delta device=cuda gate=scalar rows=3 compile=0.44s run=0.008s -> spike/openxla/cuda_phase4_reference/delta-cuda/decode-scalar-b3/cuda
+{
+  "gate": "scalar",
+  "mode": "decode",
+  "rows": 3,
+  "real_len": 1,
+  "tolerance": 5e-05,
+  "references": {
+    "hf-recurrent": {
+      "o_max_abs": 5.960464477539063e-08,
+      "s_max_abs": 1.7881393432617188e-07
+    }
+  },
+  "worst_max_abs": 1.7881393432617188e-07,
+  "pass": true
+}
+delta oracle: wrote spike/openxla/cuda_phase4_reference/delta-cuda/decode-per-channel/inputs (per_channel, decode, rows=1)
+== decode-per-channel on cuda
+[mlxcel-xla] refusing the compiled-artifact cache at /tmp/xla-3357/delta-cache: /tmp/xla-3357/delta-cache is group- or world-writable (mode 775); compiling into a fresh private directory instead (fix the ownership or permissions, or remove it)
+[xla_ssm_probe] kernel=delta device=cuda gate=per_channel rows=1 compile=0.39s run=0.008s -> spike/openxla/cuda_phase4_reference/delta-cuda/decode-per-channel/cuda
+{
+  "gate": "per_channel",
+  "mode": "decode",
+  "rows": 1,
+  "real_len": 1,
+  "tolerance": 5e-05,
+  "references": {
+    "naive-recurrent": {
+      "o_max_abs": 1.4901161193847656e-08,
+      "s_max_abs": 1.1920928955078125e-07
+    }
+  },
+  "worst_max_abs": 1.1920928955078125e-07,
+  "pass": true
+}
+delta oracle: wrote spike/openxla/cuda_phase4_reference/delta-cuda/decode-per-channel-b3/inputs (per_channel, decode, rows=3)
+== decode-per-channel-b3 on cuda
+[mlxcel-xla] refusing the compiled-artifact cache at /tmp/xla-3357/delta-cache: /tmp/xla-3357/delta-cache is group- or world-writable (mode 775); compiling into a fresh private directory instead (fix the ownership or permissions, or remove it)
+[xla_ssm_probe] kernel=delta device=cuda gate=per_channel rows=3 compile=0.33s run=0.008s -> spike/openxla/cuda_phase4_reference/delta-cuda/decode-per-channel-b3/cuda
+{
+  "gate": "per_channel",
+  "mode": "decode",
+  "rows": 3,
+  "real_len": 1,
+  "tolerance": 5e-05,
+  "references": {
+    "naive-recurrent": {
+      "o_max_abs": 5.960464477539063e-08,
+      "s_max_abs": 1.1920928955078125e-07
+    }
+  },
+  "worst_max_abs": 1.1920928955078125e-07,
+  "pass": true
+}
+delta oracle: wrote spike/openxla/cuda_phase4_reference/delta-cuda/prefill-scalar-partial/inputs (scalar, prefill, rows=256)
+== prefill-scalar-partial on cuda
+[mlxcel-xla] refusing the compiled-artifact cache at /tmp/xla-3357/delta-cache: /tmp/xla-3357/delta-cache is group- or world-writable (mode 775); compiling into a fresh private directory instead (fix the ownership or permissions, or remove it)
+[xla_ssm_probe] kernel=delta device=cuda gate=scalar rows=256 compile=1.43s run=0.008s -> spike/openxla/cuda_phase4_reference/delta-cuda/prefill-scalar-partial/cuda
+{
+  "gate": "scalar",
+  "mode": "prefill",
+  "rows": 256,
+  "real_len": 100,
+  "tolerance": 5e-05,
+  "references": {
+    "hf-chunked": {
+      "o_max_abs": 2.980232238769531e-07,
+      "s_max_abs": 5.066394805908203e-07
+    },
+    "hf-recurrent": {
+      "o_max_abs": 4.76837158203125e-07,
+      "s_max_abs": 4.76837158203125e-07
+    }
+  },
+  "worst_max_abs": 5.066394805908203e-07,
+  "pass": true
+}
+delta oracle: wrote spike/openxla/cuda_phase4_reference/delta-cuda/prefill-scalar-full/inputs (scalar, prefill, rows=256)
+== prefill-scalar-full on cuda
+[mlxcel-xla] refusing the compiled-artifact cache at /tmp/xla-3357/delta-cache: /tmp/xla-3357/delta-cache is group- or world-writable (mode 775); compiling into a fresh private directory instead (fix the ownership or permissions, or remove it)
+[xla_ssm_probe] kernel=delta device=cuda gate=scalar rows=256 compile=1.54s run=0.009s -> spike/openxla/cuda_phase4_reference/delta-cuda/prefill-scalar-full/cuda
+{
+  "gate": "scalar",
+  "mode": "prefill",
+  "rows": 256,
+  "real_len": 256,
+  "tolerance": 5e-05,
+  "references": {
+    "hf-chunked": {
+      "o_max_abs": 5.960464477539062e-07,
+      "s_max_abs": 7.748603820800781e-07
+    },
+    "hf-recurrent": {
+      "o_max_abs": 5.960464477539062e-07,
+      "s_max_abs": 7.152557373046875e-07
+    }
+  },
+  "worst_max_abs": 7.748603820800781e-07,
+  "pass": true
+}
+delta oracle: wrote spike/openxla/cuda_phase4_reference/delta-cuda/prefill-scalar-partial-chunk/inputs (scalar, prefill, rows=250)
+== prefill-scalar-partial-chunk on cuda
+[mlxcel-xla] refusing the compiled-artifact cache at /tmp/xla-3357/delta-cache: /tmp/xla-3357/delta-cache is group- or world-writable (mode 775); compiling into a fresh private directory instead (fix the ownership or permissions, or remove it)
+[xla_ssm_probe] kernel=delta device=cuda gate=scalar rows=250 compile=1.89s run=0.008s -> spike/openxla/cuda_phase4_reference/delta-cuda/prefill-scalar-partial-chunk/cuda
+{
+  "gate": "scalar",
+  "mode": "prefill",
+  "rows": 250,
+  "real_len": 197,
+  "tolerance": 5e-05,
+  "references": {
+    "hf-chunked": {
+      "o_max_abs": 5.066394805908203e-07,
+      "s_max_abs": 1.7881393432617188e-07
+    },
+    "hf-recurrent": {
+      "o_max_abs": 5.066394805908203e-07,
+      "s_max_abs": 1.7881393432617188e-07
+    }
+  },
+  "worst_max_abs": 5.066394805908203e-07,
+  "pass": true
+}
+delta oracle: wrote spike/openxla/cuda_phase4_reference/delta-cuda/prefill-scalar-carried/inputs (scalar, prefill, rows=256)
+== prefill-scalar-carried on cuda
+[mlxcel-xla] refusing the compiled-artifact cache at /tmp/xla-3357/delta-cache: /tmp/xla-3357/delta-cache is group- or world-writable (mode 775); compiling into a fresh private directory instead (fix the ownership or permissions, or remove it)
+[xla_ssm_probe] kernel=delta device=cuda gate=scalar rows=256 compile=1.54s run=0.010s -> spike/openxla/cuda_phase4_reference/delta-cuda/prefill-scalar-carried/cuda
+{
+  "gate": "scalar",
+  "mode": "prefill",
+  "rows": 256,
+  "real_len": 150,
+  "tolerance": 5e-05,
+  "references": {
+    "hf-chunked": {
+      "o_max_abs": 5.364418029785156e-07,
+      "s_max_abs": 4.172325134277344e-07
+    },
+    "hf-recurrent": {
+      "o_max_abs": 5.066394805908203e-07,
+      "s_max_abs": 4.172325134277344e-07
+    }
+  },
+  "worst_max_abs": 5.364418029785156e-07,
+  "pass": true
+}
+delta oracle: wrote spike/openxla/cuda_phase4_reference/delta-cuda/prefill-per-channel-partial/inputs (per_channel, prefill, rows=256)
+== prefill-per-channel-partial on cuda
+[mlxcel-xla] refusing the compiled-artifact cache at /tmp/xla-3357/delta-cache: /tmp/xla-3357/delta-cache is group- or world-writable (mode 775); compiling into a fresh private directory instead (fix the ownership or permissions, or remove it)
+[xla_ssm_probe] kernel=delta device=cuda gate=per_channel rows=256 compile=1.88s run=0.012s -> spike/openxla/cuda_phase4_reference/delta-cuda/prefill-per-channel-partial/cuda
+{
+  "gate": "per_channel",
+  "mode": "prefill",
+  "rows": 256,
+  "real_len": 100,
+  "tolerance": 5e-05,
+  "references": {
+    "naive-recurrent": {
+      "o_max_abs": 2.5331974029541016e-07,
+      "s_max_abs": 4.172325134277344e-07
+    }
+  },
+  "worst_max_abs": 4.172325134277344e-07,
+  "pass": true
+}
+delta oracle: wrote spike/openxla/cuda_phase4_reference/delta-cuda/prefill-per-channel-full/inputs (per_channel, prefill, rows=256)
+== prefill-per-channel-full on cuda
+[mlxcel-xla] refusing the compiled-artifact cache at /tmp/xla-3357/delta-cache: /tmp/xla-3357/delta-cache is group- or world-writable (mode 775); compiling into a fresh private directory instead (fix the ownership or permissions, or remove it)
+[xla_ssm_probe] kernel=delta device=cuda gate=per_channel rows=256 compile=2.02s run=0.010s -> spike/openxla/cuda_phase4_reference/delta-cuda/prefill-per-channel-full/cuda
+{
+  "gate": "per_channel",
+  "mode": "prefill",
+  "rows": 256,
+  "real_len": 256,
+  "tolerance": 5e-05,
+  "references": {
+    "naive-recurrent": {
+      "o_max_abs": 2.980232238769531e-07,
+      "s_max_abs": 7.748603820800781e-07
+    }
+  },
+  "worst_max_abs": 7.748603820800781e-07,
+  "pass": true
+}
+delta oracle: wrote spike/openxla/cuda_phase4_reference/delta-cuda/prefill-per-channel-partial-chunk/inputs (per_channel, prefill, rows=250)
+== prefill-per-channel-partial-chunk on cuda
+[mlxcel-xla] refusing the compiled-artifact cache at /tmp/xla-3357/delta-cache: /tmp/xla-3357/delta-cache is group- or world-writable (mode 775); compiling into a fresh private directory instead (fix the ownership or permissions, or remove it)
+[xla_ssm_probe] kernel=delta device=cuda gate=per_channel rows=250 compile=2.97s run=0.016s -> spike/openxla/cuda_phase4_reference/delta-cuda/prefill-per-channel-partial-chunk/cuda
+{
+  "gate": "per_channel",
+  "mode": "prefill",
+  "rows": 250,
+  "real_len": 197,
+  "tolerance": 5e-05,
+  "references": {
+    "naive-recurrent": {
+      "o_max_abs": 2.980232238769531e-07,
+      "s_max_abs": 5.364418029785156e-07
+    }
+  },
+  "worst_max_abs": 5.364418029785156e-07,
+  "pass": true
+}
+DELTA GATE: PASS

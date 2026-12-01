@@ -357,7 +357,7 @@ async fn non_stream_messages(
         &render_request,
         live.chat_template_kwargs.as_ref(),
         prompt_cache_enabled,
-        state.should_render_history_boundary_snapshot(),
+        state.history_boundary_render(),
         state.prefill_assistant(),
         &state.thinking_markers,
         &state.video_dir_allowlist,
@@ -574,7 +574,7 @@ async fn stream_messages(
         &render_request,
         live.chat_template_kwargs.as_ref(),
         prompt_cache_enabled,
-        state.should_render_history_boundary_snapshot(),
+        state.history_boundary_render(),
         state.prefill_assistant(),
         &state.thinking_markers,
         &state.video_dir_allowlist,
@@ -1280,6 +1280,7 @@ mod tests {
             video_native: true,
             video_frames_fallback: false,
             video_with_audio: false,
+            single_page_required: false,
             audio_refusal: None,
         };
         let request = chat_request_with_media_parts(serde_json::json!([
@@ -1310,6 +1311,7 @@ mod tests {
             video_native: true,
             video_frames_fallback: false,
             video_with_audio: false,
+            single_page_required: false,
             audio_refusal: None,
         };
         let request = chat_request_with_media_parts(serde_json::json!([

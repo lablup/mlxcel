@@ -182,7 +182,7 @@ fn router_sigmoid_selects_with_bias_but_weights_without_bias() {
     let bias = f32_array(&[0.0, 0.0, -10.0, 10.0], &[4]);
     let scores = router_scores(&logits, RouterScoreFunc::Sigmoid);
     let score_vals = to_vec(&scores);
-    let (indices, weights) = router_select(&scores, Some(&bias), 2, true, 2.5);
+    let (indices, weights) = router_select(&scores, Some(&bias), 2, true, 2.5, 0.0);
     let mut idx = to_vec(&indices)
         .into_iter()
         .map(|v| v as usize)
@@ -1291,18 +1291,18 @@ fn router_select_clamps_the_partition_pivot_into_the_score_row() {
 
     // k = 0 used to compute `kth = 4` on a 4-wide row, which MLX rejects by
     // throwing; the clamp keeps one expert.
-    let (indices, weights) = router_select(&scores, None, 0, true, 1.0);
+    let (indices, weights) = router_select(&scores, None, 0, true, 1.0, 0.0);
     assert_eq!(mlxcel_core::array_shape(&indices), vec![1, 1]);
     assert_eq!(to_vec(&indices), vec![1.0]);
     assert_eq!(to_vec(&weights), vec![1.0]);
 
     // k past the row width used to slice a negative start out of the partition
     // order, silently returning fewer than k experts instead of failing.
-    let (indices, _) = router_select(&scores, None, 9, true, 1.0);
+    let (indices, _) = router_select(&scores, None, 9, true, 1.0, 0.0);
     assert_eq!(mlxcel_core::array_shape(&indices), vec![1, 4]);
 
     // The in-range case is untouched.
-    let (indices, _) = router_select(&scores, None, 2, true, 1.0);
+    let (indices, _) = router_select(&scores, None, 2, true, 1.0, 0.0);
     let mut chosen = to_vec(&indices);
     chosen.sort_by(f32::total_cmp);
     assert_eq!(chosen, vec![1.0, 2.0]);

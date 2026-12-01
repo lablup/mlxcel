@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Exact-prefix state snapshots of a Raon-1 mini sequence for the server
-//! prompt cache (issue #3458).
+//! Exact-prefix state snapshots of a Raon-1 mini (or nano, #3438) sequence
+//! for the server prompt cache (issue #3458). The two share the layer state;
+//! each snapshot carries its family's tag, and a restore refuses the other's.
 //!
 //! Per layer, an RDA layer stores its raw conv window, its float32 delta-rule
 //! state (kept float32, no cast) and its offset; an MLA layer stores its
@@ -30,15 +31,19 @@
 //! the prompt-cache key folds the request's resolved level into the template
 //! signature, so a request at another effort looks up another bucket.
 
-use super::Raon1MiniLayerCache;
+use super::{Raon1MiniLayerCache, RaonFamily};
 use crate::models::kv_snapshot::{self, KvSnapshotNames};
 use crate::models::recurrent_snapshot::{push_i32, push_optional, restore_i32, restore_optional};
 use mlxcel_core::generate::ModelStateSnapshot;
 
-/// Family tag of a Raon-1 mini snapshot; a restore refuses any other.
-pub(super) const FAMILY: &str = "raon1_mini";
+/// Family tag of a snapshot (its `model_type`); a restore refuses any other.
+pub(super) fn family_tag(family: RaonFamily) -> &'static str {
+    family.model_type()
+}
 
-const NAMES: KvSnapshotNames = KvSnapshotNames::new("Raon-1 mini", "mla", "rotating");
+fn names(family: RaonFamily) -> KvSnapshotNames {
+    KvSnapshotNames::new(family.name(), "mla", "rotating")
+}
 
 impl Raon1MiniLayerCache {
     /// Copy this layer's state into `snapshot` under `prefix`.
@@ -46,6 +51,7 @@ impl Raon1MiniLayerCache {
         &self,
         snapshot: &mut ModelStateSnapshot,
         prefix: &str,
+        family: RaonFamily,
     ) -> Result<(), String> {
         match self {
             Raon1MiniLayerCache::Delta(state) => {
@@ -55,7 +61,7 @@ impl Raon1MiniLayerCache {
                 Ok(())
             }
             Raon1MiniLayerCache::Attn(cache) => {
-                kv_snapshot::snapshot_standard(cache, snapshot, prefix, NAMES)
+                kv_snapshot::snapshot_standard(cache, snapshot, prefix, names(family))
             }
         }
     }
@@ -65,6 +71,7 @@ impl Raon1MiniLayerCache {
         &mut self,
         snapshot: &ModelStateSnapshot,
         prefix: &str,
+        family: RaonFamily,
     ) -> Result<(), String> {
         match self {
             Raon1MiniLayerCache::Delta(state) => {
@@ -72,7 +79,14 @@ impl Raon1MiniLayerCache {
                 let ssm = restore_optional(snapshot, format!("{prefix}.rda.ssm"));
                 let offset = restore_i32(snapshot, format!("{prefix}.rda.offset"))
                     .unwrap_or(snapshot.token_len() as i32);
-                check_rda_state(conv.as_deref(), ssm.as_deref(), offset, snapshot, prefix)?;
+                check_rda_state(
+                    conv.as_deref(),
+                    ssm.as_deref(),
+                    offset,
+                    snapshot,
+                    prefix,
+                    family,
+                )?;
                 // Validated before assigning, so a failure leaves the fresh
                 // state untouched and the scheduler prefills cold.
                 state.conv = conv;
@@ -81,7 +95,7 @@ impl Raon1MiniLayerCache {
                 Ok(())
             }
             Raon1MiniLayerCache::Attn(cache) => {
-                kv_snapshot::restore_standard(cache, snapshot, prefix, NAMES)
+                kv_snapshot::restore_standard(cache, snapshot, prefix, names(family))
             }
         }
     }
@@ -98,8 +112,9 @@ fn check_rda_state(
     offset: i32,
     snapshot: &ModelStateSnapshot,
     prefix: &str,
+    family: RaonFamily,
 ) -> Result<(), String> {
-    let fail = |what: String| Err(format!("Raon-1 mini restore {prefix}: {what}"));
+    let fail = |what: String| Err(format!("{} restore {prefix}: {what}", family.name()));
     let (conv, ssm) = match (conv, ssm) {
         (Some(conv), Some(ssm)) => (conv, ssm),
         (None, None) if snapshot.token_len() == 0 => return Ok(()),
@@ -143,8 +158,9 @@ fn check_rda_state(
 pub(super) fn snapshot_layers(
     layers: &[Raon1MiniLayerCache],
     token_len: usize,
+    family: RaonFamily,
 ) -> Result<ModelStateSnapshot, String> {
-    let mut snapshot = ModelStateSnapshot::new(FAMILY, token_len);
+    let mut snapshot = ModelStateSnapshot::new(family_tag(family), token_len);
     for (idx, layer) in layers.iter().enumerate() {
         // The state must hold exactly the tokens the snapshot is keyed by. A
         // DFlash2 burst runs on its own caches and leaves the sequence's
@@ -155,7 +171,7 @@ pub(super) fn snapshot_layers(
                 layer.offset()
             ));
         }
-        layer.snapshot_into(&mut snapshot, &format!("layer{idx}"))?;
+        layer.snapshot_into(&mut snapshot, &format!("layer{idx}"), family)?;
     }
     Ok(snapshot)
 }
@@ -164,11 +180,13 @@ pub(super) fn snapshot_layers(
 pub(super) fn restore_layers(
     layers: &mut [Raon1MiniLayerCache],
     snapshot: &ModelStateSnapshot,
+    family: RaonFamily,
 ) -> Result<(), String> {
-    if snapshot.family() != FAMILY {
+    if snapshot.family() != family_tag(family) {
         return Err(format!(
-            "cannot restore {} snapshot into Raon-1 mini",
-            snapshot.family()
+            "cannot restore {} snapshot into {}",
+            snapshot.family(),
+            family.name()
         ));
     }
     for (idx, layer) in layers.iter_mut().enumerate() {
@@ -179,11 +197,12 @@ pub(super) fn restore_layers(
             && snapshot.tensor(&format!("layer{idx}.mla.keys")).is_none()
         {
             return Err(format!(
-                "Raon-1 mini restore layer{idx}: snapshot of {} tokens has no latent cache",
+                "{} restore layer{idx}: snapshot of {} tokens has no latent cache",
+                family.name(),
                 snapshot.token_len()
             ));
         }
-        layer.restore_from(snapshot, &format!("layer{idx}"))?;
+        layer.restore_from(snapshot, &format!("layer{idx}"), family)?;
     }
     Ok(())
 }

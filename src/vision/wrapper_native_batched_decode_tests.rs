@@ -390,6 +390,7 @@ fn assert_native_wrapper<M: LanguageModel>(model: &M) {
 
 #[test]
 fn molmo_wrapper_delegates_native_batched_decode_to_text_tower() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = MolmoVLModel {
         text_model: tiny_molmo_model(),
         vision_tower: tiny_molmo_vision(),
@@ -409,6 +410,7 @@ fn molmo_wrapper_delegates_native_batched_decode_to_text_tower() {
 
 #[test]
 fn molmo2_wrapper_delegates_native_batched_decode_to_text_tower() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = Molmo2VLModel {
         text_model: tiny_molmo2_model(),
         vision_tower: tiny_molmo2_vision(),
@@ -421,6 +423,7 @@ fn molmo2_wrapper_delegates_native_batched_decode_to_text_tower() {
 
 #[test]
 fn molmo_point_wrapper_delegates_native_batched_decode_to_text_tower() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (vision_model, connector, point_predictor, build_vit_embedding) = tiny_molmo_point_parts();
     let model = MolmoPointVLModel {
         language_model: tiny_molmo_point_language_model(),
@@ -449,6 +452,7 @@ fn molmo_point_wrapper_delegates_native_batched_decode_to_text_tower() {
 
 #[test]
 fn moondream2_wrapper_delegates_native_batched_decode_to_text_tower() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = Moondream2VLModel {
         text_model: tiny_moondream2_model(),
         vision_tower: tiny_moondream_vision(),
@@ -461,6 +465,7 @@ fn moondream2_wrapper_delegates_native_batched_decode_to_text_tower() {
 
 #[test]
 fn moondream3_wrapper_delegates_native_batched_decode_to_text_tower() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = Moondream3VLModel {
         text_model: tiny_moondream3_model(),
         vision_tower: tiny_moondream_vision(),
@@ -472,6 +477,7 @@ fn moondream3_wrapper_delegates_native_batched_decode_to_text_tower() {
 
 #[test]
 fn jina_vlm_wrapper_delegates_native_batched_decode_to_text_tower() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (_, vision_model) = crate::vision::encoders::jina_vlm::tests::build_tiny_vision_model();
     let model = JinaVlmModel {
         text_model: tiny_jina_vlm_text_model(),
@@ -498,6 +504,7 @@ fn tiny_dots_ocr_wrapper() -> DotsOcrVlModel {
 
 #[test]
 fn dots_ocr_wrapper_delegates_native_batched_decode_to_text_tower() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_native_wrapper(&tiny_dots_ocr_wrapper());
 }
 
@@ -514,6 +521,7 @@ fn tiny_minicpmo_wrapper() -> MiniCPMOVLModel {
 
 #[test]
 fn minicpmo_wrapper_delegates_native_batched_decode_to_text_tower() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_native_wrapper(&tiny_minicpmo_wrapper());
 }
 

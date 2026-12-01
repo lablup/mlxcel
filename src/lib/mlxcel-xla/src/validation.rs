@@ -132,6 +132,9 @@ pub(crate) struct ArchFixture {
     pub arch: &'static str,
     /// The model's `config.json` text (`include_str!` of the committed asset).
     pub config_json: &'static str,
+    /// Emit with the packed MoE expert bank (issue #3585). The loader sets
+    /// `Config::packed_experts`, not `config.json`, so a fixture states it.
+    pub packed_experts: bool,
     /// The golden graphs this architecture pins.
     pub graphs: &'static [GraphFixture],
 }
@@ -146,12 +149,25 @@ impl ArchFixture {
     /// # Errors
     /// Returns the config-parse error if `config_json` is not a supported arch.
     pub fn emit_all(&self) -> Result<Vec<(&'static str, String)>, String> {
-        let cfg =
-            Config::from_json_str(self.config_json).map_err(|e| format!("{}: {e}", self.arch))?;
+        let cfg = self.config()?;
         self.graphs
             .iter()
             .map(|g| Ok((g.golden_name, g.kind.emit(&cfg)?)))
             .collect()
+    }
+}
+
+impl ArchFixture {
+    /// The fixture's emitter config: its parsed `config.json` plus the
+    /// loader-owned packed expert-bank flag.
+    ///
+    /// # Errors
+    /// Returns the config-parse error if `config_json` is not a supported arch.
+    pub fn config(&self) -> Result<Config, String> {
+        let mut cfg =
+            Config::from_json_str(self.config_json).map_err(|e| format!("{}: {e}", self.arch))?;
+        cfg.packed_experts = self.packed_experts;
+        Ok(cfg)
     }
 }
 
@@ -282,7 +298,7 @@ fn ambient_precision_is_default() -> Result<(), String> {
 /// frozen at, or if `config.json` does not parse to a supported architecture.
 pub(crate) fn check_arch(fx: &ArchFixture) -> Result<ArchReport, String> {
     ambient_precision_is_default()?;
-    let cfg = Config::from_json_str(fx.config_json).map_err(|e| format!("{}: {e}", fx.arch))?;
+    let cfg = fx.config()?;
     let graphs = fx
         .graphs
         .iter()
@@ -332,6 +348,7 @@ fn first_line_diff(golden: &str, emitted: &str) -> Option<LineDiff> {
 pub(crate) static LLAMA_3_2_1B: ArchFixture = ArchFixture {
     arch: "llama-3.2-1b",
     config_json: include_str!("../assets/llama-3.2-1b/config.json"),
+    packed_experts: false,
     graphs: &[
         GraphFixture {
             kind: GraphKind::Prefill { sample: true },
@@ -380,6 +397,7 @@ pub(crate) static LLAMA_3_2_1B: ArchFixture = ArchFixture {
 pub(crate) static QWEN2_MOE_TINY: ArchFixture = ArchFixture {
     arch: "qwen2-moe-tiny",
     config_json: include_str!("../assets/qwen2-moe-tiny/config.json"),
+    packed_experts: false,
     graphs: &[
         GraphFixture {
             kind: GraphKind::Prefill { sample: true },
@@ -423,6 +441,7 @@ pub(crate) static QWEN2_MOE_TINY: ArchFixture = ArchFixture {
 pub(crate) static QWEN3_MOE_TINY: ArchFixture = ArchFixture {
     arch: "qwen3-moe-tiny",
     config_json: include_str!("../assets/qwen3-moe-tiny/config.json"),
+    packed_experts: false,
     graphs: &[
         GraphFixture {
             kind: GraphKind::Prefill { sample: true },
@@ -460,6 +479,7 @@ pub(crate) static QWEN3_MOE_TINY: ArchFixture = ArchFixture {
 pub(crate) static OLMOE_TINY: ArchFixture = ArchFixture {
     arch: "olmoe-tiny",
     config_json: include_str!("../assets/olmoe-tiny/config.json"),
+    packed_experts: false,
     graphs: &[
         GraphFixture {
             kind: GraphKind::Prefill { sample: true },
@@ -496,6 +516,7 @@ pub(crate) static OLMOE_TINY: ArchFixture = ArchFixture {
 pub(crate) static MAMBA_TINY: ArchFixture = ArchFixture {
     arch: "mamba-tiny",
     config_json: include_str!("../assets/mamba-tiny/config.json"),
+    packed_experts: false,
     graphs: &[GraphFixture {
         kind: GraphKind::Decode { sample: false },
         golden_name: "decode.mlir",
@@ -518,6 +539,7 @@ macro_rules! dense_fixture {
         pub(crate) static $ident: ArchFixture = ArchFixture {
             arch: $arch,
             config_json: include_str!(concat!("../assets/", $arch, "/config.json")),
+            packed_experts: false,
             graphs: &[
                 GraphFixture {
                     kind: GraphKind::Decode { sample: $sample },
@@ -559,12 +581,87 @@ dense_fixture!(INTERNLM3, "internlm3", true);
 // and the `num_layers` / `layer_norm_epsilon` alternate config fields.
 dense_fixture!(EXAONE, "exaone", true);
 
+/// The packed MoE expert bank (issue #3585) on a quantized synthetic config:
+/// `qwen2-moe-packed-tiny` with the loader's `packed_experts` flag set, so each routed and
+/// shared-expert projection is the raw affine triple dequantized in the graph.
+/// The decode graphs gather only the selected experts; prefill keeps the
+/// chunked masked-dense combine. The f32-bank fixtures above pin the same
+/// families with the flag off.
+pub(crate) static QWEN2_MOE_PACKED_TINY: ArchFixture = ArchFixture {
+    arch: "qwen2-moe-packed-tiny",
+    config_json: include_str!("../assets/qwen2-moe-packed-tiny/config.json"),
+    packed_experts: true,
+    graphs: &[
+        GraphFixture {
+            kind: GraphKind::Decode { sample: true },
+            golden_name: "decode.mlir",
+            golden: include_str!("../assets/qwen2-moe-packed-tiny/decode.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: true },
+            golden_name: "prefill.mlir",
+            golden: include_str!("../assets/qwen2-moe-packed-tiny/prefill.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: false },
+            golden_name: "prefill_logits.mlir",
+            golden: include_str!("../assets/qwen2-moe-packed-tiny/prefill_logits.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::DecodeRagged {
+                b_max: 4,
+                sample: false,
+            },
+            golden_name: "decode_ragged_logits_b4.mlir",
+            golden: include_str!("../assets/qwen2-moe-packed-tiny/decode_ragged_logits_b4.mlir"),
+        },
+    ],
+};
+
+/// The packed MoE expert bank (issue #3585) on a quantized synthetic config:
+/// `nemotron-h-packed-tiny` with the loader's `packed_experts` flag set, so each routed and
+/// shared-expert projection is the raw affine triple dequantized in the graph.
+/// The decode graphs gather only the selected experts; prefill keeps the
+/// chunked masked-dense combine. The f32-bank fixtures above pin the same
+/// families with the flag off.
+pub(crate) static NEMOTRON_H_PACKED_TINY: ArchFixture = ArchFixture {
+    arch: "nemotron-h-packed-tiny",
+    config_json: include_str!("../assets/nemotron-h-packed-tiny/config.json"),
+    packed_experts: true,
+    graphs: &[
+        GraphFixture {
+            kind: GraphKind::Decode { sample: true },
+            golden_name: "decode.mlir",
+            golden: include_str!("../assets/nemotron-h-packed-tiny/decode.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: true },
+            golden_name: "prefill.mlir",
+            golden: include_str!("../assets/nemotron-h-packed-tiny/prefill.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: false },
+            golden_name: "prefill_logits.mlir",
+            golden: include_str!("../assets/nemotron-h-packed-tiny/prefill_logits.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::DecodeRagged {
+                b_max: 4,
+                sample: false,
+            },
+            golden_name: "decode_ragged_logits_b4.mlir",
+            golden: include_str!("../assets/nemotron-h-packed-tiny/decode_ragged_logits_b4.mlir"),
+        },
+    ],
+};
+
 /// Every registered structural fixture. Append a family here to add it to the
 /// byte-exact gate; see the module docs for the freeze workflow. The MoE fixtures
 /// (issues #500 / #501) ride the same byte-exact gate as the dense families.
 pub(crate) static NEMOTRON_H: ArchFixture = ArchFixture {
     arch: "nemotron_h",
     config_json: include_str!("../assets/nemotron_h/config.json"),
+    packed_experts: false,
     graphs: &[
         GraphFixture {
             kind: GraphKind::Decode { sample: true },
@@ -595,6 +692,7 @@ pub(crate) static NEMOTRON_H: ArchFixture = ArchFixture {
 pub(crate) static FALCON_H1: ArchFixture = ArchFixture {
     arch: "falcon_h1",
     config_json: include_str!("../assets/falcon_h1/config.json"),
+    packed_experts: false,
     graphs: &[
         GraphFixture {
             kind: GraphKind::Decode { sample: true },
@@ -625,6 +723,7 @@ pub(crate) static FALCON_H1: ArchFixture = ArchFixture {
 pub(crate) static PLAMO2: ArchFixture = ArchFixture {
     arch: "plamo2",
     config_json: include_str!("../assets/plamo2/config.json"),
+    packed_experts: false,
     graphs: &[
         GraphFixture {
             kind: GraphKind::Decode { sample: true },
@@ -652,6 +751,40 @@ pub(crate) static PLAMO2: ArchFixture = ArchFixture {
     ],
 };
 
+/// RecurrentGemma (Griffin, synthetic tiny, issue #3356): RG-LRU recurrent blocks
+/// interleaved with local sliding-window attention, the gated GELU MLP, the
+/// compacted attention-only KV cache, and the `rglru_h` / `rglru_conv` state ABI.
+pub(crate) static RECURRENT_GEMMA: ArchFixture = ArchFixture {
+    arch: "recurrent_gemma",
+    config_json: include_str!("../assets/recurrent_gemma/config.json"),
+    packed_experts: false,
+    graphs: &[
+        GraphFixture {
+            kind: GraphKind::Decode { sample: true },
+            golden_name: "decode.mlir",
+            golden: include_str!("../assets/recurrent_gemma/decode.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: true },
+            golden_name: "prefill.mlir",
+            golden: include_str!("../assets/recurrent_gemma/prefill.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: false },
+            golden_name: "prefill_logits.mlir",
+            golden: include_str!("../assets/recurrent_gemma/prefill_logits.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::DecodeRagged {
+                b_max: 4,
+                sample: false,
+            },
+            golden_name: "decode_ragged_logits_b4.mlir",
+            golden: include_str!("../assets/recurrent_gemma/decode_ragged_logits_b4.mlir"),
+        },
+    ],
+};
+
 /// Jamba (synthetic tiny, issue #3349): Mamba1 with learned dt/B/C RMSNorms,
 /// attention without RoPE, and dense and softmax-routed MoE FFNs, one block of
 /// each Mamba1/attention by dense/MoE combination. The weights and HF parity
@@ -659,6 +792,7 @@ pub(crate) static PLAMO2: ArchFixture = ArchFixture {
 pub(crate) static JAMBA: ArchFixture = ArchFixture {
     arch: "jamba",
     config_json: include_str!("../assets/jamba/config.json"),
+    packed_experts: false,
     graphs: &[
         GraphFixture {
             kind: GraphKind::Decode { sample: true },
@@ -681,11 +815,80 @@ pub(crate) static JAMBA: ArchFixture = ArchFixture {
     ],
 };
 
+/// RWKV7 (synthetic tiny, issue #3355): the WKV7 chunked scan, the three
+/// threaded state tensors (`wkv_s`, `shift_attn`, `shift_ffn`), the layer-0
+/// pre-norm and value residual, and the token-shifted relu^2 channel mix. The
+/// numeric evidence is the float64 reference in `spike/openxla/rwkv7_oracle.py`
+/// and the MLX eager 40-token oracle on the real checkpoint.
+pub(crate) static RWKV7: ArchFixture = ArchFixture {
+    arch: "rwkv7",
+    config_json: include_str!("../assets/rwkv7/config.json"),
+    packed_experts: false,
+    graphs: &[
+        GraphFixture {
+            kind: GraphKind::Decode { sample: true },
+            golden_name: "decode.mlir",
+            golden: include_str!("../assets/rwkv7/decode.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: true },
+            golden_name: "prefill.mlir",
+            golden: include_str!("../assets/rwkv7/prefill.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::DecodeRagged {
+                b_max: 4,
+                sample: false,
+            },
+            golden_name: "decode_ragged_logits_b4.mlir",
+            golden: include_str!("../assets/rwkv7/decode_ragged_logits_b4.mlir"),
+        },
+    ],
+};
+
+/// Kimi-Linear (synthetic tiny, issue #3354): three KDA (per-channel gated delta
+/// rule) layers and one MLA layer, each with a sigmoid-routed 8-expert top-2 MoE.
+/// The checkpoint and MLX-eager oracle live in
+/// `spike/openxla/kimi_linear_reference/`.
+pub(crate) static KIMI_LINEAR: ArchFixture = ArchFixture {
+    arch: "kimi_linear",
+    config_json: include_str!("../assets/kimi_linear/config.json"),
+    packed_experts: false,
+    graphs: &[
+        GraphFixture {
+            kind: GraphKind::Decode { sample: true },
+            golden_name: "decode.mlir",
+            golden: include_str!("../assets/kimi_linear/decode.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: true },
+            golden_name: "prefill.mlir",
+            golden: include_str!("../assets/kimi_linear/prefill.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: false },
+            golden_name: "prefill_logits.mlir",
+            golden: include_str!("../assets/kimi_linear/prefill_logits.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::DecodeRagged {
+                b_max: 4,
+                sample: false,
+            },
+            golden_name: "decode_ragged_logits_b4.mlir",
+            golden: include_str!("../assets/kimi_linear/decode_ragged_logits_b4.mlir"),
+        },
+    ],
+};
+
 pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &NEMOTRON_H,
     &FALCON_H1,
     &PLAMO2,
+    &RECURRENT_GEMMA,
     &JAMBA,
+    &RWKV7,
+    &KIMI_LINEAR,
     &LLAMA_3_2_1B,
     &COHERE,
     &COHERE2,
@@ -702,6 +905,8 @@ pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &QWEN3_MOE_TINY,
     &OLMOE_TINY,
     &MAMBA_TINY,
+    &QWEN2_MOE_PACKED_TINY,
+    &NEMOTRON_H_PACKED_TINY,
 ];
 
 /// A golden-less structural fixture (issue #497): a small synthetic `config.json`
@@ -802,6 +1007,55 @@ pub(crate) static STRUCTURAL_FAMILIES: &[StructuralFixture] = &[
             "sliding_window_pattern":4,"tie_word_embeddings":false}"#,
         must_contain: &["['q_norm']", "['post_ff_ln']", "params['lm_head']"],
         must_not_contain: &["['in_ln']", "['pre_ff_ln']"],
+    },
+    // Qwen3-Next (issue #3353): three GatedDeltaNet layers plus one gated full
+    // attention layer, softmax MoE on the even layers, and a gated shared expert.
+    // The fused `in_proj_qkvz` / `in_proj_ba` layout exercises the per-head
+    // unwrap; `delta_s` / `delta_conv` are the threaded state.
+    StructuralFixture {
+        arch: "qwen3_next",
+        config_json: r#"{"model_type":"qwen3_next","hidden_size":8,"num_hidden_layers":4,
+            "intermediate_size":16,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":4,
+            "vocab_size":12,"rms_norm_eps":1e-6,
+            "rope_parameters":{"rope_theta":10000.0,"partial_rotary_factor":0.5},
+            "layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],
+            "linear_num_key_heads":1,"linear_num_value_heads":2,"linear_key_head_dim":4,
+            "linear_value_head_dim":4,"linear_conv_kernel_dim":4,"num_experts":4,
+            "num_experts_per_tok":2,"decoder_sparse_step":2,"moe_intermediate_size":8,
+            "shared_expert_intermediate_size":8,"norm_topk_prob":true,"tie_word_embeddings":true}"#,
+        must_contain: &[
+            "in_proj_qkvz",
+            "in_proj_ba",
+            "delta_s",
+            "delta_conv",
+            "['q_norm']",
+            "shared_expert_gate",
+        ],
+        must_not_contain: &["in_proj_z", "in_proj_a"],
+    },
+    // Qwen3.5 text (issue #3353): the same hybrid with the separate projection
+    // layout, nested under a VLM wrapper. The vision tower is ignored.
+    StructuralFixture {
+        arch: "qwen3_5",
+        config_json: r#"{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text",
+            "hidden_size":8,"num_hidden_layers":4,"intermediate_size":16,
+            "num_attention_heads":2,"num_key_value_heads":1,"head_dim":4,"vocab_size":12,
+            "rms_norm_eps":1e-6,
+            "rope_parameters":{"rope_theta":10000.0,"partial_rotary_factor":0.5},
+            "layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],
+            "linear_num_key_heads":1,"linear_num_value_heads":2,"linear_key_head_dim":4,
+            "linear_value_head_dim":4,"linear_conv_kernel_dim":4,"tie_word_embeddings":true},
+            "tie_word_embeddings":true}"#,
+        must_contain: &[
+            "in_proj_qkv",
+            "in_proj_z",
+            "in_proj_b",
+            "in_proj_a",
+            "delta_s",
+            "delta_conv",
+            "['q_norm']",
+        ],
+        must_not_contain: &["in_proj_qkvz", "in_proj_ba"],
     },
 ];
 
@@ -913,6 +1167,7 @@ mod tests {
         let drifted = ArchFixture {
             arch: "llama-3.2-1b (drift check)",
             config_json: include_str!("../assets/llama-3.2-1b/config.json"),
+            packed_experts: false,
             graphs: &DRIFT_GRAPHS,
         };
         let report = check_arch(&drifted).expect("config parses");

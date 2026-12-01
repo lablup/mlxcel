@@ -1,0 +1,19 @@
+{
+  "gate": "scalar",
+  "mode": "prefill",
+  "rows": 250,
+  "real_len": 197,
+  "tolerance": 5e-05,
+  "references": {
+    "hf-chunked": {
+      "o_max_abs": 5.066394805908203e-07,
+      "s_max_abs": 1.7881393432617188e-07
+    },
+    "hf-recurrent": {
+      "o_max_abs": 5.066394805908203e-07,
+      "s_max_abs": 1.7881393432617188e-07
+    }
+  },
+  "worst_max_abs": 5.066394805908203e-07,
+  "pass": true
+}

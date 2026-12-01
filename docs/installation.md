@@ -337,7 +337,7 @@ reason above, with the hardware converter added to one translation unit by
 CMake. For each target the `mlxcel` CLI and the
 `mlxcel-server` are published as separate archives (`mlxcel-...` and
 `mlxcel-server-...`, each roughly 347 MB) so a consumer downloads only the one
-it needs. Every published release also ships a CycloneDX SBOM named
+it needs. A third Linux target, x86_64 ROCm, is built on a self-hosted gfx1151 runner for the seven RDNA targets listed under [GPU targets for distributable builds](#gpu-targets-for-distributable-builds) (`mlxcel-linux-x86_64-rocm` and `mlxcel-server-linux-x86_64-rocm`). Those archives carry only `bin/` and a `BUILD_INFO.txt` naming the HIP version and ROCm libraries they were built against: the deployment host needs a ROCm 10 install at `/opt/rocm`, which the binaries find through their RPATH and whose headers the hiprtc JIT compiles against, plus the system OpenBLAS (`libopenblas.so.0`, Debian and Ubuntu package `libopenblas0`) and OpenSSL 3. Only `gfx1151` is run in the release job. Every published release also ships a CycloneDX SBOM named
 `sbom-<version>.cyclonedx.json.gz` for supply-chain transparency and
 vulnerability scanning. Treat other GPU/OS combinations as source builds that
 need local validation.
@@ -1215,8 +1215,10 @@ there.
 
 ### Running
 
-The binaries carry `$ROCM_PATH/lib` as an rpath, so `LD_LIBRARY_PATH` is not
-needed even when the ROCm libraries are not registered with the dynamic loader.
+The binaries carry `$ORIGIN/../lib:$ROCM_PATH/lib` as their runpath, so
+`LD_LIBRARY_PATH` is not needed even when the ROCm libraries are not registered
+with the dynamic loader. To run them from a ROCm runtime other than the one they
+were built against, see [Runtime bundle](#runtime-bundle).
 A GPU run prints `Runtime device: GPU` at startup, and the process appears in
 `rocm-smi --showpids`:
 
@@ -1366,6 +1368,121 @@ own `Backend in-flight` line in `mlxcel inspect` (lablup/mlxcel#2155): with it
 the estimate is above the measured peak for Llama-3.1-8B, Qwen2.5-7B and
 Qwen3-30B-A3B at 640 and 4096 tokens and budgets from 256 to 4096 MiB, where
 the 1.20 headroom factor alone fell short for the dense models.
+
+### Runtime bundle
+
+A Linux ROCm binary does not need ROCm at `/opt/rocm`. It looks for the ROCm
+libraries in this order (lablup/mlxcel#3594):
+
+1. `LD_LIBRARY_PATH`.
+2. `lib/` beside the binary's own directory (`$ORIGIN/../lib`), so a runtime
+   bundle extracted into the binary's prefix is used with no variable set.
+3. `$ROCM_PATH/lib` of the build host (`/opt/rocm/lib` by default). It is
+   always the last entry and is never dropped, so a binary with no bundle
+   anywhere and `LD_LIBRARY_PATH` unset runs against the system ROCm exactly
+   as before.
+
+The search path is a DT_RUNPATH, which the dynamic loader consults after
+`LD_LIBRARY_PATH`; check it with `readelf -d mlxcel | grep RUNPATH`. Each ROCm
+library finds its own dependencies, kernel data and device code relative to its
+file, so a bundle only works when it is complete. At startup the binary checks
+that `libamdhip64`, `librocblas`, `libhipblaslt`, `libhipfft`, `libhiprtc`,
+`libamd_comgr` and `libhsa-runtime64` were all loaded from one directory
+(symlinks resolved). If they were not, for example because a bundle on
+`LD_LIBRARY_PATH` lacks one library and the loader took it from `/opt/rocm`, it
+stops before the first HIP call and prints every library with the directory it
+came from:
+
+```text
+[mlx-rocm] ROCm libraries were loaded from 2 directories; refusing to mix two ROCm installations:
+  libamdhip64.so.7: /srv/mlxcel-rocm/lib
+  librocblas.so.5: /opt/rocm/core-10.1/lib
+  ...
+```
+
+The kernel compiler (hiprtc) takes its headers, in this order, from
+`ROCM_HOME` or `ROCM_PATH` when either is set, then from `include/` beside the
+directory `libamdhip64` was loaded from (the bundle's), then from
+`/opt/rocm/include` as the final fallback. Leave `ROCM_HOME` and `ROCM_PATH`
+unset when running from a bundle; when one of them names different headers
+the binary prints `[mlx-rocm] hiprtc headers: ... ; ignoring ...`.
+
+`scripts/package_linux_rocm_runtime.py` (Python 3, standard library) builds the
+bundle from a ROCm SDK. `--rocm-path` defaults to `ROCM_PATH`, else
+`/opt/rocm`; on a TheRock install `/opt/rocm` is a directory of links into
+`/opt/rocm/core-<version>`, which the script follows:
+
+```bash
+python3 scripts/package_linux_rocm_runtime.py --arch gfx1151 --out dist
+```
+
+This writes `dist/mlxcel-rocm-runtime-<version>-linux-x86_64.tar.gz`
+(140 MiB, 574 MiB extracted, for `gfx1151` with ROCm 10.1.0). Pass `--arch` once per GPU target the binary was built
+for; the seven targets of the release build (`gfx1100`, `gfx1101`, `gfx1102`,
+`gfx1150`, `gfx1151`, `gfx1200`, `gfx1201`) give 591 MiB (1.1 GiB extracted). The bundle
+keeps the SDK layout:
+
+- `lib/` holds the shared objects `mlxcel` loads (`libamdhip64`,
+  `libhsa-runtime64`, `libhsa-amd-aqlprofile64`, `libamd_comgr`, `libhiprtc`,
+  `libhiprtc-builtins`, `librocblas`, `libhipblaslt`, `librocroller`,
+  `liborigami`, `libhipfft`, `librocfft`, `librocm_kpack`,
+  `librocprofiler-register`, `libroctx64`) with their soname links,
+  `lib/llvm/lib/` the `libLLVM` and `libclang-cpp` that comgr links,
+  `lib/rocm_sysdeps/lib/` ROCm's private `libdrm`, `libelf`, `libnuma`, zlib,
+  zstd, xz and bzip2, `lib/llvm/amdgcn/bitcode/` the device libraries, and
+  `lib/rocblas/library/` and `lib/hipblaslt/library/` the kernel data reduced
+  to the requested targets.
+- `.kpack/` holds the rocBLAS, hipBLASLt and rocFFT device code for those
+  targets.
+- `include/hip/` holds the headers the kernel compiler needs.
+- `licenses/` holds the SDK license files of the shipped components.
+
+On `gfx1151` with ROCm 10.1.0, a `mlxcel generate` with an empty kernel cache
+and `/opt/rocm` hidden loaded every ROCm object from the bundle in both layouts
+below. That comgr build carries its device libraries inside itself (the run
+passed with `lib/llvm/amdgcn` removed, and failed on `hip/hip_runtime.h` with
+`include/` removed), and hiprtc did not open `libhiprtc-builtins`; both are
+shipped anyway for ROCm releases that need them.
+
+The script fails when the SDK lacks any of these, or has no kernel data for a
+requested target, so a library renamed in a later ROCm release is caught when
+packaging. System libraries stay host dependencies: OpenBLAS, OpenSSL,
+`libstdc++` and glibc, and the `amdgpu` kernel driver with access to
+`/dev/kfd` and `/dev/dri` (the `video` and `render` groups).
+
+Two layouts work:
+
+- One application folder. `--add-binary` (repeatable) copies the binaries into
+  the bundle's `bin/`, and `--stage-dir <empty dir>` writes the tree instead of
+  an archive. `bin/mlxcel` then finds `lib/` through `$ORIGIN/../lib`:
+
+  ```bash
+  python3 scripts/package_linux_rocm_runtime.py --arch gfx1151 \
+      --stage-dir dist/mlxcel \
+      --add-binary target/release/mlxcel --add-binary target/release/mlxcel-server
+  dist/mlxcel/bin/mlxcel generate -m models/qwen3-0.6b-4bit -p "Hello" -n 32
+  ```
+
+- The runtime in a directory of its own, chosen by a launcher. Point
+  `LD_LIBRARY_PATH` at the extracted `lib/` and keep the binaries anywhere:
+
+  ```bash
+  tar -xzf dist/mlxcel-rocm-runtime-10.1.0-linux-x86_64.tar.gz -C /srv
+  LD_LIBRARY_PATH=/srv/mlxcel-rocm-runtime-10.1.0-linux-x86_64/lib \
+      ./mlxcel generate -m models/qwen3-0.6b-4bit -p "Hello" -n 32
+  ```
+
+The bundle directory and everything above it must be writable only by trusted
+accounts: its shared objects run in the mlxcel process and its headers and
+bitcode are compiled into GPU kernels. `scripts/ci/rocm_smoke.sh` runs its GPU
+assertions against a bundled binary when `MLXCEL_ROCM_SMOKE_BIN` names it; it
+then skips the build and leaves `LD_LIBRARY_PATH` as the caller set it. The
+release workflow publishes binaries only, not the bundle.
+
+The bundle covers the `rocm` build. A build with the IREE HIP backend
+(`IREE_ROCM_HOME`, `xla-iree`) finds `libamdhip64.so` in the bundle too, but
+IREE also opens `librccl.so`, which the bundle does not ship, so such a process
+takes RCCL and its dependencies from `/opt/rocm` when it exists.
 
 ### Current status
 

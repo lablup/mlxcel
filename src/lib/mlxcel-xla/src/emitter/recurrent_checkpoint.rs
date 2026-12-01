@@ -253,6 +253,47 @@ impl Config {
     /// Check every SSM dim against the checkpoint in `model_dir` (a no-op for
     /// a config without recurrent state). Called by [`Config::from_json`].
     pub(crate) fn validate_recurrent_checkpoint(&self, model_dir: &Path) -> Result<(), String> {
+        // RWKV7 has no `SsmConfig`; its own reader checks every tensor it takes
+        // (issue #3355).
+        if self.rwkv7.is_some() {
+            if self.weight_scheme != WeightScheme::Rwkv7 || !self.has_recurrent_state() {
+                return Err(format!(
+                    "an RWKV7 recurrent config cannot use the {:?} weight scheme",
+                    self.weight_scheme
+                ));
+            }
+            let mut shapes = HashMap::new();
+            for file in checkpoint_files(model_dir)? {
+                shapes.extend(header_shapes(&file)?);
+            }
+            return super::rwkv7_config::validate_checkpoint(self, &shapes);
+        }
+        if self.rglru.is_some() {
+            if !self.has_recurrent_state() {
+                return Ok(());
+            }
+            let mut shapes = HashMap::new();
+            for file in checkpoint_files(model_dir)? {
+                shapes.extend(header_shapes(&file)?);
+            }
+            return super::recurrent_gemma_checkpoint::validate_checkpoint(self, &shapes);
+        }
+        // Kimi-Linear has its own KDA + MLA + MoE tensor list (issue #3354).
+        // Check it before the generic delta-rule branch below, whose
+        // `validate_delta_checkpoint` rejects every weight scheme other than
+        // Llama / Qwen35 and would otherwise mis-handle a KimiLinear config.
+        if self.weight_scheme == WeightScheme::KimiLinear {
+            let mut shapes = HashMap::new();
+            for file in checkpoint_files(model_dir)? {
+                shapes.extend(header_shapes(&file)?);
+            }
+            return super::kimi_linear_config::validate_checkpoint(self, &shapes);
+        }
+        // A GatedDeltaNet hybrid (Qwen3-Next / Qwen3.5) has its own tensor
+        // contract (issue #3353).
+        if self.delta.is_some() && self.has_recurrent_state() {
+            return self.validate_delta_checkpoint(model_dir);
+        }
         let Some(ssm) = self.ssm.as_ref().filter(|_| self.has_recurrent_state()) else {
             return Ok(());
         };
@@ -532,6 +573,126 @@ impl Config {
                 SsmKind::Plamo2 { .. } => {
                     unreachable!("PLaMo 2 checkpoints are checked by plamo2_config")
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check a GatedDeltaNet hybrid's dims against its checkpoint (issue #3353).
+    ///
+    /// The state `delta_s [Hv, Dk, Dv]` and conv tail `[K-1, conv_dim]` are
+    /// allocated from the config alone, so they are bounded by the layer's
+    /// projections here; the mixer and attention tensor shapes are checked so a
+    /// config/checkpoint mismatch fails before a graph is emitted.
+    fn validate_delta_checkpoint(&self, model_dir: &Path) -> Result<(), String> {
+        let delta = self
+            .delta
+            .as_ref()
+            .expect("a delta config carries a DeltaConfig");
+        if !matches!(
+            self.weight_scheme,
+            WeightScheme::Llama | WeightScheme::Qwen35
+        ) {
+            return Err(format!(
+                "a Qwen3-Next/Qwen3.5 delta config cannot use the {:?} weight scheme",
+                self.weight_scheme
+            ));
+        }
+        let mut shapes = HashMap::new();
+        for file in checkpoint_files(model_dir)? {
+            shapes.extend(header_shapes(&file)?);
+        }
+        let scheme = crate::weight_names::scheme_names(self.weight_scheme);
+        let li = (0..self.n_layers)
+            .find(|&i| self.layer_mixer(i) == super::recurrent_config::MixerKind::GatedDelta)
+            .ok_or("a delta config declares no linear_attention layer")?;
+        let p = format!("{}{li}.", scheme.layer_stem);
+        let m = format!("{p}linear_attn.");
+        let h = self.hidden;
+        let (key_dim, value_dim, conv_dim) = (delta.key_dim(), delta.value_dim(), delta.conv_dim());
+        let quant = self.quantization;
+        let shape = |name: &str| -> Result<&Vec<usize>, String> {
+            shapes
+                .get(name)
+                .ok_or_else(|| format!("checkpoint has no tensor {name}"))
+        };
+        let expect = |name: &str, ok: bool, want: String| -> Result<(), String> {
+            if ok {
+                Ok(())
+            } else {
+                Err(format!(
+                    "checkpoint tensor {name} has shape {:?}, config.json implies {want}",
+                    shapes.get(name)
+                ))
+            }
+        };
+        let proj = |name: String, out: usize, in_: usize| -> Result<(), String> {
+            let got = shape(&name)?;
+            expect(
+                &name,
+                is_projection(got, out, in_, quant),
+                format!("[{out}, {in_}]"),
+            )
+        };
+        if self.delta_fused_proj {
+            proj(
+                format!("{m}in_proj_qkvz.weight"),
+                2 * key_dim + 2 * value_dim,
+                h,
+            )?;
+            proj(format!("{m}in_proj_ba.weight"), 2 * delta.n_v_heads, h)?;
+        } else {
+            proj(format!("{m}in_proj_qkv.weight"), conv_dim, h)?;
+            proj(format!("{m}in_proj_z.weight"), value_dim, h)?;
+            proj(format!("{m}in_proj_b.weight"), delta.n_v_heads, h)?;
+            proj(format!("{m}in_proj_a.weight"), delta.n_v_heads, h)?;
+        }
+        let conv_name = format!("{m}conv1d.weight");
+        expect(
+            &conv_name,
+            shape(&conv_name)?.as_slice() == [conv_dim, 1, delta.conv_kernel],
+            format!("[{conv_dim}, 1, {}]", delta.conv_kernel),
+        )?;
+        for (name, len) in [
+            (format!("{m}dt_bias"), delta.n_v_heads),
+            (format!("{m}A_log"), delta.n_v_heads),
+            (format!("{m}norm.weight"), delta.head_v_dim),
+        ] {
+            expect(&name, shape(&name)?.as_slice() == [len], format!("[{len}]"))?;
+        }
+        proj(format!("{m}out_proj.weight"), h, value_dim)?;
+        // Bound the per-layer state by the delta input projection.
+        let state = delta
+            .n_v_heads
+            .checked_mul(delta.head_k_dim)
+            .and_then(|n| n.checked_mul(delta.head_v_dim))
+            .and_then(|n| {
+                (delta.conv_kernel - 1)
+                    .checked_mul(conv_dim)
+                    .and_then(|c| n.checked_add(c))
+            });
+        let projection_bound = (2 * key_dim + 2 * value_dim).checked_mul(h);
+        if !matches!((state, projection_bound), (Some(state), Some(bound)) if state <= bound) {
+            return Err(format!(
+                "delta state per layer = {delta:?} exceeds the layer's input projection"
+            ));
+        }
+        // A full-attention layer's projections (the q gate doubles `q_proj`).
+        if let Some(ai) = (0..self.n_layers).find(|&i| self.layer_mixer(i).has_attention()) {
+            let ap = format!("{}{ai}.", scheme.layer_stem);
+            let d = self.head_dim;
+            let q_width = if self.q_gate {
+                2 * self.n_q * d
+            } else {
+                self.n_q * d
+            };
+            proj(format!("{ap}self_attn.q_proj.weight"), q_width, h)?;
+            proj(format!("{ap}self_attn.k_proj.weight"), self.n_kv * d, h)?;
+            proj(format!("{ap}self_attn.v_proj.weight"), self.n_kv * d, h)?;
+            proj(format!("{ap}self_attn.o_proj.weight"), h, self.n_q * d)?;
+            for name in ["q_norm", "k_norm"] {
+                let full = format!("{ap}self_attn.{name}.weight");
+                expect(&full, shape(&full)?.as_slice() == [d], format!("[{d}]"))?;
             }
         }
         Ok(())

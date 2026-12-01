@@ -289,6 +289,7 @@ fn scheduler() -> BatchScheduler {
 
 fn options(max_tokens: usize) -> ServerGenerateOptions {
     ServerGenerateOptions {
+        diffusion: Default::default(),
         n_indent: 0,
         t_max_predict_ms: None,
         reasoning_budget_message: None,
@@ -390,10 +391,22 @@ fn receive_error(rx: &mpsc::Receiver<GenerateEvent>) -> String {
 }
 
 fn muse_state_offsets(sched: &BatchScheduler, seq_id: SequenceId) -> Option<Vec<(bool, i32, i32)>> {
-    match sched.engine.model() {
-        LoadedModel::MuseGlimmerVLM(model) => model.text.sequence_cache_summaries(seq_id),
-        _ => panic!("scheduler test must use Muse Glimmer VLM"),
-    }
+    sched.engine.pool().layer_state(seq_id).map(|state| {
+        state
+            .iter()
+            .map(|layer| match layer {
+                mlxcel_core::cache::LayerState::Kv(cache) => {
+                    (false, cache.offset, cache.live_len())
+                }
+                mlxcel_core::cache::LayerState::Rotating(cache) => (
+                    true,
+                    cache.offset,
+                    cache.offset.min(cache.snapshot_state().max_size),
+                ),
+                other => panic!("unexpected layer state: {}", other.storage_name()),
+            })
+            .collect()
+    })
 }
 
 #[test]
@@ -401,7 +414,7 @@ fn muse_scheduler_admits_text_only_with_model_owned_sequence_state() {
     let mut sched = scheduler();
     assert_eq!(
         sched.engine.model().sequence_state_layout().backend,
-        SequenceStateBackend::ModelOwned
+        SequenceStateBackend::SchedulerOwned
     );
 
     let rx = enqueue(&mut sched, vec![1, 2, 3], Vec::new());

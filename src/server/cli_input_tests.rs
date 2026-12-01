@@ -135,6 +135,8 @@ fn sample_input() -> ServerStartupInput {
         seed: 42,
         repeat_last_n: 64,
         repeat_penalty: 1.1,
+        repeat_penalty_was_set: true,
+        repeat_last_n_was_set: true,
         presence_penalty: 0.2,
         presence_penalty_was_set: true,
         frequency_penalty: 0.3,
@@ -253,6 +255,7 @@ fn sample_input() -> ServerStartupInput {
         surgery_config_path: None,
         // serve-level diffusion knobs (#217 phase 3): engine defaults in tests.
         max_denoising_steps: None,
+        diffusing_interval: 1,
         diffusion_sampler: "entropy-bound".to_string(),
         diffusion_threshold: 0.9,
         rope: crate::cli::rope_args::RopeOverrideArgs::default(),

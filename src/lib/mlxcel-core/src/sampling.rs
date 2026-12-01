@@ -372,6 +372,29 @@ pub fn sample_token_optimized(
     sample_token_optimized_core(logits, config, token_history, None)
 }
 
+/// Sample the first token of each speculative row from its last prefill logits.
+/// Use the original, unpadded prompts for penalties; otherwise keep the fused draw.
+pub fn sample_seed_rows(
+    logits: &MlxArray,
+    sampler: &SamplingConfig,
+    prompts: &[Vec<i32>],
+) -> Vec<i32> {
+    if !sampler.needs_token_history() {
+        let (tokens, _) = sample_token_optimized(logits, sampler, &[]);
+        ffi::eval(&tokens);
+        return crate::drafter::dflash::materialize_argmax_i32_vec(&tokens, prompts.len());
+    }
+    prompts
+        .iter()
+        .enumerate()
+        .map(|(row, prompt)| {
+            let logits = crate::utils::slice_axis(logits, 0, row as i32, row as i32 + 1);
+            let (token, _) = sample_token_optimized(&logits, sampler, prompt);
+            ffi::item_i32(&token)
+        })
+        .collect()
+}
+
 /// Incremental-state variant of [`sample_token_optimized`].
 ///
 /// Sampling behavior is identical, but the repetition and frequency/presence
@@ -762,6 +785,10 @@ fn preprocess_penalty_stages(
     // precedence. -inf composes correctly with downstream penalties:
     //   -inf × k == -inf,  -inf + f == -inf.
     let last_logits = apply_token_bias_stage(last_logits, config);
+
+    // Keep the complete text history, including an actual pad token in the
+    // text. The recorded span is request-local and independent of token values.
+    let token_history = &token_history[config.visual_prefix_len.min(token_history.len())..];
 
     // Synchronize the incremental state to the current history once, before any
     // penalty reads it. No-op when `state` is `None`.
@@ -6542,6 +6569,39 @@ mod tests {
         );
         assert!(!cfg.needs_token_history());
         assert!(config_supports_fused_batch(&cfg));
+    }
+
+    #[test]
+    fn nemotron_parse_visual_prefix_excludes_only_image_positions_from_penalties() {
+        let logits = ffi::from_slice_f32(&[2.0, 2.0, 2.0, 2.0], &[1, 1, 4]);
+        let sampling = SamplingConfig {
+            repetition_penalty: 2.0,
+            visual_prefix_len: 3,
+            ..SamplingConfig::greedy()
+        };
+        // The first three pad IDs stand for visual rows. The second request
+        // also has a genuine pad ID after the end of its visual span.
+        for (history, expected) in [
+            (&[1, 1, 1, 2, 3][..], [2.0, 2.0, 1.0, 1.0]),
+            (&[1, 1, 1, 1, 2, 3][..], [2.0, 1.0, 1.0, 1.0]),
+        ] {
+            let (_, adjusted) = sample_token_optimized(&logits, &sampling, history);
+            assert_eq!(to_vec_f32(&adjusted), expected);
+        }
+    }
+
+    #[test]
+    fn a_visual_prefix_longer_than_the_history_leaves_the_logits_unpenalized() {
+        // The span arrives from the request or a disaggregated peer frame and
+        // is clamped to the history, so an oversized value cannot index past it.
+        let logits = ffi::from_slice_f32(&[2.0, 2.0, 2.0, 2.0], &[1, 1, 4]);
+        let sampling = SamplingConfig {
+            repetition_penalty: 2.0,
+            visual_prefix_len: usize::MAX,
+            ..SamplingConfig::greedy()
+        };
+        let (_, adjusted) = sample_token_optimized(&logits, &sampling, &[1, 2, 3]);
+        assert_eq!(to_vec_f32(&adjusted), [2.0, 2.0, 2.0, 2.0]);
     }
 
     #[test]

@@ -40,6 +40,7 @@ fn mel_slice(m: &MlxArray, start: i32, end: i32) -> UniquePtr<MlxArray> {
 
 #[test]
 fn streamed_encoder_matches_offline_chunked_limited() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Layer stack: per-frame streaming with attention/conv caches equals one
     // offline `chunked_limited` call with right context 0. A left context of
     // 2 makes the attention cache trim on every frame after the third.
@@ -61,6 +62,7 @@ fn streamed_encoder_matches_offline_chunked_limited() {
 
 #[test]
 fn push_of_eight_mel_frames_emits_one_encoder_frame() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The session pattern: the streaming log-mel yields 1 frame for the first
     // 1280-sample push and 8 afterwards; each push must give exactly one
     // encoder frame. The first three frames see an 8-aligned subsampling
@@ -98,6 +100,7 @@ fn push_of_eight_mel_frames_emits_one_encoder_frame() {
 
 #[test]
 fn full_chunks_emit_without_partial_and_final_closes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let enc = encoder();
     let input = mel(16, 16);
     let mut state = ConformerStreamingState::new(&enc, 1, [70, 0]).unwrap();
@@ -120,6 +123,7 @@ fn full_chunks_emit_without_partial_and_final_closes() {
 
 #[test]
 fn streaming_rejects_bad_inputs() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let enc = encoder();
     assert!(ConformerStreamingState::new(&enc, 0, [70, 0]).is_err());
     assert!(ConformerStreamingState::new(&enc, 1, [-1, 0]).is_err());

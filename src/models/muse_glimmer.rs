@@ -14,19 +14,25 @@
 
 //! Muse Glimmer text decoder (`text_config.model_type: "muse_glimmer_text"`).
 //!
-//! The decoder owns a mixed cache layout: sliding layers use rotating caches
-//! and full-attention layers use growing KV caches. Scheduler calls must carry
-//! `SequenceId`s so each row resolves to an isolated model-owned cache vector.
+//! Per-sequence mixed sliding/full cache state is scheduler-owned (ADR 0010,
+//! issue #3325): the pool holds one [`LayerState`] per layer and hands it to
+//! [`LanguageModel::forward_layer_state`].
 
-use crate::models::model_owned::ModelOwnedSequenceState;
-use mlxcel_core::cache::{SequenceId, SequenceStateLayout};
-use mlxcel_core::generate::{LanguageModel, ModelStateSnapshot};
+use crate::models::model_owned::{
+    refuse_scheduler_owned_sequence_id, trim_fallback_layer_state, validate_layer_state_forward,
+};
+use mlxcel_core::cache::{
+    KVCacheMode, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
+    LayerStateSnapshotSpec, SequenceId,
+};
+use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::layers::{KVCache, RotatingKVCache, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+use std::cell::RefCell;
 use std::path::Path;
 
-pub(crate) use super::muse_glimmer_cache::MuseCache;
+pub(crate) use super::muse_glimmer_cache::{MuseCache, MuseLayerCache};
 use super::muse_glimmer_config::inherit_muse_text_quantization;
 pub use super::muse_glimmer_config::{
     DEFAULT_IMAGE_END_TOKEN_ID, DEFAULT_IMAGE_PLACEHOLDER_TOKEN_ID, DEFAULT_IMAGE_START_TOKEN_ID,
@@ -67,18 +73,18 @@ impl MuseGlimmerTextModel {
         caches: &mut [MuseCache],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.forward_rows_with_muse_caches(input_ids, input_embeddings, caches, mask, None)
+        self.forward_rows_with_caches(input_ids, input_embeddings, caches, mask, None)
     }
 
     /// [`Self::forward_with_muse_caches`] projecting every position
     /// (`row == None`) or only position `row` (`[B, 1, vocab]`, the prefill's
     /// sampled row, #3070). The output multiplier and the final softcap apply
     /// to the projected rows only.
-    fn forward_rows_with_muse_caches(
+    fn forward_rows_with_caches<C: MuseLayerCache>(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        caches: &mut [MuseCache],
+        caches: &mut [C],
         mask: Option<&MlxArray>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
@@ -241,9 +247,22 @@ fn get_weight_copy(weights: &WeightMap, name: &str) -> Result<UniquePtr<MlxArray
         .ok_or_else(|| format!("Weight not found: {name}"))
 }
 
+/// Snapshot vocabulary for Muse Glimmer: keeps the `full` / `sliding` segment
+/// names written before scheduler-owned migration so stored snapshots restore
+/// unchanged (issue #3325).
+pub(crate) const MUSE_GLIMMER_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec =
+    LayerStateSnapshotSpec {
+        family: "muse_glimmer",
+        label: "Muse Glimmer",
+        encoding: LayerStateEncoding::Windowed {
+            standard: "full",
+            rotating: "sliding",
+        },
+    };
+
 pub struct MuseGlimmerTextWrapper {
     model: MuseGlimmerTextModel,
-    sequence_state: ModelOwnedSequenceState<MuseCache>,
+    fallback: RefCell<Vec<LayerState>>,
     /// The checkpoint's image and video marker ids, kept so a text-only load
     /// can refuse a prompt that carries them (#2445).
     image_token_id: i32,
@@ -252,13 +271,38 @@ pub struct MuseGlimmerTextWrapper {
 
 impl MuseGlimmerTextWrapper {
     pub fn new(model: MuseGlimmerTextModel) -> Self {
-        let caches = model.make_muse_caches();
+        let fallback = RefCell::new(Self::build_layer_state(&model));
         Self {
             model,
-            sequence_state: ModelOwnedSequenceState::new(caches),
+            fallback,
             image_token_id: DEFAULT_IMAGE_TOKEN_ID,
             video_token_id: DEFAULT_VIDEO_TOKEN_ID,
         }
+    }
+
+    fn layer_kinds_for(model: &MuseGlimmerTextModel) -> Vec<LayerStateKind> {
+        model
+            .layers
+            .iter()
+            .map(|layer| {
+                if layer.use_sliding {
+                    LayerStateKind::sliding(model.sliding_cache_window)
+                } else {
+                    LayerStateKind::Full
+                }
+            })
+            .collect()
+    }
+
+    fn build_layer_state(model: &MuseGlimmerTextModel) -> Vec<LayerState> {
+        Self::layer_kinds_for(model)
+            .into_iter()
+            .map(|kind| LayerState::new(&kind, KVCacheMode::Fp16))
+            .collect()
+    }
+
+    fn reset_fallback(&self) {
+        *self.fallback.borrow_mut() = Self::build_layer_state(&self.model);
     }
 
     /// Replace the default image and video marker ids with the checkpoint's
@@ -278,27 +322,16 @@ impl MuseGlimmerTextWrapper {
         self.video_token_id
     }
 
-    fn with_state(
+    fn forward_fallback(
         &self,
-        seq_id: Option<SequenceId>,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
         mask: Option<&MlxArray>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.model.make_muse_caches(),
-            |state| {
-                self.model.forward_rows_with_muse_caches(
-                    input_ids,
-                    input_embeddings,
-                    state,
-                    mask,
-                    row,
-                )
-            },
-        )
+        let mut state = self.fallback.borrow_mut();
+        self.model
+            .forward_rows_with_caches(input_ids, input_embeddings, &mut state, mask, row)
     }
 
     fn forward_batched_without_sequence_ids(
@@ -314,73 +347,23 @@ impl MuseGlimmerTextWrapper {
         let shape = mlxcel_core::array_shape(input_ids);
         let row_len = if shape.len() >= 2 { shape[1] } else { 1 };
         if b == 1 {
-            return self.with_state(None, input_ids, None, mask, None);
+            return self.forward_fallback(input_ids, None, mask, None);
         }
 
         let token_0 = mlxcel_core::slice(input_ids, &[0, 0], &[1, row_len]);
-        let mut row_caches = self.model.make_muse_caches();
-        let mut result = self
-            .model
-            .forward_with_muse_caches(&token_0, None, &mut row_caches, None);
+        let mut row_caches = Self::build_layer_state(&self.model);
+        let mut result =
+            self.model
+                .forward_rows_with_caches(&token_0, None, &mut row_caches, None, None);
         for i in 1..b {
             let token_i = mlxcel_core::slice(input_ids, &[i as i32, 0], &[i as i32 + 1, row_len]);
-            let mut row_caches = self.model.make_muse_caches();
+            let mut row_caches = Self::build_layer_state(&self.model);
             let logits_i =
                 self.model
-                    .forward_with_muse_caches(&token_i, None, &mut row_caches, None);
+                    .forward_rows_with_caches(&token_i, None, &mut row_caches, None, None);
             result = mlxcel_core::concatenate(&result, &logits_i, 0);
         }
         result
-    }
-
-    fn forward_batched_with_sequence_ids(
-        &self,
-        input_ids: &MlxArray,
-        seq_ids: &[SequenceId],
-        batch_caches: &mut [&mut [KVCache]],
-        mask: Option<&MlxArray>,
-    ) -> UniquePtr<MlxArray> {
-        let b = batch_caches.len();
-        if b == 0 {
-            return mlxcel_core::zeros(&[0, 1, 1], mlxcel_core::dtype::FLOAT32);
-        }
-        if seq_ids.len() != b {
-            tracing::warn!(
-                seq_ids = seq_ids.len(),
-                batch = b,
-                "Muse Glimmer batched decode called with mismatched sequence ids"
-            );
-            return self.forward_batched_without_sequence_ids(input_ids, batch_caches, mask);
-        }
-
-        let shape = mlxcel_core::array_shape(input_ids);
-        let row_len = if shape.len() >= 2 { shape[1] } else { 1 };
-        if b == 1 {
-            return self.with_state(seq_ids.first().copied(), input_ids, None, mask, None);
-        }
-
-        let token_0 = mlxcel_core::slice(input_ids, &[0, 0], &[1, row_len]);
-        let mut result = self.with_state(seq_ids.first().copied(), &token_0, None, None, None);
-        for (i, seq_id) in seq_ids.iter().copied().enumerate().skip(1) {
-            let token_i = mlxcel_core::slice(input_ids, &[i as i32, 0], &[i as i32 + 1, row_len]);
-            let logits_i = self.with_state(Some(seq_id), &token_i, None, None, None);
-            result = mlxcel_core::concatenate(&result, &logits_i, 0);
-        }
-        result
-    }
-
-    #[cfg(test)]
-    pub(crate) fn sequence_cache_summaries(
-        &self,
-        seq_id: SequenceId,
-    ) -> Option<Vec<(bool, i32, i32)>> {
-        self.sequence_state
-            .with_sequence_state_ref(seq_id, |state| {
-                state
-                    .iter()
-                    .map(|cache| (cache.is_sliding(), cache.offset(), cache.live_len()))
-                    .collect()
-            })
     }
 }
 
@@ -391,7 +374,7 @@ impl LanguageModel for MuseGlimmerTextWrapper {
         _caches: &mut [KVCache],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.with_state(None, input_ids, None, mask, None)
+        self.forward_fallback(input_ids, None, mask, None)
     }
 
     fn forward_with_embeddings(
@@ -401,7 +384,7 @@ impl LanguageModel for MuseGlimmerTextWrapper {
         _caches: &mut [KVCache],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.with_state(None, input_ids, input_embeddings, mask, None)
+        self.forward_fallback(input_ids, input_embeddings, mask, None)
     }
 
     fn forward_with_sequence_id(
@@ -411,7 +394,10 @@ impl LanguageModel for MuseGlimmerTextWrapper {
         _caches: &mut [KVCache],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.with_state(seq_id, input_ids, None, mask, None)
+        if let Some(seq_id) = seq_id {
+            refuse_scheduler_owned_sequence_id("Muse Glimmer", seq_id);
+        }
+        self.forward_fallback(input_ids, None, mask, None)
     }
 
     fn forward_with_embeddings_and_sequence_id(
@@ -422,7 +408,10 @@ impl LanguageModel for MuseGlimmerTextWrapper {
         _caches: &mut [KVCache],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.with_state(seq_id, input_ids, input_embeddings, mask, None)
+        if let Some(seq_id) = seq_id {
+            refuse_scheduler_owned_sequence_id("Muse Glimmer", seq_id);
+        }
+        self.forward_fallback(input_ids, input_embeddings, mask, None)
     }
 
     fn last_row_logits(
@@ -434,12 +423,14 @@ impl LanguageModel for MuseGlimmerTextWrapper {
         mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
-        Some(self.with_state(seq_id, input_ids, input_embeddings, mask, Some(last_pos)))
+        if let Some(seq_id) = seq_id {
+            refuse_scheduler_owned_sequence_id("Muse Glimmer", seq_id);
+        }
+        Some(self.forward_fallback(input_ids, input_embeddings, mask, Some(last_pos)))
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
-        self.sequence_state
-            .replace_internal(self.model.make_muse_caches());
+        self.reset_fallback();
         Vec::new()
     }
 
@@ -447,11 +438,63 @@ impl LanguageModel for MuseGlimmerTextWrapper {
         self.model.layers.len()
     }
 
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(Self::layer_kinds_for(&self.model))
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(Self::build_layer_state(&self.model))
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(MUSE_GLIMMER_LAYER_STATE_SNAPSHOT)
+    }
+
+    fn forward_layer_state(
+        &self,
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape =
+            validate_layer_state_forward("Muse Glimmer", self.model.layers.len(), request, rows)?;
+        if let [state] = rows {
+            return Ok(self.model.forward_rows_with_caches(
+                request.input_ids,
+                request.input_embeddings,
+                state,
+                request.mask,
+                request.last_pos,
+            ));
+        }
+        if request.input_embeddings.is_some() || request.last_pos.is_some() {
+            return Err(
+                "Muse Glimmer forward: a multi-row batch takes token ids and returns every position"
+                    .to_string(),
+            );
+        }
+        let mut result: Option<UniquePtr<MlxArray>> = None;
+        for (row_idx, state) in rows.iter_mut().enumerate() {
+            let input = mlxcel_core::slice(
+                request.input_ids,
+                &[row_idx as i32, 0],
+                &[row_idx as i32 + 1, shape[1]],
+            );
+            let logits = self
+                .model
+                .forward_rows_with_caches(&input, None, state, None, None);
+            result = Some(match result {
+                Some(acc) => mlxcel_core::concatenate(&acc, &logits, 0),
+                None => logits,
+            });
+        }
+        result.ok_or_else(|| "Muse Glimmer forward: empty batch".to_string())
+    }
+
     /// No mode table: report the real storage so the server does not fall back to the configured
     /// table (issue #2790). Every layer keeps an FP16 `KVCache` or `RotatingKVCache`.
-    fn kv_cache_storage_modes(&self) -> Option<Vec<Option<mlxcel_core::cache::KVCacheMode>>> {
+    fn kv_cache_storage_modes(&self) -> Option<Vec<Option<KVCacheMode>>> {
         crate::models::model_owned::table_less_storage_modes(self.model.layers.len(), |_| {
-            mlxcel_core::cache::LayerStateKind::Full
+            LayerStateKind::Full
         })
     }
 
@@ -482,22 +525,8 @@ impl LanguageModel for MuseGlimmerTextWrapper {
         Some(self.model.lm_head.clone_shared())
     }
 
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.model.layers.len())
-    }
-
-    fn prepare_sequence_state(&self, seq_id: SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, self.model.make_muse_caches());
-    }
-
-    fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
-    }
-
     fn reset_runtime_state(&self) {
-        self.sequence_state
-            .replace_internal(self.model.make_muse_caches());
+        self.reset_fallback();
     }
 
     fn supports_batching(&self) -> bool {
@@ -505,57 +534,15 @@ impl LanguageModel for MuseGlimmerTextWrapper {
     }
 
     fn supports_padded_prefill(&self) -> bool {
-        false
+        true
+    }
+
+    fn trim_state(&self, seq: Option<SequenceId>, excess: i32) -> Result<(), String> {
+        trim_fallback_layer_state("Muse Glimmer", &self.fallback, seq, excess)
     }
 
     fn supports_snapshot_reuse(&self) -> bool {
         true
-    }
-
-    fn snapshot_sequence_state(
-        &self,
-        seq_id: SequenceId,
-        token_len: usize,
-    ) -> Option<ModelStateSnapshot> {
-        self.sequence_state
-            .with_sequence_state_ref(seq_id, |state| {
-                let mut snapshot = ModelStateSnapshot::new("muse_glimmer", token_len);
-                for (idx, cache) in state.iter().enumerate() {
-                    if let Err(error) = cache.snapshot_into(&mut snapshot, &format!("layer{idx}")) {
-                        tracing::warn!(
-                            error,
-                            layer_idx = idx,
-                            "Muse Glimmer snapshot prompt-cache donation skipped"
-                        );
-                        return None;
-                    }
-                }
-                if snapshot.is_empty() {
-                    None
-                } else {
-                    Some(snapshot)
-                }
-            })
-            .flatten()
-    }
-
-    fn restore_sequence_state(
-        &self,
-        seq_id: SequenceId,
-        snapshot: &ModelStateSnapshot,
-    ) -> Result<(), String> {
-        if snapshot.family() != "muse_glimmer" {
-            return Err(format!(
-                "cannot restore {} snapshot into Muse Glimmer",
-                snapshot.family()
-            ));
-        }
-        let mut state = self.model.make_muse_caches();
-        for (idx, cache) in state.iter_mut().enumerate() {
-            cache.restore_from(snapshot, &format!("layer{idx}"))?;
-        }
-        self.sequence_state.replace_sequence_state(seq_id, state);
-        Ok(())
     }
 
     fn forward_batched(
@@ -574,8 +561,8 @@ impl LanguageModel for MuseGlimmerTextWrapper {
         batch_caches: &mut [&mut [KVCache]],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        if let Some(seq_ids) = seq_ids {
-            return self.forward_batched_with_sequence_ids(input_ids, seq_ids, batch_caches, mask);
+        if let Some(&seq_id) = seq_ids.and_then(|ids| ids.first()) {
+            refuse_scheduler_owned_sequence_id("Muse Glimmer", seq_id);
         }
         self.forward_batched_without_sequence_ids(input_ids, batch_caches, mask)
     }
@@ -583,7 +570,7 @@ impl LanguageModel for MuseGlimmerTextWrapper {
 
 #[cfg(test)]
 #[path = "muse_glimmer_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "muse_glimmer_speculative_tests.rs"]

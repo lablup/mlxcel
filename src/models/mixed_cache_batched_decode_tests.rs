@@ -24,14 +24,14 @@ use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-fn patterned(shape: &[i32], seed: usize) -> UniquePtr<MlxArray> {
+pub(super) fn patterned(shape: &[i32], seed: usize) -> UniquePtr<MlxArray> {
     let len: i32 = shape.iter().product();
     let data: Vec<f32> = (0..len as usize)
         .map(|i| (((i * 37 + seed * 17) % 101) as f32 - 50.0) * 0.003)
         .collect();
     mlxcel_core::from_slice_f32(&data, shape)
 }
-fn dense_weights() -> WeightMap {
+pub(super) fn dense_weights() -> WeightMap {
     let mut weights = WeightMap::new();
     weights.insert("model.embed_tokens.weight".into(), patterned(&[16, 8], 1));
     weights.insert("lm_head.weight".into(), patterned(&[16, 8], 2));
@@ -75,7 +75,7 @@ fn dense_weights() -> WeightMap {
     }
     weights
 }
-fn dense_config() -> serde_json::Value {
+pub(super) fn dense_config() -> serde_json::Value {
     serde_json::json!({"model_type":"test", "hidden_size":8, "num_hidden_layers":2,
         "num_attention_heads":2,"num_key_value_heads":1,"num_attention_groups":1,
         "head_dim":4,"intermediate_size":16,"vocab_size":16,"rms_norm_eps":1e-6,
@@ -141,39 +141,45 @@ pub(super) fn contracts<M: LanguageModel>(
 ) {
     let model = make();
     assert!(model.supports_batching());
-    assert!(!model.supports_padded_prefill());
     assert_eq!(
         model.sequence_state_layout(),
-        mlxcel_core::cache::SequenceStateLayout::model_owned(model.num_layers())
+        mlxcel_core::cache::SequenceStateLayout::scheduler_owned(model.num_layers())
     );
     assert_eq!(model.batched_decode_kind(), BatchedDecodeKind::Native);
     let prompts: &[&[i32]] = &[&[1, 2], &[3, 2, 4, 1], &[2, 5, 1, 3, 4, 6, 2, 1]];
 
-    // The server's default paged override uses shadow blocks to account for
-    // model-owned KV. Every layer must mirror its visible length after prefill;
-    // leaving the table empty bypasses the paged memory budget.
+    // The server's paged override uses shadow blocks to account for
+    // scheduler-owned KV. Every layer must mirror its visible length after
+    // prefill; leaving the table empty bypasses the paged memory budget.
     let mut pool = CachePool::new(1);
     let paged = PagedKvLayout::uniform(model.num_layers(), 4, 4).unwrap();
     let paged_id = pool
         .allocate_with_layout(&model, Some(SequenceStateLayout::paged_kv_cache(paged)))
         .unwrap();
-    model.prepare_sequence_state(paged_id);
     let input = mlxcel_core::from_slice_i32(prompts[2], &[1, prompts[2].len() as i32]);
-    let logits = model.forward_with_sequence_id(
-        &input,
-        Some(paged_id),
-        pool.get_caches_mut(paged_id).unwrap(),
-        None,
-    );
-    mlxcel_core::eval(&logits);
-    model.sync_sequence_storage(paged_id, &mut pool).unwrap();
+    let visible_lens = {
+        let layer_state = pool
+            .layer_state_mut(paged_id)
+            .expect("scheduler-owned sequence carries layer state under paged override");
+        let request = mlxcel_core::cache::LayerStateForward::tokens(&input);
+        let logits = model
+            .forward_layer_state(&request, &mut [layer_state])
+            .expect("layer-state forward succeeds");
+        mlxcel_core::eval(&logits);
+        layer_state
+            .iter()
+            .map(mlxcel_core::cache::LayerState::visible_len)
+            .collect::<Vec<_>>()
+    };
+    pool.sync_paged_state_with_lengths(paged_id, &visible_lens)
+        .unwrap();
     let state = pool.get_paged_state(paged_id).unwrap();
     assert!(
         state.layers.iter().all(|layer| layer.visible_len() > 0),
-        "model-owned paged shadow lengths must track every layer"
+        "scheduler-owned paged shadow lengths must track every layer"
     );
     drop(state);
-    model.release_sequence_state_by_id(paged_id);
+    pool.release(paged_id);
 
     // Public batch validation must fail before a malformed call can append to
     // any live model-owned cache. The multi-token cases exercise the per-row
@@ -311,12 +317,17 @@ pub(super) fn contracts<M: LanguageModel>(
 }
 #[test]
 fn ministral3_native_isolation() {
-    contracts(ministral, |m, id| m.sequence_offsets(id));
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    contracts(
+        || crate::models::pooled_model::Pooled::new(ministral()),
+        |m, id| m.sequence_offsets(id),
+    );
 }
 /// YaRN rope (every released Ministral 3 checkpoint) through the batched
 /// decode path, with an attention factor other than 1.
 #[test]
 fn ministral3_yarn_native_isolation() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     contracts(
         || {
             let mut value = dense_config();
@@ -331,32 +342,49 @@ fn ministral3_yarn_native_isolation() {
                     .and_then(|r| r.yarn_freqs(4))
                     .is_some_and(|(_, mscale)| (mscale - 1.0).abs() > 1e-3)
             );
-            super::ministral3::Ministral3Wrapper::new(
+            crate::models::pooled_model::Pooled::new(super::ministral3::Ministral3Wrapper::new(
                 super::ministral3::Ministral3Model::from_weights(&dense_weights(), &args).unwrap(),
-            )
+            ))
         },
         |m, id| m.sequence_offsets(id),
     );
 }
 #[test]
 fn exaone4_native_isolation() {
-    contracts(exaone, |m, id| m.sequence_offsets(id));
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    contracts(
+        || crate::models::pooled_model::Pooled::new(exaone()),
+        |m, id| m.sequence_offsets(id),
+    );
 }
 #[test]
 fn mellum_native_isolation() {
-    contracts(mellum, |m, id| m.sequence_offsets(id));
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    contracts(
+        || crate::models::pooled_model::Pooled::new(mellum()),
+        |m, id| m.sequence_offsets(id),
+    );
 }
 #[test]
 fn laguna_native_isolation() {
-    contracts(laguna, |m, id| m.sequence_offsets(id));
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    contracts(
+        || crate::models::pooled_model::Pooled::new(laguna()),
+        |m, id| m.sequence_offsets(id),
+    );
 }
 #[test]
 fn step3p5_native_isolation() {
-    contracts(step, |m, id| m.sequence_offsets(id));
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    contracts(
+        || crate::models::pooled_model::Pooled::new(step()),
+        |m, id| m.sequence_offsets(id),
+    );
 }
 
 #[test]
 fn laguna_sinks_and_gate_modes_preserve_batched_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for gate in [
         serde_json::json!(false),
         serde_json::json!("per-head"),
@@ -386,9 +414,9 @@ fn laguna_sinks_and_gate_modes_preserve_batched_rows() {
                         weights.insert(format!("{prefix}.sink"), patterned(&[heads], layer));
                     }
                 }
-                super::laguna::LagunaWrapper::new(
+                crate::models::pooled_model::Pooled::new(super::laguna::LagunaWrapper::new(
                     super::laguna::LagunaModel::from_weights(&weights, &args).unwrap(),
-                )
+                ))
             },
             |m, id| m.sequence_offsets(id),
         );
@@ -396,9 +424,9 @@ fn laguna_sinks_and_gate_modes_preserve_batched_rows() {
 }
 
 #[test]
-#[should_panic(expected = "requires sequence ids")]
+#[should_panic(expected = "needs sequence ids")]
 fn mixed_cache_multirow_without_ids_is_rejected() {
-    let model = ministral();
+    let model = crate::models::pooled_model::Pooled::new(ministral());
     let mut caches = [model.make_caches(), model.make_caches()];
     let mut rows: Vec<_> = caches.iter_mut().map(Vec::as_mut_slice).collect();
     model.forward_batched(
@@ -409,9 +437,9 @@ fn mixed_cache_multirow_without_ids_is_rejected() {
 }
 
 #[test]
-#[should_panic(expected = "missing model-owned sequence state for sequence")]
+#[should_panic(expected = "missing scheduler-owned sequence state for sequence")]
 fn mixed_cache_missing_id_names_the_sequence() {
-    let model = ministral();
+    let model = crate::models::pooled_model::Pooled::new(ministral());
     let mut caches = [model.make_caches(), model.make_caches()];
     let mut rows: Vec<_> = caches.iter_mut().map(Vec::as_mut_slice).collect();
     let ids = [SequenceId::from_raw(800), SequenceId::from_raw(801)];

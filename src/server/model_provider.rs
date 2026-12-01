@@ -54,6 +54,7 @@ impl RequestRuntimeDefaults {
                 sampler,
                 confidence_threshold: live.diffusion_threshold,
                 max_denoising_steps: live.max_denoising_steps,
+                diffusing_interval: live.diffusing_interval,
             },
         }
     }
@@ -398,6 +399,8 @@ pub enum GenerateEvent {
 /// [`Default`] is the "nothing to report" value rather than a zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TokenMeta {
+    /// Full replacement text, not an append-only token.
+    pub diffusion_snapshot: bool,
     /// The id of the token that produced this piece; b10621's per-frame
     /// `tokens` array is exactly `[token_id]`.
     pub token_id: Option<i32>,
@@ -635,6 +638,7 @@ pub struct ModelProvider {
     created_at: i64,
     loaded: Arc<AtomicBool>,
     snapshot_reuse_capable: Arc<AtomicBool>,
+    paged_sliding_capable: Arc<AtomicBool>,
     chat_unavailable: Arc<AtomicBool>,
     batch_metrics: Arc<BatchMetrics>,
     batch_observability: Arc<BatchObservability>,
@@ -1064,7 +1068,7 @@ impl ModelProvider {
             }
             Ok(provider)
         } else {
-            let mut provider = Self::new_with_full_config_and_speculative_dispatch_and_lora(
+            let mut provider = Self::new_with_full_config_and_diffusing_interval(
                 model_path,
                 adapter_path,
                 config.lora_adapters.clone(),
@@ -1105,6 +1109,8 @@ impl ModelProvider {
                     context_shift: config.context_shift,
                     n_keep: config.n_keep,
                 },
+                // forward the opt-in full-size SWA policy (#3257).
+                config.swa_full,
                 // forward the --kv-cache-budget directive to the worker.
                 config.kv_cache_budget,
                 // forward the --kv-admission-watermark fraction (#2088).
@@ -1123,6 +1129,7 @@ impl ModelProvider {
                 speculative_dispatch,
                 // serve-level diffusion knobs (#217 phase 3).
                 config.max_denoising_steps,
+                config.diffusing_interval,
                 config.diffusion_sampler.clone(),
                 config.diffusion_threshold,
                 batch_metrics,
@@ -1216,6 +1223,7 @@ impl ModelProvider {
             created_at: crate::server::clock::unix_seconds_now(),
             loaded: Arc::new(AtomicBool::new(false)),
             snapshot_reuse_capable: Arc::new(AtomicBool::new(false)),
+            paged_sliding_capable: Arc::new(AtomicBool::new(false)),
             chat_unavailable,
             batch_metrics,
             batch_observability,
@@ -1258,6 +1266,8 @@ impl ModelProvider {
         let loaded_clone = loaded.clone();
         let snapshot_reuse_capable = Arc::new(AtomicBool::new(false));
         let snapshot_reuse_capable_clone = snapshot_reuse_capable.clone();
+        let paged_sliding_capable = Arc::new(AtomicBool::new(false));
+        let paged_sliding_capable_clone = paged_sliding_capable.clone();
         let chat_unavailable = Arc::new(AtomicBool::new(false));
         let chat_unavailable_clone = chat_unavailable.clone();
         let single_stream_queue_admission = Arc::new(AtomicBool::new(
@@ -1284,6 +1294,7 @@ impl ModelProvider {
             request_rx,
             loaded_clone,
             snapshot_reuse_capable_clone,
+            paged_sliding_capable_clone,
             chat_unavailable_clone,
             worker_model_id,
             metrics_clone,
@@ -1298,6 +1309,7 @@ impl ModelProvider {
             created_at,
             loaded,
             snapshot_reuse_capable,
+            paged_sliding_capable,
             batch_metrics,
             batch_observability,
             chat_unavailable,
@@ -1347,6 +1359,7 @@ impl ModelProvider {
         let (request_tx, request_rx) = mpsc::channel::<ModelRequest>();
         let loaded = Arc::new(AtomicBool::new(false));
         let snapshot_reuse_capable = Arc::new(AtomicBool::new(false));
+        let paged_sliding_capable = Arc::new(AtomicBool::new(false));
         let single_stream_queue_admission = Arc::new(AtomicBool::new(false));
 
         let worker_handle = model_worker::spawn_xla_model_worker(
@@ -1368,6 +1381,7 @@ impl ModelProvider {
             created_at,
             loaded,
             snapshot_reuse_capable,
+            paged_sliding_capable,
             batch_metrics,
             batch_observability,
             chat_unavailable: Arc::new(AtomicBool::new(false)),
@@ -1557,8 +1571,9 @@ impl ModelProvider {
             false,
             0,
             None,
-            // legacy wrapper: b10621 defaults (shift disabled, keep 0).
+            // legacy wrapper: b10621 defaults (shift disabled, keep 0, swa_full off).
             Default::default(),
+            false,
             kv_cache_budget,
             crate::server::DEFAULT_KV_ADMISSION_WATERMARK,
             enable_vlm_prefix_cache,
@@ -1577,15 +1592,8 @@ impl ModelProvider {
         )
     }
 
-    /// variant that also accepts the resolved
-    /// [`crate::server::SpeculativeDispatch`].
-    ///
-    /// Use this from `new_with_server_config_and_prompt_cache` so the
-    /// `--draft-model` / `--draft-kind` flags actually reach the worker
-    /// thread. The default [`crate::server::SpeculativeDispatch::Disabled`]
-    /// preserves bit-exact baseline behaviour for the non-speculative
-    /// path.
-    #[allow(clippy::too_many_arguments)]
+    /// Constructs a provider with speculative dispatch and the default diffusion
+    /// snapshot interval of one denoising step.
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_full_config_and_speculative_dispatch_and_lora(
         model_path: PathBuf,
@@ -1619,6 +1627,8 @@ impl ModelProvider {
         explicit_max_kv_size: Option<usize>,
         // b10621 context-retention policy at the KV bound (#1472).
         context_retention: crate::server::batch::ContextRetentionPolicy,
+        // opt-in full-size SWA policy (#3257).
+        swa_full: bool,
         kv_cache_budget: Option<crate::memory_estimate::PagedBudgetDirective>,
         kv_admission_watermark: f64,
         enable_vlm_prefix_cache: bool,
@@ -1628,6 +1638,93 @@ impl ModelProvider {
         cluster_auth: Option<Arc<crate::distributed::ClusterAuth>>,
         speculative_dispatch: crate::server::SpeculativeDispatch,
         max_denoising_steps: Option<usize>,
+        diffusion_sampler: String,
+        diffusion_threshold: f32,
+        batch_metrics: Arc<BatchMetrics>,
+        batch_observability: Arc<BatchObservability>,
+    ) -> Result<Self> {
+        Self::new_with_full_config_and_diffusing_interval(
+            model_path,
+            adapter_path,
+            lora_adapters,
+            lora_runtime,
+            max_batch_size,
+            max_queue_depth,
+            prefill_chunk_policy,
+            enable_preemption,
+            preemption_policy,
+            max_batch_prefill,
+            max_batch_prefill_tokens,
+            prefill_grant_interval,
+            decode_storage_backend,
+            pipeline_parallel_runtime,
+            vision_cache_size,
+            lang_bias_config,
+            reasoning_budget,
+            sleep_idle_seconds,
+            prompt_cache_store,
+            kv_cache_mode,
+            batch_kv_quant,
+            max_kv_size,
+            kv_unified,
+            context_size_total,
+            explicit_max_kv_size,
+            context_retention,
+            kv_cache_budget,
+            kv_admission_watermark,
+            enable_vlm_prefix_cache,
+            serving_mode,
+            decode_peers,
+            serving_bind,
+            cluster_auth,
+            speculative_dispatch,
+            max_denoising_steps,
+            1,
+            diffusion_sampler,
+            diffusion_threshold,
+            batch_metrics,
+            batch_observability,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_full_config_and_diffusing_interval(
+        model_path: PathBuf,
+        adapter_path: Option<PathBuf>,
+        lora_adapters: Vec<crate::lora::LoraAdapterSpec>,
+        lora_runtime: Option<Arc<crate::lora::RuntimeLoraSet>>,
+        max_batch_size: usize,
+        max_queue_depth: usize,
+        prefill_chunk_policy: mlxcel_core::prefill_plan::PrefillChunkPolicy,
+        enable_preemption: bool,
+        preemption_policy: crate::server::config::PreemptionPolicy,
+        max_batch_prefill: usize,
+        max_batch_prefill_tokens: Option<usize>,
+        prefill_grant_interval: Option<usize>,
+        decode_storage_backend: crate::server::DecodeStorageBackend,
+        pipeline_parallel_runtime: Option<crate::server::PipelineParallelRuntimeConfig>,
+        vision_cache_size: usize,
+        lang_bias_config: Option<mlxcel_core::lang_analyzer::LangBiasConfig>,
+        reasoning_budget: Option<crate::server::thinking_budget::ThinkingBudget>,
+        sleep_idle_seconds: i64,
+        prompt_cache_store: Option<Arc<crate::server::prompt_cache::PromptCacheStore>>,
+        kv_cache_mode: mlxcel_core::cache::KVCacheMode,
+        batch_kv_quant: mlxcel_core::cache::BatchKvQuantConfig,
+        max_kv_size: Option<usize>,
+        kv_unified: bool,
+        context_size_total: usize,
+        explicit_max_kv_size: Option<usize>,
+        context_retention: crate::server::batch::ContextRetentionPolicy,
+        kv_cache_budget: Option<crate::memory_estimate::PagedBudgetDirective>,
+        kv_admission_watermark: f64,
+        enable_vlm_prefix_cache: bool,
+        serving_mode: crate::distributed::disaggregated::ServingMode,
+        decode_peers: Vec<std::net::SocketAddr>,
+        serving_bind: Option<std::net::SocketAddr>,
+        cluster_auth: Option<Arc<crate::distributed::ClusterAuth>>,
+        speculative_dispatch: crate::server::SpeculativeDispatch,
+        max_denoising_steps: Option<usize>,
+        diffusing_interval: usize,
         diffusion_sampler: String,
         diffusion_threshold: f32,
         batch_metrics: Arc<BatchMetrics>,
@@ -1644,6 +1741,8 @@ impl ModelProvider {
         let loaded_clone = loaded.clone();
         let snapshot_reuse_capable = Arc::new(AtomicBool::new(false));
         let snapshot_reuse_capable_clone = snapshot_reuse_capable.clone();
+        let paged_sliding_capable = Arc::new(AtomicBool::new(false));
+        let paged_sliding_capable_clone = paged_sliding_capable.clone();
         let single_stream_queue_admission = Arc::new(AtomicBool::new(
             uses_single_stream_queue_admission(&model_path),
         ));
@@ -1688,6 +1787,7 @@ impl ModelProvider {
             explicit_max_kv_size,
             // b10621 context-retention policy (#1472).
             context_retention,
+            swa_full,
             // paged KV pool block-budget directive; resolved to a block count
             // on the worker thread once the model geometry is known.
             kv_cache_budget,
@@ -1712,6 +1812,7 @@ impl ModelProvider {
             // serve-level diffusion knobs (#217 phase 3); consumed only by the
             // DiffusionGemma worker loop.
             max_denoising_steps,
+            diffusing_interval,
             diffusion_sampler,
             diffusion_threshold,
         };
@@ -1723,6 +1824,7 @@ impl ModelProvider {
             request_rx,
             loaded_clone,
             snapshot_reuse_capable_clone,
+            paged_sliding_capable_clone,
             chat_unavailable_clone,
             worker_model_id,
             sched_config,
@@ -1739,6 +1841,7 @@ impl ModelProvider {
             created_at,
             loaded,
             snapshot_reuse_capable,
+            paged_sliding_capable,
             batch_metrics,
             batch_observability,
             max_queue_depth,
@@ -1777,6 +1880,8 @@ impl ModelProvider {
         let loaded_clone = loaded.clone();
         let snapshot_reuse_capable = Arc::new(AtomicBool::new(false));
         let snapshot_reuse_capable_clone = snapshot_reuse_capable.clone();
+        let paged_sliding_capable = Arc::new(AtomicBool::new(false));
+        let paged_sliding_capable_clone = paged_sliding_capable.clone();
         let single_stream_queue_admission = Arc::new(AtomicBool::new(
             uses_single_stream_queue_admission(&model_path),
         ));
@@ -1808,6 +1913,7 @@ impl ModelProvider {
             max_batch_prefill_tokens: None,
             decode_storage_backend: crate::server::DecodeStorageBackend::Dense,
             context_retention: Default::default(),
+            swa_full: false,
             pipeline_parallel_runtime: None,
             tensor_parallel: crate::distributed::ShardConfig::default(),
             vision_cache_size: crate::vision::feature_cache::DEFAULT_VISION_CACHE_SIZE,
@@ -1836,6 +1942,7 @@ impl ModelProvider {
             speculative_dispatch: crate::server::SpeculativeDispatch::Disabled,
             // minimal test path uses the engine diffusion defaults.
             max_denoising_steps: None,
+            diffusing_interval: 1,
             diffusion_sampler: "entropy-bound".to_string(),
             diffusion_threshold: 0.9,
         };
@@ -1847,6 +1954,7 @@ impl ModelProvider {
             request_rx,
             loaded_clone,
             snapshot_reuse_capable_clone,
+            paged_sliding_capable_clone,
             chat_unavailable_clone,
             worker_model_id,
             sched_config,
@@ -1863,6 +1971,7 @@ impl ModelProvider {
             created_at,
             loaded,
             snapshot_reuse_capable,
+            paged_sliding_capable,
             batch_metrics,
             batch_observability,
             max_queue_depth,
@@ -1940,6 +2049,12 @@ impl ModelProvider {
     /// Whether the loaded generation model supports model-owned snapshot reuse.
     pub fn supports_snapshot_reuse(&self) -> bool {
         self.snapshot_reuse_capable.load(Ordering::Acquire)
+    }
+
+    /// Whether the loaded generation model stores FP16 sliding layers in the
+    /// paged pool and anchors history / system-root reuse points (issue #3256).
+    pub fn supports_paged_sliding_state(&self) -> bool {
+        self.paged_sliding_capable.load(Ordering::Acquire)
     }
 
     /// Whether the generation worker reached a terminal no-chat state.
@@ -2515,9 +2630,12 @@ impl ModelProvider {
         F: FnMut(String, TokenMeta, Option<TokenLogprobData>),
         P: FnMut(PrefillStats),
     {
-        self.generate_streaming_native_reserved_runtime(
+        self.generate_streaming_with_meta_reserved_runtime(
             prompt,
             options,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
             media,
             queue_reservation,
             cancelled,
@@ -2527,12 +2645,15 @@ impl ModelProvider {
         )
     }
 
-    /// Native reserved streaming generation with captured runtime defaults.
+    /// Media-aware streaming with token metadata and captured runtime defaults.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn generate_streaming_native_reserved_live<F, P>(
+    pub(crate) fn generate_streaming_with_meta_reserved_live<F, P>(
         &self,
         prompt: String,
         options: ServerGenerateOptions,
+        images: Vec<Vec<u8>>,
+        audio: Vec<Vec<u8>>,
+        videos: Vec<ResolvedVideo>,
         media: MediaRequestMetadata,
         queue_reservation: Option<SingleStreamQueueReservation>,
         cancelled: Arc<AtomicBool>,
@@ -2544,9 +2665,12 @@ impl ModelProvider {
         F: FnMut(String, TokenMeta, Option<TokenLogprobData>),
         P: FnMut(PrefillStats),
     {
-        self.generate_streaming_native_reserved_runtime(
+        self.generate_streaming_with_meta_reserved_runtime(
             prompt,
             options,
+            images,
+            audio,
+            videos,
             media,
             queue_reservation,
             cancelled,
@@ -2557,10 +2681,13 @@ impl ModelProvider {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn generate_streaming_native_reserved_runtime<F, P>(
+    fn generate_streaming_with_meta_reserved_runtime<F, P>(
         &self,
         prompt: String,
         options: ServerGenerateOptions,
+        images: Vec<Vec<u8>>,
+        audio: Vec<Vec<u8>>,
+        videos: Vec<ResolvedVideo>,
         media: MediaRequestMetadata,
         queue_reservation: Option<SingleStreamQueueReservation>,
         cancelled: Arc<AtomicBool>,
@@ -2578,9 +2705,9 @@ impl ModelProvider {
         let response_rx = self.send_generate_request_with_cancellation_and_metadata(
             prompt,
             options,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
+            images,
+            audio,
+            videos,
             media,
             cancelled,
             runtime,

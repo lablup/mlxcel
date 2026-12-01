@@ -1,0 +1,15 @@
+{
+  "gate": "scalar",
+  "mode": "decode",
+  "rows": 3,
+  "real_len": 1,
+  "tolerance": 5e-05,
+  "references": {
+    "hf-recurrent": {
+      "o_max_abs": 5.960464477539063e-08,
+      "s_max_abs": 1.7881393432617188e-07
+    }
+  },
+  "worst_max_abs": 1.7881393432617188e-07,
+  "pass": true
+}

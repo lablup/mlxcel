@@ -25,17 +25,24 @@
 use crate::models::gated_delta::{QK_L2NORM_EPS, gated_delta_update, normalize_qk};
 use crate::models::switch_layers::SwitchGLU;
 use crate::models::switch_layers::validate_expert_quantization_params;
-use mlxcel_core::cache::{CachePool, SequenceId, SequenceStateLayout};
-use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode_with_ids};
+use mlxcel_core::cache::{
+    KVCacheMode, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
+    LayerStateSnapshotSpec, RecurrentState, SequenceId,
+};
+use mlxcel_core::dtype;
+use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{silu, stack_arrays};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::path::Path;
 
-use super::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
-use mlxcel_core::cache::LayerStateKind;
+use super::model_owned::KvCacheLayerModes;
+
+/// The KDA linear-attention tensor slots of a recurrent layer, in snapshot order.
+const KIMI_LINEAR_SLOTS: [&str; 4] = ["q_conv_state", "k_conv_state", "v_conv_state", "ssm_state"];
 
 // Configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -1270,6 +1277,43 @@ impl KimiDecoderLayer {
         mlxcel_core::add(&h, &mlp_out)
     }
 
+    fn forward_layer_state(
+        &self,
+        x: &MlxArray,
+        attn_mask: Option<&MlxArray>,
+        ssm_mask: Option<&MlxArray>,
+        state: &mut LayerState,
+    ) -> UniquePtr<MlxArray> {
+        let normed = self.input_layernorm.forward(x);
+        let mask = if self.is_linear { ssm_mask } else { attn_mask };
+        let r = match (&self.self_attn, state) {
+            (AttentionVariant::Delta(attn), LayerState::Recurrent(rec)) => {
+                let mut cache = KimiDeltaCache {
+                    q_conv_state: rec.take(KIMI_LINEAR_SLOTS[0]),
+                    k_conv_state: rec.take(KIMI_LINEAR_SLOTS[1]),
+                    v_conv_state: rec.take(KIMI_LINEAR_SLOTS[2]),
+                    ssm_state: rec.take(KIMI_LINEAR_SLOTS[3]),
+                    offset: rec.offset,
+                };
+                let out = attn.forward(&normed, mask, &mut cache);
+                rec.put(KIMI_LINEAR_SLOTS[0], cache.q_conv_state);
+                rec.put(KIMI_LINEAR_SLOTS[1], cache.k_conv_state);
+                rec.put(KIMI_LINEAR_SLOTS[2], cache.v_conv_state);
+                rec.put(KIMI_LINEAR_SLOTS[3], cache.ssm_state);
+                rec.offset = cache.offset;
+                out
+            }
+            (AttentionVariant::MLA(attn), LayerState::Kv(c)) => attn.forward(&normed, mask, c),
+            (_, other) => panic!(
+                "KimiLinear layer state mismatch: got {} storage",
+                other.storage_name()
+            ),
+        };
+        let h = mlxcel_core::add(x, &r);
+        let mlp_out = self.mlp.forward(&self.post_attention_layernorm.forward(&h));
+        mlxcel_core::add(&h, &mlp_out)
+    }
+
     fn from_weights(
         weights: &WeightMap,
         config: &KimiLinearConfig,
@@ -1340,7 +1384,7 @@ impl KimiDecoderLayer {
 /// cross-checked against the four config dimensions that index it, because
 /// the reshape below aborts the process rather than returning on a mismatch.
 ///
-/// Used by: KimiLinear, KimiK3, Raon1Mini
+/// Used by: KimiLinear, KimiK3, Raon1Mini, Raon1Nano
 pub(crate) fn decompose_kv_b_proj(
     weights: &mut WeightMap,
     attn_prefix: &str,
@@ -1460,7 +1504,9 @@ pub struct KimiLinearModel {
     pub lm_head: Option<UnifiedLinear>,
     pub tie_word_embeddings: bool,
     _ssm_layer_idx: usize,
-    sequence_state: ModelOwnedSequenceState<KimiLinearCache>,
+    /// Mixed layer state of the id-less single-sequence run. Scheduler
+    /// sequences keep their layer state in the cache pool (issue #3327).
+    fallback: RefCell<Vec<LayerState>>,
     /// Resolved per-layer KV cache modes, injected by the generator or the
     /// scheduler through [`LanguageModel::set_kv_cache_layer_modes`]. Only
     /// the MLA layers read it (#3162).
@@ -1517,59 +1563,97 @@ impl KimiLinearModel {
         make_kimi_caches_from_layers(&self.layers, &self.kv_cache_layer_modes)
     }
 
-    fn delta_rows_uniform(rows: &[&KimiDeltaCache]) -> bool {
-        [
-            rows.iter()
-                .map(|state| state.q_conv_state.as_deref())
-                .collect::<Vec<_>>(),
-            rows.iter()
-                .map(|state| state.k_conv_state.as_deref())
-                .collect::<Vec<_>>(),
-            rows.iter()
-                .map(|state| state.v_conv_state.as_deref())
-                .collect::<Vec<_>>(),
-            rows.iter()
-                .map(|state| state.ssm_state.as_deref())
-                .collect::<Vec<_>>(),
-        ]
-        .iter()
-        .all(|field| super::recurrent_batch::optional_rows_uniform(field))
+    fn layer_kind(is_linear: bool) -> LayerStateKind {
+        if is_linear {
+            LayerStateKind::Recurrent
+        } else {
+            LayerStateKind::Full
+        }
     }
 
-    fn stack_delta(rows: &[&KimiDeltaCache]) -> Option<KimiDeltaCache> {
-        if !Self::delta_rows_uniform(rows) {
+    fn make_layer_states(&self) -> Vec<LayerState> {
+        self.layers
+            .iter()
+            .enumerate()
+            .map(|(idx, layer)| {
+                if layer.is_linear {
+                    LayerState::Recurrent(RecurrentState::with_slots(&KIMI_LINEAR_SLOTS))
+                } else {
+                    LayerState::Kv(KVCache::new_with_mode(
+                        super::mla_batched::latent_pair_cache_mode(
+                            self.kv_cache_layer_modes.mode_for_layer(idx),
+                        ),
+                    ))
+                }
+            })
+            .collect()
+    }
+
+    fn check_state_row(&self, row_idx: usize, row: &[LayerState]) -> Result<(), String> {
+        if row.len() != self.layers.len() {
+            return Err(format!(
+                "KimiLinear forward: row {row_idx} holds {} layers, model has {}",
+                row.len(),
+                self.layers.len()
+            ));
+        }
+        for (layer_idx, (state, layer)) in row.iter().zip(&self.layers).enumerate() {
+            let expected = Self::layer_kind(layer.is_linear);
+            if !state.matches_kind(&expected) {
+                return Err(format!(
+                    "KimiLinear forward: row {row_idx}, layer {layer_idx} holds {} storage, expected {expected:?}",
+                    state.storage_name()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn forward_rows_layer_state(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [LayerState],
+        row: Option<usize>,
+    ) -> UniquePtr<MlxArray> {
+        assert_eq!(
+            caches.len(),
+            self.layers.len(),
+            "KimiLinear cache cardinality must match layer count"
+        );
+        let mut h = self.embed_tokens.forward(input_ids);
+        for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
+            h = layer.forward_layer_state(&h, None, None, cache);
+        }
+        let h = mlxcel_core::generate::select_row(h, row);
+        let h = self.norm.forward(&h);
+        if let Some(ref lm_head) = self.lm_head {
+            lm_head.forward(&h)
+        } else {
+            self.embed_tokens.as_linear(&h)
+        }
+    }
+
+    fn stack_delta_from_recurrent(rows: &[&RecurrentState]) -> Option<KimiDeltaCache> {
+        if !super::recurrent_batch::recurrent_slots_uniform(rows, &KIMI_LINEAR_SLOTS) {
             return None;
         }
-        let stack = |field: Vec<Option<&MlxArray>>| {
-            super::recurrent_batch::stack_optional_rows(&field).into_option()
+        let stack = |slot: &str| {
+            super::recurrent_batch::stack_optional_rows(
+                &rows.iter().map(|state| state.get(slot)).collect::<Vec<_>>(),
+            )
+            .into_option()
         };
         Some(KimiDeltaCache {
-            q_conv_state: stack(
-                rows.iter()
-                    .map(|state| state.q_conv_state.as_deref())
-                    .collect(),
-            ),
-            k_conv_state: stack(
-                rows.iter()
-                    .map(|state| state.k_conv_state.as_deref())
-                    .collect(),
-            ),
-            v_conv_state: stack(
-                rows.iter()
-                    .map(|state| state.v_conv_state.as_deref())
-                    .collect(),
-            ),
-            ssm_state: stack(
-                rows.iter()
-                    .map(|state| state.ssm_state.as_deref())
-                    .collect(),
-            ),
+            q_conv_state: stack(KIMI_LINEAR_SLOTS[0]),
+            k_conv_state: stack(KIMI_LINEAR_SLOTS[1]),
+            v_conv_state: stack(KIMI_LINEAR_SLOTS[2]),
+            ssm_state: stack(KIMI_LINEAR_SLOTS[3]),
             offset: 0,
         })
     }
 
-    fn split_delta(state: &KimiDeltaCache, offsets: &[i32]) -> Vec<KimiDeltaCache> {
-        let batch = offsets.len();
+    fn split_delta_into_recurrent(state: &KimiDeltaCache, rows: &mut [&mut RecurrentState]) {
+        let batch = rows.len();
         let split = |field: &Option<UniquePtr<MlxArray>>| match field {
             Some(field) => super::recurrent_batch::split_rows(field, batch)
                 .into_iter()
@@ -1577,56 +1661,31 @@ impl KimiLinearModel {
                 .collect::<Vec<_>>(),
             None => (0..batch).map(|_| None).collect(),
         };
-        split(&state.q_conv_state)
-            .into_iter()
-            .zip(split(&state.k_conv_state))
-            .zip(split(&state.v_conv_state))
-            .zip(split(&state.ssm_state))
-            .zip(offsets)
-            .map(
-                |((((q_conv_state, k_conv_state), v_conv_state), ssm_state), offset)| {
-                    KimiDeltaCache {
-                        q_conv_state,
-                        k_conv_state,
-                        v_conv_state,
-                        ssm_state,
-                        offset: offset + 1,
-                    }
-                },
-            )
-            .collect()
-    }
-
-    fn validate_batch_cache_layout(&self, rows: &[Vec<KimiLinearCache>]) {
-        for (row_idx, row) in rows.iter().enumerate() {
-            assert_eq!(
-                row.len(),
-                self.layers.len(),
-                "KimiLinear batched decode cache count mismatch for row {row_idx}"
-            );
-            for (layer_idx, (cache, layer)) in row.iter().zip(&self.layers).enumerate() {
-                assert!(
-                    matches!(
-                        (cache, layer.is_linear),
-                        (KimiLinearCache::Delta(_), true) | (KimiLinearCache::MLA(_), false)
-                    ),
-                    "KimiLinear batched decode cache kind mismatch for row {row_idx}, layer {layer_idx}"
-                );
-            }
+        let qs = split(&state.q_conv_state);
+        let ks = split(&state.k_conv_state);
+        let vs = split(&state.v_conv_state);
+        let ssms = split(&state.ssm_state);
+        for ((((row, q), k), v), ssm) in rows.iter_mut().zip(qs).zip(ks).zip(vs).zip(ssms) {
+            row.put(KIMI_LINEAR_SLOTS[0], q);
+            row.put(KIMI_LINEAR_SLOTS[1], k);
+            row.put(KIMI_LINEAR_SLOTS[2], v);
+            row.put(KIMI_LINEAR_SLOTS[3], ssm);
+            row.offset += 1;
         }
     }
 
-    fn batch_states_uniform(&self, rows: &[Vec<KimiLinearCache>]) -> bool {
+    fn batch_states_uniform(&self, rows: &[&mut [LayerState]]) -> bool {
         self.layers.iter().enumerate().all(|(layer_idx, layer)| {
             if layer.is_linear {
                 let states: Vec<_> = rows
                     .iter()
-                    .map(|row| match &row[layer_idx] {
-                        KimiLinearCache::Delta(state) => state,
-                        KimiLinearCache::MLA(_) => unreachable!("preflighted cache type"),
+                    .map(|row| {
+                        row[layer_idx]
+                            .as_recurrent()
+                            .expect("preflighted recurrent layer state")
                     })
                     .collect();
-                Self::delta_rows_uniform(&states)
+                super::recurrent_batch::recurrent_slots_uniform(&states, &KIMI_LINEAR_SLOTS)
             } else {
                 true
             }
@@ -1636,7 +1695,7 @@ impl KimiLinearModel {
     fn forward_rows_with_states(
         &self,
         input_ids: &MlxArray,
-        rows: &mut [Vec<KimiLinearCache>],
+        rows: &mut [&mut [LayerState]],
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(input_ids);
         let outputs: Vec<_> = rows
@@ -1645,7 +1704,7 @@ impl KimiLinearModel {
             .map(|(row, state)| {
                 let input =
                     mlxcel_core::slice(input_ids, &[row as i32, 0], &[row as i32 + 1, shape[1]]);
-                self.forward(&input, state)
+                self.forward_rows_layer_state(&input, state, None)
             })
             .collect();
         mlxcel_core::concatenate_many(
@@ -1654,10 +1713,10 @@ impl KimiLinearModel {
         )
     }
 
-    fn forward_batched_decode_with_caches(
+    fn forward_batched_decode_with_layer_states(
         &self,
         input_ids: &MlxArray,
-        rows: &mut [Vec<KimiLinearCache>],
+        rows: &mut [&mut [LayerState]],
     ) -> UniquePtr<MlxArray> {
         if !self.batch_states_uniform(rows) {
             return self.forward_rows_with_states(input_ids, rows);
@@ -1669,26 +1728,33 @@ impl KimiLinearModel {
                 AttentionVariant::Delta(attn) => {
                     let states: Vec<_> = rows
                         .iter()
-                        .map(|row| match &row[layer_idx] {
-                            KimiLinearCache::Delta(state) => state,
-                            KimiLinearCache::MLA(_) => unreachable!("preflighted cache type"),
+                        .map(|row| {
+                            row[layer_idx]
+                                .as_recurrent()
+                                .expect("preflighted recurrent layer state")
                         })
                         .collect();
-                    let offsets: Vec<_> = states.iter().map(|state| state.offset).collect();
-                    let mut stacked =
-                        Self::stack_delta(&states).expect("preflighted Kimi delta states");
+                    let mut stacked = Self::stack_delta_from_recurrent(&states)
+                        .expect("preflighted Kimi delta states");
                     let output = attn.forward(&normed, None, &mut stacked);
-                    for (row, state) in rows.iter_mut().zip(Self::split_delta(&stacked, &offsets)) {
-                        row[layer_idx] = KimiLinearCache::Delta(state);
-                    }
+                    let mut rec_rows: Vec<_> = rows
+                        .iter_mut()
+                        .map(|row| {
+                            row[layer_idx]
+                                .as_recurrent_mut()
+                                .expect("preflighted recurrent layer state")
+                        })
+                        .collect();
+                    Self::split_delta_into_recurrent(&stacked, &mut rec_rows);
                     output
                 }
                 AttentionVariant::MLA(attn) => {
                     let mut caches: Vec<_> = rows
                         .iter_mut()
-                        .map(|row| match &mut row[layer_idx] {
-                            KimiLinearCache::MLA(cache) => cache,
-                            KimiLinearCache::Delta(_) => unreachable!("preflighted cache type"),
+                        .map(|row| {
+                            row[layer_idx]
+                                .as_kv_mut()
+                                .expect("preflighted MLA layer state")
                         })
                         .collect();
                     attn.forward_batched_decode(&normed, &mut caches)
@@ -1939,7 +2005,16 @@ impl KimiLinearModel {
             0
         };
         let kv_cache_layer_modes = KvCacheLayerModes::new();
-        let internal_caches = make_kimi_caches_from_layers(&layers, &kv_cache_layer_modes);
+        let fallback: Vec<LayerState> = layers
+            .iter()
+            .map(|layer| {
+                if layer.is_linear {
+                    LayerState::Recurrent(RecurrentState::with_slots(&KIMI_LINEAR_SLOTS))
+                } else {
+                    LayerState::Kv(KVCache::new())
+                }
+            })
+            .collect();
         let eos_token_ids = super::parse_optional_eos_token_ids(&config.eos_token_id);
 
         Ok(Self {
@@ -1949,7 +2024,7 @@ impl KimiLinearModel {
             lm_head,
             tie_word_embeddings: config.tie_word_embeddings,
             _ssm_layer_idx: ssm_layer_idx,
-            sequence_state: ModelOwnedSequenceState::new(internal_caches),
+            fallback: RefCell::new(fallback),
             kv_cache_layer_modes,
             eos_token_ids,
         })
@@ -1959,6 +2034,13 @@ impl KimiLinearModel {
         if !eos_token_ids.is_empty() {
             self.eos_token_ids = eos_token_ids;
         }
+    }
+
+    fn refuse_sequence_id(seq_id: SequenceId) -> ! {
+        panic!(
+            "Kimi Linear state is scheduler-owned: sequence {seq_id} must be forwarded through \
+             forward_layer_state with its pool layer state"
+        )
     }
 
     fn forward_for_sequence(
@@ -1976,24 +2058,41 @@ impl KimiLinearModel {
         seq_id: Option<SequenceId>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
-        let seq_len = mlxcel_core::array_shape(input_ids)[1];
-        if seq_id.is_none() && seq_len > 1 {
-            self.sequence_state
-                .replace_internal(self.make_kimi_caches());
-        }
-
         if let Some(seq_id) = seq_id {
-            self.sequence_state
-                .with_existing_sequence_state(seq_id, |internal| {
-                    self.forward_rows(input_ids, internal, row)
-                })
-                .unwrap_or_else(|err| panic!("KimiLinear {err}"))
-        } else {
-            self.sequence_state
-                .with_sequence_state(None, |internal| self.forward_rows(input_ids, internal, row))
+            Self::refuse_sequence_id(seq_id);
         }
+        let seq_len = mlxcel_core::array_shape(input_ids)[1];
+        let mut caches = self.fallback.borrow_mut();
+        if seq_len > 1 {
+            *caches = self.make_layer_states();
+        }
+        self.forward_rows_layer_state(input_ids, &mut caches, row)
+    }
+
+    fn forward_batched_rows_sequential(
+        &self,
+        input_ids: &MlxArray,
+        batch_caches: &mut [&mut [KVCache]],
+    ) -> UniquePtr<MlxArray> {
+        let shape = mlxcel_core::array_shape(input_ids);
+        let input_0 = mlxcel_core::slice(input_ids, &[0, 0], &[1, shape[1]]);
+        let mut result = self.forward_with_sequence_id(&input_0, None, batch_caches[0], None);
+        for (i, caches) in batch_caches.iter_mut().enumerate().skip(1) {
+            let input_i = mlxcel_core::slice(input_ids, &[i as i32, 0], &[i as i32 + 1, shape[1]]);
+            let logits_i = self.forward_with_sequence_id(&input_i, None, caches, None);
+            result = mlxcel_core::concatenate(&result, &logits_i, 0);
+        }
+        result
     }
 }
+
+/// The `kimi_linear` family tag and hybrid snapshot encoding (issue #3327).
+pub(crate) const KIMI_LINEAR_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec =
+    LayerStateSnapshotSpec {
+        family: "kimi_linear",
+        label: "Kimi Linear",
+        encoding: LayerStateEncoding::Hybrid,
+    };
 
 // LanguageModel trait implementation.
 impl LanguageModel for KimiLinearModel {
@@ -2001,18 +2100,35 @@ impl LanguageModel for KimiLinearModel {
         self.layers.len()
     }
 
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(
+            self.layers
+                .iter()
+                .map(|layer| Self::layer_kind(layer.is_linear))
+                .collect(),
+        )
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(self.make_layer_states())
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(KIMI_LINEAR_LAYER_STATE_SNAPSHOT)
+    }
+
+    fn supports_snapshot_reuse(&self) -> bool {
+        true
+    }
+
     /// What each layer stores, by the builder's own rule: an MLA layer holds
     /// its table mode (fp16 or the affine int8 latent, #3162), a KDA layer no
     /// KV (issue #2790). Before a table is injected every MLA layer is fp16.
-    fn kv_cache_storage_modes(&self) -> Option<Vec<Option<mlxcel_core::cache::KVCacheMode>>> {
+    fn kv_cache_storage_modes(&self) -> Option<Vec<Option<KVCacheMode>>> {
         Some(
             (0..self.layers.len())
                 .map(|idx| {
-                    let kind = if self.layers[idx].is_linear {
-                        LayerStateKind::None
-                    } else {
-                        LayerStateKind::Full
-                    };
+                    let kind = Self::layer_kind(self.layers[idx].is_linear);
                     kind.stored_mode(super::mla_batched::latent_pair_cache_mode(
                         self.kv_cache_layer_modes.mode_for_layer(idx),
                     ))
@@ -2024,13 +2140,12 @@ impl LanguageModel for KimiLinearModel {
     /// Record the resolved per-layer table and rebuild the fallback slot so
     /// it is not left holding caches in the previous mode. Both injection
     /// sites run before any sequence exists.
-    fn set_kv_cache_layer_modes(&self, modes: Vec<mlxcel_core::cache::KVCacheMode>) {
+    fn set_kv_cache_layer_modes(&self, modes: Vec<KVCacheMode>) {
         self.kv_cache_layer_modes.set(modes);
-        self.sequence_state
-            .replace_internal(self.make_kimi_caches());
+        *self.fallback.borrow_mut() = self.make_layer_states();
     }
 
-    fn kv_cache_layer_modes(&self) -> Option<Vec<mlxcel_core::cache::KVCacheMode>> {
+    fn kv_cache_layer_modes(&self) -> Option<Vec<KVCacheMode>> {
         self.kv_cache_layer_modes.clone_modes()
     }
 
@@ -2042,21 +2157,8 @@ impl LanguageModel for KimiLinearModel {
     /// runs in one pass for this family.
     ///
     /// [`Self::forward_for_sequence`] treats a multi-token forward carrying no
-    /// sequence id as the start of a prompt and resets the model-owned Delta
-    /// and MLA state, which is what makes that entry point safe to call twice
-    /// for two unrelated prompts. A no-ID caller that split one prompt across
-    /// forwards would send exactly that shape once per chunk, so every chunk
-    /// after the first would discard the recurrent state its predecessors
-    /// built. DirectEngine currently avoids that reset by carrying a stable
-    /// sequence id across prefill pieces, but the trait capability also covers
-    /// callers of the cache-less entry point.
-    ///
-    /// Opting out is the conservative half of the fix. It costs the prefill
-    /// memory bound of issue #672 (per-chunk transients instead of one graph
-    /// over the whole prompt). Carrying no-ID state across chunks needs
-    /// `forward_for_sequence` to distinguish "new prompt" from "continuation"
-    /// by something other than the token count, which changes the shared
-    /// `ModelOwnedSequenceState` contract.
+    /// sequence id as the start of a prompt and resets the fallback Delta and
+    /// MLA state, which keeps unrelated no-ID prompts isolated.
     fn supports_chunked_prefill(&self) -> bool {
         false
     }
@@ -2074,11 +2176,8 @@ impl LanguageModel for KimiLinearModel {
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
-        self.sequence_state
-            .replace_internal(self.make_kimi_caches());
-        // Return dummy KV caches for trait compatibility; KimiLinear keeps
-        // mixed MLA/Delta state in model-owned slots.
-        (0..self.layers.len()).map(|_| KVCache::new()).collect()
+        *self.fallback.borrow_mut() = self.make_layer_states();
+        Vec::new()
     }
 
     fn forward(
@@ -2090,40 +2189,35 @@ impl LanguageModel for KimiLinearModel {
         self.forward_for_sequence(input_ids, None)
     }
 
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.layers.len())
-    }
-
-    fn sync_sequence_storage(
-        &self,
-        seq_id: SequenceId,
-        cache_pool: &mut CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_existing_sequence_state(seq_id, |caches| {
-                let lengths: Vec<_> = caches
-                    .iter()
-                    .map(|cache| match cache {
-                        KimiLinearCache::MLA(kv) => kv.live_len().max(0) as usize,
-                        KimiLinearCache::Delta(_) => 0,
-                    })
-                    .collect();
-                cache_pool.sync_paged_state_with_lengths(seq_id, &lengths)
-            })?
-    }
-
     fn reset_runtime_state(&self) {
-        self.sequence_state
-            .replace_internal(self.make_kimi_caches());
+        *self.fallback.borrow_mut() = self.make_layer_states();
     }
 
-    fn prepare_sequence_state(&self, seq_id: SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, self.make_kimi_caches());
-    }
-
-    fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
+    fn forward_layer_state(
+        &self,
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        if shape.len() != 2 || shape[0] as usize != rows.len() {
+            return Err(format!(
+                "KimiLinear forward: input shape {shape:?} does not match {} state rows",
+                rows.len()
+            ));
+        }
+        for (row_idx, row) in rows.iter().enumerate() {
+            self.check_state_row(row_idx, row)?;
+        }
+        if let [state] = rows {
+            return Ok(self.forward_rows_layer_state(request.input_ids, state, request.last_pos));
+        }
+        if request.last_pos.is_some() {
+            return Err("KimiLinear forward: a multi-row batch returns every position".to_string());
+        }
+        if shape[1] != 1 || request.mask.is_some() {
+            return Ok(self.forward_rows_with_states(request.input_ids, rows));
+        }
+        Ok(self.forward_batched_decode_with_layer_states(request.input_ids, rows))
     }
 
     fn forward_with_sequence_id(
@@ -2166,7 +2260,7 @@ impl LanguageModel for KimiLinearModel {
         input_ids: &MlxArray,
         seq_ids: Option<&[SequenceId]>,
         batch_caches: &mut [&mut [KVCache]],
-        mask: Option<&MlxArray>,
+        _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(input_ids);
         assert_eq!(shape.len(), 2, "KimiLinear batched input must be rank 2");
@@ -2181,23 +2275,22 @@ impl LanguageModel for KimiLinearModel {
                 batch_caches.len(),
                 "KimiLinear requires one sequence id per batch row"
             );
+            let mut unique = std::collections::HashSet::with_capacity(ids.len());
+            for &id in ids {
+                assert!(
+                    unique.insert(id),
+                    "KimiLinear batched decode: duplicate sequence {id}"
+                );
+            }
         }
-        route_batched_decode_with_ids(self, input_ids, seq_ids, batch_caches, |_| {
-            let ids = seq_ids.expect("KimiLinear model-owned batched decode requires sequence ids");
-            self.sequence_state
-                .validate_sequence_states(ids)
-                .unwrap_or_else(|err| panic!("KimiLinear batched decode: {err}"));
-            self.sequence_state
-                .with_batched_sequence_states(ids, |rows| {
-                    self.validate_batch_cache_layout(rows);
-                    if shape[1] != 1 || mask.is_some() {
-                        self.forward_rows_with_states(input_ids, rows)
-                    } else {
-                        self.forward_batched_decode_with_caches(input_ids, rows)
-                    }
-                })
-                .unwrap_or_else(|err| panic!("KimiLinear batched decode: {err}"))
-        })
+        if let Some(&seq_id) = seq_ids.and_then(|ids| ids.first()) {
+            Self::refuse_sequence_id(seq_id);
+        }
+        match batch_caches.len() {
+            0 => mlxcel_core::zeros(&[0, 1, 1], dtype::FLOAT32),
+            1 => self.forward_with_sequence_id(input_ids, None, batch_caches[0], None),
+            _ => self.forward_batched_rows_sequential(input_ids, batch_caches),
+        }
     }
 }
 

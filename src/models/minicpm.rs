@@ -650,6 +650,7 @@ mod batched_tests {
 
     #[test]
     fn native_batched_decode_matches_three_unequal_rows() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model = model();
         let prompts: &[&[i32]] = &[&[1], &[2, 3], &[4, 5, 6]];
         crate::models::batched_decode_harness::assert_batched_decode_matches_sequential(
