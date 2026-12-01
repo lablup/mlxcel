@@ -14,7 +14,7 @@
 
 //! Inkling 2 native-checkpoint key remap.
 //!
-//! Maps both published layouts onto the names an mlx-vlm conversion stores
+//! Maps checkpoint layouts onto the names an mlx-vlm conversion stores
 //! (`language_model.*`, `vision_tower.*`), so every checkpoint loads through
 //! one path:
 //!
@@ -27,7 +27,9 @@
 //!   `global_scale`), which mlx-vlm 466069f5 does not read. Its expert bytes,
 //!   scales and message queries are bit-identical to the native release's
 //!   (checked against `models/inkling-2-mini`), and its `global_scale` is
-//!   exactly `2688 * amax / denominator`.
+//!   exactly `2688 * amax / denominator`;
+//! - early MLX exports with `message_input.query` and Linear message gates
+//!   already under `language_model.model.`.
 //!
 //! Keys already in the converted namespace pass through unchanged.
 
@@ -116,6 +118,24 @@ pub(crate) fn sanitize_weights(
             insert(&mut out, format!("vision_tower.{sub}"), value)?;
         } else if let Some(leaf) = key.strip_prefix("lm_head.") {
             insert(&mut out, format!("language_model.lm_head.{leaf}"), value)?;
+        } else if key.strip_prefix(TEXT_PREFIX) == Some("message_input.query") {
+            insert(&mut out, format!("{TEXT_PREFIX}message_queries"), value)?;
+        } else if let Some(rest) = key
+            .strip_prefix(TEXT_PREFIX)
+            .and_then(|s| s.strip_prefix("layers."))
+            && let Some((layer, leaf)) = rest.split_once('.')
+            && !layer.is_empty()
+            && layer.bytes().all(|b| b.is_ascii_digit())
+            && let Some((gate_module, projection)) = leaf.split_once('.')
+            && let Some(gate) = gate_module.strip_suffix("_message_gate")
+        {
+            let target = message_gate_target(gate, projection)
+                .ok_or_else(|| format!("Unmapped Inkling 2 checkpoint key: {key}"))?;
+            insert(
+                &mut out,
+                format!("{TEXT_PREFIX}layers.{layer}.{target}"),
+                value,
+            )?;
         } else {
             // mlx-vlm converted keys (and anything outside the native
             // namespaces) pass through unchanged, which makes the remap a
@@ -248,32 +268,28 @@ fn map_hf_text_key(
         "self_attn.rel_l2_clip.scale" => "self_attn.rel_scale".to_string(),
         "self_attn.rel_logits_proj.proj" => "self_attn.rel_proj".to_string(),
         other => match other.split_once("_message_gate.") {
-            Some((gate, proj)) => {
-                let controller = match gate {
-                    "q" => "attn",
-                    "k" | "v" | "mlp" => gate,
-                    _ => {
-                        return Err(format!(
-                            "Unmapped Inkling 2 checkpoint key: model.language_model.{sub}"
-                        ));
-                    }
-                };
-                let weight = match proj {
-                    "down_proj.weight" => "down_weight",
-                    "forget_gate_proj.weight" => "forget_weight",
-                    "message_gate_proj.weight" => "gain_weight",
-                    _ => {
-                        return Err(format!(
-                            "Unmapped Inkling 2 checkpoint key: model.language_model.{sub}"
-                        ));
-                    }
-                };
-                format!("controllers.{controller}.{weight}")
-            }
+            Some((gate, proj)) => message_gate_target(gate, proj).ok_or_else(|| {
+                format!("Unmapped Inkling 2 checkpoint key: model.language_model.{sub}")
+            })?,
             None => other.to_string(),
         },
     };
     insert(out, format!("{base}.{mapped}"), value)
+}
+
+fn message_gate_target(gate: &str, proj: &str) -> Option<String> {
+    let controller = match gate {
+        "q" => "attn",
+        "k" | "v" | "mlp" => gate,
+        _ => return None,
+    };
+    let weight = match proj {
+        "down_proj.weight" => "down_weight",
+        "forget_gate_proj.weight" => "forget_weight",
+        "message_gate_proj.weight" => "gain_weight",
+        _ => return None,
+    };
+    Some(format!("controllers.{controller}.{weight}"))
 }
 
 /// `attn_queries.I` is layer `I + 1`'s attention input (layer 0 has none),
