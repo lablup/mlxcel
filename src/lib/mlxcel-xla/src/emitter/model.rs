@@ -38,6 +38,7 @@ use super::config::{
     BcdtNorm, Config, DeepStackConfig, ExpertAct, MoeScoring, MropeLayout, NormStyle, SsmConfig,
     SsmKind,
 };
+use super::delta::{self, DeltaConfig};
 use super::moe::{self, ExpertProj, MoeDispatch, MoeLayerW, MoeSharedW};
 use super::moe_packed::PackedProj;
 use super::rope;
@@ -5260,6 +5261,85 @@ pub(crate) fn emit_ssm_probe_with(
         y = y.name,
         h = h_t.name,
         tail = tail.name,
+    )
+}
+
+// ===========================================================================
+// Gated delta-rule probe (issue #3352)
+// ===========================================================================
+//
+// `main(q, k, v, g, beta, [real_len,] s) -> (o, s')` runs ONLY the delta-rule
+// primitive ([`delta::delta_step`] or [`delta::delta_prefill`]), so
+// `spike/openxla/delta_oracle.py` can compile it with IREE and compare it
+// directly to HF `torch_recurrent_gated_delta_rule` /
+// `torch_chunk_gated_delta_rule` in fp32. The primitive has no weights; the
+// activation order is q, k, v, gate, beta, then the state, with `real_len`
+// between beta and the state on the prefill form.
+
+/// Append one f32 delta-probe argument and return its handle.
+fn delta_probe_arg(
+    decls: &mut Vec<ArgDecl>,
+    idx: &mut usize,
+    shape: Vec<usize>,
+    name: &str,
+) -> Val {
+    take_arg(decls, idx, Ty::f32(shape), format!("delta.{name}"))
+}
+
+/// Emit the delta-rule probe at the HF fp32 gate's precision.
+pub(crate) fn emit_delta_probe(c: &DeltaConfig, t: usize, mode: ProbeMode) -> String {
+    emit_delta_probe_with(c, t, mode, Precision::F32)
+}
+
+/// Emit the delta-rule probe at an explicit contraction precision.
+pub(crate) fn emit_delta_probe_with(
+    c: &DeltaConfig,
+    t: usize,
+    mode: ProbeMode,
+    precision: Precision,
+) -> String {
+    if let Err(error) = c.validate() {
+        panic!("emit_delta_probe: {error}");
+    }
+    assert!(t > 0, "emit_delta_probe: rows must be positive (rows={t})");
+    let (hv, dk, dv) = (c.n_v_heads, c.head_k_dim, c.head_v_dim);
+
+    let mut decls: Vec<ArgDecl> = Vec::new();
+    let mut idx = 0usize;
+    // The auxiliary probe ABI requires at least one resident weight. The
+    // primitive itself is weightless, so this `[1]` slot is carried unused.
+    let _unit = delta_probe_arg(&mut decls, &mut idx, vec![1], "unit");
+    let q = delta_probe_arg(&mut decls, &mut idx, vec![t, hv, dk], "q");
+    let k = delta_probe_arg(&mut decls, &mut idx, vec![t, hv, dk], "k");
+    let v = delta_probe_arg(&mut decls, &mut idx, vec![t, hv, dv], "v");
+    let g = delta_probe_arg(&mut decls, &mut idx, c.gate_shape(t), "g");
+    let beta = delta_probe_arg(&mut decls, &mut idx, vec![t, hv], "beta");
+
+    let mut b = Builder::new().with_precision(precision);
+    let (o, state) = match mode {
+        ProbeMode::Decode => {
+            let s = delta_probe_arg(&mut decls, &mut idx, vec![t, hv, dk, dv], "s0");
+            delta::delta_step(&mut b, c, &q, &k, &v, &g, &beta, &s)
+        }
+        ProbeMode::Prefill => {
+            let real_len = take_arg(
+                &mut decls,
+                &mut idx,
+                Ty::scalar("i32"),
+                "delta.real_len".into(),
+            );
+            let s0 = delta_probe_arg(&mut decls, &mut idx, vec![hv, dk, dv], "s0");
+            delta::delta_prefill(&mut b, c, &q, &k, &v, &g, &beta, &s0, &real_len)
+        }
+    };
+    let tys = [&o, &state].map(|value| value.ty.render());
+    format!(
+        "module @delta_probe {{\n  func.func public @main({sig}) -> ({outs}) {{\n{body}    return {o}, {s} : {outs}\n  }}\n}}\n",
+        sig = render_signature(&decls),
+        outs = tys.join(", "),
+        body = b.body(),
+        o = o.name,
+        s = state.name,
     )
 }
 

@@ -47,6 +47,10 @@
 
 mod builder;
 mod config;
+mod delta;
+mod delta_chunk;
+#[cfg(test)]
+mod delta_tests;
 mod falcon_h1_config;
 mod gemma3n;
 mod gemma3n_audio_attention;
@@ -210,6 +214,10 @@ pub(crate) use config::{BcdtNorm, SSM_DEFAULT_CHUNK_SIZE, SsmConfig, SsmKind};
 pub(crate) use config::{MixerKind, StateElem, StateTensorSpec};
 #[allow(unused_imports)]
 pub(crate) use ssm_scan::SsmPrefillForm;
+// Gated delta-rule types (issue #3352), consumed by the probe runner and the
+// #3353/#3354 model wiring.
+#[allow(unused_imports)]
+pub(crate) use delta::{DELTA_DEFAULT_CHUNK, DeltaConfig, DeltaGate};
 // `resolve_precision` and the precision-taking `*_with` emit variants are consumed
 // by the IREE execution path; the f32-default `emit_*` wrappers by the byte-exact
 // regression tests. Which set is live depends on the build cfg (`iree` vs `test`),
@@ -232,12 +240,12 @@ pub(crate) use model::{
     PREFILL_EMBEDDINGS_MASKED_VALUE, PositionInputMode, PrefillEmbeddingsDType,
     PrefillEmbeddingsInputMetadata, ProbeMode, emit_decode, emit_decode_batched,
     emit_decode_buffer_abi, emit_decode_ragged, emit_decode_ragged_with,
-    emit_decode_ragged_with_native, emit_decode_with, emit_decode_with_native, emit_moe_probe,
-    emit_moe_probe_with, emit_prefill, emit_prefill_embeddings,
-    emit_prefill_embeddings_deepstack_diagnostics_with, emit_prefill_embeddings_deepstack_with,
-    emit_prefill_embeddings_with, emit_prefill_with, emit_ssm_probe, emit_ssm_probe_with,
-    mrope_axis_selector, validate_prefill_embeddings_attention_bias,
-    validate_prefill_embeddings_metadata,
+    emit_decode_ragged_with_native, emit_decode_with, emit_decode_with_native, emit_delta_probe,
+    emit_delta_probe_with, emit_moe_probe, emit_moe_probe_with, emit_prefill,
+    emit_prefill_embeddings, emit_prefill_embeddings_deepstack_diagnostics_with,
+    emit_prefill_embeddings_deepstack_with, emit_prefill_embeddings_with, emit_prefill_with,
+    emit_ssm_probe, emit_ssm_probe_with, mrope_axis_selector,
+    validate_prefill_embeddings_attention_bias, validate_prefill_embeddings_metadata,
 };
 #[allow(unused_imports)]
 pub(crate) use molmo_vision::emit_molmo_vision;
@@ -3506,5 +3514,33 @@ mod tests {
         let cfg = SsmConfig::tiny_mamba2();
         std::fs::write(&out_path, emit_ssm_probe(&cfg, 16, t, mode))
             .expect("write MLXCEL_DUMP_OUT");
+    }
+
+    /// Opt-in graph dump for the out-of-crate delta-rule execution check (issue
+    /// #3352). Ignored by default; with `--ignored` and `MLXCEL_DUMP_OUT` set it
+    /// writes the delta-rule probe (`emit_delta_probe`) for the tiny config.
+    /// `MLXCEL_DELTA_GATE` is `scalar` (default) or `per_channel`;
+    /// `MLXCEL_DELTA_MODE` is `prefill` (default) or `decode`; `MLXCEL_DELTA_T`
+    /// sets the rows (default 16). The executing check is
+    /// `examples/xla_ssm_probe.rs --kernel delta`.
+    #[test]
+    #[ignore = "opt-in: writes the delta probe graph to disk for the spike/openxla execution check"]
+    fn dump_delta_probe_for_execution_check() {
+        let out_path =
+            std::env::var("MLXCEL_DUMP_OUT").expect("set MLXCEL_DUMP_OUT to the target .mlir path");
+        let t: usize = std::env::var("MLXCEL_DELTA_T")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16);
+        let gate = match std::env::var("MLXCEL_DELTA_GATE").as_deref() {
+            Ok("per_channel") => DeltaGate::PerChannel,
+            _ => DeltaGate::Scalar,
+        };
+        let mode = match std::env::var("MLXCEL_DELTA_MODE").as_deref() {
+            Ok("decode") => ProbeMode::Decode,
+            _ => ProbeMode::Prefill,
+        };
+        let cfg = DeltaConfig::tiny(gate);
+        std::fs::write(&out_path, emit_delta_probe(&cfg, t, mode)).expect("write MLXCEL_DUMP_OUT");
     }
 }

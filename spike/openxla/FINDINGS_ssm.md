@@ -483,3 +483,75 @@ O=nano30b-mlx-oracle.json   # mlxcel MLX on CUDA, see above
 gpu-lock run --tag x -- target/release/examples/xla_oracle_check --model $M --oracle $O --device cuda
 gpu-lock run --tag x -- target/release/examples/xla_batch_bench --model $M --prompts $O --device cuda --batch 4 --requests 8 --maxcap 24
 ```
+
+## Gated delta-rule primitive (issue #3352)
+
+Scope: the matrix-valued delta-rule recurrence that Qwen3-Next / Qwen3.5 (GatedDeltaNet) and Kimi-Linear (KDA) use in place of the selective scan (`src/lib/mlxcel-xla/src/emitter/delta.rs`, `delta_chunk.rs`), its one-layer probe (`emit_delta_probe`, `examples/xla_ssm_probe.rs --kernel delta`, `delta_oracle.py`, `delta_gate.sh`), and this record. Model wiring is #3353/#3354.
+
+### Design
+
+The one-step form follows HF `torch_recurrent_gated_delta_rule` in f32: optional per-head L2 norm on `q`/`k`, `q *= 1/sqrt(Dk)`, `S = S * exp(g)`, `kv = k^T S`, `delta = (v - kv) * beta`, `S += k outer delta`, `o = q^T S`. The state layout is `[Hv, Dk, Dv]` (key-major, the design record's order), so every contraction is `dot_general_keep_f32` and the recurrence stays f32 on any graph precision.
+
+The whole-prompt form is the chunked delta rule at `chunk = 64`, mirroring HF `torch_chunk_gated_delta_rule` and MLX `gated_delta_chunked`. Chunks are batched: `[T,Hv,*] -> [chunks,Hv,64,*]`, the inclusive log-gate cumsum is `prefix_add` (the same shifted-add form the Mamba2 scan uses, no `reduce_window`), and `(I + T) [Wv | R] = [beta*V | beta*gamma*K]` is solved by a fixed 64-step forward substitution vectorized over chunks and heads (row `r` is finished, then its strictly-lower column is removed from every later row). The inter-chunk state is a sequential `T/64` scan, `S' = exp(L_last) S + kd^T v_new` with `kd = k * exp(L_last - L)`. Padded rows (`t >= real_len`, and the zero tail to a whole chunk) get `g = 0`, `beta = 0`, and zero activations, so they never advance the state. The gate modes differ only in the gate shape and the decay broadcast: `Scalar` (`g [.., Hv]`, one log-decay per head) multiplies the whole `Dk x Dv` slab, `PerChannel` (`g [.., Hv, Dk]`) multiplies each key-channel row. For the per-channel mode the intra-chunk matrix is `sum_d exp(L_r,d - L_j,d) k_r,d k_j,d`, built from a `[chunks,Hv,64,64,Dk]` ratio tensor; that tensor is the memory lever to watch when #3353/#3354 emit it at production `Dk`.
+
+The probe's auxiliary module carries one unused `[1]` resident weight (`delta.unit`) because the probe ABI requires at least one; the primitive itself is weightless.
+
+### Lowering at context_capacity 256 and 4096
+
+Tiny probe dims (`Hk 2`, `Hv 4`, `Dk 8`, `Dv 8`), `real_len = capacity - capacity/8`. Compile columns are the emitted graph compiled directly by `iree-compile` (`seconds / peak compiler RSS MiB`), uncached; transient is the device scratch IREE plans for one call. Error is the max-abs against the fp32 reference (`delta_oracle.py`), worst over `o` and the final `S`.
+
+| gate | capacity | ops | dispatches | llvm-cpu compile | rocm compile | transient MiB | err local-task | err hip |
+|------|---------:|----:|-----------:|-----------------:|-------------:|--------------:|---------------:|--------:|
+| scalar | 256 | 597 | 115 | 4.41 / 176.5 | 1.20 / 203.8 | 1.0 | 5.66e-7 | 6.26e-7 |
+| scalar | 4096 | 1917 | 475 | 24.62 / 251.3 | 6.61 / 268.8 | 15.3 | 2.32e-6 | 2.62e-6 |
+| per_channel | 256 | 601 | 116 | 4.80 / 184.5 | 1.20 / 204.0 | 6.7 | 3.58e-7 | 4.77e-7 |
+| per_channel | 4096 | 1921 | 476 | 22.01 / 256.0 | 6.40 / 268.0 | 107.2 | 5.96e-7 | 5.96e-7 |
+
+The 64-step substitution is the fixed part of the graph, about 509 ops of the 597 at 256; capacity only adds the 22-op inter-chunk scan step per chunk (4 `dot_general`s plus slicing), so 4 chunks give 597 and 64 chunks give 1917. This is the opposite profile from the Mamba2 chunked SSD (157 ops flat in `T`): the risk the issue flagged, "graph size of the unrolled 64-step substitution per layer, measure at 4096", is bounded, and the growth that does happen is the `T/64` sequential inter-chunk scan. ROCm compiles the 4096 graph in under 7 s because the graph is a long straight-line sequence of small dispatches; llvm-cpu needs 22 to 25 s. The per-channel 4096 transient is 107 MiB against 15 MiB for scalar, all of it the `[64,4,64,64,8]` ratio tensor; a production `Dk` multiplies that by 16, which is why the per-channel chunk form should be revisited before it is wired at full width.
+
+### Acceptance results
+
+Every case of `spike/openxla/delta_gate.sh` on `local-task` (GB10 host, IREE llvm-cpu) and `hip` (gfx1151), tolerance `5e-5`. Scalar prefill is checked against both HF `torch_chunk_gated_delta_rule` and HF `torch_recurrent_gated_delta_rule`; the two agree, and the columns show the worse of the pair. Per-channel has no Transformers chunk reference, so it uses the naive fp32 recurrence in `delta_oracle.py`.
+
+| case | gate | o local-task | S local-task | o hip | S hip |
+|------|------|-------------:|-------------:|------:|------:|
+| decode, B=1 | scalar | 1.49e-8 | 1.19e-7 | 1.49e-8 | 2.38e-7 |
+| decode, B=3 | scalar | 2.98e-8 | 1.79e-7 | 2.98e-8 | 1.19e-7 |
+| decode, B=1 | per_channel | 1.12e-8 | 1.19e-7 | 1.49e-8 | 1.19e-7 |
+| decode, B=3 | per_channel | 5.96e-8 | 1.19e-7 | 5.96e-8 | 1.19e-7 |
+| prefill, real_len 100 < 256 | scalar | 5.36e-7 | 5.36e-7 | 5.36e-7 | 5.36e-7 |
+| prefill, real_len = 256 | scalar | 5.66e-7 | 8.05e-7 | 6.26e-7 | 8.05e-7 |
+| prefill, capacity 250, real_len 197 (not a 64 multiple) | scalar | 5.36e-7 | 2.38e-7 | 4.77e-7 | 3.58e-7 |
+| prefill, real_len 150, seed 11 (carried input state) | scalar | 5.07e-7 | 3.58e-7 | 5.66e-7 | 4.77e-7 |
+| prefill, real_len 100 < 256 | per_channel | 2.38e-7 | 4.17e-7 | 2.38e-7 | 5.36e-7 |
+| prefill, real_len = 256 | per_channel | 2.38e-7 | 8.34e-7 | 2.68e-7 | 9.54e-7 |
+| prefill, capacity 250, real_len 197 (not a 64 multiple) | per_channel | 2.38e-7 | 4.02e-7 | 3.58e-7 | 5.07e-7 |
+
+Both gates report `DELTA GATE: PASS` (11/11 cases per device), worst max-abs `9.54e-7` (hip, per-channel full) against the `5e-5` bar.
+
+Reproduce the gate (build once with the backend's IREE env loaded):
+
+```bash
+eval "$(scripts/iree/setup-cuda.sh --env)"     # or setup-rocm.sh on the ROCm host
+cargo build --release --features xla-iree --example xla_ssm_probe
+PY=spike/openxla/.venv/bin/python
+MLXCEL_ORACLE_PYTHON=$PY spike/openxla/delta_gate.sh /tmp/delta-gate-local local-task
+# ROCm host, under the host-wide GPU lock:
+MLXCEL_ORACLE_PYTHON=$PY scripts/rocm_gpu_guard.sh --hold -- \
+    spike/openxla/delta_gate.sh /tmp/delta-gate-hip hip
+```
+
+Reproduce the lowering table (one backend at a time):
+
+```bash
+$PY spike/openxla/delta_lowering_measure.py --out /tmp/delta-lowering \
+    --gates scalar,per_channel --capacities 256,4096 \
+    --targets llvm-cpu --devices local-task      # or --targets rocm --devices hip
+```
+
+### Notes for #3353/#3354
+
+- The primitive starts after the short causal conv; the model layer reuses `conv1d_causal_prefill`, `conv1d_tail` and `conv1d_causal_step` from `ssm.rs`. State order is `delta_s [L, Hv, Dk, Dv]` then `delta_conv [L, K-1, conv_dim]`, both f32.
+- `DeltaConfig::validate` enforces the `Hv` multiple of `Hk` head repeat, positive dims, `chunk <= 256`, and `conv_kernel >= 2`; `n_k_heads` is not read by the primitive because the caller passes `q`/`k` already repeated to `Hv`.
+- The probe computes f32 only. The HF fp32 gate is what this unit promises; an f16 path, if #3353 wants one, has to decide what happens to the per-channel ratio and the state precision first.
+

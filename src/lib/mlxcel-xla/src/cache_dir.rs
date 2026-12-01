@@ -67,6 +67,9 @@ pub(crate) enum XlaCache {
     AuxSmoke,
     /// The single-layer SSM mixer probe (issue #3337).
     SsmProbe,
+    /// The single-layer gated delta-rule probe (issue #3352).
+    #[cfg_attr(not(feature = "iree"), allow(dead_code))]
+    DeltaProbe,
     /// The bounded numeric-oracle probes.
     #[cfg_attr(not(feature = "micro-oracle"), allow(dead_code))]
     NumericProbes,
@@ -87,6 +90,7 @@ impl XlaCache {
             Self::Qmv4 => "qmv4",
             Self::AuxSmoke => "aux-smoke",
             Self::SsmProbe => "ssm-probe",
+            Self::DeltaProbe => "delta-probe",
             Self::NumericProbes => "numeric-probes",
         }
     }

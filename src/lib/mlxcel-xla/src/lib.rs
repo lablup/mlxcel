@@ -129,6 +129,10 @@ mod state_ffi;
 #[cfg(any(feature = "iree", test))]
 #[cfg_attr(not(feature = "iree"), allow(dead_code))]
 mod ssm_probe;
+// The gated delta-rule probe (issue #3352) follows the same split.
+#[cfg(any(feature = "iree", test))]
+#[cfg_attr(not(feature = "iree"), allow(dead_code))]
+mod delta_probe;
 #[cfg(any(feature = "iree", test))]
 #[cfg_attr(not(feature = "iree"), allow(dead_code))]
 mod tuning;
@@ -221,6 +225,8 @@ pub use context::{
     context_capacity_buckets_from_env, context_capacity_from_env, derive_context_buckets,
     resolve_context_capacity, validate_request_capacity,
 };
+#[cfg(feature = "iree")]
+pub use delta_probe::{DeltaProbeInputs, DeltaProbeOutputs, DeltaProbeSpec, run_delta_probe};
 #[cfg(feature = "diagnostics")]
 pub use diagnostic_flags::{
     configure_diagnostic_local_task_threads, diagnostic_local_task_threads_are_configured,
