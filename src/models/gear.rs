@@ -1429,7 +1429,7 @@ fn load_conv_bias(
 /// `std::terminate` at the first forward pass, not a load error.
 /// [`UnifiedLinear::check_input_width`] carries the input half; this also checks
 /// the weight's first axis, which is the output width for a 2-D plane whether or
-/// not it is packed.
+/// not it is packed, and requires an optional bias to match that width.
 fn check_projection(
     layer: &UnifiedLinear,
     label: &str,
@@ -1450,6 +1450,24 @@ fn check_projection(
              which crosses the cxx bridge as an uncatchable abort rather than a load error.",
             out.map_or_else(|| "unknown".to_string(), |width| width.to_string())
         ));
+    }
+    // `attention_bias` in `config.json` selects whether these biases must exist,
+    // so a shipped bias of another length is a config-against-tensor mismatch,
+    // not just a corrupt tensor. It is added to the projection output, which
+    // throws at the first forward when the lengths disagree.
+    let bias = match layer {
+        UnifiedLinear::Regular(linear) => linear.bias.as_ref(),
+        UnifiedLinear::Quantized { bias, .. } => bias.as_ref(),
+    };
+    if let Some(bias) = bias {
+        let bias_shape = mlxcel_core::array_shape(bias);
+        if bias_shape.len() != 1 || !dim_eq(bias_shape[0], out_features) {
+            return Err(format!(
+                "{label}.bias: shape {bias_shape:?} must be a 1-D [{out_features}] bias; it is \
+                 added to the projection output, which throws at the first forward pass when the \
+                 length disagrees with the config-derived width."
+            ));
+        }
     }
     Ok(())
 }

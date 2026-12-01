@@ -1089,6 +1089,18 @@ fn from_weights_rejects_hostile_checkpoint_shapes() {
     let err = expect_err("norm width", &weights, &tiny_args());
     assert!(err.contains("input_layernorm.weight"), "{err}");
 
+    // A projection bias whose length disagrees with the config-derived output
+    // width (`attention_bias` is true in the fixture, so it must exist).
+    let mut weights = tiny_weights();
+    rng.insert(
+        &mut weights,
+        "model.layers.1.self_attn.q_proj.bias",
+        &[KV_DIM],
+        0.05,
+    );
+    let err = expect_err("projection bias length", &weights, &tiny_args());
+    assert!(err.contains("q_proj.bias"), "{err}");
+
     // Positive control: the unmodified fixture still loads.
     assert!(GearModel::from_weights(&tiny_weights(), &tiny_args()).is_ok());
 }
