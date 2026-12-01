@@ -455,7 +455,7 @@ impl Gemma4VLModel {
         input_embeddings: Option<&MlxArray>,
         per_layer_inputs: Option<&MlxArray>,
         mask: Option<&MlxArray>,
-        seq_id: Option<SequenceId>,
+        state: Option<&mut [mlxcel_core::cache::LayerState]>,
         capture_layer_ids: Option<&[usize]>,
         sinks: Option<&mut crate::models::Gemma4SpeculativeSinks>,
         per_row_valid_end: Option<&[i32]>,
@@ -465,7 +465,7 @@ impl Gemma4VLModel {
             input_embeddings,
             per_layer_inputs,
             mask,
-            seq_id,
+            state,
             capture_layer_ids,
             sinks,
             per_row_valid_end,
@@ -478,12 +478,12 @@ impl Gemma4VLModel {
     /// VLM wrapper holds no additional speculative state to undo.
     pub fn rollback_speculative_cache(
         &self,
-        seq_id: Option<SequenceId>,
+        state: Option<&mut [mlxcel_core::cache::LayerState]>,
         accepted: &[i32],
         block_size: i32,
     ) -> Result<(), String> {
         self.text_model
-            .rollback_speculative_cache(seq_id, accepted, block_size)
+            .rollback_speculative_cache(state, accepted, block_size)
     }
 }
 
@@ -655,6 +655,42 @@ impl LanguageModel for Gemma4VLModel {
 
     fn sequence_state_layout(&self) -> SequenceStateLayout {
         self.text_model.sequence_state_layout()
+    }
+
+    fn layer_state_kinds(&self) -> Option<Vec<mlxcel_core::cache::LayerStateKind>> {
+        LanguageModel::layer_state_kinds(&self.text_model)
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<mlxcel_core::cache::LayerState>> {
+        LanguageModel::make_layer_state(&self.text_model)
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<mlxcel_core::cache::LayerStateSnapshotSpec> {
+        LanguageModel::layer_state_snapshot_spec(&self.text_model)
+    }
+
+    fn forward_layer_state(
+        &self,
+        request: &mlxcel_core::cache::LayerStateForward<'_>,
+        rows: &mut [&mut [mlxcel_core::cache::LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let per_layer_inputs = if request.input_embeddings.is_some() {
+            match request.seq_ids.and_then(|ids| ids.first().copied()) {
+                Some(id) => self
+                    .per_layer_inputs_state
+                    .take_for_sequence(id)
+                    .or_else(|| self.per_layer_inputs_state.take_fallback()),
+                None => self.per_layer_inputs_state.take_fallback(),
+            }
+        } else {
+            None
+        };
+        self.text_model.forward_layer_state_with_vlm_inputs(
+            request,
+            rows,
+            per_layer_inputs.as_ref().and_then(|arr| arr.as_ref()),
+            None,
+        )
     }
 
     fn prepare_sequence_state(&self, seq_id: SequenceId) {

@@ -27,7 +27,6 @@
 use crate::distributed::pipeline::LayerFilter;
 use crate::distributed::pipeline::StageExecutionOutput;
 use crate::distributed::pipeline::partial_loading::filter_weight_map;
-use crate::models::kv_ring_checkpoint;
 use crate::models::kv_snapshot::{self, KvSnapshotNames};
 use crate::models::model_owned::KvCacheLayerModes;
 use crate::models::rope_utils::{RopeScalingSpec, printable_label};
@@ -805,29 +804,6 @@ impl Cache {
         match self {
             Cache::Standard(cache) => kv_snapshot::restore_standard(cache, snapshot, prefix, names),
             Cache::Rotating(cache) => kv_snapshot::restore_rotating(cache, snapshot, prefix, names),
-        }
-    }
-
-    /// Restore this layer from a ring checkpoint and its donor (issue #3255):
-    /// a sliding layer from the checkpoint's ring, a global layer from the
-    /// donor cut back to `target` tokens.
-    ///
-    /// Used by: Gemma 3, AFMoE.
-    pub(crate) fn restore_from_ring_checkpoint(
-        &mut self,
-        checkpoint: &ModelStateSnapshot,
-        donor: &ModelStateSnapshot,
-        prefix: &str,
-        target: i32,
-        names: KvSnapshotNames,
-    ) -> Result<(), String> {
-        match self {
-            Cache::Standard(cache) => {
-                kv_ring_checkpoint::restore_standard_from_donor(cache, donor, prefix, target, names)
-            }
-            Cache::Rotating(cache) => kv_ring_checkpoint::restore_rotating_from_checkpoint(
-                cache, checkpoint, donor, prefix, target, names,
-            ),
         }
     }
 

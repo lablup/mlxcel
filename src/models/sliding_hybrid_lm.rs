@@ -22,9 +22,8 @@
 //! [`SlidingHybridModel::FAMILY`] and [`SlidingHybridModel::KV_NAMES`], and
 //! each impl delegates to them (issue #3297).
 //!
-//! Used by: AFMoE (`src/models/afmoe.rs`), Kolibri-1
-//! (`src/models/kolibri1_lm.rs`), PLaMo 3 (`src/models/plamo3_lm.rs`) and
-//! Spark-X2.5 (`src/models/spark2_5_lm.rs`).
+//! Used by: Kolibri-1 (`src/models/kolibri1_lm.rs`), PLaMo 3
+//! (`src/models/plamo3_lm.rs`) and Spark-X2.5 (`src/models/spark2_5_lm.rs`).
 
 use mlxcel_core::cache::{CachePool, KVCacheMode, SequenceId, SequenceStateLayout};
 use mlxcel_core::generate::{LanguageModel, ModelStateSnapshot};
@@ -32,7 +31,6 @@ use mlxcel_core::layers::KVCache;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use crate::models::gemma3::Cache;
-use crate::models::kv_ring_checkpoint;
 use crate::models::kv_snapshot::KvSnapshotNames;
 use crate::models::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
 use mlxcel_core::cache::LayerStateKind;
@@ -243,41 +241,6 @@ pub(crate) fn restore_sequence_state_truncated<M: SlidingHybridModel>(
         cache
             .truncate_to(target, M::KV_NAMES)
             .map_err(|err| format!("{prefix}: {err}"))?;
-    }
-    model
-        .hybrid_sequence_state()
-        .replace_sequence_state(seq_id, state);
-    Ok(())
-}
-
-/// [`LanguageModel::state_checkpoint_from_snapshot`]: a ring-only checkpoint
-/// (issue #3255) holding the sliding layers' rings, which a longer snapshot
-/// of the same conversation cannot give back once they have wrapped.
-pub(crate) fn state_checkpoint_from_snapshot<M: SlidingHybridModel>(
-    model: &M,
-    snapshot: &ModelStateSnapshot,
-) -> Option<ModelStateSnapshot> {
-    kv_ring_checkpoint::ring_checkpoint(snapshot, M::FAMILY, model.hybrid_num_layers(), M::KV_NAMES)
-}
-
-/// [`LanguageModel::restore_sequence_state_from_checkpoint`]: the sliding
-/// layers from `checkpoint`, the global layers from `donor`.
-pub(crate) fn restore_sequence_state_from_checkpoint<M: SlidingHybridModel>(
-    model: &M,
-    seq_id: SequenceId,
-    checkpoint: &ModelStateSnapshot,
-    donor: &ModelStateSnapshot,
-) -> Result<(), String> {
-    let target = kv_ring_checkpoint::checkpoint_target(checkpoint, donor, M::FAMILY, M::KV_NAMES)?;
-    let mut state = model.hybrid_make_internal_caches();
-    for (idx, cache) in state.iter_mut().enumerate() {
-        cache.restore_from_ring_checkpoint(
-            checkpoint,
-            donor,
-            &format!("layer{idx}"),
-            target,
-            M::KV_NAMES,
-        )?;
     }
     model
         .hybrid_sequence_state()

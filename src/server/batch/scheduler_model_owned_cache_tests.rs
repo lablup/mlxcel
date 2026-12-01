@@ -718,3 +718,65 @@ fn a_retried_turn_restores_the_boundary_snapshot_its_warmup_extended() {
         "the boundary snapshot and the warmed next-turn prefix"
     );
 }
+
+fn scheduler_for_loaded(model: LoadedModel, store: Arc<PromptCacheStore>) -> BatchScheduler {
+    let (_tx, rx) = mpsc::channel();
+    let sched = BatchScheduler::with_config(
+        model,
+        MlxcelTokenizer::stub(),
+        vec![EOS_ID],
+        rx,
+        4,
+        8,
+        Arc::new(BatchMetrics::new()),
+        Arc::new(BatchObservability::new()),
+        0,
+        false,
+        PreemptionPolicy::default(),
+        1,
+        DecodeStorageBackend::Paged,
+    )
+    .with_prompt_cache(Some(store));
+    install_thread_local_default_stream(sched.generation_stream.as_ref());
+    sched
+}
+
+fn assert_paged_override_completes_and_reuses_snapshot(model: LoadedModel) {
+    let store = test_store();
+    let mut sched = scheduler_for_loaded(model, store.clone());
+    let prompt = vec![1, 2, 3, 4, 5, 6];
+    let rx1 = enqueue_turn(&mut sched, &prompt, 4);
+    let out1 = finish_turn(&mut sched, &rx1);
+    assert!(!out1.generated_token_ids.is_empty());
+    assert!(
+        store.stats().snapshot_entries >= 1,
+        "first turn must donate a snapshot under paged decode override"
+    );
+
+    let rx2 = enqueue_turn(&mut sched, &prompt, 4);
+    let out2 = finish_turn(&mut sched, &rx2);
+    assert_eq!(
+        out2.generated_token_ids, out1.generated_token_ids,
+        "reused snapshot under paged decode override must decode identically"
+    );
+    assert!(
+        store.stats().snapshot_hits >= 1,
+        "second turn must hit the donated snapshot under paged decode override"
+    );
+}
+
+#[test]
+fn gemma4_scheduler_under_paged_decode_override_completes_and_reuses_snapshot() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    assert_paged_override_completes_and_reuses_snapshot(LoadedModel::Gemma4(
+        crate::models::gemma4_tests::build_synthetic_kv_shared_wrapper(),
+    ));
+}
+
+#[test]
+fn afmoe_scheduler_under_paged_decode_override_completes_and_reuses_snapshot() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    assert_paged_override_completes_and_reuses_snapshot(LoadedModel::Afmoe(
+        crate::models::afmoe::tests::build_tiny_afmoe(),
+    ));
+}

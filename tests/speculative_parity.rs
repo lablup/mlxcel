@@ -1152,7 +1152,14 @@ fn greedy_parity_mtp_gemma4_batched_b4_matches_b1() {
         // Each B=1 run gets a fresh per-sequence cache slot via a unique
         // SequenceId so the runs do not alias each other's KV cache.
         let seq_id = mlxcel_core::cache::SequenceId::from_raw(1000 + row as u64);
-        let adapter = Gemma4MtpTargetAdapter::new(wrapper, Some(seq_id));
+        let mut layer_state = mlxcel_core::generate::LanguageModel::make_layer_state(wrapper)
+            .expect("Gemma 4 layer state");
+        let adapter = Gemma4MtpTargetAdapter::for_sequence(
+            wrapper,
+            seq_id,
+            Some(&mut layer_state),
+            block_size,
+        );
         let (mut drafter, kind) =
             load_drafter(&draft_path, Some(DrafterKind::Mtp)).expect("MTP drafter must load");
         assert_eq!(kind, DrafterKind::Mtp);
@@ -1309,7 +1316,14 @@ fn greedy_parity_mtp_gemma4_batched_b4_ragged_matches_b1() {
     let mut reference: Vec<Vec<i32>> = Vec::with_capacity(prompts.len());
     for (row, prompt) in prompts.iter().enumerate() {
         let seq_id = mlxcel_core::cache::SequenceId::from_raw(2000 + row as u64);
-        let adapter = Gemma4MtpTargetAdapter::new(wrapper, Some(seq_id));
+        let mut layer_state = mlxcel_core::generate::LanguageModel::make_layer_state(wrapper)
+            .expect("Gemma 4 layer state");
+        let adapter = Gemma4MtpTargetAdapter::for_sequence(
+            wrapper,
+            seq_id,
+            Some(&mut layer_state),
+            block_size,
+        );
         let (mut drafter, kind) =
             load_drafter(&draft_path, Some(DrafterKind::Mtp)).expect("MTP drafter must load");
         assert_eq!(kind, DrafterKind::Mtp);
@@ -1485,7 +1499,14 @@ fn mtp_gemma4_ragged_throughput_probe() {
         let mut total = 0_usize;
         for (row, prompt) in prompts.iter().enumerate() {
             let seq_id = mlxcel_core::cache::SequenceId::from_raw(seq_base + row as u64);
-            let adapter = Gemma4MtpTargetAdapter::new(wrapper, Some(seq_id));
+            let mut layer_state = mlxcel_core::generate::LanguageModel::make_layer_state(wrapper)
+                .expect("Gemma 4 layer state");
+            let adapter = Gemma4MtpTargetAdapter::for_sequence(
+                wrapper,
+                seq_id,
+                Some(&mut layer_state),
+                block_size,
+            );
             let (mut drafter, _kind) =
                 load_drafter(&draft_path, Some(DrafterKind::Mtp)).expect("MTP drafter must load");
             drafter
@@ -1639,7 +1660,14 @@ fn b1_batched_baseline_probe() {
         ];
         for (row, prompt) in prompts.iter().enumerate() {
             let seq_id = mlxcel_core::cache::SequenceId::from_raw(3000 + row as u64);
-            let adapter = Gemma4MtpTargetAdapter::new(wrapper, Some(seq_id));
+            let mut layer_state = mlxcel_core::generate::LanguageModel::make_layer_state(wrapper)
+                .expect("Gemma 4 layer state");
+            let adapter = Gemma4MtpTargetAdapter::for_sequence(
+                wrapper,
+                seq_id,
+                Some(&mut layer_state),
+                block_size,
+            );
             let (mut drafter, _) =
                 load_drafter(&draft_path, Some(DrafterKind::Mtp)).expect("MTP drafter must load");
             drafter

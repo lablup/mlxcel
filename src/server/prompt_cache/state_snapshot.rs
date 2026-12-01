@@ -131,6 +131,16 @@ impl StatePolicy {
         token_len: usize,
     ) -> Result<Option<ModelStateSnapshot>, String> {
         self.check_layers(layers)?;
+        // A rotating cache in speculative-rollback buffered mode stores
+        // chronological keys rather than physical ring order; restoring it into
+        // classic decode or suffix prefill would bypass the verify-only layout
+        // correction. Decline donation while buffered mode is active.
+        if layers
+            .iter()
+            .any(|layer| matches!(layer, LayerState::Rotating(cache) if cache.buffer_size > 0))
+        {
+            return Ok(None);
+        }
         let mut snapshot = ModelStateSnapshot::new(self.spec.family, token_len);
         let names = self.windowed_names();
         for (layer_idx, layer) in layers.iter().enumerate() {
