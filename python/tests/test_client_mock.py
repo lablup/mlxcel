@@ -136,6 +136,29 @@ def test_model_auto_discovery(llm: Any) -> None:
     assert llm.model == MODEL_ID
 
 
+def test_explicit_model_id_skips_discovery() -> None:
+    _LAST_BODY.clear()
+    with mlxcel.LLM(transport=httpx.MockTransport(_handler), model_id="second") as client:
+        assert client.model == "second"
+        client.generate("hello")
+    assert "/v1/models" not in _LAST_BODY
+    assert _LAST_BODY["/v1/completions"]["model"] == "second"
+
+
+def test_async_explicit_model_id_skips_discovery() -> None:
+    _LAST_BODY.clear()
+
+    async def go() -> None:
+        transport = httpx.MockTransport(_handler)
+        async with mlxcel.AsyncLLM(transport=transport, model_id="second") as client:
+            assert client.model == "second"
+            await client.chat([{"role": "user", "content": "hello"}])
+
+    _run(go())
+    assert "/v1/models" not in _LAST_BODY
+    assert _LAST_BODY["/v1/chat/completions"]["model"] == "second"
+
+
 def test_generate(llm: Any) -> None:
     assert llm.generate("hello") == "generated text"
 
