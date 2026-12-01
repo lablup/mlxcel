@@ -63,27 +63,32 @@
 //! a PLAIN full-weight `rms_norm` (no `n_groups` reshape), and the SSM
 //! `time_step_limit` is the `ssm_update` default `(0.001, 100.0)`.
 //!
-//! Because the Mamba2 conv/SSM state is recurrent (not per-token positional), the
-//! model owns a mixed per-layer cache (`Mamba2Cache` for Mamba layers, `KVCache`
-//! for attention layers) through [`ModelOwnedSequenceState`] and reports
-//! native batched decode by stacking recurrent states and isolating attention
-//! histories per sequence. Mixed initialized recurrent states use row fallback.
+//! Because the Mamba2 conv/SSM state is recurrent (not per-token positional),
+//! per-sequence state is stored as scheduler-owned `LayerState` (`Recurrent`
+//! for Mamba layers, `Full` for attention layers) and native batched decode
+//! stacks recurrent states while isolating attention histories per sequence.
+//! Mixed initialized recurrent states use row fallback.
 
 use super::recurrent_batch::*;
 use mlxcel_core::batched_decode::{SplitAttention, SplitAttentionShape, forward_split_attention};
-use mlxcel_core::cache::{BatchedAttentionMetadata, CachePool, SequenceId, SequenceStateLayout};
-use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode_with_ids};
+use mlxcel_core::cache::{
+    BatchedAttentionMetadata, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
+    LayerStateSnapshotSpec, RecurrentState, SequenceId,
+};
+use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{PrefillAttention, prefill_causal_mask, silu, slice_axis};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::path::Path;
 
 use super::mamba2::Mamba2Cache;
-use super::model_owned::ModelOwnedSequenceState;
+#[cfg(test)]
 use super::recurrent_snapshot::{push_optional, restore_optional};
 use super::ssd_scan::{SSD_CHUNK_SIZE, SSD_SCHEDULE_TOKENS, SsdEval, chunked_ssd_scan};
+use super::ssm_layer_state::{LayerStateCodec, LentStates, check_forward_rows, refuse_sequence_id};
 use super::switch_layers::{SwitchGLU, moe_weighted_sum};
 
 // Configuration.
@@ -907,7 +912,8 @@ impl GraniteMoeHybridLayerCache {
         }
     }
 
-    fn snapshot_into(
+    #[cfg(test)]
+    pub(crate) fn snapshot_into(
         &self,
         snapshot: &mut mlxcel_core::generate::ModelStateSnapshot,
         prefix: &str,
@@ -923,7 +929,12 @@ impl GraniteMoeHybridLayerCache {
         }
     }
 
-    fn restore_from(&mut self, snapshot: &mlxcel_core::generate::ModelStateSnapshot, prefix: &str) {
+    #[cfg(test)]
+    pub(crate) fn restore_from(
+        &mut self,
+        snapshot: &mlxcel_core::generate::ModelStateSnapshot,
+        prefix: &str,
+    ) {
         match self {
             GraniteMoeHybridLayerCache::Mamba(mamba) => {
                 mamba.restore_from(snapshot, &format!("{prefix}.mamba"));
@@ -1016,6 +1027,63 @@ pub(crate) fn inject_at_positions(
     mlxcel_core::expand_dims(&result, 0)
 }
 
+const GRANITE_MAMBA_SLOTS: [&str; 2] = ["conv_state", "ssm_state"];
+
+pub(crate) const GRANITE_MOE_HYBRID_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec =
+    LayerStateSnapshotSpec {
+        family: "granitemoehybrid",
+        label: "GraniteMoeHybrid",
+        encoding: LayerStateEncoding::RecurrentHybrid {
+            attention: Some("attn"),
+            attention_modes: false,
+            rotating: None,
+            recurrent: Some("mamba"),
+            skip_empty_index: false,
+        },
+    };
+
+impl LayerStateCodec for GraniteMoeHybridLayerCache {
+    fn check_layer_state(layer: &LayerState, layer_idx: usize) -> Result<(), String> {
+        if matches!(layer, LayerState::Kv(_) | LayerState::Recurrent(_)) {
+            Ok(())
+        } else {
+            Err(format!(
+                "GraniteMoeHybrid forward over a {} layer {layer_idx}: expected full or recurrent state",
+                layer.storage_name()
+            ))
+        }
+    }
+
+    fn take_from_layer_state(layer: &mut LayerState) -> Self {
+        match layer {
+            LayerState::Recurrent(state) => GraniteMoeHybridLayerCache::Mamba(Mamba2Cache {
+                conv_state: state.take(GRANITE_MAMBA_SLOTS[0]),
+                ssm_state: state.take(GRANITE_MAMBA_SLOTS[1]),
+            }),
+            _ => match std::mem::replace(layer, LayerState::Empty) {
+                LayerState::Kv(kv) => GraniteMoeHybridLayerCache::Attention(kv),
+                _ => unreachable!("every layer was checked above"),
+            },
+        }
+    }
+
+    fn return_to_layer_state(self, layer: &mut LayerState) {
+        match (layer, self) {
+            (LayerState::Recurrent(state), GraniteMoeHybridLayerCache::Mamba(mc)) => {
+                state.put(GRANITE_MAMBA_SLOTS[0], mc.conv_state);
+                state.put(GRANITE_MAMBA_SLOTS[1], mc.ssm_state);
+            }
+            (layer, GraniteMoeHybridLayerCache::Attention(kv)) => *layer = LayerState::Kv(kv),
+            (layer, GraniteMoeHybridLayerCache::Mamba(mc)) => {
+                let mut state = RecurrentState::with_slots(&GRANITE_MAMBA_SLOTS);
+                state.put(GRANITE_MAMBA_SLOTS[0], mc.conv_state);
+                state.put(GRANITE_MAMBA_SLOTS[1], mc.ssm_state);
+                *layer = LayerState::Recurrent(state);
+            }
+        }
+    }
+}
+
 pub struct GraniteMoeHybridModel {
     config: ModelArgs,
     embed_tokens: UnifiedEmbedding,
@@ -1025,14 +1093,10 @@ pub struct GraniteMoeHybridModel {
     embedding_multiplier: f32,
     logits_scaling: f32,
     eos_token_ids: Vec<i32>,
-    sequence_state: ModelOwnedSequenceState<GraniteMoeHybridLayerCache>,
+    fallback: RefCell<Vec<GraniteMoeHybridLayerCache>>,
 }
 
 impl GraniteMoeHybridModel {
-    pub(crate) fn validate_sequence_states(&self, seq_ids: &[SequenceId]) -> Result<(), String> {
-        self.sequence_state.validate_sequence_states(seq_ids)
-    }
-
     fn batch_states_uniform(states: &[Vec<GraniteMoeHybridLayerCache>]) -> bool {
         (0..states[0].len()).all(|idx| {
             let rows: Vec<_> = states
@@ -1178,18 +1242,24 @@ impl GraniteMoeHybridModel {
         seq_id: Option<mlxcel_core::cache::SequenceId>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
-        let run = |internal: &mut [GraniteMoeHybridLayerCache]| {
-            let h = mlxcel_core::multiply_scalar(inputs_embeds, self.embedding_multiplier);
-            self.run_from_embedded(h, internal, injection, row)
-        };
-        match seq_id {
-            Some(_) => self.sequence_state.with_or_create_sequence_state(
-                seq_id,
-                || GraniteMoeHybridModel::make_caches(self),
-                run,
-            ),
-            None => self.sequence_state.with_sequence_state(None, run),
+        if let Some(id) = seq_id {
+            refuse_sequence_id("GraniteMoeHybrid", id);
         }
+        let h = mlxcel_core::multiply_scalar(inputs_embeds, self.embedding_multiplier);
+        let mut fallback = self.fallback.borrow_mut();
+        self.run_from_embedded(h, &mut fallback, injection, row)
+    }
+
+    pub(crate) fn forward_embeds_layer_state(
+        &self,
+        inputs_embeds: &MlxArray,
+        injection: Option<&HybridInjection>,
+        state: &mut [LayerState],
+        row: Option<usize>,
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let mut caches = LentStates::<GraniteMoeHybridLayerCache>::take(state)?;
+        let h = mlxcel_core::multiply_scalar(inputs_embeds, self.embedding_multiplier);
+        Ok(self.run_from_embedded(h, &mut caches, injection, row))
     }
 
     /// Run the decoder stack + norm + head from an already-`embedding_multiplier`
@@ -1428,7 +1498,7 @@ impl GraniteMoeHybridModel {
             embedding_multiplier,
             logits_scaling,
             eos_token_ids,
-            sequence_state: ModelOwnedSequenceState::new(internal_caches),
+            fallback: RefCell::new(internal_caches),
         })
     }
 }
@@ -1627,12 +1697,94 @@ fn get_weight_copy(weights: &WeightMap, name: &str) -> Result<UniquePtr<MlxArray
 // LanguageModel trait implementation.
 
 impl LanguageModel for GraniteMoeHybridModel {
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.num_layers())
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(
+            self.layers
+                .iter()
+                .map(|layer| match &layer.mixer {
+                    Mixer::Attention(_) => LayerStateKind::Full,
+                    Mixer::Mamba(_) => LayerStateKind::Recurrent,
+                })
+                .collect(),
+        )
     }
+
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(
+            self.layers
+                .iter()
+                .map(|layer| match &layer.mixer {
+                    Mixer::Attention(_) => LayerState::Kv(KVCache::new()),
+                    Mixer::Mamba(_) => {
+                        LayerState::Recurrent(RecurrentState::with_slots(&GRANITE_MAMBA_SLOTS))
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(GRANITE_MOE_HYBRID_LAYER_STATE_SNAPSHOT)
+    }
+
     fn batched_decode_kind(&self) -> BatchedDecodeKind {
         BatchedDecodeKind::Native
     }
+
+    fn forward_layer_state(
+        &self,
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        check_forward_rows("GraniteMoeHybrid", &shape, rows, self.num_layers())?;
+        if let [state] = rows {
+            if let Some(embeds) = request.input_embeddings {
+                return self.forward_embeds_layer_state(embeds, None, state, request.last_pos);
+            }
+            let mut caches = LentStates::<GraniteMoeHybridLayerCache>::take(state)?;
+            return Ok(self.forward_rows_with_caches(
+                request.input_ids,
+                &mut caches,
+                request.last_pos,
+            ));
+        }
+        if request.input_embeddings.is_some() || request.last_pos.is_some() {
+            return Err(
+                "GraniteMoeHybrid forward: a multi-row batch takes token ids and returns every position"
+                    .to_string(),
+            );
+        }
+        let mut lent: Vec<LentStates<'_, GraniteMoeHybridLayerCache>> = rows
+            .iter_mut()
+            .map(|state| LentStates::<GraniteMoeHybridLayerCache>::take(state))
+            .collect::<Result<_, _>>()?;
+        let mut typed: Vec<Vec<GraniteMoeHybridLayerCache>> =
+            lent.iter_mut().map(LentStates::take_vec).collect();
+        let logits =
+            if shape[1] != 1 || request.mask.is_some() || !Self::batch_states_uniform(&typed) {
+                let outputs: Vec<_> = typed
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(row, state)| {
+                        let input = mlxcel_core::slice(
+                            request.input_ids,
+                            &[row as i32, 0],
+                            &[row as i32 + 1, shape[1]],
+                        );
+                        self.forward_with_caches(&input, state)
+                    })
+                    .collect();
+                mlxcel_core::concatenate_many(&outputs.iter().map(|v| &**v).collect::<Vec<_>>(), 0)
+            } else {
+                self.forward_native_batch(request.input_ids, &mut typed)
+            };
+        for (row, caches) in lent.iter_mut().zip(typed) {
+            row.replace(caches);
+        }
+        Ok(logits)
+    }
+
     fn forward_batched(
         &self,
         input_ids: &MlxArray,
@@ -1641,73 +1793,25 @@ impl LanguageModel for GraniteMoeHybridModel {
     ) -> UniquePtr<MlxArray> {
         self.forward_batched_with_ids(input_ids, None, batch_caches, mask)
     }
+
     fn forward_batched_with_ids(
         &self,
         input_ids: &MlxArray,
         seq_ids: Option<&[SequenceId]>,
         batch_caches: &mut [&mut [KVCache]],
-        mask: Option<&MlxArray>,
+        _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input_ids);
-        assert_eq!(shape.len(), 2, "hybrid batch input must be rank 2");
-        assert_eq!(
-            shape[0] as usize,
+        let seq_len = crate::models::ssm_layer_state::check_legacy_batched_with_ids(
+            "GraniteMoeHybrid",
+            input_ids,
+            seq_ids,
             batch_caches.len(),
-            "hybrid input batch must match cache rows"
         );
-        if let Some(ids) = seq_ids {
-            assert_eq!(
-                ids.len(),
-                batch_caches.len(),
-                "one sequence id per row required"
-            );
+        if batch_caches.is_empty() {
+            return crate::models::ssm_layer_state::empty_batched_logits(seq_len);
         }
-        route_batched_decode_with_ids(self, input_ids, seq_ids, batch_caches, |_| {
-            let ids = seq_ids.expect("model-owned hybrid batch requires sequence ids");
-            self.sequence_state
-                .validate_sequence_states(ids)
-                .unwrap_or_else(|err| panic!("hybrid batch: {err}"));
-            self.sequence_state
-                .with_batched_sequence_states(ids, |states| {
-                    if shape[1] != 1 || mask.is_some() || !Self::batch_states_uniform(states) {
-                        let outputs: Vec<_> = states
-                            .iter_mut()
-                            .enumerate()
-                            .map(|(row, state)| {
-                                let input = mlxcel_core::slice(
-                                    input_ids,
-                                    &[row as i32, 0],
-                                    &[row as i32 + 1, shape[1]],
-                                );
-                                self.forward_with_caches(&input, state)
-                            })
-                            .collect();
-                        return mlxcel_core::concatenate_many(
-                            &outputs.iter().map(|v| &**v).collect::<Vec<_>>(),
-                            0,
-                        );
-                    }
-                    self.forward_native_batch(input_ids, states)
-                })
-                .unwrap_or_else(|err| panic!("hybrid batch: {err}"))
-        })
-    }
-    fn sync_sequence_storage(
-        &self,
-        seq_id: SequenceId,
-        cache_pool: &mut CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_existing_sequence_state(seq_id, |caches| {
-                let lengths: Vec<_> = caches
-                    .iter()
-                    .map(|cache| match cache {
-                        GraniteMoeHybridLayerCache::Attention(kv) => kv.live_len().max(0) as usize,
-                        _ => 0,
-                    })
-                    .collect();
-                cache_pool.sync_paged_state_with_lengths(seq_id, &lengths)
-            })?
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input_ids, &mut fallback)
     }
 
     fn forward(
@@ -1716,16 +1820,12 @@ impl LanguageModel for GraniteMoeHybridModel {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        // Granite owns its mixed cache (Mamba2 conv/ssm state + KVCache); the
-        // external KV slice is unused. The fallback internal state covers
-        // CLI / benchmark paths.
-        self.sequence_state
-            .with_sequence_state(None, |internal| self.forward_with_caches(input, internal))
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input, &mut fallback)
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
-        self.sequence_state
-            .replace_internal(GraniteMoeHybridModel::make_caches(self));
+        *self.fallback.borrow_mut() = GraniteMoeHybridModel::make_caches(self);
         (0..self.config.num_hidden_layers)
             .map(|_| KVCache::new())
             .collect()
@@ -1740,8 +1840,8 @@ impl LanguageModel for GraniteMoeHybridModel {
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<mlxcel_core::cache::KVCacheMode>>> {
         crate::models::model_owned::table_less_storage_modes(self.config.num_hidden_layers, |idx| {
             match self.layers.get(idx).map(|layer| &layer.mixer) {
-                Some(Mixer::Attention(_)) => mlxcel_core::cache::LayerStateKind::Full,
-                _ => mlxcel_core::cache::LayerStateKind::None,
+                Some(Mixer::Attention(_)) => LayerStateKind::Full,
+                _ => LayerStateKind::Recurrent,
             }
         })
     }
@@ -1758,27 +1858,22 @@ impl LanguageModel for GraniteMoeHybridModel {
         false // Padding tokens corrupt the Mamba2 conv/ssm recurrent state.
     }
 
-    fn prepare_sequence_state(&self, seq_id: mlxcel_core::cache::SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, GraniteMoeHybridModel::make_caches(self));
-    }
-
-    fn release_sequence_state_by_id(&self, seq_id: mlxcel_core::cache::SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
+    fn reset_runtime_state(&self) {
+        *self.fallback.borrow_mut() = GraniteMoeHybridModel::make_caches(self);
     }
 
     fn forward_with_sequence_id(
         &self,
         input_ids: &MlxArray,
-        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || GraniteMoeHybridModel::make_caches(self),
-            |internal| self.forward_with_caches(input_ids, internal),
-        )
+        if let Some(id) = seq_id {
+            refuse_sequence_id("GraniteMoeHybrid", id);
+        }
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input_ids, &mut fallback)
     }
 
     fn forward_with_embeddings(
@@ -1790,9 +1885,10 @@ impl LanguageModel for GraniteMoeHybridModel {
     ) -> UniquePtr<MlxArray> {
         match input_embeddings {
             Some(embeds) => self.forward_embeds_with_injection(embeds, None, None),
-            None => self.sequence_state.with_sequence_state(None, |internal| {
-                self.forward_with_caches(input_ids, internal)
-            }),
+            None => {
+                let mut fallback = self.fallback.borrow_mut();
+                self.forward_with_caches(input_ids, &mut fallback)
+            }
         }
     }
 
@@ -1800,17 +1896,19 @@ impl LanguageModel for GraniteMoeHybridModel {
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
+        if let Some(id) = seq_id {
+            refuse_sequence_id("GraniteMoeHybrid", id);
+        }
         match input_embeddings {
-            Some(embeds) => self.forward_embeds_with_injection(embeds, None, seq_id),
-            None => self.sequence_state.with_or_create_sequence_state(
-                seq_id,
-                || GraniteMoeHybridModel::make_caches(self),
-                |internal| self.forward_with_caches(input_ids, internal),
-            ),
+            Some(embeds) => self.forward_embeds_with_injection(embeds, None, None),
+            None => {
+                let mut fallback = self.fallback.borrow_mut();
+                self.forward_with_caches(input_ids, &mut fallback)
+            }
         }
     }
 
@@ -1818,20 +1916,22 @@ impl LanguageModel for GraniteMoeHybridModel {
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
+        if let Some(id) = seq_id {
+            refuse_sequence_id("GraniteMoeHybrid", id);
+        }
         Some(match input_embeddings {
             Some(embeds) => {
-                self.forward_embeds_rows_with_injection(embeds, None, seq_id, Some(last_pos))
+                self.forward_embeds_rows_with_injection(embeds, None, None, Some(last_pos))
             }
-            None => self.sequence_state.with_or_create_sequence_state(
-                seq_id,
-                || GraniteMoeHybridModel::make_caches(self),
-                |internal| self.forward_rows_with_caches(input_ids, internal, Some(last_pos)),
-            ),
+            None => {
+                let mut fallback = self.fallback.borrow_mut();
+                self.forward_rows_with_caches(input_ids, &mut fallback, Some(last_pos))
+            }
         })
     }
 
@@ -1841,74 +1941,5 @@ impl LanguageModel for GraniteMoeHybridModel {
 
     fn supports_snapshot_reuse(&self) -> bool {
         true
-    }
-
-    fn snapshot_sequence_state(
-        &self,
-        seq_id: mlxcel_core::cache::SequenceId,
-        token_len: usize,
-    ) -> Option<mlxcel_core::generate::ModelStateSnapshot> {
-        self.sequence_state
-            .with_sequence_state_ref(seq_id, |state| {
-                let mut snapshot =
-                    mlxcel_core::generate::ModelStateSnapshot::new("granitemoehybrid", token_len);
-                for (idx, cache) in state.iter().enumerate() {
-                    cache.snapshot_into(&mut snapshot, &format!("layer{idx}"));
-                }
-                snapshot
-            })
-    }
-
-    fn restore_sequence_state(
-        &self,
-        seq_id: mlxcel_core::cache::SequenceId,
-        snapshot: &mlxcel_core::generate::ModelStateSnapshot,
-    ) -> Result<(), String> {
-        if snapshot.family() != "granitemoehybrid" {
-            return Err(format!(
-                "cannot restore {} snapshot into GraniteMoeHybrid",
-                snapshot.family()
-            ));
-        }
-        let mut state = GraniteMoeHybridModel::make_caches(self);
-        for (idx, cache) in state.iter_mut().enumerate() {
-            cache.restore_from(snapshot, &format!("layer{idx}"));
-        }
-        self.sequence_state.replace_sequence_state(seq_id, state);
-        Ok(())
-    }
-
-    fn trim_state(
-        &self,
-        seq: Option<mlxcel_core::cache::SequenceId>,
-        excess: i32,
-    ) -> Result<(), String> {
-        if excess <= 0 {
-            return Ok(());
-        }
-        let trim = |internal: &mut [_]| {
-            for cache in internal.iter_mut() {
-                match cache {
-                    GraniteMoeHybridLayerCache::Attention(kv) => {
-                        kv.trim(excess);
-                    }
-                    GraniteMoeHybridLayerCache::Mamba(mamba) => {
-                        // Recurrent conv/ssm state (computed from padding tokens)
-                        // is reset rather than trimmed positionally.
-                        mamba.conv_state = None;
-                        mamba.ssm_state = None;
-                    }
-                }
-            }
-        };
-        match seq {
-            None => {
-                self.sequence_state.with_sequence_state(None, trim);
-                Ok(())
-            }
-            Some(seq_id) => self
-                .sequence_state
-                .with_existing_sequence_state(seq_id, trim),
-        }
     }
 }

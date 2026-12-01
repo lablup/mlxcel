@@ -267,6 +267,7 @@ pub(crate) fn assert_model_owned_multistep_with_paged_lengths_prepared_b1<M: Lan
 
 /// Variant for model-owned families whose identified B=1 path requires the
 /// caller to prepare the sequence first rather than creating it lazily.
+#[allow(dead_code)]
 pub(crate) fn assert_strict_model_owned_multistep_with_paged_lengths<M: LanguageModel>(
     make: impl Fn() -> M,
     expected_paged_lengths: &[usize],

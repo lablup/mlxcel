@@ -594,6 +594,14 @@ impl LanguageModel for VisionLanguageModel {
         self.text_model.rewind_layer_state(seq_id, layers, n)
     }
 
+    fn rewind_layer_state_decode_appends(
+        &self,
+        layers: &mut [mlxcel_core::cache::LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        self.text_model.rewind_layer_state_decode_appends(layers, n)
+    }
+
     fn supports_padded_prefill(&self) -> bool {
         self.text_model.supports_padded_prefill()
     }

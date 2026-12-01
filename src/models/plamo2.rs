@@ -67,26 +67,31 @@
 //! `ssm_update` default `(0.001, 100.0)` (PLaMo 2 passes no explicit limit),
 //! not Falcon-H1's open `(0, +inf)`.
 //!
-//! Because the Mamba conv/SSM state is recurrent (not per-token positional), the
-//! model owns a mixed per-layer cache (`Mamba2Cache` for Mamba layers, `KVCache`
-//! for attention layers) through [`ModelOwnedSequenceState`]. Native batched
-//! decoding stacks recurrent rows while retaining per-sequence attention offsets.
+//! Because the Mamba conv/SSM state is recurrent (not per-token positional),
+//! per-sequence state is stored as scheduler-owned `LayerState` (`Recurrent`
+//! for Mamba layers, `Full` for attention layers). Native batched decoding
+//! stacks recurrent rows while retaining per-sequence attention offsets.
 
 use super::recurrent_batch::{optional_rows_uniform, split_mamba2, stack_mamba2};
 use mlxcel_core::batched_decode::{SplitAttention, SplitAttentionShape, forward_split_attention};
-use mlxcel_core::cache::{BatchedAttentionMetadata, CachePool, SequenceId, SequenceStateLayout};
-use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode_with_ids};
+use mlxcel_core::cache::{
+    BatchedAttentionMetadata, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
+    LayerStateSnapshotSpec, RecurrentState, SequenceId,
+};
+use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{PrefillAttention, prefill_causal_mask, silu, slice_axis};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::path::Path;
 
 use super::mamba2::Mamba2Cache;
-use super::model_owned::ModelOwnedSequenceState;
+#[cfg(test)]
 use super::recurrent_snapshot::{push_optional, restore_optional};
 use super::ssd_scan::{SSD_CHUNK_SIZE, SSD_SCHEDULE_TOKENS, SsdEval, chunked_ssd_scan};
+use super::ssm_layer_state::{LayerStateCodec, LentStates, check_forward_rows, refuse_sequence_id};
 
 // Per-norm offsets (folded into the stored weight at construction time).
 // Exposed to `plamo2_tests` so the exact PLaMo 2 offset values stay pinned.
@@ -784,7 +789,8 @@ impl Plamo2LayerCache {
         }
     }
 
-    fn snapshot_into(
+    #[cfg(test)]
+    pub(crate) fn snapshot_into(
         &self,
         snapshot: &mut mlxcel_core::generate::ModelStateSnapshot,
         prefix: &str,
@@ -800,7 +806,12 @@ impl Plamo2LayerCache {
         }
     }
 
-    fn restore_from(&mut self, snapshot: &mlxcel_core::generate::ModelStateSnapshot, prefix: &str) {
+    #[cfg(test)]
+    pub(crate) fn restore_from(
+        &mut self,
+        snapshot: &mlxcel_core::generate::ModelStateSnapshot,
+        prefix: &str,
+    ) {
         match self {
             Plamo2LayerCache::Mamba(mamba) => {
                 mamba.restore_from(snapshot, &format!("{prefix}.mamba"));
@@ -809,6 +820,62 @@ impl Plamo2LayerCache {
                 kv.keys = restore_optional(snapshot, format!("{prefix}.attn.keys"));
                 kv.values = restore_optional(snapshot, format!("{prefix}.attn.values"));
                 kv.offset = snapshot.token_len() as i32;
+            }
+        }
+    }
+}
+
+const PLAMO2_MAMBA_SLOTS: [&str; 2] = ["conv_state", "ssm_state"];
+
+pub(crate) const PLAMO2_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec = LayerStateSnapshotSpec {
+    family: "plamo2",
+    label: "PLaMo 2",
+    encoding: LayerStateEncoding::RecurrentHybrid {
+        attention: Some("attn"),
+        attention_modes: false,
+        rotating: None,
+        recurrent: Some("mamba"),
+        skip_empty_index: false,
+    },
+};
+
+impl LayerStateCodec for Plamo2LayerCache {
+    fn check_layer_state(layer: &LayerState, layer_idx: usize) -> Result<(), String> {
+        if matches!(layer, LayerState::Kv(_) | LayerState::Recurrent(_)) {
+            Ok(())
+        } else {
+            Err(format!(
+                "PLaMo 2 forward over a {} layer {layer_idx}: expected full or recurrent state",
+                layer.storage_name()
+            ))
+        }
+    }
+
+    fn take_from_layer_state(layer: &mut LayerState) -> Self {
+        match layer {
+            LayerState::Recurrent(state) => Plamo2LayerCache::Mamba(Mamba2Cache {
+                conv_state: state.take(PLAMO2_MAMBA_SLOTS[0]),
+                ssm_state: state.take(PLAMO2_MAMBA_SLOTS[1]),
+            }),
+            _ => match std::mem::replace(layer, LayerState::Empty) {
+                LayerState::Kv(kv) => Plamo2LayerCache::Attention(kv),
+                _ => unreachable!("every layer was checked above"),
+            },
+        }
+    }
+
+    fn return_to_layer_state(self, layer: &mut LayerState) {
+        match (layer, self) {
+            (LayerState::Recurrent(state), Plamo2LayerCache::Mamba(mc)) => {
+                state.put(PLAMO2_MAMBA_SLOTS[0], mc.conv_state);
+                state.put(PLAMO2_MAMBA_SLOTS[1], mc.ssm_state);
+            }
+            (layer, Plamo2LayerCache::Attention(kv)) => *layer = LayerState::Kv(kv),
+            (layer, Plamo2LayerCache::Mamba(mc)) => {
+                let mut state = RecurrentState::with_slots(&PLAMO2_MAMBA_SLOTS);
+                state.put(PLAMO2_MAMBA_SLOTS[0], mc.conv_state);
+                state.put(PLAMO2_MAMBA_SLOTS[1], mc.ssm_state);
+                *layer = LayerState::Recurrent(state);
             }
         }
     }
@@ -823,7 +890,7 @@ pub struct Plamo2Model {
     norm: RMSNorm,
     lm_head: Option<UnifiedLinear>,
     eos_token_ids: Vec<i32>,
-    sequence_state: ModelOwnedSequenceState<Plamo2LayerCache>,
+    fallback: RefCell<Vec<Plamo2LayerCache>>,
 }
 
 impl Plamo2Model {
@@ -1224,7 +1291,7 @@ impl Plamo2Model {
             norm,
             lm_head,
             eos_token_ids,
-            sequence_state: ModelOwnedSequenceState::new(internal_caches),
+            fallback: RefCell::new(internal_caches),
         })
     }
 }
@@ -1280,29 +1347,90 @@ fn get_weight_copy(weights: &WeightMap, name: &str) -> Result<UniquePtr<MlxArray
 // LanguageModel trait implementation.
 
 impl LanguageModel for Plamo2Model {
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(
+            self.layers
+                .iter()
+                .map(|layer| match &layer.mixer {
+                    Plamo2Mixer::Attention(_) => LayerStateKind::Full,
+                    Plamo2Mixer::Mamba(_) => LayerStateKind::Recurrent,
+                })
+                .collect(),
+        )
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(
+            self.layers
+                .iter()
+                .map(|layer| match &layer.mixer {
+                    Plamo2Mixer::Attention(_) => LayerState::Kv(KVCache::new()),
+                    Plamo2Mixer::Mamba(_) => {
+                        LayerState::Recurrent(RecurrentState::with_slots(&PLAMO2_MAMBA_SLOTS))
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(PLAMO2_LAYER_STATE_SNAPSHOT)
+    }
+
     fn batched_decode_kind(&self) -> BatchedDecodeKind {
         BatchedDecodeKind::Native
     }
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.layers.len())
-    }
-    fn sync_sequence_storage(
+
+    fn forward_layer_state(
         &self,
-        seq_id: SequenceId,
-        pool: &mut CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_existing_sequence_state(seq_id, |caches| {
-                let lengths: Vec<_> = caches
-                    .iter()
-                    .map(|c| match c {
-                        Plamo2LayerCache::Mamba(_) => 0,
-                        Plamo2LayerCache::Attention(kv) => kv.live_len() as usize,
-                    })
-                    .collect();
-                pool.sync_paged_state_with_lengths(seq_id, &lengths)
-            })?
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        check_forward_rows("PLaMo 2", &shape, rows, self.num_layers())?;
+        if let [state] = rows {
+            let mut caches = LentStates::<Plamo2LayerCache>::take(state)?;
+            let h = match request.input_embeddings {
+                Some(embeddings) => mlxcel_core::copy(embeddings),
+                None => self.embed_tokens.forward(request.input_ids),
+            };
+            return Ok(self.forward_hidden_rows(h, &mut caches, request.last_pos));
+        }
+        if request.input_embeddings.is_some() || request.last_pos.is_some() {
+            return Err(
+                "PLaMo 2 forward: a multi-row batch takes token ids and returns every position"
+                    .to_string(),
+            );
+        }
+        let mut lent: Vec<LentStates<'_, Plamo2LayerCache>> = rows
+            .iter_mut()
+            .map(|state| LentStates::<Plamo2LayerCache>::take(state))
+            .collect::<Result<_, _>>()?;
+        let mut typed: Vec<Vec<Plamo2LayerCache>> =
+            lent.iter_mut().map(LentStates::take_vec).collect();
+        let logits = if shape[1] != 1 || request.mask.is_some() {
+            let outputs: Vec<_> = typed
+                .iter_mut()
+                .enumerate()
+                .map(|(i, cache)| {
+                    let row = mlxcel_core::slice(
+                        request.input_ids,
+                        &[i as i32, 0],
+                        &[i as i32 + 1, shape[1]],
+                    );
+                    self.forward_with_caches(&row, cache)
+                })
+                .collect();
+            mlxcel_core::concatenate_many(&outputs.iter().map(|x| &**x).collect::<Vec<_>>(), 0)
+        } else {
+            self.forward_native_decode(request.input_ids, &mut typed)
+        };
+        for (row, caches) in lent.iter_mut().zip(typed) {
+            row.replace(caches);
+        }
+        Ok(logits)
     }
+
     fn forward_batched(
         &self,
         input: &MlxArray,
@@ -1311,54 +1439,25 @@ impl LanguageModel for Plamo2Model {
     ) -> UniquePtr<MlxArray> {
         self.forward_batched_with_ids(input, None, caches, mask)
     }
+
     fn forward_batched_with_ids(
         &self,
         input: &MlxArray,
         ids: Option<&[SequenceId]>,
         caches: &mut [&mut [KVCache]],
-        mask: Option<&MlxArray>,
+        _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input);
-        assert_eq!(shape.len(), 2, "batched input must be rank 2");
-        assert_eq!(
-            shape[0] as usize,
+        let seq_len = crate::models::ssm_layer_state::check_legacy_batched_with_ids(
+            "PLaMo 2",
+            input,
+            ids,
             caches.len(),
-            "input batch must match cache rows"
         );
-        if let Some(ids) = ids {
-            assert_eq!(
-                ids.len(),
-                caches.len(),
-                "one sequence id per row is required"
-            );
+        if caches.is_empty() {
+            return crate::models::ssm_layer_state::empty_batched_logits(seq_len);
         }
-        route_batched_decode_with_ids(self, input, ids, caches, |caches| {
-            let ids = ids.expect("model-owned batch requires sequence ids");
-            self.sequence_state
-                .validate_sequence_states(ids)
-                .unwrap_or_else(|err| panic!("plamo2 batched decode: {err}"));
-            if shape[1] != 1 || mask.is_some() {
-                let outputs: Vec<_> = caches
-                    .iter_mut()
-                    .enumerate()
-                    .map(|(i, cache)| {
-                        let row =
-                            mlxcel_core::slice(input, &[i as i32, 0], &[i as i32 + 1, shape[1]]);
-                        self.forward_with_sequence_id(&row, Some(ids[i]), cache, mask)
-                    })
-                    .collect();
-                return mlxcel_core::concatenate_many(
-                    &outputs
-                        .iter()
-                        .map(|x| x.as_ref().unwrap())
-                        .collect::<Vec<_>>(),
-                    0,
-                );
-            }
-            self.sequence_state
-                .with_batched_sequence_states(ids, |rows| self.forward_native_decode(input, rows))
-                .unwrap_or_else(|err| panic!("plamo2 batched decode: {err}"))
-        })
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input, &mut fallback)
     }
 
     fn forward(
@@ -1367,16 +1466,12 @@ impl LanguageModel for Plamo2Model {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        // PLaMo 2 owns its mixed cache (Mamba2 conv/ssm state + KVCache); the
-        // external KV slice is unused. The fallback internal state covers
-        // CLI / benchmark paths.
-        self.sequence_state
-            .with_sequence_state(None, |internal| self.forward_with_caches(input, internal))
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input, &mut fallback)
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
-        self.sequence_state
-            .replace_internal(Plamo2Model::make_caches(self));
+        *self.fallback.borrow_mut() = Plamo2Model::make_caches(self);
         (0..self.config.num_hidden_layers)
             .map(|_| KVCache::new())
             .collect()
@@ -1391,8 +1486,8 @@ impl LanguageModel for Plamo2Model {
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<mlxcel_core::cache::KVCacheMode>>> {
         crate::models::model_owned::table_less_storage_modes(self.config.num_hidden_layers, |idx| {
             match self.layers.get(idx).map(|layer| &layer.mixer) {
-                Some(Plamo2Mixer::Attention(_)) => mlxcel_core::cache::LayerStateKind::Full,
-                _ => mlxcel_core::cache::LayerStateKind::None,
+                Some(Plamo2Mixer::Attention(_)) => LayerStateKind::Full,
+                _ => LayerStateKind::Recurrent,
             }
         })
     }
@@ -1409,27 +1504,22 @@ impl LanguageModel for Plamo2Model {
         false // Padding tokens corrupt the Mamba conv/ssm recurrent state.
     }
 
-    fn prepare_sequence_state(&self, seq_id: mlxcel_core::cache::SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, Plamo2Model::make_caches(self));
-    }
-
-    fn release_sequence_state_by_id(&self, seq_id: mlxcel_core::cache::SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
+    fn reset_runtime_state(&self) {
+        *self.fallback.borrow_mut() = Plamo2Model::make_caches(self);
     }
 
     fn forward_with_sequence_id(
         &self,
         input_ids: &MlxArray,
-        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || Plamo2Model::make_caches(self),
-            |internal| self.forward_with_caches(input_ids, internal),
-        )
+        if let Some(id) = seq_id {
+            refuse_sequence_id("PLaMo 2", id);
+        }
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input_ids, &mut fallback)
     }
 
     fn embed_tokens(&self, input_ids: &MlxArray) -> Option<UniquePtr<MlxArray>> {
@@ -1446,124 +1536,45 @@ impl LanguageModel for Plamo2Model {
         let Some(embeddings) = input_embeddings else {
             return self.forward(input_ids, caches, mask);
         };
-        self.sequence_state.with_sequence_state(None, |internal| {
-            self.forward_hidden_rows(mlxcel_core::copy(embeddings), internal, None)
-        })
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_hidden_rows(mlxcel_core::copy(embeddings), &mut fallback, None)
     }
 
     fn forward_with_embeddings_and_sequence_id(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         caches: &mut [KVCache],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let Some(embeddings) = input_embeddings else {
-            return self.forward_with_sequence_id(input_ids, seq_id, caches, mask);
-        };
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || Plamo2Model::make_caches(self),
-            |internal| self.forward_hidden_rows(mlxcel_core::copy(embeddings), internal, None),
-        )
+        if let Some(id) = seq_id {
+            refuse_sequence_id("PLaMo 2", id);
+        }
+        self.forward_with_embeddings(input_ids, input_embeddings, caches, mask)
     }
 
     fn last_row_logits(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
-        // Both inputs run `forward_hidden_rows`, matching the full forwards
-        // of `forward_with_sequence_id` and
-        // `forward_with_embeddings_and_sequence_id`.
-        Some(self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || Plamo2Model::make_caches(self),
-            |internal| {
-                let h = match input_embeddings {
-                    Some(embeddings) => mlxcel_core::copy(embeddings),
-                    None => self.embed_tokens.forward(input_ids),
-                };
-                self.forward_hidden_rows(h, internal, Some(last_pos))
-            },
-        ))
+        if let Some(id) = seq_id {
+            refuse_sequence_id("PLaMo 2", id);
+        }
+        let mut fallback = self.fallback.borrow_mut();
+        let h = match input_embeddings {
+            Some(embeddings) => mlxcel_core::copy(embeddings),
+            None => self.embed_tokens.forward(input_ids),
+        };
+        Some(self.forward_hidden_rows(h, &mut fallback, Some(last_pos)))
     }
 
     fn supports_snapshot_reuse(&self) -> bool {
         true
-    }
-
-    fn snapshot_sequence_state(
-        &self,
-        seq_id: mlxcel_core::cache::SequenceId,
-        token_len: usize,
-    ) -> Option<mlxcel_core::generate::ModelStateSnapshot> {
-        self.sequence_state
-            .with_sequence_state_ref(seq_id, |state| {
-                let mut snapshot =
-                    mlxcel_core::generate::ModelStateSnapshot::new("plamo2", token_len);
-                for (idx, cache) in state.iter().enumerate() {
-                    cache.snapshot_into(&mut snapshot, &format!("layer{idx}"));
-                }
-                snapshot
-            })
-    }
-
-    fn restore_sequence_state(
-        &self,
-        seq_id: mlxcel_core::cache::SequenceId,
-        snapshot: &mlxcel_core::generate::ModelStateSnapshot,
-    ) -> Result<(), String> {
-        if snapshot.family() != "plamo2" {
-            return Err(format!(
-                "cannot restore {} snapshot into PLaMo 2",
-                snapshot.family()
-            ));
-        }
-        let mut state = Plamo2Model::make_caches(self);
-        for (idx, cache) in state.iter_mut().enumerate() {
-            cache.restore_from(snapshot, &format!("layer{idx}"));
-        }
-        self.sequence_state.replace_sequence_state(seq_id, state);
-        Ok(())
-    }
-
-    fn trim_state(
-        &self,
-        seq: Option<mlxcel_core::cache::SequenceId>,
-        excess: i32,
-    ) -> Result<(), String> {
-        if excess <= 0 {
-            return Ok(());
-        }
-        let trim = |internal: &mut [_]| {
-            for cache in internal.iter_mut() {
-                match cache {
-                    Plamo2LayerCache::Attention(kv) => {
-                        kv.trim(excess);
-                    }
-                    Plamo2LayerCache::Mamba(mamba) => {
-                        // Recurrent conv/ssm state (computed from padding
-                        // tokens) is reset rather than trimmed positionally.
-                        mamba.conv_state = None;
-                        mamba.ssm_state = None;
-                    }
-                }
-            }
-        };
-        match seq {
-            None => {
-                self.sequence_state.with_sequence_state(None, trim);
-                Ok(())
-            }
-            Some(seq_id) => self
-                .sequence_state
-                .with_existing_sequence_state(seq_id, trim),
-        }
     }
 }

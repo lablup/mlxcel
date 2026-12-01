@@ -341,17 +341,9 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
             ));
         }
         self.with_layer_state_mut(seq, |state| {
-            if self.model.supports_speculative_verify_rewind() {
-                return self.model.rewind_layer_state(seq, state, n);
-            }
-            state
-                .iter_mut()
-                .enumerate()
-                .try_for_each(|(layer_idx, layer)| {
-                    layer.rewind_decode_appends(n).map_err(|err| {
-                        format!("decode rewind, sequence {seq}, layer {layer_idx}: {err}")
-                    })
-                })
+            self.model
+                .rewind_layer_state(seq, state, n)
+                .map_err(|err| format!("decode rewind, sequence {seq}: {err}"))
         })
     }
 
@@ -509,6 +501,14 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
         n: i32,
     ) -> Result<(), String> {
         self.model.rewind_layer_state(seq_id, layers, n)
+    }
+
+    fn rewind_layer_state_decode_appends(
+        &self,
+        layers: &mut [LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        self.model.rewind_layer_state_decode_appends(layers, n)
     }
 
     fn sequence_state_layout(&self) -> SequenceStateLayout {

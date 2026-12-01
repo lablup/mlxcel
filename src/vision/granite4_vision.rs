@@ -96,32 +96,6 @@ impl Granite4VisionVLModel {
         }
     }
 
-    fn forward_batched_rows_sequential(
-        &self,
-        input_ids: &MlxArray,
-        seq_ids: &[SequenceId],
-        batch_caches: &mut [&mut [KVCache]],
-        mask: Option<&MlxArray>,
-    ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input_ids);
-        let outputs: Vec<_> = batch_caches
-            .iter_mut()
-            .enumerate()
-            .map(|(row, caches)| {
-                let input =
-                    mlxcel_core::slice(input_ids, &[row as i32, 0], &[row as i32 + 1, shape[1]]);
-                self.forward_with_sequence_id(&input, Some(seq_ids[row]), caches, mask)
-            })
-            .collect();
-        mlxcel_core::concatenate_many(
-            &outputs
-                .iter()
-                .map(|output| output.as_ref().expect("per-row logits must exist"))
-                .collect::<Vec<_>>(),
-            0,
-        )
-    }
-
     /// Build the zeroed input embeddings and stash the 8 injection streams.
     pub fn get_input_embeddings(
         &self,
@@ -327,7 +301,7 @@ impl LanguageModel for Granite4VisionVLModel {
         input_ids: &MlxArray,
         seq_ids: Option<&[mlxcel_core::cache::SequenceId]>,
         batch_caches: &mut [&mut [KVCache]],
-        mask: Option<&MlxArray>,
+        _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(input_ids);
         assert_eq!(
@@ -346,14 +320,78 @@ impl LanguageModel for Granite4VisionVLModel {
                 batch_caches.len(),
                 "Granite 4 Vision input/sequence-id row mismatch"
             );
+            if let Some(&seq_id) = ids.first() {
+                crate::models::ssm_layer_state::refuse_sequence_id("Granite 4 Vision", seq_id);
+            }
         }
-        route_batched_decode_with_ids(self, input_ids, seq_ids, batch_caches, |batch_caches| {
-            let ids = seq_ids.expect("Granite 4 Vision batched decode requires sequence ids");
-            self.text_model
-                .validate_sequence_states(ids)
-                .unwrap_or_else(|err| panic!("Granite 4 Vision batched decode: {err}"));
-            self.forward_batched_rows_sequential(input_ids, ids, batch_caches, mask)
+        route_batched_decode_with_ids(self, input_ids, seq_ids, batch_caches, |_| {
+            unreachable!("seq_ids handled above")
         })
+    }
+    fn layer_state_kinds(&self) -> Option<Vec<mlxcel_core::cache::LayerStateKind>> {
+        self.text_model.layer_state_kinds()
+    }
+    fn make_layer_state(&self) -> Option<Vec<mlxcel_core::cache::LayerState>> {
+        self.text_model.make_layer_state()
+    }
+    fn layer_state_snapshot_spec(&self) -> Option<mlxcel_core::cache::LayerStateSnapshotSpec> {
+        self.text_model.layer_state_snapshot_spec()
+    }
+    fn forward_layer_state(
+        &self,
+        request: &mlxcel_core::cache::LayerStateForward<'_>,
+        rows: &mut [&mut [mlxcel_core::cache::LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        if let [state] = rows {
+            if let Some(embeds) = request.input_embeddings {
+                return match self.injection.borrow_mut().take() {
+                    Some(stash) => {
+                        let injection = HybridInjection {
+                            visual_pos_mask: &stash.mask,
+                            targets: stash.targets,
+                        };
+                        self.text_model.forward_embeds_layer_state(
+                            embeds,
+                            Some(&injection),
+                            state,
+                            request.last_pos,
+                        )
+                    }
+                    None => self.text_model.forward_embeds_layer_state(
+                        embeds,
+                        None,
+                        state,
+                        request.last_pos,
+                    ),
+                };
+            }
+            return self.text_model.forward_layer_state(request, rows);
+        }
+        // Preserve this wrapper's `PerRowFallback` solo-output contract.
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        crate::models::ssm_layer_state::check_forward_rows(
+            "Granite 4 Vision",
+            &shape,
+            rows,
+            self.num_layers(),
+        )?;
+        let mut outputs = Vec::with_capacity(rows.len());
+        for (row_idx, state) in rows.iter_mut().enumerate() {
+            let input = mlxcel_core::slice(
+                request.input_ids,
+                &[row_idx as i32, 0],
+                &[row_idx as i32 + 1, shape[1]],
+            );
+            let row_req = mlxcel_core::cache::LayerStateForward::tokens(&input)
+                .with_mask(request.mask)
+                .with_seq_ids(request.seq_ids.and_then(|ids| ids.get(row_idx..=row_idx)));
+            outputs.push(
+                self.text_model
+                    .forward_layer_state(&row_req, &mut [state])?,
+            );
+        }
+        let refs: Vec<&MlxArray> = outputs.iter().map(|out| &**out).collect();
+        Ok(mlxcel_core::concatenate_many(&refs, 0))
     }
     fn sync_sequence_storage(
         &self,
@@ -496,7 +534,7 @@ impl LanguageModel for Granite4VisionVLModel {
 mod batching_tests {
     use super::*;
 
-    fn tiny_wrapper() -> Granite4VisionVLModel {
+    fn tiny_wrapper() -> crate::models::pooled_model::Pooled<Granite4VisionVLModel> {
         let config: crate::vision::config::VisionConfig =
             serde_json::from_value(serde_json::json!({
                 "model_type":"siglip_vision_model", "num_hidden_layers":0,
@@ -517,7 +555,7 @@ mod batching_tests {
             );
         }
         let tower = SigLipVisionModel::from_weights(&weights, &config, "vision").unwrap();
-        Granite4VisionVLModel::new(
+        crate::models::pooled_model::Pooled::new(Granite4VisionVLModel::new(
             crate::models::granitemoehybrid_tests::batching_model(),
             tower,
             vec![],
@@ -529,7 +567,7 @@ mod batching_tests {
             1,
             1,
             0,
-        )
+        ))
     }
 
     #[test]

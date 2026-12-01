@@ -1587,9 +1587,15 @@ fn run_mtp_burst(
             )
         }
         LoadedModel::Inkling(inkling) => {
-            let adapter = crate::models::inkling_mtp_target::InklingMtpTargetAdapter::new(
+            let Some(layer_state) = ctx.layer_state.take() else {
+                return Err(BurstOutcome::Error(format!(
+                    "MTP burst: sequence {} holds no scheduler-owned layer state",
+                    seq.seq_id
+                )));
+            };
+            let adapter = crate::models::inkling_mtp_target::InklingMtpTargetAdapter::for_sequence(
                 inkling,
-                Some(seq.seq_id),
+                Some(layer_state),
             )
             .with_prefill_start_offset(prefill_start_offset);
             drive_mtp_generator(
@@ -1606,11 +1612,18 @@ fn run_mtp_burst(
             )
         }
         LoadedModel::InklingVLM(vlm) => {
-            let adapter = crate::models::inkling_mtp_target::InklingVLMtpTargetAdapter::new(
-                vlm,
-                Some(seq.seq_id),
-            )
-            .with_prefill_start_offset(prefill_start_offset);
+            let Some(layer_state) = ctx.layer_state.take() else {
+                return Err(BurstOutcome::Error(format!(
+                    "MTP burst: sequence {} holds no scheduler-owned layer state",
+                    seq.seq_id
+                )));
+            };
+            let adapter =
+                crate::models::inkling_mtp_target::InklingVLMtpTargetAdapter::for_sequence(
+                    vlm,
+                    Some(layer_state),
+                )
+                .with_prefill_start_offset(prefill_start_offset);
             drive_mtp_generator(
                 adapter,
                 owned_drafter,

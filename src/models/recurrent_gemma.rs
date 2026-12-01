@@ -24,8 +24,11 @@
 // - logits_soft_cap for output softcapping
 // - embeddings_scale_by_sqrt_dim option
 
-use mlxcel_core::cache::{CachePool, SequenceId, SequenceStateLayout, attend_batched_rows};
-use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode_with_ids};
+use mlxcel_core::cache::{
+    LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind, LayerStateSnapshotSpec,
+    RecurrentState, SequenceId, attend_batched_rows,
+};
+use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
 use mlxcel_core::layers::{
     GemmaRMSNorm, KVCache, RotatingKVCache, UnifiedEmbedding, UnifiedLinear,
 };
@@ -33,10 +36,11 @@ use mlxcel_core::utils::{create_causal_mask, slice_axis, softcap};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::path::Path;
 
-use super::model_owned::ModelOwnedSequenceState;
 use super::recurrent_batch::{optional_rows_uniform, split_rows, stack_optional_rows};
+use super::ssm_layer_state::{LayerStateCodec, LentStates, check_forward_rows, refuse_sequence_id};
 
 // Configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -835,12 +839,69 @@ impl GriffinBackbone {
     }
 }
 
+const GRIFFIN_RECURRENT_SLOTS: [&str; 2] = ["conv_cache", "state_cache"];
+
+pub(crate) const RECURRENT_GEMMA_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec =
+    LayerStateSnapshotSpec {
+        family: "recurrent_gemma",
+        label: "RecurrentGemma",
+        encoding: LayerStateEncoding::RecurrentHybrid {
+            attention: None,
+            attention_modes: false,
+            rotating: Some("attention"),
+            recurrent: Some("recurrent"),
+            skip_empty_index: false,
+        },
+    };
+
+impl LayerStateCodec for GriffinLayerCache {
+    fn check_layer_state(layer: &LayerState, layer_idx: usize) -> Result<(), String> {
+        if matches!(layer, LayerState::Rotating(_) | LayerState::Recurrent(_)) {
+            Ok(())
+        } else {
+            Err(format!(
+                "RecurrentGemma forward over a {} layer {layer_idx}: expected sliding or recurrent state",
+                layer.storage_name()
+            ))
+        }
+    }
+
+    fn take_from_layer_state(layer: &mut LayerState) -> Self {
+        match layer {
+            LayerState::Recurrent(state) => GriffinLayerCache::Recurrent(RGLRUCache {
+                conv_cache: state.take(GRIFFIN_RECURRENT_SLOTS[0]),
+                state_cache: state.take(GRIFFIN_RECURRENT_SLOTS[1]),
+            }),
+            _ => match std::mem::replace(layer, LayerState::Empty) {
+                LayerState::Rotating(cache) => GriffinLayerCache::Attention(cache),
+                _ => unreachable!("every layer was checked above"),
+            },
+        }
+    }
+
+    fn return_to_layer_state(self, layer: &mut LayerState) {
+        match (layer, self) {
+            (LayerState::Recurrent(state), GriffinLayerCache::Recurrent(rglru)) => {
+                state.put(GRIFFIN_RECURRENT_SLOTS[0], rglru.conv_cache);
+                state.put(GRIFFIN_RECURRENT_SLOTS[1], rglru.state_cache);
+            }
+            (layer, GriffinLayerCache::Attention(cache)) => *layer = LayerState::Rotating(cache),
+            (layer, GriffinLayerCache::Recurrent(rglru)) => {
+                let mut state = RecurrentState::with_slots(&GRIFFIN_RECURRENT_SLOTS);
+                state.put(GRIFFIN_RECURRENT_SLOTS[0], rglru.conv_cache);
+                state.put(GRIFFIN_RECURRENT_SLOTS[1], rglru.state_cache);
+                *layer = LayerState::Recurrent(state);
+            }
+        }
+    }
+}
+
 // Full Griffin Model.
 pub struct GriffinModel {
     config: GriffinConfig,
     model: GriffinBackbone,
     lm_head: Option<UnifiedLinear>,
-    sequence_state: ModelOwnedSequenceState<GriffinLayerCache>,
+    fallback: RefCell<Vec<GriffinLayerCache>>,
     eos_token_ids: Vec<i32>,
 }
 
@@ -1262,7 +1323,7 @@ impl GriffinModel {
             config,
             model,
             lm_head,
-            sequence_state: ModelOwnedSequenceState::new(internal_caches),
+            fallback: RefCell::new(internal_caches),
             eos_token_ids,
         })
     }
@@ -1289,23 +1350,15 @@ impl GriffinModel {
         seq_id: Option<SequenceId>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
+        if let Some(id) = seq_id {
+            refuse_sequence_id("RecurrentGemma", id);
+        }
         let seq_len = mlxcel_core::array_shape(input)[1];
-        if seq_id.is_none() && seq_len > 1 {
-            self.sequence_state
-                .replace_internal(self.make_griffin_caches());
+        let mut fallback = self.fallback.borrow_mut();
+        if seq_len > 1 {
+            *fallback = self.make_griffin_caches();
         }
-
-        if let Some(seq_id) = seq_id {
-            self.sequence_state
-                .with_existing_sequence_state(seq_id, |internal| {
-                    self.forward_rows_with_caches(input, Some(internal), row)
-                })
-                .unwrap_or_else(|err| panic!("RecurrentGemma {err}"))
-        } else {
-            self.sequence_state.with_sequence_state(None, |internal| {
-                self.forward_rows_with_caches(input, Some(internal), row)
-            })
-        }
+        self.forward_rows_with_caches(input, Some(&mut fallback), row)
     }
 }
 
@@ -1317,15 +1370,11 @@ impl LanguageModel for GriffinModel {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        // Griffin uses model-owned mixed cache types (KVCache + RGLRUCache);
-        // the trait KVCache slice is only a compatibility placeholder.
         self.forward_for_sequence(input, None)
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
-        self.sequence_state
-            .replace_internal(self.make_griffin_caches());
-        // Return dummy KV caches for compatibility; actual state is model-owned.
+        *self.fallback.borrow_mut() = self.make_griffin_caches();
         (0..self.config.num_hidden_layers)
             .map(|_| KVCache::new())
             .collect()
@@ -1335,33 +1384,60 @@ impl LanguageModel for GriffinModel {
         self.config.num_hidden_layers
     }
 
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        let window = self.model.window_size;
+        Some(
+            self.model
+                .block_types
+                .iter()
+                .map(|t| {
+                    if t == "attention" {
+                        LayerStateKind::sliding(window)
+                    } else {
+                        LayerStateKind::Recurrent
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        let window = self.model.window_size;
+        Some(
+            self.model
+                .block_types
+                .iter()
+                .map(|t| {
+                    if t == "attention" {
+                        LayerState::Rotating(RotatingKVCache::new(window))
+                    } else {
+                        LayerState::Recurrent(RecurrentState::with_slots(&GRIFFIN_RECURRENT_SLOTS))
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(RECURRENT_GEMMA_LAYER_STATE_SNAPSHOT)
+    }
+
     /// No mode table: report the real storage so the server does not fall back to the configured
     /// table (issue #2790). Attention blocks keep an FP16 `RotatingKVCache`; recurrent blocks none.
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<mlxcel_core::cache::KVCacheMode>>> {
         let block_types = &self.model.block_types;
+        let window = self.model.window_size;
         crate::models::model_owned::table_less_storage_modes(self.config.num_hidden_layers, |idx| {
             if block_types.get(idx).is_some_and(|t| t == "attention") {
-                mlxcel_core::cache::LayerStateKind::Full
+                LayerStateKind::sliding(window)
             } else {
-                mlxcel_core::cache::LayerStateKind::None
+                LayerStateKind::Recurrent
             }
         })
     }
 
     /// Prefill through the cache-less [`LanguageModel::forward`] entry point
     /// runs in one pass for this family.
-    ///
-    /// [`Self::forward_for_sequence`] treats a multi-token forward carrying no
-    /// sequence id as a new prompt and resets the model-owned recurrent and KV
-    /// state. That keeps unrelated no-ID prompts isolated, but it also means a
-    /// no-ID caller splitting one prompt across forwards would discard every
-    /// earlier chunk. DirectEngine carries a stable sequence id and therefore
-    /// avoids this reset, but the trait capability also covers cache-less
-    /// callers and cannot express support conditional on an id being present.
-    ///
-    /// Opting out makes every prefill-plan caller, including DirectEngine,
-    /// process the full prompt in one graph. This preserves the no-ID contract
-    /// at the cost of the transient-memory bound that chunked prefill provides.
     fn supports_chunked_prefill(&self) -> bool {
         false
     }
@@ -1371,33 +1447,68 @@ impl LanguageModel for GriffinModel {
     }
 
     fn supports_batching(&self) -> bool {
-        true // Recurrent and rotating-attention state is model-owned per sequence.
+        true
     }
 
     fn batched_decode_kind(&self) -> BatchedDecodeKind {
         BatchedDecodeKind::Native
     }
 
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.config.num_hidden_layers)
+    fn supports_snapshot_reuse(&self) -> bool {
+        true
     }
 
-    fn sync_sequence_storage(
+    fn forward_layer_state(
         &self,
-        seq_id: SequenceId,
-        cache_pool: &mut CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_existing_sequence_state(seq_id, |state| {
-                let lengths = state
-                    .iter()
-                    .map(|cache| match cache {
-                        GriffinLayerCache::Attention(kv) => kv.visible_len().max(0) as usize,
-                        GriffinLayerCache::Recurrent(_) => 0,
-                    })
-                    .collect::<Vec<_>>();
-                cache_pool.sync_paged_state_with_lengths(seq_id, &lengths)
-            })?
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        check_forward_rows("RecurrentGemma", &shape, rows, self.num_layers())?;
+        if let [state] = rows {
+            let mut caches = LentStates::<GriffinLayerCache>::take(state)?;
+            return Ok(self.forward_rows_with_caches(
+                request.input_ids,
+                Some(&mut caches),
+                request.last_pos,
+            ));
+        }
+        if request.input_embeddings.is_some() || request.last_pos.is_some() {
+            return Err(
+                "RecurrentGemma forward: a multi-row batch takes token ids and returns every position"
+                    .to_string(),
+            );
+        }
+        let mut lent: Vec<LentStates<'_, GriffinLayerCache>> = rows
+            .iter_mut()
+            .map(|state| LentStates::<GriffinLayerCache>::take(state))
+            .collect::<Result<_, _>>()?;
+        let mut typed: Vec<Vec<GriffinLayerCache>> =
+            lent.iter_mut().map(LentStates::take_vec).collect();
+        let logits = if shape[1] != 1
+            || request.mask.is_some()
+            || !self.batch_states_uniform(&typed)
+        {
+            let outputs: Vec<_> = typed
+                .iter_mut()
+                .enumerate()
+                .map(|(row, caches)| {
+                    let input = mlxcel_core::slice(
+                        request.input_ids,
+                        &[row as i32, 0],
+                        &[row as i32 + 1, shape[1]],
+                    );
+                    self.forward_with_caches(&input, Some(caches))
+                })
+                .collect();
+            mlxcel_core::concatenate_many(&outputs.iter().map(|row| &**row).collect::<Vec<_>>(), 0)
+        } else {
+            self.forward_batched_decode_with_caches(request.input_ids, &mut typed)
+        };
+        for (row, caches) in lent.iter_mut().zip(typed) {
+            row.replace(caches);
+        }
+        Ok(logits)
     }
 
     fn forward_batched(
@@ -1414,102 +1525,22 @@ impl LanguageModel for GriffinModel {
         input_ids: &MlxArray,
         seq_ids: Option<&[SequenceId]>,
         batch_caches: &mut [&mut [KVCache]],
-        mask: Option<&MlxArray>,
+        _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input_ids);
-        assert_eq!(
-            shape.len(),
-            2,
-            "RecurrentGemma batched input must have rank two"
-        );
-        assert_eq!(
-            shape[0] as usize,
+        let seq_len = crate::models::ssm_layer_state::check_legacy_batched_with_ids(
+            "RecurrentGemma",
+            input_ids,
+            seq_ids,
             batch_caches.len(),
-            "RecurrentGemma input/cache row mismatch"
         );
-        if let Some(ids) = seq_ids {
-            assert_eq!(
-                ids.len(),
-                batch_caches.len(),
-                "RecurrentGemma input/sequence-id row mismatch"
-            );
+        if batch_caches.is_empty() {
+            return crate::models::ssm_layer_state::empty_batched_logits(seq_len);
         }
-        route_batched_decode_with_ids(self, input_ids, seq_ids, batch_caches, |batch_caches| {
-            let ids =
-                seq_ids.expect("RecurrentGemma model-owned batched decode requires sequence ids");
-            self.sequence_state
-                .validate_sequence_states(ids)
-                .unwrap_or_else(|err| panic!("RecurrentGemma batched decode: {err}"));
-            let initialized = ids
-                .iter()
-                .map(|id| {
-                    self.sequence_state
-                        .with_sequence_state_ref(*id, |state| {
-                            assert_eq!(
-                                state.len(),
-                                self.model.layers.len(),
-                                "RecurrentGemma batched decode cache cardinality must match layer count"
-                            );
-                            state
-                                .iter()
-                                .enumerate()
-                                .map(|(layer_idx, cache)| match (
-                                    self.model.block_types[layer_idx].as_str(),
-                                    cache,
-                                ) {
-                                    ("attention", GriffinLayerCache::Attention(_)) => (true, true),
-                                    ("recurrent", GriffinLayerCache::Recurrent(cache)) => {
-                                        (cache.conv_cache.is_some(), cache.state_cache.is_some())
-                                    }
-                                    _ => panic!(
-                                        "RecurrentGemma batched decode cache kind mismatch at layer {layer_idx}"
-                                    ),
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .expect("validated RecurrentGemma sequence state")
-                })
-                .collect::<Vec<_>>();
-            let mixed = initialized.windows(2).any(|rows| rows[0] != rows[1]);
-            if shape[1] != 1 || mask.is_some() || mixed {
-                let outputs = batch_caches
-                    .iter_mut()
-                    .enumerate()
-                    .map(|(row, caches)| {
-                        let input = mlxcel_core::slice(
-                            input_ids,
-                            &[row as i32, 0],
-                            &[row as i32 + 1, shape[1]],
-                        );
-                        self.forward_with_sequence_id(&input, Some(ids[row]), caches, mask)
-                    })
-                    .collect::<Vec<_>>();
-                return mlxcel_core::concatenate_many(
-                    &outputs.iter().map(|row| &**row).collect::<Vec<_>>(),
-                    0,
-                );
-            }
-            self.sequence_state
-                .with_batched_sequence_states(ids, |rows| {
-                    assert!(self.batch_states_uniform(rows));
-                    self.forward_batched_decode_with_caches(input_ids, rows)
-                })
-                .unwrap_or_else(|err| panic!("RecurrentGemma batched decode: {err}"))
-        })
+        self.forward_for_sequence(input_ids, None)
     }
 
     fn reset_runtime_state(&self) {
-        self.sequence_state
-            .replace_internal(self.make_griffin_caches());
-    }
-
-    fn prepare_sequence_state(&self, seq_id: SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, self.make_griffin_caches());
-    }
-
-    fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
+        *self.fallback.borrow_mut() = self.make_griffin_caches();
     }
 
     fn forward_with_sequence_id(
@@ -1531,7 +1562,6 @@ impl LanguageModel for GriffinModel {
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
-        // No embeddings path: decline so the default keeps its behavior.
         if input_embeddings.is_some() {
             return None;
         }
@@ -1548,9 +1578,9 @@ mod tests {
     use super::{GriffinConfig, GriffinLayerCache, GriffinModel, make_griffin_caches};
     use crate::models::batched_decode_harness::{
         assert_model_owned_fresh_mixed_and_transition,
-        assert_strict_model_owned_multistep_with_paged_lengths,
+        assert_model_owned_multistep_with_paged_lengths,
     };
-    use crate::models::model_owned::ModelOwnedSequenceState;
+    use crate::models::pooled_model::Pooled;
     use mlxcel_core::MlxArray;
     use mlxcel_core::cache::SequenceId;
     use mlxcel_core::dtype;
@@ -1652,7 +1682,7 @@ mod tests {
         .expect("the one-layer RecurrentGemma model must load")
     }
 
-    fn batching_recurrent_gemma() -> GriffinModel {
+    fn batching_recurrent_gemma() -> Pooled<GriffinModel> {
         let config: GriffinConfig = serde_json::from_value(serde_json::json!({
             "model_type": "recurrent_gemma",
             "hidden_size": 8,
@@ -1690,8 +1720,10 @@ mod tests {
         insert("model.layers.1.mlp_block.down_proj.weight", &[8, 16]);
         insert("model.layers.1.temporal_pre_norm.weight", &[8]);
         insert("model.layers.1.channel_pre_norm.weight", &[8]);
-        GriffinModel::from_weights(config, weights)
-            .expect("the mixed RecurrentGemma batching model must load")
+        Pooled::new(
+            GriffinModel::from_weights(config, weights)
+                .expect("the mixed RecurrentGemma batching model must load"),
+        )
     }
 
     /// Issue #2790: RecurrentGemma has no mode table. Its storage report
@@ -1710,7 +1742,7 @@ mod tests {
     #[test]
     fn recurrent_gemma_model_owned_native_batched_decode() {
         let _guard = crate::models::embedding_test_support::mlx_test_guard();
-        assert_strict_model_owned_multistep_with_paged_lengths(batching_recurrent_gemma, &[0, 3]);
+        assert_model_owned_multistep_with_paged_lengths(batching_recurrent_gemma, &[0, 3]);
     }
 
     #[test]
@@ -1732,21 +1764,19 @@ mod tests {
         let contaminant = mlxcel_core::from_slice_i32(&[7], &[1, 1]);
         let contaminated = language_model.forward(&contaminant, &mut unused_caches, None);
         mlxcel_core::eval(&contaminated);
-        reset_model
-            .sequence_state
-            .with_sequence_state(None, |caches| match &caches[0] {
-                GriffinLayerCache::Recurrent(cache) => {
-                    assert!(
-                        cache.conv_cache.is_some(),
-                        "the contaminant must populate conv state"
-                    );
-                    assert!(
-                        cache.state_cache.is_some(),
-                        "the contaminant must populate RGLRU state"
-                    );
-                }
-                GriffinLayerCache::Attention(_) => panic!("layer 0 must be recurrent"),
-            });
+        match &reset_model.fallback.borrow()[0] {
+            GriffinLayerCache::Recurrent(cache) => {
+                assert!(
+                    cache.conv_cache.is_some(),
+                    "the contaminant must populate conv state"
+                );
+                assert!(
+                    cache.state_cache.is_some(),
+                    "the contaminant must populate RGLRU state"
+                );
+            }
+            GriffinLayerCache::Attention(_) => panic!("layer 0 must be recurrent"),
+        }
 
         let target = mlxcel_core::from_slice_i32(&[1, 2, 3], &[1, 3]);
         let reset_logits = language_model.forward(&target, &mut unused_caches, None);
@@ -1759,7 +1789,7 @@ mod tests {
             "a multi-token no-ID prompt must start from fresh state",
         );
 
-        let split_model = loaded_recurrent_gemma();
+        let split_model = Pooled::new(loaded_recurrent_gemma());
         let split_id = SequenceId::from_raw(2288);
         LanguageModel::prepare_sequence_state(&split_model, split_id);
         let mut split_caches = LanguageModel::make_caches(&split_model);
@@ -1781,7 +1811,7 @@ mod tests {
             None,
         );
 
-        let whole_model = loaded_recurrent_gemma();
+        let whole_model = Pooled::new(loaded_recurrent_gemma());
         let whole_id = SequenceId::from_raw(2289);
         LanguageModel::prepare_sequence_state(&whole_model, whole_id);
         let mut whole_caches = LanguageModel::make_caches(&whole_model);
@@ -1887,56 +1917,18 @@ mod tests {
     }
 
     #[test]
-    fn recurrent_gemma_model_owned_sequence_state_preserves_greedy_decode_cache() {
-        let block_types = vec!["recurrent".to_string(), "attention".to_string()];
-        let state = ModelOwnedSequenceState::new(make_griffin_caches(&block_types, 8));
-        let seq = SequenceId::from_raw(1220);
-
-        state.prepare_sequence_state(seq, make_griffin_caches(&block_types, 8));
-        state
-            .with_existing_sequence_state(seq, |caches| match &mut caches[0] {
-                GriffinLayerCache::Recurrent(cache) => {
-                    cache.conv_cache = Some(mlxcel_core::zeros(&[1, 3, 8], dtype::FLOAT32));
-                }
-                GriffinLayerCache::Attention(_) => panic!("expected recurrent cache"),
-            })
-            .expect("prepared RecurrentGemma sequence must exist");
-
-        state
-            .with_existing_sequence_state(seq, |caches| match &mut caches[0] {
-                GriffinLayerCache::Recurrent(cache) => {
-                    assert!(
-                        cache.conv_cache.is_some(),
-                        "decode must see the cache populated by the previous token"
-                    );
-                    cache.state_cache = Some(mlxcel_core::zeros(&[1, 8], dtype::FLOAT32));
-                }
-                GriffinLayerCache::Attention(_) => panic!("expected recurrent cache"),
-            })
-            .expect("prepared RecurrentGemma sequence must still exist");
-
-        state
-            .with_existing_sequence_state(seq, |caches| match &caches[0] {
-                GriffinLayerCache::Recurrent(cache) => assert!(
-                    cache.state_cache.is_some(),
-                    "cache writes must survive across consecutive greedy steps"
-                ),
-                GriffinLayerCache::Attention(_) => panic!("expected recurrent cache"),
-            })
-            .expect("prepared RecurrentGemma sequence must still exist");
-    }
-
-    #[test]
-    fn recurrent_gemma_model_owned_sequence_state_refuses_missing_sequence_id() {
-        let block_types = vec!["recurrent".to_string()];
-        let state = ModelOwnedSequenceState::new(make_griffin_caches(&block_types, 8));
-        let seq = SequenceId::from_raw(1220);
-
-        let err = state
-            .with_existing_sequence_state(seq, |_| {})
-            .expect_err("unprepared RecurrentGemma sequence must fail closed");
-
-        assert!(err.contains("missing model-owned sequence state"));
+    #[should_panic(expected = "forward_layer_state")]
+    fn recurrent_gemma_refuses_sequence_id_on_legacy_kv_slice_forward() {
+        let model = loaded_recurrent_gemma();
+        let mut caches = LanguageModel::make_caches(&model);
+        let input = mlxcel_core::from_slice_i32(&[1], &[1, 1]);
+        let _ = LanguageModel::forward_with_sequence_id(
+            &model,
+            &input,
+            Some(SequenceId::from_raw(1220)),
+            &mut caches,
+            None,
+        );
     }
 
     // Issue #2798: the attention window is validated where the rotating

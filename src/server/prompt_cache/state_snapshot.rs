@@ -39,12 +39,14 @@
 //! scheduler falls back to a cold prefill.
 
 use crate::models::kv_snapshot::{self, KvSnapshotNames};
+use crate::models::recurrent_snapshot::{push_optional, restore_optional};
 use crate::models::{hybrid_snapshot, kv_ring_checkpoint};
 use mlxcel_core::cache::{
     KVCacheMode, LayerState, LayerStateEncoding, LayerStateKind, LayerStateSnapshotSpec,
+    RecurrentState,
 };
 use mlxcel_core::generate::ModelStateSnapshot;
-use mlxcel_core::layers::RotatingKVCache;
+use mlxcel_core::layers::{KVCache, RotatingKVCache};
 
 /// What the generic snapshot code needs to know about a family: its snapshot
 /// vocabulary and its per-layer kinds.
@@ -71,7 +73,9 @@ impl StatePolicy {
             }
             LayerStateEncoding::Chunked { .. }
             | LayerStateEncoding::Hybrid
-            | LayerStateEncoding::Qwen4Exp(_) => None,
+            | LayerStateEncoding::Qwen4Exp(_)
+            | LayerStateEncoding::RecurrentHybrid { .. }
+            | LayerStateEncoding::LiveWindowAndRecurrent => None,
         }
     }
 
@@ -83,8 +87,14 @@ impl StatePolicy {
             ),
             LayerStateEncoding::Windowed { .. }
             | LayerStateEncoding::Hybrid
-            | LayerStateEncoding::Qwen4Exp(_) => None,
+            | LayerStateEncoding::Qwen4Exp(_)
+            | LayerStateEncoding::RecurrentHybrid { .. }
+            | LayerStateEncoding::LiveWindowAndRecurrent => None,
         }
+    }
+
+    fn rotating_names(&self, rotating: &'static str) -> KvSnapshotNames {
+        KvSnapshotNames::new(self.spec.label, "attention", rotating)
     }
 
     fn check_family(&self, snapshot: &ModelStateSnapshot) -> Result<(), String> {
@@ -161,36 +171,120 @@ impl StatePolicy {
                 .map(Some);
         }
         let mut snapshot = ModelStateSnapshot::new(self.spec.family, token_len);
-        let windowed = self.windowed_names();
-        let chunked = self.chunked_names();
+        let skip_empty_index = matches!(
+            self.spec.encoding,
+            LayerStateEncoding::RecurrentHybrid {
+                skip_empty_index: true,
+                ..
+            }
+        );
+        let mut dense_idx = 0usize;
         for (layer_idx, layer) in layers.iter().enumerate() {
-            let prefix = format!("layer{layer_idx}");
-            match (layer, windowed, chunked) {
-                (LayerState::Empty, _, _) => {}
-                (LayerState::Kv(cache), Some(names), None) => {
+            if matches!(layer, LayerState::Empty) {
+                continue;
+            }
+            let prefix_idx = if skip_empty_index {
+                let idx = dense_idx;
+                dense_idx += 1;
+                idx
+            } else {
+                layer_idx
+            };
+            let prefix = format!("layer{prefix_idx}");
+            match (layer, self.spec.encoding) {
+                (LayerState::Kv(cache), LayerStateEncoding::Windowed { standard, rotating }) => {
+                    let names = KvSnapshotNames::new(self.spec.label, standard, rotating);
                     kv_snapshot::snapshot_standard(cache, &mut snapshot, &prefix, names)?;
                 }
-                (LayerState::Rotating(cache), Some(names), None) => {
+                (
+                    LayerState::Rotating(cache),
+                    LayerStateEncoding::Windowed { standard, rotating },
+                ) => {
+                    let names = KvSnapshotNames::new(self.spec.label, standard, rotating);
                     kv_snapshot::snapshot_rotating(cache, &mut snapshot, &prefix, names)?;
                 }
-                (LayerState::Kv(cache), None, Some(names)) => {
+                (LayerState::Kv(cache), LayerStateEncoding::Chunked { standard, chunked }) => {
+                    let names = KvSnapshotNames::new(self.spec.label, standard, "rotating")
+                        .with_chunked(chunked);
                     kv_snapshot::snapshot_standard(cache, &mut snapshot, &prefix, names)?;
                 }
-                (LayerState::Chunked(cache), None, Some(names)) => {
+                (LayerState::Chunked(cache), LayerStateEncoding::Chunked { standard, chunked }) => {
+                    let names = KvSnapshotNames::new(self.spec.label, standard, "rotating")
+                        .with_chunked(chunked);
                     kv_snapshot::snapshot_chunked(cache, &mut snapshot, &prefix, names)?;
                 }
-                (LayerState::Kv(cache), None, None) => {
+                (LayerState::Kv(cache), LayerStateEncoding::Hybrid) => {
                     hybrid_snapshot::snapshot_attention(cache, &mut snapshot, &prefix)?;
                 }
-                (LayerState::Recurrent(state), None, None) => {
+                (LayerState::Recurrent(state), LayerStateEncoding::Hybrid) => {
                     hybrid_snapshot::snapshot_recurrent(state, &mut snapshot, &prefix);
+                }
+                (
+                    LayerState::Kv(cache),
+                    LayerStateEncoding::RecurrentHybrid {
+                        attention: Some(seg),
+                        attention_modes,
+                        ..
+                    },
+                ) => {
+                    if attention_modes {
+                        debug_assert_eq!(seg, "attention");
+                        hybrid_snapshot::snapshot_attention(cache, &mut snapshot, &prefix)?;
+                    } else {
+                        snapshot_plain_attention(cache, &mut snapshot, &prefix, seg);
+                    }
+                }
+                (
+                    LayerState::Rotating(cache),
+                    LayerStateEncoding::RecurrentHybrid {
+                        rotating: Some(rot),
+                        ..
+                    },
+                ) => {
+                    kv_snapshot::snapshot_rotating(
+                        cache,
+                        &mut snapshot,
+                        &prefix,
+                        self.rotating_names(rot),
+                    )?;
+                }
+                (
+                    LayerState::Recurrent(state),
+                    LayerStateEncoding::RecurrentHybrid { recurrent, .. },
+                ) => {
+                    snapshot_recurrent_slots(state, &mut snapshot, &prefix, recurrent);
+                }
+                (
+                    LayerState::KvAndRecurrent { kv, recurrent },
+                    LayerStateEncoding::RecurrentHybrid {
+                        attention: Some(seg),
+                        attention_modes,
+                        recurrent: rec_seg,
+                        ..
+                    },
+                ) => {
+                    snapshot_recurrent_slots(recurrent, &mut snapshot, &prefix, rec_seg);
+                    if attention_modes {
+                        debug_assert_eq!(seg, "attention");
+                        hybrid_snapshot::snapshot_attention(kv, &mut snapshot, &prefix)?;
+                    } else {
+                        snapshot_plain_attention(kv, &mut snapshot, &prefix, seg);
+                    }
+                }
+                (
+                    LayerState::KvAndRecurrent { kv, recurrent },
+                    LayerStateEncoding::LiveWindowAndRecurrent,
+                ) => {
+                    snapshot_live_window_and_recurrent(kv, recurrent, &mut snapshot, &prefix);
                 }
                 _ => return Err(self.unsupported(layer_idx, layer)),
             }
         }
         // A windowed or chunked family with nothing stored donates nothing; a
         // hybrid always stored its snapshot, whose token length is its state.
-        if (windowed.is_some() || chunked.is_some()) && snapshot.is_empty() {
+        if (self.windowed_names().is_some() || self.chunked_names().is_some())
+            && snapshot.is_empty()
+        {
             return Ok(None);
         }
         Ok(Some(snapshot))
@@ -218,29 +312,111 @@ impl StatePolicy {
             }
             return Ok(restored);
         }
-        let windowed = self.windowed_names();
-        let chunked = self.chunked_names();
+        let skip_empty_index = matches!(
+            self.spec.encoding,
+            LayerStateEncoding::RecurrentHybrid {
+                skip_empty_index: true,
+                ..
+            }
+        );
+        let mut dense_idx = 0usize;
         for (layer_idx, layer) in fresh.iter_mut().enumerate() {
-            let prefix = format!("layer{layer_idx}");
-            match (&mut *layer, windowed, chunked) {
-                (LayerState::Empty, _, _) => {}
-                (LayerState::Kv(cache), Some(names), None) => {
+            if matches!(layer, LayerState::Empty) {
+                continue;
+            }
+            let prefix_idx = if skip_empty_index {
+                let idx = dense_idx;
+                dense_idx += 1;
+                idx
+            } else {
+                layer_idx
+            };
+            let prefix = format!("layer{prefix_idx}");
+            match (&mut *layer, self.spec.encoding) {
+                (LayerState::Kv(cache), LayerStateEncoding::Windowed { standard, rotating }) => {
+                    let names = KvSnapshotNames::new(self.spec.label, standard, rotating);
                     kv_snapshot::restore_standard(cache, snapshot, &prefix, names)?;
                 }
-                (LayerState::Rotating(cache), Some(names), None) => {
+                (
+                    LayerState::Rotating(cache),
+                    LayerStateEncoding::Windowed { standard, rotating },
+                ) => {
+                    let names = KvSnapshotNames::new(self.spec.label, standard, rotating);
                     kv_snapshot::restore_rotating(cache, snapshot, &prefix, names)?;
                 }
-                (LayerState::Kv(cache), None, Some(names)) => {
+                (LayerState::Kv(cache), LayerStateEncoding::Chunked { standard, chunked }) => {
+                    let names = KvSnapshotNames::new(self.spec.label, standard, "rotating")
+                        .with_chunked(chunked);
                     kv_snapshot::restore_standard(cache, snapshot, &prefix, names)?;
                 }
-                (LayerState::Chunked(cache), None, Some(names)) => {
+                (LayerState::Chunked(cache), LayerStateEncoding::Chunked { standard, chunked }) => {
+                    let names = KvSnapshotNames::new(self.spec.label, standard, "rotating")
+                        .with_chunked(chunked);
                     kv_snapshot::restore_chunked(cache, snapshot, &prefix, names)?;
                 }
-                (LayerState::Kv(cache), None, None) => {
+                (LayerState::Kv(cache), LayerStateEncoding::Hybrid) => {
                     hybrid_snapshot::restore_attention(cache, snapshot, &prefix)?;
                 }
-                (LayerState::Recurrent(state), None, None) => {
+                (LayerState::Recurrent(state), LayerStateEncoding::Hybrid) => {
                     hybrid_snapshot::restore_recurrent(state, snapshot, &prefix);
+                }
+                (
+                    LayerState::Kv(cache),
+                    LayerStateEncoding::RecurrentHybrid {
+                        attention: Some(seg),
+                        attention_modes,
+                        ..
+                    },
+                ) => {
+                    if attention_modes {
+                        debug_assert_eq!(seg, "attention");
+                        hybrid_snapshot::restore_attention(cache, snapshot, &prefix)?;
+                    } else {
+                        restore_plain_attention(cache, snapshot, &prefix, seg);
+                    }
+                }
+                (
+                    LayerState::Rotating(cache),
+                    LayerStateEncoding::RecurrentHybrid {
+                        rotating: Some(rot),
+                        ..
+                    },
+                ) => {
+                    kv_snapshot::restore_rotating(
+                        cache,
+                        snapshot,
+                        &prefix,
+                        self.rotating_names(rot),
+                    )?;
+                }
+                (
+                    LayerState::Recurrent(state),
+                    LayerStateEncoding::RecurrentHybrid { recurrent, .. },
+                ) => {
+                    restore_recurrent_slots(state, snapshot, &prefix, recurrent);
+                }
+                (
+                    LayerState::KvAndRecurrent { kv, recurrent },
+                    LayerStateEncoding::RecurrentHybrid {
+                        attention: Some(seg),
+                        attention_modes,
+                        recurrent: rec_seg,
+                        ..
+                    },
+                ) => {
+                    restore_recurrent_slots(recurrent, snapshot, &prefix, rec_seg);
+                    if attention_modes {
+                        debug_assert_eq!(seg, "attention");
+                        hybrid_snapshot::restore_attention(kv, snapshot, &prefix)?;
+                    } else {
+                        restore_plain_attention(kv, snapshot, &prefix, seg);
+                    }
+                }
+                (
+                    LayerState::KvAndRecurrent { kv, recurrent },
+                    LayerStateEncoding::LiveWindowAndRecurrent,
+                ) => {
+                    restore_live_window_and_recurrent(kv, recurrent, snapshot, &prefix)?;
                 }
                 _ => return Err(self.unsupported(layer_idx, layer)),
             }
@@ -284,7 +460,9 @@ impl StatePolicy {
                                 snapshot, &prefix, target, names,
                             )
                     }
-                    LayerStateKind::Chunked { .. } | LayerStateKind::Recurrent => false,
+                    LayerStateKind::Chunked { .. }
+                    | LayerStateKind::Recurrent
+                    | LayerStateKind::FullAndRecurrent => false,
                 }
             });
         }
@@ -300,7 +478,9 @@ impl StatePolicy {
                                 snapshot, &prefix, target, names,
                             )
                     }
-                    LayerStateKind::Sliding { .. } | LayerStateKind::Recurrent => false,
+                    LayerStateKind::Sliding { .. }
+                    | LayerStateKind::Recurrent
+                    | LayerStateKind::FullAndRecurrent => false,
                 }
             });
         }
@@ -339,7 +519,9 @@ impl StatePolicy {
                 LayerState::Rotating(cache) => kv_snapshot::truncate_rotating(cache, target, names),
                 LayerState::Chunked(cache) => kv_snapshot::truncate_chunked(cache, target, names),
                 LayerState::Empty => Ok(()),
-                LayerState::KvWithAux { .. } | LayerState::Recurrent(_) => {
+                LayerState::KvWithAux { .. }
+                | LayerState::Recurrent(_)
+                | LayerState::KvAndRecurrent { .. } => {
                     Err("this storage cannot be truncated".to_string())
                 }
             };
@@ -360,17 +542,45 @@ impl StatePolicy {
         snapshot: &ModelStateSnapshot,
     ) -> Option<ModelStateSnapshot> {
         match self.spec.encoding {
-            LayerStateEncoding::Windowed { .. } => kv_ring_checkpoint::ring_checkpoint(
-                snapshot,
-                self.spec.family,
-                self.kinds.len(),
-                self.windowed_names()?,
-            ),
+            LayerStateEncoding::Windowed { standard, rotating } => {
+                let names = KvSnapshotNames::new(self.spec.label, standard, rotating);
+                kv_ring_checkpoint::ring_checkpoint(
+                    snapshot,
+                    self.spec.family,
+                    self.kinds.len(),
+                    names,
+                )
+            }
             LayerStateEncoding::Chunked { .. } => None,
             LayerStateEncoding::Hybrid => (snapshot.family() == self.spec.family)
                 .then(|| snapshot.subset(hybrid_snapshot::is_checkpoint_tensor)),
             LayerStateEncoding::Qwen4Exp(_) => (snapshot.family() == self.spec.family)
                 .then(|| snapshot.subset(crate::models::qwen4_exp::snapshot::is_checkpoint_tensor)),
+            LayerStateEncoding::RecurrentHybrid {
+                rotating: Some(_), ..
+            }
+            | LayerStateEncoding::LiveWindowAndRecurrent => None,
+            LayerStateEncoding::RecurrentHybrid {
+                attention: None,
+                rotating: None,
+                ..
+            } => (snapshot.family() == self.spec.family).then(|| snapshot.subset(|_| true)),
+            LayerStateEncoding::RecurrentHybrid {
+                attention: Some(_),
+                rotating: None,
+                recurrent: Some(seg),
+                ..
+            } => {
+                let marker = format!(".{seg}.");
+                (snapshot.family() == self.spec.family)
+                    .then(|| snapshot.subset(|name| name.contains(&marker)))
+            }
+            LayerStateEncoding::RecurrentHybrid {
+                attention: Some(_),
+                rotating: None,
+                recurrent: None,
+                ..
+            } => None,
         }
     }
 
@@ -401,10 +611,8 @@ impl StatePolicy {
                 }
                 return Ok(restored);
             }
-            LayerStateEncoding::Windowed { .. } => {
-                let names = self
-                    .windowed_names()
-                    .expect("windowed encoding has windowed names");
+            LayerStateEncoding::Windowed { standard, rotating } => {
+                let names = KvSnapshotNames::new(self.spec.label, standard, rotating);
                 let target = kv_ring_checkpoint::checkpoint_target(
                     checkpoint,
                     donor,
@@ -466,9 +674,234 @@ impl StatePolicy {
                     self.check_restored_layer(layer, &prefix)?;
                 }
             }
+            LayerStateEncoding::RecurrentHybrid {
+                attention,
+                attention_modes,
+                rotating: None,
+                recurrent: rec_seg,
+                skip_empty_index,
+            } => {
+                let family = self.spec.family;
+                if checkpoint.family() != family || donor.family() != family {
+                    return Err(format!(
+                        "cannot restore a {} checkpoint over a {} snapshot into {}",
+                        checkpoint.family(),
+                        donor.family(),
+                        self.label()
+                    ));
+                }
+                let mut dense_idx = 0usize;
+                for (layer_idx, layer) in fresh.iter_mut().enumerate() {
+                    if matches!(layer, LayerState::Empty) {
+                        continue;
+                    }
+                    let prefix_idx = if skip_empty_index {
+                        let idx = dense_idx;
+                        dense_idx += 1;
+                        idx
+                    } else {
+                        layer_idx
+                    };
+                    let prefix = format!("layer{prefix_idx}");
+                    let (keep, have) =
+                        hybrid_snapshot::checkpoint_lengths(checkpoint, donor, &prefix)?;
+                    match (&mut *layer, attention) {
+                        (LayerState::Recurrent(state), _) => {
+                            require_recurrent_slots(checkpoint, &prefix, rec_seg, state.names())?;
+                            restore_recurrent_slots(state, checkpoint, &prefix, rec_seg);
+                        }
+                        (LayerState::Kv(cache), Some(seg)) => {
+                            if attention_modes {
+                                debug_assert_eq!(seg, "attention");
+                                hybrid_snapshot::restore_attention_from_donor(
+                                    cache, donor, &prefix, keep, have,
+                                )?;
+                            } else {
+                                restore_plain_attention_from_donor(
+                                    cache, donor, &prefix, seg, keep, have,
+                                )?;
+                            }
+                        }
+                        (LayerState::KvAndRecurrent { kv, recurrent }, Some(seg)) => {
+                            require_recurrent_slots(
+                                checkpoint,
+                                &prefix,
+                                rec_seg,
+                                recurrent.names(),
+                            )?;
+                            restore_recurrent_slots(recurrent, checkpoint, &prefix, rec_seg);
+                            if attention_modes {
+                                debug_assert_eq!(seg, "attention");
+                                hybrid_snapshot::restore_attention_from_donor(
+                                    kv, donor, &prefix, keep, have,
+                                )?;
+                            } else {
+                                restore_plain_attention_from_donor(
+                                    kv, donor, &prefix, seg, keep, have,
+                                )?;
+                            }
+                        }
+                        (other, _) => return Err(self.unsupported(layer_idx, other)),
+                    }
+                    self.check_restored_layer(layer, &prefix)?;
+                }
+            }
+            LayerStateEncoding::RecurrentHybrid {
+                rotating: Some(_), ..
+            }
+            | LayerStateEncoding::LiveWindowAndRecurrent => {
+                return Err(format!(
+                    "{}: checkpoint restore is not supported for {:?}",
+                    self.label(),
+                    self.spec.encoding
+                ));
+            }
         }
         Ok(fresh)
     }
+}
+
+fn recurrent_slot_key(prefix: &str, seg: Option<&str>, slot: &str) -> String {
+    match seg {
+        Some(seg) => format!("{prefix}.{seg}.{slot}"),
+        None => format!("{prefix}.{slot}"),
+    }
+}
+
+fn snapshot_plain_attention(
+    kv: &KVCache,
+    snapshot: &mut ModelStateSnapshot,
+    prefix: &str,
+    seg: &str,
+) {
+    push_optional(snapshot, format!("{prefix}.{seg}.keys"), &kv.keys);
+    push_optional(snapshot, format!("{prefix}.{seg}.values"), &kv.values);
+}
+
+fn restore_plain_attention(
+    kv: &mut KVCache,
+    snapshot: &ModelStateSnapshot,
+    prefix: &str,
+    seg: &str,
+) {
+    kv.keys = restore_optional(snapshot, format!("{prefix}.{seg}.keys"));
+    kv.values = restore_optional(snapshot, format!("{prefix}.{seg}.values"));
+    kv.offset = snapshot.token_len() as i32;
+}
+
+fn restore_plain_attention_from_donor(
+    kv: &mut KVCache,
+    donor: &ModelStateSnapshot,
+    prefix: &str,
+    seg: &str,
+    keep: usize,
+    have: usize,
+) -> Result<(), String> {
+    restore_plain_attention(kv, donor, prefix, seg);
+    if kv.keys.is_none() || kv.values.is_none() {
+        return Err(format!(
+            "{prefix}.{seg}: the {have}-token snapshot holds no attention rows"
+        ));
+    }
+    let trim = (have - keep) as i32;
+    if trim > 0 && kv.trim(trim) != trim {
+        return Err(format!(
+            "{prefix}.{seg}: could not cut {have} rows back to {keep}"
+        ));
+    }
+    if kv.offset != keep as i32 {
+        return Err(format!(
+            "{prefix}.{seg}: {} rows after the cut, expected {keep}",
+            kv.offset
+        ));
+    }
+    Ok(())
+}
+
+fn snapshot_recurrent_slots(
+    state: &RecurrentState,
+    snapshot: &mut ModelStateSnapshot,
+    prefix: &str,
+    seg: Option<&str>,
+) {
+    for (name, tensor) in state.slots() {
+        if let Some(tensor) = tensor {
+            snapshot.push_tensor(recurrent_slot_key(prefix, seg, name), tensor);
+        }
+    }
+}
+
+fn restore_recurrent_slots(
+    state: &mut RecurrentState,
+    snapshot: &ModelStateSnapshot,
+    prefix: &str,
+    seg: Option<&str>,
+) {
+    let names: Vec<&'static str> = state.names().collect();
+    for name in names {
+        state.put(
+            name,
+            restore_optional(snapshot, recurrent_slot_key(prefix, seg, name)),
+        );
+    }
+    state.offset = snapshot.token_len() as i32;
+}
+
+fn require_recurrent_slots<'a>(
+    checkpoint: &ModelStateSnapshot,
+    prefix: &str,
+    seg: Option<&str>,
+    fields: impl IntoIterator<Item = &'a str>,
+) -> Result<(), String> {
+    let keep = checkpoint.token_len();
+    for field in fields {
+        let key = recurrent_slot_key(prefix, seg, field);
+        if checkpoint.tensor(&key).is_none() {
+            return Err(format!(
+                "{key}: checkpoint has no {field} for {keep} tokens"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn snapshot_live_window_and_recurrent(
+    kv: &KVCache,
+    recurrent: &RecurrentState,
+    snapshot: &mut ModelStateSnapshot,
+    prefix: &str,
+) {
+    if let Some((keys, values)) = kv.visible_state() {
+        snapshot.push_tensor(format!("{prefix}.keys"), &keys);
+        snapshot.push_tensor(format!("{prefix}.values"), &values);
+    }
+    let offset = mlxcel_core::from_slice_i32(&[kv.offset], &[1]);
+    if let Some(offset) = offset.as_ref() {
+        snapshot.push_tensor(format!("{prefix}.offset"), offset);
+    }
+    snapshot_recurrent_slots(recurrent, snapshot, prefix, None);
+}
+
+fn restore_live_window_and_recurrent(
+    kv: &mut KVCache,
+    recurrent: &mut RecurrentState,
+    snapshot: &ModelStateSnapshot,
+    prefix: &str,
+) -> Result<(), String> {
+    let keys = snapshot
+        .tensor(&format!("{prefix}.keys"))
+        .map(mlxcel_core::copy);
+    let values = snapshot
+        .tensor(&format!("{prefix}.values"))
+        .map(mlxcel_core::copy);
+    let offset = snapshot
+        .tensor(&format!("{prefix}.offset"))
+        .map(mlxcel_core::item_i32)
+        .unwrap_or(snapshot.token_len() as i32);
+    kv.restore_fp16_live_window(keys, values, offset)?;
+    restore_recurrent_slots(recurrent, snapshot, prefix, None);
+    recurrent.offset = offset;
+    Ok(())
 }
 
 /// The restored keys and values of an attention layer must be one pair: both
@@ -488,7 +921,9 @@ impl StatePolicy {
 /// label but an aligned `Turbo4Asym` leaves it holding plain rows.
 fn check_kv_tensors(layer: &LayerState) -> Result<(), String> {
     match layer {
-        LayerState::Kv(cache) | LayerState::KvWithAux { kv: cache, .. }
+        LayerState::Kv(cache)
+        | LayerState::KvWithAux { kv: cache, .. }
+        | LayerState::KvAndRecurrent { kv: cache, .. }
             if cache.mode != KVCacheMode::Fp16 =>
         {
             let parts = cache.snapshot_parts();
@@ -509,10 +944,12 @@ fn check_kv_tensors(layer: &LayerState) -> Result<(), String> {
         _ => {}
     }
     let (keys, values, required_rows) = match layer {
-        LayerState::Kv(cache) | LayerState::KvWithAux { kv: cache, .. } => (
+        LayerState::Kv(cache)
+        | LayerState::KvWithAux { kv: cache, .. }
+        | LayerState::KvAndRecurrent { kv: cache, .. } => (
             cache.keys.as_deref(),
             cache.values.as_deref(),
-            Some(cache.offset),
+            Some(cache.seq_len()),
         ),
         LayerState::Rotating(cache) => (cache.keys.as_deref(), cache.values.as_deref(), None),
         LayerState::Chunked(cache) => (

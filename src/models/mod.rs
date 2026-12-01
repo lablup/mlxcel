@@ -375,6 +375,9 @@ pub mod speculative_exactness_diag;
 pub mod speculative_exactness_draws;
 #[cfg(test)]
 mod speculative_exactness_survey_tests;
+pub(crate) mod ssm_layer_state;
+#[cfg(test)]
+mod ssm_layer_state_tests;
 pub mod stablelm;
 pub mod starcoder2;
 pub mod step3p5;
@@ -2138,7 +2141,7 @@ mod conv_decode_tests;
 
 #[cfg(test)]
 #[path = "lfm2_tests.rs"]
-mod lfm2_tests;
+pub(crate) mod lfm2_tests;
 
 #[cfg(test)]
 #[path = "phimoe_tests.rs"]
@@ -2146,7 +2149,7 @@ mod phimoe_tests;
 
 #[cfg(test)]
 #[path = "falcon_h1_tests.rs"]
-mod falcon_h1_tests;
+pub(crate) mod falcon_h1_tests;
 
 #[cfg(test)]
 #[path = "plamo2_tests.rs"]

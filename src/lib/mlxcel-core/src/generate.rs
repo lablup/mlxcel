@@ -1058,16 +1058,45 @@ pub trait LanguageModel {
     fn on_layer_state_restored(&self, _seq_id: crate::cache::SequenceId) {}
 
     /// Rewind the last `n` appended positions of scheduler-owned `layers` for
-    /// `seq_id`, for a family whose [`Self::supports_speculative_verify_rewind`]
-    /// is `true` and whose recurrent/auxiliary state requires model-guided
-    /// replay rather than per-layer [`crate::cache::LayerState::rewind_decode_appends`].
+    /// `seq_id`.
+    ///
+    /// By default this delegates to [`Self::rewind_layer_state_decode_appends`].
+    /// Families whose speculative rewind needs per-sequence side state keyed by
+    /// `seq_id` (such as Qwen4-Exp's rollback log) override this hook; families
+    /// whose rewind operates solely on `layers` (such as Inkling) override
+    /// [`Self::rewind_layer_state_decode_appends`].
     fn rewind_layer_state(
         &self,
         _seq_id: crate::cache::SequenceId,
-        _layers: &mut [crate::cache::LayerState],
-        _n: i32,
+        layers: &mut [crate::cache::LayerState],
+        n: i32,
     ) -> Result<(), String> {
-        Err("model does not implement rewind_layer_state".to_string())
+        self.rewind_layer_state_decode_appends(layers, n)
+    }
+
+    /// Unwind the last `n` decode or speculative-verify appends over a
+    /// sequence's scheduler-owned layer state.
+    ///
+    /// The default rewinds each layer via [`crate::cache::LayerState::rewind_decode_appends`].
+    /// Families with custom verify-block rewind over paired KV + recurrent
+    /// state (such as Inkling) override this hook.
+    ///
+    /// Used by: [`Self::rewind_layer_state`], `Engine::unwind_appends`,
+    /// `Pooled::rewind_decode_appends`.
+    fn rewind_layer_state_decode_appends(
+        &self,
+        layers: &mut [crate::cache::LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        if n <= 0 {
+            return Ok(());
+        }
+        for (layer_idx, layer) in layers.iter_mut().enumerate() {
+            layer
+                .rewind_decode_appends(n)
+                .map_err(|err| format!("layer {layer_idx}: {err}"))?;
+        }
+        Ok(())
     }
 
     /// Describe how one sequence's runtime state should be allocated.
