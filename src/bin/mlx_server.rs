@@ -3410,7 +3410,7 @@ mod tests {
         assert_eq!(defaults.diffusing_interval.get(), 1);
         let args = parse_server_args(&["mlxcel-server", "--diffusing-interval", "3"]);
         assert_eq!(args.diffusing_interval.get(), 3);
-        let err = try_parse_cli(&["mlxcel-server", "--diffusing-interval", "0"]).unwrap_err();
+        let err = try_parse_cli(["mlxcel-server", "--diffusing-interval", "0"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
     }
 

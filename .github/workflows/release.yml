@@ -6,10 +6,13 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag to upload artifacts to (e.g. v0.1.0). Empty = no upload (build-only verification run).'
+        description: 'Release tag to upload artifacts to (e.g. v0.1.0). Empty = no upload (build-only verification run). Uploads require dispatching from main.'
+        required: false
+      source_ref:
+        description: 'What to build: a release tag (e.g. v0.9.0) or main (its newest commit when the run starts). Empty = release_tag, or the dispatched commit when release_tag is empty.'
         required: false
       targets:
-        description: 'Which platforms to build. Only applies to workflow_dispatch; a real release event always builds everything.'
+        description: 'Which platforms to build. Only applies to workflow_dispatch; a real release event always builds everything. `windows` builds only the Windows jobs.'
         required: false
         default: 'all'
         type: choice
@@ -20,6 +23,12 @@ on:
           - linux-aarch64
           - linux-x86_64
           - linux-x86_64-rocm
+          - windows
+      windows:
+        description: 'Also build the Windows payloads (ROCm x64, CUDA x64 and arm64). Opt-in until they are validated; a release event does not build them.'
+        required: false
+        default: false
+        type: boolean
 
 # Default-deny top-level permissions; each job grants only what it needs.
 permissions: {}
@@ -34,10 +43,67 @@ permissions: {}
 
 jobs:
   # ============================================================================
+  # Source commit
+  # ============================================================================
+  # Resolves what this run builds to one commit, so every job checks out the
+  # same tree even when `source_ref: main` moves while the run is queued:
+  #   - release event      -> the published release's tag
+  #   - workflow_dispatch  -> source_ref (a tag or main), else release_tag,
+  #                           else the exact commit that triggered the run
+  # Self-healing release: dispatching from main runs main's release.yml, so a
+  # bug in an old tag's workflow is fixed by passing that tag as release_tag
+  # (and, when the fix is in the source too, source_ref: main). An upload is
+  # refused unless the workflow itself comes from main, so a branch's edited
+  # release.yml can verify a build but never publish one.
+  resolve-source:
+    name: Resolve source commit
+    if: github.repository == 'lablup/mlxcel'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: Resolve the ref to a commit
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          RELEASE_EVENT_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+          SOURCE_REF: ${{ github.event.inputs.source_ref }}
+          WORKFLOW_REF: ${{ github.ref }}
+          TRIGGER_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = release ]; then
+            ref="$RELEASE_EVENT_TAG"
+          else
+            if [ -n "$RELEASE_TAG" ] && [ "$WORKFLOW_REF" != refs/heads/main ]; then
+              echo "::error::release_tag uploads to a release; dispatch the workflow from main (this run uses $WORKFLOW_REF)."
+              exit 1
+            fi
+            if [ -n "$SOURCE_REF" ] && [ "$SOURCE_REF" != main ] && ! [[ "$SOURCE_REF" =~ ^v[0-9] ]]; then
+              echo "::error::source_ref must be main or a release tag such as v0.9.0, not '$SOURCE_REF'."
+              exit 1
+            fi
+            ref="${SOURCE_REF:-${RELEASE_TAG:-$TRIGGER_SHA}}"
+          fi
+          if [[ "$ref" =~ ^v[0-9] ]] && ! gh api "repos/$REPO/git/ref/tags/$ref" --silent 2>/dev/null; then
+            echo "::error::tag $ref does not exist."
+            exit 1
+          fi
+          sha=$(gh api "repos/$REPO/commits/$ref" --jq .sha)
+          echo "Building $ref at $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  # ============================================================================
   # macOS ARM64 (Apple Silicon) build
   # ============================================================================
   build-macos:
     name: Build macOS (Apple Silicon)
+    needs: resolve-source
     runs-on: self-hosted-macos-27-arm64 # Self-hosted Apple Silicon runner with macOS 27 SDK + Metal 4
     environment: packaging
     timeout-minutes: 90
@@ -68,23 +134,15 @@ jobs:
       BUNDLE_ID: "com.lablup.mlxcel"
 
     steps:
-      # Self-healing release: build the *source of the target tag* while
-      # running the *current* workflow definition. GitHub always executes the
-      # release.yml baked into the triggering ref, so a bug in an old tag's
-      # workflow (e.g. a broken notarization step) cannot be fixed by
-      # re-running that tag. To recover, dispatch this workflow from main
-      # (or any branch carrying the fixed release.yml) and pass the old tag
-      # as release_tag: the fixed workflow runs, but the old tag's source is
-      # what gets built and uploaded.
-      #   - release event      -> the published release's tag
-      #   - workflow_dispatch  -> the release_tag input, when provided
-      #   - otherwise          -> the exact commit that triggered the run
+      # The commit resolve-source picked (the release tag, source_ref, or
+      # release_tag), so a self-healing dispatch from main builds the old
+      # tag's source with main's workflow.
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           # Don't leave GITHUB_TOKEN in .git/config; release jobs only fetch.
           persist-credentials: false
-          ref: ${{ github.event.release.tag_name || github.event.inputs.release_tag || github.sha }}
+          ref: ${{ needs.resolve-source.outputs.sha }}
 
       # Use persistent cache paths for self-hosted runner (outside workspace)
       - name: Setup persistent cache paths (self-hosted)
@@ -525,6 +583,7 @@ jobs:
   # ============================================================================
   build-linux-cuda:
     name: Build Linux aarch64 CUDA
+    needs: resolve-source
     runs-on: GB10
     environment: packaging
     # See the macOS job for the rationale behind these two guards.
@@ -572,23 +631,13 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      # Self-healing release: build the *source of the target tag* while
-      # running the *current* workflow definition. GitHub always executes the
-      # release.yml baked into the triggering ref, so a bug in an old tag's
-      # workflow (e.g. a broken notarization step) cannot be fixed by
-      # re-running that tag. To recover, dispatch this workflow from main
-      # (or any branch carrying the fixed release.yml) and pass the old tag
-      # as release_tag: the fixed workflow runs, but the old tag's source is
-      # what gets built and uploaded.
-      #   - release event      -> the published release's tag
-      #   - workflow_dispatch  -> the release_tag input, when provided
-      #   - otherwise          -> the exact commit that triggered the run
+      # The commit resolve-source picked, as in the macOS job.
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           # Don't leave GITHUB_TOKEN in .git/config; release jobs only fetch.
           persist-credentials: false
-          ref: ${{ github.event.release.tag_name || github.event.inputs.release_tag || github.sha }}
+          ref: ${{ needs.resolve-source.outputs.sha }}
 
       # Use persistent cache paths for self-hosted runner (outside workspace)
       - name: Setup persistent cache paths (self-hosted)
@@ -772,6 +821,7 @@ jobs:
   # ============================================================================
   build-linux-x86_64-cuda:
     name: Build Linux x86_64 CUDA
+    needs: resolve-source
     # Self-hosted x86_64 NVIDIA runner. A Linux x64 self-hosted runner is given
     # the self-hosted/Linux/X64 default labels automatically; CUDA is the custom
     # label that marks the NVIDIA-equipped host (lablup-x64-cuda-build1).
@@ -826,7 +876,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-          ref: ${{ github.event.release.tag_name || github.event.inputs.release_tag || github.sha }}
+          ref: ${{ needs.resolve-source.outputs.sha }}
 
       - name: Setup persistent cache paths (self-hosted)
         run: |
@@ -1035,6 +1085,7 @@ jobs:
   # ============================================================================
   build-linux-x86_64-rocm:
     name: Build Linux x86_64 ROCm (RDNA)
+    needs: resolve-source
     # Self-hosted gfx1151 (Radeon 8060S, Ryzen AI MAX+ 395) runner, the same
     # host ci.yml's parked `rocm-build` job targets through rocm-gfx1151. The
     # release job also requires rocm-10, because the shipped binaries link the
@@ -1094,13 +1145,12 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      # Same tag-or-dispatch ref selection as the macOS job (self-healing
-      # release).
+      # The commit resolve-source picked, as in the macOS job.
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-          ref: ${{ github.event.release.tag_name || github.event.inputs.release_tag || github.sha }}
+          ref: ${{ needs.resolve-source.outputs.sha }}
 
       - name: Setup persistent cache paths (self-hosted)
         run: |
@@ -1290,6 +1340,334 @@ jobs:
             ${{ env.SERVER_ASSET }}.zip
             ${{ env.SERVER_ASSET }}.zip.sha256
 
+      - name: Keep build-only artifacts
+        # A dispatch without release_tag builds the dispatched ref and uploads
+        # nothing to a release. Keep the packages as a run artifact so a build
+        # from an untagged commit (for example a rebuilt ROCm payload for an
+        # existing release) can be checked and attached by hand.
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag == ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.CLI_ASSET }}-build-only
+          path: |
+            ${{ env.CLI_ASSET }}.zip
+            ${{ env.CLI_ASSET }}.zip.sha256
+            ${{ env.SERVER_ASSET }}.zip
+            ${{ env.SERVER_ASSET }}.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  # ============================================================================
+  # Windows builds (opt-in)
+  # ============================================================================
+  # Hosted runners without a GPU: these jobs compile and package the native
+  # Windows binaries, and the payloads are validated on hardware separately.
+  # Until that is done a release event does not run them; a dispatch does
+  # with `windows: true` (next to the other targets) or `targets: windows`
+  # (these jobs alone).
+  build-windows-x86_64-rocm:
+    name: Build Windows x86_64 ROCm (RDNA)
+    needs: resolve-source
+    if: |
+      github.repository == 'lablup/mlxcel' && github.event_name == 'workflow_dispatch' && (
+        github.event.inputs.windows == 'true' ||
+        github.event.inputs.targets == 'windows'
+      )
+    # No `packaging` environment: these jobs use no secret, and that
+    # environment admits only main and v* refs, which would stop the
+    # build-only runs that validate them from a branch. Uploads are still
+    # limited to a workflow run from main by resolve-source.
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      # The multiarch TheRock tarball: unlike the per-family ones it carries
+      # rocBLAS and hipBLASLt kernel data and .kpack archives for all seven
+      # targets, which the runtime bundle needs (docs/installation.md). AMD
+      # publishes no digest; bump the version and the digest together.
+      THEROCK_VERSION: 10.1.0
+      THEROCK_SHA256: 2e375df9fb42823b815bda61c71763eb25d6884083f9caa619479122a4303e33
+      # Same list as the Linux ROCm job.
+      MLX_ROCM_ARCHITECTURES: "gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201"
+      # Short, as docs/installation.md advises: CMake and hipcc fail on long
+      # object paths under the default target directory.
+      CARGO_TARGET_DIR: C:\t
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
+      CLI_ASSET: mlxcel-windows-x86_64-rocm
+      SERVER_ASSET: mlxcel-server-windows-x86_64-rocm
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ needs.resolve-source.outputs.sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download and verify the TheRock tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/therock.tar.gz" \
+            "https://stable.repo.amd.com/rocm/core/tarball/therock-dist-windows-multiarch-${THEROCK_VERSION}.tar.gz"
+          echo "${THEROCK_SHA256}  ${RUNNER_TEMP}/therock.tar.gz" | sha256sum -c -
+
+      - name: Extract the ROCm SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /c/rocm-ci
+          # --force-local: GNU tar would read the drive letter in RUNNER_TEMP
+          # as a remote host name. The excluded files are ones neither the
+          # build nor the runtime bundle reads (see ci.yml's windows-build);
+          # .kpack stays, because the bundle ships it.
+          tar --force-local -xzf "$RUNNER_TEMP/therock.tar.gz" -C /c/rocm-ci \
+            --exclude='./lib/device_*_operations.lib' \
+            --exclude='./bin/MIOpen*' \
+            --exclude='./bin/test_plugins' \
+            --exclude='./bin/hipify*'
+          rm -f "$RUNNER_TEMP/therock.tar.gz"
+          echo "ROCM_PATH=C:\\rocm-ci" >> "$GITHUB_ENV"
+
+      - name: Enter the Visual Studio x64 developer environment
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'no Visual Studio with the x64 C++ tools' }
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$' -and $before[$Matches[1]] -ne $Matches[2]) {
+              "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+
+      - name: Build release binaries
+        run: cargo build --release --features rocm -j 4
+
+      - name: Package binaries
+        env:
+          SOURCE_SHA: ${{ needs.resolve-source.outputs.sha }}
+        run: |
+          $bin = "$env:CARGO_TARGET_DIR\release"
+          @(
+            'backend: rocm'
+            "rocm_core: $env:THEROCK_VERSION (TheRock multiarch)"
+            "gfx_targets: $env:MLX_ROCM_ARCHITECTURES"
+            'target: x86_64-pc-windows-msvc'
+            "runtime: mlxcel-rocm-runtime-$env:THEROCK_VERSION-win-x64.zip, or MLXCEL_ROCM_RUNTIME_DIR"
+            "commit: $env:SOURCE_SHA"
+          ) | Set-Content BUILD_INFO.txt
+          Get-Content BUILD_INFO.txt
+          foreach ($pair in @(@('mlxcel.exe', $env:CLI_ASSET), @('mlxcel-server.exe', $env:SERVER_ASSET))) {
+            $pkg = "package\$($pair[1])"
+            New-Item -ItemType Directory -Force "$pkg\bin" | Out-Null
+            Copy-Item "$bin\$($pair[0])", "$bin\libopenblas.dll" "$pkg\bin\"
+            Copy-Item BUILD_INFO.txt $pkg
+            Compress-Archive -Path $pkg -DestinationPath "$($pair[1]).zip"
+          }
+
+      - name: Package the ROCm runtime bundle
+        run: |
+          $archs = $env:MLX_ROCM_ARCHITECTURES -split ';' | ForEach-Object { '--arch'; $_ }
+          python scripts\package_windows_rocm_runtime.py --rocm-path $env:ROCM_PATH @archs --out .
+          if ($LASTEXITCODE -ne 0) { throw 'package_windows_rocm_runtime.py failed' }
+
+      - name: Generate checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          for zip in "${CLI_ASSET}.zip" "${SERVER_ASSET}.zip" mlxcel-rocm-runtime-*-win-x64.zip; do
+            sha256sum "$zip" > "$zip.sha256"
+            ls -l "$zip"
+          done
+
+      - name: Upload release artifacts
+        if: github.event.inputs.release_tag != ''
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.event.inputs.release_tag }}
+          files: |
+            ${{ env.CLI_ASSET }}.zip
+            ${{ env.CLI_ASSET }}.zip.sha256
+            ${{ env.SERVER_ASSET }}.zip
+            ${{ env.SERVER_ASSET }}.zip.sha256
+            mlxcel-rocm-runtime-*-win-x64.zip
+            mlxcel-rocm-runtime-*-win-x64.zip.sha256
+
+      - name: Keep build-only artifacts
+        if: github.event.inputs.release_tag == ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.CLI_ASSET }}-build-only
+          path: |
+            ${{ env.CLI_ASSET }}.zip
+            ${{ env.CLI_ASSET }}.zip.sha256
+            ${{ env.SERVER_ASSET }}.zip
+            ${{ env.SERVER_ASSET }}.zip.sha256
+            mlxcel-rocm-runtime-*-win-x64.zip
+            mlxcel-rocm-runtime-*-win-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  build-windows-cuda:
+    name: Build Windows ${{ matrix.arch }} CUDA
+    needs: resolve-source
+    if: |
+      github.repository == 'lablup/mlxcel' && github.event_name == 'workflow_dispatch' && (
+        github.event.inputs.windows == 'true' ||
+        github.event.inputs.targets == 'windows'
+      )
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-latest
+            platform: windows-x86_64
+            vcvars: vcvars64.bat
+            vc_component: Microsoft.VisualStudio.Component.VC.Tools.x86.x64
+            # Same list as the Linux x86_64 CUDA job.
+            MLX_CUDA_ARCHITECTURES: "80;86;89;90a;100;120"
+          - arch: arm64
+            runner: windows-11-arm
+            platform: windows-arm64
+            vcvars: vcvarsarm64.bat
+            vc_component: Microsoft.VisualStudio.Component.VC.Tools.ARM64
+            # Windows on Arm with an NVIDIA GPU is the RTX Spark N1X (sm_121),
+            # the validated configuration in docs/installation.md.
+            MLX_CUDA_ARCHITECTURES: "121"
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      # Assembled from NVIDIA's redistributable archives (CUDA 13.4.3, cuDNN
+      # 9.27), the layout docs/installation.md expects; the versions and
+      # manifest digests are pinned in the script.
+      CUDA_PATH: C:\cuda-ci
+      # The matrix keys carry the literal lists so that
+      # scripts/ci/check_cuda_arch_lists.py checks them; the build step copies
+      # the value into MLX_CUDA_ARCHITECTURES.
+      CUDA_ARCH_LIST: ${{ matrix.MLX_CUDA_ARCHITECTURES }}
+      CARGO_TARGET_DIR: C:\t
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
+      CLI_ASSET: mlxcel-windows-${{ matrix.arch }}-cuda13
+      SERVER_ASSET: mlxcel-server-windows-${{ matrix.arch }}-cuda13
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ needs.resolve-source.outputs.sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Assemble the CUDA toolkit and cuDNN
+        run: |
+          python scripts\ci\fetch_windows_cuda_redist.py --platform ${{ matrix.platform }} --dest $env:CUDA_PATH
+          if ($LASTEXITCODE -ne 0) { throw 'fetch_windows_cuda_redist.py failed' }
+
+      - name: Enter the Visual Studio developer environment
+        env:
+          VCVARS: ${{ matrix.vcvars }}
+          VC_COMPONENT: ${{ matrix.vc_component }}
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires $env:VC_COMPONENT -property installationPath
+          if (-not $vs) { throw "no Visual Studio with $env:VC_COMPONENT" }
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          cmd /c "`"$vs\VC\Auxiliary\Build\$env:VCVARS`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$' -and $before[$Matches[1]] -ne $Matches[2]) {
+              "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+
+      - name: Build release binaries
+        run: |
+          $env:MLX_CUDA_ARCHITECTURES = $env:CUDA_ARCH_LIST
+          cargo build --release --features cuda -j 4
+          if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+
+      # The CUDA, cuDNN and NVRTC DLLs are not shipped: docs/installation.md
+      # asks to confirm NVIDIA's terms before publishing a runtime bundle. A
+      # user points MLXCEL_CUDA_RUNTIME_DIR at a bundle built with
+      # scripts/package_windows_cuda_runtime.py from their own toolkit.
+      - name: Package binaries
+        env:
+          SOURCE_SHA: ${{ needs.resolve-source.outputs.sha }}
+          TARGET_TRIPLE: ${{ matrix.arch == 'arm64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
+        run: |
+          $bin = "$env:CARGO_TARGET_DIR\release"
+          @(
+            'backend: cuda'
+            'cuda: 13.4.3'
+            'cudnn: 9.27.0'
+            "cuda_architectures: $env:CUDA_ARCH_LIST"
+            "target: $env:TARGET_TRIPLE"
+            'runtime: not bundled; set MLXCEL_CUDA_RUNTIME_DIR (docs/installation.md)'
+            "commit: $env:SOURCE_SHA"
+          ) | Set-Content BUILD_INFO.txt
+          Get-Content BUILD_INFO.txt
+          $openblas = Get-ChildItem "$bin\*openblas*.dll"
+          if (-not $openblas) { throw "no OpenBLAS DLL in $bin" }
+          foreach ($pair in @(@('mlxcel.exe', $env:CLI_ASSET), @('mlxcel-server.exe', $env:SERVER_ASSET))) {
+            $pkg = "package\$($pair[1])"
+            New-Item -ItemType Directory -Force "$pkg\bin" | Out-Null
+            Copy-Item "$bin\$($pair[0])" "$pkg\bin\"
+            $openblas | Copy-Item -Destination "$pkg\bin\"
+            Copy-Item BUILD_INFO.txt $pkg
+            Compress-Archive -Path $pkg -DestinationPath "$($pair[1]).zip"
+          }
+
+      - name: Generate checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          for zip in "${CLI_ASSET}.zip" "${SERVER_ASSET}.zip"; do
+            sha256sum "$zip" > "$zip.sha256"
+            ls -l "$zip"
+          done
+
+      - name: Upload release artifacts
+        if: github.event.inputs.release_tag != ''
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.event.inputs.release_tag }}
+          files: |
+            ${{ env.CLI_ASSET }}.zip
+            ${{ env.CLI_ASSET }}.zip.sha256
+            ${{ env.SERVER_ASSET }}.zip
+            ${{ env.SERVER_ASSET }}.zip.sha256
+
+      - name: Keep build-only artifacts
+        if: github.event.inputs.release_tag == ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.CLI_ASSET }}-build-only
+          path: |
+            ${{ env.CLI_ASSET }}.zip
+            ${{ env.CLI_ASSET }}.zip.sha256
+            ${{ env.SERVER_ASSET }}.zip
+            ${{ env.SERVER_ASSET }}.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
   # ============================================================================
   # Microsoft Teams release notification (Power Automate Workflows webhook)
   # ============================================================================
@@ -1369,7 +1747,7 @@ jobs:
   # ============================================================================
   generate-sbom:
     name: Generate CycloneDX SBOM
-    needs: [build-macos, build-linux-cuda, build-linux-x86_64-cuda, build-linux-x86_64-rocm]
+    needs: [resolve-source, build-macos, build-linux-cuda, build-linux-x86_64-cuda, build-linux-x86_64-rocm]
     # Real release uploads only, scoped to the canonical repo. Skips build-only
     # verification runs (workflow_dispatch without a release_tag), mirroring the
     # upload guards on the build jobs above.
@@ -1390,7 +1768,7 @@ jobs:
           persist-credentials: false
           # Catalog the source of the released tag, not the triggering branch, so
           # the SBOM reflects exactly what shipped.
-          ref: ${{ github.event.release.tag_name || github.event.inputs.release_tag || github.sha }}
+          ref: ${{ needs.resolve-source.outputs.sha }}
 
       - name: Install Syft
         run: |
@@ -1446,7 +1824,7 @@ jobs:
   # its visibility once in the package settings.
   publish-images:
     name: Publish CUDA container images
-    needs: [build-linux-cuda, build-linux-x86_64-cuda, promote-release]
+    needs: [resolve-source, build-linux-cuda, build-linux-x86_64-cuda, promote-release]
     if: |
       !cancelled() && github.repository == 'lablup/mlxcel' &&
       needs.build-linux-cuda.result == 'success' &&
@@ -1484,7 +1862,7 @@ jobs:
           persist-credentials: false
           # The build context is the released tag's tree: its Dockerfile, its
           # header allow-list and its LICENSE and NOTICE.
-          ref: ${{ github.event.release.tag_name || github.event.inputs.release_tag || github.sha }}
+          ref: ${{ needs.resolve-source.outputs.sha }}
 
       - name: Check the tag carries the image definition
         id: dockerfile
@@ -1704,7 +2082,7 @@ jobs:
   # its visibility to public once in the package settings, as for the image.
   publish-chart:
     name: Publish Helm chart
-    needs: [publish-images]
+    needs: [resolve-source, publish-images]
     if: |
       !cancelled() && github.repository == 'lablup/mlxcel' &&
       needs.publish-images.result == 'success' &&
@@ -1729,7 +2107,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event.release.tag_name || github.event.inputs.release_tag || github.sha }}
+          ref: ${{ needs.resolve-source.outputs.sha }}
 
       - name: Check the tag carries the chart
         id: chart

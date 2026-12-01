@@ -27,7 +27,7 @@ Current GitHub-facing docs:
 11. `audio-api.md` - implemented `/v1/audio` endpoints: audio-capable chat and Whisper STT setup, container and streaming behavior, request/response reference, WAV output, and validation order.
 12. `adding-models.md` - contribution guide for new model architectures.
 13. `block-diffusion.md` - DiffusionGemma block-diffusion generation: canvas denoising vs autoregressive, CLI flags, throughput, and phase 1 limitations.
-14. `python-client.md` - the `mlxcel` Python client over the OpenAI-compatible server, covering managed and connect modes, streaming, chat, structured output, the `openai_client` escape hatch, async usage, and troubleshooting.
+14. `python-client.md` (Korean: `python-client.ko.md`) - the `mlxcel` Python client over the OpenAI-compatible server, covering engine-binary resolution and on-demand provisioning (`python -m mlxcel install`, `MLXCEL_NO_DOWNLOAD`, the version-keyed cache), managed and connect modes, streaming, chat, structured output, the `openai_client` escape hatch, async usage, and troubleshooting.
 15. `audio-preprocessing.md` - shared WAV/MP3/FLAC model-input normalization, loaded family policy, resource limits, cancellation, metrics, and current XLA capability boundary.
 16. `speculative-acceptance.md` - speculative-decoding acceptance rules, which rule each code path runs, the distribution-preservation guarantee, offline `--draft-model` routing, and per-request acceptance reporting.
 17. `mla-absorbed-decode.md` - DeepSeek-family matrix-absorbed MLA decode over a compressed-latent KV cache: the identity, the cache layout, the flags, and what is and is not verified.

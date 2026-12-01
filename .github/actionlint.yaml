@@ -25,3 +25,6 @@ self-hosted-runner:
     - self-hosted-macos-27-arm64
     # The three-host pipeline-parallel rig in pipeline-parallel-ci.yml.
     - pp-three-host
+    # Not self-hosted: GitHub's hosted Windows on Arm runner (the arm64 CUDA
+    # release build). actionlint 1.7.7 predates the label, so it is listed here.
+    - windows-11-arm

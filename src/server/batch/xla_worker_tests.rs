@@ -40,6 +40,10 @@ use crate::server::{GenerationResult, ServerConfig};
 #[derive(Default)]
 struct FakeServingEngine {
     next_id: u64,
+    fail_request: Option<u64>,
+    fatal_error: Option<String>,
+    /// Submit after the worker drains its queue, during the first pump.
+    during_pump: Option<Box<dyn FnOnce() + Send>>,
     active: BTreeSet<u64>,
     text_submissions: Vec<Vec<i32>>,
     /// The budget each admitted text request was submitted with, so the
@@ -134,10 +138,23 @@ impl XlaServingEngine for FakeServingEngine {
     }
 
     fn pump(&mut self) -> Result<Vec<EngineEvent>, String> {
+        if let Some(action) = self.during_pump.take() {
+            action();
+        }
+        if let Some(error) = self.fatal_error.take() {
+            return Err(error);
+        }
         let ids: Vec<_> = self.active.iter().copied().collect();
         self.active.clear();
         let mut events = Vec::with_capacity(ids.len() * 2);
         for req_id in ids {
+            if Some(req_id) == self.fail_request {
+                events.push(EngineEvent::Failed {
+                    req_id,
+                    error: "prefill failed".into(),
+                });
+                continue;
+            }
             events.push(EngineEvent::Token {
                 req_id,
                 token: self.emitted_token,
@@ -1472,4 +1489,87 @@ fn a_prompt_that_leaves_no_generation_room_is_refused() {
         ),
         _ => panic!("a prompt with no generation room must be answered with the capacity error"),
     }
+}
+
+fn text_request() -> (ModelRequest, mpsc::Receiver<GenerateEvent>) {
+    let (response_tx, response_rx) = mpsc::channel();
+    (
+        ModelRequest::Generate {
+            prompt: String::new(),
+            prompt_token_ids: Some(vec![1, 2]),
+            options: options(1),
+            runtime: None,
+            images: vec![],
+            audio: vec![],
+            videos: vec![],
+            media: media(0, 0, 0),
+            queue_reservation: None,
+            response_tx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        },
+        response_rx,
+    )
+}
+
+fn assert_terminal_error(rx: &mpsc::Receiver<GenerateEvent>, expected: &str) {
+    assert!(matches!(rx.try_recv(), Ok(GenerateEvent::Error(message)) if message == expected));
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+}
+
+#[test]
+fn a_failed_request_gets_an_error_and_the_worker_keeps_serving() {
+    let mut worker = worker(None);
+    let (tx, rx) = mpsc::channel();
+    worker.request_rx = rx;
+    let (first, failed) = text_request();
+    let (second, concurrent) = text_request();
+    let (third, later) = text_request();
+    tx.send(first).unwrap();
+    tx.send(second).unwrap();
+    worker.engine.fail_request = Some(0);
+    worker.engine.during_pump = Some(Box::new(move || tx.send(third).unwrap()));
+
+    worker.serve();
+
+    assert_terminal_error(&failed, "OpenXLA request failed: prefill failed");
+    receive_done(&concurrent);
+    receive_done(&later);
+    assert!(worker.states.is_empty());
+}
+
+#[test]
+fn an_unrecoverable_pump_error_answers_active_pending_and_queued_requests() {
+    let mut worker = worker(None);
+    let (tx, rx) = mpsc::channel();
+    worker.request_rx = rx;
+    let (active, active_rx) = text_request();
+    tx.send(active).unwrap();
+    let (image_tx, image_rx) = mpsc::channel();
+    worker.pending_images.insert(
+        0,
+        PendingImageState {
+            response_tx: image_tx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            prompt_tokens: vec![1],
+            params: SampleParams::greedy(),
+            stop_sequences: vec![],
+            max_tokens: 1,
+            start: Instant::now(),
+        },
+    );
+    let (queued, queued_rx) = text_request();
+    worker.engine.during_pump = Some(Box::new(move || tx.send(queued).unwrap()));
+    worker.engine.fatal_error = Some("device lost".into());
+
+    worker.serve();
+
+    for receiver in [active_rx, image_rx, queued_rx] {
+        assert_terminal_error(&receiver, "OpenXLA engine step failed: device lost");
+    }
+    assert_eq!(worker.engine.text_submissions.len(), 1);
+    assert!(worker.states.is_empty());
+    assert!(worker.pending_images.is_empty());
 }

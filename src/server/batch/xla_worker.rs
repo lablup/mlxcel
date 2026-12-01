@@ -629,6 +629,16 @@ impl<E: XlaServingEngine> XlaServeWorker<E> {
                         self.finalize_stop(req_id, keep);
                     }
                 }
+                EngineEvent::Failed { req_id, error } => {
+                    if let Some(state) = self.states.remove(&req_id) {
+                        tracing::warn!(req_id, %error, "OpenXLA request failed");
+                        if !state.cancelled.load(Ordering::Relaxed) {
+                            let _ = state.response_tx.send(GenerateEvent::Error(format!(
+                                "OpenXLA request failed: {error}"
+                            )));
+                        }
+                    }
+                }
                 EngineEvent::Finished { req_id, reason } => {
                     if let Some(mut state) = self.states.remove(&req_id) {
                         // A sequence that ends on its first sampled token (EOS,
@@ -727,6 +737,13 @@ impl<E: XlaServingEngine> XlaServeWorker<E> {
                 .response_tx
                 .send(GenerateEvent::Error(msg.to_string()));
         }
+        for request in self.request_rx.try_iter() {
+            if let ModelRequest::Generate { response_tx, .. } = request {
+                let _ = response_tx.send(GenerateEvent::Error(msg.to_string()));
+            }
+        }
+        self.batch_metrics.set_active_count(0);
+        self.batch_metrics.set_queue_depth(0);
     }
 }
 
