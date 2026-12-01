@@ -1232,6 +1232,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::Gemma2 => "gemma2",
         ModelType::Gemma3 => "gemma3",
         ModelType::Gemma4 => "gemma4",
+        ModelType::Gear => "gear",
         ModelType::DiffusionGemma => "diffusion_gemma",
         ModelType::Llada2Moe => "llada2_moe",
         ModelType::Gemma3VLM => "gemma3_vlm",
