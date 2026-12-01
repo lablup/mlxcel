@@ -29,6 +29,7 @@ import platform
 import re
 import secrets
 import shutil
+import stat
 import tempfile
 import time
 import zipfile
@@ -196,8 +197,10 @@ def find_cached_binary(version: Optional[str] = None) -> Optional[str]:
     """
     path = cached_binary_path(version)
     try:
-        if path.is_file() and os.access(path, os.X_OK):
+        if stat.S_ISREG(path.stat().st_mode) and os.access(path, os.X_OK):
             return str(path)
+        return None
+    except (FileNotFoundError, NotADirectoryError):
         return None
     except OSError as exc:
         raise MlxcelServerError(
