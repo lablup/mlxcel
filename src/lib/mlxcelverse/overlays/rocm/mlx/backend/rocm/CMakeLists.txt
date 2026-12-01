@@ -64,6 +64,12 @@ set(HIP_ARCH_FLAGS "")
 foreach(arch ${CMAKE_HIP_ARCHITECTURES})
   list(APPEND HIP_ARCH_FLAGS "--offload-arch=${arch}")
 endforeach()
+# Compress the offload bundles with zstd; the HIP runtime decompresses a code
+# object when it loads the module. On Windows the gfx1151 mlxcel.exe went from
+# 208 MB to 121 MB, and since the per-target code objects are nearly identical
+# the seven-target one is 127 MB. Decode speed on gfx1151 is unchanged; a run
+# takes about 0.3 s longer (docs/installation.md).
+list(APPEND HIP_ARCH_FLAGS "--offload-compress")
 
 # Get HIP include directories
 get_target_property(HIP_DEVICE_INCLUDES hip::device
