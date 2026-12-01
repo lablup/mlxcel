@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! MiniCPM-V 4.6 vision-language model.
+//! MiniCPM-V 4.6, MiniCPM-OCR and canvas-MRoPE MiniCPM-V 4.7 vision-language models.
 //!
 //! MiniCPM-V 4.6 uses Qwen3.5 (standard 1D RoPE, not Qwen3-VL / MRoPE) as
 //! the text backbone.  The vision pipeline is:
@@ -30,6 +30,13 @@ use mlxcel_core::{MlxArray, UniquePtr};
 
 pub(crate) enum MiniCPMVProcessor {
     V46(processors::minicpmo::MiniCPMOProcessor),
+    V47 {
+        processor: processors::minicpm_ocr::MiniCPMOcrProcessor,
+        markers: super::minicpmv4_7_rope::CanvasMarkers,
+        image_token_id: i32,
+        video_token_id: i32,
+        merge_factor: usize,
+    },
     Ocr(processors::minicpm_ocr::MiniCPMOcrProcessor),
 }
 
@@ -45,6 +52,12 @@ pub struct MiniCPMV46VLModel {
     /// MiniCPM-V 4.6 uses the same patch-based resizing as MiniCPM-O.
     pub(crate) processor: MiniCPMVProcessor,
     pub eos_token_ids: Vec<i32>,
+}
+
+/// Match the floating token lookup result, never the embedding table's packed
+/// storage dtype, for both the vision tower input and projected features.
+fn cast_for_embedding_merge(value: &MlxArray, inputs_embeds: &MlxArray) -> UniquePtr<MlxArray> {
+    mlxcel_core::astype(value, mlxcel_core::array_dtype(inputs_embeds))
 }
 
 impl MiniCPMV46VLModel {
@@ -73,7 +86,7 @@ impl MiniCPMV46VLModel {
                     .collect();
                 Ok((crops, tokens))
             }
-            MiniCPMVProcessor::Ocr(processor) => {
+            MiniCPMVProcessor::Ocr(processor) | MiniCPMVProcessor::V47 { processor, .. } => {
                 let mut crops = Vec::new();
                 let mut pages = Vec::new();
                 for (image_index, image) in images.iter().enumerate() {
@@ -94,12 +107,73 @@ impl MiniCPMV46VLModel {
                             .map(|input| ImageCrop { image_index, input }),
                     );
                 }
-                let tokens =
+                let tokens = if let MiniCPMVProcessor::V47 {
+                    markers,
+                    image_token_id,
+                    ..
+                } = &self.processor
+                {
+                    minicpm_ocr_prompt::prepare_v47(
+                        prompt,
+                        &pages,
+                        processor.use_image_id,
+                        *image_token_id,
+                        *markers,
+                        encode,
+                    )
+                } else {
                     minicpm_ocr_prompt::prepare(prompt, &pages, processor.use_image_id, encode)
-                        .map_err(anyhow::Error::msg)?;
+                }
+                .map_err(anyhow::Error::msg)?;
                 Ok((crops, tokens))
             }
         }
+    }
+
+    pub(crate) fn uses_canvas(&self) -> bool {
+        matches!(self.processor, MiniCPMVProcessor::V47 { .. })
+    }
+
+    /// Media preparation precedes server admission. Stage positions in the
+    /// same fallback slot as Qwen-VL; admission binds it to the sequence.
+    pub(crate) fn prepare_canvas(&self, tokens: &[i32], crops: &[ImageCrop]) -> anyhow::Result<()> {
+        if let MiniCPMVProcessor::V47 {
+            markers,
+            image_token_id,
+            video_token_id,
+            merge_factor,
+            ..
+        } = &self.processor
+        {
+            let modalities = tokens
+                .iter()
+                .map(|id| {
+                    if id == image_token_id {
+                        1
+                    } else if id == video_token_id {
+                        2
+                    } else {
+                        0
+                    }
+                })
+                .collect::<Vec<_>>();
+            let grids = crops
+                .iter()
+                .map(|crop| crop.input.spatial_shape)
+                .collect::<Vec<_>>();
+            let (positions, delta) = super::minicpmv4_7_rope::canvas_rope_index(
+                tokens,
+                &modalities,
+                &grids,
+                *merge_factor,
+                *markers,
+            )?;
+            self.text_model.set_mrope_state(
+                mlxcel_core::from_slice_i32(&positions, &[3, 1, i32::try_from(tokens.len())?]),
+                delta,
+            );
+        }
+        Ok(())
     }
 
     pub fn image_feature_size_for_processed(
@@ -118,10 +192,10 @@ impl MiniCPMV46VLModel {
     ) -> anyhow::Result<InputEmbeddings> {
         let inputs_embeds = self.text_model.get_embed_tokens(input_ids);
 
-        if matches!(self.processor, MiniCPMVProcessor::Ocr(_)) {
+        if !matches!(self.processor, MiniCPMVProcessor::V46(_)) {
             anyhow::ensure!(
                 processed_images.len() == image_bounds.len(),
-                "MiniCPM-OCR has {} crops for {} placeholder spans",
+                "MiniCPM has {} crops for {} placeholder spans",
                 processed_images.len(),
                 image_bounds.len()
             );
@@ -153,8 +227,7 @@ impl MiniCPMV46VLModel {
                     &processed.pixel_values,
                     &processed.pixel_values_shape,
                 );
-                let pixel_values =
-                    mlxcel_core::astype(&pixel_values, mlxcel_core::array_dtype(&inputs_embeds));
+                let pixel_values = cast_for_embedding_merge(&pixel_values, &inputs_embeds);
 
                 let spatial_shape = processed.spatial_shape;
                 // Run the full vision pipeline.
@@ -175,8 +248,8 @@ impl MiniCPMV46VLModel {
                 // pipeline's effective merge geometry disagree.
                 if num_tokens != span_len as i32 {
                     anyhow::ensure!(
-                        !matches!(self.processor, MiniCPMVProcessor::Ocr(_)),
-                        "MiniCPM-OCR image {} produced {num_tokens} tokens for a crop span of {span_len}",
+                        matches!(self.processor, MiniCPMVProcessor::V46(_)),
+                        "MiniCPM image {} produced {num_tokens} tokens for a crop span of {span_len}",
                         crop.image_index
                     );
                     tracing::warn!(
@@ -197,8 +270,7 @@ impl MiniCPMV46VLModel {
                         mlxcel_core::copy(&vision_tokens)
                     };
                     // Cast to embedding dtype.
-                    let clipped =
-                        mlxcel_core::astype(&clipped, mlxcel_core::array_dtype(&inputs_embeds));
+                    let clipped = cast_for_embedding_merge(&clipped, &inputs_embeds);
                     // Expand batch dim.
                     let expanded = mlxcel_core::expand_dims(&clipped, 0);
                     segments.push(expanded);
@@ -513,3 +585,7 @@ impl LanguageModel for MiniCPMV46VLModel {
         self.eos_token_ids.clone()
     }
 }
+
+#[cfg(test)]
+#[path = "minicpmv4_7_vl_tests.rs"]
+mod tests;

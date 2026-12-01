@@ -228,3 +228,17 @@ fn minicpm_ocr_unknown_downsample_mode_names_value() {
             .contains("8x")
     );
 }
+
+#[test]
+fn minicpmv47_has_tanh_mergers_without_changing_older_models() {
+    use mlxcel_core::utils::GeluActivation::{Erf, Tanh, TanhF32Compiled};
+    for (family, activations) in [
+        ("minicpmv4_7", (Tanh, Tanh)),
+        ("minicpmv4_6", (TanhF32Compiled, Erf)),
+        ("minicpm_ocr", (TanhF32Compiled, Erf)),
+    ] {
+        let cfg: MiniCPMV46Config =
+            serde_json::from_value(serde_json::json!({"model_type":family})).unwrap();
+        assert_eq!(cfg.merger_activations(), activations);
+    }
+}

@@ -92,6 +92,7 @@ pub mod mage_vl_config;
 pub mod mimo_v2_vl;
 mod minicpmo_vl;
 pub mod minicpmv4_6_vl;
+pub(crate) mod minicpmv4_7_rope;
 pub mod minimax_m3_vl;
 pub mod mllama_image_state;
 pub mod mllama_vl;
