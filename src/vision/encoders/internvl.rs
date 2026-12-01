@@ -196,6 +196,7 @@ impl VisionAttention {
 
 // InternViT MLP: fc1 -> GELU(precise) -> fc2.
 struct VisionMLP {
+    activation: GeluActivation,
     fc1: Linear,
     fc2: Linear,
 }
@@ -203,6 +204,7 @@ struct VisionMLP {
 impl VisionMLP {
     fn from_weights(weights: &WeightMap, prefix: &str) -> Result<Self, String> {
         Ok(Self {
+            activation: GeluActivation::Erf,
             fc1: Linear::from_weights(weights, &format!("{prefix}.mlp.fc1"))?,
             fc2: Linear::from_weights(weights, &format!("{prefix}.mlp.fc2"))?,
         })
@@ -210,14 +212,7 @@ impl VisionMLP {
 
     fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
         let h = self.fc1.forward(x);
-        // Exact erf GELU, deliberately. The checkpoint declares
-        // `vision_config.hidden_act = "gelu"`, which Hugging Face's InternViT
-        // (`ACT2FN[config.hidden_act]`) evaluates as erf. mlx-vlm's
-        // `internvl_chat` port uses `nn.GELU(approx="precise")`, which in MLX is
-        // the tanh approximation, so it departs from the trained activation
-        // here; on internvl3-1b the two move logits by under 0.04 and change no
-        // decided token (#2423, docs/benchmark_results/versions/v0.8.0.md#gelu-erf-vs-tanh-2026-10-23).
-        let h = GeluActivation::Erf.apply(&h);
+        let h = self.activation.apply(&h);
         self.fc2.forward(&h)
     }
 }
@@ -387,6 +382,13 @@ pub struct InternVitVisionModel {
 }
 
 impl InternVitVisionModel {
+    pub(crate) fn with_activation(mut self, activation: GeluActivation) -> Self {
+        for layer in &mut self.layers {
+            layer.mlp.activation = activation;
+        }
+        self
+    }
+
     pub fn from_weights(
         weights: &WeightMap,
         config: &InternVitConfig,

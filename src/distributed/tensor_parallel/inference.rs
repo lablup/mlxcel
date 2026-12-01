@@ -482,6 +482,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // supported for VLM-kind models (the loader refuses it earlier);
         // this keeps the planner dispatch table from panicking.
         | ModelType::InternVLChatVLM
+        | ModelType::InternVLHfVLM
         // LocateAnything's text backbone is Qwen2 (llama family). TP is refused
         // for VLM-kind models earlier; this keeps the dispatch table total.
         | ModelType::LocateAnythingVLM
