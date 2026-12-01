@@ -2884,7 +2884,7 @@ fn run_offline_mtp(
     // fallback slot, the documented offline / single-row CLI usage.
     let (mut tokens, mut stats) = match model {
         LoadedModel::Gemma4(wrapper) => drive_offline_mtp(
-            Gemma4MtpTargetAdapter::new_with_block_size(wrapper, None, block_size),
+            Gemma4MtpTargetAdapter::fallback_with_block_size(wrapper, block_size),
             drafter,
             prompt_tokens,
             max_tokens,
@@ -2893,7 +2893,7 @@ fn run_offline_mtp(
             block_size,
         ),
         LoadedModel::Gemma4VLM(vlm) => drive_offline_mtp(
-            Gemma4VLMtpTargetAdapter::new_with_block_size(vlm, None, block_size),
+            Gemma4VLMtpTargetAdapter::fallback_with_block_size(vlm, block_size),
             drafter,
             prompt_tokens,
             max_tokens,
@@ -2902,7 +2902,7 @@ fn run_offline_mtp(
             block_size,
         ),
         LoadedModel::Gemma4Unified(unified) => drive_offline_mtp(
-            Gemma4UnifiedMtpTargetAdapter::new_with_block_size(unified, None, block_size),
+            Gemma4UnifiedMtpTargetAdapter::fallback_with_block_size(unified, block_size),
             drafter,
             prompt_tokens,
             max_tokens,
@@ -2931,12 +2931,11 @@ fn run_offline_mtp(
             &token_history,
             block_size,
         ),
-        // Qwen3.8-Flash-Next (#2880): the adapter runs on the text backbone's
-        // internal fallback slot, the offline / single-row CLI shape.
+        // Qwen3.8-Flash-Next (#2880, #3327): the adapter runs on the text
+        // backbone's internal fallback slot, the offline / single-row CLI shape.
         LoadedModel::Qwen4ExpVLM(vlm) => drive_offline_mtp(
-            mlxcel::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter::new(
+            mlxcel::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter::fallback(
                 &vlm.text_model,
-                None,
             ),
             drafter,
             prompt_tokens,

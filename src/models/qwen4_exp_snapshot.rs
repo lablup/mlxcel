@@ -53,14 +53,19 @@
 //! without `--enable-vlm-prefix-cache`, and with the flag it finds no stored
 //! entry to adopt.
 
-use mlxcel_core::cache::SequenceId;
+use mlxcel_core::cache::{LayerState, Qwen4ExpSnapshotConfig, RecurrentState};
 use mlxcel_core::generate::ModelStateSnapshot;
 use mlxcel_core::{MlxArray, UniquePtr};
 
+use super::qsa::QsaIndexCache;
+use super::{PLE_CONV_SLOT, QSA_SLOTS};
+#[cfg(test)]
 use super::{Qwen4ExpCache, Qwen4ExpModel};
-use crate::models::gated_delta::GatedDeltaCache;
+use crate::models::gated_delta::{GATED_DELTA_SLOTS, GatedDeltaCache};
 use crate::models::kv_snapshot::{KvSnapshotNames, restore_standard, snapshot_standard};
-use crate::models::recurrent_snapshot::{push_i32, push_optional, restore_i32, restore_optional};
+#[cfg(test)]
+use crate::models::recurrent_snapshot::push_optional;
+use crate::models::recurrent_snapshot::{push_i32, restore_i32, restore_optional};
 
 /// Family tag of every snapshot this module writes.
 pub(crate) const SNAPSHOT_FAMILY: &str = "qwen4_exp";
@@ -81,6 +86,7 @@ const LAYER_KIND_ATTENTION: i32 = 1;
 /// recomputes them from the stored raw keys and positions; they are stored
 /// anyway so a restore holds exactly the state of a cold run and does not pay
 /// for that recomputation.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SnapshotParts {
     /// The PLE n-gram contexts; when off the capture stores none.
@@ -89,6 +95,7 @@ pub(crate) struct SnapshotParts {
     pub(crate) qsa_block_keys: bool,
 }
 
+#[cfg(test)]
 impl SnapshotParts {
     pub(crate) const ALL: Self = Self {
         ple_contexts: true,
@@ -154,7 +161,7 @@ fn decode_contexts(array: &MlxArray) -> Result<Vec<Vec<i64>>, String> {
 /// Whether a snapshot tensor belongs in a turn-boundary state checkpoint:
 /// everything but the per-token attention rows (`kv.*`) and the QSA index
 /// (`qsa.*`), which a longer snapshot of the same conversation carries.
-fn is_checkpoint_tensor(name: &str) -> bool {
+pub(crate) fn is_checkpoint_tensor(name: &str) -> bool {
     !(name.contains(".kv.") || name.contains(".qsa."))
 }
 
@@ -179,6 +186,7 @@ fn check_shape(
     }
 }
 
+#[cfg(test)]
 impl Qwen4ExpModel {
     /// Copy `caches` into a snapshot of the state for `token_len` tokens.
     ///
@@ -482,26 +490,7 @@ impl Qwen4ExpModel {
         Ok(caches)
     }
 
-    /// `LanguageModel::restore_sequence_state_from_checkpoint`. Same contract
-    /// as [`Self::restore_sequence_snapshot`]: an empty rollback log, and `Err`
-    /// leaves the sequence untouched.
-    pub(super) fn restore_sequence_checkpoint(
-        &self,
-        seq_id: SequenceId,
-        checkpoint: &ModelStateSnapshot,
-        donor: &ModelStateSnapshot,
-    ) -> Result<(), String> {
-        let caches = self.checkpoint_caches(checkpoint, donor)?;
-        self.sequence_state.replace_sequence_state(seq_id, caches);
-        self.rollback_log
-            .replace_sequence_state(seq_id, vec![super::RollbackLog::default()]);
-        Ok(())
-    }
-
-    /// Restore one GatedDeltaNet layer's state and PLE window from `snapshot`
-    /// for `token_len` tokens, validated against this model's configuration.
-    ///
-    /// Used by: [`Self::restore_snapshot_caches`], [`Self::checkpoint_caches`].
+    /// Restores a linear layer's state into `RecurrentState`, validated against `cfg`.
     fn restore_linear_layer(
         &self,
         snapshot: &ModelStateSnapshot,
@@ -510,123 +499,411 @@ impl Qwen4ExpModel {
         delta: &mut GatedDeltaCache,
         ple: &mut Option<super::ple::PleCache>,
     ) -> Result<(), String> {
-        let raw = &self.config.raw;
-        let as_dim = |value: usize| Some(value as i32);
-        if let Some(state) = snapshot.tensor(&format!("{prefix}.state_cache")) {
+        restore_linear_parts(
+            snapshot,
+            prefix,
+            token_len,
+            self.snapshot_config(),
+            delta,
+            ple,
+        )
+    }
+}
+
+fn restore_linear_parts(
+    snapshot: &ModelStateSnapshot,
+    prefix: &str,
+    token_len: i32,
+    cfg: Qwen4ExpSnapshotConfig,
+    delta: &mut GatedDeltaCache,
+    ple: &mut Option<super::ple::PleCache>,
+) -> Result<(), String> {
+    let as_dim = |value: usize| Some(value as i32);
+    if let Some(state) = snapshot.tensor(&format!("{prefix}.state_cache")) {
+        check_shape(
+            prefix,
+            "state_cache",
+            state,
+            &[
+                Some(1),
+                as_dim(cfg.linear_num_value_heads),
+                as_dim(cfg.linear_value_head_dim),
+                as_dim(cfg.linear_key_head_dim),
+            ],
+        )?;
+    }
+    if let Some(window) = snapshot.tensor(&format!("{prefix}.conv_state")) {
+        let conv_dim = 2 * cfg.linear_key_head_dim * cfg.linear_num_key_heads
+            + cfg.linear_value_head_dim * cfg.linear_num_value_heads;
+        check_shape(
+            prefix,
+            "conv_state",
+            window,
+            &[
+                Some(1),
+                as_dim(cfg.linear_conv_kernel_dim - 1),
+                as_dim(conv_dim),
+            ],
+        )?;
+    }
+    if token_len > 0
+        && (snapshot.tensor(&format!("{prefix}.state_cache")).is_none()
+            || snapshot.tensor(&format!("{prefix}.conv_state")).is_none())
+    {
+        return Err(format!(
+            "Qwen4-Exp snapshot restore, {prefix}: missing GatedDeltaNet state for {token_len} tokens"
+        ));
+    }
+    *delta = GatedDeltaCache::new();
+    delta.restore_from(snapshot, prefix);
+    if let Some(ple) = ple {
+        let window_rows = (cfg.ple_conv_kernel_size as i32 - 1) * cfg.ngram_size as i32;
+        if let Some(window) = snapshot.tensor(&format!("{prefix}.ple.conv_state")) {
             check_shape(
                 prefix,
-                "state_cache",
-                state,
-                &[
-                    Some(1),
-                    as_dim(raw.linear_num_value_heads),
-                    as_dim(raw.linear_value_head_dim),
-                    as_dim(raw.linear_key_head_dim),
-                ],
-            )?;
-        }
-        if let Some(window) = snapshot.tensor(&format!("{prefix}.conv_state")) {
-            let conv_dim = 2 * raw.linear_key_head_dim * raw.linear_num_key_heads
-                + raw.linear_value_head_dim * raw.linear_num_value_heads;
-            check_shape(
-                prefix,
-                "conv_state",
+                "ple.conv_state",
                 window,
-                &[
-                    Some(1),
-                    as_dim(raw.linear_conv_kernel_dim - 1),
-                    as_dim(conv_dim),
-                ],
+                &[Some(1), Some(window_rows), None],
             )?;
         }
         if token_len > 0
-            && (snapshot.tensor(&format!("{prefix}.state_cache")).is_none()
-                || snapshot.tensor(&format!("{prefix}.conv_state")).is_none())
+            && snapshot
+                .tensor(&format!("{prefix}.ple.conv_state"))
+                .is_none()
         {
             return Err(format!(
-                "Qwen4-Exp snapshot restore, {prefix}: missing GatedDeltaNet state for {token_len} tokens"
+                "Qwen4-Exp snapshot restore, {prefix}: missing PLE window for {token_len} tokens"
             ));
         }
-        *delta = GatedDeltaCache::new();
-        delta.restore_from(snapshot, prefix);
-        if let Some(ple) = ple {
-            let window_rows = (raw.ple_conv_kernel_size as i32 - 1) * raw.ngram_size as i32;
-            if let Some(window) = snapshot.tensor(&format!("{prefix}.ple.conv_state")) {
-                check_shape(
-                    prefix,
-                    "ple.conv_state",
-                    window,
-                    &[Some(1), Some(window_rows), None],
-                )?;
-            }
-            if token_len > 0
-                && snapshot
-                    .tensor(&format!("{prefix}.ple.conv_state"))
-                    .is_none()
-            {
-                return Err(format!(
-                    "Qwen4-Exp snapshot restore, {prefix}: missing PLE window for {token_len} tokens"
-                ));
-            }
-            ple.conv_state = restore_optional(snapshot, format!("{prefix}.ple.conv_state"));
-            let contexts = snapshot
-                .tensor(&format!("{prefix}.ple.contexts"))
-                .ok_or_else(|| {
-                    format!("Qwen4-Exp snapshot restore, {prefix}: missing n-gram contexts")
-                })?;
-            ple.contexts = decode_contexts(contexts)
-                .map_err(|err| format!("Qwen4-Exp snapshot restore, {prefix}: {err}"))?;
-            let context_len = raw.ngram_size - 1;
-            if ple.contexts.iter().any(|row| row.len() != context_len) {
-                return Err(format!(
-                    "Qwen4-Exp snapshot restore, {prefix}: n-gram contexts are not {context_len} tokens long"
-                ));
-            }
+        ple.conv_state = restore_optional(snapshot, format!("{prefix}.ple.conv_state"));
+        let contexts = snapshot
+            .tensor(&format!("{prefix}.ple.contexts"))
+            .ok_or_else(|| {
+                format!("Qwen4-Exp snapshot restore, {prefix}: missing n-gram contexts")
+            })?;
+        ple.contexts = decode_contexts(contexts)
+            .map_err(|err| format!("Qwen4-Exp snapshot restore, {prefix}: {err}"))?;
+        let context_len = cfg.ngram_size - 1;
+        if ple.contexts.iter().any(|row| row.len() != context_len) {
+            return Err(format!(
+                "Qwen4-Exp snapshot restore, {prefix}: n-gram contexts are not {context_len} tokens long"
+            ));
         }
-        Ok(())
     }
+    Ok(())
+}
 
-    /// `LanguageModel::snapshot_sequence_state`: `None`, with the reason
-    /// logged, when the sequence cannot be snapshotted.
-    pub(super) fn sequence_snapshot(
-        &self,
-        seq_id: SequenceId,
-        token_len: usize,
-    ) -> Option<ModelStateSnapshot> {
-        let has_media_positions = self.mrope_state.with_entry(Some(seq_id), |entry| {
-            entry.position_ids.is_some() || entry.rope_deltas.is_some_and(|delta| delta != 0)
-        });
-        if has_media_positions {
-            tracing::debug!(
-                seq_id = %seq_id,
-                "Qwen4-Exp prompt-cache snapshot declined: the sequence carries image or video MRoPE state"
-            );
-            return None;
+fn restore_linear_recurrent(
+    rec: &mut RecurrentState,
+    snapshot: &ModelStateSnapshot,
+    prefix: &str,
+    token_len: i32,
+    cfg: Qwen4ExpSnapshotConfig,
+) -> Result<(), String> {
+    let mut delta = GatedDeltaCache::new();
+    let has_ple = rec.token_contexts.is_some();
+    let mut ple = has_ple.then(super::ple::PleCache::default);
+    restore_linear_parts(snapshot, prefix, token_len, cfg, &mut delta, &mut ple)?;
+    rec.put(GATED_DELTA_SLOTS[0], delta.conv_state);
+    rec.put(GATED_DELTA_SLOTS[1], delta.state_cache);
+    rec.offset = delta.offset;
+    if let Some(ple) = ple {
+        rec.put(PLE_CONV_SLOT, ple.conv_state);
+        rec.token_contexts = Some(ple.contexts);
+    }
+    Ok(())
+}
+
+/// Capture scheduler-owned `layers` into a `qwen4_exp` snapshot with the exact
+/// tensor names, shapes and scalars the model-owned encoder writes (issue #3327).
+pub(crate) fn snapshot_layer_state(
+    layers: &[LayerState],
+    token_len: usize,
+) -> Result<ModelStateSnapshot, String> {
+    let offset = layers
+        .iter()
+        .find_map(|layer| layer.as_kv().map(|kv| kv.offset))
+        .unwrap_or(0);
+    if usize::try_from(offset).ok() != Some(token_len) {
+        return Err(format!(
+            "attention offset is {offset} but the snapshot would describe {token_len} tokens (an unrewound speculative block or a prefix mismatch)"
+        ));
+    }
+    let mut snapshot = ModelStateSnapshot::new(SNAPSHOT_FAMILY, token_len);
+    push_i32(&mut snapshot, "layers", layers.len() as i32);
+    for (idx, layer) in layers.iter().enumerate() {
+        let prefix = format!("layer{idx}");
+        match layer {
+            LayerState::Recurrent(rec) => {
+                push_i32(&mut snapshot, format!("{prefix}.kind"), LAYER_KIND_LINEAR);
+                if let Some(conv) = rec.get(GATED_DELTA_SLOTS[0]) {
+                    snapshot.push_tensor(format!("{prefix}.conv_state"), conv);
+                }
+                if let Some(state) = rec.get(GATED_DELTA_SLOTS[1]) {
+                    snapshot.push_tensor(format!("{prefix}.state_cache"), state);
+                }
+                if let Some(contexts) = &rec.token_contexts {
+                    if let Some(ple_conv) = rec.get(PLE_CONV_SLOT) {
+                        snapshot.push_tensor(format!("{prefix}.ple.conv_state"), ple_conv);
+                    }
+                    let encoded =
+                        encode_contexts(contexts).map_err(|err| format!("{prefix}: {err}"))?;
+                    snapshot.push_tensor(
+                        format!("{prefix}.ple.contexts"),
+                        encoded.as_ref().expect("from_slice_i32 returns an array"),
+                    );
+                }
+            }
+            LayerState::KvWithAux { kv, aux } => {
+                push_i32(
+                    &mut snapshot,
+                    format!("{prefix}.kind"),
+                    LAYER_KIND_ATTENTION,
+                );
+                snapshot_standard(kv, &mut snapshot, &prefix, KV_NAMES)?;
+                if let Some(raw_keys) = aux.get(QSA_SLOTS[0]) {
+                    snapshot.push_tensor(format!("{prefix}.qsa.raw_keys"), raw_keys);
+                }
+                if let Some(positions) = aux.get(QSA_SLOTS[1]) {
+                    snapshot.push_tensor(format!("{prefix}.qsa.positions"), positions);
+                }
+                if let Some(block_keys) = aux.get(QSA_SLOTS[2]) {
+                    snapshot.push_tensor(format!("{prefix}.qsa.block_keys"), block_keys);
+                }
+            }
+            other => {
+                return Err(format!(
+                    "Qwen4-Exp snapshot, {prefix}: unexpected {} layer storage",
+                    other.storage_name()
+                ));
+            }
         }
-        self.sequence_state
-            .with_sequence_state_ref(seq_id, |caches| {
-                match self.capture_snapshot(caches, token_len, SnapshotParts::ALL) {
-                    Ok(snapshot) => Some(snapshot),
-                    Err(err) => {
-                        tracing::warn!("Qwen4-Exp prompt-cache snapshot skipped: {err}");
-                        None
+    }
+    Ok(snapshot)
+}
+
+/// Restore `snapshot` into `fresh` scheduler-owned `LayerState`s, validating
+/// every shape and scalar against `cfg`.
+pub(crate) fn restore_layer_state(
+    mut fresh: Vec<LayerState>,
+    snapshot: &ModelStateSnapshot,
+    cfg: Qwen4ExpSnapshotConfig,
+) -> Result<Vec<LayerState>, String> {
+    if snapshot.family() != SNAPSHOT_FAMILY {
+        return Err(format!(
+            "cannot restore a {} snapshot into Qwen4-Exp",
+            snapshot.family()
+        ));
+    }
+    let token_len = i32::try_from(snapshot.token_len()).map_err(|_| {
+        format!(
+            "Qwen4-Exp snapshot restore: token length {} does not fit int32",
+            snapshot.token_len()
+        )
+    })?;
+    let layers = restore_i32(snapshot, "layers")
+        .ok_or_else(|| "Qwen4-Exp snapshot restore: missing layer count".to_string())?;
+    if layers as usize != fresh.len() {
+        return Err(format!(
+            "Qwen4-Exp snapshot restore: layer count {layers} does not match the model's {}",
+            fresh.len()
+        ));
+    }
+    let as_dim = |value: usize| Some(value as i32);
+    for (idx, layer) in fresh.iter_mut().enumerate() {
+        let prefix = format!("layer{idx}");
+        let kind = restore_i32(snapshot, format!("{prefix}.kind"))
+            .ok_or_else(|| format!("Qwen4-Exp snapshot restore, {prefix}: missing layer kind"))?;
+        match layer {
+            LayerState::Recurrent(rec) => {
+                if kind != LAYER_KIND_LINEAR {
+                    return Err(format!(
+                        "Qwen4-Exp snapshot restore, {prefix}: layer kind {kind} does not match a linear layer"
+                    ));
+                }
+                restore_linear_recurrent(rec, snapshot, &prefix, token_len, cfg)?;
+            }
+            LayerState::KvWithAux { kv, aux } => {
+                if kind != LAYER_KIND_ATTENTION {
+                    return Err(format!(
+                        "Qwen4-Exp snapshot restore, {prefix}: layer kind {kind} does not match an attention layer"
+                    ));
+                }
+                for (name, array) in [
+                    ("kv.keys", snapshot.tensor(&format!("{prefix}.kv.keys"))),
+                    ("kv.values", snapshot.tensor(&format!("{prefix}.kv.values"))),
+                ] {
+                    if let Some(array) = array {
+                        check_shape(
+                            &prefix,
+                            name,
+                            array,
+                            &[
+                                Some(1),
+                                as_dim(cfg.num_key_value_heads),
+                                None,
+                                as_dim(cfg.head_dim),
+                            ],
+                        )?;
                     }
                 }
-            })
-            .flatten()
+                restore_standard(kv, snapshot, &prefix, KV_NAMES)?;
+                if kv.offset != token_len {
+                    return Err(format!(
+                        "Qwen4-Exp snapshot restore, {prefix}: KV offset {} does not match the snapshot's {token_len} tokens",
+                        kv.offset
+                    ));
+                }
+                let head_dim = cfg.indexer_head_dim as i32;
+                let raw_keys = snapshot
+                    .tensor(&format!("{prefix}.qsa.raw_keys"))
+                    .ok_or_else(|| {
+                        format!("Qwen4-Exp snapshot restore, {prefix}: missing QSA raw keys")
+                    })?;
+                check_shape(
+                    &prefix,
+                    "qsa.raw_keys",
+                    raw_keys,
+                    &[Some(1), Some(token_len), Some(head_dim)],
+                )?;
+                let positions = snapshot
+                    .tensor(&format!("{prefix}.qsa.positions"))
+                    .ok_or_else(|| {
+                        format!("Qwen4-Exp snapshot restore, {prefix}: missing QSA positions")
+                    })?;
+                check_shape(
+                    &prefix,
+                    "qsa.positions",
+                    positions,
+                    &[Some(3), Some(1), Some(token_len)],
+                )?;
+                if let Some(block_keys) = snapshot.tensor(&format!("{prefix}.qsa.block_keys")) {
+                    check_shape(
+                        &prefix,
+                        "qsa.block_keys",
+                        block_keys,
+                        &[Some(1), Some(1), None, Some(head_dim)],
+                    )?;
+                    let blocks = mlxcel_core::array_shape(block_keys)[2];
+                    let complete = token_len / cfg.indexer_compress_ratio as i32;
+                    if blocks > complete {
+                        return Err(format!(
+                            "Qwen4-Exp snapshot restore, {prefix}: {blocks} block keys for {complete} complete blocks"
+                        ));
+                    }
+                }
+                aux.put(
+                    QSA_SLOTS[0],
+                    restore_optional(snapshot, format!("{prefix}.qsa.raw_keys")),
+                );
+                aux.put(
+                    QSA_SLOTS[1],
+                    restore_optional(snapshot, format!("{prefix}.qsa.positions")),
+                );
+                aux.put(
+                    QSA_SLOTS[2],
+                    restore_optional(snapshot, format!("{prefix}.qsa.block_keys")),
+                );
+                aux.offset = token_len;
+            }
+            other => {
+                return Err(format!(
+                    "Qwen4-Exp snapshot restore, {prefix}: unexpected {} layer storage",
+                    other.storage_name()
+                ));
+            }
+        }
     }
+    Ok(fresh)
+}
 
-    /// `LanguageModel::restore_sequence_state`. Installs the state and an
-    /// empty rollback log; `Err` leaves the sequence untouched.
-    pub(super) fn restore_sequence_snapshot(
-        &self,
-        seq_id: SequenceId,
-        snapshot: &ModelStateSnapshot,
-    ) -> Result<(), String> {
-        let caches = self.restore_snapshot_caches(snapshot)?;
-        self.sequence_state.replace_sequence_state(seq_id, caches);
-        self.rollback_log
-            .replace_sequence_state(seq_id, vec![super::RollbackLog::default()]);
-        Ok(())
+/// Rebuild `fresh` scheduler-owned `LayerState`s from a turn-boundary state
+/// checkpoint and a longer donor snapshot (issue #3047, #3327).
+pub(crate) fn restore_layer_state_from_checkpoint(
+    fresh: Vec<LayerState>,
+    checkpoint: &ModelStateSnapshot,
+    donor: &ModelStateSnapshot,
+    cfg: Qwen4ExpSnapshotConfig,
+) -> Result<Vec<LayerState>, String> {
+    if checkpoint.family() != SNAPSHOT_FAMILY {
+        return Err(format!(
+            "cannot restore a {} checkpoint into Qwen4-Exp",
+            checkpoint.family()
+        ));
     }
+    let keep = checkpoint.token_len();
+    let have = donor.token_len();
+    if keep == 0 || keep > have {
+        return Err(format!(
+            "Qwen4-Exp checkpoint restore: a {keep}-token checkpoint cannot be rebuilt from a {have}-token snapshot"
+        ));
+    }
+    let keep = i32::try_from(keep)
+        .map_err(|_| format!("Qwen4-Exp checkpoint restore: {keep} does not fit int32"))?;
+    let trim = i32::try_from(have)
+        .map_err(|_| format!("Qwen4-Exp checkpoint restore: {have} does not fit int32"))?
+        - keep;
+    let mut state = restore_layer_state(fresh, donor, cfg)?;
+    let layers = restore_i32(checkpoint, "layers")
+        .ok_or_else(|| "Qwen4-Exp checkpoint restore: missing layer count".to_string())?;
+    if layers as usize != state.len() {
+        return Err(format!(
+            "Qwen4-Exp checkpoint restore: layer count {layers} does not match the model's {}",
+            state.len()
+        ));
+    }
+    for (idx, layer) in state.iter_mut().enumerate() {
+        let prefix = format!("layer{idx}");
+        let kind = restore_i32(checkpoint, format!("{prefix}.kind"))
+            .ok_or_else(|| format!("Qwen4-Exp checkpoint restore, {prefix}: missing layer kind"))?;
+        match layer {
+            LayerState::Recurrent(rec) => {
+                if kind != LAYER_KIND_LINEAR {
+                    return Err(format!(
+                        "Qwen4-Exp checkpoint restore, {prefix}: layer kind {kind} does not match a linear layer"
+                    ));
+                }
+                restore_linear_recurrent(rec, checkpoint, &prefix, keep, cfg)?;
+            }
+            LayerState::KvWithAux { kv, aux } => {
+                if kind != LAYER_KIND_ATTENTION {
+                    return Err(format!(
+                        "Qwen4-Exp checkpoint restore, {prefix}: layer kind {kind} does not match an attention layer"
+                    ));
+                }
+                let mut index = QsaIndexCache {
+                    raw_keys: aux.take(QSA_SLOTS[0]),
+                    positions: aux.take(QSA_SLOTS[1]),
+                    block_keys: aux.take(QSA_SLOTS[2]),
+                };
+                if trim > 0 {
+                    kv.trim(trim);
+                    index.trim(trim, cfg.indexer_compress_ratio as i32, true);
+                    if index.len() / cfg.indexer_compress_ratio as i32
+                        <= cfg.indexer_block_topk as i32
+                    {
+                        index.block_keys = None;
+                    }
+                }
+                let index_len = index.len();
+                aux.put(QSA_SLOTS[0], index.raw_keys);
+                aux.put(QSA_SLOTS[1], index.positions);
+                aux.put(QSA_SLOTS[2], index.block_keys);
+                aux.offset = index_len;
+                if kv.offset != keep || index_len != keep {
+                    return Err(format!(
+                        "Qwen4-Exp checkpoint restore, {prefix}: attention holds {} rows and the index {} after the cut to {keep}",
+                        kv.offset, index_len
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "Qwen4-Exp checkpoint restore, {prefix}: unexpected {} layer storage",
+                    other.storage_name()
+                ));
+            }
+        }
+    }
+    Ok(state)
 }

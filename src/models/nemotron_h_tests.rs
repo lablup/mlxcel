@@ -1834,7 +1834,7 @@ pub(crate) fn batching_model() -> super::NemotronHModel {
 fn nemotron_h_model_owned_batched_multistep() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     crate::models::batched_decode_harness::assert_model_owned_multistep_with_paged_lengths(
-        batching_model,
+        || crate::models::pooled_model::Pooled::new(batching_model()),
         &[0, 3],
     );
 }
@@ -1844,8 +1844,11 @@ fn nemotron_h_fresh_and_mixed_recurrent_states_match_solo_rows() {
     use mlxcel_core::generate::LanguageModel;
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mixed in [false, true] {
-        let batched = batching_model();
-        let solo = [batching_model(), batching_model()];
+        let batched = crate::models::pooled_model::Pooled::new(batching_model());
+        let solo = [
+            crate::models::pooled_model::Pooled::new(batching_model()),
+            crate::models::pooled_model::Pooled::new(batching_model()),
+        ];
         let ids = [SequenceId::from_raw(1001), SequenceId::from_raw(1002)];
         let mut caches: Vec<_> = ids
             .iter()

@@ -365,9 +365,10 @@ fn tiny_forward_scatters_image_features_into_the_decoder() {
         }
     }
 
+    let pooled = crate::models::pooled_model::Pooled::new(vlm);
     let mut wrapper_caches = Vec::new();
     let wrapper_logits = LanguageModel::forward_last_logits_with_embeddings_and_sequence_id(
-        &vlm,
+        &pooled,
         &input_ids,
         Some(&prepared.inputs_embeds),
         Some(mlxcel_core::cache::SequenceId::from_raw(701)),
@@ -375,10 +376,9 @@ fn tiny_forward_scatters_image_features_into_the_decoder() {
         None,
         5,
     );
-    let direct = vlm.text_model.forward_prepared_embeddings_with_sequence_id(
-        &prepared.inputs_embeds,
-        Some(mlxcel_core::cache::SequenceId::from_raw(702)),
-    );
+    let direct = pooled
+        .text_model
+        .forward_prepared_embeddings_with_sequence_id(&prepared.inputs_embeds, None);
     let direct_last = mlxcel_core::slice(&direct, &[0, 5, 0], &[1, 6, 48]);
     let wrapper_values = read_all(&wrapper_logits);
     let direct_values = read_all(&direct_last);
@@ -404,7 +404,9 @@ fn tiny_forward_rejects_a_placeholder_count_mismatch() {
 
 // The wrapper answers the text prefill with the text model's last-row
 // projection (#3070).
-crate::models::last_row_logits_harness::last_row_case!(mimo_v2_vl_text_last_row_logits, tiny_vlm);
+crate::models::last_row_logits_harness::last_row_case!(mimo_v2_vl_text_last_row_logits, || {
+    crate::models::pooled_model::Pooled::new(tiny_vlm())
+});
 
 /// The embeddings prefill slices the sampled row before the final norm and
 /// the LM head instead of projecting every merged row (#3070).
@@ -430,7 +432,7 @@ fn tiny_embedding_prefill_projects_only_the_sampled_row() {
     assert_eq!(mlxcel_core::array_shape(&full), [1, 6, 48]);
 
     crate::models::last_row_logits_harness::assert_embedded_rows(
-        &tiny_vlm,
+        &|| crate::models::pooled_model::Pooled::new(tiny_vlm()),
         &input_ids,
         &prepared.inputs_embeds,
         &full,

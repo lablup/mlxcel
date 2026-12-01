@@ -37,7 +37,7 @@ use super::direct::{delivers_to_callback, logits_vocab};
 use super::rows::{RowError, RowOutcome, StepRow, StepRowHooks, finish_row, sample_and_finish_row};
 use super::speculative::SpeculativeRunError;
 use super::{Engine, EngineError};
-use crate::cache::{SequenceId, SequenceStateBackend, can_trim_prompt_cache};
+use crate::cache::{SequenceId, can_trim_prompt_cache};
 use crate::decode_finish::FinishCause;
 use crate::drafter::Drafter;
 use crate::ffi;
@@ -120,8 +120,11 @@ impl<M: LanguageModel> Engine<M> {
         if let Some(err) = token_only_rounds_unsupported(sampling, drafter) {
             return Some(err);
         }
-        let model_rewinds = self.model.sequence_state_layout().backend
-            == SequenceStateBackend::ModelOwned
+        let model_rewinds = self
+            .model
+            .sequence_state_layout()
+            .backend
+            .keeps_state_outside_kv_slice()
             && self.model.supports_speculative_verify_rewind();
         let trimmable = self
             .pool

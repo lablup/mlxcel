@@ -39,6 +39,7 @@ fn read_f32(array: &MlxArray) -> Vec<f32> {
 
 #[test]
 fn a_frame_with_an_eos_code_becomes_all_eos() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_eq!(
         normalize_eos([3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 2016], 2016),
         [2016; 12]
@@ -51,6 +52,7 @@ fn a_frame_with_an_eos_code_becomes_all_eos() {
 
 #[test]
 fn embed_frames_sums_the_per_codebook_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Table rows hold `(row % 7)`; code k reads row `code[k] + 2k`, and the
     // frame embedding is the sum over the 12 codebooks.
     let width = 2;

@@ -744,8 +744,11 @@ impl LanguageModel for Lfm3Model {
         self.modes.clone_modes()
     }
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<KVCacheMode>>> {
-        self.modes
-            .storage_modes(|i| self.layers.get(i).map_or(LayerStateKind::None, |l| l.kind))
+        self.modes.storage_modes(|i| {
+            self.layers
+                .get(i)
+                .map_or(LayerStateKind::None, |l| l.kind.clone())
+        })
     }
     fn prepare_sequence_state(&self, seq: SequenceId) {
         self.state.prepare_sequence_state(seq, self.caches());

@@ -30,6 +30,7 @@ fn read(array: &mlxcel_core::MlxArray) -> Vec<f32> {
 /// (`gate = 2*i`, `up = 2*i + 1`).
 #[test]
 fn the_fused_w13_splits_on_alternating_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = WeightMap::new();
     // 3 gate rows and 3 up rows, interleaved, width 2.
     let data: Vec<f32> = vec![
@@ -59,6 +60,7 @@ fn the_fused_w13_splits_on_alternating_rows() {
 
 #[test]
 fn single_token_projection_reads_materialized_deinterleaved_planes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     const INPUT: usize = 768;
     const HIDDEN: usize = 2304;
     let mut weights = WeightMap::new();
@@ -117,6 +119,7 @@ fn single_token_projection_reads_materialized_deinterleaved_planes() {
 /// decoder expects and must survive untouched.
 #[test]
 fn the_other_checkpoint_keys_pass_through_unchanged() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = WeightMap::new();
     for key in [
         "tok_embeddings.weight",
@@ -141,6 +144,7 @@ fn the_other_checkpoint_keys_pass_through_unchanged() {
 /// the split has to follow them too or the halves desync from their weights.
 #[test]
 fn quantization_sidecars_split_with_their_weight() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = WeightMap::new();
     for suffix in ["weight", "scales", "biases"] {
         weights.insert(
@@ -163,6 +167,7 @@ fn quantization_sidecars_split_with_their_weight() {
 
 #[test]
 fn an_odd_row_count_is_rejected_rather_than_silently_truncated() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = WeightMap::new();
     weights.insert(
         "layers.0.feed_forward.w13.weight".to_string(),
@@ -173,6 +178,7 @@ fn an_odd_row_count_is_rejected_rather_than_silently_truncated() {
 
 #[test]
 fn the_key_splitter_only_matches_the_fused_projection() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_eq!(
         split_w13_key("layers.7.feed_forward.w13.weight"),
         Some(("layers.7.feed_forward", "weight"))

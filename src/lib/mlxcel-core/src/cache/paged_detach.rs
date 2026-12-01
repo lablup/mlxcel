@@ -56,8 +56,11 @@ use cxx::UniquePtr;
 use crate::ffi;
 use crate::ffi::MlxArray;
 
+use super::LayerState;
 use super::detach::{DetachedHandle, DetachedKVCache};
-use super::paged::{PagedBlockId, PagedBlockPool, PagedKvLayout, PagedSequenceState};
+use super::paged::{
+    PagedBlockId, PagedBlockPool, PagedKvLayout, PagedLayerState, PagedSequenceState,
+};
 use super::{CachePool, KVCache, KVCacheMode, SequenceCacheSet, SequenceId, SequenceStateBackend};
 
 /// Inert snapshot of a paged-backend sequence, analogous to
@@ -95,6 +98,10 @@ pub struct DetachedPagedCacheSet {
     /// pool-resident K/V (then [`Self::nbytes`] falls back to the layout's
     /// nominal accounting).
     pub(super) real_pool_bytes: Option<usize>,
+    /// Per-layer real pool bytes per block captured at detach time, so
+    /// store-level eviction of a single retired block updates byte accounting
+    /// accurately without borrowing the pool (issue #3256).
+    pub(super) real_layer_block_bytes: Vec<usize>,
     /// Per-page Turbo4 sidecar tensors lifted out of the originating
     /// [`PagedBlockPool`] at detach time. Keyed by `PagedBlockId`. Empty for
     /// `Fp16`/`Int8` cache modes; on adopt the entries are reinstalled into
@@ -116,11 +123,187 @@ impl DetachedPagedCacheSet {
     /// Logical token length of the first layer (all paged layers share the
     /// visible prefix length by construction).
     pub fn seq_len(&self) -> usize {
+        // A window-bounded sliding layer shows only its window, and a layer
+        // with no attention KV (a KV-shared layer) holds nothing, so a set
+        // with sliding layers reports its longest layer (issue #3256).
+        // Without them the first layer's summary stands, as before.
+        if !self.has_sliding_layers() {
+            return self
+                .paged_state
+                .layers
+                .first()
+                .map(|layer| layer.visible_len())
+                .unwrap_or(0);
+        }
         self.paged_state
             .layers
-            .first()
-            .map(|layer| layer.visible_len())
+            .iter()
+            .map(|layer| layer.len)
+            .max()
             .unwrap_or(0)
+    }
+
+    /// Whether the set holds window-bounded sliding layers (issue #3256).
+    pub fn has_sliding_layers(&self) -> bool {
+        self.paged_state
+            .layers
+            .iter()
+            .any(|layer| layer.window.is_some())
+    }
+
+    /// Drop released blocks from the set's pin list and byte count after a
+    /// retired-block prune (issue #3256).
+    pub(super) fn forget_retained(&mut self, released: &[PagedBlockId], bytes: usize) {
+        if released.is_empty() {
+            return;
+        }
+        let gone: HashSet<PagedBlockId> = released.iter().copied().collect();
+        if let Some(retained) = self.retained_blocks.as_mut() {
+            retained.retain(|id| !gone.contains(id));
+        }
+        if let Some(real) = self.real_pool_bytes.as_mut() {
+            *real = real.saturating_sub(bytes);
+        }
+    }
+
+    /// Retired sliding blocks the set pins (issue #3256).
+    pub fn retired_block_count(&self) -> usize {
+        self.paged_state.retired_blocks()
+    }
+
+    /// Evict a single retired sliding block from this set, preferring the
+    /// oldest unanchored block across layers (lowest absolute block index).
+    /// When `unanchored_only` is `false`, falls back to the oldest anchored
+    /// retired block outside the earliest (system-root) anchor window, and
+    /// only then to the earliest anchor window itself.
+    ///
+    /// Never evicts a retired block required to adopt the entry at its own
+    /// block-aligned tail `floor_to_block(layer.len)` (see
+    /// `is_tail_window_block`), so an alive entry always remains adoptable at
+    /// its own end.
+    ///
+    /// Removes the block from the layer's retired list and from
+    /// `retained_blocks`, decrements `real_pool_bytes`, and returns
+    /// `(block_id, freed_bytes)` so the caller can release its two pool pins
+    /// (origin allocation + detach pin) via
+    /// [`CachePool::release_detached_block_ids`].
+    pub fn evict_one_retired_block(
+        &mut self,
+        unanchored_only: bool,
+    ) -> Option<(PagedBlockId, usize)> {
+        let block_size = self.paged_layout.block_size.max(1);
+        let find_oldest =
+            |skip_anchored: bool, skip_first_anchor: bool| -> Option<(usize, usize)> {
+                let mut best: Option<(usize, usize, usize)> = None; // (abs, layer_idx, retired_pos)
+                for (layer_idx, layer) in self.paged_state.layers.iter().enumerate() {
+                    if layer.window.is_none() || layer.retired.is_empty() {
+                        continue;
+                    }
+                    for (pos, &(abs, _)) in layer.retired.iter().enumerate() {
+                        if super::paged::window::is_tail_window_block(layer, abs, block_size) {
+                            continue;
+                        }
+                        if skip_anchored && super::paged::window::anchored(layer, abs, block_size) {
+                            continue;
+                        }
+                        if skip_first_anchor
+                            && super::paged::window::anchored_by_first(layer, abs, block_size)
+                        {
+                            continue;
+                        }
+                        if best.is_none_or(|(best_abs, _, _)| abs < best_abs) {
+                            best = Some((abs, layer_idx, pos));
+                        }
+                        break; // `layer.retired` is sorted ascending by `abs`
+                    }
+                }
+                best.map(|(_, layer_idx, pos)| (layer_idx, pos))
+            };
+
+        let (layer_idx, pos) = if unanchored_only {
+            find_oldest(true, false)?
+        } else {
+            find_oldest(false, true).or_else(|| find_oldest(false, false))?
+        };
+        let (_, block_id) = self.paged_state.layers[layer_idx].retired.remove(pos);
+        let freed_bytes = self
+            .real_layer_block_bytes
+            .get(layer_idx)
+            .copied()
+            .filter(|&b| b > 0)
+            .unwrap_or_else(|| {
+                self.paged_layout
+                    .bytes_per_block
+                    .get(layer_idx)
+                    .copied()
+                    .unwrap_or(0)
+            });
+        self.forget_retained(&[block_id], freed_bytes);
+        Some((block_id, freed_bytes))
+    }
+
+    /// Test-only negative control (issue #3256): overwrite the sliding-layer
+    /// block IDs covering `[target - window, target)` with the block IDs from
+    /// `[0, window)`, while keeping full-attention layers untouched. If an
+    /// adopt test is actually sensitive to sliding-window contents, restoring
+    /// this corrupted set must diverge from the cold reference.
+    #[doc(hidden)]
+    pub fn replace_sliding_window_with_head_blocks(&mut self, target_tokens: usize) -> bool {
+        let block_size = self.paged_layout.block_size.max(1);
+        let mut changed = false;
+        for layer in &mut self.paged_state.layers {
+            let Some(window) = layer.window else {
+                continue;
+            };
+            let start_block = target_tokens.saturating_sub(window) / block_size;
+            let end_block = target_tokens.div_ceil(block_size);
+            if start_block == 0 {
+                continue;
+            }
+            let head_ids: Vec<PagedBlockId> = (0..(end_block - start_block))
+                .filter_map(|abs| sliding_block_at(layer, abs))
+                .collect();
+            if head_ids.len() != end_block - start_block {
+                continue;
+            }
+            for (offset, head_id) in head_ids.into_iter().enumerate() {
+                let target_abs = start_block + offset;
+                if target_abs >= layer.block_base
+                    && target_abs - layer.block_base < layer.block_ids.len()
+                {
+                    layer.block_ids[target_abs - layer.block_base] = head_id;
+                    changed = true;
+                } else if let Ok(pos) = layer
+                    .retired
+                    .binary_search_by_key(&target_abs, |(idx, _)| *idx)
+                {
+                    layer.retired[pos].1 = head_id;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// The largest block boundary `d <= limit` at which this set can be
+    /// adopted (issue #3256): every full layer holds `[0, d)` and every
+    /// sliding layer still holds the blocks covering `[d - window, d)`.
+    /// `limit` itself when the set has no sliding layers and covers it.
+    pub fn largest_reusable_prefix(&self, limit: usize) -> usize {
+        let block_size = self.paged_layout.block_size.max(1);
+        let mut d = (limit.min(self.seq_len()) / block_size) * block_size;
+        while d > 0 {
+            if self
+                .paged_state
+                .layers
+                .iter()
+                .all(|layer| sliding_window_held(layer, d, block_size))
+            {
+                return d;
+            }
+            d -= block_size;
+        }
+        0
     }
 
     /// Backend tag of this set (always [`SequenceStateBackend::PagedKvCache`]).
@@ -184,7 +367,7 @@ impl DetachedPagedCacheSet {
                 .paged_state
                 .layers
                 .iter()
-                .all(|layer| layer.logical_start == 0)
+                .all(|layer| layer.logical_start == 0 || layer.window.is_some())
             && self
                 .caches
                 .iter()
@@ -344,6 +527,32 @@ fn into_owned_paged_state(state: Rc<RefCell<PagedSequenceState>>) -> PagedSequen
     }
 }
 
+/// The block holding absolute block `abs` of a sliding layer, from its live
+/// table or its retired list (issue #3256).
+fn sliding_block_at(layer: &PagedLayerState, abs: usize) -> Option<PagedBlockId> {
+    layer.block_at(abs).or_else(|| {
+        layer
+            .retired
+            .binary_search_by_key(&abs, |(index, _)| *index)
+            .ok()
+            .map(|i| layer.retired[i].1)
+    })
+}
+
+/// Whether `layer` can serve a `d`-token prefix: a full layer must hold
+/// `[0, d)` (its table is never cut from the front), a sliding layer the
+/// blocks covering `[d - window, d)`, and an empty layer nothing.
+fn sliding_window_held(layer: &PagedLayerState, d: usize, block_size: usize) -> bool {
+    let Some(window) = layer.window else {
+        return layer.len == 0 || layer.end_block() * block_size >= d;
+    };
+    if layer.len < d {
+        return false;
+    }
+    let first = d.saturating_sub(window) / block_size;
+    (first..d.div_ceil(block_size)).all(|abs| sliding_block_at(layer, abs).is_some())
+}
+
 impl CachePool {
     /// Remove a paged-backed sequence from the active set and return it as an
     /// inert [`DetachedPagedCacheSet`].
@@ -380,7 +589,10 @@ impl CachePool {
             // Shadow accounting sequence with no per-layer K/V behind the block
             // table (#1346). Decline before any block is pinned, so the pool
             // budget is untouched and the caller sees a plain "not detachable".
-            if sequence.caches.is_empty() {
+            let paged_sliding = sequence
+                .layer_state()
+                .is_some_and(|layers| layers.iter().any(LayerState::is_pool_backed));
+            if sequence.caches.is_empty() && !paged_sliding {
                 return None;
             }
         }
@@ -406,6 +618,10 @@ impl CachePool {
         let mut retained: Vec<PagedBlockId> = Vec::new();
         for layer in &paged_state.layers {
             for &block_id in &layer.block_ids {
+                retained.push(block_id);
+            }
+            // A sliding layer's retired blocks travel with the set (#3256).
+            for &(_, block_id) in &layer.retired {
                 retained.push(block_id);
             }
         }
@@ -453,11 +669,24 @@ impl CachePool {
             return None;
         }
 
-        let detached_caches: Vec<DetachedKVCache> = sequence
-            .caches
-            .iter_mut()
-            .map(|cache| cache.clone_handle())
-            .collect();
+        // A paged sliding sequence's pool-backed caches live in its layer
+        // state; their handles carry the offsets (#3256).
+        let caches_empty = sequence.caches.is_empty();
+        let detached_caches: Vec<DetachedKVCache> = match sequence.layer_state_mut() {
+            Some(layers) if caches_empty => layers
+                .iter_mut()
+                .map(|layer| match layer {
+                    LayerState::Kv(cache) => cache.clone_handle(),
+                    LayerState::PagedSliding(cache) => cache.kv_mut().clone_handle(),
+                    _ => KVCache::new().clone_handle(),
+                })
+                .collect(),
+            _ => sequence
+                .caches
+                .iter_mut()
+                .map(|cache| cache.clone_handle())
+                .collect(),
+        };
 
         // Lift per-page Turbo4 sidecar tensors out of the pool so the round-
         // trip captures them losslessly. For non-Turbo4 modes every map stays
@@ -502,13 +731,15 @@ impl CachePool {
         // K/V live in the dense handles) contribute nothing here; if NO layer
         // has real bytes the field stays `None` and `nbytes` falls back to
         // the nominal value.
+        let mut real_layer_block_bytes = vec![0usize; paged_state.layers.len()];
         let real_pool_bytes: Option<usize> = self.paged_pool.as_ref().and_then(|pool| {
             let pool = pool.borrow();
             let mut total = 0usize;
             let mut any = false;
             for (layer_idx, layer) in paged_state.layers.iter().enumerate() {
                 if let Some(per_block) = pool.real_block_bytes(layer_idx) {
-                    total += layer.block_ids.len() * per_block;
+                    real_layer_block_bytes[layer_idx] = per_block;
+                    total += (layer.block_ids.len() + layer.retired.len()) * per_block;
                     any = true;
                 }
             }
@@ -527,6 +758,7 @@ impl CachePool {
             origin_seq_id: sequence.seq_id,
             retained_blocks: Some(retained),
             real_pool_bytes,
+            real_layer_block_bytes,
             v_packed_pages,
             v_norms_pages,
             k_packed_pages,
@@ -668,8 +900,41 @@ impl CachePool {
         let pool_backed = model.sequence_state_layout().backend
             == SequenceStateBackend::DenseKvCache
             && paged_layout.cache_mode == KVCacheMode::Fp16;
+        // A paged sliding family keeps its pool-backed caches in the entry's
+        // layer state (issue #3256): rebuild them over the adopted table,
+        // each at its layer's length.
+        let paged_layer_state = if model.supports_paged_sliding_state()
+            && paged_layout.cache_mode == KVCacheMode::Fp16
+            && let Some(kinds) = model.layer_state_kinds()
+        {
+            let pool_rc = self
+                .paged_pool
+                .as_ref()
+                .expect("ensure_paged_pool_from_layout installed the pool above")
+                .clone();
+            let lens: Vec<usize> = state_rc.borrow().layers.iter().map(|l| l.len).collect();
+            match LayerState::pool_backed(&kinds, &pool_rc, &state_rc) {
+                Ok(mut layers) => {
+                    for (layer, len) in layers.iter_mut().zip(lens) {
+                        layer.set_pool_offset(len as i32);
+                    }
+                    Some(layers)
+                }
+                Err(err) => {
+                    // Put the table back so the caller can still release it.
+                    detached.paged_state = into_owned_paged_state(state_rc);
+                    detached.retained_blocks = retained_blocks;
+                    detached.caches = caches;
+                    return Err((format!("CachePool::adopt_paged: {err}"), detached));
+                }
+            }
+        } else {
+            None
+        };
 
-        let live_caches: Vec<KVCache> = if pool_backed {
+        let live_caches: Vec<KVCache> = if paged_layer_state.is_some() {
+            Vec::new()
+        } else if pool_backed {
             let pool_rc = self
                 .paged_pool
                 .as_ref()
@@ -710,6 +975,7 @@ impl CachePool {
         let mut entry = SequenceCacheSet::paged(id, paged_layout.clone());
         entry.caches = live_caches;
         entry.paged = Some(state_rc);
+        entry = entry.with_layer_state(paged_layer_state);
         entry.backend = backend;
         entry.prompt_len = prompt_len;
         entry.current_offset = current_offset;
@@ -884,7 +1150,7 @@ impl CachePool {
             .paged_state
             .layers
             .iter()
-            .any(|layer| layer.logical_start != 0)
+            .any(|layer| layer.logical_start != 0 && layer.window.is_none())
         {
             return Err(
                 "CachePool::clone_detached_paged_prefix: sliding-window state (logical_start > 0) is not supported"
@@ -915,15 +1181,90 @@ impl CachePool {
             )?;
 
         let keep_blocks = target_tokens / block_size;
+        let swa_full = pool.borrow().swa_full();
         let mut paged_state = PagedSequenceState::new(&set.paged_layout);
         for (layer_idx, layer) in set.paged_state.layers.iter().enumerate() {
-            paged_state.layers[layer_idx].block_ids = layer.block_ids[..keep_blocks].to_vec();
-            paged_state.layers[layer_idx].len = target_tokens;
+            let out = &mut paged_state.layers[layer_idx];
+            if let Some(window) = layer.window {
+                // The blocks covering `[target - window, target)`, from the
+                // live table or the retired list (issue #3256). Under
+                // `--swa-full` (#3257), keep every block from `layer.block_base`
+                // (0 on a live sequence) so continuation turns also preserve
+                // every sliding block until donation.
+                let start = target_tokens.saturating_sub(window);
+                let base = if swa_full {
+                    layer.block_base.min(start / block_size)
+                } else {
+                    start / block_size
+                };
+                let mut ids = Vec::with_capacity(keep_blocks - base);
+                for abs in base..keep_blocks {
+                    ids.push(sliding_block_at(layer, abs).ok_or_else(|| {
+                        format!(
+                            "CachePool::clone_detached_paged_prefix: layer {layer_idx} no longer \
+                             holds sliding block {abs} for a {target_tokens}-token prefix"
+                        )
+                    })?);
+                }
+                // Carry forward anchored retired blocks strictly before `base`
+                // so multi-turn continuations retain the system-root and
+                // earlier turn-boundary anchors even after older turns are
+                // evicted from the prompt-cache store (issue #3256).
+                let inherited_anchors: Vec<usize> = layer
+                    .anchors
+                    .iter()
+                    .copied()
+                    .filter(|&a| a <= target_tokens)
+                    .collect();
+                let mut inherited_retired = Vec::new();
+                if !inherited_anchors.is_empty() {
+                    let probe = PagedLayerState {
+                        block_ids: Vec::new(),
+                        len: target_tokens,
+                        logical_start: start,
+                        block_base: base,
+                        window: Some(window),
+                        retired: Vec::new(),
+                        anchors: inherited_anchors.clone(),
+                    };
+                    for &(abs, block_id) in &layer.retired {
+                        if abs < base && super::paged::window::anchored(&probe, abs, block_size) {
+                            inherited_retired.push((abs, block_id));
+                        }
+                    }
+                    for (offset, &block_id) in layer.block_ids.iter().enumerate() {
+                        let abs = layer.block_base + offset;
+                        if abs < base && super::paged::window::anchored(&probe, abs, block_size) {
+                            inherited_retired.push((abs, block_id));
+                        }
+                    }
+                }
+                *out = PagedLayerState {
+                    block_ids: ids,
+                    len: target_tokens,
+                    logical_start: start,
+                    block_base: base,
+                    window: Some(window),
+                    retired: inherited_retired,
+                    anchors: inherited_anchors,
+                };
+            } else if layer.len == 0 {
+                // A layer with no attention KV stays empty.
+            } else {
+                out.block_ids = layer.block_ids[..keep_blocks].to_vec();
+                out.len = target_tokens;
+            }
         }
         let retained: Vec<PagedBlockId> = paged_state
             .layers
             .iter()
-            .flat_map(|layer| layer.block_ids.iter().copied())
+            .flat_map(|layer| {
+                layer
+                    .block_ids
+                    .iter()
+                    .copied()
+                    .chain(layer.retired.iter().map(|&(_, id)| id))
+            })
             .collect();
 
         // Pin every cloned block twice, with rollback on the first failure so
@@ -946,13 +1287,15 @@ impl CachePool {
             }
         }
 
+        let mut real_layer_block_bytes = vec![0usize; paged_state.layers.len()];
         let real_pool_bytes: Option<usize> = {
             let pool = pool.borrow();
             let mut total = 0usize;
             let mut any = false;
-            for layer_idx in 0..paged_state.layers.len() {
+            for (layer_idx, layer) in paged_state.layers.iter().enumerate() {
                 if let Some(per_block) = pool.real_block_bytes(layer_idx) {
-                    total += keep_blocks * per_block;
+                    real_layer_block_bytes[layer_idx] = per_block;
+                    total += (layer.block_ids.len() + layer.retired.len()) * per_block;
                     any = true;
                 }
             }
@@ -971,6 +1314,7 @@ impl CachePool {
             origin_seq_id: set.origin_seq_id,
             retained_blocks: Some(retained),
             real_pool_bytes,
+            real_layer_block_bytes,
             v_packed_pages: HashMap::new(),
             v_norms_pages: HashMap::new(),
             k_packed_pages: HashMap::new(),
@@ -1137,8 +1481,11 @@ impl CachePool {
                 }
             }
             // Release the origin allocation the block table still carries.
+            // A sliding layer's retired blocks carry the same allocation
+            // reference as its live table (issue #3256).
             for layer in &detached.paged_state.layers {
-                for &block_id in &layer.block_ids {
+                let retired = layer.retired.iter().map(|(_, id)| id);
+                for &block_id in layer.block_ids.iter().chain(retired) {
                     if let Err(err) = pool.release_block(block_id) {
                         eprintln!(
                             "[mlxcel::cache::paged_detach] CachePool::release_detached_paged: failed to release allocation for block {block_id}: {err}"
@@ -1191,7 +1538,9 @@ impl CachePool {
             }
             return Ok(());
         }
-        self.paged_pool = Some(Rc::new(RefCell::new(PagedBlockPool::new(layout.clone()))));
+        let mut pool = PagedBlockPool::new(layout.clone());
+        pool.set_swa_full(self.swa_full);
+        self.paged_pool = Some(Rc::new(RefCell::new(pool)));
         Ok(())
     }
 }

@@ -237,3 +237,46 @@ fn unlimited_ocr_last_row_logits_match_the_full_forward() {
         tokens,
     );
 }
+
+/// Interleave two requests and restart one under its old id. Even a single-id
+/// first call must initialize a fresh prompt, not advance another sequence.
+#[test]
+fn unlimited_ocr2_dash_state_is_scoped_to_sequence() {
+    use super::{DashParams, SequenceCache};
+    use mlxcel_core::cache::SequenceId;
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let params = DashParams::from_config(
+        &serde_json::json!({"sparse_attention_config": {
+            "training_stage":"dash", "dash_stage0":"head_cls", "page_token_id":1
+        }}),
+        0,
+        2,
+    )
+    .unwrap();
+    let model = UnlimitedOcrVlModel::new_dash(build_wrapper().inner, params, vec![]);
+    let mut caches = model.make_caches();
+    let a = SequenceId::from_raw(1);
+    let b = SequenceId::from_raw(2);
+    let offset = |seq| {
+        model
+            .sequence_state
+            .with_sequence_state_ref(seq, |states| match &states[0] {
+                SequenceCache::Dash { offset, .. } => *offset,
+                SequenceCache::Ring(_) => panic!("expected DASH cache"),
+            })
+    };
+    let mut step = |id, tokens: &[i32]| {
+        let input = mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32]);
+        let logits = model.forward_with_sequence_id(&input, Some(id), &mut caches, None);
+        mlxcel_core::eval(&logits);
+    };
+    step(a, &[0, 1, 0]);
+    step(b, &[0]);
+    step(a, &[1]);
+    assert_eq!((offset(a), offset(b)), (Some(4), Some(1)));
+    model.release_sequence_state_by_id(a);
+    assert_eq!(offset(a), None);
+    step(a, &[0, 1]);
+    assert_eq!((offset(a), offset(b)), (Some(2), Some(1)));
+}

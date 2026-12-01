@@ -177,6 +177,46 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
         }
     }
 
+    fn last_row_logits(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        seq_id: Option<SequenceId>,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+        last_pos: usize,
+    ) -> Option<UniquePtr<MlxArray>> {
+        if !self.scheduler_owned {
+            return self.model.last_row_logits(
+                input_ids,
+                input_embeddings,
+                seq_id,
+                caches,
+                mask,
+                last_pos,
+            );
+        }
+        match seq_id {
+            Some(seq) => Some(
+                self.forward_row(
+                    seq,
+                    LayerStateForward::tokens(input_ids)
+                        .with_embeddings(input_embeddings)
+                        .with_mask(mask)
+                        .with_last_pos(Some(last_pos)),
+                ),
+            ),
+            None => self.model.last_row_logits(
+                input_ids,
+                input_embeddings,
+                None,
+                caches,
+                mask,
+                last_pos,
+            ),
+        }
+    }
+
     fn forward_batched_with_ids(
         &self,
         input_ids: &MlxArray,
@@ -207,6 +247,9 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
         if !self.scheduler_owned {
             return self.model.snapshot_sequence_state(seq, token_len);
         }
+        if !self.model.can_snapshot_sequence(seq) {
+            return None;
+        }
         let id = *self.ids.borrow().get(&seq)?;
         state_snapshot::snapshot_sequence_state(&self.model, &self.pool.borrow(), id, token_len)
     }
@@ -225,7 +268,9 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
             &mut self.pool.borrow_mut(),
             id,
             snapshot,
-        )
+        )?;
+        self.model.on_layer_state_restored(seq);
+        Ok(())
     }
 
     fn restore_sequence_state_truncated(
@@ -246,7 +291,9 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
             id,
             snapshot,
             target_len,
-        )
+        )?;
+        self.model.on_layer_state_restored(seq);
+        Ok(())
     }
 
     fn snapshot_truncatable_to(&self, snapshot: &ModelStateSnapshot, target_len: usize) -> bool {
@@ -278,7 +325,9 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
             id,
             checkpoint,
             donor,
-        )
+        )?;
+        self.model.on_layer_state_restored(seq);
+        Ok(())
     }
 
     /// The engine's decode rewind: every layer, in order.
@@ -292,14 +341,9 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
             ));
         }
         self.with_layer_state_mut(seq, |state| {
-            state
-                .iter_mut()
-                .enumerate()
-                .try_for_each(|(layer_idx, layer)| {
-                    layer.rewind_decode_appends(n).map_err(|err| {
-                        format!("decode rewind, sequence {seq}, layer {layer_idx}: {err}")
-                    })
-                })
+            self.model
+                .rewind_layer_state(seq, state, n)
+                .map_err(|err| format!("decode rewind, sequence {seq}: {err}"))
         })
     }
 
@@ -426,6 +470,10 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
         self.model.layer_state_kinds()
     }
 
+    fn supports_paged_sliding_state(&self) -> bool {
+        self.model.supports_paged_sliding_state()
+    }
+
     fn make_layer_state(&self) -> Option<Vec<LayerState>> {
         self.model.make_layer_state()
     }
@@ -434,12 +482,41 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
         self.model.layer_state_snapshot_spec()
     }
 
+    fn layer_state_paged_lengths(&self, layers: &[LayerState]) -> Vec<usize> {
+        self.model.layer_state_paged_lengths(layers)
+    }
+
     fn forward_layer_state(
         &self,
         request: &LayerStateForward<'_>,
         rows: &mut [&mut [LayerState]],
     ) -> Result<UniquePtr<MlxArray>, String> {
         self.model.forward_layer_state(request, rows)
+    }
+
+    fn can_snapshot_sequence(&self, seq_id: SequenceId) -> bool {
+        self.model.can_snapshot_sequence(seq_id)
+    }
+
+    fn on_layer_state_restored(&self, seq_id: SequenceId) {
+        self.model.on_layer_state_restored(seq_id)
+    }
+
+    fn rewind_layer_state(
+        &self,
+        seq_id: SequenceId,
+        layers: &mut [LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        self.model.rewind_layer_state(seq_id, layers, n)
+    }
+
+    fn rewind_layer_state_decode_appends(
+        &self,
+        layers: &mut [LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        self.model.rewind_layer_state_decode_appends(layers, n)
     }
 
     fn sequence_state_layout(&self) -> SequenceStateLayout {

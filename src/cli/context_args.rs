@@ -37,12 +37,10 @@
 //! window; that silent always-on shift is what this group replaces. See the
 //! migration note in `docs/llama-server-compat.md`.
 //!
-//! `--swa-full` is refused when requested: sliding-window families build their
-//! own ring caches from the checkpoint's `sliding_window` inside each model's
-//! cache constructor, mlxcel has no full-size SWA cache mode to switch to, and
-//! the capability the flag purchases upstream (state save/restore and context
-//! shifting over SWA layers) is gated on model-owned cache adoption rather
-//! than on the ring's size.
+//! `--swa-full` opts scheduler-owned sliding-window families (Gemma 3/4, etc.)
+//! into keeping every sliding-window KV block pinned until prompt-cache
+//! donation instead of retiring blocks past the window (#3257). Attention
+//! numerics stay windowed; only block retirement is skipped. Default is off.
 //!
 //! Used by: mlxcel serve, mlxcel-server.
 
@@ -95,13 +93,15 @@ pub struct ContextCompatArgs {
     #[arg(long = "keep", value_name = "N")]
     pub keep: Option<i64>,
 
-    /// Use a full-size SWA cache (refused: mlxcel has none).
+    /// Keep every sliding-window KV block pinned until donation (default: false).
     ///
-    /// Sliding-window families size their ring caches from the checkpoint's
-    /// own `sliding_window`; there is no full-size mode for this to select, so
-    /// a request for one is refused at startup rather than accepted and
-    /// ignored. `LLAMA_ARG_SWA_FULL=0` and `--swa-full false` are accepted as
-    /// inert spellings of the default.
+    /// Off (the default), scheduler-owned sliding layers retire head blocks
+    /// past the checkpoint's `sliding_window`, keeping live memory window-bounded.
+    /// On, sliding blocks are never retired from a live sequence (attention
+    /// numerics remain windowed), so prompt-prefix divergence at any block
+    /// boundary reuses as on a full-attention family for the lifetime of the
+    /// prompt-cache entry. Models without scheduler-owned sliding layers log a
+    /// warning and ignore the flag.
     #[arg(
         long = "swa-full",
         env = "LLAMA_ARG_SWA_FULL",
@@ -123,6 +123,9 @@ pub struct ContextCompatResolution {
     /// Server-wide default for the retained leading tokens on a shift
     /// (`-1` = the whole initial prompt).
     pub n_keep: i64,
+    /// Keep every sliding-window KV block pinned on live sequences instead of
+    /// retiring blocks past the window (`--swa-full`, default `false`).
+    pub swa_full: bool,
 }
 
 impl ContextCompatArgs {
@@ -140,21 +143,9 @@ impl ContextCompatArgs {
         )
     }
 
-    /// Resolve the group, refusing what cannot be served.
+    /// Resolve the group, refusing out-of-domain values.
     pub fn resolve(&self) -> Result<ContextCompatResolution, String> {
-        if self.swa_full == Some(true) {
-            return Err(
-                "--swa-full requests a full-size sliding-window-attention cache, which mlxcel \
-                 does not have. Sliding-window families (Gemma 3/4, Exaone 4, gpt-oss, \
-                 RecurrentGemma, Step 3.5, Mellum, Laguna, Flint, Ministral 3, AFMoE, DeepSeek V4) build \
-                 their own ring caches from the checkpoint's sliding_window inside each model's cache \
-                 constructor, and the capability the flag buys in llama-server (KV state \
-                 save/restore and context shifting over SWA layers) is gated on those caches \
-                 being scheduler-owned, not on their size. Drop the flag (or pass --swa-full \
-                 false) to serve with the checkpoint's own window."
-                    .to_string(),
-            );
-        }
+        let swa_full = self.swa_full.unwrap_or(false);
 
         // `overrides_with` makes the last flag on the command line win, so
         // "both set" is not reachable from argv; the explicit `no_*` arm is
@@ -176,6 +167,7 @@ impl ContextCompatArgs {
         Ok(ContextCompatResolution {
             context_shift,
             n_keep,
+            swa_full,
         })
     }
 }

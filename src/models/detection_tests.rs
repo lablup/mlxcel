@@ -2921,3 +2921,26 @@ fn nemotron_parse_v35_raw_and_converted_detection() {
         assert_eq!(format!("{family:?}"), "NemotronParseV35VLM");
     }
 }
+
+#[test]
+fn olmo_hybrid_model_type_is_detected() {
+    let model_dir = temp_path("olmo_hybrid");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        serde_json::to_vec(&json!({
+            "model_type": "olmo_hybrid",
+            "architectures": ["OlmoHybridForCausalLM"],
+            "hidden_size": 3840,
+            "num_hidden_layers": 32
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        super::detection::get_model_type(&model_dir).unwrap(),
+        ModelType::OlmoHybrid
+    );
+    fs::remove_dir_all(model_dir).unwrap();
+}

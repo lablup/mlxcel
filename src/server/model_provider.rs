@@ -635,6 +635,7 @@ pub struct ModelProvider {
     created_at: i64,
     loaded: Arc<AtomicBool>,
     snapshot_reuse_capable: Arc<AtomicBool>,
+    paged_sliding_capable: Arc<AtomicBool>,
     chat_unavailable: Arc<AtomicBool>,
     batch_metrics: Arc<BatchMetrics>,
     batch_observability: Arc<BatchObservability>,
@@ -1105,6 +1106,8 @@ impl ModelProvider {
                     context_shift: config.context_shift,
                     n_keep: config.n_keep,
                 },
+                // forward the opt-in full-size SWA policy (#3257).
+                config.swa_full,
                 // forward the --kv-cache-budget directive to the worker.
                 config.kv_cache_budget,
                 // forward the --kv-admission-watermark fraction (#2088).
@@ -1216,6 +1219,7 @@ impl ModelProvider {
             created_at: crate::server::clock::unix_seconds_now(),
             loaded: Arc::new(AtomicBool::new(false)),
             snapshot_reuse_capable: Arc::new(AtomicBool::new(false)),
+            paged_sliding_capable: Arc::new(AtomicBool::new(false)),
             chat_unavailable,
             batch_metrics,
             batch_observability,
@@ -1258,6 +1262,8 @@ impl ModelProvider {
         let loaded_clone = loaded.clone();
         let snapshot_reuse_capable = Arc::new(AtomicBool::new(false));
         let snapshot_reuse_capable_clone = snapshot_reuse_capable.clone();
+        let paged_sliding_capable = Arc::new(AtomicBool::new(false));
+        let paged_sliding_capable_clone = paged_sliding_capable.clone();
         let chat_unavailable = Arc::new(AtomicBool::new(false));
         let chat_unavailable_clone = chat_unavailable.clone();
         let single_stream_queue_admission = Arc::new(AtomicBool::new(
@@ -1284,6 +1290,7 @@ impl ModelProvider {
             request_rx,
             loaded_clone,
             snapshot_reuse_capable_clone,
+            paged_sliding_capable_clone,
             chat_unavailable_clone,
             worker_model_id,
             metrics_clone,
@@ -1298,6 +1305,7 @@ impl ModelProvider {
             created_at,
             loaded,
             snapshot_reuse_capable,
+            paged_sliding_capable,
             batch_metrics,
             batch_observability,
             chat_unavailable,
@@ -1347,6 +1355,7 @@ impl ModelProvider {
         let (request_tx, request_rx) = mpsc::channel::<ModelRequest>();
         let loaded = Arc::new(AtomicBool::new(false));
         let snapshot_reuse_capable = Arc::new(AtomicBool::new(false));
+        let paged_sliding_capable = Arc::new(AtomicBool::new(false));
         let single_stream_queue_admission = Arc::new(AtomicBool::new(false));
 
         let worker_handle = model_worker::spawn_xla_model_worker(
@@ -1368,6 +1377,7 @@ impl ModelProvider {
             created_at,
             loaded,
             snapshot_reuse_capable,
+            paged_sliding_capable,
             batch_metrics,
             batch_observability,
             chat_unavailable: Arc::new(AtomicBool::new(false)),
@@ -1557,8 +1567,9 @@ impl ModelProvider {
             false,
             0,
             None,
-            // legacy wrapper: b10621 defaults (shift disabled, keep 0).
+            // legacy wrapper: b10621 defaults (shift disabled, keep 0, swa_full off).
             Default::default(),
+            false,
             kv_cache_budget,
             crate::server::DEFAULT_KV_ADMISSION_WATERMARK,
             enable_vlm_prefix_cache,
@@ -1619,6 +1630,8 @@ impl ModelProvider {
         explicit_max_kv_size: Option<usize>,
         // b10621 context-retention policy at the KV bound (#1472).
         context_retention: crate::server::batch::ContextRetentionPolicy,
+        // opt-in full-size SWA policy (#3257).
+        swa_full: bool,
         kv_cache_budget: Option<crate::memory_estimate::PagedBudgetDirective>,
         kv_admission_watermark: f64,
         enable_vlm_prefix_cache: bool,
@@ -1644,6 +1657,8 @@ impl ModelProvider {
         let loaded_clone = loaded.clone();
         let snapshot_reuse_capable = Arc::new(AtomicBool::new(false));
         let snapshot_reuse_capable_clone = snapshot_reuse_capable.clone();
+        let paged_sliding_capable = Arc::new(AtomicBool::new(false));
+        let paged_sliding_capable_clone = paged_sliding_capable.clone();
         let single_stream_queue_admission = Arc::new(AtomicBool::new(
             uses_single_stream_queue_admission(&model_path),
         ));
@@ -1688,6 +1703,7 @@ impl ModelProvider {
             explicit_max_kv_size,
             // b10621 context-retention policy (#1472).
             context_retention,
+            swa_full,
             // paged KV pool block-budget directive; resolved to a block count
             // on the worker thread once the model geometry is known.
             kv_cache_budget,
@@ -1723,6 +1739,7 @@ impl ModelProvider {
             request_rx,
             loaded_clone,
             snapshot_reuse_capable_clone,
+            paged_sliding_capable_clone,
             chat_unavailable_clone,
             worker_model_id,
             sched_config,
@@ -1739,6 +1756,7 @@ impl ModelProvider {
             created_at,
             loaded,
             snapshot_reuse_capable,
+            paged_sliding_capable,
             batch_metrics,
             batch_observability,
             max_queue_depth,
@@ -1777,6 +1795,8 @@ impl ModelProvider {
         let loaded_clone = loaded.clone();
         let snapshot_reuse_capable = Arc::new(AtomicBool::new(false));
         let snapshot_reuse_capable_clone = snapshot_reuse_capable.clone();
+        let paged_sliding_capable = Arc::new(AtomicBool::new(false));
+        let paged_sliding_capable_clone = paged_sliding_capable.clone();
         let single_stream_queue_admission = Arc::new(AtomicBool::new(
             uses_single_stream_queue_admission(&model_path),
         ));
@@ -1808,6 +1828,7 @@ impl ModelProvider {
             max_batch_prefill_tokens: None,
             decode_storage_backend: crate::server::DecodeStorageBackend::Dense,
             context_retention: Default::default(),
+            swa_full: false,
             pipeline_parallel_runtime: None,
             tensor_parallel: crate::distributed::ShardConfig::default(),
             vision_cache_size: crate::vision::feature_cache::DEFAULT_VISION_CACHE_SIZE,
@@ -1847,6 +1868,7 @@ impl ModelProvider {
             request_rx,
             loaded_clone,
             snapshot_reuse_capable_clone,
+            paged_sliding_capable_clone,
             chat_unavailable_clone,
             worker_model_id,
             sched_config,
@@ -1863,6 +1885,7 @@ impl ModelProvider {
             created_at,
             loaded,
             snapshot_reuse_capable,
+            paged_sliding_capable,
             batch_metrics,
             batch_observability,
             max_queue_depth,
@@ -1940,6 +1963,12 @@ impl ModelProvider {
     /// Whether the loaded generation model supports model-owned snapshot reuse.
     pub fn supports_snapshot_reuse(&self) -> bool {
         self.snapshot_reuse_capable.load(Ordering::Acquire)
+    }
+
+    /// Whether the loaded generation model stores FP16 sliding layers in the
+    /// paged pool and anchors history / system-root reuse points (issue #3256).
+    pub fn supports_paged_sliding_state(&self) -> bool {
+        self.paged_sliding_capable.load(Ordering::Acquire)
     }
 
     /// Whether the generation worker reached a terminal no-chat state.

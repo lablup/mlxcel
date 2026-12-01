@@ -509,7 +509,7 @@ fn tiny_model_chunked_prefill_matches_upstream_one_shot_logits() {
 #[test]
 fn language_model_trait_path_matches_upstream() {
     let fixture = fixture("model");
-    let model = tiny_model(&fixture);
+    let model = crate::models::pooled_model::Pooled::new(tiny_model(&fixture));
     let ids = prompt_ids(&fixture);
     let prompt_len = mlxcel_core::array_shape(&ids)[1] as usize;
     let vocab = model.config().raw.vocab_size;

@@ -613,6 +613,10 @@ pub struct ServerStartupConfig {
     /// request as `n_keep` on the native `/completion` route.
     pub n_keep: i64,
 
+    /// Opt-in full-size sliding-window KV retention (`--swa-full`, issue
+    /// #3257). Default `false`.
+    pub swa_full: bool,
+
     /// Paged KV pool block-budget directive (`--kv-cache-budget`). See the
     /// corresponding field on [`crate::server::ServerConfig`] for full
     /// semantics. `None` (the default) keeps the pool unbounded.
@@ -898,6 +902,7 @@ impl Default for ServerStartupConfig {
             max_kv_size: None,
             context_shift: false,
             n_keep: 0,
+            swa_full: false,
             // Serving-throughput default guard (#628): `auto` paged KV budget
             // pairs with the batched-decode default. Disable with
             // `--kv-cache-budget none`.
@@ -2121,6 +2126,7 @@ pub(super) fn build_server_config(
         // prefix when it shifts.
         context_shift: startup.context_shift,
         n_keep: startup.n_keep,
+        swa_full: startup.swa_full,
         // forward the paged KV block-budget directive verbatim; the worker
         // resolves it to a concrete block count once the model is loaded.
         kv_cache_budget: startup.kv_cache_budget,
@@ -3574,6 +3580,7 @@ fn validate_settings_endpoint_exposure(
 /// the returned sizing carries so INT8 is not undercounted (#3153).
 fn prompt_cache_sizing_kv_mode(config: &ServerConfig) -> crate::execution::kv_arch::KvSizing {
     crate::server::kv_mode_for_batch(config.kv_cache_mode, &config.batch_kv_quant)
+        .with_swa_full(config.swa_full)
 }
 
 /// Resolve `--ctx-checkpoints` / `--checkpoint-min-step` against the
@@ -4049,8 +4056,39 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
             prefill_chunk_size = startup.prefill_chunk_size,
             prefill_chunk_size_contended = startup.prefill_chunk_size_contended,
             max_kv_size = ?startup.max_kv_size,
+            swa_full = startup.swa_full,
             "resolved context and batch geometry (0 = the checkpoint's own trained context)"
         );
+        // Issue #3257: when `--swa-full` is enabled, log both the windowed and
+        // full-size sliding KV estimates at the resolved context length.
+        if startup.swa_full && !startup.model_path.as_os_str().is_empty() {
+            let mut ctx_len = if per_slot > 0 {
+                per_slot as u64
+            } else {
+                crate::execution::memory_estimate::DEFAULT_CTX_LEN
+            };
+            if let Some(max_kv) = startup.max_kv_size.filter(|&n| n > 0) {
+                ctx_len = ctx_len.min(max_kv as u64);
+            }
+            let kv_sizing =
+                crate::server::kv_mode_for_batch(startup.kv_cache_mode, &startup.batch_kv_quant);
+            if let Some(est) = crate::execution::kv_arch::estimate_sliding_kv_from_model_dir(
+                &startup.model_path,
+                ctx_len.max(1),
+                kv_sizing,
+                1,
+            ) {
+                tracing::info!(
+                    ctx_len = ctx_len.max(1),
+                    sliding_windowed_bytes = est.windowed_bytes,
+                    sliding_full_bytes = est.full_bytes,
+                    total_kv_windowed_bytes = est.total_windowed_bytes,
+                    total_kv_full_bytes = est.total_full_bytes,
+                    "{}",
+                    crate::execution::kv_arch::format_swa_full_startup_log(ctx_len.max(1), &est),
+                );
+            }
+        }
     }
 
     if startup.ubatch_size_provided {

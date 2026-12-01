@@ -33,13 +33,16 @@
 //! - Pre-norm residual decoder layer.
 //! - Untied or tied LM head, driven by `tie_word_embeddings`.
 
-use crate::models::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
-use crate::models::switch_layers::{SwitchGLU, fused_moe_enabled, moe_weighted_sum};
-use mlxcel_core::cache::LayerStateKind;
-use mlxcel_core::cache::{
-    KVCacheMode, KvAttention, SequenceId, SequenceStateLayout, attend_batched_rows,
+use crate::models::model_owned::{
+    KvCacheLayerModes, forward_scheduler_owned_anonymous_batch, refuse_scheduler_owned_sequence_id,
+    trim_fallback_layer_state, validate_layer_state_forward,
 };
-use mlxcel_core::generate::{BatchedDecodeKind, route_batched_decode_with_ids};
+use crate::models::switch_layers::{SwitchGLU, fused_moe_enabled, moe_weighted_sum};
+use mlxcel_core::cache::{
+    KVCacheMode, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
+    LayerStateSnapshotSpec, SequenceId, attend_batched_rows,
+};
+use mlxcel_core::generate::BatchedDecodeKind;
 use mlxcel_core::layers::{KVCache, RMSNorm, RotatingKVCache, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{
     PrefillAttention, SlidingPrefillKeys, prefill_causal_mask, prefill_sliding_window_mask,
@@ -47,6 +50,7 @@ use mlxcel_core::utils::{
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -386,7 +390,7 @@ impl Attention {
     pub fn forward_batched_decode(
         &self,
         x: &MlxArray,
-        caches: &mut [&mut Cache],
+        caches: &mut [&mut LayerState],
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let b = shape[0];
@@ -411,10 +415,7 @@ impl Attention {
         let k = mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]);
         let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
 
-        let offsets: Vec<i32> = caches
-            .iter_mut()
-            .map(|c| c.as_interface().offset())
-            .collect();
+        let offsets: Vec<i32> = caches.iter().map(|c| c.offset()).collect();
 
         // Apply RoPE: YaRN frequencies for full-attention layers, default RoPE
         // for sliding layers.
@@ -710,7 +711,7 @@ impl DecoderLayer {
     pub fn forward_batched_decode(
         &self,
         x: &MlxArray,
-        caches: &mut [&mut Cache],
+        caches: &mut [&mut LayerState],
     ) -> UniquePtr<MlxArray> {
         let normed = self.input_layernorm.forward(x);
         let attn_out = self.self_attn.forward_batched_decode(&normed, caches);
@@ -807,26 +808,25 @@ impl CacheInterface for RotatingKVCache {
     }
 }
 
-pub enum Cache {
-    Standard(KVCache),
-    Rotating(RotatingKVCache),
-}
-
-impl Cache {
-    fn as_interface(&mut self) -> &mut dyn CacheInterface {
-        match self {
-            Cache::Standard(c) => c,
-            Cache::Rotating(c) => c,
-        }
-    }
-
-    fn visible_len(&self) -> usize {
-        match self {
-            Cache::Standard(c) => c.live_len().max(0) as usize,
-            Cache::Rotating(c) => c.visible_len().max(0) as usize,
-        }
+fn layer_state_as_interface(state: &mut LayerState) -> &mut dyn CacheInterface {
+    match state {
+        LayerState::Kv(c) => c,
+        LayerState::Rotating(c) => c,
+        other => panic!(
+            "Mellum forward over a {} layer: the layer state does not match layer_state_kinds()",
+            other.storage_name()
+        ),
     }
 }
+
+pub(crate) const MELLUM_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec = LayerStateSnapshotSpec {
+    family: "mellum",
+    label: "Mellum",
+    encoding: LayerStateEncoding::Windowed {
+        standard: "standard",
+        rotating: "rotating",
+    },
+};
 
 // Mellum model.
 pub struct MellumModel {
@@ -841,14 +841,28 @@ pub struct MellumModel {
 }
 
 impl MellumModel {
-    fn forward_batched_decode_with_caches(
+    fn layer_kinds(&self) -> Vec<LayerStateKind> {
+        self.layers
+            .iter()
+            .map(|layer| {
+                if layer.self_attn.is_sliding {
+                    LayerStateKind::sliding(self.sliding_window)
+                } else {
+                    LayerStateKind::Full
+                }
+            })
+            .collect()
+    }
+
+    fn forward_batched_decode_with_state(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Vec<Cache>],
+        caches: &mut [&mut [LayerState]],
     ) -> UniquePtr<MlxArray> {
         let mut h = self.embed_tokens.forward(input_ids);
         for (index, layer) in self.layers.iter().enumerate() {
-            let mut rows: Vec<&mut Cache> = caches.iter_mut().map(|row| &mut row[index]).collect();
+            let mut rows: Vec<&mut LayerState> =
+                caches.iter_mut().map(|row| &mut row[index]).collect();
             h = layer.forward_batched_decode(&h, &mut rows);
         }
         let h = self.norm.forward(&h);
@@ -861,7 +875,7 @@ impl MellumModel {
     pub fn forward(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Cache],
+        caches: &mut [LayerState],
         mask_full: Option<&MlxArray>,
         mask_sliding: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
@@ -873,7 +887,7 @@ impl MellumModel {
     fn forward_rows(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Cache],
+        caches: &mut [LayerState],
         mask_full: Option<&MlxArray>,
         mask_sliding: Option<&MlxArray>,
         row: Option<usize>,
@@ -886,7 +900,7 @@ impl MellumModel {
             } else {
                 mask_full
             };
-            h = layer.forward(&h, caches[i].as_interface(), mask);
+            h = layer.forward(&h, layer_state_as_interface(&mut caches[i]), mask);
         }
         let h = mlxcel_core::generate::select_row(h, row);
 
@@ -901,7 +915,7 @@ impl MellumModel {
     pub fn forward_with_caches(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Cache],
+        caches: &mut [LayerState],
     ) -> UniquePtr<MlxArray> {
         self.forward_rows_with_caches(input_ids, caches, None)
     }
@@ -910,7 +924,7 @@ impl MellumModel {
     fn forward_rows_with_caches(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Cache],
+        caches: &mut [LayerState],
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(input_ids);
@@ -941,14 +955,14 @@ impl MellumModel {
         );
         let dtype = mlxcel_core::array_dtype(&self.norm.weight);
         let batch = shape[0];
-        let full_offset = caches[full_idx].as_interface().offset();
+        let full_offset = caches[full_idx].offset();
         let mask_full = prefill_causal_mask(seq_len, full_offset, batch, attention, dtype);
 
         let mask_sliding = sliding_idx.and_then(|idx| {
             // Full-width windowed mask for a fresh single-pass prefill that
             // exceeds the window (the RotatingKVCache keeps all prefill keys),
             // clamped mask otherwise. See issue #408.
-            let sliding_offset = caches[idx].as_interface().offset();
+            let sliding_offset = caches[idx].offset();
             prefill_sliding_window_mask(
                 seq_len,
                 sliding_offset,
@@ -971,30 +985,24 @@ impl MellumModel {
 
     /// Create per-layer caches: `KVCache` for full-attention layers,
     /// `RotatingKVCache(max_size=sliding_window)` for sliding layers.
-    pub fn make_caches(&self) -> Vec<Cache> {
+    pub fn make_caches(&self) -> Vec<LayerState> {
         self.make_caches_with_modes(None)
     }
 
     /// [`Self::make_caches`] with every layer stored in its resolved KV cache
     /// mode; `None` keeps all layers FP16.
-    pub(crate) fn make_caches_with_modes(&self, modes: Option<&KvCacheLayerModes>) -> Vec<Cache> {
-        self.layers
-            .iter()
-            .enumerate()
-            .map(|(layer_idx, layer)| {
-                if layer.self_attn.is_sliding {
-                    let window = self.sliding_window;
-                    let mode = modes.map_or(KVCacheMode::Fp16, |modes| {
-                        modes.rotating_mode_for_layer(layer_idx, window)
-                    });
-                    Cache::Rotating(RotatingKVCache::new_with_mode(window, mode))
-                } else {
-                    let mode =
-                        modes.map_or(KVCacheMode::Fp16, |modes| modes.mode_for_layer(layer_idx));
-                    Cache::Standard(KVCache::new_with_mode(mode))
-                }
-            })
-            .collect()
+    pub(crate) fn make_caches_with_modes(
+        &self,
+        modes: Option<&KvCacheLayerModes>,
+    ) -> Vec<LayerState> {
+        match modes {
+            Some(modes) => modes.build_layer_state(&self.layer_kinds()),
+            None => self
+                .layer_kinds()
+                .into_iter()
+                .map(|kind| LayerState::new(&kind, KVCacheMode::Fp16))
+                .collect(),
+        }
     }
 
     pub fn load<P: AsRef<Path>>(model_dir: P) -> Result<(Self, ModelArgs), String> {
@@ -1151,61 +1159,30 @@ fn get_weight_copy(weights: &WeightMap, name: &str) -> Result<UniquePtr<MlxArray
         .ok_or_else(|| format!("Weight not found: {}", name))
 }
 
-// LanguageModel wrapper (owns the mixed full/sliding caches internally).
+// LanguageModel wrapper (scheduler-owned full/sliding caches, ADR 0010, #3325).
 pub struct MellumWrapper {
     model: MellumModel,
-    sequence_state: ModelOwnedSequenceState<Cache>,
+    fallback: RefCell<Vec<LayerState>>,
     kv_cache_layer_modes: KvCacheLayerModes,
 }
 
 impl MellumWrapper {
-    #[cfg(test)]
-    pub(crate) fn sequence_offsets(&self, id: SequenceId) -> Vec<i32> {
-        self.sequence_state
-            .with_sequence_state_ref(id, |caches| {
-                caches
-                    .iter()
-                    .map(|cache| match cache {
-                        Cache::Standard(c) => c.offset,
-                        Cache::Rotating(c) => c.offset,
-                    })
-                    .collect()
-            })
-            .expect("test sequence exists")
-    }
-
-    #[cfg(test)]
-    pub(crate) fn sequence_kv_modes(&self, id: SequenceId) -> Vec<KVCacheMode> {
-        self.sequence_state
-            .with_sequence_state_ref(id, |caches| {
-                caches
-                    .iter()
-                    .map(|cache| match cache {
-                        Cache::Standard(c) => c.mode,
-                        Cache::Rotating(c) => c.mode,
-                    })
-                    .collect()
-            })
-            .expect("test sequence exists")
-    }
-
     pub fn new(model: MellumModel) -> Self {
-        let caches = model.make_caches();
+        let fallback = RefCell::new(model.make_caches());
         Self {
             model,
-            sequence_state: ModelOwnedSequenceState::new(caches),
+            fallback,
             kv_cache_layer_modes: KvCacheLayerModes::new(),
         }
     }
 
-    /// Fresh caches in the KV cache modes the server or CLI injected.
-    fn fresh_caches(&self) -> Vec<Cache> {
+    fn fresh_state(&self) -> Vec<LayerState> {
         self.model
             .make_caches_with_modes(Some(&self.kv_cache_layer_modes))
     }
 
     pub fn reset_caches(&self) {
-        self.sequence_state.replace_internal(self.fresh_caches());
+        *self.fallback.borrow_mut() = self.fresh_state();
     }
 }
 
@@ -1216,22 +1193,69 @@ impl mlxcel_core::generate::LanguageModel for MellumWrapper {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_sequence_state(None, |caches| {
-            self.model.forward_with_caches(input_ids, caches)
-        })
+        let mut state = self.fallback.borrow_mut();
+        self.model.forward_with_caches(input_ids, &mut state)
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
-        // Reset the internal mixed caches; the returned slice is unused (the
-        // model owns its full/sliding cache state).
         self.reset_caches();
-        (0..self.model.layers.len())
-            .map(|_| KVCache::new())
-            .collect()
+        Vec::new()
     }
 
     fn num_layers(&self) -> usize {
         self.model.layers.len()
+    }
+
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(self.model.layer_kinds())
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(self.fresh_state())
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(MELLUM_LAYER_STATE_SNAPSHOT)
+    }
+
+    fn forward_layer_state(
+        &self,
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = validate_layer_state_forward("Mellum", self.model.layers.len(), request, rows)?;
+        if let [state] = rows {
+            return Ok(self.model.forward_rows_with_caches(
+                request.input_ids,
+                state,
+                request.last_pos,
+            ));
+        }
+        if shape[1] != 1 || request.mask.is_some() {
+            if request.input_embeddings.is_some() || request.last_pos.is_some() {
+                return Err(
+                    "Mellum forward: a multi-row batch takes token ids and returns every position"
+                        .to_string(),
+                );
+            }
+            let mut result: Option<UniquePtr<MlxArray>> = None;
+            for (row_idx, state) in rows.iter_mut().enumerate() {
+                let input = mlxcel_core::slice(
+                    request.input_ids,
+                    &[row_idx as i32, 0],
+                    &[row_idx as i32 + 1, shape[1]],
+                );
+                let logits = self.model.forward_with_caches(&input, state);
+                result = Some(match result {
+                    Some(acc) => mlxcel_core::concatenate(&acc, &logits, 0),
+                    None => logits,
+                });
+            }
+            return result.ok_or_else(|| "Mellum forward: empty batch".to_string());
+        }
+        Ok(self
+            .model
+            .forward_batched_decode_with_state(request.input_ids, rows))
     }
 
     fn set_kv_cache_layer_modes(&self, modes: Vec<KVCacheMode>) {
@@ -1260,22 +1284,24 @@ impl mlxcel_core::generate::LanguageModel for MellumWrapper {
     fn supports_batching(&self) -> bool {
         true
     }
+
     fn supports_padded_prefill(&self) -> bool {
-        false
+        self.kv_cache_layer_modes
+            .supports_padded_prefill(&self.model.layer_kinds())
     }
+
+    fn trim_state(&self, seq: Option<SequenceId>, excess: i32) -> Result<(), String> {
+        trim_fallback_layer_state("Mellum", &self.fallback, seq, excess)
+    }
+
+    fn supports_snapshot_reuse(&self) -> bool {
+        true
+    }
+
     fn batched_decode_kind(&self) -> BatchedDecodeKind {
         BatchedDecodeKind::Native
     }
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.model.layers.len())
-    }
-    fn prepare_sequence_state(&self, seq_id: SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, self.fresh_caches());
-    }
-    fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
-    }
+
     fn forward_with_sequence_id(
         &self,
         input_ids: &MlxArray,
@@ -1283,12 +1309,13 @@ impl mlxcel_core::generate::LanguageModel for MellumWrapper {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.fresh_caches(),
-            |caches| self.model.forward_with_caches(input_ids, caches),
-        )
+        if let Some(seq_id) = seq_id {
+            refuse_scheduler_owned_sequence_id("Mellum", seq_id);
+        }
+        let mut state = self.fallback.borrow_mut();
+        self.model.forward_with_caches(input_ids, &mut state)
     }
+
     fn last_row_logits(
         &self,
         input_ids: &MlxArray,
@@ -1298,37 +1325,27 @@ impl mlxcel_core::generate::LanguageModel for MellumWrapper {
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
+        if let Some(seq_id) = seq_id {
+            refuse_scheduler_owned_sequence_id("Mellum", seq_id);
+        }
         // No embeddings path: decline so the default keeps its behavior.
         if input_embeddings.is_some() {
             return None;
         }
-        Some(self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.fresh_caches(),
-            |caches| {
-                self.model
-                    .forward_rows_with_caches(input_ids, caches, Some(last_pos))
-            },
-        ))
+        let mut state = self.fallback.borrow_mut();
+        Some(
+            self.model
+                .forward_rows_with_caches(input_ids, &mut state, Some(last_pos)),
+        )
     }
-    fn sync_sequence_storage(
-        &self,
-        seq_id: SequenceId,
-        cache_pool: &mut mlxcel_core::cache::CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_existing_sequence_state(seq_id, |caches| {
-                let visible_lens: Vec<_> = caches.iter().map(Cache::visible_len).collect();
-                cache_pool.sync_paged_state_with_lengths(seq_id, &visible_lens)
-            })?
-    }
+
     fn forward_batched(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [&mut [KVCache]],
+        batch_caches: &mut [&mut [KVCache]],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.forward_batched_with_ids(input_ids, None, caches, mask)
+        forward_scheduler_owned_anonymous_batch(self, "Mellum", input_ids, batch_caches, mask)
     }
 
     fn forward_batched_with_ids(
@@ -1338,48 +1355,10 @@ impl mlxcel_core::generate::LanguageModel for MellumWrapper {
         batch_caches: &mut [&mut [KVCache]],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input_ids);
-        assert_eq!(
-            shape.len(),
-            2,
-            "mellum batched decode expects rank-2 input ids"
-        );
-        assert_eq!(
-            shape[0] as usize,
-            batch_caches.len(),
-            "mellum input batch must match cache rows"
-        );
-        if let Some(ids) = seq_ids {
-            assert_eq!(
-                ids.len(),
-                batch_caches.len(),
-                "mellum requires one sequence id per row"
-            );
+        if let Some(&seq_id) = seq_ids.and_then(|ids| ids.first()) {
+            refuse_scheduler_owned_sequence_id("Mellum", seq_id);
         }
-        route_batched_decode_with_ids(self, input_ids, seq_ids, batch_caches, |batch_caches| {
-            let ids = seq_ids.expect("mellum model-owned batched decode requires sequence ids");
-            if shape[1] != 1 || mask.is_some() {
-                self.sequence_state
-                    .validate_sequence_states(ids)
-                    .unwrap_or_else(|err| panic!("mellum batched decode: {err}"));
-                let mut outputs = batch_caches.iter_mut().enumerate().map(|(row, caches)| {
-                    let input = mlxcel_core::slice(
-                        input_ids,
-                        &[row as i32, 0],
-                        &[row as i32 + 1, shape[1]],
-                    );
-                    self.forward_with_sequence_id(&input, Some(ids[row]), caches, mask)
-                });
-                let first = outputs.next().expect("nonempty batch");
-                return outputs.fold(first, |out, next| mlxcel_core::concatenate(&out, &next, 0));
-            }
-            self.sequence_state
-                .with_batched_sequence_states(ids, |caches| {
-                    self.model
-                        .forward_batched_decode_with_caches(input_ids, caches)
-                })
-                .unwrap_or_else(|err| panic!("mellum batched decode: {err}"))
-        })
+        self.forward_batched(input_ids, batch_caches, mask)
     }
 
     fn reset_runtime_state(&self) {
@@ -1388,21 +1367,5 @@ impl mlxcel_core::generate::LanguageModel for MellumWrapper {
 
     fn eos_token_ids(&self) -> Vec<i32> {
         self.model.eos_token_ids.clone()
-    }
-}
-
-impl KvAttention for Cache {
-    fn attend(
-        &mut self,
-        q: &MlxArray,
-        k: UniquePtr<MlxArray>,
-        v: UniquePtr<MlxArray>,
-        scale: f32,
-        mask: Option<&MlxArray>,
-    ) -> UniquePtr<MlxArray> {
-        match self {
-            Self::Standard(c) => c.attend(q, k, v, scale, mask),
-            Self::Rotating(c) => c.attend(q, k, v, scale, mask),
-        }
     }
 }

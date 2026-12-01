@@ -7,11 +7,14 @@ use crate::models::batched_decode_harness::{
     assert_single_row_batch_is_single_sequence_forward_with_ids,
 };
 use crate::models::embedding_test_support::{Rng, mlx_test_guard};
-use mlxcel_core::cache::{CachePool, PagedKvLayout};
+use crate::models::pooled_model::Pooled;
+use mlxcel_core::cache::{
+    CachePool, LayerState, LayerStateForward, PagedKvLayout, SequenceStateLayout,
+};
 use mlxcel_core::generate::LanguageModel;
 
-pub(crate) fn tiny(yarn: bool) -> GptOssWrapper {
-    GptOssWrapper::new(tiny_model_with_window(yarn, 4).unwrap())
+pub(crate) fn tiny(yarn: bool) -> Pooled<GptOssWrapper> {
+    Pooled::new(GptOssWrapper::new(tiny_model_with_window(yarn, 4).unwrap()))
 }
 
 /// The [`tiny`] model with `sliding_window` in its config, as the load
@@ -126,9 +129,9 @@ fn native_decode_harness_preserves_wrapped_rows_and_yarn() {
         assert_eq!(model.batched_decode_kind(), BatchedDecodeKind::Native);
         assert_eq!(
             model.sequence_state_layout(),
-            SequenceStateLayout::model_owned(2)
+            SequenceStateLayout::scheduler_owned(2)
         );
-        assert!(!model.supports_padded_prefill());
+        assert!(model.supports_padded_prefill());
         assert_batched_decode_matches_sequential_with_ids(&model, &PROMPTS, &[12, 13, 14], 1e-5);
         assert_single_row_batch_is_single_sequence_forward_with_ids(&model, PROMPTS[2], 12);
         assert_empty_batch_returns_empty_logits(&model);
@@ -191,19 +194,15 @@ fn interleaved_sequences_and_native_decode_match_fresh_solo_models() {
         }
     }
     for row in 0..3 {
-        model
-            .sequence_state
-            .with_sequence_state_ref(ids[row], |caches| {
-                for cache in caches {
-                    assert_eq!(gpt_oss_cache_offset(cache), PROMPTS[row].len() as i32 + 6);
-                }
-            })
-            .expect("live sequence retained");
+        assert_eq!(
+            model.sequence_offsets(ids[row]),
+            vec![PROMPTS[row].len() as i32 + 6; 2]
+        );
     }
     model.release_sequence_state_by_id(ids[1]);
-    assert!(!model.sequence_state.has_sequence_state(ids[1]));
-    assert!(model.sequence_state.has_sequence_state(ids[0]));
-    assert!(model.sequence_state.has_sequence_state(ids[2]));
+    assert!(!model.has_sequence_state(ids[1]));
+    assert!(model.has_sequence_state(ids[0]));
+    assert!(model.has_sequence_state(ids[2]));
 }
 
 #[test]
@@ -247,21 +246,23 @@ fn paged_shadow_storage_tracks_model_owned_visible_lengths() {
     let id = pool
         .allocate_with_layout(&model, Some(SequenceStateLayout::paged_kv_cache(layout)))
         .expect("paged shadow allocation succeeds");
-    model.prepare_sequence_state(id);
-    let mut compatibility_caches = model.make_caches();
 
     for tokens in [PROMPTS[2], &[12]] {
-        let logits = model.forward_with_sequence_id(
-            &input(tokens),
-            Some(id),
-            &mut compatibility_caches,
-            None,
-        );
+        let inp = input(tokens);
+        let layer_state = pool.layer_state_mut(id).expect("layer state exists");
+        let logits = model
+            .forward_layer_state(&LayerStateForward::tokens(&inp), &mut [layer_state])
+            .expect("forward succeeds");
         mlxcel_core::eval(&logits);
     }
-    model
-        .sync_sequence_storage(id, &mut pool)
-        .expect("model-owned lengths synchronize");
+    let layer_lens: Vec<_> = pool
+        .layer_state(id)
+        .expect("layer state exists")
+        .iter()
+        .map(LayerState::visible_len)
+        .collect();
+    pool.sync_paged_state_with_lengths(id, &layer_lens)
+        .expect("scheduler-owned lengths synchronize");
 
     let state = pool.get_paged_state(id).expect("paged shadow state exists");
     let visible_lens: Vec<_> = (0..2)
@@ -270,11 +271,11 @@ fn paged_shadow_storage_tracks_model_owned_visible_lengths() {
     assert_eq!(visible_lens, vec![4, 8]);
     assert!(
         state.layers.iter().all(|layer| !layer.block_ids.is_empty()),
-        "non-empty model-owned caches must reserve shadow accounting blocks"
+        "non-empty scheduler-owned caches must reserve shadow accounting blocks"
     );
 }
 
-fn batched_after_prefill(model: &GptOssWrapper) -> UniquePtr<MlxArray> {
+fn batched_after_prefill(model: &Pooled<GptOssWrapper>) -> UniquePtr<MlxArray> {
     let ids = [
         SequenceId::from_raw(11),
         SequenceId::from_raw(12),
@@ -315,7 +316,7 @@ fn learned_sinks_affect_batched_logits() {
 }
 
 #[test]
-#[should_panic(expected = "model-owned batched decode requires sequence ids")]
+#[should_panic(expected = "needs sequence ids")]
 fn anonymous_multirow_decode_is_rejected() {
     let _guard = mlx_test_guard();
     let model = tiny(false);
@@ -329,7 +330,7 @@ fn anonymous_multirow_decode_is_rejected() {
 }
 
 #[test]
-#[should_panic(expected = "missing model-owned sequence state for sequence seq-23")]
+#[should_panic(expected = "missing scheduler-owned sequence state for sequence seq-23")]
 fn missing_sequence_state_is_rejected() {
     let _guard = mlx_test_guard();
     let model = tiny(false);
@@ -364,12 +365,7 @@ fn missing_sequence_state_is_rejected_before_per_row_mutation() {
         );
     }));
     assert!(rejected.is_err());
-    model
-        .sequence_state
-        .with_sequence_state_ref(ids[0], |caches| {
-            assert!(caches.iter().all(|cache| gpt_oss_cache_offset(cache) == 2));
-        })
-        .expect("validated row must remain live");
+    assert_eq!(model.sequence_offsets(ids[0]), vec![2, 2]);
 }
 
 #[test]
@@ -391,16 +387,11 @@ fn duplicate_sequence_state_is_rejected_before_per_row_mutation() {
         );
     }));
     assert!(rejected.is_err());
-    model
-        .sequence_state
-        .with_sequence_state_ref(id, |caches| {
-            assert!(caches.iter().all(|cache| gpt_oss_cache_offset(cache) == 2));
-        })
-        .expect("validated row must remain live");
+    assert_eq!(model.sequence_offsets(id), vec![2, 2]);
 }
 
 #[test]
-#[should_panic(expected = "input batch must match cache rows")]
+#[should_panic(expected = "does not match")]
 fn input_batch_must_match_cache_rows_before_dispatch() {
     let _guard = mlx_test_guard();
     let model = tiny(false);
@@ -418,7 +409,7 @@ fn input_batch_must_match_cache_rows_before_dispatch() {
 }
 
 #[test]
-#[should_panic(expected = "requires one sequence id per row")]
+#[should_panic(expected = "does not match")]
 fn sequence_ids_must_match_cache_rows_before_dispatch() {
     let _guard = mlx_test_guard();
     let model = tiny(false);

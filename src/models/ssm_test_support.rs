@@ -75,9 +75,12 @@ pub(crate) fn assert_f16_a_log_prefill_matches_its_f32_copy<M: LanguageModel>(
     what: &str,
 ) {
     let a_log = overflowing_f16_a_log(shape);
-    let from_f16 = build(&a_log);
+    let from_f16 = crate::models::pooled_model::Pooled::new(build(&a_log));
     assert_prefill_logits_finite(&from_f16, what);
-    let from_f32 = build(&mlxcel_core::astype(&a_log, dtype::FLOAT32));
+    let from_f32 = crate::models::pooled_model::Pooled::new(build(&mlxcel_core::astype(
+        &a_log,
+        dtype::FLOAT32,
+    )));
     let (got, want) = (prefill_logits(&from_f16), prefill_logits(&from_f32));
     assert!(
         got.iter()

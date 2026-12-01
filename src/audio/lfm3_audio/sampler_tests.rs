@@ -41,12 +41,14 @@ fn greedy(
 
 #[test]
 fn greedy_takes_the_argmax() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let logits = logits_row(&[0.0, 10.0, 9.0]);
     assert_eq!(greedy(&logits, None, None, &[]), 1);
 }
 
 #[test]
 fn repetition_penalty_applies_when_greedy() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let logits = logits_row(&[0.0, 10.0, 9.0]);
     // The history token is scaled down (positive score -> divide), so the
     // unpenalized runner-up wins.
@@ -56,12 +58,14 @@ fn repetition_penalty_applies_when_greedy() {
 
 #[test]
 fn suppression_masks_the_winner() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let logits = logits_row(&[0.0, 10.0, 9.0]);
     assert_eq!(greedy(&logits, None, None, &[1]), 2);
 }
 
 #[test]
 fn maskgit_reveals_the_scheduled_slots_per_pass() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let schedule = [4usize, 4, 4];
     let order: [usize; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
     let audio = AudioSampling {
@@ -92,6 +96,7 @@ fn maskgit_reveals_the_scheduled_slots_per_pass() {
 
 #[test]
 fn frame_order_is_a_permutation_and_varies_by_frame() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let first = frame_order_for(7, 0);
     let second = frame_order_for(7, 1);
     let mut sorted = first.to_vec();

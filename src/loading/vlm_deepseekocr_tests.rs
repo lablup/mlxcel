@@ -260,3 +260,44 @@ fn unlimited_ocr_clip_uses_layer_norm_eps_1e5() {
 fn deepseekocr_clip_keeps_layer_norm_eps_1e6() {
     assert_eq!(deepseekocr_clip_config().layer_norm_eps, 1e-6);
 }
+
+#[test]
+fn unlimited_ocr2_config_selects_dash_and_16_tiles() {
+    use super::{DeepSeekOcrProcessor, is_dash_config};
+
+    let mut full = full_config(None, None);
+    assert!(!is_dash_config(&full));
+    // The current v1 processor follows upstream's max_crops of 32.
+    assert_eq!(DeepSeekOcrProcessor::unlimited_ocr(&full).max_tiles, 32);
+    let sparse =
+        json!({"training_stage": "dash", "use_sparse_attention": true, "dash_stage0": "head_cls"});
+    full["language_config"]["sparse_attention_config"] = sparse.clone();
+    assert!(is_dash_config(&full));
+    assert_eq!(DeepSeekOcrProcessor::unlimited_ocr(&full).max_tiles, 16);
+
+    // The top-level config takes precedence over the nested fallback.
+    full["sparse_attention_config"] = json!({"training_stage": "sft"});
+    assert!(!is_dash_config(&full));
+    full["sparse_attention_config"] = sparse;
+    assert!(is_dash_config(&full));
+    assert_eq!(DeepSeekOcrProcessor::unlimited_ocr(&full).max_tiles, 16);
+}
+
+#[test]
+fn dash_stage0_other_than_head_cls_is_rejected() {
+    let mut full = full_config(None, None);
+    full["sparse_attention_config"] = json!({"training_stage": "dash", "dash_stage0": "indexer"});
+    let err = super::DashParams::from_config(&full, 12, 128).unwrap_err();
+    assert!(err.contains("dash_stage0"), "{err}");
+}
+
+#[test]
+fn unlimited_ocr2_missing_router_weight_names_the_layer_and_key() {
+    let err = super::load_dash_router(&super::WeightMap::new(), 3, 128, 1280, (64, 4))
+        .err()
+        .expect("a missing DASH router is a load error");
+    assert!(
+        err.to_string()
+            .contains("model.layers.3.self_attn.dash_router.q_proj.weight")
+    );
+}

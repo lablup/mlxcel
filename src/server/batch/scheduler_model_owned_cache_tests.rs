@@ -153,7 +153,10 @@ pub(super) fn tiny_gemma3_weights() -> WeightMap {
 pub(super) fn tiny_gemma3() -> Gemma3Wrapper {
     let args = tiny_gemma3_args();
     let weights = tiny_gemma3_weights();
+    // Ring storage: these tests pin the snapshot path, which paged sliding
+    // storage (issue #3256) replaces for FP16 sequences.
     Gemma3Wrapper::new(Gemma3Model::from_weights(&weights, &args).expect("tiny gemma3 loads"))
+        .without_paged_sliding()
 }
 
 pub(super) fn test_store() -> Arc<PromptCacheStore> {
@@ -302,6 +305,62 @@ pub(super) fn run_to_completion(
 /// Tokens the tiny model can actually embed (`vocab_size == 8`).
 pub(super) fn prompt(n: usize) -> Vec<i32> {
     (0..n).map(|i| (i % 6) as i32).collect()
+}
+
+#[test]
+fn ignore_eos_suppresses_gemma3_end_of_turn_until_length() {
+    const END_OF_TURN: usize = 106;
+    const NEXT_BEST: usize = 3;
+    const MAX_TOKENS: usize = 8;
+
+    let mut args = tiny_gemma3_args();
+    args.vocab_size = END_OF_TURN + 1;
+    let shape = [args.vocab_size as i32, HIDDEN];
+    let mut weights = tiny_gemma3_weights();
+    put(&mut weights, "model.embed_tokens.weight", &shape, 0.05);
+    // All hidden activations are positive. Give 106 the unique largest
+    // logit and a normal token the runner-up, without a request logit bias.
+    let mut head = vec![0.0; args.vocab_size * args.hidden_size];
+    for (id, value) in [(END_OF_TURN, 2.0), (NEXT_BEST, 1.0)] {
+        let start = id * args.hidden_size;
+        head[start..start + args.hidden_size].fill(value);
+    }
+    weights.insert(
+        "lm_head.weight".into(),
+        mlxcel_core::from_slice_f32(&head, &shape),
+    );
+    let model = Gemma3Wrapper::new(Gemma3Model::from_weights(&weights, &args).unwrap());
+    let mut sched = scheduler_with_model(model, test_store());
+    let mut run = |ignore_eos| {
+        let mut opts = options();
+        opts.prompt_cache_ctx = None;
+        opts.max_tokens = MAX_TOKENS;
+        opts.ignore_eos = ignore_eos;
+        let (tx, rx) = mpsc::channel();
+        sched.enqueue_request(
+            "prompt".into(),
+            Some(vec![2]),
+            opts,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            true,
+        );
+        finish_turn(&mut sched, &rx)
+    };
+
+    let stopped = run(false);
+    assert_eq!(stopped.finish_reason, "stop");
+    assert!(stopped.generated_token_ids.is_empty());
+
+    let continued = run(true);
+    assert_eq!(continued.finish_reason, "length");
+    assert_eq!(
+        continued.generated_token_ids,
+        [NEXT_BEST as i32; MAX_TOKENS]
+    );
 }
 
 /// The predicate the #1346 gate keys on has to be the model's own layout: the
@@ -717,4 +776,207 @@ fn a_retried_turn_restores_the_boundary_snapshot_its_warmup_extended() {
         2,
         "the boundary snapshot and the warmed next-turn prefix"
     );
+}
+
+fn scheduler_for_loaded(model: LoadedModel, store: Arc<PromptCacheStore>) -> BatchScheduler {
+    let (_tx, rx) = mpsc::channel();
+    let sched = BatchScheduler::with_config(
+        model,
+        MlxcelTokenizer::stub(),
+        vec![EOS_ID],
+        rx,
+        4,
+        8,
+        Arc::new(BatchMetrics::new()),
+        Arc::new(BatchObservability::new()),
+        0,
+        false,
+        PreemptionPolicy::default(),
+        1,
+        DecodeStorageBackend::Paged,
+    )
+    .with_prompt_cache(Some(store));
+    install_thread_local_default_stream(sched.generation_stream.as_ref());
+    sched
+}
+
+fn assert_paged_override_completes_and_reuses_snapshot(model: LoadedModel) {
+    let store = test_store();
+    let mut sched = scheduler_for_loaded(model, store.clone());
+    let prompt = vec![1, 2, 3, 4, 5, 6];
+    let rx1 = enqueue_turn(&mut sched, &prompt, 4);
+    let out1 = finish_turn(&mut sched, &rx1);
+    assert!(!out1.generated_token_ids.is_empty());
+    assert!(
+        store.stats().snapshot_entries >= 1,
+        "first turn must donate a snapshot under paged decode override"
+    );
+
+    let rx2 = enqueue_turn(&mut sched, &prompt, 4);
+    let out2 = finish_turn(&mut sched, &rx2);
+    assert_eq!(
+        out2.generated_token_ids, out1.generated_token_ids,
+        "reused snapshot under paged decode override must decode identically"
+    );
+    assert!(
+        store.stats().snapshot_hits >= 1,
+        "second turn must hit the donated snapshot under paged decode override"
+    );
+}
+
+#[test]
+fn gemma4_scheduler_under_paged_decode_override_completes_and_reuses_snapshot() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    assert_paged_override_completes_and_reuses_snapshot(LoadedModel::Gemma4(
+        crate::models::gemma4_tests::build_synthetic_kv_shared_wrapper().without_paged_sliding(),
+    ));
+}
+
+#[test]
+fn afmoe_scheduler_under_paged_decode_override_completes_and_reuses_snapshot() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    assert_paged_override_completes_and_reuses_snapshot(LoadedModel::Afmoe(
+        crate::models::afmoe::tests::build_tiny_afmoe(),
+    ));
+}
+
+/// Issue #3326: Llama 4 under `--decode-storage-backend paged` keeps its
+/// natural backend as `SchedulerOwned`, carries its chunked + full
+/// `LayerState` vector beside the paged shadow block table, completes a
+/// request, donates a snapshot, and reuses it on a follow-up request.
+#[test]
+fn llama4_runs_under_paged_decode_override_with_scheduler_owned_state() {
+    let store = test_store();
+    let (_tx, rx) = mpsc::channel();
+    let mut sched = BatchScheduler::with_config(
+        LoadedModel::Llama4(crate::models::llama4::synthetic_llama4_wrapper()),
+        MlxcelTokenizer::stub(),
+        vec![200_001],
+        rx,
+        4,
+        8,
+        Arc::new(BatchMetrics::new()),
+        Arc::new(BatchObservability::new()),
+        0,
+        false,
+        PreemptionPolicy::default(),
+        1,
+        DecodeStorageBackend::Paged,
+    )
+    .with_prompt_cache(Some(store.clone()));
+    install_thread_local_default_stream(sched.generation_stream.as_ref());
+
+    assert_eq!(
+        sched.engine.model().sequence_state_layout().backend,
+        SequenceStateBackend::SchedulerOwned
+    );
+    assert!(matches!(
+        sched.sequence_state_layout_override(),
+        Some(SequenceStateLayout {
+            backend: SequenceStateBackend::PagedKvCache,
+            ..
+        })
+    ));
+
+    let probe_seq = sched
+        .allocate_sequence_state()
+        .expect("paged override allocation succeeds for Llama 4");
+    {
+        let set = sched
+            .engine
+            .pool()
+            .get(probe_seq)
+            .expect("sequence is active");
+        assert_eq!(set.backend, SequenceStateBackend::PagedKvCache);
+        assert!(set.caches.is_empty());
+        assert_eq!(set.layer_state().map(<[_]>::len), Some(4));
+    }
+    sched.engine.pool_mut().release(probe_seq);
+
+    let first = prompt(12);
+    let rx1 = enqueue(&mut sched, first.clone());
+    run_to_completion(&mut sched, &rx1);
+
+    let stats = store.stats();
+    assert_eq!(stats.inserts, 0, "no detached K/V set was donated");
+    assert_eq!(
+        stats.snapshot_entries, 1,
+        "Llama 4 donates a scheduler-owned snapshot"
+    );
+
+    let mut second = first;
+    second.extend([1, 2, 3, 4]);
+    let rx2 = enqueue(&mut sched, second);
+    run_to_completion(&mut sched, &rx2);
+    assert!(
+        store.stats().snapshot_hits >= 1,
+        "follow-up turn must hit the donated Llama 4 snapshot"
+    );
+}
+
+fn paged_scheduler_for(loaded: LoadedModel) -> BatchScheduler {
+    let (_tx, rx) = mpsc::channel();
+    let sched = BatchScheduler::with_config(
+        loaded,
+        MlxcelTokenizer::stub(),
+        vec![999],
+        rx,
+        4,
+        8,
+        Arc::new(BatchMetrics::new()),
+        Arc::new(BatchObservability::new()),
+        0,
+        false,
+        PreemptionPolicy::default(),
+        1,
+        DecodeStorageBackend::Paged,
+    );
+    install_thread_local_default_stream(sched.generation_stream.as_ref());
+    sched
+}
+
+#[test]
+fn deepseek_v4_scheduler_runs_under_paged_override() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = crate::models::deepseek_v4::deepseek_v4_tests::tiny_deepseek_v4_model();
+    let mut sched = paged_scheduler_for(LoadedModel::DeepSeekV4(model));
+    assert_eq!(
+        sched.engine.model().sequence_state_layout().backend,
+        SequenceStateBackend::SchedulerOwned
+    );
+    let seq_id = sched
+        .allocate_sequence_state()
+        .expect("allocation under --decode-storage-backend paged succeeds");
+    assert_eq!(
+        sched.engine.pool().layer_state(seq_id).map(<[_]>::len),
+        Some(sched.engine.model().num_layers())
+    );
+    sched.engine.pool_mut().release(seq_id);
+
+    let rx = enqueue(&mut sched, prompt(10));
+    let result = run_to_completion(&mut sched, &rx);
+    assert_eq!(result.generated_token_ids.len(), 1);
+}
+
+#[test]
+fn iquestloopcoder_scheduler_runs_under_paged_override() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let wrapper = crate::models::iquestloopcoder_tests::tiny_iquestloopcoder_wrapper();
+    let mut sched = paged_scheduler_for(LoadedModel::IQuestLoopCoder(wrapper));
+    assert_eq!(
+        sched.engine.model().sequence_state_layout().backend,
+        SequenceStateBackend::SchedulerOwned
+    );
+    let seq_id = sched
+        .allocate_sequence_state()
+        .expect("allocation under --decode-storage-backend paged succeeds");
+    assert_eq!(
+        sched.engine.pool().layer_state(seq_id).map(<[_]>::len),
+        Some(sched.engine.model().num_layers())
+    );
+    sched.engine.pool_mut().release(seq_id);
+
+    let rx = enqueue(&mut sched, prompt(6));
+    let result = run_to_completion(&mut sched, &rx);
+    assert_eq!(result.generated_token_ids.len(), 1);
 }

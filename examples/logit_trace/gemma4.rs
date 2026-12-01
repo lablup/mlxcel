@@ -49,7 +49,7 @@ impl Mode {
             let input = mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32]);
             mlxcel_core::eval(&wrapper.forward(&input, &mut [], None));
         } else {
-            let adapter = Gemma4MtpTargetAdapter::new_with_block_size(wrapper, None, width)
+            let adapter = Gemma4MtpTargetAdapter::fallback_with_block_size(wrapper, width)
                 .with_prefill_chunk_size(0);
             let sampling = SamplingConfig {
                 temperature: 0.0,

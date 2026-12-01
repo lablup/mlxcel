@@ -23,8 +23,8 @@ use std::collections::HashMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::{
-    Attention, AttentionProjection, Cache, DecoderLayer, Gemma4Model, Gemma4TextModel, SubopTimer,
-    slice_layer_input,
+    Attention, AttentionProjection, DecoderLayer, Gemma4LayerCache, Gemma4Model, Gemma4TextModel,
+    SubopTimer, slice_layer_input,
 };
 
 struct SharedKvRow {
@@ -69,10 +69,10 @@ impl Attention {
 
     /// One batched Q/K/V projection and one output projection, with the cache
     /// append and attention reduction kept row-local.
-    fn forward_batched_decode(
+    fn forward_batched_decode<C: Gemma4LayerCache>(
         &self,
         x: &MlxArray,
-        caches: &mut [&mut Cache],
+        caches: &mut [&mut C],
         shared_kv: Option<&BatchedSharedKv>,
     ) -> (UniquePtr<MlxArray>, Option<BatchedSharedKv>) {
         let shape = mlxcel_core::array_shape(x);
@@ -82,7 +82,7 @@ impl Attention {
 
         let offsets: Vec<i32> = match shared_kv {
             Some(shared) => shared.rows.iter().map(|row| row.offset).collect(),
-            None => caches.iter().map(|cache| cache.offset()).collect(),
+            None => caches.iter().map(|cache| cache.layer_offset()).collect(),
         };
         let (raw_queries, raw_keys, raw_values) = match &self.projection {
             AttentionProjection::Fused(projection) => {
@@ -103,15 +103,16 @@ impl Attention {
         };
         let queries = self.heads_batched_decode(&raw_queries, &self.q_norm, self.n_heads, &offsets);
 
-        let mut outputs = Vec::with_capacity(batch);
         let mut stored_rows = self.store_full_length_kv.then(|| Vec::with_capacity(batch));
-        if let Some(shared) = shared_kv {
+        let attention = if let Some(shared) = shared_kv {
             debug_assert_eq!(shared.rows.len(), batch);
+            let mut outputs = Vec::with_capacity(batch);
             for (row_idx, (cache, row)) in caches.iter_mut().zip(&shared.rows).enumerate() {
-                cache.as_interface().set_offset(row.offset);
+                cache.set_shared_offset(row.offset);
                 let query = slice_batch_row(&queries, row_idx);
                 outputs.push(self.attend(&query, &row.keys, &row.values, None, false, None));
             }
+            concatenate_rows(outputs)
         } else {
             let raw_keys = raw_keys.expect("non-shared Gemma 4 attention needs K");
             let k_norm = self
@@ -127,24 +128,34 @@ impl Attention {
             let values = self.v_norm.forward(&values);
             let values = mlxcel_core::transpose_axes(&values, &[0, 2, 1, 3]);
 
-            for (row_idx, cache) in caches.iter_mut().enumerate() {
-                let query = slice_batch_row(&queries, row_idx);
-                let new_keys = slice_batch_row(&keys, row_idx);
-                let new_values = slice_batch_row(&values, row_idx);
-                let offset = offsets[row_idx];
-                let (keys, values) = cache.as_interface().update_and_fetch(new_keys, new_values);
-                outputs.push(self.attend(&query, &keys, &values, None, false, None));
-                if let Some(rows) = stored_rows.as_mut() {
-                    rows.push(SharedKvRow {
-                        keys,
-                        values,
-                        offset,
-                    });
+            if !self.store_full_length_kv
+                && let Some(batched) = C::attend_batch(&queries, &keys, &values, caches, self.scale)
+            {
+                batched
+            } else {
+                let mut outputs = Vec::with_capacity(batch);
+                for (row_idx, cache) in caches.iter_mut().enumerate() {
+                    let query = slice_batch_row(&queries, row_idx);
+                    let new_keys = slice_batch_row(&keys, row_idx);
+                    let new_values = slice_batch_row(&values, row_idx);
+                    let offset = offsets[row_idx];
+                    let (keys, values) = cache
+                        .as_interface_opt()
+                        .expect("non-shared Gemma 4 attention requires KV cache storage")
+                        .update_and_fetch(new_keys, new_values);
+                    outputs.push(self.attend(&query, &keys, &values, None, false, None));
+                    if let Some(rows) = stored_rows.as_mut() {
+                        rows.push(SharedKvRow {
+                            keys,
+                            values,
+                            offset,
+                        });
+                    }
                 }
+                concatenate_rows(outputs)
             }
-        }
+        };
 
-        let attention = concatenate_rows(outputs);
         (
             self.project_output(&attention, shape[0], shape[1]),
             stored_rows.map(|rows| BatchedSharedKv { rows }),
@@ -153,10 +164,10 @@ impl Attention {
 }
 
 impl DecoderLayer {
-    fn forward_batched_decode(
+    fn forward_batched_decode<C: Gemma4LayerCache>(
         &self,
         x: &MlxArray,
-        caches: &mut [&mut Cache],
+        caches: &mut [&mut C],
         per_layer_input: Option<&MlxArray>,
         shared_kv: Option<&BatchedSharedKv>,
         layer_idx: usize,
@@ -183,10 +194,10 @@ impl DecoderLayer {
 }
 
 impl Gemma4TextModel {
-    pub(super) fn forward_batched_decode_with_caches(
+    pub(super) fn forward_batched_decode_with_caches<C: Gemma4LayerCache, R: AsMut<[C]>>(
         &self,
         input_ids: &MlxArray,
-        batch_caches: &mut [Vec<Cache>],
+        batch_caches: &mut [R],
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(input_ids);
         let batch = shape[0];
@@ -221,9 +232,9 @@ impl Gemma4TextModel {
                     self.config.hidden_size_per_layer_input as i32,
                 )
             });
-            let mut layer_caches: Vec<&mut Cache> = batch_caches
+            let mut layer_caches: Vec<&mut C> = batch_caches
                 .iter_mut()
-                .map(|caches| &mut caches[layer_idx])
+                .map(|caches| &mut caches.as_mut()[layer_idx])
                 .collect();
             let started = profile_per_layer.then(std::time::Instant::now);
             let (next_hidden, stored_kv) = layer.forward_batched_decode(
@@ -253,10 +264,10 @@ impl Gemma4TextModel {
 }
 
 impl Gemma4Model {
-    pub(super) fn forward_batched_decode_with_caches(
+    pub(super) fn forward_batched_decode_with_caches<C: Gemma4LayerCache, R: AsMut<[C]>>(
         &self,
         input_ids: &MlxArray,
-        batch_caches: &mut [Vec<Cache>],
+        batch_caches: &mut [R],
     ) -> UniquePtr<MlxArray> {
         let hidden = self
             .text_model

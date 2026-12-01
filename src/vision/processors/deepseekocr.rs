@@ -31,6 +31,7 @@
 //! (<https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/models/deepseekocr/processing_deepseekocr.py>)
 //! and, for Unlimited-OCR, `mlx_vlm/models/unlimited_ocr/processing_unlimitedocr.py`.
 
+use crate::vision::dense::preprocess::{PillowResizeFilter, resize_pillow_rgb8};
 use image::imageops::FilterType;
 use mlxcel_core::{MlxArray, UniquePtr};
 
@@ -64,6 +65,7 @@ pub struct DeepSeekOcrProcessor {
     /// When false, skip the tile grid entirely (global view only). V2 exposes
     /// this as the "cropping disabled" mode; V1 always leaves it true.
     pub crop_enabled: bool,
+    pub pillow_resize: bool,
 }
 
 /// Per-batch preprocessing output.
@@ -93,6 +95,7 @@ impl Default for DeepSeekOcrProcessor {
             std: [0.5, 0.5, 0.5],
             variant: DeepSeekOcrVariant::V1,
             crop_enabled: true,
+            pillow_resize: false,
         }
     }
 }
@@ -110,6 +113,7 @@ impl DeepSeekOcrProcessor {
             std: [0.5, 0.5, 0.5],
             variant: DeepSeekOcrVariant::V2,
             crop_enabled: true,
+            pillow_resize: false,
         }
     }
 
@@ -128,10 +132,12 @@ impl DeepSeekOcrProcessor {
     pub fn unlimited_ocr(full_config: &serde_json::Value) -> Self {
         let page_layout = full_config
             .get("sparse_attention_config")
+            .or_else(|| full_config.pointer("/language_config/sparse_attention_config"))
             .and_then(|s| s.get("training_stage"))
             .and_then(|v| v.as_str())
             == Some("dash");
         Self {
+            pillow_resize: page_layout,
             max_tiles: if page_layout {
                 UNLIMITED_OCR_PAGE_LAYOUT_MAX_CROPS
             } else {
@@ -212,7 +218,7 @@ impl DeepSeekOcrProcessor {
 
     /// `ImageOps.pad`: resize preserving aspect to fit `size`, then center-pad
     /// with the mean colour (grey 127) to exactly `size x size`.
-    fn pad_to_square(&self, rgb: &image::RgbImage, size: i32) -> image::RgbImage {
+    fn pad_to_square_legacy(&self, rgb: &image::RgbImage, size: i32) -> image::RgbImage {
         let (w, h) = (rgb.width(), rgb.height());
         let scale = (size as f64 / w as f64).min(size as f64 / h as f64);
         let new_w = ((w as f64 * scale).round() as u32).max(1);
@@ -230,13 +236,50 @@ impl DeepSeekOcrProcessor {
         canvas
     }
 
+    fn pad_to_square(&self, rgb: &image::RgbImage, size: i32) -> image::RgbImage {
+        if !self.pillow_resize {
+            return self.pad_to_square_legacy(rgb, size);
+        }
+        let (w, h) = (rgb.width(), rgb.height());
+        let side = size as u32;
+        let (new_w, new_h) = if w > h {
+            (
+                side,
+                (f64::from(h) / f64::from(w) * f64::from(side)).round_ties_even() as u32,
+            )
+        } else {
+            (
+                (f64::from(w) / f64::from(h) * f64::from(side)).round_ties_even() as u32,
+                side,
+            )
+        };
+        let grey = image::Rgb(self.mean.map(|v| (v * 255.0) as u8));
+        let mut canvas = image::RgbImage::from_pixel(side, side, grey);
+        if new_w > 0 && new_h > 0 {
+            let resized = resize_pillow_rgb8(rgb, new_w, new_h, PillowResizeFilter::Bicubic)
+                .expect("positive global view dimensions");
+            if (new_w, new_h) == (side, side) {
+                return resized;
+            }
+            let ox = (f64::from(side - new_w) * 0.5).round_ties_even() as i64;
+            let oy = (f64::from(side - new_h) * 0.5).round_ties_even() as i64;
+            image::imageops::overlay(&mut canvas, &resized, ox, oy);
+        }
+        canvas
+    }
+
     /// Tile an image into the `(cols, rows)` grid of `tile_size` crops.
     fn tiles_of(&self, rgb: &image::RgbImage, cols: i32, rows: i32) -> Vec<image::RgbImage> {
         let (tw, th) = (
             (self.tile_size * cols) as u32,
             (self.tile_size * rows) as u32,
         );
-        let resized = image::imageops::resize(rgb, tw, th, FilterType::CatmullRom);
+        let resized = if self.pillow_resize {
+            resize_pillow_rgb8(rgb, tw, th, PillowResizeFilter::Bicubic)
+                .expect("positive tile grid dimensions")
+        } else {
+            image::imageops::resize(rgb, tw, th, FilterType::CatmullRom)
+        };
         let t = self.tile_size as u32;
         let mut out = Vec::with_capacity((cols * rows) as usize);
         for i in 0..(cols * rows) {
@@ -334,6 +377,23 @@ impl DeepSeekOcrProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_view_matches_pillow_bicubic_and_center_padding() {
+        let image = image::RgbImage::from_fn(5, 3, |x, y| {
+            image::Rgb([if (x + y) % 2 == 0 { 0 } else { 255 }; 3])
+        });
+        let processor = DeepSeekOcrProcessor::unlimited_ocr(&serde_json::json!({
+            "sparse_attention_config": {"training_stage": "dash"}
+        }));
+        let padded = processor.pad_to_square(&image, 8);
+        // PIL.ImageOps.pad(image, (8, 8), color=(127, 127, 127)):
+        // height rounds to 5; the centered offset rounds from 1.5 to 2.
+        assert_eq!(padded.get_pixel(0, 1).0, [127; 3]);
+        assert_eq!(padded.get_pixel(1, 2).0, [112; 3]);
+        assert_eq!(padded.get_pixel(2, 4).0, [3; 3]);
+        assert_eq!(padded.get_pixel(0, 7).0, [127; 3]);
+    }
 
     #[test]
     fn placeholder_counts_match_reference_formula() {

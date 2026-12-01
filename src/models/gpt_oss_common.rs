@@ -74,7 +74,8 @@ fn yarn_get_mscale(scale: f32, mscale: f32) -> f32 {
 /// dimensions, exactly as `GptOssModel` always computed it; without it the
 /// fractional bounds are kept, as `PrivacyFilterRoPE` does upstream.
 ///
-/// Used by: GptOss, OpenAIPrivacyFilter, Ministral3. Not used by the families
+/// Used by: GptOss, OpenAIPrivacyFilter, Ministral3, Unlimited-OCR-2 (frequencies only).
+/// Not used by the families
 /// on the shared RoPE path or by Qwen 3.5: they build their YaRN table with
 /// `rope_utils::yarn_rope_setup`, a second builder that also honors
 /// `truncate` (#3215) and takes the `--yarn-*` knobs. The two agree for the

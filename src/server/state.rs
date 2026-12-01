@@ -1151,14 +1151,30 @@ impl AppState {
     }
 
     /// Whether HTTP request preparation should render a history-boundary
-    /// prompt for snapshot reuse.
+    /// prompt for snapshot reuse or sliding-window block anchoring.
     ///
     /// Before the worker publishes `loaded=true`, the exact capability is not
     /// observable yet. Fail open in that short window so a request queued during
     /// loading cannot miss the first boundary snapshot for a model that needs
-    /// it; after readiness, use the worker-published trait result.
+    /// it; after readiness, use the worker-published trait results.
     pub fn should_render_history_boundary_snapshot(&self) -> bool {
-        !self.model_provider.is_loaded() || self.model_provider.supports_snapshot_reuse()
+        !self.model_provider.is_loaded()
+            || self.model_provider.supports_snapshot_reuse()
+            || self.model_provider.supports_paged_sliding_state()
+    }
+
+    /// History-boundary and system-root rendering mode for HTTP chat
+    /// preparation.
+    pub(crate) fn history_boundary_render(&self) -> super::chat_request::HistoryBoundaryRender {
+        use super::chat_request::HistoryBoundaryRender;
+        if self.model_provider.supports_paged_sliding_state() {
+            HistoryBoundaryRender::SlidingAnchors
+        } else if !self.model_provider.is_loaded() || self.model_provider.supports_snapshot_reuse()
+        {
+            HistoryBoundaryRender::Snapshot
+        } else {
+            HistoryBoundaryRender::Off
+        }
     }
 
     /// b10621 `--prefill-assistant` / `LLAMA_ARG_PREFILL_ASSISTANT` (#1470).

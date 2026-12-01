@@ -213,8 +213,8 @@ fn an_int8_table_builds_int8_mla_caches_and_leaves_kda_state_unchanged() {
 #[test]
 fn batched_int8_decode_matches_single_row_decode() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    let make = || model(Some(KVCacheMode::Int8));
-    crate::models::batched_decode_harness::assert_model_owned_multistep_with_paged_lengths_prepared_b1(
+    let make = || crate::models::pooled_model::Pooled::new(model(Some(KVCacheMode::Int8)));
+    crate::models::batched_decode_harness::assert_model_owned_multistep_allowing_no_ids(
         make,
         &[0, 3, 0, 3],
     );
@@ -227,16 +227,14 @@ fn batched_int8_decode_matches_single_row_decode() {
     mlxcel_core::eval(&m.forward_with_sequence_id(&ids, Some(id), &mut [], None));
     let next = mlxcel_core::from_slice_i32(&[4], &[1, 1]);
     mlxcel_core::eval(&m.forward_with_sequence_id(&next, Some(id), &mut [], None));
-    m.sequence_state
-        .with_sequence_state_ref(id, |caches| {
-            for layer in [1, 3] {
-                let kv = attn_cache(&caches[layer]);
-                assert!(kv.holds_quantized_latent());
-                assert!(!kv.is_paged_backed());
-                assert_eq!(kv.seq_len(), 4);
-            }
-        })
-        .expect("the prepared sequence exists");
+    m.with_layer_state(id, |layers| {
+        for layer in [1, 3] {
+            let kv = layers[layer].as_kv().expect("MLA layer must hold KV cache");
+            assert!(kv.holds_quantized_latent());
+            assert!(!kv.is_paged_backed());
+            assert_eq!(kv.seq_len(), 4);
+        }
+    });
 }
 
 /// Only the MLA indices (1 and 3) of the table decide the cache mode: int8 on

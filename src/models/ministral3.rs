@@ -318,7 +318,7 @@ impl Attention {
         &self,
         x: &MlxArray,
         attn_scale: &[f32],
-        caches: &mut [&mut Cache],
+        caches: &mut [&mut LayerState],
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let b = shape[0];
@@ -339,10 +339,7 @@ impl Attention {
         let k = mlxcel_core::transpose_axes(&k, &[0, 2, 1, 3]);
         let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
 
-        let offsets: Vec<i32> = caches
-            .iter_mut()
-            .map(|c| c.as_interface().offset())
-            .collect();
+        let offsets: Vec<i32> = caches.iter().map(|c| c.offset()).collect();
 
         // Apply RoPE per row (YaRN as in `forward`)
         let (q, k) = if let Some(freqs) = self.rope_freqs.as_ref() {
@@ -561,7 +558,7 @@ impl TransformerBlock {
         &self,
         x: &MlxArray,
         attn_scale: &[f32],
-        caches: &mut [&mut Cache],
+        caches: &mut [&mut LayerState],
     ) -> UniquePtr<MlxArray> {
         // Pre-norm attention
         let normed = self.input_layernorm.forward(x);
@@ -659,29 +656,25 @@ impl CacheInterface for RotatingKVCache {
     }
 }
 
-pub enum Cache {
-    Standard(KVCache),
-    Rotating(RotatingKVCache),
-}
-
-impl Cache {
-    /// Used by: `Ministral3Model::forward_hidden_states` (Ministral 3
-    /// generation, ErnieImage) and the Nemotron-3-Embed bidirectional prefill
-    /// in `crate::models::ministral3_embedding`.
-    pub(crate) fn as_interface(&mut self) -> &mut dyn CacheInterface {
-        match self {
-            Cache::Standard(c) => c,
-            Cache::Rotating(c) => c,
-        }
-    }
-
-    fn visible_len(&self) -> usize {
-        match self {
-            Cache::Standard(c) => c.live_len().max(0) as usize,
-            Cache::Rotating(c) => c.visible_len().max(0) as usize,
-        }
+pub(crate) fn layer_state_as_interface(state: &mut LayerState) -> &mut dyn CacheInterface {
+    match state {
+        LayerState::Kv(c) => c,
+        LayerState::Rotating(c) => c,
+        other => panic!(
+            "Ministral 3 forward over a {} layer: the layer state does not match layer_state_kinds()",
+            other.storage_name()
+        ),
     }
 }
+
+pub(crate) const MINISTRAL3_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec = LayerStateSnapshotSpec {
+    family: "ministral3",
+    label: "Ministral 3",
+    encoding: LayerStateEncoding::Windowed {
+        standard: "standard",
+        rotating: "rotating",
+    },
+};
 
 // Ministral3 Model.
 pub struct Ministral3Model {
@@ -698,15 +691,25 @@ pub struct Ministral3Model {
 }
 
 impl Ministral3Model {
-    fn forward_batched_decode_with_caches(
+    pub(crate) fn layer_kinds(&self) -> Vec<LayerStateKind> {
+        self.layers
+            .iter()
+            .map(|layer| {
+                if layer.use_sliding {
+                    LayerStateKind::sliding(self.sliding_cache_window)
+                } else {
+                    LayerStateKind::Full
+                }
+            })
+            .collect()
+    }
+
+    fn forward_batched_decode_with_state(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Vec<Cache>],
+        caches: &mut [&mut [LayerState]],
     ) -> UniquePtr<MlxArray> {
-        let offsets: Vec<i32> = caches
-            .iter_mut()
-            .map(|row| row[0].as_interface().offset())
-            .collect();
+        let offsets: Vec<i32> = caches.iter().map(|row| row[0].offset()).collect();
         let attn_scale: Vec<f32> = offsets
             .iter()
             .map(|&offset| {
@@ -722,7 +725,8 @@ impl Ministral3Model {
             .collect();
         let mut h = self.embed_tokens.forward(input_ids);
         for (index, layer) in self.layers.iter().enumerate() {
-            let mut rows: Vec<&mut Cache> = caches.iter_mut().map(|row| &mut row[index]).collect();
+            let mut rows: Vec<&mut LayerState> =
+                caches.iter_mut().map(|row| &mut row[index]).collect();
             h = layer.forward_batched_decode(&h, &attn_scale, &mut rows);
         }
         let h = self.norm.forward(&h);
@@ -738,7 +742,7 @@ impl Ministral3Model {
     pub fn forward_with_caches(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Cache],
+        caches: &mut [LayerState],
     ) -> UniquePtr<MlxArray> {
         let h = self.hidden_states_unchecked(input_ids, caches, self.layers.len(), true);
 
@@ -756,7 +760,7 @@ impl Ministral3Model {
     fn last_logits_with_caches(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Cache],
+        caches: &mut [LayerState],
         last_pos: usize,
     ) -> UniquePtr<MlxArray> {
         let h = self.hidden_states_unchecked(input_ids, caches, self.layers.len(), false);
@@ -790,7 +794,7 @@ impl Ministral3Model {
     pub fn forward_hidden_states(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Cache],
+        caches: &mut [LayerState],
         num_layers: Option<usize>,
         final_norm: bool,
     ) -> Result<UniquePtr<MlxArray>, String> {
@@ -815,7 +819,7 @@ impl Ministral3Model {
     fn hidden_states_unchecked(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Cache],
+        caches: &mut [LayerState],
         num_layers: usize,
         final_norm: bool,
     ) -> UniquePtr<MlxArray> {
@@ -824,10 +828,8 @@ impl Ministral3Model {
         let swa_idx = self.layers.iter().position(|l| l.use_sliding);
 
         // Get offsets
-        let fa_offset = caches[fa_idx].as_interface().offset();
-        let swa_offset = swa_idx
-            .map(|idx| caches[idx].as_interface().offset())
-            .unwrap_or(0);
+        let fa_offset = caches[fa_idx].offset();
+        let swa_offset = swa_idx.map(|idx| caches[idx].offset()).unwrap_or(0);
 
         // Embed tokens first so seq_len is derived from h (matching upstream mlx-vlm fix:
         // use h.shape[1] instead of inputs.shape[1] for attn_scale computation, since
@@ -884,7 +886,12 @@ impl Ministral3Model {
             } else {
                 fa_mask.as_ref().map(|m| m.as_ref().unwrap())
             };
-            h = layer.forward(&h, &attn_scale, caches[i].as_interface(), mask);
+            h = layer.forward(
+                &h,
+                &attn_scale,
+                layer_state_as_interface(&mut caches[i]),
+                mask,
+            );
         }
 
         // Final norm
@@ -892,30 +899,24 @@ impl Ministral3Model {
     }
 
     /// Create KV caches for all layers
-    pub fn make_caches(&self) -> Vec<Cache> {
+    pub fn make_caches(&self) -> Vec<LayerState> {
         self.make_caches_with_modes(None)
     }
 
     /// [`Self::make_caches`] with every layer stored in its resolved KV cache
     /// mode; `None` keeps all layers FP16.
-    pub(crate) fn make_caches_with_modes(&self, modes: Option<&KvCacheLayerModes>) -> Vec<Cache> {
-        self.layers
-            .iter()
-            .enumerate()
-            .map(|(layer_idx, layer)| {
-                if layer.use_sliding {
-                    let window = self.sliding_cache_window;
-                    let mode = modes.map_or(KVCacheMode::Fp16, |modes| {
-                        modes.rotating_mode_for_layer(layer_idx, window)
-                    });
-                    Cache::Rotating(RotatingKVCache::new_with_mode(window, mode))
-                } else {
-                    let mode =
-                        modes.map_or(KVCacheMode::Fp16, |modes| modes.mode_for_layer(layer_idx));
-                    Cache::Standard(KVCache::new_with_mode(mode))
-                }
-            })
-            .collect()
+    pub(crate) fn make_caches_with_modes(
+        &self,
+        modes: Option<&KvCacheLayerModes>,
+    ) -> Vec<LayerState> {
+        match modes {
+            Some(modes) => modes.build_layer_state(&self.layer_kinds()),
+            None => self
+                .layer_kinds()
+                .into_iter()
+                .map(|kind| LayerState::new(&kind, KVCacheMode::Fp16))
+                .collect(),
+        }
     }
 
     /// Load model from directory
@@ -1043,69 +1044,42 @@ fn get_weight_copy(weights: &WeightMap, name: &str) -> Result<UniquePtr<MlxArray
 }
 
 // LanguageModel trait implementation.
-use crate::models::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
-use mlxcel_core::cache::LayerStateKind;
-use mlxcel_core::cache::{
-    KVCacheMode, KvAttention, SequenceId, SequenceStateLayout, attend_batched_rows,
+use crate::models::model_owned::{
+    KvCacheLayerModes, forward_scheduler_owned_anonymous_batch, refuse_scheduler_owned_sequence_id,
+    trim_fallback_layer_state, validate_layer_state_forward,
 };
-use mlxcel_core::generate::{BatchedDecodeKind, route_batched_decode_with_ids};
+use mlxcel_core::cache::{
+    KVCacheMode, KvAttention, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
+    LayerStateSnapshotSpec, SequenceId, attend_batched_rows,
+};
+use mlxcel_core::generate::BatchedDecodeKind;
+use std::cell::RefCell;
 
-/// Wrapper for Ministral3Model that implements LanguageModel trait
-/// Uses internal cache management for sliding window attention
+/// Wrapper for Ministral3Model that implements LanguageModel trait.
+/// Per-sequence sliding/full cache state is scheduler-owned (ADR 0010, #3325).
 pub struct Ministral3Wrapper {
     model: Ministral3Model,
-    sequence_state: ModelOwnedSequenceState<Cache>,
+    fallback: RefCell<Vec<LayerState>>,
     kv_cache_layer_modes: KvCacheLayerModes,
 }
 
 impl Ministral3Wrapper {
-    #[cfg(test)]
-    pub(crate) fn sequence_offsets(&self, id: SequenceId) -> Vec<i32> {
-        self.sequence_state
-            .with_sequence_state_ref(id, |caches| {
-                caches
-                    .iter()
-                    .map(|cache| match cache {
-                        Cache::Standard(c) => c.offset,
-                        Cache::Rotating(c) => c.offset,
-                    })
-                    .collect()
-            })
-            .expect("test sequence exists")
-    }
-
-    #[cfg(test)]
-    pub(crate) fn sequence_kv_modes(&self, id: SequenceId) -> Vec<KVCacheMode> {
-        self.sequence_state
-            .with_sequence_state_ref(id, |caches| {
-                caches
-                    .iter()
-                    .map(|cache| match cache {
-                        Cache::Standard(c) => c.mode,
-                        Cache::Rotating(c) => c.mode,
-                    })
-                    .collect()
-            })
-            .expect("test sequence exists")
-    }
-
     pub fn new(model: Ministral3Model) -> Self {
-        let caches = model.make_caches();
+        let fallback = RefCell::new(model.make_caches());
         Self {
             model,
-            sequence_state: ModelOwnedSequenceState::new(caches),
+            fallback,
             kv_cache_layer_modes: KvCacheLayerModes::new(),
         }
     }
 
-    /// Fresh caches in the KV cache modes the server or CLI injected.
-    fn fresh_caches(&self) -> Vec<Cache> {
+    fn fresh_state(&self) -> Vec<LayerState> {
         self.model
             .make_caches_with_modes(Some(&self.kv_cache_layer_modes))
     }
 
     pub fn reset_caches(&self) {
-        self.sequence_state.replace_internal(self.fresh_caches());
+        *self.fallback.borrow_mut() = self.fresh_state();
     }
 }
 
@@ -1116,22 +1090,72 @@ impl mlxcel_core::generate::LanguageModel for Ministral3Wrapper {
         _caches: &mut [mlxcel_core::layers::KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_sequence_state(None, |caches| {
-            self.model.forward_with_caches(input_ids, caches)
-        })
+        let mut state = self.fallback.borrow_mut();
+        self.model.forward_with_caches(input_ids, &mut state)
     }
 
     fn make_caches(&self) -> Vec<mlxcel_core::layers::KVCache> {
-        // Reset internal caches
         self.reset_caches();
-        // Return dummy caches (won't be used - internal caches are used instead)
-        (0..self.model.layers.len())
-            .map(|_| mlxcel_core::layers::KVCache::new())
-            .collect()
+        Vec::new()
     }
 
     fn num_layers(&self) -> usize {
         self.model.layers.len()
+    }
+
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(self.model.layer_kinds())
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(self.fresh_state())
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(MINISTRAL3_LAYER_STATE_SNAPSHOT)
+    }
+
+    fn forward_layer_state(
+        &self,
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape =
+            validate_layer_state_forward("Ministral 3", self.model.layers.len(), request, rows)?;
+        if let [state] = rows {
+            return Ok(match request.last_pos {
+                Some(last_pos) => {
+                    self.model
+                        .last_logits_with_caches(request.input_ids, state, last_pos)
+                }
+                None => self.model.forward_with_caches(request.input_ids, state),
+            });
+        }
+        if shape[1] != 1 || request.mask.is_some() {
+            if request.input_embeddings.is_some() || request.last_pos.is_some() {
+                return Err(
+                    "Ministral 3 forward: a multi-row batch takes token ids and returns every position"
+                        .to_string(),
+                );
+            }
+            let mut result: Option<UniquePtr<MlxArray>> = None;
+            for (row_idx, state) in rows.iter_mut().enumerate() {
+                let input = mlxcel_core::slice(
+                    request.input_ids,
+                    &[row_idx as i32, 0],
+                    &[row_idx as i32 + 1, shape[1]],
+                );
+                let logits = self.model.forward_with_caches(&input, state);
+                result = Some(match result {
+                    Some(acc) => mlxcel_core::concatenate(&acc, &logits, 0),
+                    None => logits,
+                });
+            }
+            return result.ok_or_else(|| "Ministral 3 forward: empty batch".to_string());
+        }
+        Ok(self
+            .model
+            .forward_batched_decode_with_state(request.input_ids, rows))
     }
 
     fn set_kv_cache_layer_modes(&self, modes: Vec<KVCacheMode>) {
@@ -1160,22 +1184,28 @@ impl mlxcel_core::generate::LanguageModel for Ministral3Wrapper {
     fn supports_batching(&self) -> bool {
         true
     }
+
     fn supports_padded_prefill(&self) -> bool {
-        false
+        self.kv_cache_layer_modes
+            .supports_padded_prefill(&self.model.layer_kinds())
     }
+
+    fn trim_state(&self, seq: Option<SequenceId>, excess: i32) -> Result<(), String> {
+        trim_fallback_layer_state("Ministral 3", &self.fallback, seq, excess)
+    }
+
+    fn supports_snapshot_reuse(&self) -> bool {
+        true
+    }
+
+    fn reset_runtime_state(&self) {
+        self.reset_caches();
+    }
+
     fn batched_decode_kind(&self) -> BatchedDecodeKind {
         BatchedDecodeKind::Native
     }
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.model.layers.len())
-    }
-    fn prepare_sequence_state(&self, seq_id: SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, self.fresh_caches());
-    }
-    fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
-    }
+
     fn forward_with_sequence_id(
         &self,
         input_ids: &MlxArray,
@@ -1183,12 +1213,13 @@ impl mlxcel_core::generate::LanguageModel for Ministral3Wrapper {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.fresh_caches(),
-            |caches| self.model.forward_with_caches(input_ids, caches),
-        )
+        if let Some(seq_id) = seq_id {
+            refuse_scheduler_owned_sequence_id("Ministral 3", seq_id);
+        }
+        let mut state = self.fallback.borrow_mut();
+        self.model.forward_with_caches(input_ids, &mut state)
     }
+
     fn last_row_logits(
         &self,
         input_ids: &MlxArray,
@@ -1198,37 +1229,27 @@ impl mlxcel_core::generate::LanguageModel for Ministral3Wrapper {
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
+        if let Some(seq_id) = seq_id {
+            refuse_scheduler_owned_sequence_id("Ministral 3", seq_id);
+        }
         // No embeddings path: decline so the default keeps its behavior.
         if input_embeddings.is_some() {
             return None;
         }
-        Some(self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.fresh_caches(),
-            |caches| {
-                self.model
-                    .last_logits_with_caches(input_ids, caches, last_pos)
-            },
-        ))
+        let mut state = self.fallback.borrow_mut();
+        Some(
+            self.model
+                .last_logits_with_caches(input_ids, &mut state, last_pos),
+        )
     }
-    fn sync_sequence_storage(
-        &self,
-        seq_id: SequenceId,
-        cache_pool: &mut mlxcel_core::cache::CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_existing_sequence_state(seq_id, |caches| {
-                let visible_lens: Vec<_> = caches.iter().map(Cache::visible_len).collect();
-                cache_pool.sync_paged_state_with_lengths(seq_id, &visible_lens)
-            })?
-    }
+
     fn forward_batched(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [&mut [KVCache]],
+        batch_caches: &mut [&mut [KVCache]],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.forward_batched_with_ids(input_ids, None, caches, mask)
+        forward_scheduler_owned_anonymous_batch(self, "Ministral 3", input_ids, batch_caches, mask)
     }
 
     fn forward_batched_with_ids(
@@ -1238,48 +1259,10 @@ impl mlxcel_core::generate::LanguageModel for Ministral3Wrapper {
         batch_caches: &mut [&mut [KVCache]],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input_ids);
-        assert_eq!(
-            shape.len(),
-            2,
-            "ministral3 batched decode expects rank-2 input ids"
-        );
-        assert_eq!(
-            shape[0] as usize,
-            batch_caches.len(),
-            "ministral3 input batch must match cache rows"
-        );
-        if let Some(ids) = seq_ids {
-            assert_eq!(
-                ids.len(),
-                batch_caches.len(),
-                "ministral3 requires one sequence id per row"
-            );
+        if let Some(&seq_id) = seq_ids.and_then(|ids| ids.first()) {
+            refuse_scheduler_owned_sequence_id("Ministral 3", seq_id);
         }
-        route_batched_decode_with_ids(self, input_ids, seq_ids, batch_caches, |batch_caches| {
-            let ids = seq_ids.expect("ministral3 model-owned batched decode requires sequence ids");
-            if shape[1] != 1 || mask.is_some() {
-                self.sequence_state
-                    .validate_sequence_states(ids)
-                    .unwrap_or_else(|err| panic!("ministral3 batched decode: {err}"));
-                let mut outputs = batch_caches.iter_mut().enumerate().map(|(row, caches)| {
-                    let input = mlxcel_core::slice(
-                        input_ids,
-                        &[row as i32, 0],
-                        &[row as i32 + 1, shape[1]],
-                    );
-                    self.forward_with_sequence_id(&input, Some(ids[row]), caches, mask)
-                });
-                let first = outputs.next().expect("nonempty batch");
-                return outputs.fold(first, |out, next| mlxcel_core::concatenate(&out, &next, 0));
-            }
-            self.sequence_state
-                .with_batched_sequence_states(ids, |caches| {
-                    self.model
-                        .forward_batched_decode_with_caches(input_ids, caches)
-                })
-                .unwrap_or_else(|err| panic!("ministral3 batched decode: {err}"))
-        })
+        self.forward_batched(input_ids, batch_caches, mask)
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
@@ -1287,26 +1270,10 @@ impl mlxcel_core::generate::LanguageModel for Ministral3Wrapper {
     }
 }
 
-impl KvAttention for Cache {
-    fn attend(
-        &mut self,
-        q: &MlxArray,
-        k: UniquePtr<MlxArray>,
-        v: UniquePtr<MlxArray>,
-        scale: f32,
-        mask: Option<&MlxArray>,
-    ) -> UniquePtr<MlxArray> {
-        match self {
-            Self::Standard(c) => c.attend(q, k, v, scale, mask),
-            Self::Rotating(c) => c.attend(q, k, v, scale, mask),
-        }
-    }
-}
-
 // The legacy Ministral attention passes its window hint on full layers too.
 // Keep that graph's visible KV span while sharing projections across rows.
 struct DecodeAttentionCache<'a> {
-    cache: &'a mut Cache,
+    cache: &'a mut LayerState,
     window: i32,
 }
 impl KvAttention for DecodeAttentionCache<'_> {
@@ -1318,7 +1285,7 @@ impl KvAttention for DecodeAttentionCache<'_> {
         scale: f32,
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let (k, v) = self.cache.as_interface().update_and_fetch(k, v);
+        let (k, v) = layer_state_as_interface(self.cache).update_and_fetch(k, v);
         mlxcel_core::causal_attention(q, &k, &v, scale, 0.0, self.window)
     }
 }

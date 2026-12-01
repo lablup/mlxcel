@@ -562,6 +562,40 @@ mod tests {
     use super::*;
     use crate::server::types::CompletionPrompt;
 
+    #[test]
+    fn openai_completions_resolve_ignore_eos_over_server_default() {
+        use crate::server::ServerConfig;
+        use crate::server::routes::chat::build_generate_options;
+        use crate::server::types::ChatCompletionRequest;
+        use serde_json::json;
+
+        for (default, requested, expected) in [
+            (false, Some(true), true),
+            (true, Some(false), false),
+            (true, None, true),
+            (false, None, false),
+        ] {
+            let config = ServerConfig {
+                default_ignore_eos: default,
+                ..ServerConfig::default()
+            };
+            let mut completion = json!({"model":"m","prompt":"hi"});
+            let mut chat = json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+            if let Some(value) = requested {
+                completion["ignore_eos"] = json!(value);
+                chat["ignore_eos"] = json!(value);
+            }
+            let completion: CompletionRequest = serde_json::from_value(completion).unwrap();
+            let chat: ChatCompletionRequest = serde_json::from_value(chat).unwrap();
+            for params in [&completion.params, &chat.params] {
+                assert_eq!(
+                    build_generate_options(params, &config, false).ignore_eos,
+                    expected
+                );
+            }
+        }
+    }
+
     // -- XTC (Exclude Top Choices) request validation on /v1/completions --
     //
     // `CompletionRequest` flattens `SamplingParams`, so `xtc_probability` /
