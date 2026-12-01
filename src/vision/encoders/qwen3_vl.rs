@@ -25,7 +25,7 @@
 //! Used by: Qwen3-VL, Qwen3-VL MoE, Qwen3.5 / 3.6 VLM, Qwen3-Omni MoE, Cohere Compass, Qwen3.8-Flash-Next
 //! Reference: https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/models/qwen3_vl/vision.py
 
-use super::qwen2_vl::{VisionRotaryEmbedding, apply_rotary_pos_emb_vision, concat_many};
+use super::qwen2_vl::{VisionRotaryEmbedding, concat_many};
 use mlxcel_core::layers::{LayerNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::GeluActivation;
 use mlxcel_core::weights::WeightMap;
@@ -722,8 +722,8 @@ impl VisionAttention {
         let k = mlxcel_core::squeeze_axis(&k, 0);
         let v = mlxcel_core::squeeze_axis(&v, 0);
 
-        let q = apply_rotary_pos_emb_vision(&q, rotary_pos_emb);
-        let k = apply_rotary_pos_emb_vision(&k, rotary_pos_emb);
+        let q = super::qwen2_vl::apply_rotary_pos_emb_vision(&q, rotary_pos_emb);
+        let k = super::qwen2_vl::apply_rotary_pos_emb_vision(&k, rotary_pos_emb);
 
         let q = mlxcel_core::expand_dims(&mlxcel_core::transpose_axes(&q, &[1, 0, 2]), 0);
         let k = mlxcel_core::expand_dims(&mlxcel_core::transpose_axes(&k, &[1, 0, 2]), 0);
