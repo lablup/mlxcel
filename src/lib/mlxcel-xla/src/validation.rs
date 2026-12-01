@@ -846,6 +846,41 @@ pub(crate) static RWKV7: ArchFixture = ArchFixture {
     ],
 };
 
+/// Kimi-Linear (synthetic tiny, issue #3354): three KDA (per-channel gated delta
+/// rule) layers and one MLA layer, each with a sigmoid-routed 8-expert top-2 MoE.
+/// The checkpoint and MLX-eager oracle live in
+/// `spike/openxla/kimi_linear_reference/`.
+pub(crate) static KIMI_LINEAR: ArchFixture = ArchFixture {
+    arch: "kimi_linear",
+    config_json: include_str!("../assets/kimi_linear/config.json"),
+    packed_experts: false,
+    graphs: &[
+        GraphFixture {
+            kind: GraphKind::Decode { sample: true },
+            golden_name: "decode.mlir",
+            golden: include_str!("../assets/kimi_linear/decode.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: true },
+            golden_name: "prefill.mlir",
+            golden: include_str!("../assets/kimi_linear/prefill.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: false },
+            golden_name: "prefill_logits.mlir",
+            golden: include_str!("../assets/kimi_linear/prefill_logits.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::DecodeRagged {
+                b_max: 4,
+                sample: false,
+            },
+            golden_name: "decode_ragged_logits_b4.mlir",
+            golden: include_str!("../assets/kimi_linear/decode_ragged_logits_b4.mlir"),
+        },
+    ],
+};
+
 pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &NEMOTRON_H,
     &FALCON_H1,
@@ -853,6 +888,7 @@ pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &RECURRENT_GEMMA,
     &JAMBA,
     &RWKV7,
+    &KIMI_LINEAR,
     &LLAMA_3_2_1B,
     &COHERE,
     &COHERE2,

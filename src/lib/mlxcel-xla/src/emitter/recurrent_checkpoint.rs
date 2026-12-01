@@ -278,6 +278,17 @@ impl Config {
             }
             return super::recurrent_gemma_checkpoint::validate_checkpoint(self, &shapes);
         }
+        // Kimi-Linear has its own KDA + MLA + MoE tensor list (issue #3354).
+        // Check it before the generic delta-rule branch below, whose
+        // `validate_delta_checkpoint` rejects every weight scheme other than
+        // Llama / Qwen35 and would otherwise mis-handle a KimiLinear config.
+        if self.weight_scheme == WeightScheme::KimiLinear {
+            let mut shapes = HashMap::new();
+            for file in checkpoint_files(model_dir)? {
+                shapes.extend(header_shapes(&file)?);
+            }
+            return super::kimi_linear_config::validate_checkpoint(self, &shapes);
+        }
         // A GatedDeltaNet hybrid (Qwen3-Next / Qwen3.5) has its own tensor
         // contract (issue #3353).
         if self.delta.is_some() && self.has_recurrent_state() {

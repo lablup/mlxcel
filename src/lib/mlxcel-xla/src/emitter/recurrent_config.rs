@@ -49,6 +49,9 @@ pub enum MixerKind {
     /// gated delta-rule recurrence ([`DeltaConfig`](super::delta::DeltaConfig)),
     /// and a gated RMSNorm, followed by a dense or MoE FFN (issue #3353).
     GatedDelta,
+    /// Kimi-Linear's KDA mixer: the per-channel gated delta rule with its
+    /// short conv and output gate (issue #3354).
+    Kda,
     /// A feed-forward-only block (no token mixer or persistent state).
     None,
 }
@@ -66,6 +69,7 @@ impl MixerKind {
                 | Self::Rwkv7
                 | Self::RgLru
                 | Self::GatedDelta
+                | Self::Kda
         )
     }
 
@@ -87,6 +91,7 @@ impl MixerKind {
             MixerKind::Rwkv7 => "rwkv7",
             MixerKind::RgLru => "recurrent_gemma",
             MixerKind::GatedDelta => "qwen3_next",
+            MixerKind::Kda => "kimi_linear",
             MixerKind::None => "ffn",
         }
     }
@@ -135,6 +140,8 @@ impl Config {
             // Every Qwen3-Next / Qwen3.5 block, delta or attention, ends in a
             // dense or MoE FFN.
             WeightScheme::Qwen35 => li < self.n_layers,
+            // Every Kimi-Linear block, KDA or MLA, ends in a dense or MoE FFN.
+            WeightScheme::KimiLinear => li < self.n_layers,
             _ => {
                 self.layer_mixer(li).has_attention()
                     || self.layer_mixer(li) == MixerKind::GatedDelta
@@ -239,10 +246,13 @@ impl Config {
         if layers == 0 {
             return Vec::new();
         }
-        // A GatedDeltaNet hybrid (Qwen3-Next / Qwen3.5) threads the delta-rule
-        // state first, then its short-conv tail (issue #3353). The two are
-        // independent per layer, so the order is fixed here and mirrored by
-        // `RecurrentLayers`.
+        // A delta-rule hybrid (Qwen3-Next / Qwen3.5 GatedDeltaNet and Kimi-Linear
+        // KDA, issues #3353/#3354) threads the delta-rule state
+        // `[L, Hv, Dk, Dv]` first, then its short-conv tail `[L, K-1, conv_dim]`.
+        // The two are independent per layer, so the order is fixed here and
+        // mirrored by `RecurrentLayers`; `state_dims`/`conv_state_dims` branch on
+        // the gate so the scalar (Qwen3) and per-channel (Kimi) layouts both
+        // match.
         if let Some(delta) = &self.delta {
             return vec![
                 StateTensorSpec {

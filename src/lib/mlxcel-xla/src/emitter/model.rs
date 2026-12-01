@@ -36,7 +36,7 @@
 use super::builder::{Builder, Precision, ProjectionLayout, Ty, Val, precision_from_env};
 use super::config::{
     BcdtNorm, Config, DeepStackConfig, ExpertAct, MoeScoring, MropeLayout, NormStyle, SsmConfig,
-    SsmKind,
+    SsmKind, WeightScheme,
 };
 use super::delta::{self, DeltaConfig};
 use super::delta_model;
@@ -54,6 +54,8 @@ mod recurrent;
 #[path = "model_rwkv7.rs"]
 mod rwkv7;
 use recurrent::RecurrentLayers;
+#[path = "kimi_linear_emit.rs"]
+mod kimi;
 
 /// Canonical finite additive-attention value for a disallowed prefill edge.
 ///
@@ -303,15 +305,28 @@ struct LayerW {
     /// The GatedDeltaNet mixer of a Qwen3-Next / Qwen3.5 delta layer; `None` on
     /// every other layer (issue #3353).
     delta: Option<super::delta_model::DeltaMixerW>,
+    /// The KDA mixer of a Kimi-Linear linear layer (issue #3354). A layer sets at
+    /// most one of `delta` / `kda`, matching its `MixerKind`.
+    kda: Option<kimi::KdaMixerW>,
 }
 
 struct MlaLayerW {
-    q_a: Val,
-    q_a_norm: Val,
-    q_b: Val,
+    /// The small q-lora pair (Youtu-VL's DeepSeek-V3 MLA); `None` for a direct
+    /// q projection (Kimi-Linear, `q_lora_rank = 0`).
+    q_a: Option<Val>,
+    q_a_norm: Option<Val>,
+    q_b: Option<Val>,
+    /// Direct `[n_q*q_head_dim, hidden]` query projection (`q_lora_rank = 0`).
+    q: Option<Val>,
     kv_a: Val,
     kv_a_norm: Val,
-    kv_b: Val,
+    /// Fused latent-to-key/value expansion (Youtu-VL); `None` when the
+    /// checkpoint ships the per-head pair below instead.
+    kv_b: Option<Val>,
+    /// Per-head latent-to-key expansion `[n_q, kv_lora_rank, qk_nope]`.
+    embed_q: Option<Val>,
+    /// Per-head latent-to-value expansion `[n_q, v_head, kv_lora_rank]`.
+    unembed_out: Option<Val>,
     o: Val,
 }
 
@@ -708,6 +723,11 @@ fn take_layer_weights(
     if c.layer_mixer(li) == super::config::MixerKind::Rwkv7 {
         return rwkv7::take_layer_weights(b, decls, idx, c, li);
     }
+    // Kimi-Linear's KDA / MLA blocks take their own mixed weight list (issue
+    // #3354); the ordering there mirrors `weights::push_kimi_layer_specs`.
+    if c.weight_scheme == WeightScheme::KimiLinear {
+        return kimi::take_layer_weights(b, decls, idx, c, li);
+    }
     let h = c.hidden;
     let inter = c.inter;
     let kv = c.n_kv * c.head_dim;
@@ -774,12 +794,15 @@ fn take_layer_weights(
             None,
             None,
             Some(MlaLayerW {
-                q_a,
-                q_a_norm,
-                q_b,
+                q_a: Some(q_a),
+                q_a_norm: Some(q_a_norm),
+                q_b: Some(q_b),
+                q: None,
                 kv_a,
                 kv_a_norm,
-                kv_b,
+                kv_b: Some(kv_b),
+                embed_q: None,
+                unembed_out: None,
                 o,
             }),
         )
@@ -935,6 +958,7 @@ fn take_layer_weights(
         rwkv7: None,
         delta: (c.layer_mixer(li) == super::config::MixerKind::GatedDelta)
             .then(|| delta_model::take_delta_mixer_weights(b, decls, idx, c, li)),
+        kda: None,
     };
     plamo2::offset_layer_norms(b, c, lw)
 }
@@ -2728,6 +2752,39 @@ fn mla_expand_latent(
     (key, value)
 }
 
+/// Expand the cached MLA latent through the per-head `embed_q` / `unembed_out`
+/// pair a Kimi-Linear checkpoint ships directly (issue #3354).
+///
+/// `embed_q` is `[n_q, kv_lora_rank, qk_nope_head_dim]` and `unembed_out` is
+/// `[n_q, v_head_dim, kv_lora_rank]`, both in the checkpoint layout and never
+/// transposed by the loader. The latent is `[S, R]` for the single / prefill
+/// graphs and `[B, S, R]` for the ragged one, so the contraction axis is the
+/// latent's last and each weight's rank axis; the results match
+/// [`mla_expand_latent`]'s output shapes exactly.
+fn mla_split_expand_latent(
+    b: &mut Builder,
+    latent: &Val,
+    embed_q: &Val,
+    unembed_out: &Val,
+    rows: Option<usize>,
+    c: &Config,
+) -> (Val, Val) {
+    let m = c.mla.expect("MLA config");
+    let rank = latent.ty.shape.len();
+    let latent_axis = rank - 1;
+    let lead = &latent.ty.shape[..rank - 1];
+    let mut expand = |weight: &Val, contract: usize, width: usize| {
+        let mut out = lead.to_vec();
+        out.push(c.n_q);
+        out.push(width);
+        b.dot_general(latent, weight, &[], &[], &[latent_axis], &[contract], out)
+    };
+    let _ = rows;
+    let keys = expand(embed_q, 1, m.qk_nope_head_dim);
+    let values = expand(unembed_out, 2, m.v_head_dim);
+    (keys, values)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_mla_attention(
     b: &mut Builder,
@@ -2742,20 +2799,37 @@ fn emit_mla_attention(
 ) -> (Val, Val) {
     let m = c.mla.expect("MLA config");
     let mw = lw.mla.as_ref().expect("MLA layer weights");
+    // The KV cache holds one row per attention layer; a hybrid model's MLA
+    // layer (Kimi-Linear) sits at its compact attention row, not its block
+    // index (issue #3354).
+    let li = c
+        .attn_layer_index(li)
+        .expect("an MLA layer has a KV cache row");
     let hn = arch_norm(b, c, k, layout, x, &lw.in_ln, lw.in_ln_bias.as_ref());
     let rows = match layout {
         AttnLayout::Single { .. } => None,
         AttnLayout::Ragged { bsz, .. } => Some(*bsz),
         AttnLayout::Prefill { lp, .. } => Some(*lp),
     };
-    let q_latent = match rows {
-        None => b.linear_proj(&hn, &mw.q_a),
-        Some(_) => b.linear_seq_proj(&hn, &mw.q_a),
-    };
-    let q_latent = mla_rms_norm(b, &q_latent, &mw.q_a_norm, &k.eps, rows, m.q_lora_rank);
-    let q = match rows {
-        None => b.linear_proj(&q_latent, &mw.q_b),
-        Some(_) => b.linear_seq_proj(&q_latent, &mw.q_b),
+    let q = if let Some(q_w) = mw.q.as_ref() {
+        // Kimi-Linear: a direct `[n_q*q_head_dim, hidden]` query projection.
+        match rows {
+            None => b.linear_proj(&hn, q_w),
+            Some(_) => b.linear_seq_proj(&hn, q_w),
+        }
+    } else {
+        let q_a = mw.q_a.as_ref().expect("MLA q-lora projection");
+        let q_latent = match rows {
+            None => b.linear_proj(&hn, q_a),
+            Some(_) => b.linear_seq_proj(&hn, q_a),
+        };
+        let q_a_norm = mw.q_a_norm.as_ref().expect("MLA q-lora norm");
+        let q_latent = mla_rms_norm(b, &q_latent, q_a_norm, &k.eps, rows, m.q_lora_rank);
+        let q_b = mw.q_b.as_ref().expect("MLA q-lora up projection");
+        match rows {
+            None => b.linear_proj(&q_latent, q_b),
+            Some(_) => b.linear_seq_proj(&q_latent, q_b),
+        }
     };
     let q = match rows {
         None => b.reshape(&q, vec![c.n_q, m.q_head_dim()]),
@@ -2931,7 +3005,16 @@ fn emit_mla_attention(
         AttnLayout::Single { .. } | AttnLayout::Ragged { .. } => c.context_capacity,
         AttnLayout::Prefill { lp, .. } => *lp,
     };
-    let (keys, values) = mla_expand_latent(b, &latent_slab, &mw.kv_b, Some(sequence), c);
+    let (keys, values) = if let (Some(embed_q), Some(unembed_out)) =
+        (mw.embed_q.as_ref(), mw.unembed_out.as_ref())
+    {
+        // Kimi-Linear ships the per-head latent decomposition directly; there is
+        // no fused `kv_b_proj` to split.
+        mla_split_expand_latent(b, &latent_slab, embed_q, unembed_out, Some(sequence), c)
+    } else {
+        let kv_b = mw.kv_b.as_ref().expect("MLA fused latent expansion");
+        mla_expand_latent(b, &latent_slab, kv_b, Some(sequence), c)
+    };
     let scores = match layout {
         AttnLayout::Single { .. } => {
             let keys = b.transpose(&keys, &[1, 0, 2]);
@@ -3224,6 +3307,16 @@ fn emit_transformer_layer(
     }
     if c.layer_mixer(li) == super::config::MixerKind::Plamo2Mamba {
         return plamo2::emit_mamba_block(b, c, k, lw, li, x, layout, state);
+    }
+    if c.layer_mixer(li) == super::config::MixerKind::Kda {
+        // Kimi-Linear KDA layer: `x + mixer(norm(x))`, then a separately normed
+        // (dense or MoE) FFN, exactly like the Jamba Mamba branch above.
+        let hn = arch_norm(b, c, k, layout, x, &lw.in_ln, lw.in_ln_bias.as_ref());
+        let mixed = kimi::emit_kda_mixer(b, c, k, lw, li, &hn, layout, state);
+        let x1 = b.add(x, &mixed);
+        let hn2 = mlp_pre_norm(b, c, k, layout, &x1, lw);
+        let down = emit_ffn_body(b, c, k, layout, &hn2, lw, li);
+        return b.add(&x1, &down);
     }
     if c.layer_mixer(li) == super::config::MixerKind::ParallelMamba2Attention {
         let (hn, attn) = emit_attention(b, c, k, lw, li, x, layout, kcache, vcache);

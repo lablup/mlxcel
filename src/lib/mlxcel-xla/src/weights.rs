@@ -385,6 +385,95 @@ fn push_rglru_layer_specs(out: &mut Vec<WeightSpec>, cfg: &Config, p: &str, quan
     out.push(WeightSpec::Whole(format!("{g}recurrent_param")));
 }
 
+/// One Kimi-Linear layer's tensor list, in exactly the order
+/// `emitter::kimi::take_layer_weights` declares them (issue #3354): the dense
+/// MLP when the layer is dense, the two block norms, then the KDA mixer or the
+/// split per-head MLA projections, then the MLX-converted MoE bank.
+///
+/// The checkpoint is the MLX-converted layout: `A_log` / `dt_bias` are already
+/// flattened, the short convs are `q_conv.conv.weight` / `k_conv` / `v_conv`,
+/// the MLA layer ships `embed_q` / `unembed_out`, and the experts are stacked in
+/// `mlp.switch_mlp.*` with the correction bias at `mlp.e_score_correction_bias`.
+fn push_kimi_layer_specs_for(
+    out: &mut Vec<WeightSpec>,
+    cfg: &Config,
+    p: &str,
+    li: usize,
+    quant: bool,
+) {
+    let s = crate::weight_names::scheme_names(cfg.weight_scheme);
+    let delta = cfg
+        .delta
+        .as_ref()
+        .expect("a Kimi-Linear layer implies a DeltaConfig");
+    let moe_layer = cfg.is_moe_layer(li);
+    if !moe_layer {
+        push_proj(out, format!("{p}{}", s.down), quant);
+        push_proj(out, format!("{p}{}", s.gate), quant);
+    }
+    out.push(WeightSpec::Whole(format!("{p}{}", s.input_layernorm)));
+    out.push(WeightSpec::Whole(format!(
+        "{p}{}",
+        s.post_attention_layernorm
+    )));
+    if !moe_layer {
+        push_proj(out, format!("{p}{}", s.up), quant);
+    }
+    let a = format!("{p}self_attn.");
+    if cfg.layer_mixer(li) == crate::emitter::MixerKind::Kda {
+        for name in ["q_proj", "k_proj", "v_proj"] {
+            push_proj(out, format!("{a}{name}.weight"), quant);
+        }
+        for name in ["q_conv", "k_conv", "v_conv"] {
+            out.push(WeightSpec::Whole(format!("{a}{name}.conv.weight")));
+        }
+        push_proj(out, format!("{a}f_a_proj.weight"), quant);
+        push_proj(out, format!("{a}f_b_proj.weight"), quant);
+        push_proj(out, format!("{a}b_proj.weight"), quant);
+        push_proj(out, format!("{a}g_a_proj.weight"), quant);
+        push_proj(out, format!("{a}g_b_proj.weight"), quant);
+        for name in ["A_log", "dt_bias", "o_norm.weight"] {
+            out.push(WeightSpec::Whole(format!("{a}{name}")));
+        }
+        push_proj(out, format!("{a}o_proj.weight"), quant);
+        let _ = delta;
+    } else {
+        push_proj(out, format!("{a}q_proj.weight"), quant);
+        push_proj(out, format!("{a}kv_a_proj_with_mqa.weight"), quant);
+        for name in [
+            "kv_a_layernorm.weight",
+            "embed_q.weight",
+            "unembed_out.weight",
+        ] {
+            out.push(WeightSpec::Whole(format!("{a}{name}")));
+        }
+        push_proj(out, format!("{a}o_proj.weight"), quant);
+    }
+    if moe_layer {
+        let m = cfg.moe.as_ref().expect("a MoE layer has a MoeConfig");
+        let mp = format!("{p}mlp.");
+        out.push(WeightSpec::Whole(format!("{mp}gate.weight")));
+        out.push(WeightSpec::Whole(format!("{mp}e_score_correction_bias")));
+        let expert = |out: &mut Vec<WeightSpec>, name: String| {
+            if cfg.packed_expert_bank() {
+                push_proj(out, name, true);
+            } else {
+                out.push(WeightSpec::Whole(name));
+            }
+        };
+        expert(out, format!("{mp}switch_mlp.gate_proj.weight"));
+        expert(out, format!("{mp}switch_mlp.up_proj.weight"));
+        expert(out, format!("{mp}switch_mlp.down_proj.weight"));
+        if m.shared.is_some() {
+            // The MLX-converted layout names the shared branch `shared_experts`
+            // (plural) and takes it ungated.
+            for name in ["gate_proj", "up_proj", "down_proj"] {
+                expert(out, format!("{mp}shared_experts.{name}.weight"));
+            }
+        }
+    }
+}
+
 /// [`weight_specs`] with the packed-path decision passed explicitly (so it is
 /// testable without the `MLXCEL_XLA_QUANT` env). `quant` already folds in
 /// [`Config::supports_packed_quant`], so it is `true` only for the standard Llama
@@ -446,6 +535,11 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
         // A recurrent (Mamba2) layer has its own tensor list (issue #3338).
         if cfg.is_ffn_free_ssm_layer(i) {
             push_ssm_layer_specs(&mut out, cfg, &p, quant);
+            continue;
+        }
+        // Kimi-Linear's KDA / MLA blocks take their own mixed list (issue #3354).
+        if cfg.weight_scheme == crate::emitter::WeightScheme::KimiLinear {
+            push_kimi_layer_specs_for(&mut out, cfg, &p, i, quant);
             continue;
         }
         let has_ffn = cfg.layer_has_ffn(i);

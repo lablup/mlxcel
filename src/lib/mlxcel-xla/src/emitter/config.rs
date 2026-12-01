@@ -219,6 +219,12 @@ pub enum WeightScheme {
     /// `model.language_model.*`, with standard per-layer suffixes
     /// (`self_attn.*`, `linear_attn.*`, `mlp.*`; issue #3353).
     Qwen35,
+    /// Kimi-Linear (issue #3354): `model.layers.{i}.self_attn.*` with a KDA
+    /// delta-rule mixer on the linear layers and MLA on the attention layers,
+    /// plus a sigmoid-routed MoE `mlp`. The KDA mixer's tensor list is named by
+    /// `weights::push_kda_layer_specs`; the MLA layer reuses the split per-head
+    /// `embed_q` / `unembed_out` layout.
+    KimiLinear,
 }
 
 /// MLX affine weight quantization (`config.json` `quantization`). The linear /
@@ -835,8 +841,10 @@ pub struct Config {
     /// RWKV7 WKV head count, head width, LoRA ranks and prefill chunk
     /// (`Some` for `model_type = "rwkv7"`, issue #3355).
     pub rwkv7: Option<super::rwkv7_config::Rwkv7Config>,
-    /// Qwen3-Next / Qwen3.5 GatedDeltaNet mixer dimensions (issue #3353); `None`
-    /// for every family without a delta-rule layer.
+    /// Qwen3-Next / Qwen3.5 GatedDeltaNet (issue #3353) or Kimi-Linear KDA
+    /// (issue #3354) delta-rule mixer dimensions; `None` for every family
+    /// without a delta-rule layer. A config never has both `ssm` and `delta`
+    /// set, and the `gate` field selects the scalar or per-channel primitive.
     pub delta: Option<super::delta::DeltaConfig>,
     /// Whether the delta mixer's checkpoint fuses its input projections
     /// (`in_proj_qkvz` / `in_proj_ba`, Qwen3-Next). When false the checkpoint
@@ -1077,6 +1085,7 @@ impl Config {
             Some("exaone") => WeightScheme::Exaone,
             Some("molmo2_text") if is_molmo2 => WeightScheme::Molmo2,
             Some("molmo") => WeightScheme::Molmo,
+            Some("kimi_linear") => WeightScheme::KimiLinear,
             _ => WeightScheme::Llama,
         };
 
@@ -1137,6 +1146,11 @@ impl Config {
         }
         if model_type == Some("recurrent_gemma") {
             return recurrent_gemma_from_json(&v, quantization);
+        }
+        // Kimi-Linear (issue #3354) interleaves KDA delta-rule layers with MLA
+        // attention and a sigmoid-routed MoE; its reader builds all of that.
+        if model_type == Some("kimi_linear") {
+            return super::kimi_linear_config::from_json(&v, quantization);
         }
         // Only the Mamba2 reader understands the quoted `Infinity`/`NaN`
         // spelling. Every reader below would see a string where a number was

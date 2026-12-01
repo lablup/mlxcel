@@ -67,6 +67,7 @@ mod gemma3n_qmv;
 mod gemma3n_schema;
 mod gemma3n_weights;
 mod jamba_config;
+mod kimi_linear_config;
 mod mamba1_config;
 mod model;
 mod moe;
@@ -114,6 +115,8 @@ mod context_tests;
 mod falcon_h1_tests;
 #[cfg(test)]
 mod jamba_tests;
+#[cfg(test)]
+mod kimi_linear_tests;
 #[cfg(test)]
 mod moe_packed_tests;
 #[cfg(test)]

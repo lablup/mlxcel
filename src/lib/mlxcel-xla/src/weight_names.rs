@@ -274,6 +274,32 @@ pub(crate) fn scheme_names(scheme: WeightScheme) -> SchemeNames {
             pre_ff_norm: "unused.pre_ff_norm.weight",
             post_ff_norm: "unused.post_ff_norm.weight",
         },
+        // Kimi-Linear (issue #3354): standard `model.layers.{i}` blocks with the
+        // block norms. The KDA and MLA mixer tensors, and the MLX-converted MoE
+        // bank, are named by `weights::push_kimi_layer_specs`; the attention /
+        // MLP names here are never emitted for this scheme.
+        WeightScheme::KimiLinear => SchemeNames {
+            embed: "model.embed_tokens.weight",
+            final_norm: "model.norm.weight",
+            lm_head: "lm_head.weight",
+            layer_stem: "model.layers.",
+            down: "mlp.down_proj.weight",
+            gate: "mlp.gate_proj.weight",
+            input_layernorm: "input_layernorm.weight",
+            post_attention_layernorm: "post_attention_layernorm.weight",
+            up: "mlp.up_proj.weight",
+            k_proj: "self_attn.k_proj.weight",
+            o_proj: "self_attn.o_proj.weight",
+            q_proj: "self_attn.q_proj.weight",
+            v_proj: "self_attn.v_proj.weight",
+            k_bias: "unused.k_proj.bias",
+            q_bias: "unused.q_proj.bias",
+            v_bias: "unused.v_proj.bias",
+            q_norm: "unused.q_norm.weight",
+            k_norm: "unused.k_norm.weight",
+            pre_ff_norm: "unused.pre_ff_norm.weight",
+            post_ff_norm: "unused.post_ff_norm.weight",
+        },
         // HF Mamba2 (issue #3338). A Mamba2 layer reads only the block norm here
         // (`input_layernorm`); its mixer tensors are named by
         // `weights::push_ssm_layer_specs`. The attention / MLP names are never

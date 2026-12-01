@@ -1,0 +1,16 @@
+rocm_gpu_guard: 2026-12-01T19:06:28+0900 acquired guard lock /tmp/mlxcel-rocm-gpu-guard.lock after 0s
+rocm_gpu_guard: 2026-12-01T19:06:28+0900 holding the lock for: target/release/examples/xla_batch_bench --model models/hf/kimi-linear-tiny --prompts spike/openxla/kimi_linear_reference/prompt_ids.json --device hip --batch 4 --requests 8 --maxcap 24
+model = models/hf/kimi-linear-tiny
+device = hip, slots B_max = 4, requests N = 8, full prompt = 8, buckets = None, eos = []
+  req 0: len 8 cap 12  req 1: len 8 cap 23  req 2: len 8 cap 24  req 3: len 8 cap 17
+  req 4: len 8 cap 24  req 5: len 8 cap 24  req 6: len 8 cap 22  req 7: len 8 cap 24
+
+phase 1 load: reference engine (B_max=4, capacity 256) 0.12 s
+phase 1: captured 8 single-seq references (170 tokens, 1605.15 tok/s sequential baseline, generation only)
+phase 2 load: batch engine (B_max=4, capacity 256) 0.19 s
+
+phase 2: 46 pump steps, 8 requests served, 170 tokens
+throughput: 2115.33 tok/s batched (vs 1605.15 tok/s sequential baseline, 1.3x)
+RESULT: REFERENCE-EXACT PASS (every request matches its single-seq reference)
+BENCH	device=hip	B=4	N=8	tok_s=2115.331	pass=true
+rocm_gpu_guard: 2026-12-01T19:06:29+0900 held command exited 0: releasing /tmp/mlxcel-rocm-gpu-guard.lock

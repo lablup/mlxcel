@@ -83,6 +83,11 @@ pub(super) struct RecurrentLayers {
     pub(super) real_len: Option<Val>,
 }
 
+/// The carried state of one delta-rule layer (Qwen3 GatedDeltaNet or Kimi
+/// KDA): the delta-rule matrix and the short-conv tail. Re-exported so the KDA
+/// emitter shares the single definition with [`MixerLayerState::Delta`].
+pub(super) use delta_model::DeltaLayerState;
+
 impl RecurrentLayers {
     /// No recurrent layer (every attention-only graph).
     pub(super) fn none() -> Self {
@@ -114,7 +119,10 @@ impl RecurrentLayers {
         if tensors.is_empty() || specs.is_empty() {
             return Self::none();
         }
-        // A Qwen3-Next / Qwen3.5 hybrid threads delta state (issue #3353).
+        // A Qwen3-Next / Qwen3.5 hybrid threads delta state (issue #3353); so
+        // does Kimi-Linear KDA (issue #3354). Both carry `[Hv,Dk,Dv]` plus a
+        // `[K-1,conv_dim]` short-conv tail, and `state_dims`/`conv_state_dims`
+        // size them for either gate.
         if let Some(delta) = &c.delta {
             let [s_all, conv_all] = tensors else {
                 panic!("a delta config threads exactly two state tensors");
@@ -328,6 +336,24 @@ impl RecurrentLayers {
         }
         vec![state_all, conv_all]
     }
+
+    /// The delta-rule state row of recurrent layer ordinal `s` (Qwen3
+    /// GatedDeltaNet or Kimi KDA, issues #3353/#3354).
+    pub(super) fn delta_state(&self, s: usize) -> &DeltaLayerState {
+        delta_state(&self.layers[s])
+    }
+
+    /// Replace the delta-rule state row of recurrent layer ordinal `s`.
+    pub(super) fn set_delta_state(&mut self, s: usize, state: DeltaLayerState) {
+        self.layers[s] = MixerLayerState::Delta(state);
+    }
+
+    /// The prefill's `real_len`, or a panic in a decode graph.
+    pub(super) fn prefill_real_len(&self) -> &Val {
+        self.real_len
+            .as_ref()
+            .expect("the prefill threads real_len to its recurrent layers")
+    }
 }
 
 /// Take one recurrent layer's weights in the exact order
@@ -372,6 +398,7 @@ pub(super) fn take_ssm_layer_weights(
         ssm: Some(mixer),
         rwkv7: None,
         delta: None,
+        kda: None,
     }
 }
 
