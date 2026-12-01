@@ -501,3 +501,38 @@ fn prefill_c_entry_points_reject_out_of_range_positions() {
         "a valid M-RoPE slot prefill must return one row of logits"
     );
 }
+
+#[path = "common/xla_fault_isolation.rs"]
+mod fault_isolation;
+
+#[test]
+#[ignore = "requires the pinned IREE runtime and compiler"]
+fn dense_batch_isolates_request_failures() {
+    let model = create_tiny_model();
+    fault_isolation::check_fault_isolation(model.path(), &device(), CAPACITY);
+}
+
+#[test]
+#[ignore = "requires the pinned IREE runtime and compiler"]
+fn dense_consecutive_decode_failure_breaker_resets_after_success() {
+    let model = create_tiny_model();
+    let mut engine =
+        XlaBatchEngine::load_with_context_capacity(model.path(), 4, &device(), CAPACITY)
+            .expect("batch engine");
+    engine.set_eos_token_ids(Vec::new());
+    // Two failures, one successful decode, and two more failures are recoverable.
+    for rc in [1, 1, 0, 1, 1] {
+        let id = engine.submit(&[2, 4], 2, SampleParams::greedy()).unwrap();
+        engine.test_engine_mut().test_set_decode_failure(rc);
+        let events = engine
+            .pump()
+            .expect("below the consecutive failure threshold");
+        match events.last().unwrap() {
+            mlxcel_xla::EngineEvent::Failed { req_id, .. } if rc == 1 => assert_eq!(*req_id, id),
+            mlxcel_xla::EngineEvent::Finished { req_id, .. } if rc == 0 => assert_eq!(*req_id, id),
+            event => panic!("unexpected terminal event for status {rc}: {event:?}"),
+        }
+    }
+    engine.submit(&[2, 4], 2, SampleParams::greedy()).unwrap();
+    assert!(engine.pump().unwrap_err().ends_with("(status 1)"));
+}
