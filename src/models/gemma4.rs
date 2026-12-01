@@ -46,7 +46,7 @@ use crate::models::speculative_exactness_diag as probe_trace;
 use crate::models::switch_layers::{SwitchLinear, gather_sort};
 use mlxcel_core::cache::{
     KVCacheMode, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
-    LayerStateSnapshotSpec, SequenceId,
+    LayerStateSnapshotSpec, PagedSlidingKVCache, SequenceId,
 };
 use mlxcel_core::generate::LanguageModel;
 #[cfg(test)]
@@ -1357,6 +1357,24 @@ pub(crate) trait CacheInterface {
         keys: UniquePtr<MlxArray>,
         values: UniquePtr<MlxArray>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>);
+    /// Whether single-token unmasked decode should run through
+    /// [`Self::attend_single_decode`] instead of gathering the full cache via
+    /// [`Self::update_and_fetch`]. True for pool-backed layers (issue #3256).
+    fn prefers_fused_single_decode(&self) -> bool {
+        false
+    }
+    /// Append one token and attend directly on the pool-backed cache without
+    /// materializing the full window (issue #3256).
+    fn attend_single_decode(
+        &mut self,
+        q: &MlxArray,
+        keys: UniquePtr<MlxArray>,
+        values: UniquePtr<MlxArray>,
+        scale: f32,
+    ) -> UniquePtr<MlxArray> {
+        let (k, v) = self.update_and_fetch(keys, values);
+        mlxcel_core::layers::attention(q, &k, &v, scale, None, 0.0, 0)
+    }
 }
 
 impl CacheInterface for KVCache {
@@ -1374,6 +1392,54 @@ impl CacheInterface for KVCache {
         values: UniquePtr<MlxArray>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         self.update_and_fetch(keys, values)
+    }
+
+    fn prefers_fused_single_decode(&self) -> bool {
+        self.is_paged_backed()
+    }
+
+    fn attend_single_decode(
+        &mut self,
+        q: &MlxArray,
+        keys: UniquePtr<MlxArray>,
+        values: UniquePtr<MlxArray>,
+        scale: f32,
+    ) -> UniquePtr<MlxArray> {
+        self.attend_gathered(q, keys, values, scale, None)
+    }
+}
+
+/// A window-bounded paged sliding layer (issue #3256): the ring's contract on
+/// pool blocks.
+impl CacheInterface for PagedSlidingKVCache {
+    fn offset(&self) -> i32 {
+        PagedSlidingKVCache::offset(self)
+    }
+
+    fn set_offset(&mut self, offset: i32) {
+        self.kv_mut().offset = offset;
+    }
+
+    fn update_and_fetch(
+        &mut self,
+        keys: UniquePtr<MlxArray>,
+        values: UniquePtr<MlxArray>,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        PagedSlidingKVCache::update_and_fetch(self, keys, values)
+    }
+
+    fn prefers_fused_single_decode(&self) -> bool {
+        true
+    }
+
+    fn attend_single_decode(
+        &mut self,
+        q: &MlxArray,
+        keys: UniquePtr<MlxArray>,
+        values: UniquePtr<MlxArray>,
+        scale: f32,
+    ) -> UniquePtr<MlxArray> {
+        PagedSlidingKVCache::attend(self, q, keys, values, scale, None)
     }
 }
 
@@ -1451,8 +1517,23 @@ pub(crate) trait Gemma4LayerCache {
     fn offset_for_type(&self, layer_type: &str) -> Option<i32>;
     /// Live-window length if this layer holds storage of `layer_type`.
     fn live_len_for_type(&self, layer_type: &str) -> Option<i32>;
-    /// The sliding ring, `None` on a global or `Empty` layer.
+    /// The sliding ring, `None` on a global, paged-sliding, or `Empty` layer.
     fn as_rotating(&self) -> Option<&RotatingKVCache>;
+    /// Whole-batch attention over `caches` when the storage supports it
+    /// (pool-backed `LayerState` rows take the fused paged decode kernel,
+    /// issue #3256). Returns `None` to fall back to the per-row loop.
+    fn attend_batch(
+        _q: &MlxArray,
+        _keys: &MlxArray,
+        _values: &MlxArray,
+        _caches: &mut [&mut Self],
+        _scale: f32,
+    ) -> Option<UniquePtr<MlxArray>>
+    where
+        Self: Sized,
+    {
+        None
+    }
 }
 
 /// Tensor-name and error-message vocabulary Gemma 4 hands to the shared
@@ -1509,6 +1590,7 @@ impl Gemma4LayerCache for LayerState {
         match self {
             LayerState::Kv(c) => Some(c),
             LayerState::Rotating(c) => Some(c),
+            LayerState::PagedSliding(c) => Some(c),
             LayerState::Empty => None,
             other => panic!(
                 "Gemma 4 forward over a {} layer: the layer state does not match layer_state_kinds()",
@@ -1529,6 +1611,7 @@ impl Gemma4LayerCache for LayerState {
         match (layer_type, self) {
             ("full_attention", LayerState::Kv(c)) => Some(c.offset),
             ("sliding_attention", LayerState::Rotating(c)) => Some(c.offset),
+            ("sliding_attention", LayerState::PagedSliding(c)) => Some(c.offset()),
             _ => None,
         }
     }
@@ -1537,12 +1620,23 @@ impl Gemma4LayerCache for LayerState {
         match (layer_type, self) {
             ("full_attention", LayerState::Kv(c)) => Some(c.live_len()),
             ("sliding_attention", LayerState::Rotating(c)) => Some(c.visible_len()),
+            ("sliding_attention", LayerState::PagedSliding(c)) => Some(c.live_len()),
             _ => None,
         }
     }
 
     fn as_rotating(&self) -> Option<&RotatingKVCache> {
         LayerState::as_rotating(self)
+    }
+
+    fn attend_batch(
+        q: &MlxArray,
+        keys: &MlxArray,
+        values: &MlxArray,
+        caches: &mut [&mut Self],
+        scale: f32,
+    ) -> Option<UniquePtr<MlxArray>> {
+        Some(LayerState::attend_batched(q, keys, values, caches, scale))
     }
 }
 
@@ -2366,16 +2460,18 @@ impl Attention {
             return (self.project_output(&attn_out, b, l), None);
         }
 
-        let (keys, values) = self.project_kv(
-            x,
-            b,
-            l,
-            offset,
-            cache,
-            rope_offsets,
-            tree_positions,
-            row_rope,
-        );
+        let (new_keys, new_values) =
+            self.project_kv_tensors(x, b, l, offset, rope_offsets, tree_positions, row_rope);
+        if l == 1
+            && mask.is_none()
+            && !mtp_verify
+            && !self.store_full_length_kv
+            && cache.prefers_fused_single_decode()
+        {
+            let attn_out = cache.attend_single_decode(&queries, new_keys, new_values, self.scale);
+            return (self.project_output(&attn_out, b, l), None);
+        }
+        let (keys, values) = cache.update_and_fetch(new_keys, new_values);
         let attn_out = self.attend(&queries, &keys, &values, mask, mtp_verify, ring_cursor);
         let stored = if self.store_full_length_kv {
             Some((keys, values))
@@ -2461,13 +2557,12 @@ impl Attention {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn project_kv(
+    fn project_kv_tensors(
         &self,
         x: &MlxArray,
         b: i32,
         l: i32,
         offset: i32,
-        cache: &mut dyn CacheInterface,
         rope_offsets: Option<&[i32]>,
         tree_positions: Option<&[i32]>,
         row_rope: bool,
@@ -2589,7 +2684,7 @@ impl Attention {
         let values = self.v_norm.forward(&values);
         let values = mlxcel_core::transpose_axes(&values, &[0, 2, 1, 3]);
 
-        cache.update_and_fetch(keys, values)
+        (keys, values)
     }
 
     /// DiffusionGemma canvas (decoder-mode) attention (issue #217, additive
@@ -5982,6 +6077,9 @@ pub struct Gemma4Wrapper {
     /// CLI MTP and benchmarks), which no pool entry backs.
     fallback: RefCell<Vec<LayerState>>,
     kv_cache_layer_modes: KvCacheLayerModes,
+    /// Whether an FP16 scheduler sequence is stored as paged blocks (issue
+    /// #3256). Off only in tests that drive the ring snapshot path.
+    paged_sliding: bool,
 }
 
 impl Gemma4Wrapper {
@@ -5992,7 +6090,16 @@ impl Gemma4Wrapper {
             model,
             fallback,
             kv_cache_layer_modes,
+            paged_sliding: true,
         }
+    }
+
+    /// Keep FP16 scheduler sequences on the ring storage and its snapshot
+    /// path, as quantized ones are. Used by the snapshot tests.
+    #[cfg(test)]
+    pub(crate) fn without_paged_sliding(mut self) -> Self {
+        self.paged_sliding = false;
+        self
     }
 
     /// What layer `layer_idx` keeps: `None` for E-series KV-shared layers,
@@ -6890,6 +6997,9 @@ impl Gemma4Wrapper {
                         LayerState::Rotating(cache) => {
                             cache.trim(trim);
                         }
+                        LayerState::PagedSliding(cache) => {
+                            cache.rewind(trim)?;
+                        }
                         LayerState::Empty => {}
                         other => {
                             return Err(format!(
@@ -7335,9 +7445,21 @@ impl LanguageModel for Gemma4Wrapper {
     /// Snapshots are taken, restored, truncated and checkpointed by the
     /// prompt cache's generic code over the sequence's layer state
     /// (`server::prompt_cache::state_snapshot`), under
-    /// [`Self::layer_state_snapshot_spec`].
+    /// [`Self::layer_state_snapshot_spec`]. Only a quantized configuration
+    /// uses them: an FP16 sequence lives in paged blocks and is reused as a
+    /// paged prompt-cache entry (issue #3256).
     fn supports_snapshot_reuse(&self) -> bool {
-        true
+        !self.supports_paged_sliding_state()
+    }
+
+    /// Every non-KV-shared layer FP16: full layers pool-backed, sliding layers
+    /// window-bounded paged blocks, and KV-shared layers empty (issue #3256).
+    fn supports_paged_sliding_state(&self) -> bool {
+        self.paged_sliding
+            && (0..self.model.text_model.layers.len()).all(|layer_idx| {
+                self.model.text_model.config.is_kv_shared_layer(layer_idx)
+                    || self.kv_cache_layer_modes.mode_for_layer(layer_idx) == KVCacheMode::Fp16
+            })
     }
 
     fn num_layers(&self) -> usize {
@@ -8982,6 +9104,9 @@ mod quant_override_diagnostics_tests {
     }
 }
 
+#[cfg(test)]
+#[path = "gemma4_paged_sliding_tests.rs"]
+mod gemma4_paged_sliding_tests;
 #[cfg(test)]
 #[path = "gemma4_stage_tests.rs"]
 pub(crate) mod gemma4_stage_tests;

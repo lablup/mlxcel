@@ -57,6 +57,12 @@ pub(crate) fn build_synthetic_kv_shared_wrapper() -> super::Gemma4Wrapper {
     kv_shared_tail_trim::build_wrapper()
 }
 
+/// Like [`build_synthetic_kv_shared_wrapper`] with a caller-selected sliding
+/// window (e.g., 32 for the paged sliding-window prompt-cache tests, #3256).
+pub(crate) fn build_synthetic_kv_shared_wrapper_with_window(window: usize) -> super::Gemma4Wrapper {
+    kv_shared_tail_trim::build_wrapper_with_window(window)
+}
+
 /// Tiny weights with 31B capability metadata, for dispatch-only tests.
 /// Never run inference through this fixture: its dimensions intentionally
 /// describe the production capability without allocating production weights.
@@ -1463,7 +1469,7 @@ mod snapshot_prompt_cache {
     fn gemma4_snapshot_reuse_restores_decode_logits() {
         use crate::models::pooled_model::Pooled;
 
-        let source = Pooled::new(super::build_synthetic_wrapper());
+        let source = Pooled::new(super::build_synthetic_wrapper().without_paged_sliding());
         assert!(source.supports_snapshot_reuse());
         let seq_a = SequenceId::from_raw(910);
         source.prepare_sequence_state(seq_a);
@@ -1473,7 +1479,7 @@ mod snapshot_prompt_cache {
             .snapshot_sequence_state(seq_a, 3)
             .expect("Gemma 4 wrapper must donate a non-empty snapshot");
 
-        let restored = Pooled::new(super::build_synthetic_wrapper());
+        let restored = Pooled::new(super::build_synthetic_wrapper().without_paged_sliding());
         let seq_b = SequenceId::from_raw(911);
         restored.prepare_sequence_state(seq_b);
         restored
@@ -1518,14 +1524,16 @@ mod snapshot_prompt_cache {
     fn gemma31b_buffered_mtp_cache_cannot_donate_prompt_snapshot() {
         use crate::models::pooled_model::Pooled;
 
-        let source = Pooled::new(super::build_synthetic_wrapper());
+        let source = Pooled::new(super::build_synthetic_wrapper().without_paged_sliding());
         let seq = SequenceId::from_raw(919);
         prefill(&source, seq, &[1, 2, 3, 4, 5]);
         let snapshot = source.snapshot_sequence_state(seq, 5).unwrap();
 
         // Populate the dispatch-only geometry fixture from a valid tiny-model
         // snapshot. No forward call uses its synthetic head configuration.
-        let wrapper = Pooled::new(super::build_synthetic_wrapper_for_linear_mtp_only());
+        let wrapper = Pooled::new(
+            super::build_synthetic_wrapper_for_linear_mtp_only().without_paged_sliding(),
+        );
         wrapper.restore_sequence_state(seq, &snapshot).unwrap();
         assert!(wrapper.mtp_requires_linear_singleton());
         assert!(wrapper.snapshot_sequence_state(seq, 5).is_some());
@@ -1542,7 +1550,9 @@ mod snapshot_prompt_cache {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma4_reports_truncatable_only_while_the_sliding_layer_is_unwrapped() {
-        let wrapper = crate::models::pooled_model::Pooled::new(super::build_synthetic_wrapper());
+        let wrapper = crate::models::pooled_model::Pooled::new(
+            super::build_synthetic_wrapper().without_paged_sliding(),
+        );
 
         let unwrapped = SequenceId::from_raw(920);
         prefill(&wrapper, unwrapped, &[1, 2, 3, 4, 5]);
@@ -1637,21 +1647,21 @@ mod snapshot_prompt_cache {
         // to N tokens must decode identically to having only ever prefilled
         // those N tokens. Anything less makes the optimization a correctness
         // bug that only shows up as degraded output.
-        let source = Pooled::new(super::build_synthetic_wrapper());
+        let source = Pooled::new(super::build_synthetic_wrapper().without_paged_sliding());
         let seq_full = SequenceId::from_raw(940);
         prefill(&source, seq_full, &[1, 2, 3, 4, 5]);
         let snap = source
             .snapshot_sequence_state(seq_full, 5)
             .expect("snapshot");
 
-        let adopted = Pooled::new(super::build_synthetic_wrapper());
+        let adopted = Pooled::new(super::build_synthetic_wrapper().without_paged_sliding());
         let seq_adopted = SequenceId::from_raw(941);
         adopted.prepare_sequence_state(seq_adopted);
         adopted
             .restore_sequence_state_truncated(seq_adopted, &snap, 3)
             .expect("truncating restore must succeed for an unwrapped ring");
 
-        let control = Pooled::new(super::build_synthetic_wrapper());
+        let control = Pooled::new(super::build_synthetic_wrapper().without_paged_sliding());
         let seq_control = SequenceId::from_raw(942);
         prefill(&control, seq_control, &[1, 2, 3]);
 
@@ -2023,7 +2033,7 @@ mod kv_shared_tail_trim {
     const PER_LAYER: i32 = 2;
     const LAYERS: usize = 4;
 
-    fn args() -> ModelArgs {
+    fn args_with_window(window: usize) -> ModelArgs {
         let mut rope_parameters: HashMap<String, Gemma4RopeParameters> = HashMap::new();
         rope_parameters.insert(
             "sliding_attention".to_string(),
@@ -2060,7 +2070,7 @@ mod kv_shared_tail_trim {
                 "hidden_size_per_layer_input": PER_LAYER,
                 "rope_traditional": false,
                 "rope_parameters": rope_parameters,
-                "sliding_window": 8,
+                "sliding_window": window,
                 "sliding_window_pattern": 2,
                 "max_position_embeddings": 4096,
                 "attention_k_eq_v": false,
@@ -2257,12 +2267,21 @@ mod kv_shared_tail_trim {
         weights
     }
 
+    fn build_model_with_window(window: usize) -> Gemma4Model {
+        Gemma4Model::from_weights(&weights(), &args_with_window(window))
+            .expect("kv-shared tail fixture must load")
+    }
+
     fn build_model() -> Gemma4Model {
-        Gemma4Model::from_weights(&weights(), &args()).expect("kv-shared tail fixture must load")
+        build_model_with_window(8)
     }
 
     pub(super) fn build_wrapper() -> Gemma4Wrapper {
         Gemma4Wrapper::new(build_model())
+    }
+
+    pub(super) fn build_wrapper_with_window(window: usize) -> Gemma4Wrapper {
+        Gemma4Wrapper::new(build_model_with_window(window))
     }
 
     fn array_to_vec_f32(arr: &mlxcel_core::MlxArray) -> Vec<f32> {
@@ -2813,11 +2832,15 @@ mod gemma4_layer_state_tests {
                 LayerState::Empty,
             ]
         ));
-        assert!(model.supports_snapshot_reuse());
+        assert!(model.supports_paged_sliding_state());
+        assert!(!model.supports_snapshot_reuse());
         assert_eq!(
             model.layer_state_snapshot_spec().map(|spec| spec.family),
             Some("gemma4")
         );
+        let ring_model = model.without_paged_sliding();
+        assert!(!ring_model.supports_paged_sliding_state());
+        assert!(ring_model.supports_snapshot_reuse());
     }
 
     #[test]
@@ -2847,7 +2870,7 @@ mod gemma4_layer_state_tests {
     }
 
     fn round_trip(case: u64, prompt_len: i32, partition: &[usize]) -> ModelStateSnapshot {
-        let model = Pooled::new(build_synthetic_kv_shared_wrapper());
+        let model = Pooled::new(build_synthetic_kv_shared_wrapper().without_paged_sliding());
         let prompt = ids(0..prompt_len);
         let (source, cold, restored) = (
             SequenceId::from_raw(SEQ_BASE + case * 10 + 1),
@@ -2886,7 +2909,7 @@ mod gemma4_layer_state_tests {
     fn an_unwrapped_ring_round_trips_bit_exact() {
         let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let snapshot = round_trip(1, 6, &[4, 2]);
-        let model = Pooled::new(build_synthetic_kv_shared_wrapper());
+        let model = Pooled::new(build_synthetic_kv_shared_wrapper().without_paged_sliding());
         assert!(model.snapshot_truncatable_to(&snapshot, 4));
         assert!(model.state_checkpoint_from_snapshot(&snapshot).is_none());
     }
@@ -2895,7 +2918,7 @@ mod gemma4_layer_state_tests {
     fn a_wrapped_ring_round_trips_bit_exact() {
         let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let snapshot = round_trip(2, 16, &[10, 6]);
-        let model = Pooled::new(build_synthetic_kv_shared_wrapper());
+        let model = Pooled::new(build_synthetic_kv_shared_wrapper().without_paged_sliding());
         assert!(!model.snapshot_truncatable_to(&snapshot, 10));
         let checkpoint = model
             .state_checkpoint_from_snapshot(&snapshot)
@@ -2926,7 +2949,7 @@ mod gemma4_layer_state_tests {
     fn a_snapshot_has_the_tensors_the_model_owned_path_wrote() {
         let _guard = crate::models::embedding_test_support::mlx_test_guard();
         for (case, partition) in [(0u64, &[6usize][..]), (1, &[10, 6][..])] {
-            let model = Pooled::new(build_synthetic_kv_shared_wrapper());
+            let model = Pooled::new(build_synthetic_kv_shared_wrapper().without_paged_sliding());
             let len: usize = partition.iter().sum();
             let prompt = ids(0..len as i32);
             let seq = SequenceId::from_raw(SEQ_BASE + 50 + case);

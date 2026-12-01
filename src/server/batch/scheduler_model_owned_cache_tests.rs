@@ -828,7 +828,7 @@ fn assert_paged_override_completes_and_reuses_snapshot(model: LoadedModel) {
 fn gemma4_scheduler_under_paged_decode_override_completes_and_reuses_snapshot() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_paged_override_completes_and_reuses_snapshot(LoadedModel::Gemma4(
-        crate::models::gemma4_tests::build_synthetic_kv_shared_wrapper(),
+        crate::models::gemma4_tests::build_synthetic_kv_shared_wrapper().without_paged_sliding(),
     ));
 }
 

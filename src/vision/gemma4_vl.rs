@@ -724,6 +724,10 @@ impl LanguageModel for Gemma4VLModel {
         mlxcel_core::generate::LanguageModel::supports_snapshot_reuse(&self.text_model)
     }
 
+    fn supports_paged_sliding_state(&self) -> bool {
+        mlxcel_core::generate::LanguageModel::supports_paged_sliding_state(&self.text_model)
+    }
+
     fn snapshot_sequence_state(
         &self,
         seq_id: SequenceId,
