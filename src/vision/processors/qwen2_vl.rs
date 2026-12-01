@@ -511,7 +511,11 @@ impl Qwen2VLProcessor {
         Ok((pixel_values, grid_thw))
     }
 
-    fn normalize_resized_frame(
+    /// Normalize one already-resized frame into channel-planar `[3 * h * w]`.
+    ///
+    /// Shared with the LFM3-VL video processor so both families resize,
+    /// rescale and normalize identically.
+    pub(crate) fn normalize_resized_frame(
         &self,
         image: &DynamicImage,
         target_h: u32,

@@ -1633,12 +1633,32 @@ pub fn load_video_source_frames_at<F>(
 where
     F: FnOnce(usize) -> Result<Vec<usize>, VideoError>,
 {
+    load_video_source_frames_at_with_fps(source, limits, max_decoded_bytes, |total, _fps| {
+        sampler(total)
+    })
+}
+
+/// [`load_video_source_frames_at`] variant whose sampler also sees the probed
+/// source frame rate.
+///
+/// LFM3-VL's sampling rule (`count = int(total / source_fps * target_fps)`)
+/// needs the source rate in the same step that picks the indices, which the
+/// total-only form cannot express. Clef keeps using the total-only form.
+pub fn load_video_source_frames_at_with_fps<F>(
+    source: &VideoSource,
+    limits: &VideoLimits,
+    max_decoded_bytes: Option<usize>,
+    sampler: F,
+) -> Result<SampledVideo, VideoError>
+where
+    F: FnOnce(usize, f64) -> Result<Vec<usize>, VideoError>,
+{
     if !ffmpeg_available() {
         return Err(VideoError::FfmpegMissing);
     }
     let canonical = source.canonical_path().to_path_buf();
     let meta = probe_video(source, limits)?;
-    let mut indices = sampler(meta.total_frames)?;
+    let mut indices = sampler(meta.total_frames, meta.fps)?;
     if indices.is_empty()
         || indices.windows(2).any(|pair| pair[0] > pair[1])
         || indices

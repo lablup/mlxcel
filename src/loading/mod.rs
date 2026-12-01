@@ -98,6 +98,7 @@ pub(crate) use self::vlm::load_qwen3_vl;
 // LiquidAI d1 decisions (`src/decision/d1.rs`) run on the LFM2-VL stack
 // unchanged and only replace the head with an answer-slot readout.
 pub(crate) use self::vlm::load_lfm2_vl;
+pub(crate) use self::vlm::load_lfm3_vl;
 // Clef decisions (`src/decision/clef.rs`) run on the Qwen3.5 VLM stack
 // unchanged and only add a joint schema head over its post-norm hidden.
 pub(crate) use self::vlm::load_qwen3_5_vlm;
@@ -483,6 +484,7 @@ fn try_load_vlm_model_from_dir(
         ModelType::SmolVLM => Some(load_smolvlm_vlm(model_path)?),
         ModelType::Idefics2 => Some(load_idefics2_vlm(model_path)?),
         ModelType::Lfm2VL => Some(load_lfm2_vl(model_path)?),
+        ModelType::Lfm3VL => Some(load_lfm3_vl(model_path)?),
         ModelType::Plamo2VLM => Some(load_plamo2_vl(model_path)?),
         _ => None,
     })

@@ -811,3 +811,15 @@ The LFM3 text backbone in src/models/lfm3.rs derives from mlx-vlm
 module, adapted from the LFM3 checkpoint reference implementation,
 Copyright 2026 The HuggingFace Team, licensed under the Apache License,
 Version 2.0 (mlx_vlm/models/lfm3/LICENSE).
+
+LFM3-VL
+-------
+
+The LFM3-VL vision tower, projector and image/video processor in
+src/vision/encoders/lfm3_vl.rs, src/vision/connectors/lfm3_vl.rs and
+src/vision/processors/lfm3_vl.rs derive from mlx-vlm
+(https://github.com/Blaizzy/mlx-vlm, MIT project license) and its
+lfm3_vl module (mlx_vlm/models/lfm3_vl), adapted from the LFM3-VL
+checkpoint reference implementation, Copyright 2026 The HuggingFace
+Team, licensed under the Apache License, Version 2.0
+(mlx_vlm/models/lfm3/LICENSE).

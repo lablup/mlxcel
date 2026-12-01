@@ -3353,6 +3353,19 @@ fn prepare_request_video_embeddings(
         return prepare_kimi_vl_video_embeddings(kimi, prompt_tokens, images, videos, video_knobs);
     }
 
+    // LFM3-VL: pre-sampled frames with the reference's own count rule and
+    // per-temporal-group timestamp markers (issue #3208).
+    if let LoadedModel::Lfm3VL(lfm3) = model {
+        return prepare_lfm3_vl_video_embeddings(
+            lfm3,
+            tokenizer,
+            prompt_tokens,
+            images,
+            videos,
+            video_knobs,
+        );
+    }
+
     // Qwen-VL video path (issue #1166): shared image/video patchifier,
     // prompt-order placeholder expansion, and exact scatter cardinality.
     if let Some(qwen) = crate::vlm_runtime::qwen_video_runtime(model) {
@@ -3869,6 +3882,145 @@ fn qwen_vl_embeddings_from_sampled_videos(
     )?;
 
     Ok(embeddings)
+}
+
+/// Decode and prepare an LFM3-VL request that carries one or more `video_url`
+/// clips (issue #3208).
+///
+/// Each clip is sampled with the reference's own rule
+/// ([`crate::vision::processors::lfm3_vl::sample_frame_indices`]), resized and
+/// patchified in the LFM3 order, and its `<|video|>` placeholder is expanded
+/// into one timestamped block per temporal group. Companion images, when
+/// present, are processed and merged first, matching the reference model's
+/// `get_input_embeddings` order.
+#[allow(clippy::too_many_arguments)]
+fn prepare_lfm3_vl_video_embeddings(
+    model: &crate::vision::Lfm3VlModel,
+    tokenizer: &MlxcelTokenizer,
+    prompt_tokens: &mut Vec<i32>,
+    images: &[Vec<u8>],
+    videos: &[crate::server::media::ResolvedVideo],
+    video_knobs: crate::multimodal::video::VideoFrameKnobs,
+) -> Result<Option<InputEmbeddings>> {
+    use crate::multimodal::video;
+    use crate::vision::processors::lfm3_vl::{
+        Lfm3VlProcessor, group_seconds, sample_frame_indices,
+    };
+
+    if !video::ffmpeg_available() {
+        return Err(anyhow!(
+            "Video input requires `ffmpeg` on PATH. Install ffmpeg (e.g. `brew install ffmpeg` \
+             on macOS or `apt install ffmpeg` on Linux) and retry."
+        ));
+    }
+
+    let config = model.processor.video_config();
+    let limits = video::VideoLimits::from_env();
+    let min_frames = video_knobs
+        .min_frames
+        .unwrap_or(config.min_frames)
+        .max(config.min_frames);
+    let count_override = video_knobs.num_frames;
+
+    let mut sampled = Vec::with_capacity(videos.len());
+    for resolved in videos.iter() {
+        let target_fps = resolved.fps.unwrap_or(config.fps);
+        let canonical = resolved.source.canonical_path().to_path_buf();
+        let sampler = |total: usize, source_fps: f64| {
+            let result = match count_override {
+                Some(count) => Lfm3VlProcessor::sampled_indices_for_count(
+                    total,
+                    count,
+                    min_frames,
+                    config.max_frames,
+                ),
+                None => sample_frame_indices(
+                    total,
+                    source_fps,
+                    target_fps,
+                    min_frames,
+                    config.max_frames,
+                ),
+            };
+            result.map_err(|message| video::VideoError::Extract {
+                path: canonical.clone(),
+                message,
+            })
+        };
+        let clip =
+            video::load_video_source_frames_at_with_fps(&resolved.source, &limits, None, sampler)
+                .map_err(|err| {
+                anyhow!(
+                    "Failed to load LFM3-VL video {:?}: {}",
+                    resolved.source.canonical_path(),
+                    err
+                )
+            })?;
+        sampled.push(clip);
+    }
+
+    // Images first, then videos, exactly like the reference merge order.
+    let image_pixels = if images.is_empty() {
+        None
+    } else {
+        let decoded = decode_request_images(images)?;
+        let (pixel_values, grid_thw) = model
+            .processor
+            .preprocess_images(&decoded)
+            .map_err(anyhow::Error::msg)?;
+        crate::multimodal::lfm3_vl_prompt::expand_lfm3_vl_image_tokens(
+            prompt_tokens,
+            model.image_token_id,
+            &grid_thw,
+            model.spatial_merge_size,
+        )?;
+        Some(crate::vision::lfm3_vl::Lfm3VlPixels {
+            pixel_values,
+            grid_thw,
+        })
+    };
+
+    let temporal_patch_size = model.processor.temporal_patch_size();
+    let timing: Vec<(Vec<usize>, f64)> = sampled
+        .iter()
+        .map(|clip| (clip.frame_indices.clone(), clip.source_fps))
+        .collect();
+    let frame_groups: Vec<Vec<image::DynamicImage>> =
+        sampled.into_iter().map(|clip| clip.frames).collect();
+    let (video_pixels, video_grids) = model
+        .processor
+        .preprocess_videos(&frame_groups)
+        .map_err(anyhow::Error::msg)?;
+    let seconds: Vec<Vec<f64>> = timing
+        .iter()
+        .map(|(indices, fps)| group_seconds(indices, *fps, temporal_patch_size))
+        .collect();
+    let encode_text = |text: &str| -> Result<Vec<i32>> {
+        let ids = tokenizer
+            .encode(text, false)
+            .map_err(|err| anyhow!("Failed to tokenize LFM3-VL video timestamp: {err}"))?;
+        Ok(ids.into_iter().map(|id| id as i32).collect())
+    };
+    crate::multimodal::lfm3_vl_prompt::expand_lfm3_vl_video_tokens(
+        prompt_tokens,
+        model.video_token_id,
+        model.vision_start_token_id,
+        model.vision_end_token_id,
+        model.spatial_merge_size,
+        &video_grids,
+        &seconds,
+        encode_text,
+    )?;
+    let video_pixels = crate::vision::lfm3_vl::Lfm3VlPixels {
+        pixel_values: video_pixels,
+        grid_thw: video_grids,
+    };
+
+    let input_ids = mlxcel_core::from_slice_i32(prompt_tokens, &[1, prompt_tokens.len() as i32]);
+    let embeddings = model
+        .get_input_embeddings(&input_ids, image_pixels.as_ref(), Some(&video_pixels))
+        .map_err(anyhow::Error::msg)?;
+    Ok(Some(embeddings))
 }
 
 /// Resolve `videos` into Gemma 4 Unified (encoder-free) video embeddings.

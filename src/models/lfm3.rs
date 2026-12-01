@@ -297,6 +297,41 @@ enum LayerCache {
     Conv(Option<UniquePtr<MlxArray>>),
     Attention(Cache),
 }
+/// LFM3 SwiGLU feed-forward (`w2(silu(w1(x)) * w3(x))`).
+///
+/// Shared by the text decoder layers and the LFM3-VL vision tower, whose
+/// `feed_forward` block uses the same three projections at the vision widths.
+pub(crate) struct Lfm3Mlp {
+    pub(crate) w1: UnifiedLinear,
+    pub(crate) w2: UnifiedLinear,
+    pub(crate) w3: UnifiedLinear,
+}
+
+impl Lfm3Mlp {
+    pub(crate) fn from_weights(
+        weights: &WeightMap,
+        prefix: &str,
+        group_size: i32,
+        bits: i32,
+    ) -> Result<Self, String> {
+        let linear = |name: &str| {
+            UnifiedLinear::from_weights(weights, &format!("{prefix}.{name}"), group_size, bits)
+        };
+        Ok(Self {
+            w1: linear("w1")?,
+            w2: linear("w2")?,
+            w3: linear("w3")?,
+        })
+    }
+
+    pub(crate) fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+        self.w2.forward(&mx::compiled_swiglu_activation(
+            &self.w1.forward(x),
+            &self.w3.forward(x),
+        ))
+    }
+}
+
 struct Layer {
     mixer: Mixer,
     kind: LayerStateKind,
@@ -304,9 +339,7 @@ struct Layer {
     ffn_norm: RMSNorm,
     post_operator: Option<RMSNorm>,
     post_ffn: Option<RMSNorm>,
-    w1: UnifiedLinear,
-    w2: UnifiedLinear,
-    w3: UnifiedLinear,
+    mlp: Lfm3Mlp,
 }
 
 impl Layer {
@@ -345,14 +378,6 @@ impl Layer {
             (Mixer::Attention(attn), kind)
         };
         let layer_norm = |name: &str| norm(weights, &format!("{p}.{name}"), args.norm_eps);
-        let linear = |name: &str| {
-            UnifiedLinear::from_weights(
-                weights,
-                &format!("{p}.feed_forward.{name}"),
-                group_size,
-                bits,
-            )
-        };
         Ok(Self {
             mixer,
             kind,
@@ -366,9 +391,7 @@ impl Layer {
                 .use_sandwich_norm
                 .then(|| layer_norm("post_ffn_norm"))
                 .transpose()?,
-            w1: linear("w1")?,
-            w2: linear("w2")?,
-            w3: linear("w3")?,
+            mlp: Lfm3Mlp::from_weights(weights, &format!("{p}.feed_forward"), group_size, bits)?,
         })
     }
 
@@ -397,10 +420,7 @@ impl Layer {
         };
         let x = residual(x, h, &self.post_operator);
         let h = self.ffn_norm.forward(&x);
-        let h = self.w2.forward(&mx::compiled_swiglu_activation(
-            &self.w1.forward(&h),
-            &self.w3.forward(&h),
-        ));
+        let h = self.mlp.forward(&h);
         residual(&x, h, &self.post_ffn)
     }
 }
@@ -459,6 +479,12 @@ impl Lfm3Model {
         };
         model.reset_runtime_state();
         Ok(model)
+    }
+    /// Scatter-ready token embeddings `[B, L, hidden]` for the input ids.
+    ///
+    /// Used by: `vision::Lfm3VlModel::get_input_embeddings`.
+    pub fn input_embeddings(&self, ids: &MlxArray) -> UniquePtr<MlxArray> {
+        self.embed.forward(ids)
     }
     fn caches(&self) -> Vec<LayerCache> {
         self.layers
