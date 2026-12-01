@@ -91,6 +91,8 @@ pub enum VlmRuntimeRef<'a> {
     DeepSeekOcr2(&'a vision::deepseekocr_2::DeepSeekOcr2VlModel),
     UnlimitedOcr(&'a vision::unlimited_ocr::UnlimitedOcrVlModel),
     DeepSeekVL2(&'a vision::deepseek_vl2::DeepSeekVl2VlModel),
+    /// DeepSeek-V4.1 VLM (ViT + space-to-depth Aligner + engram-masked decoder).
+    DeepSeekV41VLM(&'a vision::deepseek_v41_vl::DeepSeekV41VlModel),
     FastVLM(&'a vision::VisionModule),
     Ernie45MoeVl(&'a vision::ernie4_5_moe_vl::Ernie45MoeVlModel),
     Qwen3OmniMoe(&'a vision::qwen3_omni_moe::Qwen3OmniMoeModel),
@@ -326,6 +328,7 @@ impl LoadedModel {
             Self::DeepSeekOcr2VLM(model) => Some(VlmRuntimeRef::DeepSeekOcr2(model)),
             Self::UnlimitedOcrVLM(model) => Some(VlmRuntimeRef::UnlimitedOcr(model)),
             Self::DeepSeekVL2(model) => Some(VlmRuntimeRef::DeepSeekVL2(model)),
+            Self::DeepSeekV41VLM(model) => Some(VlmRuntimeRef::DeepSeekV41VLM(model)),
             Self::FastVLM(vlm) => Some(VlmRuntimeRef::FastVLM(&vlm.vision)),
             Self::Ernie45MoeVLM(model) => Some(VlmRuntimeRef::Ernie45MoeVl(model)),
             Self::HunyuanVLM(model) => Some(VlmRuntimeRef::HunyuanVl(model)),

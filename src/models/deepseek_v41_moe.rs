@@ -60,6 +60,9 @@ fn score_logits(logits: &MlxArray, func: ScoringFunc) -> UniquePtr<MlxArray> {
 struct Router {
     weight: UniquePtr<MlxArray>,
     bias: UniquePtr<MlxArray>,
+    /// Image-position selection bias. Present only on the VLM path; the
+    /// published text exports carry no `bias_vl`.
+    bias_vl: Option<UniquePtr<MlxArray>>,
     top_k: i32,
     scoring: ScoringFunc,
     gate_temp: f32,
@@ -85,9 +88,23 @@ impl Router {
                 args.n_routed_experts
             ));
         }
+        let bias_vl = match weights.get(&format!("{prefix}.e_score_correction_bias_vl")) {
+            Some(value) => {
+                let shape = mlxcel_core::array_shape(value);
+                if shape != [args.n_routed_experts as i32] {
+                    return Err(format!(
+                        "{prefix}.e_score_correction_bias_vl: expected [{}], got {shape:?}",
+                        args.n_routed_experts
+                    ));
+                }
+                Some(mlxcel_core::copy(value))
+            }
+            None => None,
+        };
         Ok(Self {
             weight,
             bias,
+            bias_vl,
             top_k: args.num_experts_per_tok as i32,
             scoring: args.scoring_func_parsed()?,
             gate_temp: args.gate_temp,
@@ -96,7 +113,11 @@ impl Router {
         })
     }
 
-    fn forward(&self, x: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+    fn forward(
+        &self,
+        x: &MlxArray,
+        image_mask: Option<&MlxArray>,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         let weight_t = mlxcel_core::transpose(&self.weight);
         let logits = mlxcel_core::astype(
             &mlxcel_core::matmul(x, &weight_t),
@@ -104,7 +125,16 @@ impl Router {
         );
         let logits = mlxcel_core::divide(&logits, &scalar_f32(self.gate_temp));
         let scores = score_logits(&logits, self.scoring);
-        let biased = mlxcel_core::add(&scores, &self.bias);
+        // Selection bias only: the routing weights come from the unbiased
+        // scores below. Image-span positions use `bias_vl` instead of `bias`.
+        let biased = match (&self.bias_vl, image_mask) {
+            (Some(bias_vl), Some(mask)) => {
+                let mask = mlxcel_core::reshape(mask, &[-1, 1]);
+                let selected = mlxcel_core::where_cond(&mask, bias_vl, &self.bias);
+                mlxcel_core::add(&scores, &selected)
+            }
+            _ => mlxcel_core::add(&scores, &self.bias),
+        };
         let order = mlxcel_core::argpartition(&mlxcel_core::negative(&biased), self.top_k - 1, -1);
         let indices = mlxcel_core::utils::slice_axis(&order, -1, 0, self.top_k);
         let mut weights = mlxcel_core::take_along_axis(&scores, &indices, -1);
@@ -213,11 +243,15 @@ impl V41Moe {
         })
     }
 
-    pub(crate) fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+    pub(crate) fn forward(
+        &self,
+        x: &MlxArray,
+        image_mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let dtype = mlxcel_core::array_dtype(x);
         let flat = mlxcel_core::reshape(x, &[-1, self.dim]);
-        let (indices, weights) = self.router.forward(&flat);
+        let (indices, weights) = self.router.forward(&flat, image_mask);
         let routed = self.switch_mlp.forward(&flat, &indices);
         let routed = moe_weighted_sum(&routed, &weights, mlxcel_core::dtype::FLOAT32);
         let shared = mlxcel_core::astype(&self.shared.forward(&flat), mlxcel_core::dtype::FLOAT32);
@@ -225,3 +259,7 @@ impl V41Moe {
         mlxcel_core::astype(&mlxcel_core::reshape(&out, &shape), dtype)
     }
 }
+
+#[cfg(test)]
+#[path = "deepseek_v41_moe_tests.rs"]
+mod deepseek_v41_moe_tests;

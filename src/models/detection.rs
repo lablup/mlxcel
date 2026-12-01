@@ -66,6 +66,7 @@ pub(crate) const VLM_VISION_WEIGHT_PREFIXES: &[&str] = &[
     "model.visual.",
     "model.vision_tower.",
     "visual.",
+    "vision.",
     "vision_model.",
 ];
 
@@ -1029,8 +1030,16 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "deepseek_v4" => Ok(ModelType::DeepSeekV4),
         // DeepSeek-V4.1. The top-level VLM config nests the text decoder under
         // `text_config`; the text-only export names it `deepseek_v41_text`.
-        // Both route to the text model (the vision tower is out of scope).
-        "deepseek_v41" | "deepseek_v41_text" => Ok(ModelType::DeepSeekV41),
+        // A `deepseek_v41` config with `vision_config` and shipped `vision.*`
+        // tensors routes to the VLM, and any other to the text decoder (#2389).
+        "deepseek_v41" => detect_text_or_vlm_by_weights(
+            v,
+            model_path,
+            probes,
+            ModelType::DeepSeekV41,
+            ModelType::DeepSeekV41VLM,
+        ),
+        "deepseek_v41_text" => Ok(ModelType::DeepSeekV41),
         "xing4_0" => Ok(ModelType::Xing40),
         "dots1" => Ok(ModelType::Dots1),
         "cohere" => Ok(ModelType::Cohere),

@@ -213,6 +213,7 @@ impl V41Block {
         window_idx: &MlxArray,
         cache: &mut V41LayerCache,
         shared: &mut SharedState,
+        image_mask: Option<&MlxArray>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         let (attn_pre, attn_post, attn_comb) = self.attn_hc.coefficients(streams);
         let x = hc_collapse(streams, pre_mix);
@@ -223,7 +224,7 @@ impl V41Block {
         let (ffn_pre, ffn_post, ffn_comb) = self.ffn_hc.coefficients(&streams);
         let x = hc_collapse(&streams, &attn_pre);
         let x = self.post_attention_layernorm.forward(&x);
-        let x = self.mlp.forward(&x);
+        let x = self.mlp.forward(&x, image_mask);
         let streams = hc_expand(&x, &streams, &ffn_post, &ffn_comb);
         (streams, ffn_pre)
     }

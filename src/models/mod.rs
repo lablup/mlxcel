@@ -716,6 +716,8 @@ pub enum ModelType {
     DeepSeekV4,
     /// DeepSeek-V4.1 (non-overlapping compressor, decoupled indexer, engram).
     DeepSeekV41,
+    /// DeepSeek-V4.1 with the vision tower (ViT + space-to-depth Aligner).
+    DeepSeekV41VLM,
     /// Xing4.0 (DeepSeek-V3 MLA + MoE inside a manifold hyper-connection stream).
     Xing40,
     /// rednote dots.llm1 (DeepSeek-V3-style MoE without MLA).
@@ -974,6 +976,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::DeepSeekOcr2VLM,
     ModelType::UnlimitedOcrVLM,
     ModelType::DeepSeekVL2,
+    ModelType::DeepSeekV41VLM,
     ModelType::LlavaBunnyVLM,
     ModelType::FastVLM,
     ModelType::Ernie45MoeVLM,
@@ -1310,6 +1313,7 @@ impl ModelType {
             ModelType::HyV4 => ("Hy4", "Tencent"),
             ModelType::DeepSeekV4 => ("DeepSeek v4", "DeepSeek"),
             ModelType::DeepSeekV41 => ("DeepSeek v4.1", "DeepSeek"),
+            ModelType::DeepSeekV41VLM => ("DeepSeek-V4.1 VLM", "DeepSeek VLM"),
             ModelType::Xing40 => (
                 "Xing4.0 (DeepSeek-V3 MoE, hyper-connection stream)",
                 "DeepSeek",
@@ -1814,6 +1818,7 @@ mod metadata_tests {
             HyV4,
             DeepSeekV4,
             DeepSeekV41,
+            DeepSeekV41VLM,
             Xing40,
             Dots1,
             Cohere,

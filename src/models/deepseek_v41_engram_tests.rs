@@ -221,3 +221,31 @@ fn layout_accepts_the_published_table_size() {
         "the published table is exactly the hash-id range"
     );
 }
+
+/// An image span is a run of dead tokens: it breaks n-gram look-back and closes
+/// the gate. The hash ids at every position after the span must therefore equal
+/// those of a sequence that starts at the span end, because neither can look
+/// past the same boundary.
+#[test]
+fn image_span_blocks_look_back_so_post_span_ids_match_a_fresh_sequence() {
+    let state = hash_state();
+    // Positions 0..=2 are the image span (dead); 3..=6 are live text.
+    let tokens = [4_i64, 3, 2, 1, 0, 4, 3];
+    let input = mlxcel_core::from_slice_i64(&tokens, &[1, 7]);
+    let mask = mlxcel_core::from_slice_i32(&[0, 0, 0, 1, 1, 1, 1], &[1, 7]);
+    let mask = mlxcel_core::astype(&mask, mlxcel_core::dtype::BOOL);
+    let mut span_history = EngramHistory::default();
+    let span = ids_to_vec(&state.forward(&input, 0, &mut span_history, Some(&mask)));
+
+    // The same live tail as its own sequence.
+    let tail = [1_i64, 0, 4, 3];
+    let tail_input = mlxcel_core::from_slice_i64(&tail, &[1, 4]);
+    let mut tail_history = EngramHistory::default();
+    let fresh = ids_to_vec(&state.forward(&tail_input, 0, &mut tail_history, None));
+
+    // Six ids per position for this one-layer, six-column layout.
+    assert_eq!(&span[3 * 6..], &fresh[..]);
+    // And the span itself carries no live look-back: its first position is
+    // built only from the dead tokens before it.
+    assert_ne!(&span[..6], &fresh[..6]);
+}
