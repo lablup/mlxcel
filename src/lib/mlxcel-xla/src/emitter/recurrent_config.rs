@@ -43,6 +43,8 @@ pub enum MixerKind {
     /// RWKV7's attention-free time mix: a WKV7 matrix-valued delta rule plus the
     /// block's own token-shifted relu^2 channel mix (issue #3355).
     Rwkv7,
+    /// RecurrentGemma's RG-LRU diagonal recurrence (`N = 1`, issue #3356).
+    RgLru,
     /// A feed-forward-only block (no token mixer or persistent state).
     None,
 }
@@ -58,6 +60,7 @@ impl MixerKind {
                 | Self::ParallelMamba2Attention
                 | Self::Plamo2Mamba
                 | Self::Rwkv7
+                | Self::RgLru
         )
     }
 
@@ -77,6 +80,7 @@ impl MixerKind {
             MixerKind::ParallelMamba2Attention => "falcon_h1",
             MixerKind::Plamo2Mamba => "plamo2",
             MixerKind::Rwkv7 => "rwkv7",
+            MixerKind::RgLru => "recurrent_gemma",
             MixerKind::None => "ffn",
         }
     }
@@ -120,6 +124,8 @@ impl Config {
             WeightScheme::Jamba => li < self.n_layers,
             // Every RWKV7 block ends in its token-shifted channel mix.
             WeightScheme::Rwkv7 => li < self.n_layers,
+            // Every RecurrentGemma block, RG-LRU or attention, ends in its MLP.
+            WeightScheme::RecurrentGemma => li < self.n_layers,
             _ => self.layer_mixer(li).has_attention(),
         }
     }
@@ -217,6 +223,27 @@ impl Config {
                     elem: StateElem::F32,
                 },
             ];
+        }
+        // RecurrentGemma's RG-LRU is a diagonal recurrence (`N = 1`) over
+        // `lru_width` channels plus the `conv1d_width - 1` pre-conv tail
+        // (issue #3356).
+        if let Some(rg) = &self.rglru {
+            return if layers == 0 {
+                Vec::new()
+            } else {
+                vec![
+                    StateTensorSpec {
+                        name: "rglru_h",
+                        dims: vec![layers, rg.lru_width, 1],
+                        elem: StateElem::F32,
+                    },
+                    StateTensorSpec {
+                        name: "rglru_conv",
+                        dims: vec![layers, rg.conv_kernel - 1, rg.lru_width],
+                        elem: StateElem::F32,
+                    },
+                ]
+            };
         }
         match &self.ssm {
             Some(ssm) if layers > 0 => {

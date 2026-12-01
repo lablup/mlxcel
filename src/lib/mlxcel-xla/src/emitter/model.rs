@@ -3141,9 +3141,12 @@ fn emit_transformer_layer(
     }
     if matches!(
         c.layer_mixer(li),
-        super::config::MixerKind::Mamba2 | super::config::MixerKind::Mamba1
+        super::config::MixerKind::Mamba2
+            | super::config::MixerKind::Mamba1
+            | super::config::MixerKind::RgLru
     ) {
-        // Jamba: `x + mixer(norm(x))`, then a separately normed dense or MoE FFN.
+        // Jamba / RecurrentGemma: `x + mixer(norm(x))`, then a separately normed
+        // dense or MoE FFN.
         let hn = arch_norm(b, c, k, layout, x, &lw.in_ln, lw.in_ln_bias.as_ref());
         let mixed = recurrent::emit_recurrent_mixer(b, c, lw, li, &hn, layout, state);
         let x1 = b.add(x, &mixed);
@@ -5247,6 +5250,9 @@ pub(crate) fn emit_ssm_probe_with(
                 SsmMixerW::Plamo2(w) => {
                     ssm::plamo2_mixer_prefill(&mut b, c, w, &x, &real_len, &h0, &conv0)
                 }
+                SsmMixerW::RgLru(_) => {
+                    unreachable!("the SSM probe does not emit a RecurrentGemma mixer")
+                }
             }
         }
         ProbeMode::Decode => {
@@ -5262,6 +5268,9 @@ pub(crate) fn emit_ssm_probe_with(
                 }
                 SsmMixerW::Plamo2(w) => {
                     ssm::plamo2_mixer_step(&mut b, c, w, &x, &SsmLayerState { h, conv })
+                }
+                SsmMixerW::RgLru(_) => {
+                    unreachable!("the SSM probe does not emit a RecurrentGemma mixer")
                 }
             };
             (y, st.h, st.conv)

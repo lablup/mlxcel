@@ -321,6 +321,23 @@ A recurrent model threads a short list of fixed-size state tensors through its g
 
 `MLXCEL_BACKEND=xla mlxcel generate -m models/hf/mamba2-130m` runs this path single-sequence and `MLXCEL_BACKEND=xla mlxcel-server -m models/hf/mamba2-130m` serves it batched; `scripts/xla/validate_arch.sh` runs both the oracle gate and the serve reference-equivalence gate on it. `tests/xla_ssm_single_seq.rs` covers the single-sequence handoff and `tests/xla_ssm_state_carry.rs` the per-slot carry (recycled slots, torn stores, refused requests, failed decodes, allocation counts) on a synthetic checkpoint. Recurrent configs are pinned to f32 on every device, the way MLA configs are (issue #3340), for both the single-sequence and the ragged bundles. f16 is not token-exact for recurrent models: on `hip` the f16 single-sequence decode of `AntonV/mamba2-130m-hf` departs from the HF fp32 oracle after about 16 tokens on some prompts ("In computer science, a linked list is"), while f32 matches it. An explicit `MLXCEL_XLA_PRECISION` (`f16`, `bf16`, `f32`) still overrides the pin for measurement. Mamba2 validates on IREE-Metal as well as on `hip` and `local-task`: the SSD prefill scan lowers without `reduce_window` (a log-depth shift-add prefix sum), the f32 gates are token-exact against the HF oracle, and the f16 stream is judged with the near-tie rule (`spike/openxla/near_tie_check.py`, oracle written with `oracle_continuation.py --top2`; see `spike/openxla/FINDINGS_ssm.md`).
 
+### RecurrentGemma (RG-LRU plus local sliding attention, issue #3356)
+
+`model_type = "recurrent_gemma"` interleaves RG-LRU recurrent blocks with local
+sliding-window attention (`block_types`, default `recurrent, recurrent, attention`);
+every block ends in the same gated GELU MLP (`intermediate_size // 2`, as HF
+builds `RecurrentGemmaMlp`). The recurrent mixer is the #3348 diagonal scan with
+`N = 1`, reused through `emitter/ssm_rglru.rs`: `diag_scan_prefill` for the prompt
+and `diag_scan_step` for the decode. The state ABI is `rglru_h [L_rec, lru_width, 1]`
+then `rglru_conv [L_rec, conv1d_width - 1, lru_width]`, both f32. The KV cache is
+compacted over attention layers only, and `Config::is_sliding_layer` marks every
+attention layer local (evaluated on the original layer index). Position 0 is HF's
+reset, folded into the scan as a zero decay (`sqrt(1 - exp(2 log_a))` then equals
+one); padded prefill rows get a unit decay and a zero input term. The embedding
+scale is `sqrt(hidden)`, rounded to bf16 first because HF keeps its `normalizer`
+buffer in bfloat16. The structurally registered fixture is the synthetic tiny
+`assets/recurrent_gemma`, guarded byte-for-byte like the other hybrids.
+
 ### Packed MoE expert bank (issue #3585)
 
 On an MLX affine-quantized MoE checkpoint the routed expert bank stays packed on the device (`ui32` weights plus the checkpoint's f16 or bf16 scales and biases) and is dequantized inside the graph, so Nemotron-3-Nano-30B-A3B 4-bit, whose f32 bank alone is about 111 GiB, loads in its packed size. The decision is `Config::packed_experts`, set once by `iree_packed_experts::resolve_packed_experts` in both loaders and read by the emitter (`Config::packed_expert_bank`) and by `weights::weight_specs`, so each expert projection's `Whole` spec becomes the `QuantRaw` packed, scales, biases triple in place and the graph arguments follow. The routed bank is uploaded as `[E, out * cols]` (rank 3 flattened) so the existing rank-2 gather, slice and `Builder::dequant_affine` apply; the shared expert stays rank 2; the router and the shared-expert gate stay f32. It is on by default on `cuda`, `hip` and `local-task` and never applies on `metal` (#613); `MLXCEL_XLA_QUANT_EXPERTS=dequant` restores the load-time f32 bank, whose graphs are byte-identical to an unquantized checkpoint's.

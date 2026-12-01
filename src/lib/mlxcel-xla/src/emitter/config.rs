@@ -45,6 +45,7 @@ use super::builder::ProjectionLayout;
 use super::mamba1_config::mamba1_from_json;
 use super::recurrent_config::mamba2_from_json;
 pub use super::recurrent_config::{MixerKind, StateElem, StateTensorSpec};
+use super::recurrent_gemma_config::recurrent_gemma_from_json;
 use crate::hf_json::parse_hf_config_json_tracked;
 
 /// How the RoPE inverse-frequency table is computed. Both kinds share the
@@ -210,6 +211,10 @@ pub enum WeightScheme {
     /// RWKV7: `model.embeddings`, `model.layers.{i}.attn.*` (the time mix),
     /// `.ffn.*` (the channel mix) and `.attn_norm` / `.ffn_norm` (issue #3355).
     Rwkv7,
+    /// RecurrentGemma (Griffin): `model.layers.{i}.temporal_block.*` (RG-LRU or
+    /// attention), `temporal_pre_norm` / `channel_pre_norm`, and `mlp_block.*`
+    /// (issue #3356).
+    RecurrentGemma,
 }
 
 /// MLX affine weight quantization (`config.json` `quantization`). The linear /
@@ -829,6 +834,19 @@ pub struct Config {
     /// The mixer of each layer (`len == n_layers`); `[Attention; n_layers]` for
     /// every attention-only family. Read through [`Config::layer_mixer`].
     pub layer_mixers: Vec<MixerKind>,
+    /// The RG-LRU mixer parameters of a RecurrentGemma config (issue #3356);
+    /// `None` for every other family.
+    pub rglru: Option<super::recurrent_gemma_config::RgLruConfig>,
+}
+
+/// Round an f32 to the nearest bfloat16 value, round-half-to-even (what
+/// `torch.Tensor.to(torch.bfloat16)` does). Used for RecurrentGemma's
+/// bfloat16-resident embedding normalizer.
+fn bf16_round(value: f32) -> f32 {
+    let bits = value.to_bits();
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7FFF + lsb);
+    f32::from_bits(rounded & 0xFFFF_0000)
 }
 
 impl Config {
@@ -909,6 +927,7 @@ impl Config {
             plamo2: None,
             rwkv7: None,
             layer_mixers: vec![MixerKind::Attention; 16],
+            rglru: None,
         }
     }
 
@@ -1089,6 +1108,9 @@ impl Config {
         }
         if matches!(model_type, Some("mamba" | "falcon_mamba")) {
             return mamba1_from_json(&v, quantization);
+        }
+        if model_type == Some("recurrent_gemma") {
+            return recurrent_gemma_from_json(&v, quantization);
         }
         // Only the Mamba2 reader understands the quoted `Infinity`/`NaN`
         // spelling. Every reader below would see a string where a number was
@@ -2107,6 +2129,7 @@ impl Config {
             plamo2: None,
             rwkv7: None,
             layer_mixers: vec![MixerKind::Attention; n_layers],
+            rglru: None,
         })
     }
 
@@ -2149,6 +2172,7 @@ impl Config {
             // The SSM mixer contracts in_proj / out_proj with the sequence
             // helpers, which have no single-row native path (issue #3338).
             && self.ssm.is_none()
+            && self.rglru.is_none()
     }
 
     /// Whether an MLX affine-quantized MoE expert bank can stay packed on device
@@ -2238,8 +2262,15 @@ impl Config {
 
     /// Gemma input-embedding normalizer `sqrt(hidden)` (computed in f64 then
     /// narrowed, matching HF's `hidden_size**0.5` cast to the activation dtype).
+    /// RecurrentGemma keeps its `normalizer` buffer in bfloat16 and converts it to
+    /// the activation dtype at use, so its scale is rounded to bf16 first.
     pub fn embed_normalizer(&self) -> f32 {
-        (self.hidden as f64).sqrt() as f32
+        let value = (self.hidden as f64).sqrt() as f32;
+        if self.rglru.is_some() {
+            bf16_round(value)
+        } else {
+            value
+        }
     }
 
     /// Whether attention layer `li` uses sliding-window (local) attention. A
@@ -2250,6 +2281,12 @@ impl Config {
     pub fn is_sliding_layer(&self, li: usize) -> bool {
         if let Some(plamo2) = &self.plamo2 {
             return self.sliding_window.is_some() && !plamo2.full_attention.contains(&li);
+        }
+        // RecurrentGemma: every attention block uses the same local window, and
+        // recurrent blocks carry no attention at all. Evaluated on the original
+        // layer index, since the KV rows are compacted over attention layers only.
+        if self.rglru.is_some() {
+            return self.sliding_window.is_some() && self.layer_mixer(li).has_attention();
         }
         self.sliding_window.is_some() && !(li + 1).is_multiple_of(self.sliding_pattern.max(1))
     }

@@ -237,6 +237,32 @@ pub(crate) fn scheme_names(scheme: WeightScheme) -> SchemeNames {
             v_bias: "mixer.v_proj.bias",
             ..scheme_names(WeightScheme::Mamba2)
         },
+        // HF RecurrentGemma (issue #3356): `model.layers.{i}.temporal_block.*`
+        // (RG-LRU or attention), the two block norms, and `mlp_block.*`. The
+        // RG-LRU mixer tensors are named by `weights::push_rglru_layer_specs`;
+        // the q/k-norm and feed-forward-norm names are never emitted.
+        WeightScheme::RecurrentGemma => SchemeNames {
+            embed: "model.embed_tokens.weight",
+            final_norm: "model.final_norm.weight",
+            lm_head: "lm_head.weight",
+            layer_stem: "model.layers.",
+            down: "mlp_block.down_proj.weight",
+            gate: "mlp_block.gate_proj.weight",
+            input_layernorm: "temporal_pre_norm.weight",
+            post_attention_layernorm: "channel_pre_norm.weight",
+            up: "mlp_block.up_proj.weight",
+            k_proj: "temporal_block.k_proj.weight",
+            o_proj: "temporal_block.o_proj.weight",
+            q_proj: "temporal_block.q_proj.weight",
+            v_proj: "temporal_block.v_proj.weight",
+            k_bias: "temporal_block.k_proj.bias",
+            q_bias: "temporal_block.q_proj.bias",
+            v_bias: "temporal_block.v_proj.bias",
+            q_norm: "unused.q_norm.weight",
+            k_norm: "unused.k_norm.weight",
+            pre_ff_norm: "unused.pre_ff_norm.weight",
+            post_ff_norm: "unused.post_ff_norm.weight",
+        },
         // HF Mamba2 (issue #3338). A Mamba2 layer reads only the block norm here
         // (`input_layernorm`); its mixer tensors are named by
         // `weights::push_ssm_layer_specs`. The attention / MLP names are never

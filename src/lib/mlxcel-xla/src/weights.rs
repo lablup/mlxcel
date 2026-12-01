@@ -322,6 +322,33 @@ fn push_rwkv7_layer_specs(
     out.push(WeightSpec::Whole(format!("{f}x_k")));
 }
 
+/// One RecurrentGemma RG-LRU mixer's tensors (issue #3356), in exactly the order
+/// `take_rglru_mixer_weights` (`emitter/ssm_rglru.rs`) declares them. The block
+/// norms and the MLP are pushed by the generic per-layer path; this list starts
+/// at the mixer. The three projections go through [`push_proj`] like every other
+/// linear weight.
+fn push_rglru_layer_specs(out: &mut Vec<WeightSpec>, cfg: &Config, p: &str, quant: bool) {
+    let _rg = cfg
+        .rglru
+        .as_ref()
+        .expect("a RecurrentGemma layer implies an RgLruConfig");
+    let m = format!("{p}temporal_block.");
+    push_proj(out, format!("{m}linear_y.weight"), quant);
+    out.push(WeightSpec::Whole(format!("{m}linear_y.bias")));
+    push_proj(out, format!("{m}linear_x.weight"), quant);
+    out.push(WeightSpec::Whole(format!("{m}linear_x.bias")));
+    out.push(WeightSpec::Whole(format!("{m}conv_1d.weight")));
+    out.push(WeightSpec::Whole(format!("{m}conv_1d.bias")));
+    push_proj(out, format!("{m}linear_out.weight"), quant);
+    out.push(WeightSpec::Whole(format!("{m}linear_out.bias")));
+    let g = format!("{m}rg_lru.");
+    out.push(WeightSpec::Whole(format!("{g}input_gate_weight")));
+    out.push(WeightSpec::Whole(format!("{g}input_gate_bias")));
+    out.push(WeightSpec::Whole(format!("{g}recurrent_gate_weight")));
+    out.push(WeightSpec::Whole(format!("{g}recurrent_gate_bias")));
+    out.push(WeightSpec::Whole(format!("{g}recurrent_param")));
+}
+
 /// [`weight_specs`] with the packed-path decision passed explicitly (so it is
 /// testable without the `MLXCEL_XLA_QUANT` env). `quant` already folds in
 /// [`Config::supports_packed_quant`], so it is `true` only for the standard Llama
@@ -564,48 +591,61 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
             }
         }
         if has_attn && cfg.attn_o_bias {
-            let stem = if nemotron { "mixer" } else { "self_attn" };
-            out.push(WeightSpec::Whole(format!("{p}{stem}.o_proj.bias")));
+            let name = if cfg.rglru.is_some() {
+                // RecurrentGemma's o_proj lives under `temporal_block`.
+                format!("{p}{}", s.o_proj.replace(".weight", ".bias"))
+            } else {
+                let stem = if nemotron { "mixer" } else { "self_attn" };
+                format!("{p}{stem}.o_proj.bias")
+            };
+            out.push(WeightSpec::Whole(name));
         }
         if has_ffn && cfg.mlp_bias {
-            out.push(WeightSpec::Whole(if cfg.dense_mlp && !nemotron {
-                format!("{p}mlp.c_proj.bias")
+            if cfg.rglru.is_some() {
+                // RecurrentGemma's MLP lives under `mlp_block`.
+                out.push(WeightSpec::Whole(format!("{p}mlp_block.down_proj.bias")));
+                out.push(WeightSpec::Whole(format!("{p}mlp_block.gate_proj.bias")));
+                out.push(WeightSpec::Whole(format!("{p}mlp_block.up_proj.bias")));
             } else {
-                format!(
-                    "{p}{}.down_proj.bias",
-                    if nemotron {
-                        "mixer"
-                    } else if cfg.falcon_h1.is_some() {
-                        "feed_forward"
-                    } else {
-                        "mlp"
-                    }
-                )
-            }));
-            if gated {
-                out.push(WeightSpec::Whole(format!(
-                    "{p}{}.gate_proj.bias",
-                    if cfg.falcon_h1.is_some() {
-                        "feed_forward"
-                    } else {
-                        "mlp"
-                    }
-                )));
+                out.push(WeightSpec::Whole(if cfg.dense_mlp && !nemotron {
+                    format!("{p}mlp.c_proj.bias")
+                } else {
+                    format!(
+                        "{p}{}.down_proj.bias",
+                        if nemotron {
+                            "mixer"
+                        } else if cfg.falcon_h1.is_some() {
+                            "feed_forward"
+                        } else {
+                            "mlp"
+                        }
+                    )
+                }));
+                if gated {
+                    out.push(WeightSpec::Whole(format!(
+                        "{p}{}.gate_proj.bias",
+                        if cfg.falcon_h1.is_some() {
+                            "feed_forward"
+                        } else {
+                            "mlp"
+                        }
+                    )));
+                }
+                out.push(WeightSpec::Whole(if cfg.dense_mlp && !nemotron {
+                    format!("{p}mlp.c_fc.bias")
+                } else {
+                    format!(
+                        "{p}{}.up_proj.bias",
+                        if nemotron {
+                            "mixer"
+                        } else if cfg.falcon_h1.is_some() {
+                            "feed_forward"
+                        } else {
+                            "mlp"
+                        }
+                    )
+                }));
             }
-            out.push(WeightSpec::Whole(if cfg.dense_mlp && !nemotron {
-                format!("{p}mlp.c_fc.bias")
-            } else {
-                format!(
-                    "{p}{}.up_proj.bias",
-                    if nemotron {
-                        "mixer"
-                    } else if cfg.falcon_h1.is_some() {
-                        "feed_forward"
-                    } else {
-                        "mlp"
-                    }
-                )
-            }));
         }
         // MoE expert bank (issue #500), last in the layer: the router, the stacked
         // mlx-lm `switch_mlp` gate/up/down, then the optional shared expert (and its
@@ -668,7 +708,11 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
             }
         }
         if cfg.layer_mixer(i).is_recurrent() {
-            push_ssm_layer_specs(&mut out, cfg, &p, quant);
+            if cfg.rglru.is_some() {
+                push_rglru_layer_specs(&mut out, cfg, &p, quant);
+            } else {
+                push_ssm_layer_specs(&mut out, cfg, &p, quant);
+            }
         }
         if cfg.phi4_lora.is_some() {
             for stem in [

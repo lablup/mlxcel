@@ -189,6 +189,15 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "shape-validation test in mlxcel-xla/src/emitter/plamo2_tests.rs", (
         "MLXCEL_PLAMO2_MODEL",
     )),
+    ("fixture-authoring: makes a #[cfg(test)] test in "
+     "mlxcel-xla/src/emitter/recurrent_gemma_tests.rs rewrite the committed "
+     "RecurrentGemma StableHLO goldens", (
+        "MLXCEL_FREEZE_RECURRENT_GEMMA",
+    )),
+    ("test-only: original checkpoint path for the ignored RecurrentGemma "
+     "shape-validation test in mlxcel-xla/src/emitter/recurrent_gemma_tests.rs", (
+        "MLXCEL_RECURRENTGEMMA_MODEL",
+    )),
     ("fixture-authoring: input or output of the opt-in #[ignore] StableHLO "
      "graph-dump tests in mlxcel-xla/src/emitter/mod.rs", (
         "MLXCEL_DUMP_CONFIG",

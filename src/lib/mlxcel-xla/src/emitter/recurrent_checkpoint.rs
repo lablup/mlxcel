@@ -268,6 +268,16 @@ impl Config {
             }
             return super::rwkv7_config::validate_checkpoint(self, &shapes);
         }
+        if self.rglru.is_some() {
+            if !self.has_recurrent_state() {
+                return Ok(());
+            }
+            let mut shapes = HashMap::new();
+            for file in checkpoint_files(model_dir)? {
+                shapes.extend(header_shapes(&file)?);
+            }
+            return super::recurrent_gemma_checkpoint::validate_checkpoint(self, &shapes);
+        }
         let Some(ssm) = self.ssm.as_ref().filter(|_| self.has_recurrent_state()) else {
             return Ok(());
         };
