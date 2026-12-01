@@ -93,6 +93,82 @@ pub fn unpadded_token_hw(
     }
 }
 
+/// Apply LLaVA-OneVision's `anyres_max_N` feature-map cap after unpadding.
+///
+/// The returned dimensions are the exact dimensions used by both the feature
+/// packer and prompt expansion. `max_num_patches` is the `N` from
+/// `vision_aspect_ratio` (for example `9` for `anyres_max_9`).
+pub fn onevision_token_hw(info: &AnyResTileInfo, side: i32, max_num_patches: i32) -> (i32, i32) {
+    let (h, w) = unpadded_token_hw(
+        info.orig_h,
+        info.orig_w,
+        info.n_tiles_h,
+        info.n_tiles_w,
+        side,
+    );
+    let ratio = (f64::from(h) * f64::from(w)
+        / (f64::from(max_num_patches.max(1)) * f64::from(side).powi(2)))
+    .sqrt();
+    if ratio > 1.1 {
+        // Python's floating-point floor division subtracts the remainder
+        // before dividing. A plain floor(h / ratio) rounds one row too high
+        // at boundaries such as h=50, w=162 and anyres_max_9.
+        let scaled = |dim| {
+            let dim = f64::from(dim);
+            (((dim - dim % ratio) / ratio).round() as i32).max(1)
+        };
+        (scaled(h), scaled(w))
+    } else {
+        (h, w)
+    }
+}
+
+/// LLaVA-OneVision merged image-token count for one AnyRes image.
+pub fn onevision_image_tokens(
+    info: &AnyResTileInfo,
+    side: i32,
+    base_tokens: i32,
+    max_num_patches: i32,
+) -> i32 {
+    if info.num_tiles == 1 {
+        return base_tokens + 1;
+    }
+    let (h, w) = onevision_token_hw(info, side, max_num_patches);
+    base_tokens + h * (w + 1)
+}
+
+/// Non-antialiased bilinear resize for OneVision's projected NHWC features.
+/// mlx-vlm samples index zero when an output axis has a single position.
+pub(crate) fn onevision_resize(
+    features: &MlxArray,
+    output: (i32, i32),
+) -> anyhow::Result<UniquePtr<MlxArray>> {
+    let shape = mlxcel_core::array_shape(features);
+    anyhow::ensure!(
+        shape.len() == 4 && output.0 > 0 && output.1 > 0,
+        "invalid OneVision resize from {shape:?} to {output:?}"
+    );
+    let sliced;
+    let source = if output.0 == 1 || output.1 == 1 {
+        let h = if output.0 == 1 { 1 } else { shape[1] };
+        let w = if output.1 == 1 { 1 } else { shape[2] };
+        sliced = mlxcel_core::slice(features, &[0, 0, 0, 0], &[shape[0], h, w, shape[3]]);
+        &*sliced
+    } else {
+        features
+    };
+    let resized = crate::vision::dense::interpolate::resize_bilinear_nhwc(
+        source,
+        (output.0 as usize, output.1 as usize),
+        false,
+        false,
+    )?;
+    Ok(mlxcel_core::astype(
+        &resized,
+        mlxcel_core::array_dtype(features),
+    ))
+}
+
 /// Total merged image-token count for one image: `base_tokens + H * (W + 1)`
 /// (the `+1` per row is the appended `image_newline` column). Must use the same
 /// integer math as feature packing.
@@ -216,6 +292,20 @@ impl AnyResProcessor {
         let pixel_values =
             mlxcel_core::from_slice_f32(&data, &[total_tiles, sz as i32, sz as i32, 3]);
         (pixel_values, infos)
+    }
+
+    /// Preprocess video frames as square SigLIP inputs. OneVision's video path
+    /// does not use AnyRes tiling: every sampled frame becomes one bicubically
+    /// resized and normalized image.
+    pub fn preprocess_video_clips(&self, clips: &[Vec<DynamicImage>]) -> UniquePtr<MlxArray> {
+        let count: usize = clips.iter().map(Vec::len).sum();
+        let sz = self.image_size;
+        let mut data = Vec::with_capacity(count * sz as usize * sz as usize * 3);
+        for frame in clips.iter().flatten() {
+            let square = frame.resize_exact(sz, sz, FilterType::CatmullRom).to_rgb8();
+            self.push_tile(&square, 0, 0, &mut data);
+        }
+        mlxcel_core::from_slice_f32(&data, &[count as i32, sz as i32, sz as i32, 3])
     }
 }
 

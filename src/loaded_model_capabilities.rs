@@ -87,6 +87,7 @@ pub enum VlmRuntimeRef<'a> {
     Lfm3Omni(&'a crate::models::Lfm3OmniModel),
     /// PLaMo 2.1 VL (plamo2vl) runtime (SigLIP tiles + MLP adapter + PLaMo 2).
     Plamo2Vl(&'a vision::Plamo2VlModel),
+    LlavaOnevision(&'a vision::LlavaOnevisionVLModel),
     GraniteVision(&'a vision::GraniteVisionVLModel),
     Granite4Vision(&'a vision::Granite4VisionVLModel),
     GraniteDocling(&'a vision::GraniteDoclingVlModel),
@@ -328,6 +329,7 @@ impl LoadedModel {
             } else {
                 VlmRuntimeRef::Standard(&vlm.vision)
             }),
+            Self::LlavaOnevisionVLM(model) => Some(VlmRuntimeRef::LlavaOnevision(model)),
             Self::GraniteVisionVLM(model) => Some(VlmRuntimeRef::GraniteVision(model)),
             Self::Granite4VisionVLM(model) => Some(VlmRuntimeRef::Granite4Vision(model)),
             Self::GraniteDoclingVLM(model) => Some(VlmRuntimeRef::GraniteDocling(model)),

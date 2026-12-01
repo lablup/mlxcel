@@ -723,6 +723,7 @@ pub fn model_type_has_native_video(model_type: ModelType) -> bool {
         model_type,
         ModelType::Gemma4VLM
             | ModelType::Gemma4Unified
+            | ModelType::LlavaOnevisionVLM
             | ModelType::InklingVLM
             | ModelType::KimiVL
             | ModelType::KimiK25
@@ -1345,6 +1346,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "minicpm_ocr" => Ok(ModelType::MiniCPMOcrVLM),
         "moondream3" => Ok(ModelType::Moondream3VLM),
         "moondream2" | "moondream1" => Ok(ModelType::Moondream2VLM),
+        "llava_onevision" => Ok(ModelType::LlavaOnevisionVLM),
         "granite_vision" => Ok(ModelType::GraniteVisionVLM),
         "granite4_vision" => Ok(ModelType::Granite4VisionVLM),
         "granite_docling" => Ok(ModelType::GraniteDoclingVLM),

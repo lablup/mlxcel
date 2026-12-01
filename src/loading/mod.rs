@@ -424,6 +424,7 @@ fn try_load_vlm_model_from_dir(
         ModelType::Gemma3VLM => Some(load_gemma3_vlm(model_path)?),
         ModelType::Gemma4VLM => Some(load_gemma4_vlm(model_path)?),
         ModelType::Gemma4Unified => Some(load_gemma4_unified(model_path)?),
+        ModelType::LlavaOnevisionVLM => Some(load_llava_onevision_vlm(model_path)?),
         ModelType::LlavaVLM => Some(load_llava_vlm(model_path)?),
         ModelType::GraniteVisionVLM => Some(load_granite_vision_vlm(model_path)?),
         ModelType::Granite4VisionVLM => Some(load_granite4_vision_vlm(model_path)?),

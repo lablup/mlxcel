@@ -963,6 +963,163 @@ pub(crate) fn load_llava_bunny_vlm(model_path: &Path) -> Result<LoadedModel> {
     Ok(LoadedModel::LlavaVLM(vlm))
 }
 
+/// Map both published HF layouts directly to the keys consumed by Qwen2,
+/// SigLIP and the projector. Converted checkpoints may omit `vision_model`.
+fn onevision_weight_key(key: &str) -> String {
+    if let Some(suffix) = key.strip_prefix("model.language_model.") {
+        return format!("model.{suffix}");
+    }
+    if let Some(suffix) = key.strip_prefix("language_model.") {
+        return suffix.to_owned();
+    }
+    let key = key
+        .strip_prefix("model.")
+        .filter(|suffix| {
+            suffix.starts_with("vision_tower.")
+                || suffix.starts_with("multi_modal_projector.")
+                || *suffix == "image_newline"
+        })
+        .unwrap_or(key);
+    if let Some(suffix) = key.strip_prefix("vision_tower.")
+        && !suffix.starts_with("vision_model.")
+    {
+        return format!("vision_tower.vision_model.{suffix}");
+    }
+    key.to_owned()
+}
+
+/// Load a LLaVA-OneVision checkpoint with its Qwen2 decoder, SigLIP tower,
+/// projector and learned separator for packed image and video features.
+pub(crate) fn load_llava_onevision_vlm(model_path: &Path) -> Result<LoadedModel> {
+    use anyhow::{Context, ensure};
+    use vision::processors::anyres::AnyResProcessor;
+
+    let (raw, full) = read_sanitized_vlm_config(model_path)?;
+    let mut config: VLMConfig = parse_vlm_config(&raw, "LLaVA-OneVision config")?;
+    resolve_llava_vision_hidden_act(&mut config, &full);
+    let text = &mut config.text_config;
+    let object = super::require_object_mut(text, "OneVision text_config")?;
+    // HF omits Qwen2Config values equal to their defaults.
+    object
+        .entry("model_type")
+        .or_insert_with(|| Value::from("qwen2"));
+    object
+        .entry("rms_norm_eps")
+        .or_insert_with(|| Value::from(1e-6));
+    inherit_text_quantization_if_missing(text, &full)?;
+    let mut args: models::qwen2::ModelArgs = serde_json::from_value(text.clone())?;
+    ensure!(
+        args.model_type == "qwen2",
+        "OneVision requires a Qwen2 text decoder"
+    );
+    args.set_checkpoint_label(model_path);
+    let weights: WeightMap = load_vlm_weights_common(model_path, None)?
+        .into_iter()
+        .map(|(key, tensor)| (onevision_weight_key(&key), tensor))
+        .filter(|(key, _)| !(args.tie_word_embeddings && key.starts_with("lm_head.")))
+        .collect();
+    let text_model =
+        models::Qwen2Model::from_weights(&weights, &args).map_err(anyhow::Error::msg)?;
+    let vc = &config.vision_config;
+    ensure!(
+        vc.patch_size > 0 && vc.image_size >= vc.patch_size,
+        "invalid OneVision image and patch sizes"
+    );
+    let side = i32::try_from(vc.image_size / vc.patch_size)?;
+    let group_size = args.group_size();
+    let bits = args.bits();
+    let layer = i32::try_from(
+        full.get("vision_feature_layer")
+            .and_then(Value::as_i64)
+            .unwrap_or(-1),
+    )?;
+    let selection = full
+        .get("vision_feature_select_strategy")
+        .and_then(Value::as_str)
+        .unwrap_or("full");
+    ensure!(
+        selection == "full",
+        "OneVision requires full SigLIP patch features"
+    );
+    let tower = vision::encoders::siglip::SigLipVisionModel::from_weights_with_quant(
+        &weights,
+        vc,
+        "vision_tower.vision_model",
+        group_size,
+        bits,
+    )
+    .map_err(anyhow::Error::msg)?
+    .with_feature_selection(layer, selection.to_owned());
+    let projector = vision::connectors::mlp::MLPProjector::from_weights(
+        &weights,
+        "multi_modal_projector",
+        group_size,
+        bits,
+    )
+    .map_err(anyhow::Error::msg)?;
+    ensure!(
+        weights.contains_key("image_newline"),
+        "missing OneVision image_newline weight"
+    );
+    let newline = vision::weights::load_dense_param(
+        &weights,
+        "image_newline",
+        &[args.hidden_size as i32],
+        Some((group_size, bits)),
+    )
+    .map_err(anyhow::Error::msg)?;
+    let size = i32::try_from(vc.image_size)?;
+    let pinpoints: Vec<(i32, i32)> = match full.get("image_grid_pinpoints") {
+        Some(value) => {
+            serde_json::from_value(value.clone()).context("invalid image_grid_pinpoints")?
+        }
+        None => (1..=6)
+            .flat_map(|h| (1..=6).map(move |w| (h * size, w * size)))
+            .collect(),
+    };
+    ensure!(
+        !pinpoints.is_empty()
+            && pinpoints
+                .iter()
+                .all(|&(h, w)| h > 0 && w > 0 && h % size == 0 && w % size == 0),
+        "OneVision grid pinpoints must be positive whole tiles"
+    );
+    let aspect = full
+        .get("vision_aspect_ratio")
+        .and_then(Value::as_str)
+        .unwrap_or("anyres_max_9");
+    let max_patches = aspect
+        .strip_prefix("anyres_max_")
+        .and_then(|n| n.parse::<i32>().ok())
+        .filter(|&n| n > 0)
+        .context("invalid OneVision vision_aspect_ratio")?;
+    Ok(LoadedModel::LlavaOnevisionVLM(
+        vision::LlavaOnevisionVLModel {
+            text_model,
+            vision_tower: tower,
+            projector,
+            image_newline: newline,
+            processor: AnyResProcessor::new(pinpoints, size as u32),
+            image_token_index: i32::try_from(
+                full.get("image_token_index")
+                    .or_else(|| full.get("image_token_id"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(151646),
+            )?,
+            video_token_index: i32::try_from(
+                full.get("video_token_index")
+                    .or_else(|| full.get("video_token_id"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(151647),
+            )?,
+            feature_side: side,
+            base_tokens: side * side,
+            max_num_patches: max_patches,
+            eos_token_ids: crate::loading::merged_eos_token_ids(args.eos_token_ids(), model_path),
+        },
+    ))
+}
+
 #[cfg(test)]
 #[path = "vlm_llava_tests.rs"]
 mod tests;

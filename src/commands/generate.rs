@@ -1157,6 +1157,7 @@ fn cli_video_content_part_count(model_path: &Path, num_videos: usize) -> usize {
     match mlxcel::models::get_model_type(model_path) {
         Ok(
             mlxcel::models::ModelType::Gemma4Unified
+            | mlxcel::models::ModelType::LlavaOnevisionVLM
             | mlxcel::models::ModelType::Lfm3VL
             | mlxcel::models::ModelType::Lfm3Omni
             | mlxcel::models::ModelType::Qwen2VL

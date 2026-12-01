@@ -3439,6 +3439,22 @@ fn prepare_request_video_embeddings(
         );
     }
 
+    if let LoadedModel::LlavaOnevisionVLM(onevision) = model {
+        let clips = decode_request_videos(videos, video_knobs)?;
+        let stills = if images.is_empty() {
+            Vec::new()
+        } else {
+            decode_request_images(images)?
+        };
+        return crate::multimodal::llava_onevision::prepare_media(
+            onevision,
+            prompt_tokens,
+            &stills,
+            &clips,
+        )
+        .map(Some);
+    }
+
     // Kimi-VL / Kimi-VL 2.5 (kimi_k25) MoonViT 3D video path (issue #551).
     if let LoadedModel::KimiVL(kimi) = model {
         return prepare_kimi_vl_video_embeddings(kimi, prompt_tokens, images, videos, video_knobs);
@@ -4352,7 +4368,7 @@ fn prepare_gemma4_unified_video_embeddings(
     image_soft_tokens: Option<usize>,
     video_knobs: crate::multimodal::video::VideoFrameKnobs,
 ) -> Result<Option<InputEmbeddings>> {
-    let decoded_videos = gemma4_unified_server_decode_videos(videos, video_knobs)?;
+    let decoded_videos = decode_request_videos(videos, video_knobs)?;
     // Optional companion images (e.g. user passes both image_url and video_url).
     let processed_images =
         gemma4_unified_server_images(unified, prompt_tokens, images, image_soft_tokens)?;
@@ -4374,7 +4390,7 @@ fn prepare_gemma4_unified_video_embeddings(
 /// handle; on Unix that is fd-backed, so ffmpeg reads from the open file
 /// description the resolver already validated rather than re-opening the
 /// canonical path.
-fn gemma4_unified_server_decode_videos(
+fn decode_request_videos(
     videos: &[crate::server::media::ResolvedVideo],
     video_knobs: crate::multimodal::video::VideoFrameKnobs,
 ) -> Result<Vec<Vec<image::DynamicImage>>> {
@@ -4403,7 +4419,7 @@ fn gemma4_unified_server_decode_videos(
     }
 
     tracing::info!(
-        "Gemma4 Unified video request: decoded {} video(s) ({} total frames after sampling)",
+        "Video request: decoded {} video(s) ({} total frames after sampling)",
         decoded_videos.len(),
         decoded_videos.iter().map(Vec::len).sum::<usize>()
     );
@@ -4491,7 +4507,7 @@ fn prepare_gemma4_unified_video_and_audio_embeddings(
     // combined path from being the cheaper way to buy that work.
     let audio_input = gemma4_unified_server_audio_features(unified, audio_data)?;
 
-    let decoded_videos = gemma4_unified_server_decode_videos(videos, video_knobs)?;
+    let decoded_videos = decode_request_videos(videos, video_knobs)?;
     let processed_images =
         gemma4_unified_server_images(unified, prompt_tokens, images, image_soft_tokens)?;
     let video_frames = gemma4_unified_server_video_frames(unified, prompt_tokens, &decoded_videos)?;
