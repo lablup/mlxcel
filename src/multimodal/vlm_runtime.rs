@@ -2631,6 +2631,15 @@ where
                 preparation: Some(stats),
             }))
         }
+        VlmRuntimeRef::LlavaOnevision(model) => Ok(Some(PreparedVlmEmbeddings {
+            embeddings: crate::multimodal::llava_onevision::prepare_media(
+                model,
+                prompt_tokens,
+                images,
+                &[],
+            )?,
+            preparation: None,
+        })),
         VlmRuntimeRef::GraniteVision(granite) => {
             // AnyRes tiling: each image becomes `1 + n_tiles_h*n_tiles_w` tiles
             // (base tile + grid), and packs into `729 + H*(W+1)` merged tokens.

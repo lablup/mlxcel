@@ -621,6 +621,7 @@ pub enum ModelType {
     Gemma4VLM,         // Gemma 4 VLM (vision-language)
     Gemma4Unified,     // Gemma 4 Unified (encoder-free text + vision + audio)
     LlavaVLM,          // LLaVA (CLIP/SigLIP + Llama/Qwen2)
+    LlavaOnevisionVLM, // LLaVA-OneVision (SigLIP + Qwen2, AnyRes and video)
     GraniteVisionVLM,  // Granite Vision (SigLIP multi-tap + Granite text, AnyRes)
     Granite4VisionVLM, // Granite 4 Vision (SigLIP + window-QFormer + Granite-4 hybrid)
     DeepSeekOcrVLM,    // DeepSeek-OCR (SAM + CLIP + DeepSeek MoE decoder)
@@ -987,6 +988,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Gemma4VLM,
     ModelType::Gemma4Unified,
     ModelType::LlavaVLM,
+    ModelType::LlavaOnevisionVLM,
     ModelType::GraniteVisionVLM,
     ModelType::Granite4VisionVLM,
     ModelType::DeepSeekOcrVLM,
@@ -1616,6 +1618,7 @@ impl ModelType {
 
             // ----- Other VLM (cross-family vision-language stacks) -----
             ModelType::LlavaVLM => ("LLaVA (CLIP/SigLIP + Llama/Qwen2)", "Other VLM"),
+            ModelType::LlavaOnevisionVLM => ("LLaVA-OneVision (SigLIP + Qwen2)", "LLaVA-OneVision"),
             ModelType::GraniteVisionVLM => ("Granite Vision (SigLIP + Granite)", "Granite VLM"),
             ModelType::Granite4VisionVLM => (
                 "Granite 4 Vision (SigLIP + Granite 4 hybrid)",
@@ -1773,6 +1776,7 @@ mod metadata_tests {
             Gemma4VLM,
             Gemma4Unified,
             LlavaVLM,
+            LlavaOnevisionVLM,
             GraniteVisionVLM,
             Granite4VisionVLM,
             DeepSeekOcrVLM,

@@ -337,3 +337,48 @@ fn llava_text_model_reports_tokenizer_eos() {
         vec![2]
     );
 }
+
+#[test]
+fn onevision_checkpoint_layouts_resolve_to_the_same_tower_and_decoder_keys() {
+    for (old, new, canonical) in [
+        (
+            "language_model.model.embed_tokens.weight",
+            "model.language_model.embed_tokens.weight",
+            "model.embed_tokens.weight",
+        ),
+        (
+            "language_model.lm_head.weight",
+            "lm_head.weight",
+            "lm_head.weight",
+        ),
+        (
+            "vision_tower.vision_model.embeddings.patch_embedding.weight",
+            "model.vision_tower.embeddings.patch_embedding.weight",
+            "vision_tower.vision_model.embeddings.patch_embedding.weight",
+        ),
+        (
+            "multi_modal_projector.linear_1.weight",
+            "model.multi_modal_projector.linear_1.weight",
+            "multi_modal_projector.linear_1.weight",
+        ),
+        ("image_newline", "model.image_newline", "image_newline"),
+    ] {
+        assert_eq!(super::onevision_weight_key(old), canonical);
+        assert_eq!(super::onevision_weight_key(new), canonical);
+    }
+}
+
+#[test]
+fn onevision_omitted_activation_uses_siglip_tanh() {
+    let full = serde_json::json!({
+        "model_type":"llava_onevision", "text_config":{},
+        "vision_config":{"model_type":"siglip_vision_model", "hidden_size":1152, "intermediate_size":4304,
+            "num_attention_heads":16, "num_hidden_layers":26,"patch_size":14, "image_size":384}
+    });
+    let mut config = serde_json::from_value(full.clone()).unwrap();
+    super::resolve_llava_vision_hidden_act(&mut config, &full);
+    assert_eq!(
+        config.vision_config.hidden_act,
+        crate::vision::config::VisionHiddenActivation::GeluPytorchTanh
+    );
+}

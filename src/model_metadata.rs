@@ -126,6 +126,7 @@ macro_rules! for_each_model_registration {
             Gemma4VLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Gemma4 VLM cannot be loaded with LoRA adapters yet") };
             Gemma4Unified => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Gemma4 Unified cannot be loaded with LoRA adapters yet") };
             LlavaVLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("LLaVA VLM cannot be loaded with LoRA adapters yet") };
+            LlavaOnevisionVLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("LLaVA-OneVision cannot be loaded with LoRA adapters yet") };
             GraniteVisionVLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Granite Vision VLM cannot be loaded with LoRA adapters yet") };
             Granite4VisionVLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Granite 4 Vision VLM cannot be loaded with LoRA adapters yet") };
             DeepSeekOcrVLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("DeepSeek-OCR VLM cannot be loaded with LoRA adapters yet") };

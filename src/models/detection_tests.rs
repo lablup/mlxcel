@@ -1355,6 +1355,20 @@ fn deepseek_v2_label_keeps_the_deepseek_v2_route() {
 }
 
 #[test]
+fn llava_onevision_qwen2_config_selects_native_video_family() {
+    let model_dir = temp_path("llava_onevision");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        r#"{"architectures":["LlavaOnevisionForConditionalGeneration"],"model_type":"llava_onevision","text_config":{"model_type":"qwen2","hidden_size":896},"vision_config":{"model_type":"siglip_vision_model","image_size":384,"patch_size":14}}"#,
+    ).unwrap();
+    let detected = super::detection::get_model_type(&model_dir).unwrap();
+    assert_eq!(detected, ModelType::LlavaOnevisionVLM);
+    assert!(super::detection::model_type_has_native_video(detected));
+    fs::remove_dir_all(model_dir).unwrap();
+}
+
+#[test]
 fn granite_vision_model_type_is_detected() {
     // MLX conversions ship `model_type: "granite_vision"`.
     let model_dir = temp_path("granite_vision");

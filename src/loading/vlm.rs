@@ -176,7 +176,9 @@ pub(crate) use lfm2_vl::load_lfm2_vl;
 pub(crate) use lfm3_vl::load_lfm3_vl;
 #[cfg(feature = "xla-iree")]
 pub(crate) use llava::load_llava_iree_host_preprocessor;
-pub(crate) use llava::{load_llava_bunny_vlm, load_llava_host_preprocessor, load_llava_vlm};
+pub(crate) use llava::{
+    load_llava_bunny_vlm, load_llava_host_preprocessor, load_llava_onevision_vlm, load_llava_vlm,
+};
 pub(crate) use llmjp_vl::load_llmjp_vl;
 pub(crate) use locateanything::load_locateanything_vlm;
 pub(crate) use mage_vl::load_mage_vl;
