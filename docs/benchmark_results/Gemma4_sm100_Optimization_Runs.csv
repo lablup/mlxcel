@@ -1,0 +1,48 @@
+run_id,date,step,level,variant,build,cuda_graphs,workload,metric,value,unit,notes
+s0-01,2026-12-02,0-baseline,model,upstream,release,off,pp512/tg128,prefill,2494.07,tok/s,first run; checkpoint on NFS
+s0-01,2026-12-02,0-baseline,model,upstream,release,off,pp512/tg128,decode,60.33,tok/s,first run; checkpoint on NFS; not reproduced on the local copy
+s0-02,2026-12-02,0-baseline,model,upstream,release,off,pp512/tg128,prefill,2899.59,tok/s,local copy
+s0-02,2026-12-02,0-baseline,model,upstream,release,off,pp512/tg128,decode,51.33,tok/s,local copy
+s0-03,2026-12-02,0-baseline,model,upstream,release,on,pp512/tg128,prefill,2990.09,tok/s,MLX_USE_CUDA_GRAPHS=1
+s0-03,2026-12-02,0-baseline,model,upstream,release,on,pp512/tg128,decode,63.67,tok/s,MLX_USE_CUDA_GRAPHS=1
+s0-04,2026-12-02,0-baseline,model,upstream,test-fast,off,pp512/tg128,prefill,2903.80,tok/s,
+s0-04,2026-12-02,0-baseline,model,upstream,test-fast,off,pp512/tg128,decode,51.67,tok/s,
+s0-05,2026-12-02,0-baseline,model,upstream,test-fast,on,pp512/tg128,prefill,2951.38,tok/s,
+s0-05,2026-12-02,0-baseline,model,upstream,test-fast,on,pp512/tg128,decode,58.96,tok/s,
+s1-01,2026-12-02,1-profile,model,upstream,release,off,tg64,gpu_busy,97.2,percent,nsys decode window
+s1-01,2026-12-02,1-profile,model,upstream,release,off,tg64,fp_qmv_single,7.777,ms/token,177 launches per token
+s1-01,2026-12-02,1-profile,model,upstream,release,off,tg64,gemv_single,3.701,ms/token,227 launches per token
+s1-01,2026-12-02,1-profile,model,upstream,release,off,tg64,rms_norm_small,2.441,ms/token,414 launches per token
+s1-01,2026-12-02,1-profile,model,upstream,release,off,tg64,kernel_sdpav_1pass,1.329,ms/token,49 launches per token
+s2-mb-ld,2026-12-02,2-nvfp4-gemv,microbench,load-only,nvcc sm_100a,n/a,21504x5376,kernel_time,10.78,us,memory floor for the access pattern
+s2-mb-ld,2026-12-02,2-nvfp4-gemv,microbench,load-only,nvcc sm_100a,n/a,5376x21504,kernel_time,10.79,us,memory floor for the access pattern
+s2-mb-up,2026-12-02,2-nvfp4-gemv,model,upstream fp_qmv_single,release,off,21504x5376+5376x21504,kernel_time,43.9,us,average over gate/up/down from nsys
+s2-mb-v1,2026-12-02,2-nvfp4-gemv,microbench,V1 R=4 U=2 W=4 (CUDA cores; f16 bit-trick; fp32 FMA),nvcc sm_100a,n/a,21504x5376,kernel_time,29.38,us,
+s2-mb-v1,2026-12-02,2-nvfp4-gemv,microbench,V1 R=2 U=4 W=4 (CUDA cores; f16 bit-trick; fp32 FMA),nvcc sm_100a,n/a,5376x21504,kernel_time,33.30,us,
+s2-mb-v2,2026-12-02,2-nvfp4-gemv,microbench,V2 R=2 U=2 W=4 (CUDA cores; integer-only dequant),nvcc sm_100a,n/a,21504x5376,kernel_time,32.58,us,no better than V1
+s2-mb-v2,2026-12-02,2-nvfp4-gemv,microbench,V2 R=2 U=2 W=4 (CUDA cores; integer-only dequant),nvcc sm_100a,n/a,5376x21504,kernel_time,35.28,us,no better than V1
+s2-mb-tc1,2026-12-02,2-nvfp4-gemv,microbench,TC1 one warp per 16 rows (bf16 mma; prmt LUT dequant),nvcc sm_100a,n/a,21504x5376,kernel_time,40.67,us,too few warps
+s2-mb-tc1,2026-12-02,2-nvfp4-gemv,microbench,TC1 one warp per 16 rows (bf16 mma; prmt LUT dequant),nvcc sm_100a,n/a,5376x21504,kernel_time,95.92,us,too few warps
+s2-mb-tc2,2026-12-02,2-nvfp4-gemv,microbench,TC2 split-K W=8 (bf16 mma; prmt LUT dequant),nvcc sm_100a,n/a,21504x5376,kernel_time,29.05,us,issue bound on PRMT/LOP3
+s2-mb-tc2,2026-12-02,2-nvfp4-gemv,microbench,TC2 split-K W=16 (bf16 mma; prmt LUT dequant),nvcc sm_100a,n/a,5376x21504,kernel_time,35.54,us,issue bound on PRMT/LOP3
+s2-mb-tc3,2026-12-02,2-nvfp4-gemv,microbench,TC3 TC2 + scales and x staged in smem,nvcc sm_100a,n/a,21504x5376,kernel_time,30.67,us,no gain
+s2-mb-tc3,2026-12-02,2-nvfp4-gemv,microbench,TC3 TC2 + scales and x staged in smem,nvcc sm_100a,n/a,5376x21504,kernel_time,36.91,us,no gain
+s2-mb-tc4,2026-12-02,2-nvfp4-gemv,microbench,TC4 f16 mma; hardware cvt.e2m1x2; scaled f16 x in smem; W=4,nvcc sm_100a,n/a,21504x5376,kernel_time,21.40,us,selected
+s2-mb-tc4,2026-12-02,2-nvfp4-gemv,microbench,TC4 f16 mma; hardware cvt.e2m1x2; scaled f16 x in smem; W=16,nvcc sm_100a,n/a,5376x21504,kernel_time,25.56,us,selected
+s2-mb-tc5,2026-12-02,2-nvfp4-gemv,microbench,TC5 TC4 with persistent blocks,nvcc sm_100a,n/a,21504x5376,kernel_time,22.14,us,no gain
+s2-mb-tc5,2026-12-02,2-nvfp4-gemv,microbench,TC5 TC4 with persistent blocks,nvcc sm_100a,n/a,5376x21504,kernel_time,26.67,us,no gain
+s2-mb-tc6,2026-12-02,2-nvfp4-gemv,microbench,TC6 TC4 with T row tiles per block,nvcc sm_100a,n/a,21504x5376,kernel_time,20.73,us,T=2 W=8; worse for down
+s2-mb-tc6,2026-12-02,2-nvfp4-gemv,microbench,TC6 TC4 with T row tiles per block,nvcc sm_100a,n/a,5376x21504,kernel_time,30.48,us,T=2 W=16
+s2-mb-tc7,2026-12-02,2-nvfp4-gemv,microbench,TC7 TC4 without prologue (x pre-converted),nvcc sm_100a,n/a,21504x5376,kernel_time,17.52,us,needs a 3.5 us prep kernel
+s2-mb-tc7,2026-12-02,2-nvfp4-gemv,microbench,TC7 TC4 without prologue (x pre-converted),nvcc sm_100a,n/a,5376x21504,kernel_time,24.28,us,needs a 7.1 us prep kernel
+s2-01,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),test-fast,off,pp512/tg128,decode,51.29,tok/s,
+s2-01,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),test-fast,off,pp512/tg128,prefill,2623.09,tok/s,
+s2-02,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),test-fast,on,pp512/tg128,decode,60.40,tok/s,
+s2-02,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),test-fast,on,pp512/tg128,prefill,2951.90,tok/s,
+s2-03,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,test-fast,off,pp512/tg128,decode,57.11,tok/s,
+s2-03,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,test-fast,off,pp512/tg128,prefill,2882.08,tok/s,
+s2-04,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,test-fast,on,pp512/tg128,decode,79.44,tok/s,
+s2-04,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,test-fast,on,pp512/tg128,prefill,2986.64,tok/s,
+s2-val-01,2026-12-02,2-nvfp4-gemv,microbench,stock arithmetic vs fp64,nvcc sm_100a,n/a,21504x5376,relative_error,1.64e-3,ratio,same for TC4
+s2-val-01,2026-12-02,2-nvfp4-gemv,microbench,stock arithmetic vs fp64,nvcc sm_100a,n/a,5376x21504,relative_error,1.66e-3,ratio,same for TC4
+s2-val-02,2026-12-02,2-nvfp4-gemv,model,TC4 vs stock greedy,test-fast,off,8 prompts x 200 tokens,identical_sequences,5,of 8,others first differ at tokens 76/117/150 on near-ties

@@ -493,6 +493,26 @@ if(MLX_BUILD_CUDA)
       STATUS
         "Hardware block-float converter: fp_quantize.cu also compiled for "
         "${_fp_quantize_arch_flags}")
+    # The same reasoning covers the decode side: the mlxcel overlay of
+    # `qmm/fp_qmv.cu` uses the hardware `cvt.rn.f16x2.e2m1x2` unpack in its
+    # tensor-core NVFP4 matrix-vector kernel, under the same
+    # `__CUDA_ARCH_SPECIFIC__` guard, and falls back to a software unpack in
+    # the plain image. Its kernels are internal to the TU as well.
+    set(_fp_qmv "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/qmm/fp_qmv.cu")
+    if(NOT EXISTS "${_fp_qmv}")
+      message(
+        FATAL_ERROR
+          "MLX_CUDA_ARCHITECTURES names a Blackwell target but ${_fp_qmv} "
+          "does not exist, so the tensor-core NVFP4 decode kernel would lose "
+          "its hardware e2m1 unpack. Update this path for the current MLX pin.")
+    endif()
+    set_source_files_properties(
+      "${_fp_qmv}" TARGET_DIRECTORY mlx PROPERTIES COMPILE_OPTIONS
+      "${_fp_quantize_arch_flags}")
+    message(
+      STATUS
+        "Hardware e2m1 unpack: qmm/fp_qmv.cu also compiled for "
+        "${_fp_quantize_arch_flags}")
   endif()
 endif()
 
