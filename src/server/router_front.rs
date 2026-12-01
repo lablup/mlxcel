@@ -856,7 +856,6 @@ fn request_declares_media(request: &ChatCompletionRequest) -> bool {
         || !request.video_urls().is_empty()
 }
 
-/// Core chat routing logic: tokenizes, sends to prefill, merges result.
 /// Reject a request that explicitly sets `ignore_eos: true` (#3386).
 ///
 /// The suppression is a token bias synthesized at scheduler admission from the
@@ -875,6 +874,7 @@ fn reject_request_ignore_eos(ignore_eos: Option<bool>, route: &str) -> Option<Re
     })
 }
 
+/// Core chat routing logic: tokenizes, sends to prefill, merges result.
 async fn route_chat(
     state: Arc<RouterState>,
     live: Arc<LiveSettings>,
