@@ -2483,7 +2483,7 @@ pub fn validate_quantization_biases(mode: &str, has_biases: bool) -> Result<(), 
 /// `prefix` names the offending tensor in every error.
 ///
 /// Used by: DeepSeek V3, DeepSeek V3.2, KimiLinear, LongCat Flash NGram,
-///          Youtu-VL (MLA `kv_b_proj` decomposition)
+///          Bailing Hybrid, Youtu-VL (MLA `kv_b_proj` decomposition)
 pub fn infer_mla_quantization_params(
     weight_shape: &[i32],
     scales_shape: &[i32],

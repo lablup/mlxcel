@@ -387,6 +387,7 @@ fn snapshot_family_is_model_aware(
                 | "falcon_h1"
                 | "lfm2"
                 | "bailing_moe_linear"
+                | "bailing_hybrid"
                 | "nemotron_h"
                 | "mamba"
                 | "mamba2"

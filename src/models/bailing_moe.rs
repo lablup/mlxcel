@@ -104,7 +104,7 @@ use std::path::Path;
 
 use crate::models::gpt2::{dim_eq, validate_embedding_table};
 use crate::models::switch_layers::{
-    SwitchGLU, fused_moe_enabled, group_mask_scores, moe_weighted_sum,
+    GroupMaskFill, SwitchGLU, fused_moe_enabled, group_mask_scores_with_fill, moe_weighted_sum,
 };
 
 // Configuration.
@@ -1398,6 +1398,11 @@ pub struct BailingMoeGate {
     pub routed_scaling_factor: f32,
     pub norm_topk_prob: bool,
     pub score_function: ScoreFunction,
+    /// Fill for experts in a group the grouped-routing mask drops. Upstream
+    /// `bailing_moe` / `bailing_moe_linear` use [`GroupMaskFill::Zero`];
+    /// `bailing_hybrid` needs [`GroupMaskFill::NegInf`] because its
+    /// `expert_bias` can make a kept score negative.
+    pub group_mask_fill: GroupMaskFill,
 }
 
 impl BailingMoeGate {
@@ -1438,7 +1443,12 @@ impl BailingMoeGate {
             None => mlxcel_core::copy(&orig_scores),
         };
         let selection = if self.n_group > 1 {
-            group_mask_scores(&selection, self.n_group, self.topk_group)
+            group_mask_scores_with_fill(
+                &selection,
+                self.n_group,
+                self.topk_group,
+                self.group_mask_fill,
+            )
         } else {
             selection
         };
@@ -1534,6 +1544,7 @@ impl BailingMoeGate {
             routed_scaling_factor: args.routed_scaling_factor,
             norm_topk_prob: args.norm_topk_prob,
             score_function: args.score_function(),
+            group_mask_fill: GroupMaskFill::Zero,
         })
     }
 }

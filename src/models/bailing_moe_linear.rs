@@ -128,7 +128,7 @@ use crate::models::bailing_moe::{
 };
 use crate::models::gpt2::{dim_eq, validate_embedding_table};
 use crate::models::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
-use crate::models::switch_layers::SwitchGLU;
+use crate::models::switch_layers::{GroupMaskFill, SwitchGLU};
 
 /// Chunk length for [`gla_chunked`].
 ///
@@ -944,6 +944,9 @@ impl ModelArgs {
 /// are reproduced exactly; the fallback is unreachable on
 /// `Ring-mini-linear-2.0` (16 heads) and is the only part of this function a
 /// real checkpoint does not exercise.
+///
+/// Used by: [`layer_decay`] (`bailing_moe_linear`), [`layer_decay_unshifted`]
+/// (`bailing_hybrid`).
 pub fn alibi_slopes(n: usize) -> Vec<f32> {
     fn power_of_2_slopes(n: usize) -> Vec<f32> {
         let ratio = 2f64.powf(-(2f64.powf(-((n as f64).log2() - 3.0))));
@@ -975,10 +978,43 @@ pub fn alibi_slopes(n: usize) -> Vec<f32> {
 /// decays. Layer 0 and layer 1 share the same factor (the `max(0, ...)` clamps
 /// both to 0), and the last layer's factor is `1e-5`, a decay of essentially
 /// zero retention.
+///
+/// Used by: `bailing_moe_linear::LinearAttention`.
 pub fn layer_decay(num_heads: usize, layer_idx: usize, num_hidden_layers: usize) -> Vec<f32> {
     let denom = num_hidden_layers.max(2) - 1;
     let layer_pos = layer_idx.saturating_sub(1);
     let layer_factor = 1.0 - (layer_pos as f64 / denom as f64) + 1e-5;
+    alibi_slopes(num_heads)
+        .into_iter()
+        .map(|s| (-(s as f64) * layer_factor) as f32)
+        .collect()
+}
+
+/// The per-head decay exponent `g` for one linear layer of a stack that does
+/// **not** shift its schedule, upstream `bailing_hybrid`'s
+/// `LinearAttention._get_slopes` tail.
+///
+/// ```text
+/// layer_factor = 1 - layer_idx / max(1, num_hidden_layers - 1) + 1e-5
+/// g            = -slopes * layer_factor
+/// ```
+///
+/// The only difference from [`layer_decay`] is the missing
+/// `max(0, layer_idx - 1)` clamp. Reusing [`layer_decay`] here would shift
+/// every layer's decay one position toward the first layer, so layer 0 and
+/// layer 1 would share a factor (as they do on Ring) and every later layer
+/// would decay slower than the reference. Nothing in the checkpoint
+/// contradicts it: the decay comes from no tensor at all, and the model still
+/// decodes fluent text.
+///
+/// Used by: `bailing_hybrid::HybridLinearAttention`.
+pub fn layer_decay_unshifted(
+    num_heads: usize,
+    layer_idx: usize,
+    num_hidden_layers: usize,
+) -> Vec<f32> {
+    let denom = num_hidden_layers.max(2) - 1;
+    let layer_factor = 1.0 - (layer_idx as f64 / denom as f64) + 1e-5;
     alibi_slopes(num_heads)
         .into_iter()
         .map(|s| (-(s as f64) * layer_factor) as f32)
@@ -996,6 +1032,14 @@ pub fn layer_decay(num_heads: usize, layer_idx: usize, num_hidden_layers: usize)
 /// This is the decode path. It is separate from [`gla_chunked`] only because a
 /// chunk of length one costs about twice the ops for the same arithmetic, and
 /// decode runs it once per layer per token.
+///
+/// The caller chooses the state dtype: `bailing_moe_linear` carries it in the
+/// activation dtype, `bailing_hybrid` in float32 (upstream
+/// `recurrent_gla` initializes `h` in `mx.float32`), which makes `exp_g` a
+/// float32 tensor there.
+///
+/// Used by: `bailing_moe_linear::LinearAttention`, `bailing_hybrid`
+/// (`HybridLinearAttention`), through [`gla_sequential`].
 pub fn gla_step(
     q: &MlxArray,
     k: &MlxArray,
@@ -1033,6 +1077,10 @@ pub fn gla_step(
 ///
 /// The per-step outputs are joined with one `stack` rather than a chain of
 /// `concatenate` calls, which would copy the whole prefix `L` times.
+///
+/// Used by: `bailing_moe_linear::LinearAttention`, `bailing_hybrid`
+/// (`HybridLinearAttention`, which passes a float32 `exp_g` and state and casts
+/// the returned output back to the query dtype).
 pub fn gla_sequential(
     q: &MlxArray,
     k: &MlxArray,
@@ -1162,6 +1210,13 @@ pub(crate) fn chunked_prefill_enabled_from(value: Option<&str>) -> bool {
 
 /// See [`chunked_prefill_enabled`] for when this runs and why it is the
 /// default.
+///
+/// The state dtype follows `state`: absent, it is whatever `k^T v` produces in
+/// the activation dtype; `bailing_hybrid` passes a float32 state so the carry
+/// stays float32, matching upstream's `h = zeros(..., float32)`.
+///
+/// Used by: `bailing_moe_linear::LinearAttention`, `bailing_hybrid`
+/// (`HybridLinearAttention`).
 pub fn gla_chunked(
     q: &MlxArray,
     k: &MlxArray,
@@ -1267,6 +1322,9 @@ pub fn gla_chunked(
 /// **without** a weight, flattens back, and only then multiplies by the
 /// full-width weight. A plain RMSNorm over the whole axis is a different
 /// function whenever `groups > 1`, and produces finite output either way.
+///
+/// Used by: `bailing_moe_linear::LinearAttention`,
+/// `bailing_hybrid::HybridLinearAttention` (`g_norm`).
 pub struct GroupRMSNorm {
     pub weight: UniquePtr<MlxArray>,
     /// A ones vector of the per-group width. `fast_rms_norm` takes a weight
@@ -1553,6 +1611,9 @@ impl mlxcel_core::batched_decode::SplitAttention for Attention {
 /// `state` is `[B, H, head_dim, head_dim]`, absent until the first token. The
 /// offset is tracked so a restored snapshot and the model's own bookkeeping
 /// agree; RoPE on this path reads the *global* layers' offset, not this one.
+///
+/// Used by: `bailing_moe_linear::BailingLinearCache`,
+/// `bailing_hybrid::BailingHybridModel` (whose state is float32).
 pub struct LinearAttentionCache {
     pub state: Option<UniquePtr<MlxArray>>,
     pub offset: i32,
@@ -1575,6 +1636,10 @@ impl Default for LinearAttentionCache {
 
 /// Per-layer cache: a KV cache on the global layers, a recurrent state on the
 /// linear ones.
+///
+/// Used by: `bailing_moe_linear::BailingMoeLinearModel`,
+/// `bailing_hybrid::BailingHybridModel` (the MLA layers store a
+/// `(kv_latent, k_pe)` pair in the `KVCache`).
 pub enum BailingLinearCache {
     Attention(KVCache),
     Linear(LinearAttentionCache),
@@ -1588,7 +1653,7 @@ impl BailingLinearCache {
         }
     }
 
-    fn snapshot_into(
+    pub(crate) fn snapshot_into(
         &self,
         snapshot: &mut mlxcel_core::generate::ModelStateSnapshot,
         prefix: &str,
@@ -1608,7 +1673,7 @@ impl BailingLinearCache {
         }
     }
 
-    fn restore_from(
+    pub(crate) fn restore_from(
         &mut self,
         snapshot: &mlxcel_core::generate::ModelStateSnapshot,
         prefix: &str,
@@ -1936,6 +2001,7 @@ fn load_gate(
         routed_scaling_factor: args.routed_scaling_factor,
         norm_topk_prob: args.norm_topk_prob,
         score_function: args.score_function(),
+        group_mask_fill: GroupMaskFill::Zero,
     })
 }
 
