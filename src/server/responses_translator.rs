@@ -709,6 +709,8 @@ fn output_to_input_items(output: &ResponseOutputItem) -> Vec<ResponseInputItem> 
                 name: None,
             }]
         }
+        // An incomplete call is visible in the response, but was never issued.
+        ResponseOutputItem::FunctionCall(f) if f.status == ResponseItemStatus::Incomplete => vec![],
         ResponseOutputItem::FunctionCall(f) => vec![ResponseInputItem::FunctionCall {
             call_id: f.call_id.clone(),
             name: f.name.clone(),
@@ -933,6 +935,23 @@ mod tests {
         ConversationRef, ResponseInput, ResponseReasoningConfig, ResponseTextConfig,
         ResponseTextFormat,
     };
+
+    #[test]
+    fn truncated_inkling_call_is_not_replayed_as_history() {
+        let mut call = ResponseFunctionCallOutput {
+            id: "fc_1".into(),
+            call_id: "call_1".into(),
+            name: "weather".into(),
+            arguments: "{}".into(),
+            status: ResponseItemStatus::Incomplete,
+        };
+        assert!(output_to_input_items(&ResponseOutputItem::FunctionCall(call.clone())).is_empty());
+        call.status = ResponseItemStatus::Completed;
+        assert!(matches!(
+            output_to_input_items(&ResponseOutputItem::FunctionCall(call)).as_slice(),
+            [ResponseInputItem::FunctionCall { call_id, .. }] if call_id == "call_1"
+        ));
+    }
 
     fn make_request(input: ResponseInput) -> CreateResponseRequest {
         CreateResponseRequest {

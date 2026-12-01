@@ -66,10 +66,14 @@ pub(super) const THINKING_MARKER_PAIRS: [(&str, &str); 10] = [
 ];
 
 fn has_inkling_primed_boundary(text: &str) -> bool {
-    text.find("<|end_message|>").is_some_and(|close| {
-        let answer = &text[close + "<|end_message|>".len()..];
-        answer.contains("<|message_model|>") && answer.contains("<|content_text|>")
-    })
+    let Some((first, rest)) = text.split_once(inkling::END_MESSAGE) else {
+        return false;
+    };
+    // An explicitly opened text segment is an answer, not a scratchpad the
+    // prompt opened. Preserve it when a second answer segment follows.
+    !first.contains("<|content_text|>")
+        && rest.contains(inkling::MESSAGE)
+        && rest.contains("<|content_text|>")
 }
 
 fn strip_thinking(text: &str) -> String {
@@ -566,15 +570,44 @@ pub fn parse_tool_calls_with_context(
     tools: Option<&[Tool]>,
     primed_open_thinking: bool,
 ) -> ToolCallParseResult {
+    parse_with_origins(raw_output, tools, primed_open_thinking, |_| {})
+}
+
+/// Streaming routes keep origins alongside the final parse, not in the public call records.
+pub(crate) fn parse_tool_calls_for_stream(
+    raw_output: &str,
+    tools: Option<&[Tool]>,
+    primed_open_thinking: bool,
+) -> (ToolCallParseResult, Vec<usize>) {
+    let mut origins = Vec::new();
+    let parsed = parse_with_origins(raw_output, tools, primed_open_thinking, |start| {
+        origins.push(start);
+    });
+    (parsed, origins)
+}
+
+fn parse_with_origins(
+    raw_output: &str,
+    tools: Option<&[Tool]>,
+    primed_open_thinking: bool,
+    mut record_origin: impl FnMut(usize),
+) -> ToolCallParseResult {
     // Inkling (#3228) closes thinking and invoke messages with the same
     // `<|end_message|>`, so its calls are taken from the raw output before the
     // thinking pass, which would otherwise pair a thinking open with the
     // close of a later call. The rest goes through the usual cleanup.
-    if let Some((calls, rest)) = inkling::extract_calls(raw_output) {
-        let calls = match tools {
-            Some(tools) => filter_by_tools(calls, tools),
-            None => calls,
-        };
+    if raw_output.contains(inkling::INVOKE) {
+        let names = tools.map(|tools| tools.iter().map(|t| t.function.name.as_str()).collect());
+        let (calls, rest) = inkling::extract_calls(raw_output, |call, start| {
+            if let Some(names) = &names {
+                let Some(name) = resolve_tool_name(&call.name, names) else {
+                    return false;
+                };
+                call.name = name.to_string();
+            }
+            record_origin(start);
+            true
+        });
         if !calls.is_empty() {
             return ToolCallParseResult {
                 format: Some(ToolCallFormat::Inkling),
@@ -1149,6 +1182,16 @@ mod tests {
     fn clean_structural_tokens_preserves_inkling_answer_closed_by_end_message() {
         let raw = "<|message_model|><|content_text|>Answer.<|end_message|>";
         assert_eq!(clean_structural_tokens(raw), "Answer.");
+        assert_eq!(thinking_marker_pair(raw), None);
+    }
+
+    #[test]
+    fn consecutive_inkling_text_segments_keep_the_published_empty_join() {
+        let raw = concat!(
+            "<|message_model|><|content_text|>First <|end_message|>",
+            "<|message_model|><|content_text|>second.<|end_message|>"
+        );
+        assert_eq!(clean_structural_tokens(raw), "First second.");
         assert_eq!(thinking_marker_pair(raw), None);
     }
 

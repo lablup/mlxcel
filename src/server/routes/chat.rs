@@ -717,8 +717,11 @@ pub(crate) async fn non_stream_chat_completion(
 
     // Try to parse tool calls from the output
     if tool_calls::should_parse_tool_calls(&request) {
+        let complete_prefix =
+            tool_calls::inkling_output_at_limit(&result.text, &result.finish_reason);
+        let parse_text = complete_prefix.unwrap_or(&result.text);
         let (shaped, parsed) = shape_tool_chat_reply(
-            &result.text,
+            parse_text,
             request.tools.as_deref(),
             primed_open_thinking,
             answer_wrapper,
@@ -726,21 +729,24 @@ pub(crate) async fn non_stream_chat_completion(
         );
         let tool_call_responses = tool_calls::build_tool_call_responses(&parsed, &request);
         if !tool_call_responses.is_empty() {
-            return Ok(Json(
-                ChatCompletionResponse::new_with_tool_calls(
-                    request_id,
-                    model_id,
-                    shaped.content,
-                    tool_call_responses,
-                    result.prompt_tokens,
-                    result.completion_tokens,
-                    logprobs,
-                )
-                .with_cached_tokens(cached_tokens, prompt_cache_enabled)
-                .with_reasoning_content_alias_field(shaped.reasoning_content, reasoning_alias_field)
-                .with_timings(timings.clone()),
-            ));
+            let mut response = ChatCompletionResponse::new_with_tool_calls(
+                request_id,
+                model_id,
+                shaped.content,
+                tool_call_responses,
+                result.prompt_tokens,
+                result.completion_tokens,
+                logprobs,
+            )
+            .with_cached_tokens(cached_tokens, prompt_cache_enabled)
+            .with_reasoning_content_alias_field(shaped.reasoning_content, reasoning_alias_field)
+            .with_timings(timings.clone());
+            if complete_prefix.is_some() {
+                response.choices[0].finish_reason = Some(result.finish_reason);
+            }
+            return Ok(Json(response));
         }
+
         // A forced tool_choice that ends here was not satisfied (#1319): either
         // the template is instruction-only, or the named filter above dropped
         // every call. Say so in the log; the client still gets the output.
@@ -1764,9 +1770,6 @@ async fn stream_chat_completion(
                             }
                         }
 
-                        // Tool-call names and argument fragments as they are
-                        // generated (#2396); the end-of-stream parse below
-                        // stays authoritative.
                         if let Some(tool_stream) = cb.tool_stream.as_mut() {
                             tool_stream.feed(
                                 &token,
@@ -1945,15 +1948,22 @@ async fn stream_chat_completion(
             Err(_) => "error".to_string(),
         };
 
-        if parse_tools && let Ok(cb) = cb_state.lock() {
+        let mut tool_call_turn = finish_reason == "tool_calls";
+        if parse_tools
+            && result.is_ok()
+            && let Ok(cb) = cb_state.lock()
+        {
+            let complete_prefix =
+                tool_calls::inkling_output_at_limit(&cb.accumulated, &finish_reason);
             let tools_ref = tools_for_parser.as_deref();
-            let mut parsed = snapshot_calls.unwrap_or_else(|| {
-                tool_calls::parse_tool_calls_with_context(
-                    &cb.accumulated,
+            let (mut parsed, origins) = match snapshot_calls {
+                Some(parsed) => (parsed, Vec::new()),
+                None => tool_calls::parse_tool_calls_for_stream(
+                    complete_prefix.unwrap_or(&cb.accumulated),
                     tools_ref,
                     primed_open_thinking,
-                )
-            });
+                ),
+            };
             let specific_fn = tool_choice
                 .as_ref()
                 .and_then(|tc| tc.specific_function())
@@ -1963,13 +1973,14 @@ async fn stream_chat_completion(
             let emitted =
                 count_tool_calls_reaching_client(&parsed.tool_calls, specific_fn.as_deref());
 
-            // #2396: calls streamed while generating keep their id and get
-            // only the unsent rest of their arguments; every other parsed
-            // call is emitted in one shot (the named-function filter applies).
+            // Only validated calls can become actionable SSE deltas.
             let final_chunks = match cb.tool_stream.as_ref() {
-                Some(tool_stream) => {
-                    tool_stream.finish(&mut parsed.tool_calls, &request_id_clone, &model_id_clone)
-                }
+                Some(tool_stream) => tool_stream.finish(
+                    &mut parsed.tool_calls,
+                    &origins,
+                    &request_id_clone,
+                    &model_id_clone,
+                ),
                 None => Vec::new(),
             };
             for chunk in &final_chunks {
@@ -1982,10 +1993,13 @@ async fn stream_chat_completion(
             // A failed generation stays `error` whatever its partial output
             // parsed as (#2877).
             if emitted > 0 && result.is_ok() {
-                finish_reason = "tool_calls".to_string();
+                tool_call_turn = true;
+                if complete_prefix.is_none() {
+                    finish_reason = "tool_calls".to_string();
+                }
             }
         }
-        if finish_reason != "tool_calls" {
+        if !tool_call_turn {
             warn_unmet_tool_choice(tool_choice.as_ref(), forced_format, &finish_reason);
         }
 
@@ -1993,7 +2007,7 @@ async fn stream_chat_completion(
         // exactly the deltas the client received. A tool-calling turn is
         // echoed back with its tool calls, which the store never fills.
         let mut stored_reasoning: Option<String> = None;
-        if finish_reason != "tool_calls"
+        if !tool_call_turn
             && result.is_ok()
             && let Some((scope, messages)) = &echo_record
             && let Ok(cb) = cb_state.lock()
@@ -2011,7 +2025,7 @@ async fn stream_chat_completion(
         // a content-only follow-up gets back from the store (#2118). Skipped
         // when the turn produced tool calls: that reply is echoed back as a
         // tool result, not as assistant content.
-        if finish_reason != "tool_calls"
+        if !tool_call_turn
             && let (Some(state), Some(request), Some(ctx)) =
                 (&warmup_state, &warmup_request, &warmup_ctx)
         {
@@ -2035,7 +2049,7 @@ async fn stream_chat_completion(
         // `log_if_reasoning_only` for the non-streaming counterpart). An error
         // result generated no tokens to ask the question about.
         let reasoning_only = match &result {
-            Ok(r) => cb_state
+            Ok(r) if !tool_call_turn => cb_state
                 .lock()
                 .map(|cb| {
                     stream_reasoning_only(
@@ -2046,7 +2060,7 @@ async fn stream_chat_completion(
                     )
                 })
                 .unwrap_or(false),
-            Err(_) => false,
+            _ => false,
         };
 
         // The stream is already open, so a failure travels as a frame, ahead
@@ -2840,12 +2854,12 @@ mod tests {
             tool_calls::ParsedToolCall {
                 name: "get_time".to_string(),
                 arguments: "{}".to_string(),
-                id: None,
+                ..Default::default()
             },
             tool_calls::ParsedToolCall {
                 name: "get_weather".to_string(),
                 arguments: "{}".to_string(),
-                id: None,
+                ..Default::default()
             },
         ];
         assert_eq!(count_tool_calls_reaching_client(&calls, None), 2);
@@ -2860,12 +2874,12 @@ mod tests {
             tool_calls::ParsedToolCall {
                 name: "get_time".to_string(),
                 arguments: "{}".to_string(),
-                id: None,
+                ..Default::default()
             },
             tool_calls::ParsedToolCall {
                 name: "get_weather".to_string(),
                 arguments: "{}".to_string(),
-                id: None,
+                ..Default::default()
             },
         ];
         assert_eq!(
@@ -2885,7 +2899,7 @@ mod tests {
         let calls = [tool_calls::ParsedToolCall {
             name: "get_time".to_string(),
             arguments: "{}".to_string(),
-            id: None,
+            ..Default::default()
         }];
         assert_eq!(
             count_tool_calls_reaching_client(&calls, Some("get_weather")),

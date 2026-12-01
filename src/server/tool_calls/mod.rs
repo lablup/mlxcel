@@ -31,6 +31,8 @@ pub mod stream_filter;
 pub mod types;
 
 pub use atem::render_muse_channels_for_display;
+pub(crate) use inkling::inkling_output_at_limit;
+pub(crate) use parser::parse_tool_calls_for_stream;
 pub use parser::{
     clean_structural_tokens, content_with_thinking_block, generate_tool_call_id, parse_tool_calls,
     parse_tool_calls_with_context, strip_answer_wrapper, thinking_marker_pair,

@@ -838,14 +838,24 @@ pub(crate) fn drive_response_run(
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
-    let mut parsed_tools = if parse_tools {
-        Some(tool_calls::parse_tool_calls_with_context(
-            &full_raw,
+    let complete_prefix = parse_tools
+        .then(|| tool_calls::inkling_output_at_limit(&full_raw, &result.finish_reason))
+        .flatten();
+    let parse_text = complete_prefix.unwrap_or(&full_raw);
+    let at_limit = stopped_at_limit(
+        auto.as_ref(),
+        &result.finish_reason,
+        complete_prefix.is_some(),
+    );
+    let (mut parsed_tools, origins) = if parse_tools {
+        let (parsed, origins) = tool_calls::parse_tool_calls_for_stream(
+            parse_text,
             tools_for_parser.as_deref(),
             primed_open_thinking,
-        ))
+        );
+        (Some(parsed), origins)
     } else {
-        None
+        (None, Vec::new())
     };
 
     let mut em = emitter_for_callback.lock().expect("emitter mutex");
@@ -904,7 +914,7 @@ pub(crate) fn drive_response_run(
         );
         // A `context_management` reply cut off at its output limit
         // (issue #2397).
-        if stopped_at_limit(auto.as_ref(), &result.finish_reason) {
+        if at_limit {
             message.status = ResponseItemStatus::Incomplete;
         }
         let msg_item = ResponseOutputItem::Message(message);
@@ -944,7 +954,13 @@ pub(crate) fn drive_response_run(
     if let (Some(parsed), Some(tool_stream)) = (parsed_tools.as_mut(), tool_stream.as_ref())
         && let Ok(tool_stream) = tool_stream.lock()
     {
-        for event in tool_stream.finish(&mut parsed.tool_calls, &mut em, &response_id) {
+        for event in tool_stream.finish(
+            &mut parsed.tool_calls,
+            &origins,
+            &mut em,
+            &response_id,
+            complete_prefix.is_some(),
+        ) {
             events.emit(&event);
         }
     }
@@ -964,7 +980,7 @@ pub(crate) fn drive_response_run(
         if cancel_acknowledged || cancelled_for_status.load(Ordering::Relaxed) {
             (ResponseStatus::Cancelled, None)
         } else {
-            final_status(auto.as_ref(), &result.finish_reason)
+            final_status(at_limit)
         };
     let mut final_response = build_response_object(OutboundContext {
         response_id: response_id.clone(),

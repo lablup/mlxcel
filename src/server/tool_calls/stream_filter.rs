@@ -1815,24 +1815,15 @@ impl StreamFilter {
             let pos = from + rel;
             let after = pos + inkling::MESSAGE.len();
             let tail = &self.buffer[after..];
-            match tail.find("<|") {
-                // No recipient: the fixed rows handle the kind marker.
-                Some(0) => {}
-                Some(rel) if inkling::is_recipient(&tail[..rel]) => {
-                    let marker = &tail[rel..];
-                    if marker.starts_with(inkling::INVOKE) {
-                        let len = inkling::MESSAGE.len() + rel + inkling::INVOKE.len();
-                        return Some(MuseHeader::Delimiter(
-                            pos,
-                            len,
-                            DelimiterAction::EnterToolCall,
-                        ));
-                    }
-                    if !end_of_stream && inkling::INVOKE.starts_with(marker) {
-                        return Some(MuseHeader::Pending(pos));
-                    }
+            match inkling::header(tail) {
+                inkling::Header::Invoke(len) => {
+                    return Some(MuseHeader::Delimiter(
+                        pos,
+                        inkling::MESSAGE.len() + len,
+                        DelimiterAction::EnterToolCall,
+                    ));
                 }
-                None if !end_of_stream && tail.len() <= inkling::MAX_RECIPIENT_BYTES => {
+                inkling::Header::Pending if !end_of_stream => {
                     return Some(MuseHeader::Pending(pos));
                 }
                 _ => {}

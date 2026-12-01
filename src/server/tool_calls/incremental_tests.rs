@@ -174,6 +174,164 @@ fn assert_streams_like_final(
 const HERMES: &str = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"days\": 3}}\n</tool_call>";
 
 #[test]
+fn public_call_records_support_exhaustive_literals() {
+    let parsed = crate::server::tool_calls::ParsedToolCall {
+        name: "example".into(),
+        arguments: "{}".into(),
+        id: None,
+    };
+    let streamed = super::StreamedToolCall {
+        index: 0,
+        name: parsed.name,
+        id: "call_example".into(),
+        sent: parsed.arguments,
+    };
+    assert_eq!(streamed.sent, "{}");
+}
+
+const INKLING_HEADER: &str = "<|message_model|>get_weather<|content_invoke_tool_json|>";
+const INKLING_BODY: &str = r#"{"name":"get_weather","args":{"city":"Paris"}}"#;
+
+#[test]
+fn inkling_arguments_arrive_in_multiple_deltas() {
+    let text = format!("{INKLING_HEADER}{INKLING_BODY}<|end_message|>");
+    let calls = assert_streams_like_final(&text, None, false);
+    assert_eq!(calls.len(), 1);
+    assert!(calls[&0].deltas >= 2);
+}
+
+#[test]
+fn inkling_argument_start_requires_a_key_quote_or_empty_object() {
+    for next in ["\"", "}"] {
+        let prefix = format!(r#"{INKLING_HEADER}{{"name":"get_weather","args":{{   "#);
+        let (mut streamer, events) = feed_pieces(&per_char(&prefix), &tools(), None, false);
+        assert!(events.is_empty());
+        let calls = collect(&streamer.feed(next));
+        assert_eq!(calls[&0].arguments, format!("{{   {next}"));
+    }
+}
+
+#[test]
+fn inkling_length_ignores_message_marker_in_arguments() {
+    let raw = concat!(
+        "before<|message_model|>write_file<|content_invoke_tool_json|>",
+        r#"{"name":"write_file","args":{"content":"<|message_model|>"}}"#
+    );
+    assert_eq!(
+        super::inkling::inkling_output_at_limit(raw, "length"),
+        Some("before")
+    );
+}
+
+#[test]
+fn inkling_length_excludes_open_call_even_after_json_closes() {
+    for body in [r#"{"name":"get_weather","args":{"city":"Par"#, INKLING_BODY] {
+        let text = format!("Before.{INKLING_HEADER}{body}");
+        let (streamer, events) = feed_pieces(&per_char(&text), &tools(), None, false);
+        assert!(!events.is_empty());
+        let prefix = super::inkling::inkling_output_at_limit(&text, "length").unwrap();
+        assert_eq!(prefix, "Before.");
+        let mut parsed = parse_tool_calls(prefix, Some(&tools()));
+        let final_plan = streamer.plan_final(&mut parsed.tool_calls, "length-test");
+        assert!(final_plan.calls.is_empty());
+        assert_eq!(final_plan.orphans, [0]);
+        assert!(super::inkling::inkling_output_at_limit(&text, "stop").is_none());
+    }
+}
+
+#[test]
+fn inkling_streams_only_object_args_in_framed_invokes() {
+    for header in [
+        "<|content_invoke_tool_json|>",
+        "<|message_model|>f<|content_text|>",
+        "<|message_model|>f<|content_text|><|content_invoke_tool_json|>",
+    ] {
+        let text = format!("{header}{INKLING_BODY}<|end_message|>");
+        assert!(
+            feed_pieces(&per_char(&text), &tools(), None, false)
+                .1
+                .is_empty()
+        );
+        assert!(
+            parse_tool_calls(&text, Some(&tools()))
+                .tool_calls
+                .is_empty()
+        );
+    }
+    for body in [
+        r#"{"name":"get_weather","args":"wrong"}"#,
+        r#"{"args":null,"name":"get_weather"}"#,
+        r#"{"name":"get_weather","args":{BAD}}"#,
+        r#"{"name":"get_weather","args":{   BAD}}"#,
+        r#"{"name":"get_weather"}garbage"#,
+        r#"{"name":"get_weather","extra":[bad]}"#,
+    ] {
+        let text = format!(
+            "{INKLING_HEADER}{body}<|end_message|>{INKLING_HEADER}{INKLING_BODY}<|end_message|>"
+        );
+        let calls = assert_streams_like_final(&text, None, false);
+        assert_eq!(calls.len(), 1);
+        assert!(calls.contains_key(&0));
+    }
+}
+
+#[test]
+fn malformed_inkling_frame_cannot_claim_its_siblings_id() {
+    for valid_n in [1, 2] {
+        let text = format!(
+            r#"🌤{INKLING_HEADER}{{"name":"get_weather","args":{{"n":1}}}} junk<|end_message|>{INKLING_HEADER}{{"name":"get_weather","args":{{"n":{valid_n}}}}}<|end_message|>"#
+        );
+        for pieces in chunkings(&text) {
+            let (streamer, events) = feed_pieces(&pieces, &tools(), None, false);
+            let calls = collect(&events);
+            assert_eq!(calls.len(), 2);
+            let (parsed, origins) = crate::server::tool_calls::parse_tool_calls_for_stream(
+                &text,
+                Some(&tools()),
+                false,
+            );
+            let mut parsed = parsed.tool_calls;
+            let plan = streamer.plan_final_with_origins(&mut parsed, &origins, "req");
+            assert_eq!(plan.orphans, [0]);
+            assert_eq!(plan.calls.len(), 1);
+            assert_eq!(plan.calls[0].index, 1);
+            assert_eq!(plan.calls[0].streamed, Some(1));
+            assert_eq!(plan.calls[0].remainder.as_deref(), Some(""));
+            assert_eq!(parsed[0].id.as_deref(), Some(calls[&1].id.as_str()));
+            assert_ne!(calls[&0].id, calls[&1].id);
+        }
+    }
+}
+
+#[test]
+fn inkling_missing_args_precedes_sibling_and_reformatted_args_reconcile() {
+    let text = format!(
+        r#"{INKLING_HEADER}{{"name":"get_weather"}}<|end_message|>{INKLING_HEADER}{{"args": {{ "city": "Paris" }}, "name":"get_weather"}}<|end_message|>"#
+    );
+    let (st, events) = feed_pieces(&per_char(&text), &tools(), None, false);
+    let calls = collect(&events);
+    assert_eq!(calls.len(), 2);
+    assert!(matches!(
+        &events[0],
+        ToolCallStreamEvent::Start { index: 0, .. }
+    ));
+    assert!(
+        matches!(&events[1], ToolCallStreamEvent::ArgsDelta { index: 0, delta } if delta == "{}")
+    );
+    assert!(matches!(
+        &events[2],
+        ToolCallStreamEvent::Start { index: 1, .. }
+    ));
+    let (mut parsed, origins) =
+        crate::server::tool_calls::parse_tool_calls_for_stream(&text, Some(&tools()), false);
+    let plan = st.plan_final_with_origins(&mut parsed.tool_calls, &origins, "req");
+    assert!(plan.orphans.is_empty());
+    assert_eq!(parsed.tool_calls[0].arguments, "{}");
+    assert_eq!(parsed.tool_calls[1].arguments, calls[&1].arguments);
+    assert_eq!(plan.calls[1].remainder.as_deref(), Some(""));
+}
+
+#[test]
 fn hermes_call_streams_its_raw_arguments_per_character() {
     let calls = assert_streams_like_final(HERMES, None, false);
     assert_eq!(calls.len(), 1);

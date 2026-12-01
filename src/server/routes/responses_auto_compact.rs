@@ -339,9 +339,13 @@ pub(crate) fn clamp_reasoning_budget(budget: &mut ReasoningBudgetOverride, max_t
     *budget = ReasoningBudgetOverride::Explicit(Some(clamped));
 }
 
-/// Whether a `context_management` reply stopped at its output limit.
-pub(crate) fn stopped_at_limit(auto: Option<&AutoCompaction>, finish_reason: &str) -> bool {
-    auto.is_some() && finish_reason == "length"
+/// Whether a reply hit a managed output limit or ended inside an Inkling tool call.
+pub(crate) fn stopped_at_limit(
+    auto: Option<&AutoCompaction>,
+    finish_reason: &str,
+    truncated_tool_call: bool,
+) -> bool {
+    truncated_tool_call || (auto.is_some() && finish_reason == "length")
 }
 
 /// An incomplete reply has no `completed_at`, and its last message item,
@@ -362,14 +366,9 @@ pub(crate) fn mark_incomplete_output(response: &mut ResponseObject) {
     }
 }
 
-/// Final `status` and `incomplete_details.reason`. Only a
-/// `context_management` request reports a `length` finish as incomplete;
-/// every other request keeps `completed`.
-pub(crate) fn final_status(
-    auto: Option<&AutoCompaction>,
-    finish_reason: &str,
-) -> (ResponseStatus, Option<String>) {
-    if stopped_at_limit(auto, finish_reason) {
+/// Final status and incomplete reason for a reply that reached its output limit.
+pub(crate) fn final_status(at_limit: bool) -> (ResponseStatus, Option<String>) {
+    if at_limit {
         (
             ResponseStatus::Incomplete,
             Some(INCOMPLETE_MAX_OUTPUT_TOKENS.to_string()),

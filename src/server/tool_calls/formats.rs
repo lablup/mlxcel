@@ -2961,6 +2961,7 @@ fn parse_kv_block(
 /// Parse the primary key/value grammar. The function name is everything before
 /// the first `<arg_key>`; each `<arg_key>KEY</arg_key>` (optional whitespace)
 /// `<arg_value>VALUE</arg_value>` pair becomes a schema-coerced argument.
+// Used by: GLM-4.7, LongCat
 fn parse_kv_primary(
     body: &str,
     key_pos: usize,
@@ -2992,9 +2993,16 @@ fn parse_kv_primary(
         if key.is_empty() {
             continue;
         }
-        let raw = val_m.as_str().trim();
+        let raw = val_m.as_str();
+        let trimmed = raw.trim();
         let param_schema = kv_param_schema(fn_schema, key);
-        map.insert(key.to_string(), coerce_kv_value(raw, param_schema));
+        let mut value = coerce_kv_value(trimmed, param_schema);
+        // A declared string or a failed parse echoes its input; a decoded
+        // JSON string differs from the quoted literal and must stay decoded.
+        if raw.len() != trimmed.len() && value.as_str() == Some(trimmed) {
+            value = serde_json::Value::String(raw.to_string());
+        }
+        map.insert(key.to_string(), value);
         if map.len() >= KV_GRAMMAR_MAX_PAIRS {
             break;
         }
@@ -5405,6 +5413,60 @@ mod tests {
 
     fn kv_args(result: &ToolCallParseResult, idx: usize) -> serde_json::Value {
         serde_json::from_str(&result.tool_calls[idx].arguments).expect("arguments must be JSON")
+    }
+
+    fn assert_kv_whitespace(
+        pairs: &[(&str, &str)],
+        tools: Option<&[Tool]>,
+        expected: serde_json::Value,
+    ) {
+        let glm = try_glm47(&glm_block("write_file", pairs), tools).unwrap();
+        let longcat = try_longcat(&longcat_block("write_file", pairs), tools).unwrap();
+        assert_eq!(kv_args(&glm, 0), expected);
+        assert_eq!(kv_args(&longcat, 0), expected);
+    }
+
+    #[test]
+    fn kv_whitespace_typed_string() {
+        let tools = [m3_tool(
+            "write_file",
+            serde_json::json!({
+                "properties": {"content": {"type": "string"}, "empty": {"type": "string"}}
+            }),
+        )];
+        assert_kv_whitespace(
+            &[(" content ", "    return x\n"), ("empty", "")],
+            Some(&tools),
+            serde_json::json!({"content": "    return x\n", "empty": ""}),
+        );
+    }
+
+    #[test]
+    fn kv_whitespace_typed_integer() {
+        let tools = [m3_tool(
+            "write_file",
+            serde_json::json!({
+                "properties": {"days": {"type": "integer"}}
+            }),
+        )];
+        assert_kv_whitespace(
+            &[("days", "\n3\n")],
+            Some(&tools),
+            serde_json::json!({"days": 3}),
+        );
+    }
+
+    #[test]
+    fn kv_whitespace_without_schema() {
+        assert_kv_whitespace(
+            &[
+                ("content", "    return x\n"),
+                ("mode", " 420 "),
+                ("quoted", r#" "ok" "#),
+            ],
+            None,
+            serde_json::json!({"content": "    return x\n", "mode": 420, "quoted": "ok"}),
+        );
     }
 
     // -- GLM-4.7 primary grammar --

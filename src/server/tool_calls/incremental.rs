@@ -26,7 +26,8 @@
 //! `[TOOL_CALLS]NAME[ARGS]{json}` and the `[TOOL_CALLS] [{..}]` list, Llama 3
 //! JSON (bare, or after `<|python_tag|>`), Qwen3-Coder
 //! `<tool_call><function=..><parameter=..>` XML, and DeepSeek-V4 DSML
-//! `<｜DSML｜tool_calls><｜DSML｜invoke name=..>` (#3205). Every other format
+//! `<｜DSML｜tool_calls><｜DSML｜invoke name=..>` (#3205). Inkling streams the object-valued
+//! args member of framed invoke messages. Every other format
 //! produces no events, and the routes emit its calls in one shot as before.
 //!
 //! The streamer mirrors the final parsers' gates: thinking blocks are skipped,
@@ -53,6 +54,7 @@ use self::json_call::{JsonCallState, JsonContainer, JsonFamily};
 use self::mistral::MistralState;
 use self::qwen::QwenState;
 use super::deepseek_v4::{DSML_BLOCK_CLOSE, DSML_MAX_INPUT_BYTES, capped_prefix};
+use super::inkling;
 use super::parser::{THINKING_MARKER_PAIRS, resolve_tool_name};
 use crate::server::types::request::Tool;
 
@@ -97,6 +99,7 @@ pub struct StreamedToolCall {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Family {
     HermesJson,
+    Inkling,
     Qwen3Coder,
     Mistral,
     Llama3,
@@ -129,6 +132,9 @@ enum Mode {
     Outer,
     Thinking { closes: Vec<&'static str> },
     HermesBody,
+    InklingHeader,
+    InklingBody,
+    InklingMissingArgs { name: String },
     SkipUntil { marker: &'static str },
     Json(Box<JsonCallState>),
     List(json_call::ListState),
@@ -154,6 +160,9 @@ const PYTHON_TAG: &str = "<|python_tag|>";
 /// Streams tool-call names and argument fragments as raw text arrives.
 #[derive(Debug)]
 pub struct IncrementalToolCallStreamer {
+    /// Absolute offset of the next byte processed, excluding held fragment suffixes.
+    consumed_bytes: usize,
+    inkling_body_start: usize,
     pending: String,
     mode: Mode,
     /// No visible (non-thinking, non-whitespace) text seen yet.
@@ -161,9 +170,11 @@ pub struct IncrementalToolCallStreamer {
     family: Option<Family>,
     /// Tool-known calls seen so far (the next call's index).
     ordinals: usize,
-    /// Wire index occupied by a discarded DSML start. No further starts follow it.
+    /// Wire index occupied by a discarded start. No further starts follow it.
     discarded_index: Option<usize>,
     calls: Vec<StreamedToolCall>,
+    /// Body offsets in call-start order when committed to Inkling.
+    inkling_starts: Vec<usize>,
     tool_names: HashSet<String>,
     tools: Vec<Tool>,
     specific_function: Option<String>,
@@ -196,6 +207,8 @@ impl IncrementalToolCallStreamer {
             Mode::Outer
         };
         Self {
+            consumed_bytes: 0,
+            inkling_body_start: 0,
             pending: String::new(),
             mode,
             at_start: true,
@@ -203,6 +216,7 @@ impl IncrementalToolCallStreamer {
             ordinals: 0,
             discarded_index: None,
             calls: Vec::new(),
+            inkling_starts: Vec::new(),
             tool_names: tools.iter().map(|t| t.function.name.clone()).collect(),
             tools: tools.to_vec(),
             specific_function: specific_function.map(str::to_string),
@@ -214,6 +228,13 @@ impl IncrementalToolCallStreamer {
         }
     }
 
+    /// Stream only Inkling on endpoints whose other formats are emitted at close.
+    pub(crate) fn inkling_only(tools: &[Tool], primed_open_thinking: bool) -> Self {
+        let mut streamer = Self::new(tools, None, primed_open_thinking);
+        streamer.family = Some(Family::Inkling);
+        streamer
+    }
+
     /// The calls started so far, in start order (which is increasing
     /// `index` order: calls are read one after another).
     pub fn calls(&self) -> &[StreamedToolCall] {
@@ -223,6 +244,11 @@ impl IncrementalToolCallStreamer {
     /// Position in [`Self::calls`] of the call started under `index`.
     pub fn call_position(&self, index: usize) -> Option<usize> {
         self.calls.binary_search_by_key(&index, |c| c.index).ok()
+    }
+
+    /// True once the streamer has locked onto the Inkling tool-call family.
+    pub(crate) fn is_inkling(&self) -> bool {
+        self.family == Some(Family::Inkling)
     }
 
     /// Feed the next decoded fragment; returns the events it produced.
@@ -252,6 +278,7 @@ impl IncrementalToolCallStreamer {
             Ok(events) => events,
             Err(_) => {
                 self.calls.truncate(calls_before);
+                self.inkling_starts.truncate(calls_before);
                 if let (Some(call), Some(len)) = (self.calls.last_mut(), last_sent) {
                     call.sent.truncate(len);
                 }
@@ -291,7 +318,10 @@ impl IncrementalToolCallStreamer {
             }
             self.mode = mode;
             match progress {
-                Progress::Consumed(n) => pos += n,
+                Progress::Consumed(n) => {
+                    pos += n;
+                    self.consumed_bytes += n;
+                }
                 Progress::NeedMore => break,
             }
             if matches!(self.mode, Mode::Done) {
@@ -312,6 +342,58 @@ impl IncrementalToolCallStreamer {
             }
             Mode::SkipUntil { marker } => {
                 step_skip_to_any(s, &[marker], Mode::Outer, |_| Mode::SkipUntil { marker })
+            }
+            Mode::InklingHeader => match inkling::header(s) {
+                inkling::Header::Invoke(len) => {
+                    self.inkling_body_start = self.consumed_bytes + len;
+                    (Mode::InklingBody, Progress::Consumed(len))
+                }
+                inkling::Header::Pending => (Mode::InklingHeader, Progress::NeedMore),
+                inkling::Header::Other => (Mode::Outer, Progress::Consumed(0)),
+            },
+            Mode::InklingBody => {
+                let rest = s.trim_start();
+                let lead = s.len() - rest.len();
+                let mode = if rest.is_empty() {
+                    Mode::InklingBody
+                } else if rest.starts_with('{') {
+                    Mode::Json(Box::new(JsonCallState::new(
+                        JsonFamily::Inkling,
+                        JsonContainer::Framed(inkling::END_MESSAGE),
+                        true,
+                    )))
+                } else {
+                    Mode::SkipUntil {
+                        marker: inkling::END_MESSAGE,
+                    }
+                };
+                (mode, Progress::Consumed(lead))
+            }
+            Mode::InklingMissingArgs { name } => {
+                let rest = s.trim_start();
+                let lead = s.len() - rest.len();
+                match prefix_state(rest, inkling::END_MESSAGE) {
+                    Prefix::Full => {
+                        let mut ctx = CallCtx {
+                            gate_open: true,
+                            ..Default::default()
+                        };
+                        self.resolve_call(&mut ctx, &name, Family::Inkling);
+                        self.try_start(&mut ctx);
+                        self.emit_args(&mut ctx, "{}");
+                        (
+                            Mode::Outer,
+                            Progress::Consumed(lead + inkling::END_MESSAGE.len()),
+                        )
+                    }
+                    Prefix::Partial => (Mode::InklingMissingArgs { name }, consumed_or_more(lead)),
+                    Prefix::No => (
+                        Mode::SkipUntil {
+                            marker: inkling::END_MESSAGE,
+                        },
+                        Progress::Consumed(lead),
+                    ),
+                }
             }
             Mode::HermesBody => self.step_hermes_body(s),
             Mode::Json(state) => json_call::step_json(self, state, s),
@@ -372,7 +454,12 @@ impl IncrementalToolCallStreamer {
             // final dispatcher keeps one format's calls.
             let open_to = |f: Family| self.family.is_none_or(|locked| locked == f);
             let mut openers: Vec<(&'static str, Mode)> = Vec::with_capacity(4);
-            openers.push((TOOL_CALL_OPEN, Mode::HermesBody));
+            if open_to(Family::HermesJson) || open_to(Family::Qwen3Coder) {
+                openers.push((TOOL_CALL_OPEN, Mode::HermesBody));
+            }
+            if b == b'<' && open_to(Family::Inkling) {
+                openers.push((inkling::MESSAGE, Mode::InklingHeader));
+            }
             if open_to(Family::Llama3) {
                 openers.push((PYTHON_TAG, Mode::List(json_call::ListState::python_tag())));
             }
@@ -384,7 +471,7 @@ impl IncrementalToolCallStreamer {
                     Mode::Dsml(Box::default()),
                 ));
             }
-            if self.at_start {
+            if self.at_start && open_to(Family::Mistral) {
                 openers.push((TOOL_CALLS_MARKER, Mode::Mistral(Box::default())));
             }
             for (marker, next) in openers {
@@ -400,7 +487,7 @@ impl IncrementalToolCallStreamer {
             if partial {
                 return (Mode::Outer, consumed_or_more(i));
             }
-            if self.at_start && (b == b'{' || b == b'[') {
+            if self.at_start && open_to(Family::Llama3) && (b == b'{' || b == b'[') {
                 self.at_start = false;
                 let mode = if b == b'{' {
                     Mode::Json(Box::new(JsonCallState::new(
@@ -437,7 +524,11 @@ impl IncrementalToolCallStreamer {
             if self.family.is_some_and(|f| f != Family::HermesJson) {
                 return (skip, Progress::Consumed(lead));
             }
-            let state = JsonCallState::new(JsonFamily::Hermes, JsonContainer::Hermes, false);
+            let state = JsonCallState::new(
+                JsonFamily::Hermes,
+                JsonContainer::Framed(TOOL_CALL_CLOSE),
+                false,
+            );
             return (Mode::Json(Box::new(state)), Progress::Consumed(lead));
         }
         match prefix_state(rest, qwen::FUNCTION_OPEN) {
@@ -502,6 +593,9 @@ impl IncrementalToolCallStreamer {
             name: name.clone(),
             id: id.clone(),
         });
+        if self.family == Some(Family::Inkling) {
+            self.inkling_starts.push(self.inkling_body_start);
+        }
         self.calls.push(StreamedToolCall {
             index,
             name,
