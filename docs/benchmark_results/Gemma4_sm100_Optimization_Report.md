@@ -16,6 +16,38 @@ Release build, B200, back to back on the same checkpoint copy. "Shipped default"
 
 Steps 2, 4, 5 and 6 keep W4A16 numerics and change only fp32 summation order; Step 3 changes nothing numerically; Step 7 quantizes activations and is opt-in.
 
+## Against vLLM and SGLang (serving)
+
+Same checkpoint copy, one B200, OpenAI chat endpoint, `vllm bench serve` as the client for all three engines (random dataset, 512 input and 128 output tokens, `--ignore-eos`, 16 prompts at concurrency 1 and 4x concurrency otherwise, after a warmup batch). vLLM 0.34.0 (torch 2.14 cu130) ran with `--quantization modelopt --max-model-len 8192 --gpu-memory-utilization 0.85` and chose an FP8 KV cache from the checkpoint, the FlashInfer TRT-LLM attention kernels and full CUDA graphs. SGLang 1.0.0 ran with `--quantization modelopt_fp4 --context-length 8192 --mem-fraction-static 0.85`, `trtllm_mha` attention and decode CUDA graphs. mlxcel is this branch's `test-fast` build.
+
+| Engine | TPOT, c=1 | TTFT, c=1 | Output tok/s, c=1 | c=8 | c=32 | TPOT, c=32 |
+|--------|-----------|-----------|-------------------|-----|------|------------|
+| SGLang 1.0.0 | **6.90 ms** | 67.7 ms | 135.6 | **921.8** | 2390.1 | **9.48 ms** |
+| vLLM 0.34.0 | 8.18 ms | **30.8 ms** | 119.7 | 827.4 | **2531.7** | 10.43 ms |
+| mlxcel-server, `--parallel 32 --ctx-size 65536` | 22.54 ms | 171.7 ms | 42.1 | 99.5 | 153.0 | 187.55 ms |
+| mlxcel-server, defaults (4 slots) | 24.02 ms | 631.3 ms | 34.7 | 93.1 | 91.4 | 40.65 ms |
+| mlxcel-bench-decode (engine path, not a server) | 12.0 ms | 113 ms prefill | 83 | | | |
+
+The served path is the gap. Single-stream server decode (22.5 ms) is almost twice the engine path's (12.0 ms), and batched decode cost grows close to linearly with the batch (22.5, 74.9 and 187.6 ms per step at 1, 8 and 32 rows), where vLLM and SGLang stay between 6.9 and 10.4 ms. Making mlxcel faster than vLLM starts with the server's batched decode path, then single-stream decode and prefill.
+
+Published numbers for this model on B200 or B300 at batch 1 do not exist that we could find: the only B200 figure for the NVFP4 checkpoint is NVIDIA's Dynamo / TensorRT-LLM agentic run at concurrency 192 with MTP (57 tok/s per user, 1097 output tok/s per GPU, 64K median input; https://docs.nvidia.com/dynamo/latest/recipes/gemma-4-31b). The nearest single-user points are a vendor page reporting 110 tok/s for the NVFP4 checkpoint under vLLM on one GB300 and SGLang's cookbook reporting 79.6 tok/s for 31B on two H200 at TP2.
+
+### Option mapping
+
+| vLLM | mlxcel | Notes |
+|------|--------|-------|
+| `max_num_seqs` | `--parallel` (slots) and `--max-batch-size` (concurrent decode rows) | Auto resolves to 4 slots, which capped the default run at 4 concurrent requests. |
+| `max_num_batched_tokens` | no single knob: `--prefill-chunk-size` / `-b` (2048, 512 while others decode), `--max-batch-prefill` (prompts per batched prefill, 4), `--max-batch-prefill-tokens` (padded-token cap) | vLLM mixes decode tokens and prefill chunks in one step under one token budget; mlxcel alternates decode ticks and prefill chunks (`--prefill-grant-interval`; a mixed step exists only as the experimental `MLXCEL_MIXED_STEP`). |
+| `max_model_len` | `--ctx-size` / `-c` | Split evenly over explicit `--parallel` slots; one shared budget under auto/unified. |
+| `gpu_memory_utilization` | `--kv-cache-budget` | Paged KV pool cap. |
+| `kv_cache_dtype` | `--cache-type-k` / `--cache-type-v` | vLLM took FP8 from the checkpoint; mlxcel defaulted to fp16. |
+
+### Why 32 slots ran out of memory in mlxcel but not in vLLM
+
+`--parallel 32` with the default context, and also with `--ctx-size 262144` (8192 tokens per slot), failed every request including the 2-token warmup with `cudaMallocAsync ... out of memory`, and an explicit `--kv-cache-budget 60000000000` did not help. The startup log points at the fused paged-decode slab: "8192 blocks per layer" for 32 slots of 8192 tokens, allocated for all 60 layers in fp16. At 32 tokens x 16 heads x 256 x 2 (K and V) x 2 bytes = 524 KB per block that is about 257 GB, more than the GPU. With 2048 tokens per slot (`--ctx-size 65536`) the slab is 2048 blocks per layer, about 64 GB, and the server ran at 91 GB in use.
+
+vLLM fits the same request in 0.85 of the GPU because its hybrid KV manager gives the 50 sliding-window layers only their 1024-token window, keeps the cache in FP8, and grows the pool by block rather than preallocating each slot's maximum. mlxcel sizes the slab as if every layer were full attention at the slot's whole window, in fp16, and the `auto` block budget it logs (about 2.6M blocks) does not reflect the memory actually available. Both are open items below.
+
 ## Environment
 
 | Item | Value |
@@ -119,7 +151,7 @@ With graphs off the decode rate moves with host state between repetitions; with 
 
 - Microbenchmark: relative error against the fp64 reference is 1.64e-3 (gate/up) and 1.66e-3 (down) for both the stock arithmetic and TC4; both are the bf16 rounding of the output.
 - Greedy generation through `mlxcel-server`, 8 prompts, up to 200 tokens, stock against TC4: 5 of 8 identical over the whole length; the other 3 first differ at tokens 76, 117 and 150, each at a near-tie (the chosen token's logprob is -0.625 to -0.75 in both arms).
-- The teacher-forced `examples/logit_trace` could not be used. It did not compile on the branch base (`Gemma4MtpTargetAdapter::new_with_block_size` was renamed in #3643; fixed here by calling `fallback_with_block_size`), and once built it loses the context for Gemma 4: the stock arm scores a mean NLL of 10.6 and 22% top-1 on `docs/architecture.md` in the `chain` arm and NLL 7 to 26 per position in the generic arm, while `mlxcel generate` on the same checkpoint is coherent. The harness still passes caches that the scheduler-owned Gemma 4 forward from #3643 no longer reads. Two runs of the stock arm were byte-identical, so the harness is deterministic, just not measuring a model with context.
+- The teacher-forced `examples/logit_trace` did not compile on the branch base (`Gemma4MtpTargetAdapter::new_with_block_size` was renamed in #3643; main fixed the same call in #3659). Once built, its absolute NLL on raw markdown looked implausible (31B mean NLL 8.3, top-1 25%; e4b 5.9, 36%) and was first read as a harness defect. It is not one: the mlx-lm reference script (`scripts/mlx_lm_logit_trace.py`, run with `mlx[cuda13]` 0.32.5 on this host) scores `gemma-4-e4b-it-4bit` at NLL 5.936 and 36% top-1 against mlxcel's 5.921 and 36%, and on easy text both checkpoints are where a healthy model is (counting: 31B NLL 0.15 and 95% top-1; README prose: 31B 75% top-1, e4b 79%). These instruction-tuned checkpoints assign high loss to raw text they do not continue; the trace is usable for comparing arms, which is what it is for.
 
 ## Step 3: CUDA graphs for Gemma 4 on compute capability 10.x
 
@@ -203,7 +235,7 @@ Two defects showed up on the way, and both generalise beyond this model:
 | pp512 prefill | 4552 tok/s | **10069 tok/s** (2.2x) |
 | pp2048 prefill | 7662 tok/s | **11253 tok/s** (1.47x) |
 
-Greedy output with W4A4 forced from 2 rows is coherent for all 8 prompts and identical to the W4A16 arm for 2; the others first differ at tokens 5 to 25, earlier than any W4A16-preserving step, because every prompt token's MLP input is now 4-bit. Whether that costs quality needs a teacher-forced measurement, which the broken Gemma 4 logit trace cannot give yet, so W4A4 stays off by default.
+Greedy output with W4A4 forced from 2 rows is coherent for all 8 prompts and identical to the W4A16 arm for 2; the others first differ at tokens 5 to 25, earlier than any W4A16-preserving step, because every prompt token's MLP input is now 4-bit. Whether that costs quality needs a teacher-forced measurement; until one is recorded here, W4A4 stays off by default.
 
 ## Build times on this host
 
@@ -234,4 +266,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Prefill `ternary_g_nd` (11% of a 2048-token prefill) | open |
 | Reduced-precision attention projections and `lm_head` (over half the decode bytes) | open; changes numerics |
 | Arch-specific builds (`100a`, `103a`); B300 compile check | partly done: `fp_qmv.cu` and `fp_quantize.cu` already get the arch-specific image |
-| Teacher-forced logit trace for Gemma 4 | open, separate defect: on the branch base the stock arm of `examples/logit_trace` scores mean NLL 10.6 (31B, `chain`) and 6.0 to 19 per position on `gemma-4-e4b-it-4bit` (generic arm, 512-token prefill), so every Gemma 4 trace is currently unusable; `reset_runtime_state` is called per chunk, so the cause is elsewhere |
+| Server batched decode: cost grows almost linearly with the batch (22.5 / 74.9 / 187.6 ms per step at 1 / 8 / 32 rows) | next; the largest gap to vLLM and SGLang |
+| Server single-stream decode 22.5 ms against 12.0 ms on the engine path | next |
+| Paged KV slab sized as full attention at the slot window in fp16; sliding layers and FP8 KV not used; `auto` budget unrelated to free memory | open |
+| Teacher-forced logit trace for Gemma 4 | usable; an apparent defect turned out to be the instruction-tuned checkpoints' high loss on raw text (see Step 2 validation) |
