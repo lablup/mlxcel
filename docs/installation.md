@@ -1051,12 +1051,6 @@ set MLX_ROCM_ARCHITECTURES=gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx12
 cargo build --release --features rocm -j 8
 ```
 
-On a host with about 32 GB of RAM, link with lower parallelism: the
-seven-target binaries are large enough that linking `mlxcel` and
-`mlxcel-server` side by side at `-j 8` failed with `link.exe` `0xC0000142`
-when memory ran short. Rerunning the same command with `-j 2` after the HIP
-objects are compiled completes the link.
-
 That is RDNA3 (`gfx1100`, `gfx1101`, `gfx1102`), RDNA3.5 (`gfx1150`,
 `gfx1151`) and RDNA4 (`gfx1200`, `gfx1201`). The binaries print the list once,
 after the bound-device line, as
@@ -1064,18 +1058,27 @@ after the bound-device line, as
 and `mlxcel generate` also prints `HIP architecture <gfx>; compiled for [...]`.
 Only `gfx1151` has been run (the seven-target binaries generate on it); the
 other six targets were compiled with the ROCm 10.1.0 `gfx1151` tarball's
-`hipcc` but not run on hardware. Device code grows with the list. Measured on
-the 32 GB validation host with ROCm 10.1.0:
+`hipcc` but not run on hardware.
+
+The device code is stored compressed (`--offload-compress`, which the ROCm
+backend always passes to `hipcc`), and the HIP runtime decompresses a code
+object when it loads the module. The seven targets' code objects are nearly
+identical, so each target past the first adds little. Measured on the 32 GB
+validation host with ROCm 10.1.0:
 
 | | seven targets | `gfx1151` alone |
 |---|---|---|
-| `mlxcel.exe` | 745,592,320 bytes (711.1 MiB) | 193,465,856 bytes (184.5 MiB) |
-| `mlxcel-server.exe` | 735,546,880 bytes (701.5 MiB) | 183,420,416 bytes (174.9 MiB) |
-| HIP kernel archive `mlx_rocm_kernels.lib` | 716.6 MiB | 190.1 MiB |
-| HIP kernel step, CMake configure to archive (`-j 8`, `CMAKE_BUILD_PARALLEL_LEVEL=8`) | 5 min 8 s (cold tree) | 3 min 6 s |
+| `mlxcel.exe` | 127,189,504 bytes (121.3 MiB) | 121,349,120 bytes (115.7 MiB) |
+| `mlxcel-server.exe` | 116,089,344 bytes (110.7 MiB) | 110,248,960 bytes (105.1 MiB) |
+| HIP kernel archive `mlx_rocm_kernels.lib` | 113.0 MiB | 107.4 MiB |
 
-The final link of both seven-target binaries, run with `-j 2` once every HIP
-object was compiled, took 7 min 1 s.
+Without compression the `gfx1151` `mlxcel.exe` of the same commit is
+208,365,568 bytes, and the seven-target one measured 745,592,320 bytes at an
+earlier commit; linking both seven-target binaries at `-j 8` then ran out of
+memory on this host (`link.exe` `0xC0000142`), which the compressed build no
+longer does. On `gfx1151` decode speed is unchanged (Qwen3-0.6B-4bit and
+Qwen3-1.7B-bf16, greedy, identical output), and a `mlxcel generate` run takes
+about 0.3 s longer for the decompression.
 
 The per-family TheRock tarball compiles for every target (its compiler and
 device libraries cover them all), but it carries rocBLAS and hipBLASLt kernel

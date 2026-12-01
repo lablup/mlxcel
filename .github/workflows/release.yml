@@ -1129,8 +1129,10 @@ jobs:
       MLXCEL_CXX_MARCH: x86-64-v3
       RUSTFLAGS: "-C target-cpu=x86-64-v3"
       # The runner host has about 30 GiB of RAM shared with the iGPU and other
-      # tenants. Seven-target HIP archives are ~700 MiB, and linking both
-      # binaries at higher parallelism has run out of memory (docs/installation.md).
+      # tenants. Seven-target HIP archives were ~700 MiB before the device code
+      # was compressed (about 113 MiB since), and linking both binaries at higher
+      # parallelism ran out of memory then; -j 6 is kept until a Linux build
+      # shows the compressed link needs less (docs/installation.md).
       # rocm_smoke.sh reads the same variable.
       ROCM_JOBS: "-j 6"
       # Bound on waiting for the host-wide ROCm GPU guard lock, which other
