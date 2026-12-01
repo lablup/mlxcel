@@ -102,6 +102,7 @@ const GLA_CHUNK: i32 = 64;
 /// linear family's config to carry them would make a Ring checkpoint parse
 /// fields no Ring layer reads.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(remote = "Self")]
 pub struct ModelArgs {
     #[serde(default = "default_model_type")]
     pub model_type: String,
@@ -668,6 +669,8 @@ impl ModelArgs {
         scale * s * s
     }
 }
+
+mlxcel_core::impl_rope_lifting_deserialize!(ModelArgs);
 
 // Weights.
 
