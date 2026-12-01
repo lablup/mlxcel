@@ -1194,6 +1194,10 @@ mod scheduler_prompt_cache_plan_tests;
 mod scheduler_whole_prompt_hit_tests;
 
 #[cfg(test)]
+#[path = "../scheduler_ignore_eos_tests.rs"]
+mod scheduler_ignore_eos_tests;
+
+#[cfg(test)]
 #[path = "../scheduler_prompt_lookup_tests.rs"]
 mod scheduler_prompt_lookup_tests;
 

@@ -2651,9 +2651,10 @@ pub(crate) fn build_generate_options_with_live(
             penalty_last_n: params
                 .repetition_context_size
                 .map(|v| i32::try_from(v).unwrap_or(i32::MAX)),
-            // The OpenAI schema has no ignore_eos; the server-wide
-            // --ignore-eos default still applies through the resolution.
-            ignore_eos: None,
+            // #3386: an explicit `ignore_eos` in the request overrides the
+            // server-wide `--ignore-eos` default; absent still falls back to it
+            // in `resolve_generate_options`.
+            ignore_eos: params.ignore_eos,
             stop_sequences: params.stop.clone(),
             priority: RequestPriority::default(),
             // the caller (non_stream_chat_completion /

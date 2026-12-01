@@ -727,4 +727,68 @@ mod tests {
             serde_json::from_str(r#"{"model":"m","prompt":"  \n\t"}"#).unwrap();
         assert!(whitespace.prompt.single_prompt().is_err());
     }
+
+    // -- `ignore_eos` on the OpenAI-compatible routes (issue #3386) --
+    //
+    // `SamplingParams` is `#[serde(default)]` without `deny_unknown_fields`,
+    // so before #3386 the request field was dropped silently and the
+    // hardcoded `ignore_eos: None` in `build_generate_options_with_live`
+    // meant only the server-wide `--ignore-eos` default could apply. A
+    // benchmark that sets `ignore_eos: true` to fix its decode length would
+    // still stop on `<end_of_turn>`.
+
+    #[test]
+    fn completions_forwards_an_explicit_ignore_eos() {
+        // Fails on main: the request field was dropped and `ignore_eos` was
+        // hardcoded `None`, so the resolved value stayed at the server default
+        // (`false`).
+        let request: CompletionRequest =
+            serde_json::from_str(r#"{"model":"m","prompt":"hi","ignore_eos":true}"#)
+                .unwrap();
+        let config = crate::server::ServerConfig::default();
+        let options = build_generate_options_with_live(
+            &request.params,
+            &config,
+            &config.live_settings(),
+            false,
+        );
+        assert!(options.ignore_eos, "an explicit ignore_eos must reach the scheduler");
+    }
+
+    #[test]
+    fn completions_ignore_eos_false_overrides_a_server_wide_true() {
+        // A present `false` must win over `--ignore-eos`; only an absent field
+        // falls back to the server default.
+        let request: CompletionRequest =
+            serde_json::from_str(r#"{"model":"m","prompt":"hi","ignore_eos":false}"#)
+                .unwrap();
+        let config = crate::server::ServerConfig {
+            default_ignore_eos: true,
+            ..crate::server::ServerConfig::default()
+        };
+        let options = build_generate_options_with_live(
+            &request.params,
+            &config,
+            &config.live_settings(),
+            false,
+        );
+        assert!(!options.ignore_eos, "a present false must override --ignore-eos");
+    }
+
+    #[test]
+    fn completions_without_ignore_eos_keeps_the_server_default() {
+        let request: CompletionRequest =
+            serde_json::from_str(r#"{"model":"m","prompt":"hi"}"#).unwrap();
+        let config = crate::server::ServerConfig {
+            default_ignore_eos: true,
+            ..crate::server::ServerConfig::default()
+        };
+        let options = build_generate_options_with_live(
+            &request.params,
+            &config,
+            &config.live_settings(),
+            false,
+        );
+        assert!(options.ignore_eos, "an absent field must fall back to --ignore-eos");
+    }
 }

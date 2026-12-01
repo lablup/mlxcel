@@ -811,6 +811,12 @@ pub struct SamplingParams {
     /// Stop sequences
     #[serde(deserialize_with = "deserialize_optional_stop")]
     pub stop: Option<Vec<String>>,
+    /// Suppress every end-of-sequence token so generation runs to `max_tokens`
+    /// (#3386). Absent falls back to the server-wide `--ignore-eos` default; a
+    /// present `false` overrides a server-wide `true`. The OpenAI-compatible
+    /// routes ignored this field before #3386 because it was absent from this
+    /// struct and `#[serde(default)]` dropped it silently.
+    pub ignore_eos: Option<bool>,
     /// Random seed for reproducibility
     #[serde(deserialize_with = "deserialize_optional_seed")]
     pub seed: Option<u64>,
