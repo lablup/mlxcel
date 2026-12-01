@@ -45,6 +45,7 @@ use super::builder::ProjectionLayout;
 use super::mamba1_config::mamba1_from_json;
 use super::recurrent_config::mamba2_from_json;
 pub use super::recurrent_config::{MixerKind, StateElem, StateTensorSpec};
+use super::recurrent_gemma_config::recurrent_gemma_from_json;
 use crate::hf_json::parse_hf_config_json_tracked;
 
 /// How the RoPE inverse-frequency table is computed. Both kinds share the
@@ -207,6 +208,23 @@ pub enum WeightScheme {
     /// Jamba: `model.layers.{i}.mamba.*` or `self_attn.*` per block, then
     /// `pre_ff_layernorm` and a dense or MoE `feed_forward` (issue #3349).
     Jamba,
+    /// RWKV7: `model.embeddings`, `model.layers.{i}.attn.*` (the time mix),
+    /// `.ffn.*` (the channel mix) and `.attn_norm` / `.ffn_norm` (issue #3355).
+    Rwkv7,
+    /// RecurrentGemma (Griffin): `model.layers.{i}.temporal_block.*` (RG-LRU or
+    /// attention), `temporal_pre_norm` / `channel_pre_norm`, and `mlp_block.*`
+    /// (issue #3356).
+    RecurrentGemma,
+    /// Qwen3.5 text hybrid under a VLM wrapper: the language model is nested at
+    /// `model.language_model.*`, with standard per-layer suffixes
+    /// (`self_attn.*`, `linear_attn.*`, `mlp.*`; issue #3353).
+    Qwen35,
+    /// Kimi-Linear (issue #3354): `model.layers.{i}.self_attn.*` with a KDA
+    /// delta-rule mixer on the linear layers and MLA on the attention layers,
+    /// plus a sigmoid-routed MoE `mlp`. The KDA mixer's tensor list is named by
+    /// `weights::push_kda_layer_specs`; the MLA layer reuses the split per-head
+    /// `embed_q` / `unembed_out` layout.
+    KimiLinear,
 }
 
 /// MLX affine weight quantization (`config.json` `quantization`). The linear /
@@ -820,9 +838,39 @@ pub struct Config {
     pub falcon_h1: Option<super::falcon_h1_config::FalconH1Config>,
     /// PLaMo 2 norm offsets, Q/K head scales and full-attention layers.
     pub plamo2: Option<super::plamo2_config::Plamo2Config>,
+    /// RWKV7 WKV head count, head width, LoRA ranks and prefill chunk
+    /// (`Some` for `model_type = "rwkv7"`, issue #3355).
+    pub rwkv7: Option<super::rwkv7_config::Rwkv7Config>,
+    /// Qwen3-Next / Qwen3.5 GatedDeltaNet (issue #3353) or Kimi-Linear KDA
+    /// (issue #3354) delta-rule mixer dimensions; `None` for every family
+    /// without a delta-rule layer. A config never has both `ssm` and `delta`
+    /// set, and the `gate` field selects the scalar or per-channel primitive.
+    pub delta: Option<super::delta::DeltaConfig>,
+    /// Whether the delta mixer's checkpoint fuses its input projections
+    /// (`in_proj_qkvz` / `in_proj_ba`, Qwen3-Next). When false the checkpoint
+    /// ships the separate `in_proj_qkv` / `in_proj_z` / `in_proj_b` /
+    /// `in_proj_a` projections (Qwen3.5).
+    pub delta_fused_proj: bool,
+    /// Whether the full-attention layers' `q_proj` also emits a per-head output
+    /// gate that multiplies the attention output before `o_proj` (Qwen3-Next /
+    /// Qwen3.5 `attn_output_gate`, issue #3353).
+    pub q_gate: bool,
     /// The mixer of each layer (`len == n_layers`); `[Attention; n_layers]` for
     /// every attention-only family. Read through [`Config::layer_mixer`].
     pub layer_mixers: Vec<MixerKind>,
+    /// The RG-LRU mixer parameters of a RecurrentGemma config (issue #3356);
+    /// `None` for every other family.
+    pub rglru: Option<super::recurrent_gemma_config::RgLruConfig>,
+}
+
+/// Round an f32 to the nearest bfloat16 value, round-half-to-even (what
+/// `torch.Tensor.to(torch.bfloat16)` does). Used for RecurrentGemma's
+/// bfloat16-resident embedding normalizer.
+fn bf16_round(value: f32) -> f32 {
+    let bits = value.to_bits();
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7FFF + lsb);
+    f32::from_bits(rounded & 0xFFFF_0000)
 }
 
 impl Config {
@@ -901,7 +949,12 @@ impl Config {
             ssm: None,
             falcon_h1: None,
             plamo2: None,
+            rwkv7: None,
+            delta: None,
+            delta_fused_proj: false,
+            q_gate: false,
             layer_mixers: vec![MixerKind::Attention; 16],
+            rglru: None,
         }
     }
 
@@ -930,6 +983,12 @@ impl Config {
         let is_gemma3_vlm_wrapper = wrapper_model_type == Some("gemma3")
             && root
                 .get("vision_config")
+                .is_some_and(serde_json::Value::is_object);
+        // Qwen3.5 ships as a VLM wrapper (`model_type = "qwen3_5"`) whose text
+        // hybrid lives in `text_config`; the vision tower is ignored (issue #3353).
+        let is_qwen3_5_vlm_wrapper = wrapper_model_type == Some("qwen3_5")
+            && root
+                .get("text_config")
                 .is_some_and(serde_json::Value::is_object);
         let inferred_qwen3_vl_deepstack = if wrapper_model_type == Some("qwen3_vl") {
             let vision = root
@@ -965,6 +1024,7 @@ impl Config {
             wrapper_model_type,
             Some("llava" | "llava_next" | "molmo2" | "qwen3_vl")
         ) || is_gemma3_vlm_wrapper
+            || is_qwen3_5_vlm_wrapper
         {
             let mut text = root
                 .get("text_config")
@@ -1025,6 +1085,7 @@ impl Config {
             Some("exaone") => WeightScheme::Exaone,
             Some("molmo2_text") if is_molmo2 => WeightScheme::Molmo2,
             Some("molmo") => WeightScheme::Molmo,
+            Some("kimi_linear") => WeightScheme::KimiLinear,
             _ => WeightScheme::Llama,
         };
 
@@ -1071,6 +1132,9 @@ impl Config {
         if model_type == Some("jamba") {
             return super::jamba_config::from_json(&v, quantization);
         }
+        if model_type == Some("rwkv7") {
+            return super::rwkv7_config::from_json(&v, quantization);
+        }
         if model_type == Some("nemotron_h") {
             return super::nemotron_h_config::from_json(&v, quantization);
         }
@@ -1079,6 +1143,14 @@ impl Config {
         }
         if matches!(model_type, Some("mamba" | "falcon_mamba")) {
             return mamba1_from_json(&v, quantization);
+        }
+        if model_type == Some("recurrent_gemma") {
+            return recurrent_gemma_from_json(&v, quantization);
+        }
+        // Kimi-Linear (issue #3354) interleaves KDA delta-rule layers with MLA
+        // attention and a sigmoid-routed MoE; its reader builds all of that.
+        if model_type == Some("kimi_linear") {
+            return super::kimi_linear_config::from_json(&v, quantization);
         }
         // Only the Mamba2 reader understands the quoted `Infinity`/`NaN`
         // spelling. Every reader below would see a string where a number was
@@ -1090,6 +1162,22 @@ impl Config {
                  does not accept",
                 model_type.unwrap_or("(unset)")
             ));
+        }
+        // Qwen3-Next / Qwen3.5 text hybrids (issue #3353): GatedDeltaNet layers
+        // interleaved with gated full attention.
+        if model_type == Some("qwen3_next") {
+            return super::qwen3_next_config::from_json(
+                &v,
+                quantization,
+                super::qwen3_next_config::Flavor::Qwen3Next,
+            );
+        }
+        if model_type == Some("qwen3_5_text") {
+            return super::qwen3_next_config::from_json(
+                &v,
+                quantization,
+                super::qwen3_next_config::Flavor::Qwen35,
+            );
         }
 
         let u = |k: &str| -> Result<usize, String> {
@@ -2095,7 +2183,12 @@ impl Config {
             ssm: None,
             falcon_h1: None,
             plamo2: None,
+            rwkv7: None,
+            delta: None,
+            delta_fused_proj: false,
+            q_gate: false,
             layer_mixers: vec![MixerKind::Attention; n_layers],
+            rglru: None,
         })
     }
 
@@ -2135,9 +2228,12 @@ impl Config {
             && !self.dense_mlp
             && self.moe.is_none()
             && self.mla.is_none()
-            // The SSM mixer contracts in_proj / out_proj with the sequence
-            // helpers, which have no single-row native path (issue #3338).
+            // The SSM / delta mixers contract in_proj / out_proj with the
+            // sequence helpers, which have no single-row native path
+            // (issues #3338 / #3353).
             && self.ssm.is_none()
+            && self.rglru.is_none()
+            && self.delta.is_none()
     }
 
     /// Whether an MLX affine-quantized MoE expert bank can stay packed on device
@@ -2227,8 +2323,15 @@ impl Config {
 
     /// Gemma input-embedding normalizer `sqrt(hidden)` (computed in f64 then
     /// narrowed, matching HF's `hidden_size**0.5` cast to the activation dtype).
+    /// RecurrentGemma keeps its `normalizer` buffer in bfloat16 and converts it to
+    /// the activation dtype at use, so its scale is rounded to bf16 first.
     pub fn embed_normalizer(&self) -> f32 {
-        (self.hidden as f64).sqrt() as f32
+        let value = (self.hidden as f64).sqrt() as f32;
+        if self.rglru.is_some() {
+            bf16_round(value)
+        } else {
+            value
+        }
     }
 
     /// Whether attention layer `li` uses sliding-window (local) attention. A
@@ -2239,6 +2342,12 @@ impl Config {
     pub fn is_sliding_layer(&self, li: usize) -> bool {
         if let Some(plamo2) = &self.plamo2 {
             return self.sliding_window.is_some() && !plamo2.full_attention.contains(&li);
+        }
+        // RecurrentGemma: every attention block uses the same local window, and
+        // recurrent blocks carry no attention at all. Evaluated on the original
+        // layer index, since the KV rows are compacted over attention layers only.
+        if self.rglru.is_some() {
+            return self.sliding_window.is_some() && self.layer_mixer(li).has_attention();
         }
         self.sliding_window.is_some() && !(li + 1).is_multiple_of(self.sliding_pattern.max(1))
     }

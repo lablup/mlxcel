@@ -1,0 +1,31 @@
+{
+  "arch": "kimi_linear",
+  "issue": 3354,
+  "model": "synthetic tiny Kimi-Linear (seeded, 4 layers, 3 KDA + 1 MLA, 8 experts top-2)",
+  "generated_by": "cargo run --example xla_kimi_linear_oracle -- --out spike/openxla/kimi_linear_reference",
+  "generator": "examples/xla_kimi_linear_oracle.rs",
+  "oracle": "mlxcel MLX eager KimiLinearModel::from_weights, greedy temperature-0, no EOS stop, f32",
+  "oracle_format": "oracle_continuation.py JSON (prompt_text, prompt_ids, ref_token_ids)",
+  "checkpoint_layout": "MLX-converted (flattened A_log/dt_bias, q_conv/k_conv/v_conv, embed_q/unembed_out, stacked switch_mlp, mlp.e_score_correction_bias)",
+  "dims": {
+    "vocab_size": 128,
+    "hidden_size": 32,
+    "num_hidden_layers": 4,
+    "kda_layers": [1, 2, 3],
+    "kda_num_heads": 4,
+    "kda_head_dim": 16,
+    "short_conv_kernel_size": 4,
+    "num_attention_heads": 4,
+    "kv_lora_rank": 16,
+    "qk_nope_head_dim": 8,
+    "qk_rope_head_dim": 4,
+    "v_head_dim": 8,
+    "num_experts": 8,
+    "num_experts_per_token": 2,
+    "moe_intermediate_size": 16
+  },
+  "seed": "LCG 0x5eed3354",
+  "prompt_ids": [1, 2, 3, 4, 5, 6, 7, 8],
+  "max_new_tokens": 40,
+  "note": "Only the 48B-A3B real checkpoint exists and does not fit the 31 GiB host, so this synthetic fixture plus the MLX eager oracle is the whole evidence. The oracle is not an independent HF implementation."
+}

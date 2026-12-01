@@ -1291,7 +1291,49 @@ impl Lfm2Model {
         self.embedding_norm.forward(&h)
     }
 
-    /// Layer stack over pre-computed input embeddings (the VLM injection point).
+    /// A hidden-only trunk forward: `input_embeds` `[B, L, hidden]` in,
+    /// post-`embedding_norm` hidden states `[B, L, hidden]` out, with fresh
+    /// caches that never touch `Lfm2Model::sequence_state`. Attention layers
+    /// receive `attention_mask` verbatim; the short-conv layers stay causal.
+    ///
+    /// LFM3-Audio's 17-layer audio encoder is an LFM2 checkpoint with no
+    /// `embed_tokens`: it is built with [`Self::from_hidden_weights`] and run
+    /// here under the causal 32-key window mask.
+    ///
+    /// Used by: `crate::audio::lfm3_audio::encoder`.
+    pub(crate) fn forward_hidden_with_mask(
+        &self,
+        input_embeds: &MlxArray,
+        attention_mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        let mut caches = self.make_caches();
+        let mut h = mlxcel_core::copy(input_embeds);
+        for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
+            let mask = if layer.is_attention() {
+                attention_mask
+            } else {
+                None
+            };
+            h = layer.forward(&h, cache, mask, None);
+        }
+        self.embedding_norm.forward(&h)
+    }
+
+    /// Build a hidden-only LFM2 trunk from a weight map that has no
+    /// `model.embed_tokens` entry. A one-row placeholder embedding is inserted
+    /// so the shared constructor runs; the hidden-only forward path never
+    /// reads it.
+    ///
+    /// Used by: `crate::audio::lfm3_audio::encoder`.
+    pub(crate) fn from_hidden_weights(args: ModelArgs, weights: WeightMap) -> Result<Self, String> {
+        let mut weights = weights;
+        weights
+            .entry("model.embed_tokens.weight".to_string())
+            .or_insert_with(|| {
+                mlxcel_core::zeros(&[1, args.hidden_size as i32], mlxcel_core::dtype::BFLOAT16)
+            });
+        Self::from_weights(args, weights)
+    }
     fn forward_embeds_with_caches(
         &self,
         input_embeds: &MlxArray,

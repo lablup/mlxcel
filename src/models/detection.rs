@@ -1027,6 +1027,10 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "deepseek_v32" | "deepseek_v3.2" => Ok(ModelType::DeepSeekV32),
         "hy_v4" => Ok(ModelType::HyV4),
         "deepseek_v4" => Ok(ModelType::DeepSeekV4),
+        // DeepSeek-V4.1. The top-level VLM config nests the text decoder under
+        // `text_config`; the text-only export names it `deepseek_v41_text`.
+        // Both route to the text model (the vision tower is out of scope).
+        "deepseek_v41" | "deepseek_v41_text" => Ok(ModelType::DeepSeekV41),
         "xing4_0" => Ok(ModelType::Xing40),
         "dots1" => Ok(ModelType::Dots1),
         "cohere" => Ok(ModelType::Cohere),
@@ -1123,6 +1127,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         // loader refuses it before reading weights (issue #3218 owns the
         // decision path).
         "lfm3_vl" | "lfm3-vl" => Ok(ModelType::Lfm3VL),
+        "lfm3_audio" => Ok(ModelType::Lfm3Audio),
         "lfm2_vl" | "lfm2-vl" => Ok(ModelType::Lfm2VL),
         "lfm2_moe" => Ok(ModelType::Lfm2Moe),
         // A directory holding only the native `mtp.safetensors` head (no

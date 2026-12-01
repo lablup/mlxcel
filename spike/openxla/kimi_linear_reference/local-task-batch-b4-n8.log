@@ -1,0 +1,13 @@
+model = spike/openxla/kimi_linear_reference
+device = local-task, slots B_max = 4, requests N = 8, full prompt = 8, buckets = None, eos = []
+  req 0: len 8 cap 12  req 1: len 8 cap 23  req 2: len 8 cap 24  req 3: len 8 cap 17
+  req 4: len 8 cap 24  req 5: len 8 cap 24  req 6: len 8 cap 22  req 7: len 8 cap 24
+
+phase 1 load: reference engine (B_max=4, capacity 256) 0.01 s
+phase 1: captured 8 single-seq references (170 tokens, 1859.77 tok/s sequential baseline, generation only)
+phase 2 load: batch engine (B_max=4, capacity 256) 14.66 s
+
+phase 2: 46 pump steps, 8 requests served, 170 tokens
+throughput: 2812.91 tok/s batched (vs 1859.77 tok/s sequential baseline, 1.5x)
+RESULT: REFERENCE-EXACT PASS (every request matches its single-seq reference)
+BENCH	device=local-task	B=4	N=8	tok_s=2812.906	pass=true

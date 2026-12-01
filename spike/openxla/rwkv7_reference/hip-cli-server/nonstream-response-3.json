@@ -1,0 +1,26 @@
+{
+  "request": 3,
+  "mode": "nonstream",
+  "started": 1796114034.7321174,
+  "ended": 1796114035.6857505,
+  "body": {
+    "id": "cmpl-29b3fc51-bb98-4612-b95f-772430949824",
+    "object": "text_completion",
+    "created": 1796114035,
+    "model": "rwkv7-0.1b",
+    "system_fingerprint": null,
+    "choices": [
+      {
+        "index": 0,
+        "text": "gement Consortiumlessness,#)\" regions dab",
+        "finish_reason": "stop",
+        "logprobs": null
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 5,
+      "completion_tokens": 10,
+      "total_tokens": 15
+    }
+  }
+}

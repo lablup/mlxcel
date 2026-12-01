@@ -42,7 +42,7 @@ mod config;
 mod layers;
 mod network;
 mod prvq;
-mod stft;
+pub(crate) mod stft;
 
 #[cfg(test)]
 mod codec_tests;

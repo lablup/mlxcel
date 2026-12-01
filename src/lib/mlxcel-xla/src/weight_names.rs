@@ -225,6 +225,17 @@ pub(crate) fn scheme_names(scheme: WeightScheme) -> SchemeNames {
             pre_ff_norm: "pre_mlp_norm.weight",
             post_ff_norm: "post_mlp_norm.weight",
         },
+        // Qwen3.5 text under a VLM wrapper (issue #3353): the language model is
+        // nested at `model.language_model.*`; the per-layer suffixes are the
+        // standard HF names. `linear_attn.*` mixer names come from
+        // `weights::push_ssm_layer_specs`.
+        WeightScheme::Qwen35 => SchemeNames {
+            embed: "model.language_model.embed_tokens.weight",
+            final_norm: "model.language_model.norm.weight",
+            lm_head: "lm_head.weight",
+            layer_stem: "model.language_model.layers.",
+            ..scheme_names(WeightScheme::Llama)
+        },
         WeightScheme::NemotronH => SchemeNames {
             down: "mixer.down_proj.weight",
             up: "mixer.up_proj.weight",
@@ -236,6 +247,58 @@ pub(crate) fn scheme_names(scheme: WeightScheme) -> SchemeNames {
             q_bias: "mixer.q_proj.bias",
             v_bias: "mixer.v_proj.bias",
             ..scheme_names(WeightScheme::Mamba2)
+        },
+        // HF RecurrentGemma (issue #3356): `model.layers.{i}.temporal_block.*`
+        // (RG-LRU or attention), the two block norms, and `mlp_block.*`. The
+        // RG-LRU mixer tensors are named by `weights::push_rglru_layer_specs`;
+        // the q/k-norm and feed-forward-norm names are never emitted.
+        WeightScheme::RecurrentGemma => SchemeNames {
+            embed: "model.embed_tokens.weight",
+            final_norm: "model.final_norm.weight",
+            lm_head: "lm_head.weight",
+            layer_stem: "model.layers.",
+            down: "mlp_block.down_proj.weight",
+            gate: "mlp_block.gate_proj.weight",
+            input_layernorm: "temporal_pre_norm.weight",
+            post_attention_layernorm: "channel_pre_norm.weight",
+            up: "mlp_block.up_proj.weight",
+            k_proj: "temporal_block.k_proj.weight",
+            o_proj: "temporal_block.o_proj.weight",
+            q_proj: "temporal_block.q_proj.weight",
+            v_proj: "temporal_block.v_proj.weight",
+            k_bias: "temporal_block.k_proj.bias",
+            q_bias: "temporal_block.q_proj.bias",
+            v_bias: "temporal_block.v_proj.bias",
+            q_norm: "unused.q_norm.weight",
+            k_norm: "unused.k_norm.weight",
+            pre_ff_norm: "unused.pre_ff_norm.weight",
+            post_ff_norm: "unused.post_ff_norm.weight",
+        },
+        // Kimi-Linear (issue #3354): standard `model.layers.{i}` blocks with the
+        // block norms. The KDA and MLA mixer tensors, and the MLX-converted MoE
+        // bank, are named by `weights::push_kimi_layer_specs`; the attention /
+        // MLP names here are never emitted for this scheme.
+        WeightScheme::KimiLinear => SchemeNames {
+            embed: "model.embed_tokens.weight",
+            final_norm: "model.norm.weight",
+            lm_head: "lm_head.weight",
+            layer_stem: "model.layers.",
+            down: "mlp.down_proj.weight",
+            gate: "mlp.gate_proj.weight",
+            input_layernorm: "input_layernorm.weight",
+            post_attention_layernorm: "post_attention_layernorm.weight",
+            up: "mlp.up_proj.weight",
+            k_proj: "self_attn.k_proj.weight",
+            o_proj: "self_attn.o_proj.weight",
+            q_proj: "self_attn.q_proj.weight",
+            v_proj: "self_attn.v_proj.weight",
+            k_bias: "unused.k_proj.bias",
+            q_bias: "unused.q_proj.bias",
+            v_bias: "unused.v_proj.bias",
+            q_norm: "unused.q_norm.weight",
+            k_norm: "unused.k_norm.weight",
+            pre_ff_norm: "unused.pre_ff_norm.weight",
+            post_ff_norm: "unused.post_ff_norm.weight",
         },
         // HF Mamba2 (issue #3338). A Mamba2 layer reads only the block norm here
         // (`input_layernorm`); its mixer tensors are named by
@@ -250,6 +313,32 @@ pub(crate) fn scheme_names(scheme: WeightScheme) -> SchemeNames {
             gate: "unused.gate.weight",
             input_layernorm: "norm.weight",
             post_attention_layernorm: "unused.post_attention_layernorm.weight",
+            up: "unused.up.weight",
+            k_proj: "unused.k_proj.weight",
+            o_proj: "unused.o_proj.weight",
+            q_proj: "unused.q_proj.weight",
+            v_proj: "unused.v_proj.weight",
+            k_bias: "unused.k_proj.bias",
+            q_bias: "unused.q_proj.bias",
+            v_bias: "unused.v_proj.bias",
+            q_norm: "unused.q_norm.weight",
+            k_norm: "unused.k_norm.weight",
+            pre_ff_norm: "unused.pre_ff_norm.weight",
+            post_ff_norm: "unused.post_ff_norm.weight",
+        },
+        // HF fla-hub RWKV7 (issue #3355): `model.embeddings` / `model.norm` and
+        // `model.layers.{i}.attn.*` / `.ffn.*`. The per-layer tensor names are
+        // listed by `weights::push_rwkv7_layer_specs`; only the top-level names
+        // come from this table.
+        WeightScheme::Rwkv7 => SchemeNames {
+            embed: "model.embeddings.weight",
+            final_norm: "model.norm.weight",
+            lm_head: "lm_head.weight",
+            layer_stem: "model.layers.",
+            down: "unused.down.weight",
+            gate: "unused.gate.weight",
+            input_layernorm: "attn_norm.weight",
+            post_attention_layernorm: "ffn_norm.weight",
             up: "unused.up.weight",
             k_proj: "unused.k_proj.weight",
             o_proj: "unused.o_proj.weight",
@@ -468,5 +557,33 @@ mod tests {
             let biased = weight_names(&cfg(2, true, true, scheme)).len();
             assert_eq!(biased - base, 2 * 3, "qkv_bias adds 3 per layer");
         }
+    }
+
+    /// Qwen3.5's language model is nested under the VLM wrapper (issue #3353).
+    #[test]
+    fn qwen3_5_names_nest_under_the_language_model() {
+        let text = r#"{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text",
+            "hidden_size":8,"num_hidden_layers":2,"intermediate_size":16,
+            "num_attention_heads":2,"num_key_value_heads":1,"head_dim":4,"vocab_size":12,
+            "rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000.0,"partial_rotary_factor":0.5},
+            "layer_types":["linear_attention","full_attention"],"linear_num_key_heads":1,
+            "linear_num_value_heads":1,"linear_key_head_dim":4,"linear_value_head_dim":4,
+            "linear_conv_kernel_dim":4,"tie_word_embeddings":true}}"#;
+        let c = crate::emitter::Config::from_json_str(text).expect("qwen3_5 parses");
+        let names = weight_names(&c);
+        assert_eq!(names[0], "model.language_model.embed_tokens.weight");
+        assert_eq!(names[1], "model.language_model.norm.weight");
+        // Layer 0 is the delta layer: dense MLP, block norms, then the mixer.
+        assert!(
+            names.contains(&"model.language_model.layers.0.linear_attn.in_proj_qkv.weight".into())
+        );
+        assert!(
+            names.contains(&"model.language_model.layers.0.linear_attn.in_proj_z.weight".into())
+        );
+        assert!(names.contains(&"model.language_model.layers.0.linear_attn.conv1d.weight".into()));
+        // Layer 1 is the gated full-attention layer.
+        assert!(names.contains(&"model.language_model.layers.1.self_attn.q_proj.weight".into()));
+        assert!(names.contains(&"model.language_model.layers.1.self_attn.q_norm.weight".into()));
+        assert!(names.iter().all(|n| !n.starts_with("model.layers.")));
     }
 }

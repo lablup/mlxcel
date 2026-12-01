@@ -1,0 +1,18 @@
+== [SYN_GATE2] ./target/release/examples/xla_batch_bench --model models/hf/qwen3-next-tiny-synthetic --prompts spike/openxla/qwen3_next_tiny_synthetic_oracle.json --device hip --batch 4 --requests 8 --maxcap 12
+model = models/hf/qwen3-next-tiny-synthetic
+device = hip, slots B_max = 4, requests N = 8, full prompt = 12, buckets = None, eos = []
+  req 0: len 12 cap 12  req 1: len 12 cap 12  req 2: len 12 cap 12  req 3: len 12 cap 12
+  req 4: len 12 cap 12  req 5: len 12 cap 12  req 6: len 12 cap 12  req 7: len 12 cap 12
+
+phase 1 load: reference engine (B_max=4, capacity 256) 0.15 s
+phase 1: captured 8 single-seq references (96 tokens, 1437.64 tok/s sequential baseline, generation only)
+phase 2 load: batch engine (B_max=4, capacity 256) 4.37 s
+
+phase 2: 22 pump steps, 8 requests served, 96 tokens
+throughput: 1905.83 tok/s batched (vs 1437.64 tok/s sequential baseline, 1.3x)
+RESULT: REFERENCE-EXACT PASS (every request matches its single-seq reference)
+BENCH	device=hip	B=4	N=8	tok_s=1905.830	pass=true
+SYN_GATE2 exit=0
+GATES_FAIL=0
+rocm_gpu_guard: 2026-12-01T19:07:08+0900 held command exited 0: releasing /tmp/mlxcel-rocm-gpu-guard.lock
+EXIT:0

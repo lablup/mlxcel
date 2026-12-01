@@ -123,6 +123,18 @@ inverse-depth, depth, focal-length and field-of-view values are outputs that
 mlx-vlm computed with those checkpoints, on crops of the DAVIS frames already
 committed for Video Depth Anything.
 
+LFM3-Audio (mlx-vlm, LiquidAI)
+--------------------------------
+
+The LFM3-Audio port in src/audio/lfm3_audio/ is translated from mlx-vlm's
+mlx_vlm/models/lfm3_audio (Blaizzy/mlx-vlm), covered by the MIT notice in the
+mlx-lm, mlx-vlm, and mlx-audio section above. mlx-vlm in turn adapts the
+Apache-2.0 reference implementation shipped with the LFM3-Audio checkpoint,
+Copyright (c) 2026 Liquid AI, Inc. No reference source file is copied or
+redistributed here. The checkpoint weights (LiquidAI/LFM3-Audio-2B and its MLX
+conversions) are licensed separately; no model weights are part of this
+repository.
+
 Inkling 2 Mini Metal kernels (mlx-vlm, mlx-dspark, MLX)
 -------------------------------------------------------
 

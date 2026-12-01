@@ -190,6 +190,34 @@ def dequant_checkpoint(model_dir: str, out_dir: str, bits: int, group_size: int)
             shutil.copy(os.path.join(model_dir, fn), os.path.join(out_dir, fn))
 
 
+def _causal_lm_class(model_dir: str):
+    """The HF class that loads ``model_dir`` and exposes ``.logits`` for
+    ``input_ids``.
+
+    Most checkpoints load through ``AutoModelForCausalLM``. Qwen3.5 ships as a
+    VLM wrapper (``Qwen3_5ForConditionalGeneration``) whose forward runs the text
+    model when only ``input_ids`` are given, and its language model lives under
+    ``model.language_model`` (issue #3353). Qwen3-Next loads through its own
+    causal-LM class, which ``AutoModelForCausalLM`` also resolves; naming it
+    keeps a future auto-class default from silently changing the reference.
+    """
+    import json
+
+    from transformers import AutoModelForCausalLM
+
+    with open(os.path.join(model_dir, "config.json")) as f:
+        cfg = json.load(f)
+    model_type = cfg.get("model_type")
+    architectures = cfg.get("architectures") or []
+    if model_type == "qwen3_5" or "Qwen3_5ForConditionalGeneration" in architectures:
+        import transformers
+
+        cls = getattr(transformers, "Qwen3_5ForConditionalGeneration", None)
+        if cls is not None:
+            return cls
+    return AutoModelForCausalLM
+
+
 def hf_greedy_oracle(model_dir: str, prompt: str, n_new: int) -> dict:
     """Run HF fp32 greedy (pure argmax, no EOS stop) for ``n_new`` steps.
 
@@ -197,10 +225,12 @@ def hf_greedy_oracle(model_dir: str, prompt: str, n_new: int) -> dict:
     the top-1 minus top-2 logit gap at every step (``top2_ids``, ``top2_gaps``).
     """
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(model_dir)
-    model = AutoModelForCausalLM.from_pretrained(model_dir, torch_dtype=torch.float32)
+    model = _causal_lm_class(model_dir).from_pretrained(
+        model_dir, torch_dtype=torch.float32
+    )
     model.eval()
 
     prompt_ids = tok(prompt, return_tensors="pt").input_ids  # [1, L]

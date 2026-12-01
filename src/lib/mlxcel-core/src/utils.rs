@@ -1223,7 +1223,9 @@ pub fn create_causal_mask_with_window(
 /// `window_sdpa::legacy_causal_window_mask`, the legacy arm of the native
 /// window route that the unsoftcapped over-window prefill takes (#2621; the
 /// native arm hands MLX the window instead of this mask), and Plamo3's sliding
-/// prefill mask (`window_size + 1` band over a `window_size` ring, #2374). Every caller of
+/// prefill mask (`window_size + 1` band over a `window_size` ring, #2374), and
+/// the LFM3-Audio encoder's sliding prefill mask
+/// (`audio/lfm3_audio/encoder.rs`, #3610). Every caller of
 /// [`create_sliding_window_prefill_mask`] (GptOss, Mellum, Exaone4, ExaoneMoE,
 /// Ministral3, Step3P5, Gemma3, Gemma4, AFMoE, DeepSeekV4, the tensor-parallel
 /// Llama runtime) and of [`create_sliding_window_prefill_mask_dense`]
@@ -1488,8 +1490,8 @@ pub fn relu_squared(x: &MlxArray) -> UniquePtr<MlxArray> {
 ///// Numerically stable softplus activation: log(1 + exp(x)).
 /// Uses logaddexp(x, 0) internally to match Python's mx.logaddexp(x, 0).
 /// This avoids float16 overflow for values >= ~11.09 (exp(x) > float16 max).
-/// Used by: this wrapper is called directly by GatedDelta, Laguna, RaonRda and
-/// DeepSeekV4MoE. Mamba, Mamba2, Jamba, RecurrentGemma, FalconH1,
+/// Used by: this wrapper is called directly by GatedDelta, Laguna, RaonRda,
+/// DeepSeekV4MoE and DeepSeekV41. Mamba, Mamba2, Jamba, RecurrentGemma, FalconH1,
 /// GraniteMoeHybrid, NemotronH, Plamo2, and the shared audio attention tower
 /// (`audio/attention.rs`, `audio/gemma3n/attention.rs`) instead call the raw
 /// `ffi::softplus` this wraps directly (re-exported as

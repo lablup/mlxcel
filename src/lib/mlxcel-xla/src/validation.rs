@@ -751,6 +751,40 @@ pub(crate) static PLAMO2: ArchFixture = ArchFixture {
     ],
 };
 
+/// RecurrentGemma (Griffin, synthetic tiny, issue #3356): RG-LRU recurrent blocks
+/// interleaved with local sliding-window attention, the gated GELU MLP, the
+/// compacted attention-only KV cache, and the `rglru_h` / `rglru_conv` state ABI.
+pub(crate) static RECURRENT_GEMMA: ArchFixture = ArchFixture {
+    arch: "recurrent_gemma",
+    config_json: include_str!("../assets/recurrent_gemma/config.json"),
+    packed_experts: false,
+    graphs: &[
+        GraphFixture {
+            kind: GraphKind::Decode { sample: true },
+            golden_name: "decode.mlir",
+            golden: include_str!("../assets/recurrent_gemma/decode.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: true },
+            golden_name: "prefill.mlir",
+            golden: include_str!("../assets/recurrent_gemma/prefill.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: false },
+            golden_name: "prefill_logits.mlir",
+            golden: include_str!("../assets/recurrent_gemma/prefill_logits.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::DecodeRagged {
+                b_max: 4,
+                sample: false,
+            },
+            golden_name: "decode_ragged_logits_b4.mlir",
+            golden: include_str!("../assets/recurrent_gemma/decode_ragged_logits_b4.mlir"),
+        },
+    ],
+};
+
 /// Jamba (synthetic tiny, issue #3349): Mamba1 with learned dt/B/C RMSNorms,
 /// attention without RoPE, and dense and softmax-routed MoE FFNs, one block of
 /// each Mamba1/attention by dense/MoE combination. The weights and HF parity
@@ -781,11 +815,80 @@ pub(crate) static JAMBA: ArchFixture = ArchFixture {
     ],
 };
 
+/// RWKV7 (synthetic tiny, issue #3355): the WKV7 chunked scan, the three
+/// threaded state tensors (`wkv_s`, `shift_attn`, `shift_ffn`), the layer-0
+/// pre-norm and value residual, and the token-shifted relu^2 channel mix. The
+/// numeric evidence is the float64 reference in `spike/openxla/rwkv7_oracle.py`
+/// and the MLX eager 40-token oracle on the real checkpoint.
+pub(crate) static RWKV7: ArchFixture = ArchFixture {
+    arch: "rwkv7",
+    config_json: include_str!("../assets/rwkv7/config.json"),
+    packed_experts: false,
+    graphs: &[
+        GraphFixture {
+            kind: GraphKind::Decode { sample: true },
+            golden_name: "decode.mlir",
+            golden: include_str!("../assets/rwkv7/decode.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: true },
+            golden_name: "prefill.mlir",
+            golden: include_str!("../assets/rwkv7/prefill.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::DecodeRagged {
+                b_max: 4,
+                sample: false,
+            },
+            golden_name: "decode_ragged_logits_b4.mlir",
+            golden: include_str!("../assets/rwkv7/decode_ragged_logits_b4.mlir"),
+        },
+    ],
+};
+
+/// Kimi-Linear (synthetic tiny, issue #3354): three KDA (per-channel gated delta
+/// rule) layers and one MLA layer, each with a sigmoid-routed 8-expert top-2 MoE.
+/// The checkpoint and MLX-eager oracle live in
+/// `spike/openxla/kimi_linear_reference/`.
+pub(crate) static KIMI_LINEAR: ArchFixture = ArchFixture {
+    arch: "kimi_linear",
+    config_json: include_str!("../assets/kimi_linear/config.json"),
+    packed_experts: false,
+    graphs: &[
+        GraphFixture {
+            kind: GraphKind::Decode { sample: true },
+            golden_name: "decode.mlir",
+            golden: include_str!("../assets/kimi_linear/decode.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: true },
+            golden_name: "prefill.mlir",
+            golden: include_str!("../assets/kimi_linear/prefill.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: false },
+            golden_name: "prefill_logits.mlir",
+            golden: include_str!("../assets/kimi_linear/prefill_logits.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::DecodeRagged {
+                b_max: 4,
+                sample: false,
+            },
+            golden_name: "decode_ragged_logits_b4.mlir",
+            golden: include_str!("../assets/kimi_linear/decode_ragged_logits_b4.mlir"),
+        },
+    ],
+};
+
 pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &NEMOTRON_H,
     &FALCON_H1,
     &PLAMO2,
+    &RECURRENT_GEMMA,
     &JAMBA,
+    &RWKV7,
+    &KIMI_LINEAR,
     &LLAMA_3_2_1B,
     &COHERE,
     &COHERE2,
@@ -904,6 +1007,55 @@ pub(crate) static STRUCTURAL_FAMILIES: &[StructuralFixture] = &[
             "sliding_window_pattern":4,"tie_word_embeddings":false}"#,
         must_contain: &["['q_norm']", "['post_ff_ln']", "params['lm_head']"],
         must_not_contain: &["['in_ln']", "['pre_ff_ln']"],
+    },
+    // Qwen3-Next (issue #3353): three GatedDeltaNet layers plus one gated full
+    // attention layer, softmax MoE on the even layers, and a gated shared expert.
+    // The fused `in_proj_qkvz` / `in_proj_ba` layout exercises the per-head
+    // unwrap; `delta_s` / `delta_conv` are the threaded state.
+    StructuralFixture {
+        arch: "qwen3_next",
+        config_json: r#"{"model_type":"qwen3_next","hidden_size":8,"num_hidden_layers":4,
+            "intermediate_size":16,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":4,
+            "vocab_size":12,"rms_norm_eps":1e-6,
+            "rope_parameters":{"rope_theta":10000.0,"partial_rotary_factor":0.5},
+            "layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],
+            "linear_num_key_heads":1,"linear_num_value_heads":2,"linear_key_head_dim":4,
+            "linear_value_head_dim":4,"linear_conv_kernel_dim":4,"num_experts":4,
+            "num_experts_per_tok":2,"decoder_sparse_step":2,"moe_intermediate_size":8,
+            "shared_expert_intermediate_size":8,"norm_topk_prob":true,"tie_word_embeddings":true}"#,
+        must_contain: &[
+            "in_proj_qkvz",
+            "in_proj_ba",
+            "delta_s",
+            "delta_conv",
+            "['q_norm']",
+            "shared_expert_gate",
+        ],
+        must_not_contain: &["in_proj_z", "in_proj_a"],
+    },
+    // Qwen3.5 text (issue #3353): the same hybrid with the separate projection
+    // layout, nested under a VLM wrapper. The vision tower is ignored.
+    StructuralFixture {
+        arch: "qwen3_5",
+        config_json: r#"{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text",
+            "hidden_size":8,"num_hidden_layers":4,"intermediate_size":16,
+            "num_attention_heads":2,"num_key_value_heads":1,"head_dim":4,"vocab_size":12,
+            "rms_norm_eps":1e-6,
+            "rope_parameters":{"rope_theta":10000.0,"partial_rotary_factor":0.5},
+            "layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],
+            "linear_num_key_heads":1,"linear_num_value_heads":2,"linear_key_head_dim":4,
+            "linear_value_head_dim":4,"linear_conv_kernel_dim":4,"tie_word_embeddings":true},
+            "tie_word_embeddings":true}"#,
+        must_contain: &[
+            "in_proj_qkv",
+            "in_proj_z",
+            "in_proj_b",
+            "in_proj_a",
+            "delta_s",
+            "delta_conv",
+            "['q_norm']",
+        ],
+        must_not_contain: &["in_proj_qkvz", "in_proj_ba"],
     },
 ];
 

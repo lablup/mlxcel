@@ -179,6 +179,7 @@ const PREDICT: &[Runtime] = &[Runtime::Predict];
 const IMAGE_GENERATE: &[Runtime] = &[Runtime::ImageGenerate];
 
 const TEXT: &[Modality] = &[Modality::Text];
+const TEXT_AUDIO: &[Modality] = &[Modality::Text, Modality::Audio];
 const IMAGE: &[Modality] = &[Modality::Image];
 const AUDIO: &[Modality] = &[Modality::Audio];
 const TEXT_IMAGE: &[Modality] = &[Modality::Text, Modality::Image];
@@ -796,6 +797,7 @@ impl ModelType {
             ModelType::DeepSeekV32 => "deepseek_v32",
             ModelType::HyV4 => "hy_v4",
             ModelType::DeepSeekV4 => "deepseek_v4",
+            ModelType::DeepSeekV41 => "deepseek_v41",
             ModelType::Xing40 => "xing4_0",
             ModelType::Dots1 => "dots1",
             ModelType::Cohere => "cohere",
@@ -868,6 +870,7 @@ impl ModelType {
             ModelType::Lfm2 => "lfm2",
             ModelType::Lfm3 => "lfm3",
             ModelType::Lfm3VL => "lfm3_vl",
+            ModelType::Lfm3Audio => "lfm3_audio",
             ModelType::Lfm2Moe => "lfm2_moe",
             ModelType::Lfm2VL => "lfm2_vl",
             ModelType::Inkling => "inkling",
@@ -954,7 +957,9 @@ impl ModelType {
             | ModelType::ColIdefics3
             | ModelType::ColQwen25 => OutputKind::Embeddings,
             ModelType::SequenceClassifier => OutputKind::Scores,
-            ModelType::Kokoro | ModelType::NemotronVoiceChat => OutputKind::Audio,
+            ModelType::Kokoro | ModelType::NemotronVoiceChat | ModelType::Lfm3Audio => {
+                OutputKind::Audio
+            }
             _ => OutputKind::Tokens,
         };
         let modalities_in = modalities_for(self);
@@ -1067,6 +1072,7 @@ impl ModelType {
             | ModelType::DeepSeekV32
             | ModelType::HyV4
             | ModelType::DeepSeekV4
+            | ModelType::DeepSeekV41
             | ModelType::Xing40
             | ModelType::Dots1
             | ModelType::Cohere2Moe
@@ -1218,6 +1224,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::DeepSeekV32 => &["deepseek_v32", "deepseek_v3.2"],
         ModelType::HyV4 => &["hy_v4"],
         ModelType::DeepSeekV4 => &["deepseek_v4"],
+        ModelType::DeepSeekV41 => &["deepseek_v41", "deepseek_v41_text"],
         ModelType::Xing40 => &["xing4_0"],
         ModelType::Dots1 => &["dots1"],
         ModelType::Cohere => &["cohere"],
@@ -1288,6 +1295,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Lfm2 => &["lfm2"],
         ModelType::Lfm3 => &["lfm3"],
         ModelType::Lfm3VL => &["lfm3_vl", "lfm3-vl"],
+        ModelType::Lfm3Audio => &["lfm3_audio"],
         ModelType::Lfm2VL => &["lfm2_vl", "lfm2-vl"],
         ModelType::Lfm2Moe => &["lfm2_moe"],
         ModelType::Inkling | ModelType::InklingVLM => &["inkling_mm_model", "inkling"],
@@ -1386,6 +1394,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
 fn modalities_for(model_type: ModelType) -> &'static [Modality] {
     match model_type {
         ModelType::Whisper | ModelType::NemotronVoiceChat => AUDIO,
+        ModelType::Lfm3Audio => TEXT_AUDIO,
         ModelType::EmbeddingGemma2
         | ModelType::Qwen3VLEmbedding
         | ModelType::LlamaNemotronVLEmbedding

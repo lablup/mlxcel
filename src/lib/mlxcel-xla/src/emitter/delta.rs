@@ -52,7 +52,7 @@ pub(crate) const DELTA_DEFAULT_CHUNK: usize = 64;
 
 /// The log-decay gate's granularity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DeltaGate {
+pub enum DeltaGate {
     /// `g: [.., Hv]`, one log-decay per head (Qwen3-Next / Qwen3.5).
     Scalar,
     /// `g: [.., Hv, Dk]`, one log-decay per key channel (Kimi-Linear KDA).
@@ -84,7 +84,7 @@ impl DeltaGate {
 
 /// The delta-rule layer's dimensions and options.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DeltaConfig {
+pub struct DeltaConfig {
     /// `Hk`: query/key heads before the repeat to `Hv`.
     pub n_k_heads: usize,
     /// `Hv`: value heads, also the state's head axis.
@@ -161,6 +161,44 @@ impl DeltaConfig {
 
     fn dims(&self) -> (usize, usize, usize) {
         (self.n_v_heads, self.head_k_dim, self.head_v_dim)
+    }
+
+    /// `key_dim = Hk * Dk`, the query/key projection width.
+    pub(crate) fn key_dim(&self) -> usize {
+        self.n_k_heads * self.head_k_dim
+    }
+
+    /// `value_dim = Hv * Dv`, the value / gate projection width.
+    pub(crate) fn value_dim(&self) -> usize {
+        self.n_v_heads * self.head_v_dim
+    }
+
+    /// `Hv * Dk`, the width of each of the q/k/v projection streams the KDA
+    /// mixer convolves (`delta_projection_dim` in the reference model).
+    pub(crate) fn projection_dim(&self) -> usize {
+        self.n_v_heads * self.head_k_dim
+    }
+
+    /// The short conv's channel count. A scalar-gated GatedDeltaNet layer
+    /// (Qwen3-Next / Qwen3.5) convolves `[q | k | v]` of width
+    /// `2 * key_dim + value_dim`; a per-channel KDA layer (Kimi-Linear)
+    /// convolves three `Hv * Dk` streams, `3 * projection_dim`.
+    pub(crate) fn conv_dim(&self) -> usize {
+        match self.gate {
+            DeltaGate::Scalar => 2 * self.key_dim() + self.value_dim(),
+            DeltaGate::PerChannel => 3 * self.projection_dim(),
+        }
+    }
+
+    /// Per-layer recurrent state shape `[Hv, Dk, Dv]`.
+    pub(crate) fn state_dims(&self) -> Vec<usize> {
+        let (hv, dk, dv) = self.dims();
+        vec![hv, dk, dv]
+    }
+
+    /// Per-layer conv tail shape `[K-1, conv_dim]`.
+    pub(crate) fn conv_state_dims(&self) -> Vec<usize> {
+        vec![self.conv_kernel - 1, self.conv_dim()]
     }
 
     /// The log-decay gate's trailing shape for `rows` rows.

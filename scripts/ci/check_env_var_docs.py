@@ -171,6 +171,11 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "Jamba StableHLO goldens", (
         "MLXCEL_FREEZE_JAMBA",
     )),
+    ("fixture-authoring: makes a #[cfg(test)] test in "
+     "mlxcel-xla/src/emitter/rwkv7_tests.rs rewrite the committed "
+     "RWKV7 StableHLO goldens", (
+        "MLXCEL_FREEZE_RWKV7",
+    )),
     ("test-only: original checkpoint path for the ignored Falcon-H1 "
      "shape-validation test in mlxcel-xla/src/emitter/falcon_h1_tests.rs", (
         "MLXCEL_FALCON_H1_MODEL",
@@ -183,6 +188,20 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("test-only: original checkpoint path for the ignored PLaMo 2 "
      "shape-validation test in mlxcel-xla/src/emitter/plamo2_tests.rs", (
         "MLXCEL_PLAMO2_MODEL",
+    )),
+    ("fixture-authoring: makes a #[cfg(test)] test in "
+     "mlxcel-xla/src/emitter/recurrent_gemma_tests.rs rewrite the committed "
+     "RecurrentGemma StableHLO goldens", (
+        "MLXCEL_FREEZE_RECURRENT_GEMMA",
+    )),
+    ("test-only: original checkpoint path for the ignored RecurrentGemma "
+     "shape-validation test in mlxcel-xla/src/emitter/recurrent_gemma_tests.rs", (
+        "MLXCEL_RECURRENTGEMMA_MODEL",
+    )),
+    ("fixture-authoring: makes a #[cfg(test)] test in "
+     "mlxcel-xla/src/emitter/kimi_linear_tests.rs rewrite the committed "
+     "Kimi-Linear StableHLO goldens", (
+        "MLXCEL_FREEZE_KIMI_LINEAR",
     )),
     ("fixture-authoring: input or output of the opt-in #[ignore] StableHLO "
      "graph-dump tests in mlxcel-xla/src/emitter/mod.rs", (
