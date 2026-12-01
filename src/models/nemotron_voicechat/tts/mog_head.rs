@@ -31,12 +31,9 @@ use mlxcel_core::{MlxArray, UniquePtr};
 use super::config::MogConfig;
 use super::norm_mlp::{MlpLayer, OffsetRmsNorm, scalar, weight, weight_with_shape};
 
-/// Keep the smallest set of logits whose probability mass exceeds `top_p`
-/// (ties at the boundary included); everything else becomes `-inf`.
-///
-/// Mirrors `_top_p_logits`: ascending `argsort` of the float32 softmax,
-/// `cumsum > 1 - top_p` in sorted order, scattered back with
-/// `put_along_axis`. `top_p >= 1` returns the logits unchanged.
+/// Keep components until their combined probability reaches `top_p`.
+/// The largest component has zero probability mass above it, so even a tiny
+/// positive threshold retains it.
 pub fn top_p_logits(logits: &MlxArray, top_p: f64) -> Result<UniquePtr<MlxArray>, String> {
     if top_p >= 1.0 {
         return Ok(mlxcel_core::copy(logits));
@@ -47,8 +44,12 @@ pub fn top_p_logits(logits: &MlxArray, top_p: f64) -> Result<UniquePtr<MlxArray>
     let probs = mlxcel_core::softmax(&mlxcel_core::astype(logits, dtype::FLOAT32), -1);
     let indices = mlxcel_core::argsort(&probs, -1);
     let sorted = mlxcel_core::take_along_axis(&probs, &indices, -1);
-    let cumulative = mlxcel_core::cumsum(&sorted, -1, false, true);
-    let keep_sorted = mlxcel_core::greater(&cumulative, &scalar(1.0 - top_p, dtype::FLOAT32));
+    let mass_above = mlxcel_core::cumsum(&sorted, -1, true, false);
+    // Preserve a positive threshold when casting the public f64 input to f32.
+    let keep_sorted = mlxcel_core::less(
+        &mass_above,
+        &scalar(top_p.max(f32::MIN_POSITIVE as f64), dtype::FLOAT32),
+    );
     let zeros = mlxcel_core::zeros(&mlxcel_core::array_shape(&keep_sorted), dtype::BOOL);
     let keep = mlxcel_core::put_along_axis(&zeros, &indices, &keep_sorted, -1);
     let neg_inf = scalar(f64::NEG_INFINITY, mlxcel_core::array_dtype(logits));
