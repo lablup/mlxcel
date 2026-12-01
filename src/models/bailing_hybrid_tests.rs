@@ -587,6 +587,27 @@ fn real_config_parses_and_validates() {
 }
 
 #[test]
+fn shared_expert_width_follows_upstream_or_precedence() {
+    // Upstream `bailing_hybrid` sizes the shared MLP as
+    // `moe_shared_expert_intermediate_size or moe_intermediate_size *
+    // num_shared_experts`: a declared width is used as-is, and only an absent or
+    // zero one falls back to the product. `bailing_moe_linear` multiplies outside
+    // the `or` instead, so this pins the difference.
+    let mut args = real_config();
+    args.num_shared_experts = 2;
+    args.moe_shared_expert_intermediate_size = Some(1024);
+    assert_eq!(
+        args.shared_expert_intermediate_size(),
+        1024,
+        "a declared shared width is not multiplied by the shared-expert count"
+    );
+    args.moe_shared_expert_intermediate_size = None;
+    assert_eq!(args.shared_expert_intermediate_size(), 512 * 2);
+    args.moe_shared_expert_intermediate_size = Some(0);
+    assert_eq!(args.shared_expert_intermediate_size(), 512 * 2);
+}
+
+#[test]
 fn config_defaults_match_upstream() {
     let args = config_from(json!({
         "hidden_size": 64,

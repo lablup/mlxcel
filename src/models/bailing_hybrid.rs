@@ -301,14 +301,24 @@ impl ModelArgs {
         self.has_routed_experts() && layer_idx >= self.first_k_dense_replace
     }
 
-    /// Width of the single shared MLP:
-    /// `(moe_shared_expert_intermediate_size or moe_intermediate_size) *
+    /// Width of the single shared MLP, matching upstream `bailing_hybrid`'s
+    /// `moe_shared_expert_intermediate_size or moe_intermediate_size *
     /// num_shared_experts`.
+    ///
+    /// `or` is Python's falsy-or: a declared
+    /// `moe_shared_expert_intermediate_size` is used **as-is**, not multiplied by
+    /// the shared-expert count, and only an absent or zero value falls back to
+    /// `moe_intermediate_size * num_shared_experts`. `bailing_moe_linear` places
+    /// the multiplication outside the `or` instead, so copying its formula here
+    /// would size the shared MLP `num_shared_experts` times too wide whenever both
+    /// a shared width and a count above one are set.
     pub fn shared_expert_intermediate_size(&self) -> usize {
-        let shared_dim = self
-            .moe_shared_expert_intermediate_size
-            .unwrap_or(self.moe_intermediate_size);
-        shared_dim.saturating_mul(self.num_shared_experts)
+        match self.moe_shared_expert_intermediate_size {
+            Some(dim) if dim > 0 => dim,
+            _ => self
+                .moe_intermediate_size
+                .saturating_mul(self.num_shared_experts),
+        }
     }
 
     pub fn has_shared_expert(&self) -> bool {
