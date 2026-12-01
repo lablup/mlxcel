@@ -64,8 +64,9 @@ BINARY_SNIFF_BYTES = 8000
 # RMSNorm cubin grew by in #3518 (92,000 to 123,464), the 183,318-byte
 # d1-omni speech clip from #3533, the 527,776-byte Depth Pro 2
 # reference (#3226), and three full 128k-vocabulary LFM3 fp32 reference
-# rows (1,536,512 bytes, #3206).
-TOTAL_BUDGET_BYTES = 45_028_769
+# rows (1,536,512 bytes, #3206), and the 390,720-byte seeded synthetic
+# Kimi-Linear checkpoint behind the XLA oracle gate (#3612).
+TOTAL_BUDGET_BYTES = 45_419_489
 
 
 @dataclasses.dataclass(frozen=True)
@@ -547,6 +548,18 @@ DECLARED = (
             "from 77.5 KB to 89.8 KB, and for #3518 with word-wide loads and "
             "stores beside the element-wise ones and two vectors kept in "
             "registers, which took it to 120.6 KB."
+        ),
+    ),
+    Rule(
+        pattern="spike/openxla/kimi_linear_reference/model.safetensors",
+        max_bytes=448 * 1024,
+        why=(
+            "Seeded synthetic Kimi-Linear checkpoint (4 layers, 3 KDA + 1 MLA, "
+            "8 experts top-2) for the XLA oracle gate (#3612). The committed "
+            "oracle.json continuation was recorded from mlxcel's MLX eager "
+            "model on these exact weights, and regenerating them needs a full "
+            "MLX build of examples/xla_kimi_linear_oracle.rs, so the bytes the "
+            "gate logs were measured against ship with the evidence."
         ),
     ),
 )
