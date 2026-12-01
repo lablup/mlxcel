@@ -51,7 +51,9 @@ fn ids_to_vec(array: &mlxcel_core::MlxArray) -> Vec<i64> {
 /// check the MLX path without reusing its ops.
 fn expected_ids(tokens: &[i64], multipliers: &[i64]) -> Vec<i64> {
     let primes = [[2_i64, 3], [5, 7], [11, 13]];
-    let offsets = [0_i64, 2, 0, 5, 0, 11];
+    // Reference global cumulative offsets over the flattened
+    // [2, 3, 5, 7, 11, 13] primes: cumsum([0, 2, 3, 5, 7, 11]).
+    let offsets = [0_i64, 2, 5, 10, 17, 28];
     let pad = 2_i64;
     let mut out = Vec::new();
     for position in 0..tokens.len() {
@@ -109,8 +111,8 @@ fn hash_ids_match_an_independent_integer_implementation() {
     // pin the hash path (and the SplitMix64 multiplier stream) against silent
     // drift; they are this implementation's output, not mlx-vlm's PCG64 one.
     let golden = [
-        1_i64, 4, 0, 7, 8, 22, 0, 4, 0, 8, 6, 17, 1, 4, 3, 9, 4, 21, 1, 2, 3, 9, 1, 23, 1, 2, 0, 7,
-        9, 12, 1, 3, 3, 7, 4, 22,
+        1_i64, 4, 5, 12, 25, 39, 0, 4, 5, 13, 23, 34, 1, 4, 8, 14, 21, 38, 1, 2, 8, 14, 18, 40, 1,
+        2, 5, 12, 26, 29, 1, 3, 8, 12, 21, 39,
     ];
     assert_eq!(got, golden);
 }

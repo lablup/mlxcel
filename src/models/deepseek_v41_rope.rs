@@ -61,6 +61,15 @@ impl V41Rope {
 
     /// Rotate the trailing `dims` lanes of `x` (`[..., L, head_dim]`) at
     /// `offset`, scaled by `scale`.
+    ///
+    /// MLX's fast RoPE rotates along the second-to-last axis, which it treats
+    /// as the sequence axis. A query or attention-output tensor is
+    /// `[B, L, H, D]`, so `L` is not that axis; the reference `_apply_rope`
+    /// transposes to `[B, H, L, D]` before rotating and back after, and this
+    /// must do the same or every position rotates along the head axis. The KV,
+    /// latent and index-key tensors are `[B, T, D]` and rotate along `T`
+    /// directly. The rotated lanes are cast to f32 for the rotation and back,
+    /// as the reference does.
     pub(crate) fn apply(
         &self,
         x: &MlxArray,
@@ -71,25 +80,47 @@ impl V41Rope {
         if self.dims == 0 {
             return mlxcel_core::copy(x);
         }
-        let shape = mlxcel_core::array_shape(x);
-        let head_dim = *shape.last().expect("V41Rope input must have a last axis");
-        if head_dim == self.dims {
-            let freqs = if inverse {
-                &self.inverse_freqs
-            } else {
-                &self.freqs
-            };
-            return mlxcel_core::fast_rope_with_freqs(x, self.dims, true, scale, offset, freqs);
-        }
-        let split = head_dim - self.dims;
-        let head = mlxcel_core::utils::slice_axis(x, -1, 0, split);
-        let tail = mlxcel_core::utils::slice_axis(x, -1, split, head_dim);
+        let rank = mlxcel_core::array_shape(x).len();
+        let transposed = if rank == 4 {
+            Some(mlxcel_core::transpose_axes(x, &[0, 2, 1, 3]))
+        } else {
+            None
+        };
+        let input: &MlxArray = match &transposed {
+            Some(t) => t,
+            None => x,
+        };
+        let x_dtype = mlxcel_core::array_dtype(input);
         let freqs = if inverse {
             &self.inverse_freqs
         } else {
             &self.freqs
         };
-        let tail = mlxcel_core::fast_rope_with_freqs(&tail, self.dims, true, scale, offset, freqs);
-        mlxcel_core::concatenate(&head, &tail, -1)
+        let head_dim = *mlxcel_core::array_shape(input)
+            .last()
+            .expect("V41Rope input must have a last axis");
+        let out = if head_dim == self.dims {
+            let rotary = mlxcel_core::astype(input, mlxcel_core::dtype::FLOAT32);
+            let rotary =
+                mlxcel_core::fast_rope_with_freqs(&rotary, self.dims, true, scale, offset, freqs);
+            mlxcel_core::astype(&rotary, x_dtype)
+        } else {
+            let split = head_dim - self.dims;
+            let head = mlxcel_core::utils::slice_axis(input, -1, 0, split);
+            let tail = mlxcel_core::utils::slice_axis(input, -1, split, head_dim);
+            let tail = mlxcel_core::astype(&tail, mlxcel_core::dtype::FLOAT32);
+            let tail =
+                mlxcel_core::fast_rope_with_freqs(&tail, self.dims, true, scale, offset, freqs);
+            let tail = mlxcel_core::astype(&tail, x_dtype);
+            mlxcel_core::concatenate(&head, &tail, -1)
+        };
+        match transposed {
+            Some(_) => mlxcel_core::transpose_axes(&out, &[0, 2, 1, 3]),
+            None => out,
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "deepseek_v41_rope_tests.rs"]
+mod deepseek_v41_rope_tests;

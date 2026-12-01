@@ -213,8 +213,14 @@ impl NgramHashState {
         let mut primes = Vec::with_capacity(layers * ngrams * heads);
         let mut offsets = Vec::with_capacity(layers * ngrams * heads);
         for layer in &layout.primes {
+            // The offsets are one global prefix sum across every (n-gram, head)
+            // bucket of the layer, not a per-n-gram restart. The reference
+            // flattens the layer's primes and takes `cumsum([0, *sizes[:-1]])`,
+            // so each pair owns a distinct, disjoint range of the table. A
+            // restart would fold the 3-gram and 4-gram columns back onto the
+            // 2-gram range and read the wrong rows.
+            let mut running = 0_i64;
             for heads_for_ngram in layer {
-                let mut running = 0_i64;
                 for &prime in heads_for_ngram {
                     primes.push(prime);
                     offsets.push(running);
