@@ -454,3 +454,72 @@ fn transformers_layout_maps_to_the_same_names() {
         [E, I, 1]
     );
 }
+
+#[test]
+fn early_mlx_loop_weights_match_converted_keys_and_values() {
+    let layer = format!("{TEXT_PREFIX}layers.6");
+    let mut weights = WeightMap::new();
+    let mut expected = BTreeMap::new();
+    let mut tensor = |source: String, target: String| {
+        let value = expected.len() as f32;
+        weights.insert(source, mlxcel_core::from_slice_f32(&[value], &[1]));
+        expected.insert(target, vec![value]);
+    };
+    tensor(
+        format!("{TEXT_PREFIX}message_input.query"),
+        format!("{TEXT_PREFIX}message_queries"),
+    );
+    for (gate, controller) in [("q", "attn"), ("k", "k"), ("v", "v"), ("mlp", "mlp")] {
+        for (proj, weight) in [
+            ("down_proj", "down_weight"),
+            ("forget_gate_proj", "forget_weight"),
+            ("message_gate_proj", "gain_weight"),
+        ] {
+            tensor(
+                format!("{layer}.{gate}_message_gate.{proj}.weight"),
+                format!("{layer}.controllers.{controller}.{weight}"),
+            );
+        }
+    }
+    let passthrough = format!("{layer}.self_attn.q_proj.weight");
+    tensor(passthrough.clone(), passthrough);
+    let non_numeric = format!("{TEXT_PREFIX}layers.+6.q_message_gate.down_proj.weight");
+    tensor(non_numeric.clone(), non_numeric);
+    let actual: BTreeMap<_, _> = sanitize_weights(weights, H as usize)
+        .unwrap()
+        .into_iter()
+        .map(|(key, array)| (key, array_to_vec_f32(&array)))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn early_mlx_unknown_gate_or_projection_names_the_key() {
+    for leaf in [
+        "unknown_message_gate.down_proj.weight",
+        "q_message_gate.unknown.weight",
+    ] {
+        let key = format!("{TEXT_PREFIX}layers.6.{leaf}");
+        let mut weights = WeightMap::new();
+        weights.insert(key.clone(), bf16(&[H]));
+        let error = sanitize_weights(weights, H as usize)
+            .err()
+            .expect("must fail");
+        assert!(error.contains(&key), "{error}");
+    }
+}
+
+#[test]
+fn early_mlx_and_converted_message_queries_collide() {
+    let mut weights = WeightMap::new();
+    for name in ["message_queries", "message_input.query"] {
+        weights.insert(format!("{TEXT_PREFIX}{name}"), bf16(&[H]));
+    }
+    let error = sanitize_weights(weights, H as usize)
+        .err()
+        .expect("must fail");
+    assert_eq!(
+        error,
+        format!("Inkling 2 checkpoint maps two tensors onto {TEXT_PREFIX}message_queries")
+    );
+}
