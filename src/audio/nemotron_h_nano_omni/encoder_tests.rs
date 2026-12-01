@@ -236,6 +236,7 @@ fn build_synthetic_projection_weights(
 
 #[test]
 fn default_subsampling_convolutions_use_checkpoint_biases() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let defaults = NemotronOmniAudioConfig::default();
     assert!(defaults.subsampling_conv_bias);
     let parsed: NemotronOmniAudioConfig = serde_json::from_str("{}").unwrap();
@@ -268,6 +269,7 @@ fn default_subsampling_convolutions_use_checkpoint_biases() {
 
 #[test]
 fn encoder_loads_and_produces_expected_shape() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = small_audio_config();
     let weights = build_synthetic_audio_weights(&config);
     let encoder = NemotronOmniSoundEncoder::from_weights(&weights, "sound_encoder", &config, 64, 4)
@@ -294,6 +296,7 @@ fn encoder_loads_and_produces_expected_shape() {
 
 #[test]
 fn encoder_with_attention_mask_zeros_padded_frames() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = small_audio_config();
     let weights = build_synthetic_audio_weights(&config);
     let encoder = NemotronOmniSoundEncoder::from_weights(&weights, "sound_encoder", &config, 64, 4)
@@ -320,6 +323,7 @@ fn encoder_with_attention_mask_zeros_padded_frames() {
 
 #[test]
 fn projector_loads_and_maps_to_llm_hidden() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = small_audio_config();
     let llm_hidden = 24i32;
     let weights = build_synthetic_projection_weights(&config, llm_hidden);
@@ -337,6 +341,7 @@ fn projector_loads_and_maps_to_llm_hidden() {
 
 #[test]
 fn missing_weight_surfaces_as_loader_error() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = small_audio_config();
     let mut weights = build_synthetic_audio_weights(&config);
     weights.remove("sound_encoder.encoder.subsampling.layers.0.weight");
@@ -346,6 +351,7 @@ fn missing_weight_surfaces_as_loader_error() {
 
 #[test]
 fn config_subsampling_output_matches_iteration_count() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = small_audio_config();
     // log2(4) = 2 stages; from 32 -> 16 -> 8.
     assert_eq!(config.num_subsampling_layers(), 2);
@@ -364,6 +370,7 @@ fn config_subsampling_output_matches_iteration_count() {
 /// fail the first assertion below.
 #[test]
 fn rel_position_vector_descends_for_t4() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let positions = parakeet_rel_position_vector(4);
     assert_eq!(
         positions,
@@ -376,6 +383,7 @@ fn rel_position_vector_descends_for_t4() {
 /// uniformly. T=1 collapses to a single zero; T=2 yields three entries.
 #[test]
 fn rel_position_vector_handles_edge_lengths() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_eq!(parakeet_rel_position_vector(1), vec![0.0_f32]);
     assert_eq!(parakeet_rel_position_vector(2), vec![1.0_f32, 0.0, -1.0]);
     let t8 = parakeet_rel_position_vector(8);
@@ -398,6 +406,7 @@ fn rel_position_vector_handles_edge_lengths() {
 /// `[sin(3*theta_0), cos(3*theta_0), sin(3*theta_1), cos(3*theta_1)]`.
 #[test]
 fn rel_position_first_row_matches_analytic_frequencies() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     const T: usize = 4;
     const HIDDEN: usize = 4;
     let positions = parakeet_rel_position_vector(T);
@@ -452,6 +461,7 @@ fn rel_position_first_row_matches_analytic_frequencies() {
 /// and what the encoder actually emits.
 #[test]
 fn synthetic_audio_pipeline_produces_consistent_token_count() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = small_audio_config();
     let encoder_weights = build_synthetic_audio_weights(&config);
     let encoder =

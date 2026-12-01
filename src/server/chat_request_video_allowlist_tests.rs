@@ -14,7 +14,7 @@
 
 use std::fs;
 
-use super::prepare_chat_request_with_cache_and_video_allowlist;
+use super::{HistoryBoundaryRender, prepare_chat_request_with_cache_and_video_allowlist};
 use crate::server::chat_template::ChatTemplateProcessor;
 use crate::server::types::request::VideoUrl;
 use crate::server::types::{
@@ -79,7 +79,7 @@ async fn native_video_preparation_uses_startup_allowlist_snapshot() {
         &video_request(&startup_video),
         None,
         false,
-        false,
+        HistoryBoundaryRender::Off,
         false,
         &markers,
         &startup_allowlist,
@@ -94,7 +94,7 @@ async fn native_video_preparation_uses_startup_allowlist_snapshot() {
         &video_request(&later_video),
         None,
         false,
-        false,
+        HistoryBoundaryRender::Off,
         false,
         &markers,
         &startup_allowlist,

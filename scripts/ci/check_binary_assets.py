@@ -495,6 +495,15 @@ DECLARED = (
         why="Pinned Sapiens2 BF16 segmentation reference with provenance beside the fixture.",
     ),
     Rule(
+        pattern="tests/fixtures/unlimited_ocr2/manifest.png",
+        max_bytes=11_065,
+        why=(
+            "Shipping-manifest page whose first 128 greedy Unlimited-OCR-2 "
+            "tokens are pinned in greedy.json beside it (image_sha256 there). "
+            "The token parity depends on its exact pixels."
+        ),
+    ),
+    Rule(
         pattern="tests/fixtures/*.png",
         max_bytes=32 * 1024,
         why=(

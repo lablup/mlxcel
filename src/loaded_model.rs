@@ -220,6 +220,7 @@ pub enum LoadedModel {
     Olmo(models::OlmoModel),
     Olmo2(models::OLMo2Model),
     Olmo3(models::OLMo3Model),
+    OlmoHybrid(models::OlmoHybridModel),
     OpenElm(models::OpenElmModel),
     Gpt2(models::Gpt2Model),
     GptBigCode(models::GptBigCodeModel),
@@ -438,6 +439,7 @@ macro_rules! delegate_language_model {
             LoadedModel::Olmo(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Olmo2(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Olmo3(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::OlmoHybrid(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::OpenElm(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Gpt2(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::GptBigCode(inner) => LanguageModel::$method(inner, $($arg),*),
@@ -827,6 +829,10 @@ impl LanguageModel for LoadedModel {
         delegate_language_model!(self, layer_state_kinds())
     }
 
+    fn supports_paged_sliding_state(&self) -> bool {
+        delegate_language_model!(self, supports_paged_sliding_state())
+    }
+
     fn make_layer_state(&self) -> Option<Vec<mlxcel_core::cache::LayerState>> {
         delegate_language_model!(self, make_layer_state())
     }
@@ -835,12 +841,41 @@ impl LanguageModel for LoadedModel {
         delegate_language_model!(self, layer_state_snapshot_spec())
     }
 
+    fn layer_state_paged_lengths(&self, layers: &[mlxcel_core::cache::LayerState]) -> Vec<usize> {
+        delegate_language_model!(self, layer_state_paged_lengths(layers))
+    }
+
     fn forward_layer_state(
         &self,
         request: &mlxcel_core::cache::LayerStateForward<'_>,
         rows: &mut [&mut [mlxcel_core::cache::LayerState]],
     ) -> Result<mlxcel_core::UniquePtr<mlxcel_core::MlxArray>, String> {
         delegate_language_model!(self, forward_layer_state(request, rows))
+    }
+
+    fn can_snapshot_sequence(&self, seq_id: mlxcel_core::cache::SequenceId) -> bool {
+        delegate_language_model!(self, can_snapshot_sequence(seq_id))
+    }
+
+    fn on_layer_state_restored(&self, seq_id: mlxcel_core::cache::SequenceId) {
+        delegate_language_model!(self, on_layer_state_restored(seq_id))
+    }
+
+    fn rewind_layer_state(
+        &self,
+        seq_id: mlxcel_core::cache::SequenceId,
+        layers: &mut [mlxcel_core::cache::LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        delegate_language_model!(self, rewind_layer_state(seq_id, layers, n))
+    }
+
+    fn rewind_layer_state_decode_appends(
+        &self,
+        layers: &mut [mlxcel_core::cache::LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        delegate_language_model!(self, rewind_layer_state_decode_appends(layers, n))
     }
 
     fn supports_padded_prefill(&self) -> bool {

@@ -27,11 +27,10 @@
 //!
 //! `hybrid_layer_pattern[idx] == 1` marks a sliding layer; `0` marks a full
 //! layer. The published schedule is full at layers 0, 5, 11, 17, ..., 47 and
-//! sliding at every other layer (9 full, 39 sliding). Sliding layers need a
-//! `RotatingKVCache` and full layers a `KVCache`, which does not fit the
-//! trait's homogeneous `&mut [KVCache]`, so this model owns its heterogeneous
-//! per-sequence state through [`ModelOwnedSequenceState`] and reuses
-//! [`crate::models::gemma3::Cache`].
+//! sliding at every other layer (9 full, 39 sliding). Per-sequence state is
+//! scheduler-owned (ADR 0010, issue #3325): each sequence holds a pool-backed
+//! `Vec<LayerState>` with `RotatingKVCache` on sliding layers and `KVCache` on
+//! full layers.
 //!
 //! # Q/K and V have different head widths
 //!
@@ -83,14 +82,19 @@
 //! keys, no fp8 `weight_scale_inv` tensors, and no `model.mtp.*` tensors, so
 //! [`sanitize_weights`] is a pass-through that only drops a future MTP block.
 
-use crate::models::gemma3::{Cache, CacheInterface};
+use crate::models::gemma3::{CacheInterface, SlidingLayerCache};
 use crate::models::gpt2::validate_embedding_table;
-use crate::models::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
+use crate::models::model_owned::{
+    KvCacheLayerModes, refuse_scheduler_owned_sequence_id, trim_fallback_layer_state,
+    validate_layer_state_forward,
+};
 use crate::models::switch_layers::{SwitchGLU, group_mask_scores};
-use mlxcel_core::cache::LayerStateKind;
-use mlxcel_core::cache::{CachePool, KVCacheMode, SequenceId, SequenceStateLayout};
+use mlxcel_core::cache::{
+    KVCacheMode, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
+    LayerStateSnapshotSpec, SequenceId,
+};
 use mlxcel_core::generate::LanguageModel;
-use mlxcel_core::layers::{KVCache, RMSNorm, RotatingKVCache, UnifiedEmbedding, UnifiedLinear};
+use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{
     PrefillAttention, SlidingPrefillKeys, prefill_causal_mask, prefill_sliding_window_mask,
     slice_axis,
@@ -98,6 +102,7 @@ use mlxcel_core::utils::{
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -1219,6 +1224,16 @@ impl DecoderLayer {
     }
 }
 
+pub(crate) const MIMO_V2_FLASH_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec =
+    LayerStateSnapshotSpec {
+        family: "mimo_v2_flash",
+        label: "MiMo v2 Flash",
+        encoding: LayerStateEncoding::Windowed {
+            standard: "standard",
+            rotating: "rotating",
+        },
+    };
+
 /// Xiaomi MiMo v2 Flash.
 pub struct MiMoV2FlashModel {
     pub embed_tokens: UnifiedEmbedding,
@@ -1233,41 +1248,42 @@ pub struct MiMoV2FlashModel {
     /// mask is built.
     full_attention_sinks: bool,
     eos_token_ids: Vec<i32>,
-    /// Sliding layers hold a `RotatingKVCache` and full layers a `KVCache`,
-    /// which does not fit the trait's homogeneous `&mut [KVCache]`.
-    sequence_state: ModelOwnedSequenceState<Cache>,
+    /// Id-less fallback slot for bare `forward` / CLI / benchmarks.
+    /// Scheduler sequences hold their state in the pool (ADR 0010, #3325).
+    fallback: RefCell<Vec<LayerState>>,
     kv_cache_layer_modes: KvCacheLayerModes,
 }
 
 impl MiMoV2FlashModel {
-    pub(crate) fn forward(
-        &self,
-        input_ids: &MlxArray,
-        caches: &mut [Cache],
-    ) -> UniquePtr<MlxArray> {
-        let embeddings = self.embed_tokens.forward(input_ids);
-        self.forward_prepared(&embeddings, caches)
+    fn layer_kinds(&self) -> Vec<LayerStateKind> {
+        self.layers
+            .iter()
+            .map(|layer| {
+                if layer.uses_sliding {
+                    LayerStateKind::sliding(self.sliding_window)
+                } else {
+                    LayerStateKind::Full
+                }
+            })
+            .collect()
     }
 
-    /// Run the decoder over already-embedded rows.
-    ///
-    /// Multimodal wrappers scatter vision features into the text embeddings
-    /// and hand the result here, so this must not re-embed the token ids.
-    pub(crate) fn forward_prepared(
-        &self,
-        embeddings: &MlxArray,
-        caches: &mut [Cache],
-    ) -> UniquePtr<MlxArray> {
-        self.forward_prepared_rows(embeddings, caches, None)
+    fn build_layer_state(&self) -> Vec<LayerState> {
+        self.kv_cache_layer_modes
+            .build_layer_state(&self.layer_kinds())
     }
 
-    /// [`Self::forward_prepared`] projecting every position (`row == None`)
-    /// or only position `row` (`[B, 1, vocab]`, the prefill's sampled row,
-    /// #3070). The caches advance over every position either way.
+    fn reset_fallback(&self) {
+        *self.fallback.borrow_mut() = self.build_layer_state();
+    }
+
+    /// Projecting every position (`row == None`) or only position `row`
+    /// (`[B, 1, vocab]`, the prefill's sampled row, #3070). The caches advance
+    /// over every position either way.
     fn forward_prepared_rows(
         &self,
         embeddings: &MlxArray,
-        caches: &mut [Cache],
+        caches: &mut [LayerState],
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
         let seq_len = mlxcel_core::array_shape(embeddings)[1];
@@ -1339,39 +1355,14 @@ impl MiMoV2FlashModel {
         }
     }
 
-    fn make_internal_caches(&self) -> Vec<Cache> {
-        self.layers
-            .iter()
-            .enumerate()
-            .map(|(layer_idx, layer)| {
-                if layer.uses_sliding {
-                    let mode = self
-                        .kv_cache_layer_modes
-                        .rotating_mode_for_layer(layer_idx, self.sliding_window);
-                    Cache::Rotating(RotatingKVCache::new_with_mode(self.sliding_window, mode))
-                } else {
-                    let mode = self.kv_cache_layer_modes.mode_for_layer(layer_idx);
-                    Cache::Standard(KVCache::new_with_mode(mode))
-                }
-            })
-            .collect()
-    }
-
-    fn forward_for_sequence(
-        &self,
-        input: &MlxArray,
-        seq_id: Option<SequenceId>,
-    ) -> UniquePtr<MlxArray> {
+    fn forward_fallback(&self, input: &MlxArray, row: Option<usize>) -> UniquePtr<MlxArray> {
         let seq_len = mlxcel_core::array_shape(input)[1];
-        if seq_id.is_none() && seq_len > 1 {
-            self.sequence_state
-                .replace_internal(self.make_internal_caches());
+        if seq_len > 1 {
+            self.reset_fallback();
         }
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_internal_caches(),
-            |caches| self.forward(input, caches),
-        )
+        let embeddings = self.embed_tokens.forward(input);
+        let mut state = self.fallback.borrow_mut();
+        self.forward_prepared_rows(&embeddings, &mut state, row)
     }
 
     /// Token embedding table only, for a multimodal wrapper that has to
@@ -1380,8 +1371,9 @@ impl MiMoV2FlashModel {
         self.embed_tokens.forward(input_ids)
     }
 
-    /// Decode already-embedded rows, resetting the model-owned caches when a
-    /// fresh multi-token prompt arrives without a sequence id.
+    /// Decode already-embedded rows on the id-less fallback slot, resetting it
+    /// when a fresh multi-token prompt arrives. Scheduler sequences must use
+    /// `forward_layer_state`.
     pub fn forward_prepared_embeddings_with_sequence_id(
         &self,
         embeddings: &MlxArray,
@@ -1412,16 +1404,15 @@ impl MiMoV2FlashModel {
         seq_id: Option<SequenceId>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
-        let seq_len = mlxcel_core::array_shape(embeddings)[1];
-        if seq_id.is_none() && seq_len > 1 {
-            self.sequence_state
-                .replace_internal(self.make_internal_caches());
+        if let Some(seq_id) = seq_id {
+            refuse_scheduler_owned_sequence_id("MiMo v2 Flash", seq_id);
         }
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_internal_caches(),
-            |caches| self.forward_prepared_rows(embeddings, caches, row),
-        )
+        let seq_len = mlxcel_core::array_shape(embeddings)[1];
+        if seq_len > 1 {
+            self.reset_fallback();
+        }
+        let mut state = self.fallback.borrow_mut();
+        self.forward_prepared_rows(embeddings, &mut state, row)
     }
 
     /// Replace the stop-token set with the one resolved from the checkpoint's
@@ -1489,16 +1480,18 @@ impl MiMoV2FlashModel {
             )?)
         };
 
-        let internal_caches: Vec<Cache> = layers
+        let kv_cache_layer_modes = KvCacheLayerModes::new();
+        let kinds: Vec<LayerStateKind> = layers
             .iter()
             .map(|layer| {
                 if layer.uses_sliding {
-                    Cache::Rotating(RotatingKVCache::new(sliding_window))
+                    LayerStateKind::sliding(sliding_window)
                 } else {
-                    Cache::Standard(KVCache::new())
+                    LayerStateKind::Full
                 }
             })
             .collect();
+        let fallback = RefCell::new(kv_cache_layer_modes.build_layer_state(&kinds));
 
         Ok(Self {
             embed_tokens,
@@ -1511,8 +1504,8 @@ impl MiMoV2FlashModel {
             full_attention_sinks: args.add_full_attention_sink_bias
                 && args.full_attention_index().is_some(),
             eos_token_ids: args.eos_token_ids(),
-            sequence_state: ModelOwnedSequenceState::new(internal_caches),
-            kv_cache_layer_modes: KvCacheLayerModes::new(),
+            fallback,
+            kv_cache_layer_modes,
         })
     }
 }
@@ -1524,7 +1517,7 @@ impl LanguageModel for MiMoV2FlashModel {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.forward_for_sequence(input_ids, None)
+        self.forward_fallback(input_ids, None)
     }
 
     fn forward_with_sequence_id(
@@ -1534,7 +1527,10 @@ impl LanguageModel for MiMoV2FlashModel {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.forward_for_sequence(input_ids, seq_id)
+        if let Some(seq_id) = seq_id {
+            refuse_scheduler_owned_sequence_id("MiMo v2 Flash", seq_id);
+        }
+        self.forward_fallback(input_ids, None)
     }
 
     fn forward_with_embeddings_and_sequence_id(
@@ -1545,8 +1541,11 @@ impl LanguageModel for MiMoV2FlashModel {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
+        if let Some(seq_id) = seq_id {
+            refuse_scheduler_owned_sequence_id("MiMo v2 Flash", seq_id);
+        }
         // Text-only family: there is no image-embedding prefill path.
-        self.forward_for_sequence(input_ids, seq_id)
+        self.forward_fallback(input_ids, None)
     }
 
     fn last_row_logits(
@@ -1558,51 +1557,83 @@ impl LanguageModel for MiMoV2FlashModel {
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
-        // Text-only family: `forward_with_embeddings_and_sequence_id` ignores
-        // the embeddings too, so both branches are the token forward.
-        let embeddings = self.embed_tokens.forward(input_ids);
-        Some(self.last_row_logits_prepared_embeddings_with_sequence_id(
-            &embeddings,
-            seq_id,
-            last_pos,
-        ))
+        if let Some(seq_id) = seq_id {
+            refuse_scheduler_owned_sequence_id("MiMo v2 Flash", seq_id);
+        }
+        Some(self.forward_fallback(input_ids, Some(last_pos)))
     }
 
     fn reset_runtime_state(&self) {
-        self.sequence_state
-            .replace_internal(self.make_internal_caches());
+        self.reset_fallback();
     }
 
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.layers.len())
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(self.layer_kinds())
     }
 
-    fn prepare_sequence_state(&self, seq_id: SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, self.make_internal_caches());
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(self.build_layer_state())
     }
 
-    fn sync_sequence_storage(
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(MIMO_V2_FLASH_LAYER_STATE_SNAPSHOT)
+    }
+
+    fn forward_layer_state(
         &self,
-        seq_id: SequenceId,
-        cache_pool: &mut CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_sequence_state_ref(seq_id, |caches| {
-                let visible_lens: Vec<_> = caches.iter().map(Cache::visible_len).collect();
-                cache_pool.sync_paged_state_with_lengths(seq_id, &visible_lens)
-            })
-            .unwrap_or_else(|| {
-                Err(format!(
-                    "missing MiMo v2 Flash sequence state while synchronizing sequence {seq_id}"
-                ))
-            })
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape =
+            validate_layer_state_forward("MiMo v2 Flash", self.layers.len(), request, rows)?;
+        if let [state] = rows {
+            return Ok(match request.input_embeddings {
+                Some(embeddings) => self.forward_prepared_rows(embeddings, state, request.last_pos),
+                None => {
+                    let embeddings = self.embed_tokens.forward(request.input_ids);
+                    self.forward_prepared_rows(&embeddings, state, request.last_pos)
+                }
+            });
+        }
+        if request.input_embeddings.is_some() || request.last_pos.is_some() {
+            return Err(
+                "MiMo v2 Flash forward: a multi-row batch takes token ids and returns every position"
+                    .to_string(),
+            );
+        }
+        let mut result: Option<UniquePtr<MlxArray>> = None;
+        for (row_idx, state) in rows.iter_mut().enumerate() {
+            let input = mlxcel_core::slice(
+                request.input_ids,
+                &[row_idx as i32, 0],
+                &[row_idx as i32 + 1, shape[1]],
+            );
+            let embeddings = self.embed_tokens.forward(&input);
+            let logits = self.forward_prepared_rows(&embeddings, state, None);
+            result = Some(match result {
+                Some(acc) => mlxcel_core::concatenate(&acc, &logits, 0),
+                None => logits,
+            });
+        }
+        result.ok_or_else(|| "MiMo v2 Flash forward: empty batch".to_string())
+    }
+
+    fn forward_batched_with_ids(
+        &self,
+        input_ids: &MlxArray,
+        seq_ids: Option<&[SequenceId]>,
+        batch_caches: &mut [&mut [KVCache]],
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        if let Some(&seq_id) = seq_ids.and_then(|ids| ids.first()) {
+            refuse_scheduler_owned_sequence_id("MiMo v2 Flash", seq_id);
+        }
+        self.forward_batched(input_ids, batch_caches, mask)
     }
 
     fn set_kv_cache_layer_modes(&self, modes: Vec<KVCacheMode>) {
         self.kv_cache_layer_modes.set(modes);
-        self.sequence_state
-            .replace_internal(self.make_internal_caches());
+        self.reset_fallback();
     }
 
     fn kv_cache_layer_modes(&self) -> Option<Vec<KVCacheMode>> {
@@ -1619,33 +1650,36 @@ impl LanguageModel for MiMoV2FlashModel {
         })
     }
 
-    fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
+    fn supports_snapshot_reuse(&self) -> bool {
+        true
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
-        // Compatibility only: the real state lives in `sequence_state`.
-        (0..self.layers.len()).map(|_| KVCache::new()).collect()
+        self.reset_fallback();
+        Vec::new()
     }
 
     fn num_layers(&self) -> usize {
         self.layers.len()
     }
 
-    /// The model-owned heterogeneous caches cannot be batched through the
-    /// scheduler's dense `KVCache` rows, so decode stays one sequence at a time.
+    /// Single-sequence on scheduler-owned state: decoder layers do not yet
+    /// implement native batched decode (issue #3325).
     fn supports_batching(&self) -> bool {
         false
     }
 
-    /// The scheduler's post-pad trim only reaches `CachePool` caches, and a
-    /// model-owned family's pool entry holds none.
     fn supports_padded_prefill(&self) -> bool {
-        false
+        self.kv_cache_layer_modes
+            .supports_padded_prefill(&self.layer_kinds())
+    }
+
+    fn trim_state(&self, seq: Option<SequenceId>, excess: i32) -> Result<(), String> {
+        trim_fallback_layer_state("MiMo v2 Flash", &self.fallback, seq, excess)
     }
 
     /// A multi-token no-id forward starts an independent prompt by resetting
-    /// the model-owned caches, so legacy chunked prefill would lose state.
+    /// the fallback caches, so legacy chunked prefill would lose state.
     fn supports_chunked_prefill(&self) -> bool {
         false
     }
@@ -1657,4 +1691,4 @@ impl LanguageModel for MiMoV2FlashModel {
 
 #[cfg(test)]
 #[path = "mimo_v2_flash_tests.rs"]
-mod tests;
+pub(crate) mod tests;

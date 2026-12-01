@@ -26,11 +26,11 @@
 //!
 //! `layer_types` interleaves `sliding_attention` and `full_attention`. On
 //! `Trinity-Nano-Preview` that is three sliding layers then one global, 56
-//! times over. Sliding layers need a `RotatingKVCache` and global layers a
-//! `KVCache`, which does not fit the trait's homogeneous `&mut [KVCache]`, so
-//! this model owns its heterogeneous per-sequence state the way
-//! [`crate::models::gemma3`] does and reuses that module's `Cache` enum rather
-//! than restating it.
+//! times over. Sliding layers hold a `RotatingKVCache` and global layers a
+//! `KVCache`; AFMoE reports its per-layer table through
+//! [`LanguageModel::layer_state_kinds`] and runs on scheduler-owned
+//! [`LayerState`] rows through [`LanguageModel::forward_layer_state`] (issue
+//! #3324, ADR 0010), the same way [`crate::models::gemma3`] does.
 //!
 //! The schedule comes from the **list**, not from a modulus.
 //! `global_attn_every_n_layers` is declared alongside it and is not what
@@ -101,9 +101,12 @@
 //! crossing the cxx bridge is an uncatchable `std::terminate` at the first
 //! forward pass, not a Rust error.
 
-use mlxcel_core::cache::{CachePool, KVCacheMode, SequenceId, SequenceStateLayout};
-use mlxcel_core::generate::{LanguageModel, ModelStateSnapshot};
-use mlxcel_core::layers::{KVCache, RMSNorm, RotatingKVCache, UnifiedEmbedding, UnifiedLinear};
+use mlxcel_core::cache::{
+    KVCacheMode, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
+    LayerStateSnapshotSpec, SequenceId,
+};
+use mlxcel_core::generate::LanguageModel;
+use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{
     PrefillAttention, SlidingPrefillKeys, prefill_causal_mask, prefill_sliding_window_mask,
     slice_axis,
@@ -111,24 +114,28 @@ use mlxcel_core::utils::{
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::models::gemma3::{Cache, CacheInterface};
+use crate::models::gemma3::{CacheInterface, SlidingLayerCache};
 use crate::models::gpt2::{dim_eq, validate_embedding_table};
-use crate::models::kv_snapshot::KvSnapshotNames;
-use crate::models::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
-use crate::models::sliding_hybrid_lm::{self as hybrid, SlidingHybridModel};
+use crate::models::model_owned::KvCacheLayerModes;
 use crate::models::switch_layers::{SwitchGLU, fused_moe_enabled, group_mask_scores};
 
-/// Tensor-name and error-message vocabulary AFMoE hands to the shared
-/// serializers in [`crate::models::kv_snapshot`].
+/// The `afmoe` family tag and the tensor names AFMoE's layers are stored
+/// under, as the scheduler's generic snapshot code reads them (issue #3324).
 ///
-/// AFMoE reuses Gemma 3's `Cache` enum, so the two segment names match Gemma
-/// 3's. The family label does not: an AFMoE snapshot carries the `"afmoe"`
-/// family tag and its errors should say so.
-const AFMOE_KV_SNAPSHOT_NAMES: KvSnapshotNames =
-    KvSnapshotNames::new("AFMoE", "standard", "rotating");
+/// The two segment names match what AFMoE wrote before migrating onto
+/// scheduler-owned layer state so stored snapshots restore unchanged.
+pub(crate) const AFMOE_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec = LayerStateSnapshotSpec {
+    family: "afmoe",
+    label: "AFMoE",
+    encoding: LayerStateEncoding::Windowed {
+        standard: "standard",
+        rotating: "rotating",
+    },
+};
 
 // Configuration.
 
@@ -858,10 +865,10 @@ impl Attention {
         }
     }
 
-    pub(crate) fn forward_batched_decode(
+    pub(crate) fn forward_batched_decode<C: SlidingLayerCache>(
         &self,
         x: &MlxArray,
-        caches: &mut [&mut Cache],
+        caches: &mut [&mut C],
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let b = shape[0];
@@ -1382,25 +1389,79 @@ pub struct AfmoeModel {
     full_attention_index: Option<usize>,
     sliding_index: Option<usize>,
     eos_token_ids: Vec<i32>,
-    /// Sliding layers hold a `RotatingKVCache` and global layers a `KVCache`,
-    /// which does not fit the trait's homogeneous `&mut [KVCache]`, so the model
-    /// owns its heterogeneous cache here and persists it across forward calls.
-    sequence_state: ModelOwnedSequenceState<Cache>,
+    /// State of the id-less single-sequence run (a bare `forward` or CLI
+    /// generation), which no pool entry backs. Scheduler sequences carry their
+    /// sliding/global [`LayerState`] vector in the pool (issue #3324, ADR 0010).
+    fallback: RefCell<Vec<LayerState>>,
     kv_cache_layer_modes: KvCacheLayerModes,
 }
 
 impl AfmoeModel {
-    fn forward_batched_decode_with_caches(
+    fn layer_kind(&self, layer_idx: usize) -> LayerStateKind {
+        if self.layers[layer_idx].uses_sliding {
+            LayerStateKind::sliding(self.sliding_window)
+        } else {
+            LayerStateKind::Full
+        }
+    }
+
+    fn build_layer_state(
+        layers: &[DecoderLayer],
+        sliding_window: i32,
+        modes: &KvCacheLayerModes,
+    ) -> Vec<LayerState> {
+        layers
+            .iter()
+            .enumerate()
+            .map(|(layer_idx, layer)| {
+                let kind = if layer.uses_sliding {
+                    LayerStateKind::sliding(sliding_window)
+                } else {
+                    LayerStateKind::Full
+                };
+                let mode = match &kind {
+                    LayerStateKind::Sliding { window } => {
+                        modes.rotating_mode_for_layer(layer_idx, *window)
+                    }
+                    _ => modes.mode_for_layer(layer_idx),
+                };
+                LayerState::new(&kind, mode)
+            })
+            .collect()
+    }
+
+    fn reset_fallback(&self) {
+        *self.fallback.borrow_mut() = Self::build_layer_state(
+            &self.layers,
+            self.sliding_window,
+            &self.kv_cache_layer_modes,
+        );
+    }
+
+    /// A `KVCache`-slice entry reached with a scheduler sequence id. The
+    /// engine forwards a scheduler-owned sequence through
+    /// `forward_layer_state`, so this is a caller that bypassed the pool.
+    fn refuse_sequence_id(seq_id: SequenceId) -> ! {
+        panic!(
+            "AFMoE state is scheduler-owned: sequence {seq_id} must be forwarded through \
+             forward_layer_state with its pool layer state"
+        )
+    }
+
+    fn forward_batched_decode_with_caches<C: SlidingLayerCache, R: AsMut<[C]>>(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Vec<Cache>],
+        caches: &mut [R],
     ) -> UniquePtr<MlxArray> {
         let mut h = self.embed_tokens.forward(input_ids);
         if self.embedding_scale != 1.0 {
             h = mlxcel_core::multiply_scalar(&h, self.embedding_scale);
         }
         for (i, layer) in self.layers.iter().enumerate() {
-            let mut rows: Vec<_> = caches.iter_mut().map(|state| &mut state[i]).collect();
+            let mut rows: Vec<&mut C> = caches
+                .iter_mut()
+                .map(|state| &mut state.as_mut()[i])
+                .collect();
             let attn = layer
                 .self_attn
                 .forward_batched_decode(&layer.input_layernorm.forward(&h), &mut rows);
@@ -1419,10 +1480,10 @@ impl AfmoeModel {
 
     /// Single-sequence forward projecting every position (`row == None`) or
     /// only position `row` (`[B, 1, vocab]`, the prefill's sampled row, #3070).
-    fn forward_rows(
+    pub(crate) fn forward_rows<C: SlidingLayerCache>(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Cache],
+        caches: &mut [C],
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
         let mut h = self.embed_tokens.forward(input_ids);
@@ -1460,43 +1521,16 @@ impl AfmoeModel {
         }
     }
 
-    fn make_internal_caches(&self) -> Vec<Cache> {
-        self.layers
-            .iter()
-            .enumerate()
-            .map(|(layer_idx, layer)| {
-                if layer.uses_sliding {
-                    let mode = self
-                        .kv_cache_layer_modes
-                        .rotating_mode_for_layer(layer_idx, self.sliding_window);
-                    Cache::Rotating(RotatingKVCache::new_with_mode(self.sliding_window, mode))
-                } else {
-                    let mode = self.kv_cache_layer_modes.mode_for_layer(layer_idx);
-                    Cache::Standard(KVCache::new_with_mode(mode))
-                }
-            })
-            .collect()
-    }
-
-    /// The single-sequence forward against the model-owned caches of
-    /// `seq_id`, projecting every position (`row == None`) or only position
-    /// `row` (`[B, 1, vocab]`, the prefill's sampled row, #3070).
-    fn forward_for_sequence(
-        &self,
-        input: &MlxArray,
-        seq_id: Option<SequenceId>,
-        row: Option<usize>,
-    ) -> UniquePtr<MlxArray> {
+    /// The id-less forward over the fallback slot. A multi-token no-ID forward
+    /// starts an independent prompt by resetting the fallback slot, matching
+    /// pre-migration behaviour.
+    fn forward_fallback(&self, input: &MlxArray, row: Option<usize>) -> UniquePtr<MlxArray> {
         let seq_len = mlxcel_core::array_shape(input)[1];
-        if seq_id.is_none() && seq_len > 1 {
-            self.sequence_state
-                .replace_internal(self.make_internal_caches());
+        if seq_len > 1 {
+            self.reset_fallback();
         }
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_internal_caches(),
-            |caches| self.forward_rows(input, caches, row),
-        )
+        let mut state = self.fallback.borrow_mut();
+        self.forward_rows(input, &mut state, row)
     }
 
     pub fn load<P: AsRef<Path>>(model_dir: P) -> Result<(Self, ModelArgs), String> {
@@ -1553,16 +1587,12 @@ impl AfmoeModel {
             )?)
         };
 
-        let internal_caches: Vec<Cache> = layers
-            .iter()
-            .map(|layer| {
-                if layer.uses_sliding {
-                    Cache::Rotating(RotatingKVCache::new(sliding_window))
-                } else {
-                    Cache::Standard(KVCache::new())
-                }
-            })
-            .collect();
+        let kv_cache_layer_modes = KvCacheLayerModes::new();
+        let fallback = RefCell::new(Self::build_layer_state(
+            &layers,
+            sliding_window,
+            &kv_cache_layer_modes,
+        ));
 
         Ok(Self {
             embed_tokens,
@@ -1574,14 +1604,14 @@ impl AfmoeModel {
             full_attention_index: args.full_attention_index(),
             sliding_index: args.sliding_index(),
             eos_token_ids: args.eos_token_ids(),
-            sequence_state: ModelOwnedSequenceState::new(internal_caches),
-            kv_cache_layer_modes: KvCacheLayerModes::new(),
+            fallback,
+            kv_cache_layer_modes,
         })
     }
 }
 
 /// The two prefill masks of a sliding/full hybrid stack whose per-layer state
-/// is the gemma3 [`Cache`] enum, for an `[B, L, hidden]` activation `h`.
+/// implements [`SlidingLayerCache`], for an `[B, L, hidden]` activation `h`.
 ///
 /// Both masks are sized from the cache's live window rather than the
 /// monotonic offset, so a trimmed cache does not produce a mask wider than the
@@ -1591,9 +1621,9 @@ impl AfmoeModel {
 /// `geometry` answers a layer index with that layer's attention shape.
 ///
 /// Used by: AFMoE, Kolibri1, Spark-X2.5.
-pub(crate) fn hybrid_prefill_masks(
+pub(crate) fn hybrid_prefill_masks<C: SlidingLayerCache>(
     h: &MlxArray,
-    caches: &mut [Cache],
+    caches: &mut [C],
     full_attention_index: Option<usize>,
     sliding_index: Option<usize>,
     sliding_window: i32,
@@ -1947,43 +1977,6 @@ pub fn validate_weights(weights: &WeightMap, args: &ModelArgs) -> Result<(), Str
 
 // LanguageModel trait implementation.
 
-impl SlidingHybridModel for AfmoeModel {
-    const FAMILY: &'static str = "afmoe";
-    const KV_NAMES: KvSnapshotNames = AFMOE_KV_SNAPSHOT_NAMES;
-
-    fn hybrid_sequence_state(&self) -> &ModelOwnedSequenceState<Cache> {
-        &self.sequence_state
-    }
-
-    fn hybrid_kv_cache_layer_modes(&self) -> &KvCacheLayerModes {
-        &self.kv_cache_layer_modes
-    }
-
-    fn hybrid_make_internal_caches(&self) -> Vec<Cache> {
-        self.make_internal_caches()
-    }
-
-    fn hybrid_num_layers(&self) -> usize {
-        self.layers.len()
-    }
-
-    fn hybrid_layer_uses_sliding(&self, layer_idx: usize) -> bool {
-        self.layers[layer_idx].uses_sliding
-    }
-
-    fn hybrid_sliding_window(&self) -> i32 {
-        self.sliding_window
-    }
-
-    fn hybrid_forward_batched_decode(
-        &self,
-        input_ids: &MlxArray,
-        caches: &mut [Vec<Cache>],
-    ) -> UniquePtr<MlxArray> {
-        self.forward_batched_decode_with_caches(input_ids, caches)
-    }
-}
-
 impl LanguageModel for AfmoeModel {
     fn forward(
         &self,
@@ -1991,7 +1984,7 @@ impl LanguageModel for AfmoeModel {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.forward_for_sequence(input_ids, None, None)
+        self.forward_fallback(input_ids, None)
     }
 
     fn forward_with_sequence_id(
@@ -2001,7 +1994,10 @@ impl LanguageModel for AfmoeModel {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.forward_for_sequence(input_ids, seq_id, None)
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
+        self.forward_fallback(input_ids, None)
     }
 
     fn forward_with_embeddings_and_sequence_id(
@@ -2012,8 +2008,11 @@ impl LanguageModel for AfmoeModel {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
         // Text-only family: there is no image-embedding prefill path.
-        self.forward_for_sequence(input_ids, seq_id, None)
+        self.forward_fallback(input_ids, None)
     }
 
     fn last_row_logits(
@@ -2025,32 +2024,20 @@ impl LanguageModel for AfmoeModel {
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
         // Text-only family: the embeddings entry runs the text forward too.
-        Some(self.forward_for_sequence(input_ids, seq_id, Some(last_pos)))
+        Some(self.forward_fallback(input_ids, Some(last_pos)))
     }
 
     fn reset_runtime_state(&self) {
-        hybrid::reset_runtime_state(self)
-    }
-
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        hybrid::sequence_state_layout(self)
-    }
-
-    fn prepare_sequence_state(&self, seq_id: SequenceId) {
-        hybrid::prepare_sequence_state(self, seq_id)
-    }
-
-    fn sync_sequence_storage(
-        &self,
-        seq_id: SequenceId,
-        cache_pool: &mut CachePool,
-    ) -> Result<(), String> {
-        hybrid::sync_sequence_storage(self, seq_id, cache_pool)
+        self.reset_fallback();
     }
 
     fn set_kv_cache_layer_modes(&self, modes: Vec<KVCacheMode>) {
-        hybrid::set_kv_cache_layer_modes(self, modes)
+        self.kv_cache_layer_modes.set(modes);
+        self.reset_fallback();
     }
 
     fn kv_cache_layer_modes(&self) -> Option<Vec<KVCacheMode>> {
@@ -2058,72 +2045,91 @@ impl LanguageModel for AfmoeModel {
     }
 
     /// Sliding layers hold a `RotatingKVCache`, which stores FP16 for every
-    /// mode but an aligned `Turbo4Asym` (issue #2783).
+    /// mode but an aligned `Turbo4Asym` (issue #2783). Derived from the same
+    /// table the pool allocates from.
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<KVCacheMode>>> {
-        hybrid::kv_cache_storage_modes(self)
+        self.kv_cache_layer_modes
+            .storage_modes(|layer_idx| self.layer_kind(layer_idx))
     }
 
-    fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(
+            (0..self.layers.len())
+                .map(|layer_idx| self.layer_kind(layer_idx))
+                .collect(),
+        )
     }
 
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(Self::build_layer_state(
+            &self.layers,
+            self.sliding_window,
+            &self.kv_cache_layer_modes,
+        ))
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(AFMOE_LAYER_STATE_SNAPSHOT)
+    }
+
+    /// Snapshots are taken, restored, truncated and checkpointed by the
+    /// prompt cache's generic code over the sequence's layer state
+    /// (`server::prompt_cache::state_snapshot`), under
+    /// [`Self::layer_state_snapshot_spec`].
     fn supports_snapshot_reuse(&self) -> bool {
         true
     }
 
-    fn snapshot_sequence_state(
+    fn forward_layer_state(
         &self,
-        seq_id: SequenceId,
-        token_len: usize,
-    ) -> Option<ModelStateSnapshot> {
-        hybrid::snapshot_sequence_state(self, seq_id, token_len)
-    }
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        if shape.len() != 2 || shape[0] as usize != rows.len() {
+            return Err(format!(
+                "AFMoE forward: input shape {shape:?} does not match {} state rows",
+                rows.len()
+            ));
+        }
+        let n_layers = self.layers.len();
+        if let Some(row) = rows.iter().position(|row| row.len() != n_layers) {
+            return Err(format!(
+                "AFMoE forward: row {row} holds {} layers of state, the model has {n_layers}",
+                rows[row].len()
+            ));
+        }
+        if let [state] = rows {
+            return Ok(self.forward_rows(request.input_ids, state, request.last_pos));
+        }
+        if shape[1] != 1 || request.mask.is_some() {
+            if request.input_embeddings.is_some() || request.last_pos.is_some() {
+                return Err(
+                    "AFMoE forward: a multi-row batch takes token ids and returns every position"
+                        .to_string(),
+                );
+            }
+            let mut result: Option<UniquePtr<MlxArray>> = None;
+            for (row_idx, state) in rows.iter_mut().enumerate() {
+                let input = mlxcel_core::slice(
+                    request.input_ids,
+                    &[row_idx as i32, 0],
+                    &[row_idx as i32 + 1, shape[1]],
+                );
+                let logits = self.forward_rows(&input, state, None);
+                result = Some(match result {
+                    Some(acc) => mlxcel_core::concatenate(&acc, &logits, 0),
+                    None => logits,
+                });
+            }
+            return result.ok_or_else(|| "AFMoE forward: empty batch".to_string());
+        }
 
-    fn restore_sequence_state(
-        &self,
-        seq_id: SequenceId,
-        snapshot: &ModelStateSnapshot,
-    ) -> Result<(), String> {
-        hybrid::restore_sequence_state(self, seq_id, snapshot)
-    }
-
-    /// AFMoE mixes one sliding layer group with full-attention layers, both
-    /// ordinary KV state, so a truncating restore is sound whenever every
-    /// sliding layer is still unwrapped at `target_len`.
-    fn snapshot_truncatable_to(&self, snapshot: &ModelStateSnapshot, target_len: usize) -> bool {
-        hybrid::snapshot_truncatable_to(self, snapshot, target_len)
-    }
-
-    fn restore_sequence_state_truncated(
-        &self,
-        seq_id: SequenceId,
-        snapshot: &ModelStateSnapshot,
-        target_len: usize,
-    ) -> Result<(), String> {
-        hybrid::restore_sequence_state_truncated(self, seq_id, snapshot, target_len)
-    }
-
-    /// A ring-only checkpoint (issue #3255): the sliding layers' rings, which
-    /// a longer snapshot of the same conversation cannot give back once they
-    /// have wrapped. The global layers come from that snapshot.
-    fn state_checkpoint_from_snapshot(
-        &self,
-        snapshot: &ModelStateSnapshot,
-    ) -> Option<ModelStateSnapshot> {
-        hybrid::state_checkpoint_from_snapshot(self, snapshot)
-    }
-
-    fn restore_sequence_state_from_checkpoint(
-        &self,
-        seq_id: SequenceId,
-        checkpoint: &ModelStateSnapshot,
-        donor: &ModelStateSnapshot,
-    ) -> Result<(), String> {
-        hybrid::restore_sequence_state_from_checkpoint(self, seq_id, checkpoint, donor)
+        Ok(self.forward_batched_decode_with_caches(request.input_ids, rows))
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
-        hybrid::make_caches(self)
+        Vec::new()
     }
 
     fn num_layers(&self) -> usize {
@@ -2151,32 +2157,42 @@ impl LanguageModel for AfmoeModel {
         &self,
         input_ids: &MlxArray,
         seq_ids: Option<&[SequenceId]>,
-        batch_caches: &mut [&mut [KVCache]],
-        mask: Option<&MlxArray>,
+        _batch_caches: &mut [&mut [KVCache]],
+        _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        hybrid::forward_batched_with_ids(self, input_ids, seq_ids, batch_caches, mask)
+        if let Some(&seq_id) = seq_ids.and_then(|ids| ids.first()) {
+            Self::refuse_sequence_id(seq_id);
+        }
+        // Without sequence ids, run row by row over the fallback slot.
+        let shape = mlxcel_core::array_shape(input_ids);
+        let batch_size = shape[0];
+        if batch_size == 0 {
+            return mlxcel_core::zeros(&[0, 1, 1], mlxcel_core::dtype::FLOAT32);
+        }
+        let seq_len = shape[1];
+        let mut results = Vec::with_capacity(batch_size as usize);
+        for row_idx in 0..batch_size {
+            let input = mlxcel_core::slice(input_ids, &[row_idx, 0], &[row_idx + 1, seq_len]);
+            results.push(self.forward_fallback(&input, None));
+        }
+        let refs: Vec<&MlxArray> = results
+            .iter()
+            .map(|r| r.as_ref().expect("AFMoE fallback batch row is non-null"))
+            .collect();
+        mlxcel_core::concatenate_many(&refs, 0)
     }
 
-    /// Opt out of NA tile-aligned padded prefill: the scheduler's post-pad trim
-    /// only reaches `CachePool` caches, and a `model_owned` family's pool entry
-    /// holds none, so the pad positions would stay in this model's own caches
-    /// and push `offset` past the real token count (issue #1335).
-    ///
-    /// Lifting this means implementing `LanguageModel::trim_state` for both
-    /// targets the way `Gemma3Wrapper` does (issue #1755); the
-    /// shared `Cache::rewind_padded_prefill` already covers this family's cache
-    /// enum, but the change has not been validated on an AFMoE checkpoint.
+    /// Opt out of NA tile-aligned padded prefill: padded prefill has not been
+    /// validated on an AFMoE checkpoint.
     fn supports_padded_prefill(&self) -> bool {
         false
     }
 
     fn supports_chunked_prefill(&self) -> bool {
         // A multi-token no-ID forward starts an independent prompt by resetting
-        // the model-owned sliding and full-attention KV caches. Stable-ID
-        // continuation is preserved, but legacy no-ID chunks would lose state.
-        // This capability disables token-ID chunking for all honoring callers,
-        // including DirectEngine: the whole prompt graph replaces the bounded
-        // transient memory of chunked prefill.
+        // the fallback sliding and full-attention KV caches. Scheduler-owned
+        // continuation is preserved through `forward_layer_state`, but legacy
+        // no-ID chunks would lose state.
         false
     }
 
@@ -2187,4 +2203,4 @@ impl LanguageModel for AfmoeModel {
 
 #[cfg(test)]
 #[path = "afmoe_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -172,7 +172,7 @@ fn checkpoint(args: &ModelArgs, experts: usize) -> WeightMap {
     weights
 }
 
-fn model() -> Kolibri1Model {
+pub(crate) fn model() -> Kolibri1Model {
     let args = args();
     let mut weights = checkpoint(&args, args.num_experts);
     Kolibri1Model::from_weights(&mut weights, &args).expect("the synthetic model builds")
@@ -563,6 +563,7 @@ fn decoding_through_the_rotating_cache_matches_the_full_prefill() {
     );
     let full_last = read_all(&mlxcel_core::slice(&full, &[0, 11, 0], &[1, 12, 48]));
 
+    let model = crate::models::pooled_model::Pooled::new(model);
     let seq = mlxcel_core::cache::SequenceId::from_raw(7);
     model.prepare_sequence_state(seq);
     let prefix = mlxcel_core::from_slice_i32(&tokens[..2], &[1, 2]);
@@ -584,7 +585,7 @@ fn kolibri1_serving_contracts() {
     let policy: &dyn LanguageModel = &model;
     assert_eq!(policy.eos_token_ids(), vec![47]);
     assert!(!policy.supports_chunked_prefill());
-    assert!(!policy.supports_padded_prefill());
+    assert!(policy.supports_padded_prefill());
     assert!(policy.supports_snapshot_reuse());
     assert_eq!(policy.num_layers(), LAYERS);
 }
@@ -593,7 +594,7 @@ fn kolibri1_serving_contracts() {
 fn snapshot_restore_matches_cold_decode_and_refuses_a_foreign_family() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::cache::SequenceId;
-    let model = model();
+    let model = crate::models::pooled_model::Pooled::new(model());
     let mut caches = model.make_caches();
     let prompt = mlxcel_core::from_slice_i32(&[3, 9, 27, 4], &[1, 4]);
     let step = mlxcel_core::from_slice_i32(&[11], &[1, 1]);
@@ -619,14 +620,16 @@ fn snapshot_restore_matches_cold_decode_and_refuses_a_foreign_family() {
 #[test]
 fn model_owned_batched_multistep() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
-    crate::models::batched_decode_harness::assert_model_owned_multistep(model);
+    crate::models::batched_decode_harness::assert_model_owned_multistep(|| {
+        crate::models::pooled_model::Pooled::new(model())
+    });
 }
 
 #[test]
 fn kolibri1_last_row_logits_match_the_full_forward() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     crate::models::last_row_logits_moe_tests::assert_last_row_logits_under_sequence_ids(
-        model,
+        || crate::models::pooled_model::Pooled::new(model()),
         crate::models::last_row_logits_harness::TOKENS,
     );
 }

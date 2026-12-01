@@ -618,7 +618,7 @@ fn speculative_weights(seed: u32) -> WeightMap {
     weights
 }
 
-fn speculative_model() -> super::lfm2::Lfm2Model {
+pub(crate) fn speculative_model() -> super::lfm2::Lfm2Model {
     super::lfm2::Lfm2Model::from_weights(speculative_args(), speculative_weights(7))
         .expect("synthetic LFM2 must construct")
 }
@@ -702,11 +702,19 @@ fn batching_moe_model() -> super::lfm2::Lfm2Model {
     super::lfm2::Lfm2Model::from_weights(args, weights).expect("synthetic LFM2-MoE must construct")
 }
 
+fn pooled_speculative_model() -> crate::models::pooled_model::Pooled<super::lfm2::Lfm2Model> {
+    crate::models::pooled_model::Pooled::new(speculative_model())
+}
+
+fn pooled_batching_moe_model() -> crate::models::pooled_model::Pooled<super::lfm2::Lfm2Model> {
+    crate::models::pooled_model::Pooled::new(batching_moe_model())
+}
+
 #[test]
 fn lfm2_model_owned_native_batched_decode() {
     let _guard = mlx_test_guard();
     crate::models::batched_decode_harness::assert_model_owned_multistep_with_paged_lengths(
-        speculative_model,
+        pooled_speculative_model,
         &[0, 3],
     );
 }
@@ -715,21 +723,21 @@ fn lfm2_model_owned_native_batched_decode() {
 fn lfm2_fresh_mixed_and_b1_transition_match_solo_rows() {
     let _guard = mlx_test_guard();
     crate::models::batched_decode_harness::assert_model_owned_fresh_mixed_and_transition(
-        speculative_model,
+        pooled_speculative_model,
     );
 }
 
 #[test]
 fn lfm2_moe_native_batching_preserves_same_and_disjoint_expert_routes() {
     let _guard = mlx_test_guard();
-    let same = batching_moe_model();
+    let same = pooled_batching_moe_model();
     crate::models::batched_decode_harness::assert_batched_decode_matches_sequential_with_ids(
         &same,
         &[&[0, 2], &[2, 4, 6], &[4, 6, 8, 10]],
         &[2, 4, 6],
         1e-5,
     );
-    let disjoint = batching_moe_model();
+    let disjoint = pooled_batching_moe_model();
     crate::models::batched_decode_harness::assert_batched_decode_matches_sequential_with_ids(
         &disjoint,
         &[&[0, 2], &[1, 3, 5], &[4, 6, 8, 10]],
@@ -1044,12 +1052,12 @@ fn sanitize_stacks_unstacked_per_expert_moe_weights() {
 
 crate::models::last_row_logits_harness::last_row_case!(
     lfm2_last_row_logits,
-    speculative_model,
+    pooled_speculative_model,
     embeddings
 );
 crate::models::last_row_logits_harness::last_row_case!(
     lfm2_moe_last_row_logits,
-    batching_moe_model,
+    pooled_batching_moe_model,
     embeddings
 );
 

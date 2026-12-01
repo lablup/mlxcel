@@ -315,6 +315,7 @@ pub mod nemotron_voicechat;
 pub mod olmo;
 pub mod olmo2;
 pub mod olmo3;
+pub mod olmo_hybrid;
 pub mod olmoe;
 pub mod openai_privacy_filter;
 pub(crate) mod openai_privacy_filter_layers;
@@ -336,7 +337,6 @@ pub mod qwen2_moe;
 pub mod qwen2_vl;
 pub mod qwen3;
 pub mod qwen3_5;
-pub(crate) mod qwen3_5_layer_state;
 pub mod qwen3_5_mtp_target;
 pub mod qwen3_embedding;
 pub mod qwen3_moe;
@@ -375,6 +375,9 @@ pub mod speculative_exactness_diag;
 pub mod speculative_exactness_draws;
 #[cfg(test)]
 mod speculative_exactness_survey_tests;
+pub(crate) mod ssm_layer_state;
+#[cfg(test)]
+mod ssm_layer_state_tests;
 pub mod stablelm;
 pub mod starcoder2;
 pub mod step3p5;
@@ -517,6 +520,7 @@ pub use nemotron_parse::{
     NemotronParseConfig, NemotronParseModel, NemotronParseRunOutput, NemotronParseVlmModel,
 };
 pub use olmo::OlmoModel;
+pub use olmo_hybrid::OlmoHybridModel;
 pub use olmo2::OLMo2Model;
 pub use olmo3::OLMo3Model;
 pub use olmoe::OlmoeModel;
@@ -653,6 +657,7 @@ pub enum ModelType {
     YoutuLLM,          // Youtu-LLM (text-only Youtu MLA decoder, no vision tower)
     YoutuVLM,          // Youtu-VL (SigLIP2 windowed-attn + DeepSeek-V3-style MLA)
     InternVLChatVLM,   // InternVL (internvl_chat): InternViT + pixel-shuffle mlp1 + Qwen2 text
+    InternVLHfVLM,     // InternVL (internvl): InternViT + pixel-shuffle mlp1 + Qwen3 text
     /// LLM-jp-VL (`llmjpvl`): SigLIP2 tower + pixel-shuffle `mlp1` + a
     /// Llama (llm-jp-4-vl-9B) or Qwen3 (Jagle-VL-2.2B) decoder.
     LlmJpVLM,
@@ -812,6 +817,9 @@ pub enum ModelType {
     Olmo,
     Olmo2,
     Olmo3,
+    /// OLMo Hybrid (`olmo_hybrid`): three GatedDeltaNet linear-attention
+    /// layers per full-attention layer.
+    OlmoHybrid,
     OpenElm, // Apple OpenELM (layer-wise scaling: per-layer head counts and FFN widths)
 
     // GPT-2 lineage
@@ -1021,6 +1029,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::YoutuLLM,
     ModelType::YoutuVLM,
     ModelType::InternVLChatVLM,
+    ModelType::InternVLHfVLM,
     ModelType::LlmJpVLM,
     ModelType::MageVLM,
     ModelType::GotOcrVLM,
@@ -1114,6 +1123,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Olmo,
     ModelType::Olmo2,
     ModelType::Olmo3,
+    ModelType::OlmoHybrid,
     ModelType::OpenElm,
     // GPT-2 lineage
     ModelType::Gpt2,
@@ -1400,6 +1410,7 @@ impl ModelType {
             ModelType::Olmo => ("OLMo 1", "OLMo"),
             ModelType::Olmo2 => ("OLMo 2", "OLMo"),
             ModelType::Olmo3 => ("OLMo 3", "OLMo"),
+            ModelType::OlmoHybrid => ("OLMo Hybrid (Attention + GatedDeltaNet hybrid)", "OLMo"),
             ModelType::OpenElm => ("Apple OpenELM (layer-wise scaling)", "Specialized"),
             ModelType::OLMoE => ("OLMoE (MoE)", "OLMo"),
 
@@ -1630,7 +1641,7 @@ impl ModelType {
                 "Other VLM",
             ),
             ModelType::UnlimitedOcrVLM => (
-                "Unlimited-OCR (SAM + CLIP + DeepSeek MoE, ring sliding decode)",
+                "Unlimited-OCR (SAM + CLIP + DeepSeek MoE; v1 ring sliding decode, v2 DASH page attention)",
                 "Other VLM",
             ),
             ModelType::DeepSeekVL2 => (
@@ -1641,6 +1652,7 @@ impl ModelType {
             ModelType::FastVLM => ("FastVLM (FastViTHD + Qwen2)", "Other VLM"),
             ModelType::Ernie45MoeVLM => ("ERNIE 4.5 MoE VL (DFNRope + MoE)", "ERNIE"),
             ModelType::HunyuanVLM => ("Hunyuan-VL (ViT + XD-RoPE)", "Other VLM"),
+            ModelType::InternVLHfVLM => ("InternVL 3.5 HF (InternViT + Qwen3)", "Other VLM"),
             ModelType::InternVLChatVLM => {
                 ("InternVL (InternViT + pixel-shuffle + Qwen2)", "Other VLM")
             }
@@ -1808,6 +1820,7 @@ mod metadata_tests {
             YoutuLLM,
             YoutuVLM,
             InternVLChatVLM,
+            InternVLHfVLM,
             LlmJpVLM,
             MageVLM,
             GotOcrVLM,
@@ -1891,6 +1904,7 @@ mod metadata_tests {
             Olmo,
             Olmo2,
             Olmo3,
+            OlmoHybrid,
             OpenElm,
             Gpt2,
             GptBigCode,
@@ -2061,7 +2075,7 @@ mod gear_tests;
 mod inkling_detection_tests;
 #[cfg(test)]
 #[path = "iquestloopcoder_tests.rs"]
-mod iquestloopcoder_tests;
+pub(crate) mod iquestloopcoder_tests;
 #[cfg(test)]
 #[path = "single_row_batch_parity_tests.rs"]
 mod single_row_batch_parity_tests;
@@ -2135,7 +2149,7 @@ mod conv_decode_tests;
 
 #[cfg(test)]
 #[path = "lfm2_tests.rs"]
-mod lfm2_tests;
+pub(crate) mod lfm2_tests;
 
 #[cfg(test)]
 #[path = "phimoe_tests.rs"]
@@ -2143,7 +2157,7 @@ mod phimoe_tests;
 
 #[cfg(test)]
 #[path = "falcon_h1_tests.rs"]
-mod falcon_h1_tests;
+pub(crate) mod falcon_h1_tests;
 
 #[cfg(test)]
 #[path = "plamo2_tests.rs"]
@@ -2189,3 +2203,7 @@ mod model_owned_kv_mode_tests;
 
 #[cfg(test)]
 mod flint_tests;
+
+#[cfg(test)]
+#[path = "sliding_window_layer_state_tests.rs"]
+pub(crate) mod sliding_window_layer_state_tests;

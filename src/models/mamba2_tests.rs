@@ -347,12 +347,14 @@ fn mamba2_rejects_a_config_that_overstates_vocab_size() {
         .expect("a table with more rows than vocab_size must still load");
 }
 
-fn batching_model() -> super::Mamba2Model {
+fn batching_model() -> crate::models::pooled_model::Pooled<super::Mamba2Model> {
     batching_model_with(|_| {})
 }
 
 /// [`batching_model`] with `edit` applied to its weights before loading.
-fn batching_model_with(edit: impl FnOnce(&mut WeightMap)) -> super::Mamba2Model {
+fn batching_model_with(
+    edit: impl FnOnce(&mut WeightMap),
+) -> crate::models::pooled_model::Pooled<super::Mamba2Model> {
     use crate::models::embedding_test_support::Rng;
     let config = serde_json::from_value(serde_json::json!({
         "model_type": "mamba2", "vocab_size": 16, "hidden_size": 8,
@@ -406,7 +408,9 @@ fn batching_model_with(edit: impl FnOnce(&mut WeightMap)) -> super::Mamba2Model 
         );
     }
     edit(&mut weights);
-    super::Mamba2Model::from_weights(config, weights).unwrap()
+    crate::models::pooled_model::Pooled::new(
+        super::Mamba2Model::from_weights(config, weights).unwrap(),
+    )
 }
 
 #[test]

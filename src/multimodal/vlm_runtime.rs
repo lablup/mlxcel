@@ -2765,16 +2765,57 @@ where
         VlmRuntimeRef::UnlimitedOcr(model) => {
             let pre = model.inner.processor.preprocess(images);
 
-            let preparation =
-                crate::multimodal::deepseekocr_prompt::insert_unlimited_ocr_image_tokens(
+            use crate::multimodal::deepseekocr_prompt::{
+                insert_deepseekocr_image_tokens, insert_unlimited_ocr_image_tokens,
+                insert_unlimited_ocr2_page_tokens,
+            };
+            let preparation = if let Some(page_token_id) = model.dash_page_token_id() {
+                if prompt_tokens.contains(&page_token_id) {
+                    // page_prompt preserves an authored <PAGE> layout. Upstream
+                    // still expands its literal <image> placeholders at tokenization.
+                    let placeholders = prompt_tokens
+                        .iter()
+                        .filter(|&&id| id == model.inner.image_token_id)
+                        .count();
+                    if placeholders == pre.placeholder_counts.len() {
+                        insert_deepseekocr_image_tokens(
+                            prompt_tokens,
+                            &pre.placeholder_counts,
+                            model.inner.image_token_id,
+                        )
+                    } else if placeholders == pre.placeholder_counts.iter().sum::<i32>() as usize {
+                        None // Already expanded.
+                    } else {
+                        anyhow::bail!(
+                            "Unlimited-OCR-2 marked prompt does not match the supplied pages"
+                        );
+                    }
+                } else {
+                    Some(
+                        insert_unlimited_ocr2_page_tokens(
+                            prompt_tokens,
+                            &pre.placeholder_counts,
+                            model.inner.image_token_id,
+                            page_token_id,
+                        )
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Unlimited-OCR-2 image placeholders do not match the supplied pages"
+                            )
+                        })?,
+                    )
+                }
+            } else {
+                insert_unlimited_ocr_image_tokens(
                     prompt_tokens,
                     &pre.placeholder_counts,
                     model.inner.image_token_id,
                 )
-                .map(|stats| VlmPreparationSummary::UnlimitedOcr {
-                    image_blocks: stats.image_blocks,
-                    total_image_tokens: stats.total_image_tokens,
-                });
+            }
+            .map(|stats| VlmPreparationSummary::UnlimitedOcr {
+                image_blocks: stats.image_blocks,
+                total_image_tokens: stats.total_image_tokens,
+            });
 
             let _ = active_caches;
             let _ = image_cache_keys;

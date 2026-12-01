@@ -16,6 +16,7 @@ use super::*;
 
 #[test]
 fn defaults_match_checkpoint_preprocessor() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = MelArgs::default();
     assert_eq!(args.win_length(), 400);
     assert_eq!(args.hop_length(), 160);
@@ -32,6 +33,7 @@ fn defaults_match_checkpoint_preprocessor() {
 
 #[test]
 fn frame_count_is_one_plus_floor_len_over_hop() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = MelArgs::default();
     for len in [300usize, 1600, 1759, 16_000, 29_017] {
         let x: Vec<f32> = (0..len).map(|i| (i as f32 * 0.01).sin() * 0.1).collect();
@@ -45,6 +47,7 @@ fn frame_count_is_one_plus_floor_len_over_hop() {
 
 #[test]
 fn silence_gives_log_guard_floor() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = MelArgs::default();
     let (feats, frames) = log_mel_spectrogram(&vec![0.0f32; 3200], &args).unwrap();
     assert_eq!(frames, 21);
@@ -58,6 +61,7 @@ fn silence_gives_log_guard_floor() {
 
 #[test]
 fn preemphasis_first_sample_unchanged() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = [0.5f32, 1.0, -0.25, 0.0];
     let y = preemphasize(&x, 0.97);
     assert_eq!(y[0], 0.5);
@@ -69,6 +73,7 @@ fn preemphasis_first_sample_unchanged() {
 
 #[test]
 fn window_is_symmetric_hann_centered_in_n_fft() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let w = centered_window("hann", 400, 512).unwrap();
     assert_eq!(w.len(), 512);
     assert!(w[..56].iter().all(|&v| v == 0.0));
@@ -85,6 +90,7 @@ fn window_is_symmetric_hann_centered_in_n_fft() {
 
 #[test]
 fn slaney_filterbank_rows_are_nonnegative_triangles() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let bank = slaney_filterbank(16_000, 512, 128);
     assert_eq!(bank.len(), 128 * 257);
     for mel in 0..128 {
@@ -96,6 +102,7 @@ fn slaney_filterbank_rows_are_nonnegative_triangles() {
 
 #[test]
 fn tone_energy_lands_in_matching_mel_bin() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = MelArgs::default();
     let x: Vec<f32> = (0..8000)
         .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 16_000.0).sin())
@@ -114,6 +121,7 @@ fn tone_energy_lands_in_matching_mel_bin() {
 
 #[test]
 fn per_feature_normalization_zero_mean() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = MelArgs {
         normalize: "per_feature".to_string(),
         ..MelArgs::default()
@@ -135,6 +143,7 @@ fn per_feature_normalization_zero_mean() {
 
 #[test]
 fn log_mel_array_shape() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = MelArgs::default();
     let arr = log_mel_array(&vec![0.1f32; 1600], &args).unwrap();
     assert_eq!(mlxcel_core::array_shape(&arr), vec![1, 11, 128]);

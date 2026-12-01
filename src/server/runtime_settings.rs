@@ -146,6 +146,7 @@ pub const CLASSIFIED_SERVER_CONFIG_FIELDS: &[&str] = &[
     "max_kv_size",
     "context_shift",
     "n_keep",
+    "swa_full",
     "kv_cache_budget",
     "kv_admission_watermark",
     "enable_vlm_prefix_cache",
@@ -521,6 +522,7 @@ fn read_only_reason(field: &str) -> &'static str {
         | "kv_unified"
         | "context_shift"
         | "n_keep"
+        | "swa_full"
         | "kv_cache_budget"
         | "kv_admission_watermark"
         | "enable_vlm_prefix_cache" => SCHEDULER_REASON,
@@ -671,6 +673,7 @@ fn read_only_value(config: &ServerConfig, field: &str) -> Value {
         "max_kv_size" => json!(config.max_kv_size),
         "context_shift" => json!(config.context_shift),
         "n_keep" => json!(config.n_keep),
+        "swa_full" => json!(config.swa_full),
         "kv_cache_budget" => values::kv_cache_budget(config.kv_cache_budget),
         "kv_admission_watermark" => json!(config.kv_admission_watermark),
         "enable_vlm_prefix_cache" => json!(config.enable_vlm_prefix_cache),
@@ -718,6 +721,7 @@ fn read_only_kind(field: &str) -> KnobKind {
         | "no_batch"
         | "enable_vlm_prefix_cache"
         | "context_shift"
+        | "swa_full"
         | "model_is_gemma4_family"
         | "default_adaptive_p_named" => KnobKind::Bool,
         "context_size"

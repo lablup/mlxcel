@@ -23,8 +23,11 @@
 // - Mixed cache: KVCache for attention, MambaCache for Mamba
 
 use mlxcel_core::batched_decode::{SplitAttention, SplitAttentionShape, forward_split_attention};
-use mlxcel_core::cache::{BatchedAttentionMetadata, CachePool, SequenceId, SequenceStateLayout};
-use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode_with_ids};
+use mlxcel_core::cache::{
+    BatchedAttentionMetadata, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
+    LayerStateSnapshotSpec, RecurrentState, SequenceId,
+};
+use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
 use mlxcel_core::layers::{
     FusedQKVLinear, KVCache, Linear, RMSNorm, UnifiedEmbedding, UnifiedLinear,
 };
@@ -32,12 +35,13 @@ use mlxcel_core::utils::{silu, slice_axis};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::path::Path;
 
-use super::model_owned::ModelOwnedSequenceState;
 use super::recurrent_batch::{optional_rows_uniform, split_rows, stack_optional_rows};
 use super::recurrent_snapshot::{push_optional, restore_optional};
 use super::ssm_a::ssm_a_from_log;
+use super::ssm_layer_state::{LayerStateCodec, LentStates, check_forward_rows, refuse_sequence_id};
 use super::switch_layers::{SwitchGLU, moe_weighted_sum};
 
 // Configuration.
@@ -1068,15 +1072,70 @@ impl JambaModelBackbone {
     }
 }
 
+const JAMBA_MAMBA_SLOTS: [&str; 2] = ["conv_state", "ssm_state"];
+
+pub(crate) const JAMBA_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec = LayerStateSnapshotSpec {
+    family: "jamba",
+    label: "Jamba",
+    encoding: LayerStateEncoding::RecurrentHybrid {
+        attention: Some("attention"),
+        attention_modes: false,
+        rotating: None,
+        recurrent: Some("mamba"),
+        skip_empty_index: false,
+    },
+};
+
+impl LayerStateCodec for JambaLayerCache {
+    fn check_layer_state(layer: &LayerState, layer_idx: usize) -> Result<(), String> {
+        if matches!(layer, LayerState::Kv(_) | LayerState::Recurrent(_)) {
+            Ok(())
+        } else {
+            Err(format!(
+                "Jamba forward over a {} layer {layer_idx}: expected full or recurrent state",
+                layer.storage_name()
+            ))
+        }
+    }
+
+    fn take_from_layer_state(layer: &mut LayerState) -> Self {
+        match layer {
+            LayerState::Recurrent(state) => JambaLayerCache::Mamba(JambaMambaCache {
+                conv_state: state.take(JAMBA_MAMBA_SLOTS[0]),
+                ssm_state: state.take(JAMBA_MAMBA_SLOTS[1]),
+            }),
+            _ => match std::mem::replace(layer, LayerState::Empty) {
+                LayerState::Kv(kv) => JambaLayerCache::Attention(kv),
+                _ => unreachable!("every layer was checked above"),
+            },
+        }
+    }
+
+    fn return_to_layer_state(self, layer: &mut LayerState) {
+        match (layer, self) {
+            (LayerState::Recurrent(state), JambaLayerCache::Mamba(mc)) => {
+                state.put(JAMBA_MAMBA_SLOTS[0], mc.conv_state);
+                state.put(JAMBA_MAMBA_SLOTS[1], mc.ssm_state);
+            }
+            (layer, JambaLayerCache::Attention(kv)) => *layer = LayerState::Kv(kv),
+            (layer, JambaLayerCache::Mamba(mc)) => {
+                let mut state = RecurrentState::with_slots(&JAMBA_MAMBA_SLOTS);
+                state.put(JAMBA_MAMBA_SLOTS[0], mc.conv_state);
+                state.put(JAMBA_MAMBA_SLOTS[1], mc.ssm_state);
+                *layer = LayerState::Recurrent(state);
+            }
+        }
+    }
+}
+
 // Full Jamba Model.
 
 pub struct JambaModel {
     config: JambaConfig,
     model: JambaModelBackbone,
     lm_head: Option<UnifiedLinear>,
-    /// Model-owned mixed caches keyed by scheduler sequence id, plus a
-    /// fallback slot for CLI / benchmark paths.
-    sequence_state: ModelOwnedSequenceState<JambaLayerCache>,
+    /// Fallback slot for id-less bare `forward` calls (CLI / benchmarks).
+    fallback: RefCell<Vec<JambaLayerCache>>,
 }
 
 impl JambaModel {
@@ -1600,7 +1659,7 @@ impl JambaModel {
             config,
             model,
             lm_head,
-            sequence_state: ModelOwnedSequenceState::new(internal_caches),
+            fallback: RefCell::new(internal_caches),
         })
     }
 }
@@ -1625,17 +1684,12 @@ impl LanguageModel for JambaModel {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        // Jamba uses mixed cache types (KVCache + MambaCache)
-        self.sequence_state.with_sequence_state(None, |internal| {
-            self.forward_with_caches(input, Some(internal))
-        })
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input, Some(&mut fallback))
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
-        // Reset fallback internal caches
-        self.sequence_state
-            .replace_internal(JambaModel::make_caches(self));
-        // Return dummy KV caches for trait compatibility
+        *self.fallback.borrow_mut() = JambaModel::make_caches(self);
         (0..self.config.num_hidden_layers)
             .map(|_| KVCache::new())
             .collect()
@@ -1645,15 +1699,51 @@ impl LanguageModel for JambaModel {
         self.config.num_hidden_layers
     }
 
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(
+            self.model
+                .layers_block_type
+                .iter()
+                .map(|t| {
+                    if t == "attention" {
+                        LayerStateKind::Full
+                    } else {
+                        LayerStateKind::Recurrent
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(
+            self.model
+                .layers_block_type
+                .iter()
+                .map(|t| {
+                    if t == "attention" {
+                        LayerState::Kv(KVCache::new())
+                    } else {
+                        LayerState::Recurrent(RecurrentState::with_slots(&JAMBA_MAMBA_SLOTS))
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(JAMBA_LAYER_STATE_SNAPSHOT)
+    }
+
     /// No mode table: report the real storage so the server does not fall back to the configured
     /// table (issue #2790). Attention layers keep an FP16 `KVCache`; Mamba layers none.
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<mlxcel_core::cache::KVCacheMode>>> {
         let block_types = &self.model.layers_block_type;
         crate::models::model_owned::table_less_storage_modes(self.config.num_hidden_layers, |idx| {
             if block_types.get(idx).is_some_and(|t| t == "attention") {
-                mlxcel_core::cache::LayerStateKind::Full
+                LayerStateKind::Full
             } else {
-                mlxcel_core::cache::LayerStateKind::None
+                LayerStateKind::Recurrent
             }
         })
     }
@@ -1663,33 +1753,73 @@ impl LanguageModel for JambaModel {
     }
 
     fn supports_batching(&self) -> bool {
-        true // Mixed recurrent and attention state is model-owned per sequence.
+        true
     }
 
     fn batched_decode_kind(&self) -> BatchedDecodeKind {
         BatchedDecodeKind::Native
     }
 
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.num_layers())
+    fn supports_snapshot_reuse(&self) -> bool {
+        true
     }
 
-    fn sync_sequence_storage(
+    fn reset_runtime_state(&self) {
+        *self.fallback.borrow_mut() = JambaModel::make_caches(self);
+    }
+
+    fn forward_layer_state(
         &self,
-        seq_id: SequenceId,
-        cache_pool: &mut CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_existing_sequence_state(seq_id, |state| {
-                let lengths = state
-                    .iter()
-                    .map(|cache| match cache {
-                        JambaLayerCache::Attention(kv) => kv.live_len().max(0) as usize,
-                        JambaLayerCache::Mamba(_) => 0,
-                    })
-                    .collect::<Vec<_>>();
-                cache_pool.sync_paged_state_with_lengths(seq_id, &lengths)
-            })?
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        check_forward_rows("Jamba", &shape, rows, self.num_layers())?;
+        if let [state] = rows {
+            let mut caches = LentStates::<JambaLayerCache>::take(state)?;
+            return Ok(match request.last_pos {
+                Some(last_pos) => {
+                    self.last_logits_with_caches(request.input_ids, Some(&mut caches), last_pos)
+                }
+                None => self.forward_with_caches(request.input_ids, Some(&mut caches)),
+            });
+        }
+        if request.input_embeddings.is_some() || request.last_pos.is_some() {
+            return Err(
+                "Jamba forward: a multi-row batch takes token ids and returns every position"
+                    .to_string(),
+            );
+        }
+        let mut lent: Vec<LentStates<'_, JambaLayerCache>> = rows
+            .iter_mut()
+            .map(|state| LentStates::<JambaLayerCache>::take(state))
+            .collect::<Result<_, _>>()?;
+        let mut typed: Vec<Vec<JambaLayerCache>> =
+            lent.iter_mut().map(LentStates::take_vec).collect();
+        let logits = if shape[1] != 1
+            || request.mask.is_some()
+            || !self.batch_states_uniform(&typed)
+        {
+            let outputs: Vec<_> = typed
+                .iter_mut()
+                .enumerate()
+                .map(|(row, caches)| {
+                    let input = mlxcel_core::slice(
+                        request.input_ids,
+                        &[row as i32, 0],
+                        &[row as i32 + 1, shape[1]],
+                    );
+                    self.forward_with_caches(&input, Some(caches))
+                })
+                .collect();
+            mlxcel_core::concatenate_many(&outputs.iter().map(|row| &**row).collect::<Vec<_>>(), 0)
+        } else {
+            self.forward_batched_decode_with_caches(request.input_ids, &mut typed)
+        };
+        for (row, caches) in lent.iter_mut().zip(typed) {
+            row.replace(caches);
+        }
+        Ok(logits)
     }
 
     fn forward_batched(
@@ -1706,116 +1836,35 @@ impl LanguageModel for JambaModel {
         input_ids: &MlxArray,
         seq_ids: Option<&[SequenceId]>,
         batch_caches: &mut [&mut [KVCache]],
-        mask: Option<&MlxArray>,
+        _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input_ids);
-        assert_eq!(shape.len(), 2, "Jamba batched input must have rank two");
-        assert_eq!(
-            shape[0] as usize,
+        let seq_len = crate::models::ssm_layer_state::check_legacy_batched_with_ids(
+            "Jamba",
+            input_ids,
+            seq_ids,
             batch_caches.len(),
-            "Jamba input/cache row mismatch"
         );
-        if let Some(ids) = seq_ids {
-            assert_eq!(
-                ids.len(),
-                batch_caches.len(),
-                "Jamba input/sequence-id row mismatch"
-            );
+        if batch_caches.is_empty() {
+            return crate::models::ssm_layer_state::empty_batched_logits(seq_len);
         }
-        route_batched_decode_with_ids(self, input_ids, seq_ids, batch_caches, |batch_caches| {
-            let ids = seq_ids.expect("Jamba model-owned batched decode requires sequence ids");
-            self.sequence_state
-                .validate_sequence_states(ids)
-                .unwrap_or_else(|err| panic!("Jamba batched decode: {err}"));
-            let uniform = ids.iter().all(|id| {
-                self.sequence_state
-                    .with_sequence_state_ref(*id, |state| state.len() == self.model.layers.len())
-                    .unwrap_or(false)
-            });
-            assert!(
-                uniform,
-                "Jamba batched decode cache cardinality must match layer count"
-            );
-            let initialized = ids
-                .iter()
-                .map(|id| {
-                    self.sequence_state
-                        .with_sequence_state_ref(*id, |state| {
-                            state
-                                .iter()
-                                .enumerate()
-                                .map(|(layer_idx, cache)| match (
-                                    self.model.layers[layer_idx].is_attn,
-                                    cache,
-                                ) {
-                                    (true, JambaLayerCache::Attention(_)) => (true, true),
-                                    (false, JambaLayerCache::Mamba(cache)) => {
-                                        (cache.conv_state.is_some(), cache.ssm_state.is_some())
-                                    }
-                                    _ => panic!(
-                                        "Jamba batched decode cache kind mismatch at layer {layer_idx}"
-                                    ),
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .expect("validated Jamba sequence state")
-                })
-                .collect::<Vec<_>>();
-            let mixed = initialized.windows(2).any(|rows| rows[0] != rows[1]);
-            if shape[1] != 1 || mask.is_some() || mixed {
-                let outputs = batch_caches
-                    .iter_mut()
-                    .enumerate()
-                    .map(|(row, caches)| {
-                        let input = mlxcel_core::slice(
-                            input_ids,
-                            &[row as i32, 0],
-                            &[row as i32 + 1, shape[1]],
-                        );
-                        self.forward_with_sequence_id(&input, Some(ids[row]), caches, mask)
-                    })
-                    .collect::<Vec<_>>();
-                return mlxcel_core::concatenate_many(
-                    &outputs.iter().map(|row| &**row).collect::<Vec<_>>(),
-                    0,
-                );
-            }
-            self.sequence_state
-                .with_batched_sequence_states(ids, |rows| {
-                    assert!(self.batch_states_uniform(rows));
-                    self.forward_batched_decode_with_caches(input_ids, rows)
-                })
-                .unwrap_or_else(|err| panic!("Jamba batched decode: {err}"))
-        })
-    }
-
-    fn prepare_sequence_state(&self, seq_id: mlxcel_core::cache::SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, JambaModel::make_caches(self));
-    }
-
-    fn release_sequence_state_by_id(&self, seq_id: mlxcel_core::cache::SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input_ids, Some(&mut fallback))
     }
 
     fn forward_with_sequence_id(
         &self,
         input_ids: &MlxArray,
-        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || JambaModel::make_caches(self),
-            |internal| self.forward_with_caches(input_ids, Some(internal)),
-        )
+        if let Some(id) = seq_id {
+            refuse_sequence_id("Jamba", id);
+        }
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input_ids, Some(&mut fallback))
     }
 
-    // The last-logits entry points mirror `forward` and
-    // `forward_with_sequence_id` (same sequence state) and slice before the
-    // head. The embeddings variant follows the trait defaults, which route an
-    // embeddings forward to plain `forward` for this model.
     fn forward_last_logits(
         &self,
         input_ids: &MlxArray,
@@ -1823,75 +1872,35 @@ impl LanguageModel for JambaModel {
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_sequence_state(None, |internal| {
-            self.last_logits_with_caches(input_ids, Some(internal), last_pos)
-        })
+        let mut fallback = self.fallback.borrow_mut();
+        self.last_logits_with_caches(input_ids, Some(&mut fallback), last_pos)
     }
 
     fn forward_last_logits_with_sequence_id(
         &self,
         input_ids: &MlxArray,
-        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || JambaModel::make_caches(self),
-            |internal| self.last_logits_with_caches(input_ids, Some(internal), last_pos),
-        )
+        if let Some(id) = seq_id {
+            refuse_sequence_id("Jamba", id);
+        }
+        let mut fallback = self.fallback.borrow_mut();
+        self.last_logits_with_caches(input_ids, Some(&mut fallback), last_pos)
     }
 
     fn forward_last_logits_with_embeddings_and_sequence_id(
         &self,
         input_ids: &MlxArray,
         _input_embeddings: Option<&MlxArray>,
-        _seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         caches: &mut [KVCache],
         mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> UniquePtr<MlxArray> {
-        self.forward_last_logits(input_ids, caches, mask, last_pos)
-    }
-
-    fn supports_snapshot_reuse(&self) -> bool {
-        true
-    }
-
-    fn snapshot_sequence_state(
-        &self,
-        seq_id: mlxcel_core::cache::SequenceId,
-        token_len: usize,
-    ) -> Option<mlxcel_core::generate::ModelStateSnapshot> {
-        self.sequence_state
-            .with_sequence_state_ref(seq_id, |state| {
-                let mut snapshot =
-                    mlxcel_core::generate::ModelStateSnapshot::new("jamba", token_len);
-                for (idx, cache) in state.iter().enumerate() {
-                    cache.snapshot_into(&mut snapshot, &format!("layer{idx}"));
-                }
-                snapshot
-            })
-    }
-
-    fn restore_sequence_state(
-        &self,
-        seq_id: mlxcel_core::cache::SequenceId,
-        snapshot: &mlxcel_core::generate::ModelStateSnapshot,
-    ) -> Result<(), String> {
-        if snapshot.family() != "jamba" {
-            return Err(format!(
-                "cannot restore {} snapshot into Jamba",
-                snapshot.family()
-            ));
-        }
-        let mut state = JambaModel::make_caches(self);
-        for (idx, cache) in state.iter_mut().enumerate() {
-            cache.restore_from(snapshot, &format!("layer{idx}"));
-        }
-        self.sequence_state.replace_sequence_state(seq_id, state);
-        Ok(())
+        self.forward_last_logits_with_sequence_id(input_ids, seq_id, caches, mask, last_pos)
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {

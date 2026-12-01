@@ -94,7 +94,7 @@ fn batched_seed_uses_each_unpadded_prompt_for_presence_penalty() {
             .iter()
             .map(|prompt| {
                 let wrapper = build_synthetic_wrapper_with_layer("sliding_attention");
-                let single = Gemma4MtpTargetAdapter::new(&wrapper, None);
+                let single = Gemma4MtpTargetAdapter::fallback(&wrapper);
                 single
                     .prefill_and_seed(prompt, &sampler, prompt, &logprobs)
                     .0
@@ -189,7 +189,7 @@ fn per_row_batched_verify_matches_b1_linear_verify() {
                 .expect("per-row prefill");
             let singles: Vec<_> = single_wrappers
                 .iter()
-                .map(|w| Gemma4MtpTargetAdapter::new(w, None))
+                .map(Gemma4MtpTargetAdapter::fallback)
                 .collect();
             for (row, (single, prompt)) in singles.iter().zip(&prompts).enumerate() {
                 let (bonus, _, _) = single.prefill_and_seed(prompt, &sampler, &[], &logprobs);

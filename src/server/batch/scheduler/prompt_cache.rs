@@ -377,17 +377,20 @@ impl BatchScheduler {
         // The same bail covers a dense family whose KV cache does not hold the
         // whole per-token state (Baichuan-M1's K/V convolution state, #2567):
         // its donate path below never stores an entry either.
-        //
         // Because no dense lookup runs, admission records no dense miss
         // either (issue #3294): `mlxcel_prompt_cache_misses_total` and
         // `/v1/cache/stats` `lookups` both stay at zero for these families.
-        if self
-            .engine
-            .model()
-            .sequence_state_layout()
-            .backend
-            .keeps_state_outside_kv_slice()
-            || !self.engine.model().kv_cache_captures_sequence_state()
+        //
+        // A paged sliding family (issue #3256) is scheduler-owned but keeps
+        // every layer in the paged pool, so its KV entries are real.
+        if !self.paged_sliding_family()
+            && (self
+                .engine
+                .model()
+                .sequence_state_layout()
+                .backend
+                .keeps_state_outside_kv_slice()
+                || !self.engine.model().kv_cache_captures_sequence_state())
         {
             return NoDenseLookup;
         }
@@ -480,6 +483,12 @@ impl BatchScheduler {
         for paged in store.drain_pending_paged_releases() {
             self.engine.pool_mut().release_detached_paged(paged);
         }
+        let retired_blocks = store.drain_pending_paged_block_releases();
+        if !retired_blocks.is_empty() {
+            self.engine
+                .pool_mut()
+                .release_detached_block_ids(&retired_blocks);
+        }
     }
 
     /// Turn the route's history-boundary render into the exact token vector
@@ -509,32 +518,29 @@ impl BatchScheduler {
         let history_prompt = ctx.history_prompt.take();
         let root_prompt = ctx.root_prompt.take();
         let root_tokens = ctx.root_prefix_tokens.take();
-        if !self.engine.model().supports_snapshot_reuse()
+        // A paged sliding family takes no snapshot at these boundaries; it
+        // records them as anchors whose window blocks retirement and
+        // donation keep (issue #3256).
+        let anchors_only = self.paged_sliding_family();
+        if !(self.engine.model().supports_snapshot_reuse() || anchors_only)
             || is_multimodal
-            || crate::server::prompt_cache::boundary_snapshot_disabled()
+            || (!anchors_only && crate::server::prompt_cache::boundary_snapshot_disabled())
         {
             ctx.history_prefix_tokens = None;
             return;
         }
         let history_tokens = match ctx.history_prefix_tokens.take() {
-            Some(ids) => ids,
-            None => match history_prompt {
+            Some(ids) => Some(ids),
+            None => history_prompt.and_then(|text| {
                 // No pre-tokenizer on the dispatch thread; encode here with the
                 // same convention so the two vectors stay comparable.
-                Some(text) => {
-                    match crate::server::model_provider::tokenize_prompt_for_generation(
-                        &self.tokenizer,
-                        &text,
-                    ) {
-                        Ok(ids) => ids,
-                        Err(err) => {
-                            tracing::debug!("history-boundary tokenization failed: {err}");
-                            return;
-                        }
-                    }
-                }
-                None => return,
-            },
+                crate::server::model_provider::tokenize_prompt_for_generation(
+                    &self.tokenizer,
+                    &text,
+                )
+                .map_err(|err| tracing::debug!("history-boundary tokenization failed: {err}"))
+                .ok()
+            }),
         };
 
         let min_prefix = self
@@ -542,14 +548,25 @@ impl BatchScheduler {
             .as_ref()
             .map(|s| s.min_prefix_tokens())
             .unwrap_or(0);
-        ctx.history_prefix_tokens =
+        ctx.history_prefix_tokens = history_tokens.and_then(|history_tokens| {
             history_boundary_len(&history_tokens, prompt_tokens, min_prefix)
-                .map(|boundary| prompt_tokens[..boundary].to_vec());
+                .map(|boundary| prompt_tokens[..boundary].to_vec())
+        });
 
         // The system-prompt root (#2885 Part B), clipped the same way and kept
-        // only strictly before the history boundary.
-        let Some(min_prompt) = crate::server::prompt_cache::system_root_min_prompt_tokens() else {
-            return;
+        // only strictly before the history boundary. For paged sliding families
+        // (`anchors_only`), the root only records a lightweight sliding-window
+        // block anchor (no prefill split or state copy), so it is active by
+        // default unless `MLXCEL_PROMPT_CACHE_SYSTEM_ROOT` overrides its
+        // minimum prompt length.
+        let min_prompt = if anchors_only {
+            crate::server::prompt_cache::system_root_min_prompt_tokens().unwrap_or(0)
+        } else {
+            let Some(min_prompt) = crate::server::prompt_cache::system_root_min_prompt_tokens()
+            else {
+                return;
+            };
+            min_prompt
         };
         let root_tokens = match root_tokens {
             Some(ids) => Some(ids),
@@ -1501,13 +1518,17 @@ impl BatchScheduler {
         // restored prefix would start without the conv state of its last token.
         // `kv_cache_captures_sequence_state()` declines it under the same
         // reason.
-        if self
-            .engine
-            .model()
-            .sequence_state_layout()
-            .backend
-            .keeps_state_outside_kv_slice()
-            || !self.engine.model().kv_cache_captures_sequence_state()
+        // A paged sliding sequence (issue #3256) donates its block tables,
+        // retired sliding blocks included, through the paged arm below.
+        let paged_sliding = self.sequence_is_paged_sliding(seq_id);
+        if !paged_sliding
+            && (self
+                .engine
+                .model()
+                .sequence_state_layout()
+                .backend
+                .keeps_state_outside_kv_slice()
+                || !self.engine.model().kv_cache_captures_sequence_state())
         {
             self.batch_observability.record_prompt_cache_reject(
                 PromptCacheRejectReason::ModelOwnedState,
@@ -1526,7 +1547,7 @@ impl BatchScheduler {
 
         // Other `ModelOwned` families carry no detachable cross-request KV,
         // and a scheduler-owned sequence donates a snapshot above or nothing.
-        if backend.keeps_state_outside_kv_slice() {
+        if backend.keeps_state_outside_kv_slice() && !paged_sliding {
             return;
         }
 
@@ -1558,7 +1579,12 @@ impl BatchScheduler {
                     return;
                 }
                 match self.engine.pool_mut().detach_paged(seq_id) {
-                    Some(p) => DetachedKvSet::Paged(p),
+                    Some(mut p) => {
+                        if paged_sliding {
+                            self.prune_donated_retired(&mut p);
+                        }
+                        DetachedKvSet::Paged(p)
+                    }
                     None => return,
                 }
             }

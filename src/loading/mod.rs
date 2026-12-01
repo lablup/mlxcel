@@ -482,7 +482,9 @@ fn try_load_vlm_model_from_dir(
         ModelType::MiMoV2VLM => Some(load_mimo_v2_vlm(model_path)?),
         ModelType::NemotronHNanoOmniVLM => Some(load_nemotron_h_nano_omni_vlm(model_path)?),
         ModelType::YoutuVLM => Some(load_youtu_vl_vlm(model_path)?),
-        ModelType::InternVLChatVLM => Some(load_internvl_vlm(model_path)?),
+        ModelType::InternVLChatVLM | ModelType::InternVLHfVLM => {
+            Some(load_internvl_vlm(model_path)?)
+        }
         ModelType::KimiVL | ModelType::KimiK25 => Some(load_kimi_vl_vlm(model_path)?),
         ModelType::KimiK3VLM => Some(load_kimi_k3_vlm(model_path)?),
         ModelType::LlmJpVLM => Some(load_llmjp_vl(model_path)?),

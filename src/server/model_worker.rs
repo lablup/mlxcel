@@ -141,6 +141,9 @@ pub(crate) struct WorkerSchedulerConfig {
     /// `--context-shift` / `--keep`). Default: shifting disabled, which makes
     /// the bound a hard stop rather than a silent trim.
     pub context_retention: crate::server::batch::ContextRetentionPolicy,
+    /// Opt-in full-size sliding-window KV retention (`--swa-full`, issue
+    /// #3257). Default `false`.
+    pub swa_full: bool,
     /// paged KV pool block-budget directive (epic #116 #122 b3,
     /// `--kv-cache-budget`).
     ///
@@ -250,6 +253,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
     request_rx: mpsc::Receiver<ModelRequest>,
     loaded: Arc<AtomicBool>,
     snapshot_reuse_capable: Arc<AtomicBool>,
+    paged_sliding_capable: Arc<AtomicBool>,
     chat_unavailable: Arc<AtomicBool>,
     worker_model_id: String,
     sched_config: WorkerSchedulerConfig,
@@ -285,6 +289,15 @@ pub(crate) fn spawn_model_worker_with_batch_config(
             // logged once per model, not once per process (issue #2783).
             let context_shift_fallback_warned =
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let swa_full_no_effect_warned =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let swa_full_model_type = std::fs::read_to_string(model_path.join("config.json"))
+                .ok()
+                .and_then(|raw| {
+                    let sanitized = crate::models::sanitize_config_json(&raw);
+                    serde_json::from_str::<serde_json::Value>(&sanitized).ok()
+                })
+                .and_then(|cfg| crate::execution::config_fields::kv_decoder_model_type(&cfg));
             loop {
                 tracing::info!("Model worker thread starting, loading model...");
 
@@ -405,6 +418,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         }
                         snapshot_reuse_capable
                             .store(model.supports_snapshot_reuse(), Ordering::Release);
+                        paged_sliding_capable
+                            .store(model.supports_paged_sliding_state(), Ordering::Release);
                         (model, tokenizer)
                     }
                     Err(err) => {
@@ -855,6 +870,10 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // b10621 context-retention policy (#1472).
                 .with_context_retention(sched_config.context_retention)
                 .with_context_shift_fallback_warned(context_shift_fallback_warned.clone())
+                // opt-in full-size sliding-window retention (#3257).
+                .with_swa_full(sched_config.swa_full)
+                .with_swa_full_model_type(swa_full_model_type.clone())
+                .with_swa_full_no_effect_warned(swa_full_no_effect_warned.clone())
                 // install the resolved paged KV block budget (epic #116 #122 b3).
                 .with_paged_block_budget(paged_block_budget)
                 // keep decode headroom at admission under that budget (#2088).
@@ -1253,6 +1272,7 @@ pub(crate) fn spawn_legacy_model_worker(
     request_rx: mpsc::Receiver<ModelRequest>,
     loaded: Arc<AtomicBool>,
     snapshot_reuse_capable: Arc<AtomicBool>,
+    paged_sliding_capable: Arc<AtomicBool>,
     chat_unavailable: Arc<AtomicBool>,
     worker_model_id: String,
     batch_metrics: Arc<BatchMetrics>,
@@ -1345,6 +1365,8 @@ pub(crate) fn spawn_legacy_model_worker(
                     }
                     snapshot_reuse_capable
                         .store(model.supports_snapshot_reuse(), Ordering::Release);
+                    paged_sliding_capable
+                        .store(model.supports_paged_sliding_state(), Ordering::Release);
                     loaded.store(true, Ordering::Release);
                     (model, tokenizer)
                 }

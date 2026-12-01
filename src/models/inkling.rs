@@ -27,17 +27,19 @@ mod speculative;
 mod validation;
 mod validation_shapes;
 
+use mlxcel_core::cache::LayerState;
 use mlxcel_core::inkling_layer::{InklingDecoderLayer, InklingLayerSpec};
 use mlxcel_core::layers::{RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, row_invariant};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::path::Path;
 
 use self::mlp::InklingMlp;
 use self::runtime::InklingLayerCache;
-use super::model_owned::ModelOwnedSequenceState;
 use super::speculative_exactness_diag as diag;
+use super::ssm_layer_state::{LentStates, refuse_sequence_id};
 use crate::audio::inkling_tower::{InklingAudioConfig, InklingAudioTower};
 use crate::vision::merge::InputEmbeddings;
 
@@ -335,7 +337,7 @@ pub struct InklingModel {
     lm_head: Option<UnifiedLinear>,
     audio_tower: Option<InklingAudioTower>,
     eos_token_ids: Vec<i32>,
-    sequence_state: ModelOwnedSequenceState<InklingLayerCache>,
+    fallback: RefCell<Vec<InklingLayerCache>>,
     /// Dense products go through the row-invariant kernel, so a verify
     /// block's rows equal decode steps (issue #3409). Fixed at load.
     row_kernel: bool,
@@ -414,7 +416,7 @@ impl InklingModel {
             lm_head,
             audio_tower,
             eos_token_ids,
-            sequence_state: ModelOwnedSequenceState::new(state),
+            fallback: RefCell::new(state),
             row_kernel: row_invariant_enabled(),
         })
     }
@@ -666,9 +668,8 @@ impl InklingModel {
     }
 
     pub fn forward_prepared_embeddings(&self, embeddings: &MlxArray) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_sequence_state(None, |state| {
-            self.forward_prepared_embeddings_with_caches(embeddings, state)
-        })
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_prepared_embeddings_with_caches(embeddings, &mut fallback)
     }
 
     pub fn forward_prepared_embeddings_with_sequence_id(
@@ -676,11 +677,11 @@ impl InklingModel {
         embeddings: &MlxArray,
         seq_id: Option<mlxcel_core::cache::SequenceId>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_internal_caches(),
-            |state| self.forward_prepared_embeddings_with_caches(embeddings, state),
-        )
+        if let Some(id) = seq_id {
+            refuse_sequence_id("Inkling", id);
+        }
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_prepared_embeddings_with_caches(embeddings, &mut fallback)
     }
 
     pub fn forward_last_prepared_embeddings_with_sequence_id(
@@ -689,11 +690,26 @@ impl InklingModel {
         seq_id: Option<mlxcel_core::cache::SequenceId>,
         last_pos: usize,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_internal_caches(),
-            |state| self.forward_last_prepared_embeddings_with_caches(embeddings, state, last_pos),
-        )
+        if let Some(id) = seq_id {
+            refuse_sequence_id("Inkling", id);
+        }
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_last_prepared_embeddings_with_caches(embeddings, &mut fallback, last_pos)
+    }
+
+    pub(crate) fn forward_prepared_embeddings_layer_state(
+        &self,
+        embeddings: &MlxArray,
+        state: &mut [LayerState],
+        last_pos: Option<usize>,
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let mut caches = LentStates::<InklingLayerCache>::take(state)?;
+        Ok(match last_pos {
+            Some(pos) => {
+                self.forward_last_prepared_embeddings_with_caches(embeddings, &mut caches, pos)
+            }
+            None => self.forward_prepared_embeddings_with_caches(embeddings, &mut caches),
+        })
     }
 
     fn forward_batched_decode_with_caches(

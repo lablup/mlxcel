@@ -1164,6 +1164,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "olmo" => Ok(ModelType::Olmo),
         "olmo2" => Ok(ModelType::Olmo2),
         "olmo3" => Ok(ModelType::Olmo3),
+        "olmo_hybrid" => Ok(ModelType::OlmoHybrid),
         "openelm" => Ok(ModelType::OpenElm),
         "gpt2" => Ok(ModelType::Gpt2),
         "nanochat" => Ok(ModelType::NanoChat),
@@ -1317,6 +1318,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "youtu" | "youtu_llm" => Ok(ModelType::YoutuLLM),
         "youtu_vl" => Ok(ModelType::YoutuVLM),
         "internvl_chat" => Ok(ModelType::InternVLChatVLM),
+        "internvl" => Ok(ModelType::InternVLHfVLM),
         // LLM-jp-VL: one architecture, two released text backbones
         // (`llm_config.model_type` is `llama` for llm-jp-4-vl-9B-beta and
         // `qwen3` for Jagle-VL-2.2B). Both label themselves `llmjpvl`.

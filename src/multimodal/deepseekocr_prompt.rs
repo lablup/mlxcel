@@ -235,6 +235,47 @@ pub fn insert_unlimited_ocr_image_tokens(
     insert_deepseekocr_image_tokens(prompt_tokens, counts, image_token_id)
 }
 
+/// Expand a DASH prompt into the trained per-page layout. Preserve BOS when
+/// prepending pages and do not add a second layout to an already marked prompt.
+pub fn insert_unlimited_ocr2_page_tokens(
+    prompt_tokens: &mut Vec<i32>,
+    counts: &[i32],
+    image_token_id: i32,
+    page_token_id: i32,
+) -> Option<InsertedDeepSeekOcrTokens> {
+    if counts.is_empty() || prompt_tokens.contains(&page_token_id) {
+        return None;
+    }
+    let placeholders = prompt_tokens
+        .iter()
+        .filter(|&&id| id == image_token_id)
+        .count();
+    if placeholders > 1 && placeholders != counts.len() {
+        return None;
+    }
+
+    let marked_page = [page_token_id, image_token_id];
+    let mut marked = Vec::with_capacity(prompt_tokens.len() + 2 * counts.len());
+    if placeholders == 0 {
+        let prefix = usize::from(prompt_tokens.first() == Some(&DEEPSEEKOCR_BOS_TOKEN_ID));
+        marked.extend_from_slice(&prompt_tokens[..prefix]);
+        marked.extend(marked_page.repeat(counts.len()));
+        marked.extend_from_slice(&prompt_tokens[prefix..]);
+    } else {
+        let replacement = marked_page.repeat(if placeholders == 1 { counts.len() } else { 1 });
+        for &id in prompt_tokens.iter() {
+            if id == image_token_id {
+                marked.extend_from_slice(&replacement);
+            } else {
+                marked.push(id);
+            }
+        }
+    }
+    let stats = insert_deepseekocr_image_tokens(&mut marked, counts, image_token_id)?;
+    *prompt_tokens = marked;
+    Some(stats)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,6 +477,22 @@ mod tests {
         assert_eq!(stats.total_image_tokens, 4);
         // Spliced after BOS.
         assert_eq!(toks, vec![0, IMG, IMG, IMG, IMG, 7, 8]);
+    }
+
+    #[test]
+    fn unlimited_ocr2_page_layouts() {
+        for (input, expected) in [
+            (vec![0, 1], vec![0, 7, IMG, IMG, 7, IMG, 1]),
+            (vec![0, 1, IMG], vec![0, 1, 7, IMG, IMG, 7, IMG]),
+            (vec![0, IMG, 1, IMG], vec![0, 7, IMG, IMG, 1, 7, IMG]),
+        ] {
+            let mut tokens = input;
+            let stats = insert_unlimited_ocr2_page_tokens(&mut tokens, &[2, 1], IMG, 7).unwrap();
+            assert_eq!(tokens, expected);
+            assert_eq!((stats.image_blocks, stats.total_image_tokens), (2, 3));
+            assert!(insert_unlimited_ocr2_page_tokens(&mut tokens, &[2, 1], IMG, 7).is_none());
+            assert_eq!(tokens, expected);
+        }
     }
 
     #[test]

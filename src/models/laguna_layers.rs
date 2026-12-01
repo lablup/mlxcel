@@ -21,10 +21,72 @@
 
 use crate::models::laguna::{LayerRope, ModelArgs, QuantSpec, RouterScoreFunc};
 use crate::models::switch_layers::{SwitchGLU, fused_moe_enabled, moe_weighted_sum};
+use mlxcel_core::cache::LayerState;
 use mlxcel_core::cache::{KvAttention, attend_batched_rows};
 use mlxcel_core::layers::{KVCache, RMSNorm, RotatingKVCache, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+
+/// Per-layer cache surface shared between [`LagunaCache`] (DFlash speculative
+/// path) and scheduler-owned [`LayerState`] (issue #3325).
+pub(crate) trait LagunaLayerCache: KvAttention {
+    fn offset(&self) -> i32;
+    fn update_and_fetch(
+        &mut self,
+        k: UniquePtr<MlxArray>,
+        v: UniquePtr<MlxArray>,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>);
+    fn rotating_mut(&mut self) -> Option<&mut RotatingKVCache>;
+}
+
+impl LagunaLayerCache for LagunaCache {
+    fn offset(&self) -> i32 {
+        LagunaCache::offset(self)
+    }
+
+    fn update_and_fetch(
+        &mut self,
+        k: UniquePtr<MlxArray>,
+        v: UniquePtr<MlxArray>,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        LagunaCache::update_and_fetch(self, k, v)
+    }
+
+    fn rotating_mut(&mut self) -> Option<&mut RotatingKVCache> {
+        match self {
+            Self::Rotating(cache) => Some(cache),
+            Self::Standard(_) => None,
+        }
+    }
+}
+
+impl LagunaLayerCache for LayerState {
+    fn offset(&self) -> i32 {
+        LayerState::offset(self)
+    }
+
+    fn update_and_fetch(
+        &mut self,
+        k: UniquePtr<MlxArray>,
+        v: UniquePtr<MlxArray>,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        match self {
+            Self::Kv(cache) => cache.update_and_fetch(k, v),
+            Self::Rotating(cache) => cache.update_and_fetch(k, v),
+            other => panic!(
+                "Laguna forward over a {} layer: the layer state does not match layer_state_kinds()",
+                other.storage_name()
+            ),
+        }
+    }
+
+    fn rotating_mut(&mut self) -> Option<&mut RotatingKVCache> {
+        match self {
+            Self::Rotating(cache) => Some(cache),
+            _ => None,
+        }
+    }
+}
 
 /// Per-layer cache: dense `KVCache` on full-attention layers, rotating
 /// window cache on sliding layers.
@@ -147,7 +209,11 @@ impl Attention {
     /// speculative rollback arms (which exposes up to `window + buffer` prior
     /// keys); a speculative verify keeps the explicit band. A single-token
     /// decode passes no mask.
-    pub fn forward(&self, x: &MlxArray, cache: &mut LagunaCache) -> UniquePtr<MlxArray> {
+    pub(crate) fn forward<C: LagunaLayerCache>(
+        &self,
+        x: &MlxArray,
+        cache: &mut C,
+    ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let b = shape[0];
         let l = shape[1];
@@ -209,10 +275,10 @@ impl Attention {
         self.o_proj.forward(&gated)
     }
 
-    pub fn forward_batched_decode(
+    pub(crate) fn forward_batched_decode<C: LagunaLayerCache>(
         &self,
         x: &MlxArray,
-        caches: &mut [&mut LagunaCache],
+        caches: &mut [&mut C],
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let b = shape[0];
@@ -859,7 +925,11 @@ pub struct DecoderLayer {
 }
 
 impl DecoderLayer {
-    pub fn forward(&self, x: &MlxArray, cache: &mut LagunaCache) -> UniquePtr<MlxArray> {
+    pub(crate) fn forward<C: LagunaLayerCache>(
+        &self,
+        x: &MlxArray,
+        cache: &mut C,
+    ) -> UniquePtr<MlxArray> {
         let normed = self.input_layernorm.forward(x);
         let attn_out = self.self_attn.forward(&normed, cache);
         let h = mlxcel_core::add(x, &attn_out);
@@ -868,10 +938,10 @@ impl DecoderLayer {
         mlxcel_core::add(&h, &mlp_out)
     }
 
-    pub fn forward_batched_decode(
+    pub(crate) fn forward_batched_decode<C: LagunaLayerCache>(
         &self,
         x: &MlxArray,
-        caches: &mut [&mut LagunaCache],
+        caches: &mut [&mut C],
     ) -> UniquePtr<MlxArray> {
         let normed = self.input_layernorm.forward(x);
         let attn_out = self.self_attn.forward_batched_decode(&normed, caches);

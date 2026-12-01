@@ -820,6 +820,8 @@ pub struct SamplingParams {
     pub repetition_context_size: Option<usize>,
     /// Logit bias for specific tokens
     pub logit_bias: Option<HashMap<String, f32>>,
+    /// Override the server-wide `--ignore-eos` setting for this request.
+    pub ignore_eos: Option<bool>,
     /// Stop sequences
     #[serde(deserialize_with = "deserialize_optional_stop")]
     pub stop: Option<Vec<String>>,
