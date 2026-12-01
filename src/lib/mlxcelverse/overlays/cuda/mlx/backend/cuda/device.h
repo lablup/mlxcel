@@ -18,7 +18,8 @@
 
 namespace mlx::core::cu {
 
-// Exclude synchronizing cuBLASLt teardown from active stream captures (#3574).
+// Exclude synchronizing cuBLASLt, cuDNN and cuSOLVER handle teardown from
+// active stream captures (#3574).
 std::shared_mutex& capture_lifetime_mutex();
 
 // Compute a key and updatability flag for a CUDA graph by walking its nodes.
