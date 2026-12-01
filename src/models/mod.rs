@@ -159,6 +159,7 @@ pub mod afmoe;
 pub mod apertus;
 pub mod arcee;
 pub mod baichuan;
+pub mod bailing_hybrid;
 pub mod bailing_moe;
 pub mod bailing_moe_linear;
 pub mod bert;
@@ -209,6 +210,7 @@ pub mod flint;
 mod flint_config;
 mod flint_sanitize;
 pub mod florence2;
+pub mod gear;
 pub mod gemma;
 pub mod gemma2;
 pub mod gemma3;
@@ -263,6 +265,7 @@ pub mod lfm2;
 pub mod lfm2_embedding;
 pub mod lfm3;
 pub mod lfm3_audio;
+pub mod lfm3_omni;
 pub mod lille_130m;
 pub mod limite;
 pub(crate) mod limite_layers;
@@ -393,6 +396,7 @@ pub use afmoe::AfmoeModel;
 pub use apertus::ApertusModel;
 pub use arcee::ArceeModel;
 pub use baichuan::BaichuanModel;
+pub use bailing_hybrid::BailingHybridModel;
 pub use bailing_moe::BailingMoeModel;
 pub use bailing_moe_linear::BailingMoeLinearModel;
 pub use bitnet::BitNetModel;
@@ -437,6 +441,7 @@ pub use florence2::{
     Florence2RunOutput, Florence2SeqCache, Florence2Task, Florence2TaskResult, Florence2TextConfig,
     Florence2TextModel, Florence2VisionConfig, Florence2VlmModel, florence2_loc_token_id,
 };
+pub use gear::GearModel;
 pub use gemma::GemmaModel;
 pub use gemma2::Gemma2Model;
 pub use gemma3::{Gemma3Model, Gemma3Wrapper};
@@ -473,6 +478,7 @@ pub use laguna::{LagunaModel, LagunaWrapper};
 pub use lfm2::Lfm2Model;
 pub use lfm3::Lfm3Model;
 pub use lfm3_audio::{Lfm3AudioConfig, Lfm3AudioModel};
+pub use lfm3_omni::{Lfm3OmniConfig, Lfm3OmniModel};
 pub use lille_130m::Lille130mModel;
 pub use limite::{LimiteModel, LimiteWrapper};
 pub use llada2_moe::Llada2MoeModel;
@@ -716,6 +722,8 @@ pub enum ModelType {
     DeepSeekV4,
     /// DeepSeek-V4.1 (non-overlapping compressor, decoupled indexer, engram).
     DeepSeekV41,
+    /// DeepSeek-V4.1 with the vision tower (ViT + space-to-depth Aligner).
+    DeepSeekV41VLM,
     /// Xing4.0 (DeepSeek-V3 MLA + MoE inside a manifold hyper-connection stream).
     Xing40,
     /// rednote dots.llm1 (DeepSeek-V3-style MoE without MLA).
@@ -755,6 +763,11 @@ pub enum ModelType {
     /// same MoE block interleaved with gated-linear-attention layers whose decay
     /// is a fixed ALiBi schedule.
     BailingMoeLinear,
+    /// Ant Group Ling-2.6-flash (`bailing_hybrid`): GLA linear attention
+    /// interleaved with absorbed MLA every `layer_group_size`-th layer, a
+    /// float32 GLA state and a `-inf` group-limited router mask. Ling-3.x
+    /// shares the `model_type` but is a different architecture and is refused.
+    BailingHybrid,
 
     /// Arcee AFMoE (`afmoe`, the Trinity family): hybrid sliding/full
     /// attention with NoPE global layers, a sigmoid attention gate,
@@ -849,8 +862,14 @@ pub enum ModelType {
     Lfm3VL, // LFM3-VL (lfm3_vl): LFM3 text backbone + conv/attention vision tower
     /// LFM3-Audio: LFM3 backbone + log-mel encoder + MaskGIT depth decoder.
     Lfm3Audio,
+    /// LFM3-Omni: LFM3-Audio plus the LFM3-VL vision tower and projector.
+    Lfm3Omni,
     Lfm2Moe,
     Lfm2VL, // LFM2-VL (lfm2_vl): packed-patch SigLIP2 ViT + LFM2 hybrid text
+
+    /// Gear (`gear`): Gemma-style decoder mixing full attention, sliding
+    /// attention and a gated short-convolution mixer.
+    Gear,
 
     // Thinking Machines Inkling text and HMLP vision-language model
     Inkling,
@@ -974,6 +993,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::DeepSeekOcr2VLM,
     ModelType::UnlimitedOcrVLM,
     ModelType::DeepSeekVL2,
+    ModelType::DeepSeekV41VLM,
     ModelType::LlavaBunnyVLM,
     ModelType::FastVLM,
     ModelType::Ernie45MoeVLM,
@@ -1069,6 +1089,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::MiMoV2VLM,
     ModelType::BailingMoe,
     ModelType::BailingMoeLinear,
+    ModelType::BailingHybrid,
     ModelType::Afmoe,
     ModelType::Arcee,
     ModelType::Klear,
@@ -1132,8 +1153,11 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Lfm3,
     ModelType::Lfm3VL,
     ModelType::Lfm3Audio,
+    ModelType::Lfm3Omni,
     ModelType::Lfm2Moe,
     ModelType::Lfm2VL,
+    // Gear (conv mixer + sliding/full attention hybrid)
+    ModelType::Gear,
     ModelType::Inkling,
     ModelType::InklingVLM,
     ModelType::Inkling2VLM,
@@ -1310,6 +1334,7 @@ impl ModelType {
             ModelType::HyV4 => ("Hy4", "Tencent"),
             ModelType::DeepSeekV4 => ("DeepSeek v4", "DeepSeek"),
             ModelType::DeepSeekV41 => ("DeepSeek v4.1", "DeepSeek"),
+            ModelType::DeepSeekV41VLM => ("DeepSeek-V4.1 VLM", "DeepSeek VLM"),
             ModelType::Xing40 => (
                 "Xing4.0 (DeepSeek-V3 MoE, hyper-connection stream)",
                 "DeepSeek",
@@ -1349,6 +1374,10 @@ impl ModelType {
             ModelType::Spark25 => ("Spark-X2.5 (sliding + full hybrid, per-head gate)", "Spark"),
             ModelType::BailingMoeLinear => (
                 "Ling / Ring linear-attention MoE (GLA + full attention hybrid)",
+                "Bailing",
+            ),
+            ModelType::BailingHybrid => (
+                "Ling-2.6-flash hybrid (GLA + MLA interleave, group-limited MoE)",
                 "Bailing",
             ),
 
@@ -1446,7 +1475,12 @@ impl ModelType {
                 "LFM3-Audio (log-mel encoder + MaskGIT depth decoder + Liquid codec)",
                 "Liquid",
             ),
+            ModelType::Lfm3Omni => (
+                "LFM3-Omni (LFM3-VL vision tower + LFM3-Audio speech in, text or speech out)",
+                "Liquid",
+            ),
             ModelType::Lfm2Moe => ("LFM2-MoE (sigmoid-gated experts)", "Liquid"),
+            ModelType::Gear => ("Gear (conv mixer + sliding/full attention hybrid)", "Gear"),
             ModelType::Lfm2VL => ("LFM2-VL (packed-patch ViT + LFM2 hybrid text)", "Liquid"),
             ModelType::Inkling => (
                 "Inkling (relative-bias attention + shared-expert MoE)",
@@ -1814,6 +1848,7 @@ mod metadata_tests {
             HyV4,
             DeepSeekV4,
             DeepSeekV41,
+            DeepSeekV41VLM,
             Xing40,
             Dots1,
             Cohere,
@@ -1835,6 +1870,7 @@ mod metadata_tests {
             MiMoV2VLM,
             BailingMoe,
             BailingMoeLinear,
+            BailingHybrid,
             Afmoe,
             Arcee,
             Klear,
@@ -1887,8 +1923,10 @@ mod metadata_tests {
             Lfm3,
             Lfm3VL,
             Lfm3Audio,
+            Lfm3Omni,
             Lfm2Moe,
             Lfm2VL,
+            Gear,
             Inkling,
             InklingVLM,
             Inkling2VLM,
@@ -2012,6 +2050,9 @@ mod metadata_tests {
 #[path = "detection_tests.rs"]
 mod detection_tests;
 #[cfg(test)]
+#[path = "gear_tests.rs"]
+mod gear_tests;
+#[cfg(test)]
 #[path = "inkling_detection_tests.rs"]
 mod inkling_detection_tests;
 #[cfg(test)]
@@ -2055,6 +2096,10 @@ mod qwen_vl_position_tests;
 #[cfg(test)]
 #[path = "qwen3_5_tests.rs"]
 pub(crate) mod qwen3_5_tests;
+
+#[cfg(test)]
+#[path = "prism_hadamard_tests.rs"]
+mod prism_hadamard_tests;
 
 #[cfg(test)]
 #[path = "qwen3_5_mtp_yarn_tests.rs"]

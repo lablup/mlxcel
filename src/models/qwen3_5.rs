@@ -2617,6 +2617,28 @@ impl Qwen35Model {
             Some(model_dir),
         )?;
 
+        // A Prism Hadamard pack declares its rotated-module manifest at the top
+        // level. Parse and validate it before the text config so the pack's
+        // tied output is reflected in the parsed config, and so the staged
+        // scope covers exactly the model construction below.
+        let hadamard = mlxcel_core::hadamard::manifest_from_config(&v)?;
+        if hadamard.is_some() {
+            let tied_output = v.get("tied_output").and_then(|value| value.as_bool()) == Some(true);
+            let object = text_config_val
+                .as_object_mut()
+                .ok_or_else(|| "config.json text_config must be an object".to_string())?;
+            if tied_output {
+                object.insert(
+                    "tie_word_embeddings".to_string(),
+                    serde_json::Value::Bool(true),
+                );
+            } else if !object.contains_key("tie_word_embeddings")
+                && let Some(tie) = v.get("tie_word_embeddings")
+            {
+                object.insert("tie_word_embeddings".to_string(), tie.clone());
+            }
+        }
+
         let config: Qwen35Config = serde_json::from_value(text_config_val)
             .map_err(|e| format!("Failed to parse config: {}", e))?;
         config.validate_supported().map_err(|e| e.to_string())?;
@@ -2654,14 +2676,26 @@ impl Qwen35Model {
         let weights = sanitize_moe_weights(weights, &config)?;
 
         tracing::info!("[Qwen3.5] Building model...");
-        let model = Self::from_weights_impl(&weights, &config, backbone.is_some())?;
+        let model =
+            Self::from_weights_impl(&weights, &config, backbone.is_some(), hadamard.as_ref())?;
 
         tracing::info!("[Qwen3.5] Model loaded successfully");
         Ok((model, config))
     }
 
     pub fn from_weights(weights: &WeightMap, config: &Qwen35Config) -> Result<Self, String> {
-        Self::from_weights_impl(weights, config, false)
+        Self::from_weights_impl(weights, config, false, None)
+    }
+
+    /// [`Self::from_weights`] for a Prism Hadamard pack: stages `hadamard` so
+    /// every packed projection and embedding claims its rotation while the
+    /// model is built, then fails the load if any manifest path went unclaimed.
+    pub(crate) fn from_weights_with_hadamard(
+        weights: &WeightMap,
+        config: &Qwen35Config,
+        hadamard: Option<&mlxcel_core::hadamard::HadamardManifest>,
+    ) -> Result<Self, String> {
+        Self::from_weights_impl(weights, config, false, hadamard)
     }
 
     /// [`Self::from_weights`]; `allow_missing_head` accepts a head-free
@@ -2672,11 +2706,16 @@ impl Qwen35Model {
         weights: &WeightMap,
         config: &Qwen35Config,
         allow_missing_head: bool,
+        hadamard: Option<&mlxcel_core::hadamard::HadamardManifest>,
     ) -> Result<Self, String> {
         let group_size = config.group_size();
         let bits = config.bits();
         let qn_config = config.to_qwen3next_config();
         let yarn = config.yarn()?;
+
+        // Stage the pack manifest for exactly this construction. The scope is
+        // popped by `finish` below, or by `Drop` when any `?` returns early.
+        let hadamard_scope = hadamard.map(mlxcel_core::hadamard::stage);
 
         let embed_tokens =
             UnifiedEmbedding::from_weights(weights, "model.embed_tokens", group_size, bits)?;
@@ -2718,6 +2757,10 @@ impl Qwen35Model {
                 }
             })
             .collect();
+
+        if let Some(scope) = hadamard_scope {
+            scope.finish()?;
+        }
 
         Ok(Self {
             embed_tokens,
@@ -4090,6 +4133,15 @@ impl Qwen35StageModel {
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
         let v: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
+        // A pipeline stage sees a subset of the layers, so a rotated pack's
+        // manifest can never be fully claimed and the signs are not split per
+        // stage. Reject rather than decode in the wrong basis.
+        if mlxcel_core::hadamard::manifest_from_config(&v)?.is_some() {
+            return Err(
+                "prism_hadamard_qwen35 packs are not supported by pipeline-parallel stages"
+                    .to_string(),
+            );
+        }
 
         let mut text_config_val = if let Some(tc) = v.get("text_config") {
             tc.clone()

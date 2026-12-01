@@ -58,14 +58,19 @@ fn expect_dims(
 
 fn linear_dims(l: &UnifiedLinear) -> Option<(i64, i64)> {
     match l {
-        UnifiedLinear::Quantized { weight, .. } => logical_dims(&weight.weight, Some(weight.bits)),
+        UnifiedLinear::Quantized { weight, .. }
+        | UnifiedLinear::HadamardQuantized { weight, .. } => {
+            logical_dims(&weight.weight, Some(weight.bits))
+        }
         UnifiedLinear::Regular(lin) => logical_dims(&lin.weight, None),
     }
 }
 
 fn embedding_dims(e: &UnifiedEmbedding) -> Option<(i64, i64)> {
     match e {
-        UnifiedEmbedding::Quantized(q) => logical_dims(&q.weight, Some(q.bits)),
+        UnifiedEmbedding::Quantized(q) | UnifiedEmbedding::HadamardQuantized { table: q, .. } => {
+            logical_dims(&q.weight, Some(q.bits))
+        }
         UnifiedEmbedding::Regular(r) => logical_dims(&r.weight, None),
     }
 }

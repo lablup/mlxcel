@@ -136,7 +136,31 @@ pub(crate) fn try_load_special_model_from_weights(
     Ok(Some(match kind {
         SpecialWeightLoaderKind::Qwen35 => {
             let value: serde_json::Value = super::parse_model_config(config_str)?;
-            let text_config = qwen35_text_config(&value)?;
+            let mut text_config = qwen35_text_config(&value)?;
+            // A Prism Hadamard pack declares its rotated-module manifest at the
+            // top level. Parse it before the text config so the pack's tied
+            // output is reflected in the parsed config, and hand it to the
+            // model constructor so adapter loads rotate and unclaimed paths
+            // fail here instead of decoding in the wrong basis.
+            let hadamard = mlxcel_core::hadamard::manifest_from_config(&value)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            if hadamard.is_some() {
+                let tied_output =
+                    value.get("tied_output").and_then(|flag| flag.as_bool()) == Some(true);
+                let object = text_config.as_object_mut().ok_or_else(|| {
+                    anyhow::anyhow!("Qwen3.5 Prism pack text config must be a JSON object")
+                })?;
+                if tied_output {
+                    object.insert(
+                        "tie_word_embeddings".to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                } else if !object.contains_key("tie_word_embeddings")
+                    && let Some(tie) = value.get("tie_word_embeddings")
+                {
+                    object.insert("tie_word_embeddings".to_string(), tie.clone());
+                }
+            }
             let args: models::qwen3_5::Qwen35Config = serde_json::from_value(text_config)
                 .map_err(|err| anyhow::anyhow!("Failed to parse config: {}", err))?;
             args.validate_supported()?;
@@ -147,8 +171,9 @@ pub(crate) fn try_load_special_model_from_weights(
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
             let owned = models::qwen3_5::sanitize_moe_weights(owned, &args)
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
-            let model = models::Qwen35Model::from_weights(&owned, &args)
-                .map_err(|err| anyhow::anyhow!("{}", err))?;
+            let model =
+                models::Qwen35Model::from_weights_with_hadamard(&owned, &args, hadamard.as_ref())
+                    .map_err(|err| anyhow::anyhow!("{}", err))?;
             if model_type == ModelType::Qwen35Moe {
                 LoadedModel::Qwen35Moe(model)
             } else {

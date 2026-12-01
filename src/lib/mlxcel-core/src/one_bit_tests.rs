@@ -333,6 +333,9 @@ fn unified_linear_routes_one_bit() {
             assert_eq!(weight.mode, "affine");
             assert!(weight.is_one_bit());
         }
+        UnifiedLinear::HadamardQuantized { .. } => {
+            panic!("a 1-bit triple cannot load as a rotated Hadamard plane")
+        }
         UnifiedLinear::Regular(_) => panic!("1-bit triple loaded as a dense linear"),
     }
     // Fused consumers must not see the packed weight.

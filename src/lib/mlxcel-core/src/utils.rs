@@ -104,7 +104,8 @@ pub const STATE_TAIL_EAGER_MIN_ROWS: i32 = 256;
 /// Used by: Qwen 3.5, Qwen3-Next, Qwen4-Exp (gated-delta and PLE), Mamba,
 /// Mamba2, FalconH1, GraniteMoeHybrid, Plamo2, NemotronH, Jamba, Lfm2 (and its
 /// speculative path), KimiLinear, KimiK3 and RaonRda (short conv), RecurrentGemma,
-/// Inkling (short conv), Z1T (AFT-conv window)
+/// Inkling (short conv), Z1T (AFT-conv window), and Gear's conv mixer (two
+/// depthwise conv tails per conv_mixer layer).
 pub fn materialized_state_tail(x: &MlxArray, n_keep: i32) -> UniquePtr<MlxArray> {
     materialized_axis_tail(x, 1, n_keep)
 }
@@ -138,7 +139,8 @@ pub fn materialized_axis_tail(x: &MlxArray, axis: usize, n_keep: i32) -> UniqueP
 ///
 /// Used by: Mamba2, FalconH1, GraniteMoeHybrid (SSM final state), the
 /// gated-delta chunked scan (Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear,
-/// KimiK3), BailingMoeLinear (GLA state), and the conv-state sites that keep a
+/// KimiK3), BailingMoeLinear and Bailing Hybrid (GLA state), and the
+/// conv-state sites that keep a
 /// per-row or non-axis-1 tail: Baichuan, Inkling batched, TP Qwen3.5 rows
 /// (`tensor_parallel/llama_runtime.rs`), Z1T (AFT-conv running pool sums),
 /// and the chunked SSD scan (`ssd_scan.rs`).
@@ -346,13 +348,14 @@ impl PrefillAttention {
 ///
 /// Used by: Qwen 3.5 (single model and tensor-parallel runtime), Qwen3-Next
 /// (single model and pipeline stage), GraniteMoeHybrid, Qwen2-VL, Qwen3-VL,
-/// Qwen3-VL-MoE (#3051); FalconH1, Plamo2, Lfm2, BailingMoeLinear, Llama4,
+/// Qwen3-VL-MoE (#3051); FalconH1, Plamo2, Lfm2, BailingMoeLinear, Bailing
+/// Hybrid, Llama4,
 /// Mistral4, MiniCPM3, NemotronNas, GLM4V, GLM4V-MoE, HunyuanVL, PaddleOcrVL,
 /// Ernie4.5MoeVL, and the global layers of Cohere2MoE, CohereCompass, Olmo3,
 /// Ministral3, Exaone4, ExaoneMoe, Mellum, Step3P5, AFMoE and Gemma3n
 /// (#3072); GptOss, FalconOcr and the sink full layers of MiMoV2 (#3098);
 /// the NoPE global layers of Limite (#2360); the full layers of Plamo3 (#2374)
-/// and Spark-X2.5 (#2372).
+/// and Spark-X2.5 (#2372); and Gear's full-attention layers (#2376).
 pub fn prefill_causal_mask(
     seq_len: i32,
     offset: i32,
@@ -435,7 +438,7 @@ pub enum SlidingPrefillKeys {
 /// ExaoneMoe, Mellum, Step3P5, AFMoE, Gemma3n; GptOss, MiMoV2 and an all-local
 /// DeepSeekV4 stack (#3098); Limite, whose window is `sliding_window + 1`
 /// (#2360); Spark-X2.5, whose window is `sliding_window`
-/// (#2372).
+/// (#2372); and Gear's sliding-attention layers (#2376).
 pub fn prefill_sliding_window_mask(
     seq_len: i32,
     prior: i32,
@@ -1527,7 +1530,8 @@ pub fn gelu_approx(x: &MlxArray) -> UniquePtr<MlxArray> {
 /// the input dtype as MLX does. Built on the C++ `gelu_tanh_approx` helper the
 /// fused Gemma GeGLU kernels use (the cube is `x * x * x`, never `power`).
 ///
-/// Used by: [`GeluActivation::Tanh`], `GptJ` (`src/models/gptj.rs`).
+/// Used by: [`GeluActivation::Tanh`], `GptJ` (`src/models/gptj.rs`) and the
+/// Gear MLP (`src/models/gear.rs`).
 #[inline]
 pub fn gelu_tanh(x: &MlxArray) -> UniquePtr<MlxArray> {
     ffi::gelu_tanh(x)

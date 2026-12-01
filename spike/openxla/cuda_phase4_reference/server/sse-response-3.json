@@ -1,0 +1,649 @@
+{
+  "request": 3,
+  "mode": "sse",
+  "started": 1796125809.986712,
+  "ended": 1796125814.575192,
+  "body": {
+    "choices": [
+      {
+        "text": " Rome.\nThe capital of France is Paris.\nThe capital of Spain is Madrid.\nThe capital of the United States is Washington, D.C.\nThe capital of the United Kingdom is London",
+        "finish_reason": "length"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 5,
+      "completion_tokens": 40,
+      "total_tokens": 45
+    },
+    "sse_events": [
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125811,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Rome",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125811,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ".",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125811,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "\n",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "The",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " capital",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " of",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " France",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " is",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Paris",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ".",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "\n",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "The",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " capital",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " of",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Spain",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " is",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Madrid",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ".",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "\n",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "The",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " capital",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " of",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " the",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " United",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " States",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " is",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Washington",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ",",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " D",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ".C",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ".",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "\n",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "The",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " capital",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " of",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " the",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " United",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Kingdom",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " is",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " London",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "",
+            "finish_reason": "length",
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-ad7d7862-9ff1-4e23-87d0-d0da4ebd3272",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [],
+        "usage": {
+          "prompt_tokens": 5,
+          "completion_tokens": 40,
+          "total_tokens": 45
+        }
+      }
+    ]
+  }
+}

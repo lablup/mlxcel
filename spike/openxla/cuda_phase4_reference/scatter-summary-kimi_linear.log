@@ -1,0 +1,6 @@
+scatter audit of /home/inureyes/Development/mlxcel/spike/openxla/cuda_phase4_reference/scatter-dump-kimi_linear: 474 dispatch files
+  decode-c256: 51 files, 0 with iree_linalg_ext.scatter
+  decode_ragged_logits_b4-c256: 75 files, 0 with iree_linalg_ext.scatter
+  prefill-c256: 174 files, 0 with iree_linalg_ext.scatter
+  prefill_logits-c256: 174 files, 0 with iree_linalg_ext.scatter
+RESULT: PASS (no scatter)

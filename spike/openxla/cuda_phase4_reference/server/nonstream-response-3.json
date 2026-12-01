@@ -1,0 +1,26 @@
+{
+  "request": 3,
+  "mode": "nonstream",
+  "started": 1796125805.5716324,
+  "ended": 1796125809.9828327,
+  "body": {
+    "id": "cmpl-af077aab-e356-4d75-9d6b-769ccfe97410",
+    "object": "text_completion",
+    "created": 1796125809,
+    "model": "qwen3.5-0.8b",
+    "system_fingerprint": null,
+    "choices": [
+      {
+        "index": 0,
+        "text": " Rome.\nThe capital of France is Paris.\nThe capital of Spain is Madrid.\nThe capital of the United States is Washington, D.C.\nThe capital of the United Kingdom is London",
+        "finish_reason": "length",
+        "logprobs": null
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 5,
+      "completion_tokens": 40,
+      "total_tokens": 45
+    }
+  }
+}

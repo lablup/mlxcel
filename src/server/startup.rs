@@ -1375,7 +1375,7 @@ pub(crate) fn detect_model_media_support(model_path: &Path) -> ModelMediaSupport
     // into a single token stream, which today is only the encoder-free Gemma 4
     // Unified model (issue #1349). Mirror `LoadedModel::supports_video_with_audio`
     // when another family gains it.
-    let video_with_audio = matches!(model_type, ModelType::Gemma4Unified);
+    let video_with_audio = matches!(model_type, ModelType::Gemma4Unified | ModelType::Lfm3Omni);
 
     // Every other checkpoint with a vision tower answers a `video_url` block by
     // decoding the clip and sending the sampled frames as ordered images
@@ -4648,9 +4648,9 @@ async fn serve_with_side_model_workers(
                     }
                 }
             }
-            Ok(crate::models::ModelType::Lfm3Audio) => {
+            Ok(crate::models::ModelType::Lfm3Audio) | Ok(crate::models::ModelType::Lfm3Omni) => {
                 tracing::info!(
-                    "Detected LFM3-Audio checkpoint; loading audio model for \
+                    "Detected LFM3-Audio/Omni checkpoint; loading audio model for \
                      /v1/audio/transcriptions and /v1/audio/speech"
                 );
                 match crate::server::lfm3_audio_provider::Lfm3AudioProvider::load(
@@ -4660,7 +4660,7 @@ async fn serve_with_side_model_workers(
                 ) {
                     Ok(provider) => Some(Arc::new(provider)),
                     Err(err) => {
-                        tracing::error!("Failed to load LFM3-Audio speech model: {err}");
+                        tracing::error!("Failed to load LFM3 speech model: {err}");
                         None
                     }
                 }

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::sanitize_weights;
+use super::sanitize_weights_with_mode;
 use crate::models::deepseek_v41::ModelArgs;
 use mlxcel_core::utils::array_to_vec_f32;
 use mlxcel_core::weights::WeightMap;
@@ -219,6 +220,28 @@ fn dropped_vision_and_mtp_keys_never_reach_the_text_model() {
         assert!(!key.starts_with("mtp."), "{key}");
         assert!(!key.starts_with("language_model."), "{key}");
     }
+}
+
+/// The VLM path keeps the tower, aligner and span markers, and renames the
+/// image-only router bias to the canonical gate name. MTP still never loads.
+#[test]
+fn vision_mode_keeps_the_tower_aligner_markers_and_image_router_bias() {
+    let args = toy_args();
+    let mut map = vlm_map();
+    ones(&mut map, "language_model.layers.0.ffn.gate.bias_vl", &[2]);
+    let sanitized = sanitize_weights_with_mode(&map, &args, true).expect("vision sanitize");
+    assert!(sanitized.contains_key("vision.tower.weight"));
+    assert!(sanitized.contains_key("aligner.proj.weight"));
+    assert!(sanitized.contains_key("image_newline"));
+    assert!(
+        sanitized.contains_key("model.layers.0.mlp.gate.e_score_correction_bias_vl"),
+        "image router bias must reach the gate"
+    );
+    assert!(!sanitized.keys().any(|key| key.starts_with("mtp.")));
+    // Text-only sanitization still drops the same keys it always did.
+    let text = sanitize_weights(&map, &args).expect("text sanitize");
+    assert!(!text.contains_key("vision.tower.weight"));
+    assert!(!text.contains_key("model.layers.0.mlp.gate.e_score_correction_bias_vl"));
 }
 
 #[test]

@@ -1845,6 +1845,20 @@ pub(crate) fn prepare_request_vlm_embeddings(
     // any media byte is fetched.
     if !videos.is_empty() {
         if !audio.is_empty() {
+            // LFM3-Omni scatters a separately supplied clip alongside the video
+            // frames (issue #3216); Gemma 4 Unified merges both through its own
+            // path. Every other family refuses the combination.
+            if let LoadedModel::Lfm3Omni(omni) = model {
+                return prepare_lfm3_omni_embeddings(
+                    omni,
+                    tokenizer,
+                    prompt_tokens,
+                    images,
+                    videos,
+                    audio,
+                    video_knobs,
+                );
+            }
             let unified = match model {
                 LoadedModel::Gemma4Unified(unified) if model.supports_video_with_audio() => unified,
                 _ => {
@@ -1952,6 +1966,20 @@ pub(crate) fn prepare_request_vlm_embeddings(
             end_of_turn_token_id,
         )? {
             return Ok(Some(embeddings));
+        }
+        // LFM3-Omni: images, one clip and (through the video branch) clips in
+        // one prompt. This arm covers audio-only and image+audio; the video
+        // branches call the same preparation helper (issue #3216).
+        if let LoadedModel::Lfm3Omni(omni) = model {
+            return prepare_lfm3_omni_embeddings(
+                omni,
+                tokenizer,
+                prompt_tokens,
+                images,
+                &[],
+                audio,
+                video_knobs,
+            );
         }
         // LFM3-Audio: the clip is expanded into the `<|audio|>` run of the
         // rendered user turn and the projected encoder rows replace those
@@ -3388,6 +3416,20 @@ fn prepare_request_video_embeddings(
         return prepare_kimi_vl_video_embeddings(kimi, prompt_tokens, images, videos, video_knobs);
     }
 
+    // LFM3-Omni: the same collection of the LFM3-VL video path plus optional
+    // image frames and speech, and the Omni index-sum timestamps (issue #3216).
+    if let LoadedModel::Lfm3Omni(omni) = model {
+        return prepare_lfm3_omni_embeddings(
+            omni,
+            tokenizer,
+            prompt_tokens,
+            images,
+            videos,
+            &[],
+            video_knobs,
+        );
+    }
+
     // LFM3-VL: pre-sampled frames with the reference's own count rule and
     // per-temporal-group timestamp markers (issue #3208).
     if let LoadedModel::Lfm3VL(lfm3) = model {
@@ -4054,6 +4096,209 @@ fn prepare_lfm3_vl_video_embeddings(
     let input_ids = mlxcel_core::from_slice_i32(prompt_tokens, &[1, prompt_tokens.len() as i32]);
     let embeddings = model
         .get_input_embeddings(&input_ids, image_pixels.as_ref(), Some(&video_pixels))
+        .map_err(anyhow::Error::msg)?;
+    Ok(Some(embeddings))
+}
+
+/// Prepare an LFM3-Omni request that may carry images, `video_url` clips and one
+/// `input_audio` clip in the same prompt (issue #3216).
+///
+/// Every placeholder gets exactly one vision span pair first
+/// ([`wrap_media_tokens`]), then the image runs expand, then the video runs (one
+/// timestamped block per temporal group with the Omni index-sum rule), then the
+/// speech placeholders expand. The single embedding pass scatters images, videos
+/// and projected speech in that order, matching the reference model's
+/// `get_input_embeddings`.
+///
+/// [`wrap_media_tokens`]: crate::vision::processors::lfm3_omni::wrap_media_tokens
+#[allow(clippy::too_many_arguments)]
+fn prepare_lfm3_omni_embeddings(
+    omni: &crate::models::Lfm3OmniModel,
+    tokenizer: &MlxcelTokenizer,
+    prompt_tokens: &mut Vec<i32>,
+    images: &[Vec<u8>],
+    videos: &[crate::server::media::ResolvedVideo],
+    audio_data: &[Vec<u8>],
+    video_knobs: crate::multimodal::video::VideoFrameKnobs,
+) -> Result<Option<InputEmbeddings>> {
+    use crate::multimodal::video;
+    use crate::vision::processors::lfm3_omni as omni_processor;
+    use crate::vision::processors::lfm3_vl::{Lfm3VlProcessor, sample_frame_indices};
+
+    if audio_data.len() > 1 {
+        anyhow::bail!("LFM3-Omni accepts one audio clip per prompt");
+    }
+
+    // Every placeholder inside exactly one span pair. The chat template already
+    // wraps, so this is normally a no-op; a raw prompt gains the pair here.
+    *prompt_tokens = omni_processor::wrap_media_tokens(
+        std::mem::take(prompt_tokens),
+        omni.vision_start_token_id(),
+        omni.vision_end_token_id(),
+        &[
+            omni.image_token_id(),
+            omni.video_token_id(),
+            omni.config.audio.audio_token_id,
+        ],
+    );
+
+    // Images first, then videos, exactly like the reference merge order.
+    let image_pixels = if images.is_empty() {
+        None
+    } else {
+        let decoded = decode_request_images(images)?;
+        let (pixel_values, grid_thw) = omni
+            .processor
+            .preprocess_images(&decoded)
+            .map_err(anyhow::Error::msg)?;
+        crate::multimodal::lfm3_vl_prompt::expand_lfm3_vl_image_tokens(
+            prompt_tokens,
+            omni.image_token_id(),
+            &grid_thw,
+            omni.spatial_merge_size(),
+        )?;
+        Some(crate::vision::lfm3_vl::Lfm3VlPixels {
+            pixel_values,
+            grid_thw,
+        })
+    };
+
+    let video_pixels = if videos.is_empty() {
+        None
+    } else {
+        if !video::ffmpeg_available() {
+            return Err(anyhow!(
+                "Video input requires `ffmpeg` on PATH. Install ffmpeg (e.g. `brew install ffmpeg` \
+                 on macOS or `apt install ffmpeg` on Linux) and retry."
+            ));
+        }
+        let vl_config = omni.processor.vl().video_config();
+        let limits = video::VideoLimits::from_env();
+        let min_frames = video_knobs
+            .min_frames
+            .unwrap_or(vl_config.min_frames)
+            .max(vl_config.min_frames);
+        let count_override = video_knobs.num_frames;
+        let mut sampled = Vec::with_capacity(videos.len());
+        for resolved in videos.iter() {
+            let target_fps = resolved.fps.unwrap_or(vl_config.fps);
+            let canonical = resolved.source.canonical_path().to_path_buf();
+            let sampler = |total: usize, source_fps: f64| {
+                let result = match count_override {
+                    Some(count) => Lfm3VlProcessor::sampled_indices_for_count(
+                        total,
+                        count,
+                        min_frames,
+                        vl_config.max_frames,
+                    ),
+                    None => sample_frame_indices(
+                        total,
+                        source_fps,
+                        target_fps,
+                        min_frames,
+                        vl_config.max_frames,
+                    ),
+                };
+                result.map_err(|message| video::VideoError::Extract {
+                    path: canonical.clone(),
+                    message,
+                })
+            };
+            let clip = video::load_video_source_frames_at_with_fps(
+                &resolved.source,
+                &limits,
+                None,
+                sampler,
+            )
+            .map_err(|error| {
+                anyhow!(
+                    "Failed to load LFM3-Omni video {:?}: {}",
+                    resolved.source.canonical_path(),
+                    error
+                )
+            })?;
+            sampled.push(clip);
+        }
+        let temporal_patch_size = omni.processor.temporal_patch_size();
+        let timing: Vec<(Vec<usize>, f64)> = sampled
+            .iter()
+            .map(|clip| (clip.frame_indices.clone(), clip.source_fps))
+            .collect();
+        let frame_groups: Vec<Vec<image::DynamicImage>> =
+            sampled.into_iter().map(|clip| clip.frames).collect();
+        let (pixel_values, video_grids) = omni
+            .processor
+            .preprocess_videos(&frame_groups)
+            .map_err(anyhow::Error::msg)?;
+        let seconds: Vec<Vec<f64>> = timing
+            .iter()
+            .map(|(indices, fps)| omni_processor::group_seconds(indices, *fps, temporal_patch_size))
+            .collect();
+        let encode_text = |text: &str| -> Result<Vec<i32>> {
+            let ids = tokenizer.encode(text, false).map_err(|error| {
+                anyhow!("Failed to tokenize LFM3-Omni video timestamp: {error}")
+            })?;
+            Ok(ids.into_iter().map(|id| id as i32).collect())
+        };
+        crate::multimodal::lfm3_vl_prompt::expand_lfm3_vl_video_tokens(
+            prompt_tokens,
+            omni.video_token_id(),
+            omni.vision_start_token_id(),
+            omni.vision_end_token_id(),
+            omni.spatial_merge_size(),
+            &video_grids,
+            &seconds,
+            encode_text,
+        )?;
+        Some(crate::vision::lfm3_vl::Lfm3VlPixels {
+            pixel_values,
+            grid_thw: video_grids,
+        })
+    };
+
+    // One audio clip: log-mel features plus the `<|audio|>` run.
+    let media = if audio_data.is_empty() {
+        crate::audio::lfm3_audio::SlotMedia::default()
+    } else {
+        let (samples, sample_rate) =
+            crate::audio::feature_extractor::load_wav_from_bytes(&audio_data[0])
+                .map_err(|error| anyhow!("WAV decode failed: {error}"))?;
+        let samples = crate::audio::whisper_mel::resample_to_16k(&samples, sample_rate);
+        let (features, lengths, max_frames) =
+            crate::audio::lfm3_audio::features::extract_features(&[samples]);
+        let counts: Vec<usize> = lengths
+            .iter()
+            .map(|&frames| crate::audio::lfm3_audio::features::num_encoder_tokens(frames))
+            .collect();
+        *prompt_tokens = crate::audio::lfm3_audio::prompt::expand_audio(
+            prompt_tokens,
+            omni.config.audio.audio_token_id,
+            &counts,
+        )
+        .map_err(anyhow::Error::msg)?;
+        let features = mlxcel_core::from_slice_f32(
+            &features,
+            &[
+                1,
+                crate::audio::lfm3_audio::config::NUM_MEL_BINS as i32,
+                max_frames as i32,
+            ],
+        );
+        crate::audio::lfm3_audio::SlotMedia {
+            audio_features: Some(features),
+            feature_lengths: lengths,
+            audio_out_codes: None,
+        }
+    };
+
+    let input_ids = mlxcel_core::from_slice_i32(prompt_tokens, &[1, prompt_tokens.len() as i32]);
+    let embeddings = omni
+        .get_input_embeddings(
+            &input_ids,
+            image_pixels.as_ref(),
+            video_pixels.as_ref(),
+            &media,
+        )
         .map_err(anyhow::Error::msg)?;
     Ok(Some(embeddings))
 }

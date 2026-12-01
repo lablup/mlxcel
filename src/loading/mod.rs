@@ -98,7 +98,13 @@ pub(crate) use self::vlm::load_qwen3_vl;
 // LiquidAI d1 decisions (`src/decision/d1.rs`) run on the LFM2-VL stack
 // unchanged and only replace the head with an answer-slot readout.
 pub(crate) use self::vlm::load_lfm2_vl;
+pub(crate) use self::vlm::load_lfm3_omni;
 pub(crate) use self::vlm::load_lfm3_vl;
+// The LFM3-Omni model composes the LFM3-VL sanitize chain and d1 guard, and
+// its own loader reuses them (issue #3216).
+pub(crate) use self::vlm::{
+    is_lfm3_d1_config, sanitize_lfm3_vl_weights, validate_lfm3_vl_quantization,
+};
 // Clef decisions (`src/decision/clef.rs`) run on the Qwen3.5 VLM stack
 // unchanged and only add a joint schema head over its post-norm hidden.
 pub(crate) use self::vlm::load_qwen3_5_vlm;
@@ -425,6 +431,7 @@ fn try_load_vlm_model_from_dir(
         ModelType::DeepSeekOcr2VLM => Some(load_deepseekocr_2_vlm(model_path)?),
         ModelType::UnlimitedOcrVLM => Some(load_unlimited_ocr_vlm(model_path)?),
         ModelType::DeepSeekVL2 => Some(load_deepseek_vl2_vlm(model_path)?),
+        ModelType::DeepSeekV41VLM => Some(load_deepseek_v41_vlm(model_path)?),
         ModelType::FastVLM => Some(load_fastvlm_vlm(model_path)?),
         ModelType::Ernie45MoeVLM => Some(load_ernie4_5_moe_vlm(model_path)?),
         ModelType::HunyuanVLM => Some(load_hunyuan_vlm(model_path)?),
@@ -485,6 +492,7 @@ fn try_load_vlm_model_from_dir(
         ModelType::Idefics2 => Some(load_idefics2_vlm(model_path)?),
         ModelType::Lfm2VL => Some(load_lfm2_vl(model_path)?),
         ModelType::Lfm3VL => Some(load_lfm3_vl(model_path)?),
+        ModelType::Lfm3Omni => Some(load_lfm3_omni(model_path)?),
         ModelType::Plamo2VLM => Some(load_plamo2_vl(model_path)?),
         _ => None,
     })

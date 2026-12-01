@@ -17,6 +17,7 @@
 //! Provides the ImageProcessor trait and processor implementations.
 
 pub mod anyres;
+pub mod deepseek_v41;
 pub mod deepseek_vl2;
 pub mod deepseekocr;
 pub mod dots_ocr;
@@ -36,6 +37,7 @@ pub mod jina_vlm;
 pub mod kimi_k3;
 pub mod kimi_vl;
 pub mod lfm2_vl;
+pub mod lfm3_omni;
 pub mod lfm3_vl;
 pub mod locateanything;
 pub(crate) mod minicpm_ocr;

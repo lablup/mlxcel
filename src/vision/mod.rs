@@ -42,6 +42,7 @@ pub(crate) mod weights;
 
 // VLM model implementations
 pub mod cohere_compass;
+pub mod deepseek_v41_vl;
 pub mod deepseek_vl2;
 pub mod deepseekocr;
 pub mod deepseekocr_2;
@@ -125,6 +126,7 @@ pub mod youtu_vl;
 
 // Re-export VLM model types
 pub use cohere_compass::CohereCompassModel;
+pub use deepseek_v41_vl::DeepSeekV41VlModel;
 pub use deepseek_vl2::DeepSeekVl2VlModel;
 pub use deepseekocr::DeepSeekOcrVlModel;
 pub use deepseekocr_2::DeepSeekOcr2VlModel;

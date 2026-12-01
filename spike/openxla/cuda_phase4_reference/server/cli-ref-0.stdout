@@ -1,0 +1,11 @@
+Runtime device: CPU
+KV cache mode: fp16 (applied to 24 of 24 layers)
+Generating...
+The capital of France is Paris.
+The capital of France is Paris.
+The capital of France is Paris.
+The capital of France is Paris.
+The capital of France is Paris.
+The capital of France is
+
+[Generated 40 tokens in 1.25s = 32.09 tok/s]

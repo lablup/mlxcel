@@ -1,0 +1,1 @@
+{"inputs":"/home/inureyes/Development/mlxcel/spike/openxla/cuda_phase4_reference/delta-cuda/decode-per-channel/inputs","device":"cuda","kernel":"delta","gate":"per_channel","rows":1,"compile_seconds":0.391971486,"run_seconds":0.007655792}

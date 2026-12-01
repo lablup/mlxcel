@@ -1287,7 +1287,7 @@ fn a_normal_checkpoint_without_lm_head_still_fails_to_load() {
     assert!(!config.tie_word_embeddings);
     weights.remove("lm_head.weight");
     assert!(Qwen35Model::from_weights(&weights, &config).is_err());
-    assert!(Qwen35Model::from_weights_impl(&weights, &config, true).is_ok());
+    assert!(Qwen35Model::from_weights_impl(&weights, &config, true, None).is_ok());
 }
 
 #[test]

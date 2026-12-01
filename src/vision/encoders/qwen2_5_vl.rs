@@ -510,6 +510,10 @@ impl VisionMLP {
                 (weight.global_scale.as_ref(), bias.as_ref())
             }
             UnifiedLinear::Regular(linear) => (None, linear.bias.as_ref()),
+            // The matmul above already used `dequantized_weight()`, which
+            // inverse-rotates the rows, and a Hadamard plane carries neither a
+            // global scale nor a bias.
+            UnifiedLinear::HadamardQuantized { .. } => (None, None),
         };
         if let Some(global_scale) = global_scale {
             let global_scale = mlxcel_core::astype(global_scale, mlxcel_core::dtype::FLOAT32);

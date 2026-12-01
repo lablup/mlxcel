@@ -40,6 +40,8 @@ use models::sanitize_config_json;
 
 #[path = "vlm_cohere_compass.rs"]
 mod cohere_compass;
+#[path = "vlm_deepseek_v41.rs"]
+mod deepseek_v41;
 #[path = "vlm_deepseek_vl2.rs"]
 mod deepseek_vl2;
 #[path = "vlm_deepseekocr.rs"]
@@ -84,6 +86,14 @@ mod kimi_vl_loader;
 mod lfm2_vl;
 #[path = "vlm_lfm3_vl.rs"]
 mod lfm3_vl;
+// LFM3-Omni composes the LFM3-VL loader's sanitize chain and d1 guard rather
+// than copying them (issue #3216).
+pub(crate) use self::lfm3_vl::{
+    is_lfm3_d1_config, sanitize_lfm3_vl_weights, validate_lfm3_vl_quantization,
+};
+#[path = "vlm_lfm3_omni.rs"]
+mod lfm3_omni;
+pub(crate) use self::lfm3_omni::load_lfm3_omni;
 #[path = "vlm_llava.rs"]
 mod llava;
 #[path = "vlm_llmjp_vl.rs"]
@@ -135,6 +145,7 @@ mod step3p7;
 mod youtu_vl_loader;
 
 pub(crate) use cohere_compass::load_cohere_compass_vlm;
+pub(crate) use deepseek_v41::load_deepseek_v41_vlm;
 pub(crate) use deepseek_vl2::{deepseek_vl2_language_config, load_deepseek_vl2_vlm};
 pub(crate) use deepseekocr::{
     load_deepseekocr_2_vlm, load_deepseekocr_vlm, load_unlimited_ocr_vlm,

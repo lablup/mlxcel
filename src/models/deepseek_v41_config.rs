@@ -87,6 +87,20 @@ pub struct ModelArgs {
     pub engram_pad_token_id: usize,
     pub engram_compressed_vocab_size: usize,
     pub tie_word_embeddings: bool,
+    pub image_token_id: usize,
+    /// Vision tower dimensions, flattened from a nested `vision_config` the
+    /// way the reference `from_dict` does. Defaults describe the published
+    /// DeepSeek-V4.1 tower and are inert on a text-only checkpoint.
+    pub vision_num_layers: usize,
+    pub vision_hidden_size: usize,
+    pub vision_num_heads: usize,
+    pub vision_intermediate_size: usize,
+    pub vision_patch_size: usize,
+    pub vision_rope_theta: f32,
+    pub vision_downsample_ratio: usize,
+    pub vision_min_pixels: i64,
+    pub vision_max_image_tokens: i64,
+    pub vision_max_wh_ratio: Option<f64>,
     pub eos_token_id: Option<TokenIdField>,
     pub quantization: Option<QuantizationV4>,
     pub quantization_config: Option<QuantizationV4>,
@@ -140,6 +154,17 @@ impl Default for ModelArgs {
             engram_pad_token_id: 2,
             engram_compressed_vocab_size: 99_092,
             tie_word_embeddings: false,
+            image_token_id: 129_264,
+            vision_num_layers: 32,
+            vision_hidden_size: 1024,
+            vision_num_heads: 16,
+            vision_intermediate_size: 2816,
+            vision_patch_size: 14,
+            vision_rope_theta: 10_000.0,
+            vision_downsample_ratio: 3,
+            vision_min_pixels: 295_936,
+            vision_max_image_tokens: 1024,
+            vision_max_wh_ratio: None,
             eos_token_id: None,
             quantization: None,
             quantization_config: None,
@@ -162,7 +187,22 @@ impl<'de> Deserialize<'de> for ModelArgs {
                 }
                 top.remove("text_config");
             }
-            top.remove("vision_config");
+            // The reference `from_dict` prefixes every `vision_config` key with
+            // `vision_`, renaming the two layer/head keys first. A text-only
+            // export has no `vision_config`, so the defaults stay inert.
+            if let Some(serde_json::Value::Object(vision)) = top.remove("vision_config") {
+                for (key, field) in vision {
+                    if key == "model_type" {
+                        continue;
+                    }
+                    let name = match key.as_str() {
+                        "num_hidden_layers" => "vision_num_layers".to_string(),
+                        "num_attention_heads" => "vision_num_heads".to_string(),
+                        other => format!("vision_{other}"),
+                    };
+                    top.entry(name).or_insert(field);
+                }
+            }
         }
         <Self>::deserialize(value.into_deserializer()).map_err(serde::de::Error::custom)
     }
@@ -404,7 +444,62 @@ impl ModelArgs {
             )
             .map_err(|e| format!("DeepSeek-V4.1 quantization: {e}"))?;
         }
+        for (name, value) in [
+            ("vision_num_layers", self.vision_num_layers),
+            ("vision_hidden_size", self.vision_hidden_size),
+            ("vision_num_heads", self.vision_num_heads),
+            ("vision_intermediate_size", self.vision_intermediate_size),
+            ("vision_patch_size", self.vision_patch_size),
+            ("vision_downsample_ratio", self.vision_downsample_ratio),
+        ] {
+            if value == 0 {
+                return Err(format!("DeepSeek-V4.1 {name} must be positive"));
+            }
+        }
+        if !self
+            .vision_hidden_size
+            .is_multiple_of(self.vision_num_heads)
+        {
+            return Err(format!(
+                "vision_hidden_size {} must divide into {} vision heads",
+                self.vision_hidden_size, self.vision_num_heads
+            ));
+        }
+        if !(self.vision_rope_theta.is_finite() && self.vision_rope_theta > 0.0) {
+            return Err(format!(
+                "vision_rope_theta must be > 0, got {}",
+                self.vision_rope_theta
+            ));
+        }
         Ok(())
+    }
+
+    /// Vision tower dimensions in the encoder's own config type.
+    pub(crate) fn vision_config(
+        &self,
+    ) -> crate::vision::encoders::deepseek_v41::DeepSeekV41VisionConfig {
+        crate::vision::encoders::deepseek_v41::DeepSeekV41VisionConfig {
+            num_layers: self.vision_num_layers,
+            hidden_size: self.vision_hidden_size,
+            num_heads: self.vision_num_heads,
+            intermediate_size: self.vision_intermediate_size,
+            patch_size: self.vision_patch_size,
+            rope_theta: self.vision_rope_theta,
+            downsample_ratio: self.vision_downsample_ratio,
+        }
+    }
+
+    /// Image processor dimensions in the processor's own config type.
+    pub(crate) fn image_processor(
+        &self,
+    ) -> crate::vision::processors::deepseek_v41::DeepSeekV41Processor {
+        crate::vision::processors::deepseek_v41::DeepSeekV41Processor {
+            patch_size: self.vision_patch_size as i32,
+            downsample_ratio: self.vision_downsample_ratio as i32,
+            min_pixels: self.vision_min_pixels,
+            max_image_tokens: self.vision_max_image_tokens,
+            max_wh_ratio: self.vision_max_wh_ratio,
+        }
     }
 }
 

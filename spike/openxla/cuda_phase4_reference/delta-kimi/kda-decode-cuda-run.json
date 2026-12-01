@@ -1,0 +1,1 @@
+{"inputs":"/home/inureyes/Development/mlxcel/spike/openxla/cuda_phase4_reference/delta-kimi/inputs-kda-decode","device":"cuda","kernel":"delta","gate":"per_channel","rows":3,"compile_seconds":0.836139626,"run_seconds":0.018472404}

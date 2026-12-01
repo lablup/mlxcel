@@ -101,6 +101,8 @@ use attention::SharedState;
 use block::{V41Block, V41LayerCache, hc_collapse, window_indices};
 use engram::{NgramHashState, load_token_map};
 
+pub(crate) use engram::load_token_map as load_engram_token_map;
+
 // Shared helpers.
 
 pub(crate) fn get_weight_copy(
@@ -129,10 +131,14 @@ pub struct DeepSeekV41Model {
     eos_token_ids: Vec<i32>,
     engram_hash: Option<NgramHashState>,
     sequence_state: ModelOwnedSequenceState<V41LayerCache>,
+    /// Set only on the VLM path: every expanded image-span position keeps this
+    /// id, so the router and the engram read the image mask straight from the
+    /// input ids (decode steps carry no image ids, so the mask is empty there).
+    image_token_id: Option<i32>,
 }
 
 /// `MLXCEL_ENGRAM_OFFLOAD` selects the row-offloaded engram table path.
-fn engram_offload_enabled() -> bool {
+pub(crate) fn engram_offload_enabled() -> bool {
     matches!(
         std::env::var("MLXCEL_ENGRAM_OFFLOAD").as_deref(),
         Ok("1") | Ok("true")
@@ -164,6 +170,7 @@ impl DeepSeekV41Model {
             &args,
             token_map.as_deref(),
             offload.then_some(model_dir),
+            false,
         )?;
         Ok((model, args))
     }
@@ -172,7 +179,26 @@ impl DeepSeekV41Model {
     /// offloading needs the checkpoint directory and is unavailable here; the
     /// engram tables must be resident.
     pub fn from_weights(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {
-        Self::build(weights, args, None, None)
+        Self::build(weights, args, None, None, false)
+    }
+
+    /// Sanitize a checkpoint for the VLM path: text names plus the top-level
+    /// `vision.*`, `aligner.*`, `image_*` tensors and `.gate.bias_vl`.
+    pub(crate) fn sanitize_for_vision(
+        weights: &WeightMap,
+        args: &ModelArgs,
+    ) -> Result<WeightMap, String> {
+        sanitize::sanitize_weights_with_mode(weights, args, true)
+    }
+
+    /// Strict coverage check for the VLM path (vision tensors plus the
+    /// image-only router bias).
+    pub(crate) fn validate_vision_weights(
+        weights: &WeightMap,
+        args: &ModelArgs,
+        offload_engram: bool,
+    ) -> Result<(), String> {
+        sanitize::validate_weight_coverage(weights, args, offload_engram, true)
     }
 
     fn build(
@@ -180,10 +206,37 @@ impl DeepSeekV41Model {
         args: &ModelArgs,
         token_map: Option<&[i64]>,
         offload_dir: Option<&Path>,
+        keep_vision: bool,
     ) -> Result<Self, String> {
         let args = args.clone().normalized()?;
-        let weights = sanitize::sanitize_weights(weights, &args)?;
-        sanitize::validate_weight_coverage(&weights, &args, offload_dir.is_some())?;
+        let weights = if keep_vision {
+            sanitize::sanitize_weights_with_mode(weights, &args, true)?
+        } else {
+            sanitize::sanitize_weights(weights, &args)?
+        };
+        sanitize::validate_weight_coverage(&weights, &args, offload_dir.is_some(), keep_vision)?;
+        let image_token_id = if keep_vision {
+            Some(i32::try_from(args.image_token_id).map_err(|_| {
+                format!(
+                    "DeepSeek-V4.1 image_token_id {} does not fit in i32",
+                    args.image_token_id
+                )
+            })?)
+        } else {
+            None
+        };
+        Self::build_from_sanitized(&weights, &args, token_map, offload_dir, image_token_id)
+    }
+
+    /// Build the text decoder from an already sanitized weight map.
+    pub(crate) fn build_from_sanitized(
+        weights: &WeightMap,
+        args: &ModelArgs,
+        token_map: Option<&[i64]>,
+        offload_dir: Option<&Path>,
+        image_token_id: Option<i32>,
+    ) -> Result<Self, String> {
+        let args = args.clone().normalized()?;
 
         let layout = engram::EngramLayout::from_args(&args)?;
         let engram_hash = match (&layout, token_map) {
@@ -199,7 +252,7 @@ impl DeepSeekV41Model {
         };
 
         let embed_tokens = UnifiedEmbedding::from_weights(
-            &weights,
+            weights,
             "model.embed_tokens",
             args.group_size(),
             args.bits(),
@@ -207,7 +260,7 @@ impl DeepSeekV41Model {
         let mut layers = Vec::with_capacity(args.num_hidden_layers);
         for layer_idx in 0..args.num_hidden_layers {
             layers.push(V41Block::from_weights(
-                &weights,
+                weights,
                 &args,
                 layer_idx,
                 layout.as_ref(),
@@ -215,14 +268,14 @@ impl DeepSeekV41Model {
             )?);
         }
         let norm = RMSNorm::new(
-            get_weight_copy(&weights, "model.norm.weight")?,
+            get_weight_copy(weights, "model.norm.weight")?,
             args.rms_norm_eps,
         );
         let lm_head = if args.tie_word_embeddings {
             None
         } else {
             Some(UnifiedLinear::from_weights(
-                &weights,
+                weights,
                 "lm_head",
                 args.group_size(),
                 args.bits(),
@@ -238,6 +291,7 @@ impl DeepSeekV41Model {
             eos_token_ids: args.eos_token_ids(),
             engram_hash,
             sequence_state: ModelOwnedSequenceState::new(Vec::new()),
+            image_token_id,
         };
         model
             .sequence_state
@@ -254,6 +308,7 @@ impl DeepSeekV41Model {
     fn forward_with_caches(
         &self,
         input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
         caches: &mut [V41LayerCache],
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
@@ -262,7 +317,20 @@ impl DeepSeekV41Model {
         let start_pos = caches.first().map(|cache| cache.offset).unwrap_or(0);
         let previous = caches.first().map(|cache| cache.window_len()).unwrap_or(0);
 
-        let h = self.embed_tokens.forward(input_ids);
+        // Image spans keep `image_token_id` at every position, so the mask is
+        // read from the ids. It is all-false on decode (no image ids there) and
+        // absent entirely on the text-only route.
+        let image_mask = self
+            .image_token_id
+            .map(|id| mlxcel_core::equal(input_ids, &mlxcel_core::from_slice_i32(&[id], &[1])));
+        let engram_mask = image_mask
+            .as_ref()
+            .map(|mask| mlxcel_core::logical_not(mask));
+
+        let h = match input_embeddings {
+            Some(embeddings) => mlxcel_core::copy(embeddings),
+            None => self.embed_tokens.forward(input_ids),
+        };
         let dim = *mlxcel_core::array_shape(&h).last().expect("embed output");
         let h = mlxcel_core::expand_dims(&h, 2);
         let mut h = mlxcel_core::broadcast_to(&h, &[b, l, self.hc_mult, dim]);
@@ -279,9 +347,12 @@ impl DeepSeekV41Model {
         let window_idx = mlxcel_core::broadcast_to(&window_idx, &[b, l, width]);
 
         let engram_hashes = match (&self.engram_hash, caches.first_mut()) {
-            (Some(hash), Some(cache)) => {
-                Some(hash.forward(input_ids, start_pos, &mut cache.engram_history, None))
-            }
+            (Some(hash), Some(cache)) => Some(hash.forward(
+                input_ids,
+                start_pos,
+                &mut cache.engram_history,
+                engram_mask.as_deref(),
+            )),
             _ => None,
         };
 
@@ -291,10 +362,17 @@ impl DeepSeekV41Model {
                 let index = engram.layer_hash_index() as i32;
                 let slice = mlxcel_core::utils::slice_axis(hashes, 2, index, index + 1);
                 let slice = mlxcel_core::squeeze_axis(&slice, 2);
-                h = engram.forward(&h, &slice, None);
+                h = engram.forward(&h, &slice, engram_mask.as_deref());
             }
-            let (next, next_pre) =
-                layer.forward(&h, &pre_mix, start_pos, &window_idx, cache, &mut shared);
+            let (next, next_pre) = layer.forward(
+                &h,
+                &pre_mix,
+                start_pos,
+                &window_idx,
+                cache,
+                &mut shared,
+                image_mask.as_deref(),
+            );
             h = next;
             pre_mix = next_pre;
         }
@@ -314,13 +392,20 @@ impl DeepSeekV41Model {
     fn forward_for_sequence(
         &self,
         input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
         seq_id: Option<SequenceId>,
     ) -> UniquePtr<MlxArray> {
         self.sequence_state.with_or_create_sequence_state(
             seq_id,
             || self.make_internal_caches(),
-            |caches| self.forward_with_caches(input_ids, caches, None),
+            |caches| self.forward_with_caches(input_ids, input_embeddings, caches, None),
         )
+    }
+
+    /// Text-token embeddings for a prompt, exposed so the VLM wrapper can merge
+    /// projected image rows into them before prefill.
+    pub(crate) fn embed_tokens_forward(&self, input_ids: &MlxArray) -> UniquePtr<MlxArray> {
+        self.embed_tokens.forward(input_ids)
     }
 }
 
@@ -331,7 +416,7 @@ impl LanguageModel for DeepSeekV41Model {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.forward_for_sequence(input_ids, None)
+        self.forward_for_sequence(input_ids, None, None)
     }
 
     fn forward_with_sequence_id(
@@ -341,24 +426,34 @@ impl LanguageModel for DeepSeekV41Model {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.forward_for_sequence(input_ids, seq_id)
+        self.forward_for_sequence(input_ids, None, seq_id)
+    }
+
+    fn forward_with_embeddings(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        _caches: &mut [KVCache],
+        _mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        self.forward_for_sequence(input_ids, input_embeddings, None)
     }
 
     fn forward_with_embeddings_and_sequence_id(
         &self,
         input_ids: &MlxArray,
-        _input_embeddings: Option<&MlxArray>,
+        input_embeddings: Option<&MlxArray>,
         seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.forward_for_sequence(input_ids, seq_id)
+        self.forward_for_sequence(input_ids, input_embeddings, seq_id)
     }
 
     fn last_row_logits(
         &self,
         input_ids: &MlxArray,
-        _input_embeddings: Option<&MlxArray>,
+        input_embeddings: Option<&MlxArray>,
         seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
@@ -367,7 +462,7 @@ impl LanguageModel for DeepSeekV41Model {
         Some(self.sequence_state.with_or_create_sequence_state(
             seq_id,
             || self.make_internal_caches(),
-            |caches| self.forward_with_caches(input_ids, caches, Some(last_pos)),
+            |caches| self.forward_with_caches(input_ids, input_embeddings, caches, Some(last_pos)),
         ))
     }
 

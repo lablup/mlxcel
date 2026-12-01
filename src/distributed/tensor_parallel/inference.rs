@@ -171,6 +171,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // this variant; this arm only keeps the dispatch table total.
         ModelType::IQuestLoopCoder => "iquestloopcoder",
         ModelType::Llama4 | ModelType::Llama4VLM => "llama4",
+        ModelType::Gear => "gear",
         ModelType::Qwen2 | ModelType::Qwen2VL | ModelType::Qwen25VL | ModelType::FastVLM => "qwen2",
         ModelType::Qwen3 | ModelType::Qwen3VL => "qwen3",
         ModelType::Qwen3Moe | ModelType::Qwen3VLMoe | ModelType::Qwen3OmniMoe => "qwen3_moe",
@@ -224,6 +225,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::DeepSeekV4 => "deepseek_v4",
         // V4.1 is not TP-enabled; this arm keeps the dispatch table total.
         ModelType::DeepSeekV41 => "deepseek_v41",
+        ModelType::DeepSeekV41VLM => "deepseek_v41",
         ModelType::Xing40 => "xing4_0",
         ModelType::Dots1 => "dots1",
         ModelType::Cohere => "cohere",
@@ -274,6 +276,10 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // carry a recurrent state rather than a KV cache, which the generic
         // transformer plan has no shard rule for at all.
         ModelType::BailingMoeLinear => "bailing_moe_linear",
+        // Same refusal as `BailingMoeLinear`, plus the MLA layers' `kv_b_proj`
+        // split and the model-owned per-sequence state, neither of which the
+        // generic shard rules name.
+        ModelType::BailingHybrid => "bailing_hybrid",
         // Not shardable by the generic transformer plan: the experts live
         // under `mlp.experts` and the sliding layers carry a rotating cache,
         // neither of which the shard rules name. This arm only keeps the
@@ -418,6 +424,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // earlier, this keeps the dispatch table total.
         ModelType::Lfm3VL => "lfm3",
         ModelType::Lfm3Audio => "lfm3_audio",
+        ModelType::Lfm3Omni => "lfm3_omni",
         ModelType::Lfm2Moe => "lfm2_moe",
         // LFM2-VL's text backbone is LFM2; TP is refused for VLM-kind models
         // earlier, this keeps the dispatch table total.

@@ -370,8 +370,10 @@ pub fn merge_llava_any(
 ///
 /// Port of masked_scatter from gemma3.py:54-72
 ///
-/// Used by: all merge helpers in this module
-fn masked_scatter(
+/// Used by: all merge helpers in this module, and the DeepSeek-V4.1 VLM
+/// wrapper, which builds its image-span rows in prompt order and scatters them
+/// through the same contract.
+pub(crate) fn masked_scatter(
     final_embedding: &MlxArray,
     image_mask_expanded: &MlxArray,
     scaled_image_features: &MlxArray,

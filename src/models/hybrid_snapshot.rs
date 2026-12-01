@@ -28,8 +28,8 @@
 //! `Turbo4Delegated` and `Turbo3Asym` are still refused.
 //!
 //! Used by: Qwen3-Next and Qwen4-Exp through `Qwen3NextCache`, Qwen 3.5
-//! through the scheduler-owned layer state, and the attention arms of LFM2
-//! and Bailing MoE Linear.
+//! through the scheduler-owned layer state, and the attention arms of LFM2,
+//! Bailing MoE Linear and Bailing Hybrid.
 
 use crate::models::kv_snapshot::{push_kv_sidecars, restore_kv_sidecars};
 use crate::models::recurrent_snapshot::{
@@ -69,7 +69,7 @@ fn holds_quantized_rows(kv: &KVCache) -> bool {
 /// Nothing is stored for the layer in either case.
 ///
 /// Used by: Qwen3-Next and Qwen4-Exp (`Qwen3NextCache`), Qwen 3.5 (the
-/// scheduler-owned layer state), LFM2 and Bailing MoE Linear.
+/// scheduler-owned layer state), LFM2, Bailing MoE Linear and Bailing Hybrid.
 pub(crate) fn snapshot_attention(
     kv: &KVCache,
     snapshot: &mut ModelStateSnapshot,
@@ -103,7 +103,7 @@ pub(crate) fn snapshot_attention(
 /// needs. A quantized restore assigns nothing unless everything validated.
 ///
 /// Used by: Qwen3-Next and Qwen4-Exp (`Qwen3NextCache`), Qwen 3.5 (the
-/// scheduler-owned layer state), LFM2 and Bailing MoE Linear.
+/// scheduler-owned layer state), LFM2, Bailing MoE Linear and Bailing Hybrid.
 pub(crate) fn restore_attention(
     kv: &mut KVCache,
     snapshot: &ModelStateSnapshot,

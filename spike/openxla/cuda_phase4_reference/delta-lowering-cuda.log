@@ -1,0 +1,17 @@
+delta oracle: wrote /tmp/xla-3357/delta-lowering/inputs-scalar-256 (scalar, prefill, rows=256)
+[scalar-256] ops=597
+[scalar-256] compile cuda: {'status': 0, 'seconds': 3.81, 'peak_rss_mib': 184.2, 'dispatches': 115, 'transient_mib': 1.0}
+[scalar-256] cuda: worst=5.960e-07
+delta oracle: wrote /tmp/xla-3357/delta-lowering/inputs-per_channel-256 (per_channel, prefill, rows=256)
+[per_channel-256] ops=601
+[per_channel-256] compile cuda: {'status': 0, 'seconds': 2.2, 'peak_rss_mib': 188.0, 'dispatches': 116, 'transient_mib': 6.7}
+[per_channel-256] cuda: worst=3.874e-07
+delta oracle: wrote /tmp/xla-3357/delta-lowering/inputs-scalar-4096 (scalar, prefill, rows=4096)
+[scalar-4096] ops=1917
+[scalar-4096] compile cuda: {'status': 0, 'seconds': 17.61, 'peak_rss_mib': 327.1, 'dispatches': 475, 'transient_mib': 15.3}
+[scalar-4096] cuda: worst=2.325e-06
+delta oracle: wrote /tmp/xla-3357/delta-lowering/inputs-per_channel-4096 (per_channel, prefill, rows=4096)
+[per_channel-4096] ops=1921
+[per_channel-4096] compile cuda: {'status': 0, 'seconds': 22.02, 'peak_rss_mib': 323.0, 'dispatches': 476, 'transient_mib': 107.2}
+[per_channel-4096] cuda: worst=8.345e-07
+results -> /tmp/xla-3357/delta-lowering/results.json

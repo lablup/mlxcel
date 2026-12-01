@@ -27,7 +27,7 @@ use crate::audio::lfm3_audio::config::SAMPLE_RATE;
 use crate::audio::lfm3_audio::features::extract_features;
 use crate::audio::lfm3_audio::sampler::TextSampling;
 use crate::audio::lfm3_audio::{
-    Lfm3AudioModel, Slot, SlotMedia, SlotOptions, SpeechMode, stream_slots,
+    Slot, SlotMedia, SlotOptions, SpeechMode, SpeechModel, stream_slots,
 };
 use crate::audio::load_wav_from_bytes;
 use crate::server::ChatTemplateKwargs;
@@ -94,18 +94,17 @@ impl AudioModelProvider for Lfm3AudioProvider {
 
 /// LFM3-Audio on the worker thread.
 struct Lfm3AudioEngine {
-    model: Lfm3AudioModel,
+    model: SpeechModel,
     tokenizer: MlxcelTokenizer,
     template: Option<crate::server::chat_template::ChatTemplateProcessor>,
 }
 
 impl Lfm3AudioEngine {
     fn load(path: &Path) -> anyhow::Result<Self> {
-        let (model, _config) = Lfm3AudioModel::load(
-            path.to_str()
-                .ok_or_else(|| anyhow::anyhow!("model path is not UTF-8"))?,
-        )
-        .map_err(anyhow::Error::msg)?;
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("model path is not UTF-8"))?;
+        let model = SpeechModel::load(path_str).map_err(anyhow::Error::msg)?;
         let tokenizer = load_tokenizer(path)?;
         let template = crate::server::chat_front::load_model_chat_template(path, &tokenizer);
         Ok(Self {
@@ -173,14 +172,16 @@ impl Lfm3AudioEngine {
         let options = SlotOptions {
             max_slots: TTS_MAX_SLOTS,
             mode: Some(SpeechMode::Audio),
+            audio: self.model.audio_sampling(),
             ..SlotOptions::default()
         };
+        let eos_code = self.model.config().audio_eos_code;
         let mut frames = Vec::new();
         for slot in stream_slots(&self.model, ids, SlotMedia::default(), options)
             .map_err(AudioModelError::Inference)?
         {
             if let Slot::Frame(codes) = slot
-                && codes[0] != self.model.config.audio_eos_code
+                && codes[0] != eos_code
             {
                 frames.push(codes);
             }

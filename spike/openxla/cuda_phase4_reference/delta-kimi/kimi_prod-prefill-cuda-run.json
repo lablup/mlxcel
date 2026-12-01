@@ -1,0 +1,1 @@
+{"inputs":"/home/inureyes/Development/mlxcel/spike/openxla/cuda_phase4_reference/delta-kimi/inputs-kimi_prod-prefill","device":"cuda","kernel":"delta","gate":"per_channel","rows":256,"compile_seconds":6.8745476960000005,"run_seconds":0.094313266}
