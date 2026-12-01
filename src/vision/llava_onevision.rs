@@ -5,7 +5,6 @@
 // You may obtain a copy of the License at
 //
 //     http://www.apache.org/licenses/LICENSE-2.0
-
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -121,11 +120,14 @@ impl LlavaOnevisionVLModel {
         dtype: i32,
     ) -> Result<UniquePtr<MlxArray>> {
         let projected = self.projected_features(pixels, dtype);
-        let d = *mlxcel_core::array_shape(&projected).last().unwrap_or(&0);
+        let shape = mlxcel_core::array_shape(&projected);
+        let tile_count: i32 = infos.iter().map(|info| info.num_tiles).sum();
         ensure!(
-            d > 0,
-            "LLaVA-OneVision projector returned an empty feature dimension"
+            shape.len() == 3 && shape[0] == tile_count && shape[1] == self.base_tokens,
+            "expected {tile_count} image tiles with {} patches each, received feature shape {shape:?}",
+            self.base_tokens
         );
+        let d = shape[2];
         let mut offset = 0;
         let mut packed = Vec::with_capacity(infos.len());
         for info in infos {
