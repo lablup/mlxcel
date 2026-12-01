@@ -334,7 +334,7 @@ impl ModelArgs {
             if layer >= self.num_hidden_layers {
                 return Err(format!("kv_source_layer_ids entry {layer} is out of range"));
             }
-            if self.compress_ratios[layer] == 0 {
+            if self.compress_ratios.get(layer).copied().unwrap_or(0) == 0 {
                 return Err(format!(
                     "kv_source_layer_ids entry {layer} has compress_ratio 0, so it cannot compress"
                 ));
@@ -346,13 +346,15 @@ impl ModelArgs {
                     "index_source_layer_ids entry {layer} is out of range"
                 ));
             }
-            if self.compress_ratios[layer] == 0 {
+            if self.compress_ratios.get(layer).copied().unwrap_or(0) == 0 {
                 return Err(format!(
                     "index_source_layer_ids entry {layer} has compress_ratio 0, so it has no keys"
                 ));
             }
         }
-        if self.candidate_source_layer_id >= self.num_hidden_layers as i64 {
+        if self.candidate_source_layer_id < -1
+            || self.candidate_source_layer_id >= self.num_hidden_layers as i64
+        {
             return Err(format!(
                 "candidate_source_layer_id {} is out of range",
                 self.candidate_source_layer_id

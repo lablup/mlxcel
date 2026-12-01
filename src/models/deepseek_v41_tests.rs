@@ -109,3 +109,25 @@ fn arch_registry_lists_deepseek_v41_and_its_text_alias() {
     assert!(family.model_types.contains(&"deepseek_v41"));
     assert!(family.model_types.contains(&"deepseek_v41_text"));
 }
+
+#[test]
+fn a_candidate_source_below_the_sentinel_is_refused() {
+    let args = ModelArgs {
+        candidate_source_layer_id: -2,
+        ..ModelArgs::default()
+    };
+    assert!(args.normalized().is_err());
+}
+
+#[test]
+fn validate_does_not_index_a_short_ratio_table() {
+    // `validate` is only reached through `normalized` at load, but it must not
+    // panic if called directly on an un-normalized table either.
+    let args = ModelArgs {
+        num_hidden_layers: 3,
+        compress_ratios: vec![2],
+        kv_source_layer_ids: vec![2],
+        ..ModelArgs::default()
+    };
+    assert!(args.validate().is_err());
+}
