@@ -262,6 +262,11 @@ other adapter.
 
 ## Sampling, structured output, and reasoning
 
+On `/v1/completions` and `/v1/chat/completions`, set `ignore_eos: true`
+to suppress end-of-generation tokens. Token limits and explicit stop strings
+still apply. Omit the field to inherit `--ignore-eos`, or send `false` to
+restore normal EOS handling for one request.
+
 The server exposes the commonly used llama-server sampling stages, including
 top-k/top-p/min-p, typical-p, XTC, DRY, repetition/frequency/presence penalties,
 Mirostat, dynamic temperature, adaptive-p, logit bias, and probability reports.
