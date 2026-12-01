@@ -722,6 +722,8 @@ fn sample_generate_args(model_path: PathBuf) -> crate::GenerateArgs {
             video_num_frames: None,
             video_min_frames: None,
             output_audio: None,
+            system_prompt: None,
+            speech_mode: crate::SpeechModeArg::Auto,
             speaker: "ethan".to_string(),
             extra_decoding_seconds: 3.0,
             stream: false,

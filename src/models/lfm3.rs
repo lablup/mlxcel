@@ -124,6 +124,74 @@ impl Default for Lfm3Args {
     }
 }
 impl Lfm3Args {
+    /// Parse an `Lfm3Args` from one of the training-export sub-configs
+    /// (`lfm`, `depthformer`). A JSON `null` `eos_token_id` (the depth former
+    /// and codec trunks carry one) falls back to the struct default, so a
+    /// hidden-only trunk does not need a vocabulary end id.
+    ///
+    /// Used by: `crate::audio::lfm3_audio` (backbone, depth decoder, codec).
+    pub(crate) fn from_checkpoint_json(value: &serde_json::Value) -> Result<Self, String> {
+        let mut value = value.clone();
+        if let Some(object) = value.as_object_mut() {
+            let drop_eos = object.get("eos_token_id").is_none_or(|v| v.is_null());
+            if drop_eos {
+                object.remove("eos_token_id");
+            }
+        }
+        serde_json::from_value(value).map_err(|e| e.to_string())
+    }
+
+    /// The Liquid codec's fixed backbone constants (the reference builds the
+    /// same `Lfm3Model` in code rather than reading them from `config.json`).
+    ///
+    /// Used by: `crate::audio::lfm3_audio::codec`.
+    pub(crate) fn liquid_codec() -> Self {
+        let layer_types = (0..8)
+            .map(|i| {
+                if matches!(i, 2 | 4 | 6) {
+                    "sliding_attention".to_string()
+                } else {
+                    "conv".to_string()
+                }
+            })
+            .collect();
+        Self {
+            hidden_size: 512,
+            intermediate_size: 2304,
+            vocab_size: 1,
+            num_hidden_layers: 8,
+            num_attention_heads: 8,
+            num_key_value_heads: 2,
+            head_dim: Some(64),
+            layer_types: Some(layer_types),
+            sliding_window: Some(30),
+            conv_l_cache: 7,
+            conv_bias: false,
+            use_sandwich_norm: true,
+            norm_eps: 1e-5,
+            tie_word_embeddings: false,
+            eos_token_id: EosTokenId::Single(0),
+            rope_parameters: BTreeMap::from([(
+                "sliding_attention".to_string(),
+                Rope {
+                    rope_theta: 1e6,
+                    partial_rotary_factor: 1.0,
+                    rope_type: "default".to_string(),
+                },
+            )]),
+            quantization: None,
+            quantization_config: serde_json::Value::Null,
+        }
+    }
+
+    pub(crate) fn hidden_size(&self) -> i32 {
+        self.hidden_size
+    }
+
+    pub(crate) fn norm_eps(&self) -> f32 {
+        self.norm_eps
+    }
+
     fn dim(&self) -> i32 {
         self.head_dim
             .unwrap_or_else(|| self.hidden_size / self.num_attention_heads)
@@ -427,7 +495,10 @@ impl Layer {
 
 pub struct Lfm3Model {
     args: Lfm3Args,
-    embed: UnifiedEmbedding,
+    /// `None` on the hidden-only trunks (the LFM3-Audio depth decoder and the
+    /// Liquid codec decoder), which run over pre-computed input embeddings and
+    /// never look up or project a vocabulary.
+    embed: Option<UnifiedEmbedding>,
     layers: Vec<Layer>,
     final_norm: RMSNorm,
     head: Option<UnifiedLinear>,
@@ -445,6 +516,19 @@ impl Lfm3Model {
         Ok((Self::from_weights(args.clone(), weights)?, args))
     }
     pub fn from_weights(args: Lfm3Args, weights: WeightMap) -> Result<Self, String> {
+        Self::build(args, weights, true)
+    }
+
+    /// Build a hidden-only trunk: the same decoder layers and final norm, with
+    /// no input embedding and no LM head. The Liquid depth decoder and codec
+    /// trunks run over externally supplied embeddings.
+    ///
+    /// Used by: `crate::audio::lfm3_audio` (depth decoder, Liquid codec).
+    pub(crate) fn from_hidden_weights(args: Lfm3Args, weights: WeightMap) -> Result<Self, String> {
+        Self::build(args, weights, false)
+    }
+
+    fn build(args: Lfm3Args, weights: WeightMap, with_embedding: bool) -> Result<Self, String> {
         let types = args.validate()?;
         let mut canonical = WeightMap::new();
         for (key, w) in weights {
@@ -458,9 +542,11 @@ impl Lfm3Model {
         }
         transpose_short_conv_weights(&mut canonical);
         let (gs, bits) = args.quant();
-        let embed = UnifiedEmbedding::from_weights(&canonical, "model.embed_tokens", gs, bits)?;
+        let embed = with_embedding
+            .then(|| UnifiedEmbedding::from_weights(&canonical, "model.embed_tokens", gs, bits))
+            .transpose()?;
         let final_norm = norm(&canonical, "model.embedding_norm", args.norm_eps)?;
-        let head = (!args.tie_word_embeddings)
+        let head = (!args.tie_word_embeddings && with_embedding)
             .then(|| UnifiedLinear::from_weights(&canonical, "lm_head", gs, bits))
             .transpose()?;
         let layers = types
@@ -515,17 +601,103 @@ impl Lfm3Model {
             seq,
             || self.caches(),
             |caches| {
-                let mut h = embeds.map_or_else(|| self.embed.forward(ids), mx::copy);
-                for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
-                    h = layer.forward(&h, cache, None);
-                }
-                let h = self.final_norm.forward(&mx::generate::select_row(h, row));
-                match &self.head {
-                    Some(head) => head.forward(&h),
-                    None => self.embed.as_linear(&h),
-                }
+                let hidden = self.run_layers(ids, embeds, caches, None, row);
+                self.project(&hidden)
             },
         )
+    }
+
+    /// The decoder stack plus the final norm, over either token ids or
+    /// pre-computed embeddings, against the model-owned caches for `seq`.
+    /// `mask` is `None` on the generation path (the caches stay causal); the
+    /// hidden-only trunks pass an explicit bidirectional or windowed mask.
+    fn run_layers(
+        &self,
+        ids: &MlxArray,
+        embeds: Option<&MlxArray>,
+        caches: &mut [LayerCache],
+        mask: Option<&MlxArray>,
+        row: Option<usize>,
+    ) -> UniquePtr<MlxArray> {
+        let mut h = match embeds {
+            Some(embeds) => mx::copy(embeds),
+            None => self
+                .embed
+                .as_ref()
+                .expect("LFM3 full model carries an input embedding")
+                .forward(ids),
+        };
+        for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
+            h = layer.forward(&h, cache, mask);
+        }
+        self.final_norm.forward(&mx::generate::select_row(h, row))
+    }
+
+    /// The vocabulary projection of post-norm hidden states: the untied LM head
+    /// when present, else the tied embedding read as a linear layer.
+    fn project(&self, hidden: &MlxArray) -> UniquePtr<MlxArray> {
+        match &self.head {
+            Some(head) => head.forward(hidden),
+            None => self
+                .embed
+                .as_ref()
+                .expect("LFM3 tied head uses the input embedding")
+                .as_linear(hidden),
+        }
+    }
+
+    /// Post-norm hidden states for the last row of `embeds`, continuing the
+    /// model-owned caches for `seq`. The LFM3-Audio slot loop feeds the depth
+    /// decoder and the text head from this hidden state.
+    ///
+    /// Used by: `crate::audio::lfm3_audio::slots`.
+    pub(crate) fn last_hidden_from_embeddings(
+        &self,
+        embeds: &MlxArray,
+        seq: Option<SequenceId>,
+    ) -> UniquePtr<MlxArray> {
+        let seq_len = mx::array_shape(embeds)[1];
+        let row = (seq_len > 0).then_some(seq_len as usize - 1);
+        self.state.with_or_create_sequence_state(
+            seq,
+            || self.caches(),
+            |caches| self.run_layers(embeds, Some(embeds), caches, None, row),
+        )
+    }
+
+    /// Vocabulary logits from post-norm hidden states (the tied head).
+    pub(crate) fn logits_from_hidden(&self, hidden: &MlxArray) -> UniquePtr<MlxArray> {
+        self.project(hidden)
+    }
+
+    /// Activation dtype of the backbone (the final norm's weight dtype), which
+    /// the audio projector's output is cast to before the embedding merge.
+    pub(crate) fn activation_dtype(&self) -> i32 {
+        mx::array_dtype(&self.final_norm.weight)
+    }
+
+    /// Token embeddings for `ids` (the tied input table).
+    pub(crate) fn token_embeddings(&self, ids: &MlxArray) -> UniquePtr<MlxArray> {
+        self.embed
+            .as_ref()
+            .expect("LFM3 full model carries an input embedding")
+            .forward(ids)
+    }
+
+    /// One-shot hidden-only forward with fresh caches: `embeds` `[B, L, H]` in,
+    /// post-final-norm hidden states `[B, L, H]` out. No sequence state is
+    /// touched, so repeated calls always start at context offset 0. `mask` is
+    /// `None` for causal sliding layers (the fresh `RotatingKVCache` applies the
+    /// window), or an explicit additive mask for bidirectional full attention.
+    ///
+    /// Used by: `crate::audio::lfm3_audio` (depth decoder, Liquid codec).
+    pub(crate) fn forward_hidden_only(
+        &self,
+        embeds: &MlxArray,
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        let mut caches = self.caches();
+        self.run_layers(embeds, Some(embeds), &mut caches, mask, None)
     }
 }
 
@@ -592,7 +764,7 @@ impl LanguageModel for Lfm3Model {
         })?
     }
     fn embed_tokens(&self, ids: &MlxArray) -> Option<UniquePtr<MlxArray>> {
-        Some(self.embed.forward(ids))
+        self.embed.as_ref().map(|embed| embed.forward(ids))
     }
     fn forward_with_sequence_id(
         &self,
