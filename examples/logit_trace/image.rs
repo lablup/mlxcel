@@ -255,7 +255,8 @@ pub fn trace_prepared(
         let mut rows = vec![mlxcel_core::astype(&first, mlxcel_core::dtype::FLOAT32)];
         for token in &targets[..targets.len() - 1] {
             let input = from_slice_i32(std::slice::from_ref(token), &[1, 1]);
-            let logits = model.forward_with_sequence_id(&input, Some(seq_ids[0]), &mut caches, None);
+            let logits =
+                model.forward_with_sequence_id(&input, Some(seq_ids[0]), &mut caches, None);
             let row = mlxcel_core::astype(&logits, mlxcel_core::dtype::FLOAT32);
             eval(&row);
             rows.push(row);
