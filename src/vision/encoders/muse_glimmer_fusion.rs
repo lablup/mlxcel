@@ -231,7 +231,8 @@ fn load_fusion_linear(
 fn unified_linear_shape(linear: &UnifiedLinear) -> Result<Vec<i32>, String> {
     match linear {
         UnifiedLinear::Regular(linear) => Ok(mlxcel_core::array_shape(&linear.weight)),
-        UnifiedLinear::Quantized { weight, .. } => {
+        UnifiedLinear::Quantized { weight, .. }
+        | UnifiedLinear::HadamardQuantized { weight, .. } => {
             let packed = mlxcel_core::array_shape(&weight.weight);
             let scales = mlxcel_core::array_shape(&weight.scales);
             if packed.len() != 2 || scales.len() != 2 || packed[0] != scales[0] {

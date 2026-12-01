@@ -77,7 +77,9 @@ pub(crate) fn linear_forward(layer: &UnifiedLinear, x: &MlxArray) -> UniquePtr<M
             }
             None => layer.forward(x),
         },
-        UnifiedLinear::Quantized { .. } => layer.forward(x),
+        UnifiedLinear::Quantized { .. } | UnifiedLinear::HadamardQuantized { .. } => {
+            layer.forward(x)
+        }
     }
 }
 
