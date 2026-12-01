@@ -29,12 +29,12 @@ use crate::distributed::pipeline::LayerFilter;
 use crate::distributed::pipeline::StageExecutionOutput;
 use crate::distributed::pipeline::partial_loading::filter_weight_map;
 use crate::models::gated_delta::{
-    GatedDeltaCache, QK_L2NORM_EPS, RMSNormGated, gated_delta_update,
+    GATED_DELTA_SLOTS, GatedDeltaCache, HybridLayerCache, QK_L2NORM_EPS, RMSNormGated,
+    fresh_gated_delta_layer_state, gated_delta_into_layer_state, gated_delta_update,
     gated_delta_update_chain_parity, normalize_qk,
 };
 use crate::models::model_owned::KvCacheLayerModes;
 use crate::models::qwen_mrope_state::MRopeState;
-use crate::models::qwen3_5_layer_state::{self, LentCaches};
 use crate::models::qwen3_next::{
     MLP, Quantization, Qwen3NextAttention, Qwen3NextCache, Qwen3NextConfig, SparseMoeBlock,
 };
@@ -1396,26 +1396,26 @@ pub(crate) fn full_attention_geometry(layers: &[Qwen35DecoderLayer]) -> Option<P
 }
 
 impl Qwen35DecoderLayer {
-    fn forward(
+    fn forward<C: HybridLayerCache>(
         &self,
         x: &MlxArray,
         mask: Option<&MlxArray>,
-        cache: &mut Qwen3NextCache,
+        cache: &mut C,
         position_ids: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         let normed = self.input_layernorm.forward(x);
 
-        let r = match (&self.attention, cache) {
-            (Qwen35AttentionVariant::Linear(attn), Qwen3NextCache::Linear(c)) => {
-                attn.forward(&normed, mask, Some(c))
-            }
-            (Qwen35AttentionVariant::Linear(attn), _) => attn.forward(&normed, mask, None),
-            (Qwen35AttentionVariant::FullAttention(attn), Qwen3NextCache::Attention(c)) => {
-                attn.forward_with_position_ids(&normed, c, mask, position_ids)
-            }
-            (Qwen35AttentionVariant::FullAttention(attn), _) => {
-                let mut temp_cache = KVCache::new();
-                attn.forward_with_position_ids(&normed, &mut temp_cache, mask, position_ids)
+        let r = match &self.attention {
+            Qwen35AttentionVariant::Linear(attn) => cache
+                .with_gated_delta_mut(|c| attn.forward(&normed, mask, Some(c)))
+                .unwrap_or_else(|| attn.forward(&normed, mask, None)),
+            Qwen35AttentionVariant::FullAttention(attn) => {
+                if let Some(c) = cache.as_attention_mut() {
+                    attn.forward_with_position_ids(&normed, c, mask, position_ids)
+                } else {
+                    let mut temp_cache = KVCache::new();
+                    attn.forward_with_position_ids(&normed, &mut temp_cache, mask, position_ids)
+                }
             }
         };
 
@@ -1435,58 +1435,64 @@ impl Qwen35DecoderLayer {
     /// used by `Qwen35Model::forward_speculative` to drive the
     /// DFlash drafter without duplicating the prefill / decode forward path.
     #[allow(clippy::too_many_arguments)]
-    fn forward_with_capture(
+    fn forward_with_capture<C: HybridLayerCache>(
         &self,
         layer_idx: usize,
         x: &MlxArray,
         mask: Option<&MlxArray>,
-        cache: &mut Qwen3NextCache,
+        cache: &mut C,
         position_ids: Option<&MlxArray>,
         snapshot_sink: &mut Vec<GdnRollbackSnapshot>,
         row_valid_ends: Option<&[i32]>,
     ) -> UniquePtr<MlxArray> {
         let normed = self.input_layernorm.forward(x);
 
-        let r = match (&self.attention, cache) {
-            (Qwen35AttentionVariant::Linear(attn), Qwen3NextCache::Linear(c)) => attn
-                .forward_hidden_internal_with_capture(
-                    layer_idx,
-                    &normed,
-                    mask,
-                    Some(c),
-                    snapshot_sink,
-                ),
-            (Qwen35AttentionVariant::Linear(attn), _) => attn.forward_hidden_internal_with_capture(
-                layer_idx,
-                &normed,
-                mask,
-                None,
-                snapshot_sink,
-            ),
+        let r = match &self.attention {
+            Qwen35AttentionVariant::Linear(attn) => cache
+                .with_gated_delta_mut(|c| {
+                    attn.forward_hidden_internal_with_capture(
+                        layer_idx,
+                        &normed,
+                        mask,
+                        Some(c),
+                        snapshot_sink,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    attn.forward_hidden_internal_with_capture(
+                        layer_idx,
+                        &normed,
+                        mask,
+                        None,
+                        snapshot_sink,
+                    )
+                }),
             // MTP target-verify pass: full-attention layers
             // compute per-query-position causal attention so the verify
             // logits stay bit-aligned with single-token decode. Mirrors
             // upstream `Qwen3_5DecoderLayer.__call__`'s `target_verify=True`
             // propagation into `Qwen3_5Attention`.
-            (Qwen35AttentionVariant::FullAttention(attn), Qwen3NextCache::Attention(c)) => attn
-                .forward_with_position_ids_verify(
-                    &normed,
-                    c,
-                    mask,
-                    position_ids,
-                    true,
-                    row_valid_ends,
-                ),
-            (Qwen35AttentionVariant::FullAttention(attn), _) => {
-                let mut temp_cache = KVCache::new();
-                attn.forward_with_position_ids_verify(
-                    &normed,
-                    &mut temp_cache,
-                    mask,
-                    position_ids,
-                    true,
-                    row_valid_ends,
-                )
+            Qwen35AttentionVariant::FullAttention(attn) => {
+                if let Some(c) = cache.as_attention_mut() {
+                    attn.forward_with_position_ids_verify(
+                        &normed,
+                        c,
+                        mask,
+                        position_ids,
+                        true,
+                        row_valid_ends,
+                    )
+                } else {
+                    let mut temp_cache = KVCache::new();
+                    attn.forward_with_position_ids_verify(
+                        &normed,
+                        &mut temp_cache,
+                        mask,
+                        position_ids,
+                        true,
+                        row_valid_ends,
+                    )
+                }
             }
         };
 
@@ -1626,11 +1632,11 @@ pub struct Qwen35Model {
     pub(crate) norm: RMSNorm,
     pub(crate) lm_head: Option<UnifiedLinear>,
     pub(crate) config: Qwen35Config,
-    /// Mixed cache state of the id-less single-sequence run (a bare
+    /// Mixed layer state of the id-less single-sequence run (a bare
     /// `forward`, the CLI speculative targets and benchmarks). A scheduler
     /// sequence's state is the layer state its pool entry holds (issue
-    /// #3254).
-    fallback: RefCell<Vec<Qwen3NextCache>>,
+    /// #3254, #3327).
+    fallback: RefCell<Vec<LayerState>>,
     kv_cache_layer_modes: KvCacheLayerModes,
     /// Per-sequence MRoPE state (mlx-vlm PR #1095). Each row
     /// in a server batch needs its own delta — the legacy fallback slot
@@ -1650,11 +1656,11 @@ impl Qwen35Model {
         }
     }
 
-    fn forward_internal(
+    fn forward_internal<C: HybridLayerCache>(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        caches: &mut [Qwen3NextCache],
+        caches: &mut [C],
         position_ids: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         self.forward_internal_at(input_ids, input_embeddings, caches, position_ids, None)
@@ -1669,11 +1675,11 @@ impl Qwen35Model {
     /// prompt and the 248K-entry Qwen 3.5 vocabulary it is about 14 GB in
     /// bf16, the largest single buffer of the prefill (issue #3045). The
     /// final norm is per row, so slicing before it gives the same row.
-    fn forward_internal_at(
+    fn forward_internal_at<C: HybridLayerCache>(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        caches: &mut [Qwen3NextCache],
+        caches: &mut [C],
         position_ids: Option<&MlxArray>,
         last_pos: Option<usize>,
     ) -> UniquePtr<MlxArray> {
@@ -1692,7 +1698,7 @@ impl Qwen35Model {
         let fa_idx = self.config.full_attention_interval - 1;
         let fa_mask = if seq_len > 1 {
             let offset = if fa_idx < caches.len() {
-                caches[fa_idx].offset()
+                caches[fa_idx].layer_offset()
             } else {
                 0
             };
@@ -1764,17 +1770,18 @@ impl Qwen35Model {
         Ok(())
     }
 
-    fn batch_states_uniform(&self, rows: &[Vec<Qwen3NextCache>]) -> bool {
+    fn batch_states_uniform(&self, rows: &[&mut [LayerState]]) -> bool {
         self.layers.iter().enumerate().all(|(layer_idx, layer)| {
             if layer.is_linear {
                 let recurrent: Vec<_> = rows
                     .iter()
-                    .map(|row| match &row[layer_idx] {
-                        Qwen3NextCache::Linear(cache) => cache,
-                        Qwen3NextCache::Attention(_) => unreachable!("preflighted cache type"),
+                    .map(|row| {
+                        row[layer_idx]
+                            .as_recurrent()
+                            .expect("preflighted recurrent layer state")
                     })
                     .collect();
-                super::recurrent_batch::gated_delta_rows_uniform(&recurrent)
+                super::recurrent_batch::recurrent_slots_uniform(&recurrent, &GATED_DELTA_SLOTS)
             } else {
                 true
             }
@@ -1784,14 +1791,11 @@ impl Qwen35Model {
     fn decode_position_ids_for_row(
         &self,
         seq_id: SequenceId,
-        caches: &[Qwen3NextCache],
+        caches: &[LayerState],
     ) -> Option<UniquePtr<MlxArray>> {
         let cache_offset = caches
             .iter()
-            .find_map(|cache| match cache {
-                Qwen3NextCache::Attention(kv) => Some(kv.offset),
-                Qwen3NextCache::Linear(_) => None,
-            })
+            .find_map(|cache| cache.as_kv().map(|kv| kv.offset))
             .unwrap_or(0);
         self.mrope_state.with_entry(Some(seq_id), |entry| {
             let stored_shape = entry
@@ -1820,7 +1824,7 @@ impl Qwen35Model {
         &self,
         input_ids: &MlxArray,
         seq_ids: &[SequenceId],
-        rows: &mut [Vec<Qwen3NextCache>],
+        rows: &mut [&mut [LayerState]],
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(input_ids);
         let outputs: Vec<_> = rows
@@ -1832,10 +1836,7 @@ impl Qwen35Model {
                 let positions = self.mrope_state.with_entry(Some(seq_ids[row]), |entry| {
                     let offset = state
                         .iter()
-                        .find_map(|cache| match cache {
-                            Qwen3NextCache::Attention(kv) => Some(kv.offset),
-                            Qwen3NextCache::Linear(_) => None,
-                        })
+                        .find_map(|cache| cache.as_kv().map(|kv| kv.offset))
                         .unwrap_or(0);
                     let stored_shape = entry
                         .position_ids
@@ -1868,11 +1869,11 @@ impl Qwen35Model {
         )
     }
 
-    fn forward_batched_decode_with_caches(
+    fn forward_batched_decode_with_layer_states(
         &self,
         input_ids: &MlxArray,
         seq_ids: &[SequenceId],
-        rows: &mut [Vec<Qwen3NextCache>],
+        rows: &mut [&mut [LayerState]],
     ) -> UniquePtr<MlxArray> {
         if !self.batch_states_uniform(rows) {
             return self.forward_rows_with_states(input_ids, seq_ids, rows);
@@ -1892,31 +1893,37 @@ impl Qwen35Model {
                 Qwen35AttentionVariant::Linear(attn) => {
                     let states: Vec<_> = rows
                         .iter()
-                        .map(|row| match &row[layer_idx] {
-                            Qwen3NextCache::Linear(cache) => cache,
-                            Qwen3NextCache::Attention(_) => unreachable!("preflighted cache type"),
+                        .map(|row| {
+                            row[layer_idx]
+                                .as_recurrent()
+                                .expect("preflighted recurrent layer state")
                         })
                         .collect();
-                    let offsets: Vec<_> = states.iter().map(|state| state.offset).collect();
-                    let mut stacked = super::recurrent_batch::stack_gated_delta(&states)
-                        .expect("preflighted Qwen3.5 gated-delta states");
+                    let mut stacked =
+                        super::recurrent_batch::stack_gated_delta_from_recurrent(&states)
+                            .expect("preflighted Qwen3.5 gated-delta states");
                     let output = attn.forward(&normed, None, Some(&mut stacked));
-                    for (row, state) in
-                        rows.iter_mut()
-                            .zip(super::recurrent_batch::split_gated_delta(
-                                &stacked, &offsets,
-                            ))
-                    {
-                        row[layer_idx] = Qwen3NextCache::Linear(state);
-                    }
+                    let mut rec_rows: Vec<_> = rows
+                        .iter_mut()
+                        .map(|row| {
+                            row[layer_idx]
+                                .as_recurrent_mut()
+                                .expect("preflighted recurrent layer state")
+                        })
+                        .collect();
+                    super::recurrent_batch::split_gated_delta_into_recurrent(
+                        &stacked,
+                        &mut rec_rows,
+                    );
                     output
                 }
                 Qwen35AttentionVariant::FullAttention(attn) if !has_mrope => {
                     let mut caches: Vec<_> = rows
                         .iter_mut()
-                        .map(|row| match &mut row[layer_idx] {
-                            Qwen3NextCache::Attention(cache) => cache,
-                            Qwen3NextCache::Linear(_) => unreachable!("preflighted cache type"),
+                        .map(|row| {
+                            row[layer_idx]
+                                .as_kv_mut()
+                                .expect("preflighted attention layer state")
                         })
                         .collect();
                     attn.forward_batched_decode(&normed, &mut caches, "Qwen3.5", layer_idx)
@@ -1931,10 +1938,9 @@ impl Qwen35Model {
                                 &[row as i32, 0, 0],
                                 &[row as i32 + 1, 1, i32::MAX],
                             );
-                            let cache = match &mut caches[layer_idx] {
-                                Qwen3NextCache::Attention(cache) => cache,
-                                Qwen3NextCache::Linear(_) => unreachable!("preflighted cache type"),
-                            };
+                            let cache = caches[layer_idx]
+                                .as_kv_mut()
+                                .expect("preflighted attention layer state");
                             attn.forward_with_position_ids(
                                 &input,
                                 cache,
@@ -2353,6 +2359,22 @@ impl Qwen35Model {
         }
     }
 
+    fn make_layer_states(&self) -> Vec<LayerState> {
+        self.layers
+            .iter()
+            .enumerate()
+            .map(|(layer_idx, layer)| {
+                if layer.is_linear {
+                    fresh_gated_delta_layer_state()
+                } else {
+                    LayerState::Kv(KVCache::new_with_mode(
+                        self.kv_cache_layer_modes.mode_for_layer(layer_idx),
+                    ))
+                }
+            })
+            .collect()
+    }
+
     /// One padded batched prefill over fresh sequences: a single `[B, L]`
     /// forward over one batched cache, split per row into each sequence's
     /// layer state.
@@ -2366,9 +2388,10 @@ impl Qwen35Model {
         let logits = self.forward_internal(input_ids, None, &mut batched_caches, None);
         for (batch_idx, row) in rows.iter_mut().enumerate() {
             for (layer, cache) in row.iter_mut().zip(&batched_caches) {
-                *layer = qwen3_5_layer_state::into_layer_state(Self::split_batched_cache(
-                    cache, batch_idx,
-                ));
+                *layer = match Self::split_batched_cache(cache, batch_idx) {
+                    Qwen3NextCache::Attention(kv) => LayerState::Kv(kv),
+                    Qwen3NextCache::Linear(delta) => gated_delta_into_layer_state(delta),
+                };
             }
         }
         logits
@@ -2402,18 +2425,15 @@ impl Qwen35Model {
         result
     }
 
-    /// Run `f` over one sequence's caches: the layer state the pool holds
-    /// for a scheduler sequence, borrowed for the call, or the fallback slot.
+    /// Run `f` over one sequence's layer state: the pool's slice for a
+    /// scheduler sequence, or the fallback slot for an id-less run.
     fn with_sequence_caches<R>(
         &self,
         state: Option<&mut [LayerState]>,
-        f: impl FnOnce(&mut [Qwen3NextCache]) -> R,
+        f: impl FnOnce(&mut [LayerState]) -> R,
     ) -> R {
         match state {
-            Some(state) => {
-                let mut caches = LentCaches::take(state).unwrap_or_else(|err| panic!("{err}"));
-                f(&mut caches)
-            }
+            Some(state) => f(state),
             None => f(&mut self.fallback.borrow_mut()),
         }
     }
@@ -2467,16 +2487,13 @@ impl Qwen35Model {
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        caches: &mut [Qwen3NextCache],
+        caches: &mut [LayerState],
         seq_id: Option<SequenceId>,
         last_pos: Option<usize>,
     ) -> UniquePtr<MlxArray> {
         let cache_offset = caches
             .iter()
-            .find_map(|c| match c {
-                super::qwen3_next::Qwen3NextCache::Attention(kv) => Some(kv.offset),
-                _ => None,
-            })
+            .find_map(|c| c.as_kv().map(|kv| kv.offset))
             .unwrap_or(0);
 
         let ids_shape = mlxcel_core::array_shape(input_ids);
@@ -2748,12 +2765,12 @@ impl Qwen35Model {
         };
 
         let config_clone = config.clone();
-        let internal_caches: Vec<Qwen3NextCache> = (0..config.num_hidden_layers)
+        let fallback: Vec<LayerState> = (0..config.num_hidden_layers)
             .map(|i| {
                 if config.is_linear_layer(i) {
-                    Qwen3NextCache::Linear(GatedDeltaCache::new())
+                    fresh_gated_delta_layer_state()
                 } else {
-                    Qwen3NextCache::Attention(KVCache::new())
+                    LayerState::Kv(KVCache::new())
                 }
             })
             .collect();
@@ -2768,7 +2785,7 @@ impl Qwen35Model {
             norm: RMSNorm::new(norm_weight, config.rms_norm_eps),
             lm_head,
             config: config_clone,
-            fallback: RefCell::new(internal_caches),
+            fallback: RefCell::new(fallback),
             mrope_state: MRopeState::new(),
             kv_cache_layer_modes: KvCacheLayerModes::new(),
         })
@@ -2934,10 +2951,10 @@ impl Qwen35Model {
     /// snapshot tensors keep their per-field dtype. Do not promote to f32.
     ///
     /// Used by: DFlash drafter round loop (sub-12).
-    pub fn forward_speculative(
+    pub fn forward_speculative<C: HybridLayerCache>(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Qwen3NextCache],
+        caches: &mut [C],
         capture_layer_ids: &[usize],
     ) -> VerifyOutput {
         self.forward_speculative_inner(input_ids, caches, capture_layer_ids, None)
@@ -2950,20 +2967,20 @@ impl Qwen35Model {
     /// rows below the shared physical offset rotate and attend at their own
     /// logical positions and skip their stale gap. With every row at the
     /// shared offset this is byte-identical to [`Self::forward_speculative`].
-    pub(crate) fn forward_speculative_rows(
+    pub(crate) fn forward_speculative_rows<C: HybridLayerCache>(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Qwen3NextCache],
+        caches: &mut [C],
         capture_layer_ids: &[usize],
         row_valid_ends: &[i32],
     ) -> VerifyOutput {
         self.forward_speculative_inner(input_ids, caches, capture_layer_ids, Some(row_valid_ends))
     }
 
-    fn forward_speculative_inner(
+    fn forward_speculative_inner<C: HybridLayerCache>(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Qwen3NextCache],
+        caches: &mut [C],
         capture_layer_ids: &[usize],
         row_valid_ends: Option<&[i32]>,
     ) -> VerifyOutput {
@@ -2977,7 +2994,7 @@ impl Qwen35Model {
         let fa_idx = self.config.full_attention_interval - 1;
         let fa_mask = if seq_len > 1 {
             let offset = if fa_idx < caches.len() {
-                caches[fa_idx].offset()
+                caches[fa_idx].layer_offset()
             } else {
                 0
             };
@@ -3190,9 +3207,9 @@ impl Qwen35Model {
     ///
     /// Used by: DFlash drafter round loop (sub-12), and the B = 1 path of the
     /// per-row round loop.
-    pub fn rollback_speculative_cache(
+    pub fn rollback_speculative_cache<C: HybridLayerCache>(
         &self,
-        caches: &mut [Qwen3NextCache],
+        caches: &mut [C],
         gdn_states: &[GdnRollbackSnapshot],
         accepted: &[i32],
         block_size: i32,
@@ -3206,9 +3223,9 @@ impl Qwen35Model {
     /// before the verify block. When it is absent every row is assumed to have
     /// ended at the shared physical offset (the uniform and B = 1 contracts).
     /// Returns `max(accepted)`.
-    pub(crate) fn rollback_speculative_cache_rows(
+    pub(crate) fn rollback_speculative_cache_rows<C: HybridLayerCache>(
         &self,
-        caches: &mut [Qwen3NextCache],
+        caches: &mut [C],
         gdn_states: &[GdnRollbackSnapshot],
         accepted: &[i32],
         row_valid_ends_pre: Option<&[i32]>,
@@ -3218,12 +3235,9 @@ impl Qwen35Model {
             return 0;
         }
         let offset = caches
-            .iter()
-            .find_map(|cache| match cache {
-                Qwen3NextCache::Attention(kv) => Some(kv.offset),
-                Qwen3NextCache::Linear(_) => None,
-            })
-            .or_else(|| caches.first().map(Qwen3NextCache::offset))
+            .iter_mut()
+            .find_map(|cache| cache.as_attention_mut().map(|kv| kv.offset))
+            .or_else(|| caches.first().map(HybridLayerCache::layer_offset))
             .unwrap_or(0);
         let o_pre = offset - block_size;
         let ve_pre: Vec<i32> = match row_valid_ends_pre {
@@ -3252,7 +3266,7 @@ impl Qwen35Model {
                 .max()
                 .expect("non-empty accepted");
             for cache in caches.iter_mut() {
-                if let Qwen3NextCache::Attention(kv) = cache {
+                if let Some(kv) = cache.as_attention_mut() {
                     compact_attention_rows(kv, &ve_pre, accepted, o_pre, o_post);
                     let roll_back = o_pre + block_size - o_post;
                     if roll_back > 0 {
@@ -3266,7 +3280,7 @@ impl Qwen35Model {
 
         // Attention caches: trim by `trim`, the same in every row.
         for cache in caches.iter_mut() {
-            if let Qwen3NextCache::Attention(kv) = cache
+            if let Some(kv) = cache.as_attention_mut()
                 && trim > 0
             {
                 kv.trim(trim);
@@ -3275,112 +3289,109 @@ impl Qwen35Model {
 
         let mut snapshot_iter = gdn_states.iter();
         for (layer_idx, cache) in caches.iter_mut().enumerate() {
-            let Qwen3NextCache::Linear(linear_cache) = cache else {
-                continue;
-            };
-            let snap = match snapshot_iter.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            // Sanity check: the snapshot must come from this layer.
-            debug_assert_eq!(snap.layer_idx, layer_idx);
-
             let layer = match &self.layers[layer_idx].attention {
                 Qwen35AttentionVariant::Linear(linear) => linear,
                 _ => continue,
             };
+            cache.with_gated_delta_mut(|linear_cache| {
+                let Some(snap) = snapshot_iter.next() else {
+                    return;
+                };
+                // Sanity check: the snapshot must come from this layer.
+                debug_assert_eq!(snap.layer_idx, layer_idx);
 
-            // Re-run gated_delta_update with the first n tokens. We always
-            // pass `mask = None`: mlxcel's verify-pass does not maintain an
-            // SSM mask, mirroring `forward_hidden_internal`. (The upstream
-            // batched-replay mask is also a no-op when `accepted` is uniform.)
-            let q_n = mlxcel_core::slice(
-                &snap.q,
-                &[0, 0, 0, 0],
-                &[
-                    mlxcel_core::array_shape(&snap.q)[0],
-                    n,
-                    mlxcel_core::array_shape(&snap.q)[2],
-                    mlxcel_core::array_shape(&snap.q)[3],
-                ],
-            );
-            let k_n = mlxcel_core::slice(
-                &snap.k,
-                &[0, 0, 0, 0],
-                &[
-                    mlxcel_core::array_shape(&snap.k)[0],
-                    n,
-                    mlxcel_core::array_shape(&snap.k)[2],
-                    mlxcel_core::array_shape(&snap.k)[3],
-                ],
-            );
-            let v_n = mlxcel_core::slice(
-                &snap.v,
-                &[0, 0, 0, 0],
-                &[
-                    mlxcel_core::array_shape(&snap.v)[0],
-                    n,
-                    mlxcel_core::array_shape(&snap.v)[2],
-                    mlxcel_core::array_shape(&snap.v)[3],
-                ],
-            );
-            let a_n = mlxcel_core::slice(
-                &snap.a,
-                &[0, 0, 0],
-                &[
-                    mlxcel_core::array_shape(&snap.a)[0],
-                    n,
-                    mlxcel_core::array_shape(&snap.a)[2],
-                ],
-            );
-            let b_n = mlxcel_core::slice(
-                &snap.b,
-                &[0, 0, 0],
-                &[
-                    mlxcel_core::array_shape(&snap.b)[0],
-                    n,
-                    mlxcel_core::array_shape(&snap.b)[2],
-                ],
-            );
+                // Re-run gated_delta_update with the first n tokens. We always
+                // pass `mask = None`: mlxcel's verify-pass does not maintain an
+                // SSM mask, mirroring `forward_hidden_internal`. (The upstream
+                // batched-replay mask is also a no-op when `accepted` is uniform.)
+                let q_n = mlxcel_core::slice(
+                    &snap.q,
+                    &[0, 0, 0, 0],
+                    &[
+                        mlxcel_core::array_shape(&snap.q)[0],
+                        n,
+                        mlxcel_core::array_shape(&snap.q)[2],
+                        mlxcel_core::array_shape(&snap.q)[3],
+                    ],
+                );
+                let k_n = mlxcel_core::slice(
+                    &snap.k,
+                    &[0, 0, 0, 0],
+                    &[
+                        mlxcel_core::array_shape(&snap.k)[0],
+                        n,
+                        mlxcel_core::array_shape(&snap.k)[2],
+                        mlxcel_core::array_shape(&snap.k)[3],
+                    ],
+                );
+                let v_n = mlxcel_core::slice(
+                    &snap.v,
+                    &[0, 0, 0, 0],
+                    &[
+                        mlxcel_core::array_shape(&snap.v)[0],
+                        n,
+                        mlxcel_core::array_shape(&snap.v)[2],
+                        mlxcel_core::array_shape(&snap.v)[3],
+                    ],
+                );
+                let a_n = mlxcel_core::slice(
+                    &snap.a,
+                    &[0, 0, 0],
+                    &[
+                        mlxcel_core::array_shape(&snap.a)[0],
+                        n,
+                        mlxcel_core::array_shape(&snap.a)[2],
+                    ],
+                );
+                let b_n = mlxcel_core::slice(
+                    &snap.b,
+                    &[0, 0, 0],
+                    &[
+                        mlxcel_core::array_shape(&snap.b)[0],
+                        n,
+                        mlxcel_core::array_shape(&snap.b)[2],
+                    ],
+                );
 
-            // Chain-parity replay (issue #1165): the replayed prefix state
-            // must equal the state a classic decode chain would hold after
-            // the accepted tokens, so the replay uses the same per-step
-            // rounding kernel as the verify pass that captured the block.
-            let (_y, replayed_state) = gated_delta_update_chain_parity(
-                &q_n,
-                &k_n,
-                &v_n,
-                &a_n,
-                &b_n,
-                &layer.a_log,
-                &layer.dt_bias,
-                snap.init_state.as_deref(),
-                None,
-            );
+                // Chain-parity replay (issue #1165): the replayed prefix state
+                // must equal the state a classic decode chain would hold after
+                // the accepted tokens, so the replay uses the same per-step
+                // rounding kernel as the verify pass that captured the block.
+                let (_y, replayed_state) = gated_delta_update_chain_parity(
+                    &q_n,
+                    &k_n,
+                    &v_n,
+                    &a_n,
+                    &b_n,
+                    &layer.a_log,
+                    &layer.dt_bias,
+                    snap.init_state.as_deref(),
+                    None,
+                );
 
-            linear_cache.state_cache = Some(replayed_state);
+                linear_cache.state_cache = Some(replayed_state);
 
-            // Recover conv_state from the captured conv_input:
-            // cache = conv_input[:, a+1 : a+K]  (K = conv_kernel_size), one
-            // window for every row because the accept is uniform. The window
-            // length is `kernel - 1`, the same contract
-            // `forward_hidden_internal_with_capture` maintains.
-            let k_kernel = layer.conv_kernel_size as i32;
-            let conv_shape = mlxcel_core::array_shape(&snap.conv_input);
-            let conv_dim = conv_shape[2];
-            let window = mlxcel_core::slice(
-                &snap.conv_input,
-                &[0, n, 0],
-                &[conv_shape[0], n + k_kernel - 1, conv_dim],
-            );
-            linear_cache.conv_state = Some(mlxcel_core::contiguous(&window, false));
+                // Recover conv_state from the captured conv_input:
+                // cache = conv_input[:, a+1 : a+K]  (K = conv_kernel_size), one
+                // window for every row because the accept is uniform. The window
+                // length is `kernel - 1`, the same contract
+                // `forward_hidden_internal_with_capture` maintains.
+                let k_kernel = layer.conv_kernel_size as i32;
+                let conv_shape = mlxcel_core::array_shape(&snap.conv_input);
+                let conv_dim = conv_shape[2];
+                let window = mlxcel_core::slice(
+                    &snap.conv_input,
+                    &[0, n, 0],
+                    &[conv_shape[0], n + k_kernel - 1, conv_dim],
+                );
+                linear_cache.conv_state = Some(mlxcel_core::contiguous(&window, false));
 
-            // Roll the linear cache offset back by `trim` so subsequent decode
-            // steps see the cache at the accepted position.
-            if trim > 0 {
-                linear_cache.offset -= trim;
-            }
+                // Roll the linear cache offset back by `trim` so subsequent decode
+                // steps see the cache at the accepted position.
+                if trim > 0 {
+                    linear_cache.offset -= trim;
+                }
+            });
         }
 
         max_a
@@ -3394,96 +3405,94 @@ impl Qwen35Model {
     /// a short row through positions it rejected. Each row is therefore
     /// sliced and replayed with the chain-parity kernel at its own length, and
     /// the results are stacked back into the `[B, ...]` cache tensors.
-    fn replay_gdn_rows(
+    fn replay_gdn_rows<C: HybridLayerCache>(
         &self,
-        caches: &mut [Qwen3NextCache],
+        caches: &mut [C],
         gdn_states: &[GdnRollbackSnapshot],
         accepted: &[i32],
         o_post: i32,
     ) {
         let mut snapshot_iter = gdn_states.iter();
         for (layer_idx, cache) in caches.iter_mut().enumerate() {
-            let Qwen3NextCache::Linear(linear_cache) = cache else {
-                continue;
-            };
-            let snap = match snapshot_iter.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            debug_assert_eq!(snap.layer_idx, layer_idx);
             let layer = match &self.layers[layer_idx].attention {
                 Qwen35AttentionVariant::Linear(linear) => linear,
                 _ => continue,
             };
-            let k_kernel = layer.conv_kernel_size as i32;
-            let q_shape = mlxcel_core::array_shape(&snap.q);
-            let v_shape = mlxcel_core::array_shape(&snap.v);
-            let a_shape = mlxcel_core::array_shape(&snap.a);
-            let conv_shape = mlxcel_core::array_shape(&snap.conv_input);
-            let conv_dim = conv_shape[2];
+            cache.with_gated_delta_mut(|linear_cache| {
+                let Some(snap) = snapshot_iter.next() else {
+                    return;
+                };
+                debug_assert_eq!(snap.layer_idx, layer_idx);
+                let k_kernel = layer.conv_kernel_size as i32;
+                let q_shape = mlxcel_core::array_shape(&snap.q);
+                let v_shape = mlxcel_core::array_shape(&snap.v);
+                let a_shape = mlxcel_core::array_shape(&snap.a);
+                let conv_shape = mlxcel_core::array_shape(&snap.conv_input);
+                let conv_dim = conv_shape[2];
 
-            let mut state_acc: Option<UniquePtr<MlxArray>> = None;
-            let mut conv_acc: Option<UniquePtr<MlxArray>> = None;
-            for (r, &a) in accepted.iter().enumerate() {
-                let n = a + 1;
-                let bi = r as i32;
-                let q_n = mlxcel_core::slice(
-                    &snap.q,
-                    &[bi, 0, 0, 0],
-                    &[bi + 1, n, q_shape[2], q_shape[3]],
-                );
-                let k_n = mlxcel_core::slice(
-                    &snap.k,
-                    &[bi, 0, 0, 0],
-                    &[bi + 1, n, q_shape[2], q_shape[3]],
-                );
-                let v_n = mlxcel_core::slice(
-                    &snap.v,
-                    &[bi, 0, 0, 0],
-                    &[bi + 1, n, v_shape[2], v_shape[3]],
-                );
-                let a_n = mlxcel_core::slice(&snap.a, &[bi, 0, 0], &[bi + 1, n, a_shape[2]]);
-                let b_n = mlxcel_core::slice(&snap.b, &[bi, 0, 0], &[bi + 1, n, a_shape[2]]);
-                let init_row = snap.init_state.as_ref().map(|state| {
-                    let s = mlxcel_core::array_shape(state);
-                    mlxcel_core::copy(&mlxcel_core::slice(
-                        state,
+                let mut state_acc: Option<UniquePtr<MlxArray>> = None;
+                let mut conv_acc: Option<UniquePtr<MlxArray>> = None;
+                for (r, &a) in accepted.iter().enumerate() {
+                    let n = a + 1;
+                    let bi = r as i32;
+                    let q_n = mlxcel_core::slice(
+                        &snap.q,
                         &[bi, 0, 0, 0],
-                        &[bi + 1, s[1], s[2], s[3]],
-                    ))
-                });
-                let (_y, state_row) = gated_delta_update_chain_parity(
-                    &q_n,
-                    &k_n,
-                    &v_n,
-                    &a_n,
-                    &b_n,
-                    &layer.a_log,
-                    &layer.dt_bias,
-                    init_row.as_deref(),
-                    None,
-                );
-                state_acc = Some(match state_acc {
-                    None => state_row,
-                    Some(prev) => mlxcel_core::concatenate(&prev, &state_row, 0),
-                });
+                        &[bi + 1, n, q_shape[2], q_shape[3]],
+                    );
+                    let k_n = mlxcel_core::slice(
+                        &snap.k,
+                        &[bi, 0, 0, 0],
+                        &[bi + 1, n, q_shape[2], q_shape[3]],
+                    );
+                    let v_n = mlxcel_core::slice(
+                        &snap.v,
+                        &[bi, 0, 0, 0],
+                        &[bi + 1, n, v_shape[2], v_shape[3]],
+                    );
+                    let a_n = mlxcel_core::slice(&snap.a, &[bi, 0, 0], &[bi + 1, n, a_shape[2]]);
+                    let b_n = mlxcel_core::slice(&snap.b, &[bi, 0, 0], &[bi + 1, n, a_shape[2]]);
+                    let init_row = snap.init_state.as_ref().map(|state| {
+                        let s = mlxcel_core::array_shape(state);
+                        mlxcel_core::copy(&mlxcel_core::slice(
+                            state,
+                            &[bi, 0, 0, 0],
+                            &[bi + 1, s[1], s[2], s[3]],
+                        ))
+                    });
+                    let (_y, state_row) = gated_delta_update_chain_parity(
+                        &q_n,
+                        &k_n,
+                        &v_n,
+                        &a_n,
+                        &b_n,
+                        &layer.a_log,
+                        &layer.dt_bias,
+                        init_row.as_deref(),
+                        None,
+                    );
+                    state_acc = Some(match state_acc {
+                        None => state_row,
+                        Some(prev) => mlxcel_core::concatenate(&prev, &state_row, 0),
+                    });
 
-                let conv_row = mlxcel_core::contiguous(
-                    &mlxcel_core::slice(
-                        &snap.conv_input,
-                        &[bi, n, 0],
-                        &[bi + 1, n + k_kernel - 1, conv_dim],
-                    ),
-                    false,
-                );
-                conv_acc = Some(match conv_acc {
-                    None => conv_row,
-                    Some(prev) => mlxcel_core::concatenate(&prev, &conv_row, 0),
-                });
-            }
-            linear_cache.state_cache = state_acc;
-            linear_cache.conv_state = conv_acc;
-            linear_cache.offset = o_post;
+                    let conv_row = mlxcel_core::contiguous(
+                        &mlxcel_core::slice(
+                            &snap.conv_input,
+                            &[bi, n, 0],
+                            &[bi + 1, n + k_kernel - 1, conv_dim],
+                        ),
+                        false,
+                    );
+                    conv_acc = Some(match conv_acc {
+                        None => conv_row,
+                        Some(prev) => mlxcel_core::concatenate(&prev, &conv_row, 0),
+                    });
+                }
+                linear_cache.state_cache = state_acc;
+                linear_cache.conv_state = conv_acc;
+                linear_cache.offset = o_post;
+            });
         }
     }
 
@@ -3524,10 +3533,10 @@ impl Qwen35Model {
     /// production callers outside this module — use the sequence-routed
     /// wrappers.
     #[doc(hidden)]
-    pub fn forward_prefill_with_last_hidden(
+    pub fn forward_prefill_with_last_hidden<C: HybridLayerCache>(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Qwen3NextCache],
+        caches: &mut [C],
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         let mut h = self.embed_tokens.forward(input_ids);
 
@@ -3537,7 +3546,7 @@ impl Qwen35Model {
         let fa_idx = self.config.full_attention_interval - 1;
         let fa_mask = if seq_len > 1 {
             let offset = if fa_idx < caches.len() {
-                caches[fa_idx].offset()
+                caches[fa_idx].layer_offset()
             } else {
                 0
             };
@@ -3780,10 +3789,7 @@ impl Qwen35Model {
                 .fallback
                 .borrow()
                 .iter()
-                .find_map(|c| match c {
-                    Qwen3NextCache::Attention(kv) => Some(kv.offset),
-                    _ => None,
-                })
+                .find_map(|layer| layer.as_kv().map(|kv| kv.offset))
                 .unwrap_or(0),
         }
     }
@@ -4731,16 +4737,10 @@ impl LanguageModel for Qwen35Model {
         )
     }
 
-    /// State for one scheduler sequence: the pool form of
-    /// `make_internal_caches`, so an attention layer takes its injected mode
-    /// and a linear layer declares the GatedDeltaNet slots.
+    /// State for one scheduler sequence: an attention layer takes its injected
+    /// mode and a linear layer declares the GatedDeltaNet slots.
     fn make_layer_state(&self) -> Option<Vec<LayerState>> {
-        Some(
-            self.make_internal_caches()
-                .into_iter()
-                .map(qwen3_5_layer_state::into_layer_state)
-                .collect(),
-        )
+        Some(self.make_layer_states())
     }
 
     fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
@@ -4773,7 +4773,7 @@ impl LanguageModel for Qwen35Model {
 
     fn set_kv_cache_layer_modes(&self, modes: Vec<KVCacheMode>) {
         self.kv_cache_layer_modes.set(modes);
-        *self.fallback.borrow_mut() = self.make_internal_caches();
+        *self.fallback.borrow_mut() = self.make_layer_states();
     }
 
     fn kv_cache_layer_modes(&self) -> Option<Vec<KVCacheMode>> {
@@ -4795,7 +4795,7 @@ impl LanguageModel for Qwen35Model {
         // the fallback cache slot for fresh CLI / benchmark runs. Do not
         // clear the MRoPE fallback here: VLM callers populate it during
         // embedding preparation immediately before generation.
-        *self.fallback.borrow_mut() = self.make_internal_caches();
+        *self.fallback.borrow_mut() = self.make_layer_states();
     }
 
     fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
@@ -4820,11 +4820,10 @@ impl LanguageModel for Qwen35Model {
             self.check_state_row(row_idx, row)?;
         }
         if let [state] = rows {
-            let mut caches = LentCaches::take(state)?;
             return Ok(self.forward_with_mrope_state(
                 request.input_ids,
                 request.input_embeddings,
-                &mut caches,
+                state,
                 request.seq_id(0),
                 request.last_pos,
             ));
@@ -4854,14 +4853,8 @@ impl LanguageModel for Qwen35Model {
                     &[row_idx as i32, 0],
                     &[row_idx as i32 + 1, shape[1]],
                 );
-                let mut caches = LentCaches::take(state)?;
-                let logits = self.forward_with_mrope_state(
-                    &input,
-                    None,
-                    &mut caches,
-                    Some(ids[row_idx]),
-                    None,
-                );
+                let logits =
+                    self.forward_with_mrope_state(&input, None, state, Some(ids[row_idx]), None);
                 result = Some(match result {
                     Some(acc) => mlxcel_core::concatenate(&acc, &logits, 0),
                     None => logits,
@@ -4873,18 +4866,8 @@ impl LanguageModel for Qwen35Model {
             return Ok(self.forward_batched_prefill(request.input_ids, rows));
         }
 
-        // Batched decode: one `[B, 1]` step over every row's caches.
-        let mut lent: Vec<LentCaches<'_>> = rows
-            .iter_mut()
-            .map(|state| LentCaches::take(state))
-            .collect::<Result<_, _>>()?;
-        let mut typed: Vec<Vec<Qwen3NextCache>> =
-            lent.iter_mut().map(LentCaches::take_vec).collect();
-        let logits = self.forward_batched_decode_with_caches(request.input_ids, ids, &mut typed);
-        for (row, caches) in lent.iter_mut().zip(typed) {
-            row.replace(caches);
-        }
-        Ok(logits)
+        // Batched decode: one `[B, 1]` step over every row's layer state.
+        Ok(self.forward_batched_decode_with_layer_states(request.input_ids, ids, rows))
     }
 
     fn forward_with_sequence_id(

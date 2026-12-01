@@ -250,9 +250,9 @@ impl BatchScheduler {
         // row-wise Gemma 4 prefill mirrors that partition (#2160).
         let prefill_boundary = self.snapshot_splits(&seq);
         // Slice 0: prefill + seed + first bonus, streamed immediately.
-        // Scheduler-owned families (Gemma 4, Qwen 3.5) borrow the sequence's
-        // layer state from the pool for the slice (issues #3254, #3324), so
-        // the model and the pool are split.
+        // Scheduler-owned families (Gemma 4, Qwen 3.5, Qwen3.8-Flash-Next)
+        // borrow the sequence's layer state from the pool for the slice
+        // (issues #3254, #3324, #3327), so the model and the pool are split.
         let (model, pool) = self.engine.parts_mut();
         let started = match model {
             LoadedModel::Gemma4(_)
@@ -262,6 +262,7 @@ impl BatchScheduler {
             | LoadedModel::Qwen35Moe(_)
             | LoadedModel::Qwen35VLM(_)
             | LoadedModel::Qwen35MoeVLM(_)
+            | LoadedModel::Qwen4ExpVLM(_)
                 if pool.layer_state(seq.seq_id).is_none() =>
             {
                 Err((seq, drafter))
@@ -389,15 +390,17 @@ impl BatchScheduler {
                     ),
                 )
             }
-            // Qwen3.8-Flash-Next (#2880): same slice-0 shape on the text
-            // backbone's sequence slot.
+            // Qwen3.8-Flash-Next (#2880, #3327): same slice-0 shape on the
+            // sequence's pool-owned layer state.
             LoadedModel::Qwen4ExpVLM(vlm) => {
-                let adapter = crate::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter::new(
-                    &vlm.text_model,
-                    Some(seq.seq_id),
-                )
-                .with_prefill_start_offset(prefill_start_offset)
-                .with_prefill_chunk_size(self.prefill_chunk_policy.alone);
+                let adapter =
+                    crate::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter::for_sequence(
+                        &vlm.text_model,
+                        seq.seq_id,
+                        pool.layer_state_mut(seq.seq_id),
+                    )
+                    .with_prefill_start_offset(prefill_start_offset)
+                    .with_prefill_chunk_size(self.prefill_chunk_policy.alone);
                 Ok(
                     crate::server::batch::speculative_slice::begin_slice_session(
                         adapter,
@@ -569,8 +572,9 @@ impl BatchScheduler {
         )
         .entered();
         // A scheduler-owned slice runs over the layer state the pool holds for
-        // its sequence (issues #3254, #3324). Slice 0 checked it; if the entry
-        // lost it since, fail the request instead of letting the adapter panic.
+        // its sequence (issues #3254, #3324, #3327). Slice 0 checked it; if the
+        // entry lost it since, fail the request instead of letting the adapter
+        // fall back or panic.
         if matches!(
             self.engine.model(),
             LoadedModel::Gemma4(_)
@@ -580,6 +584,7 @@ impl BatchScheduler {
                 | LoadedModel::Qwen35Moe(_)
                 | LoadedModel::Qwen35VLM(_)
                 | LoadedModel::Qwen35MoeVLM(_)
+                | LoadedModel::Qwen4ExpVLM(_)
         ) && self.engine.pool().layer_state(job.seq.seq_id).is_none()
         {
             self.fail_inflight_slice_job(
@@ -669,11 +674,13 @@ impl BatchScheduler {
                 true
             }
             LoadedModel::Qwen4ExpVLM(vlm) => {
-                let adapter = crate::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter::new(
-                    &vlm.text_model,
-                    Some(job.seq.seq_id),
-                )
-                .with_prefill_start_offset(job.prefill_start_offset);
+                let adapter =
+                    crate::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter::for_sequence(
+                        &vlm.text_model,
+                        job.seq.seq_id,
+                        pool.layer_state_mut(job.seq.seq_id),
+                    )
+                    .with_prefill_start_offset(job.prefill_start_offset);
                 crate::server::batch::speculative_slice::step_slice_session(
                     adapter,
                     &mut job,

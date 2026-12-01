@@ -843,6 +843,23 @@ impl LanguageModel for LoadedModel {
         delegate_language_model!(self, forward_layer_state(request, rows))
     }
 
+    fn can_snapshot_sequence(&self, seq_id: mlxcel_core::cache::SequenceId) -> bool {
+        delegate_language_model!(self, can_snapshot_sequence(seq_id))
+    }
+
+    fn on_layer_state_restored(&self, seq_id: mlxcel_core::cache::SequenceId) {
+        delegate_language_model!(self, on_layer_state_restored(seq_id))
+    }
+
+    fn rewind_layer_state(
+        &self,
+        seq_id: mlxcel_core::cache::SequenceId,
+        layers: &mut [mlxcel_core::cache::LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        delegate_language_model!(self, rewind_layer_state(seq_id, layers, n))
+    }
+
     fn supports_padded_prefill(&self) -> bool {
         delegate_language_model!(self, supports_padded_prefill())
     }

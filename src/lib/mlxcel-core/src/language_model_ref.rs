@@ -361,6 +361,23 @@ impl<M: LanguageModel + ?Sized> LanguageModel for &M {
         (**self).forward_layer_state(request, rows)
     }
 
+    fn can_snapshot_sequence(&self, seq_id: SequenceId) -> bool {
+        (**self).can_snapshot_sequence(seq_id)
+    }
+
+    fn on_layer_state_restored(&self, seq_id: SequenceId) {
+        (**self).on_layer_state_restored(seq_id)
+    }
+
+    fn rewind_layer_state(
+        &self,
+        seq_id: SequenceId,
+        layers: &mut [crate::cache::LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        (**self).rewind_layer_state(seq_id, layers, n)
+    }
+
     fn forward_batched_with_ids(
         &self,
         input_ids: &MlxArray,

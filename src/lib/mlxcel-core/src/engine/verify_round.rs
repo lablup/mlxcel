@@ -120,9 +120,10 @@ impl<M: LanguageModel> Engine<M> {
         if let Some(err) = token_only_rounds_unsupported(sampling, drafter) {
             return Some(err);
         }
-        let model_rewinds = self.model.sequence_state_layout().backend
-            == SequenceStateBackend::ModelOwned
-            && self.model.supports_speculative_verify_rewind();
+        let model_rewinds = matches!(
+            self.model.sequence_state_layout().backend,
+            SequenceStateBackend::ModelOwned | SequenceStateBackend::SchedulerOwned
+        ) && self.model.supports_speculative_verify_rewind();
         let trimmable = self
             .pool
             .get_caches_mut(id)

@@ -575,6 +575,23 @@ impl LanguageModel for VisionLanguageModel {
         self.text_model.forward_layer_state(request, rows)
     }
 
+    fn can_snapshot_sequence(&self, seq_id: mlxcel_core::cache::SequenceId) -> bool {
+        self.text_model.can_snapshot_sequence(seq_id)
+    }
+
+    fn on_layer_state_restored(&self, seq_id: mlxcel_core::cache::SequenceId) {
+        self.text_model.on_layer_state_restored(seq_id)
+    }
+
+    fn rewind_layer_state(
+        &self,
+        seq_id: mlxcel_core::cache::SequenceId,
+        layers: &mut [mlxcel_core::cache::LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        self.text_model.rewind_layer_state(seq_id, layers, n)
+    }
+
     fn supports_padded_prefill(&self) -> bool {
         self.text_model.supports_padded_prefill()
     }

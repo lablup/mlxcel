@@ -703,3 +703,170 @@ fn chunked_snapshot_matches_llama4_encoder_and_gates_truncation_on_front_trim() 
         assert!(err.contains("does not support state checkpoints"), "{err}");
     }
 }
+
+#[test]
+fn a_bailing_moe_linear_snapshot_matches_the_model_owned_encoder() {
+    use crate::models::bailing_moe_linear::{
+        BAILING_MOE_LINEAR_LAYER_STATE_SNAPSHOT, BailingLinearCache, LinearAttentionCache,
+    };
+    let tokens = 5;
+    let mut rec = RecurrentState::with_slots(&["state"]);
+    rec.put("state", Some(rows(1, 3.0)));
+    rec.offset = tokens;
+    let mut kv = KVCache::new();
+    let _ = kv.update_and_fetch(rows(tokens, 1.0), rows(tokens, 2.0));
+    let state = vec![LayerState::Recurrent(rec), LayerState::Kv(kv)];
+
+    let policy = StatePolicy::new(BAILING_MOE_LINEAR_LAYER_STATE_SNAPSHOT, hybrid_kinds());
+    let got = policy
+        .snapshot(&state, tokens as usize)
+        .expect("snapshot")
+        .expect("bailing snapshot");
+
+    let mut linear = LinearAttentionCache::new();
+    linear.state = Some(rows(1, 3.0));
+    linear.offset = tokens;
+    let mut attn = KVCache::new();
+    let _ = attn.update_and_fetch(rows(tokens, 1.0), rows(tokens, 2.0));
+    let caches = [
+        BailingLinearCache::Linear(linear),
+        BailingLinearCache::Attention(attn),
+    ];
+    let mut want = ModelStateSnapshot::new("bailing_moe_linear", tokens as usize);
+    for (idx, cache) in caches.iter().enumerate() {
+        cache
+            .snapshot_into(&mut want, &format!("layer{idx}"))
+            .expect("model-owned snapshot");
+    }
+    assert_same_snapshot(&got, &want, "bailing_moe_linear snapshot");
+    assert_eq!(
+        got.tensor_names().collect::<Vec<_>>(),
+        vec![
+            "layer0.linear.state",
+            "layer1.attention.mode",
+            "layer1.attention.keys",
+            "layer1.attention.values",
+        ]
+    );
+}
+
+#[test]
+fn a_qwen3_next_snapshot_matches_the_model_owned_encoder() {
+    use crate::models::qwen3_next::QWEN3_NEXT_LAYER_STATE_SNAPSHOT;
+    let tokens = 5;
+    let state = filled_hybrid(tokens);
+    let policy = StatePolicy::new(QWEN3_NEXT_LAYER_STATE_SNAPSHOT, hybrid_kinds());
+    let got = policy
+        .snapshot(&state, tokens as usize)
+        .expect("snapshot")
+        .expect("qwen3_next snapshot");
+
+    let mut linear = GatedDeltaCache::new();
+    linear.conv_state = Some(rows(1, tokens as f32));
+    linear.state_cache = Some(rows(2, 7.0 + tokens as f32));
+    linear.offset = tokens;
+    let mut attention = KVCache::new();
+    let _ = attention.update_and_fetch(rows(tokens, 1.0), rows(tokens, 2.0));
+    let caches = [
+        Qwen3NextCache::Linear(linear),
+        Qwen3NextCache::Attention(attention),
+    ];
+    let mut want = ModelStateSnapshot::new("qwen3_next", tokens as usize);
+    for (idx, cache) in caches.iter().enumerate() {
+        cache
+            .snapshot_into(&mut want, &format!("layer{idx}"))
+            .expect("model-owned snapshot");
+    }
+    assert_same_snapshot(&got, &want, "qwen3_next snapshot");
+    assert_eq!(
+        got.tensor_names().collect::<Vec<_>>(),
+        vec![
+            "layer0.linear.conv_state",
+            "layer0.linear.state_cache",
+            "layer1.attention.mode",
+            "layer1.attention.keys",
+            "layer1.attention.values",
+        ]
+    );
+}
+
+#[test]
+fn kimi_linear_and_kimi_k3_snapshots_and_checkpoints_round_trip() {
+    use crate::models::kimi_k3::KIMI_K3_LAYER_STATE_SNAPSHOT;
+    use crate::models::kimi_linear::KIMI_LINEAR_LAYER_STATE_SNAPSHOT;
+
+    let kl_slots = ["q_conv_state", "k_conv_state", "v_conv_state", "ssm_state"];
+    let make_kl = |tokens: i32| {
+        let mut rec = RecurrentState::with_slots(&kl_slots);
+        for (i, slot) in kl_slots.iter().enumerate() {
+            rec.put(slot, Some(rows(1, (tokens + i as i32) as f32)));
+        }
+        rec.offset = tokens;
+        let mut kv = KVCache::new();
+        let _ = kv.update_and_fetch(rows(tokens, 1.0), rows(tokens, 2.0));
+        vec![LayerState::Recurrent(rec), LayerState::Kv(kv)]
+    };
+    let kl_policy = StatePolicy::new(KIMI_LINEAR_LAYER_STATE_SNAPSHOT, hybrid_kinds());
+    let kl_snap3 = kl_policy.snapshot(&make_kl(3), 3).unwrap().unwrap();
+    let kl_snap5 = kl_policy.snapshot(&make_kl(5), 5).unwrap().unwrap();
+    assert_eq!(
+        kl_snap3.tensor_names().collect::<Vec<_>>(),
+        vec![
+            "layer0.linear.q_conv_state",
+            "layer0.linear.k_conv_state",
+            "layer0.linear.v_conv_state",
+            "layer0.linear.ssm_state",
+            "layer1.attention.mode",
+            "layer1.attention.keys",
+            "layer1.attention.values",
+        ]
+    );
+    let kl_ckpt = kl_policy
+        .state_checkpoint(&kl_snap3)
+        .expect("kl checkpoint");
+    let kl_fresh = vec![
+        LayerState::Recurrent(RecurrentState::with_slots(&kl_slots)),
+        LayerState::Kv(KVCache::new()),
+    ];
+    let kl_rebuilt = kl_policy
+        .restore_from_checkpoint(kl_fresh, &kl_ckpt, &kl_snap5)
+        .expect("kl checkpoint restore");
+    assert_eq!(kl_rebuilt[0].offset(), 3);
+    assert_eq!(kl_rebuilt[1].offset(), 3);
+
+    let k3_slots = ["conv", "ssm"];
+    let make_k3 = |tokens: i32| {
+        let mut rec = RecurrentState::with_slots(&k3_slots);
+        rec.put("conv", Some(rows(1, tokens as f32)));
+        rec.put("ssm", Some(rows(2, (tokens + 4) as f32)));
+        rec.offset = tokens;
+        let mut kv = KVCache::new();
+        let _ = kv.update_and_fetch(rows(tokens, 1.0), rows(tokens, 2.0));
+        vec![LayerState::Recurrent(rec), LayerState::Kv(kv)]
+    };
+    let k3_policy = StatePolicy::new(KIMI_K3_LAYER_STATE_SNAPSHOT, hybrid_kinds());
+    let k3_snap3 = k3_policy.snapshot(&make_k3(3), 3).unwrap().unwrap();
+    let k3_snap5 = k3_policy.snapshot(&make_k3(5), 5).unwrap().unwrap();
+    assert_eq!(
+        k3_snap3.tensor_names().collect::<Vec<_>>(),
+        vec![
+            "layer0.linear.conv",
+            "layer0.linear.ssm",
+            "layer1.attention.mode",
+            "layer1.attention.keys",
+            "layer1.attention.values",
+        ]
+    );
+    let k3_ckpt = k3_policy
+        .state_checkpoint(&k3_snap3)
+        .expect("k3 checkpoint");
+    let k3_fresh = vec![
+        LayerState::Recurrent(RecurrentState::with_slots(&k3_slots)),
+        LayerState::Kv(KVCache::new()),
+    ];
+    let k3_rebuilt = k3_policy
+        .restore_from_checkpoint(k3_fresh, &k3_ckpt, &k3_snap5)
+        .expect("k3 checkpoint restore");
+    assert_eq!(k3_rebuilt[0].offset(), 3);
+    assert_eq!(k3_rebuilt[1].offset(), 3);
+}

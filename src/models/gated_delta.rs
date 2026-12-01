@@ -108,6 +108,107 @@ impl Default for GatedDeltaCache {
     }
 }
 
+/// The GatedDeltaNet tensors of a linear layer, in snapshot order.
+///
+/// Used by: Qwen3Next, Qwen3.5, Qwen4-Exp
+pub(crate) const GATED_DELTA_SLOTS: [&str; 2] = ["conv_state", "state_cache"];
+
+/// Stack-only guard that temporarily moves `GatedDeltaCache` out of a
+/// [`mlxcel_core::cache::RecurrentState`] and puts it back on drop.
+/// Zero heap allocation per layer/step.
+///
+/// Used by: Qwen3Next, Qwen3.5
+pub(crate) struct GatedDeltaGuard<'a> {
+    state: &'a mut mlxcel_core::cache::RecurrentState,
+    cache: GatedDeltaCache,
+}
+
+impl<'a> GatedDeltaGuard<'a> {
+    pub(crate) fn new(state: &'a mut mlxcel_core::cache::RecurrentState) -> Self {
+        let cache = GatedDeltaCache {
+            conv_state: state.take(GATED_DELTA_SLOTS[0]),
+            state_cache: state.take(GATED_DELTA_SLOTS[1]),
+            offset: state.offset,
+        };
+        Self { state, cache }
+    }
+}
+
+impl std::ops::Deref for GatedDeltaGuard<'_> {
+    type Target = GatedDeltaCache;
+
+    fn deref(&self) -> &GatedDeltaCache {
+        &self.cache
+    }
+}
+
+impl std::ops::DerefMut for GatedDeltaGuard<'_> {
+    fn deref_mut(&mut self) -> &mut GatedDeltaCache {
+        &mut self.cache
+    }
+}
+
+impl Drop for GatedDeltaGuard<'_> {
+    fn drop(&mut self) {
+        self.state
+            .put(GATED_DELTA_SLOTS[0], self.cache.conv_state.take());
+        self.state
+            .put(GATED_DELTA_SLOTS[1], self.cache.state_cache.take());
+        self.state.offset = self.cache.offset;
+    }
+}
+
+/// Uniform cache interface over [`mlxcel_core::cache::LayerState`] (scheduler-owned)
+/// and `Qwen3NextCache` (pipeline stage executors, tensor-parallel, DFlash),
+/// so decoder layers and speculative rollback run directly on both without a
+/// lending adapter (issue #3327).
+///
+/// Used by: Qwen3Next, Qwen3.5
+pub trait HybridLayerCache {
+    fn layer_offset(&self) -> i32;
+    fn as_attention_mut(&mut self) -> Option<&mut mlxcel_core::layers::KVCache>;
+    fn with_gated_delta_mut<R>(&mut self, f: impl FnOnce(&mut GatedDeltaCache) -> R) -> Option<R>;
+}
+
+impl HybridLayerCache for mlxcel_core::cache::LayerState {
+    fn layer_offset(&self) -> i32 {
+        self.offset()
+    }
+
+    fn as_attention_mut(&mut self) -> Option<&mut mlxcel_core::layers::KVCache> {
+        self.as_kv_mut()
+    }
+
+    fn with_gated_delta_mut<R>(&mut self, f: impl FnOnce(&mut GatedDeltaCache) -> R) -> Option<R> {
+        let recurrent = self.as_recurrent_mut()?;
+        let mut guard = GatedDeltaGuard::new(recurrent);
+        Some(f(&mut guard))
+    }
+}
+
+/// Construct a fresh [`mlxcel_core::cache::LayerState`] for a GatedDeltaNet
+/// linear layer with its snapshot slots declared.
+///
+/// Used by: Qwen3Next, Qwen3.5
+pub(crate) fn fresh_gated_delta_layer_state() -> mlxcel_core::cache::LayerState {
+    mlxcel_core::cache::LayerState::Recurrent(mlxcel_core::cache::RecurrentState::with_slots(
+        &GATED_DELTA_SLOTS,
+    ))
+}
+
+/// Pack a [`GatedDeltaCache`] into a [`mlxcel_core::cache::LayerState::Recurrent`].
+///
+/// Used by: Qwen3Next, Qwen3.5
+pub(crate) fn gated_delta_into_layer_state(
+    delta: GatedDeltaCache,
+) -> mlxcel_core::cache::LayerState {
+    let mut state = mlxcel_core::cache::RecurrentState::with_slots(&GATED_DELTA_SLOTS);
+    state.put(GATED_DELTA_SLOTS[0], delta.conv_state);
+    state.put(GATED_DELTA_SLOTS[1], delta.state_cache);
+    state.offset = delta.offset;
+    mlxcel_core::cache::LayerState::Recurrent(state)
+}
+
 // Core Functions.
 /// Compute gating values from A_log, a, and dt_bias.
 /// g = exp(-exp(A_log.astype(float32)) * softplus(a + dt_bias))

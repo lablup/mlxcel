@@ -1043,6 +1043,33 @@ pub trait LanguageModel {
         Err("model does not run on scheduler-owned layer state".to_string())
     }
 
+    /// Whether sequence `seq_id` is eligible to donate a prompt-cache snapshot
+    /// on the generic scheduler-owned path. Defaults to `true`; a family that
+    /// declines snapshots while per-sequence side state (e.g. image/video
+    /// MRoPE positions) is present overrides this to return `false`.
+    fn can_snapshot_sequence(&self, _seq_id: crate::cache::SequenceId) -> bool {
+        true
+    }
+
+    /// Notification that scheduler-owned layer state for `seq_id` was just
+    /// replaced from a prompt-cache snapshot or checkpoint. Families that keep
+    /// per-sequence side state bound to the previous forward (such as a
+    /// speculative rollback log) clear it here.
+    fn on_layer_state_restored(&self, _seq_id: crate::cache::SequenceId) {}
+
+    /// Rewind the last `n` appended positions of scheduler-owned `layers` for
+    /// `seq_id`, for a family whose [`Self::supports_speculative_verify_rewind`]
+    /// is `true` and whose recurrent/auxiliary state requires model-guided
+    /// replay rather than per-layer [`crate::cache::LayerState::rewind_decode_appends`].
+    fn rewind_layer_state(
+        &self,
+        _seq_id: crate::cache::SequenceId,
+        _layers: &mut [crate::cache::LayerState],
+        _n: i32,
+    ) -> Result<(), String> {
+        Err("model does not implement rewind_layer_state".to_string())
+    }
+
     /// Describe how one sequence's runtime state should be allocated.
     ///
     /// A family that reports [`Self::layer_state_kinds`] is scheduler-owned.

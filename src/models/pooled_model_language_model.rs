@@ -247,6 +247,9 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
         if !self.scheduler_owned {
             return self.model.snapshot_sequence_state(seq, token_len);
         }
+        if !self.model.can_snapshot_sequence(seq) {
+            return None;
+        }
         let id = *self.ids.borrow().get(&seq)?;
         state_snapshot::snapshot_sequence_state(&self.model, &self.pool.borrow(), id, token_len)
     }
@@ -265,7 +268,9 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
             &mut self.pool.borrow_mut(),
             id,
             snapshot,
-        )
+        )?;
+        self.model.on_layer_state_restored(seq);
+        Ok(())
     }
 
     fn restore_sequence_state_truncated(
@@ -286,7 +291,9 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
             id,
             snapshot,
             target_len,
-        )
+        )?;
+        self.model.on_layer_state_restored(seq);
+        Ok(())
     }
 
     fn snapshot_truncatable_to(&self, snapshot: &ModelStateSnapshot, target_len: usize) -> bool {
@@ -318,7 +325,9 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
             id,
             checkpoint,
             donor,
-        )
+        )?;
+        self.model.on_layer_state_restored(seq);
+        Ok(())
     }
 
     /// The engine's decode rewind: every layer, in order.
@@ -332,6 +341,9 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
             ));
         }
         self.with_layer_state_mut(seq, |state| {
+            if self.model.supports_speculative_verify_rewind() {
+                return self.model.rewind_layer_state(seq, state, n);
+            }
             state
                 .iter_mut()
                 .enumerate()
@@ -480,6 +492,23 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
         rows: &mut [&mut [LayerState]],
     ) -> Result<UniquePtr<MlxArray>, String> {
         self.model.forward_layer_state(request, rows)
+    }
+
+    fn can_snapshot_sequence(&self, seq_id: SequenceId) -> bool {
+        self.model.can_snapshot_sequence(seq_id)
+    }
+
+    fn on_layer_state_restored(&self, seq_id: SequenceId) {
+        self.model.on_layer_state_restored(seq_id)
+    }
+
+    fn rewind_layer_state(
+        &self,
+        seq_id: SequenceId,
+        layers: &mut [LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        self.model.rewind_layer_state(seq_id, layers, n)
     }
 
     fn sequence_state_layout(&self) -> SequenceStateLayout {

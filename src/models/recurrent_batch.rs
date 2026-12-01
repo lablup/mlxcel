@@ -6,8 +6,9 @@
 //! GraniteMoeHybrid, Falcon-H1, PLaMo2, Qwen3-Next, Qwen 3.5, Kimi Linear,
 //! Kimi K3, and Bailing MoE Linear.
 
-use super::gated_delta::GatedDeltaCache;
+use super::gated_delta::{GATED_DELTA_SLOTS, GatedDeltaCache};
 use super::mamba2::Mamba2Cache;
+use mlxcel_core::cache::RecurrentState;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 pub(crate) enum StackedRows {
@@ -108,67 +109,56 @@ pub(crate) fn split_mamba2(state: &Mamba2Cache, batch: usize) -> Vec<Mamba2Cache
         .collect()
 }
 
-pub(crate) fn gated_delta_rows_uniform(rows: &[&GatedDeltaCache]) -> bool {
-    optional_rows_uniform(
-        &rows
-            .iter()
-            .map(|row| row.conv_state.as_deref())
-            .collect::<Vec<_>>(),
-    ) && optional_rows_uniform(
-        &rows
-            .iter()
-            .map(|row| row.state_cache.as_deref())
-            .collect::<Vec<_>>(),
-    )
+pub(crate) fn recurrent_slots_uniform(rows: &[&RecurrentState], slots: &[&str]) -> bool {
+    slots.iter().all(|slot| {
+        optional_rows_uniform(&rows.iter().map(|row| row.get(slot)).collect::<Vec<_>>())
+    })
 }
 
-pub(crate) fn stack_gated_delta(rows: &[&GatedDeltaCache]) -> Option<GatedDeltaCache> {
-    if !gated_delta_rows_uniform(rows) {
+pub(crate) fn stack_gated_delta_from_recurrent(
+    rows: &[&RecurrentState],
+) -> Option<GatedDeltaCache> {
+    if !recurrent_slots_uniform(rows, &GATED_DELTA_SLOTS) {
         return None;
     }
     Some(GatedDeltaCache {
         conv_state: stack_optional_rows(
             &rows
                 .iter()
-                .map(|row| row.conv_state.as_deref())
+                .map(|row| row.get(GATED_DELTA_SLOTS[0]))
                 .collect::<Vec<_>>(),
         )
         .into_option(),
         state_cache: stack_optional_rows(
             &rows
                 .iter()
-                .map(|row| row.state_cache.as_deref())
+                .map(|row| row.get(GATED_DELTA_SLOTS[1]))
                 .collect::<Vec<_>>(),
         )
         .into_option(),
-        // Recurrence math does not read the scalar offset. Callers restore
-        // each row's own monotonic value after the batched step.
         offset: 0,
     })
 }
 
-pub(crate) fn split_gated_delta(
+pub(crate) fn split_gated_delta_into_recurrent(
     state: &GatedDeltaCache,
-    previous_offsets: &[i32],
-) -> Vec<GatedDeltaCache> {
-    let batch = previous_offsets.len();
-    let split = |state: &Option<UniquePtr<MlxArray>>| match state {
-        Some(state) => split_rows(state, batch)
+    rows: &mut [&mut RecurrentState],
+) {
+    let batch = rows.len();
+    let split = |tensor: &Option<UniquePtr<MlxArray>>| match tensor {
+        Some(tensor) => split_rows(tensor, batch)
             .into_iter()
             .map(Some)
             .collect::<Vec<_>>(),
         None => (0..batch).map(|_| None).collect(),
     };
-    split(&state.conv_state)
-        .into_iter()
-        .zip(split(&state.state_cache))
-        .zip(previous_offsets)
-        .map(|((conv_state, state_cache), offset)| GatedDeltaCache {
-            conv_state,
-            state_cache,
-            offset: offset + 1,
-        })
-        .collect()
+    let convs = split(&state.conv_state);
+    let states = split(&state.state_cache);
+    for ((row, conv), ssm) in rows.iter_mut().zip(convs).zip(states) {
+        row.put(GATED_DELTA_SLOTS[0], conv);
+        row.put(GATED_DELTA_SLOTS[1], ssm);
+        row.offset += 1;
+    }
 }
 
 #[cfg(test)]
