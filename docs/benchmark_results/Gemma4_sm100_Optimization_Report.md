@@ -94,12 +94,14 @@ Findings that carry over to other models:
 
 `src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu` overlays the upstream file with TC4 as `fp_qmv_tc_single`. It is selected for compute capability 10.x, nvfp4 (group 16), a single input row, `K % 128 == 0`, `N % 16 == 0` and f16 or bf16 activations, with 4, 8 or 16 warps per block chosen from K; `MLXCEL_FP_QMV_TC=0` restores the stock kernel. `src/lib/mlxcelverse/CMakeLists.txt` adds the architecture-specific image to that one translation unit, as it already did for `fp_quantize.cu`; a plain image keeps a byte-permute software unpack so the kernel stays correct there.
 
-Model, pp512/tg128, `test-fast` build (release numbers follow in the next update):
+Model, pp512/tg128, release build, two repetitions each:
 
 | Arm | Graphs off decode | Graphs on decode | Prefill |
 |-----|-------------------|------------------|---------|
-| `MLXCEL_FP_QMV_TC=0` (stock) | 51.29 tok/s | 60.40 tok/s | 2623 to 2952 tok/s |
-| TC4 | 57.11 tok/s (+11%) | 79.44 tok/s (+32%) | 2882 to 2987 tok/s |
+| `MLXCEL_FP_QMV_TC=0` (stock) | 51.73, 51.29 tok/s | 63.15, 63.31 tok/s | 2904 to 2975 tok/s |
+| TC4 | 61.70, 57.24 tok/s | **79.36, 79.45 tok/s** (+26%) | 2737 to 2983 tok/s |
+
+With graphs off the decode rate moves with host state between repetitions; with graphs on it repeats to 0.1%. nsys with graphs off puts the NVFP4 GEMV at 4.53 ms per token (25.6 us per launch, against 7.78 ms before) and total kernel time at 15.32 ms per token (was 18.60).
 
 ### Validation
 
@@ -107,11 +109,39 @@ Model, pp512/tg128, `test-fast` build (release numbers follow in the next update
 - Greedy generation through `mlxcel-server`, 8 prompts, up to 200 tokens, stock against TC4: 5 of 8 identical over the whole length; the other 3 first differ at tokens 76, 117 and 150, each at a near-tie (the chosen token's logprob is -0.625 to -0.75 in both arms).
 - The teacher-forced `examples/logit_trace` could not be used. It did not compile on the branch base (`Gemma4MtpTargetAdapter::new_with_block_size` was renamed in #3643; fixed here by calling `fallback_with_block_size`), and once built it loses the context for Gemma 4: the stock arm scores a mean NLL of 10.6 and 22% top-1 on `docs/architecture.md` in the `chain` arm and NLL 7 to 26 per position in the generic arm, while `mlxcel generate` on the same checkpoint is coherent. The harness still passes caches that the scheduler-owned Gemma 4 forward from #3643 no longer reads. Two runs of the stock arm were byte-identical, so the harness is deterministic, just not measuring a model with context.
 
+## Step 3: CUDA graphs for Gemma 4 on compute capability 10.x
+
+Gemma 4 loads forced `MLX_USE_CUDA_GRAPHS=0` on every CUDA device because of #688, a decode collapse to `<pad>` observed on GB10 (12.1) whose root cause was never found. On the B200 it does not reproduce:
+
+- Greedy output through `mlxcel-server` with graphs on is token-identical to graphs off for all 8 prompts (200 tokens each), on a first pass and on a repeated pass. A repeated pass differs from the first pass at token 38 of one prompt in both arms alike; that comes from the prompt-prefix cache changing the prefill of a repeated prompt, not from graph capture.
+- Captured decode is the faster configuration by a wide margin: 63.2 against 51.7 tok/s on the stock kernels and 79.4 against 61.7 (57.2) with TC4.
+
+A side observation that changes how to read profiles: with graphs on the step takes 12.6 ms, less than the 15.3 ms of kernel time nsys measures with graphs off. Small kernels run much shorter back to back inside a graph (a single-row 5376-wide RMSNorm measures 1.75 us in a captured microbenchmark against 6.1 us per launch in the uncaptured model), and independent nodes can overlap. Graphs-off kernel times therefore overstate the small kernels, and `--cuda-graph-trace=node` slows the captured step down to 54.6 tok/s, so neither is a faithful per-kernel breakdown of the configuration that ships.
+
+`cuda_graph_hazard_cleared_on` in `src/loading/mod.rs` now leaves capture on for Gemma 4 when the device reports compute capability 10.x (B200, B300); GB10 and every other or unknown capability keep the #688 default, and an explicit `MLX_USE_CUDA_GRAPHS` still wins either way. Result with no environment set: 80.33 tok/s decode, 2964 tok/s prefill (test-fast build).
+
+## Build times on this host
+
+The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
+
+| Build | Wall time | Shape |
+|-------|-----------|-------|
+| release, clean | 24 min 28 s | |
+| release, after a CMakeLists or overlay change | 19 min 19 s | 6.5 min on all 8 cores (MLX C++/CUDA), then 12.5 min on one core (Rust fat LTO, `codegen-units = 1`) |
+| test-fast, after a CMakeLists or overlay change | 9 min 39 s | 7 min on 8 cores, then 2.5 min on one core |
+| test-fast, Rust-only change | 1 min 48 s | |
+
+More cores shorten only the parallel MLX part; the single-core Rust phase dominates release rebuilds. Kernel work is therefore iterated in a standalone microbenchmark and in `test-fast`, and release builds are kept for the numbers quoted here.
+
 ## Plan
 
-1. Decode NVFP4 GEMV on tensor cores, numerics unchanged (W4A16, fp32 accumulation).
-2. RMSNorm and the small elementwise kernels around it (2.4 ms per token in 414 launches).
-3. CUDA graph capture for Gemma 4 on sm_100, after a determinism check.
-4. Native NVFP4 (W4A4) through the block-scaled tensor-core path: cuBLASLt `qqmm` for prefill, using the checkpoint's `input_scale`; this changes numerics and is gated on a logit-trace comparison.
-5. Optional reduced-precision attention projections and `lm_head` (they are over half the decode bytes), gated the same way.
-6. Build for `100a`/`103a` so architecture-specific instructions are available; B300 (sm_103) is compile-checked only on this host.
+| Item | State |
+|------|-------|
+| Decode NVFP4 GEMV on tensor cores (W4A16 numerics) | done, Step 2 |
+| CUDA graph capture for Gemma 4 on compute capability 10.x | done, Step 3 |
+| Small kernels around attention: RMSNorm (hidden and per-head), RoPE, elementwise; fusion candidates | next; needs a per-kernel view of the captured step |
+| bf16 attention GEMVs: q/k/v in one launch, small-N shapes at 4.1 to 4.7 TB/s | open |
+| Native NVFP4 (W4A4) prefill through cuBLASLt `qqmm`, using the checkpoint's `input_scale` | open; changes numerics |
+| Reduced-precision attention projections and `lm_head` (over half the decode bytes) | open; changes numerics |
+| Arch-specific builds (`100a`, `103a`); B300 compile check | partly done: `fp_qmv.cu` and `fp_quantize.cu` already get the arch-specific image |
+| Teacher-forced logit trace for Gemma 4 after #3643 | open (harness defect, separate issue) |

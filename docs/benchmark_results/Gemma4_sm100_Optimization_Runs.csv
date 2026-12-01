@@ -46,3 +46,28 @@ s2-04,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,test-fast,on,pp512/tg12
 s2-val-01,2026-12-02,2-nvfp4-gemv,microbench,stock arithmetic vs fp64,nvcc sm_100a,n/a,21504x5376,relative_error,1.64e-3,ratio,same for TC4
 s2-val-01,2026-12-02,2-nvfp4-gemv,microbench,stock arithmetic vs fp64,nvcc sm_100a,n/a,5376x21504,relative_error,1.66e-3,ratio,same for TC4
 s2-val-02,2026-12-02,2-nvfp4-gemv,model,TC4 vs stock greedy,test-fast,off,8 prompts x 200 tokens,identical_sequences,5,of 8,others first differ at tokens 76/117/150 on near-ties
+s2-r1,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),release,off,pp512/tg128,decode,51.73,tok/s,rep 1
+s2-r1,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),release,off,pp512/tg128,prefill,2904.27,tok/s,rep 1
+s2-r2,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),release,on,pp512/tg128,decode,63.15,tok/s,rep 1
+s2-r2,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),release,on,pp512/tg128,prefill,2966.64,tok/s,rep 1
+s2-r3,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,off,pp512/tg128,decode,61.70,tok/s,rep 1
+s2-r3,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,off,pp512/tg128,prefill,2897.82,tok/s,rep 1
+s2-r4,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,on,pp512/tg128,decode,79.36,tok/s,rep 1
+s2-r4,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,on,pp512/tg128,prefill,2983.17,tok/s,rep 1
+s2-r5,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),release,off,pp512/tg128,decode,51.29,tok/s,rep 2
+s2-r5,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),release,off,pp512/tg128,prefill,2907.63,tok/s,rep 2
+s2-r6,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),release,on,pp512/tg128,decode,63.31,tok/s,rep 2
+s2-r6,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),release,on,pp512/tg128,prefill,2975.31,tok/s,rep 2
+s2-r7,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,off,pp512/tg128,decode,57.24,tok/s,rep 2; graphs-off decode varies with host state
+s2-r7,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,off,pp512/tg128,prefill,2885.06,tok/s,rep 2
+s2-r8,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,on,pp512/tg128,decode,79.45,tok/s,rep 2
+s2-r8,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,on,pp512/tg128,prefill,2737.16,tok/s,rep 2
+s2-p1,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,off,tg64,fp_qmv_tc_single,4.528,ms/token,nsys; was 7.777 for fp_qmv_single
+s2-p1,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,off,tg64,gpu_kernel_time,15.32,ms/token,nsys; was 18.60
+s3-v1,2026-12-02,3-cuda-graphs,model,graphs on vs off greedy (first pass),test-fast,on,8 prompts x 200 tokens,identical_sequences,8,of 8,TC on in both arms
+s3-v2,2026-12-02,3-cuda-graphs,model,graphs on vs off greedy (second pass),test-fast,on,8 prompts x 200 tokens,identical_sequences,8,of 8,a repeated pass diverges at token 38 of prompt 5 in both arms (prefix-cache prefill)
+s3-01,2026-12-02,3-cuda-graphs,model,graphs default-on for Gemma 4 on CC 10.x,test-fast,default,pp512/tg128,decode,80.33,tok/s,no MLX_USE_CUDA_GRAPHS set
+s3-01,2026-12-02,3-cuda-graphs,model,graphs default-on for Gemma 4 on CC 10.x,test-fast,default,pp512/tg128,prefill,2964.31,tok/s,no MLX_USE_CUDA_GRAPHS set
+s3-b1,2026-12-02,3-cuda-graphs,build,release incremental (CMakeLists + overlay change),release,n/a,cargo build --bin mlxcel-bench-decode,wall_time,1159,s,6.5 min on 8 cores (MLX C++/CUDA) then 12.5 min on 1 core (Rust fat LTO)
+s3-b2,2026-12-02,3-cuda-graphs,build,test-fast incremental (CMakeLists + overlay change),test-fast,n/a,cargo build --bin mlxcel-bench-decode,wall_time,579,s,7 min on 8 cores then 2.5 min on 1 core
+s3-b3,2026-12-02,3-cuda-graphs,build,test-fast incremental (Rust-only change),test-fast,n/a,cargo build --bin mlxcel-bench-decode,wall_time,108,s,
