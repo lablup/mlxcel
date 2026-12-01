@@ -263,6 +263,7 @@ pub mod lfm2;
 pub mod lfm2_embedding;
 pub mod lfm3;
 pub mod lfm3_audio;
+pub mod lfm3_omni;
 pub mod lille_130m;
 pub mod limite;
 pub(crate) mod limite_layers;
@@ -473,6 +474,7 @@ pub use laguna::{LagunaModel, LagunaWrapper};
 pub use lfm2::Lfm2Model;
 pub use lfm3::Lfm3Model;
 pub use lfm3_audio::{Lfm3AudioConfig, Lfm3AudioModel};
+pub use lfm3_omni::{Lfm3OmniConfig, Lfm3OmniModel};
 pub use lille_130m::Lille130mModel;
 pub use limite::{LimiteModel, LimiteWrapper};
 pub use llada2_moe::Llada2MoeModel;
@@ -851,6 +853,8 @@ pub enum ModelType {
     Lfm3VL, // LFM3-VL (lfm3_vl): LFM3 text backbone + conv/attention vision tower
     /// LFM3-Audio: LFM3 backbone + log-mel encoder + MaskGIT depth decoder.
     Lfm3Audio,
+    /// LFM3-Omni: LFM3-Audio plus the LFM3-VL vision tower and projector.
+    Lfm3Omni,
     Lfm2Moe,
     Lfm2VL, // LFM2-VL (lfm2_vl): packed-patch SigLIP2 ViT + LFM2 hybrid text
 
@@ -1135,6 +1139,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Lfm3,
     ModelType::Lfm3VL,
     ModelType::Lfm3Audio,
+    ModelType::Lfm3Omni,
     ModelType::Lfm2Moe,
     ModelType::Lfm2VL,
     ModelType::Inkling,
@@ -1448,6 +1453,10 @@ impl ModelType {
             ),
             ModelType::Lfm3Audio => (
                 "LFM3-Audio (log-mel encoder + MaskGIT depth decoder + Liquid codec)",
+                "Liquid",
+            ),
+            ModelType::Lfm3Omni => (
+                "LFM3-Omni (LFM3-VL vision tower + LFM3-Audio speech in, text or speech out)",
                 "Liquid",
             ),
             ModelType::Lfm2Moe => ("LFM2-MoE (sigmoid-gated experts)", "Liquid"),
@@ -1892,6 +1901,7 @@ mod metadata_tests {
             Lfm3,
             Lfm3VL,
             Lfm3Audio,
+            Lfm3Omni,
             Lfm2Moe,
             Lfm2VL,
             Inkling,

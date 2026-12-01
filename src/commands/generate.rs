@@ -846,8 +846,10 @@ fn cli_system_prompt(args: &GenerateArgs) -> Option<String> {
     if args.generation.output_audio.is_some() || args.generation.audio.is_none() {
         return None;
     }
-    let is_lfm3_audio = mlxcel::models::get_model_type(Path::new(&args.model.model)).ok()
-        == Some(mlxcel::models::ModelType::Lfm3Audio);
+    let is_lfm3_audio = matches!(
+        mlxcel::models::get_model_type(Path::new(&args.model.model)).ok(),
+        Some(mlxcel::models::ModelType::Lfm3Audio) | Some(mlxcel::models::ModelType::Lfm3Omni)
+    );
     is_lfm3_audio.then(|| "Perform ASR in English.".to_string())
 }
 
@@ -1156,6 +1158,7 @@ fn cli_video_content_part_count(model_path: &Path, num_videos: usize) -> usize {
         Ok(
             mlxcel::models::ModelType::Gemma4Unified
             | mlxcel::models::ModelType::Lfm3VL
+            | mlxcel::models::ModelType::Lfm3Omni
             | mlxcel::models::ModelType::Qwen2VL
             | mlxcel::models::ModelType::Qwen25VL
             | mlxcel::models::ModelType::Qwen3VL
@@ -3360,17 +3363,19 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
             !args.generation.no_chat_template,
             "--output-audio requires the chat template; do not combine it with --no-chat-template"
         );
-        // LFM3-Audio speaks about the clip it heard, so its interleaved and
-        // speech-chat modes take one `--audio`; every other speech-output
-        // family is still text-only.
-        let lfm3_audio = mlxcel::models::get_model_type(Path::new(&args.model.model)).ok()
-            == Some(mlxcel::models::ModelType::Lfm3Audio);
+        // LFM3-Audio and LFM3-Omni speak about the clip they heard, so their
+        // interleaved and speech-chat modes take one `--audio`; every other
+        // speech-output family is still text-only.
+        let lfm3_speech = matches!(
+            mlxcel::models::get_model_type(Path::new(&args.model.model)).ok(),
+            Some(mlxcel::models::ModelType::Lfm3Audio) | Some(mlxcel::models::ModelType::Lfm3Omni)
+        );
         ensure!(
             args.generation.image.is_empty()
                 && args.generation.video.is_empty()
-                && (args.generation.audio.is_none() || lfm3_audio),
+                && (args.generation.audio.is_none() || lfm3_speech),
             "--output-audio currently supports text-only prompts (no --image/--audio/--video), \
-             except LFM3-Audio, which accepts --audio"
+             except LFM3-Audio and LFM3-Omni, which accept --audio"
         );
     }
 
@@ -3681,18 +3686,24 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
         if args.generation.output_audio.is_some()
             && !matches!(
                 model,
-                mlxcel::LoadedModel::Qwen3OmniMoe(_) | mlxcel::LoadedModel::Lfm3Audio(_)
+                mlxcel::LoadedModel::Qwen3OmniMoe(_)
+                    | mlxcel::LoadedModel::Lfm3Audio(_)
+                    | mlxcel::LoadedModel::Lfm3Omni(_)
             )
         {
             anyhow::bail!(
-                "--output-audio is only supported for Qwen3-Omni and LFM3-Audio models \
+                "--output-audio is only supported for Qwen3-Omni, LFM3-Audio and LFM3-Omni models \
                  (this model has no speech-output stack)"
             );
         }
-        // LFM3-Audio generates text and speech in one interleaved slot loop, so
-        // --output-audio runs the loop here instead of after text generation.
+        // LFM3-Audio and LFM3-Omni generate text and speech in one interleaved
+        // slot loop, so --output-audio runs the loop here instead of after text
+        // generation.
         if args.generation.output_audio.is_some()
-            && matches!(model, mlxcel::LoadedModel::Lfm3Audio(_))
+            && matches!(
+                model,
+                mlxcel::LoadedModel::Lfm3Audio(_) | mlxcel::LoadedModel::Lfm3Omni(_)
+            )
         {
             super::generate_lfm3_audio::run_speech_generation(
                 &model,

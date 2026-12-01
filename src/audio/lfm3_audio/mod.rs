@@ -239,6 +239,125 @@ impl SlotModel for Lfm3AudioModel {
     }
 }
 
+/// Apply the LFM3-Audio sanitize chain to a weight map.
+///
+/// Exposed for LFM3-Omni, which composes this model and applies the same chain
+/// after renaming its `audio_encoder.` keys (issue #3216). Idempotent on the
+/// canonical MLX layout.
+pub(crate) fn sanitize_weights(weights: &mut WeightMap) {
+    sanitize(weights);
+}
+
+/// Either LFM3 speech model: plain LFM3-Audio or the LFM3-Omni composition.
+///
+/// Both drive the same slot loop, so the CLI's `--output-audio` path and the
+/// server's `/v1/audio/*` provider take this one enum instead of duplicating the
+/// dispatch. The Omni arm only changes the speech sampling defaults; vision
+/// input is not part of the speech output path.
+pub enum SpeechModel {
+    Audio(Lfm3AudioModel),
+    Omni(crate::models::Lfm3OmniModel),
+}
+
+impl SpeechModel {
+    /// Load the checkpoint, choosing the composition by `model_type`.
+    pub fn load(path: &str) -> Result<Self, String> {
+        let model_type = crate::models::get_model_type(std::path::Path::new(path)).ok();
+        if model_type == Some(crate::models::ModelType::Lfm3Omni) {
+            let (model, _config) = crate::models::Lfm3OmniModel::load(path)?;
+            Ok(Self::Omni(model))
+        } else {
+            let (model, _config) = Lfm3AudioModel::load(path)?;
+            Ok(Self::Audio(model))
+        }
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &Lfm3AudioConfig {
+        match self {
+            Self::Audio(model) => &model.config,
+            Self::Omni(model) => &model.config.audio,
+        }
+    }
+
+    #[must_use]
+    pub fn audio_sampling(&self) -> sampler::AudioSampling {
+        match self {
+            Self::Audio(_) => sampler::AudioSampling::default(),
+            Self::Omni(model) => model.audio_sampling(),
+        }
+    }
+
+    /// Decode speech frames to a waveform, loading the codec on first use.
+    pub fn decode_frames(&self, frames: &[[i32; 12]]) -> Result<(Vec<f32>, u32), String> {
+        match self {
+            Self::Audio(model) => model.decode_frames(frames),
+            Self::Omni(model) => model.audio.decode_frames(frames),
+        }
+    }
+}
+
+impl SlotModel for SpeechModel {
+    fn slot_config(&self) -> SlotConfig {
+        match self {
+            Self::Audio(model) => model.slot_config(),
+            Self::Omni(model) => model.slot_config(),
+        }
+    }
+
+    fn embed_prompt(
+        &self,
+        ids: &[i32],
+        media: &SlotMedia,
+    ) -> Result<(Vec<i32>, UniquePtr<MlxArray>), String> {
+        match self {
+            Self::Audio(model) => model.embed_prompt(ids, media),
+            Self::Omni(model) => model.embed_prompt(ids, media),
+        }
+    }
+
+    fn forward_hidden(&self, embeds: &MlxArray) -> UniquePtr<MlxArray> {
+        match self {
+            Self::Audio(model) => model.forward_hidden(embeds),
+            Self::Omni(model) => model.forward_hidden(embeds),
+        }
+    }
+
+    fn text_logits(&self, hidden: &MlxArray) -> UniquePtr<MlxArray> {
+        match self {
+            Self::Audio(model) => model.text_logits(hidden),
+            Self::Omni(model) => model.text_logits(hidden),
+        }
+    }
+
+    fn frame_codes(
+        &self,
+        hidden: &MlxArray,
+        audio: &sampler::AudioSampling,
+        order: &[usize; 12],
+        history: Option<&MlxArray>,
+    ) -> [i32; 12] {
+        match self {
+            Self::Audio(model) => model.frame_codes(hidden, audio, order, history),
+            Self::Omni(model) => model.frame_codes(hidden, audio, order, history),
+        }
+    }
+
+    fn text_embed(&self, token: i32) -> UniquePtr<MlxArray> {
+        match self {
+            Self::Audio(model) => model.text_embed(token),
+            Self::Omni(model) => model.text_embed(token),
+        }
+    }
+
+    fn frame_embed(&self, codes: &[i32; 12]) -> UniquePtr<MlxArray> {
+        match self {
+            Self::Audio(model) => model.frame_embed(codes),
+            Self::Omni(model) => model.frame_embed(codes),
+        }
+    }
+}
+
 /// Training-export key prefixes -> module paths. Idempotent on the MLX
 /// conversions, whose keys are already canonical.
 fn sanitize(weights: &mut WeightMap) {

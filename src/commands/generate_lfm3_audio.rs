@@ -21,7 +21,10 @@ use std::path::Path;
 use anyhow::{Result, anyhow};
 use mlxcel::LoadedModel;
 use mlxcel::audio::lfm3_audio::features::extract_features;
-use mlxcel::audio::lfm3_audio::{Slot, SlotMedia, SlotOptions, SpeechMode, stream_slots};
+use mlxcel::audio::lfm3_audio::sampler::{AudioSampling, TextSampling};
+use mlxcel::audio::lfm3_audio::{
+    Slot, SlotMedia, SlotModel, SlotOptions, SpeechMode, stream_slots,
+};
 
 use crate::GenerateArgs;
 use crate::MlxcelTokenizer;
@@ -73,11 +76,45 @@ pub(crate) fn run_speech_generation(
     tokenizer: &MlxcelTokenizer,
     prompt_tokens: &[i32],
 ) -> Result<()> {
-    let LoadedModel::Lfm3Audio(audio_model) = model else {
-        anyhow::bail!(
-            "--output-audio for this family expects a speech-output model (Qwen3-Omni or LFM3-Audio)"
-        );
-    };
+    match model {
+        LoadedModel::Lfm3Audio(audio_model) => run_speech_loop(
+            audio_model,
+            audio_model.config.audio_eos_code,
+            AudioSampling::default(),
+            |frames| audio_model.decode_frames(frames),
+            args,
+            tokenizer,
+            prompt_tokens,
+        ),
+        LoadedModel::Lfm3Omni(omni_model) => run_speech_loop(
+            omni_model,
+            omni_model.config.audio.audio_eos_code,
+            omni_model.audio_sampling(),
+            |frames| omni_model.audio.decode_frames(frames),
+            args,
+            tokenizer,
+            prompt_tokens,
+        ),
+        _ => anyhow::bail!(
+            "--output-audio for this family expects a speech-output model (Qwen3-Omni, \
+             LFM3-Audio or LFM3-Omni)"
+        ),
+    }
+}
+
+fn run_speech_loop<M, D>(
+    audio_model: &M,
+    eos_code: i32,
+    audio_sampling: AudioSampling,
+    decode_frames: D,
+    args: &GenerateArgs,
+    tokenizer: &MlxcelTokenizer,
+    prompt_tokens: &[i32],
+) -> Result<()>
+where
+    M: SlotModel,
+    D: Fn(&[[i32; 12]]) -> std::result::Result<(Vec<f32>, u32), String>,
+{
     let mode = match args.generation.speech_mode {
         crate::SpeechModeArg::Auto => None,
         crate::SpeechModeArg::Audio => Some(SpeechMode::Audio),
@@ -108,6 +145,7 @@ pub(crate) fn run_speech_generation(
         max_slots,
         mode,
         text: text_sampling(args),
+        audio: audio_sampling,
         ..SlotOptions::default()
     };
 
@@ -119,7 +157,7 @@ pub(crate) fn run_speech_generation(
         match slot {
             Slot::Text(token) => tokens.push(token),
             Slot::Frame(codes) => {
-                if codes[0] != audio_model.config.audio_eos_code {
+                if codes[0] != eos_code {
                     frames.push(codes);
                 }
             }
@@ -130,9 +168,7 @@ pub(crate) fn run_speech_generation(
     let text = tokenizer.decode(&ids, true).unwrap_or_default();
     println!("{}", text.trim());
 
-    let (samples, sample_rate) = audio_model
-        .decode_frames(&frames)
-        .map_err(anyhow::Error::msg)?;
+    let (samples, sample_rate) = decode_frames(&frames).map_err(anyhow::Error::msg)?;
     if samples.is_empty() {
         println!(
             "[Speech] the answer produced no speech frames; writing an empty {} Hz WAV",
@@ -152,8 +188,7 @@ pub(crate) fn run_speech_generation(
     Ok(())
 }
 
-fn text_sampling(args: &GenerateArgs) -> mlxcel::audio::lfm3_audio::sampler::TextSampling {
-    use mlxcel::audio::lfm3_audio::sampler::TextSampling;
+fn text_sampling(args: &GenerateArgs) -> TextSampling {
     let sampling = &args.sampling;
     TextSampling {
         temperature: (sampling.temp > 0.0).then_some(sampling.temp),

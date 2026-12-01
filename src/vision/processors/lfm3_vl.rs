@@ -138,28 +138,69 @@ fn linspace_indices(total_frames: usize, count: usize) -> Vec<usize> {
         .collect()
 }
 
+/// How one temporal group's timestamp is derived from its first and last
+/// source frame indices.
+///
+/// The two released processors differ only in the arithmetic: LFM3-VL divides
+/// each index by the frame rate before averaging, while the LFM3-Omni reference
+/// divides the index sum once. Mathematically the same value, but the two
+/// orderings round differently at a one-decimal boundary (for example indices
+/// `[1, 2]` at 10 fps: LFM3-VL yields `0.2`, LFM3-Omni `0.1`). Keeping the rule
+/// as a parameter of one implementation means a new family selects a rule
+/// instead of copying the loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GroupSecondsRule {
+    /// `(first / fps + last / fps) / 2` (LFM3-VL, the Qwen3-VL family).
+    #[default]
+    PerFrame,
+    /// `(first + last) / (2 * fps)` (LFM3-Omni).
+    IndexSum,
+}
+
+impl GroupSecondsRule {
+    /// Per-temporal-group timestamps in seconds for the padded index groups.
+    #[must_use]
+    pub fn timestamps(self, indices: &[usize], fps: f64, temporal_patch_size: usize) -> Vec<f64> {
+        let mut padded = indices.to_vec();
+        if temporal_patch_size > 0 {
+            let remainder = padded.len() % temporal_patch_size;
+            if remainder != 0 {
+                let last = padded.last().copied().unwrap_or(0);
+                padded.extend(std::iter::repeat_n(last, temporal_patch_size - remainder));
+            }
+        }
+        padded
+            .chunks(temporal_patch_size.max(1))
+            .map(|group| {
+                let first = *group.first().unwrap_or(&0) as f64;
+                let last = *group.last().unwrap_or(&0) as f64;
+                match self {
+                    Self::PerFrame => (first / fps + last / fps) / 2.0,
+                    Self::IndexSum => (first + last) / (2.0 * fps),
+                }
+            })
+            .collect()
+    }
+}
+
 /// Per-temporal-group timestamp in seconds: `(first / fps + last / fps) / 2`.
 ///
 /// `indices` are the sampled source indices; they are padded to a multiple of
 /// `temporal_patch_size` by repeating the last index, exactly as the frames are
 /// padded by repeating the last frame.
 pub fn group_seconds(indices: &[usize], fps: f64, temporal_patch_size: usize) -> Vec<f64> {
-    let mut padded = indices.to_vec();
-    if temporal_patch_size > 0 {
-        let remainder = padded.len() % temporal_patch_size;
-        if remainder != 0 {
-            let last = padded.last().copied().unwrap_or(0);
-            padded.extend(std::iter::repeat_n(last, temporal_patch_size - remainder));
-        }
-    }
-    padded
-        .chunks(temporal_patch_size.max(1))
-        .map(|group| {
-            let first = *group.first().unwrap_or(&0) as f64;
-            let last = *group.last().unwrap_or(&0) as f64;
-            (first / fps + last / fps) / 2.0
-        })
-        .collect()
+    GroupSecondsRule::PerFrame.timestamps(indices, fps, temporal_patch_size)
+}
+
+/// Same as [`group_seconds`] under an explicit [`GroupSecondsRule`].
+#[must_use]
+pub fn group_seconds_with_rule(
+    indices: &[usize],
+    fps: f64,
+    temporal_patch_size: usize,
+    rule: GroupSecondsRule,
+) -> Vec<f64> {
+    rule.timestamps(indices, fps, temporal_patch_size)
 }
 
 /// Resolve the target `(height, width)` of one video clip.
