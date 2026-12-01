@@ -171,6 +171,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // this variant; this arm only keeps the dispatch table total.
         ModelType::IQuestLoopCoder => "iquestloopcoder",
         ModelType::Llama4 | ModelType::Llama4VLM => "llama4",
+        ModelType::Gear => "gear",
         ModelType::Qwen2 | ModelType::Qwen2VL | ModelType::Qwen25VL | ModelType::FastVLM => "qwen2",
         ModelType::Qwen3 | ModelType::Qwen3VL => "qwen3",
         ModelType::Qwen3Moe | ModelType::Qwen3VLMoe | ModelType::Qwen3OmniMoe => "qwen3_moe",

@@ -954,6 +954,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "qwen3_5_moe_text" => Ok(ModelType::Qwen35Moe),
         "qwen2_moe" => Ok(ModelType::Qwen2Moe),
         "gemma" => Ok(ModelType::Gemma),
+        "gear" => Ok(ModelType::Gear),
         "gemma2" => Ok(ModelType::Gemma2),
         "gemma3" | "gemma3_text" => detect_text_or_vlm_by_weights(
             v,

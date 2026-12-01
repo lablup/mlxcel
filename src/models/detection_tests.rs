@@ -599,6 +599,21 @@ fn gpt_bigcode_model_type_is_detected() {
 }
 
 #[test]
+fn gear_model_type_is_detected() {
+    // Gear is its own `model_type`; `architectures` is `GearForCausalLM`.
+    assert_eq!(
+        detect_config(
+            "gear",
+            json!({
+                "model_type": "gear",
+                "architectures": ["GearForCausalLM"]
+            })
+        ),
+        ModelType::Gear
+    );
+}
+
+#[test]
 fn gptj_model_type_is_detected() {
     assert_eq!(
         detect_config("gptj", json!({ "model_type": "gptj" })),

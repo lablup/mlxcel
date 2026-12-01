@@ -748,7 +748,7 @@ pub fn rms_norm_round_once(x: &MlxArray, weight: &MlxArray, eps: f32) -> UniqueP
 
 /// Gemma-style RMS Normalization layer with (1 + weight) pattern
 /// Gemma-style RMS normalization with (1 + weight) adjustment.
-/// Used by: Gemma, Gemma2, Gemma3, Gemma3n
+/// Used by: Gemma, Gemma2, Gemma3, Gemma3n, Gear
 pub struct GemmaRMSNorm {
     pub weight: UniquePtr<MlxArray>,
     /// Pre-computed (1 + weight) to avoid per-forward allocation

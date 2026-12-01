@@ -209,6 +209,7 @@ pub mod flint;
 mod flint_config;
 mod flint_sanitize;
 pub mod florence2;
+pub mod gear;
 pub mod gemma;
 pub mod gemma2;
 pub mod gemma3;
@@ -437,6 +438,7 @@ pub use florence2::{
     Florence2RunOutput, Florence2SeqCache, Florence2Task, Florence2TaskResult, Florence2TextConfig,
     Florence2TextModel, Florence2VisionConfig, Florence2VlmModel, florence2_loc_token_id,
 };
+pub use gear::GearModel;
 pub use gemma::GemmaModel;
 pub use gemma2::Gemma2Model;
 pub use gemma3::{Gemma3Model, Gemma3Wrapper};
@@ -854,6 +856,10 @@ pub enum ModelType {
     Lfm2Moe,
     Lfm2VL, // LFM2-VL (lfm2_vl): packed-patch SigLIP2 ViT + LFM2 hybrid text
 
+    /// Gear (`gear`): Gemma-style decoder mixing full attention, sliding
+    /// attention and a gated short-convolution mixer.
+    Gear,
+
     // Thinking Machines Inkling text and HMLP vision-language model
     Inkling,
     InklingVLM,
@@ -1137,6 +1143,8 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Lfm3Audio,
     ModelType::Lfm2Moe,
     ModelType::Lfm2VL,
+    // Gear (conv mixer + sliding/full attention hybrid)
+    ModelType::Gear,
     ModelType::Inkling,
     ModelType::InklingVLM,
     ModelType::Inkling2VLM,
@@ -1451,6 +1459,7 @@ impl ModelType {
                 "Liquid",
             ),
             ModelType::Lfm2Moe => ("LFM2-MoE (sigmoid-gated experts)", "Liquid"),
+            ModelType::Gear => ("Gear (conv mixer + sliding/full attention hybrid)", "Gear"),
             ModelType::Lfm2VL => ("LFM2-VL (packed-patch ViT + LFM2 hybrid text)", "Liquid"),
             ModelType::Inkling => (
                 "Inkling (relative-bias attention + shared-expert MoE)",
@@ -1894,6 +1903,7 @@ mod metadata_tests {
             Lfm3Audio,
             Lfm2Moe,
             Lfm2VL,
+            Gear,
             Inkling,
             InklingVLM,
             Inkling2VLM,
@@ -2016,6 +2026,9 @@ mod metadata_tests {
 #[cfg(test)]
 #[path = "detection_tests.rs"]
 mod detection_tests;
+#[cfg(test)]
+#[path = "gear_tests.rs"]
+mod gear_tests;
 #[cfg(test)]
 #[path = "inkling_detection_tests.rs"]
 mod inkling_detection_tests;
