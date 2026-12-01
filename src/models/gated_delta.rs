@@ -17,7 +17,8 @@
 //! This module provides the core gated delta net primitives used by models
 //! that employ hybrid transformer + linear attention architectures.
 //!
-//! Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3, Raon1Mini, Raon1Nano
+//! Used by: Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear, KimiK3, Raon1Mini, Raon1Nano,
+//! OlmoHybrid
 //!
 //! Reference: https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/gated_delta.py
 
@@ -166,7 +167,8 @@ fn compute_g_float32(a_log: &MlxArray, a: &MlxArray, dt_bias: &MlxArray) -> Uniq
 /// path behind [`gated_delta_ops`] is unchanged: the gate is a plain
 /// `[B, T, H, Dk]` (or `[B, T, H]`) float32 input either way.
 ///
-/// Used by: KimiK3, Raon1Mini, Raon1Nano
+/// Used by: KimiK3, Raon1Mini, Raon1Nano, OlmoHybrid (through
+/// [`gated_delta_update_with_options`] with `lower_bound = None`)
 pub fn compute_g_lower_bounded(
     a_log: &MlxArray,
     a: &MlxArray,
@@ -882,6 +884,49 @@ pub(crate) fn supports_metal_gated_delta_kernel(hk: i32, hv: i32, dk: i32, dv: i
     hk > 0 && hv > 0 && dv > 0 && dk >= 32 && dk % 32 == 0 && hv >= hk && hv % hk == 0
 }
 
+/// Options shared by the gated delta update entry points.
+///
+/// [`Default`] is the historical behavior: no gate lower bound,
+/// `beta = sigmoid(b)`, and the standard Metal/ops state storage policy.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GatedDeltaOptions {
+    /// Optional lower bound on the log-gate, see [`compute_g_lower_bounded`].
+    pub lower_bound: Option<f32>,
+    /// Multiplier applied to `sigmoid(b)`. OLMo Hybrid's
+    /// `linear_allow_neg_eigval` passes `2.0`, every other caller `1.0`
+    /// (which skips the multiplication entirely).
+    pub beta_scale: f32,
+    /// Keep the recurrent state and gate in float32 on every dispatch path,
+    /// exactly the `StT = f32`, `InT = activation dtype` contract of the
+    /// reference OLMo Hybrid kernel.
+    pub preserve_precision: bool,
+}
+
+impl Default for GatedDeltaOptions {
+    fn default() -> Self {
+        Self {
+            lower_bound: None,
+            beta_scale: 1.0,
+            preserve_precision: false,
+        }
+    }
+}
+
+/// `sigmoid(b)`, optionally scaled.
+///
+/// `beta_scale == 1.0` skips the multiply, so the default path stays
+/// byte-identical to the pre-options `sigmoid(b)` call.
+///
+/// Used by: [`gated_delta_update_with_options`]
+pub(crate) fn scaled_beta(b: &MlxArray, beta_scale: f32) -> UniquePtr<MlxArray> {
+    let beta = mlxcel_core::sigmoid(b);
+    if beta_scale == 1.0 {
+        beta
+    } else {
+        mlxcel_core::multiply_scalar(&beta, beta_scale)
+    }
+}
+
 /// Main gated delta update function.
 ///
 /// Computes beta = sigmoid(b) and g = exp(-exp(A_log.float32) * softplus(a + dt_bias)),
@@ -899,7 +944,60 @@ pub fn gated_delta_update(
     state: Option<&MlxArray>,
     mask: Option<&MlxArray>,
 ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-    gated_delta_update_with_lower_bound(q, k, v, a, b, a_log, dt_bias, state, mask, None)
+    gated_delta_update_with_options(
+        q,
+        k,
+        v,
+        a,
+        b,
+        a_log,
+        dt_bias,
+        state,
+        mask,
+        GatedDeltaOptions::default(),
+    )
+}
+
+/// Gated delta update with every per-family option.
+///
+/// `beta = sigmoid(b) * options.beta_scale` (the multiplication is skipped
+/// when the scale is `1.0`), the gate is
+/// [`compute_g_lower_bounded`] with `options.lower_bound`, and the dispatch is
+/// [`gated_delta_ops_with_parity`] with `options.preserve_precision`.
+///
+/// [`GatedDeltaOptions::default`] is exactly the historical
+/// [`gated_delta_update`], and every existing caller delegates through it with
+/// the values it used before, so their graphs and numerics do not move.
+///
+/// Used by: OlmoHybrid (`beta_scale = 2.0` when `linear_allow_neg_eigval`,
+/// `preserve_precision = true`), [`gated_delta_update`],
+/// [`gated_delta_update_with_lower_bound`]
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_update_with_options(
+    q: &MlxArray,
+    k: &MlxArray,
+    v: &MlxArray,
+    a: &MlxArray,
+    b: &MlxArray,
+    a_log: &MlxArray,
+    dt_bias: &MlxArray,
+    state: Option<&MlxArray>,
+    mask: Option<&MlxArray>,
+    options: GatedDeltaOptions,
+) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+    let beta = scaled_beta(b, options.beta_scale);
+    let g = compute_g_lower_bounded(a_log, a, dt_bias, options.lower_bound);
+    gated_delta_ops_with_parity(
+        q,
+        k,
+        v,
+        &g,
+        &beta,
+        state,
+        mask,
+        false,
+        options.preserve_precision,
+    )
 }
 
 /// Qwen4-Exp keeps decay gates and persistent recurrent state in float32,
@@ -944,14 +1042,21 @@ pub fn gated_delta_update_with_lower_bound(
     mask: Option<&MlxArray>,
     lower_bound: Option<f32>,
 ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-    // Compute beta = sigmoid(b)
-    let beta = mlxcel_core::sigmoid(b);
-
-    // Float32 gate: softplus form, or the lower-bounded sigmoid form.
-    let g = compute_g_lower_bounded(a_log, a, dt_bias, lower_bound);
-
-    // Run the ops-based implementation
-    gated_delta_ops(q, k, v, &g, &beta, state, mask)
+    gated_delta_update_with_options(
+        q,
+        k,
+        v,
+        a,
+        b,
+        a_log,
+        dt_bias,
+        state,
+        mask,
+        GatedDeltaOptions {
+            lower_bound,
+            ..GatedDeltaOptions::default()
+        },
+    )
 }
 
 /// Chain-parity variant of [`gated_delta_update`] for the speculative verify
@@ -1082,7 +1187,7 @@ pub(crate) fn scaled_fast_rms_norm_no_weight(
 /// `l2norm(x) = x / sqrt(sum(x^2) + 1e-6)`. Passed as `eps` to
 /// [`normalize_qk`].
 ///
-/// Used by: Qwen3Next, Qwen3.5, KimiLinear, KimiK3
+/// Used by: Qwen3Next, Qwen3.5, KimiLinear, KimiK3, OlmoHybrid
 pub const QK_L2NORM_EPS: f32 = 1e-6;
 
 /// The `rms_norm` eps that makes `inv_scale * rms_norm(x)` equal the
@@ -1106,7 +1211,7 @@ pub(crate) fn normalize_qk_rms_eps(inv_scale: f32, eps: f32) -> f32 {
 /// `rms_norm` makes it `head_k_dim` times too large, which shows on rows whose
 /// `sum(x^2)` is near the eps.
 ///
-/// Used by: Qwen3Next, Qwen3.5, KimiLinear, KimiK3
+/// Used by: Qwen3Next, Qwen3.5, KimiLinear, KimiK3, OlmoHybrid
 pub fn normalize_qk(
     q: &MlxArray,
     k: &MlxArray,
@@ -1123,7 +1228,7 @@ pub fn normalize_qk(
 /// RMSNorm with optional SwiGLU gating (for GatedDeltaNet output).
 /// Gating: silu(gate) * rms_norm(x)
 ///
-/// Used by: Qwen3Next, Qwen3.5, KimiLinear
+/// Used by: Qwen3Next, Qwen3.5, KimiLinear, OlmoHybrid
 pub struct RMSNormGated {
     weight: UniquePtr<MlxArray>,
     eps: f32,

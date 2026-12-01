@@ -104,8 +104,8 @@ pub const STATE_TAIL_EAGER_MIN_ROWS: i32 = 256;
 /// Used by: Qwen 3.5, Qwen3-Next, Qwen4-Exp (gated-delta and PLE), Mamba,
 /// Mamba2, FalconH1, GraniteMoeHybrid, Plamo2, NemotronH, Jamba, Lfm2 (and its
 /// speculative path), KimiLinear, KimiK3 and RaonRda (short conv), RecurrentGemma,
-/// Inkling (short conv), Z1T (AFT-conv window), and Gear's conv mixer (two
-/// depthwise conv tails per conv_mixer layer).
+/// Inkling (short conv), Z1T (AFT-conv window), OlmoHybrid's per-conv q/k/v
+/// tails, and Gear's conv mixer (two depthwise conv tails per conv_mixer layer).
 pub fn materialized_state_tail(x: &MlxArray, n_keep: i32) -> UniquePtr<MlxArray> {
     materialized_axis_tail(x, 1, n_keep)
 }
@@ -354,8 +354,8 @@ impl PrefillAttention {
 /// Ernie4.5MoeVL, and the global layers of Cohere2MoE, CohereCompass, Olmo3,
 /// Ministral3, Exaone4, ExaoneMoe, Mellum, Step3P5, AFMoE and Gemma3n
 /// (#3072); GptOss, FalconOcr and the sink full layers of MiMoV2 (#3098);
-/// the NoPE global layers of Limite (#2360); the full layers of Plamo3 (#2374)
-/// and Spark-X2.5 (#2372); and Gear's full-attention layers (#2376).
+/// the NoPE global layers of Limite (#2360); the full layers of OlmoHybrid,
+/// Plamo3 (#2374) and Spark-X2.5 (#2372); and Gear's full-attention layers (#2376).
 pub fn prefill_causal_mask(
     seq_len: i32,
     offset: i32,

@@ -13,6 +13,11 @@
 // does the same for a GatherQMM weight, scale or bias stack by expert, so the
 // builtin Gather and the gather_qmv and qmm_naive GatherQMM launchers no
 // longer charge a whole pool slab or expert stack (lablup/mlxcel#3495).
+// Modified by mlxcel: CaptureContext takes capture_lifetime_mutex shared from
+// cudaStreamBeginCapture until the capture ends, and thread-local cuBLASLt,
+// cuDNN and cuSOLVER handle teardown takes it exclusively, so a teardown that
+// synchronizes the context cannot invalidate another thread's capture
+// (lablup/mlxcel#3574).
 // Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/device.cpp
 
 #include "mlx/backend/cuda/device.h"
@@ -156,11 +161,19 @@ void Device::make_current() {
   }
 }
 
+std::shared_mutex& capture_lifetime_mutex() {
+  // TLS handle destructors can run late in shutdown. Keep this single lock
+  // alive independently of CUDA and static destruction order.
+  static auto* mutex = new std::shared_mutex;
+  return *mutex;
+}
+
 CommandEncoder::CaptureContext::CaptureContext(CommandEncoder& enc) : enc(enc) {
   enc.device().make_current();
   if (!use_cuda_graphs()) {
     return;
   }
+  capture_lock_ = std::shared_lock(capture_lifetime_mutex());
   CHECK_CUDA_ERROR(
       cudaStreamBeginCapture(enc.stream(), cudaStreamCaptureModeThreadLocal));
 }
@@ -172,6 +185,7 @@ CommandEncoder::CaptureContext::~CaptureContext() {
   }
 
   graph.end_capture(enc.stream());
+  capture_lock_.unlock();
   if (discard) {
     return;
   }

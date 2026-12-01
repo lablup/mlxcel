@@ -315,6 +315,7 @@ pub mod nemotron_voicechat;
 pub mod olmo;
 pub mod olmo2;
 pub mod olmo3;
+pub mod olmo_hybrid;
 pub mod olmoe;
 pub mod openai_privacy_filter;
 pub(crate) mod openai_privacy_filter_layers;
@@ -517,6 +518,7 @@ pub use nemotron_parse::{
     NemotronParseConfig, NemotronParseModel, NemotronParseRunOutput, NemotronParseVlmModel,
 };
 pub use olmo::OlmoModel;
+pub use olmo_hybrid::OlmoHybridModel;
 pub use olmo2::OLMo2Model;
 pub use olmo3::OLMo3Model;
 pub use olmoe::OlmoeModel;
@@ -811,6 +813,9 @@ pub enum ModelType {
     Olmo,
     Olmo2,
     Olmo3,
+    /// OLMo Hybrid (`olmo_hybrid`): three GatedDeltaNet linear-attention
+    /// layers per full-attention layer.
+    OlmoHybrid,
     OpenElm, // Apple OpenELM (layer-wise scaling: per-layer head counts and FFN widths)
 
     // GPT-2 lineage
@@ -1112,6 +1117,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Olmo,
     ModelType::Olmo2,
     ModelType::Olmo3,
+    ModelType::OlmoHybrid,
     ModelType::OpenElm,
     // GPT-2 lineage
     ModelType::Gpt2,
@@ -1398,6 +1404,7 @@ impl ModelType {
             ModelType::Olmo => ("OLMo 1", "OLMo"),
             ModelType::Olmo2 => ("OLMo 2", "OLMo"),
             ModelType::Olmo3 => ("OLMo 3", "OLMo"),
+            ModelType::OlmoHybrid => ("OLMo Hybrid (Attention + GatedDeltaNet hybrid)", "OLMo"),
             ModelType::OpenElm => ("Apple OpenELM (layer-wise scaling)", "Specialized"),
             ModelType::OLMoE => ("OLMoE (MoE)", "OLMo"),
 
@@ -1887,6 +1894,7 @@ mod metadata_tests {
             Olmo,
             Olmo2,
             Olmo3,
+            OlmoHybrid,
             OpenElm,
             Gpt2,
             GptBigCode,

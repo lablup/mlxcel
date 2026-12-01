@@ -121,6 +121,7 @@ pub(super) fn encoded(frames: i32) -> UniquePtr<MlxArray> {
 
 #[test]
 fn blank_only_frame_emits_nothing() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dec = decoder(&[0.0, 0.0, 0.0, 0.0, 0.0, 10.0]);
     assert_eq!(dec.blank_id(), 5);
     let enc = encoded(3);
@@ -135,6 +136,7 @@ fn blank_only_frame_emits_nothing() {
 
 #[test]
 fn max_symbols_bounds_loop() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dec = decoder(&[0.0, 0.0, 10.0, 0.0, 0.0, 0.0]);
     let enc = encoded(2);
     assert_eq!(dec.greedy_decode(&enc, 2, 3).unwrap(), vec![2; 6]);
@@ -187,6 +189,7 @@ fn cpu_step(
 
 #[test]
 fn stacked_lstm_matches_cpu_reference_in_both_layouts() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let torch = weights(&[0.0; VOCAB + 1]);
     let p = "dec.prediction.dec_rnn.lstm";
     let read = |k: &str| array_to_vec_f32(torch.get(k).unwrap());
@@ -249,6 +252,7 @@ fn stacked_lstm_matches_cpu_reference_in_both_layouts() {
 
 #[test]
 fn piece_decode_maps_underscore_to_space_and_drops_lang_tags() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let vocab: Vec<String> = [
         "<unk>",
         "\u{2581}What",
@@ -283,6 +287,7 @@ fn piece_decode_maps_underscore_to_space_and_drops_lang_tags() {
 
 #[test]
 fn args_deserialize_checkpoint_objects() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let predict: PredictArgs = serde_json::from_str(
         r#"{"pred_hidden":640,"pred_rnn_layers":2,"t_max":null,"dropout":0.2,
             "vocab_size":1024,"blank_as_pad":true}"#,
@@ -314,6 +319,7 @@ fn args_deserialize_checkpoint_objects() {
 
 #[test]
 fn rnnt_joint_loads_non_default_quantization() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     const WIDE: usize = 64;
     let bias = [0.1, -0.2, 0.3, 0.0, 0.05, 0.4];
     let (mut quant, mut reference) = (weights_with_enc(&bias, WIDE), weights_with_enc(&bias, WIDE));
