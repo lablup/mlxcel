@@ -2711,7 +2711,7 @@ impl BailingMoeLinearModel {
         }
         for (layer_idx, (state, layer)) in row.iter().zip(&self.layers).enumerate() {
             let expected = Self::layer_kind(layer.is_global());
-            if !state.matches_kind(expected) {
+            if !state.matches_kind(&expected) {
                 return Err(format!(
                     "BailingMoeLinear forward: row {row_idx}, layer {layer_idx} holds {} storage, expected {expected:?}",
                     state.storage_name()

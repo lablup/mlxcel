@@ -1759,7 +1759,7 @@ impl Qwen35Model {
             ));
         }
         for (layer_idx, (state, layer)) in row.iter().zip(&self.layers).enumerate() {
-            if !state.matches_kind(self.layer_kind(layer.is_linear)) {
+            if !state.matches_kind(&self.layer_kind(layer.is_linear)) {
                 return Err(format!(
                     "Qwen 3.5 forward: cache kind mismatch for row {row_idx}, layer {layer_idx}: \
                      {} storage",

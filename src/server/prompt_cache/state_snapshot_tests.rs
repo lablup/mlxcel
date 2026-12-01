@@ -1162,3 +1162,201 @@ fn inkling_live_window_and_recurrent_snapshot_round_trips_and_pins_names() {
         .unwrap();
     assert_same_snapshot(&again, &got, "inkling round trip");
 }
+
+#[test]
+fn composite_windowed_snapshot_pins_names_truncates_and_checkpoints() {
+    let kinds = vec![LayerStateKind::composite([
+        LayerStateKind::Full,
+        LayerStateKind::sliding(WINDOW),
+    ])];
+    let policy = StatePolicy::new(GEMMA3, kinds.clone());
+
+    let make_state = |tokens: i32| {
+        let mut full = KVCache::new();
+        let mut rotating = RotatingKVCache::new(WINDOW);
+        let _ = full.update_and_fetch(rows(tokens, 1.0), rows(tokens, 100.0));
+        let _ = rotating.update_and_fetch(rows(tokens, 2.0), rows(tokens, 200.0));
+        vec![LayerState::Composite(vec![
+            LayerState::Kv(full),
+            LayerState::Rotating(rotating),
+        ])]
+    };
+
+    // Unwrapped: pins exact names against the individual kv_snapshot encoders,
+    // round-trips, and truncates cleanly.
+    let unwrapped_state = make_state(3);
+    let generic = policy
+        .snapshot(&unwrapped_state, 3)
+        .expect("snapshot")
+        .expect("non-empty");
+    let mut manual = ModelStateSnapshot::new(GEMMA3.family, 3);
+    let names = KvSnapshotNames::new(GEMMA3.label, "standard", "rotating");
+    let parts = unwrapped_state[0].as_composite().expect("composite");
+    kv_snapshot::snapshot_standard(parts[0].as_kv().expect("kv"), &mut manual, "layer0", names)
+        .expect("manual standard");
+    kv_snapshot::snapshot_rotating(
+        parts[1].as_rotating().expect("rotating"),
+        &mut manual,
+        "layer0",
+        names,
+    )
+    .expect("manual rotating");
+    assert_eq!(
+        generic.tensor_names().collect::<Vec<_>>(),
+        manual.tensor_names().collect::<Vec<_>>()
+    );
+    assert!(generic.tensor("layer0.standard.keys").is_some());
+    assert!(generic.tensor("layer0.rotating.keys").is_some());
+
+    let restored = policy
+        .restore(LayerState::for_kinds(&kinds, None, 0), &generic)
+        .expect("restore");
+    assert_eq!(restored[0].offset(), 3);
+    let rparts = restored[0].as_composite().expect("composite");
+    assert_eq!(rparts[0].offset(), 3);
+    assert_eq!(rparts[1].offset(), 3);
+
+    assert!(policy.truncatable_to(&generic, 2));
+    let cut = policy
+        .restore_truncated(LayerState::for_kinds(&kinds, None, 0), &generic, 2)
+        .expect("truncate");
+    assert_eq!(cut[0].offset(), 2);
+    assert_eq!(cut[0].as_composite().expect("composite")[1].offset(), 2);
+
+    // Wrapped: cannot truncate, produces a ring checkpoint, and restores from
+    // checkpoint + longer donor.
+    let boundary = policy
+        .snapshot(&make_state(WINDOW + 2), (WINDOW + 2) as usize)
+        .expect("boundary snapshot")
+        .expect("non-empty");
+    assert!(!policy.truncatable_to(&boundary, 3));
+    let checkpoint = policy
+        .state_checkpoint(&boundary)
+        .expect("wrapped composite ring checkpoint");
+    let donor = policy
+        .snapshot(&make_state(WINDOW + 5), (WINDOW + 5) as usize)
+        .expect("donor snapshot")
+        .expect("non-empty");
+    let rebuilt = policy
+        .restore_from_checkpoint(LayerState::for_kinds(&kinds, None, 0), &checkpoint, &donor)
+        .expect("checkpoint restore");
+    assert_eq!(rebuilt[0].offset(), WINDOW + 2);
+    let bparts = rebuilt[0].as_composite().expect("composite");
+    assert_eq!(bparts[0].offset(), WINDOW + 2);
+    assert_eq!(bparts[1].offset(), WINDOW + 2);
+}
+
+#[test]
+fn composite_hybrid_snapshot_pins_names_and_checkpoints() {
+    let kinds = vec![LayerStateKind::composite([
+        LayerStateKind::Full,
+        LayerStateKind::Recurrent,
+    ])];
+    let policy = StatePolicy::new(QWEN35, kinds);
+    let fresh = || {
+        vec![LayerState::Composite(vec![
+            LayerState::Kv(KVCache::new()),
+            LayerState::Recurrent(RecurrentState::with_slots(&["conv_state", "state_cache"])),
+        ])]
+    };
+    let filled = |tokens: i32| {
+        let mut state = fresh();
+        let parts = state[0].as_composite_mut().expect("composite");
+        let _ = parts[0]
+            .as_kv_mut()
+            .expect("kv")
+            .update_and_fetch(rows(tokens, 1.0), rows(tokens, 10.0));
+        let rec = parts[1].as_recurrent_mut().expect("recurrent");
+        rec.put("conv_state", Some(rows(1, tokens as f32)));
+        rec.put("state_cache", Some(rows(1, tokens as f32 + 50.0)));
+        rec.offset = tokens;
+        state
+    };
+
+    let boundary_state = filled(3);
+    let generic = policy
+        .snapshot(&boundary_state, 3)
+        .expect("snapshot")
+        .expect("non-empty");
+    let mut manual = ModelStateSnapshot::new(QWEN35.family, 3);
+    let bparts = boundary_state[0].as_composite().expect("composite");
+    hybrid_snapshot::snapshot_attention(bparts[0].as_kv().expect("kv"), &mut manual, "layer0")
+        .expect("manual attention");
+    hybrid_snapshot::snapshot_recurrent(
+        bparts[1].as_recurrent().expect("recurrent"),
+        &mut manual,
+        "layer0",
+    );
+    assert_eq!(
+        generic.tensor_names().collect::<Vec<_>>(),
+        manual.tensor_names().collect::<Vec<_>>()
+    );
+    assert!(!policy.truncatable_to(&generic, 2));
+
+    let donor = policy
+        .snapshot(&filled(6), 6)
+        .expect("donor")
+        .expect("non-empty");
+    let checkpoint = policy
+        .state_checkpoint(&generic)
+        .expect("hybrid composite checkpoint");
+    let rebuilt = policy
+        .restore_from_checkpoint(fresh(), &checkpoint, &donor)
+        .expect("checkpoint restore");
+    let rparts = rebuilt[0].as_composite().expect("composite");
+    assert_eq!(rparts[0].offset(), 3);
+    assert_eq!(rparts[1].offset(), 3);
+    assert!(
+        rparts[1]
+            .as_recurrent()
+            .expect("recurrent")
+            .get("conv_state")
+            .is_some()
+    );
+}
+
+#[test]
+fn composite_duplicate_parts_disambiguate_with_part_subprefix() {
+    let kinds = vec![LayerStateKind::composite([
+        LayerStateKind::Recurrent,
+        LayerStateKind::Recurrent,
+    ])];
+    let policy = StatePolicy::new(QWEN35, kinds);
+    let fresh = || {
+        vec![LayerState::Composite(vec![
+            LayerState::Recurrent(RecurrentState::with_slots(&["buf_kv"])),
+            LayerState::Recurrent(RecurrentState::with_slots(&["buf_kv"])),
+        ])]
+    };
+    let mut state = fresh();
+    let parts = state[0].as_composite_mut().expect("composite");
+    parts[0]
+        .as_recurrent_mut()
+        .expect("part0")
+        .put("buf_kv", Some(rows(1, 1.0)));
+    parts[0].as_recurrent_mut().expect("part0").offset = 4;
+    parts[1]
+        .as_recurrent_mut()
+        .expect("part1")
+        .put("buf_kv", Some(rows(1, 9.0)));
+    parts[1].as_recurrent_mut().expect("part1").offset = 4;
+
+    let snap = policy
+        .snapshot(&state, 4)
+        .expect("snapshot")
+        .expect("non-empty");
+    assert!(snap.tensor("layer0.part0.linear.buf_kv").is_some());
+    assert!(snap.tensor("layer0.part1.linear.buf_kv").is_some());
+
+    let restored = policy.restore(fresh(), &snap).expect("restore");
+    let rparts = restored[0].as_composite().expect("composite");
+    let p0 = rparts[0].as_recurrent().unwrap().get("buf_kv").unwrap();
+    let p1 = rparts[1].as_recurrent().unwrap().get("buf_kv").unwrap();
+    mlxcel_core::eval(p0);
+    mlxcel_core::eval(p1);
+    assert_ne!(
+        mlxcel_core::array_to_raw_bytes(p0),
+        mlxcel_core::array_to_raw_bytes(p1),
+        "disambiguated parts must keep distinct tensors"
+    );
+}

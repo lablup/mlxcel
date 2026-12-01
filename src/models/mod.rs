@@ -2067,7 +2067,7 @@ mod gear_tests;
 mod inkling_detection_tests;
 #[cfg(test)]
 #[path = "iquestloopcoder_tests.rs"]
-mod iquestloopcoder_tests;
+pub(crate) mod iquestloopcoder_tests;
 #[cfg(test)]
 #[path = "single_row_batch_parity_tests.rs"]
 mod single_row_batch_parity_tests;

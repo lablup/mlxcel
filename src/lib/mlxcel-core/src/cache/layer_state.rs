@@ -41,7 +41,7 @@ use crate::ffi::{self, MlxArray};
 /// A family reports one kind per layer with the same predicate its forward
 /// uses, so storage reporting ([`Self::stored_mode`]), allocation
 /// ([`LayerState::new`]) and the snapshot policy all read one table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LayerStateKind {
     /// Full attention: a [`KVCache`] built with the injected mode.
     Full,
@@ -56,6 +56,11 @@ pub enum LayerStateKind {
     /// Full attention KV paired with recurrent or convolution state in the
     /// same layer (Falcon-H1, Inkling).
     FullAndRecurrent,
+    /// Multiple storages owned together under one layer index, in a fixed
+    /// family-defined order (for example a rotating local KV plus pooling
+    /// caches in DeepSeek V4 or a full KV plus a sliding KV in IQuest-Coder
+    /// Loop; issue #3329, ADR 0010).
+    Composite(Vec<LayerStateKind>),
     /// Nothing (a KV-shared layer or a skipped attention block).
     None,
 }
@@ -66,14 +71,21 @@ impl LayerStateKind {
         Self::Sliding { window }
     }
 
+    /// `Composite(parts)`, for call sites that group multiple storages under
+    /// one layer index.
+    pub fn composite(parts: impl Into<Vec<LayerStateKind>>) -> Self {
+        Self::Composite(parts.into())
+    }
+
     /// The KV mode a layer of this kind stores when `mode` is injected, or
     /// `None` for a layer that holds no attention KV.
-    pub const fn stored_mode(self, mode: KVCacheMode) -> Option<KVCacheMode> {
+    pub fn stored_mode(&self, mode: KVCacheMode) -> Option<KVCacheMode> {
         match self {
             Self::Full | Self::FullAndRecurrent => Some(mode),
-            Self::Sliding { window } => Some(RotatingKVCache::stored_mode(window, mode)),
+            Self::Sliding { window } => Some(RotatingKVCache::stored_mode(*window, mode)),
             Self::Chunked { .. } => Some(KVCacheMode::Fp16),
             Self::Recurrent | Self::None => None,
+            Self::Composite(parts) => parts.iter().find_map(|part| part.stored_mode(mode)),
         }
     }
 
@@ -85,12 +97,12 @@ impl LayerStateKind {
     /// passes through unchanged: the rotating cache already stores FP16 for
     /// them and keeps the label it was given. Snapshots and `can_truncate_to`
     /// read the stored mode, not that label (issue #3250).
-    pub const fn build_mode(self, mode: KVCacheMode) -> KVCacheMode {
+    pub fn build_mode(&self, mode: KVCacheMode) -> KVCacheMode {
         match self {
             Self::Sliding { window }
                 if matches!(mode, KVCacheMode::Turbo4Asym)
                     && !matches!(
-                        RotatingKVCache::stored_mode(window, mode),
+                        RotatingKVCache::stored_mode(*window, mode),
                         KVCacheMode::Turbo4Asym
                     ) =>
             {
@@ -249,25 +261,43 @@ pub enum LayerState {
         kv: KVCache,
         recurrent: RecurrentState,
     },
+    /// Multiple storages owned together under one layer index (issue #3329,
+    /// ADR 0010).
+    Composite(Vec<LayerState>),
     Empty,
 }
 
 impl LayerState {
     /// The fresh state of a layer of `kind` under the injected `mode`.
-    pub fn new(kind: LayerStateKind, mode: KVCacheMode) -> Self {
+    pub fn new(kind: &LayerStateKind, mode: KVCacheMode) -> Self {
         match kind {
             LayerStateKind::Full => Self::Kv(KVCache::new_with_mode(mode)),
             LayerStateKind::Sliding { window } => Self::Rotating(RotatingKVCache::new_with_mode(
-                window,
+                *window,
                 kind.build_mode(mode),
             )),
-            LayerStateKind::Chunked { chunk } => Self::Chunked(ChunkedKVCache::new(chunk)),
+            LayerStateKind::Chunked { chunk } => Self::Chunked(ChunkedKVCache::new(*chunk)),
             LayerStateKind::Recurrent => Self::Recurrent(RecurrentState::new()),
             LayerStateKind::FullAndRecurrent => Self::KvAndRecurrent {
                 kv: KVCache::new_with_mode(mode),
                 recurrent: RecurrentState::new(),
             },
+            LayerStateKind::Composite(parts) => {
+                Self::Composite(parts.iter().map(|part| Self::new(part, mode)).collect())
+            }
             LayerStateKind::None => Self::Empty,
+        }
+    }
+
+    fn set_decode_undo_depth(&mut self, depth: usize) {
+        match self {
+            Self::Rotating(rotating) => rotating.set_decode_undo_depth(depth),
+            Self::Composite(parts) => {
+                for part in parts {
+                    part.set_decode_undo_depth(depth);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -285,15 +315,13 @@ impl LayerState {
         kinds
             .iter()
             .enumerate()
-            .map(|(layer_idx, &kind)| {
+            .map(|(layer_idx, kind)| {
                 let mode = modes
                     .and_then(|modes| modes.get(layer_idx).copied())
                     .unwrap_or(KVCacheMode::Fp16);
                 let mut state = Self::new(kind, mode);
-                if decode_undo_depth > 0
-                    && let Self::Rotating(rotating) = &mut state
-                {
-                    rotating.set_decode_undo_depth(decode_undo_depth);
+                if decode_undo_depth > 0 {
+                    state.set_decode_undo_depth(decode_undo_depth);
                 }
                 state
             })
@@ -301,15 +329,24 @@ impl LayerState {
     }
 
     /// Whether this state is the storage [`Self::new`] builds for `kind`.
-    pub fn matches_kind(&self, kind: LayerStateKind) -> bool {
+    pub fn matches_kind(&self, kind: &LayerStateKind) -> bool {
         match (self, kind) {
             (Self::Kv(_), LayerStateKind::Full)
             | (Self::KvWithAux { .. }, LayerStateKind::Full)
             | (Self::Recurrent(_), LayerStateKind::Recurrent)
             | (Self::KvAndRecurrent { .. }, LayerStateKind::FullAndRecurrent)
             | (Self::Empty, LayerStateKind::None) => true,
-            (Self::Rotating(cache), LayerStateKind::Sliding { window }) => cache.max_size == window,
-            (Self::Chunked(cache), LayerStateKind::Chunked { chunk }) => cache.chunk_size == chunk,
+            (Self::Rotating(cache), LayerStateKind::Sliding { window }) => {
+                cache.max_size == *window
+            }
+            (Self::Chunked(cache), LayerStateKind::Chunked { chunk }) => cache.chunk_size == *chunk,
+            (Self::Composite(states), LayerStateKind::Composite(kinds)) => {
+                states.len() == kinds.len()
+                    && states
+                        .iter()
+                        .zip(kinds)
+                        .all(|(state, kind)| state.matches_kind(kind))
+            }
             _ => false,
         }
     }
@@ -323,6 +360,7 @@ impl LayerState {
             Self::Chunked(_) => "chunked",
             Self::Recurrent(_) => "recurrent",
             Self::KvAndRecurrent { .. } => "full+recurrent",
+            Self::Composite(_) => "composite",
             Self::Empty => "empty",
         }
     }
@@ -335,6 +373,7 @@ impl LayerState {
             Self::Chunked(cache) => cache.offset,
             Self::Recurrent(state) => state.offset,
             Self::KvAndRecurrent { kv, recurrent } => kv.offset.max(recurrent.offset),
+            Self::Composite(parts) => parts.iter().map(Self::offset).max().unwrap_or(0),
             Self::Empty => 0,
         }
     }
@@ -349,6 +388,7 @@ impl LayerState {
             | Self::KvAndRecurrent { kv: cache, .. } => cache.seq_len().max(0) as usize,
             Self::Rotating(cache) => cache.visible_len().max(0) as usize,
             Self::Chunked(cache) => (cache.offset - cache.get_start_position()).max(0) as usize,
+            Self::Composite(parts) => parts.iter().map(Self::visible_len).max().unwrap_or(0),
             Self::Recurrent(_) | Self::Empty => 0,
         }
     }
@@ -366,7 +406,27 @@ impl LayerState {
             Self::Chunked(cache) => pair(&cache.keys, &cache.values),
             Self::Recurrent(state) => state.nbytes(),
             Self::KvAndRecurrent { kv, recurrent } => kv.nbytes() + recurrent.nbytes(),
+            Self::Composite(parts) => parts.iter().map(Self::nbytes).sum(),
             Self::Empty => 0,
+        }
+    }
+
+    /// Whether every storage in this layer can drop trailing pad positions or
+    /// decode appends. Checked before mutating a [`Self::Composite`] so a
+    /// refusal leaves earlier parts untouched.
+    fn supports_rewind(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Kv(_) | Self::Rotating(_) | Self::Empty => Ok(()),
+            Self::KvWithAux { .. }
+            | Self::Chunked(_)
+            | Self::Recurrent(_)
+            | Self::KvAndRecurrent { .. } => Err(self.storage_name()),
+            Self::Composite(parts) => {
+                for part in parts {
+                    part.supports_rewind()?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -393,6 +453,17 @@ impl LayerState {
             }
             Self::Rotating(cache) => cache.rewind_padded_prefill(excess),
             Self::Empty => Ok(()),
+            Self::Composite(parts) => {
+                for part in parts.iter() {
+                    if let Err(name) = part.supports_rewind() {
+                        return Err(format!("a {name} layer cannot drop {excess} pad positions"));
+                    }
+                }
+                for part in parts.iter_mut() {
+                    part.rewind_padded_prefill(excess)?;
+                }
+                Ok(())
+            }
             Self::KvWithAux { .. }
             | Self::Chunked(_)
             | Self::Recurrent(_)
@@ -426,6 +497,17 @@ impl LayerState {
             }
             Self::Rotating(cache) => cache.rewind_decode_writes(n),
             Self::Empty => Ok(()),
+            Self::Composite(parts) => {
+                for part in parts.iter() {
+                    if let Err(name) = part.supports_rewind() {
+                        return Err(format!("a {name} layer cannot rewind {n} decode appends"));
+                    }
+                }
+                for part in parts.iter_mut() {
+                    part.rewind_decode_appends(n)?;
+                }
+                Ok(())
+            }
             Self::KvWithAux { .. }
             | Self::Chunked(_)
             | Self::Recurrent(_)
@@ -436,14 +518,27 @@ impl LayerState {
         }
     }
 
+    fn collect_rotating_mut<'a>(&'a mut self, out: &mut Vec<&'a mut RotatingKVCache>) {
+        match self {
+            Self::Rotating(rotating) => out.push(rotating),
+            Self::Composite(parts) => {
+                for part in parts {
+                    part.collect_rotating_mut(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Schedule the pending undo-row copies of every sliding layer in
     /// `layers` (see [`flush_decode_undo_rows`]). No MLX call when nothing is
     /// pending, which is always the case without an undo log.
     pub fn flush_decode_undo<'a>(layers: impl IntoIterator<Item = &'a mut LayerState>) {
-        flush_decode_undo_rows(layers.into_iter().filter_map(|layer| match layer {
-            Self::Rotating(rotating) => Some(rotating),
-            _ => None,
-        }));
+        let mut rotating = Vec::new();
+        for layer in layers {
+            layer.collect_rotating_mut(&mut rotating);
+        }
+        flush_decode_undo_rows(rotating);
     }
 
     pub fn as_kv(&self) -> Option<&KVCache> {
@@ -515,6 +610,20 @@ impl LayerState {
             _ => None,
         }
     }
+
+    pub fn as_composite(&self) -> Option<&[LayerState]> {
+        match self {
+            Self::Composite(parts) => Some(parts),
+            _ => None,
+        }
+    }
+
+    pub fn as_composite_mut(&mut self) -> Option<&mut [LayerState]> {
+        match self {
+            Self::Composite(parts) => Some(parts),
+            _ => None,
+        }
+    }
 }
 
 /// Attention through the storage behind the layer (ADR 0008, #2172). A layer
@@ -541,7 +650,7 @@ impl KvAttention for LayerState {
             Self::Chunked(cache) => {
                 KvAttention::attend(cache, q, new_keys, new_values, scale, mask)
             }
-            Self::Recurrent(_) | Self::Empty => panic!(
+            Self::Recurrent(_) | Self::Composite(_) | Self::Empty => panic!(
                 "attention over a {} layer: the forward and layer_state_kinds() disagree",
                 self.storage_name()
             ),

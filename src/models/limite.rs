@@ -451,7 +451,7 @@ impl LimiteModel {
             None => self
                 .layer_kinds()
                 .into_iter()
-                .map(|kind| LayerState::new(kind, KVCacheMode::Fp16))
+                .map(|kind| LayerState::new(&kind, KVCacheMode::Fp16))
                 .collect(),
         }
     }

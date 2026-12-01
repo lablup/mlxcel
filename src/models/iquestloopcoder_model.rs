@@ -17,18 +17,19 @@
 //! See [`crate::models::iquestloopcoder`] for the architecture and for the
 //! layer primitives this assembles.
 
+use std::cell::RefCell;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 
-use mlxcel_core::cache::{CachePool, KVCacheMode, SequenceId, SequenceStateLayout};
+use mlxcel_core::cache::{KVCacheMode, LayerState, LayerStateForward, LayerStateKind, SequenceId};
 use mlxcel_core::generate::LanguageModel;
-use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
+use mlxcel_core::layers::{KVCache, RMSNorm, RotatingKVCache, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use crate::models::iquestloopcoder::{
     LayerCaches, LoopGate, ModelArgs, TransformerBlock, get_weight_copy,
 };
-use crate::models::model_owned::ModelOwnedSequenceState;
 
 /// Identity weight sanitizer.
 ///
@@ -335,44 +336,128 @@ impl IQuestLoopCoderModel {
     }
 }
 
-/// `LanguageModel` wrapper owning the per-layer cache pairs.
+/// One sequence's composite layer state borrowed as [`LayerCaches`] for the
+/// duration of a forward call. Dropping returns every cache to the pool's
+/// vector without copying any tensor.
+struct LentLoopCaches<'a> {
+    state: &'a mut [LayerState],
+    caches: Vec<LayerCaches>,
+}
+
+impl<'a> LentLoopCaches<'a> {
+    fn take(state: &'a mut [LayerState], num_layers: usize, window: i32) -> Result<Self, String> {
+        if state.len() != num_layers {
+            return Err(format!(
+                "IQuestLoopCoder forward: {} layers of state, the model has {num_layers}",
+                state.len()
+            ));
+        }
+        let expected =
+            LayerStateKind::composite([LayerStateKind::Full, LayerStateKind::sliding(window)]);
+        for (layer_idx, layer) in state.iter().enumerate() {
+            if !layer.matches_kind(&expected) {
+                return Err(format!(
+                    "IQuestLoopCoder forward: layer {layer_idx} holds {} storage, expected {expected:?}",
+                    layer.storage_name()
+                ));
+            }
+        }
+        let caches = state
+            .iter_mut()
+            .map(|layer| {
+                let LayerState::Composite(parts) = layer else {
+                    unreachable!("checked above");
+                };
+                let LayerState::Kv(pass1) = std::mem::replace(&mut parts[0], LayerState::Empty)
+                else {
+                    unreachable!("checked above");
+                };
+                let LayerState::Rotating(pass2) =
+                    std::mem::replace(&mut parts[1], LayerState::Empty)
+                else {
+                    unreachable!("checked above");
+                };
+                LayerCaches { pass1, pass2 }
+            })
+            .collect();
+        Ok(Self { state, caches })
+    }
+
+    fn take_vec(&mut self) -> Vec<LayerCaches> {
+        std::mem::take(&mut self.caches)
+    }
+
+    fn replace(&mut self, caches: Vec<LayerCaches>) {
+        debug_assert_eq!(caches.len(), self.state.len());
+        self.caches = caches;
+    }
+}
+
+impl Deref for LentLoopCaches<'_> {
+    type Target = [LayerCaches];
+
+    fn deref(&self) -> &[LayerCaches] {
+        &self.caches
+    }
+}
+
+impl DerefMut for LentLoopCaches<'_> {
+    fn deref_mut(&mut self) -> &mut [LayerCaches] {
+        &mut self.caches
+    }
+}
+
+impl Drop for LentLoopCaches<'_> {
+    fn drop(&mut self) {
+        for (layer, cache) in self.state.iter_mut().zip(self.caches.drain(..)) {
+            if let LayerState::Composite(parts) = layer {
+                parts[0] = LayerState::Kv(cache.pass1);
+                parts[1] = LayerState::Rotating(cache.pass2);
+            }
+        }
+    }
+}
+
+/// `LanguageModel` wrapper over scheduler-owned composite per-layer state
+/// (issue #3329, ADR 0010).
 ///
-/// # Why the caches are model-owned
+/// # Composite per-layer state
 ///
-/// The generator's external cache surface is a flat `Vec<KVCache>`, one dense
-/// cache per layer. This family needs two caches per layer and one of them is a
-/// [`mlxcel_core::layers::RotatingKVCache`], so it cannot be expressed there.
-/// The state therefore lives in a
-/// [`ModelOwnedSequenceState`], the same mechanism Gemma 3, Llama 4 and
-/// Qwen3-Next use, keyed by [`SequenceId`] so concurrent server requests get
-/// isolated cache pairs instead of sharing one `RefCell`.
+/// Each layer holds a dense [`KVCache`] (pass 1) and a [`RotatingKVCache`]
+/// (pass 2) grouped inside [`LayerState::Composite`]. Scheduler sequences keep
+/// their state in the pool; the wrapper retains only a single id-less fallback
+/// slot for bare `forward` callers (CLI and benchmarks).
 ///
 /// # Prefix caching is excluded, deliberately
 ///
-/// Declaring [`SequenceStateLayout::model_owned`] is what excludes this family
-/// from the server's prompt/prefix cache, and the exclusion is explicit rather
-/// than incidental: `BatchScheduler::donate_finished_sequence_cache` and its
-/// adopt half both bail on `SequenceStateBackend::ModelOwned`, recording
-/// `PromptCacheRejectReason::ModelOwnedState`, so a request never records a
-/// misleading cache miss for a path it structurally cannot use. Snapshot reuse
-/// is likewise off ([`LanguageModel::supports_snapshot_reuse`] defaults to
-/// `false`). Wiring either on would require a detach/adopt representation for a
-/// rotating cache alongside a dense one, which is out of scope here; see
+/// Snapshot reuse stays off by design (`layer_state_snapshot_spec()` returns
+/// `None`, so [`LanguageModel::supports_snapshot_reuse`] is `false`); see
 /// `docs/supported-models.md`.
 pub struct IQuestLoopCoderWrapper {
     model: IQuestLoopCoderModel,
-    sequence_state: ModelOwnedSequenceState<LayerCaches>,
+    fallback: RefCell<Vec<LayerState>>,
     /// Number of layers, cached so the hot accessors do not walk the model.
     num_layers: usize,
 }
 
 impl IQuestLoopCoderWrapper {
+    fn build_layer_state(num_layers: usize, loop_window_size: i32) -> Vec<LayerState> {
+        (0..num_layers)
+            .map(|_| {
+                LayerState::Composite(vec![
+                    LayerState::Kv(KVCache::new()),
+                    LayerState::Rotating(RotatingKVCache::new(loop_window_size)),
+                ])
+            })
+            .collect()
+    }
+
     pub fn new(model: IQuestLoopCoderModel) -> Self {
-        let caches = model.make_caches();
         let num_layers = model.num_layers();
+        let fallback = RefCell::new(Self::build_layer_state(num_layers, model.loop_window_size));
         Self {
             model,
-            sequence_state: ModelOwnedSequenceState::new(caches),
+            fallback,
             num_layers,
         }
     }
@@ -383,8 +468,24 @@ impl IQuestLoopCoderWrapper {
     /// share the fallback slot; resetting it between runs is what stops a
     /// second generation from continuing the first one's offsets.
     fn reset_caches(&self) {
-        self.sequence_state
-            .replace_internal(self.model.make_caches());
+        *self.fallback.borrow_mut() =
+            Self::build_layer_state(self.num_layers, self.model.loop_window_size);
+    }
+
+    fn forward_fallback(&self, request: LayerStateForward<'_>) -> UniquePtr<MlxArray> {
+        let mut state = self.fallback.borrow_mut();
+        self.forward_layer_state(&request, &mut [&mut state])
+            .expect("IQuestLoopCoder fallback forward")
+    }
+
+    /// A `KVCache`-slice entry reached with a scheduler sequence id. The
+    /// engine forwards a scheduler-owned sequence through
+    /// `forward_layer_state`, so this is a caller that bypassed the pool.
+    fn refuse_sequence_id(seq_id: SequenceId) -> ! {
+        panic!(
+            "IQuestLoopCoder state is scheduler-owned: sequence {seq_id} must be forwarded \
+             through forward_layer_state with its pool layer state"
+        )
     }
 
     #[cfg(test)]
@@ -394,7 +495,11 @@ impl IQuestLoopCoderWrapper {
 
     #[cfg(test)]
     pub(crate) fn with_fallback_caches<R>(&self, f: impl FnOnce(&mut [LayerCaches]) -> R) -> R {
-        self.sequence_state.with_sequence_state(None, f)
+        let mut state = self.fallback.borrow_mut();
+        let mut lent =
+            LentLoopCaches::take(&mut state, self.num_layers, self.model.loop_window_size)
+                .expect("IQuestLoopCoder fallback state");
+        f(&mut lent)
     }
 }
 
@@ -424,11 +529,10 @@ impl LanguageModel for IQuestLoopCoderWrapper {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.model.make_caches(),
-            |caches| self.model.forward_with_caches(input_ids, caches),
-        )
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
+        self.forward_fallback(LayerStateForward::tokens(input_ids))
     }
 
     fn forward_last_logits(
@@ -449,17 +553,13 @@ impl LanguageModel for IQuestLoopCoderWrapper {
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.model.make_caches(),
-            |caches| {
-                self.model
-                    .forward_last_logits_with_caches(input_ids, caches, last_pos)
-            },
-        )
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
+        self.forward_fallback(LayerStateForward::tokens(input_ids).with_last_pos(Some(last_pos)))
     }
 
-    /// Empty: the model owns its state. Matches Gemma 3's model-owned surface.
+    /// Empty: the scheduler owns per-sequence state in `LayerState`.
     /// Also the point at which the CLI path resets the fallback cache pair.
     fn make_caches(&self) -> Vec<KVCache> {
         self.reset_caches();
@@ -474,37 +574,85 @@ impl LanguageModel for IQuestLoopCoderWrapper {
         self.model.eos_token_ids().to_vec()
     }
 
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.num_layers)
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        let kind = LayerStateKind::composite([
+            LayerStateKind::Full,
+            LayerStateKind::sliding(self.model.loop_window_size),
+        ]);
+        Some(vec![kind; self.num_layers])
     }
 
-    fn prepare_sequence_state(&self, seq_id: SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, self.model.make_caches());
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(Self::build_layer_state(
+            self.num_layers,
+            self.model.loop_window_size,
+        ))
     }
 
-    fn sync_sequence_storage(
+    fn forward_layer_state(
         &self,
-        seq_id: SequenceId,
-        cache_pool: &mut CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_sequence_state_ref(seq_id, |caches| {
-                let visible_lens: Vec<_> = caches
-                    .iter()
-                    .map(|cache| cache.pass1.seq_len().max(0) as usize)
-                    .collect();
-                cache_pool.sync_paged_state_with_lengths(seq_id, &visible_lens)
-            })
-            .unwrap_or_else(|| {
-                Err(format!(
-                    "missing IQuestLoopCoder sequence state while synchronizing sequence {seq_id}"
-                ))
-            })
-    }
-
-    fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        if shape.len() != 2 {
+            return Err(format!(
+                "IQuestLoopCoder forward: input_ids must be rank 2, got {shape:?}"
+            ));
+        }
+        if shape[0] as usize != rows.len() {
+            return Err(format!(
+                "IQuestLoopCoder forward: input batch {} does not match {} state rows",
+                shape[0],
+                rows.len()
+            ));
+        }
+        if let [row] = rows {
+            let mut lent = LentLoopCaches::take(row, self.num_layers, self.model.loop_window_size)?;
+            return Ok(match request.last_pos {
+                Some(last_pos) => self.model.forward_last_logits_with_caches(
+                    request.input_ids,
+                    &mut lent,
+                    last_pos,
+                ),
+                None => self.model.forward_with_caches(request.input_ids, &mut lent),
+            });
+        }
+        if shape[1] != 1 || request.mask.is_some() {
+            let mut outputs = Vec::with_capacity(rows.len());
+            for (row_idx, row) in rows.iter_mut().enumerate() {
+                let mut lent =
+                    LentLoopCaches::take(row, self.num_layers, self.model.loop_window_size)?;
+                let input = mlxcel_core::utils::slice_axis(
+                    request.input_ids,
+                    0,
+                    row_idx as i32,
+                    row_idx as i32 + 1,
+                );
+                let out = match request.last_pos {
+                    Some(last_pos) => self
+                        .model
+                        .forward_last_logits_with_caches(&input, &mut lent, last_pos),
+                    None => self.model.forward_with_caches(&input, &mut lent),
+                };
+                outputs.push(out);
+            }
+            let output_refs: Vec<_> = outputs.iter().map(|output| &**output).collect();
+            return Ok(mlxcel_core::concatenate_many(&output_refs, 0));
+        }
+        let mut lent_rows: Vec<LentLoopCaches<'_>> = rows
+            .iter_mut()
+            .map(|row| LentLoopCaches::take(row, self.num_layers, self.model.loop_window_size))
+            .collect::<Result<_, _>>()?;
+        let mut states: Vec<Vec<LayerCaches>> =
+            lent_rows.iter_mut().map(LentLoopCaches::take_vec).collect();
+        let logits = self
+            .model
+            .forward_batched_decode_with_caches(request.input_ids, &mut states);
+        for (lent, caches) in lent_rows.iter_mut().zip(states) {
+            lent.replace(caches);
+        }
+        Ok(logits)
     }
 
     fn reset_runtime_state(&self) {
@@ -514,7 +662,7 @@ impl LanguageModel for IQuestLoopCoderWrapper {
     /// FP16 KV only, stated rather than silently ignored.
     ///
     /// The scheduler injects a per-layer mode table through here for every
-    /// model-owned family, and the trait default drops it on the floor. It also
+    /// family, and the trait default drops it on the floor. It also
     /// logs `kv_cache_mode_applied_layers` from the *configured* table rather
     /// than from anything the model did, so an operator passing
     /// `--kv-cache-mode int8` would otherwise get no memory saving and a log
@@ -577,60 +725,23 @@ impl LanguageModel for IQuestLoopCoderWrapper {
         input_ids: &MlxArray,
         seq_ids: Option<&[mlxcel_core::cache::SequenceId]>,
         batch_caches: &mut [&mut [mlxcel_core::layers::KVCache]],
-        mask: Option<&MlxArray>,
+        _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input_ids);
-        assert_eq!(
-            shape.len(),
-            2,
-            "iquestloopcoder batched input must be rank 2"
-        );
-        assert_eq!(
-            shape[0] as usize,
-            batch_caches.len(),
-            "iquestloopcoder input batch must match cache rows"
-        );
-        if let Some(ids) = seq_ids {
-            assert_eq!(
-                ids.len(),
-                batch_caches.len(),
-                "iquestloopcoder requires one sequence id per row"
-            );
+        if let Some(ids) = seq_ids
+            && let Some(&first) = ids.first()
+        {
+            Self::refuse_sequence_id(first);
         }
         mlxcel_core::generate::route_batched_decode_with_ids(
             self,
             input_ids,
             seq_ids,
             batch_caches,
-            |batch_caches| {
-                let ids = seq_ids
-                    .expect("iquestloopcoder model-owned batched decode requires sequence ids");
-                if shape[1] != 1 || mask.is_some() {
-                    self.sequence_state
-                        .validate_sequence_states(ids)
-                        .unwrap_or_else(|error| panic!("iquestloopcoder batched decode: {error}"));
-                    let outputs: Vec<_> = batch_caches
-                        .iter_mut()
-                        .enumerate()
-                        .map(|(row, caches)| {
-                            let input = mlxcel_core::utils::slice_axis(
-                                input_ids,
-                                0,
-                                row as i32,
-                                row as i32 + 1,
-                            );
-                            self.forward_with_sequence_id(&input, Some(ids[row]), caches, mask)
-                        })
-                        .collect();
-                    let output_refs: Vec<_> = outputs.iter().map(|output| &**output).collect();
-                    return mlxcel_core::concatenate_many(&output_refs, 0);
-                }
-                self.sequence_state
-                    .with_batched_sequence_states(ids, |states| {
-                        self.model
-                            .forward_batched_decode_with_caches(input_ids, states)
-                    })
-                    .unwrap_or_else(|error| panic!("iquestloopcoder batched decode: {error}"))
+            |_| {
+                panic!(
+                    "iquestloopcoder multi-sequence batched decode requires forward_layer_state \
+                     with pool layer state"
+                )
             },
         )
     }

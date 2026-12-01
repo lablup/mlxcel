@@ -144,10 +144,10 @@ impl KvCacheLayerModes {
         kinds
             .iter()
             .enumerate()
-            .map(|(layer_idx, &kind)| {
+            .map(|(layer_idx, kind)| {
                 let mode = match kind {
                     LayerStateKind::Sliding { window } => {
-                        self.rotating_mode_for_layer(layer_idx, window)
+                        self.rotating_mode_for_layer(layer_idx, *window)
                     }
                     _ => self.mode_for_layer(layer_idx),
                 };
@@ -163,7 +163,7 @@ impl KvCacheLayerModes {
     /// Used by: `kolibri1`, `mimo_v2_flash`, `gpt_oss`, `ministral3`, `exaone4`,
     /// `mellum`, `laguna`, `step3p5`, `limite`.
     pub(crate) fn supports_padded_prefill(&self, kinds: &[LayerStateKind]) -> bool {
-        !kinds.iter().enumerate().any(|(layer_idx, &kind)| {
+        !kinds.iter().enumerate().any(|(layer_idx, kind)| {
             matches!(kind, LayerStateKind::Sliding { .. })
                 && kind.stored_mode(self.mode_for_layer(layer_idx)) == Some(KVCacheMode::Turbo4Asym)
         })
