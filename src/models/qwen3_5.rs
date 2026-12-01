@@ -4133,6 +4133,15 @@ impl Qwen35StageModel {
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
         let v: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
+        // A pipeline stage sees a subset of the layers, so a rotated pack's
+        // manifest can never be fully claimed and the signs are not split per
+        // stage. Reject rather than decode in the wrong basis.
+        if mlxcel_core::hadamard::manifest_from_config(&v)?.is_some() {
+            return Err(
+                "prism_hadamard_qwen35 packs are not supported by pipeline-parallel stages"
+                    .to_string(),
+            );
+        }
 
         let mut text_config_val = if let Some(tc) = v.get("text_config") {
             tc.clone()
