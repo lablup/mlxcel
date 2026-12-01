@@ -1046,7 +1046,7 @@ pub(super) fn load_cli_prompt(
 
 /// Number of `<|video|>` content parts to render into the CLI chat prompt.
 ///
-/// Encoder-free `gemma4_unified` and Qwen-VL families expand a real
+/// Encoder-free `gemma4_unified`, `lfm3_vl` and Qwen-VL families expand a real
 /// `video_token_id` placeholder inside the user turn. Other families
 /// (including the ViT-backed `gemma4` VLM, which splices video frames after BOS
 /// via a sentinel) keep `0` so their prompt rendering stays byte-for-byte
@@ -1058,6 +1058,7 @@ fn cli_video_content_part_count(model_path: &Path, num_videos: usize) -> usize {
     match mlxcel::models::get_model_type(model_path) {
         Ok(
             mlxcel::models::ModelType::Gemma4Unified
+            | mlxcel::models::ModelType::Lfm3VL
             | mlxcel::models::ModelType::Qwen2VL
             | mlxcel::models::ModelType::Qwen25VL
             | mlxcel::models::ModelType::Qwen3VL

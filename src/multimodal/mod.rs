@@ -54,6 +54,7 @@ pub mod internvl_prompt;
 pub mod kimi_k3_prompt;
 pub mod kimi_vl_prompt;
 pub mod lfm2_vl_prompt;
+pub mod lfm3_vl_prompt;
 pub mod llmjp_vl_prompt;
 pub mod locateanything_prompt;
 pub(crate) mod minicpm_ocr_prompt;

@@ -273,6 +273,7 @@ macro_rules! for_each_model_registration {
             FalconH1 => { kind: Text, directory: Nonstandard, weight: Some(WeightLoadRoute::Special), adapter: None };
             Lfm2 => { kind: Text, directory: Nonstandard, weight: Some(WeightLoadRoute::Special), adapter: None };
             Lfm3 => { kind: Text, directory: Nonstandard, weight: Some(WeightLoadRoute::Special), adapter: None };
+            Lfm3VL => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("LFM3-VL VLM does not support adapter loading; use load_model() instead") };
             Lfm2Moe => { kind: Text, directory: Nonstandard, weight: Some(WeightLoadRoute::Special), adapter: None };
             Inkling => { kind: Text, directory: Nonstandard, weight: Some(WeightLoadRoute::Special), adapter: None };
             InklingVLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Inkling VLM cannot be loaded with LoRA adapters yet") };

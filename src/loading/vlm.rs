@@ -82,6 +82,8 @@ mod kimi_k3_loader;
 mod kimi_vl_loader;
 #[path = "vlm_lfm2_vl.rs"]
 mod lfm2_vl;
+#[path = "vlm_lfm3_vl.rs"]
+mod lfm3_vl;
 #[path = "vlm_llava.rs"]
 mod llava;
 #[path = "vlm_llmjp_vl.rs"]
@@ -160,6 +162,7 @@ pub(crate) use jina_vlm::load_jina_vlm;
 pub(crate) use kimi_k3_loader::load_kimi_k3_vlm;
 pub(crate) use kimi_vl_loader::load_kimi_vl_vlm;
 pub(crate) use lfm2_vl::load_lfm2_vl;
+pub(crate) use lfm3_vl::load_lfm3_vl;
 #[cfg(feature = "xla-iree")]
 pub(crate) use llava::load_llava_iree_host_preprocessor;
 pub(crate) use llava::{load_llava_bunny_vlm, load_llava_host_preprocessor, load_llava_vlm};

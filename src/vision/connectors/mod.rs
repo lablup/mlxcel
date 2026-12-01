@@ -23,6 +23,7 @@ pub mod ernie4_5_vl;
 pub mod granite4_vision;
 pub mod identity;
 pub mod lfm2_vl;
+pub mod lfm3_vl;
 pub mod linear;
 pub mod mistral3;
 pub mod mlp;

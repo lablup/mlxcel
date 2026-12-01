@@ -725,6 +725,7 @@ pub fn model_type_has_native_video(model_type: ModelType) -> bool {
             | ModelType::InklingVLM
             | ModelType::KimiVL
             | ModelType::KimiK25
+            | ModelType::Lfm3VL
             | ModelType::Qwen2VL
             | ModelType::Qwen25VL
             | ModelType::Qwen3VL
@@ -1117,6 +1118,11 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "falcon_h1" => Ok(ModelType::FalconH1),
         "lfm2" => Ok(ModelType::Lfm2),
         "lfm3" => Ok(ModelType::Lfm3),
+        // `lfm3_vl` is the LFM3-VL generator. `LiquidAI/d1-2B` shares the
+        // model type but declares a `D1Model` architecture; the generation
+        // loader refuses it before reading weights (issue #3218 owns the
+        // decision path).
+        "lfm3_vl" | "lfm3-vl" => Ok(ModelType::Lfm3VL),
         "lfm2_vl" | "lfm2-vl" => Ok(ModelType::Lfm2VL),
         "lfm2_moe" => Ok(ModelType::Lfm2Moe),
         // A directory holding only the native `mtp.safetensors` head (no

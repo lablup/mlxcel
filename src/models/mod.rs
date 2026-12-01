@@ -840,6 +840,7 @@ pub enum ModelType {
     // Liquid Foundation Models (short-conv + attention hybrid)
     Lfm2,
     Lfm3,
+    Lfm3VL, // LFM3-VL (lfm3_vl): LFM3 text backbone + conv/attention vision tower
     Lfm2Moe,
     Lfm2VL, // LFM2-VL (lfm2_vl): packed-patch SigLIP2 ViT + LFM2 hybrid text
 
@@ -1120,6 +1121,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     // Liquid Foundation Models
     ModelType::Lfm2,
     ModelType::Lfm3,
+    ModelType::Lfm3VL,
     ModelType::Lfm2Moe,
     ModelType::Lfm2VL,
     ModelType::Inkling,
@@ -1423,6 +1425,10 @@ impl ModelType {
             ModelType::Lfm2 => ("LFM2 (short-conv + attention hybrid)", "Liquid"),
             ModelType::Lfm3 => (
                 "LFM3 (gated full/sliding attention and short conv)",
+                "Liquid",
+            ),
+            ModelType::Lfm3VL => (
+                "LFM3-VL (linear patchifier + conv/attention vision tower, LFM3 text)",
                 "Liquid",
             ),
             ModelType::Lfm2Moe => ("LFM2-MoE (sigmoid-gated experts)", "Liquid"),
@@ -1863,6 +1869,7 @@ mod metadata_tests {
             FalconH1,
             Lfm2,
             Lfm3,
+            Lfm3VL,
             Lfm2Moe,
             Lfm2VL,
             Inkling,

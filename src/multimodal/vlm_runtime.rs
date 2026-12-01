@@ -351,6 +351,12 @@ pub enum VlmPreparationSummary {
         image_blocks: usize,
         total_image_tokens: usize,
     },
+    /// LFM3-VL expanded each `<image>` into `t*h*w / merge^2` copies of the
+    /// placeholder.
+    Lfm3Vl {
+        image_blocks: usize,
+        total_image_tokens: usize,
+    },
     /// PLaMo 2.1 VL wrapped the text in its fixed instruction template and
     /// framed each image as `<siglip2:img> + <plamo:image> * (729 * tiles) +
     /// </siglip2:img>`. `pre_templated` records whether the text already
@@ -2525,6 +2531,43 @@ where
             Ok(Some(PreparedVlmEmbeddings {
                 embeddings,
                 preparation,
+            }))
+        }
+        VlmRuntimeRef::Lfm3Vl(lfm3vl) => {
+            // Images reuse the Qwen smart resize; the tower and projector run
+            // once over the request's patches and each `<|image|>` expands to
+            // `h*w / merge^2` placeholder rows.
+            let (pixel_values, grid_thw) = lfm3vl
+                .processor
+                .preprocess_images(images)
+                .map_err(anyhow::Error::msg)?;
+            let stats = crate::multimodal::lfm3_vl_prompt::expand_lfm3_vl_image_tokens(
+                prompt_tokens,
+                lfm3vl.image_token_id,
+                &grid_thw,
+                lfm3vl.spatial_merge_size,
+            )
+            .map(|stats| VlmPreparationSummary::Lfm3Vl {
+                image_blocks: stats.image_blocks,
+                total_image_tokens: stats.total_image_tokens,
+            })?;
+
+            // The opportunistic vision cache is not wired for the first
+            // integration (mirrors the SmolVLM / Idefics2 decision).
+            let _ = active_caches;
+            let _ = image_cache_keys;
+
+            let input_ids_arr = prompt_ids_array(prompt_tokens);
+            let pixels = crate::vision::lfm3_vl::Lfm3VlPixels {
+                pixel_values,
+                grid_thw,
+            };
+            let embeddings = lfm3vl
+                .get_input_embeddings(&input_ids_arr, Some(&pixels), None)
+                .map_err(anyhow::Error::msg)?;
+            Ok(Some(PreparedVlmEmbeddings {
+                embeddings,
+                preparation: Some(stats),
             }))
         }
         VlmRuntimeRef::GraniteVision(granite) => {

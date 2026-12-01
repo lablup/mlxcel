@@ -36,6 +36,7 @@ pub mod jina_vlm;
 pub mod kimi_k3;
 pub mod kimi_vl;
 pub mod lfm2_vl;
+pub mod lfm3_vl;
 pub mod locateanything;
 pub(crate) mod minicpm_ocr;
 pub mod minicpmo;
