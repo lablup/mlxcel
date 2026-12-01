@@ -821,6 +821,20 @@ is not installed. The build uses the Ninja generator for MLX unless
 backend's HIP compile commands. If CMake or `hipcc` reports a path it cannot
 open, set a short `CARGO_TARGET_DIR` such as `C:\t`.
 
+`scripts\build_windows_rocm.bat` runs the same build from any prompt, since
+Windows has no `make`. It loads the x64 MSVC environment through `vswhere` when
+`cl.exe` is not on `PATH`, takes the SDK from `--rocm-path`, `ROCM_PATH`,
+`HIP_PATH` or `C:\rocm\10.1.0` in that order, and with `--stage <dir>` also
+runs `package_windows_rocm_runtime.py` to stage the runtime bundle with the
+binaries. Quote a target list, because `cmd` splits arguments on `;` and `,`:
+
+```bat
+scripts\build_windows_rocm.bat --arch gfx1151 --target-dir C:\t
+scripts\build_windows_rocm.bat --arch "gfx1100;gfx1151" --jobs 2 --stage dist\mlxcel
+```
+
+`--help` lists the options.
+
 What the Windows build does differently from Linux:
 
 - The whole stack is MSVC ABI: ROCm's clang targets `x86_64-pc-windows-msvc`
