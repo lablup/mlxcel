@@ -37,8 +37,8 @@ use super::*;
 
 /// The per-layer lead dims of the two threaded state tensors: each spec's dims
 /// with the leading recurrent-layer axis removed. Mamba2 is `[H,P,N]` / `[K-1,C]`,
-/// Mamba1 `[D,N]` / `[K-1,D]`, and RecurrentGemma's RG-LRU `[lru_width,1]` /
-/// `[K-1,lru_width]`.
+/// Mamba1 `[D,N]` / `[K-1,D]`, RecurrentGemma's RG-LRU `[lru_width,1]` /
+/// `[K-1,lru_width]`, and a delta layer `[Hv,Dk,Dv]` / `[K-1,Cd]`.
 fn lead_dims(specs: &[crate::emitter::StateTensorSpec]) -> (Vec<usize>, Vec<usize>) {
     (specs[0].dims[1..].to_vec(), specs[1].dims[1..].to_vec())
 }
@@ -59,14 +59,22 @@ fn slice_row_rows(b: &mut Builder, all: &Val, start: usize, bsz: usize, lead: &[
     b.slice(all, &ranges)
 }
 
+/// One recurrent layer's carried state: an SSM mixer (Mamba2/Mamba1/PLaMo 2),
+/// RecurrentGemma's RG-LRU, or a GatedDeltaNet layer (issue #3353).
+pub(super) enum MixerLayerState {
+    Ssm(SsmLayerState),
+    Delta(delta_model::DeltaLayerState),
+}
+
 /// The per-layer recurrent state a graph threads through its layer loop, plus
 /// the prefill row count the prefill mixer masks with.
 pub(super) struct RecurrentLayers {
     /// One entry per recurrent layer, indexed by [`Config::state_layer_index`].
     /// Prefill rows are per-sequence (`h [H,P,N]` for Mamba2 or `[D,N]` for
-    /// Mamba1, plus `conv [K-1,C]`); single-sequence decode adds a batch of one.
+    /// Mamba1, plus `conv [K-1,C]`; `s [Hv,Dk,Dv]` plus `conv [K-1,Cd]` for a
+    /// delta layer); single-sequence decode adds a batch of one.
     /// Empty for an RWKV7 config, whose layers live in `rwkv7`.
-    layers: Vec<SsmLayerState>,
+    layers: Vec<MixerLayerState>,
     /// The RWKV7 flavor of the same ABI (issue #3355): a WKV7 matrix state and
     /// the two token-shift vectors per layer, plus the layer-threaded value
     /// residual. `None` for every other config.
@@ -106,6 +114,41 @@ impl RecurrentLayers {
         if tensors.is_empty() || specs.is_empty() {
             return Self::none();
         }
+        // A Qwen3-Next / Qwen3.5 hybrid threads delta state (issue #3353).
+        if let Some(delta) = &c.delta {
+            let [s_all, conv_all] = tensors else {
+                panic!("a delta config threads exactly two state tensors");
+            };
+            let state = delta.state_dims();
+            let conv = delta.conv_state_dims();
+            let unbatched = real_len.is_some();
+            let layers = (0..c.recurrent_layer_count())
+                .map(|s| {
+                    let sv = b.slice(
+                        s_all,
+                        &[(s, s + 1), (0, state[0]), (0, state[1]), (0, state[2])],
+                    );
+                    let cv = b.slice(conv_all, &[(s, s + 1), (0, conv[0]), (0, conv[1])]);
+                    MixerLayerState::Delta(delta_model::DeltaLayerState {
+                        s: if unbatched {
+                            b.reshape(&sv, state.clone())
+                        } else {
+                            sv
+                        },
+                        conv: if unbatched {
+                            b.reshape(&cv, conv.clone())
+                        } else {
+                            cv
+                        },
+                    })
+                })
+                .collect();
+            return Self {
+                layers,
+                rwkv7: None,
+                real_len,
+            };
+        }
         let [h_all, conv_all] = tensors else {
             panic!("a recurrent config threads exactly two state tensors");
         };
@@ -115,14 +158,15 @@ impl RecurrentLayers {
             .map(|s| {
                 let h = slice_row(b, h_all, s, &h_dims);
                 let conv = slice_row(b, conv_all, s, &conv_dims);
-                if unbatched {
+                let state = if unbatched {
                     SsmLayerState {
                         h: b.reshape(&h, h_dims.clone()),
                         conv: b.reshape(&conv, conv_dims.clone()),
                     }
                 } else {
                     SsmLayerState { h, conv }
-                }
+                };
+                MixerLayerState::Ssm(state)
             })
             .collect();
         Self {
@@ -132,9 +176,9 @@ impl RecurrentLayers {
         }
     }
 
-    /// Split per-slot state tensors (`[B, L_ssm, ...]`, the ragged decode
-    /// inputs, in [`Config::state_tensors`] order) into per-layer `[B, ...]`
-    /// states for the batched mixer step.
+    /// Split per-slot state tensors (`[B, L, ...]`, the ragged decode inputs, in
+    /// [`Config::state_tensors`] order) into per-layer `[B, ...]` states for the
+    /// batched mixer step.
     pub(super) fn split_rows(b: &mut Builder, c: &Config, tensors: &[Val], bsz: usize) -> Self {
         if c.rwkv7.is_some() && !tensors.is_empty() {
             return Self {
@@ -146,6 +190,44 @@ impl RecurrentLayers {
         let specs = c.state_tensors();
         if tensors.is_empty() || specs.is_empty() {
             return Self::none();
+        }
+        if let Some(delta) = &c.delta {
+            let [s_all, conv_all] = tensors else {
+                panic!("a delta config threads exactly two state tensors");
+            };
+            let state = delta.state_dims();
+            let conv = delta.conv_state_dims();
+            let layers = (0..c.recurrent_layer_count())
+                .map(|s| {
+                    let sv = b.slice(
+                        s_all,
+                        &[
+                            (0, bsz),
+                            (s, s + 1),
+                            (0, state[0]),
+                            (0, state[1]),
+                            (0, state[2]),
+                        ],
+                    );
+                    let cv = b.slice(
+                        conv_all,
+                        &[(0, bsz), (s, s + 1), (0, conv[0]), (0, conv[1])],
+                    );
+                    let mut s_shape = vec![bsz];
+                    s_shape.extend(&state);
+                    let mut conv_shape = vec![bsz];
+                    conv_shape.extend(&conv);
+                    MixerLayerState::Delta(delta_model::DeltaLayerState {
+                        s: b.reshape(&sv, s_shape),
+                        conv: b.reshape(&cv, conv_shape),
+                    })
+                })
+                .collect();
+            return Self {
+                layers,
+                rwkv7: None,
+                real_len: None,
+            };
         }
         let [h_all, conv_all] = tensors else {
             panic!("a recurrent config threads exactly two state tensors");
@@ -160,10 +242,10 @@ impl RecurrentLayers {
             .map(|s| {
                 let h = slice_row_rows(b, h_all, s, bsz, &h_dims);
                 let conv = slice_row_rows(b, conv_all, s, bsz, &conv_dims);
-                SsmLayerState {
+                MixerLayerState::Ssm(SsmLayerState {
                     h: b.reshape(&h, with_batch(&h_dims)),
                     conv: b.reshape(&conv, with_batch(&conv_dims)),
-                }
+                })
             })
             .collect();
         Self {
@@ -174,36 +256,40 @@ impl RecurrentLayers {
     }
 
     /// Write every advanced `[B, ...]` layer state back into its row of the
-    /// per-slot tensors `base` (`[B, L_ssm, ...]`), in [`Config::state_tensors`]
+    /// per-slot tensors `base` (`[B, L, ...]`), in [`Config::state_tensors`]
     /// order.
     pub(super) fn join_rows(&self, b: &mut Builder, base: &[Val]) -> Vec<Val> {
         if let Some(state) = &self.rwkv7 {
             return state.join_rows(b, base);
         }
-        let [h_all, conv_all] = base else {
+        let [state_all, conv_all] = base else {
             return Vec::new();
         };
-        let mut h_all = h_all.clone();
+        let mut state_all = state_all.clone();
         let mut conv_all = conv_all.clone();
         let zero = b.const_i32(0);
         for (s, layer) in self.layers.iter().enumerate() {
             let row = b.const_i32(i32::try_from(s).expect("recurrent layer index fits i32"));
-            let mut h_shape = vec![h_all.ty.shape[0], 1];
-            h_shape.extend(&h_all.ty.shape[2..]);
+            let (state, conv) = match layer {
+                MixerLayerState::Ssm(st) => (&st.h, &st.conv),
+                MixerLayerState::Delta(st) => (&st.s, &st.conv),
+            };
+            let mut state_shape = vec![state_all.ty.shape[0], 1];
+            state_shape.extend(&state_all.ty.shape[2..]);
             let mut conv_shape = vec![conv_all.ty.shape[0], 1];
             conv_shape.extend(&conv_all.ty.shape[2..]);
-            let h = b.reshape(&layer.h, h_shape);
-            let conv = b.reshape(&layer.conv, conv_shape);
-            let mut h_starts = vec![zero.clone(); h_all.ty.shape.len()];
-            h_starts[1] = row.clone();
-            let h_starts = h_starts.iter().collect::<Vec<_>>();
-            h_all = b.dynamic_update_slice(&h_all, &h, &h_starts);
+            let state_row = b.reshape(state, state_shape);
+            let conv_row = b.reshape(conv, conv_shape);
+            let mut state_starts = vec![zero.clone(); state_all.ty.shape.len()];
+            state_starts[1] = row.clone();
+            let state_starts = state_starts.iter().collect::<Vec<_>>();
+            state_all = b.dynamic_update_slice(&state_all, &state_row, &state_starts);
             let mut conv_starts = vec![zero.clone(); conv_all.ty.shape.len()];
             conv_starts[1] = row;
             let conv_starts = conv_starts.iter().collect::<Vec<_>>();
-            conv_all = b.dynamic_update_slice(&conv_all, &conv, &conv_starts);
+            conv_all = b.dynamic_update_slice(&conv_all, &conv_row, &conv_starts);
         }
-        vec![h_all, conv_all]
+        vec![state_all, conv_all]
     }
 
     /// Write every advanced layer state back into the stacked tensors `base`
@@ -213,30 +299,34 @@ impl RecurrentLayers {
         if let Some(state) = &self.rwkv7 {
             return state.join(b, base);
         }
-        let [h_all, conv_all] = base else {
+        let [state_all, conv_all] = base else {
             return Vec::new();
         };
-        let mut h_all = h_all.clone();
+        let mut state_all = state_all.clone();
         let mut conv_all = conv_all.clone();
         let zero = b.const_i32(0);
         for (s, layer) in self.layers.iter().enumerate() {
             let row = b.const_i32(i32::try_from(s).expect("recurrent layer index fits i32"));
-            let mut h_shape = vec![1];
-            h_shape.extend(&h_all.ty.shape[1..]);
+            let (state, conv) = match layer {
+                MixerLayerState::Ssm(st) => (&st.h, &st.conv),
+                MixerLayerState::Delta(st) => (&st.s, &st.conv),
+            };
+            let mut state_shape = vec![1];
+            state_shape.extend(&state_all.ty.shape[1..]);
             let mut conv_shape = vec![1];
             conv_shape.extend(&conv_all.ty.shape[1..]);
-            let h = b.reshape(&layer.h, h_shape);
-            let conv = b.reshape(&layer.conv, conv_shape);
-            let mut h_starts = vec![zero.clone(); h_all.ty.shape.len()];
-            h_starts[0] = row.clone();
-            let h_starts = h_starts.iter().collect::<Vec<_>>();
-            h_all = b.dynamic_update_slice(&h_all, &h, &h_starts);
+            let state_row = b.reshape(state, state_shape);
+            let conv_row = b.reshape(conv, conv_shape);
+            let mut state_starts = vec![zero.clone(); state_all.ty.shape.len()];
+            state_starts[0] = row.clone();
+            let state_starts = state_starts.iter().collect::<Vec<_>>();
+            state_all = b.dynamic_update_slice(&state_all, &state_row, &state_starts);
             let mut conv_starts = vec![zero.clone(); conv_all.ty.shape.len()];
             conv_starts[0] = row;
             let conv_starts = conv_starts.iter().collect::<Vec<_>>();
-            conv_all = b.dynamic_update_slice(&conv_all, &conv, &conv_starts);
+            conv_all = b.dynamic_update_slice(&conv_all, &conv_row, &conv_starts);
         }
-        vec![h_all, conv_all]
+        vec![state_all, conv_all]
     }
 }
 
@@ -281,6 +371,7 @@ pub(super) fn take_ssm_layer_weights(
         phi4_lora: None,
         ssm: Some(mixer),
         rwkv7: None,
+        delta: None,
     }
 }
 
@@ -482,8 +573,24 @@ pub(super) fn emit_recurrent_block(
     state: &mut RecurrentLayers,
 ) -> Val {
     let hn = arch_norm(b, c, k, layout, x, &lw.in_ln, None);
-    let mixed = emit_recurrent_mixer(b, c, lw, li, &hn, layout, state);
+    let mixed = emit_recurrent_mixer(b, c, k, lw, li, &hn, layout, state);
     b.add(x, &mixed)
+}
+
+/// The SSM state of a recurrent layer entry.
+fn ssm_state(layer: &MixerLayerState) -> &SsmLayerState {
+    match layer {
+        MixerLayerState::Ssm(state) => state,
+        MixerLayerState::Delta(_) => panic!("an SSM layer reads an SSM state row"),
+    }
+}
+
+/// The delta state of a recurrent layer entry.
+fn delta_state(layer: &MixerLayerState) -> &delta_model::DeltaLayerState {
+    match layer {
+        MixerLayerState::Delta(state) => state,
+        MixerLayerState::Ssm(_) => panic!("a delta layer reads a delta state row"),
+    }
 }
 
 /// Advance only the mixer from an already normalized input.
@@ -491,85 +598,150 @@ pub(super) fn emit_recurrent_block(
 pub(super) fn emit_recurrent_mixer(
     b: &mut Builder,
     c: &Config,
+    k: &Consts,
     lw: &LayerW,
     li: usize,
     hn: &Val,
     layout: &AttnLayout,
     state: &mut RecurrentLayers,
 ) -> Val {
-    let ssm = c.ssm.as_ref();
-    let rg = c.rglru.as_ref();
-    let ssm = || ssm.expect("a Mamba recurrent layer implies an SsmConfig");
-    let w = lw
-        .ssm
-        .as_ref()
-        .expect("a recurrent layer takes SSM mixer weights");
     let s = c
         .state_layer_index(li)
         .expect("a recurrent layer has a state row");
-    match layout {
-        AttnLayout::Prefill { .. } => {
-            let real_len = state
-                .real_len
-                .clone()
-                .expect("the prefill threads real_len to its recurrent layers");
-            let current = &state.layers[s];
-            let (y, h, conv) = match w {
-                SsmMixerW::Mamba2(w) => {
-                    ssm::mamba2_mixer_prefill(b, ssm(), w, hn, &real_len, &current.h, &current.conv)
-                }
-                SsmMixerW::Mamba1(w) => {
-                    ssm::mamba1_mixer_prefill(b, ssm(), w, hn, &real_len, &current.h, &current.conv)
-                }
-                SsmMixerW::Plamo2(w) => {
-                    ssm::plamo2_mixer_prefill(b, ssm(), w, hn, &real_len, &current.h, &current.conv)
-                }
-                SsmMixerW::RgLru(w) => crate::emitter::ssm_rglru::rglru_mixer_prefill(
+    // A GatedDeltaNet layer (Qwen3-Next / Qwen3.5) advances the delta-rule
+    // state (issue #3353).
+    if let Some(delta) = c.delta.as_ref() {
+        let w = lw
+            .delta
+            .as_ref()
+            .expect("a delta layer takes GatedDelta mixer weights");
+        match layout {
+            AttnLayout::Prefill { .. } => {
+                let real_len = state
+                    .real_len
+                    .clone()
+                    .expect("the prefill threads real_len to its recurrent layers");
+                let current = delta_state(&state.layers[s]).clone();
+                let (y, s_t, conv) = delta_model::gated_delta_mixer_prefill(
                     b,
-                    rg.expect("a RecurrentGemma mixer has an RgLruConfig"),
+                    k,
+                    delta,
                     w,
                     hn,
                     &real_len,
-                    &current.h,
+                    &current.s,
                     &current.conv,
-                ),
-            };
-            state.layers[s] = SsmLayerState { h, conv };
-            y
+                );
+                state.layers[s] =
+                    MixerLayerState::Delta(delta_model::DeltaLayerState { s: s_t, conv });
+                y
+            }
+            AttnLayout::Single { .. } => {
+                let row = b.reshape(hn, vec![1, c.hidden]);
+                let current = delta_state(&state.layers[s]).clone();
+                let (y, next) = delta_model::gated_delta_mixer_step(b, k, delta, w, &row, &current);
+                state.layers[s] = MixerLayerState::Delta(next);
+                b.reshape(&y, vec![c.hidden])
+            }
+            AttnLayout::Ragged { .. } => {
+                let current = delta_state(&state.layers[s]).clone();
+                let (y, next) = delta_model::gated_delta_mixer_step(b, k, delta, w, hn, &current);
+                state.layers[s] = MixerLayerState::Delta(next);
+                y
+            }
         }
-        AttnLayout::Single { .. } => {
-            let row = b.reshape(hn, vec![1, c.hidden]);
-            let (y, next) = match w {
-                SsmMixerW::Mamba2(w) => ssm::mamba2_mixer_step(b, ssm(), w, &row, &state.layers[s]),
-                SsmMixerW::Mamba1(w) => ssm::mamba1_mixer_step(b, ssm(), w, &row, &state.layers[s]),
-                SsmMixerW::Plamo2(w) => ssm::plamo2_mixer_step(b, ssm(), w, &row, &state.layers[s]),
-                SsmMixerW::RgLru(w) => crate::emitter::ssm_rglru::rglru_mixer_step(
-                    b,
-                    rg.expect("a RecurrentGemma mixer has an RgLruConfig"),
-                    w,
-                    &row,
-                    &state.layers[s],
-                ),
-            };
-            state.layers[s] = next;
-            b.reshape(&y, vec![c.hidden])
-        }
-        AttnLayout::Ragged { .. } => {
-            // `[B, hidden]` rows, one per slot, each advancing its own state row.
-            let (y, next) = match w {
-                SsmMixerW::Mamba2(w) => ssm::mamba2_mixer_step(b, ssm(), w, hn, &state.layers[s]),
-                SsmMixerW::Mamba1(w) => ssm::mamba1_mixer_step(b, ssm(), w, hn, &state.layers[s]),
-                SsmMixerW::Plamo2(w) => ssm::plamo2_mixer_step(b, ssm(), w, hn, &state.layers[s]),
-                SsmMixerW::RgLru(w) => crate::emitter::ssm_rglru::rglru_mixer_step(
-                    b,
-                    rg.expect("a RecurrentGemma mixer has an RgLruConfig"),
-                    w,
-                    hn,
-                    &state.layers[s],
-                ),
-            };
-            state.layers[s] = next;
-            y
+    } else {
+        let ssm = c.ssm.as_ref();
+        let rg = c.rglru.as_ref();
+        let ssm = || ssm.expect("a Mamba recurrent layer implies an SsmConfig");
+        let w = lw
+            .ssm
+            .as_ref()
+            .expect("a recurrent layer takes SSM mixer weights");
+        match layout {
+            AttnLayout::Prefill { .. } => {
+                let real_len = state
+                    .real_len
+                    .clone()
+                    .expect("the prefill threads real_len to its recurrent layers");
+                let current = ssm_state(&state.layers[s]).clone();
+                let (y, h, conv) = match w {
+                    SsmMixerW::Mamba2(w) => ssm::mamba2_mixer_prefill(
+                        b,
+                        ssm(),
+                        w,
+                        hn,
+                        &real_len,
+                        &current.h,
+                        &current.conv,
+                    ),
+                    SsmMixerW::Mamba1(w) => ssm::mamba1_mixer_prefill(
+                        b,
+                        ssm(),
+                        w,
+                        hn,
+                        &real_len,
+                        &current.h,
+                        &current.conv,
+                    ),
+                    SsmMixerW::Plamo2(w) => ssm::plamo2_mixer_prefill(
+                        b,
+                        ssm(),
+                        w,
+                        hn,
+                        &real_len,
+                        &current.h,
+                        &current.conv,
+                    ),
+                    SsmMixerW::RgLru(w) => crate::emitter::ssm_rglru::rglru_mixer_prefill(
+                        b,
+                        rg.expect("a RecurrentGemma mixer has an RgLruConfig"),
+                        w,
+                        hn,
+                        &real_len,
+                        &current.h,
+                        &current.conv,
+                    ),
+                };
+                state.layers[s] = MixerLayerState::Ssm(SsmLayerState { h, conv });
+                y
+            }
+            AttnLayout::Single { .. } => {
+                let row = b.reshape(hn, vec![1, c.hidden]);
+                let current = ssm_state(&state.layers[s]).clone();
+                let (y, next) = match w {
+                    SsmMixerW::Mamba2(w) => ssm::mamba2_mixer_step(b, ssm(), w, &row, &current),
+                    SsmMixerW::Mamba1(w) => ssm::mamba1_mixer_step(b, ssm(), w, &row, &current),
+                    SsmMixerW::Plamo2(w) => ssm::plamo2_mixer_step(b, ssm(), w, &row, &current),
+                    SsmMixerW::RgLru(w) => crate::emitter::ssm_rglru::rglru_mixer_step(
+                        b,
+                        rg.expect("a RecurrentGemma mixer has an RgLruConfig"),
+                        w,
+                        &row,
+                        &current,
+                    ),
+                };
+                state.layers[s] = MixerLayerState::Ssm(next);
+                b.reshape(&y, vec![c.hidden])
+            }
+            AttnLayout::Ragged { .. } => {
+                // `[B, hidden]` rows, one per slot, each advancing its own state row.
+                let current = ssm_state(&state.layers[s]).clone();
+                let (y, next) = match w {
+                    SsmMixerW::Mamba2(w) => ssm::mamba2_mixer_step(b, ssm(), w, hn, &current),
+                    SsmMixerW::Mamba1(w) => ssm::mamba1_mixer_step(b, ssm(), w, hn, &current),
+                    SsmMixerW::Plamo2(w) => ssm::plamo2_mixer_step(b, ssm(), w, hn, &current),
+                    SsmMixerW::RgLru(w) => crate::emitter::ssm_rglru::rglru_mixer_step(
+                        b,
+                        rg.expect("a RecurrentGemma mixer has an RgLruConfig"),
+                        w,
+                        hn,
+                        &current,
+                    ),
+                };
+                state.layers[s] = MixerLayerState::Ssm(next);
+                y
+            }
         }
     }
 }

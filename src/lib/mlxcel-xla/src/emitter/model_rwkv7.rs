@@ -278,6 +278,7 @@ pub(super) fn take_layer_weights(
         phi4_lora: None,
         ssm: None,
         rwkv7: Some(mixer),
+        delta: None,
     }
 }
 

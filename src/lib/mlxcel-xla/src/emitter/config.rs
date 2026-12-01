@@ -215,6 +215,10 @@ pub enum WeightScheme {
     /// attention), `temporal_pre_norm` / `channel_pre_norm`, and `mlp_block.*`
     /// (issue #3356).
     RecurrentGemma,
+    /// Qwen3.5 text hybrid under a VLM wrapper: the language model is nested at
+    /// `model.language_model.*`, with standard per-layer suffixes
+    /// (`self_attn.*`, `linear_attn.*`, `mlp.*`; issue #3353).
+    Qwen35,
 }
 
 /// MLX affine weight quantization (`config.json` `quantization`). The linear /
@@ -831,6 +835,18 @@ pub struct Config {
     /// RWKV7 WKV head count, head width, LoRA ranks and prefill chunk
     /// (`Some` for `model_type = "rwkv7"`, issue #3355).
     pub rwkv7: Option<super::rwkv7_config::Rwkv7Config>,
+    /// Qwen3-Next / Qwen3.5 GatedDeltaNet mixer dimensions (issue #3353); `None`
+    /// for every family without a delta-rule layer.
+    pub delta: Option<super::delta::DeltaConfig>,
+    /// Whether the delta mixer's checkpoint fuses its input projections
+    /// (`in_proj_qkvz` / `in_proj_ba`, Qwen3-Next). When false the checkpoint
+    /// ships the separate `in_proj_qkv` / `in_proj_z` / `in_proj_b` /
+    /// `in_proj_a` projections (Qwen3.5).
+    pub delta_fused_proj: bool,
+    /// Whether the full-attention layers' `q_proj` also emits a per-head output
+    /// gate that multiplies the attention output before `o_proj` (Qwen3-Next /
+    /// Qwen3.5 `attn_output_gate`, issue #3353).
+    pub q_gate: bool,
     /// The mixer of each layer (`len == n_layers`); `[Attention; n_layers]` for
     /// every attention-only family. Read through [`Config::layer_mixer`].
     pub layer_mixers: Vec<MixerKind>,
@@ -926,6 +942,9 @@ impl Config {
             falcon_h1: None,
             plamo2: None,
             rwkv7: None,
+            delta: None,
+            delta_fused_proj: false,
+            q_gate: false,
             layer_mixers: vec![MixerKind::Attention; 16],
             rglru: None,
         }
@@ -956,6 +975,12 @@ impl Config {
         let is_gemma3_vlm_wrapper = wrapper_model_type == Some("gemma3")
             && root
                 .get("vision_config")
+                .is_some_and(serde_json::Value::is_object);
+        // Qwen3.5 ships as a VLM wrapper (`model_type = "qwen3_5"`) whose text
+        // hybrid lives in `text_config`; the vision tower is ignored (issue #3353).
+        let is_qwen3_5_vlm_wrapper = wrapper_model_type == Some("qwen3_5")
+            && root
+                .get("text_config")
                 .is_some_and(serde_json::Value::is_object);
         let inferred_qwen3_vl_deepstack = if wrapper_model_type == Some("qwen3_vl") {
             let vision = root
@@ -991,6 +1016,7 @@ impl Config {
             wrapper_model_type,
             Some("llava" | "llava_next" | "molmo2" | "qwen3_vl")
         ) || is_gemma3_vlm_wrapper
+            || is_qwen3_5_vlm_wrapper
         {
             let mut text = root
                 .get("text_config")
@@ -1122,6 +1148,22 @@ impl Config {
                  does not accept",
                 model_type.unwrap_or("(unset)")
             ));
+        }
+        // Qwen3-Next / Qwen3.5 text hybrids (issue #3353): GatedDeltaNet layers
+        // interleaved with gated full attention.
+        if model_type == Some("qwen3_next") {
+            return super::qwen3_next_config::from_json(
+                &v,
+                quantization,
+                super::qwen3_next_config::Flavor::Qwen3Next,
+            );
+        }
+        if model_type == Some("qwen3_5_text") {
+            return super::qwen3_next_config::from_json(
+                &v,
+                quantization,
+                super::qwen3_next_config::Flavor::Qwen35,
+            );
         }
 
         let u = |k: &str| -> Result<usize, String> {
@@ -2128,6 +2170,9 @@ impl Config {
             falcon_h1: None,
             plamo2: None,
             rwkv7: None,
+            delta: None,
+            delta_fused_proj: false,
+            q_gate: false,
             layer_mixers: vec![MixerKind::Attention; n_layers],
             rglru: None,
         })
@@ -2169,10 +2214,12 @@ impl Config {
             && !self.dense_mlp
             && self.moe.is_none()
             && self.mla.is_none()
-            // The SSM mixer contracts in_proj / out_proj with the sequence
-            // helpers, which have no single-row native path (issue #3338).
+            // The SSM / delta mixers contract in_proj / out_proj with the
+            // sequence helpers, which have no single-row native path
+            // (issues #3338 / #3353).
             && self.ssm.is_none()
             && self.rglru.is_none()
+            && self.delta.is_none()
     }
 
     /// Whether an MLX affine-quantized MoE expert bank can stay packed on device

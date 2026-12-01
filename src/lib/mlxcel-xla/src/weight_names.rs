@@ -225,6 +225,17 @@ pub(crate) fn scheme_names(scheme: WeightScheme) -> SchemeNames {
             pre_ff_norm: "pre_mlp_norm.weight",
             post_ff_norm: "post_mlp_norm.weight",
         },
+        // Qwen3.5 text under a VLM wrapper (issue #3353): the language model is
+        // nested at `model.language_model.*`; the per-layer suffixes are the
+        // standard HF names. `linear_attn.*` mixer names come from
+        // `weights::push_ssm_layer_specs`.
+        WeightScheme::Qwen35 => SchemeNames {
+            embed: "model.language_model.embed_tokens.weight",
+            final_norm: "model.language_model.norm.weight",
+            lm_head: "lm_head.weight",
+            layer_stem: "model.language_model.layers.",
+            ..scheme_names(WeightScheme::Llama)
+        },
         WeightScheme::NemotronH => SchemeNames {
             down: "mixer.down_proj.weight",
             up: "mixer.up_proj.weight",
@@ -520,5 +531,33 @@ mod tests {
             let biased = weight_names(&cfg(2, true, true, scheme)).len();
             assert_eq!(biased - base, 2 * 3, "qkv_bias adds 3 per layer");
         }
+    }
+
+    /// Qwen3.5's language model is nested under the VLM wrapper (issue #3353).
+    #[test]
+    fn qwen3_5_names_nest_under_the_language_model() {
+        let text = r#"{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text",
+            "hidden_size":8,"num_hidden_layers":2,"intermediate_size":16,
+            "num_attention_heads":2,"num_key_value_heads":1,"head_dim":4,"vocab_size":12,
+            "rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000.0,"partial_rotary_factor":0.5},
+            "layer_types":["linear_attention","full_attention"],"linear_num_key_heads":1,
+            "linear_num_value_heads":1,"linear_key_head_dim":4,"linear_value_head_dim":4,
+            "linear_conv_kernel_dim":4,"tie_word_embeddings":true}}"#;
+        let c = crate::emitter::Config::from_json_str(text).expect("qwen3_5 parses");
+        let names = weight_names(&c);
+        assert_eq!(names[0], "model.language_model.embed_tokens.weight");
+        assert_eq!(names[1], "model.language_model.norm.weight");
+        // Layer 0 is the delta layer: dense MLP, block norms, then the mixer.
+        assert!(
+            names.contains(&"model.language_model.layers.0.linear_attn.in_proj_qkv.weight".into())
+        );
+        assert!(
+            names.contains(&"model.language_model.layers.0.linear_attn.in_proj_z.weight".into())
+        );
+        assert!(names.contains(&"model.language_model.layers.0.linear_attn.conv1d.weight".into()));
+        // Layer 1 is the gated full-attention layer.
+        assert!(names.contains(&"model.language_model.layers.1.self_attn.q_proj.weight".into()));
+        assert!(names.contains(&"model.language_model.layers.1.self_attn.q_norm.weight".into()));
+        assert!(names.iter().all(|n| !n.starts_with("model.layers.")));
     }
 }
