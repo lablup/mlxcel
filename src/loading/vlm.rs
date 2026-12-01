@@ -64,6 +64,8 @@ mod gemma_unified;
 mod got_ocr;
 #[path = "vlm_granite4_vision.rs"]
 mod granite4_vision;
+#[path = "vlm_granite_docling.rs"]
+mod granite_docling;
 #[path = "vlm_granite_vision.rs"]
 mod granite_vision;
 #[path = "vlm_hunyuan_vl.rs"]
@@ -162,6 +164,7 @@ pub use gemma::run_gemma3_eager_mlx_iree_prepared_boundary;
 pub(crate) use gemma::{load_gemma3_vlm, load_gemma3n_vlm, load_gemma4_vlm};
 pub(crate) use gemma_unified::load_gemma4_unified;
 pub(crate) use got_ocr::load_got_ocr_vlm;
+pub(crate) use granite_docling::load_granite_docling_vlm;
 pub(crate) use granite_vision::load_granite_vision_vlm;
 pub(crate) use granite4_vision::load_granite4_vision_vlm;
 pub(crate) use hunyuan_vl::load_hunyuan_vlm;

@@ -1355,6 +1355,31 @@ fn deepseek_v2_label_keeps_the_deepseek_v2_route() {
 }
 
 #[test]
+fn docling_families_use_their_checkpoint_architecture() {
+    for (model_type, expected) in [
+        ("granite_docling", ModelType::GraniteDoclingVLM),
+        ("idefics3", ModelType::SmolVLM),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(
+            directory.path().join("config.json"),
+            json!({
+                "model_type": model_type,
+                "image_token_id": 100337,
+                "text_config": {"hidden_size": 1024},
+                "vision_config": {"image_size": 512, "patch_size": 16}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            super::detection::get_model_type(directory.path()).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn granite_vision_model_type_is_detected() {
     // MLX conversions ship `model_type: "granite_vision"`.
     let model_dir = temp_path("granite_vision");

@@ -1347,6 +1347,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "moondream2" | "moondream1" => Ok(ModelType::Moondream2VLM),
         "granite_vision" => Ok(ModelType::GraniteVisionVLM),
         "granite4_vision" => Ok(ModelType::Granite4VisionVLM),
+        "granite_docling" => Ok(ModelType::GraniteDoclingVLM),
         "deepseekocr" => Ok(ModelType::DeepSeekOcrVLM),
         "deepseekocr_2" => Ok(ModelType::DeepSeekOcr2VLM),
         "unlimited-ocr" | "unlimited_ocr" => Ok(ModelType::UnlimitedOcrVLM),

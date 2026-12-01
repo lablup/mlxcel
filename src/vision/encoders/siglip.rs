@@ -125,24 +125,6 @@ impl VisionMLP {
         }
         (x, diagnostics)
     }
-
-    fn from_weights(
-        weights: &WeightMap,
-        prefix: &str,
-        group_size: i32,
-        bits: i32,
-        activation: VisionMlpActivation,
-    ) -> Result<Self, String> {
-        let fc1 =
-            UnifiedLinear::from_weights(weights, &format!("{}.fc1", prefix), group_size, bits)?;
-        let fc2 =
-            UnifiedLinear::from_weights(weights, &format!("{}.fc2", prefix), group_size, bits)?;
-        Ok(Self {
-            fc1,
-            fc2,
-            activation,
-        })
-    }
 }
 
 // Vision Attention.
@@ -217,38 +199,25 @@ impl VisionAttention {
         (output, diagnostics)
     }
 
-    fn from_weights(
-        weights: &WeightMap,
-        prefix: &str,
+    fn from_projections(
+        q_proj: UnifiedLinear,
+        k_proj: UnifiedLinear,
+        v_proj: UnifiedLinear,
+        out_proj: UnifiedLinear,
         num_heads: usize,
         dims: usize,
-        group_size: i32,
-        bits: i32,
-    ) -> Result<Self, String> {
-        let q_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.q_proj", prefix), group_size, bits)?;
-        let k_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.k_proj", prefix), group_size, bits)?;
-        let v_proj =
-            UnifiedLinear::from_weights(weights, &format!("{}.v_proj", prefix), group_size, bits)?;
-        let out_proj = UnifiedLinear::from_weights(
-            weights,
-            &format!("{}.out_proj", prefix),
-            group_size,
-            bits,
-        )?;
-
+    ) -> Self {
         let head_dim = dims / num_heads;
         let scale = (head_dim as f32).powf(-0.5);
 
-        Ok(Self {
+        Self {
             q_proj,
             k_proj,
             v_proj,
             out_proj,
             num_heads: num_heads as i32,
             scale,
-        })
+        }
     }
 }
 
@@ -352,14 +321,26 @@ impl EncoderLayer {
         bits: i32,
         activation: VisionMlpActivation,
     ) -> Result<Self, String> {
-        let self_attn = VisionAttention::from_weights(
-            weights,
-            &format!("{}.self_attn", prefix),
+        Self::from_weights_with_projections(weights, prefix, shape, activation, |name| {
+            UnifiedLinear::from_weights(weights, &format!("{prefix}.{name}"), group_size, bits)
+        })
+    }
+
+    pub(crate) fn from_weights_with_projections(
+        weights: &WeightMap,
+        prefix: &str,
+        shape: EncoderBlockShape,
+        activation: VisionMlpActivation,
+        load: impl Fn(&str) -> Result<UnifiedLinear, String>,
+    ) -> Result<Self, String> {
+        let self_attn = VisionAttention::from_projections(
+            load("self_attn.q_proj")?,
+            load("self_attn.k_proj")?,
+            load("self_attn.v_proj")?,
+            load("self_attn.out_proj")?,
             shape.num_attention_heads,
             shape.hidden_size,
-            group_size,
-            bits,
-        )?;
+        );
 
         let layer_norm1 = load_layer_norm(
             weights,
@@ -372,13 +353,11 @@ impl EncoderLayer {
             shape.layer_norm_eps,
         )?;
 
-        let mlp = VisionMLP::from_weights(
-            weights,
-            &format!("{}.mlp", prefix),
-            group_size,
-            bits,
+        let mlp = VisionMLP {
+            fc1: load("mlp.fc1")?,
+            fc2: load("mlp.fc2")?,
             activation,
-        )?;
+        };
 
         Ok(Self {
             self_attn,
