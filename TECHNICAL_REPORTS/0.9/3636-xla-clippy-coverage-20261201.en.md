@@ -14,4 +14,6 @@ The worker startup failure handler and several Molmo parity helpers compiled eve
 
 The handler and parity helpers now share their callers’ feature gate. The prefill methods are visible within the XLA crate, where the batch engine calls them. The all-target lint pass also caught a manual zero search in the LFM3 Omni schedule validator, which now uses slice membership.
 
+The same pass found redundant indexing in the Mamba2 and Nemotron-H slot tests, a manual range check in the Gemma 3 margin test, and a redundant binding in the Kimi Linear oracle. The fixes preserve the prompts, thresholds and generated values used by those tests.
+
 Run `make verify-clippy-xla` for the standalone backend. For `make verify-clippy-xla-iree`, load the platform IREE environment first. CI includes CUDA in its IREE lint step to cover the self-hosted runner configuration.

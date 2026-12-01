@@ -442,9 +442,9 @@ fn refused_requests_and_failed_decodes_invalidate_slot_state() {
     let model = create_tiny_nemotron_h();
     let mut engine =
         IreeRaggedLlama::load(model.path(), &device(), B, CAPACITY).expect("ragged engine at B=4");
-    for slot in 0..3 {
+    for (slot, &prompt) in PROMPTS[..3].iter().enumerate() {
         engine
-            .prefill_slot_logits(slot, PROMPTS[slot])
+            .prefill_slot_logits(slot, prompt)
             .expect("seed a slot");
     }
     engine
@@ -494,10 +494,8 @@ fn state_allocation_counters_show_one_allocation_per_reset() {
         "lazy until admit"
     );
     let mut firsts = Vec::new();
-    for slot in 0..B {
-        let logits = engine
-            .prefill_slot_logits(slot, PROMPTS[slot])
-            .expect("admit");
+    for (slot, &prompt) in PROMPTS[..B].iter().enumerate() {
+        let logits = engine.prefill_slot_logits(slot, prompt).expect("admit");
         firsts.push(argmax(&logits));
     }
     let mut tokens = [0i32; B];

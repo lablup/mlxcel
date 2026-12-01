@@ -94,8 +94,7 @@ impl Lcg {
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
         // Top 24 bits into [-1, 1).
-        let x = ((self.0 >> 40) as f32) / (1u32 << 23) as f32 - 1.0;
-        x
+        ((self.0 >> 40) as f32) / (1u32 << 23) as f32 - 1.0
     }
 
     fn scaled(&mut self, scale: f32) -> f32 {
