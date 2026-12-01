@@ -63,6 +63,9 @@ mod attention;
 #[path = "deepseek_v41_moe.rs"]
 mod moe;
 
+#[path = "deepseek_v41_numpy_rng.rs"]
+mod numpy_rng;
+
 #[path = "deepseek_v41_engram.rs"]
 mod engram;
 

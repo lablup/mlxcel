@@ -84,6 +84,43 @@ fn offloaded_table_accepts_a_language_model_prefixed_shard() {
 }
 
 #[test]
+fn offloaded_table_accepts_the_native_singular_scale_alias() {
+    // Native packs name the plane `scale`, converted checkpoints `scales`.
+    // The reference tries both (`removesuffix("s")`), so neither may be read
+    // as an unquantized table.
+    let dir = tempfile::tempdir().expect("tempdir");
+    // dims 64, 4 bits -> 8 packed uint32 per row, one group-64 scale per row.
+    let weight_bytes: Vec<u8> = vec![0_u8; 2 * 8 * 4];
+    let weight = TensorView::new(Dtype::U32, vec![2, 8], &weight_bytes).expect("weight view");
+    let scale_bytes = f32_bytes(&[1.0, 1.0]);
+    let scale = TensorView::new(Dtype::F32, vec![2, 1], &scale_bytes).expect("scale view");
+    let bias_bytes = f32_bytes(&[0.0, 0.0]);
+    let bias = TensorView::new(Dtype::F32, vec![2, 1], &bias_bytes).expect("bias view");
+    safetensors::serialize_to_file(
+        vec![
+            ("model.layers.1.engram.embed.weight", weight),
+            ("model.layers.1.engram.embed.scale", scale),
+            ("model.layers.1.engram.embed.biases", bias),
+        ],
+        None,
+        &dir.path().join("model.safetensors"),
+    )
+    .expect("serialize");
+
+    let table =
+        OffloadedEngramTable::open(dir.path(), "model.layers.1.engram.embed", 64, 4, "affine")
+            .expect("open")
+            .expect("table present");
+    // Packed dims are recovered only when the scale plane was found; an
+    // unquantized read would report 8 dims instead of 64.
+    assert_eq!(table.dims(), 64);
+    let indices = mlxcel_core::from_slice_i32(&[1], &[1]);
+    let out = table.gather(&indices);
+    assert_eq!(mlxcel_core::array_shape(&out), vec![1, 64]);
+    assert!(array_to_vec_f32(&out).iter().all(|&value| value == 0.0));
+}
+
+#[test]
 fn a_missing_table_is_reported_as_absent() {
     let dir = tempfile::tempdir().expect("tempdir");
     let bytes = f32_bytes(&[1.0, 2.0]);

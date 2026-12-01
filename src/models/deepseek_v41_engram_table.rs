@@ -218,7 +218,13 @@ impl OffloadedEngramTable {
             return Ok(None);
         };
         let rows = weight.rows;
-        let scales = row_source(model_dir, &index, &format!("{prefix}.scales"))?;
+        // The reference accepts both the converted `scales` name and the
+        // native singular `scale` alias (`removesuffix("s")`), so a pack that
+        // stores native names is not mis-read as unquantized.
+        let scales = match row_source(model_dir, &index, &format!("{prefix}.scales"))? {
+            Some(source) => Some(source),
+            None => row_source(model_dir, &index, &format!("{prefix}.scale"))?,
+        };
         let biases = row_source(model_dir, &index, &format!("{prefix}.biases"))?;
         // A packed plane stores `dims * bits / 32` uint32 per row.
         let dims = if scales.is_some() && weight.dtype == mlxcel_core::dtype::UINT32 {

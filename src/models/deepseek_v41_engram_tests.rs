@@ -108,11 +108,12 @@ fn hash_ids_match_an_independent_integer_implementation() {
     let expected = expected_ids(&tokens, &multipliers);
     assert_eq!(got, expected);
     // Committed golden values for this fixed token sequence and layout. They
-    // pin the hash path (and the SplitMix64 multiplier stream) against silent
-    // drift; they are this implementation's output, not mlx-vlm's PCG64 one.
+    // were produced by an independent Python script that takes the NumPy
+    // PCG64 multipliers and applies the reference's id hashing, so they check
+    // parity with mlx-vlm rather than merely freezing this implementation.
     let golden = [
-        1_i64, 4, 5, 12, 25, 39, 0, 4, 5, 13, 23, 34, 1, 4, 8, 14, 21, 38, 1, 2, 8, 14, 18, 40, 1,
-        2, 5, 12, 26, 29, 1, 3, 8, 12, 21, 39,
+        1_i64, 2, 5, 10, 22, 31, 0, 2, 5, 12, 19, 30, 1, 3, 8, 15, 21, 28, 1, 2, 9, 15, 24, 38, 1,
+        3, 7, 13, 22, 39, 1, 2, 7, 15, 25, 28,
     ];
     assert_eq!(got, golden);
 }
@@ -163,6 +164,11 @@ fn token_map_pads_through_the_configured_pad_token() {
     let multipliers: Vec<i64> = hash_multipliers(&[1], 4, 5).into_iter().next().unwrap();
     let dead_sequence = expected_ids(&[1, -1, 4], &multipliers);
     assert_eq!(ids, dead_sequence);
+    // Independently derived golden ids for the same masked sequence.
+    let golden = [
+        1_i64, 2, 5, 10, 22, 31, 0, 2, 8, 16, 21, 39, 0, 4, 8, 11, 25, 37,
+    ];
+    assert_eq!(ids, golden);
 }
 
 #[test]

@@ -33,19 +33,17 @@
 //!   D**-0.5))`, and `h += gate * value` per residual copy.
 //!
 //! The per-layer hash multipliers come from a per-layer RNG in the reference
-//! (`numpy.random.default_rng(10007 * layer_id)`). This port uses a
-//! deterministic SplitMix64 stream seeded the same way. It is stable and
-//! layer-distinct, but it is **not** bit-identical to NumPy's PCG64, so the
-//! hash ids will not match mlx-vlm exactly unless the token map and
-//! multipliers were shipped with the checkpoint. The regression test pins this
-//! implementation's output so it cannot drift silently; see the PR for the
-//! parity note.
+//! (`numpy.random.default_rng(10007 * layer_id)`). [`super::numpy_rng`] ports
+//! NumPy's SeedSequence and PCG64 bit-exactly, so the multipliers (and hence
+//! the hash ids) match mlx-vlm on a real checkpoint rather than merely being
+//! stable across runs.
 
 use std::path::Path;
 
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::ModelArgs;
+use super::numpy_rng::hash_multipliers;
 
 /// `_is_prime` from the reference.
 fn is_prime(n: i64) -> bool {
@@ -130,33 +128,6 @@ impl EngramLayout {
     }
 }
 
-/// Deterministic SplitMix64 stream, used in place of NumPy's PCG64.
-fn splitmix64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-/// One odd multiplier per `(layer, n-gram)`, bounded so `token * multiplier`
-/// cannot overflow i64.
-fn hash_multipliers(layer_ids: &[usize], max_ngram_size: usize, vocab: usize) -> Vec<Vec<i64>> {
-    let bound = ((i64::MAX / vocab.max(1) as i64).max(1)) / 2;
-    layer_ids
-        .iter()
-        .map(|&layer_id| {
-            let mut state = 10_007_u64.wrapping_mul(layer_id as u64);
-            (0..max_ngram_size)
-                .map(|_| {
-                    let value = (splitmix64(&mut state) % bound as u64) as i64;
-                    value * 2 + 1
-                })
-                .collect()
-        })
-        .collect()
-}
-
 fn scalar_i64(value: i64) -> UniquePtr<MlxArray> {
     mlxcel_core::from_slice_i64(&[value], &[1])
 }
@@ -228,7 +199,14 @@ impl NgramHashState {
                 }
             }
         }
-        let multipliers = hash_multipliers(&layout.layer_ids, layout.max_ngram_size, compressed);
+        // The reference asserts the map size equals
+        // `engram_compressed_vocab_size` and derives the multiplier bound from
+        // that compressed id space, not from the raw `engram_vocab_size`.
+        let multipliers = hash_multipliers(
+            &layout.layer_ids,
+            layout.max_ngram_size,
+            args.engram_compressed_vocab_size,
+        );
         let flat_multipliers: Vec<i64> = multipliers.into_iter().flatten().collect();
         Ok(Self {
             max_ngram_size: layout.max_ngram_size,
