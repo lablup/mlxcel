@@ -139,7 +139,8 @@ pub fn materialized_axis_tail(x: &MlxArray, axis: usize, n_keep: i32) -> UniqueP
 ///
 /// Used by: Mamba2, FalconH1, GraniteMoeHybrid (SSM final state), the
 /// gated-delta chunked scan (Qwen3Next, Qwen3.5, Qwen4-Exp, KimiLinear,
-/// KimiK3), BailingMoeLinear (GLA state), and the conv-state sites that keep a
+/// KimiK3), BailingMoeLinear and Bailing Hybrid (GLA state), and the
+/// conv-state sites that keep a
 /// per-row or non-axis-1 tail: Baichuan, Inkling batched, TP Qwen3.5 rows
 /// (`tensor_parallel/llama_runtime.rs`), Z1T (AFT-conv running pool sums),
 /// and the chunked SSD scan (`ssd_scan.rs`).
@@ -347,7 +348,8 @@ impl PrefillAttention {
 ///
 /// Used by: Qwen 3.5 (single model and tensor-parallel runtime), Qwen3-Next
 /// (single model and pipeline stage), GraniteMoeHybrid, Qwen2-VL, Qwen3-VL,
-/// Qwen3-VL-MoE (#3051); FalconH1, Plamo2, Lfm2, BailingMoeLinear, Llama4,
+/// Qwen3-VL-MoE (#3051); FalconH1, Plamo2, Lfm2, BailingMoeLinear, Bailing
+/// Hybrid, Llama4,
 /// Mistral4, MiniCPM3, NemotronNas, GLM4V, GLM4V-MoE, HunyuanVL, PaddleOcrVL,
 /// Ernie4.5MoeVL, and the global layers of Cohere2MoE, CohereCompass, Olmo3,
 /// Ministral3, Exaone4, ExaoneMoe, Mellum, Step3P5, AFMoE and Gemma3n

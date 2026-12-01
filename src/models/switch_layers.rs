@@ -2595,13 +2595,31 @@ fn report_group_mask_skipped(skip: GroupMaskSkip, shape: &[i32], n_group: i32, t
     );
 }
 
+/// What [`group_mask_scores_with_fill`] writes into the experts of a dropped
+/// group.
+///
+/// [`Zero`](Self::Zero) is upstream `bailing_moe` / `bailing_moe_linear` /
+/// DeepSeek: the dropped experts score 0, which is below any sigmoid or
+/// softmax score they could hold. It is wrong when a router correction bias
+/// can make a **kept** score negative, because 0 then outranks it: upstream
+/// `bailing_hybrid` fills `-inf` for that reason. See
+/// [`BailingMoeGate`](crate::models::bailing_moe::BailingMoeGate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GroupMaskFill {
+    /// Write `0.0` into the dropped experts' selection scores.
+    #[default]
+    Zero,
+    /// Write `-inf` into the dropped experts' selection scores.
+    NegInf,
+}
+
 /// Group-based expert masking for MoE gates with n_group > 1.
 ///
 /// Selects the top `topk_group` expert groups (by sum of top-2 scores per group)
-/// and zeros out scores for experts in non-selected groups.
+/// and fills the scores of experts in non-selected groups with `0.0`.
 ///
-/// Used by: BailingMoe, DeepSeekV3, DeepSeekV32, Dots1, ExaOneMoe, GLM4Moe,
-///          GLM4MoeLite, SolarOpen
+/// Used by: BailingMoe, BailingMoeLinear, DeepSeekV3, DeepSeekV32, Dots1,
+///          ExaOneMoe, GLM4Moe, GLM4MoeLite, SolarOpen
 ///
 /// # Bounds
 ///
@@ -2633,6 +2651,25 @@ fn report_group_mask_skipped(skip: GroupMaskSkip, shape: &[i32], n_group: i32, t
 ///
 /// Reference: https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/deepseek_v3.py (group_expert_select)
 pub fn group_mask_scores(scores: &MlxArray, n_group: i32, topk_group: i32) -> UniquePtr<MlxArray> {
+    group_mask_scores_with_fill(scores, n_group, topk_group, GroupMaskFill::Zero)
+}
+
+/// [`group_mask_scores`] with a caller-chosen fill for the dropped experts.
+///
+/// Upstream `bailing_hybrid` is the one family that needs
+/// [`GroupMaskFill::NegInf`]: its router correction bias can drive a **kept**
+/// score below zero, and the zero fill would then rank every dropped expert
+/// above it. The mask itself is identical, including the skip when
+/// `topk_group == n_group` and the unmasked fallback for an out-of-range pair.
+///
+/// Used by: BailingMoe, BailingMoeLinear (`Zero` through
+///          [`group_mask_scores`]), Bailing Hybrid (`NegInf`).
+pub fn group_mask_scores_with_fill(
+    scores: &MlxArray,
+    n_group: i32,
+    topk_group: i32,
+    fill: GroupMaskFill,
+) -> UniquePtr<MlxArray> {
     let shape = mlxcel_core::array_shape(scores);
     let experts_per_group = match group_mask_plan(&shape, n_group, topk_group) {
         Ok(experts_per_group) => experts_per_group,
@@ -2656,14 +2693,19 @@ pub fn group_mask_scores(scores: &MlxArray, n_group: i32, topk_group: i32) -> Un
     let top2_vals = mlxcel_core::take_along_axis(&grouped, &top2_idx, -1); // [n, n_group, 2]
     let group_scores = mlxcel_core::sum_axis(&top2_vals, -1, true); // [n, n_group, 1]
 
-    // Find bottom-k groups to zero out (k = n_group - topk_group)
+    // Find bottom-k groups to drop (k = n_group - topk_group)
     let k = n_group - topk_group;
     let group_idx = mlxcel_core::argpartition(&group_scores, k - 1, -2); // [n, n_group, 1]
     let group_idx = slice_axis(&group_idx, -2, 0, k); // [n, k, 1]
 
-    // Zero out experts in non-selected groups
-    let zero = mlxcel_core::full_f32(&[1], 0.0, mlxcel_core::array_dtype(&grouped));
-    let grouped = mlxcel_core::put_along_axis(&grouped, &group_idx, &zero, -2);
+    // Fill the experts of the dropped groups. See [`GroupMaskFill`] for why the
+    // value is not always 0.
+    let value = match fill {
+        GroupMaskFill::Zero => 0.0,
+        GroupMaskFill::NegInf => f32::NEG_INFINITY,
+    };
+    let fill_value = mlxcel_core::full_f32(&[1], value, mlxcel_core::array_dtype(&grouped));
+    let grouped = mlxcel_core::put_along_axis(&grouped, &group_idx, &fill_value, -2);
 
     // Flatten back: [n, n_group, experts_per_group] -> [n, n_experts]
     mlxcel_core::reshape(&grouped, &[n, n_experts])

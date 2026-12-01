@@ -276,6 +276,10 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // carry a recurrent state rather than a KV cache, which the generic
         // transformer plan has no shard rule for at all.
         ModelType::BailingMoeLinear => "bailing_moe_linear",
+        // Same refusal as `BailingMoeLinear`, plus the MLA layers' `kv_b_proj`
+        // split and the model-owned per-sequence state, neither of which the
+        // generic shard rules name.
+        ModelType::BailingHybrid => "bailing_hybrid",
         // Not shardable by the generic transformer plan: the experts live
         // under `mlp.experts` and the sliding layers carry a rotating cache,
         // neither of which the shard rules name. This arm only keeps the

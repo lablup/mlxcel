@@ -53,7 +53,7 @@ use super::{
     Quantization, ScoreFunction, TokenIdField, load_lm_head, normalize_lm_head_weight,
     router_prefix, validate_weights,
 };
-use crate::models::switch_layers::group_mask_scores;
+use crate::models::switch_layers::{GroupMaskFill, group_mask_scores};
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::layers::UnifiedLinear;
 use mlxcel_core::weights::WeightMap;
@@ -2051,6 +2051,7 @@ fn identity_gate(num_experts: i32) -> BailingMoeGate {
         routed_scaling_factor: 1.0,
         norm_topk_prob: false,
         score_function: ScoreFunction::Softmax,
+        group_mask_fill: GroupMaskFill::Zero,
     }
 }
 

@@ -159,6 +159,7 @@ pub mod afmoe;
 pub mod apertus;
 pub mod arcee;
 pub mod baichuan;
+pub mod bailing_hybrid;
 pub mod bailing_moe;
 pub mod bailing_moe_linear;
 pub mod bert;
@@ -395,6 +396,7 @@ pub use afmoe::AfmoeModel;
 pub use apertus::ApertusModel;
 pub use arcee::ArceeModel;
 pub use baichuan::BaichuanModel;
+pub use bailing_hybrid::BailingHybridModel;
 pub use bailing_moe::BailingMoeModel;
 pub use bailing_moe_linear::BailingMoeLinearModel;
 pub use bitnet::BitNetModel;
@@ -761,6 +763,11 @@ pub enum ModelType {
     /// same MoE block interleaved with gated-linear-attention layers whose decay
     /// is a fixed ALiBi schedule.
     BailingMoeLinear,
+    /// Ant Group Ling-2.6-flash (`bailing_hybrid`): GLA linear attention
+    /// interleaved with absorbed MLA every `layer_group_size`-th layer, a
+    /// float32 GLA state and a `-inf` group-limited router mask. Ling-3.x
+    /// shares the `model_type` but is a different architecture and is refused.
+    BailingHybrid,
 
     /// Arcee AFMoE (`afmoe`, the Trinity family): hybrid sliding/full
     /// attention with NoPE global layers, a sigmoid attention gate,
@@ -1082,6 +1089,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::MiMoV2VLM,
     ModelType::BailingMoe,
     ModelType::BailingMoeLinear,
+    ModelType::BailingHybrid,
     ModelType::Afmoe,
     ModelType::Arcee,
     ModelType::Klear,
@@ -1366,6 +1374,10 @@ impl ModelType {
             ModelType::Spark25 => ("Spark-X2.5 (sliding + full hybrid, per-head gate)", "Spark"),
             ModelType::BailingMoeLinear => (
                 "Ling / Ring linear-attention MoE (GLA + full attention hybrid)",
+                "Bailing",
+            ),
+            ModelType::BailingHybrid => (
+                "Ling-2.6-flash hybrid (GLA + MLA interleave, group-limited MoE)",
                 "Bailing",
             ),
 
@@ -1858,6 +1870,7 @@ mod metadata_tests {
             MiMoV2VLM,
             BailingMoe,
             BailingMoeLinear,
+            BailingHybrid,
             Afmoe,
             Arcee,
             Klear,

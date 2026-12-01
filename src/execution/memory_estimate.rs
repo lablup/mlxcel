@@ -1336,6 +1336,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::MiMoV2VLM => "mimo_v2",
         ModelType::BailingMoe => "bailing_moe",
         ModelType::BailingMoeLinear => "bailing_moe_linear",
+        ModelType::BailingHybrid => "bailing_hybrid",
         ModelType::Afmoe => "afmoe",
         ModelType::Arcee => "arcee",
         ModelType::Klear => "klear",
