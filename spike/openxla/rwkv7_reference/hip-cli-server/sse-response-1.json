@@ -1,0 +1,589 @@
+{
+  "request": 1,
+  "mode": "sse",
+  "started": 1796114035.9116833,
+  "ended": 1796114037.0226302,
+  "body": {
+    "choices": [
+      {
+        "text": "evil CapIAN Er fractional cytometry Consortium�almostассffer Strike Suzstrand delet slength epitheliumjh, Mult blamedfoot============== 1914 protrdem anatomical delet jealous lavacontβistasfoot neighborhood jealous",
+        "finish_reason": "length"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 5,
+      "completion_tokens": 40,
+      "total_tokens": 45
+    },
+    "sse_events": [
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "evil",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Cap",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "IAN",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Er",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " fractional",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " cytometry",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Consortium",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "�almost",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "асс",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "ffer",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Strike",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Suz",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "strand",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " delet",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " sl",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "ength",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " epithelium",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "jh",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ",",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Mult",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " blamed",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "foot",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "==============",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " 1914",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " protr",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "dem",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " anatomical",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " delet",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " jealous",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " lava",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "cont",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "β",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "istas",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114037,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "foot",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114037,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " neighborhood",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114037,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " jealous",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114037,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "",
+            "finish_reason": "length",
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-6e912868-ba5f-4b30-b6cd-17eab5c378f4",
+        "object": "text_completion",
+        "created": 1796114037,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [],
+        "usage": {
+          "prompt_tokens": 5,
+          "completion_tokens": 40,
+          "total_tokens": 45
+        }
+      }
+    ]
+  }
+}

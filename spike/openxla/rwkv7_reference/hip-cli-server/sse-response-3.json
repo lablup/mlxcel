@@ -1,0 +1,154 @@
+{
+  "request": 3,
+  "mode": "sse",
+  "started": 1796114035.9115365,
+  "ended": 1796114036.79722,
+  "body": {
+    "choices": [
+      {
+        "text": "gement Consortiumlessness,#)\" regions dab",
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 5,
+      "completion_tokens": 10,
+      "total_tokens": 15
+    },
+    "sse_events": [
+      {
+        "id": "cmpl-2bd58a39-422d-49c1-93e2-25e3ccf403b1",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "gement",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-2bd58a39-422d-49c1-93e2-25e3ccf403b1",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Consortium",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-2bd58a39-422d-49c1-93e2-25e3ccf403b1",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "lessness",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-2bd58a39-422d-49c1-93e2-25e3ccf403b1",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ",#",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-2bd58a39-422d-49c1-93e2-25e3ccf403b1",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ")\"",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-2bd58a39-422d-49c1-93e2-25e3ccf403b1",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " regions",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-2bd58a39-422d-49c1-93e2-25e3ccf403b1",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " dab",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-2bd58a39-422d-49c1-93e2-25e3ccf403b1",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "",
+            "finish_reason": "stop",
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-2bd58a39-422d-49c1-93e2-25e3ccf403b1",
+        "object": "text_completion",
+        "created": 1796114036,
+        "model": "rwkv7-0.1b",
+        "system_fingerprint": null,
+        "choices": [],
+        "usage": {
+          "prompt_tokens": 5,
+          "completion_tokens": 10,
+          "total_tokens": 15
+        }
+      }
+    ]
+  }
+}

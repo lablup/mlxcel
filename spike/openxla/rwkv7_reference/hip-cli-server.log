@@ -1,0 +1,28 @@
+== host: strix-halo kernel: 6.18.12+deb13-amd64 date: 2026-12-01T17:33:25+09:00
+aed05e626031c5a71cbd5b24c88b3fa7bd15572aa07ab93264dce54bf878af56  /home/devops/Development/xla-wt/issue-3355/target/release/mlxcel
+8ddc85656ad240c4da111a7a4914f5cc7bf8bab729ad086b981edea364b5e89f  /home/devops/Development/xla-wt/issue-3355/target/release/mlxcel-server
+rocm_gpu_guard: 2026-12-01T17:33:25+0900 acquired guard lock /tmp/mlxcel-rocm-gpu-guard.lock after 0s
+rocm_gpu_guard: 2026-12-01T17:33:25+0900 holding the lock for: /home/devops/Development/mlxcel/spike/openxla/.venv/bin/python spike/openxla/falcon_h1_cli_server_check.py --model /home/devops/Development/mlxcel/models/hf/rwkv7-0.1b --oracle /home/devops/Development/xla-wt/issue-3355/spike/openxla/rwkv7_reference/mlx-eager-oracle.json --out /home/devops/Development/xla-wt/issue-3355/spike/openxla/rwkv7_reference/hip-cli-server --device hip --bin-dir /home/devops/Development/xla-wt/issue-3355/target/release --binary-source-head 45ee31712 --checkpoint-revision 7450ee04eb9c66baa7161b7a5c0fe09e5b2817d8 --http-mode both
+cli-oracle40: starting CLI
+cli-oracle40: exit0, 40 tokens, 11.84s
+CLI/HF ORACLE: 40/40 TOKEN-EXACT PASS
+cli-ref-0: starting CLI
+cli-ref-0: exit0, 40 tokens, 1.32s
+cli-ref-1: starting CLI
+cli-ref-1: exit0, 40 tokens, 1.37s
+cli-ref-2: starting CLI
+cli-ref-2: exit0, 40 tokens, 1.37s
+cli-ref-3: starting CLI
+cli-ref-3: exit0, 10 tokens, 1.22s
+Server ready at http://127.0.0.1:36769; issuing four requests concurrently per transport
+nonstream request0: text_exact=True counts_exact=True
+nonstream request1: text_exact=True counts_exact=True
+nonstream request2: text_exact=True counts_exact=True
+nonstream request3: text_exact=True counts_exact=True
+sse request0: text_exact=True counts_exact=True
+sse request1: text_exact=True counts_exact=True
+sse request2: text_exact=True counts_exact=True
+sse request3: text_exact=True counts_exact=True
+SERVER/CLI: 8/8 EXACT-TEXT AND TOKEN-COUNT PASS (['nonstream', 'sse'])
+rocm_gpu_guard: 2026-12-01T17:33:57+0900 held command exited 0: releasing /tmp/mlxcel-rocm-gpu-guard.lock
+== server check exit: 0

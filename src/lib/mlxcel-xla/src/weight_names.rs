@@ -263,6 +263,32 @@ pub(crate) fn scheme_names(scheme: WeightScheme) -> SchemeNames {
             pre_ff_norm: "unused.pre_ff_norm.weight",
             post_ff_norm: "unused.post_ff_norm.weight",
         },
+        // HF fla-hub RWKV7 (issue #3355): `model.embeddings` / `model.norm` and
+        // `model.layers.{i}.attn.*` / `.ffn.*`. The per-layer tensor names are
+        // listed by `weights::push_rwkv7_layer_specs`; only the top-level names
+        // come from this table.
+        WeightScheme::Rwkv7 => SchemeNames {
+            embed: "model.embeddings.weight",
+            final_norm: "model.norm.weight",
+            lm_head: "lm_head.weight",
+            layer_stem: "model.layers.",
+            down: "unused.down.weight",
+            gate: "unused.gate.weight",
+            input_layernorm: "attn_norm.weight",
+            post_attention_layernorm: "ffn_norm.weight",
+            up: "unused.up.weight",
+            k_proj: "unused.k_proj.weight",
+            o_proj: "unused.o_proj.weight",
+            q_proj: "unused.q_proj.weight",
+            v_proj: "unused.v_proj.weight",
+            k_bias: "unused.k_proj.bias",
+            q_bias: "unused.q_proj.bias",
+            v_bias: "unused.v_proj.bias",
+            q_norm: "unused.q_norm.weight",
+            k_norm: "unused.k_norm.weight",
+            pre_ff_norm: "unused.pre_ff_norm.weight",
+            post_ff_norm: "unused.post_ff_norm.weight",
+        },
     }
 }
 

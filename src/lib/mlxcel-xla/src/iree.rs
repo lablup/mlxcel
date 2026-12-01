@@ -3069,6 +3069,17 @@ fn whole_graph_shape(name: &str, shape: &[usize]) -> Vec<usize> {
         [channels, kernel, 1] if name.ends_with("mixer.conv1d.weight") && *kernel > 1 => {
             vec![*channels, 1, *kernel]
         }
+        // RWKV7's time-mix shift vectors are `[1, 1, hidden]` in the fla-hub
+        // export (issue #3355) while the graph declares a rank-1 `[hidden]`;
+        // the rows are the same contiguous bytes.
+        [1, 1, width]
+            if name.starts_with("model.layers.")
+                && name.rsplit_once(".attn.").is_some_and(|(_, t)| {
+                    matches!(t, "x_r" | "x_w" | "x_k" | "x_v" | "x_a" | "x_g")
+                }) =>
+        {
+            vec![*width]
+        }
         _ => shape.to_vec(),
     }
 }

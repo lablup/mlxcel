@@ -207,6 +207,9 @@ pub enum WeightScheme {
     /// Jamba: `model.layers.{i}.mamba.*` or `self_attn.*` per block, then
     /// `pre_ff_layernorm` and a dense or MoE `feed_forward` (issue #3349).
     Jamba,
+    /// RWKV7: `model.embeddings`, `model.layers.{i}.attn.*` (the time mix),
+    /// `.ffn.*` (the channel mix) and `.attn_norm` / `.ffn_norm` (issue #3355).
+    Rwkv7,
 }
 
 /// MLX affine weight quantization (`config.json` `quantization`). The linear /
@@ -820,6 +823,9 @@ pub struct Config {
     pub falcon_h1: Option<super::falcon_h1_config::FalconH1Config>,
     /// PLaMo 2 norm offsets, Q/K head scales and full-attention layers.
     pub plamo2: Option<super::plamo2_config::Plamo2Config>,
+    /// RWKV7 WKV head count, head width, LoRA ranks and prefill chunk
+    /// (`Some` for `model_type = "rwkv7"`, issue #3355).
+    pub rwkv7: Option<super::rwkv7_config::Rwkv7Config>,
     /// The mixer of each layer (`len == n_layers`); `[Attention; n_layers]` for
     /// every attention-only family. Read through [`Config::layer_mixer`].
     pub layer_mixers: Vec<MixerKind>,
@@ -901,6 +907,7 @@ impl Config {
             ssm: None,
             falcon_h1: None,
             plamo2: None,
+            rwkv7: None,
             layer_mixers: vec![MixerKind::Attention; 16],
         }
     }
@@ -1070,6 +1077,9 @@ impl Config {
         }
         if model_type == Some("jamba") {
             return super::jamba_config::from_json(&v, quantization);
+        }
+        if model_type == Some("rwkv7") {
+            return super::rwkv7_config::from_json(&v, quantization);
         }
         if model_type == Some("nemotron_h") {
             return super::nemotron_h_config::from_json(&v, quantization);
@@ -2095,6 +2105,7 @@ impl Config {
             ssm: None,
             falcon_h1: None,
             plamo2: None,
+            rwkv7: None,
             layer_mixers: vec![MixerKind::Attention; n_layers],
         })
     }

@@ -90,9 +90,11 @@ mod qwen3_vl_ops;
 mod recurrent_checkpoint;
 mod recurrent_config;
 mod rope;
+mod rwkv7_config;
 mod ssm;
 mod ssm_mamba1;
 mod ssm_plamo2;
+mod ssm_rwkv7;
 mod ssm_scan;
 #[cfg(test)]
 mod ssm_tests;
@@ -117,6 +119,8 @@ mod plamo2_tests;
 mod recurrent_ragged_tests;
 #[cfg(test)]
 mod recurrent_tests;
+#[cfg(test)]
+mod rwkv7_tests;
 
 #[allow(unused_imports)]
 pub(crate) use config::{
@@ -212,6 +216,8 @@ pub(crate) use config::{BcdtNorm, SSM_DEFAULT_CHUNK_SIZE, SsmConfig, SsmKind};
 // consumed by the IREE runtime (#3339) and the SSM model check.
 #[allow(unused_imports)]
 pub(crate) use config::{MixerKind, StateElem, StateTensorSpec};
+#[allow(unused_imports)]
+pub(crate) use rwkv7_config::Rwkv7Config;
 #[allow(unused_imports)]
 pub(crate) use ssm_scan::SsmPrefillForm;
 // Gated delta-rule types (issue #3352), consumed by the probe runner and the
