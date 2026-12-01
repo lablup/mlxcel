@@ -304,6 +304,62 @@ pub(super) fn prompt(n: usize) -> Vec<i32> {
     (0..n).map(|i| (i % 6) as i32).collect()
 }
 
+#[test]
+fn ignore_eos_suppresses_gemma3_end_of_turn_until_length() {
+    const END_OF_TURN: usize = 106;
+    const NEXT_BEST: usize = 3;
+    const MAX_TOKENS: usize = 8;
+
+    let mut args = tiny_gemma3_args();
+    args.vocab_size = END_OF_TURN + 1;
+    let shape = [args.vocab_size as i32, HIDDEN];
+    let mut weights = tiny_gemma3_weights();
+    put(&mut weights, "model.embed_tokens.weight", &shape, 0.05);
+    // All hidden activations are positive. Give 106 the unique largest
+    // logit and a normal token the runner-up, without a request logit bias.
+    let mut head = vec![0.0; args.vocab_size * args.hidden_size];
+    for (id, value) in [(END_OF_TURN, 2.0), (NEXT_BEST, 1.0)] {
+        let start = id * args.hidden_size;
+        head[start..start + args.hidden_size].fill(value);
+    }
+    weights.insert(
+        "lm_head.weight".into(),
+        mlxcel_core::from_slice_f32(&head, &shape),
+    );
+    let model = Gemma3Wrapper::new(Gemma3Model::from_weights(&weights, &args).unwrap());
+    let mut sched = scheduler_with_model(model, test_store());
+    let mut run = |ignore_eos| {
+        let mut opts = options();
+        opts.prompt_cache_ctx = None;
+        opts.max_tokens = MAX_TOKENS;
+        opts.ignore_eos = ignore_eos;
+        let (tx, rx) = mpsc::channel();
+        sched.enqueue_request(
+            "prompt".into(),
+            Some(vec![2]),
+            opts,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            true,
+        );
+        finish_turn(&mut sched, &rx)
+    };
+
+    let stopped = run(false);
+    assert_eq!(stopped.finish_reason, "stop");
+    assert!(stopped.generated_token_ids.is_empty());
+
+    let continued = run(true);
+    assert_eq!(continued.finish_reason, "length");
+    assert_eq!(
+        continued.generated_token_ids,
+        [NEXT_BEST as i32; MAX_TOKENS]
+    );
+}
+
 /// The predicate the #1346 gate keys on has to be the model's own layout: the
 /// allocated backend is exactly the thing that lies, and the layout override
 /// is a server-config artifact that never consults the model.
