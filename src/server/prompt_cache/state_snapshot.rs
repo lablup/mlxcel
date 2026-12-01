@@ -24,6 +24,7 @@
 //! |---|---|---|---|
 //! | `Full` | every row | always | rebuilt from the donor, cut back |
 //! | `Sliding` | the ring and its scalars | while the ring is unwrapped | the ring itself (#3255) |
+//! | `Chunked` | the visible chunk and its scalars | while the front is untrimmed | none |
 //! | `Recurrent` | every slot | never | the slots themselves (#3047) |
 //! | `None` | nothing | always | nothing, restores fresh |
 //!
@@ -68,7 +69,17 @@ impl StatePolicy {
             LayerStateEncoding::Windowed { standard, rotating } => {
                 Some(KvSnapshotNames::new(self.spec.label, standard, rotating))
             }
-            LayerStateEncoding::Hybrid => None,
+            LayerStateEncoding::Chunked { .. } | LayerStateEncoding::Hybrid => None,
+        }
+    }
+
+    /// The `kv_snapshot` name table of a chunked family.
+    fn chunked_names(&self) -> Option<KvSnapshotNames> {
+        match self.spec.encoding {
+            LayerStateEncoding::Chunked { standard, chunked } => Some(
+                KvSnapshotNames::new(self.spec.label, standard, "rotating").with_chunked(chunked),
+            ),
+            LayerStateEncoding::Windowed { .. } | LayerStateEncoding::Hybrid => None,
         }
     }
 
@@ -142,29 +153,36 @@ impl StatePolicy {
             return Ok(None);
         }
         let mut snapshot = ModelStateSnapshot::new(self.spec.family, token_len);
-        let names = self.windowed_names();
+        let windowed = self.windowed_names();
+        let chunked = self.chunked_names();
         for (layer_idx, layer) in layers.iter().enumerate() {
             let prefix = format!("layer{layer_idx}");
-            match (layer, names) {
-                (LayerState::Empty, _) => {}
-                (LayerState::Kv(cache), Some(names)) => {
+            match (layer, windowed, chunked) {
+                (LayerState::Empty, _, _) => {}
+                (LayerState::Kv(cache), Some(names), None) => {
                     kv_snapshot::snapshot_standard(cache, &mut snapshot, &prefix, names)?;
                 }
-                (LayerState::Rotating(cache), Some(names)) => {
+                (LayerState::Rotating(cache), Some(names), None) => {
                     kv_snapshot::snapshot_rotating(cache, &mut snapshot, &prefix, names)?;
                 }
-                (LayerState::Kv(cache), None) => {
+                (LayerState::Kv(cache), None, Some(names)) => {
+                    kv_snapshot::snapshot_standard(cache, &mut snapshot, &prefix, names)?;
+                }
+                (LayerState::Chunked(cache), None, Some(names)) => {
+                    kv_snapshot::snapshot_chunked(cache, &mut snapshot, &prefix, names)?;
+                }
+                (LayerState::Kv(cache), None, None) => {
                     hybrid_snapshot::snapshot_attention(cache, &mut snapshot, &prefix)?;
                 }
-                (LayerState::Recurrent(state), None) => {
+                (LayerState::Recurrent(state), None, None) => {
                     hybrid_snapshot::snapshot_recurrent(state, &mut snapshot, &prefix);
                 }
                 _ => return Err(self.unsupported(layer_idx, layer)),
             }
         }
-        // A windowed family with nothing stored donates nothing; a hybrid
-        // always stored its snapshot, whose token length is its state.
-        if names.is_some() && snapshot.is_empty() {
+        // A windowed or chunked family with nothing stored donates nothing; a
+        // hybrid always stored its snapshot, whose token length is its state.
+        if (windowed.is_some() || chunked.is_some()) && snapshot.is_empty() {
             return Ok(None);
         }
         Ok(Some(snapshot))
@@ -184,21 +202,28 @@ impl StatePolicy {
     ) -> Result<Vec<LayerState>, String> {
         self.check_family(snapshot)?;
         self.check_layers(&fresh)?;
-        let names = self.windowed_names();
+        let windowed = self.windowed_names();
+        let chunked = self.chunked_names();
         for (layer_idx, layer) in fresh.iter_mut().enumerate() {
             let prefix = format!("layer{layer_idx}");
-            match (&mut *layer, names) {
-                (LayerState::Empty, _) => {}
-                (LayerState::Kv(cache), Some(names)) => {
+            match (&mut *layer, windowed, chunked) {
+                (LayerState::Empty, _, _) => {}
+                (LayerState::Kv(cache), Some(names), None) => {
                     kv_snapshot::restore_standard(cache, snapshot, &prefix, names)?;
                 }
-                (LayerState::Rotating(cache), Some(names)) => {
+                (LayerState::Rotating(cache), Some(names), None) => {
                     kv_snapshot::restore_rotating(cache, snapshot, &prefix, names)?;
                 }
-                (LayerState::Kv(cache), None) => {
+                (LayerState::Kv(cache), None, Some(names)) => {
+                    kv_snapshot::restore_standard(cache, snapshot, &prefix, names)?;
+                }
+                (LayerState::Chunked(cache), None, Some(names)) => {
+                    kv_snapshot::restore_chunked(cache, snapshot, &prefix, names)?;
+                }
+                (LayerState::Kv(cache), None, None) => {
                     hybrid_snapshot::restore_attention(cache, snapshot, &prefix)?;
                 }
-                (LayerState::Recurrent(state), None) => {
+                (LayerState::Recurrent(state), None, None) => {
                     hybrid_snapshot::restore_recurrent(state, snapshot, &prefix);
                 }
                 _ => return Err(self.unsupported(layer_idx, layer)),
@@ -229,21 +254,41 @@ impl StatePolicy {
         let Ok(target) = i32::try_from(target_len) else {
             return false;
         };
-        let Some(names) = self.windowed_names() else {
-            return false;
-        };
-        self.kinds.iter().enumerate().all(|(layer_idx, kind)| {
-            let prefix = format!("layer{layer_idx}");
-            match kind {
-                // Each helper is vacuously true when its own tensors are
-                // absent, so both are asked whatever the kind.
-                LayerStateKind::Full | LayerStateKind::Sliding { .. } | LayerStateKind::None => {
-                    kv_snapshot::rotating_truncatable_to(snapshot, &prefix, target, names)
-                        && kv_snapshot::standard_truncatable_to(snapshot, &prefix, target, names)
+        if let Some(names) = self.windowed_names() {
+            return self.kinds.iter().enumerate().all(|(layer_idx, kind)| {
+                let prefix = format!("layer{layer_idx}");
+                match kind {
+                    // Each helper is vacuously true when its own tensors are
+                    // absent, so both are asked whatever the kind.
+                    LayerStateKind::Full
+                    | LayerStateKind::Sliding { .. }
+                    | LayerStateKind::None => {
+                        kv_snapshot::rotating_truncatable_to(snapshot, &prefix, target, names)
+                            && kv_snapshot::standard_truncatable_to(
+                                snapshot, &prefix, target, names,
+                            )
+                    }
+                    LayerStateKind::Chunked { .. } | LayerStateKind::Recurrent => false,
                 }
-                LayerStateKind::Chunked { .. } | LayerStateKind::Recurrent => false,
-            }
-        })
+            });
+        }
+        if let Some(names) = self.chunked_names() {
+            return self.kinds.iter().enumerate().all(|(layer_idx, kind)| {
+                let prefix = format!("layer{layer_idx}");
+                match kind {
+                    LayerStateKind::Full
+                    | LayerStateKind::Chunked { .. }
+                    | LayerStateKind::None => {
+                        kv_snapshot::chunked_truncatable_to(snapshot, &prefix, target, names)
+                            && kv_snapshot::standard_truncatable_to(
+                                snapshot, &prefix, target, names,
+                            )
+                    }
+                    LayerStateKind::Sliding { .. } | LayerStateKind::Recurrent => false,
+                }
+            });
+        }
+        false
     }
 
     /// [`Self::restore`], then cut every layer back to `target_len` tokens.
@@ -263,7 +308,7 @@ impl StatePolicy {
         let label = self.label();
         let target = i32::try_from(target_len)
             .map_err(|_| format!("{label} truncated restore: target {target_len} out of range"))?;
-        let names = match self.windowed_names() {
+        let names = match self.windowed_names().or_else(|| self.chunked_names()) {
             Some(names) if self.truncatable_to(snapshot, target_len) => names,
             _ => {
                 return Err(format!(
@@ -276,10 +321,9 @@ impl StatePolicy {
             let cut = match layer {
                 LayerState::Kv(cache) => kv_snapshot::truncate_standard(cache, target, names),
                 LayerState::Rotating(cache) => kv_snapshot::truncate_rotating(cache, target, names),
+                LayerState::Chunked(cache) => kv_snapshot::truncate_chunked(cache, target, names),
                 LayerState::Empty => Ok(()),
-                LayerState::Chunked(_) | LayerState::Recurrent(_) => {
-                    Err("this storage cannot be truncated".to_string())
-                }
+                LayerState::Recurrent(_) => Err("this storage cannot be truncated".to_string()),
             };
             cut.map_err(|err| format!("layer{layer_idx}: {err}"))?;
         }
@@ -292,18 +336,20 @@ impl StatePolicy {
     /// For a windowed family that is the sliding rings, once one has wrapped
     /// (#3255); before that the whole snapshot truncates on its own and there
     /// is no checkpoint. For a hybrid it is the recurrent slots (#3047).
+    /// Chunked families have no checkpoint representation.
     pub(crate) fn state_checkpoint(
         &self,
         snapshot: &ModelStateSnapshot,
     ) -> Option<ModelStateSnapshot> {
-        match self.windowed_names() {
-            Some(names) => kv_ring_checkpoint::ring_checkpoint(
+        match self.spec.encoding {
+            LayerStateEncoding::Windowed { .. } => kv_ring_checkpoint::ring_checkpoint(
                 snapshot,
                 self.spec.family,
                 self.kinds.len(),
-                names,
+                self.windowed_names()?,
             ),
-            None => (snapshot.family() == self.spec.family)
+            LayerStateEncoding::Chunked { .. } => None,
+            LayerStateEncoding::Hybrid => (snapshot.family() == self.spec.family)
                 .then(|| snapshot.subset(hybrid_snapshot::is_checkpoint_tensor)),
         }
     }
@@ -324,8 +370,11 @@ impl StatePolicy {
         donor: &ModelStateSnapshot,
     ) -> Result<Vec<LayerState>, String> {
         self.check_layers(&fresh)?;
-        match self.windowed_names() {
-            Some(names) => {
+        match self.spec.encoding {
+            LayerStateEncoding::Windowed { .. } => {
+                let names = self
+                    .windowed_names()
+                    .expect("windowed encoding has windowed names");
                 let target = kv_ring_checkpoint::checkpoint_target(
                     checkpoint,
                     donor,
@@ -349,7 +398,13 @@ impl StatePolicy {
                     self.check_restored_layer(layer, &prefix)?;
                 }
             }
-            None => {
+            LayerStateEncoding::Chunked { .. } => {
+                return Err(format!(
+                    "{} does not support state checkpoints",
+                    self.label()
+                ));
+            }
+            LayerStateEncoding::Hybrid => {
                 let family = self.spec.family;
                 if checkpoint.family() != family || donor.family() != family {
                     return Err(format!(
@@ -421,22 +476,27 @@ fn check_kv_tensors(layer: &LayerState) -> Result<(), String> {
         }
         _ => {}
     }
-    let (keys, values, full_offset) = match layer {
+    let (keys, values, required_rows) = match layer {
         LayerState::Kv(cache) => (
             cache.keys.as_deref(),
             cache.values.as_deref(),
             Some(cache.offset),
         ),
         LayerState::Rotating(cache) => (cache.keys.as_deref(), cache.values.as_deref(), None),
+        LayerState::Chunked(cache) => (
+            cache.keys.as_deref(),
+            cache.values.as_deref(),
+            Some(cache.offset - cache.start_position),
+        ),
         _ => return Ok(()),
     };
     let (keys, values) = match (keys, values) {
-        // A full layer with no rows cannot claim tokens: attention would read
-        // rows that were never restored.
+        // A full or chunked layer with no rows cannot claim tokens: attention
+        // would read rows that were never restored.
         (None, None) => {
-            return match full_offset {
-                Some(offset) if offset > 0 => {
-                    Err(format!("no keys or values behind an offset of {offset}"))
+            return match required_rows {
+                Some(rows) if rows > 0 => {
+                    Err(format!("no keys or values behind an offset of {rows}"))
                 }
                 _ => Ok(()),
             };
@@ -462,11 +522,11 @@ fn check_kv_tensors(layer: &LayerState) -> Result<(), String> {
             "keys dtype {k_dtype} and values dtype {v_dtype} differ"
         ));
     }
-    if let Some(offset) = full_offset
-        && k_shape[2] < offset
+    if let Some(rows) = required_rows
+        && k_shape[2] < rows
     {
         return Err(format!(
-            "{} rows of keys cannot cover an offset of {offset}",
+            "{} rows of keys cannot cover an offset of {rows}",
             k_shape[2]
         ));
     }

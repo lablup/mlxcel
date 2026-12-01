@@ -31,6 +31,12 @@ pub enum LayerStateEncoding {
         standard: &'static str,
         rotating: &'static str,
     },
+    /// `layer{i}.{standard}.*` for a full layer and `layer{i}.{chunked}.*`
+    /// for a chunked one, each with its own offset and chunk scalars.
+    Chunked {
+        standard: &'static str,
+        chunked: &'static str,
+    },
     /// `layer{i}.attention.{mode,keys,values}` for a full layer and
     /// `layer{i}.linear.{slot}` for a recurrent one; every offset is the
     /// snapshot's token length.

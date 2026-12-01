@@ -240,7 +240,7 @@ impl LayerState {
             | (Self::Recurrent(_), LayerStateKind::Recurrent)
             | (Self::Empty, LayerStateKind::None) => true,
             (Self::Rotating(cache), LayerStateKind::Sliding { window }) => cache.max_size == window,
-            (Self::Chunked(_), LayerStateKind::Chunked { .. }) => true,
+            (Self::Chunked(cache), LayerStateKind::Chunked { chunk }) => cache.chunk_size == chunk,
             _ => false,
         }
     }
@@ -388,6 +388,20 @@ impl LayerState {
     pub fn as_rotating_mut(&mut self) -> Option<&mut RotatingKVCache> {
         match self {
             Self::Rotating(cache) => Some(cache),
+            _ => None,
+        }
+    }
+
+    pub fn as_chunked(&self) -> Option<&ChunkedKVCache> {
+        match self {
+            Self::Chunked(cache) => Some(cache),
+            _ => None,
+        }
+    }
+
+    pub fn as_chunked_mut(&mut self) -> Option<&mut ChunkedKVCache> {
+        match self {
+            Self::Chunked(cache) => Some(cache),
             _ => None,
         }
     }
