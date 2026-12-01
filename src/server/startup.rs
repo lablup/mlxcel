@@ -4648,6 +4648,23 @@ async fn serve_with_side_model_workers(
                     }
                 }
             }
+            Ok(crate::models::ModelType::Lfm3Audio) => {
+                tracing::info!(
+                    "Detected LFM3-Audio checkpoint; loading audio model for \
+                     /v1/audio/transcriptions and /v1/audio/speech"
+                );
+                match crate::server::lfm3_audio_provider::Lfm3AudioProvider::load(
+                    &startup.model_path,
+                    audio_queue_depth,
+                    audio_request_timeout,
+                ) {
+                    Ok(provider) => Some(Arc::new(provider)),
+                    Err(err) => {
+                        tracing::error!("Failed to load LFM3-Audio speech model: {err}");
+                        None
+                    }
+                }
+            }
             Ok(crate::models::ModelType::Kokoro) => {
                 tracing::info!(
                     "Detected Kokoro text-to-speech checkpoint; loading audio model for \

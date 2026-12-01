@@ -53,6 +53,7 @@ pub mod in_process;
 pub mod infill;
 pub mod kimi_k3_chat;
 pub mod kokoro_tts;
+pub mod lfm3_audio_provider;
 mod listen;
 pub mod local_media;
 pub mod logging;

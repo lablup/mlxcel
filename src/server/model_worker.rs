@@ -1953,6 +1953,41 @@ pub(crate) fn prepare_request_vlm_embeddings(
         )? {
             return Ok(Some(embeddings));
         }
+        // LFM3-Audio: the clip is expanded into the `<|audio|>` run of the
+        // rendered user turn and the projected encoder rows replace those
+        // placeholder embeddings. One clip per prompt.
+        if let LoadedModel::Lfm3Audio(audio_model) = model {
+            if audio.len() != 1 {
+                anyhow::bail!("LFM3-Audio accepts one audio clip per prompt");
+            }
+            let (samples, sample_rate) =
+                crate::audio::feature_extractor::load_wav_from_bytes(&audio[0])
+                    .map_err(|e| anyhow!("WAV decode failed: {e}"))?;
+            let samples = crate::audio::whisper_mel::resample_to_16k(&samples, sample_rate);
+            let (features, lengths, max_frames) =
+                crate::audio::lfm3_audio::features::extract_features(&[samples]);
+            let features = mlxcel_core::from_slice_f32(
+                &features,
+                &[
+                    1,
+                    crate::audio::lfm3_audio::config::NUM_MEL_BINS as i32,
+                    max_frames as i32,
+                ],
+            );
+            let media = crate::audio::lfm3_audio::SlotMedia {
+                audio_features: Some(features),
+                feature_lengths: lengths,
+                audio_out_codes: None,
+            };
+            let (ids, embeds) = audio_model
+                .prepare_inputs(prompt_tokens, &media)
+                .map_err(|e| anyhow!("{e}"))?;
+            *prompt_tokens = ids;
+            return Ok(Some(InputEmbeddings {
+                inputs_embeds: embeds,
+                attention_mask_4d: None,
+            }));
+        }
         match prepare_nemotron_h_nano_omni_audio_embeddings(
             model,
             prompt_tokens,

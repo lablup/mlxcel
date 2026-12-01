@@ -1,0 +1,6 @@
+rocm_gpu_guard: 2026-12-01T19:06:27+0900 acquired guard lock /tmp/mlxcel-rocm-gpu-guard.lock after 0s
+rocm_gpu_guard: 2026-12-01T19:06:27+0900 holding the lock for: target/release/examples/xla_oracle_check --model models/hf/kimi-linear-tiny --oracle spike/openxla/kimi_linear_reference/oracle.json --device hip
+model = models/hf/kimi-linear-tiny
+device = hip, prompt = 8 tokens, reference = 40 tokens
+RESULT: TOKEN-EXACT PASS (OpenXLA greedy == HF oracle)
+rocm_gpu_guard: 2026-12-01T19:06:27+0900 held command exited 0: releasing /tmp/mlxcel-rocm-gpu-guard.lock

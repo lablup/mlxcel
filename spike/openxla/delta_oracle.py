@@ -38,6 +38,9 @@ DIMS = {
     # Hk, Hv, Dk, Dv, conv_kernel
     "tiny": (2, 4, 8, 8, 4),
     "kda": (4, 4, 16, 16, 4),
+    # Kimi-Linear's published 48B-A3B KDA geometry (num_heads 32, head_dim 128),
+    # for the per-channel transient measurement in `delta_lowering_measure.py`.
+    "kimi_prod": (32, 32, 128, 128, 4),
 }
 
 

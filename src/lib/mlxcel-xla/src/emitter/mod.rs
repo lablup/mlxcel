@@ -49,6 +49,7 @@ mod builder;
 mod config;
 mod delta;
 mod delta_chunk;
+mod delta_model;
 #[cfg(test)]
 mod delta_tests;
 mod falcon_h1_config;
@@ -66,6 +67,7 @@ mod gemma3n_qmv;
 mod gemma3n_schema;
 mod gemma3n_weights;
 mod jamba_config;
+mod kimi_linear_config;
 mod mamba1_config;
 mod model;
 mod moe;
@@ -85,15 +87,19 @@ pub(crate) mod production_probe_ops;
 mod quant_scale;
 mod qwen2_5_vl;
 mod qwen2_vl;
+mod qwen3_next_config;
 mod qwen3_vl;
 mod qwen3_vl_ops;
 mod recurrent_checkpoint;
 mod recurrent_config;
+mod recurrent_gemma_checkpoint;
+mod recurrent_gemma_config;
 mod rope;
 mod rwkv7_config;
 mod ssm;
 mod ssm_mamba1;
 mod ssm_plamo2;
+mod ssm_rglru;
 mod ssm_rwkv7;
 mod ssm_scan;
 #[cfg(test)]
@@ -110,11 +116,15 @@ mod falcon_h1_tests;
 #[cfg(test)]
 mod jamba_tests;
 #[cfg(test)]
+mod kimi_linear_tests;
+#[cfg(test)]
 mod moe_packed_tests;
 #[cfg(test)]
 mod nemotron_h_tests;
 #[cfg(test)]
 mod plamo2_tests;
+#[cfg(test)]
+mod recurrent_gemma_tests;
 #[cfg(test)]
 mod recurrent_ragged_tests;
 #[cfg(test)]

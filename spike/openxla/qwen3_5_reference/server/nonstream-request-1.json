@@ -1,0 +1,7 @@
+{
+  "model": "qwen3.5-0.8b",
+  "prompt": "The capital of Japan is",
+  "temperature": 0,
+  "max_tokens": 40,
+  "stream": false
+}

@@ -90,6 +90,7 @@ enum SpecialWeightLoaderKind {
     LongcatSparse,
     Rwkv7,
     Z1t,
+    Lfm3Audio,
 }
 
 fn special_weight_loader_kind(model_type: ModelType) -> Option<SpecialWeightLoaderKind> {
@@ -117,6 +118,7 @@ fn special_weight_loader_kind(model_type: ModelType) -> Option<SpecialWeightLoad
         ModelType::LongcatFlashSparse => Some(SpecialWeightLoaderKind::LongcatSparse),
         ModelType::Rwkv7 => Some(SpecialWeightLoaderKind::Rwkv7),
         ModelType::Z1t => Some(SpecialWeightLoaderKind::Z1t),
+        ModelType::Lfm3Audio => Some(SpecialWeightLoaderKind::Lfm3Audio),
         _ => None,
     }
 }
@@ -338,6 +340,15 @@ pub(crate) fn try_load_special_model_from_weights(
                 .map_err(|err| anyhow::anyhow!("{}", err))?;
             model.set_eos_token_ids(super::read_eos_token_ids(model_path));
             LoadedModel::Rwkv7(model)
+        }
+        SpecialWeightLoaderKind::Lfm3Audio => {
+            let config = models::Lfm3AudioConfig::parse(config_str)
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
+            let owned = copy_weight_map(weights);
+            let model =
+                models::Lfm3AudioModel::from_weights(config, owned, model_path.to_path_buf())
+                    .map_err(|err| anyhow::anyhow!("{err}"))?;
+            LoadedModel::Lfm3Audio(model)
         }
         SpecialWeightLoaderKind::Z1t => {
             let args: models::z1t::Z1tConfig = super::parse_model_config(config_str)?;

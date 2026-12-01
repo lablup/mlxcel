@@ -186,6 +186,7 @@ pub mod deepseek_v2;
 pub mod deepseek_v3;
 pub mod deepseek_v32;
 pub mod deepseek_v4;
+pub mod deepseek_v41;
 /// Dense Qwen3 and Llama as DSpark speculative-decoding targets (issue #3261).
 pub mod dense_speculative;
 pub mod diffusion_gemma;
@@ -261,6 +262,7 @@ pub mod laguna_speculative;
 pub mod lfm2;
 pub mod lfm2_embedding;
 pub mod lfm3;
+pub mod lfm3_audio;
 pub mod lille_130m;
 pub mod limite;
 pub(crate) mod limite_layers;
@@ -407,6 +409,7 @@ pub use deepseek_v4::DeepSeekV4Model;
 pub use deepseek_v32::DeepSeekV32Model;
 pub use deepseek_v32::hy_v4;
 pub use deepseek_v32::hy_v4::HyV4Model;
+pub use deepseek_v41::DeepSeekV41Model;
 pub(crate) use detection::is_longcat_sparse_architecture;
 pub(crate) use detection::is_sequence_classification_architecture;
 pub(crate) use detection::vlm_has_vision;
@@ -469,6 +472,7 @@ pub use kolibri1::Kolibri1Model;
 pub use laguna::{LagunaModel, LagunaWrapper};
 pub use lfm2::Lfm2Model;
 pub use lfm3::Lfm3Model;
+pub use lfm3_audio::{Lfm3AudioConfig, Lfm3AudioModel};
 pub use lille_130m::Lille130mModel;
 pub use limite::{LimiteModel, LimiteWrapper};
 pub use llada2_moe::Llada2MoeModel;
@@ -710,6 +714,8 @@ pub enum ModelType {
     HyV4,
     /// DeepSeek-V4 (HyperConnections, pooled-KV compression, HiSA, hash-routed MoE).
     DeepSeekV4,
+    /// DeepSeek-V4.1 (non-overlapping compressor, decoupled indexer, engram).
+    DeepSeekV41,
     /// Xing4.0 (DeepSeek-V3 MLA + MoE inside a manifold hyper-connection stream).
     Xing40,
     /// rednote dots.llm1 (DeepSeek-V3-style MoE without MLA).
@@ -841,6 +847,8 @@ pub enum ModelType {
     Lfm2,
     Lfm3,
     Lfm3VL, // LFM3-VL (lfm3_vl): LFM3 text backbone + conv/attention vision tower
+    /// LFM3-Audio: LFM3 backbone + log-mel encoder + MaskGIT depth decoder.
+    Lfm3Audio,
     Lfm2Moe,
     Lfm2VL, // LFM2-VL (lfm2_vl): packed-patch SigLIP2 ViT + LFM2 hybrid text
 
@@ -1037,6 +1045,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::DeepSeekV32,
     ModelType::HyV4,
     ModelType::DeepSeekV4,
+    ModelType::DeepSeekV41,
     ModelType::Xing40,
     ModelType::Dots1,
     // Cohere family
@@ -1122,6 +1131,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Lfm2,
     ModelType::Lfm3,
     ModelType::Lfm3VL,
+    ModelType::Lfm3Audio,
     ModelType::Lfm2Moe,
     ModelType::Lfm2VL,
     ModelType::Inkling,
@@ -1299,6 +1309,7 @@ impl ModelType {
             ModelType::DeepSeekV32 => ("DeepSeek v3.2", "DeepSeek"),
             ModelType::HyV4 => ("Hy4", "Tencent"),
             ModelType::DeepSeekV4 => ("DeepSeek v4", "DeepSeek"),
+            ModelType::DeepSeekV41 => ("DeepSeek v4.1", "DeepSeek"),
             ModelType::Xing40 => (
                 "Xing4.0 (DeepSeek-V3 MoE, hyper-connection stream)",
                 "DeepSeek",
@@ -1429,6 +1440,10 @@ impl ModelType {
             ),
             ModelType::Lfm3VL => (
                 "LFM3-VL (linear patchifier + conv/attention vision tower, LFM3 text)",
+                "Liquid",
+            ),
+            ModelType::Lfm3Audio => (
+                "LFM3-Audio (log-mel encoder + MaskGIT depth decoder + Liquid codec)",
                 "Liquid",
             ),
             ModelType::Lfm2Moe => ("LFM2-MoE (sigmoid-gated experts)", "Liquid"),
@@ -1798,6 +1813,7 @@ mod metadata_tests {
             DeepSeekV32,
             HyV4,
             DeepSeekV4,
+            DeepSeekV41,
             Xing40,
             Dots1,
             Cohere,
@@ -1870,6 +1886,7 @@ mod metadata_tests {
             Lfm2,
             Lfm3,
             Lfm3VL,
+            Lfm3Audio,
             Lfm2Moe,
             Lfm2VL,
             Inkling,

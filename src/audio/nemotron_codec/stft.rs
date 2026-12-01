@@ -148,3 +148,94 @@ fn window_envelope(window: &[f32], frames: usize, hop: usize) -> Vec<f32> {
     norm.iter_mut().for_each(|v| *v = v.max(1e-10));
     norm
 }
+
+/// ISTFT with a caller-supplied analysis window and a "same"-style trim.
+///
+/// The Liquid codec stores its own f32 synthesis window (`decoder.istft.window`)
+/// and keeps the whole iSTFT in f32, so it cannot use the computed-Hann
+/// [`istft`] above. Like that helper this overlaps-add the inverse transforms,
+/// divides by the squared-window envelope and keeps the result in f32, but it
+/// takes `window` from the caller and trims `trim` samples from both ends
+/// (the reference's `(n_fft - hop) / 2`).
+///
+/// Used by: `crate::audio::lfm3_audio::codec`.
+pub(crate) fn istft_windowed(
+    real: &MlxArray,
+    imag: &MlxArray,
+    n_fft: usize,
+    hop_length: usize,
+    window: &[f32],
+    trim: usize,
+) -> Result<UniquePtr<MlxArray>, String> {
+    let shape = mlxcel_core::array_shape(real);
+    if shape.len() != 3 || mlxcel_core::array_shape(imag) != shape {
+        return Err(format!(
+            "codec istft: real/imag must match as [B, F, bins], got {shape:?}"
+        ));
+    }
+    let (batch, frames, bins) = (shape[0], shape[1], shape[2]);
+    let (n, hop) = (dim(n_fft)?, dim(hop_length)?);
+    if frames == 0 {
+        return Err("codec istft: no spectrogram frames".to_string());
+    }
+    if window.len() != n_fft {
+        return Err(format!(
+            "codec istft: window length {} does not match n_fft {n_fft}",
+            window.len()
+        ));
+    }
+    if n % hop != 0 {
+        return Err(format!(
+            "codec istft: n_fft {n_fft} is not a multiple of hop {hop_length}"
+        ));
+    }
+
+    let re = mlxcel_core::astype(real, mlxcel_core::dtype::FLOAT32);
+    let im = mlxcel_core::astype(imag, mlxcel_core::dtype::FLOAT32);
+    let pair = mlxcel_core::stack(&[&*re as *const MlxArray, &*im as *const MlxArray], -1);
+    let pair = mlxcel_core::contiguous(&pair, false);
+    let complex = mlxcel_core::view(&pair, mlxcel_core::dtype::COMPLEX64);
+    let complex = mlxcel_core::reshape(&complex, &[batch, frames, bins]);
+    let time_frames = mlxcel_core::irfft(&complex, n, -1);
+
+    let window_tensor = mlxcel_core::from_slice_f32(window, &[n]);
+    let windowed = mlxcel_core::multiply(&time_frames, &window_tensor);
+
+    // Overlap-add: with n_fft = r * hop, frame f segment j lands on output
+    // hop-block f + j, so OLA is a sum of r shifted segment planes.
+    let r = n / hop;
+    let blocks = mlxcel_core::reshape(&windowed, &[batch, frames, r, hop]);
+    let mut output: Option<UniquePtr<MlxArray>> = None;
+    for j in 0..r {
+        let seg = mlxcel_core::slice(&blocks, &[0, 0, j, 0], &[batch, frames, j + 1, hop]);
+        let seg = mlxcel_core::reshape(&seg, &[batch, frames, hop]);
+        let seg = mlxcel_core::pad(&seg, &[0, 0, j, r - 1 - j, 0, 0], 0.0);
+        output = Some(match output {
+            None => seg,
+            Some(acc) => mlxcel_core::add(&acc, &seg),
+        });
+    }
+    let ola_len = (frames - 1) * hop + n;
+    let output = output.ok_or_else(|| "codec istft: empty overlap-add".to_string())?;
+    let output = mlxcel_core::reshape(&output, &[batch, ola_len]);
+
+    let norm = window_envelope(window, frames as usize, hop_length);
+    let norm = mlxcel_core::from_slice_f32(&norm, &[1, ola_len]);
+    let divided = mlxcel_core::divide(&output, &norm);
+
+    if trim == 0 {
+        return Ok(divided);
+    }
+    let trim = trim as i32;
+    if 2 * trim >= ola_len {
+        return Err(format!(
+            "codec istft: trim {trim} exceeds half the {ola_len}-sample output"
+        ));
+    }
+    let kept = ola_len - 2 * trim;
+    Ok(mlxcel_core::slice(
+        &divided,
+        &[0, trim],
+        &[batch, trim + kept],
+    ))
+}

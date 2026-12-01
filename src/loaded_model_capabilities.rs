@@ -232,7 +232,8 @@ impl LoadedModel {
             | Self::Gemma4VLM(_)
             | Self::Gemma4Unified(_)
             | Self::NemotronHNanoOmniVLM(_)
-            | Self::Qwen3OmniMoe(_) => true,
+            | Self::Qwen3OmniMoe(_)
+            | Self::Lfm3Audio(_) => true,
             _ => false,
         }
     }

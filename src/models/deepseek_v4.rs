@@ -56,10 +56,10 @@
 //! sharding, and VLM wrapping.
 
 #[path = "deepseek_v4_rope.rs"]
-mod rope;
+pub(crate) mod rope;
 
 #[path = "deepseek_v4_hyper.rs"]
-mod hyper;
+pub(crate) mod hyper;
 
 #[path = "deepseek_v4_compress.rs"]
 mod compress;
@@ -68,7 +68,7 @@ mod compress;
 mod indexer;
 
 #[path = "deepseek_v4_moe.rs"]
-mod moe;
+pub(crate) mod moe;
 
 #[path = "deepseek_v4_attention.rs"]
 mod attention;
