@@ -702,6 +702,52 @@ impl Lfm3Model {
         let mut caches = self.caches();
         self.run_layers(embeds, Some(embeds), &mut caches, mask, None)
     }
+
+    /// One-shot hidden-only forward where each layer kind reads its own mask:
+    /// `embeds` `[B, L, H]` in, post-final-norm hidden states `[B, L, H]` out.
+    /// Fresh caches, no sequence state and no generation path change.
+    ///
+    /// A `None` mask keeps the layer's built-in behaviour: a full-attention
+    /// layer runs causal through its fresh `KVCache`, and a sliding layer runs
+    /// causal inside its window through its fresh `RotatingKVCache`. The
+    /// convolution layers are causal in construction and ignore the mask. The
+    /// d1 set attention uses this to give full-attention layers the additive
+    /// set mask while sliding and convolution layers stay causal.
+    ///
+    /// Used by: `crate::decision::d1_lfm3`.
+    pub(crate) fn forward_hidden_with_layer_masks(
+        &self,
+        embeds: &MlxArray,
+        masks: &Lfm3LayerMasks,
+    ) -> UniquePtr<MlxArray> {
+        let mut caches = self.caches();
+        let mut h = mx::copy(embeds);
+        for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
+            let mask = match layer.kind {
+                LayerStateKind::Full => masks.full.as_deref(),
+                LayerStateKind::Sliding { .. } => masks.sliding.as_deref(),
+                _ => masks.conv.as_deref(),
+            };
+            h = layer.forward(&h, cache, mask);
+        }
+        self.final_norm.forward(&h)
+    }
+}
+
+/// One optional additive mask per LFM3 layer kind, for
+/// [`Lfm3Model::forward_hidden_with_layer_masks`].
+///
+/// `None` means the layer's own causal (and, for sliding layers, windowed)
+/// behaviour. d1 on LFM3 leaves sliding and convolution layers at `None` and
+/// supplies the set mask on `full`.
+#[derive(Default)]
+pub(crate) struct Lfm3LayerMasks {
+    /// Additive mask for the full-attention layers.
+    pub(crate) full: Option<UniquePtr<MlxArray>>,
+    /// Additive mask for the sliding-window attention layers.
+    pub(crate) sliding: Option<UniquePtr<MlxArray>>,
+    /// Additive mask for the convolution layers (ignored by the mixer).
+    pub(crate) conv: Option<UniquePtr<MlxArray>>,
 }
 
 const NAMES: KvSnapshotNames = KvSnapshotNames::new("LFM3", "full", "sliding");
