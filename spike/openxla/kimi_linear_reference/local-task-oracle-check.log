@@ -1,0 +1,3 @@
+model = spike/openxla/kimi_linear_reference
+device = local-task, prompt = 8 tokens, reference = 40 tokens
+RESULT: TOKEN-EXACT PASS (OpenXLA greedy == HF oracle)

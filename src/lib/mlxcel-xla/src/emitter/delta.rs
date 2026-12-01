@@ -173,9 +173,21 @@ impl DeltaConfig {
         self.n_v_heads * self.head_v_dim
     }
 
-    /// The short conv's channel count: `2 * key_dim + value_dim`.
+    /// `Hv * Dk`, the width of each of the q/k/v projection streams the KDA
+    /// mixer convolves (`delta_projection_dim` in the reference model).
+    pub(crate) fn projection_dim(&self) -> usize {
+        self.n_v_heads * self.head_k_dim
+    }
+
+    /// The short conv's channel count. A scalar-gated GatedDeltaNet layer
+    /// (Qwen3-Next / Qwen3.5) convolves `[q | k | v]` of width
+    /// `2 * key_dim + value_dim`; a per-channel KDA layer (Kimi-Linear)
+    /// convolves three `Hv * Dk` streams, `3 * projection_dim`.
     pub(crate) fn conv_dim(&self) -> usize {
-        2 * self.key_dim() + self.value_dim()
+        match self.gate {
+            DeltaGate::Scalar => 2 * self.key_dim() + self.value_dim(),
+            DeltaGate::PerChannel => 3 * self.projection_dim(),
+        }
     }
 
     /// Per-layer recurrent state shape `[Hv, Dk, Dv]`.
