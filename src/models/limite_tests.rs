@@ -309,7 +309,9 @@ pub(super) fn tiny_wrapper() -> LimiteWrapper {
 #[test]
 fn sliding_cache_keeps_sliding_window_plus_one_keys() {
     let args = tiny_config(1024);
-    let model = LimiteWrapper::new(LimiteModel::from_weights(&tiny_weights(&args), &args).unwrap());
+    let model = crate::models::pooled_model::Pooled::new(LimiteWrapper::new(
+        LimiteModel::from_weights(&tiny_weights(&args), &args).unwrap(),
+    ));
     let id = SequenceId::from_raw(3);
     model.prepare_sequence_state(id);
     let prompt: Vec<i32> = (0..1100).map(|i| i % 15).collect();
@@ -522,7 +524,13 @@ fn position_helpers_shape_and_values() {
 
 #[test]
 fn limite_native_isolation() {
-    contracts(tiny_wrapper, |m, id| m.sequence_offsets(id));
+    contracts(
+        || crate::models::pooled_model::Pooled::new(tiny_wrapper()),
+        |m, id| m.sequence_offsets(id),
+    );
 }
 
-last_row_case!(limite_last_row_logits, tiny_wrapper);
+fn pooled_tiny_wrapper() -> crate::models::pooled_model::Pooled<LimiteWrapper> {
+    crate::models::pooled_model::Pooled::new(tiny_wrapper())
+}
+last_row_case!(limite_last_row_logits, pooled_tiny_wrapper);

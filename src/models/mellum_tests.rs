@@ -23,7 +23,8 @@
 //! is validated separately against a real MLX Mellum 2 checkpoint, which needs a
 //! Metal device.
 
-use super::mellum::{Cache, MellumModel, ModelArgs, compute_yarn_rope};
+use super::mellum::{MellumModel, ModelArgs, compute_yarn_rope};
+use mlxcel_core::cache::LayerState;
 use mlxcel_core::weights::WeightMap;
 
 /// Trimmed `JetBrains/Mellum2-12B-A2.5B-Base` config with the fields the loader
@@ -307,10 +308,10 @@ fn mellum_make_caches_selects_rotating_for_sliding_and_standard_for_full() {
     let caches = model.make_caches();
     assert_eq!(caches.len(), 4);
     // layer_types: sliding, sliding, sliding, full.
-    assert!(matches!(caches[0], Cache::Rotating(_)));
-    assert!(matches!(caches[1], Cache::Rotating(_)));
-    assert!(matches!(caches[2], Cache::Rotating(_)));
-    assert!(matches!(caches[3], Cache::Standard(_)));
+    assert!(matches!(caches[0], LayerState::Rotating(_)));
+    assert!(matches!(caches[1], LayerState::Rotating(_)));
+    assert!(matches!(caches[2], LayerState::Rotating(_)));
+    assert!(matches!(caches[3], LayerState::Kv(_)));
 }
 
 #[test]

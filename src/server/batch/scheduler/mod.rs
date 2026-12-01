@@ -1226,6 +1226,10 @@ mod scheduler_state_checkpoint_tests;
 mod scheduler_model_owned_pad_trim_tests;
 
 #[cfg(test)]
+#[path = "../scheduler_sliding_window_tests.rs"]
+mod scheduler_sliding_window_tests;
+
+#[cfg(test)]
 #[path = "../scheduler_model_owned_lookahead_tests.rs"]
 mod scheduler_model_owned_lookahead_tests;
 

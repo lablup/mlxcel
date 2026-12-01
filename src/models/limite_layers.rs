@@ -19,8 +19,8 @@
 //! `mlx_vlm/models/limite/language.py`, including its dtype casts, because
 //! each one is a parity trap (see the issue's numerics list).
 
-use mlxcel_core::cache::{KvAttention, attend_batched_rows};
-use mlxcel_core::layers::{KVCache, Linear, RotatingKVCache};
+use mlxcel_core::cache::{LayerState, attend_batched_rows};
+use mlxcel_core::layers::Linear;
 use mlxcel_core::utils::slice_axis;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
@@ -111,61 +111,18 @@ pub(crate) fn mudd_combine(
     out.expect("a MUDD layer has at least one tap")
 }
 
-/// Sliding layers hold a `RotatingKVCache`, global layers a growing `KVCache`.
-pub enum Cache {
-    Standard(KVCache),
-    Rotating(RotatingKVCache),
-}
-
-impl Cache {
-    pub(crate) fn offset(&self) -> i32 {
-        match self {
-            Cache::Standard(c) => c.offset,
-            Cache::Rotating(c) => c.offset,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mode(&self) -> mlxcel_core::cache::KVCacheMode {
-        match self {
-            Cache::Standard(c) => c.mode,
-            Cache::Rotating(c) => c.mode,
-        }
-    }
-
-    /// Keys the cache currently retains.
-    pub(crate) fn visible_len(&self) -> usize {
-        match self {
-            Cache::Standard(c) => c.live_len().max(0) as usize,
-            Cache::Rotating(c) => c.visible_len().max(0) as usize,
-        }
-    }
-
-    fn update_and_fetch(
-        &mut self,
-        k: UniquePtr<MlxArray>,
-        v: UniquePtr<MlxArray>,
-    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-        match self {
-            Cache::Standard(c) => c.update_and_fetch(k, v),
-            Cache::Rotating(c) => c.update_and_fetch(k, v),
-        }
-    }
-}
-
-impl KvAttention for Cache {
-    fn attend(
-        &mut self,
-        q: &MlxArray,
-        k: UniquePtr<MlxArray>,
-        v: UniquePtr<MlxArray>,
-        scale: f32,
-        mask: Option<&MlxArray>,
-    ) -> UniquePtr<MlxArray> {
-        match self {
-            Self::Standard(c) => c.attend(q, k, v, scale, mask),
-            Self::Rotating(c) => c.attend(q, k, v, scale, mask),
-        }
+pub(crate) fn layer_state_update_and_fetch(
+    state: &mut LayerState,
+    k: UniquePtr<MlxArray>,
+    v: UniquePtr<MlxArray>,
+) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+    match state {
+        LayerState::Kv(c) => c.update_and_fetch(k, v),
+        LayerState::Rotating(c) => c.update_and_fetch(k, v),
+        other => panic!(
+            "Limite forward over a {} layer: the layer state does not match layer_state_kinds()",
+            other.storage_name()
+        ),
     }
 }
 
@@ -336,12 +293,12 @@ impl LimiteAttention {
         attn_in: &MlxArray,
         ve_rows: Option<&MlxArray>,
         rope: &RopeTables,
-        cache: &mut Cache,
+        cache: &mut LayerState,
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         let l = mlxcel_core::array_shape(attn_in)[1];
         let p = self.project(attn_in, ve_rows, rope);
-        let (k, v) = cache.update_and_fetch(p.k, p.v);
+        let (k, v) = layer_state_update_and_fetch(cache, p.k, p.v);
         // A mask-less multi-token forward is a single-row prefill that left
         // causality to MLX's causal mode or native window route (#3072).
         let y = if l > 1 && mask.is_none() {
@@ -370,7 +327,7 @@ impl LimiteAttention {
         attn_in: &MlxArray,
         ve_rows: Option<&MlxArray>,
         rope: &RopeTables,
-        caches: &mut [&mut Cache],
+        caches: &mut [&mut LayerState],
     ) -> UniquePtr<MlxArray> {
         let p = self.project(attn_in, ve_rows, rope);
         let y = attend_batched_rows(&p.q, &p.k, &p.v, caches, self.scale, None);

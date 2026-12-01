@@ -80,7 +80,7 @@ fn published_args() -> ModelArgs {
 
 /// A shrunk MiMo v2 Flash: 4 layers alternating full/sliding/sliding/full,
 /// 4 query heads of 8, a separate V width of 4, and 4 routed experts.
-fn tiny_args() -> ModelArgs {
+pub(crate) fn tiny_args() -> ModelArgs {
     ModelArgs {
         hidden_size: 32,
         num_hidden_layers: 4,
@@ -226,7 +226,7 @@ fn synthetic_weights(args: &ModelArgs) -> WeightMap {
 
 /// Replace every synthetic tensor with seeded noise so a forward pass exercises
 /// real arithmetic rather than zeros.
-fn filled_weights(args: &ModelArgs) -> WeightMap {
+pub(crate) fn filled_weights(args: &ModelArgs) -> WeightMap {
     let mut weights = synthetic_weights(args);
     let mut keys: Vec<String> = weights.keys().cloned().collect();
     // Sorted: `WeightMap` is a `HashMap`, and its iteration order is randomized
@@ -692,7 +692,7 @@ fn the_prefill_projects_only_the_sampled_row() {
     assert_row(&row, last, "forward_last_logits");
 
     let seq = SequenceId::from_raw(307_010);
-    let model = make();
+    let model = crate::models::pooled_model::Pooled::new(make());
     let mut caches = LanguageModel::make_caches(&model);
     LanguageModel::prepare_sequence_state(&model, seq);
     let row = LanguageModel::forward_last_logits_with_sequence_id(
@@ -707,7 +707,7 @@ fn the_prefill_projects_only_the_sampled_row() {
     LanguageModel::release_sequence_state_by_id(&model, seq);
 
     // A chunked prefill under one sequence id continues the same caches.
-    let model = make();
+    let model = crate::models::pooled_model::Pooled::new(make());
     let mut caches = LanguageModel::make_caches(&model);
     LanguageModel::prepare_sequence_state(&model, seq);
     let head = LanguageModel::forward_last_logits_with_sequence_id(

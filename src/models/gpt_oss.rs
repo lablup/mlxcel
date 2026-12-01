@@ -28,10 +28,15 @@
 use crate::models::gpt_oss_common::{
     ExpertLinear, YarnRopeParams, gpt_oss_swiglu, yarn_rope_freqs,
 };
-use crate::models::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
-use mlxcel_core::cache::LayerStateKind;
-use mlxcel_core::cache::{CachePool, KVCacheMode, SequenceId, SequenceStateLayout};
-use mlxcel_core::generate::{BatchedDecodeKind, route_batched_decode_with_ids};
+use crate::models::model_owned::{
+    KvCacheLayerModes, forward_scheduler_owned_anonymous_batch, refuse_scheduler_owned_sequence_id,
+    trim_fallback_layer_state, validate_layer_state_forward,
+};
+use mlxcel_core::cache::{
+    KVCacheMode, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
+    LayerStateSnapshotSpec, SequenceId,
+};
+use mlxcel_core::generate::BatchedDecodeKind;
 use mlxcel_core::layers::{KVCache, RMSNorm, RotatingKVCache, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{
     PrefillAttention, SlidingPrefillKeys, prefill_causal_mask, prefill_sliding_window_mask,
@@ -39,6 +44,7 @@ use mlxcel_core::utils::{
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -594,7 +600,7 @@ impl Attention {
     fn forward_batched_decode(
         &self,
         x: &MlxArray,
-        caches: &mut [Vec<Cache>],
+        caches: &mut [&mut [LayerState]],
         layer_idx: usize,
     ) -> UniquePtr<MlxArray> {
         let b = caches.len() as i32;
@@ -606,10 +612,7 @@ impl Attention {
         let q = project(&self.q_proj, self.num_heads);
         let k = project(&self.k_proj, self.num_kv_heads);
         let v = project(&self.v_proj, self.num_kv_heads);
-        let offsets: Vec<_> = caches
-            .iter()
-            .map(|row| gpt_oss_cache_offset(&row[layer_idx]))
-            .collect();
+        let offsets: Vec<_> = caches.iter().map(|row| row[layer_idx].offset()).collect();
         let rope = |x: &MlxArray| {
             if let Some(freqs) = &self.rope_freqs {
                 let scaled = if (self.rope_mscale - 1.0).abs() > 1e-6 {
@@ -652,7 +655,7 @@ impl Attention {
         q: &MlxArray,
         k: &MlxArray,
         v: &MlxArray,
-        caches: &mut [Vec<Cache>],
+        caches: &mut [&mut [LayerState]],
         layer_idx: usize,
     ) -> UniquePtr<MlxArray> {
         let rows: Vec<_> = caches
@@ -669,7 +672,8 @@ impl Attention {
                 let q = slice_row(q, self.num_heads);
                 let k = slice_row(k, self.num_kv_heads);
                 let v = slice_row(v, self.num_kv_heads);
-                let (k, v) = caches[layer_idx].as_interface().update_and_fetch(k, v);
+                let (k, v) =
+                    layer_state_as_interface(&mut caches[layer_idx]).update_and_fetch(k, v);
                 // SAFETY: sinks is a live per-head array; the null mask requests
                 // unmasked width-one decode over this row's visible KV only.
                 unsafe {
@@ -875,13 +879,6 @@ impl Cache {
             Cache::Rotating(c) => c,
         }
     }
-
-    fn visible_len(&self) -> usize {
-        match self {
-            Cache::Standard(cache) => cache.live_len().max(0) as usize,
-            Cache::Rotating(cache) => cache.visible_len().max(0) as usize,
-        }
-    }
 }
 
 pub(crate) fn gpt_oss_cache_offset(cache: &Cache) -> i32 {
@@ -890,6 +887,26 @@ pub(crate) fn gpt_oss_cache_offset(cache: &Cache) -> i32 {
         Cache::Rotating(cache) => cache.offset,
     }
 }
+
+fn layer_state_as_interface(state: &mut LayerState) -> &mut dyn CacheInterface {
+    match state {
+        LayerState::Kv(c) => c,
+        LayerState::Rotating(c) => c,
+        other => panic!(
+            "gpt-oss forward over a {} layer: the layer state does not match layer_state_kinds()",
+            other.storage_name()
+        ),
+    }
+}
+
+pub(crate) const GPT_OSS_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec = LayerStateSnapshotSpec {
+    family: "gpt_oss",
+    label: "GPT-OSS",
+    encoding: LayerStateEncoding::Windowed {
+        standard: "standard",
+        rotating: "rotating",
+    },
+};
 
 // GptOss Model.
 pub struct GptOssModel {
@@ -903,21 +920,34 @@ pub struct GptOssModel {
 }
 
 impl GptOssModel {
-    fn forward_with_caches(
-        &self,
-        input_ids: &MlxArray,
-        caches: &mut [Cache],
-    ) -> UniquePtr<MlxArray> {
-        self.forward_rows_with_caches(input_ids, caches, None)
+    fn layer_kinds(&self) -> Vec<LayerStateKind> {
+        self.layer_types
+            .iter()
+            .map(|layer_type| {
+                if layer_type == "full_attention" {
+                    LayerStateKind::Full
+                } else {
+                    LayerStateKind::sliding(self.sliding_window)
+                }
+            })
+            .collect()
     }
 
-    /// [`Self::forward_with_caches`] projecting every position
-    /// (`row == None`) or only position `row` (`[B, 1, vocab]`, the prefill's
-    /// sampled row, #3070).
-    fn forward_rows_with_caches(
+    fn forward_with_state(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Cache],
+        caches: &mut [LayerState],
+    ) -> UniquePtr<MlxArray> {
+        self.forward_rows_with_state(input_ids, caches, None)
+    }
+
+    /// [`Self::forward_with_state`] projecting every position
+    /// (`row == None`) or only position `row` (`[B, 1, vocab]`, the prefill's
+    /// sampled row, #3070).
+    fn forward_rows_with_state(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [LayerState],
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(input_ids);
@@ -945,7 +975,7 @@ impl GptOssModel {
             // `None` leaves a mask to MLX's causal mode (full layers) or its
             // causal mode and `window_size` (sliding layers), with the sinks;
             // the shared array stays where MLX would not fuse that (#3098).
-            let global_offset = caches[full_idx].as_interface().offset();
+            let global_offset = caches[full_idx].offset();
             let full_mask = prefill_causal_mask(
                 seq_len,
                 global_offset,
@@ -957,7 +987,7 @@ impl GptOssModel {
             // The band sized to the keys the rotating cache returns: full
             // width for a fresh single-pass prefill that exceeds the window,
             // clamped otherwise. See issue #408.
-            let sliding_offset = caches[swa_idx].as_interface().offset();
+            let sliding_offset = caches[swa_idx].offset();
             let sliding_mask = prefill_sliding_window_mask(
                 seq_len,
                 sliding_offset,
@@ -974,12 +1004,12 @@ impl GptOssModel {
                 } else {
                     sliding_mask.as_deref()
                 };
-                h = layer.forward(&h, caches[i].as_interface(), mask);
+                h = layer.forward(&h, layer_state_as_interface(&mut caches[i]), mask);
             }
         } else {
             // Single token: no mask needed (Python returns None for N=1)
             for (i, layer) in self.layers.iter().enumerate() {
-                h = layer.forward(&h, caches[i].as_interface(), None);
+                h = layer.forward(&h, layer_state_as_interface(&mut caches[i]), None);
             }
         }
 
@@ -993,10 +1023,10 @@ impl GptOssModel {
         }
     }
 
-    fn forward_batched_decode_with_caches(
+    fn forward_batched_decode_with_state(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Vec<Cache>],
+        caches: &mut [&mut [LayerState]],
     ) -> UniquePtr<MlxArray> {
         let mut h = self.embed_tokens.forward(input_ids);
         for (idx, layer) in self.layers.iter().enumerate() {
@@ -1011,29 +1041,6 @@ impl GptOssModel {
             Some(head) => head.forward(&h),
             None => self.embed_tokens.as_linear(&h),
         }
-    }
-
-    /// One cache per layer: `KVCache` on full-attention layers and
-    /// `RotatingKVCache(sliding_window)` elsewhere, each stored in its
-    /// resolved KV cache mode (`None` keeps all layers FP16).
-    fn make_caches_with_modes(&self, modes: Option<&KvCacheLayerModes>) -> Vec<Cache> {
-        self.layer_types
-            .iter()
-            .enumerate()
-            .map(|(layer_idx, lt)| {
-                if lt == "full_attention" {
-                    let mode =
-                        modes.map_or(KVCacheMode::Fp16, |modes| modes.mode_for_layer(layer_idx));
-                    Cache::Standard(KVCache::new_with_mode(mode))
-                } else {
-                    let window = self.sliding_window;
-                    let mode = modes.map_or(KVCacheMode::Fp16, |modes| {
-                        modes.rotating_mode_for_layer(layer_idx, window)
-                    });
-                    Cache::Rotating(RotatingKVCache::new_with_mode(window, mode))
-                }
-            })
-            .collect()
     }
 
     pub fn load<P: AsRef<Path>>(model_dir: P) -> Result<(Self, ModelArgs), String> {
@@ -1099,53 +1106,32 @@ impl GptOssModel {
     }
 }
 
-// Wrapper for LanguageModel trait (manages internal mixed caches).
+// Wrapper for LanguageModel trait (scheduler-owned mixed caches, ADR 0010, #3325).
 // Used by: LoadedModel::GptOss
 pub struct GptOssWrapper {
     model: GptOssModel,
-    sequence_state: ModelOwnedSequenceState<Cache>,
+    fallback: RefCell<Vec<LayerState>>,
     kv_cache_layer_modes: KvCacheLayerModes,
 }
 
 impl GptOssWrapper {
-    #[cfg(test)]
-    pub(crate) fn sequence_kv_modes(&self, id: SequenceId) -> Vec<KVCacheMode> {
-        self.sequence_state
-            .with_sequence_state_ref(id, |caches| {
-                caches
-                    .iter()
-                    .map(|cache| match cache {
-                        Cache::Standard(c) => c.mode,
-                        Cache::Rotating(c) => c.mode,
-                    })
-                    .collect()
-            })
-            .expect("test sequence exists")
-    }
-
     pub fn new(model: GptOssModel) -> Self {
-        let caches = model.make_caches_with_modes(None);
+        let kv_cache_layer_modes = KvCacheLayerModes::new();
+        let fallback = RefCell::new(kv_cache_layer_modes.build_layer_state(&model.layer_kinds()));
         Self {
             model,
-            sequence_state: ModelOwnedSequenceState::new(caches),
-            kv_cache_layer_modes: KvCacheLayerModes::new(),
+            fallback,
+            kv_cache_layer_modes,
         }
     }
 
-    /// Fresh caches in the KV cache modes the server or CLI injected.
-    fn fresh_caches(&self) -> Vec<Cache> {
-        self.model
-            .make_caches_with_modes(Some(&self.kv_cache_layer_modes))
+    fn build_layer_state(&self) -> Vec<LayerState> {
+        self.kv_cache_layer_modes
+            .build_layer_state(&self.model.layer_kinds())
     }
 
     fn reset_caches(&self) {
-        self.sequence_state.replace_internal(self.fresh_caches());
-    }
-
-    fn assert_prepared_sequence_ids(&self, seq_ids: &[SequenceId]) {
-        self.sequence_state
-            .validate_sequence_states(seq_ids)
-            .unwrap_or_else(|err| panic!("gpt-oss batched decode: {err}"));
+        *self.fallback.borrow_mut() = self.build_layer_state();
     }
 }
 
@@ -1156,23 +1142,78 @@ impl mlxcel_core::generate::LanguageModel for GptOssWrapper {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            None,
-            || self.fresh_caches(),
-            |caches| self.model.forward_with_caches(input_ids, caches),
-        )
+        let mut state = self.fallback.borrow_mut();
+        self.model.forward_with_state(input_ids, &mut state)
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
         self.reset_caches();
-        // Return dummy caches (internal mixed caches are used instead)
-        (0..self.model.layers.len())
-            .map(|_| KVCache::new())
-            .collect()
+        Vec::new()
     }
 
     fn num_layers(&self) -> usize {
         self.model.layers.len()
+    }
+
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(self.model.layer_kinds())
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(self.build_layer_state())
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(GPT_OSS_LAYER_STATE_SNAPSHOT)
+    }
+
+    fn forward_layer_state(
+        &self,
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape =
+            validate_layer_state_forward("GPT-OSS", self.model.layers.len(), request, rows)?;
+        if let [state] = rows {
+            return Ok(self.model.forward_rows_with_state(
+                request.input_ids,
+                state,
+                request.last_pos,
+            ));
+        }
+        if shape[1] != 1 || request.mask.is_some() {
+            if request.input_embeddings.is_some() || request.last_pos.is_some() {
+                return Err(
+                    "GPT-OSS forward: a multi-row batch takes token ids and returns every position"
+                        .to_string(),
+                );
+            }
+            let row_outputs: Vec<_> = rows
+                .iter_mut()
+                .enumerate()
+                .map(|(row_idx, state)| {
+                    let input = mlxcel_core::slice(
+                        request.input_ids,
+                        &[row_idx as i32, 0],
+                        &[row_idx as i32 + 1, shape[1]],
+                    );
+                    self.model.forward_with_state(&input, state)
+                })
+                .collect();
+            if row_outputs.is_empty() {
+                return Err("GPT-OSS forward: empty batch".to_string());
+            }
+            return Ok(mlxcel_core::concatenate_many(
+                &row_outputs
+                    .iter()
+                    .map(|row| row.as_ref().unwrap())
+                    .collect::<Vec<_>>(),
+                0,
+            ));
+        }
+        Ok(self
+            .model
+            .forward_batched_decode_with_state(request.input_ids, rows))
     }
 
     fn set_kv_cache_layer_modes(&self, modes: Vec<KVCacheMode>) {
@@ -1206,22 +1247,21 @@ impl mlxcel_core::generate::LanguageModel for GptOssWrapper {
         BatchedDecodeKind::Native
     }
 
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.model.layers.len())
-    }
-
     fn supports_padded_prefill(&self) -> bool {
-        // Rotating caches cannot trim padding back out of model-owned state.
-        false
+        self.kv_cache_layer_modes
+            .supports_padded_prefill(&self.model.layer_kinds())
     }
 
-    fn prepare_sequence_state(&self, seq_id: SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, self.fresh_caches());
+    fn trim_state(&self, seq: Option<SequenceId>, excess: i32) -> Result<(), String> {
+        trim_fallback_layer_state("GPT-OSS", &self.fallback, seq, excess)
     }
 
-    fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
+    fn supports_snapshot_reuse(&self) -> bool {
+        true
+    }
+
+    fn reset_runtime_state(&self) {
+        self.reset_caches();
     }
 
     fn forward_with_sequence_id(
@@ -1231,11 +1271,11 @@ impl mlxcel_core::generate::LanguageModel for GptOssWrapper {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.fresh_caches(),
-            |caches| self.model.forward_with_caches(input_ids, caches),
-        )
+        if let Some(seq_id) = seq_id {
+            refuse_scheduler_owned_sequence_id("GPT-OSS", seq_id);
+        }
+        let mut state = self.fallback.borrow_mut();
+        self.model.forward_with_state(input_ids, &mut state)
     }
 
     fn last_row_logits(
@@ -1247,30 +1287,18 @@ impl mlxcel_core::generate::LanguageModel for GptOssWrapper {
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
+        if let Some(seq_id) = seq_id {
+            refuse_scheduler_owned_sequence_id("GPT-OSS", seq_id);
+        }
         // No embeddings path: decline so the default keeps its behavior.
         if input_embeddings.is_some() {
             return None;
         }
-        Some(self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.fresh_caches(),
-            |caches| {
-                self.model
-                    .forward_rows_with_caches(input_ids, caches, Some(last_pos))
-            },
-        ))
-    }
-
-    fn sync_sequence_storage(
-        &self,
-        seq_id: SequenceId,
-        cache_pool: &mut CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_existing_sequence_state(seq_id, |caches| {
-                let visible_lens: Vec<_> = caches.iter().map(Cache::visible_len).collect();
-                cache_pool.sync_paged_state_with_lengths(seq_id, &visible_lens)
-            })?
+        let mut state = self.fallback.borrow_mut();
+        Some(
+            self.model
+                .forward_rows_with_state(input_ids, &mut state, Some(last_pos)),
+        )
     }
 
     fn forward_batched(
@@ -1279,7 +1307,7 @@ impl mlxcel_core::generate::LanguageModel for GptOssWrapper {
         batch_caches: &mut [&mut [KVCache]],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.forward_batched_with_ids(input_ids, None, batch_caches, mask)
+        forward_scheduler_owned_anonymous_batch(self, "GPT-OSS", input_ids, batch_caches, mask)
     }
 
     fn forward_batched_with_ids(
@@ -1289,52 +1317,10 @@ impl mlxcel_core::generate::LanguageModel for GptOssWrapper {
         batch_caches: &mut [&mut [KVCache]],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input_ids);
-        assert_eq!(shape.len(), 2, "gpt-oss batched input must be rank 2");
-        assert_eq!(
-            shape[0] as usize,
-            batch_caches.len(),
-            "gpt-oss input batch must match cache rows"
-        );
-        if let Some(ids) = seq_ids {
-            assert_eq!(
-                ids.len(),
-                batch_caches.len(),
-                "gpt-oss requires one sequence id per row"
-            );
+        if let Some(&seq_id) = seq_ids.and_then(|ids| ids.first()) {
+            refuse_scheduler_owned_sequence_id("GPT-OSS", seq_id);
         }
-
-        route_batched_decode_with_ids(self, input_ids, seq_ids, batch_caches, |batch_caches| {
-            let ids = seq_ids.expect("gpt-oss model-owned batched decode requires sequence ids");
-            if shape[1] != 1 || mask.is_some() {
-                self.assert_prepared_sequence_ids(ids);
-                let rows: Vec<_> = batch_caches
-                    .iter_mut()
-                    .enumerate()
-                    .map(|(row, caches)| {
-                        let input = mlxcel_core::slice(
-                            input_ids,
-                            &[row as i32, 0],
-                            &[row as i32 + 1, shape[1]],
-                        );
-                        self.forward_with_sequence_id(&input, Some(ids[row]), caches, mask)
-                    })
-                    .collect();
-                return mlxcel_core::concatenate_many(
-                    &rows
-                        .iter()
-                        .map(|row| row.as_ref().unwrap())
-                        .collect::<Vec<_>>(),
-                    0,
-                );
-            }
-            self.sequence_state
-                .with_batched_sequence_states(ids, |caches| {
-                    self.model
-                        .forward_batched_decode_with_caches(input_ids, caches)
-                })
-                .unwrap_or_else(|err| panic!("gpt-oss batched decode: {err}"))
-        })
+        self.forward_batched(input_ids, batch_caches, mask)
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
