@@ -860,3 +860,235 @@ fn conv_state_values_reads_the_fallback_tails() {
 }
 
 last_row_case!(gear_last_row_logits, tiny_model, embeddings);
+
+// Hostile `config.json` and checkpoint-shape guards. `config.json` and the
+// tensor shapes both arrive with a downloaded repository, and a throw inside
+// MLX at the first forward is an uncatchable abort rather than a load error.
+
+fn reject(args: &ModelArgs, expected: &str) {
+    let err = match args.validate() {
+        Ok(()) => panic!("hostile config was accepted: {args:?}"),
+        Err(err) => err,
+    };
+    assert!(err.contains(expected), "unhelpful error: {err}");
+}
+
+#[test]
+fn config_validation_rejects_hostile_scalars() {
+    let check = |label: &str, mutate: &dyn Fn(&mut serde_json::Value), expected: &str| {
+        let mut config = tiny_args_json();
+        mutate(&mut config);
+        let args: ModelArgs =
+            serde_json::from_value(config).unwrap_or_else(|err| panic!("{label}: {err}"));
+        let err = match args.validate() {
+            Ok(()) => panic!("{label} must be a load error"),
+            Err(err) => err,
+        };
+        assert!(err.contains(expected), "{label}: unhelpful error: {err}");
+    };
+
+    check(
+        "zero layers",
+        &|c| c["num_hidden_layers"] = json!(0),
+        "num_hidden_layers",
+    );
+    check(
+        "huge layer count",
+        &|c| c["num_hidden_layers"] = json!(1025),
+        "num_hidden_layers",
+    );
+    check(
+        "zero hidden",
+        &|c| c["hidden_size"] = json!(0),
+        "hidden_size",
+    );
+    check(
+        "huge hidden",
+        &|c| c["hidden_size"] = json!(65_537),
+        "hidden_size",
+    );
+    check(
+        "zero intermediate",
+        &|c| c["intermediate_size"] = json!(0),
+        "intermediate_size",
+    );
+    check("zero vocab", &|c| c["vocab_size"] = json!(0), "vocab_size");
+    check(
+        "zero max positions",
+        &|c| c["max_position_embeddings"] = json!(0),
+        "max_position_embeddings",
+    );
+    check(
+        "zero heads",
+        &|c| c["num_attention_heads"] = json!(0),
+        "num_attention_heads",
+    );
+    check("zero head_dim", &|c| c["head_dim"] = json!(0), "head_dim");
+    check("odd head_dim", &|c| c["head_dim"] = json!(5), "head_dim");
+    check(
+        "zero kv heads",
+        &|c| c["num_key_value_heads"] = json!(0),
+        "num_key_value_heads",
+    );
+    check(
+        "indivisible kv heads",
+        &|c| c["num_key_value_heads"] = json!(3),
+        "num_key_value_heads",
+    );
+    check(
+        "zero conv kernel",
+        &|c| c["conv_L_cache"] = json!(0),
+        "conv_L_cache",
+    );
+    check(
+        "conv kernel past i32",
+        &|c| c["conv_L_cache"] = json!(4_000_000_000_u64),
+        "conv_L_cache",
+    );
+    check(
+        "zero sliding window",
+        &|c| c["sliding_window"] = json!(0),
+        "sliding_window",
+    );
+    check(
+        "negative sliding window",
+        &|c| c["sliding_window"] = json!(-4),
+        "sliding_window",
+    );
+
+    // Values JSON cannot spell, and the ones serde casts to infinity.
+    let mut args = tiny_args();
+    for eps in [0.0_f32, -1e-5, f32::INFINITY, f32::NAN] {
+        args.rms_norm_eps = eps;
+        reject(&args, "rms_norm_eps");
+    }
+    args = tiny_args();
+    for scalar in [0.0_f32, -4.0, f32::INFINITY, f32::NAN] {
+        args.query_pre_attn_scalar = Some(scalar);
+        reject(&args, "query_pre_attn_scalar");
+    }
+    args = tiny_args();
+    for base in [0.0_f32, -1.0, f32::INFINITY, f32::NAN] {
+        args.rope_theta = base;
+        reject(&args, "rope_theta");
+    }
+    args = tiny_args();
+    for base in [0.0_f32, -1.0, f32::NAN] {
+        args.rope_local_base_freq = base;
+        reject(&args, "rope_local_base_freq");
+    }
+    args = tiny_args();
+    for cap in [-1.0_f32, f32::INFINITY, f32::NAN] {
+        args.attn_logit_softcapping = Some(cap);
+        reject(&args, "attn_logit_softcapping");
+        args.attn_logit_softcapping = None;
+        args.final_logit_softcapping = Some(cap);
+        reject(&args, "final_logit_softcapping");
+        args.final_logit_softcapping = Some(30.0);
+    }
+
+    // Positive controls: the fixture and ordinary values stay accepted, and an
+    // unused `sliding_window` may be zero when no sliding layer exists.
+    assert!(tiny_args().validate().is_ok());
+    let mut ordinary = tiny_args();
+    ordinary.rms_norm_eps = 1e-6;
+    ordinary.query_pre_attn_scalar = Some(256.0);
+    ordinary.rope_theta = 1_000_000.0;
+    assert!(ordinary.validate().is_ok());
+    let mut defaults = tiny_args();
+    defaults.layer_types = None;
+    defaults.sliding_window = 0;
+    assert!(
+        defaults.validate().is_ok(),
+        "an unused sliding_window may be zero"
+    );
+}
+
+#[test]
+fn from_weights_rejects_hostile_checkpoint_shapes() {
+    let _guard = mlx_test_guard();
+    let expect_err =
+        |label: &str, weights: &WeightMap, args: &ModelArgs| match GearModel::from_weights(
+            weights, args,
+        ) {
+            Ok(_) => panic!("{label} must be a load error"),
+            Err(err) => err,
+        };
+
+    // `conv_L_cache` no longer matches the tap count the checkpoint ships.
+    let mut args = tiny_args();
+    args.conv_l_cache = 4;
+    let err = expect_err("conv_L_cache 4 vs a 3-tap kernel", &tiny_weights(), &args);
+    assert!(err.contains("key_conv.weight"), "{err}");
+
+    let mut rng = Rng::new(11);
+
+    // The kernel taps match but the channel count (kv_dim) does not.
+    let mut weights = tiny_weights();
+    rng.insert(
+        &mut weights,
+        "model.layers.0.local_mixer.key_conv.weight",
+        &[KV_DIM + 1, 3, 1],
+        0.2,
+    );
+    let err = expect_err("conv channels vs kv_dim", &weights, &tiny_args());
+    assert!(err.contains("key_conv.weight"), "{err}");
+
+    // A conv bias whose length disagrees with the channel count.
+    let mut weights = tiny_weights();
+    rng.insert(
+        &mut weights,
+        "model.layers.0.local_mixer.value_conv.bias",
+        &[KV_DIM - 1],
+        0.2,
+    );
+    let err = expect_err("conv bias length", &weights, &tiny_args());
+    assert!(err.contains("value_conv.bias"), "{err}");
+
+    // A projection whose input width disagrees with `hidden_size`.
+    let mut weights = tiny_weights();
+    rng.insert(
+        &mut weights,
+        "model.layers.2.self_attn.o_proj.weight",
+        &[HIDDEN, HIDDEN + 4],
+        0.2,
+    );
+    let err = expect_err("projection input width", &weights, &tiny_args());
+    assert!(err.contains("o_proj.weight"), "{err}");
+
+    // A projection whose output width disagrees with the head geometry.
+    let mut weights = tiny_weights();
+    rng.insert(
+        &mut weights,
+        "model.layers.1.self_attn.q_proj.weight",
+        &[HIDDEN + 4, HIDDEN],
+        0.2,
+    );
+    let err = expect_err("projection output width", &weights, &tiny_args());
+    assert!(err.contains("q_proj.weight"), "{err}");
+
+    // An embedding table narrower than the declared vocabulary: an ordinary
+    // prompt would gather past its rows.
+    let mut weights = tiny_weights();
+    rng.insert(
+        &mut weights,
+        "model.embed_tokens.weight",
+        &[VOCAB - 1, HIDDEN],
+        0.3,
+    );
+    let err = expect_err("embedding rows vs vocab_size", &weights, &tiny_args());
+    assert!(err.contains("vocab_size"), "{err}");
+
+    // A norm of the wrong length would make `GemmaRMSNorm::new` index past the
+    // shape and the forward broadcast-fail; reject it at load.
+    let mut weights = tiny_weights();
+    weights.insert(
+        "model.layers.2.input_layernorm.weight".to_string(),
+        norm_vec(HIDDEN - 1, 0.02),
+    );
+    let err = expect_err("norm width", &weights, &tiny_args());
+    assert!(err.contains("input_layernorm.weight"), "{err}");
+
+    // Positive control: the unmodified fixture still loads.
+    assert!(GearModel::from_weights(&tiny_weights(), &tiny_args()).is_ok());
+}

@@ -48,10 +48,28 @@ use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
 
+use super::gpt2::{dim_eq, validate_embedding_table};
 use super::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
 use super::rope_utils::{RopeScalingKind, RopeScalingSpec};
 
 // Configuration.
+
+// `config.json` arrives with a downloaded repository (see
+// `docs/adding-models.md`, "Quantization Parameter Bounds"), so every field
+// that sizes an allocation, a `Vec::with_capacity`, an `as i32` cast or an MLX
+// kernel is bounded here, before [`GearModel::from_weights`] reads it. Each
+// ceiling sits orders of magnitude above a plausible Gear, and the layer, width
+// and head-dimension bounds also keep the `as i32` casts these values feed from
+// truncating to a negative number.
+const MAX_NUM_HIDDEN_LAYERS: usize = 1024;
+/// See [`MAX_NUM_HIDDEN_LAYERS`].
+const MAX_HIDDEN_SIZE: usize = 65_536;
+/// See [`MAX_NUM_HIDDEN_LAYERS`].
+const MAX_INTERMEDIATE_SIZE: usize = 1 << 22;
+/// See [`MAX_NUM_HIDDEN_LAYERS`].
+const MAX_VOCAB_SIZE: usize = 1 << 24;
+/// See [`MAX_NUM_HIDDEN_LAYERS`].
+const MAX_MAX_POSITION_EMBEDDINGS: usize = 1 << 22;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelArgs {
@@ -184,12 +202,65 @@ impl ModelArgs {
     }
 
     /// Configuration checks that must fail at load, not at the first forward.
+    ///
+    /// `config.json` is untrusted input. Every field read here sizes an
+    /// allocation, a cast or an MLX kernel, so a value that cannot describe a
+    /// real Gear is refused before any of them runs.
     pub fn validate(&self) -> Result<(), String> {
         if self.use_bidirectional_attention {
             return Err("Gear bidirectional attention is not supported".to_string());
         }
-        if self.num_attention_heads == 0 || self.head_dim == 0 {
-            return Err("Gear config: attention heads and head_dim must be non-zero".to_string());
+        if self.num_hidden_layers == 0 || self.num_hidden_layers > MAX_NUM_HIDDEN_LAYERS {
+            return Err(format!(
+                "Gear config: num_hidden_layers ({}) must be between 1 and \
+                 {MAX_NUM_HIDDEN_LAYERS}; it sizes the layer vector and the default \
+                 layer_types list",
+                self.num_hidden_layers
+            ));
+        }
+        if self.hidden_size == 0 || self.hidden_size > MAX_HIDDEN_SIZE {
+            return Err(format!(
+                "Gear config: hidden_size ({}) must be between 1 and {MAX_HIDDEN_SIZE}",
+                self.hidden_size
+            ));
+        }
+        if self.intermediate_size == 0 || self.intermediate_size > MAX_INTERMEDIATE_SIZE {
+            return Err(format!(
+                "Gear config: intermediate_size ({}) must be between 1 and \
+                 {MAX_INTERMEDIATE_SIZE}",
+                self.intermediate_size
+            ));
+        }
+        if self.vocab_size == 0 || self.vocab_size > MAX_VOCAB_SIZE {
+            return Err(format!(
+                "Gear config: vocab_size ({}) must be between 1 and {MAX_VOCAB_SIZE}",
+                self.vocab_size
+            ));
+        }
+        if let Some(max_positions) = self.max_position_embeddings
+            && (max_positions == 0 || max_positions > MAX_MAX_POSITION_EMBEDDINGS)
+        {
+            return Err(format!(
+                "Gear config: max_position_embeddings ({max_positions}) must be between 1 and \
+                 {MAX_MAX_POSITION_EMBEDDINGS}"
+            ));
+        }
+        if self.num_attention_heads == 0 {
+            return Err("Gear config: num_attention_heads must be non-zero".to_string());
+        }
+        if self.head_dim == 0 || self.head_dim > MAX_HIDDEN_SIZE {
+            return Err(format!(
+                "Gear config: head_dim ({}) must be between 1 and {MAX_HIDDEN_SIZE}",
+                self.head_dim
+            ));
+        }
+        if !self.head_dim.is_multiple_of(2) {
+            return Err(format!(
+                "Gear config: head_dim ({}) must be even; RoPE rotates channel pairs, MLX's \
+                 fast::rope throws on an odd rope dims, and that throw crosses the cxx bridge as \
+                 an uncatchable abort at the first forward pass rather than a load error",
+                self.head_dim
+            ));
         }
         let kv_heads = self.num_key_value_heads();
         if kv_heads == 0 {
@@ -202,13 +273,77 @@ impl ModelArgs {
                 self.num_attention_heads
             ));
         }
-        if self.conv_l_cache < 1 {
-            return Err("Gear config: conv_L_cache must be at least 1".to_string());
+        // Every layer stores the head counts and `head_dim` as `i32`, and the
+        // projections are sized `heads * head_dim`; a product past `i32::MAX`
+        // wraps negative in that cast.
+        let q_dim = self.num_attention_heads.saturating_mul(self.head_dim);
+        let kv_dim = kv_heads.saturating_mul(self.head_dim);
+        if q_dim > i32::MAX as usize || kv_dim > i32::MAX as usize {
+            return Err(format!(
+                "Gear config: heads * head_dim (attention {q_dim}, key/value {kv_dim}) must fit \
+                 in i32"
+            ));
+        }
+        if self.conv_l_cache < 1 || self.conv_l_cache > i32::MAX as usize {
+            return Err(format!(
+                "Gear config: conv_L_cache ({}) must be between 1 and {}; it sizes the causal \
+                 left pad and the carried conv state, so a larger value is cast to a negative \
+                 i32 and a hostile value sizes an unbounded zero allocation at the first forward",
+                self.conv_l_cache,
+                i32::MAX
+            ));
+        }
+        if !self.rms_norm_eps.is_finite() || self.rms_norm_eps <= 0.0 {
+            return Err(format!(
+                "Gear config: rms_norm_eps ({}) must be a finite positive number; it is added to \
+                 the mean square, so zero divides by zero and a negative value makes every \
+                 hidden state NaN",
+                self.rms_norm_eps
+            ));
+        }
+        let pre_attn_scalar = self.query_pre_attn_scalar();
+        if !pre_attn_scalar.is_finite() || pre_attn_scalar <= 0.0 {
+            return Err(format!(
+                "Gear config: query_pre_attn_scalar ({pre_attn_scalar}) must be a finite positive \
+                 number; the attention scale is its -0.5 power, so zero is infinite and a \
+                 negative or NaN value makes every score NaN"
+            ));
+        }
+        if !self.rope_theta.is_finite() || self.rope_theta <= 0.0 {
+            return Err(format!(
+                "Gear config: rope_theta ({}) must be a finite positive number; RoPE takes its \
+                 logarithm, so zero or a negative base makes every rotated channel NaN",
+                self.rope_theta
+            ));
+        }
+        if !self.rope_local_base_freq.is_finite() || self.rope_local_base_freq <= 0.0 {
+            return Err(format!(
+                "Gear config: rope_local_base_freq ({}) must be a finite positive number; the \
+                 sliding layers rotate at this base",
+                self.rope_local_base_freq
+            ));
+        }
+        for (field, cap) in [
+            ("attn_logit_softcapping", self.attn_logit_softcapping),
+            ("final_logit_softcapping", self.final_logit_softcapping),
+        ] {
+            if let Some(cap) = cap
+                && (!cap.is_finite() || cap < 0.0)
+            {
+                return Err(format!(
+                    "Gear config: {field} ({cap}) must be a finite non-negative number; a NaN \
+                     cap makes every logit NaN and a negative one inverts tanh's direction"
+                ));
+            }
         }
         let layer_types = self.resolved_layer_types()?;
-        if layer_types.iter().any(|t| t == "sliding_attention") && self.sliding_window <= 0 {
+        if layer_types.iter().any(|t| t == "sliding_attention")
+            && (self.sliding_window <= 0
+                || self.sliding_window as usize > MAX_MAX_POSITION_EMBEDDINGS)
+        {
             return Err(format!(
-                "Gear config: sliding_window must be positive, got {}",
+                "Gear config: sliding_window ({}) must be between 1 and \
+                 {MAX_MAX_POSITION_EMBEDDINGS} when a sliding_attention layer is present",
                 self.sliding_window
             ));
         }
@@ -263,21 +398,24 @@ impl GearRope {
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         match self.freqs.as_ref() {
             Some(freqs) => {
-                let (q, k): (UniquePtr<MlxArray>, UniquePtr<MlxArray>) =
-                    if (self.mscale - 1.0).abs() > 1e-6 {
-                        (
-                            mlxcel_core::multiply_scalar(q, self.mscale),
-                            mlxcel_core::multiply_scalar(k, self.mscale),
-                        )
-                    } else {
-                        (mlxcel_core::copy(q), mlxcel_core::copy(k))
-                    };
+                // YaRN magnitude correction: Q and K are scaled by `mscale`
+                // before the rotation. Borrowing the inputs in the 1.0 case
+                // avoids two array copies per attention layer; `fast_rope_with_freqs`
+                // does not mutate its input.
+                let (q_scaled, k_scaled);
+                let (q, k): (&MlxArray, &MlxArray) = if (self.mscale - 1.0).abs() > 1e-6 {
+                    q_scaled = mlxcel_core::multiply_scalar(q, self.mscale);
+                    k_scaled = mlxcel_core::multiply_scalar(k, self.mscale);
+                    (&q_scaled, &k_scaled)
+                } else {
+                    (q, k)
+                };
                 (
                     mlxcel_core::fast_rope_with_freqs(
-                        &q, self.dims, false, self.scale, offset, freqs,
+                        q, self.dims, false, self.scale, offset, freqs,
                     ),
                     mlxcel_core::fast_rope_with_freqs(
-                        &k, self.dims, false, self.scale, offset, freqs,
+                        k, self.dims, false, self.scale, offset, freqs,
                     ),
                 )
             }
@@ -319,19 +457,36 @@ impl GearAttention {
         let gs = args.group_size();
         let bits = args.bits();
         let head_dim = args.head_dim as i32;
+        let hidden = args.hidden_size;
+        let q_dim = args.num_attention_heads * args.head_dim;
+        let kv_dim = args.num_key_value_heads() * args.head_dim;
+
+        let q_proj = UnifiedLinear::from_weights(weights, &format!("{prefix}.q_proj"), gs, bits)?;
+        let k_proj = UnifiedLinear::from_weights(weights, &format!("{prefix}.k_proj"), gs, bits)?;
+        let v_proj = UnifiedLinear::from_weights(weights, &format!("{prefix}.v_proj"), gs, bits)?;
+        let o_proj = UnifiedLinear::from_weights(weights, &format!("{prefix}.o_proj"), gs, bits)?;
+        check_projection(&q_proj, &format!("{prefix}.q_proj"), hidden, q_dim)?;
+        check_projection(&k_proj, &format!("{prefix}.k_proj"), hidden, kv_dim)?;
+        check_projection(&v_proj, &format!("{prefix}.v_proj"), hidden, kv_dim)?;
+        check_projection(&o_proj, &format!("{prefix}.o_proj"), q_dim, hidden)?;
+
         Ok(Self {
-            q_proj: UnifiedLinear::from_weights(weights, &format!("{prefix}.q_proj"), gs, bits)?,
-            k_proj: UnifiedLinear::from_weights(weights, &format!("{prefix}.k_proj"), gs, bits)?,
-            v_proj: UnifiedLinear::from_weights(weights, &format!("{prefix}.v_proj"), gs, bits)?,
-            o_proj: UnifiedLinear::from_weights(weights, &format!("{prefix}.o_proj"), gs, bits)?,
-            q_norm: GemmaRMSNorm::new(
-                get_weight_copy(weights, &format!("{prefix}.q_norm.weight"))?,
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            q_norm: load_norm(
+                weights,
+                &format!("{prefix}.q_norm.weight"),
+                args.head_dim,
                 args.rms_norm_eps,
-            ),
-            k_norm: GemmaRMSNorm::new(
-                get_weight_copy(weights, &format!("{prefix}.k_norm.weight"))?,
+            )?,
+            k_norm: load_norm(
+                weights,
+                &format!("{prefix}.k_norm.weight"),
+                args.head_dim,
                 args.rms_norm_eps,
-            ),
+            )?,
             num_heads: args.num_attention_heads as i32,
             num_kv_heads: args.num_key_value_heads() as i32,
             head_dim,
@@ -474,25 +629,61 @@ impl GearConvMixer {
         let num_kv_heads = args.num_key_value_heads() as i32;
         let head_dim = args.head_dim as i32;
         let kv_dim = num_kv_heads * head_dim;
+        let hidden = args.hidden_size;
+        let q_dim = args.num_attention_heads * args.head_dim;
+        let kv_width = args.num_key_value_heads() * args.head_dim;
+
+        let q_proj = UnifiedLinear::from_weights(weights, &format!("{prefix}.q_proj"), gs, bits)?;
+        let k_proj = UnifiedLinear::from_weights(weights, &format!("{prefix}.k_proj"), gs, bits)?;
+        let v_proj = UnifiedLinear::from_weights(weights, &format!("{prefix}.v_proj"), gs, bits)?;
+        let o_proj = UnifiedLinear::from_weights(weights, &format!("{prefix}.o_proj"), gs, bits)?;
+        check_projection(&q_proj, &format!("{prefix}.q_proj"), hidden, q_dim)?;
+        check_projection(&k_proj, &format!("{prefix}.k_proj"), hidden, kv_width)?;
+        check_projection(&v_proj, &format!("{prefix}.v_proj"), hidden, kv_width)?;
+        check_projection(&o_proj, &format!("{prefix}.o_proj"), q_dim, hidden)?;
 
         let key_conv_bias = load_conv_bias(weights, &format!("{prefix}.key_conv.bias"), args)?;
         let value_conv_bias = load_conv_bias(weights, &format!("{prefix}.value_conv.bias"), args)?;
+        let key_conv_weight = load_conv_weight(weights, &format!("{prefix}.key_conv.weight"))?;
+        let value_conv_weight = load_conv_weight(weights, &format!("{prefix}.value_conv.weight"))?;
+        check_conv_weight(
+            &key_conv_weight,
+            &format!("{prefix}.key_conv.weight"),
+            kv_width,
+            args.conv_l_cache,
+        )?;
+        check_conv_weight(
+            &value_conv_weight,
+            &format!("{prefix}.value_conv.weight"),
+            kv_width,
+            args.conv_l_cache,
+        )?;
+        if let Some(bias) = key_conv_bias.as_deref() {
+            check_conv_bias(bias, &format!("{prefix}.key_conv.bias"), kv_width)?;
+        }
+        if let Some(bias) = value_conv_bias.as_deref() {
+            check_conv_bias(bias, &format!("{prefix}.value_conv.bias"), kv_width)?;
+        }
 
         Ok(Self {
-            q_proj: UnifiedLinear::from_weights(weights, &format!("{prefix}.q_proj"), gs, bits)?,
-            k_proj: UnifiedLinear::from_weights(weights, &format!("{prefix}.k_proj"), gs, bits)?,
-            v_proj: UnifiedLinear::from_weights(weights, &format!("{prefix}.v_proj"), gs, bits)?,
-            o_proj: UnifiedLinear::from_weights(weights, &format!("{prefix}.o_proj"), gs, bits)?,
-            q_norm: GemmaRMSNorm::new(
-                get_weight_copy(weights, &format!("{prefix}.q_norm.weight"))?,
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            q_norm: load_norm(
+                weights,
+                &format!("{prefix}.q_norm.weight"),
+                args.head_dim,
                 args.rms_norm_eps,
-            ),
-            k_norm: GemmaRMSNorm::new(
-                get_weight_copy(weights, &format!("{prefix}.k_norm.weight"))?,
+            )?,
+            k_norm: load_norm(
+                weights,
+                &format!("{prefix}.k_norm.weight"),
+                args.head_dim,
                 args.rms_norm_eps,
-            ),
-            key_conv_weight: load_conv_weight(weights, &format!("{prefix}.key_conv.weight"))?,
-            value_conv_weight: load_conv_weight(weights, &format!("{prefix}.value_conv.weight"))?,
+            )?,
+            key_conv_weight,
+            value_conv_weight,
             key_conv_bias,
             value_conv_bias,
             num_heads,
@@ -682,20 +873,30 @@ impl GearMLP {
     fn from_weights(weights: &WeightMap, args: &ModelArgs, prefix: &str) -> Result<Self, String> {
         let gs = args.group_size();
         let bits = args.bits();
+        let hidden = args.hidden_size;
+        let intermediate = args.intermediate_size;
+        let gate_proj =
+            UnifiedLinear::from_weights(weights, &format!("{prefix}.gate_proj"), gs, bits)?;
+        let up_proj = UnifiedLinear::from_weights(weights, &format!("{prefix}.up_proj"), gs, bits)?;
+        let down_proj =
+            UnifiedLinear::from_weights(weights, &format!("{prefix}.down_proj"), gs, bits)?;
+        check_projection(
+            &gate_proj,
+            &format!("{prefix}.gate_proj"),
+            hidden,
+            intermediate,
+        )?;
+        check_projection(&up_proj, &format!("{prefix}.up_proj"), hidden, intermediate)?;
+        check_projection(
+            &down_proj,
+            &format!("{prefix}.down_proj"),
+            intermediate,
+            hidden,
+        )?;
         Ok(Self {
-            gate_proj: UnifiedLinear::from_weights(
-                weights,
-                &format!("{prefix}.gate_proj"),
-                gs,
-                bits,
-            )?,
-            up_proj: UnifiedLinear::from_weights(weights, &format!("{prefix}.up_proj"), gs, bits)?,
-            down_proj: UnifiedLinear::from_weights(
-                weights,
-                &format!("{prefix}.down_proj"),
-                gs,
-                bits,
-            )?,
+            gate_proj,
+            up_proj,
+            down_proj,
             activation: GearActivation::resolve(&args.hidden_activation)?,
         })
     }
@@ -791,37 +992,37 @@ impl GearDecoderLayer {
         };
 
         let mlp = GearMLP::from_weights(weights, args, &format!("{prefix}.mlp"))?;
+        let hidden = args.hidden_size;
         let eps = args.rms_norm_eps;
 
         Ok(Self {
             kind,
             mixer,
             mlp,
-            input_layernorm: GemmaRMSNorm::new(
-                get_weight_copy(weights, &format!("{prefix}.input_layernorm.weight"))?,
+            input_layernorm: load_norm(
+                weights,
+                &format!("{prefix}.input_layernorm.weight"),
+                hidden,
                 eps,
-            ),
-            post_attention_layernorm: GemmaRMSNorm::new(
-                get_weight_copy(
-                    weights,
-                    &format!("{prefix}.post_attention_layernorm.weight"),
-                )?,
+            )?,
+            post_attention_layernorm: load_norm(
+                weights,
+                &format!("{prefix}.post_attention_layernorm.weight"),
+                hidden,
                 eps,
-            ),
-            pre_feedforward_layernorm: GemmaRMSNorm::new(
-                get_weight_copy(
-                    weights,
-                    &format!("{prefix}.pre_feedforward_layernorm.weight"),
-                )?,
+            )?,
+            pre_feedforward_layernorm: load_norm(
+                weights,
+                &format!("{prefix}.pre_feedforward_layernorm.weight"),
+                hidden,
                 eps,
-            ),
-            post_feedforward_layernorm: GemmaRMSNorm::new(
-                get_weight_copy(
-                    weights,
-                    &format!("{prefix}.post_feedforward_layernorm.weight"),
-                )?,
+            )?,
+            post_feedforward_layernorm: load_norm(
+                weights,
+                &format!("{prefix}.post_feedforward_layernorm.weight"),
+                hidden,
                 eps,
-            ),
+            )?,
         })
     }
 
@@ -975,6 +1176,17 @@ impl GearModel {
         let gs = args.group_size();
         let bits = args.bits();
         let embed_tokens = UnifiedEmbedding::from_weights(weights, "model.embed_tokens", gs, bits)?;
+        // Token ids are bounded by `vocab_size`, and the gather behind an
+        // embedding lookup does not range-check a positive index, so a config
+        // that overstates the table reads past it instead of failing the load.
+        validate_embedding_table(
+            &embed_tokens,
+            "model.embed_tokens",
+            args.vocab_size,
+            "vocab_size",
+            args.hidden_size,
+            "hidden_size",
+        )?;
 
         let full_rope = full_layer_rope(args);
         // The full layers' plain-rotation base, after any operator RoPE
@@ -989,14 +1201,18 @@ impl GearModel {
             )?);
         }
 
-        let norm = GemmaRMSNorm::new(
-            get_weight_copy(weights, "model.norm.weight")?,
+        let norm = load_norm(
+            weights,
+            "model.norm.weight",
+            args.hidden_size,
             args.rms_norm_eps,
-        );
+        )?;
         let lm_head = if args.tie_word_embeddings {
             None
         } else {
-            Some(UnifiedLinear::from_weights(weights, "lm_head", gs, bits)?)
+            let head = UnifiedLinear::from_weights(weights, "lm_head", gs, bits)?;
+            check_projection(&head, "lm_head", args.hidden_size, args.vocab_size)?;
+            Some(head)
         };
 
         let first_full_idx = layer_types.iter().position(|t| t == "full_attention");
@@ -1202,6 +1418,99 @@ fn load_conv_bias(
     } else {
         Ok(weights.get(name).map(|weight| mlxcel_core::copy(weight)))
     }
+}
+
+/// Check a loaded projection's input and logical output widths against the
+/// config-derived extents.
+///
+/// A matmul whose inner dimensions disagree, or a reshape or residual add whose
+/// outer width disagrees, throws inside MLX. Those calls cross the cxx bridge as
+/// `UniquePtr<MlxArray>` rather than `Result`, so the throw is an uncatchable
+/// `std::terminate` at the first forward pass, not a load error.
+/// [`UnifiedLinear::check_input_width`] carries the input half; this also checks
+/// the weight's first axis, which is the output width for a 2-D plane whether or
+/// not it is packed.
+fn check_projection(
+    layer: &UnifiedLinear,
+    label: &str,
+    in_features: usize,
+    out_features: usize,
+) -> Result<(), String> {
+    layer.check_input_width(label, in_features)?;
+    let shape = match layer {
+        UnifiedLinear::Regular(linear) => mlxcel_core::array_shape(&linear.weight),
+        UnifiedLinear::Quantized { weight, .. } => mlxcel_core::array_shape(&weight.weight),
+    };
+    let out = shape.first().copied();
+    if !out.is_some_and(|width| dim_eq(width, out_features)) {
+        return Err(format!(
+            "{label}.weight: shape {shape:?} has an output width of {}, but the config says \
+             {out_features}. The projection's output is reshaped or added against that \
+             config-derived width, and a mismatch throws inside MLX at the first forward pass, \
+             which crosses the cxx bridge as an uncatchable abort rather than a load error.",
+            out.map_or_else(|| "unknown".to_string(), |width| width.to_string())
+        ));
+    }
+    Ok(())
+}
+
+/// Load a Gemma norm weight and check its length before [`GemmaRMSNorm::new`]
+/// reads `shape[0]` off it and the forward broadcasts it against the activation.
+fn load_norm(
+    weights: &WeightMap,
+    name: &str,
+    dims: usize,
+    eps: f32,
+) -> Result<GemmaRMSNorm, String> {
+    let weight = get_weight_copy(weights, name)?;
+    let shape = mlxcel_core::array_shape(&weight);
+    if shape.len() != 1 || !dim_eq(shape[0], dims) {
+        return Err(format!(
+            "{name}: shape {shape:?} must be a 1-D [{dims}] norm weight; a norm of another \
+             length throws when it broadcasts against the hidden state at the first forward pass"
+        ));
+    }
+    Ok(GemmaRMSNorm::new(weight, eps))
+}
+
+/// Check a depthwise conv kernel against the config that sizes its causal pad.
+///
+/// [`load_conv_weight`] has already normalized the HF `[C, 1, K]` layout to MLX
+/// `[C, K, 1]`. `conv_L_cache` comes from the config and sizes the left pad and
+/// the carried state, so a kernel with another tap count silently misaligns the
+/// convolution and a hostile `conv_L_cache` sizes an unbounded allocation on the
+/// first forward; both throw or abort instead of failing the load. `channels` is
+/// `num_key_value_heads * head_dim`, which also covers a conv whose channel count
+/// disagrees with `kv_dim`.
+fn check_conv_weight(
+    weight: &MlxArray,
+    name: &str,
+    channels: usize,
+    taps: usize,
+) -> Result<(), String> {
+    let shape = mlxcel_core::array_shape(weight);
+    if !matches!(shape.as_slice(), [c, k, 1] if dim_eq(*c, channels) && dim_eq(*k, taps)) {
+        return Err(format!(
+            "{name}: shape {shape:?} must be [{channels}, {taps}, 1] (channels = \
+             num_key_value_heads * head_dim, taps = conv_L_cache). A mismatched kernel or channel \
+             count makes the depthwise conv throw, and a conv_L_cache larger than the shipped \
+             kernel sizes the causal left pad from the config, so the first forward allocates \
+             from a value no tensor constrains."
+        ));
+    }
+    Ok(())
+}
+
+/// Check a depthwise conv bias length against its channel count.
+fn check_conv_bias(bias: &MlxArray, name: &str, channels: usize) -> Result<(), String> {
+    let shape = mlxcel_core::array_shape(bias);
+    if shape.len() != 1 || !dim_eq(shape[0], channels) {
+        return Err(format!(
+            "{name}: shape {shape:?} must be a 1-D [{channels}] bias; the forward reshapes it to \
+             [1, 1, channels] and adds it to the conv output, which throws on a mismatch"
+        ));
+    }
+    Ok(())
 }
 
 fn get_weight_copy(weights: &WeightMap, name: &str) -> Result<UniquePtr<MlxArray>, String> {
