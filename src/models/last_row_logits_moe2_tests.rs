@@ -26,8 +26,8 @@ last_row_case!(
     qwen2_moe_last_row_logits,
     mixtral_style::tiny_qwen2_moe_model
 );
-last_row_case!(
-    step3p5_last_row_logits,
-    crate::models::mixed_cache_batched_decode_tests::step,
-    embeddings
-);
+fn pooled_step3p5() -> crate::models::pooled_model::Pooled<crate::models::Step3p5Model> {
+    crate::models::pooled_model::Pooled::new(crate::models::mixed_cache_batched_decode_tests::step())
+}
+
+last_row_case!(step3p5_last_row_logits, pooled_step3p5, embeddings);

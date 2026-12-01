@@ -123,14 +123,14 @@ fn all_int8(modes: &[KVCacheMode], n_layers: usize) -> bool {
 
 #[test]
 fn exaone4_sequence_caches_take_the_injected_kv_mode() {
-    let model = exaone();
+    let model = super::pooled_model::Pooled::new(exaone());
     let modes = int8_sequence_modes(&model, |m, id| m.sequence_kv_modes(id));
     assert!(all_int8(&modes, model.num_layers()), "got {modes:?}");
 }
 
 #[test]
 fn exaone4_int8_greedy_run_matches_fp16_first_token() {
-    assert_int8_greedy_matches_fp16_first_token(exaone);
+    assert_int8_greedy_matches_fp16_first_token(|| super::pooled_model::Pooled::new(exaone()));
 }
 
 #[test]
@@ -147,62 +147,64 @@ fn gpt_oss_int8_greedy_run_matches_fp16_first_token() {
 
 #[test]
 fn ministral3_sequence_caches_take_the_injected_kv_mode() {
-    let model = ministral();
+    let model = super::pooled_model::Pooled::new(ministral());
     let modes = int8_sequence_modes(&model, |m, id| m.sequence_kv_modes(id));
     assert!(all_int8(&modes, model.num_layers()), "got {modes:?}");
 }
 
 #[test]
 fn ministral3_int8_greedy_run_matches_fp16_first_token() {
-    assert_int8_greedy_matches_fp16_first_token(ministral);
+    assert_int8_greedy_matches_fp16_first_token(|| super::pooled_model::Pooled::new(ministral()));
 }
 
 #[test]
 fn step3p5_sequence_caches_take_the_injected_kv_mode() {
-    let model = step();
+    let model = super::pooled_model::Pooled::new(step());
     let modes = int8_sequence_modes(&model, |m, id| m.sequence_kv_modes(id));
     assert!(all_int8(&modes, model.num_layers()), "got {modes:?}");
 }
 
 #[test]
 fn step3p5_int8_greedy_run_matches_fp16_first_token() {
-    assert_int8_greedy_matches_fp16_first_token(step);
+    assert_int8_greedy_matches_fp16_first_token(|| super::pooled_model::Pooled::new(step()));
 }
 
 #[test]
 fn mellum_sequence_caches_take_the_injected_kv_mode() {
-    let model = mellum();
+    let model = super::pooled_model::Pooled::new(mellum());
     let modes = int8_sequence_modes(&model, |m, id| m.sequence_kv_modes(id));
     assert!(all_int8(&modes, model.num_layers()), "got {modes:?}");
 }
 
 #[test]
 fn mellum_int8_greedy_run_matches_fp16_first_token() {
-    assert_int8_greedy_matches_fp16_first_token(mellum);
+    assert_int8_greedy_matches_fp16_first_token(|| super::pooled_model::Pooled::new(mellum()));
 }
 
 #[test]
 fn laguna_sequence_caches_take_the_injected_kv_mode() {
-    let model = laguna();
+    let model = super::pooled_model::Pooled::new(laguna());
     let modes = int8_sequence_modes(&model, |m, id| m.sequence_kv_modes(id));
     assert!(all_int8(&modes, model.num_layers()), "got {modes:?}");
 }
 
 #[test]
 fn laguna_int8_greedy_run_matches_fp16_first_token() {
-    assert_int8_greedy_matches_fp16_first_token(laguna);
+    assert_int8_greedy_matches_fp16_first_token(|| super::pooled_model::Pooled::new(laguna()));
 }
 
 #[test]
 fn flint_sequence_caches_take_the_injected_kv_mode() {
-    let model = super::flint_tests::wrapper();
+    let model = super::pooled_model::Pooled::new(super::flint_tests::wrapper());
     let modes = int8_sequence_modes(&model, |m, id| m.sequence_kv_modes(id));
     assert!(all_int8(&modes, model.num_layers()), "got {modes:?}");
 }
 
 #[test]
 fn flint_int8_greedy_run_matches_fp16_first_token() {
-    assert_int8_greedy_matches_fp16_first_token(super::flint_tests::wrapper);
+    assert_int8_greedy_matches_fp16_first_token(|| {
+        super::pooled_model::Pooled::new(super::flint_tests::wrapper())
+    });
 }
 
 /// The fixture's sliding layer (layer 1) has a window of 4, not a multiple of
@@ -224,14 +226,16 @@ fn flint_sliding_layers_report_fp16_storage_under_quantized_modes() {
 
 #[test]
 fn limite_sequence_caches_take_the_injected_kv_mode() {
-    let model = super::limite_tests::tiny_wrapper();
+    let model = super::pooled_model::Pooled::new(super::limite_tests::tiny_wrapper());
     let modes = int8_sequence_modes(&model, |m, id| m.sequence_kv_modes(id));
     assert!(all_int8(&modes, model.num_layers()), "got {modes:?}");
 }
 
 #[test]
 fn limite_int8_greedy_run_matches_fp16_first_token() {
-    assert_int8_greedy_matches_fp16_first_token(super::limite_tests::tiny_wrapper);
+    assert_int8_greedy_matches_fp16_first_token(|| {
+        super::pooled_model::Pooled::new(super::limite_tests::tiny_wrapper())
+    });
 }
 
 /// Limite's sliding layers keep `sliding_window + 1` keys, so their
@@ -258,7 +262,7 @@ fn limite_sliding_layers_report_fp16_storage_under_int8() {
 /// too (the single-sequence `forward` the CLI warmup used to take).
 #[test]
 fn exaone4_mixed_table_is_applied_per_layer() {
-    let model = exaone();
+    let model = super::pooled_model::Pooled::new(exaone());
     let table = vec![KVCacheMode::Int8, KVCacheMode::Fp16];
     assert_eq!(table.len(), model.num_layers());
     model.set_kv_cache_layer_modes(table.clone());

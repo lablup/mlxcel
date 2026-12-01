@@ -85,13 +85,15 @@ fn for_kinds_builds_the_storage_of_each_kind() {
         vec!["sliding", "full", "recurrent", "empty", "chunked"]
     );
     for (layer, kind) in state.iter().zip(kinds()) {
-        assert!(layer.matches_kind(kind), "{kind:?}");
+        assert!(layer.matches_kind(&kind), "{kind:?}");
     }
     assert_eq!(state[1].as_kv().map(|c| c.mode), Some(KVCacheMode::Int8));
     assert_eq!(state[0].as_rotating().map(|c| c.max_size), Some(WINDOW));
     // A kind from another table does not match the storage.
-    assert!(!state[0].matches_kind(LayerStateKind::sliding(WINDOW + 1)));
-    assert!(!state[1].matches_kind(LayerStateKind::Recurrent));
+    assert!(!state[0].matches_kind(&LayerStateKind::sliding(WINDOW + 1)));
+    assert!(!state[1].matches_kind(&LayerStateKind::Recurrent));
+    assert!(!state[4].matches_kind(&LayerStateKind::Chunked { chunk: 5 }));
+    assert_eq!(state[4].as_chunked().map(|c| c.chunk_size), Some(4));
 }
 
 #[test]
@@ -124,7 +126,7 @@ fn recurrent_state_keeps_slot_order_and_moves_tensors() {
 
 #[test]
 fn rewinds_cover_attention_layers_and_refuse_the_rest() {
-    let mut full = LayerState::new(LayerStateKind::Full, KVCacheMode::Fp16);
+    let mut full = LayerState::new(&LayerStateKind::Full, KVCacheMode::Fp16);
     let _ = full
         .as_kv_mut()
         .expect("full layer")
@@ -142,18 +144,32 @@ fn rewinds_cover_attention_layers_and_refuse_the_rest() {
     assert_eq!(empty.rewind_decode_appends(3), Ok(()));
     assert_eq!(empty.visible_len(), 0);
 
-    let mut recurrent = LayerState::new(LayerStateKind::Recurrent, KVCacheMode::Fp16);
+    let mut recurrent = LayerState::new(&LayerStateKind::Recurrent, KVCacheMode::Fp16);
     let err = recurrent.rewind_padded_prefill(1).expect_err("recurrent");
     assert!(err.contains("recurrent layer cannot drop"), "{err}");
     let err = recurrent.rewind_decode_appends(1).expect_err("recurrent");
     assert!(err.contains("recurrent layer cannot rewind"), "{err}");
     assert_eq!(recurrent.visible_len(), 0);
+
+    let mut chunked = LayerState::new(&LayerStateKind::Chunked { chunk: 4 }, KVCacheMode::Fp16);
+    let _ = chunked
+        .as_chunked_mut()
+        .expect("chunked layer")
+        .update_and_fetch(kv(6, 0.0), kv(6, 100.0));
+    assert_eq!(chunked.offset(), 6);
+    assert_eq!(chunked.visible_len(), 6);
+    chunked.as_chunked_mut().unwrap().maybe_trim_front();
+    assert_eq!(chunked.visible_len(), 4);
+    let err = chunked.rewind_padded_prefill(1).expect_err("chunked");
+    assert!(err.contains("chunked layer cannot drop"), "{err}");
+    let err = chunked.rewind_decode_appends(1).expect_err("chunked");
+    assert!(err.contains("chunked layer cannot rewind"), "{err}");
 }
 
 #[test]
 #[should_panic(expected = "attention over a recurrent layer")]
 fn attention_over_a_layer_without_kv_is_a_table_mismatch() {
-    let mut recurrent = LayerState::new(LayerStateKind::Recurrent, KVCacheMode::Fp16);
+    let mut recurrent = LayerState::new(&LayerStateKind::Recurrent, KVCacheMode::Fp16);
     let q = kv(1, 0.0);
     let _ = KvAttention::attend(&mut recurrent, &q, kv(1, 0.0), kv(1, 0.0), 1.0, None);
 }
@@ -330,4 +346,90 @@ fn a_scheduler_owned_layout_needs_a_model_with_a_kind_table() {
         pool.get(id).expect("active").backend,
         SequenceStateBackend::DenseKvCache
     );
+}
+
+#[test]
+fn composite_layer_state_builds_matches_and_aggregates_parts() {
+    let pair_kind =
+        LayerStateKind::composite([LayerStateKind::Full, LayerStateKind::sliding(WINDOW)]);
+    let pooled_kind = LayerStateKind::composite([
+        LayerStateKind::sliding(WINDOW),
+        LayerStateKind::Recurrent,
+        LayerStateKind::Recurrent,
+    ]);
+    assert_eq!(
+        pair_kind.stored_mode(KVCacheMode::Int8),
+        Some(KVCacheMode::Int8)
+    );
+    assert_eq!(
+        pooled_kind.stored_mode(KVCacheMode::Fp16),
+        Some(KVCacheMode::Fp16)
+    );
+
+    let mut state = LayerState::for_kinds(&[pair_kind.clone(), pooled_kind.clone()], None, 2);
+    assert_eq!(state[0].storage_name(), "composite");
+    assert!(state[0].matches_kind(&pair_kind));
+    assert!(state[1].matches_kind(&pooled_kind));
+    assert!(!state[0].matches_kind(&pooled_kind));
+    assert!(!state[0].matches_kind(&LayerStateKind::Full));
+
+    let pair_parts = state[0].as_composite_mut().expect("composite parts");
+    let _ = pair_parts[0]
+        .as_kv_mut()
+        .expect("pass1 full")
+        .update_and_fetch(kv(10, 0.0), kv(10, 100.0));
+    let _ = pair_parts[1]
+        .as_rotating_mut()
+        .expect("pass2 sliding")
+        .update_and_fetch(kv(10, 0.0), kv(10, 100.0));
+    assert_eq!(state[0].offset(), 10);
+    assert_eq!(state[0].visible_len(), 10);
+    assert!(state[0].nbytes() > 0);
+
+    // Padded prefill rewind succeeds on a full + sliding composite when unwrapped.
+    let mut unwrapped = LayerState::new(&pair_kind, KVCacheMode::Fp16);
+    let parts = unwrapped.as_composite_mut().expect("parts");
+    let _ = parts[0]
+        .as_kv_mut()
+        .expect("kv")
+        .update_and_fetch(kv(6, 0.0), kv(6, 100.0));
+    let _ = parts[1]
+        .as_rotating_mut()
+        .expect("rotating")
+        .update_and_fetch(kv(6, 0.0), kv(6, 100.0));
+    unwrapped
+        .rewind_padded_prefill(2)
+        .expect("composite pad trim");
+    assert_eq!(unwrapped.offset(), 4);
+    assert_eq!(unwrapped.as_composite().expect("parts")[1].offset(), 4);
+
+    // A composite containing a recurrent part refuses rewind atomically without
+    // mutating the leading rotating cache.
+    let pooled_parts = state[1].as_composite_mut().expect("pooled parts");
+    let _ = pooled_parts[0]
+        .as_rotating_mut()
+        .expect("local ring")
+        .update_and_fetch(kv(5, 0.0), kv(5, 100.0));
+    assert_eq!(state[1].offset(), 5);
+    assert!(state[1].rewind_padded_prefill(1).is_err());
+    assert_eq!(
+        state[1].offset(),
+        5,
+        "failed composite pad trim must leave earlier parts untouched"
+    );
+    assert!(state[1].rewind_decode_appends(1).is_err());
+    assert_eq!(
+        state[1].offset(),
+        5,
+        "failed composite decode rewind must leave earlier parts untouched"
+    );
+}
+
+#[test]
+#[should_panic(expected = "attention over a composite layer")]
+fn attention_over_a_composite_layer_is_a_table_mismatch() {
+    let kind = LayerStateKind::composite([LayerStateKind::Full, LayerStateKind::sliding(WINDOW)]);
+    let mut composite = LayerState::new(&kind, KVCacheMode::Fp16);
+    let q = kv(1, 0.0);
+    let _ = KvAttention::attend(&mut composite, &q, kv(1, 0.0), kv(1, 0.0), 1.0, None);
 }

@@ -158,7 +158,7 @@ function(mlx_apply_source_overlays mlx_source_dir)
   # These are in overlays/cuda/mlx/backend/cuda/ and only compiled for CUDA targets,
   # so they are safe to apply unconditionally (harmless on Metal-only builds).
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/overlays/cuda/mlx/backend/cuda")
-    file(GLOB_RECURSE _cuda_patch_files
+    file(GLOB_RECURSE _cuda_patch_files CONFIGURE_DEPENDS
          RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/overlays/cuda"
          "${CMAKE_CURRENT_SOURCE_DIR}/overlays/cuda/mlx/backend/cuda/*")
     foreach(_patch_file ${_cuda_patch_files})

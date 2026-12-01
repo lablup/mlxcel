@@ -181,9 +181,7 @@ impl Lfm3OmniConfig {
                 schedule
             }
         };
-        if maskgit_schedule.iter().any(|&count| count == 0)
-            || maskgit_schedule.iter().sum::<usize>() != codebooks
-        {
+        if maskgit_schedule.contains(&0) || maskgit_schedule.iter().sum::<usize>() != codebooks {
             return Err(format!(
                 "LFM3-Omni maskgit_schedule {maskgit_schedule:?} must be positive counts summing \
                  to num_codebooks={codebooks}"

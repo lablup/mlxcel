@@ -730,13 +730,11 @@
       "default": "false",
       "description": "use full-size SWA cache (default: false) [(more info)](https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055) (env: LLAMA_ARG_SWA_FULL)",
       "discovery": "help-entry-head",
-      "state": "not_applicable",
-      "issue": 1472,
+      "state": "supported",
+      "issue": 3257,
       "test": "src/cli/context_args_tests.rs",
-      "notes": "Accepted at its inert default (false, also LLAMA_ARG_SWA_FULL=0), and refused at startup when set: sliding-window families (Gemma 3/4, Exaone 4, gpt-oss, RecurrentGemma, Step 3.5, Mellum, Ministral 3, AFMoE, DeepSeek V4) build their own ring caches from the checkpoint's sliding_window inside each model's cache constructor, and mlxcel has no full-size SWA cache mode for the flag to select. The capability the flag purchases upstream (KV state save/restore and context shifting over SWA layers) is gated on those caches being scheduler-owned, not on the ring's size, so widening the ring would spend the memory without buying the feature. The diagnostic names the families and the inert spelling.",
-      "divergence": [
-        "a true value is refused at startup with a diagnostic rather than selecting a full-size SWA cache; only the inert default (false) is accepted"
-      ],
+      "notes": "Default false. When enabled (--swa-full or LLAMA_ARG_SWA_FULL=1), scheduler-owned sliding-window layers keep every KV block pinned until prompt-cache donation instead of retiring blocks past the window; logical_start still advances so attention numerics stay windowed, while divergence at any block boundary reuses as on a full-attention family under normal LRU. Startup logs both windowed and full-size sliding KV estimates and feeds the full-size figure into memory preflight admission. Models without scheduler-owned sliding layers log one warning and ignore the flag.",
+      "divergence": [],
       "rationale": null,
       "mlxcel": {
         "accepted_spellings": [

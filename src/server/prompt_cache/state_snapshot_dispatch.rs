@@ -46,10 +46,17 @@ fn fresh_state<M: LanguageModel + ?Sized>(model: &M) -> Result<Vec<LayerState>, 
 }
 
 /// Install a restored state vector into `seq_id`'s pool entry.
-fn install(pool: &mut CachePool, seq_id: SequenceId, state: Vec<LayerState>) -> Result<(), String> {
+fn install<M: LanguageModel + ?Sized>(
+    model: &M,
+    pool: &mut CachePool,
+    seq_id: SequenceId,
+    state: Vec<LayerState>,
+) -> Result<(), String> {
     pool.get_mut(seq_id)
         .ok_or_else(|| format!("sequence {seq_id} is not open"))?
-        .install_layer_state(state)
+        .install_layer_state(state)?;
+    model.on_layer_state_restored(seq_id);
+    Ok(())
 }
 
 /// [`LanguageModel::snapshot_truncatable_to`] for any family.
@@ -78,6 +85,9 @@ pub(crate) fn snapshot_sequence_state<M: LanguageModel + ?Sized>(
         Ok(None) => return model.snapshot_sequence_state(seq_id, token_len),
         Err(_) => return None,
     };
+    if !model.can_snapshot_sequence(seq_id) {
+        return None;
+    }
     match policy.snapshot(pool.layer_state(seq_id)?, token_len) {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -102,7 +112,7 @@ pub(crate) fn restore_sequence_state<M: LanguageModel + ?Sized>(
     match policy_of(model)? {
         Some(policy) => {
             let state = policy.restore(fresh_state(model)?, snapshot)?;
-            install(pool, seq_id, state)
+            install(model, pool, seq_id, state)
         }
         None => model.restore_sequence_state(seq_id, snapshot),
     }
@@ -119,7 +129,7 @@ pub(crate) fn restore_sequence_state_truncated<M: LanguageModel + ?Sized>(
     match policy_of(model)? {
         Some(policy) => {
             let state = policy.restore_truncated(fresh_state(model)?, snapshot, target_len)?;
-            install(pool, seq_id, state)
+            install(model, pool, seq_id, state)
         }
         None => model.restore_sequence_state_truncated(seq_id, snapshot, target_len),
     }
@@ -148,7 +158,7 @@ pub(crate) fn restore_sequence_state_from_checkpoint<M: LanguageModel + ?Sized>(
     match policy_of(model)? {
         Some(policy) => {
             let state = policy.restore_from_checkpoint(fresh_state(model)?, checkpoint, donor)?;
-            install(pool, seq_id, state)
+            install(model, pool, seq_id, state)
         }
         None => model.restore_sequence_state_from_checkpoint(seq_id, checkpoint, donor),
     }

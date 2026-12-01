@@ -662,9 +662,8 @@ pub struct ServerStartupInput {
     /// unserveable `--cache-reuse` is refused.
     pub cache_compat: crate::cli::cache_args::CacheCompatArgs,
     /// llama-server b10621 context-retention flags (`--context-shift`,
-    /// `--keep`, `--swa-full`), straight off the shared clap group (#1472).
-    /// Resolved (and refused, for `--swa-full`) by
-    /// [`ServerStartupInput::into_startup_config`].
+    /// `--keep`, `--swa-full`), straight off the shared clap group (#1472,
+    /// #3257). Resolved by [`ServerStartupInput::into_startup_config`].
     pub context_compat: crate::cli::context_args::ContextCompatArgs,
     /// llama-server b10621 slot-state, unified-KV and context-checkpoint flags
     /// (`--cache-idle-slots`, `--slot-prompt-similarity`, `--kv-unified`,
@@ -844,9 +843,7 @@ impl ServerStartupInput {
             .cache_compat
             .resolve()
             .map_err(|message| anyhow::anyhow!("{message}"))?;
-        // b10621's context-retention spellings (#1472). Resolved here so an
-        // unserveable `--swa-full` fails the command line on both binaries
-        // with one message.
+        // b10621's context-retention spellings (#1472, #3257).
         let context_compat = self
             .context_compat
             .resolve()
@@ -1352,6 +1349,7 @@ impl ServerStartupInput {
             // the bound instead of silently front-trimming.
             context_shift: context_compat.context_shift,
             n_keep: context_compat.n_keep,
+            swa_full: context_compat.swa_full,
             // forward the paged KV block-budget directive verbatim (resolved
             // to a block count on the worker thread).
             kv_cache_budget: self.kv_cache_budget,
@@ -1532,6 +1530,7 @@ pub fn kv_mode_for_batch(
             mode,
             fp16_last_layer: batch_kv_quant.skip_last_layer
                 && mode != mlxcel_core::cache::KVCacheMode::Fp16,
+            swa_full: false,
         }
     } else {
         kv_cache_mode.into()

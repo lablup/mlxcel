@@ -52,25 +52,30 @@
 //! The embedding forward uses the pre-scaled `embed_tokens` weight directly.
 //!
 //! Because the Mamba2 conv/SSM state is recurrent (not per-token positional),
-//! the model owns a mixed per-layer cache (Mamba2 conv+ssm state **and** a
-//! `KVCache`, both present in every layer) through [`ModelOwnedSequenceState`]
-//! and stacks recurrent rows for native batched single-token decoding.
+//! per-sequence state is stored as scheduler-owned `LayerState::KvAndRecurrent`
+//! (both Mamba2 conv+ssm state and a `KVCache` in every layer), and native
+//! batched single-token decoding stacks recurrent rows.
 
 use super::recurrent_batch::{optional_rows_uniform, split_mamba2, stack_mamba2};
 use mlxcel_core::batched_decode::{SplitAttention, SplitAttentionShape, forward_split_attention};
-use mlxcel_core::cache::{BatchedAttentionMetadata, CachePool, SequenceId, SequenceStateLayout};
-use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode_with_ids};
+use mlxcel_core::cache::{
+    BatchedAttentionMetadata, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
+    LayerStateSnapshotSpec, RecurrentState, SequenceId,
+};
+use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{PrefillAttention, prefill_causal_mask, silu, slice_axis};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::path::Path;
 
 use super::mamba2::Mamba2Cache;
-use super::model_owned::ModelOwnedSequenceState;
+#[cfg(test)]
 use super::recurrent_snapshot::{push_optional, restore_optional};
 use super::ssd_scan::{SSD_CHUNK_SIZE, SSD_SCHEDULE_TOKENS, SsdEval, chunked_ssd_scan};
+use super::ssm_layer_state::{LayerStateCodec, LentStates, check_forward_rows, refuse_sequence_id};
 
 // Configuration.
 
@@ -732,7 +737,8 @@ impl FalconH1LayerCache {
         self.attn.offset
     }
 
-    fn snapshot_into(
+    #[cfg(test)]
+    pub(crate) fn snapshot_into(
         &self,
         snapshot: &mut mlxcel_core::generate::ModelStateSnapshot,
         prefix: &str,
@@ -743,12 +749,68 @@ impl FalconH1LayerCache {
         push_optional(snapshot, format!("{prefix}.attn.values"), &self.attn.values);
     }
 
-    fn restore_from(&mut self, snapshot: &mlxcel_core::generate::ModelStateSnapshot, prefix: &str) {
+    #[cfg(test)]
+    pub(crate) fn restore_from(
+        &mut self,
+        snapshot: &mlxcel_core::generate::ModelStateSnapshot,
+        prefix: &str,
+    ) {
         self.mamba
             .restore_from(snapshot, &format!("{prefix}.mamba"));
         self.attn.keys = restore_optional(snapshot, format!("{prefix}.attn.keys"));
         self.attn.values = restore_optional(snapshot, format!("{prefix}.attn.values"));
         self.attn.offset = snapshot.token_len() as i32;
+    }
+}
+
+const FALCON_H1_MAMBA_SLOTS: [&str; 2] = ["conv_state", "ssm_state"];
+
+pub(crate) const FALCON_H1_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec = LayerStateSnapshotSpec {
+    family: "falcon_h1",
+    label: "Falcon-H1",
+    encoding: LayerStateEncoding::RecurrentHybrid {
+        attention: Some("attn"),
+        attention_modes: false,
+        rotating: None,
+        recurrent: Some("mamba"),
+        skip_empty_index: false,
+    },
+};
+
+impl LayerStateCodec for FalconH1LayerCache {
+    fn check_layer_state(layer: &LayerState, layer_idx: usize) -> Result<(), String> {
+        if matches!(layer, LayerState::KvAndRecurrent { .. }) {
+            Ok(())
+        } else {
+            Err(format!(
+                "Falcon-H1 forward over a {} layer {layer_idx}: expected full+recurrent state",
+                layer.storage_name()
+            ))
+        }
+    }
+
+    fn take_from_layer_state(layer: &mut LayerState) -> Self {
+        match layer {
+            LayerState::KvAndRecurrent { kv, recurrent } => FalconH1LayerCache {
+                mamba: Mamba2Cache {
+                    conv_state: recurrent.take(FALCON_H1_MAMBA_SLOTS[0]),
+                    ssm_state: recurrent.take(FALCON_H1_MAMBA_SLOTS[1]),
+                },
+                attn: std::mem::replace(kv, KVCache::new()),
+            },
+            _ => unreachable!("every layer was checked above"),
+        }
+    }
+
+    fn return_to_layer_state(self, layer: &mut LayerState) {
+        match layer {
+            LayerState::KvAndRecurrent { kv, recurrent } => {
+                *kv = self.attn;
+                recurrent.put(FALCON_H1_MAMBA_SLOTS[0], self.mamba.conv_state);
+                recurrent.put(FALCON_H1_MAMBA_SLOTS[1], self.mamba.ssm_state);
+            }
+            _ => unreachable!("layer kind does not change while lent"),
+        }
     }
 }
 
@@ -762,7 +824,7 @@ pub struct FalconH1Model {
     lm_head: Option<UnifiedLinear>,
     tied_head_factor: f32,
     eos_token_ids: Vec<i32>,
-    sequence_state: ModelOwnedSequenceState<FalconH1LayerCache>,
+    fallback: RefCell<Vec<FalconH1LayerCache>>,
 }
 
 impl FalconH1Model {
@@ -1088,7 +1150,7 @@ impl FalconH1Model {
             lm_head,
             tied_head_factor,
             eos_token_ids,
-            sequence_state: ModelOwnedSequenceState::new(internal_caches),
+            fallback: RefCell::new(internal_caches),
         })
     }
 }
@@ -1132,23 +1194,82 @@ fn get_weight_copy(weights: &WeightMap, name: &str) -> Result<UniquePtr<MlxArray
 // LanguageModel trait implementation.
 
 impl LanguageModel for FalconH1Model {
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(vec![
+            LayerStateKind::FullAndRecurrent;
+            self.config.num_hidden_layers
+        ])
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(
+            (0..self.config.num_hidden_layers)
+                .map(|_| LayerState::KvAndRecurrent {
+                    kv: KVCache::new(),
+                    recurrent: RecurrentState::with_slots(&FALCON_H1_MAMBA_SLOTS),
+                })
+                .collect(),
+        )
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(FALCON_H1_LAYER_STATE_SNAPSHOT)
+    }
+
     fn batched_decode_kind(&self) -> BatchedDecodeKind {
         BatchedDecodeKind::Native
     }
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.layers.len())
-    }
-    fn sync_sequence_storage(
+
+    fn forward_layer_state(
         &self,
-        seq_id: SequenceId,
-        pool: &mut CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_existing_sequence_state(seq_id, |caches| {
-                let lengths: Vec<_> = caches.iter().map(|c| c.attn.live_len() as usize).collect();
-                pool.sync_paged_state_with_lengths(seq_id, &lengths)
-            })?
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        check_forward_rows("Falcon-H1", &shape, rows, self.num_layers())?;
+        if let [state] = rows {
+            let mut caches = LentStates::<FalconH1LayerCache>::take(state)?;
+            return Ok(self.forward_rows_with_caches(
+                request.input_ids,
+                &mut caches,
+                request.last_pos,
+            ));
+        }
+        if request.input_embeddings.is_some() || request.last_pos.is_some() {
+            return Err(
+                "Falcon-H1 forward: a multi-row batch takes token ids and returns every position"
+                    .to_string(),
+            );
+        }
+        let mut lent: Vec<LentStates<'_, FalconH1LayerCache>> = rows
+            .iter_mut()
+            .map(|state| LentStates::<FalconH1LayerCache>::take(state))
+            .collect::<Result<_, _>>()?;
+        let mut typed: Vec<Vec<FalconH1LayerCache>> =
+            lent.iter_mut().map(LentStates::take_vec).collect();
+        let logits = if shape[1] != 1 || request.mask.is_some() {
+            let outputs: Vec<_> = typed
+                .iter_mut()
+                .enumerate()
+                .map(|(i, cache)| {
+                    let row = mlxcel_core::slice(
+                        request.input_ids,
+                        &[i as i32, 0],
+                        &[i as i32 + 1, shape[1]],
+                    );
+                    self.forward_with_caches(&row, cache)
+                })
+                .collect();
+            mlxcel_core::concatenate_many(&outputs.iter().map(|x| &**x).collect::<Vec<_>>(), 0)
+        } else {
+            self.forward_native_decode(request.input_ids, &mut typed)
+        };
+        for (row, caches) in lent.iter_mut().zip(typed) {
+            row.replace(caches);
+        }
+        Ok(logits)
     }
+
     fn forward_batched(
         &self,
         input: &MlxArray,
@@ -1157,54 +1278,25 @@ impl LanguageModel for FalconH1Model {
     ) -> UniquePtr<MlxArray> {
         self.forward_batched_with_ids(input, None, caches, mask)
     }
+
     fn forward_batched_with_ids(
         &self,
         input: &MlxArray,
         ids: Option<&[SequenceId]>,
         caches: &mut [&mut [KVCache]],
-        mask: Option<&MlxArray>,
+        _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input);
-        assert_eq!(shape.len(), 2, "batched input must be rank 2");
-        assert_eq!(
-            shape[0] as usize,
+        let seq_len = crate::models::ssm_layer_state::check_legacy_batched_with_ids(
+            "Falcon-H1",
+            input,
+            ids,
             caches.len(),
-            "input batch must match cache rows"
         );
-        if let Some(ids) = ids {
-            assert_eq!(
-                ids.len(),
-                caches.len(),
-                "one sequence id per row is required"
-            );
+        if caches.is_empty() {
+            return crate::models::ssm_layer_state::empty_batched_logits(seq_len);
         }
-        route_batched_decode_with_ids(self, input, ids, caches, |caches| {
-            let ids = ids.expect("model-owned batch requires sequence ids");
-            self.sequence_state
-                .validate_sequence_states(ids)
-                .unwrap_or_else(|err| panic!("falcon_h1 batched decode: {err}"));
-            if shape[1] != 1 || mask.is_some() {
-                let outputs: Vec<_> = caches
-                    .iter_mut()
-                    .enumerate()
-                    .map(|(i, cache)| {
-                        let row =
-                            mlxcel_core::slice(input, &[i as i32, 0], &[i as i32 + 1, shape[1]]);
-                        self.forward_with_sequence_id(&row, Some(ids[i]), cache, mask)
-                    })
-                    .collect();
-                return mlxcel_core::concatenate_many(
-                    &outputs
-                        .iter()
-                        .map(|x| x.as_ref().unwrap())
-                        .collect::<Vec<_>>(),
-                    0,
-                );
-            }
-            self.sequence_state
-                .with_batched_sequence_states(ids, |rows| self.forward_native_decode(input, rows))
-                .unwrap_or_else(|err| panic!("falcon_h1 batched decode: {err}"))
-        })
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input, &mut fallback)
     }
 
     fn forward(
@@ -1213,16 +1305,12 @@ impl LanguageModel for FalconH1Model {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        // Falcon-H1 owns its mixed cache (Mamba2 conv/ssm state + KVCache); the
-        // external KV slice is unused. The fallback internal state covers
-        // CLI / benchmark paths.
-        self.sequence_state
-            .with_sequence_state(None, |internal| self.forward_with_caches(input, internal))
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input, &mut fallback)
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
-        self.sequence_state
-            .replace_internal(FalconH1Model::make_caches(self));
+        *self.fallback.borrow_mut() = FalconH1Model::make_caches(self);
         (0..self.config.num_hidden_layers)
             .map(|_| KVCache::new())
             .collect()
@@ -1236,7 +1324,7 @@ impl LanguageModel for FalconH1Model {
     /// table (issue #2790). Every layer keeps an FP16 `KVCache` beside its Mamba state.
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<mlxcel_core::cache::KVCacheMode>>> {
         crate::models::model_owned::table_less_storage_modes(self.config.num_hidden_layers, |_| {
-            mlxcel_core::cache::LayerStateKind::Full
+            LayerStateKind::FullAndRecurrent
         })
     }
 
@@ -1252,113 +1340,44 @@ impl LanguageModel for FalconH1Model {
         false // Padding tokens corrupt the Mamba2 conv/ssm recurrent state.
     }
 
-    fn prepare_sequence_state(&self, seq_id: mlxcel_core::cache::SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, FalconH1Model::make_caches(self));
-    }
-
-    fn release_sequence_state_by_id(&self, seq_id: mlxcel_core::cache::SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
+    fn reset_runtime_state(&self) {
+        *self.fallback.borrow_mut() = FalconH1Model::make_caches(self);
     }
 
     fn forward_with_sequence_id(
         &self,
         input_ids: &MlxArray,
-        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || FalconH1Model::make_caches(self),
-            |internal| self.forward_with_caches(input_ids, internal),
-        )
+        if let Some(id) = seq_id {
+            refuse_sequence_id("Falcon-H1", id);
+        }
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input_ids, &mut fallback)
     }
 
     fn last_row_logits(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
-        // No embeddings path: decline so the default keeps its behavior.
         if input_embeddings.is_some() {
             return None;
         }
-        Some(self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || FalconH1Model::make_caches(self),
-            |internal| self.forward_rows_with_caches(input_ids, internal, Some(last_pos)),
-        ))
+        if let Some(id) = seq_id {
+            refuse_sequence_id("Falcon-H1", id);
+        }
+        let mut fallback = self.fallback.borrow_mut();
+        Some(self.forward_rows_with_caches(input_ids, &mut fallback, Some(last_pos)))
     }
 
     fn supports_snapshot_reuse(&self) -> bool {
         true
-    }
-
-    fn snapshot_sequence_state(
-        &self,
-        seq_id: mlxcel_core::cache::SequenceId,
-        token_len: usize,
-    ) -> Option<mlxcel_core::generate::ModelStateSnapshot> {
-        self.sequence_state
-            .with_sequence_state_ref(seq_id, |state| {
-                let mut snapshot =
-                    mlxcel_core::generate::ModelStateSnapshot::new("falcon_h1", token_len);
-                for (idx, cache) in state.iter().enumerate() {
-                    cache.snapshot_into(&mut snapshot, &format!("layer{idx}"));
-                }
-                snapshot
-            })
-    }
-
-    fn restore_sequence_state(
-        &self,
-        seq_id: mlxcel_core::cache::SequenceId,
-        snapshot: &mlxcel_core::generate::ModelStateSnapshot,
-    ) -> Result<(), String> {
-        if snapshot.family() != "falcon_h1" {
-            return Err(format!(
-                "cannot restore {} snapshot into Falcon-H1",
-                snapshot.family()
-            ));
-        }
-        let mut state = FalconH1Model::make_caches(self);
-        for (idx, cache) in state.iter_mut().enumerate() {
-            cache.restore_from(snapshot, &format!("layer{idx}"));
-        }
-        self.sequence_state.replace_sequence_state(seq_id, state);
-        Ok(())
-    }
-
-    fn trim_state(
-        &self,
-        seq: Option<mlxcel_core::cache::SequenceId>,
-        excess: i32,
-    ) -> Result<(), String> {
-        if excess <= 0 {
-            return Ok(());
-        }
-        let trim = |internal: &mut [FalconH1LayerCache]| {
-            for cache in internal.iter_mut() {
-                // KV cache trims positionally; the Mamba2 conv/ssm state is
-                // recurrent (computed from padding tokens), so reset it.
-                cache.attn.trim(excess);
-                cache.mamba.conv_state = None;
-                cache.mamba.ssm_state = None;
-            }
-        };
-        match seq {
-            None => {
-                self.sequence_state.with_sequence_state(None, trim);
-                Ok(())
-            }
-            Some(seq_id) => self
-                .sequence_state
-                .with_existing_sequence_state(seq_id, trim),
-        }
     }
 }

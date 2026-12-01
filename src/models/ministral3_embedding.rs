@@ -155,7 +155,12 @@ impl Ministral3EmbeddingModel {
             } else {
                 &full_mask
             };
-            h = layer.forward(&h, &attn_scale, caches[i].as_interface(), Some(mask));
+            h = layer.forward(
+                &h,
+                &attn_scale,
+                crate::models::ministral3::layer_state_as_interface(&mut caches[i]),
+                Some(mask),
+            );
         }
         self.model.norm.forward(&h)
     }

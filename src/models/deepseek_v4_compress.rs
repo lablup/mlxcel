@@ -65,6 +65,7 @@ pub(crate) struct PoolingCache {
 }
 
 impl PoolingCache {
+    #[cfg(test)]
     pub(crate) fn new(ratio: i32) -> Self {
         Self {
             ratio,
@@ -73,6 +74,37 @@ impl PoolingCache {
             remainder: 0,
             pooled: None,
         }
+    }
+
+    /// Reconstruct a `PoolingCache` from its raw tensor slots and remainder
+    /// (used when borrowing scheduler-owned `RecurrentState` for a forward).
+    pub(crate) fn from_parts(
+        ratio: i32,
+        buf_kv: Option<UniquePtr<MlxArray>>,
+        buf_gate: Option<UniquePtr<MlxArray>>,
+        pooled: Option<UniquePtr<MlxArray>>,
+        remainder: i32,
+    ) -> Self {
+        Self {
+            ratio,
+            buf_kv,
+            buf_gate,
+            remainder,
+            pooled,
+        }
+    }
+
+    /// Decompose into `(buf_kv, buf_gate, pooled, remainder)` without copying
+    /// any tensor.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Option<UniquePtr<MlxArray>>,
+        Option<UniquePtr<MlxArray>>,
+        Option<UniquePtr<MlxArray>>,
+        i32,
+    ) {
+        (self.buf_kv, self.buf_gate, self.pooled, self.remainder)
     }
 
     /// Accumulate `kv` / `gate` (`[B, L, D]`) into the remainder buffer and

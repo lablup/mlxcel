@@ -469,9 +469,11 @@ fn serve_preflight_kv_mode(
         args.batch_quant.kv_skip_last_layer,
     )
     .map_err(|e| anyhow::anyhow!("batch KV cache quant error: {e}"))?;
-    Ok(mlxcel::server::effective_serve_kv_cache_mode(
-        requested, batch, model_path,
-    ))
+    let swa_full = args.context_compat.swa_full.unwrap_or(false);
+    Ok(
+        mlxcel::server::effective_serve_kv_cache_mode(requested, batch, model_path)
+            .with_swa_full(swa_full),
+    )
 }
 
 fn serve_preflight_ctx_len(args: &crate::ServeArgs) -> u64 {

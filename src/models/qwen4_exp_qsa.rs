@@ -561,6 +561,7 @@ impl QsaAttention {
     /// more complete blocks than its budget. A cache cut back from a longer
     /// prefix then holds exactly what a direct prefill of the shorter one
     /// writes (issue #3047).
+    #[cfg(test)]
     pub(crate) fn forget_unpooled_blocks(&self, index: &mut QsaIndexCache) {
         if index.len() / self.indexer.compress_ratio <= self.indexer.block_topk {
             index.block_keys = None;
