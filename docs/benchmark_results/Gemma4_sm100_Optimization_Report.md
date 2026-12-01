@@ -133,6 +133,30 @@ The SDPA overlay now sends decode to the 2-pass kernel on compute capability 10.
 
 The 2-pass kernel sums the softmax in a different order. With the split forced on from 16 keys (so the short validation prompts reach it), greedy output through `mlxcel-server` matches the 1-pass arm for 4 of 8 prompts; the other 4 first differ at tokens 20, 117, 119 and 150, each a near-tie (chosen-token logprob -0.625 to -1.0 in both arms).
 
+## Step 5: multi-row NVFP4 GEMV for verify blocks and small batches
+
+With the Gemma 4 31B assistant drafter (`mlx-community/gemma-4-31B-it-assistant-bf16`, 926 MiB), MTP speculative decoding measured 53.1 tok/s at block 4, below classic decode. A verify forward runs the MLP at M = 4, and the stock `fp_qmv_single` handles M > 1 by launching one grid row per input row, each streaming the whole weight again: a verify block paid four MLP weight reads.
+
+`fp_qmv_tc_multi` puts up to eight input rows in the eight columns of the mma B operand, so the weights are read once. It builds A as bf16(e2m1 x e4m3), exact like the f16 product of the single-row kernel, and takes x as bf16 directly, so it needs no shared-memory stage. Its k order, warp split and accumulation match `fp_qmv_tc_single`, and a microbenchmark confirms the outputs are bit-identical to the single-row kernel for every row (0 mismatches over both shapes, with 30x outliers in x). That keeps a verify block byte-identical to the decode steps it replaces, which the MTP exactness probe requires.
+
+| Microbenchmark | gate/up 21504 x 5376 | down 5376 x 21504 |
+|----------------|----------------------|-------------------|
+| per-row kernel, M = 2 | 431.9 us | 545.9 us |
+| `fp_qmv_tc_multi`, M = 1 to 8 | 34.4 to 34.9 us | 41.1 to 41.5 us |
+
+MTP, `speculative_bench` default prompt, 256 tokens (classic decode on the same prompt: 89.1 tok/s):
+
+| Arm | Block | tok/s | Acceptance | Mean accepted |
+|-----|-------|-------|------------|---------------|
+| stock multi-row (`MLXCEL_FP_QMV_TC=0`) | 4 | 53.1 | 59.3% | 1.78 |
+| `fp_qmv_tc_multi` | 2 | 75.3 | 83.3% | 0.83 |
+| `fp_qmv_tc_multi` | 3 | 79.6 | 67.6% | 1.35 |
+| `fp_qmv_tc_multi` | 4 | 78.8 | 61.3% | 1.84 |
+
+MTP is still slower than classic decode on this host. A round at block 4 emits about 2.84 tokens and costs about 3.2 classic steps. nsys (graphs off) shows the GPU busy only 68% of the MTP window and the multi-row kernel at 38.5 us per call against 21 to 25 us for the single-row one. The next levers are a hardware-unpack (f16) multi-row kernel that keeps the bit identity, and the host time between drafter and verify launches.
+
+The multi-row kernel also serves small decode batches in `mlxcel-server`. Eight concurrent greedy requests match their sequential outputs for 5 of 8 prompts with it, and 7 of 8 without it (`MLXCEL_FP_QMV_TC=0`); batched decode was not row-invariant before this change either, since other batched ops (cuBLAS GEMMs at M = 8, batched attention) change the arithmetic, and the multi-row kernel is row-invariant by construction.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -153,6 +177,8 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Decode NVFP4 GEMV on tensor cores (W4A16 numerics) | done, Step 2 |
 | CUDA graph capture for Gemma 4 on compute capability 10.x | done, Step 3 |
 | Decode attention on short KV (2-pass split) | done, Step 4 |
+| Multi-row NVFP4 GEMV for MTP verify and small batches | done, Step 5; MTP itself still below classic decode |
+| MTP: hardware-unpack multi-row kernel, host time between drafter and verify | open |
 | Small kernels around attention: RMSNorm (hidden and per-head), RoPE, elementwise; fusion candidates | open; needs a per-kernel view of the captured step |
 | bf16 attention GEMVs: q/k/v in one launch, small-N shapes at 4.1 to 4.7 TB/s | open |
 | Native NVFP4 (W4A4) prefill through cuBLASLt `qqmm`, using the checkpoint's `input_scale` | open; changes numerics |

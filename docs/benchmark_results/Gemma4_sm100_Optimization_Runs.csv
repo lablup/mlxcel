@@ -75,3 +75,15 @@ s4-01,2026-12-02,4-sdpa-split,model,MLXCEL_SDPA_VECTOR_SPLIT_MIN_KL=0 (1-pass as
 s4-02,2026-12-02,4-sdpa-split,model,2-pass for KV >= 256 on CC 10.x,test-fast,default,pp512/tg128,decode,82.95,tok/s,
 s4-v1,2026-12-02,4-sdpa-split,model,split from 16 keys vs off greedy,test-fast,default,8 prompts x 200 tokens,identical_sequences,4,of 8,others first differ at tokens 20/117/119/150 on near-ties (chosen logprob -0.625 to -1.0)
 s4-b1,2026-12-02,4-sdpa-split,build,test-fast incremental (one overlay .cu),test-fast,n/a,cargo build --bin mlxcel-bench-decode --bin mlxcel-server,wall_time,111,s,
+s5-mb1,2026-12-02,5-multirow-gemv,microbench,fp_qmv_tc_multi M=1..8 W=8,nvcc sm_100a,n/a,21504x5376,kernel_time,34.4,us,flat in M (34.4 at M=1 to 34.9 at M=8)
+s5-mb1,2026-12-02,5-multirow-gemv,microbench,fp_qmv_tc_multi M=1..8 W=16,nvcc sm_100a,n/a,5376x21504,kernel_time,41.1,us,flat in M (41.1 to 41.5)
+s5-mb2,2026-12-02,5-multirow-gemv,microbench,per-row stock-shaped kernel,nvcc sm_100a,n/a,21504x5376,kernel_time,431.9,us,M=2; reads the weights once per row
+s5-mb3,2026-12-02,5-multirow-gemv,microbench,fp_qmv_tc_single vs fp_qmv_tc_multi bit identity,nvcc sm_100a,n/a,both shapes,mismatching_outputs,0,count,4 rows; x with occasional 30x outliers
+s5-01,2026-12-02,5-multirow-gemv,model,MTP block 4 with stock multi-row (MLXCEL_FP_QMV_TC=0),test-fast,default,speculative_bench default prompt x 256,decode,53.1,tok/s,acceptance 59.3% mean accepted 1.78
+s5-02,2026-12-02,5-multirow-gemv,model,MTP block 4 with fp_qmv_tc_multi,test-fast,default,speculative_bench default prompt x 256,decode,78.8,tok/s,acceptance 61.3% mean accepted 1.84
+s5-03,2026-12-02,5-multirow-gemv,model,MTP block 2 with fp_qmv_tc_multi,test-fast,default,speculative_bench default prompt x 256,decode,75.3,tok/s,acceptance 83.3% mean accepted 0.83
+s5-04,2026-12-02,5-multirow-gemv,model,MTP block 3 with fp_qmv_tc_multi,test-fast,default,speculative_bench default prompt x 256,decode,79.6,tok/s,acceptance 67.6% mean accepted 1.35
+s5-05,2026-12-02,5-multirow-gemv,model,no drafter,test-fast,default,speculative_bench default prompt x 256,decode,89.1,tok/s,classic decode on the same prompt
+s5-p1,2026-12-02,5-multirow-gemv,model,MTP block 4 nsys (graphs off),test-fast,off,speculative_bench default prompt x 256,gpu_busy,68,percent,fp_qmv_tc_multi 38.5 us per call at M=4
+s5-v1,2026-12-02,5-multirow-gemv,model,current build sequential vs Step 2 sequential greedy,test-fast,default,8 prompts x 200 tokens,identical_sequences,8,of 8,
+s5-v2,2026-12-02,5-multirow-gemv,model,8 concurrent (batched) vs sequential greedy,test-fast,default,8 prompts x 200 tokens,identical_sequences,5,of 8,TC off arm: 7 of 8 (batched decode is not row-invariant in other ops)
