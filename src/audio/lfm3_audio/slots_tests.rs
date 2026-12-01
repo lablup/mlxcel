@@ -118,6 +118,7 @@ fn run(model: Scripted, ids: Vec<i32>, options: SlotOptions, take: usize) -> Vec
 
 #[test]
 fn audio_start_switches_to_speech_until_the_end_of_speech_frame() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = Scripted::new(vec![AUDIO, TEXT_END], vec![[5; 12], [AUDIO_EOS; 12]]);
     let slots = run(model, vec![1, 2, 3], SlotOptions::default(), 8);
     assert_eq!(slots[0], Slot::Text(AUDIO));
@@ -133,6 +134,7 @@ fn audio_start_switches_to_speech_until_the_end_of_speech_frame() {
 
 #[test]
 fn mixed_start_alternates_six_text_tokens_and_twelve_frames() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let frames: Vec<[i32; 12]> = (0..12).map(|i| [i; 12]).collect();
     let tokens = vec![MIXED, 50, 50, 50, 50, 50, 50];
     let model = Scripted::new(tokens, frames);
@@ -148,6 +150,7 @@ fn mixed_start_alternates_six_text_tokens_and_twelve_frames() {
 
 #[test]
 fn text_end_inside_interleaving_ends_only_the_text_half() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = Scripted::new(vec![TEXT_END], vec![[AUDIO_EOS; 12]]);
     let options = SlotOptions {
         mode: Some(SpeechMode::Interleaved),
@@ -160,6 +163,7 @@ fn text_end_inside_interleaving_ends_only_the_text_half() {
 
 #[test]
 fn an_end_of_speech_frame_as_the_first_frame_returns_to_text() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = Scripted::new(vec![TEXT_END], vec![[AUDIO_EOS; 12]]);
     let options = SlotOptions {
         mode: Some(SpeechMode::Audio),
@@ -172,6 +176,7 @@ fn an_end_of_speech_frame_as_the_first_frame_returns_to_text() {
 
 #[test]
 fn eos_ends_the_turn() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = Scripted::new(vec![EOS], vec![]);
     let slots = run(model, vec![1, 2, 3], SlotOptions::default(), 4);
     assert_eq!(slots, vec![Slot::Text(EOS)]);

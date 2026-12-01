@@ -299,6 +299,8 @@ const CPU_ONLY_AUDIO: &[&str] = &[
     "audio/gemma3n/xla.rs",
     "audio/inkling_dmel_tests.rs",
     "audio/inkling_processor_tests.rs",
+    "audio/lfm3_audio/config_tests.rs",
+    "audio/lfm3_audio/features_tests.rs",
     "audio/nemotron_h_nano_omni/feature_extractor.rs",
     "audio/phi4mm/config.rs",
     "audio/preprocessing_container.rs",

@@ -27,6 +27,7 @@ fn read_f32(array: &MlxArray) -> Vec<f32> {
 
 #[test]
 fn expand_audio_repeats_each_placeholder_by_its_clip_count() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let ids = [1, 77, 2, 77, 3];
     let expanded = expand_audio(&ids, 77, &[2, 3]).expect("expansion");
     assert_eq!(expanded, vec![1, 77, 77, 2, 77, 77, 77, 3]);
@@ -34,6 +35,7 @@ fn expand_audio_repeats_each_placeholder_by_its_clip_count() {
 
 #[test]
 fn expand_audio_names_both_counts_on_a_mismatch() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let error = expand_audio(&[1, 77, 2], 77, &[2, 3]).expect_err("count mismatch");
     assert!(error.contains("1"), "{error}");
     assert!(error.contains("2"), "{error}");
@@ -41,6 +43,7 @@ fn expand_audio_names_both_counts_on_a_mismatch() {
 
 #[test]
 fn merge_speech_scatters_features_onto_placeholder_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let embeddings =
         mlxcel_core::from_slice_f32(&[0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0], &[1, 4, 2]);
     let ids = mlxcel_core::from_slice_i32(&[1, 77, 2, 77], &[1, 4]);
@@ -52,6 +55,7 @@ fn merge_speech_scatters_features_onto_placeholder_rows() {
 
 #[test]
 fn merge_speech_with_no_placeholder_is_a_copy() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let embeddings = mlxcel_core::from_slice_f32(&[1.0, 2.0], &[1, 1, 2]);
     let ids = mlxcel_core::from_slice_i32(&[5], &[1, 1]);
     let merged = merge_speech(&embeddings, &ids, None, 77).expect("merge");
@@ -60,6 +64,7 @@ fn merge_speech_with_no_placeholder_is_a_copy() {
 
 #[test]
 fn append_eos_frame_adds_one_full_eos_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let codes = mlxcel_core::from_slice_i32(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], &[1, 12]);
     let extended = append_eos_frame(&codes, 2016, 12).expect("append");
     assert_eq!(mlxcel_core::array_shape(&extended), vec![2, 12]);
