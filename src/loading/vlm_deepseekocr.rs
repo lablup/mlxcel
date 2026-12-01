@@ -28,6 +28,9 @@ use crate::vision::encoders::deepseekocr_clip::{ClipConfig, ClipEncoder};
 use crate::vision::encoders::deepseekocr_qwen2::{Qwen2Resampler, Qwen2ResamplerConfig};
 use crate::vision::encoders::deepseekocr_sam::{SamConfig, SamEncoder};
 use crate::vision::processors::deepseekocr::DeepSeekOcrProcessor;
+use crate::vision::unlimited_ocr::UnlimitedOcrVlModel;
+use crate::vision::unlimited_ocr_dash::{DashParams, is_dash_config};
+use crate::vision::unlimited_ocr_dash_attention::DashRouter;
 use mlxcel_core::layers::UnifiedLinear;
 use mlxcel_core::weights::WeightMap;
 
@@ -235,20 +238,50 @@ fn unlimited_ocr_sliding_window(full_config: &serde_json::Value) -> i32 {
         .max(1)
 }
 
+/// Load a DASH router as dense parameters, preserving the checkpoint's
+/// projection dtype (the router performs its normalization in f32).
+fn load_dash_router(
+    weights: &WeightMap,
+    layer: usize,
+    index_dim: i32,
+    hidden_size: i32,
+    quant: (i32, i32),
+) -> Result<DashRouter> {
+    let load = |suffix: &str, shape: &[i32]| {
+        let key = format!("model.layers.{layer}.self_attn.dash_router.{suffix}");
+        vision::weights::load_dense_param(weights, &key, shape, Some(quant))
+            .map_err(anyhow::Error::msg)
+    };
+    let projection = [index_dim, hidden_size];
+    Ok(DashRouter {
+        q_proj: load("q_proj.weight", &projection)?,
+        k_proj: load("k_proj.weight", &projection)?,
+        q_norm: load("q_norm.weight", &[index_dim])?,
+        k_norm: load("k_norm.weight", &[index_dim])?,
+        head_cls: load("head_cls", &[index_dim])?,
+    })
+}
+
 /// Load `baidu/Unlimited-OCR`. The vision + text stack is the DeepSeek-OCR V1
 /// layout (SAM + CLIP + linear projector + DeepSeek MoE decoder) shipped under
 /// the same layout-B `model.*` prefixes, so it loads exactly like
 /// [`load_deepseekocr_vlm`]; the raw checkpoint stores MoE experts per-expert
 /// (`experts.{idx}`) rather than pre-stacked, which the DeepSeek `SwitchLinear`
 /// loader now folds in transparently. The Unlimited-OCR-specific steps are the
-/// processor's higher crop limit ([`DeepSeekOcrProcessor::unlimited_ocr`]) and
-/// wrapping the runtime with a ring sliding decode cache whose window comes from
-/// `language_config.sliding_window_size`.
+/// processor's higher crop limit and either a v1 ring sliding decode cache or
+/// v2 DASH attention with checkpoint-provided page coordinates and routers.
 pub(crate) fn load_unlimited_ocr_vlm(model_path: &Path) -> Result<LoadedModel> {
     let (_config_str, full_config) = read_sanitized_vlm_config(model_path)?;
 
-    let window = unlimited_ocr_sliding_window(&full_config);
     let args = deepseekocr_language_args(&full_config, "Unlimited-OCR")?;
+    let dash = if is_dash_config(&full_config) {
+        Some(
+            DashParams::from_config(&full_config, args.num_hidden_layers, args.head_dim())
+                .map_err(anyhow::Error::msg)?,
+        )
+    } else {
+        None
+    };
     let (gs, bits) = (args.group_size(), args.bits());
 
     let weights = remap_deepseekocr_weights(load_vlm_weights_common(model_path, None)?);
@@ -283,7 +316,10 @@ pub(crate) fn load_unlimited_ocr_vlm(model_path: &Path) -> Result<LoadedModel> {
         "Missing view_separator",
     )?;
 
-    let text_weights = strip_language_model_prefix(weights);
+    let mut text_weights = strip_language_model_prefix(weights);
+    if dash.is_some() {
+        text_weights.retain(|key, _| !key.contains(".self_attn.indexer."));
+    }
     let text_model = models::deepseek::DeepSeekModel::from_weights(&text_weights, &args)
         .map_err(|e| anyhow::anyhow!("Failed to load Unlimited-OCR text model: {}", e))?;
 
@@ -295,11 +331,29 @@ pub(crate) fn load_unlimited_ocr_vlm(model_path: &Path) -> Result<LoadedModel> {
         image_newline,
         view_separator,
         processor: DeepSeekOcrProcessor::unlimited_ocr(&full_config),
-        image_token_id: IMAGE_TOKEN_ID,
+        image_token_id: dash
+            .as_ref()
+            .map_or(IMAGE_TOKEN_ID, |params| params.image_token_id),
         eos_token_id: 1,
         n_embed: N_EMBED,
     };
-    let vlm = vision::unlimited_ocr::UnlimitedOcrVlModel::new(inner, window);
+    let vlm = match dash {
+        Some(params) => {
+            let routers = (0..args.num_hidden_layers)
+                .map(|layer| {
+                    load_dash_router(
+                        &text_weights,
+                        layer,
+                        params.index_dim,
+                        args.hidden_size as i32,
+                        (gs, bits),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            UnlimitedOcrVlModel::new_dash(inner, params, routers)
+        }
+        None => UnlimitedOcrVlModel::new(inner, unlimited_ocr_sliding_window(&full_config)),
+    };
     Ok(LoadedModel::UnlimitedOcrVLM(vlm))
 }
 

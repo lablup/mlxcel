@@ -128,6 +128,7 @@ impl DeepSeekOcrProcessor {
     pub fn unlimited_ocr(full_config: &serde_json::Value) -> Self {
         let page_layout = full_config
             .get("sparse_attention_config")
+            .or_else(|| full_config.pointer("/language_config/sparse_attention_config"))
             .and_then(|s| s.get("training_stage"))
             .and_then(|v| v.as_str())
             == Some("dash");
