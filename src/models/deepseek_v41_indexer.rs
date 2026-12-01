@@ -304,6 +304,12 @@ impl Indexer {
             scores = masked_fill_inf(&scores, mask);
         }
 
+        if self.index_topk < 0 {
+            // `index_topk == -1` means the sparse selection is disabled: the
+            // layer attends its window only.
+            let topk = mlxcel_core::zeros(&[b, l, 0], mlxcel_core::dtype::INT32);
+            return (topk, out_candidates);
+        }
         let k = self.index_topk.min(n).max(1);
         let order = mlxcel_core::argpartition(&mlxcel_core::negative(&scores), k - 1, -1);
         let chosen = mlxcel_core::utils::slice_axis(&order, -1, 0, k);
