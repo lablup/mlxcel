@@ -15,7 +15,6 @@ import atexit
 import logging
 import os
 import secrets
-import shutil
 import socket
 import stat
 import subprocess
@@ -27,6 +26,7 @@ from typing import Deque, List, Optional
 
 import httpx
 
+from ._provision import resolve_for_managed_mode
 from .errors import MlxcelServerError, MlxcelTimeoutError
 
 logger = logging.getLogger("mlxcel.server")
@@ -40,37 +40,6 @@ _MAX_SOCKET_PATH = 100
 _STDERR_TAIL_LINES = 50
 
 _IS_WINDOWS = sys.platform.startswith("win")
-
-
-def _find_binary(binary: Optional[str]) -> str:
-    """Resolve the ``mlxcel`` executable.
-
-    Order: explicit ``binary`` argument, then the ``MLXCEL_BIN`` environment
-    variable, then ``mlxcel`` on ``PATH``.
-
-    Raises:
-        MlxcelServerError: if no usable binary is found.
-    """
-    candidate = binary or os.environ.get("MLXCEL_BIN")
-    if candidate:
-        resolved = shutil.which(candidate) or (candidate if os.path.isfile(candidate) else None)
-        if resolved:
-            return resolved
-        raise MlxcelServerError(
-            f"mlxcel binary not found at {candidate!r}. "
-            "Pass binary=... or set MLXCEL_BIN to the built executable."
-        )
-
-    found = shutil.which("mlxcel")
-    if found:
-        return found
-
-    raise MlxcelServerError(
-        "Could not find the 'mlxcel' executable. Install it (e.g. via Homebrew: "
-        "'brew install lablup/tap/mlxcel'), build it from source with "
-        "'make release' and add target/release to PATH, pass binary=..., or set "
-        "the MLXCEL_BIN environment variable."
-    )
 
 
 def _free_tcp_port() -> int:
@@ -183,9 +152,11 @@ class ManagedServer:
         extra_args: Optional[List[str]] = None,
         startup_timeout: float = 600.0,
         shutdown_grace: float = 5.0,
+        auto_download: bool = True,
     ) -> None:
         self.model = model
         self._binary_arg = binary
+        self._auto_download = auto_download
         self.api_key = api_key
         self._ctx_size = ctx_size
         self._n_predict = n_predict
@@ -252,7 +223,7 @@ class ManagedServer:
         It is passed to the child through the ``LLAMA_API_KEY`` environment
         variable in :meth:`start` instead.
         """
-        binary = _find_binary(self._binary_arg)
+        binary = resolve_for_managed_mode(self._binary_arg, auto_download=self._auto_download)
         cmd: List[str] = [binary, "serve", "-m", self.model]
 
         if self.uds_path is not None:
