@@ -22,11 +22,16 @@
 // fast path already declines nvfp4 above, and `call_qmm_naive` / `call_qmv`
 // forward `global_scale` into each batch chunk.
 //
+// mlxcel also sends NVFP4 QuantizedMatmul calls with at least
+// MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS rows on compute capability 10.x to a
+// dequantize + cuBLASLt GEMM path (see the block after the M/N/K/B setup).
+//
 // Re-verify these call sites against qmm.h on the next pin bump; an overlay
 // that silently reverts an upstream change is how #830 / #831 happened.
 
 #include "mlx/backend/cuda/quantized/quantized.h"
 #include "mlx/backend/cuda/device.h"
+#include "mlx/backend/cuda/gemms/cublas_gemm.h"
 #include "mlx/backend/cuda/gemms/grouped_gemm.h"
 #include "mlx/backend/cuda/quantized/qmm/qmm.h"
 #include "mlx/backend/cuda/quantized/quantized_utils.h"
@@ -229,6 +234,54 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   int N = out.shape(-1);
   int K = x.shape(-1);
   int B = out.size() / M / N;
+
+  // [mlxcel] NVFP4 prefill on compute capability 10.x: dequantize the weight
+  // to the activation dtype once and run a cuBLASLt GEMM. qmm_sm80 is an
+  // Ampere-style mma.sync kernel that dequantizes inside its mainloop; on a
+  // B200 it ran Gemma 4 31B's 2048 x 21504 x 5376 MLP projection in 1.72 ms
+  // (about 275 TFLOPS). e2m1 times an e4m3 block scale is exact in bf16 and
+  // f16, so the GEMM sees the same weights qmm_sm80 multiplies. Applied from
+  // MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS input rows (default 64, 0 disables) to
+  // a 2D transposed weight without a global scale; smaller row counts keep the
+  // matrix-vector kernels.
+  {
+    static const int min_rows = [] {
+      const char* e = std::getenv("MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS");
+      if (!e || !*e) {
+        return 64;
+      }
+      return std::atoi(e);
+    }();
+    const int64_t rows = static_cast<int64_t>(x.size()) / K;
+    if (min_rows > 0 && rows >= min_rows && mode_ == QuantizationMode::Nvfp4 &&
+        inputs.size() == 3 && transpose_ && w.ndim() == 2 &&
+        (x.dtype() == bfloat16 || x.dtype() == float16) &&
+        out.dtype() == x.dtype() &&
+        encoder.device().compute_capability_major() == 10) {
+      array w_deq({N, K}, x.dtype(), nullptr, {});
+      w_deq.set_data(cu::malloc_async(w_deq.nbytes(), encoder));
+      encoder.add_temporary(w_deq);
+      fp_dequantize(
+          w, scales, w_deq, group_size_, bits_, std::nullopt, encoder, s);
+      out.set_data(cu::malloc_async(out.nbytes(), encoder));
+      CublasGemm gemm(
+          encoder.device(),
+          x.dtype(),
+          /* a_transposed = */ false,
+          rows,
+          K,
+          /* lda = */ K,
+          /* b_transposed = */ true,
+          K,
+          N,
+          /* ldb = */ K,
+          /* batch_count = */ 1,
+          /* a_batch_stride = */ 0,
+          /* b_batch_stride = */ 0);
+      gemm.run(encoder, out, x, w_deq, {1}, {0}, {0});
+      return;
+    }
+  }
 
   // [mlxcel #2690] Fold a batch that shares one 2D weight into rows.
   // Batched decode hands every projection x = [B, 1, K]; taken as B

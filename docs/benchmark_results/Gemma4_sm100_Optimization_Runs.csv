@@ -87,3 +87,11 @@ s5-05,2026-12-02,5-multirow-gemv,model,no drafter,test-fast,default,speculative_
 s5-p1,2026-12-02,5-multirow-gemv,model,MTP block 4 nsys (graphs off),test-fast,off,speculative_bench default prompt x 256,gpu_busy,68,percent,fp_qmv_tc_multi 38.5 us per call at M=4
 s5-v1,2026-12-02,5-multirow-gemv,model,current build sequential vs Step 2 sequential greedy,test-fast,default,8 prompts x 200 tokens,identical_sequences,8,of 8,
 s5-v2,2026-12-02,5-multirow-gemv,model,8 concurrent (batched) vs sequential greedy,test-fast,default,8 prompts x 200 tokens,identical_sequences,5,of 8,TC off arm: 7 of 8 (batched decode is not row-invariant in other ops)
+s5-mb4,2026-12-02,5-multirow-gemv,microbench,f16 hardware-unpack multi-row (per-row 2^e),nvcc sm_100a,n/a,21504x5376,kernel_time,31.52,us,M=4; bf16 multi 36.02; bit-identical to single-row; not integrated (M=8 slower and MTP is host bound)
+s5-mb4,2026-12-02,5-multirow-gemv,microbench,f16 hardware-unpack multi-row (per-row 2^e),nvcc sm_100a,n/a,5376x21504,kernel_time,38.78,us,M=4; bf16 multi 41.12
+s6-p1,2026-12-02,6-prefill-dequant-gemm,model,upstream qmm_sm80 prefill,test-fast,off,pp2048,qmm_sm80_kernel,1.724,ms/call,63% of prefill kernel time; about 275 TFLOPS
+s6-01,2026-12-02,6-prefill-dequant-gemm,model,MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS=0 (qmm_sm80),test-fast,default,pp512/tg32,prefill,2933.21,tok/s,
+s6-02,2026-12-02,6-prefill-dequant-gemm,model,dequant + cuBLASLt from 64 rows,test-fast,default,pp512/tg32,prefill,4535.94,tok/s,+55%
+s6-03,2026-12-02,6-prefill-dequant-gemm,model,MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS=0 (qmm_sm80),test-fast,default,pp2048/tg32,prefill,4429.72,tok/s,
+s6-04,2026-12-02,6-prefill-dequant-gemm,model,dequant + cuBLASLt from 64 rows,test-fast,default,pp2048/tg32,prefill,7660.94,tok/s,+73%
+s6-v1,2026-12-02,6-prefill-dequant-gemm,model,dequant GEMM from 2 rows vs qmm_sm80 greedy,test-fast,default,8 prompts x 200 tokens,identical_sequences,4,of 8,others first differ at tokens 117/150/154/167 on near-ties

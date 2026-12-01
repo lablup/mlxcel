@@ -155,7 +155,25 @@ MTP, `speculative_bench` default prompt, 256 tokens (classic decode on the same 
 
 MTP is still slower than classic decode on this host. A round at block 4 emits about 2.84 tokens and costs about 3.2 classic steps. nsys (graphs off) shows the GPU busy only 68% of the MTP window and the multi-row kernel at 38.5 us per call against 21 to 25 us for the single-row one. The next levers are a hardware-unpack (f16) multi-row kernel that keeps the bit identity, and the host time between drafter and verify launches.
 
+An f16 multi-row variant with the hardware unpack and a per-row power-of-two x scale is also bit-identical to the single-row kernel and is 10 to 15% faster at M = 2 to 4 (31.5 against 36.0 us for gate/up at M = 4) but slower at M = 8 (49.6 against 41.6 us for down). The MTP window is host bound, so that saves about 0.7 ms of a 36 ms round; it was not integrated.
+
 The multi-row kernel also serves small decode batches in `mlxcel-server`. Eight concurrent greedy requests match their sequential outputs for 5 of 8 prompts with it, and 7 of 8 without it (`MLXCEL_FP_QMV_TC=0`); batched decode was not row-invariant before this change either, since other batched ops (cuBLAS GEMMs at M = 8, batched attention) change the arithmetic, and the multi-row kernel is row-invariant by construction.
+
+## Step 6: NVFP4 prefill through dequantize + cuBLASLt
+
+nsys over a 2048-token prefill: `qmm_sm80_kernel` is 63% of the kernel time, 1.72 ms per 2048 x 21504 x 5376 projection, about 275 TFLOPS. It is the Ampere-generation `mma.sync` kernel with the dequantization inside its mainloop. The other large item is `ternary_g_nd` (11%, 233 us per call), left for later.
+
+For NVFP4 `QuantizedMatmul` calls with at least `MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS` input rows (default 64, 0 disables) on compute capability 10.x, the quantized overlay now dequantizes the weight to the activation dtype with MLX's own `fp_dequantize` into a temporary and runs a cuBLASLt GEMM. The weights the GEMM sees are exact (e2m1 times e4m3 is exact in bf16 and f16), so the numerics stay W4A16; only the fp32 accumulation order changes. A 2D transposed weight without a global scale is required, which is how the Gemma 4 sidecar layout arrives.
+
+| Workload | `qmm_sm80` | dequant + cuBLASLt |
+|----------|------------|--------------------|
+| pp512 prefill | 2933 tok/s | **4536 tok/s** (+55%) |
+| pp2048 prefill | 4430 tok/s | **7661 tok/s** (+73%) |
+| tg128 decode after pp512 | 82.56 tok/s | 82.58 tok/s |
+
+Validation: with the path forced from 2 rows (so the short validation prompts take it), greedy output through `mlxcel-server` matches the `qmm_sm80` arm for 4 of 8 prompts over 200 tokens; the other 4 first differ at tokens 117 to 167, each a near-tie (chosen-token logprob -0.625 to -0.75).
+
+The native FP4 tensor-core path (W4A4 through cuBLASLt block-scaled `qqmm`, with the checkpoint's `input_scale`) is the next step for prefill; the GEMM above runs on bf16 tensor cores, and B200's FP4 rate is about four times that.
 
 ## Build times on this host
 
@@ -181,7 +199,9 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | MTP: hardware-unpack multi-row kernel, host time between drafter and verify | open |
 | Small kernels around attention: RMSNorm (hidden and per-head), RoPE, elementwise; fusion candidates | open; needs a per-kernel view of the captured step |
 | bf16 attention GEMVs: q/k/v in one launch, small-N shapes at 4.1 to 4.7 TB/s | open |
+| NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt `qqmm`, using the checkpoint's `input_scale` | open; changes numerics |
+| Prefill `ternary_g_nd` (11% of a 2048-token prefill) | open |
 | Reduced-precision attention projections and `lm_head` (over half the decode bytes) | open; changes numerics |
 | Arch-specific builds (`100a`, `103a`); B300 compile check | partly done: `fp_qmv.cu` and `fp_quantize.cu` already get the arch-specific image |
 | Teacher-forced logit trace for Gemma 4 | open, separate defect: on the branch base the stock arm of `examples/logit_trace` scores mean NLL 10.6 (31B, `chain`) and 6.0 to 19 per position on `gemma-4-e4b-it-4bit` (generic arm, 512-token prefill), so every Gemma 4 trace is currently unusable; `reset_runtime_state` is called per chunk, so the cause is elsewhere |
