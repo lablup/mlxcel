@@ -120,6 +120,19 @@ A side observation that changes how to read profiles: with graphs on the step ta
 
 `cuda_graph_hazard_cleared_on` in `src/loading/mod.rs` now leaves capture on for Gemma 4 when the device reports compute capability 10.x (B200, B300); GB10 and every other or unknown capability keep the #688 default, and an explicit `MLX_USE_CUDA_GRAPHS` still wins either way. Result with no environment set: 80.33 tok/s decode, 2964 tok/s prefill (test-fast build).
 
+## Step 4: split short-KV decode attention across the GPU
+
+`kernel_sdpav_1pass` took about 27 us per sliding-window layer, 1.3 ms per token, to read roughly 10 MB of keys and values at a 640-token context. Its grid is one 1024-thread block per query head and row, 32 blocks for Gemma 4 31B on a 148-SM B200. Upstream switches to the 2-pass kernel (keys split over 32 more blocks) only above 1024 keys, which a 1024-token sliding window never reaches.
+
+The SDPA overlay now sends decode to the 2-pass kernel on compute capability 10.x when the 1-pass grid would be under 64 blocks and the KV length is at least `MLXCEL_SDPA_VECTOR_SPLIT_MIN_KL` (default 256; 0 restores upstream behaviour).
+
+| Arm | tg128 decode |
+|-----|--------------|
+| `MLXCEL_SDPA_VECTOR_SPLIT_MIN_KL=0` | 79.48 tok/s |
+| default (split from 256 keys) | **82.95 tok/s** (+4.4%) |
+
+The 2-pass kernel sums the softmax in a different order. With the split forced on from 16 keys (so the short validation prompts reach it), greedy output through `mlxcel-server` matches the 1-pass arm for 4 of 8 prompts; the other 4 first differ at tokens 20, 117, 119 and 150, each a near-tie (chosen-token logprob -0.625 to -1.0 in both arms).
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -139,9 +152,10 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 |------|-------|
 | Decode NVFP4 GEMV on tensor cores (W4A16 numerics) | done, Step 2 |
 | CUDA graph capture for Gemma 4 on compute capability 10.x | done, Step 3 |
-| Small kernels around attention: RMSNorm (hidden and per-head), RoPE, elementwise; fusion candidates | next; needs a per-kernel view of the captured step |
+| Decode attention on short KV (2-pass split) | done, Step 4 |
+| Small kernels around attention: RMSNorm (hidden and per-head), RoPE, elementwise; fusion candidates | open; needs a per-kernel view of the captured step |
 | bf16 attention GEMVs: q/k/v in one launch, small-N shapes at 4.1 to 4.7 TB/s | open |
 | Native NVFP4 (W4A4) prefill through cuBLASLt `qqmm`, using the checkpoint's `input_scale` | open; changes numerics |
 | Reduced-precision attention projections and `lm_head` (over half the decode bytes) | open; changes numerics |
 | Arch-specific builds (`100a`, `103a`); B300 compile check | partly done: `fp_qmv.cu` and `fp_quantize.cu` already get the arch-specific image |
-| Teacher-forced logit trace for Gemma 4 after #3643 | open (harness defect, separate issue) |
+| Teacher-forced logit trace for Gemma 4 | open, separate defect: on the branch base the stock arm of `examples/logit_trace` scores mean NLL 10.6 (31B, `chain`) and 6.0 to 19 per position on `gemma-4-e4b-it-4bit` (generic arm, 512-token prefill), so every Gemma 4 trace is currently unusable; `reset_runtime_state` is called per chunk, so the cause is elsewhere |

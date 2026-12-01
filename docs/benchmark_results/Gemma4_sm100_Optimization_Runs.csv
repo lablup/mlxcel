@@ -71,3 +71,7 @@ s3-01,2026-12-02,3-cuda-graphs,model,graphs default-on for Gemma 4 on CC 10.x,te
 s3-b1,2026-12-02,3-cuda-graphs,build,release incremental (CMakeLists + overlay change),release,n/a,cargo build --bin mlxcel-bench-decode,wall_time,1159,s,6.5 min on 8 cores (MLX C++/CUDA) then 12.5 min on 1 core (Rust fat LTO)
 s3-b2,2026-12-02,3-cuda-graphs,build,test-fast incremental (CMakeLists + overlay change),test-fast,n/a,cargo build --bin mlxcel-bench-decode,wall_time,579,s,7 min on 8 cores then 2.5 min on 1 core
 s3-b3,2026-12-02,3-cuda-graphs,build,test-fast incremental (Rust-only change),test-fast,n/a,cargo build --bin mlxcel-bench-decode,wall_time,108,s,
+s4-01,2026-12-02,4-sdpa-split,model,MLXCEL_SDPA_VECTOR_SPLIT_MIN_KL=0 (1-pass as upstream),test-fast,default,pp512/tg128,decode,79.48,tok/s,
+s4-02,2026-12-02,4-sdpa-split,model,2-pass for KV >= 256 on CC 10.x,test-fast,default,pp512/tg128,decode,82.95,tok/s,
+s4-v1,2026-12-02,4-sdpa-split,model,split from 16 keys vs off greedy,test-fast,default,8 prompts x 200 tokens,identical_sequences,4,of 8,others first differ at tokens 20/117/119/150 on near-ties (chosen logprob -0.625 to -1.0)
+s4-b1,2026-12-02,4-sdpa-split,build,test-fast incremental (one overlay .cu),test-fast,n/a,cargo build --bin mlxcel-bench-decode --bin mlxcel-server,wall_time,111,s,

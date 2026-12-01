@@ -17,6 +17,11 @@
 // natively (#4698), so the remaining local delta is 288, the kill switch and
 // the loud default.
 //
+//
+// Second mlxcel change: sdpa_vector_split_short_kv sends short-KV decode with
+// a small 1-pass grid to the 2-pass kernel on compute capability 10.x (see the
+// comment above it).
+//
 // Modified from upstream MLX bff10220 mlx/backend/cuda/scaled_dot_product_attention.cu
 
 // Required for using M_LOG2E in MSVC.
@@ -33,6 +38,7 @@
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 
+#include <cstdlib>
 #include <stdexcept> // mlxcel: std::runtime_error in the dispatch_headdim default
 #include <string> // mlxcel: std::to_string in the dispatch_headdim default
 
@@ -674,6 +680,36 @@ void sdpa_vector_2pass_fallback(
   });
 }
 
+// mlxcel: route short-KV decode to the 2-pass kernel when the 1-pass grid
+// (one 1024-thread block per query head and row) would leave most of the GPU
+// idle. Upstream splits the sequence only above 1024 keys, so every sliding
+// window layer of a 1024-window model runs the 1-pass kernel on B * H * qL
+// blocks: 32 blocks on a 148-SM B200 for Gemma 4 31B, about 27 us per layer at
+// a 640-token context. The 2-pass kernel splits the keys over 32 more blocks.
+// Applied on compute capability 10.x only, where it was measured;
+// MLXCEL_SDPA_VECTOR_SPLIT_MIN_KL sets the shortest KV length that splits
+// (default 256, 0 disables).
+bool sdpa_vector_split_short_kv(
+    cu::CommandEncoder& encoder,
+    const array& q,
+    int kL) {
+  static const int min_kl = [] {
+    const char* e = std::getenv("MLXCEL_SDPA_VECTOR_SPLIT_MIN_KL");
+    if (!e || !*e) {
+      return 256;
+    }
+    return std::atoi(e);
+  }();
+  if (min_kl <= 0 || kL < min_kl) {
+    return false;
+  }
+  if (encoder.device().compute_capability_major() != 10) {
+    return false;
+  }
+  int64_t grid = int64_t(q.shape(0)) * q.shape(1) * q.shape(2);
+  return grid < 64;
+}
+
 void sdpa_vector_fallback(
     const Stream& s,
     cu::CommandEncoder& encoder,
@@ -686,7 +722,7 @@ void sdpa_vector_fallback(
     const std::optional<array>& sinks) {
   int kL = k.shape(2);
 
-  if (kL > 1024) {
+  if (kL > 1024 || sdpa_vector_split_short_kv(encoder, q, kL)) {
     return sdpa_vector_2pass_fallback(
         s, encoder, q, k, v, scale, o, do_causal, sinks);
   } else {
