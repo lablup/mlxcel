@@ -106,7 +106,11 @@ impl MarkovHead {
     pub(super) fn fold(&mut self, lm_head: &UnifiedLinear) {
         let head = match lm_head {
             UnifiedLinear::Regular(linear) => ffi::copy(&linear.weight),
-            UnifiedLinear::Quantized { .. } => lm_head.dequantized_weight(),
+            // `dequantized_weight` applies the inverse rotation for a Hadamard
+            // plane, giving the effective dense matrix this fold needs.
+            UnifiedLinear::Quantized { .. } | UnifiedLinear::HadamardQuantized { .. } => {
+                lm_head.dequantized_weight()
+            }
         };
         let shape = ffi::array_shape(&head);
         let (vocab, hidden) = (shape[0], shape[1]);

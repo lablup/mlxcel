@@ -939,6 +939,21 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
             ModelType::Qwen35,
             ModelType::Qwen35VLM,
         ),
+        // Prism's Hadamard-rotated Qwen3.5 packs (Ternary Bonsai 2). The pack
+        // schema decides the layout: schema 1 is the text-only mlx-lm keying,
+        // schema 2 the mlx-vlm vision-language one. Without a schema, fall back
+        // to the same vision probe as a stock `qwen3_5`.
+        "prism_hadamard_qwen35" => match v.get("schema_version").and_then(|v| v.as_u64()) {
+            Some(1) => Ok(ModelType::Qwen35),
+            Some(2) => Ok(ModelType::Qwen35VLM),
+            _ => detect_text_or_vlm_by_weights(
+                v,
+                model_path,
+                probes,
+                ModelType::Qwen35,
+                ModelType::Qwen35VLM,
+            ),
+        },
         "qwen3_5_moe" => detect_text_or_vlm_by_weights(
             v,
             model_path,

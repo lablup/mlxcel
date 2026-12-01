@@ -1440,6 +1440,9 @@ fn check_projection(
     let shape = match layer {
         UnifiedLinear::Regular(linear) => mlxcel_core::array_shape(&linear.weight),
         UnifiedLinear::Quantized { weight, .. } => mlxcel_core::array_shape(&weight.weight),
+        // A rotated pack stores the same packed plane and forbids a bias, so the
+        // output width still comes from the packed weight's first axis.
+        UnifiedLinear::HadamardQuantized { weight, .. } => mlxcel_core::array_shape(&weight.weight),
     };
     let out = shape.first().copied();
     if !out.is_some_and(|width| dim_eq(width, out_features)) {
@@ -1458,6 +1461,9 @@ fn check_projection(
     let bias = match layer {
         UnifiedLinear::Regular(linear) => linear.bias.as_ref(),
         UnifiedLinear::Quantized { bias, .. } => bias.as_ref(),
+        // A `HadamardQuantized` plane never carries a bias; the loader rejects
+        // one, so there is nothing to length-check here.
+        UnifiedLinear::HadamardQuantized { .. } => None,
     };
     if let Some(bias) = bias {
         let bias_shape = mlxcel_core::array_shape(bias);

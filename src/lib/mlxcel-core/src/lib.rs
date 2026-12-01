@@ -4686,6 +4686,8 @@ pub mod native_env;
 #[path = "native_env_tests.rs"]
 mod native_env_tests;
 
+/// Signed blockwise Hadamard rotation for Prism `prism_hadamard_qwen35` packs.
+pub mod hadamard;
 pub mod layers;
 
 // Cache state machines shared by attention families.

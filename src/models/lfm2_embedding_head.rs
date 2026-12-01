@@ -123,6 +123,11 @@ pub(super) fn projection_widths(linear: &UnifiedLinear, prefix: &str) -> Result<
             bias.as_ref(),
             Some(weight),
         ),
+        // A rotated plane's packed width and scales describe the same logical
+        // shape; the rotation does not change the projection geometry.
+        UnifiedLinear::HadamardQuantized { weight, .. } => {
+            (mlxcel_core::array_shape(&weight.weight), None, Some(weight))
+        }
     };
     let [out_features, stored_in] = weight_shape[..] else {
         bail!("LFM2 ColBERT projection `{prefix}.weight` has shape {weight_shape:?}, not rank 2");

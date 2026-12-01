@@ -58,7 +58,9 @@ impl UnifiedLinear {
     pub(crate) fn dense_weight_dtype(&self) -> Option<i32> {
         match &self.0 {
             CoreUnifiedLinear::Regular(linear) => Some(mlxcel_core::array_dtype(&linear.weight)),
-            CoreUnifiedLinear::Quantized { .. } => None,
+            CoreUnifiedLinear::Quantized { .. } | CoreUnifiedLinear::HadamardQuantized { .. } => {
+                None
+            }
         }
     }
 }

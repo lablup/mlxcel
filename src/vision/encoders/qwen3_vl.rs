@@ -545,6 +545,12 @@ fn diagnostic_dense_linear_f32(
                 bias.as_deref(),
             )
         }
+        UnifiedLinear::HadamardQuantized { .. } => {
+            return Err(
+                "Qwen3-VL IREE host-dequant control does not support rotated Hadamard planes"
+                    .to_string(),
+            );
+        }
         UnifiedLinear::Regular(linear) => (
             mlxcel_core::astype(&linear.weight, mlxcel_core::dtype::FLOAT32),
             linear.bias.as_deref(),

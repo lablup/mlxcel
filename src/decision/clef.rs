@@ -391,6 +391,14 @@ impl ClefModel {
                 }
             }
             Some(UnifiedLinear::Regular(linear)) => mlxcel_core::take(&linear.weight, &index, 0),
+            // A rotated head's rows are only meaningful after the inverse
+            // rotation, which this row gather does not apply. Refuse rather
+            // than return rows in the rotated basis.
+            Some(UnifiedLinear::HadamardQuantized { .. }) => {
+                return Err(internal(
+                    "clef: a Prism Hadamard rotated lm_head is not supported",
+                ));
+            }
             None => text.embed_tokens.forward(&index),
         };
         Ok(span_means(&embeddings, &spans, dtype::FLOAT32))

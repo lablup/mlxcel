@@ -941,6 +941,11 @@ impl MoEBlock {
             UnifiedLinear::Quantized { weight, bias } => {
                 (&mut weight.scales, weight.biases.as_mut(), bias.as_mut())
             }
+            // A Hadamard plane carries no bias; its sidecars widen the same
+            // way as a plain quantized one.
+            UnifiedLinear::HadamardQuantized { weight, .. } => {
+                (&mut weight.scales, weight.biases.as_mut(), None)
+            }
         };
         for operand in [Some(weight), group_bias, bias].into_iter().flatten() {
             if mlxcel_core::array_dtype(operand) == mlxcel_core::dtype::BFLOAT16 {

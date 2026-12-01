@@ -1045,6 +1045,30 @@ fn load_qwen3_5_vlm_with_variant(
     models::merge_modelopt_nvfp4_quantization(&mut text_config_val, &full_config, Some(model_path))
         .map_err(|error| anyhow::anyhow!("{error}"))?;
 
+    // A Prism Hadamard pack declares its rotated-module manifest at the top
+    // level. Parse and validate it before the text config so the pack's tied
+    // output is reflected in the parsed config; the staged scope then covers
+    // exactly the text model construction below.
+    let hadamard = mlxcel_core::hadamard::manifest_from_config(&full_config)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    if hadamard.is_some() {
+        let tied_output = full_config
+            .get("tied_output")
+            .and_then(|value| value.as_bool())
+            == Some(true);
+        let object = super::require_object_mut(&mut text_config_val, "Qwen3.5 text_config")?;
+        if tied_output {
+            object.insert(
+                "tie_word_embeddings".to_string(),
+                serde_json::Value::Bool(true),
+            );
+        } else if !object.contains_key("tie_word_embeddings")
+            && let Some(tie) = full_config.get("tie_word_embeddings")
+        {
+            object.insert("tie_word_embeddings".to_string(), tie.clone());
+        }
+    }
+
     let text_config: models::qwen3_5::Qwen35Config = serde_json::from_value(text_config_val)
         .map_err(|e| anyhow::anyhow!("Failed to parse Qwen3.5 text config: {}", e))?;
     text_config.validate_supported()?;
@@ -1053,8 +1077,12 @@ fn load_qwen3_5_vlm_with_variant(
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     models::sanitize_tied_embeddings(&mut text_weights, &full_config);
 
-    let mut text_model = models::Qwen35Model::from_weights(&text_weights, &text_config)
-        .map_err(|e| anyhow::anyhow!("Failed to load Qwen3.5 text model: {}", e))?;
+    let mut text_model = models::Qwen35Model::from_weights_with_hadamard(
+        &text_weights,
+        &text_config,
+        hadamard.as_ref(),
+    )
+    .map_err(|e| anyhow::anyhow!("Failed to load Qwen3.5 text model: {}", e))?;
 
     let mrope_section = text_config
         .rope_parameters

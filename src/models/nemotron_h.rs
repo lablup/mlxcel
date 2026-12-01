@@ -1167,7 +1167,8 @@ trait QuantizedWeightPtrs {
 impl QuantizedWeightPtrs for UnifiedLinear {
     fn weight_ptr(&self) -> *const MlxArray {
         match self {
-            UnifiedLinear::Quantized { weight, .. } => {
+            UnifiedLinear::Quantized { weight, .. }
+            | UnifiedLinear::HadamardQuantized { weight, .. } => {
                 weight.weight.as_ref().unwrap() as *const MlxArray
             }
             UnifiedLinear::Regular(l) => l.weight.as_ref().unwrap() as *const MlxArray,
@@ -1175,7 +1176,8 @@ impl QuantizedWeightPtrs for UnifiedLinear {
     }
     fn scales_ptr(&self) -> *const MlxArray {
         match self {
-            UnifiedLinear::Quantized { weight, .. } => {
+            UnifiedLinear::Quantized { weight, .. }
+            | UnifiedLinear::HadamardQuantized { weight, .. } => {
                 weight.scales.as_ref().unwrap() as *const MlxArray
             }
             _ => std::ptr::null(),
@@ -1183,7 +1185,8 @@ impl QuantizedWeightPtrs for UnifiedLinear {
     }
     fn biases_ptr(&self) -> *const MlxArray {
         match self {
-            UnifiedLinear::Quantized { weight, .. } => weight.biases_ptr(),
+            UnifiedLinear::Quantized { weight, .. }
+            | UnifiedLinear::HadamardQuantized { weight, .. } => weight.biases_ptr(),
             _ => std::ptr::null(),
         }
     }
@@ -1197,13 +1200,15 @@ trait QuantConfigAccessors {
 impl QuantConfigAccessors for UnifiedLinear {
     fn group_size(&self) -> i32 {
         match self {
-            UnifiedLinear::Quantized { weight, .. } => weight.group_size,
+            UnifiedLinear::Quantized { weight, .. }
+            | UnifiedLinear::HadamardQuantized { weight, .. } => weight.group_size,
             _ => 64,
         }
     }
     fn bits(&self) -> i32 {
         match self {
-            UnifiedLinear::Quantized { weight, .. } => weight.bits,
+            UnifiedLinear::Quantized { weight, .. }
+            | UnifiedLinear::HadamardQuantized { weight, .. } => weight.bits,
             _ => 4,
         }
     }
@@ -1641,7 +1646,10 @@ impl NemotronHModel {
     /// Loaded normalized dimensions for single-slot request admission.
     pub(crate) fn request_memory_config(&self) -> (&NemotronHConfig, u64) {
         let dtype = match &self.embeddings {
-            UnifiedEmbedding::Quantized(e) => mlxcel_core::array_dtype(&e.scales),
+            UnifiedEmbedding::Quantized(e)
+            | UnifiedEmbedding::HadamardQuantized { table: e, .. } => {
+                mlxcel_core::array_dtype(&e.scales)
+            }
             UnifiedEmbedding::Regular(e) => mlxcel_core::array_dtype(&e.weight),
         };
         let bytes = if dtype == mlxcel_core::dtype::FLOAT16 || dtype == mlxcel_core::dtype::BFLOAT16
@@ -2832,7 +2840,8 @@ impl NemotronHModel {
 
         // ---- embedding & lm_head pointers ----
         let (emb_w, emb_s, emb_b) = match &self.embeddings {
-            UnifiedEmbedding::Quantized(q) => (
+            UnifiedEmbedding::Quantized(q)
+            | UnifiedEmbedding::HadamardQuantized { table: q, .. } => (
                 q.weight.as_ref().unwrap() as *const MlxArray,
                 q.scales.as_ref().unwrap() as *const MlxArray,
                 q.biases
