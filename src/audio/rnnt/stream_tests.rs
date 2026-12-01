@@ -28,6 +28,7 @@ fn frame(t: i32) -> UniquePtr<MlxArray> {
 
 #[test]
 fn rnnt_stream_delta_rule() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_eq!(transcript_delta("", "hi"), "hi");
     assert_eq!(transcript_delta("hi", "hi there"), " there");
     // A revised prefix yields the whole text.
@@ -37,6 +38,7 @@ fn rnnt_stream_delta_rule() {
 
 #[test]
 fn rnnt_stream_accumulates_trimmed_text_and_deltas() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Logits always favour "▁hi": every frame emits `max_symbols` tokens.
     let dec = decoder(&[0.0, 10.0, 0.0, 0.0, 0.0, 0.0]);
     let vocab = vocabulary();
@@ -55,6 +57,7 @@ fn rnnt_stream_accumulates_trimmed_text_and_deltas() {
 
 #[test]
 fn rnnt_stream_special_tokens_advance_state_without_update() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A language tag is special: it advances the decoder but not the text.
     let dec = decoder(&[0.0, 0.0, 0.0, 10.0, 0.0, 0.0]);
     let vocab = vocabulary();

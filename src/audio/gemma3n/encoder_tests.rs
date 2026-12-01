@@ -181,6 +181,7 @@ fn tiny_weights() -> WeightMap {
 
 #[test]
 fn default_local_attention_contract_rejects_global_substitution() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = Gemma3nAudioConfig::default();
     assert_eq!(config.conf_attention_chunk_size, 12);
     assert_eq!(config.max_past_horizon(), 12);
@@ -200,6 +201,7 @@ fn default_local_attention_contract_rejects_global_substitution() {
 
 #[test]
 fn invalid_sscp_config_is_rejected_before_loading_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut config = Gemma3nAudioConfig::default();
     config.sscp_conv_channel_size.pop();
     assert!(config.validate().is_err());
@@ -212,6 +214,7 @@ fn invalid_sscp_config_is_rejected_before_loading_weights() {
 
 #[test]
 fn cumulative_group_norm_does_not_collapse_to_ordinary_group_norm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let norm = CumulativeGroupNorm {
         weight: mlxcel_core::from_slice_f32(&[1.0, 2.0], &[2]),
         eps: 0.0,
@@ -226,6 +229,7 @@ fn cumulative_group_norm_does_not_collapse_to_ordinary_group_norm() {
 
 #[test]
 fn sscp_casts_processor_features_to_checkpoint_convolution_dtype() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let block = SscpConvBlock {
         conv_weight: mlxcel_core::astype(
             &mlxcel_core::full_f32(&[2, 3, 3, 1], 0.01, mlxcel_core::dtype::FLOAT32),
@@ -249,6 +253,7 @@ fn sscp_casts_processor_features_to_checkpoint_convolution_dtype() {
 
 #[test]
 fn tiny_encoder_exercises_sscp_conformer_reduction_and_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let encoder =
         Gemma3nAudioEncoder::from_weights(&tiny_weights(), "audio", &tiny_config(), 64, 4).unwrap();
     let mel = mlxcel_core::from_slice_f32(
@@ -267,6 +272,7 @@ fn tiny_encoder_exercises_sscp_conformer_reduction_and_mask() {
 
 #[test]
 fn malformed_checkpoint_conv_shape_is_rejected() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = tiny_weights();
     weights.insert(
         "audio.subsample_conv_projection.conv_0.conv.weight".into(),
@@ -280,6 +286,7 @@ fn malformed_checkpoint_conv_shape_is_rejected() {
 
 #[test]
 fn malformed_checkpoint_projection_shape_is_rejected() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = tiny_weights();
     weights.insert(
         "audio.conformer.0.ffw_layer_start.ffw_layer_1.weight".into(),

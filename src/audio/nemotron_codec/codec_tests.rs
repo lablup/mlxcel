@@ -187,6 +187,7 @@ fn max_abs(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn default_config_matches_checkpoint() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let cfg: CodecConfig = serde_json::from_str(r#"{"latent_dim": 512}"#).unwrap();
     assert_eq!(cfg, CodecConfig::default());
     assert_eq!(cfg.waveform_to_token_ratio(), 1764);
@@ -202,6 +203,7 @@ fn default_config_matches_checkpoint() {
 
 #[test]
 fn encode_decode_shapes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let codec = small_codec();
     let ratio = codec.waveform_to_token_ratio();
     assert_eq!(ratio, 24);
@@ -228,6 +230,7 @@ fn encode_decode_shapes() {
 
 #[test]
 fn layout_gate_is_idempotent() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let cfg = small_config();
     let torch = torch_weights(&cfg, "c");
     let mlx = to_mlx_layout(&cfg, &torch);
@@ -250,6 +253,7 @@ fn layout_gate_is_idempotent() {
 
 #[test]
 fn decode_step_stream_matches_full_decode_after_delay() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let codec = small_codec();
     let (ratio, delay) = (
         codec.waveform_to_token_ratio(),
@@ -285,6 +289,7 @@ fn decode_step_stream_matches_full_decode_after_delay() {
 
 #[test]
 fn stft_istft_round_trip() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let n = 96usize;
     let data: Vec<f32> = (0..n).map(|i| 0.8 * (i as f32 * 0.21).sin()).collect();
     let x = mlxcel_core::from_slice_f32(&data, &[1, n as i32]);
@@ -298,6 +303,7 @@ fn stft_istft_round_trip() {
 
 #[test]
 fn invalid_codes_are_rejected() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let codec = small_codec();
     let over = mlxcel_core::from_slice_i32(&[0, 1, 8], &[1, 3, 1]);
     assert!(codec.decode(&over).is_err());
@@ -309,6 +315,7 @@ fn invalid_codes_are_rejected() {
 
 #[test]
 fn cache_update_semantics() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut cache = CausalConv1dCache::new();
     let x = mlxcel_core::from_slice_f32(&[1.0, 2.0, 3.0], &[1, 3, 1]);
     let padded = cache.update(&x, CacheKey::Block(0), 2, false).unwrap();
@@ -327,6 +334,7 @@ fn cache_update_semantics() {
 /// expression; half-precision inputs within a couple of rounding steps.
 #[test]
 fn folded_codec_gelu_stays_within_rounding_of_the_weak_scalar_form() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use super::layers::{CODEC_GELU, scalar_like};
     let weak_scalar_gelu = |x: &MlxArray| {
         let scaled = mlxcel_core::divide(x, &scalar_like(std::f32::consts::SQRT_2, x));
