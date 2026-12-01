@@ -6,7 +6,11 @@
 
 The red-square image is the OCR criterion of issue #3208: the model must read
 "CODE 5739". The blue-circle image is the second image of the multi-image
-prompt check.
+prompt check. ``code.png`` is the input of the mlx-vlm parity references
+written by ``generate_reference.py``; its 512x256 size is a multiple of 32, so
+the processor does not resize it. It is drawn with DejaVu Sans Bold and is
+byte-identical with Pillow 10.2 and DejaVu 2.37. If the bytes change, rerun
+``generate_reference.py`` so the references match the new image.
 """
 from pathlib import Path
 
@@ -35,6 +39,13 @@ def main() -> None:
     draw.ellipse([30, 40, 170, 180], fill=(20, 60, 220))
     draw.text((200, 95), "BLUE 1142", fill=(0, 0, 0), font=f)
     blue.save(HERE / "blue_circle_code_1142.png")
+
+    code = Image.new("RGB", (512, 256), "white")
+    draw = ImageDraw.Draw(code)
+    draw.rectangle([20, 83, 110, 173], fill=(255, 0, 0))
+    bold = ImageFont.truetype("DejaVuSans-Bold.ttf", 55)
+    draw.text((129, 94), "CODE 5739", fill=(0, 0, 0), font=bold)
+    code.save(HERE / "code.png")
 
 
 if __name__ == "__main__":

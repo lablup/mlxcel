@@ -220,6 +220,13 @@ fn parse_video_config(processor: Option<&Value>) -> vision::processors::lfm3_vl:
 /// Load an LFM3-VL VLM (linear-patchifier vision tower + LayerNorm/GELU
 /// projector + LFM3 hybrid text backbone).
 pub(crate) fn load_lfm3_vl(model_path: &Path) -> Result<LoadedModel> {
+    load_lfm3_vl_with(model_path, || load_vlm_weights_common(model_path, None))
+}
+
+fn load_lfm3_vl_with(
+    model_path: &Path,
+    load_weights: impl FnOnce() -> Result<mlxcel_core::weights::WeightMap>,
+) -> Result<LoadedModel> {
     let (config_str, full_config) = read_sanitized_vlm_config(model_path)?;
     if is_lfm3_d1_config(&full_config) {
         bail!(
@@ -266,7 +273,7 @@ pub(crate) fn load_lfm3_vl(model_path: &Path) -> Result<LoadedModel> {
     let text_args: models::lfm3::Lfm3Args = serde_json::from_value(text_config_value)
         .map_err(|e| anyhow::anyhow!("Failed to parse LFM3-VL text_config: {e}"))?;
 
-    let mut weights = load_vlm_weights_common(model_path, None)?;
+    let mut weights = load_weights()?;
     let hw = mlxcel_core::hardware::get_hardware();
     if hw.is_apple_silicon() {
         let had_bf16 = models::convert_bf16_weights_with_keep(&mut weights, |key| {

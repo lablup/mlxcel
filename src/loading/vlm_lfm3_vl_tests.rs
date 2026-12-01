@@ -20,7 +20,15 @@ use mlxcel_core::weights::WeightMap;
 use serde_json::json;
 
 use super::*;
-use crate::models::embedding_test_support::mlx_test_guard;
+use crate::models::embedding_test_support::{ids_array, local_checkpoint, mlx_test_guard, to_vec};
+use crate::multimodal::lfm3_vl_prompt::{expand_lfm3_vl_image_tokens, expand_lfm3_vl_video_tokens};
+use crate::multimodal::video::SampledVideo;
+use crate::tokenizer::MlxcelTokenizer;
+use crate::vision::lfm3_vl::Lfm3VlPixels;
+use crate::vision::processors::lfm3_vl::group_seconds;
+use image::{DynamicImage, Rgb, RgbImage};
+use mlxcel_core as mx;
+use mx::generate::LanguageModel;
 
 fn tensor(shape: &[i32]) -> mlxcel_core::UniquePtr<mlxcel_core::MlxArray> {
     let count = shape.iter().product::<i32>().max(1) as usize;
@@ -161,4 +169,246 @@ fn d1_architectures_and_auto_map_are_detected() {
         "auto_map": {"AutoModel": "modeling_lfm3_vl.Lfm3VlModel"}
     });
     assert!(!is_lfm3_d1_config(&generator));
+}
+
+fn fixture(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/lfm3_vl")
+        .join(name)
+}
+
+fn reference_video() -> SampledVideo {
+    let frames = (0..8)
+        .map(|i| {
+            DynamicImage::ImageRgb8(RgbImage::from_fn(96, 64, |x, y| {
+                Rgb([
+                    (x * 2 + 13 * i) as u8,
+                    (y * 3 + i) as u8,
+                    (x + y + i * 17) as u8,
+                ])
+            }))
+        })
+        .collect();
+    SampledVideo {
+        frames,
+        frame_indices: (0..8).collect(),
+        source_fps: 2.,
+        total_frames: 8,
+    }
+}
+
+fn assert_close(label: &str, actual: &mx::MlxArray, expected: &mx::MlxArray, logits: bool) {
+    let (actual, expected) = (to_vec(actual), to_vec(expected));
+    assert_eq!(actual.len(), expected.len());
+    assert!(actual.iter().all(|v| v.is_finite()));
+    let scale = expected.iter().map(|v| v.abs()).fold(0., f32::max);
+    let max_abs = actual
+        .iter()
+        .zip(&expected)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0., f32::max);
+    let error = max_abs / scale;
+    eprintln!(
+        "{label}: {} values, max abs diff={max_abs}, relative L-infinity error={error}",
+        actual.len()
+    );
+    assert!(error < 1e-4, "{label}: {error}");
+    if logits {
+        let top = |values: &[f32]| {
+            let mut ids: Vec<_> = (0..values.len()).collect();
+            ids.sort_unstable_by(|&a, &b| values[b].total_cmp(&values[a]).then(a.cmp(&b)));
+            ids.truncate(20);
+            ids
+        };
+        assert_eq!(top(&actual), top(&expected), "{label} top 20");
+    }
+}
+
+fn prompts() -> Value {
+    serde_json::from_slice(&std::fs::read(fixture("prompts.json")).unwrap()).unwrap()
+}
+
+fn encode(tokenizer: &MlxcelTokenizer, text: &str) -> Result<Vec<i32>> {
+    Ok(tokenizer
+        .encode(text, false)?
+        .into_iter()
+        .map(|id| id as i32)
+        .collect())
+}
+
+fn image_prompt(
+    model: &vision::Lfm3VlModel,
+    tokenizer: &MlxcelTokenizer,
+    record: &Value,
+    image: &DynamicImage,
+) -> (Vec<i32>, Lfm3VlPixels) {
+    let mut ids = encode(tokenizer, record["rendered"].as_str().unwrap()).unwrap();
+    let (pixel_values, grid_thw) = model
+        .processor
+        .preprocess_images(std::slice::from_ref(image))
+        .unwrap();
+    expand_lfm3_vl_image_tokens(
+        &mut ids,
+        model.image_token_id,
+        &grid_thw,
+        model.spatial_merge_size,
+    )
+    .unwrap();
+    (
+        ids,
+        Lfm3VlPixels {
+            pixel_values,
+            grid_thw,
+        },
+    )
+}
+
+fn video_prompt(
+    model: &vision::Lfm3VlModel,
+    tokenizer: &MlxcelTokenizer,
+    record: &Value,
+    video: SampledVideo,
+) -> (Vec<i32>, Lfm3VlPixels) {
+    let mut ids = encode(tokenizer, record["rendered"].as_str().unwrap()).unwrap();
+    let seconds = group_seconds(
+        &video.frame_indices,
+        video.source_fps,
+        model.processor.temporal_patch_size(),
+    );
+    let (pixel_values, grid_thw) = model.processor.preprocess_videos(&[video.frames]).unwrap();
+    expand_lfm3_vl_video_tokens(
+        &mut ids,
+        model.video_token_id,
+        model.vision_start_token_id,
+        model.vision_end_token_id,
+        model.spatial_merge_size,
+        &grid_thw,
+        &[seconds],
+        |s| encode(tokenizer, s),
+    )
+    .unwrap();
+    (
+        ids,
+        Lfm3VlPixels {
+            pixel_values,
+            grid_thw,
+        },
+    )
+}
+
+#[test]
+#[ignore = "requires the original LiquidAI/LFM3-VL-2B checkpoint"]
+fn real_f32_image_and_video() {
+    let _guard = mlx_test_guard();
+    let dir = local_checkpoint("LiquidAI/LFM3-VL-2B").unwrap();
+    let LoadedModel::Lfm3VL(model) = load_lfm3_vl_with(&dir, || {
+        let mut weights = mx::weights::load_weights_from_dir(&dir).map_err(anyhow::Error::msg)?;
+        for value in weights.values_mut() {
+            *value = mx::astype(value, mx::dtype::FLOAT32);
+        }
+        Ok(weights)
+    })
+    .unwrap() else {
+        panic!("expected LFM3-VL");
+    };
+    let tokenizer = crate::tokenizer::load_tokenizer(&dir).unwrap();
+    let refs = mx::weights::load_safetensors(fixture("reference.safetensors")).unwrap();
+    let prompts = prompts();
+    let image = image::open(fixture("code.png")).unwrap();
+    for (kind, (ids, pixels)) in [
+        (
+            "image",
+            image_prompt(&model, &tokenizer, &prompts["image"], &image),
+        ),
+        (
+            "video",
+            video_prompt(&model, &tokenizer, &prompts["video"], reference_video()),
+        ),
+    ] {
+        assert_eq!(
+            ids,
+            serde_json::from_value::<Vec<i32>>(prompts[kind]["ids"].clone()).unwrap()
+        );
+        assert_eq!(
+            pixels.grid_thw,
+            serde_json::from_value::<Vec<(i32, i32, i32)>>(prompts[kind]["grid"].clone()).unwrap()
+        );
+        let tower = model
+            .vision_tower
+            .forward(&pixels.pixel_values, &pixels.grid_thw)
+            .unwrap();
+        let projected = model.projector.forward(&tower).unwrap();
+        for (part, actual) in [("tower", tower), ("projector", projected)] {
+            let key = format!("{kind}.{part}");
+            assert_close(&key, &actual, &refs[&key], false);
+        }
+        let input = ids_array(&ids, 1, ids.len() as i32);
+        let merged = model
+            .get_input_embeddings(
+                &input,
+                (kind == "image").then_some(&pixels),
+                (kind == "video").then_some(&pixels),
+            )
+            .unwrap();
+        let mut caches = model.make_caches();
+        let row = model
+            .last_row_logits(
+                &input,
+                Some(&merged.inputs_embeds),
+                None,
+                &mut caches,
+                None,
+                ids.len() - 1,
+            )
+            .unwrap();
+        let key = format!("{kind}.logits");
+        assert_close(&key, &row, &refs[&key], true);
+        model.text_model.reset_runtime_state();
+    }
+}
+
+#[test]
+#[ignore = "requires LiquidAI/LFM3-VL-2B-MLX-8bit"]
+fn real_eight_bit_greedy() {
+    let _guard = mlx_test_guard();
+    let dir = local_checkpoint("LiquidAI/LFM3-VL-2B-MLX-8bit").unwrap();
+    let LoadedModel::Lfm3VL(model) = load_lfm3_vl(&dir).unwrap() else {
+        panic!("expected LFM3-VL");
+    };
+    let tokenizer = crate::tokenizer::load_tokenizer(&dir).unwrap();
+    let image = image::open(fixture("code.png")).unwrap();
+    let prompts = prompts();
+    let record = &prompts["image"];
+    for record in [record, &record["direct"]] {
+        let (tokens, pixels) = image_prompt(&model, &tokenizer, record, &image);
+        assert_eq!(
+            tokens,
+            serde_json::from_value::<Vec<i32>>(record["ids"].clone()).unwrap()
+        );
+        let mut ids = ids_array(&tokens, 1, tokens.len() as i32);
+        let merged = model
+            .get_input_embeddings(&ids, Some(&pixels), None)
+            .unwrap();
+        let mut caches = model.make_caches();
+        let mut greedy = Vec::new();
+        for step in 0..32 {
+            let emb = (step == 0).then_some(merged.inputs_embeds.as_ref().unwrap());
+            let pos = if step == 0 { tokens.len() - 1 } else { 0 };
+            let row = model
+                .last_row_logits(&ids, emb, None, &mut caches, None, pos)
+                .unwrap();
+            let next = mx::item_i32(&mx::argmax(&row, -1, false));
+            greedy.push(next);
+            if model.eos_token_ids().contains(&next) {
+                break;
+            }
+            ids = ids_array(&[next], 1, 1);
+        }
+        assert_eq!(
+            greedy,
+            serde_json::from_value::<Vec<i32>>(record["greedy"].clone()).unwrap()
+        );
+        eprintln!("matched greedy trace: {} model steps", greedy.len());
+        model.text_model.reset_runtime_state();
+    }
 }
