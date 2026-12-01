@@ -165,6 +165,7 @@ const EXPECTED_DELEGATING: &[&str] = &[
     "Gemma3nVLModel@src/vision/gemma3n_vl.rs",
     "GlmMoeDsaModel@src/models/glm_moe_dsa.rs",
     "GotOcrVlModel@src/vision/got_ocr.rs",
+    "GraniteDoclingVlModel@src/vision/granite_docling.rs",
     "GraniteVisionVLModel@src/vision/granite_vision.rs",
     "Idefics2Model@src/vision/idefics2.rs",
     "Inkling2VlModel@src/vision/inkling2_vl.rs",

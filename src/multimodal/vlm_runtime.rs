@@ -334,6 +334,10 @@ pub enum VlmPreparationSummary {
         image_blocks: usize,
         total_image_tokens: usize,
     },
+    GraniteDocling {
+        image_blocks: usize,
+        total_image_tokens: usize,
+    },
     /// SmolVLM expanded each `<image>` placeholder into a
     /// `<fake> <global-img> <image> * (num_image_token * tiles) <fake>` block.
     SmolVLM {
@@ -2396,6 +2400,47 @@ where
             let inputs = mllama.processor.process(images);
             mllama.prepare_cross_attention_states(&inputs);
             Ok(None)
+        }
+        VlmRuntimeRef::GraniteDocling(model) => {
+            use crate::multimodal::granite_docling_prompt::{check_placeholders, expand_pages};
+            check_placeholders(prompt, images.len())?;
+            let (pages, grids): (Vec<_>, Vec<_>) = images
+                .iter()
+                .map(|image| model.processor.preprocess(image))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .unzip();
+            let tokens_per_tile = model.processor.image_seq_len;
+            let expanded = expand_pages(prompt, &grids, tokens_per_tile)?;
+            // Preserve the caller's BOS policy when re-tokenizing the full
+            // rendered text, including BPE joins across the image boundary.
+            let add_special = encode(prompt, false) != *prompt_tokens;
+            let ids = encode(&expanded, add_special);
+            ensure_image_token_feature_cardinality(
+                "Granite Docling",
+                &ids,
+                model.image_token_id,
+                grids.iter().map(|grid| grid.tile_count()),
+                tokens_per_tile,
+            )?;
+            let embeddings = model
+                .get_input_embeddings_with_cache(
+                    &prompt_ids_array(&ids),
+                    &pages,
+                    active_caches.map(|c| &c.deepstack),
+                )
+                .map_err(anyhow::Error::msg)?;
+            *prompt_tokens = ids;
+            Ok(Some(PreparedVlmEmbeddings {
+                embeddings,
+                preparation: Some(VlmPreparationSummary::GraniteDocling {
+                    image_blocks: pages.len(),
+                    total_image_tokens: grids
+                        .iter()
+                        .map(|grid| grid.tile_count() * tokens_per_tile)
+                        .sum(),
+                }),
+            }))
         }
         VlmRuntimeRef::SmolVLM(smolvlm) => {
             // Each image becomes `tiles` square tiles (a single global tile when

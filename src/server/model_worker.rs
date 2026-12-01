@@ -1778,6 +1778,9 @@ pub(crate) fn prepare_request_vlm_embeddings(
         if !has_media {
             model.validate_image_placeholders(prompt, 0)?;
             match model {
+                LoadedModel::GraniteDoclingVLM(_) => {
+                    crate::multimodal::granite_docling_prompt::check_placeholders(prompt, 0)?;
+                }
                 LoadedModel::MuseGlimmerVLM(muse) => {
                     crate::multimodal::muse_glimmer_runtime::reject_muse_glimmer_text_fallback(
                         muse,
