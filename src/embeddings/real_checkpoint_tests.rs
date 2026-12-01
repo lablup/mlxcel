@@ -67,6 +67,24 @@ fn local_checkpoint(repo_id: &str) -> Option<PathBuf> {
 }
 
 #[test]
+fn mistral_contrastive_image_usage_counts_merged_visual_tokens() {
+    let Some(dir) = local_checkpoint("nativ-community/Mistral-Multimodal-Embed-1B-bf16") else {
+        return;
+    };
+    let engine = super::engine::EmbeddingEngine::new(load_embedding_model(&dir).unwrap(), 1);
+    // The published processor resizes to a 448px long edge. Each 28x28
+    // region contributes one token after patch merging; no text is consumed.
+    for (width, height, tokens) in [(448, 448, 256), (448, 224, 128)] {
+        let input = super::model::ImageInput {
+            image: image::DynamicImage::new_rgb8(width, height),
+        };
+        let reply = engine.embed_image(input, &Default::default()).unwrap();
+        assert_eq!(reply.prompt_tokens, tokens);
+        assert_eq!(reply.vectors.len(), 1);
+    }
+}
+
+#[test]
 fn minilm_is_detected_as_bert_embedding_with_mean_pooling() {
     let Some(dir) = local_checkpoint(MINILM) else {
         return;

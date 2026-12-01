@@ -268,8 +268,8 @@ impl EmbeddingEngine {
         self.run_rows(rows, None, self.post_options(options))
     }
 
-    /// Embed one image (VLM embedders only). The text side of the batch is
-    /// the family's formatting of an empty text plus the instruction.
+    /// Embed one image. Standalone vision towers need no text; joint encoders
+    /// use the family's formatting of an empty text plus the instruction.
     pub fn embed_image(
         &self,
         image: ImageInput,
@@ -280,6 +280,17 @@ impl EmbeddingEngine {
             return Err(EmbeddingEngineError::InvalidInput(
                 "this embedding model does not accept image inputs".to_string(),
             ));
+        }
+        if let Some((output, prompt_tokens)) =
+            self.loaded.model.embed_image_only(&image).map_err(|e| {
+                EmbeddingEngineError::Internal(format!("image embedding failed: {e}"))
+            })?
+        {
+            let vectors = self.postprocess(output, &[prompt_tokens], self.post_options(options))?;
+            return Ok(EmbedReply {
+                vectors,
+                prompt_tokens,
+            });
         }
         let encode = EncodeOptions {
             add_special_tokens: true,

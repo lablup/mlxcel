@@ -24,7 +24,7 @@ use mx::{MlxArray, UniquePtr};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::embeddings::model::{EmbeddingBatch, EmbeddingModel, EmbeddingOutput};
+use crate::embeddings::model::{EmbeddingBatch, EmbeddingModel, EmbeddingOutput, ImageInput};
 use crate::embeddings::pooling::PoolingMode;
 use crate::models::embedding_gemma2::quant_params_for_prefix;
 use crate::vision::dense::preprocess::conv_weight_to_channels_last;
@@ -385,7 +385,7 @@ impl MistralContrastiveModel {
         Ok(self.text_projection.forward(&pooled))
     }
 
-    fn image(&self, image: &image::DynamicImage) -> Result<Array> {
+    fn image(&self, image: &image::DynamicImage) -> Result<(EmbeddingOutput, usize)> {
         let c = &self.config;
         let pixels = crate::vision::dense::preprocess::preprocess_mistral_contrastive(image)?;
         let size = mx::array_shape(&pixels);
@@ -426,7 +426,16 @@ impl MistralContrastiveModel {
             &[1, -1, dim * s * s],
         );
         let x = self.pre_projection.forward(&self.merger.forward(&unfolded));
-        Ok(self.visual_projection.forward(&mx::max_axis(&x, 1, false)))
+        // Each merged patch contributes one visual token to the pooled image.
+        let visual_tokens = mx::array_shape(&x)[1] as usize;
+        let embeddings = self.visual_projection.forward(&mx::max_axis(&x, 1, false));
+        Ok((
+            EmbeddingOutput {
+                embeddings,
+                last_hidden_state: None,
+            },
+            visual_tokens,
+        ))
     }
 }
 
@@ -434,13 +443,17 @@ impl EmbeddingModel for MistralContrastiveModel {
     fn embed(&self, batch: &EmbeddingBatch) -> Result<EmbeddingOutput> {
         let features = match batch.images.unwrap_or_default() {
             [] => self.text(batch)?,
-            [image] => self.image(&image.image)?,
+            [image] => return Ok(self.image(&image.image)?.0),
             _ => anyhow::bail!("Mistral Multimodal Embed accepts one image per forward"),
         };
         Ok(EmbeddingOutput {
             embeddings: features,
             last_hidden_state: None,
         })
+    }
+
+    fn embed_image_only(&self, image: &ImageInput) -> Result<Option<(EmbeddingOutput, usize)>> {
+        self.image(&image.image).map(Some)
     }
 
     fn default_pooling(&self) -> PoolingMode {

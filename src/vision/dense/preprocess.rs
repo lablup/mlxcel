@@ -17,7 +17,7 @@
 //! Mistral contrastive preprocessing derives from Mistral AI's Apache-2.0
 //! reference via mlx-vlm's MIT-licensed processing_mistral_contrastive.py.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, RgbImage};
 use mlxcel_core::{MlxArray, UniquePtr};
 
@@ -280,14 +280,54 @@ pub fn resize_area_f32(
     Ok(output)
 }
 
+const MISTRAL_CONTRASTIVE_SIZE: u32 = 448;
+
+/// The reference uses defaults for an absent sidecar or omitted keys. Never
+/// silently use those defaults for an explicitly different processor.
+pub(crate) fn validate_mistral_contrastive_processor(model_dir: &std::path::Path) -> Result<()> {
+    let path = model_dir.join("preprocessor_config.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+    };
+    let config: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    for (key, supported) in [
+        ("size", serde_json::json!(MISTRAL_CONTRASTIVE_SIZE)),
+        ("transform", serde_json::json!("keep_ratio")),
+        ("use_cv2_resize", serde_json::json!(true)),
+    ] {
+        if let Some(value) = config.get(key) {
+            ensure!(
+                value == &supported,
+                "{}: unsupported {key}={value}; expected {supported}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn mistral_contrastive_rgb8(image: &DynamicImage) -> RgbImage {
+    if let DynamicImage::ImageLuma16(gray) = image {
+        // Pillow opens 16-bit grayscale PNG as I;16. convert("RGB")
+        // saturates the integer luminance instead of rescaling its range.
+        return RgbImage::from_fn(gray.width(), gray.height(), |x, y| {
+            image::Rgb([gray.get_pixel(x, y)[0].min(255) as u8; 3])
+        });
+    }
+    image.to_rgb8()
+}
+
 /// Mistral contrastive keep-ratio preprocessing for the NHWC patch convolution.
 pub fn preprocess_mistral_contrastive(image: &DynamicImage) -> Result<UniquePtr<MlxArray>> {
     const MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
     const STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
-    let rgb = image.to_rgb8();
+    let rgb = mistral_contrastive_rgb8(image);
     let (width, height) = rgb.dimensions();
     ensure!(width > 0 && height > 0, "empty Mistral contrastive image");
-    let scale = 448.0 / f64::from(width.max(height));
+    let scale = f64::from(MISTRAL_CONTRASTIVE_SIZE) / f64::from(width.max(height));
     let align = |side| {
         let rounded = (f64::from(side) * scale).round_ties_even() as usize;
         rounded.max(1).div_ceil(28) * 28
@@ -436,6 +476,40 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn mistral_contrastive_processor_checks_checkpoint_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preprocessor_config.json");
+        validate_mistral_contrastive_processor(dir.path()).unwrap();
+        for valid in [
+            "{}",
+            r#"{"size":448,"transform":"keep_ratio","use_cv2_resize":true}"#,
+        ] {
+            std::fs::write(&path, valid).unwrap();
+            validate_mistral_contrastive_processor(dir.path()).unwrap();
+        }
+        for (key, invalid) in [
+            ("size", r#"{"size":224}"#),
+            ("transform", r#"{"transform":"center_crop"}"#),
+            ("use_cv2_resize", r#"{"use_cv2_resize":false}"#),
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            let error = validate_mistral_contrastive_processor(dir.path()).unwrap_err();
+            assert!(error.to_string().contains(key), "{error}");
+        }
+    }
+
+    #[test]
+    fn mistral_contrastive_gray16_matches_pillow_rgb() {
+        let samples = vec![0_u16, 1, 127, 254, 255, 256, 32768, 65535];
+        let gray = image::ImageBuffer::from_raw(8, 1, samples).unwrap();
+        let image = DynamicImage::ImageLuma16(gray);
+        let rgb = mistral_contrastive_rgb8(&image);
+        for (pixel, value) in rgb.pixels().zip([0, 1, 127, 254, 255, 255, 255, 255]) {
+            assert_eq!(pixel.0, [value; 3]);
         }
     }
 
