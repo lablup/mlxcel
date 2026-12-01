@@ -576,6 +576,23 @@ fn packed_linear_with_a_bias_is_rejected() {
 }
 
 #[test]
+fn packed_linear_with_a_global_scale_is_rejected() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let (rows, width) = (2, 512);
+    let prefix = "model.layers.0.mlp.up_proj";
+    let mut weights = packed_weights(prefix, rows, width, 23, true);
+    // The rotated forward path does not apply the sidecar, so a claimed plane
+    // that ships one must fail rather than decode unscaled.
+    weights.insert(
+        format!("{prefix}.global_scale"),
+        from_slice_f32(&[1.0], &[1]),
+    );
+
+    let error = load_linear_error(&single_module(prefix, 512, false), &weights, prefix);
+    assert!(error.contains("global_scale"), "{error}");
+}
+
+#[test]
 fn hadamard_linear_refuses_runtime_lora() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (rows, width) = (2, 512);

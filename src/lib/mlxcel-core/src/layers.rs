@@ -578,7 +578,13 @@ impl UnifiedEmbedding {
                     ));
                 }
                 let shape = ffi::array_shape(&table.scales);
-                let width = shape[1] * table.group_size;
+                let width = shape[1].checked_mul(table.group_size).ok_or_else(|| {
+                    format!(
+                        "Hadamard packed embedding {prefix} has a scales width that overflows \
+                             i32 ({} x {})",
+                        shape[1], table.group_size
+                    )
+                })?;
                 let width = usize::try_from(width).map_err(|_| {
                     format!("Hadamard packed embedding {prefix} has invalid width {width}")
                 })?;
@@ -3160,6 +3166,14 @@ impl UnifiedLinear {
                     return Err(format!(
                         "Hadamard packed linear {prefix} declares {bias_name}, but a packed linear \
                          with an output bias is unsupported"
+                    ));
+                }
+                if qweight.global_scale.is_some() {
+                    // The rotated forward path never applies the sidecar, so a
+                    // claimed plane that ships one would be silently unscaled.
+                    return Err(format!(
+                        "Hadamard packed linear {prefix} declares a global_scale sidecar, which \
+                         the rotated forward path does not apply"
                     ));
                 }
                 if !qweight.runtime_loras.is_empty() {
