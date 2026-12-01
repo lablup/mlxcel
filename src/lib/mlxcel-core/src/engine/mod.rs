@@ -595,6 +595,13 @@ impl<M: LanguageModel> Engine<M> {
     /// bookkeeping (a no-op for a pure dense pool and for pool-backed rows).
     pub fn sync_sequence_storage(&mut self, id: SequenceId) {
         let synced = if let Some(layers) = self.pool.layer_state(id) {
+            // Pool-backed layer state (e.g. paged sliding sequences, #3256)
+            // already updates its real `PagedSequenceState` in-place during
+            // `write_prefill` / `append_token`; mirroring `visible_len` back
+            // would truncate sliding layers' logical length down to `window`.
+            if layers.iter().any(crate::cache::LayerState::is_pool_backed) {
+                return;
+            }
             let lens = self.model.layer_state_paged_lengths(layers);
             self.pool.sync_paged_state_with_lengths(id, &lens)
         } else {

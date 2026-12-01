@@ -103,15 +103,16 @@ impl Attention {
         };
         let queries = self.heads_batched_decode(&raw_queries, &self.q_norm, self.n_heads, &offsets);
 
-        let mut outputs = Vec::with_capacity(batch);
         let mut stored_rows = self.store_full_length_kv.then(|| Vec::with_capacity(batch));
-        if let Some(shared) = shared_kv {
+        let attention = if let Some(shared) = shared_kv {
             debug_assert_eq!(shared.rows.len(), batch);
+            let mut outputs = Vec::with_capacity(batch);
             for (row_idx, (cache, row)) in caches.iter_mut().zip(&shared.rows).enumerate() {
                 cache.set_shared_offset(row.offset);
                 let query = slice_batch_row(&queries, row_idx);
                 outputs.push(self.attend(&query, &row.keys, &row.values, None, false, None));
             }
+            concatenate_rows(outputs)
         } else {
             let raw_keys = raw_keys.expect("non-shared Gemma 4 attention needs K");
             let k_norm = self
@@ -127,27 +128,34 @@ impl Attention {
             let values = self.v_norm.forward(&values);
             let values = mlxcel_core::transpose_axes(&values, &[0, 2, 1, 3]);
 
-            for (row_idx, cache) in caches.iter_mut().enumerate() {
-                let query = slice_batch_row(&queries, row_idx);
-                let new_keys = slice_batch_row(&keys, row_idx);
-                let new_values = slice_batch_row(&values, row_idx);
-                let offset = offsets[row_idx];
-                let (keys, values) = cache
-                    .as_interface_opt()
-                    .expect("non-shared Gemma 4 attention requires KV cache storage")
-                    .update_and_fetch(new_keys, new_values);
-                outputs.push(self.attend(&query, &keys, &values, None, false, None));
-                if let Some(rows) = stored_rows.as_mut() {
-                    rows.push(SharedKvRow {
-                        keys,
-                        values,
-                        offset,
-                    });
+            if !self.store_full_length_kv
+                && let Some(batched) = C::attend_batch(&queries, &keys, &values, caches, self.scale)
+            {
+                batched
+            } else {
+                let mut outputs = Vec::with_capacity(batch);
+                for (row_idx, cache) in caches.iter_mut().enumerate() {
+                    let query = slice_batch_row(&queries, row_idx);
+                    let new_keys = slice_batch_row(&keys, row_idx);
+                    let new_values = slice_batch_row(&values, row_idx);
+                    let offset = offsets[row_idx];
+                    let (keys, values) = cache
+                        .as_interface_opt()
+                        .expect("non-shared Gemma 4 attention requires KV cache storage")
+                        .update_and_fetch(new_keys, new_values);
+                    outputs.push(self.attend(&query, &keys, &values, None, false, None));
+                    if let Some(rows) = stored_rows.as_mut() {
+                        rows.push(SharedKvRow {
+                            keys,
+                            values,
+                            offset,
+                        });
+                    }
                 }
+                concatenate_rows(outputs)
             }
-        }
+        };
 
-        let attention = concatenate_rows(outputs);
         (
             self.project_output(&attention, shape[0], shape[1]),
             stored_rows.map(|rows| BatchedSharedKv { rows }),

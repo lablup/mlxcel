@@ -164,6 +164,10 @@ impl DetachedKvSetHolder {
     pub(crate) fn peek(&self) -> Option<&DetachedKvSet> {
         self.inner.as_ref()
     }
+
+    pub(crate) fn peek_mut(&mut self) -> Option<&mut DetachedKvSet> {
+        self.inner.as_mut()
+    }
 }
 
 // SAFETY: See the type-level doc-comment above. The detach/adopt API
@@ -302,6 +306,36 @@ impl CacheEntry {
             Err(poisoned) => poisoned.into_inner(),
         };
         guard.peek().map(f)
+    }
+
+    /// Evict a single retired sliding block from a parked paged set, returning
+    /// `(block_id, freed_bytes)` for the store's deferred pool-release queue
+    /// (issue #3256).
+    pub(crate) fn evict_one_retired_block(
+        &self,
+        unanchored_only: bool,
+    ) -> Option<(mlxcel_core::cache::PagedBlockId, usize)> {
+        let mut guard = match self.detached.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match guard.peek_mut() {
+            Some(DetachedKvSet::Paged(set)) => set.evict_one_retired_block(unanchored_only),
+            _ => None,
+        }
+    }
+
+    /// Whether this entry can be adopted at a partial block-aligned prefix
+    /// even when APC is off (issue #3256: paged sliding-window entries clone
+    /// at any block boundary whose sliding window is still held).
+    pub(crate) fn allows_partial_prefix_match(&self) -> bool {
+        self.with_detached(|set| {
+            matches!(
+                set,
+                DetachedKvSet::Paged(paged) if paged.has_sliding_layers() && paged.clone_eligible()
+            )
+        })
+        .unwrap_or(false)
     }
 
     /// Update the `last_used` timestamp. Called on every successful lookup

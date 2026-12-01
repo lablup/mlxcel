@@ -991,7 +991,7 @@ async fn route_chat(
         &request,
         live.chat_template_kwargs.as_ref(),
         false,
-        false,
+        super::chat_request::HistoryBoundaryRender::Off,
         !state.config.no_prefill_assistant,
         &thinking_markers,
         // The disaggregated router rejects every declared media input before

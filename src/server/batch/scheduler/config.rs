@@ -145,6 +145,8 @@ impl BatchScheduler {
                 max_batch_prefill.max(1),
             ),
             decode_storage_backend: effective_decode_storage,
+            #[cfg(test)]
+            paged_block_size_override: None,
             vision_caches: Rc::new(ModelVisionCaches::new(
                 crate::vision::feature_cache::DEFAULT_VISION_CACHE_SIZE,
             )),

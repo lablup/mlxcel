@@ -834,12 +834,28 @@ pub(crate) async fn prepare_chat_request(
         request,
         server_default_kwargs,
         false,
-        false,
+        HistoryBoundaryRender::Off,
         false,
         &crate::tokenizer::ThinkingMarkers::default(),
         &[],
     )
     .await
+}
+
+/// Controls whether chat request preparation renders auxiliary history-boundary
+/// and system-root prefixes for prompt-cache reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryBoundaryRender {
+    /// Do not render history-boundary or system-root prompts.
+    Off,
+    /// Snapshot-reuse family: render history-boundary prompt (unless disabled
+    /// via `MLXCEL_PROMPT_CACHE_BOUNDARY_SNAPSHOT`), and render system-root
+    /// prompt only when `MLXCEL_PROMPT_CACHE_SYSTEM_ROOT` is on.
+    Snapshot,
+    /// Paged sliding-window family (issue #3256): render both history-boundary
+    /// and system-root prompts unconditionally so the scheduler can record
+    /// lightweight sliding-window block anchors without splitting prefill.
+    SlidingAnchors,
 }
 
 /// Test-only compatibility entry point for focused renderer tests that do not
@@ -856,12 +872,17 @@ pub(crate) async fn prepare_chat_request_with_cache(
     prefill_assistant: bool,
     thinking_markers: &crate::tokenizer::ThinkingMarkers,
 ) -> Result<PreparedChatRequest> {
+    let boundary_render = if snapshot_reuse_capable {
+        HistoryBoundaryRender::Snapshot
+    } else {
+        HistoryBoundaryRender::Off
+    };
     prepare_chat_request_with_cache_and_video_allowlist(
         processor,
         request,
         server_default_kwargs,
         prompt_cache_enabled,
-        snapshot_reuse_capable,
+        boundary_render,
         prefill_assistant,
         thinking_markers,
         &[],
@@ -886,7 +907,7 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
     request: &ChatCompletionRequest,
     server_default_kwargs: Option<&ChatTemplateKwargs>,
     prompt_cache_enabled: bool,
-    snapshot_reuse_capable: bool,
+    boundary_render: HistoryBoundaryRender,
     prefill_assistant: bool,
     thinking_markers: &crate::tokenizer::ThinkingMarkers,
     video_dir_allowlist: &[PathBuf],
@@ -1023,9 +1044,10 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
         );
     }
 
+    let anchors_only = boundary_render == HistoryBoundaryRender::SlidingAnchors;
     let render_history_prefix = prompt_cache_enabled
-        && snapshot_reuse_capable
-        && !super::prompt_cache::boundary_snapshot_disabled()
+        && boundary_render != HistoryBoundaryRender::Off
+        && (anchors_only || !super::prompt_cache::boundary_snapshot_disabled())
         && declared_images == 0
         && declared_audio == 0
         && declared_videos == 0
@@ -1067,9 +1089,10 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
             || !request.audio_inputs().is_empty());
 
     // The system-prompt root (#2885 Part B) rides the history render: same
-    // gates, plus its own opt-in switch.
-    let render_system_root_prefix =
-        render_history_prefix && super::prompt_cache::system_root_min_prompt_tokens().is_some();
+    // gates, plus its own opt-in switch for snapshot families (or always on
+    // for paged sliding-window families, where it only records a block anchor).
+    let render_system_root_prefix = render_history_prefix
+        && (anchors_only || super::prompt_cache::system_root_min_prompt_tokens().is_some());
 
     let mut native_tokens = None;
     let (prompt, history_render, root_render) = if processor.deepseek_v4().is_some() {
