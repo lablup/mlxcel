@@ -1533,7 +1533,7 @@ jobs:
             vcvars: vcvars64.bat
             vc_component: Microsoft.VisualStudio.Component.VC.Tools.x86.x64
             # Same list as the Linux x86_64 CUDA job.
-            cuda_archs: "80;86;89;90a;100;120"
+            MLX_CUDA_ARCHITECTURES: "80;86;89;90a;100;120"
           - arch: arm64
             runner: windows-11-arm
             platform: windows-arm64
@@ -1541,7 +1541,7 @@ jobs:
             vc_component: Microsoft.VisualStudio.Component.VC.Tools.ARM64
             # Windows on Arm with an NVIDIA GPU is the RTX Spark N1X (sm_121),
             # the validated configuration in docs/installation.md.
-            cuda_archs: "121"
+            MLX_CUDA_ARCHITECTURES: "121"
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
@@ -1554,7 +1554,10 @@ jobs:
       # 9.27), the layout docs/installation.md expects; the versions and
       # manifest digests are pinned in the script.
       CUDA_PATH: C:\cuda-ci
-      MLX_CUDA_ARCHITECTURES: ${{ matrix.cuda_archs }}
+      # The matrix keys carry the literal lists so that
+      # scripts/ci/check_cuda_arch_lists.py checks them; the build step copies
+      # the value into MLX_CUDA_ARCHITECTURES.
+      CUDA_ARCH_LIST: ${{ matrix.MLX_CUDA_ARCHITECTURES }}
       CARGO_TARGET_DIR: C:\t
       CMAKE_BUILD_PARALLEL_LEVEL: '4'
       CLI_ASSET: mlxcel-windows-${{ matrix.arch }}-cuda13
@@ -1596,7 +1599,10 @@ jobs:
           }
 
       - name: Build release binaries
-        run: cargo build --release --features cuda -j 4
+        run: |
+          $env:MLX_CUDA_ARCHITECTURES = $env:CUDA_ARCH_LIST
+          cargo build --release --features cuda -j 4
+          if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 
       # The CUDA, cuDNN and NVRTC DLLs are not shipped: docs/installation.md
       # asks to confirm NVIDIA's terms before publishing a runtime bundle. A
@@ -1612,7 +1618,7 @@ jobs:
             'backend: cuda'
             'cuda: 13.4.3'
             'cudnn: 9.27.0'
-            "cuda_architectures: $env:MLX_CUDA_ARCHITECTURES"
+            "cuda_architectures: $env:CUDA_ARCH_LIST"
             "target: $env:TARGET_TRIPLE"
             'runtime: not bundled; set MLXCEL_CUDA_RUNTIME_DIR (docs/installation.md)'
             "commit: $env:SOURCE_SHA"
