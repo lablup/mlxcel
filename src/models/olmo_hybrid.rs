@@ -32,6 +32,7 @@
 use crate::models::gated_delta::{
     GatedDeltaOptions, QK_L2NORM_EPS, RMSNormGated, gated_delta_update_with_options, normalize_qk,
 };
+use crate::models::gpt2::{dim_eq, validate_embedding_table};
 use crate::models::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
 use mlxcel_core::cache::{CachePool, KVCacheMode, LayerStateKind, SequenceId, SequenceStateLayout};
 use mlxcel_core::generate::{
@@ -110,10 +111,41 @@ fn default_layer_norm_epsilon() -> f32 {
     1e-5
 }
 
+/// Upper bounds on the architecture scalars a config may declare. `config.json`
+/// is untrusted input, and each ceiling sits orders of magnitude above the
+/// published OLMo Hybrid 7B (32 layers, hidden 3840, 30 heads, vocab 100352).
+/// A value outside its ceiling can size an allocation, a cast, or an MLX kernel
+/// before any weight is checked; see [`OlmoHybridConfig::validate`].
+const MAX_NUM_HIDDEN_LAYERS: usize = 1024;
+/// See [`MAX_NUM_HIDDEN_LAYERS`].
+const MAX_HIDDEN_SIZE: usize = 65_536;
+/// See [`MAX_NUM_HIDDEN_LAYERS`].
+const MAX_NUM_ATTENTION_HEADS: usize = 4096;
+/// See [`MAX_NUM_HIDDEN_LAYERS`].
+const MAX_HEAD_DIM: usize = 8192;
+/// See [`MAX_NUM_HIDDEN_LAYERS`].
+const MAX_INTERMEDIATE_SIZE: usize = 1 << 22;
+/// See [`MAX_NUM_HIDDEN_LAYERS`].
+const MAX_MAX_POSITION_EMBEDDINGS: usize = 1 << 22;
+/// See [`MAX_NUM_HIDDEN_LAYERS`].
+const MAX_VOCAB_SIZE: usize = 1 << 24;
+/// Causal conv kernel. It sizes `kernel - 1` carried rows on three convs per
+/// linear layer and indexes the depthwise conv weight, so it must be positive
+/// and cannot be enormous.
+const MAX_CONV_KERNEL_DIM: usize = 1024;
+/// Upper bound on a linear q/k/v width (`heads * head_dim`). It caps the
+/// per-token conv state `[batch, kernel - 1, width]` and keeps the `i32`
+/// reshape products in range.
+const MAX_LINEAR_WIDTH: usize = MAX_HIDDEN_SIZE;
+
 impl OlmoHybridConfig {
+    /// Head width: the explicit `head_dim` when present, else
+    /// `hidden_size / num_attention_heads`. Only valid after
+    /// [`OlmoHybridConfig::validate`], which rejects zero heads and an
+    /// indivisible pair; the `.max(1)` keeps the divisor sound in a stray call.
     pub fn head_dim(&self) -> usize {
         self.head_dim
-            .unwrap_or(self.hidden_size / self.num_attention_heads)
+            .unwrap_or_else(|| self.hidden_size / self.num_attention_heads.max(1))
     }
 
     pub fn num_kv_heads(&self) -> usize {
@@ -200,6 +232,197 @@ impl OlmoHybridConfig {
             },
             _ => self.rope_theta,
         }
+    }
+
+    /// Reject a `config.json` that cannot describe an OLMo Hybrid, before any
+    /// field sizes an allocation, divides, or reaches an MLX kernel.
+    ///
+    /// `config.json` is untrusted input: it arrives with a downloaded
+    /// repository. A value that passes the earlier checks and then violates an
+    /// MLX precondition aborts the process at the first forward pass, because
+    /// `conv1d`, `reshape`, `fast_rope`, the norm kernels and the gated-delta
+    /// dispatch cross the cxx bridge as `UniquePtr<MlxArray>` rather than
+    /// `Result`. This mirrors `gear` and `bailing_hybrid` and is called from
+    /// both [`OlmoHybridModel::load`] and [`OlmoHybridModel::from_weights`],
+    /// because pipeline stage executors build layers through the latter without
+    /// ever calling `load`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.num_attention_heads == 0 || self.num_attention_heads > MAX_NUM_ATTENTION_HEADS {
+            return Err(format!(
+                "OlmoHybrid config: num_attention_heads ({}) must be between 1 and \
+                 {MAX_NUM_ATTENTION_HEADS}; it derives head_dim and every attention reshape, so \
+                 zero divides and the width lands in an MLX shape",
+                self.num_attention_heads
+            ));
+        }
+        if self.hidden_size == 0 || self.hidden_size > MAX_HIDDEN_SIZE {
+            return Err(format!(
+                "OlmoHybrid config: hidden_size ({}) must be between 1 and {MAX_HIDDEN_SIZE}",
+                self.hidden_size
+            ));
+        }
+        if self.head_dim.is_none() && !self.hidden_size.is_multiple_of(self.num_attention_heads) {
+            return Err(format!(
+                "OlmoHybrid config: hidden_size ({}) must be divisible by num_attention_heads \
+                 ({}) when head_dim is absent; it is the divisor that derives head_dim",
+                self.hidden_size, self.num_attention_heads
+            ));
+        }
+        let head_dim = self.head_dim();
+        if head_dim == 0 || head_dim > MAX_HEAD_DIM {
+            return Err(format!(
+                "OlmoHybrid config: head_dim resolves to {head_dim}, which must be between 1 and \
+                 {MAX_HEAD_DIM}; it is the last axis of the attention reshape and the width \
+                 fast_rope rotates",
+            ));
+        }
+        let kv_heads = self.num_kv_heads();
+        if kv_heads == 0
+            || kv_heads > self.num_attention_heads
+            || !self.num_attention_heads.is_multiple_of(kv_heads)
+        {
+            return Err(format!(
+                "OlmoHybrid config: num_key_value_heads resolves to {kv_heads}, which must be a \
+                 positive divisor of num_attention_heads ({}); GQA groups the query heads over \
+                 the KV heads, and a non-whole grouping mis-sizes the KV cache and the attention \
+                 broadcast",
+                self.num_attention_heads
+            ));
+        }
+        if self.num_hidden_layers == 0 || self.num_hidden_layers > MAX_NUM_HIDDEN_LAYERS {
+            return Err(format!(
+                "OlmoHybrid config: num_hidden_layers ({}) must be between 1 and \
+                 {MAX_NUM_HIDDEN_LAYERS}; it sizes the layer vector and the resolved layer-type \
+                 list",
+                self.num_hidden_layers
+            ));
+        }
+        if self.intermediate_size == 0 || self.intermediate_size > MAX_INTERMEDIATE_SIZE {
+            return Err(format!(
+                "OlmoHybrid config: intermediate_size ({}) must be between 1 and \
+                 {MAX_INTERMEDIATE_SIZE}",
+                self.intermediate_size
+            ));
+        }
+        if self.vocab_size == 0 || self.vocab_size > MAX_VOCAB_SIZE {
+            return Err(format!(
+                "OlmoHybrid config: vocab_size ({}) must be between 1 and {MAX_VOCAB_SIZE}",
+                self.vocab_size
+            ));
+        }
+        if self.max_position_embeddings == 0
+            || self.max_position_embeddings > MAX_MAX_POSITION_EMBEDDINGS
+        {
+            return Err(format!(
+                "OlmoHybrid config: max_position_embeddings ({}) must be between 1 and \
+                 {MAX_MAX_POSITION_EMBEDDINGS}",
+                self.max_position_embeddings
+            ));
+        }
+        for (label, value) in [
+            ("linear_num_key_heads", self.linear_num_key_heads),
+            ("linear_num_value_heads", self.linear_num_value_heads),
+        ] {
+            if value == 0 || value > MAX_NUM_ATTENTION_HEADS {
+                return Err(format!(
+                    "OlmoHybrid config: {label} ({value}) must be between 1 and \
+                     {MAX_NUM_ATTENTION_HEADS}"
+                ));
+            }
+        }
+        for (label, value) in [
+            ("linear_key_head_dim", self.linear_key_head_dim),
+            ("linear_value_head_dim", self.linear_value_head_dim),
+        ] {
+            if value == 0 || value > MAX_HEAD_DIM {
+                return Err(format!(
+                    "OlmoHybrid config: {label} ({value}) must be between 1 and {MAX_HEAD_DIM}"
+                ));
+            }
+        }
+        if !self
+            .linear_num_value_heads
+            .is_multiple_of(self.linear_num_key_heads)
+        {
+            return Err(format!(
+                "OlmoHybrid config: linear_num_value_heads ({}) must be a whole multiple of \
+                 linear_num_key_heads ({}); the gated-delta kernel groups value heads over key \
+                 heads and truncates a non-whole ratio",
+                self.linear_num_value_heads, self.linear_num_key_heads
+            ));
+        }
+        for (label, width) in [
+            ("linear key width", self.linear_key_width()),
+            ("linear value width", self.linear_value_width()),
+        ] {
+            if !matches!(width, Some(width) if width <= MAX_LINEAR_WIDTH) {
+                return Err(format!(
+                    "OlmoHybrid config: {label} (heads * head_dim) must be between 1 and \
+                     {MAX_LINEAR_WIDTH}; it sizes the per-token conv state and must fit an i32 \
+                     reshape"
+                ));
+            }
+        }
+        if self.linear_conv_kernel_dim == 0 || self.linear_conv_kernel_dim > MAX_CONV_KERNEL_DIM {
+            return Err(format!(
+                "OlmoHybrid config: linear_conv_kernel_dim ({}) must be between 1 and \
+                 {MAX_CONV_KERNEL_DIM}; it sizes the kernel - 1 carried rows on three \
+                 convolutions per linear layer",
+                self.linear_conv_kernel_dim
+            ));
+        }
+        if !self.rms_norm_eps.is_finite() || self.rms_norm_eps <= 0.0 {
+            return Err(format!(
+                "OlmoHybrid config: rms_norm_eps ({}) must be a finite positive number",
+                self.rms_norm_eps
+            ));
+        }
+        if !self.layer_norm_epsilon.is_finite() || self.layer_norm_epsilon <= 0.0 {
+            return Err(format!(
+                "OlmoHybrid config: layer_norm_epsilon ({}) must be a finite positive number",
+                self.layer_norm_epsilon
+            ));
+        }
+        if let Some(base) = self.resolve_rope_theta() {
+            if !base.is_finite() || base <= 0.0 {
+                return Err(format!(
+                    "OlmoHybrid config: the rotary base resolves to {base}, which must be a \
+                     finite positive number; it is the exponent base fast_rope raises per \
+                     position"
+                ));
+            }
+            if !head_dim.is_multiple_of(2) {
+                return Err(format!(
+                    "OlmoHybrid config: head_dim ({head_dim}) must be even when RoPE is enabled; \
+                     fast_rope rotates channel pairs and MLX throws on an odd rotation width, \
+                     which crosses the cxx bridge as an uncatchable abort"
+                ));
+            }
+        }
+        if let Some(quantization) = self.quantization.as_ref() {
+            mlxcel_core::layers::validate_quantization_params(
+                quantization.group_size,
+                quantization.bits,
+            )
+            .map_err(|e| format!("OlmoHybrid config.json: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// `linear_num_key_heads * linear_key_head_dim`, or `None` when the product
+    /// overflows `i32` or is zero.
+    fn linear_key_width(&self) -> Option<usize> {
+        self.linear_num_key_heads
+            .checked_mul(self.linear_key_head_dim)
+            .filter(|width| *width > 0 && i32::try_from(*width).is_ok())
+    }
+
+    /// `linear_num_value_heads * linear_value_head_dim`, or `None` when the
+    /// product overflows `i32` or is zero.
+    fn linear_value_width(&self) -> Option<usize> {
+        self.linear_num_value_heads
+            .checked_mul(self.linear_value_head_dim)
+            .filter(|width| *width > 0 && i32::try_from(*width).is_ok())
     }
 }
 
@@ -487,44 +710,99 @@ impl OlmoGatedDeltaNet {
             UnifiedLinear::from_weights(weights, &format!("{prefix}.{name}"), group_size, bits)
         };
 
+        let hidden = config.hidden_size;
+        let key_width = config
+            .linear_key_width()
+            .ok_or_else(|| "OlmoHybrid: linear key width overflows i32".to_string())?;
+        let value_width = config
+            .linear_value_width()
+            .ok_or_else(|| "OlmoHybrid: linear value width overflows i32".to_string())?;
+        let kernel = config.linear_conv_kernel_dim;
+        let value_heads = config.linear_num_value_heads;
+        let head_v_dim = config.linear_value_head_dim;
+
+        let q_proj = linear("q_proj")?;
+        let k_proj = linear("k_proj")?;
+        let v_proj = linear("v_proj")?;
+        let a_proj = linear("a_proj")?;
+        let b_proj = linear("b_proj")?;
+        let g_proj = linear("g_proj")?;
+        let o_proj = linear("o_proj")?;
+        check_projection(&q_proj, &format!("{prefix}.q_proj"), hidden, key_width)?;
+        check_projection(&k_proj, &format!("{prefix}.k_proj"), hidden, key_width)?;
+        check_projection(&v_proj, &format!("{prefix}.v_proj"), hidden, value_width)?;
+        check_projection(&a_proj, &format!("{prefix}.a_proj"), hidden, value_heads)?;
+        check_projection(&b_proj, &format!("{prefix}.b_proj"), hidden, value_heads)?;
+        check_projection(&g_proj, &format!("{prefix}.g_proj"), hidden, value_width)?;
+        check_projection(&o_proj, &format!("{prefix}.o_proj"), value_width, hidden)?;
+
         let conv = |name: &str| -> Result<UniquePtr<MlxArray>, String> {
             weights
                 .get(&format!("{prefix}.{name}.weight"))
                 .map(|w| sanitize_conv_weight(w))
                 .ok_or_else(|| format!("OlmoHybrid: missing {prefix}.{name}.weight"))
         };
+        let q_conv_weight = conv("q_conv1d")?;
+        let k_conv_weight = conv("k_conv1d")?;
+        let v_conv_weight = conv("v_conv1d")?;
+        check_conv_weight(
+            &q_conv_weight,
+            &format!("{prefix}.q_conv1d.weight"),
+            key_width,
+            kernel,
+        )?;
+        check_conv_weight(
+            &k_conv_weight,
+            &format!("{prefix}.k_conv1d.weight"),
+            key_width,
+            kernel,
+        )?;
+        check_conv_weight(
+            &v_conv_weight,
+            &format!("{prefix}.v_conv1d.weight"),
+            value_width,
+            kernel,
+        )?;
+
         let raw = |name: &str| -> Result<UniquePtr<MlxArray>, String> {
             weights
                 .get(&format!("{prefix}.{name}"))
                 .map(|w| mlxcel_core::copy(w))
                 .ok_or_else(|| format!("OlmoHybrid: missing {prefix}.{name}"))
         };
-
-        let key_dim = (config.linear_num_key_heads * config.linear_key_head_dim) as i32;
-        let value_dim = (config.linear_num_value_heads * config.linear_value_head_dim) as i32;
+        let a_log = raw("A_log")?;
+        let dt_bias = raw("dt_bias")?;
+        check_one_dim(&a_log, &format!("{prefix}.A_log"), value_heads)?;
+        check_one_dim(&dt_bias, &format!("{prefix}.dt_bias"), value_heads)?;
+        let o_norm_weight = raw("o_norm.weight")?;
+        check_one_dim(
+            &o_norm_weight,
+            &format!("{prefix}.o_norm.weight"),
+            head_v_dim,
+        )?;
 
         Ok(Self {
             num_k_heads: config.linear_num_key_heads as i32,
             num_v_heads: config.linear_num_value_heads as i32,
             head_k_dim: config.linear_key_head_dim as i32,
             head_v_dim: config.linear_value_head_dim as i32,
-            key_dim,
-            value_dim,
-            conv_kernel_size: config.linear_conv_kernel_dim as i32,
+            key_dim: key_width as i32,
+            value_dim: value_width as i32,
+            conv_kernel_size: kernel as i32,
             allow_neg_eigval: config.linear_allow_neg_eigval,
-            q_proj: linear("q_proj")?,
-            k_proj: linear("k_proj")?,
-            v_proj: linear("v_proj")?,
-            a_proj: linear("a_proj")?,
-            b_proj: linear("b_proj")?,
-            g_proj: linear("g_proj")?,
-            o_proj: linear("o_proj")?,
-            q_conv_weight: conv("q_conv1d")?,
-            k_conv_weight: conv("k_conv1d")?,
-            v_conv_weight: conv("v_conv1d")?,
-            a_log: raw("A_log")?,
-            dt_bias: raw("dt_bias")?,
-            o_norm: RMSNormGated::new(raw("o_norm.weight")?, config.layer_norm_epsilon),
+            q_proj,
+            k_proj,
+            v_proj,
+            a_proj,
+            b_proj,
+            g_proj,
+            o_proj,
+            q_conv_weight,
+            k_conv_weight,
+            v_conv_weight,
+            a_log,
+            dt_bias,
+            o_norm: RMSNormGated::new(o_norm_weight, config.layer_norm_epsilon),
         })
     }
 }
@@ -619,21 +897,38 @@ impl OlmoHybridAttention {
         let linear = |name: &str| -> Result<UnifiedLinear, String> {
             UnifiedLinear::from_weights(weights, &format!("{prefix}.{name}"), group_size, bits)
         };
+        let hidden = config.hidden_size;
+        let head_dim = config.head_dim();
+        let q_width = config.num_attention_heads * head_dim;
+        let kv_width = config.num_kv_heads() * head_dim;
+
+        let q_proj = linear("q_proj")?;
+        let k_proj = linear("k_proj")?;
+        let v_proj = linear("v_proj")?;
+        let o_proj = linear("o_proj")?;
+        check_projection(&q_proj, &format!("{prefix}.q_proj"), hidden, q_width)?;
+        check_projection(&k_proj, &format!("{prefix}.k_proj"), hidden, kv_width)?;
+        check_projection(&v_proj, &format!("{prefix}.v_proj"), hidden, kv_width)?;
+        check_projection(&o_proj, &format!("{prefix}.o_proj"), q_width, hidden)?;
+
         let norm = |name: &str| -> Result<RMSNorm, String> {
             weights
                 .get(&format!("{prefix}.{name}.weight"))
                 .map(|w| RMSNorm::new(mlxcel_core::copy(w), config.rms_norm_eps))
                 .ok_or_else(|| format!("OlmoHybrid: missing {prefix}.{name}.weight"))
         };
+        let q_norm = norm("q_norm")?;
+        let k_norm = norm("k_norm")?;
+        check_one_dim(&q_norm.weight, &format!("{prefix}.q_norm.weight"), q_width)?;
+        check_one_dim(&k_norm.weight, &format!("{prefix}.k_norm.weight"), kv_width)?;
 
-        let head_dim = config.head_dim();
         Ok(Self {
-            q_proj: linear("q_proj")?,
-            k_proj: linear("k_proj")?,
-            v_proj: linear("v_proj")?,
-            o_proj: linear("o_proj")?,
-            q_norm: norm("q_norm")?,
-            k_norm: norm("k_norm")?,
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            q_norm,
+            k_norm,
             num_heads: config.num_attention_heads as i32,
             num_kv_heads: config.num_kv_heads() as i32,
             head_dim: head_dim as i32,
@@ -668,10 +963,28 @@ impl OlmoMlp {
         let linear = |name: &str| -> Result<UnifiedLinear, String> {
             UnifiedLinear::from_weights(weights, &format!("{prefix}.{name}"), group_size, bits)
         };
+        let hidden = config.hidden_size;
+        let intermediate = config.intermediate_size;
+        let gate_proj = linear("gate_proj")?;
+        let up_proj = linear("up_proj")?;
+        let down_proj = linear("down_proj")?;
+        check_projection(
+            &gate_proj,
+            &format!("{prefix}.gate_proj"),
+            hidden,
+            intermediate,
+        )?;
+        check_projection(&up_proj, &format!("{prefix}.up_proj"), hidden, intermediate)?;
+        check_projection(
+            &down_proj,
+            &format!("{prefix}.down_proj"),
+            intermediate,
+            hidden,
+        )?;
         Ok(Self {
-            gate_proj: linear("gate_proj")?,
-            up_proj: linear("up_proj")?,
-            down_proj: linear("down_proj")?,
+            gate_proj,
+            up_proj,
+            down_proj,
         })
     }
 }
@@ -884,6 +1197,7 @@ impl OlmoHybridModel {
             .map_err(|e| format!("Failed to read config.json: {e}"))?;
         let config: OlmoHybridConfig = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {e}"))?;
+        config.validate()?;
         config.validate_layer_types()?;
 
         let linear = config
@@ -945,7 +1259,13 @@ impl OlmoHybridModel {
                 .replace(".feedforward_layer_norm.", ".post_attention_layernorm.");
             renamed.insert(name, weight);
         }
-        let key_dim = (config.linear_num_key_heads * config.linear_key_head_dim) as i32;
+        let key_width = config
+            .linear_key_width()
+            .ok_or_else(|| "OlmoHybrid: linear key width overflows i32".to_string())?;
+        let value_width = config
+            .linear_value_width()
+            .ok_or_else(|| "OlmoHybrid: linear value width overflows i32".to_string())?;
+        let kernel = config.linear_conv_kernel_dim;
         for (i, kind) in config.resolved_layer_types().iter().enumerate() {
             if kind != "linear_attention" {
                 continue;
@@ -961,16 +1281,26 @@ impl OlmoHybridModel {
             let q = name(0)?;
             let k = name(1)?;
             let v = name(2)?;
+            // Validate each source conv before the slice below, so a hostile layout cannot
+            // index past the fused rows or silently relabel one projection as another.
+            check_split_conv(&q, &names[0], key_width, kernel)?;
+            check_split_conv(&k, &names[1], key_width, kernel)?;
+            check_split_conv(&v, &names[2], value_width, kernel)?;
             let fused = concatenate(&concatenate(&q, &k, 0), &v, 0);
             let shape = mlxcel_core::array_shape(&fused);
+            let expected_rows = key_width + key_width + value_width;
+            if shape.len() != 3 || !dim_eq(shape[0], expected_rows) {
+                return Err(format!(
+                    "OlmoHybrid: fused conv for layer {i} is {shape:?}, but the config expects \
+                     {expected_rows} rows; the split would index past the tensor or relabel \
+                     channels"
+                ));
+            }
+            let key_i = key_width as i32;
             let parts = [
-                mlxcel_core::slice(&fused, &[0, 0, 0], &[key_dim, shape[1], shape[2]]),
-                mlxcel_core::slice(&fused, &[key_dim, 0, 0], &[2 * key_dim, shape[1], shape[2]]),
-                mlxcel_core::slice(
-                    &fused,
-                    &[2 * key_dim, 0, 0],
-                    &[shape[0], shape[1], shape[2]],
-                ),
+                mlxcel_core::slice(&fused, &[0, 0, 0], &[key_i, shape[1], shape[2]]),
+                mlxcel_core::slice(&fused, &[key_i, 0, 0], &[2 * key_i, shape[1], shape[2]]),
+                mlxcel_core::slice(&fused, &[2 * key_i, 0, 0], &[shape[0], shape[1], shape[2]]),
             ];
             for (name, part) in names.into_iter().zip(parts) {
                 renamed.insert(name, part);
@@ -980,6 +1310,7 @@ impl OlmoHybridModel {
     }
 
     pub fn from_weights(weights: &WeightMap, config: &OlmoHybridConfig) -> Result<Self, String> {
+        config.validate()?;
         config.validate_layer_types()?;
         let layer_types = config.resolved_layer_types();
         let group_size = config.group_size();
@@ -987,6 +1318,14 @@ impl OlmoHybridModel {
 
         let embed_tokens =
             UnifiedEmbedding::from_weights(weights, "model.embed_tokens", group_size, bits)?;
+        validate_embedding_table(
+            &embed_tokens,
+            "model.embed_tokens",
+            config.vocab_size,
+            "vocab_size",
+            config.hidden_size,
+            "hidden_size",
+        )?;
 
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for (i, kind) in layer_types.iter().enumerate() {
@@ -1044,12 +1383,13 @@ impl OlmoHybridModel {
             .get("model.norm.weight")
             .map(|w| mlxcel_core::copy(w))
             .ok_or_else(|| "OlmoHybrid: missing model.norm.weight".to_string())?;
+        check_one_dim(&norm_weight, "model.norm.weight", config.hidden_size)?;
         let lm_head = if config.tie_word_embeddings {
             None
         } else {
-            Some(UnifiedLinear::from_weights(
-                weights, "lm_head", group_size, bits,
-            )?)
+            let head = UnifiedLinear::from_weights(weights, "lm_head", group_size, bits)?;
+            check_projection(&head, "lm_head", config.hidden_size, config.vocab_size)?;
+            Some(head)
         };
 
         let layer_is_linear: Vec<bool> = layer_types
@@ -1080,6 +1420,100 @@ impl OlmoHybridModel {
             eos_token_ids: config.eos_token_ids(),
         })
     }
+}
+
+/// Check a loaded projection's input and output widths against the
+/// config-derived extents.
+///
+/// A matmul whose inner dimensions disagree, or a reshape or residual add whose
+/// outer width disagrees, throws inside MLX. Those calls cross the cxx bridge as
+/// `UniquePtr<MlxArray>` rather than `Result`, so the throw is an uncatchable
+/// abort at the first forward pass, not a load error.
+fn check_projection(
+    layer: &UnifiedLinear,
+    label: &str,
+    in_features: usize,
+    out_features: usize,
+) -> Result<(), String> {
+    layer.check_input_width(label, in_features)?;
+    let shape = match layer {
+        UnifiedLinear::Regular(linear) => mlxcel_core::array_shape(&linear.weight),
+        UnifiedLinear::Quantized { weight, .. }
+        | UnifiedLinear::HadamardQuantized { weight, .. } => {
+            mlxcel_core::array_shape(&weight.weight)
+        }
+    };
+    let out = shape.first().copied();
+    if !out.is_some_and(|width| dim_eq(width, out_features)) {
+        return Err(format!(
+            "{label}.weight: shape {shape:?} has an output width of {}, but the config-derived \
+             width is {out_features}; the projection output is reshaped or added against that \
+             width, and a mismatch throws inside MLX at the first forward pass, which crosses the \
+             cxx bridge as an uncatchable abort rather than a load error",
+            out.map_or_else(|| "unknown".to_string(), |width| width.to_string())
+        ));
+    }
+    Ok(())
+}
+
+/// Check a depthwise conv weight against its channel count and kernel after the
+/// `[C, 1, K]` -> `[C, K, 1]` transpose.
+fn check_conv_weight(
+    weight: &MlxArray,
+    name: &str,
+    channels: usize,
+    kernel: usize,
+) -> Result<(), String> {
+    let shape = mlxcel_core::array_shape(weight);
+    if !matches!(shape.as_slice(), [c, k, 1] if dim_eq(*c, channels) && dim_eq(*k, kernel)) {
+        return Err(format!(
+            "{name}: shape {shape:?} must be [{channels}, {kernel}, 1] after the depthwise \
+             transpose. A kernel different from linear_conv_kernel_dim desynchronizes the carried \
+             state and the conv output length, and a channel count different from heads * head_dim \
+             makes the grouped conv throw; both cross the cxx bridge as an uncatchable abort at \
+             the first forward pass"
+        ));
+    }
+    Ok(())
+}
+
+/// Check a 1-D parameter's length against the config-derived extent.
+fn check_one_dim(param: &MlxArray, name: &str, expected: usize) -> Result<(), String> {
+    let shape = mlxcel_core::array_shape(param);
+    if shape.len() != 1 || !dim_eq(shape[0], expected) {
+        return Err(format!(
+            "{name}: shape {shape:?} must be a 1-D [{expected}] parameter; it broadcasts against \
+             a config-derived width in the forward, and a mismatch throws inside MLX at the first \
+             forward pass rather than a load error"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one source q/k/v conv before the transformers-5 fused split: rank 3,
+/// `channels` rows, and `kernel` taps across the last two axes.
+fn check_split_conv(
+    weight: &MlxArray,
+    name: &str,
+    channels: usize,
+    kernel: usize,
+) -> Result<(), String> {
+    let shape = mlxcel_core::array_shape(weight);
+    let taps = match shape.as_slice() {
+        [c, a, b] if dim_eq(*c, channels) => i64::from(*a) * i64::from(*b),
+        _ => {
+            return Err(format!(
+                "{name}: shape {shape:?} must be [{channels}, 1, {kernel}] (or the already-MLX \
+                 [{channels}, {kernel}, 1]) before the fused-conv split"
+            ));
+        }
+    };
+    if taps != kernel as i64 {
+        return Err(format!(
+            "{name}: shape {shape:?} carries {taps} taps but linear_conv_kernel_dim is {kernel}"
+        ));
+    }
+    Ok(())
 }
 
 /// Transpose a checkpoint `[C, 1, K]` depthwise conv weight to `[C, K, 1]`.

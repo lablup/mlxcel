@@ -546,3 +546,192 @@ fn transforms_five_norm_names_are_undone() {
     mlxcel_core::eval(&logits);
     assert_eq!(mlxcel_core::array_shape(&logits), vec![1, 3, VOCAB]);
 }
+
+/// Hostile architecture scalars are rejected through the real constructor,
+/// before any tensor is read. The positive control is `tiny_model()` above,
+/// which builds from the same fixture.
+#[test]
+fn hostile_config_values_are_rejected_before_any_tensor_work() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _ = tiny_model();
+
+    let cases: Vec<(&str, Box<dyn Fn(&mut OlmoHybridConfig)>)> = vec![
+        (
+            "zero attention heads",
+            Box::new(|c| c.num_attention_heads = 0),
+        ),
+        (
+            "too many attention heads",
+            Box::new(|c| c.num_attention_heads = super::MAX_NUM_ATTENTION_HEADS + 1),
+        ),
+        ("zero hidden size", Box::new(|c| c.hidden_size = 0)),
+        (
+            "hidden size not divisible by heads",
+            Box::new(|c| {
+                c.head_dim = None;
+                c.hidden_size = 7;
+            }),
+        ),
+        ("zero explicit head dim", Box::new(|c| c.head_dim = Some(0))),
+        (
+            "kv heads exceed query heads",
+            Box::new(|c| c.num_key_value_heads = Some(c.num_attention_heads + 1)),
+        ),
+        ("zero layers", Box::new(|c| c.num_hidden_layers = 0)),
+        (
+            "too many layers",
+            Box::new(|c| c.num_hidden_layers = super::MAX_NUM_HIDDEN_LAYERS + 1),
+        ),
+        (
+            "zero intermediate size",
+            Box::new(|c| c.intermediate_size = 0),
+        ),
+        ("zero vocab size", Box::new(|c| c.vocab_size = 0)),
+        (
+            "zero conv kernel",
+            Box::new(|c| c.linear_conv_kernel_dim = 0),
+        ),
+        (
+            "huge conv kernel",
+            Box::new(|c| c.linear_conv_kernel_dim = super::MAX_CONV_KERNEL_DIM + 1),
+        ),
+        ("zero key head dim", Box::new(|c| c.linear_key_head_dim = 0)),
+        (
+            "value heads not a multiple of key heads",
+            Box::new(|c| c.linear_num_value_heads = c.linear_num_key_heads + 1),
+        ),
+        (
+            "linear width overflows the cap",
+            Box::new(|c| {
+                c.linear_num_key_heads = super::MAX_NUM_ATTENTION_HEADS;
+                c.linear_num_value_heads = super::MAX_NUM_ATTENTION_HEADS;
+                c.linear_key_head_dim = super::MAX_HEAD_DIM;
+                c.linear_value_head_dim = super::MAX_HEAD_DIM;
+            }),
+        ),
+        ("zero rms eps", Box::new(|c| c.rms_norm_eps = 0.0)),
+        (
+            "negative layer norm eps",
+            Box::new(|c| c.layer_norm_epsilon = -1.0),
+        ),
+        (
+            "non-positive rope base",
+            Box::new(|c| {
+                c.rope_theta = Some(0.0);
+                c.rope_parameters = None;
+            }),
+        ),
+        (
+            "odd head dim with rope",
+            Box::new(|c| {
+                c.head_dim = Some(3);
+                c.rope_theta = Some(10000.0);
+                c.rope_parameters = None;
+            }),
+        ),
+    ];
+
+    for (name, mutate) in cases {
+        let mut config = tiny_config();
+        mutate(&mut config);
+        let err = OlmoHybridModel::from_weights(&WeightMap::new(), &config)
+            .err()
+            .unwrap_or_else(|| panic!("{name} must be rejected"));
+        assert!(!err.is_empty(), "{name}: empty error");
+    }
+}
+
+/// A quantization pair outside the MLX-precondition bounds is a load error, not
+/// an abort at the first quantized op.
+#[test]
+fn hostile_quantization_pair_is_rejected() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut config = tiny_config();
+    config.quantization = Some(Quantization {
+        group_size: 64,
+        bits: 0,
+    });
+    let err = OlmoHybridModel::from_weights(&WeightMap::new(), &config)
+        .err()
+        .expect("bits = 0 must be rejected");
+    assert!(err.contains("quantization.bits"), "{err}");
+}
+
+/// Conv weights, the gated-delta parameters and the o-norm gate weight carry
+/// config-derived widths; a mismatched shape is a load error, not an abort at
+/// the first forward pass. `tiny_model()` is the positive control.
+#[test]
+fn hostile_tensor_shapes_are_load_errors() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _ = tiny_model();
+    let config = tiny_config();
+
+    // Wrong conv kernel desynchronizes the carried state and the conv output.
+    let mut weights = tiny_weights(&config);
+    weights.insert(
+        "model.layers.0.linear_attn.q_conv1d.weight".into(),
+        deterministic(&[KEY_DIM, 1, KERNEL + 1], 9.0),
+    );
+    let err = OlmoHybridModel::from_weights(&weights, &config)
+        .err()
+        .expect("wrong conv kernel must fail");
+    assert!(err.contains("q_conv1d.weight"), "{err}");
+
+    // Wrong conv channel count.
+    let mut weights = tiny_weights(&config);
+    weights.insert(
+        "model.layers.0.linear_attn.q_conv1d.weight".into(),
+        deterministic(&[KEY_DIM + 1, 1, KERNEL], 9.0),
+    );
+    let err = OlmoHybridModel::from_weights(&weights, &config)
+        .err()
+        .expect("wrong conv channels must fail");
+    assert!(err.contains("q_conv1d.weight"), "{err}");
+
+    // Wrong A_log length.
+    let mut weights = tiny_weights(&config);
+    weights.insert(
+        "model.layers.0.linear_attn.A_log".into(),
+        deterministic(&[LINEAR_STATE_HEADS + 1], 7.0),
+    );
+    let err = OlmoHybridModel::from_weights(&weights, &config)
+        .err()
+        .expect("wrong A_log length must fail");
+    assert!(err.contains("A_log"), "{err}");
+
+    // Wrong o_norm gate length.
+    let mut weights = tiny_weights(&config);
+    weights.insert(
+        "model.layers.0.linear_attn.o_norm.weight".into(),
+        deterministic(&[LINEAR_STATE_HEAD_DIM + 1], 7.0),
+    );
+    let err = OlmoHybridModel::from_weights(&weights, &config)
+        .err()
+        .expect("wrong o_norm length must fail");
+    assert!(err.contains("o_norm.weight"), "{err}");
+}
+
+/// A hostile conv width on the transformers-5 fused-split path is a load error,
+/// not an out-of-bounds slice. `transforms_five_norm_names_are_undone` above is
+/// the positive control.
+#[test]
+fn hostile_fused_conv_split_is_a_load_error() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let config = tiny_config();
+    let weights = tiny_weights(&config);
+    let mut renamed = WeightMap::new();
+    for (name, weight) in weights {
+        let name = name
+            .replace(".input_layernorm.", ".attention_layer_norm.")
+            .replace(".post_attention_layernorm.", ".feedforward_layer_norm.");
+        renamed.insert(name, weight);
+    }
+    renamed.insert(
+        "model.layers.0.linear_attn.q_conv1d.weight".into(),
+        deterministic(&[KEY_DIM + 1, 1, KERNEL], 11.0),
+    );
+    let err = OlmoHybridModel::sanitize_weights(renamed, &config)
+        .err()
+        .expect("wrong fused conv width must fail");
+    assert!(err.contains("q_conv1d.weight"), "{err}");
+}
