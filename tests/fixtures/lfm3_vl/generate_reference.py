@@ -1,13 +1,25 @@
 # Copyright 2025-2026 Lablup Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Regenerate outputs using upstream mlx-vlm, the official weights and the fixture PNG.
-Reference: Blaizzy/mlx-vlm e8035ae3b9740d5e3fc6cb0de4894132d60c8682.
-LiquidAI/LFM3-VL-2B 23387beda43c60310348e83e25f78f33c3140d3a;
-LiquidAI/LFM3-VL-2B-MLX-8bit 6990b981e8235d1a41a3aa3c50b3402631659abb.
-Usage: python generate.py FLOAT_MODEL INT8_MODEL OUT
+"""Regenerate the LFM3-VL mlx-vlm parity references.
 
-Pass local snapshots of the revisions above. The input image is the code.png
-next to this script; OUT is the directory for the two generated references.
+    python generate_reference.py FLOAT_MODEL INT8_MODEL OUT
+
+Writes ``reference.safetensors`` (float32 tower output, projector output and
+last-position logits for one image prompt and one 8-frame video prompt) and
+``prompts.json`` (rendered prompts, expanded token ids, grids and the 8-bit
+greedy traces) into OUT. Copy both next to this script to update the fixtures.
+
+Pinned inputs:
+
+- Blaizzy/mlx-vlm e8035ae3b9740d5e3fc6cb0de4894132d60c8682
+- LiquidAI/LFM3-VL-2B 23387beda43c60310348e83e25f78f33c3140d3a (FLOAT_MODEL)
+- LiquidAI/LFM3-VL-2B-MLX-8bit 6990b981e8235d1a41a3aa3c50b3402631659abb (INT8_MODEL)
+- ``code.png`` next to this script, drawn by ``generate_fixture.py``
+
+Pass local snapshots of the two checkpoint revisions. The script prints the
+MLX device it ran on. The mlxcel tests that read the references are
+``loading::vlm::lfm3_vl::tests::real_f32_image_and_video`` and
+``real_eight_bit_greedy`` (both ``#[ignore]``, run with ``-- --ignored``).
 """
 import json
 import sys
