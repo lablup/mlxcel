@@ -511,6 +511,55 @@ fn conv_mixer_matches_gated_convolution_reference() {
 }
 
 #[test]
+fn unit_kernel_conv_mixer_needs_no_pad_or_state() {
+    let _guard = mlx_test_guard();
+    // `conv_L_cache == 1` keeps `n_keep == 0`: no left pad, no carried tail,
+    // and the mixer must not form a zero-length concat or cache a state.
+    let mut args = tiny_args();
+    args.conv_l_cache = 1;
+    let prefix = "model.layers.0.local_mixer";
+    let mut rng = Rng::new(31);
+    let mut weights = WeightMap::new();
+    fill_conv_mixer(&mut rng, &mut weights, prefix, &[KV_DIM, 1, 1]);
+    let mixer =
+        GearConvMixer::from_weights(&weights, &args, prefix).expect("unit-kernel mixer builds");
+    assert_eq!(mixer.l_cache, 1);
+
+    let mut key_state = None;
+    let mut value_state = None;
+    for step in 0..2 {
+        let x = rng.tensor(&[1, 4, HIDDEN], 0.5);
+        let (query, key, value) = mixer.project_qkv(&x);
+        let key = reference_depthwise_conv(
+            &key,
+            &mixer.key_conv_weight,
+            mixer.key_conv_bias.as_deref(),
+            mixer.kv_dim,
+            mixer.l_cache,
+        );
+        let value = reference_depthwise_conv(
+            &value,
+            &mixer.value_conv_weight,
+            mixer.value_conv_bias.as_deref(),
+            mixer.kv_dim,
+            mixer.l_cache,
+        );
+        let key = reference_expand_kv(&key, mixer.num_heads, mixer.num_kv_heads, mixer.head_dim);
+        let value =
+            reference_expand_kv(&value, mixer.num_heads, mixer.num_kv_heads, mixer.head_dim);
+        let gate = mlxcel_core::sigmoid(&mlxcel_core::multiply(&query, &key));
+        let expected = mixer.o_proj.forward(&mlxcel_core::multiply(&gate, &value));
+
+        let actual = mixer.forward(&x, &mut key_state, &mut value_state);
+        assert_close(&actual, &expected, 1e-5, "unit-kernel conv mixer output");
+        assert!(
+            key_state.is_none() && value_state.is_none(),
+            "conv_L_cache 1 must not cache a state at step {step}"
+        );
+    }
+}
+
+#[test]
 fn chunked_prefill_matches_one_shot_and_carries_conv_state() {
     let _guard = mlx_test_guard();
     let tokens: Vec<i32> = (0..11).map(|i| (i * 3 + 1) % VOCAB).collect();
@@ -765,6 +814,45 @@ fn validates_layer_configuration_at_load() {
     assert!(GearModel::from_weights(&tiny_full_weights(), &args).is_ok());
 }
 
+#[test]
+fn stacks_without_a_layer_kind_skip_that_mask() {
+    let _guard = mlx_test_guard();
+    let tokens: Vec<i32> = (0..6).map(|i| (i + 1) % VOCAB).collect();
+    let ids = ids_array(&tokens, 1, tokens.len() as i32);
+
+    // All full attention: no sliding layer exists, so a prefill longer than one
+    // token must skip the sliding mask instead of indexing a missing cache.
+    let mut full_config = tiny_args_json();
+    full_config.as_object_mut().unwrap().remove("layer_types");
+    let full_args: ModelArgs = serde_json::from_value(full_config).expect("all-full args parse");
+    let full_model =
+        GearModel::from_weights(&tiny_full_weights(), &full_args).expect("all-full model builds");
+    let mut full_caches = LanguageModel::make_caches(&full_model);
+    let full_logits = full_model.forward(&ids, &mut full_caches, None);
+    mlxcel_core::eval(&full_logits);
+    assert_eq!(
+        mlxcel_core::array_shape(&full_logits),
+        vec![1, tokens.len() as i32, VOCAB]
+    );
+    assert_finite(&full_logits);
+
+    // All conv_mixer: neither attention kind exists, so both masks are skipped
+    // and every layer runs the conv path with `None`.
+    let mut conv_config = tiny_args_json();
+    conv_config["layer_types"] = json!(vec!["conv_mixer"; LAYERS]);
+    let conv_args: ModelArgs = serde_json::from_value(conv_config).expect("all-conv args parse");
+    let conv_model = GearModel::from_weights(&tiny_all_conv_weights(), &conv_args)
+        .expect("all-conv model builds");
+    let mut conv_caches = LanguageModel::make_caches(&conv_model);
+    let conv_logits = conv_model.forward(&ids, &mut conv_caches, None);
+    mlxcel_core::eval(&conv_logits);
+    assert_eq!(
+        mlxcel_core::array_shape(&conv_logits),
+        vec![1, tokens.len() as i32, VOCAB]
+    );
+    assert_finite(&conv_logits);
+}
+
 /// Weights for an all-full-attention model (the default `layer_types`).
 fn tiny_full_weights() -> WeightMap {
     let mut rng = Rng::new(4242);
@@ -805,6 +893,55 @@ fn tiny_full_weights() -> WeightMap {
             0.12,
         );
         fill_attention(&mut rng, &mut weights, &format!("{prefix}.self_attn"));
+    }
+    weights
+}
+
+/// Weights for a stack where every layer is a `conv_mixer`.
+fn tiny_all_conv_weights() -> WeightMap {
+    let mut rng = Rng::new(9091);
+    let mut weights = WeightMap::new();
+    rng.insert(
+        &mut weights,
+        "model.embed_tokens.weight",
+        &[VOCAB, HIDDEN],
+        0.3,
+    );
+    weights.insert("model.norm.weight".to_string(), norm_vec(HIDDEN, 0.05));
+    for layer in 0..LAYERS {
+        let prefix = format!("model.layers.{layer}");
+        for norm in [
+            "input_layernorm",
+            "post_attention_layernorm",
+            "pre_feedforward_layernorm",
+            "post_feedforward_layernorm",
+        ] {
+            weights.insert(format!("{prefix}.{norm}.weight"), norm_vec(HIDDEN, 0.02));
+        }
+        rng.insert(
+            &mut weights,
+            &format!("{prefix}.mlp.gate_proj.weight"),
+            &[INTERMEDIATE, HIDDEN],
+            0.12,
+        );
+        rng.insert(
+            &mut weights,
+            &format!("{prefix}.mlp.up_proj.weight"),
+            &[INTERMEDIATE, HIDDEN],
+            0.12,
+        );
+        rng.insert(
+            &mut weights,
+            &format!("{prefix}.mlp.down_proj.weight"),
+            &[HIDDEN, INTERMEDIATE],
+            0.12,
+        );
+        fill_conv_mixer(
+            &mut rng,
+            &mut weights,
+            &format!("{prefix}.local_mixer"),
+            &[KV_DIM, 3, 1],
+        );
     }
     weights
 }
