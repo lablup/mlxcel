@@ -796,6 +796,7 @@ impl ModelType {
             ModelType::DeepSeekV32 => "deepseek_v32",
             ModelType::HyV4 => "hy_v4",
             ModelType::DeepSeekV4 => "deepseek_v4",
+            ModelType::DeepSeekV41 => "deepseek_v41",
             ModelType::Xing40 => "xing4_0",
             ModelType::Dots1 => "dots1",
             ModelType::Cohere => "cohere",
@@ -1065,6 +1066,7 @@ impl ModelType {
             | ModelType::DeepSeekV32
             | ModelType::HyV4
             | ModelType::DeepSeekV4
+            | ModelType::DeepSeekV41
             | ModelType::Xing40
             | ModelType::Dots1
             | ModelType::Cohere2Moe
@@ -1216,6 +1218,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::DeepSeekV32 => &["deepseek_v32", "deepseek_v3.2"],
         ModelType::HyV4 => &["hy_v4"],
         ModelType::DeepSeekV4 => &["deepseek_v4"],
+        ModelType::DeepSeekV41 => &["deepseek_v41", "deepseek_v41_text"],
         ModelType::Xing40 => &["xing4_0"],
         ModelType::Dots1 => &["dots1"],
         ModelType::Cohere => &["cohere"],

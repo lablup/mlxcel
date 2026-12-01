@@ -186,6 +186,7 @@ pub mod deepseek_v2;
 pub mod deepseek_v3;
 pub mod deepseek_v32;
 pub mod deepseek_v4;
+pub mod deepseek_v41;
 /// Dense Qwen3 and Llama as DSpark speculative-decoding targets (issue #3261).
 pub mod dense_speculative;
 pub mod diffusion_gemma;
@@ -407,6 +408,7 @@ pub use deepseek_v4::DeepSeekV4Model;
 pub use deepseek_v32::DeepSeekV32Model;
 pub use deepseek_v32::hy_v4;
 pub use deepseek_v32::hy_v4::HyV4Model;
+pub use deepseek_v41::DeepSeekV41Model;
 pub(crate) use detection::is_longcat_sparse_architecture;
 pub(crate) use detection::is_sequence_classification_architecture;
 pub(crate) use detection::vlm_has_vision;
@@ -710,6 +712,8 @@ pub enum ModelType {
     HyV4,
     /// DeepSeek-V4 (HyperConnections, pooled-KV compression, HiSA, hash-routed MoE).
     DeepSeekV4,
+    /// DeepSeek-V4.1 (non-overlapping compressor, decoupled indexer, engram).
+    DeepSeekV41,
     /// Xing4.0 (DeepSeek-V3 MLA + MoE inside a manifold hyper-connection stream).
     Xing40,
     /// rednote dots.llm1 (DeepSeek-V3-style MoE without MLA).
@@ -1036,6 +1040,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::DeepSeekV32,
     ModelType::HyV4,
     ModelType::DeepSeekV4,
+    ModelType::DeepSeekV41,
     ModelType::Xing40,
     ModelType::Dots1,
     // Cohere family
@@ -1297,6 +1302,7 @@ impl ModelType {
             ModelType::DeepSeekV32 => ("DeepSeek v3.2", "DeepSeek"),
             ModelType::HyV4 => ("Hy4", "Tencent"),
             ModelType::DeepSeekV4 => ("DeepSeek v4", "DeepSeek"),
+            ModelType::DeepSeekV41 => ("DeepSeek v4.1", "DeepSeek"),
             ModelType::Xing40 => (
                 "Xing4.0 (DeepSeek-V3 MoE, hyper-connection stream)",
                 "DeepSeek",
@@ -1792,6 +1798,7 @@ mod metadata_tests {
             DeepSeekV32,
             HyV4,
             DeepSeekV4,
+            DeepSeekV41,
             Xing40,
             Dots1,
             Cohere,

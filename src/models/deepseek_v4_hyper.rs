@@ -108,11 +108,11 @@ impl HyperConnection {
         })
     }
 
-    /// Collapse the widened state.
+    /// The sublayer's `(pre, post, comb)` coefficients, without collapsing.
     ///
-    /// `x` is `[B, L, hc, D]`. Returns `(collapsed [B, L, D] in x's dtype,
-    /// post [B, L, hc] f32, comb [B, L, hc, hc] f32)`.
-    pub(crate) fn forward(
+    /// V4.1 consumes the previous sublayer's `pre` and this sublayer's
+    /// `post` / `comb`, so it needs the coefficients before the collapse.
+    pub(crate) fn coefficients(
         &self,
         x: &MlxArray,
     ) -> (
@@ -124,7 +124,6 @@ impl HyperConnection {
         let (b, l, h, d) = (shape[0], shape[1], shape[2], shape[3]);
         let hc = self.hc_mult;
         debug_assert_eq!(h, hc);
-        let x_dtype = mlxcel_core::array_dtype(x);
 
         let y = mlxcel_core::astype(x, mlxcel_core::dtype::FLOAT32);
         let z = mlxcel_core::reshape(&y, &[b, l, h * d]);
@@ -168,12 +167,29 @@ impl HyperConnection {
             comb = mlxcel_core::divide(&comb, &mlxcel_core::add(&col_sum, &eps));
         }
 
+        (pre, post, comb)
+    }
+
+    /// Collapse the widened state with THIS connection's own `pre`.
+    ///
+    /// `x` is `[B, L, hc, D]`. Returns `(collapsed [B, L, D] in x's dtype,
+    /// post [B, L, hc] f32, comb [B, L, hc, hc] f32)`.
+    pub(crate) fn forward(
+        &self,
+        x: &MlxArray,
+    ) -> (
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+        UniquePtr<MlxArray>,
+    ) {
+        let x_dtype = mlxcel_core::array_dtype(x);
+        let y = mlxcel_core::astype(x, mlxcel_core::dtype::FLOAT32);
+        let (pre, post, comb) = self.coefficients(x);
         // collapsed = (pre[..., None] * y).sum(axis=2), back to x's dtype.
         let pre_exp = mlxcel_core::expand_dims(&pre, -1);
         let weighted = mlxcel_core::multiply(&pre_exp, &y);
         let collapsed = mlxcel_core::sum_axis(&weighted, 2, false);
         let collapsed = mlxcel_core::astype(&collapsed, x_dtype);
-
         (collapsed, post, comb)
     }
 }

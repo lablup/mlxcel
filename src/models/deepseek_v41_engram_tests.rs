@@ -1,0 +1,189 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::{EngramHistory, EngramLayout, NgramHashState, hash_multipliers};
+use crate::models::deepseek_v41::ModelArgs;
+use mlxcel_core::utils::array_to_vec_f32;
+
+fn args() -> ModelArgs {
+    ModelArgs {
+        engram_pad_token_id: 2,
+        engram_compressed_vocab_size: 5,
+        ..ModelArgs::default()
+    }
+}
+
+fn layout() -> EngramLayout {
+    EngramLayout {
+        layer_ids: vec![1],
+        primes: vec![vec![vec![2, 3], vec![5, 7], vec![11, 13]]],
+        n_heads: 2,
+        head_dim: 8,
+        max_ngram_size: 4,
+    }
+}
+
+fn hash_state() -> NgramHashState {
+    NgramHashState::from_token_map(&args(), &layout(), vec![0, 1, 2, 3, 4]).expect("hash state")
+}
+
+fn ids_to_vec(array: &mlxcel_core::MlxArray) -> Vec<i64> {
+    let as_i64 = mlxcel_core::astype(array, mlxcel_core::dtype::INT64);
+    mlxcel_core::eval(&as_i64);
+    mlxcel_core::array_to_raw_bytes(&as_i64)
+        .chunks_exact(8)
+        .map(|c| i64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+        .collect()
+}
+
+/// Independent integer reimplementation of the reference hashing, used to
+/// check the MLX path without reusing its ops.
+fn expected_ids(tokens: &[i64], multipliers: &[i64]) -> Vec<i64> {
+    let primes = [[2_i64, 3], [5, 7], [11, 13]];
+    let offsets = [0_i64, 2, 0, 5, 0, 11];
+    let pad = 2_i64;
+    let mut out = Vec::new();
+    for position in 0..tokens.len() {
+        let mut row = vec![0_i64; 6];
+        for ngram in 1..4 {
+            // Tokens at position, position-1, ..., position-ngram+1.
+            let mut rolling: Option<i64> = None;
+            let mut blocked = false;
+            for shift in 0..=ngram {
+                if position < shift {
+                    blocked = true;
+                }
+                let source = if position < shift {
+                    -1
+                } else {
+                    tokens[position - shift]
+                };
+                if source == -1 {
+                    blocked = true;
+                }
+                let token = if blocked { pad } else { source };
+                let product = token.wrapping_mul(multipliers[shift]);
+                rolling = Some(match rolling {
+                    None => product,
+                    Some(acc) => acc ^ product,
+                });
+            }
+            let rolling = rolling.expect("ngram >= 1");
+            for head in 0..2 {
+                row[(ngram - 1) * 2 + head] =
+                    rolling.rem_euclid(primes[ngram - 1][head]) + offsets[(ngram - 1) * 2 + head];
+            }
+        }
+        out.extend(row);
+    }
+    out
+}
+
+#[test]
+fn hash_ids_match_an_independent_integer_implementation() {
+    let tokens = [1_i64, 1, 0, 3, 4, 1];
+    let multipliers: Vec<i64> = hash_multipliers(&[1], 4, 5)
+        .into_iter()
+        .next()
+        .expect("one layer");
+    let state = hash_state();
+    let input = mlxcel_core::from_slice_i64(&tokens, &[1, 6]);
+    let mut history = EngramHistory::default();
+    let ids = state.forward(&input, 0, &mut history, None);
+    assert_eq!(mlxcel_core::array_shape(&ids), vec![1, 6, 1, 6]);
+    let got = ids_to_vec(&ids);
+    let expected = expected_ids(&tokens, &multipliers);
+    assert_eq!(got, expected);
+    // Committed golden values for this fixed token sequence and layout. They
+    // pin the hash path (and the SplitMix64 multiplier stream) against silent
+    // drift; they are this implementation's output, not mlx-vlm's PCG64 one.
+    let golden = [
+        1_i64, 4, 0, 7, 8, 22, 0, 4, 0, 8, 6, 17, 1, 4, 3, 9, 4, 21, 1, 2, 3, 9, 1, 23, 1, 2, 0, 7,
+        9, 12, 1, 3, 3, 7, 4, 22,
+    ];
+    assert_eq!(got, golden);
+}
+
+#[test]
+fn hash_ids_are_deterministic_across_constructions() {
+    let tokens = [1_i64, 1, 0, 3, 4, 1];
+    let input = mlxcel_core::from_slice_i64(&tokens, &[1, 6]);
+    let mut first = EngramHistory::default();
+    let a = ids_to_vec(&hash_state().forward(&input, 0, &mut first, None));
+    let mut second = EngramHistory::default();
+    let b = ids_to_vec(&hash_state().forward(&input, 0, &mut second, None));
+    assert_eq!(a, b);
+}
+
+#[test]
+fn chunked_history_matches_one_shot_at_the_same_positions() {
+    let tokens = [1_i64, 1, 0, 3, 4, 1];
+    let input = mlxcel_core::from_slice_i64(&tokens, &[1, 6]);
+    let state = hash_state();
+    let mut one_shot_history = EngramHistory::default();
+    let one_shot = ids_to_vec(&state.forward(&input, 0, &mut one_shot_history, None));
+
+    let first = mlxcel_core::from_slice_i64(&tokens[..3], &[1, 3]);
+    let second = mlxcel_core::from_slice_i64(&tokens[3..], &[1, 3]);
+    let mut split_history = EngramHistory::default();
+    let a = ids_to_vec(&state.forward(&first, 0, &mut split_history, None));
+    let b = ids_to_vec(&state.forward(&second, 3, &mut split_history, None));
+
+    // Each position owns 6 ids.
+    assert_eq!(a, one_shot[..18]);
+    assert_eq!(b, one_shot[18..]);
+}
+
+#[test]
+fn token_map_pads_through_the_configured_pad_token() {
+    // A token mask that marks the second position dead forces the pad token
+    // into every n-gram that would span it.
+    let tokens = [1_i64, 3, 4];
+    let input = mlxcel_core::from_slice_i64(&tokens, &[1, 3]);
+    let mask = mlxcel_core::from_slice_i32(&[1, 0, 1], &[1, 3]);
+    let mask = mlxcel_core::astype(&mask, mlxcel_core::dtype::BOOL);
+    let state = hash_state();
+    let mut history = EngramHistory::default();
+    let ids = ids_to_vec(&state.forward(&input, 0, &mut history, Some(&mask)));
+    // Position 1 is dead, so its own token is the pad token; its 2-gram is
+    // (pad, pad) and must not contain the live neighbours.
+    let multipliers: Vec<i64> = hash_multipliers(&[1], 4, 5).into_iter().next().unwrap();
+    let dead_sequence = expected_ids(&[1, -1, 4], &multipliers);
+    assert_eq!(ids, dead_sequence);
+}
+
+#[test]
+fn hash_state_rejects_a_token_map_of_the_wrong_size() {
+    let mut args = args();
+    args.engram_compressed_vocab_size = 7;
+    // `from_token_map` only warns on a size mismatch, but an out-of-range pad
+    // id is a hard error.
+    args.engram_pad_token_id = 9;
+    assert!(NgramHashState::from_token_map(&args, &layout(), vec![0, 1, 2, 3, 4]).is_err());
+}
+
+#[test]
+fn array_helper_keeps_large_ids_exact() {
+    // Sanity check the readback helper used above against f32, which would
+    // round an id above 2**24.
+    let values = [16_777_219_i64, 1, 33_554_433];
+    let array = mlxcel_core::from_slice_i64(&values, &[3]);
+    assert_eq!(ids_to_vec(&array), values);
+    // f32 spacing at 2**24 is 2, so 16_777_219 rounds to 16_777_220; the
+    // integer readback must not.
+    assert_eq!(
+        array_to_vec_f32(&mlxcel_core::astype(&array, mlxcel_core::dtype::FLOAT32))[0],
+        16_777_220.0
+    );
+}

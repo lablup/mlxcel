@@ -222,6 +222,8 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // Hy4 is not TP-enabled; this arm keeps the dispatch table total.
         ModelType::HyV4 => "hy_v4",
         ModelType::DeepSeekV4 => "deepseek_v4",
+        // V4.1 is not TP-enabled; this arm keeps the dispatch table total.
+        ModelType::DeepSeekV41 => "deepseek_v41",
         ModelType::Xing40 => "xing4_0",
         ModelType::Dots1 => "dots1",
         ModelType::Cohere => "cohere",

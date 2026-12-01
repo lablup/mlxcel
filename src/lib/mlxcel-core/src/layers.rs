@@ -2129,7 +2129,8 @@ pub fn validate_one_bit_layout(
 ///          declared mode only to refuse anything its affine-only loaders would
 ///          silently reinterpret),
 ///          `QuantizationArgs::get_mode` in `models/config.rs`,
-///          the DeepSeekV4 config and Gemma4's `validate_quantization_scheme`.
+///          the DeepSeekV4 config, the DeepSeekV41 config and Gemma4's
+///          `validate_quantization_scheme`.
 pub fn validate_quantization_mode(mode: &str) -> Result<(), String> {
     if SUPPORTED_QUANTIZATION_MODES.contains(&mode) {
         return Ok(());
