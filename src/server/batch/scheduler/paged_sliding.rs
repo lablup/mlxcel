@@ -92,23 +92,43 @@ impl BatchScheduler {
             .max(mlxcel_core::cache::REWIND_RESERVE_BLOCKS)
     }
 
-    /// Record the history boundary and system-prompt root of `seq_id`'s
-    /// request as anchors on its sliding layers, so retirement and donation
-    /// keep the blocks those reuse points need.
-    pub(super) fn install_sliding_anchors(&mut self, seq_id: SequenceId) {
+    /// Record the system-prompt root, history boundary, and any configured
+    /// periodic checkpoint points of `seq_id`'s request as anchors on its
+    /// sliding layers, so retirement and donation keep the blocks those reuse
+    /// points need.
+    pub(super) fn install_sliding_anchors(&mut self, seq_id: SequenceId, prompt_len: usize) {
         if !self.sequence_is_paged_sliding(seq_id) {
             return;
         }
         let Some(ctx) = self.prompt_cache_seq_ctx.get(&seq_id) else {
             return;
         };
-        let anchors: Vec<usize> = [
-            ctx.history_prefix_tokens.as_ref().map(Vec::len),
+        let mut anchors: Vec<usize> = [
             ctx.root_prefix_tokens.as_ref().map(Vec::len),
+            ctx.history_prefix_tokens.as_ref().map(Vec::len),
         ]
         .into_iter()
         .flatten()
         .collect();
+        if let Some(interval) = crate::server::prompt_cache::checkpoint_interval_tokens() {
+            let min_prefix = self
+                .prompt_cache
+                .as_ref()
+                .map(|s| s.min_prefix_tokens())
+                .unwrap_or(0);
+            let upper = ctx
+                .history_prefix_tokens
+                .as_ref()
+                .map(Vec::len)
+                .unwrap_or(prompt_len);
+            anchors.extend(checkpoint_points(
+                interval,
+                0,
+                upper,
+                min_prefix,
+                usize::MAX,
+            ));
+        }
         if !anchors.is_empty() {
             self.engine.pool_mut().set_sliding_anchors(seq_id, &anchors);
         }

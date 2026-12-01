@@ -250,6 +250,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
     request_rx: mpsc::Receiver<ModelRequest>,
     loaded: Arc<AtomicBool>,
     snapshot_reuse_capable: Arc<AtomicBool>,
+    paged_sliding_capable: Arc<AtomicBool>,
     chat_unavailable: Arc<AtomicBool>,
     worker_model_id: String,
     sched_config: WorkerSchedulerConfig,
@@ -405,6 +406,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         }
                         snapshot_reuse_capable
                             .store(model.supports_snapshot_reuse(), Ordering::Release);
+                        paged_sliding_capable
+                            .store(model.supports_paged_sliding_state(), Ordering::Release);
                         (model, tokenizer)
                     }
                     Err(err) => {
@@ -1253,6 +1256,7 @@ pub(crate) fn spawn_legacy_model_worker(
     request_rx: mpsc::Receiver<ModelRequest>,
     loaded: Arc<AtomicBool>,
     snapshot_reuse_capable: Arc<AtomicBool>,
+    paged_sliding_capable: Arc<AtomicBool>,
     chat_unavailable: Arc<AtomicBool>,
     worker_model_id: String,
     batch_metrics: Arc<BatchMetrics>,
@@ -1345,6 +1349,8 @@ pub(crate) fn spawn_legacy_model_worker(
                     }
                     snapshot_reuse_capable
                         .store(model.supports_snapshot_reuse(), Ordering::Release);
+                    paged_sliding_capable
+                        .store(model.supports_paged_sliding_state(), Ordering::Release);
                     loaded.store(true, Ordering::Release);
                     (model, tokenizer)
                 }

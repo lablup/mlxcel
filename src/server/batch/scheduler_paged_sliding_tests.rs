@@ -524,3 +524,289 @@ fn store_eviction_drops_unanchored_retired_blocks_before_anchored_ones() {
         0
     );
 }
+
+#[test]
+fn tail_window_boundary_block_survives_max_retired_eviction_on_non_aligned_len() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    // Use window=31, block=16 with a 78-token prompt + 2 decode steps (1 in
+    // state -> len=79, 79 % 16 = 15). Before appending token 78,
+    // logical_start = 78 - (31 - 1) = 48 (block_base = 3), retiring block 2
+    // ([32, 48)). Adopting at floor_to_block(79) = 64 requires blocks
+    // [(64 - 31)/16, 64/16) = 2..4, so block 2 is the tail-window boundary
+    // block and must survive even maximum retired-block eviction.
+    let window = 31usize;
+    let prompt_t1 = token_seq(0, 78);
+
+    let store = paged_store(4 << 20);
+    let mut sched = make_scheduler(
+        LoadedModel::Gemma3(tiny_gemma3_sliding(window as i32)),
+        Some(Arc::clone(&store)),
+        64,
+    );
+
+    let r1 = run_request(&mut sched, prompt_t1.clone(), 2, Some(cache_ctx()));
+    assert_eq!(r1.cached_tokens, 0);
+    assert_eq!(store.stats().entries, 1);
+
+    let mut full_t1 = prompt_t1.clone();
+    full_t1.push(r1.generated_token_ids[0]);
+    assert_eq!(full_t1.len(), 79);
+
+    let lookup_ctx = cache_ctx();
+    let key = BatchScheduler::compose_prompt_cache_key(
+        &lookup_ctx,
+        &full_t1,
+        sched.rope_regime_for(full_t1.len()),
+    );
+    let (entry, _) = store
+        .lookup_longest_prefix(&key, &full_t1)
+        .expect("donated entry present");
+
+    // Drain every evictable retired block (including anchored, unanchored_only=false).
+    let mut evicted_ids = Vec::new();
+    while let Some((id, _)) = entry.evict_one_retired_block(false) {
+        evicted_ids.push(id);
+    }
+    assert!(
+        !evicted_ids.is_empty(),
+        "earlier retired blocks 0..2 must still be evictable"
+    );
+    sched
+        .engine
+        .pool_mut()
+        .release_detached_block_ids(&evicted_ids);
+
+    // Exact next-turn continuation extending `full_t1` must still adopt at
+    // floor_to_block(79) = 64 without hitting `sliding_window_evicted`.
+    let mut prompt_t2 = full_t1;
+    prompt_t2.extend(token_seq(3, 17));
+    let r2 = run_request(&mut sched, prompt_t2, 1, Some(cache_ctx()));
+    assert_eq!(
+        r2.cached_tokens, 64,
+        "entry must remain adoptable at floor_to_block(len)=64 after max retired eviction"
+    );
+    assert_eq!(
+        sched
+            .batch_observability
+            .snapshot()
+            .prompt_cache_reject_sliding_window_evicted,
+        0,
+        "exact next-turn continuation must not hit sliding_window_evicted"
+    );
+
+    while store.evict_one_lru() > 0 {}
+    sched.drain_store_paged_releases();
+    assert_eq!(
+        sched
+            .engine
+            .pool()
+            .paged_stats()
+            .expect("paged stats")
+            .live_blocks,
+        0
+    );
+}
+
+#[test]
+fn multi_turn_tight_budget_evicts_stale_entries_before_newest_anchors_and_system_root() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    // Shared system prompt (64 tokens, blocks 0..4; window=32 -> anchor at 63
+    // protects blocks 1..4). Four turns grow the conversation past the budget
+    // so stale earlier turns must be evicted whole before stripping anchored
+    // retired blocks from the newest turn.
+    let system_prompt = token_seq(1, 64);
+    let mut turn1 = system_prompt.clone();
+    turn1.extend(token_seq(2, 48)); // 112 tokens
+    let mut turn2 = turn1.clone();
+    turn2.extend(token_seq(3, 48)); // 160 tokens
+    let mut turn3 = turn2.clone();
+    turn3.extend(token_seq(4, 48)); // 208 tokens
+    let mut turn4 = turn3.clone();
+    turn4.extend(token_seq(5, 48)); // 256 tokens
+
+    // Measure the newest turn's full donated footprint under a generous budget.
+    let probe_store = paged_store(8 << 20);
+    let mut probe_sched = make_scheduler(
+        LoadedModel::Gemma4(tiny_gemma4_sliding(WINDOW)),
+        Some(Arc::clone(&probe_store)),
+        64,
+    );
+    let mut probe_ctx = cache_ctx();
+    probe_ctx.session_key = "session-a".to_string();
+    probe_ctx.root_prefix_tokens = Some(system_prompt.clone());
+    probe_ctx.history_prefix_tokens = Some(turn3.clone());
+    let _ = run_request(&mut probe_sched, turn4.clone(), 2, Some(probe_ctx));
+    let single_entry_bytes = probe_store.stats().bytes;
+    while probe_store.evict_one_lru() > 0 {}
+    probe_sched.drain_store_paged_releases();
+
+    // Budget holds ~1.6 entries: comfortably holds Turn 4 + its anchors, but
+    // cannot hold multiple turns simultaneously.
+    let tight_budget = single_entry_bytes + single_entry_bytes / 2;
+    let store = paged_store(tight_budget);
+    let mut sched = make_scheduler(
+        LoadedModel::Gemma4(tiny_gemma4_sliding(WINDOW)),
+        Some(Arc::clone(&store)),
+        64,
+    );
+
+    let make_turn_ctx = |history: &[i32]| {
+        let mut ctx = cache_ctx();
+        ctx.session_key = "session-a".to_string();
+        ctx.root_prefix_tokens = Some(system_prompt.clone());
+        ctx.history_prefix_tokens = Some(history.to_vec());
+        ctx
+    };
+
+    let _ = run_request(
+        &mut sched,
+        turn1.clone(),
+        2,
+        Some(make_turn_ctx(&turn1[..96])),
+    );
+    let _ = run_request(&mut sched, turn2.clone(), 2, Some(make_turn_ctx(&turn1)));
+    let _ = run_request(&mut sched, turn3.clone(), 2, Some(make_turn_ctx(&turn2)));
+    let _ = run_request(&mut sched, turn4.clone(), 2, Some(make_turn_ctx(&turn3)));
+    sched.drain_store_paged_releases();
+
+    assert!(
+        store.stats().evictions_lru >= 1,
+        "stale whole entries must be evicted before stripping newest entry's anchors"
+    );
+    assert!(
+        store.stats().bytes <= tight_budget,
+        "store bytes {} must stay within tight budget {tight_budget}",
+        store.stats().bytes
+    );
+
+    // 1. Editing Turn 4 (diverging right at Turn 3's history boundary) must hit!
+    let mut edited_turn4 = turn3.clone();
+    edited_turn4.extend(token_seq(6, 32));
+    let r_edit = run_request(&mut sched, edited_turn4, 2, Some(make_turn_ctx(&turn3)));
+    assert_eq!(
+        r_edit.cached_tokens,
+        (turn3.len() / BLOCK) * BLOCK,
+        "edited turn must still hit at Turn 3's anchored history boundary"
+    );
+
+    // 2. A fresh Session B sharing only the system prompt must still hit at the
+    //    system-root anchor even after Turn 1..3 were evicted!
+    let mut session_b = system_prompt.clone();
+    session_b.extend(token_seq(7, 48));
+    let mut ctx_b = cache_ctx();
+    ctx_b.session_key = "session-b".to_string();
+    ctx_b.root_prefix_tokens = Some(system_prompt.clone());
+    let r_b = run_request(&mut sched, session_b, 2, Some(ctx_b));
+    let floor_sys = (system_prompt.len() / BLOCK) * BLOCK;
+    assert!(
+        r_b.cached_tokens >= floor_sys - BLOCK,
+        "cross-session request must hit at system-root anchor (got {}, expected >= {})",
+        r_b.cached_tokens,
+        floor_sys - BLOCK
+    );
+
+    while store.evict_one_lru() > 0 {}
+    sched.drain_store_paged_releases();
+    assert_eq!(
+        sched
+            .engine
+            .pool()
+            .paged_stats()
+            .expect("paged stats")
+            .live_blocks,
+        0
+    );
+}
+
+#[test]
+fn single_long_entry_trims_anchored_retired_blocks_to_fit_budget_preserving_system_root() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    // System root at 64 (blocks 1..4), plus an intermediate turn anchor at 128
+    // (blocks 6..8), plus live tail at 192 (blocks 10..12).
+    let system_prompt = token_seq(1, 64);
+    let mut turn1 = system_prompt.clone();
+    turn1.extend(token_seq(2, 64)); // 128 tokens
+    let mut turn2 = turn1.clone();
+    turn2.extend(token_seq(3, 64)); // 192 tokens
+
+    // Measure full entry size (with both anchors) and block byte size.
+    let probe_store = paged_store(8 << 20);
+    let mut probe_sched = make_scheduler(
+        LoadedModel::Gemma3(tiny_gemma3_sliding(WINDOW as i32)),
+        Some(Arc::clone(&probe_store)),
+        64,
+    );
+    let mut ctx = cache_ctx();
+    ctx.root_prefix_tokens = Some(system_prompt.clone());
+    ctx.history_prefix_tokens = Some(turn1.clone());
+    let _ = run_request(&mut probe_sched, turn2.clone(), 2, Some(ctx.clone()));
+    let full_bytes = probe_store.stats().bytes;
+    let block_bytes = probe_sched
+        .engine
+        .pool()
+        .paged_pool_ref()
+        .and_then(|p| p.real_block_bytes(0))
+        .expect("sliding layer real block bytes");
+    let num_sliding = probe_sched
+        .engine
+        .model()
+        .layer_state_kinds()
+        .expect("layer kinds")
+        .iter()
+        .filter(|k| matches!(k, mlxcel_core::cache::LayerStateKind::Sliding { .. }))
+        .count();
+    while probe_store.evict_one_lru() > 0 {}
+    probe_sched.drain_store_paged_releases();
+
+    // Unanchored retired blocks are 0, 4, 5, 8, 9 (5 blocks per sliding layer).
+    // Intermediate anchor blocks are 6, 7 (2 blocks per sliding layer).
+    // Set budget to shed all 5 unanchored blocks + 1 intermediate anchor block
+    // per sliding layer, so insert() MUST fall back to evicting anchored
+    // retired blocks, while keeping the system-root anchor intact!
+    let trim_blocks = 6 * num_sliding;
+    let tight_budget = full_bytes.saturating_sub(trim_blocks * block_bytes);
+    let store = paged_store(tight_budget);
+    let mut sched = make_scheduler(
+        LoadedModel::Gemma3(tiny_gemma3_sliding(WINDOW as i32)),
+        Some(Arc::clone(&store)),
+        64,
+    );
+
+    let _ = run_request(&mut sched, turn2.clone(), 2, Some(ctx));
+    sched.drain_store_paged_releases();
+
+    assert_eq!(
+        store.stats().entries,
+        1,
+        "single long entry must be trimmed to fit instead of rejected as OversizedEntry"
+    );
+    assert_eq!(store.stats().rejections_oversized, 0);
+    assert!(store.stats().bytes <= tight_budget);
+
+    // System-root anchor must still be intact because non-root anchors are
+    // evicted first!
+    let mut session_b = system_prompt.clone();
+    session_b.extend(token_seq(6, 32));
+    let mut ctx_b = cache_ctx();
+    ctx_b.session_key = "session-b".to_string();
+    let r_b = run_request(&mut sched, session_b, 2, Some(ctx_b));
+    let floor_sys = (system_prompt.len() / BLOCK) * BLOCK;
+    assert!(
+        r_b.cached_tokens >= floor_sys - BLOCK,
+        "system-root anchor must survive trimming of non-root anchors (got {}, expected >= {})",
+        r_b.cached_tokens,
+        floor_sys - BLOCK
+    );
+
+    while store.evict_one_lru() > 0 {}
+    sched.drain_store_paged_releases();
+    assert_eq!(
+        sched
+            .engine
+            .pool()
+            .paged_stats()
+            .expect("paged stats")
+            .live_blocks,
+        0
+    );
+}

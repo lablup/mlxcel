@@ -584,11 +584,27 @@ impl Inner {
             freed += n;
         }
         while self.total_bytes > self.config.capacity_bytes {
+            // Tier 1: shed unanchored retired sliding blocks first (oldest
+            // entry first) so every entry's anchors stay intact.
             let retired_freed = self.evict_one_retired_block(true);
             if retired_freed > 0 {
                 freed += retired_freed;
                 continue;
             }
+            // Tier 2: when multiple entries are resident, evict stale whole
+            // entries (LRU) before stripping anchored retired blocks from the
+            // remaining active entry.
+            if self.entries.len() > 1 {
+                let n = self.evict_oldest();
+                if n > 0 {
+                    metrics.record_evict_lru(n);
+                    freed += n;
+                    continue;
+                }
+            }
+            // Tier 3: only a single entry remains and still exceeds budget —
+            // shed anchored retired blocks (tail-window blocks stay protected)
+            // before falling back to evicting the last entry.
             let anchored_freed = self.evict_one_retired_block(false);
             if anchored_freed > 0 {
                 freed += anchored_freed;
@@ -909,7 +925,10 @@ impl PromptCacheStore {
         let mut entry = entry;
         let mut entry_bytes = entry_bytes;
         while entry_bytes > guard.config.capacity_bytes {
-            if let Some((block_id, freed)) = entry.evict_one_retired_block(true) {
+            let evicted = entry
+                .evict_one_retired_block(true)
+                .or_else(|| entry.evict_one_retired_block(false));
+            if let Some((block_id, freed)) = evicted {
                 guard.pending_paged_block_releases.push(block_id);
                 entry_bytes = entry_bytes.saturating_sub(freed);
                 entry.size_bytes = entry_bytes;

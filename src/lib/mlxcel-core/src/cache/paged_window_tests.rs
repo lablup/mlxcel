@@ -242,3 +242,50 @@ fn retired_cap_evicts_unanchored_blocks_before_anchored_ones() {
     pool.release_sequence(&mut state).unwrap();
     assert_eq!(pool.live_block_count(), 0);
 }
+
+#[test]
+fn tail_window_boundary_block_is_protected_from_prune_and_eviction() {
+    // Reproduce the exact geometry of Bug A: window=32, block=16, len=79
+    // (79 % 16 = 15), floor_to_block(79) = 64 -> needs blocks [32, 64) = {2, 3}.
+    // With logical_start = 48 (block_base = 3), block 2 ([32, 48)) is retired.
+    let mut layer = PagedLayerState::sliding(32);
+    layer.len = 79;
+    layer.logical_start = 48;
+    layer.block_base = 3;
+    assert!(super::is_tail_window_block(&layer, 2, 16));
+    assert!(super::is_tail_window_block(&layer, 3, 16));
+    assert!(!super::is_tail_window_block(&layer, 1, 16));
+    assert!(!super::is_tail_window_block(&layer, 0, 16));
+
+    // Also verify the exact gemma-4-12b-it-4bit numbers:
+    // len = 9471 (9471 % 32 = 31), window = 1024, block = 32,
+    // floor_to_block(9471) = 9440, needs [8416, 9440) = blocks 263..295.
+    let mut gemma4_layer = PagedLayerState::sliding(1024);
+    gemma4_layer.len = 9471;
+    gemma4_layer.logical_start = 8448;
+    gemma4_layer.block_base = 264;
+    assert!(super::is_tail_window_block(&gemma4_layer, 263, 32));
+    assert!(!super::is_tail_window_block(&gemma4_layer, 262, 32));
+
+    // Verify `prune_retired(..., 0)` keeps block 2 even with keep_unanchored=0.
+    let mut pool = pool();
+    pool.set_retain_retired(true);
+    let mut state = sliding_state();
+    // Prefill to 80 tokens (retires blocks 0, 1, 2; block_base = 3), then
+    // simulate a 1-token rewind/state at len=79 with block 2 still retired.
+    append(&mut pool, &mut state, 79);
+    append(&mut pool, &mut state, 1);
+    assert_eq!(state.layers[0].block_base, 3);
+    // Simulate len=79 while block_base=3 (block 2 in retired).
+    state.layers[0].len = 79;
+    let released = pool.prune_retired(&mut state.layers[0], 0).unwrap();
+    assert_eq!(released, 2, "only blocks 0 and 1 should be pruned");
+    let remaining: Vec<usize> = state.layers[0].retired.iter().map(|(a, _)| *a).collect();
+    assert_eq!(
+        remaining,
+        vec![2],
+        "tail-window boundary block 2 must survive prune_retired(..., 0)"
+    );
+    pool.release_sequence(&mut state).unwrap();
+    assert_eq!(pool.live_block_count(), 0);
+}

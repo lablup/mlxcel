@@ -7415,7 +7415,9 @@ impl CachePool {
         if let Some(state) = self.active.get(&id).and_then(|s| s.paged.as_ref()) {
             for layer in state.borrow_mut().layers.iter_mut() {
                 if layer.window.is_some() {
-                    layer.anchors = anchors.to_vec();
+                    layer.anchors.extend_from_slice(anchors);
+                    layer.anchors.sort_unstable();
+                    layer.anchors.dedup();
                 }
             }
         }

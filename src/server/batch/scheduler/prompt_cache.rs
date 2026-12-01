@@ -530,24 +530,17 @@ impl BatchScheduler {
             return;
         }
         let history_tokens = match ctx.history_prefix_tokens.take() {
-            Some(ids) => ids,
-            None => match history_prompt {
+            Some(ids) => Some(ids),
+            None => history_prompt.and_then(|text| {
                 // No pre-tokenizer on the dispatch thread; encode here with the
                 // same convention so the two vectors stay comparable.
-                Some(text) => {
-                    match crate::server::model_provider::tokenize_prompt_for_generation(
-                        &self.tokenizer,
-                        &text,
-                    ) {
-                        Ok(ids) => ids,
-                        Err(err) => {
-                            tracing::debug!("history-boundary tokenization failed: {err}");
-                            return;
-                        }
-                    }
-                }
-                None => return,
-            },
+                crate::server::model_provider::tokenize_prompt_for_generation(
+                    &self.tokenizer,
+                    &text,
+                )
+                .map_err(|err| tracing::debug!("history-boundary tokenization failed: {err}"))
+                .ok()
+            }),
         };
 
         let min_prefix = self
@@ -555,14 +548,25 @@ impl BatchScheduler {
             .as_ref()
             .map(|s| s.min_prefix_tokens())
             .unwrap_or(0);
-        ctx.history_prefix_tokens =
+        ctx.history_prefix_tokens = history_tokens.and_then(|history_tokens| {
             history_boundary_len(&history_tokens, prompt_tokens, min_prefix)
-                .map(|boundary| prompt_tokens[..boundary].to_vec());
+                .map(|boundary| prompt_tokens[..boundary].to_vec())
+        });
 
         // The system-prompt root (#2885 Part B), clipped the same way and kept
-        // only strictly before the history boundary.
-        let Some(min_prompt) = crate::server::prompt_cache::system_root_min_prompt_tokens() else {
-            return;
+        // only strictly before the history boundary. For paged sliding families
+        // (`anchors_only`), the root only records a lightweight sliding-window
+        // block anchor (no prefill split or state copy), so it is active by
+        // default unless `MLXCEL_PROMPT_CACHE_SYSTEM_ROOT` overrides its
+        // minimum prompt length.
+        let min_prompt = if anchors_only {
+            crate::server::prompt_cache::system_root_min_prompt_tokens().unwrap_or(0)
+        } else {
+            let Some(min_prompt) = crate::server::prompt_cache::system_root_min_prompt_tokens()
+            else {
+                return;
+            };
+            min_prompt
         };
         let root_tokens = match root_tokens {
             Some(ids) => Some(ids),

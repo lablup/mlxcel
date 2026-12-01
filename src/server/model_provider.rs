@@ -635,6 +635,7 @@ pub struct ModelProvider {
     created_at: i64,
     loaded: Arc<AtomicBool>,
     snapshot_reuse_capable: Arc<AtomicBool>,
+    paged_sliding_capable: Arc<AtomicBool>,
     chat_unavailable: Arc<AtomicBool>,
     batch_metrics: Arc<BatchMetrics>,
     batch_observability: Arc<BatchObservability>,
@@ -1216,6 +1217,7 @@ impl ModelProvider {
             created_at: crate::server::clock::unix_seconds_now(),
             loaded: Arc::new(AtomicBool::new(false)),
             snapshot_reuse_capable: Arc::new(AtomicBool::new(false)),
+            paged_sliding_capable: Arc::new(AtomicBool::new(false)),
             chat_unavailable,
             batch_metrics,
             batch_observability,
@@ -1258,6 +1260,8 @@ impl ModelProvider {
         let loaded_clone = loaded.clone();
         let snapshot_reuse_capable = Arc::new(AtomicBool::new(false));
         let snapshot_reuse_capable_clone = snapshot_reuse_capable.clone();
+        let paged_sliding_capable = Arc::new(AtomicBool::new(false));
+        let paged_sliding_capable_clone = paged_sliding_capable.clone();
         let chat_unavailable = Arc::new(AtomicBool::new(false));
         let chat_unavailable_clone = chat_unavailable.clone();
         let single_stream_queue_admission = Arc::new(AtomicBool::new(
@@ -1284,6 +1288,7 @@ impl ModelProvider {
             request_rx,
             loaded_clone,
             snapshot_reuse_capable_clone,
+            paged_sliding_capable_clone,
             chat_unavailable_clone,
             worker_model_id,
             metrics_clone,
@@ -1298,6 +1303,7 @@ impl ModelProvider {
             created_at,
             loaded,
             snapshot_reuse_capable,
+            paged_sliding_capable,
             batch_metrics,
             batch_observability,
             chat_unavailable,
@@ -1347,6 +1353,7 @@ impl ModelProvider {
         let (request_tx, request_rx) = mpsc::channel::<ModelRequest>();
         let loaded = Arc::new(AtomicBool::new(false));
         let snapshot_reuse_capable = Arc::new(AtomicBool::new(false));
+        let paged_sliding_capable = Arc::new(AtomicBool::new(false));
         let single_stream_queue_admission = Arc::new(AtomicBool::new(false));
 
         let worker_handle = model_worker::spawn_xla_model_worker(
@@ -1368,6 +1375,7 @@ impl ModelProvider {
             created_at,
             loaded,
             snapshot_reuse_capable,
+            paged_sliding_capable,
             batch_metrics,
             batch_observability,
             chat_unavailable: Arc::new(AtomicBool::new(false)),
@@ -1644,6 +1652,8 @@ impl ModelProvider {
         let loaded_clone = loaded.clone();
         let snapshot_reuse_capable = Arc::new(AtomicBool::new(false));
         let snapshot_reuse_capable_clone = snapshot_reuse_capable.clone();
+        let paged_sliding_capable = Arc::new(AtomicBool::new(false));
+        let paged_sliding_capable_clone = paged_sliding_capable.clone();
         let single_stream_queue_admission = Arc::new(AtomicBool::new(
             uses_single_stream_queue_admission(&model_path),
         ));
@@ -1723,6 +1733,7 @@ impl ModelProvider {
             request_rx,
             loaded_clone,
             snapshot_reuse_capable_clone,
+            paged_sliding_capable_clone,
             chat_unavailable_clone,
             worker_model_id,
             sched_config,
@@ -1739,6 +1750,7 @@ impl ModelProvider {
             created_at,
             loaded,
             snapshot_reuse_capable,
+            paged_sliding_capable,
             batch_metrics,
             batch_observability,
             max_queue_depth,
@@ -1777,6 +1789,8 @@ impl ModelProvider {
         let loaded_clone = loaded.clone();
         let snapshot_reuse_capable = Arc::new(AtomicBool::new(false));
         let snapshot_reuse_capable_clone = snapshot_reuse_capable.clone();
+        let paged_sliding_capable = Arc::new(AtomicBool::new(false));
+        let paged_sliding_capable_clone = paged_sliding_capable.clone();
         let single_stream_queue_admission = Arc::new(AtomicBool::new(
             uses_single_stream_queue_admission(&model_path),
         ));
@@ -1847,6 +1861,7 @@ impl ModelProvider {
             request_rx,
             loaded_clone,
             snapshot_reuse_capable_clone,
+            paged_sliding_capable_clone,
             chat_unavailable_clone,
             worker_model_id,
             sched_config,
@@ -1863,6 +1878,7 @@ impl ModelProvider {
             created_at,
             loaded,
             snapshot_reuse_capable,
+            paged_sliding_capable,
             batch_metrics,
             batch_observability,
             max_queue_depth,
@@ -1940,6 +1956,12 @@ impl ModelProvider {
     /// Whether the loaded generation model supports model-owned snapshot reuse.
     pub fn supports_snapshot_reuse(&self) -> bool {
         self.snapshot_reuse_capable.load(Ordering::Acquire)
+    }
+
+    /// Whether the loaded generation model stores FP16 sliding layers in the
+    /// paged pool and anchors history / system-root reuse points (issue #3256).
+    pub fn supports_paged_sliding_state(&self) -> bool {
+        self.paged_sliding_capable.load(Ordering::Acquire)
     }
 
     /// Whether the generation worker reached a terminal no-chat state.

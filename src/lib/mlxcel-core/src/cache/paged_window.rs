@@ -130,7 +130,10 @@ impl PagedBlockPool {
     ) -> Result<usize, String> {
         let block_size = self.layout.block_size.max(1);
         let unanchored: Vec<usize> = (0..layer.retired.len())
-            .filter(|&i| !anchored(layer, layer.retired[i].0, block_size))
+            .filter(|&i| {
+                let abs = layer.retired[i].0;
+                !anchored(layer, abs, block_size) && !is_tail_window_block(layer, abs, block_size)
+            })
             .collect();
         let drop = unanchored.len().saturating_sub(keep_unanchored);
         let mut released = 0;
@@ -233,6 +236,52 @@ pub(in crate::cache) fn anchored(layer: &PagedLayerState, abs: usize, block_size
         let end = anchor.div_ceil(block_size);
         (first..end).contains(&abs)
     })
+}
+
+/// Whether absolute block `abs` lies in the window of `layer`'s smallest
+/// (earliest) anchor, typically the system-prompt root (issue #3256).
+///
+/// Used when shedding anchored retired blocks under extreme single-entry
+/// budget pressure so intermediate turn anchors are trimmed before the
+/// system-prompt root.
+pub(in crate::cache) fn anchored_by_first(
+    layer: &PagedLayerState,
+    abs: usize,
+    block_size: usize,
+) -> bool {
+    let Some(window) = layer.window else {
+        return false;
+    };
+    let Some(&anchor) = layer.anchors.iter().min() else {
+        return false;
+    };
+    let first = anchor.saturating_sub(window) / block_size;
+    let end = anchor.div_ceil(block_size);
+    (first..end).contains(&abs)
+}
+
+/// Whether absolute block `abs` is required to adopt `layer` at its own
+/// block-aligned tail `floor_to_block(layer.len)` (issue #3256).
+///
+/// When `layer.len` is not a multiple of `block_size`, `logical_start` can
+/// advance one block past `(floor_to_block(layer.len) - window) / block_size`,
+/// retiring that boundary block. Evicting it would make an alive entry
+/// unadoptable even at its own end.
+pub(in crate::cache) fn is_tail_window_block(
+    layer: &PagedLayerState,
+    abs: usize,
+    block_size: usize,
+) -> bool {
+    let Some(window) = layer.window else {
+        return false;
+    };
+    let tail_boundary = (layer.len / block_size) * block_size;
+    if tail_boundary == 0 {
+        return false;
+    }
+    let first = tail_boundary.saturating_sub(window) / block_size;
+    let end = tail_boundary / block_size;
+    (first..end).contains(&abs)
 }
 
 /// The retired entry to evict next: the oldest unanchored block, or the

@@ -174,7 +174,13 @@ impl DetachedPagedCacheSet {
     /// Evict a single retired sliding block from this set, preferring the
     /// oldest unanchored block across layers (lowest absolute block index).
     /// When `unanchored_only` is `false`, falls back to the oldest anchored
-    /// retired block if no unanchored retired block remains.
+    /// retired block outside the earliest (system-root) anchor window, and
+    /// only then to the earliest anchor window itself.
+    ///
+    /// Never evicts a retired block required to adopt the entry at its own
+    /// block-aligned tail `floor_to_block(layer.len)` (see
+    /// `is_tail_window_block`), so an alive entry always remains adoptable at
+    /// its own end.
     ///
     /// Removes the block from the layer's retired list and from
     /// `retained_blocks`, decrements `real_pool_bytes`, and returns
@@ -186,22 +192,39 @@ impl DetachedPagedCacheSet {
         unanchored_only: bool,
     ) -> Option<(PagedBlockId, usize)> {
         let block_size = self.paged_layout.block_size.max(1);
-        let mut best: Option<(usize, usize, usize)> = None; // (abs, layer_idx, retired_pos)
-        for (layer_idx, layer) in self.paged_state.layers.iter().enumerate() {
-            if layer.window.is_none() || layer.retired.is_empty() {
-                continue;
-            }
-            for (pos, &(abs, _)) in layer.retired.iter().enumerate() {
-                if unanchored_only && super::paged::window::anchored(layer, abs, block_size) {
-                    continue;
+        let find_oldest =
+            |skip_anchored: bool, skip_first_anchor: bool| -> Option<(usize, usize)> {
+                let mut best: Option<(usize, usize, usize)> = None; // (abs, layer_idx, retired_pos)
+                for (layer_idx, layer) in self.paged_state.layers.iter().enumerate() {
+                    if layer.window.is_none() || layer.retired.is_empty() {
+                        continue;
+                    }
+                    for (pos, &(abs, _)) in layer.retired.iter().enumerate() {
+                        if super::paged::window::is_tail_window_block(layer, abs, block_size) {
+                            continue;
+                        }
+                        if skip_anchored && super::paged::window::anchored(layer, abs, block_size) {
+                            continue;
+                        }
+                        if skip_first_anchor
+                            && super::paged::window::anchored_by_first(layer, abs, block_size)
+                        {
+                            continue;
+                        }
+                        if best.is_none_or(|(best_abs, _, _)| abs < best_abs) {
+                            best = Some((abs, layer_idx, pos));
+                        }
+                        break; // `layer.retired` is sorted ascending by `abs`
+                    }
                 }
-                if best.is_none_or(|(best_abs, _, _)| abs < best_abs) {
-                    best = Some((abs, layer_idx, pos));
-                }
-                break; // `layer.retired` is sorted ascending by `abs`
-            }
-        }
-        let (_, layer_idx, pos) = best?;
+                best.map(|(_, layer_idx, pos)| (layer_idx, pos))
+            };
+
+        let (layer_idx, pos) = if unanchored_only {
+            find_oldest(true, false)?
+        } else {
+            find_oldest(false, true).or_else(|| find_oldest(false, false))?
+        };
         let (_, block_id) = self.paged_state.layers[layer_idx].retired.remove(pos);
         let freed_bytes = self
             .real_layer_block_bytes
@@ -1175,14 +1198,47 @@ impl CachePool {
                         )
                     })?);
                 }
+                // Carry forward anchored retired blocks strictly before `base`
+                // so multi-turn continuations retain the system-root and
+                // earlier turn-boundary anchors even after older turns are
+                // evicted from the prompt-cache store (issue #3256).
+                let inherited_anchors: Vec<usize> = layer
+                    .anchors
+                    .iter()
+                    .copied()
+                    .filter(|&a| a <= target_tokens)
+                    .collect();
+                let mut inherited_retired = Vec::new();
+                if !inherited_anchors.is_empty() {
+                    let probe = PagedLayerState {
+                        block_ids: Vec::new(),
+                        len: target_tokens,
+                        logical_start: start,
+                        block_base: base,
+                        window: Some(window),
+                        retired: Vec::new(),
+                        anchors: inherited_anchors.clone(),
+                    };
+                    for &(abs, block_id) in &layer.retired {
+                        if abs < base && super::paged::window::anchored(&probe, abs, block_size) {
+                            inherited_retired.push((abs, block_id));
+                        }
+                    }
+                    for (offset, &block_id) in layer.block_ids.iter().enumerate() {
+                        let abs = layer.block_base + offset;
+                        if abs < base && super::paged::window::anchored(&probe, abs, block_size) {
+                            inherited_retired.push((abs, block_id));
+                        }
+                    }
+                }
                 *out = PagedLayerState {
                     block_ids: ids,
                     len: target_tokens,
                     logical_start: start,
                     block_base: base,
                     window: Some(window),
-                    retired: Vec::new(),
-                    anchors: Vec::new(),
+                    retired: inherited_retired,
+                    anchors: inherited_anchors,
                 };
             } else if layer.len == 0 {
                 // A layer with no attention KV stays empty.
@@ -1194,7 +1250,13 @@ impl CachePool {
         let retained: Vec<PagedBlockId> = paged_state
             .layers
             .iter()
-            .flat_map(|layer| layer.block_ids.iter().copied())
+            .flat_map(|layer| {
+                layer
+                    .block_ids
+                    .iter()
+                    .copied()
+                    .chain(layer.retired.iter().map(|&(_, id)| id))
+            })
             .collect();
 
         // Pin every cloned block twice, with rollback on the first failure so
@@ -1225,7 +1287,7 @@ impl CachePool {
             for (layer_idx, layer) in paged_state.layers.iter().enumerate() {
                 if let Some(per_block) = pool.real_block_bytes(layer_idx) {
                     real_layer_block_bytes[layer_idx] = per_block;
-                    total += layer.block_ids.len() * per_block;
+                    total += (layer.block_ids.len() + layer.retired.len()) * per_block;
                     any = true;
                 }
             }
