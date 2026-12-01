@@ -1644,7 +1644,7 @@ impl Gemma3Wrapper {
                     }
                     _ => modes.mode_for_layer(layer_idx),
                 };
-                LayerState::new(kind, mode)
+                LayerState::new(&kind, mode)
             })
             .collect()
     }

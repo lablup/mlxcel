@@ -910,3 +910,70 @@ fn llama4_runs_under_paged_decode_override_with_scheduler_owned_state() {
         "follow-up turn must hit the donated Llama 4 snapshot"
     );
 }
+
+fn paged_scheduler_for(loaded: LoadedModel) -> BatchScheduler {
+    let (_tx, rx) = mpsc::channel();
+    let sched = BatchScheduler::with_config(
+        loaded,
+        MlxcelTokenizer::stub(),
+        vec![999],
+        rx,
+        4,
+        8,
+        Arc::new(BatchMetrics::new()),
+        Arc::new(BatchObservability::new()),
+        0,
+        false,
+        PreemptionPolicy::default(),
+        1,
+        DecodeStorageBackend::Paged,
+    );
+    install_thread_local_default_stream(sched.generation_stream.as_ref());
+    sched
+}
+
+#[test]
+fn deepseek_v4_scheduler_runs_under_paged_override() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = crate::models::deepseek_v4::deepseek_v4_tests::tiny_deepseek_v4_model();
+    let mut sched = paged_scheduler_for(LoadedModel::DeepSeekV4(model));
+    assert_eq!(
+        sched.engine.model().sequence_state_layout().backend,
+        SequenceStateBackend::SchedulerOwned
+    );
+    let seq_id = sched
+        .allocate_sequence_state()
+        .expect("allocation under --decode-storage-backend paged succeeds");
+    assert_eq!(
+        sched.engine.pool().layer_state(seq_id).map(<[_]>::len),
+        Some(sched.engine.model().num_layers())
+    );
+    sched.engine.pool_mut().release(seq_id);
+
+    let rx = enqueue(&mut sched, prompt(10));
+    let result = run_to_completion(&mut sched, &rx);
+    assert_eq!(result.generated_token_ids.len(), 1);
+}
+
+#[test]
+fn iquestloopcoder_scheduler_runs_under_paged_override() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let wrapper = crate::models::iquestloopcoder_tests::tiny_iquestloopcoder_wrapper();
+    let mut sched = paged_scheduler_for(LoadedModel::IQuestLoopCoder(wrapper));
+    assert_eq!(
+        sched.engine.model().sequence_state_layout().backend,
+        SequenceStateBackend::SchedulerOwned
+    );
+    let seq_id = sched
+        .allocate_sequence_state()
+        .expect("allocation under --decode-storage-backend paged succeeds");
+    assert_eq!(
+        sched.engine.pool().layer_state(seq_id).map(<[_]>::len),
+        Some(sched.engine.model().num_layers())
+    );
+    sched.engine.pool_mut().release(seq_id);
+
+    let rx = enqueue(&mut sched, prompt(6));
+    let result = run_to_completion(&mut sched, &rx);
+    assert_eq!(result.generated_token_ids.len(), 1);
+}

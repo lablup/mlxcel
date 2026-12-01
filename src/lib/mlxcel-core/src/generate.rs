@@ -1022,6 +1022,20 @@ pub trait LanguageModel {
         None
     }
 
+    /// Per-layer token lengths mirrored into the paged shadow state for a
+    /// scheduler-owned sequence.
+    ///
+    /// The default reports [`crate::cache::LayerState::visible_len`] for each
+    /// layer. A family whose non-KV state grows with absolute position (for
+    /// example DeepSeek V4's pooling caches) overrides this to report the
+    /// monotonic token offset instead.
+    fn layer_state_paged_lengths(&self, layers: &[crate::cache::LayerState]) -> Vec<usize> {
+        layers
+            .iter()
+            .map(crate::cache::LayerState::visible_len)
+            .collect()
+    }
+
     /// The forward of a scheduler-owned family over the per-layer state the
     /// pool holds: `rows[i]` is the state of row `i` of `request.input_ids`.
     ///

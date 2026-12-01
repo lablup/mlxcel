@@ -569,6 +569,10 @@ impl LanguageModel for VisionLanguageModel {
         self.text_model.layer_state_snapshot_spec()
     }
 
+    fn layer_state_paged_lengths(&self, layers: &[mlxcel_core::cache::LayerState]) -> Vec<usize> {
+        self.text_model.layer_state_paged_lengths(layers)
+    }
+
     fn forward_layer_state(
         &self,
         request: &mlxcel_core::cache::LayerStateForward<'_>,

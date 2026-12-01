@@ -1599,7 +1599,7 @@ impl KimiLinearModel {
         }
         for (layer_idx, (state, layer)) in row.iter().zip(&self.layers).enumerate() {
             let expected = Self::layer_kind(layer.is_linear);
-            if !state.matches_kind(expected) {
+            if !state.matches_kind(&expected) {
                 return Err(format!(
                     "KimiLinear forward: row {row_idx}, layer {layer_idx} holds {} storage, expected {expected:?}",
                     state.storage_name()

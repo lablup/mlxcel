@@ -594,8 +594,9 @@ impl<M: LanguageModel> Engine<M> {
     /// Mirror a model-owned family's sequence storage into the pool's paged
     /// bookkeeping (a no-op for a pure dense pool and for pool-backed rows).
     pub fn sync_sequence_storage(&mut self, id: SequenceId) {
-        let synced = if self.pool.layer_state(id).is_some() {
-            self.pool.sync_paged_state_with_layer_state(id)
+        let synced = if let Some(layers) = self.pool.layer_state(id) {
+            let lens = self.model.layer_state_paged_lengths(layers);
+            self.pool.sync_paged_state_with_lengths(id, &lens)
         } else {
             self.model.sync_sequence_storage(id, &mut self.pool)
         };

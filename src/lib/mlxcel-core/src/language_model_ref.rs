@@ -353,6 +353,10 @@ impl<M: LanguageModel + ?Sized> LanguageModel for &M {
         (**self).layer_state_snapshot_spec()
     }
 
+    fn layer_state_paged_lengths(&self, layers: &[crate::cache::LayerState]) -> Vec<usize> {
+        (**self).layer_state_paged_lengths(layers)
+    }
+
     fn forward_layer_state(
         &self,
         request: &crate::cache::LayerStateForward<'_>,

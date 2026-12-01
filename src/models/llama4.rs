@@ -1797,7 +1797,7 @@ impl Llama4Wrapper {
                 if matches!(kind, LayerStateKind::Chunked { .. }) {
                     warn_llama4_chunked_kv_mode_ignored(mode);
                 }
-                LayerState::new(kind, mode)
+                LayerState::new(&kind, mode)
             })
             .collect()
     }

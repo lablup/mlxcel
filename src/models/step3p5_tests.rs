@@ -34,7 +34,7 @@ fn assert_cache_kinds(caches: &[LayerState], expected_rotating: &[bool]) {
 fn build_layer_state(config: &Step3p5Config) -> Vec<LayerState> {
     Step3p5Model::layer_kinds_for(config)
         .into_iter()
-        .map(|kind| LayerState::new(kind, KVCacheMode::Fp16))
+        .map(|kind| LayerState::new(&kind, KVCacheMode::Fp16))
         .collect()
 }
 

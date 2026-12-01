@@ -1419,13 +1419,13 @@ impl AfmoeModel {
                 } else {
                     LayerStateKind::Full
                 };
-                let mode = match kind {
+                let mode = match &kind {
                     LayerStateKind::Sliding { window } => {
-                        modes.rotating_mode_for_layer(layer_idx, window)
+                        modes.rotating_mode_for_layer(layer_idx, *window)
                     }
                     _ => modes.mode_for_layer(layer_idx),
                 };
-                LayerState::new(kind, mode)
+                LayerState::new(&kind, mode)
             })
             .collect()
     }

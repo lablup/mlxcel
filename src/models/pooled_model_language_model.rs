@@ -478,6 +478,10 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
         self.model.layer_state_snapshot_spec()
     }
 
+    fn layer_state_paged_lengths(&self, layers: &[LayerState]) -> Vec<usize> {
+        self.model.layer_state_paged_lengths(layers)
+    }
+
     fn forward_layer_state(
         &self,
         request: &LayerStateForward<'_>,

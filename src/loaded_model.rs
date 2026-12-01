@@ -835,6 +835,10 @@ impl LanguageModel for LoadedModel {
         delegate_language_model!(self, layer_state_snapshot_spec())
     }
 
+    fn layer_state_paged_lengths(&self, layers: &[mlxcel_core::cache::LayerState]) -> Vec<usize> {
+        delegate_language_model!(self, layer_state_paged_lengths(layers))
+    }
+
     fn forward_layer_state(
         &self,
         request: &mlxcel_core::cache::LayerStateForward<'_>,

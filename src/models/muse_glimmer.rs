@@ -297,7 +297,7 @@ impl MuseGlimmerTextWrapper {
     fn build_layer_state(model: &MuseGlimmerTextModel) -> Vec<LayerState> {
         Self::layer_kinds_for(model)
             .into_iter()
-            .map(|kind| LayerState::new(kind, KVCacheMode::Fp16))
+            .map(|kind| LayerState::new(&kind, KVCacheMode::Fp16))
             .collect()
     }
 
