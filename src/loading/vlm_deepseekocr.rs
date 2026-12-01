@@ -292,11 +292,22 @@ pub(crate) fn load_unlimited_ocr_vlm(model_path: &Path) -> Result<LoadedModel> {
     let clip = ClipEncoder::from_weights(
         &weights,
         "vision_model",
-        unlimited_ocr_clip_config(),
+        if dash.is_some() {
+            // The DASH reference inherits DeepSeek OCR's 1e-6 encoder epsilon.
+            deepseekocr_clip_config()
+        } else {
+            unlimited_ocr_clip_config()
+        },
         gs,
         bits,
     )
     .map_err(|e| anyhow::anyhow!("Failed to load Unlimited-OCR CLIP encoder: {}", e))?;
+    let clip = if dash.is_some() {
+        // mlx-vlm 5061bd7f uses nn.GELU(), not v1's quick GELU.
+        clip.with_activation(mlxcel_core::utils::GeluActivation::Erf)
+    } else {
+        clip
+    };
     let projector = UnifiedLinear::from_weights(&weights, "projector.layers", gs, bits)
         .map_err(|e| anyhow::anyhow!("Failed to load Unlimited-OCR projector: {}", e))?;
     let image_newline = load_required_vector(

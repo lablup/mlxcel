@@ -97,19 +97,18 @@ struct ClipLayer {
 }
 
 impl ClipLayer {
-    fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+    fn forward(&self, x: &MlxArray, activation: GeluActivation) -> UniquePtr<MlxArray> {
         let y = self.attn.forward(&self.layer_norm1.forward(x));
         let x = mlxcel_core::add(x, &y);
         let y = self.fc1.forward(&self.layer_norm2.forward(&x));
-        // The reference MLP is `quick_gelu`, `x * sigmoid(1.702 x)` (mlx-vlm
-        // `deepseekocr/vision.py`), not erf GELU (#3235).
-        let y = GeluActivation::Fast.apply(&y);
+        let y = activation.apply(&y);
         let y = self.fc2.forward(&y);
         mlxcel_core::add(&x, &y)
     }
 }
 
 pub struct ClipEncoder {
+    activation: GeluActivation,
     config: ClipConfig,
     class_embedding: UniquePtr<MlxArray>,    // (hidden,)
     position_embedding: UniquePtr<MlxArray>, // (num_positions, hidden)
@@ -242,6 +241,7 @@ impl ClipEncoder {
         }
 
         Ok(Self {
+            activation: GeluActivation::Fast,
             class_embedding,
             position_embedding,
             // `pre_layrnorm` is `nn.LayerNorm(hidden)` in the reference: MLX
@@ -251,6 +251,11 @@ impl ClipEncoder {
             config,
             layers,
         })
+    }
+
+    pub(crate) fn with_activation(mut self, activation: GeluActivation) -> Self {
+        self.activation = activation;
+        self
     }
 
     /// `patch_embeds`: the SAM grid `(B, gh, gw, hidden)`. Returns
@@ -276,7 +281,7 @@ impl ClipEncoder {
 
         x = self.pre_layrnorm.forward(&x);
         for layer in &self.layers {
-            x = layer.forward(&x);
+            x = layer.forward(&x, self.activation);
         }
         x
     }

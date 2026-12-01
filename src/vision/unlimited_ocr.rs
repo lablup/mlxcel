@@ -80,11 +80,16 @@ impl UnlimitedOcrVlModel {
     }
 
     pub(crate) fn new_dash(
-        inner: DeepSeekOcrVlModel,
+        mut inner: DeepSeekOcrVlModel,
         params: DashParams,
         routers: Vec<DashRouter>,
     ) -> Self {
         assert_eq!(routers.len(), inner.text_model.layers.len());
+        for layer in &mut inner.text_model.layers {
+            if let crate::models::deepseek::FeedForward::MoE(moe) = &mut layer.feed_forward {
+                moe.gate.precise_greedy = true;
+            }
+        }
         Self::with_mode(
             inner,
             AttentionMode::Dash(Box::new(DashRuntime { params, routers })),
