@@ -26,6 +26,7 @@ Reports keep their own measured versions, workload definitions and caveats. They
 
 These remain standalone because their reports leave a substantive measurement gate unfilled. This list describes the evidence in the records, not the current GitHub issue status.
 
+- [Gemma 4 31B NVFP4 on B200, optimization log](b200-gemma4-31b-nvfp4-optimization-2026-12-02.md): running record of the B200 (sm_100) work; baseline pp512/tg128 is 2900 tok/s prefill and 51.3 tok/s decode, decode is 97% GPU-busy and the NVFP4 GEMV streams at 1.5 TB/s. Steps are still open.
 - [MLA absorbed decode](mla-absorbed-decode-m1ultra-2026-08-02.md): real-checkpoint token parity was not available; default-on is not justified by synthetic memory savings.
 - [Scheduler-owned sequence state, decode rate on GB10](scheduler-owned-state-decode-gb10-2026-11-23.md): main against the #3254 branch for Gemma 3 and Qwen 3.5 with a null arm; no cell shows a decode regression. Gemma 3 at `B = 4` was 2% to 4% below main on a loaded host and is at or above main (+3% to +6%) on a quiet one.
 - [Turbo3Asym KV host readbacks and the on-device codec on GB10](turbo3-readback-share-gb10-2026-11-27.md): the readback share before #3274 (76% / 78% / 82% of a decode step) and decode after it (4.1x / 3.8x / 4.4x); no Apple Silicon run, and no batched (B>1) decode step was timed.
