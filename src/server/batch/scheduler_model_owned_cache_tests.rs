@@ -836,3 +836,77 @@ fn afmoe_scheduler_under_paged_decode_override_completes_and_reuses_snapshot() {
         crate::models::afmoe::tests::build_tiny_afmoe(),
     ));
 }
+
+/// Issue #3326: Llama 4 under `--decode-storage-backend paged` keeps its
+/// natural backend as `SchedulerOwned`, carries its chunked + full
+/// `LayerState` vector beside the paged shadow block table, completes a
+/// request, donates a snapshot, and reuses it on a follow-up request.
+#[test]
+fn llama4_runs_under_paged_decode_override_with_scheduler_owned_state() {
+    let store = test_store();
+    let (_tx, rx) = mpsc::channel();
+    let mut sched = BatchScheduler::with_config(
+        LoadedModel::Llama4(crate::models::llama4::synthetic_llama4_wrapper()),
+        MlxcelTokenizer::stub(),
+        vec![200_001],
+        rx,
+        4,
+        8,
+        Arc::new(BatchMetrics::new()),
+        Arc::new(BatchObservability::new()),
+        0,
+        false,
+        PreemptionPolicy::default(),
+        1,
+        DecodeStorageBackend::Paged,
+    )
+    .with_prompt_cache(Some(store.clone()));
+    install_thread_local_default_stream(sched.generation_stream.as_ref());
+
+    assert_eq!(
+        sched.engine.model().sequence_state_layout().backend,
+        SequenceStateBackend::SchedulerOwned
+    );
+    assert!(matches!(
+        sched.sequence_state_layout_override(),
+        Some(SequenceStateLayout {
+            backend: SequenceStateBackend::PagedKvCache,
+            ..
+        })
+    ));
+
+    let probe_seq = sched
+        .allocate_sequence_state()
+        .expect("paged override allocation succeeds for Llama 4");
+    {
+        let set = sched
+            .engine
+            .pool()
+            .get(probe_seq)
+            .expect("sequence is active");
+        assert_eq!(set.backend, SequenceStateBackend::PagedKvCache);
+        assert!(set.caches.is_empty());
+        assert_eq!(set.layer_state().map(<[_]>::len), Some(4));
+    }
+    sched.engine.pool_mut().release(probe_seq);
+
+    let first = prompt(12);
+    let rx1 = enqueue(&mut sched, first.clone());
+    run_to_completion(&mut sched, &rx1);
+
+    let stats = store.stats();
+    assert_eq!(stats.inserts, 0, "no detached K/V set was donated");
+    assert_eq!(
+        stats.snapshot_entries, 1,
+        "Llama 4 donates a scheduler-owned snapshot"
+    );
+
+    let mut second = first;
+    second.extend([1, 2, 3, 4]);
+    let rx2 = enqueue(&mut sched, second);
+    run_to_completion(&mut sched, &rx2);
+    assert!(
+        store.stats().snapshot_hits >= 1,
+        "follow-up turn must hit the donated Llama 4 snapshot"
+    );
+}

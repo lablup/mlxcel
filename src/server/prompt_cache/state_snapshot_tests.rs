@@ -593,3 +593,113 @@ fn a_buffered_rotating_ring_refuses_snapshot_donation() {
         "a buffered rotating ring must refuse snapshot donation"
     );
 }
+
+#[test]
+fn chunked_snapshot_matches_llama4_encoder_and_gates_truncation_on_front_trim() {
+    use crate::models::llama4::Llama4Cache;
+    use mlxcel_core::layers::ChunkedKVCache;
+
+    const CHUNK: i32 = 4;
+    const LLAMA4: LayerStateSnapshotSpec = LayerStateSnapshotSpec {
+        family: "llama4",
+        label: "Llama 4",
+        encoding: LayerStateEncoding::Chunked {
+            standard: "standard",
+            chunked: "chunked",
+        },
+    };
+    let kinds = vec![
+        LayerStateKind::Chunked { chunk: CHUNK },
+        LayerStateKind::Full,
+        LayerStateKind::None,
+    ];
+    let policy = StatePolicy::new(LLAMA4, kinds.clone());
+
+    for (prefill, trim_front, expect_truncatable) in [(4, false, true), (6, true, false)] {
+        let mut generic = LayerState::for_kinds(&kinds, None, 0);
+        let mut legacy = [
+            Llama4Cache::Chunked(ChunkedKVCache::new(CHUNK)),
+            Llama4Cache::Regular(KVCache::new()),
+            Llama4Cache::Regular(KVCache::new()),
+        ];
+
+        let k0 = rows(prefill, 1.0);
+        let v0 = rows(prefill, 2.0);
+        let k1 = rows(prefill, 100.0);
+        let v1 = rows(prefill, 101.0);
+
+        let _ = generic[0]
+            .as_chunked_mut()
+            .unwrap()
+            .update_and_fetch(mlxcel_core::copy(&k0), mlxcel_core::copy(&v0));
+        let _ = generic[1]
+            .as_kv_mut()
+            .unwrap()
+            .update_and_fetch(mlxcel_core::copy(&k1), mlxcel_core::copy(&v1));
+        if trim_front {
+            generic[0].as_chunked_mut().unwrap().maybe_trim_front();
+        }
+
+        let _ = legacy[0].update_and_fetch(k0, v0);
+        let _ = legacy[1].update_and_fetch(k1, v1);
+        if trim_front {
+            legacy[0].maybe_trim_front();
+        }
+
+        let got = policy
+            .snapshot(&generic, prefill as usize)
+            .expect("generic chunked snapshot")
+            .expect("non-empty snapshot");
+        let mut want = ModelStateSnapshot::new("llama4", prefill as usize);
+        for (idx, cache) in legacy.iter().enumerate() {
+            cache
+                .snapshot_into(&mut want, &format!("layer{idx}"))
+                .expect("legacy chunked snapshot");
+        }
+
+        assert_eq!(got.family(), want.family());
+        assert_eq!(got.token_len(), want.token_len());
+        let got_names: Vec<&str> = got.tensor_names().collect();
+        let want_names: Vec<&str> = want.tensor_names().collect();
+        assert_eq!(got_names, want_names);
+        for name in got_names {
+            let g = got.tensor(name).unwrap();
+            let w = want.tensor(name).unwrap();
+            assert_eq!(mlxcel_core::array_shape(g), mlxcel_core::array_shape(w));
+            assert_eq!(mlxcel_core::array_dtype(g), mlxcel_core::array_dtype(w));
+            assert!(mlxcel_core::item_bool(&mlxcel_core::array_equal(
+                g, w, false
+            )));
+        }
+
+        // Whole restore works on both sides of the chunk boundary.
+        let restored = policy
+            .restore(LayerState::for_kinds(&kinds, None, 0), &got)
+            .expect("chunked restore");
+        assert_eq!(restored[0].offset(), prefill);
+        assert_eq!(
+            restored[0].as_chunked().unwrap().start_position,
+            if trim_front { prefill - CHUNK } else { 0 }
+        );
+        assert_eq!(restored[1].offset(), prefill);
+
+        // Truncation is offered only while start_position == 0.
+        assert_eq!(policy.truncatable_to(&got, 2), expect_truncatable);
+        let trunc = policy.restore_truncated(LayerState::for_kinds(&kinds, None, 0), &got, 2);
+        if expect_truncatable {
+            let trunc = trunc.expect("untrimmed chunked snapshot truncates");
+            assert_eq!(trunc[0].offset(), 2);
+            assert_eq!(trunc[1].offset(), 2);
+        } else {
+            assert!(trunc.is_err(), "front-trimmed chunked snapshot must refuse");
+        }
+
+        // Chunked families do not produce or restore state checkpoints.
+        assert!(policy.state_checkpoint(&got).is_none());
+        let err = policy
+            .restore_from_checkpoint(LayerState::for_kinds(&kinds, None, 0), &got, &got)
+            .err()
+            .expect("chunked checkpoint restore must error");
+        assert!(err.contains("does not support state checkpoints"), "{err}");
+    }
+}

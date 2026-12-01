@@ -92,6 +92,8 @@ fn for_kinds_builds_the_storage_of_each_kind() {
     // A kind from another table does not match the storage.
     assert!(!state[0].matches_kind(LayerStateKind::sliding(WINDOW + 1)));
     assert!(!state[1].matches_kind(LayerStateKind::Recurrent));
+    assert!(!state[4].matches_kind(LayerStateKind::Chunked { chunk: 5 }));
+    assert_eq!(state[4].as_chunked().map(|c| c.chunk_size), Some(4));
 }
 
 #[test]
@@ -148,6 +150,20 @@ fn rewinds_cover_attention_layers_and_refuse_the_rest() {
     let err = recurrent.rewind_decode_appends(1).expect_err("recurrent");
     assert!(err.contains("recurrent layer cannot rewind"), "{err}");
     assert_eq!(recurrent.visible_len(), 0);
+
+    let mut chunked = LayerState::new(LayerStateKind::Chunked { chunk: 4 }, KVCacheMode::Fp16);
+    let _ = chunked
+        .as_chunked_mut()
+        .expect("chunked layer")
+        .update_and_fetch(kv(6, 0.0), kv(6, 100.0));
+    assert_eq!(chunked.offset(), 6);
+    assert_eq!(chunked.visible_len(), 6);
+    chunked.as_chunked_mut().unwrap().maybe_trim_front();
+    assert_eq!(chunked.visible_len(), 4);
+    let err = chunked.rewind_padded_prefill(1).expect_err("chunked");
+    assert!(err.contains("chunked layer cannot drop"), "{err}");
+    let err = chunked.rewind_decode_appends(1).expect_err("chunked");
+    assert!(err.contains("chunked layer cannot rewind"), "{err}");
 }
 
 #[test]
