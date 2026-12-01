@@ -1882,6 +1882,20 @@ fn parse_serve_args(rest: &[&str]) -> super::ServeArgs {
 }
 
 #[test]
+fn diffusing_interval_requires_a_positive_step_count() {
+    let _lock = cli_env_lock();
+    let defaults = parse_serve_args(&[]);
+    assert_eq!(defaults.diffusion.diffusing_interval.get(), 1);
+    let args = parse_serve_args(&["--diffusing-interval", "3"]);
+    assert_eq!(args.diffusion.diffusing_interval.get(), 3);
+    let err = serve_parse_error(
+        &["--diffusing-interval", "0"],
+        "zero interval must be rejected",
+    );
+    assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+}
+
+#[test]
 fn serve_store_byte_budget_flags_parse() {
     let _lock = cli_env_lock();
     let args = parse_serve_args(&[

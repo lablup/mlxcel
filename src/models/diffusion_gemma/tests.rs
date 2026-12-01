@@ -819,3 +819,52 @@ fn real_model_loads_vision_front_end() {
     assert_eq!(vision.eoi_token_id, 258_882);
     assert_eq!(vision.soft_tokens_per_image, 280);
 }
+
+#[test]
+fn snapshots_only_read_due_canvases_and_do_not_commit_provisional_tokens() {
+    use super::generate::{SnapshotCallback, emit_step_snapshot};
+    let mut previews = Vec::new();
+    let mut emit = |ids: &[i32]| {
+        previews.push(ids.to_vec());
+        previews.len() < 2
+    };
+    let mut snapshots = Some((
+        std::num::NonZeroUsize::new(2).unwrap(),
+        &mut emit as SnapshotCallback,
+    ));
+    let mut prefix = vec![1, 2];
+    assert!(emit_step_snapshot(
+        &mut snapshots,
+        1,
+        &mut prefix,
+        2,
+        &[99],
+        || panic!("off cadence")
+    ));
+    assert!(emit_step_snapshot(
+        &mut snapshots,
+        2,
+        &mut prefix,
+        2,
+        &[99],
+        || vec![3, 4, 5]
+    ));
+    assert!(!emit_step_snapshot(
+        &mut snapshots,
+        4,
+        &mut prefix,
+        2,
+        &[99],
+        || vec![7, 99, 5]
+    ));
+    assert_eq!(previews, [vec![1, 2, 3, 4], vec![1, 2, 7]]);
+    assert_eq!(prefix, [1, 2]);
+    assert!(emit_step_snapshot(
+        &mut None,
+        1,
+        &mut prefix,
+        2,
+        &[99],
+        || panic!("disabled")
+    ));
+}

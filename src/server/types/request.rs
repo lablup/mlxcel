@@ -788,6 +788,29 @@ impl<'de> Deserialize<'de> for Message {
     }
 }
 
+/// Per-request DiffusionGemma controls. Autoregressive workers ignore these.
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(default)]
+pub struct DiffusionRequestOptions {
+    pub diffusing: bool,
+    pub max_denoising_steps: Option<std::num::NonZeroUsize>,
+    pub diffusion_sampler: Option<crate::models::diffusion_gemma::DiffusionSamplerKind>,
+    #[serde(deserialize_with = "deserialize_diffusion_threshold")]
+    pub diffusion_threshold: Option<f32>,
+}
+
+fn deserialize_diffusion_threshold<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f32>, D::Error> {
+    let threshold = Option::<f32>::deserialize(deserializer)?;
+    if threshold.is_some_and(|value| !(0.0..=1.0).contains(&value)) {
+        return Err(serde::de::Error::custom(
+            "diffusion_threshold must be in [0, 1]",
+        ));
+    }
+    Ok(threshold)
+}
+
 /// Sampling parameters shared across endpoints
 ///
 /// All parameters are optional. When not specified in the request,
@@ -796,6 +819,8 @@ impl<'de> Deserialize<'de> for Message {
 #[serde(default)]
 #[derive(Default)]
 pub struct SamplingParams {
+    #[serde(flatten)]
+    pub diffusion: DiffusionRequestOptions,
     /// Maximum number of tokens to generate. Server routes silently clamp an
     /// explicit value to the effective per-slot context window.
     #[serde(alias = "n_predict", alias = "max_completion_tokens")]

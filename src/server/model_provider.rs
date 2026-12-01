@@ -54,6 +54,7 @@ impl RequestRuntimeDefaults {
                 sampler,
                 confidence_threshold: live.diffusion_threshold,
                 max_denoising_steps: live.max_denoising_steps,
+                diffusing_interval: live.diffusing_interval,
             },
         }
     }
@@ -398,6 +399,8 @@ pub enum GenerateEvent {
 /// [`Default`] is the "nothing to report" value rather than a zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TokenMeta {
+    /// Full replacement text, not an append-only token.
+    pub diffusion_snapshot: bool,
     /// The id of the token that produced this piece; b10621's per-frame
     /// `tokens` array is exactly `[token_id]`.
     pub token_id: Option<i32>,
@@ -1123,6 +1126,7 @@ impl ModelProvider {
                 speculative_dispatch,
                 // serve-level diffusion knobs (#217 phase 3).
                 config.max_denoising_steps,
+                config.diffusing_interval,
                 config.diffusion_sampler.clone(),
                 config.diffusion_threshold,
                 batch_metrics,
@@ -1570,6 +1574,7 @@ impl ModelProvider {
             // diffusion knobs default to the engine defaults in this
             // speculative-dispatch-agnostic wrapper.
             None,
+            1,
             "entropy-bound".to_string(),
             0.9,
             batch_metrics,
@@ -1628,6 +1633,7 @@ impl ModelProvider {
         cluster_auth: Option<Arc<crate::distributed::ClusterAuth>>,
         speculative_dispatch: crate::server::SpeculativeDispatch,
         max_denoising_steps: Option<usize>,
+        diffusing_interval: usize,
         diffusion_sampler: String,
         diffusion_threshold: f32,
         batch_metrics: Arc<BatchMetrics>,
@@ -1712,6 +1718,7 @@ impl ModelProvider {
             // serve-level diffusion knobs (#217 phase 3); consumed only by the
             // DiffusionGemma worker loop.
             max_denoising_steps,
+            diffusing_interval,
             diffusion_sampler,
             diffusion_threshold,
         };
@@ -1836,6 +1843,7 @@ impl ModelProvider {
             speculative_dispatch: crate::server::SpeculativeDispatch::Disabled,
             // minimal test path uses the engine diffusion defaults.
             max_denoising_steps: None,
+            diffusing_interval: 1,
             diffusion_sampler: "entropy-bound".to_string(),
             diffusion_threshold: 0.9,
         };
@@ -2515,9 +2523,12 @@ impl ModelProvider {
         F: FnMut(String, TokenMeta, Option<TokenLogprobData>),
         P: FnMut(PrefillStats),
     {
-        self.generate_streaming_native_reserved_runtime(
+        self.generate_streaming_with_meta_reserved_runtime(
             prompt,
             options,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
             media,
             queue_reservation,
             cancelled,
@@ -2527,12 +2538,15 @@ impl ModelProvider {
         )
     }
 
-    /// Native reserved streaming generation with captured runtime defaults.
+    /// Media-aware streaming with token metadata and captured runtime defaults.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn generate_streaming_native_reserved_live<F, P>(
+    pub(crate) fn generate_streaming_with_meta_reserved_live<F, P>(
         &self,
         prompt: String,
         options: ServerGenerateOptions,
+        images: Vec<Vec<u8>>,
+        audio: Vec<Vec<u8>>,
+        videos: Vec<ResolvedVideo>,
         media: MediaRequestMetadata,
         queue_reservation: Option<SingleStreamQueueReservation>,
         cancelled: Arc<AtomicBool>,
@@ -2544,9 +2558,12 @@ impl ModelProvider {
         F: FnMut(String, TokenMeta, Option<TokenLogprobData>),
         P: FnMut(PrefillStats),
     {
-        self.generate_streaming_native_reserved_runtime(
+        self.generate_streaming_with_meta_reserved_runtime(
             prompt,
             options,
+            images,
+            audio,
+            videos,
             media,
             queue_reservation,
             cancelled,
@@ -2557,10 +2574,13 @@ impl ModelProvider {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn generate_streaming_native_reserved_runtime<F, P>(
+    fn generate_streaming_with_meta_reserved_runtime<F, P>(
         &self,
         prompt: String,
         options: ServerGenerateOptions,
+        images: Vec<Vec<u8>>,
+        audio: Vec<Vec<u8>>,
+        videos: Vec<ResolvedVideo>,
         media: MediaRequestMetadata,
         queue_reservation: Option<SingleStreamQueueReservation>,
         cancelled: Arc<AtomicBool>,
@@ -2578,9 +2598,9 @@ impl ModelProvider {
         let response_rx = self.send_generate_request_with_cancellation_and_metadata(
             prompt,
             options,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
+            images,
+            audio,
+            videos,
             media,
             cancelled,
             runtime,

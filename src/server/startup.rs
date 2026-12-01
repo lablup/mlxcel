@@ -684,6 +684,8 @@ pub struct ServerStartupConfig {
     /// `--max-denoising-steps` (issue #217 phase 3). Serve-level diffusion
     /// step-cap override; `None` keeps the checkpoint default.
     pub max_denoising_steps: Option<usize>,
+    /// Number of denoising steps between streamed diffusion progress updates.
+    pub diffusing_interval: usize,
     /// `--diffusion-sampler` (issue #217 phase 3).
     pub diffusion_sampler: String,
     /// `--diffusion-threshold` (issue #217 phase 3).
@@ -919,6 +921,7 @@ impl Default for ServerStartupConfig {
             #[cfg(feature = "surgery")]
             surgery_config_path: None,
             max_denoising_steps: None,
+            diffusing_interval: 1,
             diffusion_sampler: "entropy-bound".to_string(),
             diffusion_threshold: 0.9,
             rope_override: None,
@@ -2148,6 +2151,7 @@ pub(super) fn build_server_config(
         // serve-level diffusion knobs (#217 phase 3); consumed only by the
         // DiffusionGemma worker loop.
         max_denoising_steps: startup.max_denoising_steps,
+        diffusing_interval: startup.diffusing_interval,
         diffusion_sampler: startup.diffusion_sampler.clone(),
         diffusion_threshold: startup.diffusion_threshold,
         // Global loop-detection override (issue #432) from `MLXCEL_LOOP_DETECTION`.
@@ -2357,6 +2361,7 @@ pub(crate) fn warmup_model(model_provider: &ModelProvider) -> Result<()> {
     model_provider.generate(
         "Hello".to_string(),
         ServerGenerateOptions {
+            diffusion: Default::default(),
             admission_notification: None,
             count_prompt_only: false,
             // Inert: the generation bounds are native-route fields (#1477).

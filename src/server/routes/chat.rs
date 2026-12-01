@@ -1388,6 +1388,7 @@ async fn stream_chat_completion(
         primed_close_marker,
         echo_prefill,
     } = generation;
+    options.diffusion.diffusing = request.params.diffusion.diffusing;
     // Retained for the post-completion warm-up (issue #1144). `warmup_enabled`
     // gates the per-token accumulation in the callback so a request that can
     // never warm up pays nothing for it.
@@ -1585,9 +1586,25 @@ async fn stream_chat_completion(
         }));
         let cb_state_for_callback = cb_state.clone();
 
+        let mut snapshot_mode = false;
+        let mut previous_snapshot = None;
+        let shape_snapshot = |raw: &str| {
+            let mut reply = if skip_chat_parsing {
+                crate::server::ShapedResponse {
+                    content: raw.to_owned(),
+                    reasoning_content: None,
+                }
+            } else {
+                shape_plain_chat_reply(raw, primed_open_thinking, answer_wrapper, reasoning_format)
+            };
+            if let Some(prefill) = &echo_prefill {
+                reply.content.insert_str(0, prefill);
+            }
+            reply
+        };
         let result = state
             .model_provider
-            .generate_streaming_with_logprobs_cancellable_videos_declared_reserved_live_with_prefill(
+            .generate_streaming_with_meta_reserved_live(
                 prepared.prompt,
                 options,
                 prepared.image_data,
@@ -1597,7 +1614,30 @@ async fn stream_chat_completion(
                 queue_reservation,
                 cancelled.clone(),
                 &live,
-                |token, lp_data| {
+                |token, meta, lp_data| {
+                    if meta.diffusion_snapshot {
+                        let first = !snapshot_mode;
+                        snapshot_mode = true;
+                        if first && token.is_empty() {
+                            return;
+                        }
+                        let reply = shape_snapshot(&token);
+                        if previous_snapshot.as_ref() != Some(&reply) {
+                            let mut chunk = ChatCompletionChunk::content_with_logprobs(
+                                request_id_inner.clone(),
+                                model_id_inner.clone(),
+                                String::new(),
+                                None,
+                            );
+                            set_snapshot_delta(&mut chunk, &reply, reasoning_alias_field);
+                            let _ = token_events.json(&chunk);
+                            previous_snapshot = Some(reply);
+                        }
+                        return;
+                    }
+                    if token.is_empty() {
+                        return;
+                    }
                     slot.on_token(&token);
                     // Single lock per token (issue #633): accumulate raw text,
                     // push this token's lp_data, run the stream filter, and drain
@@ -1793,6 +1833,29 @@ async fn stream_chat_completion(
                 },
             );
 
+        // Previews are revisions, not generated tokens. Only the committed
+        // result participates in tool parsing, warm-up and reasoning records.
+        let final_snapshot = result.as_ref().ok().filter(|_| snapshot_mode).map(|r| {
+            let reply = shape_snapshot(&r.text);
+            if let Ok(mut cb) = cb_state.lock() {
+                if parse_tools {
+                    cb.accumulated.clone_from(&r.text);
+                }
+                cb.saw_content = !reply.content.is_empty();
+                cb.saw_reasoning_content = reply
+                    .reasoning_content
+                    .as_ref()
+                    .is_some_and(|s| !s.is_empty());
+                if echo_enabled {
+                    cb.echo_content.clone_from(&reply.content);
+                    cb.echo_reasoning = reply.reasoning_content.clone().unwrap_or_default();
+                }
+                if warmup_enabled {
+                    cb.warmup_content.clone_from(&reply.content);
+                }
+            }
+            reply
+        });
         // Flush any remaining buffered content from the stream filter, and
         // resolve its thoughts-in-content form under `none` / `deepseek-legacy`
         // exactly as the per-token callback does.
@@ -2022,7 +2085,7 @@ async fn stream_chat_completion(
         // Send finish chunk. It is the frame that carries this request's
         // speculative acceptance counters (#1314): the totals are final here,
         // and this is the chunk a client already reads for `finish_reason`.
-        let finish = ChatCompletionChunk::finish(
+        let mut finish = ChatCompletionChunk::finish(
             request_id_clone.clone(),
             model_id_clone.clone(),
             finish_reason,
@@ -2034,6 +2097,9 @@ async fn stream_chat_completion(
                 .ok()
                 .and_then(crate::server::types::native_completion::chat_timings),
         );
+        if let Some(reply) = &final_snapshot {
+            set_snapshot_delta(&mut finish, reply, reasoning_alias_field);
+        }
         let _ = finish_events.json(&finish);
 
         // Send usage chunk if requested (stream_options.include_usage)
@@ -2472,6 +2538,20 @@ fn plain_chat_reply(
     (answer, shaped)
 }
 
+/// A replacement frame always includes both channels, even when a revised
+/// canvas has removed all previously displayed text from one of them.
+fn set_snapshot_delta(
+    chunk: &mut ChatCompletionChunk,
+    reply: &crate::server::ShapedResponse,
+    alias: crate::server::ReasoningAliasField,
+) {
+    let delta = &mut chunk.choices[0].delta;
+    let reasoning = reply.reasoning_content.clone().unwrap_or_default();
+    delta.content = Some(reply.content.clone());
+    delta.reasoning = alias.emits_reasoning().then(|| reasoning.clone());
+    delta.reasoning_content = Some(reasoning);
+}
+
 /// Strip reasoning content that would otherwise leak when the prompt primed
 /// an open thinking block and the model never emitted its close marker.
 ///
@@ -2622,7 +2702,7 @@ pub(crate) fn build_generate_options_with_live(
         None => (None, Vec::new()),
     };
 
-    build_server_generate_options_with_live(
+    let mut options = build_server_generate_options_with_live(
         config,
         live,
         RequestOptionOverrides {
@@ -2692,7 +2772,13 @@ pub(crate) fn build_generate_options_with_live(
             n_probs: None,
             post_sampling_probs: None,
         },
-    )
+    );
+    // Only the OpenAI streaming routes consume replacement snapshots.
+    options.diffusion = super::super::types::request::DiffusionRequestOptions {
+        diffusing: false,
+        ..params.diffusion
+    };
+    options
 }
 
 #[cfg(test)]

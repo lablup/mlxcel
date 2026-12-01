@@ -56,6 +56,7 @@ fn sample_result() -> GenerationResult {
 
 fn sample_options() -> crate::server::ServerGenerateOptions {
     crate::server::ServerGenerateOptions {
+        diffusion: Default::default(),
         n_indent: 0,
         t_max_predict_ms: None,
         reasoning_budget_message: None,
@@ -226,6 +227,7 @@ fn generate_with_live_enqueues_the_captured_runtime_defaults() {
         };
         assert_eq!(runtime.decode_timeout, Duration::from_secs(17));
         assert_eq!(runtime.diffusion.max_denoising_steps, Some(29));
+        assert_eq!(runtime.diffusion.diffusing_interval, 3);
         assert_eq!(runtime.diffusion.confidence_threshold, 0.42);
         assert_eq!(
             runtime.diffusion.sampler,
@@ -259,6 +261,7 @@ fn generate_with_live_enqueues_the_captured_runtime_defaults() {
     let mut live = crate::server::ServerConfig::default().live_settings();
     live.timeout_seconds = 17;
     live.max_denoising_steps = Some(29);
+    live.diffusing_interval = 3;
     live.diffusion_sampler = "confidence-threshold".to_string();
     live.diffusion_threshold = 0.42;
 
