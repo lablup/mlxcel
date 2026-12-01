@@ -208,7 +208,7 @@ fn clip_mlp_activation_is_quick_gelu() {
     let dim = 64;
     let layer = activation_probe_layer(dim);
     let x = mlxcel_core::zeros(&[1, 2, dim], mlxcel_core::dtype::FLOAT32);
-    let out = mlxcel_core::utils::array_to_vec_f32(&layer.forward(&x));
+    let out = mlxcel_core::utils::array_to_vec_f32(&layer.forward(&x, GeluActivation::Fast));
     let quick = 1.0 / (1.0 + (-1.702f32).exp());
     assert!((quick - 0.8458).abs() < 1e-4);
     for (index, got) in out.iter().enumerate() {
