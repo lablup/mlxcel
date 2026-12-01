@@ -19,3 +19,5 @@ IREE status codes 13, 14, and 15 or three consecutive failed decode steps stop t
 ## Regression coverage
 
 Scripted worker tests check terminal events and subsequent service. Device fixtures inject prefill and decode errors, compare surviving and replacement token streams with the reference engine, and check the decode failure threshold. The tests cover dense attention, synthetic Mamba2, and a real Mamba2 checkpoint.
+
+All 21 worker tests passed. The dense and recurrent suites passed all 15 device tests on each of IREE local-task and HIP (gfx1151), including the real Mamba2-130M checkpoint. A live server rejected a 50-token prompt against a 32-token capacity and returned HTTP 200 with two generated tokens for the next request. For the server run, a temporary copy of the checkpoint config represented the upper time-step limit as the largest finite double so the strict JSON parser could load it.
