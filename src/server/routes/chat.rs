@@ -717,69 +717,30 @@ pub(crate) async fn non_stream_chat_completion(
 
     // Try to parse tool calls from the output
     if tool_calls::should_parse_tool_calls(&request) {
-        // Surface the thinking scratchpad as `reasoning_content`, replayed
-        // through the streaming `StreamFilter` so both response shapes split
-        // reasoning from content identically. `None` for non-thinking models
-        // leaves the field absent. The no-tools path below extracts it the same
-        // way inside `plain_chat_reply`.
-        let reasoning = extract_reasoning_content(&result.text, primed_open_thinking);
-        let tools = request.tools.as_deref();
-        let mut parsed =
-            tool_calls::parse_tool_calls_with_context(&result.text, tools, primed_open_thinking);
-        if answer_wrapper {
-            parsed.content = tool_calls::strip_answer_wrapper(&parsed.content);
+        let (shaped, parsed) = shape_tool_chat_reply(
+            &result.text,
+            request.tools.as_deref(),
+            primed_open_thinking,
+            answer_wrapper,
+            reasoning_format,
+        );
+        let tool_call_responses = tool_calls::build_tool_call_responses(&parsed, &request);
+        if !tool_call_responses.is_empty() {
+            return Ok(Json(
+                ChatCompletionResponse::new_with_tool_calls(
+                    request_id,
+                    model_id,
+                    shaped.content,
+                    tool_call_responses,
+                    result.prompt_tokens,
+                    result.completion_tokens,
+                    logprobs,
+                )
+                .with_cached_tokens(cached_tokens, prompt_cache_enabled)
+                .with_reasoning_content_alias_field(shaped.reasoning_content, reasoning_alias_field)
+                .with_timings(timings.clone()),
+            ));
         }
-
-        // Harmony (GPT-OSS) carries its `analysis` channel as reasoning inside
-        // the parse result; prefer it over the StreamFilter-derived `reasoning`,
-        // which does not recognise Harmony's `<|channel|>` markers. Every other
-        // family leaves `parsed.reasoning_content` `None` and keeps the
-        // StreamFilter value.
-        let reasoning = parsed
-            .reasoning_content
-            .clone()
-            .or_else(|| reasoning.clone());
-
-        if parsed.has_tool_calls() {
-            let tool_call_responses = tool_calls::build_tool_call_responses(&parsed, &request);
-            if !tool_call_responses.is_empty() {
-                let answer = strip_unclosed_primed_thinking(
-                    parsed.content.clone(),
-                    &result.text,
-                    primed_open_thinking,
-                );
-                let shaped = crate::server::shape_response(
-                    reasoning_format,
-                    answer.clone(),
-                    || {
-                        tool_calls::content_with_thinking_block(
-                            &result.text,
-                            &answer,
-                            reasoning.as_deref(),
-                        )
-                    },
-                    reasoning.clone(),
-                );
-                return Ok(Json(
-                    ChatCompletionResponse::new_with_tool_calls(
-                        request_id,
-                        model_id,
-                        shaped.content,
-                        tool_call_responses,
-                        result.prompt_tokens,
-                        result.completion_tokens,
-                        logprobs,
-                    )
-                    .with_cached_tokens(cached_tokens, prompt_cache_enabled)
-                    .with_reasoning_content_alias_field(
-                        shaped.reasoning_content,
-                        reasoning_alias_field,
-                    )
-                    .with_timings(timings.clone()),
-                ));
-            }
-        }
-
         // A forced tool_choice that ends here was not satisfied (#1319): either
         // the template is instruction-only, or the named filter above dropped
         // every call. Say so in the log; the client still gets the output.
@@ -789,17 +750,6 @@ pub(crate) async fn non_stream_chat_completion(
             &result.finish_reason,
         );
 
-        // No tool calls found, but tool parsing was enabled — use the cleaned
-        // content from the parser (thinking blocks and structural markers
-        // stripped) instead of the raw generation output.
-        let answer =
-            strip_unclosed_primed_thinking(parsed.content, &result.text, primed_open_thinking);
-        let shaped = crate::server::shape_response(
-            reasoning_format,
-            answer.clone(),
-            || tool_calls::content_with_thinking_block(&result.text, &answer, reasoning.as_deref()),
-            reasoning.clone(),
-        );
         crate::server::reasoning_echo::record_reply(
             &state,
             echo_scope.as_ref(),
@@ -1589,18 +1539,41 @@ async fn stream_chat_completion(
         let mut snapshot_mode = false;
         let mut previous_snapshot = None;
         let shape_snapshot = |raw: &str| {
-            let mut reply = if skip_chat_parsing {
-                crate::server::ShapedResponse {
-                    content: raw.to_owned(),
-                    reasoning_content: None,
-                }
+            let combined;
+            let raw = if let Some(prefill) = &echo_prefill {
+                combined = format!("{prefill}{raw}");
+                &combined
             } else {
-                shape_plain_chat_reply(raw, primed_open_thinking, answer_wrapper, reasoning_format)
+                raw
             };
-            if let Some(prefill) = &echo_prefill {
-                reply.content.insert_str(0, prefill);
+            if skip_chat_parsing {
+                (
+                    crate::server::ShapedResponse {
+                        content: raw.to_owned(),
+                        reasoning_content: None,
+                    },
+                    None,
+                )
+            } else if parse_tools {
+                let (reply, parsed) = shape_tool_chat_reply(
+                    raw,
+                    tools_for_parser.as_deref(),
+                    primed_open_thinking,
+                    answer_wrapper,
+                    reasoning_format,
+                );
+                (reply, Some(parsed))
+            } else {
+                (
+                    shape_plain_chat_reply(
+                        raw,
+                        primed_open_thinking,
+                        answer_wrapper,
+                        reasoning_format,
+                    ),
+                    None,
+                )
             }
-            reply
         };
         let result = state
             .model_provider
@@ -1621,7 +1594,7 @@ async fn stream_chat_completion(
                         if first && token.is_empty() {
                             return;
                         }
-                        let reply = shape_snapshot(&token);
+                        let (reply, _) = shape_snapshot(&token);
                         if previous_snapshot.as_ref() != Some(&reply) {
                             let mut chunk = ChatCompletionChunk::content_with_logprobs(
                                 request_id_inner.clone(),
@@ -1835,12 +1808,11 @@ async fn stream_chat_completion(
 
         // Previews are revisions, not generated tokens. Only the committed
         // result participates in tool parsing, warm-up and reasoning records.
+        let mut snapshot_calls = None;
         let final_snapshot = result.as_ref().ok().filter(|_| snapshot_mode).map(|r| {
-            let reply = shape_snapshot(&r.text);
+            let (reply, parsed) = shape_snapshot(&r.text);
+            snapshot_calls = parsed;
             if let Ok(mut cb) = cb_state.lock() {
-                if parse_tools {
-                    cb.accumulated.clone_from(&r.text);
-                }
                 cb.saw_content = !reply.content.is_empty();
                 cb.saw_reasoning_content = reply
                     .reasoning_content
@@ -1975,11 +1947,13 @@ async fn stream_chat_completion(
 
         if parse_tools && let Ok(cb) = cb_state.lock() {
             let tools_ref = tools_for_parser.as_deref();
-            let mut parsed = tool_calls::parse_tool_calls_with_context(
-                &cb.accumulated,
-                tools_ref,
-                primed_open_thinking,
-            );
+            let mut parsed = snapshot_calls.unwrap_or_else(|| {
+                tool_calls::parse_tool_calls_with_context(
+                    &cb.accumulated,
+                    tools_ref,
+                    primed_open_thinking,
+                )
+            });
             let specific_fn = tool_choice
                 .as_ref()
                 .and_then(|tc| tc.specific_function())
@@ -2484,6 +2458,38 @@ fn chunk_carries_content(chunk: &ChatCompletionChunk) -> bool {
             .as_deref()
             .is_some_and(|s| !s.is_empty())
     })
+}
+
+/// Shape the displayed channels and extract calls from the same complete reply.
+fn shape_tool_chat_reply(
+    raw: &str,
+    tools: Option<&[crate::server::types::request::Tool]>,
+    primed: bool,
+    answer_wrapper: bool,
+    format: crate::server::ReasoningFormat,
+) -> (
+    crate::server::ShapedResponse,
+    tool_calls::ToolCallParseResult,
+) {
+    let parsed = tool_calls::parse_tool_calls_with_context(raw, tools, primed);
+    let answer = if answer_wrapper {
+        tool_calls::strip_answer_wrapper(&parsed.content)
+    } else {
+        parsed.content.clone()
+    };
+    let answer = strip_unclosed_primed_thinking(answer, raw, primed);
+    // Harmony's analysis channel is recognized by the tool parser.
+    let reasoning = parsed
+        .reasoning_content
+        .clone()
+        .or_else(|| extract_reasoning_content(raw, primed));
+    let shaped = crate::server::shape_response(
+        format,
+        answer.clone(),
+        || tool_calls::content_with_thinking_block(raw, &answer, reasoning.as_deref()),
+        reasoning.clone(),
+    );
+    (shaped, parsed)
 }
 
 /// Shape a completed generation into a chat reply when no tool-call parsing

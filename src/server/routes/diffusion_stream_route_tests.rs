@@ -14,6 +14,7 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::{collect_body, scripted_app};
@@ -26,22 +27,35 @@ async fn stream_frames(
     chat: bool,
     drive: impl FnOnce(&ScriptedStreamHandle),
 ) -> Vec<serde_json::Value> {
-    let (app, handle, options_rx) = scripted_app(ServerConfig::default());
-    let mut body = serde_json::json!({
-        "model": "route-test-model", "stream": true, "diffusing": true, "stream_options": {"include_usage":true}
-    });
-    let path = if chat {
-        body["messages"] = serde_json::json!([{"role":"user","content":"hi"}]);
-        "/v1/chat/completions"
+    let (path, body) = if chat {
+        (
+            "/v1/chat/completions",
+            json!({"messages":[{"role":"user","content":"hi"}]}),
+        )
     } else {
-        body["prompt"] = "hi".into();
-        "/v1/completions"
+        ("/v1/completions", json!({"prompt":"hi"}))
     };
-    let request = Request::post(path)
+    stream_request_frames(path, body, drive).await
+}
+
+fn request(path: &str, body: &Value) -> Request<Body> {
+    Request::post(path)
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
-        .unwrap();
-    let response = app.oneshot(request).await.unwrap();
+        .unwrap()
+}
+
+async fn stream_request_frames(
+    path: &str,
+    mut body: Value,
+    drive: impl FnOnce(&ScriptedStreamHandle),
+) -> Vec<Value> {
+    let (app, handle, options_rx) = scripted_app(ServerConfig::default());
+    body["model"] = "route-test-model".into();
+    body["stream"] = true.into();
+    body["diffusing"] = true.into();
+    body["stream_options"] = json!({"include_usage":true});
+    let response = app.oneshot(request(path, &body)).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     drive(&handle);
     let bytes = String::from_utf8(collect_body(response).await).unwrap();
@@ -150,4 +164,87 @@ async fn diffusing_without_an_interval_tick_still_returns_a_final_snapshot() {
         assert_eq!(text, "committed");
         assert_eq!(choice["finish_reason"], "stop");
     }
+}
+
+/// Compare the same committed generation through the JSON and SSE routes.
+/// Give the stream a different preview so the result must come from the commit.
+async fn chat_parity(mut body: Value, preview: &str, committed: &str) -> (Value, Vec<Value>) {
+    let path = "/v1/chat/completions";
+    body["model"] = "route-test-model".into();
+    let (app, handle, _options) = scripted_app(ServerConfig::default());
+    handle.commit(committed);
+    let response = app.oneshot(request(path, &body)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let reply: Value = serde_json::from_slice(&collect_body(response).await).unwrap();
+
+    let frames = stream_request_frames(path, body, |handle| {
+        handle.snapshot(preview);
+        handle.commit(committed);
+    })
+    .await;
+    (reply["choices"][0].clone(), frames)
+}
+
+#[tokio::test]
+async fn diffusing_echo_prefill_preserves_space_at_the_continuation_boundary() {
+    let body = json!({"echo":true, "messages":[
+        {"role":"user","content":"hi"}, {"role":"assistant","content":"Hello"}
+    ]});
+    let (reply, frames) = chat_parity(body, " there", " world").await;
+    assert_eq!(reply["message"]["content"], "Hello world");
+    assert!(
+        frames
+            .iter()
+            .any(|f| f["choices"][0]["delta"]["content"] == "Hello there")
+    );
+    let finish = &frames.last().unwrap()["choices"][0];
+    assert_eq!(finish["finish_reason"], "stop");
+    assert_eq!(finish["delta"]["content"], reply["message"]["content"]);
+}
+
+#[tokio::test]
+async fn diffusing_gemma_tool_call_matches_nonstreaming_without_leaking_syntax() {
+    let body = json!({
+        "messages":[{"role":"user","content":"What is the weather?"}],
+        "tools":[{"type":"function","function":{
+            "name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}
+        }}]
+    });
+    let committed = r#"<think>check</think>Looking it up.<|tool_call>call:get_weather{city:<|"|>Paris<|"|>}<tool_call|>"#;
+    let (reply, frames) = chat_parity(body, "draft", committed).await;
+    let message = &reply["message"];
+    assert_eq!(message["content"], "Looking it up.");
+    assert_eq!(message["reasoning_content"], "check");
+    assert_eq!(reply["finish_reason"], "tool_calls");
+    let finish = &frames.last().unwrap()["choices"][0];
+    assert_eq!(finish["finish_reason"], reply["finish_reason"]);
+    assert_eq!(finish["delta"]["content"], message["content"]);
+    assert_eq!(
+        finish["delta"]["reasoning_content"],
+        message["reasoning_content"]
+    );
+
+    let calls: Vec<_> = frames
+        .iter()
+        .filter_map(|frame| frame["choices"][0]["delta"]["tool_calls"].as_array())
+        .flatten()
+        .collect();
+    assert_eq!(message["tool_calls"].as_array().unwrap().len(), 1);
+    let expected = &message["tool_calls"][0]["function"];
+    let mut names = Vec::new();
+    let mut arguments = String::new();
+    for delta in calls {
+        assert_eq!(delta["index"], 0);
+        if let Some(name) = delta["function"]["name"].as_str() {
+            names.push(name);
+        }
+        if let Some(fragment) = delta["function"]["arguments"].as_str() {
+            arguments.push_str(fragment);
+        }
+    }
+    assert_eq!(names, ["get_weather"]);
+    assert_eq!(names[0], expected["name"]);
+    assert_eq!(arguments, expected["arguments"]);
+    let args: Value = serde_json::from_str(&arguments).unwrap();
+    assert_eq!(args, json!({"city":"Paris"}));
 }

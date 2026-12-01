@@ -1067,7 +1067,7 @@ impl ModelProvider {
             }
             Ok(provider)
         } else {
-            let mut provider = Self::new_with_full_config_and_speculative_dispatch_and_lora(
+            let mut provider = Self::new_with_full_config_and_diffusing_interval(
                 model_path,
                 adapter_path,
                 config.lora_adapters.clone(),
@@ -1574,7 +1574,6 @@ impl ModelProvider {
             // diffusion knobs default to the engine defaults in this
             // speculative-dispatch-agnostic wrapper.
             None,
-            1,
             "entropy-bound".to_string(),
             0.9,
             batch_metrics,
@@ -1582,15 +1581,8 @@ impl ModelProvider {
         )
     }
 
-    /// variant that also accepts the resolved
-    /// [`crate::server::SpeculativeDispatch`].
-    ///
-    /// Use this from `new_with_server_config_and_prompt_cache` so the
-    /// `--draft-model` / `--draft-kind` flags actually reach the worker
-    /// thread. The default [`crate::server::SpeculativeDispatch::Disabled`]
-    /// preserves bit-exact baseline behaviour for the non-speculative
-    /// path.
-    #[allow(clippy::too_many_arguments)]
+    /// Constructs a provider with speculative dispatch and the default diffusion
+    /// snapshot interval of one denoising step.
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_full_config_and_speculative_dispatch_and_lora(
         model_path: PathBuf,
@@ -1623,6 +1615,92 @@ impl ModelProvider {
         context_size_total: usize,
         explicit_max_kv_size: Option<usize>,
         // b10621 context-retention policy at the KV bound (#1472).
+        context_retention: crate::server::batch::ContextRetentionPolicy,
+        kv_cache_budget: Option<crate::memory_estimate::PagedBudgetDirective>,
+        kv_admission_watermark: f64,
+        enable_vlm_prefix_cache: bool,
+        serving_mode: crate::distributed::disaggregated::ServingMode,
+        decode_peers: Vec<std::net::SocketAddr>,
+        serving_bind: Option<std::net::SocketAddr>,
+        cluster_auth: Option<Arc<crate::distributed::ClusterAuth>>,
+        speculative_dispatch: crate::server::SpeculativeDispatch,
+        max_denoising_steps: Option<usize>,
+        diffusion_sampler: String,
+        diffusion_threshold: f32,
+        batch_metrics: Arc<BatchMetrics>,
+        batch_observability: Arc<BatchObservability>,
+    ) -> Result<Self> {
+        Self::new_with_full_config_and_diffusing_interval(
+            model_path,
+            adapter_path,
+            lora_adapters,
+            lora_runtime,
+            max_batch_size,
+            max_queue_depth,
+            prefill_chunk_policy,
+            enable_preemption,
+            preemption_policy,
+            max_batch_prefill,
+            max_batch_prefill_tokens,
+            prefill_grant_interval,
+            decode_storage_backend,
+            pipeline_parallel_runtime,
+            vision_cache_size,
+            lang_bias_config,
+            reasoning_budget,
+            sleep_idle_seconds,
+            prompt_cache_store,
+            kv_cache_mode,
+            batch_kv_quant,
+            max_kv_size,
+            kv_unified,
+            context_size_total,
+            explicit_max_kv_size,
+            context_retention,
+            kv_cache_budget,
+            kv_admission_watermark,
+            enable_vlm_prefix_cache,
+            serving_mode,
+            decode_peers,
+            serving_bind,
+            cluster_auth,
+            speculative_dispatch,
+            max_denoising_steps,
+            1,
+            diffusion_sampler,
+            diffusion_threshold,
+            batch_metrics,
+            batch_observability,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_full_config_and_diffusing_interval(
+        model_path: PathBuf,
+        adapter_path: Option<PathBuf>,
+        lora_adapters: Vec<crate::lora::LoraAdapterSpec>,
+        lora_runtime: Option<Arc<crate::lora::RuntimeLoraSet>>,
+        max_batch_size: usize,
+        max_queue_depth: usize,
+        prefill_chunk_policy: mlxcel_core::prefill_plan::PrefillChunkPolicy,
+        enable_preemption: bool,
+        preemption_policy: crate::server::config::PreemptionPolicy,
+        max_batch_prefill: usize,
+        max_batch_prefill_tokens: Option<usize>,
+        prefill_grant_interval: Option<usize>,
+        decode_storage_backend: crate::server::DecodeStorageBackend,
+        pipeline_parallel_runtime: Option<crate::server::PipelineParallelRuntimeConfig>,
+        vision_cache_size: usize,
+        lang_bias_config: Option<mlxcel_core::lang_analyzer::LangBiasConfig>,
+        reasoning_budget: Option<crate::server::thinking_budget::ThinkingBudget>,
+        sleep_idle_seconds: i64,
+        prompt_cache_store: Option<Arc<crate::server::prompt_cache::PromptCacheStore>>,
+        kv_cache_mode: mlxcel_core::cache::KVCacheMode,
+        batch_kv_quant: mlxcel_core::cache::BatchKvQuantConfig,
+        max_kv_size: Option<usize>,
+        kv_unified: bool,
+        context_size_total: usize,
+        explicit_max_kv_size: Option<usize>,
         context_retention: crate::server::batch::ContextRetentionPolicy,
         kv_cache_budget: Option<crate::memory_estimate::PagedBudgetDirective>,
         kv_admission_watermark: f64,
