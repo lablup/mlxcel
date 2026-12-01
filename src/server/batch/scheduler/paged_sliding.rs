@@ -65,9 +65,13 @@ impl BatchScheduler {
             .configure_sliding_retention(retain, cap);
     }
 
-    /// Per-layer retired-block cap: the store's byte capacity shared by the
-    /// pool's sequences, divided by the bytes one retired block costs across
-    /// every sliding layer. Unbounded until the pool's rows exist.
+    /// Per-layer retired-block cap: the store's byte capacity shared across
+    /// the currently open live sequences, divided by the bytes one retired
+    /// block costs across every sliding layer. Using `active_count()` rather
+    /// than the static `max_sequences()` slot table prevents a large queue
+    /// depth from shrinking a 2 GiB budget below a single 1024-token anchor
+    /// window on Gemma 4 12B; the store enforces `capacity_bytes` across all
+    /// retained entries on donation. Unbounded until the pool's rows exist.
     fn sliding_retired_cap_blocks(&self) -> usize {
         let Some(store) = self.prompt_cache.as_ref() else {
             return 0;
@@ -87,9 +91,8 @@ impl BatchScheduler {
         if per_block == 0 {
             return usize::MAX;
         }
-        let sequences = self.engine.pool().max_sequences().max(1);
-        (store.capacity_bytes() / sequences / per_block)
-            .max(mlxcel_core::cache::REWIND_RESERVE_BLOCKS)
+        let active = self.engine.pool().active_count().max(1);
+        (store.capacity_bytes() / active / per_block).max(mlxcel_core::cache::REWIND_RESERVE_BLOCKS)
     }
 
     /// Record the system-prompt root, history boundary, and any configured
