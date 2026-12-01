@@ -21,14 +21,14 @@ use mlxcel_core::dtype;
 use mlxcel_core::layers::LayerNorm;
 
 #[test]
-fn compiled_vision_rotary_matches_eager_for_low_precision_inputs() {
+fn compiled_vision_rotary_matches_eager_for_supported_input_dtypes() {
     let _guard = mlx_test_guard();
     let key = mlxcel_core::random_key(3634);
     let freqs = unsafe { mlxcel_core::random_uniform(-3.0, 3.0, &[13, 32], dtype::FLOAT32, &*key) };
     let input =
         unsafe { mlxcel_core::random_uniform(-2.0, 2.0, &[13, 3, 64], dtype::FLOAT32, &*key) };
     let tables = super::VisionRotaryTables::new(&freqs);
-    for dt in [dtype::FLOAT16, dtype::BFLOAT16] {
+    for dt in [dtype::FLOAT16, dtype::BFLOAT16, dtype::FLOAT32] {
         let x = mlxcel_core::astype(&input, dt);
         let expected = super::super::qwen2_vl::apply_rotary_pos_emb_vision(&x, &freqs);
         let actual = tables.apply(&x);
