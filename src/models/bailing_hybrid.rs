@@ -602,6 +602,18 @@ impl ModelArgs {
                 self.partial_rotary_factor
             ));
         }
+        // The MLA layers rotate exactly `qk_rope_head_dim` channels of a tensor
+        // whose last axis is that width, so the upper-bound half of the check
+        // above is already satisfied by `validate`'s per-field bound. Evenness
+        // is not: MLX enforces it by throwing inside `fast_rope`, which crosses
+        // the cxx bridge as an uncatchable abort at the first forward pass.
+        if !self.qk_rope_head_dim.is_multiple_of(2) {
+            return Err(format!(
+                "Bailing hybrid qk_rope_head_dim ({}) must be even; the MLA layers rotate channel \
+                 pairs over that width, and MLX throws on an odd rope `dims`",
+                self.qk_rope_head_dim
+            ));
+        }
         Ok(())
     }
 
@@ -888,6 +900,45 @@ fn validate_norm(weights: &WeightMap, key: &str, dim: usize) -> Result<(), Strin
     Ok(())
 }
 
+/// Validate one absorbed MLA plane (`embed_q` or `unembed_out`), a per-head
+/// matrix `[num_heads, out_features, in_features]`.
+///
+/// [`MultiLinear`] forwards the plane into a matmul unmediated, so a wrong head,
+/// output or input axis aborts inside MLX at the first forward pass rather than
+/// returning a load error. The shipped `-mlx-*bit` layout carries these planes
+/// pre-split, which puts them outside every other check in this module.
+fn validate_multi_linear(
+    weights: &WeightMap,
+    prefix: &str,
+    num_heads: usize,
+    out_features: usize,
+    in_features: usize,
+    group_size: i32,
+    bits: i32,
+) -> Result<(), String> {
+    let name = format!("{prefix}.weight");
+    let weight = weights
+        .get(&name)
+        .ok_or_else(|| format!("Weight not found: {name}"))?;
+    let shape = mlxcel_core::array_shape(weight);
+    if shape.len() != 3 || !dim_eq(shape[0], num_heads) || !dim_eq(shape[1], out_features) {
+        return Err(format!(
+            "unexpected {name} shape {shape:?}: expected [{num_heads}, {out_features}, \
+             {in_features}] (per-head absorbed MLA plane)"
+        ));
+    }
+    let quantized = weights.contains_key(&format!("{prefix}.scales"));
+    if !quantized && !dim_eq(shape[2], in_features) {
+        return Err(format!(
+            "unexpected {name} shape {shape:?}: expected [{num_heads}, {out_features}, \
+             {in_features}] (per-head absorbed MLA plane)"
+        ));
+    }
+    // Reconciles the packed input width from the scales when the plane is
+    // quantized, and is a no-op for a regular one.
+    validate_quantized_packing(weights, prefix, in_features, group_size, bits)
+}
+
 fn validate_mlp(
     weights: &WeightMap,
     prefix: &str,
@@ -996,6 +1047,51 @@ pub fn validate_weights(weights: &WeightMap, args: &ModelArgs) -> Result<(), Str
                 group_size,
                 bits,
             )?;
+            // The absorbed planes the MLA layers multiply against. A shipped
+            // `-mlx-*bit` checkpoint carries them pre-split; `sanitize_weights`
+            // produces them from `kv_b_proj` otherwise, and the registry's
+            // direct `from_weights` path can still see the raw plane.
+            let embed_q = format!("{attention}.embed_q");
+            let unembed_out = format!("{attention}.unembed_out");
+            if weights.contains_key(&format!("{embed_q}.weight"))
+                || weights.contains_key(&format!("{unembed_out}.weight"))
+            {
+                validate_multi_linear(
+                    weights,
+                    &embed_q,
+                    args.num_attention_heads,
+                    args.qk_nope_head_dim,
+                    args.kv_lora_rank,
+                    group_size,
+                    bits,
+                )?;
+                validate_multi_linear(
+                    weights,
+                    &unembed_out,
+                    args.num_attention_heads,
+                    args.v_head_dim,
+                    args.kv_lora_rank,
+                    group_size,
+                    bits,
+                )?;
+            } else if let Some(kv_b_proj) = weights.get(&format!("{attention}.kv_b_proj.weight")) {
+                // `split_kv_b_proj` reshapes with `-1`, so it cannot catch a
+                // wrong latent width on its own; a quantized plane is checked
+                // there by `infer_mla_quantization_params`.
+                let shape = mlxcel_core::array_shape(kv_b_proj);
+                let rows = args.num_attention_heads * (args.qk_nope_head_dim + args.v_head_dim);
+                let quantized = weights.contains_key(&format!("{attention}.kv_b_proj.scales"));
+                if shape.len() != 2
+                    || !dim_eq(shape[0], rows)
+                    || (!quantized && !dim_eq(shape[1], args.kv_lora_rank))
+                {
+                    return Err(format!(
+                        "unexpected {attention}.kv_b_proj.weight shape {shape:?}: expected \
+                         [{rows}, {}] before the `kv_b_proj` split",
+                        args.kv_lora_rank
+                    ));
+                }
+            }
         } else {
             validate_projection(
                 weights,
@@ -1050,6 +1146,21 @@ pub fn validate_weights(weights: &WeightMap, args: &ModelArgs) -> Result<(), Str
         if args.is_moe_layer(layer) {
             let router = router_prefix(weights, &mlp)?;
             validate_projection(weights, &router, args.num_experts, hidden, group_size, bits)?;
+            if args.moe_router_enable_expert_bias {
+                let key = format!("{mlp}.gate.expert_bias");
+                if let Some(bias) = weights.get(&key) {
+                    let shape = mlxcel_core::array_shape(bias);
+                    if shape.len() != 1 || !dim_eq(shape[0], args.num_experts) {
+                        return Err(format!(
+                            "unexpected {key} shape {shape:?}: expected [{}]. The router adds it \
+                             to the score row, so a different length either broadcasts silently \
+                             and changes the selection on every token or aborts inside MLX on the \
+                             first routed forward",
+                            args.num_experts
+                        ));
+                    }
+                }
+            }
             if args.has_shared_expert() {
                 validate_mlp(
                     weights,
@@ -1392,12 +1503,21 @@ impl HybridLinearAttention {
 
         // Upstream starts from a float32 zero state, so the first step's
         // `h * exp(g) + k^T v` promotes to float32 rather than settling in the
-        // activation dtype.
-        let initial = mlxcel_core::zeros(
-            &[b, self.num_heads, self.head_dim, self.head_dim],
-            mlxcel_core::dtype::FLOAT32,
-        );
-        let state = cache.state.as_deref().unwrap_or(&initial);
+        // activation dtype. Built only when the cache holds none: after the
+        // first token the carried state is the one to use, and constructing an
+        // unused zero tensor here would add a node per layer on every decode
+        // step.
+        let initial;
+        let state = match cache.state.as_deref() {
+            Some(state) => state,
+            None => {
+                initial = mlxcel_core::zeros(
+                    &[b, self.num_heads, self.head_dim, self.head_dim],
+                    mlxcel_core::dtype::FLOAT32,
+                );
+                &initial
+            }
+        };
         let (out, new_state) = if l > 1 && self.chunked_prefill {
             gla_chunked(&q, &k, &v, &self.decay, self.scale, Some(state), GLA_CHUNK)
         } else {

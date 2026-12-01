@@ -31,6 +31,7 @@
 
 use super::{
     ModelArgs, Quantization, TokenIdField, chunked_prefill_enabled_from, sanitize_weights,
+    validate_weights,
 };
 use crate::models::bailing_moe::BailingMoeGate;
 use crate::models::bailing_moe_linear::{layer_decay, layer_decay_unshifted};
@@ -657,6 +658,56 @@ fn validation_rejects_topk_group_above_n_group() {
     args.topk_group = args.n_group + 1;
     let error = args.validate().unwrap_err();
     assert!(error.contains("topk_group"), "{error}");
+}
+
+#[test]
+fn validation_rejects_an_odd_mla_rotary_width() {
+    // The GLA rotary width is checked even; the MLA width is a separate config
+    // field and needs the same check, or `fast_rope` throws at the first
+    // forward pass rather than the load returning an error.
+    let mut args = real_config();
+    args.qk_rope_head_dim = 63;
+    let error = args.validate().unwrap_err();
+    assert!(error.contains("qk_rope_head_dim"), "{error}");
+}
+
+#[test]
+fn validate_weights_rejects_a_mis_shaped_absorbed_plane_and_expert_bias() {
+    let args = tiny_config();
+
+    // The pre-split layout the mlx-community conversion ships.
+    let mut weights = tiny_weights(&args);
+    validate_weights(&weights, &args).unwrap();
+    weights.insert(
+        "model.layers.1.attention.embed_q.weight".into(),
+        filled(&[2, 2, 3]),
+    );
+    let error = validate_weights(&weights, &args).unwrap_err();
+    assert!(error.contains("embed_q"), "{error}");
+
+    // The raw layout: `split_kv_b_proj` reshapes with -1, so a wrong latent
+    // width has to be caught here.
+    let mut weights = tiny_weights(&args);
+    weights.remove("model.layers.1.attention.embed_q.weight");
+    weights.remove("model.layers.1.attention.unembed_out.weight");
+    weights.insert(
+        "model.layers.1.attention.kv_b_proj.weight".into(),
+        filled(&[2 * (2 + 3), 3]),
+    );
+    let error = validate_weights(&weights, &args).unwrap_err();
+    assert!(error.contains("kv_b_proj"), "{error}");
+    weights.insert(
+        "model.layers.1.attention.kv_b_proj.weight".into(),
+        filled(&[2 * (2 + 3), 2]),
+    );
+    validate_weights(&weights, &args).unwrap();
+
+    // The router correction bias is added to the score row, so its length has
+    // to match the expert count.
+    let mut weights = tiny_weights(&args);
+    weights.insert("model.layers.1.mlp.gate.expert_bias".into(), zeros(&[3]));
+    let error = validate_weights(&weights, &args).unwrap_err();
+    assert!(error.contains("expert_bias"), "{error}");
 }
 
 #[test]
