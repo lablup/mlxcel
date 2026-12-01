@@ -1373,8 +1373,11 @@ jobs:
         github.event.inputs.windows == 'true' ||
         github.event.inputs.targets == 'windows'
       )
+    # No `packaging` environment: these jobs use no secret, and that
+    # environment admits only main and v* refs, which would stop the
+    # build-only runs that validate them from a branch. Uploads are still
+    # limited to a workflow run from main by resolve-source.
     runs-on: windows-latest
-    environment: packaging
     permissions:
       contents: write
     timeout-minutes: 300
@@ -1540,7 +1543,6 @@ jobs:
             # the validated configuration in docs/installation.md.
             cuda_archs: "121"
     runs-on: ${{ matrix.runner }}
-    environment: packaging
     permissions:
       contents: write
     timeout-minutes: 300
