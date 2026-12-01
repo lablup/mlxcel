@@ -4,7 +4,7 @@
 iterators, backed by ``openai.AsyncOpenAI`` and ``httpx.AsyncClient``. The
 managed-server lifecycle (spawn, readiness polling) runs synchronously inside
 ``__init__`` because it is a one-time blocking setup; every generation method is
-async. The model id resolves lazily on the first request.
+async. The model id resolves lazily on the first generation call.
 """
 
 from __future__ import annotations
@@ -53,6 +53,7 @@ class AsyncLLM:
         port: Optional[int] = None,
         timeout: Optional[httpx.Timeout] = None,
         startup_timeout: float = 600.0,
+        auto_download: bool = True,
         transport: Optional[httpx.AsyncBaseTransport] = None,
         **server_kwargs: Any,
     ) -> None:
@@ -64,7 +65,8 @@ class AsyncLLM:
         one-time blocking setup). Passing ``base_url``, ``socket`` without a model, or
         ``transport`` selects connect mode: no subprocess. Combining a model with
         ``base_url`` or ``transport`` raises :class:`~mlxcel.errors.MlxcelError`.
-        Unlike the sync client, the model id resolves lazily on the first request.
+        Unlike the sync client, the model id resolves lazily on the first generation
+        call; ``models()`` lists ids without resolving this one.
 
         Args:
             model: Model to serve in managed mode (passed to ``mlxcel serve -m``): a
@@ -78,8 +80,14 @@ class AsyncLLM:
                 it is also handed to the spawned server via the ``LLAMA_API_KEY``
                 environment variable (never argv).
             binary: Path to (or name of) the ``mlxcel`` executable. Falls back to the
-                ``MLXCEL_BIN`` environment variable, then ``mlxcel`` on ``PATH``.
-                Managed mode only.
+                ``MLXCEL_BIN`` environment variable, then ``mlxcel`` on ``PATH``,
+                then a previously provisioned download, then an on-demand
+                download (see ``auto_download``). Managed mode only.
+            auto_download: Provision the engine binary on demand when no installed
+                ``mlxcel`` is found. An installed binary (``binary=``,
+                ``MLXCEL_BIN`` or ``PATH``) always wins over the download, and
+                ``MLXCEL_NO_DOWNLOAD=1`` forbids fetching one entirely. Managed
+                mode only.
             host: TCP host for the spawned server. Setting it (or ``port``) forces TCP
                 instead of the default Unix socket. Managed mode only.
             port: TCP port for the spawned server; defaults to a free ephemeral port
@@ -125,6 +133,7 @@ class AsyncLLM:
                     socket,
                     api_key,
                     startup_timeout,
+                    auto_download,
                     timeout,
                     server_kwargs,
                 )
@@ -185,6 +194,7 @@ class AsyncLLM:
         socket: Optional[str],
         api_key: Optional[str],
         startup_timeout: float,
+        auto_download: bool,
         timeout: httpx.Timeout,
         server_kwargs: Dict[str, Any],
     ) -> str:
@@ -192,6 +202,7 @@ class AsyncLLM:
         self._server = ManagedServer(
             model,
             binary=binary,
+            auto_download=auto_download,
             host=host,
             port=port,
             socket_path=socket,
@@ -230,12 +241,13 @@ class AsyncLLM:
         """The resolved model id.
 
         Raises:
-            MlxcelError: if accessed before any request has resolved it. Await a
-                generation call (or :meth:`models`) first, or pass an explicit
-                ``model=`` override.
+            MlxcelError: if accessed before a generation call has resolved it.
+                Await ``generate``, ``stream``, ``chat`` or ``chat_stream``
+                first; :meth:`models` lists the server's ids without resolving
+                this one.
         """
         if self._model is None:
-            raise MlxcelError("Model id not resolved yet. Await a request first, or pass model=.")
+            raise MlxcelError("Model id not resolved yet. Await a generation call first.")
         return self._model
 
     @property

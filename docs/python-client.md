@@ -1,5 +1,7 @@
 # Python client
 
+[한국어](python-client.ko.md) | [Installation](installation.md)
+
 `mlxcel` ships a pure-Python client that drives the OpenAI-compatible server (`mlxcel serve`) from Python. It either spawns and supervises a local server process (managed mode) or connects to an already-running one (connect mode), auto-discovers the served model id, and exposes the raw `openai` client for the full API surface (tools, `response_format`, logprobs, multimodal).
 
 This is Phase 1 of Python integration. It builds entirely on the existing HTTP server: no native extension, and no changes to the Rust inference core. The package lives in [`python/`](../python) and is published under the import name `mlxcel`.
@@ -11,7 +13,116 @@ pip install ./python          # from a repo checkout
 pip install "./python[dev]"     # adds pytest, ruff, mypy
 ```
 
-Requires Python 3.11 or newer. Runtime dependencies are `openai>=1.40` and `httpx>=0.27`. Managed mode additionally needs the `mlxcel` binary; the client finds it via the `binary=` argument, the `MLXCEL_BIN` environment variable, or `mlxcel` on `PATH`, in that order. See [Installation](installation.md) for building the binary.
+Requires Python 3.11 or newer. Runtime dependencies are `openai>=1.40`, `httpx>=0.27`, and `platformdirs>=4.0`. Managed mode additionally needs the `mlxcel` engine binary. The wheel does not carry one (a Linux CUDA build is hundreds of megabytes, past PyPI's per-file limit), so the client provisions it on demand — see [Getting the engine binary](#getting-the-engine-binary).
+
+## Getting the engine binary
+
+Managed mode needs an `mlxcel` executable. The client resolves it in this order and stops at the first hit:
+
+1. `binary=` passed to `LLM` / `AsyncLLM`.
+2. The `MLXCEL_BIN` environment variable.
+3. `mlxcel` on `PATH` (for example a Homebrew install).
+4. A previously provisioned download in the cache, for the pinned release (a cache
+   entry for some other version is only picked up when you ask for that version).
+5. An on-demand download of the pinned release — only when nothing above exists.
+
+So an engine you installed yourself always wins; the download is a fallback for when there is none.
+
+### On-demand provisioning
+
+On macOS arm64 or Linux, the first managed-mode use with no installed binary downloads the release asset for this platform, verifies its sha256 against the published `.sha256`, extracts the executable into a per-version cache, and runs it:
+
+```python
+import mlxcel
+
+# No mlxcel on PATH: prints a download line, then runs.
+with mlxcel.LLM("mlx-community/Qwen3-4B-4bit") as llm:
+    print(llm.generate("hello"))
+```
+
+To pre-fetch without loading a model (CI, air-gapped staging, the first run of a deployment):
+
+```bash
+python -m mlxcel install              # pinned release
+python -m mlxcel install --version 0.8.1
+python -m mlxcel install --force      # re-download over the cache
+python -m mlxcel install -v           # log the provisioning steps (cache hits stay at DEBUG)
+```
+
+The Python form is `mlxcel.download_binary(version=None, force=False) -> str`, which returns the resolved path. `mlxcel.find_cached_binary()` and `mlxcel.clear_cache()` inspect and reset the cache.
+
+The cache lives under the platform's user cache directory, keyed by version so releases coexist:
+
+| Platform | Path |
+|---|---|
+| macOS | `~/Library/Caches/mlxcel/bin/<version>/bin/mlxcel` |
+| Linux | `~/.cache/mlxcel/bin/<version>/bin/mlxcel` |
+
+The version directory is installed as a unit, not just the executable, and keeps
+the archive's relative layout — the runtime files stay in the engine's directory —
+because the engine resolves them relative to its own location:
+
+| Path | Contents |
+|---|---|
+| `<version>/bin/mlxcel` | the engine |
+| `<version>/bin/mlx.metallib` | macOS only: Metal kernels, found in the engine's own directory |
+| `<version>/bin/mlxcel-server` | macOS only: companion server binary. The Linux asset ships no server, and the client never fetches one |
+| `<version>/include/...` | Linux only: CCCL / CUTLASS headers the runtime JIT compiles against |
+
+On macOS a lone `mlxcel` still runs ordinary subcommands such as `--version`, but any
+code path that loads a Metal kernel (inference, `tune`) traps with `SIGTRAP` and prints
+nothing, because MLX's Metal device loader searches only the binary's own directory; the
+Homebrew formula installs the same three files together. On Linux the JIT looks for
+`<exe-dir>/../include`, which is where the header tree is placed.
+
+Platforms and assets:
+
+| OS / arch | Release asset |
+|---|---|
+| macOS arm64 | `mlxcel-macos-aarch64.zip` |
+| Linux x86_64 | `mlxcel-linux-x86_64-cuda13.zip` |
+| Linux aarch64 | `mlxcel-linux-aarch64-cuda13.zip` |
+
+Anything else — Windows, macOS Intel — has no published binary; managed mode raises `MlxcelServerError` naming the connect-mode and manual-install routes.
+
+### Turning the download off
+
+Set `MLXCEL_NO_DOWNLOAD=1`, or pass `auto_download=False`, to forbid the automatic download. An explicitly installed binary is still found and used; only step 5 is skipped. This is the setting for a locked-down host that must not fetch from the network. An explicit `python -m mlxcel install` is a deliberate request and is not suppressed by this variable.
+
+### Version binding
+
+The client pins the engine release it provisions (currently `0.8.1`) so a client release always fetches a binary it was tested with rather than silently tracking "latest". `MLXCEL_RELEASE` overrides it for a power user, and `--version` overrides both for one install. An installed binary of any version found on `PATH`, or passed with `binary=` / `MLXCEL_BIN`, is used regardless. The provisioning cache is different: it is keyed by version, so a cached engine for some other release is picked up only when you ask for that version (the pin, `MLXCEL_RELEASE`, or `--version`).
+
+### Linux and CUDA 13
+
+The Linux assets are built against CUDA 13. If your host runs a different CUDA, the downloaded binary may not run: use connect mode against a matching server, or install an engine built for your toolkit and pass it with `binary=` / `MLXCEL_BIN`.
+
+### Integrity
+
+A download is never executed unless its sha256 matched the published `.sha256` sibling.
+Two header layouts are refused outright rather than installed: a Linux archive
+whose `bin/` is not accompanied by its `include/` header tree, and an archive that
+puts an `include` entry anywhere between the engine's own directory and the archive
+root other than the single tree the install lifts to `<install>/include` — a sibling
+of the engine, or higher up beside a package directory that was named something other
+than `bin/`. Either way the install is refused now rather than completed; a Linux
+engine that did lose its header tree would only fail later, at the first kernel
+compile, which is worse than a clean provisioning error. A mismatch or an empty/malformed checksum file raises `MlxcelServerError` and leaves nothing runnable behind. An HTTP failure (offline, a missing release) raises the same error with the manual-install hint rather than hanging.
+
+### Alternatives
+
+Instead of provisioning, install the engine yourself and the client will find it:
+
+```bash
+brew install lablup/tap/mlxcel          # macOS arm64
+# or build from source and add target/release to PATH
+```
+
+Then pass `binary=/path/to/mlxcel`, set `MLXCEL_BIN`, or put it on `PATH`. See [Installation](installation.md) for building the binary.
+
+Connect mode never needs a local engine: pass `base_url=` or `socket=` to reach a running server.
+
+For a supported platform with an unsupported accelerator, or for any custom setup, this table matches the manual download: pick the asset for your OS/arch from the [releases page](https://github.com/lablup/mlxcel/releases), verify it with the sibling `.sha256`, and pass the extracted binary with `binary=`.
 
 ## Managed mode
 
@@ -35,7 +146,7 @@ with mlxcel.LLM("mlx-community/Qwen3-4B-4bit") as llm:
 
 The context manager (`with`) is the recommended form; it guarantees shutdown. The client also registers an `atexit` cleanup and a best-effort finalizer so a leaked handle still stops the server.
 
-Useful managed-mode arguments: `binary=`, `host=`/`port=` (forces TCP and binds there), `socket=` (an explicit Unix socket path), `api_key=`, `ctx_size=`, `n_predict=`, `alias=`, `warmup=`, `extra_args=[...]` (forwarded verbatim to `mlxcel serve`), and `startup_timeout=`.
+Useful managed-mode arguments: `binary=`, `auto_download=`, `host=`/`port=` (forces TCP and binds there), `socket=` (an explicit Unix socket path), `api_key=`, `ctx_size=`, `n_predict=`, `alias=`, `warmup=`, `extra_args=[...]` (forwarded verbatim to `mlxcel serve`), and `startup_timeout=`.
 
 The last group (`ctx_size=`, `n_predict=`, `alias=`, `warmup=`, `extra_args=`) travels through `**server_kwargs`: any extra keyword argument configures the spawned `mlxcel serve` process rather than the client.
 
@@ -92,7 +203,7 @@ with mlxcel.LLM("mlx-community/Qwen3-4B-4bit", socket=str(runtime_dir / "mlxcel.
 
 The CLI equivalent is `mlxcel serve --host "$XDG_RUNTIME_DIR/mlxcel.sock"`.
 
-On macOS, `$TMPDIR` already expands to a per-user path under `/var/folders`, so the default socket is private there. On Linux without an active login session, `$XDG_RUNTIME_DIR` may be absent; fall back to a `0700` subdirectory under your home directory if needed.
+The default is the same short name under `/tmp` on macOS too: `$TMPDIR` there resolves to a long `/var/folders/...` path that would blow past the `sun_path` limit, so the client does not use it. The `/tmp` caveat above therefore applies to macOS as well, and on a shared macOS host the explicit `socket=` above is the way to keep the socket private. On Linux without an active login session, `$XDG_RUNTIME_DIR` may be absent; fall back to a `0700` subdirectory under your home directory if needed.
 
 ## Streaming
 
@@ -193,22 +304,24 @@ async def main():
 asyncio.run(main())
 ```
 
-The managed-server lifecycle (spawn and readiness polling) runs synchronously inside the constructor since it is a one-time blocking setup; every generation call is async. The model id resolves lazily on the first request, so read `llm.model` only after a call has run, or pass an explicit `model=` override.
+The managed-server lifecycle (spawn and readiness polling) runs synchronously inside the constructor since it is a one-time blocking setup; every generation call is async. The model id resolves lazily on the first generation call, so read `llm.model` only after `generate`, `stream`, `chat` or `chat_stream` has run; reading it earlier raises `MlxcelError`. `models()` lists what the server advertises without resolving the id. The first constructor argument selects the mode: `model=` alone means managed mode (a server is spawned), and combining it with `base_url=` or `transport=` raises `MlxcelError` rather than overriding the id of the server you are already talking to.
 
 ## Errors
 
 | Exception | Raised when |
 |-----------|-------------|
 | `MlxcelError` | base class for all client errors (also used for ambiguous arguments) |
-| `MlxcelServerError` | a managed server fails to launch, become ready, or stay alive (carries the captured stderr tail) |
+| `MlxcelServerError` | a managed server fails to launch, become ready, or stay alive (carries the captured stderr tail); also every provisioning failure — no installed binary could be found or provisioned, the platform has no published asset, the requested release does not exist, or the downloaded archive fails its checksum or layout check |
 | `MlxcelTimeoutError` | the managed server does not become ready within `startup_timeout` |
 
-HTTP and API errors from the server propagate as native `openai` SDK exceptions (for example `openai.APIStatusError`), so status codes and response bodies stay visible. Only lifecycle concerns are wrapped in `Mlxcel*` types.
+HTTP and API errors from the server propagate as native `openai` SDK exceptions (for example `openai.APIStatusError`), so status codes and response bodies stay visible. This covers the OpenAI-shaped routes (`/v1/*`). The native `tokenize` and `detokenize` methods post to `/tokenize` and `/detokenize` through a plain `httpx` client, so a server-side failure there raises `httpx.HTTPStatusError` (and a transport failure `httpx.RequestError`), not an `openai` type. The `Mlxcel*` types cover two things: the managed-server lifecycle, and client-side setup and provisioning — locating or downloading the engine binary. They do not wrap a response that the running server actually produced.
 
 ## Troubleshooting
 
 - **Server never becomes ready.** The first run downloads weights before binding the listener. Increase `startup_timeout`, and enable logging to watch progress: `logging.getLogger("mlxcel.server").setLevel(logging.INFO)`. Server stderr (including download and load progress) is forwarded to that logger.
+- **Engine provisioning progress.** The client announces a multi-hundred-megabyte engine download at `WARNING` on the `mlxcel.provision` logger, so the line appears with no logging configuration. Set that logger to `DEBUG` to also see cache hits and transient retries: `logging.getLogger("mlxcel.provision").setLevel(logging.DEBUG)`.
 - **`MlxcelServerError` on startup with a stderr tail.** The child process exited before becoming ready. The attached stderr usually names the cause (model not found, out of memory, bad flag).
-- **Binary not found.** Pass `binary="/path/to/mlxcel"`, set `MLXCEL_BIN`, or put `mlxcel` on `PATH`.
+- **Binary not found.** Install one (`brew install lablup/tap/mlxcel`, or build it), pass `binary="/path/to/mlxcel"`, set `MLXCEL_BIN`, or put `mlxcel` on `PATH`. Without any of those, managed mode downloads the pinned release — unless `MLXCEL_NO_DOWNLOAD=1` or `auto_download=False` forbids it, in which case only the installed-binary lookup runs and its error names those routes.
+- **Provisioning failed.** `python -m mlxcel` errors name what went wrong: `HTTP 404` is usually raised while fetching the asset's `.sha256` sibling first, and means no asset is published for that OS/arch and release — almost always a `MLXCEL_RELEASE` / `--version` that does not exist. An unsupported platform never reaches this point: it raises `No prebuilt mlxcel binary is published for …` before any request. `Checksum mismatch` means the download was corrupt or tampered with, and nothing was run — retry, and if it repeats download the asset manually and pass it with `binary=`.
 - **Unix socket path too long.** `sun_path` is about 104 bytes on macOS and 108 on Linux. On macOS, `$TMPDIR` resolves to a long `/var/folders/...` path, so the client defaults the socket to a short name under `/tmp` instead. If your explicit `socket=` path exceeds the limit, the client raises a clear error; pass a shorter path.
 - **Port already in use (TCP).** In managed mode without an explicit `port=`, the client picks a free ephemeral port. Pass `port=` only when you need a fixed one.

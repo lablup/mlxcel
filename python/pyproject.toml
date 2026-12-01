@@ -28,6 +28,7 @@ classifiers = [
 dependencies = [
     "openai>=1.40",
     "httpx>=0.27",
+    "platformdirs>=4.0",
 ]
 
 [project.optional-dependencies]
