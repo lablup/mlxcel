@@ -571,6 +571,7 @@ impl SequenceInfo {
                 let meta = TokenMeta {
                     token_id: None,
                     decoded: Some(self.generated_tokens.len()),
+                    ..TokenMeta::default()
                 };
                 let _ = self.response_tx.send(GenerateEvent::Token(held, meta));
             }
@@ -720,6 +721,7 @@ pub(crate) fn emit_decoded_piece(
     let meta = TokenMeta {
         token_id,
         decoded: Some(decoded),
+        ..TokenMeta::default()
     };
     // No stop strings: send the piece verbatim, exactly as every call site
     // did before #1466, without building a `StopChunk` per decoded token.

@@ -986,3 +986,6 @@ async fn messages_failure_of_another_kind_stays_an_api_error() {
     let error = messages_stream_error("decode exploded").await;
     assert_eq!(error["type"], "api_error");
 }
+
+#[path = "diffusion_stream_route_tests.rs"]
+mod diffusion_stream_route_tests;

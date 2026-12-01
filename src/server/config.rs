@@ -207,6 +207,7 @@ pub struct PromptCacheRequestContext {
 /// Bridge between server request params and `mlxcel-core` `SamplingConfig`.
 #[derive(Debug, Clone)]
 pub struct ServerGenerateOptions {
+    pub diffusion: super::types::request::DiffusionRequestOptions,
     pub max_tokens: usize,
     pub sampling: SamplingConfig,
     pub stop_sequences: Option<Vec<String>>,
@@ -689,6 +690,8 @@ pub struct LiveSettings {
     pub chat_template_kwargs: Option<crate::server::chat_template_kwargs::ChatTemplateKwargs>,
     pub loop_detection: Option<mlxcel_core::LoopDetectionConfig>,
     pub max_denoising_steps: Option<usize>,
+    /// Number of denoising steps between streamed diffusion progress updates.
+    pub diffusing_interval: usize,
     pub diffusion_sampler: String,
     pub diffusion_threshold: f32,
 }
@@ -1207,6 +1210,8 @@ pub struct ServerConfig {
     /// the DiffusionGemma per-block denoising step cap; `None` keeps the
     /// checkpoint default. Only diffusion models read it.
     pub max_denoising_steps: Option<usize>,
+    /// Number of denoising steps between streamed diffusion progress updates.
+    pub diffusing_interval: usize,
     /// `--diffusion-sampler` (issue #217 phase 3). `"entropy-bound"` (default)
     /// or `"confidence-threshold"`. Only diffusion models read it.
     pub diffusion_sampler: String,
@@ -1368,6 +1373,7 @@ impl Default for ServerConfig {
             serving_bind: None,
             cluster_auth: None,
             max_denoising_steps: None,
+            diffusing_interval: 1,
             diffusion_sampler: "entropy-bound".to_string(),
             diffusion_threshold: 0.9,
             loop_detection: None,
@@ -1405,6 +1411,7 @@ impl ServerConfig {
             chat_template_kwargs: self.chat_template_kwargs.clone(),
             loop_detection: self.loop_detection,
             max_denoising_steps: self.max_denoising_steps,
+            diffusing_interval: self.diffusing_interval,
             diffusion_sampler: self.diffusion_sampler.clone(),
             diffusion_threshold: self.diffusion_threshold,
         }

@@ -1076,6 +1076,7 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         // serve-level block-diffusion knobs (#217 phase 3). Only diffusion
         // models read them; autoregressive models ignore them.
         max_denoising_steps: args.diffusion.max_denoising_steps,
+        diffusing_interval: args.diffusion.diffusing_interval.get(),
         diffusion_sampler: args.diffusion.diffusion_sampler,
         diffusion_threshold: args.diffusion.diffusion_threshold,
         rope: args.rope.clone(),
