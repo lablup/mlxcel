@@ -689,6 +689,41 @@ fn softcapped_attention_matches_a_plain_ops_reference() {
 }
 
 #[test]
+fn layer_rope_bases_follow_the_reference_split() {
+    let _guard = mlx_test_guard();
+    // Distinct values, so swapping the two config fields cannot pass.
+    let mut config = tiny_args_json();
+    config["rope_theta"] = json!(500_000.0);
+    config["rope_local_base_freq"] = json!(10_000.0);
+    let args: ModelArgs = serde_json::from_value(config).expect("tiny Gear args parse");
+    let model = GearModel::from_weights(&tiny_weights(), &args).expect("tiny Gear model builds");
+
+    let bases = model.layer_rope_bases();
+    assert_eq!(bases.len(), LAYERS);
+    // Layer 0 is the conv_mixer: no rotation at all.
+    assert_eq!(bases[0], None, "the conv mixer must not carry a RoPE base");
+    // Layer 1 is sliding_attention: the checkpoint's local base, deliberately
+    // not the operator-overridable `rope_theta`.
+    assert_eq!(
+        bases[1],
+        Some(args.rope_local_base_freq),
+        "a sliding layer must rotate at rope_local_base_freq"
+    );
+    // Layer 2 is full_attention: `rope_theta` after any `--rope-freq-base` /
+    // `--rope-scaling` override, through the same seam every family on the
+    // shared RoPE path uses.
+    assert_eq!(
+        bases[2],
+        Some(crate::models::rope_overrides::resolve_base(args.rope_theta)),
+        "a full layer must rotate at the resolved rope_theta"
+    );
+    assert_ne!(
+        bases[1], bases[2],
+        "the fixture must distinguish the two configured bases"
+    );
+}
+
+#[test]
 fn validates_layer_configuration_at_load() {
     let weights = tiny_weights();
 

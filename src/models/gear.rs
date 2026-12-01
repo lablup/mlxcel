@@ -230,14 +230,29 @@ pub(crate) struct GearRope {
 }
 
 impl GearRope {
+    /// `kind` is already a per-layer handle ([`RopeScalingKind::duplicate`]),
+    /// so its table is moved in rather than copied a second time.
     pub(crate) fn new(kind: RopeScalingKind, dims: i32, base: f32) -> Self {
+        let scale = kind.scale();
+        let mscale = kind.attn_scale();
+        let freqs = match kind {
+            RopeScalingKind::Llama3 { freqs } | RopeScalingKind::Yarn { freqs, .. } => Some(freqs),
+            RopeScalingKind::Default | RopeScalingKind::Linear { .. } => None,
+        };
         Self {
             dims,
             base,
-            scale: kind.scale(),
-            mscale: kind.attn_scale(),
-            freqs: kind.freqs().map(mlxcel_core::copy),
+            scale,
+            mscale,
+            freqs,
         }
+    }
+
+    /// The plain-rotation base this layer would use (unused when the scheme
+    /// supplies a frequency table). Exposed for the per-layer base test.
+    #[cfg(test)]
+    fn base(&self) -> f32 {
+        self.base
     }
 
     fn apply(
@@ -381,9 +396,16 @@ impl GearAttention {
         let (cache_k, cache_v) = cache.update_and_fetch(k, v);
 
         // A caller mask (never present on the decode path) carries the
-        // sliding band, so the masked call passes `window = 0`. A maskless
-        // multi-token prefill leaves the band to MLX's fused window route,
-        // which needs `window` on the call itself.
+        // sliding band, so the masked call passes `window = 0`.
+        //
+        // A maskless multi-token prefill is a forward whose model left the
+        // band to MLX (`prefill_sliding_window_mask` returned `None`). That
+        // contract asks the layer to run `maskless_prefill_attention`, which
+        // passes the window only once the keys outgrow it: while `k_len <=
+        // window` the band is plain bottom-right causal and MLX fuses causal
+        // mode, so passing the window here would build a windowed mask in
+        // every sliding layer instead. The float `q_len == 1` decode keeps
+        // `causal_attention`'s own single-query window slice.
         let attn_out = match mask {
             Some(m) => unsafe {
                 attention_from_ptr(
@@ -396,14 +418,22 @@ impl GearAttention {
                     0,
                 )
             },
-            None => mlxcel_core::causal_attention(
-                &q,
-                &cache_k,
-                &cache_v,
-                self.scale,
-                self.softcap,
-                self.window,
-            ),
+            None => {
+                let k_len = mlxcel_core::array_shape(&cache_k)[2];
+                let window = if l > 1 && k_len <= self.window {
+                    0
+                } else {
+                    self.window
+                };
+                mlxcel_core::causal_attention(
+                    &q,
+                    &cache_k,
+                    &cache_v,
+                    self.scale,
+                    self.softcap,
+                    window,
+                )
+            }
         };
 
         let attn_out = mlxcel_core::transpose_axes(&attn_out, &[0, 2, 1, 3]);
@@ -708,13 +738,19 @@ impl GearDecoderLayer {
         layer_idx: usize,
         layer_type: &str,
         full_rope: &RopeScalingKind,
+        full_base: f32,
     ) -> Result<Self, String> {
         let prefix = format!("model.layers.{layer_idx}");
         let head_dim = args.head_dim as i32;
 
         let (kind, mixer) = match layer_type {
             "full_attention" => {
-                let rope = GearRope::new(full_rope.duplicate(), head_dim, args.rope_theta);
+                // `full_base` is `rope_theta` after any operator
+                // `--rope-freq-base` / `--rope-scaling` override; the plain
+                // rotation branch must not fall back to the checkpoint's raw
+                // `rope_theta`, or the override would be counted as applied
+                // by `verify_applied` and still not reach the rotation.
+                let rope = GearRope::new(full_rope.duplicate(), head_dim, full_base);
                 (
                     GearLayerKind::Full,
                     GearMixer::Attention(GearAttention::from_weights(
@@ -787,6 +823,17 @@ impl GearDecoderLayer {
                 eps,
             ),
         })
+    }
+
+    /// This layer's plain-rotation base, or `None` for a conv mixer (no
+    /// rotation). Test-only: it exists so the full/sliding base split is
+    /// pinned without a forward.
+    #[cfg(test)]
+    pub(crate) fn rope_base(&self) -> Option<f32> {
+        match &self.mixer {
+            GearMixer::Attention(attn) => Some(attn.rope.base()),
+            GearMixer::Conv(_) => None,
+        }
     }
 
     fn make_cache(
@@ -930,10 +977,15 @@ impl GearModel {
         let embed_tokens = UnifiedEmbedding::from_weights(weights, "model.embed_tokens", gs, bits)?;
 
         let full_rope = full_layer_rope(args);
+        // The full layers' plain-rotation base, after any operator RoPE
+        // override. The sliding layers keep `rope_local_base_freq` untouched:
+        // llama.cpp holds a separate-SWA rotation the override does not reach
+        // either (see `models::gemma3::layer_rope_params`).
+        let full_base = crate::models::rope_overrides::resolve_base(args.rope_theta);
         let mut layers = Vec::with_capacity(args.num_hidden_layers);
         for (layer_idx, layer_type) in layer_types.iter().enumerate() {
             layers.push(GearDecoderLayer::from_weights(
-                weights, args, layer_idx, layer_type, &full_rope,
+                weights, args, layer_idx, layer_type, &full_rope, full_base,
             )?);
         }
 
@@ -992,6 +1044,15 @@ impl GearModel {
             .map(|(idx, layer)| {
                 layer.make_cache(idx, &self.kv_cache_layer_modes, self.sliding_window)
             })
+            .collect()
+    }
+
+    /// Test-only view of each layer's plain-rotation base.
+    #[cfg(test)]
+    pub(crate) fn layer_rope_bases(&self) -> Vec<Option<f32>> {
+        self.layers
+            .iter()
+            .map(GearDecoderLayer::rope_base)
             .collect()
     }
 
