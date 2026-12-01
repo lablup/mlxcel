@@ -167,14 +167,13 @@ pub(crate) fn anthropic_sse_channel_resumable(
 enum OpenBlock {
     Text,
     Thinking,
+    ToolUse(usize),
 }
 
 /// Stateful emitter that drives the Anthropic content-block index machine.
 ///
 /// At most one block is open at a time. `block_index` is the index assigned
-/// to the *next* block to open and is bumped on each close. Tool-use blocks
-/// are emitted directly via [`AnthropicBlockEmitter::emit_tool_use`] (they
-/// open and close in one shot) after any text/thinking block has closed.
+/// to the current (or next) block and is bumped on each close.
 pub struct AnthropicBlockEmitter {
     block_index: usize,
     open: Option<OpenBlock>,
@@ -215,32 +214,35 @@ impl AnthropicBlockEmitter {
     /// Ensure a text block is open, closing any differently-typed block
     /// first. Emits `content_block_start` for a freshly opened block.
     pub fn open_text(&mut self, sender: &AnthropicStreamSender) {
-        self.open_kind(sender, OpenBlock::Text);
+        self.open_kind(sender, OpenBlock::Text, || AnthropicResponseBlock::Text {
+            text: String::new(),
+        });
     }
 
     /// Ensure a thinking block is open, closing any differently-typed block
     /// first. Emits `content_block_start` for a freshly opened block.
     pub fn open_thinking(&mut self, sender: &AnthropicStreamSender) {
-        self.open_kind(sender, OpenBlock::Thinking);
+        self.open_kind(sender, OpenBlock::Thinking, || {
+            AnthropicResponseBlock::Thinking {
+                thinking: String::new(),
+                signature: String::new(),
+            }
+        });
     }
 
-    fn open_kind(&mut self, sender: &AnthropicStreamSender, kind: OpenBlock) {
+    fn open_kind(
+        &mut self,
+        sender: &AnthropicStreamSender,
+        kind: OpenBlock,
+        block: impl FnOnce() -> AnthropicResponseBlock,
+    ) {
         if self.open == Some(kind) {
             return;
         }
         self.close_open_block(sender);
-        let content_block = match kind {
-            OpenBlock::Text => AnthropicResponseBlock::Text {
-                text: String::new(),
-            },
-            OpenBlock::Thinking => AnthropicResponseBlock::Thinking {
-                thinking: String::new(),
-                signature: String::new(),
-            },
-        };
         let _ = sender.send_event(&AnthropicStreamEvent::ContentBlockStart {
             index: self.block_index,
-            content_block,
+            content_block: block(),
         });
         self.open = Some(kind);
     }
@@ -261,10 +263,39 @@ impl AnthropicBlockEmitter {
         });
     }
 
-    /// Emit a complete `tool_use` block: `content_block_start`, a single
-    /// `input_json_delta` (when the JSON is non-empty), then
-    /// `content_block_stop`. Advances the index. Any open text/thinking
-    /// block must be closed first by the caller.
+    /// Start a tool block after closing the preceding content block. The
+    /// streamer's call ordinal is independent of the Anthropic block index.
+    pub(crate) fn start_tool(
+        &mut self,
+        sender: &AnthropicStreamSender,
+        ordinal: usize,
+        id: String,
+        name: String,
+    ) {
+        self.open_kind(sender, OpenBlock::ToolUse(ordinal), || {
+            AnthropicResponseBlock::ToolUse {
+                id,
+                name,
+                input: serde_json::json!({}),
+            }
+        });
+    }
+
+    pub(crate) fn tool_delta(
+        &self,
+        sender: &AnthropicStreamSender,
+        ordinal: usize,
+        partial_json: String,
+    ) {
+        if self.open == Some(OpenBlock::ToolUse(ordinal)) && !partial_json.is_empty() {
+            let _ = sender.send_event(&AnthropicStreamEvent::ContentBlockDelta {
+                index: self.block_index,
+                delta: AnthropicBlockDelta::InputJsonDelta { partial_json },
+            });
+        }
+    }
+
+    /// Emit an unstreamed call in one shot.
     pub fn emit_tool_use(
         &mut self,
         sender: &AnthropicStreamSender,
@@ -272,29 +303,11 @@ impl AnthropicBlockEmitter {
         name: String,
         input_json: &str,
     ) {
-        let _ = sender.send_event(&AnthropicStreamEvent::ContentBlockStart {
-            index: self.block_index,
-            content_block: AnthropicResponseBlock::ToolUse {
-                id,
-                name,
-                // The block starts with an empty input; the partial JSON is
-                // streamed via input_json_delta to match the Anthropic
-                // protocol.
-                input: serde_json::json!({}),
-            },
-        });
-        if !input_json.is_empty() {
-            let _ = sender.send_event(&AnthropicStreamEvent::ContentBlockDelta {
-                index: self.block_index,
-                delta: AnthropicBlockDelta::InputJsonDelta {
-                    partial_json: input_json.to_string(),
-                },
-            });
-        }
-        let _ = sender.send_event(&AnthropicStreamEvent::ContentBlockStop {
-            index: self.block_index,
-        });
-        self.block_index += 1;
+        self.close_open_block(sender);
+        let ordinal = self.block_index;
+        self.start_tool(sender, ordinal, id, name);
+        self.tool_delta(sender, ordinal, input_json.to_string());
+        self.close_open_block(sender);
     }
 }
 
@@ -423,6 +436,57 @@ mod tests {
         for f in frames {
             let _ = f.unwrap();
         }
+    }
+
+    #[test]
+    fn incremental_tool_deltas_use_block_indices_not_call_ordinals() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let sender = AnthropicStreamSender {
+            tx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            tee: None,
+        };
+        let mut emitter = AnthropicBlockEmitter::new();
+        emitter.open_text(&sender);
+        emitter.start_tool(&sender, 0, "toolu_a".into(), "first".into());
+        emitter.tool_delta(&sender, 0, "{".into());
+        emitter.tool_delta(&sender, 0, "}".into());
+        emitter.start_tool(&sender, 1, "toolu_b".into(), "second".into());
+        emitter.tool_delta(&sender, 1, "{}".into());
+        emitter.close_open_block(&sender);
+        drop(sender);
+
+        let mut ids = Vec::new();
+        let mut deltas = Vec::new();
+        let mut stops = Vec::new();
+        while let Some(frame) = rx.blocking_recv() {
+            let frame = frame.unwrap();
+            let data: serde_json::Value = serde_json::from_str(&frame.data).unwrap();
+            let index = data["index"].as_u64().unwrap();
+            match frame.name {
+                "content_block_start" if data["content_block"]["type"] == "tool_use" => {
+                    ids.push(data["content_block"]["id"].as_str().unwrap().to_owned());
+                }
+                "content_block_delta" => {
+                    deltas.push((
+                        index,
+                        data["delta"]["partial_json"].as_str().unwrap().to_owned(),
+                    ));
+                }
+                "content_block_stop" => stops.push(index),
+                _ => {}
+            }
+        }
+        assert_eq!(ids, ["toolu_a", "toolu_b"]);
+        assert_eq!(stops, [0, 1, 2]);
+        assert_eq!(
+            deltas,
+            [
+                (1, "{".to_owned()),
+                (1, "}".to_owned()),
+                (2, "{}".to_owned())
+            ]
+        );
     }
 
     #[tokio::test]

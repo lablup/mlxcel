@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! JSON-bodied calls for the incremental streamer: Hermes, Llama 3 (single
+//! JSON-bodied calls for the incremental streamer: Inkling, Hermes, Llama 3 (single
 //! object or list) and the Mistral `[TOOL_CALLS] [{..}]` list.
 //!
 //! An object-valued `arguments` member streams as the raw bytes of the member,
@@ -26,7 +26,6 @@
 use super::super::json_scan::{ObjectStep, ObjectWalker, ValueKind};
 use super::{
     CallCtx, Family, IncrementalToolCallStreamer, MAX_HELD_BYTES, MAX_NAME_BYTES, Mode, Progress,
-    TOOL_CALL_CLOSE,
 };
 
 /// Longest model-supplied id held; valid ids are at most 64 bytes.
@@ -37,6 +36,7 @@ const MAX_ID_BYTES: usize = 128;
 pub(super) enum JsonFamily {
     /// `{"name", "arguments"}` inside `<tool_call>`.
     Hermes,
+    Inkling,
     /// `{"name", "parameters" | "arguments"}`, `parameters` preferred.
     Llama3,
     /// `{"name", "arguments", "id"}` inside `[TOOL_CALLS] [..]`.
@@ -46,6 +46,7 @@ pub(super) enum JsonFamily {
 impl JsonFamily {
     fn family(self) -> Family {
         match self {
+            Self::Inkling => Family::Inkling,
             Self::Hermes => Family::HermesJson,
             Self::Llama3 => Family::Llama3,
             Self::MistralList => Family::Mistral,
@@ -56,8 +57,8 @@ impl JsonFamily {
 /// Where control returns once the call object closes.
 #[derive(Debug)]
 pub(super) enum JsonContainer {
-    /// Inside `<tool_call>`: skip to `</tool_call>`.
-    Hermes,
+    /// Skip to the frame's closing marker before scanning for another call.
+    Framed(&'static str),
     /// The only call (bare Llama 3 JSON or `<|python_tag|>{..}`).
     Single,
     /// An element of a call list.
@@ -101,6 +102,11 @@ pub(super) struct JsonCallState {
     sink: Sink,
     args_key: Option<&'static str>,
     name_seen: bool,
+    /// Inkling rejects non-object args; reserve no index until the type is known.
+    pending_name: Option<String>,
+    /// Validate the whole body before synthesizing missing args. Dropped as
+    /// soon as the args key appears, so normal calls do not buffer arguments.
+    inkling_body: Option<String>,
     /// Bare JSON: `Start` waits for the arguments member, so a JSON answer
     /// that merely has a `name` key is never announced as a call.
     gate_on_args: bool,
@@ -120,7 +126,19 @@ impl JsonCallState {
             sink: Sink::None,
             args_key: None,
             name_seen: false,
+            pending_name: None,
+            inkling_body: (family == JsonFamily::Inkling).then(String::new),
             gate_on_args,
+        }
+    }
+
+    fn retain_inkling_body(&mut self, fragment: &str) {
+        if let Some(body) = &mut self.inkling_body {
+            if fragment.len() <= MAX_HELD_BYTES - body.len() {
+                body.push_str(fragment);
+            } else {
+                self.inkling_body = None;
+            }
         }
     }
 
@@ -150,6 +168,15 @@ impl JsonCallState {
                     Member::Other
                 }
             },
+            (JsonFamily::Inkling, "args") => {
+                self.inkling_body = None;
+                if self.args_key.replace("args").is_some() {
+                    self.ctx.bailed = true;
+                    return Member::Other;
+                }
+                Member::Args
+            }
+            (JsonFamily::Inkling, _) => Member::Other,
             (_, "arguments") => match self.args_key {
                 None => {
                     self.args_key = Some("arguments");
@@ -182,9 +209,51 @@ pub(super) fn step_json(
     mut state: Box<JsonCallState>,
     s: &str,
 ) -> (Mode, Progress) {
+    // Special-token framing takes precedence even inside malformed JSON.
+    // Never emit a partial end marker as argument text.
+    let s = if state.family == JsonFamily::Inkling {
+        let end = super::inkling::END_MESSAGE;
+        if s.starts_with(end) {
+            return (Mode::Outer, Progress::Consumed(end.len()));
+        }
+        let body_end = s.find(end).unwrap_or_else(|| {
+            s.rfind('<')
+                .filter(|&pos| end.starts_with(&s[pos..]))
+                .unwrap_or(s.len())
+        });
+        if body_end == 0 {
+            return (Mode::Json(state), Progress::NeedMore);
+        }
+        &s[..body_end]
+    } else {
+        s
+    };
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
+        if state.family == JsonFamily::Inkling
+            && !state.ctx.gate_open
+            && matches!(state.sink, Sink::Stream { .. })
+        {
+            match bytes[i] {
+                b' ' | b'\t' | b'\r' | b'\n' => {}
+                b'"' | b'}' => {
+                    state.ctx.gate_open = true;
+                    if let Some(name) = state.pending_name.take() {
+                        st.resolve_call(&mut state.ctx, &name, Family::Inkling);
+                    }
+                    st.try_start(&mut state.ctx);
+                }
+                _ => {
+                    return (
+                        Mode::SkipUntil {
+                            marker: super::inkling::END_MESSAGE,
+                        },
+                        Progress::Consumed(i),
+                    );
+                }
+            }
+        }
         match state.walker.push(bytes[i]) {
             ObjectStep::Skip | ObjectStep::ValueByte => {}
             ObjectStep::Key => {
@@ -199,14 +268,26 @@ pub(super) fn step_json(
                 continue;
             }
             ObjectStep::ObjectEnd => {
+                if state.family == JsonFamily::Inkling && state.args_key.is_none() {
+                    state.retain_inkling_body(&s[..=i]);
+                    let Some(body) = state.inkling_body.take() else {
+                        // Cannot establish this call's ordinal. Reconcile the
+                        // remaining siblings at final parse rather than reorder.
+                        return (Mode::Done, Progress::Consumed(i + 1));
+                    };
+                    let name = serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("name")?.as_str().map(str::to_owned));
+                    if let Some(name) = name {
+                        return (Mode::InklingMissingArgs { name }, Progress::Consumed(i + 1));
+                    }
+                }
                 let next = after_object(*state);
                 return (next, Progress::Consumed(i + 1));
             }
             ObjectStep::Invalid => {
                 let next = match state.container {
-                    JsonContainer::Hermes => Mode::SkipUntil {
-                        marker: TOOL_CALL_CLOSE,
-                    },
+                    JsonContainer::Framed(marker) => Mode::SkipUntil { marker },
                     _ => Mode::Done,
                 };
                 // The rejected byte may lead a multi-byte character; consume
@@ -216,6 +297,7 @@ pub(super) fn step_json(
         }
         i += 1;
     }
+    state.retain_inkling_body(s);
     // Carry the open value over to the next fragment.
     match &mut state.sink {
         Sink::Stream { start } => {
@@ -259,7 +341,13 @@ fn value_start(
         (Member::Name, ValueKind::String) => JsonCallState::capture(MAX_NAME_BYTES * 2, at),
         (Member::Id, ValueKind::String) => JsonCallState::capture(MAX_ID_BYTES, at),
         (Member::Args, _) => {
-            if state.gate_on_args {
+            if state.family == JsonFamily::Inkling {
+                if kind != ValueKind::Object {
+                    state.ctx.suppressed = true;
+                    state.pending_name = None;
+                    return;
+                }
+            } else if state.gate_on_args {
                 state.ctx.gate_open = true;
                 st.try_start(&mut state.ctx);
             }
@@ -323,6 +411,11 @@ fn finish_capture(
         Member::Name => {
             state.name_seen = true;
             match decoded {
+                Some(name) if state.family == JsonFamily::Inkling && !state.ctx.gate_open => {
+                    if !state.ctx.suppressed {
+                        state.pending_name = Some(name);
+                    }
+                }
                 Some(name) => {
                     st.resolve_call(&mut state.ctx, &name, state.family.family());
                     st.try_start(&mut state.ctx);
@@ -345,9 +438,7 @@ fn finish_capture(
 
 fn after_object(state: JsonCallState) -> Mode {
     match state.container {
-        JsonContainer::Hermes => Mode::SkipUntil {
-            marker: TOOL_CALL_CLOSE,
-        },
+        JsonContainer::Framed(marker) => Mode::SkipUntil { marker },
         JsonContainer::Single => Mode::Done,
         JsonContainer::ListElement(mut list) => {
             list.phase = ListPhase::After;

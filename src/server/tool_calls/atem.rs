@@ -277,7 +277,7 @@ fn parse_invokes(body: &str, calls: &mut Vec<ParsedToolCall>) {
             calls.push(ParsedToolCall {
                 name,
                 arguments,
-                id: None,
+                ..Default::default()
             });
             if calls.len() >= ATEM_MAX_CALLS {
                 break;

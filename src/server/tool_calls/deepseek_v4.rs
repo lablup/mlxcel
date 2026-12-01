@@ -146,7 +146,7 @@ fn parse_invokes(body: &str, calls: &mut Vec<ParsedToolCall>) {
                     name,
                     arguments: serde_json::to_string(&Value::Object(arguments))
                         .unwrap_or_else(|_| "{}".to_string()),
-                    id: None,
+                    ..Default::default()
                 });
                 if calls.len() >= DSML_MAX_CALLS {
                     break;

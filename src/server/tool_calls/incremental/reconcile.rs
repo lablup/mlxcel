@@ -16,7 +16,7 @@
 //!
 //! Used by: tool_calls::incremental
 
-use super::IncrementalToolCallStreamer;
+use super::{Family, IncrementalToolCallStreamer};
 use crate::server::tool_calls::types::ParsedToolCall;
 
 /// How the end-of-generation emission handles one parsed call.
@@ -27,7 +27,7 @@ pub struct FinalCallPlan {
     /// The `index` / output slot the call is emitted under.
     pub index: usize,
     /// Position in [`IncrementalToolCallStreamer::calls`] when this call was
-    /// streamed and agrees with the parse by index and name.
+    /// streamed and agrees with the parse by origin and name.
     pub streamed: Option<usize>,
     /// For a streamed call: the rest of the final `arguments` after what was
     /// already sent, or `None` when the sent text is not a prefix of the final
@@ -48,8 +48,8 @@ pub struct FinalPlan {
 impl IncrementalToolCallStreamer {
     /// Reconcile the streamed calls with the authoritative parse.
     ///
-    /// A streamed call agrees with the parsed call at the same index when the
-    /// names match; it then keeps its streamed id (written into `parsed` so
+    /// For Inkling, match the byte offset of the invoke body; other formats
+    /// match by call index. When the names agree, it then keeps its streamed id (written into `parsed` so
     /// every later builder reuses it) and gets the unsent rest of the final
     /// arguments. Any disagreement is logged with `request_id`; the parsed
     /// call is emitted in one shot, under a fresh index when its own index was
@@ -64,12 +64,42 @@ impl IncrementalToolCallStreamer {
             // A discarded start cannot be retracted or reused. Shift its valid
             // siblings together so their wire indices still reflect parsed order.
             let index = i + usize::from(self.discarded_index.is_some_and(|slot| i >= slot));
-            let streamed = self.call_position(index);
+            // Inkling omits invalid frames from the final parse. A parsed
+            // ordinal (or even matching name and arguments) cannot identify
+            // which sibling originally occupied a wire slot.
+            let (index, streamed) =
+                if call.inkling_body_start.is_some() || self.family == Some(Family::Inkling) {
+                    let pos = call.inkling_body_start.and_then(|start| {
+                        self.calls
+                            .binary_search_by_key(&Some(start), |c| c.inkling_body_start)
+                            .ok()
+                    });
+                    if let Some(pos) = pos {
+                        (self.calls[pos].index, Some(pos))
+                    } else if self.call_position(index).is_some() {
+                        next_free += 1;
+                        (next_free - 1, None)
+                    } else {
+                        (index, None)
+                    }
+                } else {
+                    (index, self.call_position(index))
+                };
             let entry = match streamed {
                 Some(pos) if self.calls[pos].name == call.name => {
                     matched[pos] = true;
                     let sent = &self.calls[pos].sent;
                     call.id = Some(self.calls[pos].id.clone());
+                    // Inkling's final parser reserializes the object. Preserve the
+                    // exact wire spelling when both complete objects agree.
+                    if self.family == Some(Family::Inkling)
+                        && !call.arguments.starts_with(sent.as_str())
+                        && let Ok(wire) = serde_json::from_str::<serde_json::Value>(sent)
+                        && serde_json::from_str::<serde_json::Value>(&call.arguments).ok()
+                            == Some(wire)
+                    {
+                        call.arguments.clone_from(sent);
+                    }
                     let remainder = call
                         .arguments
                         .strip_prefix(sent.as_str())

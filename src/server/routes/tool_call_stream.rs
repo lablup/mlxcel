@@ -252,6 +252,7 @@ impl ResponsesToolCallStream {
         parsed: &mut [ParsedToolCall],
         em: &mut ResponseStreamEmitter,
         response_id: &str,
+        truncated_inkling_call: bool,
     ) -> Vec<ResponseStreamEvent> {
         let plan = self.streamer.plan_final(parsed, response_id);
         let mut out = Vec::new();
@@ -320,12 +321,14 @@ impl ResponsesToolCallStream {
             else {
                 continue;
             };
-            out.push(ResponseStreamEvent::FunctionCallArgumentsDone {
-                sequence_number: em.next_seq(),
-                item_id: item.fc_id.clone(),
-                output_index: item.output_index,
-                arguments: call.sent.clone(),
-            });
+            if !truncated_inkling_call {
+                out.push(ResponseStreamEvent::FunctionCallArgumentsDone {
+                    sequence_number: em.next_seq(),
+                    item_id: item.fc_id.clone(),
+                    output_index: item.output_index,
+                    arguments: call.sent.clone(),
+                });
+            }
             out.push(ResponseStreamEvent::OutputItemDone {
                 sequence_number: em.next_seq(),
                 output_index: item.output_index,
@@ -418,3 +421,98 @@ fn close_message(
 #[cfg(test)]
 #[path = "tool_call_stream_route_tests.rs"]
 mod tool_call_stream_route_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_inkling_arguments_do_not_emit_done() {
+        let tools = [serde_json::from_value(serde_json::json!({
+            "type": "function", "function": {"name": "weather"}
+        }))
+        .unwrap()];
+        let raw = concat!(
+            "<|message_model|>weather<|content_invoke_tool_json|>",
+            r#"{"name":"weather","args":{"city":"Par"#,
+        );
+        let mut responses = ResponsesToolCallStream::new(&tools, None, false);
+        let mut emitter = ResponseStreamEmitter::new();
+        responses.feed(raw, &mut emitter);
+        let truncated = tool_calls::inkling_output_at_limit(raw, "length").is_some();
+        let events = responses.finish(&mut [], &mut emitter, "request", truncated);
+        assert!(
+            matches!(events.as_slice(), [ResponseStreamEvent::OutputItemDone {
+            item: ResponseOutputItem::FunctionCall(call), ..
+        }] if call.status == ResponseItemStatus::Incomplete && !call.arguments.is_empty())
+        );
+    }
+
+    #[test]
+    fn hermes_orphan_still_emits_arguments_done_at_limit() {
+        let tools = [serde_json::from_value(serde_json::json!({
+            "type": "function", "function": {"name": "weather"}
+        }))
+        .unwrap()];
+        let raw = r#"<tool_call>{"name":"weather","arguments":{"city":"Par"#;
+        let mut responses = ResponsesToolCallStream::new(&tools, None, false);
+        let mut emitter = ResponseStreamEmitter::new();
+        responses.feed(raw, &mut emitter);
+        let truncated = tool_calls::inkling_output_at_limit(raw, "length").is_some();
+        let events = responses.finish(&mut [], &mut emitter, "request", truncated);
+        assert!(matches!(events.as_slice(), [
+            ResponseStreamEvent::FunctionCallArgumentsDone { arguments, .. },
+            ResponseStreamEvent::OutputItemDone { item: ResponseOutputItem::FunctionCall(call), .. }
+        ] if call.status == ResponseItemStatus::Incomplete && arguments == &call.arguments));
+    }
+
+    #[test]
+    fn inkling_arguments_reconcile_on_chat_and_responses_wires() {
+        let tools = [serde_json::from_value(serde_json::json!({
+            "type": "function", "function": {"name": "get_weather"}
+        }))
+        .unwrap()];
+        let raw = concat!(
+            "<|message_model|>get_weather<|content_invoke_tool_json|>",
+            r#"{"name":"get_weather","args":{"city":"Paris"}}"#,
+            "<|end_message|>"
+        );
+        let mut chat = ChatToolCallStream::new(&tools, None, false);
+        let mut responses = ResponsesToolCallStream::new(&tools, None, false);
+        let mut emitter = ResponseStreamEmitter::new();
+        let mut chunks = Vec::new();
+        let mut events = Vec::new();
+        for fragment in raw.as_bytes().chunks(1) {
+            let token = std::str::from_utf8(fragment).unwrap();
+            chat.feed(token, "request", "model", &mut chunks);
+            events.extend(responses.feed(token, &mut emitter));
+        }
+        let mut parsed = tool_calls::parse_tool_calls(raw, Some(&tools)).tool_calls;
+        assert_eq!(parsed.len(), 1);
+        let mut response_calls = parsed.clone();
+        chunks.extend(chat.finish(&mut parsed, "request", "model"));
+        events.extend(responses.finish(&mut response_calls, &mut emitter, "request", false));
+        let chat_arguments: Vec<_> = chunks
+            .iter()
+            .flat_map(|chunk| chunk.choices[0].delta.tool_calls.iter().flatten())
+            .filter_map(|call| call.function.as_ref()?.arguments.as_deref())
+            .filter(|delta| !delta.is_empty())
+            .collect();
+        let response_arguments: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ResponseStreamEvent::FunctionCallArgumentsDelta { delta, .. } => {
+                    Some(delta.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        for fragments in [chat_arguments, response_arguments] {
+            assert!(fragments.len() > 1);
+            assert_eq!(fragments.concat(), r#"{"city":"Paris"}"#);
+        }
+        assert!(events.iter().any(|event| matches!(event,
+            ResponseStreamEvent::FunctionCallArgumentsDone { arguments, .. }
+            if arguments == &response_calls[0].arguments)));
+    }
+}

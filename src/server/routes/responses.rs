@@ -72,7 +72,7 @@ fn generation_error_to_response(err: anyhow::Error) -> ErrorResponse {
 
 use super::responses_auto_compact::{
     AutoCompaction, apply_auto_compaction, cap_output_tokens, clamp_reasoning_budget, final_status,
-    mark_incomplete_output, parse_context_management, prepend_compaction_item,
+    mark_incomplete_output, parse_context_management, prepend_compaction_item, stopped_at_limit,
 };
 
 use super::responses_run::{
@@ -491,9 +491,19 @@ async fn non_stream_create_response(
     );
 
     // Parse tool calls (reuse chat-path helpers).
-    let parsed_tools = if tool_calls::should_parse_tool_calls(&translated.chat_request) {
+    let parse_tools = tool_calls::should_parse_tool_calls(&translated.chat_request);
+    let complete_prefix = parse_tools
+        .then(|| tool_calls::inkling_output_at_limit(&result.text, &result.finish_reason))
+        .flatten();
+    let parse_text = complete_prefix.unwrap_or(&result.text);
+    let at_limit = stopped_at_limit(
+        auto.as_ref(),
+        &result.finish_reason,
+        complete_prefix.is_some(),
+    );
+    let parsed_tools = if parse_tools {
         Some(tool_calls::parse_tool_calls_with_context(
-            &result.text,
+            parse_text,
             translated.chat_request.tools.as_deref(),
             primed_open_thinking,
         ))
@@ -501,7 +511,7 @@ async fn non_stream_create_response(
         None
     };
     let (visible_text, reasoning_text) =
-        split_reasoning(&result.text, parsed_tools.as_ref(), primed_open_thinking);
+        split_reasoning(parse_text, parsed_tools.as_ref(), primed_open_thinking);
     let reasoning_tokens =
         count_reasoning_tokens_off_executor(&state.tokenizer, reasoning_text.as_deref()).await;
     // #2394: GLM-4.1V-Thinking's `<answer>` wrapper, only for a tokenizer
@@ -525,7 +535,7 @@ async fn non_stream_create_response(
     }
 
     let completed_at = crate::server::clock::unix_seconds_now() as f64;
-    let (status, incomplete_reason) = final_status(auto.as_ref(), &result.finish_reason);
+    let (status, incomplete_reason) = final_status(at_limit);
     let mut response = build_response_object(OutboundContext {
         response_id: response_id.clone(),
         model_id: model_id.clone(),

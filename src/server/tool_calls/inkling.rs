@@ -40,7 +40,9 @@ pub(super) const MAX_RECIPIENT_BYTES: usize = 256;
 /// through the end of the text when unclosed) and its JSON body.
 struct InvokeMessage<'a> {
     span: Range<usize>,
-    body: &'a str,
+    // Bare invoke markers are stripped as markup, never executed.
+    body: Option<&'a str>,
+    body_start: usize,
 }
 
 /// Whether `recipient` can sit between `<|message_model|>` and a kind marker.
@@ -48,24 +50,60 @@ pub(super) fn is_recipient(recipient: &str) -> bool {
     recipient.len() <= MAX_RECIPIENT_BYTES && !recipient.contains("<|")
 }
 
+/// Header recognition after a complete message opener.
+pub(super) enum Header {
+    Invoke(usize),
+    Pending,
+    Other,
+}
+
+pub(super) fn header(tail: &str) -> Header {
+    if let Some(kind) = tail.find("<|") {
+        let marker = &tail[kind..];
+        if is_recipient(&tail[..kind]) {
+            if marker.starts_with(INVOKE) {
+                return Header::Invoke(kind + INVOKE.len());
+            }
+            if INVOKE.starts_with(marker) {
+                return Header::Pending;
+            }
+        }
+    } else if tail.strip_suffix('<').unwrap_or(tail).len() <= MAX_RECIPIENT_BYTES {
+        return Header::Pending;
+    }
+    Header::Other
+}
+
+/// At length, even a complete JSON body needs a closed message frame.
+pub(crate) fn inkling_output_at_limit<'a>(raw: &'a str, finish_reason: &str) -> Option<&'a str> {
+    if finish_reason != "length" {
+        return None;
+    }
+    let tail = raw.rsplit_once(END_MESSAGE).map_or(raw, |(_, tail)| tail);
+    let (start, _) = tail
+        .match_indices(MESSAGE)
+        .find(|(at, _)| matches!(header(&tail[at + MESSAGE.len()..]), Header::Invoke(_)))?;
+    Some(&raw[..raw.len() - tail.len() + start])
+}
+
 fn invoke_messages(text: &str) -> Vec<InvokeMessage<'_>> {
     let mut messages = Vec::new();
     let mut from = 0;
     while let Some(rel) = text[from..].find(INVOKE) {
         let invoke = from + rel;
-        let start = text[from..invoke]
+        let frame_start = text[from..invoke]
             .rfind(MESSAGE)
             .map(|pos| from + pos)
-            .filter(|&pos| is_recipient(&text[pos + MESSAGE.len()..invoke]))
-            .unwrap_or(invoke);
+            .filter(|&pos| matches!(header(&text[pos + MESSAGE.len()..]), Header::Invoke(_)));
         let body_start = invoke + INVOKE.len();
         let (body_end, end) = match text[body_start..].find(END_MESSAGE) {
             Some(rel) => (body_start + rel, body_start + rel + END_MESSAGE.len()),
             None => (text.len(), text.len()),
         };
         messages.push(InvokeMessage {
-            span: start..end,
-            body: &text[body_start..body_end],
+            span: frame_start.unwrap_or(invoke)..end,
+            body_start,
+            body: frame_start.map(|_| &text[body_start..body_end]),
         });
         from = end;
     }
@@ -73,7 +111,7 @@ fn invoke_messages(text: &str) -> Vec<InvokeMessage<'_>> {
 }
 
 /// `{"name": str, "args": object}`, with `args` defaulting to `{}`.
-fn parse_call(body: &str) -> Option<ParsedToolCall> {
+fn parse_call(body: &str, body_start: usize) -> Option<ParsedToolCall> {
     let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
     let object = value.as_object()?;
     let name = object.get("name")?.as_str()?;
@@ -83,6 +121,7 @@ fn parse_call(body: &str) -> Option<ParsedToolCall> {
         Some(_) => return None,
     };
     Some(ParsedToolCall {
+        inkling_body_start: Some(body_start),
         name: name.to_string(),
         arguments: arguments.to_string(),
         id: None,
@@ -112,7 +151,7 @@ pub(super) fn extract_calls(text: &str) -> Option<(Vec<ParsedToolCall>, String)>
     }
     let calls = invoke_messages(text)
         .iter()
-        .filter_map(|message| parse_call(message.body))
+        .filter_map(|message| parse_call(message.body?, message.body_start))
         .collect();
     Some((calls, strip_invoke_messages(text)))
 }

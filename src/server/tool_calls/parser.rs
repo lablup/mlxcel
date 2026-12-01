@@ -66,10 +66,14 @@ pub(super) const THINKING_MARKER_PAIRS: [(&str, &str); 10] = [
 ];
 
 fn has_inkling_primed_boundary(text: &str) -> bool {
-    text.find("<|end_message|>").is_some_and(|close| {
-        let answer = &text[close + "<|end_message|>".len()..];
-        answer.contains("<|message_model|>") && answer.contains("<|content_text|>")
-    })
+    let Some((first, rest)) = text.split_once(inkling::END_MESSAGE) else {
+        return false;
+    };
+    // An explicitly opened text segment is an answer, not a scratchpad the
+    // prompt opened. Preserve it when a second answer segment follows.
+    !first.contains("<|content_text|>")
+        && rest.contains(inkling::MESSAGE)
+        && rest.contains("<|content_text|>")
 }
 
 fn strip_thinking(text: &str) -> String {
@@ -1149,6 +1153,16 @@ mod tests {
     fn clean_structural_tokens_preserves_inkling_answer_closed_by_end_message() {
         let raw = "<|message_model|><|content_text|>Answer.<|end_message|>";
         assert_eq!(clean_structural_tokens(raw), "Answer.");
+        assert_eq!(thinking_marker_pair(raw), None);
+    }
+
+    #[test]
+    fn consecutive_inkling_text_segments_keep_the_published_empty_join() {
+        let raw = concat!(
+            "<|message_model|><|content_text|>First <|end_message|>",
+            "<|message_model|><|content_text|>second.<|end_message|>"
+        );
+        assert_eq!(clean_structural_tokens(raw), "First second.");
         assert_eq!(thinking_marker_pair(raw), None);
     }
 

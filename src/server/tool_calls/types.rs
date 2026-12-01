@@ -21,6 +21,8 @@ use std::str::FromStr;
 /// A parsed tool call extracted from model output.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ParsedToolCall {
+    /// Byte offset of this Inkling invoke body in the raw generation.
+    pub inkling_body_start: Option<usize>,
     /// Function name
     pub name: String,
     /// Arguments as a JSON string

@@ -1196,7 +1196,7 @@ mod tests {
         let calls = vec![ParsedToolCall {
             name: "f".to_string(),
             arguments: r#"{"a":1}"#.to_string(),
-            id: None,
+            ..Default::default()
         }];
         let blocks = build_content_blocks("", None, Some(&calls), false);
         assert_eq!(blocks.len(), 1);
@@ -1215,7 +1215,7 @@ mod tests {
         let call = ParsedToolCall {
             name: "f".to_string(),
             arguments: "not json".to_string(),
-            id: None,
+            ..Default::default()
         };
         let block = parsed_call_to_tool_use(&call);
         match block {
