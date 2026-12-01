@@ -186,7 +186,16 @@ const DISCARDED_INKLING_SIBLING: &str = concat!(
 
 #[tokio::test]
 async fn chat_keeps_valid_dsml_sibling_after_discarded_start() {
-    assert_chat_sibling(DISCARDED_DSML_SIBLING, r#"{"y":3}"#).await;
+    let (calls, finish_reason) = chat_stream(DISCARDED_DSML_SIBLING, json!({})).await;
+    assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(calls.len(), 2);
+    let speculative = &calls[&0];
+    let valid = &calls[&1];
+    assert_eq!(speculative.arguments, r#"{"x":1"#);
+    assert_eq!(valid.arguments, r#"{"y":3}"#);
+    assert_eq!(valid.name.as_deref(), Some("get_weather"));
+    assert!(speculative.id.is_some() && valid.id.is_some());
+    assert_ne!(speculative.id, valid.id);
 }
 
 #[tokio::test]

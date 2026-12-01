@@ -58,14 +58,43 @@ impl ChatToolCallStream {
         }
     }
 
-    /// Chat has no incomplete tool-call item: keep token boundaries private
-    /// until the final parser confirms the call and its arguments.
-    pub(crate) fn feed(&mut self, token: &str) {
+    /// Feed one decoded token; appends live tool-call chunks for non-Inkling
+    /// formats (#2396) while holding Inkling argument boundaries privately
+    /// until the final parser confirms the call.
+    pub(crate) fn feed(
+        &mut self,
+        token: &str,
+        request_id: &str,
+        model: &str,
+        out: &mut Vec<ChatCompletionChunk>,
+    ) {
         for event in self.streamer.feed(token) {
-            if let ToolCallStreamEvent::ArgsDelta { index, delta } = event {
-                let ends = self.fragment_ends.entry(index).or_default();
-                ends.push(ends.last().copied().unwrap_or(0) + delta.len());
+            if self.streamer.is_inkling() {
+                if let ToolCallStreamEvent::ArgsDelta { index, delta } = event {
+                    let ends = self.fragment_ends.entry(index).or_default();
+                    ends.push(ends.last().copied().unwrap_or(0) + delta.len());
+                }
+                continue;
             }
+            out.push(match event {
+                ToolCallStreamEvent::Start { index, name, id } => {
+                    ChatCompletionChunk::tool_call_start(
+                        request_id.to_string(),
+                        model.to_string(),
+                        index,
+                        id,
+                        name,
+                    )
+                }
+                ToolCallStreamEvent::ArgsDelta { index, delta } => {
+                    ChatCompletionChunk::tool_call_arguments(
+                        request_id.to_string(),
+                        model.to_string(),
+                        index,
+                        delta,
+                    )
+                }
+            });
         }
     }
 
@@ -76,8 +105,52 @@ impl ChatToolCallStream {
         request_id: &str,
         model: &str,
     ) -> Vec<ChatCompletionChunk> {
-        let plan = self.streamer.plan_buffered(parsed, origins, request_id);
         let mut out = Vec::new();
+        if self.streamer.is_inkling() {
+            let plan = self.streamer.plan_buffered(parsed, origins, request_id);
+            for entry in plan.calls {
+                let call = &parsed[entry.parsed_index];
+                if self
+                    .specific_function
+                    .as_deref()
+                    .is_some_and(|name| name != call.name)
+                {
+                    continue;
+                }
+                out.push(ChatCompletionChunk::tool_call_start(
+                    request_id.to_string(),
+                    model.to_string(),
+                    entry.parsed_index,
+                    call.id
+                        .clone()
+                        .unwrap_or_else(tool_calls::generate_tool_call_id),
+                    call.name.clone(),
+                ));
+                let mut start = 0;
+                let mut emit = |end| {
+                    if end > start {
+                        out.push(ChatCompletionChunk::tool_call_arguments(
+                            request_id.to_string(),
+                            model.to_string(),
+                            entry.parsed_index,
+                            call.arguments[start..end].to_string(),
+                        ));
+                        start = end;
+                    }
+                };
+                if entry.remainder.is_some()
+                    && let Some(ends) = self.fragment_ends.get(&entry.index)
+                {
+                    for &end in ends {
+                        emit(end);
+                    }
+                }
+                emit(call.arguments.len());
+            }
+            return out;
+        }
+
+        let plan = self.streamer.plan_final(parsed, request_id);
         for entry in plan.calls {
             let call = &parsed[entry.parsed_index];
             if self
@@ -87,35 +160,36 @@ impl ChatToolCallStream {
             {
                 continue;
             }
-            out.push(ChatCompletionChunk::tool_call_start(
-                request_id.to_string(),
-                model.to_string(),
-                entry.parsed_index,
-                call.id
-                    .clone()
-                    .unwrap_or_else(tool_calls::generate_tool_call_id),
-                call.name.clone(),
-            ));
-            let mut start = 0;
-            let mut emit = |end| {
-                if end > start {
+            if entry.streamed.is_some() {
+                if let Some(rest) = entry.remainder.filter(|rest| !rest.is_empty()) {
                     out.push(ChatCompletionChunk::tool_call_arguments(
                         request_id.to_string(),
                         model.to_string(),
-                        entry.parsed_index,
-                        call.arguments[start..end].to_string(),
+                        entry.index,
+                        rest,
                     ));
-                    start = end;
                 }
-            };
-            if entry.remainder.is_some()
-                && let Some(ends) = self.fragment_ends.get(&entry.index)
-            {
-                for &end in ends {
-                    emit(end);
-                }
+                continue;
             }
-            emit(call.arguments.len());
+            let call_id = call
+                .id
+                .clone()
+                .unwrap_or_else(tool_calls::generate_tool_call_id);
+            out.push(ChatCompletionChunk::tool_call_start(
+                request_id.to_string(),
+                model.to_string(),
+                entry.index,
+                call_id,
+                call.name.clone(),
+            ));
+            if !call.arguments.is_empty() {
+                out.push(ChatCompletionChunk::tool_call_arguments(
+                    request_id.to_string(),
+                    model.to_string(),
+                    entry.index,
+                    call.arguments.clone(),
+                ));
+            }
         }
         out
     }
@@ -451,54 +525,62 @@ mod tests {
             "type": "function", "function": {"name": "get_weather"}
         }))
         .unwrap()];
-        let raw = concat!(
-            "<|message_model|>get_weather<|content_invoke_tool_json|>",
-            r#"{"name":"get_weather","args":{"city":"Paris"}}"#,
-            "<|end_message|>"
-        );
-        let mut chat = ChatToolCallStream::new(&tools, None, false);
-        let mut responses = ResponsesToolCallStream::new(&tools, None, false);
-        let mut emitter = ResponseStreamEmitter::new();
-        let mut chunks = Vec::new();
-        let mut events = Vec::new();
-        for fragment in raw.as_bytes().chunks(1) {
-            let token = std::str::from_utf8(fragment).unwrap();
-            chat.feed(token);
-            events.extend(responses.feed(token, &mut emitter));
+        for expected_args in [r#"{"city":"Paris"}"#, r#"{"city": "Paris"}"#] {
+            let raw = format!(
+                "<|message_model|>get_weather<|content_invoke_tool_json|>{{\"name\":\"get_weather\",\"args\":{expected_args}}}<|end_message|>"
+            );
+            let mut chat = ChatToolCallStream::new(&tools, None, false);
+            let mut responses = ResponsesToolCallStream::new(&tools, None, false);
+            let mut emitter = ResponseStreamEmitter::new();
+            let mut chunks = Vec::new();
+            let mut events = Vec::new();
+            for fragment in raw.as_bytes().chunks(1) {
+                let token = std::str::from_utf8(fragment).unwrap();
+                chat.feed(token, "request", "model", &mut chunks);
+                events.extend(responses.feed(token, &mut emitter));
+            }
+            assert!(
+                chunks.is_empty(),
+                "Inkling chat frames must stay buffered until finish()"
+            );
+            let (parsed, origins) =
+                tool_calls::parse_tool_calls_for_stream(&raw, Some(&tools), false);
+            let mut parsed = parsed.tool_calls;
+            assert_eq!(parsed.len(), 1);
+            let mut response_calls = parsed.clone();
+            chunks.extend(chat.finish(&mut parsed, &origins, "request", "model"));
+            events.extend(responses.finish(
+                &mut response_calls,
+                &origins,
+                &mut emitter,
+                "request",
+                false,
+            ));
+            let chat_arguments: Vec<_> = chunks
+                .iter()
+                .flat_map(|chunk| chunk.choices[0].delta.tool_calls.iter().flatten())
+                .filter_map(|call| call.function.as_ref()?.arguments.as_deref())
+                .filter(|delta| !delta.is_empty())
+                .collect();
+            let response_arguments: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    ResponseStreamEvent::FunctionCallArgumentsDelta { delta, .. } => {
+                        Some(delta.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            for fragments in [chat_arguments, response_arguments] {
+                assert!(
+                    fragments.len() > 1,
+                    "expected multi-delta for {expected_args}"
+                );
+                assert_eq!(fragments.concat(), expected_args);
+            }
+            assert!(events.iter().any(|event| matches!(event,
+                ResponseStreamEvent::FunctionCallArgumentsDone { arguments, .. }
+                if arguments == &response_calls[0].arguments)));
         }
-        let (parsed, origins) = tool_calls::parse_tool_calls_for_stream(raw, Some(&tools), false);
-        let mut parsed = parsed.tool_calls;
-        assert_eq!(parsed.len(), 1);
-        let mut response_calls = parsed.clone();
-        chunks.extend(chat.finish(&mut parsed, &origins, "request", "model"));
-        events.extend(responses.finish(
-            &mut response_calls,
-            &origins,
-            &mut emitter,
-            "request",
-            false,
-        ));
-        let chat_arguments: Vec<_> = chunks
-            .iter()
-            .flat_map(|chunk| chunk.choices[0].delta.tool_calls.iter().flatten())
-            .filter_map(|call| call.function.as_ref()?.arguments.as_deref())
-            .filter(|delta| !delta.is_empty())
-            .collect();
-        let response_arguments: Vec<_> = events
-            .iter()
-            .filter_map(|event| match event {
-                ResponseStreamEvent::FunctionCallArgumentsDelta { delta, .. } => {
-                    Some(delta.as_str())
-                }
-                _ => None,
-            })
-            .collect();
-        for fragments in [chat_arguments, response_arguments] {
-            assert!(fragments.len() > 1);
-            assert_eq!(fragments.concat(), r#"{"city":"Paris"}"#);
-        }
-        assert!(events.iter().any(|event| matches!(event,
-            ResponseStreamEvent::FunctionCallArgumentsDone { arguments, .. }
-            if arguments == &response_calls[0].arguments)));
     }
 }

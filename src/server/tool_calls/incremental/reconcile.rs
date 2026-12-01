@@ -66,15 +66,17 @@ impl IncrementalToolCallStreamer {
         self.reconcile(parsed, inkling_starts, request_id, true)
     }
 
-    /// Chat and Messages have not exposed any fragments yet, so they must
-    /// prefer the authoritative spelling even for semantically equal JSON.
+    /// Reconcile buffered Inkling fragments for Chat and Messages against the
+    /// authoritative parse, preserving wire spelling when both complete JSON
+    /// objects are semantically identical so multi-delta boundaries survive
+    /// compact re-serialization.
     pub(crate) fn plan_buffered(
         &self,
         parsed: &mut [ParsedToolCall],
         inkling_starts: &[usize],
         request_id: &str,
     ) -> FinalPlan {
-        self.reconcile(parsed, inkling_starts, request_id, false)
+        self.reconcile(parsed, inkling_starts, request_id, true)
     }
 
     fn reconcile(

@@ -246,6 +246,11 @@ impl IncrementalToolCallStreamer {
         self.calls.binary_search_by_key(&index, |c| c.index).ok()
     }
 
+    /// True once the streamer has locked onto the Inkling tool-call family.
+    pub(crate) fn is_inkling(&self) -> bool {
+        self.family == Some(Family::Inkling)
+    }
+
     /// Feed the next decoded fragment; returns the events it produced.
     ///
     /// Model output is untrusted and this runs inside the routes' per-token

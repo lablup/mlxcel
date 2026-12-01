@@ -576,6 +576,40 @@ mod tests {
                 assert_eq!(fragments.concat(), r#"{"city":"Paris"}"#);
             }
         }
+
+        // Spaced Inkling JSON must also retain multi-delta fragments when
+        // reconciled against the compactly re-serialized final parse.
+        let spaced_raw = concat!(
+            "<|message_model|>lookup<|content_invoke_tool_json|>",
+            r#"{"name":"lookup","args":{"city": "Paris"}}"#,
+            "<|end_message|>"
+        );
+        let (tx, mut rx) = mpsc::channel(128);
+        let sender = AnthropicStreamSender {
+            tx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            tee: None,
+        };
+        let mut emitter = AnthropicBlockEmitter::new();
+        let mut stream = AnthropicToolStream::new(&tools, false);
+        for character in spaced_raw.chars() {
+            stream.feed(&character.to_string());
+        }
+        assert_eq!(
+            stream.finish(spaced_raw, "stop", "msg_spaced", &sender, &mut emitter),
+            (true, false)
+        );
+        drop(sender);
+        let mut fragments = Vec::new();
+        while let Some(frame) = rx.blocking_recv() {
+            let frame = frame.unwrap();
+            if frame.name == "content_block_delta" {
+                let data: serde_json::Value = serde_json::from_str(&frame.data).unwrap();
+                fragments.push(data["delta"]["partial_json"].as_str().unwrap().to_owned());
+            }
+        }
+        assert!(fragments.len() > 1);
+        assert_eq!(fragments.concat(), r#"{"city": "Paris"}"#);
     }
 
     #[test]

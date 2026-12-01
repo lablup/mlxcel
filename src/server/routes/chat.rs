@@ -1771,7 +1771,12 @@ async fn stream_chat_completion(
                         }
 
                         if let Some(tool_stream) = cb.tool_stream.as_mut() {
-                            tool_stream.feed(&token);
+                            tool_stream.feed(
+                                &token,
+                                &request_id_inner,
+                                &model_id_inner,
+                                &mut pending,
+                            );
                         }
 
                         // Single check over the finalized batch rather than a
