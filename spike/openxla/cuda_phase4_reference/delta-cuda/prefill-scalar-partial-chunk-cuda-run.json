@@ -1,0 +1,1 @@
+{"inputs":"/home/inureyes/Development/mlxcel/spike/openxla/cuda_phase4_reference/delta-cuda/prefill-scalar-partial-chunk/inputs","device":"cuda","kernel":"delta","gate":"scalar","rows":250,"compile_seconds":1.889640343,"run_seconds":0.00829472}

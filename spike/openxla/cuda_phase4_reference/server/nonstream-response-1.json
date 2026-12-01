@@ -1,0 +1,26 @@
+{
+  "request": 1,
+  "mode": "nonstream",
+  "started": 1796125805.5713904,
+  "ended": 1796125809.9837472,
+  "body": {
+    "id": "cmpl-a49e024e-f39c-4ca2-b85f-57d0b295bbbd",
+    "object": "text_completion",
+    "created": 1796125809,
+    "model": "qwen3.5-0.8b",
+    "system_fingerprint": null,
+    "choices": [
+      {
+        "index": 0,
+        "text": " Tokyo.\nThe capital of Japan is Tokyo.\nThe capital of Japan is Tokyo.\nThe capital of Japan is Tokyo.\nThe capital of Japan is Tokyo.\nThe capital of Japan is",
+        "finish_reason": "length",
+        "logprobs": null
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 5,
+      "completion_tokens": 40,
+      "total_tokens": 45
+    }
+  }
+}

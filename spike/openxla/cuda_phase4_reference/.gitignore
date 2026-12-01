@@ -1,0 +1,7 @@
+# Transient outputs of spike/openxla/cuda_phase4_gates.sh: the private
+# per-family compile caches and the raw executable-source dumps. The dumps are
+# audited by scatter_summary.py and summarized into scatter-summary-*.json, so
+# the raw modules stay out of the tree.
+cache-*/
+scatter-dump-*/
+server/cache/

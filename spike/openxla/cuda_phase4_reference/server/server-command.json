@@ -1,0 +1,16 @@
+{
+  "command": [
+    "/home/inureyes/Development/mlxcel/target/release/mlxcel-server",
+    "-m",
+    "/home/inureyes/Development/xla-models/hf/qwen3.5-0.8b",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "43623",
+    "--max-batch-size",
+    "4",
+    "--ctx-size",
+    "2048"
+  ],
+  "base_url": "http://127.0.0.1:43623"
+}

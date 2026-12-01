@@ -1,0 +1,649 @@
+{
+  "request": 2,
+  "mode": "sse",
+  "started": 1796125809.9859874,
+  "ended": 1796125814.506502,
+  "body": {
+    "choices": [
+      {
+        "text": " Berlin.\nThe following is a list of the most recent changes to the following:\nThe following is a list of the most recent changes to the following:\nThe following is a list of the",
+        "finish_reason": "length"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 5,
+      "completion_tokens": 40,
+      "total_tokens": 45
+    },
+    "sse_events": [
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125810,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Berlin",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125810,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ".",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125811,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "\n",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125811,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "The",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " following",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " is",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " a",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " list",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " of",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " the",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " most",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " recent",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " changes",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " to",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " the",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " following",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ":",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125812,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "\n",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "The",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " following",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " is",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " a",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " list",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " of",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " the",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " most",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " recent",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " changes",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " to",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " the",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " following",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125813,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ":",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "\n",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "The",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " following",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " is",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " a",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " list",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " of",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " the",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "",
+            "finish_reason": "length",
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-77f9a05c-0811-479e-a496-bf1f8fec6bdf",
+        "object": "text_completion",
+        "created": 1796125814,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [],
+        "usage": {
+          "prompt_tokens": 5,
+          "completion_tokens": 40,
+          "total_tokens": 45
+        }
+      }
+    ]
+  }
+}

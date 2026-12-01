@@ -1,0 +1,1 @@
+{"inputs":"/home/inureyes/Development/mlxcel/spike/openxla/cuda_phase4_reference/delta-cuda/prefill-per-channel-partial/inputs","device":"cuda","kernel":"delta","gate":"per_channel","rows":256,"compile_seconds":1.8843214339999999,"run_seconds":0.011726094}

@@ -1,0 +1,6 @@
+scatter audit of /home/inureyes/Development/mlxcel/spike/openxla/cuda_phase4_reference/scatter-dump-qwen3_5: 642 dispatch files
+  decode-c256: 71 files, 0 with iree_linalg_ext.scatter
+  decode_ragged_logits_b4-c256: 154 files, 0 with iree_linalg_ext.scatter
+  prefill-c256: 209 files, 0 with iree_linalg_ext.scatter
+  prefill_logits-c256: 208 files, 0 with iree_linalg_ext.scatter
+RESULT: PASS (no scatter)

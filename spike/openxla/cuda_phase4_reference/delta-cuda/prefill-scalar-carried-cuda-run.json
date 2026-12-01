@@ -1,0 +1,1 @@
+{"inputs":"/home/inureyes/Development/mlxcel/spike/openxla/cuda_phase4_reference/delta-cuda/prefill-scalar-carried/inputs","device":"cuda","kernel":"delta","gate":"scalar","rows":256,"compile_seconds":1.543134624,"run_seconds":0.009888055}

@@ -1,0 +1,6 @@
+scatter audit of /home/inureyes/Development/mlxcel/spike/openxla/cuda_phase4_reference/scatter-dump-recurrent_gemma: 350 dispatch files
+  decode-c256: 60 files, 0 with iree_linalg_ext.scatter
+  decode_ragged_logits_b4-c256: 151 files, 0 with iree_linalg_ext.scatter
+  prefill-c256: 70 files, 0 with iree_linalg_ext.scatter
+  prefill_logits-c256: 69 files, 0 with iree_linalg_ext.scatter
+RESULT: PASS (no scatter)

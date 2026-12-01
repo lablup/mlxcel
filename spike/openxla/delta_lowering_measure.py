@@ -1,21 +1,22 @@
 """Lowering measurements for the gated delta-rule primitive (issue #3352).
 
 For each gate mode and context capacity this records what `FINDINGS_ssm.md`
-reports: iree-compile wall time and peak RSS for `llvm-cpu` and `rocm`
-(gfx1151), the StableHLO op count, the dispatch count (IREE stream statistics),
-and the max-abs error against the fp32 oracle on `local-task` and `hip`. It
-drives the existing pieces only: `delta_oracle.py --emit-inputs`,
-`xla_ssm_probe --kernel delta --emit-only` (the emitted graph), a direct
-`iree-compile` of that graph, `xla_ssm_probe` (the shim run), and
+reports: iree-compile wall time and peak RSS for `llvm-cpu`, `rocm` (gfx1151)
+and `cuda` (GB10), the StableHLO op count, the dispatch count (IREE stream
+statistics), and the max-abs error against the fp32 oracle on `local-task`,
+`hip` and `cuda`. It drives the existing pieces only: `delta_oracle.py
+--emit-inputs`, `xla_ssm_probe --kernel delta --emit-only` (the emitted graph),
+a direct `iree-compile` of that graph, `xla_ssm_probe` (the shim run), and
 `delta_oracle.py --check`.
 
-Run under the GPU guard, after building the example, with the ROCm env loaded:
+Run under the GPU guard, after building the example, with the backend env loaded:
 
-    eval "$(scripts/iree/setup-rocm.sh --env)"
+    eval "$(scripts/iree/setup-cuda.sh --env)"
     cargo build --release --features xla-iree --example xla_ssm_probe
-    scripts/rocm_gpu_guard.sh --hold -- spike/openxla/.venv/bin/python \
+    gpu-lock run --tag xla-ssm -- spike/openxla/.venv/bin/python \
         spike/openxla/delta_lowering_measure.py --out "$(mktemp -d)" \
-        --gates scalar,per_channel --capacities 256,4096
+        --gates scalar,per_channel --capacities 256,4096 \
+        --targets cuda --devices cuda
 
 Compiles run one at a time (31 GiB unified memory); `--compile-timeout` bounds
 each one, and a timed-out or failed step is recorded rather than fatal.
@@ -39,7 +40,15 @@ TARGETS = {
         "--iree-hal-local-target-device-backends=llvm-cpu",
     ],
     "rocm": ["--iree-hal-target-device=hip"],
+    "cuda": ["--iree-hal-target-device=cuda"],
 }
+
+
+def device_target(device):
+    """The iree-compile target that matches a HAL device name."""
+    if device == "cuda":
+        return "cuda"
+    return "llvm-cpu" if device.startswith("local") else "rocm"
 
 
 def compile_measured(mlir, target, rocm_arch, out_dir, tag, timeout):
@@ -157,7 +166,7 @@ def main():
                 row[f"compile_{target}"] = r
                 print(f"[{tag}] compile {target}: {r}", flush=True)
             for device in args.devices.split(","):
-                target = "llvm-cpu" if device.startswith("local") else "rocm"
+                target = device_target(device)
                 if row.get(f"compile_{target}", {}).get("status") != 0:
                     row[f"error_{device}"] = "not compiled"
                     continue

@@ -1,0 +1,25 @@
+{
+  "head": "fc4a1a2be5d2f4a66bf9bde7d89a7fa5d2f5dddc",
+  "binary_source_head": "fc4a1a2be",
+  "server_ctx_size": 2048,
+  "checkpoint_revision": "2fc06364715b967f1860aea9cf38778875588b17",
+  "model": "/home/inureyes/Development/xla-models/hf/qwen3.5-0.8b",
+  "precision": "f32",
+  "device": "cuda",
+  "context_capacity_override": 256,
+  "max_batch_size": 4,
+  "http_mode": "both",
+  "scope": "CLI 40-token oracle and four concurrent completions versus separate 40-token displayed CLI references",
+  "gpu_guard": "caller must hold gpu-lock on GB10 or rocm_gpu_guard on ROCm",
+  "binary_sha256": {
+    "mlxcel": "74872bcaee8e28ffc48a90ae0cf98a1dca8a88bc10537bf747979857abbe4a54",
+    "mlxcel-server": "4a500f7935c9033b7dcc28af6e0f6551cf55e11a983bfc02023777536f9f7052"
+  },
+  "environment": {
+    "MLXCEL_BACKEND": "xla",
+    "MLXCEL_XLA_DEVICE": "cuda",
+    "MLXCEL_XLA_PRECISION": "f32",
+    "MLXCEL_XLA_CONTEXT_CAPACITY": "256",
+    "MLXCEL_CACHE_DIR": "/home/inureyes/Development/mlxcel/spike/openxla/cuda_phase4_reference/server/cache"
+  }
+}
