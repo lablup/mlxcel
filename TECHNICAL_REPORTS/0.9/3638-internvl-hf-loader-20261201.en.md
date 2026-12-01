@@ -19,3 +19,9 @@ The processor uses checkpoint-defined tile limits. The loader checks the declare
 ## Regression coverage
 
 Tests exercise detection, Q/K/V row ordering, projector and decoder key mapping, and rejection of quantized vision tensors. A synthetic projector compares the two activation selections on identical input.
+
+## Real-model validation
+
+On the CPU backend, all 54 focused InternVL and LLM-jp-VL tests passed. With the published 1B 4-bit weights, the CLI and the in-process server both described two men in black suits on a sports field. Greedy decoding produced the same 64-token response.
+
+The Rust trace and mlx-vlm expanded the image prompt to the same 271 token IDs. Tanh GELU matched the reference's top prediction at all 18 continuation positions, including all three with a reference logit gap of at least 2.0. Rebuilding with erf for both HF activation sites changed one prediction at a gap of 0.125 and retained all three decided predictions.
