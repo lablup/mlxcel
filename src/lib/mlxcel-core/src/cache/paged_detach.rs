@@ -98,6 +98,10 @@ pub struct DetachedPagedCacheSet {
     /// pool-resident K/V (then [`Self::nbytes`] falls back to the layout's
     /// nominal accounting).
     pub(super) real_pool_bytes: Option<usize>,
+    /// Per-layer real pool bytes per block captured at detach time, so
+    /// store-level eviction of a single retired block updates byte accounting
+    /// accurately without borrowing the pool (issue #3256).
+    pub(super) real_layer_block_bytes: Vec<usize>,
     /// Per-page Turbo4 sidecar tensors lifted out of the originating
     /// [`PagedBlockPool`] at detach time. Keyed by `PagedBlockId`. Empty for
     /// `Fp16`/`Int8` cache modes; on adopt the entries are reinstalled into
@@ -165,6 +169,97 @@ impl DetachedPagedCacheSet {
     /// Retired sliding blocks the set pins (issue #3256).
     pub fn retired_block_count(&self) -> usize {
         self.paged_state.retired_blocks()
+    }
+
+    /// Evict a single retired sliding block from this set, preferring the
+    /// oldest unanchored block across layers (lowest absolute block index).
+    /// When `unanchored_only` is `false`, falls back to the oldest anchored
+    /// retired block if no unanchored retired block remains.
+    ///
+    /// Removes the block from the layer's retired list and from
+    /// `retained_blocks`, decrements `real_pool_bytes`, and returns
+    /// `(block_id, freed_bytes)` so the caller can release its two pool pins
+    /// (origin allocation + detach pin) via
+    /// [`CachePool::release_detached_block_ids`].
+    pub fn evict_one_retired_block(
+        &mut self,
+        unanchored_only: bool,
+    ) -> Option<(PagedBlockId, usize)> {
+        let block_size = self.paged_layout.block_size.max(1);
+        let mut best: Option<(usize, usize, usize)> = None; // (abs, layer_idx, retired_pos)
+        for (layer_idx, layer) in self.paged_state.layers.iter().enumerate() {
+            if layer.window.is_none() || layer.retired.is_empty() {
+                continue;
+            }
+            for (pos, &(abs, _)) in layer.retired.iter().enumerate() {
+                if unanchored_only && super::paged::window::anchored(layer, abs, block_size) {
+                    continue;
+                }
+                if best.is_none_or(|(best_abs, _, _)| abs < best_abs) {
+                    best = Some((abs, layer_idx, pos));
+                }
+                break; // `layer.retired` is sorted ascending by `abs`
+            }
+        }
+        let (_, layer_idx, pos) = best?;
+        let (_, block_id) = self.paged_state.layers[layer_idx].retired.remove(pos);
+        let freed_bytes = self
+            .real_layer_block_bytes
+            .get(layer_idx)
+            .copied()
+            .filter(|&b| b > 0)
+            .unwrap_or_else(|| {
+                self.paged_layout
+                    .bytes_per_block
+                    .get(layer_idx)
+                    .copied()
+                    .unwrap_or(0)
+            });
+        self.forget_retained(&[block_id], freed_bytes);
+        Some((block_id, freed_bytes))
+    }
+
+    /// Test-only negative control (issue #3256): overwrite the sliding-layer
+    /// block IDs covering `[target - window, target)` with the block IDs from
+    /// `[0, window)`, while keeping full-attention layers untouched. If an
+    /// adopt test is actually sensitive to sliding-window contents, restoring
+    /// this corrupted set must diverge from the cold reference.
+    #[doc(hidden)]
+    pub fn replace_sliding_window_with_head_blocks(&mut self, target_tokens: usize) -> bool {
+        let block_size = self.paged_layout.block_size.max(1);
+        let mut changed = false;
+        for layer in &mut self.paged_state.layers {
+            let Some(window) = layer.window else {
+                continue;
+            };
+            let start_block = target_tokens.saturating_sub(window) / block_size;
+            let end_block = target_tokens.div_ceil(block_size);
+            if start_block == 0 {
+                continue;
+            }
+            let head_ids: Vec<PagedBlockId> = (0..(end_block - start_block))
+                .filter_map(|abs| sliding_block_at(layer, abs))
+                .collect();
+            if head_ids.len() != end_block - start_block {
+                continue;
+            }
+            for (offset, head_id) in head_ids.into_iter().enumerate() {
+                let target_abs = start_block + offset;
+                if target_abs >= layer.block_base
+                    && target_abs - layer.block_base < layer.block_ids.len()
+                {
+                    layer.block_ids[target_abs - layer.block_base] = head_id;
+                    changed = true;
+                } else if let Ok(pos) = layer
+                    .retired
+                    .binary_search_by_key(&target_abs, |(idx, _)| *idx)
+                {
+                    layer.retired[pos].1 = head_id;
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// The largest block boundary `d <= limit` at which this set can be
@@ -613,12 +708,14 @@ impl CachePool {
         // K/V live in the dense handles) contribute nothing here; if NO layer
         // has real bytes the field stays `None` and `nbytes` falls back to
         // the nominal value.
+        let mut real_layer_block_bytes = vec![0usize; paged_state.layers.len()];
         let real_pool_bytes: Option<usize> = self.paged_pool.as_ref().and_then(|pool| {
             let pool = pool.borrow();
             let mut total = 0usize;
             let mut any = false;
             for (layer_idx, layer) in paged_state.layers.iter().enumerate() {
                 if let Some(per_block) = pool.real_block_bytes(layer_idx) {
+                    real_layer_block_bytes[layer_idx] = per_block;
                     total += (layer.block_ids.len() + layer.retired.len()) * per_block;
                     any = true;
                 }
@@ -638,6 +735,7 @@ impl CachePool {
             origin_seq_id: sequence.seq_id,
             retained_blocks: Some(retained),
             real_pool_bytes,
+            real_layer_block_bytes,
             v_packed_pages,
             v_norms_pages,
             k_packed_pages,
@@ -1119,12 +1217,14 @@ impl CachePool {
             }
         }
 
+        let mut real_layer_block_bytes = vec![0usize; paged_state.layers.len()];
         let real_pool_bytes: Option<usize> = {
             let pool = pool.borrow();
             let mut total = 0usize;
             let mut any = false;
             for (layer_idx, layer) in paged_state.layers.iter().enumerate() {
                 if let Some(per_block) = pool.real_block_bytes(layer_idx) {
+                    real_layer_block_bytes[layer_idx] = per_block;
                     total += layer.block_ids.len() * per_block;
                     any = true;
                 }
@@ -1144,6 +1244,7 @@ impl CachePool {
             origin_seq_id: set.origin_seq_id,
             retained_blocks: Some(retained),
             real_pool_bytes,
+            real_layer_block_bytes,
             v_packed_pages: HashMap::new(),
             v_norms_pages: HashMap::new(),
             k_packed_pages: HashMap::new(),

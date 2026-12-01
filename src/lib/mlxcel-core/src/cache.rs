@@ -7453,6 +7453,27 @@ impl CachePool {
         Ok(released_ids.len())
     }
 
+    /// Release individual retired blocks evicted from a stored
+    /// [`DetachedPagedCacheSet`] by the prompt-cache store (issue #3256).
+    ///
+    /// Each retired block in a detached set carries two pool references (the
+    /// origin allocation pin and the detach pin), so each id is released twice.
+    pub fn release_detached_block_ids(&mut self, block_ids: &[PagedBlockId]) {
+        let Some(pool) = self.paged_pool.as_ref() else {
+            return;
+        };
+        let mut pool = pool.borrow_mut();
+        for &block_id in block_ids {
+            for _ in 0..2 {
+                if let Err(err) = pool.release_block(block_id) {
+                    eprintln!(
+                        "[mlxcel::cache] CachePool::release_detached_block_ids: failed to release block {block_id}: {err}"
+                    );
+                }
+            }
+        }
+    }
+
     pub fn paged_block_size(&self) -> Option<usize> {
         self.paged_pool
             .as_ref()

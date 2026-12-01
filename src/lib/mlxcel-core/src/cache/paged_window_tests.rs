@@ -134,3 +134,111 @@ fn pad_trim_after_a_prefill_needs_no_retired_block() {
     assert_eq!(layer.block_base, before.block_base);
     assert_eq!(layer.logical_start, before.logical_start);
 }
+
+#[test]
+fn live_sliding_blocks_stay_bounded_across_32k_tokens() {
+    // Mirrors Gemma 4 12B geometry: window 1024, block 32, 32,768-token prompt
+    // across 2 sliding layers + 1 full layer (retention off -> live + reserve).
+    let window = 1024usize;
+    let block = 32usize;
+    let total_tokens = 32_768usize;
+    let bound = window.div_ceil(block) + 1;
+    let layout = PagedKvLayout::uniform(3, block, 4096).unwrap();
+    let mut pool = PagedBlockPool::new(layout.clone());
+    let mut state = PagedSequenceState::new(&layout);
+    state.layers[0].window = Some(window);
+    state.layers[1].window = Some(window);
+    // Layer 2 is full attention (`window == None`).
+
+    let chunk = 512usize;
+    let prefill_bound = (window + chunk).div_ceil(block) + 1;
+    let mut consumed = 0usize;
+    while consumed < total_tokens {
+        let step = chunk.min(total_tokens - consumed);
+        for layer_idx in 0..3 {
+            pool.settle_window_before_append(&mut state.layers[layer_idx])
+                .unwrap();
+            pool.append_tokens(&mut state, layer_idx, step).unwrap();
+        }
+        consumed += step;
+
+        for layer_idx in 0..2 {
+            let live = state.layers[layer_idx].block_ids.len();
+            assert!(
+                live <= prefill_bound,
+                "at {consumed} tokens, sliding layer {layer_idx} held {live} live blocks > {prefill_bound}"
+            );
+            assert!(
+                state.layers[layer_idx].retired.len() <= REWIND_RESERVE_BLOCKS,
+                "retention off: retired blocks must stay within rewind reserve"
+            );
+        }
+        let full_blocks = consumed.div_ceil(block);
+        assert_eq!(state.layers[2].block_ids.len(), full_blocks);
+
+        // Verify from pool-wide `paged_stats` (`live_blocks`) that sliding
+        // blocks stay bounded by a constant across the entire 32k prefill.
+        let stats = pool.stats();
+        let max_total = 2 * (prefill_bound + REWIND_RESERVE_BLOCKS) + full_blocks;
+        assert!(
+            stats.live_blocks <= max_total,
+            "at {consumed} tokens, paged_stats.live_blocks={} exceeded {max_total}",
+            stats.live_blocks
+        );
+    }
+
+    // Decode steps past 32k: live sliding blocks settle to <= ceil(window / block) + 1.
+    for _ in 0..64 {
+        for layer_idx in 0..3 {
+            pool.settle_window_before_append(&mut state.layers[layer_idx])
+                .unwrap();
+            pool.append_tokens(&mut state, layer_idx, 1).unwrap();
+        }
+        consumed += 1;
+        for layer_idx in 0..2 {
+            let live = state.layers[layer_idx].block_ids.len();
+            assert!(
+                live <= bound,
+                "decode at {consumed} tokens: sliding layer {layer_idx} held {live} live blocks > {bound}"
+            );
+        }
+        let full_blocks = consumed.div_ceil(block);
+        let stats = pool.stats();
+        let max_total = 2 * (bound + REWIND_RESERVE_BLOCKS) + full_blocks;
+        assert!(
+            stats.live_blocks <= max_total,
+            "decode at {consumed} tokens: paged_stats.live_blocks={} exceeded {max_total}",
+            stats.live_blocks
+        );
+    }
+    pool.release_sequence(&mut state).unwrap();
+    assert_eq!(pool.stats().live_blocks, 0);
+}
+
+#[test]
+fn retired_cap_evicts_unanchored_blocks_before_anchored_ones() {
+    let mut pool = pool();
+    pool.set_retain_retired(true);
+    pool.set_retired_cap_blocks(4);
+    let mut state = sliding_state();
+    // Anchor at token 32 (needs blocks 0..2 covering [0, 32)).
+    state.layers[0].anchors = vec![32];
+
+    for _ in 0..10 {
+        append(&mut pool, &mut state, 16);
+    }
+    append(&mut pool, &mut state, 1);
+
+    let retired_abs: Vec<usize> = state.layers[0].retired.iter().map(|(a, _)| *a).collect();
+    assert!(
+        retired_abs.len() <= 4,
+        "retired list exceeded cap: {retired_abs:?}"
+    );
+    // Anchored blocks 0 and 1 must survive while unanchored middle blocks were evicted.
+    assert!(
+        retired_abs.contains(&0) && retired_abs.contains(&1),
+        "anchored blocks 0 and 1 must be preserved over unanchored blocks: {retired_abs:?}"
+    );
+    pool.release_sequence(&mut state).unwrap();
+    assert_eq!(pool.live_block_count(), 0);
+}

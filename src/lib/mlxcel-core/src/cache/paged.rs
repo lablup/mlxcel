@@ -314,7 +314,7 @@ impl PagedLayerState {
 }
 
 #[path = "paged_window.rs"]
-mod window;
+pub(super) mod window;
 pub use window::REWIND_RESERVE_BLOCKS;
 
 impl Default for PagedLayerState {

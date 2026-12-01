@@ -2291,7 +2291,7 @@ mod gemma3_mask_tests {
 
 #[cfg(test)]
 #[path = "gemma3_tests.rs"]
-pub(super) mod gemma3_tests;
+pub(crate) mod gemma3_tests;
 
 #[cfg(test)]
 #[path = "gemma3_stage_tests.rs"]

@@ -504,6 +504,8 @@ pub struct BatchScheduler {
     max_batch_prefill_tokens: usize,
     /// Decode-time sequence-state backend used by this scheduler.
     decode_storage_backend: DecodeStorageBackend,
+    #[cfg(test)]
+    paged_block_size_override: Option<usize>,
 
     /// Server-wide KV cache quantization mode.
     ///
@@ -1166,6 +1168,9 @@ mod scheduler_muse_glimmer_parallel_tests;
 #[path = "../scheduler_model_owned_cache_tests.rs"]
 mod scheduler_model_owned_cache_tests;
 
+#[cfg(test)]
+#[path = "../scheduler_paged_sliding_tests.rs"]
+mod scheduler_paged_sliding_tests;
 #[cfg(test)]
 #[path = "../scheduler_warmup_boundary_tests.rs"]
 mod scheduler_warmup_boundary_tests;

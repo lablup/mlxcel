@@ -226,7 +226,7 @@ impl PagedBlockPool {
 
 /// Whether absolute block `abs` lies in the window an anchor of `layer` needs,
 /// `[anchor - window, anchor)`.
-fn anchored(layer: &PagedLayerState, abs: usize, block_size: usize) -> bool {
+pub(in crate::cache) fn anchored(layer: &PagedLayerState, abs: usize, block_size: usize) -> bool {
     let window = layer.window.unwrap_or(0);
     layer.anchors.iter().any(|&anchor| {
         let first = anchor.saturating_sub(window) / block_size;

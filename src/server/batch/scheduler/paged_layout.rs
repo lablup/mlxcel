@@ -284,7 +284,9 @@ impl BatchScheduler {
     }
 
     pub(super) fn sequence_state_layout_override(&self) -> Option<SequenceStateLayout> {
-        if self.decode_storage_backend != DecodeStorageBackend::Paged {
+        if self.decode_storage_backend != DecodeStorageBackend::Paged
+            && !self.paged_sliding_family()
+        {
             return None;
         }
 
@@ -302,22 +304,29 @@ impl BatchScheduler {
         // sidecar accounting and detach/adopt round-trip work correctly.
         // Fp16/Int8 keep the historical `PagedKvLayout::uniform` path —
         // bit-identical to earlier.
+        #[cfg(test)]
+        let block_size = self
+            .paged_block_size_override
+            .unwrap_or(DEFAULT_PAGED_BLOCK_SIZE);
+        #[cfg(not(test))]
+        let block_size = DEFAULT_PAGED_BLOCK_SIZE;
+
         let paged_layout = if Self::is_turbo_mode(effective_mode) {
             // The actual per-token packed sidecar size depends on the
             // model's V head_dim, which is not known to the scheduler
             // at construction time (the dense `KVCache::update_turbo4_*`
             // path lazily allocates the right shape on first write).
-            // We charge a per-block budget equal to `DEFAULT_PAGED_BLOCK_SIZE`
+            // We charge a per-block budget equal to `block_size`
             // as a placeholder so the layout passes the
             // `bytes % block_size == 0` validation in
             // [`PagedKvLayout::new_with_mode`]; the runtime
             // `turbo_sidecars.nbytes()` reports the true footprint via
             // `CachePool::memory_usage_bytes`.
-            let sidecar_bytes_per_block = DEFAULT_PAGED_BLOCK_SIZE;
+            let sidecar_bytes_per_block = block_size;
             PagedKvLayout::uniform_with_mode(
                 num_layers,
-                DEFAULT_PAGED_BLOCK_SIZE,
-                DEFAULT_PAGED_BLOCK_SIZE,
+                block_size,
+                block_size,
                 effective_mode,
                 sidecar_bytes_per_block,
             )
@@ -330,14 +339,8 @@ impl BatchScheduler {
             // until the pool gains native quantized storage; these modes carry
             // no per-page sidecars, so the sidecar budget is 0 (uniform_with_mode
             // treats non-Turbo4 modes as sidecar-free).
-            PagedKvLayout::uniform_with_mode(
-                num_layers,
-                DEFAULT_PAGED_BLOCK_SIZE,
-                DEFAULT_PAGED_BLOCK_SIZE,
-                effective_mode,
-                0,
-            )
-            .expect("valid paged decode layout")
+            PagedKvLayout::uniform_with_mode(num_layers, block_size, block_size, effective_mode, 0)
+                .expect("valid paged decode layout")
         };
         Some(SequenceStateLayout::paged_kv_cache(paged_layout))
     }

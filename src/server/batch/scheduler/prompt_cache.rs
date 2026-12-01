@@ -483,6 +483,12 @@ impl BatchScheduler {
         for paged in store.drain_pending_paged_releases() {
             self.engine.pool_mut().release_detached_paged(paged);
         }
+        let retired_blocks = store.drain_pending_paged_block_releases();
+        if !retired_blocks.is_empty() {
+            self.engine
+                .pool_mut()
+                .release_detached_block_ids(&retired_blocks);
+        }
     }
 
     /// Turn the route's history-boundary render into the exact token vector
