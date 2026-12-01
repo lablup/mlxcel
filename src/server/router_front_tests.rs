@@ -675,6 +675,58 @@ async fn router_completion_existing_unsupported_option_guards_are_unchanged() {
 }
 
 #[tokio::test]
+async fn router_rejects_explicit_ignore_eos_without_dispatching() {
+    // #3386: the handoff cannot carry EOS suppression, so an explicit
+    // `ignore_eos: true` must fail loudly on both OpenAI routes instead of
+    // stopping at EOS.
+    for (path, mut body) in [
+        ("/v1/chat/completions", chat_request()),
+        (
+            "/v1/completions",
+            json!({"model": "test-model", "prompt": "hello"}),
+        ),
+    ] {
+        body["ignore_eos"] = json!(true);
+        let state = router_test_state().await;
+        let next_id = state.next_id.load(Ordering::Relaxed);
+        let response = post_router_json_with_state(state.clone(), path, body).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(
+            error_message(response).await,
+            format!("the disaggregated router does not support ignore_eos on {path}")
+        );
+        assert_eq!(state.next_id.load(Ordering::Relaxed), next_id, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn router_completion_accepts_explicit_false_ignore_eos() {
+    // `false` asks for default EOS handling, which the handoff reproduces. The
+    // thinking-budget 400 that follows the guards proves the request got past
+    // the ignore_eos guard without dispatching.
+    let state = router_test_state().await;
+    let next_id = state.next_id.load(Ordering::Relaxed);
+    let response = post_router_json_with_state(
+        state.clone(),
+        "/v1/completions",
+        json!({
+            "model": "test-model",
+            "prompt": "hello",
+            "ignore_eos": false,
+            "max_tokens": 4,
+            "thinking_budget_tokens": 8
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error_message(response).await,
+        "thinking_budget_tokens (8) must be <= max_tokens (4)"
+    );
+    assert_eq!(state.next_id.load(Ordering::Relaxed), next_id, "no handoff");
+}
+
+#[tokio::test]
 async fn router_completion_forwards_text_response_format_instead_of_rejecting_it() {
     // The thinking-budget check runs right after the response_format guard,
     // so its 400 proves a `{"type": "text"}` request got past the guard

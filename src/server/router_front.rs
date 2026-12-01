@@ -857,6 +857,24 @@ fn request_declares_media(request: &ChatCompletionRequest) -> bool {
 }
 
 /// Core chat routing logic: tokenizes, sends to prefill, merges result.
+/// Reject a request that explicitly sets `ignore_eos: true` (#3386).
+///
+/// The suppression is a token bias synthesized at scheduler admission from the
+/// model's end-of-generation ids, and neither the prefill frame nor the decode
+/// sampling mirror carries the flag, so the handoff would stop at EOS anyway.
+/// Reject instead of silently dropping a field the single-node routes honor,
+/// as the `logprobs` and `response_format` guards do. An absent field or an
+/// explicit `false` asks for nothing the handoff cannot reproduce.
+fn reject_request_ignore_eos(ignore_eos: Option<bool>, route: &str) -> Option<Response> {
+    (ignore_eos == Some(true)).then(|| {
+        ErrorResponse::new(
+            format!("the disaggregated router does not support ignore_eos on {route}"),
+            "invalid_request_error",
+        )
+        .into_response()
+    })
+}
+
 async fn route_chat(
     state: Arc<RouterState>,
     live: Arc<LiveSettings>,
@@ -902,6 +920,10 @@ async fn route_chat(
             "invalid_request_error",
         )
         .into_response());
+    }
+    if let Some(resp) = reject_request_ignore_eos(request.params.ignore_eos, "/v1/chat/completions")
+    {
+        return Ok(resp);
     }
 
     let effective_max_tokens = crate::server::request_options::resolve_server_max_tokens_with_live(
@@ -1445,6 +1467,9 @@ async fn route_completion(
             "invalid_request_error",
         )
         .into_response());
+    }
+    if let Some(resp) = reject_request_ignore_eos(request.params.ignore_eos, "/v1/completions") {
+        return Ok(resp);
     }
 
     let raw_budget = crate::server::thinking_budget::pick_budget_alias(
