@@ -96,7 +96,7 @@ fn parse_hermes_json(json_str: &str) -> Option<ParsedToolCall> {
     Some(ParsedToolCall {
         name,
         arguments: arguments_text(arguments, Some(json_str), "arguments")?,
-        ..Default::default()
+        id: None,
     })
 }
 
@@ -197,7 +197,7 @@ fn parse_llama3_value(v: &serde_json::Value, raw: Option<&str>) -> Option<Parsed
     Some(ParsedToolCall {
         name,
         arguments: arguments_text(args, raw, key)?,
-        ..Default::default()
+        id: None,
     })
 }
 
@@ -249,7 +249,6 @@ pub fn try_mistral_nemo(text: &str) -> Option<ToolCallParseResult> {
                 name,
                 arguments: arguments_text(arguments, raw.as_ref().map(|r| r[i]), "arguments")?,
                 id,
-                ..Default::default()
             })
         })
         .collect();
@@ -331,7 +330,7 @@ pub fn try_mistral_bracket(text: &str) -> Option<ToolCallParseResult> {
         calls.push(ParsedToolCall {
             name: name.as_str().to_string(),
             arguments,
-            ..Default::default()
+            id: None,
         });
         pos = args_start + consumed;
     }
@@ -399,7 +398,7 @@ pub fn try_functionary_v31(text: &str) -> Option<ToolCallParseResult> {
             calls.push(ParsedToolCall {
                 name,
                 arguments,
-                ..Default::default()
+                id: None,
             });
         }
     }
@@ -448,7 +447,7 @@ pub fn try_functionary_v32(text: &str) -> Option<ToolCallParseResult> {
                     calls.push(ParsedToolCall {
                         name,
                         arguments: json_str.to_string(),
-                        ..Default::default()
+                        id: None,
                     });
                 }
                 current_args_lines.clear();
@@ -481,7 +480,7 @@ pub fn try_functionary_v32(text: &str) -> Option<ToolCallParseResult> {
             calls.push(ParsedToolCall {
                 name,
                 arguments: json_str,
-                ..Default::default()
+                id: None,
             });
         }
     }
@@ -530,7 +529,7 @@ pub fn try_command_r(text: &str) -> Option<ToolCallParseResult> {
                     calls.push(ParsedToolCall {
                         name,
                         arguments: json_str.to_string(),
-                        ..Default::default()
+                        id: None,
                     });
                 }
             }
@@ -696,7 +695,7 @@ fn parse_gemma4_block(block: &str) -> Option<ParsedToolCall> {
     Some(ParsedToolCall {
         name,
         arguments,
-        ..Default::default()
+        id: None,
     })
 }
 
@@ -954,7 +953,7 @@ fn parse_function_gemma_block(block: &str) -> Option<ParsedToolCall> {
     Some(ParsedToolCall {
         name,
         arguments: function_gemma_arguments(inner),
-        ..Default::default()
+        id: None,
     })
 }
 
@@ -1081,7 +1080,7 @@ pub fn try_minimax_m2(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPars
         calls.push(ParsedToolCall {
             name: function_name,
             arguments,
-            ..Default::default()
+            id: None,
         });
 
         // Defensive cap: bound parallel-call memory under adversarial output.
@@ -1402,7 +1401,7 @@ pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPar
             calls.push(ParsedToolCall {
                 name: function_name,
                 arguments,
-                ..Default::default()
+                id: None,
             });
         }
 
@@ -1540,7 +1539,7 @@ fn parse_generic_value(v: &serde_json::Value) -> Option<ParsedToolCall> {
         } else {
             serde_json::to_string(args).ok()?
         },
-        ..Default::default()
+        id: None,
     })
 }
 
@@ -1718,7 +1717,7 @@ fn route_harmony_segment(
                 calls.push(ParsedToolCall {
                     name,
                     arguments: harmony_arguments(body),
-                    ..Default::default()
+                    id: None,
                 });
             }
             return;
@@ -1868,7 +1867,7 @@ fn parse_kimi_k2_call(call_body: &str, name_re: &Regex) -> Option<ParsedToolCall
     Some(ParsedToolCall {
         name,
         arguments: kimi_k2_arguments(args_raw),
-        ..Default::default()
+        id: None,
     })
 }
 
@@ -2063,7 +2062,7 @@ fn scan_pythonic_list(text: &str, bytes: &[u8], mut i: usize) -> (Vec<ParsedTool
         calls.push(ParsedToolCall {
             name: name.to_string(),
             arguments: pythonic_arguments(&text[args_start..args_end]),
-            ..Default::default()
+            id: None,
         });
         i = args_end + 1; // past ')'
     }
@@ -2366,7 +2365,7 @@ pub fn try_minimax_m3(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPars
             calls.push(ParsedToolCall {
                 name,
                 arguments,
-                ..Default::default()
+                id: None,
             });
             if calls.len() >= MINIMAX_M3_MAX_CALLS {
                 break;
@@ -3013,7 +3012,7 @@ fn parse_kv_primary(
     Some(ParsedToolCall {
         name: name.to_string(),
         arguments,
-        ..Default::default()
+        id: None,
     })
 }
 
@@ -3092,7 +3091,7 @@ fn kv_call_from_name_args(
     Some(ParsedToolCall {
         name,
         arguments,
-        ..Default::default()
+        id: None,
     })
 }
 
@@ -3112,7 +3111,7 @@ fn kv_call_from_name_json(body: &str) -> Option<ParsedToolCall> {
     Some(ParsedToolCall {
         name: name.to_string(),
         arguments,
-        ..Default::default()
+        id: None,
     })
 }
 
@@ -3154,7 +3153,7 @@ fn kv_call_from_shell(body: &str, tools: Option<&[Tool]>) -> Option<ParsedToolCa
     Some(ParsedToolCall {
         name,
         arguments,
-        ..Default::default()
+        id: None,
     })
 }
 
@@ -3430,7 +3429,7 @@ fn parse_kimi_k3_calls(body: &str, calls: &mut Vec<ParsedToolCall>) {
             calls.push(ParsedToolCall {
                 name,
                 arguments: parse_kimi_k3_arguments(call_body),
-                ..Default::default()
+                id: None,
             });
             if calls.len() >= KIMI_K3_MAX_CALLS {
                 break;

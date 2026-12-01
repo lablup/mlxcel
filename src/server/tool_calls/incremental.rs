@@ -86,7 +86,6 @@ pub enum ToolCallStreamEvent {
 /// A call the streamer started, with everything it sent for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamedToolCall {
-    inkling_body_start: Option<usize>,
     pub index: usize,
     pub name: String,
     pub id: String,
@@ -174,6 +173,8 @@ pub struct IncrementalToolCallStreamer {
     /// Wire index occupied by a discarded start. No further starts follow it.
     discarded_index: Option<usize>,
     calls: Vec<StreamedToolCall>,
+    /// Body offsets in call-start order when committed to Inkling.
+    inkling_starts: Vec<usize>,
     tool_names: HashSet<String>,
     tools: Vec<Tool>,
     specific_function: Option<String>,
@@ -215,6 +216,7 @@ impl IncrementalToolCallStreamer {
             ordinals: 0,
             discarded_index: None,
             calls: Vec::new(),
+            inkling_starts: Vec::new(),
             tool_names: tools.iter().map(|t| t.function.name.clone()).collect(),
             tools: tools.to_vec(),
             specific_function: specific_function.map(str::to_string),
@@ -271,6 +273,7 @@ impl IncrementalToolCallStreamer {
             Ok(events) => events,
             Err(_) => {
                 self.calls.truncate(calls_before);
+                self.inkling_starts.truncate(calls_before);
                 if let (Some(call), Some(len)) = (self.calls.last_mut(), last_sent) {
                     call.sent.truncate(len);
                 }
@@ -585,9 +588,10 @@ impl IncrementalToolCallStreamer {
             name: name.clone(),
             id: id.clone(),
         });
+        if self.family == Some(Family::Inkling) {
+            self.inkling_starts.push(self.inkling_body_start);
+        }
         self.calls.push(StreamedToolCall {
-            inkling_body_start: (self.family == Some(Family::Inkling))
-                .then_some(self.inkling_body_start),
             index,
             name,
             id,

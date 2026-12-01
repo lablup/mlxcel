@@ -570,15 +570,44 @@ pub fn parse_tool_calls_with_context(
     tools: Option<&[Tool]>,
     primed_open_thinking: bool,
 ) -> ToolCallParseResult {
+    parse_with_origins(raw_output, tools, primed_open_thinking, |_| {})
+}
+
+/// Streaming routes keep origins alongside the final parse, not in the public call records.
+pub(crate) fn parse_tool_calls_for_stream(
+    raw_output: &str,
+    tools: Option<&[Tool]>,
+    primed_open_thinking: bool,
+) -> (ToolCallParseResult, Vec<usize>) {
+    let mut origins = Vec::new();
+    let parsed = parse_with_origins(raw_output, tools, primed_open_thinking, |start| {
+        origins.push(start);
+    });
+    (parsed, origins)
+}
+
+fn parse_with_origins(
+    raw_output: &str,
+    tools: Option<&[Tool]>,
+    primed_open_thinking: bool,
+    mut record_origin: impl FnMut(usize),
+) -> ToolCallParseResult {
     // Inkling (#3228) closes thinking and invoke messages with the same
     // `<|end_message|>`, so its calls are taken from the raw output before the
     // thinking pass, which would otherwise pair a thinking open with the
     // close of a later call. The rest goes through the usual cleanup.
-    if let Some((calls, rest)) = inkling::extract_calls(raw_output) {
-        let calls = match tools {
-            Some(tools) => filter_by_tools(calls, tools),
-            None => calls,
-        };
+    if raw_output.contains(inkling::INVOKE) {
+        let names = tools.map(|tools| tools.iter().map(|t| t.function.name.as_str()).collect());
+        let (calls, rest) = inkling::extract_calls(raw_output, |call, start| {
+            if let Some(names) = &names {
+                let Some(name) = resolve_tool_name(&call.name, names) else {
+                    return false;
+                };
+                call.name = name.to_string();
+            }
+            record_origin(start);
+            true
+        });
         if !calls.is_empty() {
             return ToolCallParseResult {
                 format: Some(ToolCallFormat::Inkling),

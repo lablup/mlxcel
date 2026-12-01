@@ -1770,16 +1770,8 @@ async fn stream_chat_completion(
                             }
                         }
 
-                        // Tool-call names and argument fragments as they are
-                        // generated (#2396); the end-of-stream parse below
-                        // stays authoritative.
                         if let Some(tool_stream) = cb.tool_stream.as_mut() {
-                            tool_stream.feed(
-                                &token,
-                                &request_id_inner,
-                                &model_id_inner,
-                                &mut pending,
-                            );
+                            tool_stream.feed(&token);
                         }
 
                         // Single check over the finalized batch rather than a
@@ -1952,17 +1944,21 @@ async fn stream_chat_completion(
         };
 
         let mut tool_call_turn = finish_reason == "tool_calls";
-        if parse_tools && let Ok(cb) = cb_state.lock() {
+        if parse_tools
+            && result.is_ok()
+            && let Ok(cb) = cb_state.lock()
+        {
             let complete_prefix =
                 tool_calls::inkling_output_at_limit(&cb.accumulated, &finish_reason);
             let tools_ref = tools_for_parser.as_deref();
-            let mut parsed = snapshot_calls.unwrap_or_else(|| {
-                tool_calls::parse_tool_calls_with_context(
+            let (mut parsed, origins) = match snapshot_calls {
+                Some(parsed) => (parsed, Vec::new()),
+                None => tool_calls::parse_tool_calls_for_stream(
                     complete_prefix.unwrap_or(&cb.accumulated),
                     tools_ref,
                     primed_open_thinking,
-                )
-            });
+                ),
+            };
             let specific_fn = tool_choice
                 .as_ref()
                 .and_then(|tc| tc.specific_function())
@@ -1972,13 +1968,14 @@ async fn stream_chat_completion(
             let emitted =
                 count_tool_calls_reaching_client(&parsed.tool_calls, specific_fn.as_deref());
 
-            // #2396: calls streamed while generating keep their id and get
-            // only the unsent rest of their arguments; every other parsed
-            // call is emitted in one shot (the named-function filter applies).
+            // Only validated calls can become actionable SSE deltas.
             let final_chunks = match cb.tool_stream.as_ref() {
-                Some(tool_stream) => {
-                    tool_stream.finish(&mut parsed.tool_calls, &request_id_clone, &model_id_clone)
-                }
+                Some(tool_stream) => tool_stream.finish(
+                    &mut parsed.tool_calls,
+                    &origins,
+                    &request_id_clone,
+                    &model_id_clone,
+                ),
                 None => Vec::new(),
             };
             for chunk in &final_chunks {

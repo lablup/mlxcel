@@ -15,12 +15,9 @@
 //! Incremental tool-call emission for the streaming Chat Completions and
 //! Responses routes (#2396).
 //!
-//! Both wrap an [`IncrementalToolCallStreamer`]: while tokens arrive they turn
-//! its events into wire chunks, and at the end of generation they reconcile
-//! the streamed calls with the authoritative `parse_tool_calls` result through
-//! [`IncrementalToolCallStreamer::plan_final`]. A call that was streamed keeps
-//! its id and receives only the unsent rest of its arguments; every other
-//! parsed call is emitted in one shot, exactly as before this change.
+//! Chat holds argument boundaries until the final parse confirms the calls.
+//! Responses emits provisional items while tokens arrive and reconciles them
+//! at the end, when it can mark an unconfirmed item incomplete.
 //!
 //! Used by: routes/chat, routes/responses
 
@@ -41,6 +38,7 @@ use crate::server::types::stream::ChatCompletionChunk;
 pub(crate) struct ChatToolCallStream {
     streamer: IncrementalToolCallStreamer,
     specific_function: Option<String>,
+    fragment_ends: std::collections::BTreeMap<usize, Vec<usize>>,
 }
 
 impl ChatToolCallStream {
@@ -56,52 +54,29 @@ impl ChatToolCallStream {
                 primed_open_thinking,
             ),
             specific_function: specific_function.map(str::to_string),
+            fragment_ends: Default::default(),
         }
     }
 
-    /// Feed one decoded token; appends the tool-call chunks it produced.
-    pub(crate) fn feed(
-        &mut self,
-        token: &str,
-        request_id: &str,
-        model: &str,
-        out: &mut Vec<ChatCompletionChunk>,
-    ) {
+    /// Chat has no incomplete tool-call item: keep token boundaries private
+    /// until the final parser confirms the call and its arguments.
+    pub(crate) fn feed(&mut self, token: &str) {
         for event in self.streamer.feed(token) {
-            out.push(match event {
-                ToolCallStreamEvent::Start { index, name, id } => {
-                    ChatCompletionChunk::tool_call_start(
-                        request_id.to_string(),
-                        model.to_string(),
-                        index,
-                        id,
-                        name,
-                    )
-                }
-                ToolCallStreamEvent::ArgsDelta { index, delta } => {
-                    ChatCompletionChunk::tool_call_arguments(
-                        request_id.to_string(),
-                        model.to_string(),
-                        index,
-                        delta,
-                    )
-                }
-            });
+            if let ToolCallStreamEvent::ArgsDelta { index, delta } = event {
+                let ends = self.fragment_ends.entry(index).or_default();
+                ends.push(ends.last().copied().unwrap_or(0) + delta.len());
+            }
         }
     }
 
-    /// The end-of-generation chunks for `parsed` (the authoritative calls).
-    ///
-    /// The named `tool_choice` filter applies to the one-shot calls exactly as
-    /// before; a streamed call already passed it. The concatenated deltas of
-    /// an agreeing streamed call equal its final `arguments`.
     pub(crate) fn finish(
         &self,
         parsed: &mut [ParsedToolCall],
+        origins: &[usize],
         request_id: &str,
         model: &str,
     ) -> Vec<ChatCompletionChunk> {
-        let plan = self.streamer.plan_final(parsed, request_id);
+        let plan = self.streamer.plan_buffered(parsed, origins, request_id);
         let mut out = Vec::new();
         for entry in plan.calls {
             let call = &parsed[entry.parsed_index];
@@ -112,34 +87,35 @@ impl ChatToolCallStream {
             {
                 continue;
             }
-            if entry.streamed.is_some() {
-                if let Some(rest) = entry.remainder.filter(|rest| !rest.is_empty()) {
-                    out.push(ChatCompletionChunk::tool_call_arguments(
-                        request_id.to_string(),
-                        model.to_string(),
-                        entry.index,
-                        rest,
-                    ));
-                }
-                continue;
-            }
-            let call_id = call
-                .id
-                .clone()
-                .unwrap_or_else(tool_calls::generate_tool_call_id);
             out.push(ChatCompletionChunk::tool_call_start(
                 request_id.to_string(),
                 model.to_string(),
-                entry.index,
-                call_id,
+                entry.parsed_index,
+                call.id
+                    .clone()
+                    .unwrap_or_else(tool_calls::generate_tool_call_id),
                 call.name.clone(),
             ));
-            out.push(ChatCompletionChunk::tool_call_arguments(
-                request_id.to_string(),
-                model.to_string(),
-                entry.index,
-                call.arguments.clone(),
-            ));
+            let mut start = 0;
+            let mut emit = |end| {
+                if end > start {
+                    out.push(ChatCompletionChunk::tool_call_arguments(
+                        request_id.to_string(),
+                        model.to_string(),
+                        entry.parsed_index,
+                        call.arguments[start..end].to_string(),
+                    ));
+                    start = end;
+                }
+            };
+            if entry.remainder.is_some()
+                && let Some(ends) = self.fragment_ends.get(&entry.index)
+            {
+                for &end in ends {
+                    emit(end);
+                }
+            }
+            emit(call.arguments.len());
         }
         out
     }
@@ -250,11 +226,14 @@ impl ResponsesToolCallStream {
     pub(crate) fn finish(
         &self,
         parsed: &mut [ParsedToolCall],
+        origins: &[usize],
         em: &mut ResponseStreamEmitter,
         response_id: &str,
         truncated_inkling_call: bool,
     ) -> Vec<ResponseStreamEvent> {
-        let plan = self.streamer.plan_final(parsed, response_id);
+        let plan = self
+            .streamer
+            .plan_final_with_origins(parsed, origins, response_id);
         let mut out = Vec::new();
         for entry in plan.calls {
             let call = &mut parsed[entry.parsed_index];
@@ -440,7 +419,7 @@ mod tests {
         let mut emitter = ResponseStreamEmitter::new();
         responses.feed(raw, &mut emitter);
         let truncated = tool_calls::inkling_output_at_limit(raw, "length").is_some();
-        let events = responses.finish(&mut [], &mut emitter, "request", truncated);
+        let events = responses.finish(&mut [], &[], &mut emitter, "request", truncated);
         assert!(
             matches!(events.as_slice(), [ResponseStreamEvent::OutputItemDone {
             item: ResponseOutputItem::FunctionCall(call), ..
@@ -459,7 +438,7 @@ mod tests {
         let mut emitter = ResponseStreamEmitter::new();
         responses.feed(raw, &mut emitter);
         let truncated = tool_calls::inkling_output_at_limit(raw, "length").is_some();
-        let events = responses.finish(&mut [], &mut emitter, "request", truncated);
+        let events = responses.finish(&mut [], &[], &mut emitter, "request", truncated);
         assert!(matches!(events.as_slice(), [
             ResponseStreamEvent::FunctionCallArgumentsDone { arguments, .. },
             ResponseStreamEvent::OutputItemDone { item: ResponseOutputItem::FunctionCall(call), .. }
@@ -484,14 +463,21 @@ mod tests {
         let mut events = Vec::new();
         for fragment in raw.as_bytes().chunks(1) {
             let token = std::str::from_utf8(fragment).unwrap();
-            chat.feed(token, "request", "model", &mut chunks);
+            chat.feed(token);
             events.extend(responses.feed(token, &mut emitter));
         }
-        let mut parsed = tool_calls::parse_tool_calls(raw, Some(&tools)).tool_calls;
+        let (parsed, origins) = tool_calls::parse_tool_calls_for_stream(raw, Some(&tools), false);
+        let mut parsed = parsed.tool_calls;
         assert_eq!(parsed.len(), 1);
         let mut response_calls = parsed.clone();
-        chunks.extend(chat.finish(&mut parsed, "request", "model"));
-        events.extend(responses.finish(&mut response_calls, &mut emitter, "request", false));
+        chunks.extend(chat.finish(&mut parsed, &origins, "request", "model"));
+        events.extend(responses.finish(
+            &mut response_calls,
+            &origins,
+            &mut emitter,
+            "request",
+            false,
+        ));
         let chat_arguments: Vec<_> = chunks
             .iter()
             .flat_map(|chunk| chunk.choices[0].delta.tool_calls.iter().flatten())

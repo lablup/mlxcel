@@ -37,11 +37,15 @@ use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::server::anthropic_translator::parsed_call_to_tool_use;
 use crate::server::streaming::IntoKeepAlive;
 #[cfg(test)]
 use crate::server::streaming::SSE_KEEPALIVE_INTERVAL_SECS;
+use crate::server::tool_calls;
+use crate::server::tool_calls::incremental::{IncrementalToolCallStreamer, ToolCallStreamEvent};
 use crate::server::types::anthropic_response::{AnthropicMessageResponse, AnthropicResponseBlock};
 use crate::server::types::anthropic_stream::{AnthropicBlockDelta, AnthropicStreamEvent};
+use crate::server::types::request::Tool;
 
 /// Cancellation token shared with the scheduler for client-disconnect detection.
 pub(crate) type CancellationToken = Arc<AtomicBool>;
@@ -311,6 +315,72 @@ impl AnthropicBlockEmitter {
     }
 }
 
+/// Messages has no way to retract a tool block. Keep the original argument
+/// fragments until the same parse used by a non-streaming reply confirms them.
+pub(crate) struct AnthropicToolStream<'a> {
+    tools: &'a [Tool],
+    primed: bool,
+    parser: IncrementalToolCallStreamer,
+    fragments: std::collections::HashMap<usize, Vec<String>>,
+}
+
+impl<'a> AnthropicToolStream<'a> {
+    pub(crate) fn new(tools: &'a [Tool], primed: bool) -> Self {
+        Self {
+            tools,
+            primed,
+            parser: IncrementalToolCallStreamer::inkling_only(tools, primed),
+            fragments: Default::default(),
+        }
+    }
+
+    pub(crate) fn feed(&mut self, token: &str) {
+        for event in self.parser.feed(token) {
+            if let ToolCallStreamEvent::ArgsDelta { index, delta } = event {
+                self.fragments.entry(index).or_default().push(delta);
+            }
+        }
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        output: &str,
+        finish_reason: &str,
+        message_id: &str,
+        sender: &AnthropicStreamSender,
+        emitter: &mut AnthropicBlockEmitter,
+    ) -> (bool, bool) {
+        let complete_prefix = tool_calls::inkling_output_at_limit(output, finish_reason);
+        let (parsed, origins) = tool_calls::parse_tool_calls_for_stream(
+            complete_prefix.unwrap_or(output),
+            Some(self.tools),
+            self.primed,
+        );
+        let mut calls = parsed.tool_calls;
+        let plan = self.parser.plan_buffered(&mut calls, &origins, message_id);
+        for entry in plan.calls {
+            let AnthropicResponseBlock::ToolUse { id, name, input } =
+                parsed_call_to_tool_use(&calls[entry.parsed_index])
+            else {
+                continue;
+            };
+            if entry.streamed.is_some()
+                && let Some(rest) = entry.remainder
+            {
+                emitter.start_tool(sender, entry.index, id, name);
+                for fragment in self.fragments.remove(&entry.index).unwrap_or_default() {
+                    emitter.tool_delta(sender, entry.index, fragment);
+                }
+                emitter.tool_delta(sender, entry.index, rest);
+                emitter.close_open_block(sender);
+            } else {
+                emitter.emit_tool_use(sender, id, name, &input.to_string());
+            }
+        }
+        (!calls.is_empty(), complete_prefix.is_some())
+    }
+}
+
 /// The `message_start` event of one streamed reply, sent at most once.
 ///
 /// `message_start` must be the first event of the stream, and its
@@ -435,6 +505,76 @@ mod tests {
         assert_eq!(frames.len(), 9);
         for f in frames {
             let _ = f.unwrap();
+        }
+    }
+
+    #[test]
+    fn inkling_tool_blocks_only_replay_confirmed_frames() {
+        let tools = [serde_json::from_value(serde_json::json!({
+            "type": "function", "function": {"name": "lookup"}
+        }))
+        .unwrap()];
+        let header = "<|message_model|>lookup<|content_invoke_tool_json|>";
+        let close = "<|end_message|>";
+        let valid = r#"{"name":"lookup","args":{"city":"Paris"}}"#;
+        let malformed = r#"{"name":"lookup","args":{"ignored":1}} trailing"#;
+        for (raw, reason, expected_calls, truncated) in [
+            (
+                format!("{header}{malformed}{close}{header}{valid}{close}"),
+                "stop",
+                1,
+                false,
+            ),
+            (format!("{header}{valid}"), "length", 0, true),
+            (
+                format!("{header}{valid}{close}{header}{valid}"),
+                "length",
+                1,
+                true,
+            ),
+        ] {
+            let (tx, mut rx) = mpsc::channel(128);
+            let sender = AnthropicStreamSender {
+                tx,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                tee: None,
+            };
+            let mut emitter = AnthropicBlockEmitter::new();
+            let mut stream = AnthropicToolStream::new(&tools, false);
+            for character in raw.chars() {
+                stream.feed(&character.to_string());
+            }
+            assert_eq!(
+                stream.finish(&raw, reason, "msg_test", &sender, &mut emitter),
+                (expected_calls != 0, truncated)
+            );
+            drop(sender);
+            let mut starts = 0;
+            let mut stops = 0;
+            let mut fragments = Vec::new();
+            while let Some(frame) = rx.blocking_recv() {
+                let frame = frame.unwrap();
+                let data: serde_json::Value = serde_json::from_str(&frame.data).unwrap();
+                assert_eq!(data["index"], 0);
+                match frame.name {
+                    "content_block_start" => {
+                        assert_eq!(data["content_block"]["name"], "lookup");
+                        starts += 1;
+                    }
+                    "content_block_delta" => {
+                        fragments.push(data["delta"]["partial_json"].as_str().unwrap().to_owned())
+                    }
+                    "content_block_stop" => stops += 1,
+                    other => panic!("unexpected frame: {other}"),
+                }
+            }
+            assert_eq!((starts, stops), (expected_calls, expected_calls));
+            if expected_calls == 0 {
+                assert!(fragments.is_empty());
+            } else {
+                assert!(fragments.len() > 1);
+                assert_eq!(fragments.concat(), r#"{"city":"Paris"}"#);
+            }
         }
     }
 

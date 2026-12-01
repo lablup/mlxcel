@@ -847,14 +847,15 @@ pub(crate) fn drive_response_run(
         &result.finish_reason,
         complete_prefix.is_some(),
     );
-    let mut parsed_tools = if parse_tools {
-        Some(tool_calls::parse_tool_calls_with_context(
+    let (mut parsed_tools, origins) = if parse_tools {
+        let (parsed, origins) = tool_calls::parse_tool_calls_for_stream(
             parse_text,
             tools_for_parser.as_deref(),
             primed_open_thinking,
-        ))
+        );
+        (Some(parsed), origins)
     } else {
-        None
+        (None, Vec::new())
     };
 
     let mut em = emitter_for_callback.lock().expect("emitter mutex");
@@ -955,6 +956,7 @@ pub(crate) fn drive_response_run(
     {
         for event in tool_stream.finish(
             &mut parsed.tool_calls,
+            &origins,
             &mut em,
             &response_id,
             complete_prefix.is_some(),

@@ -48,14 +48,42 @@ pub struct FinalPlan {
 impl IncrementalToolCallStreamer {
     /// Reconcile the streamed calls with the authoritative parse.
     ///
-    /// For Inkling, match the byte offset of the invoke body; other formats
-    /// match by call index. When the names agree, it then keeps its streamed id (written into `parsed` so
-    /// every later builder reuses it) and gets the unsent rest of the final
-    /// arguments. Any disagreement is logged with `request_id`; the parsed
-    /// call is emitted in one shot, under a fresh index when its own index was
-    /// taken by a disagreeing streamed call, and the disagreeing streamed call
-    /// gets no further delta.
+    /// Match by index and name. Inkling cannot be matched by index alone:
+    /// without frame origins, its starts are treated as orphans.
     pub fn plan_final(&self, parsed: &mut [ParsedToolCall], request_id: &str) -> FinalPlan {
+        self.plan_final_with_origins(parsed, &[], request_id)
+    }
+
+    /// Inkling origins correspond to the tool-filtered final calls in order.
+    /// Matching the frame rather than the parsed ordinal prevents a malformed
+    /// frame from claiming a valid sibling's streamed id.
+    pub(crate) fn plan_final_with_origins(
+        &self,
+        parsed: &mut [ParsedToolCall],
+        inkling_starts: &[usize],
+        request_id: &str,
+    ) -> FinalPlan {
+        self.reconcile(parsed, inkling_starts, request_id, true)
+    }
+
+    /// Chat and Messages have not exposed any fragments yet, so they must
+    /// prefer the authoritative spelling even for semantically equal JSON.
+    pub(crate) fn plan_buffered(
+        &self,
+        parsed: &mut [ParsedToolCall],
+        inkling_starts: &[usize],
+        request_id: &str,
+    ) -> FinalPlan {
+        self.reconcile(parsed, inkling_starts, request_id, false)
+    }
+
+    fn reconcile(
+        &self,
+        parsed: &mut [ParsedToolCall],
+        inkling_starts: &[usize],
+        request_id: &str,
+        preserve_wire_spelling: bool,
+    ) -> FinalPlan {
         let mut matched = vec![false; self.calls.len()];
         let reserved = usize::from(self.discarded_index.is_some());
         let mut next_free = (parsed.len() + reserved).max(self.ordinals);
@@ -68,12 +96,10 @@ impl IncrementalToolCallStreamer {
             // ordinal (or even matching name and arguments) cannot identify
             // which sibling originally occupied a wire slot.
             let (index, streamed) =
-                if call.inkling_body_start.is_some() || self.family == Some(Family::Inkling) {
-                    let pos = call.inkling_body_start.and_then(|start| {
-                        self.calls
-                            .binary_search_by_key(&Some(start), |c| c.inkling_body_start)
-                            .ok()
-                    });
+                if !inkling_starts.is_empty() || self.family == Some(Family::Inkling) {
+                    let pos = inkling_starts
+                        .get(i)
+                        .and_then(|start| self.inkling_starts.binary_search(start).ok());
                     if let Some(pos) = pos {
                         (self.calls[pos].index, Some(pos))
                     } else if self.call_position(index).is_some() {
@@ -92,7 +118,8 @@ impl IncrementalToolCallStreamer {
                     call.id = Some(self.calls[pos].id.clone());
                     // Inkling's final parser reserializes the object. Preserve the
                     // exact wire spelling when both complete objects agree.
-                    if self.family == Some(Family::Inkling)
+                    if preserve_wire_spelling
+                        && self.family == Some(Family::Inkling)
                         && !call.arguments.starts_with(sent.as_str())
                         && let Ok(wire) = serde_json::from_str::<serde_json::Value>(sent)
                         && serde_json::from_str::<serde_json::Value>(&call.arguments).ok()

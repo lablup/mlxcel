@@ -111,7 +111,7 @@ fn invoke_messages(text: &str) -> Vec<InvokeMessage<'_>> {
 }
 
 /// `{"name": str, "args": object}`, with `args` defaulting to `{}`.
-fn parse_call(body: &str, body_start: usize) -> Option<ParsedToolCall> {
+fn parse_call(body: &str) -> Option<ParsedToolCall> {
     let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
     let object = value.as_object()?;
     let name = object.get("name")?.as_str()?;
@@ -121,7 +121,6 @@ fn parse_call(body: &str, body_start: usize) -> Option<ParsedToolCall> {
         Some(_) => return None,
     };
     Some(ParsedToolCall {
-        inkling_body_start: Some(body_start),
         name: name.to_string(),
         arguments: arguments.to_string(),
         id: None,
@@ -144,14 +143,17 @@ pub(super) fn strip_invoke_messages(text: &str) -> String {
 }
 
 /// The valid calls in `text`, in order, plus the text with every invoke
-/// message removed; `None` when the text carries no invoke marker.
-pub(super) fn extract_calls(text: &str) -> Option<(Vec<ParsedToolCall>, String)> {
-    if !text.contains(INVOKE) {
-        return None;
-    }
+/// message removed. The caller has already found an invoke marker.
+pub(super) fn extract_calls(
+    text: &str,
+    mut accept: impl FnMut(&mut ParsedToolCall, usize) -> bool,
+) -> (Vec<ParsedToolCall>, String) {
     let calls = invoke_messages(text)
         .iter()
-        .filter_map(|message| parse_call(message.body?, message.body_start))
+        .filter_map(|message| {
+            let mut call = parse_call(message.body?)?;
+            accept(&mut call, message.body_start).then_some(call)
+        })
         .collect();
-    Some((calls, strip_invoke_messages(text)))
+    (calls, strip_invoke_messages(text))
 }

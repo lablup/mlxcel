@@ -173,6 +173,22 @@ fn assert_streams_like_final(
 
 const HERMES: &str = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"days\": 3}}\n</tool_call>";
 
+#[test]
+fn public_call_records_support_exhaustive_literals() {
+    let parsed = crate::server::tool_calls::ParsedToolCall {
+        name: "example".into(),
+        arguments: "{}".into(),
+        id: None,
+    };
+    let streamed = super::StreamedToolCall {
+        index: 0,
+        name: parsed.name,
+        id: "call_example".into(),
+        sent: parsed.arguments,
+    };
+    assert_eq!(streamed.sent, "{}");
+}
+
 const INKLING_HEADER: &str = "<|message_model|>get_weather<|content_invoke_tool_json|>";
 const INKLING_BODY: &str = r#"{"name":"get_weather","args":{"city":"Paris"}}"#;
 
@@ -269,8 +285,13 @@ fn malformed_inkling_frame_cannot_claim_its_siblings_id() {
             let (streamer, events) = feed_pieces(&pieces, &tools(), None, false);
             let calls = collect(&events);
             assert_eq!(calls.len(), 2);
-            let mut parsed = parse_tool_calls(&text, Some(&tools())).tool_calls;
-            let plan = streamer.plan_final(&mut parsed, "req");
+            let (parsed, origins) = crate::server::tool_calls::parse_tool_calls_for_stream(
+                &text,
+                Some(&tools()),
+                false,
+            );
+            let mut parsed = parsed.tool_calls;
+            let plan = streamer.plan_final_with_origins(&mut parsed, &origins, "req");
             assert_eq!(plan.orphans, [0]);
             assert_eq!(plan.calls.len(), 1);
             assert_eq!(plan.calls[0].index, 1);
@@ -301,8 +322,9 @@ fn inkling_missing_args_precedes_sibling_and_reformatted_args_reconcile() {
         &events[2],
         ToolCallStreamEvent::Start { index: 1, .. }
     ));
-    let mut parsed = parse_tool_calls(&text, Some(&tools()));
-    let plan = st.plan_final(&mut parsed.tool_calls, "req");
+    let (mut parsed, origins) =
+        crate::server::tool_calls::parse_tool_calls_for_stream(&text, Some(&tools()), false);
+    let plan = st.plan_final_with_origins(&mut parsed.tool_calls, &origins, "req");
     assert!(plan.orphans.is_empty());
     assert_eq!(parsed.tool_calls[0].arguments, "{}");
     assert_eq!(parsed.tool_calls[1].arguments, calls[&1].arguments);

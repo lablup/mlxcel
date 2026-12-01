@@ -40,7 +40,7 @@ use axum::{
 use crate::server::AppState;
 use crate::server::anthropic_translator::{
     AnthropicTranslated, anthropic_request_to_chat, anthropic_stop_reason, apply_stop_sequences,
-    build_content_blocks, parsed_call_to_tool_use, short_uuid, thinking_enabled,
+    build_content_blocks, short_uuid, thinking_enabled,
 };
 use crate::server::chat_request::{
     prepare_chat_request_with_cache_and_video_allowlist, request_has_effective_input,
@@ -49,15 +49,15 @@ use crate::server::config::ReasoningBudgetOverride;
 use crate::server::model_provider::{ChatWorkerGoneError, QueueFullError};
 use crate::server::streaming::sse_response;
 use crate::server::streaming_anthropic::{
-    AnthropicBlockEmitter, AnthropicMessageStart, anthropic_sse_channel_resumable,
+    AnthropicBlockEmitter, AnthropicMessageStart, AnthropicToolStream,
+    anthropic_sse_channel_resumable,
 };
 use crate::server::thinking_budget::{pick_budget_alias, resolve_request_budget};
 use crate::server::tool_calls;
-use crate::server::tool_calls::incremental::{IncrementalToolCallStreamer, ToolCallStreamEvent};
 use crate::server::tool_calls::stream_filter::StreamFilter;
 use crate::server::types::anthropic_request::AnthropicRequest;
 use crate::server::types::anthropic_response::{
-    AnthropicErrorResponse, AnthropicMessageResponse, AnthropicResponseBlock, AnthropicUsage,
+    AnthropicErrorResponse, AnthropicMessageResponse, AnthropicUsage,
 };
 use crate::server::types::anthropic_stream::{
     AnthropicMessageDeltaBody, AnthropicMessageDeltaUsage, AnthropicStreamError,
@@ -728,7 +728,7 @@ async fn stream_messages(
         .with_answer_wrapper(tool_calls::answer_wrapper_enabled(&state.tokenizer));
         let mut call_stream = tools_for_parser
             .as_deref()
-            .map(|tools| IncrementalToolCallStreamer::inkling_only(tools, primed_open_thinking));
+            .map(|tools| AnthropicToolStream::new(tools, primed_open_thinking));
         let mut emitter = AnthropicBlockEmitter::new();
         let mut visible_acc = String::new();
         let record_thinking = include_thinking && echo_scope.is_some();
@@ -750,9 +750,8 @@ async fn stream_messages(
                     message_start.send(local_prompt_tokens);
                     slot.on_token(&token);
                     full_raw.push_str(&token);
-                    // A decoded fragment can span the end of one Inkling message
-                    // and the start of another. Process their boundaries in wire
-                    // order: a text delta closes the preceding tool block.
+                    // Keep content and reasoning messages ordered when one decoded
+                    // fragment contains more than one Inkling message.
                     for part in token.split_inclusive("<|end_message|>") {
                         let emit = stream_filter.feed(part);
                         if include_thinking
@@ -769,18 +768,9 @@ async fn stream_messages(
                             emitter.open_text(&sender);
                             emitter.emit_text_delta(&sender, text);
                         }
-                        if let Some(streamer) = &mut call_stream {
-                            for event in streamer.feed(part) {
-                                match event {
-                                    ToolCallStreamEvent::Start { index, name, .. } => emitter.start_tool(
-                                        &sender, index, format!("toolu_{}", short_uuid()), name,
-                                    ),
-                                    ToolCallStreamEvent::ArgsDelta { index, delta } => {
-                                        emitter.tool_delta(&sender, index, delta);
-                                    }
-                                }
-                            }
-                        }
+                    }
+                    if let Some(streamer) = &mut call_stream {
+                        streamer.feed(&token);
                     }
                 },
                 |stats| {
@@ -853,39 +843,22 @@ async fn stream_messages(
 
         // An unclosed invoke at the generation limit is not a completed
         // call, even when its JSON body happened to be complete.
-        let truncated = parse_tools
-            .then(|| tool_calls::inkling_output_at_limit(&full_raw, &result.finish_reason))
-            .flatten();
-        let has_tool_calls = if let Some(streamer) = &call_stream {
-            let mut calls = tool_calls::parse_tool_calls_with_context(
-                truncated.unwrap_or(&full_raw),
-                tools_for_parser.as_deref(),
-                primed_open_thinking,
+        let (has_tool_calls, truncated) = call_stream.map_or((false, false), |streamer| {
+            streamer.finish(
+                &full_raw,
+                &result.finish_reason,
+                &message_id,
+                &sender,
+                &mut emitter,
             )
-            .tool_calls;
-            let plan = streamer.plan_final(&mut calls, &message_id);
-            for entry in plan.calls {
-                if entry.streamed.is_some() {
-                    if let Some(rest) = entry.remainder {
-                        emitter.tool_delta(&sender, entry.index, rest);
-                    }
-                } else if let AnthropicResponseBlock::ToolUse { id, name, input } =
-                    parsed_call_to_tool_use(&calls[entry.parsed_index])
-                {
-                    emitter.emit_tool_use(&sender, id, name, &input.to_string());
-                }
-            }
-            !calls.is_empty()
-        } else {
-            false
-        };
+        });
         emitter.close_open_block(&sender);
 
         // Stop-sequence detection on the visible text (skip when tool calls
         // were produced, mirroring upstream). The scheduler's own match wins
         // when it fired, because it truncated the streamed text and the string
         // is no longer present to be found here (issue #1466).
-        let stop_sequence = if has_tool_calls || truncated.is_some() {
+        let stop_sequence = if has_tool_calls || truncated {
             None
         } else {
             apply_stop_sequences(&visible_acc, stop_sequences.as_deref())
@@ -895,7 +868,7 @@ async fn stream_messages(
 
         let stop_reason = anthropic_stop_reason(
             &result.finish_reason,
-            has_tool_calls && truncated.is_none(),
+            has_tool_calls && !truncated,
             stop_sequence.as_deref(),
         );
 

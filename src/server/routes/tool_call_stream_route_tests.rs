@@ -186,25 +186,36 @@ const DISCARDED_INKLING_SIBLING: &str = concat!(
 
 #[tokio::test]
 async fn chat_keeps_valid_dsml_sibling_after_discarded_start() {
-    assert_chat_sibling(DISCARDED_DSML_SIBLING, r#"{"x":1"#, r#"{"y":3}"#).await;
+    assert_chat_sibling(DISCARDED_DSML_SIBLING, r#"{"y":3}"#).await;
 }
 
 #[tokio::test]
 async fn chat_keeps_valid_inkling_sibling_after_discarded_start() {
-    assert_chat_sibling(DISCARDED_INKLING_SIBLING, r#"{"n":1}"#, r#"{"n":2}"#).await;
+    assert_chat_sibling(DISCARDED_INKLING_SIBLING, r#"{"n":2}"#).await;
 }
 
-async fn assert_chat_sibling(raw: &str, first: &str, second: &str) {
+async fn assert_chat_sibling(raw: &str, expected: &str) {
+    let body = json!({
+        "model": "tool-stream-test-model",
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": tools()
+    });
+    let response: Value = serde_json::from_slice(
+        &post_bytes(app_generating(raw), "/v1/chat/completions", body).await,
+    )
+    .unwrap();
+    let accepted = response["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .unwrap();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0]["function"]["arguments"], expected);
     let (calls, finish_reason) = chat_stream(raw, json!({})).await;
     assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
-    assert_eq!(calls.len(), 2);
-    let speculative = &calls[&0];
-    let valid = &calls[&1];
-    assert_eq!(speculative.arguments, first);
-    assert_eq!(valid.arguments, second);
+    assert_eq!(calls.len(), 1);
+    let valid = &calls[&0];
+    assert_eq!(valid.arguments, expected);
     assert_eq!(valid.name.as_deref(), Some("get_weather"));
-    assert!(speculative.id.is_some() && valid.id.is_some());
-    assert_ne!(speculative.id, valid.id);
+    assert!(valid.id.is_some());
 }
 
 #[tokio::test]
@@ -266,12 +277,31 @@ async fn assert_responses_sibling(raw: &str, first: &str, second: &str) {
 }
 
 #[tokio::test]
-async fn anthropic_keeps_same_name_inkling_siblings_in_separate_blocks() {
+async fn anthropic_emits_only_the_valid_same_name_inkling_sibling() {
     let body = json!({
         "model": "tool-stream-test-model", "max_tokens": 256, "stream": true,
         "messages": [{"role": "user", "content": "weather?"}],
         "tools": [{"name": "get_weather", "input_schema": {"type":"object"}}]
     });
+    let mut non_stream_body = body.clone();
+    non_stream_body["stream"] = json!(false);
+    let response: Value = serde_json::from_slice(
+        &post_bytes(
+            app_generating(DISCARDED_INKLING_SIBLING),
+            "/v1/messages",
+            non_stream_body,
+        )
+        .await,
+    )
+    .unwrap();
+    let accepted: Vec<_> = response["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|block| block["type"] == "tool_use")
+        .collect();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0]["input"], json!({"n": 2}));
     let frames = post_sse(
         app_generating(DISCARDED_INKLING_SIBLING),
         "/v1/messages",
@@ -297,11 +327,9 @@ async fn anthropic_keeps_same_name_inkling_siblings_in_separate_blocks() {
             _ => {}
         }
     }
-    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks.len(), 1);
     let calls: Vec<_> = blocks.values().collect();
-    assert_ne!(calls[0].0, calls[1].0);
-    assert_eq!(calls[0].1, r#"{"n":1}"#);
-    assert_eq!(calls[1].1, r#"{"n":2}"#);
+    assert_eq!(calls[0].1, r#"{"n":2}"#);
     assert!(
         frames
             .iter()
