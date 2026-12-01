@@ -1106,6 +1106,8 @@ impl ModelProvider {
                     context_shift: config.context_shift,
                     n_keep: config.n_keep,
                 },
+                // forward the opt-in full-size SWA policy (#3257).
+                config.swa_full,
                 // forward the --kv-cache-budget directive to the worker.
                 config.kv_cache_budget,
                 // forward the --kv-admission-watermark fraction (#2088).
@@ -1565,8 +1567,9 @@ impl ModelProvider {
             false,
             0,
             None,
-            // legacy wrapper: b10621 defaults (shift disabled, keep 0).
+            // legacy wrapper: b10621 defaults (shift disabled, keep 0, swa_full off).
             Default::default(),
+            false,
             kv_cache_budget,
             crate::server::DEFAULT_KV_ADMISSION_WATERMARK,
             enable_vlm_prefix_cache,
@@ -1627,6 +1630,8 @@ impl ModelProvider {
         explicit_max_kv_size: Option<usize>,
         // b10621 context-retention policy at the KV bound (#1472).
         context_retention: crate::server::batch::ContextRetentionPolicy,
+        // opt-in full-size SWA policy (#3257).
+        swa_full: bool,
         kv_cache_budget: Option<crate::memory_estimate::PagedBudgetDirective>,
         kv_admission_watermark: f64,
         enable_vlm_prefix_cache: bool,
@@ -1698,6 +1703,7 @@ impl ModelProvider {
             explicit_max_kv_size,
             // b10621 context-retention policy (#1472).
             context_retention,
+            swa_full,
             // paged KV pool block-budget directive; resolved to a block count
             // on the worker thread once the model geometry is known.
             kv_cache_budget,
@@ -1822,6 +1828,7 @@ impl ModelProvider {
             max_batch_prefill_tokens: None,
             decode_storage_backend: crate::server::DecodeStorageBackend::Dense,
             context_retention: Default::default(),
+            swa_full: false,
             pipeline_parallel_runtime: None,
             tensor_parallel: crate::distributed::ShardConfig::default(),
             vision_cache_size: crate::vision::feature_cache::DEFAULT_VISION_CACHE_SIZE,

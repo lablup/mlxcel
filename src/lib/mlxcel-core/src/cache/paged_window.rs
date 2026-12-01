@@ -52,6 +52,19 @@ impl PagedBlockPool {
         self.retired_cap_blocks = cap;
     }
 
+    /// Keep every sliding-window block pinned in the live block table instead
+    /// of retiring head blocks (`--swa-full`, issue #3257). `logical_start`
+    /// still advances, so attention numerics stay windowed and unchanged.
+    pub fn set_swa_full(&mut self, swa_full: bool) {
+        self.swa_full = swa_full;
+    }
+
+    /// Whether `--swa-full` full-size sliding retention is enabled.
+    #[must_use]
+    pub fn swa_full(&self) -> bool {
+        self.swa_full
+    }
+
     /// Retired sliding blocks `state` pins and their real bytes (issue #3256).
     /// Bytes are `0` for a layer whose pool rows are not allocated yet.
     #[must_use]
@@ -72,7 +85,9 @@ impl PagedBlockPool {
     }
 
     /// Move `logical_start` of a sliding layer to `len - (window - 1)` and
-    /// retire the head blocks wholly before it. A no-op for a full layer.
+    /// retire the head blocks wholly before it (unless `swa_full` is enabled,
+    /// in which case only `logical_start` advances and every block stays in
+    /// the live table). A no-op for a full layer.
     pub(super) fn settle_window_before_append(
         &mut self,
         layer: &mut PagedLayerState,
@@ -83,6 +98,9 @@ impl PagedBlockPool {
         let start = layer.len.saturating_sub(window.saturating_sub(1));
         if start > layer.logical_start {
             layer.logical_start = start;
+        }
+        if self.swa_full {
+            return Ok(());
         }
         self.retire_head_blocks(layer)
     }

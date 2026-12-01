@@ -128,6 +128,7 @@ export const startupSettingStrings = [
   { key: 'settings.startup.max_kv_size', en: 'Max KV size', ko: '최대 KV 크기', test_id: 'settings-startup-max-kv-size' },
   { key: 'settings.startup.context_shift', en: 'Context shift', ko: '컨텍스트 이동', test_id: 'settings-startup-context-shift' },
   { key: 'settings.startup.n_keep', en: 'Tokens kept on shift', ko: '이동 시 유지할 토큰 수', test_id: 'settings-startup-n-keep' },
+  { key: 'settings.startup.swa_full', en: 'Full-size SWA cache', ko: '전체 크기 SWA 캐시', test_id: 'settings-startup-swa-full' },
   { key: 'settings.startup.kv_cache_budget', en: 'KV cache budget', ko: 'KV 캐시 예산', test_id: 'settings-startup-kv-cache-budget' },
   { key: 'settings.startup.kv_admission_watermark', en: 'KV admission headroom', ko: 'KV 수락 여유 비율', test_id: 'settings-startup-kv-admission-watermark' },
   { key: 'settings.startup.enable_vlm_prefix_cache', en: 'Vision prefix cache', ko: '비전 프리픽스 캐시', test_id: 'settings-startup-enable-vlm-prefix-cache' },

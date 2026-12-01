@@ -582,6 +582,11 @@ pub struct PagedBlockPool {
     /// Most retired blocks one sliding layer keeps while retention is on;
     /// past it the oldest unanchored ones go back to the pool.
     retired_cap_blocks: usize,
+    /// Opt-in full-size SWA retention (`--swa-full`, issue #3257): when true,
+    /// sliding layers advance `logical_start` as usual so attention numerics
+    /// stay windowed, but never move head blocks to `retired` or release them
+    /// while the sequence is live.
+    swa_full: bool,
 }
 
 /// Default number of physical block rows per pool slab tensor. Growth appends
@@ -731,6 +736,7 @@ impl PagedBlockPool {
             slab_blocks: POOL_SLAB_BLOCKS,
             retain_retired: false,
             retired_cap_blocks: usize::MAX,
+            swa_full: false,
         }
     }
 

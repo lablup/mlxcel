@@ -1181,14 +1181,22 @@ impl CachePool {
             )?;
 
         let keep_blocks = target_tokens / block_size;
+        let swa_full = pool.borrow().swa_full();
         let mut paged_state = PagedSequenceState::new(&set.paged_layout);
         for (layer_idx, layer) in set.paged_state.layers.iter().enumerate() {
             let out = &mut paged_state.layers[layer_idx];
             if let Some(window) = layer.window {
                 // The blocks covering `[target - window, target)`, from the
-                // live table or the retired list (issue #3256).
+                // live table or the retired list (issue #3256). Under
+                // `--swa-full` (#3257), keep every block from `layer.block_base`
+                // (0 on a live sequence) so continuation turns also preserve
+                // every sliding block until donation.
                 let start = target_tokens.saturating_sub(window);
-                let base = start / block_size;
+                let base = if swa_full {
+                    layer.block_base.min(start / block_size)
+                } else {
+                    start / block_size
+                };
                 let mut ids = Vec::with_capacity(keep_blocks - base);
                 for abs in base..keep_blocks {
                     ids.push(sliding_block_at(layer, abs).ok_or_else(|| {
@@ -1530,7 +1538,9 @@ impl CachePool {
             }
             return Ok(());
         }
-        self.paged_pool = Some(Rc::new(RefCell::new(PagedBlockPool::new(layout.clone()))));
+        let mut pool = PagedBlockPool::new(layout.clone());
+        pool.set_swa_full(self.swa_full);
+        self.paged_pool = Some(Rc::new(RefCell::new(pool)));
         Ok(())
     }
 }

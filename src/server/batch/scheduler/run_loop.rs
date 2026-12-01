@@ -265,6 +265,7 @@ impl BatchScheduler {
     pub fn run(&mut self) {
         install_thread_local_default_stream(self.generation_stream.as_ref());
         self.warn_context_shift_fallback_once();
+        self.warn_swa_full_no_effect_once();
 
         loop {
             // 1. Non-blocking drain of all pending requests
