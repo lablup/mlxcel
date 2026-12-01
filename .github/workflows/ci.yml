@@ -1445,14 +1445,6 @@ jobs:
   #     recipe; see its comment for what it covers and what it still does not.
   #   - `cargo test`. This is a compile gate; running the XLA suites needs a
   #     GPU that is not contended with development work on the same host.
-  #   - Clippy-only lints. This job runs `cargo check`, and `RUSTFLAGS: "-D
-  #     warnings"` denies rustc lints only, so `dead_code` and `unused_imports`
-  #     are now gated but `collapsible_if`, `needless_match`,
-  #     `too_many_arguments`, `while_let_loop` and the rest of clippy's own
-  #     lints are not gated by anything in CI under these feature sets. The
-  #     `clippy` job above covers default features only. That half of the
-  #     backlog cleared by #1304 can therefore regrow silently; closing it means
-  #     running clippy here, which was left out of #1304 deliberately.
   #   - The path dependencies' own test targets. There is no `default-members`
   #     (see the note at the top of `Cargo.toml`), so `cargo check` run here
   #     resolves to `-p mlxcel` and `--all-targets` expands within that package
@@ -1487,8 +1479,7 @@ jobs:
       # Every rustc lint, not just the `unused_imports` this job started with.
       # The narrower value existed because the XLA feature combination carried a
       # dead-code backlog that would have made the job red on arrival; #1304
-      # cleared it. See the note above for what `-D warnings` on `cargo check`
-      # still does not cover.
+      # cleared it. The Clippy steps below also check Clippy-specific lints.
       #
       # Blast radius, deliberately: `RUSTFLAGS` reaches every unit cargo builds
       # from a path, so the `mlxcel-core`, `mlxcel-surgery` and `mlxcel-xla`
@@ -1528,6 +1519,12 @@ jobs:
 
       - name: Compile the diagnostics XLA feature set
         run: cargo check --no-default-features --features xla-diagnostics --all-targets
+
+      - name: Lint the standalone XLA backend
+        run: make verify-clippy-xla
+
+      - name: Lint the CUDA IREE backend with test utilities
+        run: cargo clippy --features cuda,xla-iree,test-utils --all-targets -- -D warnings
 
   # ============================================================================
   # OpenXLA feature link (self-hosted GB10)
