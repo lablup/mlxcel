@@ -12,12 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "xla-iree")]
 use std::collections::BTreeSet;
 
 use super::*;
 
+#[cfg(feature = "xla-iree")]
 const VISUAL_MAX_ABS: f32 = 0.25;
+#[cfg(feature = "xla-iree")]
 const VISUAL_MIN_COSINE: f64 = 0.99;
+#[cfg(feature = "xla-iree")]
 const VISUAL_MAX_NORMALIZED_RMSE: f64 = 0.05;
 
 fn real_inputs() -> (std::path::PathBuf, Vec<i32>, DynamicImage) {
@@ -43,6 +47,7 @@ fn assert_real_prepared(prepared: &PreparedPrefill) {
     assert_eq!(prepared.modalities[0].item_count, 1);
 }
 
+#[cfg(feature = "xla-iree")]
 fn real_parity_inputs() -> (std::path::PathBuf, Vec<i32>, DynamicImage, String) {
     let model_path = std::env::var_os("MLXCEL_TEST_MOLMO_MODEL")
         .map(std::path::PathBuf::from)
@@ -68,6 +73,7 @@ fn real_parity_inputs() -> (std::path::PathBuf, Vec<i32>, DynamicImage, String) 
     (model_path, token_ids, image, device)
 }
 
+#[cfg(feature = "xla-iree")]
 fn prepared_f32(prepared: &PreparedPrefill) -> Vec<f32> {
     assert_eq!(prepared.embeddings.dtype, PreparedTensorDType::Float32);
     prepared
