@@ -175,6 +175,7 @@ const EXPECTED_DELEGATING: &[&str] = &[
     "KimiK3VLModel@src/vision/kimi_k3_vl.rs",
     "KimiVLModel@src/vision/kimi_vl.rs",
     "Lfm2VlModel@src/vision/lfm2_vl.rs",
+    "Lfm3OmniModel@src/models/lfm3_omni_language.rs",
     "Lfm3VlModel@src/vision/lfm3_vl.rs",
     "LlmJpTextModel@src/vision/llmjp_vl_text.rs",
     "LlmJpVlModel@src/vision/llmjp_vl.rs",
