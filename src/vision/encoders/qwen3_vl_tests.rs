@@ -21,6 +21,42 @@ use mlxcel_core::dtype;
 use mlxcel_core::layers::LayerNorm;
 
 #[test]
+fn compiled_vision_rotary_matches_eager_for_low_precision_inputs() {
+    let _guard = mlx_test_guard();
+    let key = mlxcel_core::random_key(3634);
+    let freqs = unsafe { mlxcel_core::random_uniform(-3.0, 3.0, &[13, 32], dtype::FLOAT32, &*key) };
+    let input =
+        unsafe { mlxcel_core::random_uniform(-2.0, 2.0, &[13, 3, 64], dtype::FLOAT32, &*key) };
+    let tables = super::VisionRotaryTables::new(&freqs);
+    for dt in [dtype::FLOAT16, dtype::BFLOAT16] {
+        let x = mlxcel_core::astype(&input, dt);
+        let expected = super::super::qwen2_vl::apply_rotary_pos_emb_vision(&x, &freqs);
+        let actual = tables.apply(&x);
+        assert_eq!(mlxcel_core::array_shape(&actual), [13, 3, 64]);
+        assert_eq!(mlxcel_core::array_dtype(&actual), dt);
+        assert_eq!(
+            mlxcel_core::array_to_raw_bytes(&actual),
+            mlxcel_core::array_to_raw_bytes(&expected)
+        );
+    }
+}
+
+#[test]
+fn compiled_vision_rotary_rounds_both_products_before_adding() {
+    let _guard = mlx_test_guard();
+    let shape = &[1, 1, 2];
+    let input = mlxcel_core::from_slice_f32(&[0.946_289_06, -0.827_148_44], shape);
+    let x = mlxcel_core::astype(&input, dtype::FLOAT16);
+    let cos = mlxcel_core::from_slice_f32(&[-0.718_691_7; 2], shape);
+    let sin = mlxcel_core::from_slice_f32(&[0.695_328_9; 2], shape);
+    let actual = mlxcel_core::compiled_vision_rotary(&x, &cos, &sin).unwrap();
+
+    // Contracting either product yields 0xaeb7 instead of the eager 0xaeb8.
+    let bytes = mlxcel_core::array_to_raw_bytes(&actual);
+    assert_eq!(u16::from_ne_bytes([bytes[0], bytes[1]]), 0xaeb8);
+}
+
+#[test]
 fn fused_sdpa_target_dim_uses_next_supported_kernel_width() {
     assert_eq!(fused_sdpa_target_dim(64), 64);
     assert_eq!(fused_sdpa_target_dim(72), 80);

@@ -561,6 +561,28 @@ fn diagnostic_dense_linear_f32(
     ))
 }
 
+/// Expanded f32 tables shared by every attention block in one tower forward.
+struct VisionRotaryTables {
+    cos: UniquePtr<MlxArray>,
+    sin: UniquePtr<MlxArray>,
+}
+
+impl VisionRotaryTables {
+    fn new(freqs: &MlxArray) -> Self {
+        // [patches, head_dim / 2] -> [patches, 1, head_dim].
+        let freqs = mlxcel_core::expand_dims(freqs, 1);
+        Self {
+            cos: mlxcel_core::tile(&mlxcel_core::cos(&freqs), &[1, 1, 2]),
+            sin: mlxcel_core::tile(&mlxcel_core::sin(&freqs), &[1, 1, 2]),
+        }
+    }
+
+    fn apply(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+        mlxcel_core::compiled_vision_rotary(x, &self.cos, &self.sin)
+            .expect("Qwen3-VL rotary tables must match the attention head shape")
+    }
+}
+
 impl VisionAttention {
     fn from_weights(
         weights: &WeightMap,
@@ -587,7 +609,7 @@ impl VisionAttention {
         &self,
         x: &MlxArray,
         cu_seqlens: &[i32],
-        rotary_pos_emb: &MlxArray,
+        rotary_pos_emb: &VisionRotaryTables,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let seq_length = shape[0];
@@ -615,8 +637,8 @@ impl VisionAttention {
         let k = mlxcel_core::squeeze_axis(&k, 0);
         let v = mlxcel_core::squeeze_axis(&v, 0);
 
-        let q = apply_rotary_pos_emb_vision(&q, rotary_pos_emb);
-        let k = apply_rotary_pos_emb_vision(&k, rotary_pos_emb);
+        let q = rotary_pos_emb.apply(&q);
+        let k = rotary_pos_emb.apply(&k);
 
         // [seq, heads, head_dim] -> [1, heads, seq, head_dim]
         let q = mlxcel_core::transpose_axes(&q, &[1, 0, 2]);
@@ -837,7 +859,7 @@ impl VisionBlock {
         &self,
         hidden_states: &MlxArray,
         cu_seqlens: &[i32],
-        rotary_pos_emb: &MlxArray,
+        rotary_pos_emb: &VisionRotaryTables,
     ) -> UniquePtr<MlxArray> {
         self.forward_with_observer(hidden_states, cu_seqlens, rotary_pos_emb, |_, _| {})
     }
@@ -846,7 +868,7 @@ impl VisionBlock {
         &self,
         hidden_states: &MlxArray,
         cu_seqlens: &[i32],
-        rotary_pos_emb: &MlxArray,
+        rotary_pos_emb: &VisionRotaryTables,
         mut observe: F,
     ) -> UniquePtr<MlxArray>
     where
@@ -890,7 +912,7 @@ impl VisionBlock {
         &self,
         hidden_states: &MlxArray,
         cu_seqlens: &[i32],
-        rotary_pos_emb: &MlxArray,
+        rotary_pos_emb: &VisionRotaryTables,
         layer: usize,
         observe: &mut F,
     ) -> UniquePtr<MlxArray>
@@ -1426,12 +1448,11 @@ impl Qwen3VLVisionEncoder {
             ));
         }
         let rotary_pos_emb = self.rot_pos_emb(grid_thw);
-        let rotary_shape = mlxcel_core::array_shape(&rotary_pos_emb);
-        let rotary_pos_emb = mlxcel_core::reshape(&rotary_pos_emb, &[rotary_shape[0], -1]);
+        let tables = VisionRotaryTables::new(&rotary_pos_emb);
         let input = mlxcel_core::from_slice_f32(input, &[rows_i32, width_i32]);
 
         Ok(Qwen3VLVisionBlockProjectionControls {
-            fused_qmm: block.forward(&input, &cu_seqlens, &rotary_pos_emb),
+            fused_qmm: block.forward(&input, &cu_seqlens, &tables),
             host_dequant_dense_f32: block.forward_dequantized_f32(
                 &input,
                 &cu_seqlens,
@@ -1469,8 +1490,7 @@ impl Qwen3VLVisionEncoder {
         let h_shape = mlxcel_core::array_shape(&h);
         let seq_len = h_shape[0];
         h = mlxcel_core::reshape(&h, &[seq_len, -1]);
-        let rope_shape = mlxcel_core::array_shape(&rotary_pos_emb);
-        let rotary_pos_emb = mlxcel_core::reshape(&rotary_pos_emb, &[rope_shape[0], -1]);
+        let rotary_pos_emb = VisionRotaryTables::new(&rotary_pos_emb);
 
         // 4. Compute cu_seqlens (h * w per frame)
         let cu_seqlens = Self::compute_cu_seqlens(grid_thw);
@@ -1552,8 +1572,7 @@ impl Qwen3VLVisionEncoder {
         let h_shape = mlxcel_core::array_shape(&h);
         let seq_len = h_shape[0];
         h = mlxcel_core::reshape(&h, &[seq_len, -1]);
-        let rope_shape = mlxcel_core::array_shape(&rotary_pos_emb);
-        let rotary_pos_emb = mlxcel_core::reshape(&rotary_pos_emb, &[rope_shape[0], -1]);
+        let rotary_pos_emb = VisionRotaryTables::new(&rotary_pos_emb);
         let cu_seqlens = Self::compute_cu_seqlens(grid_thw);
         let mut deepstack_features: Vec<UniquePtr<MlxArray>> = Vec::new();
 
