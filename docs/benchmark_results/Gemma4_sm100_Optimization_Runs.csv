@@ -103,3 +103,15 @@ s7-p3,2026-12-02,7-w4a4-prefill,microbench,nvfp4_w4a4_probe W4A4 with 100x outli
 s7-01,2026-12-02,7-w4a4-prefill,model,W4A4 prefill (MLXCEL_NVFP4_W4A4_PREFILL=1),test-fast,default,pp512/tg16,prefill,10069.33,tok/s,W4A16 dequant path 4552
 s7-02,2026-12-02,7-w4a4-prefill,model,W4A4 prefill (MLXCEL_NVFP4_W4A4_PREFILL=1),test-fast,default,pp2048/tg16,prefill,11252.69,tok/s,W4A16 dequant path 7662
 s7-v1,2026-12-02,7-w4a4-prefill,model,W4A4 vs W4A16 prefill greedy (forced from 2 rows),test-fast,default,8 prompts x 200 tokens,identical_sequences,2,of 8,others first differ at tokens 5 to 25; all 8 outputs coherent
+f-01,2026-12-02,summary,model,shipped default (all branch switches off; graphs off),release,off,pp512/tg128,prefill,2919.97,tok/s,MLX_USE_CUDA_GRAPHS=0 MLXCEL_FP_QMV_TC=0 MLXCEL_SDPA_VECTOR_SPLIT_MIN_KL=0 MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS=0
+f-01,2026-12-02,summary,model,shipped default (all branch switches off; graphs off),release,off,pp512/tg128,decode,51.69,tok/s,
+f-02,2026-12-02,summary,model,branch default,release,default,pp512/tg128,prefill,4491.08,tok/s,
+f-02,2026-12-02,summary,model,branch default,release,default,pp512/tg128,decode,83.12,tok/s,
+f-03,2026-12-02,summary,model,branch + MLXCEL_NVFP4_W4A4_PREFILL=1,release,default,pp512/tg128,prefill,10303.67,tok/s,
+f-03,2026-12-02,summary,model,branch + MLXCEL_NVFP4_W4A4_PREFILL=1,release,default,pp512/tg128,decode,83.30,tok/s,
+f-04,2026-12-02,summary,model,shipped default (all branch switches off; graphs off),release,off,pp2048/tg128,prefill,4334.60,tok/s,
+f-04,2026-12-02,summary,model,shipped default (all branch switches off; graphs off),release,off,pp2048/tg128,decode,45.27,tok/s,
+f-05,2026-12-02,summary,model,branch default,release,default,pp2048/tg128,prefill,7655.18,tok/s,
+f-05,2026-12-02,summary,model,branch default,release,default,pp2048/tg128,decode,79.64,tok/s,
+f-06,2026-12-02,summary,model,branch + MLXCEL_NVFP4_W4A4_PREFILL=1,release,default,pp2048/tg128,prefill,11223.38,tok/s,
+f-06,2026-12-02,summary,model,branch + MLXCEL_NVFP4_W4A4_PREFILL=1,release,default,pp2048/tg128,decode,73.95,tok/s,single run; decode path is the same as f-05

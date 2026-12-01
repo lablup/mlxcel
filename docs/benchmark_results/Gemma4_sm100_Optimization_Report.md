@@ -4,6 +4,18 @@ Running record of the work to raise `gemma-4-31b-it-nvfp4` throughput on NVIDIA 
 
 Every measurement in this report is also a row in [`Gemma4_sm100_Optimization_Runs.csv`](Gemma4_sm100_Optimization_Runs.csv) (one row per run and metric, with the step, variant, build profile and CUDA graph setting), so progress charts can be drawn from it directly. The microbenchmark used in Step 2 is `scripts/bench/fp4_gemv_microbench/fp4_gemv_bench.cu`.
 
+## Summary
+
+Release build, B200, back to back on the same checkpoint copy. "Shipped default" sets every switch this work added to its off value and turns CUDA graphs off, which is what the base commit did for Gemma 4.
+
+| Configuration | pp512 prefill | tg128 decode after 512 | pp2048 prefill | tg128 decode after 2048 |
+|---------------|---------------|------------------------|----------------|-------------------------|
+| Shipped default | 2920 tok/s | 51.7 tok/s | 4335 tok/s | 45.3 tok/s |
+| This branch, default | **4491 tok/s** (1.54x) | **83.1 tok/s** (1.61x) | **7655 tok/s** (1.77x) | **79.6 tok/s** (1.76x) |
+| This branch, `MLXCEL_NVFP4_W4A4_PREFILL=1` | 10304 tok/s (3.53x) | 83.3 tok/s | 11223 tok/s (2.59x) | 74.0 tok/s (one run) |
+
+Steps 2, 4, 5 and 6 keep W4A16 numerics and change only fp32 summation order; Step 3 changes nothing numerically; Step 7 quantizes activations and is opt-in.
+
 ## Environment
 
 | Item | Value |
