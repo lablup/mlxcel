@@ -727,6 +727,7 @@ pub fn model_type_has_native_video(model_type: ModelType) -> bool {
             | ModelType::KimiVL
             | ModelType::KimiK25
             | ModelType::Lfm3VL
+            | ModelType::Lfm3Omni
             | ModelType::Qwen2VL
             | ModelType::Qwen25VL
             | ModelType::Qwen3VL
@@ -1138,6 +1139,11 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         // decision path).
         "lfm3_vl" | "lfm3-vl" => Ok(ModelType::Lfm3VL),
         "lfm3_audio" => Ok(ModelType::Lfm3Audio),
+        // `lfm3_omni` is the image/video/audio-in, text/speech-out generator.
+        // `LiquidAI/d1-Omni-2B` shares the model type but declares a `D1Model`
+        // architecture; the generation loader refuses it (issue #3218 owns the
+        // decision path).
+        "lfm3_omni" => Ok(ModelType::Lfm3Omni),
         "lfm2_vl" | "lfm2-vl" => Ok(ModelType::Lfm2VL),
         "lfm2_moe" => Ok(ModelType::Lfm2Moe),
         // A directory holding only the native `mtp.safetensors` head (no

@@ -323,6 +323,15 @@ pub struct ChatTemplateProcessor {
     /// checkpoint's template (DeepSeek-V4) is not attached over an operator's
     /// explicit choice.
     template_is_override: bool,
+    /// Keep typed media parts in the raw message content instead of flattening
+    /// a request with audio into `<|mlxcel_ordered_audio_N|>` sentinels.
+    ///
+    /// The sentinel form exists for the families whose post-render step
+    /// materializes those ordinals (Inkling, Gemma3n, Phi-4MM). A template that
+    /// renders `type == "audio"` itself, such as LFM3-Omni's, instead needs the
+    /// typed part to reach it, or the placeholder never appears in the prompt
+    /// and the per-family expansion has nothing to expand (#3216).
+    keeps_typed_media_content: bool,
     /// The checkpoint's `reasoning_effort_steering` block (Raon-1 mini,
     /// #3435): the effort levels the model steers by, read from
     /// `config.json` next to the template. `Some` means a request's
@@ -567,6 +576,7 @@ impl ChatTemplateProcessor {
             kimi_k3_family_unrenderable: false,
             deepseek_v4: None,
             template_is_override: false,
+            keeps_typed_media_content: family == Some(crate::models::ModelType::Lfm3Omni),
             reasoning_effort_steering: None,
             #[cfg(test)]
             template_compile_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -602,6 +612,7 @@ impl ChatTemplateProcessor {
             kimi_k3_family_unrenderable: false,
             deepseek_v4: None,
             template_is_override: false,
+            keeps_typed_media_content: false,
             reasoning_effort_steering: None,
             #[cfg(test)]
             template_compile_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1142,6 +1153,16 @@ impl ChatTemplateProcessor {
     /// expansion place it instead.
     pub fn supports_audio_content(&self) -> bool {
         self.template.contains("'audio'") || self.template.contains("\"audio\"")
+    }
+
+    /// Whether raw message content must keep typed media parts for this
+    /// processor instead of the ordered-sentinel flattening.
+    ///
+    /// See [`Self::keeps_typed_media_content`] for why a template that renders
+    /// the typed part itself needs this.
+    // Used by: chat_request::build_raw_json_messages_with_thinking
+    pub fn keeps_typed_media_content(&self) -> bool {
+        self.keeps_typed_media_content
     }
 
     /// Check whether the template source mentions the variable `name`.
@@ -2585,6 +2606,35 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn keeps_typed_media_content_is_set_for_the_lfm3_omni_family() {
+        // LFM3-Omni's template renders `type == "audio"` (and image/video)
+        // itself, so its request messages keep the typed parts (#3216). Every
+        // other family keeps the ordered-sentinel flattening used by its
+        // post-render materializer.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{% if item['type'] == 'audio' %}<|vision_start|><|audio|><|vision_end|>{% endif %}",
+        )
+        .unwrap();
+        for (family, expected) in [("lfm3_omni", true), ("qwen3", false)] {
+            std::fs::write(
+                dir.path().join("config.json"),
+                serde_json::json!({"model_type": family}).to_string(),
+            )
+            .unwrap();
+            let processor = ChatTemplateProcessor::from_model_path(dir.path())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                processor.keeps_typed_media_content(),
+                expected,
+                "family {family}"
+            );
         }
     }
 

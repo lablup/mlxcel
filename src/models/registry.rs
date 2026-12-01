@@ -46,6 +46,8 @@ pub enum OutputKind {
     Embeddings,
     Scores,
     Audio,
+    /// Text and speech on one model (LFM3-Omni).
+    TextAndAudio,
     Boxes,
     DenseMap,
     Mesh,
@@ -118,6 +120,7 @@ const ALL_OUTPUT_KINDS: &[OutputKind] = &[
     OutputKind::Embeddings,
     OutputKind::Scores,
     OutputKind::Audio,
+    OutputKind::TextAndAudio,
     OutputKind::Boxes,
     OutputKind::DenseMap,
     OutputKind::Mesh,
@@ -873,6 +876,7 @@ impl ModelType {
             ModelType::Lfm3 => "lfm3",
             ModelType::Lfm3VL => "lfm3_vl",
             ModelType::Lfm3Audio => "lfm3_audio",
+            ModelType::Lfm3Omni => "lfm3_omni",
             ModelType::Lfm2Moe => "lfm2_moe",
             ModelType::Lfm2VL => "lfm2_vl",
             ModelType::Inkling => "inkling",
@@ -962,6 +966,7 @@ impl ModelType {
             ModelType::Kokoro | ModelType::NemotronVoiceChat | ModelType::Lfm3Audio => {
                 OutputKind::Audio
             }
+            ModelType::Lfm3Omni => OutputKind::TextAndAudio,
             _ => OutputKind::Tokens,
         };
         let modalities_in = modalities_for(self);
@@ -1052,6 +1057,7 @@ impl ModelType {
             | ModelType::Lfm2
             | ModelType::Lfm3
             | ModelType::Lfm3VL
+            | ModelType::Lfm3Omni
             | ModelType::Lfm2Moe
             | ModelType::Qwen35
             | ModelType::Plamo2
@@ -1301,6 +1307,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Lfm3 => &["lfm3"],
         ModelType::Lfm3VL => &["lfm3_vl", "lfm3-vl"],
         ModelType::Lfm3Audio => &["lfm3_audio"],
+        ModelType::Lfm3Omni => &["lfm3_omni"],
         ModelType::Lfm2VL => &["lfm2_vl", "lfm2-vl"],
         ModelType::Lfm2Moe => &["lfm2_moe"],
         ModelType::Inkling | ModelType::InklingVLM => &["inkling_mm_model", "inkling"],
@@ -1400,6 +1407,7 @@ fn modalities_for(model_type: ModelType) -> &'static [Modality] {
     match model_type {
         ModelType::Whisper | ModelType::NemotronVoiceChat => AUDIO,
         ModelType::Lfm3Audio => TEXT_AUDIO,
+        ModelType::Lfm3Omni => TEXT_IMAGE_VIDEO_AUDIO,
         ModelType::EmbeddingGemma2
         | ModelType::Qwen3VLEmbedding
         | ModelType::LlamaNemotronVLEmbedding

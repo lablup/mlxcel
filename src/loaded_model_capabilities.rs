@@ -83,6 +83,8 @@ pub enum VlmRuntimeRef<'a> {
     Lfm2Vl(&'a vision::Lfm2VlModel),
     /// LFM3-VL (lfm3_vl) runtime.
     Lfm3Vl(&'a vision::Lfm3VlModel),
+    /// LFM3-Omni (lfm3_omni) runtime: LFM3-VL vision plus LFM3-Audio speech.
+    Lfm3Omni(&'a crate::models::Lfm3OmniModel),
     /// PLaMo 2.1 VL (plamo2vl) runtime (SigLIP tiles + MLP adapter + PLaMo 2).
     Plamo2Vl(&'a vision::Plamo2VlModel),
     GraniteVision(&'a vision::GraniteVisionVLModel),
@@ -235,7 +237,8 @@ impl LoadedModel {
             | Self::Gemma4Unified(_)
             | Self::NemotronHNanoOmniVLM(_)
             | Self::Qwen3OmniMoe(_)
-            | Self::Lfm3Audio(_) => true,
+            | Self::Lfm3Audio(_)
+            | Self::Lfm3Omni(_) => true,
             _ => false,
         }
     }
@@ -245,13 +248,14 @@ impl LoadedModel {
     ///
     /// Narrower than `supports_audio_input() && video support`: a family can
     /// consume each modality on its own and still have no merge path that
-    /// scatters both into one token stream. Only the encoder-free Gemma 4
-    /// Unified model reaches `merge_multimodal` with video frames and audio
-    /// frames together, so it is the only `true` here. Every other family keeps
-    /// the `Combined video and audio inputs are not supported` refusal.
+    /// scatters both into one token stream. Gemma 4 Unified reaches
+    /// `merge_multimodal` with video frames and audio frames together, and
+    /// LFM3-Omni scatters a separately supplied clip alongside the video frames
+    /// into the shared prompt stream; every other family keeps the
+    /// `Combined video and audio inputs are not supported` refusal.
     #[must_use]
     pub fn supports_video_with_audio(&self) -> bool {
-        matches!(self, Self::Gemma4Unified(_))
+        matches!(self, Self::Gemma4Unified(_) | Self::Lfm3Omni(_))
     }
 
     /// Get the vision module if this is a standard `VisionModule`-backed VLM.
@@ -312,6 +316,7 @@ impl LoadedModel {
             Self::Idefics2(model) => Some(VlmRuntimeRef::Idefics2(model)),
             Self::Lfm2VL(model) => Some(VlmRuntimeRef::Lfm2Vl(model)),
             Self::Lfm3VL(model) => Some(VlmRuntimeRef::Lfm3Vl(model)),
+            Self::Lfm3Omni(model) => Some(VlmRuntimeRef::Lfm3Omni(model)),
             Self::Plamo2VLM(model) => Some(VlmRuntimeRef::Plamo2Vl(model)),
             Self::Gemma3VLM(vlm) => Some(VlmRuntimeRef::Standard(&vlm.vision)),
             Self::Llama4VLM(vlm) => Some(VlmRuntimeRef::Standard(&vlm.vision)),

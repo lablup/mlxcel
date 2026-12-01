@@ -1102,7 +1102,12 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
         });
         (rendered, history, None)
     } else if let Some(renderer) = &processor.deepseek_vl2 {
-        let mut messages = build_raw_json_messages_with_thinking(request, preserve_thinking, None);
+        let mut messages = build_raw_json_messages_with_thinking(
+            request,
+            preserve_thinking,
+            None,
+            processor.keeps_typed_media_content(),
+        );
         if prefill.is_some()
             && let Some(turns) = messages.as_array_mut()
         {
@@ -1127,6 +1132,7 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
             request,
             preserve_thinking,
             processor.numbered_image_tags(),
+            processor.keeps_typed_media_content(),
         );
         drop_unsupported_media_items(&mut raw_messages, processor);
         // Under a prefill the continuation message is not rendered by the
@@ -1142,6 +1148,7 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
             request,
             preserve_thinking,
             processor.numbered_image_tags(),
+            processor.keeps_typed_media_content(),
         );
         match processor.apply_raw_with_kwargs(&raw_messages, effective_tools, &merged_kwargs) {
             Ok(rendered) => {
@@ -1187,6 +1194,7 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
             request,
             preserve_thinking,
             processor.numbered_image_tags(),
+            processor.keeps_typed_media_content(),
         );
         if prefill.is_some() {
             messages.pop();
@@ -1714,6 +1722,7 @@ pub(crate) fn render_next_turn_history(
                 req,
                 preserve_thinking,
                 processor.numbered_image_tags(),
+                processor.keeps_typed_media_content(),
             );
             if history {
                 processor.apply_raw_history_with_kwargs(&raw, effective_tools, &merged_kwargs)
@@ -1725,6 +1734,7 @@ pub(crate) fn render_next_turn_history(
                 req,
                 preserve_thinking,
                 processor.numbered_image_tags(),
+                processor.keeps_typed_media_content(),
             );
             if history {
                 processor.apply_history_with_kwargs(&msgs, effective_tools, &merged_kwargs)
@@ -2144,7 +2154,7 @@ fn message_has_effective_input(message: &Message) -> bool {
 /// stripping.
 #[cfg(test)]
 pub(super) fn build_raw_json_messages(request: &ChatCompletionRequest) -> serde_json::Value {
-    build_raw_json_messages_with_thinking(request, true, None)
+    build_raw_json_messages_with_thinking(request, true, None, false)
 }
 
 /// Content of the placeholder user turn the system-prompt root is rendered
@@ -2241,8 +2251,10 @@ fn build_raw_json_messages_with_thinking(
     request: &ChatCompletionRequest,
     preserve_thinking: bool,
     image_tags: Option<NumberedImageTags>,
+    keeps_typed_media_content: bool,
 ) -> serde_json::Value {
-    let mut ordered_media = OrderedMediaOrdinals::for_request(request, image_tags);
+    let mut ordered_media =
+        OrderedMediaOrdinals::for_request(request, image_tags, keeps_typed_media_content);
     // Decide which assistant messages (by index) need their think blocks
     // stripped. Empty set means "keep everything."
     let strip_indices: std::collections::HashSet<usize> = if preserve_thinking {
@@ -2405,10 +2417,19 @@ impl OrderedMediaOrdinals {
     /// The ordered representation a request needs, if any: private sentinels
     /// for a request with audio, numbered tags for a Phi-3V / Phi-4MM image
     /// request, and the typed content parts (`None`) for everything else.
+    ///
+    /// `keeps_typed_media_content` is set by a processor whose template renders
+    /// the typed media parts itself (LFM3-Omni, #3216): flattening those into
+    /// sentinels would hide the placeholder from that template, so the typed
+    /// parts are kept and no ordinals are needed.
     fn for_request(
         request: &ChatCompletionRequest,
         image_tags: Option<NumberedImageTags>,
+        keeps_typed_media_content: bool,
     ) -> Option<Self> {
+        if keeps_typed_media_content {
+            return None;
+        }
         if !request.audio_inputs().is_empty() {
             return Some(Self::default());
         }
@@ -2594,7 +2615,7 @@ fn normalize_tool_call_arguments(tool_calls: &mut serde_json::Value) {
 /// kwargs.
 #[cfg(test)]
 pub(super) fn build_chat_messages(request: &ChatCompletionRequest) -> Vec<ChatMessage> {
-    build_chat_messages_with_thinking(request, true, None)
+    build_chat_messages_with_thinking(request, true, None, false)
 }
 
 /// Security (H-1): produce the same "System: … User: … Assistant: …" fallback
@@ -2633,8 +2654,10 @@ fn build_chat_messages_with_thinking(
     request: &ChatCompletionRequest,
     preserve_thinking: bool,
     image_tags: Option<NumberedImageTags>,
+    keeps_typed_media_content: bool,
 ) -> Vec<ChatMessage> {
-    let mut ordered_media = OrderedMediaOrdinals::for_request(request, image_tags);
+    let mut ordered_media =
+        OrderedMediaOrdinals::for_request(request, image_tags, keeps_typed_media_content);
     let strip_indices: std::collections::HashSet<usize> = if preserve_thinking {
         std::collections::HashSet::new()
     } else {
