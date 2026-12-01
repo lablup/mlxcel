@@ -174,14 +174,14 @@ fn plamo2_norm_offsets_match_reference() {
     assert!((plamo2::post_mlp_norm_offset() - 0.089_442_72).abs() < 1e-6);
 }
 
-fn batching_model() -> super::plamo2::Plamo2Model {
+pub(crate) fn batching_model() -> crate::models::pooled_model::Pooled<super::plamo2::Plamo2Model> {
     batching_model_with(|_| {})
 }
 
 /// [`batching_model`] with `edit` applied to its weights before loading.
 fn batching_model_with(
     edit: impl FnOnce(&mut mlxcel_core::weights::WeightMap),
-) -> super::plamo2::Plamo2Model {
+) -> crate::models::pooled_model::Pooled<super::plamo2::Plamo2Model> {
     batching_model_from(|_| {}, edit)
 }
 
@@ -189,7 +189,7 @@ fn batching_model_with(
 fn batching_model_from(
     config_edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
     edit: impl FnOnce(&mut mlxcel_core::weights::WeightMap),
-) -> super::plamo2::Plamo2Model {
+) -> crate::models::pooled_model::Pooled<super::plamo2::Plamo2Model> {
     use crate::models::embedding_test_support::Rng;
     use mlxcel_core::{dtype, weights::WeightMap};
     let mut config_json = serde_json::json!({ "model_type":"plamo2", "vocab_size":32,
@@ -286,7 +286,9 @@ fn batching_model_from(
         }
     }
     edit(&mut weights);
-    super::plamo2::Plamo2Model::from_weights(config, weights).unwrap()
+    crate::models::pooled_model::Pooled::new(
+        super::plamo2::Plamo2Model::from_weights(config, weights).unwrap(),
+    )
 }
 
 #[test]

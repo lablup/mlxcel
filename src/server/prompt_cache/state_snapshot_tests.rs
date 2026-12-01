@@ -870,3 +870,295 @@ fn kimi_linear_and_kimi_k3_snapshots_and_checkpoints_round_trip() {
     assert_eq!(k3_rebuilt[0].offset(), 3);
     assert_eq!(k3_rebuilt[1].offset(), 3);
 }
+
+#[test]
+fn falcon_h1_snapshot_matches_legacy_encoder_and_pins_names() {
+    use crate::models::falcon_h1::{FALCON_H1_LAYER_STATE_SNAPSHOT, FalconH1LayerCache};
+    use crate::models::mamba2::Mamba2Cache;
+
+    let tokens = 4;
+    let kinds = vec![LayerStateKind::FullAndRecurrent];
+    let policy = StatePolicy::new(FALCON_H1_LAYER_STATE_SNAPSHOT, kinds.clone());
+
+    let mk_conv = || mlxcel_core::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], &[1, 2, 2]);
+    let mk_ssm = || mlxcel_core::from_slice_f32(&[5.0, 6.0, 7.0, 8.0], &[1, 2, 2]);
+    let mut kv = KVCache::new_with_mode(KVCacheMode::Fp16);
+    let _ = kv.update_and_fetch(rows(tokens, 1.0), rows(tokens, 2.0));
+
+    let mut rec = RecurrentState::new();
+    rec.put("conv_state", Some(mk_conv()));
+    rec.put("ssm_state", Some(mk_ssm()));
+    rec.offset = tokens;
+    let state = vec![LayerState::KvAndRecurrent { kv, recurrent: rec }];
+
+    let got = policy
+        .snapshot(&state, tokens as usize)
+        .expect("snapshot")
+        .expect("non-empty");
+
+    // Legacy model-owned encoder.
+    let mut legacy_kv = KVCache::new_with_mode(KVCacheMode::Fp16);
+    let _ = legacy_kv.update_and_fetch(rows(tokens, 1.0), rows(tokens, 2.0));
+    let legacy = FalconH1LayerCache {
+        mamba: Mamba2Cache {
+            conv_state: Some(mk_conv()),
+            ssm_state: Some(mk_ssm()),
+        },
+        attn: legacy_kv,
+    };
+    let mut want = ModelStateSnapshot::new("falcon_h1", tokens as usize);
+    legacy.snapshot_into(&mut want, "layer0");
+
+    assert_same_snapshot(&got, &want, "falcon_h1 encoder parity");
+    assert_eq!(
+        got.tensor_names().collect::<Vec<_>>(),
+        vec![
+            "layer0.mamba.conv_state",
+            "layer0.mamba.ssm_state",
+            "layer0.attn.keys",
+            "layer0.attn.values",
+        ]
+    );
+
+    // Both generic restore and legacy restore_from consume the same snapshot.
+    let fresh = vec![LayerState::KvAndRecurrent {
+        kv: KVCache::new(),
+        recurrent: RecurrentState::with_slots(&["conv_state", "ssm_state"]),
+    }];
+    let restored = policy.restore(fresh, &got).expect("generic restore");
+    let again = policy
+        .snapshot(&restored, tokens as usize)
+        .unwrap()
+        .unwrap();
+    assert_same_snapshot(&again, &got, "falcon_h1 round trip");
+
+    let mut legacy_restored = FalconH1LayerCache {
+        mamba: Mamba2Cache::new(),
+        attn: KVCache::new(),
+    };
+    legacy_restored.restore_from(&got, "layer0");
+    assert_eq!(legacy_restored.attn.offset, tokens);
+    assert!(legacy_restored.mamba.conv_state.is_some());
+    assert!(legacy_restored.mamba.ssm_state.is_some());
+}
+
+#[test]
+fn granitemoehybrid_and_plamo2_snapshots_match_legacy_encoders_and_pin_names() {
+    use crate::models::granitemoehybrid::GraniteMoeHybridLayerCache;
+    use crate::models::mamba2::Mamba2Cache;
+    use crate::models::plamo2::{PLAMO2_LAYER_STATE_SNAPSHOT, Plamo2LayerCache};
+
+    let tokens = 4;
+    let kinds = vec![LayerStateKind::Recurrent, LayerStateKind::Full];
+    let mk_conv = || mlxcel_core::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], &[1, 2, 2]);
+    let mk_ssm = || mlxcel_core::from_slice_f32(&[5.0, 6.0, 7.0, 8.0], &[1, 2, 2]);
+
+    // PLaMo 2.
+    let plamo_policy = StatePolicy::new(PLAMO2_LAYER_STATE_SNAPSHOT, kinds.clone());
+    let mut rec = RecurrentState::new();
+    rec.put("conv_state", Some(mk_conv()));
+    rec.put("ssm_state", Some(mk_ssm()));
+    rec.offset = tokens;
+    let mut kv = KVCache::new_with_mode(KVCacheMode::Fp16);
+    let _ = kv.update_and_fetch(rows(tokens, 1.0), rows(tokens, 2.0));
+    let state = vec![LayerState::Recurrent(rec), LayerState::Kv(kv)];
+    let got = plamo_policy
+        .snapshot(&state, tokens as usize)
+        .unwrap()
+        .unwrap();
+
+    let mut legacy_kv = KVCache::new_with_mode(KVCacheMode::Fp16);
+    let _ = legacy_kv.update_and_fetch(rows(tokens, 1.0), rows(tokens, 2.0));
+    let legacy_plamo = [
+        Plamo2LayerCache::Mamba(Mamba2Cache {
+            conv_state: Some(mk_conv()),
+            ssm_state: Some(mk_ssm()),
+        }),
+        Plamo2LayerCache::Attention(legacy_kv),
+    ];
+    let mut want_plamo = ModelStateSnapshot::new("plamo2", tokens as usize);
+    for (idx, c) in legacy_plamo.iter().enumerate() {
+        c.snapshot_into(&mut want_plamo, &format!("layer{idx}"));
+    }
+    assert_same_snapshot(&got, &want_plamo, "plamo2 encoder parity");
+    assert_eq!(
+        got.tensor_names().collect::<Vec<_>>(),
+        vec![
+            "layer0.mamba.conv_state",
+            "layer0.mamba.ssm_state",
+            "layer1.attn.keys",
+            "layer1.attn.values",
+        ]
+    );
+    let mut plamo_restored = [
+        Plamo2LayerCache::Mamba(Mamba2Cache::new()),
+        Plamo2LayerCache::Attention(KVCache::new()),
+    ];
+    for (idx, c) in plamo_restored.iter_mut().enumerate() {
+        c.restore_from(&got, &format!("layer{idx}"));
+    }
+
+    // GraniteMoeHybrid (same RecurrentHybrid encoding under family "granitemoehybrid").
+    let granite_spec = LayerStateSnapshotSpec {
+        family: "granitemoehybrid",
+        label: "GraniteMoeHybrid",
+        encoding: PLAMO2_LAYER_STATE_SNAPSHOT.encoding,
+    };
+    let granite_policy = StatePolicy::new(granite_spec, kinds);
+    let got_granite = granite_policy
+        .snapshot(&state, tokens as usize)
+        .unwrap()
+        .unwrap();
+    let mut legacy_kv2 = KVCache::new_with_mode(KVCacheMode::Fp16);
+    let _ = legacy_kv2.update_and_fetch(rows(tokens, 1.0), rows(tokens, 2.0));
+    let legacy_granite = [
+        GraniteMoeHybridLayerCache::Mamba(Mamba2Cache {
+            conv_state: Some(mk_conv()),
+            ssm_state: Some(mk_ssm()),
+        }),
+        GraniteMoeHybridLayerCache::Attention(legacy_kv2),
+    ];
+    let mut want_granite = ModelStateSnapshot::new("granitemoehybrid", tokens as usize);
+    for (idx, c) in legacy_granite.iter().enumerate() {
+        c.snapshot_into(&mut want_granite, &format!("layer{idx}"));
+    }
+    assert_same_snapshot(
+        &got_granite,
+        &want_granite,
+        "granitemoehybrid encoder parity",
+    );
+    let mut granite_restored = [
+        GraniteMoeHybridLayerCache::Mamba(Mamba2Cache::new()),
+        GraniteMoeHybridLayerCache::Attention(KVCache::new()),
+    ];
+    for (idx, c) in granite_restored.iter_mut().enumerate() {
+        c.restore_from(&got_granite, &format!("layer{idx}"));
+    }
+}
+
+#[test]
+fn nemotron_h_snapshot_skips_empty_blocks_and_pins_names() {
+    let tokens = 4;
+    let spec = LayerStateSnapshotSpec {
+        family: "nemotron_h",
+        label: "Nemotron-H",
+        encoding: LayerStateEncoding::RecurrentHybrid {
+            attention: Some("attn"),
+            attention_modes: false,
+            rotating: None,
+            recurrent: Some("mamba"),
+            skip_empty_index: true,
+        },
+    };
+    // Mamba, MLP (None), Attention, MoE (None).
+    let kinds = vec![
+        LayerStateKind::Recurrent,
+        LayerStateKind::None,
+        LayerStateKind::Full,
+        LayerStateKind::None,
+    ];
+    let policy = StatePolicy::new(spec, kinds.clone());
+    let mut rec = RecurrentState::new();
+    rec.put(
+        "conv_state",
+        Some(mlxcel_core::from_slice_f32(&[1.0, 2.0], &[1, 2])),
+    );
+    rec.put(
+        "ssm_state",
+        Some(mlxcel_core::from_slice_f32(&[3.0, 4.0], &[1, 2])),
+    );
+    rec.offset = tokens;
+    let mut kv = KVCache::new_with_mode(KVCacheMode::Fp16);
+    let _ = kv.update_and_fetch(rows(tokens, 1.0), rows(tokens, 2.0));
+    let state = vec![
+        LayerState::Recurrent(rec),
+        LayerState::Empty,
+        LayerState::Kv(kv),
+        LayerState::Empty,
+    ];
+    let got = policy.snapshot(&state, tokens as usize).unwrap().unwrap();
+    // Attention is at model layer 2, but cached-block index 1 because MLP at layer 1 is skipped.
+    assert_eq!(
+        got.tensor_names().collect::<Vec<_>>(),
+        vec![
+            "layer0.mamba.conv_state",
+            "layer0.mamba.ssm_state",
+            "layer1.attn.keys",
+            "layer1.attn.values",
+        ]
+    );
+    let fresh = vec![
+        LayerState::Recurrent(RecurrentState::with_slots(&["conv_state", "ssm_state"])),
+        LayerState::Empty,
+        LayerState::Kv(KVCache::new()),
+        LayerState::Empty,
+    ];
+    let restored = policy.restore(fresh, &got).expect("nemotron_h restore");
+    let again = policy
+        .snapshot(&restored, tokens as usize)
+        .unwrap()
+        .unwrap();
+    assert_same_snapshot(&again, &got, "nemotron_h round trip");
+}
+
+#[test]
+fn inkling_live_window_and_recurrent_snapshot_round_trips_and_pins_names() {
+    let tokens = 6;
+    let spec = LayerStateSnapshotSpec {
+        family: "inkling",
+        label: "Inkling",
+        encoding: LayerStateEncoding::LiveWindowAndRecurrent,
+    };
+    let kinds = vec![LayerStateKind::FullAndRecurrent];
+    let policy = StatePolicy::new(spec, kinds.clone());
+
+    let mut kv = KVCache::new_with_mode(KVCacheMode::Fp16);
+    let _ = kv.update_and_fetch(rows(tokens, 1.0), rows(tokens, 2.0));
+    // Simulate Inkling's live-window front trim (start_position = 2, seq_len = 4, offset = 6).
+    kv.trim_front(2);
+    assert_eq!(kv.offset, 6);
+    assert_eq!(kv.seq_len(), 4);
+
+    let mut rec = RecurrentState::new();
+    rec.put(
+        "conv_state",
+        Some(mlxcel_core::from_slice_f32(&[1.0, 2.0, 3.0], &[1, 3])),
+    );
+    // Transient verify-block tail must not leak into snapshots.
+    rec.put_transient(
+        "block_tail",
+        Some(mlxcel_core::from_slice_f32(&[9.0], &[1])),
+    );
+    rec.offset = tokens;
+
+    let state = vec![LayerState::KvAndRecurrent { kv, recurrent: rec }];
+    let got = policy.snapshot(&state, tokens as usize).unwrap().unwrap();
+    assert_eq!(
+        got.tensor_names().collect::<Vec<_>>(),
+        vec![
+            "layer0.keys",
+            "layer0.values",
+            "layer0.offset",
+            "layer0.conv_state",
+        ]
+    );
+
+    let fresh = vec![LayerState::KvAndRecurrent {
+        kv: KVCache::new(),
+        recurrent: RecurrentState::with_slots(&["conv_state"]),
+    }];
+    let restored = policy.restore(fresh, &got).expect("inkling restore");
+    let LayerState::KvAndRecurrent { kv, recurrent } = &restored[0] else {
+        panic!("expected KvAndRecurrent");
+    };
+    assert_eq!(kv.offset, 6);
+    assert_eq!(kv.seq_len(), 4);
+    assert!(recurrent.get("conv_state").is_some());
+    assert!(recurrent.get_transient("block_tail").is_none());
+
+    let again = policy
+        .snapshot(&restored, tokens as usize)
+        .unwrap()
+        .unwrap();
+    assert_same_snapshot(&again, &got, "inkling round trip");
+}

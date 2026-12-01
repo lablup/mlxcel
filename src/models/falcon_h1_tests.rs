@@ -203,14 +203,15 @@ fn falcon_h1_unquantized_config_uses_quantization_defaults() {
     assert_eq!(args.bits(), 4);
 }
 
-fn batching_model() -> super::falcon_h1::FalconH1Model {
+pub(crate) fn batching_model()
+-> crate::models::pooled_model::Pooled<super::falcon_h1::FalconH1Model> {
     batching_model_with(|_| {})
 }
 
 /// [`batching_model`] with `edit` applied to its weights before loading.
 fn batching_model_with(
     edit: impl FnOnce(&mut mlxcel_core::weights::WeightMap),
-) -> super::falcon_h1::FalconH1Model {
+) -> crate::models::pooled_model::Pooled<super::falcon_h1::FalconH1Model> {
     use crate::models::embedding_test_support::Rng;
     use mlxcel_core::{dtype, weights::WeightMap};
     let config = serde_json::from_value(
@@ -267,7 +268,9 @@ fn batching_model_with(
         );
     }
     edit(&mut weights);
-    super::falcon_h1::FalconH1Model::from_weights(config, weights).unwrap()
+    crate::models::pooled_model::Pooled::new(
+        super::falcon_h1::FalconH1Model::from_weights(config, weights).unwrap(),
+    )
 }
 
 #[test]

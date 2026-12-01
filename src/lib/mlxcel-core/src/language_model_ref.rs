@@ -378,6 +378,14 @@ impl<M: LanguageModel + ?Sized> LanguageModel for &M {
         (**self).rewind_layer_state(seq_id, layers, n)
     }
 
+    fn rewind_layer_state_decode_appends(
+        &self,
+        layers: &mut [crate::cache::LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        (**self).rewind_layer_state_decode_appends(layers, n)
+    }
+
     fn forward_batched_with_ids(
         &self,
         input_ids: &MlxArray,

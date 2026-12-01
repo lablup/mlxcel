@@ -71,6 +71,10 @@ impl<M: LanguageModel> Pooled<M> {
         }
     }
 
+    pub fn into_inner(self) -> M {
+        self.model
+    }
+
     /// The pool sequence behind `seq`, opened on first use.
     fn pool_id(&self, seq: SequenceId) -> SequenceId {
         if let Some(id) = self.ids.borrow().get(&seq) {
@@ -114,9 +118,9 @@ impl<M: LanguageModel> Pooled<M> {
             state
                 .iter()
                 .filter_map(|layer| match layer {
-                    LayerState::Kv(cache) | LayerState::KvWithAux { kv: cache, .. } => {
-                        Some(cache.mode)
-                    }
+                    LayerState::Kv(cache)
+                    | LayerState::KvWithAux { kv: cache, .. }
+                    | LayerState::KvAndRecurrent { kv: cache, .. } => Some(cache.mode),
                     LayerState::Rotating(cache) => Some(cache.mode),
                     _ => None,
                 })

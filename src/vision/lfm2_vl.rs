@@ -329,6 +329,26 @@ impl LanguageModel for Lfm2VlModel {
         self.text_model.sequence_state_layout()
     }
 
+    fn layer_state_kinds(&self) -> Option<Vec<mlxcel_core::cache::LayerStateKind>> {
+        self.text_model.layer_state_kinds()
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<mlxcel_core::cache::LayerState>> {
+        self.text_model.make_layer_state()
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<mlxcel_core::cache::LayerStateSnapshotSpec> {
+        self.text_model.layer_state_snapshot_spec()
+    }
+
+    fn forward_layer_state(
+        &self,
+        request: &mlxcel_core::cache::LayerStateForward<'_>,
+        rows: &mut [&mut [mlxcel_core::cache::LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        self.text_model.forward_layer_state(request, rows)
+    }
+
     fn sync_sequence_storage(
         &self,
         seq_id: SequenceId,
@@ -465,9 +485,13 @@ mod tests {
     use crate::vision::feature_cache::ModelVisionCaches;
     use crate::vision::processors::lfm2_vl::Lfm2VlTilingPolicy;
 
+    fn pooled_synthetic_lfm2_vl() -> crate::models::pooled_model::Pooled<Lfm2VlModel> {
+        crate::models::pooled_model::Pooled::new(build_synthetic_lfm2_vl())
+    }
+
     crate::models::last_row_logits_harness::last_row_case!(
         lfm2_vl_last_row_logits,
-        build_synthetic_lfm2_vl,
+        pooled_synthetic_lfm2_vl,
         embeddings
     );
 
@@ -605,17 +629,18 @@ mod tests {
     #[test]
     fn lfm2_vl_delegates_native_batching_contract_to_text_tower() {
         let _guard = crate::models::embedding_test_support::mlx_test_guard();
-        let model = build_synthetic_lfm2_vl();
-        let reference = build_synthetic_lfm2_vl();
-        assert!(model.supports_batching());
+        let raw = build_synthetic_lfm2_vl();
+        assert!(raw.supports_batching());
         assert_eq!(
-            model.batched_decode_kind(),
-            model.text_model.batched_decode_kind()
+            raw.batched_decode_kind(),
+            raw.text_model.batched_decode_kind()
         );
         assert_eq!(
-            model.sequence_state_layout(),
-            model.text_model.sequence_state_layout()
+            raw.sequence_state_layout(),
+            raw.text_model.sequence_state_layout()
         );
+        let model = crate::models::pooled_model::Pooled::new(raw);
+        let reference = pooled_synthetic_lfm2_vl();
 
         let ids = [SequenceId::from_raw(257_301), SequenceId::from_raw(257_302)];
         for id in ids {

@@ -530,21 +530,16 @@ impl<M: LanguageModel> Engine<M> {
             }
         }
         if let Some(layers) = self.pool.layer_state_mut(id) {
-            if self.model.supports_speculative_verify_rewind() {
-                self.model
-                    .rewind_layer_state(id, layers, n)
-                    .map_err(EngineError::Rewind)?;
-            } else {
-                // Scheduler-owned state is rewound here, layer by layer, with no
-                // model hook (issue #3254).
-                for (layer_idx, layer) in layers.iter_mut().enumerate() {
-                    layer.rewind_decode_appends(n).map_err(|err| {
-                        EngineError::Rewind(format!(
-                            "decode rewind, sequence {id}, layer {layer_idx}: {err}"
-                        ))
-                    })?;
-                }
-            }
+            // Scheduler-owned state is rewound through `rewind_layer_state`
+            // (overridden by families with per-sequence rollback state like
+            // Qwen4-Exp, and otherwise delegating to
+            // `rewind_layer_state_decode_appends` for Inkling verify-block
+            // rewind or per-layer `LayerState::rewind_decode_appends`).
+            self.model
+                .rewind_layer_state(id, layers, n)
+                .map_err(|err| {
+                    EngineError::Rewind(format!("decode rewind, sequence {id}: {err}"))
+                })?;
         } else if self.model.sequence_state_layout().backend == SequenceStateBackend::ModelOwned
             || !self.model.kv_cache_captures_sequence_state()
         {

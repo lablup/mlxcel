@@ -141,3 +141,76 @@ fn inkling_prompt_lookup_rows_emit_the_plain_tokens() {
         assert_eq!(&tokens_of(&done, prompt), want, "batched row {prompt:?}");
     }
 }
+
+/// Issue #3328 acceptance criterion: the scheduler runs the migrated
+/// scheduler-owned SSM and convolution hybrid families cleanly under
+/// `--decode-storage-backend paged` (`DecodeStorageBackend::Paged`).
+fn run_under_paged_override(loaded: crate::LoadedModel, label: &str) {
+    let (_tx, rx) = mpsc::channel();
+    let mut sched = BatchScheduler::with_config(
+        loaded,
+        MlxcelTokenizer::stub(),
+        Vec::new(),
+        rx,
+        4,
+        8,
+        Arc::new(BatchMetrics::new()),
+        Arc::new(BatchObservability::new()),
+        0,
+        false,
+        PreemptionPolicy::default(),
+        1,
+        DecodeStorageBackend::Paged,
+    );
+    install_thread_local_default_stream(sched.generation_stream.as_ref());
+    let mut opts = super::scheduler_model_owned_cache_tests::options();
+    opts.max_tokens = 8;
+    opts.ignore_eos = true;
+    let mut enqueue_ignore_eos = |prompt: Vec<i32>| {
+        let (tx, rx) = mpsc::channel();
+        sched.enqueue_request(
+            "paged-test".to_string(),
+            Some(prompt),
+            opts.clone(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            tx,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            true,
+        );
+        rx
+    };
+    let _rx_a = enqueue_ignore_eos(vec![1, 2, 3, 4, 5]);
+    let _rx_b = enqueue_ignore_eos(vec![2, 3, 4, 5, 6, 1]);
+    let done = drain(&mut sched);
+    assert_eq!(
+        done.len(),
+        2,
+        "{label}: both sequences must complete under DecodeStorageBackend::Paged"
+    );
+    for (_, tokens) in &done {
+        assert_eq!(tokens.len(), 8, "{label}: expected 8 generated tokens");
+    }
+}
+
+#[test]
+fn scheduler_runs_migrated_ssm_hybrids_under_paged_decode_override() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    run_under_paged_override(
+        crate::LoadedModel::Lfm2(crate::models::lfm2_tests::speculative_model()),
+        "lfm2",
+    );
+    run_under_paged_override(
+        crate::LoadedModel::FalconH1(crate::models::falcon_h1_tests::batching_model().into_inner()),
+        "falcon_h1",
+    );
+    run_under_paged_override(
+        crate::LoadedModel::NemotronH(crate::models::nemotron_h::tests::batching_model()),
+        "nemotron_h",
+    );
+    run_under_paged_override(
+        crate::LoadedModel::Inkling(crate::models::inkling::tiny_tests::tiny_model()),
+        "inkling",
+    );
+}

@@ -369,3 +369,41 @@ fn local_qwen35_and_granite_h_checkpoints_turn_apc_off() {
         assert!(!config.apc_enabled(), "{name}");
     }
 }
+
+/// Every SSM and convolution hybrid moved onto scheduler-owned layer state in
+/// issue #3328 must keep declining KV-block APC reuse.
+#[test]
+fn issue_3328_ssm_and_conv_hybrids_decline_apc() {
+    for mt in [
+        "lfm2",
+        "lfm2_vl",
+        "lfm2-vl",
+        "lfm2_moe",
+        "plamo2",
+        "falcon_h1",
+        "granitemoehybrid",
+        "jamba",
+        "mamba",
+        "mamba2",
+        "nemotron_h",
+        "rwkv7",
+        "recurrent_gemma",
+        "z1t",
+        "inkling",
+        "inkling_mm_model",
+    ] {
+        assert!(
+            HYBRID_SSM_MODEL_TYPES.contains(&mt),
+            "{mt} must be listed in HYBRID_SSM_MODEL_TYPES"
+        );
+        assert!(
+            is_hybrid_ssm_model_type(mt),
+            "{mt} must be flagged by is_hybrid_ssm_model_type"
+        );
+        assert_eq!(
+            detect_hybrid_ssm(&json!({ "model_type": mt })).as_deref(),
+            Some(mt),
+            "{mt} must be flagged by detect_hybrid_ssm"
+        );
+    }
+}

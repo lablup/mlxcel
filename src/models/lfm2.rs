@@ -35,15 +35,16 @@
 //! while the combine scores are gathered from the UNBIASED `routing_weights`.
 //!
 //! Because the short-convolution and attention layers both carry per-sequence
-//! recurrent/positional state, the model owns its mixed cache through
-//! [`ModelOwnedSequenceState`] (like Jamba / NemotronH) and stacks recurrent
-//! rows for native single-token batched decode.
+//! recurrent/positional state, per-sequence state is stored as scheduler-owned
+//! `LayerState` (`Recurrent` for short-conv layers, `Full` for attention
+//! layers), and native single-token batched decode stacks recurrent rows.
 
 use mlxcel_core::batched_decode::{SplitAttention, SplitAttentionShape, forward_split_attention};
 use mlxcel_core::cache::{
-    BatchedAttentionMetadata, CachePool, KVCacheMode, SequenceId, SequenceStateLayout,
+    BatchedAttentionMetadata, KVCacheMode, LayerState, LayerStateEncoding, LayerStateForward,
+    LayerStateKind, LayerStateSnapshotSpec, RecurrentState, SequenceId,
 };
-use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode_with_ids};
+use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
 use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{
     PrefillAttention, create_bidirectional_padding_mask, prefill_causal_mask, slice_axis,
@@ -52,11 +53,14 @@ use mlxcel_core::utils::{
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::path::Path;
 
-use super::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
+use super::model_owned::KvCacheLayerModes;
 use super::recurrent_batch::{optional_rows_uniform, split_rows, stack_optional_rows};
+#[cfg(test)]
 use super::recurrent_snapshot::{push_optional, restore_optional};
+use super::ssm_layer_state::{LayerStateCodec, LentStates, check_forward_rows, refuse_sequence_id};
 use super::switch_layers::{SwitchGLU, moe_weighted_sum};
 
 // The single-step short-conv decode fast path (issue #748) now lives in the
@@ -1089,6 +1093,7 @@ impl Lfm2LayerCache {
 
     // `pub(crate)`, like `restore_from` below, so `lfm2_tests` can drive the
     // attention arm directly.
+    #[cfg(test)]
     pub(crate) fn snapshot_into(
         &self,
         snapshot: &mut mlxcel_core::generate::ModelStateSnapshot,
@@ -1107,6 +1112,7 @@ impl Lfm2LayerCache {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn restore_from(
         &mut self,
         snapshot: &mlxcel_core::generate::ModelStateSnapshot,
@@ -1124,6 +1130,57 @@ impl Lfm2LayerCache {
     }
 }
 
+const LFM2_CONV_SLOTS: [&str; 1] = ["state"];
+
+pub(crate) const LFM2_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec = LayerStateSnapshotSpec {
+    family: "lfm2",
+    label: "LFM2",
+    encoding: LayerStateEncoding::RecurrentHybrid {
+        attention: Some("attention"),
+        attention_modes: true,
+        rotating: None,
+        recurrent: Some("conv"),
+        skip_empty_index: false,
+    },
+};
+
+impl LayerStateCodec for Lfm2LayerCache {
+    fn check_layer_state(layer: &LayerState, layer_idx: usize) -> Result<(), String> {
+        if matches!(layer, LayerState::Kv(_) | LayerState::Recurrent(_)) {
+            Ok(())
+        } else {
+            Err(format!(
+                "LFM2 forward over a {} layer {layer_idx}: expected full or recurrent state",
+                layer.storage_name()
+            ))
+        }
+    }
+
+    fn take_from_layer_state(layer: &mut LayerState) -> Self {
+        match layer {
+            LayerState::Recurrent(state) => Lfm2LayerCache::Conv(state.take(LFM2_CONV_SLOTS[0])),
+            _ => match std::mem::replace(layer, LayerState::Empty) {
+                LayerState::Kv(kv) => Lfm2LayerCache::Attention(kv),
+                _ => unreachable!("every layer was checked above"),
+            },
+        }
+    }
+
+    fn return_to_layer_state(self, layer: &mut LayerState) {
+        match (layer, self) {
+            (LayerState::Recurrent(state), Lfm2LayerCache::Conv(conv)) => {
+                state.put(LFM2_CONV_SLOTS[0], conv);
+            }
+            (layer, Lfm2LayerCache::Attention(kv)) => *layer = LayerState::Kv(kv),
+            (layer, Lfm2LayerCache::Conv(conv)) => {
+                let mut state = RecurrentState::with_slots(&LFM2_CONV_SLOTS);
+                state.put(LFM2_CONV_SLOTS[0], conv);
+                *layer = LayerState::Recurrent(state);
+            }
+        }
+    }
+}
+
 // LFM2 model.
 
 pub struct Lfm2Model {
@@ -1132,9 +1189,8 @@ pub struct Lfm2Model {
     layers: Vec<Lfm2DecoderLayer>,
     embedding_norm: RMSNorm,
     eos_token_ids: Vec<i32>,
-    /// Model-owned mixed caches keyed by scheduler sequence id, plus a fallback
-    /// slot for CLI / benchmark paths.
-    sequence_state: ModelOwnedSequenceState<Lfm2LayerCache>,
+    /// Fallback slot for id-less bare `forward` calls (CLI / benchmarks).
+    fallback: RefCell<Vec<Lfm2LayerCache>>,
     kv_cache_layer_modes: KvCacheLayerModes,
 }
 
@@ -1469,7 +1525,7 @@ impl Lfm2Model {
             layers,
             embedding_norm,
             eos_token_ids,
-            sequence_state: ModelOwnedSequenceState::new(internal_caches),
+            fallback: RefCell::new(internal_caches),
             kv_cache_layer_modes: KvCacheLayerModes::new(),
         })
     }
@@ -1591,18 +1647,12 @@ impl LanguageModel for Lfm2Model {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        // LFM2 owns its mixed cache (KVCache + conv state); the external KV
-        // slice is unused. The fallback internal state covers CLI / benchmarks.
-        self.sequence_state
-            .with_sequence_state(None, |internal| self.forward_with_caches(input, internal))
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input, &mut fallback)
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
-        // Reset fallback internal caches for a fresh generation session.
-        self.sequence_state
-            .replace_internal(Lfm2Model::make_caches(self));
-        // Return placeholder KV caches for trait compatibility; the real caches
-        // are model-owned.
+        *self.fallback.borrow_mut() = Lfm2Model::make_caches(self);
         (0..self.config.num_hidden_layers)
             .map(|_| KVCache::new())
             .collect()
@@ -1612,38 +1662,108 @@ impl LanguageModel for Lfm2Model {
         self.config.num_hidden_layers
     }
 
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(
+            self.layers
+                .iter()
+                .map(|layer| {
+                    if layer.is_attention() {
+                        LayerStateKind::Full
+                    } else {
+                        LayerStateKind::Recurrent
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(
+            Lfm2Model::make_caches(self)
+                .into_iter()
+                .map(|cache| match cache {
+                    Lfm2LayerCache::Attention(kv) => LayerState::Kv(kv),
+                    Lfm2LayerCache::Conv(_) => {
+                        LayerState::Recurrent(RecurrentState::with_slots(&LFM2_CONV_SLOTS))
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(LFM2_LAYER_STATE_SNAPSHOT)
+    }
+
     fn eos_token_ids(&self) -> Vec<i32> {
         self.eos_token_ids.clone()
     }
 
     fn supports_batching(&self) -> bool {
-        true // Mixed short-conv and attention state is model-owned per sequence.
+        true
     }
 
     fn batched_decode_kind(&self) -> BatchedDecodeKind {
         BatchedDecodeKind::Native
     }
 
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.num_layers())
-    }
-
-    fn sync_sequence_storage(
+    fn forward_layer_state(
         &self,
-        seq_id: SequenceId,
-        cache_pool: &mut CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_existing_sequence_state(seq_id, |state| {
-                let lengths = state
-                    .iter()
-                    .map(|cache| match cache {
-                        Lfm2LayerCache::Attention(kv) => kv.live_len().max(0) as usize,
-                        Lfm2LayerCache::Conv(_) => 0,
-                    })
-                    .collect::<Vec<_>>();
-                cache_pool.sync_paged_state_with_lengths(seq_id, &lengths)
-            })?
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        check_forward_rows("LFM2", &shape, rows, self.num_layers())?;
+        if let [state] = rows {
+            let mut caches = LentStates::<Lfm2LayerCache>::take(state)?;
+            return Ok(match (request.input_embeddings, request.last_pos) {
+                (Some(embeds), Some(last_pos)) => {
+                    self.forward_embeds_rows_with_caches(embeds, &mut caches, Some(last_pos))
+                }
+                (Some(embeds), None) => self.forward_embeds_with_caches(embeds, &mut caches),
+                (None, Some(last_pos)) => {
+                    let h = self.embed_tokens.forward(request.input_ids);
+                    self.forward_embeds_rows_with_caches(&h, &mut caches, Some(last_pos))
+                }
+                (None, None) => self.forward_with_caches(request.input_ids, &mut caches),
+            });
+        }
+        if request.input_embeddings.is_some() || request.last_pos.is_some() {
+            return Err(
+                "LFM2 forward: a multi-row batch takes token ids and returns every position"
+                    .to_string(),
+            );
+        }
+        let mut lent: Vec<LentStates<'_, Lfm2LayerCache>> = rows
+            .iter_mut()
+            .map(|state| LentStates::<Lfm2LayerCache>::take(state))
+            .collect::<Result<_, _>>()?;
+        let mut typed: Vec<Vec<Lfm2LayerCache>> =
+            lent.iter_mut().map(LentStates::take_vec).collect();
+        let logits = if shape[1] != 1
+            || request.mask.is_some()
+            || !self.batch_states_uniform(&typed)
+        {
+            let outputs: Vec<_> = typed
+                .iter_mut()
+                .enumerate()
+                .map(|(row, caches)| {
+                    let input = mlxcel_core::slice(
+                        request.input_ids,
+                        &[row as i32, 0],
+                        &[row as i32 + 1, shape[1]],
+                    );
+                    self.forward_with_caches(&input, caches)
+                })
+                .collect();
+            mlxcel_core::concatenate_many(&outputs.iter().map(|row| &**row).collect::<Vec<_>>(), 0)
+        } else {
+            self.forward_batched_decode_with_caches(request.input_ids, &mut typed)
+        };
+        for (row, caches) in lent.iter_mut().zip(typed) {
+            row.replace(caches);
+        }
+        Ok(logits)
     }
 
     fn forward_batched(
@@ -1660,85 +1780,19 @@ impl LanguageModel for Lfm2Model {
         input_ids: &MlxArray,
         seq_ids: Option<&[SequenceId]>,
         batch_caches: &mut [&mut [KVCache]],
-        mask: Option<&MlxArray>,
+        _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input_ids);
-        assert_eq!(shape.len(), 2, "LFM2 batched input must have rank two");
-        assert_eq!(
-            shape[0] as usize,
+        let seq_len = crate::models::ssm_layer_state::check_legacy_batched_with_ids(
+            "LFM2",
+            input_ids,
+            seq_ids,
             batch_caches.len(),
-            "LFM2 input/cache row mismatch"
         );
-        if let Some(ids) = seq_ids {
-            assert_eq!(
-                ids.len(),
-                batch_caches.len(),
-                "LFM2 input/sequence-id row mismatch"
-            );
+        if batch_caches.is_empty() {
+            return crate::models::ssm_layer_state::empty_batched_logits(seq_len);
         }
-        route_batched_decode_with_ids(self, input_ids, seq_ids, batch_caches, |batch_caches| {
-            let ids = seq_ids.expect("LFM2 model-owned batched decode requires sequence ids");
-            self.sequence_state
-                .validate_sequence_states(ids)
-                .unwrap_or_else(|err| panic!("LFM2 batched decode: {err}"));
-            let uniform = ids.iter().all(|id| {
-                self.sequence_state
-                    .with_sequence_state_ref(*id, |state| state.len() == self.layers.len())
-                    .unwrap_or(false)
-            });
-            assert!(
-                uniform,
-                "LFM2 batched decode cache cardinality must match layer count"
-            );
-            let initialized = ids
-                .iter()
-                .map(|id| {
-                    self.sequence_state
-                        .with_sequence_state_ref(*id, |state| {
-                            state
-                                .iter()
-                                .enumerate()
-                                .map(|(layer_idx, cache)| match (
-                                    self.layers[layer_idx].is_attention(),
-                                    cache,
-                                ) {
-                                    (true, Lfm2LayerCache::Attention(_)) => true,
-                                    (false, Lfm2LayerCache::Conv(state)) => state.is_some(),
-                                    _ => panic!(
-                                        "LFM2 batched decode cache kind mismatch at layer {layer_idx}"
-                                    ),
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .expect("validated LFM2 sequence state")
-                })
-                .collect::<Vec<_>>();
-            let mixed = initialized.windows(2).any(|rows| rows[0] != rows[1]);
-            if shape[1] != 1 || mask.is_some() || mixed {
-                let outputs = batch_caches
-                    .iter_mut()
-                    .enumerate()
-                    .map(|(row, caches)| {
-                        let input = mlxcel_core::slice(
-                            input_ids,
-                            &[row as i32, 0],
-                            &[row as i32 + 1, shape[1]],
-                        );
-                        self.forward_with_sequence_id(&input, Some(ids[row]), caches, mask)
-                    })
-                    .collect::<Vec<_>>();
-                return mlxcel_core::concatenate_many(
-                    &outputs.iter().map(|row| &**row).collect::<Vec<_>>(),
-                    0,
-                );
-            }
-            self.sequence_state
-                .with_batched_sequence_states(ids, |rows| {
-                    assert!(self.batch_states_uniform(rows));
-                    self.forward_batched_decode_with_caches(input_ids, rows)
-                })
-                .unwrap_or_else(|err| panic!("LFM2 batched decode: {err}"))
-        })
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input_ids, &mut fallback)
     }
 
     fn embed_tokens(&self, input_ids: &MlxArray) -> Option<UniquePtr<MlxArray>> {
@@ -1756,15 +1810,13 @@ impl LanguageModel for Lfm2Model {
         false // Padding tokens corrupt the short-conv recurrent state.
     }
 
-    fn prepare_sequence_state(&self, seq_id: mlxcel_core::cache::SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, Lfm2Model::make_caches(self));
+    fn reset_runtime_state(&self) {
+        *self.fallback.borrow_mut() = Lfm2Model::make_caches(self);
     }
 
     fn set_kv_cache_layer_modes(&self, modes: Vec<KVCacheMode>) {
         self.kv_cache_layer_modes.set(modes);
-        self.sequence_state
-            .replace_internal(Lfm2Model::make_caches(self));
+        *self.fallback.borrow_mut() = Lfm2Model::make_caches(self);
     }
 
     fn kv_cache_layer_modes(&self) -> Option<Vec<KVCacheMode>> {
@@ -1775,27 +1827,23 @@ impl LanguageModel for Lfm2Model {
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<KVCacheMode>>> {
         self.kv_cache_layer_modes
             .storage_modes(|layer_idx| match self.layers.get(layer_idx) {
-                Some(layer) if layer.is_attention() => mlxcel_core::cache::LayerStateKind::Full,
-                _ => mlxcel_core::cache::LayerStateKind::None,
+                Some(layer) if layer.is_attention() => LayerStateKind::Full,
+                _ => LayerStateKind::Recurrent,
             })
-    }
-
-    fn release_sequence_state_by_id(&self, seq_id: mlxcel_core::cache::SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
     }
 
     fn forward_with_sequence_id(
         &self,
         input_ids: &MlxArray,
-        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || Lfm2Model::make_caches(self),
-            |internal| self.forward_with_caches(input_ids, internal),
-        )
+        if let Some(id) = seq_id {
+            refuse_sequence_id("LFM2", id);
+        }
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input_ids, &mut fallback)
     }
 
     fn forward_with_embeddings(
@@ -1805,128 +1853,56 @@ impl LanguageModel for Lfm2Model {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state
-            .with_sequence_state(None, |internal| match input_embeddings {
-                Some(embeds) => self.forward_embeds_with_caches(embeds, internal),
-                None => self.forward_with_caches(input_ids, internal),
-            })
+        let mut fallback = self.fallback.borrow_mut();
+        match input_embeddings {
+            Some(embeds) => self.forward_embeds_with_caches(embeds, &mut fallback),
+            None => self.forward_with_caches(input_ids, &mut fallback),
+        }
     }
 
     fn forward_with_embeddings_and_sequence_id(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || Lfm2Model::make_caches(self),
-            |internal| match input_embeddings {
-                Some(embeds) => self.forward_embeds_with_caches(embeds, internal),
-                None => self.forward_with_caches(input_ids, internal),
-            },
-        )
+        if let Some(id) = seq_id {
+            refuse_sequence_id("LFM2", id);
+        }
+        let mut fallback = self.fallback.borrow_mut();
+        match input_embeddings {
+            Some(embeds) => self.forward_embeds_with_caches(embeds, &mut fallback),
+            None => self.forward_with_caches(input_ids, &mut fallback),
+        }
     }
 
     fn last_row_logits(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
-        Some(self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || Lfm2Model::make_caches(self),
-            |internal| match input_embeddings {
-                Some(embeds) => {
-                    self.forward_embeds_rows_with_caches(embeds, internal, Some(last_pos))
-                }
-                None => {
-                    let h = self.embed_tokens.forward(input_ids);
-                    self.forward_embeds_rows_with_caches(&h, internal, Some(last_pos))
-                }
-            },
-        ))
+        if let Some(id) = seq_id {
+            refuse_sequence_id("LFM2", id);
+        }
+        let mut fallback = self.fallback.borrow_mut();
+        Some(match input_embeddings {
+            Some(embeds) => {
+                self.forward_embeds_rows_with_caches(embeds, &mut fallback, Some(last_pos))
+            }
+            None => {
+                let h = self.embed_tokens.forward(input_ids);
+                self.forward_embeds_rows_with_caches(&h, &mut fallback, Some(last_pos))
+            }
+        })
     }
 
     fn supports_snapshot_reuse(&self) -> bool {
         true
-    }
-
-    fn snapshot_sequence_state(
-        &self,
-        seq_id: mlxcel_core::cache::SequenceId,
-        token_len: usize,
-    ) -> Option<mlxcel_core::generate::ModelStateSnapshot> {
-        self.sequence_state
-            .with_sequence_state_ref(seq_id, |state| {
-                let mut snapshot =
-                    mlxcel_core::generate::ModelStateSnapshot::new("lfm2", token_len);
-                for (idx, cache) in state.iter().enumerate() {
-                    if let Err(err) = cache.snapshot_into(&mut snapshot, &format!("layer{idx}")) {
-                        tracing::warn!("LFM2 prompt-cache snapshot skipped: {err}");
-                        return None;
-                    }
-                }
-                Some(snapshot)
-            })
-            .flatten()
-    }
-
-    fn restore_sequence_state(
-        &self,
-        seq_id: mlxcel_core::cache::SequenceId,
-        snapshot: &mlxcel_core::generate::ModelStateSnapshot,
-    ) -> Result<(), String> {
-        if snapshot.family() != "lfm2" {
-            return Err(format!(
-                "cannot restore {} snapshot into LFM2",
-                snapshot.family()
-            ));
-        }
-        let mut state = Lfm2Model::make_caches(self);
-        for (idx, cache) in state.iter_mut().enumerate() {
-            cache.restore_from(snapshot, &format!("layer{idx}"))?;
-        }
-        self.sequence_state.replace_sequence_state(seq_id, state);
-        Ok(())
-    }
-
-    fn trim_state(
-        &self,
-        seq: Option<mlxcel_core::cache::SequenceId>,
-        excess: i32,
-    ) -> Result<(), String> {
-        if excess <= 0 {
-            return Ok(());
-        }
-        let trim = |internal: &mut [_]| {
-            for cache in internal.iter_mut() {
-                match cache {
-                    Lfm2LayerCache::Attention(kv) => {
-                        kv.trim(excess);
-                    }
-                    Lfm2LayerCache::Conv(state) => {
-                        // The conv state is recurrent (not positional); it was
-                        // computed from padding tokens, so reset it.
-                        *state = None;
-                    }
-                }
-            }
-        };
-        match seq {
-            None => {
-                self.sequence_state.with_sequence_state(None, trim);
-                Ok(())
-            }
-            Some(seq_id) => self
-                .sequence_state
-                .with_existing_sequence_state(seq_id, trim),
-        }
     }
 }

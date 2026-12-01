@@ -860,6 +860,14 @@ impl LanguageModel for LoadedModel {
         delegate_language_model!(self, rewind_layer_state(seq_id, layers, n))
     }
 
+    fn rewind_layer_state_decode_appends(
+        &self,
+        layers: &mut [mlxcel_core::cache::LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        delegate_language_model!(self, rewind_layer_state_decode_appends(layers, n))
+    }
+
     fn supports_padded_prefill(&self) -> bool {
         delegate_language_model!(self, supports_padded_prefill())
     }
