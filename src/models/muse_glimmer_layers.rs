@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::muse_glimmer_cache::MuseCache;
+use super::muse_glimmer_cache::MuseLayerCache;
 use super::muse_glimmer_config::MuseGlimmerTextConfig;
 use mlxcel_core::layers::UnifiedLinear;
 use mlxcel_core::weights::WeightMap;
@@ -89,10 +89,10 @@ pub struct MuseGlimmerAttention {
 }
 
 impl MuseGlimmerAttention {
-    fn forward(
+    fn forward<C: MuseLayerCache>(
         &self,
         x: &MlxArray,
-        cache: &mut MuseCache,
+        cache: &mut C,
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
@@ -313,10 +313,10 @@ pub struct MuseGlimmerDecoderLayer {
 }
 
 impl MuseGlimmerDecoderLayer {
-    pub fn forward(
+    pub(crate) fn forward<C: MuseLayerCache>(
         &self,
         x: &MlxArray,
-        cache: &mut MuseCache,
+        cache: &mut C,
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         let residual = mlxcel_core::copy(x);

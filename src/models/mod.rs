@@ -2193,3 +2193,7 @@ mod model_owned_kv_mode_tests;
 
 #[cfg(test)]
 mod flint_tests;
+
+#[cfg(test)]
+#[path = "sliding_window_layer_state_tests.rs"]
+pub(crate) mod sliding_window_layer_state_tests;

@@ -298,7 +298,7 @@ fn muse_glimmer_loaded_model_delegates_text_and_runtime_capabilities() {
     );
     assert_eq!(LanguageModel::sequence_state_layout(&loaded).num_layers, 0);
     assert!(LanguageModel::supports_batching(&loaded));
-    assert!(!LanguageModel::supports_padded_prefill(&loaded));
+    assert!(LanguageModel::supports_padded_prefill(&loaded));
     LanguageModel::prepare_sequence_state(&loaded, SequenceId::from_raw(11));
     LanguageModel::release_sequence_state_by_id(&loaded, SequenceId::from_raw(11));
     LanguageModel::reset_runtime_state(&loaded);

@@ -122,6 +122,18 @@ impl<M: LanguageModel> Pooled<M> {
         })
     }
 
+    /// The token offset of each of `seq`'s layers.
+    pub fn sequence_offsets(&self, seq: SequenceId) -> Vec<i32> {
+        self.with_layer_state(seq, |state| state.iter().map(LayerState::offset).collect())
+    }
+
+    /// The visible key length of each of `seq`'s layers.
+    pub fn sequence_visible_lens(&self, seq: SequenceId) -> Vec<usize> {
+        self.with_layer_state(seq, |state| {
+            state.iter().map(LayerState::visible_len).collect()
+        })
+    }
+
     fn forward_row(&self, seq: SequenceId, request: LayerStateForward<'_>) -> UniquePtr<MlxArray> {
         let ids = [seq];
         let request = request.with_seq_ids(Some(&ids));

@@ -42,11 +42,12 @@
 //! renames and stacks them at load, then refuses a stack with fewer planes
 //! than `num_experts`.
 
-use mlxcel_core::cache::SequenceId;
-use mlxcel_core::layers::{KVCache, RMSNorm, RotatingKVCache, UnifiedEmbedding, UnifiedLinear};
+use mlxcel_core::cache::{LayerState, LayerStateKind};
+use mlxcel_core::layers::{RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -54,10 +55,10 @@ use crate::models::afmoe::{
     Attention, AttentionGeometry, Quantization, TokenIdField, hybrid_prefill_masks,
     rms_norm_from_weights,
 };
-use crate::models::gemma3::{Cache, CacheInterface};
+use crate::models::gemma3::{CacheInterface, SlidingLayerCache};
 use crate::models::gpt2::validate_embedding_table;
 use crate::models::kolibri1_moe::Kolibri1Moe;
-use crate::models::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
+use crate::models::model_owned::KvCacheLayerModes;
 
 const MAX_NUM_HIDDEN_LAYERS: usize = 1024;
 const MAX_HIDDEN_SIZE: usize = 65_536;
@@ -343,7 +344,7 @@ impl DecoderLayer {
     pub(crate) fn forward_batched_decode(
         &self,
         x: &MlxArray,
-        rows: &mut [&mut Cache],
+        rows: &mut [&mut LayerState],
     ) -> UniquePtr<MlxArray> {
         let attn = self
             .self_attn
@@ -403,10 +404,10 @@ pub struct Kolibri1Model {
     full_attention_index: Option<usize>,
     sliding_index: Option<usize>,
     pub(crate) eos_token_ids: Vec<i32>,
-    /// Sliding layers hold a `RotatingKVCache` and full layers a `KVCache`,
-    /// which does not fit the trait's homogeneous `&mut [KVCache]`, so the
-    /// model owns its heterogeneous cache and persists it across calls.
-    pub(crate) sequence_state: ModelOwnedSequenceState<Cache>,
+    /// State of the id-less single-sequence run (a bare `forward`, CLI, and
+    /// benchmarks), which no pool entry backs. Scheduler sequences live in
+    /// the pool's `LayerState` vector (ADR 0010, issue #3325).
+    pub(crate) fallback: RefCell<Vec<LayerState>>,
     pub(crate) kv_cache_layer_modes: KvCacheLayerModes,
 }
 
@@ -424,25 +425,48 @@ impl Kolibri1Model {
         }
     }
 
-    pub(crate) fn forward_batched_decode_with_caches(
+    pub(crate) fn layer_kinds(&self) -> Vec<LayerStateKind> {
+        self.layers
+            .iter()
+            .map(|layer| {
+                if layer.uses_sliding {
+                    LayerStateKind::sliding(self.sliding_window)
+                } else {
+                    LayerStateKind::Full
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn build_layer_state(&self) -> Vec<LayerState> {
+        self.kv_cache_layer_modes
+            .build_layer_state(&self.layer_kinds())
+    }
+
+    pub(crate) fn reset_fallback(&self) {
+        *self.fallback.borrow_mut() = self.build_layer_state();
+    }
+
+    pub(crate) fn forward_batched_decode_with_state(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Vec<Cache>],
+        rows: &mut [&mut [LayerState]],
     ) -> UniquePtr<MlxArray> {
         let mut h = self.embed_tokens.forward(input_ids);
         for (i, layer) in self.layers.iter().enumerate() {
-            let mut rows: Vec<_> = caches.iter_mut().map(|state| &mut state[i]).collect();
-            h = layer.forward_batched_decode(&h, &mut rows);
+            let mut layer_rows: Vec<&mut LayerState> =
+                rows.iter_mut().map(|state| &mut state[i]).collect();
+            h = layer.forward_batched_decode(&h, &mut layer_rows);
         }
         self.project(&h)
     }
 
     /// Single-sequence forward projecting every position (`row == None`) or
     /// only position `row` (`[B, 1, vocab]`, the prefill's sampled row).
-    fn forward_rows(
+    pub(crate) fn forward_rows(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Cache],
+        caches: &mut [LayerState],
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
         let mut h = self.embed_tokens.forward(input_ids);
@@ -470,42 +494,19 @@ impl Kolibri1Model {
         self.project(&h)
     }
 
-    pub(crate) fn make_internal_caches(&self) -> Vec<Cache> {
-        self.layers
-            .iter()
-            .enumerate()
-            .map(|(layer_idx, layer)| {
-                if layer.uses_sliding {
-                    let mode = self
-                        .kv_cache_layer_modes
-                        .rotating_mode_for_layer(layer_idx, self.sliding_window);
-                    Cache::Rotating(RotatingKVCache::new_with_mode(self.sliding_window, mode))
-                } else {
-                    let mode = self.kv_cache_layer_modes.mode_for_layer(layer_idx);
-                    Cache::Standard(KVCache::new_with_mode(mode))
-                }
-            })
-            .collect()
-    }
-
-    /// The single-sequence forward against the model-owned caches of
-    /// `seq_id`. An id-less multi-token forward starts an independent prompt.
-    pub(crate) fn forward_for_sequence(
+    /// Id-less single-sequence forward against the fallback slot. A multi-token
+    /// forward without a sequence id starts an independent prompt.
+    pub(crate) fn forward_fallback(
         &self,
         input: &MlxArray,
-        seq_id: Option<SequenceId>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
         let seq_len = mlxcel_core::array_shape(input)[1];
-        if seq_id.is_none() && seq_len > 1 {
-            self.sequence_state
-                .replace_internal(self.make_internal_caches());
+        if seq_len > 1 {
+            self.reset_fallback();
         }
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_internal_caches(),
-            |caches| self.forward_rows(input, caches, row),
-        )
+        let mut state = self.fallback.borrow_mut();
+        self.forward_rows(input, &mut state, row)
     }
 
     pub fn load<P: AsRef<Path>>(model_dir: P) -> Result<(Self, ModelArgs), String> {
@@ -557,16 +558,18 @@ impl Kolibri1Model {
                 weights, "lm_head", group_size, bits,
             )?)
         };
-        let internal_caches = layers
+        let kv_cache_layer_modes = KvCacheLayerModes::new();
+        let kinds: Vec<LayerStateKind> = layers
             .iter()
             .map(|layer| {
                 if layer.uses_sliding {
-                    Cache::Rotating(RotatingKVCache::new(sliding_window))
+                    LayerStateKind::sliding(sliding_window)
                 } else {
-                    Cache::Standard(KVCache::new())
+                    LayerStateKind::Full
                 }
             })
             .collect();
+        let fallback = RefCell::new(kv_cache_layer_modes.build_layer_state(&kinds));
         Ok(Self {
             embed_tokens,
             layers,
@@ -577,12 +580,12 @@ impl Kolibri1Model {
             full_attention_index: args.full_attention_index(),
             sliding_index: args.sliding_index(),
             eos_token_ids: args.eos_token_ids(),
-            sequence_state: ModelOwnedSequenceState::new(internal_caches),
-            kv_cache_layer_modes: KvCacheLayerModes::new(),
+            fallback,
+            kv_cache_layer_modes,
         })
     }
 }
 
 #[cfg(test)]
 #[path = "kolibri1_tests.rs"]
-mod tests;
+pub(crate) mod tests;

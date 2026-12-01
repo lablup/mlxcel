@@ -289,7 +289,7 @@ fn run_two_concurrent(parallelism: usize) -> (RequestSummary, RequestSummary) {
     let mut sched = muse::scheduler(parallelism);
     assert_eq!(
         sched.engine.model().sequence_state_layout().backend,
-        SequenceStateBackend::ModelOwned
+        SequenceStateBackend::SchedulerOwned
     );
 
     let small_rx = muse::enqueue(

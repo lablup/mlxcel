@@ -127,7 +127,10 @@ fn missing_numbered_expert_names_layer_and_index() {
     );
 }
 
-last_row_case!(last_row_across_the_sliding_window, fixture);
+fn pooled_fixture() -> crate::models::pooled_model::Pooled<crate::LoadedModel> {
+    crate::models::pooled_model::Pooled::new(fixture())
+}
+last_row_case!(last_row_across_the_sliding_window, pooled_fixture);
 
 #[test]
 fn rope_schedule_and_window_are_independent() {
@@ -347,7 +350,10 @@ fn routing_selection_bias_and_epsilon_leave_unbiased_weights() {
 
 #[test]
 fn native_batch_decode_keeps_independent_full_and_rotating_states() {
-    super::mixed_cache_batched_decode_tests::contracts(wrapper, |m, id| m.sequence_offsets(id));
+    super::mixed_cache_batched_decode_tests::contracts(
+        || crate::models::pooled_model::Pooled::new(wrapper()),
+        |m, id| m.sequence_offsets(id),
+    );
 }
 
 #[test]

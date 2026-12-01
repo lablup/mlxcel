@@ -234,6 +234,31 @@ impl LanguageModel for Step3p7VlModel {
     fn sequence_state_layout(&self) -> SequenceStateLayout {
         self.backbone.sequence_state_layout()
     }
+    fn layer_state_kinds(&self) -> Option<Vec<mlxcel_core::cache::LayerStateKind>> {
+        self.backbone.layer_state_kinds()
+    }
+    fn make_layer_state(&self) -> Option<Vec<mlxcel_core::cache::LayerState>> {
+        self.backbone.make_layer_state()
+    }
+    fn layer_state_snapshot_spec(&self) -> Option<mlxcel_core::cache::LayerStateSnapshotSpec> {
+        self.backbone.layer_state_snapshot_spec()
+    }
+    fn forward_layer_state(
+        &self,
+        request: &mlxcel_core::cache::LayerStateForward<'_>,
+        rows: &mut [&mut [mlxcel_core::cache::LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        self.backbone.forward_layer_state(request, rows)
+    }
+    fn supports_snapshot_reuse(&self) -> bool {
+        self.backbone.supports_snapshot_reuse()
+    }
+    fn trim_state(&self, seq: Option<SequenceId>, excess: i32) -> Result<(), String> {
+        self.backbone.trim_state(seq, excess)
+    }
+    fn reset_runtime_state(&self) {
+        self.backbone.reset_runtime_state();
+    }
     fn prepare_sequence_state(&self, id: SequenceId) {
         self.backbone.prepare_sequence_state(id);
     }
