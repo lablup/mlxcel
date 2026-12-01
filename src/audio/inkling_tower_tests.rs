@@ -29,6 +29,7 @@ fn tiny_config() -> InklingAudioConfig {
 
 #[test]
 fn tower_sums_channels_then_norms_across_chunks() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_config();
     let mut table = vec![0.0f32; 12 * 2];
     for row in 0..12 {
@@ -68,6 +69,7 @@ fn tower_sums_channels_then_norms_across_chunks() {
 
 #[test]
 fn request_ceiling_joins_6000_chunks_once_in_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_config();
     let frames = 6_000usize;
     assert_eq!(config.max_frames_per_chunk, 1);
@@ -95,6 +97,7 @@ fn request_ceiling_joins_6000_chunks_once_in_order() {
 
 #[test]
 fn concatenate_many_preserves_256_array_cardinality_and_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let chunks: Vec<UniquePtr<MlxArray>> = (0..256)
         .map(|value| mlxcel_core::from_slice_f32(&[value as f32], &[1]))
         .collect();
@@ -111,6 +114,7 @@ fn concatenate_many_preserves_256_array_cardinality_and_order() {
 
 #[test]
 fn tower_rejects_wrong_shape_and_empty_frames() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_config();
     let mut weights = WeightMap::new();
     weights.insert(

@@ -39,6 +39,7 @@ fn to_vec_f32(arr: &mlxcel_core::MlxArray) -> Vec<f32> {
 /// after block 11 on a real clip. This test locks the clamp semantics in.
 #[test]
 fn audio_linear_applies_checkpoint_clip_bounds() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = WeightMap::new();
     weights.insert(
         "clip.linear.weight".to_string(),
@@ -80,6 +81,7 @@ fn audio_linear_applies_checkpoint_clip_bounds() {
 /// linear (clamping disabled), so non-clippable checkpoints keep working.
 #[test]
 fn audio_linear_without_bounds_is_plain_linear() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = WeightMap::new();
     weights.insert(
         "plain.linear.weight".to_string(),
@@ -163,6 +165,7 @@ fn mask_values(chunk: usize, left: usize, right: usize) -> (Vec<i32>, Vec<bool>)
 
 #[test]
 fn causal_valid_mask_matches_the_reference_predicate() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for (chunk, left, right) in MASK_CASES {
         let (shape, got) = mask_values(chunk, left, right);
         let ctx = chunk + left.saturating_sub(1) + right;
@@ -184,6 +187,7 @@ fn causal_valid_mask_matches_the_reference_predicate() {
 /// admits `dist == max_past`, one key further back than the reference.
 #[test]
 fn previous_mask_admits_one_key_too_far_back() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (chunk, left, right) = (12, 13, 0);
     let old = previous_mask(chunk, left, right);
     let reference = reference_mask(chunk, left, right);

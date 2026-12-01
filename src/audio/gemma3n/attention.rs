@@ -306,6 +306,7 @@ mod tests {
 
     #[test]
     fn relative_shift_matches_pinned_jax_layout() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let input = mlxcel_core::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], &[1, 1, 1, 2, 2]);
         let shifted = relative_shift(&input, 1, 1, 1, 2, 3, 2);
         assert_eq!(mlxcel_core::array_shape(&shifted), vec![1, 1, 1, 2, 3]);
@@ -314,6 +315,7 @@ mod tests {
 
     #[test]
     fn softcap_is_not_an_unbounded_attention_substitute() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let logits = mlxcel_core::from_slice_f32(&[-100.0, 0.0, 100.0], &[3]);
         let capped = values(&softcap_logits(&logits, 5.0));
         assert!(capped[0] >= -5.0 && capped[0] < -4.99);
@@ -323,6 +325,7 @@ mod tests {
 
     #[test]
     fn attention_mask_minimum_remains_finite_in_checkpoint_dtypes() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         for dtype in [mlxcel_core::dtype::FLOAT16, mlxcel_core::dtype::BFLOAT16] {
             let minimum = mlxcel_core::full_f32(&[1], dtype_min(dtype), dtype);
             let minimum = mlxcel_core::astype(&minimum, mlxcel_core::dtype::FLOAT32);
