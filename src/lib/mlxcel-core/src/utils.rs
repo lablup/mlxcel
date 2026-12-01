@@ -1488,8 +1488,8 @@ pub fn relu_squared(x: &MlxArray) -> UniquePtr<MlxArray> {
 ///// Numerically stable softplus activation: log(1 + exp(x)).
 /// Uses logaddexp(x, 0) internally to match Python's mx.logaddexp(x, 0).
 /// This avoids float16 overflow for values >= ~11.09 (exp(x) > float16 max).
-/// Used by: this wrapper is called directly by GatedDelta, Laguna, RaonRda and
-/// DeepSeekV4MoE. Mamba, Mamba2, Jamba, RecurrentGemma, FalconH1,
+/// Used by: this wrapper is called directly by GatedDelta, Laguna, RaonRda,
+/// DeepSeekV4MoE and DeepSeekV41. Mamba, Mamba2, Jamba, RecurrentGemma, FalconH1,
 /// GraniteMoeHybrid, NemotronH, Plamo2, and the shared audio attention tower
 /// (`audio/attention.rs`, `audio/gemma3n/attention.rs`) instead call the raw
 /// `ffi::softplus` this wraps directly (re-exported as
