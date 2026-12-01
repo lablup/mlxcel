@@ -82,7 +82,7 @@ fn yarn_fallback_uses_config_attention_factor() {
 fn dash_calibration_uses_sparse_layer_ordinal() {
     let p = DashParams::from_config(
         &json!({
-            "dash_stage0": "head_cls", "sparse_attention_freq":[1,0,1],
+            "dash_stage0": "head_cls", "sparse_attention_freq":[1],
             "dash_scale_per_layer":[2,4], "dash_floor_per_layer":[0.1,0.2]
         }),
         3,

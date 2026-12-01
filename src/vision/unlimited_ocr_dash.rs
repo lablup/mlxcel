@@ -122,6 +122,9 @@ impl DashParams {
         }
         let mut idx_scale = Vec::with_capacity(num_layers);
         let mut floor = Vec::with_capacity(num_layers);
+        let frequency = sp["sparse_attention_freq"]
+            .as_array()
+            .filter(|v| !v.is_empty());
         let mut slot = 0;
         for layer in 0..num_layers {
             let per_layer = |key: &str, default: f32| {
@@ -139,8 +142,8 @@ impl DashParams {
                 return Err("DASH prior floor must be positive".into());
             }
             floor.push(prior_floor);
-            let freq = sp["sparse_attention_freq"].get(layer);
-            if freq.is_none_or(|v| *v != 0 && *v != false) {
+            if frequency.is_none_or(|freq| freq.get(layer).is_some_and(|v| *v != 0 && *v != false))
+            {
                 slot += 1;
             }
         }
