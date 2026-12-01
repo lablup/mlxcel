@@ -6901,6 +6901,9 @@ pub struct CachePool {
     /// behaviour. The scheduler sets it when decode storage is paged, so the
     /// fused decode kernels can serve a layer whose rows all live in one slab.
     paged_slab_blocks: Option<usize>,
+    /// Full-size sliding-window retention (`--swa-full`, issue #3257)
+    /// remembered across lazy pool creation.
+    swa_full: bool,
 }
 
 impl CachePool {
@@ -6914,6 +6917,7 @@ impl CachePool {
             detached: HashMap::new(),
             paged_block_budget: None,
             paged_slab_blocks: None,
+            swa_full: false,
         }
     }
 
@@ -7405,7 +7409,24 @@ impl CachePool {
             let mut pool = pool.borrow_mut();
             pool.set_retain_retired(retain);
             pool.set_retired_cap_blocks(cap_blocks);
+            pool.set_swa_full(self.swa_full);
         }
+    }
+
+    /// Enable or disable `--swa-full` full-size sliding-window retention
+    /// (issue #3257). Remembered across lazy pool creation and applied
+    /// immediately to a live paged pool.
+    pub fn set_swa_full(&mut self, swa_full: bool) {
+        self.swa_full = swa_full;
+        if let Some(pool) = self.paged_pool.as_ref() {
+            pool.borrow_mut().set_swa_full(swa_full);
+        }
+    }
+
+    /// Whether `--swa-full` full-size sliding-window retention is enabled.
+    #[must_use]
+    pub fn swa_full(&self) -> bool {
+        self.swa_full
     }
 
     /// Record prefix lengths a later request is expected to reuse on every
@@ -8022,6 +8043,7 @@ impl CachePool {
         if let Some(slab_blocks) = self.paged_slab_blocks {
             pool.set_slab_blocks(slab_blocks)?;
         }
+        pool.set_swa_full(self.swa_full);
         self.paged_pool = Some(Rc::new(RefCell::new(pool)));
         Ok(())
     }

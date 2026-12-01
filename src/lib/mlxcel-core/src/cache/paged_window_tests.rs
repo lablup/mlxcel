@@ -289,3 +289,44 @@ fn tail_window_boundary_block_is_protected_from_prune_and_eviction() {
     pool.release_sequence(&mut state).unwrap();
     assert_eq!(pool.live_block_count(), 0);
 }
+
+#[test]
+fn swa_full_advances_logical_start_without_retiring_blocks() {
+    let mut pool = pool();
+    pool.set_swa_full(true);
+    let mut state = sliding_state();
+
+    append(&mut pool, &mut state, 70);
+    append(&mut pool, &mut state, 1);
+
+    let layer = &state.layers[0];
+    assert_eq!(layer.len, 71);
+    assert_eq!(
+        layer.logical_start,
+        70 - (WINDOW - 1),
+        "logical_start must still advance so attention stays windowed"
+    );
+    assert_eq!(
+        layer.block_base, 0,
+        "--swa-full must never retire head blocks"
+    );
+    assert!(
+        layer.retired.is_empty(),
+        "--swa-full must leave the retired list empty"
+    );
+    let expected_blocks = 71usize.div_ceil(BLOCK);
+    assert_eq!(layer.block_ids.len(), expected_blocks);
+    assert_eq!(pool.live_block_count(), expected_blocks);
+
+    // Every block from 0..expected_blocks is still reachable in the live table.
+    for abs in 0..expected_blocks {
+        assert!(
+            layer.block_at(abs).is_some(),
+            "block {abs} must remain in the live block table"
+        );
+    }
+
+    // Releasing the sequence frees every pinned block cleanly.
+    pool.release_sequence(&mut state).unwrap();
+    assert_eq!(pool.live_block_count(), 0);
+}

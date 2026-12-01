@@ -810,3 +810,188 @@ fn single_long_entry_trims_anchored_retired_blocks_to_fit_budget_preserving_syst
         0
     );
 }
+
+#[test]
+fn swa_full_preserves_sliding_blocks_across_divergence_where_windowed_evicts() {
+    // 160-token prompt (10 blocks of 16 tokens), window = 32 (2 blocks),
+    // divergence at block boundary d = 64 (needs sliding blocks [2, 4)).
+    let prompt_a = token_seq(1, 160);
+    let diverge = 64;
+    let mut prompt_b = prompt_a[..diverge].to_vec();
+    prompt_b.extend(token_seq(5, 20));
+    let expected_reuse_floor = (diverge / BLOCK) * BLOCK - BLOCK;
+
+    // Probe the full entry byte footprint and sliding block size.
+    let probe_store = paged_store(64 * 1024 * 1024);
+    let mut probe_sched = make_scheduler(
+        LoadedModel::Gemma3(tiny_gemma3_sliding(WINDOW as i32)),
+        Some(Arc::clone(&probe_store)),
+        64,
+    );
+    let _ = run_request(&mut probe_sched, prompt_a.clone(), 2, Some(cache_ctx()));
+    let full_bytes = probe_store.stats().bytes;
+    let block_bytes = probe_sched
+        .engine
+        .pool()
+        .paged_pool_ref()
+        .and_then(|p| p.real_block_bytes(0))
+        .expect("sliding layer real block bytes");
+    let num_sliding = probe_sched
+        .engine
+        .model()
+        .layer_state_kinds()
+        .expect("layer kinds")
+        .iter()
+        .filter(|k| matches!(k, mlxcel_core::cache::LayerStateKind::Sliding { .. }))
+        .count();
+    while probe_store.evict_one_lru() > 0 {}
+    probe_sched.drain_store_paged_releases();
+
+    // 1) Windowed default (`--swa-full` off) with a budget small enough to
+    // evict retired blocks [0..4): divergence at d = 64 cannot adopt blocks
+    // [2, 4) and falls back with `sliding_window_evicted`.
+    let tight_budget = full_bytes.saturating_sub(4 * num_sliding * block_bytes);
+    let windowed_store = paged_store(tight_budget);
+    let mut windowed_sched = make_scheduler(
+        LoadedModel::Gemma3(tiny_gemma3_sliding(WINDOW as i32)),
+        Some(Arc::clone(&windowed_store)),
+        64,
+    );
+    let _ = run_request(&mut windowed_sched, prompt_a.clone(), 2, Some(cache_ctx()));
+    windowed_sched.drain_store_paged_releases();
+    assert_eq!(windowed_store.stats().entries, 1);
+
+    let r_windowed = run_request(&mut windowed_sched, prompt_b.clone(), 4, Some(cache_ctx()));
+    assert_eq!(
+        r_windowed.cached_tokens, 0,
+        "windowed mode must fall back when retired blocks for d={diverge} were evicted"
+    );
+    assert!(
+        windowed_sched
+            .batch_observability
+            .snapshot()
+            .prompt_cache_reject_sliding_window_evicted
+            >= 1,
+        "expected sliding_window_evicted rejection, got {}",
+        windowed_sched
+            .batch_observability
+            .snapshot()
+            .prompt_cache_reject_sliding_window_evicted
+    );
+
+    // 2) `--swa-full` on: sliding blocks are never retired, so divergence at
+    // d = 64 reuses at least `floor_to_block(d) - block_size` with zero
+    // `sliding_window_evicted` rejections.
+    let full_store = paged_store(full_bytes.saturating_mul(2));
+    let mut full_sched = make_scheduler(
+        LoadedModel::Gemma3(tiny_gemma3_sliding(WINDOW as i32)),
+        Some(Arc::clone(&full_store)),
+        64,
+    )
+    .with_swa_full(true);
+    let _ = run_request(&mut full_sched, prompt_a, 2, Some(cache_ctx()));
+    assert_eq!(
+        full_sched.engine.pool().sliding_retired_footprint().0,
+        0,
+        "--swa-full must keep retired sliding block count at 0"
+    );
+    let r_full = run_request(&mut full_sched, prompt_b.clone(), 4, Some(cache_ctx()));
+    assert!(
+        r_full.cached_tokens >= expected_reuse_floor,
+        "--swa-full must reuse >= {expected_reuse_floor} tokens at d={diverge}, got {}",
+        r_full.cached_tokens
+    );
+    assert_eq!(
+        full_sched
+            .batch_observability
+            .snapshot()
+            .prompt_cache_reject_sliding_window_evicted,
+        0,
+        "--swa-full must never record sliding_window_evicted"
+    );
+
+    // 3) Both runs' logits must match a cold run with the same prefill
+    // partition.
+    let mut cold_windowed = make_scheduler(
+        LoadedModel::Gemma3(tiny_gemma3_sliding(WINDOW as i32)),
+        None,
+        64,
+    );
+    let r_cold_windowed = run_request(&mut cold_windowed, prompt_b.clone(), 4, None);
+    let diff_windowed = max_logprob_diff(
+        &logprob_vector(&r_windowed),
+        &logprob_vector(&r_cold_windowed),
+    );
+    assert!(
+        diff_windowed < 1e-3,
+        "windowed fallback logits drifted from cold run (max diff {diff_windowed})"
+    );
+
+    let mut cold_full = make_scheduler(
+        LoadedModel::Gemma3(tiny_gemma3_sliding(WINDOW as i32)),
+        None,
+        r_full.cached_tokens,
+    );
+    let r_cold_full = run_request(&mut cold_full, prompt_b, 4, None);
+    let diff_full = max_logprob_diff(&logprob_vector(&r_full), &logprob_vector(&r_cold_full));
+    assert!(
+        diff_full < 1e-3,
+        "--swa-full reuse logits drifted from cold run with same partition (max diff {diff_full})"
+    );
+    assert_eq!(r_full.text, r_cold_full.text);
+
+    while windowed_store.evict_one_lru() > 0 {}
+    windowed_sched.drain_store_paged_releases();
+    while full_store.evict_one_lru() > 0 {}
+    full_sched.drain_store_paged_releases();
+}
+
+#[test]
+fn swa_full_warns_once_for_model_without_sliding_layers_and_stays_silent_for_gemma3() {
+    use super::scheduler_prompt_lookup_tests::cycle_llama;
+
+    // A non-sliding model (`layer_state_kinds()` is `None`) logs the no-effect
+    // warning exactly once across calls and across sleep/wake rebuilds.
+    let shared_warned = Arc::new(AtomicBool::new(false));
+    let llama_sched = make_scheduler(LoadedModel::Llama(cycle_llama()), None, 64)
+        .with_swa_full(true)
+        .with_swa_full_model_type(Some("llama".to_string()))
+        .with_swa_full_no_effect_warned(Arc::clone(&shared_warned));
+    assert!(
+        llama_sched.warn_swa_full_no_effect_once(),
+        "first call on a model with no sliding layers must log the warning"
+    );
+    assert!(
+        !llama_sched.warn_swa_full_no_effect_once(),
+        "second call on the same scheduler must not repeat the warning"
+    );
+
+    // Rebuilt after idle sleep with the same shared flag: stays silent.
+    let rebuilt_llama = make_scheduler(LoadedModel::Llama(cycle_llama()), None, 64)
+        .with_swa_full(true)
+        .with_swa_full_model_type(Some("llama".to_string()))
+        .with_swa_full_no_effect_warned(shared_warned);
+    assert!(
+        !rebuilt_llama.warn_swa_full_no_effect_once(),
+        "rebuilt scheduler sharing the worker flag must not warn again"
+    );
+
+    // With `--swa-full` off, no warning is logged.
+    let llama_off = make_scheduler(LoadedModel::Llama(cycle_llama()), None, 64)
+        .with_swa_full(false)
+        .with_swa_full_model_type(Some("llama".to_string()));
+    assert!(!llama_off.warn_swa_full_no_effect_once());
+
+    // A model with scheduler-owned sliding layers (Gemma 3) never warns.
+    let gemma3_sched = make_scheduler(
+        LoadedModel::Gemma3(tiny_gemma3_sliding(WINDOW as i32)),
+        None,
+        64,
+    )
+    .with_swa_full(true)
+    .with_swa_full_model_type(Some("gemma3".to_string()));
+    assert!(
+        !gemma3_sched.warn_swa_full_no_effect_once(),
+        "Gemma 3 has scheduler-owned sliding layers and must not warn"
+    );
+}

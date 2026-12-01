@@ -37,6 +37,22 @@ impl BatchScheduler {
         self.engine.model().supports_paged_sliding_state()
     }
 
+    /// Whether the loaded model declares scheduler-owned `Sliding` layers
+    /// (issue #3257): `layer_state_kinds()` is `Some` and contains at least
+    /// one `LayerStateKind::Sliding`, and the family opts into paged sliding.
+    pub(super) fn has_scheduler_owned_sliding_layers(&self) -> bool {
+        self.paged_sliding_family()
+            && self
+                .engine
+                .model()
+                .layer_state_kinds()
+                .is_some_and(|kinds| {
+                    kinds
+                        .iter()
+                        .any(|k| matches!(k, LayerStateKind::Sliding { .. }))
+                })
+    }
+
     /// Whether `seq_id` was allocated with pool-backed layer state.
     pub(super) fn sequence_is_paged_sliding(&self, seq_id: SequenceId) -> bool {
         self.paged_sliding_family()
@@ -60,6 +76,7 @@ impl BatchScheduler {
         } else {
             0
         };
+        self.engine.pool_mut().set_swa_full(self.swa_full);
         self.engine
             .pool_mut()
             .configure_sliding_retention(retain, cap);

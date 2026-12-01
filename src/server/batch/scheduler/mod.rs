@@ -588,6 +588,19 @@ pub struct BatchScheduler {
     /// sleep (see [`Self::with_context_shift_fallback_warned`]).
     context_shift_fallback_warned: Arc<AtomicBool>,
 
+    /// Opt-in full-size sliding-window KV retention (`--swa-full`, issue
+    /// #3257). Carried into `CachePool::set_swa_full`.
+    swa_full: bool,
+
+    /// Optional `model_type` string from `config.json` for naming the model in
+    /// the `--swa-full` no-effect warning.
+    swa_full_model_type: Option<String>,
+
+    /// Set once the `--swa-full` no-effect warning has been logged for this
+    /// model (shared across idle sleep/wake cycles, like
+    /// `context_shift_fallback_warned`).
+    swa_full_no_effect_warned: Arc<AtomicBool>,
+
     /// The sequence whose prefill last reset the single model-owned slot of
     /// a family that cannot batch (NemotronNAS, LongCat). Releasing exactly
     /// this sequence frees the slot's KV; releasing any other one (a queued

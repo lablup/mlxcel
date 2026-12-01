@@ -170,6 +170,9 @@ impl BatchScheduler {
             context_retention: ContextRetentionPolicy::default(),
             context_shift_forced_off: false,
             context_shift_fallback_warned: Arc::new(AtomicBool::new(false)),
+            swa_full: false,
+            swa_full_model_type: None,
+            swa_full_no_effect_warned: Arc::new(AtomicBool::new(false)),
             model_owned_slot_holder: None,
             // multimodal prefix-cache sharing stays off until the operator
             // opts in via `with_vlm_prefix_cache` (#124 step c).
@@ -471,6 +474,47 @@ impl BatchScheduler {
     /// The configured context-retention policy (for tests).
     pub fn context_retention(&self) -> ContextRetentionPolicy {
         self.context_retention
+    }
+
+    /// Enable or disable `--swa-full` full-size sliding-window KV retention
+    /// (issue #3257).
+    pub fn with_swa_full(mut self, swa_full: bool) -> Self {
+        self.swa_full = swa_full;
+        self.engine.pool_mut().set_swa_full(swa_full);
+        self
+    }
+
+    /// Record the model's `model_type` string for the `--swa-full` no-effect
+    /// warning (issue #3257).
+    pub fn with_swa_full_model_type(mut self, model_type: Option<String>) -> Self {
+        self.swa_full_model_type = model_type;
+        self
+    }
+
+    /// Share the worker's one-shot `--swa-full` no-effect warning flag across
+    /// idle sleep/wake cycles (issue #3257).
+    pub fn with_swa_full_no_effect_warned(mut self, warned: Arc<AtomicBool>) -> Self {
+        self.swa_full_no_effect_warned = warned;
+        self
+    }
+
+    /// Log the `--swa-full` no-effect warning once when `--swa-full` is
+    /// requested on a model without scheduler-owned sliding layers (issue
+    /// #3257). Returns whether it logged.
+    pub(crate) fn warn_swa_full_no_effect_once(&self) -> bool {
+        if !self.swa_full
+            || self.has_scheduler_owned_sliding_layers()
+            || self.swa_full_no_effect_warned.swap(true, Ordering::Relaxed)
+        {
+            return false;
+        }
+        let model_type = self.swa_full_model_type.as_deref().unwrap_or("unknown");
+        tracing::warn!(
+            model_type,
+            "--swa-full has no effect for model type '{model_type}': this model has no \
+             scheduler-owned sliding-window layers"
+        );
+        true
     }
 
     /// Enable experimental VLM prompt-prefix cache sharing (#124 step c,
