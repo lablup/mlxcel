@@ -347,6 +347,36 @@ fn manifest_violations_are_named_errors() {
         .expect("schema 1 manifest")
         .expect("hadamard pack");
     assert_eq!(parsed.schema_version, 1);
+
+    // A schema-2 pack must be built on Qwen3.5.
+    let mut config = base_config();
+    config["base_model_type"] = json!("qwen2_5");
+    assert!(manifest_error(&config).contains("base_model_type"));
+
+    // GDN activations must use the grouped layout.
+    let mut config = base_config();
+    config["gdn_activation_layout"] = json!("interleaved");
+    assert!(manifest_error(&config).contains("gdn_activation_layout"));
+
+    // A present field of the wrong type is an error, not a fall back to the
+    // accepted default.
+    let mut config = base_config();
+    config["gdn_activation_layout"] = json!(3);
+    assert!(manifest_error(&config).contains("gdn_activation_layout"));
+
+    let mut config = base_config();
+    config["base_model_type"] = json!(true);
+    assert!(manifest_error(&config).contains("base_model_type"));
+
+    // A config that is not a Prism pack is not parsed at all, even when it
+    // carries a stray schema_version.
+    let mut config = base_config();
+    config["model_type"] = json!("qwen3_5_text");
+    assert!(
+        manifest_from_config(&config)
+            .expect("a non-Prism config is not a manifest error")
+            .is_none()
+    );
 }
 
 #[test]
@@ -474,4 +504,95 @@ fn detection_routes_prism_packs_by_schema() {
         get_model_type(dir.path()).expect("schemaless detection"),
         ModelType::Qwen35
     ));
+}
+
+#[test]
+fn unclaimed_manifest_paths_fail_the_scope() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let (rows, width) = (2, 512);
+    let loaded = "model.layers.0.mlp.up_proj";
+    let unclaimed = "model.layers.1.mlp.up_proj";
+    let mut weights = packed_weights(loaded, rows, width, 7, true);
+    for (key, value) in packed_weights(unclaimed, rows, width, 9, true).iter() {
+        weights.insert(key.clone(), mlxcel_core::copy(value));
+    }
+    let manifest = HadamardManifest {
+        schema_version: 2,
+        modules: vec![
+            HadamardModule {
+                path: loaded.to_string(),
+                block: 512,
+                embedding: false,
+            },
+            HadamardModule {
+                path: unclaimed.to_string(),
+                block: 512,
+                embedding: false,
+            },
+        ],
+    };
+
+    let scope = stage(&manifest);
+    UnifiedLinear::from_weights(&weights, loaded, GROUP_SIZE, BITS).expect("first module loads");
+    let error = scope
+        .finish()
+        .expect_err("the unclaimed manifest path must fail the scope");
+    assert!(error.contains(unclaimed), "{error}");
+}
+
+#[test]
+fn dequantized_weight_applies_the_inverse_rotation() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let (rows, width, block) = (2, 512, 512);
+    let prefix = "model.layers.0.mlp.gate_proj";
+    let weights = packed_weights(prefix, rows, width, 13, true);
+    let linear = load_linear(&single_module(prefix, block, false), &weights, prefix)
+        .expect("rotated linear loads");
+
+    let signs = weights.get(&format!("{prefix}.signs")).expect("signs");
+    let expected = prism_hadamard_rotate(&dense_weight(&weights, prefix), block, signs, true);
+    assert_close(
+        &linear.dequantized_weight(),
+        &expected,
+        1e-3,
+        1e-3,
+        "dequantized weight vs inverse rotation",
+    );
+}
+
+#[test]
+fn packed_linear_with_a_bias_is_rejected() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let (rows, width) = (2, 512);
+    let prefix = "model.layers.0.mlp.up_proj";
+    let mut weights = packed_weights(prefix, rows, width, 17, true);
+    weights.insert(
+        format!("{prefix}.bias"),
+        f16_array(&vec![0.0; rows], &[rows as i32]),
+    );
+
+    let error = load_linear_error(&single_module(prefix, 512, false), &weights, prefix);
+    assert!(error.contains("bias"), "{error}");
+}
+
+#[test]
+fn hadamard_linear_refuses_runtime_lora() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let (rows, width) = (2, 512);
+    let prefix = "model.layers.0.mlp.up_proj";
+    let weights = packed_weights(prefix, rows, width, 19, true);
+    let mut linear = load_linear(&single_module(prefix, 512, false), &weights, prefix)
+        .expect("rotated linear loads");
+
+    let a = f16_array(&[1.0], &[1, 1]);
+    let b = f16_array(&[1.0], &[1, 1]);
+    let error = linear
+        .set_lora_named("adapter", a, b, 1.0)
+        .expect_err("a rotated plane must refuse a named adapter");
+    assert!(error.contains("quantized"), "{error}");
+
+    let error = linear
+        .select_lora(Some("adapter"))
+        .expect_err("a rotated plane must refuse adapter selection");
+    assert!(error.contains("quantized"), "{error}");
 }
