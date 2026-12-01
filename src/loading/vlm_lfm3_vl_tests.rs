@@ -202,14 +202,14 @@ fn assert_close(label: &str, actual: &mx::MlxArray, expected: &mx::MlxArray, log
     assert_eq!(actual.len(), expected.len());
     assert!(actual.iter().all(|v| v.is_finite()));
     let scale = expected.iter().map(|v| v.abs()).fold(0., f32::max);
-    let error = actual
+    let max_abs = actual
         .iter()
         .zip(&expected)
         .map(|(a, b)| (a - b).abs())
-        .fold(0., f32::max)
-        / scale;
+        .fold(0., f32::max);
+    let error = max_abs / scale;
     eprintln!(
-        "{label}: {} values, relative L-infinity error={error}",
+        "{label}: {} values, max abs diff={max_abs}, relative L-infinity error={error}",
         actual.len()
     );
     assert!(error < 1e-4, "{label}: {error}");
