@@ -1,4 +1,8 @@
 // Copyright © 2025 Apple Inc.
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/device.h
+// Modified by mlxcel: CaptureContext holds capture_lifetime_mutex shared for
+// the whole capture, so handle teardown that synchronizes the context waits
+// until no capture is open (lablup/mlxcel#3574).
 
 #pragma once
 

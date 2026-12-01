@@ -1,4 +1,8 @@
 // Copyright © 2025 Apple Inc.
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/cublas_utils.cpp
+// Modified by mlxcel: thread-local cuBLASLt handle destruction takes the
+// capture lifetime lock exclusively, so its context synchronization cannot
+// invalidate a stream capture on another thread (lablup/mlxcel#3574).
 
 #include "mlx/backend/cuda/cublas_utils.h"
 #include "mlx/backend/cuda/cuda.h"
