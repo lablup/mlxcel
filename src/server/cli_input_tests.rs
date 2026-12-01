@@ -255,6 +255,7 @@ fn sample_input() -> ServerStartupInput {
         surgery_config_path: None,
         // serve-level diffusion knobs (#217 phase 3): engine defaults in tests.
         max_denoising_steps: None,
+        diffusing_interval: 1,
         diffusion_sampler: "entropy-bound".to_string(),
         diffusion_threshold: 0.9,
         rope: crate::cli::rope_args::RopeOverrideArgs::default(),

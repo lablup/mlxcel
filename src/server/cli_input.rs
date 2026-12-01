@@ -651,6 +651,8 @@ pub struct ServerStartupInput {
 
     /// `--max-denoising-steps` (issue #217 phase 3). Diffusion models only.
     pub max_denoising_steps: Option<usize>,
+    /// Number of denoising steps between streamed diffusion progress updates.
+    pub diffusing_interval: usize,
     /// `--diffusion-sampler` (issue #217 phase 3). Diffusion models only.
     pub diffusion_sampler: String,
     /// `--diffusion-threshold` (issue #217 phase 3). Diffusion models only.
@@ -1376,6 +1378,7 @@ impl ServerStartupInput {
             surgery_config_path: self.surgery_config_path,
             // serve-level diffusion knobs (#217 phase 3).
             max_denoising_steps: self.max_denoising_steps,
+            diffusing_interval: self.diffusing_interval,
             diffusion_sampler: self.diffusion_sampler,
             diffusion_threshold: self.diffusion_threshold,
             rope_override,

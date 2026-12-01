@@ -86,6 +86,7 @@ fn enqueue_with(
     sampling: SamplingConfig,
 ) -> mpsc::Receiver<GenerateEvent> {
     let options = ServerGenerateOptions {
+        diffusion: Default::default(),
         n_indent: 0,
         t_max_predict_ms: None,
         reasoning_budget_message: None,

@@ -391,6 +391,18 @@ impl ModelProvider {
                                     let _ = response_tx
                                         .send(GenerateEvent::Token(token, TokenMeta::default()));
                                 }
+                                ScriptedStreamStep::Snapshot(preview) => {
+                                    let meta = TokenMeta {
+                                        diffusion_snapshot: true,
+                                        ..Default::default()
+                                    };
+                                    let _ = response_tx.send(GenerateEvent::Token(preview, meta));
+                                }
+                                ScriptedStreamStep::Commit(committed) => {
+                                    text = committed;
+                                    tokens_emitted = 1;
+                                    break;
+                                }
                                 ScriptedStreamStep::Fail(message) => {
                                     failure = Some(message);
                                     break;
@@ -466,6 +478,10 @@ impl ModelProvider {
 pub(crate) enum ScriptedStreamStep {
     /// Emit one token to the live stream.
     Token(String),
+    /// Replace a preview without contributing any committed tokens.
+    Snapshot(String),
+    /// End a snapshot stream with committed text carried only by Done.
+    Commit(String),
     /// End the current request with a successful `Done`.
     Finish,
     /// End it as a generation that hit its output limit (`length`).
@@ -489,6 +505,18 @@ impl ScriptedStreamHandle {
         let _ = self
             .step_tx
             .send(ScriptedStreamStep::Token(token.to_string()));
+    }
+
+    pub(crate) fn snapshot(&self, text: &str) {
+        let _ = self
+            .step_tx
+            .send(ScriptedStreamStep::Snapshot(text.to_owned()));
+    }
+
+    pub(crate) fn commit(&self, text: &str) {
+        let _ = self
+            .step_tx
+            .send(ScriptedStreamStep::Commit(text.to_owned()));
     }
 
     pub(crate) fn finish(&self) {

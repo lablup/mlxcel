@@ -2923,6 +2923,25 @@ fn nemotron_parse_v35_raw_and_converted_detection() {
 }
 
 #[test]
+fn internvl_hf_detection_uses_hf_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        json!({
+            "architectures": ["InternVLForConditionalGeneration"], "model_type": "internvl",
+            "vision_config": {"model_type": "internvl_vision"},
+            "text_config": {"model_type": "qwen3"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        super::detection::get_model_type(dir.path()).unwrap(),
+        ModelType::InternVLHfVLM
+    );
+}
+
+#[test]
 fn olmo_hybrid_model_type_is_detected() {
     let model_dir = temp_path("olmo_hybrid");
     fs::create_dir_all(&model_dir).unwrap();

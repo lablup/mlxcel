@@ -4745,7 +4745,7 @@ impl IreeRaggedLlama {
     /// Seed one batch slot from a validated owned embeddings payload. The C
     /// shim copies the returned rank-4 KV directly into this slot's rank-5
     /// device cache, sharing the token-prefill slot population path.
-    pub fn prefill_prepared_slot_logits(
+    pub(crate) fn prefill_prepared_slot_logits(
         &mut self,
         slot: usize,
         prepared: &PreparedIreePrefill,
@@ -4882,7 +4882,7 @@ impl IreeRaggedLlama {
     }
 
     /// Seed one batch slot through the sparse DeepStack prefill entry.
-    pub fn prefill_deepstack_prepared_slot_logits(
+    pub(crate) fn prefill_deepstack_prepared_slot_logits(
         &mut self,
         slot: usize,
         prepared: &PreparedIreePrefill,
@@ -5034,7 +5034,7 @@ impl IreeRaggedLlama {
     }
 
     /// Seed one Gemma3n batch slot from owned prepared embeddings and dense PLE.
-    pub fn prefill_gemma3n_prepared_slot_logits(
+    pub(crate) fn prefill_gemma3n_prepared_slot_logits(
         &mut self,
         slot: usize,
         prepared: &PreparedIreePrefill,

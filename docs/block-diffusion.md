@@ -115,6 +115,21 @@ Serve-level flags that affect diffusion models:
 | `--diffusion-sampler entropy-bound\|confidence-threshold` | `entropy-bound` | Per-step token acceptance strategy. |
 | `--diffusion-threshold FLOAT` | `0.9` | Confidence threshold; validated to `[0, 1]` at startup. |
 | `--max-denoising-steps N` | checkpoint default (typically 48) | Maximum denoising iterations per canvas block. |
+| `--diffusing-interval N` | `1` | Emit a provisional snapshot every N denoising steps (positive integers only). |
+
+On both OpenAI endpoints, `max_denoising_steps` (positive integer),
+`diffusion_sampler`, and `diffusion_threshold` may override the server defaults
+for a single request. The server clamps the step count to its configured limit
+(or the checkpoint default when no server limit is set).
+
+With `"stream": true, "diffusing": true`, each SSE update replaces the previous
+text rather than appending to it. On chat streams, replace both
+`choices[0].delta.reasoning_content` and `choices[0].delta.content`; on raw
+completions, replace `choices[0].text`. A provisional canvas can shrink or move
+text between reasoning and answer. Identical previews are skipped. The chunk
+with a non-null `finish_reason` carries the committed result, even if no
+preview was due. Omit `diffusing` for ordinary append-only streaming;
+non-streaming requests and autoregressive models ignore it.
 
 Image input follows the standard OpenAI `image_url` content part format. Requests that include video or audio are rejected with a clear error; the connection stays open and the next request is served normally.
 

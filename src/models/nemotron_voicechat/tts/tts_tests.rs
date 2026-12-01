@@ -83,6 +83,24 @@ fn top_p_keeps_at_least_the_largest_logit() {
 }
 
 #[test]
+fn top_p_retains_the_dominant_component_for_tiny_thresholds() {
+    let logits = mlxcel_core::from_slice_f32(&[0.0, 1.0, 3.0, 2.0], &[1, 4]);
+    for threshold in [f64::MIN_POSITIVE, 1e-8, 1e-3, 0.7] {
+        let masked = to_vec(&top_p_logits(&logits, threshold).unwrap());
+        let neg_inf = f32::NEG_INFINITY;
+        assert_eq!(
+            masked,
+            [
+                neg_inf,
+                neg_inf,
+                3.0,
+                if threshold == 0.7 { 2.0 } else { neg_inf }
+            ]
+        );
+    }
+}
+
+#[test]
 fn mask_schedule_counts_sum_to_31_for_exponent_3() {
     let cfg = TtsConfig::default();
     let counts = cfg.mask_schedule();

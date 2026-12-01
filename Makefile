@@ -831,6 +831,13 @@ verify-clippy-rocm: ## ROCm lint: clippy --workspace --all-targets --features ro
 	@echo "$(CYAN)[verify] clippy (workspace, all targets, features=rocm)...$(RESET)"
 	$(CARGO) clippy --workspace --all-targets $(ROCM_JOBS) --features rocm -- -D warnings
 
+.PHONY: verify-clippy-xla verify-clippy-xla-iree
+verify-clippy-xla: ## Lint the standalone OpenXLA backend
+	$(CARGO) clippy --features xla-backend --all-targets -- -D warnings
+
+verify-clippy-xla-iree: ## Lint IREE and test utilities (load scripts/iree/setup-<platform>.sh --env first)
+	$(CARGO) clippy --features xla-iree,test-utils --all-targets -- -D warnings
+
 .PHONY: verify-rocm-smoke
 verify-rocm-smoke: ## ROCm smoke: build, link and generate on the GPU, asserting the device and the output (issue #1811)
 	@echo "$(CYAN)[verify] rocm smoke (build, link, generate)...$(RESET)"

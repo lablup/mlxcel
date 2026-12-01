@@ -48,9 +48,8 @@ use crate::server::model_provider::{
 use crate::tokenizer::MlxcelTokenizer;
 
 /// Serve-level diffusion knobs resolved once on the worker thread from the
-/// `--diffusion-sampler` / `--diffusion-threshold` / `--max-denoising-steps`
-/// flags. They set the per-request defaults for every diffusion generation
-/// served by this worker; they only affect diffusion models.
+/// sampler, threshold, step-cap, and progress-interval flags. These defaults
+/// apply only to diffusion models.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct DiffusionServeDefaults {
     /// Per-step acceptance sampler (`--diffusion-sampler`).
@@ -61,6 +60,8 @@ pub(crate) struct DiffusionServeDefaults {
     /// Optional override for the checkpoint's `max_denoising_steps`
     /// (`--max-denoising-steps`).
     pub max_denoising_steps: Option<usize>,
+    /// Number of denoising steps between streamed diffusion progress updates.
+    pub diffusing_interval: usize,
 }
 
 impl Default for DiffusionServeDefaults {
@@ -69,6 +70,7 @@ impl Default for DiffusionServeDefaults {
             sampler: DiffusionSamplerKind::EntropyBound,
             confidence_threshold: 0.9,
             max_denoising_steps: None,
+            diffusing_interval: 1,
         }
     }
 }
@@ -130,14 +132,27 @@ pub(crate) fn diffusion_options_from_server(
     options: &ServerGenerateOptions,
     defaults: &DiffusionServeDefaults,
     config_eos: &[i32],
+    checkpoint_steps: usize,
 ) -> DiffusionGenerateOptions {
-    build_diffusion_options(
+    let mut engine = build_diffusion_options(
         options.max_tokens,
         options.sampling.temperature,
         &options.sampling.stop_token_ids,
         defaults,
         config_eos,
-    )
+    );
+    let request = &options.diffusion;
+    if let Some(steps) = request.max_denoising_steps {
+        let cap = defaults.max_denoising_steps.unwrap_or(checkpoint_steps);
+        engine.max_denoising_steps = Some(steps.get().min(cap));
+    }
+    if let Some(sampler) = request.diffusion_sampler {
+        engine.sampler = sampler;
+    }
+    if let Some(threshold) = request.diffusion_threshold {
+        engine.confidence_threshold = threshold;
+    }
+    engine
 }
 
 /// Pure core of [`diffusion_options_from_server`] over primitive inputs, so the
@@ -320,7 +335,12 @@ fn handle_diffusion_request(
         return;
     }
 
-    let mut opts = diffusion_options_from_server(options, defaults, config_eos);
+    let mut opts = diffusion_options_from_server(
+        options,
+        defaults,
+        config_eos,
+        model.generation_config().max_denoising_steps,
+    );
     // Per-step cooperative cancellation: a disconnected/cancelled client
     // aborts within one denoising step instead of finishing the block.
     opts.cancel = Some(cancelled.clone());
@@ -328,18 +348,75 @@ fn handle_diffusion_request(
         mlxcel_core::random_seed(seed);
     }
 
-    // Stream each committed token through the shared serving plumbing; the
-    // generation call reports the diffusion engine's finish reason.
+    let diffusing = options.diffusion.diffusing;
     serve_streaming_request(
         tokenizer,
         engine_prompt,
         opts.max_new_tokens,
         response_tx,
         cancelled,
+        diffusing,
         |on_token| {
-            model
-                .generate_diffusion_streaming(engine_prompt, &opts, vision_prefill, on_token)
-                .map(|stats| diffusion_finish_reason_str(stats.finish_reason))
+            if !diffusing {
+                return model
+                    .generate_diffusion_streaming(engine_prompt, &opts, vision_prefill, on_token)
+                    .map(|stats| diffusion_finish_reason_str(stats.finish_reason));
+            }
+
+            // Decode with prompt context so the first word retains the same
+            // leading space as a normal committed-token stream.
+            let mut ids: Vec<u32> = engine_prompt.iter().map(|&id| id as u32).collect();
+            let prompt_len = ids.len();
+            let prompt_text = tokenizer.decode(&ids, false).unwrap_or_default();
+            let mut previous = None;
+            let mut emit = |snapshot: &[i32]| {
+                ids.truncate(prompt_len);
+                ids.extend(snapshot.iter().map(|&id| id as u32));
+                let decoded = tokenizer.decode(&ids, false).unwrap_or_default();
+                let text = match decoded.strip_prefix(&prompt_text) {
+                    Some(text) => text.to_owned(),
+                    None => tokenizer
+                        .decode(&ids[prompt_len..], false)
+                        .unwrap_or_default(),
+                };
+                if previous.as_ref() != Some(&text) {
+                    let meta = TokenMeta {
+                        diffusion_snapshot: true,
+                        ..TokenMeta::default()
+                    };
+                    if response_tx
+                        .send(GenerateEvent::Token(text.clone(), meta))
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    previous = Some(text);
+                }
+                !cancelled.load(Ordering::Relaxed)
+            };
+            let interval = std::num::NonZeroUsize::new(defaults.diffusing_interval)
+                .ok_or_else(|| "diffusing interval must be positive".to_string())?;
+            let result = model
+                .generate_diffusion_with_snapshots(
+                    engine_prompt,
+                    &opts,
+                    vision_prefill,
+                    on_token,
+                    Some((interval, &mut emit)),
+                )
+                .map(|stats| diffusion_finish_reason_str(stats.finish_reason));
+            // Even a short generation with no interval tick must put committed
+            // text in the finish frame. Mark the mode without publishing a preview.
+            if result.is_ok() && previous.is_none() {
+                let _ = response_tx.send(GenerateEvent::Token(
+                    String::new(),
+                    TokenMeta {
+                        diffusion_snapshot: true,
+                        ..Default::default()
+                    },
+                ));
+            }
+            result
         },
     );
 }
@@ -359,6 +436,7 @@ fn serve_streaming_request<G>(
     max_new_tokens: usize,
     response_tx: &mpsc::Sender<GenerateEvent>,
     cancelled: &Arc<AtomicBool>,
+    diffusing: bool,
     generate: G,
 ) where
     G: FnOnce(&mut dyn FnMut(i32) -> bool) -> Result<&'static str, String>,
@@ -371,6 +449,7 @@ fn serve_streaming_request<G>(
     let result = {
         let mut on_token = |token_id: i32| -> bool {
             if let Some(text) = decode_state.on_token(token_id, tokenizer)
+                && !diffusing
                 && response_tx
                     .send(GenerateEvent::Token(text, TokenMeta::default()))
                     .is_err()
@@ -386,7 +465,9 @@ fn serve_streaming_request<G>(
         Ok(finish_reason) => {
             // Forward the incremental detokenizer's held tail as one final token
             // event before Done so streaming clients receive it (issue #633).
-            if let Some(tail) = decode_state.flush(tokenizer) {
+            if let Some(tail) = decode_state.flush(tokenizer)
+                && !diffusing
+            {
                 let _ = response_tx.send(GenerateEvent::Token(tail, TokenMeta::default()));
             }
             let mut gen_result: GenerationResult = decode_state.finish_with_cache(
@@ -625,6 +706,7 @@ fn handle_llada2_request(
         opts.max_new_tokens,
         response_tx,
         cancelled,
+        false,
         |on_token| {
             model
                 .generate_llada2_streaming(&prompt_tokens, &opts, on_token)

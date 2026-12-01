@@ -278,6 +278,7 @@ impl ServerEngine {
                 model_reasoning_effort: None,
             });
         let options = ServerGenerateOptions {
+            diffusion: Default::default(),
             max_tokens: request.max_tokens,
             sampling: request.sampling.clone(),
             stop_sequences: None,

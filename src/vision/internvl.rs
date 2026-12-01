@@ -47,11 +47,12 @@ use mlxcel_core::layers::{KVCache, LayerNorm, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use crate::models::Qwen2Model;
+use crate::vision::LlmJpTextModel;
 use crate::vision::encoders::VisionEncoder;
 use crate::vision::encoders::internvl::InternVitVisionModel;
 use crate::vision::merge::{self, InputEmbeddings};
 use crate::vision::processors::internvl::InternVLProcessor;
+use mlxcel_core::utils::GeluActivation;
 
 /// The `mlp1` vision-to-language connector.
 ///
@@ -60,6 +61,7 @@ use crate::vision::processors::internvl::InternVLProcessor;
 /// MLP projects into the language hidden size:
 /// `LayerNorm -> Linear -> GELU -> Linear`.
 pub struct InternVLConnector {
+    activation: GeluActivation,
     layer_norm: LayerNorm,
     linear_1: UnifiedLinear,
     linear_2: UnifiedLinear,
@@ -92,11 +94,17 @@ impl InternVLConnector {
             UnifiedLinear::from_weights(weights, &format!("{prefix}.3"), group_size, bits)?;
 
         Ok(Self {
+            activation: GeluActivation::Erf,
             layer_norm,
             linear_1,
             linear_2,
             downsample_ratio,
         })
+    }
+
+    pub(crate) fn with_activation(mut self, activation: GeluActivation) -> Self {
+        self.activation = activation;
+        self
     }
 
     /// `vision_features`: `[B, N, C]` (CLS already stripped) ->
@@ -105,7 +113,7 @@ impl InternVLConnector {
         let x = pixel_shuffle(vision_features, self.downsample_ratio);
         let x = self.layer_norm.forward(&x);
         let x = self.linear_1.forward(&x);
-        let x = mlxcel_core::gelu(&x);
+        let x = self.activation.apply(&x);
         self.linear_2.forward(&x)
     }
 }
@@ -141,7 +149,7 @@ fn pixel_shuffle(x: &MlxArray, shuffle_ratio: f32) -> UniquePtr<MlxArray> {
 
 /// Top-level InternVL (`internvl_chat`) VLM runtime.
 pub struct InternVLChatVLM {
-    pub text_model: Qwen2Model,
+    pub text_model: LlmJpTextModel,
     pub vision_model: InternVitVisionModel,
     pub connector: InternVLConnector,
     pub processor: InternVLProcessor,

@@ -75,9 +75,8 @@ where
 /// a broken invariant, so it should not look like a crash or leave a core dump.
 /// The message is already logged by the caller with its own context; this adds
 /// the thread label and the exit.
-// Only the OpenXLA worker takes this path today, so an unconditional
-// definition is dead in a default build and `-D warnings` rejects it.
-#[cfg(feature = "xla-backend")]
+// The OpenXLA IREE serve worker uses this during model startup.
+#[cfg(feature = "xla-iree")]
 pub(crate) fn exit_on_worker_startup_failure(label: &str, reason: &str) -> ! {
     tracing::error!(
         target: "mlxcel::worker",
