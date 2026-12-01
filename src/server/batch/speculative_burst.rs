@@ -1386,11 +1386,21 @@ fn run_mtp_burst(
     let generation_start = Instant::now();
     let (output, stats) = match ctx.model {
         LoadedModel::Gemma4(wrapper) => {
-            let adapter =
-                Gemma4MtpTargetAdapter::new_with_block_size(wrapper, Some(seq.seq_id), block_size)
-                    .with_prefill_start_offset(prefill_start_offset)
-                    .with_prefill_chunk_size(ctx.prefill_chunk_size)
-                    .with_prefill_boundary(ctx.prefill_boundary);
+            let Some(layer_state) = ctx.layer_state.take() else {
+                return Err(BurstOutcome::Error(format!(
+                    "MTP burst: sequence {} holds no scheduler-owned layer state",
+                    seq.seq_id
+                )));
+            };
+            let adapter = Gemma4MtpTargetAdapter::for_sequence(
+                wrapper,
+                seq.seq_id,
+                Some(layer_state),
+                block_size,
+            )
+            .with_prefill_start_offset(prefill_start_offset)
+            .with_prefill_chunk_size(ctx.prefill_chunk_size)
+            .with_prefill_boundary(ctx.prefill_boundary);
             drive_mtp_generator(
                 adapter,
                 owned_drafter,
@@ -1405,15 +1415,21 @@ fn run_mtp_burst(
             )
         }
         LoadedModel::Gemma4VLM(vlm) => {
-            let adapter =
-                crate::models::gemma4_mtp_target::Gemma4VLMtpTargetAdapter::new_with_block_size(
-                    vlm,
-                    Some(seq.seq_id),
-                    block_size,
-                )
-                .with_prefill_start_offset(prefill_start_offset)
-                .with_prefill_chunk_size(ctx.prefill_chunk_size)
-                .with_prefill_boundary(ctx.prefill_boundary);
+            let Some(layer_state) = ctx.layer_state.take() else {
+                return Err(BurstOutcome::Error(format!(
+                    "MTP burst: sequence {} holds no scheduler-owned layer state",
+                    seq.seq_id
+                )));
+            };
+            let adapter = crate::models::gemma4_mtp_target::Gemma4VLMtpTargetAdapter::for_sequence(
+                vlm,
+                seq.seq_id,
+                Some(layer_state),
+                block_size,
+            )
+            .with_prefill_start_offset(prefill_start_offset)
+            .with_prefill_chunk_size(ctx.prefill_chunk_size)
+            .with_prefill_boundary(ctx.prefill_boundary);
             drive_mtp_generator(
                 adapter,
                 owned_drafter,
@@ -1428,10 +1444,17 @@ fn run_mtp_burst(
             )
         }
         LoadedModel::Gemma4Unified(unified) => {
+            let Some(layer_state) = ctx.layer_state.take() else {
+                return Err(BurstOutcome::Error(format!(
+                    "MTP burst: sequence {} holds no scheduler-owned layer state",
+                    seq.seq_id
+                )));
+            };
             let adapter =
-                crate::models::gemma4_mtp_target::Gemma4UnifiedMtpTargetAdapter::new_with_block_size(
+                crate::models::gemma4_mtp_target::Gemma4UnifiedMtpTargetAdapter::for_sequence(
                     unified,
-                    Some(seq.seq_id),
+                    seq.seq_id,
+                    Some(layer_state),
                     block_size,
                 )
                 .with_prefill_start_offset(prefill_start_offset)

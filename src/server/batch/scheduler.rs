@@ -250,14 +250,27 @@ impl BatchScheduler {
         // row-wise Gemma 4 prefill mirrors that partition (#2160).
         let prefill_boundary = self.snapshot_splits(&seq);
         // Slice 0: prefill + seed + first bonus, streamed immediately.
-        // The Qwen 3.5 arms borrow the sequence's layer state from the pool
-        // for the slice (issue #3254), so the model and the pool are split.
+        // Scheduler-owned families (Gemma 4, Qwen 3.5) borrow the sequence's
+        // layer state from the pool for the slice (issues #3254, #3324), so
+        // the model and the pool are split.
         let (model, pool) = self.engine.parts_mut();
         let started = match model {
+            LoadedModel::Gemma4(_)
+            | LoadedModel::Gemma4VLM(_)
+            | LoadedModel::Gemma4Unified(_)
+            | LoadedModel::Qwen35(_)
+            | LoadedModel::Qwen35Moe(_)
+            | LoadedModel::Qwen35VLM(_)
+            | LoadedModel::Qwen35MoeVLM(_)
+                if pool.layer_state(seq.seq_id).is_none() =>
+            {
+                Err((seq, drafter))
+            }
             LoadedModel::Gemma4(wrapper) => {
-                let adapter = Gemma4MtpTargetAdapter::new_with_block_size(
+                let adapter = Gemma4MtpTargetAdapter::for_sequence(
                     wrapper,
-                    Some(seq.seq_id),
+                    seq.seq_id,
+                    pool.layer_state_mut(seq.seq_id),
                     block_size,
                 )
                 .with_prefill_start_offset(prefill_start_offset)
@@ -279,9 +292,10 @@ impl BatchScheduler {
                 )
             }
             LoadedModel::Gemma4VLM(vlm) => {
-                let adapter = Gemma4VLMtpTargetAdapter::new_with_block_size(
+                let adapter = Gemma4VLMtpTargetAdapter::for_sequence(
                     vlm,
-                    Some(seq.seq_id),
+                    seq.seq_id,
+                    pool.layer_state_mut(seq.seq_id),
                     block_size,
                 )
                 .with_prefill_start_offset(prefill_start_offset)
@@ -303,9 +317,10 @@ impl BatchScheduler {
                 )
             }
             LoadedModel::Gemma4Unified(unified) => {
-                let adapter = Gemma4UnifiedMtpTargetAdapter::new_with_block_size(
+                let adapter = Gemma4UnifiedMtpTargetAdapter::for_sequence(
                     unified,
-                    Some(seq.seq_id),
+                    seq.seq_id,
+                    pool.layer_state_mut(seq.seq_id),
                     block_size,
                 )
                 .with_prefill_start_offset(prefill_start_offset)
@@ -327,19 +342,7 @@ impl BatchScheduler {
                 )
             }
             // Qwen 3.5 family (#1165): same slice-0 shape; the adapter is a
-            // stateless per-tick view over the model's sequence slot, which
-            // is exactly why the cache-ownership design routes through
-            // `*_for_sequence` wrappers instead of an adapter-owned cache.
-            // A Qwen 3.5 sequence the pool holds no layer state for cannot run
-            // the slice; decline it like an unsupported family (issue #3254).
-            LoadedModel::Qwen35(_)
-            | LoadedModel::Qwen35Moe(_)
-            | LoadedModel::Qwen35VLM(_)
-            | LoadedModel::Qwen35MoeVLM(_)
-                if pool.layer_state(seq.seq_id).is_none() =>
-            {
-                Err((seq, drafter))
-            }
+            // stateless per-tick view over the sequence's pool layer state.
             LoadedModel::Qwen35(qwen) | LoadedModel::Qwen35Moe(qwen) => {
                 let adapter =
                     crate::models::qwen3_5_mtp_target::Qwen35MtpTargetAdapter::for_sequence(
@@ -565,12 +568,15 @@ impl BatchScheduler {
             slice = job.slices,
         )
         .entered();
-        // A Qwen 3.5 slice runs over the layer state the pool holds for its
-        // sequence (issue #3254). Slice 0 checked it; if the entry lost it
-        // since, fail the request instead of letting the adapter panic.
+        // A scheduler-owned slice runs over the layer state the pool holds for
+        // its sequence (issues #3254, #3324). Slice 0 checked it; if the entry
+        // lost it since, fail the request instead of letting the adapter panic.
         if matches!(
             self.engine.model(),
-            LoadedModel::Qwen35(_)
+            LoadedModel::Gemma4(_)
+                | LoadedModel::Gemma4VLM(_)
+                | LoadedModel::Gemma4Unified(_)
+                | LoadedModel::Qwen35(_)
                 | LoadedModel::Qwen35Moe(_)
                 | LoadedModel::Qwen35VLM(_)
                 | LoadedModel::Qwen35MoeVLM(_)
@@ -585,9 +591,10 @@ impl BatchScheduler {
         let (model, pool) = self.engine.parts_mut();
         let stepped = match model {
             LoadedModel::Gemma4(wrapper) => {
-                let adapter = Gemma4MtpTargetAdapter::new_with_block_size(
+                let adapter = Gemma4MtpTargetAdapter::for_sequence(
                     wrapper,
-                    Some(job.seq.seq_id),
+                    job.seq.seq_id,
+                    pool.layer_state_mut(job.seq.seq_id),
                     job.block_size,
                 )
                 .with_prefill_start_offset(job.prefill_start_offset)
@@ -600,9 +607,10 @@ impl BatchScheduler {
                 true
             }
             LoadedModel::Gemma4VLM(vlm) => {
-                let adapter = Gemma4VLMtpTargetAdapter::new_with_block_size(
+                let adapter = Gemma4VLMtpTargetAdapter::for_sequence(
                     vlm,
-                    Some(job.seq.seq_id),
+                    job.seq.seq_id,
+                    pool.layer_state_mut(job.seq.seq_id),
                     job.block_size,
                 )
                 .with_prefill_start_offset(job.prefill_start_offset)
@@ -615,9 +623,10 @@ impl BatchScheduler {
                 true
             }
             LoadedModel::Gemma4Unified(unified) => {
-                let adapter = Gemma4UnifiedMtpTargetAdapter::new_with_block_size(
+                let adapter = Gemma4UnifiedMtpTargetAdapter::for_sequence(
                     unified,
-                    Some(job.seq.seq_id),
+                    job.seq.seq_id,
+                    pool.layer_state_mut(job.seq.seq_id),
                     job.block_size,
                 )
                 .with_prefill_start_offset(job.prefill_start_offset)

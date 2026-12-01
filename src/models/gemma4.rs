@@ -36,17 +36,21 @@ pub(crate) use verify_rows::stack_prefilled_rows;
 use crate::distributed::pipeline::LayerFilter;
 use crate::distributed::pipeline::StageExecutionOutput;
 use crate::distributed::pipeline::partial_loading::filter_weight_map;
-use crate::models::kv_ring_checkpoint;
+#[cfg(test)]
 use crate::models::kv_snapshot::{self, KvSnapshotNames};
-use crate::models::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
+use crate::models::model_owned::KvCacheLayerModes;
 use crate::models::speculative_exactness::{
     BlockChainExactness, ProbeKey, compare_block_against_chain, mtp_exactness_gate,
 };
 use crate::models::speculative_exactness_diag as probe_trace;
 use crate::models::switch_layers::{SwitchLinear, gather_sort};
-use mlxcel_core::cache::LayerStateKind;
-use mlxcel_core::cache::{KVCacheMode, SequenceId, SequenceStateLayout};
-use mlxcel_core::generate::{LanguageModel, ModelStateSnapshot};
+use mlxcel_core::cache::{
+    KVCacheMode, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
+    LayerStateSnapshotSpec, SequenceId,
+};
+use mlxcel_core::generate::LanguageModel;
+#[cfg(test)]
+use mlxcel_core::generate::ModelStateSnapshot;
 use mlxcel_core::layers::{
     FusedQKVLinear, KVCache, RMSNorm, RotatingKVCache, SUPPORTED_AFFINE_BITS, UnifiedEmbedding,
     UnifiedLinear, compiled_gelu_mlp_fp16,
@@ -59,6 +63,7 @@ use mlxcel_core::utils::{
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -1393,16 +1398,152 @@ impl CacheInterface for RotatingKVCache {
     }
 }
 
+/// The `gemma4` family tag and the tensor names Gemma 4's layers are stored
+/// under, as the scheduler's generic snapshot code reads them (issue #3324).
+pub(crate) const GEMMA4_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec = LayerStateSnapshotSpec {
+    family: "gemma4",
+    label: "Gemma 4",
+    encoding: LayerStateEncoding::Windowed {
+        standard: "standard",
+        rotating: "rotating",
+    },
+};
+
+/// Stack-local [`CacheInterface`] placeholder for a KV-shared layer whose
+/// scheduler-owned state is [`LayerState::Empty`]. KV-shared layers only read
+/// the RoPE offset from `shared_kv_store` and never write into a cache.
+#[derive(Default)]
+struct SharedKvCachePlaceholder {
+    offset: i32,
+}
+
+impl CacheInterface for SharedKvCachePlaceholder {
+    fn offset(&self) -> i32 {
+        self.offset
+    }
+
+    fn set_offset(&mut self, offset: i32) {
+        self.offset = offset;
+    }
+
+    fn update_and_fetch(
+        &mut self,
+        _keys: UniquePtr<MlxArray>,
+        _values: UniquePtr<MlxArray>,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        panic!("Gemma 4 KV-shared layer has no KV cache to update")
+    }
+}
+
+/// The per-layer cache a Gemma 4 forward runs over: the model-owned [`Cache`]
+/// (used by the pipeline stage and batched MTP target adapter) and the
+/// scheduler-owned [`LayerState`] of [`Gemma4Wrapper`] (issue #3324).
+pub(crate) trait Gemma4LayerCache {
+    /// The single-row cache surface, or `None` for a KV-shared `Empty` slot.
+    fn as_interface_opt(&mut self) -> Option<&mut dyn CacheInterface>;
+    /// Current token offset of this layer (0 for `Empty`).
+    fn layer_offset(&self) -> i32;
+    /// Record `offset` on a KV-shared layer when the backing cache tracks it
+    /// (a no-op on `LayerState::Empty`).
+    fn set_shared_offset(&mut self, offset: i32);
+    /// Offset if this layer holds storage of `layer_type` (`"full_attention"`
+    /// or `"sliding_attention"`).
+    fn offset_for_type(&self, layer_type: &str) -> Option<i32>;
+    /// Live-window length if this layer holds storage of `layer_type`.
+    fn live_len_for_type(&self, layer_type: &str) -> Option<i32>;
+    /// The sliding ring, `None` on a global or `Empty` layer.
+    fn as_rotating(&self) -> Option<&RotatingKVCache>;
+}
+
 /// Tensor-name and error-message vocabulary Gemma 4 hands to the shared
-/// serializers in [`crate::models::kv_snapshot`]. The two segment names are
-/// what Gemma 4 has always written, so restoring a snapshot taken by an
-/// earlier build still works.
+/// serializers in [`crate::models::kv_snapshot`]. Retained for test-only
+/// compatibility checks against the generic snapshot path.
+#[cfg(test)]
 const GEMMA4_KV_SNAPSHOT_NAMES: KvSnapshotNames =
     KvSnapshotNames::new("Gemma 4", "standard", "rotating");
 
 pub enum Cache {
     Standard(KVCache),
     Rotating(RotatingKVCache),
+}
+
+impl Gemma4LayerCache for Cache {
+    fn as_interface_opt(&mut self) -> Option<&mut dyn CacheInterface> {
+        Some(self.as_interface())
+    }
+
+    fn layer_offset(&self) -> i32 {
+        self.offset()
+    }
+
+    fn set_shared_offset(&mut self, offset: i32) {
+        self.as_interface().set_offset(offset);
+    }
+
+    fn offset_for_type(&self, layer_type: &str) -> Option<i32> {
+        match (layer_type, self) {
+            ("full_attention", Self::Standard(c)) => Some(c.offset),
+            ("sliding_attention", Self::Rotating(c)) => Some(c.offset),
+            _ => None,
+        }
+    }
+
+    fn live_len_for_type(&self, layer_type: &str) -> Option<i32> {
+        match (layer_type, self) {
+            ("full_attention", Self::Standard(c)) => Some(c.live_len()),
+            ("sliding_attention", Self::Rotating(c)) => Some(c.visible_len()),
+            _ => None,
+        }
+    }
+
+    fn as_rotating(&self) -> Option<&RotatingKVCache> {
+        match self {
+            Self::Rotating(c) => Some(c),
+            Self::Standard(_) => None,
+        }
+    }
+}
+
+impl Gemma4LayerCache for LayerState {
+    fn as_interface_opt(&mut self) -> Option<&mut dyn CacheInterface> {
+        match self {
+            LayerState::Kv(c) => Some(c),
+            LayerState::Rotating(c) => Some(c),
+            LayerState::Empty => None,
+            other => panic!(
+                "Gemma 4 forward over a {} layer: the layer state does not match layer_state_kinds()",
+                other.storage_name()
+            ),
+        }
+    }
+
+    fn layer_offset(&self) -> i32 {
+        self.offset()
+    }
+
+    fn set_shared_offset(&mut self, _offset: i32) {
+        // KV-shared layers carry `LayerState::Empty` and hold no offset state.
+    }
+
+    fn offset_for_type(&self, layer_type: &str) -> Option<i32> {
+        match (layer_type, self) {
+            ("full_attention", LayerState::Kv(c)) => Some(c.offset),
+            ("sliding_attention", LayerState::Rotating(c)) => Some(c.offset),
+            _ => None,
+        }
+    }
+
+    fn live_len_for_type(&self, layer_type: &str) -> Option<i32> {
+        match (layer_type, self) {
+            ("full_attention", LayerState::Kv(c)) => Some(c.live_len()),
+            ("sliding_attention", LayerState::Rotating(c)) => Some(c.visible_len()),
+            _ => None,
+        }
+    }
+
+    fn as_rotating(&self) -> Option<&RotatingKVCache> {
+        LayerState::as_rotating(self)
+    }
 }
 
 impl Cache {
@@ -1435,6 +1576,7 @@ impl Cache {
     /// keeps `keys` in both layouts it can hold.
     ///
     /// Used by: Gemma 4 [`Self::truncate_to`].
+    #[cfg(test)]
     pub(crate) fn is_populated(&self) -> bool {
         match self {
             Self::Standard(cache) => !cache.snapshot_parts().holds_no_rows(),
@@ -1442,6 +1584,7 @@ impl Cache {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot_into(
         &self,
         snapshot: &mut ModelStateSnapshot,
@@ -1457,6 +1600,7 @@ impl Cache {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn restore_from(
         &mut self,
         snapshot: &ModelStateSnapshot,
@@ -1472,61 +1616,14 @@ impl Cache {
         }
     }
 
-    /// Restore this layer from a ring checkpoint and its donor (issue #3255):
-    /// a sliding layer from the checkpoint's ring, a full-attention layer
-    /// from the donor cut back to `target` tokens.
-    ///
-    /// Used by: Gemma 4 `restore_sequence_state_from_checkpoint`.
-    pub(crate) fn restore_from_ring_checkpoint(
-        &mut self,
-        checkpoint: &ModelStateSnapshot,
-        donor: &ModelStateSnapshot,
-        prefix: &str,
-        target: i32,
-    ) -> Result<(), String> {
-        match self {
-            Self::Standard(cache) => kv_ring_checkpoint::restore_standard_from_donor(
-                cache,
-                donor,
-                prefix,
-                target,
-                GEMMA4_KV_SNAPSHOT_NAMES,
-            ),
-            Self::Rotating(cache) => kv_ring_checkpoint::restore_rotating_from_checkpoint(
-                cache,
-                checkpoint,
-                donor,
-                prefix,
-                target,
-                GEMMA4_KV_SNAPSHOT_NAMES,
-            ),
-        }
-    }
-
     /// Whether the layer state stored under `prefix` can be restored covering
     /// only its first `target_len` tokens (issue #1145).
-    ///
-    /// Answers from the snapshot's own scalars rather than from a live cache,
-    /// because the prompt-cache store has to decide before it allocates a
-    /// sequence. A prefix with no stored tensors is vacuously truncatable: the
-    /// layer captured nothing, so `restore_from` leaves a fresh cache and
-    /// there is no tail to drop.
-    ///
-    /// Full-attention layers keep every token at its own slot and truncate
-    /// unconditionally. Sliding layers defer to
-    /// [`mlxcel_core::cache::RotatingKVCacheSnapshotState::can_truncate_to`],
-    /// which is the load-bearing check: it holds only while the ring has not
-    /// wrapped.
-    ///
-    /// Used by: Gemma 4 `snapshot_truncatable_to`.
+    #[cfg(test)]
     pub(crate) fn snapshot_truncatable_to(
         snapshot: &ModelStateSnapshot,
         prefix: &str,
         target_len: i32,
     ) -> bool {
-        // Each helper is vacuously true when its own tensors are absent, so
-        // the conjunction reduces to whichever arm this layer stored, and
-        // stays true for a KV-shared layer that stored neither.
         kv_snapshot::rotating_truncatable_to(snapshot, prefix, target_len, GEMMA4_KV_SNAPSHOT_NAMES)
             && kv_snapshot::standard_truncatable_to(
                 snapshot,
@@ -1536,21 +1633,9 @@ impl Cache {
             )
     }
 
-    /// Drop everything past `target_len` tokens, leaving the cache in the
-    /// state it would have had if only the first `target_len` tokens had ever
-    /// been processed (issue #1145).
-    ///
-    /// Both arms rewind through the existing `trim` implementations, so this
-    /// inherits their semantics exactly: the physical buffer keeps its
-    /// capacity and the next update overwrites the rewound tail in place.
-    ///
-    /// Used by: Gemma 4 `restore_sequence_state_truncated`.
+    /// Drop everything past `target_len` tokens (test-only compatibility helper).
+    #[cfg(test)]
     pub(crate) fn truncate_to(&mut self, target_len: i32) -> Result<(), String> {
-        // A layer that stored nothing has nothing to drop. This is the
-        // KV-shared case: `snapshot_into` skipped it, `restore_from` left the
-        // cache fresh, and demanding `target_len <= offset` here would fail
-        // against an offset of 0 even though the restore is perfectly sound.
-        // Observed on gemma-4-e2b-it-4bit, whose layer 15 is KV-shared.
         if !self.is_populated() {
             return Ok(());
         }
@@ -1574,43 +1659,6 @@ impl Cache {
         match self {
             Self::Standard(cache) => cache.trim(n),
             Self::Rotating(cache) => cache.trim(n),
-        }
-    }
-
-    /// Whether this cache can roll back a **scattered** accept set right now.
-    ///
-    /// The tree counterpart of the implicit "trim always works" that
-    /// [`Self::trim_speculative`] rests on. It does not always work here: the
-    /// rotating variant needs its ring unwrapped, so the answer is a function
-    /// of state rather than of type, and a caller must ask each round before
-    /// it appends a verify block (issue #1204).
-    ///
-    /// Used by: Gemma 4 MTP tree rollback.
-    pub(crate) fn can_gather_speculative(&self) -> bool {
-        match self {
-            Self::Standard(cache) => cache.can_gather_within_tail(),
-            Self::Rotating(cache) => cache.can_gather_within_tail(),
-        }
-    }
-
-    /// Keep only the verify block's `kept` slots, compacting them in place.
-    ///
-    /// The tree analogue of [`Self::trim_speculative`]. A linear accept set is
-    /// a prefix of the block, so rolling it back is a tail trim; a tree's is a
-    /// path, so the survivors are scattered and have to be selected and closed
-    /// up. `kept` are offsets within the block, which is exactly the node
-    /// index of each accepted node because the block is appended in the tree's
-    /// topological order.
-    ///
-    /// Used by: Gemma 4 MTP tree rollback.
-    pub(crate) fn gather_speculative(
-        &mut self,
-        block_size: i32,
-        kept: &[i32],
-    ) -> Result<(), String> {
-        match self {
-            Self::Standard(cache) => cache.gather_within_tail(block_size, kept),
-            Self::Rotating(cache) => cache.gather_within_tail(block_size, kept),
         }
     }
 
@@ -3717,11 +3765,11 @@ impl Gemma4TextModel {
             .any(|layer| layer.self_attn.mtp_row_verify)
     }
 
-    pub fn forward(
+    pub(crate) fn forward<C: Gemma4LayerCache>(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        caches: &mut [Cache],
+        caches: &mut [C],
         mask: Option<&MlxArray>,
         per_layer_inputs: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
@@ -3787,11 +3835,11 @@ impl Gemma4TextModel {
     /// except the two `*_last_*` prefill entries) leaves the forward
     /// byte-identical to before.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_with_speculative_sinks(
+    pub(crate) fn forward_with_speculative_sinks<C: Gemma4LayerCache>(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        caches: &mut [Cache],
+        caches: &mut [C],
         mask: Option<&MlxArray>,
         per_layer_inputs: Option<&MlxArray>,
         capture_layer_ids: Option<&[usize]>,
@@ -4215,7 +4263,11 @@ impl Gemma4TextModel {
         let mut tail_trimmed = false;
 
         for (i, layer) in self.layers.iter().enumerate() {
-            let cache = caches[i].as_interface();
+            let mut shared_placeholder = SharedKvCachePlaceholder::default();
+            let cache: &mut dyn CacheInterface = match caches[i].as_interface_opt() {
+                Some(cache) => cache,
+                None => &mut shared_placeholder,
+            };
 
             // Commit the #2410 tail trim here, before any of the layer's
             // inputs are derived: from this layer on every remaining layer
@@ -4632,20 +4684,17 @@ pub(crate) fn build_divergent_verify_mask(
 /// sliding-only synthetic fixture has no `full_attention` cache, for which
 /// [`first_cache_offset`] would return a spurious `0`). Layer 0 is never a
 /// KV-shared placeholder, so its cache carries the real offset.
-pub(crate) fn first_present_cache_offset(caches: &[Cache]) -> i32 {
-    match caches.first() {
-        Some(Cache::Standard(c)) => c.offset,
-        Some(Cache::Rotating(c)) => c.offset,
-        None => 0,
-    }
+pub(crate) fn first_present_cache_offset<C: Gemma4LayerCache>(caches: &[C]) -> i32 {
+    caches
+        .first()
+        .map(Gemma4LayerCache::layer_offset)
+        .unwrap_or(0)
 }
 
-pub(crate) fn first_cache_offset(caches: &mut [Cache], layer_type: &str) -> i32 {
-    for cache in caches.iter_mut() {
-        match (layer_type, cache) {
-            ("full_attention", Cache::Standard(c)) => return c.offset,
-            ("sliding_attention", Cache::Rotating(c)) => return c.offset,
-            _ => {}
+pub(crate) fn first_cache_offset<C: Gemma4LayerCache>(caches: &[C], layer_type: &str) -> i32 {
+    for cache in caches {
+        if let Some(offset) = cache.offset_for_type(layer_type) {
+            return offset;
         }
     }
     0
@@ -4688,12 +4737,10 @@ pub(crate) fn first_cache_offset(caches: &mut [Cache], layer_type: &str) -> i32 
 ///
 /// Used by: Gemma 4 (`Gemma4TextModel::forward_with_speculative_sinks` and the
 /// pipeline-parallel `Gemma4StageModel::execute_hidden` prefill masks).
-pub(crate) fn first_cache_live_len(caches: &[Cache], layer_type: &str) -> i32 {
+pub(crate) fn first_cache_live_len<C: Gemma4LayerCache>(caches: &[C], layer_type: &str) -> i32 {
     for cache in caches {
-        match (layer_type, cache) {
-            ("full_attention", Cache::Standard(c)) => return c.live_len(),
-            ("sliding_attention", Cache::Rotating(c)) => return c.visible_len(),
-            _ => {}
+        if let Some(live_len) = cache.live_len_for_type(layer_type) {
+            return live_len;
         }
     }
     0
@@ -4702,12 +4749,12 @@ pub(crate) fn first_cache_live_len(caches: &[Cache], layer_type: &str) -> i32 {
 /// [`mlxcel_core::window_sdpa::sliding_caches_kv_dtype`] over this model's
 /// sliding (`Rotating`) caches. Used by: `sliding_prefill_plans_native`
 /// (issue #2621).
-pub(crate) fn sliding_caches_kv_dtype(caches: &[Cache], activation_dtype: i32) -> Option<i32> {
+pub(crate) fn sliding_caches_kv_dtype<C: Gemma4LayerCache>(
+    caches: &[C],
+    activation_dtype: i32,
+) -> Option<i32> {
     mlxcel_core::window_sdpa::sliding_caches_kv_dtype(
-        caches.iter().filter_map(|cache| match cache {
-            Cache::Rotating(c) => Some(c),
-            Cache::Standard(_) => None,
-        }),
+        caches.iter().filter_map(Gemma4LayerCache::as_rotating),
         activation_dtype,
     )
 }
@@ -4761,10 +4808,10 @@ const DENSE_PREFILL_MASK_MAX_TOKENS: i32 = 4096;
 /// the plan says legacy and the mask is built once per forward rather than
 /// once per sliding layer. Sliding caches that disagree (Boundary-V keeps the
 /// outer layers at FP16) also plan legacy.
-fn sliding_prefill_plans_native(
+fn sliding_prefill_plans_native<C: Gemma4LayerCache>(
     sliding_attn: Option<&Attention>,
     h: &MlxArray,
-    caches: &[Cache],
+    caches: &[C],
     l: i32,
     sliding_live_len: i32,
     window: i32,
@@ -4825,10 +4872,10 @@ fn sliding_prefill_plans_native(
 ///
 /// Used by: `Gemma4TextModel::forward_with_speculative_sinks`,
 /// `Gemma4StageModel::execute_hidden`.
-fn text_prefill_masks(
+fn text_prefill_masks<C: Gemma4LayerCache>(
     sliding_attn: Option<&Attention>,
     h: &MlxArray,
-    caches: &[Cache],
+    caches: &[C],
     l: i32,
     window: i32,
 ) -> (Option<UniquePtr<MlxArray>>, Option<UniquePtr<MlxArray>>) {
@@ -5140,11 +5187,11 @@ impl Gemma4Model {
         })
     }
 
-    fn forward_with_caches_and_embeddings(
+    fn forward_with_caches_and_embeddings<C: Gemma4LayerCache>(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        caches: &mut [Cache],
+        caches: &mut [C],
         mask: Option<&MlxArray>,
         per_layer_inputs: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
@@ -5171,11 +5218,11 @@ impl Gemma4Model {
     /// On a KV-shared checkpoint the text forward also trims its shared tail
     /// to `last_pos` (issue #2410), so the returned hidden state may hold that
     /// one row instead of the whole prompt.
-    fn forward_last_with_caches_and_embeddings(
+    fn forward_last_with_caches_and_embeddings<C: Gemma4LayerCache>(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        caches: &mut [Cache],
+        caches: &mut [C],
         mask: Option<&MlxArray>,
         per_layer_inputs: Option<&MlxArray>,
         last_pos: usize,
@@ -5216,11 +5263,11 @@ impl Gemma4Model {
 
     /// [`Self::forward_unified_with_caches_and_embeddings`] variant that
     /// projects only the `last_pos` hidden row through the LM head.
-    fn forward_unified_last_with_caches_and_embeddings(
+    fn forward_unified_last_with_caches_and_embeddings<C: Gemma4LayerCache>(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        caches: &mut [Cache],
+        caches: &mut [C],
         mask: Option<&MlxArray>,
         per_layer_inputs: Option<&MlxArray>,
         bidirectional_block_ids: Option<&MlxArray>,
@@ -5253,11 +5300,11 @@ impl Gemma4Model {
     /// except it forwards `bidirectional_block_ids` (per-position image/video
     /// span ids; `None` for fully-causal prefill) into the text model so a
     /// vision span attends bidirectionally within itself during prefill.
-    fn forward_unified_with_caches_and_embeddings(
+    fn forward_unified_with_caches_and_embeddings<C: Gemma4LayerCache>(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        caches: &mut [Cache],
+        caches: &mut [C],
         mask: Option<&MlxArray>,
         per_layer_inputs: Option<&MlxArray>,
         bidirectional_block_ids: Option<&MlxArray>,
@@ -5293,11 +5340,11 @@ impl Gemma4Model {
     ///
     /// Used by: [`Gemma4Wrapper::forward_with_speculative_sinks`].
     #[allow(clippy::too_many_arguments)]
-    fn forward_with_caches_and_speculative_sinks(
+    fn forward_with_caches_and_speculative_sinks<C: Gemma4LayerCache>(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        caches: &mut [Cache],
+        caches: &mut [C],
         mask: Option<&MlxArray>,
         per_layer_inputs: Option<&MlxArray>,
         capture_layer_ids: Option<&[usize]>,
@@ -5339,10 +5386,10 @@ impl Gemma4Model {
     /// Prefill one chunk into `caches` and project only its last row through
     /// the LM head, the classic serving prefill shape. Shared by the B = 1 and
     /// batched MTP prefills on the row-wise geometries.
-    fn prefill_last_logits_with_sinks(
+    fn prefill_last_logits_with_sinks<C: Gemma4LayerCache>(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Cache],
+        caches: &mut [C],
         sinks: Option<&mut Gemma4SpeculativeSinks>,
     ) -> UniquePtr<MlxArray> {
         let hidden = self.text_model.forward_with_speculative_sinks(
@@ -5921,38 +5968,60 @@ impl Gemma4StageModel {
     }
 }
 
-/// Wrapper for [`Gemma4Model`] that implements [`LanguageModel`] with
-/// per-`SequenceId` cache isolation so the server scheduler can run
-/// mixed-length batches correctly.
+/// Wrapper for [`Gemma4Model`] implementing [`LanguageModel`].
 ///
-/// Gemma 4's `Cache` enum (`KVCache | RotatingKVCache`) is a sliding-
-/// window-aware cache that the model owns internally — it cannot be
-/// wired to scheduler-managed `&mut [KVCache]` slices the way standard
-/// transformer text models can. Instead, the wrapper opts into the
-/// `SequenceStateBackend::ModelOwned` layout and stores a per-sequence
-/// `Vec<Cache>` keyed on [`SequenceId`] in [`ModelOwnedSequenceState`].
-/// `forward_with_sequence_id` resolves the right slot per row, and a
-/// fallback `internal` slot preserves the legacy single-row CLI / VLM-
-/// prefill path that does not plumb a `SequenceId`.
-///
-/// This mirrors the approach Gemma 3 (issue analogous, see `gemma3.rs`)
-/// already uses; that family has been running batched decode in
-/// production this way since its own enable-batching change. Gemma 4
-/// inherits the same correctness guarantees here.
+/// Gemma 4 is scheduler-owned (issue #3324, ADR 0010): a sequence's sliding,
+/// global and KV-shared (`LayerState::Empty`) slots are the [`LayerState`]
+/// vector its pool entry holds, built by [`LanguageModel::make_layer_state`]
+/// and handed to [`LanguageModel::forward_layer_state`]. The wrapper keeps
+/// only the id-less fallback slot a bare `forward` (CLI / benchmarks /
+/// offline MTP) runs on.
 pub struct Gemma4Wrapper {
     model: Gemma4Model,
-    sequence_state: ModelOwnedSequenceState<Cache>,
+    /// State of the id-less single-sequence run (a bare `forward`, offline
+    /// CLI MTP and benchmarks), which no pool entry backs.
+    fallback: RefCell<Vec<LayerState>>,
     kv_cache_layer_modes: KvCacheLayerModes,
 }
 
 impl Gemma4Wrapper {
     pub fn new(model: Gemma4Model) -> Self {
-        let caches = model.make_caches();
+        let kv_cache_layer_modes = KvCacheLayerModes::new();
+        let fallback = RefCell::new(Self::build_layer_state(&model, &kv_cache_layer_modes));
         Self {
             model,
-            sequence_state: ModelOwnedSequenceState::new(caches),
-            kv_cache_layer_modes: KvCacheLayerModes::new(),
+            fallback,
+            kv_cache_layer_modes,
         }
+    }
+
+    /// What layer `layer_idx` keeps: `None` for E-series KV-shared layers,
+    /// `Full` for full-attention layers, and `Sliding` for sliding layers.
+    fn layer_kind(config: &TextConfig, layer_idx: usize) -> LayerStateKind {
+        if config.is_kv_shared_layer(layer_idx) {
+            LayerStateKind::None
+        } else if config.layer_type(layer_idx) == "full_attention" {
+            LayerStateKind::Full
+        } else {
+            LayerStateKind::sliding(config.sliding_window as i32)
+        }
+    }
+
+    /// Fresh scheduler-owned state for every layer under `modes`.
+    fn build_layer_state(model: &Gemma4Model, modes: &KvCacheLayerModes) -> Vec<LayerState> {
+        let config = &model.text_model.config;
+        (0..model.text_model.layers.len())
+            .map(|layer_idx| {
+                let kind = Self::layer_kind(config, layer_idx);
+                let mode = match kind {
+                    LayerStateKind::Sliding { window } => {
+                        modes.rotating_mode_for_layer(layer_idx, window)
+                    }
+                    _ => modes.mode_for_layer(layer_idx),
+                };
+                LayerState::new(kind, mode)
+            })
+            .collect()
     }
 
     fn make_configured_caches(&self) -> Vec<Cache> {
@@ -5960,18 +6029,154 @@ impl Gemma4Wrapper {
             .make_caches_with_modes(&self.kv_cache_layer_modes)
     }
 
-    /// Reset the wrapper's fallback cache slot (the `internal` slot a
-    /// forward without a sequence id uses) to a fresh, empty set of caches.
-    /// Per-sequence cache slots in [`ModelOwnedSequenceState`] are
-    /// unaffected: the engine owns them and drops them via
-    /// `release_sequence_state_by_id`.
+    /// Run `f` over `state` when supplied (a scheduler sequence's pool state),
+    /// or over the wrapper's id-less fallback slot when `None`.
+    fn with_layer_state<R>(
+        &self,
+        state: Option<&mut [LayerState]>,
+        f: impl FnOnce(&mut [LayerState]) -> R,
+    ) -> R {
+        match state {
+            Some(state) => f(state),
+            None => f(&mut self.fallback.borrow_mut()),
+        }
+    }
+
+    /// A `KVCache`-slice entry reached with a scheduler sequence id. The
+    /// engine forwards a scheduler-owned sequence through
+    /// `forward_layer_state`, so this is a caller that bypassed the pool.
+    fn refuse_sequence_id(seq_id: SequenceId) -> ! {
+        panic!(
+            "Gemma 4 state is scheduler-owned: sequence {seq_id} must be forwarded through \
+             forward_layer_state with its pool layer state"
+        )
+    }
+
+    /// Reset the wrapper's fallback cache slot (the id-less slot a bare
+    /// `forward` uses) to a fresh, empty set of layer states.
     ///
     /// Used by: `set_kv_cache_layer_modes` (rebuild under the new modes) and
     /// `reset_runtime_state` (bare single-row runs outside an engine
     /// sequence).
     pub fn reset_caches(&self) {
-        self.sequence_state
-            .replace_internal(self.make_configured_caches());
+        *self.fallback.borrow_mut() =
+            Self::build_layer_state(&self.model, &self.kv_cache_layer_modes);
+    }
+
+    /// Forward one scheduler-owned row with optional VLM `per_layer_inputs`
+    /// and Unified `bidirectional_block_ids`.
+    fn forward_layer_state_row(
+        &self,
+        input_ids: &MlxArray,
+        request: &LayerStateForward<'_>,
+        state: &mut [LayerState],
+        per_layer_inputs: Option<&MlxArray>,
+        bidirectional_block_ids: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        match (bidirectional_block_ids, request.last_pos) {
+            (Some(block_ids), Some(last_pos)) => {
+                self.model.forward_unified_last_with_caches_and_embeddings(
+                    input_ids,
+                    request.input_embeddings,
+                    state,
+                    request.mask,
+                    per_layer_inputs,
+                    Some(block_ids),
+                    last_pos,
+                )
+            }
+            (Some(block_ids), None) => self.model.forward_unified_with_caches_and_embeddings(
+                input_ids,
+                request.input_embeddings,
+                state,
+                request.mask,
+                per_layer_inputs,
+                Some(block_ids),
+            ),
+            (None, Some(last_pos)) => self.model.forward_last_with_caches_and_embeddings(
+                input_ids,
+                request.input_embeddings,
+                state,
+                request.mask,
+                per_layer_inputs,
+                last_pos,
+            ),
+            (None, None) => self.model.forward_with_caches_and_embeddings(
+                input_ids,
+                request.input_embeddings,
+                state,
+                request.mask,
+                per_layer_inputs,
+            ),
+        }
+    }
+
+    /// Scheduler-owned forward with optional VLM side inputs
+    /// (`per_layer_inputs` and Unified `bidirectional_block_ids`).
+    ///
+    /// Used by: `Gemma4Wrapper::forward_layer_state`,
+    /// `Gemma4VLModel::forward_layer_state`, and
+    /// `Gemma4UnifiedModel::forward_layer_state`.
+    pub(crate) fn forward_layer_state_with_vlm_inputs(
+        &self,
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+        per_layer_inputs: Option<&MlxArray>,
+        bidirectional_block_ids: Option<&MlxArray>,
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        if shape.len() != 2 || shape[0] as usize != rows.len() {
+            return Err(format!(
+                "Gemma 4 forward: input shape {shape:?} does not match {} state rows",
+                rows.len()
+            ));
+        }
+        let n_layers = self.model.text_model.layers.len();
+        if let Some(row) = rows.iter().position(|row| row.len() != n_layers) {
+            return Err(format!(
+                "Gemma 4 forward: row {row} holds {} layers of state, the model has {n_layers}",
+                rows[row].len()
+            ));
+        }
+        if let [state] = rows {
+            return Ok(self.forward_layer_state_row(
+                request.input_ids,
+                request,
+                state,
+                per_layer_inputs,
+                bidirectional_block_ids,
+            ));
+        }
+        if shape[1] != 1 || request.mask.is_some() {
+            if request.input_embeddings.is_some()
+                || request.last_pos.is_some()
+                || per_layer_inputs.is_some()
+                || bidirectional_block_ids.is_some()
+            {
+                return Err(
+                    "Gemma 4 forward: a multi-row batch takes token ids and returns every position"
+                        .to_string(),
+                );
+            }
+            let mut result: Option<UniquePtr<MlxArray>> = None;
+            for (row_idx, state) in rows.iter_mut().enumerate() {
+                let input = mlxcel_core::slice(
+                    request.input_ids,
+                    &[row_idx as i32, 0],
+                    &[row_idx as i32 + 1, shape[1]],
+                );
+                let logits = self.forward_layer_state_row(&input, request, state, None, None);
+                result = Some(match result {
+                    Some(acc) => mlxcel_core::concatenate(&acc, &logits, 0),
+                    None => logits,
+                });
+            }
+            return result.ok_or_else(|| "Gemma 4 forward: empty batch".to_string());
+        }
+
+        Ok(self
+            .model
+            .forward_batched_decode_with_caches(request.input_ids, rows))
     }
 
     /// Row-wise exact verify (31B and 12B) is validated only
@@ -6237,15 +6442,10 @@ impl Gemma4Wrapper {
         }
     }
 
-    /// VLM-prefill / VLM-step path: forward with optional pre-merged
-    /// input embeddings and per-layer-inputs, routing to the per-
-    /// `SequenceId` cache slot when one is provided (the scheduler
-    /// allocates a `SequenceId` for every server-side VLM request) and
-    /// to the wrapper's fallback `internal` slot when `seq_id` is `None`
-    /// (CLI generate path / single-row tests).
+    /// Id-less VLM-prefill / VLM-step fallback path (CLI / single-row tests).
+    /// Scheduler sequences reach [`Self::forward_layer_state_with_vlm_inputs`].
     ///
-    /// Used by: [`crate::vision::Gemma4VLModel::forward_with_embeddings_and_sequence_id`]
-    /// for VLM prefill and decode.
+    /// Used by: [`crate::vision::Gemma4VLModel::forward_with_embeddings_and_sequence_id`].
     pub(crate) fn forward_with_inputs_and_sequence_id(
         &self,
         input_ids: &MlxArray,
@@ -6254,19 +6454,18 @@ impl Gemma4Wrapper {
         mask: Option<&MlxArray>,
         seq_id: Option<SequenceId>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_configured_caches(),
-            |sequence_caches| {
-                self.model.forward_with_caches_and_embeddings(
-                    input_ids,
-                    input_embeddings,
-                    sequence_caches,
-                    mask,
-                    per_layer_inputs,
-                )
-            },
-        )
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
+        self.with_layer_state(None, |sequence_caches| {
+            self.model.forward_with_caches_and_embeddings(
+                input_ids,
+                input_embeddings,
+                sequence_caches,
+                mask,
+                per_layer_inputs,
+            )
+        })
     }
 
     /// [`Self::forward_with_inputs_and_sequence_id`] variant that projects
@@ -6284,20 +6483,19 @@ impl Gemma4Wrapper {
         seq_id: Option<SequenceId>,
         last_pos: usize,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_configured_caches(),
-            |sequence_caches| {
-                self.model.forward_last_with_caches_and_embeddings(
-                    input_ids,
-                    input_embeddings,
-                    sequence_caches,
-                    mask,
-                    per_layer_inputs,
-                    last_pos,
-                )
-            },
-        )
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
+        self.with_layer_state(None, |sequence_caches| {
+            self.model.forward_last_with_caches_and_embeddings(
+                input_ids,
+                input_embeddings,
+                sequence_caches,
+                mask,
+                per_layer_inputs,
+                last_pos,
+            )
+        })
     }
 
     /// [`Self::forward_unified_with_inputs_and_sequence_id`] variant that
@@ -6314,32 +6512,27 @@ impl Gemma4Wrapper {
         bidirectional_block_ids: Option<&MlxArray>,
         last_pos: usize,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_configured_caches(),
-            |sequence_caches| {
-                self.model.forward_unified_last_with_caches_and_embeddings(
-                    input_ids,
-                    input_embeddings,
-                    sequence_caches,
-                    mask,
-                    per_layer_inputs,
-                    bidirectional_block_ids,
-                    last_pos,
-                )
-            },
-        )
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
+        self.with_layer_state(None, |sequence_caches| {
+            self.model.forward_unified_last_with_caches_and_embeddings(
+                input_ids,
+                input_embeddings,
+                sequence_caches,
+                mask,
+                per_layer_inputs,
+                bidirectional_block_ids,
+                last_pos,
+            )
+        })
     }
 
-    /// Gemma 4 Unified VLM-prefill / step forward.
+    /// Gemma 4 Unified VLM-prefill / step fallback forward (id-less CLI /
+    /// single-row tests). Scheduler sequences reach
+    /// [`Self::forward_layer_state_with_vlm_inputs`].
     ///
-    /// Mirrors [`Self::forward_with_inputs_and_sequence_id`] but additionally
-    /// forwards `bidirectional_block_ids` so image/video token spans attend
-    /// bidirectionally within themselves during prefill (the `gemma4_unified`
-    /// `use_bidirectional_attention == "vision"` behaviour). `None` block ids
-    /// (audio present, decode, or a non-vision prompt) keep the standard
-    /// causal/windowed masks. Used by
-    /// [`crate::vision::Gemma4UnifiedModel::forward_with_embeddings_and_sequence_id`].
+    /// Used by: [`crate::vision::Gemma4UnifiedModel::forward_with_embeddings_and_sequence_id`].
     pub(crate) fn forward_unified_with_inputs_and_sequence_id(
         &self,
         input_ids: &MlxArray,
@@ -6349,20 +6542,19 @@ impl Gemma4Wrapper {
         seq_id: Option<SequenceId>,
         bidirectional_block_ids: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_configured_caches(),
-            |sequence_caches| {
-                self.model.forward_unified_with_caches_and_embeddings(
-                    input_ids,
-                    input_embeddings,
-                    sequence_caches,
-                    mask,
-                    per_layer_inputs,
-                    bidirectional_block_ids,
-                )
-            },
-        )
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
+        self.with_layer_state(None, |sequence_caches| {
+            self.model.forward_unified_with_caches_and_embeddings(
+                input_ids,
+                input_embeddings,
+                sequence_caches,
+                mask,
+                per_layer_inputs,
+                bidirectional_block_ids,
+            )
+        })
     }
 
     /// Read-only access to the wrapped text config (for the Gemma 4 Unified
@@ -6391,51 +6583,48 @@ impl Gemma4Wrapper {
     }
 
     /// Read the current absolute KV-cache offset for the requested
-    /// attention-layer family in a model-owned speculative cache slot.
+    /// attention-layer family in `state` (or the id-less fallback slot when
+    /// `None`).
     ///
     /// Used by: `Gemma4MtpTargetAdapter` to rebind the assistant drafter
     /// with the same post-rollback absolute offset that upstream exposes
     /// as `prompt_cache[0].offset`.
     pub(crate) fn speculative_cache_offset(
         &self,
-        seq_id: Option<SequenceId>,
+        state: Option<&mut [LayerState]>,
         layer_type: &str,
     ) -> i32 {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_configured_caches(),
-            |sequence_caches| first_cache_offset(sequence_caches, layer_type),
-        )
+        self.with_layer_state(state, |sequence_caches| {
+            first_cache_offset(sequence_caches, layer_type)
+        })
     }
 
     /// Enable buffered rotating caches for a Gemma 4 MTP B=1 target slot.
     ///
     /// Mirrors upstream mlx-vlm's `BufferedRotatingKVCache` conversion after
-    /// prompt prefill: full-attention caches are left unchanged, while
-    /// sliding-attention caches keep a small temporary prefix buffer so MTP
-    /// verify bursts can be rolled back without destructive ring wrap.
+    /// prompt prefill: full-attention and KV-shared layers are left unchanged,
+    /// while sliding-attention caches keep a small temporary prefix buffer so
+    /// MTP verify bursts can be rolled back without destructive ring wrap.
     ///
     /// Used by: `Gemma4MtpTargetAdapter::prefill_and_seed`.
     pub(crate) fn enable_mtp_rotating_cache_buffer(
         &self,
-        seq_id: Option<SequenceId>,
+        state: Option<&mut [LayerState]>,
         buffer_size: i32,
     ) {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_configured_caches(),
-            |sequence_caches| {
-                for cache in sequence_caches.iter_mut() {
-                    if let Err(error) = cache.enable_mtp_rotating_buffer(buffer_size) {
-                        tracing::warn!(
-                            error,
-                            buffer_size,
-                            "Gemma4 MTP could not enable rotating-cache rollback buffer"
-                        );
-                    }
+        self.with_layer_state(state, |sequence_caches| {
+            for layer in sequence_caches.iter_mut() {
+                if let LayerState::Rotating(cache) = layer
+                    && let Err(error) = cache.enable_speculative_buffer(buffer_size)
+                {
+                    tracing::warn!(
+                        error,
+                        buffer_size,
+                        "Gemma4 MTP could not enable rotating-cache rollback buffer"
+                    );
                 }
-            },
-        );
+            }
+        });
     }
 
     /// Returns the text model's hidden size (embedding dimension).
@@ -6450,27 +6639,10 @@ impl Gemma4Wrapper {
 
     /// Sink-aware forward used by the Gemma 4 MTP target path.
     ///
-    /// Mirrors [`Self::forward_with_inputs_and_sequence_id`] but additionally
-    /// captures the LAST decoder hidden state (or per-layer hidden states
-    /// matching `capture_layer_ids`) and / or the shared K/V slabs (last
-    /// full-attention + last sliding-attention) into the caller-provided
-    /// [`Gemma4SpeculativeSinks`]. Resolves to the per-`SequenceId` cache
-    /// slot via [`ModelOwnedSequenceState::with_or_create_sequence_state`]
-    /// — the same isolation the rest of Gemma 4 already uses for batched
-    /// decode, so the speculative loop does not need to
-    /// allocate a side cache.
+    /// Runs against the caller-borrowed scheduler-owned `state` when `Some`,
+    /// or the wrapper's id-less fallback slot when `None`.
     ///
-    /// When `sinks` is `None` and `capture_layer_ids` is `None`, this is
-    /// behaviorally equivalent to the non-sink wrapper path: logits with
-    /// optional final-logit softcap, zero allocation overhead beyond the
-    /// `Option`s.
-    ///
-    /// Used by: future `Gemma4AssistantDraftModel` consumer and
-    /// `MtpGenerator`.
-    ///
-    /// `per_row_valid_end` (issue #163) is forwarded to the inner text model's
-    /// batched-verify tail exclusion; the seq-id path is single-row so its only
-    /// callers pass `None`.
+    /// Used by: `Gemma4MtpTargetAdapter` and `MtpGenerator`.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_with_speculative_sinks(
         &self,
@@ -6478,28 +6650,24 @@ impl Gemma4Wrapper {
         input_embeddings: Option<&MlxArray>,
         per_layer_inputs: Option<&MlxArray>,
         mask: Option<&MlxArray>,
-        seq_id: Option<SequenceId>,
+        state: Option<&mut [LayerState]>,
         capture_layer_ids: Option<&[usize]>,
         sinks: Option<&mut Gemma4SpeculativeSinks>,
         per_row_valid_end: Option<&[i32]>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_configured_caches(),
-            |sequence_caches| {
-                self.model.forward_with_caches_and_speculative_sinks(
-                    input_ids,
-                    input_embeddings,
-                    sequence_caches,
-                    mask,
-                    per_layer_inputs,
-                    capture_layer_ids,
-                    sinks,
-                    None,
-                    per_row_valid_end,
-                )
-            },
-        )
+        self.with_layer_state(state, |sequence_caches| {
+            self.model.forward_with_caches_and_speculative_sinks(
+                input_ids,
+                input_embeddings,
+                sequence_caches,
+                mask,
+                per_layer_inputs,
+                capture_layer_ids,
+                sinks,
+                None,
+                per_row_valid_end,
+            )
+        })
     }
 
     /// Prefill one scheduler-sized chunk and project only its last row, exactly
@@ -6508,17 +6676,13 @@ impl Gemma4Wrapper {
     pub(crate) fn prefill_mtp_chunk(
         &self,
         input_ids: &MlxArray,
-        seq_id: Option<SequenceId>,
+        state: Option<&mut [LayerState]>,
         sinks: Option<&mut Gemma4SpeculativeSinks>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_configured_caches(),
-            |caches| {
-                self.model
-                    .prefill_last_logits_with_sinks(input_ids, caches, sinks)
-            },
-        )
+        self.with_layer_state(state, |caches| {
+            self.model
+                .prefill_last_logits_with_sinks(input_ids, caches, sinks)
+        })
     }
 
     /// [`Self::prefill_mtp_chunk`] against a caller-owned cache vector.
@@ -6562,8 +6726,7 @@ impl Gemma4Wrapper {
     /// vector (batched MTP dispatch).
     ///
     /// Unlike [`Self::forward_with_speculative_sinks`], this variant does
-    /// NOT resolve the cache through [`ModelOwnedSequenceState`] /
-    /// `SequenceId`. The batched MTP target adapter
+    /// NOT borrow scheduler-owned layer state. The batched MTP target adapter
     /// ([`crate::models::gemma4_mtp_target::Gemma4MtpBatchedTargetAdapter`])
     /// owns a single `Vec<Cache>` whose every per-layer cache carries a
     /// leading batch dim `B` and drives all `B` rows through one forward
@@ -6620,12 +6783,8 @@ impl Gemma4Wrapper {
     /// the round loop, which would leave two sources for one fact.
     ///
     /// Used by: `Gemma4MtpTargetAdapter::verify_forward_tree`.
-    pub(crate) fn sequence_kv_offset(&self, seq_id: Option<SequenceId>) -> i32 {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_configured_caches(),
-            |caches| first_present_cache_offset(caches),
-        )
+    pub(crate) fn sequence_kv_offset(&self, state: Option<&mut [LayerState]>) -> i32 {
+        self.with_layer_state(state, |caches| first_present_cache_offset(caches))
     }
 
     /// Normalize a pre-norm hidden state before handing it to the MTP
@@ -6689,7 +6848,7 @@ impl Gemma4Wrapper {
     /// Used by: future `MtpGenerator` Gemma 4 verify loop.
     pub fn rollback_speculative_cache(
         &self,
-        seq_id: Option<SequenceId>,
+        state: Option<&mut [LayerState]>,
         accepted: &[i32],
         block_size: i32,
     ) -> Result<(), String> {
@@ -6721,21 +6880,43 @@ impl Gemma4Wrapper {
         // valid_ends[i] = accepted[i] + 1
         let valid_ends: Vec<i32> = accepted.iter().map(|a| a + 1).collect();
 
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_configured_caches(),
-            |sequence_caches| -> Result<(), String> {
-                for cache in sequence_caches.iter_mut() {
-                    if trim > 0 {
-                        cache.trim_speculative(trim);
-                    }
-                    if is_batch && max_a > 0 {
-                        cache.zero_partial_accept_tail(&valid_ends, block_size)?;
+        self.with_layer_state(state, |sequence_caches| -> Result<(), String> {
+            for layer in sequence_caches.iter_mut() {
+                if trim > 0 {
+                    match layer {
+                        LayerState::Kv(cache) => {
+                            cache.trim(trim);
+                        }
+                        LayerState::Rotating(cache) => {
+                            cache.trim(trim);
+                        }
+                        LayerState::Empty => {}
+                        other => {
+                            return Err(format!(
+                                "rollback_speculative_cache: unexpected {} layer",
+                                other.storage_name()
+                            ));
+                        }
                     }
                 }
-                Ok(())
-            },
-        )
+                if is_batch
+                    && max_a > 0
+                    && let LayerState::Rotating(cache) = layer
+                {
+                    let mut tmp = Cache::Rotating(std::mem::replace(
+                        cache,
+                        RotatingKVCache::new(cache.max_size),
+                    ));
+                    let res = tmp.zero_partial_accept_tail(&valid_ends, block_size);
+                    let Cache::Rotating(restored) = tmp else {
+                        unreachable!()
+                    };
+                    *cache = restored;
+                    res?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Whether every cache of this sequence can roll back a scattered accept
@@ -6748,41 +6929,24 @@ impl Gemma4Wrapper {
     /// rollback would keep the wrong entries rather than fail (issue #1204).
     ///
     /// Used by: [`crate::models::gemma4_mtp_target::Gemma4MtpTargetAdapter`].
-    pub fn can_gather_speculative_cache(&self, seq_id: Option<SequenceId>) -> bool {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_configured_caches(),
-            |sequence_caches| {
-                sequence_caches
-                    .iter()
-                    .all(|cache| cache.can_gather_speculative())
-            },
-        )
+    pub fn can_gather_speculative_cache(&self, state: Option<&mut [LayerState]>) -> bool {
+        self.with_layer_state(state, |sequence_caches| {
+            sequence_caches.iter().all(|layer| match layer {
+                LayerState::Kv(cache) => cache.can_gather_within_tail(),
+                LayerState::Rotating(cache) => cache.can_gather_within_tail(),
+                LayerState::Empty => true,
+                _ => false,
+            })
+        })
     }
 
     /// Keep only the verify block slots named by `kept`, on every cache of
     /// this sequence.
     ///
-    /// The tree counterpart of [`Self::rollback_speculative_cache`]. That one
-    /// takes an accept count and trims `block_size - (max(accepted) + 1)` from
-    /// the tail, which is correct exactly when the accept set is a prefix.
-    /// This one takes the accepted path's node indices, which are also the
-    /// block offsets because the verify block is appended in the tree's
-    /// topological order.
-    ///
-    /// A linear tree gives `kept == [0, 1, ..., accepted]`, and the two agree
-    /// there by construction: `KVCache::gather_within_tail` on a prefix is
-    /// asserted equal to `trim`.
-    ///
-    /// There is no per-row tail-zero here because there is no batched tree
-    /// path yet. Adding one has to revisit this: a per-row *path* is not a
-    /// per-row count, so the rows cannot share one global trim the way
-    /// `rollback_speculative_cache` lets them.
-    ///
     /// Used by: [`crate::models::gemma4_mtp_target::Gemma4MtpTargetAdapter`].
     pub fn gather_speculative_cache(
         &self,
-        seq_id: Option<SequenceId>,
+        state: Option<&mut [LayerState]>,
         block_size: i32,
         kept: &[i32],
     ) -> Result<(), String> {
@@ -6791,16 +6955,22 @@ impl Gemma4Wrapper {
                 "gather_speculative_cache: block_size must be positive (got {block_size})"
             ));
         }
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_configured_caches(),
-            |sequence_caches| -> Result<(), String> {
-                for cache in sequence_caches.iter_mut() {
-                    cache.gather_speculative(block_size, kept)?;
+        self.with_layer_state(state, |sequence_caches| -> Result<(), String> {
+            for layer in sequence_caches.iter_mut() {
+                match layer {
+                    LayerState::Kv(cache) => cache.gather_within_tail(block_size, kept)?,
+                    LayerState::Rotating(cache) => cache.gather_within_tail(block_size, kept)?,
+                    LayerState::Empty => {}
+                    other => {
+                        return Err(format!(
+                            "gather_speculative_cache: unexpected {} layer",
+                            other.storage_name()
+                        ));
+                    }
                 }
-                Ok(())
-            },
-        )
+            }
+            Ok(())
+        })
     }
 
     /// Per-row tail-zero rollback against a **caller-owned** `[B, ...]`
@@ -6810,7 +6980,7 @@ impl Gemma4Wrapper {
     /// [`Self::rollback_speculative_cache`], but operates on an explicit
     /// `&mut [Cache]` instead of resolving through the per-`SequenceId`
     /// slot. The batched MTP adapter owns its `[B, ...]` caches directly,
-    /// so it bypasses [`ModelOwnedSequenceState`].
+    /// so it bypasses the pool's per-sequence layer state.
     ///
     /// `accepted` is the per-row accept slice from the batched
     /// speculative walk (length `B`). The global trim amount is
@@ -6970,19 +7140,18 @@ impl LanguageModel for Gemma4Wrapper {
         _caches: &mut [KVCache],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_configured_caches(),
-            |sequence_caches| {
-                self.model.forward_with_caches_and_embeddings(
-                    input_ids,
-                    None,
-                    sequence_caches,
-                    mask,
-                    None,
-                )
-            },
-        )
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
+        self.with_layer_state(None, |sequence_caches| {
+            self.model.forward_with_caches_and_embeddings(
+                input_ids,
+                None,
+                sequence_caches,
+                mask,
+                None,
+            )
+        })
     }
 
     fn forward_batched(
@@ -6994,15 +7163,15 @@ impl LanguageModel for Gemma4Wrapper {
         match batch_caches.len() {
             0 => mlxcel_core::zeros(&[0, 1, 1], mlxcel_core::dtype::FLOAT32),
             1 => self.forward(input_ids, batch_caches[0], None),
-            // Anonymous rows cannot select independent model-owned cache
-            // stacks: the historical trait fallback advances the one legacy
-            // internal stack serially. Preserve that compatibility contract;
-            // callers needing independent rows must use ids, as the scheduler
-            // does through the native serving route below.
+            // Anonymous rows cannot select independent scheduler-owned state:
+            // advance the single fallback slot serially.
             _ => forward_gemma4_rows(self, input_ids, None, batch_caches, None),
         }
     }
 
+    /// Scheduler rows carry their state through `forward_layer_state`. A
+    /// caller supplying sequence ids on the `KVCache`-slice entry bypassed
+    /// the pool and is refused. Without ids the serial fallback forward stays.
     fn forward_batched_with_ids(
         &self,
         input_ids: &MlxArray,
@@ -7010,38 +7179,10 @@ impl LanguageModel for Gemma4Wrapper {
         batch_caches: &mut [&mut [KVCache]],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let batch = batch_caches.len();
-        if batch == 0 {
-            return mlxcel_core::zeros(&[0, 1, 1], mlxcel_core::dtype::FLOAT32);
+        if let Some(&seq_id) = seq_ids.and_then(|ids| ids.first()) {
+            Self::refuse_sequence_id(seq_id);
         }
-        if batch == 1 {
-            return self.forward_with_sequence_id(
-                input_ids,
-                seq_ids.and_then(|ids| ids.first().copied()),
-                batch_caches[0],
-                mask,
-            );
-        }
-
-        let shape = mlxcel_core::array_shape(input_ids);
-        let Some(seq_ids) = seq_ids else {
-            return self.forward_batched(input_ids, batch_caches, mask);
-        };
-        if shape.len() != 2 || shape[0] as usize != batch || shape[1] != 1 || mask.is_some() {
-            return forward_gemma4_rows(self, input_ids, Some(seq_ids), batch_caches, mask);
-        }
-        assert_eq!(
-            seq_ids.len(),
-            batch,
-            "Gemma 4 batched decode needs one sequence id per row"
-        );
-
-        self.sequence_state
-            .with_batched_sequence_states(seq_ids, |sequence_caches| {
-                self.model
-                    .forward_batched_decode_with_caches(input_ids, sequence_caches)
-            })
-            .expect("Gemma 4 batched decode needs prepared sequence-local cache state")
+        self.forward_batched(input_ids, batch_caches, mask)
     }
 
     /// Prefill override: project only the last real position through the
@@ -7100,19 +7241,18 @@ impl LanguageModel for Gemma4Wrapper {
         _caches: &mut [KVCache],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_configured_caches(),
-            |sequence_caches| {
-                self.model.forward_with_caches_and_embeddings(
-                    input_ids,
-                    input_embeddings,
-                    sequence_caches,
-                    mask,
-                    None,
-                )
-            },
-        )
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
+        self.with_layer_state(None, |sequence_caches| {
+            self.model.forward_with_caches_and_embeddings(
+                input_ids,
+                input_embeddings,
+                sequence_caches,
+                mask,
+                None,
+            )
+        })
     }
 
     fn embed_tokens(&self, input_ids: &MlxArray) -> Option<UniquePtr<MlxArray>> {
@@ -7130,11 +7270,8 @@ impl LanguageModel for Gemma4Wrapper {
         Some(self.model.text_model.embed_tokens.clone_shared())
     }
 
-    /// Empty external caches: the wrapper owns all cache state internally
-    /// and resolves it per `SequenceId` via [`ModelOwnedSequenceState`].
-    /// The matching layout descriptor is
-    /// [`SequenceStateLayout::model_owned`] returned by
-    /// [`Self::sequence_state_layout`].
+    /// Empty external caches: Gemma 4 is scheduler-owned and keeps its
+    /// heterogeneous layer state in the pool's `LayerState` vector.
     fn make_caches(&self) -> Vec<KVCache> {
         Vec::new()
     }
@@ -7149,200 +7286,58 @@ impl LanguageModel for Gemma4Wrapper {
     }
 
     /// Sliding layers hold a `RotatingKVCache`, which stores FP16 for every
-    /// mode but an aligned `Turbo4Asym` (issue #2783).
+    /// mode but an aligned `Turbo4Asym` (issue #2783). KV-shared layers carry
+    /// `LayerStateKind::None` and report `None`. Derived from the same table
+    /// the pool allocates from.
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<KVCacheMode>>> {
         let config = &self.model.text_model.config;
-        let window = config.sliding_window as i32;
-        self.kv_cache_layer_modes.storage_modes(|layer_idx| {
-            config
-                .layer_types
-                .get(layer_idx)
-                .is_some_and(|layer_type| layer_type != "full_attention")
-                .then_some(window)
-                .map_or(LayerStateKind::Full, LayerStateKind::sliding)
-        })
+        self.kv_cache_layer_modes
+            .storage_modes(|layer_idx| Self::layer_kind(config, layer_idx))
     }
 
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.model.text_model.layers.len())
-    }
-
-    fn prepare_sequence_state(&self, seq_id: SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, self.make_configured_caches());
-    }
-
-    fn reset_runtime_state(&self) {
-        // Used by: bare single-row runs outside an engine sequence (the engine
-        // resets through prepare_sequence_state / release_sequence_state_by_id). Gemma 4 owns
-        // its fallback cache slot inside `ModelOwnedSequenceState`; reset it
-        // for fresh CLI / benchmark runs without touching scheduler-owned
-        // per-sequence entries.
-        self.reset_caches();
-    }
-
-    fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
-    }
-
-    fn supports_snapshot_reuse(&self) -> bool {
-        true
-    }
-
-    fn snapshot_sequence_state(
-        &self,
-        seq_id: SequenceId,
-        token_len: usize,
-    ) -> Option<ModelStateSnapshot> {
-        self.sequence_state
-            .with_sequence_state_ref(seq_id, |state| {
-                // Buffered MTP caches store chronological keys, while ordinary
-                // decoding reduces over physical ring order. Restoring this
-                // state into classic decode or suffix prefill would bypass the
-                // verify-only layout correction. In-flight slice parking keeps
-                // live per-sequence state; low-level detach/restore retains
-                // the ring-origin metadata.
-                if self.mtp_requires_linear_singleton()
-                    && state.iter().any(
-                        |cache| matches!(cache, Cache::Rotating(cache) if cache.buffer_size > 0),
-                    )
-                {
-                    return None;
-                }
-                let mut snapshot = ModelStateSnapshot::new("gemma4", token_len);
-                for (idx, cache) in state.iter().enumerate() {
-                    if let Err(error) = cache.snapshot_into(&mut snapshot, &format!("layer{idx}")) {
-                        tracing::warn!(
-                            error,
-                            layer_idx = idx,
-                            "Gemma4 snapshot prompt-cache donation skipped"
-                        );
-                        return None;
-                    }
-                }
-                if snapshot.is_empty() {
-                    None
-                } else {
-                    Some(snapshot)
-                }
-            })
-            .flatten()
-    }
-
-    fn restore_sequence_state(
-        &self,
-        seq_id: SequenceId,
-        snapshot: &ModelStateSnapshot,
-    ) -> Result<(), String> {
-        if snapshot.family() != "gemma4" {
-            return Err(format!(
-                "cannot restore {} snapshot into Gemma 4",
-                snapshot.family()
-            ));
-        }
-        let mut state = self.make_configured_caches();
-        for (idx, cache) in state.iter_mut().enumerate() {
-            cache.restore_from(snapshot, &format!("layer{idx}"))?;
-        }
-        self.sequence_state.replace_sequence_state(seq_id, state);
-        Ok(())
-    }
-
-    /// Gemma 4 runs sliding and full attention layers in a fixed pattern, and
-    /// both are ordinary KV state. A truncating restore is therefore possible
-    /// whenever every sliding layer is still unwrapped at `target_len`, which
-    /// is the whole short-and-medium-conversation regime under the model's
-    /// sliding window (issue #1145).
-    ///
-    /// The check is per layer at the requested target, never a global
-    /// conversation-length heuristic: the layers do not share a window state,
-    /// and one wrapped sliding layer is enough to make the restore unsound.
-    fn snapshot_truncatable_to(&self, snapshot: &ModelStateSnapshot, target_len: usize) -> bool {
-        if snapshot.family() != "gemma4" {
-            return false;
-        }
-        if target_len > snapshot.token_len() {
-            return false;
-        }
-        let Ok(target) = i32::try_from(target_len) else {
-            return false;
-        };
-        (0..self.num_layers())
-            .all(|idx| Cache::snapshot_truncatable_to(snapshot, &format!("layer{idx}"), target))
-    }
-
-    fn restore_sequence_state_truncated(
-        &self,
-        seq_id: SequenceId,
-        snapshot: &ModelStateSnapshot,
-        target_len: usize,
-    ) -> Result<(), String> {
-        if snapshot.family() != "gemma4" {
-            return Err(format!(
-                "cannot restore {} snapshot into Gemma 4",
-                snapshot.family()
-            ));
-        }
-        let target = i32::try_from(target_len)
-            .map_err(|_| format!("Gemma 4 truncated restore: target {target_len} out of range"))?;
-        // Re-check rather than trust the caller: installing a partially
-        // truncated state would corrupt generation silently, while an error
-        // here just falls back to a cold prefill.
-        if !self.snapshot_truncatable_to(snapshot, target_len) {
-            return Err(format!(
-                "Gemma 4 truncated restore: snapshot cannot be truncated to {target_len} tokens"
-            ));
-        }
-        let mut state = self.make_configured_caches();
-        for (idx, cache) in state.iter_mut().enumerate() {
-            let prefix = format!("layer{idx}");
-            cache.restore_from(snapshot, &prefix)?;
-            cache
-                .truncate_to(target)
-                .map_err(|err| format!("{prefix}: {err}"))?;
-        }
-        self.sequence_state.replace_sequence_state(seq_id, state);
-        Ok(())
-    }
-
-    /// A ring-only checkpoint (issue #3255): the sliding layers' rings, which
-    /// a longer snapshot of the same conversation cannot give back once they
-    /// have wrapped. The full-attention layers come from that snapshot.
-    fn state_checkpoint_from_snapshot(
-        &self,
-        snapshot: &ModelStateSnapshot,
-    ) -> Option<ModelStateSnapshot> {
-        kv_ring_checkpoint::ring_checkpoint(
-            snapshot,
-            "gemma4",
-            self.num_layers(),
-            GEMMA4_KV_SNAPSHOT_NAMES,
+    /// Full, sliding and KV-shared (`None`) layers from the model config
+    /// (issue #3324). The default `sequence_state_layout()` reads this and
+    /// answers scheduler-owned.
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        let config = &self.model.text_model.config;
+        Some(
+            (0..self.model.text_model.layers.len())
+                .map(|layer_idx| Self::layer_kind(config, layer_idx))
+                .collect(),
         )
     }
 
-    fn restore_sequence_state_from_checkpoint(
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(Self::build_layer_state(
+            &self.model,
+            &self.kv_cache_layer_modes,
+        ))
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(GEMMA4_LAYER_STATE_SNAPSHOT)
+    }
+
+    fn forward_layer_state(
         &self,
-        seq_id: SequenceId,
-        checkpoint: &ModelStateSnapshot,
-        donor: &ModelStateSnapshot,
-    ) -> Result<(), String> {
-        let target = kv_ring_checkpoint::checkpoint_target(
-            checkpoint,
-            donor,
-            "gemma4",
-            GEMMA4_KV_SNAPSHOT_NAMES,
-        )?;
-        let mut state = self.make_configured_caches();
-        for (idx, cache) in state.iter_mut().enumerate() {
-            cache.restore_from_ring_checkpoint(
-                checkpoint,
-                donor,
-                &format!("layer{idx}"),
-                target,
-            )?;
-        }
-        self.sequence_state.replace_sequence_state(seq_id, state);
-        Ok(())
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        self.forward_layer_state_with_vlm_inputs(request, rows, None, None)
+    }
+
+    fn reset_runtime_state(&self) {
+        // Used by: bare single-row runs outside an engine sequence. Reset the
+        // fallback slot before each fresh CLI / benchmark generation.
+        self.reset_caches();
+    }
+
+    /// Snapshots are taken, restored, truncated and checkpointed by the
+    /// prompt cache's generic code over the sequence's layer state
+    /// (`server::prompt_cache::state_snapshot`), under
+    /// [`Self::layer_state_snapshot_spec`].
+    fn supports_snapshot_reuse(&self) -> bool {
+        true
     }
 
     fn num_layers(&self) -> usize {
@@ -7353,11 +7348,10 @@ impl LanguageModel for Gemma4Wrapper {
         self.model.eos_token_ids.clone()
     }
 
-    /// Gemma 4 supports native batched decode while
-    /// [`ModelOwnedSequenceState`] keeps each row's mixed full/sliding cache
-    /// stack isolated. Identified single-token rows share projections, norms,
-    /// dense/MoE feed-forward work and the LM head across the batch; only
-    /// cache append and attention reduction stay row-local.
+    /// Gemma 4 supports native batched decode over scheduler-owned
+    /// [`LayerState`] rows. Identified single-token rows share projections,
+    /// norms, dense/MoE feed-forward work and the LM head across the batch;
+    /// only cache append and attention reduction stay row-local.
     fn supports_batching(&self) -> bool {
         true
     }
@@ -7509,7 +7503,7 @@ mod gemma4_unified_mask_tests {
             assert_eq!(c.trim_front(trimmed), trimmed);
         }
 
-        let global_offset = first_cache_offset(&mut caches, "full_attention");
+        let global_offset = first_cache_offset(&caches, "full_attention");
         let global_live_len = first_cache_live_len(&caches, "full_attention");
         assert_eq!(global_offset, n1, "first_cache_offset stays monotonic");
         assert_eq!(

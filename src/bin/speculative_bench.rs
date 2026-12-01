@@ -587,7 +587,10 @@ fn run_mtp(
     // adapters take none (same split as the burst path).
     match &model {
         LoadedModel::Gemma4(wrapper) => run_mtp_timed(
-            |seq| Gemma4MtpTargetAdapter::new_with_block_size(wrapper, Some(seq), block_size),
+            |_seq| {
+                mlxcel_core::generate::LanguageModel::reset_runtime_state(wrapper);
+                Gemma4MtpTargetAdapter::fallback_with_block_size(wrapper, block_size)
+            },
             drafter,
             target_lm,
             draft_dir,
@@ -596,7 +599,10 @@ fn run_mtp(
             block_size,
         ),
         LoadedModel::Gemma4VLM(vlm) => run_mtp_timed(
-            |seq| Gemma4VLMtpTargetAdapter::new_with_block_size(vlm, Some(seq), block_size),
+            |_seq| {
+                mlxcel_core::generate::LanguageModel::reset_runtime_state(vlm);
+                Gemma4VLMtpTargetAdapter::fallback_with_block_size(vlm, block_size)
+            },
             drafter,
             target_lm,
             draft_dir,
@@ -605,8 +611,9 @@ fn run_mtp(
             block_size,
         ),
         LoadedModel::Gemma4Unified(unified) => run_mtp_timed(
-            |seq| {
-                Gemma4UnifiedMtpTargetAdapter::new_with_block_size(unified, Some(seq), block_size)
+            |_seq| {
+                mlxcel_core::generate::LanguageModel::reset_runtime_state(unified);
+                Gemma4UnifiedMtpTargetAdapter::fallback_with_block_size(unified, block_size)
             },
             drafter,
             target_lm,

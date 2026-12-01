@@ -177,6 +177,46 @@ impl<M: LanguageModel> LanguageModel for Pooled<M> {
         }
     }
 
+    fn last_row_logits(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        seq_id: Option<SequenceId>,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+        last_pos: usize,
+    ) -> Option<UniquePtr<MlxArray>> {
+        if !self.scheduler_owned {
+            return self.model.last_row_logits(
+                input_ids,
+                input_embeddings,
+                seq_id,
+                caches,
+                mask,
+                last_pos,
+            );
+        }
+        match seq_id {
+            Some(seq) => Some(
+                self.forward_row(
+                    seq,
+                    LayerStateForward::tokens(input_ids)
+                        .with_embeddings(input_embeddings)
+                        .with_mask(mask)
+                        .with_last_pos(Some(last_pos)),
+                ),
+            ),
+            None => self.model.last_row_logits(
+                input_ids,
+                input_embeddings,
+                None,
+                caches,
+                mask,
+                last_pos,
+            ),
+        }
+    }
+
     fn forward_batched_with_ids(
         &self,
         input_ids: &MlxArray,

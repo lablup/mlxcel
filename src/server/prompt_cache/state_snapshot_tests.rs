@@ -574,3 +574,22 @@ fn every_restore_refuses_attention_tensors_that_do_not_fit() {
             .is_ok()
     );
 }
+
+#[test]
+fn a_buffered_rotating_ring_refuses_snapshot_donation() {
+    let policy = windowed_policy();
+    let (mut state, len) = filled_windowed(4, 2);
+    assert!(
+        policy.snapshot(&state, len).expect("unbuffered").is_some(),
+        "an unbuffered ring donates a snapshot"
+    );
+    let LayerState::Rotating(ring) = &mut state[0] else {
+        panic!("layer 0 is a sliding ring");
+    };
+    ring.enable_speculative_buffer(4)
+        .expect("enable speculative buffer");
+    assert!(
+        policy.snapshot(&state, len).expect("buffered").is_none(),
+        "a buffered rotating ring must refuse snapshot donation"
+    );
+}
