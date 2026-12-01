@@ -18,9 +18,12 @@
 //! resolution of the published checkpoint shapes.
 
 use super::*;
+use crate::LoadedModel;
 use mlxcel_core::utils::array_to_vec_f32;
 use mlxcel_core::weights::WeightMap;
 use serde_json::json;
+use std::io::Write;
+use std::path::Path;
 
 const H: i32 = 8;
 const FFN: i32 = 16;
@@ -33,8 +36,8 @@ const KEY_DIM: i32 = LINEAR_STATE_HEADS * LINEAR_STATE_HEAD_DIM;
 const VALUE_DIM: i32 = LINEAR_STATE_HEADS * LINEAR_STATE_HEAD_DIM;
 const KERNEL: i32 = 4;
 
-fn tiny_config() -> OlmoHybridConfig {
-    serde_json::from_value(json!({
+fn tiny_config_json() -> serde_json::Value {
+    json!({
         "model_type": "olmo_hybrid",
         "hidden_size": H,
         "intermediate_size": FFN,
@@ -58,8 +61,11 @@ fn tiny_config() -> OlmoHybridConfig {
             "linear_attention",
             "full_attention"
         ]
-    }))
-    .expect("tiny olmo_hybrid config parses")
+    })
+}
+
+fn tiny_config() -> OlmoHybridConfig {
+    serde_json::from_value(tiny_config_json()).expect("tiny olmo_hybrid config parses")
 }
 
 fn deterministic(shape: &[i32], phase: f32) -> UniquePtr<MlxArray> {
@@ -407,4 +413,136 @@ fn last_row_logits_match_the_full_forward_last_row() {
         .expect("last row logits available");
     assert_eq!(mlxcel_core::array_shape(&got), vec![1, 1, VOCAB]);
     assert_allclose(&got, &expected, 1e-4);
+}
+
+// Real-load-path integration (#2377): a checkpoint on disk goes through
+// detection, the `model_metadata` ConfigBacked registration and
+// `OlmoHybridModel::load`, and the loaded model prefills and decodes.
+
+/// Write `tensors` as an f32 safetensors file, `[name, shape]` per entry.
+fn write_safetensors_f32(path: &Path, tensors: &[(String, Vec<i64>)]) {
+    let mut data: Vec<u8> = Vec::new();
+    let mut header = serde_json::Map::new();
+    for (index, (name, shape)) in tensors.iter().enumerate() {
+        let start = data.len();
+        let count: i64 = shape.iter().product();
+        for i in 0..count {
+            let seed = (i as u64)
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add((index as u64).wrapping_mul(1_442_695_040_888_963_407));
+            let unit = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+            data.extend_from_slice(&((unit * 2.0 - 1.0) * 0.2).to_le_bytes());
+        }
+        header.insert(
+            name.clone(),
+            json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
+        );
+    }
+    let mut header = serde_json::to_string(&header).expect("serialize header");
+    while !header.len().is_multiple_of(8) {
+        header.push(' ');
+    }
+    let mut file = std::fs::File::create(path).expect("create safetensors");
+    file.write_all(&(header.len() as u64).to_le_bytes())
+        .expect("write header length");
+    file.write_all(header.as_bytes()).expect("write header");
+    file.write_all(&data).expect("write tensor data");
+}
+
+/// The tiny fixture's `[name, shape]` list, in checkpoint layout.
+fn tiny_checkpoint_shapes() -> Vec<(String, Vec<i64>)> {
+    let config = tiny_config();
+    let weights = tiny_weights(&config);
+    let mut shapes: Vec<(String, Vec<i64>)> = weights
+        .iter()
+        .map(|(name, weight)| {
+            let shape = mlxcel_core::array_shape(weight)
+                .into_iter()
+                .map(i64::from)
+                .collect();
+            (name.clone(), shape)
+        })
+        .collect();
+    shapes.sort_by(|a, b| a.0.cmp(&b.0));
+    shapes
+}
+
+fn write_tiny_checkpoint(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("create model dir");
+    std::fs::write(dir.join("config.json"), tiny_config_json().to_string()).expect("write config");
+    crate::lora::test_support::write_tiny_tokenizer(dir);
+    write_safetensors_f32(&dir.join("model.safetensors"), &tiny_checkpoint_shapes());
+}
+
+/// The tiny checkpoint loads through the real `crate::load_model` path
+/// (detection, registration, directory loader) and the model runs.
+#[test]
+fn loads_through_the_real_loader_and_runs() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let dir = crate::lora::test_support::temp_dir("olmo_hybrid_loader");
+    write_tiny_checkpoint(&dir);
+
+    let (loaded, _tokenizer) =
+        crate::load_model(&dir).expect("olmo_hybrid loads through load_model");
+    let LoadedModel::OlmoHybrid(model) = &loaded else {
+        panic!("an olmo_hybrid checkpoint must load as LoadedModel::OlmoHybrid");
+    };
+
+    let prefill = LanguageModel::forward(model, &ids(&[1, 3, 5, 7, 2]), &mut [], None);
+    mlxcel_core::eval(&prefill);
+    assert_eq!(mlxcel_core::array_shape(&prefill), vec![1, 5, VOCAB]);
+    let decode = LanguageModel::forward(model, &ids(&[4]), &mut [], None);
+    mlxcel_core::eval(&decode);
+    assert_eq!(mlxcel_core::array_shape(&decode), vec![1, 1, VOCAB]);
+    for value in array_to_vec_f32(&prefill)
+        .into_iter()
+        .chain(array_to_vec_f32(&decode))
+    {
+        assert!(value.is_finite(), "non-finite logit {value}");
+    }
+}
+
+/// `sanitize_weights` drops a tied `lm_head` and transposes every conv weight
+/// to `[C, K, 1]`, the layout the depthwise `conv1d` call expects.
+#[test]
+fn sanitize_drops_a_tied_head_and_transposes_conv_weights() {
+    let mut config = tiny_config();
+    config.tie_word_embeddings = true;
+    let weights = tiny_weights(&config);
+    let sanitized = OlmoHybridModel::sanitize_weights(weights, &config).expect("sanitize");
+
+    assert!(
+        !sanitized.contains_key("lm_head.weight"),
+        "a tied checkpoint must drop lm_head"
+    );
+    let conv = sanitized
+        .get("model.layers.0.linear_attn.q_conv1d.weight")
+        .expect("q conv survives sanitize");
+    assert_eq!(
+        mlxcel_core::array_shape(conv),
+        vec![KEY_DIM, KERNEL, 1],
+        "conv weight must be transposed to [C, K, 1]"
+    );
+}
+
+/// A transformers-5 save (renamed norms plus its conv re-split) is mapped back
+/// onto the native key names and builds.
+#[test]
+fn transforms_five_norm_names_are_undone() {
+    let config = tiny_config();
+    let weights = tiny_weights(&config);
+    let mut renamed = WeightMap::new();
+    for (name, weight) in weights {
+        let name = name
+            .replace(".input_layernorm.", ".attention_layer_norm.")
+            .replace(".post_attention_layernorm.", ".feedforward_layer_norm.");
+        renamed.insert(name, weight);
+    }
+    let sanitized =
+        OlmoHybridModel::sanitize_weights(renamed, &config).expect("sanitize transformers 5 save");
+    let model = OlmoHybridModel::from_weights(&sanitized, &config)
+        .expect("transformers-5 names map back onto the native layout");
+    let logits = LanguageModel::forward(&model, &ids(&[1, 2, 3]), &mut [], None);
+    mlxcel_core::eval(&logits);
+    assert_eq!(mlxcel_core::array_shape(&logits), vec![1, 3, VOCAB]);
 }
