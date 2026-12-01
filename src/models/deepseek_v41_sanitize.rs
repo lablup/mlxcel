@@ -69,10 +69,15 @@ fn rename_native(key: &str) -> String {
         .replace(".shared_experts.w3.", ".shared_experts.up_proj.")
 }
 
-fn is_dropped(key: &str) -> bool {
-    DROP_PREFIXES.iter().any(|p| key.starts_with(p))
-        || key.ends_with(".gate.bias_vl")
-        || key.contains("rotary_emb.inv_freq")
+fn is_dropped(key: &str, keep_vision: bool) -> bool {
+    // MTP drafting and RoPE frequency tables never load in either mode.
+    if key.starts_with("mtp.") || key.contains("rotary_emb.inv_freq") {
+        return true;
+    }
+    if keep_vision {
+        return false;
+    }
+    DROP_PREFIXES.iter().any(|p| key.starts_with(p)) || key.ends_with(".gate.bias_vl")
 }
 
 /// `layers.N.ffn.experts.E.wX.weight|scale` -> `(layer, expert, proj, kind)`.
@@ -149,8 +154,25 @@ fn split_o_a_groups(
     Ok(mlxcel_core::reshape(value, &[groups, rows / groups, last]))
 }
 
-/// Normalize a checkpoint weight map onto the canonical module names.
+/// Normalize a checkpoint weight map onto the canonical module names for the
+/// text decoder, dropping the vision tower, the aligner and the image-span
+/// markers.
 pub(crate) fn sanitize_weights(weights: &WeightMap, args: &ModelArgs) -> Result<WeightMap, String> {
+    sanitize_weights_with_mode(weights, args, false)
+}
+
+/// [`sanitize_weights`] with a vision switch.
+///
+/// `keep_vision` keeps the top-level `vision.*`, `aligner.*` and `image_*`
+/// tensors (already canonical in the mlx-vlm layout) and renames
+/// `.gate.bias_vl` to `.gate.e_score_correction_bias_vl`, so the VLM loader can
+/// build the tower and the image-aware router from one map. The MTP tensors
+/// never load in either mode.
+pub(crate) fn sanitize_weights_with_mode(
+    weights: &WeightMap,
+    args: &ModelArgs,
+    keep_vision: bool,
+) -> Result<WeightMap, String> {
     // Layout 3: strip the wrapper prefix and drop vision/MTP tensors.
     let stripped: HashMap<&str, &mlxcel_core::UniquePtr<MlxArray>> = weights
         .iter()
@@ -161,7 +183,7 @@ pub(crate) fn sanitize_weights(weights: &WeightMap, args: &ModelArgs) -> Result<
     let mut experts: HashMap<(usize, &'static str), BTreeMap<usize, Expert>> = HashMap::new();
 
     for (key, value) in &stripped {
-        if is_dropped(key) {
+        if is_dropped(key, keep_vision) {
             continue;
         }
         // Native per-expert planes stack into one SwitchLinear.
@@ -185,12 +207,17 @@ pub(crate) fn sanitize_weights(weights: &WeightMap, args: &ModelArgs) -> Result<
         {
             continue;
         }
-        let canonical = if key.starts_with("model.") || key.starts_with("lm_head.") {
+        let canonical = if key.starts_with("model.")
+            || key.starts_with("lm_head.")
+            || key.starts_with("vision.")
+            || key.starts_with("aligner.")
+            || key.starts_with("image_")
+        {
             (*key).to_string()
         } else {
             rename_native(key)
         };
-        if is_dropped(&canonical) || canonical.ends_with(".gate.bias_vl") {
+        if is_dropped(&canonical, keep_vision) {
             continue;
         }
 
@@ -199,6 +226,14 @@ pub(crate) fn sanitize_weights(weights: &WeightMap, args: &ModelArgs) -> Result<
         if let Some(stem) = key.strip_suffix(".weight")
             && let Some(original) = stripped.get(format!("{stem}.scale").as_str())
         {
+            if keep_vision && (key.starts_with("vision.") || key.starts_with("aligner.")) {
+                return Err(format!(
+                    "DeepSeek-V4.1 stores {key} as packed fp8/fp4 with a `.scale` sibling; \
+                     this loader accepts the MLX packs, which ship the vision tower and aligner \
+                     in bf16. Convert the checkpoint with an MLX pack or drop the vision tensors \
+                     to load the text decoder only."
+                ));
+            }
             let (w, s) = repack(&value, original);
             value = w;
             scale = Some(s);
@@ -287,6 +322,7 @@ pub(crate) fn validate_weight_coverage(
     weights: &WeightMap,
     args: &ModelArgs,
     offload_engram: bool,
+    keep_vision: bool,
 ) -> Result<(), String> {
     let mut required: Vec<String> = vec![
         "model.embed_tokens.weight".into(),
@@ -324,6 +360,9 @@ pub(crate) fn validate_weight_coverage(
             "ffn_hc.scale",
         ] {
             required.push(format!("{p}.{leaf}"));
+        }
+        if keep_vision {
+            required.push(format!("{p}.mlp.gate.e_score_correction_bias_vl"));
         }
         if args.compress_ratios.get(layer).copied().unwrap_or(0) > 0 {
             if args.kv_source_layer_ids.contains(&layer) {

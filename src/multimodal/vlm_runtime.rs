@@ -405,6 +405,11 @@ pub enum VlmPreparationSummary {
         image_blocks: usize,
         total_image_tokens: i32,
     },
+    /// DeepSeek-V4.1 expanded each `<image>` into its per-image span run.
+    DeepSeekV41 {
+        image_blocks: usize,
+        total_image_tokens: i32,
+    },
     /// FastVLM spliced `-200` sentinels and expanded each to 256 image tokens.
     FastVLM {
         image_blocks: usize,
@@ -1343,6 +1348,13 @@ where
             model,
             prompt_tokens,
         )?;
+    }
+    // A text-only DeepSeek-V4.1 checkpoint cannot build image embeddings. Name
+    // the checkpoint and the fix instead of the generic non-VLM message.
+    if !images.is_empty() && matches!(model, LoadedModel::DeepSeekV41(_)) {
+        return Err(anyhow::anyhow!(
+            crate::vision::deepseek_v41_vl::missing_vision_tower_message()
+        ));
     }
     if !should_prepare_vlm_embeddings(images.len(), model.is_vlm())? {
         model.validate_image_placeholders(prompt, images.len())?;
@@ -2736,6 +2748,33 @@ where
 
             let input_ids_arr = prompt_ids_array(prompt_tokens);
             let embeddings = model.input_embeddings(&input_ids_arr, &pre);
+
+            Ok(Some(PreparedVlmEmbeddings {
+                embeddings,
+                preparation,
+            }))
+        }
+        VlmRuntimeRef::DeepSeekV41VLM(model) => {
+            let prepared = model.processor.preprocess(images);
+            let span_lengths: Vec<i32> = prepared.iter().map(|image| image.span_len()).collect();
+            let stats = crate::multimodal::deepseek_v41_prompt::insert_deepseek_v41_image_tokens(
+                prompt_tokens,
+                &span_lengths,
+                model.image_token_id,
+            )
+            .map_err(|error| anyhow::anyhow!(error))?;
+            let preparation = Some(VlmPreparationSummary::DeepSeekV41 {
+                image_blocks: stats.image_blocks,
+                total_image_tokens: stats.total_image_tokens,
+            });
+
+            let _ = active_caches;
+            let _ = image_cache_keys;
+
+            let input_ids_arr = prompt_ids_array(prompt_tokens);
+            let embeddings = model
+                .input_embeddings(&input_ids_arr, &prepared)
+                .map_err(anyhow::Error::msg)?;
 
             Ok(Some(PreparedVlmEmbeddings {
                 embeddings,

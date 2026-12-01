@@ -22,9 +22,10 @@ fn detect(config: &str) -> ModelType {
 }
 
 #[test]
-fn a_top_level_vlm_config_routes_to_the_text_model() {
-    // The VLM checkpoint names the decoder under `text_config`; the vision
-    // tower is out of scope, so detection returns the text family.
+fn a_top_level_vlm_config_routes_to_the_vlm() {
+    // The VLM checkpoint names the decoder under `text_config` and carries a
+    // `vision_config`. With no weight source to contradict it, the config
+    // decision stands and detection returns the VLM family.
     let detected = detect(
         r#"{
             "model_type": "deepseek_v41",
@@ -36,7 +37,43 @@ fn a_top_level_vlm_config_routes_to_the_text_model() {
             "vision_config": {"model_type": "deepseek_v41_vision"}
         }"#,
     );
-    assert_eq!(detected, ModelType::DeepSeekV41);
+    assert_eq!(detected, ModelType::DeepSeekV41VLM);
+}
+
+/// A `deepseek_v41` VLM config whose checkpoint ships vision tensors loads as
+/// the VLM (#2389), and one whose weight map carries only decoder tensors is
+/// demoted to the text decoder, the same rule every VLM family uses.
+#[test]
+fn vision_weights_decide_between_the_vlm_and_the_text_decoder() {
+    let config = r#"{
+        "model_type": "deepseek_v41",
+        "text_config": {"model_type": "deepseek_v41_text"},
+        "vision_config": {"hidden_size": 1024}
+    }"#;
+    assert_eq!(
+        detect_with_weight_map(config, "vision.blocks.0.attn.wqkv.weight"),
+        ModelType::DeepSeekV41VLM
+    );
+    assert_eq!(
+        detect_with_weight_map(config, "language_model.model.embed_tokens.weight"),
+        ModelType::DeepSeekV41
+    );
+    // A vision-stripped `deepseek_v41` export is the text decoder.
+    assert_eq!(
+        detect(r#"{"model_type": "deepseek_v41"}"#),
+        ModelType::DeepSeekV41
+    );
+}
+
+fn detect_with_weight_map(config: &str, weight_name: &str) -> ModelType {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("config.json"), config).expect("write config");
+    std::fs::write(
+        dir.path().join("model.safetensors.index.json"),
+        format!(r#"{{"weight_map": {{"{weight_name}": "model-00001-of-00001.safetensors"}}}}"#),
+    )
+    .expect("write index");
+    get_model_type(dir.path()).expect("detect")
 }
 
 #[test]
@@ -68,6 +105,11 @@ fn the_nested_text_config_is_merged_before_validation() {
     let args: ModelArgs = serde_json::from_str(raw).expect("parse");
     assert_eq!(args.hidden_size, 5120);
     assert_eq!(args.engram_layer_ids, vec![1, 14]);
+    // `vision_config` is flattened to `vision_*`, as the reference `from_dict`
+    // does; the remaining vision keys keep their defaults.
+    assert_eq!(args.vision_hidden_size, 1024);
+    assert_eq!(args.vision_patch_size, 14);
+    assert_eq!(args.image_token_id, 129_264);
     let normalized = args.normalized().expect("valid");
     // 40 layers: [0,0] + eighteen 2s + twenty 1s.
     assert_eq!(normalized.compress_ratios.len(), 40);
