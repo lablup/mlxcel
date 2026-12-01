@@ -751,6 +751,40 @@ pub(crate) static PLAMO2: ArchFixture = ArchFixture {
     ],
 };
 
+/// RecurrentGemma (Griffin, synthetic tiny, issue #3356): RG-LRU recurrent blocks
+/// interleaved with local sliding-window attention, the gated GELU MLP, the
+/// compacted attention-only KV cache, and the `rglru_h` / `rglru_conv` state ABI.
+pub(crate) static RECURRENT_GEMMA: ArchFixture = ArchFixture {
+    arch: "recurrent_gemma",
+    config_json: include_str!("../assets/recurrent_gemma/config.json"),
+    packed_experts: false,
+    graphs: &[
+        GraphFixture {
+            kind: GraphKind::Decode { sample: true },
+            golden_name: "decode.mlir",
+            golden: include_str!("../assets/recurrent_gemma/decode.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: true },
+            golden_name: "prefill.mlir",
+            golden: include_str!("../assets/recurrent_gemma/prefill.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: false },
+            golden_name: "prefill_logits.mlir",
+            golden: include_str!("../assets/recurrent_gemma/prefill_logits.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::DecodeRagged {
+                b_max: 4,
+                sample: false,
+            },
+            golden_name: "decode_ragged_logits_b4.mlir",
+            golden: include_str!("../assets/recurrent_gemma/decode_ragged_logits_b4.mlir"),
+        },
+    ],
+};
+
 /// Jamba (synthetic tiny, issue #3349): Mamba1 with learned dt/B/C RMSNorms,
 /// attention without RoPE, and dense and softmax-routed MoE FFNs, one block of
 /// each Mamba1/attention by dense/MoE combination. The weights and HF parity
@@ -816,6 +850,7 @@ pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &NEMOTRON_H,
     &FALCON_H1,
     &PLAMO2,
+    &RECURRENT_GEMMA,
     &JAMBA,
     &RWKV7,
     &LLAMA_3_2_1B,

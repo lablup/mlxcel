@@ -89,11 +89,14 @@ mod qwen3_vl;
 mod qwen3_vl_ops;
 mod recurrent_checkpoint;
 mod recurrent_config;
+mod recurrent_gemma_checkpoint;
+mod recurrent_gemma_config;
 mod rope;
 mod rwkv7_config;
 mod ssm;
 mod ssm_mamba1;
 mod ssm_plamo2;
+mod ssm_rglru;
 mod ssm_rwkv7;
 mod ssm_scan;
 #[cfg(test)]
@@ -115,6 +118,8 @@ mod moe_packed_tests;
 mod nemotron_h_tests;
 #[cfg(test)]
 mod plamo2_tests;
+#[cfg(test)]
+mod recurrent_gemma_tests;
 #[cfg(test)]
 mod recurrent_ragged_tests;
 #[cfg(test)]
