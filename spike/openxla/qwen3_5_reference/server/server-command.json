@@ -1,0 +1,16 @@
+{
+  "command": [
+    "target/release/mlxcel-server",
+    "-m",
+    "/home/devops/Development/mlxcel/models/hf/qwen3.5-0.8b",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "42249",
+    "--max-batch-size",
+    "4",
+    "--ctx-size",
+    "2048"
+  ],
+  "base_url": "http://127.0.0.1:42249"
+}

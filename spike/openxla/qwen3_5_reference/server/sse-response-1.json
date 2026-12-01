@@ -1,0 +1,649 @@
+{
+  "request": 1,
+  "mode": "sse",
+  "started": 1796119866.908471,
+  "ended": 1796119872.951899,
+  "body": {
+    "choices": [
+      {
+        "text": " Tokyo.\nThe capital of Japan is Tokyo.\nThe capital of Japan is Tokyo.\nThe capital of Japan is Tokyo.\nThe capital of Japan is Tokyo.\nThe capital of Japan is",
+        "finish_reason": "length"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 5,
+      "completion_tokens": 40,
+      "total_tokens": 45
+    },
+    "sse_events": [
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119870,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Tokyo",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119870,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ".",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119870,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "\n",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119870,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "The",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119870,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " capital",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119870,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " of",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119870,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Japan",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119870,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " is",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119870,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Tokyo",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119870,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ".",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119870,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "\n",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119871,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "The",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119871,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " capital",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119871,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " of",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119871,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Japan",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119871,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " is",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119871,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Tokyo",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119871,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ".",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119871,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "\n",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119871,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "The",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119871,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " capital",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119871,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " of",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119871,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Japan",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119871,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " is",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119871,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Tokyo",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119871,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ".",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119871,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "\n",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119872,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "The",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119872,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " capital",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119872,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " of",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119872,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Japan",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119872,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " is",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119872,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Tokyo",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119872,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": ".",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119872,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "\n",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119872,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "The",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119872,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " capital",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119872,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " of",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119872,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " Japan",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119872,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": " is",
+            "finish_reason": null,
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119872,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [
+          {
+            "index": 0,
+            "text": "",
+            "finish_reason": "length",
+            "logprobs": null
+          }
+        ]
+      },
+      {
+        "id": "cmpl-8d2b0fa7-bb7b-4e1c-a42a-ab459ba70259",
+        "object": "text_completion",
+        "created": 1796119872,
+        "model": "qwen3.5-0.8b",
+        "system_fingerprint": null,
+        "choices": [],
+        "usage": {
+          "prompt_tokens": 5,
+          "completion_tokens": 40,
+          "total_tokens": 45
+        }
+      }
+    ]
+  }
+}
