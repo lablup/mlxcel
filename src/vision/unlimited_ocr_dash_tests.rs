@@ -33,6 +33,7 @@ fn params() -> DashParams {
 
 #[test]
 fn prompt_pages_coordinates_and_candidates() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let p = params();
     let mut ids = vec![1, 2, 3];
     let mut pages = vec![0; 3];
@@ -68,6 +69,7 @@ fn prompt_pages_coordinates_and_candidates() {
 
 #[test]
 fn yarn_fallback_uses_config_attention_factor() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let p = params();
     for ids in [[1, 9], [1, 7]] {
         let mut state = DashState::new(&ids, &p);
@@ -80,6 +82,7 @@ fn yarn_fallback_uses_config_attention_factor() {
 
 #[test]
 fn dash_calibration_uses_sparse_layer_ordinal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let p = DashParams::from_config(
         &json!({
             "dash_stage0": "head_cls", "sparse_attention_freq":[1],

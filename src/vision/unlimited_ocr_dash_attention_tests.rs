@@ -18,6 +18,7 @@ use serde_json::json;
 
 #[test]
 fn entmax15_is_sparse() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let inputs = mx::from_slice_f32(&[3., 2.9, 0.5, -1e4, 1., 1., 1., 1.], &[2, 4]);
     let probs = array_to_vec_f32(&entmax15(&inputs));
     for row in probs.chunks_exact(4) {
@@ -30,6 +31,7 @@ fn entmax15_is_sparse() {
 
 #[test]
 fn decode_gather_matches_dense_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let params = DashParams::from_config(
         &json!({
             "dash_stage0": "head_cls", "sparse_block_size": 4, "sparse_local_block": 1,
@@ -118,6 +120,7 @@ fn decode_gather_matches_dense_mask() {
 
 #[test]
 fn trained_block_summaries_and_page_fallback_match_reference() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut p = DashParams::from_config(
         &json!({
             "dash_stage0":"head_cls", "sparse_block_size":2, "sparse_index_dim":2,
