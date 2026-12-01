@@ -114,7 +114,9 @@ impl<M: LanguageModel> Pooled<M> {
             state
                 .iter()
                 .filter_map(|layer| match layer {
-                    LayerState::Kv(cache) => Some(cache.mode),
+                    LayerState::Kv(cache) | LayerState::KvWithAux { kv: cache, .. } => {
+                        Some(cache.mode)
+                    }
                     LayerState::Rotating(cache) => Some(cache.mode),
                     _ => None,
                 })

@@ -1534,16 +1534,22 @@ fn run_mtp_burst(
                 profile_probe_rounds,
             )
         }
-        // Qwen3.8-Flash-Next (#2880): the adapter routes through the text
-        // backbone's per-sequence slot; its caches are plain growing
-        // KVCaches, so no block-size-derived constructor parameter.
+        // Qwen3.8-Flash-Next (#2880, #3327): state is the pool's.
         LoadedModel::Qwen4ExpVLM(vlm) => {
-            let adapter = crate::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter::new(
-                &vlm.text_model,
-                Some(seq.seq_id),
-            )
-            .with_prefill_start_offset(prefill_start_offset)
-            .with_prefill_chunk_size(ctx.prefill_chunk_size);
+            let Some(layer_state) = ctx.layer_state.take() else {
+                return Err(BurstOutcome::Error(format!(
+                    "MTP burst: sequence {} holds no scheduler-owned layer state",
+                    seq.seq_id
+                )));
+            };
+            let adapter =
+                crate::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter::for_sequence(
+                    &vlm.text_model,
+                    seq.seq_id,
+                    Some(layer_state),
+                )
+                .with_prefill_start_offset(prefill_start_offset)
+                .with_prefill_chunk_size(ctx.prefill_chunk_size);
             drive_mtp_generator(
                 adapter,
                 owned_drafter,

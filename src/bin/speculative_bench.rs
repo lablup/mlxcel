@@ -649,9 +649,12 @@ fn run_mtp(
             max_tokens,
             block_size,
         ),
-        // Qwen3.8-Flash-Next (#2880) paired with the native `qwen4_exp_mtp` head.
+        // Qwen3.8-Flash-Next (#2880, #3327) paired with the native `qwen4_exp_mtp` head.
         LoadedModel::Qwen4ExpVLM(vlm) => run_mtp_timed(
-            |seq| Qwen4ExpMtpTargetAdapter::new(&vlm.text_model, Some(seq)),
+            |_seq| {
+                mlxcel_core::generate::LanguageModel::reset_runtime_state(vlm);
+                Qwen4ExpMtpTargetAdapter::fallback(&vlm.text_model)
+            },
             drafter,
             target_lm,
             draft_dir,

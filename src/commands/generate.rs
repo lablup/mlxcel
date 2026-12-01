@@ -2931,12 +2931,11 @@ fn run_offline_mtp(
             &token_history,
             block_size,
         ),
-        // Qwen3.8-Flash-Next (#2880): the adapter runs on the text backbone's
-        // internal fallback slot, the offline / single-row CLI shape.
+        // Qwen3.8-Flash-Next (#2880, #3327): the adapter runs on the text
+        // backbone's internal fallback slot, the offline / single-row CLI shape.
         LoadedModel::Qwen4ExpVLM(vlm) => drive_offline_mtp(
-            mlxcel::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter::new(
+            mlxcel::models::qwen4_exp_mtp_target::Qwen4ExpMtpTargetAdapter::fallback(
                 &vlm.text_model,
-                None,
             ),
             drafter,
             prompt_tokens,

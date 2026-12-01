@@ -22,7 +22,7 @@ use mlxcel_core::layers::UnifiedLinear;
 use mlxcel_core::utils::create_causal_mask;
 use mlxcel_core::weights::WeightMap;
 
-use super::{Qwen3NextCache, Qwen3NextConfig, Qwen3NextModel, SwitchLinear};
+use super::{Qwen3NextConfig, Qwen3NextModel, SwitchLinear};
 use crate::models::switch_layers::{HOSTILE_QUANT_PARAMS, insert_stacked_quantized_expert_plane};
 
 /// Honest 4-bit expert geometry: `packed_in * 32 == bits * num_groups *
@@ -146,13 +146,6 @@ fn tokens(values: &[i32]) -> mlxcel_core::UniquePtr<mlxcel_core::MlxArray> {
     mlxcel_core::from_slice_i32(values, &[1, values.len() as i32])
 }
 
-fn linear_offset(caches: &[Qwen3NextCache]) -> i32 {
-    match caches.first().expect("one-layer fixture has one cache") {
-        Qwen3NextCache::Linear(cache) => cache.offset,
-        Qwen3NextCache::Attention(_) => panic!("layer 0 must be GatedDeltaNet"),
-    }
-}
-
 /// The pair this loader stores is handed straight to `gather_qmm`, which
 /// crosses the cxx bridge as `UniquePtr<MlxArray>` rather than `Result`. A C++
 /// throw there is an uncatchable `std::terminate`,
@@ -234,35 +227,30 @@ fn qwen3_next_loaded_model_chunking_contract_is_safe() {
         LanguageModel::forward(&model, &tokens(&[3, 4, 5]), &mut compatibility_caches, None);
     mlxcel_core::eval(&second_prompt);
     assert_eq!(
-        model
-            .sequence_state
-            .with_sequence_state(None, |caches| linear_offset(caches)),
+        model.fallback.borrow()[0].offset(),
         5,
-        "a second no-ID multi-token forward must continue the model-owned state"
+        "a second no-ID multi-token forward must continue the fallback state"
     );
 
     // A new prompt resets through `reset_runtime_state`.
     model.reset_runtime_state();
     assert_eq!(
-        model
-            .sequence_state
-            .with_sequence_state(None, |caches| linear_offset(caches)),
+        model.fallback.borrow()[0].offset(),
         0,
-        "reset_runtime_state must start a new prompt from fresh model-owned state"
+        "reset_runtime_state must start a new prompt from fresh fallback state"
     );
 
+    let pooled = crate::models::pooled_model::Pooled::new(model);
     let seq_id = SequenceId::from_raw(2285);
-    LanguageModel::prepare_sequence_state(&model, seq_id);
-    let first_chunk = LanguageModel::forward_with_sequence_id(
-        &model,
+    pooled.prepare_sequence_state(seq_id);
+    let first_chunk = pooled.forward_with_sequence_id(
         &tokens(&[6, 7]),
         Some(seq_id),
         &mut compatibility_caches,
         None,
     );
     mlxcel_core::eval(&first_chunk);
-    let second_chunk = LanguageModel::forward_with_sequence_id(
-        &model,
+    let second_chunk = pooled.forward_with_sequence_id(
         &tokens(&[8, 9, 10]),
         Some(seq_id),
         &mut compatibility_caches,
@@ -270,10 +258,8 @@ fn qwen3_next_loaded_model_chunking_contract_is_safe() {
     );
     mlxcel_core::eval(&second_chunk);
     assert_eq!(
-        model
-            .sequence_state
-            .with_sequence_state_ref(seq_id, linear_offset),
-        Some(5),
+        pooled.with_layer_state(seq_id, |layers| layers[0].offset()),
+        5,
         "stable sequence IDs must retain state across prefill chunks"
     );
 }
@@ -497,10 +483,12 @@ fn qwen3_next_multi_token_state_update_behind_cache_matches_stepwise() {
 fn issue_2572_qwen3_next_native_batched_decode() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let make = || {
-        Qwen3NextModel::from_weights(&hybrid_weights(), &hybrid_config())
-            .expect("eight-layer hybrid model must load")
+        crate::models::pooled_model::Pooled::new(
+            Qwen3NextModel::from_weights(&hybrid_weights(), &hybrid_config())
+                .expect("eight-layer hybrid model must load"),
+        )
     };
-    crate::models::batched_decode_harness::assert_model_owned_multistep_with_paged_lengths(
+    crate::models::batched_decode_harness::assert_model_owned_multistep_allowing_no_ids(
         make,
         &[0, 0, 0, 3, 0, 0, 0, 3],
     );
@@ -771,4 +759,60 @@ fn qwen3_next_sanitize_stacks_per_expert_nvfp4_tensor_scales() {
         prefix,
         "the stacked planes load through the Qwen3-Next expert block",
     );
+}
+
+#[test]
+fn issue_3327_qwen3_next_snapshot_round_trip_16_tokens_bit_exact() {
+    use mlxcel_core::cache::SequenceStateBackend;
+    use mlxcel_core::generate::LanguageModel;
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let model = Qwen3NextModel::from_weights(&hybrid_weights(), &hybrid_config())
+        .expect("eight-layer hybrid model must load");
+    assert_eq!(
+        model.sequence_state_layout().backend,
+        SequenceStateBackend::SchedulerOwned
+    );
+    let pooled = crate::models::pooled_model::Pooled::new(model);
+    let prompt_a = [1, 2, 3, 4];
+    let prompt_b = [5, 6, 7, 8];
+    let decode16: Vec<i32> = (0..16).map(|i| (i % 15) + 1).collect();
+
+    let seq_cold = SequenceId::from_raw(332701);
+    let seq_src = SequenceId::from_raw(332702);
+    let seq_dst = SequenceId::from_raw(332703);
+    for seq in [seq_cold, seq_src, seq_dst] {
+        pooled.prepare_sequence_state(seq);
+    }
+
+    let _ = pooled.forward_with_sequence_id(&tokens(&prompt_a), Some(seq_cold), &mut [], None);
+    let _ = pooled.forward_with_sequence_id(&tokens(&prompt_b), Some(seq_cold), &mut [], None);
+    let cold_bytes: Vec<Vec<u8>> = decode16
+        .iter()
+        .map(|&tok| {
+            let out =
+                pooled.forward_with_sequence_id(&tokens(&[tok]), Some(seq_cold), &mut [], None);
+            mlxcel_core::eval(&out);
+            mlxcel_core::array_to_raw_bytes(&out)
+        })
+        .collect();
+
+    let _ = pooled.forward_with_sequence_id(&tokens(&prompt_a), Some(seq_src), &mut [], None);
+    let _ = pooled.forward_with_sequence_id(&tokens(&prompt_b), Some(seq_src), &mut [], None);
+    let snap = pooled
+        .snapshot_sequence_state(seq_src, prompt_a.len() + prompt_b.len())
+        .expect("qwen3_next snapshot");
+    pooled
+        .restore_sequence_state(seq_dst, &snap)
+        .expect("qwen3_next restore");
+
+    for (step, (&tok, want)) in decode16.iter().zip(&cold_bytes).enumerate() {
+        let out = pooled.forward_with_sequence_id(&tokens(&[tok]), Some(seq_dst), &mut [], None);
+        mlxcel_core::eval(&out);
+        assert_eq!(
+            mlxcel_core::array_to_raw_bytes(&out),
+            *want,
+            "qwen3_next decode step {step} differs after snapshot restore"
+        );
+    }
 }

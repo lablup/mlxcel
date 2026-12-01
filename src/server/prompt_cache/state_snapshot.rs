@@ -69,7 +69,9 @@ impl StatePolicy {
             LayerStateEncoding::Windowed { standard, rotating } => {
                 Some(KvSnapshotNames::new(self.spec.label, standard, rotating))
             }
-            LayerStateEncoding::Chunked { .. } | LayerStateEncoding::Hybrid => None,
+            LayerStateEncoding::Chunked { .. }
+            | LayerStateEncoding::Hybrid
+            | LayerStateEncoding::Qwen4Exp(_) => None,
         }
     }
 
@@ -79,7 +81,9 @@ impl StatePolicy {
             LayerStateEncoding::Chunked { standard, chunked } => Some(
                 KvSnapshotNames::new(self.spec.label, standard, "rotating").with_chunked(chunked),
             ),
-            LayerStateEncoding::Windowed { .. } | LayerStateEncoding::Hybrid => None,
+            LayerStateEncoding::Windowed { .. }
+            | LayerStateEncoding::Hybrid
+            | LayerStateEncoding::Qwen4Exp(_) => None,
         }
     }
 
@@ -152,6 +156,10 @@ impl StatePolicy {
         {
             return Ok(None);
         }
+        if let LayerStateEncoding::Qwen4Exp(_) = self.spec.encoding {
+            return crate::models::qwen4_exp::snapshot::snapshot_layer_state(layers, token_len)
+                .map(Some);
+        }
         let mut snapshot = ModelStateSnapshot::new(self.spec.family, token_len);
         let windowed = self.windowed_names();
         let chunked = self.chunked_names();
@@ -202,6 +210,14 @@ impl StatePolicy {
     ) -> Result<Vec<LayerState>, String> {
         self.check_family(snapshot)?;
         self.check_layers(&fresh)?;
+        if let LayerStateEncoding::Qwen4Exp(cfg) = self.spec.encoding {
+            let restored =
+                crate::models::qwen4_exp::snapshot::restore_layer_state(fresh, snapshot, cfg)?;
+            for (layer_idx, layer) in restored.iter().enumerate() {
+                self.check_restored_layer(layer, &format!("layer{layer_idx}"))?;
+            }
+            return Ok(restored);
+        }
         let windowed = self.windowed_names();
         let chunked = self.chunked_names();
         for (layer_idx, layer) in fresh.iter_mut().enumerate() {
@@ -323,7 +339,9 @@ impl StatePolicy {
                 LayerState::Rotating(cache) => kv_snapshot::truncate_rotating(cache, target, names),
                 LayerState::Chunked(cache) => kv_snapshot::truncate_chunked(cache, target, names),
                 LayerState::Empty => Ok(()),
-                LayerState::Recurrent(_) => Err("this storage cannot be truncated".to_string()),
+                LayerState::KvWithAux { .. } | LayerState::Recurrent(_) => {
+                    Err("this storage cannot be truncated".to_string())
+                }
             };
             cut.map_err(|err| format!("layer{layer_idx}: {err}"))?;
         }
@@ -351,6 +369,8 @@ impl StatePolicy {
             LayerStateEncoding::Chunked { .. } => None,
             LayerStateEncoding::Hybrid => (snapshot.family() == self.spec.family)
                 .then(|| snapshot.subset(hybrid_snapshot::is_checkpoint_tensor)),
+            LayerStateEncoding::Qwen4Exp(_) => (snapshot.family() == self.spec.family)
+                .then(|| snapshot.subset(crate::models::qwen4_exp::snapshot::is_checkpoint_tensor)),
         }
     }
 
@@ -371,6 +391,16 @@ impl StatePolicy {
     ) -> Result<Vec<LayerState>, String> {
         self.check_layers(&fresh)?;
         match self.spec.encoding {
+            LayerStateEncoding::Qwen4Exp(cfg) => {
+                let restored =
+                    crate::models::qwen4_exp::snapshot::restore_layer_state_from_checkpoint(
+                        fresh, checkpoint, donor, cfg,
+                    )?;
+                for (layer_idx, layer) in restored.iter().enumerate() {
+                    self.check_restored_layer(layer, &format!("layer{layer_idx}"))?;
+                }
+                return Ok(restored);
+            }
             LayerStateEncoding::Windowed { .. } => {
                 let names = self
                     .windowed_names()
@@ -458,7 +488,9 @@ impl StatePolicy {
 /// label but an aligned `Turbo4Asym` leaves it holding plain rows.
 fn check_kv_tensors(layer: &LayerState) -> Result<(), String> {
     match layer {
-        LayerState::Kv(cache) if cache.mode != KVCacheMode::Fp16 => {
+        LayerState::Kv(cache) | LayerState::KvWithAux { kv: cache, .. }
+            if cache.mode != KVCacheMode::Fp16 =>
+        {
             let parts = cache.snapshot_parts();
             if !parts.holds_no_rows() {
                 return parts.validate();
@@ -477,7 +509,7 @@ fn check_kv_tensors(layer: &LayerState) -> Result<(), String> {
         _ => {}
     }
     let (keys, values, required_rows) = match layer {
-        LayerState::Kv(cache) => (
+        LayerState::Kv(cache) | LayerState::KvWithAux { kv: cache, .. } => (
             cache.keys.as_deref(),
             cache.values.as_deref(),
             Some(cache.offset),

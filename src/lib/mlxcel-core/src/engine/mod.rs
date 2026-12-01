@@ -530,14 +530,20 @@ impl<M: LanguageModel> Engine<M> {
             }
         }
         if let Some(layers) = self.pool.layer_state_mut(id) {
-            // Scheduler-owned state is rewound here, layer by layer, with no
-            // model hook (issue #3254).
-            for (layer_idx, layer) in layers.iter_mut().enumerate() {
-                layer.rewind_decode_appends(n).map_err(|err| {
-                    EngineError::Rewind(format!(
-                        "decode rewind, sequence {id}, layer {layer_idx}: {err}"
-                    ))
-                })?;
+            if self.model.supports_speculative_verify_rewind() {
+                self.model
+                    .rewind_layer_state(id, layers, n)
+                    .map_err(EngineError::Rewind)?;
+            } else {
+                // Scheduler-owned state is rewound here, layer by layer, with no
+                // model hook (issue #3254).
+                for (layer_idx, layer) in layers.iter_mut().enumerate() {
+                    layer.rewind_decode_appends(n).map_err(|err| {
+                        EngineError::Rewind(format!(
+                            "decode rewind, sequence {id}, layer {layer_idx}: {err}"
+                        ))
+                    })?;
+                }
             }
         } else if self.model.sequence_state_layout().backend == SequenceStateBackend::ModelOwned
             || !self.model.kv_cache_captures_sequence_state()

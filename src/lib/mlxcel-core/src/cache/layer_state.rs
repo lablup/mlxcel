@@ -107,6 +107,9 @@ impl LayerStateKind {
 pub struct RecurrentState {
     tensors: Vec<(&'static str, Option<UniquePtr<MlxArray>>)>,
     pub offset: i32,
+    /// Optional host-side per-row token contexts (e.g. Qwen4-Exp PLE n-gram
+    /// history). `None` for layers that do not carry host-side token contexts.
+    pub token_contexts: Option<Vec<Vec<i64>>>,
 }
 
 impl RecurrentState {
@@ -119,6 +122,17 @@ impl RecurrentState {
         Self {
             tensors: names.iter().map(|name| (*name, None)).collect(),
             offset: 0,
+            token_contexts: None,
+        }
+    }
+
+    /// An empty state with `names` declared in snapshot order and host-side
+    /// token contexts enabled.
+    pub fn with_slots_and_contexts(names: &[&'static str]) -> Self {
+        Self {
+            tensors: names.iter().map(|name| (*name, None)).collect(),
+            offset: 0,
+            token_contexts: Some(Vec::new()),
         }
     }
 
@@ -165,6 +179,9 @@ impl RecurrentState {
             *tensor = None;
         }
         self.offset = 0;
+        if let Some(contexts) = &mut self.token_contexts {
+            contexts.clear();
+        }
     }
 
     /// Bytes held by the stored tensors.
@@ -183,6 +200,12 @@ impl RecurrentState {
 /// (ADR 0008, ADR 0009), so the storage behind a layer picks its kernel.
 pub enum LayerState {
     Kv(KVCache),
+    /// Full-attention KV cache paired with per-layer auxiliary tensors (for
+    /// example Qwen4-Exp's QSA sparse-attention index).
+    KvWithAux {
+        kv: KVCache,
+        aux: RecurrentState,
+    },
     Rotating(RotatingKVCache),
     Chunked(ChunkedKVCache),
     Recurrent(RecurrentState),
@@ -237,6 +260,7 @@ impl LayerState {
     pub fn matches_kind(&self, kind: LayerStateKind) -> bool {
         match (self, kind) {
             (Self::Kv(_), LayerStateKind::Full)
+            | (Self::KvWithAux { .. }, LayerStateKind::Full)
             | (Self::Recurrent(_), LayerStateKind::Recurrent)
             | (Self::Empty, LayerStateKind::None) => true,
             (Self::Rotating(cache), LayerStateKind::Sliding { window }) => cache.max_size == window,
@@ -249,6 +273,7 @@ impl LayerState {
     pub const fn storage_name(&self) -> &'static str {
         match self {
             Self::Kv(_) => "full",
+            Self::KvWithAux { .. } => "full+aux",
             Self::Rotating(_) => "sliding",
             Self::Chunked(_) => "chunked",
             Self::Recurrent(_) => "recurrent",
@@ -259,7 +284,7 @@ impl LayerState {
     /// Tokens this layer has consumed (the RoPE position of the next token).
     pub fn offset(&self) -> i32 {
         match self {
-            Self::Kv(cache) => cache.offset,
+            Self::Kv(cache) | Self::KvWithAux { kv: cache, .. } => cache.offset,
             Self::Rotating(cache) => cache.offset,
             Self::Chunked(cache) => cache.offset,
             Self::Recurrent(state) => state.offset,
@@ -272,7 +297,7 @@ impl LayerState {
     /// attention KV, so paged shadow accounting reserves no blocks for it.
     pub fn visible_len(&self) -> usize {
         match self {
-            Self::Kv(cache) => cache.seq_len().max(0) as usize,
+            Self::Kv(cache) | Self::KvWithAux { kv: cache, .. } => cache.seq_len().max(0) as usize,
             Self::Rotating(cache) => cache.visible_len().max(0) as usize,
             Self::Chunked(cache) => (cache.offset - cache.get_start_position()).max(0) as usize,
             Self::Recurrent(_) | Self::Empty => 0,
@@ -287,6 +312,7 @@ impl LayerState {
         };
         match self {
             Self::Kv(cache) => cache.nbytes(),
+            Self::KvWithAux { kv, aux } => kv.nbytes() + aux.nbytes(),
             Self::Rotating(cache) => pair(&cache.keys, &cache.values),
             Self::Chunked(cache) => pair(&cache.keys, &cache.values),
             Self::Recurrent(state) => state.nbytes(),
@@ -317,7 +343,7 @@ impl LayerState {
             }
             Self::Rotating(cache) => cache.rewind_padded_prefill(excess),
             Self::Empty => Ok(()),
-            Self::Chunked(_) | Self::Recurrent(_) => Err(format!(
+            Self::KvWithAux { .. } | Self::Chunked(_) | Self::Recurrent(_) => Err(format!(
                 "a {} layer cannot drop {excess} pad positions",
                 self.storage_name()
             )),
@@ -347,7 +373,7 @@ impl LayerState {
             }
             Self::Rotating(cache) => cache.rewind_decode_writes(n),
             Self::Empty => Ok(()),
-            Self::Chunked(_) | Self::Recurrent(_) => Err(format!(
+            Self::KvWithAux { .. } | Self::Chunked(_) | Self::Recurrent(_) => Err(format!(
                 "a {} layer cannot rewind {n} decode appends",
                 self.storage_name()
             )),
@@ -366,14 +392,28 @@ impl LayerState {
 
     pub fn as_kv(&self) -> Option<&KVCache> {
         match self {
-            Self::Kv(cache) => Some(cache),
+            Self::Kv(cache) | Self::KvWithAux { kv: cache, .. } => Some(cache),
             _ => None,
         }
     }
 
     pub fn as_kv_mut(&mut self) -> Option<&mut KVCache> {
         match self {
-            Self::Kv(cache) => Some(cache),
+            Self::Kv(cache) | Self::KvWithAux { kv: cache, .. } => Some(cache),
+            _ => None,
+        }
+    }
+
+    pub fn as_kv_with_aux(&self) -> Option<(&KVCache, &RecurrentState)> {
+        match self {
+            Self::KvWithAux { kv, aux } => Some((kv, aux)),
+            _ => None,
+        }
+    }
+
+    pub fn as_kv_with_aux_mut(&mut self) -> Option<(&mut KVCache, &mut RecurrentState)> {
+        match self {
+            Self::KvWithAux { kv, aux } => Some((kv, aux)),
             _ => None,
         }
     }
@@ -434,7 +474,9 @@ impl KvAttention for LayerState {
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         match self {
-            Self::Kv(cache) => KVCache::attend(cache, q, new_keys, new_values, scale, mask),
+            Self::Kv(cache) | Self::KvWithAux { kv: cache, .. } => {
+                KVCache::attend(cache, q, new_keys, new_values, scale, mask)
+            }
             Self::Rotating(cache) => {
                 RotatingKVCache::attend(cache, q, new_keys, new_values, scale, mask)
             }

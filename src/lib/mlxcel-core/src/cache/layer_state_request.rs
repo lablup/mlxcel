@@ -19,6 +19,24 @@
 use super::SequenceId;
 use crate::ffi::MlxArray;
 
+/// Shape and geometry parameters needed to validate and trim a Qwen4-Exp
+/// snapshot or checkpoint on the generic scheduler-owned path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Qwen4ExpSnapshotConfig {
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub indexer_head_dim: usize,
+    pub indexer_compress_ratio: usize,
+    pub indexer_block_topk: usize,
+    pub linear_num_value_heads: usize,
+    pub linear_value_head_dim: usize,
+    pub linear_key_head_dim: usize,
+    pub linear_num_key_heads: usize,
+    pub linear_conv_kernel_dim: usize,
+    pub ple_conv_kernel_size: usize,
+    pub ngram_size: usize,
+}
+
 /// How a family's per-layer state is named inside a
 /// [`crate::generate::ModelStateSnapshot`]. The encodings predate scheduler
 /// ownership, and stored snapshots must stay readable, so the generic
@@ -41,6 +59,10 @@ pub enum LayerStateEncoding {
     /// `layer{i}.linear.{slot}` for a recurrent one; every offset is the
     /// snapshot's token length.
     Hybrid,
+    /// `qwen4_exp` snapshot encoding: top-level `layers`, per-layer `kind`,
+    /// `conv_state`/`state_cache`/`ple.{conv_state,contexts}` on linear layers,
+    /// and `kv.*` + `qsa.{raw_keys,positions,block_keys}` on attention layers.
+    Qwen4Exp(Qwen4ExpSnapshotConfig),
 }
 
 /// The snapshot vocabulary of a scheduler-owned family.
