@@ -565,6 +565,7 @@ fn rewind_decode_appends_unwinds_the_newest_forward_and_refuses_beyond_it() {
     let kept = [5, 9, 21, 33];
     let (ref_logits, _) = reference(&model, &prompt, &kept, &probes);
 
+    let model = crate::models::pooled_model::Pooled::new(model);
     let seq = SequenceId::from_raw(7);
     model.prepare_sequence_state(seq);
     let mut none: [mlxcel_core::layers::KVCache; 0] = [];
@@ -638,9 +639,13 @@ fn mtp_prefill_follows_the_classic_chunk_plan() {
     let model = tiny_model(&fixture("model"));
     let prompt = prompt_tokens(39);
     let seq = SequenceId::from_raw(11);
-    model.prepare_sequence_state(seq);
-    let (logits, streams) =
-        model.forward_prefill_with_streams_for_sequence(&ids(&prompt), Some(seq), 16);
+    let mut state = model.make_layer_state().expect("layer state");
+    let (logits, streams) = model.forward_prefill_with_streams_for_sequence(
+        &ids(&prompt),
+        Some(seq),
+        Some(&mut state),
+        16,
+    );
     assert_eq!(mlxcel_core::array_shape(&streams)[1], prompt.len() as i32);
 
     let mut caches = model.make_internal_caches();
@@ -673,9 +678,9 @@ fn mtp_adapter_prefill_runs_in_the_configured_chunk_size() {
     let prompt = prompt_tokens(39);
     for (seq, chunk, expected_pieces) in [(21, 16, 3), (22, 39, 1), (23, 0, 1)] {
         let seq = SequenceId::from_raw(seq);
-        model.prepare_sequence_state(seq);
-        let adapter =
-            Qwen4ExpMtpTargetAdapter::new(&model, Some(seq)).with_prefill_chunk_size(chunk);
+        let mut state = model.make_layer_state().expect("layer state");
+        let adapter = Qwen4ExpMtpTargetAdapter::for_sequence(&model, seq, Some(&mut state))
+            .with_prefill_chunk_size(chunk);
         super::trace::start();
         let (_, output, _) = adapter.prefill_and_seed(
             &prompt,

@@ -387,6 +387,7 @@ impl MLP {
 // MoE Layer.
 /// MoE Gate for routing
 pub struct MoEGate {
+    pub(crate) precise_greedy: bool,
     pub weight: UniquePtr<MlxArray>,
     pub num_experts_per_tok: usize,
     pub routed_scaling_factor: f32,
@@ -398,19 +399,21 @@ impl MoEGate {
         let weight_t = mlxcel_core::transpose(&self.weight);
         let gates = mlxcel_core::matmul(x, &weight_t);
 
-        // Softmax scores
-        let scores = mlxcel_core::softmax(&gates, -1);
-
         let k = self.num_experts_per_tok as i32;
-
-        // Top-k selection using argpartition
-        // Negate scores to get top-k (largest values)
-        let neg_scores = mlxcel_core::negative(&scores);
-        let indices = mlxcel_core::argpartition(&neg_scores, k - 1, -1);
-
-        // Slice to get top-k indices: [..., :k]
-        let indices_shape = mlxcel_core::array_shape(&indices);
-        let topk_indices = mlxcel_core::slice(&indices, &[0, 0], &[indices_shape[0], k]);
+        let (scores, topk_indices) = if self.precise_greedy {
+            // mlx-vlm's OCR gate partitions the positive scores. Negating and
+            // taking the front can select different experts at a bf16 tie.
+            let scores = mlxcel_core::softmax_precise(&gates, -1);
+            let n = mlxcel_core::array_shape(&scores)[1];
+            let order = mlxcel_core::argpartition(&scores, n - k, -1);
+            let indices = mlxcel_core::utils::slice_axis(&order, -1, n - k, n);
+            (scores, indices)
+        } else {
+            let scores = mlxcel_core::softmax(&gates, -1);
+            let order = mlxcel_core::argpartition(&mlxcel_core::negative(&scores), k - 1, -1);
+            let indices = mlxcel_core::utils::slice_axis(&order, -1, 0, k);
+            (scores, indices)
+        };
 
         // Get corresponding scores
         let topk_scores = mlxcel_core::take_along_axis(&scores, &topk_indices, -1);
@@ -938,6 +941,7 @@ impl MoE {
         // Load gate
         let gate_weight = get_weight_copy(weights, &format!("{}.gate.weight", moe_prefix))?;
         let gate = MoEGate {
+            precise_greedy: false,
             weight: gate_weight,
             num_experts_per_tok: args.num_experts_per_tok.unwrap_or(1),
             routed_scaling_factor: args.routed_scaling_factor,

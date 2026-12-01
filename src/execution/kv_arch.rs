@@ -133,6 +133,9 @@ pub struct KvSizing {
     pub mode: KVCacheMode,
     /// True when the last layer stays FP16 while the others use `mode`.
     pub fp16_last_layer: bool,
+    /// True when `--swa-full` lifts sliding-window caps so sliding layers
+    /// size at the full context length (issue #3257).
+    pub swa_full: bool,
 }
 
 impl KvSizing {
@@ -142,7 +145,15 @@ impl KvSizing {
         Self {
             mode,
             fp16_last_layer: false,
+            swa_full: false,
         }
+    }
+
+    /// Return a copy with `--swa-full` full-context sliding sizing set.
+    #[must_use]
+    pub const fn with_swa_full(mut self, swa_full: bool) -> Self {
+        self.swa_full = swa_full;
+        self
     }
 }
 
@@ -157,6 +168,10 @@ impl From<KVCacheMode> for KvSizing {
 pub struct KvArchEstimate {
     /// Total KV-cache bytes at the requested context/batch/dtype.
     pub total_bytes: u64,
+    /// Bytes contributed by sliding-window layers (`window.is_some()`), sized
+    /// either at their window or at the full context when windows are lifted
+    /// (`estimate_kv_arch_unwindowed_from_config` or `KvSizing::swa_full`).
+    pub sliding_bytes: u64,
     /// Steady-state marginal bytes per *additional* token: the sum over
     /// full-context (uncapped) layers only. Sliding/SSM layers stop growing
     /// past their window, so they contribute 0 to the long-context margin.
@@ -166,6 +181,21 @@ pub struct KvArchEstimate {
     pub kind: KvArchKind,
     /// One-line human description for `mlxcel inspect`.
     pub detail: String,
+}
+
+/// Windowed vs full-size sliding-layer KV estimates for `--swa-full` startup
+/// logging (issue #3257).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlidingKvEstimate {
+    /// Sliding-layer KV bytes with the checkpoint's sliding window applied.
+    pub windowed_bytes: u64,
+    /// Sliding-layer KV bytes with `--swa-full` keeping every sliding block up
+    /// to `ctx_len`.
+    pub full_bytes: u64,
+    /// Total KV bytes (sliding + global) with windows applied.
+    pub total_windowed_bytes: u64,
+    /// Total KV bytes (sliding + global) with windows lifted (`--swa-full`).
+    pub total_full_bytes: u64,
 }
 
 /// Round a token count up to the next [`KV_CACHE_ALLOC_STEP`] (256) so the
@@ -860,13 +890,22 @@ fn classify(
     ))
 }
 
-/// Compute the total bytes and steady-state marginal rate for a set of groups.
-fn sum_groups(groups: &[KvGroup], ctx: u64, int8: bool, batch: u64) -> (u64, u64) {
+/// Compute the total bytes, steady-state marginal rate, and sliding-layer
+/// bytes for a set of groups.
+fn sum_groups(
+    groups: &[KvGroup],
+    ctx: u64,
+    int8: bool,
+    batch: u64,
+    apply_windows: bool,
+) -> (u64, u64, u64) {
     let rounded_ctx = round_ctx(ctx);
     let mut total = 0u64;
     let mut marginal = 0u64;
+    let mut sliding = 0u64;
     for g in groups {
-        let effective = match g.window {
+        let effective_window = if apply_windows { g.window } else { None };
+        let effective = match effective_window {
             Some(w) => rounded_ctx.min(round_ctx(w)),
             None => rounded_ctx,
         };
@@ -874,23 +913,33 @@ fn sum_groups(groups: &[KvGroup], ctx: u64, int8: bool, batch: u64) -> (u64, u64
             .bytes_per_token(int8)
             .saturating_mul(effective)
             .saturating_mul(batch);
-        total = total.saturating_add(per_layer_at_ctx.saturating_mul(g.layers));
-        if g.window.is_none() {
+        let group_bytes = per_layer_at_ctx.saturating_mul(g.layers);
+        total = total.saturating_add(group_bytes);
+        if g.window.is_some() {
+            sliding = sliding.saturating_add(group_bytes);
+        }
+        if effective_window.is_none() {
             let per_layer_per_token = g.bytes_per_token(int8).saturating_mul(batch);
             marginal = marginal.saturating_add(per_layer_per_token.saturating_mul(g.layers));
         }
     }
-    (total, marginal)
+    (total, marginal, sliding)
 }
 
 /// Extra bytes one FP16 layer costs over an INT8 one, taking the widest layer
 /// of the stack: `(at ctx_len, per additional token)`.
-fn fp16_last_layer_extra(groups: &[KvGroup], ctx: u64, batch: u64) -> (u64, u64) {
+fn fp16_last_layer_extra(
+    groups: &[KvGroup],
+    ctx: u64,
+    batch: u64,
+    apply_windows: bool,
+) -> (u64, u64) {
     let rounded_ctx = round_ctx(ctx);
     let mut total = 0u64;
     let mut marginal = 0u64;
     for g in groups.iter().filter(|g| g.layers > 0) {
-        let effective = match g.window {
+        let effective_window = if apply_windows { g.window } else { None };
+        let effective = match effective_window {
             Some(w) => rounded_ctx.min(round_ctx(w)),
             None => rounded_ctx,
         };
@@ -903,7 +952,7 @@ fn fp16_last_layer_extra(groups: &[KvGroup], ctx: u64, batch: u64) -> (u64, u64)
             .saturating_sub(g.bytes_per_token(true))
             .saturating_mul(batch);
         total = total.max(per_token.saturating_mul(effective));
-        if g.window.is_none() {
+        if effective_window.is_none() {
             marginal = marginal.max(per_token);
         }
     }
@@ -998,7 +1047,7 @@ pub fn estimate_kv_arch_from_config(
         ctx_len,
         kv_mode,
         batch,
-        true,
+        !kv_mode.swa_full,
         deepseek_v2_caches_latent(kv_mode.mode),
     )
 }
@@ -1027,6 +1076,57 @@ pub fn estimate_kv_arch_unwindowed_from_config(
         batch,
         false,
         deepseek_v2_caches_latent(kv_mode.mode),
+    )
+}
+
+/// Pair the windowed and full-context sliding-layer KV estimates for startup
+/// `--swa-full` logging (issue #3257).
+///
+/// Returns `None` when the config cannot be classified or has no sliding-window
+/// layers.
+#[must_use]
+pub fn estimate_sliding_kv_from_config(
+    config: &Value,
+    ctx_len: u64,
+    kv_mode: impl Into<KvSizing>,
+    batch: u64,
+) -> Option<SlidingKvEstimate> {
+    let base_sizing = kv_mode.into().with_swa_full(false);
+    let windowed = estimate_kv_arch_from_config(config, ctx_len, base_sizing, batch)?;
+    let full = estimate_kv_arch_unwindowed_from_config(config, ctx_len, base_sizing, batch)?;
+    if windowed.sliding_bytes == 0 && full.sliding_bytes == 0 {
+        return None;
+    }
+    Some(SlidingKvEstimate {
+        windowed_bytes: windowed.sliding_bytes,
+        full_bytes: full.sliding_bytes,
+        total_windowed_bytes: windowed.total_bytes,
+        total_full_bytes: full.total_bytes,
+    })
+}
+
+/// Filesystem wrapper around [`estimate_sliding_kv_from_config`].
+#[must_use]
+pub fn estimate_sliding_kv_from_model_dir(
+    model_dir: &Path,
+    ctx_len: u64,
+    kv_mode: impl Into<KvSizing>,
+    batch: u64,
+) -> Option<SlidingKvEstimate> {
+    let config_str = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
+    let config_str = crate::models::sanitize_config_json(&config_str);
+    let config: Value = serde_json::from_str(&config_str).ok()?;
+    estimate_sliding_kv_from_config(&config, ctx_len, kv_mode, batch)
+}
+
+/// Format the `--swa-full` startup `info` line reporting both the windowed and
+/// full-size sliding KV estimates at `ctx_len` (issue #3257).
+#[must_use]
+pub fn format_swa_full_startup_log(ctx_len: u64, est: &SlidingKvEstimate) -> String {
+    format!(
+        "--swa-full enabled (ctx_len = {ctx_len}): sliding KV per sequence = {} full vs {} windowed",
+        crate::execution::memory_estimate::format_bytes(est.full_bytes),
+        crate::execution::memory_estimate::format_bytes(est.windowed_bytes),
     )
 }
 
@@ -1087,26 +1187,23 @@ fn estimate_kv_arch_inner(
     // The width the latent is packed at in this mode: 8, or 4 under
     // `--mla-latent-quant int4` (issue #3179).
     let v2_latent_bits = mlxcel_core::mla::latent_cache_bits(sizing.mode).map(|bits| bits as u64);
-    let (mut groups, kind) = classify(&text, model_type, v2_latent, v2_latent_bits)?;
+    let (groups, kind) = classify(&text, model_type, v2_latent, v2_latent_bits)?;
     // The detail line describes the architecture, so it keeps the windows even
     // when the byte figure below ignores them.
     let mut detail = detail_line(&groups, kind);
-    if !apply_windows {
-        for group in &mut groups {
-            group.window = None;
-        }
-    }
     // Only INT8 narrows the storage; the Turbo modes keep the FP16 width here,
     // which overestimates their packed V side (the safe direction). A
     // quantized MLA latent carries its own rate (`fixed_bytes_per_token`).
     let int8 = sizing.mode == KVCacheMode::Int8;
-    let (mut total_bytes, mut marginal_bytes_per_token) = sum_groups(&groups, ctx_len, int8, batch);
+    let (mut total_bytes, mut marginal_bytes_per_token, sliding_bytes) =
+        sum_groups(&groups, ctx_len, int8, batch, apply_windows);
     if int8 && sizing.fp16_last_layer {
         // The last layer stays FP16 (`--kv-skip-last-layer`), one byte wider
         // per element. The stack's order is not kept here, so charge the
         // widest layer: exact for a uniform stack, and for a sliding/hybrid
         // one it rounds up (the last layer may be a narrower or non-KV one).
-        let (total_extra, marginal_extra) = fp16_last_layer_extra(&groups, ctx_len, batch);
+        let (total_extra, marginal_extra) =
+            fp16_last_layer_extra(&groups, ctx_len, batch, apply_windows);
         total_bytes = total_bytes.saturating_add(total_extra);
         marginal_bytes_per_token = marginal_bytes_per_token.saturating_add(marginal_extra);
     }
@@ -1121,6 +1218,7 @@ fn estimate_kv_arch_inner(
     }
     Some(KvArchEstimate {
         total_bytes,
+        sliding_bytes,
         marginal_bytes_per_token,
         kind,
         detail,
@@ -1430,6 +1528,74 @@ mod tests {
         assert_eq!(e.detail, est(&cfg, 3328).detail);
     }
 
+    /// Gemma 4 12B's text config: 40 sliding layers at 8 x 256 (320 KiB/tok,
+    /// window 1024) and 8 global layers at 4 x 512.
+    fn gemma4_12b_text() -> Value {
+        let mut layer_types = Vec::new();
+        for i in 0..48 {
+            layer_types.push(if (i + 1) % 6 == 0 {
+                "full_attention"
+            } else {
+                "sliding_attention"
+            });
+        }
+        json!({
+            "model_type": "gemma4",
+            "text_config": {
+                "model_type": "gemma4_text",
+                "num_hidden_layers": 48,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "num_global_key_value_heads": 4,
+                "head_dim": 256,
+                "global_head_dim": 512,
+                "sliding_window": 1024,
+                "layer_types": layer_types,
+            },
+        })
+    }
+
+    #[test]
+    fn swa_full_sliding_kv_estimates_pin_gemma4_12b_at_8k_32k_128k() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let cfg = gemma4_12b_text();
+
+        // 8k: 320 MiB windowed vs 2.5 GiB full.
+        let est_8k = estimate_sliding_kv_from_config(&cfg, 8192, KVCacheMode::Fp16, 1)
+            .expect("gemma-4-12b has sliding layers");
+        assert_eq!(est_8k.windowed_bytes, 320 * MIB);
+        assert_eq!(est_8k.full_bytes, 2_560 * MIB); // 2.5 GiB
+
+        let log_line = format_swa_full_startup_log(8192, &est_8k);
+        assert!(log_line.contains("2.50 GiB"), "{log_line}");
+        assert!(log_line.contains("320.0 MiB"), "{log_line}");
+        assert!(log_line.contains("--swa-full"), "{log_line}");
+
+        // 32k: 320 MiB windowed vs 10 GiB full; 128k: 320 MiB vs 40 GiB.
+        let est_32k =
+            estimate_sliding_kv_from_config(&cfg, 32_768, KVCacheMode::Fp16, 1).expect("32k");
+        assert_eq!(est_32k.windowed_bytes, 320 * MIB);
+        assert_eq!(est_32k.full_bytes, 10 * GIB);
+
+        let est_128k =
+            estimate_sliding_kv_from_config(&cfg, 131_072, KVCacheMode::Fp16, 1).expect("128k");
+        assert_eq!(est_128k.windowed_bytes, 320 * MIB);
+        assert_eq!(est_128k.full_bytes, 40 * GIB);
+
+        // `KvSizing::with_swa_full(true)` feeds the full-size total into the
+        // standard estimator used by preflight and `--ctx-size` admission.
+        let swa_total = estimate_kv_arch_from_config(
+            &cfg,
+            8192,
+            KvSizing::uniform(KVCacheMode::Fp16).with_swa_full(true),
+            1,
+        )
+        .expect("swa_full estimate");
+        assert_eq!(swa_total.total_bytes, est_8k.total_full_bytes);
+        assert_eq!(swa_total.sliding_bytes, 2_560 * MIB);
+    }
+
     #[test]
     fn mla_v3_uses_compressed_latent() {
         let cfg = json!({
@@ -1555,6 +1721,7 @@ mod tests {
         let sizing = KvSizing {
             mode: KVCacheMode::Int8,
             fp16_last_layer: true,
+            swa_full: false,
         };
         let e = estimate_kv_arch_inner(&deepseek_v2_lite_cfg(), 2048, sizing, 1, true, true)
             .expect("estimate");

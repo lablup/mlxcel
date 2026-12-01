@@ -16,17 +16,21 @@
 // Reference: https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/mamba2.py
 
 use super::recurrent_batch::split_mamba2;
-use mlxcel_core::cache::{CachePool, SequenceId, SequenceStateLayout};
-use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode_with_ids};
+use mlxcel_core::cache::{
+    LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind, LayerStateSnapshotSpec,
+    RecurrentState, SequenceId,
+};
+use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
 use mlxcel_core::layers::{RMSNorm, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::utils::{silu, slice_axis};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::path::Path;
 
-use super::model_owned::ModelOwnedSequenceState;
 use super::recurrent_snapshot::{push_optional, restore_optional};
+use super::ssm_layer_state::{LayerStateCodec, LentStates, check_forward_rows, refuse_sequence_id};
 use crate::models::gpt2::validate_embedding_table;
 
 // Configuration.
@@ -660,14 +664,61 @@ impl ResidualBlock {
 
 // Full Mamba2 Model.
 
+const MAMBA2_SLOTS: [&str; 2] = ["conv_state", "ssm_state"];
+
+pub(crate) const MAMBA2_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec = LayerStateSnapshotSpec {
+    family: "mamba2",
+    label: "Mamba2",
+    encoding: LayerStateEncoding::RecurrentHybrid {
+        attention: None,
+        attention_modes: false,
+        rotating: None,
+        recurrent: None,
+        skip_empty_index: false,
+    },
+};
+
+impl LayerStateCodec for Mamba2Cache {
+    fn check_layer_state(layer: &LayerState, layer_idx: usize) -> Result<(), String> {
+        if matches!(layer, LayerState::Recurrent(_)) {
+            Ok(())
+        } else {
+            Err(format!(
+                "Mamba2 forward over a {} layer {layer_idx}: expected recurrent state",
+                layer.storage_name()
+            ))
+        }
+    }
+
+    fn take_from_layer_state(layer: &mut LayerState) -> Self {
+        match layer {
+            LayerState::Recurrent(state) => Self {
+                conv_state: state.take(MAMBA2_SLOTS[0]),
+                ssm_state: state.take(MAMBA2_SLOTS[1]),
+            },
+            _ => unreachable!("every layer was checked above"),
+        }
+    }
+
+    fn return_to_layer_state(self, layer: &mut LayerState) {
+        match layer {
+            LayerState::Recurrent(state) => {
+                state.put(MAMBA2_SLOTS[0], self.conv_state);
+                state.put(MAMBA2_SLOTS[1], self.ssm_state);
+            }
+            _ => unreachable!("layer kind does not change while lent"),
+        }
+    }
+}
+
 pub struct Mamba2Model {
     config: Mamba2Config,
     embeddings: UnifiedEmbedding,
     layers: Vec<ResidualBlock>,
     norm_f: RMSNorm,
     lm_head: Option<UnifiedLinear>,
-    /// Internal caches for LanguageModel trait compatibility
-    sequence_state: ModelOwnedSequenceState<Mamba2Cache>,
+    /// Fallback slot for id-less bare `forward` calls (CLI / benchmarks).
+    fallback: RefCell<Vec<Mamba2Cache>>,
 }
 
 impl Mamba2Model {
@@ -989,7 +1040,7 @@ impl Mamba2Model {
             layers,
             norm_f,
             lm_head,
-            sequence_state: ModelOwnedSequenceState::new(internal_caches),
+            fallback: RefCell::new(internal_caches),
         })
     }
 }
@@ -1004,18 +1055,12 @@ impl LanguageModel for Mamba2Model {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        // Mamba2 uses internal caching (Mamba2Cache) instead of KV cache
-        // We use model-owned state to isolate scheduler sequence ids while
-        // retaining a fallback slot for CLI / benchmark paths.
-        self.sequence_state
-            .with_sequence_state(None, |internal| self.forward_with_caches(input, internal))
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input, &mut fallback)
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
-        // Reset fallback internal caches
-        self.sequence_state
-            .replace_internal(Mamba2Model::make_caches(self));
-        // Return dummy KV caches for trait compatibility
+        *self.fallback.borrow_mut() = Mamba2Model::make_caches(self);
         (0..self.config.num_hidden_layers)
             .map(|_| KVCache::new())
             .collect()
@@ -1025,11 +1070,30 @@ impl LanguageModel for Mamba2Model {
         self.config.num_hidden_layers
     }
 
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(vec![
+            LayerStateKind::Recurrent;
+            self.config.num_hidden_layers
+        ])
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(
+            (0..self.config.num_hidden_layers)
+                .map(|_| LayerState::Recurrent(RecurrentState::with_slots(&MAMBA2_SLOTS)))
+                .collect(),
+        )
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(MAMBA2_LAYER_STATE_SNAPSHOT)
+    }
+
     /// No mode table: report the real storage so the server does not fall back to the configured
     /// table (issue #2790). Every layer is SSM state, no KV.
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<mlxcel_core::cache::KVCacheMode>>> {
         crate::models::model_owned::table_less_storage_modes(self.config.num_hidden_layers, |_| {
-            mlxcel_core::cache::LayerStateKind::None
+            LayerStateKind::Recurrent
         })
     }
 
@@ -1038,27 +1102,74 @@ impl LanguageModel for Mamba2Model {
     }
 
     fn supports_batching(&self) -> bool {
-        true // Recurrent states are model-owned and isolated by sequence id.
+        true
     }
 
     fn batched_decode_kind(&self) -> BatchedDecodeKind {
         BatchedDecodeKind::Native
     }
 
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.num_layers())
+    fn supports_snapshot_reuse(&self) -> bool {
+        true
     }
 
-    fn sync_sequence_storage(
+    fn reset_runtime_state(&self) {
+        *self.fallback.borrow_mut() = Mamba2Model::make_caches(self);
+    }
+
+    fn forward_layer_state(
         &self,
-        seq_id: SequenceId,
-        cache_pool: &mut CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_existing_sequence_state(seq_id, |state| {
-                // Pure Mamba2 has fixed-size recurrent state, not a growing KV cache.
-                cache_pool.sync_paged_state_with_lengths(seq_id, &vec![0; state.len()])
-            })?
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        check_forward_rows("Mamba2", &shape, rows, self.num_layers())?;
+        if let [state] = rows {
+            let mut caches = LentStates::<Mamba2Cache>::take(state)?;
+            return Ok(self.forward_rows_with_caches(
+                request.input_ids,
+                &mut caches,
+                request.last_pos,
+            ));
+        }
+        if request.input_embeddings.is_some() || request.last_pos.is_some() {
+            return Err(
+                "Mamba2 forward: a multi-row batch takes token ids and returns every position"
+                    .to_string(),
+            );
+        }
+        let mut lent: Vec<LentStates<'_, Mamba2Cache>> = rows
+            .iter_mut()
+            .map(|state| LentStates::<Mamba2Cache>::take(state))
+            .collect::<Result<_, _>>()?;
+        let mut typed: Vec<Vec<Mamba2Cache>> = lent.iter_mut().map(LentStates::take_vec).collect();
+        let mixed = typed.windows(2).any(|pair| {
+            pair[0].iter().zip(&pair[1]).any(|(a, b)| {
+                (a.conv_state.is_some(), a.ssm_state.is_some())
+                    != (b.conv_state.is_some(), b.ssm_state.is_some())
+            })
+        });
+        let logits = if shape[1] != 1 || request.mask.is_some() || mixed {
+            let outputs: Vec<_> = typed
+                .iter_mut()
+                .enumerate()
+                .map(|(row, caches)| {
+                    let input = mlxcel_core::slice(
+                        request.input_ids,
+                        &[row as i32, 0],
+                        &[row as i32 + 1, shape[1]],
+                    );
+                    self.forward_with_caches(&input, caches)
+                })
+                .collect();
+            mlxcel_core::concatenate_many(&outputs.iter().map(|row| &**row).collect::<Vec<_>>(), 0)
+        } else {
+            self.forward_batched_decode_with_caches(request.input_ids, &mut typed)
+        };
+        for (row, caches) in lent.iter_mut().zip(typed) {
+            row.replace(caches);
+        }
+        Ok(logits)
     }
 
     fn forward_batched(
@@ -1075,152 +1186,52 @@ impl LanguageModel for Mamba2Model {
         input_ids: &MlxArray,
         seq_ids: Option<&[SequenceId]>,
         batch_caches: &mut [&mut [KVCache]],
-        mask: Option<&MlxArray>,
+        _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input_ids);
-        assert_eq!(shape.len(), 2, "Mamba2 batch input must have rank two");
-        assert_eq!(
-            shape[0] as usize,
+        let seq_len = crate::models::ssm_layer_state::check_legacy_batched_with_ids(
+            "Mamba2",
+            input_ids,
+            seq_ids,
             batch_caches.len(),
-            "Mamba2 input/cache row mismatch"
         );
-        if let Some(ids) = seq_ids {
-            assert_eq!(
-                ids.len(),
-                batch_caches.len(),
-                "Mamba2 input/sequence-id row mismatch"
-            );
+        if batch_caches.is_empty() {
+            return crate::models::ssm_layer_state::empty_batched_logits(seq_len);
         }
-        route_batched_decode_with_ids(self, input_ids, seq_ids, batch_caches, |batch_caches| {
-            let ids = seq_ids.expect("Mamba2 model-owned batched decode requires sequence ids");
-            self.sequence_state
-                .validate_sequence_states(ids)
-                .unwrap_or_else(|err| panic!("Mamba2 batched decode: {err}"));
-            let initialized: Vec<_> = ids
-                .iter()
-                .map(|id| {
-                    self.sequence_state
-                        .with_sequence_state_ref(*id, |states| {
-                            states
-                                .iter()
-                                .map(|state| {
-                                    (state.conv_state.is_some(), state.ssm_state.is_some())
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .expect("validated Mamba2 sequence state")
-                })
-                .collect();
-            let mixed = initialized.windows(2).any(|rows| rows[0] != rows[1]);
-            if shape[1] != 1 || mask.is_some() || mixed {
-                let logits: Vec<_> = batch_caches
-                    .iter_mut()
-                    .enumerate()
-                    .map(|(row, caches)| {
-                        let input = mlxcel_core::slice(
-                            input_ids,
-                            &[row as i32, 0],
-                            &[row as i32 + 1, shape[1]],
-                        );
-                        self.forward_with_sequence_id(&input, Some(ids[row]), caches, mask)
-                    })
-                    .collect();
-                return mlxcel_core::concatenate_many(
-                    &logits
-                        .iter()
-                        .map(|row| row.as_ref().unwrap())
-                        .collect::<Vec<_>>(),
-                    0,
-                );
-            }
-            self.sequence_state
-                .with_batched_sequence_states(ids, |rows| {
-                    self.forward_batched_decode_with_caches(input_ids, rows)
-                })
-                .unwrap_or_else(|err| panic!("Mamba2 batched decode: {err}"))
-        })
-    }
-
-    fn prepare_sequence_state(&self, seq_id: mlxcel_core::cache::SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, Mamba2Model::make_caches(self));
-    }
-
-    fn release_sequence_state_by_id(&self, seq_id: mlxcel_core::cache::SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input_ids, &mut fallback)
     }
 
     fn forward_with_sequence_id(
         &self,
         input_ids: &MlxArray,
-        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || Mamba2Model::make_caches(self),
-            |internal| self.forward_with_caches(input_ids, internal),
-        )
+        if let Some(id) = seq_id {
+            refuse_sequence_id("Mamba2", id);
+        }
+        let mut fallback = self.fallback.borrow_mut();
+        self.forward_with_caches(input_ids, &mut fallback)
     }
 
     fn last_row_logits(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        seq_id: Option<mlxcel_core::cache::SequenceId>,
+        seq_id: Option<SequenceId>,
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
-        // No embeddings path: decline so the default keeps its behavior.
         if input_embeddings.is_some() {
             return None;
         }
-        Some(self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || Mamba2Model::make_caches(self),
-            |internal| self.forward_rows_with_caches(input_ids, internal, Some(last_pos)),
-        ))
-    }
-
-    fn supports_snapshot_reuse(&self) -> bool {
-        true
-    }
-
-    fn snapshot_sequence_state(
-        &self,
-        seq_id: mlxcel_core::cache::SequenceId,
-        token_len: usize,
-    ) -> Option<mlxcel_core::generate::ModelStateSnapshot> {
-        self.sequence_state
-            .with_sequence_state_ref(seq_id, |state| {
-                let mut snapshot =
-                    mlxcel_core::generate::ModelStateSnapshot::new("mamba2", token_len);
-                for (idx, cache) in state.iter().enumerate() {
-                    cache.snapshot_into(&mut snapshot, &format!("layer{idx}"));
-                }
-                snapshot
-            })
-    }
-
-    fn restore_sequence_state(
-        &self,
-        seq_id: mlxcel_core::cache::SequenceId,
-        snapshot: &mlxcel_core::generate::ModelStateSnapshot,
-    ) -> Result<(), String> {
-        if snapshot.family() != "mamba2" {
-            return Err(format!(
-                "cannot restore {} snapshot into Mamba2",
-                snapshot.family()
-            ));
+        if let Some(id) = seq_id {
+            refuse_sequence_id("Mamba2", id);
         }
-        let mut state = Mamba2Model::make_caches(self);
-        for (idx, cache) in state.iter_mut().enumerate() {
-            cache.restore_from(snapshot, &format!("layer{idx}"));
-        }
-        self.sequence_state.replace_sequence_state(seq_id, state);
-        Ok(())
+        let mut fallback = self.fallback.borrow_mut();
+        Some(self.forward_rows_with_caches(input_ids, &mut fallback, Some(last_pos)))
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {

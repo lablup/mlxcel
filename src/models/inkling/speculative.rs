@@ -12,15 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use mlxcel_core::cache::SequenceId;
+use mlxcel_core::cache::LayerState;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::InklingModel;
+use super::runtime::InklingLayerCache;
 use crate::models::speculative_exactness::{
     BlockChainExactness, ProbeKey, compare_block_against_chain, mtp_exactness_gate,
 };
 use crate::models::speculative_exactness_diag as diag;
 use crate::models::speculative_exactness_draws as draws;
+use crate::models::ssm_layer_state::LentStates;
 
 /// Prompt length of one exactness-probe draw (matches the Qwen 3.5, Gemma 4
 /// and GLM-4.7-Flash probes).
@@ -33,21 +35,35 @@ const PROBE_DRAWS: usize = 3;
 const PROBE_BLOCKS_PER_DRAW: usize = 2;
 
 impl InklingModel {
+    fn with_speculative_caches<R>(
+        &self,
+        layer_state: Option<&mut [LayerState]>,
+        f: impl FnOnce(&mut [InklingLayerCache]) -> R,
+    ) -> R {
+        match layer_state {
+            Some(state) => {
+                let mut caches = LentStates::<InklingLayerCache>::take(state)
+                    .unwrap_or_else(|err| panic!("Inkling MTP: {err}"));
+                f(&mut caches)
+            }
+            None => {
+                let mut fallback = self.fallback.borrow_mut();
+                f(&mut fallback)
+            }
+        }
+    }
+
     pub(crate) fn forward_prefill_with_hidden_for_sequence(
         &self,
         input: &MlxArray,
-        seq_id: Option<SequenceId>,
+        layer_state: Option<&mut [LayerState]>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_internal_caches(),
-            |caches| {
-                let embeddings = self.embed_tokens.forward(input);
-                let hidden_pre = self.pre_norm_hidden_embeddings_with_caches(&embeddings, caches);
-                let hidden_post = self.norm.forward(&hidden_pre);
-                (self.project_hidden(&hidden_post), hidden_pre)
-            },
-        )
+        self.with_speculative_caches(layer_state, |caches| {
+            let embeddings = self.embed_tokens.forward(input);
+            let hidden_pre = self.pre_norm_hidden_embeddings_with_caches(&embeddings, caches);
+            let hidden_post = self.norm.forward(&hidden_pre);
+            (self.project_hidden(&hidden_post), hidden_pre)
+        })
     }
 
     /// Forward a B=1 verify block. A block the row-invariant scope covers
@@ -59,32 +75,28 @@ impl InklingModel {
     pub(crate) fn forward_speculative_for_sequence(
         &self,
         input: &MlxArray,
-        seq_id: Option<SequenceId>,
+        layer_state: Option<&mut [LayerState]>,
     ) -> (
         UniquePtr<MlxArray>,
         UniquePtr<MlxArray>,
         Vec<UniquePtr<MlxArray>>,
         Vec<i32>,
     ) {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_internal_caches(),
-            |caches| {
-                let mut snapshot_tensors = Vec::new();
-                let mut snapshot_scalars = Vec::new();
-                if !self.verify_block_needs_no_snapshot(input) {
-                    for cache in caches.iter() {
-                        cache.capture_flat(&mut snapshot_tensors, &mut snapshot_scalars);
-                    }
+        self.with_speculative_caches(layer_state, |caches| {
+            let mut snapshot_tensors = Vec::new();
+            let mut snapshot_scalars = Vec::new();
+            if !self.verify_block_needs_no_snapshot(input) {
+                for cache in caches.iter() {
+                    cache.capture_flat(&mut snapshot_tensors, &mut snapshot_scalars);
                 }
-                let _verify = self.verify_block_scope();
-                let embeddings = self.embed_tokens.forward(input);
-                let hidden_pre = self.pre_norm_hidden_embeddings_with_caches(&embeddings, caches);
-                let hidden_post = self.norm.forward(&hidden_pre);
-                let logits = self.project_hidden(&hidden_post);
-                (logits, hidden_pre, snapshot_tensors, snapshot_scalars)
-            },
-        )
+            }
+            let _verify = self.verify_block_scope();
+            let embeddings = self.embed_tokens.forward(input);
+            let hidden_pre = self.pre_norm_hidden_embeddings_with_caches(&embeddings, caches);
+            let hidden_post = self.norm.forward(&hidden_pre);
+            let logits = self.project_hidden(&hidden_post);
+            (logits, hidden_pre, snapshot_tensors, snapshot_scalars)
+        })
     }
 
     /// Whether a verify forward over `input [1, L]` needs no pre-verify
@@ -112,23 +124,19 @@ impl InklingModel {
     /// recorded its windows.
     pub(crate) fn keep_verified_prefix_for_sequence(
         &self,
-        seq_id: Option<SequenceId>,
+        layer_state: Option<&mut [LayerState]>,
         appended: usize,
         kept: usize,
     ) -> Result<(), String> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_internal_caches(),
-            |caches| {
-                if !caches.iter().all(|cache| cache.holds_block_tails()) {
-                    return Err("an Inkling layer recorded no verify-block windows".into());
-                }
-                for cache in caches.iter_mut() {
-                    cache.keep_verified_prefix(appended as i32, kept as i32)?;
-                }
-                Ok(())
-            },
-        )
+        self.with_speculative_caches(layer_state, |caches| {
+            if !caches.iter().all(|cache| cache.holds_block_tails()) {
+                return Err("an Inkling layer recorded no verify-block windows".into());
+            }
+            for cache in caches.iter_mut() {
+                cache.keep_verified_prefix(appended as i32, kept as i32)?;
+            }
+            Ok(())
+        })
     }
 
     /// Restore the pre-verify state and replay the accepted prefix including
@@ -136,42 +144,44 @@ impl InklingModel {
     pub(crate) fn restore_and_replay_speculative_for_sequence(
         &self,
         replay_input: &MlxArray,
-        seq_id: Option<SequenceId>,
+        layer_state: Option<&mut [LayerState]>,
         snapshot_tensors: Vec<UniquePtr<MlxArray>>,
         snapshot_scalars: &[i32],
     ) -> Result<(), String> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_internal_caches(),
-            |caches| {
-                if snapshot_scalars.len() != caches.len() * 2 {
-                    return Err(format!(
-                        "Inkling snapshot has {} scalars for {} layers",
-                        snapshot_scalars.len(),
-                        caches.len()
-                    ));
-                }
-                let mut tensors = snapshot_tensors.into_iter();
-                let mut scalar_index = 0;
-                for cache in caches.iter_mut() {
-                    cache.restore_flat(&mut tensors, snapshot_scalars, &mut scalar_index)?;
-                }
-                if tensors.next().is_some() {
-                    return Err("Inkling snapshot contains trailing tensors".into());
-                }
-                let embeddings = self.embed_tokens.forward(replay_input);
-                let _ = self.pre_norm_hidden_embeddings_with_caches(&embeddings, caches);
-                Ok(())
-            },
-        )
+        self.with_speculative_caches(layer_state, |caches| {
+            if snapshot_scalars.len() != caches.len() * 2 {
+                return Err(format!(
+                    "Inkling snapshot has {} scalars for {} layers",
+                    snapshot_scalars.len(),
+                    caches.len()
+                ));
+            }
+            let mut tensors = snapshot_tensors.into_iter();
+            let mut scalar_index = 0;
+            for cache in caches.iter_mut() {
+                cache.restore_flat(&mut tensors, snapshot_scalars, &mut scalar_index)?;
+            }
+            if tensors.next().is_some() {
+                return Err("Inkling snapshot contains trailing tensors".into());
+            }
+            let embeddings = self.embed_tokens.forward(replay_input);
+            let _ = self.pre_norm_hidden_embeddings_with_caches(&embeddings, caches);
+            Ok(())
+        })
     }
 
-    pub(crate) fn speculative_cache_offset_for_sequence(&self, seq_id: Option<SequenceId>) -> i32 {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_internal_caches(),
-            |caches| caches.first().map_or(0, |cache| cache.kv.offset),
-        )
+    pub(crate) fn speculative_cache_offset_for_sequence(
+        &self,
+        layer_state: Option<&mut [LayerState]>,
+    ) -> i32 {
+        match layer_state {
+            Some(state) => state.first().map_or(0, LayerState::offset),
+            None => self
+                .fallback
+                .borrow()
+                .first()
+                .map_or(0, |cache| cache.kv.offset),
+        }
     }
 
     /// Whether native MTP may engage on this checkpoint at `block_size`.

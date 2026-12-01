@@ -1169,7 +1169,7 @@ pub(crate) async fn stream_asr_completion(
         &request,
         live.chat_template_kwargs.as_ref(),
         prompt_cache_enabled,
-        state.should_render_history_boundary_snapshot(),
+        state.history_boundary_render(),
         state.prefill_assistant(),
         &state.thinking_markers,
         &state.video_dir_allowlist,
@@ -2651,9 +2651,7 @@ pub(crate) fn build_generate_options_with_live(
             penalty_last_n: params
                 .repetition_context_size
                 .map(|v| i32::try_from(v).unwrap_or(i32::MAX)),
-            // The OpenAI schema has no ignore_eos; the server-wide
-            // --ignore-eos default still applies through the resolution.
-            ignore_eos: None,
+            ignore_eos: params.ignore_eos,
             stop_sequences: params.stop.clone(),
             priority: RequestPriority::default(),
             // the caller (non_stream_chat_completion /

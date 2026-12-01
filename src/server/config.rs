@@ -1148,6 +1148,10 @@ pub struct ServerConfig {
     /// Overridden per request by the native `n_keep` field.
     pub n_keep: i64,
 
+    /// Opt-in full-size sliding-window KV retention (`--swa-full`, issue
+    /// #3257). Default `false`.
+    pub swa_full: bool,
+
     /// Paged KV pool block-budget directive (epic #116 #122 b3,
     /// `--kv-cache-budget`).
     ///
@@ -1350,6 +1354,7 @@ impl Default for ServerConfig {
             max_kv_size: None,
             context_shift: false,
             n_keep: 0,
+            swa_full: false,
             // Serving-throughput default guard (#628): pair the batched-decode
             // default with an `auto` paged KV budget so admission sheds load
             // instead of OOMing. Disable with `--kv-cache-budget none`.

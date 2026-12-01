@@ -288,3 +288,95 @@ fn unrelated() {
         1
     );
 }
+
+// Review CPU-only audio modules explicitly. New files default to guarded even
+// when a helper hides all the MLX calls from the test body.
+const CPU_ONLY_AUDIO: &[&str] = &[
+    "audio/config.rs",
+    "audio/feature_extractor.rs",
+    "audio/fft.rs",
+    "audio/gemma3n/feature_extractor.rs",
+    "audio/gemma3n/xla.rs",
+    "audio/inkling_dmel_tests.rs",
+    "audio/inkling_processor_tests.rs",
+    "audio/lfm3_audio/config_tests.rs",
+    "audio/lfm3_audio/features_tests.rs",
+    "audio/nemotron_h_nano_omni/feature_extractor.rs",
+    "audio/phi4mm/config.rs",
+    "audio/preprocessing_container.rs",
+    "audio/preprocessing_resample.rs",
+    "audio/preprocessing_tests.rs",
+    "audio/qwen3_omni_moe/code2wav.rs",
+    "audio/qwen3_omni_moe/mod.rs",
+    "audio/qwen3_omni_moe/speech.rs",
+    "audio/qwen3_omni_moe/speech_config_tests.rs",
+    "audio/stage_probe.rs",
+    "audio/wav_writer.rs",
+    "audio/whisper_mel.rs",
+];
+
+fn missing_audio_guards(module: &Path, src: &str) -> Vec<String> {
+    if CPU_ONLY_AUDIO.iter().any(|path| module == Path::new(path)) {
+        return Vec::new();
+    }
+    parse_fns(src)
+        .into_iter()
+        .filter(|f| f.is_test)
+        .filter(|f| {
+            !src[f.start + 1..f.end].trim_start().starts_with(
+                "let _guard = crate::models::embedding_test_support::mlx_test_guard();",
+            )
+        })
+        .map(|f| format!("{}: {}", module.display(), f.name))
+        .collect()
+}
+
+#[test]
+fn audio_gpu_modules_take_mlx_test_guard_before_touching_arrays() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("audio"), &mut files);
+    files.push(root.join("decision/d1_omni/audio_tests.rs"));
+    files.push(root.join("loading/vlm_falcon_ocr_tests.rs"));
+    files.sort();
+    let mut missing = Vec::new();
+    for file in files {
+        let src = fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", file.display()));
+        missing.extend(missing_audio_guards(
+            file.strip_prefix(&root).unwrap(),
+            &src,
+        ));
+    }
+    assert!(missing.is_empty(), "unguarded audio tests: {missing:#?}");
+}
+
+#[test]
+fn new_audio_module_cannot_dispatch_before_taking_the_guard() {
+    let src = r#"
+#[test]
+fn allocates_without_guard() {
+    MlxArray::zeros(&[1], Dtype::Float32);
+}
+
+#[test]
+fn takes_guard_too_late() {
+    run_audio_model();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+}
+
+#[test]
+fn guards_before_dispatch() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    run_audio_model();
+}
+"#;
+    let module = Path::new("audio/future/encoder.rs");
+    assert_eq!(
+        missing_audio_guards(module, src),
+        [
+            format!("{}: allocates_without_guard", module.display()),
+            format!("{}: takes_guard_too_late", module.display()),
+        ]
+    );
+}

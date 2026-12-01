@@ -12,15 +12,66 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(test)]
 use crate::models::kv_snapshot::{self, KvSnapshotNames};
+use mlxcel_core::cache::LayerState;
+#[cfg(test)]
 use mlxcel_core::generate::ModelStateSnapshot;
 use mlxcel_core::layers::{KVCache, RotatingKVCache};
 use mlxcel_core::{MlxArray, UniquePtr};
+
+/// Per-layer cache interface shared between [`MuseCache`] (DFlash speculative
+/// verify path) and scheduler-owned [`LayerState`] (issue #3325).
+pub(crate) trait MuseLayerCache {
+    fn offset(&self) -> i32;
+    fn update_and_fetch(
+        &mut self,
+        k: UniquePtr<MlxArray>,
+        v: UniquePtr<MlxArray>,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>);
+}
+
+impl MuseLayerCache for MuseCache {
+    fn offset(&self) -> i32 {
+        MuseCache::offset(self)
+    }
+
+    fn update_and_fetch(
+        &mut self,
+        k: UniquePtr<MlxArray>,
+        v: UniquePtr<MlxArray>,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        MuseCache::update_and_fetch(self, k, v)
+    }
+}
+
+impl MuseLayerCache for LayerState {
+    fn offset(&self) -> i32 {
+        LayerState::offset(self)
+    }
+
+    fn update_and_fetch(
+        &mut self,
+        k: UniquePtr<MlxArray>,
+        v: UniquePtr<MlxArray>,
+    ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+        match self {
+            LayerState::Kv(cache) => cache.update_and_fetch(k, v),
+            LayerState::Rotating(cache) => cache.update_and_fetch(k, v),
+            other => panic!(
+                "Muse Glimmer forward over a {} layer: the layer state does not match \
+                 layer_state_kinds()",
+                other.storage_name()
+            ),
+        }
+    }
+}
 
 /// Tensor-name and error-message vocabulary Muse Glimmer hands to the shared
 /// serializers in [`crate::models::kv_snapshot`]. The `full` / `sliding`
 /// segments are what Muse Glimmer has always written, so a snapshot taken by
 /// an earlier build still restores.
+#[cfg(test)]
 const MUSE_KV_SNAPSHOT_NAMES: KvSnapshotNames =
     KvSnapshotNames::new("Muse Glimmer", "full", "sliding");
 
@@ -83,6 +134,7 @@ impl MuseCache {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot_into(
         &self,
         snapshot: &mut ModelStateSnapshot,
@@ -94,21 +146,6 @@ impl MuseCache {
             }
             Self::Rotating(cache) => {
                 kv_snapshot::snapshot_rotating(cache, snapshot, prefix, MUSE_KV_SNAPSHOT_NAMES)
-            }
-        }
-    }
-
-    pub(crate) fn restore_from(
-        &mut self,
-        snapshot: &ModelStateSnapshot,
-        prefix: &str,
-    ) -> Result<(), String> {
-        match self {
-            Self::Standard(cache) => {
-                kv_snapshot::restore_standard(cache, snapshot, prefix, MUSE_KV_SNAPSHOT_NAMES)
-            }
-            Self::Rotating(cache) => {
-                kv_snapshot::restore_rotating(cache, snapshot, prefix, MUSE_KV_SNAPSHOT_NAMES)
             }
         }
     }

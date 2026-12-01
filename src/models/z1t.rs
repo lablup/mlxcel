@@ -18,18 +18,22 @@
 //!
 //! Reference: `mlx_vlm/models/z1t` (Blaizzy/mlx-vlm#2166). There are no K/V
 //! tensors: each layer keeps running pool sums plus a `ksize - 1` conv window,
-//! owned per sequence through [`ModelOwnedSequenceState`] like RWKV-7, so
-//! decode is O(1) per token and exact against the flat forward.
+//! stored as scheduler-owned `LayerState::Recurrent` like RWKV-7, so decode is
+//! O(1) per token and exact against the flat forward.
 
+use std::cell::RefCell;
 use std::path::Path;
 
-use mlxcel_core::cache::{CachePool, SequenceId, SequenceStateLayout};
-use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode_with_ids};
+use mlxcel_core::cache::{
+    LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind, LayerStateSnapshotSpec,
+    RecurrentState, SequenceId,
+};
+use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
 use mlxcel_core::layers::{KVCache, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use super::model_owned::ModelOwnedSequenceState;
+use super::ssm_layer_state::{LayerStateCodec, LentStates, check_forward_rows, refuse_sequence_id};
 
 #[path = "z1t_batch.rs"]
 mod batch;
@@ -184,12 +188,65 @@ impl Z1tModel {
     }
 }
 
-/// Z1T language model with model-owned per-sequence streaming state.
+const Z1T_SLOTS: [&str; 4] = ["cum_ekv", "cum_ek", "win_ekv", "win_ek"];
+
+pub(crate) const Z1T_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec = LayerStateSnapshotSpec {
+    family: "z1t",
+    label: "Z1T",
+    encoding: LayerStateEncoding::RecurrentHybrid {
+        attention: None,
+        attention_modes: false,
+        rotating: None,
+        recurrent: None,
+        skip_empty_index: false,
+    },
+};
+
+impl LayerStateCodec for Z1tLayerState {
+    fn check_layer_state(layer: &LayerState, layer_idx: usize) -> Result<(), String> {
+        if matches!(layer, LayerState::Recurrent(_)) {
+            Ok(())
+        } else {
+            Err(format!(
+                "Z1T forward over a {} layer {layer_idx}: expected recurrent state",
+                layer.storage_name()
+            ))
+        }
+    }
+
+    fn take_from_layer_state(layer: &mut LayerState) -> Self {
+        match layer {
+            LayerState::Recurrent(state) => Self {
+                offset: state.offset.max(0) as usize,
+                cum_ekv: state.take(Z1T_SLOTS[0]),
+                cum_ek: state.take(Z1T_SLOTS[1]),
+                win_ekv: state.take(Z1T_SLOTS[2]),
+                win_ek: state.take(Z1T_SLOTS[3]),
+            },
+            _ => unreachable!("every layer was checked above"),
+        }
+    }
+
+    fn return_to_layer_state(self, layer: &mut LayerState) {
+        match layer {
+            LayerState::Recurrent(state) => {
+                state.offset = self.offset as i32;
+                state.put(Z1T_SLOTS[0], self.cum_ekv);
+                state.put(Z1T_SLOTS[1], self.cum_ek);
+                state.put(Z1T_SLOTS[2], self.win_ekv);
+                state.put(Z1T_SLOTS[3], self.win_ek);
+            }
+            _ => unreachable!("layer kind does not change while lent"),
+        }
+    }
+}
+
+/// Z1T language model with scheduler-owned per-sequence streaming state.
 pub struct Z1t {
     config: Z1tConfig,
     model: Z1tModel,
     lm_head: UnifiedLinear,
-    sequence_state: ModelOwnedSequenceState<Z1tLayerState>,
+    fallback: RefCell<Vec<Z1tLayerState>>,
     eos_token_ids: Vec<i32>,
 }
 
@@ -208,7 +265,7 @@ impl Z1t {
             config,
             model,
             lm_head,
-            sequence_state: ModelOwnedSequenceState::new(internal),
+            fallback: RefCell::new(internal),
             eos_token_ids,
         })
     }
@@ -250,18 +307,16 @@ impl Z1t {
         seq_id: Option<SequenceId>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
-        let seq_len = mlxcel_core::array_shape(input_ids)[1];
-        if seq_id.is_none() && seq_len > 1 {
-            // A multi-token call without an id starts an independent prompt.
-            self.sequence_state.replace_internal(self.fresh_states());
+        if let Some(id) = seq_id {
+            refuse_sequence_id("Z1T", id);
         }
-        // An id that was never prepared starts from fresh state, as every
-        // sibling family does (#3299).
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.fresh_states(),
-            |states| self.run(input_ids, states, row),
-        )
+        let seq_len = mlxcel_core::array_shape(input_ids)[1];
+        let mut fallback = self.fallback.borrow_mut();
+        if seq_len > 1 {
+            // A multi-token call without an id starts an independent prompt.
+            *fallback = self.fresh_states();
+        }
+        self.run(input_ids, &mut fallback, row)
     }
 }
 
@@ -276,12 +331,11 @@ impl LanguageModel for Z1t {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        // The KVCache slice is a scheduler placeholder; state is model-owned.
         self.forward_rows_for_sequence(input_ids, None, None)
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
-        self.sequence_state.replace_internal(self.fresh_states());
+        *self.fallback.borrow_mut() = self.fresh_states();
         (0..self.config.num_hidden_layers)
             .map(|_| KVCache::new())
             .collect()
@@ -291,10 +345,29 @@ impl LanguageModel for Z1t {
         self.config.num_hidden_layers
     }
 
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(vec![
+            LayerStateKind::Recurrent;
+            self.config.num_hidden_layers
+        ])
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(
+            (0..self.config.num_hidden_layers)
+                .map(|_| LayerState::Recurrent(RecurrentState::with_slots(&Z1T_SLOTS)))
+                .collect(),
+        )
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(Z1T_LAYER_STATE_SNAPSHOT)
+    }
+
     /// No mode table: every layer is AFT-conv state, no KV (issue #2790).
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<mlxcel_core::cache::KVCacheMode>>> {
         crate::models::model_owned::table_less_storage_modes(self.config.num_hidden_layers, |_| {
-            mlxcel_core::cache::LayerStateKind::None
+            LayerStateKind::Recurrent
         })
     }
 
@@ -309,26 +382,64 @@ impl LanguageModel for Z1t {
     }
 
     fn supports_batching(&self) -> bool {
-        true // Streaming state is model-owned and isolated by sequence id.
+        true
     }
 
     fn batched_decode_kind(&self) -> BatchedDecodeKind {
         BatchedDecodeKind::Native
     }
 
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.config.num_hidden_layers)
+    fn supports_snapshot_reuse(&self) -> bool {
+        true
     }
 
-    fn sync_sequence_storage(
+    fn forward_layer_state(
         &self,
-        seq_id: SequenceId,
-        cache_pool: &mut CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_existing_sequence_state(seq_id, |state| {
-                cache_pool.sync_paged_state_with_lengths(seq_id, &vec![0; state.len()])
-            })?
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        check_forward_rows("Z1T", &shape, rows, self.num_layers())?;
+        if let [state] = rows {
+            let mut caches = LentStates::<Z1tLayerState>::take(state)?;
+            return Ok(self.run(request.input_ids, &mut caches, request.last_pos));
+        }
+        if request.input_embeddings.is_some() || request.last_pos.is_some() {
+            return Err(
+                "Z1T forward: a multi-row batch takes token ids and returns every position"
+                    .to_string(),
+            );
+        }
+        let mut lent: Vec<LentStates<'_, Z1tLayerState>> = rows
+            .iter_mut()
+            .map(|state| LentStates::<Z1tLayerState>::take(state))
+            .collect::<Result<_, _>>()?;
+        let mut typed: Vec<Vec<Z1tLayerState>> =
+            lent.iter_mut().map(LentStates::take_vec).collect();
+        let logits = if shape[1] != 1
+            || request.mask.is_some()
+            || !self.batch_states_uniform(&typed)
+        {
+            let outputs: Vec<_> = typed
+                .iter_mut()
+                .enumerate()
+                .map(|(row, caches)| {
+                    let input = mlxcel_core::slice(
+                        request.input_ids,
+                        &[row as i32, 0],
+                        &[row as i32 + 1, shape[1]],
+                    );
+                    self.run(&input, caches, None)
+                })
+                .collect();
+            mlxcel_core::concatenate_many(&outputs.iter().map(|row| &**row).collect::<Vec<_>>(), 0)
+        } else {
+            self.forward_batched_decode(request.input_ids, &mut typed)
+        };
+        for (row, caches) in lent.iter_mut().zip(typed) {
+            row.replace(caches);
+        }
+        Ok(logits)
     }
 
     fn forward_batched(
@@ -345,76 +456,22 @@ impl LanguageModel for Z1t {
         input_ids: &MlxArray,
         seq_ids: Option<&[SequenceId]>,
         batch_caches: &mut [&mut [KVCache]],
-        mask: Option<&MlxArray>,
+        _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let shape = mlxcel_core::array_shape(input_ids);
-        assert_eq!(shape.len(), 2, "Z1T batched input must have rank two");
-        assert_eq!(
-            shape[0] as usize,
+        let seq_len = crate::models::ssm_layer_state::check_legacy_batched_with_ids(
+            "Z1T",
+            input_ids,
+            seq_ids,
             batch_caches.len(),
-            "Z1T input/cache row mismatch"
         );
-        if let Some(ids) = seq_ids {
-            assert_eq!(
-                ids.len(),
-                batch_caches.len(),
-                "Z1T input/sequence-id row mismatch"
-            );
+        if batch_caches.is_empty() {
+            return crate::models::ssm_layer_state::empty_batched_logits(seq_len);
         }
-        route_batched_decode_with_ids(self, input_ids, seq_ids, batch_caches, |batch_caches| {
-            let ids = seq_ids.expect("Z1T model-owned batched decode requires sequence ids");
-            self.sequence_state
-                .validate_sequence_states(ids)
-                .unwrap_or_else(|err| panic!("Z1T batched decode: {err}"));
-            let initialized: Vec<Vec<bool>> = ids
-                .iter()
-                .map(|id| {
-                    self.sequence_state
-                        .with_sequence_state_ref(*id, |state| {
-                            state.iter().map(Z1tLayerState::is_initialized).collect()
-                        })
-                        .expect("validated Z1T sequence state")
-                })
-                .collect();
-            let mixed = initialized.windows(2).any(|rows| rows[0] != rows[1]);
-            if shape[1] != 1 || mask.is_some() || mixed {
-                let outputs: Vec<_> = batch_caches
-                    .iter_mut()
-                    .enumerate()
-                    .map(|(row, caches)| {
-                        let input = mlxcel_core::slice(
-                            input_ids,
-                            &[row as i32, 0],
-                            &[row as i32 + 1, shape[1]],
-                        );
-                        self.forward_with_sequence_id(&input, Some(ids[row]), caches, mask)
-                    })
-                    .collect();
-                return mlxcel_core::concatenate_many(
-                    &outputs.iter().map(|row| &**row).collect::<Vec<_>>(),
-                    0,
-                );
-            }
-            self.sequence_state
-                .with_batched_sequence_states(ids, |rows| {
-                    assert!(self.batch_states_uniform(rows));
-                    self.forward_batched_decode(input_ids, rows)
-                })
-                .unwrap_or_else(|err| panic!("Z1T batched decode: {err}"))
-        })
+        self.forward_rows_for_sequence(input_ids, None, None)
     }
 
     fn reset_runtime_state(&self) {
-        self.sequence_state.replace_internal(self.fresh_states());
-    }
-
-    fn prepare_sequence_state(&self, seq_id: SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, self.fresh_states());
-    }
-
-    fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
+        *self.fallback.borrow_mut() = self.fresh_states();
     }
 
     fn forward_with_sequence_id(

@@ -1276,15 +1276,27 @@ mod tests {
     fn ttl_sweep_drops_expired_entries() {
         let store = ResponsesStore::new(ResponsesStoreConfig {
             max_entries: 10,
-            ttl: Duration::from_millis(10),
+            ttl: Duration::from_secs(60),
             ..ResponsesStoreConfig::default()
         });
         store.insert("a".to_string(), make_response("a"));
-        std::thread::sleep(Duration::from_millis(20));
+        // Age the fixture without depending on the scheduler.
+        store
+            .inner
+            .write()
+            .unwrap()
+            .entries
+            .get_mut("a")
+            .unwrap()
+            .inserted_at -= store.config.ttl;
         // A subsequent operation triggers the sweep.
         store.insert("b".to_string(), make_response("b"));
-        assert!(store.get("a").is_none(), "expired entry must be swept");
-        assert!(store.get("b").is_some());
+        let state = store.inner.read().unwrap();
+        assert!(
+            !state.entries.contains_key("a"),
+            "insert must sweep expired entries"
+        );
+        assert!(state.entries.contains_key("b"));
     }
 
     #[test]

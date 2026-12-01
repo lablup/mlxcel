@@ -122,16 +122,17 @@ where
         // store's caller will clamp the matched length to the longest
         // block-aligned consistent prefix and pass that to the model
         // worker's truncate path.
-        if dl.token_len > tokens.len() && !apc_partial_allowed {
+        let partial_allowed = apc_partial_allowed || slot.entry.allows_partial_prefix_match();
+        if dl.token_len > tokens.len() && !partial_allowed {
             return;
         }
         // Cap at the lesser of the trie depth and the entry's stored
-        // prefix length. With APC off this expression equals
-        // `dl.token_len` whenever the candidate would survive the legacy
-        // gate; with APC on it may be strictly less, which the caller
-        // clamps to a block boundary via the block-hash discriminator.
+        // prefix length. With APC off (and non-sliding entries) this
+        // expression equals `dl.token_len` whenever the candidate survives
+        // the legacy gate; with APC or paged sliding on it may be strictly
+        // less, and the caller clamps to a block boundary before adopting.
         let matched = match_depth.min(dl.token_len);
-        if !apc_partial_allowed && matched != dl.token_len {
+        if !partial_allowed && matched != dl.token_len {
             return;
         }
         if matched < min_len {

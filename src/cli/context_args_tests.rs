@@ -25,6 +25,7 @@ fn the_defaults_match_b10621() {
     let resolved = args().resolve().expect("no flags is not an error");
     assert!(!resolved.context_shift, "b10621 defaults context shift OFF");
     assert_eq!(resolved.n_keep, 0, "b10621 defaults --keep to 0");
+    assert!(!resolved.swa_full, "b10621 defaults --swa-full OFF");
 }
 
 #[test]
@@ -62,23 +63,40 @@ fn keep_accepts_the_minus_one_keep_all_form() {
 }
 
 #[test]
-fn swa_full_is_refused_with_a_diagnostic_naming_the_missing_mode() {
-    let group = ContextCompatArgs {
+fn swa_full_is_accepted_and_defaults_off() {
+    let on = ContextCompatArgs {
         swa_full: Some(true),
         ..args()
     };
-    let err = group
-        .resolve()
-        .expect_err("mlxcel has no full-size SWA cache");
-    assert!(err.contains("--swa-full"), "{err}");
-    assert!(err.contains("sliding_window"), "{err}");
-    // The inert spelling of the default is accepted, so a script that spells
-    // out `--swa-full false` keeps working.
-    let inert = ContextCompatArgs {
+    assert!(
+        on.resolve().expect("--swa-full true is accepted").swa_full,
+        "--swa-full true must resolve to swa_full = true"
+    );
+
+    let off = ContextCompatArgs {
         swa_full: Some(false),
         ..args()
     };
-    inert.resolve().expect("the default is inert");
+    assert!(
+        !off.resolve()
+            .expect("--swa-full false is accepted")
+            .swa_full,
+        "--swa-full false must resolve to swa_full = false"
+    );
+
+    // Explicit `1` / `0` values (the same boolish domain `LLAMA_ARG_SWA_FULL`
+    // parses) resolve cleanly on a bare parser.
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Probe {
+        #[command(flatten)]
+        ctx: ContextCompatArgs,
+    }
+    let parsed_on = Probe::try_parse_from(["probe", "--swa-full=1"]).expect("parses");
+    assert!(parsed_on.ctx.resolve().expect("valid").swa_full);
+
+    let parsed_off = Probe::try_parse_from(["probe", "--swa-full=0"]).expect("parses");
+    assert!(!parsed_off.ctx.resolve().expect("valid").swa_full);
 }
 
 #[test]

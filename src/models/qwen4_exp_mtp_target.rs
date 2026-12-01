@@ -47,7 +47,9 @@
 //! convolution have no attention mask, so a flattened tree would fold state
 //! through siblings.
 
-use mlxcel_core::cache::SequenceId;
+use std::cell::RefCell;
+
+use mlxcel_core::cache::{LayerState, SequenceId};
 use mlxcel_core::generate::SamplingConfig;
 use mlxcel_core::sampling::{LogprobsConfig, TokenLogprobData};
 use mlxcel_core::speculative::mtp::target::{
@@ -62,6 +64,9 @@ use crate::models::qwen4_exp::Qwen4ExpModel;
 pub struct Qwen4ExpMtpTargetAdapter<'a> {
     model: &'a Qwen4ExpModel,
     seq_id: Option<SequenceId>,
+    /// The sequence's scheduler-owned layer state, borrowed from the pool for
+    /// this tick (`None` for the offline CLI fallback slot).
+    state: RefCell<Option<&'a mut [LayerState]>>,
     /// Adopted prompt-cache prefix length (issue #518): only the suffix is
     /// forwarded, and the seed advertises no full prompt hidden, so the
     /// drafter builds its history from accepted tokens only.
@@ -73,13 +78,29 @@ pub struct Qwen4ExpMtpTargetAdapter<'a> {
 }
 
 impl<'a> Qwen4ExpMtpTargetAdapter<'a> {
-    /// Route every call through the per-sequence slot at `seq_id` (`None` is
-    /// the model's internal fallback slot, the offline CLI shape).
-    pub fn new(model: &'a Qwen4ExpModel, seq_id: Option<SequenceId>) -> Self {
+    /// Route every call through the model's internal fallback slot (offline CLI).
+    pub fn fallback(model: &'a Qwen4ExpModel) -> Self {
         warn_if_streaming_makes_mtp_slower();
         Self {
             model,
-            seq_id,
+            seq_id: None,
+            state: RefCell::new(None),
+            prefill_start_offset: 0,
+            prefill_chunk_size: mlxcel_core::generate::prefill_chunk_len(),
+        }
+    }
+
+    /// Route every call through a scheduler sequence's pool-owned layer state.
+    pub fn for_sequence(
+        model: &'a Qwen4ExpModel,
+        seq_id: SequenceId,
+        state: Option<&'a mut [LayerState]>,
+    ) -> Self {
+        warn_if_streaming_makes_mtp_slower();
+        Self {
+            model,
+            seq_id: Some(seq_id),
+            state: RefCell::new(state),
             prefill_start_offset: 0,
             prefill_chunk_size: mlxcel_core::generate::prefill_chunk_len(),
         }
@@ -99,8 +120,9 @@ impl<'a> Qwen4ExpMtpTargetAdapter<'a> {
     }
 
     fn kv_offset(&self) -> usize {
+        let mut state = self.state.borrow_mut();
         self.model
-            .speculative_cache_offset_for_sequence(self.seq_id)
+            .speculative_cache_offset_for_sequence(state.as_deref_mut())
             .max(0) as usize
     }
 }
@@ -138,11 +160,15 @@ impl<'a> MtpTarget for Qwen4ExpMtpTargetAdapter<'a> {
         let forward_tokens = &prompt_tokens[offset..];
         let prompt_arr =
             mlxcel_core::from_slice_i32(forward_tokens, &[1, forward_tokens.len() as i32]);
-        let (logits, streams) = self.model.forward_prefill_with_streams_for_sequence(
-            &prompt_arr,
-            self.seq_id,
-            self.prefill_chunk_size,
-        );
+        let (logits, streams) = {
+            let mut state = self.state.borrow_mut();
+            self.model.forward_prefill_with_streams_for_sequence(
+                &prompt_arr,
+                self.seq_id,
+                state.as_deref_mut(),
+                self.prefill_chunk_size,
+            )
+        };
 
         let logits_shape = mlxcel_core::array_shape(&logits);
         let last_pos = logits_shape[1] - 1;
@@ -195,9 +221,14 @@ impl<'a> MtpTarget for Qwen4ExpMtpTargetAdapter<'a> {
         logprobs_config: &LogprobsConfig,
     ) -> VerifyForwardOutput {
         let verify_arr = mlxcel_core::from_slice_i32(verify_input, &[1, verify_input.len() as i32]);
-        let (logits, streams) = self
-            .model
-            .forward_speculative_for_sequence(&verify_arr, self.seq_id);
+        let (logits, streams) = {
+            let mut state = self.state.borrow_mut();
+            self.model.forward_speculative_for_sequence(
+                &verify_arr,
+                self.seq_id,
+                state.as_deref_mut(),
+            )
+        };
         // The output-suppression bias goes before the argmax and the logprob
         // extraction (issue #350); an empty map is the raw logits.
         let logits = if sampler.token_bias.is_empty() {
@@ -239,10 +270,12 @@ impl<'a> MtpTarget for Qwen4ExpMtpTargetAdapter<'a> {
         // a full accept, where the capture is simply committed.
         let keep = (accepted as i32 + 1).min(block_len);
         if keep < block_len {
-            if let Err(err) = self
-                .model
-                .rollback_last_speculative_for_sequence(self.seq_id, keep)
-            {
+            let mut state = self.state.borrow_mut();
+            if let Err(err) = self.model.rollback_last_speculative_for_sequence(
+                self.seq_id,
+                state.as_deref_mut(),
+                keep,
+            ) {
                 tracing::error!(
                     error = %err,
                     accepted,

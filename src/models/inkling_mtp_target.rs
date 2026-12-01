@@ -5,7 +5,9 @@
 
 //! B=1 MTP target adapter for Inkling's KV + short-convolution decoder.
 
-use mlxcel_core::cache::SequenceId;
+use std::cell::RefCell;
+
+use mlxcel_core::cache::{LayerState, SequenceId};
 use mlxcel_core::generate::{LanguageModel, SamplingConfig};
 use mlxcel_core::sampling::{LogprobsConfig, TokenLogprobData};
 use mlxcel_core::speculative::mtp::target::{
@@ -19,16 +21,39 @@ use super::inkling::InklingModel;
 
 pub struct InklingMtpTargetAdapter<'a> {
     model: &'a InklingModel,
-    seq_id: Option<SequenceId>,
+    layer_state: Option<RefCell<&'a mut [LayerState]>>,
     prefill_start_offset: usize,
 }
 
 impl<'a> InklingMtpTargetAdapter<'a> {
     pub fn new(model: &'a InklingModel, seq_id: Option<SequenceId>) -> Self {
+        if let Some(id) = seq_id {
+            panic!(
+                "Inkling sequence {id} is scheduler-owned (issue #3328): pass its pool layer \
+                 state through InklingMtpTargetAdapter::for_sequence"
+            );
+        }
+        Self::for_sequence(model, None)
+    }
+
+    pub fn for_sequence(
+        model: &'a InklingModel,
+        layer_state: Option<&'a mut [LayerState]>,
+    ) -> Self {
         Self {
             model,
-            seq_id,
+            layer_state: layer_state.map(RefCell::new),
             prefill_start_offset: 0,
+        }
+    }
+
+    fn with_state<R>(&self, f: impl FnOnce(Option<&mut [LayerState]>) -> R) -> R {
+        match &self.layer_state {
+            Some(cell) => {
+                let mut state = cell.borrow_mut();
+                f(Some(&mut state))
+            }
+            None => f(None),
         }
     }
 
@@ -63,9 +88,10 @@ impl MtpTarget for InklingMtpTargetAdapter<'_> {
         let offset = self.prefill_start_offset.min(prompt_tokens.len());
         let suffix = &prompt_tokens[offset..];
         let input = mlxcel_core::from_slice_i32(suffix, &[1, suffix.len() as i32]);
-        let (logits, hidden_pre) = self
-            .model
-            .forward_prefill_with_hidden_for_sequence(&input, self.seq_id);
+        let (logits, hidden_pre) = self.with_state(|state| {
+            self.model
+                .forward_prefill_with_hidden_for_sequence(&input, state)
+        });
         let shape = mlxcel_core::array_shape(&logits);
         let last_logits = mlxcel_core::slice(
             &logits,
@@ -81,8 +107,7 @@ impl MtpTarget for InklingMtpTargetAdapter<'_> {
         let next_hidden = Gemma4MtpTargetAdapter::last_position_hidden(&hidden_pre);
         let verify_hidden_full = (offset == 0).then_some(hidden_pre);
         let kv_offset = self
-            .model
-            .speculative_cache_offset_for_sequence(self.seq_id)
+            .with_state(|state| self.model.speculative_cache_offset_for_sequence(state))
             .max(0) as usize;
         (
             first_bonus,
@@ -111,9 +136,8 @@ impl MtpTarget for InklingMtpTargetAdapter<'_> {
         logprobs_config: &LogprobsConfig,
     ) -> VerifyForwardOutput {
         let input = mlxcel_core::from_slice_i32(verify_input, &[1, verify_input.len() as i32]);
-        let (logits, hidden_pre, snapshot_tensors, snapshot_scalars) = self
-            .model
-            .forward_speculative_for_sequence(&input, self.seq_id);
+        let (logits, hidden_pre, snapshot_tensors, snapshot_scalars) =
+            self.with_state(|state| self.model.forward_speculative_for_sequence(&input, state));
         let logits = if sampler.token_bias.is_empty() {
             logits
         } else {
@@ -158,25 +182,27 @@ impl MtpTarget for InklingMtpTargetAdapter<'_> {
             // (issue #3425).
         } else if scalars.is_empty() {
             // A row-invariant verify block rewinds in place (issue #3280).
-            self.model
-                .keep_verified_prefix_for_sequence(self.seq_id, shape[1] as usize, accepted + 1)
-                .expect("Inkling verify block must keep its accepted prefix");
+            self.with_state(|state| {
+                self.model
+                    .keep_verified_prefix_for_sequence(state, shape[1] as usize, accepted + 1)
+            })
+            .expect("Inkling verify block must keep its accepted prefix");
         } else {
             let replay =
                 mlxcel_core::slice(&verify_input, &[0, 0], &[shape[0], accepted as i32 + 1]);
-            self.model
-                .restore_and_replay_speculative_for_sequence(
+            self.with_state(|state| {
+                self.model.restore_and_replay_speculative_for_sequence(
                     &replay,
-                    self.seq_id,
+                    state,
                     snapshot_tensors,
                     &scalars,
                 )
-                .expect("Inkling MTP snapshot must restore exactly");
+            })
+            .expect("Inkling MTP snapshot must restore exactly");
         }
         let next_hidden = Gemma4MtpTargetAdapter::hidden_at_position(&hidden_pre, accepted);
         let kv_offset = self
-            .model
-            .speculative_cache_offset_for_sequence(self.seq_id)
+            .with_state(|state| self.model.speculative_cache_offset_for_sequence(state))
             .max(0) as usize;
         MtpVerifyOutput {
             next_hidden,
@@ -207,9 +233,10 @@ impl MtpTarget for InklingMtpTargetAdapter<'_> {
     }
 
     fn classic_step(&self, input: &MlxArray, sampler: &SamplingConfig) -> Option<MtpClassicStep> {
-        let (logits, hidden) = self
-            .model
-            .forward_prefill_with_hidden_for_sequence(input, self.seq_id);
+        let (logits, hidden) = self.with_state(|state| {
+            self.model
+                .forward_prefill_with_hidden_for_sequence(input, state)
+        });
         let logits = if sampler.token_bias.is_empty() {
             logits
         } else {
@@ -249,6 +276,15 @@ impl<'a> InklingVLMtpTargetAdapter<'a> {
     pub fn new(vlm: &'a crate::vision::InklingVlModel, seq_id: Option<SequenceId>) -> Self {
         Self {
             inner: InklingMtpTargetAdapter::new(&vlm.text, seq_id),
+        }
+    }
+
+    pub fn for_sequence(
+        vlm: &'a crate::vision::InklingVlModel,
+        layer_state: Option<&'a mut [LayerState]>,
+    ) -> Self {
+        Self {
+            inner: InklingMtpTargetAdapter::for_sequence(&vlm.text, layer_state),
         }
     }
 

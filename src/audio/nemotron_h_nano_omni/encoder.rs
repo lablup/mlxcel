@@ -1073,6 +1073,7 @@ mod abort_safety_tests {
 
     #[test]
     fn subsampling_conv2d_layer_returns_err_on_channel_mismatch() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // Channel-last conv2d weight layout is `[out, kh, kw, in/groups]`.
         // The weight here expects C_in = 3, but the input carries C_in = 1, so
         // MLX throws at conv graph-build. The fallible `try_conv2d` path must
@@ -1095,6 +1096,7 @@ mod abort_safety_tests {
 
     #[test]
     fn conv_module_pointwise1_returns_err_on_channel_mismatch() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // Exercises the conv1d path. `pointwise1` expects 4 input channels
         // (weight shape [8, 1, 4]); the input carries 2. MLX throws at
         // conv graph-build; `try_conv1d` must catch that throw and return

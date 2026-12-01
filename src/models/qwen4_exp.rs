@@ -104,14 +104,20 @@ pub use config::{
 };
 pub use sanitize::{SanitizedWeights, sanitize_weights};
 
-use mlxcel_core::cache::{KVCacheMode, SequenceId, SequenceStateLayout};
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use mlxcel_core::cache::{
+    KVCacheMode, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
+    LayerStateSnapshotSpec, Qwen4ExpSnapshotConfig, RecurrentState, SequenceId,
+};
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::layers::{KVCache, UnifiedEmbedding, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use crate::models::gated_delta::GatedDeltaCache;
-use crate::models::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
+use crate::models::gated_delta::{GATED_DELTA_SLOTS, GatedDeltaCache};
+use crate::models::model_owned::KvCacheLayerModes;
 use crate::models::qwen_mrope_state::{MRopeEntry, MRopeState};
 use crate::models::qwen3_5::{MRopePositionSource, mrope_position_source};
 use crate::models::qwen3_vl::InterleavedMRoPE;
@@ -165,6 +171,10 @@ pub(crate) mod trace {
     pub(crate) fn record(_label: &str, _array: &mlxcel_core::MlxArray) {}
 }
 
+pub(crate) const PLE_CONV_SLOT: &str = "ple.conv_state";
+pub(crate) const LINEAR_PLE_SLOTS: [&str; 3] = ["conv_state", "state_cache", PLE_CONV_SLOT];
+pub(crate) const QSA_SLOTS: [&str; 3] = ["raw_keys", "positions", "block_keys"];
+
 pub(crate) enum Qwen4ExpCache {
     Linear {
         delta: GatedDeltaCache,
@@ -176,6 +186,7 @@ pub(crate) enum Qwen4ExpCache {
     },
 }
 
+#[cfg(test)]
 impl Qwen4ExpCache {
     /// Positions the attention layers hold, the sequence position every
     /// caller reads as the cache offset.
@@ -188,6 +199,113 @@ impl Qwen4ExpCache {
             })
             .unwrap_or(0)
     }
+}
+
+/// Uniform layer-cache interface over [`Qwen4ExpCache`] (unit tests and the
+/// standalone MTP drafter) and [`LayerState`] (scheduler-owned pool entries).
+pub(crate) trait Qwen4ExpLayerCache {
+    fn attention_offset(&self) -> Option<i32>;
+    fn with_qwen4_cache<R>(&mut self, f: impl FnOnce(&mut Qwen4ExpCache) -> R) -> R;
+}
+
+impl Qwen4ExpLayerCache for Qwen4ExpCache {
+    fn attention_offset(&self) -> Option<i32> {
+        match self {
+            Qwen4ExpCache::Attention { kv, .. } => Some(kv.offset),
+            Qwen4ExpCache::Linear { .. } => None,
+        }
+    }
+
+    fn with_qwen4_cache<R>(&mut self, f: impl FnOnce(&mut Qwen4ExpCache) -> R) -> R {
+        f(self)
+    }
+}
+
+struct Qwen4ExpLayerGuard<'a> {
+    state: &'a mut LayerState,
+    cache: Option<Qwen4ExpCache>,
+}
+
+impl<'a> Qwen4ExpLayerGuard<'a> {
+    fn new(state: &'a mut LayerState) -> Self {
+        let cache = match state {
+            LayerState::Recurrent(rec) => {
+                let delta = GatedDeltaCache {
+                    conv_state: rec.take(GATED_DELTA_SLOTS[0]),
+                    state_cache: rec.take(GATED_DELTA_SLOTS[1]),
+                    offset: rec.offset,
+                };
+                let ple = rec.token_contexts.take().map(|contexts| PleCache {
+                    conv_state: rec.take(PLE_CONV_SLOT),
+                    contexts,
+                });
+                Qwen4ExpCache::Linear { delta, ple }
+            }
+            LayerState::KvWithAux { kv, aux } => {
+                let kv = std::mem::replace(kv, KVCache::new());
+                let index = QsaIndexCache {
+                    raw_keys: aux.take(QSA_SLOTS[0]),
+                    positions: aux.take(QSA_SLOTS[1]),
+                    block_keys: aux.take(QSA_SLOTS[2]),
+                };
+                Qwen4ExpCache::Attention { kv, index }
+            }
+            other => panic!(
+                "Qwen4-Exp forward over unexpected {} layer state",
+                other.storage_name()
+            ),
+        };
+        Self {
+            state,
+            cache: Some(cache),
+        }
+    }
+}
+
+impl Drop for Qwen4ExpLayerGuard<'_> {
+    fn drop(&mut self) {
+        let Some(cache) = self.cache.take() else {
+            return;
+        };
+        match (&mut *self.state, cache) {
+            (LayerState::Recurrent(rec), Qwen4ExpCache::Linear { delta, ple }) => {
+                rec.put(GATED_DELTA_SLOTS[0], delta.conv_state);
+                rec.put(GATED_DELTA_SLOTS[1], delta.state_cache);
+                rec.offset = delta.offset;
+                if let Some(ple) = ple {
+                    rec.put(PLE_CONV_SLOT, ple.conv_state);
+                    rec.token_contexts = Some(ple.contexts);
+                }
+            }
+            (LayerState::KvWithAux { kv, aux }, Qwen4ExpCache::Attention { kv: new_kv, index }) => {
+                *kv = new_kv;
+                let index_len = index.len();
+                aux.put(QSA_SLOTS[0], index.raw_keys);
+                aux.put(QSA_SLOTS[1], index.positions);
+                aux.put(QSA_SLOTS[2], index.block_keys);
+                aux.offset = index_len;
+            }
+            _ => unreachable!("Qwen4ExpLayerGuard variant changed while borrowed"),
+        }
+    }
+}
+
+impl Qwen4ExpLayerCache for LayerState {
+    fn attention_offset(&self) -> Option<i32> {
+        self.as_kv().map(|kv| kv.offset)
+    }
+
+    fn with_qwen4_cache<R>(&mut self, f: impl FnOnce(&mut Qwen4ExpCache) -> R) -> R {
+        let mut guard = Qwen4ExpLayerGuard::new(self);
+        f(guard.cache.as_mut().expect("guard holds cache"))
+    }
+}
+
+fn attention_offset_of<C: Qwen4ExpLayerCache>(caches: &[C]) -> i32 {
+    caches
+        .iter()
+        .find_map(Qwen4ExpLayerCache::attention_offset)
+        .unwrap_or(0)
 }
 
 enum Mixer {
@@ -392,6 +510,7 @@ impl DecoderLayer {
     /// Cut an attention layer's cache back by `n` positions to the state a
     /// direct prefill of the shorter prefix writes, for turn-boundary state
     /// checkpoints (issue #3047).
+    #[cfg(test)]
     pub(crate) fn trim_cache_to_prefill_state(
         &self,
         cache: &mut Qwen4ExpCache,
@@ -482,12 +601,15 @@ pub struct Qwen4ExpModel {
     lm_head: Option<UnifiedLinear>,
     config: ResolvedQwen4ExpConfig,
     mrope: InterleavedMRoPE,
-    sequence_state: ModelOwnedSequenceState<Qwen4ExpCache>,
-    /// The most recent speculative forwards of each sequence, for
-    /// `rewind_decode_appends` and the MTP adapter's finalize. One entry per
-    /// sequence slot; the `Vec` is the container `ModelOwnedSequenceState`
-    /// keys by sequence.
-    rollback_log: ModelOwnedSequenceState<RollbackLog>,
+    /// Mixed layer state of the id-less single-sequence run (bare `forward`,
+    /// CLI and benchmarks). A scheduler sequence's state is the layer state its
+    /// pool entry holds (issue #3327).
+    fallback: RefCell<Vec<LayerState>>,
+    /// The most recent speculative forward of the id-less fallback slot and of
+    /// each active scheduler sequence, for `rewind_layer_state` and the MTP
+    /// adapter's finalize.
+    fallback_rollback_log: RefCell<RollbackLog>,
+    sequence_rollback_logs: RefCell<HashMap<SequenceId, RollbackLog>>,
     kv_cache_layer_modes: KvCacheLayerModes,
     mrope_state: MRopeState,
 }
@@ -531,20 +653,103 @@ impl Qwen4ExpModel {
             )?)
         };
         let mrope = Self::mrope_for(config);
-        let mut model = Self {
+        let model = Self {
             embed_tokens,
             layers,
             hyper_connection_mixer,
             lm_head,
             config: config.clone(),
             mrope,
-            sequence_state: ModelOwnedSequenceState::new(Vec::new()),
-            rollback_log: ModelOwnedSequenceState::new(vec![RollbackLog::default()]),
+            fallback: RefCell::new(Vec::new()),
+            fallback_rollback_log: RefCell::new(RollbackLog::default()),
+            sequence_rollback_logs: RefCell::new(HashMap::new()),
             kv_cache_layer_modes: KvCacheLayerModes::new(),
             mrope_state: MRopeState::new(),
         };
-        model.sequence_state = ModelOwnedSequenceState::new(model.make_internal_caches());
+        *model.fallback.borrow_mut() = model.make_layer_states();
         Ok(model)
+    }
+
+    pub(crate) fn snapshot_config(&self) -> Qwen4ExpSnapshotConfig {
+        let raw = &self.config.raw;
+        Qwen4ExpSnapshotConfig {
+            num_key_value_heads: raw.num_key_value_heads,
+            head_dim: raw
+                .head_dim
+                .unwrap_or(raw.hidden_size / raw.num_attention_heads),
+            indexer_head_dim: raw.indexer_head_dim,
+            indexer_compress_ratio: raw.indexer_compress_ratio,
+            indexer_block_topk: raw.indexer_budget / raw.indexer_compress_ratio,
+            linear_num_value_heads: raw.linear_num_value_heads,
+            linear_value_head_dim: raw.linear_value_head_dim,
+            linear_key_head_dim: raw.linear_key_head_dim,
+            linear_num_key_heads: raw.linear_num_key_heads,
+            linear_conv_kernel_dim: raw.linear_conv_kernel_dim,
+            ple_conv_kernel_size: raw.ple_conv_kernel_size,
+            ngram_size: raw.ngram_size,
+        }
+    }
+
+    fn layer_kind(is_linear: bool) -> LayerStateKind {
+        if is_linear {
+            LayerStateKind::Recurrent
+        } else {
+            LayerStateKind::Full
+        }
+    }
+
+    fn make_layer_states(&self) -> Vec<LayerState> {
+        self.layers
+            .iter()
+            .enumerate()
+            .map(|(layer_idx, layer)| {
+                if layer.is_linear() {
+                    if layer.ple.is_some() {
+                        LayerState::Recurrent(RecurrentState::with_slots_and_contexts(
+                            &LINEAR_PLE_SLOTS,
+                        ))
+                    } else {
+                        LayerState::Recurrent(RecurrentState::with_slots(&GATED_DELTA_SLOTS))
+                    }
+                } else {
+                    LayerState::KvWithAux {
+                        kv: KVCache::new_with_mode(
+                            self.kv_cache_layer_modes.mode_for_layer(layer_idx),
+                        ),
+                        aux: RecurrentState::with_slots(&QSA_SLOTS),
+                    }
+                }
+            })
+            .collect()
+    }
+
+    fn check_state_row(&self, row_idx: usize, row: &[LayerState]) -> Result<(), String> {
+        if row.len() != self.layers.len() {
+            return Err(format!(
+                "Qwen4-Exp forward: row {row_idx} holds {} layers, model has {}",
+                row.len(),
+                self.layers.len()
+            ));
+        }
+        for (layer_idx, (state, layer)) in row.iter().zip(&self.layers).enumerate() {
+            let valid = if layer.is_linear() {
+                matches!(state, LayerState::Recurrent(_))
+            } else {
+                matches!(state, LayerState::KvWithAux { .. })
+            };
+            if !valid {
+                return Err(format!(
+                    "Qwen4-Exp forward: row {row_idx}, layer {layer_idx} holds {} storage, expected {}",
+                    state.storage_name(),
+                    if layer.is_linear() {
+                        "recurrent"
+                    } else {
+                        "full+aux"
+                    }
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The interleaved MRoPE tables `config` describes.
@@ -603,11 +808,11 @@ impl Qwen4ExpModel {
     /// (upstream captures it as the `capture_layer_ids == []` hidden).
     ///
     /// With `capture`, every layer records what a rollback of this call needs.
-    pub(crate) fn forward_hidden_streams(
+    pub(crate) fn forward_hidden_streams<C: Qwen4ExpLayerCache>(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        caches: &mut [Qwen4ExpCache],
+        caches: &mut [C],
         position_ids: Option<UniquePtr<MlxArray>>,
         mut capture: Option<&mut Vec<LayerCapture>>,
     ) -> UniquePtr<MlxArray> {
@@ -621,7 +826,7 @@ impl Qwen4ExpModel {
 
         let positions = match position_ids {
             Some(positions) => mlxcel_core::astype(&positions, mlxcel_core::dtype::INT32),
-            None => Self::text_positions(batch, seq_len, Qwen4ExpCache::offset(caches)),
+            None => Self::text_positions(batch, seq_len, attention_offset_of(caches)),
         };
         let rope = RopeContext::new(&self.mrope, positions);
         let tokens = self
@@ -631,13 +836,15 @@ impl Qwen4ExpModel {
             .then(|| Self::host_tokens(input_ids));
 
         for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
-            hidden = layer.forward_captured(
-                hidden,
-                tokens.as_deref(),
-                cache,
-                &rope,
-                capture.as_deref_mut(),
-            );
+            hidden = cache.with_qwen4_cache(|typed_cache| {
+                layer.forward_captured(
+                    hidden,
+                    tokens.as_deref(),
+                    typed_cache,
+                    &rope,
+                    capture.as_deref_mut(),
+                )
+            });
             if seq_len == 1 {
                 // Match mlx-vlm's decode scheduling: submit each layer while
                 // the CPU builds the next one instead of queuing the whole graph.
@@ -649,11 +856,11 @@ impl Qwen4ExpModel {
 
     /// Run the layer stack and collapse the hyper-connection streams:
     /// `[B, L, hidden]` before the LM head.
-    pub(crate) fn forward_hidden(
+    pub(crate) fn forward_hidden<C: Qwen4ExpLayerCache>(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
-        caches: &mut [Qwen4ExpCache],
+        caches: &mut [C],
         position_ids: Option<UniquePtr<MlxArray>>,
     ) -> UniquePtr<MlxArray> {
         let streams =
@@ -693,10 +900,10 @@ impl Qwen4ExpModel {
 
     /// A speculative verify forward over `input_ids`: the logits, the
     /// pre-mixer streams and the rollback capture of the appended block.
-    pub(crate) fn forward_speculative(
+    pub(crate) fn forward_speculative<C: Qwen4ExpLayerCache>(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Qwen4ExpCache],
+        caches: &mut [C],
         position_ids: Option<UniquePtr<MlxArray>>,
     ) -> SpeculativeForward {
         let appended = mlxcel_core::array_shape(input_ids)[1];
@@ -716,9 +923,9 @@ impl Qwen4ExpModel {
 
     /// Rewind `caches` to the first `keep` positions of the block `capture`
     /// describes; `keep == capture.appended` is a no-op.
-    pub(crate) fn rollback_speculative(
+    pub(crate) fn rollback_speculative<C: Qwen4ExpLayerCache>(
         &self,
-        caches: &mut [Qwen4ExpCache],
+        caches: &mut [C],
         capture: &SpeculativeCapture,
         keep: i32,
     ) -> Result<(), String> {
@@ -727,9 +934,9 @@ impl Qwen4ExpModel {
 
     /// [`Self::rollback_speculative`] restoring only `parts`; the rollback
     /// tests use it to show what each part is for.
-    pub(crate) fn rollback_speculative_parts(
+    pub(crate) fn rollback_speculative_parts<C: Qwen4ExpLayerCache>(
         &self,
-        caches: &mut [Qwen4ExpCache],
+        caches: &mut [C],
         capture: &SpeculativeCapture,
         keep: i32,
         parts: RollbackParts,
@@ -758,7 +965,9 @@ impl Qwen4ExpModel {
             .zip(caches.iter_mut())
             .zip(&capture.layers)
         {
-            layer.rollback(cache, layer_capture, keep, trim, parts)?;
+            cache.with_qwen4_cache(|typed_cache| {
+                layer.rollback(typed_cache, layer_capture, keep, trim, parts)
+            })?;
         }
         Ok(())
     }
@@ -766,9 +975,9 @@ impl Qwen4ExpModel {
     /// Unwind the last `n` positions appended by the speculative forwards in
     /// `log`, newest first. A block that is only partly unwound stays in the
     /// log, truncated, so a later rewind can reach into it again.
-    fn rewind_appends(
+    fn rewind_appends<C: Qwen4ExpLayerCache>(
         &self,
-        caches: &mut [Qwen4ExpCache],
+        caches: &mut [C],
         log: &mut RollbackLog,
         mut n: i32,
     ) -> Result<(), String> {
@@ -834,56 +1043,96 @@ impl Qwen4ExpModel {
         seq_id: Option<SequenceId>,
         f: impl FnOnce(&mut RollbackLog) -> R,
     ) -> R {
-        self.rollback_log.with_or_create_sequence_state(
-            seq_id,
-            || vec![RollbackLog::default()],
-            |logs| f(&mut logs[0]),
+        match seq_id {
+            Some(id) => {
+                let mut logs = self.sequence_rollback_logs.borrow_mut();
+                f(logs.entry(id).or_default())
+            }
+            None => f(&mut self.fallback_rollback_log.borrow_mut()),
+        }
+    }
+
+    fn with_layer_state<R>(
+        &self,
+        state: Option<&mut [LayerState]>,
+        f: impl FnOnce(&mut [LayerState]) -> R,
+    ) -> R {
+        match state {
+            Some(state) => f(state),
+            None => f(&mut self.fallback.borrow_mut()),
+        }
+    }
+
+    fn refuse_sequence_id(seq_id: SequenceId) -> ! {
+        panic!(
+            "Qwen4-Exp state is scheduler-owned: sequence {seq_id} must be forwarded through \
+             forward_layer_state with its pool layer state"
         )
     }
 
-    /// The classic and engine forward: inside an engine speculative scope the
-    /// appended block is captured for `rewind_decode_appends`; any other
-    /// forward commits what came before it and drops the captures.
-    fn forward_sequence_hidden(
+    /// The classic and engine forward over scheduler-owned or fallback layer
+    /// state: inside an engine speculative scope the appended block is captured
+    /// for `rewind_layer_state`; any other forward commits what came before it
+    /// and drops the captures.
+    fn forward_layer_state_hidden(
         &self,
         input_ids: &MlxArray,
         input_embeddings: Option<&MlxArray>,
+        caches: &mut [LayerState],
         seq_id: Option<SequenceId>,
     ) -> UniquePtr<MlxArray> {
         let ids_shape = mlxcel_core::array_shape(input_ids);
         let speculative = mlxcel_core::cache::speculative_append_active();
-        self.sequence_state.with_or_create_sequence_state(
+        let positions = self.resolve_positions(
             seq_id,
-            || self.make_internal_caches(),
-            |caches| {
-                let positions = self.resolve_positions(
-                    seq_id,
-                    ids_shape[0],
-                    ids_shape[1],
-                    Qwen4ExpCache::offset(caches),
-                );
-                if speculative {
-                    let mut layers = Vec::with_capacity(self.layers.len());
-                    let streams = self.forward_hidden_streams(
-                        input_ids,
-                        input_embeddings,
-                        caches,
-                        positions,
-                        Some(&mut layers),
-                    );
-                    self.with_rollback_log(seq_id, |log| {
-                        log.push(SpeculativeCapture {
-                            appended: ids_shape[1],
-                            layers,
-                        });
-                    });
-                    self.collapse_streams(&streams, true)
-                } else {
-                    self.with_rollback_log(seq_id, RollbackLog::clear);
-                    self.forward_hidden(input_ids, input_embeddings, caches, positions)
-                }
-            },
-        )
+            ids_shape[0],
+            ids_shape[1],
+            attention_offset_of(caches),
+        );
+        if speculative {
+            let mut layers = Vec::with_capacity(self.layers.len());
+            let streams = self.forward_hidden_streams(
+                input_ids,
+                input_embeddings,
+                caches,
+                positions,
+                Some(&mut layers),
+            );
+            self.with_rollback_log(seq_id, |log| {
+                log.push(SpeculativeCapture {
+                    appended: ids_shape[1],
+                    layers,
+                });
+            });
+            self.collapse_streams(&streams, true)
+        } else {
+            self.with_rollback_log(seq_id, RollbackLog::clear);
+            self.forward_hidden(input_ids, input_embeddings, caches, positions)
+        }
+    }
+
+    fn forward_layer_state_single(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        caches: &mut [LayerState],
+        seq_id: Option<SequenceId>,
+        last_pos: Option<usize>,
+    ) -> UniquePtr<MlxArray> {
+        let hidden = self.forward_layer_state_hidden(input_ids, input_embeddings, caches, seq_id);
+        let hidden = match last_pos {
+            Some(pos) => {
+                let shape = mlxcel_core::array_shape(&hidden);
+                let last = pos as i32;
+                mlxcel_core::slice(&hidden, &[0, last, 0], &[shape[0], last + 1, shape[2]])
+            }
+            None => hidden,
+        };
+        if mlxcel_core::cache::speculative_append_active() && last_pos.is_none() {
+            self.logits_decode_equivalent(&hidden)
+        } else {
+            self.logits(&hidden)
+        }
     }
 
     fn forward_sequence(
@@ -892,12 +1141,11 @@ impl Qwen4ExpModel {
         input_embeddings: Option<&MlxArray>,
         seq_id: Option<SequenceId>,
     ) -> UniquePtr<MlxArray> {
-        let hidden = self.forward_sequence_hidden(input_ids, input_embeddings, seq_id);
-        if mlxcel_core::cache::speculative_append_active() {
-            self.logits_decode_equivalent(&hidden)
-        } else {
-            self.logits(&hidden)
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
         }
+        let mut caches = self.fallback.borrow_mut();
+        self.forward_layer_state_single(input_ids, input_embeddings, &mut caches, None, None)
     }
 
     fn forward_sequence_last(
@@ -907,11 +1155,17 @@ impl Qwen4ExpModel {
         seq_id: Option<SequenceId>,
         last_pos: usize,
     ) -> UniquePtr<MlxArray> {
-        let hidden = self.forward_sequence_hidden(input_ids, input_embeddings, seq_id);
-        let shape = mlxcel_core::array_shape(&hidden);
-        let last = last_pos as i32;
-        let hidden = mlxcel_core::slice(&hidden, &[0, last, 0], &[shape[0], last + 1, shape[2]]);
-        self.logits(&hidden)
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
+        let mut caches = self.fallback.borrow_mut();
+        self.forward_layer_state_single(
+            input_ids,
+            input_embeddings,
+            &mut caches,
+            None,
+            Some(last_pos),
+        )
     }
 
     fn forward_rows_sequential(
@@ -919,52 +1173,31 @@ impl Qwen4ExpModel {
         input_ids: &MlxArray,
         seq_ids: Option<&[SequenceId]>,
     ) -> UniquePtr<MlxArray> {
-        // Anonymous batches keep their row dimension in the fallback state.
-        // Splitting them into singleton calls would append every row to the
-        // same history, mixing KV, recurrent and PLE state across requests.
-        if seq_ids.is_none() {
-            return self.forward_sequence(input_ids, None, None);
+        if let Some(&seq_id) = seq_ids.and_then(|ids| ids.first()) {
+            Self::refuse_sequence_id(seq_id);
         }
-        let shape = mlxcel_core::array_shape(input_ids);
-        let mut result: Option<UniquePtr<MlxArray>> = None;
-        for row in 0..shape[0] {
-            let ids = mlxcel_core::slice(input_ids, &[row, 0], &[row + 1, shape[1]]);
-            let seq_id = seq_ids.and_then(|ids| ids.get(row as usize).copied());
-            let logits = self.forward_sequence(&ids, None, seq_id);
-            result = Some(match result {
-                None => logits,
-                Some(previous) => mlxcel_core::concatenate(&previous, &logits, 0),
-            });
-        }
-        result.expect("at least one batch row")
+        self.forward_sequence(input_ids, None, None)
     }
 
     // === Sequence-routed speculative hooks (MTP target adapter) ============
     //
     // `MtpTarget` is `&self`-only with no cache parameter, so the adapter
-    // (`qwen4_exp_mtp_target`) stays a stateless view over the model and
-    // every call resolves its sequence slot here, as the Qwen 3.5 adapter
+    // (`qwen4_exp_mtp_target`) carries the pool's layer state for the tick
+    // (or `None` for the offline CLI fallback slot), as the Qwen 3.5 adapter
     // does. The verify capture goes through the same per-sequence log the
     // engine's prompt-lookup rewind uses, so the two paths share one
     // rollback.
 
-    /// Prefill `input_ids` on the sequence's slot under `chunk`: the last
-    /// position's logits (`[B, 1, vocab]`, the LM head applied to that row
-    /// alone, as the classic engine prefill applies it, so the first bonus
-    /// token is the token classic decode samples) and the pre-mixer streams
-    /// of every position. Not speculative; clears the log.
-    ///
-    /// The prompt is forwarded in the pieces of the plan classic prefill
-    /// builds for the same `chunk`, because a one-call prefill of a prompt
-    /// longer than the chunk reaches different KV and recurrent bytes than
-    /// the chunked one and its temperature-0 output drifts from classic
-    /// decode. The server passes its configured `prefill_chunk_size`.
+    /// Prefill `input_ids` on the sequence's layer state under `chunk`: the
+    /// last position's logits (`[B, 1, vocab]`) and the pre-mixer streams of
+    /// every position. Not speculative; clears the log.
     ///
     /// Used by: `Qwen4ExpMtpTargetAdapter::prefill_and_seed`.
     pub(crate) fn forward_prefill_with_streams_for_sequence(
         &self,
         input_ids: &MlxArray,
         seq_id: Option<SequenceId>,
+        state: Option<&mut [LayerState]>,
         chunk: usize,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         let ids_shape = mlxcel_core::array_shape(input_ids);
@@ -972,53 +1205,44 @@ impl Qwen4ExpModel {
         let caps = mlxcel_core::prefill_plan::PrefillCaps::for_model(self, false);
         let plan = mlxcel_core::prefill_plan::PrefillPlan::new(ids_shape[1] as usize, chunk, caps);
         let pieces = plan.pieces();
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_internal_caches(),
-            |caches| {
-                let mut logits = None;
-                let mut all_streams: Option<UniquePtr<MlxArray>> = None;
-                for (index, piece) in pieces.iter().enumerate() {
-                    let (start, stop) = (piece.range.start as i32, piece.range.end as i32);
-                    let ids = mlxcel_core::slice(input_ids, &[0, start], &[ids_shape[0], stop]);
-                    trace::record("prefill piece", &ids);
-                    let positions = self.resolve_positions(
-                        seq_id,
-                        ids_shape[0],
-                        stop - start,
-                        Qwen4ExpCache::offset(caches),
-                    );
-                    let streams = self.forward_hidden_streams(&ids, None, caches, positions, None);
-                    if index + 1 == pieces.len() {
-                        let hidden = self.collapse_streams(&streams, false);
-                        let shape = mlxcel_core::array_shape(&hidden);
-                        let last = shape[1] - 1;
-                        let last_hidden = mlxcel_core::slice(
-                            &hidden,
-                            &[0, last, 0],
-                            &[shape[0], last + 1, shape[2]],
-                        );
-                        logits = Some(self.logits(&last_hidden));
-                    } else {
-                        // As classic prefill: one piece's transients are
-                        // released before the next piece's graph is built.
-                        mlxcel_core::eval(&streams);
-                        mlxcel_core::clear_memory_cache();
-                    }
-                    all_streams = Some(match all_streams {
-                        None => streams,
-                        Some(previous) => mlxcel_core::concatenate(&previous, &streams, 1),
-                    });
+        self.with_layer_state(state, |caches| {
+            let mut logits = None;
+            let mut all_streams: Option<UniquePtr<MlxArray>> = None;
+            for (index, piece) in pieces.iter().enumerate() {
+                let (start, stop) = (piece.range.start as i32, piece.range.end as i32);
+                let ids = mlxcel_core::slice(input_ids, &[0, start], &[ids_shape[0], stop]);
+                trace::record("prefill piece", &ids);
+                let positions = self.resolve_positions(
+                    seq_id,
+                    ids_shape[0],
+                    stop - start,
+                    attention_offset_of(caches),
+                );
+                let streams = self.forward_hidden_streams(&ids, None, caches, positions, None);
+                if index + 1 == pieces.len() {
+                    let hidden = self.collapse_streams(&streams, false);
+                    let shape = mlxcel_core::array_shape(&hidden);
+                    let last = shape[1] - 1;
+                    let last_hidden =
+                        mlxcel_core::slice(&hidden, &[0, last, 0], &[shape[0], last + 1, shape[2]]);
+                    logits = Some(self.logits(&last_hidden));
+                } else {
+                    mlxcel_core::eval(&streams);
+                    mlxcel_core::clear_memory_cache();
                 }
-                (
-                    logits.expect("a prefill has at least one piece"),
-                    all_streams.expect("a prefill has at least one piece"),
-                )
-            },
-        )
+                all_streams = Some(match all_streams {
+                    None => streams,
+                    Some(previous) => mlxcel_core::concatenate(&previous, &streams, 1),
+                });
+            }
+            (
+                logits.expect("a prefill has at least one piece"),
+                all_streams.expect("a prefill has at least one piece"),
+            )
+        })
     }
 
-    /// Verify forward on the sequence's slot: `(logits, pre-mixer streams)`;
+    /// Verify forward on the sequence's layer state: `(logits, pre-mixer streams)`;
     /// the block's rollback capture is pushed onto the sequence's log for
     /// [`Self::rollback_last_speculative_for_sequence`].
     ///
@@ -1027,39 +1251,37 @@ impl Qwen4ExpModel {
         &self,
         input_ids: &MlxArray,
         seq_id: Option<SequenceId>,
+        state: Option<&mut [LayerState]>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         let ids_shape = mlxcel_core::array_shape(input_ids);
-        let out = self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_internal_caches(),
-            |caches| {
-                let positions = self.resolve_positions(
-                    seq_id,
-                    ids_shape[0],
-                    ids_shape[1],
-                    Qwen4ExpCache::offset(caches),
-                );
-                self.forward_speculative(input_ids, caches, positions)
-            },
-        );
+        let out = self.with_layer_state(state, |caches| {
+            let positions = self.resolve_positions(
+                seq_id,
+                ids_shape[0],
+                ids_shape[1],
+                attention_offset_of(caches),
+            );
+            self.forward_speculative(input_ids, caches, positions)
+        });
         self.with_rollback_log(seq_id, |log| log.push(out.capture));
         (out.logits, out.streams)
     }
 
-    /// Rewind the sequence's slot to the first `keep` positions of its most
-    /// recent speculative forward, which is then committed (removed from the
-    /// log).
+    /// Rewind the sequence's layer state to the first `keep` positions of its
+    /// most recent speculative forward, which is then committed (removed from
+    /// the log).
     ///
     /// Used by: `Qwen4ExpMtpTargetAdapter::verify_finalize`.
     pub(crate) fn rollback_last_speculative_for_sequence(
         &self,
         seq_id: Option<SequenceId>,
+        state: Option<&mut [LayerState]>,
         keep: i32,
     ) -> Result<(), String> {
         let capture = self
             .with_rollback_log(seq_id, RollbackLog::pop)
             .ok_or_else(|| "Qwen4-Exp rollback: no speculative forward to roll back".to_string())?;
-        self.sequence_state.with_sequence_state(seq_id, |caches| {
+        self.with_layer_state(state, |caches| {
             self.rollback_speculative(caches, &capture, keep)
         })
     }
@@ -1076,9 +1298,11 @@ impl Qwen4ExpModel {
     /// adapter rebinds the drafter with after a rollback).
     ///
     /// Used by: `Qwen4ExpMtpTargetAdapter`.
-    pub(crate) fn speculative_cache_offset_for_sequence(&self, seq_id: Option<SequenceId>) -> i32 {
-        self.sequence_state
-            .with_sequence_state(seq_id, |caches| Qwen4ExpCache::offset(caches))
+    pub(crate) fn speculative_cache_offset_for_sequence(
+        &self,
+        state: Option<&mut [LayerState]>,
+    ) -> i32 {
+        self.with_layer_state(state, |caches| attention_offset_of(caches))
     }
 
     /// Whether MTP may engage on this checkpoint at `block_size`.
@@ -1314,8 +1538,90 @@ impl LanguageModel for Qwen4ExpModel {
         self.eos_ids()
     }
 
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        SequenceStateLayout::model_owned(self.layers.len())
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(
+            self.layers
+                .iter()
+                .map(|layer| Self::layer_kind(layer.is_linear()))
+                .collect(),
+        )
+    }
+
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(self.make_layer_states())
+    }
+
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(LayerStateSnapshotSpec {
+            family: snapshot::SNAPSHOT_FAMILY,
+            label: "Qwen4-Exp",
+            encoding: LayerStateEncoding::Qwen4Exp(self.snapshot_config()),
+        })
+    }
+
+    fn can_snapshot_sequence(&self, seq_id: SequenceId) -> bool {
+        let has_media_positions = self.mrope_state.with_entry(Some(seq_id), |entry| {
+            entry.position_ids.is_some() || entry.rope_deltas.is_some_and(|delta| delta != 0)
+        });
+        if has_media_positions {
+            tracing::debug!(
+                seq_id = %seq_id,
+                "Qwen4-Exp prompt-cache snapshot declined: the sequence carries image or video MRoPE state"
+            );
+            return false;
+        }
+        true
+    }
+
+    fn on_layer_state_restored(&self, seq_id: SequenceId) {
+        self.with_rollback_log(Some(seq_id), RollbackLog::clear);
+    }
+
+    fn forward_layer_state(
+        &self,
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        if shape.len() != 2 || shape[0] as usize != rows.len() {
+            return Err(format!(
+                "Qwen4-Exp forward: input shape {shape:?} does not match {} state rows",
+                rows.len()
+            ));
+        }
+        for (row_idx, row) in rows.iter().enumerate() {
+            self.check_state_row(row_idx, row)?;
+        }
+        if let [state] = rows {
+            return Ok(self.forward_layer_state_single(
+                request.input_ids,
+                request.input_embeddings,
+                state,
+                request.seq_id(0),
+                request.last_pos,
+            ));
+        }
+        if request.input_embeddings.is_some() || request.last_pos.is_some() {
+            return Err(
+                "Qwen4-Exp forward: a multi-row batch takes token ids and returns every position"
+                    .to_string(),
+            );
+        }
+        let mut result: Option<UniquePtr<MlxArray>> = None;
+        for (row_idx, state) in rows.iter_mut().enumerate() {
+            let ids = mlxcel_core::slice(
+                request.input_ids,
+                &[row_idx as i32, 0],
+                &[row_idx as i32 + 1, shape[1]],
+            );
+            let logits =
+                self.forward_layer_state_single(&ids, None, state, request.seq_id(row_idx), None);
+            result = Some(match result {
+                None => logits,
+                Some(previous) => mlxcel_core::concatenate(&previous, &logits, 0),
+            });
+        }
+        result.ok_or_else(|| "Qwen4-Exp forward: empty batch".to_string())
     }
 
     fn supports_batching(&self) -> bool {
@@ -1336,31 +1642,28 @@ impl LanguageModel for Qwen4ExpModel {
         false
     }
 
-    /// A verify block's rejected tail is unwound by [`Self::rewind_decode_appends`]
-    /// from the capture the speculative forward recorded (issue #2880).
+    /// A verify block's rejected tail is unwound by [`Self::rewind_layer_state`]
+    /// from the capture the speculative forward recorded (issue #2880, #3327).
     /// Decode lookahead stays off: a pipelined step's misprediction would pay
     /// the same GatedDeltaNet and PLE replay for one token.
     fn supports_speculative_verify_rewind(&self) -> bool {
         true
     }
 
-    fn rewind_decode_appends(&self, seq_id: SequenceId, n: i32) -> Result<(), String> {
-        self.rollback_log
-            .with_existing_sequence_state(seq_id, |logs| {
-                self.sequence_state
-                    .with_existing_sequence_state(seq_id, |caches| {
-                        self.rewind_appends(caches, &mut logs[0], n)
-                    })
-            })
-            .map_err(|err| format!("Qwen4-Exp rewind, sequence {seq_id}: {err}"))??
+    fn rewind_layer_state(
+        &self,
+        seq_id: SequenceId,
+        layers: &mut [LayerState],
+        n: i32,
+    ) -> Result<(), String> {
+        self.with_rollback_log(Some(seq_id), |log| self.rewind_appends(layers, log, n))
+            .map_err(|err| format!("Qwen4-Exp rewind, sequence {seq_id}: {err}"))
     }
 
     fn set_kv_cache_layer_modes(&self, modes: Vec<KVCacheMode>) {
         self.kv_cache_layer_modes.set(modes);
-        self.sequence_state
-            .replace_internal(self.make_internal_caches());
-        self.rollback_log
-            .replace_internal(vec![RollbackLog::default()]);
+        *self.fallback.borrow_mut() = self.make_layer_states();
+        self.fallback_rollback_log.borrow_mut().clear();
     }
 
     fn kv_cache_layer_modes(&self) -> Option<Vec<KVCacheMode>> {
@@ -1371,67 +1674,25 @@ impl LanguageModel for Qwen4ExpModel {
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<KVCacheMode>>> {
         self.kv_cache_layer_modes
             .storage_modes(|layer_idx| match self.layers.get(layer_idx) {
-                Some(layer) if !layer.is_linear() => mlxcel_core::cache::LayerStateKind::Full,
-                _ => mlxcel_core::cache::LayerStateKind::None,
+                Some(layer) => Self::layer_kind(layer.is_linear()),
+                None => LayerStateKind::None,
             })
     }
 
     fn reset_runtime_state(&self) {
         // Keep the MRoPE fallback: the VLM wrapper fills it while preparing
         // embeddings, right before the generation it belongs to.
-        self.sequence_state
-            .replace_internal(self.make_internal_caches());
-        self.rollback_log
-            .replace_internal(vec![RollbackLog::default()]);
-    }
-
-    fn prepare_sequence_state(&self, seq_id: SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, self.make_internal_caches());
-        self.rollback_log
-            .prepare_sequence_state(seq_id, vec![RollbackLog::default()]);
+        *self.fallback.borrow_mut() = self.make_layer_states();
+        self.fallback_rollback_log.borrow_mut().clear();
     }
 
     fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
-        self.rollback_log.release_sequence_state(seq_id);
+        self.sequence_rollback_logs.borrow_mut().remove(&seq_id);
         self.mrope_state.release_sequence(seq_id);
     }
 
     fn supports_snapshot_reuse(&self) -> bool {
         true
-    }
-
-    fn snapshot_sequence_state(
-        &self,
-        seq_id: SequenceId,
-        token_len: usize,
-    ) -> Option<mlxcel_core::generate::ModelStateSnapshot> {
-        self.sequence_snapshot(seq_id, token_len)
-    }
-
-    fn restore_sequence_state(
-        &self,
-        seq_id: SequenceId,
-        snapshot: &mlxcel_core::generate::ModelStateSnapshot,
-    ) -> Result<(), String> {
-        self.restore_sequence_snapshot(seq_id, snapshot)
-    }
-
-    fn state_checkpoint_from_snapshot(
-        &self,
-        snapshot: &mlxcel_core::generate::ModelStateSnapshot,
-    ) -> Option<mlxcel_core::generate::ModelStateSnapshot> {
-        self.state_checkpoint(snapshot)
-    }
-
-    fn restore_sequence_state_from_checkpoint(
-        &self,
-        seq_id: SequenceId,
-        checkpoint: &mlxcel_core::generate::ModelStateSnapshot,
-        donor: &mlxcel_core::generate::ModelStateSnapshot,
-    ) -> Result<(), String> {
-        self.restore_sequence_checkpoint(seq_id, checkpoint, donor)
     }
 
     fn forward_with_sequence_id(

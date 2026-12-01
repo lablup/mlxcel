@@ -14,24 +14,14 @@
 
 //! Unlimited-OCR Vision-Language Model wrapper.
 //!
-//! Unlimited-OCR (`baidu/Unlimited-OCR`) recombines the DeepSeek-OCR stack: the
-//! SAM ViT-B + CLIP-L/14-224 encoders, the linear projector, and the 12-layer
-//! DeepSeek MoE decoder are identical, so the whole vision path (encoders,
-//! processor, `image_newline` mosaic, `<image>` scatter) is reused verbatim from
-//! [`DeepSeekOcrVlModel`]. The one genuinely new piece is the decode-time cache:
-//! attention runs against a per-layer [`RingSlidingKVCache`] that keeps the full
-//! prefill KV permanently and rotates only the most recent
-//! `sliding_window_size` decode tokens (see the cache module for the exact
-//! prefill / warmup / steady-state contract).
-//!
-//! The ring caches are model-owned (kept in [`ModelOwnedSequenceState`]) rather
-//! than in the external `KVCache` slice, so the standard `KVCache`-based padded
-//! prefill, prompt-cache, and distributed-handoff paths are declined for this
-//! family: [`LanguageModel::supports_padded_prefill`] and
-//! [`LanguageModel::supports_batching`] both return `false`, mirroring how the
-//! internal-state (NemotronH-style) models are handled today.
+//! Both generations share the DeepSeek-OCR vision towers, projector and MoE
+//! decoder weights. V1 retains the prompt plus a ring of decode keys; V2 uses
+//! trained DASH routing and page-aware rotary coordinates instead. Neither
+//! model exposes these caches through the generator's external KV cache.
 
 use super::deepseekocr::DeepSeekOcrVlModel;
+use super::unlimited_ocr_dash::{DashContext, DashParams, DashState, apply_rope};
+use super::unlimited_ocr_dash_attention::{DashLayerCache, DashRouter};
 use crate::models::deepseek::{Attention, TransformerBlock};
 use crate::models::model_owned::ModelOwnedSequenceState;
 use mlxcel_core::cache::{RingSlidingKVCache, SequenceId};
@@ -39,60 +29,97 @@ use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::layers::KVCache;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-/// Unlimited-OCR VLM: the DeepSeek-OCR vision + text stack driven by ring
-/// sliding decode caches.
+struct DashRuntime {
+    params: DashParams,
+    routers: Vec<DashRouter>,
+}
+
+enum AttentionMode {
+    Ring { window: i32 },
+    Dash(Box<DashRuntime>),
+}
+
+enum SequenceCache {
+    Ring(Vec<RingSlidingKVCache>),
+    Dash {
+        state: Option<Box<DashState>>,
+        layers: Vec<DashLayerCache>,
+        offset: i32,
+    },
+}
+
+impl AttentionMode {
+    // ModelOwnedSequenceState stores a vector per sequence. Use one entry for
+    // the entire decoder: page coordinates advance once per step, not per layer.
+    fn fresh_sequence(&self, layers: usize) -> Vec<SequenceCache> {
+        vec![match self {
+            Self::Ring { window } => SequenceCache::Ring(
+                (0..layers)
+                    .map(|_| RingSlidingKVCache::new(*window))
+                    .collect(),
+            ),
+            Self::Dash(_) => SequenceCache::Dash {
+                state: None,
+                layers: (0..layers).map(|_| DashLayerCache::default()).collect(),
+                offset: 0,
+            },
+        }]
+    }
+}
+
 pub struct UnlimitedOcrVlModel {
-    /// Reused DeepSeek-OCR runtime (SAM + CLIP + projector + DeepSeek MoE
-    /// decoder + processor). Its vision path and decoder weights are consumed
-    /// directly; only the decode cache differs.
     pub inner: DeepSeekOcrVlModel,
-    /// Sliding window size `W` (`sliding_window_size`, 128 for the reference
-    /// checkpoint).
-    pub window: i32,
-    /// Per-layer ring caches, kept model-owned so the external `KVCache` slice
-    /// stays unused.
-    sequence_state: ModelOwnedSequenceState<RingSlidingKVCache>,
+    mode: AttentionMode,
+    sequence_state: ModelOwnedSequenceState<SequenceCache>,
 }
 
 impl UnlimitedOcrVlModel {
-    /// Wrap a loaded DeepSeek-OCR runtime with the ring decode cache.
     #[must_use]
     pub fn new(inner: DeepSeekOcrVlModel, window: i32) -> Self {
-        let num_layers = inner.text_model.layers.len();
-        let internal = (0..num_layers)
-            .map(|_| RingSlidingKVCache::new(window))
-            .collect();
+        Self::with_mode(inner, AttentionMode::Ring { window })
+    }
+
+    pub(crate) fn new_dash(
+        mut inner: DeepSeekOcrVlModel,
+        params: DashParams,
+        routers: Vec<DashRouter>,
+    ) -> Self {
+        assert_eq!(routers.len(), inner.text_model.layers.len());
+        for layer in &mut inner.text_model.layers {
+            if let crate::models::deepseek::FeedForward::MoE(moe) = &mut layer.feed_forward {
+                moe.gate.precise_greedy = true;
+            }
+        }
+        Self::with_mode(
+            inner,
+            AttentionMode::Dash(Box::new(DashRuntime { params, routers })),
+        )
+    }
+
+    fn with_mode(inner: DeepSeekOcrVlModel, mode: AttentionMode) -> Self {
+        let sequence_state =
+            ModelOwnedSequenceState::new(mode.fresh_sequence(inner.text_model.layers.len()));
         Self {
             inner,
-            window,
-            sequence_state: ModelOwnedSequenceState::new(internal),
+            mode,
+            sequence_state,
         }
     }
 
-    fn make_ring_caches(&self) -> Vec<RingSlidingKVCache> {
-        (0..self.inner.text_model.layers.len())
-            .map(|_| RingSlidingKVCache::new(self.window))
-            .collect()
+    pub(crate) fn dash_page_token_id(&self) -> Option<i32> {
+        match &self.mode {
+            AttentionMode::Ring { .. } => None,
+            AttentionMode::Dash(dash) => {
+                (dash.params.page_token_id >= 0).then_some(dash.params.page_token_id)
+            }
+        }
     }
 
-    /// Full decoder forward with ring caches. `embeds` (when `Some`) is the
-    /// merged image+text prefill embedding; otherwise `input_ids` is embedded.
-    fn forward_ring(
+    fn forward_rows(
         &self,
         input_ids: &MlxArray,
         embeds: Option<&MlxArray>,
-        caches: &mut [RingSlidingKVCache],
-    ) -> UniquePtr<MlxArray> {
-        self.forward_ring_rows(input_ids, embeds, caches, None)
-    }
-
-    /// [`Self::forward_ring`] projecting every position (`row == None`) or
-    /// only position `row` (`[B, 1, vocab]`, the prefill's sampled row, #3070).
-    fn forward_ring_rows(
-        &self,
-        input_ids: &MlxArray,
-        embeds: Option<&MlxArray>,
-        caches: &mut [RingSlidingKVCache],
+        seq_id: Option<SequenceId>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
         let tm = &self.inner.text_model;
@@ -100,24 +127,70 @@ impl UnlimitedOcrVlModel {
             Some(e) => mlxcel_core::copy(e),
             None => tm.embed_tokens_forward(input_ids),
         };
-        for (i, layer) in tm.layers.iter().enumerate() {
-            h = Self::ring_block_forward(layer, &h, &mut caches[i]);
-        }
+        self.sequence_state.with_or_create_sequence_state(
+            seq_id,
+            || self.mode.fresh_sequence(tm.layers.len()),
+            |sequence| {
+                match (&self.mode, &mut sequence[0]) {
+                    (AttentionMode::Ring { .. }, SequenceCache::Ring(caches)) => {
+                        for (layer, cache) in tm.layers.iter().zip(caches) {
+                            h = Self::block_forward(layer, &h, |normed| {
+                                Self::ring_attention(&layer.self_attn, normed, cache)
+                            });
+                        }
+                    }
+                    (
+                        AttentionMode::Dash(dash),
+                        SequenceCache::Dash {
+                            state,
+                            layers,
+                            offset,
+                        },
+                    ) => {
+                        assert_eq!(
+                            mlxcel_core::array_shape(&h)[0],
+                            1,
+                            "DASH supports batch size 1"
+                        );
+                        // Only the prefill reads ids on the host. Decode supplies the sampled
+                        // id directly to the page-state graph, including generated PAGE tokens.
+                        let state = state.get_or_insert_with(|| {
+                            let ids = mlxcel_core::astype(input_ids, mlxcel_core::dtype::INT32);
+                            let bytes = mlxcel_core::array_to_raw_bytes(&ids);
+                            let prompt = bytes
+                                .chunks_exact(4)
+                                .map(|b| i32::from_ne_bytes(b.try_into().unwrap()))
+                                .collect::<Vec<_>>();
+                            Box::new(DashState::new(&prompt, &dash.params))
+                        });
+                        let ctx = state.build_context(
+                            &dash.params,
+                            input_ids,
+                            *offset,
+                            mlxcel_core::array_dtype(&h),
+                        );
+                        for (idx, (layer, cache)) in tm.layers.iter().zip(layers).enumerate() {
+                            h = Self::block_forward(layer, &h, |normed| {
+                                dash.attention(normed, layer, idx, cache, &ctx)
+                            });
+                        }
+                        *offset += ctx.length;
+                    }
+                    _ => unreachable!("cache was initialized by this model's attention mode"),
+                }
+            },
+        );
         let h = mlxcel_core::generate::select_row(h, row);
-        let h = tm.norm.forward(&h);
-        tm.lm_head.forward(&h)
+        tm.lm_head.forward(&tm.norm.forward(&h))
     }
 
-    /// One transformer block with ring attention (pre-norm attention + MoE/MLP).
-    fn ring_block_forward(
+    fn block_forward(
         layer: &TransformerBlock,
         x: &MlxArray,
-        cache: &mut RingSlidingKVCache,
+        attention: impl FnOnce(&MlxArray) -> UniquePtr<MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        let normed = layer.input_layernorm.forward(x);
-        let attn_out = Self::ring_attention(&layer.self_attn, &normed, cache);
+        let attn_out = attention(&layer.input_layernorm.forward(x));
         let h = mlxcel_core::add(x, &attn_out);
-
         let normed = layer.post_attention_layernorm.forward(&h);
         let ff_out = layer.feed_forward.forward(&normed);
         mlxcel_core::add(&h, &ff_out)
@@ -186,6 +259,43 @@ impl UnlimitedOcrVlModel {
     }
 }
 
+impl DashRuntime {
+    fn attention(
+        &self,
+        x: &MlxArray,
+        layer: &TransformerBlock,
+        idx: usize,
+        cache: &mut DashLayerCache,
+        ctx: &DashContext,
+    ) -> UniquePtr<MlxArray> {
+        let attn = &layer.self_attn;
+        let heads = |projected: UniquePtr<MlxArray>, n_heads| {
+            let split = mlxcel_core::reshape(&projected, &[1, ctx.length, n_heads, attn.head_dim]);
+            mlxcel_core::transpose_axes(&split, &[0, 2, 1, 3])
+        };
+        let q = apply_rope(&heads(attn.q_proj.forward(x), attn.num_heads), ctx);
+        let k = apply_rope(&heads(attn.k_proj.forward(x), attn.num_kv_heads), ctx);
+        let v = heads(attn.v_proj.forward(x), attn.num_kv_heads);
+        let router = &self.routers[idx];
+        let (index_q, index_k) = router.project(x, layer.input_layernorm.eps);
+        let out = cache.attend(
+            &q,
+            k,
+            v,
+            &apply_rope(&index_q, ctx),
+            &apply_rope(&index_k, ctx),
+            &router.head_cls,
+            ctx.candidates.as_deref(),
+            &self.params,
+            idx,
+            ctx.offset,
+        );
+        let out = mlxcel_core::transpose_axes(&out, &[0, 2, 1, 3]);
+        attn.o_proj
+            .forward(&mlxcel_core::reshape(&out, &[1, ctx.length, -1]))
+    }
+}
+
 impl LanguageModel for UnlimitedOcrVlModel {
     fn forward(
         &self,
@@ -193,8 +303,7 @@ impl LanguageModel for UnlimitedOcrVlModel {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state
-            .with_sequence_state(None, |ring| self.forward_ring(input_ids, None, ring))
+        self.forward_rows(input_ids, None, None, None)
     }
 
     fn forward_with_embeddings(
@@ -204,9 +313,7 @@ impl LanguageModel for UnlimitedOcrVlModel {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_sequence_state(None, |ring| {
-            self.forward_ring(input_ids, input_embeddings, ring)
-        })
+        self.forward_rows(input_ids, input_embeddings, None, None)
     }
 
     fn forward_with_sequence_id(
@@ -216,11 +323,7 @@ impl LanguageModel for UnlimitedOcrVlModel {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_ring_caches(),
-            |ring| self.forward_ring(input_ids, None, ring),
-        )
+        self.forward_rows(input_ids, None, seq_id, None)
     }
 
     fn forward_with_embeddings_and_sequence_id(
@@ -231,11 +334,7 @@ impl LanguageModel for UnlimitedOcrVlModel {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_ring_caches(),
-            |ring| self.forward_ring(input_ids, input_embeddings, ring),
-        )
+        self.forward_rows(input_ids, input_embeddings, seq_id, None)
     }
     fn last_row_logits(
         &self,
@@ -246,11 +345,7 @@ impl LanguageModel for UnlimitedOcrVlModel {
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> Option<UniquePtr<MlxArray>> {
-        Some(self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_ring_caches(),
-            |ring| self.forward_ring_rows(input_ids, input_embeddings, ring, Some(last_pos)),
-        ))
+        Some(self.forward_rows(input_ids, input_embeddings, seq_id, Some(last_pos)))
     }
 
     fn embed_tokens(&self, input_ids: &MlxArray) -> Option<UniquePtr<MlxArray>> {
@@ -258,11 +353,11 @@ impl LanguageModel for UnlimitedOcrVlModel {
     }
 
     fn make_caches(&self) -> Vec<KVCache> {
-        // Ring caches live model-owned; reset the fallback internal set for a
+        // Both attention modes keep model-owned caches; reset the fallback internal set for a
         // fresh generation and hand back empty external caches for trait
         // compatibility (they are never written).
         self.sequence_state
-            .replace_internal(self.make_ring_caches());
+            .replace_internal(self.mode.fresh_sequence(self.num_layers()));
         (0..self.num_layers()).map(|_| KVCache::new()).collect()
     }
 
@@ -281,12 +376,12 @@ impl LanguageModel for UnlimitedOcrVlModel {
 
     fn reset_runtime_state(&self) {
         self.sequence_state
-            .replace_internal(self.make_ring_caches());
+            .replace_internal(self.mode.fresh_sequence(self.num_layers()));
     }
 
     fn prepare_sequence_state(&self, seq_id: SequenceId) {
         self.sequence_state
-            .prepare_sequence_state(seq_id, self.make_ring_caches());
+            .prepare_sequence_state(seq_id, self.mode.fresh_sequence(self.num_layers()));
     }
 
     fn release_sequence_state_by_id(&self, seq_id: SequenceId) {

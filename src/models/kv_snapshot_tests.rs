@@ -152,7 +152,7 @@ fn an_empty_cache_snapshots_nothing_and_truncates_to_a_no_op() {
     // A KV-shared layer stores nothing and must not block a truncating restore.
     assert!(standard_truncatable_to(&snapshot, "layer0", 4, TEST_NAMES));
     assert!(rotating_truncatable_to(&snapshot, "layer0", 4, TEST_NAMES));
-    assert!(chunked_truncatable_to(&snapshot, "layer0", 4));
+    assert!(chunked_truncatable_to(&snapshot, "layer0", 4, TEST_NAMES));
 
     let mut restored = KVCache::new();
     restore_standard(&mut restored, &snapshot, "layer0", TEST_NAMES).expect("restore");
@@ -319,7 +319,7 @@ fn chunked_truncatable_only_before_front_trim() {
     assert_eq!(untrimmed.start_position, 0, "6 of 8 tokens does not trim");
     let mut before = ModelStateSnapshot::new("test", 6);
     snapshot_chunked(&untrimmed, &mut before, "layer0", TEST_NAMES).expect("snapshot");
-    assert!(chunked_truncatable_to(&before, "layer0", 4));
+    assert!(chunked_truncatable_to(&before, "layer0", 4, TEST_NAMES));
 
     let mut trimmed = ChunkedKVCache::new(8);
     let _ = trimmed.update_and_fetch(keys_at(0, 20), values_at(0, 20));
@@ -327,7 +327,7 @@ fn chunked_truncatable_only_before_front_trim() {
     let mut after = ModelStateSnapshot::new("test", 20);
     snapshot_chunked(&trimmed, &mut after, "layer0", TEST_NAMES).expect("snapshot");
     assert!(
-        !chunked_truncatable_to(&after, "layer0", 4),
+        !chunked_truncatable_to(&after, "layer0", 4, TEST_NAMES),
         "a front-trimmed window is narrower than a cold prefill of the same prefix"
     );
 }

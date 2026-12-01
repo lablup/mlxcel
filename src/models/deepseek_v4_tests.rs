@@ -2075,7 +2075,9 @@ fn model_owned_batched_multistep() {
     crate::models::batched_decode_harness::assert_model_owned_multistep_with_lengths(
         || {
             let args = tiny_args();
-            DeepSeekV4Model::from_weights(&tiny_weight_map(&args), &args).unwrap()
+            crate::models::pooled_model::Pooled::new(
+                DeepSeekV4Model::from_weights(&tiny_weight_map(&args), &args).unwrap(),
+            )
         },
         [2, 7, 127],
     );
@@ -2158,13 +2160,13 @@ fn deepseek_v4_last_row_logits_match_the_full_forward() {
     // The engine's entry points under a prepared id, at a mid position. The
     // embeddings entry runs the text forward for this text-only family.
     let seq = SequenceId::from_raw(307_400);
-    let model = make();
+    let model = crate::models::pooled_model::Pooled::new(make());
     model.prepare_sequence_state(seq);
     let row = model
         .try_forward_last_logits_with_sequence_id(&input, Some(seq), &mut [], None, 5)
         .expect("in-process prefill forward succeeds");
     check(&row, 5, 1e-4, "try_forward_last_logits_with_sequence_id");
-    let model = make();
+    let model = crate::models::pooled_model::Pooled::new(make());
     model.prepare_sequence_state(seq);
     let ignored = mlxcel_core::zeros(&[1, 18, 8], mlxcel_core::dtype::FLOAT32);
     let row = model.forward_last_logits_with_embeddings_and_sequence_id(
@@ -2177,7 +2179,7 @@ fn deepseek_v4_last_row_logits_match_the_full_forward() {
     );
     check(&row, 5, 1e-4, "embeddings entry point");
 
-    let model = make();
+    let model = crate::models::pooled_model::Pooled::new(make());
     model.prepare_sequence_state(seq);
     let chunk_a = mlxcel_core::from_slice_i32(&prompt[..16], &[1, 16]);
     let head = model.forward_last_logits_with_sequence_id(&chunk_a, Some(seq), &mut [], None, 15);
@@ -2185,4 +2187,72 @@ fn deepseek_v4_last_row_logits_match_the_full_forward() {
     let chunk_b = mlxcel_core::from_slice_i32(&prompt[16..], &[1, 2]);
     let tail = model.forward_last_logits_with_sequence_id(&chunk_b, Some(seq), &mut [], None, 1);
     check(&tail, 17, 5e-3, "second piece of a chunked prefill");
+}
+
+#[test]
+fn deepseek_v4_scheduler_owned_layout_and_paged_lengths() {
+    use mlxcel_core::cache::{LayerStateForward, LayerStateKind, SequenceStateBackend};
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = tiny_args();
+    let model =
+        DeepSeekV4Model::from_weights(&tiny_weight_map(&args), &args).expect("tiny model builds");
+
+    assert_eq!(
+        model.sequence_state_layout().backend,
+        SequenceStateBackend::SchedulerOwned
+    );
+    assert!(model.make_caches().is_empty());
+    assert!(!model.supports_snapshot_reuse());
+
+    let kinds = model.layer_state_kinds().expect("layer_state_kinds");
+    let w = args.sliding_window as i32;
+    assert_eq!(
+        kinds,
+        vec![
+            LayerStateKind::sliding(w),
+            LayerStateKind::composite([LayerStateKind::sliding(w), LayerStateKind::Recurrent]),
+            LayerStateKind::composite([
+                LayerStateKind::sliding(w),
+                LayerStateKind::Recurrent,
+                LayerStateKind::Recurrent,
+            ]),
+        ]
+    );
+
+    // Advance past the sliding window and verify paged lengths report the
+    // monotonic `local.offset`, not the bounded visible window.
+    let mut state = model.make_layer_state().expect("make_layer_state");
+    let prompt_len = (w + 4) as usize;
+    let tokens: Vec<i32> = (0..prompt_len).map(|i| (i % 7) as i32).collect();
+    let input = mlxcel_core::from_slice_i32(&tokens, &[1, prompt_len as i32]);
+    let logits = model
+        .forward_layer_state(&LayerStateForward::tokens(&input), &mut [&mut state])
+        .expect("forward_layer_state");
+    mlxcel_core::eval(&logits);
+    assert_eq!(
+        model.layer_state_paged_lengths(&state),
+        vec![prompt_len; model.num_layers()],
+        "DeepSeek V4 paged lengths must mirror monotonic local.offset"
+    );
+}
+
+#[test]
+#[should_panic(expected = "forward_layer_state")]
+fn deepseek_v4_bare_wrapper_refuses_sequence_id() {
+    let args = tiny_args();
+    let model =
+        DeepSeekV4Model::from_weights(&tiny_weight_map(&args), &args).expect("tiny model builds");
+    let input = mlxcel_core::from_slice_i32(&[1, 2], &[1, 2]);
+    let _ = model.forward_with_sequence_id(
+        &input,
+        Some(mlxcel_core::cache::SequenceId::from_raw(42)),
+        &mut [],
+        None,
+    );
+}
+
+pub(crate) fn tiny_deepseek_v4_model() -> DeepSeekV4Model {
+    let args = tiny_args();
+    DeepSeekV4Model::from_weights(&tiny_weight_map(&args), &args).expect("tiny model builds")
 }

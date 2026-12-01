@@ -25,6 +25,7 @@ use super::{
 use crate::models::model_owned::ModelOwnedSequenceState;
 use crate::models::switch_layers::{HOSTILE_QUANT_PARAMS, insert_stacked_quantized_expert_plane};
 use mlxcel_core::cache::SequenceId;
+use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::layers::KVCache;
 use mlxcel_core::utils::{array_to_vec_f32, create_causal_mask};
 use mlxcel_core::weights::WeightMap;
@@ -447,10 +448,12 @@ fn issue_2572_kimi_linear_native_batched_decode() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let make = || {
         let config = hybrid_batching_config();
-        KimiLinearModel::from_weights(&hybrid_batching_weights(&config), &config)
-            .expect("two-layer KDA/MLA model loads")
+        crate::models::pooled_model::Pooled::new(
+            KimiLinearModel::from_weights(&hybrid_batching_weights(&config), &config)
+                .expect("two-layer KDA/MLA model loads"),
+        )
     };
-    crate::models::batched_decode_harness::assert_model_owned_multistep_with_paged_lengths_prepared_b1(
+    crate::models::batched_decode_harness::assert_model_owned_multistep_allowing_no_ids(
         make,
         &[0, 3],
     );
@@ -797,6 +800,65 @@ fn kimi_linear_model_owned_sequence_state_refuses_missing_sequence_id() {
 
 crate::models::last_row_logits_harness::last_row_case!(kimi_linear_last_row_logits, || {
     let config = hybrid_batching_config();
-    KimiLinearModel::from_weights(&hybrid_batching_weights(&config), &config)
-        .expect("two-layer KDA/MLA model loads")
+    crate::models::pooled_model::Pooled::new(
+        KimiLinearModel::from_weights(&hybrid_batching_weights(&config), &config)
+            .expect("two-layer KDA/MLA model loads"),
+    )
 });
+
+#[test]
+fn issue_3327_kimi_linear_snapshot_round_trip_16_tokens_bit_exact() {
+    use mlxcel_core::cache::SequenceStateBackend;
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let config = hybrid_batching_config();
+    let model = KimiLinearModel::from_weights(&hybrid_batching_weights(&config), &config)
+        .expect("two-layer KDA/MLA model loads");
+    assert_eq!(
+        model.sequence_state_layout().backend,
+        SequenceStateBackend::SchedulerOwned
+    );
+    let pooled = crate::models::pooled_model::Pooled::new(model);
+    let prompt_a = mlxcel_core::from_slice_i32(&[1, 2, 3, 4], &[1, 4]);
+    let prompt_b = mlxcel_core::from_slice_i32(&[5, 6, 7, 8], &[1, 4]);
+    let decode16: Vec<i32> = (0..16).map(|i| (i % 15) + 1).collect();
+
+    let seq_cold = SequenceId::from_raw(332721);
+    let seq_src = SequenceId::from_raw(332722);
+    let seq_dst = SequenceId::from_raw(332723);
+    for seq in [seq_cold, seq_src, seq_dst] {
+        pooled.prepare_sequence_state(seq);
+    }
+
+    let _ = pooled.forward_with_sequence_id(&prompt_a, Some(seq_cold), &mut [], None);
+    let _ = pooled.forward_with_sequence_id(&prompt_b, Some(seq_cold), &mut [], None);
+    let cold_bytes: Vec<Vec<u8>> = decode16
+        .iter()
+        .map(|&tok| {
+            let id = mlxcel_core::from_slice_i32(&[tok], &[1, 1]);
+            let out = pooled.forward_with_sequence_id(&id, Some(seq_cold), &mut [], None);
+            mlxcel_core::eval(&out);
+            mlxcel_core::array_to_raw_bytes(&out)
+        })
+        .collect();
+
+    let _ = pooled.forward_with_sequence_id(&prompt_a, Some(seq_src), &mut [], None);
+    let _ = pooled.forward_with_sequence_id(&prompt_b, Some(seq_src), &mut [], None);
+    let snap = pooled
+        .snapshot_sequence_state(seq_src, 8)
+        .expect("kimi_linear snapshot");
+    pooled
+        .restore_sequence_state(seq_dst, &snap)
+        .expect("kimi_linear restore");
+
+    for (step, (&tok, want)) in decode16.iter().zip(&cold_bytes).enumerate() {
+        let id = mlxcel_core::from_slice_i32(&[tok], &[1, 1]);
+        let out = pooled.forward_with_sequence_id(&id, Some(seq_dst), &mut [], None);
+        mlxcel_core::eval(&out);
+        assert_eq!(
+            mlxcel_core::array_to_raw_bytes(&out),
+            *want,
+            "kimi_linear decode step {step} differs after snapshot restore"
+        );
+    }
+}

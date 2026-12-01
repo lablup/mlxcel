@@ -267,6 +267,19 @@ top-k/top-p/min-p, typical-p, XTC, DRY, repetition/frequency/presence penalties,
 Mirostat, dynamic temperature, adaptive-p, logit bias, and probability reports.
 Startup defaults can be overridden on supported request schemas.
 
+`/v1/completions`, `/v1/chat/completions`, `/v1/responses`, and native
+`/completion` accept a boolean `ignore_eos` field. `true` suppresses every
+end-of-generation token of the model (and any request stop token ids) with a
+`-inf` logit bias, so generation runs until the token budget or a stop string.
+Omit the field to inherit `--ignore-eos`, or send `false` to restore normal EOS
+handling for one request. Without `max_tokens`, the server default budget
+applies (`--n-predict`, else the model's generation config, else the per-slot
+context window), so set `max_tokens` when a request should produce a fixed
+length.
+The OpenXLA backend has no token-bias path and fails such a request with an
+error, and the disaggregated router returns 400 for an explicit
+`ignore_eos: true` because the prefill/decode handoff cannot carry it.
+
 mlxcel also accepts a boolean `p_less` request field (default `false`) on
 `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, and native
 `/completion`. It enables hyperparameter-free p-less truncation: after the

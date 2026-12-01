@@ -38,13 +38,17 @@ use crate::distributed::pipeline::LayerFilter;
 use crate::distributed::pipeline::StageExecutionOutput;
 use crate::distributed::pipeline::partial_loading::filter_weight_map;
 use crate::models::gated_delta::{
-    GatedDeltaCache, QK_L2NORM_EPS, RMSNormGated, gated_delta_update, normalize_qk,
+    GatedDeltaCache, HybridLayerCache, QK_L2NORM_EPS, RMSNormGated, fresh_gated_delta_layer_state,
+    gated_delta_update, normalize_qk,
 };
-use crate::models::model_owned::{KvCacheLayerModes, ModelOwnedSequenceState};
+use crate::models::model_owned::KvCacheLayerModes;
 use crate::models::switch_layers::validate_expert_quantization_params;
-use mlxcel_core::cache::{CachePool, KVCacheMode, SequenceId, SequenceStateLayout};
+use mlxcel_core::cache::{
+    KVCacheMode, LayerState, LayerStateEncoding, LayerStateForward, LayerStateKind,
+    LayerStateSnapshotSpec, SequenceId,
+};
 use mlxcel_core::dtype;
-use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel, route_batched_decode_with_ids};
+use mlxcel_core::generate::{BatchedDecodeKind, LanguageModel};
 use mlxcel_core::layers::{
     KVCache, LOADABLE_AFFINE_BITS, RMSNorm, SUPPORTED_AFFINE_GROUP_SIZES, UnifiedEmbedding,
     UnifiedLinear,
@@ -53,6 +57,7 @@ use mlxcel_core::utils::{PrefillAttention, prefill_causal_mask, silu};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, concatenate};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::path::Path;
 
 use self::helpers::{build_projection_layout, split_conv_output_ranges};
@@ -169,6 +174,26 @@ impl Qwen3NextConfig {
 pub enum Qwen3NextCache {
     Attention(KVCache),
     Linear(GatedDeltaCache),
+}
+
+impl HybridLayerCache for Qwen3NextCache {
+    fn layer_offset(&self) -> i32 {
+        self.offset()
+    }
+
+    fn as_attention_mut(&mut self) -> Option<&mut KVCache> {
+        match self {
+            Qwen3NextCache::Attention(kv) => Some(kv),
+            Qwen3NextCache::Linear(_) => None,
+        }
+    }
+
+    fn with_gated_delta_mut<R>(&mut self, f: impl FnOnce(&mut GatedDeltaCache) -> R) -> Option<R> {
+        match self {
+            Qwen3NextCache::Linear(gd) => Some(f(gd)),
+            Qwen3NextCache::Attention(_) => None,
+        }
+    }
 }
 
 impl Qwen3NextCache {
@@ -1840,15 +1865,15 @@ fn full_attention_geometry(layers: &[DecoderLayer]) -> Option<PrefillAttention> 
 }
 
 impl DecoderLayer {
-    fn forward(
+    fn forward<C: HybridLayerCache>(
         &self,
         x: &MlxArray,
         mask: Option<&MlxArray>,
-        cache: &mut Qwen3NextCache,
+        cache: &mut C,
     ) -> UniquePtr<MlxArray> {
         let normed = self.input_layernorm.forward(x);
 
-        let r = match (&self.attention, cache) {
+        let r = match &self.attention {
             // Linear (gated-delta) layers must NOT receive the full-attention causal
             // mask: their causality comes from the sequential recurrence and the
             // causal conv, and the gated-delta path treats `mask` as a [b, s] padding
@@ -1856,16 +1881,16 @@ impl DecoderLayer {
             // conv input to [s, s, conv_dim] and crashes the conv-state concatenate.
             // Single-sequence generation has no padding, so None is correct (this
             // mirrors the pipeline stage executor, which ignores the incoming mask).
-            (AttentionVariant::LinearAttention(attn), Qwen3NextCache::Linear(c)) => {
-                attn.forward(&normed, None, Some(c))
-            }
-            (AttentionVariant::LinearAttention(attn), _) => attn.forward(&normed, None, None),
-            (AttentionVariant::FullAttention(attn), Qwen3NextCache::Attention(c)) => {
-                attn.forward(&normed, c, mask)
-            }
-            (AttentionVariant::FullAttention(attn), _) => {
-                let mut temp_cache = KVCache::new();
-                attn.forward(&normed, &mut temp_cache, mask)
+            AttentionVariant::LinearAttention(attn) => cache
+                .with_gated_delta_mut(|c| attn.forward(&normed, None, Some(c)))
+                .unwrap_or_else(|| attn.forward(&normed, None, None)),
+            AttentionVariant::FullAttention(attn) => {
+                if let Some(c) = cache.as_attention_mut() {
+                    attn.forward(&normed, c, mask)
+                } else {
+                    let mut temp_cache = KVCache::new();
+                    attn.forward(&normed, &mut temp_cache, mask)
+                }
             }
         };
 
@@ -1939,11 +1964,10 @@ pub struct Qwen3NextModel {
     pub lm_head: Option<UnifiedLinear>,
     pub tie_word_embeddings: bool,
     pub full_attention_interval: usize,
-    // qwen3-next interleaves attention (KVCache) and linear (GatedDeltaCache)
-    // layers, so it cannot use the trait's homogeneous `&mut [KVCache]`. The
-    // model owns its heterogeneous cache here and persists it across forward
-    // calls; recreating it per call would make decode stateless.
-    sequence_state: ModelOwnedSequenceState<Qwen3NextCache>,
+    /// Mixed layer state of the id-less single-sequence run (bare `forward`,
+    /// CLI and benchmarks). A scheduler sequence's state is the layer state its
+    /// pool entry holds (issue #3327).
+    fallback: RefCell<Vec<LayerState>>,
     kv_cache_layer_modes: KvCacheLayerModes,
 }
 
@@ -1961,10 +1985,10 @@ impl Qwen3NextModel {
     /// hidden row through the final norm and the LM head and returns
     /// `[batch, 1, vocab]` logits, so a prefill never materializes the
     /// full-sequence logits it does not sample (#3045).
-    fn forward_at(
+    fn forward_at<C: HybridLayerCache>(
         &self,
         input_ids: &MlxArray,
-        caches: &mut [Qwen3NextCache],
+        caches: &mut [C],
         mask: Option<&MlxArray>,
         last_pos: Option<usize>,
     ) -> UniquePtr<MlxArray> {
@@ -1987,50 +2011,104 @@ impl Qwen3NextModel {
         }
     }
 
+    fn layer_kind(is_linear: bool) -> LayerStateKind {
+        if is_linear {
+            LayerStateKind::Recurrent
+        } else {
+            LayerStateKind::Full
+        }
+    }
+
+    fn make_layer_states(&self) -> Vec<LayerState> {
+        self.layers
+            .iter()
+            .enumerate()
+            .map(|(layer_idx, l)| {
+                if l.is_linear {
+                    fresh_gated_delta_layer_state()
+                } else {
+                    LayerState::Kv(KVCache::new_with_mode(
+                        self.kv_cache_layer_modes.mode_for_layer(layer_idx),
+                    ))
+                }
+            })
+            .collect()
+    }
+
     pub fn make_caches(&self) -> Vec<Qwen3NextCache> {
         self.make_internal_caches()
     }
 
-    fn validate_batch_cache_layout(rows: &[Vec<Qwen3NextCache>], layers: &[DecoderLayer]) {
-        for (row_idx, row) in rows.iter().enumerate() {
-            assert_eq!(
+    fn check_state_row(&self, row_idx: usize, row: &[LayerState]) -> Result<(), String> {
+        if row.len() != self.layers.len() {
+            return Err(format!(
+                "Qwen3Next forward: row {row_idx} holds {} layers, model has {}",
                 row.len(),
-                layers.len(),
-                "Qwen3Next batched decode cache count mismatch for row {row_idx}"
-            );
-            for (layer_idx, (cache, layer)) in row.iter().zip(layers).enumerate() {
-                assert!(
-                    matches!(
-                        (cache, layer.is_linear),
-                        (Qwen3NextCache::Linear(_), true) | (Qwen3NextCache::Attention(_), false)
-                    ),
-                    "Qwen3Next batched decode cache kind mismatch for row {row_idx}, layer {layer_idx}"
-                );
+                self.layers.len()
+            ));
+        }
+        for (layer_idx, (state, layer)) in row.iter().zip(&self.layers).enumerate() {
+            let expected = Self::layer_kind(layer.is_linear);
+            if !state.matches_kind(&expected) {
+                return Err(format!(
+                    "Qwen3Next forward: row {row_idx}, layer {layer_idx} holds {} storage, expected {expected:?}",
+                    state.storage_name()
+                ));
             }
         }
+        Ok(())
     }
 
-    fn batch_states_uniform(rows: &[Vec<Qwen3NextCache>], layers: &[DecoderLayer]) -> bool {
+    fn batch_states_uniform(rows: &[&mut [LayerState]], layers: &[DecoderLayer]) -> bool {
         layers.iter().enumerate().all(|(layer_idx, layer)| {
             if layer.is_linear {
                 let recurrent: Vec<_> = rows
                     .iter()
-                    .map(|row| match &row[layer_idx] {
-                        Qwen3NextCache::Linear(cache) => cache,
-                        Qwen3NextCache::Attention(_) => unreachable!("preflighted cache type"),
+                    .map(|row| {
+                        row[layer_idx]
+                            .as_recurrent()
+                            .expect("preflighted recurrent layer state")
                     })
                     .collect();
-                super::recurrent_batch::gated_delta_rows_uniform(&recurrent)
+                super::recurrent_batch::recurrent_slots_uniform(
+                    &recurrent,
+                    &super::gated_delta::GATED_DELTA_SLOTS,
+                )
             } else {
                 true
             }
         })
     }
 
+    fn forward_single_layer_state(
+        &self,
+        input: &MlxArray,
+        caches: &mut [LayerState],
+        mask: Option<&MlxArray>,
+        last_pos: Option<usize>,
+    ) -> UniquePtr<MlxArray> {
+        let seq_len = mlxcel_core::array_shape(input)[1];
+        let computed_mask = if mask.is_none() {
+            match full_attention_geometry(&self.layers) {
+                Some(attention) if seq_len > 1 => {
+                    let fa_idx = self.full_attention_interval - 1;
+                    let offset = caches.get(fa_idx).map(LayerState::offset).unwrap_or(0);
+                    let batch = mlxcel_core::array_shape(input)[0];
+                    let dtype = mlxcel_core::array_dtype(&self.norm.weight);
+                    prefill_causal_mask(seq_len, offset, batch, attention, dtype)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.forward_at(input, caches, mask.or(computed_mask.as_deref()), last_pos)
+    }
+
     fn forward_rows_with_states(
         &self,
         input_ids: &MlxArray,
-        rows: &mut [Vec<Qwen3NextCache>],
+        rows: &mut [&mut [LayerState]],
         mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(input_ids);
@@ -2040,7 +2118,7 @@ impl Qwen3NextModel {
             .map(|(row, state)| {
                 let input =
                     mlxcel_core::slice(input_ids, &[row as i32, 0], &[row as i32 + 1, shape[1]]);
-                self.forward(&input, state, mask)
+                self.forward_single_layer_state(&input, state, mask, None)
             })
             .collect();
         mlxcel_core::concatenate_many(
@@ -2049,10 +2127,10 @@ impl Qwen3NextModel {
         )
     }
 
-    fn forward_batched_decode_with_caches(
+    fn forward_batched_decode_with_layer_states(
         &self,
         input_ids: &MlxArray,
-        rows: &mut [Vec<Qwen3NextCache>],
+        rows: &mut [&mut [LayerState]],
     ) -> UniquePtr<MlxArray> {
         if !Self::batch_states_uniform(rows, &self.layers) {
             return self.forward_rows_with_states(input_ids, rows, None);
@@ -2065,31 +2143,37 @@ impl Qwen3NextModel {
                 AttentionVariant::LinearAttention(attn) => {
                     let states: Vec<_> = rows
                         .iter()
-                        .map(|row| match &row[layer_idx] {
-                            Qwen3NextCache::Linear(cache) => cache,
-                            Qwen3NextCache::Attention(_) => unreachable!("preflighted cache type"),
+                        .map(|row| {
+                            row[layer_idx]
+                                .as_recurrent()
+                                .expect("preflighted recurrent layer state")
                         })
                         .collect();
-                    let offsets: Vec<_> = states.iter().map(|state| state.offset).collect();
-                    let mut stacked = super::recurrent_batch::stack_gated_delta(&states)
-                        .expect("preflighted gated-delta states");
+                    let mut stacked =
+                        super::recurrent_batch::stack_gated_delta_from_recurrent(&states)
+                            .expect("preflighted gated-delta states");
                     let output = attn.forward(&normed, None, Some(&mut stacked));
-                    for (row, state) in
-                        rows.iter_mut()
-                            .zip(super::recurrent_batch::split_gated_delta(
-                                &stacked, &offsets,
-                            ))
-                    {
-                        row[layer_idx] = Qwen3NextCache::Linear(state);
-                    }
+                    let mut rec_rows: Vec<_> = rows
+                        .iter_mut()
+                        .map(|row| {
+                            row[layer_idx]
+                                .as_recurrent_mut()
+                                .expect("preflighted recurrent layer state")
+                        })
+                        .collect();
+                    super::recurrent_batch::split_gated_delta_into_recurrent(
+                        &stacked,
+                        &mut rec_rows,
+                    );
                     output
                 }
                 AttentionVariant::FullAttention(attn) => {
                     let mut caches: Vec<_> = rows
                         .iter_mut()
-                        .map(|row| match &mut row[layer_idx] {
-                            Qwen3NextCache::Attention(cache) => cache,
-                            Qwen3NextCache::Linear(_) => unreachable!("preflighted cache type"),
+                        .map(|row| {
+                            row[layer_idx]
+                                .as_kv_mut()
+                                .expect("preflighted attention layer state")
                         })
                         .collect();
                     let hidden = attn.forward_hidden_batched(
@@ -2228,13 +2312,13 @@ impl Qwen3NextModel {
             )?)
         };
 
-        let internal_caches: Vec<Qwen3NextCache> = layers
+        let fallback: Vec<LayerState> = layers
             .iter()
             .map(|l| {
                 if l.is_linear {
-                    Qwen3NextCache::Linear(GatedDeltaCache::new())
+                    fresh_gated_delta_layer_state()
                 } else {
-                    Qwen3NextCache::Attention(KVCache::new())
+                    LayerState::Kv(KVCache::new())
                 }
             })
             .collect();
@@ -2246,7 +2330,7 @@ impl Qwen3NextModel {
             lm_head,
             tie_word_embeddings: config.tie_word_embeddings,
             full_attention_interval: config.full_attention_interval,
-            sequence_state: ModelOwnedSequenceState::new(internal_caches),
+            fallback: RefCell::new(fallback),
             kv_cache_layer_modes: KvCacheLayerModes::new(),
         })
     }
@@ -2255,26 +2339,13 @@ impl Qwen3NextModel {
         self.make_internal_caches_with_modes(&self.kv_cache_layer_modes)
     }
 
-    /// Shared forward that routes through the model-owned heterogeneous cache.
-    ///
-    /// qwen3_next mixes KVCache (attention) and GatedDeltaCache (linear) layers,
-    /// which do not fit the trait's homogeneous `&mut [KVCache]`; the model owns
-    /// its cache in `sequence_state` and must persist it across forward calls
-    /// (fresh caches per call make decode stateless -> incoherent output).
-    ///
-    /// `seq_id = None` uses the fallback cache (offline CLI / benchmark). A
-    /// multi-token no-sequence-id forward continues the populated fallback
-    /// cache, matching the Qwen3.5 model, so chunked prefill and the
-    /// speculative-verify shape (a few tokens forwarded behind a cache) read
-    /// the state their predecessors built; a caller that starts a new prompt
-    /// resets it through `reset_runtime_state` (issue #2463: the previous
-    /// reset-on-prefill made one T = 5 forward behind a populated cache run
-    /// from an empty state while five T = 1 forwards behind the same cache
-    /// continued it). `Some(id)` uses
-    /// the scheduler's per-sequence state so concurrent server requests stay
-    /// isolated; the scheduler calls `prepare_sequence_state` first, and
-    /// `with_or_create_sequence_state` also creates fresh state on demand as a
-    /// safety net.
+    fn refuse_sequence_id(seq_id: SequenceId) -> ! {
+        panic!(
+            "Qwen3-Next state is scheduler-owned: sequence {seq_id} must be forwarded through \
+             forward_layer_state with its pool layer state"
+        )
+    }
+
     fn forward_for_sequence(
         &self,
         input: &MlxArray,
@@ -2291,28 +2362,36 @@ impl Qwen3NextModel {
         seq_id: Option<SequenceId>,
         last_pos: Option<usize>,
     ) -> UniquePtr<MlxArray> {
-        let seq_len = mlxcel_core::array_shape(input)[1];
-        self.sequence_state.with_or_create_sequence_state(
-            seq_id,
-            || self.make_internal_caches(),
-            |caches| {
-                // One row: MLX's causal mode instead of the array where MLX
-                // fuses it (#3051). The hidden state takes the norm's dtype.
-                let mask = match full_attention_geometry(&self.layers) {
-                    Some(attention) if seq_len > 1 => {
-                        let fa_idx = self.full_attention_interval - 1;
-                        let offset = caches.get(fa_idx).map(|c| c.offset()).unwrap_or(0);
-                        let batch = mlxcel_core::array_shape(input)[0];
-                        let dtype = mlxcel_core::array_dtype(&self.norm.weight);
-                        prefill_causal_mask(seq_len, offset, batch, attention, dtype)
-                    }
-                    _ => None,
-                };
-                self.forward_at(input, caches, mask.as_deref(), last_pos)
-            },
-        )
+        if let Some(seq_id) = seq_id {
+            Self::refuse_sequence_id(seq_id);
+        }
+        let mut caches = self.fallback.borrow_mut();
+        self.forward_single_layer_state(input, &mut caches, None, last_pos)
+    }
+
+    fn forward_batched_rows_sequential(
+        &self,
+        input_ids: &MlxArray,
+        batch_caches: &mut [&mut [KVCache]],
+    ) -> UniquePtr<MlxArray> {
+        let shape = mlxcel_core::array_shape(input_ids);
+        let input_0 = mlxcel_core::slice(input_ids, &[0, 0], &[1, shape[1]]);
+        let mut result = self.forward_with_sequence_id(&input_0, None, batch_caches[0], None);
+        for (i, caches) in batch_caches.iter_mut().enumerate().skip(1) {
+            let input_i = mlxcel_core::slice(input_ids, &[i as i32, 0], &[i as i32 + 1, shape[1]]);
+            let logits_i = self.forward_with_sequence_id(&input_i, None, caches, None);
+            result = mlxcel_core::concatenate(&result, &logits_i, 0);
+        }
+        result
     }
 }
+
+/// The `qwen3_next` family tag and hybrid snapshot encoding (issue #3327).
+pub(crate) const QWEN3_NEXT_LAYER_STATE_SNAPSHOT: LayerStateSnapshotSpec = LayerStateSnapshotSpec {
+    family: "qwen3_next",
+    label: "Qwen3-Next",
+    encoding: LayerStateEncoding::Hybrid,
+};
 
 // LanguageModel trait implementation.
 impl LanguageModel for Qwen3NextModel {
@@ -2322,7 +2401,6 @@ impl LanguageModel for Qwen3NextModel {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        // Offline / no-sequence-id path: use the model-owned fallback cache.
         self.forward_for_sequence(input, None)
     }
 
@@ -2333,12 +2411,9 @@ impl LanguageModel for Qwen3NextModel {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        // Server path: route through the scheduler's per-sequence model-owned cache.
         self.forward_for_sequence(input_ids, seq_id)
     }
 
-    // The prefill entry points: project only the sampled row through the LM
-    // head (#3045).
     fn forward_last_logits(
         &self,
         input: &MlxArray,
@@ -2369,8 +2444,39 @@ impl LanguageModel for Qwen3NextModel {
         _mask: Option<&MlxArray>,
         last_pos: usize,
     ) -> UniquePtr<MlxArray> {
-        // Text-only, like `forward_with_embeddings_and_sequence_id`.
         self.forward_for_sequence_at(input_ids, seq_id, Some(last_pos))
+    }
+
+    fn forward_layer_state(
+        &self,
+        request: &LayerStateForward<'_>,
+        rows: &mut [&mut [LayerState]],
+    ) -> Result<UniquePtr<MlxArray>, String> {
+        let shape = mlxcel_core::array_shape(request.input_ids);
+        if shape.len() != 2 || shape[0] as usize != rows.len() {
+            return Err(format!(
+                "Qwen3-Next forward: input shape {shape:?} does not match {} state rows",
+                rows.len()
+            ));
+        }
+        for (row_idx, row) in rows.iter().enumerate() {
+            self.check_state_row(row_idx, row)?;
+        }
+        if let [state] = rows {
+            return Ok(self.forward_single_layer_state(
+                request.input_ids,
+                state,
+                request.mask,
+                request.last_pos,
+            ));
+        }
+        if request.last_pos.is_some() {
+            return Err("Qwen3-Next forward: a multi-row batch returns every position".to_string());
+        }
+        if shape[1] != 1 || request.mask.is_some() {
+            return Ok(self.forward_rows_with_states(request.input_ids, rows, request.mask));
+        }
+        Ok(self.forward_batched_decode_with_layer_states(request.input_ids, rows))
     }
 
     fn forward_batched(
@@ -2387,7 +2493,7 @@ impl LanguageModel for Qwen3NextModel {
         input_ids: &MlxArray,
         seq_ids: Option<&[SequenceId]>,
         batch_caches: &mut [&mut [KVCache]],
-        mask: Option<&MlxArray>,
+        _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(input_ids);
         assert_eq!(shape.len(), 2, "Qwen3Next batched input must be rank 2");
@@ -2402,23 +2508,22 @@ impl LanguageModel for Qwen3NextModel {
                 batch_caches.len(),
                 "Qwen3Next requires one sequence id per batch row"
             );
+            let mut unique = std::collections::HashSet::with_capacity(ids.len());
+            for &id in ids {
+                assert!(
+                    unique.insert(id),
+                    "Qwen3Next batched decode: duplicate sequence {id}"
+                );
+            }
         }
-        route_batched_decode_with_ids(self, input_ids, seq_ids, batch_caches, |_| {
-            let ids = seq_ids.expect("Qwen3Next model-owned batched decode requires sequence ids");
-            self.sequence_state
-                .validate_sequence_states(ids)
-                .unwrap_or_else(|err| panic!("Qwen3Next batched decode: {err}"));
-            self.sequence_state
-                .with_batched_sequence_states(ids, |rows| {
-                    Self::validate_batch_cache_layout(rows, &self.layers);
-                    if shape[1] != 1 || mask.is_some() {
-                        self.forward_rows_with_states(input_ids, rows, mask)
-                    } else {
-                        self.forward_batched_decode_with_caches(input_ids, rows)
-                    }
-                })
-                .unwrap_or_else(|err| panic!("Qwen3Next batched decode: {err}"))
-        })
+        if let Some(&seq_id) = seq_ids.and_then(|ids| ids.first()) {
+            Self::refuse_sequence_id(seq_id);
+        }
+        match batch_caches.len() {
+            0 => mlxcel_core::zeros(&[0, 1, 1], dtype::FLOAT32),
+            1 => self.forward_with_sequence_id(input_ids, None, batch_caches[0], None),
+            _ => self.forward_batched_rows_sequential(input_ids, batch_caches),
+        }
     }
 
     fn forward_with_embeddings_and_sequence_id(
@@ -2429,51 +2534,33 @@ impl LanguageModel for Qwen3NextModel {
         _caches: &mut [KVCache],
         _mask: Option<&MlxArray>,
     ) -> UniquePtr<MlxArray> {
-        // qwen3_next is text-only; there is no image-embedding prefill path, so
-        // the embeddings argument is unused and this behaves like the token path.
         self.forward_for_sequence(input_ids, seq_id)
     }
 
     fn reset_runtime_state(&self) {
-        // New CLI / benchmark sequence: reset the model-owned fallback cache so a
-        // fresh generation does not inherit stale attention / gated-delta state.
-        self.sequence_state
-            .replace_internal(self.make_internal_caches());
+        *self.fallback.borrow_mut() = self.make_layer_states();
     }
 
-    fn sequence_state_layout(&self) -> SequenceStateLayout {
-        // Heterogeneous attention + gated-delta state lives on the model, not in
-        // the scheduler's KVCache slice.
-        SequenceStateLayout::model_owned(self.layers.len())
+    fn layer_state_kinds(&self) -> Option<Vec<LayerStateKind>> {
+        Some(
+            self.layers
+                .iter()
+                .map(|layer| Self::layer_kind(layer.is_linear))
+                .collect(),
+        )
     }
 
-    fn sync_sequence_storage(
-        &self,
-        seq_id: SequenceId,
-        cache_pool: &mut CachePool,
-    ) -> Result<(), String> {
-        self.sequence_state
-            .with_existing_sequence_state(seq_id, |caches| {
-                let lengths: Vec<_> = caches
-                    .iter()
-                    .map(|cache| match cache {
-                        Qwen3NextCache::Attention(kv) => kv.live_len().max(0) as usize,
-                        Qwen3NextCache::Linear(_) => 0,
-                    })
-                    .collect();
-                cache_pool.sync_paged_state_with_lengths(seq_id, &lengths)
-            })?
+    fn make_layer_state(&self) -> Option<Vec<LayerState>> {
+        Some(self.make_layer_states())
     }
 
-    fn prepare_sequence_state(&self, seq_id: SequenceId) {
-        self.sequence_state
-            .prepare_sequence_state(seq_id, self.make_internal_caches());
+    fn layer_state_snapshot_spec(&self) -> Option<LayerStateSnapshotSpec> {
+        Some(QWEN3_NEXT_LAYER_STATE_SNAPSHOT)
     }
 
     fn set_kv_cache_layer_modes(&self, modes: Vec<KVCacheMode>) {
         self.kv_cache_layer_modes.set(modes);
-        self.sequence_state
-            .replace_internal(self.make_internal_caches());
+        *self.fallback.borrow_mut() = self.make_layer_states();
     }
 
     fn kv_cache_layer_modes(&self) -> Option<Vec<KVCacheMode>> {
@@ -2484,90 +2571,17 @@ impl LanguageModel for Qwen3NextModel {
     fn kv_cache_storage_modes(&self) -> Option<Vec<Option<KVCacheMode>>> {
         self.kv_cache_layer_modes
             .storage_modes(|layer_idx| match self.layers.get(layer_idx) {
-                Some(layer) if !layer.is_linear => mlxcel_core::cache::LayerStateKind::Full,
-                _ => mlxcel_core::cache::LayerStateKind::None,
+                Some(layer) => Self::layer_kind(layer.is_linear),
+                None => LayerStateKind::None,
             })
-    }
-
-    fn release_sequence_state_by_id(&self, seq_id: SequenceId) {
-        self.sequence_state.release_sequence_state(seq_id);
     }
 
     fn supports_snapshot_reuse(&self) -> bool {
         true
     }
 
-    fn snapshot_sequence_state(
-        &self,
-        seq_id: SequenceId,
-        token_len: usize,
-    ) -> Option<mlxcel_core::generate::ModelStateSnapshot> {
-        self.sequence_state
-            .with_sequence_state_ref(seq_id, |state| {
-                let mut snapshot =
-                    mlxcel_core::generate::ModelStateSnapshot::new("qwen3_next", token_len);
-                for (idx, cache) in state.iter().enumerate() {
-                    if let Err(err) = cache.snapshot_into(&mut snapshot, &format!("layer{idx}")) {
-                        tracing::warn!("Qwen3-Next prompt-cache snapshot skipped: {err}");
-                        return None;
-                    }
-                }
-                Some(snapshot)
-            })
-            .flatten()
-    }
-
-    fn restore_sequence_state(
-        &self,
-        seq_id: SequenceId,
-        snapshot: &mlxcel_core::generate::ModelStateSnapshot,
-    ) -> Result<(), String> {
-        if snapshot.family() != "qwen3_next" {
-            return Err(format!(
-                "cannot restore {} snapshot into qwen3_next",
-                snapshot.family()
-            ));
-        }
-        let mut state = self.make_internal_caches();
-        for (idx, cache) in state.iter_mut().enumerate() {
-            cache.restore_from(snapshot, &format!("layer{idx}"))?;
-        }
-        self.sequence_state.replace_sequence_state(seq_id, state);
-        Ok(())
-    }
-
-    fn state_checkpoint_from_snapshot(
-        &self,
-        snapshot: &mlxcel_core::generate::ModelStateSnapshot,
-    ) -> Option<mlxcel_core::generate::ModelStateSnapshot> {
-        (snapshot.family() == "qwen3_next")
-            .then(|| snapshot.subset(Qwen3NextCache::is_checkpoint_tensor))
-    }
-
-    fn restore_sequence_state_from_checkpoint(
-        &self,
-        seq_id: SequenceId,
-        checkpoint: &mlxcel_core::generate::ModelStateSnapshot,
-        donor: &mlxcel_core::generate::ModelStateSnapshot,
-    ) -> Result<(), String> {
-        if checkpoint.family() != "qwen3_next" || donor.family() != "qwen3_next" {
-            return Err(format!(
-                "cannot restore a {} checkpoint over a {} snapshot into qwen3_next",
-                checkpoint.family(),
-                donor.family()
-            ));
-        }
-        let mut state = self.make_internal_caches();
-        for (idx, cache) in state.iter_mut().enumerate() {
-            cache.restore_from_checkpoint(checkpoint, donor, &format!("layer{idx}"))?;
-        }
-        self.sequence_state.replace_sequence_state(seq_id, state);
-        Ok(())
-    }
-
     fn make_caches(&self) -> Vec<KVCache> {
-        // Return KV caches for compatibility
-        (0..self.layers.len()).map(|_| KVCache::new()).collect()
+        Vec::new()
     }
 
     fn num_layers(&self) -> usize {

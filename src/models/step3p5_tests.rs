@@ -12,22 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{Cache, Step3p5Config, Step3p5Model, Step3p5SwitchGLU};
+use super::{Step3p5Config, Step3p5Model, Step3p5SwitchGLU};
 use crate::models::switch_layers::{HOSTILE_QUANT_PARAMS, insert_stacked_quantized_expert_plane};
+use mlxcel_core::cache::{KVCacheMode, LayerState};
 use mlxcel_core::weights::WeightMap;
 
 fn parse_config(json: serde_json::Value) -> Step3p5Config {
     serde_json::from_value(json).expect("valid Step3p5Config")
 }
 
-fn assert_cache_kinds(caches: &[Cache], expected_rotating: &[bool]) {
+fn assert_cache_kinds(caches: &[LayerState], expected_rotating: &[bool]) {
     assert_eq!(caches.len(), expected_rotating.len());
     for (cache, expect_rotating) in caches.iter().zip(expected_rotating) {
         match (cache, expect_rotating) {
-            (Cache::Rotating(_), true) | (Cache::Standard(_), false) => {}
+            (LayerState::Rotating(_), true) | (LayerState::Kv(_), false) => {}
             _ => panic!("unexpected cache kind"),
         }
     }
+}
+
+fn build_layer_state(config: &Step3p5Config) -> Vec<LayerState> {
+    Step3p5Model::layer_kinds_for(config)
+        .into_iter()
+        .map(|kind| LayerState::new(&kind, KVCacheMode::Fp16))
+        .collect()
 }
 
 #[test]
@@ -49,7 +57,7 @@ fn build_layer_caches_uses_rotating_for_explicit_sliding_layers() {
         ]
     }));
 
-    let caches = Step3p5Model::build_layer_caches(&config);
+    let caches = build_layer_state(&config);
     assert_cache_kinds(&caches, &[false, true, true, false]);
 }
 
@@ -66,7 +74,7 @@ fn build_layer_caches_uses_fallback_even_odd_pattern_without_layer_types() {
         "sliding_window": 32
     }));
 
-    let caches = Step3p5Model::build_layer_caches(&config);
+    let caches = build_layer_state(&config);
     assert_cache_kinds(&caches, &[true, false, true, false, true]);
 }
 

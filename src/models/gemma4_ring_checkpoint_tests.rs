@@ -19,6 +19,7 @@
 //! every ring and the donor of 18 tokens cannot be cut back on its own.
 
 use crate::models::gemma4::Gemma4Wrapper;
+use crate::models::pooled_model::Pooled;
 use mlxcel_core::cache::SequenceId;
 use mlxcel_core::generate::{LanguageModel, ModelStateSnapshot};
 
@@ -42,7 +43,7 @@ const RING_SCALARS: [&str; 10] = [
     "turbo_seed",
 ];
 
-fn forward(wrapper: &Gemma4Wrapper, seq: SequenceId, ids: &[i32]) -> Vec<f32> {
+fn forward(wrapper: &Pooled<Gemma4Wrapper>, seq: SequenceId, ids: &[i32]) -> Vec<f32> {
     let input = mlxcel_core::from_slice_i32(ids, &[1, ids.len() as i32]);
     let logits = wrapper.forward_with_sequence_id(&input, Some(seq), &mut [], None);
     let logits = mlxcel_core::astype(logits.as_ref().unwrap(), mlxcel_core::dtype::FLOAT32);
@@ -55,7 +56,7 @@ fn forward(wrapper: &Gemma4Wrapper, seq: SequenceId, ids: &[i32]) -> Vec<f32> {
 
 /// The history, forwarded as the cold run of the same prompt partitions it:
 /// the first piece, then the piece that ends at the history boundary.
-fn prefill_history(wrapper: &Gemma4Wrapper, seq: SequenceId) {
+fn prefill_history(wrapper: &Pooled<Gemma4Wrapper>, seq: SequenceId) {
     wrapper.prepare_sequence_state(seq);
     forward(wrapper, seq, &FIRST);
     forward(wrapper, seq, &SECOND);
@@ -96,7 +97,9 @@ fn with_donor_rings(
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn a_ring_checkpoint_over_a_longer_donor_decodes_like_a_cold_run() {
-    let wrapper = crate::models::gemma4_tests::build_synthetic_kv_shared_wrapper();
+    let wrapper = Pooled::new(
+        crate::models::gemma4_tests::build_synthetic_kv_shared_wrapper().without_paged_sliding(),
+    );
     let layers = wrapper.num_layers();
 
     // The conversation: history to the boundary, its snapshot and checkpoint,
