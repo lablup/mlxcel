@@ -197,7 +197,8 @@ fn wrapped_chunks_decode_and_snapshot_match_full_windowed_prefill() {
     // Keep all keys in ordinary dense caches. Only the explicit band limits
     // the last layer during this forward pass.
     let band = create_causal_mask_with_window_full(301, 0, Some(16));
-    let mut h = reference.embed.forward(&all);
+    let embed = reference.embed.as_ref().expect("full model embedding");
+    let mut h = embed.forward(&all);
     for (idx, layer) in reference.layers.iter().enumerate() {
         let mut cache = if idx < 2 {
             LayerCache::Conv(None)
@@ -206,7 +207,7 @@ fn wrapped_chunks_decode_and_snapshot_match_full_windowed_prefill() {
         };
         h = layer.forward(&h, &mut cache, (idx == 3).then_some(&*band));
     }
-    let expected = to_vec(&reference.embed.as_linear(&reference.final_norm.forward(&h)));
+    let expected = to_vec(&embed.as_linear(&reference.final_norm.forward(&h)));
     let seq = SequenceId::from_raw(11);
     converted.prepare_sequence_state(seq);
     let empty = converted.snapshot_sequence_state(seq, 0).unwrap();

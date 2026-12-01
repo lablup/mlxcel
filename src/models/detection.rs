@@ -1127,6 +1127,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         // loader refuses it before reading weights (issue #3218 owns the
         // decision path).
         "lfm3_vl" | "lfm3-vl" => Ok(ModelType::Lfm3VL),
+        "lfm3_audio" => Ok(ModelType::Lfm3Audio),
         "lfm2_vl" | "lfm2-vl" => Ok(ModelType::Lfm2VL),
         "lfm2_moe" => Ok(ModelType::Lfm2Moe),
         // A directory holding only the native `mtp.safetensors` head (no

@@ -417,6 +417,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // LFM3-VL's text backbone is LFM3; TP is refused for VLM-kind models
         // earlier, this keeps the dispatch table total.
         ModelType::Lfm3VL => "lfm3",
+        ModelType::Lfm3Audio => "lfm3_audio",
         ModelType::Lfm2Moe => "lfm2_moe",
         // LFM2-VL's text backbone is LFM2; TP is refused for VLM-kind models
         // earlier, this keeps the dispatch table total.

@@ -553,6 +553,20 @@ impl PromptLookupPolicyArg {
     }
 }
 
+/// `--speech-mode` values for LFM3-Audio's `--output-audio` slot loop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum SpeechModeArg {
+    /// Infer the mode from the prompt; the model may open speech itself.
+    #[default]
+    Auto,
+    /// Start with a speech block (`<|audio_start|>`).
+    Audio,
+    /// Alternate six text slots and twelve speech frames (`<|mixed_start|>`).
+    Interleaved,
+    /// Text only; rejects `--output-audio`.
+    Text,
+}
+
 impl Default for PromptLookupOptions {
     fn default() -> Self {
         let config = mlxcel::PromptLookupConfig::default();
@@ -822,10 +836,29 @@ pub(crate) struct GenerationOptions {
     /// Write synthesized speech for the generated answer to this WAV path
     /// (mono PCM16). Qwen3-Omni: 24 kHz, the talker + code2wav speech stack
     /// is loaded lazily after text generation completes, text-only prompts
-    /// for now (no --image / --audio / --video). Nemotron VoiceChat: 22.05 kHz
-    /// assistant speech for the whole `--audio` timeline.
+    /// for now (no --image / --audio / --video). LFM3-Audio: 24 kHz, the text
+    /// and speech slots are generated in one interleaved loop.
+    /// Nemotron VoiceChat: 22.05 kHz assistant speech for the whole `--audio`
+    /// timeline.
     #[arg(long, value_name = "PATH")]
     pub(crate) output_audio: Option<PathBuf>,
+
+    /// System message prepended to the chat template turn. Overrides the
+    /// family default; with LFM3-Audio and `--audio` the default is an
+    /// `Perform ASR in English.` transcription instruction.
+    #[arg(long = "system-prompt", alias = "sys", value_name = "TEXT")]
+    pub(crate) system_prompt: Option<String>,
+
+    /// LFM3-Audio `--output-audio` slot mode: let the model open speech itself
+    /// (`auto`), force speech first (`audio`), force the 6-text/12-frame
+    /// alternation (`interleaved`), or reject `--output-audio` (`text`).
+    #[arg(
+        long = "speech-mode",
+        value_enum,
+        default_value_t = SpeechModeArg::Auto,
+        value_name = "MODE"
+    )]
+    pub(crate) speech_mode: SpeechModeArg,
 
     /// Seconds of silence appended to the `--audio` input so a Nemotron
     /// VoiceChat model can finish answering after the user stops speaking.
