@@ -1,0 +1,36 @@
+{
+  "image_processor": {
+    "crop_to_patches": true,
+    "dense_max_aspect": 2.5,
+    "dense_max_patches": 54,
+    "dense_max_scale": 0.75,
+    "dense_min_aspect": 0.0,
+    "do_convert_rgb": true,
+    "do_normalize": true,
+    "do_rescale": true,
+    "do_resize": true,
+    "fine_route": false,
+    "image_mean": [
+      0.48145466,
+      0.4578275,
+      0.40821073
+    ],
+    "image_processor_type": "GraniteDoclingImageProcessor",
+    "image_std": [
+      0.26862954,
+      0.26130258,
+      0.27577711
+    ],
+    "max_patches": 32,
+    "max_tiles_per_side": 16,
+    "min_patches": 1,
+    "resample": 3,
+    "rescale_factor": 0.00392156862745098,
+    "size": {
+      "height": 512,
+      "width": 512
+    }
+  },
+  "image_seq_len": 256,
+  "processor_class": "GraniteDoclingProcessor"
+}

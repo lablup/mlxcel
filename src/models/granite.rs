@@ -443,11 +443,28 @@ impl GraniteModel {
         mask: Option<&MlxArray>,
         row: Option<usize>,
     ) -> UniquePtr<MlxArray> {
+        self.forward_with_embeddings_and_deepstack(inputs_embeds, &[], caches, mask, row)
+    }
+
+    /// Used by Granite Docling. Branches are dense [B, L, H] tensors, already
+    /// aligned to this chunk, with zeros at text positions. Unlike the input
+    /// embeddings they are not scaled by the embedding multiplier.
+    pub(crate) fn forward_with_embeddings_and_deepstack(
+        &self,
+        inputs_embeds: &MlxArray,
+        deepstack: &[UniquePtr<MlxArray>],
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+        row: Option<usize>,
+    ) -> UniquePtr<MlxArray> {
         // Scale the merged stream: h = inputs_embeds * embedding_multiplier.
         let mut h = mlxcel_core::multiply_scalar(inputs_embeds, self.embedding_multiplier);
 
         for (i, layer) in self.layers.iter().enumerate() {
             h = layer.forward(&h, &mut caches[i], mask);
+            if let Some(features) = deepstack.get(i) {
+                h = mlxcel_core::add(&h, features);
+            }
         }
         let h = mlxcel_core::generate::select_row(h, row);
 

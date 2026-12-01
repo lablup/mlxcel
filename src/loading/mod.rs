@@ -427,6 +427,7 @@ fn try_load_vlm_model_from_dir(
         ModelType::LlavaVLM => Some(load_llava_vlm(model_path)?),
         ModelType::GraniteVisionVLM => Some(load_granite_vision_vlm(model_path)?),
         ModelType::Granite4VisionVLM => Some(load_granite4_vision_vlm(model_path)?),
+        ModelType::GraniteDoclingVLM => Some(load_granite_docling_vlm(model_path)?),
         ModelType::DeepSeekOcrVLM => Some(load_deepseekocr_vlm(model_path)?),
         ModelType::DeepSeekOcr2VLM => Some(load_deepseekocr_2_vlm(model_path)?),
         ModelType::UnlimitedOcrVLM => Some(load_unlimited_ocr_vlm(model_path)?),
