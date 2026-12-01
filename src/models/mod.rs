@@ -652,6 +652,7 @@ pub enum ModelType {
     YoutuLLM,          // Youtu-LLM (text-only Youtu MLA decoder, no vision tower)
     YoutuVLM,          // Youtu-VL (SigLIP2 windowed-attn + DeepSeek-V3-style MLA)
     InternVLChatVLM,   // InternVL (internvl_chat): InternViT + pixel-shuffle mlp1 + Qwen2 text
+    InternVLHfVLM,     // InternVL (internvl): InternViT + pixel-shuffle mlp1 + Qwen3 text
     /// LLM-jp-VL (`llmjpvl`): SigLIP2 tower + pixel-shuffle `mlp1` + a
     /// Llama (llm-jp-4-vl-9B) or Qwen3 (Jagle-VL-2.2B) decoder.
     LlmJpVLM,
@@ -1019,6 +1020,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::YoutuLLM,
     ModelType::YoutuVLM,
     ModelType::InternVLChatVLM,
+    ModelType::InternVLHfVLM,
     ModelType::LlmJpVLM,
     ModelType::MageVLM,
     ModelType::GotOcrVLM,
@@ -1638,6 +1640,7 @@ impl ModelType {
             ModelType::FastVLM => ("FastVLM (FastViTHD + Qwen2)", "Other VLM"),
             ModelType::Ernie45MoeVLM => ("ERNIE 4.5 MoE VL (DFNRope + MoE)", "ERNIE"),
             ModelType::HunyuanVLM => ("Hunyuan-VL (ViT + XD-RoPE)", "Other VLM"),
+            ModelType::InternVLHfVLM => ("InternVL 3.5 HF (InternViT + Qwen3)", "Other VLM"),
             ModelType::InternVLChatVLM => {
                 ("InternVL (InternViT + pixel-shuffle + Qwen2)", "Other VLM")
             }
@@ -1804,6 +1807,7 @@ mod metadata_tests {
             YoutuLLM,
             YoutuVLM,
             InternVLChatVLM,
+            InternVLHfVLM,
             LlmJpVLM,
             MageVLM,
             GotOcrVLM,
