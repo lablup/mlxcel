@@ -156,11 +156,19 @@ void Device::make_current() {
   }
 }
 
+std::shared_mutex& capture_lifetime_mutex() {
+  // TLS handle destructors can run late in shutdown. Keep this single lock
+  // alive independently of CUDA and static destruction order.
+  static auto* mutex = new std::shared_mutex;
+  return *mutex;
+}
+
 CommandEncoder::CaptureContext::CaptureContext(CommandEncoder& enc) : enc(enc) {
   enc.device().make_current();
   if (!use_cuda_graphs()) {
     return;
   }
+  capture_lock_ = std::shared_lock(capture_lifetime_mutex());
   CHECK_CUDA_ERROR(
       cudaStreamBeginCapture(enc.stream(), cudaStreamCaptureModeThreadLocal));
 }
@@ -172,6 +180,7 @@ CommandEncoder::CaptureContext::~CaptureContext() {
   }
 
   graph.end_capture(enc.stream());
+  capture_lock_.unlock();
   if (discard) {
     return;
   }
