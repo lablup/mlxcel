@@ -1290,6 +1290,23 @@ jobs:
             ${{ env.SERVER_ASSET }}.zip
             ${{ env.SERVER_ASSET }}.zip.sha256
 
+      - name: Keep build-only artifacts
+        # A dispatch without release_tag builds the dispatched ref and uploads
+        # nothing to a release. Keep the packages as a run artifact so a build
+        # from an untagged commit (for example a rebuilt ROCm payload for an
+        # existing release) can be checked and attached by hand.
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag == ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.CLI_ASSET }}-build-only
+          path: |
+            ${{ env.CLI_ASSET }}.zip
+            ${{ env.CLI_ASSET }}.zip.sha256
+            ${{ env.SERVER_ASSET }}.zip
+            ${{ env.SERVER_ASSET }}.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
   # ============================================================================
   # Microsoft Teams release notification (Power Automate Workflows webhook)
   # ============================================================================
