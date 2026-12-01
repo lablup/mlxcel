@@ -351,6 +351,12 @@ pub enum VlmPreparationSummary {
         image_blocks: usize,
         total_image_tokens: usize,
     },
+    /// LFM3-VL expanded each `<image>` into `t*h*w / merge^2` copies of the
+    /// placeholder.
+    Lfm3Vl {
+        image_blocks: usize,
+        total_image_tokens: usize,
+    },
     /// PLaMo 2.1 VL wrapped the text in its fixed instruction template and
     /// framed each image as `<siglip2:img> + <plamo:image> * (729 * tiles) +
     /// </siglip2:img>`. `pre_templated` records whether the text already
@@ -396,6 +402,11 @@ pub enum VlmPreparationSummary {
     },
     /// DeepSeek-VL2 expanded each `<image>` into its per-image placeholder run.
     DeepSeekVL2 {
+        image_blocks: usize,
+        total_image_tokens: i32,
+    },
+    /// DeepSeek-V4.1 expanded each `<image>` into its per-image span run.
+    DeepSeekV41 {
         image_blocks: usize,
         total_image_tokens: i32,
     },
@@ -1337,6 +1348,13 @@ where
             model,
             prompt_tokens,
         )?;
+    }
+    // A text-only DeepSeek-V4.1 checkpoint cannot build image embeddings. Name
+    // the checkpoint and the fix instead of the generic non-VLM message.
+    if !images.is_empty() && matches!(model, LoadedModel::DeepSeekV41(_)) {
+        return Err(anyhow::anyhow!(
+            crate::vision::deepseek_v41_vl::missing_vision_tower_message()
+        ));
     }
     if !should_prepare_vlm_embeddings(images.len(), model.is_vlm())? {
         model.validate_image_placeholders(prompt, images.len())?;
@@ -2527,6 +2545,92 @@ where
                 preparation,
             }))
         }
+        VlmRuntimeRef::Lfm3Vl(lfm3vl) => {
+            // Images reuse the Qwen smart resize; the tower and projector run
+            // once over the request's patches and each `<|image|>` expands to
+            // `h*w / merge^2` placeholder rows.
+            let (pixel_values, grid_thw) = lfm3vl
+                .processor
+                .preprocess_images(images)
+                .map_err(anyhow::Error::msg)?;
+            let stats = crate::multimodal::lfm3_vl_prompt::expand_lfm3_vl_image_tokens(
+                prompt_tokens,
+                lfm3vl.image_token_id,
+                &grid_thw,
+                lfm3vl.spatial_merge_size,
+            )
+            .map(|stats| VlmPreparationSummary::Lfm3Vl {
+                image_blocks: stats.image_blocks,
+                total_image_tokens: stats.total_image_tokens,
+            })?;
+
+            // The opportunistic vision cache is not wired for the first
+            // integration (mirrors the SmolVLM / Idefics2 decision).
+            let _ = active_caches;
+            let _ = image_cache_keys;
+
+            let input_ids_arr = prompt_ids_array(prompt_tokens);
+            let pixels = crate::vision::lfm3_vl::Lfm3VlPixels {
+                pixel_values,
+                grid_thw,
+            };
+            let embeddings = lfm3vl
+                .get_input_embeddings(&input_ids_arr, Some(&pixels), None)
+                .map_err(anyhow::Error::msg)?;
+            Ok(Some(PreparedVlmEmbeddings {
+                embeddings,
+                preparation: Some(stats),
+            }))
+        }
+        VlmRuntimeRef::Lfm3Omni(omni) => {
+            // The same LFM3-VL image path, but the embedding pass scatters into
+            // the Omni model (vision first, then any speech the caller also
+            // supplied through the dedicated audio branch).
+            *prompt_tokens = crate::vision::processors::lfm3_omni::wrap_media_tokens(
+                std::mem::take(prompt_tokens),
+                omni.vision_start_token_id(),
+                omni.vision_end_token_id(),
+                &[
+                    omni.image_token_id(),
+                    omni.video_token_id(),
+                    omni.config.audio.audio_token_id,
+                ],
+            );
+            let (pixel_values, grid_thw) = omni
+                .processor
+                .preprocess_images(images)
+                .map_err(anyhow::Error::msg)?;
+            let stats = crate::multimodal::lfm3_vl_prompt::expand_lfm3_vl_image_tokens(
+                prompt_tokens,
+                omni.image_token_id(),
+                &grid_thw,
+                omni.spatial_merge_size(),
+            )
+            .map(|stats| VlmPreparationSummary::Lfm3Vl {
+                image_blocks: stats.image_blocks,
+                total_image_tokens: stats.total_image_tokens,
+            })?;
+            let _ = active_caches;
+            let _ = image_cache_keys;
+
+            let input_ids_arr = prompt_ids_array(prompt_tokens);
+            let pixels = crate::vision::lfm3_vl::Lfm3VlPixels {
+                pixel_values,
+                grid_thw,
+            };
+            let embeddings = omni
+                .get_input_embeddings(
+                    &input_ids_arr,
+                    Some(&pixels),
+                    None,
+                    &crate::audio::lfm3_audio::SlotMedia::default(),
+                )
+                .map_err(anyhow::Error::msg)?;
+            Ok(Some(PreparedVlmEmbeddings {
+                embeddings,
+                preparation: Some(stats),
+            }))
+        }
         VlmRuntimeRef::GraniteVision(granite) => {
             // AnyRes tiling: each image becomes `1 + n_tiles_h*n_tiles_w` tiles
             // (base tile + grid), and packs into `729 + H*(W+1)` merged tokens.
@@ -2693,6 +2797,33 @@ where
 
             let input_ids_arr = prompt_ids_array(prompt_tokens);
             let embeddings = model.input_embeddings(&input_ids_arr, &pre);
+
+            Ok(Some(PreparedVlmEmbeddings {
+                embeddings,
+                preparation,
+            }))
+        }
+        VlmRuntimeRef::DeepSeekV41VLM(model) => {
+            let prepared = model.processor.preprocess(images);
+            let span_lengths: Vec<i32> = prepared.iter().map(|image| image.span_len()).collect();
+            let stats = crate::multimodal::deepseek_v41_prompt::insert_deepseek_v41_image_tokens(
+                prompt_tokens,
+                &span_lengths,
+                model.image_token_id,
+            )
+            .map_err(|error| anyhow::anyhow!(error))?;
+            let preparation = Some(VlmPreparationSummary::DeepSeekV41 {
+                image_blocks: stats.image_blocks,
+                total_image_tokens: stats.total_image_tokens,
+            });
+
+            let _ = active_caches;
+            let _ = image_cache_keys;
+
+            let input_ids_arr = prompt_ids_array(prompt_tokens);
+            let embeddings = model
+                .input_embeddings(&input_ids_arr, &prepared)
+                .map_err(anyhow::Error::msg)?;
 
             Ok(Some(PreparedVlmEmbeddings {
                 embeddings,

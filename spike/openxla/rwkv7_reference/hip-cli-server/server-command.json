@@ -1,0 +1,16 @@
+{
+  "command": [
+    "/home/devops/Development/xla-wt/issue-3355/target/release/mlxcel-server",
+    "-m",
+    "/home/devops/Development/mlxcel/models/hf/rwkv7-0.1b",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "36769",
+    "--max-batch-size",
+    "4",
+    "--ctx-size",
+    "2048"
+  ],
+  "base_url": "http://127.0.0.1:36769"
+}

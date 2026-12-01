@@ -36,19 +36,26 @@
 use super::builder::{Builder, Precision, ProjectionLayout, Ty, Val, precision_from_env};
 use super::config::{
     BcdtNorm, Config, DeepStackConfig, ExpertAct, MoeScoring, MropeLayout, NormStyle, SsmConfig,
-    SsmKind,
+    SsmKind, WeightScheme,
 };
+use super::delta::{self, DeltaConfig};
+use super::delta_model;
 use super::moe::{self, ExpertProj, MoeDispatch, MoeLayerW, MoeSharedW};
 use super::moe_packed::PackedProj;
 use super::rope;
 use super::ssm::{self, BcdtNormW, Mamba1MixerW, Mamba2MixerW, SsmLayerState, SsmMixerW};
+use super::ssm_rwkv7::Rwkv7MixerW;
 use super::ssm_scan::SsmPrefillForm;
 
 #[path = "model_plamo2.rs"]
 mod plamo2;
 #[path = "model_recurrent.rs"]
 mod recurrent;
+#[path = "model_rwkv7.rs"]
+mod rwkv7;
 use recurrent::RecurrentLayers;
+#[path = "kimi_linear_emit.rs"]
+mod kimi;
 
 /// Canonical finite additive-attention value for a disallowed prefill edge.
 ///
@@ -292,15 +299,34 @@ struct LayerW {
     /// The SSM mixer of a recurrent layer; `None` on every attention layer. A
     /// recurrent layer sets only this and `in_ln`.
     ssm: Option<SsmMixerW>,
+    /// The RWKV7 time mix and channel mix (issue #3355); `None` on every other
+    /// layer. An RWKV7 layer sets only this plus `in_ln` / `post_ln`.
+    rwkv7: Option<Rwkv7MixerW>,
+    /// The GatedDeltaNet mixer of a Qwen3-Next / Qwen3.5 delta layer; `None` on
+    /// every other layer (issue #3353).
+    delta: Option<super::delta_model::DeltaMixerW>,
+    /// The KDA mixer of a Kimi-Linear linear layer (issue #3354). A layer sets at
+    /// most one of `delta` / `kda`, matching its `MixerKind`.
+    kda: Option<kimi::KdaMixerW>,
 }
 
 struct MlaLayerW {
-    q_a: Val,
-    q_a_norm: Val,
-    q_b: Val,
+    /// The small q-lora pair (Youtu-VL's DeepSeek-V3 MLA); `None` for a direct
+    /// q projection (Kimi-Linear, `q_lora_rank = 0`).
+    q_a: Option<Val>,
+    q_a_norm: Option<Val>,
+    q_b: Option<Val>,
+    /// Direct `[n_q*q_head_dim, hidden]` query projection (`q_lora_rank = 0`).
+    q: Option<Val>,
     kv_a: Val,
     kv_a_norm: Val,
-    kv_b: Val,
+    /// Fused latent-to-key/value expansion (Youtu-VL); `None` when the
+    /// checkpoint ships the per-head pair below instead.
+    kv_b: Option<Val>,
+    /// Per-head latent-to-key expansion `[n_q, kv_lora_rank, qk_nope]`.
+    embed_q: Option<Val>,
+    /// Per-head latent-to-value expansion `[n_q, v_head, kv_lora_rank]`.
+    unembed_out: Option<Val>,
     o: Val,
 }
 
@@ -351,7 +377,7 @@ struct Args {
 }
 
 /// One (arg index, type, pytree-path loc) entry used to render the signature.
-struct ArgDecl {
+pub(super) struct ArgDecl {
     ty: Ty,
     loc: String,
     /// Issue #3060: render this argument as an ABI-level scalar (`i32`) instead
@@ -368,7 +394,7 @@ struct ArgDecl {
 /// Append one (type, pytree-path loc) arg, returning a handle to it. `idx` is the
 /// running arg counter; sharing it across every graph kind keeps arg numbering
 /// identical to the hand-written builders this replaced.
-fn take_arg(decls: &mut Vec<ArgDecl>, idx: &mut usize, ty: Ty, loc: String) -> Val {
+pub(super) fn take_arg(decls: &mut Vec<ArgDecl>, idx: &mut usize, ty: Ty, loc: String) -> Val {
     let val = Builder::arg(*idx, ty.clone());
     decls.push(ArgDecl {
         ty,
@@ -417,7 +443,7 @@ fn take_abi_scalar_arg(
 /// optional f16 contraction demotion) is unchanged and stays token-exact. The three
 /// args are declared packed, scales, biases, the order [`weight_specs`]
 /// (`weights.rs`) mirrors so the loader's uploaded buffers line up with the graph.
-fn take_weight(
+pub(super) fn take_weight(
     b: &mut Builder,
     decls: &mut Vec<ArgDecl>,
     idx: &mut usize,
@@ -693,10 +719,22 @@ fn take_layer_weights(
     if c.is_ffn_free_ssm_layer(li) {
         return recurrent::take_ssm_layer_weights(b, decls, idx, c, li);
     }
+    // An RWKV7 block owns both its mixer and its channel mix (issue #3355).
+    if c.layer_mixer(li) == super::config::MixerKind::Rwkv7 {
+        return rwkv7::take_layer_weights(b, decls, idx, c, li);
+    }
+    // Kimi-Linear's KDA / MLA blocks take their own mixed weight list (issue
+    // #3354); the ordering there mirrors `weights::push_kimi_layer_specs`.
+    if c.weight_scheme == WeightScheme::KimiLinear {
+        return kimi::take_layer_weights(b, decls, idx, c, li);
+    }
     let h = c.hidden;
     let inter = c.inter;
     let kv = c.n_kv * c.head_dim;
+    // `qd` is the attention output width (`o_proj` input). A `q_gate` arch's
+    // `q_proj` is twice as wide because each head also emits its output gate.
     let qd = c.n_q * c.head_dim;
+    let q_proj_width = if c.q_gate { 2 * qd } else { qd };
     let p = |k: &str| format!("params['layers'][{}]['{}']", li, k);
     // A dense (non-gated) MLP has no gate projection (StarCoder2); a parallel-block
     // arch has no post-attention layernorm (Cohere/Cohere2). Both are `true` for the
@@ -756,12 +794,15 @@ fn take_layer_weights(
             None,
             None,
             Some(MlaLayerW {
-                q_a,
-                q_a_norm,
-                q_b,
+                q_a: Some(q_a),
+                q_a_norm: Some(q_a_norm),
+                q_b: Some(q_b),
+                q: None,
                 kv_a,
                 kv_a_norm,
-                kv_b,
+                kv_b: Some(kv_b),
+                embed_q: None,
+                unembed_out: None,
                 o,
             }),
         )
@@ -769,13 +810,13 @@ fn take_layer_weights(
         let wk = take_weight(b, decls, idx, c, kv, h, p("wk"));
         // o_proj maps `[n_q*head_dim]` -> `[hidden]`, so its weight is `[h, qd]`.
         let wo = take_weight(b, decls, idx, c, h, qd, p("wo"));
-        let wq = take_weight(b, decls, idx, c, qd, h, p("wq"));
+        let wq = take_weight(b, decls, idx, c, q_proj_width, h, p("wq"));
         let wv = take_weight(b, decls, idx, c, kv, h, p("wv"));
         (Some(wk), Some(wo), Some(wq), Some(wv), None)
     };
     let (bk, bq, bv) = if has_attn && c.qkv_bias {
         let bk = take_arg(decls, idx, Ty::f32(vec![kv]), p("bk"));
-        let bq = take_arg(decls, idx, Ty::f32(vec![qd]), p("bq"));
+        let bq = take_arg(decls, idx, Ty::f32(vec![q_proj_width]), p("bq"));
         let bv = take_arg(decls, idx, Ty::f32(vec![kv]), p("bv"));
         (Some(bk), Some(bq), Some(bv))
     } else {
@@ -911,10 +952,13 @@ fn take_layer_weights(
         up_bias,
         moe,
         phi4_lora,
-        ssm: c
-            .layer_mixer(li)
-            .is_recurrent()
+        ssm: (c.layer_mixer(li).is_recurrent()
+            && c.layer_mixer(li) != super::config::MixerKind::GatedDelta)
             .then(|| recurrent::take_ssm_mixer_weights(b, decls, idx, c, li)),
+        rwkv7: None,
+        delta: (c.layer_mixer(li) == super::config::MixerKind::GatedDelta)
+            .then(|| delta_model::take_delta_mixer_weights(b, decls, idx, c, li)),
+        kda: None,
     };
     plamo2::offset_layer_norms(b, c, lw)
 }
@@ -1386,7 +1430,13 @@ fn normalize_seq(
 /// over `d`, weight `[d]`), while flat norm passes the folded `[.., heads*d]`
 /// (reduce over `heads*d`, weight `[heads*d]`). Emitted only on a `qk_norm` arch,
 /// so every existing graph is unchanged.
-fn last_axis_rms_norm(b: &mut Builder, x: &Val, w: &Val, k: &Consts, one_plus: bool) -> Val {
+pub(super) fn last_axis_rms_norm(
+    b: &mut Builder,
+    x: &Val,
+    w: &Val,
+    k: &Consts,
+    one_plus: bool,
+) -> Val {
     let shape = x.ty.shape.clone();
     let last = shape.len() - 1;
     let d = shape[last];
@@ -2077,11 +2127,37 @@ impl AttnLayout {
     /// Project q/k/v, add the optional q/k/v bias, and reshape to head layout
     /// (`[heads, d]` single; `[N, heads, d]` seq). RoPE is applied separately so
     /// a future per-head q/k norm can slot in between (see [`emit_attention`]).
-    fn project_qkv(&self, b: &mut Builder, c: &Config, hn: &Val, lw: &LayerW) -> (Val, Val, Val) {
+    ///
+    /// The fourth result is the per-head output gate of a `q_gate` arch
+    /// (Qwen3-Next / Qwen3.5 `attn_output_gate`): the `q_proj` emits `[query |
+    /// gate]` per head, and the caller multiplies the attention output by
+    /// `sigmoid(gate)` before `o_proj` (issue #3353). `None` for every other
+    /// family, so their graphs are unchanged.
+    fn project_qkv(
+        &self,
+        b: &mut Builder,
+        c: &Config,
+        hn: &Val,
+        lw: &LayerW,
+    ) -> (Val, Val, Val, Option<Val>) {
         let d = c.head_dim;
         let (nq, nkv) = (c.n_q, c.n_kv);
         match self {
             AttnLayout::Single { .. } => {
+                if c.q_gate {
+                    // [nq*2d] -> [nq, 2d] -> query [nq,d] and gate [nq,d].
+                    let wq = lw.wq.as_ref().expect("ordinary q projection");
+                    let qproj = b.linear_proj(hn, wq);
+                    let qproj = add_proj_bias(b, qproj, &lw.bq);
+                    let qproj = b.reshape(&qproj, vec![nq, 2 * d]);
+                    let q = b.slice(&qproj, &[(0, nq), (0, d)]);
+                    let gate = b.slice(&qproj, &[(0, nq), (d, 2 * d)]);
+                    let kk = b.linear_proj(hn, lw.wk.as_ref().expect("ordinary k projection"));
+                    let kk = qkv_post(b, kk, &None, (0, 0), &lw.bk, nkv, d);
+                    let vv = b.linear_proj(hn, lw.wv.as_ref().expect("ordinary v projection"));
+                    let vv = qkv_post(b, vv, &None, (0, 0), &lw.bv, nkv, d);
+                    return (q, kk, vv, Some(gate));
+                }
                 let lora = lw
                     .phi4_lora
                     .as_ref()
@@ -2101,6 +2177,7 @@ impl AttnLayout {
                         qkv_post(b, outs[0].clone(), &lora, q_range, &lw.bq, nq, d),
                         qkv_post(b, outs[1].clone(), &lora, k_range, &lw.bk, nkv, d),
                         qkv_post(b, outs[2].clone(), &lora, v_range, &lw.bv, nkv, d),
+                        None,
                     )
                 } else {
                     let q = b.linear_proj(hn, wq);
@@ -2109,7 +2186,7 @@ impl AttnLayout {
                     let kk = qkv_post(b, kk, &lora, k_range, &lw.bk, nkv, d);
                     let vv = b.linear_proj(hn, wv);
                     let vv = qkv_post(b, vv, &lora, v_range, &lw.bv, nkv, d);
-                    (q, kk, vv)
+                    (q, kk, vv, None)
                 }
             }
             AttnLayout::Ragged { bsz, .. } => self.project_qkv_seq(b, c, hn, lw, *bsz),
@@ -2125,9 +2202,25 @@ impl AttnLayout {
         hn: &Val,
         lw: &LayerW,
         n: usize,
-    ) -> (Val, Val, Val) {
+    ) -> (Val, Val, Val, Option<Val>) {
         let d = c.head_dim;
         let (nq, nkv) = (c.n_q, c.n_kv);
+        if c.q_gate {
+            // [n, nq*2d] -> [n, nq, 2d] -> query and gate [n, nq, d].
+            let wq = lw.wq.as_ref().expect("ordinary q projection");
+            let qproj = b.linear_seq_proj(hn, wq);
+            let qproj = add_proj_bias_seq(b, qproj, &lw.bq, n, 2 * nq * d);
+            let qproj = b.reshape(&qproj, vec![n, nq, 2 * d]);
+            let q = b.slice(&qproj, &[(0, n), (0, nq), (0, d)]);
+            let gate = b.slice(&qproj, &[(0, n), (0, nq), (d, 2 * d)]);
+            let kk = b.linear_seq_proj(hn, lw.wk.as_ref().expect("ordinary k projection"));
+            let kk = add_proj_bias_seq(b, kk, &lw.bk, n, nkv * d);
+            let kk = b.reshape(&kk, vec![n, nkv, d]);
+            let vv = b.linear_seq_proj(hn, lw.wv.as_ref().expect("ordinary v projection"));
+            let vv = add_proj_bias_seq(b, vv, &lw.bv, n, nkv * d);
+            let vv = b.reshape(&vv, vec![n, nkv, d]);
+            return (q, kk, vv, Some(gate));
+        }
         let lora = lw
             .phi4_lora
             .as_ref()
@@ -2172,7 +2265,7 @@ impl AttnLayout {
             };
             let vv = add_proj_bias_seq(b, vv, &lw.bv, n, nkv * d);
             let vv = b.reshape(&vv, vec![n, nkv, d]);
-            return (q, kk, vv);
+            return (q, kk, vv, None);
         }
         let q = b.linear_seq_proj(hn, lw.wq.as_ref().expect("ordinary q projection"));
         let q = match &lora {
@@ -2204,7 +2297,7 @@ impl AttnLayout {
         };
         let vv = add_proj_bias_seq(b, vv, &lw.bv, n, nkv * d);
         let vv = b.reshape(&vv, vec![n, nkv, d]);
-        (q, kk, vv)
+        (q, kk, vv, None)
     }
 
     /// Apply this kind's RoPE to q and k for layer `li` (v is never rotated). A
@@ -2659,6 +2752,39 @@ fn mla_expand_latent(
     (key, value)
 }
 
+/// Expand the cached MLA latent through the per-head `embed_q` / `unembed_out`
+/// pair a Kimi-Linear checkpoint ships directly (issue #3354).
+///
+/// `embed_q` is `[n_q, kv_lora_rank, qk_nope_head_dim]` and `unembed_out` is
+/// `[n_q, v_head_dim, kv_lora_rank]`, both in the checkpoint layout and never
+/// transposed by the loader. The latent is `[S, R]` for the single / prefill
+/// graphs and `[B, S, R]` for the ragged one, so the contraction axis is the
+/// latent's last and each weight's rank axis; the results match
+/// [`mla_expand_latent`]'s output shapes exactly.
+fn mla_split_expand_latent(
+    b: &mut Builder,
+    latent: &Val,
+    embed_q: &Val,
+    unembed_out: &Val,
+    rows: Option<usize>,
+    c: &Config,
+) -> (Val, Val) {
+    let m = c.mla.expect("MLA config");
+    let rank = latent.ty.shape.len();
+    let latent_axis = rank - 1;
+    let lead = &latent.ty.shape[..rank - 1];
+    let mut expand = |weight: &Val, contract: usize, width: usize| {
+        let mut out = lead.to_vec();
+        out.push(c.n_q);
+        out.push(width);
+        b.dot_general(latent, weight, &[], &[], &[latent_axis], &[contract], out)
+    };
+    let _ = rows;
+    let keys = expand(embed_q, 1, m.qk_nope_head_dim);
+    let values = expand(unembed_out, 2, m.v_head_dim);
+    (keys, values)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_mla_attention(
     b: &mut Builder,
@@ -2673,20 +2799,37 @@ fn emit_mla_attention(
 ) -> (Val, Val) {
     let m = c.mla.expect("MLA config");
     let mw = lw.mla.as_ref().expect("MLA layer weights");
+    // The KV cache holds one row per attention layer; a hybrid model's MLA
+    // layer (Kimi-Linear) sits at its compact attention row, not its block
+    // index (issue #3354).
+    let li = c
+        .attn_layer_index(li)
+        .expect("an MLA layer has a KV cache row");
     let hn = arch_norm(b, c, k, layout, x, &lw.in_ln, lw.in_ln_bias.as_ref());
     let rows = match layout {
         AttnLayout::Single { .. } => None,
         AttnLayout::Ragged { bsz, .. } => Some(*bsz),
         AttnLayout::Prefill { lp, .. } => Some(*lp),
     };
-    let q_latent = match rows {
-        None => b.linear_proj(&hn, &mw.q_a),
-        Some(_) => b.linear_seq_proj(&hn, &mw.q_a),
-    };
-    let q_latent = mla_rms_norm(b, &q_latent, &mw.q_a_norm, &k.eps, rows, m.q_lora_rank);
-    let q = match rows {
-        None => b.linear_proj(&q_latent, &mw.q_b),
-        Some(_) => b.linear_seq_proj(&q_latent, &mw.q_b),
+    let q = if let Some(q_w) = mw.q.as_ref() {
+        // Kimi-Linear: a direct `[n_q*q_head_dim, hidden]` query projection.
+        match rows {
+            None => b.linear_proj(&hn, q_w),
+            Some(_) => b.linear_seq_proj(&hn, q_w),
+        }
+    } else {
+        let q_a = mw.q_a.as_ref().expect("MLA q-lora projection");
+        let q_latent = match rows {
+            None => b.linear_proj(&hn, q_a),
+            Some(_) => b.linear_seq_proj(&hn, q_a),
+        };
+        let q_a_norm = mw.q_a_norm.as_ref().expect("MLA q-lora norm");
+        let q_latent = mla_rms_norm(b, &q_latent, q_a_norm, &k.eps, rows, m.q_lora_rank);
+        let q_b = mw.q_b.as_ref().expect("MLA q-lora up projection");
+        match rows {
+            None => b.linear_proj(&q_latent, q_b),
+            Some(_) => b.linear_seq_proj(&q_latent, q_b),
+        }
     };
     let q = match rows {
         None => b.reshape(&q, vec![c.n_q, m.q_head_dim()]),
@@ -2862,7 +3005,16 @@ fn emit_mla_attention(
         AttnLayout::Single { .. } | AttnLayout::Ragged { .. } => c.context_capacity,
         AttnLayout::Prefill { lp, .. } => *lp,
     };
-    let (keys, values) = mla_expand_latent(b, &latent_slab, &mw.kv_b, Some(sequence), c);
+    let (keys, values) = if let (Some(embed_q), Some(unembed_out)) =
+        (mw.embed_q.as_ref(), mw.unembed_out.as_ref())
+    {
+        // Kimi-Linear ships the per-head latent decomposition directly; there is
+        // no fused `kv_b_proj` to split.
+        mla_split_expand_latent(b, &latent_slab, embed_q, unembed_out, Some(sequence), c)
+    } else {
+        let kv_b = mw.kv_b.as_ref().expect("MLA fused latent expansion");
+        mla_expand_latent(b, &latent_slab, kv_b, Some(sequence), c)
+    };
     let scores = match layout {
         AttnLayout::Single { .. } => {
             let keys = b.transpose(&keys, &[1, 0, 2]);
@@ -3061,7 +3213,7 @@ fn emit_attention(
         .falcon_h1
         .as_ref()
         .map_or_else(|| hn.clone(), |f| super::ssm::scale(b, &hn, f.attention_in));
-    let (q, kk, vv) = layout.project_qkv(b, c, &attn_in, lw);
+    let (q, kk, vv, q_gate) = layout.project_qkv(b, c, &attn_in, lw);
     let kk = c
         .falcon_h1
         .as_ref()
@@ -3086,6 +3238,16 @@ fn emit_attention(
     let scores = layout.add_mask(b, c, li, &scores);
     let attn = attn_softmax(b, k, &scores, layout.score_axis());
     let o = layout.context(b, c, &attn, &vslab);
+    // Qwen3-Next / Qwen3.5 output gate: multiply the attention output by
+    // `sigmoid(gate)` before `o_proj` (issue #3353).
+    let o = match &q_gate {
+        Some(gate) => {
+            let gate = b.reshape(gate, o.ty.shape.clone());
+            let gate = moe::sigmoid(b, k, &gate);
+            b.multiply(&o, &gate)
+        }
+        None => o,
+    };
     let attn_out = layout.o_proj(b, &o, lw);
     let attn_out = post_attn_norm(b, c, k, layout, attn_out, lw);
     let attn_out = c.falcon_h1.as_ref().map_or_else(
@@ -3123,13 +3285,21 @@ fn emit_transformer_layer(
     if c.is_ffn_free_ssm_layer(li) {
         return recurrent::emit_recurrent_block(b, c, k, lw, li, x, layout, state);
     }
+    if c.layer_mixer(li) == super::config::MixerKind::Rwkv7 {
+        // RWKV7 owns both its time mix and its token-shifted channel mix.
+        return rwkv7::emit_block(b, c, lw, li, x, layout, state);
+    }
     if matches!(
         c.layer_mixer(li),
-        super::config::MixerKind::Mamba2 | super::config::MixerKind::Mamba1
+        super::config::MixerKind::Mamba2
+            | super::config::MixerKind::Mamba1
+            | super::config::MixerKind::RgLru
+            | super::config::MixerKind::GatedDelta
     ) {
-        // Jamba: `x + mixer(norm(x))`, then a separately normed dense or MoE FFN.
+        // Jamba / RecurrentGemma / Qwen3-Next / Qwen3.5: `x + mixer(norm(x))`,
+        // then a separately normed dense or MoE FFN.
         let hn = arch_norm(b, c, k, layout, x, &lw.in_ln, lw.in_ln_bias.as_ref());
-        let mixed = recurrent::emit_recurrent_mixer(b, c, lw, li, &hn, layout, state);
+        let mixed = recurrent::emit_recurrent_mixer(b, c, k, lw, li, &hn, layout, state);
         let x1 = b.add(x, &mixed);
         let hn2 = mlp_pre_norm(b, c, k, layout, &x1, lw);
         let down = emit_ffn_body(b, c, k, layout, &hn2, lw, li);
@@ -3138,9 +3308,19 @@ fn emit_transformer_layer(
     if c.layer_mixer(li) == super::config::MixerKind::Plamo2Mamba {
         return plamo2::emit_mamba_block(b, c, k, lw, li, x, layout, state);
     }
+    if c.layer_mixer(li) == super::config::MixerKind::Kda {
+        // Kimi-Linear KDA layer: `x + mixer(norm(x))`, then a separately normed
+        // (dense or MoE) FFN, exactly like the Jamba Mamba branch above.
+        let hn = arch_norm(b, c, k, layout, x, &lw.in_ln, lw.in_ln_bias.as_ref());
+        let mixed = kimi::emit_kda_mixer(b, c, k, lw, li, &hn, layout, state);
+        let x1 = b.add(x, &mixed);
+        let hn2 = mlp_pre_norm(b, c, k, layout, &x1, lw);
+        let down = emit_ffn_body(b, c, k, layout, &hn2, lw, li);
+        return b.add(&x1, &down);
+    }
     if c.layer_mixer(li) == super::config::MixerKind::ParallelMamba2Attention {
         let (hn, attn) = emit_attention(b, c, k, lw, li, x, layout, kcache, vcache);
-        let ssm = recurrent::emit_recurrent_mixer(b, c, lw, li, &hn, layout, state);
+        let ssm = recurrent::emit_recurrent_mixer(b, c, k, lw, li, &hn, layout, state);
         let mixed = b.add(&ssm, &attn);
         let x1 = b.add(x, &mixed);
         let hn2 = mlp_pre_norm(b, c, k, layout, &x1, lw);
@@ -5231,6 +5411,9 @@ pub(crate) fn emit_ssm_probe_with(
                 SsmMixerW::Plamo2(w) => {
                     ssm::plamo2_mixer_prefill(&mut b, c, w, &x, &real_len, &h0, &conv0)
                 }
+                SsmMixerW::RgLru(_) => {
+                    unreachable!("the SSM probe does not emit a RecurrentGemma mixer")
+                }
             }
         }
         ProbeMode::Decode => {
@@ -5247,6 +5430,9 @@ pub(crate) fn emit_ssm_probe_with(
                 SsmMixerW::Plamo2(w) => {
                     ssm::plamo2_mixer_step(&mut b, c, w, &x, &SsmLayerState { h, conv })
                 }
+                SsmMixerW::RgLru(_) => {
+                    unreachable!("the SSM probe does not emit a RecurrentGemma mixer")
+                }
             };
             (y, st.h, st.conv)
         }
@@ -5260,6 +5446,85 @@ pub(crate) fn emit_ssm_probe_with(
         y = y.name,
         h = h_t.name,
         tail = tail.name,
+    )
+}
+
+// ===========================================================================
+// Gated delta-rule probe (issue #3352)
+// ===========================================================================
+//
+// `main(q, k, v, g, beta, [real_len,] s) -> (o, s')` runs ONLY the delta-rule
+// primitive ([`delta::delta_step`] or [`delta::delta_prefill`]), so
+// `spike/openxla/delta_oracle.py` can compile it with IREE and compare it
+// directly to HF `torch_recurrent_gated_delta_rule` /
+// `torch_chunk_gated_delta_rule` in fp32. The primitive has no weights; the
+// activation order is q, k, v, gate, beta, then the state, with `real_len`
+// between beta and the state on the prefill form.
+
+/// Append one f32 delta-probe argument and return its handle.
+fn delta_probe_arg(
+    decls: &mut Vec<ArgDecl>,
+    idx: &mut usize,
+    shape: Vec<usize>,
+    name: &str,
+) -> Val {
+    take_arg(decls, idx, Ty::f32(shape), format!("delta.{name}"))
+}
+
+/// Emit the delta-rule probe at the HF fp32 gate's precision.
+pub(crate) fn emit_delta_probe(c: &DeltaConfig, t: usize, mode: ProbeMode) -> String {
+    emit_delta_probe_with(c, t, mode, Precision::F32)
+}
+
+/// Emit the delta-rule probe at an explicit contraction precision.
+pub(crate) fn emit_delta_probe_with(
+    c: &DeltaConfig,
+    t: usize,
+    mode: ProbeMode,
+    precision: Precision,
+) -> String {
+    if let Err(error) = c.validate() {
+        panic!("emit_delta_probe: {error}");
+    }
+    assert!(t > 0, "emit_delta_probe: rows must be positive (rows={t})");
+    let (hv, dk, dv) = (c.n_v_heads, c.head_k_dim, c.head_v_dim);
+
+    let mut decls: Vec<ArgDecl> = Vec::new();
+    let mut idx = 0usize;
+    // The auxiliary probe ABI requires at least one resident weight. The
+    // primitive itself is weightless, so this `[1]` slot is carried unused.
+    let _unit = delta_probe_arg(&mut decls, &mut idx, vec![1], "unit");
+    let q = delta_probe_arg(&mut decls, &mut idx, vec![t, hv, dk], "q");
+    let k = delta_probe_arg(&mut decls, &mut idx, vec![t, hv, dk], "k");
+    let v = delta_probe_arg(&mut decls, &mut idx, vec![t, hv, dv], "v");
+    let g = delta_probe_arg(&mut decls, &mut idx, c.gate_shape(t), "g");
+    let beta = delta_probe_arg(&mut decls, &mut idx, vec![t, hv], "beta");
+
+    let mut b = Builder::new().with_precision(precision);
+    let (o, state) = match mode {
+        ProbeMode::Decode => {
+            let s = delta_probe_arg(&mut decls, &mut idx, vec![t, hv, dk, dv], "s0");
+            delta::delta_step(&mut b, c, &q, &k, &v, &g, &beta, &s)
+        }
+        ProbeMode::Prefill => {
+            let real_len = take_arg(
+                &mut decls,
+                &mut idx,
+                Ty::scalar("i32"),
+                "delta.real_len".into(),
+            );
+            let s0 = delta_probe_arg(&mut decls, &mut idx, vec![hv, dk, dv], "s0");
+            delta::delta_prefill(&mut b, c, &q, &k, &v, &g, &beta, &s0, &real_len)
+        }
+    };
+    let tys = [&o, &state].map(|value| value.ty.render());
+    format!(
+        "module @delta_probe {{\n  func.func public @main({sig}) -> ({outs}) {{\n{body}    return {o}, {s} : {outs}\n  }}\n}}\n",
+        sig = render_signature(&decls),
+        outs = tys.join(", "),
+        body = b.body(),
+        o = o.name,
+        s = state.name,
     )
 }
 

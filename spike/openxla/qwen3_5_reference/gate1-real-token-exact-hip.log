@@ -1,0 +1,5 @@
+== [REAL_GATE1] ./target/release/examples/xla_oracle_check --model models/hf/qwen3.5-0.8b --oracle spike/openxla/qwen3_5_0.8b_oracle.json --device hip
+model = models/hf/qwen3.5-0.8b
+device = hip, prompt = 5 tokens, reference = 40 tokens
+RESULT: TOKEN-EXACT PASS (OpenXLA greedy == HF oracle)
+REAL_GATE1 exit=0

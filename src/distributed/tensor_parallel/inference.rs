@@ -171,6 +171,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // this variant; this arm only keeps the dispatch table total.
         ModelType::IQuestLoopCoder => "iquestloopcoder",
         ModelType::Llama4 | ModelType::Llama4VLM => "llama4",
+        ModelType::Gear => "gear",
         ModelType::Qwen2 | ModelType::Qwen2VL | ModelType::Qwen25VL | ModelType::FastVLM => "qwen2",
         ModelType::Qwen3 | ModelType::Qwen3VL => "qwen3",
         ModelType::Qwen3Moe | ModelType::Qwen3VLMoe | ModelType::Qwen3OmniMoe => "qwen3_moe",
@@ -222,6 +223,9 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // Hy4 is not TP-enabled; this arm keeps the dispatch table total.
         ModelType::HyV4 => "hy_v4",
         ModelType::DeepSeekV4 => "deepseek_v4",
+        // V4.1 is not TP-enabled; this arm keeps the dispatch table total.
+        ModelType::DeepSeekV41 => "deepseek_v41",
+        ModelType::DeepSeekV41VLM => "deepseek_v41",
         ModelType::Xing40 => "xing4_0",
         ModelType::Dots1 => "dots1",
         ModelType::Cohere => "cohere",
@@ -412,6 +416,11 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::FalconH1 => "falcon_h1",
         ModelType::Lfm2 => "lfm2",
         ModelType::Lfm3 => "lfm3",
+        // LFM3-VL's text backbone is LFM3; TP is refused for VLM-kind models
+        // earlier, this keeps the dispatch table total.
+        ModelType::Lfm3VL => "lfm3",
+        ModelType::Lfm3Audio => "lfm3_audio",
+        ModelType::Lfm3Omni => "lfm3_omni",
         ModelType::Lfm2Moe => "lfm2_moe",
         // LFM2-VL's text backbone is LFM2; TP is refused for VLM-kind models
         // earlier, this keeps the dispatch table total.

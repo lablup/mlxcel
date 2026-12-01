@@ -42,6 +42,7 @@ pub(crate) mod weights;
 
 // VLM model implementations
 pub mod cohere_compass;
+pub mod deepseek_v41_vl;
 pub mod deepseek_vl2;
 pub mod deepseekocr;
 pub mod deepseekocr_2;
@@ -77,6 +78,7 @@ mod last_row_logits_vlm2_tests;
 #[cfg(test)]
 mod last_row_logits_vlm_tests;
 pub mod lfm2_vl;
+pub mod lfm3_vl;
 pub mod llmjp_vl;
 #[cfg(test)]
 pub(crate) mod llmjp_vl_test_support;
@@ -124,6 +126,7 @@ pub mod youtu_vl;
 
 // Re-export VLM model types
 pub use cohere_compass::CohereCompassModel;
+pub use deepseek_v41_vl::DeepSeekV41VlModel;
 pub use deepseek_vl2::DeepSeekVl2VlModel;
 pub use deepseekocr::DeepSeekOcrVlModel;
 pub use deepseekocr_2::DeepSeekOcr2VlModel;
@@ -149,6 +152,7 @@ pub use jina_vlm::JinaVlmModel;
 pub use kimi_k3_vl::{KimiK3Projector, KimiK3VLModel};
 pub use kimi_vl::{KimiVLModel, KimiVLMultiModalProjector};
 pub use lfm2_vl::Lfm2VlModel;
+pub use lfm3_vl::Lfm3VlModel;
 pub use llmjp_vl::LlmJpVlModel;
 pub use llmjp_vl_text::LlmJpTextModel;
 pub use locateanything::{LocateAnythingConnector, LocateAnythingVLM};

@@ -111,7 +111,7 @@ pub(super) fn emit_mamba_block(
     state: &mut RecurrentLayers,
 ) -> Val {
     let hn = arch_norm(b, c, k, layout, x, &lw.in_ln, None);
-    let mixed = recurrent::emit_recurrent_mixer(b, c, lw, li, &hn, layout, state);
+    let mixed = recurrent::emit_recurrent_mixer(b, c, k, lw, li, &hn, layout, state);
     let mixed = post_attn_norm(b, c, k, layout, mixed, lw);
     let x1 = b.add(x, &mixed);
     let hn2 = mlp_pre_norm(b, c, k, layout, &x1, lw);

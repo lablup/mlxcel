@@ -1,0 +1,26 @@
+{
+  "request": 0,
+  "mode": "nonstream",
+  "started": 1796114034.7315404,
+  "ended": 1796114035.9090307,
+  "body": {
+    "id": "cmpl-63690a5d-ee6d-4d15-8bb1-02179910ffdd",
+    "object": "text_completion",
+    "created": 1796114035,
+    "model": "rwkv7-0.1b",
+    "system_fingerprint": null,
+    "choices": [
+      {
+        "index": 0,
+        "text": " bursec bursec discontinuedsecsec lonelinesssecsecsecsecsecsecsecsecsecsecsecsecsecsecsecsecsecsecsecsecsecsecsecsecsecsecsecsecsecsecsec",
+        "finish_reason": "length",
+        "logprobs": null
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 5,
+      "completion_tokens": 40,
+      "total_tokens": 45
+    }
+  }
+}

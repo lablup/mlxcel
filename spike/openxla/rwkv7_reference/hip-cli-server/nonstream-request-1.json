@@ -1,0 +1,7 @@
+{
+  "model": "rwkv7-0.1b",
+  "prompt": "The capital of Japan is",
+  "temperature": 0,
+  "max_tokens": 40,
+  "stream": false
+}

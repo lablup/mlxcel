@@ -23,7 +23,7 @@
 //! feature-gated `iree.rs`) so it is unit-tested without the IREE runtime and stays
 //! in lock-step with the emitter's arg order (`emitter::model::take_layer_weights`).
 
-use crate::emitter::{Config, ExpertAct, MoeScoring, ProjectionLayout};
+use crate::emitter::{Config, ExpertAct, MixerKind, MoeScoring, ProjectionLayout};
 
 /// One checkpoint weight the loader reads, in the emitter's arg order. Most are a
 /// whole safetensors tensor; a Phi3 checkpoint fuses q/k/v into one `qkv_proj` and
@@ -201,7 +201,43 @@ fn push_phi4_lora_pair(out: &mut Vec<WeightSpec>, stem: &str, adapter: &str) {
 /// dt_bias, A_log, D, gated-norm weight, and out_proj (+ bias). The two
 /// projections go through [`push_proj`] like every other linear weight, so the
 /// packed and f16-resident paths line up with `take_weight`.
+/// One GatedDeltaNet layer's tensors (issue #3353), in exactly the order
+/// `take_delta_mixer_weights` (`emitter/delta_model.rs`) declares them: the
+/// delta input projections (fused `in_proj_qkvz` / `in_proj_ba` for Qwen3-Next,
+/// separate `in_proj_qkv` / `in_proj_z` / `in_proj_b` / `in_proj_a` for
+/// Qwen3.5), the short-conv weight, `dt_bias`, `A_log`, the gated norm weight,
+/// and `out_proj`. The projections go through [`push_proj`] like every other
+/// linear weight.
+fn push_delta_layer_specs(out: &mut Vec<WeightSpec>, cfg: &Config, p: &str, quant: bool) {
+    cfg.delta
+        .as_ref()
+        .expect("a GatedDelta mixer implies a DeltaConfig");
+    let m = format!("{p}linear_attn.");
+    if cfg.delta_fused_proj {
+        push_proj(out, format!("{m}in_proj_qkvz.weight"), quant);
+        push_proj(out, format!("{m}in_proj_ba.weight"), quant);
+    } else {
+        push_proj(out, format!("{m}in_proj_qkv.weight"), quant);
+        push_proj(out, format!("{m}in_proj_z.weight"), quant);
+        push_proj(out, format!("{m}in_proj_b.weight"), quant);
+        push_proj(out, format!("{m}in_proj_a.weight"), quant);
+    }
+    // The conv weight is a `[conv_dim, 1, K]` depthwise kernel, uploaded as-is.
+    out.push(WeightSpec::Whole(format!("{m}conv1d.weight")));
+    for name in ["dt_bias", "A_log", "norm.weight"] {
+        out.push(WeightSpec::Whole(format!("{m}{name}")));
+    }
+    push_proj(out, format!("{m}out_proj.weight"), quant);
+}
+
 fn push_ssm_layer_specs(out: &mut Vec<WeightSpec>, cfg: &Config, p: &str, quant: bool) {
+    // A GatedDeltaNet layer (Qwen3-Next / Qwen3.5, issue #3353) has no block
+    // `norm` here: its `input_layernorm` / `post_attention_layernorm` are pushed
+    // by the general layer list, and only the mixer tensors belong to this path.
+    if cfg.delta.is_some() {
+        push_delta_layer_specs(out, cfg, p, quant);
+        return;
+    }
     let ssm = cfg
         .ssm
         .as_ref()
@@ -266,6 +302,178 @@ fn push_ssm_layer_specs(out: &mut Vec<WeightSpec>, cfg: &Config, p: &str, quant:
     }
 }
 
+/// One RWKV7 layer's tensors (issue #3355), in exactly the order
+/// `rwkv7::take_layer_weights` (`emitter/model_rwkv7.rs`) declares them: the
+/// two block norms (and layer 0's pre-norm), the six time-mix shift vectors,
+/// the three per-head vectors, the four time-mix projections, the per-head
+/// group-norm weight and bias, the four low-rank adapters, and the channel
+/// mix's key / value / shift. The projections go through [`push_proj`] like
+/// every other linear weight, so the f16-resident and packed paths line up
+/// with the emitter's `take_weight`.
+fn push_rwkv7_layer_specs(
+    out: &mut Vec<WeightSpec>,
+    cfg: &Config,
+    p: &str,
+    first: bool,
+    quant: bool,
+) {
+    cfg.rwkv7
+        .as_ref()
+        .expect("an RWKV7 layer implies an Rwkv7Config");
+    let a = format!("{p}attn.");
+    let f = format!("{p}ffn.");
+    out.push(WeightSpec::Whole(format!("{p}attn_norm.weight")));
+    out.push(WeightSpec::Whole(format!("{p}ffn_norm.weight")));
+    // Layer 0's pre-norm is applied once, before the first block.
+    if first {
+        out.push(WeightSpec::Whole(format!("{p}pre_norm.weight")));
+    }
+    for name in ["x_r", "x_w", "x_k", "x_v", "x_a", "x_g"] {
+        out.push(WeightSpec::Whole(format!("{a}{name}")));
+    }
+    for name in ["k_k", "k_a", "r_k"] {
+        out.push(WeightSpec::Whole(format!("{a}{name}")));
+    }
+    for name in ["r_proj", "k_proj", "v_proj", "o_proj"] {
+        push_proj(out, format!("{a}{name}.weight"), quant);
+    }
+    out.push(WeightSpec::Whole(format!("{a}g_norm.weight")));
+    out.push(WeightSpec::Whole(format!("{a}g_norm.bias")));
+    for (lora, bias) in [("w_lora", true), ("a_lora", true), ("g_lora", false)] {
+        push_proj(out, format!("{a}{lora}.lora.0.weight"), quant);
+        push_proj(out, format!("{a}{lora}.lora.2.weight"), quant);
+        if bias {
+            out.push(WeightSpec::Whole(format!("{a}{lora}.lora.2.bias")));
+        }
+    }
+    // Layer 0 has no value residual to mix, so the checkpoint has no `v_lora`
+    // tensors there.
+    if !first {
+        push_proj(out, format!("{a}v_lora.lora.0.weight"), quant);
+        push_proj(out, format!("{a}v_lora.lora.2.weight"), quant);
+        out.push(WeightSpec::Whole(format!("{a}v_lora.lora.2.bias")));
+    }
+    push_proj(out, format!("{f}key.weight"), quant);
+    push_proj(out, format!("{f}value.weight"), quant);
+    out.push(WeightSpec::Whole(format!("{f}x_k")));
+}
+
+/// One RecurrentGemma RG-LRU mixer's tensors (issue #3356), in exactly the order
+/// `take_rglru_mixer_weights` (`emitter/ssm_rglru.rs`) declares them. The block
+/// norms and the MLP are pushed by the generic per-layer path; this list starts
+/// at the mixer. The three projections go through [`push_proj`] like every other
+/// linear weight.
+fn push_rglru_layer_specs(out: &mut Vec<WeightSpec>, cfg: &Config, p: &str, quant: bool) {
+    let _rg = cfg
+        .rglru
+        .as_ref()
+        .expect("a RecurrentGemma layer implies an RgLruConfig");
+    let m = format!("{p}temporal_block.");
+    push_proj(out, format!("{m}linear_y.weight"), quant);
+    out.push(WeightSpec::Whole(format!("{m}linear_y.bias")));
+    push_proj(out, format!("{m}linear_x.weight"), quant);
+    out.push(WeightSpec::Whole(format!("{m}linear_x.bias")));
+    out.push(WeightSpec::Whole(format!("{m}conv_1d.weight")));
+    out.push(WeightSpec::Whole(format!("{m}conv_1d.bias")));
+    push_proj(out, format!("{m}linear_out.weight"), quant);
+    out.push(WeightSpec::Whole(format!("{m}linear_out.bias")));
+    let g = format!("{m}rg_lru.");
+    out.push(WeightSpec::Whole(format!("{g}input_gate_weight")));
+    out.push(WeightSpec::Whole(format!("{g}input_gate_bias")));
+    out.push(WeightSpec::Whole(format!("{g}recurrent_gate_weight")));
+    out.push(WeightSpec::Whole(format!("{g}recurrent_gate_bias")));
+    out.push(WeightSpec::Whole(format!("{g}recurrent_param")));
+}
+
+/// One Kimi-Linear layer's tensor list, in exactly the order
+/// `emitter::kimi::take_layer_weights` declares them (issue #3354): the dense
+/// MLP when the layer is dense, the two block norms, then the KDA mixer or the
+/// split per-head MLA projections, then the MLX-converted MoE bank.
+///
+/// The checkpoint is the MLX-converted layout: `A_log` / `dt_bias` are already
+/// flattened, the short convs are `q_conv.conv.weight` / `k_conv` / `v_conv`,
+/// the MLA layer ships `embed_q` / `unembed_out`, and the experts are stacked in
+/// `mlp.switch_mlp.*` with the correction bias at `mlp.e_score_correction_bias`.
+fn push_kimi_layer_specs_for(
+    out: &mut Vec<WeightSpec>,
+    cfg: &Config,
+    p: &str,
+    li: usize,
+    quant: bool,
+) {
+    let s = crate::weight_names::scheme_names(cfg.weight_scheme);
+    let delta = cfg
+        .delta
+        .as_ref()
+        .expect("a Kimi-Linear layer implies a DeltaConfig");
+    let moe_layer = cfg.is_moe_layer(li);
+    if !moe_layer {
+        push_proj(out, format!("{p}{}", s.down), quant);
+        push_proj(out, format!("{p}{}", s.gate), quant);
+    }
+    out.push(WeightSpec::Whole(format!("{p}{}", s.input_layernorm)));
+    out.push(WeightSpec::Whole(format!(
+        "{p}{}",
+        s.post_attention_layernorm
+    )));
+    if !moe_layer {
+        push_proj(out, format!("{p}{}", s.up), quant);
+    }
+    let a = format!("{p}self_attn.");
+    if cfg.layer_mixer(li) == crate::emitter::MixerKind::Kda {
+        for name in ["q_proj", "k_proj", "v_proj"] {
+            push_proj(out, format!("{a}{name}.weight"), quant);
+        }
+        for name in ["q_conv", "k_conv", "v_conv"] {
+            out.push(WeightSpec::Whole(format!("{a}{name}.conv.weight")));
+        }
+        push_proj(out, format!("{a}f_a_proj.weight"), quant);
+        push_proj(out, format!("{a}f_b_proj.weight"), quant);
+        push_proj(out, format!("{a}b_proj.weight"), quant);
+        push_proj(out, format!("{a}g_a_proj.weight"), quant);
+        push_proj(out, format!("{a}g_b_proj.weight"), quant);
+        for name in ["A_log", "dt_bias", "o_norm.weight"] {
+            out.push(WeightSpec::Whole(format!("{a}{name}")));
+        }
+        push_proj(out, format!("{a}o_proj.weight"), quant);
+        let _ = delta;
+    } else {
+        push_proj(out, format!("{a}q_proj.weight"), quant);
+        push_proj(out, format!("{a}kv_a_proj_with_mqa.weight"), quant);
+        for name in [
+            "kv_a_layernorm.weight",
+            "embed_q.weight",
+            "unembed_out.weight",
+        ] {
+            out.push(WeightSpec::Whole(format!("{a}{name}")));
+        }
+        push_proj(out, format!("{a}o_proj.weight"), quant);
+    }
+    if moe_layer {
+        let m = cfg.moe.as_ref().expect("a MoE layer has a MoeConfig");
+        let mp = format!("{p}mlp.");
+        out.push(WeightSpec::Whole(format!("{mp}gate.weight")));
+        out.push(WeightSpec::Whole(format!("{mp}e_score_correction_bias")));
+        let expert = |out: &mut Vec<WeightSpec>, name: String| {
+            if cfg.packed_expert_bank() {
+                push_proj(out, name, true);
+            } else {
+                out.push(WeightSpec::Whole(name));
+            }
+        };
+        expert(out, format!("{mp}switch_mlp.gate_proj.weight"));
+        expert(out, format!("{mp}switch_mlp.up_proj.weight"));
+        expert(out, format!("{mp}switch_mlp.down_proj.weight"));
+        if m.shared.is_some() {
+            // The MLX-converted layout names the shared branch `shared_experts`
+            // (plural) and takes it ungated.
+            for name in ["gate_proj", "up_proj", "down_proj"] {
+                expert(out, format!("{mp}shared_experts.{name}.weight"));
+            }
+        }
+    }
+}
+
 /// [`weight_specs`] with the packed-path decision passed explicitly (so it is
 /// testable without the `MLXCEL_XLA_QUANT` env). `quant` already folds in
 /// [`Config::supports_packed_quant`], so it is `true` only for the standard Llama
@@ -319,9 +527,19 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
     }
     for i in 0..cfg.n_layers {
         let p = format!("{}{i}.", s.layer_stem);
+        // An RWKV7 block has its own tensor list (issue #3355).
+        if cfg.layer_mixer(i) == MixerKind::Rwkv7 {
+            push_rwkv7_layer_specs(&mut out, cfg, &p, i == 0, quant);
+            continue;
+        }
         // A recurrent (Mamba2) layer has its own tensor list (issue #3338).
         if cfg.is_ffn_free_ssm_layer(i) {
             push_ssm_layer_specs(&mut out, cfg, &p, quant);
+            continue;
+        }
+        // Kimi-Linear's KDA / MLA blocks take their own mixed list (issue #3354).
+        if cfg.weight_scheme == crate::emitter::WeightScheme::KimiLinear {
+            push_kimi_layer_specs_for(&mut out, cfg, &p, i, quant);
             continue;
         }
         let has_ffn = cfg.layer_has_ffn(i);
@@ -503,48 +721,61 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
             }
         }
         if has_attn && cfg.attn_o_bias {
-            let stem = if nemotron { "mixer" } else { "self_attn" };
-            out.push(WeightSpec::Whole(format!("{p}{stem}.o_proj.bias")));
+            let name = if cfg.rglru.is_some() {
+                // RecurrentGemma's o_proj lives under `temporal_block`.
+                format!("{p}{}", s.o_proj.replace(".weight", ".bias"))
+            } else {
+                let stem = if nemotron { "mixer" } else { "self_attn" };
+                format!("{p}{stem}.o_proj.bias")
+            };
+            out.push(WeightSpec::Whole(name));
         }
         if has_ffn && cfg.mlp_bias {
-            out.push(WeightSpec::Whole(if cfg.dense_mlp && !nemotron {
-                format!("{p}mlp.c_proj.bias")
+            if cfg.rglru.is_some() {
+                // RecurrentGemma's MLP lives under `mlp_block`.
+                out.push(WeightSpec::Whole(format!("{p}mlp_block.down_proj.bias")));
+                out.push(WeightSpec::Whole(format!("{p}mlp_block.gate_proj.bias")));
+                out.push(WeightSpec::Whole(format!("{p}mlp_block.up_proj.bias")));
             } else {
-                format!(
-                    "{p}{}.down_proj.bias",
-                    if nemotron {
-                        "mixer"
-                    } else if cfg.falcon_h1.is_some() {
-                        "feed_forward"
-                    } else {
-                        "mlp"
-                    }
-                )
-            }));
-            if gated {
-                out.push(WeightSpec::Whole(format!(
-                    "{p}{}.gate_proj.bias",
-                    if cfg.falcon_h1.is_some() {
-                        "feed_forward"
-                    } else {
-                        "mlp"
-                    }
-                )));
+                out.push(WeightSpec::Whole(if cfg.dense_mlp && !nemotron {
+                    format!("{p}mlp.c_proj.bias")
+                } else {
+                    format!(
+                        "{p}{}.down_proj.bias",
+                        if nemotron {
+                            "mixer"
+                        } else if cfg.falcon_h1.is_some() {
+                            "feed_forward"
+                        } else {
+                            "mlp"
+                        }
+                    )
+                }));
+                if gated {
+                    out.push(WeightSpec::Whole(format!(
+                        "{p}{}.gate_proj.bias",
+                        if cfg.falcon_h1.is_some() {
+                            "feed_forward"
+                        } else {
+                            "mlp"
+                        }
+                    )));
+                }
+                out.push(WeightSpec::Whole(if cfg.dense_mlp && !nemotron {
+                    format!("{p}mlp.c_fc.bias")
+                } else {
+                    format!(
+                        "{p}{}.up_proj.bias",
+                        if nemotron {
+                            "mixer"
+                        } else if cfg.falcon_h1.is_some() {
+                            "feed_forward"
+                        } else {
+                            "mlp"
+                        }
+                    )
+                }));
             }
-            out.push(WeightSpec::Whole(if cfg.dense_mlp && !nemotron {
-                format!("{p}mlp.c_fc.bias")
-            } else {
-                format!(
-                    "{p}{}.up_proj.bias",
-                    if nemotron {
-                        "mixer"
-                    } else if cfg.falcon_h1.is_some() {
-                        "feed_forward"
-                    } else {
-                        "mlp"
-                    }
-                )
-            }));
         }
         // MoE expert bank (issue #500), last in the layer: the router, the stacked
         // mlx-lm `switch_mlp` gate/up/down, then the optional shared expert (and its
@@ -607,7 +838,11 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
             }
         }
         if cfg.layer_mixer(i).is_recurrent() {
-            push_ssm_layer_specs(&mut out, cfg, &p, quant);
+            if cfg.rglru.is_some() {
+                push_rglru_layer_specs(&mut out, cfg, &p, quant);
+            } else {
+                push_ssm_layer_specs(&mut out, cfg, &p, quant);
+            }
         }
         if cfg.phi4_lora.is_some() {
             for stem in [

@@ -1,0 +1,25 @@
+{
+  "head": "7fe37b476840b003ccd89c3f9d902a87aec4c13c",
+  "binary_source_head": "7fe37b476840b003ccd89c3f9d902a87aec4c13c",
+  "server_ctx_size": 2048,
+  "checkpoint_revision": "2fc06364715b967f1860aea9cf38778875588b17",
+  "model": "/home/devops/Development/mlxcel/models/hf/qwen3.5-0.8b",
+  "precision": "f32",
+  "device": "hip",
+  "context_capacity_override": 256,
+  "max_batch_size": 4,
+  "http_mode": "both",
+  "scope": "CLI 40-token oracle and four concurrent completions versus separate 40-token displayed CLI references",
+  "gpu_guard": "caller must hold gpu-lock on GB10 or rocm_gpu_guard on ROCm",
+  "binary_sha256": {
+    "mlxcel": "203beea481197e3f85d109511a609f05314bb9df2b4a172d7854d449a2615599",
+    "mlxcel-server": "6e79cebbbd142de138b29e998fad6ec2b5d368440b939939d48d24c592a2fe2d"
+  },
+  "environment": {
+    "MLXCEL_BACKEND": "xla",
+    "MLXCEL_XLA_DEVICE": "hip",
+    "MLXCEL_XLA_PRECISION": "f32",
+    "MLXCEL_XLA_CONTEXT_CAPACITY": "256",
+    "MLXCEL_CACHE_DIR": "/tmp/3353-server-evidence/cache"
+  }
+}

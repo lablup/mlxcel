@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use super::{
-    build_chat_messages, build_raw_json_messages, history_boundary_render_attempts_for_test,
+    build_chat_messages, build_chat_messages_with_thinking, build_raw_json_messages,
+    build_raw_json_messages_with_thinking, history_boundary_render_attempts_for_test,
     prepare_chat_request, prepare_chat_request_with_cache, request_has_effective_input,
     reset_history_boundary_render_attempts_for_test, template_content,
 };
@@ -152,6 +153,53 @@ fn mixed_audio_messages_preserve_global_media_order_across_turns() {
         raw[2]["content"],
         "<|mlxcel_ordered_image_1|>u2-middle<|mlxcel_ordered_audio_2|>u2-after"
     );
+}
+
+#[test]
+fn keeps_typed_media_content_leaves_the_audio_part_for_the_template() {
+    // LFM3-Omni's template renders `type == "audio"` itself (issue #3216), so
+    // the raw message must carry the typed part. The sentinel-flattened form
+    // is kept as the default for the families that materialize the ordinals.
+    let request = request_with_messages(vec![Message {
+        role: Role::User,
+        content: MessageContent::Parts(vec![
+            ContentPart::Text {
+                text: "transcribe".to_string(),
+            },
+            ContentPart::InputAudio {
+                input_audio: InputAudio {
+                    data: "audio-a".to_string(),
+                    format: "wav".to_string(),
+                },
+            },
+        ]),
+        name: None,
+        tool_call_id: None,
+        reasoning: None,
+        tool_calls: None,
+    }]);
+
+    let typed = build_raw_json_messages_with_thinking(&request, true, None, true);
+    assert_eq!(
+        typed[0]["content"],
+        serde_json::json!([
+            {"type": "text", "text": "transcribe"},
+            {"type": "audio"},
+        ])
+    );
+
+    let flattened = build_raw_json_messages_with_thinking(&request, true, None, false);
+    assert_eq!(
+        flattened[0]["content"],
+        "transcribe<|mlxcel_ordered_audio_1|>"
+    );
+
+    // The fallback typed-message path honours the same switch: with typed
+    // content kept, the audio position survives as a typed part in the raw
+    // form, and the flattened `ChatMessage` string is only used when the raw
+    // render fails.
+    let typed_messages = build_chat_messages_with_thinking(&request, true, None, true);
+    assert_eq!(typed_messages.len(), 1);
 }
 
 #[tokio::test]

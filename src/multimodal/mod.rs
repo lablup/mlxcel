@@ -39,6 +39,7 @@
 //! - `video`: generic VLM video frame extraction and FPS sampling
 
 pub mod batched_dispatch;
+pub mod deepseek_v41_prompt;
 pub mod deepseek_vl2_prompt;
 pub mod deepseekocr_prompt;
 pub mod falcon_ocr_prompt;
@@ -54,6 +55,7 @@ pub mod internvl_prompt;
 pub mod kimi_k3_prompt;
 pub mod kimi_vl_prompt;
 pub mod lfm2_vl_prompt;
+pub mod lfm3_vl_prompt;
 pub mod llmjp_vl_prompt;
 pub mod locateanything_prompt;
 pub(crate) mod minicpm_ocr_prompt;

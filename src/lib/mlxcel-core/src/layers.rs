@@ -748,7 +748,7 @@ pub fn rms_norm_round_once(x: &MlxArray, weight: &MlxArray, eps: f32) -> UniqueP
 
 /// Gemma-style RMS Normalization layer with (1 + weight) pattern
 /// Gemma-style RMS normalization with (1 + weight) adjustment.
-/// Used by: Gemma, Gemma2, Gemma3, Gemma3n
+/// Used by: Gemma, Gemma2, Gemma3, Gemma3n, Gear
 pub struct GemmaRMSNorm {
     pub weight: UniquePtr<MlxArray>,
     /// Pre-computed (1 + weight) to avoid per-forward allocation
@@ -2129,7 +2129,8 @@ pub fn validate_one_bit_layout(
 ///          declared mode only to refuse anything its affine-only loaders would
 ///          silently reinterpret),
 ///          `QuantizationArgs::get_mode` in `models/config.rs`,
-///          the DeepSeekV4 config and Gemma4's `validate_quantization_scheme`.
+///          the DeepSeekV4 config, the DeepSeekV41 config and Gemma4's
+///          `validate_quantization_scheme`.
 pub fn validate_quantization_mode(mode: &str) -> Result<(), String> {
     if SUPPORTED_QUANTIZATION_MODES.contains(&mode) {
         return Ok(());

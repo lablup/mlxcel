@@ -66,6 +66,7 @@ pub(crate) const VLM_VISION_WEIGHT_PREFIXES: &[&str] = &[
     "model.visual.",
     "model.vision_tower.",
     "visual.",
+    "vision.",
     "vision_model.",
 ];
 
@@ -725,6 +726,8 @@ pub fn model_type_has_native_video(model_type: ModelType) -> bool {
             | ModelType::InklingVLM
             | ModelType::KimiVL
             | ModelType::KimiK25
+            | ModelType::Lfm3VL
+            | ModelType::Lfm3Omni
             | ModelType::Qwen2VL
             | ModelType::Qwen25VL
             | ModelType::Qwen3VL
@@ -952,6 +955,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "qwen3_5_moe_text" => Ok(ModelType::Qwen35Moe),
         "qwen2_moe" => Ok(ModelType::Qwen2Moe),
         "gemma" => Ok(ModelType::Gemma),
+        "gear" => Ok(ModelType::Gear),
         "gemma2" => Ok(ModelType::Gemma2),
         "gemma3" | "gemma3_text" => detect_text_or_vlm_by_weights(
             v,
@@ -1026,6 +1030,18 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "deepseek_v32" | "deepseek_v3.2" => Ok(ModelType::DeepSeekV32),
         "hy_v4" => Ok(ModelType::HyV4),
         "deepseek_v4" => Ok(ModelType::DeepSeekV4),
+        // DeepSeek-V4.1. The top-level VLM config nests the text decoder under
+        // `text_config`; the text-only export names it `deepseek_v41_text`.
+        // A `deepseek_v41` config with `vision_config` and shipped `vision.*`
+        // tensors routes to the VLM, and any other to the text decoder (#2389).
+        "deepseek_v41" => detect_text_or_vlm_by_weights(
+            v,
+            model_path,
+            probes,
+            ModelType::DeepSeekV41,
+            ModelType::DeepSeekV41VLM,
+        ),
+        "deepseek_v41_text" => Ok(ModelType::DeepSeekV41),
         "xing4_0" => Ok(ModelType::Xing40),
         "dots1" => Ok(ModelType::Dots1),
         "cohere" => Ok(ModelType::Cohere),
@@ -1117,6 +1133,17 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "falcon_h1" => Ok(ModelType::FalconH1),
         "lfm2" => Ok(ModelType::Lfm2),
         "lfm3" => Ok(ModelType::Lfm3),
+        // `lfm3_vl` is the LFM3-VL generator. `LiquidAI/d1-2B` shares the
+        // model type but declares a `D1Model` architecture; the generation
+        // loader refuses it before reading weights (issue #3218 owns the
+        // decision path).
+        "lfm3_vl" | "lfm3-vl" => Ok(ModelType::Lfm3VL),
+        "lfm3_audio" => Ok(ModelType::Lfm3Audio),
+        // `lfm3_omni` is the image/video/audio-in, text/speech-out generator.
+        // `LiquidAI/d1-Omni-2B` shares the model type but declares a `D1Model`
+        // architecture; the generation loader refuses it (issue #3218 owns the
+        // decision path).
+        "lfm3_omni" => Ok(ModelType::Lfm3Omni),
         "lfm2_vl" | "lfm2-vl" => Ok(ModelType::Lfm2VL),
         "lfm2_moe" => Ok(ModelType::Lfm2Moe),
         // A directory holding only the native `mtp.safetensors` head (no

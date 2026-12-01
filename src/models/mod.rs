@@ -186,6 +186,7 @@ pub mod deepseek_v2;
 pub mod deepseek_v3;
 pub mod deepseek_v32;
 pub mod deepseek_v4;
+pub mod deepseek_v41;
 /// Dense Qwen3 and Llama as DSpark speculative-decoding targets (issue #3261).
 pub mod dense_speculative;
 pub mod diffusion_gemma;
@@ -208,6 +209,7 @@ pub mod flint;
 mod flint_config;
 mod flint_sanitize;
 pub mod florence2;
+pub mod gear;
 pub mod gemma;
 pub mod gemma2;
 pub mod gemma3;
@@ -261,6 +263,8 @@ pub mod laguna_speculative;
 pub mod lfm2;
 pub mod lfm2_embedding;
 pub mod lfm3;
+pub mod lfm3_audio;
+pub mod lfm3_omni;
 pub mod lille_130m;
 pub mod limite;
 pub(crate) mod limite_layers;
@@ -407,6 +411,7 @@ pub use deepseek_v4::DeepSeekV4Model;
 pub use deepseek_v32::DeepSeekV32Model;
 pub use deepseek_v32::hy_v4;
 pub use deepseek_v32::hy_v4::HyV4Model;
+pub use deepseek_v41::DeepSeekV41Model;
 pub(crate) use detection::is_longcat_sparse_architecture;
 pub(crate) use detection::is_sequence_classification_architecture;
 pub(crate) use detection::vlm_has_vision;
@@ -434,6 +439,7 @@ pub use florence2::{
     Florence2RunOutput, Florence2SeqCache, Florence2Task, Florence2TaskResult, Florence2TextConfig,
     Florence2TextModel, Florence2VisionConfig, Florence2VlmModel, florence2_loc_token_id,
 };
+pub use gear::GearModel;
 pub use gemma::GemmaModel;
 pub use gemma2::Gemma2Model;
 pub use gemma3::{Gemma3Model, Gemma3Wrapper};
@@ -469,6 +475,8 @@ pub use kolibri1::Kolibri1Model;
 pub use laguna::{LagunaModel, LagunaWrapper};
 pub use lfm2::Lfm2Model;
 pub use lfm3::Lfm3Model;
+pub use lfm3_audio::{Lfm3AudioConfig, Lfm3AudioModel};
+pub use lfm3_omni::{Lfm3OmniConfig, Lfm3OmniModel};
 pub use lille_130m::Lille130mModel;
 pub use limite::{LimiteModel, LimiteWrapper};
 pub use llada2_moe::Llada2MoeModel;
@@ -710,6 +718,10 @@ pub enum ModelType {
     HyV4,
     /// DeepSeek-V4 (HyperConnections, pooled-KV compression, HiSA, hash-routed MoE).
     DeepSeekV4,
+    /// DeepSeek-V4.1 (non-overlapping compressor, decoupled indexer, engram).
+    DeepSeekV41,
+    /// DeepSeek-V4.1 with the vision tower (ViT + space-to-depth Aligner).
+    DeepSeekV41VLM,
     /// Xing4.0 (DeepSeek-V3 MLA + MoE inside a manifold hyper-connection stream).
     Xing40,
     /// rednote dots.llm1 (DeepSeek-V3-style MoE without MLA).
@@ -840,8 +852,17 @@ pub enum ModelType {
     // Liquid Foundation Models (short-conv + attention hybrid)
     Lfm2,
     Lfm3,
+    Lfm3VL, // LFM3-VL (lfm3_vl): LFM3 text backbone + conv/attention vision tower
+    /// LFM3-Audio: LFM3 backbone + log-mel encoder + MaskGIT depth decoder.
+    Lfm3Audio,
+    /// LFM3-Omni: LFM3-Audio plus the LFM3-VL vision tower and projector.
+    Lfm3Omni,
     Lfm2Moe,
     Lfm2VL, // LFM2-VL (lfm2_vl): packed-patch SigLIP2 ViT + LFM2 hybrid text
+
+    /// Gear (`gear`): Gemma-style decoder mixing full attention, sliding
+    /// attention and a gated short-convolution mixer.
+    Gear,
 
     // Thinking Machines Inkling text and HMLP vision-language model
     Inkling,
@@ -965,6 +986,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::DeepSeekOcr2VLM,
     ModelType::UnlimitedOcrVLM,
     ModelType::DeepSeekVL2,
+    ModelType::DeepSeekV41VLM,
     ModelType::LlavaBunnyVLM,
     ModelType::FastVLM,
     ModelType::Ernie45MoeVLM,
@@ -1036,6 +1058,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::DeepSeekV32,
     ModelType::HyV4,
     ModelType::DeepSeekV4,
+    ModelType::DeepSeekV41,
     ModelType::Xing40,
     ModelType::Dots1,
     // Cohere family
@@ -1120,8 +1143,13 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     // Liquid Foundation Models
     ModelType::Lfm2,
     ModelType::Lfm3,
+    ModelType::Lfm3VL,
+    ModelType::Lfm3Audio,
+    ModelType::Lfm3Omni,
     ModelType::Lfm2Moe,
     ModelType::Lfm2VL,
+    // Gear (conv mixer + sliding/full attention hybrid)
+    ModelType::Gear,
     ModelType::Inkling,
     ModelType::InklingVLM,
     ModelType::Inkling2VLM,
@@ -1297,6 +1325,8 @@ impl ModelType {
             ModelType::DeepSeekV32 => ("DeepSeek v3.2", "DeepSeek"),
             ModelType::HyV4 => ("Hy4", "Tencent"),
             ModelType::DeepSeekV4 => ("DeepSeek v4", "DeepSeek"),
+            ModelType::DeepSeekV41 => ("DeepSeek v4.1", "DeepSeek"),
+            ModelType::DeepSeekV41VLM => ("DeepSeek-V4.1 VLM", "DeepSeek VLM"),
             ModelType::Xing40 => (
                 "Xing4.0 (DeepSeek-V3 MoE, hyper-connection stream)",
                 "DeepSeek",
@@ -1425,7 +1455,20 @@ impl ModelType {
                 "LFM3 (gated full/sliding attention and short conv)",
                 "Liquid",
             ),
+            ModelType::Lfm3VL => (
+                "LFM3-VL (linear patchifier + conv/attention vision tower, LFM3 text)",
+                "Liquid",
+            ),
+            ModelType::Lfm3Audio => (
+                "LFM3-Audio (log-mel encoder + MaskGIT depth decoder + Liquid codec)",
+                "Liquid",
+            ),
+            ModelType::Lfm3Omni => (
+                "LFM3-Omni (LFM3-VL vision tower + LFM3-Audio speech in, text or speech out)",
+                "Liquid",
+            ),
             ModelType::Lfm2Moe => ("LFM2-MoE (sigmoid-gated experts)", "Liquid"),
+            ModelType::Gear => ("Gear (conv mixer + sliding/full attention hybrid)", "Gear"),
             ModelType::Lfm2VL => ("LFM2-VL (packed-patch ViT + LFM2 hybrid text)", "Liquid"),
             ModelType::Inkling => (
                 "Inkling (relative-bias attention + shared-expert MoE)",
@@ -1792,6 +1835,8 @@ mod metadata_tests {
             DeepSeekV32,
             HyV4,
             DeepSeekV4,
+            DeepSeekV41,
+            DeepSeekV41VLM,
             Xing40,
             Dots1,
             Cohere,
@@ -1863,8 +1908,12 @@ mod metadata_tests {
             FalconH1,
             Lfm2,
             Lfm3,
+            Lfm3VL,
+            Lfm3Audio,
+            Lfm3Omni,
             Lfm2Moe,
             Lfm2VL,
+            Gear,
             Inkling,
             InklingVLM,
             Inkling2VLM,
@@ -1987,6 +2036,9 @@ mod metadata_tests {
 #[cfg(test)]
 #[path = "detection_tests.rs"]
 mod detection_tests;
+#[cfg(test)]
+#[path = "gear_tests.rs"]
+mod gear_tests;
 #[cfg(test)]
 #[path = "inkling_detection_tests.rs"]
 mod inkling_detection_tests;

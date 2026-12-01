@@ -40,6 +40,18 @@ pub enum MixerKind {
     /// PLaMo 2's Mamba block: an offset-normed [`SsmKind::Plamo2`] mixer with a
     /// post-mixer norm, then the block's own SwiGLU MLP (issue #3347).
     Plamo2Mamba,
+    /// RWKV7's attention-free time mix: a WKV7 matrix-valued delta rule plus the
+    /// block's own token-shifted relu^2 channel mix (issue #3355).
+    Rwkv7,
+    /// RecurrentGemma's RG-LRU diagonal recurrence (`N = 1`, issue #3356).
+    RgLru,
+    /// A Qwen3-Next / Qwen3.5 GatedDeltaNet layer: a short causal conv, the
+    /// gated delta-rule recurrence ([`DeltaConfig`](super::delta::DeltaConfig)),
+    /// and a gated RMSNorm, followed by a dense or MoE FFN (issue #3353).
+    GatedDelta,
+    /// Kimi-Linear's KDA mixer: the per-channel gated delta rule with its
+    /// short conv and output gate (issue #3354).
+    Kda,
     /// A feed-forward-only block (no token mixer or persistent state).
     None,
 }
@@ -50,7 +62,14 @@ impl MixerKind {
     pub fn is_recurrent(self) -> bool {
         matches!(
             self,
-            Self::Mamba2 | Self::Mamba1 | Self::ParallelMamba2Attention | Self::Plamo2Mamba
+            Self::Mamba2
+                | Self::Mamba1
+                | Self::ParallelMamba2Attention
+                | Self::Plamo2Mamba
+                | Self::Rwkv7
+                | Self::RgLru
+                | Self::GatedDelta
+                | Self::Kda
         )
     }
 
@@ -69,6 +88,10 @@ impl MixerKind {
             MixerKind::Mamba1 => "mamba",
             MixerKind::ParallelMamba2Attention => "falcon_h1",
             MixerKind::Plamo2Mamba => "plamo2",
+            MixerKind::Rwkv7 => "rwkv7",
+            MixerKind::RgLru => "recurrent_gemma",
+            MixerKind::GatedDelta => "qwen3_next",
+            MixerKind::Kda => "kimi_linear",
             MixerKind::None => "ffn",
         }
     }
@@ -110,7 +133,19 @@ impl Config {
             WeightScheme::Plamo2 => li < self.n_layers,
             // Every Jamba block, attention or Mamba1, ends in a dense or MoE FFN.
             WeightScheme::Jamba => li < self.n_layers,
-            _ => self.layer_mixer(li).has_attention(),
+            // Every RWKV7 block ends in its token-shifted channel mix.
+            WeightScheme::Rwkv7 => li < self.n_layers,
+            // Every RecurrentGemma block, RG-LRU or attention, ends in its MLP.
+            WeightScheme::RecurrentGemma => li < self.n_layers,
+            // Every Qwen3-Next / Qwen3.5 block, delta or attention, ends in a
+            // dense or MoE FFN.
+            WeightScheme::Qwen35 => li < self.n_layers,
+            // Every Kimi-Linear block, KDA or MLA, ends in a dense or MoE FFN.
+            WeightScheme::KimiLinear => li < self.n_layers,
+            _ => {
+                self.layer_mixer(li).has_attention()
+                    || self.layer_mixer(li) == MixerKind::GatedDelta
+            }
         }
     }
 
@@ -184,9 +219,83 @@ impl Config {
     /// The threaded state tensors, in graph-argument order. Empty for every
     /// attention-only config. Mamba2 uses `ssm_h [L_ssm,H,P,N]`; Mamba1 uses
     /// `[L_ssm,D,N]`. Both then carry `ssm_conv [L_ssm,K-1,conv_dim]` in f32.
+    /// RWKV7 threads `wkv_s [L,H,hd,hd]`, then the time-mix and channel-mix
+    /// token shifts `shift_attn [L,hidden]` and `shift_ffn [L,hidden]`.
     #[must_use]
     pub fn state_tensors(&self) -> Vec<StateTensorSpec> {
         let layers = self.recurrent_layer_count();
+        if let Some(r) = self.rwkv7.as_ref().filter(|_| layers > 0) {
+            return vec![
+                StateTensorSpec {
+                    name: "wkv_s",
+                    dims: vec![layers, r.n_heads, r.head_dim, r.head_dim],
+                    elem: StateElem::F32,
+                },
+                StateTensorSpec {
+                    name: "shift_attn",
+                    dims: vec![layers, self.hidden],
+                    elem: StateElem::F32,
+                },
+                StateTensorSpec {
+                    name: "shift_ffn",
+                    dims: vec![layers, self.hidden],
+                    elem: StateElem::F32,
+                },
+            ];
+        }
+        if layers == 0 {
+            return Vec::new();
+        }
+        // A delta-rule hybrid (Qwen3-Next / Qwen3.5 GatedDeltaNet and Kimi-Linear
+        // KDA, issues #3353/#3354) threads the delta-rule state
+        // `[L, Hv, Dk, Dv]` first, then its short-conv tail `[L, K-1, conv_dim]`.
+        // The two are independent per layer, so the order is fixed here and
+        // mirrored by `RecurrentLayers`; `state_dims`/`conv_state_dims` branch on
+        // the gate so the scalar (Qwen3) and per-channel (Kimi) layouts both
+        // match.
+        if let Some(delta) = &self.delta {
+            return vec![
+                StateTensorSpec {
+                    name: "delta_s",
+                    dims: {
+                        let mut dims = vec![layers];
+                        dims.extend(delta.state_dims());
+                        dims
+                    },
+                    elem: StateElem::F32,
+                },
+                StateTensorSpec {
+                    name: "delta_conv",
+                    dims: {
+                        let mut dims = vec![layers];
+                        dims.extend(delta.conv_state_dims());
+                        dims
+                    },
+                    elem: StateElem::F32,
+                },
+            ];
+        }
+        // RecurrentGemma's RG-LRU is a diagonal recurrence (`N = 1`) over
+        // `lru_width` channels plus the `conv1d_width - 1` pre-conv tail
+        // (issue #3356).
+        if let Some(rg) = &self.rglru {
+            return if layers == 0 {
+                Vec::new()
+            } else {
+                vec![
+                    StateTensorSpec {
+                        name: "rglru_h",
+                        dims: vec![layers, rg.lru_width, 1],
+                        elem: StateElem::F32,
+                    },
+                    StateTensorSpec {
+                        name: "rglru_conv",
+                        dims: vec![layers, rg.conv_kernel - 1, rg.lru_width],
+                        elem: StateElem::F32,
+                    },
+                ]
+            };
+        }
         match &self.ssm {
             Some(ssm) if layers > 0 => {
                 let h_dims = match ssm.kind {

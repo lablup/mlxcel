@@ -16,6 +16,7 @@
 //!
 //! Provides the VisionEncoder trait and encoder implementations.
 
+pub mod deepseek_v41;
 pub mod deepseek_vl2;
 pub mod deepseekocr_clip;
 pub mod deepseekocr_qwen2;
@@ -42,6 +43,7 @@ pub mod internvl;
 pub mod jina_vlm;
 pub mod kimi_vl;
 pub mod lfm2_vl;
+pub mod lfm3_vl;
 pub mod llama4;
 pub mod mage_vl;
 pub mod mage_vl_rope;

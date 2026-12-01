@@ -123,6 +123,18 @@ inverse-depth, depth, focal-length and field-of-view values are outputs that
 mlx-vlm computed with those checkpoints, on crops of the DAVIS frames already
 committed for Video Depth Anything.
 
+LFM3-Audio (mlx-vlm, LiquidAI)
+--------------------------------
+
+The LFM3-Audio port in src/audio/lfm3_audio/ is translated from mlx-vlm's
+mlx_vlm/models/lfm3_audio (Blaizzy/mlx-vlm), covered by the MIT notice in the
+mlx-lm, mlx-vlm, and mlx-audio section above. mlx-vlm in turn adapts the
+Apache-2.0 reference implementation shipped with the LFM3-Audio checkpoint,
+Copyright (c) 2026 Liquid AI, Inc. No reference source file is copied or
+redistributed here. The checkpoint weights (LiquidAI/LFM3-Audio-2B and its MLX
+conversions) are licensed separately; no model weights are part of this
+repository.
+
 Inkling 2 Mini Metal kernels (mlx-vlm, mlx-dspark, MLX)
 -------------------------------------------------------
 
@@ -811,3 +823,29 @@ The LFM3 text backbone in src/models/lfm3.rs derives from mlx-vlm
 module, adapted from the LFM3 checkpoint reference implementation,
 Copyright 2026 The HuggingFace Team, licensed under the Apache License,
 Version 2.0 (mlx_vlm/models/lfm3/LICENSE).
+
+LFM3-VL
+-------
+
+The LFM3-VL vision tower, projector and image/video processor in
+src/vision/encoders/lfm3_vl.rs, src/vision/connectors/lfm3_vl.rs and
+src/vision/processors/lfm3_vl.rs derive from mlx-vlm
+(https://github.com/Blaizzy/mlx-vlm, MIT project license) and its
+lfm3_vl module (mlx_vlm/models/lfm3_vl), adapted from the LFM3-VL
+checkpoint reference implementation, Copyright 2026 The HuggingFace
+Team, licensed under the Apache License, Version 2.0
+(mlx_vlm/models/lfm3/LICENSE).
+
+LFM3-Omni
+---------
+
+The LFM3-Omni composition in src/models/lfm3_omni.rs,
+src/loading/vlm_lfm3_omni.rs and src/vision/processors/lfm3_omni.rs derives
+from mlx-vlm (https://github.com/Blaizzy/mlx-vlm, MIT project license) and its
+lfm3_omni module (mlx_vlm/models/lfm3_omni), adapted from the LFM3-Omni
+checkpoint reference implementation, Copyright 2026 The HuggingFace Team,
+licensed under the Apache License, Version 2.0
+(mlx_vlm/models/lfm3/LICENSE). It composes the already-attributed LFM3,
+LFM3-VL and LFM3-Audio ports; no new neural module is translated. The
+checkpoint weights (LiquidAI/LFM3-Omni-2B and its MLX conversions) are
+licensed separately; no model weights are part of this repository.

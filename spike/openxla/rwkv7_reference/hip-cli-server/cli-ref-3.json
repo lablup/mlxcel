@@ -1,0 +1,42 @@
+{
+  "command": [
+    "/home/devops/Development/xla-wt/issue-3355/target/release/mlxcel",
+    "generate",
+    "-m",
+    "/home/devops/Development/mlxcel/models/hf/rwkv7-0.1b",
+    "-p",
+    "The capital of Italy is",
+    "-n",
+    "40",
+    "--temp",
+    "0",
+    "--no-chat-template"
+  ],
+  "exit_code": 0,
+  "start_time": 1796114021.4776492,
+  "end_time": 1796114022.6965437,
+  "prompt": "The capital of Italy is",
+  "budget": 40,
+  "prompt_ids": [
+    510,
+    5347,
+    273,
+    9972,
+    310
+  ],
+  "token_ids": [
+    20800,
+    42849,
+    23786,
+    42926,
+    54454,
+    61179,
+    6844,
+    58154,
+    4811,
+    49265
+  ],
+  "text": "gement Consortiumlessness,#)\" regions dab",
+  "unfiltered_token_decode": "gement Consortiumlessness,#)\" regions dab",
+  "display_matches_token_decode": true
+}
