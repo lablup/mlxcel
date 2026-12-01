@@ -1,0 +1,28 @@
+{
+  "op": "iree_linalg_ext.scatter",
+  "modules": {
+    "decode-c256": {
+      "dump_files": 71,
+      "scatter_files": 0,
+      "scatter_paths": []
+    },
+    "decode_ragged_logits_b4-c256": {
+      "dump_files": 154,
+      "scatter_files": 0,
+      "scatter_paths": []
+    },
+    "prefill-c256": {
+      "dump_files": 209,
+      "scatter_files": 0,
+      "scatter_paths": []
+    },
+    "prefill_logits-c256": {
+      "dump_files": 208,
+      "scatter_files": 0,
+      "scatter_paths": []
+    }
+  },
+  "total_dump_files": 642,
+  "total_scatter_files": 0,
+  "pass": true
+}

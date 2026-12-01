@@ -1,0 +1,60 @@
+{
+  "health": {
+    "status": "ok"
+  },
+  "models": {
+    "models": [
+      {
+        "name": "qwen3.5-0.8b",
+        "model": "qwen3.5-0.8b",
+        "modified_at": "",
+        "size": "",
+        "digest": "",
+        "type": "model",
+        "description": "",
+        "tags": [
+          ""
+        ],
+        "capabilities": [
+          "completion",
+          "multimodal"
+        ],
+        "parameters": "",
+        "details": {
+          "parent_model": "",
+          "format": "safetensors",
+          "family": "",
+          "families": [
+            ""
+          ],
+          "parameter_size": "",
+          "quantization_level": ""
+        }
+      }
+    ],
+    "object": "list",
+    "data": [
+      {
+        "id": "qwen3.5-0.8b",
+        "aliases": [],
+        "tags": [],
+        "object": "model",
+        "created": 1796125805,
+        "owned_by": "llamacpp",
+        "meta": {
+          "vocab_type": 2,
+          "n_vocab": 0,
+          "n_ctx": 512,
+          "n_ctx_train": 0,
+          "n_embd": 0,
+          "n_params": 873438784,
+          "size": 1746942600,
+          "ftype": "MLX F16"
+        },
+        "capabilities": [
+          "completion"
+        ]
+      }
+    ]
+  }
+}

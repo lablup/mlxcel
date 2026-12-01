@@ -1,0 +1,68 @@
+== kda decode b3
+[xla_ssm_probe] kernel=delta device=cuda gate=per_channel rows=3 compile=0.84s run=0.018s -> /home/inureyes/Development/mlxcel/spike/openxla/cuda_phase4_reference/delta-kimi/kda-decode-cuda
+{
+  "gate": "per_channel",
+  "mode": "decode",
+  "rows": 3,
+  "real_len": 1,
+  "tolerance": 5e-05,
+  "references": {
+    "naive-recurrent": {
+      "o_max_abs": 5.960464477539063e-08,
+      "s_max_abs": 1.7881393432617188e-07
+    }
+  },
+  "worst_max_abs": 1.7881393432617188e-07,
+  "pass": true
+}
+== kda prefill 256/200
+[xla_ssm_probe] kernel=delta device=cuda gate=per_channel rows=256 compile=5.48s run=0.010s -> /home/inureyes/Development/mlxcel/spike/openxla/cuda_phase4_reference/delta-kimi/kda-prefill-cuda
+{
+  "gate": "per_channel",
+  "mode": "prefill",
+  "rows": 256,
+  "real_len": 200,
+  "tolerance": 5e-05,
+  "references": {
+    "naive-recurrent": {
+      "o_max_abs": 1.7881393432617188e-07,
+      "s_max_abs": 3.5762786865234375e-07
+    }
+  },
+  "worst_max_abs": 3.5762786865234375e-07,
+  "pass": true
+}
+== kimi_prod decode b3
+[xla_ssm_probe] kernel=delta device=cuda gate=per_channel rows=3 compile=1.16s run=0.030s -> /home/inureyes/Development/mlxcel/spike/openxla/cuda_phase4_reference/delta-kimi/kimi_prod-decode-cuda
+{
+  "gate": "per_channel",
+  "mode": "decode",
+  "rows": 3,
+  "real_len": 1,
+  "tolerance": 5e-05,
+  "references": {
+    "naive-recurrent": {
+      "o_max_abs": 7.450580596923828e-09,
+      "s_max_abs": 1.1920928955078125e-07
+    }
+  },
+  "worst_max_abs": 1.1920928955078125e-07,
+  "pass": true
+}
+== kimi_prod prefill 256/200
+[xla_ssm_probe] kernel=delta device=cuda gate=per_channel rows=256 compile=6.87s run=0.094s -> /home/inureyes/Development/mlxcel/spike/openxla/cuda_phase4_reference/delta-kimi/kimi_prod-prefill-cuda
+{
+  "gate": "per_channel",
+  "mode": "prefill",
+  "rows": 256,
+  "real_len": 200,
+  "tolerance": 5e-05,
+  "references": {
+    "naive-recurrent": {
+      "o_max_abs": 3.3527612686157227e-08,
+      "s_max_abs": 2.8312206268310547e-07
+    }
+  },
+  "worst_max_abs": 2.8312206268310547e-07,
+  "pass": true
+}

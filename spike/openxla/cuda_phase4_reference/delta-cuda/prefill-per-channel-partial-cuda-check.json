@@ -1,0 +1,15 @@
+{
+  "gate": "per_channel",
+  "mode": "prefill",
+  "rows": 256,
+  "real_len": 100,
+  "tolerance": 5e-05,
+  "references": {
+    "naive-recurrent": {
+      "o_max_abs": 2.5331974029541016e-07,
+      "s_max_abs": 4.172325134277344e-07
+    }
+  },
+  "worst_max_abs": 4.172325134277344e-07,
+  "pass": true
+}
