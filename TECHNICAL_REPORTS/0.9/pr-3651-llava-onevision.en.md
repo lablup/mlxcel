@@ -19,3 +19,9 @@ The existing LLaVA loader could construct the component models, but OneVision re
 ## Reference measurement
 
 With the real 0.5B OV checkpoint, mlx-vlm 0.8.1 processed a 1536×1152 image as 13 tiles and produced 7,309 image rows. Its teacher-forced trace covered 32 positions, nine with a top-two logit gap of at least 2. Disabling only feature downsampling produced 9,558 rows and failed the placeholder count check. Disabling both packing and prompt downsampling changed the prompt length from 7,321 to 9,570 tokens.
+
+## Runtime verification
+
+The ROCm CLI and HTTP server both described a single image, identified the two different subjects in a pair of images (including the sign reading “The Golden Crust Bakery”), and described a sampled three-frame video. The Rust and mlx-vlm runs produced identical expanded prompt IDs and agreed on all 32 teacher-forced top tokens, including nine decided positions. The focused suite passed all 31 tests, including a separate run of the opt-in LLaVA 1.5 7B checkpoint test. The real-checkpoint run used the 0.5B OV model.
+
+On a 2304×2304 image containing seven rows of five-digit groups in 13 px DejaVu Sans Mono, the processor selected 37 tiles. With default downsampling the Rust trace matched the mlx-vlm expanded prompt and disagreed on 1/125 top tokens and 0/15 decided positions. Raising the cap to 100 patches disabled downsampling, increased the prompt length from 7,394 to 27,158, and produced 67/125 disagreements including 2/15 decided positions. Both Rust runs used the same weights, image, transcription prompt and teacher-forced targets.
