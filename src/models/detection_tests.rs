@@ -1723,6 +1723,17 @@ const LOGIT_SCORE_MODULES: &str = r#"[
 ]"#;
 
 #[test]
+fn mistral_contrastive_detects_from_model_type_alone() {
+    let family = detect_layout(
+        "mistral_contrastive",
+        &json!({"model_type": "mistral_contrastive"}),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(family, ModelType::MistralContrastive);
+}
+
+#[test]
 fn encoder_only_model_types_detect_as_embedding_without_pooling_files() {
     let cases = [
         ("bert", "BertForMaskedLM", ModelType::Bert),

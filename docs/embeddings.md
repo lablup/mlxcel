@@ -90,6 +90,7 @@ The resolved family is keyed on `model_type`:
 | `gemma3_text`, `gemma3` | `Gemma3Embedding` |
 | `embedding_gemma2`, `embedding_gemma2_text` | `EmbeddingGemma2` |
 | `qwen3` | `Qwen3Embedding` |
+| `mistral_contrastive` | `MistralContrastive` |
 | `qwen3_vl` | `Qwen3VLEmbedding` |
 | `lfm2` | `Lfm2Embedding` |
 | `ministral3` | `Ministral3Embedding` |

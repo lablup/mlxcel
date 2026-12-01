@@ -916,6 +916,7 @@ impl ModelType {
             ModelType::Gemma3Embedding => "gemma3_embedding",
             ModelType::EmbeddingGemma2 => "embedding_gemma2",
             ModelType::Qwen3Embedding => "qwen3_embedding",
+            ModelType::MistralContrastive => "mistral_contrastive",
             ModelType::Qwen3VLEmbedding => "qwen3_vl_embedding",
             ModelType::Lfm2Embedding => "lfm2_embedding",
             ModelType::Ministral3Embedding => "ministral3_embedding",
@@ -936,6 +937,7 @@ impl ModelType {
             | ModelType::Gemma3Embedding
             | ModelType::EmbeddingGemma2
             | ModelType::Qwen3Embedding
+            | ModelType::MistralContrastive
             | ModelType::Qwen3VLEmbedding
             | ModelType::Lfm2Embedding
             | ModelType::Ministral3Embedding
@@ -960,6 +962,7 @@ impl ModelType {
             | ModelType::Gemma3Embedding
             | ModelType::EmbeddingGemma2
             | ModelType::Qwen3Embedding
+            | ModelType::MistralContrastive
             | ModelType::Qwen3VLEmbedding
             | ModelType::Lfm2Embedding
             | ModelType::Ministral3Embedding
@@ -1031,6 +1034,7 @@ impl ModelType {
             | ModelType::Gemma3Embedding
             | ModelType::EmbeddingGemma2
             | ModelType::Qwen3Embedding
+            | ModelType::MistralContrastive
             | ModelType::Qwen3VLEmbedding
             | ModelType::Lfm2Embedding
             | ModelType::Ministral3Embedding
@@ -1402,6 +1406,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Gemma3Embedding => &["gemma3_text", "gemma3"],
         ModelType::EmbeddingGemma2 => &["embedding_gemma2", "embedding_gemma2_text"],
         ModelType::Qwen3Embedding => &["qwen3"],
+        ModelType::MistralContrastive => &["mistral_contrastive"],
         ModelType::Qwen3VLEmbedding => &["qwen3_vl"],
         ModelType::Lfm2Embedding => &["lfm2"],
         ModelType::Ministral3Embedding => &["ministral3"],
@@ -1420,6 +1425,7 @@ fn modalities_for(model_type: ModelType) -> &'static [Modality] {
         ModelType::Lfm3Audio => TEXT_AUDIO,
         ModelType::Lfm3Omni => TEXT_IMAGE_VIDEO_AUDIO,
         ModelType::EmbeddingGemma2
+        | ModelType::MistralContrastive
         | ModelType::Qwen3VLEmbedding
         | ModelType::LlamaNemotronVLEmbedding
         | ModelType::ColIdefics3

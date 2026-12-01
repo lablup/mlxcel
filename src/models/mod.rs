@@ -291,6 +291,7 @@ pub mod minimax_m3;
 pub mod ministral3;
 pub mod ministral3_embedding;
 pub mod mistral4;
+pub mod mistral_contrastive;
 pub mod mixtral;
 pub mod mllama;
 pub mod modernbert;
@@ -948,6 +949,7 @@ pub enum ModelType {
     Gemma3Embedding,          // EmbeddingGemma (gemma3_text, bidirectional)
     EmbeddingGemma2,          // EmbeddingGemma 2 (embedding_gemma2 / embedding_gemma2_text)
     Qwen3Embedding,           // Qwen3-Embedding (qwen3 + 1_Pooling lasttoken)
+    MistralContrastive,       // Mistral Multimodal Embed (mistral_contrastive)
     Qwen3VLEmbedding,         // Qwen3-VL-Embedding (qwen3_vl)
     Lfm2Embedding,            // LFM2 bidirectional embedder (lfm2)
     Ministral3Embedding,      // Ministral3 bidirectional embedder (ministral3)
@@ -1214,6 +1216,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Gemma3Embedding,
     ModelType::EmbeddingGemma2,
     ModelType::Qwen3Embedding,
+    ModelType::MistralContrastive,
     ModelType::Qwen3VLEmbedding,
     ModelType::Lfm2Embedding,
     ModelType::Ministral3Embedding,
@@ -1550,6 +1553,7 @@ impl ModelType {
                 "Embedding",
             ),
             ModelType::Qwen3Embedding => ("Qwen3-Embedding (last-token)", "Embedding"),
+            ModelType::MistralContrastive => ("Mistral Multimodal Embed (multimodal)", "Embedding"),
             ModelType::Qwen3VLEmbedding => ("Qwen3-VL-Embedding (multimodal)", "Embedding"),
             ModelType::Lfm2Embedding => ("LFM2.5-Embedding (bidirectional LFM2)", "Embedding"),
             ModelType::Ministral3Embedding => {
@@ -1983,6 +1987,7 @@ mod metadata_tests {
             Gemma3Embedding,
             EmbeddingGemma2,
             Qwen3Embedding,
+            MistralContrastive,
             Qwen3VLEmbedding,
             Lfm2Embedding,
             Ministral3Embedding,

@@ -518,6 +518,7 @@ const ENCODER_ONLY_MODEL_TYPES: &[&str] = &[
     "siglip",
     "embedding_gemma2",
     "embedding_gemma2_text",
+    "mistral_contrastive",
 ];
 
 pub(crate) fn is_encoder_only_model_type(model_type: &str) -> bool {
@@ -643,6 +644,7 @@ pub(crate) fn embedding_variant_for_model_type(model_type: &str) -> Option<Model
         "gemma3_text" | "gemma3" => ModelType::Gemma3Embedding,
         "embedding_gemma2" | "embedding_gemma2_text" => ModelType::EmbeddingGemma2,
         "qwen3" => ModelType::Qwen3Embedding,
+        "mistral_contrastive" => ModelType::MistralContrastive,
         "qwen3_vl" => ModelType::Qwen3VLEmbedding,
         "lfm2" => ModelType::Lfm2Embedding,
         "ministral3" => ModelType::Ministral3Embedding,

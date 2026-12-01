@@ -112,6 +112,11 @@ pub trait EmbeddingModel {
         false
     }
 
+    /// EOS token required by encoders that pool at its first occurrence.
+    fn required_eos_token(&self) -> Option<u32> {
+        None
+    }
+
     /// Whether the batch must carry `token_type_ids` (BERT pairs).
     fn needs_token_type_ids(&self) -> bool {
         false

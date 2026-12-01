@@ -43,6 +43,9 @@ pub enum EmbeddingEngineError {
     /// this to `400`.
     #[error("{0}")]
     InvalidInput(String),
+    /// A row-local validation failure; the HTTP route restores its original item index.
+    #[error("input[{index}] {message}")]
+    InvalidRow { index: usize, message: String },
     /// The forward pass or a post-processing step failed.
     #[error("{0}")]
     Internal(String),
@@ -318,6 +321,15 @@ impl EmbeddingEngine {
         images: Option<&[ImageInput]>,
         post: PostOptions,
     ) -> Result<EmbedReply, EmbeddingEngineError> {
+        if images.is_none()
+            && let Some(eos) = self.loaded.model.required_eos_token()
+            && let Some(index) = rows.iter().position(|row| !row.ids.contains(&eos))
+        {
+            return Err(EmbeddingEngineError::InvalidRow {
+                index,
+                message: format!("has no EOS token (id {eos})"),
+            });
+        }
         let prompt_tokens: usize = rows.iter().map(|r| r.ids.len()).sum();
         let mut order: Vec<usize> = (0..rows.len()).collect();
         order.sort_by_key(|&i| rows[i].ids.len());

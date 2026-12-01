@@ -103,6 +103,7 @@ fn embedding_error_to_rerank(err: EmbeddingError) -> RerankError {
     match err {
         EmbeddingError::QueueFull => RerankError::QueueFull,
         EmbeddingError::Timeout => RerankError::Timeout,
+        row @ EmbeddingError::InvalidRow { .. } => RerankError::InvalidInput(row.to_string()),
         EmbeddingError::InvalidInput(message) => RerankError::InvalidInput(message),
         EmbeddingError::Internal(message) => RerankError::Internal(message),
     }
