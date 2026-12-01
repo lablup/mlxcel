@@ -129,16 +129,24 @@ fn repack(
     (mlxcel_core::view(weight, mlxcel_core::dtype::UINT32), scale)
 }
 
-fn split_o_a_groups(value: &MlxArray, o_groups: usize) -> mlxcel_core::UniquePtr<MlxArray> {
+/// Split a flattened `[o_groups * o_lora_rank, in]` plane into
+/// `[o_groups, o_lora_rank, in]`, refusing a row count the group count does
+/// not divide.
+fn split_o_a_groups(
+    value: &MlxArray,
+    o_groups: usize,
+) -> Result<mlxcel_core::UniquePtr<MlxArray>, String> {
     let shape = mlxcel_core::array_shape(value);
     let last = *shape.last().unwrap_or(&0);
     let rows = *shape.get(shape.len().saturating_sub(2)).unwrap_or(&0);
-    let per_group = if o_groups == 0 {
-        0
-    } else {
-        rows / o_groups as i32
-    };
-    mlxcel_core::reshape(value, &[o_groups as i32, per_group, last])
+    let groups =
+        i32::try_from(o_groups).map_err(|_| format!("o_groups {o_groups} does not fit in i32"))?;
+    if groups == 0 || rows <= 0 || rows % groups != 0 {
+        return Err(format!(
+            "wo_a plane with {rows} rows cannot split into {o_groups} groups"
+        ));
+    }
+    Ok(mlxcel_core::reshape(value, &[groups, rows / groups, last]))
 }
 
 /// Normalize a checkpoint weight map onto the canonical module names.
@@ -198,13 +206,13 @@ pub(crate) fn sanitize_weights(weights: &WeightMap, args: &ModelArgs) -> Result<
         // Only the native flattened `wo_a` needs the group split; an
         // already-converted `o_a_proj` plane is grouped.
         if key.ends_with(".wo_a.weight") {
-            value = split_o_a_groups(&value, args.o_groups);
+            value = split_o_a_groups(&value, args.o_groups)?;
         }
         clean.insert(canonical.clone(), value);
         if let Some(scale) = scale {
             let name = format!("{}.scales", canonical.trim_end_matches(".weight"));
             let scale = if name.ends_with(".o_a_proj.scales") {
-                split_o_a_groups(&scale, args.o_groups)
+                split_o_a_groups(&scale, args.o_groups)?
             } else {
                 scale
             };

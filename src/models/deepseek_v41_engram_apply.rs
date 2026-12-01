@@ -73,8 +73,8 @@ impl Engram {
             .position(|&id| id == layer_id)
             .ok_or_else(|| format!("layer {layer_id} is not in engram_layer_ids"))?;
         let table = match offload_dir {
-            Some(dir) => EngramTable::Offloaded(
-                OffloadedEngramTable::open(
+            Some(dir) => {
+                let table = OffloadedEngramTable::open(
                     dir,
                     &format!("{prefix}.embed"),
                     args.group_size(),
@@ -86,8 +86,16 @@ impl Engram {
                         "engram offload requested, but {} has no {prefix}.embed table",
                         dir.display()
                     )
-                })?,
-            ),
+                })?;
+                let required = layout.table_rows_needed(layer_hash_index)?;
+                if (table.rows() as u64) < required {
+                    return Err(format!(
+                        "{prefix}.embed has {} rows, but the hash layout needs {required}",
+                        table.rows()
+                    ));
+                }
+                EngramTable::Offloaded(table)
+            }
             None => EngramTable::Resident(UnifiedEmbedding::from_weights(
                 weights,
                 &format!("{prefix}.embed"),

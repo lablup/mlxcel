@@ -54,7 +54,9 @@ fn is_prime(n: i64) -> bool {
         return n == 2;
     }
     let mut i = 3;
-    while i * i <= n {
+    // `i <= n / i` instead of `i * i <= n` so an oversized config cannot
+    // overflow the loop bound.
+    while i <= n / i {
         if n % i == 0 {
             return false;
         }
@@ -118,13 +120,49 @@ impl EngramLayout {
             }
             primes.push(per_ngram);
         }
-        Ok(Some(Self {
+        let layout = Self {
             layer_ids: args.engram_layer_ids.clone(),
             primes,
             n_heads: args.engram_n_heads,
             head_dim: args.engram_head_dim,
             max_ngram_size: args.engram_max_ngram_size,
-        }))
+        };
+        // Every hashed id is `bucket offset + remainder`, and the last bucket
+        // ends at `sum(primes) - 1`, so a layer's table must hold at least
+        // `sum(primes)` rows. Validate the declared size here so a config that
+        // under-sizes the table fails at load instead of hashing out of range.
+        for (layer_pos, &declared) in args.engram_num_embeddings.iter().enumerate() {
+            let declared = u64::try_from(declared).map_err(|_| {
+                format!("engram_num_embeddings[{layer_pos}] must be non-negative, got {declared}")
+            })?;
+            let required = layout.table_rows_needed(layer_pos)?;
+            if declared < required {
+                return Err(format!(
+                    "engram_num_embeddings[{layer_pos}] is {declared}, but the hash layout needs {required} rows"
+                ));
+            }
+        }
+        Ok(Some(layout))
+    }
+
+    /// Rows a layer's hash table must hold: the hash ids run from 0 to
+    /// `sum(primes) - 1`, so the table needs `sum(primes)` rows.
+    pub(crate) fn table_rows_needed(&self, layer_index: usize) -> Result<u64, String> {
+        let layer = self
+            .primes
+            .get(layer_index)
+            .ok_or_else(|| format!("engram layer index {layer_index} is out of range"))?;
+        let mut total: u64 = 0;
+        for heads in layer {
+            for &prime in heads {
+                let prime = u64::try_from(prime)
+                    .map_err(|_| format!("engram hash prime {prime} must be positive"))?;
+                total = total
+                    .checked_add(prime)
+                    .ok_or_else(|| "engram hash table size overflows u64".to_string())?;
+            }
+        }
+        Ok(total)
     }
 }
 

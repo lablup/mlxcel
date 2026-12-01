@@ -26,13 +26,21 @@
 //!   optionally `biases`) is dequantized on the host before the rows enter
 //!   the graph.
 //!
+//! The shard is untrusted input, so [`parse_shard`] and [`row_source`]
+//! validate every field that could size an allocation, index the file, or
+//! reach a tensor constructor: the header length must fit the file, every
+//! shape entry must be a positive integer that fits in `i32`, the tensor's
+//! `data_offsets` must match its declared byte extent and stay inside the
+//! file, and all offset math is checked. A malformed shard returns an error at
+//! open instead of panicking or reading past a tensor or the file.
+//!
 //! The loader is a separate module from [`super::engram`] so the row I/O and
 //! the hash math can be tested apart. The resident path stays available (the
 //! model builder picks it unless `MLXCEL_ENGRAM_OFFLOAD` is set).
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use mlxcel_core::{MlxArray, UniquePtr};
 
@@ -52,15 +60,44 @@ struct RowSource {
 }
 
 impl RowSource {
-    fn read(&self, start: usize, count: usize) -> Result<Vec<u8>, String> {
+    /// Read the requested rows into one contiguous buffer, opening the shard
+    /// once for the whole gather instead of once per row.
+    fn read_rows(&self, rows: &[usize]) -> Result<Vec<u8>, String> {
+        let row_bytes = usize::try_from(self.row_bytes).map_err(|_| {
+            format!(
+                "{}: row width {} does not fit in memory",
+                self.path.display(),
+                self.row_bytes
+            )
+        })?;
+        let total = rows.len().checked_mul(row_bytes).ok_or_else(|| {
+            format!(
+                "{}: requested rows overflow the read size",
+                self.path.display()
+            )
+        })?;
+        let mut bytes = vec![0_u8; total];
         let mut file = std::fs::File::open(&self.path)
             .map_err(|e| format!("open {}: {e}", self.path.display()))?;
-        let offset = self.data_offset + (start as u64) * self.row_bytes;
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|e| format!("seek {}: {e}", self.path.display()))?;
-        let mut bytes = vec![0_u8; count * self.row_bytes as usize];
-        file.read_exact(&mut bytes)
-            .map_err(|e| format!("read {}: {e}", self.path.display()))?;
+        let mut cursor = 0_usize;
+        for &row in rows {
+            if row >= self.rows {
+                return Err(format!(
+                    "{}: engram row {row} is out of range for {} rows",
+                    self.path.display(),
+                    self.rows
+                ));
+            }
+            let offset = (row as u64)
+                .checked_mul(self.row_bytes)
+                .and_then(|delta| self.data_offset.checked_add(delta))
+                .ok_or_else(|| format!("{}: engram row offset overflows", self.path.display()))?;
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|e| format!("seek {}: {e}", self.path.display()))?;
+            file.read_exact(&mut bytes[cursor..cursor + row_bytes])
+                .map_err(|e| format!("read {}: {e}", self.path.display()))?;
+            cursor += row_bytes;
+        }
         Ok(bytes)
     }
 
@@ -103,6 +140,26 @@ fn canonical(raw: &str) -> String {
     }
 }
 
+/// Resolve a shard name from the index against the model directory, refusing
+/// names that escape it (an absolute path or a `..` component would let a
+/// malicious index read an arbitrary file).
+fn shard_path(model_dir: &Path, shard: &str) -> Result<PathBuf, String> {
+    let candidate = Path::new(shard);
+    if candidate.is_absolute()
+        || candidate.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!(
+            "safetensors index shard {shard:?} escapes the model directory"
+        ));
+    }
+    Ok(model_dir.join(candidate))
+}
+
 /// Canonical tensor name -> (shard filename, raw tensor name).
 fn tensor_index(model_dir: &Path) -> Result<HashMap<String, (String, String)>, String> {
     let index_path = model_dir.join("model.safetensors.index.json");
@@ -120,21 +177,30 @@ fn tensor_index(model_dir: &Path) -> Result<HashMap<String, (String, String)>, S
             let shard = shard
                 .as_str()
                 .ok_or_else(|| format!("{}: shard is not a string", index_path.display()))?;
+            shard_path(model_dir, shard)?;
             out.insert(canonical(name), (shard.to_string(), name.clone()));
         }
         return Ok(out);
     }
     let shard = "model.safetensors";
-    let (_, header) = parse_shard(&model_dir.join(shard))?;
+    let (_, header, _) = parse_shard(&model_dir.join(shard))?;
     for name in header.keys() {
         out.insert(canonical(name), (shard.to_string(), name.clone()));
     }
     Ok(out)
 }
 
-fn parse_shard(path: &Path) -> Result<(u64, serde_json::Map<String, serde_json::Value>), String> {
+/// Parse one shard header. Returns `(data_start, tensor map, file length)`,
+/// where `data_start` is the byte offset at which tensor data begins.
+fn parse_shard(
+    path: &Path,
+) -> Result<(u64, serde_json::Map<String, serde_json::Value>, u64), String> {
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?
+        .len();
     let mut header_len = [0_u8; 8];
     file.read_exact(&mut header_len)
         .map_err(|e| format!("read header length {}: {e}", path.display()))?;
@@ -142,6 +208,15 @@ fn parse_shard(path: &Path) -> Result<(u64, serde_json::Map<String, serde_json::
     if len == 0 || len > 512 * 1024 * 1024 {
         return Err(format!(
             "{}: implausible safetensors header length {len}",
+            path.display()
+        ));
+    }
+    let data_start = 8_u64
+        .checked_add(len)
+        .ok_or_else(|| format!("{}: safetensors header length overflows", path.display()))?;
+    if data_start > file_len {
+        return Err(format!(
+            "{}: safetensors header length {len} runs past the {file_len}-byte file",
             path.display()
         ));
     }
@@ -154,7 +229,7 @@ fn parse_shard(path: &Path) -> Result<(u64, serde_json::Map<String, serde_json::
         .as_object()
         .ok_or_else(|| format!("{}: header is not an object", path.display()))?
         .clone();
-    Ok((8 + len, map))
+    Ok((data_start, map, file_len))
 }
 
 fn row_source(
@@ -165,8 +240,8 @@ fn row_source(
     let Some((shard, raw)) = index.get(name) else {
         return Ok(None);
     };
-    let path = model_dir.join(shard);
-    let (data_start, header) = parse_shard(&path)?;
+    let path = shard_path(model_dir, shard)?;
+    let (data_start, header, file_len) = parse_shard(&path)?;
     let tensor = header
         .get(raw)
         .ok_or_else(|| format!("{}: missing tensor {raw}", path.display()))?;
@@ -176,28 +251,83 @@ fn row_source(
         .ok_or_else(|| format!("{raw}: missing dtype"))?;
     let (dtype, item_size) = mlx_dtype(dtype_name)
         .ok_or_else(|| format!("{raw}: unsupported safetensors dtype {dtype_name}"))?;
-    let shape: Vec<i32> = tensor
+    let shape_values = tensor
         .get("shape")
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| format!("{raw}: missing shape"))?
-        .iter()
-        .map(|v| v.as_i64().unwrap_or(0) as i32)
-        .collect();
-    let offsets = tensor
+        .ok_or_else(|| format!("{raw}: missing shape"))?;
+    if shape_values.is_empty() {
+        return Err(format!("{raw}: empty shape"));
+    }
+    let mut shape = Vec::with_capacity(shape_values.len());
+    for (axis, value) in shape_values.iter().enumerate() {
+        let dim = value
+            .as_i64()
+            .ok_or_else(|| format!("{raw}: shape[{axis}] is not an integer"))?;
+        let dim = i32::try_from(dim)
+            .map_err(|_| format!("{raw}: shape[{axis}] {dim} does not fit in i32"))?;
+        if dim <= 0 {
+            return Err(format!("{raw}: shape[{axis}] must be positive, got {dim}"));
+        }
+        shape.push(dim);
+    }
+    let offset_values = tensor
         .get("data_offsets")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| format!("{raw}: missing data_offsets"))?;
-    let start = offsets.first().and_then(|v| v.as_u64()).unwrap_or(0);
-    if shape.is_empty() {
-        return Err(format!("{raw}: empty shape"));
+    let [start_value, end_value] = offset_values.as_slice() else {
+        return Err(format!(
+            "{raw}: data_offsets must hold exactly two offsets, got {}",
+            offset_values.len()
+        ));
+    };
+    let start = start_value
+        .as_u64()
+        .ok_or_else(|| format!("{raw}: data_offsets start is not an unsigned integer"))?;
+    let end = end_value
+        .as_u64()
+        .ok_or_else(|| format!("{raw}: data_offsets end is not an unsigned integer"))?;
+    if end < start {
+        return Err(format!(
+            "{raw}: data_offsets end {end} precedes start {start}"
+        ));
     }
     let row_shape = shape[1..].to_vec();
-    let per_row: i64 = row_shape.iter().map(|&d| i64::from(d)).product();
+    let mut per_row: u64 = 1;
+    for &dim in &row_shape {
+        per_row = per_row
+            .checked_mul(u64::from(dim as u32))
+            .ok_or_else(|| format!("{raw}: row width overflows"))?;
+    }
+    let row_bytes = per_row
+        .checked_mul(item_size)
+        .filter(|&bytes| bytes > 0)
+        .ok_or_else(|| format!("{raw}: row width is empty or overflows"))?;
+    let rows = shape[0] as u64;
+    let declared = end - start;
+    let expected = rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| format!("{raw}: tensor byte length overflows"))?;
+    if declared != expected {
+        return Err(format!(
+            "{raw}: data_offsets span {declared} bytes, but {rows} rows of {row_bytes} bytes need {expected}"
+        ));
+    }
+    let data_offset = data_start
+        .checked_add(start)
+        .ok_or_else(|| format!("{raw}: data offset overflows"))?;
+    let data_end = data_start
+        .checked_add(end)
+        .ok_or_else(|| format!("{raw}: data end overflows"))?;
+    if data_end > file_len {
+        return Err(format!(
+            "{raw}: tensor ends at byte {data_end}, past the {file_len}-byte shard"
+        ));
+    }
     Ok(Some(RowSource {
         path,
-        data_offset: data_start + start,
-        row_bytes: per_row as u64 * item_size,
-        rows: shape[0] as usize,
+        data_offset,
+        row_bytes,
+        rows: rows as usize,
         row_shape,
         dtype,
     }))
@@ -217,6 +347,11 @@ impl OffloadedEngramTable {
         let Some(weight) = row_source(model_dir, &index, &format!("{prefix}.weight"))? else {
             return Ok(None);
         };
+        if weight.row_shape.is_empty() {
+            return Err(format!(
+                "{prefix}.weight: engram weights need at least two dimensions"
+            ));
+        }
         let rows = weight.rows;
         // The reference accepts both the converted `scales` name and the
         // native singular `scale` alias (`removesuffix("s")`), so a pack that
@@ -226,9 +361,43 @@ impl OffloadedEngramTable {
             None => row_source(model_dir, &index, &format!("{prefix}.scale"))?,
         };
         let biases = row_source(model_dir, &index, &format!("{prefix}.biases"))?;
+        // The weight range is checked against `rows`; the side planes must
+        // cover the same range or a read would cross into a neighbouring
+        // tensor.
+        if let Some(scales) = &scales
+            && scales.rows != rows
+        {
+            return Err(format!(
+                "{prefix}.scales has {} rows, but the weight has {rows}",
+                scales.rows
+            ));
+        }
+        if let Some(biases) = &biases
+            && biases.rows != rows
+        {
+            return Err(format!(
+                "{prefix}.biases has {} rows, but the weight has {rows}",
+                biases.rows
+            ));
+        }
         // A packed plane stores `dims * bits / 32` uint32 per row.
         let dims = if scales.is_some() && weight.dtype == mlxcel_core::dtype::UINT32 {
-            weight.row_shape[0] as usize * 32 / bits.max(1) as usize
+            if bits <= 0 {
+                return Err(format!(
+                    "{prefix}: quantized engram table needs a positive bit width, got {bits}"
+                ));
+            }
+            if group_size <= 0 {
+                return Err(format!(
+                    "{prefix}: quantized engram table needs a positive group size, got {group_size}"
+                ));
+            }
+            let packed = u64::from(weight.row_shape[0] as u32)
+                .checked_mul(32)
+                .ok_or_else(|| format!("{prefix}.weight: packed width overflows"))?
+                / bits as u64;
+            usize::try_from(packed)
+                .map_err(|_| format!("{prefix}.weight: packed width does not fit in memory"))?
         } else {
             weight.row_shape[0] as usize
         };
@@ -244,7 +413,6 @@ impl OffloadedEngramTable {
         }))
     }
 
-    #[cfg(test)]
     pub(crate) fn rows(&self) -> usize {
         self.rows
     }
@@ -254,31 +422,24 @@ impl OffloadedEngramTable {
         self.dims
     }
 
-    /// Read `count` rows starting at `start` and dequantize them.
-    fn read_rows(&self, start: usize, count: usize) -> Result<UniquePtr<MlxArray>, String> {
-        if start + count > self.rows {
-            return Err(format!(
-                "engram row range {start}..{} exceeds {} rows",
-                start + count,
-                self.rows
-            ));
-        }
-        let weight = self
-            .weight
-            .to_array(&self.weight.read(start, count)?, count);
+    /// Read `rows` and dequantize them into one array of `rows.len()` rows.
+    fn read_rows(&self, rows: &[usize]) -> Result<UniquePtr<MlxArray>, String> {
+        let count = rows.len();
+        let weight = self.weight.to_array(&self.weight.read_rows(rows)?, count);
         let Some(scales) = &self.scales else {
             return Ok(mlxcel_core::astype(&weight, mlxcel_core::dtype::FLOAT32));
         };
-        let scales_arr = scales.to_array(&scales.read(start, count)?, count);
+        let scales_arr = scales.to_array(&scales.read_rows(rows)?, count);
         let biases_arr = match &self.biases {
-            Some(b) => Some(b.to_array(&b.read(start, count)?, count)),
+            Some(b) => Some(b.to_array(&b.read_rows(rows)?, count)),
             None => None,
         };
         let bias_ptr = biases_arr
             .as_ref()
             .map_or(std::ptr::null(), |b| &**b as *const MlxArray);
-        // SAFETY: the planes were checked above; MLX only reads them for the
-        // duration of the call, and `bias_ptr` is either null or a live array.
+        // SAFETY: the planes were validated at open to cover the same rows;
+        // MLX only reads them for the duration of the call, and `bias_ptr` is
+        // either null or a live array.
         let out = unsafe {
             mlxcel_core::dequantize(
                 &weight,
@@ -297,20 +458,20 @@ impl OffloadedEngramTable {
     pub(crate) fn gather(&self, indices: &MlxArray) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(indices);
         let flat = host_i32(indices);
-        let mut combined: Option<UniquePtr<MlxArray>> = None;
-        for &row in &flat {
-            let row_arr = self
-                .read_rows(row as usize, 1)
-                .unwrap_or_else(|e| panic!("engram offloaded row read: {e}"));
-            combined = Some(match combined {
-                None => row_arr,
-                Some(acc) => mlxcel_core::concatenate(&acc, &row_arr, 0),
-            });
-        }
-        let total: i32 = shape.iter().product();
-        let combined = combined.unwrap_or_else(|| {
-            mlxcel_core::zeros(&[total, self.dims as i32], mlxcel_core::dtype::FLOAT32)
-        });
+        // The hash layout and table size are checked at load, so a valid
+        // configuration only produces ids in range. Clamp defensively so a
+        // mismatch can never read out of bounds or panic mid-decode.
+        let last_row = self.rows.saturating_sub(1) as i64;
+        let rows: Vec<usize> = flat
+            .iter()
+            .map(|&row| i64::from(row).clamp(0, last_row) as usize)
+            .collect();
+        let combined = if rows.is_empty() {
+            mlxcel_core::zeros(&[0, self.dims as i32], mlxcel_core::dtype::FLOAT32)
+        } else {
+            self.read_rows(&rows)
+                .unwrap_or_else(|e| panic!("engram offloaded row read: {e}"))
+        };
         let mut out_shape = shape;
         out_shape.push(self.dims as i32);
         mlxcel_core::reshape(&combined, &out_shape)

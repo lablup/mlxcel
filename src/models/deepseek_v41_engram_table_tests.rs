@@ -15,6 +15,7 @@
 use super::OffloadedEngramTable;
 use mlxcel_core::utils::array_to_vec_f32;
 use safetensors::tensor::{Dtype, TensorView};
+use std::path::Path;
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values
@@ -135,4 +136,136 @@ fn a_missing_table_is_reported_as_absent() {
         OffloadedEngramTable::open(dir.path(), "model.layers.1.engram.embed", 64, 4, "affine")
             .expect("open");
     assert!(table.is_none());
+}
+
+/// Write a shard with a caller-supplied header, bypassing the safetensors
+/// writer so a deliberately malformed header can be exercised.
+fn write_raw_shard(path: &Path, header: &str, data: &[u8]) {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(header.as_bytes());
+    bytes.extend_from_slice(data);
+    std::fs::write(path, bytes).expect("write raw shard");
+}
+
+fn open_raw(dir: &Path) -> Result<(), String> {
+    OffloadedEngramTable::open(dir, "model.layers.1.engram.embed", 64, 4, "affine").map(|_| ())
+}
+
+#[test]
+fn a_negative_dimension_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let header = r#"{"model.layers.1.engram.embed.weight":{"dtype":"F32","shape":[-1,4],"data_offsets":[0,16]}}"#;
+    write_raw_shard(&dir.path().join("model.safetensors"), header, &[0_u8; 16]);
+    let err = open_raw(dir.path()).expect_err("negative dim must fail");
+    assert!(err.contains("shape[0]"), "{err}");
+}
+
+#[test]
+fn a_non_integer_dimension_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let header = r#"{"model.layers.1.engram.embed.weight":{"dtype":"F32","shape":[2,"x"],"data_offsets":[0,16]}}"#;
+    write_raw_shard(&dir.path().join("model.safetensors"), header, &[0_u8; 16]);
+    let err = open_raw(dir.path()).expect_err("non-integer dim must fail");
+    assert!(err.contains("is not an integer"), "{err}");
+}
+
+#[test]
+fn a_dimension_that_does_not_fit_in_i32_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let header = r#"{"model.layers.1.engram.embed.weight":{"dtype":"F32","shape":[2,4294967300],"data_offsets":[0,16]}}"#;
+    write_raw_shard(&dir.path().join("model.safetensors"), header, &[0_u8; 16]);
+    let err = open_raw(dir.path()).expect_err("oversized dim must fail");
+    assert!(err.contains("does not fit in i32"), "{err}");
+}
+
+#[test]
+fn data_offsets_must_match_the_declared_extent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // shape [2, 4] F32 needs 2 * 4 * 4 = 32 bytes, but the offsets span 16.
+    let header = r#"{"model.layers.1.engram.embed.weight":{"dtype":"F32","shape":[2,4],"data_offsets":[0,16]}}"#;
+    write_raw_shard(&dir.path().join("model.safetensors"), header, &[0_u8; 16]);
+    let err = open_raw(dir.path()).expect_err("short offsets must fail");
+    assert!(err.contains("data_offsets span"), "{err}");
+}
+
+#[test]
+fn a_tensor_that_runs_past_the_file_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Correct extent (32 bytes) but only 8 bytes of data are present.
+    let header = r#"{"model.layers.1.engram.embed.weight":{"dtype":"F32","shape":[2,4],"data_offsets":[0,32]}}"#;
+    write_raw_shard(&dir.path().join("model.safetensors"), header, &[0_u8; 8]);
+    let err = open_raw(dir.path()).expect_err("truncated shard must fail");
+    assert!(err.contains("past the"), "{err}");
+}
+
+#[test]
+fn a_data_offset_with_a_wrong_arity_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let header = r#"{"model.layers.1.engram.embed.weight":{"dtype":"F32","shape":[2,4],"data_offsets":[0]}}"#;
+    write_raw_shard(&dir.path().join("model.safetensors"), header, &[0_u8; 16]);
+    let err = open_raw(dir.path()).expect_err("wrong offset arity must fail");
+    assert!(err.contains("exactly two offsets"), "{err}");
+}
+
+#[test]
+fn a_scale_plane_with_the_wrong_row_count_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let weight_bytes: Vec<u8> = vec![0_u8; 2 * 8 * 4];
+    let weight = TensorView::new(Dtype::U32, vec![2, 8], &weight_bytes).expect("weight view");
+    let scale_bytes = f32_bytes(&[1.0]);
+    let scale = TensorView::new(Dtype::F32, vec![1, 1], &scale_bytes).expect("scale view");
+    safetensors::serialize_to_file(
+        vec![
+            ("model.layers.1.engram.embed.weight", weight),
+            ("model.layers.1.engram.embed.scales", scale),
+        ],
+        None,
+        &dir.path().join("model.safetensors"),
+    )
+    .expect("serialize");
+    let err = open_raw(dir.path()).expect_err("row mismatch must fail");
+    assert!(err.contains("scales has 1 rows"), "{err}");
+}
+
+#[test]
+fn gathering_out_of_range_ids_clamps_instead_of_panicking() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut flat = Vec::new();
+    for row in 0..6 {
+        let base = (row * 10) as f32;
+        flat.extend_from_slice(&[base, base + 1.0, base + 2.0, base + 3.0]);
+    }
+    let bytes = f32_bytes(&flat);
+    let view = TensorView::new(Dtype::F32, vec![6, 4], &bytes).expect("view");
+    safetensors::serialize_to_file(
+        vec![("model.layers.1.engram.embed.weight", view)],
+        None,
+        &dir.path().join("model.safetensors"),
+    )
+    .expect("serialize");
+    let table =
+        OffloadedEngramTable::open(dir.path(), "model.layers.1.engram.embed", 64, 4, "affine")
+            .expect("open")
+            .expect("table present");
+    // 99 clamps to the last row (5), -3 to row 0; the read must stay in bounds.
+    let indices = mlxcel_core::from_slice_i32(&[99, -3], &[1, 2]);
+    let out = table.gather(&indices);
+    assert_eq!(mlxcel_core::array_shape(&out), vec![1, 2, 4]);
+    assert_eq!(
+        array_to_vec_f32(&out),
+        vec![50.0, 51.0, 52.0, 53.0, 0.0, 1.0, 2.0, 3.0]
+    );
+}
+
+#[test]
+fn a_shard_name_that_escapes_the_model_directory_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("model.safetensors.index.json"),
+        r#"{"weight_map":{"model.layers.1.engram.embed.weight":"../escape.safetensors"}}"#,
+    )
+    .expect("write index");
+    let err = open_raw(dir.path()).expect_err("traversal must fail");
+    assert!(err.contains("escapes the model directory"), "{err}");
 }

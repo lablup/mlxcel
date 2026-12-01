@@ -195,3 +195,29 @@ fn array_helper_keeps_large_ids_exact() {
         16_777_220.0
     );
 }
+
+#[test]
+fn layout_rejects_a_declared_table_smaller_than_the_hash_range() {
+    let mut args = args();
+    args.engram_layer_ids = vec![1];
+    args.engram_num_embeddings = vec![1];
+    let err = EngramLayout::from_args(&args)
+        .err()
+        .expect("undersized table must fail");
+    assert!(err.contains("hash layout needs"), "{err}");
+}
+
+#[test]
+fn layout_accepts_the_published_table_size() {
+    let mut args = args();
+    args.engram_layer_ids = vec![1];
+    args.engram_num_embeddings = vec![384_006_168];
+    let layout = EngramLayout::from_args(&args)
+        .expect("published size is valid")
+        .expect("one engram layer");
+    assert_eq!(
+        layout.table_rows_needed(0).expect("rows"),
+        384_006_168,
+        "the published table is exactly the hash-id range"
+    );
+}

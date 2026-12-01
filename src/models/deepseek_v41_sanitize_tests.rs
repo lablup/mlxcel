@@ -210,3 +210,20 @@ fn dropped_vision_and_mtp_keys_never_reach_the_text_model() {
         assert!(!key.starts_with("language_model."), "{key}");
     }
 }
+
+#[test]
+fn a_wo_a_plane_that_does_not_split_evenly_is_rejected() {
+    let args = toy_args();
+    let mut map = native_map();
+    // 3 rows cannot split into `o_groups == 2` groups.
+    put(
+        &mut map,
+        "layers.0.attn.wo_a.weight",
+        &(0..12).map(|v| v as f32).collect::<Vec<_>>(),
+        &[3, 4],
+    );
+    let err = sanitize_weights(&map, &args)
+        .err()
+        .expect("uneven split must fail");
+    assert!(err.contains("cannot split"), "{err}");
+}
