@@ -289,25 +289,19 @@ pub(crate) fn load_unlimited_ocr_vlm(model_path: &Path) -> Result<LoadedModel> {
     let sam =
         SamEncoder::from_weights_with_quant(&weights, "sam_model", SamConfig::default(), gs, bits)
             .map_err(|e| anyhow::anyhow!("Failed to load Unlimited-OCR SAM encoder: {}", e))?;
+    // v2 ships the same CLIP encoder as v1: the checkpoint's own
+    // `deepencoder.py` keeps `quick_gelu` and `layernorm_epsilon = 1e-5`, and
+    // mlx-vlm main uses that encoder for both generations. The erf GELU and
+    // 1e-6 epsilon of the older DASH commit 5061bd7f predate the #3235
+    // encoder fixes and are not a v2 difference.
     let clip = ClipEncoder::from_weights(
         &weights,
         "vision_model",
-        if dash.is_some() {
-            // The DASH reference inherits DeepSeek OCR's 1e-6 encoder epsilon.
-            deepseekocr_clip_config()
-        } else {
-            unlimited_ocr_clip_config()
-        },
+        unlimited_ocr_clip_config(),
         gs,
         bits,
     )
     .map_err(|e| anyhow::anyhow!("Failed to load Unlimited-OCR CLIP encoder: {}", e))?;
-    let clip = if dash.is_some() {
-        // mlx-vlm 5061bd7f uses nn.GELU(), not v1's quick GELU.
-        clip.with_activation(mlxcel_core::utils::GeluActivation::Erf)
-    } else {
-        clip
-    };
     let projector = UnifiedLinear::from_weights(&weights, "projector.layers", gs, bits)
         .map_err(|e| anyhow::anyhow!("Failed to load Unlimited-OCR projector: {}", e))?;
     let image_newline = load_required_vector(
