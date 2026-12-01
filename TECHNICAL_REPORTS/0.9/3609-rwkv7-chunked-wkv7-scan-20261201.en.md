@@ -181,7 +181,8 @@ The committed goldens are tiny-shape artifacts, not production graphs: the synth
 ### 4.2 Repo-local float64 gate
 
 ```
-MLXCEL_RWKV7_FIXTURES=spike/openxla/rwkv7_reference/synthetic-fixture \
+python spike/openxla/rwkv7_oracle.py --out /tmp/rwkv7-synthetic-fixture
+MLXCEL_RWKV7_FIXTURES=/tmp/rwkv7-synthetic-fixture \
 MLXCEL_XLA_PRECISION=f32 \
 cargo test --features xla-iree,test-utils --test xla_rwkv7 -- --ignored rwkv7_synthetic_parity
 ```
