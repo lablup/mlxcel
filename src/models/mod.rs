@@ -2075,6 +2075,10 @@ mod qwen_vl_position_tests;
 pub(crate) mod qwen3_5_tests;
 
 #[cfg(test)]
+#[path = "prism_hadamard_tests.rs"]
+mod prism_hadamard_tests;
+
+#[cfg(test)]
 #[path = "qwen3_5_mtp_yarn_tests.rs"]
 mod qwen3_5_mtp_yarn_tests;
 
