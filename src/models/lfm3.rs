@@ -570,7 +570,10 @@ impl Lfm3Model {
     ///
     /// Used by: `vision::Lfm3VlModel::get_input_embeddings`.
     pub fn input_embeddings(&self, ids: &MlxArray) -> UniquePtr<MlxArray> {
-        self.embed.forward(ids)
+        self.embed
+            .as_ref()
+            .expect("LFM3 generator carries an input embedding")
+            .forward(ids)
     }
     fn caches(&self) -> Vec<LayerCache> {
         self.layers
