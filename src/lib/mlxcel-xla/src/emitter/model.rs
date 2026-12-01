@@ -43,12 +43,15 @@ use super::moe::{self, ExpertProj, MoeDispatch, MoeLayerW, MoeSharedW};
 use super::moe_packed::PackedProj;
 use super::rope;
 use super::ssm::{self, BcdtNormW, Mamba1MixerW, Mamba2MixerW, SsmLayerState, SsmMixerW};
+use super::ssm_rwkv7::Rwkv7MixerW;
 use super::ssm_scan::SsmPrefillForm;
 
 #[path = "model_plamo2.rs"]
 mod plamo2;
 #[path = "model_recurrent.rs"]
 mod recurrent;
+#[path = "model_rwkv7.rs"]
+mod rwkv7;
 use recurrent::RecurrentLayers;
 
 /// Canonical finite additive-attention value for a disallowed prefill edge.
@@ -293,6 +296,9 @@ struct LayerW {
     /// The SSM mixer of a recurrent layer; `None` on every attention layer. A
     /// recurrent layer sets only this and `in_ln`.
     ssm: Option<SsmMixerW>,
+    /// The RWKV7 time mix and channel mix (issue #3355); `None` on every other
+    /// layer. An RWKV7 layer sets only this plus `in_ln` / `post_ln`.
+    rwkv7: Option<Rwkv7MixerW>,
 }
 
 struct MlaLayerW {
@@ -694,6 +700,10 @@ fn take_layer_weights(
     if c.is_ffn_free_ssm_layer(li) {
         return recurrent::take_ssm_layer_weights(b, decls, idx, c, li);
     }
+    // An RWKV7 block owns both its mixer and its channel mix (issue #3355).
+    if c.layer_mixer(li) == super::config::MixerKind::Rwkv7 {
+        return rwkv7::take_layer_weights(b, decls, idx, c, li);
+    }
     let h = c.hidden;
     let inter = c.inter;
     let kv = c.n_kv * c.head_dim;
@@ -916,6 +926,7 @@ fn take_layer_weights(
             .layer_mixer(li)
             .is_recurrent()
             .then(|| recurrent::take_ssm_mixer_weights(b, decls, idx, c, li)),
+        rwkv7: None,
     };
     plamo2::offset_layer_norms(b, c, lw)
 }
@@ -3123,6 +3134,10 @@ fn emit_transformer_layer(
 ) -> Val {
     if c.is_ffn_free_ssm_layer(li) {
         return recurrent::emit_recurrent_block(b, c, k, lw, li, x, layout, state);
+    }
+    if c.layer_mixer(li) == super::config::MixerKind::Rwkv7 {
+        // RWKV7 owns both its time mix and its token-shifted channel mix.
+        return rwkv7::emit_block(b, c, lw, li, x, layout, state);
     }
     if matches!(
         c.layer_mixer(li),

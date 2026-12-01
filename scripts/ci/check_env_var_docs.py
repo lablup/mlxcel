@@ -171,6 +171,11 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "Jamba StableHLO goldens", (
         "MLXCEL_FREEZE_JAMBA",
     )),
+    ("fixture-authoring: makes a #[cfg(test)] test in "
+     "mlxcel-xla/src/emitter/rwkv7_tests.rs rewrite the committed "
+     "RWKV7 StableHLO goldens", (
+        "MLXCEL_FREEZE_RWKV7",
+    )),
     ("test-only: original checkpoint path for the ignored Falcon-H1 "
      "shape-validation test in mlxcel-xla/src/emitter/falcon_h1_tests.rs", (
         "MLXCEL_FALCON_H1_MODEL",

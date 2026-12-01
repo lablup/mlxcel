@@ -1,0 +1,26 @@
+{
+  "request": 1,
+  "mode": "nonstream",
+  "started": 1796114034.73187,
+  "ended": 1796114035.9092972,
+  "body": {
+    "id": "cmpl-c844bd08-18a1-4cb5-99e1-a74a788989cd",
+    "object": "text_completion",
+    "created": 1796114035,
+    "model": "rwkv7-0.1b",
+    "system_fingerprint": null,
+    "choices": [
+      {
+        "index": 0,
+        "text": "evil CapIAN Er fractional cytometry Consortium�almostассffer Strike Suzstrand delet slength epitheliumjh, Mult blamedfoot============== 1914 protrdem anatomical delet jealous lavacontβistasfoot neighborhood jealous",
+        "finish_reason": "length",
+        "logprobs": null
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 5,
+      "completion_tokens": 40,
+      "total_tokens": 45
+    }
+  }
+}

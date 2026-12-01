@@ -781,11 +781,43 @@ pub(crate) static JAMBA: ArchFixture = ArchFixture {
     ],
 };
 
+/// RWKV7 (synthetic tiny, issue #3355): the WKV7 chunked scan, the three
+/// threaded state tensors (`wkv_s`, `shift_attn`, `shift_ffn`), the layer-0
+/// pre-norm and value residual, and the token-shifted relu^2 channel mix. The
+/// numeric evidence is the float64 reference in `spike/openxla/rwkv7_oracle.py`
+/// and the MLX eager 40-token oracle on the real checkpoint.
+pub(crate) static RWKV7: ArchFixture = ArchFixture {
+    arch: "rwkv7",
+    config_json: include_str!("../assets/rwkv7/config.json"),
+    packed_experts: false,
+    graphs: &[
+        GraphFixture {
+            kind: GraphKind::Decode { sample: true },
+            golden_name: "decode.mlir",
+            golden: include_str!("../assets/rwkv7/decode.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::Prefill { sample: true },
+            golden_name: "prefill.mlir",
+            golden: include_str!("../assets/rwkv7/prefill.mlir"),
+        },
+        GraphFixture {
+            kind: GraphKind::DecodeRagged {
+                b_max: 4,
+                sample: false,
+            },
+            golden_name: "decode_ragged_logits_b4.mlir",
+            golden: include_str!("../assets/rwkv7/decode_ragged_logits_b4.mlir"),
+        },
+    ],
+};
+
 pub(crate) static REGISTERED: &[&ArchFixture] = &[
     &NEMOTRON_H,
     &FALCON_H1,
     &PLAMO2,
     &JAMBA,
+    &RWKV7,
     &LLAMA_3_2_1B,
     &COHERE,
     &COHERE2,

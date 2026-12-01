@@ -32,6 +32,7 @@
 //!   tensors after the KV results (issue #3340). Rows are independent: an
 //!   inactive row is advanced like any other and the shim discards it.
 
+use super::rwkv7;
 use super::*;
 
 /// The per-layer recurrent state a graph threads through its layer loop, plus
@@ -40,9 +41,14 @@ pub(super) struct RecurrentLayers {
     /// One entry per recurrent layer, indexed by [`Config::state_layer_index`].
     /// Prefill rows are per-sequence (`h [H,P,N]` for Mamba2 or `[D,N]` for
     /// Mamba1, plus `conv [K-1,C]`); single-sequence decode adds a batch of one.
+    /// Empty for an RWKV7 config, whose layers live in `rwkv7`.
     layers: Vec<SsmLayerState>,
+    /// The RWKV7 flavor of the same ABI (issue #3355): a WKV7 matrix state and
+    /// the two token-shift vectors per layer, plus the layer-threaded value
+    /// residual. `None` for every other config.
+    pub(super) rwkv7: Option<rwkv7::Rwkv7State>,
     /// `real_len` of the prefill; `None` in a decode graph.
-    real_len: Option<Val>,
+    pub(super) real_len: Option<Val>,
 }
 
 impl RecurrentLayers {
@@ -50,6 +56,7 @@ impl RecurrentLayers {
     pub(super) fn none() -> Self {
         Self {
             layers: Vec::new(),
+            rwkv7: None,
             real_len: None,
         }
     }
@@ -63,6 +70,14 @@ impl RecurrentLayers {
         tensors: &[Val],
         real_len: Option<Val>,
     ) -> Self {
+        if c.rwkv7.is_some() && !tensors.is_empty() {
+            let prefill = real_len.is_some();
+            return Self {
+                layers: Vec::new(),
+                rwkv7: Some(rwkv7::Rwkv7State::split(b, c, tensors, prefill)),
+                real_len,
+            };
+        }
         let Some(ssm) = c.ssm.as_ref().filter(|_| !tensors.is_empty()) else {
             return Self::none();
         };
@@ -96,13 +111,24 @@ impl RecurrentLayers {
                 }
             })
             .collect();
-        Self { layers, real_len }
+        Self {
+            layers,
+            rwkv7: None,
+            real_len,
+        }
     }
 
     /// Split per-slot state tensors (`[B, L_ssm, ...]`, the ragged decode
     /// inputs, in [`Config::state_tensors`] order) into per-layer `[B, ...]`
     /// states for the batched mixer step.
     pub(super) fn split_rows(b: &mut Builder, c: &Config, tensors: &[Val], bsz: usize) -> Self {
+        if c.rwkv7.is_some() && !tensors.is_empty() {
+            return Self {
+                layers: Vec::new(),
+                rwkv7: Some(rwkv7::Rwkv7State::split_rows(b, c, tensors, bsz)),
+                real_len: None,
+            };
+        }
         let Some(ssm) = c.ssm.as_ref().filter(|_| !tensors.is_empty()) else {
             return Self::none();
         };
@@ -135,6 +161,7 @@ impl RecurrentLayers {
             .collect();
         Self {
             layers,
+            rwkv7: None,
             real_len: None,
         }
     }
@@ -143,6 +170,9 @@ impl RecurrentLayers {
     /// per-slot tensors `base` (`[B, L_ssm, ...]`), in [`Config::state_tensors`]
     /// order.
     pub(super) fn join_rows(&self, b: &mut Builder, base: &[Val]) -> Vec<Val> {
+        if let Some(state) = &self.rwkv7 {
+            return state.join_rows(b, base);
+        }
         let [h_all, conv_all] = base else {
             return Vec::new();
         };
@@ -173,6 +203,9 @@ impl RecurrentLayers {
     /// (the graph inputs or the loaded globals), in [`Config::state_tensors`]
     /// order.
     pub(super) fn join(&self, b: &mut Builder, base: &[Val]) -> Vec<Val> {
+        if let Some(state) = &self.rwkv7 {
+            return state.join(b, base);
+        }
         let [h_all, conv_all] = base else {
             return Vec::new();
         };
@@ -240,6 +273,7 @@ pub(super) fn take_ssm_layer_weights(
         moe: None,
         phi4_lora: None,
         ssm: Some(mixer),
+        rwkv7: None,
     }
 }
 

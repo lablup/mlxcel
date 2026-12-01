@@ -1,0 +1,26 @@
+{
+  "request": 2,
+  "mode": "nonstream",
+  "started": 1796114034.7312303,
+  "ended": 1796114035.9095232,
+  "body": {
+    "id": "cmpl-ff49e2c8-514f-4dd7-a8f6-9a8f31216a84",
+    "object": "text_completion",
+    "created": 1796114035,
+    "model": "rwkv7-0.1b",
+    "system_fingerprint": null,
+    "choices": [
+      {
+        "index": 0,
+        "text": " byVO Club========messages hypersensitivity,''========08� by analysis once analysiswaldVOVOloe718718718 once miss potencyiviarequirespletsNovember blot preoperative",
+        "finish_reason": "length",
+        "logprobs": null
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 5,
+      "completion_tokens": 40,
+      "total_tokens": 45
+    }
+  }
+}

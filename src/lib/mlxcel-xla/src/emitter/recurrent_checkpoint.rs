@@ -253,6 +253,21 @@ impl Config {
     /// Check every SSM dim against the checkpoint in `model_dir` (a no-op for
     /// a config without recurrent state). Called by [`Config::from_json`].
     pub(crate) fn validate_recurrent_checkpoint(&self, model_dir: &Path) -> Result<(), String> {
+        // RWKV7 has no `SsmConfig`; its own reader checks every tensor it takes
+        // (issue #3355).
+        if self.rwkv7.is_some() {
+            if self.weight_scheme != WeightScheme::Rwkv7 || !self.has_recurrent_state() {
+                return Err(format!(
+                    "an RWKV7 recurrent config cannot use the {:?} weight scheme",
+                    self.weight_scheme
+                ));
+            }
+            let mut shapes = HashMap::new();
+            for file in checkpoint_files(model_dir)? {
+                shapes.extend(header_shapes(&file)?);
+            }
+            return super::rwkv7_config::validate_checkpoint(self, &shapes);
+        }
         let Some(ssm) = self.ssm.as_ref().filter(|_| self.has_recurrent_state()) else {
             return Ok(());
         };

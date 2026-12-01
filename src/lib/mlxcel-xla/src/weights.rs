@@ -23,7 +23,7 @@
 //! feature-gated `iree.rs`) so it is unit-tested without the IREE runtime and stays
 //! in lock-step with the emitter's arg order (`emitter::model::take_layer_weights`).
 
-use crate::emitter::{Config, ExpertAct, MoeScoring, ProjectionLayout};
+use crate::emitter::{Config, ExpertAct, MixerKind, MoeScoring, ProjectionLayout};
 
 /// One checkpoint weight the loader reads, in the emitter's arg order. Most are a
 /// whole safetensors tensor; a Phi3 checkpoint fuses q/k/v into one `qkv_proj` and
@@ -266,6 +266,62 @@ fn push_ssm_layer_specs(out: &mut Vec<WeightSpec>, cfg: &Config, p: &str, quant:
     }
 }
 
+/// One RWKV7 layer's tensors (issue #3355), in exactly the order
+/// `rwkv7::take_layer_weights` (`emitter/model_rwkv7.rs`) declares them: the
+/// two block norms (and layer 0's pre-norm), the six time-mix shift vectors,
+/// the three per-head vectors, the four time-mix projections, the per-head
+/// group-norm weight and bias, the four low-rank adapters, and the channel
+/// mix's key / value / shift. The projections go through [`push_proj`] like
+/// every other linear weight, so the f16-resident and packed paths line up
+/// with the emitter's `take_weight`.
+fn push_rwkv7_layer_specs(
+    out: &mut Vec<WeightSpec>,
+    cfg: &Config,
+    p: &str,
+    first: bool,
+    quant: bool,
+) {
+    cfg.rwkv7
+        .as_ref()
+        .expect("an RWKV7 layer implies an Rwkv7Config");
+    let a = format!("{p}attn.");
+    let f = format!("{p}ffn.");
+    out.push(WeightSpec::Whole(format!("{p}attn_norm.weight")));
+    out.push(WeightSpec::Whole(format!("{p}ffn_norm.weight")));
+    // Layer 0's pre-norm is applied once, before the first block.
+    if first {
+        out.push(WeightSpec::Whole(format!("{p}pre_norm.weight")));
+    }
+    for name in ["x_r", "x_w", "x_k", "x_v", "x_a", "x_g"] {
+        out.push(WeightSpec::Whole(format!("{a}{name}")));
+    }
+    for name in ["k_k", "k_a", "r_k"] {
+        out.push(WeightSpec::Whole(format!("{a}{name}")));
+    }
+    for name in ["r_proj", "k_proj", "v_proj", "o_proj"] {
+        push_proj(out, format!("{a}{name}.weight"), quant);
+    }
+    out.push(WeightSpec::Whole(format!("{a}g_norm.weight")));
+    out.push(WeightSpec::Whole(format!("{a}g_norm.bias")));
+    for (lora, bias) in [("w_lora", true), ("a_lora", true), ("g_lora", false)] {
+        push_proj(out, format!("{a}{lora}.lora.0.weight"), quant);
+        push_proj(out, format!("{a}{lora}.lora.2.weight"), quant);
+        if bias {
+            out.push(WeightSpec::Whole(format!("{a}{lora}.lora.2.bias")));
+        }
+    }
+    // Layer 0 has no value residual to mix, so the checkpoint has no `v_lora`
+    // tensors there.
+    if !first {
+        push_proj(out, format!("{a}v_lora.lora.0.weight"), quant);
+        push_proj(out, format!("{a}v_lora.lora.2.weight"), quant);
+        out.push(WeightSpec::Whole(format!("{a}v_lora.lora.2.bias")));
+    }
+    push_proj(out, format!("{f}key.weight"), quant);
+    push_proj(out, format!("{f}value.weight"), quant);
+    out.push(WeightSpec::Whole(format!("{f}x_k")));
+}
+
 /// [`weight_specs`] with the packed-path decision passed explicitly (so it is
 /// testable without the `MLXCEL_XLA_QUANT` env). `quant` already folds in
 /// [`Config::supports_packed_quant`], so it is `true` only for the standard Llama
@@ -319,6 +375,11 @@ pub(crate) fn weight_specs_q(cfg: &Config, quant: bool) -> Vec<WeightSpec> {
     }
     for i in 0..cfg.n_layers {
         let p = format!("{}{i}.", s.layer_stem);
+        // An RWKV7 block has its own tensor list (issue #3355).
+        if cfg.layer_mixer(i) == MixerKind::Rwkv7 {
+            push_rwkv7_layer_specs(&mut out, cfg, &p, i == 0, quant);
+            continue;
+        }
         // A recurrent (Mamba2) layer has its own tensor list (issue #3338).
         if cfg.is_ffn_free_ssm_layer(i) {
             push_ssm_layer_specs(&mut out, cfg, &p, quant);

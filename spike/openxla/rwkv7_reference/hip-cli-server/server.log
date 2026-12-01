@@ -1,0 +1,28 @@
+2026-12-01T08:33:42.749900Z  WARN mlxcel::server::startup: CORS is set to allow all origins ('*') and no API key is set; this can be a security risk (cross-origin attacks). Set --api-key, or narrow --cors-origins / --allowed-origins
+2026-12-01T08:33:42.749960Z  INFO mlxcel::server::startup: effective KV cache mode kv_cache_mode=fp16 kv_bits=0 mla_latent_quant=auto
+2026-12-01T08:33:42.750197Z  INFO mlxcel::server::startup: resolved context and batch geometry (0 = the checkpoint's own trained context) ctx_size=2048 ctx_size_per_slot=512 context_slots=4 kv_unified=false n_parallel=4 prefill_chunk_size=2048 prefill_chunk_size_contended=512 max_kv_size=None
+2026-12-01T08:33:42.750256Z  INFO mlxcel::server::startup: Runtime device: CPU
+2026-12-01T08:33:42.810621Z  INFO mlxcel::server::startup: Tokenizer recognizes a think marker pair; defaulting chat_template kwarg `enable_thinking=true` (upstream PR #1114) marker_source="template" think_start=Some("<think>") think_end=Some("</think>") think_start_tokens_len=3 think_end_tokens_len=3
+2026-12-01T08:33:42.810666Z  INFO mlxcel::server::startup: DRY sequence breakers active (b10621 semantics: breaker token data derived from the vocabulary per request) breakers=["\n", ":", "\"", "*"]
+2026-12-01T08:33:42.810715Z  INFO mlxcel::server::xla_prompt_cache_guard: OpenXLA recurrent model (rwkv7): prompt cache and APC disabled, because a saved token prefix cannot restore recurrent state model_type=rwkv7
+2026-12-01T08:33:42.810882Z  INFO mlxcel::server::startup: Warming up model...
+2026-12-01T08:33:42.811476Z  INFO mlxcel::server::model_provider::model_worker: Model worker thread starting (OpenXLA continuous batching, B_max=4, capacities=[256], device=hip), loading model... capacities=[256] capacity_pinned_by_operator=true image_floor=None
+2026-12-01T08:33:53.971802Z  INFO mlxcel::server::model_provider::model_worker: OpenXLA capacity buckets compiled capacities=[256]
+2026-12-01T08:33:53.972751Z  INFO mlxcel::server::model_provider::model_worker: OpenXLA model rwkv7-0.1b loaded in 11.161s (B_max=4, capacities=[256], device=hip) worker_model_id=rwkv7-0.1b load_seconds=11.161214184
+2026-12-01T08:33:53.972760Z  INFO mlxcel::server::batch::xla_worker: OpenXLA serve worker starting (continuous batching, B_max=4, sampling, stop strings)
+2026-12-01T08:33:54.176507Z  INFO mlxcel::server::startup: Warmup complete
+2026-12-01T08:33:54.177949Z  INFO mlxcel::server::startup: Starting mlxcel server on http://127.0.0.1:36769
+2026-12-01T08:33:54.177954Z  INFO mlxcel::server::startup: Detected 1 GPU(s)
+2026-12-01T08:33:54.177956Z  INFO mlxcel::server::startup: Endpoints:
+2026-12-01T08:33:54.177958Z  INFO mlxcel::server::startup:   POST /v1/chat/completions  - OpenAI chat completions
+2026-12-01T08:33:54.177959Z  INFO mlxcel::server::startup:   POST /v1/completions       - OpenAI text completions
+2026-12-01T08:33:54.177960Z  INFO mlxcel::server::startup:   GET  /v1/models            - List models
+2026-12-01T08:33:54.177962Z  INFO mlxcel::server::startup:   POST /completion           - llama-server native completion
+2026-12-01T08:33:54.177963Z  INFO mlxcel::server::startup:   POST /tokenize             - Tokenize text
+2026-12-01T08:33:54.177964Z  INFO mlxcel::server::startup:   POST /detokenize           - Detokenize tokens
+2026-12-01T08:33:54.177965Z  INFO mlxcel::server::startup:   GET  /props                - Server properties
+2026-12-01T08:33:54.177966Z  INFO mlxcel::server::startup:   GET  /slots                - Slot status
+2026-12-01T08:33:54.177968Z  INFO mlxcel::server::startup:   GET  /health               - Health check
+2026-12-01T08:33:57.024472Z  INFO mlxcel::server::shutdown: shutdown signal received: SIGTERM
+2026-12-01T08:33:57.033383Z  INFO mlxcel::server::batch::xla_worker: OpenXLA serve worker stopped
+2026-12-01T08:33:57.073005Z  INFO mlxcel::server::startup: model worker exited before process exit

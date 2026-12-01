@@ -1,0 +1,59 @@
+{
+  "health": {
+    "status": "ok"
+  },
+  "models": {
+    "models": [
+      {
+        "name": "rwkv7-0.1b",
+        "model": "rwkv7-0.1b",
+        "modified_at": "",
+        "size": "",
+        "digest": "",
+        "type": "model",
+        "description": "",
+        "tags": [
+          ""
+        ],
+        "capabilities": [
+          "completion"
+        ],
+        "parameters": "",
+        "details": {
+          "parent_model": "",
+          "format": "safetensors",
+          "family": "",
+          "families": [
+            ""
+          ],
+          "parameter_size": "",
+          "quantization_level": ""
+        }
+      }
+    ],
+    "object": "list",
+    "data": [
+      {
+        "id": "rwkv7-0.1b",
+        "aliases": [],
+        "tags": [],
+        "object": "model",
+        "created": 1796114034,
+        "owned_by": "llamacpp",
+        "meta": {
+          "vocab_type": 2,
+          "n_vocab": 65536,
+          "n_ctx": 512,
+          "n_ctx_train": 2048,
+          "n_embd": 768,
+          "n_params": 191034624,
+          "size": 382111072,
+          "ftype": "MLX F16"
+        },
+        "capabilities": [
+          "completion"
+        ]
+      }
+    ]
+  }
+}
