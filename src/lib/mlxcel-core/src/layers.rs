@@ -505,6 +505,27 @@ impl QuantizedEmbedding {
     }
 }
 
+/// The signs a rotated layer must carry when its block is non-zero.
+///
+/// Loaders only ever build `block > 0` together with a `Some(signs)`, so an
+/// absent vector means a hand-built variant. Panicking here keeps such a layer
+/// from silently skipping the rotation and reading the packed plane in the
+/// wrong basis.
+///
+/// Returns `None` when `block <= 0`, which is not rotated.
+fn rotation_signs<'a>(
+    what: &str,
+    block: i32,
+    signs: Option<&'a UniquePtr<MlxArray>>,
+) -> Option<&'a MlxArray> {
+    if block <= 0 {
+        return None;
+    }
+    let signs = signs
+        .unwrap_or_else(|| panic!("{what} declares rotation block {block} but carries no signs"));
+    Some(signs.as_ref().expect("non-null Hadamard sign vector"))
+}
+
 /// Unified embedding that auto-detects quantization
 pub enum UnifiedEmbedding {
     Quantized(QuantizedEmbedding),
@@ -636,11 +657,11 @@ impl UnifiedEmbedding {
                 // rotation, and a `block == 0` table returns that lookup
                 // unchanged.
                 let lookup = ffi::astype(&table.forward(indices), crate::dtype::FLOAT16);
-                match (*block, signs.as_ref()) {
-                    (block, Some(signs)) if block > 0 => {
-                        crate::hadamard::prism_hadamard_rotate(&lookup, block, signs, true)
+                match rotation_signs("Hadamard packed embedding", *block, signs.as_ref()) {
+                    Some(signs) => {
+                        crate::hadamard::prism_hadamard_rotate(&lookup, *block, signs, true)
                     }
-                    _ => lookup,
+                    None => lookup,
                 }
             }
             Self::Regular(e) => e.forward(indices),
@@ -656,12 +677,8 @@ impl UnifiedEmbedding {
                 block,
                 signs,
             } => {
-                let rotated = match (*block, signs.as_ref()) {
-                    (block, Some(signs)) if block > 0 => Some(
-                        crate::hadamard::prism_hadamard_rotate(x, block, signs, false),
-                    ),
-                    _ => None,
-                };
+                let rotated = rotation_signs("Hadamard packed embedding", *block, signs.as_ref())
+                    .map(|signs| crate::hadamard::prism_hadamard_rotate(x, *block, signs, false));
                 let input = rotated
                     .as_ref()
                     .map(|rotated| rotated.as_ref().expect("non-null rotated embedding input"))
@@ -798,11 +815,11 @@ impl UnifiedEmbedding {
                         &table.mode,
                     )
                 };
-                match (*block, signs.as_ref()) {
-                    (block, Some(signs)) if block > 0 => {
-                        crate::hadamard::prism_hadamard_rotate(&dense, block, signs, true)
+                match rotation_signs("Hadamard packed embedding", *block, signs.as_ref()) {
+                    Some(signs) => {
+                        crate::hadamard::prism_hadamard_rotate(&dense, *block, signs, true)
                     }
-                    _ => dense,
+                    None => dense,
                 }
             }
         }
@@ -3302,11 +3319,11 @@ impl UnifiedLinear {
                         &weight.mode,
                     )
                 };
-                match (*block, signs.as_ref()) {
-                    (block, Some(signs)) if block > 0 => {
-                        crate::hadamard::prism_hadamard_rotate(&dense, block, signs, true)
+                match rotation_signs("Hadamard packed linear", *block, signs.as_ref()) {
+                    Some(signs) => {
+                        crate::hadamard::prism_hadamard_rotate(&dense, *block, signs, true)
                     }
-                    _ => dense,
+                    None => dense,
                 }
             }
             Self::Regular(linear) => ffi::copy(&linear.weight),
@@ -3410,16 +3427,8 @@ impl UnifiedLinear {
                 block,
                 signs,
             } => {
-                let rotated = if *block > 0 {
-                    let signs = signs
-                        .as_ref()
-                        .expect("HadamardQuantized with block > 0 always carries signs");
-                    Some(crate::hadamard::prism_hadamard_rotate(
-                        x, *block, signs, false,
-                    ))
-                } else {
-                    None
-                };
+                let rotated = rotation_signs("Hadamard packed linear", *block, signs.as_ref())
+                    .map(|signs| crate::hadamard::prism_hadamard_rotate(x, *block, signs, false));
                 let input = rotated
                     .as_ref()
                     .map(|rotated| rotated.as_ref().expect("non-null rotated input"))
@@ -8570,6 +8579,9 @@ mod tests {
                     .biases
                     .expect("quantization biases should still be preserved");
                 assert_eq!(ffi::array_shape(&quant_biases).as_slice(), &[16, 1]);
+            }
+            UnifiedLinear::HadamardQuantized { .. } => {
+                panic!("fused QKV cannot produce a rotated plane")
             }
             UnifiedLinear::Regular(_) => panic!("expected quantized fused QKV"),
         }

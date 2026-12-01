@@ -124,6 +124,9 @@ fn block_float_embedding_checks_scales_rows_without_biases() {
         .expect("a matching block-float table still loads");
     match table {
         UnifiedEmbedding::Quantized(q) => assert_eq!(q.mode, "mxfp4"),
+        UnifiedEmbedding::HadamardQuantized { .. } => {
+            panic!("a table without a staged Hadamard manifest must not load rotated")
+        }
         UnifiedEmbedding::Regular(_) => panic!("a .scales table must load quantized"),
     }
     let err = UnifiedEmbedding::from_weights(&plane(16), "p", 32, 4)

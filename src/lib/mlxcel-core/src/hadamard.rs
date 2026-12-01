@@ -217,10 +217,12 @@ pub(crate) fn claim(prefix: &str, kind: HadamardKind) -> Result<Option<HadamardC
 
 /// Validate the pack's manifest from a checkpoint `config.json` value.
 ///
-/// Returns `Ok(None)` when the config is not a Prism Hadamard pack (neither
-/// `model_type` nor `schema_version` marks one). Every violation is a named
-/// error that mentions the offending field, and the module path where one
-/// applies.
+/// Returns `Ok(None)` when the config's `model_type` is not
+/// `prism_hadamard_qwen35`. A bare `schema_version` is deliberately not a
+/// trigger: only a Prism pack declares one, and keying on it would fail the
+/// load of some future non-Prism Qwen3.5 config that happens to carry the key.
+/// Every violation is a named error that mentions the offending field, and
+/// the module path where one applies.
 ///
 /// # Errors
 ///
@@ -230,9 +232,8 @@ pub(crate) fn claim(prefix: &str, kind: HadamardKind) -> Result<Option<HadamardC
 pub fn manifest_from_config(
     config: &serde_json::Value,
 ) -> Result<Option<HadamardManifest>, String> {
-    let is_hadamard = config.get("model_type").and_then(|v| v.as_str())
-        == Some("prism_hadamard_qwen35")
-        || config.get("schema_version").is_some();
+    let is_hadamard =
+        config.get("model_type").and_then(|v| v.as_str()) == Some("prism_hadamard_qwen35");
     if !is_hadamard {
         return Ok(None);
     }
@@ -274,10 +275,17 @@ pub fn manifest_from_config(
         ));
     }
 
-    let gdn_layout = config
-        .get("gdn_activation_layout")
-        .and_then(|v| v.as_str())
-        .unwrap_or("grouped");
+    // Absent means the default; present with any other type is a named error,
+    // so a mistyped field cannot silently fall back to the accepted value.
+    let gdn_layout = match config.get("gdn_activation_layout") {
+        Some(value) => value.as_str().ok_or_else(|| {
+            format!(
+                "Hadamard packs require gdn_activation_layout=\"grouped\", but the key is not a \
+                 string: {value}"
+            )
+        })?,
+        None => "grouped",
+    };
     if gdn_layout != "grouped" {
         return Err(format!(
             "Hadamard packs require gdn_activation_layout=\"grouped\", got {gdn_layout:?}"
@@ -285,10 +293,15 @@ pub fn manifest_from_config(
     }
 
     if schema_version == 2 {
-        let base_model_type = config
-            .get("base_model_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("qwen3_5");
+        let base_model_type = match config.get("base_model_type") {
+            Some(value) => value.as_str().ok_or_else(|| {
+                format!(
+                    "Hadamard packs require base_model_type=\"qwen3_5\", but the key is not a \
+                     string: {value}"
+                )
+            })?,
+            None => "qwen3_5",
+        };
         if base_model_type != "qwen3_5" {
             return Err(format!(
                 "Hadamard packs require base_model_type=\"qwen3_5\", got {base_model_type:?}"
