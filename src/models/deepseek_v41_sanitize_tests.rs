@@ -67,9 +67,16 @@ fn canonical_map() -> WeightMap {
         &[2],
     );
     for proj in ["gate_proj", "up_proj", "down_proj"] {
-        ones(
+        // Two experts stacked in config order. Expert 1's plane is distinct
+        // from expert 0's so the value comparison below cannot pass on a
+        // shape-only match.
+        let stacked: Vec<f32> = (0..32)
+            .map(|index| if index < 16 { 1.0 } else { 2.0 })
+            .collect();
+        put(
             &mut m,
             &format!("model.layers.0.mlp.experts.switch_mlp.{proj}.weight"),
+            &stacked,
             &[2, 4, 4],
         );
         ones(
@@ -151,12 +158,15 @@ fn vlm_map() -> WeightMap {
     m
 }
 
-fn summarized(map: &WeightMap) -> Vec<(String, Vec<i32>)> {
-    let mut out: Vec<(String, Vec<i32>)> = map
+/// Keys, shapes and values, sorted by key. A shape-only match would let a
+/// layout that rewrote a value normalize "equivalently", so the three-layout
+/// test compares the arrays themselves.
+fn detailed(map: &WeightMap) -> Vec<(String, Vec<i32>, Vec<f32>)> {
+    let mut out: Vec<(String, Vec<i32>, Vec<f32>)> = map
         .iter()
-        .map(|(k, v)| (k.clone(), mlxcel_core::array_shape(v)))
+        .map(|(k, v)| (k.clone(), mlxcel_core::array_shape(v), array_to_vec_f32(v)))
         .collect();
-    out.sort();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
 
@@ -167,9 +177,9 @@ fn three_key_layouts_normalize_to_the_same_weight_map() {
     let native = sanitize_weights(&native_map(), &args).expect("native");
     let vlm = sanitize_weights(&vlm_map(), &args).expect("vlm");
 
-    let expected = summarized(&canonical);
-    assert_eq!(summarized(&native), expected, "native layout diverged");
-    assert_eq!(summarized(&vlm), expected, "mlx-vlm layout diverged");
+    let expected = detailed(&canonical);
+    assert_eq!(detailed(&native), expected, "native layout diverged");
+    assert_eq!(detailed(&vlm), expected, "mlx-vlm layout diverged");
     assert_eq!(expected.len(), canonical.len());
 }
 
