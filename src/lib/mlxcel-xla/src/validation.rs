@@ -972,6 +972,55 @@ pub(crate) static STRUCTURAL_FAMILIES: &[StructuralFixture] = &[
         must_contain: &["['q_norm']", "['post_ff_ln']", "params['lm_head']"],
         must_not_contain: &["['in_ln']", "['pre_ff_ln']"],
     },
+    // Qwen3-Next (issue #3353): three GatedDeltaNet layers plus one gated full
+    // attention layer, softmax MoE on the even layers, and a gated shared expert.
+    // The fused `in_proj_qkvz` / `in_proj_ba` layout exercises the per-head
+    // unwrap; `delta_s` / `delta_conv` are the threaded state.
+    StructuralFixture {
+        arch: "qwen3_next",
+        config_json: r#"{"model_type":"qwen3_next","hidden_size":8,"num_hidden_layers":4,
+            "intermediate_size":16,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":4,
+            "vocab_size":12,"rms_norm_eps":1e-6,
+            "rope_parameters":{"rope_theta":10000.0,"partial_rotary_factor":0.5},
+            "layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],
+            "linear_num_key_heads":1,"linear_num_value_heads":2,"linear_key_head_dim":4,
+            "linear_value_head_dim":4,"linear_conv_kernel_dim":4,"num_experts":4,
+            "num_experts_per_tok":2,"decoder_sparse_step":2,"moe_intermediate_size":8,
+            "shared_expert_intermediate_size":8,"norm_topk_prob":true,"tie_word_embeddings":true}"#,
+        must_contain: &[
+            "in_proj_qkvz",
+            "in_proj_ba",
+            "delta_s",
+            "delta_conv",
+            "['q_norm']",
+            "shared_expert_gate",
+        ],
+        must_not_contain: &["in_proj_z", "in_proj_a"],
+    },
+    // Qwen3.5 text (issue #3353): the same hybrid with the separate projection
+    // layout, nested under a VLM wrapper. The vision tower is ignored.
+    StructuralFixture {
+        arch: "qwen3_5",
+        config_json: r#"{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text",
+            "hidden_size":8,"num_hidden_layers":4,"intermediate_size":16,
+            "num_attention_heads":2,"num_key_value_heads":1,"head_dim":4,"vocab_size":12,
+            "rms_norm_eps":1e-6,
+            "rope_parameters":{"rope_theta":10000.0,"partial_rotary_factor":0.5},
+            "layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],
+            "linear_num_key_heads":1,"linear_num_value_heads":2,"linear_key_head_dim":4,
+            "linear_value_head_dim":4,"linear_conv_kernel_dim":4,"tie_word_embeddings":true},
+            "tie_word_embeddings":true}"#,
+        must_contain: &[
+            "in_proj_qkv",
+            "in_proj_z",
+            "in_proj_b",
+            "in_proj_a",
+            "delta_s",
+            "delta_conv",
+            "['q_norm']",
+        ],
+        must_not_contain: &["in_proj_qkvz", "in_proj_ba"],
+    },
 ];
 
 #[cfg(test)]

@@ -49,6 +49,7 @@ mod builder;
 mod config;
 mod delta;
 mod delta_chunk;
+mod delta_model;
 #[cfg(test)]
 mod delta_tests;
 mod falcon_h1_config;
@@ -85,6 +86,7 @@ pub(crate) mod production_probe_ops;
 mod quant_scale;
 mod qwen2_5_vl;
 mod qwen2_vl;
+mod qwen3_next_config;
 mod qwen3_vl;
 mod qwen3_vl_ops;
 mod recurrent_checkpoint;

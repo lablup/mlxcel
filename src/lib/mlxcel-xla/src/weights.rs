@@ -201,7 +201,43 @@ fn push_phi4_lora_pair(out: &mut Vec<WeightSpec>, stem: &str, adapter: &str) {
 /// dt_bias, A_log, D, gated-norm weight, and out_proj (+ bias). The two
 /// projections go through [`push_proj`] like every other linear weight, so the
 /// packed and f16-resident paths line up with `take_weight`.
+/// One GatedDeltaNet layer's tensors (issue #3353), in exactly the order
+/// `take_delta_mixer_weights` (`emitter/delta_model.rs`) declares them: the
+/// delta input projections (fused `in_proj_qkvz` / `in_proj_ba` for Qwen3-Next,
+/// separate `in_proj_qkv` / `in_proj_z` / `in_proj_b` / `in_proj_a` for
+/// Qwen3.5), the short-conv weight, `dt_bias`, `A_log`, the gated norm weight,
+/// and `out_proj`. The projections go through [`push_proj`] like every other
+/// linear weight.
+fn push_delta_layer_specs(out: &mut Vec<WeightSpec>, cfg: &Config, p: &str, quant: bool) {
+    cfg.delta
+        .as_ref()
+        .expect("a GatedDelta mixer implies a DeltaConfig");
+    let m = format!("{p}linear_attn.");
+    if cfg.delta_fused_proj {
+        push_proj(out, format!("{m}in_proj_qkvz.weight"), quant);
+        push_proj(out, format!("{m}in_proj_ba.weight"), quant);
+    } else {
+        push_proj(out, format!("{m}in_proj_qkv.weight"), quant);
+        push_proj(out, format!("{m}in_proj_z.weight"), quant);
+        push_proj(out, format!("{m}in_proj_b.weight"), quant);
+        push_proj(out, format!("{m}in_proj_a.weight"), quant);
+    }
+    // The conv weight is a `[conv_dim, 1, K]` depthwise kernel, uploaded as-is.
+    out.push(WeightSpec::Whole(format!("{m}conv1d.weight")));
+    for name in ["dt_bias", "A_log", "norm.weight"] {
+        out.push(WeightSpec::Whole(format!("{m}{name}")));
+    }
+    push_proj(out, format!("{m}out_proj.weight"), quant);
+}
+
 fn push_ssm_layer_specs(out: &mut Vec<WeightSpec>, cfg: &Config, p: &str, quant: bool) {
+    // A GatedDeltaNet layer (Qwen3-Next / Qwen3.5, issue #3353) has no block
+    // `norm` here: its `input_layernorm` / `post_attention_layernorm` are pushed
+    // by the general layer list, and only the mixer tensors belong to this path.
+    if cfg.delta.is_some() {
+        push_delta_layer_specs(out, cfg, p, quant);
+        return;
+    }
     let ssm = cfg
         .ssm
         .as_ref()

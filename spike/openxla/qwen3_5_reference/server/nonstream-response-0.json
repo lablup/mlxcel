@@ -1,0 +1,26 @@
+{
+  "request": 0,
+  "mode": "nonstream",
+  "started": 1796119860.7489815,
+  "ended": 1796119866.9060385,
+  "body": {
+    "id": "cmpl-28830c0a-1d34-40c7-982b-f49218b2290c",
+    "object": "text_completion",
+    "created": 1796119866,
+    "model": "qwen3.5-0.8b",
+    "system_fingerprint": null,
+    "choices": [
+      {
+        "index": 0,
+        "text": " Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe capital of France is Paris.\nThe capital of France is",
+        "finish_reason": "length",
+        "logprobs": null
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 5,
+      "completion_tokens": 40,
+      "total_tokens": 45
+    }
+  }
+}

@@ -45,6 +45,10 @@ pub enum MixerKind {
     Rwkv7,
     /// RecurrentGemma's RG-LRU diagonal recurrence (`N = 1`, issue #3356).
     RgLru,
+    /// A Qwen3-Next / Qwen3.5 GatedDeltaNet layer: a short causal conv, the
+    /// gated delta-rule recurrence ([`DeltaConfig`](super::delta::DeltaConfig)),
+    /// and a gated RMSNorm, followed by a dense or MoE FFN (issue #3353).
+    GatedDelta,
     /// A feed-forward-only block (no token mixer or persistent state).
     None,
 }
@@ -61,6 +65,7 @@ impl MixerKind {
                 | Self::Plamo2Mamba
                 | Self::Rwkv7
                 | Self::RgLru
+                | Self::GatedDelta
         )
     }
 
@@ -81,6 +86,7 @@ impl MixerKind {
             MixerKind::Plamo2Mamba => "plamo2",
             MixerKind::Rwkv7 => "rwkv7",
             MixerKind::RgLru => "recurrent_gemma",
+            MixerKind::GatedDelta => "qwen3_next",
             MixerKind::None => "ffn",
         }
     }
@@ -126,7 +132,13 @@ impl Config {
             WeightScheme::Rwkv7 => li < self.n_layers,
             // Every RecurrentGemma block, RG-LRU or attention, ends in its MLP.
             WeightScheme::RecurrentGemma => li < self.n_layers,
-            _ => self.layer_mixer(li).has_attention(),
+            // Every Qwen3-Next / Qwen3.5 block, delta or attention, ends in a
+            // dense or MoE FFN.
+            WeightScheme::Qwen35 => li < self.n_layers,
+            _ => {
+                self.layer_mixer(li).has_attention()
+                    || self.layer_mixer(li) == MixerKind::GatedDelta
+            }
         }
     }
 
@@ -220,6 +232,35 @@ impl Config {
                 StateTensorSpec {
                     name: "shift_ffn",
                     dims: vec![layers, self.hidden],
+                    elem: StateElem::F32,
+                },
+            ];
+        }
+        if layers == 0 {
+            return Vec::new();
+        }
+        // A GatedDeltaNet hybrid (Qwen3-Next / Qwen3.5) threads the delta-rule
+        // state first, then its short-conv tail (issue #3353). The two are
+        // independent per layer, so the order is fixed here and mirrored by
+        // `RecurrentLayers`.
+        if let Some(delta) = &self.delta {
+            return vec![
+                StateTensorSpec {
+                    name: "delta_s",
+                    dims: {
+                        let mut dims = vec![layers];
+                        dims.extend(delta.state_dims());
+                        dims
+                    },
+                    elem: StateElem::F32,
+                },
+                StateTensorSpec {
+                    name: "delta_conv",
+                    dims: {
+                        let mut dims = vec![layers];
+                        dims.extend(delta.conv_state_dims());
+                        dims
+                    },
                     elem: StateElem::F32,
                 },
             ];
