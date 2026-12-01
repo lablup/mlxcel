@@ -498,6 +498,9 @@ fn early_mlx_unknown_gate_or_projection_names_the_key() {
     for leaf in [
         "unknown_message_gate.down_proj.weight",
         "q_message_gate.unknown.weight",
+        "q_message_gate.down_proj.scales",
+        "q_message_gate.down_proj.bias",
+        "q_message_gate.sub.down_proj.weight",
     ] {
         let key = format!("{TEXT_PREFIX}layers.6.{leaf}");
         let mut weights = WeightMap::new();
@@ -521,5 +524,25 @@ fn early_mlx_and_converted_message_queries_collide() {
     assert_eq!(
         error,
         format!("Inkling 2 checkpoint maps two tensors onto {TEXT_PREFIX}message_queries")
+    );
+}
+
+#[test]
+fn early_mlx_and_converted_controller_keys_collide() {
+    let mut weights = WeightMap::new();
+    for leaf in [
+        "controllers.attn.down_weight",
+        "q_message_gate.down_proj.weight",
+    ] {
+        weights.insert(format!("{TEXT_PREFIX}layers.6.{leaf}"), bf16(&[H]));
+    }
+    let error = sanitize_weights(weights, H as usize)
+        .err()
+        .expect("must fail");
+    assert_eq!(
+        error,
+        format!(
+            "Inkling 2 checkpoint maps two tensors onto {TEXT_PREFIX}layers.6.controllers.attn.down_weight"
+        )
     );
 }

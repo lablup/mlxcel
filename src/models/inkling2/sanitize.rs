@@ -128,9 +128,6 @@ pub(crate) fn sanitize_weights(
             && layer.bytes().all(|b| b.is_ascii_digit())
             && let Some((gate_module, projection)) = leaf.split_once('.')
             && let Some(gate) = gate_module.strip_suffix("_message_gate")
-            && projection
-                .strip_suffix(".weight")
-                .is_some_and(|p| !p.contains('.'))
         {
             let target = message_gate_target(gate, projection)
                 .ok_or_else(|| format!("Unmapped Inkling 2 checkpoint key: {key}"))?;
