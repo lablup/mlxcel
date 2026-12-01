@@ -21,7 +21,7 @@
 //! each row alone.
 
 use super::super::Gemma3Wrapper;
-use super::snapshot_prompt_cache::{bare_wrapper, ids, to_vec_f32};
+use super::snapshot_prompt_cache::{VOCAB, bare_wrapper, ids, to_vec_f32};
 use crate::models::pooled_model::Pooled;
 use mlxcel_core::cache::{LayerState, SequenceId};
 use mlxcel_core::generate::LanguageModel;
@@ -151,7 +151,7 @@ fn a_batched_paged_decode_matches_each_row_alone() {
         }
     }
     for step in 0..24 {
-        let tokens = [(step % 50) + 1, (step % 37) + 2];
+        let tokens = [(step % (VOCAB - 1)) + 1, ((step + 2) % (VOCAB - 1)) + 1];
         let input = mlxcel_core::from_slice_i32(&tokens, &[2, 1]);
         let logits = batched
             .try_forward_batched_with_ids(&input, Some(&seqs), &mut [], None)
