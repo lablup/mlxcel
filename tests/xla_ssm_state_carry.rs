@@ -442,3 +442,23 @@ fn state_allocation_counters_show_one_allocation_per_reset() {
     engine.prefill_slot_logits(1, PROMPTS[1]).expect("admit");
     assert_eq!(batch_state_allocation_counters(), (2, 2 * per_set));
 }
+
+mod common;
+#[path = "common/xla_fault_isolation.rs"]
+mod fault_isolation;
+
+#[test]
+#[ignore = "requires the pinned IREE runtime and compiler"]
+fn mamba2_batch_isolates_request_failures() {
+    let model = create_tiny_mamba2();
+    fault_isolation::check_fault_isolation(model.path(), &device(), CAPACITY);
+}
+
+#[test]
+#[ignore = "requires the Mamba2 checkpoint and pinned IREE runtime and compiler"]
+fn mamba2_130m_batch_isolates_request_failures() {
+    let model = common::repo_model_dir("hf/mamba2-130m");
+    if model.exists() {
+        fault_isolation::check_fault_isolation(&model, &device(), CAPACITY);
+    }
+}

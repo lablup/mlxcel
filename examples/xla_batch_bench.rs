@@ -227,6 +227,7 @@ fn drive(
                     streams[row].push(token);
                     seen[row] += 1;
                 }
+                EngineEvent::Failed { req_id, error } => panic!("request {req_id} failed: {error}"),
                 EngineEvent::Finished { req_id, reason } => {
                     let row = *row_of
                         .get(&req_id)

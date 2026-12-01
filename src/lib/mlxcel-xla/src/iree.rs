@@ -403,6 +403,8 @@ unsafe extern "C" {
     #[cfg(feature = "test-support")]
     fn xla_test_set_slot_store_failure(c: *mut XlaCtx, fail: c_int);
     #[cfg(feature = "test-support")]
+    fn xla_test_set_decode_failure(c: *mut XlaCtx, rc: c_int);
+    #[cfg(feature = "test-support")]
     fn xla_test_slot_valid(c: *const XlaCtx, slot: c_int) -> c_int;
     /// Test support (issue #2961): resident-weight upload call and byte
     /// counters, so a device test can prove every weight uploads once and a
@@ -4482,6 +4484,13 @@ impl IreeRaggedLlama {
     pub fn test_set_slot_store_failure(&mut self, fail: bool) {
         // Safety: `self.ctx` remains valid for the lifetime of this engine.
         unsafe { xla_test_set_slot_store_failure(self.ctx, i32::from(fail)) };
+    }
+
+    /// Return `rc` from ragged decode before executing the graph. Zero clears the hook.
+    #[cfg(feature = "test-support")]
+    pub fn test_set_decode_failure(&mut self, rc: i32) {
+        // SAFETY: this engine owns a live context for the duration of the call.
+        unsafe { xla_test_set_decode_failure(self.ctx, rc) };
     }
 
     /// Fail after writing the first recurrent tensor, with both KV transfers

@@ -72,6 +72,7 @@ fn options(
         admission_notification: None,
         count_prompt_only: false,
         model_reasoning_effort: None,
+        diffusion: Default::default(),
     }
 }
 

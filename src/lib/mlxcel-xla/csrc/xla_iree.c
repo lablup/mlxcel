@@ -220,6 +220,9 @@ typedef struct xla_ctx {
   // Test-only hook: fail the slot store after its first transfer (the K
   // transfer, or the first state transfer of an attention-free model).
   int32_t rg_fail_slot_store;
+#ifdef MLXCEL_XLA_TEST_SUPPORT
+  int32_t rg_decode_failure;
+#endif
   // Test-only hook (issue #3339): fail preparing the zero state, so a device
   // test can drive the failed-reset path.
   int32_t fail_state_zero;
@@ -279,6 +282,10 @@ void xla_test_batch_kv_reset_counters(void) {
 // Expose validity so device tests can prove both torn-store boundaries reject.
 void xla_test_set_slot_store_failure(xla_ctx* c, int32_t fail) {
   if (c) c->rg_fail_slot_store = fail == 2 ? 2 : (fail ? 1 : 0);
+}
+
+void xla_test_set_decode_failure(xla_ctx* c, int32_t rc) {
+  if (c) c->rg_decode_failure = rc;
 }
 
 int32_t xla_test_slot_valid(const xla_ctx* c, int32_t slot) {
@@ -3158,6 +3165,9 @@ static int xla_llama_decode_ragged_inner(
             "position/length/vocab/output contract\n");
     return 1;
   }
+#ifdef MLXCEL_XLA_TEST_SUPPORT
+  if (c->rg_decode_failure) return c->rg_decode_failure;
+#endif
   bool state_ready = true;
   for (int32_t i = 0; i < c->n_state; ++i) {
     if (!c->sscache_b[i]) state_ready = false;

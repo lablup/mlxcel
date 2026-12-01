@@ -125,6 +125,8 @@ pub enum FinishReason {
 pub enum EngineEvent {
     /// A newly generated token.
     Token { req_id: u64, token: i32 },
+    /// Terminal failure isolated to this request.
+    Failed { req_id: u64, error: String },
     /// The request finished; it produces no further events.
     Finished { req_id: u64, reason: FinishReason },
 }
@@ -488,10 +490,18 @@ where
 /// fed by a FIFO queue. See the module docs.
 #[cfg(feature = "iree")]
 pub struct XlaBatchEngine {
+    consecutive_decode_failures: u8,
     engine: IreeRaggedLlama,
     sched: Scheduler,
     model_path: PathBuf,
     device: String,
+}
+
+#[cfg(feature = "iree")]
+fn is_unrecoverable(error: &str) -> bool {
+    ["(status 13)", "(status 14)", "(status 15)"]
+        .iter()
+        .any(|suffix| error.ends_with(suffix))
 }
 
 /// Index of the smallest capacity in `capacities` (ascending) that admits
@@ -589,6 +599,7 @@ impl XlaBucketSet {
         for (index, capacity) in wanted.iter().enumerate().skip(1) {
             match base.load_bucket(model_path, device, *capacity) {
                 Ok(engine) => engines.push(XlaBatchEngine {
+                    consecutive_decode_failures: 0,
                     engine,
                     sched: Scheduler::new_with_id_stride(b_max, eos.clone(), index as u64, stride),
                     model_path: model_path.to_path_buf(),
@@ -602,6 +613,7 @@ impl XlaBucketSet {
         engines.insert(
             0,
             XlaBatchEngine {
+                consecutive_decode_failures: 0,
                 engine: base,
                 sched: Scheduler::new_with_id_stride(b_max, eos, 0, stride),
                 model_path: model_path.to_path_buf(),
@@ -823,9 +835,8 @@ impl XlaBucketSet {
     ///
     /// # Errors
     ///
-    /// Returns the first bucket failure, after the buckets before it have
-    /// already stepped; their events are lost with the error, which matches how
-    /// a single engine reports a failed step.
+    /// Returns the first unrecoverable bucket failure. Recoverable failures
+    /// are per-request events and other buckets continue stepping.
     pub fn pump(&mut self) -> Result<Vec<EngineEvent>, String> {
         let mut events = Vec::new();
         for bucket in &mut self.buckets {
@@ -840,6 +851,12 @@ impl XlaBucketSet {
 
 #[cfg(feature = "iree")]
 impl XlaBatchEngine {
+    /// Device failure injection for integration tests.
+    #[cfg(feature = "test-support")]
+    pub fn test_engine_mut(&mut self) -> &mut IreeRaggedLlama {
+        &mut self.engine
+    }
+
     /// Load a batched engine for `model_path` with `b_max` slots on `device`
     /// (`"local-task"` for CPU, `"cuda"` in a cuda build). Compiles the bundled
     /// prefill + the ragged decode graph for `b_max`, uploads the weights
@@ -865,6 +882,7 @@ impl XlaBatchEngine {
         let engine = IreeRaggedLlama::load(model_path, device, b_max, context_capacity)?;
         let eos = crate::read_eos(model_path);
         Ok(Self {
+            consecutive_decode_failures: 0,
             engine,
             sched: Scheduler::new(b_max, eos),
             model_path: model_path.to_path_buf(),
@@ -1079,7 +1097,7 @@ impl XlaBatchEngine {
     ///
     /// # Errors
     ///
-    /// Propagates prefill / decode execution failures.
+    /// Returns a device failure or the third consecutive failed decode step.
     pub fn pump(&mut self) -> Result<Vec<EngineEvent>, String> {
         let eos = self.sched.eos.clone();
         let mut events = Vec::new();
@@ -1087,27 +1105,37 @@ impl XlaBatchEngine {
         // ADMIT: fill free slots from the queue. The device-side prefill writes
         // only the admitted slot's KV region, so live slots are not disturbed; its
         // first-token logits are sampled here per the request's params.
-        for s in self.sched.free_slots() {
-            let Some(p) = self.sched.pop_next_pending() else {
-                break;
-            };
-            let logits = match &p.input {
-                PendingInput::Tokens(prompt) => self.engine.prefill_slot_logits(s, prompt)?,
-                PendingInput::Prepared(prepared) => {
-                    self.engine.prefill_prepared_slot_logits(s, prepared)?
+        'slots: for s in self.sched.free_slots() {
+            let (p, logits) = loop {
+                let Some(p) = self.sched.pop_next_pending() else {
+                    break 'slots;
+                };
+                let logits = match &p.input {
+                    PendingInput::Tokens(prompt) => self.engine.prefill_slot_logits(s, prompt),
+                    PendingInput::Prepared(prepared) => {
+                        self.engine.prefill_prepared_slot_logits(s, prepared)
+                    }
+                    PendingInput::Gemma3nPrepared {
+                        prepared,
+                        dense_ple,
+                    } => self
+                        .engine
+                        .prefill_gemma3n_prepared_slot_logits(s, prepared, dense_ple),
+                    PendingInput::DeepStackPrepared {
+                        prepared,
+                        deepstack,
+                    } => self
+                        .engine
+                        .prefill_deepstack_prepared_slot_logits(s, prepared, deepstack),
+                };
+                match logits {
+                    Ok(logits) => break (p, logits),
+                    Err(error) if is_unrecoverable(&error) => return Err(error),
+                    Err(error) => events.push(EngineEvent::Failed {
+                        req_id: p.req_id,
+                        error,
+                    }),
                 }
-                PendingInput::Gemma3nPrepared {
-                    prepared,
-                    dense_ple,
-                } => self
-                    .engine
-                    .prefill_gemma3n_prepared_slot_logits(s, prepared, dense_ple)?,
-                PendingInput::DeepStackPrepared {
-                    prepared,
-                    deepstack,
-                } => self
-                    .engine
-                    .prefill_deepstack_prepared_slot_logits(s, prepared, deepstack)?,
             };
             let mut rng = resolve_seed(&p.params, p.req_id);
             // History-based penalties see the prompt plus generated tokens (the
@@ -1172,21 +1200,42 @@ impl XlaBatchEngine {
                 pos[s] = st.cache_len;
             }
         }
-        let logits = match self.engine.position_mode() {
+        let decoded = match self.engine.position_mode() {
             PreparedPositionMode::OneD => {
                 self.engine
-                    .decode_ragged_logits_with_modes(&adapter_modes, &tok, &pos, &clen)?
+                    .decode_ragged_logits_with_modes(&adapter_modes, &tok, &pos, &clen)
             }
             PreparedPositionMode::Mrope3D => {
-                let mrope_positions =
-                    mrope_slot_coordinates(&self.sched.slots, self.engine.context_capacity())
-                        .map_err(|error| error.to_string())?;
-                self.engine.decode_ragged_mrope_logits_with_modes(
-                    &adapter_modes,
-                    &tok,
-                    &mrope_positions,
-                    &clen,
-                )?
+                mrope_slot_coordinates(&self.sched.slots, self.engine.context_capacity())
+                    .map_err(|error| error.to_string())
+                    .and_then(|positions| {
+                        self.engine.decode_ragged_mrope_logits_with_modes(
+                            &adapter_modes,
+                            &tok,
+                            &positions,
+                            &clen,
+                        )
+                    })
+            }
+        };
+        let logits = match decoded {
+            Ok(logits) => {
+                self.consecutive_decode_failures = 0;
+                logits
+            }
+            Err(error) => {
+                self.consecutive_decode_failures =
+                    self.consecutive_decode_failures.saturating_add(1);
+                if is_unrecoverable(&error) || self.consecutive_decode_failures >= 3 {
+                    return Err(error);
+                }
+                for slot in self.sched.slots.iter_mut().filter_map(Option::take) {
+                    events.push(EngineEvent::Failed {
+                        req_id: slot.req_id,
+                        error: error.clone(),
+                    });
+                }
+                return Ok(events);
             }
         };
         let vocab = self.engine.vocab();
