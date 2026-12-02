@@ -47,61 +47,77 @@ pub(crate) fn field_error(field: impl Into<String>, reason: impl Into<String>) -
     }
 }
 
-/// The two supported quantization layouts of a row.
+/// Quantization parameters of a packed PLE row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PleQuantization {
-    /// `(bits, group_size, mode) = (4, 32, "affine")`: `weight` U32, `scales`
-    /// BF16, `biases` BF16.
-    Affine4x32,
-    /// `(4, 16, "nvfp4")`: `weight` U32, `scales` U8.
-    Nvfp4x16,
+pub struct PleQuantization {
+    pub(crate) bits: u8,
+    group_size: u16,
+    pub(crate) mode: PleMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PleMode {
+    Affine,
+    Nvfp4,
 }
 
 impl PleQuantization {
-    pub const BITS: i32 = 4;
-
     pub(crate) fn from_fields(
         bits: Option<u64>,
         group: Option<u64>,
         mode: Option<&str>,
     ) -> Option<Self> {
-        match (bits, group, mode) {
-            (Some(4), Some(32), Some("affine")) => Some(Self::Affine4x32),
-            (Some(4), Some(16), Some("nvfp4")) => Some(Self::Nvfp4x16),
-            _ => None,
-        }
+        let (bits, group_size, mode) = match (bits?, group?, mode?) {
+            (bits @ (1..=6 | 8), 32, "affine") => (bits as u8, 32, PleMode::Affine),
+            (4, 16, "nvfp4") => (4, 16, PleMode::Nvfp4),
+            _ => return None,
+        };
+        Some(Self {
+            bits,
+            group_size,
+            mode,
+        })
     }
 
     pub fn group_size(self) -> usize {
-        match self {
-            Self::Affine4x32 => 32,
-            Self::Nvfp4x16 => 16,
+        usize::from(self.group_size)
+    }
+
+    pub(crate) fn row_alignment(self) -> usize {
+        match self.mode {
+            PleMode::Affine => self.group_size(),
+            // MLX dequantizes four packed NVFP4 words at a time.
+            PleMode::Nvfp4 => 32,
         }
     }
 
+    pub(crate) fn packed_row_bytes(self, row_width: usize) -> usize {
+        row_width / 8 * usize::from(self.bits)
+    }
+
     pub fn mode(self) -> &'static str {
-        match self {
-            Self::Affine4x32 => "affine",
-            Self::Nvfp4x16 => "nvfp4",
+        match self.mode {
+            PleMode::Affine => "affine",
+            PleMode::Nvfp4 => "nvfp4",
         }
     }
 
     /// `(name, safetensors dtype, item bytes)` in on-disk record order.
     pub fn tensors(self) -> &'static [(&'static str, &'static str, usize)] {
-        match self {
-            Self::Affine4x32 => &[
+        match self.mode {
+            PleMode::Affine => &[
                 ("weight", "U32", 4),
                 ("scales", "BF16", 2),
                 ("biases", "BF16", 2),
             ],
-            Self::Nvfp4x16 => &[("weight", "U32", 4), ("scales", "U8", 1)],
+            PleMode::Nvfp4 => &[("weight", "U32", 4), ("scales", "U8", 1)],
         }
     }
 
     /// Bytes of a tensor in one row of width `row_width`.
     pub fn tensor_row_bytes(self, name: &str, item_bytes: usize, row_width: usize) -> usize {
         if name == "weight" {
-            row_width / 2
+            self.packed_row_bytes(row_width)
         } else {
             row_width / self.group_size() * item_bytes
         }
@@ -116,7 +132,7 @@ impl PleQuantization {
     }
 
     pub(crate) fn manifest_json(self) -> Value {
-        serde_json::json!({"bits": 4, "group_size": self.group_size(), "mode": self.mode()})
+        serde_json::json!({"bits": self.bits, "group_size": self.group_size(), "mode": self.mode()})
     }
 }
 
@@ -206,16 +222,19 @@ impl PleManifest {
         let base = manifest_path.parent().unwrap_or_else(|| Path::new(""));
         let source_root = base.join(source_root);
         let row_width = expect_u64(&manifest["row_width"], "row_width")? as usize;
-        if row_width == 0 || !row_width.is_multiple_of(quantization.group_size()) {
+        if row_width == 0 || !row_width.is_multiple_of(quantization.row_alignment()) {
             return Err(field_error(
                 "row_width",
                 format!(
-                    "{row_width} must be positive and divisible by group_size {}",
-                    quantization.group_size()
+                    "{row_width} must be positive and divisible by the row alignment {}",
+                    quantization.row_alignment()
                 ),
             ));
         }
-        if row_width > i32::MAX as usize {
+        // MLX multiplies the packed word count by 32 before dividing by the bit width.
+        if row_width > i32::MAX as usize
+            || quantization.packed_row_bytes(row_width) > i32::MAX as usize / 8
+        {
             return Err(field_error(
                 "row_width",
                 "exceeds the MLX i32 dimension limit",
@@ -261,7 +280,7 @@ fn parse_quantization(value: &Value) -> Result<PleQuantization, PleManifestError
     let group = object.get("group_size").and_then(Value::as_u64);
     let mode = object.get("mode").and_then(Value::as_str);
     PleQuantization::from_fields(bits, group, mode)
-        .ok_or_else(|| field_error("quantization", format!("unsupported PLE quantization {value}: only affine 4-bit group 32 and nvfp4 4-bit group 16 are defined")))
+        .ok_or_else(|| field_error("quantization", format!("unsupported PLE quantization {value}: only affine 1–6 or 8-bit group 32 and nvfp4 4-bit group 16 are defined")))
 }
 
 pub(crate) fn expect_u64(value: &Value, field: &str) -> Result<u64, PleManifestError> {
@@ -400,7 +419,7 @@ fn parse_ranges(
                 ));
             }
             let expected_width = if name == "weight" {
-                (row_width / 8) as u64
+                (quantization.packed_row_bytes(row_width) / 4) as u64
             } else {
                 groups
             };
@@ -408,7 +427,7 @@ fn parse_ranges(
                 let what = if name == "weight" {
                     "packed weight width does not match row_width"
                 } else {
-                    "auxiliary tensor shape does not match the Q4 group layout"
+                    "auxiliary tensor shape does not match the quantization group layout"
                 };
                 return Err(field_error(
                     tensor_field("shape"),
