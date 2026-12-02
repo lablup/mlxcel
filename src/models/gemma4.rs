@@ -6277,7 +6277,20 @@ impl Gemma4Wrapper {
                 rows[row].len()
             ));
         }
-        if let [state] = rows {
+        // A decode-graph step (issue #3668) runs a single row's plain decode
+        // token through the batched forward below: its RoPE offsets, write
+        // slots and page tables are then staged arrays, where the single-row
+        // forward hands them over as host values.
+        let graph_step_row = mlxcel_core::step_graph::structure_active()
+            && shape[1] == 1
+            && request.mask.is_none()
+            && request.input_embeddings.is_none()
+            && request.last_pos.is_none()
+            && per_layer_inputs.is_none()
+            && bidirectional_block_ids.is_none();
+        if let [state] = rows
+            && !graph_step_row
+        {
             return Ok(self.forward_layer_state_row(
                 request.input_ids,
                 request,

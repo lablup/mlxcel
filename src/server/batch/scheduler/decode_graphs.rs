@@ -50,10 +50,10 @@ impl BatchScheduler {
 
     /// Whether this tick runs as a decode-graph step: decode graphs are on,
     /// every row shares one greedy fused draw with no mask, override or
-    /// logprobs payload (a token bias is fine), nothing trims the KV
-    /// mid-decode, no
-    /// speculative dispatch drives the tick, and every row (pad rows
-    /// included) keeps its KV in the paged pool. Such a tick takes the
+    /// logprobs payload (a token bias is fine), no speculative dispatch
+    /// drives the tick, and every row (pad rows included) keeps its KV in
+    /// the paged pool. A `--max-kv-size` trim moves a row's page table,
+    /// which is staged data. Such a tick takes the
     /// synchronous step, where `Engine::step_padded` applies the same rule.
     ///
     /// Used by: `run_decode_tick`
@@ -65,9 +65,6 @@ impl BatchScheduler {
     pub(super) fn decode_graph_decline(&mut self, seq_ids: &[SequenceId]) -> Option<&'static str> {
         if self.engine.decode_graphs().is_none() {
             return Some("decode graphs are off");
-        }
-        if self.max_kv_size.is_some() {
-            return Some("--max-kv-size trims the KV mid-decode");
         }
         if self.should_dispatch_speculative() {
             return Some("a speculative dispatch drives the tick");

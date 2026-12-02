@@ -71,6 +71,8 @@ struct Entry {
     key: StepKey,
     graph: StepGraph,
     bucket: usize,
+    /// Bytes of the buffers the graph keeps alive.
+    held_bytes: usize,
     last_used: u64,
 }
 
@@ -180,7 +182,7 @@ impl DecodeGraphs {
     pub fn stats(&self) -> DecodeGraphStats {
         DecodeGraphStats {
             graphs: self.entries.len(),
-            held_bytes: self.entries.iter().map(|e| e.graph.info().held_bytes).sum(),
+            held_bytes: self.entries.iter().map(|e| e.held_bytes).sum(),
             ..self.stats
         }
     }
@@ -353,6 +355,7 @@ impl DecodeGraphs {
             key,
             graph,
             bucket,
+            held_bytes: info.held_bytes,
             last_used: self.clock,
         });
         // Keep the buffers the graphs hold within the byte cap, oldest

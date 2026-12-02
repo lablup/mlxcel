@@ -362,8 +362,8 @@ impl BatchScheduler {
             };
             if !live.is_empty() {
                 self.dispatch_sync_decode(&live);
-                self.publish_decode_graph_stats();
             }
+            self.publish_decode_graph_stats();
             return;
         }
         let params = self.lookahead_params(seq_ids);

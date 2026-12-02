@@ -706,12 +706,6 @@ fn a_speculative_dispatch_keeps_the_tick_off_the_graphs() {
         sched.decode_graph_tick(&ids),
         "a plain greedy tick is a graph tick"
     );
-    sched.max_kv_size = Some(4096);
-    assert!(
-        !sched.decode_graph_tick(&ids),
-        "--max-kv-size trims mid-decode"
-    );
-    sched.max_kv_size = None;
     sched.speculative_dispatch = crate::server::SpeculativeDispatch::Mtp {
         draft_model_path: PathBuf::from("unused"),
         block_size: 4,
