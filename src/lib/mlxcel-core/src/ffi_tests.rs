@@ -5372,3 +5372,93 @@ fn item_readers_convert_across_widths() {
         );
     }
 }
+
+/// Issue #3665: on bf16 decode-shaped input the one-launch forms are no
+/// less accurate than the per-row forms. Against an f32 reference of the same
+/// rotation, the batched result's error never exceeds the per-row result's.
+/// Measured on GB10: bit-identical except one element at one ulp in the
+/// uniform-offset proportional case, which is why the check is not equality.
+#[test]
+fn test_batched_rope_bf16_no_less_accurate_than_per_row() {
+    let (b, h, d) = (4, 8, 256);
+    let vals: Vec<f32> = (0..b * h * d)
+        .map(|i| ((i as f32) * 0.37).sin() * 3.0)
+        .collect();
+    let x_t = transpose_axes(
+        &astype(&from_slice_f32(&vals, &[b, 1, h, d]), dtype::BFLOAT16),
+        &[0, 2, 1, 3],
+    );
+    // Gemma 4 proportional table: 32 rotated pairs, `inf` tail.
+    let fv: Vec<f32> = (0..d / 2)
+        .map(|i| {
+            if i < 32 {
+                1_000_000f32.powf(2.0 * i as f32 / d as f32)
+            } else {
+                f32::INFINITY
+            }
+        })
+        .collect();
+    let freqs = from_slice_f32(&fv, &[d / 2]);
+    let max_diff = |a: &MlxArray, b: &MlxArray| {
+        let m = max_all(&abs(&subtract(
+            &astype(a, dtype::FLOAT32),
+            &astype(b, dtype::FLOAT32),
+        )));
+        eval(&m);
+        item_f32(&m)
+    };
+    for offsets in [[37, 37, 37, 37], [5, 90, 31, 64]] {
+        let base = fast_rope_batched(&x_t, d, false, 10000.0, 1.0, &offsets);
+        let prop = crate::rope_proportional::apply_proportional_rope_batched(
+            &x_t,
+            d,
+            0.25,
+            &offsets,
+            Some(&freqs),
+        );
+        for (r, &offset) in offsets.iter().enumerate() {
+            let r = r as i32;
+            let row = slice(&x_t, &[r, 0, 0, 0], &[r + 1, i32::MAX, i32::MAX, i32::MAX]);
+            let row32 = astype(&row, dtype::FLOAT32);
+            let cases = [
+                (
+                    "base",
+                    &base,
+                    fast_rope(&row, d, false, 10000.0, 1.0, offset),
+                    fast_rope(&row32, d, false, 10000.0, 1.0, offset),
+                ),
+                (
+                    "proportional",
+                    &prop,
+                    crate::rope_proportional::apply_proportional_rope(
+                        &row,
+                        d,
+                        0.25,
+                        offset,
+                        Some(&freqs),
+                    ),
+                    crate::rope_proportional::apply_proportional_rope(
+                        &row32,
+                        d,
+                        0.25,
+                        offset,
+                        Some(&freqs),
+                    ),
+                ),
+            ];
+            for (name, got_all, per_row, reference) in cases {
+                let got = slice(
+                    got_all,
+                    &[r, 0, 0, 0],
+                    &[r + 1, i32::MAX, i32::MAX, i32::MAX],
+                );
+                let batched_err = max_diff(&got, &reference);
+                let per_row_err = max_diff(&per_row, &reference);
+                assert!(
+                    batched_err <= per_row_err + 1e-6,
+                    "{name} row {r} offset {offset}: batched error {batched_err} exceeds per-row error {per_row_err}"
+                );
+            }
+        }
+    }
+}
