@@ -192,3 +192,128 @@ fn rejects_invalid_geometry_identity_and_objects_without_pool_access() {
     *bytes.last_mut().unwrap() ^= 1;
     assert!(verify_shard(&spec, 0, digest, &bytes).is_err());
 }
+
+/// Every single-byte corruption of a golden manifest or shard (magic, key,
+/// parent, start, layout, layer index, payload size, digests or payload) is
+/// rejected, as is every truncation and any trailing data.
+#[test]
+fn every_corrupted_or_truncated_golden_object_is_rejected() {
+    let spec = fixture_spec(None);
+    let manifest = include_bytes!("fixtures/0-manifest.bin");
+    let digests = verify_manifest(&spec, manifest).unwrap();
+    let shard = include_bytes!("fixtures/0-layer-0.bin");
+    decode_shard(&spec, 0, &digests[0], shard).unwrap();
+    for position in 0..manifest.len() {
+        for flip in [0x01, 0x80, 0xff] {
+            let mut bytes = manifest.to_vec();
+            bytes[position] ^= flip;
+            let accepted = verify_manifest(&spec, &bytes);
+            // Digest bytes are opaque to the manifest; a corrupted reference
+            // must then fail the shard check it guards.
+            if let Ok(refs) = accepted {
+                assert!(position >= manifest.len() - 32 * spec.shard_count());
+                let layer = (position - (manifest.len() - 32 * spec.shard_count())) / 32;
+                let own = include_bytes!("fixtures/0-layer-1.bin");
+                let object: &[u8] = if layer == 0 { shard } else { own };
+                assert!(decode_shard(&spec, layer, &refs[layer], object).is_err());
+            }
+        }
+    }
+    for position in 0..shard.len() {
+        for flip in [0x01, 0x80, 0xff] {
+            let mut bytes = shard.to_vec();
+            bytes[position] ^= flip;
+            assert!(decode_shard(&spec, 0, &digests[0], &bytes).is_err());
+        }
+    }
+    for len in 0..manifest.len() {
+        assert!(verify_manifest(&spec, &manifest[..len]).is_err());
+    }
+    for len in 0..shard.len() {
+        assert!(decode_shard(&spec, 0, &digests[0], &shard[..len]).is_err());
+    }
+    let mut padded = shard.to_vec();
+    padded.extend([0; 32]);
+    assert!(decode_shard(&spec, 0, &digests[0], &padded).is_err());
+    assert!(decode_shard(&spec, spec.shard_count(), &digests[0], shard).is_err());
+    assert!(decode_shard(&spec, usize::MAX, &digests[0], shard).is_err());
+}
+
+/// Geometry limits hold at their exact boundaries and never overflow.
+#[test]
+fn geometry_limits_are_exact_and_overflow_safe() {
+    let spec = |layout: Layout| {
+        let tokens = vec![0; layout.chunk_tokens as usize];
+        ChunkSpec::new(identity(), layout, None, &tokens, [1; 32], [2; 32])
+    };
+    let max_layers = Layout {
+        layers: MAX_LAYERS as u32,
+        ..layout()
+    };
+    assert!(spec(max_layers).is_ok());
+    for bad in [
+        Layout {
+            layers: 0,
+            ..layout()
+        },
+        Layout {
+            chunk_tokens: 0,
+            ..layout()
+        },
+        Layout {
+            block_tokens: 0,
+            ..layout()
+        },
+        Layout {
+            kv_heads: 0,
+            ..layout()
+        },
+        Layout {
+            head_dim: 0,
+            ..layout()
+        },
+        Layout {
+            chunk_tokens: (MAX_TOKENS + 1) as u32,
+            block_tokens: 1,
+            ..layout()
+        },
+        Layout {
+            head_dim: u32::MAX,
+            ..layout()
+        },
+    ] {
+        assert!(spec(bad).is_err());
+    }
+    // One layer may use the whole decoded budget; one more byte is refused.
+    let budget = Layout {
+        chunk_tokens: 1024,
+        block_tokens: 1024,
+        layers: 1,
+        kv_heads: 1,
+        head_dim: (MAX_CHUNK_BYTES / (4 * 1024)) as u32,
+        ..layout()
+    };
+    assert_eq!(spec(budget).unwrap().payload_bytes(), MAX_CHUNK_BYTES);
+    assert!(
+        spec(Layout {
+            layers: 2,
+            ..budget
+        })
+        .is_err()
+    );
+    let oversized = [0u8; 4097];
+    assert!(
+        ChunkSpec::new(
+            Identity {
+                position_regime: &oversized,
+                ..identity()
+            },
+            layout(),
+            None,
+            &[1, 2],
+            [1; 32],
+            [2; 32]
+        )
+        .is_err()
+    );
+}
