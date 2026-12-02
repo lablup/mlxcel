@@ -645,6 +645,7 @@ fn compressed_tensors_channel_scale_accepts_a_column_vector() {
 /// must match quantizing the host-expanded product directly (#3201).
 #[test]
 fn compressed_tensors_tensor_scale_requantizes_to_mxfp8() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prefix = "model.layers.0.linear_attn.in_proj_qkv";
     let CtFixture {
         weights,

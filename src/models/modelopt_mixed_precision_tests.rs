@@ -140,6 +140,7 @@ fn byte_values(a: &mlxcel_core::MlxArray) -> Vec<u8> {
 /// `decode(byte) * scale` product quantized directly on the host.
 #[test]
 fn fp8_layer_is_requantized_to_mxfp8_from_its_tensor_layout() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (rows, cols) = (6i32, 64i32);
     // Skip the two E4M3 NaN codes (0x7F, 0xFF) so the comparison is numeric.
     let codes: Vec<u8> = (0..rows * cols)
