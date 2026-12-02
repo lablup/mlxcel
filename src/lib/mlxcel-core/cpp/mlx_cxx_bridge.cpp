@@ -411,6 +411,24 @@ size_t gpu_total_memory(int32_t index) {
     return device_description(index).total_memory;
 }
 
+size_t gpu_free_memory(int32_t index) {
+    // Not cached: `free_memory` is the one live entry of `device_info()`, and
+    // the startup memory plan (issue #3664) reads it after the weights load.
+    try {
+        const Device device(Device::gpu, index);
+        const auto& info = mlx::core::device_info(device);
+        if (auto found = info.find("free_memory"); found != info.end()) {
+            if (const auto* value = std::get_if<size_t>(&found->second)) {
+                return *value;
+            }
+        }
+    } catch (...) {
+        // Same reasoning as `device_description`: a noexcept cxx shim must not
+        // let anything escape, and "not reported" is the safe answer.
+    }
+    return 0;
+}
+
 std::unique_ptr<MlxStream> new_stream_on_gpu_index(int32_t index) {
     return std::make_unique<MlxStream>(
         mlx::core::new_stream(Device(Device::gpu, index)));

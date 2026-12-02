@@ -574,7 +574,18 @@ pub struct PagedBlockPool {
     /// context the production dispatch would choose it for. Raising this to the
     /// working set the server was configured for is what makes the fused path
     /// reachable in production. See [`Self::set_slab_blocks`].
-    slab_blocks: usize,
+    ///
+    /// Since issue #3664 this is per layer: a sliding-window layer only ever
+    /// holds its window, so its slab is sized for that instead of for the
+    /// full context. [`Self::set_slab_blocks`] sets every layer to one value;
+    /// [`Self::set_layer_slab_blocks`] sets them individually.
+    layer_slab_blocks: Vec<usize>,
+    /// Whether the slab sizes came from a startup memory plan
+    /// ([`Self::set_layer_slab_blocks`]). A planned layer that still has to
+    /// append a second slab is a planning miss and is logged once per layer.
+    planned_slabs: bool,
+    /// Per-layer "planning miss already logged" latch for `planned_slabs`.
+    slab_miss_logged: Vec<bool>,
     /// Whether blocks leaving a sliding window stay pinned on their sequence
     /// (in `PagedLayerState::retired`) for prompt-cache donation (#3256).
     /// Off: only the rewind reserve is kept and older ones are released.
@@ -733,17 +744,66 @@ impl PagedBlockPool {
             grow_events: 0,
             block_epoch: 0,
             decode_v2_cache: crate::paged_v2::PagedDecodeV2Cache::new(),
-            slab_blocks: POOL_SLAB_BLOCKS,
+            layer_slab_blocks: vec![POOL_SLAB_BLOCKS; num_layers],
+            planned_slabs: false,
+            slab_miss_logged: vec![false; num_layers],
             retain_retired: false,
             retired_cap_blocks: usize::MAX,
             swa_full: false,
         }
     }
 
-    /// Physical block rows per pool slab tensor.
+    /// Physical block rows per pool slab tensor of the largest layer (the
+    /// uniform value when every layer shares one, which is the case unless
+    /// [`Self::set_layer_slab_blocks`] gave them different sizes).
     #[must_use]
     pub fn slab_blocks(&self) -> usize {
-        self.slab_blocks
+        self.layer_slab_blocks
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(POOL_SLAB_BLOCKS)
+    }
+
+    /// Physical block rows per pool slab tensor of `layer_idx` (issue #3664).
+    #[must_use]
+    pub fn layer_slab_blocks(&self, layer_idx: usize) -> usize {
+        self.layer_slab_blocks
+            .get(layer_idx)
+            .copied()
+            .unwrap_or(POOL_SLAB_BLOCKS)
+            .max(1)
+    }
+
+    /// Set each layer's slab size, in physical block rows (issue #3664).
+    ///
+    /// `per_layer` must carry one positive entry per layer. The same
+    /// before-first-write rule as [`Self::set_slab_blocks`] applies. Marks the
+    /// sizes as planned: a layer that later has to append a second slab logs
+    /// one planning-miss warning, because the fused decode path then declines
+    /// that layer.
+    pub fn set_layer_slab_blocks(&mut self, per_layer: &[usize]) -> Result<(), String> {
+        if per_layer.len() != self.layout.num_layers {
+            return Err(format!(
+                "PagedBlockPool::set_layer_slab_blocks: got {} entries for {} layers",
+                per_layer.len(),
+                self.layout.num_layers
+            ));
+        }
+        if per_layer.contains(&0) {
+            return Err(
+                "PagedBlockPool::set_layer_slab_blocks: every entry must be > 0".to_string(),
+            );
+        }
+        if self.pool_meta.iter().any(Option::is_some) {
+            return Err(
+                "PagedBlockPool::set_layer_slab_blocks: pool storage is already allocated"
+                    .to_string(),
+            );
+        }
+        self.layer_slab_blocks = per_layer.to_vec();
+        self.planned_slabs = true;
+        Ok(())
     }
 
     /// Set the slab size, in physical block rows (issue #899).
@@ -778,7 +838,8 @@ impl PagedBlockPool {
                 "PagedBlockPool::set_slab_blocks: pool storage is already allocated".to_string(),
             );
         }
-        self.slab_blocks = slab_blocks;
+        self.layer_slab_blocks = vec![slab_blocks; self.layout.num_layers];
+        self.planned_slabs = false;
         Ok(())
     }
 
@@ -829,8 +890,8 @@ impl PagedBlockPool {
 
     /// Map a physical row index to its slab and the row within that slab.
     #[inline]
-    fn slab_coords(&self, row: usize) -> (usize, i32) {
-        let per_slab = self.slab_blocks.max(1);
+    fn slab_coords(&self, layer_idx: usize, row: usize) -> (usize, i32) {
+        let per_slab = self.layer_slab_blocks(layer_idx);
         (row / per_slab, (row % per_slab) as i32)
     }
 
@@ -1504,7 +1565,7 @@ impl PagedBlockPool {
                 }
             }
             None => {
-                let initial = self.slab_blocks;
+                let initial = self.layer_slab_blocks(layer_idx);
                 self.create_layer_pool(layer_idx, initial, n_kv_heads, head_dim, k_dtype);
             }
         }
@@ -1516,7 +1577,7 @@ impl PagedBlockPool {
 
         // Resolve (and grow for) the physical row for this block.
         let row = self.assign_row(block_id, layer_idx)?;
-        let (slab_i, row_in_slab) = self.slab_coords(row);
+        let (slab_i, row_in_slab) = self.slab_coords(layer_idx, row);
 
         // Reassign the row's slab with the slot update so MLX donates the
         // buffer (in-place append, O(block)). The null placeholder makes the
@@ -1569,7 +1630,7 @@ impl PagedBlockPool {
         dtype: i32,
     ) {
         debug_assert!(self.pool_meta[layer_idx].is_none());
-        let per_slab = self.slab_blocks.max(1);
+        let per_slab = self.layer_slab_blocks(layer_idx);
         let slabs = min_capacity_blocks.div_ceil(per_slab).max(1);
         let block_size = self.layout.block_size as i32;
         let shape = [per_slab as i32, block_size, n_kv_heads, head_dim];
@@ -1821,7 +1882,7 @@ impl PagedBlockPool {
                     "PagedBlockPool::copy_on_write_block: shared block {src_block_id} on layer {layer_idx} has no pool row (was it written?)"
                 )
             })?;
-        let (slab_i, row_in_slab) = self.slab_coords(src_row);
+        let (slab_i, row_in_slab) = self.slab_coords(layer_idx, src_row);
         let block_size = self.layout.block_size as i32;
 
         // Slice the source row's [block_size, H, D] slab out of K and V (the
@@ -1871,7 +1932,7 @@ impl PagedBlockPool {
                 "PagedBlockPool::read_block_contents: block {block_id} on layer {layer_idx} has no pool row (never written)"
             )
         })?;
-        let (slab_i, row_in_slab) = self.slab_coords(src_row);
+        let (slab_i, row_in_slab) = self.slab_coords(layer_idx, src_row);
         let block_size = self.layout.block_size as i32;
 
         // Slice the source row's [block_size, H, D] slab out of K and V (the bare
@@ -1981,7 +2042,7 @@ impl PagedBlockPool {
         // monotonically, so a sequence spans about one run per slab; the
         // concat output copy is the same magnitude as the gather copy this
         // path always materialized.
-        let per_slab = self.slab_blocks.max(1);
+        let per_slab = self.layer_slab_blocks(layer_idx);
         let gather_rows = |slabs: &[UniquePtr<MlxArray>]| -> UniquePtr<MlxArray> {
             let mut parts: Vec<UniquePtr<MlxArray>> = Vec::new();
             let mut i = 0usize;
@@ -2234,7 +2295,7 @@ impl PagedBlockPool {
                 PagedDecodeOutcome::MultiSlab {
                     k_slabs: self.pool_k.get(layer_idx).map_or(0, Vec::len),
                     v_slabs: self.pool_v.get(layer_idx).map_or(0, Vec::len),
-                    slab_blocks: self.slab_blocks(),
+                    slab_blocks: self.layer_slab_blocks(layer_idx),
                 },
             ));
         }
@@ -2634,10 +2695,25 @@ impl PagedBlockPool {
         if min_capacity <= meta.capacity_blocks {
             return Ok(());
         }
-        let per_slab = self.slab_blocks.max(1);
+        let per_slab = self.layer_slab_blocks(layer_idx);
         let target_slabs = min_capacity.div_ceil(per_slab);
         let block_size = self.layout.block_size as i32;
         let shape = [per_slab as i32, block_size, meta.n_kv_heads, meta.head_dim];
+        if self.planned_slabs && !self.slab_miss_logged[layer_idx] {
+            // The startup plan sized this layer's slab for the configured
+            // batch and context (issue #3664); outgrowing it means the plan
+            // under-counted something (an over-long sequence, retained prompt
+            // cache blocks). Serving continues on the appended slab, but the
+            // fused decode path declines this layer from now on.
+            self.slab_miss_logged[layer_idx] = true;
+            tracing::warn!(
+                layer_idx,
+                planned_blocks = per_slab,
+                needed_blocks = min_capacity,
+                "paged KV planning miss: layer outgrew its planned slab and appends a \
+                 second one (fused decode declines this layer from now on)"
+            );
+        }
         while self.pool_k[layer_idx].len() < target_slabs {
             self.pool_k[layer_idx].push(ffi::zeros(&shape, meta.dtype));
             self.pool_v[layer_idx].push(ffi::zeros(&shape, meta.dtype));

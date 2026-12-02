@@ -286,6 +286,11 @@ pub(crate) fn spawn_model_worker_with_batch_config(
             // `load_model()` around its own task queue.
             let mut request_rx = request_rx;
             let mut pending_request: Option<ModelRequest> = None;
+            // The CUDA startup memory plan (issue #3664) runs once per worker:
+            // an idle-sleep wake reuses it, because the allocator limit it
+            // installed would otherwise skew a second plan's free-memory read.
+            let mut startup_memory_plan: Option<Option<crate::server::memory_plan::MemoryPlan>> =
+                None;
             // One per worker (that is, per model): the scheduler rebuilt on
             // every wake shares it, so the context-shift fallback warning is
             // logged once per model, not once per process (issue #2783).
@@ -802,31 +807,100 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // block count now (the model's geometry is known) and install it on
                 // the scheduler's pool below. A no-op (unbounded) when the flag is
                 // unset. Computed before `model` is moved into `with_config`.
+                // #3664: per-layer KV geometry (Gemma 4 today); `None` keeps the
+                // uniform sizing every other family had before.
+                let paged_geometry = model.paged_layer_geometry();
+                let paged_block_size = crate::server::batch::scheduler::DEFAULT_PAGED_BLOCK_SIZE;
+                let retained_rows = match (
+                    paged_geometry.as_deref(),
+                    sched_config.prompt_cache.as_ref(),
+                ) {
+                    (Some(geometry), Some(store)) => {
+                        crate::memory_estimate::prompt_cache_retained_rows(
+                            geometry,
+                            paged_block_size,
+                            false,
+                            store.capacity_bytes() as u64,
+                        )
+                    }
+                    _ => 0,
+                };
+
+                // #3664: the CUDA server plans memory once at startup and turns
+                // the `auto` KV budget into the measured byte budget.
+                if startup_memory_plan.is_none() {
+                    startup_memory_plan = Some(
+                        match run_startup_memory_plan(
+                            &model_path,
+                            &model,
+                            paged_geometry.as_deref(),
+                            &sched_config,
+                            effective_max_batch_size,
+                            effective_max_kv_size,
+                            retained_rows,
+                        ) {
+                            Ok(plan) => plan,
+                            Err(message) => {
+                                chat_unavailable.store(true, Ordering::Release);
+                                tracing::error!("{message}");
+                                return;
+                            }
+                        },
+                    );
+                }
+                let planned = startup_memory_plan.flatten();
+                let kv_cache_budget = match planned {
+                    Some(plan) => Some(crate::memory_estimate::PagedBudgetDirective::Bytes(
+                        plan.pool_budget_bytes()
+                            .saturating_add(plan.inputs.workspace_bytes),
+                    )),
+                    None => sched_config.kv_cache_budget,
+                };
+
                 let paged_block_budget = resolve_worker_paged_block_budget(
                     &model_path,
                     &model,
                     effective_max_batch_size,
-                    sched_config.kv_cache_budget,
+                    kv_cache_budget,
+                    paged_geometry.as_deref(),
                 );
 
                 // #899: size the paged pool's slab so a layer's rows stay in one
                 // contiguous buffer, which is what the fused decode kernels
                 // require. Derived from the same configuration the KV budget was,
-                // and clamped by it. `None` leaves the pool default alone.
-                let paged_slab_blocks = crate::memory_estimate::resolve_paged_slab_blocks(
+                // and clamped by it. `None` leaves the pool default alone. #3664:
+                // one size per layer, a sliding layer sized for its window.
+                let paged_slab_blocks = crate::memory_estimate::resolve_paged_layer_slab_blocks(
                     &model_path,
                     model.num_layers(),
-                    crate::server::batch::scheduler::DEFAULT_PAGED_BLOCK_SIZE,
+                    paged_block_size,
                     effective_max_batch_size.max(1) as u64,
                     effective_max_kv_size.unwrap_or(0) as u64,
                     false,
                     paged_block_budget,
+                    paged_geometry.as_deref(),
+                    retained_rows,
                 );
-                if let Some(blocks) = paged_slab_blocks {
+                if let Some(blocks) = paged_slab_blocks.as_deref() {
                     tracing::info!(
-                        "Paged KV slab size: {blocks} blocks per layer \
-                     (fused decode serves a layer only while its rows fit one slab)"
+                        "Paged KV slabs: {} (fused decode serves a layer only while its rows \
+                         fit one slab)",
+                        crate::memory_estimate::describe_layer_slabs(
+                            paged_geometry.as_deref(),
+                            blocks
+                        ),
                     );
+                    if let (Some(plan), Some(geometry)) = (planned, paged_geometry.as_deref()) {
+                        log_kv_capacity(
+                            &plan,
+                            geometry,
+                            blocks,
+                            paged_block_size,
+                            effective_max_batch_size.max(1),
+                            effective_max_kv_size.unwrap_or(0),
+                            retained_rows,
+                        );
+                    }
                 }
 
                 let mut scheduler = super::super::batch::BatchScheduler::with_config(
@@ -1000,6 +1074,98 @@ pub(crate) fn spawn_model_worker_with_batch_config(
     })
 }
 
+/// Run the CUDA server startup memory plan when it applies (issue #3664).
+///
+/// `Ok(None)` when it does not: a non-CUDA backend (Metal and ROCm keep their
+/// startup path), a model without per-layer geometry, dense decode storage, an
+/// explicit or disabled `--kv-cache-budget`, or `MLXCEL_PAGED_SLAB_BLOCKS` set
+/// (a benchmark override of the slab sizes the plan would account for).
+/// `Err` is a startup failure: the slabs for `--parallel` sequences at the
+/// per-slot context do not fit.
+fn run_startup_memory_plan(
+    model_path: &std::path::Path,
+    model: &LoadedModel,
+    geometry: Option<&[mlxcel_core::cache::PagedLayerGeometry]>,
+    sched_config: &WorkerSchedulerConfig,
+    batch: usize,
+    per_slot_ctx: Option<usize>,
+    retained_rows: usize,
+) -> Result<Option<crate::server::memory_plan::MemoryPlan>, String> {
+    use crate::server::memory_plan;
+    if !memory_plan::startup_memory_plan_applies(mlxcel_core::hardware::gpu_backend_kind()) {
+        return Ok(None);
+    }
+    let Some(geometry) = geometry.filter(|g| g.len() == model.num_layers()) else {
+        return Ok(None);
+    };
+    if !matches!(
+        sched_config.kv_cache_budget,
+        Some(crate::memory_estimate::PagedBudgetDirective::Auto)
+    ) || matches!(
+        sched_config.decode_storage_backend,
+        crate::server::DecodeStorageBackend::Dense
+    ) || std::env::var_os(crate::memory_estimate::PAGED_SLAB_BLOCKS_ENV).is_some()
+    {
+        return Ok(None);
+    }
+    let chunk = sched_config.prefill_chunk_policy.alone.max(1);
+    let profile_tokens = sched_config
+        .max_batch_prefill_tokens
+        .map_or(chunk, |cap| cap.clamp(1, chunk));
+    let plan = memory_plan::plan_worker_memory(
+        model,
+        memory_plan::WorkerPlanRequest {
+            model_path,
+            geometry,
+            block_size: crate::server::batch::scheduler::DEFAULT_PAGED_BLOCK_SIZE,
+            batch: batch.max(1) as u64,
+            per_slot_ctx: per_slot_ctx.unwrap_or(0) as u64,
+            retained_rows,
+            profile_tokens,
+        },
+    )?;
+    tracing::info!(
+        profile_tokens,
+        "Startup memory plan (--gpu-memory-utilization {:.2}): {}",
+        memory_plan::gpu_memory_utilization(),
+        plan.summary()
+    );
+    Ok(Some(plan))
+}
+
+/// Log the planned KV capacity (issue #3664).
+fn log_kv_capacity(
+    plan: &crate::server::memory_plan::MemoryPlan,
+    geometry: &[mlxcel_core::cache::PagedLayerGeometry],
+    slabs: &[usize],
+    block_size: usize,
+    batch: usize,
+    per_slot_ctx: usize,
+    retained_rows: usize,
+) {
+    use mlxcel_core::cache::PagedLayerKind;
+    let full_rows = geometry
+        .iter()
+        .zip(slabs)
+        .filter(|(g, _)| matches!(g.kind, PagedLayerKind::Full) && g.in_pool())
+        .map(|(_, rows)| rows.saturating_sub(retained_rows))
+        .min();
+    let full_tokens = full_rows.map_or(0, |rows| rows.saturating_mul(block_size));
+    let per_slot = if per_slot_ctx == 0 {
+        crate::memory_estimate::DEFAULT_CTX_LEN as usize
+    } else {
+        per_slot_ctx
+    };
+    tracing::info!(
+        kv_budget_bytes = plan.kv_budget_bytes,
+        kv_need_bytes = plan.inputs.kv_need_bytes,
+        prompt_cache_rows_per_layer = retained_rows,
+        "KV capacity: {full_tokens} full-attention tokens ({} sequences at {per_slot} tokens per \
+         slot), sliding layers sized for {batch} sequences",
+        full_tokens / per_slot.max(1),
+    );
+}
+
 /// Drive the live disaggregated serving role for a non-hybrid worker (#126
 /// B3b2a).
 ///
@@ -1105,6 +1271,7 @@ fn resolve_worker_paged_block_budget(
     model: &LoadedModel,
     batch: usize,
     directive: Option<crate::memory_estimate::PagedBudgetDirective>,
+    geometry: Option<&[mlxcel_core::cache::PagedLayerGeometry]>,
 ) -> Option<usize> {
     let directive = directive?;
     // Explicit opt-out: leave the pool unbounded without the "geometry
@@ -1120,13 +1287,14 @@ fn resolve_worker_paged_block_budget(
     let block_size = crate::server::batch::scheduler::DEFAULT_PAGED_BLOCK_SIZE;
     // The paged pool stores Fp16; Int8 / Turbo sequences keep dense caches and
     // ignore the budget, so the per-block cost is computed at Fp16.
-    let blocks = crate::memory_estimate::resolve_paged_block_budget(
+    let blocks = crate::memory_estimate::resolve_paged_block_budget_with_geometry(
         model_path,
         num_layers,
         block_size,
         batch.max(1) as u64,
         false,
         directive,
+        geometry,
     );
     match blocks {
         Some(n) if n > 0 => {
@@ -1156,8 +1324,8 @@ fn resolve_worker_paged_block_budget(
                         num_layers,
                         batch.max(1) as u64,
                     );
-                    let per_block = crate::memory_estimate::paged_block_bytes(
-                        model_path, num_layers, block_size, false,
+                    let per_block = crate::memory_estimate::paged_block_bytes_with_geometry(
+                        model_path, num_layers, block_size, false, geometry,
                     );
                     // Unreachable in practice: `resolve_paged_block_budget`
                     // returns `None`, not `Some(0)`, when the per-block cost is

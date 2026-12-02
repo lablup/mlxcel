@@ -107,6 +107,10 @@ mod ffi {
         /// does not publish it.
         fn gpu_total_memory(index: i32) -> usize;
 
+        /// Live free device memory of GPU `index` in bytes, or 0 when the
+        /// backend does not publish it (issue #3664).
+        fn gpu_free_memory(index: i32) -> usize;
+
         /// Create a new stream pinned to GPU `index` (0-based, unvalidated).
         fn new_stream_on_gpu_index(index: i32) -> UniquePtr<MlxStream>;
 
