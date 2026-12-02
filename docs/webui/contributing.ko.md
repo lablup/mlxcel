@@ -9,7 +9,8 @@
 | 경로 | 내용 | 직접 수정 |
 |---|---|---|
 | `webui/` | WebUI의 React·TypeScript 소스, 테스트, 버전이 고정된 `package.json` / `pnpm-lock.yaml` | 예 |
-| `src/webui/assets/` | Cargo가 바이너리에 임베드하는 생성된 배포 번들. `mlxcel-webui-manifest.json`, `third-party-licenses.txt` 포함 | 아니요, 다시 생성 |
+| `src/webui/assets/` | Cargo가 바이너리에 임베드하는 생성된 배포 번들. `mlxcel-webui-manifest.json`, `third-party-licenses.txt` 포함. gitignore 대상이며 `make webui`로 빌드 | 아니요, 다시 생성 |
+| `src/webui/placeholder/` | 번들을 빌드하지 않았을 때 Cargo가 임베드하는 커밋된 페이지 | 드물게. 수정 후 `build_bundle.py --write-placeholder-manifest` 실행 |
 | `src/server/webui/` | Rust 쪽 정적 라우터, 보안 래퍼, typed UI API 어댑터 | 예 |
 | `docs/webui/api.yaml` | `{api_prefix}/ui-api/v1`의 기계 판독용 계약 | 예, 계약부터 |
 | `docs/webui/generated/ui-api.d.ts` | `api.yaml`에서 생성한 TypeScript 선언 | 아니요, 다시 생성 |
@@ -51,11 +52,11 @@ python3 scripts/webui/build_bundle.py
 make verify-webui-bundle
 ```
 
-`build_bundle.py`는 도구 버전을 확인하고 빌드한 뒤 매니페스트를 쓰고 예산을 검증합니다. 다시 생성한 `src/webui/assets/`는 소스 변경과 함께 커밋합니다. `make verify-webui-bundle`은 깨끗한 상태에서 두 번 다시 빌드해 커밋된 자산과 바이트 하나라도 다르거나, 소스 다이제스트가 오래됐거나, 예산을 넘으면 실패합니다. `pnpm --dir webui run build`만으로는 배포용 빌드가 아닙니다. 자세한 내용은 [bundling.ko.md](bundling.ko.md)에 있습니다.
+`build_bundle.py`는 도구 버전을 확인하고 빌드한 뒤 매니페스트를 쓰고 예산을 검증합니다. 번들은 gitignore 대상이므로 소스 변경만 커밋합니다. `make verify-webui-bundle`은 깨끗한 상태에서 두 번 다시 빌드해 두 결과가 한 바이트라도 다르거나 예산을 넘으면 실패합니다. `pnpm --dir webui run build`만으로는 배포용 빌드가 아닙니다. 자세한 내용은 [bundling.ko.md](bundling.ko.md)에 있습니다.
 
 ## Rust 빌드는 오프라인
 
-Cargo는 `src/webui/assets/`에 커밋된 파일을 임베드할 뿐 Node를 실행하거나 프런트엔드 패키지를 내려받지 않습니다. 따라서 Rust만 다루는 기여자는 JavaScript 도구가 필요 없습니다. UI는 기본으로 켜진 `webui` Cargo feature 뒤에 있습니다.
+Cargo는 `make webui`로 빌드한 `src/webui/assets/`의 번들을, 없으면 커밋된 `src/webui/placeholder/`의 플레이스홀더 페이지를 임베드할 뿐 Node를 실행하거나 프런트엔드 패키지를 내려받지 않습니다. 릴리스 빌드처럼 `MLXCEL_REQUIRE_WEBUI_BUNDLE=1`을 설정하면 번들이 없을 때 빌드가 실패합니다. 따라서 Rust만 다루는 기여자는 JavaScript 도구가 필요 없습니다. UI는 기본으로 켜진 `webui` Cargo feature 뒤에 있습니다.
 
 | 빌드 | WebUI |
 |---|---|

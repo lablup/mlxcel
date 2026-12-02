@@ -117,6 +117,7 @@ impl<E: XlaServingEngine> XlaServeWorker<E> {
         response_tx: mpsc::Sender<GenerateEvent>,
         cancelled: Arc<AtomicBool>,
     ) {
+        self.batch_observability.scheduler_has_work();
         if let Err(error) = media.validate_xla_raw_counts_with_audio(
             images.len(),
             audio.len(),

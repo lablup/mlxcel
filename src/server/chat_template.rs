@@ -41,6 +41,9 @@
 //! * Python string, dict and list methods (`.split()`, `.strip()`, `.items()`,
 //!   `.get()`, …) through minijinja's unknown-method callback.
 
+#[path = "chat_template_role_order.rs"]
+mod role_order;
+
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -218,6 +221,7 @@ pub struct ChatTemplateProcessor {
     template: String,
     compiled_template:
         Arc<OnceLock<std::result::Result<Environment<'static>, ChatTemplateCompileError>>>,
+    role_order: Arc<role_order::RoleOrderProbes>,
     bos_token: String,
     eos_token: String,
     add_generation_prompt: bool,
@@ -563,6 +567,7 @@ impl ChatTemplateProcessor {
         let mut processor = Self {
             template,
             compiled_template: Arc::new(OnceLock::new()),
+            role_order: Default::default(),
             bos_token,
             eos_token,
             add_generation_prompt: true,
@@ -599,6 +604,7 @@ impl ChatTemplateProcessor {
         Self {
             template,
             compiled_template: Arc::new(OnceLock::new()),
+            role_order: Default::default(),
             bos_token: String::new(),
             eos_token: String::new(),
             add_generation_prompt: true,
@@ -1278,6 +1284,28 @@ impl ChatTemplateProcessor {
         if let Some(renderer) = &self.deepseek_vl2 {
             return Ok(renderer.turns(messages, add_generation_prompt)?.concat());
         }
+        if let Some(messages) = messages.as_array() {
+            let folds =
+                self.role_order_folds(messages.iter().map(|m| m["role"].as_str().unwrap_or("")));
+            if folds.needed() {
+                return self.render_raw(
+                    &folds.apply(messages.clone()),
+                    tools,
+                    kwargs,
+                    add_generation_prompt,
+                );
+            }
+        }
+        self.render_raw(messages, tools, kwargs, add_generation_prompt)
+    }
+
+    fn render_raw(
+        &self,
+        messages: &serde_json::Value,
+        tools: Option<&[Tool]>,
+        kwargs: &ChatTemplateKwargs,
+        add_generation_prompt: bool,
+    ) -> Result<String> {
         // Convert serde_json::Value to minijinja::Value
         let messages_val = minijinja::Value::from(minijinja::value::Serde(messages));
 
@@ -1399,6 +1427,14 @@ impl ChatTemplateProcessor {
                 .map(TypedTextChatMessage::from)
                 .collect::<Vec<_>>()
         });
+        let folds = self.role_order_folds(messages.iter().map(|m| m.role.as_str()));
+        if folds.needed() {
+            let raw: serde_json::Result<Vec<_>> = match wrapped_messages.as_ref() {
+                Some(messages) => messages.iter().map(serde_json::to_value).collect(),
+                None => messages.iter().map(serde_json::to_value).collect(),
+            };
+            return self.render_raw(&folds.apply(raw?), tools, kwargs, add_generation_prompt);
+        }
         let messages_val = match wrapped_messages.as_ref() {
             Some(messages) => minijinja::Value::from(minijinja::value::Serde(messages)),
             None => minijinja::Value::from(minijinja::value::Serde(messages)),

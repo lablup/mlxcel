@@ -44,17 +44,23 @@ fn app_with(config: ServerConfig) -> Router {
 }
 
 async fn get_models(app: Router, path: &str) -> serde_json::Value {
+    let (status, body) = get_models_response(app, path).await;
+    assert_eq!(status, StatusCode::OK);
+    body
+}
+
+async fn get_models_response(app: Router, path: &str) -> (StatusCode, serde_json::Value) {
     let request = Request::builder()
         .method(Method::GET)
         .uri(path)
         .body(Body::empty())
         .expect("request");
     let response = app.oneshot(request).await.expect("response");
-    assert_eq!(response.status(), StatusCode::OK);
+    let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
         .expect("body");
-    serde_json::from_slice(&bytes).expect("json")
+    (status, serde_json::from_slice(&bytes).expect("json"))
 }
 
 #[tokio::test]
@@ -129,4 +135,36 @@ async fn both_spellings_answer_the_same_shape() {
         v
     };
     assert_eq!(strip(a), strip(b));
+}
+
+#[tokio::test]
+async fn slash_containing_model_id_returns_the_listed_card() {
+    let app = app_with(ServerConfig {
+        model_alias: Some("org/checkpoint".into()),
+        ..Default::default()
+    });
+    let inventory = get_models(app.clone(), "/v1/models").await;
+    let mut expected = inventory["data"][0].clone();
+    for prefix in ["/models", "/v1/models"] {
+        let card = get_models(app.clone(), &format!("{prefix}/org/checkpoint")).await;
+        assert!(card["created"].is_number());
+        expected["created"] = card["created"].clone();
+        assert_eq!(card, expected);
+    }
+}
+
+#[tokio::test]
+async fn missing_model_id_returns_openai_error() {
+    let app = app_with(ServerConfig::default());
+    let (status, body) = get_models_response(app, "/v1/models/org/missing").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        body,
+        serde_json::json!({"error": {
+            "message": "The model org/missing does not exist.",
+            "type": "invalid_request_error",
+            "param": "model",
+            "code": "model_not_found"
+        }})
+    );
 }

@@ -2678,6 +2678,29 @@ pub fn load_text_weights<P: AsRef<std::path::Path>>(
         transform.apply(&mut weights, &cfg)?;
     }
 
+    // Protect the router and decay parameters before the general bf16-to-f16
+    // conversion. A direct bf16-to-f32 cast also preserves large exponents.
+    if parsed_config
+        .as_ref()
+        .and_then(|c| c["model_type"].as_str())
+        == Some("omoikane")
+    {
+        for (name, tensor) in &mut weights {
+            if [
+                ".mlp.gate.weight",
+                ".e_score_correction_bias",
+                ".A_log",
+                ".dt_bias",
+            ]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+                && mlxcel_core::array_dtype(tensor) == mlxcel_core::dtype::BFLOAT16
+            {
+                *tensor = mlxcel_core::astype(tensor, mlxcel_core::dtype::FLOAT32);
+            }
+        }
+    }
+
     // Convert bf16 → f16 on all Apple Silicon for performance. No Apple GPU has
     // native bf16 ALU, so f16 is strictly better for non-quantized weights.
     //

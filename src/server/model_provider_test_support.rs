@@ -376,6 +376,7 @@ impl ModelProvider {
                         let mut tokens_emitted = 0usize;
                         let mut aborted = false;
                         let mut finish_reason = "stop";
+                        let mut stop_kind = crate::server::model_provider::StopKind::Eos;
                         let mut failure = None;
                         while let Ok(step) = step_rx.recv() {
                             if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
@@ -412,6 +413,14 @@ impl ModelProvider {
                                     finish_reason = "length";
                                     break;
                                 }
+                                ScriptedStreamStep::FinishWith {
+                                    finish_reason: reason,
+                                    stop_kind: kind,
+                                } => {
+                                    finish_reason = reason;
+                                    stop_kind = kind;
+                                    break;
+                                }
                             }
                         }
                         if let Some(message) = failure {
@@ -427,7 +436,7 @@ impl ModelProvider {
                             generation_only_ms: 1,
                             decode_window_tokens: Some(tokens_emitted.saturating_sub(1)),
                             finish_reason: finish_reason.to_string(),
-                            stop_kind: crate::server::model_provider::StopKind::Eos,
+                            stop_kind,
                             logprobs: None,
                             cached_tokens: 0,
                             // A canned id run so a route test can assert the
@@ -486,6 +495,12 @@ pub(crate) enum ScriptedStreamStep {
     Finish,
     /// End it as a generation that hit its output limit (`length`).
     FinishLength,
+    /// End it with an explicit finish reason and stop kind, as the scheduler
+    /// reports a matched stop string or an exhausted context window.
+    FinishWith {
+        finish_reason: &'static str,
+        stop_kind: crate::server::model_provider::StopKind,
+    },
     /// End it as a failed generation (`GenerateEvent::Error`), as a scheduler
     /// does alongside `FinishReason::Error` (#2877).
     Fail(String),
@@ -533,6 +548,18 @@ impl ScriptedStreamHandle {
     /// End the current request with `finish_reason: "length"`.
     pub(crate) fn finish_length(&self) {
         let _ = self.step_tx.send(ScriptedStreamStep::FinishLength);
+    }
+
+    /// End the current request with an explicit finish reason and stop kind.
+    pub(crate) fn finish_with(
+        &self,
+        finish_reason: &'static str,
+        stop_kind: crate::server::model_provider::StopKind,
+    ) {
+        let _ = self.step_tx.send(ScriptedStreamStep::FinishWith {
+            finish_reason,
+            stop_kind,
+        });
     }
 
     /// The cancellation token of the `index`-th dispatched generation.

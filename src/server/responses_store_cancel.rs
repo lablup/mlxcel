@@ -153,6 +153,7 @@ impl ResponsesStore {
             } else {
                 terminal.status = ResponseStatus::Failed;
                 terminal.error = Some(ResponseErrorBody {
+                    error_type: None,
                     code: code.to_string(),
                     message: message.to_string(),
                 });
