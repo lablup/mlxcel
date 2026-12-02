@@ -811,6 +811,57 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // uniform sizing every other family had before.
                 let paged_geometry = model.paged_layer_geometry();
                 let paged_block_size = crate::server::batch::scheduler::DEFAULT_PAGED_BLOCK_SIZE;
+                // #3666: an FP8 pool stores one byte per element, so every
+                // pool-side size (block cost, slabs, retained rows) halves.
+                // Layers outside the pool keep f16.
+                // Only a sequence whose KV lives in the paged pool stores fp8:
+                // a dense `KVCache` family on a paged decode backend, or a
+                // paged-sliding family. Model-owned state, scheduler-owned
+                // state kept dense (Gemma 4 with `MLXCEL_PAGED_SLIDING`
+                // unset, the CUDA default since #3676) and the dense decode
+                // backend stay f16, so they are planned at two bytes and the
+                // pool is left native.
+                let kv_in_pool = model.supports_paged_sliding_state()
+                    || (model.sequence_state_layout().backend
+                        == mlxcel_core::cache::SequenceStateBackend::DenseKvCache
+                        && sched_config.decode_storage_backend
+                            != crate::server::DecodeStorageBackend::Dense);
+                // #3666: decide fp8 once, before the plan, so the halved plan,
+                // the block budget and the pool dtype cannot disagree. A
+                // disaggregated node (its handoff ships f16 blocks without
+                // scales) and `--kv-bits` batch quantization (its int8/Turbo
+                // layout is not pool-backed fp16) stay f16. Scales are read for
+                // the pool's layer count (a paged-sliding pool is sized by the
+                // layer-state kinds) and dropped with a warning when they do
+                // not validate.
+                let fp8_requested = sched_config.kv_cache_mode.is_paged_fp8();
+                let pool_layers = model
+                    .layer_state_kinds()
+                    .filter(|_| model.supports_paged_sliding_state())
+                    .map_or_else(|| model.num_layers(), |kinds| kinds.len());
+                let fp8 = crate::cli::kv_fp8::decide_paged_fp8(
+                    fp8_requested,
+                    kv_in_pool,
+                    sched_config.serving_mode
+                        != crate::distributed::disaggregated::ServingMode::Hybrid,
+                    sched_config.batch_kv_quant.is_enabled(),
+                    if fp8_requested {
+                        crate::cli::kv_fp8::read_checkpoint_kv_scales(&model_path, pool_layers)
+                    } else {
+                        None
+                    },
+                    pool_layers,
+                );
+                if let Some(warning) = fp8.warning.as_deref() {
+                    tracing::warn!("{warning}");
+                }
+                let pool_one_byte = fp8.apply;
+                let scheduler_kv_mode = if fp8_requested && !fp8.apply {
+                    mlxcel_core::cache::KVCacheMode::Fp16
+                } else {
+                    sched_config.kv_cache_mode
+                };
+                let paged_kv_scales = fp8.scales;
                 let retained_rows = match (
                     paged_geometry.as_deref(),
                     sched_config.prompt_cache.as_ref(),
@@ -819,7 +870,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         crate::memory_estimate::prompt_cache_retained_rows(
                             geometry,
                             paged_block_size,
-                            false,
+                            pool_one_byte,
                             store.capacity_bytes() as u64,
                         )
                     }
@@ -838,6 +889,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                             effective_max_batch_size,
                             effective_max_kv_size,
                             retained_rows,
+                            pool_one_byte,
                         ) {
                             Ok(plan) => plan,
                             Err(message) => {
@@ -863,6 +915,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     effective_max_batch_size,
                     kv_cache_budget,
                     paged_geometry.as_deref(),
+                    pool_one_byte,
                 );
 
                 // #899: size the paged pool's slab so a layer's rows stay in one
@@ -876,7 +929,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                     paged_block_size,
                     effective_max_batch_size.max(1) as u64,
                     effective_max_kv_size.unwrap_or(0) as u64,
-                    false,
+                    pool_one_byte,
                     paged_block_budget,
                     paged_geometry.as_deref(),
                     retained_rows,
@@ -899,6 +952,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                             effective_max_batch_size.max(1),
                             effective_max_kv_size.unwrap_or(0),
                             retained_rows,
+                            pool_one_byte,
                         );
                     }
                 }
@@ -934,7 +988,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // b10621 idle sleep (#1440): the worker rebuilds this scheduler on
                 // every wake, so nothing may be moved out of `sched_config`.
                 .with_sleep_idle_seconds(sched_config.sleep_idle_seconds)
-                .with_kv_cache_mode(sched_config.kv_cache_mode)
+                .with_paged_kv_scales(paged_kv_scales)
+                .with_kv_cache_mode(scheduler_kv_mode)
                 .with_batch_kv_quant(sched_config.batch_kv_quant)
                 // cap plain KVCache growth to --max-kv-size when set.
                 .with_max_kv_size(effective_max_kv_size)
@@ -1090,6 +1145,7 @@ fn run_startup_memory_plan(
     batch: usize,
     per_slot_ctx: Option<usize>,
     retained_rows: usize,
+    pool_one_byte: bool,
 ) -> Result<Option<crate::server::memory_plan::MemoryPlan>, String> {
     use crate::server::memory_plan;
     if !memory_plan::startup_memory_plan_applies(mlxcel_core::hardware::gpu_backend_kind()) {
@@ -1122,6 +1178,7 @@ fn run_startup_memory_plan(
             per_slot_ctx: per_slot_ctx.unwrap_or(0) as u64,
             retained_rows,
             profile_tokens,
+            pool_one_byte,
         },
     )?;
     tracing::info!(
@@ -1142,6 +1199,7 @@ fn log_kv_capacity(
     batch: usize,
     per_slot_ctx: usize,
     retained_rows: usize,
+    pool_one_byte: bool,
 ) {
     use mlxcel_core::cache::PagedLayerKind;
     let full_rows = geometry
@@ -1160,6 +1218,7 @@ fn log_kv_capacity(
         kv_budget_bytes = plan.kv_budget_bytes,
         kv_need_bytes = plan.inputs.kv_need_bytes,
         prompt_cache_rows_per_layer = retained_rows,
+        kv_pool_dtype = if pool_one_byte { "fp8_e4m3" } else { "f16" },
         "KV capacity: {full_tokens} full-attention tokens ({} sequences at {per_slot} tokens per \
          slot), sliding layers sized for {batch} sequences",
         full_tokens / per_slot.max(1),
@@ -1272,6 +1331,7 @@ fn resolve_worker_paged_block_budget(
     batch: usize,
     directive: Option<crate::memory_estimate::PagedBudgetDirective>,
     geometry: Option<&[mlxcel_core::cache::PagedLayerGeometry]>,
+    pool_one_byte: bool,
 ) -> Option<usize> {
     let directive = directive?;
     // Explicit opt-out: leave the pool unbounded without the "geometry
@@ -1285,14 +1345,15 @@ fn resolve_worker_paged_block_budget(
     }
     let num_layers = model.num_layers();
     let block_size = crate::server::batch::scheduler::DEFAULT_PAGED_BLOCK_SIZE;
-    // The paged pool stores Fp16; Int8 / Turbo sequences keep dense caches and
-    // ignore the budget, so the per-block cost is computed at Fp16.
+    // The paged pool stores Fp16, or FP8 E4M3 (one byte) under #3666;
+    // Int8 / Turbo sequences keep dense caches and ignore the budget, so the
+    // per-block cost is computed at the pool's own width.
     let blocks = crate::memory_estimate::resolve_paged_block_budget_with_geometry(
         model_path,
         num_layers,
         block_size,
         batch.max(1) as u64,
-        false,
+        pool_one_byte,
         directive,
         geometry,
     );

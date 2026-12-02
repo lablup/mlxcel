@@ -556,6 +556,11 @@ mod ffi {
         // Type conversion.
         /// Convert array to specified dtype
         fn astype(a: &MlxArray, dtype: i32) -> UniquePtr<MlxArray>;
+        /// Float array to FP8 E4M3 bytes (`uint8`, saturating at +-448;
+        /// issue #3666).
+        fn to_fp8(a: &MlxArray) -> UniquePtr<MlxArray>;
+        /// FP8 E4M3 bytes (`uint8`) to the float `dtype` (issue #3666).
+        fn from_fp8(a: &MlxArray, dtype: i32) -> UniquePtr<MlxArray>;
 
         // Copy.
         /// Copy array

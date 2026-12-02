@@ -565,6 +565,8 @@ KV capacity: 262144 full-attention tokens (32 sequences at 8192 tokens per slot)
 
 An explicit `--kv-cache-budget BYTES` (or `none`) skips the plan and keeps the previous behaviour, as does `MLXCEL_PAGED_SLAB_BLOCKS` (a benchmark override). Families without per-layer geometry keep the uniform sizing. Metal and ROCm never run the plan. A layer that still outgrows its planned slab appends a second one, as before, and logs one `paged KV planning miss` warning; the fused decode path then declines that layer.
 
+With an FP8 pool (`--cache-type-k fp8 --cache-type-v fp8`, or a checkpoint that declares `kv_cache_quant_algo: FP8`; issue #3666) every pooled layer costs one byte per element in the plan, the block budget and the prompt-cache rows, so the same byte budget holds twice the blocks; layers kept in dense ring caches are still reserved at f16, and so is every layer of a model whose caches stay dense on the current path (Gemma 4 without `MLXCEL_PAGED_SLIDING=1`). The `KV capacity` line carries `kv_pool_dtype=fp8_e4m3` when the pool is planned at one byte. See [turbo-kv-cache.md](turbo-kv-cache.md#fp8-paged-kv-pool).
+
 Gemma 4's `attention_k_eq_v` full-attention layers are planned with both K and V stored: they share the raw projection, but the cached K carries `k_norm` and partial RoPE while the cached V is a scale-free `v_norm` without RoPE, so the two stored tensors differ and cannot share one slab.
 
 #### Where the dense-versus-paged choice lives

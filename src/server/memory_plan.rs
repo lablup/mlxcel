@@ -319,6 +319,9 @@ pub(crate) struct WorkerPlanRequest<'a> {
     pub per_slot_ctx: u64,
     pub retained_rows: usize,
     pub profile_tokens: usize,
+    /// The pool stores FP8 E4M3, one byte per element (issue #3666). Layers
+    /// outside the pool keep f16 whatever this says.
+    pub pool_one_byte: bool,
 }
 
 /// Run the startup plan on the worker thread: profile, read memory, compute,
@@ -339,8 +342,13 @@ pub(crate) fn plan_worker_memory<M: LanguageModel + ?Sized>(
     );
     let dense_bytes =
         est::dense_layer_kv_bytes(request.geometry, request.batch, request.per_slot_ctx, false);
-    let kv_need_bytes = est::paged_slab_bytes(request.geometry, &slabs, request.block_size, false)
-        .saturating_add(dense_bytes);
+    let kv_need_bytes = est::paged_slab_bytes(
+        request.geometry,
+        &slabs,
+        request.block_size,
+        request.pool_one_byte,
+    )
+    .saturating_add(dense_bytes);
     let workspace_bytes =
         est::paged_v2_workspace_reserve_bytes(request.model_path, num_layers, request.batch);
 

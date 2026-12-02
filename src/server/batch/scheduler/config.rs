@@ -164,6 +164,7 @@ impl BatchScheduler {
             prompt_cache_adopted_lineage: std::collections::HashMap::new(),
             prompt_cache_warmups: std::collections::VecDeque::new(),
             kv_cache_mode: KVCacheMode::Fp16,
+            paged_kv_scales: None,
             batch_kv_quant: BatchKvQuantConfig::default(),
             max_kv_size: None,
             shared_kv_budget: None,
@@ -282,10 +283,63 @@ impl BatchScheduler {
     /// `Turbo4Delegated`) the scheduler additionally picks
     /// [`PagedKvLayout::uniform_with_mode`] so per-page sidecars are
     /// reserved, preserving the cross-tenant isolation contract.
+    ///
+    /// [`KVCacheMode::Fp8E4m3`] (issue #3666) is a property of the paged
+    /// pool, not of a sequence's caches: the per-sequence mode stays `Fp16`
+    /// (so every pool-backing gate keyed on `Fp16` still routes sequences into
+    /// the pool, and dense ring caches keep f16), and the pool is told to
+    /// store E4M3 bytes. Scales from the checkpoint come through
+    /// [`Self::with_paged_kv_scales`].
     pub fn with_kv_cache_mode(mut self, mode: KVCacheMode) -> Self {
-        self.kv_cache_mode = mode;
+        self.kv_cache_mode = mode.dense_storage_mode();
+        let kv_dtype = if mode.is_paged_fp8() {
+            mlxcel_core::cache::PagedKvDtype::Fp8E4m3
+        } else {
+            mlxcel_core::cache::PagedKvDtype::Native
+        };
+        let scales = self.paged_kv_scales.clone();
+        // The worker validates fp8 applicability and scales before its memory
+        // plan (`cli::kv_fp8::decide_paged_fp8`), and the pool has no storage
+        // yet, so this cannot fail on the server path. If it ever does, keep
+        // the pool native rather than store a dtype the plan did not size.
+        if let Err(reason) = self.engine.pool_mut().set_paged_kv_dtype(kv_dtype, scales) {
+            tracing::error!("paged KV storage dtype not applied, keeping f16: {reason}");
+            let _ = self
+                .engine
+                .pool_mut()
+                .set_paged_kv_dtype(mlxcel_core::cache::PagedKvDtype::Native, None);
+            self.inject_model_owned_kv_cache_modes();
+            return self;
+        }
+        if mode.is_paged_fp8() {
+            tracing::info!(
+                paged_kv_dtype = kv_dtype.label(),
+                "paged KV pool stores fp8_e4m3 (per-layer scales: {}); dense caches outside the \
+                 pool keep f16",
+                if self.paged_kv_scales.is_some() {
+                    "from the checkpoint"
+                } else {
+                    "1.0"
+                }
+            );
+        }
         self.inject_model_owned_kv_cache_modes();
         self
+    }
+
+    /// Per-layer FP8 dequantization scales from the checkpoint (issue
+    /// #3666). Call before [`Self::with_kv_cache_mode`]; `None` keeps 1.0.
+    pub fn with_paged_kv_scales(
+        mut self,
+        scales: Option<Vec<mlxcel_core::cache::PagedKvScale>>,
+    ) -> Self {
+        self.paged_kv_scales = scales;
+        self
+    }
+
+    /// The paged pool's configured K/V storage dtype (issue #3666).
+    pub fn paged_kv_dtype(&self) -> mlxcel_core::cache::PagedKvDtype {
+        self.engine.pool().paged_kv_dtype()
     }
 
     /// Returns the server-wide KV cache quantization mode (for tests).
