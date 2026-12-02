@@ -81,6 +81,12 @@ pub(crate) fn structured_error_to_response(err: StructuredOutputError) -> ErrorR
     }
 }
 
+fn tool_call_parse_error(detail: &str) -> ErrorResponse {
+    let mut response = ErrorResponse::internal_server_error(detail);
+    response.error.code = Some("tool_call_parse_error".to_string());
+    response
+}
+
 fn generation_error_to_response(err: anyhow::Error) -> ErrorResponse {
     super::generation_error_to_response(err)
 }
@@ -727,6 +733,9 @@ pub(crate) async fn non_stream_chat_completion(
             answer_wrapper,
             reasoning_format,
         );
+        if parsed.failed(&result.finish_reason) {
+            return Err(tool_call_parse_error(&parsed.errors[0]));
+        }
         let tool_call_responses = tool_calls::build_tool_call_responses(&parsed, &request);
         if !tool_call_responses.is_empty() {
             let mut response = ChatCompletionResponse::new_with_tool_calls(
@@ -741,7 +750,7 @@ pub(crate) async fn non_stream_chat_completion(
             .with_cached_tokens(cached_tokens, prompt_cache_enabled)
             .with_reasoning_content_alias_field(shaped.reasoning_content, reasoning_alias_field)
             .with_timings(timings.clone());
-            if complete_prefix.is_some() {
+            if result.finish_reason == "length" {
                 response.choices[0].finish_reason = Some(result.finish_reason);
             }
             return Ok(Json(response));
@@ -1964,6 +1973,11 @@ async fn stream_chat_completion(
                     primed_open_thinking,
                 ),
             };
+            if result.is_ok() && parsed.failed(&finish_reason) {
+                let _ = finish_events.json(&tool_call_parse_error(&parsed.errors[0]));
+                finish_events.done();
+                return;
+            }
             let specific_fn = tool_choice
                 .as_ref()
                 .and_then(|tc| tc.specific_function())
@@ -1994,7 +2008,7 @@ async fn stream_chat_completion(
             // parsed as (#2877).
             if emitted > 0 && result.is_ok() {
                 tool_call_turn = true;
-                if complete_prefix.is_none() {
+                if finish_reason != "length" {
                     finish_reason = "tool_calls".to_string();
                 }
             }

@@ -222,6 +222,8 @@ pub struct ToolCallParseResult {
     pub format: Option<ToolCallFormat>,
     /// Extracted tool calls
     pub tool_calls: Vec<ParsedToolCall>,
+    /// Diagnostics for claimed call regions that did not decode or match a declared tool.
+    pub errors: Vec<String>,
     /// Any text content before/outside the tool calls (may be empty)
     pub content: String,
     /// Chain-of-thought / scratchpad text that the format carries inline and
@@ -241,11 +243,17 @@ impl ToolCallParseResult {
         !self.tool_calls.is_empty()
     }
 
+    /// A token-limited generation or a partially successful batch is not a failure.
+    pub fn failed(&self, finish_reason: &str) -> bool {
+        !self.errors.is_empty() && self.tool_calls.is_empty() && finish_reason != "length"
+    }
+
     /// Create an empty result (no tool calls found).
     pub fn none(content: String) -> Self {
         Self {
             format: None,
             tool_calls: Vec::new(),
+            errors: Vec::new(),
             content,
             reasoning_content: None,
         }
