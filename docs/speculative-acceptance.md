@@ -144,6 +144,17 @@ back (recurrent, hybrid and model-owned families) is refused by the one rule
 `mlxcel-server` too. The CLI prints the drafter's acceptance and draft-forward
 counts on stderr after the run.
 
+A native MTP base checkpoint can be its own drafter: `--draft-model` may name
+the same `qwen3_5` / `qwen3_5_text` directory as `-m`. The resolver detects the
+bundled head from `mtp_num_hidden_layers` (root or `text_config`, per the
+checkpoint layout) or from `num_nextn_predict_layers`, or from the `mtp.*`
+tensors themselves, and the loader reads only those tensors through the
+checkpoint index, so the target's shards are not loaded a second time (#2400).
+A base checkpoint that declares a bundled head but has no built-in drafter
+runtime (`deepseek_v3`, `glm4_moe_lite`, the MoE `qwen3_5_moe` and
+`qwen3_5_moe_text` aliases) is refused by name rather than falling into the
+Gemma 4 assistant loader; `glm4_moe_lite` points at `mlxcel split-mtp`.
+
 Greedy exactness is the token-only loop's, which does not reach the bar the MTP
 and DFlash paths reach through their block-versus-chain probe: at temperature 0
 the stream is the target's own argmax at every position, but it is not guaranteed
