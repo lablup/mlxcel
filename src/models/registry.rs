@@ -829,6 +829,7 @@ impl ModelType {
             ModelType::BailingMoe => "bailing_moe",
             ModelType::BailingMoeLinear => "bailing_moe_linear",
             ModelType::BailingHybrid => "bailing_hybrid",
+            ModelType::Omoikane => "omoikane",
             ModelType::Afmoe => "afmoe",
             ModelType::Arcee => "arcee",
             ModelType::Klear => "klear",
@@ -1050,6 +1051,7 @@ impl ModelType {
             ModelType::DiffusionGemma | ModelType::Llada2Moe => "diffusion",
             ModelType::BailingMoeLinear
             | ModelType::BailingHybrid
+            | ModelType::Omoikane
             | ModelType::KimiLinear
             | ModelType::KimiK3
             | ModelType::KimiK3VLM
@@ -1272,6 +1274,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::BailingMoe => &["bailing_moe"],
         ModelType::BailingMoeLinear => &["bailing_moe_linear"],
         ModelType::BailingHybrid => &["bailing_hybrid"],
+        ModelType::Omoikane => &["omoikane"],
         ModelType::Afmoe => &["afmoe"],
         ModelType::Arcee => &["arcee"],
         ModelType::Klear => &["klear"],

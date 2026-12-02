@@ -1397,6 +1397,8 @@ pub struct BailingMoeGate {
     pub topk_group: i32,
     pub routed_scaling_factor: f32,
     pub norm_topk_prob: bool,
+    /// Apply enabled probability normalization even for a single selected expert.
+    pub normalize_top1: bool,
     pub score_function: ScoreFunction,
     /// Fill for experts in a group the grouped-routing mask drops. Upstream
     /// `bailing_moe` / `bailing_moe_linear` use [`GroupMaskFill::Zero`];
@@ -1409,6 +1411,8 @@ impl BailingMoeGate {
     /// Returns `(expert_indices, expert_weights)` for a `[n_tokens, hidden]`
     /// input.
     ///
+    /// Used by: BailingMoe, BailingMoeLinear, Bailing Hybrid, MingImage, Omoikane.
+    ///
     /// The ordering below is upstream's, and three steps of it are load-bearing
     /// in ways nothing downstream can detect:
     ///
@@ -1417,8 +1421,9 @@ impl BailingMoeGate {
     ///    and the returned weights are gathered from `orig_scores`. Gathering
     ///    from the biased scores instead leaves the output finite and plausible
     ///    while misweighting every routed contribution.
-    /// 2. **`norm_topk_prob` is conditional and has an epsilon.** Upstream
-    ///    normalizes only when `top_k > 1`, and divides by
+    /// 2. **`norm_topk_prob` is conditional and has an epsilon.**
+    ///    Bailing normalizes only when `top_k > 1`; Omoikane also normalizes top-1.
+    ///    Both divide by
     ///    `scores.sum(-1) + 1e-20` rather than a bare sum.
     /// 3. **The whole computation runs in float32** and is cast back to the
     ///    router logits' own dtype only at the very end, after normalization and
@@ -1466,7 +1471,7 @@ impl BailingMoeGate {
         // Weights from the UNBIASED, unmasked scores.
         let scores = mlxcel_core::take_along_axis(&orig_scores, &indices, -1);
 
-        let scores = if self.top_k > 1 && self.norm_topk_prob {
+        let scores = if self.norm_topk_prob && (self.top_k > 1 || self.normalize_top1) {
             let sum = mlxcel_core::sum_axis(&scores, -1, true);
             let eps = mlxcel_core::full_f32(&[1], 1e-20, mlxcel_core::dtype::FLOAT32);
             let denominator = mlxcel_core::add(&sum, &eps);
@@ -1543,6 +1548,7 @@ impl BailingMoeGate {
             topk_group: i32::try_from(args.topk_group).unwrap_or(i32::MAX),
             routed_scaling_factor: args.routed_scaling_factor,
             norm_topk_prob: args.norm_topk_prob,
+            normalize_top1: false,
             score_function: args.score_function(),
             group_mask_fill: GroupMaskFill::Zero,
         })

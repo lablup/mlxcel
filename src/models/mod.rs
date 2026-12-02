@@ -163,6 +163,7 @@ pub mod bailing_hybrid;
 pub mod bailing_moe;
 pub mod bailing_moe_linear;
 pub mod bert;
+pub mod omoikane;
 // Facade: the two config types are re-exported from `bert`, so callers keep
 // one public path (`models::bert::BertArgs`).
 mod bert_config;
@@ -525,6 +526,7 @@ pub use olmo_hybrid::OlmoHybridModel;
 pub use olmo2::OLMo2Model;
 pub use olmo3::OLMo3Model;
 pub use olmoe::OlmoeModel;
+pub use omoikane::OmoikaneModel;
 pub use openelm::OpenElmModel;
 pub use paddleocr_vl::{PaddleOcrTextConfig, PaddleOcrTextModel};
 pub use phi::PhiModel;
@@ -777,6 +779,7 @@ pub enum ModelType {
     /// float32 GLA state and a `-inf` group-limited router mask. Ling-3.x
     /// shares the `model_type` but is a different architecture and is refused.
     BailingHybrid,
+    Omoikane,
 
     /// Arcee AFMoE (`afmoe`, the Trinity family): hybrid sliding/full
     /// attention with NoPE global layers, a sigmoid attention gate,
@@ -1107,6 +1110,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::BailingMoe,
     ModelType::BailingMoeLinear,
     ModelType::BailingHybrid,
+    ModelType::Omoikane,
     ModelType::Afmoe,
     ModelType::Arcee,
     ModelType::Klear,
@@ -1395,6 +1399,7 @@ impl ModelType {
                 "Ling / Ring linear-attention MoE (GLA + full attention hybrid)",
                 "Bailing",
             ),
+            ModelType::Omoikane => ("Omoikane (Gated DeltaNet, MLA and MoE)", "Omoikane"),
             ModelType::BailingHybrid => (
                 "Ling-2.6-flash hybrid (GLA + MLA interleave, group-limited MoE)",
                 "Bailing",
@@ -1905,6 +1910,7 @@ mod metadata_tests {
             BailingMoe,
             BailingMoeLinear,
             BailingHybrid,
+            Omoikane,
             Afmoe,
             Arcee,
             Klear,
