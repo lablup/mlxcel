@@ -29,6 +29,7 @@
 #include "mlx/backend/cuda/device/utils.cuh"
 #include "mlx/backend/cuda/kernel_utils.cuh"
 #include "mlx/backend/cuda/quantized/qmm/qmm.h"
+#include "mlx/backend/cuda/quantized/nvfp4_quantize.cuh"
 #include "mlx/backend/cuda/quantized/quantized_utils.h"
 #include "mlx/dtype_utils.h"
 
@@ -38,6 +39,16 @@
 #include <cutlass/float8.h>
 #include <cutlass/numeric_conversion.h>
 
+// [mlxcel] CUTLASS block-scaled NVFP4 GEMM for the W4A4 decode path.
+#include <cute/tensor.hpp>
+#include <cutlass/detail/sm100_blockscaled_layout.hpp>
+#include <cutlass/epilogue/collective/collective_builder.hpp>
+#include <cutlass/gemm/collective/collective_builder.hpp>
+#include <cutlass/gemm/device/gemm_universal_adapter.h>
+#include <cutlass/gemm/kernel/gemm_universal.hpp>
+#include <cutlass/kernel_hardware_info.h>
+
+#include <algorithm>
 #include <cstdlib>
 
 namespace mlx::core {
@@ -1114,6 +1125,318 @@ void fp_gather_qmv(
       });
     }
   });
+}
+
+// [mlxcel] Activation side of the opt-in W4A4 NVFP4 decode
+// (MLXCEL_NVFP4_W4A4_DECODE=1) in one launch: the tensor amax, the NVFP4
+// codes, the block scales written straight into cuBLASLt's tiled layout (with
+// the padding rows zeroed) and the GEMM's alpha and beta. It replaces five
+// kernels (amax init, amax, rowwise quantize, scale swizzle, alpha) and
+// reproduces the numerics of that sequence: the global encode scale
+// (448 * 6) / amax, e4m3 block scales from block_amax / 6, and the same fp4
+// conversion. Every block reduces the whole input for the amax (a few rows,
+// read from L2), so the blocks need no grid-wide synchronisation; each then
+// quantizes its share of the 16-value groups and zeroes its share of the
+// padding rows, which no group writes.
+namespace cu {
+
+constexpr int act_prep_threads = 256;
+
+template <typename T>
+__global__ __launch_bounds__(act_prep_threads) void mlxcel_nvfp4_act_prep(
+    const T* __restrict__ x,
+    int64_t n,
+    int rows,
+    int k_groups,
+    uint8_t* __restrict__ xq,
+    uint8_t* __restrict__ scales_tiled,
+    int pad_rows,
+    int tiled_cols,
+    float* __restrict__ alpha,
+    float* __restrict__ beta) {
+  __shared__ float red[act_prep_threads / WARP_SIZE];
+  float m = 0.0f;
+  for (int64_t i = threadIdx.x; i < n / 8; i += act_prep_threads) {
+    uint4 u = reinterpret_cast<const uint4*>(x)[i];
+    const T* v = reinterpret_cast<const T*>(&u);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      m = fmaxf(m, fabsf(static_cast<float>(v[j])));
+    }
+  }
+  for (int o = WARP_SIZE / 2; o > 0; o /= 2) {
+    m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+  }
+  if (threadIdx.x % WARP_SIZE == 0) {
+    red[threadIdx.x / WARP_SIZE] = m;
+  }
+  __syncthreads();
+  float amax = 0.0f;
+#pragma unroll
+  for (int w = 0; w < act_prep_threads / WARP_SIZE; ++w) {
+    amax = fmaxf(amax, red[w]);
+  }
+  // An all-zero input keeps a finite encode scale (its codes are zero either
+  // way); the unfused sequence would divide by zero here.
+  const float scale_enc =
+      amax > 0.0f ? (F8E4M3_MAX * F4E2M1_MAX) / amax : 1.0f;
+  const int64_t tid = int64_t(blockIdx.x) * act_prep_threads + threadIdx.x;
+  const int64_t nthreads = int64_t(gridDim.x) * act_prep_threads;
+  if (tid == 0) {
+    constexpr float inv_scale_sq =
+        1.0f / (F8E4M3_MAX * F4E2M1_MAX * F8E4M3_MAX * F4E2M1_MAX);
+    *alpha = amax * (F8E4M3_MAX * F4E2M1_MAX) * inv_scale_sq;
+    *beta = 0.0f;
+  }
+  // Tiled scale layout: 128-row x 4-column tiles, each stored as
+  // [row % 32][row / 32 % 4][col % 4], so the four columns of one tile row
+  // are one 32-bit word.
+  auto tiled_word = [&](int64_t row, int col4) {
+    return ((row / 128) * (tiled_cols / 4) + col4) * 128 + (row % 32) * 4 +
+        ((row / 32) % 4);
+  };
+  const int col_words = tiled_cols / 4;
+  const int64_t pad_words = int64_t(pad_rows - rows) * col_words;
+  for (int64_t i = tid; i < pad_words; i += nthreads) {
+    const int64_t row = rows + i / col_words;
+    reinterpret_cast<uint32_t*>(scales_tiled)[tiled_word(
+        row, static_cast<int>(i % col_words))] = 0u;
+  }
+  using Tx4 = Vector4_t<T>;
+  const int64_t groups = n / 16;
+  for (int64_t gi = tid; gi < groups; gi += nthreads) {
+    alignas(16) T v[16];
+    *reinterpret_cast<uint4*>(&v[0]) =
+        reinterpret_cast<const uint4*>(x + gi * 16)[0];
+    *reinterpret_cast<uint4*>(&v[8]) =
+        reinterpret_cast<const uint4*>(x + gi * 16)[1];
+    float bmax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      bmax = fmaxf(bmax, fabsf(static_cast<float>(v[j])));
+    }
+    float scale_dec_b = bmax / F4E2M1_MAX;
+    scale_dec_b *= scale_enc;
+    auto sc = cutlass::float_e4m3_t(scale_dec_b);
+    const float scale_enc_b = scale_enc / float(sc);
+    uint16_t q[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      q[j] = scale_cvt_Tx4_to_fp4x4<T, false>(
+          *reinterpret_cast<const Tx4*>(&v[4 * j]), scale_enc_b, 0u);
+    }
+    *reinterpret_cast<uint2*>(xq + gi * 8) =
+        *reinterpret_cast<const uint2*>(q);
+    const int64_t row = gi / k_groups;
+    const int col = static_cast<int>(gi % k_groups);
+    scales_tiled[tiled_word(row, col / 4) * 4 + (col % 4)] = sc.storage;
+  }
+}
+
+} // namespace cu
+
+void mlxcel_nvfp4_act_prep(
+    const array& x,
+    array& xq,
+    array& scales_tiled,
+    array& alpha,
+    array& beta,
+    int group_size,
+    cu::CommandEncoder& encoder) {
+  encoder.set_input_array(x);
+  encoder.set_output_array(xq);
+  encoder.set_output_array(scales_tiled);
+  encoder.set_output_array(alpha);
+  encoder.set_output_array(beta);
+  const int K = x.shape(-1);
+  const int rows = static_cast<int>(x.size() / K);
+  const int pad_rows = static_cast<int>(scales_tiled.shape(0));
+  const int tiled_cols = static_cast<int>(scales_tiled.shape(-1));
+  const int64_t groups = x.size() / group_size;
+  const int64_t pad_words = int64_t(pad_rows - rows) * (tiled_cols / 4);
+  const int64_t work = std::max<int64_t>(groups, pad_words / 8);
+  const uint32_t blocks = static_cast<uint32_t>(std::clamp<int64_t>(
+      (work + cu::act_prep_threads - 1) / cu::act_prep_threads, 1, 64));
+  dispatch_float_types(x.dtype(), "mlxcel_nvfp4_act_prep", [&](auto type_tag) {
+    using T = cuda_type_t<MLX_GET_TYPE(type_tag)>;
+    if constexpr (std::is_same_v<T, __nv_bfloat16> || std::is_same_v<T, __half>) {
+      encoder.add_kernel_node(
+          cu::mlxcel_nvfp4_act_prep<T>,
+          dim3{blocks},
+          dim3{cu::act_prep_threads},
+          gpu_ptr<T>(x),
+          static_cast<int64_t>(x.size()),
+          static_cast<int>(rows),
+          static_cast<int>(K / group_size),
+          gpu_ptr<uint8_t>(xq),
+          gpu_ptr<uint8_t>(scales_tiled),
+          static_cast<int>(pad_rows),
+          static_cast<int>(tiled_cols),
+          gpu_ptr<float>(alpha),
+          gpu_ptr<float>(beta));
+    }
+  });
+}
+
+// [mlxcel] W4A4 NVFP4 GEMM for a few activation rows (decode, verify blocks),
+// as CUTLASS's sm100 block-scaled kernel with one CTA per 128 x 64 output tile
+// (tcgen05 `kind::mxf4nvf4`, FP4 on both operands). The weight is operand A
+// (M = output features, K-major) and the quantized activations operand B
+// (N = rows, padded to the 64-wide tile by TMA's zero fill), so the output
+// tile is column-major [N, M], which is the row-major [rows, out] MLX expects.
+// Both scale operands are in the 128 x 4 tiled layout that
+// mlxcel_nvfp4_act_prep and pad_and_swizzle_scales write (the same layout
+// cuBLASLt reads). The kernel is added as a plain graph node, unlike
+// cuBLASLt's call, which CUDA graphs capture as a child graph on every step
+// (Step 12 of the Gemma 4 sm_100 report). On a B200 it takes 17.0 us for a
+// 21504 x 5376 projection, 25.5 us for 43008 x 5376 and 20.4 us for
+// 5376 x 21504, against 21.3, 36.5 and 23.9 us for the W4A16 GEMV.
+namespace cu {
+
+template <typename TD>
+struct W4A4Gemm {
+  using Elem = cutlass::nv_float4_t<cutlass::float_e2m1_t>;
+  using Tile = cute::Shape<cute::_128, cute::_64, cute::_256>;
+  using Cluster = cute::Shape<cute::_1, cute::_1, cute::_1>;
+  using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
+      cutlass::arch::Sm100,
+      cutlass::arch::OpClassBlockScaledTensorOp,
+      Tile,
+      Cluster,
+      cutlass::epilogue::collective::EpilogueTileAuto,
+      float,
+      float,
+      void,
+      cutlass::layout::ColumnMajor,
+      8,
+      TD,
+      cutlass::layout::ColumnMajor,
+      8,
+      cutlass::epilogue::TmaWarpSpecialized1Sm>::CollectiveOp;
+  using Mainloop = typename cutlass::gemm::collective::CollectiveBuilder<
+      cutlass::arch::Sm100,
+      cutlass::arch::OpClassBlockScaledTensorOp,
+      Elem,
+      cutlass::layout::RowMajor,
+      32,
+      Elem,
+      cutlass::layout::ColumnMajor,
+      32,
+      float,
+      Tile,
+      Cluster,
+      cutlass::gemm::collective::StageCountAutoCarveout<
+          static_cast<int>(sizeof(typename Epilogue::SharedStorage))>,
+      cutlass::gemm::KernelTmaWarpSpecialized1SmNvf4Sm100>::CollectiveOp;
+  using Kernel = cutlass::gemm::kernel::
+      GemmUniversal<cute::Shape<int, int, int, int>, Mainloop, Epilogue, void>;
+};
+
+// Packed strides for the (rows, cols, batch) operands, as CUTLASS's
+// make_cute_packed_stride sets them: a K-major or row-major operand takes
+// `cols` as its leading stride, a column-major output its row count.
+template <class IntT>
+cute::Stride<IntT, cute::Int<1>, int64_t>
+w4a4_packed(cute::Stride<IntT, cute::Int<1>, int64_t> s, int rows, int cols) {
+  cute::get<0>(s) = static_cast<IntT>(cols);
+  cute::get<2>(s) = int64_t(rows) * cols;
+  return s;
+}
+template <class IntT>
+cute::Stride<cute::Int<1>, IntT, int64_t>
+w4a4_packed(cute::Stride<cute::Int<1>, IntT, int64_t> s, int rows, int cols) {
+  cute::get<1>(s) = static_cast<IntT>(rows);
+  cute::get<2>(s) = int64_t(rows) * cols;
+  return s;
+}
+
+} // namespace cu
+
+// out[rows, M] = alpha * (xq[rows, K] . w[M, K]^T), both operands NVFP4 with
+// tiled e4m3 block scales; `alpha` is a device scalar. Returns false when the
+// GEMM cannot take the shape, leaving the caller to its other paths.
+bool mlxcel_nvfp4_w4a4_gemm(
+    const array& xq,
+    const array& scales_x_tiled,
+    const array& w,
+    const array& scales_w_tiled,
+    const array& alpha,
+    array& out,
+    int rows,
+    int M,
+    int K,
+    cu::CommandEncoder& encoder) {
+#if defined(CUTLASS_ARCH_MMA_SM100_SUPPORTED)
+  if (rows < 1 || rows > 64 || M % 128 != 0 || K % 256 != 0 ||
+      (out.dtype() != bfloat16 && out.dtype() != float16)) {
+    return false;
+  }
+  bool launched = false;
+  auto run = [&](auto tag) {
+    using TD = decltype(tag);
+    using Kernel = typename cu::W4A4Gemm<TD>::Kernel;
+    using Main = typename Kernel::CollectiveMainloop;
+    using Sm = typename Main::Sm1xxBlkScaledConfig;
+    using EA = typename cutlass::float_e2m1_t;
+    using ES = typename cutlass::float_ue4m3_t;
+    auto sA = cu::w4a4_packed(typename Kernel::StrideA{}, M, K);
+    auto sB = cu::w4a4_packed(typename Kernel::StrideB{}, rows, K);
+    auto sD = cu::w4a4_packed(typename Kernel::StrideD{}, M, rows);
+    auto shape = cute::make_shape(M, rows, K, 1);
+    auto lSFA = Sm::tile_atom_to_shape_SFA(shape);
+    auto lSFB = Sm::tile_atom_to_shape_SFB(shape);
+    static const int sm_count =
+        cutlass::KernelHardwareInfo::query_device_multiprocessor_count(
+            encoder.device().cuda_device());
+    typename Kernel::Arguments args{
+        cutlass::gemm::GemmUniversalMode::kGemm,
+        {M, rows, K, 1},
+        {reinterpret_cast<const EA*>(gpu_ptr<uint8_t>(w)),
+         sA,
+         reinterpret_cast<const EA*>(gpu_ptr<uint8_t>(xq)),
+         sB,
+         reinterpret_cast<const ES*>(gpu_ptr<uint8_t>(scales_w_tiled)),
+         lSFA,
+         reinterpret_cast<const ES*>(gpu_ptr<uint8_t>(scales_x_tiled)),
+         lSFB},
+        {{}, nullptr, sD, reinterpret_cast<TD*>(gpu_ptr<uint8_t>(out)), sD}};
+    args.epilogue.thread.alpha_ptr = gpu_ptr<float>(alpha);
+    args.epilogue.thread.beta = 0.0f;
+    args.hw_info.device_id = encoder.device().cuda_device();
+    args.hw_info.sm_count = sm_count;
+    if (!Kernel::can_implement(args)) {
+      return;
+    }
+    auto params = Kernel::to_underlying_arguments(args, nullptr);
+    const dim3 grid = Kernel::get_grid_shape(params);
+    const dim3 block = Kernel::get_block_shape();
+    constexpr int smem = Kernel::SharedStorageSize;
+    auto kernel = cutlass::device_kernel<Kernel>;
+    static bool attr_set = [&] {
+      CHECK_CUDA_ERROR(cudaFuncSetAttribute(
+          kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+      return true;
+    }();
+    (void)attr_set;
+    encoder.add_kernel_node_ex(
+        kernel, grid, block, dim3{1, 1, 1}, uint32_t(smem), params);
+    launched = true;
+  };
+  encoder.set_input_array(xq);
+  encoder.set_input_array(scales_x_tiled);
+  encoder.set_input_array(w);
+  encoder.set_input_array(scales_w_tiled);
+  encoder.set_input_array(alpha);
+  encoder.set_output_array(out);
+  if (out.dtype() == bfloat16) {
+    run(cutlass::bfloat16_t{});
+  } else {
+    run(cutlass::half_t{});
+  }
+  return launched;
+#else
+  return false;
+#endif
 }
 
 } // namespace mlx::core

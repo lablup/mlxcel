@@ -240,3 +240,17 @@ s16-06,2026-12-03,16-fused-qkv,model,fused q/k/v one GEMV,test-fast,on,pp512/tg2
 s16-07,2026-12-03,16-fused-qkv,model,separate q/k/v sliding layers,test-fast,on,nsys graph node trace,kernel_time,61.7,us,q 26.9 + k 17.4 + v 17.4 per layer
 s16-08,2026-12-03,16-fused-qkv,model,fused q/k/v sliding layers,test-fast,on,nsys graph node trace,kernel_time,29.0,us,one N=16384 GEMV per layer
 s16-09,2026-12-03,16-fused-qkv,model,decode step,test-fast,on,nsys graph node trace,overlapped_kernel_time,4.95,ms,per token; about 110 streams in the graph
+s17-01,2026-12-03,17-w4a4-cutlass,microbench,CUTLASS W4A4 128x64 tile gate/up,nvcc -O3 sm_100a,n/a,gemm M=21504 N=8 K=5376,time,17.03,us,
+s17-02,2026-12-03,17-w4a4-cutlass,microbench,CUTLASS W4A4 128x64 tile gate+up stacked,nvcc -O3 sm_100a,n/a,gemm M=43008 N=8 K=5376,time,25.48,us,
+s17-03,2026-12-03,17-w4a4-cutlass,microbench,CUTLASS W4A4 128x64 tile down,nvcc -O3 sm_100a,n/a,gemm M=5376 N=8 K=21504,time,20.38,us,
+s17-04,2026-12-03,17-w4a4-cutlass,microbench,CUTLASS W4A4 128x128 tile gate/up,nvcc -O3 sm_100a,n/a,gemm M=21504 N=8 K=5376,time,22.07,us,
+s17-05,2026-12-03,17-w4a4-cutlass,microbench,CUTLASS W4A4 stream-K split-K 2 down,nvcc -O3 sm_100a,n/a,gemm M=5376 N=8 K=21504,time,21.30,us,includes 1.4 MB workspace memset
+s17-06,2026-12-03,17-w4a4-cutlass,microbench,CUTLASS W4A4 stream-K split-K 4 down,nvcc -O3 sm_100a,n/a,gemm M=5376 N=8 K=21504,time,24.27,us,includes workspace memset
+s17-07,2026-12-03,17-w4a4-cutlass,model,W4A16 default,test-fast,on,pp512/tg256 warmup200,decode,90.98,tok/s,
+s17-08,2026-12-03,17-w4a4-cutlass,model,W4A16 default,test-fast,on,pp512/tg256 warmup200,decode,90.94,tok/s,
+s17-09,2026-12-03,17-w4a4-cutlass,model,W4A16 default,test-fast,on,pp512/tg256 warmup200,decode,90.90,tok/s,
+s17-10,2026-12-03,17-w4a4-cutlass,model,W4A4 CUTLASS node,test-fast,on,pp512/tg256 warmup200,decode,81.41,tok/s,MLXCEL_NVFP4_W4A4_DECODE=1
+s17-11,2026-12-03,17-w4a4-cutlass,model,W4A4 CUTLASS node,test-fast,on,pp512/tg256 warmup200,decode,82.73,tok/s,MLXCEL_NVFP4_W4A4_DECODE=1
+s17-12,2026-12-03,17-w4a4-cutlass,model,W4A4 CUTLASS node,test-fast,on,pp512/tg256 warmup200,decode,81.01,tok/s,MLXCEL_NVFP4_W4A4_DECODE=1
+s17-13,2026-12-03,17-w4a4-cutlass,model,W4A4 CUTLASS GEMM in model,test-fast,off,pp128/tg32,kernel_time,18.8,us,mean over gate/up/down
+s17-14,2026-12-03,17-w4a4-cutlass,model,W4A4 activation prep kernel,test-fast,off,pp128/tg32,kernel_time,6.3,us,once per projection

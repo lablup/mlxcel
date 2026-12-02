@@ -49,6 +49,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <unordered_map>
 
 namespace mlx::core {
 
@@ -57,6 +59,25 @@ void mlxcel_nvfp4_tensor_amax(
     const array& x,
     array& amax,
     array& unit,
+    cu::CommandEncoder& encoder);
+void mlxcel_nvfp4_act_prep(
+    const array& x,
+    array& xq,
+    array& scales_tiled,
+    array& alpha,
+    array& beta,
+    int group_size,
+    cu::CommandEncoder& encoder);
+bool mlxcel_nvfp4_w4a4_gemm(
+    const array& xq,
+    const array& scales_x_tiled,
+    const array& w,
+    const array& scales_w_tiled,
+    const array& alpha,
+    array& out,
+    int rows,
+    int M,
+    int K,
     cu::CommandEncoder& encoder);
 bool fp_qmv_tc_rows(
     const array& x,
@@ -68,6 +89,32 @@ bool fp_qmv_tc_rows(
     cu::CommandEncoder& encoder);
 
 namespace {
+
+// [mlxcel] A weight's NVFP4 block scales in cuBLASLt's tiled layout, swizzled
+// on first use and kept for the life of the process. The W4A4 paths below
+// otherwise re-swizzle every weight's scales on every call (5 us per Gemma 4
+// 31B MLP projection, about as long as an activation quantization). The
+// entry also holds the source scales array, so its buffer, the key, cannot be
+// freed and reused while the entry exists.
+array cached_tiled_weight_scales(
+    const array& scales,
+    cu::CommandEncoder& encoder,
+    const Stream& s) {
+  static std::mutex mu;
+  static std::unordered_map<const void*, std::pair<array, array>> cache;
+  const void* key = scales.buffer().ptr();
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = cache.find(key);
+    if (it != cache.end() && it->second.first.shape() == scales.shape()) {
+      return it->second.second;
+    }
+  }
+  array tiled = pad_and_swizzle_scales(scales, encoder, s);
+  std::lock_guard<std::mutex> lock(mu);
+  cache.insert_or_assign(key, std::make_pair(scales, tiled));
+  return tiled;
+}
 
 // One-shot report of the quantized-matmul path this build actually takes,
 // gated on MLXCEL_TRACE_ARCH (lablup/mlxcel#1537). Which of qmm_sm90 /
@@ -256,6 +303,79 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // verify blocks, batched decode): the multi-row tensor-core kernel reads the
   // weight once for every row, where qmm_sm80 took about 212 us for an 8-row
   // Gemma 4 31B MLP projection in the server's batched decode.
+  // [mlxcel] Opt-in W4A4 NVFP4 decode on compute capability 10.x
+  // (MLXCEL_NVFP4_W4A4_DECODE=1), up to 32 rows: one kernel prepares the
+  // activation side (mlxcel_nvfp4_act_prep) and CUTLASS's block-scaled FP4
+  // GEMM (mlxcel_nvfp4_w4a4_gemm, cuBLASLt for shapes it does not take) runs
+  // against the cached tiled weight scales. This is how
+  // vLLM serves ModelOpt NVFP4 checkpoints (CUTLASS block-scaled GEMM on FP4
+  // activations); it changes the numerics, so it is off by default.
+  {
+    static const bool w4a4_decode = [] {
+      const char* e = std::getenv("MLXCEL_NVFP4_W4A4_DECODE");
+      return e && e[0] == '1' && e[1] == '\0';
+    }();
+    const int64_t rows = static_cast<int64_t>(x.size()) / K;
+    if (w4a4_decode && rows >= 1 && rows <= 32 &&
+        mode_ == QuantizationMode::Nvfp4 && inputs.size() == 3 && transpose_ &&
+        w.ndim() == 2 && group_size_ == 16 &&
+        (x.dtype() == bfloat16 || x.dtype() == float16) &&
+        out.dtype() == x.dtype() && K % 64 == 0 && x.flags().row_contiguous &&
+        encoder.device().compute_capability_major() == 10) {
+      auto [pad_outer, pad_inner] =
+          get_padded_scale_dims(static_cast<int>(rows), K / group_size_);
+      array x_q(
+          cu::malloc_async(x.size() * bits_ / 8, encoder),
+          {static_cast<int>(rows), K * bits_ / 32},
+          uint32);
+      array scales_x(
+          cu::malloc_async(int64_t(pad_outer) * pad_inner, encoder),
+          {pad_outer, pad_inner},
+          uint8);
+      array alpha(cu::malloc_async(4 * sizeof(float), encoder), {4}, float32);
+      array beta(cu::malloc_async(4 * sizeof(float), encoder), {4}, float32);
+      encoder.add_temporary(x_q);
+      encoder.add_temporary(scales_x);
+      encoder.add_temporary(alpha);
+      encoder.add_temporary(beta);
+      mlxcel_nvfp4_act_prep(
+          x, x_q, scales_x, alpha, beta, group_size_, encoder);
+      array scales_w_tiled = cached_tiled_weight_scales(scales, encoder, s);
+      out.set_data(cu::malloc_async(out.nbytes(), encoder));
+      if (mlxcel_nvfp4_w4a4_gemm(
+              x_q,
+              scales_x,
+              w,
+              scales_w_tiled,
+              alpha,
+              out,
+              static_cast<int>(rows),
+              N,
+              K,
+              encoder)) {
+        return;
+      }
+      GemmScalars scalars{alpha, beta};
+      qqmm_impl(
+          encoder,
+          static_cast<int>(rows),
+          N,
+          K,
+          /* a_transposed = */ false,
+          /* lda = */ K,
+          /* b_transposed = */ true,
+          /* ldb = */ K,
+          out,
+          x_q,
+          w,
+          scales_x,
+          scales_w_tiled,
+          mode_,
+          scalars);
+      return;
+    }
+  }
+
   if (mode_ == QuantizationMode::Nvfp4 && inputs.size() == 3 && transpose_ &&
       fp_qmv_tc_rows(x, w, scales, out, bits_, group_size_, encoder)) {
     return;
@@ -315,7 +435,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       encoder.add_temporary(scales_x);
       fp_quantize(x2, x_q, scales_x, group_size_, bits_, amax, encoder, s);
       array scales_x_tiled = pad_and_swizzle_scales(scales_x, encoder, s);
-      array scales_w_tiled = pad_and_swizzle_scales(scales, encoder, s);
+      array scales_w_tiled = cached_tiled_weight_scales(scales, encoder, s);
 
       array alpha(cu::malloc_async(4 * sizeof(float), encoder), {4}, float32);
       array beta(cu::malloc_async(4 * sizeof(float), encoder), {4}, float32);

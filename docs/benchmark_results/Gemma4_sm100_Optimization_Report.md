@@ -322,7 +322,7 @@ Three differences carry the gap. The MLP runs as W4A4 on the tensor cores' FP4 p
 
 Exact kernel durations with graphs off (82 tokens) put mlxcel's decode token at: bf16 attention GEMV 3.87 ms, NVFP4 MLP GEMV 4.61 ms, RMSNorm 3.43 ms. The RMSNorm share is the surprise: `rms_norm_small` over one 5376-wide row takes 6.6 us in the model against 1.75 us in a warm-L2 microbenchmark; the norm weight and the input come from L2 or HBM cold after a 65 MB GEMV, and the kernel's two dependent load rounds each pay that latency (a 10 KB cold read adds 2.7 us in isolation). Keeping the weights in managed or device memory makes no difference (7.55 against 7.59 us).
 
-W4A4 decode was tried behind `MLXCEL_NVFP4_W4A4_DECODE=1` (not merged): one kernel computes the tensor amax, the FP4 codes, the tiled block scales and alpha (5.6 us, replacing five kernels that took 14 us), the tiled weight scales are swizzled once and cached, and cuBLASLt runs the block-scaled GEMM (gate/up 15.1 us, down 15.8 + 5.2 us split-K reduce). Kernel time per layer drops from 76.9 to 68.0 us and decode with graphs off rises from 63.8 to 66.1 tok/s, but with graphs on it falls from 83.1 to 73.1 tok/s: each cuBLASLt call is stream-captured into a child graph on every step. The weight-scale cache does not move W4A4 prefill (pp512 10214 against 10434 tok/s, pp2048 11297 against 11252). The patch is kept in [`src/lib/mlxcelverse/parked/`](../../src/lib/mlxcelverse/parked/README.md); the W4A4 MLP needs an in-house tcgen05 block-scaled kernel that is a plain graph node, not cuBLASLt.
+W4A4 decode was tried behind `MLXCEL_NVFP4_W4A4_DECODE=1` (not merged): one kernel computes the tensor amax, the FP4 codes, the tiled block scales and alpha (5.6 us, replacing five kernels that took 14 us), the tiled weight scales are swizzled once and cached, and cuBLASLt runs the block-scaled GEMM (gate/up 15.1 us, down 15.8 + 5.2 us split-K reduce). Kernel time per layer drops from 76.9 to 68.0 us and decode with graphs off rises from 63.8 to 66.1 tok/s, but with graphs on it falls from 83.1 to 73.1 tok/s: each cuBLASLt call is stream-captured into a child graph on every step. The weight-scale cache does not move W4A4 prefill (pp512 10214 against 10434 tok/s, pp2048 11297 against 11252). The W4A4 MLP needs a block-scaled kernel that is a plain graph node, not cuBLASLt; Step 17 replaces cuBLASLt with CUTLASS for that.
 
 ## Step 13: fuse the Gemma sandwich norms
 
@@ -400,6 +400,28 @@ With that fix the sliding layers run one N = 16384 GEMV at 29.0 us in place of 6
 The trace explains it. MLX's CUDA graph for a decode step spreads its nodes over about 110 streams, and about 5 ms of kernel time per token overlaps with other kernels. The q, k and v GEMVs are independent nodes, so they already run at the same time and share the memory bandwidth; their per-kernel rates understate the combined rate, and merging them only changes how the same bytes are scheduled. The same holds for the gate and up projections, which is why stacking them in Step 15 gained 0.2%. Kernel sums from `--cuda-graph-trace=node` overstate the time per token for the same reason; only the union of busy intervals or the measured tok/s says what a change is worth.
 
 The fused projection stays opt-in. The fix is kept because without it the opt-in path computes the projection twice on every backend.
+
+## Step 17: W4A4 decode through a CUTLASS graph node (opt-in, slower so far)
+
+Step 12's W4A4 decode lost with graphs on because cuBLASLt's call is captured as a child graph on every step. CUTLASS 4.4.2, which MLX already fetches, has the same sm100 block-scaled kernel vLLM and SGLang reach through FlashInfer. `mlxcel_nvfp4_w4a4_gemm` (in `fp_qmv.cu`) builds it with one CTA per 128 x 64 output tile (`KernelTmaWarpSpecialized1SmNvf4Sm100`; the block-scaled builder only takes N tiles of 64 to 256), puts the weight in operand A and the quantized rows in operand B, takes alpha as a device pointer, and adds the kernel to the graph with `add_kernel_node_ex`. The 128 x 4 tiled scale layout Step 12's activation kernel writes is the layout CUTLASS reads, so `MLXCEL_NVFP4_W4A4_DECODE=1` keeps that kernel and the cached weight scales and calls CUTLASS in place of cuBLASLt (cuBLASLt stays the fallback for shapes CUTLASS does not take).
+
+Standalone, on random data with six weight copies rotating:
+
+| Projection | CUTLASS W4A4 | W4A16 GEMV (Step 15) |
+|---|---|---|
+| gate or up, 21504 x 5376 | 17.0 us | 21.3 us |
+| gate and up stacked, 43008 x 5376 | 25.5 us | 36.5 us |
+| down, 5376 x 21504 | 20.4 us | 23.9 us |
+
+The down projection has only 42 output tiles for 148 SMs. CUTLASS's stream-K scheduler in split-K mode does not help it: 21.3 us at 2 splits and worse beyond, because the 64-wide N tile makes each split's fp32 partial 1.4 MB, which also has to be zeroed before every launch (without that reset the second launch on the same workspace hangs).
+
+| pp512/tg256, graphs on, warmup 200 | Decode tok/s |
+|---|---|
+| W4A16 (default) | 90.98, 90.94, 90.90 |
+| W4A4, cuBLASLt (Step 12, warmup 20) | 73.1 |
+| W4A4, CUTLASS node | 81.41, 82.73, 81.01 |
+
+The GEMM is faster and the path is still slower, for reasons outside the GEMM. The activation kernel runs once per projection (gate and up quantize the same row twice) at 6.3 us, since every block reads the whole row for the amax; it puts a quantize-then-GEMM dependency where W4A16's gate and up GEMVs ran concurrently; and the weight global-scale multiplies and the GELU stay separate kernels. vLLM avoids each of these: a static `input_scale` from the checkpoint instead of a dynamic amax, the FP4 quantization fused into the RMSNorm before the MLP and into GELU x up before the down projection, and gate and up as one GEMM. Those are the next steps; the trace comparison of W4A4 against W4A16 waits until the path is worth turning on.
 
 ## Build times on this host
 
