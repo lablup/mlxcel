@@ -27,6 +27,8 @@ use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use crate::server::ServerGenerateOptions;
+use crate::server::model_provider::StopKind;
 use crate::server::{AppState, ChatTemplateProcessor, ModelProvider, ServerConfig, create_app};
 use crate::tokenizer::MlxcelTokenizer;
 
@@ -50,22 +52,44 @@ fn tools() -> Value {
 
 /// An app whose model generates `raw` one character per token.
 fn app_generating(raw: &str) -> Router {
-    let (options_tx, _options_rx) = mpsc::channel();
+    scripted_app(raw, false)
+}
+
+fn scripted_app(raw: &str, at_limit: bool) -> Router {
+    let (finish_reason, stop_kind) = if at_limit {
+        ("length", StopKind::Limit)
+    } else {
+        ("stop", StopKind::Eos)
+    };
+    scripted_app_with(raw, finish_reason, stop_kind, ServerConfig::default()).0
+}
+
+/// An app whose model generates `raw` one character per token and then ends
+/// with `finish_reason` and `stop_kind`, plus the options each generation
+/// was dispatched with.
+fn scripted_app_with(
+    raw: &str,
+    finish_reason: &'static str,
+    stop_kind: StopKind,
+    config: ServerConfig,
+) -> (Router, mpsc::Receiver<ServerGenerateOptions>) {
+    let (options_tx, options_rx) = mpsc::channel();
     let (provider, handle) = ModelProvider::scripted_streaming_for_route_tests(options_tx);
     for ch in raw.chars() {
         handle.token(&ch.to_string());
     }
-    handle.finish();
+    handle.finish_with(finish_reason, stop_kind);
     let provider = Arc::new(provider);
     let batch_metrics = provider.batch_metrics().clone();
-    create_app(AppState::new(
+    let app = create_app(AppState::new(
         provider,
-        ServerConfig::default(),
+        config,
         ChatTemplateProcessor::with_template("ok".to_string()),
         MlxcelTokenizer::stub(),
         PathBuf::from("tool-stream-test-model"),
         batch_metrics,
-    ))
+    ));
+    (app, options_rx)
 }
 
 async fn post_bytes(app: Router, path: &str, body: Value) -> axum::body::Bytes {
@@ -282,6 +306,77 @@ async fn assert_responses_sibling(raw: &str, first: &str, second: &str) {
             .map(|(_, e)| e["delta"].as_str().unwrap())
             .collect();
         assert_eq!(arguments, item["arguments"].as_str().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn anthropic_length_stop_has_no_matched_sequence() {
+    let mut body = json!({
+        "model": "tool-stream-test-model", "max_tokens": 8,
+        "messages": [{"role": "user", "content": "say hello"}],
+        "stop_sequences": ["END"]
+    });
+    let response: Value = serde_json::from_slice(
+        &post_bytes(scripted_app("hiEND", true), "/v1/messages", body.clone()).await,
+    )
+    .unwrap();
+    assert_eq!(response["stop_reason"], "max_tokens");
+    assert!(response["stop_sequence"].is_null());
+
+    body["stream"] = json!(true);
+    let frames = post_sse(scripted_app("hiEND", true), "/v1/messages", body).await;
+    let (_, message_delta) = frames
+        .iter()
+        .find(|(_, frame)| frame["type"] == "message_delta")
+        .unwrap();
+    assert_eq!(message_delta["delta"]["stop_reason"], "max_tokens");
+    assert!(message_delta["delta"]["stop_sequence"].is_null());
+}
+
+#[tokio::test]
+async fn anthropic_disable_parallel_tool_use_keeps_first_hermes_call() {
+    let raw = format!(
+        "{HERMES}\n{}",
+        HERMES.replace("get_weather", "get_forecast")
+    );
+    for disabled in [true, false] {
+        let mut body = json!({
+            "model": "tool-stream-test-model", "max_tokens": 256,
+            "messages": [{"role": "user", "content": "weather?"}],
+            "tool_choice": {"type": "auto", "disable_parallel_tool_use": disabled},
+            "tools": [
+                {"name": "get_weather", "input_schema": {"type": "object"}},
+                {"name": "get_forecast", "input_schema": {"type": "object"}}
+            ]
+        });
+        let expected = if disabled {
+            vec!["get_weather"]
+        } else {
+            vec!["get_weather", "get_forecast"]
+        };
+        let response: Value = serde_json::from_slice(
+            &post_bytes(app_generating(&raw), "/v1/messages", body.clone()).await,
+        )
+        .unwrap();
+        let calls: Vec<_> = response["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|block| block["type"] == "tool_use")
+            .map(|block| block["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(calls, expected);
+
+        body["stream"] = json!(true);
+        let frames = post_sse(app_generating(&raw), "/v1/messages", body).await;
+        let calls: Vec<_> = frames
+            .iter()
+            .filter(|(_, data)| data["type"] == "content_block_start")
+            .map(|(_, data)| &data["content_block"])
+            .filter(|block| block["type"] == "tool_use")
+            .map(|block| block["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(calls, expected);
     }
 }
 
@@ -538,3 +633,162 @@ async fn responses_completed_output_matches_the_streamed_items() {
 
 #[path = "deepseek_v4_generation_route_tests.rs"]
 mod deepseek_v4_generation_route_tests;
+
+/// The non-streaming body and the streaming `message_delta` of one Anthropic
+/// request against scripted generations ending as `finish_reason`/`stop_kind`.
+async fn anthropic_outcomes(
+    raw: &str,
+    finish_reason: &'static str,
+    stop_kind: StopKind,
+    config: &ServerConfig,
+    mut body: Value,
+) -> (Value, Vec<(Option<String>, Value)>) {
+    let (app, _) = scripted_app_with(raw, finish_reason, stop_kind.clone(), config.clone());
+    let response: Value =
+        serde_json::from_slice(&post_bytes(app, "/v1/messages", body.clone()).await).unwrap();
+    body["stream"] = json!(true);
+    let (app, _) = scripted_app_with(raw, finish_reason, stop_kind, config.clone());
+    let frames = post_sse(app, "/v1/messages", body).await;
+    (response, frames)
+}
+
+fn message_delta(frames: &[(Option<String>, Value)]) -> &Value {
+    &frames
+        .iter()
+        .find(|(_, frame)| frame["type"] == "message_delta")
+        .expect("message_delta frame")
+        .1["delta"]
+}
+
+fn streamed_text(frames: &[(Option<String>, Value)]) -> String {
+    frames
+        .iter()
+        .filter(|(_, frame)| frame["delta"]["type"] == "text_delta")
+        .filter_map(|(_, frame)| frame["delta"]["text"].as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn anthropic_matched_stop_sequence_is_reported_in_both_modes() {
+    let body = json!({
+        "model": "tool-stream-test-model", "max_tokens": 64,
+        "messages": [{"role": "user", "content": "say hello"}],
+        "stop_sequences": ["END", "HALT"]
+    });
+    // The scheduler truncated on "HALT" and excluded it from the text.
+    let (response, frames) = anthropic_outcomes(
+        "hello",
+        "stop",
+        StopKind::Word("HALT".to_string()),
+        &ServerConfig::default(),
+        body,
+    )
+    .await;
+    assert_eq!(response["stop_reason"], "stop_sequence");
+    assert_eq!(response["stop_sequence"], "HALT");
+    assert_eq!(response["content"][0]["text"], "hello");
+
+    let start = frames
+        .iter()
+        .find(|(_, frame)| frame["type"] == "message_start")
+        .expect("message_start frame");
+    assert!(start.1["message"]["stop_reason"].is_null());
+    let start_message = start.1["message"].as_object().unwrap();
+    assert!(start_message.contains_key("stop_sequence"));
+    assert!(start_message["stop_sequence"].is_null());
+    let delta = message_delta(&frames);
+    assert_eq!(delta["stop_reason"], "stop_sequence");
+    assert_eq!(delta["stop_sequence"], "HALT");
+    assert_eq!(streamed_text(&frames), "hello");
+}
+
+#[tokio::test]
+async fn anthropic_unmatched_stop_reports_an_explicit_null_sequence() {
+    let body = json!({
+        "model": "tool-stream-test-model", "max_tokens": 64,
+        "messages": [{"role": "user", "content": "say hello"}],
+        "stop_sequences": ["END"]
+    });
+    let (response, frames) = anthropic_outcomes(
+        "hello",
+        "stop",
+        StopKind::Eos,
+        &ServerConfig::default(),
+        body,
+    )
+    .await;
+    assert_eq!(response["stop_reason"], "end_turn");
+    let object = response.as_object().unwrap();
+    assert!(object.contains_key("stop_sequence"));
+    assert!(object["stop_sequence"].is_null());
+    let delta = message_delta(&frames);
+    assert_eq!(delta["stop_reason"], "end_turn");
+    assert!(delta["stop_sequence"].is_null());
+}
+
+#[tokio::test]
+async fn anthropic_scheduler_context_stop_reports_window_exceeded() {
+    // No route clamp applies (no window configured), but the scheduler
+    // stopped the sequence at the per-slot context bound.
+    let body = json!({
+        "model": "tool-stream-test-model", "max_tokens": 64,
+        "messages": [{"role": "user", "content": "say hello"}]
+    });
+    let (response, frames) = anthropic_outcomes(
+        "hello",
+        "length",
+        StopKind::ContextExhausted,
+        &ServerConfig::default(),
+        body,
+    )
+    .await;
+    assert_eq!(response["stop_reason"], "model_context_window_exceeded");
+    assert_eq!(
+        message_delta(&frames)["stop_reason"],
+        "model_context_window_exceeded"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_clamps_max_tokens_to_the_remaining_window() {
+    let body = json!({
+        "model": "tool-stream-test-model", "max_tokens": 64,
+        "messages": [{"role": "user", "content": "say hello"}]
+    });
+    let (counter, _) = scripted_app_with("", "stop", StopKind::Eos, ServerConfig::default());
+    let counted: Value = serde_json::from_slice(
+        &post_bytes(counter, "/v1/messages/count_tokens", body.clone()).await,
+    )
+    .unwrap();
+    let prompt_tokens = counted["input_tokens"].as_u64().unwrap() as usize;
+    let config = ServerConfig {
+        max_kv_size: Some(prompt_tokens + 3),
+        ..ServerConfig::default()
+    };
+
+    let (response, frames) =
+        anthropic_outcomes("abc", "length", StopKind::Limit, &config, body.clone()).await;
+    assert_eq!(response["stop_reason"], "model_context_window_exceeded");
+    assert_eq!(
+        message_delta(&frames)["stop_reason"],
+        "model_context_window_exceeded"
+    );
+    for stream in [false, true] {
+        let mut request = body.clone();
+        request["stream"] = json!(stream);
+        let (app, options_rx) = scripted_app_with("abc", "length", StopKind::Limit, config.clone());
+        post_bytes(app, "/v1/messages", request).await;
+        assert_eq!(options_rx.recv().unwrap().max_tokens, 3, "stream={stream}");
+    }
+
+    // Context shifting lifts the clamp; the requested budget is kept.
+    let config = ServerConfig {
+        context_shift: true,
+        ..config
+    };
+    let (app, options_rx) = scripted_app_with("abc", "length", StopKind::Limit, config);
+    let response: Value =
+        serde_json::from_slice(&post_bytes(app, "/v1/messages", body).await).unwrap();
+    assert_eq!(options_rx.recv().unwrap().max_tokens, 64);
+    assert_eq!(response["stop_reason"], "max_tokens");
+}

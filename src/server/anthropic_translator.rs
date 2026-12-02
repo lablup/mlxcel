@@ -49,6 +49,7 @@
 use std::borrow::Cow;
 
 use crate::server::anthropic_billing_stamp::{billing_stamp_pinning_enabled, pin_billing_stamp};
+use crate::server::in_process::reasoning_effort::parse_reasoning_effort;
 use crate::server::tool_calls::types::ParsedToolCall;
 use crate::server::types::anthropic_request::{
     AnthropicContentBlock, AnthropicMessage, AnthropicMessageContent, AnthropicRequest,
@@ -148,6 +149,18 @@ pub fn anthropic_request_to_chat(request: &AnthropicRequest) -> AnthropicTransla
         ..Default::default()
     };
 
+    let mut chat_template_kwargs = request
+        .extra
+        .get("chat_template_kwargs")
+        .and_then(serde_json::Value::as_object)
+        .cloned();
+    if let Some(thinking) = &request.thinking {
+        chat_template_kwargs
+            .get_or_insert_with(serde_json::Map::new)
+            .entry("enable_thinking")
+            .or_insert_with(|| (thinking.thinking_type.as_deref() != Some("disabled")).into());
+    }
+
     let chat_request = ChatCompletionRequest {
         model: request.model.clone(),
         messages,
@@ -157,8 +170,15 @@ pub fn anthropic_request_to_chat(request: &AnthropicRequest) -> AnthropicTransla
         top_logprobs: None,
         tools,
         tool_choice,
-        parallel_tool_calls: None,
-        chat_template_kwargs: None,
+        parallel_tool_calls: match &request.tool_choice {
+            Some(AnthropicToolChoice::Spec(spec))
+                if spec.disable_parallel_tool_use == Some(true) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        },
+        chat_template_kwargs,
         extra_body: None,
         prompt_cache_key: None,
         cache_prompt: None,
@@ -172,7 +192,11 @@ pub fn anthropic_request_to_chat(request: &AnthropicRequest) -> AnthropicTransla
             .and_then(|m| m.get("user_id"))
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
-        reasoning_effort: None,
+        reasoning_effort: request
+            .output_config
+            .as_ref()
+            .and_then(|config| config.effort.as_deref())
+            .and_then(|effort| parse_reasoning_effort(effort).ok()),
         // Carried so the shared image-geometry refusal sees them (#3265).
         extra_body_fields: crate::server::types::request::image_geometry_fields(&request.extra),
         response_format: None,
@@ -660,7 +684,16 @@ pub fn anthropic_stop_reason(
     finish_reason: &str,
     tool_calls: bool,
     stop_sequence: Option<&str>,
+    limited_by_context: bool,
 ) -> String {
+    if finish_reason == "length" {
+        return if limited_by_context {
+            "model_context_window_exceeded"
+        } else {
+            "max_tokens"
+        }
+        .to_string();
+    }
     if tool_calls {
         return "tool_use".to_string();
     }
@@ -668,7 +701,6 @@ pub fn anthropic_stop_reason(
         return "stop_sequence".to_string();
     }
     match finish_reason {
-        "length" => "max_tokens".to_string(),
         "tool_calls" => "tool_use".to_string(),
         _ => "end_turn".to_string(),
     }
@@ -788,6 +820,57 @@ mod tests {
 
     fn parse_req(body: &str) -> AnthropicRequest {
         serde_json::from_str(body).unwrap()
+    }
+
+    fn translate_options(options: serde_json::Value) -> ChatCompletionRequest {
+        let mut body = serde_json::json!({"model": "m", "messages": []});
+        body.as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        anthropic_request_to_chat(&serde_json::from_value(body).unwrap()).chat_request
+    }
+
+    #[test]
+    fn thinking_sets_template_kwarg_only_when_supplied() {
+        use serde_json::json;
+        assert!(translate_options(json!({})).chat_template_kwargs.is_none());
+        for (kind, enabled) in [
+            ("disabled", false),
+            ("adaptive", true),
+            ("enabled", true),
+            ("unknown", true),
+        ] {
+            let chat = translate_options(json!({"thinking": {"type": kind}}));
+            assert_eq!(
+                chat.chat_template_kwargs.unwrap()["enable_thinking"],
+                enabled
+            );
+        }
+        let chat = translate_options(json!({
+            "thinking": {"type": "disabled"},
+            "chat_template_kwargs": {"enable_thinking": true, "custom": "keep"}
+        }));
+        let kwargs = chat.chat_template_kwargs.unwrap();
+        assert_eq!(kwargs["enable_thinking"], true);
+        assert_eq!(kwargs["custom"], "keep");
+    }
+
+    #[test]
+    fn output_config_effort_is_normalized() {
+        for (effort, expected) in [(" High ", Some("high")), ("  ", None)] {
+            let chat = translate_options(serde_json::json!({"output_config": {"effort": effort}}));
+            assert_eq!(chat.reasoning_effort.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn tool_choice_can_disable_parallel_calls() {
+        for (disabled, expected) in [(true, Some(false)), (false, None)] {
+            let chat = translate_options(serde_json::json!({
+                "tool_choice": {"type": "auto", "disable_parallel_tool_use": disabled}
+            }));
+            assert_eq!(chat.parallel_tool_calls, expected);
+        }
     }
 
     #[test]
@@ -1131,16 +1214,36 @@ mod tests {
 
     #[test]
     fn stop_reason_mapping() {
-        assert_eq!(anthropic_stop_reason("stop", false, None), "end_turn");
-        assert_eq!(anthropic_stop_reason("length", false, None), "max_tokens");
-        assert_eq!(anthropic_stop_reason("tool_calls", false, None), "tool_use");
-        assert_eq!(anthropic_stop_reason("stop", true, None), "tool_use");
         assert_eq!(
-            anthropic_stop_reason("stop", false, Some("END")),
+            anthropic_stop_reason("stop", false, None, false),
+            "end_turn"
+        );
+        assert_eq!(
+            anthropic_stop_reason("length", false, None, false),
+            "max_tokens"
+        );
+        assert_eq!(
+            anthropic_stop_reason("tool_calls", false, None, false),
+            "tool_use"
+        );
+        assert_eq!(anthropic_stop_reason("stop", true, None, false), "tool_use");
+        assert_eq!(
+            anthropic_stop_reason("stop", false, Some("END"), false),
             "stop_sequence"
         );
+        assert_eq!(
+            anthropic_stop_reason("length", true, None, false),
+            "max_tokens"
+        );
+        assert_eq!(
+            anthropic_stop_reason("length", true, Some("END"), true),
+            "model_context_window_exceeded"
+        );
         // tool_use wins over stop_sequence.
-        assert_eq!(anthropic_stop_reason("stop", true, Some("END")), "tool_use");
+        assert_eq!(
+            anthropic_stop_reason("stop", true, Some("END"), false),
+            "tool_use"
+        );
     }
 
     #[test]

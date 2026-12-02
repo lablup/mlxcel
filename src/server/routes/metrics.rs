@@ -188,6 +188,12 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
          # HELP mlxcel_batch_decode_lookahead_steps_total Decode steps served by the lookahead async_eval pipeline\n\
          # TYPE mlxcel_batch_decode_lookahead_steps_total counter\n\
          mlxcel_batch_decode_lookahead_steps_total {decode_lookahead_steps}\n\
+         # HELP mlxcel_batch_decode_padded_steps_total Decode forwards padded to a bucket size on the pooled CUDA path (issue #3667)\n\
+         # TYPE mlxcel_batch_decode_padded_steps_total counter\n\
+         mlxcel_batch_decode_padded_steps_total {decode_padded_steps}\n\
+         # HELP mlxcel_cuda_unified_buffer_requests_total Unified (host-visible) buffers the CUDA allocator handed out: host-built arrays above 8 bytes and device buffers moved for a host read (issue #3667); 0 off CUDA\n\
+         # TYPE mlxcel_cuda_unified_buffer_requests_total counter\n\
+         mlxcel_cuda_unified_buffer_requests_total {unified_buffer_requests}\n\
          # HELP mlxcel_batch_prefill_chunks_total Total prefill chunks processed\n\
          # TYPE mlxcel_batch_prefill_chunks_total counter\n\
          mlxcel_batch_prefill_chunks_total {prefill_chunks}\n\
@@ -304,6 +310,8 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
         decode_tokens = obs.total_decode_tokens,
         decode_steps = obs.decode_steps_processed,
         decode_lookahead_steps = obs.decode_lookahead_steps,
+        decode_padded_steps = obs.decode_padded_steps,
+        unified_buffer_requests = mlxcel_core::memory::unified_alloc_count(),
         prefill_chunks = obs.prefill_chunks_processed,
         mixed_steps = obs.mixed_steps_processed,
         prefill_grants = obs.prefill_grants_processed,

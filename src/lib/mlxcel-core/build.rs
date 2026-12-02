@@ -239,6 +239,7 @@ fn main() {
         // paths added below for a CUDA build make reachable; every other build
         // compiles the refusing stub.
         .file("../mlxcelverse/kernels/kv_inplace_scatter.cpp")
+        .file("../mlxcelverse/kernels/step_inputs.cpp")
         // C shim over the `qmm_naive` CTA tile selector (#1541), so
         // `qmm_naive_tile_tests.rs` can sweep the shipped selection function on
         // the host. The selector is pure integer arithmetic with no CUDA in it,
@@ -553,6 +554,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/kv_inplace_write.cpp");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/kv_inplace_scatter.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/kv_inplace_scatter.cpp");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/step_inputs.h");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/step_inputs.cpp");
     // Fused tanh-GELU real Metal port (#2857).
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/gelu_tanh_f32.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/gelu_tanh_f32.cpp");
