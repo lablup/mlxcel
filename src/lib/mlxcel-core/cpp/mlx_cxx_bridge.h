@@ -1184,6 +1184,28 @@ std::unique_ptr<MlxArray> fast_rope_with_freqs(
     const MlxArray& freqs
 );
 
+// RoPE with one position offset per batch row (issue #3665): MLX's
+// array-offset `fast::rope` overload, `offsets` an int32 `[B]` array matching
+// `x`'s leading axis. One launch rotates the whole batch.
+std::unique_ptr<MlxArray> fast_rope_offsets(
+    const MlxArray& x,
+    int32_t dims,
+    bool traditional,
+    float base,
+    float scale,
+    const MlxArray& offsets
+);
+
+// `fast_rope_offsets` against a frequency table (no base).
+std::unique_ptr<MlxArray> fast_rope_offsets_with_freqs(
+    const MlxArray& x,
+    int32_t dims,
+    bool traditional,
+    float scale,
+    const MlxArray& offsets,
+    const MlxArray& freqs
+);
+
 // Compiled ProportionalRoPE (Gemma 4 full-attention layers). Wraps the
 // mlx-lm full-head `fast::rope` call with an `inf` frequency tail in one
 // `mx::core::compile` window. Requires `rotated_dims > 0` and
@@ -3011,6 +3033,15 @@ std::unique_ptr<MlxArray> inplace_slice_write(
     const MlxArray& dst,
     const MlxArray& rows,
     rust::Slice<const int32_t> start);
+
+// Wraps `mlxcel::turbo::inplace_scatter_rows` (#3665): `dst` with row
+// `pairs[j, 0]` of `src` written at row `pairs[j, 1]` for every `j`, sharing
+// `dst`'s buffer. See `src/lib/mlxcelverse/kernels/kv_inplace_scatter.h`.
+bool inplace_scatter_rows_available();
+std::unique_ptr<MlxArray> inplace_scatter_rows(
+    const MlxArray& dst,
+    const MlxArray& src,
+    const MlxArray& pairs);
 
 // Opaque holder for weights loaded via MLX's native load_safetensors().
 // Arrays are lazy — MLX manages the mmap internally, no eager copy needed.

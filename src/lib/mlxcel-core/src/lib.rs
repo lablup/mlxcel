@@ -1598,6 +1598,27 @@ mod ffi {
             freqs: &MlxArray,
         ) -> UniquePtr<MlxArray>;
 
+        /// RoPE with one offset per batch row: MLX's array-offset
+        /// `fast::rope`, `offsets` an int32 `[B]` array (issue #3665).
+        fn fast_rope_offsets(
+            x: &MlxArray,
+            dims: i32,
+            traditional: bool,
+            base: f32,
+            scale: f32,
+            offsets: &MlxArray,
+        ) -> UniquePtr<MlxArray>;
+
+        /// [`fast_rope_offsets`] against a frequency table (no base).
+        fn fast_rope_offsets_with_freqs(
+            x: &MlxArray,
+            dims: i32,
+            traditional: bool,
+            scale: f32,
+            offsets: &MlxArray,
+            freqs: &MlxArray,
+        ) -> UniquePtr<MlxArray>;
+
         /// Compiled ProportionalRoPE: mirrors mlx-lm's full-head RoPE call
         /// with an `inf` frequency tail inside one `mx::core::compile`
         /// graph. Only valid when `rotated_dims > 0` and the input's last
@@ -2073,6 +2094,20 @@ mod ffi {
             dst: &MlxArray,
             rows: &MlxArray,
             start: &[i32],
+        ) -> UniquePtr<MlxArray>;
+
+        /// Whether the in-place indexed KV row write has a port here: a
+        /// CUDA build with the GPU as the default device (issue #3665).
+        fn inplace_scatter_rows_available() -> bool;
+
+        /// `dst` with row `pairs[j, 0]` of `src` written at row `pairs[j, 1]`
+        /// for every `j`, sharing `dst`'s buffer (issue #3665). Rows are the
+        /// leading axis of each; `pairs` is int32 `[n, 2]`. Sound only for
+        /// rows no other reader depends on, as for `inplace_slice_write`.
+        fn inplace_scatter_rows(
+            dst: &MlxArray,
+            src: &MlxArray,
+            pairs: &MlxArray,
         ) -> UniquePtr<MlxArray>;
 
         fn sdpa_supports_fast_path(
@@ -4327,12 +4362,25 @@ fn use_bool_causal_mask_path() -> bool {
     })
 }
 
+/// The int32 `[B]` offsets array MLX's array-offset `fast::rope` takes.
+///
+/// Built once per call, so once per layer and step; a persistent per-step
+/// input buffer replaces it when the allocation-free decode work (#3667)
+/// lands.
+pub fn rope_offsets_array(offsets: &[i32]) -> UniquePtr<MlxArray> {
+    from_slice_i32(offsets, &[offsets.len() as i32])
+}
+
 /// Apply RoPE to a batched tensor using independent per-sequence offsets.
 ///
 /// Slices the batch dimension and applies MLX's scalar-offset `fast_rope`
 /// kernel to each `[1, n_heads, T, D]` slice independently, then
 /// concatenates the results back together.  For `batch == 1` the slice /
-/// concat overhead is skipped via an early return.
+/// concat overhead is skipped via an early return.  Where
+/// [`crate::memory::batched_decode_launches`] holds (CUDA by default) the
+/// batch instead takes one array-offset `fast::rope` call on a row-contiguous
+/// copy of `x` (issue #3665); CUDA's rope kernel indexes every axis by its
+/// own stride, so the confusion described below is Metal's alone.
 ///
 /// **Why there is no uniform-batch fast path**: when every offset in
 /// `offsets` is the same value one might expect to call `fast_rope(x, ...,
@@ -4351,7 +4399,8 @@ fn use_bool_causal_mask_path() -> bool {
 ///
 /// Used by: Llama3 batched decode (unscaled `rope_scaling` only; a scaled table
 /// goes through [`fast_rope_batched_with_freqs`]), Qwen3 batched decode, Gemma3
-/// batched decode, Llama4 batched decode
+/// batched decode, Llama4 batched decode, Gemma 4 batched decode (sliding
+/// layers, `Attention::rotate_batched_decode`)
 pub fn fast_rope_batched(
     x: &MlxArray,
     dims: i32,
@@ -4375,6 +4424,20 @@ pub fn fast_rope_batched(
     }
     if batch == 1 {
         return ffi::fast_rope(x, dims, traditional, base, scale, offsets[0]);
+    }
+    if crate::memory::batched_decode_launches() {
+        // One launch for the batch (issue #3665). `x` is made row-contiguous
+        // first so its batch stride differs from its sequence stride, the
+        // layout the per-row path below exists to avoid on Metal.
+        let offsets = rope_offsets_array(offsets);
+        return ffi::fast_rope_offsets(
+            &ffi::contiguous(x, false),
+            dims,
+            traditional,
+            base,
+            scale,
+            &offsets,
+        );
     }
 
     // NOTE: The uniform-batch fast path (calling fast_rope on the full
@@ -4426,7 +4489,8 @@ pub fn fast_rope_batched(
 
 /// [`fast_rope_batched`] against a precomputed frequency table.
 ///
-/// Same per-row slicing structure and the same reason for it: MLX's
+/// Same per-row slicing structure, the same reason for it and the same
+/// one-call CUDA form (issue #3665): MLX's
 /// `fast::rope` kernel confuses the batch stride for the sequence stride on the
 /// `[B, n_heads, 1, D]` tensors the decode path hands it, so every row is
 /// rotated on its own with `B == 1`. Read [`fast_rope_batched`]'s comment for
@@ -4465,6 +4529,18 @@ pub fn fast_rope_batched_with_freqs(
     }
     if batch == 1 {
         return ffi::fast_rope_with_freqs(x, dims, traditional, scale, offsets[0], freqs);
+    }
+    if crate::memory::batched_decode_launches() {
+        // One launch for the batch, as in [`fast_rope_batched`] (issue #3665).
+        let offsets = rope_offsets_array(offsets);
+        return ffi::fast_rope_offsets_with_freqs(
+            &ffi::contiguous(x, false),
+            dims,
+            traditional,
+            scale,
+            &offsets,
+            freqs,
+        );
     }
 
     let rank = shape.len();

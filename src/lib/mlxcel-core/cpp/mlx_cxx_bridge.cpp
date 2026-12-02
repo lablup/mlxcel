@@ -4115,6 +4115,32 @@ std::unique_ptr<MlxArray> fast_rope_with_freqs(
     ));
 }
 
+std::unique_ptr<MlxArray> fast_rope_offsets(
+    const MlxArray& x,
+    int32_t dims,
+    bool traditional,
+    float base,
+    float scale,
+    const MlxArray& offsets
+) {
+    return std::make_unique<MlxArray>(mlx::core::fast::rope(
+        x.inner, dims, traditional, base, scale, offsets.inner
+    ));
+}
+
+std::unique_ptr<MlxArray> fast_rope_offsets_with_freqs(
+    const MlxArray& x,
+    int32_t dims,
+    bool traditional,
+    float scale,
+    const MlxArray& offsets,
+    const MlxArray& freqs
+) {
+    return std::make_unique<MlxArray>(mlx::core::fast::rope(
+        x.inner, dims, traditional, std::nullopt, scale, offsets.inner, freqs.inner
+    ));
+}
+
 // Compiled ProportionalRoPE (Gemma 4 full-attention layers). Mirrors
 // mlx-lm's full-head `mx.fast.rope(..., freqs=[finite..., inf...])`
 // call inside one `mx::core::compile` graph. Covers the common case

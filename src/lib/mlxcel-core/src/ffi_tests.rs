@@ -343,6 +343,95 @@ fn test_fast_rope_batched_non_contiguous_t1_symmetric() {
     );
 }
 
+/// Issue #3665: the array-offset RoPE on the transposed `[4, H, 1, D]` decode
+/// layout, made row-contiguous first, equals four per-row `fast_rope` calls
+/// with distinct offsets. Without the contiguous copy MLX's Metal kernel
+/// shifts row `b` by `b` positions; CUDA's kernel reads each axis by its own
+/// stride.
+#[test]
+fn test_fast_rope_offsets_matches_per_row_on_transposed_decode_layout() {
+    let (b, h, d) = (4, 2, 8);
+    let vals: Vec<f32> = (0..b * h * d)
+        .map(|i| ((i * 37 % 23) as f32) * 0.1 - 1.0)
+        .collect();
+    let x = from_slice_f32(&vals, &[b, 1, h, d]);
+    let x_t = transpose_axes(&x, &[0, 2, 1, 3]);
+    let offsets = [3, 17, 0, 250];
+
+    let off = from_slice_i32(&offsets, &[b]);
+    let batched = fast_rope_offsets(&contiguous(&x_t, false), d, false, 10000.0, 1.0, &off);
+    let freqs = from_slice_f32(&[1.0, 10.0, 100.0, 1000.0], &[d / 2]);
+    let batched_freqs =
+        fast_rope_offsets_with_freqs(&contiguous(&x_t, false), d, false, 1.0, &off, &freqs);
+
+    for (r, &offset) in offsets.iter().enumerate() {
+        let r = r as i32;
+        let row = slice(&x_t, &[r, 0, 0, 0], &[r + 1, i32::MAX, i32::MAX, i32::MAX]);
+        let want = fast_rope(&row, d, false, 10000.0, 1.0, offset);
+        let want_freqs = fast_rope_with_freqs(&row, d, false, 1.0, offset, &freqs);
+        for (got_all, want) in [(&batched, &want), (&batched_freqs, &want_freqs)] {
+            let got = slice(
+                got_all,
+                &[r, 0, 0, 0],
+                &[r + 1, i32::MAX, i32::MAX, i32::MAX],
+            );
+            let close = allclose(&got, want, 1e-3, 1e-3);
+            eval(&close);
+            assert!(
+                item_bool(&close),
+                "row {r} at offset {offset} differs from the per-row rope"
+            );
+        }
+    }
+}
+
+/// Issue #3665: `fast_rope_batched` gives the per-row result on the decode
+/// layout whichever form the backend gate selects.
+#[test]
+fn test_fast_rope_batched_distinct_offsets_match_per_row_on_decode_layout() {
+    let (b, h, d) = (4, 2, 8);
+    let vals: Vec<f32> = (0..b * h * d).map(|i| (i as f32).sin()).collect();
+    let x_t = transpose_axes(&from_slice_f32(&vals, &[b, 1, h, d]), &[0, 2, 1, 3]);
+    let offsets = [5, 1, 64, 9];
+    let got = fast_rope_batched(&x_t, d, false, 10000.0, 1.0, &offsets);
+    for (r, &offset) in offsets.iter().enumerate() {
+        let r = r as i32;
+        let row = slice(&x_t, &[r, 0, 0, 0], &[r + 1, i32::MAX, i32::MAX, i32::MAX]);
+        let want = fast_rope(&row, d, false, 10000.0, 1.0, offset);
+        let got = slice(&got, &[r, 0, 0, 0], &[r + 1, i32::MAX, i32::MAX, i32::MAX]);
+        let close = allclose(&got, &want, 1e-3, 1e-3);
+        eval(&close);
+        assert!(item_bool(&close), "row {r} at offset {offset}");
+    }
+}
+
+/// Issue #3665: the one-launch batched decode forms are the CUDA default
+/// only. Metal, ROCm and no-GPU builds keep the per-row code unless the
+/// environment forces it.
+#[test]
+fn test_batched_decode_launches_gate_is_cuda_only() {
+    use crate::hardware::GpuBackendKind;
+    for kind in GpuBackendKind::ALL {
+        assert_eq!(
+            crate::memory::batched_decode_launches_from(None, kind),
+            kind == GpuBackendKind::Cuda,
+            "{kind:?}"
+        );
+        assert!(!crate::memory::batched_decode_launches_from(
+            Some("0"),
+            kind
+        ));
+        assert!(crate::memory::batched_decode_launches_from(
+            Some(" ON "),
+            kind
+        ));
+        assert_eq!(
+            crate::memory::batched_decode_launches_from(Some("maybe"), kind),
+            kind == GpuBackendKind::Cuda
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pooled paged decode (#119): parity vs a dense attention reference.
 //
