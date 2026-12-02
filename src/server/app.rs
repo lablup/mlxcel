@@ -352,6 +352,7 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
             post(routes::compact_response),
         ),
         // Anthropic Messages API (/v1/messages surface).
+        reg("/api/hello", Method::GET, get(|| async {})),
         reg(
             "/v1/messages",
             Method::POST,

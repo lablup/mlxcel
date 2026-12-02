@@ -342,3 +342,16 @@ async fn no_authenticated_endpoint_echoes_a_configured_key() {
         );
     }
 }
+
+#[tokio::test]
+async fn anthropic_hello_is_empty_and_respects_api_keys() {
+    for method in [Method::GET, Method::HEAD] {
+        let public = send(app_with_keys(&[]), method.clone(), "/api/hello", None).await;
+        assert_eq!(public.status(), StatusCode::OK);
+        assert!(body_text(public).await.is_empty());
+        assert_eq!(
+            status(app_with_keys(&[KEY_ONE]), method, "/api/hello", None).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+}

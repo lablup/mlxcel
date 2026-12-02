@@ -67,6 +67,9 @@ pub struct AnthropicRequest {
     /// and `budget_tokens` derivation.
     #[serde(default)]
     pub thinking: Option<AnthropicThinking>,
+    /// Controls the generated output, including reasoning effort.
+    #[serde(default)]
+    pub output_config: Option<AnthropicOutputConfig>,
     /// Extra fields are tolerated (metadata, container, etc.) so SDK callers
     /// that send richer payloads do not get 400s.
     #[serde(default, flatten)]
@@ -334,6 +337,17 @@ pub struct AnthropicToolChoiceSpec {
     pub choice_type: String,
     #[serde(default)]
     pub name: Option<String>,
+    /// When true, emit at most one tool call in a response.
+    #[serde(default)]
+    pub disable_parallel_tool_use: Option<bool>,
+}
+
+/// Output configuration for the Messages API.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AnthropicOutputConfig {
+    /// Requested reasoning level; template support is resolved by the chat path.
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 /// Extended-thinking configuration block.
