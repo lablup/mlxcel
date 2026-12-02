@@ -342,7 +342,27 @@ Each block issues every load it needs (both inputs and both weights) before its 
 
 Decode improves 6.5%, from 83.1 to 88.5 tok/s, and prefill is unchanged (about 4550 tok/s). Greedy output of a 62-token chat reply is byte-identical with and without the fusion. Unit tests compare both kernels with the separate ops at widths 1024 to 8192 in bf16 and f16 (at least 99% of elements bit-identical) and check that mixed dtypes and wider rows decline.
 
+Re-measured with a 200-token warmup (see Step 14 for why), the gain holds: 83.0 and 83.1 tok/s separate, 88.4 and 89.3 fused.
+
 A first version allowed two vectors per lane at 1024 lanes (rows up to 16384); that launch needs more than 64 registers per lane and failed graph instantiation with "too many resources requested for launch", which the 16384-wide test caught.
+
+## Step 14: fuse the attention prologue (rejected; CUDA graphs already hide it)
+
+After Step 13 the largest group of small kernels sat before attention: per layer, `rms_norm_small` for the q, k and v heads, `rope_single` (or `rope_single_freqs` on the full layers) for q and k, and the copies between the `[1, 1, H, D]` and `[1, H, 1, D]` views, about 3 ms per token with graphs off. A CUDA kernel `gemma_qkv_norm_rope` did all of it for a single-token step, one block per head, with MLX's rounding (normalized value rounded to bf16 before the weight multiply, `inv_freq` as `exp2(-d * log2(base))` or `1 / freqs[i]` in double, pairs `(i, i + D/2)` in fp32). Its parity test against the separate ops passed for both 31B layer shapes, and greedy output was unchanged.
+
+| Measurement (pp512/tg256 unless noted) | Separate ops | Fused prologue |
+|---|---|---|
+| Graphs off, pp64/tg64 | 61.4 tok/s | 75.4 tok/s |
+| Graphs on, warmup 20 tokens | 88.4, 88.4, 88.7 | 81.2, 82.1, 82.4, 80.7 |
+| Graphs on, warmup 200 tokens | 88.4 | 88.4 |
+| Graphs on, pp64, warmup 20 | 92.0 | 90.8 |
+
+With graphs off the kernel replaced five launches with one (median 5.5 us against about 16 us for what it replaced) and decode rose 23%. With graphs on, the path that ships, it gained nothing in steady state, so it was parked (patch kept outside the tree) rather than merged.
+
+Two measurement lessons came out of it:
+
+- **Host-written inputs produce a launch tail.** The first version passed eps, `log2(base)`, a placeholder table and the position as new one-element host arrays on every call. About 15% of its launches then took 250 to 900 us (median 9.5 us), the GPU stalling on a page the CPU had just written; MLX's own `rope_single_freqs` and `set_mm_device_pointers` show the same tail at p99. Moving the constants into template args as bit patterns and sharing one position array per step cut the slow launches from 151 to 13 per trace window. Any new custom kernel on the decode path should take its constants as template args, not as per-call arrays.
+- **Warmup length changes A/B results.** `mlxcel-bench-decode` warms up with 20 tokens by default. With that warmup the fused path measured 7 to 9% slower; with 200 tokens it measured equal. Kernel compilation is not the cause (the warmup already compiles every variant, and no template arg depends on position); the short warmup leaves first-touch costs inside the measured window. From here on, A/B comparisons use `--warmup-tokens 200`. Step 13 was re-checked that way and holds.
 
 ## Build times on this host
 
@@ -366,7 +386,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Decode attention on short KV (2-pass split) | done, Step 4 |
 | Multi-row NVFP4 GEMV for MTP verify and small batches | done, Step 5; MTP itself still below classic decode |
 | MTP: hardware-unpack multi-row kernel, host time between drafter and verify | open |
-| Small kernels around attention: RMSNorm (hidden and per-head), RoPE, elementwise; fusion candidates | hidden-size sandwich norms done, Step 13 (83.1 to 88.5 tok/s); q/k norm + RoPE + KV write next |
+| Small kernels around attention: RMSNorm (hidden and per-head), RoPE, elementwise; fusion candidates | hidden-size sandwich norms done, Step 13 (83.1 to 88.5 tok/s); attention prologue fusion measured no gain with graphs on, Step 14 |
 | bf16 attention GEMVs: q/k/v in one launch, small-N shapes at 4.1 to 4.7 TB/s | open |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |

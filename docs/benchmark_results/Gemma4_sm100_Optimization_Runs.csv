@@ -201,3 +201,15 @@ s13-03,2026-12-02,13-gemma-fused-norms,model,separate ops rep2,test-fast,on,pp51
 s13-04,2026-12-02,13-gemma-fused-norms,model,fused norms rep2,test-fast,on,pp512/tg256,decode,88.67,tok/s,MLXCEL_GEMMA_FUSED_NORMS alternating; greedy text identical
 s13-05,2026-12-02,13-gemma-fused-norms,model,separate ops rep3,test-fast,on,pp512/tg256,decode,83.24,tok/s,MLXCEL_GEMMA_FUSED_NORMS alternating; greedy text identical
 s13-06,2026-12-02,13-gemma-fused-norms,model,fused norms rep3,test-fast,on,pp512/tg256,decode,88.45,tok/s,MLXCEL_GEMMA_FUSED_NORMS alternating; greedy text identical
+s13-07,2026-12-02,13-gemma-fused-norms,model,separate ops warmup200 rep1,test-fast,on,pp512/tg256 warmup200,decode,82.98,tok/s,re-check with longer warmup
+s13-08,2026-12-02,13-gemma-fused-norms,model,fused norms warmup200 rep1,test-fast,on,pp512/tg256 warmup200,decode,88.42,tok/s,re-check with longer warmup
+s13-09,2026-12-02,13-gemma-fused-norms,model,separate ops warmup200 rep2,test-fast,on,pp512/tg256 warmup200,decode,83.08,tok/s,re-check with longer warmup
+s13-10,2026-12-02,13-gemma-fused-norms,model,fused norms warmup200 rep2,test-fast,on,pp512/tg256 warmup200,decode,89.33,tok/s,re-check with longer warmup
+s14-01,2026-12-02,14-attn-prologue,model,prologue fused graphs off,test-fast,off,pp64/tg64,decode,75.37,tok/s,separate ops 61.41 (s13 trace run)
+s14-02,2026-12-02,14-attn-prologue,model,prologue separate warmup20,test-fast,on,pp512/tg256,decode,88.71,tok/s,
+s14-03,2026-12-02,14-attn-prologue,model,prologue fused warmup20,test-fast,on,pp512/tg256,decode,80.71,tok/s,short warmup leaves first-touch costs in the window
+s14-04,2026-12-02,14-attn-prologue,model,prologue separate warmup200,test-fast,on,pp512/tg256 warmup200,decode,88.4,tok/s,
+s14-05,2026-12-02,14-attn-prologue,model,prologue fused warmup200,test-fast,on,pp512/tg256 warmup200,decode,88.42,tok/s,steady state: no gain; parked
+s14-06,2026-12-02,14-attn-prologue,model,prologue separate pp64,test-fast,on,pp64/tg256,decode,91.98,tok/s,
+s14-07,2026-12-02,14-attn-prologue,model,prologue fused pp64,test-fast,on,pp64/tg256,decode,90.77,tok/s,
+s14-08,2026-12-02,14-attn-prologue,model,prologue fused with per-call host arrays: slow launches per window,test-fast,off,pp64/tg64,slow_launches,151,count,count over 50us; 13 after constants moved to template args and one position array per step
