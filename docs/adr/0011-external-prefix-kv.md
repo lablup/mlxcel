@@ -43,6 +43,14 @@ Ship a deterministic memory/test adapter and a private bounded filesystem refere
 
 Native vLLM/SGLang-produced KV interoperability requires golden layout and key vectors from both producers. The initial contract promises mlxcel-to-mlxcel reuse through real managers. Avoid dependencies on a manager in default builds. A configurable local sidecar is acceptable when it can authenticate its caller, enforce memory limits and report its upstream version.
 
+## First SSD restore checkpoint (#3698 → #3699)
+
+Run this checkpoint in #3699 as soon as the #3698 codec first serves a prefix from the filesystem tier. #3698 supplies a two-chunk fixture and its expected token frontier. The downstream run belongs to #3699 so the producer issue can close independently.
+
+1. For chunk size C, use tokenized prompts sharing exactly 2C tokens, with distinct non-empty suffixes. Process A publishes both chunks to SSD and exits after commit. Start process B with empty local APC, the same SSD directory and identical model, namespace and layout. Run the reader prompt cold in a separate control with external reuse disabled.
+2. Record the manifest frontier, the verified and attached frontier, and the actual prefill tokens executed for this request. For a reader prompt of length N, expect 2C published, verified and adopted tokens, zero local-hit tokens, and N − 2C prefill tokens versus N in the cold control. Compare greedy tokens and per-step logits at a tolerance declared before the run. Exercise exact-prompt final-token recomputation separately.
+3. Attach token IDs or a reproducible fixture, revision, chunk size, commands, counters and parity results to #3699 and link the evidence from #3708. If the manifest or decoded geometry disagrees with the fixture, revisit the #3698 contract and update this ADR if its semantics change. If verified bytes match but adoption, prefill counts or outputs differ, investigate the #3699 restore and scheduler path. Record the first failing boundary before enabling manager adapters.
+
 ## Qualification and consequences
 
 With local cache empty, restore in a fresh process, compare cold and restored greedy output and per-step logits under a declared dtype tolerance, and count prefilled suffix tokens. Cover simultaneous readers, missing middle chunks, duplicate writes, wrong revision/tenant, corrupted lengths, disconnects, quota exhaustion, cancellation and a restart between object write and manifest commit. Verify pin and byte counts return to baseline. Exercise expiry during fetch and full-prompt hits.
