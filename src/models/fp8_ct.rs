@@ -18,10 +18,11 @@
 //! `llm-compressor`'s `FP8-dynamic` releases (`RedHatAI/Qwen3.5-4B-FP8-dynamic`
 //! among them) declare `quant_method: "compressed-tensors"` with
 //! `format: "float-quantized"`. Every converted `Linear` is stored as raw E4M3
-//! bytes in `<name>.weight` plus a `<name>.weight_scale` that carries either
-//! one multiplier per output channel (`strategy: "channel"`) or one per
-//! `block_structure: [rows, cols]` tile. The true weight is
-//! `e4m3_decode(byte) * weight_scale[channel or tile]`.
+//! bytes in `<name>.weight` plus a `<name>.weight_scale` that carries one
+//! multiplier per output channel (`strategy: "channel"`), one per
+//! `block_structure: [rows, cols]` tile, or one for the whole tensor
+//! (`strategy: "tensor"`). The true weight is
+//! `e4m3_decode(byte) * weight_scale[channel, tile or scalar]`.
 //!
 //! MLX has no float8 dtype, so the bytes reach this loader as `uint8` and the
 //! scale is never applied; a decision to leave the checkpoint alone means the
@@ -56,7 +57,8 @@ use super::fp8_block::{
     reconstruct_block_fp8_tensor,
 };
 
-/// Suffix identifying a compressed-tensors per-channel or per-block scale.
+/// Suffix identifying a compressed-tensors per-channel, per-block or per-tensor
+/// scale.
 ///
 /// ModelOpt NVFP4 tensors also carry `.weight_scale`, but always beside a
 /// `.weight_scale_2`; [`has_compressed_tensors_fp8_weights`] and the
@@ -77,6 +79,9 @@ pub enum Fp8CtScaleLayout {
     /// One multiplier per output channel (`strategy: "channel"`), stored as
     /// `[out]` or `[out, 1]`.
     Channel,
+    /// One multiplier for the whole tensor (`strategy: "tensor"`), stored as a
+    /// scalar `[]` or `[1]`.
+    Tensor,
     /// One multiplier per `rows x cols` tile, stored as
     /// `[ceil(out / rows), ceil(in / cols)]`.
     Block { rows: usize, cols: usize },
@@ -121,12 +126,13 @@ impl Fp8CtQuantization {
 ///   formats in per-group `config_groups` and is out of scope, as is a packed
 ///   (NVFP4/INT4) export, which the ModelOpt route in `sanitize.rs` owns.
 /// * `Ok(Some(..))` for a weights group with `type: "float"`, `num_bits: 8`,
-///   static weights and either `strategy: "channel"` or a `block_structure`.
+///   static weights and either `strategy: "channel"`, a `block_structure`, or a
+///   per-tensor `strategy: "tensor"` scalar scale.
 /// * `Err` naming the field for a float-quantized declaration whose layout is
-///   one this loader cannot pair a scale with (`strategy: "tensor"`,
-///   `"group"`, another bit width, dynamic weights). Failing the load is the
-///   point: applying a channel scale to a tensor scale, or the reverse,
-///   produces fluent but wrong output rather than an error.
+///   one this loader cannot pair a scale with (`strategy: "group"`, another bit
+///   width, dynamic weights). Failing the load is the point: applying a channel
+///   scale to a tensor scale, or the reverse, produces fluent but wrong output
+///   rather than an error.
 pub fn compressed_tensors_fp8_quantization(
     full_config: &Value,
 ) -> Result<Option<Fp8CtQuantization>, String> {
@@ -310,11 +316,14 @@ fn ct_weights_layout(
     if strategy.eq_ignore_ascii_case("channel") {
         return Ok(Fp8CtScaleLayout::Channel);
     }
+    if strategy.eq_ignore_ascii_case("tensor") {
+        return Ok(Fp8CtScaleLayout::Tensor);
+    }
     Err(format!(
-        "{} is {strategy:?}: mlxcel reconstructs only per-output-channel (\"channel\") and \
-         block_structure float-quantized FP8 weights. A tensor or group scale has a different \
-         sidecar shape, and applying the channel pairing to it mis-scales every tensor without \
-         failing",
+        "{} is {strategy:?}: mlxcel reconstructs only per-output-channel (\"channel\"), \
+         per-tensor (\"tensor\") and block_structure float-quantized FP8 weights. A group scale \
+         pairs with a third axis, and applying another pairing to it mis-scales every tensor \
+         without failing",
         field("strategy")
     ))
 }
@@ -361,6 +370,61 @@ pub fn reconstruct_channel_fp8_tensor(
     Ok(mlxcel_core::multiply(&decoded, &scale))
 }
 
+/// Reconstruct one per-tensor-scaled FP8 tensor into a plain f32 array.
+///
+/// `raw` holds the E4M3 bytes as `uint8`, `scale` the single multiplier the
+/// whole tensor shares. The result is `[rows, cols]` f32, matching the original
+/// weight shape. The scalar is accepted as `[]` or `[1]`; anything with more
+/// than one element is a different layout (a channel vector or a block plane)
+/// and is refused rather than broadcast, because broadcasting it would
+/// mis-scale rows without failing.
+pub fn reconstruct_tensor_fp8_tensor(
+    name: &str,
+    raw: &MlxArray,
+    scale: &MlxArray,
+    lut: &MlxArray,
+) -> Result<UniquePtr<MlxArray>, String> {
+    let (decoded, _rows, _cols) = decode_fp8_bytes_to_f32(name, raw, lut)?;
+    if mlxcel_core::array_size(scale) != 1 {
+        return Err(format!(
+            "FP8 tensor scale for {name} has shape {:?}, expected a scalar [] or [1]: the \
+             checkpoint declared one multiplier for the whole tensor, and broadcasting a \
+             different scale mis-scales every row without failing",
+            mlxcel_core::array_shape(scale)
+        ));
+    }
+    let scale = mlxcel_core::astype(scale, dtype::FLOAT32);
+    Ok(mlxcel_core::multiply(&decoded, &scale))
+}
+
+/// Requantize an already reconstructed f32 FP8 tensor to MLX's native `mxfp8`,
+/// returning the packed weight and its E8M0 scale plane.
+///
+/// Shared by every FP8 route that reconstructs on device (compressed-tensors,
+/// ModelOpt mixed precision) so the target layout, the no-biases guard and the
+/// per-tensor realization live in one place.
+pub(crate) fn quantize_reconstructed_fp8_to_mxfp8(
+    name: &str,
+    restored: &MlxArray,
+) -> Result<(UniquePtr<MlxArray>, UniquePtr<MlxArray>), String> {
+    let quantized =
+        mlxcel_core::quantize_weights_with_mode(restored, MXFP8_GROUP_SIZE, MXFP8_BITS, MXFP8_MODE);
+    if mlxcel_core::quantized_weights_has_biases(&quantized) {
+        return Err(format!(
+            "MLX returned affine biases for a {MXFP8_MODE} quantization of {name}; the \
+             block-float path must not carry a zero-point plane"
+        ));
+    }
+    let packed = mlxcel_core::quantized_weights_w(&quantized);
+    let scales = mlxcel_core::quantized_weights_scales(&quantized);
+
+    // Force realization here rather than at first forward: this is what keeps
+    // the reconstruction transient and the peak bounded.
+    mlxcel_core::eval(&packed);
+    mlxcel_core::eval(&scales);
+    Ok((packed, scales))
+}
+
 /// Reconstruct every compressed-tensors FP8 tensor in `weights` and replace it
 /// with an MLX-native `mxfp8` pair.
 ///
@@ -393,6 +457,9 @@ pub fn requantize_compressed_tensors_fp8_weights(
     }
     // Deterministic order so a failure reports the same tensor on every run.
     scale_keys.sort();
+    // The target layout is mxfp8; the capability table decides whether the
+    // running backend can execute it (issue #1806).
+    super::fp8_block::require_native_mxfp8("compressed-tensors FP8")?;
 
     let started = std::time::Instant::now();
     let total = scale_keys.len();
@@ -436,6 +503,9 @@ pub fn requantize_compressed_tensors_fp8_weights(
             Fp8CtScaleLayout::Channel => {
                 reconstruct_channel_fp8_tensor(&weight_key, &raw, &scale, &lut)?
             }
+            Fp8CtScaleLayout::Tensor => {
+                reconstruct_tensor_fp8_tensor(&weight_key, &raw, &scale, &lut)?
+            }
             Fp8CtScaleLayout::Block { rows, cols } => {
                 reconstruct_block_fp8_tensor(&weight_key, &raw, &scale, rows, cols, &lut)?
             }
@@ -445,25 +515,7 @@ pub fn requantize_compressed_tensors_fp8_weights(
         drop(raw);
         drop(scale);
 
-        let quantized = mlxcel_core::quantize_weights_with_mode(
-            &restored,
-            MXFP8_GROUP_SIZE,
-            MXFP8_BITS,
-            MXFP8_MODE,
-        );
-        if mlxcel_core::quantized_weights_has_biases(&quantized) {
-            return Err(format!(
-                "MLX returned affine biases for a {MXFP8_MODE} quantization of {weight_key}; \
-                 the block-float path must not carry a zero-point plane"
-            ));
-        }
-        let packed = mlxcel_core::quantized_weights_w(&quantized);
-        let scales = mlxcel_core::quantized_weights_scales(&quantized);
-
-        // Force realization here rather than at first forward: this is what
-        // keeps the reconstruction transient and the peak bounded.
-        mlxcel_core::eval(&packed);
-        mlxcel_core::eval(&scales);
+        let (packed, scales) = quantize_reconstructed_fp8_to_mxfp8(&weight_key, &restored)?;
 
         weights.insert(weight_key, packed);
         weights.insert(format!("{prefix}.scales"), scales);

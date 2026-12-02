@@ -5078,8 +5078,9 @@ fn trimmed_family_row_mask(
 /// weight_scale_2}` triplet layout the sanitize layer repacks at load.
 ///
 /// A ModelOpt `MIXED_PRECISION` export (`quant_method` `modelopt_fp4`) counts
-/// too when every `quantized_layers` entry is NVFP4, W4A16_NVFP4 or MXFP8
-/// ([`crate::models::modelopt_mixed_precision`], issue #3437).
+/// too when every `quantized_layers` entry is NVFP4, W4A16_NVFP4, MXFP8 or
+/// per-tensor FP8 ([`crate::models::modelopt_mixed_precision`], issues #3437
+/// and #3201).
 ///
 /// Used by: [`validate_quantization_scheme`], and `load_text_weights` /
 /// `modelopt_nvfp4_group_size` in `src/models/sanitize.rs`, which apply the
