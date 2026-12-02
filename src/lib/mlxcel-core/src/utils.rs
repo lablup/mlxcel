@@ -592,7 +592,7 @@ pub fn create_bidirectional_padding_mask(mask: &MlxArray) -> UniquePtr<MlxArray>
 /// because those key positions stay blocked for every real query.
 ///
 /// Used by: padded prefill in Qwen3-Embedding, Qwen3-VL-Embedding, ColIdefics3,
-/// ColQwen2.5, the Qwen3 and Qwen3-VL generative rerankers
+/// ColQwen2.5, MistralContrastive, the Qwen3 and Qwen3-VL generative rerankers
 /// (`rerank/qwen3_generative.rs`, `rerank/qwen3_vl_generative.rs`), and the
 /// SAM 3 text encoder (`sam3/text_encoder.rs`).
 pub fn create_causal_padding_mask(mask: &MlxArray, offset: i32) -> UniquePtr<MlxArray> {

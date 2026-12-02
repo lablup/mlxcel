@@ -43,6 +43,9 @@ pub enum EmbeddingEngineError {
     /// this to `400`.
     #[error("{0}")]
     InvalidInput(String),
+    /// A row-local validation failure; the HTTP route restores its original item index.
+    #[error("input[{index}] {message}")]
+    InvalidRow { index: usize, message: String },
     /// The forward pass or a post-processing step failed.
     #[error("{0}")]
     Internal(String),
@@ -265,8 +268,8 @@ impl EmbeddingEngine {
         self.run_rows(rows, None, self.post_options(options))
     }
 
-    /// Embed one image (VLM embedders only). The text side of the batch is
-    /// the family's formatting of an empty text plus the instruction.
+    /// Embed one image. Standalone vision towers need no text; joint encoders
+    /// use the family's formatting of an empty text plus the instruction.
     pub fn embed_image(
         &self,
         image: ImageInput,
@@ -277,6 +280,17 @@ impl EmbeddingEngine {
             return Err(EmbeddingEngineError::InvalidInput(
                 "this embedding model does not accept image inputs".to_string(),
             ));
+        }
+        if let Some((output, prompt_tokens)) =
+            self.loaded.model.embed_image_only(&image).map_err(|e| {
+                EmbeddingEngineError::Internal(format!("image embedding failed: {e}"))
+            })?
+        {
+            let vectors = self.postprocess(output, &[prompt_tokens], self.post_options(options))?;
+            return Ok(EmbedReply {
+                vectors,
+                prompt_tokens,
+            });
         }
         let encode = EncodeOptions {
             add_special_tokens: true,
@@ -318,6 +332,15 @@ impl EmbeddingEngine {
         images: Option<&[ImageInput]>,
         post: PostOptions,
     ) -> Result<EmbedReply, EmbeddingEngineError> {
+        if images.is_none()
+            && let Some(eos) = self.loaded.model.required_eos_token()
+            && let Some(index) = rows.iter().position(|row| !row.ids.contains(&eos))
+        {
+            return Err(EmbeddingEngineError::InvalidRow {
+                index,
+                message: format!("has no EOS token (id {eos})"),
+            });
+        }
         let prompt_tokens: usize = rows.iter().map(|r| r.ids.len()).sum();
         let mut order: Vec<usize> = (0..rows.len()).collect();
         order.sort_by_key(|&i| rows[i].ids.len());

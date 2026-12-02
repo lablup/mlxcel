@@ -43,6 +43,9 @@ pub enum EmbeddingError {
     /// this to `400 invalid_request_error`.
     #[error("{0}")]
     InvalidInput(String),
+    /// A row-local validation failure; the HTTP route restores its original item index.
+    #[error("input[{index}] {message}")]
+    InvalidRow { index: usize, message: String },
     /// The model failed while processing the request.
     #[error("embedding inference failed: {0}")]
     Internal(String),
@@ -52,6 +55,9 @@ impl From<EmbeddingEngineError> for EmbeddingError {
     fn from(err: EmbeddingEngineError) -> Self {
         match err {
             EmbeddingEngineError::InvalidInput(message) => EmbeddingError::InvalidInput(message),
+            EmbeddingEngineError::InvalidRow { index, message } => {
+                EmbeddingError::InvalidRow { index, message }
+            }
             EmbeddingEngineError::Internal(message) => EmbeddingError::Internal(message),
         }
     }

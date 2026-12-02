@@ -79,3 +79,13 @@ fn derive_max_length_takes_minimum_across_processor_and_tokenizer_configs() {
     assert_eq!(derive_max_length(tmp.path(), false, None), 2048);
     assert_eq!(derive_max_length(tmp.path(), false, Some(512)), 512);
 }
+
+#[test]
+fn resolve_vocab_size_reads_text_vocab_size() {
+    let loaded = crate::embeddings::stub::stub_loaded_model(false);
+    let config = serde_json::json!({ "text_vocab_size": 131_072 });
+    assert_eq!(
+        super::resolve_vocab_size(&config, &loaded.tokenizer),
+        131_072
+    );
+}

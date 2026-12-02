@@ -13,8 +13,14 @@
 // limitations under the License.
 
 //! Shared dense-model image preprocessing.
+//!
+//! Mistral contrastive preprocessing derives from Mistral AI's Apache-2.0
+//! reference via mlx-vlm
+//! (https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/mistral_contrastive/processing_mistral_contrastive.py),
+//! licensed under the MIT License. See the top-level NOTICE file for the
+//! attribution carried forward.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, RgbImage};
 use mlxcel_core::{MlxArray, UniquePtr};
 
@@ -204,6 +210,145 @@ pub fn resize_pillow_rgb8(
     }
 }
 
+/// Source pixel contributions to each output coordinate for INTER_AREA.
+fn area_weights(input: usize, output: usize, downscale: bool) -> Vec<Vec<(usize, f32)>> {
+    let scale = input as f64 / output as f64;
+    (0..output)
+        .map(|position| {
+            let start = position as f64 * scale;
+            let first = (start.floor() as usize).min(input - 1);
+            if downscale {
+                let end = ((position + 1) as f64 * scale).min(input as f64);
+                (first..end.ceil() as usize)
+                    .map(|i| {
+                        let overlap = end.min((i + 1) as f64) - start.max(i as f64);
+                        (i, (overlap / scale) as f32)
+                    })
+                    .collect()
+            } else {
+                // OpenCV uses a two-tap filter on *both* axes when either
+                // grows. Its phase differs from half-pixel bilinear resize.
+                let phase = ((position + 1) as f64 - (first + 1) as f64 / scale) as f32;
+                let fraction = phase.max(0.0).fract();
+                vec![
+                    (first, 1.0 - fraction),
+                    ((first + 1).min(input - 1), fraction),
+                ]
+            }
+        })
+        .collect()
+}
+
+/// Resize interleaved HWC RGB floats using OpenCV INTER_AREA coordinates.
+/// Sizes are (width, height); the result has the same channel order.
+pub fn resize_area_f32(
+    input: &[f32],
+    input_size: (usize, usize),
+    output_size: (usize, usize),
+) -> Result<Vec<f32>> {
+    let (width, height) = input_size;
+    let (out_width, out_height) = output_size;
+    ensure!(
+        width > 0 && height > 0 && out_width > 0 && out_height > 0,
+        "area resize dimensions must be positive"
+    );
+    let rgb_len = |w: usize, h: usize| w.checked_mul(h).and_then(|n| n.checked_mul(3));
+    ensure!(
+        rgb_len(width, height) == Some(input.len()),
+        "invalid area resize RGB buffer"
+    );
+    let length = rgb_len(out_width, out_height)
+        .ok_or_else(|| anyhow::anyhow!("area resize output overflow"))?;
+    let downscale = out_width <= width && out_height <= height;
+    let columns = area_weights(width, out_width, downscale);
+    let rows = area_weights(height, out_height, downscale);
+    let mut output = vec![0.0; length];
+    for (y, row) in rows.iter().enumerate() {
+        for &(src_y, wy) in row {
+            for (x, column) in columns.iter().enumerate() {
+                let mut rgb = [0.0; 3];
+                for &(src_x, wx) in column {
+                    let offset = (src_y * width + src_x) * 3;
+                    for c in 0..3 {
+                        rgb[c] += input[offset + c] * wx;
+                    }
+                }
+                let offset = (y * out_width + x) * 3;
+                for c in 0..3 {
+                    output[offset + c] += rgb[c] * wy;
+                }
+            }
+        }
+    }
+    Ok(output)
+}
+
+const MISTRAL_CONTRASTIVE_SIZE: u32 = 448;
+
+/// The reference uses defaults for an absent sidecar or omitted keys. Never
+/// silently use those defaults for an explicitly different processor.
+pub(crate) fn validate_mistral_contrastive_processor(model_dir: &std::path::Path) -> Result<()> {
+    let path = model_dir.join("preprocessor_config.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+    };
+    let config: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    for (key, supported) in [
+        ("size", serde_json::json!(MISTRAL_CONTRASTIVE_SIZE)),
+        ("transform", serde_json::json!("keep_ratio")),
+        ("use_cv2_resize", serde_json::json!(true)),
+    ] {
+        if let Some(value) = config.get(key) {
+            ensure!(
+                value == &supported,
+                "{}: unsupported {key}={value}; expected {supported}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn mistral_contrastive_rgb8(image: &DynamicImage) -> RgbImage {
+    if let DynamicImage::ImageLuma16(gray) = image {
+        // Pillow opens 16-bit grayscale PNG as I;16. convert("RGB")
+        // saturates the integer luminance instead of rescaling its range.
+        return RgbImage::from_fn(gray.width(), gray.height(), |x, y| {
+            image::Rgb([gray.get_pixel(x, y)[0].min(255) as u8; 3])
+        });
+    }
+    image.to_rgb8()
+}
+
+/// Mistral contrastive keep-ratio preprocessing for the NHWC patch convolution.
+pub fn preprocess_mistral_contrastive(image: &DynamicImage) -> Result<UniquePtr<MlxArray>> {
+    const MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
+    const STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
+    let rgb = mistral_contrastive_rgb8(image);
+    let (width, height) = rgb.dimensions();
+    ensure!(width > 0 && height > 0, "empty Mistral contrastive image");
+    let scale = f64::from(MISTRAL_CONTRASTIVE_SIZE) / f64::from(width.max(height));
+    let align = |side| {
+        let rounded = (f64::from(side) * scale).round_ties_even() as usize;
+        rounded.max(1).div_ceil(28) * 28
+    };
+    let output_size = (align(width), align(height));
+    let input: Vec<_> = rgb.as_raw().iter().map(|&v| f32::from(v) / 255.0).collect();
+    let mut pixels = resize_area_f32(&input, (width as usize, height as usize), output_size)?;
+    for pixel in pixels.chunks_exact_mut(3) {
+        for c in 0..3 {
+            pixel[c] = (pixel[c] - MEAN[c]) / STD[c];
+        }
+    }
+    Ok(mlxcel_core::from_slice_f32(
+        &pixels,
+        &[1, output_size.1 as i32, output_size.0 as i32, 3],
+    ))
+}
+
 /// Convert an image to `[1, H, W, 3]` RGB f32 in `[0, 1]`.
 ///
 /// `image`'s RGB32F conversion scales u8 by 255 and u16 by 65535, preserving
@@ -303,6 +448,85 @@ pub fn conv_weight_to_channels_last(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn area_resize_matches_opencv_float_fixtures() {
+        // cv2.resize(src, (w, h), interpolation=cv2.INTER_AREA), OpenCV 5.0.
+        // The other two channels scale the first by exact powers of two.
+        let input: Vec<_> = [0.125, 0.875, 0.25, 0.75, 0.5, 1.0]
+            .into_iter()
+            .flat_map(|v| [v, v * 0.5, v * 0.25])
+            .collect();
+        let cases: &[((usize, usize), &[f32])] = &[
+            ((2, 1), &[0.5208334, 0.6458334]),
+            (
+                (5, 3),
+                &[
+                    0.125, 0.375, 0.875, 0.4583333, 0.25, 0.4375, 0.5208333, 0.6875, 0.6458334,
+                    0.625, 0.75, 0.6666666, 0.5, 0.8333334, 1.0,
+                ],
+            ),
+            ((1, 3), &[0.62500006, 0.6041667, 0.5833333]),
+        ];
+        for &(size, expected) in cases {
+            let actual = resize_area_f32(&input, (3, 2), size).unwrap();
+            assert_eq!(actual.len(), expected.len() * 3);
+            for (rgb, &value) in actual.chunks_exact(3).zip(expected) {
+                for (actual, expected) in rgb.iter().zip([value, value * 0.5, value * 0.25]) {
+                    assert!(
+                        (actual - expected).abs() <= 1e-6,
+                        "{size:?}: {actual} != {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mistral_contrastive_processor_checks_checkpoint_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preprocessor_config.json");
+        validate_mistral_contrastive_processor(dir.path()).unwrap();
+        for valid in [
+            "{}",
+            r#"{"size":448,"transform":"keep_ratio","use_cv2_resize":true}"#,
+        ] {
+            std::fs::write(&path, valid).unwrap();
+            validate_mistral_contrastive_processor(dir.path()).unwrap();
+        }
+        for (key, invalid) in [
+            ("size", r#"{"size":224}"#),
+            ("transform", r#"{"transform":"center_crop"}"#),
+            ("use_cv2_resize", r#"{"use_cv2_resize":false}"#),
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            let error = validate_mistral_contrastive_processor(dir.path()).unwrap_err();
+            assert!(error.to_string().contains(key), "{error}");
+        }
+    }
+
+    #[test]
+    fn mistral_contrastive_gray16_matches_pillow_rgb() {
+        let samples = vec![0_u16, 1, 127, 254, 255, 256, 32768, 65535];
+        let gray = image::ImageBuffer::from_raw(8, 1, samples).unwrap();
+        let image = DynamicImage::ImageLuma16(gray);
+        let rgb = mistral_contrastive_rgb8(&image);
+        for (pixel, value) in rgb.pixels().zip([0, 1, 127, 254, 255, 255, 255, 255]) {
+            assert_eq!(pixel.0, [value; 3]);
+        }
+    }
+
+    #[test]
+    fn mistral_contrastive_preprocess_rounds_ties_even_and_normalizes_rgb() {
+        let image =
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(896, 57, image::Rgb([255, 0, 128])));
+        let array = preprocess_mistral_contrastive(&image).unwrap();
+        assert_eq!(mlxcel_core::array_shape(&array), vec![1, 28, 448, 3]);
+        let values = mlxcel_core::utils::array_to_vec_f32(&array);
+        for (value, expected) in values[..3].iter().zip([1.9303361, -1.7520971, 0.33994877]) {
+            assert!((value - expected).abs() <= 1e-6);
+        }
+    }
 
     #[test]
     fn u16_images_scale_by_their_dtype_range() {

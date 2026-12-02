@@ -112,6 +112,18 @@ pub trait EmbeddingModel {
         false
     }
 
+    /// Encode an image with a standalone vision tower, returning its pooled
+    /// embedding and visual token count. The default uses the text prompt
+    /// and placeholder expansion path instead.
+    fn embed_image_only(&self, _image: &ImageInput) -> Result<Option<(EmbeddingOutput, usize)>> {
+        Ok(None)
+    }
+
+    /// EOS token required by encoders that pool at its first occurrence.
+    fn required_eos_token(&self) -> Option<u32> {
+        None
+    }
+
     /// Whether the batch must carry `token_type_ids` (BERT pairs).
     fn needs_token_type_ids(&self) -> bool {
         false

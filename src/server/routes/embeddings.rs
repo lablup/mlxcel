@@ -67,6 +67,7 @@ pub(crate) fn embedding_error_response(err: EmbeddingError) -> ErrorResponse {
         EmbeddingError::Timeout => {
             ErrorResponse::gateway_timeout("Embedding request timed out. Please try again later.")
         }
+        row @ EmbeddingError::InvalidRow { .. } => invalid_request(row.to_string()),
         EmbeddingError::InvalidInput(message) => invalid_request(message),
         EmbeddingError::Internal(message) => {
             ErrorResponse::internal_server_error(format!("embedding inference failed: {message}"))
@@ -139,6 +140,16 @@ async fn fetch_images(
     Ok(images)
 }
 
+fn restore_input_index(error: EmbeddingError, indices: &[usize]) -> EmbeddingError {
+    match error {
+        EmbeddingError::InvalidRow { index, message } => match indices.get(index) {
+            Some(&index) => EmbeddingError::InvalidRow { index, message },
+            None => EmbeddingError::Internal("provider returned an invalid input index".into()),
+        },
+        other => other,
+    }
+}
+
 /// Run the provider calls for one request on the calling (blocking) thread
 /// and return the vectors in item order plus the total prompt tokens.
 fn embed_items(
@@ -163,7 +174,9 @@ fn embed_items(
                 _ => None,
             })
             .collect();
-        let reply = provider.embed_texts(texts, opts.clone())?;
+        let reply = provider
+            .embed_texts(texts, opts.clone())
+            .map_err(|e| restore_input_index(e, &text_indices))?;
         prompt_tokens += reply.prompt_tokens;
         for (&i, vector) in text_indices.iter().zip(reply.vectors) {
             slots[i] = Some(vector);
@@ -183,7 +196,9 @@ fn embed_items(
                 _ => None,
             })
             .collect();
-        let reply = provider.embed_tokens(rows, opts.clone())?;
+        let reply = provider
+            .embed_tokens(rows, opts.clone())
+            .map_err(|e| restore_input_index(e, &token_indices))?;
         prompt_tokens += reply.prompt_tokens;
         for (&i, vector) in token_indices.iter().zip(reply.vectors) {
             slots[i] = Some(vector);

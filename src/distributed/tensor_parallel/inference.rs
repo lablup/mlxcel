@@ -578,6 +578,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         | ModelType::Gemma3Embedding
         | ModelType::EmbeddingGemma2
         | ModelType::Qwen3Embedding
+        | ModelType::MistralContrastive
         | ModelType::Qwen3VLEmbedding
         | ModelType::Lfm2Embedding
         | ModelType::Ministral3Embedding

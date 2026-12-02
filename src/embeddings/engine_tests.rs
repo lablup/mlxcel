@@ -193,3 +193,50 @@ fn image_input_is_rejected_by_text_only_models() {
     let err = e.embed_image(image, &EmbedOptions::default()).unwrap_err();
     assert!(matches!(err, EmbeddingEngineError::InvalidInput(ref m) if m.contains("image")));
 }
+
+#[test]
+fn embed_tokens_rejects_rows_missing_required_eos() {
+    use super::model::{EmbeddingBatch, EmbeddingModel, EmbeddingOutput};
+    use super::pooling::PoolingMode;
+
+    struct RequireEosWrapper {
+        inner: Box<dyn EmbeddingModel>,
+        eos: u32,
+    }
+
+    impl EmbeddingModel for RequireEosWrapper {
+        fn embed(&self, batch: &EmbeddingBatch) -> anyhow::Result<EmbeddingOutput> {
+            self.inner.embed(batch)
+        }
+        fn embedding_dim(&self) -> usize {
+            self.inner.embedding_dim()
+        }
+        fn default_pooling(&self) -> PoolingMode {
+            self.inner.default_pooling()
+        }
+        fn normalize(&self) -> bool {
+            self.inner.normalize()
+        }
+        fn required_eos_token(&self) -> Option<u32> {
+            Some(self.eos)
+        }
+    }
+
+    let mut loaded = stub_loaded_model(false);
+    loaded.model = Box::new(RequireEosWrapper {
+        inner: loaded.model,
+        eos: 2,
+    });
+    let e = EmbeddingEngine::new(loaded, 8);
+    assert!(
+        e.embed_tokens(&[vec![3, 2], vec![2]], &EmbedOptions::default())
+            .is_ok()
+    );
+    let err = e
+        .embed_tokens(&[vec![3, 2], vec![3, 4]], &EmbedOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(err, EmbeddingEngineError::InvalidRow { index: 1, ref message } if message.contains("EOS")),
+        "expected InvalidRow for index 1, got {err:?}"
+    );
+}

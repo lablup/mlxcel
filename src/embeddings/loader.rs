@@ -175,6 +175,15 @@ fn build_family_model(
         ModelType::Lfm2Embedding => Ok(Box::new(
             crate::models::lfm2_embedding::Lfm2EmbeddingModel::load(model_dir, config)?,
         )),
+        ModelType::MistralContrastive => {
+            crate::vision::dense::preprocess::validate_mistral_contrastive_processor(model_dir)?;
+            Ok(Box::new(
+                crate::models::mistral_contrastive::MistralContrastiveModel::load(
+                    config,
+                    &load_embedding_weights(model_dir, config)?,
+                )?,
+            ))
+        }
         ModelType::Qwen3VLEmbedding => Ok(Box::new(
             crate::models::qwen3_vl_embedding::Qwen3VLEmbeddingModel::load(model_dir, config)?,
         )),

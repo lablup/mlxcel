@@ -434,6 +434,16 @@ fn error_mapping_matches_audio_routes() {
     let invalid = embedding_error_response(EmbeddingError::InvalidInput("bad".into()));
     assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
     assert_eq!(invalid.error.error_type, "invalid_request_error");
+    let row = super::restore_input_index(
+        EmbeddingError::InvalidRow {
+            index: 1,
+            message: "has no EOS token (id 2)".into(),
+        },
+        &[0, 3],
+    );
+    let invalid = embedding_error_response(row);
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid.error.message, "input[3] has no EOS token (id 2)");
     let internal = embedding_error_response(EmbeddingError::Internal("boom".into()));
     assert_eq!(internal.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(internal.error.message.contains("boom"));

@@ -857,3 +857,11 @@ The Granite for Docling vision tower, connector, page processor and
 DeepStack integration derive from mlx-vlm (https://github.com/Blaizzy/mlx-vlm,
 MIT license, mlx_vlm/models/granite_docling) and the Hugging Face
 Transformers Granite Docling processor (Apache License, Version 2.0).
+
+Mistral Multimodal Embed
+------------------------
+
+The text and image encoders in src/models/mistral_contrastive.rs and the
+corresponding image preprocessing in src/vision/dense/preprocess.rs derive
+from Mistral AI's Apache-2.0 Mistral Multimodal Embed reference via mlx-vlm
+(https://github.com/Neywa-Labs/mlx-vlm, MIT project license).

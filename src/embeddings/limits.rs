@@ -153,12 +153,13 @@ pub fn resolve_pad_token_id(model_dir: &Path, tokenizer: &MlxcelTokenizer) -> u3
 }
 
 /// Vocabulary size the request validator checks token-id inputs against:
-/// `config.json` `vocab_size` (top level, then `text_config`), falling back
-/// to the tokenizer's own vocabulary.
+/// `config.json` `vocab_size` (top level, then `text_config`, then
+/// `text_vocab_size`), falling back to the tokenizer's own vocabulary.
 pub fn resolve_vocab_size(config: &Value, tokenizer: &MlxcelTokenizer) -> usize {
     config
         .get("vocab_size")
         .or_else(|| config.get("text_config")?.get("vocab_size"))
+        .or_else(|| config.get("text_vocab_size"))
         .and_then(Value::as_u64)
         .filter(|&v| v > 0)
         .map(|v| v as usize)

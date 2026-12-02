@@ -5732,7 +5732,7 @@ pub fn metal4_causal_attention(
 /// cache paths, the drafters, the MLA decode and prefill paths
 /// (`mla/decode.rs`, `mla/prefill.rs`), `prefill_sdpa.rs`, `window_sdpa.rs`,
 /// the image-generation blocks, the encoder-only models (BERT, ModernBERT,
-/// EmbeddingGemma2), Gemma4, LLaDA2-MoE, Qwen3-Next, Qwen4-Exp, and several
+/// EmbeddingGemma2, MistralContrastive), Gemma4, LLaDA2-MoE, Qwen3-Next, Qwen4-Exp, and several
 /// vision encoders and detectors.
 ///
 /// Not used by Llama3, Qwen3, Gemma2 or Gemma3 directly: the first, second
