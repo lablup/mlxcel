@@ -336,3 +336,43 @@ fn a_refused_capture_never_returns_unwritten_tokens() {
         graphs.last_capture_error()
     );
 }
+
+/// Evictions inside one window add up to a burst; a window that ran out
+/// starts the count over, so a slow trickle of evictions never suspends.
+#[test]
+fn a_burst_of_evictions_within_the_window_is_churn() {
+    let start = Instant::now();
+    let mut window = None;
+    for i in 1..CHURN_EVICTIONS {
+        assert!(!churn_burst(&mut window, start), "eviction {i}");
+    }
+    assert!(churn_burst(&mut window, start));
+    assert_eq!(window, None, "the window starts over after a burst");
+
+    let mut window = None;
+    for i in 0..3 * CHURN_EVICTIONS {
+        let now = start + SUSPENSION * u32::try_from(i).expect("small");
+        assert!(!churn_burst(&mut window, now), "eviction {i}");
+    }
+}
+
+/// A graph whose buffers alone exceed the byte cap is not kept: its step
+/// still returns the sampled tokens, and its bucket is evaluated from then on.
+#[test]
+fn a_graph_over_the_byte_cap_is_dropped_and_its_bucket_capped() {
+    let Some(buffers) = ready() else {
+        return;
+    };
+    let mut graphs = DecodeGraphs::new(DecodeGraphMode::Replay, None).with_max_graph_bytes(1);
+    let peaks = [3, 1, 4, 1];
+    for _ in 0..2 {
+        assert_eq!(
+            step(&mut graphs, &buffers, peaks, 2.0, 0),
+            Ok(expect(peaks))
+        );
+    }
+    let stats = graphs.stats();
+    assert_eq!((stats.captures, stats.graphs, stats.held_bytes), (1, 0, 0));
+    assert!(!graphs.accepts(ROWS) && graphs.accepts(ROWS - 1));
+    assert!(graphs.replaying(), "only the bucket is capped");
+}

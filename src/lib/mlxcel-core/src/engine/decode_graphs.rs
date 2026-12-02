@@ -46,8 +46,15 @@ const MAX_SEEN: usize = 64;
 /// structure is not stable: capture stops for the process.
 const THRASH_CAPTURES: u64 = 48;
 /// Bytes of step buffers the graphs of one engine may keep alive. Beyond it
-/// the least recently launched graphs are dropped; the newest is always kept.
+/// the least recently launched graphs are dropped. A graph that alone holds
+/// more is not kept at all, and its bucket and larger ones are evaluated from
+/// then on.
 const MAX_GRAPH_BYTES: usize = 2 << 30;
+/// Graphs dropped for room within one [`SUSPENSION`] window before decode
+/// graphs are suspended: the steps cycle through more keys than the cap
+/// holds, so each capture only displaces another (a request mix that keeps
+/// changing the bucket and the page tier can sustain this).
+const CHURN_EVICTIONS: u64 = MAX_GRAPHS as u64;
 /// Eligible steps in a row that matched no captured graph before decode
 /// graphs are suspended: a family whose step changes every time gains
 /// nothing here and would only lose the lookahead pipeline.
@@ -120,6 +127,10 @@ pub struct DecodeGraphs {
     capture_seconds: f64,
     /// Why the last failed capture failed.
     last_capture_error: Option<String>,
+    /// Bytes of step buffers the graphs may hold ([`MAX_GRAPH_BYTES`]).
+    max_graph_bytes: usize,
+    /// Start of the current eviction window and the evictions in it.
+    churn: Option<(Instant, u64)>,
     /// Whether the caller chose this step as a decode-graph step
     /// ([`Self::arm`]). The engine builds the replayable structure only for
     /// an armed step, so a tick the scheduler leaves to the lookahead
@@ -158,8 +169,17 @@ impl DecodeGraphs {
             suspended_until: None,
             capture_seconds: 0.0,
             last_capture_error: None,
+            max_graph_bytes: MAX_GRAPH_BYTES,
+            churn: None,
             armed: false,
         }
+    }
+
+    /// A smaller [`MAX_GRAPH_BYTES`], for tests.
+    #[cfg(test)]
+    pub(crate) fn with_max_graph_bytes(mut self, bytes: usize) -> Self {
+        self.max_graph_bytes = bytes;
+        self
     }
 
     #[must_use]
@@ -362,6 +382,26 @@ impl DecodeGraphs {
             }
         };
         self.seen.retain(|k| *k != key);
+        let info = graph.info();
+        if info.held_bytes > self.max_graph_bytes {
+            // The step ran; keeping its graph alone would break the byte
+            // cap, and a larger bucket would hold more. Those steps are
+            // evaluated from now on.
+            drop(graph);
+            self.stats.captures += 1;
+            self.miss_streak = 0;
+            self.max_bucket = Some(bucket.saturating_sub(1));
+            tracing::warn!(
+                "a decode graph for bucket {bucket} holds {:.3} GiB of step buffers, over the \
+                 {:.3} GiB cap: not kept, and buckets of {bucket} rows or more are evaluated",
+                info.held_bytes as f64 / (1u64 << 30) as f64,
+                self.max_graph_bytes as f64 / (1u64 << 30) as f64,
+            );
+            if bucket <= 1 {
+                self.disable("a single-row decode graph is over the byte cap");
+            }
+            return Ok(host);
+        }
         if self.entries.len() == MAX_GRAPHS
             && let Some(oldest) = self
                 .entries
@@ -371,9 +411,8 @@ impl DecodeGraphs {
                 .map(|(i, _)| i)
         {
             self.entries.swap_remove(oldest);
-            self.stats.evictions += 1;
+            self.note_eviction();
         }
-        let info = graph.info();
         self.entries.push(Entry {
             key,
             graph,
@@ -382,15 +421,15 @@ impl DecodeGraphs {
             last_used: self.clock,
         });
         // Keep the buffers the graphs hold within the byte cap, oldest
-        // first; the graph just captured stays.
-        while self.entries.len() > 1 && self.stats().held_bytes > MAX_GRAPH_BYTES {
+        // first; the graph just captured stays (it fits on its own).
+        while self.entries.len() > 1 && self.stats().held_bytes > self.max_graph_bytes {
             let oldest = self.entries[..self.entries.len() - 1]
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, e)| e.last_used)
                 .map_or(0, |(i, _)| i);
             self.entries.remove(oldest);
-            self.stats.evictions += 1;
+            self.note_eviction();
         }
         self.stats.captures += 1;
         self.miss_streak = 0;
@@ -458,6 +497,26 @@ impl DecodeGraphs {
         self.stats.suspensions += 1;
     }
 
+    /// Count a graph dropped for room, and suspend decode graphs for
+    /// [`SUSPENSION`] when [`CHURN_EVICTIONS`] of them fall in one window:
+    /// each capture then costs a step's worth of instantiation and fresh
+    /// buffers only to displace another graph. The cumulative thrash rule in
+    /// [`Self::capture`] cannot see this once replays have built up.
+    fn note_eviction(&mut self) {
+        self.stats.evictions += 1;
+        if !churn_burst(&mut self.churn, Instant::now()) {
+            return;
+        }
+        self.seen.clear();
+        self.suspended_until = Some(Instant::now() + SUSPENSION);
+        self.stats.suspensions += 1;
+        tracing::warn!(
+            "decode graphs suspended for {} s: {CHURN_EVICTIONS} graphs were evicted within that \
+             time, so the decode steps cycle through more shapes than {MAX_GRAPHS} graphs hold",
+            SUSPENSION.as_secs(),
+        );
+    }
+
     fn disable(&mut self, reason: &str) {
         if !self.disabled {
             tracing::error!(
@@ -468,6 +527,22 @@ impl DecodeGraphs {
         self.entries.clear();
         self.seen.clear();
     }
+}
+
+/// Record one eviction at `now` in `window` (its start and count) and return
+/// whether it completes a burst of [`CHURN_EVICTIONS`] within [`SUSPENSION`];
+/// the window then starts over.
+fn churn_burst(window: &mut Option<(Instant, u64)>, now: Instant) -> bool {
+    let (start, count) = match *window {
+        Some((start, count)) if now.duration_since(start) < SUSPENSION => (start, count + 1),
+        _ => (now, 1),
+    };
+    if count >= CHURN_EVICTIONS {
+        *window = None;
+        return true;
+    }
+    *window = Some((start, count));
+    false
 }
 
 /// Fold the fused sampler's parameters into the step's key: they select
