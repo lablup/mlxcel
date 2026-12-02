@@ -202,6 +202,47 @@ fn launches() -> u64 {
         .graphs_launched
 }
 
+/// The replay check compares the captured input addresses itself, so a
+/// signature collision cannot launch a graph over other buffers. The step
+/// is walked over a second slab (other device address) and given the
+/// captured signature, as a hash collision would.
+#[test]
+fn a_replay_over_other_input_addresses_is_refused_whatever_the_signature() {
+    let Some(buffers) = capture_ready() else {
+        return;
+    };
+    let weight = weight();
+    let mut slab = zero_slab();
+    let mut other_slab = zero_slab();
+    assert_ne!(host_address(&slab), host_address(&other_slab));
+    let (values, rows) = step_values(0);
+
+    let graph = {
+        let _scope = buffers.begin_step().expect("begin step");
+        let out = build_step(&mut slab, &weight, &values, &rows, 0.5);
+        let walk = StepWalk::of(&out).expect("walk");
+        step_inputs::flush_active().expect("flush");
+        let graph = StepGraph::capture(&out, walk).expect("capture");
+        graph.launch().expect("launch");
+        graph.read_bytes().expect("read");
+        graph
+    };
+    let signature = graph.info().signature;
+
+    let _scope = buffers.begin_step().expect("begin step");
+    let out = build_step(&mut other_slab, &weight, &values, &rows, 0.5);
+    let mut walk = StepWalk::of(&out).expect("walk");
+    assert_ne!(walk.signature(), signature);
+    assert_eq!(graph.matches(&walk), Err("signature".to_string()));
+    walk.set_signature(signature);
+    assert_eq!(
+        graph.matches(&walk),
+        Err("leaf address".to_string()),
+        "the captured addresses are compared directly"
+    );
+    step_inputs::mark_active_consumed();
+}
+
 #[test]
 fn a_captured_step_replays_with_new_inputs_at_stable_addresses() {
     let Some(buffers) = capture_ready() else {

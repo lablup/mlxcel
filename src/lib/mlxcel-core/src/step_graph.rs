@@ -264,6 +264,13 @@ impl StepWalk {
             .map_err(|e| e.to_string())
     }
 
+    /// Overwrite the signature, to show that a replay does not rest on it
+    /// alone (see `StepGraph::matches`).
+    #[cfg(test)]
+    pub(crate) fn set_signature(&mut self, signature: u64) {
+        ffi::step_graph_walk_set_signature(&self.inner, signature);
+    }
+
     /// The walk of `output` as text: one line per input and per node with
     /// what each contributes to the signature. Two steps that should share
     /// a graph but do not differ where a diff of their descriptions does.

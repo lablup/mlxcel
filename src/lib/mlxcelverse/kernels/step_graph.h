@@ -78,6 +78,12 @@ struct Walk {
   // its device address (weights, pool slabs, the step-input buffer).
   std::vector<mlx::core::array> leaves;
   std::vector<bool> leaf_by_content;
+  // For each leaf, the device address its data starts at (the base the
+  // signature hashed), or zero for a leaf taken by content or without data.
+  // A graph stores the addresses it captured and `mismatch` compares them,
+  // so a replay never rests on the 64-bit signature alone for the one thing
+  // a captured kernel node bakes in: where its inputs live.
+  std::vector<std::uintptr_t> leaf_addresses;
 };
 Walk walk(const std::vector<mlx::core::array>& outputs);
 

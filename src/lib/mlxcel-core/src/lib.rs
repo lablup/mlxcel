@@ -2156,6 +2156,8 @@ mod ffi {
         fn step_graph_describe(output: &MlxArray) -> Result<String>;
         fn step_graph_walk_signature(walk: &MlxStepWalk) -> u64;
         fn step_graph_walk_arrays(walk: &MlxStepWalk) -> usize;
+        /// Overwrite a walk's signature (a test of the checks behind it).
+        fn step_graph_walk_set_signature(walk: &MlxStepWalk, signature: u64);
 
         /// Evaluate `output` as one captured graph, not yet launched. Takes
         /// the walk's arrays; throws when the step cannot be captured.

@@ -719,6 +719,10 @@ size_t step_graph_walk_arrays(const MlxStepWalk& walk) {
     return walk.walk->nodes.size();
 }
 
+void step_graph_walk_set_signature(const MlxStepWalk& walk, uint64_t signature) {
+    walk.walk->signature = signature;
+}
+
 std::unique_ptr<MlxStepGraph> step_graph_capture(
     const MlxArray& output,
     const MlxStepWalk& walk) {

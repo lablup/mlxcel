@@ -207,6 +207,10 @@ class Graph {
   std::vector<std::shared_ptr<mx::Primitive>> primitives_;
   std::vector<Output> outputs_;
   uint64_t signature_{0};
+  // The captured step's leaf addresses and kinds (`Walk::leaf_addresses`),
+  // compared on every replay next to the signature.
+  std::vector<std::uintptr_t> leaf_addresses_;
+  std::vector<bool> leaf_by_content_;
   size_t held_bytes_{0};
   void* pinned_{nullptr};
   size_t pinned_bytes_{0};
@@ -256,6 +260,7 @@ Walk walk_impl(const std::vector<mx::array>& outputs, std::string* trace) {
     hasher.shape_of(a);
     w.leaves.push_back(a);
     w.leaf_by_content.push_back(false);
+    w.leaf_addresses.push_back(0);
     auto* buf = buffer_of(a);
     if (!buf || !buf->data) {
       hasher.u64(0);
@@ -281,6 +286,7 @@ Walk walk_impl(const std::vector<mx::array>& outputs, std::string* trace) {
       // A view at the same address with the same shape but other strides
       // reads other elements, so the layout is part of the key too.
       hasher.u64(2);
+      w.leaf_addresses.back() = reinterpret_cast<std::uintptr_t>(base);
       hasher.u64(reinterpret_cast<std::uintptr_t>(base));
       hasher.u64(a.nbytes());
       hasher.u64(a.data_size());
@@ -472,6 +478,8 @@ std::shared_ptr<Graph> capture(
     throw;
   }
   graph->signature_ = walked.signature;
+  graph->leaf_addresses_ = walked.leaf_addresses;
+  graph->leaf_by_content_ = walked.leaf_by_content;
   graph->primitives_ = std::move(primitives);
 
   try {
@@ -541,6 +549,13 @@ std::string mismatch(const Graph& graph, const Walk& walked) {
   if (walked.signature != graph.signature_ ||
       walked.nodes.size() != graph.primitives_.size()) {
     return "signature";
+  }
+  // The captured kernels read their inputs at the addresses they were
+  // captured with. Compare those directly: the signature hashes them, but a
+  // 64-bit hash collision must not be able to launch a graph on other buffers.
+  if (walked.leaf_addresses != graph.leaf_addresses_ ||
+      walked.leaf_by_content != graph.leaf_by_content_) {
+    return "leaf address";
   }
   const mx::Primitive* last = nullptr;
   for (size_t i = 0; i < walked.nodes.size(); ++i) {

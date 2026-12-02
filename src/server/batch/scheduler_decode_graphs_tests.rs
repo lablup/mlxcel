@@ -660,8 +660,25 @@ fn a_structured_output_mask_runs_eagerly() {
 #[test]
 #[ignore = "needs a real checkpoint and the CUDA backend"]
 fn dense_caches_run_eagerly() {
+    let Some(path) = checkpoint() else {
+        return;
+    };
     let mut arm = Arm::new(DecodeGraphMode::ReplayAlways, 4);
     arm.backend = DecodeStorageBackend::Dense;
+    // A family with scheduler-owned sliding layers keeps them in the pool in
+    // test builds whatever the storage backend says (`cfg!(test)` forces
+    // paged sliding), so its rows are pool-backed and graph eligible. Only a
+    // model whose caches are truly dense can show the dense fallback.
+    if scheduler(&path, &arm).paged_sliding_family() {
+        // Not `skip_or_fail`: the model is present, the test does not apply.
+        eprintln!(
+            "SKIPPED dense_caches_run_eagerly: {} stores its sliding layers in the pool in test \
+             builds, so its rows are not dense; run the dense fallback on a plain-cache family \
+             such as Llama",
+            path.display()
+        );
+        return;
+    }
     runs_eagerly(arm, &plain);
 }
 

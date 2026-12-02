@@ -3084,6 +3084,8 @@ std::unique_ptr<MlxStepWalk> step_graph_walk(const MlxArray& output);
 rust::String step_graph_describe(const MlxArray& output);
 uint64_t step_graph_walk_signature(const MlxStepWalk& walk);
 size_t step_graph_walk_arrays(const MlxStepWalk& walk);
+// Overwrite a walk's signature (a test of the checks behind the signature).
+void step_graph_walk_set_signature(const MlxStepWalk& walk, uint64_t signature);
 std::unique_ptr<MlxStepGraph> step_graph_capture(
     const MlxArray& output,
     const MlxStepWalk& walk);
