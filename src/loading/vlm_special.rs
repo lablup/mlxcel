@@ -546,6 +546,33 @@ fn minicpmv4_6_text_weights(weights: &WeightMap) -> WeightMap {
     text_weights
 }
 
+/// mlx-vlm overlays processor_config.image_processor on preprocessor_config.
+fn minicpmv47_processor_config(model_path: &Path) -> Result<Value> {
+    let mut merged = serde_json::Map::new();
+    for name in ["preprocessor_config.json", "processor_config.json"] {
+        let path = model_path.join(name);
+        if !path.try_exists()? {
+            continue;
+        }
+        let value: Value = serde_json::from_reader(std::fs::File::open(path)?)
+            .map_err(|e| anyhow::anyhow!("Invalid MiniCPM-V 4.7 {name}: {e}"))?;
+        let obj = if name == "processor_config.json" {
+            let Some(image) = value.get("image_processor") else {
+                continue;
+            };
+            image
+        } else {
+            &value
+        };
+        merged.extend(
+            obj.as_object()
+                .ok_or_else(|| anyhow::anyhow!("Invalid image processor in {name}"))?
+                .clone(),
+        );
+    }
+    Ok(Value::Object(merged))
+}
+
 pub(crate) fn load_minicpmv4_6_vlm(model_path: &Path) -> Result<LoadedModel> {
     use vision::encoders::minicpmv4_6::{
         MiniCPMV46Config, MiniCPMV46VisionConfig, MiniCPMV46VisionModel,
@@ -556,7 +583,10 @@ pub(crate) fn load_minicpmv4_6_vlm(model_path: &Path) -> Result<LoadedModel> {
     let (_config_str, full_config) = read_sanitized_vlm_config(model_path)?;
 
     let is_ocr = super::is_minicpm_ocr(&full_config);
-    let family = if is_ocr {
+    let is_v47 = full_config["model_type"] == "minicpmv4_7";
+    let family = if is_v47 {
+        "MiniCPM-V 4.7"
+    } else if is_ocr {
         "MiniCPM-OCR"
     } else {
         "MiniCPM-V 4.6"
@@ -580,6 +610,28 @@ pub(crate) fn load_minicpmv4_6_vlm(model_path: &Path) -> Result<LoadedModel> {
     // guard was written to close for the other five Qwen3.5-family sites.
     text_config.validate_supported()?;
 
+    if is_v47 {
+        anyhow::ensure!(
+            matches!(
+                (text_config.model_type.as_str(), text_config.num_experts > 0),
+                ("qwen3_5_text", false) | ("qwen3_5_moe_text", true)
+            ),
+            "{family}: unsupported text_config.model_type {} with num_experts {}",
+            text_config.model_type,
+            text_config.num_experts
+        );
+        anyhow::ensure!(
+            full_config["mrope_mode"] == "canvas",
+            "{family} requires mrope_mode=canvas; got {}",
+            full_config["mrope_mode"]
+        );
+        anyhow::ensure!(
+            matches!(full_config["downsample_mode"].as_str(), Some("4x" | "16x")),
+            "{family} requires downsample_mode=4x or 16x; got {}",
+            full_config["downsample_mode"]
+        );
+    }
+
     let vision_config: MiniCPMV46VisionConfig = parse_required_vlm_subconfig(
         &full_config,
         "vision_config",
@@ -591,7 +643,9 @@ pub(crate) fn load_minicpmv4_6_vlm(model_path: &Path) -> Result<LoadedModel> {
 
     let preprocessor_path = model_path.join("preprocessor_config.json");
     let has_ocr_preprocessor = is_ocr && preprocessor_path.try_exists()?;
-    let processor_config = if has_ocr_preprocessor {
+    let processor_config = if is_v47 {
+        minicpmv47_processor_config(model_path)?
+    } else if has_ocr_preprocessor {
         serde_json::from_reader(std::fs::File::open(&preprocessor_path)?)
             .map_err(|e| anyhow::anyhow!("Invalid MiniCPM-OCR preprocessor_config.json: {e}"))?
     } else {
@@ -601,7 +655,7 @@ pub(crate) fn load_minicpmv4_6_vlm(model_path: &Path) -> Result<LoadedModel> {
 
     use vision::encoders::minicpmv4_6::DownsampleMode;
     use vision::minicpmv4_6_vl::MiniCPMVProcessor;
-    let ocr = if is_ocr {
+    let slicing_processor = if is_ocr || is_v47 {
         let mut processor: vision::processors::minicpm_ocr::MiniCPMOcrProcessor =
             serde_json::from_value(processor_config.clone()).map_err(|e| {
                 let source = if has_ocr_preprocessor {
@@ -618,7 +672,7 @@ pub(crate) fn load_minicpmv4_6_vlm(model_path: &Path) -> Result<LoadedModel> {
             tracing::warn!(
                 ?config_mode,
                 ?processor_mode,
-                "MiniCPM-OCR downsample_mode mismatch; using config.json for both the encoder and processor"
+                "MiniCPM downsample_mode mismatch; using config.json for both the encoder and processor"
             );
         }
         let mode = model_cfg
@@ -632,7 +686,7 @@ pub(crate) fn load_minicpmv4_6_vlm(model_path: &Path) -> Result<LoadedModel> {
                 && model_cfg.merge_kernel_size == [2, 2]
                 && model_cfg.merger_times == 1
                 && vision_config.window_kernel_size == [2, 2],
-            "MiniCPM-OCR processor and encoder geometry disagree"
+            "{family} processor and encoder geometry disagree"
         );
         processor.validate()?;
         Some(processor)
@@ -691,6 +745,20 @@ pub(crate) fn load_minicpmv4_6_vlm(model_path: &Path) -> Result<LoadedModel> {
 
     if is_ocr {
         text_model.preserve_norm_input_dtype();
+    }
+
+    if is_v47 {
+        let rope = &full_config["text_config"]["rope_parameters"];
+        let section: [i32; 3] = serde_json::from_value(rope["mrope_section"].clone())
+            .map_err(|e| anyhow::anyhow!("Invalid {family} mrope_section: {e}"))?;
+        let dims = text_config.rope_dims();
+        anyhow::ensure!(
+            section.iter().all(|&n| n >= 0)
+                && section.iter().map(|&n| i64::from(n)).sum::<i64>() * 2 == i64::from(dims),
+            "{family} mrope_section {section:?} must cover {dims} rotary dimensions"
+        );
+        let theta = rope["rope_theta"].as_f64().unwrap_or(10_000_000.) as f32;
+        text_model.set_mrope(section.to_vec(), theta, dims as usize);
     }
 
     // MiniCPMV46VisionModel::from_weights uses the remapped weight map with:
@@ -753,7 +821,34 @@ pub(crate) fn load_minicpmv4_6_vlm(model_path: &Path) -> Result<LoadedModel> {
     // Merger.  Compute that alignment from config instead of hardcoding 4 so
     // rectangular images still reserve the same number of text placeholders as
     // vision tokens emitted by the dynamic grid.
-    let processor = match ocr {
+    let processor = match slicing_processor {
+        Some(processor) if is_v47 => {
+            let token = |name: &str| -> Result<i32> {
+                full_config[name]
+                    .as_i64()
+                    .and_then(|v| i32::try_from(v).ok())
+                    .filter(|v| *v >= 0)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Invalid {family} token id {name}: {}", full_config[name])
+                    })
+            };
+            MiniCPMVProcessor::V47 {
+                processor,
+                markers: vision::minicpmv4_7_rope::CanvasMarkers {
+                    image_start_id: token("image_start_id")?,
+                    image_end_id: token("image_end_id")?,
+                    slice_start_id: token("slice_start_id")?,
+                    slice_end_id: token("slice_end_id")?,
+                    newline_id: token("newline_id")?,
+                },
+                image_token_id: token("image_token_id")?,
+                video_token_id: token("video_token_id")?,
+                merge_factor: model_cfg
+                    .downsample_mode
+                    .unwrap_or(DownsampleMode::X16)
+                    .merge_factor(),
+            }
+        }
         Some(processor) => MiniCPMVProcessor::Ocr(processor),
         None => MiniCPMVProcessor::V46(MiniCPMOProcessor::new_with_resize_multiples(
             patch_size,

@@ -107,3 +107,42 @@ fn minicpm_ocr_two_images_keep_their_own_spans() {
         vec![6, 5, 1, 9, 9, 2, 10, 1, 9, 9, 9, 2, 3, 9, 4, 7, 3, 9, 9, 4]
     );
 }
+
+#[test]
+fn minicpmv47_writes_configured_ids_and_returns_thumbnail_and_slice_bounds() {
+    let markers = CanvasMarkers {
+        image_start_id: 248078,
+        image_end_id: 248079,
+        slice_start_id: 248088,
+        slice_end_id: 248089,
+        newline_id: 198,
+    };
+    let pages = [
+        PageLayout {
+            grid: Some((1, 2)),
+            counts: vec![1, 2, 2],
+        },
+        PageLayout {
+            grid: None,
+            counts: vec![1],
+        },
+    ];
+    let result = prepare_v47(
+        "<|im_start|><image>x<image>./</image>",
+        &pages,
+        true,
+        248056,
+        markers,
+        &mut encode,
+    )
+    .unwrap();
+    assert_eq!(
+        result.tokens,
+        [
+            6, 5, 248078, 248056, 248079, 248088, 248056, 248056, 248089, 198, 248088, 248056,
+            248056, 248089, 8, 10, 248078, 248056, 248079
+        ]
+    );
+    assert_eq!(result.image_bounds, [(3, 4), (6, 8), (11, 13), (17, 18)]);
+    assert_eq!(result.image_slots, 2);
+}

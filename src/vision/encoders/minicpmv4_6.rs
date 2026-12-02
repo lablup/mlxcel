@@ -125,8 +125,20 @@ pub enum DownsampleMode {
     X16,
 }
 
+impl DownsampleMode {
+    /// Spatial stride per axis across both mergers.
+    pub(crate) fn merge_factor(self) -> usize {
+        match self {
+            Self::X4 => 2,
+            Self::X16 => 4,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct MiniCPMV46Config {
+    #[serde(default)]
+    model_type: String,
     pub downsample_mode: Option<DownsampleMode>,
     #[serde(default = "default_insert_layer_id")]
     pub insert_layer_id: usize,
@@ -134,6 +146,18 @@ pub struct MiniCPMV46Config {
     pub merge_kernel_size: [usize; 2],
     #[serde(default = "default_merger_times")]
     pub merger_times: usize,
+}
+
+impl MiniCPMV46Config {
+    // mlx-vlm 4.7 uses tanh for both mergers; 4.6 and OCR use the
+    // existing Hugging Face-compatible window/final activations (#2423).
+    fn merger_activations(&self) -> (GeluActivation, GeluActivation) {
+        if self.model_type == "minicpmv4_7" {
+            (GeluActivation::Tanh, GeluActivation::Tanh)
+        } else {
+            (GeluActivation::TanhF32Compiled, GeluActivation::Erf)
+        }
+    }
 }
 
 fn default_insert_layer_id() -> usize {
@@ -263,6 +287,7 @@ impl CrossAttention {
 // Python reference: minicpmv4_6.py → class VitMerger
 
 struct VitMerger {
+    activation: GeluActivation,
     pre_norm: LayerNorm,
     self_attn: CrossAttention,
     layer_norm1: LayerNorm,
@@ -324,6 +349,7 @@ impl VitMerger {
         Ok(Self {
             pre_norm,
             self_attn,
+            activation: GeluActivation::TanhF32Compiled,
             layer_norm1,
             linear_1,
             linear_2,
@@ -380,7 +406,7 @@ impl VitMerger {
         // Hugging Face hard-codes `gelu_pytorch_tanh` for this window merger
         // (and mlx-vlm uses `approx="precise"`, also tanh), independent of
         // `hidden_act` (#2423).
-        let merged = GeluActivation::TanhF32Compiled.apply(&merged);
+        let merged = self.activation.apply(&merged);
         let merged = self.linear_2.forward(&merged);
         let merged = mlxcel_core::add(&merged, &residual);
 
@@ -427,18 +453,16 @@ impl MergerBlock {
         })
     }
 
-    fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+    fn forward(&self, x: &MlxArray, activation: GeluActivation) -> UniquePtr<MlxArray> {
         let x = self.pre_norm.forward(x);
         let x = self.linear_1.forward(&x);
-        // Exact erf GELU, deliberately: Hugging Face's
-        // `MiniCPMV4_6DownsampleMLP` uses `nn.GELU()`. mlx-vlm's port uses
-        // `approx="precise"` (tanh) here, departing from the checkpoint (#2423).
-        let x = GeluActivation::Erf.apply(&x);
+        let x = activation.apply(&x);
         self.linear_2.forward(&x)
     }
 }
 
 pub struct MiniCPMV46Merger {
+    activation: GeluActivation,
     blocks: Vec<MergerBlock>,
     merge_h: usize,
     merge_w: usize,
@@ -472,6 +496,7 @@ impl MiniCPMV46Merger {
         // see minicpmv4_6.py:165,186.
         Ok(Self {
             blocks,
+            activation: GeluActivation::Erf,
             merge_h: merge_kernel_size[0],
             merge_w: merge_kernel_size[1],
         })
@@ -529,7 +554,7 @@ impl MiniCPMV46Merger {
             // Flatten → [num_out, merge_tokens * hidden]
             let h = mlxcel_core::reshape(&h, &[num_out, merge_tokens * inner_dim]);
 
-            hidden = block.forward(&h);
+            hidden = block.forward(&h, self.activation);
             cur_h = merged_h;
             cur_w = merged_w;
         }
@@ -551,10 +576,8 @@ pub struct MiniCPMV46VisionModel {
     /// Shared SigLIP-style ViT.  We keep it as a whole model but only invoke
     /// its layers individually so we can inject VitMerger mid-stack.
     encoder: MiniCPMOVisionModel,
-    vit_merger: VitMerger,
+    vit_merger: Option<(usize, VitMerger)>,
     pub merger: MiniCPMV46Merger,
-    /// Which encoder layer to insert VitMerger after (0-indexed).
-    insert_layer_id: Option<usize>,
     num_layers: usize,
 }
 
@@ -582,18 +605,25 @@ impl MiniCPMV46VisionModel {
         let encoder =
             MiniCPMOVisionModel::from_weights(weights, &base_cfg, prefix, group_size, bits)?;
 
-        let vit_merger = VitMerger::from_weights(
-            weights,
-            vit_merger_prefix,
-            vision_cfg.hidden_size,
-            vision_cfg.num_attention_heads,
-            vision_cfg.window_kernel_size,
-            vision_cfg.layer_norm_eps,
-            group_size,
-            bits,
-        )?;
+        let (window_activation, final_activation) = model_cfg.merger_activations();
+        let vit_merger = if let Some(index) = insert_layer_id {
+            let mut merger = VitMerger::from_weights(
+                weights,
+                vit_merger_prefix,
+                vision_cfg.hidden_size,
+                vision_cfg.num_attention_heads,
+                vision_cfg.window_kernel_size,
+                vision_cfg.layer_norm_eps,
+                group_size,
+                bits,
+            )?;
+            merger.activation = window_activation;
+            Some((index, merger))
+        } else {
+            None
+        };
 
-        let merger = MiniCPMV46Merger::from_weights(
+        let mut merger = MiniCPMV46Merger::from_weights(
             weights,
             merger_prefix,
             model_cfg.merger_times,
@@ -603,11 +633,12 @@ impl MiniCPMV46VisionModel {
             bits,
         )?;
 
+        merger.activation = final_activation;
+
         Ok(Self {
             encoder,
             vit_merger,
             merger,
-            insert_layer_id,
             num_layers: vision_cfg.num_hidden_layers,
         })
     }
@@ -615,8 +646,8 @@ impl MiniCPMV46VisionModel {
     /// Compute how many vision tokens the full MiniCPM-V 4.6 vision pipeline
     /// emits for a preprocessed patch grid.
     ///
-    /// Used by: MiniCPM-V 4.6 and MiniCPM-OCR prompt preparation to reserve
-    /// one image-pad token per feature under the active merger geometry.
+    /// Used by: MiniCPM-V 4.6, MiniCPM-V 4.7, and MiniCPM-OCR prompt preparation
+    /// to reserve one image-pad token per feature under the active merger geometry.
     pub fn output_token_count_for_spatial_shape(
         &self,
         spatial_shape: (i32, i32),
@@ -630,8 +661,8 @@ impl MiniCPMV46VisionModel {
 
         let grid_h = spatial_shape.0 as usize;
         let grid_w = spatial_shape.1 as usize;
-        let (group_h, group_w) = if self.insert_layer_id.is_some() {
-            (self.vit_merger.group_h, self.vit_merger.group_w)
+        let (group_h, group_w) = if let Some((_, merger)) = &self.vit_merger {
+            (merger.group_h, merger.group_w)
         } else {
             (1, 1)
         };
@@ -652,7 +683,8 @@ impl MiniCPMV46VisionModel {
 
     /// Run the vision forward pass on one crop.
     ///
-    /// Used by: MiniCPM-V 4.6 (one crop) and MiniCPM-OCR (source and slices).
+    /// Used by: MiniCPM-V 4.6 (one crop), MiniCPM-V 4.7 (thumbnail and slices),
+    /// and MiniCPM-OCR (source and slices).
     ///
     /// `pixel_values`: `[1, H, W, 3]` (HWC, 1-batch)
     /// `spatial_shape`: `(h_patches, w_patches)`
@@ -671,14 +703,16 @@ impl MiniCPMV46VisionModel {
         for layer_idx in 0..self.num_layers {
             hidden = self.encoder.forward_layer(&hidden, layer_idx);
 
-            if Some(layer_idx) == self.insert_layer_id {
+            if let Some((index, vit_merger)) = &self.vit_merger
+                && layer_idx == *index
+            {
                 // hidden shape is [1, seq_len, hidden_size]; strip batch dim.
                 let h_shape = mlxcel_core::array_shape(&hidden);
                 let seq_len = h_shape[1];
                 let hidden_sz = h_shape[2];
                 let flat = mlxcel_core::reshape(&hidden, &[seq_len, hidden_sz]);
 
-                let (merged, mh, mw) = self.vit_merger.forward(&flat, grid_h, grid_w);
+                let (merged, mh, mw) = vit_merger.forward(&flat, grid_h, grid_w);
                 grid_h = mh;
                 grid_w = mw;
                 // Restore batch dim.
