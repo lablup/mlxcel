@@ -37,6 +37,8 @@ make verify-webui-bundle
 
 Python 진입점은 정확한 Node/pnpm 버전을 확인하고 Vite 실행, 매니페스트 작성, 결과 검증을 수행합니다. 프런트엔드 소스나 빌드 입력을 바꾼 뒤 이 진입점(또는 `make webui`)을 실행하고 Rust 바이너리를 다시 빌드하면 결과가 임베드됩니다. `src/webui/assets/`에서 커밋할 파일은 없습니다. `pnpm --dir webui run build`는 하위 Vite 단계일 뿐 매니페스트를 갖춘 배포 번들을 완성하지 **않습니다**.
 
+출력 디렉터리는 rename으로만 교체됩니다. `make webui`와 `--verify`는 모두 인접한 스테이징 디렉터리(`src/webui/.assets-stage-*`, gitignore 대상)에서 빌드하고 검증한 뒤, 기존 `src/webui/assets/`를 옆으로 rename하고 스테이징 트리를 제자리로 rename한 다음 이전 트리를 삭제합니다. 따라서 검증 실패나 중단된 실행이 `build.rs`가 완성본으로 오해할 부분 트리를 `src/webui/assets/`에 남길 수 없습니다. 이 경로에는 이전 번들이 있거나 아무것도 없고(플레이스홀더가 임베드됨), 강제 종료된 실행이 스테이징 또는 `.assets-old-*` 디렉터리를 남길 수 있으며 다음 실행이 이를 삭제합니다.
+
 `python3 scripts/webui/build_bundle.py --check`는 Node 없이 기존 번들을 검사합니다. 필수 파일, 매니페스트의 해시와 크기, 현재 소스와 일치하는 소스 다이제스트, 라이선스 고지, 예산을 확인하며, `make serve-webui`는 이 결과로 다시 빌드할지 정합니다.
 
 `make verify-webui-bundle` 또는 `pnpm --dir webui run verify-generated`는 임시 디렉터리에서 두 번 새로 빌드해 바이트가 같은지 확인하고, 검증한 트리를 `src/webui/assets/`에 설치합니다. 각 빌드는 누락 파일, 오래된 매니페스트, 소스 맵, 로컬 경로, 활성 외부 출처, 크기 예산 초과를 거부합니다. 커밋된 플레이스홀더의 매니페스트가 오래돼도 실패하므로 플레이스홀더 파일을 고친 뒤에는 `python3 scripts/webui/build_bundle.py --write-placeholder-manifest`로 다시 생성하세요. 의존성을 설치하지는 않습니다. 특정 Python이 필요하면 `WEBUI_BUNDLE_PY=/path/to/python3`을 지정하세요.

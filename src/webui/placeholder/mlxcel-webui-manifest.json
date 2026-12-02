@@ -1,6 +1,6 @@
 {
   "budgets": {
-    "embedded_asset_bytes": 1175,
+    "embedded_asset_bytes": 1970,
     "embedded_asset_limit_bytes": 5242880,
     "initial_js_gzip_bytes": 0,
     "initial_js_gzip_limit_bytes": 393216,

@@ -1093,6 +1093,7 @@ verify-webui-rust: ## Run CPU-safe Rust WebUI/router contract tests only; does n
 verify-webui-helper-tests: ## Run pure-Python WebUI verifier helper tests; no server/browser/model launch (issue #1848)
 	@echo "$(CYAN)[verify] WebUI verifier helper unit tests...$(RESET)"
 	@$(WEBUI_EVIDENCE_PY) scripts/ci/check_webui_evidence.py --self-test
+	@$(WEBUI_BUNDLE_PY) scripts/webui/build_bundle_tests.py
 	@$(WEBUI_BUNDLE_PY) scripts/webui/verify_installed_artifact_tests.py
 	@$(WEBUI_BUNDLE_PY) scripts/webui/verify_generated_key_helper_tests.py
 	@$(WEBUI_BUNDLE_PY) scripts/webui/measure_startup_tests.py
