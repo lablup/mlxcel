@@ -527,6 +527,7 @@ fn sanitize_tied_embeddings_respects_explicit_untied_config() {
 
 #[test]
 fn load_and_sanitize_weights_selectively_keeps_gemma4_text_tensors() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dir = temp_model_dir("gemma4_selective");
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -633,6 +634,7 @@ fn load_and_sanitize_weights_selectively_keeps_gemma4_text_tensors() {
 /// explicit dense-affine rollback remains covered by a separate non-CUDA test.
 #[test]
 fn load_and_sanitize_weights_repacks_nvfp4_gemma4_checkpoint() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !backend_runs_native_nvfp4("load_and_sanitize_weights_repacks_nvfp4_gemma4_checkpoint") {
         return;
     }
@@ -736,6 +738,7 @@ fn load_and_sanitize_weights_repacks_nvfp4_gemma4_checkpoint() {
 /// dense-affine route for prefill-sensitive A/B comparisons.
 #[test]
 fn load_and_sanitize_weights_dense_repack_env_keeps_non_cuda_affine_rollback() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The dense target is keyed on the runtime backend (issue #1806): CUDA's
     // dense route targets native NVFP4, every other backend's targets affine.
     if mlxcel_core::hardware::gpu_backend_kind() == mlxcel_core::hardware::GpuBackendKind::Cuda {
@@ -761,6 +764,7 @@ fn load_and_sanitize_weights_dense_repack_env_keeps_non_cuda_affine_rollback() {
 /// which `load_and_sanitize_weights_repacks_nvfp4_gemma4_checkpoint` covers.
 #[test]
 fn load_and_sanitize_weights_converts_nvfp4_to_affine_by_default_where_not_native() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if backend_runs_native_nvfp4(
         "load_and_sanitize_weights_converts_nvfp4_to_affine_by_default_where_not_native",
     ) {
@@ -952,6 +956,7 @@ fn write_text_model_fixture(dir: &Path) {
 
 #[test]
 fn load_text_weights_with_none_transform_matches_legacy_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Bit-exactness (a) — when `transform = None` the consolidated
     // entry point must produce exactly the same `WeightMap` (same
     // keys, same dtypes, same shapes, byte-identical contents) as the
@@ -1039,6 +1044,7 @@ impl WeightTransform for CountingTransform {
 
 #[test]
 fn load_text_weights_invokes_transform_when_supplied() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Integration (b) — the optional hook must be invoked exactly
     // once per call when a transform is supplied. With a no-op
     // transform the produced `WeightMap` must match the `None` path
@@ -1149,6 +1155,7 @@ mod surgery_integration {
 
     #[test]
     fn empty_surgery_pipeline_is_bit_exact_with_none() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // Acceptance criterion (b) / (e) — wiring a `SurgeryPipeline`
         // through the consolidated loader with no registered ops must
         // produce the same `WeightMap` as `transform = None`. This
@@ -1192,6 +1199,7 @@ mod surgery_integration {
 
     #[test]
     fn surgery_pipeline_runs_registered_ops_during_load() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // Acceptance criterion (b) — a non-empty pipeline routed
         // through A1's hook must actually invoke each registered op.
         // We use a recording no-op so the resulting `WeightMap` is
@@ -1287,6 +1295,7 @@ mod surgery_integration {
 
     #[test]
     fn empty_yaml_config_pipeline_is_bit_exact_with_none() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // End-to-end YAML → SurgeryPipeline → load_text_weights(Some(&p))
         // for the empty-config case. Demonstrates the
         // acceptance criterion (e): when `operations: []`, the
@@ -1373,6 +1382,7 @@ operations:
 
     #[test]
     fn scale_op_mutates_weights_through_loader_end_to_end() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // A5 acceptance criterion (b): YAML scale config →
         // SurgeryPipeline → load_text_weights → mutated WeightMap.
         // The fixture has `model.layers.0.self_attn.q_proj.weight`
@@ -1704,6 +1714,7 @@ operations:
 
     #[test]
     fn prune_op_runs_through_load_text_weights() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // Acceptance criterion (b) — a concrete PruneOp
         // routed through the consolidated text-weight load path must
         // actually zero the right slice of the right tensor without
@@ -1772,6 +1783,7 @@ operations:
 
     #[test]
     fn prune_op_via_yaml_runs_through_load_text_weights() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // Same as above, but routed through the YAML factory. This
         // proves the YAML -> SurgeryPipeline -> SurgeryOp::apply path
         // works end-to-end (the path A4's CLI will use).
@@ -1806,6 +1818,7 @@ operations:
 
     #[test]
     fn replace_yaml_swaps_targeted_tensor_through_load_text_weights() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // acceptance criterion (b) — the real ReplaceOp,
         // built from YAML, replaces the targeted base tensor with
         // the donor's content when invoked through A1's
@@ -1981,6 +1994,7 @@ fn write_modelopt_moe_fixture(dir: &Path, hf_quant_config: bool) -> Vec<Vec<u8>>
 /// sidecar, which the family stacking then turns into `inv_global_scale`.
 #[test]
 fn load_text_weights_repacks_modelopt_nvfp4_for_non_gemma_families() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !backend_runs_native_nvfp4("load_text_weights_repacks_modelopt_nvfp4_for_non_gemma_families")
     {
         return;
@@ -2100,6 +2114,7 @@ fn write_modelopt_linear_fixture(dir: &Path, quant_algo: &str) {
 /// the repacked plane has to load as `nvfp4` all the same.
 #[test]
 fn a_w4a16_nvfp4_checkpoint_is_repacked_and_loads_as_nvfp4() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !backend_runs_native_nvfp4("a_w4a16_nvfp4_checkpoint_is_repacked_and_loads_as_nvfp4") {
         return;
     }
@@ -2242,6 +2257,7 @@ fn write_compressed_tensors_linear_fixture(
 /// to the same bytes as its ModelOpt twin.
 #[test]
 fn a_compressed_tensors_nvfp4_checkpoint_loads_as_its_modelopt_twin() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !backend_runs_native_nvfp4(
         "a_compressed_tensors_nvfp4_checkpoint_loads_as_its_modelopt_twin",
     ) {
@@ -2449,6 +2465,7 @@ fn load_text_weights_resolves_flagged_native_global_scales() {
 // from them has to apply that scale for each projection.
 #[test]
 fn a_disk_loaded_gemma3_mlp_preserves_modelopt_tensor_scales() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !backend_runs_native_nvfp4("a_disk_loaded_gemma3_mlp_preserves_modelopt_tensor_scales") {
         return;
     }
@@ -2631,8 +2648,8 @@ fn repacked_nvfp4_triplet(
 /// auxiliary keys are gone on both routes.
 #[test]
 fn nvfp4_device_transcode_matches_the_host_transcode_byte_for_byte() {
-    let _env = env_lock();
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _env = env_lock();
     // 16 rows of 256 elements: 16 blocks a row, so the 256 scale bytes cover
     // every E4M3 code. 0xFF (negative NaN) is the one code the host round
     // trip rewrites, to the canonical NaN 0x7F; it is checked on its own.
@@ -2690,8 +2707,8 @@ fn nvfp4_device_transcode_matches_the_host_transcode_byte_for_byte() {
 /// host transcode).
 #[test]
 fn nvfp4_device_transcode_is_taken_for_uint8_scales_and_declined_for_f16() {
-    let _env = env_lock();
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _env = env_lock();
     let weight = mlxcel_core::from_bytes(&[0x21u8; 16 * 8], &[16, 8], dtype::UINT8);
     let scale2 = mlxcel_core::from_slice_f32(&[0.37], &[]);
     let uint8_scales = mlxcel_core::from_bytes(&[0x40u8; 16], &[16, 1], dtype::UINT8);
@@ -2711,8 +2728,8 @@ fn nvfp4_device_transcode_is_taken_for_uint8_scales_and_declined_for_f16() {
 /// block short) is not taken by the device route.
 #[test]
 fn nvfp4_device_transcode_declines_a_scale_plane_of_the_wrong_shape() {
-    let _env = env_lock();
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _env = env_lock();
     let mut weights = WeightMap::new();
     weights.insert(
         "layer.weight".to_string(),

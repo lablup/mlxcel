@@ -128,7 +128,7 @@ fn kill_switch_parses_off_values() {
 
 #[test]
 fn short_convolution_matches_the_ops_path_bitwise() {
-    let _lock = lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !metal() {
         return;
     }
@@ -221,7 +221,7 @@ fn short_convolution_gate_refuses_outside_its_shapes() {
 /// each agrees bitwise.
 #[test]
 fn short_convolution_history_rewinds_like_the_ops_path() {
-    let _lock = lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !metal() {
         return;
     }
@@ -334,7 +334,7 @@ fn heads_ops(h: &Heads) -> [UniquePtr<MlxArray>; 4] {
 
 #[test]
 fn head_preparation_matches_the_ops_path_bitwise() {
-    let _lock = lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !metal() {
         return;
     }
@@ -355,7 +355,7 @@ fn head_preparation_matches_the_ops_path_bitwise() {
 
 #[test]
 fn head_preparation_propagates_a_nan_like_the_ops_path() {
-    let _lock = lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !metal() {
         return;
     }

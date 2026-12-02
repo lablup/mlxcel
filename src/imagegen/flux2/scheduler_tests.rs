@@ -53,6 +53,7 @@ fn mu_branches_at_4300_tokens() {
 
 #[test]
 fn step_casts_dt_and_noise_to_the_latent_dtype() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let s = Flux2Scheduler::new(1024, 4).unwrap();
     let latents = mlxcel_core::astype(
         &mlxcel_core::full_f32(&[1, 2, 2], 1.0, mlxcel_core::dtype::FLOAT32),

@@ -155,6 +155,7 @@ fn assert_same_snapshot(got: &ModelStateSnapshot, want: &ModelStateSnapshot, wha
 
 #[test]
 fn a_windowed_snapshot_is_what_the_model_owned_encoder_writes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Unwrapped (3 of 4 window rows), exactly full, and wrapped by decode
     // writes: the generic path must produce the tensors the per-family code
     // on main produced, name for name, shape for shape and byte for byte.
@@ -220,6 +221,7 @@ fn live_rows(layer: &LayerState, rows: i32) -> (Vec<u8>, Vec<u8>) {
 
 #[test]
 fn a_windowed_round_trip_restores_every_layer() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for (prefill, decode) in [(3, 0), (3, 6), (9, 2)] {
         let policy = windowed_policy();
         let (state, len) = filled_windowed(prefill, decode);
@@ -242,6 +244,7 @@ fn a_windowed_round_trip_restores_every_layer() {
 
 #[test]
 fn truncation_follows_the_sliding_ring() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let policy = windowed_policy();
     // Unwrapped: any shorter prefix is reachable, and the cut state is the
     // state of a prefill that stopped there.
@@ -326,6 +329,7 @@ fn a_mismatched_restore_is_a_named_error() {
 
 #[test]
 fn a_ring_checkpoint_exists_once_a_ring_has_wrapped() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let policy = windowed_policy();
     let (unwrapped, len) = filled_windowed(3, 0);
     let snapshot = policy.snapshot(&unwrapped, len).unwrap().unwrap();
@@ -400,6 +404,7 @@ fn filled_hybrid(tokens: i32) -> Vec<LayerState> {
 
 #[test]
 fn a_hybrid_snapshot_is_what_the_model_owned_encoder_writes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tokens = 5;
     let state = filled_hybrid(tokens);
     let policy = StatePolicy::new(QWEN35, hybrid_kinds());
@@ -439,6 +444,7 @@ fn a_hybrid_snapshot_is_what_the_model_owned_encoder_writes() {
 
 #[test]
 fn a_hybrid_restores_whole_and_from_a_checkpoint_but_never_truncates() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let policy = StatePolicy::new(QWEN35, hybrid_kinds());
     let boundary_state = filled_hybrid(3);
     let boundary = policy.snapshot(&boundary_state, 3).unwrap().unwrap();
@@ -596,6 +602,7 @@ fn a_buffered_rotating_ring_refuses_snapshot_donation() {
 
 #[test]
 fn chunked_snapshot_matches_llama4_encoder_and_gates_truncation_on_front_trim() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use crate::models::llama4::Llama4Cache;
     use mlxcel_core::layers::ChunkedKVCache;
 
@@ -706,6 +713,7 @@ fn chunked_snapshot_matches_llama4_encoder_and_gates_truncation_on_front_trim() 
 
 #[test]
 fn a_bailing_moe_linear_snapshot_matches_the_model_owned_encoder() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use crate::models::bailing_moe_linear::{
         BAILING_MOE_LINEAR_LAYER_STATE_SNAPSHOT, BailingLinearCache, LinearAttentionCache,
     };
@@ -752,6 +760,7 @@ fn a_bailing_moe_linear_snapshot_matches_the_model_owned_encoder() {
 
 #[test]
 fn a_qwen3_next_snapshot_matches_the_model_owned_encoder() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use crate::models::qwen3_next::QWEN3_NEXT_LAYER_STATE_SNAPSHOT;
     let tokens = 5;
     let state = filled_hybrid(tokens);
@@ -873,6 +882,7 @@ fn kimi_linear_and_kimi_k3_snapshots_and_checkpoints_round_trip() {
 
 #[test]
 fn falcon_h1_snapshot_matches_legacy_encoder_and_pins_names() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use crate::models::falcon_h1::{FALCON_H1_LAYER_STATE_SNAPSHOT, FalconH1LayerCache};
     use crate::models::mamba2::Mamba2Cache;
 
@@ -944,6 +954,7 @@ fn falcon_h1_snapshot_matches_legacy_encoder_and_pins_names() {
 
 #[test]
 fn granitemoehybrid_and_plamo2_snapshots_match_legacy_encoders_and_pin_names() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use crate::models::granitemoehybrid::GraniteMoeHybridLayerCache;
     use crate::models::mamba2::Mamba2Cache;
     use crate::models::plamo2::{PLAMO2_LAYER_STATE_SNAPSHOT, Plamo2LayerCache};
@@ -1038,6 +1049,7 @@ fn granitemoehybrid_and_plamo2_snapshots_match_legacy_encoders_and_pin_names() {
 
 #[test]
 fn nemotron_h_snapshot_skips_empty_blocks_and_pins_names() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tokens = 4;
     let spec = LayerStateSnapshotSpec {
         family: "nemotron_h",
@@ -1103,6 +1115,7 @@ fn nemotron_h_snapshot_skips_empty_blocks_and_pins_names() {
 
 #[test]
 fn inkling_live_window_and_recurrent_snapshot_round_trips_and_pins_names() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tokens = 6;
     let spec = LayerStateSnapshotSpec {
         family: "inkling",
@@ -1317,6 +1330,7 @@ fn composite_hybrid_snapshot_pins_names_and_checkpoints() {
 
 #[test]
 fn composite_duplicate_parts_disambiguate_with_part_subprefix() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let kinds = vec![LayerStateKind::composite([
         LayerStateKind::Recurrent,
         LayerStateKind::Recurrent,

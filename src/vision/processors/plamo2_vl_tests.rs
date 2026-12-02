@@ -88,6 +88,7 @@ fn context_budget_caps_total_tiles() {
 
 #[test]
 fn pixel_values_shape_and_normalization() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let p = processor();
     let (pixels, counts) = p.preprocess_with_tiles(&[solid(512, 512, 128)]).unwrap();
     assert_eq!(counts, vec![1]);

@@ -286,6 +286,7 @@ fn assert_bitwise_equal(got: &MlxArray, want: &MlxArray, what: &str) {
 /// before a full-attention layer.
 #[test]
 fn two_stage_split_matches_dense_prefill_and_decode_bitwise() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = args();
     let weights = weights();
     let dense = Gemma4Model::from_weights(&weights, &args).expect("fixture model must load");
@@ -321,6 +322,7 @@ fn two_stage_split_matches_dense_prefill_and_decode_bitwise() {
 /// the shared mask decision in both models.
 #[test]
 fn two_stage_split_matches_dense_over_window_prefill_bitwise() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = args();
     let weights = weights();
     let dense = Gemma4Model::from_weights(&weights, &args).expect("fixture model must load");
@@ -345,6 +347,7 @@ fn two_stage_split_matches_dense_over_window_prefill_bitwise() {
 /// sliding window, and must match the dense forward bit for bit.
 #[test]
 fn two_stage_split_matches_dense_continuation_prefill_bitwise() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = args();
     let weights = weights();
     let dense = Gemma4Model::from_weights(&weights, &args).expect("fixture model must load");
@@ -407,6 +410,7 @@ fn text_prefill_masks_without_sliding_layer_builds_no_mask() {
 /// over-window prefill.
 #[test]
 fn three_stage_split_with_full_attention_middle_stage_matches_dense_bitwise() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = args();
     let weights = weights();
     let dense = Gemma4Model::from_weights(&weights, &args).expect("fixture model must load");
@@ -449,6 +453,7 @@ fn three_stage_split_with_full_attention_middle_stage_matches_dense_bitwise() {
 /// must match the dense model bit for bit in both models (#2694, item 7).
 #[test]
 fn two_stage_split_matches_dense_after_front_trim_bitwise() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     const PREFILL: usize = 12;
     const TRIM: i32 = 4;
     let args = args();

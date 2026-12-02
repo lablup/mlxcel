@@ -226,6 +226,7 @@ fn tensor(shape: &[i32], offset: f32) -> UniquePtr<MlxArray> {
 /// unquantized tensor untouched.
 #[test]
 fn sanitize_splits_the_fused_gate_up_with_its_sidecars_and_keeps_the_router_dense() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (experts, inter, hidden) = (2, 3, 4);
     let mut weights = WeightMap::new();
     weights.insert(
@@ -341,6 +342,7 @@ fn sanitize_leaves_an_already_split_layout_untouched() {
 /// fixture, and the post-mixer hidden is refused as the head's input.
 #[test]
 fn drafter_matches_upstream_fusion_forward_and_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("mtp");
     let (mut drafter, target) = bound_drafter(&fixture);
     let tokens = ints(&fixture["tokens"]);
@@ -608,6 +610,7 @@ fn draft_logits(drafter: &mut Qwen4ExpMtpDraftModel, fixture: &Value) -> (Vec<f3
 /// to upstream's, and the same block size.
 #[test]
 fn embedded_head_and_split_directory_produce_identical_draft_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("mtp");
     let target_dir = tempfile::tempdir().unwrap();
     let split_dir = tempfile::tempdir().unwrap();
@@ -642,6 +645,7 @@ fn embedded_head_and_split_directory_produce_identical_draft_logits() {
 /// binary-side factory auto-detects the head with no `--draft-kind`.
 #[test]
 fn embedded_head_loads_without_opening_the_target_shards() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("mtp");
     let dir = tempfile::tempdir().unwrap();
     write_target_checkpoint(dir.path(), &fixture, true);
@@ -712,6 +716,7 @@ fn from_target_json_strips_the_mtp_overrides_and_sets_block_size_4() {
 /// same way rather than building an empty head.
 #[test]
 fn a_target_without_the_head_is_refused_as_no_embedded_mtp_head() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("mtp");
     let dir = tempfile::tempdir().unwrap();
     write_target_checkpoint(dir.path(), &fixture, false);
@@ -739,6 +744,7 @@ fn a_target_without_the_head_is_refused_as_no_embedded_mtp_head() {
 /// The embedded head keeps the split drafter's `hc_count` guard.
 #[test]
 fn embedded_head_refuses_a_target_with_a_different_hc_count() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("mtp");
     let dir = tempfile::tempdir().unwrap();
     write_target_checkpoint(dir.path(), &fixture, true);

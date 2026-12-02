@@ -90,6 +90,7 @@ fn tiny_pixels(
 
 #[test]
 fn image_features_land_only_on_the_named_positions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = build_model();
     let hidden = 8usize;
     let seq_len = 6i32;
@@ -121,6 +122,7 @@ fn image_features_land_only_on_the_named_positions() {
 
 #[test]
 fn the_scatter_adds_the_connector_output_to_the_placeholder_embedding() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Upstream adds `embed(<im_patch>)` to every feature and then assigns; that
     // equals adding the feature onto the placeholder row, which is what this
     // path does. Pin the arithmetic so a future switch to a masked overwrite
@@ -154,6 +156,7 @@ fn the_scatter_adds_the_connector_output_to_the_placeholder_embedding() {
 
 #[test]
 fn negative_and_out_of_range_targets_are_skipped() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = build_model();
     let ids = mlxcel_core::from_slice_i32(&[1, 2, 3], &[1, 3]);
     let (pixels, masks) = tiny_pixels(2);
@@ -206,6 +209,7 @@ fn structural_image_tokens_are_suppressed_from_the_output() {
 /// `0.0 * x`, so the GEMM only ever reproduced the selected row.
 #[test]
 fn the_sparse_scatter_is_bit_identical_to_the_dense_one_hot_matmul() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let seq_len = 37i32;
     let h_dim = 24i32;
     let targets: Vec<i32> = vec![0, 5, 6, 7, 19, 20, 36, 2];
@@ -278,6 +282,7 @@ fn the_sparse_scatter_is_bit_identical_to_the_dense_one_hot_matmul() {
 /// out-of-bounds device read rather than an error.
 #[test]
 fn feature_rows_past_the_connector_output_are_skipped() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = build_model();
     let ids = mlxcel_core::from_slice_i32(&[1, 2, 3], &[1, 3]);
     // One crop pools to exactly one feature row, so rows 1..4 do not exist.

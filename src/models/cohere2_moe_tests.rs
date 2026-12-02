@@ -280,6 +280,7 @@ fn selected_index_set(topk_indices: &mlxcel_core::MlxArray) -> Vec<i32> {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn sigmoid_gate_gathers_activated_scores_not_a_fresh_softmax() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard().lock().unwrap();
     let logits = mlxcel_core::from_slice_f32(&LOGITS, &[1, 4]);
     // sigmoid gate, no renorm.
@@ -318,6 +319,7 @@ fn sigmoid_gate_gathers_activated_scores_not_a_fresh_softmax() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn softmax_gate_gathers_full_softmax_probs() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard().lock().unwrap();
     let logits = mlxcel_core::from_slice_f32(&LOGITS, &[1, 4]);
     // softmax gate, no renorm.
@@ -351,6 +353,7 @@ fn softmax_gate_gathers_full_softmax_probs() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn norm_topk_prob_renormalizes_gathered_scores() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard().lock().unwrap();
     let logits = mlxcel_core::from_slice_f32(&LOGITS, &[1, 4]);
     // sigmoid gate WITH renorm.
@@ -381,6 +384,7 @@ fn norm_topk_prob_renormalizes_gathered_scores() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn norm_topk_prob_clamp_avoids_nan_when_all_scores_underflow() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard().lock().unwrap();
     // Logits so negative that sigmoid underflows to exactly 0 in f32 (e^100
     // overflows). The two largest (experts 0, 1) are both -100, so the gathered
@@ -404,6 +408,7 @@ fn norm_topk_prob_clamp_avoids_nan_when_all_scores_underflow() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn shared_expert_average_halves_the_sum_but_sum_does_not() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard().lock().unwrap();
     let routed = mlxcel_core::from_slice_f32(&[2.0, 4.0], &[1, 2]);
     let shared = mlxcel_core::from_slice_f32(&[4.0, 6.0], &[1, 2]);
@@ -590,6 +595,7 @@ fn tiny_model_builds_with_expected_layer_topology() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn tiny_model_forward_is_finite_and_prefill_matches_decode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard().lock().unwrap();
     use mlxcel_core::generate::LanguageModel;
 
@@ -705,6 +711,7 @@ fn cohere2_moe_last_row_logits_match_the_full_forward() {
 
 #[test]
 fn maskless_padded_prefill_matches_masked_past_the_sliding_window() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use crate::models::padded_prefill_parity_tests::{assert_arms_agree, prompt, standard_arm};
     use mlxcel_core::generate::LanguageModel;
     let _guard = crate::models::padded_prefill_parity_tests::guard();

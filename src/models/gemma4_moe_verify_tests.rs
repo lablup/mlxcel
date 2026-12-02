@@ -114,6 +114,7 @@ fn differing_rows(out: &MlxArray, chain: &[Vec<u8>]) -> Vec<usize> {
 
 #[test]
 fn verify_block_experts_match_single_token_decode_on_metal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !mlxcel_core::metal_is_available() {
         return;
     }
@@ -140,6 +141,7 @@ fn verify_block_experts_match_single_token_decode_on_metal() {
 /// the single-token kernel's result.
 #[test]
 fn block_wide_experts_differ_from_single_token_decode_on_metal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !mlxcel_core::metal_is_available() {
         return;
     }
@@ -161,6 +163,7 @@ fn block_wide_experts_differ_from_single_token_decode_on_metal() {
 /// A batch of sequences is not a verify block: it keeps the block product.
 #[test]
 fn a_batch_keeps_the_block_wide_product() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let experts = experts();
     let (x, indices, weights) = block(4);
     let as_batch = |a: &MlxArray, last: i32| mlxcel_core::reshape(a, &[2, 2, last]);

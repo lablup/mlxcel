@@ -186,6 +186,7 @@ fn verdict_text(verdict: &BlockChainExactness) -> String {
 #[test]
 #[ignore = "needs a real checkpoint and the GPU lock"]
 fn survey_block_vs_chain() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Ok(path) = std::env::var("EXACTNESS_SURVEY_MODEL") else {
         eprintln!("skipping: EXACTNESS_SURVEY_MODEL is not set");
         return;

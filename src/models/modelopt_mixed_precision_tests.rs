@@ -99,6 +99,7 @@ fn byte_values(a: &mlxcel_core::MlxArray) -> Vec<u8> {
 
 #[test]
 fn mxfp8_layer_is_viewed_as_mlx_mxfp8_without_changing_a_byte() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (rows, cols) = (3i32, 64i32);
     let codes: Vec<u8> = (0..rows * cols).map(|i| (i * 37 % 251) as u8).collect();
     let scales: Vec<u8> = (0..rows * cols / 32).map(|i| 120 + i as u8).collect();

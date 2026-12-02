@@ -117,6 +117,7 @@ fn snapshot_of(cache: &KVCache, tokens: i32) -> ModelStateSnapshot {
 
 #[test]
 fn a_restored_cache_holds_every_buffer_of_the_source_byte_for_byte() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in ALL_STANDARD {
         // One token, a turbo block edge, an ordinary length, and both sides
         // of a buffer growth step.
@@ -134,6 +135,7 @@ fn a_restored_cache_holds_every_buffer_of_the_source_byte_for_byte() {
 
 #[test]
 fn a_truncated_restore_holds_the_cold_prefix_byte_for_byte() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in ALL_STANDARD {
         for (stored, target) in [
             (37, 36),
@@ -248,6 +250,7 @@ fn a_quantized_snapshot_missing_a_scalar_is_refused_whole() {
 /// decode under.
 #[test]
 fn a_restored_cache_carries_the_seed_its_rows_were_packed_with() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in [KVCacheMode::Turbo4Asym, KVCacheMode::Turbo4] {
         let mut source = KVCache::new_with_mode_and_seed(mode, 0x0BAD_5EED);
         let _ = source.update_and_fetch(keys(0, 37), values(0, 37));
@@ -275,6 +278,7 @@ fn a_restored_cache_carries_the_seed_its_rows_were_packed_with() {
 /// either takes and far below what reading 32k rows back to the host would.
 #[test]
 fn snapshot_and_restore_do_not_scale_with_the_cache_length() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in [
         KVCacheMode::Int8,
         KVCacheMode::Turbo4Asym,
@@ -346,6 +350,7 @@ fn assert_same_ring(restored: &RotatingKVCache, source: &RotatingKVCache, what: 
 
 #[test]
 fn a_restored_ring_holds_every_buffer_of_the_source_byte_for_byte() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in [
         KVCacheMode::Fp16,
         KVCacheMode::Int8,
@@ -397,6 +402,7 @@ fn a_turbo4_asym_ring_stores_exactly_these_tensors() {
 /// buffer; the comparison is over the live rows.
 #[test]
 fn a_truncated_ring_holds_the_cold_prefix_byte_for_byte() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in [KVCacheMode::Int8, KVCacheMode::Turbo4Asym] {
         for target in [33, 32, 25, 1] {
             let source = stepped_ring(mode, 40);

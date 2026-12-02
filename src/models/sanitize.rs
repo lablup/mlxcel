@@ -3528,6 +3528,7 @@ mod tests {
 
     #[test]
     fn conversion_route_converts_a_modelopt_triplet_to_affine() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let prefix = "model.layers.0.mlp.up_proj";
         let mut weights = modelopt_triplet(prefix, &[1.0], true);
         repack_nvfp4_weights_with_route(&mut weights, None, &conversion_route()).unwrap();
@@ -3548,6 +3549,7 @@ mod tests {
 
     #[test]
     fn conversion_route_fails_the_load_for_an_unconvertible_layer() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let prefix = "model.layers.1.mlp.down_proj";
         let mut bad_scale2 = modelopt_triplet(prefix, &[1.0, 1.0], true);
         let err = repack_nvfp4_weights_with_route(&mut bad_scale2, None, &conversion_route())
@@ -3859,6 +3861,7 @@ mod tests {
     /// block-scale plus one FP4 rounding step. Documents that tolerance.
     #[test]
     fn nvfp4_direct_transcode_is_exact_and_bounds_dense_drift() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let out_dim = 2usize;
         let in_dim = 16usize; // one group_size=16 block per row
         let packed_dim = in_dim / 2; // 8 U8 bytes per row

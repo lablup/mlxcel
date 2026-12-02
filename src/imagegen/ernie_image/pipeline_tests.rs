@@ -34,6 +34,7 @@ fn text_batches_pad_with_zeros_and_keep_lengths() {
 
 #[test]
 fn initial_noise_is_a_direct_bf16_draw_from_the_seed_key() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let noise = initial_noise(42, 128, 64, 32);
     assert_eq!(mlxcel_core::array_shape(&noise), [1, 128, 2, 4]);
     assert_eq!(mlxcel_core::array_dtype(&noise), dtype::BFLOAT16);

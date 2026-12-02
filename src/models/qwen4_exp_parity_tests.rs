@@ -173,6 +173,7 @@ fn text_rope<'a>(mrope: &'a InterleavedMRoPE, batch: i32, start: i32, len: i32) 
 
 #[test]
 fn zero_centered_and_grouped_rms_norm_match_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("norms");
     let weights = weights(&fixture);
     let x = hashed_input(&fixture["input"]);
@@ -189,6 +190,7 @@ fn zero_centered_and_grouped_rms_norm_match_upstream() {
 
 #[test]
 fn gated_delta_net_matches_upstream_across_a_split_prefill() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("gated_delta");
     let config = config(&fixture, None);
     let gdn = Qwen4ExpGatedDeltaNet::from_weights(&weights(&fixture), &config, "gdn").unwrap();
@@ -221,6 +223,7 @@ fn gated_delta_net_matches_upstream_across_a_split_prefill() {
 /// Qwen3.5's fused normalization, mathematically the same function, does not.
 #[test]
 fn qk_normalization_matches_upstream_where_qwen35_normalization_does_not() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("gated_delta");
     let spec = &fixture["normalization"];
     let shape = shape_of(&spec["shape"]);
@@ -250,6 +253,7 @@ fn qk_normalization_matches_upstream_where_qwen35_normalization_does_not() {
 
 #[test]
 fn gated_residual_matches_upstream_for_one_layer() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("hyper_connection");
     let config = config(&fixture, None);
     let weights = weights(&fixture);
@@ -317,6 +321,7 @@ fn released_checkpoint_ngram_hash_matches_upstream() {
 
 #[test]
 fn ple_layer_matches_upstream_and_split_prefill_equals_one_shot() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("ple");
     let config = config(&fixture, None);
     let layer = PleLayer::from_weights(&weights(&fixture), &config, "ple", 0).unwrap();
@@ -382,6 +387,7 @@ fn run_indexer(
 
 #[test]
 fn qsa_selects_the_upstream_blocks_on_a_4096_token_sequence() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("qsa");
     let config = config(&fixture, Some(&fixture["config_overrides"]));
     let indexer = QsaIndexer::from_weights(&weights(&fixture), &config, "indexer").unwrap();
@@ -410,6 +416,7 @@ fn qsa_selects_the_upstream_blocks_on_a_4096_token_sequence() {
 
 #[test]
 fn qsa_attends_densely_until_the_budget_is_exceeded() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("qsa");
     let config = config(&fixture, Some(&fixture["config_overrides"]));
     let indexer = QsaIndexer::from_weights(&weights(&fixture), &config, "indexer").unwrap();
@@ -447,6 +454,7 @@ fn qsa_attends_densely_until_the_budget_is_exceeded() {
 
 #[test]
 fn tiny_model_matches_upstream_logits_for_prefill_and_eight_decode_steps() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("model");
     let model = tiny_model(&fixture);
 
@@ -491,6 +499,7 @@ pub(crate) fn prompt_ids(fixture: &Value) -> UniquePtr<MlxArray> {
 /// prompt before and after the index budget is first exceeded.
 #[test]
 fn tiny_model_chunked_prefill_matches_upstream_one_shot_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("model");
     let model = tiny_model(&fixture);
     let ids = prompt_ids(&fixture);
@@ -508,6 +517,7 @@ fn tiny_model_chunked_prefill_matches_upstream_one_shot_logits() {
 /// logits, and text positions resolved per call.
 #[test]
 fn language_model_trait_path_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("model");
     let model = crate::models::pooled_model::Pooled::new(tiny_model(&fixture));
     let ids = prompt_ids(&fixture);
@@ -548,6 +558,7 @@ fn language_model_trait_path_matches_upstream() {
 /// Plain text positions stored this way must give the text logits.
 #[test]
 fn stored_mrope_positions_drive_prefill_and_decode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("model");
     let model = tiny_model(&fixture);
     let ids = prompt_ids(&fixture);
@@ -662,6 +673,7 @@ pub(crate) fn quantized_tiny_model(fixture: &Value) -> Qwen4ExpModel {
 
 #[test]
 fn mixed_width_quantization_loads_each_module_at_its_declared_width() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("model");
     let (quantized, dequantized, quantization) = mixed_width_quantized_weights(&fixture);
 
@@ -715,6 +727,7 @@ fn mixed_width_quantization_loads_each_module_at_its_declared_width() {
 /// positions, for prefill and while decoding.
 #[test]
 fn tiny_vlm_matches_upstream_on_an_image_prompt() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use crate::vision::encoders::qwen3_vl::{Qwen3VLVisionConfig, Qwen3VLVisionEncoder};
     use crate::vision::processors::qwen2_vl::Qwen2VLProcessor;
 
@@ -784,6 +797,7 @@ fn tiny_vlm_matches_upstream_on_an_image_prompt() {
 /// Anonymous batch rows must retain separate histories across prefill and decode.
 #[test]
 fn anonymous_batch_matches_independent_sequences() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("model");
     let batched = tiny_model(&fixture);
     let singles = [tiny_model(&fixture), tiny_model(&fixture)];
@@ -821,6 +835,7 @@ fn anonymous_batch_matches_independent_sequences() {
 #[test]
 #[cfg(all(target_os = "macos", feature = "metal"))]
 fn hyper_stream_mean_preserves_bfloat16_reference_rounding() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // mlx-vlm abd3b2d7: mx.mean(x, axis=-2), with bf16 x shaped [1, 1, 4, 1].
     // These stream values occur in the real OptiQ checkpoint. Promoting the
     // reduction to float32 changes 18.625 to 18.5 before the next projection.
@@ -833,6 +848,7 @@ fn hyper_stream_mean_preserves_bfloat16_reference_rounding() {
 
 #[test]
 fn quantized_gate_prefill_matches_independent_decode_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::layers::UnifiedLinear;
     let dense = mlxcel_core::astype(&hashed("gate.weight", &[4, 256], 0.1, 0.0), dtype::BFLOAT16);
     let packed = mlxcel_core::quantize_weights(&dense, 32, 8);
@@ -872,6 +888,7 @@ fn quantized_gate_prefill_matches_independent_decode_rows() {
 
 #[test]
 fn bf16_delta_preserves_float32_state_across_prefill_chunks() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use crate::models::gated_delta::gated_delta_update_precise;
     let input =
         |name| mlxcel_core::astype(&hashed(name, &[1, 5, 1, 128], 0.1, 0.0), dtype::BFLOAT16);
@@ -924,6 +941,7 @@ fn bf16_delta_preserves_float32_state_across_prefill_chunks() {
 #[test]
 #[cfg(all(target_os = "macos", feature = "metal"))]
 fn sparse_qsa_keeps_only_selected_blocks_and_causal_tail() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let q = mlxcel_core::zeros(&[1, 2, 4, 32], dtype::BFLOAT16);
     let k = mlxcel_core::zeros(&[1, 1, 10, 32], dtype::BFLOAT16);
     let v: Vec<f32> = (0..10)
@@ -962,6 +980,7 @@ fn sparse_qsa_keeps_only_selected_blocks_and_causal_tail() {
 #[test]
 #[cfg(all(target_os = "macos", feature = "metal"))]
 fn bf16_multimodal_rope_matches_upstream_at_long_positions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("rotary_bf16");
     let x = mlxcel_core::astype(&hashed_input(&fixture["input"]), dtype::BFLOAT16);
     let positions: Vec<i32> = ints(&fixture["positions"])
@@ -981,6 +1000,7 @@ fn bf16_multimodal_rope_matches_upstream_at_long_positions() {
 #[test]
 #[cfg(all(target_os = "macos", feature = "metal"))]
 fn bf16_moe_decode_matches_reference_expert_rounding() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("moe_bf16");
     let config = config(&fixture, None);
     let mut quantized = WeightMap::new();
@@ -1012,6 +1032,7 @@ fn bf16_moe_decode_matches_reference_expert_rounding() {
 #[test]
 #[cfg(all(target_os = "macos", feature = "metal"))]
 fn fused_delta_projection_matches_singleton_quantized_outputs() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::layers::{QuantizedWeight, UnifiedLinear};
     let make = |name: &str, rows: i32, bits: i32| {
         let w = mlxcel_core::astype(&hashed(name, &[rows, 64], 0.125, 0.0), dtype::BFLOAT16);

@@ -149,6 +149,7 @@ fn checkpoint(mode: &str) -> tempfile::TempDir {
 
 #[test]
 fn minicpm_ocr_encoder_modes_run_the_declared_mergers() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for (mode, expected) in [("4x", 196), ("16x", 49), ("v46", 49)] {
         let dir = checkpoint(mode);
         if mode == "v46" {
@@ -180,6 +181,7 @@ fn minicpm_ocr_encoder_modes_run_the_declared_mergers() {
 
 #[test]
 fn minicpm_ocr_bf16_norm_and_chunked_prefill() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dir = checkpoint("4x");
     let LoadedModel::MiniCPMV46VLM(model) = load_minicpmv4_6_vlm(dir.path()).unwrap() else {
         panic!("wrong wrapper")

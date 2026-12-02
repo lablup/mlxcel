@@ -25,6 +25,7 @@ fn values(a: &MlxArray) -> Vec<f32> {
 
 #[test]
 fn fp8_roundtrip_rounds_to_the_hand_computed_e4m3_grid() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Block [1.1, 0, 0, 0]: amax 1.1 -> ue8m0 scale 2**ceil(log2(1.1/448))
     // = 2**-8. 1.1 / 2**-8 = 281.6, e4m3 step at 281.6 is 2**5 = 32,
     // 281.6/32 = 8.8 rounds half-even to 9, 9 * 32 * 2**-8 = 1.125.
@@ -37,6 +38,7 @@ fn fp8_roundtrip_rounds_to_the_hand_computed_e4m3_grid() {
 
 #[test]
 fn fp8_roundtrip_keeps_exactly_representable_values() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = f32_array(&[1.0, -2.0, 0.5, 0.0], &[1, 4]);
     let y = fake_quant_fp8_ue8m0(&x, 4).expect("divisible");
     let got = values(&y);
@@ -50,6 +52,7 @@ fn fp8_roundtrip_keeps_exactly_representable_values() {
 
 #[test]
 fn fp8_roundtrip_saturates_at_the_e4m3_maximum() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The scale keeps 448 itself representable, so an out-of-range entry
     // clips to 448 rather than overflowing.
     let mut block = vec![0.0_f32; 32];
@@ -64,6 +67,7 @@ fn fp8_roundtrip_saturates_at_the_e4m3_maximum() {
 
 #[test]
 fn fp4_e4m3_scale_ties_round_to_the_even_grid_point() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // amax 6 -> e4m3 scale 1.0. 5.0 sits exactly between 4.0 and 6.0 on the
     // e2m1 grid; the reference's threshold table picks 4.0.
     let mut block = vec![0.0_f32; 16];
@@ -78,6 +82,7 @@ fn fp4_e4m3_scale_ties_round_to_the_even_grid_point() {
 
 #[test]
 fn fp4_e4m3_scale_keeps_grid_values() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut block = vec![0.0_f32; 16];
     for (slot, value) in block.iter_mut().take(5).zip([6.0_f32, 3.0, 1.5, 0.5, -6.0]) {
         *slot = value;
@@ -95,6 +100,7 @@ fn fp4_e4m3_scale_keeps_grid_values() {
 
 #[test]
 fn fp4_ue8m0_rounds_like_the_threshold_table() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // amax 5 -> ue8m0 scale 2**ceil(log2(5/6)) = 1.0; 5.0 rounds to 4.0.
     let mut block = vec![0.0_f32; 32];
     block[0] = 5.0;
@@ -106,6 +112,7 @@ fn fp4_ue8m0_rounds_like_the_threshold_table() {
 
 #[test]
 fn e4m3_roundtrip_uses_the_subnormal_step_below_min_normal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 0.0006 is below the minimum normal (2**-6), so the step is 2**-9 and
     // 0.0006 / 2**-9 = 0.3072 rounds to 0.
     let x = f32_array(&[0.0006, 0.0, 0.0, 0.0], &[1, 4]);

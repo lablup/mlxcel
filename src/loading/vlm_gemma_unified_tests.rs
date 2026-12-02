@@ -213,6 +213,7 @@ fn unified_key_normalization_maps_the_module_layout_vision_keys() {
 /// vision embedder and the projection are loaded from, with the values intact.
 #[test]
 fn unified_sanitize_maps_a_module_layout_vision_embedder() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let module_layout = [
         "model.embed_vision.patch_dense.weight",
         "model.embed_vision.patch_dense.bias",
@@ -431,6 +432,7 @@ fn unified_sanitize_splits_quantized_moe_switch_glu() {
 
 #[test]
 fn unified_sanitize_quantized_split_dequant_equivalence() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Numerical gate: splitting the quantized fused tensor along the output axis
     // must be lossless and axis-aligned, i.e.
     //     dequantize(split(W)) == split(dequantize(W))   (along output axis 1).
@@ -545,6 +547,7 @@ fn nvfp4_fused_export(flagged: bool) -> (WeightMap, serde_json::Value) {
 /// under the fused name, and nothing resolved it.
 #[test]
 fn unified_nvfp4_fused_experts_keep_their_native_global_scale() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_eq!(
         PER_EXPERT_NATIVE_SCALE,
         format!(".{NATIVE_GLOBAL_SCALE_LEAF}"),
@@ -680,6 +683,7 @@ fn nvfp4_unified_checkpoint(compressed_tensors: bool) -> WeightMap {
 /// bytes. Both are now repacked, to the same planes, under the sanitized keys.
 #[test]
 fn unified_nvfp4_export_is_repacked_for_both_producers() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let base = "language_model.model.layers.0.mlp.gate_proj";
     let mut planes = Vec::new();
     for compressed_tensors in [false, true] {
@@ -735,6 +739,7 @@ fn unified_nvfp4_export_is_repacked_for_both_producers() {
 /// layouts), come out exactly as the key sanitizer alone leaves them.
 #[test]
 fn unified_checkpoint_without_nvfp4_triplets_is_left_as_sanitized() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let build = || {
         let mut weights = WeightMap::new();
         weights.insert(

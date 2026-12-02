@@ -306,6 +306,7 @@ fn image_state_uses_nontrivial_cross_attention_and_historical_per_row_fallback()
 /// image, media-major, in the reference's flatten order.
 #[test]
 fn select_keeps_ragged_real_tile_rows_media_major() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 2 media, 2 tiles, 2 patches, dim 3; media 0 has 1 real tile, media 1
     // has 2. Row layout (patch rows of dim 3):
     //   media 0: tile 0 -> values 0..6,   tile 1 -> 6..12 (padding)

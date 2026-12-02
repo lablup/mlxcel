@@ -32,6 +32,7 @@ fn bits(x: &MlxArray) -> Vec<u32> {
 
 #[test]
 fn objects_resize_nearest_matches_authentic_ratio_first_oracle() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = oracle("nearest_input");
     let expected = oracle("nearest_output");
     let actual = resize_nearest_objects_nhwc(&x, (1, 518))?;
@@ -55,6 +56,7 @@ fn objects_resize_nearest_matches_authentic_ratio_first_oracle() -> Result<()> {
 
 #[test]
 fn objects_resize_bilinear_matches_authentic_width_first_oracle() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = oracle("bilinear_input");
     let expected = oracle("bilinear_output");
     let actual = resize_bilinear_objects_nhwc(&x, (7, 9))?;
@@ -86,6 +88,7 @@ fn objects_resize_preserves_identity_dtype_and_rejects_invalid_shapes() -> Resul
 
 #[test]
 fn objects_resize_bilinear_matches_authentic_height_first_and_tie_oracles() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = oracle("bilinear_input");
     for (key, size) in [
         ("bilinear_height_first_output", (2, 3)),
@@ -104,6 +107,7 @@ fn objects_resize_bilinear_matches_authentic_height_first_and_tie_oracles() -> R
 
 #[test]
 fn objects_resize_nearest_preserves_nan_payload_and_input_dtype() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let values = [f32::from_bits(0x7fc12345), -0.0, 2.0, f32::INFINITY];
     let x = mlxcel_core::from_slice_f32(&values, &[1, 1, 4, 1]);
     let y = resize_nearest_objects_nhwc(&x, (1, 8))?;
@@ -156,10 +160,10 @@ fn ramp(shape: &[i32], divisor: f32) -> UniquePtr<MlxArray> {
 
 #[test]
 fn objects_resize_bicubic_matches_authentic_rectangular_depth_oracle() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The oracle is an x86_64 MLX 0.32.5 capture. On CUDA, upstream `mlx`
     // 0.32.4 rounds 12 of the 48 F32 values 1 to 3 ULP differently (measured
     // on GB10, see `dense::cuda_oracle`), and mlxcel matches those bits.
-    let _device_lock = mx::streams::lock_default_device();
     let x = ramp(&[1, 3, 3, 2], 17.);
     let actual = resize_bicubic_objects_nhwc(&x, None, Some((4.1 / 3., 6.1 / 3.)), false)?;
     let expected = crate::vision::dense::cuda_oracle::keyed("bicubic", &depth_oracle("bicubic"));
@@ -170,6 +174,7 @@ fn objects_resize_bicubic_matches_authentic_rectangular_depth_oracle() -> Result
 
 #[test]
 fn objects_resize_bilinear_without_antialias_matches_authentic_depth_oracle() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = ramp(&[1, 3, 4, 2], 23.);
     let actual = resize_bilinear_objects_nhwc_with_antialias(&x, (2, 3), false)?;
     assert_eq!(bits(&actual), bits(&depth_oracle("bilinear")));

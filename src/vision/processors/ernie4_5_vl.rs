@@ -249,6 +249,7 @@ mod tests {
 
     #[test]
     fn merge_window_row_order_is_load_bearing() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // A 56x56 image -> 4x4 patch grid -> 4 merge windows of 4 rows each.
         // Paint each 28x28 merge-window block a distinct value; then every 4
         // consecutive output rows must be constant within one window and the

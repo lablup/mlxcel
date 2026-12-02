@@ -220,6 +220,7 @@ fn prompt() -> Vec<i32> {
 
 #[test]
 fn greedy_invariant_with_forced_rejections() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (model, args) = tiny_model();
     let n = 40usize;
     let prompt = prompt();
@@ -330,6 +331,7 @@ fn tiny_drafter_config() -> LagunaDFlashConfig {
 
 #[test]
 fn greedy_invariant_with_real_drafter() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (model, _args) = tiny_model();
     let n = 40usize;
     let prompt = prompt();
@@ -451,6 +453,7 @@ fn env_ids(name: &str) -> Option<Vec<i32>> {
 #[test]
 #[ignore = "needs the real Laguna XS 2.1 checkpoints and the classic decode ids"]
 fn laguna_real_checkpoint_probe() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use std::path::Path;
 
     let target_dir = std::env::var("MLXCEL_LAGUNA_PROBE_TARGET")

@@ -530,6 +530,7 @@ mod tests {
 
     #[test]
     fn u16_images_scale_by_their_dtype_range() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let image = DynamicImage::ImageRgb16(
             image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_raw(
                 1,

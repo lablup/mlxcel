@@ -972,6 +972,7 @@ mod tests {
     /// and f32 as well.
     #[test]
     fn fused_xielu_matches_elementwise_bit_for_bit() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // Per-layer scalars in the range the Apertus-8B checkpoint produces:
         // alpha_p/alpha_n are post-softplus (positive), beta/eps are the fixed
         // reference defaults.

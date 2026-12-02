@@ -412,6 +412,7 @@ fn read_all(array: &MlxArray) -> Vec<f32> {
 
 #[test]
 fn chunked_gla_matches_the_sequential_recurrence() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A sequence longer than the chunk length, so the inter-chunk carry is
     // exercised rather than skipped.
     let (heads, len, dim) = (3usize, 10usize, 4usize);
@@ -466,6 +467,7 @@ fn chunked_gla_matches_the_sequential_recurrence() {
 
 #[test]
 fn chunked_gla_carries_an_incoming_state() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The decode-then-prefill shape: a non-empty state entering a multi-token
     // call. Getting the `h_0 * exp(g * (i + 1))` term wrong is invisible without
     // this, because a prefill from an empty cache never reaches it.
@@ -534,6 +536,7 @@ fn chunked_gla_carries_an_incoming_state() {
 
 #[test]
 fn the_decode_step_agrees_with_a_one_token_chunk() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `gla_step` exists only to save ops on the hot path; it must be the same
     // arithmetic a single-token chunk performs.
     let (heads, dim) = (3usize, 4usize);
@@ -574,6 +577,7 @@ fn the_decode_step_agrees_with_a_one_token_chunk() {
 
 #[test]
 fn the_sequential_prefill_is_the_recurrence_it_claims_to_be() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `gla_sequential` is the default path and the one whose numbers must match
     // the reference, so it is pinned against the host-side transcription
     // directly rather than only through `gla_chunked`.
@@ -645,6 +649,7 @@ fn the_sequential_prefill_is_the_recurrence_it_claims_to_be() {
 
 #[test]
 fn the_first_token_of_a_fresh_state_is_not_decayed() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Upstream skips the multiply on the first token (`h` is None), which is the
     // same as seeding with zeros only because 0 * anything is 0. A closed form
     // that applies `exp(g)^(t+1)` to a phantom initial state would shift every
@@ -667,6 +672,7 @@ fn the_first_token_of_a_fresh_state_is_not_decayed() {
 
 #[test]
 fn group_rms_norm_normalizes_within_groups_not_across_them() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Two groups of two, deliberately at very different magnitudes: a plain
     // RMSNorm over all four channels would leave the small group near zero,
     // while the grouped form brings both to unit RMS before the weight.
@@ -693,6 +699,7 @@ fn group_rms_norm_normalizes_within_groups_not_across_them() {
 
 #[test]
 fn group_rms_norm_applies_the_weight_after_flattening() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = to_array(&[1.0, 1.0, 2.0, 2.0], &[1, 4]);
     let weight = to_array(&[1.0, 2.0, 3.0, 4.0], &[4]);
     let norm = GroupRMSNorm::new(weight, 2, 1e-6).expect("groups divide the width");
@@ -1109,6 +1116,7 @@ fn a_dense_prefix_layer_is_validated_as_a_plain_mlp() {
 
 #[test]
 fn a_synthetic_model_builds_and_produces_finite_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = small_args();
     let weights = filled_weights(&args);
 
@@ -1145,6 +1153,7 @@ fn a_synthetic_model_builds_and_produces_finite_logits() {
 
 #[test]
 fn bailing_moe_linear_loaded_model_chunking_contract_is_safe() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = small_args();
     let weights = filled_weights(&args);
     let model = BailingMoeLinearModel::from_weights(&weights, &args).expect("the model builds");

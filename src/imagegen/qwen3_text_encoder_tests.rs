@@ -156,6 +156,7 @@ fn row(a: &MlxArray, b: i32) -> UniquePtr<MlxArray> {
 
 #[test]
 fn hidden_states_match_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let refs = refs();
     let enc = encoder();
     let states = enc
@@ -180,6 +181,7 @@ fn hidden_states_match_upstream() {
 
 #[test]
 fn stacked_prompt_embeds_match_upstream_flux2_layout() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let refs = refs();
     let out = encoder()
         .stacked_prompt_embeds(&refs["input_ids"], Some(&refs["attention_mask"]), &[1, 3])
@@ -191,6 +193,7 @@ fn stacked_prompt_embeds_match_upstream_flux2_layout() {
 
 #[test]
 fn the_stack_is_the_layers_concatenated_in_the_order_given() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let refs = refs();
     let enc = encoder();
     let states = enc
@@ -205,6 +208,7 @@ fn the_stack_is_the_layers_concatenated_in_the_order_given() {
 
 #[test]
 fn padding_does_not_change_the_real_positions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let enc = encoder();
     let padded_ids = ids(&[&[3, 10, 7, 22, 5, 9], &[4, 8, 15, 2, 0, 0]]);
     let mask = mlxcel_core::from_slice_i32(&[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0], &[2, 6]);
@@ -225,6 +229,7 @@ fn padding_does_not_change_the_real_positions() {
 
 #[test]
 fn a_missing_attention_mask_means_all_real() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let enc = encoder();
     let batch = ids(&[&[3, 10, 7, 22, 5, 9]]);
     let ones = mlxcel_core::from_slice_i32(&[1; 6], &[1, 6]);
@@ -237,6 +242,7 @@ fn a_missing_attention_mask_means_all_real() {
 
 #[test]
 fn left_padding_stays_finite_and_leaves_real_positions_intact() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Upstream's -inf mask turns a fully blocked row into NaN and the NaN then
     // reaches real positions through the next layer; the finite fill must not.
     let enc = encoder();
@@ -299,6 +305,7 @@ fn accessors_report_the_model_shape() {
 
 #[test]
 fn every_checkpoint_key_layout_loads_the_same_model() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let refs = refs();
     let reference = encoder()
         .hidden_states(&refs["input_ids"], Some(&refs["attention_mask"]))
@@ -367,6 +374,7 @@ fn text_keys_are_recognized_and_everything_else_is_dropped() {
 
 #[test]
 fn a_qwen3_vl_config_reads_its_nested_text_config() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut nested = config();
     nested["model_type"] = json!("qwen3_vl_text");
     let outer = json!({
@@ -395,6 +403,7 @@ fn a_missing_model_type_defaults_to_qwen3() {
 
 #[test]
 fn rope_scaling_in_the_config_is_ignored() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Qwen3-VL ships M-RoPE sections; text positions make them a no-op, and the
     // encoder must not let a scaling entry change the tables.
     let refs = refs();
@@ -438,6 +447,7 @@ fn a_missing_weight_is_named() {
 
 #[test]
 fn load_reads_a_directory_and_applies_the_dtype_policy() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dir = tempfile::TempDir::new().unwrap();
     std::fs::write(dir.path().join("config.json"), config().to_string()).unwrap();
     // Store the tiny model as bf16 safetensors, as a real conditioner ships.
@@ -481,6 +491,7 @@ fn real_checkpoint() -> Option<PathBuf> {
 #[test]
 #[ignore = "needs a Qwen3 checkpoint (mlx-community/Qwen3-0.6B-4bit or MLXCEL_TEST_QWEN3_DIR)"]
 fn real_qwen3_hidden_states_reproduce_the_generation_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(dir) = real_checkpoint() else {
         eprintln!("skipping: no Qwen3 checkpoint found");
         return;

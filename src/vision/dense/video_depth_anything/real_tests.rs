@@ -200,7 +200,7 @@ fn authentic_all_published_checkpoints_load_with_exact_layouts() {
 #[test]
 #[ignore = "requires both real Small checkpoints and full committed 40-frame CPU references"]
 fn authentic_small_cpu_full_40_frame_parity() {
-    let _device_lock = mlxcel_core::streams::lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _cpu_device = mlxcel_core::streams::DefaultDeviceGuard::cpu();
     assert!(!mlxcel_core::default_device_is_gpu());
     run_both(1e-4);
@@ -209,7 +209,7 @@ fn authentic_small_cpu_full_40_frame_parity() {
 #[test]
 #[ignore = "requires both real Small checkpoints, ROCm, and full committed 40-frame CPU references"]
 fn authentic_small_rocm_full_40_frame_parity() {
-    let _device_lock = mlxcel_core::streams::lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert!(
         mlxcel_core::gpu_backend_available(),
         "ROCm parity requires a GPU backend"

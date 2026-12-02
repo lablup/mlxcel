@@ -134,7 +134,7 @@ fn broadcast_shape_follows_numpy_rules() {
 
 #[test]
 fn prepared_indices_match_what_gather_qmm_would_build() {
-    let _device = lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Unsorted form: x `[n, 1, 1, d]` gives a batch of `[n, 1]`, broadcast
     // against the `[n, k]` expert ids.
     let x_exp = mlxcel_core::zeros(&[3, 1, 1, HIDDEN], dtype::BFLOAT16);
@@ -161,7 +161,7 @@ fn prepared_indices_match_what_gather_qmm_would_build() {
 
 #[test]
 fn switch_glu_is_bit_identical_to_the_per_call_gather_form() {
-    let _device = lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let moe = honest_moe();
     // (tokens, top_k): single-token decode, unsorted small prefill, and a
     // sorted prefill (tokens * top_k >= 64).
@@ -185,7 +185,7 @@ fn switch_glu_is_bit_identical_to_the_per_call_gather_form() {
 
 #[test]
 fn expert_scales_path_is_bit_identical_to_the_per_call_gather_form() {
-    let _device = lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let moe = honest_moe();
     let (tokens, top_k) = (3, 2);
     let x = activations(tokens);

@@ -171,6 +171,7 @@ fn options() -> RunOptions {
 #[test]
 #[ignore = "needs models/mlx/flux.2-klein-4b-bf16 and a GPU"]
 fn klein_4b_generate_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(dir) = checkpoint() else {
         eprintln!("skipping: FLUX.2-klein-4B checkpoint is absent");
         return;
@@ -207,6 +208,7 @@ fn klein_4b_generate_matches_upstream() {
 #[test]
 #[ignore = "needs models/mlx/flux.2-klein-4b-bf16 and a GPU"]
 fn klein_4b_edit_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(dir) = checkpoint() else {
         eprintln!("skipping: FLUX.2-klein-4B checkpoint is absent");
         return;
@@ -257,6 +259,7 @@ fn klein_4b_edit_matches_upstream() {
 #[test]
 #[ignore = "needs models/mlx/flux.2-klein-4b-bf16 and a GPU"]
 fn klein_4b_transformer_f32_matches_upstream_f32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(dir) = checkpoint() else {
         eprintln!("skipping: FLUX.2-klein-4B checkpoint is absent");
         return;
@@ -319,6 +322,7 @@ fn klein_4b_transformer_f32_matches_upstream_f32() {
 #[test]
 #[ignore = "needs models/mlx/flux.2-klein-4b-bf16 and a GPU"]
 fn klein_4b_prompt_embeds_match_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(dir) = checkpoint() else {
         eprintln!("skipping: FLUX.2-klein-4B checkpoint is absent");
         return;
@@ -357,6 +361,7 @@ fn vae_only_psnr(file: &str, png: &str, auto_mode: bool) -> f64 {
 #[test]
 #[ignore = "needs models/mlx/flux.2-klein-4b-bf16 and a GPU"]
 fn klein_4b_vae_decodes_upstream_latents_like_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if checkpoint().is_none() {
         eprintln!("skipping: FLUX.2-klein-4B checkpoint is absent");
         return;
@@ -382,6 +387,7 @@ fn klein_4b_vae_decodes_upstream_latents_like_upstream() {
 #[test]
 #[ignore = "needs models/mlx/flux.2-klein-4b-bf16 and a GPU"]
 fn klein_4b_batched_decode_equals_each_image_decoded_alone() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(dir) = checkpoint() else {
         eprintln!("skipping: FLUX.2-klein-4B checkpoint is absent");
         return;

@@ -1428,6 +1428,7 @@ mod tests {
     #[cfg(any(feature = "xla-diagnostics", feature = "xla-diagnostics-cpu"))]
     #[test]
     fn dense_f32_projection_control_preserves_linear_order_and_dtype() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         use mlxcel_core::layers::{Linear, UnifiedLinear};
 
         let input = mlxcel_core::from_slice_f32(&[1.0, 2.0, -1.0, 0.5], &[2, 2]);
@@ -1449,6 +1450,7 @@ mod tests {
 
     #[test]
     fn host_snapshot_preserves_nonzero_rms_norm_after_later_graph_evaluation() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let input = mlxcel_core::from_slice_f32(&[1.0, -2.0, 3.0, -4.0], &[1, 4]);
         let weight = mlxcel_core::ones(&[4], mlxcel_core::dtype::FLOAT32);
         let normalized = mlxcel_core::rms_norm(&input, &weight, 1e-6);
@@ -1477,6 +1479,7 @@ mod tests {
 
     #[test]
     fn f16_manual_rms_norm_characterizes_square_overflow() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let input = mlxcel_core::from_slice_f32(&[300.0, 1.0, -2.0, 3.0], &[1, 4]);
         let input = mlxcel_core::astype(&input, mlxcel_core::dtype::FLOAT16);
         let weight = mlxcel_core::ones(&[4], mlxcel_core::dtype::FLOAT16);

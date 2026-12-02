@@ -101,6 +101,7 @@ fn assert_masks_agree(ids: &[i32], images: usize) {
 /// one-token image block, text.
 #[test]
 fn openxla_gemma3_mask_matches_mlx_for_two_image_blocks() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_masks_agree(&[PAD, TEXT, IMG, IMG, TEXT, IMG, TEXT], 1);
 }
 
@@ -109,6 +110,7 @@ fn openxla_gemma3_mask_matches_mlx_for_two_image_blocks() {
 /// the prompt.
 #[test]
 fn openxla_gemma3_mask_matches_mlx_on_edge_cases() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_masks_agree(&[IMG, IMG, IMG, TEXT, TEXT], 1);
     assert_masks_agree(&[TEXT, TEXT, TEXT, TEXT], 0);
     assert_masks_agree(&[TEXT, IMG, IMG, TEXT, IMG, IMG, TEXT], 2);

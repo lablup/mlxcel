@@ -201,6 +201,7 @@ fn relative_rms(actual: &mlxcel_core::MlxArray, expected: &mlxcel_core::MlxArray
 
 #[test]
 fn su_rope_builds_short_and_long_tables() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let su = su_rope_with(16, 128);
 
     // `freq_i = rope_theta ^ (2i / rope_dims)` before either factor list.
@@ -423,6 +424,7 @@ fn a_config_without_rope_scaling_builds_no_su_tables() {
 
 #[test]
 fn a_long_factor_only_config_uses_it_for_both_tables() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Nothing in the tree ships this, but a block that omits `short_factor`
     // must keep behaving the way it did before the short table existed.
     let args = args_with(serde_json::json!({
@@ -468,6 +470,7 @@ fn insert_quantized_linear(
 
 #[test]
 fn fused_and_graph_su_paths_agree_per_table() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Partial rotary (rope_dims 6 of head_dim 8) so the rotary-prefix slicing
     // is exercised rather than degenerating to the whole head.
     let args = args_with(serde_json::json!({

@@ -209,6 +209,7 @@ fn window_index_partitions_token_set() {
 
 #[test]
 fn tiny_two_layer_oracle_exposes_non_vacuous_window_and_restore_stages() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_oracle_config();
     let prefix = "vision_tower";
     let weights = build_synthetic_weights(prefix, &config);
@@ -334,6 +335,7 @@ fn forward_with_spatial_produces_expected_shape() {
 
 #[test]
 fn forward_is_deterministic_for_fixed_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let cfg = small_config();
     let prefix = "vision_tower";
     let weights = build_synthetic_weights(prefix, &cfg);

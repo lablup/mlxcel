@@ -51,6 +51,7 @@ fn close(a: &[f32], b: &[f32], tol: f32) {
 
 #[test]
 fn bilinear_align_corners_2x2_to_3x3() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let grid = mlxcel_core::from_slice_f32(&[0.0, 1.0, 2.0, 3.0], &[2, 2, 1]);
     let out = bilinear_align_corners(&grid, 3, 3);
     assert_eq!(mlxcel_core::array_shape(&out), vec![3, 3, 1]);
@@ -70,6 +71,7 @@ fn bilinear_align_corners_2x2_to_3x3() {
 
 #[test]
 fn patchify_order_matches_row_major_grid() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Pixel value encodes (c, y, x) so each patch row can be checked.
     let (c, h, w, p) = (3, 4, 6, 2);
     let data: Vec<f32> = (0..c * h * w).map(|i| i as f32).collect();
@@ -101,6 +103,7 @@ fn patchify_order_matches_row_major_grid() {
 
 #[test]
 fn pos_embed_native_page_is_identity_crop() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A 4x4 grid read at a 4x3 patch grid: max(4, 3) = 4 equals the grid, so
     // no resampling happens and the first 3 columns of every row are kept
     // (the 2048x1664 page reads the 128x128 grid as 128x104 the same way).
@@ -123,6 +126,7 @@ fn pos_embed_native_page_is_identity_crop() {
 
 #[test]
 fn pos_embed_smaller_page_resamples_then_crops() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 2x2 grid read at a 3x2 patch grid: resample to 3x3, keep 3 rows x 2 cols.
     let grid = mlxcel_core::from_slice_f32(&[0.0, 1.0, 2.0, 3.0], &[2, 2, 1]);
     let pos = pos_embed_for_grid(&grid, 3, 2);
@@ -131,6 +135,7 @@ fn pos_embed_smaller_page_resamples_then_crops() {
 
 #[test]
 fn row_window_conv_matches_a_direct_convolution() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (b, hp, wp, cin, cout, kw) = (1, 2, 9, 3, 2, 4);
     let x: Vec<f32> = (0..b * hp * wp * cin)
         .map(|i| (i % 7) as f32 - 3.0)
@@ -363,6 +368,7 @@ fn conv_transpose_gates_are_idempotent() {
 
 #[test]
 fn conv2_torch_kernel_is_transposed_to_out_kh_kw_in() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // torch [out=2, in=2, kh=1, kw=3]; value = 100 * out + 10 * in + kw.
     let mut w = WeightMap::new();
     let data2: Vec<f32> = [0.0, 1.0, 2.0, 10.0, 11.0, 12.0]

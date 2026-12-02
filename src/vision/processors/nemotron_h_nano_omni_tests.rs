@@ -109,6 +109,7 @@ fn preprocess_returns_one_entry_per_image() {
 
 #[test]
 fn preprocess_normalizes_pixels() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let proc = NemotronHNanoOmniImageProcessor::with_defaults();
     // Pure-red 224x224 patch — channel 0 should become
     // (1.0 - mean[0]) / std[0]; channels 1/2 should be -mean[c] / std[c].

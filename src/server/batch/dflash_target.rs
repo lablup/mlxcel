@@ -1275,6 +1275,7 @@ mod tests {
     /// acceptance.
     #[test]
     fn first_hidden_for_slices_only_under_the_last_position_policy() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let _runtime = crate::initialize_runtime();
         // `[1, 4, 6]`: four prompt rows of six features.
         let values: Vec<f32> = (0..24).map(|v| v as f32).collect();

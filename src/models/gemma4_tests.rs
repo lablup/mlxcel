@@ -517,6 +517,7 @@ mod cache_isolation {
     /// window 1024; `window` = 4 with `chunk` = 8 reproduces that ratio).
     #[test]
     fn gemma4_chunked_prefill_matches_single_pass() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         for (layer_type, window) in [
             ("sliding_attention", 8),
             ("sliding_attention", 4),
@@ -571,6 +572,7 @@ mod cache_isolation {
     /// call gets a fresh wrapper because the wrapper owns its caches.
     #[test]
     fn gemma4_last_logits_match_the_sliced_full_forward() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         for layer_type in ["sliding_attention", "full_attention"] {
             let prompt: Vec<i32> = (0..12).map(|i| (i * 3) % 7).collect();
             let ids = mlxcel_core::from_slice_i32(&prompt, &[1, prompt.len() as i32]);
@@ -656,6 +658,7 @@ mod cache_isolation {
     /// real-model over-window ratio (chunk 2048 over window 1024).
     #[test]
     fn gemma4_chunked_prefill_with_server_caller_mask_matches_single_pass() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         for (layer_type, window) in [
             ("sliding_attention", 4),
             ("sliding_attention", 8),
@@ -781,6 +784,7 @@ mod cache_isolation {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma4_per_sequence_cache_isolation_no_cross_contamination() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         use crate::models::pooled_model::Pooled;
 
         // ---- Reference (single-sequence) run for seq A only. ----
@@ -862,6 +866,7 @@ mod cache_isolation {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma4_mixed_length_batched_decode_matches_unbatched_baseline() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         use crate::models::pooled_model::Pooled;
         use crate::multimodal::batched_dispatch::forward_batched_with_seq_ids_dispatch;
 
@@ -987,6 +992,7 @@ mod cache_isolation {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma4_anonymous_multi_row_preserves_legacy_fallback_sequence() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let actual = build_native_batch_wrapper();
         let expected = build_native_batch_wrapper();
         let prompt = mlxcel_core::from_slice_i32(&[1, 2], &[1, 2]);
@@ -1026,6 +1032,7 @@ mod cache_isolation {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma4_release_sequence_state_drops_cached_state() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let wrapper = crate::models::pooled_model::Pooled::new(build_wrapper());
         let seq_id = SequenceId::from_raw(800);
         wrapper.prepare_sequence_state(seq_id);
@@ -1271,6 +1278,7 @@ fn gemma4_rope_parameters_rope_type_defaults_when_absent() {
 
 #[test]
 fn gemma4_proportional_rope_freqs_match_python_semantics() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Lock in the numerical semantics Case A:
     //
     //   freqs[i] = base^(2 * i / head_dim)   for i in [0, rope_angles)
@@ -1370,6 +1378,7 @@ mod snapshot_prompt_cache {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma4_snapshot_restores_standard_kv_cache() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let mut source = Cache::Standard(KVCache::new());
         if let Cache::Standard(cache) = &mut source {
             let keys = mlxcel_core::from_slice_f32(&[1.0, 2.0, 3.0], &[1, 1, 3, 1]);
@@ -1409,6 +1418,7 @@ mod snapshot_prompt_cache {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma4_snapshot_restores_rotating_ring_metadata() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let mut source = Cache::Rotating(RotatingKVCache::new(4));
         if let Cache::Rotating(cache) = &mut source {
             for i in 0..6 {
@@ -1467,6 +1477,7 @@ mod snapshot_prompt_cache {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma4_snapshot_reuse_restores_decode_logits() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         use crate::models::pooled_model::Pooled;
 
         let source = Pooled::new(super::build_synthetic_wrapper().without_paged_sliding());
@@ -1641,6 +1652,7 @@ mod snapshot_prompt_cache {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma4_truncated_restore_matches_a_cold_prefill_of_the_same_prefix() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         use crate::models::pooled_model::Pooled;
 
         // The correctness bar for issue #1145: adopting a snapshot truncated
@@ -1903,6 +1915,7 @@ mod mtp_hooks {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn gemma4_speculative_sinks_populates_hidden_and_shared_kv() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         use super::cache_isolation::build_wrapper;
         use crate::models::Gemma4SpeculativeSinks;
         use mlxcel_core::generate::LanguageModel;
@@ -2380,6 +2393,7 @@ mod kv_shared_tail_trim {
 
     #[test]
     fn gemma4_kv_shared_tail_trim_matches_full_width_rows() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // 12 tokens, three geometries:
         // - a 6-token cold prefill, entirely inside the sliding window, so
         //   both families have no plain mask and the trim rebuilds both rows;
@@ -2598,6 +2612,7 @@ fn assert_layer_attention(config: &TextConfig, layer_idx: usize, head_dim: i32, 
 
 #[test]
 fn kv_heads_without_k_eq_v_follow_per_layer_config() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `per_layer_config` present, `attention_k_eq_v` off: the full-attention
     // layer takes the entry's two KV heads, with `(2 * 16, 32)` K/V
     // projections. The legacy global keys are absent, as transformers 5.15+
@@ -2625,6 +2640,7 @@ fn kv_heads_without_k_eq_v_follow_per_layer_config() {
 
 #[test]
 fn legacy_global_keys_unchanged() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // No `per_layer_config`: the two legacy keys are what the config wrote.
     let args = per_layer_model_args(serde_json::json!({}));
     args.validate_text_config().expect("legacy config is valid");
@@ -2655,6 +2671,7 @@ fn legacy_global_keys_unchanged() {
 
 #[test]
 fn per_layer_config_overrides_the_legacy_keys_and_inherits_base_shapes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // An entry wins over the legacy keys it replaces.
     let config = per_layer_model_args(serde_json::json!({
         "attention_k_eq_v": true,

@@ -793,6 +793,7 @@ pub(crate) mod tests {
     /// recomputed K/V).
     #[test]
     fn cached_cross_kv_equals_fresh_recompute() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let config = tiny_config();
         let layer = build_layer(&config);
         let h = hidden_states();
@@ -822,6 +823,7 @@ pub(crate) mod tests {
     /// key/value from the new features instead of reusing the stale ones.
     #[test]
     fn cross_states_change_invalidates_cache() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let config = tiny_config();
         let layer = build_layer(&config);
         let h = hidden_states();
@@ -892,6 +894,7 @@ pub(crate) mod tests {
     /// all rows, garbage padding-lane features included.
     #[test]
     fn real_tile_rows_match_reference_masked_full_rows() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let config = tiny_config();
         let layer = build_layer(&config);
         let h = hidden_states();
@@ -926,6 +929,7 @@ pub(crate) mod tests {
     /// reference-masked attention over the full row set.
     #[test]
     fn ragged_real_tile_rows_match_reference_masked_full_rows() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let config = tiny_config();
         let layer = build_layer(&config);
         let h = hidden_states();
@@ -969,6 +973,7 @@ pub(crate) mod tests {
     /// there is nothing to drop and no behavior change.
     #[test]
     fn full_tile_mask_is_the_unmasked_computation() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let config = tiny_config();
         let layer = build_layer(&config);
         let h = hidden_states();

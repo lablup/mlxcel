@@ -97,6 +97,7 @@ fn donate_turn(sched: &mut BatchScheduler, first: &[i32], ignore_eos: bool) -> V
 /// prefill, and the restored cache must hold exactly that many tokens.
 #[test]
 fn identical_prompt_replay_restores_all_but_the_last_token() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut sched = scheduler(test_store());
     let first = prompt(40);
     let stored = donate_turn(&mut sched, &first, true);
@@ -124,6 +125,7 @@ fn identical_prompt_replay_restores_all_but_the_last_token() {
 /// then prefill exactly the one remaining token.
 #[test]
 fn whole_entry_hit_restores_len_minus_one_and_prefills_one_token() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let store = test_store();
     let mut sched = scheduler(store.clone());
     let replay = donate_turn(&mut sched, &prompt(40), false);

@@ -420,6 +420,7 @@ fn zero_chunk_size_is_rejected() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn chunked_ssd_matches_full_step_with_prior_state_and_partial_tail() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
 
     const SEQ_LEN: i32 = 5;
@@ -552,6 +553,7 @@ fn recurrence_oracle(
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn chunked_ssd_matches_direct_recurrence_for_multigroup_f16_and_bf16() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::utils::array_to_vec_f32;
 
     let _runtime = crate::initialize_runtime();
@@ -782,6 +784,7 @@ fn post_init_explicit_time_step_limit_is_preserved() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn nemotron_h_conv_state_shape_plateaus_after_50_steps() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::utils::slice_axis;
 
     let batch = 1i32;

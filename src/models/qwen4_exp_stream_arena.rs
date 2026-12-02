@@ -437,6 +437,7 @@ mod tests {
 
     #[test]
     fn a_write_into_a_slot_is_seen_through_the_wrapped_array() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         const ROW: usize = ARENA_PAGE;
         let buffer = PlaneBuffer::new(4, ROW).unwrap();
         for slot in 0..4 {

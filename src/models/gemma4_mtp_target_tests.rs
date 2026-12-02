@@ -581,6 +581,7 @@ fn ragged_left_padded_input_right_aligns_rows() {
 /// with the leading `lp` columns zeroed (the padding token id).
 #[test]
 fn ragged_left_padded_input_places_tokens_at_suffix() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let per_row = vec![vec![7, 8], vec![1, 2, 3, 4]];
     let prefill =
@@ -932,6 +933,7 @@ fn ragged_end_to_end_greedy_parity_most_padded_row_hits_eos() {
 /// RotatingKVCache (padding resident until the buffer compacts).
 #[test]
 fn ragged_most_padded_row_verify_hidden_has_no_padding_contamination() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let sampler = SamplingConfig::greedy();
     let logprobs = mlxcel_core::sampling::LogprobsConfig::default();
@@ -1036,6 +1038,7 @@ fn ragged_most_padded_row_verify_hidden_has_no_padding_contamination() {
 /// vacated region, for both cache kinds, leaving lockstep rows untouched.
 #[test]
 fn compact_partial_accept_rows_restores_contiguous_prefix() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     use crate::models::gemma4::Cache;
     use mlxcel_core::cache::{KVCache, RotatingKVCache};
@@ -1101,6 +1104,7 @@ fn compact_partial_accept_rows_restores_contiguous_prefix() {
 /// crop the slab to `o_post` for the drafter's contiguous-prefix contract.
 #[test]
 fn compact_shared_kv_batched_compacts_and_crops() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
 
     // [B=2, H=1, L=7, D=1]; row r slot s = 100*r + s. o_pre=4 (width 3).
@@ -1153,6 +1157,7 @@ fn compact_shared_kv_batched_compacts_and_crops() {
 /// Regression test for the first real-model #203 gate failure signature.
 #[test]
 fn compact_partial_accept_rows_handles_overlapping_move() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     use crate::models::gemma4::Cache;
     use mlxcel_core::cache::{KVCache, RotatingKVCache};
@@ -1223,6 +1228,7 @@ fn compact_partial_accept_rows_handles_overlapping_move() {
 /// states (fp32 fixture) must agree to the last bit.
 #[test]
 fn divergent_round_hidden_matches_b1_replay() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let sampler = SamplingConfig::greedy();
 
@@ -1365,6 +1371,7 @@ fn divergent_round_hidden_matches_b1_replay() {
 /// `[ve, offset)`, and the causal window prefix must come out exactly.
 #[test]
 fn divergent_verify_mask_full_family_blocks_padding_gap_and_future() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     use crate::models::gemma4::build_divergent_verify_mask;
 
@@ -1408,6 +1415,7 @@ fn divergent_verify_mask_full_family_blocks_padding_gap_and_future() {
 /// row's LOGICAL positions, not the shared physical columns.
 #[test]
 fn divergent_verify_mask_sliding_band_uses_logical_positions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     use crate::models::gemma4::build_divergent_verify_mask;
 
@@ -1474,6 +1482,7 @@ fn mtp_multi_token_verify_at_window_does_not_panic() {
 
 #[test]
 fn mtp_prefill_chunks_match_classic_last_logits_and_capture_final_seed() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::generate::LanguageModel;
     let _runtime = crate::initialize_runtime();
     for chunk_size in [2, 3, 5] {

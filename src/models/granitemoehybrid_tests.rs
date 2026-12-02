@@ -291,6 +291,7 @@ fn fused_moe_block() -> GraniteMoeHybridMoE {
 /// `fused_moe_kernels_available()` says both ports exist.
 #[test]
 fn granite_hybrid_fused_kernel_matches_the_gather_path_at_one_token() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !mlxcel_core::fused_moe_kernels_available() {
         eprintln!("skipping: this backend has no fused MoE kernel port (#1803)");
         return;
@@ -408,6 +409,7 @@ fn to_f32_vec(a: &mlxcel_core::MlxArray) -> Vec<f32> {
 /// kernel off, instead of the test skipping.
 #[test]
 fn granite_hybrid_fused_arm_routes_one_token_through_the_fused_kernel() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let moe = fused_moe_block();
     let Some((x, fused, _)) = one_token_routing_candidates(&moe) else {
         return;
@@ -423,6 +425,7 @@ fn granite_hybrid_fused_arm_routes_one_token_through_the_fused_kernel() {
 /// forward is exactly the gather computation.
 #[test]
 fn granite_hybrid_gather_arm_routes_one_token_through_the_gather_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let moe = fused_moe_block();
     let Some((x, _, gathered)) = one_token_routing_candidates(&moe) else {
         return;
@@ -440,6 +443,7 @@ fn granite_hybrid_gather_arm_routes_one_token_through_the_gather_path() {
 /// #2245 fix added stays pinned without skipping under either setting.
 #[test]
 fn granite_hybrid_forward_follows_the_fused_moe_gate() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let moe = fused_moe_block();
     let Some((x, fused, gathered)) = one_token_routing_candidates(&moe) else {
         return;
@@ -462,6 +466,7 @@ fn granite_hybrid_forward_follows_the_fused_moe_gate() {
 /// the VLM blind (Granite 4 Vision #541). Runs on the default device.
 #[test]
 fn inject_at_positions_writes_features_into_hidden_state() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use super::granitemoehybrid::inject_at_positions;
 
     let (seq, hidden) = (5i32, 4i32);

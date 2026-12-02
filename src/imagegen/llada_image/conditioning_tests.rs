@@ -54,6 +54,7 @@ fn text_attends_text_and_queries_attend_everything() {
 
 #[test]
 fn gelu_forms_follow_their_formulas() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let xs = [-3.0_f32, -0.5, 0.0, 0.7, 2.5];
     let x = mlxcel_core::from_slice_f32(&xs, &[5]);
     let approx = host(&gelu_approx(&x));
@@ -83,6 +84,7 @@ fn libm_erf(x: f64) -> f64 {
 
 #[test]
 fn dense_adds_its_bias_once() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let w = mlxcel_core::from_slice_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[3, 2]);
     let b = mlxcel_core::from_slice_f32(&[0.5, -1.0, 2.0], &[3]);
     let x = mlxcel_core::from_slice_f32(&[1.0, -1.0], &[1, 2]);

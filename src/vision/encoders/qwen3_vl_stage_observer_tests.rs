@@ -231,6 +231,7 @@ fn bilinear_align_corners_false_reference(
 
 #[test]
 fn position_interpolation_keeps_fractional_weights_in_float32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let cfg = Qwen3VLVisionConfig {
         hidden_size: 1,
         num_position_embeddings: 4,
@@ -252,6 +253,7 @@ fn position_interpolation_keeps_fractional_weights_in_float32() {
 
 #[test]
 fn position_interpolation_uses_transformers_align_corners_true_convention() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut wm = WeightMap::new();
     insert(
         &mut wm,
@@ -300,6 +302,7 @@ fn position_interpolation_uses_transformers_align_corners_true_convention() {
 
 #[test]
 fn patch_embed_flattens_conv3d_weights_in_processor_temporal_channel_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut wm = WeightMap::new();
     insert(
         &mut wm,
@@ -326,6 +329,7 @@ fn patch_embed_flattens_conv3d_weights_in_processor_temporal_channel_order() {
 
 #[test]
 fn observed_forward_casts_position_to_patch_dtype_before_residual_add() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let cfg = tiny_config(0);
     let mut weights = tiny_weights(&cfg, "vision_tower");
     cast_weight(
@@ -371,6 +375,7 @@ fn observed_forward_casts_position_to_patch_dtype_before_residual_add() {
 
 #[test]
 fn observed_forward_reports_all_tower_stages_without_production_path_flags() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let cfg = tiny_config(2);
     let weights = tiny_weights(&cfg, "vision_tower");
     let encoder =

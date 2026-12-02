@@ -80,6 +80,7 @@ const EPS: f32 = f32::EPSILON;
 
 #[test]
 fn config_defaults_match_13b() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args: ModelArgs = serde_json::from_str(r#"{"model_type": "talkie"}"#).unwrap();
     assert_eq!(args.hidden_size, 5120);
     assert_eq!(args.num_hidden_layers, 40);
@@ -142,6 +143,7 @@ fn sanitize_renames_bare_lm_head_and_drops_rotary_buffers() {
 
 #[test]
 fn rope_uses_the_negated_table() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (head_dim, base) = (8usize, 1_000_000.0f32);
     // The shared table equals upstream `-(theta ** (arange(0, D, 2) / D))`.
     let table = to_vec(&mirrored_rope_freqs(head_dim, base));
@@ -203,6 +205,7 @@ fn tiny_attention(num_heads: usize, head_dim: usize, head_gain: &[f32]) -> Atten
 
 #[test]
 fn qk_norm_follows_rope_and_head_gain_follows_the_norm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (heads, head_dim) = (2usize, 8usize);
     let gains = [1.5f32, -0.5];
     let attn = tiny_attention(heads, head_dim, &gains);

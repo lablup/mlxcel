@@ -308,6 +308,7 @@ fn a_question_without_instructions_is_invalid() {
 
 #[test]
 fn head_sanitize_splits_pytorch_attention_and_sequential_indices() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut raw = mlxcel_core::weights::WeightMap::new();
     let packed: Vec<f32> = (0..12).map(|v| v as f32).collect();
     let tensor = |values: &[f32], shape: &[i32]| mlxcel_core::from_slice_f32(values, shape);
@@ -360,6 +361,7 @@ fn head_sanitize_splits_pytorch_attention_and_sequential_indices() {
 
 #[test]
 fn batches_pad_right_and_mark_missing_options_invalid() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let rows = vec![(vec![1, 2, 3, 4], vec![1, 2, 3]), (vec![5, 6], vec![1])];
     let batch = MarkerBatch::pad(&rows, 9).expect("pads");
     assert_eq!((batch.rows, batch.length, batch.options), (2, 4, 3));

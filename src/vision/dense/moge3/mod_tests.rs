@@ -63,6 +63,7 @@ fn assert_close(actual: &mlxcel_core::MlxArray, expected: &mlxcel_core::MlxArray
 
 #[test]
 fn moge3_sparse_primitives_match_authentic_six_voxel_oracle() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let oracle: Value = serde_json::from_str(include_str!(
         "../../../../tests/fixtures/moge3/sparse-oracle.json"
     ))
@@ -131,6 +132,7 @@ fn moge3_sparse_primitives_match_authentic_six_voxel_oracle() {
 
 #[test]
 fn moge3_geometry_recovers_known_focal_and_nonzero_shift() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../../tests/fixtures/moge3/geometry-search-oracle.json"
     ))
@@ -195,6 +197,7 @@ fn moge3_geometry_recovers_known_focal_and_nonzero_shift() {
 
 #[test]
 fn moge3_conv_transpose_sanitizer_is_idempotent() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let source = mlxcel_core::reshape(&mlxcel_core::arange_f32(0.0, 48.0, 1.0), &[4, 3, 2, 2]);
     let once = sanitize_conv_transpose_weight(&source, 4, 3).unwrap();
     assert_eq!(mlxcel_core::array_shape(&once), vec![3, 2, 2, 4]);
@@ -362,6 +365,7 @@ fn moge3_sparse_public_inputs_fail_closed() {
 
 #[test]
 fn moge3_processor_scales_integer_images_and_rejects_invalid_float_ranges() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let image =
         image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(1, 1, vec![0, 128, 255]).unwrap());
     let array = image_to_array(&image).unwrap();

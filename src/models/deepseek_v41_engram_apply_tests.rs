@@ -58,6 +58,7 @@ fn tokens(values: &[f32], shape: &[i32]) -> mlxcel_core::UniquePtr<mlxcel_core::
 
 #[test]
 fn disabling_engram_leaves_the_stream_untouched() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let engram = test_engram();
     let x = tokens(&deterministic(16, 0.5, 2.0), &[1, 2, 2, 4]);
     let hash = mlxcel_core::from_slice_i64(&[0, 1, 2, 3, 4, 5, 6, 7], &[1, 2, 4]);
@@ -67,6 +68,7 @@ fn disabling_engram_leaves_the_stream_untouched() {
 
 #[test]
 fn enabling_engram_changes_the_residual_at_decided_positions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let engram = test_engram();
     let x = tokens(&deterministic(16, 0.5, 2.0), &[1, 2, 2, 4]);
     let hash = mlxcel_core::from_slice_i64(&[0, 1, 2, 3, 4, 5, 6, 7], &[1, 2, 4]);
@@ -87,6 +89,7 @@ fn enabling_engram_changes_the_residual_at_decided_positions() {
 
 #[test]
 fn a_false_token_mask_shuts_the_gate() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let engram = test_engram();
     let x = tokens(&deterministic(16, 0.5, 2.0), &[1, 2, 2, 4]);
     let hash = mlxcel_core::from_slice_i64(&[0, 1, 2, 3, 4, 5, 6, 7], &[1, 2, 4]);

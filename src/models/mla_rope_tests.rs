@@ -77,6 +77,7 @@ fn pe_rows(heads: i32, len: i32, dims: i32) -> UniquePtr<MlxArray> {
 /// upstream `YarnRoPE` at their real rope width.
 #[test]
 fn yarn_tables_match_upstream_at_checkpoint_geometry() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let cases = [
         // DeepSeek-V3 / Kimi-K2: factor 40 over 4096 at rope_theta 1e4.
@@ -128,6 +129,7 @@ fn yarn_tables_match_upstream_at_checkpoint_geometry() {
 /// `deepseek_yarn` is the same table as `yarn`, upstream and here.
 #[test]
 fn deepseek_yarn_alias_builds_the_yarn_table() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let yarn = block(r#"{"type": "yarn", "factor": 8, "original_max_position_embeddings": 64}"#);
     let alias =
@@ -142,6 +144,7 @@ fn deepseek_yarn_alias_builds_the_yarn_table() {
 /// `fast_rope(.., base, 1.0, offset)` call, single and batched.
 #[test]
 fn absent_block_keeps_the_exact_plain_rope_call() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let x = pe_rows(2, 3, 8);
     for rope in [
@@ -167,6 +170,7 @@ fn absent_block_keeps_the_exact_plain_rope_call() {
 /// A YaRN magnitude other than 1 scales only the rotated features.
 #[test]
 fn magnitude_scales_only_the_rotated_dims() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let b = block(
         r#"{"type": "yarn", "factor": 16, "original_max_position_embeddings": 32,
@@ -208,6 +212,7 @@ fn v3_weights(cfg: &DeepSeekV3Config) -> mlxcel_core::weights::WeightMap {
 /// plain call without a block.
 #[test]
 fn deepseek_v3_yarn_block_changes_q_pe_past_the_original_context() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let plain_cfg = test_config_dense_direct_q();
     let yarn_cfg = yarn_v3_config();

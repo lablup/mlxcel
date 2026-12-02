@@ -129,6 +129,7 @@ fn limits_admit_a_matching_frame() {
 /// bytes is rejected at decode instead of only in `validate_raw_tensor`.
 #[test]
 fn float16_scalar_round_trips_and_empty_scalar_is_rejected() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let bits = 0x3C00u16.to_le_bytes(); // 1.0 in float16
     let wire = serialize_tensor(
         TensorDtype::Float16,

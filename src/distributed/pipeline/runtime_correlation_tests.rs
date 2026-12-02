@@ -417,6 +417,7 @@ fn first_value(logits: &MlxArray) -> f32 {
 
 #[test]
 fn exchange_drops_run_result_from_non_stage_source() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fx = fixture(Mode::ForgedSource, Duration::from_secs(5));
     let logits = forward(&fx).expect("legitimate reply must still arrive");
     assert_eq!(
@@ -428,6 +429,7 @@ fn exchange_drops_run_result_from_non_stage_source() {
 
 #[test]
 fn exchange_drops_run_result_with_wrong_nonce() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fx = fixture(Mode::WrongNonce, Duration::from_secs(5));
     let logits = forward(&fx).expect("legitimate reply must still arrive");
     assert_eq!(first_value(logits.as_ref().unwrap()), LEGIT_FILL);
@@ -435,6 +437,7 @@ fn exchange_drops_run_result_with_wrong_nonce() {
 
 #[test]
 fn exchange_drops_run_result_with_wrong_request_id() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fx = fixture(Mode::WrongRequestId, Duration::from_secs(5));
     let logits = forward(&fx).expect("legitimate reply must still arrive");
     assert_eq!(first_value(logits.as_ref().unwrap()), LEGIT_FILL);
@@ -444,6 +447,7 @@ fn exchange_drops_run_result_with_wrong_request_id() {
 /// decoded (#2716).
 #[test]
 fn forward_rejects_logits_with_wrong_vocab_dimension() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fx = fixture(Mode::WrongShape, Duration::from_secs(5));
     let err = forward(&fx)
         .err()
@@ -459,6 +463,7 @@ fn forward_rejects_logits_with_wrong_vocab_dimension() {
 
 #[test]
 fn exchange_timeout_is_absolute_under_frame_flood() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fx = fixture(Mode::Flood, Duration::from_millis(200));
     let started = Instant::now();
     let err = forward(&fx).err().expect("flooded exchange must time out");
@@ -478,6 +483,7 @@ fn exchange_timeout_is_absolute_under_frame_flood() {
 /// `RunResult` comes from the last stage (#2694).
 #[test]
 fn run_result_from_last_stage_completes_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fx = fixture_two_stage(Mode::ResultFromLastStage, Duration::from_secs(5));
     let logits = forward(&fx).expect("the last stage's RunResult must complete the exchange");
     assert_eq!(first_value(logits.as_ref().unwrap()), LEGIT_FILL);
@@ -487,6 +493,7 @@ fn run_result_from_last_stage_completes_forward() {
 /// multi-stage pipeline: it is dropped and the exchange times out.
 #[test]
 fn run_result_from_entry_stage_is_dropped_in_multi_stage_pipeline() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fx = fixture_two_stage(Mode::ResultFromEntryStage, Duration::from_millis(300));
     let err = forward(&fx)
         .err()
@@ -499,6 +506,7 @@ fn run_result_from_entry_stage_is_dropped_in_multi_stage_pipeline() {
 /// once instead of waiting out `stage_timeout` (#2712 item 1).
 #[test]
 fn error_from_last_stage_fails_forward_promptly() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fx = fixture_two_stage(Mode::ErrorFromLastStage, Duration::from_secs(5));
     let started = Instant::now();
     let err = forward(&fx)
@@ -516,6 +524,7 @@ fn error_from_last_stage_fails_forward_promptly() {
 /// this exchange's reply: it is dropped and the exchange times out.
 #[test]
 fn error_from_last_stage_with_wrong_request_id_is_dropped() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fx = fixture_two_stage(
         Mode::ErrorFromLastStageWrongRequestId,
         Duration::from_millis(300),
@@ -530,6 +539,7 @@ fn error_from_last_stage_with_wrong_request_id_is_dropped() {
 /// The same with a wrong nonce: dropped, timeout.
 #[test]
 fn error_from_last_stage_with_wrong_nonce_is_dropped() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fx = fixture_two_stage(
         Mode::ErrorFromLastStageWrongNonce,
         Duration::from_millis(300),

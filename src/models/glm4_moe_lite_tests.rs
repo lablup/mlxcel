@@ -269,6 +269,7 @@ fn logits_with_gate_and_mask(
 
 #[test]
 fn four_token_step_on_a_warm_cache_matches_across_both_attention_paths() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let model = tiny_batched_model();
 
@@ -346,6 +347,7 @@ const PROMPT: [u32; 8] = [3, 7, 11, 5, 1, 9, 14, 2];
 /// absorbed and the materializing side, and matches the explicit-mask form.
 #[test]
 fn rope_folded_prefill_matches_the_additive_rope_score_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let (weights, args) = tiny_random_weights_and_args(2);
     let model = Glm4MoeLiteModel::from_weights(&weights, &args).expect("tiny model loads");

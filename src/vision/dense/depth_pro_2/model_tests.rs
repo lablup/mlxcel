@@ -32,6 +32,7 @@ fn edge_padding_reaches_the_next_multiple_of_32() {
 
 #[test]
 fn edge_padding_repeats_the_last_row_column_and_corner() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // One frame, 2x3, one channel per position is enough to read the layout.
     let x = ramp([1, 2, 3, 3]);
     let source = array_to_vec_f32(&x);

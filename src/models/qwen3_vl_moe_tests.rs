@@ -313,6 +313,7 @@ fn qwen3_vl_moe_switch_linear_rejects_quantization_params_that_would_abort_gathe
 /// `fused_moe_kernels_available()`.
 #[test]
 fn qwen3_vl_moe_fused_kernel_declines_experts_wider_than_the_dff_bound() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if std::env::var_os("MLXCEL_FUSED_MOE_MAX_DFF").is_some() {
         eprintln!(
             "skipping: MLXCEL_FUSED_MOE_MAX_DFF is set, so the default bound this test pins is \

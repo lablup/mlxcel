@@ -53,6 +53,7 @@ fn insert_quantized(
 
 #[test]
 fn quantized_base_and_extension_are_dequantized_before_concat_and_lookup() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let base = dense(3, -0.25);
     let extension = dense(2, 0.5);
     let mut weights = WeightMap::new();

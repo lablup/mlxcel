@@ -523,6 +523,7 @@ mod tests {
 
     #[test]
     fn concatenated_shared_experts_equal_explicit_expert_sum() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         const TOKENS: usize = 2;
         const SHARED: usize = 2;
         const WIDTH: usize = 2;
@@ -593,6 +594,7 @@ mod tests {
     /// quantization tolerance.
     #[test]
     fn inkling_sparse_moe_routes_one_token_affine_through_fused_kernel() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         if !mlxcel_core::fused_moe_kernels_available() {
             eprintln!("skipping: this backend has no fused MoE kernel port (#1803)");
             return;
@@ -682,6 +684,7 @@ mod tests {
     /// repeat broadcast.
     #[test]
     fn inkling_moe_route_kernel_matches_graph_routing() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         if !mlxcel_core::metal_is_available() {
             eprintln!("skipping: no Metal backend for the MoE route kernel (#2479)");
             return;
@@ -752,6 +755,7 @@ mod tests {
     /// quantization tolerance.
     #[test]
     fn inkling_sparse_moe_routes_one_token_affine_through_down_combine_kernel() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         if !inkling_moe_kernels_available() {
             eprintln!("skipping: this backend has no Inkling MoE kernel port (#2479)");
             return;
@@ -880,6 +884,7 @@ mod tests {
     /// per-expert sidecar scales via `forward_fused_kernel`.
     #[test]
     fn inkling_sparse_moe_with_expert_scales_stays_on_scaled_gather_path() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let mut moe = honest_affine_sparse_moe();
         let gate_scale = mlxcel_core::from_slice_f32(&[2.5, 0.25], &[FUSED_ROUTED]);
         let out_scale = mlxcel_core::from_slice_f32(&[3.0, 0.5], &[FUSED_ROUTED]);

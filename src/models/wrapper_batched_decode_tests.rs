@@ -106,6 +106,7 @@ fn point_prefill(
 
 #[test]
 fn molmo_point_batched_transformer_preserves_pre_ln_and_extended_head_semantics() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_molmo_point_language_model();
 
     let expected: Vec<_> = PROMPTS

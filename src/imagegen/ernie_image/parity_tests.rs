@@ -314,6 +314,7 @@ fn red_panda(size: u32, steps: u32, guidance: f32) -> ImageRequest {
 #[test]
 #[ignore = "needs models/mlx/ernie-image-turbo and a GPU"]
 fn turbo_generation_and_edit_match_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(root) = checkpoint("MLXCEL_ERNIE_IMAGE_TURBO", "ernie-image-turbo") else {
         return;
     };
@@ -336,6 +337,7 @@ fn turbo_generation_and_edit_match_upstream() {
 #[test]
 #[ignore = "needs models/mlx/ernie-image and a GPU"]
 fn base_generation_with_cfg_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(root) = checkpoint("MLXCEL_ERNIE_IMAGE_BASE", "ernie-image") else {
         return;
     };
@@ -350,6 +352,7 @@ fn base_generation_with_cfg_matches_upstream() {
 #[test]
 #[ignore = "needs models/mlx/ernie-image, MLXCEL_ERNIE_IMAGE_ORACLE_DIR and a GPU"]
 fn base_cfg_eight_step_control_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(root) = checkpoint("MLXCEL_ERNIE_IMAGE_BASE", "ernie-image") else {
         return;
     };

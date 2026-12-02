@@ -229,6 +229,7 @@ fn to_vec_f32(a: &MlxArray) -> Vec<f32> {
 
 #[test]
 fn encoder_is_bidirectional() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Changing the LAST input token must change the FIRST position's encoder
     // state; a causal encoder could not do that.
     let model = tiny_model();
@@ -250,6 +251,7 @@ fn encoder_is_bidirectional() {
 
 #[test]
 fn encode_embeds_matches_encode_tokens() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let ids = mlxcel_core::from_slice_i32(&[0, 5, 6, 2], &[1, 4]);
     let via_tokens = to_vec_f32(&model.encode_tokens(&ids));
@@ -267,6 +269,7 @@ fn encode_embeds_matches_encode_tokens() {
 /// logits as a single teacher-forced full-sequence pass.
 #[test]
 fn incremental_decode_matches_full_sequence() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let src = mlxcel_core::from_slice_i32(&[0, 5, 6, 7, 2], &[1, 5]);
     let enc = model.encode_tokens(&src);
@@ -305,6 +308,7 @@ fn incremental_decode_matches_full_sequence() {
 /// offset-aware causal mask.
 #[test]
 fn prefill_then_steps_matches_full_sequence() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let src = mlxcel_core::from_slice_i32(&[0, 5, 6, 2], &[1, 4]);
     let enc = model.encode_tokens(&src);
@@ -413,6 +417,7 @@ fn generate_greedy_round_trip_produces_valid_tokens() {
 /// assertion would fail.
 #[test]
 fn sequential_requests_reuse_no_encoder_state() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let src_a = [0i32, 5, 6, 7, 2];
     let src_b = [0i32, 9, 3, 4, 2];

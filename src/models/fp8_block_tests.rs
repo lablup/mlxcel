@@ -163,6 +163,7 @@ fn block_fp8_fixture(prefix: &str, rows: usize, cols: usize, seed: u64) -> Block
 /// against an independently written reference catches them.
 #[test]
 fn fp8_block_requantize_matches_direct_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 130x160 is deliberately not block-aligned on either axis: rows need
     // padding to 256 and columns to 256, so the trailing partial blocks and
     // the slice back to the original extent are both exercised. 160 is still a
@@ -259,6 +260,7 @@ fn fp8_block_requantize_matches_direct_path() {
 /// padded trailing blocks are part of what is being bounded.
 #[test]
 fn fp8_block_requantize_round_trip_stays_within_half_an_e4m3_step() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = block_fp8_fixture("model.layers.0.mlp.down_proj", 130, 160, 0x51D3_9E11);
     let converted = requantize_block_fp8_weights(fixture.weights, SUPPORTED_FP8_BLOCK)
         .expect("block FP8 requantization");
@@ -324,6 +326,7 @@ fn fp8_block_requantize_round_trip_stays_within_half_an_e4m3_step() {
 /// common case silently took a different route.
 #[test]
 fn fp8_block_requantize_matches_direct_path_when_block_aligned() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = block_fp8_fixture("model.layers.1.self_attn.q_proj", 256, 128, 0x0BAD_F00D);
     let rows = fixture.rows as i32;
     let cols = fixture.cols as i32;
@@ -360,6 +363,7 @@ fn fp8_block_requantize_matches_direct_path_when_block_aligned() {
 /// device LUT lookup exactly.
 #[test]
 fn fp8_block_requantize_decodes_every_finite_e4m3_byte() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // One row of 256 columns holds every byte; the block scale is 1.0 so the
     // reconstruction is the decode alone.
     let bytes: Vec<u8> = (0..=u8::MAX).collect();

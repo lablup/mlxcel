@@ -28,11 +28,11 @@ fn exact(actual: &MlxArray, expected: &MlxArray, label: &str) {
 
 #[test]
 fn objects_focal_solver_authentic_backend_oracle() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Reductions and fused arithmetic are backend-specific. CPU and gfx1151
     // fixtures use the same actual sampled inputs and exact per-step states.
     // Hold the default device so a concurrent CPU guard cannot move it after
     // the backend is chosen.
-    let _device_lock = mx::streams::lock_default_device();
     let gpu = mx::default_device_is_gpu();
     if gpu && mx::rocm_arch::device_gfx_target() != Some("gfx1151") {
         eprintln!("Skipping Objects focal GPU oracle: authenticated GPU capture requires gfx1151");
@@ -97,6 +97,7 @@ fn objects_focal_solver_authentic_backend_oracle() -> Result<()> {
 
 #[test]
 fn objects_focal_wrapper_recovers_known_camera() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let uv = normalized_view_plane_uv_with_policy(64, 64, None, Policy::Objects)?;
     let u = mx::slice(&uv, &[0, 0, 0], &[64, 64, 1]);
     let v = mx::slice(&uv, &[0, 0, 1], &[64, 64, 2]);
@@ -120,6 +121,7 @@ fn objects_focal_wrapper_recovers_known_camera() -> Result<()> {
 
 #[test]
 fn objects_focal_wrapper_preserves_degenerate_and_fixed_fallbacks() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let points = mx::broadcast_to(
         &mx::from_slice_f32(&[0., 0., 1.], &[1, 1, 1, 3]),
         &[1, 64, 64, 3],

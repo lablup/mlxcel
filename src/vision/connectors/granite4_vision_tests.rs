@@ -31,6 +31,7 @@ fn to_vec(x: &MlxArray) -> Vec<f32> {
 
 #[test]
 fn window_unwindow_round_trip_is_identity() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 1 tile, 12x12 grid, window 4 -> 9 windows of 16, C=2. Un-window must
     // recover the original.
     let (nt, s, win, c) = (1i32, 12i32, 4i32, 2i32);
@@ -49,6 +50,7 @@ fn window_unwindow_round_trip_is_identity() {
 
 #[test]
 fn mean_pool_downsampler_equals_block_mean() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 1 tile, 24x24 grid, C=1: the value at (r,c) is r*24 + c. A 2x2 block mean
     // at output (or, oc) averages input rows {2*or, 2*or+1} x cols {2*oc, 2*oc+1}.
     let (nt, c) = (1i32, 1i32);
@@ -76,6 +78,7 @@ fn mean_pool_downsampler_equals_block_mean() {
 
 #[test]
 fn strided_downsampler_selects_expected_offset() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Same numbered 24x24 grid; strided (row_off, col_off) selects input
     // (2*or + row_off, 2*oc + col_off).
     let side = 24usize;

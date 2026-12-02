@@ -99,6 +99,7 @@ fn zero_mla_attention() -> KimiMLAAttention {
 
 #[test]
 fn kimi_mla_applies_the_repository_causal_mask_as_additive_values() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let scores = mlxcel_core::from_slice_f32(
         &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
         &[1, 1, 3, 3],
@@ -116,6 +117,7 @@ fn kimi_mla_applies_the_repository_causal_mask_as_additive_values() {
 
 #[test]
 fn kimi_mla_multi_token_prefill_keeps_the_last_query_row_finite() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let attention = zero_mla_attention();
     let hidden = mlxcel_core::zeros(&[1, 3, 32], mlxcel_core::dtype::FLOAT32);
     let mask = create_causal_mask(3, 0);
@@ -190,6 +192,7 @@ fn max_abs_diff(a: &mlxcel_core::MlxArray, b: &mlxcel_core::MlxArray) -> f32 {
 /// (absorbed) and an explicit mask.
 #[test]
 fn kimi_mla_rope_folded_prefill_matches_the_manual_score_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let attention = random_mla_attention();
     let x = mlxcel_core::from_slice_f32(&noise(7, 6 * 32, 1.0), &[1, 6, 32]);
     let token = |i: i32| mlxcel_core::slice(&x, &[0, i, 0], &[1, i + 1, 32]);

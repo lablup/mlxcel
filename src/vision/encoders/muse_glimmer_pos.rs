@@ -270,6 +270,7 @@ mod tests {
 
     #[test]
     fn interpolation_uses_zero_padding_at_runtime_grid_edges() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let mut table = vec![0.0f32; 32 * 32];
         table[0] = 1.0;
         let table = mlxcel_core::from_slice_f32(&table, &[32 * 32, 1]);
@@ -282,6 +283,7 @@ mod tests {
 
     #[test]
     fn interpolation_samples_32_by_32_center_to_single_runtime_patch() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let table = (0..32)
             .flat_map(|y| (0..32).map(move |x| y as f32 * 100.0 + x as f32))
             .collect::<Vec<_>>();
@@ -295,6 +297,7 @@ mod tests {
 
     #[test]
     fn rope_uses_width_height_interleaved_reference_order() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let rope = muse_2d_rope(&[(1, 2, 3)], 8, 10_000.0).unwrap();
         let values = to_vec_f32(&rope);
         let second_token = &values[8..16];
@@ -311,6 +314,7 @@ mod tests {
 
     #[test]
     fn rope_plus_one_offset_changes_the_origin_token() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let rope = muse_2d_rope(&[(1, 1, 1)], 8, 10_000.0).unwrap();
         let values = to_vec_f32(&rope);
         let expected = [1.0, 0.01, 1.0, 0.01, 1.0, 0.01, 1.0, 0.01];

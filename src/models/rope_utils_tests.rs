@@ -279,6 +279,7 @@ fn a_llama3_block_with_a_negative_factor_falls_back_to_the_plain_table() {
 
 #[test]
 fn a_llama3_block_with_the_band_factors_equal_still_builds_a_table() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `Llama-4-Scout-17B-16E` declares `low_freq_factor` and `high_freq_factor`
     // both 1.0. That is well defined rather than degenerate: the medium band
     // `wavelen > L / hf && wavelen < L / lf` is empty, so the interpolation
@@ -301,6 +302,7 @@ fn a_llama3_block_with_the_band_factors_equal_still_builds_a_table() {
 
 #[test]
 fn llama3_freqs_match_reference_bands() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Llama 3.1 8B: head_dim 128, rope_theta 500000, factor 8, lf 1, hf 4,
     // original context 8192. Computed here in f64 from the closed form in
     // `Llama3RoPE.__init__` so the assertion does not restate the
@@ -358,6 +360,7 @@ fn llama3_freqs_match_reference_bands() {
 
 #[test]
 fn llama3_leaves_the_high_band_alone_and_scales_the_low_band_by_factor() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The two endpoints stated in the issue, checked directly: pair 0 is the
     // highest frequency (shortest wavelength) and must be untouched, and pair 63
     // is the lowest and must be exactly `base^(126/128) * factor`.
@@ -375,6 +378,7 @@ fn llama3_leaves_the_high_band_alone_and_scales_the_low_band_by_factor() {
 
 #[test]
 fn a_larger_factor_moves_more_pairs_out_of_the_high_band() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Llama 3.2 1B/3B declare `factor: 32`. The band boundaries do not depend on
     // the factor, so the same pairs change bands; what changes is how far the
     // low band is pushed. Asserting the ratio catches a table that silently
@@ -414,6 +418,7 @@ fn a_larger_factor_moves_more_pairs_out_of_the_high_band() {
 
 #[test]
 fn the_defaults_match_upstreams_when_the_block_omits_the_band_factors() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `Llama3RoPE.__init__` indexes `factor` and `get`s the rest with 1.0, 4.0
     // and 8192. A block that names only the scheme and the factor must therefore
     // build the same table as one that spells all four out.
@@ -443,6 +448,7 @@ fn the_defaults_match_upstreams_when_the_block_omits_the_band_factors() {
 
 #[test]
 fn duplicate_hands_out_an_equal_table() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Every decoder layer of a model gets a `duplicate` of one computation.
     // A duplicate that returned a different table would rotate one layer
     // differently from the rest, which produces correctly shaped activations
@@ -492,6 +498,7 @@ fn a_yarn_block_builds_a_half_width_table_with_the_temperature_mscale() {
 
 #[test]
 fn yarn_interpolates_the_low_band_and_extrapolates_the_high_band() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let factor = 8.0f32;
     let declared = spec(
         r#"{"rope_type": "yarn", "factor": 8.0,
@@ -549,6 +556,7 @@ fn a_yarn_block_missing_its_factor_falls_back_to_the_plain_table() {
 
 #[test]
 fn yarn_duplicate_hands_out_an_equal_table_and_mscale() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let declared = spec(
         r#"{"rope_type": "yarn", "factor": 4.0,
             "original_max_position_embeddings": 8192}"#,
@@ -564,6 +572,7 @@ fn yarn_duplicate_hands_out_an_equal_table_and_mscale() {
 
 #[test]
 fn yarn_orig_ctx_falls_back_to_the_training_context_then_4096() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The same factor over a longer original context moves the correction band
     // to higher pair indices, so more of the table stays extrapolated.
     let block = r#"{"rope_type": "yarn", "factor": 8.0}"#;
@@ -726,6 +735,7 @@ fn yarn_table_before_truncate(case: YarnCase) -> Vec<f32> {
 
 #[test]
 fn yarn_truncate_default_is_bit_identical() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for case in yarn_cases().into_iter().chain(yarn_edge_cases()) {
         let before: Vec<u32> = yarn_table_before_truncate(case)
             .into_iter()
@@ -743,6 +753,7 @@ fn yarn_truncate_default_is_bit_identical() {
 
 #[test]
 fn yarn_truncate_false_matches_gpt_oss_builder() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use crate::models::gpt_oss_common::{YarnRopeParams, yarn_rope_freqs};
 
     let mut changed = 0;
@@ -777,6 +788,7 @@ fn yarn_truncate_false_matches_gpt_oss_builder() {
 
 #[test]
 fn reads_truncate_flag() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let block = |truncate: &str| {
         spec(&format!(
             r#"{{"rope_type": "yarn", "factor": 4.0, "truncate": {truncate}}}"#
@@ -815,6 +827,7 @@ fn reads_truncate_flag() {
 /// floored-and-ceiled table bit for bit.
 #[test]
 fn yarn_truncate_toggle_on_the_plamo3_geometry() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let case = YarnCase {
         dims: 128,
         factor: 256.0,

@@ -44,6 +44,7 @@ fn maps() -> (WeightMap, WeightMap) {
 
 #[test]
 fn quantized_glm_position_lookup_and_interpolation_matches_explicit_dequantize() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (packed, dense) = maps();
     let config = Glm4vVisionConfig {
         depth: 0,

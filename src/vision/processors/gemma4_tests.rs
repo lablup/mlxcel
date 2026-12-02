@@ -326,6 +326,7 @@ fn synth_solid_color_video(
 #[test]
 #[ignore = "needs ffmpeg 5.0+ on PATH; run `make verify-test-video`"]
 fn process_videos_pixel_values_match_input_color() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !video_capability_available("process_videos_pixel_values_match_input_color") {
         return;
     }
@@ -572,6 +573,7 @@ fn placeholder_expansion_matches_feature_count_for_multiple_images() {
 
 #[test]
 fn default_path_is_byte_identical_to_configured_budget() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let processor = Gemma4Processor::new(16, 280, 3);
     let images = vec![synthetic_rgb(640, 480, 120), synthetic_rgb(333, 777, 40)];
 

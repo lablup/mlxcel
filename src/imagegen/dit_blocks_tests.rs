@@ -152,6 +152,7 @@ fn rope() -> MRoPE {
 
 #[test]
 fn timestep_embedder_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut w = WeightMap::new();
     linear_keys(&mut w, "t_embedder", "linear1", 1024, 16, true);
     linear_keys(&mut w, "t_embedder", "linear2", ADALN, 1024, true);
@@ -162,6 +163,7 @@ fn timestep_embedder_matches_upstream() {
 
 #[test]
 fn feed_forward_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut w = WeightMap::new();
     feed_forward_keys(&mut w, "feed_forward", "");
     let ff = FeedForward::load(&w, "feed_forward").unwrap();
@@ -171,6 +173,7 @@ fn feed_forward_matches_upstream() {
 
 #[test]
 fn mrope_frequencies_match_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (cos, sin) = rope().compute_freqs(&positions()).unwrap();
     assert_eq!(mlxcel_core::array_shape(&cos), [1, 6, 16]);
     assert_matches("rope_cos", &cos, &refs()["rope_cos"]);
@@ -179,6 +182,7 @@ fn mrope_frequencies_match_upstream() {
 
 #[test]
 fn device_mrope_frequencies_match_upstream_and_the_host_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (cos, sin) = rope().compute_freqs_on_device(&positions()).unwrap();
     assert_matches("rope_cos", &cos, &refs()["rope_cos"]);
     assert_matches("rope_sin", &sin, &refs()["rope_sin"]);
@@ -218,6 +222,7 @@ fn mrope_rejects_bad_inputs() {
 
 #[test]
 fn apply_rotary_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (cos, sin) = rope().compute_freqs(&positions()).unwrap();
     let q = det("q", &[1, 6, HEADS, HEAD_DIM], 1.0, 0.0);
     let out = apply_rotary(&q, &cos, &sin).unwrap();
@@ -226,6 +231,7 @@ fn apply_rotary_matches_upstream() {
 
 #[test]
 fn apply_rotary_is_a_rotation_and_position_zero_is_the_identity() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let q = det("q", &[1, 6, HEADS, HEAD_DIM], 1.0, 0.0);
     let zeros = mlxcel_core::zeros(&[1, 6, 3], dtype::FLOAT32);
     let (cos, sin) = rope().compute_freqs(&zeros).unwrap();
@@ -245,6 +251,7 @@ fn apply_rotary_is_a_rotation_and_position_zero_is_the_identity() {
 
 #[test]
 fn modulated_block_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let w = block_weights("layers.0", true);
     let block = ZImageTransformerBlock::load(
         &w,
@@ -265,6 +272,7 @@ fn modulated_block_matches_upstream() {
 
 #[test]
 fn attention_mask_is_honored() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let w = block_weights("layers.0", true);
     let block = ZImageTransformerBlock::load(
         &w,
@@ -298,6 +306,7 @@ fn attention_mask_is_honored() {
 
 #[test]
 fn plain_block_matches_upstream_and_needs_no_adaln() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let w = block_weights("context_refiner.0", false);
     let block = ZImageTransformerBlock::load(
         &w,
@@ -355,6 +364,7 @@ fn loading_a_modulated_block_from_unmodulated_weights_names_the_key() {
 
 #[test]
 fn final_layer_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut w = WeightMap::new();
     linear_keys(&mut w, "final_layer", "linear", OUT, DIM, true);
     linear_keys(
@@ -377,6 +387,7 @@ fn final_layer_matches_upstream() {
 
 #[test]
 fn rope_precision_decides_the_block_output_dtype_for_half_precision() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (cos, sin) = rope().compute_freqs(&positions()).unwrap();
     let to_half = |a: UniquePtr<MlxArray>| mlxcel_core::astype(&a, dtype::FLOAT16);
     let w: WeightMap = block_weights("layers.0", true)
@@ -420,6 +431,7 @@ fn rope_precision_decides_the_block_output_dtype_for_half_precision() {
 
 #[test]
 fn sanitize_maps_the_source_names() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let marker = |n: f32| mlxcel_core::from_slice_f32(&[n], &[1]);
     let mut w = WeightMap::new();
     for (i, key) in [
@@ -458,6 +470,7 @@ fn sanitize_maps_the_source_names() {
 
 #[test]
 fn det_is_the_closed_form_the_python_generator_uses() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Pinned so a change to the generator is noticed on both sides.
     assert_eq!(fnv1a32("x"), 0xFD0C_5087);
     let first = to_vec(&det("x", &[1], 1.0, 0.0))[0];
@@ -480,6 +493,7 @@ mod chunk_tests;
 /// byte for byte on a bf16 final layer, where the two differ.
 #[test]
 fn bias_add_modes_match_their_compositions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut w = WeightMap::new();
     linear_keys(&mut w, "final_layer", "linear", 8, DIM, true);
     linear_keys(

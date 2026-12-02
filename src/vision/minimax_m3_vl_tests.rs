@@ -191,6 +191,7 @@ fn tiny_tower_weights(cfg: &MiniMaxM3VisionConfig) -> WeightMap {
 
 #[test]
 fn tower_loads_verbatim_keys_and_emits_merged_token_shape() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A single 2x2-patch-grid image (grid (1,2,2)) -> 4 patches -> 1 merged
     // token after the merge^2 fold. Exercises patch embed, pre_layrnorm, the
     // CLIP layer (cu_seqlens attention + 3D vision RoPE), and both projector
@@ -224,6 +225,7 @@ fn tower_loads_verbatim_keys_and_emits_merged_token_shape() {
 
 #[test]
 fn rope_axis_and_rot_dim_match_reference_arithmetic() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Pins the 3D vision RoPE split introduced by the review fix: axis_dim =
     // 2 * ((head_dim / 2) / 3 / 2) head dims per (t, h, w) axis, rot_dim =
     // 3 * axis_dim rotated, with head_dim - rot_dim trailing dims untouched.
@@ -272,6 +274,7 @@ fn rope_axis_and_rot_dim_match_reference_arithmetic() {
 
 #[test]
 fn projector_fold_concatenates_four_adjacent_patches_in_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The patch-merge fold is a row-major reshape [P, D] -> [P/4, 4*D]. The four
     // patches of a 2x2 merge cell are contiguous in the processor's patch
     // order, so the reshape must place patch i's features in the i-th D-slice.

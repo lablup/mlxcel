@@ -62,6 +62,7 @@ fn arr_to_vec_f32(arr: &MlxArray) -> Vec<f32> {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn prompt_kwarg_row_extracts_each_row_of_a_full_batch() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 3D `inputs_embeds`-shaped tensor `[B=3, T=2, H=2]`.
     let data: Vec<f32> = (0..3 * 2 * 2).map(|x| x as f32).collect();
     let v = mlxcel_core::from_slice_f32(&data, &[3, 2, 2]);
@@ -85,6 +86,7 @@ fn prompt_kwarg_row_extracts_each_row_of_a_full_batch() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn prompt_kwarg_row_handles_4d_per_layer_inputs_shape() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 4D `per_layer_inputs`-shaped tensor `[B=2, T=3, L=2, H=4]`. Issue
     // will exercise this exact rank for Gemma 4 E4B/E2B.
     let total = 2 * 3 * 2 * 4;
@@ -114,6 +116,7 @@ fn prompt_kwarg_row_handles_4d_per_layer_inputs_shape() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn prompt_kwarg_row_returns_single_row_for_broadcast_shape() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // When `shape[0] == 1` the helper returns the single row regardless of
     // the requested `row_idx`. Mirrors upstream's `v[:1]` fallback.
     let data: Vec<f32> = (0..6).map(|x| x as f32).collect();
@@ -143,6 +146,7 @@ fn prompt_kwarg_row_returns_none_for_empty_leading_axis() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn pad_sequence_aligned_right_pads_2d_attention_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 2D attention-mask shape: `[1, T]`. Pad from T=2 to T=4 with zeros
     // on the right (cold prefill path).
     let v = mlxcel_core::from_slice_i32(&[1, 1], &[1, 2]);
@@ -158,6 +162,7 @@ fn pad_sequence_aligned_right_pads_2d_attention_mask() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn pad_sequence_aligned_left_pads_2d_attention_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Mixed APC path uses left-padding so the suffix anchors right.
     let v = mlxcel_core::from_slice_i32(&[1, 1], &[1, 2]);
     let padded = pad_sequence_aligned_prompt_kwarg(v.as_ref().unwrap(), 4, PadSide::Left);
@@ -172,6 +177,7 @@ fn pad_sequence_aligned_left_pads_2d_attention_mask() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn pad_sequence_aligned_right_pads_3d_inputs_embeds() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 3D `inputs_embeds`-shaped tensor `[1, T=2, H=3]`. Pad to T=4.
     let data: Vec<f32> = (1..=6).map(|x| x as f32).collect();
     let v = mlxcel_core::from_slice_f32(&data, &[1, 2, 3]);
@@ -193,6 +199,7 @@ fn pad_sequence_aligned_right_pads_3d_inputs_embeds() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn pad_sequence_aligned_left_pads_4d_per_layer_inputs() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 4D `per_layer_inputs`-shaped tensor `[1, T=2, L=2, H=2]`. Pad to T=3.
     // This is the exact rank will exercise — the helper must
     // already produce correct output for this case so only has to
@@ -216,6 +223,7 @@ fn pad_sequence_aligned_left_pads_4d_per_layer_inputs() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn pad_sequence_aligned_is_noop_when_target_already_met() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `target_length <= current_length` must return a tensor with the
     // same shape and contents as the input.
     let v = mlxcel_core::from_slice_i32(&[1, 1, 1], &[1, 3]);
@@ -238,6 +246,7 @@ fn pad_sequence_aligned_is_noop_when_target_already_met() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn align_per_row_combines_slice_and_pad_for_inputs_embeds() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Build a `[B=2, T=3, H=2]` batched tensor. After per-row alignment
     // to target length 4 with right-padding, each row's slice is
     // `[1, 3, 2]` then padded out to `[1, 4, 2]`.
@@ -343,6 +352,7 @@ fn read_first_i32(arr: &MlxArray) -> i32 {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn forward_batched_with_seq_ids_dispatch_routes_each_row_to_its_seq_id() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = StubTextModel::new();
 
     // input_ids `[B=2, T=1]` with row 0 = 100, row 1 = 200.
@@ -383,6 +393,7 @@ fn forward_batched_with_seq_ids_dispatch_routes_each_row_to_its_seq_id() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn forward_batched_with_seq_ids_dispatch_single_row_uses_forward_with_sequence_id() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = StubTextModel::new();
     let input_ids = mlxcel_core::from_slice_i32(&[42], &[1, 1]);
     let mut row_caches: Vec<KVCache> = Vec::new();
@@ -409,6 +420,7 @@ fn forward_batched_with_seq_ids_dispatch_single_row_uses_forward_with_sequence_i
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn forward_batched_with_seq_ids_dispatch_no_seq_ids_falls_through_to_batched() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = StubTextModel::new();
     let input_ids = mlxcel_core::from_slice_i32(&[7, 8], &[2, 1]);
     let mut row0_caches: Vec<KVCache> = Vec::new();

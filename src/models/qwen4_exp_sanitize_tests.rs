@@ -117,6 +117,7 @@ fn checkpoint_layouts_map_onto_canonical_keys() {
 
 #[test]
 fn sanitize_splits_vision_drops_mtp_and_moves_conv_axes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = WeightMap::new();
     weights.insert("mtp.layers.0.mlp.gate.weight".into(), tensor(&[2, 2]));
     weights.insert("model.visual.patch_embed.proj.bias".into(), tensor(&[2]));
@@ -156,6 +157,7 @@ fn tied_embeddings_drop_the_lm_head() {
 
 #[test]
 fn per_expert_projections_are_stacked_in_expert_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = WeightMap::new();
     for expert in 0..3 {
         for projection in ["gate_proj", "up_proj", "down_proj"] {
@@ -181,6 +183,7 @@ fn per_expert_projections_are_stacked_in_expert_order() {
 
 #[test]
 fn fused_gate_up_experts_are_split_into_gate_and_up() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = WeightMap::new();
     weights.insert(
         "model.layers.0.mlp.experts.gate_up_proj".into(),

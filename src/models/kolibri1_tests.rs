@@ -261,6 +261,7 @@ fn sigmoid(x: f32) -> f32 {
 
 #[test]
 fn the_router_selects_on_raw_logits_plus_bias_and_weights_with_the_unbiased_sigmoid() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // logits + bias = [4, 3, 2, 0] selects {0, 1}. sigmoid(logits) + bias =
     // [0.98, 0.95, 3.27, 0.5] would select {2, 0}: the DeepSeek-V3 rule picks a
     // different expert here, so a port using it fails this test.
@@ -287,6 +288,7 @@ fn the_router_selects_on_raw_logits_plus_bias_and_weights_with_the_unbiased_sigm
 
 #[test]
 fn the_router_orders_by_selection_value_and_gathers_unbiased_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Selection = [1, 5.5, 2, 6]: descending order is 3, 1, 2. The weights are
     // the sigmoid of the raw logits at those indices, not of the biased values,
     // and they are not renormalized while `norm_topk_prob` is false.
