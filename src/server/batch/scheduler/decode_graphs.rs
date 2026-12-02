@@ -53,7 +53,8 @@ impl BatchScheduler {
     /// logprobs payload (a token bias is fine), no speculative dispatch
     /// drives the tick, and every row (pad rows included) keeps its KV in
     /// the paged pool. A `--max-kv-size` trim moves a row's page table,
-    /// which is staged data. Such a tick takes the
+    /// which is staged data. In the default mode a multi-row tick the
+    /// lookahead pipeline can run is left to the pipeline. Such a tick takes the
     /// synchronous step, where `Engine::step_padded` applies the same rule.
     ///
     /// Used by: `run_decode_tick`
@@ -83,7 +84,23 @@ impl BatchScheduler {
         if !self.engine.graph_rows(seq_ids, bucket) {
             return Some("a row keeps KV outside the paged pool, or the bucket is over the cap");
         }
+        // A replayed step is synchronous. Where the lookahead pipeline can
+        // run a multi-row tick, the default mode leaves the tick to it.
+        if self.decode_graph_mode.yields_to_lookahead()
+            && seq_ids.len() > 1
+            && self.lookahead_params(seq_ids).is_some()
+            && self.lookahead_safe()
+        {
+            return Some("the lookahead pipeline runs this multi-row tick");
+        }
         None
+    }
+
+    /// Arm or disarm the engine for a decode-graph step.
+    pub(super) fn arm_decode_graphs(&mut self, armed: bool) {
+        if let Some(graphs) = self.engine.decode_graphs_mut() {
+            graphs.arm(armed);
+        }
     }
 
     /// Publish the engine's decode-graph counters after a step.

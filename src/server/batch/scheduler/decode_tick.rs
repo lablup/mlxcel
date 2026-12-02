@@ -361,7 +361,9 @@ impl BatchScheduler {
                 None => seq_ids.to_vec(),
             };
             if !live.is_empty() {
+                self.arm_decode_graphs(true);
                 self.dispatch_sync_decode(&live);
+                self.arm_decode_graphs(false);
             }
             self.publish_decode_graph_stats();
             return;

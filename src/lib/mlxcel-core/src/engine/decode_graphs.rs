@@ -120,6 +120,11 @@ pub struct DecodeGraphs {
     capture_seconds: f64,
     /// Why the last failed capture failed.
     last_capture_error: Option<String>,
+    /// Whether the caller chose this step as a decode-graph step
+    /// ([`Self::arm`]). The engine builds the replayable structure only for
+    /// an armed step, so a tick the scheduler leaves to the lookahead
+    /// pipeline keeps the eager step whole.
+    armed: bool,
 }
 
 impl std::fmt::Debug for DecodeGraphs {
@@ -153,6 +158,7 @@ impl DecodeGraphs {
             suspended_until: None,
             capture_seconds: 0.0,
             last_capture_error: None,
+            armed: false,
         }
     }
 
@@ -170,6 +176,13 @@ impl DecodeGraphs {
             && self
                 .suspended_until
                 .is_none_or(|until| Instant::now() >= until)
+    }
+
+    /// Choose (or stop choosing) the engine's next steps as decode-graph
+    /// steps. The scheduler arms a tick it runs synchronously for this and
+    /// disarms after it.
+    pub fn arm(&mut self, armed: bool) {
+        self.armed = armed;
     }
 
     /// Whether matching steps are answered by a captured graph.
@@ -491,8 +504,9 @@ impl<M: LanguageModel> Engine<M> {
     }
 
     /// Whether `ids` padded to `bucket` rows may run as a decode-graph step,
-    /// as far as the rows' storage goes: decode graphs are on, the bucket is
-    /// within the cap and every row keeps every layer's KV in the paged
+    /// as far as the model and the rows' storage go: decode graphs are on,
+    /// the bucket is within the cap, the model batches, and every row keeps
+    /// every layer's KV in the paged
     /// pool, as plain per-layer caches or as scheduler-owned layer state (a
     /// dense or model-owned row has per-step shapes or addresses a graph
     /// cannot hold).
@@ -504,6 +518,13 @@ impl<M: LanguageModel> Engine<M> {
             .as_ref()
             .is_some_and(|g| g.accepts(bucket))
         {
+            return false;
+        }
+        // A graph step sends even a single row through the batched model
+        // entry. A model that does not batch is decoded one sequence at a
+        // time through the entry that carries its sequence id, so it keeps
+        // the eager step.
+        if !self.model.supports_batching() {
             return false;
         }
         ids.iter().all(|&id| match self.pool.layer_state(id) {
@@ -528,7 +549,9 @@ impl<M: LanguageModel> Engine<M> {
         rows: &[StepRow<'_, H>],
         pad_ids: &[SequenceId],
     ) -> Option<FusedSampleParams> {
-        self.decode_graphs.as_ref()?;
+        if !self.decode_graphs.as_ref()?.armed {
+            return None;
+        }
         let params = fused_params(rows).filter(greedy_draw)?;
         let mut all = Vec::with_capacity(ids.len() + pad_ids.len());
         all.extend_from_slice(ids);

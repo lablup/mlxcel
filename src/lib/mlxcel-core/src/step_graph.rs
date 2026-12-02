@@ -45,10 +45,13 @@ use crate::ffi::MlxArray;
 use crate::hardware::GpuBackendKind;
 
 /// Controls decode graphs. `0` switches them off and restores the eager
-/// step unchanged; `eager` keeps the replayable step structure but evaluates
-/// every step (the arm a parity run compares replay against); `verify`
-/// replays and then also evaluates each step, failing it on a mismatch.
-/// Unset or anything else is on. CUDA only.
+/// step unchanged; `always` replays every eligible step, including the
+/// multi-row ticks the lookahead pipeline could run; `eager` keeps the
+/// replayable step structure but evaluates every step (the arm a parity run
+/// compares replay against); `verify` replays and then also evaluates each
+/// step, failing it on a mismatch. Unset or anything else is the default:
+/// replay, except that a multi-row tick the lookahead pipeline can run stays
+/// with the pipeline. CUDA only.
 pub const DECODE_GRAPHS_ENV: &str = "MLXCEL_DECODE_GRAPHS";
 
 /// Largest decode bucket (rows after padding) that is captured; a larger
@@ -68,9 +71,15 @@ pub enum DecodeGraphMode {
     Off,
     /// The replayable step structure, evaluated every step.
     Structure,
-    /// Capture a step once and launch the captured graph for matching steps.
+    /// Capture a step once and launch the captured graph for matching
+    /// steps, except on a multi-row tick the lookahead pipeline can run: a
+    /// replayed step is synchronous, and on GB10 the pipelined eager step
+    /// measured faster than it at four and eight rows of a small model.
     Replay,
-    /// [`Self::Replay`], then evaluate the step too and compare the tokens.
+    /// [`Self::Replay`] for every eligible step, pipeline or not.
+    ReplayAlways,
+    /// [`Self::ReplayAlways`], then evaluate the step too and compare the
+    /// tokens.
     Verify,
 }
 
@@ -84,7 +93,14 @@ impl DecodeGraphMode {
     /// Whether steps are captured and replayed.
     #[must_use]
     pub fn replays(self) -> bool {
-        matches!(self, Self::Replay | Self::Verify)
+        matches!(self, Self::Replay | Self::ReplayAlways | Self::Verify)
+    }
+
+    /// Whether a multi-row tick the lookahead pipeline can run is left to
+    /// the pipeline.
+    #[must_use]
+    pub fn yields_to_lookahead(self) -> bool {
+        self == Self::Replay
     }
 }
 
@@ -138,6 +154,7 @@ pub fn mode_from(
     match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "false" | "off" | "no") => DecodeGraphMode::Off,
         Some("eager" | "structure") => DecodeGraphMode::Structure,
+        Some("always" | "all") => DecodeGraphMode::ReplayAlways,
         Some("verify") => DecodeGraphMode::Verify,
         _ => DecodeGraphMode::Replay,
     }

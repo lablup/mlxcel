@@ -146,6 +146,8 @@ struct Arm {
     max_bucket: Option<usize>,
     /// Words of filler in the shortest prompt.
     filler_words: usize,
+    /// Run without the lookahead pipeline (`MLXCEL_FORCE_SYNC`).
+    force_sync: bool,
 }
 
 impl Arm {
@@ -159,6 +161,7 @@ impl Arm {
             backend: DecodeStorageBackend::Auto,
             max_bucket: None,
             filler_words: 24,
+            force_sync: false,
         }
     }
 }
@@ -190,6 +193,9 @@ fn scheduler(path: &std::path::Path, arm: &Arm) -> BatchScheduler {
     };
     sched.decode_graph_mode = arm.mode;
     sched.decode_graph_max_bucket = arm.max_bucket;
+    if arm.force_sync {
+        sched.lookahead_force_sync = true;
+    }
     install_thread_local_default_stream(sched.generation_stream.as_ref());
     sched
 }
@@ -347,7 +353,7 @@ fn replay_matches_eager_with(
 
     let replay = run_arm(
         &path,
-        &arm(DecodeGraphMode::Replay),
+        &arm(DecodeGraphMode::ReplayAlways),
         rows,
         max_tokens,
         plain,
@@ -549,7 +555,8 @@ fn a_request_admitted_between_replays_leaves_the_pool_slabs_in_place() {
     let Some(path) = checkpoint() else {
         return;
     };
-    let (replayed, before, after, stats) = admit_between_replays(&path, DecodeGraphMode::Replay);
+    let (replayed, before, after, stats) =
+        admit_between_replays(&path, DecodeGraphMode::ReplayAlways);
     let stats = stats.expect("decode graphs are on");
     eprintln!("admission between replays: {stats:?}, slabs {before:x?} -> {after:x?}");
     assert!(before.iter().all(|&address| address != 0));
@@ -597,7 +604,7 @@ fn runs_eagerly(arm: Arm, tweak: &dyn Fn(&mut ServerGenerateOptions, &MlxcelToke
 #[test]
 #[ignore = "needs a real checkpoint and the CUDA backend"]
 fn a_stochastic_draw_runs_eagerly() {
-    runs_eagerly(Arm::new(DecodeGraphMode::Replay, 4), &|o, _| {
+    runs_eagerly(Arm::new(DecodeGraphMode::ReplayAlways, 4), &|o, _| {
         o.sampling.temperature = 0.8;
         o.sampling.top_k = 40;
         o.sampling.top_p = 0.95;
@@ -607,7 +614,7 @@ fn a_stochastic_draw_runs_eagerly() {
 #[test]
 #[ignore = "needs a real checkpoint and the CUDA backend"]
 fn a_penalty_runs_eagerly() {
-    runs_eagerly(Arm::new(DecodeGraphMode::Replay, 4), &|o, _| {
+    runs_eagerly(Arm::new(DecodeGraphMode::ReplayAlways, 4), &|o, _| {
         o.sampling.repetition_penalty = 1.2;
     });
 }
@@ -615,7 +622,7 @@ fn a_penalty_runs_eagerly() {
 #[test]
 #[ignore = "needs a real checkpoint and the CUDA backend"]
 fn logprobs_run_eagerly() {
-    runs_eagerly(Arm::new(DecodeGraphMode::Replay, 4), &|o, _| {
+    runs_eagerly(Arm::new(DecodeGraphMode::ReplayAlways, 4), &|o, _| {
         o.logprobs.enabled = true;
         o.logprobs.top_k = 2;
     });
@@ -635,22 +642,25 @@ fn a_request_logit_bias_replays_what_it_evaluates() {
 #[test]
 #[ignore = "needs a real checkpoint and the CUDA backend"]
 fn a_structured_output_mask_runs_eagerly() {
-    runs_eagerly(Arm::new(DecodeGraphMode::Replay, 4), &|o, tokenizer| {
-        o.ignore_eos = false;
-        o.structured = Some(
+    runs_eagerly(
+        Arm::new(DecodeGraphMode::ReplayAlways, 4),
+        &|o, tokenizer| {
+            o.ignore_eos = false;
+            o.structured = Some(
             crate::server::structured::build_json_schema_constraint(
                 tokenizer,
                 serde_json::json!({"type": "array", "items": {"type": "integer"}, "minItems": 64}),
             )
             .expect("compile schema"),
         );
-    });
+        },
+    );
 }
 
 #[test]
 #[ignore = "needs a real checkpoint and the CUDA backend"]
 fn dense_caches_run_eagerly() {
-    let mut arm = Arm::new(DecodeGraphMode::Replay, 4);
+    let mut arm = Arm::new(DecodeGraphMode::ReplayAlways, 4);
     arm.backend = DecodeStorageBackend::Dense;
     runs_eagerly(arm, &plain);
 }
@@ -658,9 +668,43 @@ fn dense_caches_run_eagerly() {
 #[test]
 #[ignore = "needs a real checkpoint and the CUDA backend"]
 fn a_bucket_over_the_cap_runs_eagerly() {
-    let mut arm = Arm::new(DecodeGraphMode::Replay, 4);
+    let mut arm = Arm::new(DecodeGraphMode::ReplayAlways, 4);
     arm.max_bucket = Some(2);
     runs_eagerly(arm, &plain);
+}
+
+/// The default mode leaves a multi-row tick to the lookahead pipeline where
+/// the pipeline can run it, and replays a single row. With the pipeline
+/// forced off every tick is a graph tick again.
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn the_default_mode_yields_multi_row_ticks_to_the_lookahead_pipeline() {
+    let Some(path) = checkpoint() else {
+        return;
+    };
+    let four = run_arm(&path, &Arm::new(DecodeGraphMode::Replay, 4), 4, 96, &plain);
+    let stats = four.stats.expect("decode graphs are on");
+    eprintln!("default mode, four rows: {stats:?}");
+    assert!(
+        (stats.replays as usize) * 10 < four.full_steps,
+        "four rows decode through the lookahead pipeline ({stats:?}, {} steps)",
+        four.full_steps
+    );
+    assert!(four.tokens.iter().all(|t| t.len() == 96));
+
+    let one = run_arm(&path, &Arm::new(DecodeGraphMode::Replay, 4), 1, 96, &plain);
+    let stats = one.stats.expect("decode graphs are on");
+    eprintln!("default mode, one row: {stats:?}");
+    assert!(stats.replays > 80, "a single row replays ({stats:?})");
+
+    let mut sync = Arm::new(DecodeGraphMode::Replay, 4);
+    sync.force_sync = true;
+    let four = run_arm(&path, &sync, 4, 96, &plain);
+    let stats = four.stats.expect("decode graphs are on");
+    assert!(
+        stats.replays > 80,
+        "without the pipeline four rows replay ({stats:?})"
+    );
 }
 
 #[test]
@@ -680,7 +724,7 @@ fn a_speculative_dispatch_keeps_the_tick_off_the_graphs() {
     let Some(path) = checkpoint() else {
         return;
     };
-    let arm = Arm::new(DecodeGraphMode::Replay, 4);
+    let arm = Arm::new(DecodeGraphMode::ReplayAlways, 4);
     let mut sched = scheduler(&path, &arm);
     let prompts = prompts(&sched.tokenizer, 2, 8);
     let _rxs: Vec<_> = prompts

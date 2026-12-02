@@ -27,7 +27,14 @@ fn decode_graphs_are_cuda_only() {
         GpuBackendKind::Rocm,
         GpuBackendKind::None,
     ] {
-        for env in [None, Some("1"), Some("on"), Some("verify"), Some("eager")] {
+        for env in [
+            None,
+            Some("1"),
+            Some("on"),
+            Some("always"),
+            Some("verify"),
+            Some("eager"),
+        ] {
             assert_eq!(
                 mode_from(env, backend, true, true),
                 DecodeGraphMode::Off,
@@ -61,6 +68,10 @@ fn the_kill_switch_and_the_diagnostic_modes_parse() {
     }
     assert_eq!(cuda(Some("eager")), DecodeGraphMode::Structure);
     assert_eq!(cuda(Some("verify")), DecodeGraphMode::Verify);
+    assert_eq!(cuda(Some("always")), DecodeGraphMode::ReplayAlways);
+    assert!(DecodeGraphMode::Replay.yields_to_lookahead());
+    assert!(!DecodeGraphMode::ReplayAlways.yields_to_lookahead());
+    assert!(!DecodeGraphMode::Verify.yields_to_lookahead());
     for on in ["1", "true", "", "anything"] {
         assert_eq!(cuda(Some(on)), DecodeGraphMode::Replay, "{on:?}");
     }
@@ -68,6 +79,7 @@ fn the_kill_switch_and_the_diagnostic_modes_parse() {
     assert!(DecodeGraphMode::Structure.stable_structure());
     assert!(!DecodeGraphMode::Structure.replays());
     assert!(DecodeGraphMode::Replay.replays() && DecodeGraphMode::Verify.replays());
+    assert!(DecodeGraphMode::ReplayAlways.replays());
 }
 
 #[test]
