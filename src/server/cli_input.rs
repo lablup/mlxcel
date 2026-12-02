@@ -977,7 +977,8 @@ impl ServerStartupInput {
         // never runs before MLX's startup configuration.
         let kv_flags_given = self.cache_type_k.is_some()
             || self.cache_type_v.is_some()
-            || self.kv_cache_mode_legacy.is_some();
+            || self.kv_cache_mode_legacy.is_some()
+            || self.kv_bits != 0;
         let checkpoint_fp8 =
             !kv_flags_given && crate::cli::kv_fp8::checkpoint_declares_fp8_kv(&self.model_path);
         let (kv_cache_mode, fp8_line) = if kv_cache_mode == mlxcel_core::cache::KVCacheMode::Fp8E4m3

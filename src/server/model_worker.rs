@@ -814,19 +814,45 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // #3666: an FP8 pool stores one byte per element, so every
                 // pool-side size (block cost, slabs, retained rows) halves.
                 // Layers outside the pool keep f16.
-                // A family with model-owned layer state that does not keep its
-                // layers in the pool (Gemma 4 with `MLXCEL_PAGED_SLIDING`
-                // unset, the CUDA default since #3676) decodes from dense f16
-                // caches, so its plan keeps counting two bytes.
-                let pool_one_byte = sched_config.kv_cache_mode.is_paged_fp8()
-                    && (model.layer_state_kinds().is_none()
-                        || model.supports_paged_sliding_state());
-                if sched_config.kv_cache_mode.is_paged_fp8() && !pool_one_byte {
-                    tracing::info!(
-                        "fp8_e4m3 KV selected, but this model keeps its KV caches dense on this \
-                         path (MLXCEL_PAGED_SLIDING unset); they stay f16 and are planned at f16"
+                // Only a sequence whose KV lives in the paged pool stores fp8:
+                // a dense `KVCache` family on a paged decode backend, or a
+                // paged-sliding family. Model-owned state, scheduler-owned
+                // state kept dense (Gemma 4 with `MLXCEL_PAGED_SLIDING`
+                // unset, the CUDA default since #3676) and the dense decode
+                // backend stay f16, so they are planned at two bytes and the
+                // pool is left native.
+                let kv_in_pool = model.supports_paged_sliding_state()
+                    || (model.sequence_state_layout().backend
+                        == mlxcel_core::cache::SequenceStateBackend::DenseKvCache
+                        && sched_config.decode_storage_backend
+                            != crate::server::DecodeStorageBackend::Dense);
+                // A disaggregated prefill/decode handoff ships raw pool blocks
+                // to a peer that probes an f16 geometry and carries no scales,
+                // so FP8 stays off outside single-node serving.
+                let disaggregated = sched_config.serving_mode
+                    != crate::distributed::disaggregated::ServingMode::Hybrid;
+                if sched_config.kv_cache_mode.is_paged_fp8() && disaggregated {
+                    tracing::warn!(
+                        serving_mode = %sched_config.serving_mode,
+                        "fp8_e4m3 KV is not applied in disaggregated serving: the block \
+                         handoff carries f16 blocks; KV stays f16"
                     );
                 }
+                let kv_in_pool = kv_in_pool && !disaggregated;
+                let pool_one_byte = sched_config.kv_cache_mode.is_paged_fp8() && kv_in_pool;
+                let scheduler_kv_mode =
+                    if sched_config.kv_cache_mode.is_paged_fp8() && !kv_in_pool && !disaggregated {
+                        tracing::warn!(
+                            "fp8_e4m3 KV is not applied: this model keeps its KV caches outside \
+                         the paged pool on this path (for Gemma 4, MLXCEL_PAGED_SLIDING=1 \
+                         puts them in the pool); they stay f16 and are planned at f16"
+                        );
+                        mlxcel_core::cache::KVCacheMode::Fp16
+                    } else if sched_config.kv_cache_mode.is_paged_fp8() && disaggregated {
+                        mlxcel_core::cache::KVCacheMode::Fp16
+                    } else {
+                        sched_config.kv_cache_mode
+                    };
                 let paged_kv_scales = if pool_one_byte {
                     crate::cli::kv_fp8::read_checkpoint_kv_scales(&model_path, model.num_layers())
                 } else {
@@ -959,7 +985,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // every wake, so nothing may be moved out of `sched_config`.
                 .with_sleep_idle_seconds(sched_config.sleep_idle_seconds)
                 .with_paged_kv_scales(paged_kv_scales)
-                .with_kv_cache_mode(sched_config.kv_cache_mode)
+                .with_kv_cache_mode(scheduler_kv_mode)
                 .with_batch_kv_quant(sched_config.batch_kv_quant)
                 // cap plain KVCache growth to --max-kv-size when set.
                 .with_max_kv_size(effective_max_kv_size)

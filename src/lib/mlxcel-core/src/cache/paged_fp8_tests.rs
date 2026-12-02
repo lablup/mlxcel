@@ -248,6 +248,73 @@ fn fp8_fused_decode_matches_f16_reference() {
     assert!(e < 5e-3, "fp8 kernel vs fp8 gather RMS {e}");
 }
 
+/// Non-unit per-layer scales reach the fused path: K folds into the softmax
+/// scale and V multiplies the output, so a scaled bf16 pool decodes to the
+/// same attention as the f16 reference (the same process also runs the f16
+/// and fp8 kernels back to back, which a shared kernel cache key would break).
+#[test]
+fn fp8_fused_decode_applies_scales_on_bf16() {
+    if !ffi::paged_attention_kernels_available() || !ffi::default_device_is_gpu() {
+        return;
+    }
+    if crate::hardware::gpu_backend_kind() != crate::hardware::GpuBackendKind::Cuda {
+        return;
+    }
+    let (hq, hkv, d) = (4, 2, 64);
+    let lens = [96, 200];
+    let mut fp8 = pool(1, PagedKvDtype::Fp8E4m3);
+    fp8.set_kv_dtype(
+        PagedKvDtype::Fp8E4m3,
+        Some(&[PagedKvScale { k: 4.0, v: 0.25 }]),
+    )
+    .unwrap();
+    let mut f16 = pool(1, PagedKvDtype::Native);
+    fp8.set_slab_blocks(256).unwrap();
+    f16.set_slab_blocks(256).unwrap();
+    let mut s8 = Vec::new();
+    let mut s16 = Vec::new();
+    for (i, &n) in lens.iter().enumerate() {
+        // K spans +-8 (stored /4), V spans +-0.5 (stored x4).
+        let k = ffi::multiply(
+            &random(30 + i as u32, hkv, n, d, dtype::BFLOAT16),
+            &ffi::full_f32(&[1], 4.0, dtype::BFLOAT16),
+        );
+        let v = ffi::multiply(
+            &random(40 + i as u32, hkv, n, d, dtype::BFLOAT16),
+            &ffi::full_f32(&[1], 0.25, dtype::BFLOAT16),
+        );
+        let mut a = PagedSequenceState::new(fp8.layout());
+        let mut b = PagedSequenceState::new(f16.layout());
+        fp8.write_prefill(&mut a, 0, &k, &v).unwrap();
+        f16.write_prefill(&mut b, 0, &k, &v).unwrap();
+        s8.push(a);
+        s16.push(b);
+    }
+    let q = random(98, hq * lens.len() as i32, 1, d, dtype::BFLOAT16);
+    let q = ffi::reshape(&q, &[lens.len() as i32, hq, 1, d]);
+    let scale = 0.5 / (d as f32).sqrt();
+    let r8: Vec<&PagedSequenceState> = s8.iter().collect();
+    let r16: Vec<&PagedSequenceState> = s16.iter().collect();
+    let (out8, outcome) = fp8
+        .paged_decode_batched_with_floor(&q, &r8, 0, scale, 0)
+        .unwrap();
+    assert!(
+        matches!(outcome, crate::paged_v2::PagedDecodeOutcome::Fused { .. }),
+        "{outcome:?}"
+    );
+    let (out16, _) = f16
+        .paged_decode_batched_with_floor(&q, &r16, 0, scale, 0)
+        .unwrap();
+    let (out8, out16) = (to_f32(&out8.unwrap()), to_f32(&out16.unwrap()));
+    // Outputs are V-sized (+-0.25 scale): compare relative to their RMS.
+    let norm =
+        (out16.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / out16.len() as f64).sqrt();
+    let e = rms(&out8, &out16) / norm;
+    eprintln!("scaled bf16 fp8 vs native fused relative RMS {e:.3e}");
+    // A dropped or doubled scale is an O(1) error; E4M3 rounding is ~4%.
+    assert!(e < 8e-2, "scaled fp8 vs native relative RMS {e}");
+}
+
 /// The v1 kernel has no fp8 port and declines an FP8 pool.
 #[test]
 fn fp8_pool_declines_v1() {
