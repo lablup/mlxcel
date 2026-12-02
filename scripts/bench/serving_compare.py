@@ -534,7 +534,11 @@ def engine_version(engine: str, args: argparse.Namespace) -> str:
     lines = [ln.strip() for ln in (out.stdout or out.stderr).splitlines() if ln.strip()]
     if out.returncode != 0 or not lines:
         return "unknown"
-    return lines[-1]
+    version = lines[-1]
+    # `mlxcel-server --version` prints "mlxcel-server 0.9.0"; keep the number.
+    if engine == "mlxcel" and " " in version:
+        version = version.rsplit(" ", 1)[1]
+    return version
 
 
 def git_sha() -> str:
