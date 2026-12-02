@@ -81,7 +81,7 @@ pub mod raon_dflash2;
 
 use crate::ffi::MlxArray;
 use crate::generate::LanguageModel;
-use crate::layers::KVCache;
+use crate::layers::{KVCache, UnifiedEmbedding, UnifiedLinear};
 use crate::weights::WeightMap;
 use cxx::UniquePtr;
 use serde::Deserialize;
@@ -376,6 +376,11 @@ pub fn drafter_kind_by_model_type() -> &'static HashMap<&'static str, DrafterKin
         // `--draft-kind mtp` be warned about as a mismatch, and what
         // documents the pairing in the table above.
         m.insert(dflash::MUSE_ASSISTANT_MODEL_TYPE, DrafterKind::Dflash);
+        // A split DeepSeek-V4.1 DSpark drafter (issue #3262), written by
+        // upstream's `mtp_split.py` as `model_type: deepseek_v41_dspark`. Its
+        // stages reuse the V4.1 decoder block, which `mlxcel-core` cannot
+        // name, so the binary crate builds it and core refuses it by name.
+        m.insert(DEEPSEEK_V41_DSPARK_MODEL_TYPE, DrafterKind::Dflash);
         m
     })
 }
@@ -602,6 +607,142 @@ pub const QWEN4_EXP_MTP_MODEL_TYPE: &str = "qwen4_exp_mtp";
 /// resolves to [`DrafterKind::Mtp`] (issue #2917); the binary crate's
 /// `mlxcel::models::drafter_loader` builds the head from those tensors.
 pub const QWEN4_EXP_MODEL_TYPE: &str = "qwen4_exp";
+
+/// `model_type` values of the DeepSeek-V4.1 text checkpoints: the nested VLM
+/// export and the text-only export. Both can carry the DSpark head bundled in
+/// `mtp.{0..num_nextn_predict_layers}.*` (issue #3262).
+pub const DEEPSEEK_V41_MODEL_TYPES: [&str; 2] = ["deepseek_v41", "deepseek_v41_text"];
+
+/// `model_type` of a split DeepSeek-V4.1 DSpark drafter directory, the layout
+/// upstream's `mtp_split.py` (`DeepseekV41DsparkSplitter`) writes. The drafter
+/// itself is built by the binary crate because its stages reuse the V4.1
+/// decoder block; see [`DrafterError::BinaryCrateDrafter`].
+pub const DEEPSEEK_V41_DSPARK_MODEL_TYPE: &str = "deepseek_v41_dspark";
+
+/// Number of DSpark stages a DeepSeek-V4.1 config declares, from
+/// `n_mtp_layers` (a split drafter) or `num_nextn_predict_layers` (the target
+/// checkpoint), root level or under `text_config`.
+fn deepseek_v41_stage_count(config: &serde_json::Value) -> Option<usize> {
+    let scope = |value: &serde_json::Value, key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+    };
+    scope(config, "n_mtp_layers")
+        .or_else(|| {
+            config
+                .get("text_config")
+                .and_then(|text| scope(text, "n_mtp_layers"))
+        })
+        .or_else(|| scope(config, "num_nextn_predict_layers"))
+        .or_else(|| {
+            config
+                .get("text_config")
+                .and_then(|text| scope(text, "num_nextn_predict_layers"))
+        })
+        .filter(|&stages| stages > 0)
+}
+
+/// Whether `name` is a Markov-head tensor of the LAST DSpark stage
+/// (`mtp.{stages - 1}.markov_head.*` on the published packs, with or without
+/// the `language_model.` wrapper).
+fn is_last_deepseek_v41_dspark_tensor(name: &str, stages: usize) -> bool {
+    let name = name.strip_prefix("language_model.").unwrap_or(name);
+    name.starts_with(&format!("mtp.{}.markov_head.", stages - 1))
+}
+
+/// Whether `path` is a DeepSeek-V4.1 DSpark drafter (issue #3262): a split
+/// `deepseek_v41_dspark` directory, or a `deepseek_v41` / `deepseek_v41_text`
+/// target checkpoint whose last bundled stage stores its `markov_head.*`
+/// tensors. The tensor probe follows [`has_qwen4_exp_mtp_tensors`] and reads
+/// the index and safetensors headers only.
+///
+/// Used by: [`resolve_drafter_kind`], [`load_drafter`],
+/// [`dflash::is_dflash_drafter_dir`], the binary-side
+/// `mlxcel::models::drafter_loader`, and the block-size peek in the binary
+/// crate.
+pub fn is_deepseek_v41_dspark_dir(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path.join("config.json")) else {
+        return false;
+    };
+    let Ok(config) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let model_type = config
+        .get("model_type")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            config
+                .get("text_config")
+                .and_then(|text| text.get("model_type"))
+                .and_then(serde_json::Value::as_str)
+        });
+    if model_type == Some(DEEPSEEK_V41_DSPARK_MODEL_TYPE) {
+        return true;
+    }
+    if !model_type.is_some_and(|mt| DEEPSEEK_V41_MODEL_TYPES.contains(&mt)) {
+        return false;
+    }
+    let Some(stages) = deepseek_v41_stage_count(&config) else {
+        return false;
+    };
+    crate::weights::dir_has_tensor_name(path, |name| {
+        is_last_deepseek_v41_dspark_tensor(name, stages)
+    })
+    .unwrap_or(false)
+}
+
+/// The target parts a DeepSeek-V4.1 DSpark drafter borrows at bind time
+/// (issue #3262): the target's token table (the anchor and mask rows are
+/// embedded with it), the LM head the stage output is projected through
+/// (`None` when the checkpoint ties it to the token table), and the numbers a
+/// pairing check needs. The handles are lazy-array clones, so they share the
+/// target's buffers without copying.
+///
+/// Lives in core so [`LanguageModel::deepseek_v41_dspark_binding`] can name it;
+/// the drafter that consumes it lives in the binary crate because its stages
+/// reuse the V4.1 decoder block.
+pub struct DeepseekV41DsparkBinding {
+    pub embed_tokens: UnifiedEmbedding,
+    /// `None` for a tied checkpoint; the drafter then uses
+    /// `embed_tokens.as_linear`.
+    pub lm_head: Option<UnifiedLinear>,
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    /// Depth of the target's transformer stack, for the tap bound.
+    pub num_layers: usize,
+}
+
+/// The default verify width of a DeepSeek-V4.1 DSpark drafter (issue #3262):
+/// `runtime_block_size`, else `min(2, verify_block)`, where
+/// `verify_block = dspark_block_size + 1` (the published pack declares 5, so
+/// the trained width is 6 and the default runtime width is 2). `None` for any
+/// directory that is not a V4.1 DSpark drafter.
+///
+/// Used by: `resolve_draft_block_size_detailed` in the binary crate.
+pub fn peek_deepseek_v41_dspark_configured_block_size(path: &Path) -> Option<usize> {
+    if !is_deepseek_v41_dspark_dir(path) {
+        return None;
+    }
+    let bytes = fs::read(path.join("config.json")).ok()?;
+    let config = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    let read = |key: &str| {
+        config
+            .get(key)
+            .or_else(|| config.get("text_config")?.get(key))
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+    };
+    let block = read("block_size")
+        .filter(|&n| n > 0)
+        .or_else(|| read("dspark_block_size").filter(|&n| n > 0).map(|n| n + 1))?;
+    Some(
+        read("runtime_block_size")
+            .filter(|&n| n > 0)
+            .unwrap_or(block.min(2)),
+    )
+}
 
 /// Tensor-name prefixes of the `qwen4_exp` MTP head in every checkpoint
 /// layout: raw Hugging Face (`mtp.`), the canonical text layout
@@ -937,18 +1078,35 @@ pub fn resolve_drafter_kind(
         }
     }
 
+    // A DeepSeek-V4.1 checkpoint passed as its own drafter (issue #3262): its
+    // bundled `mtp.*` DSpark stages are a DFlash-kind drafter, detected by the
+    // last stage's `markov_head.*` tensors plus the config's stage count. This
+    // arm MUST stay above the generic bundled-MTP block below: `deepseek_v41`
+    // declares `num_nextn_predict_layers: 3`, so that generic rule would
+    // otherwise capture the checkpoint and resolve it to `Mtp`, and the DSpark
+    // head never loads under the correct kind. A split `deepseek_v41_dspark`
+    // directory also lands here (its `model_type` marker alone is enough), for
+    // the same reason.
+    if kind.is_none() && is_deepseek_v41_dspark_dir(model_path) {
+        tracing::info!(
+            drafter = %model_path.display(),
+            resolved = %DrafterKind::Dflash,
+            "Auto-detected the DeepSeek-V4.1 bundled DSpark drafter from its mtp.* stages"
+        );
+        return Ok(DrafterKind::Dflash);
+    }
+
     // Generic bundled-MTP detection (issue #2400). It sits after every
     // model-specific arm above (Gemma 4 assistant via the kind map, Inkling,
-    // Inkling 2 DSpark, qwen4_exp) and only runs when the kind map has no
-    // entry, so a family that carries its own bundled drafter is never
-    // captured here. Issue #3262's DeepSeek-V4.1 DSpark arm must likewise be
-    // added above this block (and, if it can fall through, to the exclusion
-    // below). `qwen4_exp` is excluded explicitly because its dedicated arm
-    // intentionally keeps the pre-#2917 resolution for a head-less
-    // conversion. A base checkpoint is a native MTP source when its config
-    // declares an MTP depth (root or `text_config`) or when it stores
-    // `mtp.*` tensors; a split drafter directory already maps through
-    // `drafter_kind_by_model_type` and is skipped by `expected.is_none()`.
+    // Inkling 2 DSpark, qwen4_exp, and the DeepSeek-V4.1 DSpark arm of issue
+    // #3262) and only runs when the kind map has no entry, so a family that
+    // carries its own bundled drafter is never captured here. `qwen4_exp` is
+    // excluded explicitly because its dedicated arm intentionally keeps the
+    // pre-#2917 resolution for a head-less conversion. A base checkpoint is a
+    // native MTP source when its config declares an MTP depth (root or
+    // `text_config`) or when it stores `mtp.*` tensors; a split drafter
+    // directory already maps through `drafter_kind_by_model_type` and is
+    // skipped by `expected.is_none()`.
     if kind.is_none()
         && expected.is_none()
         && model_type.as_deref() != Some(QWEN4_EXP_MODEL_TYPE)
@@ -1576,6 +1734,17 @@ pub trait Drafter {
         false
     }
 
+    /// Whether this drafter is the DSpark drafter bundled with a DeepSeek-V4.1
+    /// checkpoint (issue #3262). Same role as [`Self::is_inkling2_dspark`]: its
+    /// stage `main_proj` reads the HyperConnection-mean captures of the V4.1
+    /// layers it taps, so the target gate pairs it with a DeepSeek-V4.1 target
+    /// only. It is not [`Self::is_dspark`]: that flag keeps naming the LFM2 /
+    /// LFM2.5 and dense Qwen3 / Llama DSpark drafters, which this one does not
+    /// share a target width with.
+    fn is_deepseek_v41_dspark(&self) -> bool {
+        false
+    }
+
     /// Whether this drafter is the Raon-1 mini DFlash2 speculator (issue
     /// #3436). Same role as [`Self::is_laguna_dflash`]: its `fc` reads the
     /// four mHC streams of five Raon layers, so the target gate pairs it with
@@ -1763,6 +1932,19 @@ pub fn load_drafter(path: &Path, kind: Option<DrafterKind>) -> Result<LoadedDraf
             // context) declare their own `model_type`; everything else (Qwen
             // 3.5 DFlash, LFM2 DSpark) loads through `DFlashDrafter`.
             let model_type = peek_drafter_model_type(path)?;
+            // The DeepSeek-V4.1 bundled DSpark drafter (issue #3262) is built
+            // by the binary crate: its stages reuse the V4.1 decoder block,
+            // attention, MoE and HyperConnections, which core cannot name.
+            // Refuse it by name before any of the fallbacks below, or a
+            // `deepseek_v41` target checkpoint would reach `DFlashDrafter`
+            // and fail on an inventory of Qwen-shaped weights.
+            if is_deepseek_v41_dspark_dir(path) {
+                return Err(DrafterError::BinaryCrateDrafter {
+                    model_type: model_type
+                        .clone()
+                        .unwrap_or_else(|| "deepseek_v41".to_string()),
+                });
+            }
             if model_type.as_deref() == Some(dflash::MUSE_ASSISTANT_MODEL_TYPE) {
                 let drafter = dflash::MuseAssistantDrafter::load(path)?;
                 return Ok((Box::new(drafter), resolved));

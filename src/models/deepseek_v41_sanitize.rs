@@ -103,7 +103,7 @@ fn parse_expert_key(key: &str) -> Option<(usize, usize, &'static str, &'static s
 }
 
 /// Put an fp8/fp4 weight and its ue8m0 scale in MLX's quantized layout.
-fn repack(
+pub(crate) fn repack(
     weight: &MlxArray,
     scale: &MlxArray,
 ) -> (
@@ -137,7 +137,7 @@ fn repack(
 /// Split a flattened `[o_groups * o_lora_rank, in]` plane into
 /// `[o_groups, o_lora_rank, in]`, refusing a row count the group count does
 /// not divide.
-fn split_o_a_groups(
+pub(crate) fn split_o_a_groups(
     value: &MlxArray,
     o_groups: usize,
 ) -> Result<mlxcel_core::UniquePtr<MlxArray>, String> {

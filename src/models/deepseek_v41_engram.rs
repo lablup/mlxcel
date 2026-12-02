@@ -181,6 +181,39 @@ pub(crate) struct EngramHistory {
     buf: Option<UniquePtr<MlxArray>>,
 }
 
+impl EngramHistory {
+    /// A point-in-time copy of the token history, for the speculation
+    /// transaction's per-token snapshot (issue #3262).
+    pub(crate) fn snapshot(&self) -> Option<UniquePtr<MlxArray>> {
+        self.buf.as_ref().map(|buf| mlxcel_core::copy(buf))
+    }
+
+    /// Restore a snapshot taken by [`Self::snapshot`].
+    pub(crate) fn restore(&mut self, snapshot: Option<UniquePtr<MlxArray>>) {
+        self.buf = snapshot;
+    }
+
+    /// Append one token to the history, for the speculation-transaction test
+    /// that needs the engram buffer to advance without a full hash forward.
+    #[cfg(test)]
+    pub(crate) fn push_tokens(&mut self, tokens: &[i64]) {
+        if tokens.is_empty() {
+            return;
+        }
+        let shape = self
+            .buf
+            .as_ref()
+            .map(|buf| mlxcel_core::array_shape(buf))
+            .unwrap_or_else(|| vec![1, 0]);
+        let added = mlxcel_core::from_slice_i64(tokens, &[shape[0], tokens.len() as i32]);
+        let next = match self.buf.take() {
+            Some(buf) => mlxcel_core::concatenate(&buf, &added, 1),
+            None => added,
+        };
+        self.buf = Some(next);
+    }
+}
+
 pub(crate) struct NgramHashState {
     max_ngram_size: usize,
     layer_ids: Vec<usize>,

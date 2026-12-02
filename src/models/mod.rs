@@ -188,6 +188,8 @@ pub mod deepseek_v3;
 pub mod deepseek_v32;
 pub mod deepseek_v4;
 pub mod deepseek_v41;
+/// DeepSeek-V4.1 bundled DSpark drafter (issue #3262).
+pub mod deepseek_v41_dspark;
 /// Dense Qwen3 and Llama as DSpark speculative-decoding targets (issue #3261).
 pub mod dense_speculative;
 pub mod diffusion_gemma;
