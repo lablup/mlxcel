@@ -317,6 +317,9 @@ impl PagedLayerState {
 pub(super) mod window;
 pub use window::REWIND_RESERVE_BLOCKS;
 
+#[path = "paged_batch_write.rs"]
+mod batch_write;
+
 impl Default for PagedLayerState {
     fn default() -> Self {
         Self::new()

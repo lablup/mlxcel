@@ -11,6 +11,7 @@
 #include "fused_norm.h"             // fused residual-add + RMSNorm kernel (#905).
 #include "fused_rope_append.h"      // fused q/k RoPE + KV-append layout (#905).
 #include "kv_inplace_write.h"       // in-place decode KV row write (#1959).
+#include "kv_inplace_scatter.h"     // in-place batched decode KV row write (#3665).
 #ifdef MLXCEL_BRIDGE_CUDA_BACKEND
 #include "mlx/backend/cuda/load_staging.h"  // weight upload counters (#1564).
 #if !defined(_WIN32)
@@ -548,6 +549,20 @@ std::unique_ptr<MlxArray> inplace_slice_write(
     std::vector<int> s(start.begin(), start.end());
     return std::make_unique<MlxArray>(
         mlxcel::turbo::inplace_slice_write(dst.inner, rows.inner, s));
+}
+
+// In-place indexed KV row write for a batched decode step (#3665).
+// Implementation in `src/lib/mlxcelverse/kernels/kv_inplace_scatter.cpp`.
+bool inplace_scatter_rows_available() {
+    return mlxcel::turbo::inplace_scatter_rows_available();
+}
+
+std::unique_ptr<MlxArray> inplace_scatter_rows(
+    const MlxArray& dst,
+    const MlxArray& src,
+    const MlxArray& pairs) {
+    return std::make_unique<MlxArray>(
+        mlxcel::turbo::inplace_scatter_rows(dst.inner, src.inner, pairs.inner));
 }
 
 std::unique_ptr<MlxLoadedWeights> mlx_load_safetensors(rust::Str path) {
