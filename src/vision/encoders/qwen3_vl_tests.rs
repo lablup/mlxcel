@@ -21,7 +21,7 @@ use mlxcel_core::dtype;
 use mlxcel_core::layers::LayerNorm;
 
 #[test]
-fn compiled_vision_rotary_matches_eager_for_supported_input_dtypes() {
+fn vision_rotary_tables_match_eager_for_supported_input_dtypes() {
     let _guard = mlx_test_guard();
     let key = mlxcel_core::random_key(3634);
     let freqs = unsafe { mlxcel_core::random_uniform(-3.0, 3.0, &[13, 32], dtype::FLOAT32, &*key) };
@@ -42,18 +42,25 @@ fn compiled_vision_rotary_matches_eager_for_supported_input_dtypes() {
 }
 
 #[test]
-fn compiled_vision_rotary_rounds_both_products_before_adding() {
+fn vision_rotary_tables_match_eager_on_multi_image_video_grid() {
     let _guard = mlx_test_guard();
-    let shape = &[1, 1, 2];
-    let input = mlxcel_core::from_slice_f32(&[0.946_289_06, -0.827_148_44], shape);
-    let x = mlxcel_core::astype(&input, dtype::FLOAT16);
-    let cos = mlxcel_core::from_slice_f32(&[-0.718_691_7; 2], shape);
-    let sin = mlxcel_core::from_slice_f32(&[0.695_328_9; 2], shape);
-    let actual = mlxcel_core::compiled_vision_rotary(&x, &cos, &sin).unwrap();
-
-    // Contracting either product yields 0xaeb7 instead of the eager 0xaeb8.
-    let bytes = mlxcel_core::array_to_raw_bytes(&actual);
-    assert_eq!(u16::from_ne_bytes([bytes[0], bytes[1]]), 0xaeb8);
+    let key = mlxcel_core::random_key(3635);
+    // Concatenated tokens from one image (1x4x4 = 16) + one 2-frame video (2x2x4 = 16) = 32 tokens.
+    let total_tokens = 1 * 4 * 4 + 2 * 2 * 4;
+    let freqs = unsafe {
+        mlxcel_core::random_uniform(-3.0, 3.0, &[total_tokens, 16], dtype::FLOAT32, &*key)
+    };
+    let input = unsafe {
+        mlxcel_core::random_uniform(-2.0, 2.0, &[total_tokens, 4, 32], dtype::FLOAT32, &*key)
+    };
+    let x = mlxcel_core::astype(&input, dtype::BFLOAT16);
+    let tables = super::VisionRotaryTables::new(&freqs);
+    let actual = tables.apply(&x);
+    let expected = super::super::qwen2_vl::apply_rotary_pos_emb_vision(&x, &freqs);
+    assert_eq!(
+        mlxcel_core::array_to_raw_bytes(&actual),
+        mlxcel_core::array_to_raw_bytes(&expected)
+    );
 }
 
 #[test]

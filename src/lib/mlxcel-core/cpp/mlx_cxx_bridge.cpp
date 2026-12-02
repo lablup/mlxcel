@@ -4137,24 +4137,6 @@ namespace {
         return compiled;
     }
 
-    static CompiledFn& get_compiled_vision_rotary_products() {
-        // Keep the compiled graph alive through MLX CompilerCache teardown.
-        static CompiledFn& compiled = *new CompiledFn(mlx::core::compile(
-            [](const std::vector<array>& inputs) -> std::vector<array> {
-                const auto& x = inputs[0];
-                auto xf = mlx::core::astype(x, mlx::core::float32);
-                auto halves = mlx::core::split(xf, 2, -1);
-                auto rotated = mlx::core::concatenate(
-                    {mlx::core::negative(halves[1]), halves[0]}, -1);
-                // Return both f32 products so the CUDA JIT cannot contract the
-                // final add into an FMA and change eager rounding.
-                return {mlx::core::multiply(xf, inputs[1]),
-                        mlx::core::multiply(rotated, inputs[2])};
-            },
-            /*shapeless=*/false));
-        return compiled;
-    }
-
     static CompiledFn& get_compiled_proportional_rope(int head_dim) {
         static std::mutex& mu = *new std::mutex();
         // Intentionally leaked: compiled function destruction calls back into
@@ -4220,30 +4202,6 @@ std::unique_ptr<MlxArray> compiled_sapiens2_rope(
     auto& compiled_fn = get_compiled_sapiens2_rope();
     auto result = compiled_fn({x.inner, sin.inner, cos.inner});
     return std::make_unique<MlxArray>(std::move(result[0]));
-}
-
-std::unique_ptr<MlxArray> compiled_vision_rotary(
-    const MlxArray& x, const MlxArray& cos, const MlxArray& sin
-) {
-    const auto& shape = x.inner.shape();
-    if (shape.size() != 3 || shape[2] <= 0 || shape[2] % 2 != 0) {
-        throw std::invalid_argument(
-            "compiled_vision_rotary expects [seq, heads, dim] with a positive even dim");
-    }
-    const auto dtype = x.inner.dtype();
-    if (dtype != mlx::core::float16 && dtype != mlx::core::bfloat16 &&
-        dtype != mlx::core::float32) {
-        throw std::invalid_argument("compiled_vision_rotary expects f16, bf16 or f32 input");
-    }
-    const mlx::core::Shape table_shape{shape[0], 1, shape[2]};
-    if (cos.inner.shape() != table_shape || sin.inner.shape() != table_shape ||
-        cos.inner.dtype() != mlx::core::float32 || sin.inner.dtype() != mlx::core::float32) {
-        throw std::invalid_argument(
-            "compiled_vision_rotary expects f32 cos and sin shaped [seq, 1, dim]");
-    }
-    auto products = get_compiled_vision_rotary_products()({x.inner, cos.inner, sin.inner});
-    auto sum = mlx::core::add(products[0], products[1]);
-    return std::make_unique<MlxArray>(mlx::core::astype(sum, dtype));
 }
 
 std::unique_ptr<MlxArray> compiled_proportional_rope(

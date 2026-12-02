@@ -1201,10 +1201,6 @@ std::unique_ptr<MlxArray> compiled_sapiens2_rope(
     const MlxArray& cos
 );
 
-// Qwen3-VL vision rotary with precomputed cosine and sine tables.
-std::unique_ptr<MlxArray> compiled_vision_rotary(
-    const MlxArray& x, const MlxArray& cos, const MlxArray& sin);
-
 // SAM 3D Objects compile boundaries, with checked floating dtype/shape contracts.
 std::unique_ptr<MlxArray> compiled_objects_modulate(
     const MlxArray& x, const MlxArray& scale, const MlxArray& shift);

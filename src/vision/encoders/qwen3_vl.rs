@@ -569,6 +569,7 @@ struct VisionRotaryTables {
 
 impl VisionRotaryTables {
     fn new(freqs: &MlxArray) -> Self {
+        debug_assert_eq!(mlxcel_core::array_shape(freqs).len(), 2);
         // [patches, head_dim / 2] -> [patches, 1, head_dim].
         let freqs = mlxcel_core::expand_dims(freqs, 1);
         Self {
@@ -577,9 +578,21 @@ impl VisionRotaryTables {
         }
     }
 
+    // Eager rotary application reusing the hoisted f32 tables. Wrapping this in
+    // `mlx::core::compile` was measured and rejected on both backends (#3634):
+    // - NVIDIA GB10 (CUDA, 6 paired runs): first-use regressed +1222..1230 ms
+    //   even with primed disk caches; warm deltas crossed zero (-0.65 / -0.44 ms).
+    // - Apple M1 Ultra (Metal, 4 paired runs vs hoisted eager): 256x256 warm
+    //   regressed +0.27 ms [+0.06, +0.86] in 4/4 pairs (first +2.26 ms);
+    //   640x384 first +6.17 ms, warm -0.34 ms [-0.94, +2.30] (crosses zero).
     fn apply(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
-        mlxcel_core::compiled_vision_rotary(x, &self.cos, &self.sin)
-            .expect("Qwen3-VL rotary tables must match the attention head shape")
+        let orig_dtype = mlxcel_core::array_dtype(x);
+        let x_f32 = mlxcel_core::astype(x, mlxcel_core::dtype::FLOAT32);
+        let rotated = super::qwen2_vl::rotate_half(&x_f32);
+        let term1 = mlxcel_core::multiply(&x_f32, &self.cos);
+        let term2 = mlxcel_core::multiply(&rotated, &self.sin);
+        let output = mlxcel_core::add(&term1, &term2);
+        mlxcel_core::astype(&output, orig_dtype)
     }
 }
 

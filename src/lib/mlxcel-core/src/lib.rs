@@ -1622,15 +1622,6 @@ mod ffi {
             cos: &MlxArray,
         ) -> UniquePtr<MlxArray>;
 
-        /// Rotate Qwen3-VL vision Q/K in f32 and return the input dtype.
-        /// Checks x is f16, bf16 or f32 [seq, heads, dim] with a positive even
-        /// dim, and both tables are f32 [seq, 1, dim].
-        fn compiled_vision_rotary(
-            x: &MlxArray,
-            cos: &MlxArray,
-            sin: &MlxArray,
-        ) -> Result<UniquePtr<MlxArray>>;
-
         /// SAM Objects x * (1 + scale) + shift, with checked broadcasting/dtypes.
         fn compiled_objects_modulate(
             x: &MlxArray,

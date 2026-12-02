@@ -353,8 +353,7 @@ impl VisionAttention {
 /// Apply rotary position embedding to vision tensor
 /// tensor: [seq_len, num_heads, head_dim]
 /// freqs: [seq_len, head_dim / 2] (position-dependent frequencies)
-/// Shared by Qwen2/2.5-VL, the Qwen3-VL f32 diagnostic, GLM-4V/OCR, dots.ocr, PaddleOCR-VL, ERNIE 4.5 VL,
-/// MiMo-VL, Youtu-VL, and MiniMax-M3-VL.
+/// Used by: Qwen2-VL, Qwen2.5-VL, Qwen3-VL (f32 diagnostic), GLM-4V, GLM-OCR, dots.ocr, PaddleOCR-VL, ERNIE 4.5 VL, MiMo-VL, MiniMax-M3-VL
 pub fn apply_rotary_pos_emb_vision(tensor: &MlxArray, freqs: &MlxArray) -> UniquePtr<MlxArray> {
     let orig_dtype = mlxcel_core::array_dtype(tensor);
     let tensor_f32 = mlxcel_core::astype(tensor, mlxcel_core::dtype::FLOAT32);
@@ -377,7 +376,8 @@ pub fn apply_rotary_pos_emb_vision(tensor: &MlxArray, freqs: &MlxArray) -> Uniqu
     mlxcel_core::astype(&output, orig_dtype)
 }
 
-/// Half rotation used by `apply_rotary_pos_emb_vision`: [-x2, x1].
+/// Half rotation: [-x2, x1].
+/// Used by: apply_rotary_pos_emb_vision (qwen2_vl.rs), VisionRotaryTables::apply (qwen3_vl.rs)
 pub fn rotate_half(x: &MlxArray) -> UniquePtr<MlxArray> {
     let shape = mlxcel_core::array_shape(x);
     let half = shape[shape.len() - 1] / 2;
