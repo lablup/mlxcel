@@ -321,22 +321,28 @@ jobs:
             # generated OpenAPI DTO, so `docs/webui/**` belongs here as well as
             # under `webui_contract`. It reads no Cargo manifest and no server
             # source, so neither is on this list: the pnpm job below cannot be
-            # moved by them.
+            # moved by them. The generated bundle is not committed (#3683);
+            # `--verify` also checks the committed placeholder's manifest.
             webui_bundle:
               - 'webui/**'
-              - 'src/webui/assets/**'
+              - 'src/webui/placeholder/**'
               - 'docs/webui/**'
               - 'tests/fixtures/webui/**'
               - 'scripts/webui/**'
               - 'scripts/ci/*webui*'
-            # The installed artifact: the checked-in bundle the binary embeds,
-            # the verifier scripts that drive it, and what the binary is built
-            # from. Frontend sources are not here: a `webui/**` change must
-            # rebuild `src/webui/assets/**` (webui-bundle fails otherwise), and
-            # the rebuilt assets are what this job serves. `docs/webui/**` is
-            # likewise reached only through the rebuilt assets.
+            # The installed artifact: the bundle the binary embeds, the
+            # verifier scripts that drive it, and what the binary is built from.
+            # The job builds the bundle from source (#3683), so the frontend
+            # sources and the two `docs/webui/` files `build_bundle.py` digests
+            # are inputs, as are the placeholder and the build script that
+            # selects between the two trees.
             webui_installed:
-              - 'src/webui/assets/**'
+              - 'webui/**'
+              - 'docs/webui/api.yaml'
+              - 'docs/webui/generated/**'
+              - 'src/webui/placeholder/**'
+              - 'build.rs'
+              - 'build_support/**'
               - 'scripts/webui/**'
               - 'src/server/**'
               - 'src/cli/**'
@@ -989,7 +995,10 @@ jobs:
           path: |
             webui/test-results/**/*.png
           if-no-files-found: warn
-      - name: Verify generated WebUI bundle
+      # Two clean builds must be byte-identical and within budget, and the
+      # committed placeholder's manifest must be current. Nothing is compared
+      # with a checked-in bundle: none is committed (#3683).
+      - name: Verify WebUI bundle determinism and budgets
         run: python3 scripts/webui/build_bundle.py --verify
 
   webui-contract:
@@ -1055,6 +1064,9 @@ jobs:
       # reuse, so it opts out. Cleaning and retrying on a link failure was rejected: it hides the
       # cause and pays a full rebuild. Other GB10 target directories keep the profile default.
       CARGO_INCREMENTAL: "0"
+      # This job verifies the real WebUI, so a build that would fall back to the
+      # placeholder page fails instead (#3683).
+      MLXCEL_REQUIRE_WEBUI_BUNDLE: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -1064,6 +1076,16 @@ jobs:
           CARGO_TARGET="$HOME/.cargo-target/mlxcel-webui-installed-ci"
           mkdir -p "$CARGO_TARGET"
           echo "CARGO_TARGET_DIR=$CARGO_TARGET" >> $GITHUB_ENV
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26.5.1'
+      - name: Install pnpm
+        run: npm install --global pnpm@12.23.0
+      - name: Install WebUI dependencies
+        run: pnpm --dir webui install --frozen-lockfile
+      # The bundle is not committed (#3683): build it before Cargo embeds it.
+      - name: Build the WebUI bundle
+        run: python3 scripts/webui/build_bundle.py
       - name: Build installed server and CLI artifacts once
         run: cargo build --profile test-fast --features cuda,webui --bin mlxcel-server --bin mlxcel
       - name: Preserve WebUI-enabled installed artifacts before feature-off build
@@ -1077,13 +1099,6 @@ jobs:
         run: |
           cp "$CARGO_TARGET_DIR/test-fast/mlxcel-server" "$RUNNER_TEMP/mlxcel-webui-installed/mlxcel-server-feature-off"
           cp "$CARGO_TARGET_DIR/test-fast/mlxcel" "$RUNNER_TEMP/mlxcel-webui-installed/mlxcel-feature-off"
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '26.5.1'
-      - name: Install pnpm for real-router browser harness
-        run: npm install --global pnpm@12.23.0
-      - name: Install WebUI dependencies for real-router browser harness
-        run: pnpm --dir webui install --frozen-lockfile
       - name: Install Chromium runtime for real-router browser harness
         run: pnpm --dir webui exec playwright install chromium
       - name: Probe Chromium runtime for real-router browser harness

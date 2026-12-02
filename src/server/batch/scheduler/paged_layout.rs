@@ -20,6 +20,22 @@ impl BatchScheduler {
     /// model refused the sequence, otherwise a capacity failure; see
     /// [`allocation_failure_message`] for what a request is told.
     pub(super) fn allocate_sequence_state(&mut self) -> Result<SequenceId, EngineError> {
+        match self.open_sequence_state() {
+            // Decode pad rows (#3667) take pool slots only while no request
+            // needs them: give the slots back and try once more, so a
+            // request sees the capacity it always had.
+            Err(EngineError::Open(_)) if !self.decode_pad_rows.is_empty() => {
+                self.release_decode_pad_rows();
+                self.open_sequence_state()
+            }
+            opened => opened,
+        }
+    }
+
+    /// [`Self::allocate_sequence_state`] without the pad-row eviction: the
+    /// open itself, for a request once the slots are free and for a pad row,
+    /// which must never evict its siblings.
+    pub(super) fn open_sequence_state(&mut self) -> Result<SequenceId, EngineError> {
         let layout_override = self.sequence_state_layout_override();
         let seq_id = self
             .engine

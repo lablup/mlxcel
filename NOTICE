@@ -219,7 +219,7 @@ BSD 2-Clause license, reproduced verbatim as required:
 mlxcel WebUI browser runtime
 -----------------------------
 
-The bundled WebUI assets under src/webui/assets/ include production runtime code from React, React DOM, and Scheduler (https://react.dev/), Copyright (c) Meta Platforms, Inc. and affiliates, licensed under the MIT License. The same license text is shipped inside the offline WebUI bundle as third-party-licenses.txt so relocated binaries retain the required notice with the embedded JavaScript.
+The bundled WebUI assets (generated into src/webui/assets/ and embedded in release binaries) include production runtime code from React, React DOM, and Scheduler (https://react.dev/), Copyright (c) Meta Platforms, Inc. and affiliates, licensed under the MIT License. The same license text is shipped inside the offline WebUI bundle as third-party-licenses.txt so relocated binaries retain the required notice with the embedded JavaScript.
 
     MIT License
 
@@ -247,7 +247,7 @@ The bundled WebUI assets under src/webui/assets/ include production runtime code
 @lablup/ui-common (WebUI shared components)
 -------------------------------------------
 
-The bundled WebUI assets under src/webui/assets/ include compiled code and stylesheets of @lablup/ui-common 0.2.0-alpha.19 (https://github.com/lablup/ui-common), Copyright 2026 Lablup Inc., licensed under the Apache License, Version 2.0. The package's own NOTICE and LICENSE are also shipped verbatim inside the offline WebUI bundle as part of third-party-licenses.txt. The following notice is carried forward verbatim from its NOTICE file, as required by Apache License 2.0 Section 4(d):
+The bundled WebUI assets (generated into src/webui/assets/) include compiled code and stylesheets of @lablup/ui-common 0.2.0-alpha.19 (https://github.com/lablup/ui-common), Copyright 2026 Lablup Inc., licensed under the Apache License, Version 2.0. The package's own NOTICE and LICENSE are also shipped verbatim inside the offline WebUI bundle as part of third-party-licenses.txt. The following notice is carried forward verbatim from its NOTICE file, as required by Apache License 2.0 Section 4(d):
 
     @lablup/ui-common
     Copyright 2026 Lablup Inc.
@@ -326,7 +326,7 @@ The bundled WebUI assets under src/webui/assets/ include compiled code and style
 Astryx and other WebUI runtime packages
 ---------------------------------------
 
-Through @lablup/ui-common, the bundled WebUI assets under src/webui/assets/ also include code and stylesheets from @astryxdesign/core 0.7.11 and @astryxdesign/theme-neutral 0.7.11 (Astryx, https://github.com/facebook/astryx, Copyright (c) 2026 Meta Platforms, Inc., MIT License), the @stylexjs/stylex 0.19.0 runtime (https://github.com/facebook/stylex, Copyright (c) Meta Platforms, Inc. and affiliates, MIT License), lucide-react 1.59.0 (also a direct WebUI dependency, pinned to the same version, for the WebUI's own icons; https://github.com/lucide-icons/lucide, Copyright (c) 2026 Lucide Icons and Contributors, ISC License, with icons derived from Feather, Copyright (c) 2013-present Cole Bemis, MIT License), intl-messageformat 11.2.15 (https://github.com/formatjs/formatjs, Copyright (c) 2023, Oath Inc., BSD 3-Clause License), and @formatjs/icu-messageformat-parser 3.5.18, @formatjs/icu-skeleton-parser 2.1.11 and @formatjs/fast-memoize 3.1.7 (Copyright (c) 2023 FormatJS, MIT License). Their license texts are shipped verbatim inside the offline WebUI bundle as part of third-party-licenses.txt.
+Through @lablup/ui-common, the bundled WebUI assets (generated into src/webui/assets/) also include code and stylesheets from @astryxdesign/core 0.7.11 and @astryxdesign/theme-neutral 0.7.11 (Astryx, https://github.com/facebook/astryx, Copyright (c) 2026 Meta Platforms, Inc., MIT License), the @stylexjs/stylex 0.19.0 runtime (https://github.com/facebook/stylex, Copyright (c) Meta Platforms, Inc. and affiliates, MIT License), lucide-react 1.59.0 (also a direct WebUI dependency, pinned to the same version, for the WebUI's own icons; https://github.com/lucide-icons/lucide, Copyright (c) 2026 Lucide Icons and Contributors, ISC License, with icons derived from Feather, Copyright (c) 2013-present Cole Bemis, MIT License), intl-messageformat 11.2.15 (https://github.com/formatjs/formatjs, Copyright (c) 2023, Oath Inc., BSD 3-Clause License), and @formatjs/icu-messageformat-parser 3.5.18, @formatjs/icu-skeleton-parser 2.1.11 and @formatjs/fast-memoize 3.1.7 (Copyright (c) 2023 FormatJS, MIT License). Their license texts are shipped verbatim inside the offline WebUI bundle as part of third-party-licenses.txt.
 
 
 backend.ai-go (WebUI themes, palette and shared tokens)
@@ -349,7 +349,7 @@ Lablup Inc., licensed under the Apache License, Version 2.0:
   chrome-highlight values).
 
 The themes are compiled into webui/src/design-system/themes/built/ and into the
-bundled WebUI assets under src/webui/assets/. Colors were adjusted where needed
+bundled WebUI assets generated into src/webui/assets/. Colors were adjusted where needed
 to meet WCAG 2.2 AA against mlxcel's own surfaces.
 backend.ai-go ships no NOTICE file, so there is no upstream notice text to
 carry forward under Section 4(d); the Apache License, Version 2.0 text is in

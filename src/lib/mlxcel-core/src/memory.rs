@@ -331,6 +331,50 @@ pub fn batched_decode_launches_from(
     }
 }
 
+/// The CUDA allocator's unified (host-visible) buffer counters (issue #3667).
+///
+/// An array built from host data, and a device array the host reads back,
+/// take a unified buffer: managed memory on a discrete GPU, freed with a
+/// synchronous `cudaFree`. The allocator's buffer cache usually serves the
+/// request, so the driver calls a profiler shows depend on what the cache
+/// holds; `requests` and `moves` count what the decode step asked for, which
+/// does not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnifiedAllocStats {
+    /// Requests for a unified buffer larger than the scalar pool's 8-byte
+    /// block, whether the buffer cache or the driver served them.
+    pub requests: u64,
+    /// Device buffers moved to unified memory because the host read them.
+    pub moves: u64,
+    /// Driver allocations of unified memory behind both.
+    pub driver_allocs: u64,
+}
+
+/// [`UnifiedAllocStats`] of this process, or `None` off CUDA.
+#[must_use]
+pub fn unified_alloc_stats() -> Option<UnifiedAllocStats> {
+    let mut raw = [0u64; 3];
+    ffi::cuda_unified_alloc_stats(&mut raw).then_some(UnifiedAllocStats {
+        requests: raw[0],
+        moves: raw[1],
+        driver_allocs: raw[2],
+    })
+}
+
+/// Unified buffers the CUDA allocator has handed out so far: host-built
+/// arrays above 8 bytes plus device buffers moved for a host read
+/// ([`UnifiedAllocStats::requests`] + [`UnifiedAllocStats::moves`]). A steady
+/// decode step that reads every per-step input from
+/// [`crate::step_inputs::StepInputBuffers`] leaves it unchanged. `0` off CUDA,
+/// where the count does not apply.
+///
+/// Used by: the scheduler's allocation-free decode test
+/// (`scheduler_step_inputs_tests`)
+#[must_use]
+pub fn unified_alloc_count() -> u64 {
+    unified_alloc_stats().map_or(0, |stats| stats.requests + stats.moves)
+}
+
 /// Capture a coherent [`MemorySnapshot`] from MLX.
 #[inline]
 pub fn snapshot() -> MemorySnapshot {

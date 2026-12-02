@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>mlxcel WebUI not built</title>
+  </head>
+  <body>
+    <main>
+      <h1>The mlxcel WebUI was not built into this binary</h1>
+      <p>This binary was compiled without the WebUI bundle, so it embeds this placeholder page instead. The server and its APIs work normally.</p>
+      <p>To use the WebUI, build the bundle from a source checkout with Node 26.5.1 and pnpm 12.23.0, then rebuild the binary:</p>
+      <pre>make webui
+cargo build --release</pre>
+      <p><code>make serve-webui</code> does both and starts the server. Release binaries always embed the real WebUI.</p>
+    </main>
+  </body>
+</html>

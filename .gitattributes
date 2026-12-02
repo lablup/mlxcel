@@ -5,3 +5,5 @@ tests/fixtures/pp_doclayout_v3/execution/final-cli-falcon/epic-2382-ppdoc-falcon
 # The cuda-oxide artifacts are pinned by SHA-256 in their manifests; a CRLF checkout would change the PTX bytes.
 spike/cuda-oxide-fused-norm/artifacts/** -text
 spike/cuda-oxide-fused-norm/abi/** -text
+# The WebUI placeholder manifest pins these files by SHA-256 (issue #3683); a CRLF checkout would change their bytes.
+src/webui/placeholder/** -text
