@@ -516,13 +516,13 @@ pub fn try_command_r(text: &str) -> Option<ToolCallParseResult> {
         if let Some(name) = line.trim().strip_prefix("Action:")
             && (name.trim().is_empty() || plausible_fn_name(name.trim()))
         {
-            claimed = true;
             if pending.replace(name.trim()).is_some() {
                 result.errors.push("missing Action Input".into());
             }
         } else if let Some(args) = line.trim().strip_prefix("Action Input:")
             && let Some(name) = pending.take()
         {
+            claimed = true;
             record_object_call(&mut result, name, args);
         } else {
             result.content.push_str(line);
@@ -3893,6 +3893,8 @@ mod tests {
     fn command_r_no_match() {
         assert!(try_command_r("Hello, world!").is_none());
         assert!(try_command_r("Action without colon").is_none());
+        assert!(try_command_r("Action: review\nSee the Action Input: field below.").is_none());
+        assert!(try_command_r("Action Input: {}\nAction: review").is_none());
         assert!(
             try_command_r("Action: Review the proposal\nAction Input: meeting notes").is_none()
         );
