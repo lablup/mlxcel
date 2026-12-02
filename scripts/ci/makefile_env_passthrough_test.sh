@@ -13,7 +13,7 @@ failures=0
 probe() {
   # Run make with the given env prefix and print what a recipe sees for $var.
   env "$@" make --no-print-directory -C "$repo_root" \
-    --eval "__env_probe: ; @printenv $var || echo '<unset>'" __env_probe
+    -f Makefile -f - __env_probe <<< "__env_probe: ; @printenv $var || echo '<unset>'"
 }
 
 for var in RUSTFLAGS RUSTDOCFLAGS; do
