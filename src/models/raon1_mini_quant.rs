@@ -47,7 +47,7 @@ const EXPERT_PROJS: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
 /// Refuse a quantization this loader would run wrong. Accepts the original
 /// checkpoint's `mxfp8` `quantization_config`, the vendor MLX export's
 /// `quantization` block, and a ModelOpt mixed-precision declaration whose
-/// layers are all NVFP4, W4A16_NVFP4 or MXFP8.
+/// layers are all NVFP4, W4A16_NVFP4, MXFP8 or per-tensor FP8.
 pub(super) fn check_export(config: &Value) -> Result<(), String> {
     let fail = |msg: String| Err(format!("raon1_mini: {msg}"));
     let mlx = config.get("quantization");
