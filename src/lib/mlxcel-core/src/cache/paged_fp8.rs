@@ -40,6 +40,9 @@ use crate::ffi::MlxArray;
 
 use super::PagedBlockPool;
 
+/// Encoded K and V (`None` = already in storage form).
+type EncodedPair = (Option<UniquePtr<MlxArray>>, Option<UniquePtr<MlxArray>>);
+
 /// Storage dtype of the paged pool's main K/V slabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PagedKvDtype {
@@ -89,6 +92,31 @@ fn valid_scale(value: f32) -> bool {
     value.is_finite() && value > 0.0
 }
 
+/// Check per-layer FP8 scales against a pool of `num_layers` layers: one
+/// entry per layer, every K and V scale finite and positive.
+///
+/// # Errors
+///
+/// Names the length mismatch or the first bad layer.
+pub fn validate_paged_kv_scales(scales: &[PagedKvScale], num_layers: usize) -> Result<(), String> {
+    if scales.len() != num_layers {
+        return Err(format!(
+            "got {} per-layer scales for {num_layers} layers",
+            scales.len()
+        ));
+    }
+    if let Some((layer, bad)) = scales
+        .iter()
+        .enumerate()
+        .find(|(_, s)| !valid_scale(s.k) || !valid_scale(s.v))
+    {
+        return Err(format!(
+            "layer {layer} scale {bad:?} must be finite and positive"
+        ));
+    }
+    Ok(())
+}
+
 impl PagedBlockPool {
     /// Choose the pool's K/V storage dtype and, for FP8, the per-layer scales
     /// (`None` = 1.0 everywhere).
@@ -116,21 +144,8 @@ impl PagedBlockPool {
         }
         let scales = match scales {
             Some(scales) => {
-                if scales.len() != num_layers {
-                    return Err(format!(
-                        "PagedBlockPool::set_kv_dtype: got {} scales for {num_layers} layers",
-                        scales.len()
-                    ));
-                }
-                if let Some((layer, bad)) = scales
-                    .iter()
-                    .enumerate()
-                    .find(|(_, s)| !valid_scale(s.k) || !valid_scale(s.v))
-                {
-                    return Err(format!(
-                        "PagedBlockPool::set_kv_dtype: layer {layer} scale {bad:?} must be finite and positive"
-                    ));
-                }
+                validate_paged_kv_scales(scales, num_layers)
+                    .map_err(|e| format!("PagedBlockPool::set_kv_dtype: {e}"))?;
                 scales.to_vec()
             }
             None => vec![PagedKvScale::default(); num_layers],
@@ -203,7 +218,7 @@ impl PagedBlockPool {
         layer_idx: usize,
         k: &MlxArray,
         v: &MlxArray,
-    ) -> Result<(Option<UniquePtr<MlxArray>>, Option<UniquePtr<MlxArray>>), String> {
+    ) -> Result<EncodedPair, String> {
         Ok((
             self.encode_kv(layer_idx, k, false)?,
             self.encode_kv(layer_idx, v, true)?,

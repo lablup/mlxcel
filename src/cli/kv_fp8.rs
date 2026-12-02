@@ -269,6 +269,7 @@ pub fn read_checkpoint_kv_scales(
             .push(name.as_str());
     }
     let mut found = false;
+    let mut skipped: Vec<String> = Vec::new();
     for (file_name, tensors) in by_file {
         let Ok(mut file) = std::fs::File::open(model_path.join(file_name)) else {
             continue;
@@ -284,6 +285,7 @@ pub fn read_checkpoint_kv_scales(
                 continue;
             };
             if layer >= num_layers || !value.is_finite() || value <= 0.0 {
+                skipped.push(name.to_string());
                 continue;
             }
             if is_v {
@@ -294,7 +296,120 @@ pub fn read_checkpoint_kv_scales(
             found = true;
         }
     }
+    if !skipped.is_empty() {
+        skipped.sort();
+        tracing::warn!(
+            skipped = skipped.len(),
+            first = %skipped[0],
+            "fp8_e4m3 checkpoint KV scales ignored (layer beyond the {num_layers} pooled \
+             layers, or not finite and positive); those layers use scale 1.0"
+        );
+    }
     found.then_some(scales)
+}
+
+/// Refuse fp8 KV together with `--kv-bits` batch KV quantization: that
+/// table drives its own (int8 or Turbo) cache layout, which never stores the
+/// pool's fp16 rows, so fp8 would not apply while the plan counts one byte.
+///
+/// # Errors
+///
+/// Both are requested.
+pub fn reject_fp8_with_batch_kv_quant(
+    mode: KVCacheMode,
+    batch_kv_quant_enabled: bool,
+) -> Result<(), String> {
+    if mode == KVCacheMode::Fp8E4m3 && batch_kv_quant_enabled {
+        return Err(
+            "--cache-type-k/--cache-type-v fp8 cannot be combined with --kv-bits: batch KV \
+             quantization keeps its own int8/Turbo cache layout. Drop --kv-bits for fp8, or \
+             drop the fp8 flags"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Whether a server worker stores its paged pool as FP8, decided once before
+/// the memory plan so the plan, the block budget and the pool dtype agree
+/// (issue #3666).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PagedFp8Decision {
+    /// Store FP8 in the pool and plan one byte per pooled element.
+    pub apply: bool,
+    /// Validated per-layer scales (`None` = 1.0 everywhere).
+    pub scales: Option<Vec<PagedKvScale>>,
+    /// Operator-facing warning when fp8 was requested but is not applied, or
+    /// its scales were dropped.
+    pub warning: Option<String>,
+}
+
+/// What a worker does with a requested FP8 pool.
+///
+/// * `kv_in_pool`: the model's KV lives in the paged pool on this path.
+/// * `disaggregated`: a prefill-only or decode-only node, whose block
+///   handoff ships f16 blocks without scales.
+/// * `batch_kv_quant`: `--kv-bits` per-batch quantization is on; its layout
+///   (int8 or Turbo) is not pool-backed fp16, so nothing would store fp8.
+/// * `scales` / `pool_layers`: checkpoint scales and the pool's layer count;
+///   a set that does not validate falls back to 1.0 with a warning.
+#[must_use]
+pub fn decide_paged_fp8(
+    requested: bool,
+    kv_in_pool: bool,
+    disaggregated: bool,
+    batch_kv_quant: bool,
+    scales: Option<Vec<PagedKvScale>>,
+    pool_layers: usize,
+) -> PagedFp8Decision {
+    let off = |reason: &str| PagedFp8Decision {
+        apply: false,
+        scales: None,
+        warning: Some(format!(
+            "fp8_e4m3 KV is not applied: {reason}; KV stays f16 and is planned at f16"
+        )),
+    };
+    if !requested {
+        return PagedFp8Decision {
+            apply: false,
+            scales: None,
+            warning: None,
+        };
+    }
+    if disaggregated {
+        return off("disaggregated serving hands off f16 blocks without scales");
+    }
+    if batch_kv_quant {
+        return off("--kv-bits batch KV quantization keeps its own cache layout");
+    }
+    if !kv_in_pool {
+        return off(
+            "this model keeps its KV caches outside the paged pool on this path \
+             (for Gemma 4, MLXCEL_PAGED_SLIDING=1 puts them in the pool)",
+        );
+    }
+    match scales {
+        Some(scales) => match mlxcel_core::cache::validate_paged_kv_scales(&scales, pool_layers) {
+            Ok(()) => PagedFp8Decision {
+                apply: true,
+                scales: Some(scales),
+                warning: None,
+            },
+            Err(reason) => PagedFp8Decision {
+                apply: true,
+                scales: None,
+                warning: Some(format!(
+                    "fp8_e4m3 checkpoint KV scales not used ({reason}); every layer falls \
+                     back to scale 1.0"
+                )),
+            },
+        },
+        None => PagedFp8Decision {
+            apply: true,
+            scales: None,
+            warning: None,
+        },
+    }
 }
 
 #[cfg(test)]

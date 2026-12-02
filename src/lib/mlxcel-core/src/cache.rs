@@ -170,7 +170,7 @@ pub use paged::{
     GatheredKv, POOL_SLAB_BLOCKS, PagedBlockId, PagedBlockPool, PagedCacheStats, PagedKvLayout,
     PagedLayerState, PagedSequenceState, REWIND_RESERVE_BLOCKS,
 };
-pub use paged::{PagedKvDtype, PagedKvScale};
+pub use paged::{PagedKvDtype, PagedKvScale, validate_paged_kv_scales};
 pub use paged_batch_decode::{
     PagedBatchDecodeStats, paged_batch_decode_attention, paged_batch_decode_stats,
     paged_single_decode_attention,
@@ -7666,6 +7666,11 @@ impl CachePool {
         kv_dtype: PagedKvDtype,
         scales: Option<Vec<PagedKvScale>>,
     ) -> Result<(), String> {
+        // Reject bad scale values now, not at the first allocation; the length
+        // is checked against the pool layout when the pool is built.
+        if let Some(values) = scales.as_deref() {
+            validate_paged_kv_scales(values, values.len())?;
+        }
         let result = match self.paged_pool.as_ref() {
             Some(pool) => pool.borrow_mut().set_kv_dtype(kv_dtype, scales.as_deref()),
             None => Ok(()),
@@ -8195,14 +8200,80 @@ impl CachePool {
         // FP8 storage (issue #3666) applies to a float layout only: a Turbo
         // layout keeps its own packed sidecars and float main storage.
         if self.paged_kv_dtype != PagedKvDtype::Native && !layout.is_turbo_mode() {
-            let scales = self
-                .paged_kv_scales
-                .as_deref()
-                .filter(|s| s.len() == layout.num_layers);
+            let scales =
+                paged_fp8_scales_for_layout(self.paged_kv_scales.as_deref(), layout.num_layers);
             pool.set_kv_dtype(self.paged_kv_dtype, scales)?;
         }
         self.paged_pool = Some(Rc::new(RefCell::new(pool)));
         Ok(())
+    }
+}
+
+/// The checkpoint scales a freshly built FP8 pool of `num_layers` layers
+/// takes. A set sized for another layer count (the model's layers against a
+/// pool built from its layer-state kinds) cannot be mapped layer by layer, so
+/// the pool falls back to 1.0 and says so once (issue #3666).
+fn paged_fp8_scales_for_layout(
+    scales: Option<&[PagedKvScale]>,
+    num_layers: usize,
+) -> Option<&[PagedKvScale]> {
+    let scales = scales?;
+    if scales.len() == num_layers {
+        return Some(scales);
+    }
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        tracing::warn!(
+            scales = scales.len(),
+            pool_layers = num_layers,
+            "fp8_e4m3 checkpoint KV scales do not match the paged pool's layer count; \
+             every layer falls back to scale 1.0"
+        );
+    });
+    None
+}
+
+#[cfg(test)]
+mod paged_fp8_scale_layout_tests {
+    use super::*;
+
+    #[test]
+    fn scales_of_another_layer_count_fall_back_to_unit() {
+        let scales = vec![PagedKvScale { k: 2.0, v: 0.5 }; 3];
+        assert_eq!(
+            paged_fp8_scales_for_layout(Some(&scales), 3).map(<[_]>::len),
+            Some(3)
+        );
+        assert!(paged_fp8_scales_for_layout(Some(&scales), 4).is_none());
+        assert!(paged_fp8_scales_for_layout(None, 4).is_none());
+    }
+
+    #[test]
+    fn pool_built_with_mismatched_scales_is_fp8_at_unit_scale() {
+        let mut pool = CachePool::new(1);
+        pool.set_paged_kv_dtype(
+            PagedKvDtype::Fp8E4m3,
+            Some(vec![PagedKvScale { k: 2.0, v: 0.5 }; 3]),
+        )
+        .unwrap();
+        let layout = PagedKvLayout::uniform(4, 32, 32).unwrap();
+        pool.ensure_paged_pool(&layout).unwrap();
+        let built = pool.paged_pool.as_ref().unwrap().borrow();
+        assert!(built.is_fp8());
+        assert_eq!(built.kv_scale(0), PagedKvScale::default());
+        assert_eq!(built.kv_scale(3), PagedKvScale::default());
+    }
+
+    #[test]
+    fn bad_scale_values_are_refused_before_any_pool_exists() {
+        let mut pool = CachePool::new(1);
+        let err = pool
+            .set_paged_kv_dtype(
+                PagedKvDtype::Fp8E4m3,
+                Some(vec![PagedKvScale { k: 0.0, v: 1.0 }]),
+            )
+            .unwrap_err();
+        assert!(err.contains("finite and positive"), "{err}");
     }
 }
 

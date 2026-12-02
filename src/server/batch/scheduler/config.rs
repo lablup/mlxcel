@@ -298,8 +298,18 @@ impl BatchScheduler {
             mlxcel_core::cache::PagedKvDtype::Native
         };
         let scales = self.paged_kv_scales.clone();
+        // The worker validates fp8 applicability and scales before its memory
+        // plan (`cli::kv_fp8::decide_paged_fp8`), and the pool has no storage
+        // yet, so this cannot fail on the server path. If it ever does, keep
+        // the pool native rather than store a dtype the plan did not size.
         if let Err(reason) = self.engine.pool_mut().set_paged_kv_dtype(kv_dtype, scales) {
-            tracing::warn!("paged KV storage dtype not applied: {reason}");
+            tracing::error!("paged KV storage dtype not applied, keeping f16: {reason}");
+            let _ = self
+                .engine
+                .pool_mut()
+                .set_paged_kv_dtype(mlxcel_core::cache::PagedKvDtype::Native, None);
+            self.inject_model_owned_kv_cache_modes();
+            return self;
         }
         if mode.is_paged_fp8() {
             tracing::info!(

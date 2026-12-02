@@ -826,38 +826,42 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         == mlxcel_core::cache::SequenceStateBackend::DenseKvCache
                         && sched_config.decode_storage_backend
                             != crate::server::DecodeStorageBackend::Dense);
-                // A disaggregated prefill/decode handoff ships raw pool blocks
-                // to a peer that probes an f16 geometry and carries no scales,
-                // so FP8 stays off outside single-node serving.
-                let disaggregated = sched_config.serving_mode
-                    != crate::distributed::disaggregated::ServingMode::Hybrid;
-                if sched_config.kv_cache_mode.is_paged_fp8() && disaggregated {
-                    tracing::warn!(
-                        serving_mode = %sched_config.serving_mode,
-                        "fp8_e4m3 KV is not applied in disaggregated serving: the block \
-                         handoff carries f16 blocks; KV stays f16"
-                    );
-                }
-                let kv_in_pool = kv_in_pool && !disaggregated;
-                let pool_one_byte = sched_config.kv_cache_mode.is_paged_fp8() && kv_in_pool;
-                let scheduler_kv_mode =
-                    if sched_config.kv_cache_mode.is_paged_fp8() && !kv_in_pool && !disaggregated {
-                        tracing::warn!(
-                            "fp8_e4m3 KV is not applied: this model keeps its KV caches outside \
-                         the paged pool on this path (for Gemma 4, MLXCEL_PAGED_SLIDING=1 \
-                         puts them in the pool); they stay f16 and are planned at f16"
-                        );
-                        mlxcel_core::cache::KVCacheMode::Fp16
-                    } else if sched_config.kv_cache_mode.is_paged_fp8() && disaggregated {
-                        mlxcel_core::cache::KVCacheMode::Fp16
+                // #3666: decide fp8 once, before the plan, so the halved plan,
+                // the block budget and the pool dtype cannot disagree. A
+                // disaggregated node (its handoff ships f16 blocks without
+                // scales) and `--kv-bits` batch quantization (its int8/Turbo
+                // layout is not pool-backed fp16) stay f16. Scales are read for
+                // the pool's layer count (a paged-sliding pool is sized by the
+                // layer-state kinds) and dropped with a warning when they do
+                // not validate.
+                let fp8_requested = sched_config.kv_cache_mode.is_paged_fp8();
+                let pool_layers = model
+                    .layer_state_kinds()
+                    .filter(|_| model.supports_paged_sliding_state())
+                    .map_or_else(|| model.num_layers(), |kinds| kinds.len());
+                let fp8 = crate::cli::kv_fp8::decide_paged_fp8(
+                    fp8_requested,
+                    kv_in_pool,
+                    sched_config.serving_mode
+                        != crate::distributed::disaggregated::ServingMode::Hybrid,
+                    sched_config.batch_kv_quant.is_enabled(),
+                    if fp8_requested {
+                        crate::cli::kv_fp8::read_checkpoint_kv_scales(&model_path, pool_layers)
                     } else {
-                        sched_config.kv_cache_mode
-                    };
-                let paged_kv_scales = if pool_one_byte {
-                    crate::cli::kv_fp8::read_checkpoint_kv_scales(&model_path, model.num_layers())
+                        None
+                    },
+                    pool_layers,
+                );
+                if let Some(warning) = fp8.warning.as_deref() {
+                    tracing::warn!("{warning}");
+                }
+                let pool_one_byte = fp8.apply;
+                let scheduler_kv_mode = if fp8_requested && !fp8.apply {
+                    mlxcel_core::cache::KVCacheMode::Fp16
                 } else {
-                    None
+                    sched_config.kv_cache_mode
                 };
+                let paged_kv_scales = fp8.scales;
                 let retained_rows = match (
                     paged_geometry.as_deref(),
                     sched_config.prompt_cache.as_ref(),

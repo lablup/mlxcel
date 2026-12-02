@@ -322,7 +322,7 @@ mod batch_write;
 
 #[path = "paged_fp8.rs"]
 pub(super) mod paged_fp8;
-pub use paged_fp8::{PagedKvDtype, PagedKvScale};
+pub use paged_fp8::{PagedKvDtype, PagedKvScale, validate_paged_kv_scales};
 
 impl Default for PagedLayerState {
     fn default() -> Self {

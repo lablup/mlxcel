@@ -203,3 +203,42 @@ fn no_scale_tensors_means_unit_scales() {
         assert!(read_checkpoint_kv_scales(&real, 60).is_none());
     }
 }
+
+#[test]
+fn fp8_decision_applies_only_to_a_pooled_single_node_float_layout() {
+    let on = decide_paged_fp8(true, true, false, false, None, 4);
+    assert!(on.apply && on.scales.is_none() && on.warning.is_none());
+    assert!(!decide_paged_fp8(false, true, false, false, None, 4).apply);
+    for (in_pool, disagg, batch_quant, needle) in [
+        (false, false, false, "outside the paged pool"),
+        (true, true, false, "disaggregated"),
+        (true, false, true, "--kv-bits"),
+    ] {
+        let d = decide_paged_fp8(true, in_pool, disagg, batch_quant, None, 4);
+        assert!(!d.apply, "{needle}");
+        assert!(d.warning.unwrap().contains(needle));
+    }
+}
+
+#[test]
+fn fp8_decision_drops_scales_that_do_not_fit_the_pool() {
+    let good = vec![PagedKvScale { k: 2.0, v: 0.5 }; 4];
+    let d = decide_paged_fp8(true, true, false, false, Some(good.clone()), 4);
+    assert_eq!(d.scales, Some(good.clone()));
+    assert!(d.warning.is_none());
+    // Sized for another layer count: fp8 still applies, at scale 1.0.
+    let d = decide_paged_fp8(true, true, false, false, Some(good), 5);
+    assert!(d.apply && d.scales.is_none());
+    assert!(d.warning.unwrap().contains("1.0"));
+    let bad = vec![PagedKvScale { k: -1.0, v: 1.0 }; 4];
+    let d = decide_paged_fp8(true, true, false, false, Some(bad), 4);
+    assert!(d.apply && d.scales.is_none());
+}
+
+#[test]
+fn fp8_with_kv_bits_is_refused() {
+    let err = reject_fp8_with_batch_kv_quant(KVCacheMode::Fp8E4m3, true).unwrap_err();
+    assert!(err.contains("--kv-bits"), "{err}");
+    assert!(reject_fp8_with_batch_kv_quant(KVCacheMode::Fp8E4m3, false).is_ok());
+    assert!(reject_fp8_with_batch_kv_quant(KVCacheMode::Fp16, true).is_ok());
+}

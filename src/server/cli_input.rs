@@ -1016,6 +1016,14 @@ impl ServerStartupInput {
             self.kv_skip_last_layer,
         )
         .map_err(|e| anyhow::anyhow!("batch KV cache quant error: {e}"))?;
+        // #3666: `--kv-bits` builds its own int8/Turbo cache layout, which the
+        // fp8 pool cannot back, so the two would leave the plan halved over an
+        // unquantized-to-fp8 layout. Refuse the combination outright.
+        crate::cli::kv_fp8::reject_fp8_with_batch_kv_quant(
+            kv_cache_mode,
+            batch_kv_quant.is_enabled(),
+        )
+        .map_err(|e| anyhow::anyhow!("KV cache mode error: {e}"))?;
 
         // issue #1350: substitute the KV cache mode this model family can
         // really run. Done here, at the single fallible startup boundary, so

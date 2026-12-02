@@ -3062,7 +3062,10 @@ fn install_surgery_pipeline_from_cli(args: &GenerateArgs) -> Result<()> {
 ///
 /// [`ChatOptions`]: crate::commands::ChatOptions
 fn chat_options_from_args(args: &GenerateArgs) -> Result<crate::commands::ChatOptions> {
-    let kv_cache_mode = super::cli_server::resolve_cli_kv_cache_mode(&args.generation.turbo)?;
+    let kv_cache_mode = super::cli_server::resolve_cli_kv_cache_mode(
+        &args.generation.turbo,
+        "the mlxcel generate chat REPL",
+    )?;
     let mut server = super::cli_server::settings_from_flags(
         &args.sampling,
         mlxcel::cli::in_process_client::ServerSamplingOptions::default(),
