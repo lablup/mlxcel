@@ -219,8 +219,8 @@ fn new_scheduler(
 /// fused paged read's token floor (the gather path), a few hundred put it
 /// above (the fused v2 launch, `fused == Some(true)`). `None` skips the
 /// path check, for a checkpoint whose decode path is not the pooled Llama one
-/// (Gemma 4: dense by default on CUDA, scheduler-owned paged sliding state
-/// with `MLXCEL_PAGED_SLIDING=1`).
+/// (Gemma 4: scheduler-owned paged sliding state by default, dense with
+/// `MLXCEL_PAGED_SLIDING=0`).
 fn run(filler_words: usize, lookahead: bool, fused: Option<bool>) {
     let Some(before_any) = mlxcel_core::memory::unified_alloc_stats() else {
         skip_or_fail("the unified allocation counter exists on the CUDA backend only");
@@ -326,7 +326,7 @@ fn steady_decode_requests_no_unified_buffers_with_the_lookahead_pipeline() {
 }
 
 /// For a checkpoint named by `MLXCEL_STEP_INPUTS_MODEL` whose decode path is
-/// its own (Gemma 4 dense, or paged sliding under `MLXCEL_PAGED_SLIDING=1`).
+/// its own (Gemma 4 paged sliding, or dense under `MLXCEL_PAGED_SLIDING=0`).
 #[test]
 #[ignore = "needs a real checkpoint and the CUDA backend"]
 fn steady_decode_requests_no_unified_buffers_on_the_checkpoints_own_path() {

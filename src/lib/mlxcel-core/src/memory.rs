@@ -271,42 +271,44 @@ pub fn clear_cache() {
 /// Whether FP16 sliding-window families (Gemma 3, Gemma 4) keep their
 /// scheduler sequences in window-bounded paged blocks (issue #3256) by
 /// default: `MLXCEL_PAGED_SLIDING` (`1`/`true`/`on`/`yes` or
-/// `0`/`false`/`off`/`no`, read once), else on everywhere except CUDA.
+/// `0`/`false`/`off`/`no`, read once), else on, on every backend.
 ///
-/// On CUDA the paged single-row decode it selects measured slower than the
-/// ring storage it replaced: Gemma 4 31B NVFP4 on a B200 decoded at 63.1 tok/s
-/// before #3334 and 50 to 51 tok/s at it (pp512/tg128, CUDA graphs on), with
-/// paged attention plus a merge kernel per layer and per-step host arrays
-/// where the ring path ran one `sdpa_vector` kernel. Metal, where it was
-/// validated, keeps it on.
+/// CUDA history. #3676 turned the default off on CUDA because the paged
+/// single-row decode measured slower than the ring storage it replaced:
+/// Gemma 4 31B NVFP4 on a B200 decoded at 63.1 tok/s before #3334 and 50 to
+/// 51 tok/s at it (pp512/tg128, CUDA graphs on), with paged attention plus a
+/// merge kernel per layer and per-step host arrays where the ring path ran
+/// one `sdpa_vector` kernel.
 ///
-/// Decode graphs (issue #3668) replay Gemma 4 steps only with paged sliding
-/// state, so on CUDA they take effect for Gemma 4 with `MLXCEL_PAGED_SLIDING=1`.
-/// The CUDA default stayed off at that issue. On GB10 (Gemma 4 12B 4bit) the
-/// paged path with graphs decoded faster than the dense default (14.0 and
-/// 13.7 against 12.1 and 12.4 steps/s at four rows, 16.5 and 16.6 against
-/// 16.1 and 15.8 at one), so the speed criterion was met there. Its greedy
-/// output is not token-identical to the dense path's, though, with or
-/// without graphs (the cause was not investigated), and the B200 numbers
-/// above have not been re-measured with graphs.
+/// Issue #3668 turned it back on. The step inputs no longer are host arrays
+/// (#3667) and a greedy paged step is replayed as one captured CUDA graph,
+/// which only the paged path can be. On GB10 with Gemma 4 12B 4bit, at the
+/// server's default launch flags and two interleaved rounds, the paged path
+/// decoded 16.5 and 16.6 steps/s against 15.9 and 15.9 for the dense ring at
+/// one request, 13.6 and 13.7 against 12.2 and 12.4 at four, 10.3 and 10.3
+/// against 8.9 and 8.7 at eight, and 12.3 and 12.5 against 12.2 and 12.3 at
+/// four with a stochastic draw, which is not replayed. Greedy output is not
+/// always token-identical between the two storages: where they first differ
+/// the two candidate tokens are within 0.125 nats, one step of the logits'
+/// resolution, so the difference is kernel rounding at a near-tie. The B200
+/// figure above has not been re-measured with graphs; that is the follow-up,
+/// and `MLXCEL_PAGED_SLIDING=0` restores the dense ring storage meanwhile.
 pub fn paged_sliding_state_default() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let env = std::env::var("MLXCEL_PAGED_SLIDING").ok();
-        paged_sliding_state_default_from(
-            env.as_deref(),
-            crate::hardware::gpu_backend_kind() == crate::hardware::GpuBackendKind::Cuda,
-        )
+        paged_sliding_state_default_from(env.as_deref())
     })
 }
 
-/// Pure resolution behind [`paged_sliding_state_default`].
-pub fn paged_sliding_state_default_from(env: Option<&str>, cuda: bool) -> bool {
-    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "true" | "on" | "yes") => true,
-        Some("0" | "false" | "off" | "no") => false,
-        _ => !cuda,
-    }
+/// Pure resolution behind [`paged_sliding_state_default`]: on unless the
+/// value is one of the off spellings, on every backend.
+#[must_use]
+pub fn paged_sliding_state_default_from(env: Option<&str>) -> bool {
+    !matches!(
+        env.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
 }
 
 /// Whether a batched decode step issues its per-row work as one launch per
@@ -599,13 +601,14 @@ mod tests {
     }
 
     #[test]
-    fn paged_sliding_default_is_off_on_cuda_unless_requested() {
-        assert!(!paged_sliding_state_default_from(None, true));
-        assert!(paged_sliding_state_default_from(None, false));
-        assert!(paged_sliding_state_default_from(Some("on"), true));
-        assert!(!paged_sliding_state_default_from(Some("0"), false));
-        assert!(!paged_sliding_state_default_from(Some("junk"), true));
-        assert!(paged_sliding_state_default_from(Some("junk"), false));
+    fn paged_sliding_default_is_on_unless_switched_off() {
+        assert!(paged_sliding_state_default_from(None));
+        assert!(paged_sliding_state_default_from(Some("on")));
+        assert!(paged_sliding_state_default_from(Some("1")));
+        assert!(paged_sliding_state_default_from(Some("junk")));
+        for off in ["0", "false", " OFF ", "no"] {
+            assert!(!paged_sliding_state_default_from(Some(off)), "{off:?}");
+        }
     }
 
     #[test]

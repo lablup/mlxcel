@@ -817,8 +817,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // Only a sequence whose KV lives in the paged pool stores fp8:
                 // a dense `KVCache` family on a paged decode backend, or a
                 // paged-sliding family. Model-owned state, scheduler-owned
-                // state kept dense (Gemma 4 with `MLXCEL_PAGED_SLIDING`
-                // unset, the CUDA default since #3676) and the dense decode
+                // state kept dense (Gemma 4 with `MLXCEL_PAGED_SLIDING=0`)
+                // and the dense decode
                 // backend stay f16, so they are planned at two bytes and the
                 // pool is left native.
                 let kv_in_pool = model.supports_paged_sliding_state()

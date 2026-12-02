@@ -118,7 +118,7 @@ fn gemma4_31b_slabs_follow_each_layer_kind() {
 
 #[test]
 fn ring_sliding_layers_are_reserved_outside_the_pool() {
-    // CUDA default since #3676: sliding layers live in dense ring caches.
+    // `MLXCEL_PAGED_SLIDING=0`: sliding layers live in dense ring caches.
     let geometry = gemma4_31b(false);
     let slabs = planned_layer_slab_blocks(&geometry, BLOCK, BATCH, CTX, 0);
     let pool = paged_slab_bytes(&geometry, &slabs, BLOCK, false);

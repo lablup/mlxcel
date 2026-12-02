@@ -6096,8 +6096,8 @@ impl Gemma4Wrapper {
             model,
             fallback,
             kv_cache_layer_modes,
-            // Test builds keep the paged storage on so its tests run on every
-            // backend; the CUDA default is covered by
+            // Test builds keep the paged storage on whatever the environment
+            // says; the default and its off switch are covered by
             // `paged_sliding_state_default_from`'s own test.
             paged_sliding: cfg!(test) || mlxcel_core::memory::paged_sliding_state_default(),
         }
@@ -7471,7 +7471,7 @@ impl LanguageModel for Gemma4Wrapper {
     /// RoPE and the cached V a scale-free `v_norm` (see `project_kv_tensors`).
     ///
     /// Sliding layers are marked outside the pool when this wrapper keeps them
-    /// in dense ring caches (the CUDA default since #3676, or a non-FP16 KV
+    /// in dense ring caches (`MLXCEL_PAGED_SLIDING=0`, or a non-FP16 KV
     /// mode), so the planner reserves their window per sequence instead of
     /// sizing a pool slab for them.
     fn paged_layer_geometry(&self) -> Option<Vec<mlxcel_core::cache::PagedLayerGeometry>> {
