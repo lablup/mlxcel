@@ -163,7 +163,6 @@ pub mod bailing_hybrid;
 pub mod bailing_moe;
 pub mod bailing_moe_linear;
 pub mod bert;
-pub mod omoikane;
 // Facade: the two config types are re-exported from `bert`, so callers keep
 // one public path (`models::bert::BertArgs`).
 mod bert_config;
@@ -319,6 +318,7 @@ pub mod olmo2;
 pub mod olmo3;
 pub mod olmo_hybrid;
 pub mod olmoe;
+pub mod omoikane;
 pub mod openai_privacy_filter;
 pub(crate) mod openai_privacy_filter_layers;
 pub mod openelm;
@@ -779,6 +779,8 @@ pub enum ModelType {
     /// float32 GLA state and a `-inf` group-limited router mask. Ling-3.x
     /// shares the `model_type` but is a different architecture and is refused.
     BailingHybrid,
+    /// Omoikane (`omoikane`): Gated DeltaNet layers interleaved with MLA
+    /// layers, dense or group-limited routed FFNs, and a dropped MTP layer.
     Omoikane,
 
     /// Arcee AFMoE (`afmoe`, the Trinity family): hybrid sliding/full
@@ -1399,7 +1401,6 @@ impl ModelType {
                 "Ling / Ring linear-attention MoE (GLA + full attention hybrid)",
                 "Bailing",
             ),
-            ModelType::Omoikane => ("Omoikane (Gated DeltaNet, MLA and MoE)", "Omoikane"),
             ModelType::BailingHybrid => (
                 "Ling-2.6-flash hybrid (GLA + MLA interleave, group-limited MoE)",
                 "Bailing",
@@ -1482,6 +1483,10 @@ impl ModelType {
 
             // ----- Hybrid (Attention + SSM) -----
             ModelType::Jamba => ("Jamba (Mamba + Transformer + MoE)", "Hybrid"),
+            ModelType::Omoikane => (
+                "Omoikane (Gated DeltaNet + MLA hybrid, dense and routed FFNs)",
+                "Hybrid",
+            ),
 
             // ----- Falcon -----
             ModelType::FalconH1 => ("Falcon-H1 (Mamba2 + Attention parallel hybrid)", "Falcon"),

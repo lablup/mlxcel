@@ -440,7 +440,11 @@ impl LanguageModel for OmoikaneModel {
         })
     }
 
+    /// The generator calls this once per sequence. The state lives in the
+    /// fallback slot, so starting a sequence resets it; otherwise a one-token
+    /// prompt would continue the previous sequence's recurrent and MLA state.
     fn make_caches(&self) -> Vec<KVCache> {
+        self.reset_runtime_state();
         Vec::new()
     }
     fn num_layers(&self) -> usize {
@@ -459,6 +463,10 @@ impl LanguageModel for OmoikaneModel {
         false
     }
 }
+
+#[cfg(test)]
+#[path = "omoikane_model_tests.rs"]
+mod model_tests;
 
 #[cfg(test)]
 mod tests {
