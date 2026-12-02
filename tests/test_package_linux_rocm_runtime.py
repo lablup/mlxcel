@@ -136,8 +136,9 @@ class BuildPlanTests(unittest.TestCase):
         self.assertTrue((dest / ".kpack/rccl_lib_gfx1151.kpack").is_file())
         self.assertFalse((dest / ".kpack/rccl_lib_gfx1201.kpack").exists())
         (self.sdk / "lib/librccl.so").unlink()
-        with self.assertRaisesRegex(pkg.PackagingError, r"lib/librccl\.so"):
+        with self.assertRaises(pkg.PackagingError) as caught:
             pkg.build_plan(self.sdk, ["gfx1151"], [], with_rccl=True)
+        self.assertIn(str(self.sdk / "lib" / "librccl.so"), str(caught.exception))
         (self.sdk / ".kpack/rccl_lib_gfx1151.kpack").unlink()
         with self.assertRaisesRegex(pkg.PackagingError, "rccl_lib_gfx1151"):
             pkg.build_plan(self.sdk, ["gfx1151"], [], with_rccl=True)
