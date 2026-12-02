@@ -21,6 +21,49 @@ use mlxcel_core::dtype;
 use mlxcel_core::layers::LayerNorm;
 
 #[test]
+fn vision_rotary_tables_match_eager_for_supported_input_dtypes() {
+    let _guard = mlx_test_guard();
+    let key = mlxcel_core::random_key(3634);
+    let freqs = unsafe { mlxcel_core::random_uniform(-3.0, 3.0, &[13, 32], dtype::FLOAT32, &*key) };
+    let input =
+        unsafe { mlxcel_core::random_uniform(-2.0, 2.0, &[13, 3, 64], dtype::FLOAT32, &*key) };
+    let tables = super::VisionRotaryTables::new(&freqs);
+    for dt in [dtype::FLOAT16, dtype::BFLOAT16, dtype::FLOAT32] {
+        let x = mlxcel_core::astype(&input, dt);
+        let expected = super::super::qwen2_vl::apply_rotary_pos_emb_vision(&x, &freqs);
+        let actual = tables.apply(&x);
+        assert_eq!(mlxcel_core::array_shape(&actual), [13, 3, 64]);
+        assert_eq!(mlxcel_core::array_dtype(&actual), dt);
+        assert_eq!(
+            mlxcel_core::array_to_raw_bytes(&actual),
+            mlxcel_core::array_to_raw_bytes(&expected)
+        );
+    }
+}
+
+#[test]
+fn vision_rotary_tables_match_eager_on_multi_image_video_grid() {
+    let _guard = mlx_test_guard();
+    let key = mlxcel_core::random_key(3635);
+    // Concatenated tokens from one image (1x4x4 = 16) + one 2-frame video (2x2x4 = 16) = 32 tokens.
+    let total_tokens = 1 * 4 * 4 + 2 * 2 * 4;
+    let freqs = unsafe {
+        mlxcel_core::random_uniform(-3.0, 3.0, &[total_tokens, 16], dtype::FLOAT32, &*key)
+    };
+    let input = unsafe {
+        mlxcel_core::random_uniform(-2.0, 2.0, &[total_tokens, 4, 32], dtype::FLOAT32, &*key)
+    };
+    let x = mlxcel_core::astype(&input, dtype::BFLOAT16);
+    let tables = super::VisionRotaryTables::new(&freqs);
+    let actual = tables.apply(&x);
+    let expected = super::super::qwen2_vl::apply_rotary_pos_emb_vision(&x, &freqs);
+    assert_eq!(
+        mlxcel_core::array_to_raw_bytes(&actual),
+        mlxcel_core::array_to_raw_bytes(&expected)
+    );
+}
+
+#[test]
 fn fused_sdpa_target_dim_uses_next_supported_kernel_width() {
     assert_eq!(fused_sdpa_target_dim(64), 64);
     assert_eq!(fused_sdpa_target_dim(72), 80);
