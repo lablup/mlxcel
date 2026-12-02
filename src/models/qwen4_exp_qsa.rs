@@ -22,7 +22,8 @@
 //! query's prefix reaches `budget + compress_ratio` tokens.
 //!
 //! Metal uses upstream's indexed online-softmax kernel for prefill and
-//! sparse decode. Other backends retain the boolean-mask SDPA fallback.
+//! sparse decode. Unfused sparse decode and long singleton prefills gather
+//! selected KV rows; shorter unfused prefills use boolean-mask SDPA.
 
 use mlxcel_core::cache::KVCache;
 use mlxcel_core::dtype;
@@ -287,45 +288,169 @@ impl QsaIndexer {
         let query = rope.apply(&query);
 
         let pooled = self.block_keys(cache, batch, max_complete_blocks, rope.mrope);
-        let scores = mlxcel_core::matmul(
-            &mlxcel_core::astype(&query, dtype::FLOAT32),
-            &mlxcel_core::transpose_axes(
-                &mlxcel_core::astype(&pooled, dtype::FLOAT32),
-                &[0, 1, 3, 2],
-            ),
-        );
-        let zero = mlxcel_core::full_f32(&[1], 0.0, dtype::FLOAT32);
-        let scores = mlxcel_core::sum_axis(&mlxcel_core::maximum(&scores, &zero), 1, false);
-        let scores = mlxcel_core::divide_scalar(&scores, (self.head_dim as f32).sqrt());
-
         let query_ends: Vec<i32> = (0..seq_len).map(|i| past + i + 1).collect();
         let complete: Vec<i32> = query_ends
             .iter()
             .map(|end| end / self.compress_ratio)
             .collect();
         let complete_counts = mlxcel_core::from_slice_i32(&complete, &[1, seq_len, 1]);
-        let block_ids = mlxcel_core::arange_i32(0, max_complete_blocks, 1);
-        let block_ids = mlxcel_core::reshape(&block_ids, &[1, 1, max_complete_blocks]);
-        let valid = mlxcel_core::less(&block_ids, &complete_counts);
-        let neg_inf = mlxcel_core::full_f32(&[1], f32::NEG_INFINITY, dtype::FLOAT32);
-        let scores = mlxcel_core::where_cond(&valid, &scores, &neg_inf);
-
-        let width = max_complete_blocks;
-        let kth = width - self.block_topk;
-        let order = mlxcel_core::argpartition(&scores, kth, -1);
-        let selected = mlxcel_core::slice(&order, &[0, 0, kth], &[batch, seq_len, width]);
-        let selected = mlxcel_core::astype(&selected, dtype::INT32);
-        let unused = mlxcel_core::full_f32(&[1], -1.0, dtype::INT32);
-        let selected = mlxcel_core::where_cond(
-            &mlxcel_core::less(&selected, &complete_counts),
-            &selected,
-            &unused,
-        );
+        let selected = Self::select_blocks(&query, &pooled, &complete_counts, self.block_topk);
         Some(QsaSelection {
             selected,
             query_ends,
             key_len,
         })
+    }
+
+    /// Score at most one chunk of keys at once. Keep the running top-k in
+    /// pages so even a nonstandard k > 4096 never partitions more than 8192
+    /// candidates (the CUDA sort limit). Each page outranks all later pages.
+    pub(super) fn select_blocks(
+        query: &MlxArray,
+        pooled: &MlxArray,
+        complete_counts: &MlxArray,
+        topk: i32,
+    ) -> UniquePtr<MlxArray> {
+        Self::select_blocks_within(
+            query,
+            pooled,
+            complete_counts,
+            topk,
+            Self::SINGLE_PASS_SCORES,
+        )
+    }
+
+    /// Largest pre-reduction `[B, heads, rows, blocks]` f32 score tensor
+    /// scored in one pass (256 MiB). Anything larger is tiled, even when the
+    /// key width fits one chunk: a long prefill against at most 4096 blocks
+    /// would otherwise materialise `heads * len * blocks` scores at once.
+    const SINGLE_PASS_SCORES: i64 = 1 << 26;
+
+    pub(super) fn select_blocks_within(
+        query: &MlxArray,
+        pooled: &MlxArray,
+        complete_counts: &MlxArray,
+        topk: i32,
+        single_pass_scores: i64,
+    ) -> UniquePtr<MlxArray> {
+        let shape = mlxcel_core::array_shape(query);
+        let (batch, heads, len, dim) = (shape[0], shape[1], shape[2], shape[3]);
+        let blocks = mlxcel_core::array_shape(pooled)[2];
+        let short = len <= 16;
+        let scores = i64::from(batch) * i64::from(heads) * i64::from(len) * i64::from(blocks);
+        if short || (blocks <= Self::KEY_BLOCK && scores <= single_pass_scores) {
+            return Self::select_rows(query, pooled, complete_counts, topk, Self::KEY_BLOCK, short);
+        }
+
+        // A 4096-wide matmul produces one score per *head*, not just per
+        // query. Tile independent query rows as well, leaving space for
+        // ReLU, masking and partition inputs/outputs. Finish each tile so
+        // only its integer ids (not floating-point scores) survive.
+        let rows = (len / heads / 4).max(1);
+        let key_step = (i64::from(len) * i64::from(Self::KEY_BLOCK)
+            / (4 * i64::from(heads) * i64::from(rows)))
+        .clamp(1, i64::from(Self::KEY_BLOCK)) as i32;
+        let mut selected = Vec::new();
+        for start in (0..len).step_by(rows as usize) {
+            let end = start.saturating_add(rows).min(len);
+            let q = mlxcel_core::slice(query, &[0, 0, start, 0], &[batch, heads, end, dim]);
+            let counts = mlxcel_core::slice(complete_counts, &[0, start, 0], &[1, end, 1]);
+            let ids = Self::select_rows(&q, pooled, &counts, topk, key_step, false);
+            mlxcel_core::eval(&ids);
+            selected.push(ids);
+        }
+        mlxcel_core::concatenate_many(&selected.iter().map(|ids| &**ids).collect::<Vec<_>>(), 1)
+    }
+
+    const KEY_BLOCK: i32 = 4096;
+
+    fn select_rows(
+        query: &MlxArray,
+        pooled: &MlxArray,
+        complete_counts: &MlxArray,
+        topk: i32,
+        key_step: i32,
+        short: bool,
+    ) -> UniquePtr<MlxArray> {
+        let shape = mlxcel_core::array_shape(query);
+        let (batch, seq_len, dim) = (shape[0], shape[2], shape[3]);
+        let blocks = mlxcel_core::array_shape(pooled)[2];
+        let query = mlxcel_core::astype(query, dtype::FLOAT32);
+        let zero = mlxcel_core::full_f32(&[1], 0.0, dtype::FLOAT32);
+        let neg_inf = mlxcel_core::full_f32(&[1], f32::NEG_INFINITY, dtype::FLOAT32);
+        let score = |start, end| {
+            let keys = mlxcel_core::slice(pooled, &[0, 0, start, 0], &[batch, 1, end, dim]);
+            let keys = mlxcel_core::astype(&keys, dtype::FLOAT32);
+            let dots =
+                mlxcel_core::matmul(&query, &mlxcel_core::transpose_axes(&keys, &[0, 1, 3, 2]));
+            let scores = mlxcel_core::sum_axis(&mlxcel_core::maximum(&dots, &zero), 1, false);
+            mlxcel_core::divide_scalar(&scores, (dim as f32).sqrt())
+        };
+        // Decode and speculative verification have few enough rows for one matmul.
+        let short_scores = short.then(|| score(0, blocks));
+        let mut pages: Vec<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> = Vec::new();
+        for start in (0..blocks).step_by(key_step as usize) {
+            let end = start.saturating_add(key_step).min(blocks);
+            let scores = match &short_scores {
+                Some(scores) => mlxcel_core::slice(scores, &[0, 0, start], &[batch, seq_len, end]),
+                None => score(start, end),
+            };
+            let ids = mlxcel_core::arange_i32(start, end, 1);
+            let mut ids = mlxcel_core::broadcast_to(&ids, &[batch, seq_len, end - start]);
+            let mut scores = mlxcel_core::where_cond(
+                &mlxcel_core::less(&ids, complete_counts),
+                &scores,
+                &neg_inf,
+            );
+
+            let previous = std::mem::take(&mut pages);
+            let mut previous = previous.into_iter();
+            for offset in (0..topk).step_by(Self::KEY_BLOCK as usize) {
+                let capacity = Self::KEY_BLOCK.min(topk - offset);
+                if let Some((old_scores, old_ids)) = previous.next() {
+                    scores = concatenate(&old_scores, &scores, -1);
+                    ids = concatenate(&old_ids, &ids, -1);
+                }
+                let width = mlxcel_core::array_shape(&scores)[2];
+                if width <= capacity {
+                    pages.push((scores, ids));
+                    break;
+                }
+
+                let cut = width - capacity;
+                let order = mlxcel_core::argpartition(&scores, cut, -1);
+                let best = mlxcel_core::slice(&order, &[0, 0, cut], &[batch, seq_len, width]);
+                let retained = (
+                    mlxcel_core::take_along_axis(&scores, &best, -1),
+                    mlxcel_core::take_along_axis(&ids, &best, -1),
+                );
+                pages.push(retained);
+                if topk - offset <= Self::KEY_BLOCK {
+                    break;
+                }
+                let rest = mlxcel_core::slice(&order, &[0, 0, 0], &[batch, seq_len, cut]);
+                scores = mlxcel_core::take_along_axis(&scores, &rest, -1);
+                ids = mlxcel_core::take_along_axis(&ids, &rest, -1);
+            }
+            // MLX is lazy: finish this page before allocating the next score tile.
+            if end < blocks {
+                for (scores, ids) in &pages {
+                    mlxcel_core::eval(scores);
+                    mlxcel_core::eval(ids);
+                }
+            }
+        }
+        let selected = pages
+            .into_iter()
+            .map(|(_, ids)| ids)
+            .reduce(|prefix, ids| concatenate(&prefix, &ids, -1))
+            .expect("sparse selection has complete blocks and a positive budget");
+        let unused = mlxcel_core::full_f32(&[1], -1.0, dtype::INT32);
+        mlxcel_core::where_cond(
+            &mlxcel_core::less(&selected, complete_counts),
+            &selected,
+            &unused,
+        )
     }
 
     /// Summaries of every complete block, reusing the cached prefix of them.
@@ -452,6 +577,112 @@ impl QsaIndexer {
     }
 }
 
+/// Treat each query as a separate SDPA batch item with its own compact KV history.
+/// Chunk prefill so gathered KV scratch scales with the block budget, not prompt length.
+pub(super) fn gathered_attention(
+    queries: &MlxArray,
+    keys: &MlxArray,
+    values: &MlxArray,
+    selection: &QsaSelection,
+    ratio: i32,
+    scale: f32,
+) -> UniquePtr<MlxArray> {
+    use mlxcel_core as mx;
+
+    const QUERY_BLOCK: i32 = 128;
+    let shape = mx::array_shape(queries);
+    let (batch, heads, len, dim) = (shape[0], shape[1], shape[2], shape[3]);
+    let kv_heads = mx::array_shape(keys)[1];
+    let topk = mx::array_shape(&selection.selected)[2];
+    let width = (topk + 1) * ratio;
+    let offsets = mx::arange_i32(0, ratio, 1);
+    let block_size = mx::from_slice_i32(&[ratio], &[1]);
+    let zero = mx::from_slice_i32(&[0], &[1]);
+    let mut outputs = Vec::new();
+    for start in (0..len).step_by(QUERY_BLOCK as usize) {
+        let end = (start + QUERY_BLOCK).min(len);
+        let rows = end - start;
+        let ends = mx::from_slice_i32(
+            &selection.query_ends[start as usize..end as usize],
+            &[1, rows, 1],
+        );
+        let blocks = mx::slice(&selection.selected, &[0, start, 0], &[batch, end, topk]);
+        // Preserve cache order for the attention reduction when supported by CUDA sort.
+        let blocks = if topk <= 8192 {
+            mx::sort(&blocks, -1)
+        } else {
+            blocks
+        };
+        // The tail starts at the first token of the incomplete block (possibly empty).
+        let tail = mx::floor_divide(&ends, &block_size);
+        let blocks = concatenate(&blocks, &mx::broadcast_to(&tail, &[batch, rows, 1]), -1);
+        let starts = mx::multiply(&blocks, &block_size);
+        let ids = mx::add(&mx::expand_dims(&starts, -1), &offsets);
+        let ids = mx::reshape(&ids, &[batch, rows, width]);
+        let valid = mx::logical_and(&mx::greater_equal(&ids, &zero), &mx::less(&ids, &ends));
+        // Unused block slots and future tail tokens must be masked and safe to read.
+        let safe = mx::where_cond(&valid, &ids, &zero);
+        let groups = heads / kv_heads;
+        let capacity = mx::array_shape(keys)[2];
+        if len == 1 {
+            // Physical cache stride, not live history length: the buffers may be reserved.
+            let first = mx::arange_i32(0, batch * kv_heads * capacity, capacity);
+            let indices = mx::add(&mx::reshape(&first, &[batch, kv_heads, 1]), &safe);
+            let gather = |cache: &MlxArray| mx::take(&mx::reshape(cache, &[-1, dim]), &indices, 0);
+            let mask = mx::reshape(&valid, &[batch, 1, 1, width]);
+            return mx::layers::attention(
+                queries,
+                &gather(keys),
+                &gather(values),
+                scale,
+                Some(&mask),
+                0.0,
+                0,
+            );
+        }
+        // Singleton prefill: query positions are SDPA batch items, with each
+        // KV head's query group laid out as rows that share those cache keys.
+        let indices = mx::reshape(&safe, &[rows, width]);
+        let mask = mx::reshape(&valid, &[rows, 1, 1, width]);
+        let mut head_outputs = Vec::new();
+        for head in 0..kv_heads {
+            let gather = |cache: &MlxArray| {
+                let plane = mx::slice(cache, &[0, head, 0, 0], &[1, head + 1, capacity, dim]);
+                let plane = mx::reshape(&plane, &[capacity, dim]);
+                mx::expand_dims(&mx::take(&plane, &indices, 0), 1)
+            };
+            let q = mx::slice(
+                queries,
+                &[0, head * groups, start, 0],
+                &[1, (head + 1) * groups, end, dim],
+            );
+            let q = mx::transpose_axes(&q, &[2, 0, 1, 3]);
+            let out = mx::layers::attention(
+                &q,
+                &gather(keys),
+                &gather(values),
+                scale,
+                Some(&mask),
+                0.0,
+                0,
+            );
+            head_outputs.push(mx::transpose_axes(&out, &[1, 2, 0, 3]));
+        }
+        let out = mx::concatenate_many(&head_outputs.iter().map(|o| &**o).collect::<Vec<_>>(), 1);
+        if len <= QUERY_BLOCK {
+            return out;
+        }
+        mx::eval(&out);
+        outputs.push(out);
+    }
+    mx::concatenate_many(&outputs.iter().map(|o| &**o).collect::<Vec<_>>(), 2)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static MASKED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) struct QsaAttention {
     q_proj: UnifiedLinear,
     k_proj: UnifiedLinear,
@@ -464,6 +695,9 @@ pub(crate) struct QsaAttention {
     num_kv_heads: i32,
     head_dim: i32,
     scale: f32,
+    sparse_attention: bool,
+    sparse_prefill_min_context: usize,
+    sparse_prefill_fused: bool,
 }
 
 impl QsaAttention {
@@ -505,6 +739,9 @@ impl QsaAttention {
             num_kv_heads: raw.num_key_value_heads as i32,
             head_dim: config.head_dim as i32,
             scale: (config.head_dim as f32).powf(-0.5),
+            sparse_attention: raw.sparse_attention,
+            sparse_prefill_min_context: raw.sparse_prefill_min_context,
+            sparse_prefill_fused: raw.sparse_prefill_fused,
         })
     }
 
@@ -609,7 +846,9 @@ impl QsaAttention {
 
         let (keys, values) = kv.update_and_fetch(keys, values);
 
-        let sparse = (l > 1 || selection.is_some())
+        let fused = self.sparse_attention
+            && (l == 1 || self.sparse_prefill_fused)
+            && (l > 1 || selection.is_some())
             && mlxcel_core::metal_is_available()
             && mlxcel_core::default_device_is_gpu()
             && matches!(
@@ -620,7 +859,7 @@ impl QsaAttention {
             && self.indexer.compress_ratio <= 32
             && mlxcel_core::array_dtype(&keys) == mlxcel_core::array_dtype(&queries)
             && mlxcel_core::array_dtype(&values) == mlxcel_core::array_dtype(&queries);
-        let output = if sparse {
+        let output = if fused {
             let ends: Vec<i32> = (index.len() - l + 1..=index.len()).collect();
             let ends = mlxcel_core::from_slice_i32(&ends, &[1, l]);
             let ends = mlxcel_core::broadcast_to(&ends, &[b, l]);
@@ -656,10 +895,29 @@ impl QsaAttention {
                 self.scale,
                 self.indexer.compress_ratio,
             )
+        } else if let Some(selection) = selection.as_ref().filter(|selection| {
+            self.sparse_attention
+                && (l == 1
+                    || (b == 1 && selection.key_len as usize >= self.sparse_prefill_min_context))
+        }) {
+            let (raw_keys, raw_values) = kv
+                .raw_kv_allocations()
+                .map(|(k, v, _)| (k, v))
+                .unwrap_or((&keys, &values));
+            gathered_attention(
+                &queries,
+                raw_keys,
+                raw_values,
+                selection,
+                self.indexer.compress_ratio,
+                self.scale,
+            )
         } else {
-            let mask = selection
-                .as_ref()
-                .map(|selection| self.indexer.build_mask(selection));
+            let mask = selection.as_ref().map(|selection| {
+                #[cfg(test)]
+                MASKED_CALLS.with(|calls| calls.set(calls.get() + 1));
+                self.indexer.build_mask(selection)
+            });
             match mask {
                 Some(mask) => mlxcel_core::layers::attention(
                     &queries,

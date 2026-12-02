@@ -105,7 +105,7 @@ pub const STATE_TAIL_EAGER_MIN_ROWS: i32 = 256;
 /// Mamba2, FalconH1, GraniteMoeHybrid, Plamo2, NemotronH, Jamba, Lfm2 (and its
 /// speculative path), KimiLinear, KimiK3 and RaonRda (short conv), RecurrentGemma,
 /// Inkling (short conv), Z1T (AFT-conv window), OlmoHybrid's per-conv q/k/v
-/// tails, and Gear's conv mixer (two depthwise conv tails per conv_mixer layer).
+/// tails, OmoikaneAttention's fused conv, and Gear's conv mixer (two depthwise conv tails per conv_mixer layer).
 pub fn materialized_state_tail(x: &MlxArray, n_keep: i32) -> UniquePtr<MlxArray> {
     materialized_axis_tail(x, 1, n_keep)
 }
