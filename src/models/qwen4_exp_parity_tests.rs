@@ -386,6 +386,39 @@ fn run_indexer(
 }
 
 #[test]
+fn qsa_running_topk_matches_a_cpu_ranking_over_9000_blocks() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    const BLOCKS: i32 = 9000;
+    // A permutation gives distinct scores and spreads the winners across
+    // the first, middle and final (short) chunk.
+    let scores: Vec<i32> = (0..BLOCKS).map(|i| (i * 371) % BLOCKS).collect();
+    let pooled = mlxcel_core::from_slice_i32(&scores, &[1, 1, BLOCKS, 1]);
+    let counts = [
+        2, 6500, BLOCKS, 5, 4000, 4096, 4097, 7000, 8000, 8192, 8193, 512, 513, 100, 1, 6501, 8888,
+    ];
+    let complete = mlxcel_core::from_slice_i32(&counts, &[1, 17, 1]);
+    let query = mlxcel_core::ones(&[1, 1, 17, 1], dtype::FLOAT32);
+    for k in [512, 5000] {
+        let selected = QsaIndexer::select_blocks(&query, &pooled, &complete, k);
+        assert_eq!(mlxcel_core::array_shape(&selected), [1, 17, k]);
+        assert_eq!(mlxcel_core::array_dtype(&selected), dtype::INT32);
+        let selected = values(&selected);
+        for (row, count) in counts.into_iter().enumerate() {
+            let mut expected: Vec<i32> = (0..count).collect();
+            expected.sort_unstable_by_key(|&id| -scores[id as usize]);
+            expected.resize(k as usize, -1);
+            expected.sort_unstable();
+            let mut actual: Vec<i32> = selected[row * k as usize..(row + 1) * k as usize]
+                .iter()
+                .map(|&id| id as i32)
+                .collect();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "causal count {count}, k={k}");
+        }
+    }
+}
+
+#[test]
 fn qsa_selects_the_upstream_blocks_on_a_4096_token_sequence() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("qsa");
@@ -479,6 +512,48 @@ fn tiny_model_matches_upstream_logits_for_prefill_and_eight_decode_steps() {
             &model.logits(&hidden),
             &expected(logits),
         );
+    }
+}
+
+#[test]
+fn gathered_and_masked_qsa_match_on_cpu_for_prefill_and_decode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _device = mlxcel_core::streams::DefaultDeviceGuard::cpu();
+    let fixture = fixture("model");
+    let run = |sparse| {
+        let mut config: Qwen4ExpConfig = serde_json::from_value(fixture["config"].clone()).unwrap();
+        config.sparse_attention = sparse;
+        config.sparse_prefill_min_context = 0;
+        config.sparse_prefill_fused = false;
+        let model =
+            Qwen4ExpModel::from_weights(&weights(&fixture), &config.resolve().unwrap()).unwrap();
+        let mut caches = model.make_internal_caches();
+        let mut outputs = Vec::new();
+        let mut forward = |ids: &MlxArray| {
+            let hidden = model.forward_hidden(ids, None, &mut caches, None);
+            outputs.push(values(&model.logits(&hidden)));
+        };
+        super::qsa::MASKED_CALLS.with(|n| n.set(0));
+        forward(&prompt_ids(&fixture));
+        for token in fixture["decode_tokens"].as_array().unwrap() {
+            forward(&mlxcel_core::from_slice_i32(
+                &[token.as_i64().unwrap() as i32],
+                &[1, 1],
+            ));
+        }
+        super::qsa::MASKED_CALLS
+            .with(|n| assert_eq!(n.get(), if sparse { 0 } else { outputs.len() }));
+        outputs
+    };
+    for (gathered, masked) in run(true).iter().zip(run(false)) {
+        assert_eq!(gathered.len(), masked.len());
+        let mse = gathered
+            .iter()
+            .zip(&masked)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f32>()
+            / masked.len() as f32;
+        assert!(mse.sqrt() < 1e-3, "gather vs masked RMS {}", mse.sqrt());
     }
 }
 
