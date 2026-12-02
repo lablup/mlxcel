@@ -3793,6 +3793,12 @@
       "test_id": "settings-startup-api-keys-redacted"
     },
     {
+      "key": "settings.startup.stall_timeout_seconds",
+      "en": "Engine stall timeout (seconds)",
+      "ko": "엔진 정지 판정 시간(초)",
+      "test_id": "settings-startup-stall-timeout-seconds"
+    },
+    {
       "key": "settings.startup.sleep_idle_seconds",
       "en": "Idle time before sleep (seconds)",
       "ko": "유휴 절전 대기 시간(초)",
