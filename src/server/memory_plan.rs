@@ -31,7 +31,7 @@
 //!    v2 workspace + cache limit)`, further bounded by what is actually free,
 //! 5. refuses to start when the per-layer slabs for `--parallel` sequences at
 //!    the per-slot context do not fit, and
-//! 6. bounds MLX's buffer cache (`max(2 GiB, 1.25 * activation peak)` unless
+//! 6. bounds MLX's buffer cache (`1.25 * activation peak` within 2 to 8 GiB unless
 //!    `MLXCEL_CACHE_LIMIT` says otherwise) and sets the allocator limit to the
 //!    planned total.
 //!
@@ -53,9 +53,18 @@ pub const DEFAULT_GPU_MEMORY_UTILIZATION: f64 = 0.90;
 pub const MIN_PLANNED_CACHE_LIMIT_BYTES: u64 = 2 * GIB;
 
 /// Factor on the measured activation peak for the derived cache bound.
-///
-/// Chosen by the cache-limit sweep recorded in the PR for issue #3664.
 pub const PLANNED_CACHE_LIMIT_FACTOR: f64 = 1.25;
+
+/// Largest buffer-cache bound the plan derives.
+///
+/// Set by the cache-limit sweep of issue #3664 (Gemma 4 31B NVFP4, GB10,
+/// `--parallel 32 --ctx-size 32768`, 2 interleaved rounds): a fixed 8 GiB had
+/// the best TPOT at both c=8 and c=32 in both rounds, while the uncapped
+/// `1.25 * peak` (14 GiB there) came within 3% at c=8 but 6% behind at c=32,
+/// so the issue's rule takes the best measured bound. A larger cache holds
+/// more freed activations than a decode step reuses and takes the bytes
+/// from the KV budget.
+pub const MAX_PLANNED_CACHE_LIMIT_BYTES: u64 = 8 * GIB;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -101,7 +110,8 @@ pub fn startup_memory_plan_applies(backend: GpuBackendKind) -> bool {
     backend == GpuBackendKind::Cuda
 }
 
-/// The buffer-cache bound the plan derives from the activation peak.
+/// The buffer-cache bound the plan derives from the activation peak:
+/// `1.25 * peak`, kept within [2 GiB, 8 GiB].
 #[must_use]
 pub fn derived_cache_limit_bytes(activation_peak_bytes: u64) -> u64 {
     let scaled = (activation_peak_bytes as f64 * PLANNED_CACHE_LIMIT_FACTOR).ceil();
@@ -110,7 +120,7 @@ pub fn derived_cache_limit_bytes(activation_peak_bytes: u64) -> u64 {
     } else {
         0
     };
-    scaled.max(MIN_PLANNED_CACHE_LIMIT_BYTES)
+    scaled.clamp(MIN_PLANNED_CACHE_LIMIT_BYTES, MAX_PLANNED_CACHE_LIMIT_BYTES)
 }
 
 /// Whether a CUDA device with this encoded compute capability

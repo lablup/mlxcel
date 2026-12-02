@@ -54,10 +54,13 @@ fn utilization_parses_a_fraction_in_zero_one() {
 }
 
 #[test]
-fn derived_cache_limit_is_floored_at_two_gib() {
+fn derived_cache_limit_is_kept_between_two_and_eight_gib() {
     assert_eq!(derived_cache_limit_bytes(0), 2 * GB);
     assert_eq!(derived_cache_limit_bytes(GB), 2 * GB);
-    assert_eq!(derived_cache_limit_bytes(8 * GB), 10 * GB);
+    assert_eq!(derived_cache_limit_bytes(4 * GB), 5 * GB);
+    // Capped at the sweep's best bound.
+    assert_eq!(derived_cache_limit_bytes(8 * GB), 8 * GB);
+    assert_eq!(derived_cache_limit_bytes(11 * GB), 8 * GB);
 }
 
 #[test]
