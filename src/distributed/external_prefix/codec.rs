@@ -128,6 +128,8 @@ impl Layout {
 pub struct ChunkSpec {
     key: Digest,
     scope: Digest,
+    pub(super) prompt_key: Digest,
+    pub(super) apc_tip: Digest,
     parent: Digest,
     start: u64,
     layout: Layout,
@@ -138,7 +140,7 @@ impl ChunkSpec {
     /// Use the local prompt key (computed at this prefix boundary, never the
     /// entire request) and APC block-chain tip for the same boundary. Include
     /// all effective model inputs in those digests. Only full chunks qualify.
-    pub fn new(
+    pub(super) fn new(
         identity: Identity<'_>,
         layout: Layout,
         previous: Option<&Self>,
@@ -179,6 +181,8 @@ impl ChunkSpec {
         Ok(Self {
             key: hash.finalize().into(),
             scope,
+            prompt_key,
+            apc_tip,
             parent,
             start,
             layout,

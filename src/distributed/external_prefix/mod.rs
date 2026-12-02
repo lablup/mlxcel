@@ -47,6 +47,16 @@ pub fn next_chunk(
             && end.is_multiple_of(apc.block_size),
         "incomplete chunk boundary"
     );
+    if let Some(parent) = previous {
+        prompt.prefix_len = usize::try_from(start)?;
+        let blocks = prompt.prefix_len / apc.block_size;
+        let previous_tip = blocks.checked_sub(1).and_then(|i| apc.get(i));
+        ensure!(
+            parent.prompt_key == *prompt.digest().as_bytes()
+                && previous_tip.is_some_and(|tip| parent.apc_tip == *tip.as_bytes()),
+            "parent does not match the current request prefix"
+        );
+    }
     prompt.prefix_len = end;
     let tip = apc
         .get(end / apc.block_size - 1)
@@ -65,6 +75,20 @@ pub fn next_chunk(
 mod tests {
     use super::*;
     use crate::server::prompt_cache::{ApcHashAlgo, MultimodalDigest};
+
+    #[test]
+    fn cannot_extend_another_requests_prefix() {
+        let layout = codec::tests::layout();
+        let derive = |tokens: &[i32], previous: Option<&ChunkSpec>| {
+            let mm = MultimodalDigest::empty();
+            let chain = BlockHashChain::compute_with_mm(tokens, 1, ApcHashAlgo::Sha256, &mm);
+            let prompt = PromptCacheKey::new_full("model", None, "template", None, mm, tokens);
+            next_chunk(codec::tests::identity(), layout, previous, prompt, &chain)
+        };
+        let parent = derive(&[1, 2], None).unwrap();
+        assert!(derive(&[9, 2, 3, 4], Some(&parent)).is_err());
+        assert!(derive(&[1, 2, 3, 4], Some(&parent)).is_ok());
+    }
 
     #[test]
     fn real_prompt_and_apc_keys_share_only_the_matching_complete_prefix() {
