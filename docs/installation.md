@@ -1491,7 +1491,11 @@ archive (603 MiB extracted), up from 140 MiB (574 MiB extracted).
 AMD's Ubuntu 24.04 ROCm 10.1.0-3 packages
 provide RCCL archives for six of the seven release targets, but not `gfx1150`.
 Requesting that target with `--with-rccl` fails rather than producing a
-bundle with missing kernels.
+bundle with missing kernels. RCCL is held to the same one-installation rule as
+the other ROCm libraries: when IREE opens its HIP device, mlxcel checks the
+libraries loaded at that point again, and a `librccl.so` from `/opt/rocm`
+beside a bundled HIP runtime (a bundle built without `--with-rccl` on
+`LD_LIBRARY_PATH`) fails the device open with the list of directories.
 
 ### Current status
 
