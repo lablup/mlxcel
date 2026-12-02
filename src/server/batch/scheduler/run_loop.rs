@@ -300,6 +300,7 @@ impl BatchScheduler {
                     // unchunked `[L, L]` a single-row batched forward would
                     // build).
                     self.execute_prefill_action(seq_id);
+                    self.batch_observability.record_scheduler_step();
                     // A classic action ran: the next tick goes back to the
                     // in-flight speculative slice, if any (issue #734).
                     self.speculative_slice_yielded = false;
@@ -307,6 +308,7 @@ impl BatchScheduler {
                 }
                 BatchSchedulerAction::Decode(ids) => {
                     self.execute_decode_step(&ids);
+                    self.batch_observability.record_scheduler_step();
                     // A classic action ran: the next tick goes back to the
                     // in-flight speculative slice, if any (issue #734).
                     self.speculative_slice_yielded = false;
@@ -335,11 +337,13 @@ impl BatchScheduler {
                     // first keeps that id set valid for this tick and lets the
                     // freshly admitted sequence start decoding on the next one.
                     self.execute_decode_step(&ids);
+                    self.batch_observability.record_scheduler_step();
                     // Count the tick only when a chunk really ran. The counter
                     // is this prototype's dispatch proof, so it must not move
                     // on a tick where the parked sequence was already drained
                     // or aborted.
                     if self.continue_chunked_prefill() {
+                        self.batch_observability.record_scheduler_step();
                         self.batch_observability.record_mixed_step();
                     }
                     // A classic action ran: the next tick goes back to the
@@ -357,6 +361,7 @@ impl BatchScheduler {
                     // guaranteed no-op kept for the invariant.
                     self.discard_lookahead();
                     self.execute_speculative_slice_round();
+                    self.batch_observability.record_scheduler_step();
                     // Yield the next tick to the classic actions when they
                     // have work, so classic rows advance between rounds.
                     self.speculative_slice_yielded = true;
@@ -368,6 +373,7 @@ impl BatchScheduler {
                     // so a warm-up here cannot delay a foreground request that
                     // exists; the guard below re-checks in case a request
                     // arrived between the decision and now.
+                    self.batch_observability.scheduler_idle();
                     self.run_next_prompt_cache_warmup();
                     self.publish_metrics();
                 }
@@ -378,6 +384,7 @@ impl BatchScheduler {
                 // means no decode batch and no queued prefill, so nothing is
                 // in flight to lose.
                 BatchSchedulerAction::Idle => {
+                    self.batch_observability.scheduler_idle();
                     let received = match self.sleep_idle {
                         Some(window) => self
                             .request_rx
@@ -411,6 +418,7 @@ impl BatchScheduler {
             // 4. Clean up completed sequences
             self.finalize_completed();
         }
+        self.batch_observability.scheduler_idle();
     }
 
     pub(super) fn publish_metrics(&self) {

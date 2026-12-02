@@ -26,6 +26,9 @@
 //! divergences of this route and are aligned here. The former rich health
 //! payload (batch gauges, observability counters) moved to where b10621
 //! reports the same data: `GET /slots` and `GET /metrics`.
+//!
+//! With mlxcel's opt-in `--stall-timeout`, a loaded worker that stops
+//! stepping while it has work instead reports a 503 "Engine stalled".
 
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse, response::Response};
 
@@ -93,12 +96,76 @@ pub async fn health_check(State(state): State<AppState>) -> Response {
     if !ready {
         return loading_model_response();
     }
+    if state
+        .batch_observability
+        .is_stalled(state.config.stall_timeout_seconds)
+    {
+        return llama_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable_error",
+            "Engine stalled",
+        );
+    }
     Json(serde_json::json!({ "status": "ok" })).into_response()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stall_timeout_detects_and_recovers_without_treating_idle_as_stalled() {
+        use std::sync::{Arc, atomic::Ordering, mpsc};
+
+        use crate::server::{ChatTemplateProcessor, ModelProvider, ServerConfig};
+        use crate::tokenizer::MlxcelTokenizer;
+
+        let (tx, _rx) = mpsc::channel();
+        let provider = Arc::new(ModelProvider::recording_for_route_tests(tx));
+        let metrics = provider.batch_metrics().clone();
+        for timeout in [0, 1] {
+            let state = AppState::new(
+                provider.clone(),
+                ServerConfig {
+                    stall_timeout_seconds: timeout,
+                    ..Default::default()
+                },
+                ChatTemplateProcessor::with_template("ok".to_string()),
+                MlxcelTokenizer::stub(),
+                "health-test".into(),
+                metrics.clone(),
+            );
+            let last_step = &state.batch_observability.last_step_ms;
+            state.batch_observability.scheduler_has_work();
+            assert_ne!(last_step.load(Ordering::Relaxed), 0);
+            last_step.store(1, Ordering::Relaxed);
+            // New arrivals cannot mask a stalled sequence by renewing its deadline.
+            state.batch_observability.scheduler_has_work();
+            let response = health_check(State(state.clone())).await;
+            if timeout == 0 {
+                assert_eq!(response.status(), StatusCode::OK);
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({"error": {
+                    "code": 503, "type": "unavailable_error", "message": "Engine stalled"
+                }})
+            );
+            state.batch_observability.record_scheduler_step();
+            assert_eq!(
+                health_check(State(state.clone())).await.status(),
+                StatusCode::OK
+            );
+            state.batch_observability.scheduler_idle();
+            assert_eq!(health_check(State(state)).await.status(), StatusCode::OK);
+        }
+    }
 
     /// The ready body is exactly b10621's: `{"status": "ok"}` and nothing
     /// else. Extra keys here would be a schema divergence for clients that

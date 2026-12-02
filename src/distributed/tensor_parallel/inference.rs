@@ -280,6 +280,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // split and the model-owned per-sequence state, neither of which the
         // generic shard rules name.
         ModelType::BailingHybrid => "bailing_hybrid",
+        ModelType::Omoikane => "omoikane",
         // Not shardable by the generic transformer plan: the experts live
         // under `mlp.experts` and the sliding layers carry a rotating cache,
         // neither of which the shard rules name. This arm only keeps the

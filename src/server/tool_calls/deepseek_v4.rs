@@ -73,11 +73,11 @@ pub(super) const DSML_MAX_ARGUMENT_BYTES: usize = 64 * 1024;
 /// `content` is the text outside every `<｜DSML｜tool_calls>` block, trimmed.
 /// A block with no closing `</｜DSML｜tool_calls>` runs to the end of the
 /// output and still yields its complete invokes. Returns `None` when there is
-/// no DSML opener, or when the blocks hold no complete invoke, so the
-/// dispatcher falls through exactly as it does for ATEM.
+/// no DSML opener, or when the blocks contain no invoke opener.
 pub fn try_deepseek_v4(text: &str) -> Option<ToolCallParseResult> {
     let first = capped_prefix(text, DSML_MAX_INPUT_BYTES).find(DSML_BLOCK_OPEN)?;
     let mut calls = Vec::new();
+    let mut errors = Vec::new();
     let mut content = String::with_capacity(text.len().min(4096));
     content.push_str(&text[..first]);
 
@@ -97,13 +97,13 @@ pub fn try_deepseek_v4(text: &str) -> Option<ToolCallParseResult> {
         let body_offset = text.len() - remaining.len() + body_start;
         let budget = DSML_MAX_INPUT_BYTES.saturating_sub(body_offset);
         if calls.len() < DSML_MAX_CALLS && budget > 0 {
-            parse_invokes(capped_prefix(body, budget), &mut calls);
+            parse_invokes(capped_prefix(body, budget), &mut calls, &mut errors);
         }
         remaining = &remaining[next..];
     }
     content.push_str(remaining);
 
-    if calls.is_empty() {
+    if calls.is_empty() && errors.is_empty() {
         return None;
     }
     // A stray block close outside every block is a delimiter the stream
@@ -114,21 +114,26 @@ pub fn try_deepseek_v4(text: &str) -> Option<ToolCallParseResult> {
     Some(ToolCallParseResult {
         format: Some(ToolCallFormat::DeepSeekV4),
         tool_calls: calls,
+        errors,
         content: content.trim().to_string(),
         reasoning_content: None,
     })
 }
 
 /// Every complete invoke in one block body, in order.
-fn parse_invokes(body: &str, calls: &mut Vec<ParsedToolCall>) {
+fn parse_invokes(body: &str, calls: &mut Vec<ParsedToolCall>, errors: &mut Vec<String>) {
     let mut pos = 0usize;
     while let Some(offset) = body[pos..].find(DSML_INVOKE_OPEN) {
         let after = pos + offset + DSML_INVOKE_OPEN.len();
         let (name, invoke_start) = match match_header(body, after, false) {
             // The header ran into the end of the text: no later opener can
             // match either.
-            Header::Incomplete => break,
+            Header::Incomplete => {
+                errors.push("unterminated invoke header".into());
+                break;
+            }
             Header::NoMatch => {
+                errors.push("invalid invoke header or missing name".into());
                 pos = after;
                 continue;
             }
@@ -136,6 +141,7 @@ fn parse_invokes(body: &str, calls: &mut Vec<ParsedToolCall>) {
         };
         let Some(close) = body[invoke_start..].find(DSML_INVOKE_CLOSE) else {
             // No close after this header means none after any later one.
+            errors.push(format!("unterminated invoke for {name}"));
             break;
         };
         let invoke_body = &body[invoke_start..invoke_start + close];
@@ -153,12 +159,7 @@ fn parse_invokes(body: &str, calls: &mut Vec<ParsedToolCall>) {
                 }
             }
             Err(duplicate) => {
-                tracing::warn!(
-                    target: "mlxcel::tool_calls",
-                    name = %name,
-                    parameter = %duplicate,
-                    "DSML invoke repeats a parameter name; dropping this call"
-                );
+                errors.push(format!("invoke {name} repeats parameter {duplicate}"));
             }
         }
     }
