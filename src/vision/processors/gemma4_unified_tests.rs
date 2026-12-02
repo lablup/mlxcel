@@ -41,6 +41,7 @@ fn solid_image(w: u32, h: u32, rgb: [u8; 3]) -> DynamicImage {
 
 #[test]
 fn patch_dim_and_padding() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // model_patch_size 48, num_soft_tokens 280.
     let proc = Gemma4UnifiedProcessor::new(48, 280, 640);
     assert_eq!(proc.patch_dim(), 48 * 48 * 3);
@@ -76,6 +77,7 @@ fn patch_dim_and_padding() {
 
 #[test]
 fn multi_patch_positions_are_grid_indexed() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A 96x96 image with budget 4 lands on a 2x2 grid (factor == 1). The patch
     // loop is (py outer, px inner), so positions are row-major over (x, y).
     let proc = Gemma4UnifiedProcessor::new(48, 4, 640);
@@ -134,6 +136,7 @@ fn video_frames_use_per_frame_soft_token_budget() {
 
 #[test]
 fn video_frames_patchify_each_frame_independently() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A small explicit budget makes the patch count deterministic: a 96x96
     // frame on a 2x2 grid yields 4 real patches, padded to the budget (6).
     let mut proc = Gemma4UnifiedProcessor::new(48, 280, 640);
@@ -177,6 +180,7 @@ fn image_path_unchanged_by_video_budget() {
 
 #[test]
 fn audio_chunks_into_frames_with_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let proc = Gemma4UnifiedProcessor::new(48, 280, 640);
     // 1.5 frames worth of samples → 2 frames; the second is zero-padded.
     let samples = vec![0.5f32; 640 + 320];
@@ -205,6 +209,7 @@ fn audio_chunks_into_frames_with_mask() {
 
 #[test]
 fn audio_exact_multiple_all_valid() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let proc = Gemma4UnifiedProcessor::new(48, 280, 640);
     let samples = vec![1.0f32; 640 * 3];
     let audio = proc.process_audio(&samples);
@@ -269,6 +274,7 @@ fn budget_padded_rows_match_the_budget_while_real_count_is_the_patch_count() {
 
 #[test]
 fn grid_positions_stay_inside_the_learned_position_table_at_max_budget() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The learned 2-D position table is `mm_posemb_size` (1120) wide and is
     // indexed by the raw (x, y) grid coordinate. An index at or past the table
     // would wrap under MLX `take` semantics and silently produce garbage, so
@@ -301,6 +307,7 @@ fn grid_positions_stay_inside_the_learned_position_table_at_max_budget() {
 
 #[test]
 fn default_path_is_unchanged_by_the_override_plumbing() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let processor = Gemma4UnifiedProcessor::new(48, 280, 480);
     let images = vec![
         solid_image(640, 480, [120, 120, 120]),

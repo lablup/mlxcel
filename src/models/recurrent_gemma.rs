@@ -1753,6 +1753,7 @@ mod tests {
 
     #[test]
     fn recurrent_gemma_loaded_model_chunking_contract_is_safe() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let reset_model = loaded_recurrent_gemma();
         let language_model: &dyn LanguageModel = &reset_model;
         assert!(
@@ -1837,6 +1838,7 @@ mod tests {
     /// NLC input against a `[C, K, 1]` weight, depthwise over `C` groups.
     #[test]
     fn conv1d_takes_nlc_input_with_channelwise_groups() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let (channels, kernel, seq) = (8i32, 4i32, 5i32);
         let x = mlxcel_core::zeros(&[1, seq + kernel - 1, channels], dtype::FLOAT32);
         let w = mlxcel_core::zeros(&[channels, kernel, 1], dtype::FLOAT32);

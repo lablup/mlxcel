@@ -66,6 +66,7 @@ mod tests {
     use super::*;
     #[test]
     fn sam3d_objects_pointmap_reads_validated_handle_after_path_replacement() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("points.safetensors");
         let data = [1.0f32, 2.0, f32::NAN]

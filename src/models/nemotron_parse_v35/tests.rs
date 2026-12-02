@@ -114,6 +114,7 @@ fn fixtures() -> Fixtures {
 
 #[test]
 fn positions_match_mlx_vlm_on_every_padded_row_and_column() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use super::positions::content_normalized_pos_embed;
     let value = |i: usize| ((i * 37) % 71) as f32 / 71.;
     let grid: Vec<_> = (0..128 * 128)
@@ -133,6 +134,7 @@ fn positions_match_mlx_vlm_on_every_padded_row_and_column() {
 
 #[test]
 fn pillow_resize_white_padding_and_flattened_patch_order_match_mlx_vlm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use crate::models::nemotron_parse::encoder::patchify;
     let processor = NemotronParseImageProcessor::default();
     for f in fixtures().processor {

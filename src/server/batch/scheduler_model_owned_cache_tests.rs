@@ -770,6 +770,7 @@ pub(super) fn history_then_reply(tokens: &[i32], boundary: usize, reply: &[i32])
 /// (`scheduler_warmup_boundary_tests`, and the Raon variant of this test).
 #[test]
 fn a_retried_turn_restores_the_boundary_snapshot_its_warmup_extended() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (store, _sched, _) =
         retry_after_warmup_restores_the_boundary(tiny_gemma3, history_then_reply);
     assert_eq!(

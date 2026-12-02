@@ -71,6 +71,7 @@ fn raw_tensor_data_serde_round_trip() {
 
 #[test]
 fn kv_cache_extract_reconstruct_round_trip() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let cache = make_test_kv_cache(4, 2, 8);
 
     // Extract
@@ -131,6 +132,7 @@ fn kv_cache_extract_reconstruct_round_trip() {
 /// the distributed handoff.
 #[test]
 fn reconstruct_mlx_array_round_trips_16bit_floats() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let vals: Vec<f32> = vec![
         -2.5, -1.0, -0.25, 0.0, 0.5, 1.0, 2.0, 3.5, 42.0, -100.0, 0.125, 255.0,
     ];
@@ -353,6 +355,7 @@ fn empty_cache_state_round_trip() {
 
 #[test]
 fn restore_into_kv_caches_round_trip() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Create source cache with data
     let source = make_test_kv_cache(5, 2, 8);
 
@@ -606,6 +609,7 @@ fn validate_raw_tensor_rejects_float64_and_complex64() {
 /// 16-bit integer cache tensors are rebuilt with their real width.
 #[test]
 fn reconstruct_mlx_array_round_trips_16bit_integers() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let values = ffi::from_slice_i32(&[-32768, -1, 0, 1, 255, 256, 32767, 7], &[2, 4]);
     for code in [mlxcel_core::dtype::INT16, mlxcel_core::dtype::UINT16] {
         let arr = ffi::astype(&values, code);

@@ -148,6 +148,7 @@ fn text_model(model: &crate::LoadedModel) -> &Qwen35Model {
 #[test]
 #[ignore = "needs a GPU and a Qwen 3.5 checkpoint in MLXCEL_PREFILL_PROBE_MODEL"]
 fn prefill_stage_peak_memory_probe() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Ok(dir) = std::env::var("MLXCEL_PREFILL_PROBE_MODEL") else {
         eprintln!("[3045] skipping: MLXCEL_PREFILL_PROBE_MODEL is unset");
         return;

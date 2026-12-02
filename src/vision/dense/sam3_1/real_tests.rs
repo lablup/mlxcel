@@ -195,6 +195,7 @@ struct VideoObjectReference {
 #[test]
 #[ignore = "loads the real SAM 3.1 checkpoint and runs cat segmentation"]
 fn pinned_checkpoint_matches_upstream_cat_and_f32_policy() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model_dir = model_dir();
     let _runtime = crate::initialize_runtime_checked().expect("initialize MLX runtime");
     let predictor = Sam31Predictor::load(Path::new(&model_dir)).expect("load SAM 3.1 checkpoint");
@@ -268,6 +269,7 @@ fn pinned_checkpoint_matches_upstream_cat_and_f32_policy() {
 #[test]
 #[ignore = "loads the real SAM 3.1 checkpoint and propagates nine cars"]
 fn pinned_checkpoint_matches_upstream_three_car_multiplex_tracking() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model_dir = model_dir();
     let _runtime = crate::initialize_runtime_checked().expect("initialize MLX runtime");
     let predictor = Sam31Predictor::load(Path::new(&model_dir)).expect("load SAM 3.1 checkpoint");

@@ -68,12 +68,14 @@ fn the_default_is_euclidean_and_the_model_flag_maps_onto_the_domain() {
 
 #[test]
 fn none_leaves_the_vector_untouched() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let out = normalized(&[SAMPLE.to_vec()], EmbdNormalize::NONE);
     assert_close(&out[0], &SAMPLE, "none");
 }
 
 #[test]
 fn euclidean_produces_a_unit_vector() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let out = normalized(&[SAMPLE.to_vec()], EmbdNormalize::EUCLIDEAN);
     let norm: f32 = SAMPLE.iter().map(|v| v * v).sum::<f32>().sqrt();
     let expected: Vec<f32> = SAMPLE.iter().map(|v| v / norm).collect();
@@ -84,6 +86,7 @@ fn euclidean_produces_a_unit_vector() {
 
 #[test]
 fn taxicab_produces_a_unit_l1_vector() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let out = normalized(&[SAMPLE.to_vec()], EmbdNormalize::TAXICAB);
     let norm: f32 = SAMPLE.iter().map(|v| v.abs()).sum();
     let expected: Vec<f32> = SAMPLE.iter().map(|v| v / norm).collect();
@@ -94,6 +97,7 @@ fn taxicab_produces_a_unit_l1_vector() {
 
 #[test]
 fn a_p_norm_above_two_uses_that_p() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for p in [3, 5] {
         let kind = EmbdNormalize::new(p).expect("in domain");
         let out = normalized(&[SAMPLE.to_vec()], kind);
@@ -109,6 +113,7 @@ fn a_p_norm_above_two_uses_that_p() {
 
 #[test]
 fn max_absolute_rescales_into_the_int16_range() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let out = normalized(&[SAMPLE.to_vec()], EmbdNormalize::MAX_ABS_INT16);
     let divisor = SAMPLE.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 32760.0;
     let expected: Vec<f32> = SAMPLE.iter().map(|v| v / divisor).collect();
@@ -121,6 +126,7 @@ fn max_absolute_rescales_into_the_int16_range() {
 
 #[test]
 fn a_zero_vector_normalizes_to_zeros_rather_than_nan() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Upstream's `norm = sum > 0 ? 1/sum : 0`. A NaN here would reach the
     // response body and the route's finite-value guard would answer 500 for an
     // input b10621 serves.
@@ -142,6 +148,7 @@ fn a_zero_vector_normalizes_to_zeros_rather_than_nan() {
 
 #[test]
 fn rows_are_normalized_independently() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let rows = vec![SAMPLE.to_vec(), vec![1.0, 0.0, 0.0, 0.0], vec![0.0; 4]];
     let out = normalized(&rows, EmbdNormalize::EUCLIDEAN);
     assert_eq!(out.len(), 3);
@@ -154,6 +161,7 @@ fn rows_are_normalized_independently() {
 
 #[test]
 fn euclidean_matches_the_pooling_kernel_it_delegates_to() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The default path must stay byte-identical to what shipped before this
     // change, so the delegation is asserted rather than assumed.
     let input = mlxcel_core::from_slice_f32(&SAMPLE, &[1, 4]);

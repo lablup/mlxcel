@@ -321,6 +321,7 @@ fn assert_probes_close(reference: &[UniquePtr<MlxArray>], candidate: &[UniquePtr
 /// tokens alone.
 #[test]
 fn rollback_across_a_qsa_block_boundary_matches_a_run_without_the_rejected_tokens() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     let prompt = prompt_tokens(39);
     let block = [5, 9, 21, 33, 40];
@@ -356,6 +357,7 @@ fn rollback_across_a_qsa_block_boundary_matches_a_run_without_the_rejected_token
 /// fresh run computes.
 #[test]
 fn rollback_across_the_dense_sparse_switch_matches_a_run_without_the_rejected_tokens() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     let prompt = prompt_tokens(17);
     let block = [5, 9, 21, 33, 40];
@@ -382,6 +384,7 @@ fn rollback_across_the_dense_sparse_switch_matches_a_run_without_the_rejected_to
 /// its predecessor, and the probe logits match a run that never saw the EOS.
 #[test]
 fn rejected_eos_does_not_reset_the_ngram_context() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     let prompt = prompt_tokens(12);
     let block = [5, EOS, 9, 21];
@@ -428,6 +431,7 @@ fn rejected_eos_does_not_reset_the_ngram_context() {
 /// match the reference like the mixed one.
 #[test]
 fn gated_delta_replay_and_ple_window_each_matter_and_every_keep_count_matches() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     let prompt = prompt_tokens(12);
     let block = [5, 9, 21, 33];
@@ -495,6 +499,7 @@ fn block_chain_probe_passes_on_the_quantized_fixture() {
 /// stages that differ; passes only when none does.
 #[test]
 fn block_vs_chain_stages_agree_byte_for_byte_on_the_quantized_fixture() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !mlxcel_core::metal_is_available() {
         return;
     }
@@ -555,6 +560,7 @@ fn block_vs_chain_stages_agree_byte_for_byte_on_the_quantized_fixture() {
 /// and leaves the state alone, and a plain forward commits and clears the log.
 #[test]
 fn rewind_decode_appends_unwinds_the_newest_forward_and_refuses_beyond_it() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     // Nothing unwinds across forwards as long as lookahead stays off; turning
     // it on needs `ROLLBACK_LOG_DEPTH` to cover its speculative appends.
@@ -600,6 +606,7 @@ fn rewind_decode_appends_unwinds_the_newest_forward_and_refuses_beyond_it() {
 /// rewinds through the model, and the next verify matches the reference.
 #[test]
 fn engine_verify_rounds_admit_the_family_and_rewind_through_the_model() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     let prompt = prompt_tokens(12);
     let block = [5, 9, 21, 33];
@@ -636,6 +643,7 @@ fn engine_verify_rounds_admit_the_family_and_rewind_through_the_model() {
 /// the streams still cover every prompt position for the drafter.
 #[test]
 fn mtp_prefill_follows_the_classic_chunk_plan() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     let prompt = prompt_tokens(39);
     let seq = SequenceId::from_raw(11);

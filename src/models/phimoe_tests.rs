@@ -150,6 +150,7 @@ fn values_i32(arr: &mlxcel_core::MlxArray) -> Vec<i32> {
 /// the routing this replaced, would give [0.881, 0.119] and [0.5025, 0.4975].
 #[test]
 fn sparsemixer_matches_the_reference_case() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let gates = mlxcel_core::from_slice_f32(&[3.0, 1.0, 0.0, -1.0, 3.0, 2.99, 0.0, -1.0], &[2, 4]);
     let (indices, scores) = sparsemixer(&gates, 2, 0.01);
     assert_eq!(mlxcel_core::array_shape(&indices), vec![2, 2]);
@@ -164,6 +165,7 @@ fn sparsemixer_matches_the_reference_case() {
 /// input routes each row independently.
 #[test]
 fn sparsemixer_picks_distinct_experts() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let gates = mlxcel_core::from_slice_f32(&[0.5, 2.0, -1.0, 1.9, 0.1, 0.2, 0.3, 0.4], &[2, 4]);
     let (indices, _) = sparsemixer(&gates, 4, 0.01);
     for row in values_i32(&indices).chunks(4) {
@@ -178,6 +180,7 @@ fn sparsemixer_picks_distinct_experts() {
 /// renormalized them would land 1.5x away from the graph path.
 #[test]
 fn fused_expert_kernel_keeps_sparsemixer_scores() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !mlxcel_core::fused_moe_kernels_available() {
         eprintln!("skipping: no fused MoE kernel on this backend");
         return;
@@ -308,6 +311,7 @@ fn longrope_block() -> String {
 
 #[test]
 fn longrope_block_builds_both_tables() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args: ModelArgs = serde_json::from_str(&longrope_config(&longrope_block())).unwrap();
     assert_eq!(args.max_position_embeddings, 131072);
     assert_eq!(args.original_max_position_embeddings(), 4096);

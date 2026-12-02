@@ -97,6 +97,7 @@ fn with_donor_rings(
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn a_ring_checkpoint_over_a_longer_donor_decodes_like_a_cold_run() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let wrapper = Pooled::new(
         crate::models::gemma4_tests::build_synthetic_kv_shared_wrapper().without_paged_sliding(),
     );

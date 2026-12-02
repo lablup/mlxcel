@@ -337,6 +337,7 @@ fn layer_visits_follow_the_loop() {
 
 #[test]
 fn decode_after_prefill_matches_one_full_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = model(3, false);
     let sequence = tokens(90, 1);
     let full = run(&model, &[&sequence]);
@@ -356,6 +357,7 @@ fn decode_after_prefill_matches_one_full_forward() {
 
 #[test]
 fn chunked_prefill_matches_single_prefill() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = model(3, false);
     let sequence = tokens(85, 2);
     let single = run(&model, &[&sequence]);
@@ -370,6 +372,7 @@ fn chunked_prefill_matches_single_prefill() {
 
 #[test]
 fn last_row_logits_equal_the_full_forward_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = model(3, false);
     let sequence = tokens(20, 3);
     let full = run(&model, &[&sequence]);
@@ -382,6 +385,7 @@ fn last_row_logits_equal_the_full_forward_row() {
 
 #[test]
 fn the_loop_and_its_controllers_change_the_output() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let sequence = tokens(24, 4);
     let looped = run(&model(3, false), &[&sequence]);
     let one_pass = run(&model(1, false), &[&sequence]);
@@ -403,6 +407,7 @@ fn the_loop_and_its_controllers_change_the_output() {
 /// without touching the state.
 #[test]
 fn trim_rewinds_kv_and_convolution_state_exactly() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = model(3, false);
     let sequence = tokens(95, 5);
     let mut caches = model.make_caches();
@@ -436,6 +441,7 @@ fn trim_rewinds_kv_and_convolution_state_exactly() {
 /// logits (issue #3359 makes the grouped expert kernel reachable this way).
 #[test]
 fn a_rejected_verify_block_rewinds_exactly() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = model(3, false);
     assert!(model.supports_speculative_verify_rewind());
     assert!(

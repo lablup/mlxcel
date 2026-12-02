@@ -63,7 +63,7 @@ fn tokens(row: &[f32]) -> UniquePtr<MlxArray> {
 
 #[test]
 fn objects_dino_linear_matches_authentic_bf16_addmm_oracle() {
-    let _device_lock = mx::streams::lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let layer = Linear::new(bf16(&WEIGHT, &[3, 4]), Some(bf16(&BIAS, &[3])));
     let x = bf16(&routing_rows(&INPUT), &[ROUTING_ROWS as i32, 4]);
     exact(&linear_with_policy(&layer, &x, true), &routing_rows(&FUSED));
@@ -85,7 +85,7 @@ fn objects_dino_linear_matches_authentic_bf16_addmm_oracle() {
 }
 
 fn attention_routing(qkv_is_oracle: bool) -> Result<()> {
-    let _device_lock = mx::streams::lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut w = WeightMap::new();
     let mut qkv_weight = vec![0.; 48];
     let mut qkv_bias = vec![0.; 12];
@@ -133,7 +133,7 @@ fn objects_dino_attention_routes_proj_through_addmm() -> Result<()> {
 
 #[test]
 fn objects_dino_mlp_routes_fc1_through_addmm() -> Result<()> {
-    let _device_lock = mx::streams::lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut w = WeightMap::new();
     put(&mut w, "m.fc1.weight", &padded(&WEIGHT, 16), &[4, 4]);
     put(&mut w, "m.fc1.bias", &padded(&BIAS, 4), &[4]);
@@ -156,7 +156,7 @@ fn objects_dino_mlp_routes_fc1_through_addmm() -> Result<()> {
 
 #[test]
 fn objects_dino_mlp_routes_fc2_through_addmm() -> Result<()> {
-    let _device_lock = mx::streams::lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut w = WeightMap::new();
     put(&mut w, "m.fc1.weight", &[0.; 16], &[4, 4]);
     put(&mut w, "m.fc1.bias", &[8., 16., 32., 64.], &[4]);

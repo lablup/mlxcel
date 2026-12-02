@@ -150,6 +150,7 @@ fn max_abs(v: &[f32]) -> f32 {
 
 #[test]
 fn native_global_scale_matches_dense_dequantized_reference() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let plane = native_plane();
     let mut weights = plane.weights;
     apply_native_global_scale_flags(&mut weights, Some(&flagged_config()))
@@ -244,6 +245,7 @@ fn native_global_scale_matches_dense_dequantized_reference() {
 
 #[test]
 fn global_scale_without_the_config_flag_fails_to_load() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let plane = native_plane();
     let mut weights = plane.weights;
     apply_native_global_scale_flags(&mut weights, Some(&unflagged_config()))
@@ -263,6 +265,7 @@ fn global_scale_without_the_config_flag_fails_to_load() {
 
 #[test]
 fn config_flag_without_global_scale_tensor_is_a_load_error() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let plane = native_plane();
     let mut weights = plane.weights;
     weights.remove(&format!("{PREFIX}.global_scale"));
@@ -282,6 +285,7 @@ fn config_flag_without_global_scale_tensor_is_a_load_error() {
 
 #[test]
 fn checkpoint_cannot_supply_the_resolved_native_key_itself() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let plane = native_plane();
     let mut weights = plane.weights;
     let gs = weights.remove(&format!("{PREFIX}.global_scale")).unwrap();
@@ -293,6 +297,7 @@ fn checkpoint_cannot_supply_the_resolved_native_key_itself() {
 
 #[test]
 fn native_global_scale_needs_nvfp4_and_one_entry_per_expert() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let plane = native_plane();
     let mut weights = plane.weights;
     apply_native_global_scale_flags(&mut weights, Some(&flagged_config())).unwrap();
@@ -329,6 +334,7 @@ fn native_global_scale_needs_nvfp4_and_one_entry_per_expert() {
 /// multiplier, so the routed output of expert `e` is scaled by its own entry.
 #[test]
 fn per_expert_sidecars_stack_into_the_output_multiplier() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let root = "model.layers.0.mlp";
     let mut rng = Lcg(11);
     let mut weights = WeightMap::new();
@@ -438,6 +444,7 @@ fn a_partial_per_expert_sidecar_is_refused() {
 
 #[test]
 fn stack_expert_leaf_maps_the_sidecar_to_the_output_multiplier() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let parts: Vec<UniquePtr<MlxArray>> = [0.5f32, 2.0, 3.0]
         .iter()
         .map(|v| mlxcel_core::from_slice_f32(&[*v], &[1]))

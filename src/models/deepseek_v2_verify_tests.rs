@@ -179,6 +179,7 @@ fn differing_rows(model: &DeepSeekV2Model, width: usize) -> Vec<usize> {
 
 #[test]
 fn a_verify_block_matches_the_single_token_chain_on_metal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !mlxcel_core::metal_is_available() {
         return;
     }
@@ -209,6 +210,7 @@ fn a_verify_block_matches_the_single_token_chain_on_metal() {
 /// decode step's GEMV.
 #[test]
 fn without_the_scope_a_block_differs_from_the_chain_on_metal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !mlxcel_core::metal_is_available() {
         return;
     }
@@ -230,6 +232,7 @@ fn without_the_scope_a_block_differs_from_the_chain_on_metal() {
 /// layer, the path its decode step takes, and a decode step records one.
 #[test]
 fn an_absorbed_verify_block_records_one_call_per_layer_on_metal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !mlxcel_core::metal_is_available() {
         return;
     }

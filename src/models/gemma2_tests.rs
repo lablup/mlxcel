@@ -98,6 +98,7 @@ fn softcapped_native_batched_decode_matches_three_unequal_rows() {
 /// the softcap, and must return the full forward's row (#1968 follow-up).
 #[test]
 fn last_logits_match_the_sliced_full_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     crate::test_support::last_logits::assert_last_logits_match_full_forward(
         &model,

@@ -51,6 +51,7 @@ fn write_stage_dump(
 #[test]
 #[ignore = "requires mlx-community/North-Micro-Vision-Instruct-4bit and writes oracle-comparison tensors"]
 fn dump_north_micro_vision_stage_tensors() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model_dir = std::env::var_os("MLXCEL_QWEN3_VL_STAGE_DUMP_MODEL")
         .map(PathBuf::from)
         .unwrap_or_else(default_north_micro_model_dir);

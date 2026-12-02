@@ -101,6 +101,7 @@ mod tests {
 
     #[test]
     fn default_normalization_is_rescale_only() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // A solid mid-gray image with default mean 0 / std 1 maps to 128/255.
         let proc = FastvlmProcessor::default();
         let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(

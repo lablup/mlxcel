@@ -274,6 +274,7 @@ mod tests {
 
     #[test]
     fn grid_sample_matches_upstream_boundaries_and_sum_order() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let input = mlxcel_core::from_slice_f32(&[1.0e10, 1.0, -1.0e10, 1.0], &[1, 2, 2, 1]);
         let grid = mlxcel_core::from_slice_f32(&[-1.0, -1.0, 0.0, 0.0, 1.0, 1.0], &[1, 1, 3, 2]);
         let output = grid_sample_f32(&input, &grid);

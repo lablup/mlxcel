@@ -206,6 +206,10 @@ pub struct NemotronHNanoOmniVisionConfig {
     pub max_resolution: usize,
     #[serde(default = "default_video_temporal_patch_size")]
     pub video_temporal_patch_size: usize,
+    /// Epsilon for the optional vision final LayerNorm. Upstream
+    /// `VisionConfig.layer_norm_eps` defaults to `1e-6`.
+    #[serde(default = "default_layer_norm_eps")]
+    pub layer_norm_eps: f32,
 }
 
 fn default_hidden_size() -> usize {
@@ -232,6 +236,9 @@ fn default_max_resolution() -> usize {
 fn default_video_temporal_patch_size() -> usize {
     2
 }
+fn default_layer_norm_eps() -> f32 {
+    1e-6
+}
 
 impl Default for NemotronHNanoOmniVisionConfig {
     fn default() -> Self {
@@ -245,6 +252,7 @@ impl Default for NemotronHNanoOmniVisionConfig {
             patch_size: default_patch_size(),
             max_resolution: default_max_resolution(),
             video_temporal_patch_size: default_video_temporal_patch_size(),
+            layer_norm_eps: default_layer_norm_eps(),
         }
     }
 }
@@ -545,9 +553,15 @@ impl ViTPatchGenerator {
         let patch_h_i32 = patch_h as i32;
         let patch_w_i32 = patch_w as i32;
 
+        // Upstream `_get_pos_embeddings` casts the table to float32 before the
+        // resample (vision.py), so a bf16/f16 table does not round the
+        // interpolation weights. Cast back to the stored (activation) dtype at
+        // the end, matching the caller's `.astype(patches.dtype)`.
+        let pos_dtype = mlxcel_core::array_dtype(&self.pos_embed);
+        let pos_embed_f32 = mlxcel_core::astype(&self.pos_embed, mlxcel_core::dtype::FLOAT32);
+
         // Reshape stored 1D table to (num_rows, num_cols, embed_dim).
-        let pos_2d =
-            mlxcel_core::reshape(&self.pos_embed, &[num_rows_i32, num_cols_i32, embed_dim]);
+        let pos_2d = mlxcel_core::reshape(&pos_embed_f32, &[num_rows_i32, num_cols_i32, embed_dim]);
 
         let (resized, cur_h, cur_w) = if self.cpe_mode {
             // CPE mode: pre-resize to (max_dim, max_dim), then crop.
@@ -588,7 +602,9 @@ impl ViTPatchGenerator {
         };
 
         let flat = mlxcel_core::reshape(&final_table, &[1, patch_h_i32 * patch_w_i32, embed_dim]);
-        mlxcel_core::broadcast_to(&flat, &[batch_size, patch_h_i32 * patch_w_i32, embed_dim])
+        let broadcast =
+            mlxcel_core::broadcast_to(&flat, &[batch_size, patch_h_i32 * patch_w_i32, embed_dim]);
+        mlxcel_core::astype(&broadcast, pos_dtype)
     }
 
     fn forward(&self, x: &MlxArray, use_video_embedder: bool) -> UniquePtr<MlxArray> {

@@ -173,6 +173,7 @@ fn detailed(map: &WeightMap) -> Vec<(String, Vec<i32>, Vec<f32>)> {
 
 #[test]
 fn three_key_layouts_normalize_to_the_same_weight_map() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = toy_args();
     let canonical = sanitize_weights(&canonical_map(), &args).expect("canonical");
     let native = sanitize_weights(&native_map(), &args).expect("native");
@@ -186,6 +187,7 @@ fn three_key_layouts_normalize_to_the_same_weight_map() {
 
 #[test]
 fn native_wo_a_is_split_into_groups() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = toy_args();
     let native = sanitize_weights(&native_map(), &args).expect("native");
     let weight = native
@@ -198,6 +200,7 @@ fn native_wo_a_is_split_into_groups() {
 
 #[test]
 fn native_experts_stack_in_config_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = toy_args();
     let native = sanitize_weights(&native_map(), &args).expect("native");
     let stacked = native

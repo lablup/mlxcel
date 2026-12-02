@@ -174,6 +174,7 @@ fn metric_depth_reproduces_the_upstream_formula() {
 #[test]
 #[ignore = "requires MLXCEL_TEST_DEPTH_PRO_2_ROOT"]
 fn small_image_matches_mlx_vlm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let output = predict(
         &checkpoint("DepthPro2-S"),
         &still(),
@@ -190,6 +191,7 @@ fn small_image_matches_mlx_vlm() {
 #[test]
 #[ignore = "requires MLXCEL_TEST_DEPTH_PRO_2_ROOT"]
 fn small_portrait_stills_match_mlx_vlm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // W < H: the focal length comes from the horizontal angle (index 0, the
     // one upstream's crop restoration scales by the width ratio). The tall
     // still is also centre-cropped vertically before the estimator, so its
@@ -229,6 +231,7 @@ fn small_portrait_stills_match_mlx_vlm() {
 #[test]
 #[ignore = "requires MLXCEL_TEST_DEPTH_PRO_2_ROOT"]
 fn small_buffered_clip_matches_mlx_vlm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let opts = json!({"task": "depth", "window": 4, "overlap": 2});
     let output = predict(&checkpoint("DepthPro2-S"), &clip(), opts);
     assert_eq!(
@@ -241,6 +244,7 @@ fn small_buffered_clip_matches_mlx_vlm() {
 #[test]
 #[ignore = "requires MLXCEL_TEST_DEPTH_PRO_2_ROOT"]
 fn small_unbuffered_clip_matches_mlx_vlm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let opts = json!({"task": "depth", "window": 4, "mode": "unbuffered"});
     let output = predict(&checkpoint("DepthPro2-S"), &clip(), opts);
     assert_case(&output, "s.clip_unbuffered", 6, 1e-3);
@@ -250,6 +254,7 @@ fn small_unbuffered_clip_matches_mlx_vlm() {
 #[test]
 #[ignore = "requires MLXCEL_TEST_DEPTH_PRO_2_ROOT"]
 fn given_focal_length_skips_the_estimator() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let output = predict(&checkpoint("DepthPro2-S"), &still(), json!({"f_px": 1200}));
     assert_eq!(focal(&output), 1200.0);
     assert_eq!(output.meta["focal_source"], json!("f_px"));
@@ -264,6 +269,7 @@ fn given_focal_length_skips_the_estimator() {
 #[test]
 #[ignore = "requires MLXCEL_TEST_DEPTH_PRO_2_ROOT"]
 fn every_preset_matches_its_image_reference() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for (name, case) in [
         ("DepthPro2-B", "b.image"),
         ("DepthPro2-L", "l.image"),
@@ -277,6 +283,7 @@ fn every_preset_matches_its_image_reference() {
 #[test]
 #[ignore = "requires MLXCEL_TEST_DEPTH_PRO_2_ROOT"]
 fn pytorch_layout_checkpoint_with_standalone_focal_matches_the_conversion() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // apple/DepthPro2-S stores PyTorch kernels and no focal estimator.
     let apple = checkpoint("apple-DepthPro2-S");
     let predictor = DepthPro2Predictor::load(&apple).unwrap();

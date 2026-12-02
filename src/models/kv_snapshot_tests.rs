@@ -88,6 +88,7 @@ fn fill_rotating_one_at_a_time(cache: &mut RotatingKVCache, n: i32) {
 
 #[test]
 fn standard_round_trip_preserves_keys_values_offset() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut source = KVCache::new();
     fill_standard(&mut source, 37);
     assert_eq!(source.offset, 37);
@@ -112,6 +113,7 @@ fn standard_round_trip_preserves_keys_values_offset() {
 
 #[test]
 fn standard_truncated_restore_matches_a_cold_fill_of_the_same_prefix() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut source = KVCache::new();
     fill_standard(&mut source, 12);
     let mut snapshot = ModelStateSnapshot::new("test", 12);
@@ -166,6 +168,7 @@ fn an_empty_cache_snapshots_nothing_and_truncates_to_a_no_op() {
 
 #[test]
 fn rotating_round_trip_preserves_ring_state_after_wrap() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut source = RotatingKVCache::new(16);
     fill_rotating_one_at_a_time(&mut source, 40);
     let state = source.snapshot_state();
@@ -198,6 +201,7 @@ fn rotating_round_trip_preserves_ring_state_after_wrap() {
 
 #[test]
 fn rotating_round_trip_survives_an_over_window_prefill() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A prompt longer than the window in one push is the shape a first turn
     // actually has, and `update_concat` answers it by storing all 20 tokens
     // and pinning `idx` to that length rather than to `max_size`. The state is
@@ -278,6 +282,7 @@ fn rotating_truncate_refuses_a_wrapped_ring() {
 
 #[test]
 fn chunked_round_trip_after_front_trim() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut source = ChunkedKVCache::new(8);
     let _ = source.update_and_fetch(keys_at(0, 20), values_at(0, 20));
     source.maybe_trim_front();
@@ -334,6 +339,7 @@ fn chunked_truncatable_only_before_front_trim() {
 
 #[test]
 fn chunked_truncated_restore_matches_a_cold_fill_of_the_same_prefix() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut source = ChunkedKVCache::new(8);
     let _ = source.update_and_fetch(keys_at(0, 6), values_at(0, 6));
     let mut snapshot = ModelStateSnapshot::new("test", 6);

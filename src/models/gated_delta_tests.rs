@@ -30,6 +30,7 @@ fn assert_allclose(actual: &mlxcel_core::MlxArray, expected: &mlxcel_core::MlxAr
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn precise_swiglu_gate_matches_float32_reference_and_restores_dtype() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = mlxcel_core::astype(
         &mlxcel_core::from_slice_f32(&[1.5, -0.5, 0.25, -1.0], &[2, 2]),
         dtype::FLOAT16,
@@ -80,6 +81,7 @@ fn rms_norm_gated_forward_restores_hidden_state_dtype_without_gate() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn compute_g_output_is_float32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Scalar inputs [B=1, H=2]
     let a_log = mlxcel_core::from_slice_f32(&[-1.0, -0.5], &[1, 2]);
     let a = mlxcel_core::from_slice_f32(&[0.1, 0.2], &[1, 2]);
@@ -94,6 +96,7 @@ fn compute_g_output_is_float32() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn compute_g_values_are_in_unit_interval() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // g = exp(-exp(a_log) * softplus(a + dt_bias))
     // Since exp(-positive) is in (0, 1], g should be in (0, 1].
     let a_log = mlxcel_core::from_slice_f32(&[-2.0, -1.0, 0.0, 1.0], &[1, 4]);
@@ -128,6 +131,7 @@ fn compute_g_values_are_in_unit_interval() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn gated_delta_step_output_shape_and_dtype() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Minimal decode step: B=1, H=1, Dk=64 (must be multiple of 32), Dv=2
     // Note: Metal kernel requires Dk to be a multiple of 32
     let b = 1;
@@ -161,6 +165,7 @@ fn gated_delta_step_output_shape_and_dtype() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn gated_delta_step_with_mask_updates_state_selectively() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // With mask=false for a batch element, the state should remain unchanged.
     let b = 2i32;
     let h = 1i32;
@@ -230,6 +235,7 @@ fn chain_parity_forfeited_by_shape_matches_the_cpp_dispatch_branches() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn gated_delta_ops_single_token_output_shape() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // T=1 decode path: [B=1, T=1, Hk=1, Dk=64]
     let b = 1i32;
     let t = 1i32;
@@ -261,6 +267,7 @@ fn gated_delta_ops_single_token_output_shape() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn gated_delta_ops_multi_token_output_shape() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // T=4 prefill path: test shape contract holds
     let b = 1i32;
     let t = 4i32;
@@ -289,6 +296,7 @@ fn gated_delta_ops_multi_token_output_shape() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn gated_delta_ops_passes_state_through_when_provided() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Verifies that an explicitly-provided initial state is used rather than zeros.
     let b = 1i32;
     let t = 1i32;
@@ -460,6 +468,7 @@ fn sequential_reference(
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn chunked_prefill_matches_sequential_reference() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // B=2, T=10, H=3, Dk=16, Dv=8, chunk C=4 -> N=3 chunks with 2 padded
     // positions in the last chunk (exercises multi-chunk + ragged padding +
     // a non-zero incoming state).
@@ -542,6 +551,7 @@ fn assert_bit_equal(actual: &mlxcel_core::MlxArray, expected: &mlxcel_core::MlxA
 /// block used to take is only close in float32, not identical.
 #[test]
 fn chain_parity_block_matches_single_steps_bit_exactly_on_ops_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if mlxcel_core::gated_delta_kernel_available() {
         // The Metal chain-parity kernel owns this contract there (issue #1165).
         return;

@@ -160,6 +160,7 @@ fn reports_the_original_size_before_resizing() {
 /// closed form: `(value / 255 - mean) / std` per channel.
 #[test]
 fn normalizes_each_channel_with_its_own_statistics() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let processor = from_json(REAL_CONFIG).expect("parse");
     let processed = processor.preprocess_with_sizes(&[solid(64, 64, [255, 0, 128])]);
     let values = to_vec_f32(&processed.pixel_values);
@@ -184,6 +185,7 @@ fn normalizes_each_channel_with_its_own_statistics() {
 /// still produce plausible statistics.
 #[test]
 fn lays_out_channels_then_rows_then_columns() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut image = RgbImage::new(2, 2);
     image.put_pixel(0, 0, Rgb([255, 0, 0]));
     image.put_pixel(1, 0, Rgb([0, 255, 0]));
@@ -215,6 +217,7 @@ fn lays_out_channels_then_rows_then_columns() {
 /// letterboxed, because `size` gives an explicit height and width.
 #[test]
 fn resizes_without_preserving_aspect_ratio() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut processor = from_json(REAL_CONFIG).expect("parse");
     processor.height = 8;
     processor.width = 8;
@@ -244,6 +247,7 @@ fn resizes_without_preserving_aspect_ratio() {
 /// marks the row half, so a swap on either axis flips a distinct assertion.
 #[test]
 fn preserves_nchw_offsets_for_a_non_square_target() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (src_width, src_height) = (80u32, 40u32);
     let mut image = RgbImage::new(src_width, src_height);
     for (x, y, pixel) in image.enumerate_pixels_mut() {

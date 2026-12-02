@@ -113,6 +113,7 @@ fn synthetic_attention_cache() -> mlxcel_core::cache::KVCache {
 
 #[test]
 fn compact_attention_rows_moves_each_row_block_to_its_own_valid_end() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut cache = synthetic_attention_cache();
     // Before: physical offset 6, block at [2, 6).
     // Row 0 accepted 3 of the 4 block tokens; row 1 accepted all 4.
@@ -143,6 +144,7 @@ fn compact_attention_rows_moves_each_row_block_to_its_own_valid_end() {
 
 #[test]
 fn compact_attention_rows_is_a_no_op_when_every_row_ends_at_the_offset() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut cache = synthetic_attention_cache();
     compact_attention_rows(&mut cache, &[2, 2], &[3, 3], 2, 6);
     let keys = cache.keys.as_ref().expect("keys");
@@ -386,6 +388,7 @@ fn row(tensor: &mlxcel_core::MlxArray, r: i32) -> mlxcel_core::UniquePtr<mlxcel_
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn rollback_speculative_cache_compacts_ragged_batched_accepts() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = two_layer_model();
     let rows = [[1, 2, 3, 4], [5, 6, 7, 0]];
     let accepted = [3, 1];
@@ -425,6 +428,7 @@ fn rollback_speculative_cache_compacts_ragged_batched_accepts() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn rollback_speculative_cache_rewinds_uniform_batched_accepts() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = two_layer_model();
     let rows = [[1, 2, 3, 4], [5, 6, 7, 0]];
     let batched = verify_and_rollback(&model, rows.as_flattened(), &[1, 1]);
@@ -546,6 +550,7 @@ fn sanitize_weights_drops_lm_head_when_tied_embeddings() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn sanitize_weights_is_idempotent_on_already_converted_checkpoint_with_stray_mtp_key() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = WeightMap::new();
     // Already-converted conv1d layout: `[out, kW, 1]` (last dim == 1).
     weights.insert(
@@ -604,6 +609,7 @@ fn sanitize_weights_is_idempotent_on_already_converted_checkpoint_with_stray_mtp
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn sanitize_weights_shifts_norms_exactly_once_on_raw_layout() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = WeightMap::new();
     // Raw torch/HF conv1d layout: `[out, in, kW]` (last dim = kernel size != 1).
     weights.insert(
@@ -659,6 +665,7 @@ fn sanitize_weights_shifts_norms_exactly_once_on_raw_layout() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn sanitize_weights_does_not_shift_norms_on_a_degenerate_conv1d_shape() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A conv1d tensor of rank < 3 carries no layout information. The gate and the
     // transpose share `is_raw_conv1d_layout`, so such a tensor must read as
     // converted: nothing is transposed, and therefore nothing may be shifted.
@@ -1641,6 +1648,7 @@ fn assert_only_rotary_lanes_scaled(
 
 #[test]
 fn yarn_scales_only_rotary_lanes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::batched_decode::SplitAttention;
 
     let mut model = rotary_geometry_model(sensenova_yarn_parameters());
@@ -1691,6 +1699,7 @@ fn assert_bit_identical(
 
 #[test]
 fn default_rope_unchanged() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::batched_decode::SplitAttention;
 
     // A block that is not YaRN resolves to nothing, whatever else it carries.

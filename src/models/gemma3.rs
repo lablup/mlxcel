@@ -2159,6 +2159,7 @@ mod gemma3_mask_tests {
     /// the full `[seq_len, seq_len]` key axis and have no fully-masked row.
     #[test]
     fn sliding_prefill_mask_fresh_over_window_spans_full_key_axis() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let mask = create_sliding_window_prefill_mask(4, 0, 2);
         mlxcel_core::eval(&mask);
         assert_eq!(
@@ -2183,6 +2184,7 @@ mod gemma3_mask_tests {
     /// `<pad>`) and no longer broadcasts against the cache return.
     #[test]
     fn sliding_prefill_mask_nonfresh_over_window_matches_cache_return() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // window 2, prior 3 -> kept prior = 1; 4 new keys -> axis 5.
         let mask = create_sliding_window_prefill_mask(4, 3, 2);
         mlxcel_core::eval(&mask);
@@ -2218,6 +2220,7 @@ mod gemma3_mask_tests {
     /// strictly wider (the crash).
     #[test]
     fn global_prefill_mask_sizes_from_live_len_not_offset_after_trim() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         const H: i32 = 2;
         const D: i32 = 4;
         let (n1, trimmed, m) = (8, 3, 4);

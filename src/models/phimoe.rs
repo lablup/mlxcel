@@ -1083,6 +1083,7 @@ mod sanitize_tests {
     /// `sanitize_weights`; this mirrors how `deepseek_v3.rs` tests its own.
     #[test]
     fn stacked_experts_outlive_the_weight_map_they_were_borrowed_from() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let args: ModelArgs = serde_json::from_str(
             r#"{
                 "model_type": "phimoe",

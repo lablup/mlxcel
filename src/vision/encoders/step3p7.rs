@@ -712,6 +712,7 @@ mod tests {
 
     #[test]
     fn conv_permutation_is_idempotent() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // Checkpoint layout (out, in, kH, kW) = (4, 3, 2, 2).
         let w = mlxcel_core::from_slice_f32(
             &(0..48).map(|i| i as f32).collect::<Vec<_>>(),
@@ -739,6 +740,7 @@ mod tests {
 
     #[test]
     fn rope_tables_have_expected_shape_and_cls_identity() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // head_dim 8, grid 2x2, with a class token -> 5 tokens.
         let (cos, sin) = build_rope_tables(2, 2, 8, 10000.0, true);
         assert_eq!(
@@ -771,6 +773,7 @@ mod tests {
 
     #[test]
     fn identity_rope_leaves_input_unchanged() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // cos=1, sin=0 over (1,1,3,4) leaves q unchanged.
         let q = mlxcel_core::from_slice_f32(
             &(0..12).map(|i| (i as f32) * 0.1).collect::<Vec<_>>(),
@@ -789,6 +792,7 @@ mod tests {
 
     #[test]
     fn rotate_half_maps_pairs_a_b_to_neg_b_a() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // (a0,b0,a1,b1) -> (-b0,a0,-b1,a1).
         let x = mlxcel_core::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], &[1, 1, 1, 4]);
         let out = rotate_half(x.as_ref().unwrap());

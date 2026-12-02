@@ -115,6 +115,7 @@ impl Drop for ModeGuard {
 
 #[test]
 fn a_verify_block_matches_the_single_token_chain_on_metal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !mlxcel_core::metal_is_available() {
         return;
     }
@@ -141,6 +142,7 @@ fn a_verify_block_matches_the_single_token_chain_on_metal() {
 /// on that path (#3421), and a decode step still counts one.
 #[test]
 fn verify_block_rows_take_the_single_query_paths_on_metal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::mla::MlaDecodePath;
     if !mlxcel_core::metal_is_available() {
         return;
@@ -181,6 +183,7 @@ fn verify_block_rows_take_the_single_query_paths_on_metal() {
 /// from the chain.
 #[test]
 fn without_the_scope_a_block_differs_from_the_chain_on_metal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !mlxcel_core::metal_is_available() {
         return;
     }

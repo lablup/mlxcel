@@ -246,6 +246,7 @@ fn assert_same(resident: &ShardedEmbedding, external: &ExternalPleTable, ids: &[
 
 #[test]
 fn external_equals_resident_for_every_layout_and_quantization() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for quant in QUANTS {
         let resident = resident_table(quant);
         for layout in LAYOUTS {
@@ -275,6 +276,7 @@ fn external_equals_resident_for_every_layout_and_quantization() {
 
 #[test]
 fn every_io_mode_returns_the_same_bits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for quant in QUANTS {
         let resident = resident_table(quant);
         for layout in LAYOUTS {
@@ -288,6 +290,7 @@ fn every_io_mode_returns_the_same_bits() {
 
 #[test]
 fn gather_ahead_fills_the_cache_without_changing_lookups() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let quant = Quant::Affine;
     let resident = resident_table(quant);
     for layout in LAYOUTS {
@@ -303,6 +306,7 @@ fn gather_ahead_fills_the_cache_without_changing_lookups() {
 
 #[test]
 fn a_cache_smaller_than_a_lookup_still_returns_every_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let quant = Quant::Nvfp4;
     let resident = resident_table(quant);
     // Room for one record: duplicates still resolve and eviction stays bounded.
@@ -391,6 +395,7 @@ fn the_helper_refuses_a_non_empty_target_and_a_checkpoint_without_a_table() {
 /// the variable this is a no-op, so the suite stays hermetic.
 #[test]
 fn upstream_prepared_views_read_the_same_rows_as_the_helper() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Ok(root) = std::env::var("PLE_INTEROP_DIR") else {
         return;
     };

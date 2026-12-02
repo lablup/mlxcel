@@ -75,6 +75,7 @@ fn maps() -> (WeightMap, WeightMap) {
 
 #[test]
 fn quantized_whole_array_position_add_matches_explicit_dequantize() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (packed, dense) = maps();
     let config = Gemma4UnifiedVisionConfig {
         patch_size: 1,

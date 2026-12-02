@@ -175,6 +175,7 @@ fn filter_adapter_weights_full_range_keeps_everything() {
 
 #[test]
 fn stage_filtered_fusion_matches_full_fusion_on_stage_subset() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Build a synthetic two-stage setup with 4 layers. Run two fusions:
     //   (a) Apply the adapter to a full weight map, then trim to stage 1's layers.
     //   (b) Stage-filter the adapter to stage 1's range first, fuse in place.
@@ -436,6 +437,7 @@ fn resolve_adapter_weights_path_errors_on_missing_files() {
 
 #[test]
 fn stage_filtered_fusion_is_noop_on_empty_stage_adapter() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // If the stage-filtered adapter has no matching layers, base weights
     // must remain unchanged (bit-identical) after fuse_lora_weights_into.
     use mlxcel_core::weights::WeightMap;
@@ -510,6 +512,7 @@ fn sum_of(weights: &mlxcel_core::weights::WeightMap, key: &str) -> f32 {
 
 #[test]
 fn stage_local_fusion_rejects_a_conv1d_layout_stage_weight_map() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A pipeline stage holding a raw HuggingFace GPT-2 export: `c_proj` is
     // square, so the delta broadcasts and nothing downstream would notice the
     // transposed accumulation. The stage path must refuse it just like the
@@ -548,6 +551,7 @@ fn stage_local_fusion_rejects_a_conv1d_layout_stage_weight_map() {
 
 #[test]
 fn stage_local_fusion_still_applies_to_an_out_in_stage_weight_map() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Positive control: the layout guard must not disturb the layout every
     // other family (and every MLX conversion) actually ships.
     use mlxcel_core::weights::WeightMap;
@@ -579,6 +583,7 @@ fn stage_local_fusion_still_applies_to_an_out_in_stage_weight_map() {
 
 #[test]
 fn stage_with_no_in_range_adapter_tensors_is_valid() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // An adapter may target a subset of the model's layers, so a stage that
     // owns none of them applies nothing and must still load. The whole-model
     // path treats zero applied pairs as a failed load; this path must not

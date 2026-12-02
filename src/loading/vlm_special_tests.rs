@@ -627,6 +627,7 @@ fn rewrite_moondream2_weight_key_covers_the_real_checkpoint_exactly() {
 
 #[test]
 fn dequantize_moondream3_weight_restores_interleaved_uint4_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut packed_bytes = [0u8; 128];
     packed_bytes[0] = 0x1F;
     packed_bytes[1] = 0x20;

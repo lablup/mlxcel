@@ -30,6 +30,7 @@ fn sam3d_objects_sparse_grid_preserves_unsorted_rows_and_subdivision() -> Result
 }
 #[test]
 fn sam3d_objects_sparse_pool_includes_reference_initial_zero() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let g = grid(&[[0, 0, 0, 0], [0, 1, 0, 0], [0, 2, 0, 0]], 4)?;
     let x = mx::from_slice_f32(&[3., 6., 6., 3., 8., 4.], &[3, 2]);
     let (out, child, parent) = pool(&x, &g)?;
@@ -40,6 +41,7 @@ fn sam3d_objects_sparse_pool_includes_reference_initial_zero() -> Result<()> {
 }
 #[test]
 fn sam3d_objects_sparse_convolution_parent_projection_matches_expansion() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let parents = grid(&[[0, 0, 0, 0], [0, 1, 0, 0]], 2)?;
     let children = parents.subdivide()?;
     let indices: Vec<i32> = (0..16).map(|i| i / 8).collect();
@@ -68,6 +70,7 @@ fn sam3d_objects_sparse_convolution_parent_projection_matches_expansion() -> Res
 }
 #[test]
 fn sam3d_objects_sparse_attention_masks_padding_and_isolates_batches() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let g = grid(&[[0, 0, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0], [1, 0, 0, 0]], 2)?;
     let qkv = mx::from_slice_f32(
         &[0., 0., 2., 0., 0., 4., 0., 0., 9., 0., 0., 20.],
@@ -81,6 +84,7 @@ fn sam3d_objects_sparse_attention_masks_padding_and_isolates_batches() -> Result
 }
 #[test]
 fn sam3d_objects_sparse_group_norm_spans_voxels_and_channels() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = WeightMap::new();
     weights.insert("norm.weight".into(), mx::ones(&[4], mx::dtype::FLOAT32));
     weights.insert("norm.bias".into(), mx::zeros(&[4], mx::dtype::FLOAT32));

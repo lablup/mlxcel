@@ -121,6 +121,8 @@ pub mod paged_batch_decode;
 /// kernels (issue #898).
 pub mod paged_csr;
 mod paged_detach;
+/// Per-layer paged KV geometry for the startup memory plan (issue #3664).
+mod paged_geometry;
 #[cfg(test)]
 #[path = "cache/paged_pool_tests.rs"]
 mod paged_pool_tests;
@@ -168,12 +170,14 @@ pub use paged::{
     GatheredKv, POOL_SLAB_BLOCKS, PagedBlockId, PagedBlockPool, PagedCacheStats, PagedKvLayout,
     PagedLayerState, PagedSequenceState, REWIND_RESERVE_BLOCKS,
 };
+pub use paged::{PagedKvDtype, PagedKvScale, validate_paged_kv_scales};
 pub use paged_batch_decode::{
     PagedBatchDecodeStats, paged_batch_decode_attention, paged_batch_decode_stats,
     paged_single_decode_attention,
 };
 pub use paged_csr::{PagedCsrView, build_paged_csr_view};
 pub use paged_detach::DetachedPagedCacheSet;
+pub use paged_geometry::{PagedLayerGeometry, PagedLayerKind, paged_layer_bytes_per_token};
 pub use paged_sliding::PagedSlidingKVCache;
 pub use ring::RingSlidingKVCache;
 pub use snapshot_parts::{
@@ -319,6 +323,39 @@ pub enum KVCacheMode {
     /// `MLXCEL_TURBO4_DELEGATED_FP16_FAST_PATH=1` keeps an FP16 V working set
     /// for native-SDPA decode while still maintaining packed sidecars.
     Turbo4Delegated,
+    /// FP8 E4M3 storage in the server's paged KV block pool (issue #3666).
+    ///
+    /// The pool stores K and V as `uint8` E4M3 bytes with a per-layer scalar
+    /// scale (1.0 unless the checkpoint ships `k_scale` / `v_scale`), the
+    /// fused paged decode kernel converts them as it loads them, and the
+    /// gather path dequantizes to the compute dtype before SDPA. CUDA sm_89 or
+    /// newer only: the server refuses the explicit flag elsewhere.
+    ///
+    /// This is a property of the pool, not of a per-sequence dense cache.
+    /// Dense [`KVCache`] instances never store FP8: the scheduler keeps them
+    /// on [`Self::Fp16`] and hands the FP8 choice to the pool
+    /// ([`Self::dense_storage_mode`]), so a layer outside the pool (a dense
+    /// ring cache, the CLI) keeps f16 storage.
+    Fp8E4m3,
+}
+
+impl KVCacheMode {
+    /// The mode a per-sequence dense cache stores under this mode: every mode
+    /// except [`Self::Fp8E4m3`] is its own dense mode, and FP8, which only the
+    /// paged pool stores, keeps dense caches at [`Self::Fp16`].
+    #[must_use]
+    pub const fn dense_storage_mode(self) -> Self {
+        match self {
+            Self::Fp8E4m3 => Self::Fp16,
+            other => other,
+        }
+    }
+
+    /// Whether this mode stores the paged pool's K/V as FP8 E4M3.
+    #[must_use]
+    pub const fn is_paged_fp8(self) -> bool {
+        matches!(self, Self::Fp8E4m3)
+    }
 }
 
 impl std::str::FromStr for KVCacheMode {
@@ -348,12 +385,16 @@ impl std::str::FromStr for KVCacheMode {
             // V=Turbo4 contract as Turbo4Asym but uses the delegated KVCache
             // architecture for decode speed at long context.
             "turbo4-delegated" | "fp16+turbo4-delegated" => Ok(Self::Turbo4Delegated),
+            // FP8 E4M3 paged pool storage (issue #3666). `fp8` matches vLLM's
+            // `--kv-cache-dtype fp8`, which also means E4M3.
+            "fp8" | "fp8_e4m3" | "fp8-e4m3" => Ok(Self::Fp8E4m3),
             other => Err(format!(
                 "unknown kv-cache-mode \"{other}\"; expected one of \
                  \"fp16\", \"int8\", \"fp16+turbo4\" (alias \"turbo4-asym\"), \
                  \"turbo4\" (alias \"turbo4-sym\"), \
                  \"turbo4-delegated\" (alias \"fp16+turbo4-delegated\"), \
-                 \"fp16+turbo3\" (aliases \"turbo3-asym\" / \"turbo3\")"
+                 \"fp16+turbo3\" (aliases \"turbo3-asym\" / \"turbo3\"), \
+                 \"fp8\" (alias \"fp8_e4m3\", CUDA paged pool only)"
             )),
         }
     }
@@ -368,6 +409,7 @@ impl std::fmt::Display for KVCacheMode {
             Self::Turbo4 => f.write_str("turbo4"),
             Self::Turbo4Delegated => f.write_str("turbo4-delegated"),
             Self::Turbo3Asym => f.write_str("fp16+turbo3"),
+            Self::Fp8E4m3 => f.write_str("fp8_e4m3"),
         }
     }
 }
@@ -430,6 +472,37 @@ fn quantize_per_token(x: &MlxArray) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>
 fn dequantize(x_int8: &MlxArray, scale: &MlxArray) -> UniquePtr<MlxArray> {
     let x_fp16 = ffi::astype(x_int8, dtype::FLOAT16);
     ffi::multiply(&x_fp16, scale)
+}
+
+/// Replace the last `n_new` positions of a gathered FP8 window with the K/V
+/// that were just written, at their computed precision (issue #3666). The
+/// window keeps its shape: when it is shorter than the write (a sliding layer
+/// whose window the chunk overruns) only the newest positions are kept.
+fn paged_fp8_fresh_tail(
+    gathered: paged::GatheredKv,
+    new_keys: &MlxArray,
+    new_values: &MlxArray,
+) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
+    let (k_hist, v_hist) = gathered;
+    let fresh = |hist: UniquePtr<MlxArray>, new: &MlxArray| -> UniquePtr<MlxArray> {
+        let hs = ffi::array_shape(&hist);
+        let ns = ffi::array_shape(new);
+        let (len, n_new) = (hs[2], ns[2]);
+        let keep = n_new.min(len);
+        if keep <= 0 {
+            return hist;
+        }
+        let mut tail = ffi::slice(new, &[0, 0, n_new - keep, 0], &[ns[0], ns[1], n_new, ns[3]]);
+        if ffi::array_dtype(&tail) != ffi::array_dtype(&hist) {
+            tail = ffi::astype(&tail, ffi::array_dtype(&hist));
+        }
+        if keep == len {
+            return tail;
+        }
+        let head = ffi::slice(&hist, &[0, 0, 0, 0], &[hs[0], hs[1], len - keep, hs[3]]);
+        concatenate(&head, &tail, 2)
+    };
+    (fresh(k_hist, new_keys), fresh(v_hist, new_values))
 }
 
 /// Default Turbo4Asym sign-vector seed when the caller does not supply one.
@@ -1047,7 +1120,7 @@ impl KVCache {
             KVCacheMode::Turbo4 => self.update_turbo4_sym(new_keys, new_values),
             KVCacheMode::Turbo4Delegated => self.update_turbo4_delegated(new_keys, new_values),
             KVCacheMode::Turbo3Asym => self.update_turbo3_asym(new_keys, new_values),
-            KVCacheMode::Fp16 => self.update_fp16(new_keys, new_values),
+            KVCacheMode::Fp16 | KVCacheMode::Fp8E4m3 => self.update_fp16(new_keys, new_values),
         }
     }
 
@@ -3296,7 +3369,7 @@ impl KVCache {
                     turbo::quant3::dequantize_v_turbo3(&vp_slice, &vn_slice, params);
                 (k_slice, v_dequantized)
             }
-            KVCacheMode::Fp16 => {
+            KVCacheMode::Fp16 | KVCacheMode::Fp8E4m3 => {
                 let k = self.keys.as_ref().unwrap();
                 let v = self.values.as_ref().unwrap();
                 let ks = ffi::array_shape(k);
@@ -3352,9 +3425,17 @@ impl KVCache {
             .expect("update_and_fetch_paged called without paged backing");
         let state = backing.state.borrow();
         let pool = backing.pool.borrow();
-        pool.gather_visible(&state, backing.layer_idx)
+        let gathered = pool
+            .gather_visible(&state, backing.layer_idx)
             .expect("PagedBlockPool::gather_visible failed for pool-backed cache")
-            .expect("gather_visible returned None for a pool-backed cache")
+            .expect("gather_visible returned None for a pool-backed cache");
+        if pool.is_fp8() {
+            // The tokens this call wrote are the tail of the visible window;
+            // attend them at their computed precision and only the history
+            // through the E4M3 round trip, as vLLM's prefill does (#3666).
+            return paged_fp8_fresh_tail(gathered, new_keys, new_values);
+        }
+        gathered
     }
 
     /// Pool-write half of the pool-backed cache path: append the new K/V
@@ -4688,6 +4769,7 @@ impl RotatingKVCache {
         match self.mode {
             KVCacheMode::Turbo4Asym => dtype::FLOAT16,
             KVCacheMode::Fp16
+            | KVCacheMode::Fp8E4m3
             | KVCacheMode::Int8
             | KVCacheMode::Turbo4
             | KVCacheMode::Turbo4Delegated
@@ -4726,7 +4808,9 @@ impl RotatingKVCache {
         new_values: UniquePtr<MlxArray>,
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         match self.mode {
-            KVCacheMode::Fp16 => self.update_and_fetch_fp16(new_keys, new_values),
+            KVCacheMode::Fp16 | KVCacheMode::Fp8E4m3 => {
+                self.update_and_fetch_fp16(new_keys, new_values)
+            }
             KVCacheMode::Int8 => {
                 // INT8 support for RotatingKVCache is not part of B9 / issue
                 // Fall back to FP16 storage so the path is correct, even
@@ -6901,9 +6985,17 @@ pub struct CachePool {
     /// behaviour. The scheduler sets it when decode storage is paged, so the
     /// fused decode kernels can serve a layer whose rows all live in one slab.
     paged_slab_blocks: Option<usize>,
+    /// Per-layer slab sizes from the startup memory plan (issue #3664). Wins
+    /// over [`Self::paged_slab_blocks`] when set; applied at pool creation the
+    /// same way.
+    paged_layer_slab_blocks: Option<Vec<usize>>,
     /// Full-size sliding-window retention (`--swa-full`, issue #3257)
     /// remembered across lazy pool creation.
     swa_full: bool,
+    /// Paged pool K/V storage dtype and per-layer scales (issue #3666),
+    /// remembered across lazy pool creation like the slab size.
+    paged_kv_dtype: PagedKvDtype,
+    paged_kv_scales: Option<Vec<PagedKvScale>>,
 }
 
 impl CachePool {
@@ -6917,7 +7009,10 @@ impl CachePool {
             detached: HashMap::new(),
             paged_block_budget: None,
             paged_slab_blocks: None,
+            paged_layer_slab_blocks: None,
             swa_full: false,
+            paged_kv_dtype: PagedKvDtype::Native,
+            paged_kv_scales: None,
         }
     }
 
@@ -7544,6 +7639,57 @@ impl CachePool {
         self.paged_slab_blocks
     }
 
+    /// Set each layer's paged slab size from the startup memory plan (issue
+    /// #3664). Stored like [`Self::set_paged_slab_blocks`] and applied when
+    /// the pool is born; on a live pool it is forwarded to
+    /// [`PagedBlockPool::set_layer_slab_blocks`], which rejects it once storage
+    /// exists. `None` falls back to the uniform value.
+    pub fn set_paged_layer_slab_blocks(
+        &mut self,
+        per_layer: Option<Vec<usize>>,
+    ) -> Result<(), String> {
+        let result = match (self.paged_pool.as_ref(), per_layer.as_deref()) {
+            (Some(pool), Some(blocks)) => pool.borrow_mut().set_layer_slab_blocks(blocks),
+            _ => Ok(()),
+        };
+        self.paged_layer_slab_blocks = per_layer;
+        result
+    }
+
+    /// Set the paged pool's K/V storage dtype and per-layer scales (issue
+    /// #3666). Stored like [`Self::set_paged_slab_blocks`] and applied when
+    /// the pool is born; on a live pool it is forwarded to
+    /// [`PagedBlockPool::set_kv_dtype`], which rejects a change once storage
+    /// exists.
+    pub fn set_paged_kv_dtype(
+        &mut self,
+        kv_dtype: PagedKvDtype,
+        scales: Option<Vec<PagedKvScale>>,
+    ) -> Result<(), String> {
+        // Reject bad scale values now, not at the first allocation; the length
+        // is checked against the pool layout when the pool is built.
+        if let Some(values) = scales.as_deref() {
+            validate_paged_kv_scales(values, values.len())?;
+        }
+        let result = match self.paged_pool.as_ref() {
+            Some(pool) => pool.borrow_mut().set_kv_dtype(kv_dtype, scales.as_deref()),
+            None => Ok(()),
+        };
+        self.paged_kv_dtype = kv_dtype;
+        self.paged_kv_scales = scales;
+        result
+    }
+
+    /// The configured paged pool K/V storage dtype.
+    pub fn paged_kv_dtype(&self) -> PagedKvDtype {
+        self.paged_kv_dtype
+    }
+
+    /// The planned per-layer slab sizes, if a plan installed them.
+    pub fn paged_layer_slab_blocks(&self) -> Option<&[usize]> {
+        self.paged_layer_slab_blocks.as_deref()
+    }
+
     /// Blocks still **acquirable** before the paged budget is hit, counted
     /// per layer (see [`PagedBlockPool::free_block_budget`]), or `None` when
     /// unbounded / no paged pool. `Some(0)`
@@ -8043,9 +8189,91 @@ impl CachePool {
         if let Some(slab_blocks) = self.paged_slab_blocks {
             pool.set_slab_blocks(slab_blocks)?;
         }
+        // Per-layer sizes from the startup memory plan (issue #3664) win over
+        // the uniform value when their length matches this layout.
+        if let Some(per_layer) = self.paged_layer_slab_blocks.as_deref()
+            && per_layer.len() == layout.num_layers
+        {
+            pool.set_layer_slab_blocks(per_layer)?;
+        }
         pool.set_swa_full(self.swa_full);
+        // FP8 storage (issue #3666) applies to a float layout only: a Turbo
+        // layout keeps its own packed sidecars and float main storage.
+        if self.paged_kv_dtype != PagedKvDtype::Native && !layout.is_turbo_mode() {
+            let scales =
+                paged_fp8_scales_for_layout(self.paged_kv_scales.as_deref(), layout.num_layers);
+            pool.set_kv_dtype(self.paged_kv_dtype, scales)?;
+        }
         self.paged_pool = Some(Rc::new(RefCell::new(pool)));
         Ok(())
+    }
+}
+
+/// The checkpoint scales a freshly built FP8 pool of `num_layers` layers
+/// takes. A set sized for another layer count (the model's layers against a
+/// pool built from its layer-state kinds) cannot be mapped layer by layer, so
+/// the pool falls back to 1.0 and says so once (issue #3666).
+fn paged_fp8_scales_for_layout(
+    scales: Option<&[PagedKvScale]>,
+    num_layers: usize,
+) -> Option<&[PagedKvScale]> {
+    let scales = scales?;
+    if scales.len() == num_layers {
+        return Some(scales);
+    }
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        tracing::warn!(
+            scales = scales.len(),
+            pool_layers = num_layers,
+            "fp8_e4m3 checkpoint KV scales do not match the paged pool's layer count; \
+             every layer falls back to scale 1.0"
+        );
+    });
+    None
+}
+
+#[cfg(test)]
+mod paged_fp8_scale_layout_tests {
+    use super::*;
+
+    #[test]
+    fn scales_of_another_layer_count_fall_back_to_unit() {
+        let scales = vec![PagedKvScale { k: 2.0, v: 0.5 }; 3];
+        assert_eq!(
+            paged_fp8_scales_for_layout(Some(&scales), 3).map(<[_]>::len),
+            Some(3)
+        );
+        assert!(paged_fp8_scales_for_layout(Some(&scales), 4).is_none());
+        assert!(paged_fp8_scales_for_layout(None, 4).is_none());
+    }
+
+    #[test]
+    fn pool_built_with_mismatched_scales_is_fp8_at_unit_scale() {
+        let mut pool = CachePool::new(1);
+        pool.set_paged_kv_dtype(
+            PagedKvDtype::Fp8E4m3,
+            Some(vec![PagedKvScale { k: 2.0, v: 0.5 }; 3]),
+        )
+        .unwrap();
+        let layout = PagedKvLayout::uniform(4, 32, 32).unwrap();
+        pool.ensure_paged_pool(&layout).unwrap();
+        let built = pool.paged_pool.as_ref().unwrap().borrow();
+        assert!(built.is_fp8());
+        assert_eq!(built.kv_scale(0), PagedKvScale::default());
+        assert_eq!(built.kv_scale(3), PagedKvScale::default());
+    }
+
+    #[test]
+    fn bad_scale_values_are_refused_before_any_pool_exists() {
+        let mut pool = CachePool::new(1);
+        let err = pool
+            .set_paged_kv_dtype(
+                PagedKvDtype::Fp8E4m3,
+                Some(vec![PagedKvScale { k: 0.0, v: 1.0 }]),
+            )
+            .unwrap_err();
+        assert!(err.contains("finite and positive"), "{err}");
     }
 }
 

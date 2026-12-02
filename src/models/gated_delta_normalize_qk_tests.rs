@@ -81,6 +81,7 @@ fn normalize_qk_rms_eps_is_l2norm_eps_over_head_dim() {
 /// error and the old flat-eps call does not.
 #[test]
 fn normalize_qk_matches_reference_l2norm_on_small_norm_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let rows = 4usize;
     let shape = [1, 2, 2, HEAD_DIM as i32];
     let q_data = filler(rows * HEAD_DIM, 7, 1e-5);
@@ -116,6 +117,7 @@ fn normalize_qk_matches_reference_l2norm_on_small_norm_rows() {
 /// where they were. This is why most tokens are unaffected.
 #[test]
 fn normalize_qk_matches_flat_eps_on_ordinary_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let shape = [1, 1, 2, HEAD_DIM as i32];
     let q_data = filler(2 * HEAD_DIM, 3, 1.0);
     let k_data = filler(2 * HEAD_DIM, 5, 1.0);

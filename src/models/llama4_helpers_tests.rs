@@ -34,6 +34,7 @@ fn scalar_at(mask: &mlxcel_core::MlxArray, row: i32, col: i32) -> f32 {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn chunked_attention_mask_blocks_other_chunks_and_future_tokens() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard().lock().unwrap();
     let mask = create_chunked_attention_mask(3, 0, 0, 2);
 
@@ -185,29 +186,34 @@ fn assert_maskless_matches_dense(history: i32, len: i32, dtype: i32, tol: f32) {
 
 #[test]
 fn chunked_prefill_at_offset_zero_inside_one_chunk_matches_dense_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_maskless_matches_dense(0, 6, mlxcel_core::dtype::FLOAT32, 1e-5);
 }
 
 #[test]
 fn chunked_prefill_at_offset_zero_across_chunks_matches_dense_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 20 tokens over chunks [0, 8), [8, 16), [16, 20).
     assert_maskless_matches_dense(0, 20, mlxcel_core::dtype::FLOAT32, 1e-5);
 }
 
 #[test]
 fn chunked_prefill_starting_mid_chunk_matches_dense_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Queries 3..7 attend to the cached keys 0..3 of their own chunk.
     assert_maskless_matches_dense(3, 4, mlxcel_core::dtype::FLOAT32, 1e-5);
 }
 
 #[test]
 fn chunked_prefill_starting_mid_chunk_and_crossing_a_boundary_matches_dense_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Queries 5..14: 5..8 see cached 0..5; 8..14 see only chunk 1.
     assert_maskless_matches_dense(5, 9, mlxcel_core::dtype::FLOAT32, 1e-5);
 }
 
 #[test]
 fn chunked_prefill_behind_a_trimmed_front_matches_dense_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 20 cached tokens trim to start_position 12, so the visible window
     // holds keys of chunk 1 that queries 20..27 (chunks 2 and 3) must skip.
     assert_maskless_matches_dense(20, 7, mlxcel_core::dtype::FLOAT32, 1e-5);
@@ -217,6 +223,7 @@ fn chunked_prefill_behind_a_trimmed_front_matches_dense_mask() {
 
 #[test]
 fn chunked_prefill_in_f16_matches_dense_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_maskless_matches_dense(5, 19, mlxcel_core::dtype::FLOAT16, 5e-3);
 }
 
@@ -324,6 +331,7 @@ const ROPE_TOL: f32 = 5e-3;
 
 #[test]
 fn llama4_rope_matches_traditional_llama3_reference_at_several_offsets() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard().lock().unwrap();
     let rope = crate::models::llama4_helpers::Llama4Rope::from_args(&scout_rope_args());
     let (heads, seq) = (2_usize, 3_usize);
@@ -363,6 +371,7 @@ fn llama4_rope_matches_traditional_llama3_reference_at_several_offsets() {
 
 #[test]
 fn llama4_batched_rope_matches_traditional_llama3_reference_per_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard().lock().unwrap();
     let rope = crate::models::llama4_helpers::Llama4Rope::from_args(&scout_rope_args());
     let heads = 2_usize;

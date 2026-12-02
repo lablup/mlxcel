@@ -57,6 +57,7 @@ fn fixture() -> (WeightMap, Config) {
 
 #[test]
 fn sam3d_body_backbone_preserves_weights_and_f32_input_promotion() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (w, c) = fixture();
     let model = Backbone::from_weights(&w, &c)?;
     assert_eq!(mx::array_dtype(&model.projection), mx::dtype::BFLOAT16);

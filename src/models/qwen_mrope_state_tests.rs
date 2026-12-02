@@ -256,6 +256,7 @@ fn take_for_sequence_returns_none_for_unknown_id() {
 
 #[test]
 fn batched_decode_positions_preserve_row_offsets_deltas_and_fallback() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let state = MRopeState::new();
     let image = SequenceId::from_raw(501);
     let text = SequenceId::from_raw(502);

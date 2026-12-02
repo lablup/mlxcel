@@ -21,6 +21,7 @@ use mlxcel_core::{
 
 #[test]
 fn minicpmv47_packed_embeddings_keep_pixels_and_features_fractional() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // One affine group of 64 zero nibbles dequantizes to its bias, 0.25.
     let mut weights = WeightMap::new();
     weights.insert("table.weight".into(), zeros(&[1, 8], dtype::UINT32));

@@ -82,6 +82,7 @@ fn bicubic_antialias_matrix_matches_pytorch() {
 /// direct 2-D antialiased bicubic (issue #2465).
 #[test]
 fn sam_grid_resample_matches_torch() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let side = sam_reference()["side"].as_i64().unwrap() as i32;
     let dim = sam_reference()["dim"].as_i64().unwrap() as i32;
     let table = mlxcel_core::from_slice_f32(&fixture_table(side, dim), &[side, side, dim]);
@@ -312,6 +313,7 @@ fn fixture_table(side: i32, dim: i32) -> Vec<f32> {
 
 #[test]
 fn lfm2_position_grid_matches_mlx_vlm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let reference = reference();
     let side = reference["side"].as_i64().unwrap() as i32;
     let dim = reference["dim"].as_i64().unwrap() as i32;
@@ -349,6 +351,7 @@ fn bilinear_antialias_returns_the_table_dtype() {
 
 #[test]
 fn the_two_modes_differ_off_the_learned_grid() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let table = mlxcel_core::from_slice_f32(&fixture_table(16, 4), &[16, 16, 4]);
     let bilinear = Learnable2DInterpPosEmb::from_array(mlxcel_core::copy(&table), 16, 16, 4)
         .with_resample(PosEmbResample::BilinearAntialias);

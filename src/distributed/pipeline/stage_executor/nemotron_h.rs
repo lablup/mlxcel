@@ -203,6 +203,7 @@ mod tests {
     /// returns the full forward's row (#3081).
     #[test]
     fn last_row_matches_the_full_forward_row() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         assert_last_row_matches_full(
             |filter| {
                 let model = tiny_model();

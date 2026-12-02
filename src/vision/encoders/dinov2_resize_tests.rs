@@ -15,6 +15,7 @@ fn objects_dino_default_rectangular_position_scales_round_once() {
 
 #[test]
 fn objects_dino_routes_rectangular_position_interpolation_without_changing_default() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tokens = filled(&[1, 49 * 73 + 1, 2], 0.);
     let mut model = tiny_model(518, 14, 1, 0);
     model.config.interpolate_offset = 0.1;

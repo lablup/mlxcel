@@ -446,6 +446,7 @@ mod tests {
 
     #[test]
     fn worker_round_trip_runs_mlx_op_and_replies() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let worker = AudioWorker::spawn("audio-test-roundtrip", 8, Duration::from_secs(30), || {
             Ok(TrivialEngine)
         })
@@ -467,6 +468,7 @@ mod tests {
 
     #[test]
     fn worker_surfaces_loader_failure() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let result = AudioWorker::spawn::<TrivialEngine, _>(
             "audio-test-loadfail",
             8,
@@ -482,6 +484,7 @@ mod tests {
 
     #[test]
     fn default_engine_reports_unsupported_direction() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         struct NoneEngine;
         impl AudioEngine for NoneEngine {}
 
@@ -538,6 +541,7 @@ mod tests {
     // `panic = "abort"`).
     #[test]
     fn worker_survives_engine_panic_and_keeps_serving() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let worker = AudioWorker::spawn("audio-test-panic", 8, Duration::from_secs(30), || {
             Ok(PanicEngine)
         })
@@ -580,6 +584,7 @@ mod tests {
     /// admission is rejected with `QueueFull`.
     #[test]
     fn queue_full_returns_queuefull_error() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // Engine that blocks the worker thread on the first request until the
         // test opens the gate. Only the first pulled command reaches the gate;
         // buffered commands are never pulled while the worker is blocked here.
@@ -663,6 +668,7 @@ mod tests {
     /// `Timeout` (freeing the caller's blocking thread), not `WORKER_GONE`.
     #[test]
     fn request_timeout_returns_timeout_error() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         struct SlowEngine;
         impl AudioEngine for SlowEngine {
             fn transcribe(
@@ -701,6 +707,7 @@ mod tests {
     /// so a fast request still completes.
     #[test]
     fn zero_request_timeout_falls_back_to_default() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let worker = AudioWorker::spawn("audio-test-zero-timeout", 8, Duration::ZERO, || {
             Ok(TrivialEngine)
         })

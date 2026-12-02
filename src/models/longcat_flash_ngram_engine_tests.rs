@@ -333,21 +333,25 @@ fn assert_prefill_matches_single_token_path(model_type: &str) {
 
 #[test]
 fn longcat_flash_rope_folded_prefill_matches_single_token_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_prefill_matches_single_token_path("longcat_flash");
 }
 
 #[test]
 fn longcat_flash_ngram_rope_folded_prefill_matches_single_token_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_prefill_matches_single_token_path("longcat_flash_ngram");
 }
 
 #[test]
 fn longcat_flash_incremental_logits_match_full_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_incremental_matches_full("longcat_flash");
 }
 
 #[test]
 fn longcat_flash_ngram_incremental_logits_match_full_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_incremental_matches_full("longcat_flash_ngram");
 }
 
@@ -377,11 +381,13 @@ fn assert_consecutive_runs_match_recompute(model_type: &str) {
 
 #[test]
 fn longcat_flash_consecutive_direct_engine_runs_match_recompute() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_consecutive_runs_match_recompute("longcat_flash");
 }
 
 #[test]
 fn longcat_flash_ngram_consecutive_direct_engine_runs_match_recompute() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_consecutive_runs_match_recompute("longcat_flash_ngram");
 }
 
@@ -429,6 +435,7 @@ crate::models::last_row_logits_harness::last_row_case!(longcat_flash_ngram_last_
 /// such a forward must match the single-token path.
 #[test]
 fn a_64_token_prefill_takes_the_sorted_expert_path_and_matches_decode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tokens: Vec<i32> = (0..64).map(|i| (i * 7 + 3) % VOCAB).collect();
     for model_type in ["longcat_flash", "longcat_flash_ngram"] {
         let model = tiny_model(model_type);
@@ -500,6 +507,7 @@ fn tiny_yarn_model(model_type: &str) -> LongcatFlashNgramModel {
 /// full forward with it.
 #[test]
 fn longcat_flash_ngram_yarn_block_reaches_every_attention() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let plain = tiny_model("longcat_flash_ngram");
     let yarn = tiny_yarn_model("longcat_flash_ngram");
     for layer in &plain.layers {

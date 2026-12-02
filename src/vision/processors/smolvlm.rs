@@ -356,6 +356,7 @@ mod tests {
 
     #[test]
     fn siglip_normalization_maps_white_to_one() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // White pixel: 255/255 = 1.0 -> (1.0 - 0.5) / 0.5 = 1.0.
         let proc = SmolVLMProcessor::with_defaults(4, false);
         let img = solid(4, 4, 255);
@@ -381,6 +382,7 @@ mod tests {
 
     #[test]
     fn tiles_are_row_major_with_global_last() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let proc = SmolVLMProcessor::new(2, true, 4, DEFAULT_SIGLIP_MEAN, DEFAULT_SIGLIP_STD);
         let img = quadrant_image();
         let (pixels, layouts) = proc.preprocess_with_tiles(std::slice::from_ref(&img));

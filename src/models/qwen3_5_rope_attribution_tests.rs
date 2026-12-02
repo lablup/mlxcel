@@ -69,6 +69,7 @@ fn bytes(x: &MlxArray) -> Vec<u8> {
 #[test]
 #[ignore = "needs a GPU; run on the CUDA host"]
 fn op_level_fast_rope_block_versus_decode_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (dims, base, d) = (64, 1.0e7_f32, 256);
     let mut block_total = 0usize;
     let mut rows_total = 0usize;
@@ -139,6 +140,7 @@ fn row_axis(tag: &str) -> usize {
 #[test]
 #[ignore = "needs the real Qwen 3.5 4B checkpoint, a GPU and a recorded transcript"]
 fn post_rope_capture_bisect_on_the_real_transcript() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some((mut model, _dir)) = load_text_model() else {
         return;
     };
@@ -256,6 +258,7 @@ fn post_rope_capture_bisect_on_the_real_transcript() {
 #[test]
 #[ignore = "needs a GPU; run on the CUDA host"]
 fn op_level_compiled_silu_block_versus_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let inter = 9216;
     let mut total = 0usize;
     for l in [2, 4] {
@@ -335,6 +338,7 @@ fn long_probe_draw_sees_the_verify_rope_hazard_and_passes_with_the_fix() {
 #[test]
 #[ignore = "needs the real Qwen 3.5 4B checkpoint and a CUDA GPU; timing diagnostic"]
 fn verify_block_cost_with_and_without_row_rope() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some((mut model, _dir)) = load_text_model() else {
         return;
     };

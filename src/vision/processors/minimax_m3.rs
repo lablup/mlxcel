@@ -276,6 +276,7 @@ mod tests {
 
     #[test]
     fn preprocess_emits_1176_dim_rows_and_grid_prod_patches() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let p = MiniMaxM3Processor::default();
         let img = solid_image(140, 84); // small, non-square
         let (pixel_values, grid) = p.preprocess_with_grid(&[img]);

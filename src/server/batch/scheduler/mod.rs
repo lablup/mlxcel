@@ -518,6 +518,8 @@ pub struct BatchScheduler {
     ///
     /// Defaults to [`KVCacheMode::Fp16`] (bit-exact baseline).
     kv_cache_mode: KVCacheMode,
+    /// Per-layer FP8 KV scales from the checkpoint (issue #3666).
+    paged_kv_scales: Option<Vec<mlxcel_core::cache::PagedKvScale>>,
 
     /// server-wide batch KV quantization configuration.
     ///

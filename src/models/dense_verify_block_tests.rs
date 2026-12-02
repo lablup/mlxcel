@@ -258,6 +258,7 @@ fn assert_block_matches_chain(quantized: bool) {
 
 #[test]
 fn a_verify_block_matches_the_single_token_chain_on_metal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !mlxcel_core::metal_is_available() {
         return;
     }
@@ -271,6 +272,7 @@ fn a_verify_block_matches_the_single_token_chain_on_metal() {
 /// compiled MLP and the expert kernels).
 #[test]
 fn without_the_scope_a_block_differs_from_the_chain_on_metal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !mlxcel_core::metal_is_available() {
         return;
     }

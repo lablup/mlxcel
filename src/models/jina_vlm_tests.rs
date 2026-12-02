@@ -458,6 +458,7 @@ fn row(logits: &MlxArray, position: i32, width: i32) -> Vec<f32> {
 
 #[test]
 fn the_extension_table_is_addressable_past_the_base_vocabulary() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_config();
     let weights = tiny_text_weights(&config, "language_model");
     let model =
@@ -479,6 +480,7 @@ fn the_extension_table_is_addressable_past_the_base_vocabulary() {
 
 #[test]
 fn incremental_decode_matches_a_single_full_sequence_pass() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Catches a wrong RoPE offset or a QK-norm applied on the wrong axis: both
     // leave prefill self-consistent while breaking the cached decode step.
     let config = tiny_config();
@@ -511,6 +513,7 @@ fn incremental_decode_matches_a_single_full_sequence_pass() {
 
 #[test]
 fn precomputed_embeddings_take_the_place_of_the_token_lookup() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The VLM merge path feeds `forward_with_embeddings`; if the decoder ever
     // re-embedded `input_ids` instead, the image features would be dropped and
     // generation would still look fluent.

@@ -507,6 +507,7 @@ mod tests {
     /// the padded case (40 is not a multiple of 14, so it pads to 42 and crops).
     #[test]
     fn window_partition_round_trip() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let (h, w, c) = (40i32, 40i32, 2i32);
         let n = (h * w * c) as usize;
         let v: Vec<f32> = (0..n).map(|i| i as f32).collect();
@@ -545,6 +546,7 @@ mod tests {
     /// q/k sizes with no interpolation, indexes `rel_pos[i - j + (S-1)]`.
     #[test]
     fn get_rel_pos_shape_and_index() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let (s, dim) = (14i32, 3i32);
         let len = 2 * s - 1; // 27
         let v: Vec<f32> = (0..(len * dim)).map(|i| i as f32).collect();
@@ -566,6 +568,7 @@ mod tests {
     /// old `i * scale` sampling gives 5/3, 0 and 10/3 at the same cells.
     #[test]
     fn get_rel_pos_uses_half_pixel_centers() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let rp = mlxcel_core::from_slice_f32(&[0.0, 1.0, 2.0, 3.0, 4.0], &[5, 1]);
         let r = get_rel_pos(2, 2, &rp);
         assert_eq!(mlxcel_core::array_shape(&r), vec![2, 2, 1]);

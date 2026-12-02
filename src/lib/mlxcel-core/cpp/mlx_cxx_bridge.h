@@ -158,6 +158,12 @@ rust::String gpu_architecture(int32_t index);
 // and falls back to this.
 size_t gpu_total_memory(int32_t index);
 
+// Live free device memory in bytes from `device_info()["free_memory"]`, read
+// fresh on every call (issue #3664), or 0 when the backend does not publish it
+// (Metal, CPU-only) or the read fails. On a unified-memory CUDA device (GB10)
+// the driver reports free system RAM here.
+size_t gpu_free_memory(int32_t index);
+
 // New stream pinned to GPU `index` (0-based). `index` must be in
 // `[0, gpu_device_count())`; the Rust wrapper validates this before
 // calling, so an out-of-range index here is undefined per MLX.
@@ -398,6 +404,8 @@ std::unique_ptr<MlxArray> diagonal(const MlxArray& a, int32_t offset, int32_t ax
 
 // Type conversion.
 std::unique_ptr<MlxArray> astype(const MlxArray& a, int32_t dtype);
+std::unique_ptr<MlxArray> to_fp8(const MlxArray& a);
+std::unique_ptr<MlxArray> from_fp8(const MlxArray& a, int32_t dtype);
 
 // Copy.
 std::unique_ptr<MlxArray> copy(const MlxArray& a);
@@ -1175,6 +1183,28 @@ std::unique_ptr<MlxArray> fast_rope_with_freqs(
     bool traditional,
     float scale,
     int32_t offset,
+    const MlxArray& freqs
+);
+
+// RoPE with one position offset per batch row (issue #3665): MLX's
+// array-offset `fast::rope` overload, `offsets` an int32 `[B]` array matching
+// `x`'s leading axis. One launch rotates the whole batch.
+std::unique_ptr<MlxArray> fast_rope_offsets(
+    const MlxArray& x,
+    int32_t dims,
+    bool traditional,
+    float base,
+    float scale,
+    const MlxArray& offsets
+);
+
+// `fast_rope_offsets` against a frequency table (no base).
+std::unique_ptr<MlxArray> fast_rope_offsets_with_freqs(
+    const MlxArray& x,
+    int32_t dims,
+    bool traditional,
+    float scale,
+    const MlxArray& offsets,
     const MlxArray& freqs
 );
 
@@ -3027,6 +3057,15 @@ std::unique_ptr<MlxArray> inplace_slice_write(
     const MlxArray& dst,
     const MlxArray& rows,
     rust::Slice<const int32_t> start);
+
+// Wraps `mlxcel::turbo::inplace_scatter_rows` (#3665): `dst` with row
+// `pairs[j, 0]` of `src` written at row `pairs[j, 1]` for every `j`, sharing
+// `dst`'s buffer. See `src/lib/mlxcelverse/kernels/kv_inplace_scatter.h`.
+bool inplace_scatter_rows_available();
+std::unique_ptr<MlxArray> inplace_scatter_rows(
+    const MlxArray& dst,
+    const MlxArray& src,
+    const MlxArray& pairs);
 
 // Opaque holder for weights loaded via MLX's native load_safetensors().
 // Arrays are lazy — MLX manages the mmap internally, no eager copy needed.

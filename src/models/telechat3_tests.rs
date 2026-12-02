@@ -133,6 +133,7 @@ fn the_telechat3_yarn_rope_type_actually_builds_a_yarn_table() {
 
 #[test]
 fn the_vendor_prefix_is_an_alias_and_not_a_different_algorithm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Upstream dispatches "yarn", "deepseek_yarn" and "telechat3-yarn" onto the
     // same YarnRoPE. Same numbers under a plain "yarn" spelling must therefore
     // produce a bit-identical table.
@@ -154,6 +155,7 @@ fn the_vendor_prefix_is_an_alias_and_not_a_different_algorithm() {
 
 #[test]
 fn the_rope_base_comes_from_the_config_not_the_readers_default() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // TeleChat3 keeps `rope_theta` at the top level while the shared reader
     // looks for it inside the scaling block and defaults to 500000 when it is
     // absent. Injecting the real 1000000 is what keeps the frequencies right;
@@ -291,6 +293,7 @@ fn from_weights_builds_the_stack_and_threads_yarn_into_every_layer() {
 
 #[test]
 fn forward_produces_vocab_sized_logits_and_advances_the_cache() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let weights = tiny_weights(&args);
     let model = TeleChat3Model::from_weights(&weights, &args).expect("must build");
@@ -336,6 +339,7 @@ fn native_batched_decode_matches_three_unequal_rows() {
 
 #[test]
 fn yarn_and_plain_rope_produce_different_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The end-to-end version of the RoPE guard: if the scaling were dropped
     // somewhere between config parsing and the rotation, these two models would
     // agree.

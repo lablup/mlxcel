@@ -298,6 +298,7 @@ fn sanitizer_rewrites_prefixes_and_drops_vision_and_mtp() {
 
 #[test]
 fn moe_loads_block_sparse_moe_mixtral_layout_with_separate_shared_expert() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Build a reduced block_sparse_moe with the real Mixtral naming (w1=gate,
     // w3=up, w2=down), 4 routed experts, and a separate shared_experts MLP.
     let args = tiny_args();
@@ -356,6 +357,7 @@ fn moe_loads_block_sparse_moe_mixtral_layout_with_separate_shared_expert() {
 
 #[test]
 fn indexer_uses_mqa_shapes_four_query_heads_one_key_head() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // index_q_proj -> 4 query heads x 128; index_k_proj -> a single shared head
     // of 128 (the real [512, hidden] / [128, hidden] MQA layout).
     let args = tiny_args();
@@ -452,6 +454,7 @@ fn indexer_load_rejects_zero_sparse_block_size_or_topk_blocks() {
 
 #[test]
 fn router_bias_changes_selection_not_mixture_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 1 token, 4 experts. Descending logits, so without bias the top-2 are
     // experts 0 and 1; a large bias on experts 2 and 3 flips the selection to
     // {2, 3}, but the returned mixture weights must be the UNBIASED sigmoids of
@@ -484,6 +487,7 @@ fn router_bias_changes_selection_not_mixture_weights() {
 
 #[test]
 fn partial_rope_leaves_the_non_rotary_tail_untouched() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // head_dim 128, rotary_dim 64: RoPE must rotate the first 64 dims and leave
     // dims [64, 128) exactly as they were. Shape [b=1, heads=1, seq=2, 128].
     let head_dim = 128usize;
@@ -518,6 +522,7 @@ fn partial_rope_leaves_the_non_rotary_tail_untouched() {
 
 #[test]
 fn per_head_qk_norm_normalizes_each_head_independently() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Per-head norm operates on the last axis of [b, l, heads, head_dim]. Feed
     // head 1 = 2 * head 0; RMSNorm is scale-invariant, so if the norm is truly
     // per-head both heads become equal. A wrongly-flattened norm over all 8
@@ -547,6 +552,7 @@ fn per_head_qk_norm_normalizes_each_head_independently() {
 
 #[test]
 fn block_sparse_indexer_degenerates_to_dense_when_topk_covers_all_blocks() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // token_scores [1, 1, s=8, kv_len=8], block_size 4 -> 2 blocks.
     let s = 8i32;
     let kv_len = 8i32;
@@ -635,6 +641,7 @@ fn selection_positions(
 
 #[test]
 fn the_decode_selection_names_exactly_the_blocks_the_mask_path_keeps() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // This is the load-bearing correctness check for issue #904. The page
     // table replaces the additive mask, so the two must agree on the *set* of
     // attended positions; comparing only the attention output would let a
@@ -675,6 +682,7 @@ fn the_decode_selection_names_exactly_the_blocks_the_mask_path_keeps() {
 
 #[test]
 fn the_decode_selection_honours_the_forced_initial_and_local_blocks() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let block_size = 8i32;
     let kv_len = 200i32; // 25 blocks
     let topk = 6i32;
@@ -721,6 +729,7 @@ fn the_decode_selection_shape_declines_the_regimes_that_are_not_sparse() {
 
 #[test]
 fn a_partial_final_block_contributes_only_its_live_tokens() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // kv_len 261 with 16-token blocks: 17 blocks, the last holding 5 tokens.
     // The tail must stop at 261, never at 272; a page list that ran past the
     // live window would read the next head's rows in the pool view.

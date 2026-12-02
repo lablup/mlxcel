@@ -45,6 +45,7 @@ const GRIDS: &[(i32, i32)] = &[(6, 10), (3, 5), (4, 4)];
 
 #[test]
 fn quantized_pos_embed_matches_the_dequantized_dense_table() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let q = mlxcel_core::quantize_weights(&dense_table(), GROUP, BITS);
     let packed = mlxcel_core::quantized_weights_w(&q);
     let scales = mlxcel_core::quantized_weights_scales(&q);
@@ -96,6 +97,7 @@ fn quantized_pos_embed_matches_the_dequantized_dense_table() {
 
 #[test]
 fn plain_pos_embed_lookup_is_bit_identical_to_the_row_gather() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let table = mlxcel_core::astype(&dense_table(), mlxcel_core::dtype::BFLOAT16);
     let idx = mlxcel_core::from_slice_i32(&[0, 5, 15, 3, 3, 10], &[6]);
     let gathered = mlxcel_core::take(&table, &idx, 0);

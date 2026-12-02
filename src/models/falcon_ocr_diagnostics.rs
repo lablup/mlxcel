@@ -343,6 +343,7 @@ struct Summary {
 #[test]
 #[ignore = "requires the pinned Falcon-OCR checkpoint and a ROCm device"]
 fn authentic_title_direct_and_engine_capture() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let checkpoint = PathBuf::from(std::env::var(CHECKPOINT_ENV).expect(CHECKPOINT_ENV));
     let reference = PathBuf::from(std::env::var(REFERENCE_ENV).expect(REFERENCE_ENV));
     let output = PathBuf::from(std::env::var(OUTPUT_DIR_ENV).expect(OUTPUT_DIR_ENV));

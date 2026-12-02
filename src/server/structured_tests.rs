@@ -468,6 +468,7 @@ fn packed_mask_of_an_empty_allow_set_is_all_zero() {
 
 #[test]
 fn packed_apply_matches_bias_apply() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut rng = Xorshift64::new(0x1316_0BAD_C0FF_EE01);
 
     // Widths that stress the trim, the zero-pad, and both word alignments.
@@ -552,6 +553,7 @@ fn packed_apply_matches_bias_apply() {
 
 #[test]
 fn packed_apply_handles_the_all_allowed_and_single_allowed_edges() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut rng = Xorshift64::new(0x1316_FEED_FACE_0002);
     let vocab_size_hint = 137usize; // deliberately not a word multiple
 
@@ -603,6 +605,7 @@ fn packed_apply_handles_the_all_allowed_and_single_allowed_edges() {
 
 #[test]
 fn packed_apply_handles_a_width_change_between_calls() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Nothing the expansion caches depends on the vocabulary width, so a
     // constraint reused across logits axes of different sizes must stay
     // correct. Drive several widths through one buffer to prove it.
@@ -649,6 +652,7 @@ fn packed_apply_handles_a_width_change_between_calls() {
 #[test]
 #[ignore = "microbenchmark; run explicitly with --ignored --nocapture"]
 fn bench_packed_mask_apply() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use std::time::Instant;
 
     // mlx-community/Qwen3.8-27B-4bit: 248320 lm_head rows against a

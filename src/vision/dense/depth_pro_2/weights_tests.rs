@@ -19,6 +19,7 @@ fn at(values: &[f32], shape: [usize; 4], index: [usize; 4]) -> f32 {
 
 #[test]
 fn conv2d_relayout_transposes_pytorch_kernels_once() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Conv2d(3 -> 2, 4x4): PyTorch (O, I, kh, kw) = (2, 3, 4, 4).
     let torch = arange(&[2, 3, 4, 4]);
     let torch_values = array_to_vec_f32(&torch);
@@ -44,6 +45,7 @@ fn conv2d_relayout_transposes_pytorch_kernels_once() {
 
 #[test]
 fn conv_transpose_relayout_uses_input_output_axes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // ConvTranspose2d(2 -> 2, 3x3) is stored (I, O, kh, kw) by PyTorch, and
     // its MLX weight is (O, kh, kw, I): axes (1, 2, 3, 0), not (0, 2, 3, 1).
     let torch = arange(&[2, 2, 3, 3]);
@@ -69,6 +71,7 @@ fn conv_transpose_relayout_uses_input_output_axes() {
 
 #[test]
 fn relayout_keeps_kernels_whose_layouts_coincide() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // When both layouts have the same shape upstream keeps the stored kernel,
     // because its rule compares shapes; so does this one.
     let square = arange(&[2, 2, 2, 2]);

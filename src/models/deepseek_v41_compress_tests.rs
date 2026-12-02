@@ -43,6 +43,7 @@ fn slice(seq: &MlxArray, start: i32, end: i32) -> UniquePtr<MlxArray> {
 
 #[test]
 fn chunked_prefill_matches_one_shot_prefill() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let ratio = 2;
     let (kv, gate) = full_sequence();
 
@@ -108,6 +109,7 @@ fn a_prompt_shorter_than_one_group_emits_nothing() {
 
 #[test]
 fn pooling_weights_each_row_by_its_group_softmax() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // One group of 2, both rows: gate [0, 0] -> weights [0.5, 0.5], so the
     // latent is the mean of the two rows.
     let kv = sequence(&[1.0, 3.0, 5.0, 7.0], &[1, 2, 2]);
@@ -120,6 +122,7 @@ fn pooling_weights_each_row_by_its_group_softmax() {
 
 #[test]
 fn pooling_separates_non_overlapping_groups() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Ratio 2 over 4 rows: group 0 is rows 0-1, group 1 rows 2-3.
     let kv = sequence(&[1.0, 1.0, 3.0, 3.0, 10.0, 10.0, 20.0, 20.0], &[1, 4, 2]);
     let gate = sequence(&[0.0; 8], &[1, 4, 2]);

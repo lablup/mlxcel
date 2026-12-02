@@ -322,6 +322,7 @@ fn onehot_expert_moe(num_experts: usize, top_k: usize) -> PhixtralMoe {
 
 #[test]
 fn the_router_softmaxes_the_selected_logits_not_the_full_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The substitution that looks right: softmax the whole expert row, then
     // gather. That normalizes by the sum over all 4 experts instead of over the
     // selected 2, so every routed weight is smaller and the output stays finite.
@@ -366,6 +367,7 @@ fn the_router_softmaxes_the_selected_logits_not_the_full_row() {
 
 #[test]
 fn the_expert_bias_is_gathered_per_selected_expert() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `SwitchLinear` implements no bias, so the per-expert row is gathered and
     // added in this module. Dropping it produces fluent text, so the gather is
     // pinned here: with zero weights, each expert's output is exactly its own
@@ -597,6 +599,7 @@ fn filled_weights(args: &ModelArgs) -> WeightMap {
 
 #[test]
 fn a_synthetic_model_builds_and_produces_finite_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = small_args();
     let weights = filled_weights(&args);
     let model = PhixtralModel::from_weights(&weights, &args).expect("the model builds");
@@ -647,6 +650,7 @@ fn phixtral_native_batched_decode_contract() {
 
 #[test]
 fn the_prefill_is_causal_without_being_handed_a_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Generation calls `forward` with `mask == None` and the model must build
     // its own causal mask. A fully bidirectional prefill still produces fluent
     // text, so it is checked directly: position 0 of a longer prefill must equal

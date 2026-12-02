@@ -336,6 +336,7 @@ fn red_panda(steps: u32, guidance: f32) -> ImageRequest {
 #[test]
 #[ignore = "needs models/mlx/z-image-turbo-bf16 and a GPU"]
 fn turbo_generation_and_edit_match_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(root) = checkpoint("MLXCEL_Z_IMAGE_TURBO", "z-image-turbo-bf16") else {
         return;
     };
@@ -360,6 +361,7 @@ fn turbo_generation_and_edit_match_upstream() {
 #[test]
 #[ignore = "needs models/mlx/z-image-bf16 and a GPU"]
 fn base_generation_with_cfg_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(root) = checkpoint("MLXCEL_Z_IMAGE_BASE", "z-image-bf16") else {
         return;
     };

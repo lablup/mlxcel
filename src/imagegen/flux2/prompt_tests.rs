@@ -28,6 +28,7 @@ fn bucket_selection_matches_upstream() {
 
 #[test]
 fn text_ids_are_zero_except_the_token_axis() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let ids = prepare_text_ids(2, 3);
     assert_eq!(mlxcel_core::array_shape(&ids), [2, 3, 4]);
     let flat = mlxcel_core::utils::array_to_vec_f32(&mlxcel_core::astype(

@@ -109,6 +109,7 @@ fn preprocess_returns_one_entry_per_image() {
 
 #[test]
 fn preprocess_normalizes_pixels() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let proc = NemotronHNanoOmniImageProcessor::with_defaults();
     // Pure-red 224x224 patch — channel 0 should become
     // (1.0 - mean[0]) / std[0]; channels 1/2 should be -mean[c] / std[c].
@@ -160,4 +161,95 @@ fn read_first_f32(arr: &mlxcel_core::UniquePtr<mlxcel_core::MlxArray>) -> f32 {
     let casted = mlxcel_core::astype(raw, mlxcel_core::dtype::FLOAT32);
     mlxcel_core::eval(&casted);
     mlxcel_core::item_f32(casted.as_ref().unwrap())
+}
+
+/// Resize must run the shared float32 antialiased bicubic matrix on the
+/// unrounded `[0, 255]` pixels, not PIL's u8 clipping path. This checks the
+/// result against an independent host contraction of `interp_matrix` and
+/// confirms it differs from the old CatmullRom u8 result.
+#[test]
+fn resize_is_float_antialiased_bicubic() {
+    // A trapezoidal ramp: the red channel ramps up to 255 over four pixels,
+    // holds, then ramps back down. The u8 CatmullRom path clips the bicubic
+    // ringing at 255, while the float path keeps it, so the two arms cannot
+    // agree by rounding alone.
+    let src = RgbImage::from_fn(64, 64, |x, y| {
+        let x = x as i32;
+        let red: i32 = if x < 4 {
+            x * 85
+        } else if x < 28 {
+            255
+        } else {
+            255 - (x - 28) * 85
+        };
+        image::Rgb([
+            red.clamp(0, 255) as u8,
+            (y * 4) as u8,
+            (((x + y as i32) * 2) % 256) as u8,
+        ])
+    });
+
+    let proc = NemotronHNanoOmniImageProcessor::with_defaults();
+    let out = proc.resize_float_bicubic(&src, 32, 32);
+    assert_eq!(out.len(), 32 * 32 * 3);
+
+    // Independent host contraction: height first, then width.
+    let w_h = interp_matrix(64, 32, ResampleKernel::Cubic, true);
+    let w_w = interp_matrix(64, 32, ResampleKernel::Cubic, true);
+    let mut tmp = vec![0.0f32; 32 * 64 * 3];
+    for oh in 0..32 {
+        for iw in 0..64 {
+            for c in 0..3 {
+                let mut sum = 0.0f32;
+                for ih in 0..64 {
+                    sum += w_h[oh * 64 + ih] * src.get_pixel(iw as u32, ih as u32)[c] as f32;
+                }
+                tmp[(oh * 64 + iw) * 3 + c] = sum;
+            }
+        }
+    }
+    let mut expected = vec![0.0f32; 32 * 32 * 3];
+    for oh in 0..32 {
+        for ow in 0..32 {
+            for c in 0..3 {
+                let mut sum = 0.0f32;
+                for iw in 0..64 {
+                    sum += w_w[ow * 64 + iw] * tmp[(oh * 64 + iw) * 3 + c];
+                }
+                expected[(oh * 32 + ow) * 3 + c] = sum;
+            }
+        }
+    }
+
+    let max_raw_diff = out
+        .iter()
+        .zip(&expected)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_raw_diff < 1e-4,
+        "float resize must equal the interp_matrix product, max |diff| {max_raw_diff}"
+    );
+
+    // The previous path resized the u8 image with CatmullRom, which rounds and
+    // clips before normalization.
+    let old = DynamicImage::ImageRgb8(src)
+        .resize_exact(32, 32, image::imageops::FilterType::CatmullRom)
+        .to_rgb8();
+    let mut max_normalized_diff = 0.0f32;
+    for y in 0..32 {
+        for x in 0..32 {
+            for c in 0..3 {
+                let diff =
+                    (out[(y * 32 + x) * 3 + c] - old.get_pixel(x as u32, y as u32)[c] as f32).abs()
+                        / 255.0;
+                max_normalized_diff = max_normalized_diff.max(diff);
+            }
+        }
+    }
+    assert!(
+        max_normalized_diff > 0.5 / 255.0,
+        "float antialiased resize must differ from the CatmullRom u8 result, \
+         max normalized diff {max_normalized_diff}"
+    );
 }

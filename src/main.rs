@@ -2223,6 +2223,23 @@ pub(crate) struct ServeArgs {
     )]
     kv_admission_watermark: Option<f64>,
 
+    /// Share of device memory the CUDA server plans for at startup (issue
+    /// #3664), in `(0, 1]`, named after vLLM's option. After the weights
+    /// load, the server profiles one prefill and sizes the paged KV pool from
+    /// `utilization * total - (weights + activation peak + cache limit)`,
+    /// bounded by free memory, and refuses to start when `--parallel`
+    /// sequences at the per-slot context do not fit. Read only with
+    /// `--kv-cache-budget auto`; an explicit budget wins. CUDA only: Metal and
+    /// ROCm ignore it. Defaults to 0.90. Also reads
+    /// `MLXCEL_GPU_MEMORY_UTILIZATION`.
+    #[arg(
+        long = "gpu-memory-utilization",
+        env = "MLXCEL_GPU_MEMORY_UTILIZATION",
+        value_name = "FRACTION",
+        value_parser = mlxcel::server::memory_plan::parse_gpu_memory_utilization
+    )]
+    gpu_memory_utilization: Option<f64>,
+
     /// Maximum number of responses persisted by the OpenAI
     /// `/v1/responses` store (in-memory). `0` disables persistence
     /// entirely, in which case `GET /v1/responses/:id` and
@@ -3885,6 +3902,7 @@ const FAMILY_ORDER: &[&str] = &[
     "Muse VLM",
     "Step VLM",
     "Xiaomi",
+    "LLaVA-OneVision",
     "Other VLM",
 ];
 

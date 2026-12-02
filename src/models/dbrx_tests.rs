@@ -248,6 +248,7 @@ fn a_missing_expert_projection_is_an_error_not_a_silent_skip() {
 
 #[test]
 fn forward_produces_vocab_sized_logits_and_advances_the_cache() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let weights = tiny_weights(&args);
     let model = DbrxModel::from_weights(&weights, &args).expect("must build");
@@ -317,6 +318,7 @@ fn eos_ids_reach_the_built_model() {
 
 #[test]
 fn clip_qkv_actually_clamps_the_projection() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A dropped clamp changes no shape and still produces fluent-looking output,
     // so the only way to see it is to feed the projection past the limit and
     // check the attention output changes when the limit changes.
@@ -362,6 +364,7 @@ fn clip_qkv_actually_clamps_the_projection() {
 
 #[test]
 fn the_second_norm_feeds_the_ffn_but_the_unnormalized_residual_is_added_back() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // norm-attn-norm routes `norm_2(residual)` into the FFN while adding the FFN
     // output to `residual` itself. Wiring the FFN to add back its own normalized
     // input instead is a plausible mistake that keeps every shape intact.

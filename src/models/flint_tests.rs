@@ -191,6 +191,7 @@ fn boolean_module_overrides_keep_the_top_level_parameters() {
 
 #[test]
 fn packed_views_preserve_bytes_and_bias_aliases() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::{array_dtype, array_shape, array_to_raw_bytes, astype, dtype, eval};
     for bias in [
         "expert_bias",
@@ -272,6 +273,7 @@ fn duplicate_bias_aliases_and_malformed_expert_stacks_are_load_errors() {
 /// either one out of `forward` fails the test on every backend.
 #[test]
 fn moe_block_forward_applies_the_routing_epsilon_and_fp32_accumulation() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use super::laguna::RouterScoreFunc;
     use super::laguna_layers::{MLPType, router_scores, router_select};
     use super::switch_layers::moe_weighted_sum;
@@ -331,6 +333,7 @@ fn moe_block_forward_applies_the_routing_epsilon_and_fp32_accumulation() {
 
 #[test]
 fn routing_selection_bias_and_epsilon_leave_unbiased_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use super::laguna_layers::router_select;
     use mlxcel_core::{eval, from_slice_f32, utils::array_to_vec_f32};
     // Both rows route to the same expert. Others get no tokens. Tiny
@@ -372,6 +375,7 @@ fn template_selects_glm47_without_overriding_the_operator() {
 
 #[test]
 fn chunked_prefill_and_single_token_decode_match_all_full_prefill_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::{allclose, eval, from_slice_i32, item_bool};
     let LoadedModel::Flint(wrapper) = fixture() else {
         unreachable!()
@@ -402,6 +406,7 @@ fn chunked_prefill_and_single_token_decode_match_all_full_prefill_rows() {
 /// a regression here.
 #[test]
 fn bfloat16_activations_reach_an_fp32_output_head() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::{array_dtype, astype, dtype, eval, from_slice_i32};
     let w = fixture_weights();
     let mut weights = w
@@ -437,6 +442,7 @@ fn bfloat16_activations_reach_an_fp32_output_head() {
 
 #[test]
 fn quantized_output_head_projects_fp32_activations_in_fp32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::{allclose, array_dtype, astype, dtype, eval, item_bool, matmul, transpose};
     // The activation and the affine scales the export ships are both bf16, the
     // operands the CUDA promotion table demotes an FP32 projection to.

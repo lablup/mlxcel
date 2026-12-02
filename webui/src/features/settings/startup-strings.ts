@@ -144,6 +144,7 @@ export const startupSettingStrings = [
   { key: 'settings.startup.serving_bind', en: 'Serving bind address', ko: '서빙 바인드 주소', test_id: 'settings-startup-serving-bind' },
   { key: 'settings.startup.cluster_auth', en: 'Cluster authentication', ko: '클러스터 인증', test_id: 'settings-startup-cluster-auth' },
   { key: 'settings.startup.cluster_auth.configured', en: 'Configured', ko: '설정됨', test_id: 'settings-startup-cluster-auth-configured' },
+  { key: 'settings.startup.diffusing_interval', en: 'Diffusion update interval', ko: '디퓨전 업데이트 간격', test_id: 'settings-startup-diffusing-interval' },
   { key: 'settings.startup.model_is_gemma4_family', en: 'Gemma 4 family model', ko: 'Gemma 4 계열 모델', test_id: 'settings-startup-model-is-gemma4-family' },
 ] as const;
 
@@ -191,6 +192,7 @@ export const startupValueStrings = [
   { key: 'settings.startup.kv_cache_mode.values.fp16_turbo3', en: 'FP16 keys, Turbo3 values', ko: 'K는 FP16, V는 Turbo3', test_id: 'settings-startup-kv-cache-mode-values-fp16-turbo3' },
   { key: 'settings.startup.kv_cache_mode.values.turbo4', en: 'Turbo4 keys and values', ko: 'K와 V 모두 Turbo4', test_id: 'settings-startup-kv-cache-mode-values-turbo4' },
   { key: 'settings.startup.kv_cache_mode.values.turbo4-delegated', en: 'FP16 keys, Turbo4 values, hot/cold split', ko: 'K는 FP16, V는 Turbo4(핫/콜드 분리)', test_id: 'settings-startup-kv-cache-mode-values-turbo4-delegated' },
+  { key: 'settings.startup.kv_cache_mode.values.fp8_e4m3', en: 'FP8 E4M3 paged pool (CUDA)', ko: '페이지드 풀 FP8 E4M3(CUDA)', test_id: 'settings-startup-kv-cache-mode-values-fp8-e4m3' },
   { key: 'settings.startup.batch_kv_quant.scheme.values.uniform', en: 'Uniform (affine)', ko: '균일(아핀)', test_id: 'settings-startup-batch-kv-quant-scheme-values-uniform' },
   { key: 'settings.startup.batch_kv_quant.scheme.values.turboquant', en: 'TurboQuant', ko: 'TurboQuant', test_id: 'settings-startup-batch-kv-quant-scheme-values-turboquant' },
   { key: 'settings.startup.kv_cache_budget.values.auto', en: 'Automatic', ko: '자동', test_id: 'settings-startup-kv-cache-budget-values-auto' },

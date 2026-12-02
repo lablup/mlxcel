@@ -1408,7 +1408,7 @@ pub(crate) fn sanitize_modelopt_nvfp4_weights(
     compressed_tensors_nvfp4_to_modelopt_triplets(weights)?;
     normalize_nvfp4_keys(weights);
     repack_nvfp4_weights_to_quantized(weights, config)?;
-    crate::models::modelopt_mixed_precision::repack_mixed_precision_mxfp8_layers(weights, config)?;
+    crate::models::modelopt_mixed_precision::repack_mixed_precision_layers(weights, config)?;
     if let Some(mode) = dense_attention_quant_mode() {
         requantize_dense_attention(weights, mode);
     }
@@ -1665,8 +1665,9 @@ fn compressed_tensors_nvfp4_as_modelopt(quantization_config: &Value) -> Option<V
 /// also reads (`{"producer": {"name": "modelopt"}, "quantization":
 /// {"quant_algo": "NVFP4", "group_size": 16}}`). The second shape is rewritten
 /// into the first so [`crate::models::gemma4::is_modelopt_nvfp4`] stays the one
-/// detector. A compressed-tensors `nvfp4-pack-quantized` declaration in
-/// `config.json` is rewritten the same way
+/// detector, with its `quantized_layers` map carried through when the export is
+/// a `MIXED_PRECISION` one. A compressed-tensors `nvfp4-pack-quantized`
+/// declaration in `config.json` is rewritten the same way
 /// ([`compressed_tensors_nvfp4_as_modelopt`]): it is the same weight format
 /// under other tensor names.
 fn modelopt_quantization_config(
@@ -1706,13 +1707,21 @@ fn modelopt_quantization_config(
         .get("group_size")
         .and_then(Value::as_i64)
         .unwrap_or(16);
-    Some(serde_json::json!({
+    let mut declaration = serde_json::json!({
         "quant_method": "modelopt",
         "quant_algo": settings.get("quant_algo").cloned().unwrap_or(Value::Null),
         "config_groups": {
             "group_0": {"weights": {"num_bits": 4, "type": "float", "group_size": group_size}}
         },
-    }))
+    });
+    // ModelOpt writes the per-layer formats of a `MIXED_PRECISION` export only
+    // here. Carry the map through so the mixed-precision detector and the
+    // FP8/MXFP8 pre-pass see the same declaration the file does; without it, a
+    // mixed checkpoint reads as a plain NVFP4 one and repacks nothing.
+    if let Some(layers) = settings.get("quantized_layers") {
+        declaration["quantized_layers"] = layers.clone();
+    }
+    Some(declaration)
 }
 
 /// Whether a non-Gemma text checkpoint is a ModelOpt NVFP4 export, or a
@@ -3665,6 +3674,7 @@ mod tests {
 
     #[test]
     fn conversion_route_converts_a_modelopt_triplet_to_affine() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let prefix = "model.layers.0.mlp.up_proj";
         let mut weights = modelopt_triplet(prefix, &[1.0], true);
         repack_nvfp4_weights_with_route(&mut weights, None, &conversion_route()).unwrap();
@@ -3685,6 +3695,7 @@ mod tests {
 
     #[test]
     fn conversion_route_fails_the_load_for_an_unconvertible_layer() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let prefix = "model.layers.1.mlp.down_proj";
         let mut bad_scale2 = modelopt_triplet(prefix, &[1.0, 1.0], true);
         let err = repack_nvfp4_weights_with_route(&mut bad_scale2, None, &conversion_route())
@@ -3996,6 +4007,7 @@ mod tests {
     /// block-scale plus one FP4 rounding step. Documents that tolerance.
     #[test]
     fn nvfp4_direct_transcode_is_exact_and_bounds_dense_drift() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let out_dim = 2usize;
         let in_dim = 16usize; // one group_size=16 block per row
         let packed_dim = in_dim / 2; // 8 U8 bytes per row

@@ -16,6 +16,7 @@ use super::*;
 
 #[test]
 fn full_head_verify_rows_are_byte_equal_to_decode_queries() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     const HISTORY: i32 = 257;
     const WIDTH: i32 = 4;
     const DIM: i32 = 512;
@@ -48,6 +49,7 @@ fn full_head_verify_rows_are_byte_equal_to_decode_queries() {
 
 #[test]
 fn query_rows_preserve_tree_sibling_and_batch_padding_masks() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     const WIDTH: i32 = 4;
     const HISTORY: i32 = 3;
     const TOTAL: i32 = HISTORY + WIDTH;
@@ -107,6 +109,7 @@ fn exact_query_rows_are_limited_to_a_single_linear_unpadded_stream() {
 
 #[test]
 fn buffered_ring_attention_matches_decode_after_wrap_and_partial_accept() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     const WINDOW: i32 = 32;
     const WIDTH: i32 = 4;
     const DIM: i32 = 256;
@@ -167,6 +170,7 @@ fn buffered_ring_attention_matches_decode_after_wrap_and_partial_accept() {
 /// Use the real 1024-token window as well as the checkpoint's head geometry.
 #[test]
 fn gemma4_12b_sliding_verify_rows_match_decode_byte_for_byte() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     const WINDOW: i32 = 1024;
     const WIDTH: i32 = 4;
     const DIM: i32 = 256;

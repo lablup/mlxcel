@@ -3281,6 +3281,7 @@ mod xla_canonical_diagnostics {
     #[test]
     #[ignore = "requires pinned Gemma3n E2B checkpoint plus MLX and IREE CUDA"]
     fn pinned_e2b_real_projection_qmv_probe() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model_dir_env = std::env::var_os("GEMMA3N_MODEL_DIR").expect("set GEMMA3N_MODEL_DIR");
         let model_dir = Path::new(&model_dir_env);
         assert_eq!(sha256(&model_dir.join("model.safetensors")), MODEL_SHA256);
@@ -4058,6 +4059,7 @@ mod xla_canonical_diagnostics {
     /// cannot absorb it.
     #[test]
     fn weight_carrier_matches_mlx_and_rejects_broken_reference() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let n = 4usize;
         let k = 256usize;
         let group_size = 64usize;
@@ -4172,6 +4174,7 @@ mod xla_canonical_diagnostics {
     #[test]
     #[ignore = "requires pinned Gemma3n E2B checkpoint plus MLX and IREE CUDA"]
     fn pinned_e2b_all_layer_altup_plane_trace() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model_dir_env = std::env::var_os("GEMMA3N_MODEL_DIR").expect("set GEMMA3N_MODEL_DIR");
         let model_dir = Path::new(&model_dir_env);
         assert_eq!(sha256(&model_dir.join("config.json")), CONFIG_SHA256);
@@ -4358,6 +4361,7 @@ mod xla_canonical_diagnostics {
     #[test]
     #[ignore = "requires pinned Gemma3n E2B checkpoint plus MLX and IREE CUDA"]
     fn pinned_e2b_layer10_dense_mlp_actual_input_bisect() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         const TARGET_LAYER: usize = 10;
 
         let model_dir_env = std::env::var_os("GEMMA3N_MODEL_DIR").expect("set GEMMA3N_MODEL_DIR");
@@ -4537,6 +4541,7 @@ mod xla_canonical_diagnostics {
     #[test]
     #[ignore = "requires pinned Gemma3n E2B checkpoint plus MLX and IREE CUDA"]
     fn pinned_e2b_layer3_ple_actual_input_bisect() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         const TARGET_LAYER: usize = 3;
 
         let model_dir_env = std::env::var_os("GEMMA3N_MODEL_DIR").expect("set GEMMA3N_MODEL_DIR");
@@ -4994,6 +4999,7 @@ mod xla_canonical_diagnostics {
     #[test]
     #[ignore = "requires pinned Gemma3n E2B checkpoint plus MLX and IREE CUDA"]
     fn pinned_e2b_layer0_prefix_decode_attention_bisect() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model_dir_env = std::env::var_os("GEMMA3N_MODEL_DIR").expect("set GEMMA3N_MODEL_DIR");
         let model_dir = Path::new(&model_dir_env);
         assert_eq!(sha256(&model_dir.join("config.json")), CONFIG_SHA256);
@@ -5490,6 +5496,7 @@ mod xla_canonical_diagnostics {
     #[test]
     #[ignore = "requires MLX CUDA plus pinned IREE compiler/runtime"]
     fn synthetic_d256_production_sdpa_matches_mlx_vector_boundaries() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         const HEAD_DIM: usize = 256;
         const QUERY_HEADS: usize = 8;
         const KV_HEADS: usize = 2;
@@ -5678,6 +5685,7 @@ mod xla_canonical_diagnostics {
     #[test]
     #[ignore = "requires pinned Gemma3n E2B checkpoint plus MLX and IREE CUDA"]
     fn pinned_e2b_one_row_prefix_decode_matches_mlx() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model_dir_env = std::env::var_os("GEMMA3N_MODEL_DIR").expect("set GEMMA3N_MODEL_DIR");
         let model_dir = Path::new(&model_dir_env);
         let readme = std::fs::read_to_string(model_dir.join("README.md")).unwrap();
@@ -5769,6 +5777,7 @@ mod xla_canonical_diagnostics {
     #[test]
     #[ignore = "requires pinned Gemma3n E2B checkpoint plus MLX and IREE CUDA"]
     fn pinned_e2b_intermediates_prefill_decode_and_greedy_match() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model_dir_env = std::env::var_os("GEMMA3N_MODEL_DIR").expect("set GEMMA3N_MODEL_DIR");
         let model_dir = Path::new(&model_dir_env);
         let readme = std::fs::read_to_string(model_dir.join("README.md")).unwrap();
@@ -6239,6 +6248,7 @@ mod audio_embedder_tests {
 
     #[test]
     fn hard_audio_vocabulary_replaces_only_tokens_at_or_above_offset() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let config = crate::audio::gemma3n::Gemma3nAudioConfig {
             vocab_size: 2,
             vocab_offset: 100,

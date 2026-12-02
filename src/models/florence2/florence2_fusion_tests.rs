@@ -240,6 +240,7 @@ fn pixels() -> UniquePtr<MlxArray> {
 /// are distinguishable by value.
 #[test]
 fn learned_position_embedding_puts_column_first_then_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut map = WeightMap::new();
     // row[y] = 100 + y in every channel, column[x] = x in every channel.
     let rows: Vec<f32> = (0..MAX_POS_EMBEDDINGS)
@@ -332,6 +333,7 @@ fn learned_position_embedding_rejects_width_mismatch() {
 /// is wrong and this pins it.
 #[test]
 fn cosine_temporal_embedding_row_zero_is_interleaved_zero_one() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let embed = PositionalEmbeddingCosine1D::from_weights(
         &WeightMap::new(),
         "missing",
@@ -362,6 +364,7 @@ fn cosine_temporal_embedding_row_zero_is_interleaved_zero_one() {
 /// checkpoint ships it and the checkpoint copy must win over recomputation.
 #[test]
 fn cosine_temporal_embedding_prefers_checkpoint_table() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut map = WeightMap::new();
     let data: Vec<f32> = (0..MAX_TEMPORAL * IMAGE_DIM).map(|i| i as f32).collect();
     put(
@@ -431,6 +434,7 @@ fn cosine_temporal_embedding_rejects_oversized_max_temporal() {
 
 #[test]
 fn additive_mask_maps_one_to_zero_and_zero_to_neg_inf() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mask = mlxcel_core::from_slice_f32(&[1.0, 1.0, 0.0, 1.0], &[1, 4]);
     let additive = additive_attention_mask(&mask, mlxcel_core::dtype::FLOAT32).unwrap();
     assert_eq!(mlxcel_core::array_shape(&additive), vec![1, 1, 1, 4]);
@@ -811,6 +815,7 @@ fn encode_image_pools_and_projects_to_text_width() {
 /// mlxcel follows the config rather than a default.
 #[test]
 fn image_feature_source_order_controls_layout() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let spatial_first = tiny_model(&["spatial_avg_pool", "temporal_avg_pool"]);
     let temporal_first = tiny_model(&["temporal_avg_pool", "spatial_avg_pool"]);
     let a = to_vec_f32(&spatial_first.encode_image(&pixels()).unwrap());
@@ -868,6 +873,7 @@ fn encode_image_rejects_unsupported_feature_source() {
 /// both halves of the fused sequence must survive byte for byte.
 #[test]
 fn merge_concatenates_image_then_prompt() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&["spatial_avg_pool", "temporal_avg_pool"]);
     let features = model.encode_image(&pixels()).unwrap();
     let prompt_ids = [3i32, 4, 5];
@@ -958,6 +964,7 @@ fn merge_rejects_incompatible_prompt_shape() {
 /// the fused embeddings with the joint mask", not a separate code path.
 #[test]
 fn encode_matches_manual_fusion_then_text_encoder() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&["spatial_avg_pool", "temporal_avg_pool"]);
     let prompt_ids = [3i32, 4, 5];
 
@@ -990,6 +997,7 @@ fn encode_matches_manual_fusion_then_text_encoder() {
 /// really changes the answer. Pin both halves.
 #[test]
 fn encoder_mask_is_identity_when_all_ones_and_load_bearing_otherwise() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&["spatial_avg_pool", "temporal_avg_pool"]);
     let prompt_ids = [3i32, 4, 5];
 

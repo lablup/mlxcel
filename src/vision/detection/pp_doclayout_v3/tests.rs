@@ -24,6 +24,7 @@ fn values(array: &mlxcel_core::MlxArray) -> Vec<f32> {
 
 #[test]
 fn mask_boxes_cover_empty_single_pixel_and_bottom_right_extent() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mask = mlxcel_core::from_slice_f32(
         &[
             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // empty
@@ -60,6 +61,7 @@ fn mask_boxes_cover_empty_single_pixel_and_bottom_right_extent() {
 
 #[test]
 fn deformable_sampling_computes_f32_and_restores_half_dtype() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let input = mlxcel_core::from_slice_f32(&[0.0, 1.0, 2.0, 3.0], &[1, 2, 2, 1]);
     let grid = mlxcel_core::from_slice_f32(&[0.0, 0.0], &[1, 1, 1, 2]);
     for dtype in [mlxcel_core::dtype::FLOAT16, mlxcel_core::dtype::BFLOAT16] {

@@ -254,6 +254,7 @@ fn text_model_builds_from_published_vlm_roots_and_uses_mixed_caches() {
 
 #[test]
 fn token_embeddings_apply_the_reference_weightless_rms_norm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = test_config();
     let weights = synthetic_weights(&config);
     let model = MuseGlimmerTextModel::from_weights(
@@ -278,6 +279,7 @@ fn token_embeddings_apply_the_reference_weightless_rms_norm() {
 
 #[test]
 fn reduced_decoder_forward_runs_and_softcaps_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = test_config();
     let weights = synthetic_weights(&config);
     let model = MuseGlimmerTextModel::from_weights(
