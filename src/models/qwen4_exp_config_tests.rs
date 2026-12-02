@@ -84,6 +84,7 @@ fn sparse_attention_switches_default_and_override_independently() {
         "sparse_prefill_fused": false,
         "num_hidden_layers": 2,
         "layer_types": ["linear_attention", "indexed_attention"],
+        "ple_layer_ids": [1],
     }))
     .unwrap();
     assert!(!config.raw.sparse_attention);
