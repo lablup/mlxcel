@@ -37,6 +37,10 @@
       ]
     },
     {
+      "name": "stall_timeout_seconds",
+      "sub_fields": []
+    },
+    {
       "name": "sleep_idle_seconds",
       "sub_fields": []
     },

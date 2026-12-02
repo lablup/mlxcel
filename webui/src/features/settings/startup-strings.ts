@@ -17,6 +17,7 @@ export const startupSettingStrings = [
   { key: 'settings.startup.api_keys.configured', en: 'Configured', ko: '설정됨', test_id: 'settings-startup-api-keys-configured' },
   { key: 'settings.startup.api_keys.count', en: 'Count', ko: '개수', test_id: 'settings-startup-api-keys-count' },
   { key: 'settings.startup.api_keys.redacted', en: 'Values hidden', ko: '값 숨김', test_id: 'settings-startup-api-keys-redacted' },
+  { key: 'settings.startup.stall_timeout_seconds', en: 'Engine stall timeout (seconds)', ko: '엔진 정지 판정 시간(초)', test_id: 'settings-startup-stall-timeout-seconds' },
   { key: 'settings.startup.sleep_idle_seconds', en: 'Idle time before sleep (seconds)', ko: '유휴 절전 대기 시간(초)', test_id: 'settings-startup-sleep-idle-seconds' },
   { key: 'settings.startup.api_prefix', en: 'API path prefix', ko: 'API 경로 접두사', test_id: 'settings-startup-api-prefix' },
   { key: 'settings.startup.sse_ping_interval', en: 'SSE ping interval (seconds)', ko: 'SSE 핑 간격(초)', test_id: 'settings-startup-sse-ping-interval' },
