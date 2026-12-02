@@ -146,3 +146,43 @@ fn a_leaf_view_with_other_strides_has_another_signature() {
     assert_eq!(signature(&square), signature(&square));
     assert_ne!(signature(&square), signature(&transposed));
 }
+
+/// A primitive that throws in the middle of the captured evaluation (here a
+/// staged view whose decode step has ended) leaves the kernels captured before
+/// it marked evaluated. The capture launches them exactly once before it
+/// reports the failure, so they hold their values.
+#[test]
+fn a_capture_that_fails_mid_step_runs_what_it_captured() {
+    let Some(buffers) = capture_ready() else {
+        return;
+    };
+    let stale = {
+        let _scope = buffers.begin_step().expect("begin step");
+        step_inputs::stage_f32(&[1.0; 4], &[4])
+    };
+    let chain = || {
+        let base = ffi::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], &[4]);
+        let half = ffi::from_slice_f32(&[0.5], &[1]);
+        let mut h = ffi::add(&base, &base);
+        for _ in 0..CHAIN {
+            h = ffi::add(&ffi::multiply(&h, &half), &base);
+        }
+        h
+    };
+    // The next step's scope retires the staged view's epoch.
+    let _next = buffers.begin_step().expect("begin step");
+    let h = chain();
+    let out = ffi::add(&h, &stale);
+    let walk = StepWalk::of(&out).expect("walk");
+    let before = launches();
+    let err = StepGraph::capture(&out, walk).expect_err("a stale staged view throws");
+    assert!(err.contains("decode step ended"), "{err}");
+    assert!(!capture_error_is_fatal(&err), "{err}");
+    assert_eq!(
+        launches(),
+        before + 1,
+        "what the capture evaluated runs exactly once"
+    );
+    let got = host_f32(&h);
+    assert_eq!(got, host_f32(&chain()), "the captured kernels did not run");
+}
