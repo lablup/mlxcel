@@ -5,7 +5,7 @@
 # Configuration
 # ============================================================================
 
-CARGO := cargo
+CARGO ?= cargo
 
 # Cargo parallelism for the ROCm targets below, as a whole flag so that
 # `ROCM_JOBS=` disables the cap.
@@ -25,7 +25,7 @@ CARGO := cargo
 # co-tenants really were the constraint. `verify-rocm-smoke` reports available
 # memory before it starts for that reason.
 ROCM_JOBS ?= -j 6
-RUSTFLAGS := RUSTFLAGS="-C target-cpu=native"
+NATIVE_RUSTFLAGS := RUSTFLAGS="-C target-cpu=native"
 WEBUI_CONTRACT_PY ?= python3
 WEBUI_BUNDLE_PY ?= python3
 WEBUI_EVIDENCE_PY ?= python3
@@ -184,14 +184,14 @@ build-server: ## Build only the server binary
 .PHONY: release
 release: ## Build in release mode (optimized; macOS adds metal,accelerate)
 	@echo "$(CYAN)Building in release mode...$(RESET)"
-	$(RUSTFLAGS) $(CARGO) build --release $(RELEASE_FEATURE_FLAG)
+	$(NATIVE_RUSTFLAGS) $(CARGO) build --release $(RELEASE_FEATURE_FLAG)
 	@echo "$(GREEN)Release build complete!$(RESET)"
 	@echo "Binaries: target/release/$(BIN_CLI), target/release/$(BIN_SERVER)"
 
 .PHONY: release-cli
 release-cli: ## Build CLI in release mode
 	@echo "$(CYAN)Building CLI in release mode...$(RESET)"
-	$(RUSTFLAGS) $(CARGO) build --release $(RELEASE_FEATURE_FLAG) --bin $(BIN_CLI)
+	$(NATIVE_RUSTFLAGS) $(CARGO) build --release $(RELEASE_FEATURE_FLAG) --bin $(BIN_CLI)
 
 .PHONY: recipes-registry
 recipes-registry: release-cli ## Rebuild the committed recipes architecture registry snapshot
@@ -211,7 +211,7 @@ recipes-registry: release-cli ## Rebuild the committed recipes architecture regi
 .PHONY: release-server
 release-server: ## Build server in release mode
 	@echo "$(CYAN)Building server in release mode...$(RESET)"
-	$(RUSTFLAGS) $(CARGO) build --release $(RELEASE_FEATURE_FLAG) --bin $(BIN_SERVER)
+	$(NATIVE_RUSTFLAGS) $(CARGO) build --release $(RELEASE_FEATURE_FLAG) --bin $(BIN_SERVER)
 
 # ----------------------------------------------------------------------------
 # Linux accelerator release targets (explicit, opt-in)
@@ -223,14 +223,14 @@ release-server: ## Build server in release mode
 .PHONY: release-cuda
 release-cuda: ## Build in release mode with CUDA (Linux/NVIDIA)
 	@echo "$(CYAN)Building in release mode with CUDA...$(RESET)"
-	$(RUSTFLAGS) $(CARGO) build --release --features cuda
+	$(NATIVE_RUSTFLAGS) $(CARGO) build --release --features cuda
 	@echo "$(GREEN)Release (CUDA) build complete!$(RESET)"
 	@echo "Binaries: target/release/$(BIN_CLI), target/release/$(BIN_SERVER)"
 
 .PHONY: release-rocm
 release-rocm: ## Build in release mode with ROCm (Linux/AMD, experimental; MLX_ROCM_ARCHITECTURES picks gfx targets)
 	@echo "$(CYAN)Building in release mode with ROCm (experimental)...$(RESET)"
-	$(RUSTFLAGS) $(CARGO) build --release --features rocm
+	$(NATIVE_RUSTFLAGS) $(CARGO) build --release --features rocm
 	@echo "$(GREEN)Release (ROCm) build complete!$(RESET)"
 	@echo "Binaries: target/release/$(BIN_CLI), target/release/$(BIN_SERVER)"
 
@@ -772,6 +772,10 @@ pre-commit: fmt clippy test ## Pre-commit checks
 # mlxcel-core that other crates inherit lints from.
 # ----------------------------------------------------------------------------
 
+.PHONY: verify-makefile-env
+verify-makefile-env: ## Check that make preserves Cargo flag environment variables
+	bash scripts/ci/makefile_env_passthrough_test.sh
+
 .PHONY: verify-fmt
 verify-fmt: ## CI-faithful: cargo fmt --all -- --check
 	@echo "$(CYAN)[verify] fmt check...$(RESET)"
@@ -1165,7 +1169,7 @@ bump-version: ## Release: set every version-tracking crate and the Helm chart to
 	@python3 scripts/ci/gen_reports_index.py
 
 .PHONY: verify
-verify: verify-versions verify-kernel-dtype-keys verify-used-by verify-env-var-docs verify-kernel-port-dispatch verify-llama-compat verify-rocm-overlay verify-cuda-runtime-dir verify-python-tooling verify-fmt verify-clippy verify-test ## Run the full CI-faithful gate locally (recommended before push)
+verify: verify-makefile-env verify-versions verify-kernel-dtype-keys verify-used-by verify-env-var-docs verify-kernel-port-dispatch verify-llama-compat verify-rocm-overlay verify-cuda-runtime-dir verify-python-tooling verify-fmt verify-clippy verify-test ## Run the full CI-faithful gate locally (recommended before push)
 	@echo "$(GREEN)[verify] OK: matches the nightly-verify GitHub Actions job$(RESET)"
 
 .PHONY: verify-clean
