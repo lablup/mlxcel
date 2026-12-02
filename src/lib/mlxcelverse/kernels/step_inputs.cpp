@@ -78,32 +78,45 @@ class State {
     if (buf->device == -1) {
       cu::allocator().move_to_device_memory(*buf, encoder);
     }
-    for (int i = 0; i < 2; ++i) {
-      check(
-          cudaHostAlloc(&staging_[i], capacity_, cudaHostAllocDefault),
-          "pinned staging allocation");
-      std::memset(staging_[i], 0, capacity_);
-      check(
-          cudaEventCreateWithFlags(&slot_event_[i], cudaEventDisableTiming),
-          "event creation");
+    try {
+      for (int i = 0; i < 2; ++i) {
+        check(
+            cudaHostAlloc(&staging_[i], capacity_, cudaHostAllocDefault),
+            "pinned staging allocation");
+        std::memset(staging_[i], 0, capacity_);
+        check(
+            cudaEventCreateWithFlags(&slot_event_[i], cudaEventDisableTiming),
+            "event creation");
+      }
+    } catch (...) {
+      // The destructor does not run for a partly constructed object: give
+      // back the pinned slots and events acquired before the failure.
+      release();
+      throw;
     }
     tail_ = capacity_;
   }
 
   ~State() {
-    for (int i = 0; i < 2; ++i) {
-      if (slot_event_[i]) {
-        cudaEventSynchronize(slot_event_[i]);
-        cudaEventDestroy(slot_event_[i]);
-      }
-      if (staging_[i]) {
-        cudaFreeHost(staging_[i]);
-      }
-    }
+    release();
   }
 
   State(const State&) = delete;
   State& operator=(const State&) = delete;
+
+  void release() noexcept {
+    for (int i = 0; i < 2; ++i) {
+      if (slot_event_[i]) {
+        cudaEventSynchronize(slot_event_[i]);
+        cudaEventDestroy(slot_event_[i]);
+        slot_event_[i] = nullptr;
+      }
+      if (staging_[i]) {
+        cudaFreeHost(staging_[i]);
+        staging_[i] = nullptr;
+      }
+    }
+  }
 
   size_t capacity_;
   mx::array base_;

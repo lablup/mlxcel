@@ -259,3 +259,24 @@ fn arrays_staged_after_an_early_evaluation_get_their_own_upload() {
     assert_eq!(host_i32(&early), [1, 2, 3]);
     assert_eq!(buffers.stats().uploads, 2);
 }
+
+/// Scopes dropped out of nesting order restore buffers that are still alive:
+/// the scope owns what it restores, so staging after the outer buffers'
+/// owner is gone reads live buffers instead of a dangling pointer.
+#[test]
+fn scopes_dropped_out_of_order_restore_live_buffers() {
+    let Some(outer) = buffers(MIN_CAPACITY_BYTES) else {
+        return;
+    };
+    let inner = buffers(MIN_CAPACITY_BYTES).expect("second buffers");
+    let outer_scope = outer.begin_step().unwrap();
+    let inner_scope = inner.begin_step().unwrap();
+    drop(outer_scope);
+    drop(outer);
+    drop(inner_scope);
+    // The inner scope restored the outer step's buffers, kept alive by it.
+    assert!(active());
+    assert_eq!(host_i32(&stage_i32(&[3, 1, 4], &[3])), [3, 1, 4]);
+    ACTIVE.with(|active| *active.borrow_mut() = None);
+    assert!(!active());
+}
