@@ -360,7 +360,12 @@ fn anthropic_api_atem_non_streaming_round_trip() {
         "msg_muse".to_string(),
         blocks,
         MODEL.to_string(),
-        Some(anthropic_stop_reason("stop", parsed.has_tool_calls(), None)),
+        Some(anthropic_stop_reason(
+            "stop",
+            parsed.has_tool_calls(),
+            None,
+            false,
+        )),
         None,
         AnthropicUsage {
             input_tokens: 28,
@@ -409,7 +414,7 @@ fn anthropic_api_atem_non_streaming_round_trip() {
         "msg_final".to_string(),
         final_blocks,
         MODEL.to_string(),
-        Some(anthropic_stop_reason("stop", false, None)),
+        Some(anthropic_stop_reason("stop", false, None, false)),
         None,
         AnthropicUsage {
             input_tokens: 45,

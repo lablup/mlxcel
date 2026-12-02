@@ -50,12 +50,20 @@ fn tools() -> Value {
 
 /// An app whose model generates `raw` one character per token.
 fn app_generating(raw: &str) -> Router {
+    scripted_app(raw, false)
+}
+
+fn scripted_app(raw: &str, at_limit: bool) -> Router {
     let (options_tx, _options_rx) = mpsc::channel();
     let (provider, handle) = ModelProvider::scripted_streaming_for_route_tests(options_tx);
     for ch in raw.chars() {
         handle.token(&ch.to_string());
     }
-    handle.finish();
+    if at_limit {
+        handle.finish_length();
+    } else {
+        handle.finish();
+    }
     let provider = Arc::new(provider);
     let batch_metrics = provider.batch_metrics().clone();
     create_app(AppState::new(
@@ -282,6 +290,77 @@ async fn assert_responses_sibling(raw: &str, first: &str, second: &str) {
             .map(|(_, e)| e["delta"].as_str().unwrap())
             .collect();
         assert_eq!(arguments, item["arguments"].as_str().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn anthropic_length_stop_has_no_matched_sequence() {
+    let mut body = json!({
+        "model": "tool-stream-test-model", "max_tokens": 8,
+        "messages": [{"role": "user", "content": "say hello"}],
+        "stop_sequences": ["END"]
+    });
+    let response: Value = serde_json::from_slice(
+        &post_bytes(scripted_app("hiEND", true), "/v1/messages", body.clone()).await,
+    )
+    .unwrap();
+    assert_eq!(response["stop_reason"], "max_tokens");
+    assert!(response["stop_sequence"].is_null());
+
+    body["stream"] = json!(true);
+    let frames = post_sse(scripted_app("hiEND", true), "/v1/messages", body).await;
+    let (_, message_delta) = frames
+        .iter()
+        .find(|(_, frame)| frame["type"] == "message_delta")
+        .unwrap();
+    assert_eq!(message_delta["delta"]["stop_reason"], "max_tokens");
+    assert!(message_delta["delta"]["stop_sequence"].is_null());
+}
+
+#[tokio::test]
+async fn anthropic_disable_parallel_tool_use_keeps_first_hermes_call() {
+    let raw = format!(
+        "{HERMES}\n{}",
+        HERMES.replace("get_weather", "get_forecast")
+    );
+    for disabled in [true, false] {
+        let mut body = json!({
+            "model": "tool-stream-test-model", "max_tokens": 256,
+            "messages": [{"role": "user", "content": "weather?"}],
+            "tool_choice": {"type": "auto", "disable_parallel_tool_use": disabled},
+            "tools": [
+                {"name": "get_weather", "input_schema": {"type": "object"}},
+                {"name": "get_forecast", "input_schema": {"type": "object"}}
+            ]
+        });
+        let expected = if disabled {
+            vec!["get_weather"]
+        } else {
+            vec!["get_weather", "get_forecast"]
+        };
+        let response: Value = serde_json::from_slice(
+            &post_bytes(app_generating(&raw), "/v1/messages", body.clone()).await,
+        )
+        .unwrap();
+        let calls: Vec<_> = response["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|block| block["type"] == "tool_use")
+            .map(|block| block["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(calls, expected);
+
+        body["stream"] = json!(true);
+        let frames = post_sse(app_generating(&raw), "/v1/messages", body).await;
+        let calls: Vec<_> = frames
+            .iter()
+            .filter(|(_, data)| data["type"] == "content_block_start")
+            .map(|(_, data)| &data["content_block"])
+            .filter(|block| block["type"] == "tool_use")
+            .map(|block| block["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(calls, expected);
     }
 }
 
