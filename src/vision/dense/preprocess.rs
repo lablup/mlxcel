@@ -326,7 +326,7 @@ fn mistral_contrastive_rgb8(image: &DynamicImage) -> RgbImage {
 /// Mistral contrastive keep-ratio preprocessing for the NHWC patch convolution.
 pub fn preprocess_mistral_contrastive(image: &DynamicImage) -> Result<UniquePtr<MlxArray>> {
     const MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
-    const STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
+    const STD: [f32; 3] = [0.26862954, 0.261_302_6, 0.275_777_1];
     let rgb = mistral_contrastive_rgb8(image);
     let (width, height) = rgb.dimensions();
     ensure!(width > 0 && height > 0, "empty Mistral contrastive image");
