@@ -29,7 +29,9 @@
 #include <cuda_runtime.h>
 #endif
 
+#include <algorithm>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <typeinfo>
@@ -162,11 +164,24 @@ class Graph {
     size_t bytes;
   };
 
+  // Where a replayed step's node gets its buffer from. A node whose output
+  // the captured step allocated owns it here (`owned`). A node whose output
+  // shares a buffer that existed before the step and was keyed by address
+  // (an in-place write into a pool slab, a staged view) names the input it
+  // shares with instead, and takes the replayed step's own input: the graph
+  // then holds no reference to that buffer.
+  struct Node {
+    std::optional<mx::array> owned;
+    size_t leaf{0};
+    mx::Strides strides;
+    mx::array::Flags flags{};
+    size_t data_size{0};
+    int64_t offset{0}; // elements of the node's item size, from the leaf
+  };
+
   mx::cu::StepGraphCapture capture_;
-  // The captured step's lazy arrays in walk order, evaluated: `adopt` hands
-  // their buffers to a replayed step's arrays, and they keep every buffer
-  // the graph writes alive.
-  std::vector<mx::array> nodes_;
+  // One entry per lazy array of the captured step, in walk order.
+  std::vector<Node> nodes_;
   // The captured step's primitives, one per entry of `nodes_` (siblings
   // share one), kept after the arrays detach from them so a later step's
   // primitives can be compared (`mismatch`).
@@ -187,7 +202,31 @@ bool available() {
   return raw == nullptr || std::string(raw) != "0";
 }
 
+namespace {
+Walk walk_impl(const std::vector<mx::array>& outputs, std::string* trace);
+} // namespace
+
 Walk walk(const std::vector<mx::array>& outputs) {
+  return walk_impl(outputs, nullptr);
+}
+
+std::string describe(const std::vector<mx::array>& outputs) {
+  std::string trace;
+  walk_impl(outputs, &trace);
+  return trace;
+}
+
+namespace {
+
+std::string shape_text(const mx::array& a) {
+  std::string s = "[";
+  for (auto d : a.shape()) {
+    s += std::to_string(d) + ",";
+  }
+  return s + "] dtype " + std::to_string(static_cast<int>(a.dtype().val()));
+}
+
+Walk walk_impl(const std::vector<mx::array>& outputs, std::string* trace) {
   Walk w;
   Hasher hasher;
   // Array id -> position in the walk, leaves included, so an input is
@@ -199,9 +238,15 @@ Walk walk(const std::vector<mx::array>& outputs) {
     ordinal.emplace(a.id(), next++);
     hasher.u64(0x1eaf);
     hasher.shape_of(a);
+    w.leaves.push_back(a);
+    w.leaf_by_content.push_back(false);
     auto* buf = buffer_of(a);
     if (!buf || !buf->data) {
       hasher.u64(0);
+      if (trace) {
+        *trace += "leaf " + std::to_string(next - 1) + " " + shape_text(a) +
+            " no data\n";
+      }
       return;
     }
     const auto* base = static_cast<const char*>(buf->data) + a.offset();
@@ -209,10 +254,22 @@ Walk walk(const std::vector<mx::array>& outputs) {
         a.flags().row_contiguous && a.is_available()) {
       hasher.u64(1);
       hasher.bytes(base, a.nbytes());
+      w.leaf_by_content.back() = true;
+      if (trace) {
+        Hasher content;
+        content.bytes(base, a.nbytes());
+        *trace += "leaf " + std::to_string(next - 1) + " " + shape_text(a) +
+            " contents " + std::to_string(content.h) + "\n";
+      }
     } else {
       hasher.u64(2);
       hasher.u64(reinterpret_cast<std::uintptr_t>(base));
       hasher.u64(a.nbytes());
+      if (trace) {
+        *trace += "leaf " + std::to_string(next - 1) + " " + shape_text(a) +
+            " address " +
+            std::to_string(reinterpret_cast<std::uintptr_t>(base)) + "\n";
+      }
     }
   };
 
@@ -257,13 +314,26 @@ Walk walk(const std::vector<mx::array>& outputs) {
       }
       hasher.u64(static_cast<uint64_t>(node.primitive().stream().index));
       hasher.u64(node.inputs().size());
+      std::string line;
+      if (trace) {
+        line = std::string("node ") + node.primitive().name() + " inputs";
+      }
       for (const auto& in : node.inputs()) {
         hasher.u64(ordinal.at(in.id()));
+        if (trace) {
+          line += " " + std::to_string(ordinal.at(in.id()));
+        }
       }
       for (auto& o : node.outputs()) {
         ordinal.emplace(o.id(), next++);
         hasher.shape_of(o);
         w.nodes.push_back(o);
+        if (trace) {
+          line += " -> " + std::to_string(next - 1) + " " + shape_text(o);
+        }
+      }
+      if (trace) {
+        *trace += line + " hash " + std::to_string(hasher.h) + "\n";
       }
     }
     hasher.u64(ordinal.at(out.id()));
@@ -271,6 +341,8 @@ Walk walk(const std::vector<mx::array>& outputs) {
   w.signature = hasher.h;
   return w;
 }
+
+} // namespace
 
 std::shared_ptr<Graph> capture(
     const std::vector<mx::array>& outputs,
@@ -282,16 +354,40 @@ std::shared_ptr<Graph> capture(
   if (outputs.empty() || walked.nodes.empty()) {
     throw std::runtime_error("[step_graph] nothing to capture");
   }
-  // Buffers that exist before the step: what the graph keeps alive beyond
-  // them is the step's own intermediates and outputs.
-  std::unordered_set<const void*> before;
-  for (const auto& node : walked.nodes) {
-    for (const auto& in : node.inputs()) {
-      if (!is_lazy(in)) {
-        before.insert(buffer_of(in));
-      }
+  // Buffers keyed by address: they existed before the step and stay owned
+  // by whoever owns them. Recognised by `Data` identity, so every array
+  // sharing the buffer (a chain of in-place writes, a view) is found. Weak
+  // references only, and the walk's own references are released before the
+  // evaluation: an extra owner would stop MLX from donating such a buffer
+  // (a `slice_update` on a pool slab would copy the slab instead).
+  struct AddressLeaf {
+    std::weak_ptr<mx::array::Data> data;
+    size_t index;
+    int64_t offset;
+  };
+  std::unordered_map<const void*, AddressLeaf> address_leaf;
+  for (size_t i = 0; i < walked.leaves.size(); ++i) {
+    const auto& data = walked.leaves[i].data_shared_ptr();
+    if (data && !walked.leaf_by_content[i]) {
+      address_leaf.emplace(
+          data.get(), AddressLeaf{data, i, walked.leaves[i].offset()});
     }
   }
+  walked.leaves.clear();
+  // The leaf `data` shares its buffer with, if any. The control-block
+  // comparison rules out a new `Data` that reused a freed one's address.
+  auto shared_leaf =
+      [&](const std::shared_ptr<mx::array::Data>& data) -> const AddressLeaf* {
+    if (!data) {
+      return nullptr;
+    }
+    auto it = address_leaf.find(data.get());
+    if (it == address_leaf.end() || it->second.data.owner_before(data) ||
+        data.owner_before(it->second.data)) {
+      return nullptr;
+    }
+    return &it->second;
+  };
 
   std::vector<std::shared_ptr<mx::Primitive>> primitives;
   primitives.reserve(walked.nodes.size());
@@ -311,16 +407,41 @@ std::shared_ptr<Graph> capture(
   auto graph = std::make_shared<Graph>();
   graph->capture_ = enc.end_step_capture();
   graph->signature_ = walked.signature;
-  graph->nodes_ = std::move(walked.nodes);
   graph->primitives_ = std::move(primitives);
 
+  // Drop the references the capture took on address-keyed buffers.
+  auto& held = graph->capture_.held;
+  held.erase(
+      std::remove_if(
+          held.begin(),
+          held.end(),
+          [&](const std::shared_ptr<mx::array::Data>& data) {
+            return shared_leaf(data) != nullptr;
+          }),
+      held.end());
+
   std::unordered_set<const void*> counted;
-  for (const auto& node : graph->nodes_) {
-    auto* buf = buffer_of(node);
-    if (buf && !before.count(buf) && counted.insert(buf).second) {
-      graph->held_bytes_ += buf->size;
+  graph->nodes_.reserve(walked.nodes.size());
+  for (auto& node : walked.nodes) {
+    Graph::Node entry;
+    if (const auto* leaf = shared_leaf(node.data_shared_ptr())) {
+      entry.leaf = leaf->index;
+      entry.strides = node.strides();
+      entry.flags = node.flags();
+      entry.data_size = node.data_size();
+      entry.offset = node.itemsize() == 0
+          ? 0
+          : (node.offset() - leaf->offset) /
+              static_cast<int64_t>(node.itemsize());
+    } else {
+      if (auto* buf = buffer_of(node); buf && counted.insert(buf).second) {
+        graph->held_bytes_ += buf->size;
+      }
+      entry.owned = node;
     }
+    graph->nodes_.push_back(std::move(entry));
   }
+  walked.nodes.clear();
 
   size_t largest = 0;
   for (const auto& out : outputs) {
@@ -400,11 +521,17 @@ void adopt(Graph& graph, Walk& walked) {
   }
   for (size_t i = 0; i < walked.nodes.size(); ++i) {
     auto& a = walked.nodes[i];
-    if (a.id() == graph.nodes_[i].id()) {
-      // The captured step itself: already evaluated.
-      continue;
+    const auto& node = graph.nodes_[i];
+    if (node.owned) {
+      a.copy_shared_buffer(*node.owned);
+    } else {
+      a.copy_shared_buffer(
+          walked.leaves.at(node.leaf),
+          node.strides,
+          node.flags,
+          node.data_size,
+          node.offset);
     }
-    a.copy_shared_buffer(graph.nodes_[i]);
     a.set_status(mx::array::Status::available);
   }
   for (auto& a : walked.nodes) {
@@ -413,6 +540,7 @@ void adopt(Graph& graph, Walk& walked) {
     }
   }
   walked.nodes.clear();
+  walked.leaves.clear();
 }
 
 Info info(const Graph& graph) {
@@ -451,6 +579,10 @@ bool available() {
 }
 
 Walk walk(const std::vector<mx::array>&) {
+  return {};
+}
+
+std::string describe(const std::vector<mx::array>&) {
   return {};
 }
 

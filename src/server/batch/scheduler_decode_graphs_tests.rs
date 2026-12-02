@@ -436,6 +436,123 @@ fn bucket_256_replays_what_it_evaluates() {
     replay_matches_eager(256, 256, 72);
 }
 
+/// Device addresses of the first and last layer's K and V slabs.
+fn slab_addresses(sched: &BatchScheduler) -> Vec<usize> {
+    let pool = sched.engine.pool().paged_pool_ref().expect("paged pool");
+    let layers = pool.layout().num_layers;
+    [0, layers - 1]
+        .into_iter()
+        .flat_map(|layer| {
+            let (k, v) = pool.single_slab_tensors(layer).expect("one slab per layer");
+            [
+                mlxcel_core::step_graph::array_address(k),
+                mlxcel_core::step_graph::array_address(v),
+            ]
+        })
+        .collect()
+}
+
+/// Three requests decode and replay, then a fourth is admitted. Returns
+/// every request's tokens, the slab addresses before the admission and at
+/// the end, and the final counters.
+fn admit_between_replays(
+    path: &std::path::Path,
+    mode: DecodeGraphMode,
+) -> (
+    Vec<Vec<i32>>,
+    Vec<usize>,
+    Vec<usize>,
+    Option<DecodeGraphStats>,
+) {
+    const TOKENS: usize = 150;
+    let mut sched = scheduler(path, &Arm::new(mode, 8));
+    let prompts = prompts(&sched.tokenizer, 4, 24);
+    let mut rxs: Vec<_> = prompts[..3]
+        .iter()
+        .map(|p| enqueue(&mut sched, p, options(TOKENS)))
+        .collect();
+    let mut tick = |sched: &mut BatchScheduler| match sched.decide_action() {
+        BatchSchedulerAction::Prefill(id) => {
+            sched.discard_lookahead();
+            sched.execute_prefill(id);
+            sched.finalize_completed();
+            true
+        }
+        BatchSchedulerAction::Decode(ids) => {
+            sched.execute_decode_step(&ids);
+            sched.finalize_completed();
+            true
+        }
+        BatchSchedulerAction::Idle => false,
+        other => panic!("unexpected scheduler action {other:?}"),
+    };
+    for _ in 0..40 {
+        assert!(
+            tick(&mut sched),
+            "the first three requests are still decoding"
+        );
+    }
+    let before = slab_addresses(&sched);
+    // The new request's prefill writes fresh blocks through `slice_update`,
+    // which keeps the slab in place only while the pool is its sole owner.
+    rxs.push(enqueue(&mut sched, &prompts[3], options(TOKENS)));
+    for _ in 0..(TOKENS * 8) {
+        if !tick(&mut sched) {
+            break;
+        }
+    }
+    let after = slab_addresses(&sched);
+    let tokens = rxs
+        .iter()
+        .map(|rx| {
+            rx.try_iter()
+                .find_map(|event| match event {
+                    GenerateEvent::Done(result) => Some(result.generated_token_ids),
+                    GenerateEvent::Error(err) => panic!("generation error: {err}"),
+                    _ => None,
+                })
+                .expect("request finished")
+        })
+        .collect();
+    (tokens, before, after, sched.decode_graph_stats())
+}
+
+/// A captured graph must not co-own a pool slab: the prefill of a request
+/// admitted after replays began would then copy every slab (MLX donates a
+/// buffer to `slice_update` only from its sole owner), moving it away from
+/// the address every graph holds.
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn a_request_admitted_between_replays_leaves_the_pool_slabs_in_place() {
+    let Some(path) = checkpoint() else {
+        return;
+    };
+    let (replayed, before, after, stats) = admit_between_replays(&path, DecodeGraphMode::Replay);
+    let stats = stats.expect("decode graphs are on");
+    eprintln!("admission between replays: {stats:?}, slabs {before:x?} -> {after:x?}");
+    assert!(before.iter().all(|&address| address != 0));
+    assert_eq!(
+        before, after,
+        "a pool slab moved after the admission ({stats:?})"
+    );
+    assert!(
+        stats.replays > 150,
+        "replays continued in both buckets ({stats:?})"
+    );
+    assert!(stats.captures <= 6, "no capture churn ({stats:?})");
+
+    let (evaluated, eager_before, eager_after, _) =
+        admit_between_replays(&path, DecodeGraphMode::Structure);
+    assert_eq!(
+        eager_before, eager_after,
+        "the eager arm keeps its slabs too"
+    );
+    assert_eq!(
+        replayed, evaluated,
+        "replay and evaluation agree across the admission"
+    );
+}
+
 /// A step outside the eligibility rule never reaches a graph: nothing is
 /// captured or replayed, and the requests finish through the eager step.
 fn runs_eagerly(arm: Arm, tweak: &dyn Fn(&mut ServerGenerateOptions, &MlxcelTokenizer)) {

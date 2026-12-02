@@ -2152,6 +2152,8 @@ mod ffi {
 
         /// Walk the lazy graph under `output` and hash it.
         fn step_graph_walk(output: &MlxArray) -> Result<UniquePtr<MlxStepWalk>>;
+        /// The walk as text, one line per leaf and node (a diagnostic).
+        fn step_graph_describe(output: &MlxArray) -> Result<String>;
         fn step_graph_walk_signature(walk: &MlxStepWalk) -> u64;
         fn step_graph_walk_arrays(walk: &MlxStepWalk) -> usize;
 

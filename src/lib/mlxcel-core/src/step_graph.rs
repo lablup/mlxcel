@@ -55,6 +55,12 @@ pub const DECODE_GRAPHS_ENV: &str = "MLXCEL_DECODE_GRAPHS";
 /// step is evaluated. Unset or `0` means no cap.
 pub const DECODE_GRAPH_MAX_BS_ENV: &str = "MLXCEL_DECODE_GRAPH_MAX_BS";
 
+/// A directory that receives the description of the first few decode-graph
+/// steps that matched no captured graph (their key and one line per input
+/// and node). A diagnostic for a family whose steps never replay: the lines
+/// that differ between two files are what changes from step to step.
+pub const DECODE_GRAPH_DUMP_ENV: &str = "MLXCEL_DECODE_GRAPH_DUMP";
+
 /// How the decode step uses captured graphs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeGraphMode {
@@ -87,6 +93,14 @@ impl DecodeGraphMode {
 #[must_use]
 pub fn available() -> bool {
     ffi::step_graph_available()
+}
+
+/// Device address of an evaluated array's data, read without moving the
+/// buffer (a host read through MLX moves a device buffer to unified memory).
+/// `0` for an array with no data and on builds without CUDA.
+#[must_use]
+pub fn array_address(array: &MlxArray) -> usize {
+    ffi::step_graph_array_address(array)
 }
 
 /// The process's decode-graph mode, read once.
@@ -229,6 +243,13 @@ impl StepWalk {
         ffi::step_graph_walk(output)
             .map(|inner| Self { inner })
             .map_err(|e| e.to_string())
+    }
+
+    /// The walk of `output` as text: one line per input and per node with
+    /// what each contributes to the signature. Two steps that should share
+    /// a graph but do not differ where a diff of their descriptions does.
+    pub fn describe(output: &MlxArray) -> Result<String, String> {
+        ffi::step_graph_describe(output).map_err(|e| e.to_string())
     }
 
     /// Hash of the graph's primitives, shapes, topology and inputs.

@@ -25,7 +25,7 @@
 //! the cap. Everything else runs the step the engine ran
 //! before this module existed.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::cache::SequenceId;
 use crate::engine::{Engine, StepRow, StepRowHooks, fused_params};
@@ -45,6 +45,15 @@ const MAX_SEEN: usize = 64;
 /// After this many captures with fewer replays than captures, the step's
 /// structure is not stable: capture stops for the process.
 const THRASH_CAPTURES: u64 = 48;
+/// Bytes of step buffers the graphs of one engine may keep alive. Beyond it
+/// the least recently launched graphs are dropped; the newest is always kept.
+const MAX_GRAPH_BYTES: usize = 2 << 30;
+/// Eligible steps in a row that matched no captured graph before decode
+/// graphs are suspended: a family whose step changes every time gains
+/// nothing here and would only lose the lookahead pipeline.
+const MISS_STREAK_LIMIT: u64 = 64;
+/// How long a suspension lasts before the engine tries again.
+const SUSPENSION: Duration = Duration::from_secs(60);
 
 /// Everything a captured graph is keyed by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,6 +92,9 @@ pub struct DecodeGraphStats {
     pub verify_mismatches: u64,
     /// Graphs dropped as least recently used.
     pub evictions: u64,
+    /// Times decode graphs were suspended after a run of steps that matched
+    /// no captured graph.
+    pub suspensions: u64,
     /// Graphs held now and the bytes of the buffers they keep alive.
     pub graphs: usize,
     pub held_bytes: usize,
@@ -99,6 +111,10 @@ pub struct DecodeGraphs {
     /// Set by a CUDA error on a launch or readback, or by capture thrash:
     /// every later step is evaluated.
     disabled: bool,
+    /// Eligible steps since the last replay or capture.
+    miss_streak: u64,
+    /// While set and in the future, no step is a decode-graph step.
+    suspended_until: Option<Instant>,
     capture_seconds: f64,
 }
 
@@ -129,6 +145,8 @@ impl DecodeGraphs {
             clock: 0,
             stats: DecodeGraphStats::default(),
             disabled: false,
+            miss_streak: 0,
+            suspended_until: None,
             capture_seconds: 0.0,
         }
     }
@@ -141,7 +159,12 @@ impl DecodeGraphs {
     /// Whether a step of `bucket` rows is built in the replayable structure.
     #[must_use]
     pub fn accepts(&self, bucket: usize) -> bool {
-        self.mode.stable_structure() && self.max_bucket.is_none_or(|cap| bucket <= cap)
+        self.mode.stable_structure()
+            && !self.disabled
+            && self.max_bucket.is_none_or(|cap| bucket <= cap)
+            && self
+                .suspended_until
+                .is_none_or(|until| Instant::now() >= until)
     }
 
     /// Whether matching steps are answered by a captured graph.
@@ -204,7 +227,7 @@ impl DecodeGraphs {
         self.clock += 1;
 
         if let Some(index) = self.entries.iter().position(|e| e.key == key) {
-            return self.replay(index, tokens, &walk);
+            return self.replay(index, tokens, walk);
         }
         if self.seen.contains(&key) {
             return self.capture(key, tokens, walk, bucket);
@@ -214,6 +237,11 @@ impl DecodeGraphs {
         }
         self.seen.push(key);
         self.stats.misses += 1;
+        self.dump_miss(tokens, &key, bucket);
+        self.note_unmatched();
+        // The walk references the step's inputs; an evaluation must run
+        // without it, or MLX could not donate a pool slab to a write.
+        drop(walk);
         evaluate(tokens)
     }
 
@@ -221,9 +249,9 @@ impl DecodeGraphs {
         &mut self,
         index: usize,
         tokens: &MlxArray,
-        walk: &StepWalk,
+        walk: StepWalk,
     ) -> Result<Vec<i32>, String> {
-        if let Err(primitive) = self.entries[index].graph.matches(walk) {
+        if let Err(primitive) = self.entries[index].graph.matches(&walk) {
             // Same structure, another host parameter inside a primitive: the
             // captured graph would compute something else.
             if self.stats.parameter_mismatches == 0 {
@@ -234,6 +262,8 @@ impl DecodeGraphs {
                 );
             }
             self.stats.parameter_mismatches += 1;
+            self.note_unmatched();
+            drop(walk);
             return evaluate(tokens);
         }
         self.entries[index].last_used = self.clock;
@@ -249,6 +279,7 @@ impl DecodeGraphs {
             // The evaluation repeats the step on the same buffers: the KV
             // write lands in the same slots with the same values, so it
             // leaves the state the replay left.
+            drop(walk);
             let evaluated = evaluate(tokens)?;
             if evaluated != host {
                 self.stats.verify_mismatches += 1;
@@ -258,10 +289,11 @@ impl DecodeGraphs {
                 ));
             }
         } else {
-            graph.adopt(walk)?;
+            graph.adopt(&walk)?;
             step_inputs::mark_active_consumed();
         }
         self.stats.replays += 1;
+        self.miss_streak = 0;
         Ok(host)
     }
 
@@ -313,7 +345,19 @@ impl DecodeGraphs {
             bucket,
             last_used: self.clock,
         });
+        // Keep the buffers the graphs hold within the byte cap, oldest
+        // first; the graph just captured stays.
+        while self.entries.len() > 1 && self.stats().held_bytes > MAX_GRAPH_BYTES {
+            let oldest = self.entries[..self.entries.len() - 1]
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+                .map_or(0, |(i, _)| i);
+            self.entries.remove(oldest);
+            self.stats.evictions += 1;
+        }
         self.stats.captures += 1;
+        self.miss_streak = 0;
         let seconds = started.elapsed().as_secs_f64();
         self.capture_seconds += seconds;
         let stats = self.stats();
@@ -331,6 +375,51 @@ impl DecodeGraphs {
             self.disable("decode steps keep changing structure (more captures than replays)");
         }
         Ok(host)
+    }
+
+    /// Write the description of a step that matched no graph to
+    /// [`crate::step_graph::DECODE_GRAPH_DUMP_ENV`], for the first few.
+    fn dump_miss(&self, tokens: &MlxArray, key: &StepKey, bucket: usize) {
+        const MAX_DUMPS: u64 = 12;
+        static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        let Some(dir) = DIR.get_or_init(|| {
+            std::env::var_os(crate::step_graph::DECODE_GRAPH_DUMP_ENV)
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+        }) else {
+            return;
+        };
+        if self.stats.misses > MAX_DUMPS {
+            return;
+        }
+        let body = StepWalk::describe(tokens).unwrap_or_else(|err| err);
+        let text = format!("bucket {bucket}\n{key:?}\n{body}");
+        let path = dir.join(format!("decode-graph-miss-{:03}.txt", self.stats.misses));
+        if let Err(err) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, text)) {
+            tracing::warn!("could not write {}: {err}", path.display());
+        }
+    }
+
+    /// Count an eligible step that no captured graph answered, and suspend
+    /// decode graphs after [`MISS_STREAK_LIMIT`] of them in a row.
+    fn note_unmatched(&mut self) {
+        self.miss_streak += 1;
+        if self.miss_streak < MISS_STREAK_LIMIT {
+            return;
+        }
+        self.miss_streak = 0;
+        self.seen.clear();
+        self.suspended_until = Some(Instant::now() + SUSPENSION);
+        if self.stats.suspensions == 0 {
+            tracing::info!(
+                "decode graphs suspended for {} s: {MISS_STREAK_LIMIT} eligible steps in a row \
+                 matched no captured graph, so this model's step changes every time (set {} to \
+                 see what changes); such steps run as before (logged once)",
+                SUSPENSION.as_secs(),
+                crate::step_graph::DECODE_GRAPH_DUMP_ENV,
+            );
+        }
+        self.stats.suspensions += 1;
     }
 
     fn disable(&mut self, reason: &str) {

@@ -116,7 +116,10 @@ fn f32s(bytes: &[u8]) -> Vec<f32> {
 
 const ROWS: usize = 4;
 const WIDTH: usize = 8;
-const SLAB_ROWS: usize = 16;
+/// Large enough that the slab is keyed by its address like a pool slab: a
+/// buffer of up to 4096 bytes that the allocator hands out as unified memory
+/// is keyed by its contents, as a host constant.
+const SLAB_ROWS: usize = 256;
 /// More than any device's per-graph op budget (20 on sm_121, 100 at most),
 /// so an eager evaluation of the step commits several graphs.
 const CHAIN: usize = 120;
@@ -213,9 +216,11 @@ fn a_captured_step_replays_with_new_inputs_at_stable_addresses() {
     );
 
     // Capture step 0 and run it by launching the captured graph.
+    let mut captured_description = String::new();
     let graph = {
         let _scope = buffers.begin_step().expect("begin step");
         let out = build_step(&mut slab, &weight, &values, &rows, 0.5);
+        captured_description = StepWalk::describe(&out).expect("describe");
         let walk = StepWalk::of(&out).expect("walk");
         step_inputs::flush_active().expect("flush");
         let before = launches();
@@ -261,11 +266,14 @@ fn a_captured_step_replays_with_new_inputs_at_stable_addresses() {
         let _scope = buffers.begin_step().expect("begin step");
         let out = build_step(&mut slab, &weight, &values, &rows, 0.5);
         let walk = StepWalk::of(&out).expect("walk");
-        assert_eq!(
-            walk.signature(),
-            info.signature,
-            "step {step} has the captured step's structure"
-        );
+        if walk.signature() != info.signature {
+            let now = StepWalk::describe(&out).expect("describe");
+            let differing = captured_description
+                .lines()
+                .zip(now.lines())
+                .find(|(a, b)| a != b);
+            panic!("step {step} does not have the captured step's structure: {differing:?}");
+        }
         step_inputs::flush_active().expect("flush");
         let before = launches();
         graph.launch().expect("replay");

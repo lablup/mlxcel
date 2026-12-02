@@ -707,6 +707,10 @@ std::unique_ptr<MlxStepWalk> step_graph_walk(const MlxArray& output) {
             mlxcel::step_graph::walk({output.inner})));
 }
 
+rust::String step_graph_describe(const MlxArray& output) {
+    return rust::String(mlxcel::step_graph::describe({output.inner}));
+}
+
 uint64_t step_graph_walk_signature(const MlxStepWalk& walk) {
     return walk.walk->signature;
 }

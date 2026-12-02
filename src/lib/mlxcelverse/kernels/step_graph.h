@@ -40,6 +40,14 @@
 // model keeps (a pool slab handle replaced by an in-place write) is a plain
 // evaluated array again without any primitive having run.
 //
+// Ownership. A graph keeps alive what its step allocated (intermediates and
+// outputs) and the small host constants whose contents it was keyed by. It
+// holds no reference to a buffer that existed before the step and was keyed
+// by address: a pool slab stays solely owned by the pool, so a later
+// `slice_update` on it still donates the buffer instead of copying the slab,
+// and a node whose output shares such a buffer (an in-place write, a staged
+// view) is adopted from the replayed step's own input.
+//
 // CUDA only. On other builds `available()` is false and `capture` throws.
 
 #include <mlx/array.h>
@@ -63,8 +71,18 @@ bool available();
 struct Walk {
   uint64_t signature{0};
   std::vector<mlx::core::array> nodes;
+  // The evaluated inputs of the lazy graph in first-visit order, and for
+  // each whether the signature took its contents (a small host constant) or
+  // its device address (weights, pool slabs, the step-input buffer).
+  std::vector<mlx::core::array> leaves;
+  std::vector<bool> leaf_by_content;
 };
 Walk walk(const std::vector<mlx::core::array>& outputs);
+
+// The same walk as text, one line per leaf and per node with what each
+// contributes to the signature. Two steps that should share a graph but do
+// not differ in the lines a diff of their descriptions shows.
+std::string describe(const std::vector<mlx::core::array>& outputs);
 
 // Evaluate `outputs` as one captured graph and return it, not yet launched:
 // the caller launches it once for this step and again for later ones.

@@ -3080,6 +3080,8 @@ void step_inputs_pin_layout(const MlxStepInputs& s);
 // `launch`, `read` and `adopt` throw with the CUDA error string.
 bool step_graph_available();
 std::unique_ptr<MlxStepWalk> step_graph_walk(const MlxArray& output);
+// The walk as text, one line per leaf and node (a diagnostic).
+rust::String step_graph_describe(const MlxArray& output);
 uint64_t step_graph_walk_signature(const MlxStepWalk& walk);
 size_t step_graph_walk_arrays(const MlxStepWalk& walk);
 std::unique_ptr<MlxStepGraph> step_graph_capture(
