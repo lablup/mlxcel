@@ -419,6 +419,214 @@ fn qsa_running_topk_matches_a_cpu_ranking_over_9000_blocks() {
 }
 
 #[test]
+fn qsa_selection_tiles_long_prefills_below_one_key_chunk() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    // Fewer than 4096 blocks but more query rows than a short call: a tiny
+    // single-pass budget forces the query-row tiling that a long prefill
+    // takes, which must pick exactly the single-pass winners.
+    const BLOCKS: i32 = 700;
+    const ROWS: i32 = 40;
+    let scores: Vec<i32> = (0..BLOCKS).map(|i| (i * 263) % BLOCKS).collect();
+    let pooled = mlxcel_core::from_slice_i32(&scores, &[1, 1, BLOCKS, 1]);
+    let counts: Vec<i32> = (0..ROWS).map(|row| 513 + row * 4).collect();
+    let complete = mlxcel_core::from_slice_i32(&counts, &[1, ROWS, 1]);
+    let query = mlxcel_core::ones(&[1, 4, ROWS, 1], dtype::FLOAT32);
+    let k = 512;
+    let single = QsaIndexer::select_blocks_within(&query, &pooled, &complete, k, i64::MAX);
+    let tiled = QsaIndexer::select_blocks_within(&query, &pooled, &complete, k, 1);
+    assert_eq!(mlxcel_core::array_shape(&tiled), [1, ROWS, k]);
+    let (single, tiled) = (values(&single), values(&tiled));
+    for (row, &count) in counts.iter().enumerate() {
+        let mut expected: Vec<i32> = (0..count).collect();
+        expected.sort_unstable_by_key(|&id| -scores[id as usize]);
+        expected.truncate(k as usize);
+        expected.sort_unstable();
+        for (name, ids) in [("single", &single), ("tiled", &tiled)] {
+            let mut actual: Vec<i32> = ids[row * k as usize..(row + 1) * k as usize]
+                .iter()
+                .map(|&id| id as i32)
+                .collect();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "{name} pass, causal count {count}");
+        }
+    }
+}
+
+/// Deterministic, distinct-ish f32 values in `[-1, 1]`.
+fn wave(len: usize, seed: f32) -> Vec<f32> {
+    (0..len).map(|i| (i as f32 * 0.731 + seed).sin()).collect()
+}
+
+/// A `[batch, heads, capacity, dim]` cache buffer whose rows at or past
+/// `live` are NaN, as a reserved slab's unwritten tail may be.
+fn reserved_cache(
+    batch: i32,
+    heads: i32,
+    capacity: i32,
+    live: i32,
+    dim: i32,
+    seed: f32,
+) -> UniquePtr<MlxArray> {
+    let mut data = wave((batch * heads * capacity * dim) as usize, seed);
+    for (row, chunk) in data.chunks_mut(dim as usize).enumerate() {
+        if row as i32 % capacity >= live {
+            chunk.fill(f32::NAN);
+        }
+    }
+    mlxcel_core::from_slice_f32(&data, &[batch, heads, capacity, dim])
+}
+
+/// Dense reference: each query sees its selected blocks plus its own
+/// incomplete tail block, restricted to its causal prefix.
+fn dense_qsa_reference(
+    queries: &MlxArray,
+    keys: &MlxArray,
+    values: &MlxArray,
+    selected: &[Vec<Vec<i32>>],
+    ends: &[i32],
+    live: i32,
+    ratio: i32,
+    scale: f32,
+) -> UniquePtr<MlxArray> {
+    let shape = mlxcel_core::array_shape(keys);
+    let (batch, kv_heads, dim) = (shape[0], shape[1], shape[3]);
+    let rows = ends.len() as i32;
+    let mut mask = Vec::new();
+    for row_blocks in selected {
+        for (query, &end) in ends.iter().enumerate() {
+            let tail = end / ratio * ratio;
+            for token in 0..live {
+                let chosen = row_blocks[query].contains(&(token / ratio));
+                mask.push(i32::from(token < end && (token >= tail || chosen)));
+            }
+        }
+    }
+    let mask = mlxcel_core::from_slice_i32(&mask, &[batch, 1, rows, live]);
+    let mask = mlxcel_core::astype(&mask, dtype::BOOL);
+    let live_rows =
+        |cache: &MlxArray| mlxcel_core::slice(cache, &[0, 0, 0, 0], &[batch, kv_heads, live, dim]);
+    mlxcel_core::layers::attention(
+        queries,
+        &live_rows(keys),
+        &live_rows(values),
+        scale,
+        Some(&mask),
+        0.0,
+        0,
+    )
+}
+
+fn assert_arrays_close(actual: &MlxArray, expected: &MlxArray, what: &str) {
+    assert_eq!(
+        mlxcel_core::array_shape(actual),
+        mlxcel_core::array_shape(expected),
+        "{what} shape"
+    );
+    let (actual, expected) = (values(actual), values(expected));
+    let worst = actual
+        .iter()
+        .zip(&expected)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(worst < 1e-4, "{what}: max |gathered - dense| = {worst}");
+}
+
+#[test]
+fn gathered_qsa_matches_dense_attention_for_batched_decode_and_tiled_prefill() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _device = mlxcel_core::streams::DefaultDeviceGuard::cpu();
+    let (heads, kv_heads, dim, ratio, capacity) = (4, 2, 8, 4, 256);
+    let scale = (dim as f32).powf(-0.5);
+    let selection = |selected: &[Vec<Vec<i32>>], ends: &[i32], live| {
+        let flat: Vec<i32> = selected.iter().flatten().flatten().copied().collect();
+        let (batch, rows, topk) = (selected.len(), ends.len(), selected[0][0].len());
+        super::qsa::QsaSelection {
+            selected: mlxcel_core::from_slice_i32(&flat, &[batch as i32, rows as i32, topk as i32]),
+            query_ends: ends.to_vec(),
+            key_len: live,
+        }
+    };
+
+    // Decode, batch 2: rows select different, unsorted blocks (one slot
+    // unused), and the reserved tail past the live length holds NaN, so a
+    // wrong per-row stride or an unmasked stale read shows up.
+    let live = 150;
+    let ends = [live];
+    let selected = vec![
+        vec![vec![30, 2, 17, -1, 5, 36]],
+        vec![vec![0, 1, 35, 3, 2, 20]],
+    ];
+    let keys = reserved_cache(2, kv_heads, capacity, live, dim, 0.1);
+    let values_cache = reserved_cache(2, kv_heads, capacity, live, dim, 1.7);
+    let queries =
+        mlxcel_core::from_slice_f32(&wave((2 * heads * dim) as usize, 2.3), &[2, heads, 1, dim]);
+    let gathered = super::qsa::gathered_attention(
+        &queries,
+        &keys,
+        &values_cache,
+        &selection(&selected, &ends, live),
+        ratio,
+        scale,
+    );
+    let dense = dense_qsa_reference(
+        &queries,
+        &keys,
+        &values_cache,
+        &selected,
+        &ends,
+        live,
+        ratio,
+        scale,
+    );
+    assert_arrays_close(&gathered, &dense, "batch-2 decode");
+
+    // Prefill of 130 queries after a 100-token prefix: crosses the 128-query
+    // gather tile with a two-query final tile. Each query's blocks are
+    // distinct, below its causal block count and deliberately unsorted.
+    let (past, rows, topk) = (100, 130, 8);
+    let live = past + rows;
+    let ends: Vec<i32> = (1..=rows).map(|i| past + i).collect();
+    let picks: Vec<Vec<i32>> = ends
+        .iter()
+        .enumerate()
+        .map(|(query, &end)| {
+            let complete = end / ratio;
+            let mut ids: Vec<i32> = (0..complete).collect();
+            ids.sort_by_key(|&id| (id * 37 + query as i32 * 5) % 101);
+            ids.truncate(topk - 1);
+            ids.insert(query % topk, -1);
+            ids
+        })
+        .collect();
+    let selected = vec![picks];
+    let keys = reserved_cache(1, kv_heads, capacity, live, dim, 0.4);
+    let values_cache = reserved_cache(1, kv_heads, capacity, live, dim, 2.9);
+    let queries = mlxcel_core::from_slice_f32(
+        &wave((heads * rows * dim) as usize, 0.9),
+        &[1, heads, rows, dim],
+    );
+    let gathered = super::qsa::gathered_attention(
+        &queries,
+        &keys,
+        &values_cache,
+        &selection(&selected, &ends, live),
+        ratio,
+        scale,
+    );
+    let dense = dense_qsa_reference(
+        &queries,
+        &keys,
+        &values_cache,
+        &selected,
+        &ends,
+        live,
+        ratio,
+        scale,
+    );
+    assert_arrays_close(&gathered, &dense, "130-query prefill");
+}
+
+#[test]
 fn qsa_selects_the_upstream_blocks_on_a_4096_token_sequence() {
     let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture("qsa");

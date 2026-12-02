@@ -311,11 +311,34 @@ impl QsaIndexer {
         complete_counts: &MlxArray,
         topk: i32,
     ) -> UniquePtr<MlxArray> {
+        Self::select_blocks_within(
+            query,
+            pooled,
+            complete_counts,
+            topk,
+            Self::SINGLE_PASS_SCORES,
+        )
+    }
+
+    /// Largest pre-reduction `[B, heads, rows, blocks]` f32 score tensor
+    /// scored in one pass (256 MiB). Anything larger is tiled, even when the
+    /// key width fits one chunk: a long prefill against at most 4096 blocks
+    /// would otherwise materialise `heads * len * blocks` scores at once.
+    const SINGLE_PASS_SCORES: i64 = 1 << 26;
+
+    pub(super) fn select_blocks_within(
+        query: &MlxArray,
+        pooled: &MlxArray,
+        complete_counts: &MlxArray,
+        topk: i32,
+        single_pass_scores: i64,
+    ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(query);
         let (batch, heads, len, dim) = (shape[0], shape[1], shape[2], shape[3]);
         let blocks = mlxcel_core::array_shape(pooled)[2];
         let short = len <= 16;
-        if short || blocks <= Self::KEY_BLOCK {
+        let scores = i64::from(batch) * i64::from(heads) * i64::from(len) * i64::from(blocks);
+        if short || (blocks <= Self::KEY_BLOCK && scores <= single_pass_scores) {
             return Self::select_rows(query, pooled, complete_counts, topk, Self::KEY_BLOCK, short);
         }
 
@@ -556,7 +579,7 @@ impl QsaIndexer {
 
 /// Treat each query as a separate SDPA batch item with its own compact KV history.
 /// Chunk prefill so gathered KV scratch scales with the block budget, not prompt length.
-fn gathered_attention(
+pub(super) fn gathered_attention(
     queries: &MlxArray,
     keys: &MlxArray,
     values: &MlxArray,
