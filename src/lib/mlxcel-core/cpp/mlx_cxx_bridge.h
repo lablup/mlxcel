@@ -856,6 +856,18 @@ std::unique_ptr<MlxArray> compiled_gelu_approx_mlp_forward(
 // shape-specific compiled graph so MLX can select the prefill qmm kernel while
 // still fusing the sidecar folds. NVFP4 carries no quant biases, so this
 // signature omits the bias operands. Used by: Gemma 4 dense MLP.
+std::unique_ptr<MlxArray> nvfp4_w4a4_gelu_mlp(
+    const MlxArray& x,
+    const MlxArray& gate_w,
+    const MlxArray& gate_scales,
+    const MlxArray& up_w,
+    const MlxArray& up_scales,
+    const MlxArray& down_w,
+    const MlxArray& down_scales,
+    const MlxArray& input_scale_gate_up,
+    const MlxArray& input_scale_down,
+    const MlxArray& alpha_gate_up,
+    const MlxArray& alpha_down);
 std::unique_ptr<MlxArray> compiled_gelu_approx_mlp_forward_global_scale(
     const MlxArray& x,
     const MlxArray& gate_proj,

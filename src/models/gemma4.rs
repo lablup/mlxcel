@@ -936,6 +936,50 @@ pub struct MLP {
     pub(crate) gate_proj: UnifiedLinear,
     pub(crate) up_proj: UnifiedLinear,
     pub(crate) down_proj: UnifiedLinear,
+    /// Scalars of the opt-in W4A4 decode MLP, present only when
+    /// `MLXCEL_NVFP4_W4A4_MLP=1` and the checkpoint carries ModelOpt input
+    /// scales with gate and up sharing theirs.
+    pub(crate) w4a4: Option<W4a4MlpScales>,
+}
+
+/// Static activation scales and GEMM epilogue factors of the W4A4 MLP:
+/// `alpha = input_scale * weight_scale_2` per GEMM (gate and up share one).
+pub(crate) struct W4a4MlpScales {
+    input_gate_up: UniquePtr<MlxArray>,
+    input_down: UniquePtr<MlxArray>,
+    alpha_gate_up: UniquePtr<MlxArray>,
+    alpha_down: UniquePtr<MlxArray>,
+}
+
+impl W4a4MlpScales {
+    fn from_weights(weights: &WeightMap, gate: &str, up: &str, down: &str) -> Option<Self> {
+        if !crate::models::sanitize::nvfp4_w4a4_mlp_enabled() {
+            return None;
+        }
+        let scalar = |key: String| -> Option<f32> {
+            let w = weights.get(&key)?;
+            let a = mlxcel_core::astype(w, mlxcel_core::dtype::FLOAT32);
+            mlxcel_core::eval(&a);
+            mlxcel_core::utils::array_to_vec_f32(&a).first().copied()
+        };
+        let in_gate = scalar(format!("{gate}.input_scale"))?;
+        let in_up = scalar(format!("{up}.input_scale"))?;
+        let in_down = scalar(format!("{down}.input_scale"))?;
+        let gs_gate = scalar(format!("{gate}.global_scale"))?;
+        let gs_up = scalar(format!("{up}.global_scale"))?;
+        let gs_down = scalar(format!("{down}.global_scale"))?;
+        // One GEMM epilogue factor serves gate and up only when they share it.
+        if in_gate != in_up || gs_gate != gs_up {
+            return None;
+        }
+        let f = |v: f32| mlxcel_core::from_slice_f32(&[v], &[1]);
+        Some(Self {
+            input_gate_up: f(in_gate),
+            input_down: f(in_down),
+            alpha_gate_up: f(in_gate * gs_gate),
+            alpha_down: f(in_down * gs_down),
+        })
+    }
 }
 
 fn dense_mlp_shared_quant_layout(
@@ -1074,6 +1118,30 @@ impl MLP {
             // because their bridge fallback remains eager rather than compiled.
             let single_token = mlxcel_core::array_shape(x)[1] == 1;
 
+            // Opt-in W4A4 decode MLP (FP4 activations, changes numerics). A
+            // shape or backend the kernels refuse falls through to W4A16.
+            if let Some(w) = &self.w4a4
+                && gate_qw.mode == "nvfp4"
+                && mlxcel_core::array_size(x)
+                    / mlxcel_core::array_shape(x).last().copied().unwrap_or(1) as usize
+                    <= 32
+                && let Ok(out) = mlxcel_core::nvfp4_w4a4_gelu_mlp(
+                    x,
+                    &gate_qw.weight,
+                    &gate_qw.scales,
+                    &up_qw.weight,
+                    &up_qw.scales,
+                    &down_qw.weight,
+                    &down_qw.scales,
+                    &w.input_gate_up,
+                    &w.input_down,
+                    &w.alpha_gate_up,
+                    &w.alpha_down,
+                )
+            {
+                return out;
+            }
+
             if dense_mlp_scaled_fused_path_eligible(
                 any_sidecar,
                 !fused_global_scale_disabled(),
@@ -1170,6 +1238,7 @@ impl MLP {
                 down_quant.group_size,
                 down_quant.bits,
             )?,
+            w4a4: W4a4MlpScales::from_weights(weights, &gate_prefix, &up_prefix, &down_prefix),
         })
     }
 }

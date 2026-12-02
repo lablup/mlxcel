@@ -767,6 +767,14 @@ fn nvfp4_layer_not_repacked(
     Ok(())
 }
 
+/// Whether the opt-in W4A4 NVFP4 MLP (`MLXCEL_NVFP4_W4A4_MLP=1`) is on. It
+/// keeps each ModelOpt projection's static `input_scale` through the repack
+/// and routes Gemma 4's decode MLP through `nvfp4_w4a4_gelu_mlp`. Read once.
+pub(crate) fn nvfp4_w4a4_mlp_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MLXCEL_NVFP4_W4A4_MLP").is_ok_and(|v| v == "1"))
+}
+
 /// Repack ModelOpt NVFP4-packed weights to an MLX quantized layout in-place.
 ///
 /// Detects weight groups by the presence of `{prefix}.weight_scale_2` keys.
@@ -882,7 +890,11 @@ fn repack_nvfp4_weights_with_route(
             weights.remove(&repacked_biases_key);
             weights.remove(&scale_key);
             weights.remove(&scale2_key);
-            weights.remove(&input_scale_key);
+            // The opt-in W4A4 MLP quantizes activations with the checkpoint's
+            // static input scale, so it stays in the map for that path.
+            if !nvfp4_w4a4_mlp_enabled() {
+                weights.remove(&input_scale_key);
+            }
             profile.device_transcoded += 1;
             continue;
         }
@@ -1159,7 +1171,9 @@ fn repack_nvfp4_weights_with_route(
             weights.remove(&repacked_biases_key);
             weights.remove(&scale_key);
             weights.remove(&scale2_key);
-            weights.remove(&input_scale_key); // may not exist; remove is a no-op then
+            if !nvfp4_w4a4_mlp_enabled() {
+                weights.remove(&input_scale_key); // may not exist; remove is a no-op then
+            }
             profile.host_transcoded += 1;
             continue;
         }
@@ -1241,7 +1255,9 @@ fn repack_nvfp4_weights_with_route(
         }
         weights.remove(&scale_key);
         weights.remove(&scale2_key);
-        weights.remove(&input_scale_key); // may not exist; remove is a no-op then
+        if !nvfp4_w4a4_mlp_enabled() {
+            weights.remove(&input_scale_key); // may not exist; remove is a no-op then
+        }
     }
     profile.report(layers, repack_start.elapsed());
     Ok(())

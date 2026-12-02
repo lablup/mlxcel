@@ -5483,6 +5483,78 @@ fn bit_identical(a: &MlxArray, b: &MlxArray) -> bool {
 /// large terms cancel exactly, and what survives of the small ones depends on
 /// which partial sums absorbed them. Giving the multi-row path a different
 /// warp split fails this test.
+/// The opt-in W4A4 GeGLU MLP (`nvfp4_w4a4_gelu_mlp`) quantizes activations to
+/// FP4 twice, so it cannot match the W4A16 path bit for bit; it must track
+/// the dequantized-weight f32 reference to FP4 activation noise, for every row
+/// of a multi-row block. Passing the down GEMM a doubled alpha, or the rows
+/// landing in the wrong output slot, misses by the size of the output.
+#[test]
+fn nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference() {
+    if crate::cuda_arch::cuda_compute_capability().map(|c| c.0) != Some(10) {
+        eprintln!(
+            "skipping nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference: needs CUDA compute capability 10.x"
+        );
+        return;
+    }
+    random_seed(3650);
+    let (k, n, m) = (1024, 2048, 512);
+    let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
+    let quant = |w: &MlxArray| {
+        let q = quantize_weights_with_mode(w, 16, 4, "nvfp4");
+        let (wq, sq) = (quantized_weights_w(&q), quantized_weights_scales(&q));
+        let deq = unsafe { dequantize(&wq, &sq, std::ptr::null(), 16, 4, "nvfp4") };
+        (wq, sq, astype(&deq, dtype::FLOAT32))
+    };
+    let (gw, gs, gd) = quant(&multiply(&normal(&[n, k]), &scale_scalar(0.05)));
+    let (uw, us, ud) = quant(&multiply(&normal(&[n, k]), &scale_scalar(0.05)));
+    let (dw, ds, dd) = quant(&multiply(&normal(&[m, n]), &scale_scalar(0.05)));
+    let rows = 5;
+    let x = astype(&normal(&[1, rows, k]), dtype::BFLOAT16);
+    let xf = astype(&x, dtype::FLOAT32);
+    let h = multiply(
+        &gelu_approx(&matmul(&xf, &transpose(&gd))),
+        &matmul(&xf, &transpose(&ud)),
+    );
+    let reference = matmul(&h, &transpose(&dd));
+    let enc = |a: &MlxArray| multiply(&max_all(&abs(a)), &scale_scalar(1.0 / (448.0 * 6.0)));
+    let (in_gu, in_d) = (enc(&xf), enc(&h));
+    let run = |alpha_down: &MlxArray| {
+        let out = nvfp4_w4a4_gelu_mlp(
+            &x, &gw, &gs, &uw, &us, &dw, &ds, &in_gu, &in_d, &in_gu, alpha_down,
+        )
+        .expect("the W4A4 MLP takes this shape on compute capability 10.x");
+        eval(&out);
+        assert_eq!(crate::array_shape(&out), vec![1, rows, m]);
+        crate::utils::array_to_vec_f32(&astype(&out, dtype::FLOAT32))
+    };
+    eval(&reference);
+    let want = crate::utils::array_to_vec_f32(&reference);
+    let rel_err = |got: &[f32], row: usize| {
+        let r = row * m as usize..(row + 1) * m as usize;
+        let (num, den) = got[r.clone()]
+            .iter()
+            .zip(&want[r])
+            .fold((0.0f64, 0.0f64), |(a, b), (g, w)| {
+                (a + f64::from(g - w).powi(2), b + f64::from(*w).powi(2))
+            });
+        (num / den).sqrt()
+    };
+    let got = run(&in_d);
+    for row in 0..rows as usize {
+        let e = rel_err(&got, row);
+        eprintln!("w4a4 mlp row {row}: relative L2 error {e:.4}");
+        assert!(
+            e < 0.25,
+            "row {row}: relative L2 error {e} against the f32 reference"
+        );
+    }
+    let doubled = run(&multiply(&in_d, &scale_scalar(2.0)));
+    assert!(
+        rel_err(&doubled, 0) > 0.5,
+        "the test must notice a wrong down-projection alpha"
+    );
+}
+
 /// The CUDA overlay routes a 16-bit vector times a transposed weight to
 /// `gemv_direct` when K splits into 96, 128 or 256 threads with two to eight
 /// 16-byte slices each (K = 5376, 8192, 16384 here), with one or two output

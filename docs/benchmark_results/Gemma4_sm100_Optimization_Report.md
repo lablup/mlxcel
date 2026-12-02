@@ -453,6 +453,33 @@ The attention projections were the cheapest gap to close. SGLang reaches them th
 
 `bf16_vector_matmul_matches_f32_reference_across_gemv_layouts` checks every layout (96 and 256 threads, one and two rows per CTA, and the `gemv_single` fallback at K = 2688) against an f32 reference; an nsys run of the test confirms each kernel variant is launched. The change is in MLX's generic GEMV, so every model decoding bf16 or f16 projections on CUDA takes it.
 
+## Step 19: W4A4 MLP as one primitive with static activation scales (opt-in)
+
+Step 17's W4A4 decode lost because everything around the GEMM stayed: a dynamic amax per projection, gate and up quantizing the same row twice, and separate global-scale and GELU kernels. Step 18's SGLang trace shows the shape that wins (43 us a layer), and `MLXCEL_NVFP4_W4A4_MLP=1` now builds it as one MLX primitive (`MlxcelNvfp4GeluMlp` in the CUDA `quantized.cpp` overlay), called from `gemma4::MLP::forward` for up to 32 rows:
+
+1. `mlxcel_nvfp4_quant_static` quantizes the MLP input once with the checkpoint's static `input_scale` (kept through the load only under this switch). With no amax pass, each thread owns one 16-value group.
+2. Gate and up run as Step 17's CUTLASS block-scaled FP4 GEMM against that one quantization. ModelOpt gives gate and up the same `input_scale` and `weight_scale_2` in every layer of this checkpoint, so one `alpha = input_scale * weight_scale_2` in the epilogue serves both; the loader declines the path for a checkpoint where they differ.
+3. The same quantization kernel, in its GeGLU form, computes gelu_tanh(gate) x up and quantizes it with the down projection's static scale.
+4. The down GEMM applies its own alpha in the epilogue.
+
+One layer, graphs on (nsys node trace):
+
+| Part | W4A16 (Step 18) | W4A4 MLP | SGLang |
+|---|---|---|---|
+| MLP, input quantization to down output | 71 to 94 us | 59 us | 43 us |
+| gate and up GEMMs | 22 us each, concurrent or not | 23.8 and 20.5 us concurrent (32 us span) | 21.8 us, one GEMM |
+| down GEMM | 25 us | 19.2 us | 14.9 us |
+| layer | 156 to 179 us | 145 us | 103 us |
+
+| pp512/tg256, graphs on, warmup 200 | Decode tok/s |
+|---|---|
+| W4A16 (default) | 92.77, 92.71 |
+| `MLXCEL_NVFP4_W4A4_MLP=1` | 98.04, 99.51 |
+
+Quality. `nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference` checks the primitive on random weights against an f32 reference of the dequantized weights: relative L2 error 0.15 to 0.17 per row of a five-row block (FP4 activation noise from two quantizations), and a doubled down alpha fails it. On the model the picture is mixed and not decisive. A 24-token chunk-mode trace (short chunks keep every forward at 32 rows or fewer, so the path is taken) disagrees with W4A16 on 16.9% of decided positions, with the candidate's perplexity 16.7% lower; the contiguous chain trace on README text was unusable (the reference predicts one token at most positions, perplexity 3.7e5). Against vLLM's greedy text on eight chat prompts, both mlxcel arms part from vLLM within the first few hundred characters (539 matching characters in total for W4A16, 595 for W4A4, out of 4266), and agree with each other longer (937) than with vLLM, since vLLM's attention and KV path differ too. W4A4 activations are what ModelOpt calibrated this checkpoint for and what vLLM and SGLang run, but the measurements here do not show it to be better or worse than W4A16, so the path stays opt-in.
+
+Remaining MLP gap to SGLang: gate and up as one GEMM (Step 17 measured 25.5 us stacked; it needs gate and up as adjacent planes, as the parked merge patch loads them), the down GEMM (19.2 against 14.9 us on the same 42 output tiles), and the GeGLU quantization kernel (4.4 us on 11 blocks).
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -479,6 +506,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | NVFP4 MLP GEMV memory depth | done, Step 15 (down 29.6 to 23.9 us, decode 88.5 to 91.2 tok/s); gate/up stacking measured +0.2%, parked |
 | bf16 attention GEMVs: q/k/v in one launch | measured, Step 16: one GEMV saves 1.6 ms of kernel time and no wall time, since the graph already runs q, k and v concurrently; stays opt-in |
 | bf16 GEMV memory depth (FlashInfer direct GEMV) | done, Step 18 (90.9 to 92.8 tok/s), all CUDA bf16/f16 single-vector GEMVs |
+| W4A4 MLP with static activation scales, one primitive | done as opt-in, Step 19 (92.7 to 98.0/99.5 tok/s); quality not shown better or worse than W4A16 |
 | Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |

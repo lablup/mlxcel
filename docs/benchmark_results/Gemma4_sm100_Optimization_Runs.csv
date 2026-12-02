@@ -267,3 +267,12 @@ s18-10,2026-12-03,18-sglang-direct-gemv,model,direct GEMV,test-fast,on,pp512/tg2
 s18-11,2026-12-03,18-sglang-direct-gemv,model,direct GEMV + fused QKV,test-fast,on,pp512/tg256 warmup200,decode,92.70,tok/s,MLXCEL_GEMMA4_ENABLE_FUSED_QKV=1
 s18-12,2026-12-03,18-sglang-direct-gemv,model,mlxcel GPU time per token (union),test-fast,on,pp512/tg64,gpu_time,11.92,ms,1472 kernels per token
 s18-13,2026-12-03,18-sglang-direct-gemv,model,q proj sliding direct,test-fast,on,pp512/tg64,kernel_time,18.5,us,was 26.9
+s19-01,2026-12-03,19-w4a4-mlp,model,W4A16 default,test-fast,on,pp512/tg256 warmup200,decode,92.77,tok/s,
+s19-02,2026-12-03,19-w4a4-mlp,model,W4A16 default,test-fast,on,pp512/tg256 warmup200,decode,92.71,tok/s,
+s19-03,2026-12-03,19-w4a4-mlp,model,W4A4 MLP,test-fast,on,pp512/tg256 warmup200,decode,98.04,tok/s,MLXCEL_NVFP4_W4A4_MLP=1
+s19-04,2026-12-03,19-w4a4-mlp,model,W4A4 MLP,test-fast,on,pp512/tg256 warmup200,decode,99.51,tok/s,MLXCEL_NVFP4_W4A4_MLP=1
+s19-05,2026-12-03,19-w4a4-mlp,model,W4A4 MLP layer time,test-fast,on,pp512/tg64,layer_time,145,us,MLP 59 us
+s19-06,2026-12-03,19-w4a4-mlp,model,W4A4 down GEMM,test-fast,on,pp512/tg64,kernel_time,19.2,us,42 CTAs
+s19-07,2026-12-03,19-w4a4-mlp,quality,chunk24 trace decided disagreement,test-fast,off,README 24x24,disagreement,16.887,%,candidate ppl -16.7%
+s19-08,2026-12-03,19-w4a4-mlp,quality,vLLM greedy common chars W4A16,test-fast,off,8 prompts tg128,chars,539,chars,of 4266
+s19-09,2026-12-03,19-w4a4-mlp,quality,vLLM greedy common chars W4A4,test-fast,off,8 prompts tg128,chars,595,chars,of 4266
