@@ -226,6 +226,8 @@ def server_command(engine: str, args: argparse.Namespace, port: int) -> list[str
             "--ctx-size",
             str(mlxcel_ctx_size(args.shapes)),
             "--metrics",
+            "--host",
+            args.host,
             "--port",
             str(port),
         ]
@@ -241,6 +243,8 @@ def server_command(engine: str, args: argparse.Namespace, port: int) -> list[str
             str(vllm_max_model_len(args.shapes)),
             "--gpu-memory-utilization",
             "0.85",
+            "--host",
+            args.host,
             "--port",
             str(port),
         ]
@@ -254,6 +258,8 @@ def server_command(engine: str, args: argparse.Namespace, port: int) -> list[str
             args.model,
             "--quantization",
             "modelopt_fp4",
+            "--host",
+            args.host,
             "--port",
             str(port),
         ]
@@ -288,7 +294,15 @@ def client_command(
     result_dir: Path | None,
     result_filename: str | None,
 ) -> list[str]:
-    """A ``vllm bench serve`` invocation; ``result_dir=None`` is the warmup."""
+    """A ``vllm bench serve`` invocation; ``result_dir=None`` is the warmup.
+
+    The warmup uses ``--seed + 1``. With the default ``--random-range-ratio``
+    the random dataset draws its prompts from the seed alone, so a warmup on
+    the measured seed would send the first ``c`` measured prompts ahead of
+    time and every engine's prefix cache would serve them during the
+    measured run. The measured seed is the same for every engine.
+    """
+    seed = args.seed if result_dir is not None else args.seed + 1
     cmd = [
         client_binary(args),
         "bench",
@@ -313,7 +327,7 @@ def client_command(
         str(concurrency),
         "--ignore-eos",
         "--seed",
-        str(args.seed),
+        str(seed),
         "--percentile-metrics",
         "ttft,tpot,itl,e2el",
         "--metric-percentiles",
@@ -422,7 +436,7 @@ def wait_healthy(
             status, _ = http_get(host, port, path, timeout=5.0)
             if status == 200:
                 return
-        except OSError:
+        except (OSError, http.client.HTTPException):
             pass
         time.sleep(2.0)
     raise EngineError(
@@ -430,22 +444,53 @@ def wait_healthy(
     )
 
 
-def stop_server(proc: subprocess.Popen) -> None:
-    """SIGTERM the server's process group, SIGKILL it after the grace period."""
-    if proc.poll() is not None:
-        return
+def group_alive(pgid: int) -> bool:
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(pgid, 0)
     except ProcessLookupError:
-        return
-    try:
-        proc.wait(timeout=STOP_GRACE_S)
-    except subprocess.TimeoutExpired:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def stop_server(proc: subprocess.Popen, grace_s: float = STOP_GRACE_S) -> None:
+    """Stop the server's whole process group: SIGTERM, then SIGKILL after the grace period.
+
+    The server runs in its own session (``start_new_session=True``), so its
+    pid is the process group id. vLLM and SGLang keep GPU-holding children in
+    that group, which can outlive the leader, so the group is polled rather
+    than the leader. SIGINT and SIGTERM are ignored while stopping, so a
+    second Ctrl-C or a supervisor's SIGTERM cannot skip the SIGKILL and leave
+    a server holding the GPU after the driver exits.
+    """
+    pgid = proc.pid
+    previous = {}
+    for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            return
-        proc.wait(timeout=STOP_GRACE_S)
+            previous[sig] = signal.signal(sig, signal.SIG_IGN)
+        except ValueError:  # not the main thread
+            pass
+    try:
+        for sig, wait_s in ((signal.SIGTERM, grace_s), (signal.SIGKILL, grace_s)):
+            if not group_alive(pgid):
+                break
+            try:
+                os.killpg(pgid, sig)
+            except ProcessLookupError:
+                break
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline:
+                proc.poll()  # reap the leader so the group can empty
+                if not group_alive(pgid):
+                    break
+                time.sleep(0.2)
+        proc.poll()
+        if group_alive(pgid):
+            print(f"  warning: process group {pgid} survived SIGKILL", flush=True)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def engine_version(engine: str, args: argparse.Namespace) -> str:
@@ -497,7 +542,7 @@ def gpu_name() -> str:
 def scrape_decode_steps(host: str, port: int) -> dict[str, float] | None:
     try:
         status, body = http_get(host, port, "/metrics", timeout=10.0)
-    except OSError:
+    except (OSError, http.client.HTTPException):
         return None
     if status != 200:
         return None
@@ -588,6 +633,15 @@ def run_cell(
     return cell
 
 
+def portable_command(text: str) -> str:
+    """``server_args`` without this machine's paths: repo-relative, then ``~``."""
+    text = text.replace(str(REPO_ROOT) + os.sep, "")
+    home = os.path.expanduser("~")
+    if home and home != "~":
+        text = text.replace(home + os.sep, "~" + os.sep)
+    return text
+
+
 def csv_row(
     cell: CellResult,
     run_id: str,
@@ -623,7 +677,7 @@ def csv_row(
         "mean_itl_ms": num("mean_itl_ms"),
         "output_tok_s": num("output_throughput"),
         "request_tok_s": num("request_throughput"),
-        "server_args": server_args,
+        "server_args": portable_command(server_args),
     }
 
 
@@ -732,7 +786,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=8000, help="port for launched servers")
     p.add_argument("--external", default=None, metavar="URL",
                    help="benchmark an already-running server instead of launching one "
-                        "(one --engine only)")
+                        "(one --engine only; an mlxcel server needs --metrics for the guard)")
     p.add_argument("--mlxcel-bin", default=str(REPO_ROOT / "target/release/mlxcel-server"))
     p.add_argument("--vllm-venv", default="~/venvs/vllm",
                    help="venv holding vLLM; its `vllm` is also the default client")
@@ -820,6 +874,7 @@ def main(argv: list[str] | None = None) -> int:
     cells: list[CellResult] = []
     labels: dict[str, str] = {}
     rows_written = 0
+    aborted: list[str] = []
     interrupted = False
     for engine in engines:
         proc: subprocess.Popen | None = None
@@ -855,7 +910,6 @@ def main(argv: list[str] | None = None) -> int:
 
             version = engine_version(engine, args)
             labels[engine] = f"{engine} {version}" if version != "unknown" else engine
-            engine_rows = []
             for shape in args.shapes:
                 for c in args.concurrency:
                     cell = run_cell(args, engine, host, port, shape, c, out_dir)
@@ -864,12 +918,14 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"  {engine} {shape.label} c={c}: FAILED: {cell.reason}",
                               flush=True)
                     elif cell.status == "ok":
-                        engine_rows.append(
-                            csv_row(cell, run_id, date, version, sha, gpu, args.model, cmd_text)
+                        # Appended per cell so an interrupt keeps the finished cells.
+                        append_csv(
+                            args.csv,
+                            [csv_row(cell, run_id, date, version, sha, gpu, args.model, cmd_text)],
                         )
-            append_csv(args.csv, engine_rows)
-            rows_written += len(engine_rows)
+                        rows_written += 1
         except EngineError as exc:
+            aborted.append(engine)
             print(f"  {engine}: aborted: {exc}", flush=True)
         except KeyboardInterrupt:
             interrupted = True
@@ -890,7 +946,9 @@ def main(argv: list[str] | None = None) -> int:
     bad = [c for c in cells if c.status != "ok"]
     if interrupted:
         return 130
-    return 1 if bad or not cells else 0
+    if aborted:
+        print(f"aborted engine(s): {', '.join(aborted)}")
+    return 1 if bad or aborted or not cells else 0
 
 
 if __name__ == "__main__":

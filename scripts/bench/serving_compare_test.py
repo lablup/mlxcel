@@ -29,6 +29,7 @@ import io
 import pathlib
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -124,33 +125,35 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(
             sc.server_command("mlxcel", args, 9000),
             ["/b/mlxcel-server", "-m", "m", "--parallel", "32", "--ctx-size", "524288",
-             "--metrics", "--port", "9000", "--max-batch-prefill", "4"],
+             "--metrics", "--host", "127.0.0.1", "--port", "9000", "--max-batch-prefill", "4"],
         )
         self.assertEqual(sc.mlxcel_ctx_size([sc.Shape(512, 128)]), 65536)
         self.assertEqual(sc.mlxcel_ctx_size([sc.Shape(1536, 256)]), 65536)
         vllm = sc.server_command("vllm", args, 9000)
-        self.assertEqual(vllm[:3], ["/v/bin/vllm", "serve", "m"])
+        self.assertEqual(vllm[:3], [sc.venv_bin("/v", "vllm"), "serve", "m"])
         self.assertIn("modelopt", vllm)
         self.assertEqual(sc.vllm_max_model_len([sc.Shape(512, 128)]), 8192)
         self.assertEqual(sc.vllm_max_model_len([sc.Shape(512, 128), sc.Shape(8192, 128)]), 16384)
         sgl = sc.server_command("sglang", args, 9000)
-        self.assertEqual(sgl[:3], ["/s/bin/python", "-m", "sglang.launch_server"])
+        self.assertEqual(sgl[:3], [sc.venv_bin("/s", "python"), "-m", "sglang.launch_server"])
         self.assertIn("modelopt_fp4", sgl)
 
     def test_client_command(self):
         args = args_for("--engine", "vllm", "--vllm-venv", "/v", "--seed", "7")
         warm = sc.client_command(args, "http://h:1", sc.Shape(512, 128), 8, 8, None, None)
-        self.assertEqual(warm[:3], ["/v/bin/vllm", "bench", "serve"])
+        self.assertEqual(warm[:3], [sc.venv_bin("/v", "vllm"), "bench", "serve"])
         self.assertNotIn("--save-result", warm)
         for flag in ("--ignore-eos", "--max-concurrency", "--random-input-len"):
             self.assertIn(flag, warm)
-        self.assertEqual(warm[warm.index("--seed") + 1], "7")
+        # The warmup draws different prompts so no measured prompt is pre-cached.
+        self.assertEqual(warm[warm.index("--seed") + 1], "8")
         self.assertEqual(warm[warm.index("--backend") + 1], "openai-chat")
         self.assertEqual(warm[warm.index("--endpoint") + 1], "/v1/chat/completions")
         meas = sc.client_command(args, "http://h:1", sc.Shape(512, 128), 8, 32,
                                  pathlib.Path("/out"), "x.json")
         self.assertEqual(meas[meas.index("--num-prompts") + 1], "32")
         self.assertEqual(meas[meas.index("--result-filename") + 1], "x.json")
+        self.assertEqual(meas[meas.index("--seed") + 1], "7")
 
     def test_dry_run_launches_nothing(self):
         out = io.StringIO()
@@ -177,6 +180,29 @@ class CommandTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             sc.main(["--engine", "mlxcel", "--engine", "vllm", "--model", "m",
                      "--external", "http://127.0.0.1:1"])
+
+
+@unittest.skipIf(sys.platform == "win32", "process groups are POSIX only")
+class StopServerTest(unittest.TestCase):
+    def test_stop_kills_children_that_outlive_the_leader(self):
+        import subprocess
+
+        # The leader exits on SIGTERM at once; its child ignores SIGTERM.
+        script = (
+            "import os, signal, subprocess, sys, time\n"
+            "subprocess.Popen([sys.executable, '-c', "
+            "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "time.sleep(60)'])\n"
+            "time.sleep(60)\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", script], start_new_session=True)
+        time.sleep(0.5)
+        sc.stop_server(proc, grace_s=1.0)
+        self.assertFalse(sc.group_alive(proc.pid))
+
+    def test_portable_command(self):
+        text = f"{sc.REPO_ROOT}/target/release/mlxcel-server -m models/x"
+        self.assertEqual(sc.portable_command(text), "target/release/mlxcel-server -m models/x")
 
 
 class OutputTest(unittest.TestCase):

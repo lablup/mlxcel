@@ -47,7 +47,7 @@ python3 scripts/bench/serving_compare.py --dry-run \
     --engine mlxcel --engine vllm --engine sglang --model nvidia/Gemma-4-31B-IT-NVFP4
 ```
 
-To benchmark a server you started yourself (for example under `nsys`), pass `--external URL` with exactly one `--engine`; the driver skips the launch and the stop:
+To benchmark a server you started yourself (for example under `nsys`), pass `--external URL` with exactly one `--engine`; the driver skips the launch and the stop. Start an mlxcel server with `--metrics`, or every mlxcel cell is NOT COMPARABLE:
 
 ```bash
 python3 scripts/bench/serving_compare.py --engine mlxcel \
@@ -58,28 +58,28 @@ python3 scripts/bench/serving_compare.py --engine mlxcel \
 
 | Engine | Default command | Health endpoint |
 |---|---|---|
-| mlxcel | `target/release/mlxcel-server -m MODEL --parallel 32 --ctx-size 65536 --metrics --port P` | `/health` |
-| vLLM | `VLLM_VENV/bin/vllm serve MODEL --quantization modelopt --max-model-len 8192 --gpu-memory-utilization 0.85 --port P` | `/health` |
-| SGLang | `SGLANG_VENV/bin/python -m sglang.launch_server --model-path MODEL --quantization modelopt_fp4 --port P` | `/v1/models` |
+| mlxcel | `target/release/mlxcel-server -m MODEL --parallel 32 --ctx-size 65536 --metrics --host H --port P` | `/health` |
+| vLLM | `VLLM_VENV/bin/vllm serve MODEL --quantization modelopt --max-model-len 8192 --gpu-memory-utilization 0.85 --host H --port P` | `/health` |
+| SGLang | `SGLANG_VENV/bin/python -m sglang.launch_server --model-path MODEL --quantization modelopt_fp4 --host H --port P` | `/v1/models` |
 
-`--mlxcel-args`, `--vllm-args` and `--sglang-args` append to these commands; their values start with `--`, so pass them with `=` (`--mlxcel-args='--max-batch-prefill 4'`). `--mlxcel-bin`, `--vllm-venv` and `--sglang-venv` set the executable paths. `--metrics` is part of the mlxcel command because the guard reads `/metrics`. Two windows are sized from the requested shapes so the long-prompt shape fits; both keep the epic's values when every shape fits (input + output + 256 template tokens). vLLM's `--max-model-len` stays 8192 or becomes the next power of two (16384 for `8192x128`). mlxcel's explicit `--parallel 32` splits `--ctx-size` into 32 per-slot windows of 2048 tokens at 65536, so a longer shape raises `--ctx-size` to 32 times the next power of two (524288 for `8192x128`).
+`--mlxcel-args`, `--vllm-args` and `--sglang-args` append to these commands; their values start with `--`, so pass them with `=` (`--mlxcel-args='--max-batch-prefill 4'`). `--mlxcel-bin`, `--vllm-venv` and `--sglang-venv` set the executable paths. `H` and `P` are `--host` (default 127.0.0.1, so no engine exposes an unauthenticated endpoint beyond the host) and `--port` (default 8000). `--metrics` is part of the mlxcel command because the guard reads `/metrics`. Two windows are sized from the requested shapes so the long-prompt shape fits; both keep the epic's values when every shape fits (input + output + 256 template tokens). vLLM's `--max-model-len` stays 8192 or becomes the next power of two (16384 for `8192x128`). mlxcel's explicit `--parallel 32` splits `--ctx-size` into 32 per-slot windows of 2048 tokens at 65536, so a longer shape raises `--ctx-size` to 32 times the next power of two (524288 for `8192x128`).
 
-Each launched server runs in its own process group with its log in `OUT_DIR/<engine>_server.log`. The driver waits up to `--startup-timeout` seconds (default 900, since model load is slow) for the health endpoint; a server that exits or does not become healthy aborts that engine with the log tail and the driver moves to the next engine. A port already in use is an error before launch. The server is stopped with SIGTERM to its process group and SIGKILL after 30 s, also on Ctrl-C and on SIGTERM to the driver.
+Each launched server runs in its own process group with its log in `OUT_DIR/<engine>_server.log`. The driver waits up to `--startup-timeout` seconds (default 900, since model load is slow) for the health endpoint; a server that exits or does not become healthy aborts that engine with the log tail and the driver moves to the next engine. A port already in use is an error before launch. The server is stopped with SIGTERM to its process group and SIGKILL to the group after 30 s, also on Ctrl-C and on SIGTERM to the driver. The whole group is waited on, not only the leader, because vLLM and SGLang keep GPU-holding child processes that can outlive it, and further interrupts are ignored while the stop runs so the SIGKILL is never skipped.
 
 ### Cells
 
 The default ladder is `--concurrency 1,8,32` and `--shapes 512x128,8192x128` (input x output tokens). Per cell:
 
-1. One warmup run with `--num-prompts` equal to the concurrency, discarded.
+1. One warmup run with `--num-prompts` equal to the concurrency, discarded. It uses `--seed + 1`: the random dataset draws its prompts from the seed, so a warmup on the measured seed would send the first `c` measured prompts ahead of time and each engine's prefix cache would serve them in the measured run.
 2. The measured run with `--num-prompts 16` at c=1 and `4 * c` otherwise.
 
-Both runs use `--backend openai-chat --endpoint /v1/chat/completions --dataset-name random --random-input-len I --random-output-len O --ignore-eos --max-concurrency c` and the same `--seed` (default 0) for every engine. `--client-args` appends to the client command, `--tokenizer` names a tokenizer when the client cannot load one from `--model`, and `--cell-timeout` (default 3600 s) bounds each client run.
+Both runs use `--backend openai-chat --endpoint /v1/chat/completions --dataset-name random --random-input-len I --random-output-len O --ignore-eos --max-concurrency c` and the same measured `--seed` (default 0) for every engine. `--client-args` appends to the client command, `--tokenizer` names a tokenizer when the client cannot load one from `--model`, and `--cell-timeout` (default 3600 s) bounds each client run.
 
 ## Outputs
 
 - **Raw JSON**: one `vllm bench serve` result per cell, `OUT_DIR/<engine>_<I>x<O>_c<c>.json`. `--out-dir` defaults to `bench_results/serving/<UTC timestamp>/`, which is gitignored. Client output goes to `OUT_DIR/<engine>_client.log`.
 - **Table**: a Markdown table per shape on stdout, in the epic's column layout (`TPOT c=1 | TTFT c=1 | output tok/s c=8 | output tok/s c=32 | TPOT c=32` for the default ladder). Times are means.
-- **CSV**: one row per comparable cell appended to `--csv` (default `docs/benchmark_results/serving_compare.csv`, created with a header if missing), with columns `run_id,date,engine,engine_version,git_sha,gpu,model,input_len,output_len,concurrency,num_prompts,mean_ttft_ms,p99_ttft_ms,mean_tpot_ms,p99_tpot_ms,mean_itl_ms,output_tok_s,request_tok_s,server_args`. `engine_version` comes from `mlxcel-server --version`, `vllm --version`, or `import sglang; sglang.__version__`; `git_sha` is this checkout's HEAD.
+- **CSV**: one row per comparable cell appended to `--csv` (default `docs/benchmark_results/serving_compare.csv`, created with a header if missing), with columns `run_id,date,engine,engine_version,git_sha,gpu,model,input_len,output_len,concurrency,num_prompts,mean_ttft_ms,p99_ttft_ms,mean_tpot_ms,p99_tpot_ms,mean_itl_ms,output_tok_s,request_tok_s,server_args`. `engine_version` comes from `mlxcel-server --version`, `vllm --version`, or `import sglang; sglang.__version__`; `git_sha` is this checkout's HEAD. `server_args` is the launch command with repo-relative and `~` paths (`external:URL` with `--external`). Rows are appended as each cell finishes, so an interrupted run keeps the finished cells.
 
 ## Attribution guard
 
@@ -89,7 +89,7 @@ A cell is reported only when the run is what it claims to be, following the `NOT
 - the completed output tokens are fewer than `num_prompts * output_len`, which means an EOS ended a request early and `--ignore-eos` was not honoured;
 - for mlxcel, the `mlxcel_batch_decode_steps_total` counter scraped from `/metrics` before and after the measured run did not move, or `/metrics` was unavailable.
 
-A client that exits non-zero marks the cell `FAILED` on stdout and writes no row. The process exits 1 when any cell was not reported, 130 when interrupted.
+A client that exits non-zero marks the cell `FAILED` on stdout and writes no row. The process exits 1 when any cell was not reported or any engine aborted, 130 when interrupted.
 
 ## Tests
 

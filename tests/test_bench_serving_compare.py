@@ -25,7 +25,12 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts" / "bench"))
 
-from serving_compare_test import CommandTest, GuardTest, OutputTest  # noqa: E402,F401
+from serving_compare_test import (  # noqa: E402,F401
+    CommandTest,
+    GuardTest,
+    OutputTest,
+    StopServerTest,
+)
 
 if __name__ == "__main__":
     unittest.main()
