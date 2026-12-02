@@ -431,6 +431,10 @@
       ]
     },
     {
+      "name": "diffusing_interval",
+      "sub_fields": []
+    },
+    {
       "name": "model_is_gemma4_family",
       "sub_fields": []
     }

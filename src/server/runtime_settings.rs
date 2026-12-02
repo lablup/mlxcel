@@ -157,6 +157,7 @@ pub const CLASSIFIED_SERVER_CONFIG_FIELDS: &[&str] = &[
     "serving_bind",
     "cluster_auth",
     "max_denoising_steps",
+    "diffusing_interval",
     "diffusion_sampler",
     "diffusion_threshold",
     "loop_detection",
@@ -534,7 +535,9 @@ fn read_only_reason(field: &str) -> &'static str {
         | "draft_kind"
         | "draft_block_size"
         | "prompt_lookup_max_batch"
-        | "sleep_idle_seconds" => WORKER_REASON,
+        | "sleep_idle_seconds"
+        // The diffusion worker takes its progress-update interval at spawn.
+        | "diffusing_interval" => WORKER_REASON,
         _ => MODEL_REASON,
     }
 }
@@ -701,6 +704,7 @@ fn read_only_value(config: &ServerConfig, field: &str) -> Value {
         // ClusterAuth handle contains derived secret material and must never
         // enter the settings response.
         "cluster_auth" => json!({"configured": config.cluster_auth.is_some()}),
+        "diffusing_interval" => json!(config.diffusing_interval),
         "model_is_gemma4_family" => json!(config.model_is_gemma4_family),
         _ => unreachable!("read-only ServerConfig field missing from schema: {field}"),
     }
@@ -743,7 +747,8 @@ fn read_only_kind(field: &str) -> KnobKind {
         | "prefill_chunk_size_contended"
         | "max_batch_prefill"
         | "vision_cache_size"
-        | "video_max_frames" => KnobKind::Int,
+        | "video_max_frames"
+        | "diffusing_interval" => KnobKind::Int,
         "model_aliases"
         | "model_tags"
         | "prefill_peers"

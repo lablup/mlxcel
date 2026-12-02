@@ -144,6 +144,7 @@ export const startupSettingStrings = [
   { key: 'settings.startup.serving_bind', en: 'Serving bind address', ko: '서빙 바인드 주소', test_id: 'settings-startup-serving-bind' },
   { key: 'settings.startup.cluster_auth', en: 'Cluster authentication', ko: '클러스터 인증', test_id: 'settings-startup-cluster-auth' },
   { key: 'settings.startup.cluster_auth.configured', en: 'Configured', ko: '설정됨', test_id: 'settings-startup-cluster-auth-configured' },
+  { key: 'settings.startup.diffusing_interval', en: 'Diffusion update interval', ko: '디퓨전 업데이트 간격', test_id: 'settings-startup-diffusing-interval' },
   { key: 'settings.startup.model_is_gemma4_family', en: 'Gemma 4 family model', ko: 'Gemma 4 계열 모델', test_id: 'settings-startup-model-is-gemma4-family' },
 ] as const;
 
