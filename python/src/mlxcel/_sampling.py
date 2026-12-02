@@ -25,14 +25,13 @@ _OPENAI_FIELDS: Tuple[str, ...] = (
     "logit_bias",
     "n",
     "logprobs",
-    "top_logprobs",
 )
 
 # Fields the OpenAI SDK accepts only on ``chat.completions.create``. For the
 # plain ``completions.create`` endpoint the SDK raises ``TypeError`` on these,
 # so they are routed through ``extra_body`` instead (the mlxcel/llguidance
-# server reads constrained-decoding settings from the raw request body).
-_CHAT_ONLY_FIELDS: Tuple[str, ...] = ("response_format",)
+# server reads them from the raw request body).
+_CHAT_ONLY_FIELDS: Tuple[str, ...] = ("response_format", "top_logprobs")
 
 # Server-specific sampling knobs forwarded via ``extra_body``. These are not in
 # the OpenAI schema; the server reads them from the raw request body.
@@ -76,10 +75,10 @@ def build_params(kwargs: Dict[str, Any], *, chat: bool = True) -> Dict[str, Any]
     extra_body: Dict[str, Any] = {}
 
     # A caller-provided extra_body is applied last so it wins on conflicts.
-    caller_extra_body = kwargs.pop("extra_body", None)
+    caller_extra_body = kwargs.get("extra_body")
 
     for key, value in kwargs.items():
-        if value is None:
+        if key == "extra_body" or value is None:
             continue
         if key in _OPENAI_FIELDS:
             params[key] = value
