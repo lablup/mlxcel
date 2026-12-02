@@ -110,8 +110,28 @@ fn nvfp4_group_16_is_accepted() {
         PleManifest::from_value(&value, &path, None)
             .unwrap()
             .quantization,
-        PleQuantization::Nvfp4x16
+        PleQuantization::from_fields(Some(4), Some(16), Some("nvfp4")).unwrap()
     );
+}
+
+#[test]
+fn nvfp4_requires_whole_32_value_blocks_per_row() {
+    let (_dir, mut value, path) = fixture(interleaved_manifest);
+    value["quantization"] = json!({"bits": 4, "group_size": 16, "mode": "nvfp4"});
+    value["row_count"] = json!(1);
+    for (width, stride) in [(48, 27), (64, 36)] {
+        value["row_width"] = json!(width);
+        value["row_stride"] = json!(stride);
+        std::fs::write(path.with_file_name("rows"), vec![0; stride]).unwrap();
+        let result = PleManifest::from_value(&value, &path, None);
+        if width == 48 {
+            let error = result.unwrap_err();
+            assert_eq!(error.field, "row_width");
+            assert!(error.to_string().contains("32"), "{error}");
+        } else {
+            result.unwrap();
+        }
+    }
 }
 
 #[test]
@@ -133,7 +153,7 @@ fn rejects_an_unsupported_version() {
 #[test]
 fn rejects_an_unsupported_quantization() {
     let (_dir, mut value, path) = fixture(ranges_manifest);
-    value["quantization"] = json!({"bits": 8, "group_size": 32, "mode": "affine"});
+    value["quantization"] = json!({"bits": 7, "group_size": 32, "mode": "affine"});
     assert_field(&value, &path, "quantization");
 }
 

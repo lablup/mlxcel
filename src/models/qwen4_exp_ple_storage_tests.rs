@@ -40,24 +40,31 @@ const IDS: [i64; 7] = [7, 0, 3, 3, 5, 0, 1];
 
 #[derive(Clone, Copy, Debug)]
 enum Quant {
-    Affine,
+    Affine(usize),
     Nvfp4,
 }
 
-const QUANTS: [Quant; 2] = [Quant::Affine, Quant::Nvfp4];
+const QUANTS: [Quant; 2] = [Quant::Affine(4), Quant::Nvfp4];
 const LAYOUTS: [PrepareLayout; 2] = [PrepareLayout::SafetensorsRanges, PrepareLayout::Interleaved];
 
 impl Quant {
+    fn bits(self) -> usize {
+        match self {
+            Self::Affine(bits) => bits,
+            Self::Nvfp4 => 4,
+        }
+    }
+
     fn group(self) -> usize {
         match self {
-            Self::Affine => 32,
+            Self::Affine(_) => 32,
             Self::Nvfp4 => 16,
         }
     }
 
     fn mode(self) -> &'static str {
         match self {
-            Self::Affine => "affine",
+            Self::Affine(_) => "affine",
             Self::Nvfp4 => "nvfp4",
         }
     }
@@ -65,7 +72,7 @@ impl Quant {
     /// Tensors of one shard as `(suffix, dtype, shape, bytes)`.
     fn tensors(self, shard: u64) -> Vec<(&'static str, &'static str, Vec<u64>, Vec<u8>)> {
         let rows = ROWS_PER_SHARD;
-        let words = (ROW_WIDTH / 8) as u64;
+        let words = (ROW_WIDTH * self.bits() / 32) as u64;
         let groups = (ROW_WIDTH / self.group()) as u64;
         let mix = |seed: u64| -> u64 {
             (seed.wrapping_add(shard).wrapping_mul(0x9E37_79B9) >> 7) & 0xFFFF_FFFF
@@ -77,7 +84,7 @@ impl Quant {
         let bias_bf16 =
             |i: u64| -> [u8; 2] { (0x3E00u16 + (mix(i + 9) % 64) as u16).to_le_bytes() };
         match self {
-            Self::Affine => vec![
+            Self::Affine(_) => vec![
                 ("weight", "U32", vec![rows, words], weight),
                 (
                     "scales",
@@ -149,7 +156,8 @@ fn write_checkpoint(dir: &Path, quant: Quant) {
         serde_json::to_vec(&json!({"metadata": {}, "weight_map": weight_map})).unwrap(),
     )
     .unwrap();
-    let quantization = json!({"group_size": quant.group(), "bits": 4, "mode": quant.mode()});
+    let quantization =
+        json!({"group_size": quant.group(), "bits": quant.bits(), "mode": quant.mode()});
     std::fs::write(
         dir.join("config.json"),
         serde_json::to_vec(
@@ -186,7 +194,7 @@ fn resident_table(quant: Quant) -> ShardedEmbedding {
         "rms_norm_eps": 1e-6, "vocab_size": 100, "max_position_embeddings": 128,
         "split_ngram_parts": SHARDS, "eos_token_id": 3,
         "rope_parameters": {"type": "default", "mrope_section": [1, 1, 0], "rope_theta": 10000.0, "partial_rotary_factor": 1.0},
-        "quantization": {"group_size": quant.group(), "bits": 4, "mode": quant.mode()},
+        "quantization": {"group_size": quant.group(), "bits": quant.bits(), "mode": quant.mode()},
     });
     let config = serde_json::from_value::<Qwen4ExpConfig>(fixture)
         .unwrap()
@@ -274,6 +282,35 @@ fn external_equals_resident_for_every_layout_and_quantization() {
 }
 
 #[test]
+fn affine_bit_widths_match_full_shard_dequantization() {
+    let ids = IDS.map(|id| id as i32);
+    let indices = mlxcel_core::from_slice_i32(&ids, &[ids.len() as i32]);
+    for bits in [1, 2, 3, 4, 5, 6, 8] {
+        let quant = Quant::Affine(bits);
+        let weights = resident_weights(quant);
+        let mut shards = Vec::new();
+        for shard in 0..SHARDS {
+            let prefix = format!("{PREFIX}.shards.{shard}");
+            let weight = &weights[&format!("{prefix}.weight")];
+            let scales = &weights[&format!("{prefix}.scales")];
+            let biases = &weights[&format!("{prefix}.biases")];
+            // SAFETY: biases is a live array owned by the fixture weight map.
+            shards.push(unsafe {
+                mlxcel_core::dequantize(weight, scales, &**biases, 32, bits as i32, "affine")
+            });
+        }
+        let refs: Vec<&MlxArray> = shards.iter().map(|array| &**array).collect();
+        let dense = mlxcel_core::concatenate_many(&refs, 0);
+        let want = evaluated(mlxcel_core::take(&dense, &indices, 0));
+        for layout in LAYOUTS {
+            let fixture = prepared(quant, layout, PleIoMode::Mmap, 0);
+            let got = evaluated(fixture.table.lookup(&IDS).unwrap());
+            assert_eq!(got, want, "{bits}-bit affine, {layout:?}");
+        }
+    }
+}
+
+#[test]
 fn every_io_mode_returns_the_same_bits() {
     for quant in QUANTS {
         let resident = resident_table(quant);
@@ -288,7 +325,7 @@ fn every_io_mode_returns_the_same_bits() {
 
 #[test]
 fn gather_ahead_fills_the_cache_without_changing_lookups() {
-    let quant = Quant::Affine;
+    let quant = Quant::Affine(4);
     let resident = resident_table(quant);
     for layout in LAYOUTS {
         let fixture = prepared(quant, layout, PleIoMode::Direct, 1 << 20);
@@ -320,7 +357,7 @@ fn a_cache_smaller_than_a_lookup_still_returns_every_row() {
 #[test]
 fn a_view_drops_the_table_keys_from_its_index_and_accounts_for_only_the_cache() {
     let source = TempDir::new().unwrap();
-    write_checkpoint(source.path(), Quant::Affine);
+    write_checkpoint(source.path(), Quant::Affine(4));
     let view = TempDir::new().unwrap();
     prepare_external_ple_model(
         source.path(),
@@ -361,7 +398,7 @@ fn a_view_drops_the_table_keys_from_its_index_and_accounts_for_only_the_cache() 
 #[test]
 fn the_helper_refuses_a_non_empty_target_and_a_checkpoint_without_a_table() {
     let source = TempDir::new().unwrap();
-    write_checkpoint(source.path(), Quant::Affine);
+    write_checkpoint(source.path(), Quant::Affine(4));
     let occupied = TempDir::new().unwrap();
     std::fs::write(occupied.path().join("x"), b"x").unwrap();
     assert!(
@@ -441,7 +478,7 @@ fn the_helper_refuses_a_shard_path_leaving_the_checkpoint() {
     let root = TempDir::new().unwrap();
     let source = root.path().join("source");
     std::fs::create_dir(&source).unwrap();
-    write_checkpoint(&source, Quant::Affine);
+    write_checkpoint(&source, Quant::Affine(4));
     std::fs::copy(
         source.join("model-00001.safetensors"),
         root.path().join("outside.safetensors"),
@@ -455,7 +492,7 @@ fn the_helper_refuses_a_shard_path_leaving_the_checkpoint() {
 #[test]
 fn the_helper_refuses_to_link_a_shard_over_a_file_it_rewrites() {
     let source = TempDir::new().unwrap();
-    write_checkpoint(source.path(), Quant::Affine);
+    write_checkpoint(source.path(), Quant::Affine(4));
     point_index_at(source.path(), "model.other.weight", "config.json");
     let error = prepare_error(source.path());
     assert!(error.contains("not a .safetensors file"), "{error}");
@@ -465,7 +502,7 @@ fn the_helper_refuses_to_link_a_shard_over_a_file_it_rewrites() {
 #[test]
 fn the_helper_refuses_to_copy_a_symlink_leaving_the_checkpoint() {
     let source = TempDir::new().unwrap();
-    write_checkpoint(source.path(), Quant::Affine);
+    write_checkpoint(source.path(), Quant::Affine(4));
     let outside = TempDir::new().unwrap();
     std::fs::write(outside.path().join("secret"), b"secret").unwrap();
     std::os::unix::fs::symlink(
@@ -480,7 +517,7 @@ fn the_helper_refuses_to_copy_a_symlink_leaving_the_checkpoint() {
 #[test]
 fn the_helper_does_not_let_a_source_file_replace_the_manifest() {
     let source = TempDir::new().unwrap();
-    write_checkpoint(source.path(), Quant::Affine);
+    write_checkpoint(source.path(), Quant::Affine(4));
     std::fs::write(source.path().join(MANIFEST_NAME), b"planted").unwrap();
     let view = TempDir::new().unwrap();
     prepare_external_ple_model(source.path(), view.path(), &PrepareOptions::default()).unwrap();
@@ -493,13 +530,29 @@ fn the_helper_does_not_let_a_source_file_replace_the_manifest() {
 #[test]
 fn the_helper_refuses_a_header_size_past_the_end_of_the_file() {
     let source = TempDir::new().unwrap();
-    write_checkpoint(source.path(), Quant::Affine);
+    write_checkpoint(source.path(), Quant::Affine(4));
     let path = source.path().join("model-00001.safetensors");
     let mut file = std::fs::read(&path).unwrap();
     file[..8].copy_from_slice(&u64::MAX.to_le_bytes());
     std::fs::write(path, file).unwrap();
     let error = prepare_error(source.path());
     assert!(error.contains("header size"), "{error}");
+}
+
+#[test]
+fn the_helper_rejects_shards_with_different_affine_bits() {
+    let source = TempDir::new().unwrap();
+    write_checkpoint(source.path(), Quant::Affine(3));
+    let config_path = source.path().join("config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["quantization"][format!("{PREFIX}.shards.1")] =
+        json!({"bits": 8, "group_size": 32, "mode": "affine"});
+    std::fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let error = prepare_error(source.path());
+    assert!(
+        error.contains("all PLE shards must use the same quantization"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -563,7 +616,7 @@ fn the_manifest_path_must_stay_in_the_model_directory() {
 #[test]
 fn a_panicking_gather_ahead_clears_the_in_flight_flag() {
     let prepared = prepared(
-        Quant::Affine,
+        Quant::Affine(4),
         PrepareLayout::Interleaved,
         PleIoMode::Mmap,
         1 << 20,
