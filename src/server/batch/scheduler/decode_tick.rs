@@ -624,6 +624,9 @@ impl BatchScheduler {
         input: &mlxcel_core::MlxArray,
         params: &FusedSampleParams,
     ) -> Option<DecodeLookahead> {
+        // Pad rows that bring the step to its bucket size (#3667); none
+        // outside the pooled CUDA path.
+        let pad_rows = self.decode_pad_rows_for(seq_ids);
         // Every row's token bias, in the per-row sampler's chain position.
         // Without this the gate could not admit a biased row at all, which is
         // what kept `ignore_eos` and `logit_bias` requests on the synchronous
@@ -644,7 +647,10 @@ impl BatchScheduler {
         {
             self.decode_forward_calls += 1;
         }
-        match self.engine.submit(&batch, params, &biases) {
+        match self
+            .engine
+            .submit_padded(&batch, params, &biases, &pad_rows)
+        {
             Ok(tokens) => {
                 // The schedule itself succeeded; the collect half evaluates
                 // the tokens through its own guard.
@@ -972,6 +978,7 @@ impl BatchScheduler {
     ) {
         let context = self.context_bound();
         let batch = StepBatch { seq_ids, input };
+        let pad_rows = self.decode_pad_rows_for(seq_ids);
         let stepped = {
             let Some(seqs) = self.active_batch.get_rows_mut(seq_ids) else {
                 tracing::warn!("a sequence left the active batch before its decode step");
@@ -986,7 +993,7 @@ impl BatchScheduler {
             {
                 self.decode_forward_calls += 1;
             }
-            self.engine.step(&batch, &mut rows)
+            self.engine.step_padded(&batch, &mut rows, &pad_rows)
         };
         match stepped {
             Ok(out) => {
@@ -1285,6 +1292,12 @@ impl BatchScheduler {
 
                 tracing::debug!("Sequence {id} completed ({tokens_generated} tokens)");
             }
+        }
+
+        // An empty batch needs no pad rows (#3667): close them so an idle
+        // scheduler holds no sequence and no KV block of its own.
+        if self.active_batch.is_empty() {
+            self.release_decode_pad_rows();
         }
 
         if has_completed {

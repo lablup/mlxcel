@@ -144,26 +144,12 @@ fn run_full_batch_steps(sched: &mut BatchScheduler, steps: usize) -> usize {
     done
 }
 
-/// Blocks per layer slab, as the server's memory plan installs for this
-/// checkpoint at `--parallel 8 --ctx-size 16384`. The pool's own default of 32
-/// would split a layer over several slabs and keep it off the fused read.
-const SLAB_BLOCKS: usize = 512;
-
-/// `filler_words` pads every prompt: a few words keep the batch below the
-/// fused paged read's token floor (the gather path), a few hundred put it
-/// above (the fused v2 launch, `fused == true`).
-fn run(filler_words: usize, lookahead: bool, fused: bool) {
-    let Some(before_any) = mlxcel_core::memory::unified_alloc_stats() else {
-        skip_or_fail("the unified allocation counter exists on the CUDA backend only");
-        return;
-    };
-    let Some(path) = checkpoint() else {
-        return;
-    };
-    let _runtime = crate::initialize_runtime();
-    let (model, tokenizer) = crate::load_model(&path).expect("load checkpoint");
-    let topics = ["tides", "bridges", "bread", "comets"];
-    let prompts: Vec<Vec<i32>> = topics
+fn encode_prompts(
+    tokenizer: &MlxcelTokenizer,
+    topics: &[&str],
+    filler_words: usize,
+) -> Vec<Vec<i32>> {
+    topics
         .iter()
         .enumerate()
         .map(|(i, topic)| {
@@ -176,9 +162,26 @@ fn run(filler_words: usize, lookahead: bool, fused: bool) {
                 .map(|t| t as i32)
                 .collect()
         })
-        .collect();
+        .collect()
+}
+
+/// Blocks per layer slab, as the server's memory plan installs for this
+/// checkpoint at `--parallel 8 --ctx-size 16384`. The pool's own default of 32
+/// would split a layer over several slabs and keep it off the fused read.
+const SLAB_BLOCKS: usize = 512;
+
+/// A scheduler over the checkpoint with the server's slab size, and one
+/// encoded prompt per topic.
+fn new_scheduler(
+    path: &std::path::Path,
+    topics: &[&str],
+    filler_words: usize,
+) -> (BatchScheduler, Vec<Vec<i32>>) {
+    let _runtime = crate::initialize_runtime();
+    let (model, tokenizer) = crate::load_model(path).expect("load checkpoint");
+    let prompts = encode_prompts(&tokenizer, topics, filler_words);
     let (_tx, rx) = mpsc::channel();
-    let mut sched = BatchScheduler::with_config(
+    let sched = BatchScheduler::with_config(
         model,
         tokenizer,
         Vec::new(),
@@ -195,6 +198,25 @@ fn run(filler_words: usize, lookahead: bool, fused: bool) {
     )
     .with_paged_slab_blocks(Some(vec![SLAB_BLOCKS]));
     install_thread_local_default_stream(sched.generation_stream.as_ref());
+    (sched, prompts)
+}
+
+/// `filler_words` pads every prompt: a few words keep the batch below the
+/// fused paged read's token floor (the gather path), a few hundred put it
+/// above (the fused v2 launch, `fused == true`).
+fn run(filler_words: usize, lookahead: bool, fused: bool) {
+    let Some(before_any) = mlxcel_core::memory::unified_alloc_stats() else {
+        skip_or_fail("the unified allocation counter exists on the CUDA backend only");
+        return;
+    };
+    let Some(path) = checkpoint() else {
+        return;
+    };
+    let (mut sched, prompts) = new_scheduler(
+        &path,
+        &["tides", "bridges", "bread", "comets"],
+        filler_words,
+    );
     sched.lookahead_force_sync = !lookahead;
 
     let _rxs: Vec<_> = prompts.iter().map(|p| enqueue(&mut sched, p)).collect();
@@ -284,4 +306,105 @@ fn steady_decode_requests_no_unified_buffers_on_the_fused_path() {
 #[ignore = "needs a real checkpoint and the CUDA backend"]
 fn steady_decode_requests_no_unified_buffers_with_the_lookahead_pipeline() {
     run(600, true, true);
+}
+
+/// Tick until the scheduler is idle and return each request's tokens.
+fn drain(sched: &mut BatchScheduler, rxs: &[mpsc::Receiver<GenerateEvent>]) -> Vec<Vec<i32>> {
+    for _ in 0..(MAX_TOKENS * 8) {
+        match sched.decide_action() {
+            BatchSchedulerAction::Prefill(id) => {
+                sched.discard_lookahead();
+                sched.execute_prefill(id);
+            }
+            BatchSchedulerAction::Decode(ids) => sched.execute_decode_step(&ids),
+            BatchSchedulerAction::Idle => break,
+            other => panic!("unexpected scheduler action {other:?}"),
+        }
+        sched.finalize_completed();
+    }
+    rxs.iter()
+        .map(|rx| {
+            rx.try_iter()
+                .find_map(|event| match event {
+                    GenerateEvent::Done(result) => Some(result.generated_token_ids),
+                    GenerateEvent::Error(err) => panic!("generation error: {err}"),
+                    _ => None,
+                })
+                .expect("request finished")
+        })
+        .collect()
+}
+
+/// Three requests decode in the 4-row bucket with one pad row. Their greedy
+/// token streams must equal the ones the same scheduler produces with
+/// padding off, where the forward runs three rows.
+fn padded_matches_unpadded(filler_words: usize, lookahead: bool) {
+    if mlxcel_core::memory::unified_alloc_stats().is_none() {
+        skip_or_fail("decode padding exists on the CUDA backend only");
+        return;
+    }
+    let Some(path) = checkpoint() else {
+        return;
+    };
+    let (mut sched, prompts) = new_scheduler(&path, &["tides", "bridges", "bread"], filler_words);
+    sched.lookahead_force_sync = !lookahead;
+    if !sched.decode_padding {
+        skip_or_fail("decode padding is switched off (MLXCEL_DECODE_PADDING / MLXCEL_STEP_INPUTS)");
+        return;
+    }
+
+    let rxs: Vec<_> = prompts.iter().map(|p| enqueue(&mut sched, p)).collect();
+    let padded = drain(&mut sched, &rxs);
+    let padded_forwards = sched.decode_padded_forwards;
+    assert!(
+        padded_forwards >= MAX_TOKENS / 2,
+        "the three-row steps ran in the four-row bucket ({padded_forwards} padded forwards)"
+    );
+    assert!(
+        sched.decode_pad_rows.is_empty() && sched.engine.pool().active_count() == 0,
+        "an idle scheduler holds no pad row"
+    );
+
+    sched.decode_padding = false;
+    let rxs: Vec<_> = prompts.iter().map(|p| enqueue(&mut sched, p)).collect();
+    let unpadded = drain(&mut sched, &rxs);
+    assert_eq!(
+        sched.decode_padded_forwards, padded_forwards,
+        "the second run did not pad"
+    );
+
+    for (row, (with_pad, without)) in padded.iter().zip(&unpadded).enumerate() {
+        assert_eq!(
+            with_pad.len(),
+            MAX_TOKENS,
+            "request {row} ran to max_tokens"
+        );
+        assert_eq!(
+            with_pad, without,
+            "request {row}: the padded step changed a real row's tokens"
+        );
+    }
+    if let Some(buffers) = sched.step_input_buffers() {
+        let stats = buffers.stats();
+        assert_eq!(stats.rejected, 0);
+        assert_eq!(stats.unevaluated, 0);
+    }
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn padded_rows_leave_real_rows_unchanged_on_the_gather_path() {
+    padded_matches_unpadded(8, false);
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn padded_rows_leave_real_rows_unchanged_on_the_fused_path() {
+    padded_matches_unpadded(600, false);
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn padded_rows_leave_real_rows_unchanged_with_the_lookahead_pipeline() {
+    padded_matches_unpadded(600, true);
 }

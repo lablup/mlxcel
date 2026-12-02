@@ -86,7 +86,9 @@ impl BatchScheduler {
         // (no real KV caches), so we size the pool to cover both the active
         // batch and the prefill queue so requests can be queued while another
         // sequence is generating.
-        let pool_capacity = max_batch_size + max_queue_depth;
+        // Plus one slot per pad row a padded decode step can hold (#3667):
+        // a bucket never exceeds the batch limit, so that is below it.
+        let pool_capacity = max_batch_size + max_queue_depth + max_batch_size;
         // issue #350: resolve the model's reserved output-illegal placeholder
         // ids once, before `model` is moved into the scheduler. Empty for
         // non-multimodal models (zero cost on the enqueue path).
@@ -206,6 +208,10 @@ impl BatchScheduler {
             paged_handoff_geometry: None,
             decode_lookahead: None,
             step_inputs: Default::default(),
+            decode_padding: mlxcel_core::step_inputs::padding_enabled(),
+            decode_pad_rows: Vec::new(),
+            #[cfg(test)]
+            decode_padded_forwards: 0,
             // Honor MLXCEL_FORCE_SYNC=1 as the pipeline kill switch, probed once
             // here (the server worker is long-lived, so a per-tick getenv would
             // be pure overhead).

@@ -20,9 +20,15 @@
 //! each. Every other backend resolves to [`StepInputsSlot::Off`] and its
 //! decode step is the code it was before.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use mlxcel_core::cache::SequenceId;
 use mlxcel_core::step_inputs::{StepInputBuffers, StepInputScope};
 
-use super::BatchScheduler;
+use super::block_reclaim::decode_block_need;
+use super::{BatchScheduler, step_rows};
+
+static PAD_ROW_UNAVAILABLE_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Layers assumed when no memory plan sized the paged pool per layer.
 const UNPLANNED_LAYERS: usize = 64;
@@ -102,5 +108,86 @@ impl BatchScheduler {
                 StepInputsSlot::Off
             }
         }
+    }
+}
+
+impl BatchScheduler {
+    /// The pad rows that bring a decode step over `seq_ids` to its bucket
+    /// size ([`step_rows::decode_bucket_for`]), or none.
+    ///
+    /// Padding applies on the pooled CUDA path only: the persistent
+    /// step-input buffers are on, `MLXCEL_DECODE_PADDING` is not `0`, the
+    /// step has at least two rows, and every row keeps its KV in the paged
+    /// block pool. A dense or model-owned row (Gemma 4 on CUDA by default),
+    /// a single row, a step already at a bucket size, and a pool with no
+    /// slot or block to spare for a pad row all run unpadded, as before.
+    pub(super) fn decode_pad_rows_for(&mut self, seq_ids: &[SequenceId]) -> Vec<SequenceId> {
+        if !self.decode_padding
+            || seq_ids.len() < 2
+            || !matches!(self.step_inputs, StepInputsSlot::On(_))
+        {
+            return Vec::new();
+        }
+        let bucket = step_rows::decode_bucket_for(seq_ids.len(), self.active_batch.max_size());
+        let pad = bucket - seq_ids.len();
+        if pad == 0 || !seq_ids.iter().all(|&id| self.row_is_pooled(id)) {
+            return Vec::new();
+        }
+        while self.decode_pad_rows.len() < pad {
+            let Some(id) = self.open_decode_pad_row(seq_ids) else {
+                if !PAD_ROW_UNAVAILABLE_LOGGED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        rows = seq_ids.len(),
+                        bucket,
+                        "no pool slot or KV block to spare for a decode pad row; the step runs \
+                         unpadded (logged once)"
+                    );
+                }
+                return Vec::new();
+            };
+            self.decode_pad_rows.push(id);
+        }
+        #[cfg(test)]
+        {
+            self.decode_padded_forwards += 1;
+        }
+        self.decode_pad_rows[..pad].to_vec()
+    }
+
+    /// Close every pad row. Called when the batch empties, so an idle
+    /// scheduler holds no sequence and no block of its own.
+    pub(super) fn release_decode_pad_rows(&mut self) {
+        for id in std::mem::take(&mut self.decode_pad_rows) {
+            self.engine.close(id);
+        }
+    }
+
+    /// Whether every layer of `id` keeps its KV in the paged block pool as
+    /// plain per-layer caches, the layout the padded forward handles.
+    fn row_is_pooled(&mut self, id: SequenceId) -> bool {
+        let pool = self.engine.pool_mut();
+        if pool.layer_state(id).is_some() {
+            return false;
+        }
+        pool.get_caches_mut(id).is_some_and(|caches| {
+            !caches.is_empty() && caches.iter().all(|cache| cache.is_paged_backed())
+        })
+    }
+
+    /// Open one pad row, or `None` when the pool has no slot for it, it does
+    /// not come out pooled, or its one block per layer would take budget this
+    /// step's real rows (and the lookahead prime behind them) may need.
+    fn open_decode_pad_row(&mut self, seq_ids: &[SequenceId]) -> Option<SequenceId> {
+        let id = self.allocate_sequence_state().ok()?;
+        let fits = self.row_is_pooled(id) && {
+            let need = decode_block_need(self, &[id], 2) + decode_block_need(self, seq_ids, 2);
+            self.available_paged_blocks()
+                .is_none_or(|free| free >= need)
+        };
+        if !fits {
+            self.engine.close(id);
+            return None;
+        }
+        Some(id)
     }
 }

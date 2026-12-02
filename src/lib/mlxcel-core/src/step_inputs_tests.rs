@@ -37,6 +37,26 @@ fn step_inputs_kill_switch_ignores_noise() {
 }
 
 #[test]
+fn decode_padding_follows_the_step_inputs_gate() {
+    for backend in GpuBackendKind::ALL {
+        let inputs = enabled_from(None, backend);
+        assert_eq!(padding_enabled_from(None, inputs), inputs, "{backend:?}");
+        assert_eq!(
+            padding_enabled_from(Some("1"), inputs),
+            inputs,
+            "{backend:?}"
+        );
+        assert!(!padding_enabled_from(Some("0"), inputs), "{backend:?}");
+        assert!(!padding_enabled_from(Some(" Off "), inputs), "{backend:?}");
+    }
+    // Switching the buffers off switches padding off with them.
+    assert!(!padding_enabled_from(
+        None,
+        enabled_from(Some("0"), GpuBackendKind::Cuda)
+    ));
+}
+
+#[test]
 fn capacity_scales_with_the_pool_and_stays_bounded() {
     assert_eq!(capacity_for(4, &[]), MIN_CAPACITY_BYTES);
     // 60 layers of 4096 blocks: 8 bytes per block for the page tables.

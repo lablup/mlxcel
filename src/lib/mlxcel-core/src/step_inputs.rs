@@ -69,6 +69,34 @@ pub fn enabled_from(env: Option<&str>, backend: GpuBackendKind) -> bool {
     )
 }
 
+/// Environment switch for decode batch padding: `0`/`false`/`off`/`no` turns
+/// it off. See [`padding_enabled`].
+pub const DECODE_PADDING_ENV: &str = "MLXCEL_DECODE_PADDING";
+
+/// Whether a pooled decode step is padded to its bucket size (issue #3667):
+/// on wherever the persistent step-input buffers are ([`enabled`], CUDA
+/// only), unless [`DECODE_PADDING_ENV`] turns it off. Read once.
+///
+/// Used by: `BatchScheduler` construction
+pub fn padding_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let env = std::env::var(DECODE_PADDING_ENV).ok();
+        padding_enabled_from(env.as_deref(), enabled())
+    })
+}
+
+/// Pure resolution behind [`padding_enabled`]. Padding needs the step-input
+/// buffers, so it is never on where they are not.
+#[must_use]
+pub fn padding_enabled_from(env: Option<&str>, step_inputs: bool) -> bool {
+    step_inputs
+        && !matches!(
+            env.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+}
+
 /// What the buffers have done since they were created.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StepInputStats {

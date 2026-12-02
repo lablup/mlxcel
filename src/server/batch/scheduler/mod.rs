@@ -882,6 +882,18 @@ pub struct BatchScheduler {
     /// decode step, `On` only on CUDA. See [`step_inputs`].
     step_inputs: step_inputs::StepInputsSlot,
 
+    /// Whether a pooled decode step is padded to its bucket (#3667): the
+    /// `MLXCEL_DECODE_PADDING` resolution, read once at construction.
+    decode_padding: bool,
+
+    /// The open pad rows of [`Self::decode_padding`], reused from step to
+    /// step and closed when the batch empties.
+    decode_pad_rows: Vec<SequenceId>,
+
+    /// Decode forwards that ran with pad rows.
+    #[cfg(test)]
+    decode_padded_forwards: usize,
+
     /// `MLXCEL_FORCE_SYNC` kill switch, read once at construction (mirrors the
     /// CLI generation loop's hoisted env probe). When `true` the scheduler
     /// never engages the lookahead pipeline and every decode tick runs
