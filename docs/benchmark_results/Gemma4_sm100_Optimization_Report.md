@@ -364,6 +364,28 @@ Two measurement lessons came out of it:
 - **Host-written inputs produce a launch tail.** The first version passed eps, `log2(base)`, a placeholder table and the position as new one-element host arrays on every call. About 15% of its launches then took 250 to 900 us (median 9.5 us), the GPU stalling on a page the CPU had just written; MLX's own `rope_single_freqs` and `set_mm_device_pointers` show the same tail at p99. Moving the constants into template args as bit patterns and sharing one position array per step cut the slow launches from 151 to 13 per trace window. Any new custom kernel on the decode path should take its constants as template args, not as per-call arrays.
 - **Warmup length changes A/B results.** `mlxcel-bench-decode` warms up with 20 tokens by default. With that warmup the fused path measured 7 to 9% slower; with 200 tokens it measured equal. Kernel compilation is not the cause (the warmup already compiles every variant, and no template arg depends on position); the short warmup leaves first-touch costs inside the measured window. From here on, A/B comparisons use `--warmup-tokens 200`. Step 13 was re-checked that way and holds.
 
+## Step 15: deeper loads in the NVFP4 GEMV; gate and up in one GEMV (rejected)
+
+Step 11 put the MLP GEMVs at 22.1 us (gate or up, 21504 x 5376) and 29.6 us (down, 5376 x 21504), 2.9 and 2.2 TB/s against a read-only floor of 11.7 and 14.6 us. vLLM's batch-1 path reaches the down projection in 12.8 us with split-K, and CUTLASS's block-scaled GEMV (`cutlass/gemm/kernel/gemv_blockscaled.h`, shipped with FlashInfer) gets its memory depth by having each thread issue several 16-byte weight loads before using any. Four variants were microbenchmarked on random weights, timing a rotation of six weight copies so the 126 MB L2 holds none of them:
+
+| Variant | gate/up 21504 x 5376 | down 5376 x 21504 | bf16 output vs Step 2 |
+|---|---|---|---|
+| Step 2 kernel (4 warps; 16 warps for K = 21504) | 22.1 us | 29.6 us | reference |
+| TMA bulk copy + mbarrier pipeline | 31 to 50 us | 36 to 58 us | identical |
+| Split-K, partials summed by the last block | not measured | 24.5 us (7 splits) | identical |
+| Gate and up stacked into one N = 43008 GEMV | 37.6 us for both (44.2 separately) | n/a | identical |
+| `nv` steps loaded per warp iteration | 21.3 us (4 warps x 2) | **23.9 us** (8 warps x 3) | down identical; gate/up about 1 row in 1000 one ulp off |
+
+The deeper load matched split-K on the down projection without a workspace or a second pass, so it went in: `fp_qmv_tc_single` and `fp_qmv_tc_multi` take `nv` as a template argument, and `fp_qmv_tc_config` picks 8 x 3 when K / 128 is a multiple of 3 and at least 128 steps, 4 x 2 below 64 steps, and the old layouts otherwise. Both kernels use the same split, so a token verified in an MTP block still sums each row as it does alone. A new test (`nvfp4_vector_and_multi_row_paths_sum_rows_identically`) holds that: random inputs never exposed a different summation order after bf16 rounding, so it uses weight columns `[A, A, B]` against activations `[xb, -xb, xs]`, where the large terms cancel exactly and the surviving small terms depend on the partial-sum grouping. With the multi-row path given the old 16 x 1 split, the test fails at K = 16512.
+
+| pp512/tg256, graphs on, warmup 200 | Decode tok/s |
+|---|---|
+| Before (Step 13) | 88.4 to 88.9 |
+| Deeper loads | 91.0, 91.2, 91.3 |
+| Deeper loads + gate/up stacked at load | 91.4, 91.4, 91.3 |
+
+Greedy text is unchanged. Stacking gate and up at load (the projections becoming views of one plane, one GEMV per decode step) was bit-identical and worth 37.6 against 44.2 us alone, but on top of the deeper loads it added 0.15 tok/s while raising the load-time peak from 38.6 to 40.4 GB, so it was parked outside the tree with the other patches.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -387,6 +409,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Multi-row NVFP4 GEMV for MTP verify and small batches | done, Step 5; MTP itself still below classic decode |
 | MTP: hardware-unpack multi-row kernel, host time between drafter and verify | open |
 | Small kernels around attention: RMSNorm (hidden and per-head), RoPE, elementwise; fusion candidates | hidden-size sandwich norms done, Step 13 (83.1 to 88.5 tok/s); attention prologue fusion measured no gain with graphs on, Step 14 |
+| NVFP4 MLP GEMV memory depth | done, Step 15 (down 29.6 to 23.9 us, decode 88.5 to 91.2 tok/s); gate/up stacking measured +0.2%, parked |
 | bf16 attention GEMVs: q/k/v in one launch, small-N shapes at 4.1 to 4.7 TB/s | open |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |

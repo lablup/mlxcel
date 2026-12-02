@@ -213,3 +213,21 @@ s14-05,2026-12-02,14-attn-prologue,model,prologue fused warmup200,test-fast,on,p
 s14-06,2026-12-02,14-attn-prologue,model,prologue separate pp64,test-fast,on,pp64/tg256,decode,91.98,tok/s,
 s14-07,2026-12-02,14-attn-prologue,model,prologue fused pp64,test-fast,on,pp64/tg256,decode,90.77,tok/s,
 s14-08,2026-12-02,14-attn-prologue,model,prologue fused with per-call host arrays: slow launches per window,test-fast,off,pp64/tg64,slow_launches,151,count,count over 50us; 13 after constants moved to template args and one position array per step
+s15-01,2026-12-02,15-gemv-depth,microbench,step2 kernel gate/up 21504x5376,nvcc -O3 sm_100a,n/a,gemv N=21504 K=5376,time,22.08,us,4 warps
+s15-02,2026-12-02,15-gemv-depth,microbench,step2 kernel down 5376x21504,nvcc -O3 sm_100a,n/a,gemv N=5376 K=21504,time,29.57,us,16 warps
+s15-03,2026-12-02,15-gemv-depth,microbench,TMA bulk + mbarrier gate/up,nvcc -O3 sm_100a,n/a,gemv N=21504 K=5376,time,31,us,best of 31 to 50; rejected
+s15-04,2026-12-02,15-gemv-depth,microbench,TMA bulk + mbarrier down,nvcc -O3 sm_100a,n/a,gemv N=5376 K=21504,time,36,us,best of 36 to 58; rejected
+s15-05,2026-12-02,15-gemv-depth,microbench,split-K 7 splits w4 down,nvcc -O3 sm_100a,n/a,gemv N=5376 K=21504,time,24.50,us,bf16 identical
+s15-06,2026-12-02,15-gemv-depth,microbench,gate+up stacked N=43008,nvcc -O3 sm_100a,n/a,gemv N=43008 K=5376,time,37.57,us,44.2 us as two GEMVs
+s15-07,2026-12-02,15-gemv-depth,microbench,nv=2 4 warps gate/up,nvcc -O3 sm_100a,n/a,gemv N=21504 K=5376,time,21.25,us,
+s15-08,2026-12-02,15-gemv-depth,microbench,nv=3 8 warps down,nvcc -O3 sm_100a,n/a,gemv N=5376 K=21504,time,23.89,us,bf16 identical
+s15-09,2026-12-02,15-gemv-depth,microbench,nv=2 4 warps gate+up stacked,nvcc -O3 sm_100a,n/a,gemv N=43008 K=5376,time,36.45,us,
+s15-10,2026-12-02,15-gemv-depth,model,deeper loads,test-fast,on,pp512/tg256 warmup200,decode,90.97,tok/s,
+s15-11,2026-12-02,15-gemv-depth,model,deeper loads,test-fast,on,pp512/tg256 warmup200,decode,91.20,tok/s,
+s15-12,2026-12-02,15-gemv-depth,model,deeper loads,test-fast,on,pp512/tg256 warmup200,decode,91.27,tok/s,
+s15-13,2026-12-02,15-gemv-depth,model,deeper loads + gate/up stacked,test-fast,on,pp512/tg256 warmup200,decode,91.38,tok/s,parked
+s15-14,2026-12-02,15-gemv-depth,model,deeper loads + gate/up stacked,test-fast,on,pp512/tg256 warmup200,decode,91.42,tok/s,parked
+s15-15,2026-12-02,15-gemv-depth,model,deeper loads + gate/up stacked,test-fast,on,pp512/tg256 warmup200,decode,91.32,tok/s,parked
+s15-16,2026-12-02,15-gemv-depth,model,deeper loads,test-fast,on,load,peak_memory,38.58,GB,
+s15-17,2026-12-02,15-gemv-depth,model,deeper loads + gate/up stacked,test-fast,on,load,peak_memory,40.44,GB,
+s15-18,2026-12-02,15-gemv-depth,model,gate/up stacked alone (step 13 kernel),test-fast,on,pp512/tg256 warmup200,decode,89.71,tok/s,second run; first run 83.25 outlier

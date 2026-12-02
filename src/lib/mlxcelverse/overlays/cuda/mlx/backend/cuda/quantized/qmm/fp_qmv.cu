@@ -341,7 +341,12 @@ __device__ __forceinline__ uint4 fp_qmv_tc_load_stream(const void* p) {
   return r;
 }
 
-template <typename T, int warps>
+// `nv` consecutive k steps go to one warp per iteration and their weights are
+// loaded before any is used, so each lane has `2 * nv` 16-byte loads in flight
+// (the CUTLASS block-scaled GEMV gets its depth the same way). Every warp still
+// accumulates its steps in ascending order, and fp_qmv_tc_multi uses the same
+// assignment, so the two kernels sum each row identically.
+template <typename T, int warps, int nv>
 __global__ __launch_bounds__(WARP_SIZE* warps) void fp_qmv_tc_single(
     const uint32_t* __restrict__ mat,
     const uint8_t* __restrict__ scales,
@@ -425,11 +430,20 @@ __global__ __launch_bounds__(WARP_SIZE* warps) void fp_qmv_tc_single(
   const uint8_t* s_h = s_scales + (g + 8) * scale_cols;
   const __half* x_h = reinterpret_cast<const __half*>(s_x);
   float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-  const int steps = cols / fp_qmv_tc_k_step;
-  for (int step = warp; step < steps; step += warps) {
-    const int k = step * fp_qmv_tc_k_step + 32 * t;
-    uint4 wa = fp_qmv_tc_load_stream(w_g + k / 8);
-    uint4 wb = fp_qmv_tc_load_stream(w_h + k / 8);
+  const int iters = cols / (fp_qmv_tc_k_step * nv);
+  for (int it = warp; it < iters; it += warps) {
+    uint4 wa_v[nv], wb_v[nv];
+#pragma unroll
+    for (int v = 0; v < nv; ++v) {
+      const int k = (it * nv + v) * fp_qmv_tc_k_step + 32 * t;
+      wa_v[v] = fp_qmv_tc_load_stream(w_g + k / 8);
+      wb_v[v] = fp_qmv_tc_load_stream(w_h + k / 8);
+    }
+#pragma unroll
+    for (int v = 0; v < nv; ++v) {
+    const int k = (it * nv + v) * fp_qmv_tc_k_step + 32 * t;
+    const uint4& wa = wa_v[v];
+    const uint4& wb = wb_v[v];
     uint32_t sa = *reinterpret_cast<const uint16_t*>(s_g + k / 16);
     uint32_t sb = *reinterpret_cast<const uint16_t*>(s_h + k / 16);
     uint4 xv[4];
@@ -456,6 +470,7 @@ __global__ __launch_bounds__(WARP_SIZE* warps) void fp_qmv_tc_single(
       const uint32_t* xw = reinterpret_cast<const uint32_t*>(&xv[w]);
       fp_qmv_tc_mma(c, ra[0], rb[0], ra[1], rb[1], xw[0], xw[1]);
       fp_qmv_tc_mma(c, ra[2], rb[2], ra[3], rb[3], xw[2], xw[3]);
+    }
     }
   }
   if (t == 0) {
@@ -538,7 +553,7 @@ __device__ __forceinline__ void fp_qmv_tc_mma_bf16(
 // Column j of group G is input row 8 * G + j; every column accumulates in the
 // same k order as `fp_qmv_tc_single`, which keeps each row bit-identical to
 // a single-row launch whatever NG is.
-template <int warps, int NG>
+template <int warps, int nv, int NG>
 __global__ __launch_bounds__(WARP_SIZE* warps) void fp_qmv_tc_multi(
     const uint32_t* __restrict__ mat,
     const uint8_t* __restrict__ scales,
@@ -567,11 +582,20 @@ __global__ __launch_bounds__(WARP_SIZE* warps) void fp_qmv_tc_multi(
     x_row[j] = vec + size_t(has_x[j] ? 8 * j + g : 0) * cols;
   }
   float c[NG][4] = {};
-  const int steps = cols / fp_qmv_tc_k_step;
-  for (int step = warp; step < steps; step += warps) {
-    const int k = step * fp_qmv_tc_k_step + 32 * t;
-    uint4 wa = fp_qmv_tc_load_stream(w_g + k / 8);
-    uint4 wb = fp_qmv_tc_load_stream(w_h + k / 8);
+  const int iters = cols / (fp_qmv_tc_k_step * nv);
+  for (int it = warp; it < iters; it += warps) {
+    uint4 wa_v[nv], wb_v[nv];
+#pragma unroll
+    for (int v = 0; v < nv; ++v) {
+      const int k = (it * nv + v) * fp_qmv_tc_k_step + 32 * t;
+      wa_v[v] = fp_qmv_tc_load_stream(w_g + k / 8);
+      wb_v[v] = fp_qmv_tc_load_stream(w_h + k / 8);
+    }
+#pragma unroll
+    for (int v = 0; v < nv; ++v) {
+    const int k = (it * nv + v) * fp_qmv_tc_k_step + 32 * t;
+    const uint4& wa = wa_v[v];
+    const uint4& wb = wb_v[v];
     uint32_t sa = *reinterpret_cast<const uint16_t*>(s_g + k / 16);
     uint32_t sb = *reinterpret_cast<const uint16_t*>(s_h + k / 16);
     const uint32_t* qa = reinterpret_cast<const uint32_t*>(&wa);
@@ -597,6 +621,7 @@ __global__ __launch_bounds__(WARP_SIZE* warps) void fp_qmv_tc_multi(
         fp_qmv_tc_mma_bf16(c[j], ra[0], rb[0], ra[1], rb[1], xw[0], xw[1]);
         fp_qmv_tc_mma_bf16(c[j], ra[2], rb[2], ra[3], rb[3], xw[2], xw[3]);
       }
+    }
     }
   }
 #pragma unroll
@@ -727,20 +752,26 @@ bool fp_qmv_tc_enabled() {
   return enabled;
 }
 
-// Warps splitting K inside a block: about eight 128-value steps per warp,
-// between 4 and 16 warps (4 for K = 5376, 16 for K = 21504).
-int fp_qmv_tc_warps(uint32_t K) {
+// How a block splits K: the warp count and the steps each warp loads at once
+// (`nv`, see fp_qmv_tc_single), encoded as 10 * warps + nv. Measured on a B200
+// for Gemma 4 31B NVFP4: K = 21504 runs in 23.9 us at 8 warps x 3 against
+// 29.6 us at 16 x 1, and K = 5376 in 21.3 us at 4 x 2 against 22.1 us at 4 x 1.
+// A K that the wider load does not divide keeps the one-step layout.
+int fp_qmv_tc_config(uint32_t K) {
   uint32_t steps = K / cu::fp_qmv_tc_k_step;
   if (steps >= 128) {
-    return 16;
+    if (steps % 3 == 0) {
+      return 83;
+    }
+    return steps % 2 == 0 ? 82 : 161;
   }
   if (steps >= 64) {
-    return 8;
+    return 81;
   }
-  return 4;
+  return steps % 2 == 0 ? 42 : 41;
 }
 
-template <typename T, int warps>
+template <typename T, int warps, int nv>
 void fp_qmv_tc_launch(
     const uint32_t* mat,
     const uint8_t* scales,
@@ -749,7 +780,7 @@ void fp_qmv_tc_launch(
     uint32_t N,
     uint32_t K,
     cu::CommandEncoder& encoder) {
-  auto kernel = cu::fp_qmv_tc_single<T, warps>;
+  auto kernel = cu::fp_qmv_tc_single<T, warps, nv>;
   uint32_t smem = cu::fp_qmv_tc_rows * (K / 16) + 2 * K;
   // The attribute is per function and per device; it only needs to cover the
   // largest K seen so far on this device.
@@ -779,7 +810,7 @@ void fp_qmv_tc_launch(
 // [mlxcel] 2 to 32 bf16 rows against one 2D NVFP4 weight on compute capability
 // 10.x, weights read once (see fp_qmv_tc_multi). Returns false when the call
 // does not qualify, leaving it to the caller's other paths.
-template <int warps>
+template <int warps, int nv>
 void fp_qmv_tc_multi_launch(
     int ng,
     const uint32_t* mat,
@@ -797,11 +828,11 @@ void fp_qmv_tc_multi_launch(
         kernel, grid, block, mat, scales, vec, out, int(N), int(K), int(rows_x));
   };
   if (ng == 1) {
-    launch(cu::fp_qmv_tc_multi<warps, 1>);
+    launch(cu::fp_qmv_tc_multi<warps, nv, 1>);
   } else if (ng == 2) {
-    launch(cu::fp_qmv_tc_multi<warps, 2>);
+    launch(cu::fp_qmv_tc_multi<warps, nv, 2>);
   } else {
-    launch(cu::fp_qmv_tc_multi<warps, 4>);
+    launch(cu::fp_qmv_tc_multi<warps, nv, 4>);
   }
 }
 
@@ -838,18 +869,27 @@ bool fp_qmv_tc_rows(
   const uint8_t* s_ptr = gpu_ptr<uint8_t>(scales);
   const __nv_bfloat16* vec_ptr = gpu_ptr<__nv_bfloat16>(x);
   __nv_bfloat16* out_ptr = gpu_ptr<__nv_bfloat16>(out);
-  switch (fp_qmv_tc_warps(K)) {
-    case 16:
-      fp_qmv_tc_multi_launch<16>(
-          ng, mat_ptr, s_ptr, vec_ptr, out_ptr, N, K, rows_x, encoder);
+  auto multi = [&](auto launch) {
+    launch(ng, mat_ptr, s_ptr, vec_ptr, out_ptr, N, K, rows_x, encoder);
+  };
+  switch (fp_qmv_tc_config(K)) {
+    case 83:
+      multi(fp_qmv_tc_multi_launch<8, 3>);
       break;
-    case 8:
-      fp_qmv_tc_multi_launch<8>(
-          ng, mat_ptr, s_ptr, vec_ptr, out_ptr, N, K, rows_x, encoder);
+    case 82:
+      multi(fp_qmv_tc_multi_launch<8, 2>);
+      break;
+    case 161:
+      multi(fp_qmv_tc_multi_launch<16, 1>);
+      break;
+    case 81:
+      multi(fp_qmv_tc_multi_launch<8, 1>);
+      break;
+    case 42:
+      multi(fp_qmv_tc_multi_launch<4, 2>);
       break;
     default:
-      fp_qmv_tc_multi_launch<4>(
-          ng, mat_ptr, s_ptr, vec_ptr, out_ptr, N, K, rows_x, encoder);
+      multi(fp_qmv_tc_multi_launch<4, 1>);
       break;
   }
   return true;
@@ -896,18 +936,27 @@ void fp_qmv(
         const uint8_t* s_ptr = gpu_ptr<uint8_t>(scales);
         const T* vec_ptr = gpu_ptr<T>(vec);
         T* out_ptr = gpu_ptr<T>(out);
-        switch (fp_qmv_tc_warps(K)) {
-          case 16:
-            fp_qmv_tc_launch<T, 16>(
-                mat_ptr, s_ptr, vec_ptr, out_ptr, N, K, encoder);
+        auto single = [&](auto launch) {
+          launch(mat_ptr, s_ptr, vec_ptr, out_ptr, N, K, encoder);
+        };
+        switch (fp_qmv_tc_config(K)) {
+          case 83:
+            single(fp_qmv_tc_launch<T, 8, 3>);
             break;
-          case 8:
-            fp_qmv_tc_launch<T, 8>(
-                mat_ptr, s_ptr, vec_ptr, out_ptr, N, K, encoder);
+          case 82:
+            single(fp_qmv_tc_launch<T, 8, 2>);
+            break;
+          case 161:
+            single(fp_qmv_tc_launch<T, 16, 1>);
+            break;
+          case 81:
+            single(fp_qmv_tc_launch<T, 8, 1>);
+            break;
+          case 42:
+            single(fp_qmv_tc_launch<T, 4, 2>);
             break;
           default:
-            fp_qmv_tc_launch<T, 4>(
-                mat_ptr, s_ptr, vec_ptr, out_ptr, N, K, encoder);
+            single(fp_qmv_tc_launch<T, 4, 1>);
             break;
         }
       }

@@ -5462,3 +5462,61 @@ fn test_batched_rope_bf16_no_less_accurate_than_per_row() {
         }
     }
 }
+
+/// Bit-equality of two arrays of the same shape and dtype.
+fn bit_identical(a: &MlxArray, b: &MlxArray) -> bool {
+    let eq = array_equal(a, b, false);
+    eval(&eq);
+    item_bool(&eq)
+}
+
+/// The NVFP4 vector path (`fp_qmv_tc_single`, one token) and the multi-row
+/// path (`fp_qmv_tc_multi`, a speculative verify block) must sum each output
+/// row in the same order, so a token verified in a block gets the logits it
+/// would get decoded alone. The K values cover each block layout the CUDA
+/// dispatch picks (`fp_qmv_tc_config`): 4 warps x 2 steps, 8 x 1, and the
+/// 8 x 3 wide load used for Gemma 4's down projection.
+///
+/// Random data almost never shows a different summation order after bf16
+/// rounding, so the input is built to: the weight columns are `[A, A, B]` and
+/// the activations `[xb, -xb, xs]` with `|xb|` about 1e4 times `|xs|`. The
+/// large terms cancel exactly, and what survives of the small ones depends on
+/// which partial sums absorbed them. Giving the multi-row path a different
+/// warp split fails this test.
+#[test]
+fn nvfp4_vector_and_multi_row_paths_sum_rows_identically() {
+    if !backend_runs_native_nvfp4("nvfp4_vector_and_multi_row_paths_sum_rows_identically") {
+        return;
+    }
+    random_seed(3650);
+    let (group_size, bits, mode) = (16, 4, "nvfp4");
+    let n = 512;
+    let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
+    for k in [5376, 8448, 16512] {
+        let third = k / 3;
+        let a = normal(&[n, third]);
+        let b = normal(&[n, third]);
+        let full = concatenate(&concatenate(&a, &a, 1), &b, 1);
+        let q = quantize_weights_with_mode(&full, group_size, bits, mode);
+        let (w, s) = (quantized_weights_w(&q), quantized_weights_scales(&q));
+        let xb = multiply(&normal(&[1, 3, third]), &scale_scalar(1.0e2));
+        let xs = multiply(&normal(&[1, 3, third]), &scale_scalar(1.0e-2));
+        let x = concatenate(&concatenate(&xb, &negative(&xb), 2), &xs, 2);
+        let x = astype(&x, dtype::BFLOAT16);
+        let block =
+            unsafe { quantized_matmul(&x, &w, &s, std::ptr::null(), true, group_size, bits, mode) };
+        eval(&block);
+        for r in 0..3 {
+            let row = slice(&x, &[0, r, 0], &[1, r + 1, k]);
+            let alone = unsafe {
+                quantized_matmul(&row, &w, &s, std::ptr::null(), true, group_size, bits, mode)
+            };
+            let in_block = slice(&block, &[0, r, 0], &[1, r + 1, n]);
+            eval(&alone);
+            assert!(
+                bit_identical(&alone, &in_block),
+                "K={k} row {r}: the vector path must match the multi-row path bit for bit"
+            );
+        }
+    }
+}
