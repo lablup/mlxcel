@@ -4789,6 +4789,12 @@
       "test_id": "settings-startup-kv-cache-mode-values-turbo4-delegated"
     },
     {
+      "key": "settings.startup.kv_cache_mode.values.fp8_e4m3",
+      "en": "FP8 E4M3 paged pool (CUDA)",
+      "ko": "페이지드 풀 FP8 E4M3(CUDA)",
+      "test_id": "settings-startup-kv-cache-mode-values-fp8-e4m3"
+    },
+    {
       "key": "settings.startup.batch_kv_quant.scheme.values.uniform",
       "en": "Uniform (affine)",
       "ko": "균일(아핀)",

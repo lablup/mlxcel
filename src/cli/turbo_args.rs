@@ -266,6 +266,11 @@ pub fn log_kv_cache_mode_precedence_notice(
 /// | turbo4 | turbo4               | `Turbo4`          |
 /// | fp16   | turbo4-delegated     | `Turbo4Delegated` |
 /// | fp16   | turbo3 / turbo3-asym | `Turbo3Asym`      |
+/// | fp8    | fp8                  | `Fp8E4m3`         |
+///
+/// `fp8` (alias `fp8_e4m3`) stores the server's paged KV pool as FP8 E4M3
+/// (issue #3666). K and V must both be fp8 or neither: a mixed pair is an
+/// error naming both values.
 ///
 /// Any other combination returns an error with a description of valid pairs.
 pub fn resolve_kv_cache_mode(
@@ -341,7 +346,8 @@ const GGML_KV_FLOAT_TYPES: [&str; 2] = ["f32", "bf16"];
 /// else gets the plain list of what mlxcel accepts.
 fn cache_type_error(option: &str, value: &str) -> String {
     const ALTERNATIVES: &str = "Use instead: f16 (identical storage), int8 (per-token absmax), \
-                                fp16+turbo4, fp16+turbo3, turbo4, or turbo4-delegated. See \
+                                fp16+turbo4, fp16+turbo3, turbo4, turbo4-delegated, or fp8 \
+                                (CUDA paged pool). See \
                                 docs/turbo-kv-cache.md for what each one costs and measures.";
     let lowered = value.to_ascii_lowercase();
     if GGML_KV_QUANTIZERS.contains(&lowered.as_str()) {
@@ -363,7 +369,8 @@ fn cache_type_error(option: &str, value: &str) -> String {
     format!(
         "{option} {value} is not a recognised KV cache type.\n\
          Use instead: f16 (alias fp16), int8, fp16+turbo4 (alias turbo4-asym), fp16+turbo3 \
-         (alias turbo3-asym), turbo4 (alias turbo4-sym), or turbo4-delegated. See \
+         (alias turbo3-asym), turbo4 (alias turbo4-sym), turbo4-delegated, or fp8 (alias \
+         fp8_e4m3, CUDA paged pool). See \
          docs/turbo-kv-cache.md."
     )
 }
@@ -373,9 +380,16 @@ fn cache_type_error(option: &str, value: &str) -> String {
 /// Not all combinations are supported. Returns an error with a human-readable
 /// message when the pair is unsupported.
 fn map_kv_modes_to_cache_mode(k: KVCacheMode, v: KVCacheMode) -> Result<KVCacheMode, String> {
-    use KVCacheMode::{Fp16, Int8, Turbo3Asym, Turbo4, Turbo4Asym, Turbo4Delegated};
+    use KVCacheMode::{Fp8E4m3, Fp16, Int8, Turbo3Asym, Turbo4, Turbo4Asym, Turbo4Delegated};
     match (k, v) {
         (Fp16, Fp16) => Ok(Fp16),
+        (Fp8E4m3, Fp8E4m3) => Ok(Fp8E4m3),
+        // FP8 is one storage dtype for the whole pool: K and V both or neither.
+        (Fp8E4m3, other) | (other, Fp8E4m3) => Err(format!(
+            "unsupported --cache-type-k={k} / --cache-type-v={v} combination: fp8 KV storage \
+             applies to K and V together, so pass `--cache-type-k fp8 --cache-type-v fp8` \
+             (got {other} on the other side)"
+        )),
         (Int8, Int8) => Ok(Int8),
         // Asymmetric: FP16 K + Turbo4 V → Turbo4Asym (covers turbo4-asym input on V side)
         (Fp16, Turbo4Asym) | (Fp16, Turbo4) => Ok(Turbo4Asym),
@@ -401,7 +415,8 @@ fn map_kv_modes_to_cache_mode(k: KVCacheMode, v: KVCacheMode) -> Result<KVCacheM
              turbo4 / turbo4            -> turbo4 (symmetric, allowlist-gated)\n  \
              fp16   / turbo4-delegated  -> turbo4-delegated\n  \
              fp16   / turbo3            -> fp16+turbo3 (Turbo3Asym)\n  \
-             fp16   / turbo3-asym       -> fp16+turbo3 (Turbo3Asym)"
+             fp16   / turbo3-asym       -> fp16+turbo3 (Turbo3Asym)\n  \
+             fp8    / fp8               -> fp8_e4m3 (paged pool, CUDA sm_89+)"
         )),
     }
 }

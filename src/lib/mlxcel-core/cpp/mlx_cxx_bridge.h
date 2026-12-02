@@ -10,6 +10,10 @@
 #include "rust/cxx.h"
 #include "mlx/mlx.h"
 
+namespace mlxcel::step_inputs {
+class State;
+} // namespace mlxcel::step_inputs
+
 namespace mlx_cxx {
 
 // A copy of the pinned MLX KeySequence retains only its lazy key array.
@@ -29,6 +33,15 @@ struct MlxArray {
 
     explicit MlxArray(mlx::core::array&& arr) : inner(std::move(arr)) {}
     explicit MlxArray(const mlx::core::array& arr) : inner(arr) {}
+};
+
+// Persistent decode step-input buffers (lablup/mlxcel#3667); see
+// `src/lib/mlxcelverse/kernels/step_inputs.h`.
+struct MlxStepInputs {
+    std::shared_ptr<::mlxcel::step_inputs::State> state;
+
+    explicit MlxStepInputs(std::shared_ptr<::mlxcel::step_inputs::State> s)
+        : state(std::move(s)) {}
 };
 
 struct MlxQuantizedWeights {
@@ -404,6 +417,8 @@ std::unique_ptr<MlxArray> diagonal(const MlxArray& a, int32_t offset, int32_t ax
 
 // Type conversion.
 std::unique_ptr<MlxArray> astype(const MlxArray& a, int32_t dtype);
+std::unique_ptr<MlxArray> to_fp8(const MlxArray& a);
+std::unique_ptr<MlxArray> from_fp8(const MlxArray& a, int32_t dtype);
 
 // Copy.
 std::unique_ptr<MlxArray> copy(const MlxArray& a);
@@ -3013,6 +3028,29 @@ bool weight_load_transfer_stats(rust::Slice<uint64_t> out);
 // CUDA graphs launched so far and the default device's two per-graph budgets
 // (lablup/mlxcel#3387); false without CUDA.
 bool cuda_graph_commit_stats(rust::Slice<uint64_t> out);
+// Persistent decode step-input buffers (lablup/mlxcel#3667). `create` and
+// `begin_step` throw with the CUDA error string; a `stage_*` call returns null
+// when the buffer has no room, and the caller builds a host array instead.
+bool step_inputs_available();
+std::unique_ptr<MlxStepInputs> step_inputs_create(size_t capacity_bytes);
+void step_inputs_begin_step(const MlxStepInputs& s);
+std::unique_ptr<MlxArray> step_inputs_stage_i32(
+    const MlxStepInputs& s,
+    rust::Slice<const int32_t> values,
+    rust::Slice<const int32_t> shape,
+    bool tail);
+std::unique_ptr<MlxArray> step_inputs_stage_f32(
+    const MlxStepInputs& s,
+    rust::Slice<const float> values,
+    rust::Slice<const int32_t> shape);
+void step_inputs_stats(const MlxStepInputs& s, rust::Slice<uint64_t> out);
+size_t step_inputs_device_address(const MlxStepInputs& s);
+size_t step_inputs_capacity(const MlxStepInputs& s);
+
+// Unified buffer counters of the CUDA allocator overlay (lablup/mlxcel#3667):
+// `out` receives the unified buffer requests, the moves to unified memory and
+// the driver allocations behind them. False off CUDA.
+bool cuda_unified_alloc_stats(rust::Slice<uint64_t> out);
 
 // What the CUDA encoder counts toward the byte budget for a `data_size`
 // element input of which a kernel reads `rows_read` of `rows` leading rows

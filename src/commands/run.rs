@@ -194,7 +194,7 @@ impl RunArgs {
 
     /// The in-process server settings this command line asks for.
     pub(crate) fn server_settings(&self) -> Result<CliServerSettings> {
-        let kv_cache_mode = resolve_cli_kv_cache_mode(&self.generation.turbo)?;
+        let kv_cache_mode = resolve_cli_kv_cache_mode(&self.generation.turbo, "mlxcel run")?;
         let mut settings = settings_from_flags(
             &self.sampling,
             self.server_sampling.clone(),

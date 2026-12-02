@@ -13,7 +13,7 @@ BEGIN {
     n = 0
     group[++n] = "Build Targets";        pat[n] = "^(build|build-.*|release|release-.*|debug|recipes-registry)$"
     group[++n] = "IREE Backend Targets"; pat[n] = "^iree(-.*)?$"
-    group[++n] = "WebUI Targets";        pat[n] = "^(serve-webui.*|verify-webui.*)$"
+    group[++n] = "WebUI Targets";        pat[n] = "^(webui|serve-webui.*|verify-webui.*)$"
     group[++n] = "Run Targets";          pat[n] = "^(run|run-.*|serve|serve-.*|models|example-.*)$"
     group[++n] = "Test & Lint Targets";  pat[n] = "^(test|test-.*|check|check-.*|clippy|clippy-.*|lint|fmt|fmt-check|dev|ci|pre-commit)$"
     group[++n] = "Merge Gates";          pat[n] = "^(verify|verify-clean|verify-fmt|verify-clippy.*|verify-test.*|verify-rocm.*)$"

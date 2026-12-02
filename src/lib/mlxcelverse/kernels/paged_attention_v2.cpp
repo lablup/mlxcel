@@ -458,6 +458,53 @@ constexpr const char* PAGED_ATTENTION_V2_PARTIAL_CUDA_SOURCE = R"(
     }
 )";
 
+// FP8 E4M3 pool port of the CUDA partial kernel (issue #3666).
+//
+// A pool stored as FP8 holds `uint8` E4M3 bytes; the generated buffer type of
+// `k_pool` / `v_pool` is then `uint8_t*`, and the f16 body's `(float)k_pool[i]`
+// would read the byte as an integer. This port is the CUDA body with exactly
+// those two loads replaced by an E4M3 decode, so the thread mapping, chunk
+// arithmetic and accumulation order stay the f16 kernel's. The per-layer
+// scale is applied by the caller (K folded into `scale`, V on the output).
+//
+// The decode is bit arithmetic rather than `__nv_fp8_e4m3` so the JIT source
+// needs no `cuda_fp8.h` include: sign, 4-bit exponent (bias 7), 3-bit
+// mantissa; exponent 0 is subnormal (`m * 2^-9`), `S.1111.111` is NaN, and
+// E4M3 has no infinities.
+constexpr const char* PAGED_V2_FP8_HEADER = R"(
+__device__ __forceinline__ float mlxcel_e4m3_to_f32(unsigned char b) {
+    unsigned int e = (b >> 3) & 0xFu;
+    unsigned int m = b & 0x7u;
+    float v;
+    if (e == 0u) {
+        v = (float)m * 0.001953125f;
+    } else if (e == 15u && m == 7u) {
+        v = __int_as_float(0x7fc00000);
+    } else {
+        v = __uint_as_float(((e + 120u) << 23) | (m << 20));
+    }
+    return (b & 0x80u) ? -v : v;
+}
+)";
+
+std::string replace_once(std::string text, const std::string& from, const std::string& to) {
+    auto pos = text.find(from);
+    if (pos == std::string::npos) {
+        throw std::logic_error(
+            "[paged_attention_decode_v2_partial] fp8 port: load expression not found");
+    }
+    return text.replace(pos, from.size(), to);
+}
+
+std::string paged_v2_partial_fp8_cuda_source() {
+    std::string body(PAGED_ATTENTION_V2_PARTIAL_CUDA_SOURCE);
+    body = replace_once(
+        body, "(float)k_pool[base + d]", "mlxcel_e4m3_to_f32(k_pool[base + d])");
+    body = replace_once(
+        body, "(float)v_pool[base + d]", "mlxcel_e4m3_to_f32(v_pool[base + d])");
+    return body;
+}
+
 // Apple Silicon SIMD width; the warp width on CUDA, and the wavefront width of
 // the wave32 targets the HIP port is built for (`paged_attention_hip.h`).
 constexpr int PAGED_V2_SIMD_WIDTH = 32;
@@ -577,6 +624,22 @@ const mlxcel::KernelPorts& paged_v2_partial_ports() {
     return ports;
 }
 
+// The FP8 port is CUDA only (sm_89 or newer is enforced at server startup;
+// the bit decode itself runs on any CUDA arch).
+mlx::core::fast::CustomKernelFunction& get_partial_fp8_cuda_kernel() {
+    static std::optional<mlx::core::fast::CustomKernelFunction> kernel;
+    static std::once_flag init_flag;
+    std::call_once(init_flag, [] {
+        kernel = mlx::core::fast::cuda_kernel(
+            "mlxcel_paged_attention_v2_partial_fp8",
+            partial_input_names(),
+            partial_output_names(),
+            paged_v2_partial_fp8_cuda_source(),
+            PAGED_V2_FP8_HEADER);
+    });
+    return *kernel;
+}
+
 } // namespace
 
 bool paged_attention_v2_partial_available() {
@@ -676,8 +739,25 @@ std::vector<mlx::core::array> paged_attention_decode_v2_partial(
     // fallback from the table rather than whichever port was tried. Callers gate
     // on the same table, so a refusal here means a direct call; the bridge
     // declares this function `Result`, so it becomes an `Err` (issues #1885, #1801).
-    auto& kernel = mlxcel::select_kernel_port(
-        "paged_attention_decode_v2_partial", "graph fallback", paged_v2_partial_ports());
+    // An FP8 E4M3 pool (`uint8` bytes, issue #3666) takes its own CUDA port.
+    // K and V must agree, and no other backend has an fp8 body: there the
+    // launch is refused rather than reading the bytes as integers.
+    const bool kv_fp8 = k_pool.dtype() == mlx::core::uint8;
+    if (kv_fp8 != (v_pool.dtype() == mlx::core::uint8)) {
+        throw std::invalid_argument(
+            "[paged_attention_decode_v2_partial] k_pool and v_pool must both be fp8 "
+            "(uint8) or both float");
+    }
+    if (kv_fp8 && mlxcel::gpu_kernel_backend() != mlxcel::GpuKernelBackend::Cuda) {
+        throw std::invalid_argument(
+            "[paged_attention_decode_v2_partial] the fp8 (uint8) pool port is CUDA only");
+    }
+    auto& kernel = kv_fp8
+        ? get_partial_fp8_cuda_kernel()
+        : mlxcel::select_kernel_port(
+              "paged_attention_decode_v2_partial",
+              "graph fallback",
+              paged_v2_partial_ports());
 
     // `QType`/`KVType` are load-bearing even though the body never names them:
     // they exist to put the input dtypes into the JIT cache key (issue #1053).
