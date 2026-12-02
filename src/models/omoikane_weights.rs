@@ -126,6 +126,7 @@ mod tests {
 
     #[test]
     fn layouts_values_and_pruning_are_idempotent() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let mut w = WeightMap::new();
         let rows = mx::from_slice_f32(&[0., 1., 2., 3., 4., 5., 6., 7.], &[2, 4, 1]);
         let down = mx::from_slice_f32(&[0., 1., 2., 3.], &[2, 1, 2]);
