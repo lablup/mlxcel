@@ -547,6 +547,12 @@ fn gathered_attention(
             &[1, rows, 1],
         );
         let blocks = mx::slice(&selection.selected, &[0, start, 0], &[batch, end, topk]);
+        // Preserve cache order for the attention reduction when supported by CUDA sort.
+        let blocks = if topk <= 8192 {
+            mx::sort(&blocks, -1)
+        } else {
+            blocks
+        };
         // The tail starts at the first token of the incomplete block (possibly empty).
         let tail = mx::floor_divide(&ends, &block_size);
         let blocks = concatenate(&blocks, &mx::broadcast_to(&tail, &[batch, rows, 1]), -1);
