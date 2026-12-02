@@ -90,8 +90,8 @@ void test_library_names() {
       "names: prefix only");
   check(!is_shared_object_of("libamdhip64", "libamdhip64"), "names: no suffix");
   check(
-      sizeof(kSingleRuntimeLibraries) / sizeof(kSingleRuntimeLibraries[0]) == 7,
-      "names: the seven libraries of lablup/mlxcel#3594");
+      sizeof(kSingleRuntimeLibraries) / sizeof(kSingleRuntimeLibraries[0]) == 8,
+      "names: base runtime libraries and optional RCCL");
 }
 
 void test_single_directory() {
@@ -203,6 +203,12 @@ void test_missing_optional_library() {
   check(
       guard({"/srv/mlxcel/lib/libamdhip64.so.7"}).empty(),
       "missing: one library alone");
+  auto iree = loaded;
+  iree.push_back("/srv/mlxcel/lib/librccl.so.1");
+  check(guard(iree).empty(), "IREE: RCCL alongside HIP passes");
+  iree.back() = "/opt/rocm/lib/librccl.so.1";
+  check(contains(guard(iree), "librccl.so.1: /opt/rocm/lib"),
+        "IREE: a system RCCL mixed with bundled HIP fails");
   // ...but a missing one is no excuse for the rest to disagree.
   loaded[0] = "/opt/rocm/lib/libamdhip64.so.7";
   check(!guard(loaded).empty(), "missing: the loaded subset still must agree");
