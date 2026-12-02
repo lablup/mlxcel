@@ -125,6 +125,12 @@ pub fn active() -> bool {
     mode().is_some()
 }
 
+/// Whether the products built now take [`matvec`]: a [`Scope`] is open with
+/// [`Mode::kernel`] on and the kernel is [`available`].
+pub fn kernel_enabled() -> bool {
+    mode().is_some_and(|m| m.kernel) && available()
+}
+
 /// Whether the products built now belong to a verify block, for callers
 /// that split a product the helpers here do not cover.
 pub fn in_verify_block() -> bool {
