@@ -314,6 +314,25 @@ async fn v1_models_serves_the_same_router_inventory() {
 }
 
 #[tokio::test]
+async fn models_tests_router_card_uses_inventory_without_loading() {
+    let root = temp_models_dir("model-card");
+    add_fake_model(&root, "load");
+    let app = router_app_with(root, ServerConfig::default(), true);
+    let (_, list) = send(app.clone(), Method::GET, "/models", "", None).await;
+    let mut expected = list["data"][0].clone();
+    for path in ["/models/load", "/v1/models/load"] {
+        let (status, card) = send(app.clone(), Method::GET, path, "", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(card["created"].is_number());
+        expected["created"] = card["created"].clone();
+        assert_eq!(card, expected);
+    }
+    let (status, error) = send(app, Method::GET, "/models/org/missing", "", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error["error"]["code"], "model_not_found");
+}
+
+#[tokio::test]
 async fn reload_rescans_the_directory() {
     let root = temp_models_dir("reload");
     add_fake_model(&root, "alpha");

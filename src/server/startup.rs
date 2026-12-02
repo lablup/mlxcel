@@ -162,6 +162,8 @@ pub struct ServerStartupConfig {
     /// after SIGTERM or SIGINT before they are aborted; `0` aborts at once.
     pub shutdown_timeout: u64,
     pub decode_timeout: u64,
+    /// Scheduler stall threshold in seconds (zero disables).
+    pub stall_timeout: u64,
     /// b10621 `--sleep-idle-seconds` (#1440); negative disables.
     pub sleep_idle_seconds: i64,
     /// `--api-prefix`, already validated by
@@ -741,6 +743,7 @@ impl Default for ServerStartupConfig {
             http_timeout: crate::server::transport::DEFAULT_HTTP_TIMEOUT_SECS,
             shutdown_timeout: crate::server::transport::DEFAULT_SHUTDOWN_TIMEOUT_SECS,
             decode_timeout: crate::server::transport::DEFAULT_DECODE_TIMEOUT_SECS,
+            stall_timeout: 0,
             sleep_idle_seconds: -1,
             api_prefix: String::new(),
             sse_ping_interval: Some(std::time::Duration::from_secs(
@@ -1985,6 +1988,7 @@ pub(super) fn build_server_config(
         reasoning_budget_message: startup.reasoning_budget_message.clone(),
         api_keys,
         decode_timeout_seconds: startup.decode_timeout,
+        stall_timeout_seconds: startup.stall_timeout,
         sleep_idle_seconds: startup.sleep_idle_seconds,
         api_prefix: startup.api_prefix.clone(),
         sse_ping_interval: startup.sse_ping_interval,

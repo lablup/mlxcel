@@ -730,6 +730,8 @@ pub struct ServerConfig {
     /// `--timeout`, which now carries the b10621 HTTP socket read/write
     /// timeout instead; see [`crate::server::transport`].
     pub decode_timeout_seconds: u64,
+    /// Return 503 on /health after this many seconds without a scheduler step (0 disables).
+    pub stall_timeout_seconds: u64,
     /// b10621 `--sleep-idle-seconds` (#1440): after this many idle seconds the
     /// serving worker frees the model and sleeps, and the next generation
     /// request wakes it. Negative disables, which is upstream's default and
@@ -1250,6 +1252,7 @@ impl Default for ServerConfig {
             reasoning_budget_message: None,
             api_keys: crate::server::ApiKeys::default(),
             decode_timeout_seconds: crate::server::transport::DEFAULT_DECODE_TIMEOUT_SECS,
+            stall_timeout_seconds: 0,
             sleep_idle_seconds: -1,
             api_prefix: String::new(),
             sse_ping_interval: Some(std::time::Duration::from_secs(
