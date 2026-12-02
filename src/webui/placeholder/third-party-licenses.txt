@@ -1,0 +1,5 @@
+mlxcel WebUI placeholder
+
+This binary embeds the placeholder page from src/webui/placeholder/ instead of the WebUI bundle. The placeholder contains no third-party code, so it carries no third-party license notices.
+
+A binary that embeds the real WebUI bundle (built with `make webui`) ships the license notices for the bundled JavaScript and CSS in this file.

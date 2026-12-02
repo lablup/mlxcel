@@ -1,0 +1,31 @@
+{
+  "budgets": {
+    "embedded_asset_bytes": 1970,
+    "embedded_asset_limit_bytes": 5242880,
+    "initial_js_gzip_bytes": 0,
+    "initial_js_gzip_limit_bytes": 393216,
+    "total_js_gzip_bytes": 0,
+    "total_js_gzip_limit_bytes": 716800
+  },
+  "files": [
+    {
+      "bytes": 815,
+      "gzip_bytes": 454,
+      "path": "index.html",
+      "sha256": "ed5560a760b0e55b98cb52bf5427b5c18d856b3f7ff69f4d823e63902f21e083"
+    },
+    {
+      "bytes": 360,
+      "gzip_bytes": 222,
+      "path": "third-party-licenses.txt",
+      "sha256": "72277d361b8341f295ecf1208de6ed34fbb9ee6470ea6b680eee1c731a27e0b1"
+    }
+  ],
+  "node_version": null,
+  "package_manager": "pnpm@12.23.0",
+  "packages": {},
+  "placeholder": true,
+  "pnpm_version": null,
+  "schema_version": 1,
+  "source_digest_sha256": null
+}

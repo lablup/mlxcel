@@ -339,13 +339,13 @@ pub(crate) fn clamp_reasoning_budget(budget: &mut ReasoningBudgetOverride, max_t
     *budget = ReasoningBudgetOverride::Explicit(Some(clamped));
 }
 
-/// Whether a reply hit a managed output limit or ended inside an Inkling tool call.
+/// Whether a managed or tool-enabled reply reached its output-token limit.
 pub(crate) fn stopped_at_limit(
     auto: Option<&AutoCompaction>,
     finish_reason: &str,
-    truncated_tool_call: bool,
+    parse_tools: bool,
 ) -> bool {
-    truncated_tool_call || (auto.is_some() && finish_reason == "length")
+    (auto.is_some() || parse_tools) && finish_reason == "length"
 }
 
 /// An incomplete reply has no `completed_at`, and its last message item,

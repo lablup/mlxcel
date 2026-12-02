@@ -26,17 +26,31 @@ use rust_embed::RustEmbed;
 
 use super::security::{CONTENT_SECURITY_POLICY, PERMISSIONS_POLICY};
 
-const INDEX_HTML_SENTINEL: &str = include_str!("../../webui/assets/index.html");
-const LICENSE_SENTINEL: &str = include_str!("../../webui/assets/third-party-licenses.txt");
+// `build.rs` (`build_support/webui_bundle.rs`) points `MLXCEL_WEBUI_ASSETS_DIR`
+// at the generated bundle in `src/webui/assets/` when `make webui` built it, and
+// at the committed placeholder in `src/webui/placeholder/` otherwise (#3683).
+const INDEX_HTML_SENTINEL: &str =
+    include_str!(concat!(env!("MLXCEL_WEBUI_ASSETS_DIR"), "/index.html"));
+const LICENSE_SENTINEL: &str = include_str!(concat!(
+    env!("MLXCEL_WEBUI_ASSETS_DIR"),
+    "/third-party-licenses.txt"
+));
+
+/// Whether this binary embeds the real WebUI bundle rather than the placeholder
+/// page that a build without `make webui` serves.
+pub const EMBEDS_REAL_BUNDLE: bool = matches!(env!("MLXCEL_WEBUI_REAL_BUNDLE").as_bytes(), b"1");
 
 pub const WEBUI_PREFIX: &str = "/webui";
 const INDEX_PATH: &str = "index.html";
 const MANIFEST_PATH: &str = "mlxcel-webui-manifest.json";
 
-const WEBUI_ASSET_MANIFEST: &str = include_str!("../../webui/assets/mlxcel-webui-manifest.json");
+const WEBUI_ASSET_MANIFEST: &str = include_str!(concat!(
+    env!("MLXCEL_WEBUI_ASSETS_DIR"),
+    "/mlxcel-webui-manifest.json"
+));
 
 #[derive(RustEmbed)]
-#[folder = "src/webui/assets/"]
+#[folder = "$MLXCEL_WEBUI_ASSETS_DIR/"]
 struct WebUiAssets;
 
 pub fn router<S>() -> Router<S>
@@ -44,6 +58,11 @@ where
     S: Clone + Send + Sync + 'static,
 {
     let _ = (INDEX_HTML_SENTINEL, LICENSE_SENTINEL);
+    if !EMBEDS_REAL_BUNDLE {
+        tracing::warn!(
+            "this binary was built without the WebUI bundle; {WEBUI_PREFIX}/ serves a placeholder page (run `make webui` and rebuild)"
+        );
+    }
     Router::new()
         .route(WEBUI_PREFIX, any(redirect_to_trailing_slash))
         .route(&format!("{WEBUI_PREFIX}/"), any(serve_index))
@@ -100,7 +119,8 @@ fn serve_embedded_path(path: &str, method: &Method, uri: &Uri, headers: &HeaderM
         return empty_response(StatusCode::NOT_FOUND);
     };
     let bytes = asset.data.into_owned();
-    if path == INDEX_PATH && !index_html_is_bootable(&bytes) {
+    // The placeholder page is static HTML with no module to boot.
+    if path == INDEX_PATH && EMBEDS_REAL_BUNDLE && !index_html_is_bootable(&bytes) {
         return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
     }
     let etag = etag_for(&bytes);

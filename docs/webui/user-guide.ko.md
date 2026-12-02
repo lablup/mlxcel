@@ -195,7 +195,7 @@ WebUI는 원격 측정 데이터를 보내지 않고 제3자 서버에 접속하
 
 [통합 요구 사항 매트릭스](../webui-integration-matrix.md)가 번들 WebUI에서 무엇을 어떻게 검증했는지에 대한 기준 기록입니다. 그 숫자를 다른 문서에 옮기지 말고 해당 행을 링크하세요.
 
-- **번들 소스 해시와 크기:** `src/webui/assets/mlxcel-webui-manifest.json`이 소스 다이제스트, 파일별 SHA-256, gzip 크기를 [번들 WebUI 개발](bundling.ko.md)의 예산과 함께 기록합니다. 이번 릴리스의 CI 재현성 검사, 다이제스트, 측정 크기는 매트릭스의 "Bundle budgets and deterministic assets" 행에 기록되어 있습니다.
+- **번들 소스 해시와 크기:** `mlxcel-webui-manifest.json`(`src/webui/assets/`에 생성되고 각 릴리스에 첨부)이 소스 다이제스트, 파일별 SHA-256, gzip 크기를 [번들 WebUI 개발](bundling.ko.md)의 예산과 함께 기록합니다. 이번 릴리스의 CI 재현성 검사, 다이제스트, 측정 크기는 매트릭스의 "Bundle budgets and deterministic assets" 행에 기록되어 있습니다.
 - **오프라인 이동 바이너리 점검:** 매트릭스의 "Installed artifact, not Vite-only" 행에 위치를 옮긴 바이너리와 외부 네트워크 차단 근거(`integration-1848/offline-52103-pass`)가 있습니다.
 - **릴리스 feature 포함:** `webui` Cargo feature는 기본으로 켜져 있으므로 `--features metal,accelerate`와 `--features cuda` 릴리스 빌드는 번들을 포함합니다. 같은 행이 feature를 켠 산출물과 끈 산출물을 모두 다룹니다.
 - **런타임 의존성:** WebUI를 포함해도 바이너리가 자기 완결형이 되지는 않습니다. 플랫폼 GPU 런타임은 계속 필요합니다. macOS 릴리스가 함께 패키징하는 `mlx.metallib` 산출물, 또는 Linux의 CUDA와 cuDNN 런타임 라이브러리가 그것이며 [installation.md](../installation.md)에 설명되어 있습니다.

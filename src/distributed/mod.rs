@@ -54,6 +54,7 @@ pub mod correlation;
 pub mod disaggregated;
 pub mod discovery;
 pub mod discovery_beacon;
+pub mod external_prefix;
 pub mod failure_detector;
 pub mod frame_protection;
 pub mod handoff_queue;

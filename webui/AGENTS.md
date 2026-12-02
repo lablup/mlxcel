@@ -1,7 +1,7 @@
 # mlxcel WebUI — agent guidance
 
 Scope: this file governs `webui/` only, the React and TypeScript source of the WebUI that
-`scripts/webui/build_bundle.py` turns into `src/webui/assets/`. It does not govern the Rust
+`scripts/webui/build_bundle.py` turns into `src/webui/assets/` (gitignored; `make webui`). It does not govern the Rust
 crate, the Python tooling, `webpage/` or anything else in the repository. The authorities are
 the WebUI documents under `docs/webui/` — start at `docs/webui/contributing.md`; this file only
 points at them.
@@ -73,4 +73,4 @@ PROJECT LINES (mlxcel WebUI; outside the generated markers so `ui-common agents 
 - BUDGET (this repo): `scripts/webui/build_bundle.py` limits the initial JavaScript to 384 KiB gzip (393,216 bytes) and all JavaScript to 700 KiB gzip. Screens behind sign-in are lazy route chunks (`preloadRoutes()` in `app.tsx`); keep new package imports out of the first-paint modules.
 - TOOLCHAIN (this repo): Node 26.5.1 and pnpm 12.23.0, pinned in `package.json` `engines`/`packageManager` and checked by `build_bundle.py`. Dependencies are exact versions; `pnpm-workspace.yaml` declines the Astryx postinstalls (`allowBuilds`) and keeps a single `@astryxdesign/core` (`src/design-system/ui-common-dependencies.test.ts`).
 - BUMPING (this repo): `@lablup/ui-common` and `@lablup/ui-common-cli` move together, to the same exact version. After a bump: `pnpm install`, `pnpm exec ui-common upgrade --from <old version>` (read the report; do not `--apply` blindly), `node scripts/layer-slide-rules.mjs`, `pnpm run build:themes` (Astryx changes reach the built themes only through a rebuild), then regenerate this block with `pnpm exec ui-common agents --write AGENTS.md` from `webui/`. `pnpm run check:agents` (CI `webui-bundle` job and `make verify-webui-frontend`) fails while the block is stale. Do not hand-edit between the markers.
-- GATES (this repo): `pnpm run typecheck`, `lint`, `check:tokens`, `check:theme-selectors`, `check:themes`, `check:agents`, `unit`, `browser` and `browser:all` from `webui/` (pass `CI=1` to Playwright), plus the served-CSP spec (`playwright.csp.config.ts`); regenerate `src/webui/assets/` with `python3 scripts/webui/build_bundle.py` from the root (`docs/webui/contributing.md#gates`).
+- GATES (this repo): `pnpm run typecheck`, `lint`, `check:tokens`, `check:theme-selectors`, `check:themes`, `check:agents`, `unit`, `browser` and `browser:all` from `webui/` (pass `CI=1` to Playwright), plus the served-CSP spec (`playwright.csp.config.ts`); build `src/webui/assets/` (gitignored, never committed) with `make webui` or `python3 scripts/webui/build_bundle.py` from the root (`docs/webui/contributing.md#gates`).
