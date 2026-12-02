@@ -195,3 +195,9 @@ s12-02,2026-12-02,12-vllm-review,model,mlxcel graph-node trace,test-fast,on,pp64
 s12-03,2026-12-02,12-vllm-review,model,mlxcel graphs off exact rms_norm per token,test-fast,off,pp64 tg64,rms_norm_ms_per_token,3.43,ms,rms_norm_small 128x6 single row 6.6 us in model vs 1.75 us warm microbench
 s12-04,2026-12-02,12-w4a4-decode,model,MLXCEL_NVFP4_W4A4_DECODE=1 fused prep + cuBLASLt (parked),test-fast,on,pp512/tg128,decode,73.03,tok/s,default 83.09; graphs off 66.11 vs 63.80
 s12-05,2026-12-02,12-w4a4-decode,model,MLP kernel time per layer W4A4 vs TC GEMV,test-fast,off,pp64 tg64,mlp_us_per_layer,68.0,us,TC GEMV 76.9
+s13-01,2026-12-02,13-gemma-fused-norms,model,separate ops rep1,test-fast,on,pp512/tg256,decode,83.0,tok/s,MLXCEL_GEMMA_FUSED_NORMS alternating; greedy text identical
+s13-02,2026-12-02,13-gemma-fused-norms,model,fused norms rep1,test-fast,on,pp512/tg256,decode,88.48,tok/s,MLXCEL_GEMMA_FUSED_NORMS alternating; greedy text identical
+s13-03,2026-12-02,13-gemma-fused-norms,model,separate ops rep2,test-fast,on,pp512/tg256,decode,83.15,tok/s,MLXCEL_GEMMA_FUSED_NORMS alternating; greedy text identical
+s13-04,2026-12-02,13-gemma-fused-norms,model,fused norms rep2,test-fast,on,pp512/tg256,decode,88.67,tok/s,MLXCEL_GEMMA_FUSED_NORMS alternating; greedy text identical
+s13-05,2026-12-02,13-gemma-fused-norms,model,separate ops rep3,test-fast,on,pp512/tg256,decode,83.24,tok/s,MLXCEL_GEMMA_FUSED_NORMS alternating; greedy text identical
+s13-06,2026-12-02,13-gemma-fused-norms,model,fused norms rep3,test-fast,on,pp512/tg256,decode,88.45,tok/s,MLXCEL_GEMMA_FUSED_NORMS alternating; greedy text identical

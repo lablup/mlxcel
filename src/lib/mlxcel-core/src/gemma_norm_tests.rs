@@ -1,0 +1,143 @@
+// Copyright 2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Fused Gemma sandwich norms (`gemma_norm.cpp`) against the unfused ops they
+//! replace. The kernels follow the unfused rounding, so the outputs should be
+//! byte-identical except where the differently ordered sum of squares moves a
+//! normalizer's last bit; the tests require at least 99% identical elements
+//! and a bf16-sized deviation on the rest.
+
+use super::*;
+use crate::layers::{RMSNorm, gemma_norm_add_norm, gemma_norm_add_scale};
+
+fn cuda_or_skip() -> Option<crate::streams::DefaultDeviceLock> {
+    let lock = crate::streams::lock_default_device();
+    if !crate::gemma_norm_fused_available() {
+        eprintln!("skipping: the fused Gemma norms are CUDA only");
+        return None;
+    }
+    Some(lock)
+}
+
+fn values(arr: &MlxArray) -> Vec<f32> {
+    let a = astype(arr, dtype::FLOAT32);
+    eval(&a);
+    array_to_raw_bytes(&a)
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+/// Fraction of identical elements and the largest difference relative to the
+/// reference RMS.
+fn compare(got: &MlxArray, want: &MlxArray) -> (f64, f64) {
+    let (g, w) = (values(got), values(want));
+    assert_eq!(g.len(), w.len());
+    let same = g
+        .iter()
+        .zip(&w)
+        .filter(|(a, b)| a.to_bits() == b.to_bits())
+        .count();
+    let rms = (w.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / w.len() as f64)
+        .sqrt()
+        .max(1e-20);
+    let max = g
+        .iter()
+        .zip(&w)
+        .map(|(a, b)| ((*a as f64) - (*b as f64)).abs())
+        .fold(0.0, f64::max);
+    (same as f64 / g.len() as f64, max / rms)
+}
+
+fn assert_matches(label: &str, got: &MlxArray, want: &MlxArray) {
+    let (same, max) = compare(got, want);
+    assert!(
+        same >= 0.99 && max < 7e-2,
+        "{label}: {:.4}% identical, max deviation {max:.3e} of the reference RMS",
+        same * 100.0
+    );
+}
+
+fn random(seed: u64, shape: &[i32], dt: i32, center: f32, spread: f32) -> UniquePtr<MlxArray> {
+    random_seed(seed);
+    let n = unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
+    let v = add(
+        &full_f32(&[1], center, dtype::FLOAT32),
+        &multiply(&n, &full_f32(&[1], spread, dtype::FLOAT32)),
+    );
+    let v = astype(&v, dt);
+    eval(&v);
+    v
+}
+
+fn norm(seed: u64, dim: i32, dt: i32, eps: f32) -> RMSNorm {
+    RMSNorm::new(random(seed, &[dim], dt, 1.0, 0.1), eps)
+}
+
+#[test]
+fn gemma_norm_add_norm_matches_the_unfused_ops() {
+    let Some(_lock) = cuda_or_skip() else { return };
+    for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
+        for &(rows, dim) in &[(1, 5376), (3, 5376), (1, 2560), (2, 1024), (1, 8192)] {
+            let h = random(11, &[1, rows, dim], dt, 0.0, 3.0);
+            let x = random(12, &[1, rows, dim], dt, 0.0, 1.0);
+            let n1 = norm(13, dim, dt, 1e-6);
+            let n2 = norm(14, dim, dt, 1e-6);
+            let (after, normed) =
+                gemma_norm_add_norm(&h, &x, &n1, &n2).expect("eligible inputs run fused");
+            let want_after = add(&x, &n1.forward(&h));
+            let want_normed = n2.forward(&want_after);
+            let label = format!("dtype {dt} rows {rows} dim {dim}");
+            assert_matches(&format!("{label} new_residual"), &after, &want_after);
+            assert_matches(&format!("{label} normed"), &normed, &want_normed);
+        }
+    }
+}
+
+#[test]
+fn gemma_norm_add_scale_matches_the_unfused_ops() {
+    let Some(_lock) = cuda_or_skip() else { return };
+    for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
+        for &(rows, dim) in &[(1, 5376), (4, 5376), (1, 2560), (1, 8192)] {
+            let h = random(21, &[1, rows, dim], dt, 0.0, 3.0);
+            let x = random(22, &[1, rows, dim], dt, 0.0, 1.0);
+            let n = norm(23, dim, dt, 1e-6);
+            let scale = random(24, &[1], dt, 0.7, 0.0);
+            let got = gemma_norm_add_scale(&h, &x, &n, &scale).expect("eligible inputs run fused");
+            let want = multiply(&add(&x, &n.forward(&h)), &scale);
+            assert_matches(&format!("dtype {dt} rows {rows} dim {dim}"), &got, &want);
+        }
+    }
+}
+
+#[test]
+fn gemma_norm_fusion_declines_mixed_dtypes() {
+    let Some(_lock) = cuda_or_skip() else { return };
+    let h = random(31, &[1, 1, 1024], dtype::BFLOAT16, 0.0, 1.0);
+    let x = random(32, &[1, 1, 1024], dtype::BFLOAT16, 0.0, 1.0);
+    let n_f32 = norm(33, 1024, dtype::FLOAT32, 1e-6);
+    let n_bf16 = norm(34, 1024, dtype::BFLOAT16, 1e-6);
+    assert!(gemma_norm_add_norm(&h, &x, &n_f32, &n_bf16).is_none());
+    let scale_f32 = random(35, &[1], dtype::FLOAT32, 1.0, 0.0);
+    assert!(gemma_norm_add_scale(&h, &x, &n_bf16, &scale_f32).is_none());
+}
+
+#[test]
+fn gemma_norm_fusion_declines_rows_wider_than_8192() {
+    let Some(_lock) = cuda_or_skip() else { return };
+    let h = random(41, &[1, 1, 16384], dtype::BFLOAT16, 0.0, 1.0);
+    let x = random(42, &[1, 1, 16384], dtype::BFLOAT16, 0.0, 1.0);
+    let n = norm(43, 16384, dtype::BFLOAT16, 1e-6);
+    assert!(gemma_norm_add_norm(&h, &x, &n, &n).is_none());
+}

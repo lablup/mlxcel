@@ -1971,6 +1971,36 @@ mod ffi {
         /// throws.
         fn fused_add_rms_norm_available() -> bool;
 
+        /// Fused Gemma sandwich norms, CUDA only (`gemma_norm.cpp`):
+        /// `new_residual = residual + rms_norm(h, w1)` and
+        /// `normed = rms_norm(new_residual, w2)` in one kernel. Returns false,
+        /// leaving the outputs alone, when the inputs are not eligible.
+        #[allow(clippy::too_many_arguments)]
+        fn gemma_norm_add_norm(
+            h: &MlxArray,
+            residual: &MlxArray,
+            w1: &MlxArray,
+            eps1: f32,
+            w2: &MlxArray,
+            eps2: f32,
+            new_residual_out: &mut UniquePtr<MlxArray>,
+            normed_out: &mut UniquePtr<MlxArray>,
+        ) -> Result<bool>;
+
+        /// `out = (residual + rms_norm(h, w)) * scale` in one kernel, CUDA
+        /// only. Returns false when the inputs are not eligible.
+        fn gemma_norm_add_scale(
+            h: &MlxArray,
+            residual: &MlxArray,
+            w: &MlxArray,
+            eps: f32,
+            scale: &MlxArray,
+            out: &mut UniquePtr<MlxArray>,
+        ) -> Result<bool>;
+
+        /// Whether the fused Gemma sandwich-norm kernels can run.
+        fn gemma_norm_fused_available() -> bool;
+
         /// Fused q/k RoPE + KV-append-layout kernel (issue #905).
         ///
         /// Takes the whole row-contiguous fused-QKV projection output
@@ -5125,6 +5155,9 @@ mod cuda_test_serialization_tests;
 #[cfg(test)]
 #[path = "fused_norm_parity_tests.rs"]
 mod fused_norm_parity_tests;
+#[cfg(test)]
+#[path = "gemma_norm_tests.rs"]
+mod gemma_norm_tests;
 
 // Experimental cuda-oxide route behind the fused residual-add RMSNorm kernel
 // (#2833). Present only in a build made with

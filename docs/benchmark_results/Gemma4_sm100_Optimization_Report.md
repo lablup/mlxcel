@@ -324,6 +324,26 @@ Exact kernel durations with graphs off (82 tokens) put mlxcel's decode token at:
 
 W4A4 decode was tried behind `MLXCEL_NVFP4_W4A4_DECODE=1` (not merged): one kernel computes the tensor amax, the FP4 codes, the tiled block scales and alpha (5.6 us, replacing five kernels that took 14 us), the tiled weight scales are swizzled once and cached, and cuBLASLt runs the block-scaled GEMM (gate/up 15.1 us, down 15.8 + 5.2 us split-K reduce). Kernel time per layer drops from 76.9 to 68.0 us and decode with graphs off rises from 63.8 to 66.1 tok/s, but with graphs on it falls from 83.1 to 73.1 tok/s: each cuBLASLt call is stream-captured into a child graph on every step. The weight-scale cache does not move W4A4 prefill (pp512 10214 against 10434 tok/s, pp2048 11297 against 11252). The patch is kept out of tree; the W4A4 MLP needs an in-house tcgen05 block-scaled kernel that is a plain graph node, not cuBLASLt.
 
+## Step 13: fuse the Gemma sandwich norms
+
+Step 12 measured RMSNorm at 3.43 ms of each decoded token with CUDA graphs off: 180 single-row `rms_norm_small` launches at about 6.6 us each in the model against 1.75 us warm in a microbenchmark. The kernel reads the row and then the weight after its first reduction, so a decode step pays two dependent rounds of cold loads behind each 65 MB GEMV.
+
+A Gemma 4 dense layer runs five small ops after attention: post-attention norm, residual add, pre-feed-forward norm, then post-feed-forward norm, residual add and the layer scalar multiply. Two CUDA kernels in `src/lib/mlxcelverse/kernels/gemma_norm.cpp` now cover them, called from `finish_layer` in `src/models/gemma4.rs`:
+
+- `gemma_norm_add_norm`: `after_attn = x + norm1(h)` and `mlp_in = norm2(after_attn)`, two outputs.
+- `gemma_norm_add_scale`: `(after_attn + norm(mlp_out)) * layer_scalar`.
+
+Each block issues every load it needs (both inputs and both weights) before its first reduction and keeps the row in registers, one 16-byte vector per lane. Rounding follows the separate ops (fp32 normalize, round to bf16, multiply by the weight in bf16, round the add and the multiply), so only the order of the sum of squares differs. vLLM's `fused_add_rms_norm` instead writes the residual and re-reads it in a strided loop, which has no width limit; this one is limited to rows of at most 8192 (all Gemma 4 widths), and wider rows, MoE layers, the sub-op timer and the exactness probe take the separate ops. `MLXCEL_GEMMA_FUSED_NORMS=0` turns it off.
+
+| Run (pp512/tg256, graphs on, 3 alternating repetitions) | Decode (tok/s) |
+|---|---|
+| Separate ops | 83.00, 83.15, 83.24 |
+| Fused | 88.48, 88.67, 88.45 |
+
+Decode improves 6.5%, from 83.1 to 88.5 tok/s, and prefill is unchanged (about 4550 tok/s). Greedy output of a 62-token chat reply is byte-identical with and without the fusion. Unit tests compare both kernels with the separate ops at widths 1024 to 8192 in bf16 and f16 (at least 99% of elements bit-identical) and check that mixed dtypes and wider rows decline.
+
+A first version allowed two vectors per lane at 1024 lanes (rows up to 16384); that launch needs more than 64 registers per lane and failed graph instantiation with "too many resources requested for launch", which the 16384-wide test caught.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -346,7 +366,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Decode attention on short KV (2-pass split) | done, Step 4 |
 | Multi-row NVFP4 GEMV for MTP verify and small batches | done, Step 5; MTP itself still below classic decode |
 | MTP: hardware-unpack multi-row kernel, host time between drafter and verify | open |
-| Small kernels around attention: RMSNorm (hidden and per-head), RoPE, elementwise; fusion candidates | open; needs a per-kernel view of the captured step |
+| Small kernels around attention: RMSNorm (hidden and per-head), RoPE, elementwise; fusion candidates | hidden-size sandwich norms done, Step 13 (83.1 to 88.5 tok/s); q/k norm + RoPE + KV write next |
 | bf16 attention GEMVs: q/k/v in one launch, small-N shapes at 4.1 to 4.7 TB/s | open |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |

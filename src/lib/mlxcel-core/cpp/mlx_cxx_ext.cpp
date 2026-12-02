@@ -8,7 +8,8 @@
 #include "turbo_packed_attention.h"
 #include "paged_attention.h"        // fused paged-attention decode kernel (#123).
 #include "paged_attention_v2.h"     // paged decode v2 + merge kernels (#898).
-#include "fused_norm.h"             // fused residual-add + RMSNorm kernel (#905).
+#include "fused_norm.h"
+#include "gemma_norm.h"            // fused Gemma sandwich norms (CUDA).             // fused residual-add + RMSNorm kernel (#905).
 #include "fused_rope_append.h"      // fused q/k RoPE + KV-append layout (#905).
 #include "kv_inplace_write.h"       // in-place decode KV row write (#1959).
 #ifdef MLXCEL_BRIDGE_CUDA_BACKEND
@@ -361,6 +362,45 @@ void fused_add_rms_norm(
 
 bool fused_add_rms_norm_available() {
     return mlxcel::turbo::fused_add_rms_norm_available();
+}
+
+bool gemma_norm_add_norm(
+    const MlxArray& h,
+    const MlxArray& residual,
+    const MlxArray& w1,
+    float eps1,
+    const MlxArray& w2,
+    float eps2,
+    std::unique_ptr<MlxArray>& new_residual_out,
+    std::unique_ptr<MlxArray>& normed_out) {
+    auto outs = mlxcel::turbo::gemma_norm_add_norm(
+        h.inner, residual.inner, w1.inner, eps1, w2.inner, eps2);
+    if (outs.size() != 2) {
+        return false;
+    }
+    new_residual_out = std::make_unique<MlxArray>(std::move(outs[0]));
+    normed_out = std::make_unique<MlxArray>(std::move(outs[1]));
+    return true;
+}
+
+bool gemma_norm_add_scale(
+    const MlxArray& h,
+    const MlxArray& residual,
+    const MlxArray& w,
+    float eps,
+    const MlxArray& scale,
+    std::unique_ptr<MlxArray>& out) {
+    auto outs = mlxcel::turbo::gemma_norm_add_scale(
+        h.inner, residual.inner, w.inner, eps, scale.inner);
+    if (outs.size() != 1) {
+        return false;
+    }
+    out = std::make_unique<MlxArray>(std::move(outs[0]));
+    return true;
+}
+
+bool gemma_norm_fused_available() {
+    return mlxcel::turbo::gemma_norm_fused_available();
 }
 
 // Fused q/k RoPE + KV-append-layout kernel launcher (issue #905).

@@ -3300,19 +3300,56 @@ impl DecoderLayer {
         layer_idx: usize,
         verify_block: bool,
     ) -> UniquePtr<MlxArray> {
-        let h_attn = self.post_attention_layernorm.forward(h_attn);
-        timer.tick("post_attention_layernorm", &h_attn);
-        let after_attn = mlxcel_core::add(x, &h_attn);
-        timer.tick("attn_residual_add", &after_attn);
-
-        let ffn_out = self.ffn_branch(
-            &after_attn,
-            timer,
-            capture_probe.then_some(layer_idx),
-            verify_block,
-        );
+        // A dense layer on CUDA runs the post-attention norm, the residual add
+        // and the pre-feed-forward norm as one kernel, and the post-feed-forward
+        // norm, add and layer scalar as another (`gemma_norm.cpp`). The
+        // per-op timer and probe split is kept on the unfused path, which also
+        // serves every other backend and the MoE layers.
+        let fused_ok = self.router.is_none() && !timer.enabled && !capture_probe;
+        let fused_pre = if fused_ok {
+            mlxcel_core::layers::gemma_norm_add_norm(
+                h_attn,
+                x,
+                &self.post_attention_layernorm,
+                &self.pre_feedforward_layernorm,
+            )
+        } else {
+            None
+        };
+        let (after_attn, ffn_out) = if let Some((after_attn, h_norm)) = fused_pre {
+            let out = self.mlp.forward(&h_norm);
+            (after_attn, out)
+        } else {
+            let h_attn = self.post_attention_layernorm.forward(h_attn);
+            timer.tick("post_attention_layernorm", &h_attn);
+            let after_attn = mlxcel_core::add(x, &h_attn);
+            timer.tick("attn_residual_add", &after_attn);
+            let ffn_out = self.ffn_branch(
+                &after_attn,
+                timer,
+                capture_probe.then_some(layer_idx),
+                verify_block,
+            );
+            (after_attn, ffn_out)
+        };
         if capture_probe {
             probe_trace::capture(layer_idx, &self.layer_type, "MLP output", &ffn_out);
+        }
+
+        let has_per_layer_gate = self.per_layer_input_gate.is_some()
+            && self.per_layer_projection.is_some()
+            && self.post_per_layer_input_norm.is_some()
+            && per_layer_input.is_some();
+        if fused_ok
+            && !has_per_layer_gate
+            && let Some(h) = mlxcel_core::layers::gemma_norm_add_scale(
+                &ffn_out,
+                &after_attn,
+                &self.post_feedforward_layernorm,
+                &self.layer_scalar,
+            )
+        {
+            return h;
         }
 
         let ffn_out = self.post_feedforward_layernorm.forward(&ffn_out);

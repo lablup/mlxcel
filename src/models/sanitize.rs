@@ -1525,7 +1525,7 @@ fn requantize_dense_attention(weights: &mut mlxcel_core::weights::WeightMap, mod
         let is_float = dt == mlxcel_core::dtype::BFLOAT16
             || dt == mlxcel_core::dtype::FLOAT16
             || dt == mlxcel_core::dtype::FLOAT32;
-        if !is_float || shape.len() != 2 || shape[1] % group as i32 != 0 {
+        if !is_float || shape.len() != 2 || shape[1] % group != 0 {
             continue;
         }
         let q = mlxcel_core::quantize_weights_with_mode(w, group, bits, mode_name);

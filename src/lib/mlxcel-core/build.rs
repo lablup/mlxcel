@@ -229,6 +229,10 @@ fn main() {
         // the in-place residual update and the append payload are returned as
         // values rather than written through.
         .file("../mlxcelverse/kernels/fused_norm.cpp")
+        // Fused Gemma sandwich norms (post-attention norm, residual add and
+        // pre-feed-forward norm; post-feed-forward norm, residual add and
+        // layer scalar), CUDA only.
+        .file("../mlxcelverse/kernels/gemma_norm.cpp")
         .file("../mlxcelverse/kernels/fused_rope_append.cpp")
         // In-place decode KV row write (#1959): a primitive whose output
         // adopts the cache buffer, since slice_update copies it whole while the
@@ -527,6 +531,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/sampling_rejection_hip.h");
     // Fused residual-add RMSNorm and fused RoPE + KV-append kernel launchers (#905).
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm.h");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/gemma_norm.h");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/gemma_norm.cpp");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm.cpp");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm_cuda.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm_hip.h");

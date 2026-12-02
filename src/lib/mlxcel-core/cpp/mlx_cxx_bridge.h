@@ -2919,6 +2919,28 @@ void fused_add_rms_norm(
 // The Rust helper consults this before committing to the fused path.
 bool fused_add_rms_norm_available();
 
+// Fused Gemma sandwich norms (CUDA only), see
+// `src/lib/mlxcelverse/kernels/gemma_norm.cpp`. Each returns false, leaving
+// the outputs untouched, when the inputs are not eligible; the caller then
+// runs the unfused ops.
+bool gemma_norm_add_norm(
+    const MlxArray& h,
+    const MlxArray& residual,
+    const MlxArray& w1,
+    float eps1,
+    const MlxArray& w2,
+    float eps2,
+    std::unique_ptr<MlxArray>& new_residual_out,
+    std::unique_ptr<MlxArray>& normed_out);
+bool gemma_norm_add_scale(
+    const MlxArray& h,
+    const MlxArray& residual,
+    const MlxArray& w,
+    float eps,
+    const MlxArray& scale,
+    std::unique_ptr<MlxArray>& out);
+bool gemma_norm_fused_available();
+
 // Fused q/k RoPE + KV-append-layout kernel launcher (issue #905).
 //
 // Wraps `mlxcel::turbo::fused_rope_qk_append`. Reads the row-contiguous fused
