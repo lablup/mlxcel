@@ -81,6 +81,16 @@ class Rule:
 
 DECLARED = (
     Rule(
+        pattern="src/distributed/external_prefix/fixtures/[01]-layer-[01].bin",
+        max_bytes=144,
+        why="Golden layer payloads for byte-for-byte external prefix shard codec tests.",
+    ),
+    Rule(
+        pattern="src/distributed/external_prefix/fixtures/[01]-manifest.bin",
+        max_bytes=192,
+        why="Golden chunk manifests for byte-for-byte external prefix shard codec tests.",
+    ),
+    Rule(
         pattern="tests/fixtures/lfm3_vl/code.png",
         max_bytes=6_951,
         why="LFM3-VL OCR prompt image for the mlx-vlm parity tests; redrawn byte-identically by generate_fixture.py.",
