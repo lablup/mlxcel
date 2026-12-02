@@ -898,6 +898,7 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                             paged_block_size,
                             effective_max_batch_size.max(1),
                             effective_max_kv_size.unwrap_or(0),
+                            retained_rows,
                         );
                     }
                 }
@@ -1140,13 +1141,14 @@ fn log_kv_capacity(
     block_size: usize,
     batch: usize,
     per_slot_ctx: usize,
+    retained_rows: usize,
 ) {
     use mlxcel_core::cache::PagedLayerKind;
     let full_rows = geometry
         .iter()
         .zip(slabs)
-        .filter(|(g, _)| matches!(g.kind, PagedLayerKind::Full))
-        .map(|(_, rows)| *rows)
+        .filter(|(g, _)| matches!(g.kind, PagedLayerKind::Full) && g.in_pool())
+        .map(|(_, rows)| rows.saturating_sub(retained_rows))
         .min();
     let full_tokens = full_rows.map_or(0, |rows| rows.saturating_mul(block_size));
     let per_slot = if per_slot_ctx == 0 {
@@ -1157,6 +1159,7 @@ fn log_kv_capacity(
     tracing::info!(
         kv_budget_bytes = plan.kv_budget_bytes,
         kv_need_bytes = plan.inputs.kv_need_bytes,
+        prompt_cache_rows_per_layer = retained_rows,
         "KV capacity: {full_tokens} full-attention tokens ({} sequences at {per_slot} tokens per \
          slot), sliding layers sized for {batch} sequences",
         full_tokens / per_slot.max(1),
