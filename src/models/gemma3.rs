@@ -1681,8 +1681,9 @@ impl Gemma3Wrapper {
             kv_cache_layer_modes,
             // Test builds keep the paged storage on whatever the environment
             // says; the default and its off switch are covered by
-            // `paged_sliding_state_default_from`'s own test.
-            paged_sliding: cfg!(test) || mlxcel_core::memory::paged_sliding_state_default(),
+            // `gemma3_paged_sliding_state_default_from`'s own test. Gemma 3
+            // keeps the dense ring on CUDA by default (see that function).
+            paged_sliding: cfg!(test) || mlxcel_core::memory::gemma3_paged_sliding_state_default(),
         }
     }
 

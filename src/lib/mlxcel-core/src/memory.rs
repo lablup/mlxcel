@@ -268,10 +268,11 @@ pub fn clear_cache() {
     ffi::clear_memory_cache();
 }
 
-/// Whether FP16 sliding-window families (Gemma 3, Gemma 4) keep their
-/// scheduler sequences in window-bounded paged blocks (issue #3256) by
-/// default: `MLXCEL_PAGED_SLIDING` (`1`/`true`/`on`/`yes` or
-/// `0`/`false`/`off`/`no`, read once), else on, on every backend.
+/// Whether FP16 Gemma 4 keeps its scheduler sequences in window-bounded
+/// paged blocks (issue #3256) by default: `MLXCEL_PAGED_SLIDING`
+/// (`1`/`true`/`on`/`yes` or `0`/`false`/`off`/`no`, read once), else on, on
+/// every backend. Gemma 3 reads [`gemma3_paged_sliding_state_default`], which
+/// keeps the CUDA default off.
 ///
 /// CUDA history. #3676 turned the default off on CUDA because the paged
 /// single-row decode measured slower than the ring storage it replaced:
@@ -309,6 +310,39 @@ pub fn paged_sliding_state_default_from(env: Option<&str>) -> bool {
         env.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
         Some("0" | "false" | "off" | "no")
     )
+}
+
+/// Gemma 3's default for paged sliding state: [`paged_sliding_state_default`]'s
+/// switch (`MLXCEL_PAGED_SLIDING`, read once), but off on CUDA when unset.
+///
+/// Issue #3668 turned paged sliding state back on by default for Gemma 4
+/// only. Gemma 3's multi-row ticks run on the lookahead pipeline, which does
+/// not replay graphs, and there the paged path measured slower than the dense
+/// ring on GB10 (Gemma 3 1B 4bit, default launch, two interleaved rounds:
+/// 123.1 and 123.4 steps/s paged against 130.8 and 135.7 dense at four
+/// requests), although a single replayed row was faster (102.2 and 97.5
+/// against 78.1 and 79.2). So Gemma 3 keeps the #3676 CUDA default until the
+/// pipeline can replay; `MLXCEL_PAGED_SLIDING=1` selects the paged path.
+///
+/// Used by: `Gemma3Wrapper::new`
+pub fn gemma3_paged_sliding_state_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let env = std::env::var("MLXCEL_PAGED_SLIDING").ok();
+        gemma3_paged_sliding_state_default_from(
+            env.as_deref(),
+            crate::hardware::gpu_backend_kind() == crate::hardware::GpuBackendKind::Cuda,
+        )
+    })
+}
+
+/// Pure resolution behind [`gemma3_paged_sliding_state_default`].
+pub fn gemma3_paged_sliding_state_default_from(env: Option<&str>, cuda: bool) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "on" | "yes") => true,
+        Some("0" | "false" | "off" | "no") => false,
+        _ => !cuda,
+    }
 }
 
 /// Whether a batched decode step issues its per-row work as one launch per
@@ -598,6 +632,16 @@ mod tests {
             cached < 8 * LIMIT,
             "cache holds {cached} bytes under a {LIMIT}-byte limit"
         );
+    }
+
+    #[test]
+    fn gemma3_paged_sliding_default_is_off_on_cuda_unless_requested() {
+        assert!(!gemma3_paged_sliding_state_default_from(None, true));
+        assert!(gemma3_paged_sliding_state_default_from(None, false));
+        assert!(gemma3_paged_sliding_state_default_from(Some("on"), true));
+        assert!(!gemma3_paged_sliding_state_default_from(Some("0"), false));
+        assert!(!gemma3_paged_sliding_state_default_from(Some("junk"), true));
+        assert!(gemma3_paged_sliding_state_default_from(Some("junk"), false));
     }
 
     #[test]
