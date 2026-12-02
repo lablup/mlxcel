@@ -116,6 +116,8 @@ pub struct DecodeGraphs {
     /// While set and in the future, no step is a decode-graph step.
     suspended_until: Option<Instant>,
     capture_seconds: f64,
+    /// Why the last failed capture failed.
+    last_capture_error: Option<String>,
 }
 
 impl std::fmt::Debug for DecodeGraphs {
@@ -148,6 +150,7 @@ impl DecodeGraphs {
             miss_streak: 0,
             suspended_until: None,
             capture_seconds: 0.0,
+            last_capture_error: None,
         }
     }
 
@@ -180,6 +183,12 @@ impl DecodeGraphs {
             held_bytes: self.entries.iter().map(|e| e.graph.info().held_bytes).sum(),
             ..self.stats
         }
+    }
+
+    /// Why the most recent failed capture failed, if any did.
+    #[must_use]
+    pub fn last_capture_error(&self) -> Option<&str> {
+        self.last_capture_error.as_deref()
     }
 
     /// Buckets with a captured graph, ascending, one entry per graph.
@@ -313,6 +322,7 @@ impl DecodeGraphs {
                 self.stats.capture_failures += 1;
                 self.seen.retain(|k| *k != key);
                 tracing::warn!("decode graph capture failed, the step is evaluated: {err}");
+                self.last_capture_error = Some(err);
                 if self.stats.capture_failures >= 3 {
                     self.disable("three decode graph captures failed");
                 }

@@ -210,10 +210,18 @@ fn a_captured_step_replays_with_new_inputs_at_stable_addresses() {
         &rows,
         0.5,
     ));
-    assert!(
-        launches() - before > 2,
-        "the eager step should be cut into several graphs"
-    );
+    // With `MLX_USE_CUDA_GRAPHS=0` (run this module once that way too: the
+    // capture then chains its nodes in encode order) the eager step launches
+    // its kernels directly and no graph at all.
+    let graphs_on = std::env::var("MLX_USE_CUDA_GRAPHS").map_or(true, |v| v != "0");
+    if graphs_on {
+        assert!(
+            launches() - before > 2,
+            "the eager step should be cut into several graphs"
+        );
+    } else {
+        assert_eq!(launches(), before, "direct launches build no graph");
+    }
 
     // Capture step 0 and run it by launching the captured graph.
     let mut captured_description = String::new();

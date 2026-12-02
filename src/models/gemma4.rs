@@ -2079,6 +2079,10 @@ pub struct Attention {
     pub(crate) is_kv_shared_layer: bool,
     pub(crate) kv_shared_layer_index: Option<usize>,
     pub(crate) store_full_length_kv: bool,
+    /// The checkpoint has no KV-shared layer, so nothing reads what a donor
+    /// layer stores. A decode-graph step (issue #3668) then skips the
+    /// per-row donor path, whose gathered window grows with the context.
+    pub(crate) stored_kv_unread: bool,
     pub(crate) use_k_eq_v: bool,
     pub(crate) window_size: i32,
     /// MTP verify issues each query row as its own maskless M=1 attention
@@ -3010,6 +3014,7 @@ impl Attention {
             is_kv_shared_layer,
             kv_shared_layer_index,
             store_full_length_kv,
+            stored_kv_unread: first_kv_shared_idx >= config.layer_types.len(),
             use_k_eq_v,
             window_size: if config.is_sliding_layer(layer_idx) {
                 config.sliding_window as i32

@@ -141,9 +141,12 @@ class MLX_API CommandEncoder {
   // [mlxcel] Step capture (lablup/mlxcel#3668). While a capture is open,
   // `commit` launches nothing and keeps the graph state, `needs_commit` is
   // false and `synchronize` throws: the nodes of everything evaluated in
-  // between accumulate in one graph, with the dependencies the tracker
-  // derives across what would have been commit boundaries, and no input or
-  // temporary is released, so no buffer is reused inside the graph.
+  // between accumulate in one graph, and no input or temporary is released,
+  // so no buffer is reused inside the graph. With CUDA graphs on, the nodes
+  // get the dependencies the tracker derives across what would have been
+  // commit boundaries. With `MLX_USE_CUDA_GRAPHS=0`, where kernels are
+  // otherwise launched directly in stream order, each node depends on the
+  // one before it, so the graph runs them in exactly that order.
   // `end_step_capture` instantiates that graph without launching it and
   // hands over the buffers. `abort_step_capture` launches what was captured
   // once through the ordinary path, so arrays already marked evaluated hold
@@ -217,6 +220,9 @@ class MLX_API CommandEncoder {
 
   bool force_single_root_;
   bool step_capture_{false};
+  // Step capture without CUDA graphs: nodes form one chain in encode order.
+  bool step_chain_{false};
+  cudaGraphNode_t chain_tail_{nullptr};
 };
 
 class MLX_API Device {

@@ -2146,8 +2146,8 @@ mod ffi {
         type MlxStepGraph;
         type MlxStepWalk;
 
-        /// Whether this build can capture a step: CUDA, the GPU as default
-        /// device, and MLX building CUDA graphs.
+        /// Whether this build can capture a step: CUDA with the GPU as the
+        /// default device.
         fn step_graph_available() -> bool;
 
         /// Walk the lazy graph under `output` and hash it.

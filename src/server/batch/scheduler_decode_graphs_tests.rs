@@ -144,6 +144,8 @@ struct Arm {
     slab_blocks: usize,
     backend: DecodeStorageBackend,
     max_bucket: Option<usize>,
+    /// Words of filler in the shortest prompt.
+    filler_words: usize,
 }
 
 impl Arm {
@@ -156,6 +158,7 @@ impl Arm {
             slab_blocks: (capacity * 16).max(512),
             backend: DecodeStorageBackend::Auto,
             max_bucket: None,
+            filler_words: 24,
         }
     }
 }
@@ -231,7 +234,7 @@ fn run_arm(
     tweak: &dyn Fn(&mut ServerGenerateOptions, &MlxcelTokenizer),
 ) -> Outcome {
     let mut sched = scheduler(path, arm);
-    let prompts = prompts(&sched.tokenizer, rows, 24);
+    let prompts = prompts(&sched.tokenizer, rows, arm.filler_words);
     let rxs: Vec<_> = prompts
         .iter()
         .map(|p| {
@@ -281,6 +284,13 @@ fn run_arm(
         assert_eq!(stats.rejected, 0, "every step fit the step-input buffers");
         assert_eq!(stats.unevaluated, 0, "no staged array was left unread");
     }
+    if let Some(err) = sched
+        .engine
+        .decode_graphs()
+        .and_then(|graphs| graphs.last_capture_error())
+    {
+        eprintln!("last capture error: {err}");
+    }
     Outcome {
         tokens,
         stats: sched.decode_graph_stats(),
@@ -294,22 +304,30 @@ fn plain(_: &mut ServerGenerateOptions, _: &MlxcelTokenizer) {}
 /// Replay against evaluation for `rows` requests in a scheduler of
 /// `capacity` rows.
 fn replay_matches_eager(rows: usize, capacity: usize, max_tokens: usize) {
-    replay_matches_eager_with(rows, capacity, max_tokens, &plain);
+    replay_matches_eager_with(rows, capacity, max_tokens, 24, &plain);
 }
 
 fn replay_matches_eager_with(
     rows: usize,
     capacity: usize,
     max_tokens: usize,
+    filler_words: usize,
     plain: &dyn Fn(&mut ServerGenerateOptions, &MlxcelTokenizer),
 ) {
+    let arm = |mode| {
+        let mut arm = Arm::new(mode, capacity);
+        arm.filler_words = filler_words;
+        // Room for the longer prompts' pages in one slab per layer.
+        arm.slab_blocks = arm.slab_blocks.max(rows * (filler_words / 16 + 24));
+        arm
+    };
     let Some(path) = checkpoint() else {
         return;
     };
 
     let verify = run_arm(
         &path,
-        &Arm::new(DecodeGraphMode::Verify, capacity),
+        &arm(DecodeGraphMode::Verify),
         rows,
         max_tokens,
         plain,
@@ -329,7 +347,7 @@ fn replay_matches_eager_with(
 
     let replay = run_arm(
         &path,
-        &Arm::new(DecodeGraphMode::Replay, capacity),
+        &arm(DecodeGraphMode::Replay),
         rows,
         max_tokens,
         plain,
@@ -351,7 +369,7 @@ fn replay_matches_eager_with(
 
     let eager = run_arm(
         &path,
-        &Arm::new(DecodeGraphMode::Structure, capacity),
+        &arm(DecodeGraphMode::Structure),
         rows,
         max_tokens,
         plain,
@@ -370,13 +388,7 @@ fn replay_matches_eager_with(
     }
     assert_eq!(verify.tokens, replay.tokens, "verify and replay agree");
 
-    let off = run_arm(
-        &path,
-        &Arm::new(DecodeGraphMode::Off, capacity),
-        rows,
-        max_tokens,
-        plain,
-    );
+    let off = run_arm(&path, &arm(DecodeGraphMode::Off), rows, max_tokens, plain);
     assert!(off.stats.is_none(), "graphs off constructs nothing");
     let same = replay
         .tokens
@@ -422,6 +434,16 @@ fn three_rows_padded_to_bucket_4_replay_what_they_evaluate() {
 #[ignore = "needs a real checkpoint and the CUDA backend"]
 fn bucket_8_replays_what_it_evaluates() {
     replay_matches_eager(8, 8, LONG);
+}
+
+/// Prompts of about a thousand tokens that generate past 1024: on Gemma 4
+/// with paged sliding state the sliding layers' windows fill and start
+/// retiring blocks under the captured graph, and on every family the step
+/// crosses the 32-page plan tier.
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn a_context_that_crosses_1024_tokens_replays_what_it_evaluates() {
+    replay_matches_eager_with(2, 4, 200, 900, &plain);
 }
 
 #[test]
@@ -471,7 +493,7 @@ fn admit_between_replays(
         .iter()
         .map(|p| enqueue(&mut sched, p, options(TOKENS)))
         .collect();
-    let mut tick = |sched: &mut BatchScheduler| match sched.decide_action() {
+    let tick = |sched: &mut BatchScheduler| match sched.decide_action() {
         BatchSchedulerAction::Prefill(id) => {
             sched.discard_lookahead();
             sched.execute_prefill(id);
@@ -605,7 +627,7 @@ fn logprobs_run_eagerly() {
 #[test]
 #[ignore = "needs a real checkpoint and the CUDA backend"]
 fn a_request_logit_bias_replays_what_it_evaluates() {
-    replay_matches_eager_with(4, 4, 96, &|o, _| {
+    replay_matches_eager_with(4, 4, 96, 24, &|o, _| {
         o.logit_bias = vec![(1000, -5.0), (279, -100.0), (264, 3.0)];
     });
 }

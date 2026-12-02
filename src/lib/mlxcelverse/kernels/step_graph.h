@@ -62,8 +62,10 @@ namespace mlxcel::step_graph {
 
 class Graph;
 
-// Whether this build has the CUDA port, the GPU is the default device and
-// MLX builds CUDA graphs (`MLX_USE_CUDA_GRAPHS` is not 0).
+// Whether this build has the CUDA port and the GPU is the default device.
+// Capture works with MLX's CUDA graphs on or off (`MLX_USE_CUDA_GRAPHS=0`,
+// which mlxcel sets for Gemma 4): off, the captured nodes form one chain in
+// the order a direct launch would have run them.
 bool available();
 
 // The lazy graph under `outputs`, in a deterministic post-order: every

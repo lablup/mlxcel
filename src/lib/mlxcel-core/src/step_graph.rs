@@ -89,7 +89,9 @@ impl DecodeGraphMode {
 }
 
 /// Whether this build can capture a step: the CUDA backend with the GPU as
-/// the default device, and MLX building CUDA graphs.
+/// the default device. Capture works whether MLX builds CUDA graphs per
+/// commit or launches kernels directly (`MLX_USE_CUDA_GRAPHS=0`, which
+/// mlxcel sets for Gemma 4).
 #[must_use]
 pub fn available() -> bool {
     ffi::step_graph_available()

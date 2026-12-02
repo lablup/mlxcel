@@ -194,12 +194,9 @@ class Graph {
 };
 
 bool available() {
-  if (mx::default_device() != mx::Device::gpu) {
-    return false;
-  }
-  // The encoder refuses a capture when MLX launches kernels directly.
-  const char* raw = std::getenv("MLX_USE_CUDA_GRAPHS");
-  return raw == nullptr || std::string(raw) != "0";
+  // The encoder captures with CUDA graphs on (the tracker's dependencies)
+  // and off (`MLX_USE_CUDA_GRAPHS=0`, a chain in encode order) alike.
+  return mx::default_device() == mx::Device::gpu;
 }
 
 namespace {
