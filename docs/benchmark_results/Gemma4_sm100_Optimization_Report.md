@@ -284,6 +284,26 @@ After rebasing on main the engine-path decode fell from 83 to 60 tok/s on this b
 
 The trace uses chunk mode (64 tokens x 8 chunks of README prose, no separate prefill); the weights it compares are the same ones decode multiplies, since every dequantization involved is exact. NVFP4 attention changes decided predictions, which is presumably why ModelOpt excluded attention from quantization; MXFP8 changes only near-ties. The decode gain is small because, with CUDA graphs on, decode is no longer dominated by attention weight bytes, and prefill pays a dequantization per attention projection. It stays opt-in; MXFP8 is the safer choice.
 
+## Step 11: where the NVFP4 GEMV time goes (investigation, no code change)
+
+With CUDA graphs on, the TC4 GEMV takes 22.1 us for gate/up (21504 x 5376) and 29.5 us for down (5376 x 21504), 2.9 and 2.2 TB/s. A read-only kernel streaming the same 65 MB reaches 11.7 us (5.2 TB/s); at 1.4 GB it reaches 6.9 TB/s, so a 65 MB read cannot reach peak bandwidth on its own. Ablations of the TC4 kernel in the microbenchmark (gate/up shape, per launch):
+
+| Variant | Time | Reading |
+|---------|------|---------|
+| TC4 as shipped | 22.1 us | |
+| without the x / scale staging prologue | 22.8 to 26.0 us depending on data | the prologue costs 3 to 5 us |
+| without the e2m1 unpack and scale multiply | 25.8 us (from 27.2 in the same run) | about 1.5 us |
+| without the `mma.sync` instructions | 27.1 us (from 28.8) | about 1.7 us |
+| weight loads only (no prologue, unpack, mma or shared-memory reads) | 22.0 us (from 30.1) | the loads alone take as long as the whole kernel |
+| software prefetch, 2 or 4 steps in flight | 26.1, 24.1 us | slower |
+| each warp takes 2 to 7 consecutive steps | 22.3 to 32.2 us | no gain |
+| a block owns 2 to 8 row tiles and stages x once | 24.6 to 30.9 us | slower |
+| weights re-laid out in fragment order (each warp load reads 512 contiguous bytes) | 21.7 us (w4), 21.1 us (w8); down 23.7 us (w16) | 2 to 20%, bit-identical |
+
+The loads, not the arithmetic, set the time, and adding loads in flight per warp does not shorten it. At about 9 blocks of 4 warps per SM with 1 KB per warp step in flight, Little's law puts the observed load latency at about 1.8 us, twice what the plain read sees. The fragment-ordered layout recovers part of that (down projection 29.5 to 23.7 us) but needs every consumer of the weight, including the prefill dequantization, to read the new layout, so it is parked.
+
+The graph-node trace (`nsys --cuda-graph-trace=node`, 82 decoded tokens) also counts 1759 kernels per decoded token, 29 per layer, 651 of them averaging under 5 us. The microbenchmark floor of a near-empty kernel in a graph is 1.4 us, so kernel boundaries alone account for about 2.5 ms of the 12 ms token. Reducing the kernel count (fusing the norms, RoPE, residual adds and copies around each projection) and overlapping kernel prologues with the previous kernel's tail (programmatic dependent launch) are the next steps; each GEMV kernel's 2 to 5 us ramp is part of the same cost.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:

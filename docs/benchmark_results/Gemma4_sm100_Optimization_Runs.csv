@@ -184,3 +184,9 @@ s10-02,2026-12-02,10-dense-attn-quant,model,MLXCEL_DENSE_ATTN_QUANT=mxfp8,test-f
 s10-03,2026-12-02,10-dense-attn-quant,model,MLXCEL_DENSE_ATTN_QUANT=nvfp4,test-fast,default,pp512/tg128,decode,90.57,tok/s,prefill 3768.06; 20.45 GB resident
 s10-q1,2026-12-02,10-dense-attn-quant,model,trace mxfp8 vs bf16 attention,test-fast,n/a,README 64x8 chunks,decided_disagreement,0.678,percent,2 of 295 at gap >= 2; none above gap 3.125
 s10-q2,2026-12-02,10-dense-attn-quant,model,trace nvfp4 vs bf16 attention,test-fast,n/a,README 64x8 chunks,decided_disagreement,14.915,percent,44 of 295; disagreements reach gap > 10
+s11-01,2026-12-02,11-gemv-anatomy,microbench,TC4 gate/up 21504x5376 as shipped,nvcc -O3 sm_100a,n/a,per launch,gemv,22.07,us,2.95 TB/s
+s11-02,2026-12-02,11-gemv-anatomy,microbench,read-only 65 MB (same bytes),nvcc -O3 sm_100a,n/a,per launch,read,11.62,us,5.25 TB/s; 1.4 GB reaches 6.86 TB/s
+s11-03,2026-12-02,11-gemv-anatomy,microbench,TC4 weight loads only (no math),nvcc -O3 sm_100a,n/a,per launch,gemv,22.05,us,same run full kernel 30.08
+s11-04,2026-12-02,11-gemv-anatomy,microbench,TC4 software prefetch depth 4,nvcc -O3 sm_100a,n/a,per launch,gemv,24.05,us,depth 2 26.13
+s11-05,2026-12-02,11-gemv-anatomy,microbench,TC4 fragment-ordered weights w8,nvcc -O3 sm_100a,n/a,per launch,gemv,21.08,us,bit-identical; down 5376x21504 w16 23.68 from 29.78
+s11-06,2026-12-02,11-gemv-anatomy,model,graph-node trace kernels per decoded token,test-fast,on,82 tokens,kernels_per_token,1759,count,651 average under 5 us
