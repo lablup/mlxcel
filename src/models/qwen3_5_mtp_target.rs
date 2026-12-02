@@ -575,6 +575,7 @@ mod tests {
     /// pin exists to catch.
     #[test]
     fn captured_round_trip_preserves_gdn_snapshots() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let hidden = tensor(&[42.0, 43.0], &[1, 2, 1]);
         // Two snapshots with distinguishable leading values; the second has
         // an init_state, the first does not.
@@ -627,6 +628,7 @@ mod tests {
     /// an empty snapshot list without touching the hidden slot.
     #[test]
     fn captured_round_trip_handles_zero_snapshots() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let captured = flatten_captured(tensor(&[9.0], &[1, 1, 1]), Vec::new());
         assert_eq!(captured.scalars, vec![0]);
         assert_eq!(captured.tensors.len(), 1);

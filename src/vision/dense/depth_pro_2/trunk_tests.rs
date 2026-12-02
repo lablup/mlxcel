@@ -220,6 +220,7 @@ fn rope_table_rejects_empty_grids_and_bad_head_widths() {
 
 #[test]
 fn chunked_attention_matches_one_block() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let q = mlxcel_core::from_slice_f32(&values(2 * 10 * 4, 7, 1.0), &[1, 2, 10, 4]);
     let k = mlxcel_core::from_slice_f32(&values(2 * 7 * 4, 8, 1.0), &[1, 2, 7, 4]);
     let v = mlxcel_core::from_slice_f32(&values(2 * 7 * 4, 9, 1.0), &[1, 2, 7, 4]);
@@ -236,6 +237,7 @@ fn chunked_attention_matches_one_block() {
 
 #[test]
 fn single_frame_joint_equals_independent() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let trunk = tiny_trunk();
     let input = frames(1, 11);
     let (joint, grid) = trunk.encode(&input, CrossFrame::Joint).unwrap();
@@ -248,6 +250,7 @@ fn single_frame_joint_equals_independent() {
 
 #[test]
 fn joint_clip_attends_across_frames_and_keeps_prefixes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let trunk = tiny_trunk();
     let clip = concat_frames(&frames(1, 11), &frames(1, 12));
     let (joint, _) = trunk.encode(&clip, CrossFrame::Joint).unwrap();
@@ -263,6 +266,7 @@ fn joint_clip_attends_across_frames_and_keeps_prefixes() {
 
 #[test]
 fn cached_frames_match_joint_attention_over_the_same_frames() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let trunk = tiny_trunk();
     let (first, second) = (frames(1, 11), frames(1, 12));
     let mut cache = CrossFrameCache::new(2);
@@ -293,6 +297,7 @@ fn cached_frames_match_joint_attention_over_the_same_frames() {
 
 #[test]
 fn an_enormous_ring_window_allocates_per_frame() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let trunk = tiny_trunk();
     let mut cache = CrossFrameCache::new(usize::MAX);
     let (cached, _) = trunk
@@ -307,6 +312,7 @@ fn an_enormous_ring_window_allocates_per_frame() {
 
 #[test]
 fn a_one_frame_ring_forgets_earlier_frames() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let trunk = tiny_trunk();
     let (first, second) = (frames(1, 11), frames(1, 12));
     let mut cache = CrossFrameCache::new(1);

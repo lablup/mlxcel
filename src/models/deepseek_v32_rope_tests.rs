@@ -179,6 +179,7 @@ fn assert_cache_holds_yarn_rows(args: &ModelArgs, cache: &KVCache, from: i32, to
 
 #[test]
 fn yarn_table_matches_the_upstream_formula_at_checkpoint_geometry() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     // DeepSeek-V3.2's shipped block at its real rope width.
     let block = r#"{"type": "yarn", "factor": 40, "original_max_position_embeddings": 4096,
@@ -218,6 +219,7 @@ fn yarn_table_matches_the_upstream_formula_at_checkpoint_geometry() {
 
 #[test]
 fn absent_rope_scaling_keeps_the_plain_rope_call() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let args = tiny_config(None);
     let rope = DsaRope::from_args(&args).expect("valid rope");
@@ -242,6 +244,7 @@ fn absent_rope_scaling_keeps_the_plain_rope_call() {
 
 #[test]
 fn yarn_magnitude_scales_only_the_rotated_dims() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let block = format!(
         r#"{{"type": "yarn", "factor": 40, "original_max_position_embeddings": {ORIGINAL_CTX},

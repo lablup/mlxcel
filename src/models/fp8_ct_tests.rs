@@ -174,6 +174,37 @@ fn ct_fixture(
                 cols,
             }
         }
+        Fp8CtScaleLayout::Tensor => {
+            let amax = source.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let scale = if amax == 0.0 { 1.0 } else { amax / e4m3_max };
+            for c in 0..rows * cols {
+                let byte = f32_to_f8_e4m3(safe_divide(source[c], scale));
+                bytes[c] = byte;
+                expected[c] = f8_e4m3_to_f32(byte) * scale;
+                source_bounds[c] = half_e4m3_step_at(byte, scale);
+            }
+            let mut weights = WeightMap::new();
+            weights.insert(
+                format!("{prefix}.weight"),
+                mlxcel_core::from_bytes(&bytes, &[rows as i32, cols as i32], dtype::UINT8),
+            );
+            weights.insert(
+                format!("{prefix}{CT_FP8_SCALE_SUFFIX}"),
+                mlxcel_core::from_slice_f32(&[scale], &[]),
+            );
+            weights.insert(
+                format!("{prefix}{CT_FP8_INPUT_SCALE_SUFFIX}"),
+                mlxcel_core::from_slice_f32(&[0.125], &[1]),
+            );
+            CtFixture {
+                weights,
+                source,
+                expected,
+                source_bounds,
+                rows,
+                cols,
+            }
+        }
         Fp8CtScaleLayout::Block { rows: br, cols: bc } => {
             let row_blocks = rows.div_ceil(br);
             let col_blocks = cols.div_ceil(bc);
@@ -451,14 +482,17 @@ fn compressed_tensors_config_detection() {
         None
     );
 
-    // Per-tensor FP8 has a different sidecar shape and is refused by name.
+    // A per-tensor scalar scale is a supported layout: one multiplier for the
+    // whole tensor.
     let mut per_tensor = dynamic_channel_config();
     per_tensor["quantization_config"]["config_groups"]["group_0"]["weights"]["strategy"] =
         json!("tensor");
-    let error = detection_error(&per_tensor);
-    assert!(
-        error.contains("weights.strategy") && error.contains("tensor"),
-        "unhelpful error: {error}"
+    assert_eq!(
+        compressed_tensors_fp8_quantization(&per_tensor)
+            .expect("detection")
+            .expect("a per-tensor export is supported")
+            .layout,
+        Fp8CtScaleLayout::Tensor
     );
 
     // Group quantization likewise pairs a scale with a group, not a channel.
@@ -507,6 +541,7 @@ fn compressed_tensors_config_detection() {
 /// host-expanded product produces, and stay inside the documented error bound.
 #[test]
 fn compressed_tensors_channel_requantize_matches_direct_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prefix = "model.layers.0.mlp.down_proj";
     // 130 rows is not a multiple of any block extent; 96 columns is a multiple
     // of the mxfp8 group size, as every real projection is.
@@ -591,6 +626,7 @@ fn compressed_tensors_channel_requantize_matches_direct_path() {
 /// would be a load failure on the real checkpoint.
 #[test]
 fn compressed_tensors_channel_scale_accepts_a_column_vector() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prefix = "model.layers.1.self_attn.o_proj";
     let CtFixture {
         weights,
@@ -605,10 +641,82 @@ fn compressed_tensors_channel_scale_accepts_a_column_vector() {
     assert_within_bounds(&source, &expected, &source_bounds, &converted, prefix);
 }
 
-/// A `[64, 64]` block scale on a shape that is not a multiple of 64 exercises
+/// A per-tensor scale broadcasts from a scalar to every element; the result
+/// must match quantizing the host-expanded product directly (#3201).
+#[test]
+fn compressed_tensors_tensor_scale_requantizes_to_mxfp8() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let prefix = "model.layers.0.linear_attn.in_proj_qkv";
+    let CtFixture {
+        weights,
+        source,
+        expected,
+        source_bounds,
+        rows,
+        cols,
+    } = ct_fixture(prefix, 6, 64, Fp8CtScaleLayout::Tensor, false, 0x3201_ABCD);
+    let rows = rows as i32;
+    let cols = cols as i32;
+    let converted = requantize_compressed_tensors_fp8_weights(weights, Fp8CtScaleLayout::Tensor)
+        .expect("compressed-tensors per-tensor requantization");
+
+    let packed = converted
+        .get(&format!("{prefix}.weight"))
+        .expect("packed weight");
+    let scales = converted
+        .get(&format!("{prefix}.scales"))
+        .expect("mxfp8 scales");
+    assert_eq!(
+        mlxcel_core::array_shape(packed.as_ref().expect("packed")),
+        vec![rows, cols / 4]
+    );
+    assert_eq!(
+        mlxcel_core::array_shape(scales.as_ref().expect("scales")),
+        vec![rows, cols / MXFP8_GROUP_SIZE]
+    );
+
+    let reference_dense = mlxcel_core::from_slice_f32(&expected, &[rows, cols]);
+    let reference = mlxcel_core::quantize_weights_with_mode(
+        &reference_dense,
+        MXFP8_GROUP_SIZE,
+        MXFP8_BITS,
+        MXFP8_MODE,
+    );
+    assert_eq!(
+        raw_bytes(packed),
+        raw_bytes(&mlxcel_core::quantized_weights_w(&reference)),
+        "per-tensor packed mxfp8 plane diverged from quantize(decode(bytes) * tensor_scale)"
+    );
+    assert_eq!(
+        raw_bytes(scales),
+        raw_bytes(&mlxcel_core::quantized_weights_scales(&reference)),
+        "per-tensor mxfp8 scale plane diverged from quantize(decode(bytes) * tensor_scale)"
+    );
+    assert_within_bounds(&source, &expected, &source_bounds, &converted, prefix);
+}
+
+/// A `tensor` declaration whose sidecar is a vector or a block plane is not a
+/// per-tensor scale; broadcasting it would mis-scale rows silently.
+#[test]
+fn compressed_tensors_tensor_scale_refuses_a_non_scalar() {
+    let prefix = "model.layers.0.linear_attn.in_proj_z";
+    let mut fixture = ct_fixture(prefix, 4, 32, Fp8CtScaleLayout::Tensor, false, 0x77);
+    fixture.weights.insert(
+        format!("{prefix}{CT_FP8_SCALE_SUFFIX}"),
+        mlxcel_core::from_slice_f32(&[1.0; 4], &[4]),
+    );
+    let error = expect_requantize_error(fixture.weights, Fp8CtScaleLayout::Tensor);
+    assert!(
+        error.contains("expected a scalar"),
+        "unhelpful error: {error}"
+    );
+}
+
+/// A block scale on a shape that is not a multiple of 64 exercises
 /// the padding and the slice-back on both axes.
 #[test]
 fn compressed_tensors_block_requantize_pads_partial_blocks() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prefix = "model.layers.2.mlp.gate_proj";
     let layout = Fp8CtScaleLayout::Block { rows: 64, cols: 64 };
     let CtFixture {

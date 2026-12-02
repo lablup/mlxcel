@@ -277,6 +277,7 @@ fn qwen3_rope_scaling_reaches_model_block_and_attention_constructors() {
 
 #[test]
 fn qwen3_graph_rope_uses_linear_scale_and_frequency_tables() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let weights = make_weight_map();
     let q =
         mlxcel_core::from_slice_f32(&[0.1, -0.2, 0.3, -0.1, 0.4, 0.5, -0.3, 0.2], &[1, 2, 2, 2]);
@@ -305,6 +306,7 @@ fn qwen3_graph_rope_uses_linear_scale_and_frequency_tables() {
 
 #[test]
 fn qwen3_batched_rope_uses_linear_scale_and_frequency_tables() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let weights = make_weight_map();
     let q =
         mlxcel_core::from_slice_f32(&[0.1, -0.2, 0.3, -0.1, 0.4, 0.5, -0.3, 0.2], &[2, 2, 1, 2]);
@@ -352,6 +354,7 @@ fn qwen3_batched_rope_uses_linear_scale_and_frequency_tables() {
 /// must return the full forward's row (#1968 follow-up).
 #[test]
 fn last_logits_match_the_sliced_full_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = args_with(None);
     let model = Qwen3Model::from_weights(&make_weight_map(), &args).unwrap();
     crate::test_support::last_logits::assert_last_logits_match_full_forward(

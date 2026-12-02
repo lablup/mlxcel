@@ -179,6 +179,7 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn per_token_router_selection_equals_each_router_alone_on_its_tokens() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = args();
     let w = weights(&args);
     let model = BailingMoeModel::from_weights(&w, &args).unwrap();
@@ -213,6 +214,7 @@ fn per_token_router_selection_equals_each_router_alone_on_its_tokens() {
 
 #[test]
 fn an_all_text_mask_is_bit_identical_to_the_plain_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = args();
     let w = weights(&args);
     let model = BailingMoeModel::from_weights(&w, &args).unwrap();
@@ -225,6 +227,7 @@ fn an_all_text_mask_is_bit_identical_to_the_plain_forward() {
 
 #[test]
 fn hidden_states_are_every_layer_input_then_the_final_norm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = args();
     let w = weights(&args);
     let model = BailingMoeModel::from_weights(&w, &args).unwrap();

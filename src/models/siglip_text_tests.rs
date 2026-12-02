@@ -378,6 +378,7 @@ fn sanitize_drops_vision_and_logit_keys() {
 
 #[test]
 fn pooling_takes_the_last_position_and_not_cls_or_mean() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard::lock();
     let (model, args) = synthetic_tower(12, 2);
     let ids: Vec<i32> = vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, EOS_ID, EOS_ID];
@@ -416,6 +417,7 @@ fn pooling_takes_the_last_position_and_not_cls_or_mean() {
 
 #[test]
 fn every_position_reaches_the_pooled_slot() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard::lock();
     let (model, _) = synthetic_tower(12, 2);
     let base: Vec<i32> = vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, EOS_ID, EOS_ID];

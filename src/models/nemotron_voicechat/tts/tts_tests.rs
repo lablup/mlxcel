@@ -45,6 +45,7 @@ fn to_i32(a: &MlxArray) -> Vec<i32> {
 
 #[test]
 fn offset_rms_norm_equals_rms_norm_with_weight_plus_one() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut key = 1u64;
     let x = rand(&mut key, &[2, 3, 16], 2.0);
     let w = rand(&mut key, &[16], 0.2);
@@ -66,6 +67,7 @@ fn offset_rms_norm_equals_rms_norm_with_weight_plus_one() {
 
 #[test]
 fn top_p_keeps_at_least_the_largest_logit() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let logits = mlxcel_core::from_slice_f32(&[0.1, 5.0, -1.0, 0.3, 4.0, -2.0], &[1, 1, 6]);
     let tiny = to_vec(&top_p_logits(&logits, 1e-6).unwrap());
     assert_eq!(tiny[1], 5.0);
@@ -84,6 +86,7 @@ fn top_p_keeps_at_least_the_largest_logit() {
 
 #[test]
 fn top_p_retains_the_dominant_component_for_tiny_thresholds() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let logits = mlxcel_core::from_slice_f32(&[0.0, 1.0, 3.0, 2.0], &[1, 4]);
     for threshold in [f64::MIN_POSITIVE, 1e-8, 1e-3, 0.7] {
         let masked = to_vec(&top_p_logits(&logits, threshold).unwrap());
@@ -118,6 +121,7 @@ fn tiny_rvq(q: i32, c: i32, l: i32) -> (WeightMap, UniquePtr<MlxArray>) {
 
 #[test]
 fn depthsum_ignores_mask_index() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (weights, embs) = tiny_rvq(3, 4, 5);
     let rvq = RvqCodebooks::from_weights(&weights, "rvq", 3, 4, 5).unwrap();
     let masked = mlxcel_core::from_slice_i32(&[4, 4, 4], &[1, 1, 3]);
@@ -270,6 +274,7 @@ fn set_vocabulary_rejects_a_wrong_char_table() {
 
 #[test]
 fn char_encoder_scatters_only_masked_positions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let cfg = tiny_char_cfg();
     let mut enc = CharAwareSubwordEncoder::from_weights(
         &tiny_subword_weights(&cfg, 6, true),
@@ -301,6 +306,7 @@ fn char_encoder_scatters_only_masked_positions() {
 
 #[test]
 fn flag_embeddings_follow_the_token_tables() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let cfg = tiny_char_cfg();
     let weights = tiny_subword_weights(&cfg, 6, false);
     let mut enc = CharAwareSubwordEncoder::from_weights(&weights, "sw", &cfg, 6, 64, 4).unwrap();
@@ -328,6 +334,7 @@ fn flag_embeddings_follow_the_token_tables() {
 
 #[test]
 fn mog_infer_shapes_are_finite_with_guidance() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let cfg = MogConfig {
         intermediate_size: 16,
         low_rank: 3,
@@ -441,6 +448,7 @@ fn prompt_masks_first_and_second_to_last_frames() {
 
 #[test]
 fn native_sum_reduces_the_requested_axis() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut key = 41u64;
     let x = rand(&mut key, &[2, 3, 4], 1.0);
     for axis in 0..3usize {

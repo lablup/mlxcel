@@ -797,6 +797,7 @@ mod tests {
     /// wrong expectation that passes is worse than no test.
     #[test]
     fn bitlinear_matmul_folds_every_lane() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         if !mlxcel_core::bitlinear_kernel_available() {
             eprintln!(
                 "skipped bitlinear_matmul_folds_every_lane: this backend has no BitLinear kernel port"
@@ -867,6 +868,7 @@ mod tests {
     /// rows x 2 groups = 80000 blocks.
     #[test]
     fn bitlinear_matmul_launches_beyond_the_cuda_grid_y_limit() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         if !mlxcel_core::bitlinear_kernel_available() {
             eprintln!(
                 "skipped bitlinear_matmul_launches_beyond_the_cuda_grid_y_limit: \
@@ -917,6 +919,7 @@ mod tests {
 
     #[test]
     fn bitlinear_matmul_known_ternary_case() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let x = mlxcel_core::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], &[1, 4]);
         let packed =
             mlxcel_core::from_bytes(&[134u8, 137, 100, 97], &[1, 4], mlxcel_core::dtype::UINT8);

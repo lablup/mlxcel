@@ -529,6 +529,7 @@ fn qwen3_vl_config(quantization_config: Option<serde_json::Value>) -> serde_json
 /// the layout.
 #[test]
 fn an_nvfp4_checkpoint_is_repacked_on_the_qwen3_vl_route() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::dtype;
 
     let dir = tempfile::tempdir().expect("tempdir");

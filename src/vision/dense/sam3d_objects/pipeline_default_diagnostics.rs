@@ -34,6 +34,7 @@ fn capture_pointmap(
 #[test]
 #[ignore = "requires authenticated checkpoint/input assets and an exclusive GPU slot"]
 fn sam3d_objects_default_stage_capture() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let path = env_path("MLXCEL_SAM3D_OBJECTS_MODEL")?;
     let input_dir = env_path("MLXCEL_SAM3D_OBJECTS_INPUT_DIR")?;
     let output = env_path("MLXCEL_SAM3D_OBJECTS_DIAGNOSTIC_DIR")?;

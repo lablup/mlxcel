@@ -259,6 +259,7 @@ mod greedy_margin {
     #[test]
     #[ignore = "requires the pinned Gemma3 checkpoint plus MLX and IREE CUDA"]
     fn pinned_gemma3_greedy_margin_probe() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let Ok(model_dir_env) = std::env::var("MLXCEL_GEMMA3_FIXTURE") else {
             panic!("set MLXCEL_GEMMA3_FIXTURE to the pinned Gemma3 checkpoint");
         };

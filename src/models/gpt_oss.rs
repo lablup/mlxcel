@@ -1587,6 +1587,7 @@ mod tests {
 
     #[test]
     fn gpt_oss_swiglu_fallback_preserves_bf16_and_f16_dtype() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         for dtype in [mlxcel_core::dtype::BFLOAT16, mlxcel_core::dtype::FLOAT16] {
             let x_linear = mlxcel_core::astype(
                 &mlxcel_core::from_slice_f32(&[-4.0, -1.0, 2.0, 4.0], &[1, 4]),

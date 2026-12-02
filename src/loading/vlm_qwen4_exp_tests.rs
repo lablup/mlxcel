@@ -61,6 +61,7 @@ fn vision_features_must_match_the_text_width() {
 
 #[test]
 fn optiq_folded_norms_restore_exact_scales_without_touching_gated_norms() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::{dtype, utils::array_to_vec_f32};
     for optiq in [false, true] {
         let mut weights = WeightMap::new();

@@ -139,6 +139,7 @@ fn native_batched_decode_matches_three_unequal_rows_across_the_window() {
 /// interior one (what a padded prefill samples).
 #[test]
 fn last_logits_match_the_sliced_full_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard().lock().unwrap();
     let model = tiny_model();
     let vocab = tiny_config().vocab_size as i32;
@@ -197,6 +198,7 @@ fn last_logits_match_the_sliced_full_forward() {
 /// and a chunked prefill whose second chunk crosses the window.
 #[test]
 fn prefill_matches_token_by_token_decode_inside_and_beyond_the_window() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard().lock().unwrap();
     let model = tiny_model();
     let vocab = tiny_config().vocab_size as i32;

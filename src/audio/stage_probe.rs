@@ -144,6 +144,7 @@ mod tests {
 
     #[test]
     fn counts_syncs_and_ignores_marks_without_detail() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         begin_frame(false);
         count_sync(2);
         count_sync(1);
@@ -155,6 +156,7 @@ mod tests {
 
     #[test]
     fn detail_marks_sum_repeated_names_in_order() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         begin_frame(true);
         mark("a", &[]);
         mark("b", &[]);

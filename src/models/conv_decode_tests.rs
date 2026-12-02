@@ -130,12 +130,14 @@ fn assert_decode_matches_conv1d_bf16(channels: usize, kernel: usize) {
 
 #[test]
 fn conv_decode_matches_conv1d_kernel3_f32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // LFM2 `conv_L_cache = 3` width, many channels.
     assert_decode_matches_conv1d_f32(48, 3);
 }
 
 #[test]
 fn conv_decode_matches_conv1d_kernel4_f32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The mamba2 / falcon-h1 / granite-4.0-h / mamba / jamba / plamo2 /
     // nemotron-h SSM conv width (`conv_kernel = 4`).
     assert_decode_matches_conv1d_f32(64, 4);
@@ -143,16 +145,19 @@ fn conv_decode_matches_conv1d_kernel4_f32() {
 
 #[test]
 fn conv_decode_matches_conv1d_kernel3_bf16() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_decode_matches_conv1d_bf16(48, 3);
 }
 
 #[test]
 fn conv_decode_matches_conv1d_kernel4_bf16() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_decode_matches_conv1d_bf16(64, 4);
 }
 
 #[test]
 fn conv_decode_with_bias_and_silu_matches_conv1d_bf16() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The SSM families post-process the conv as `silu(conv1d(x) + bias)`
     // (mamba2 / falcon-h1 / granite-4.0-h / mamba / jamba / nemotron-h). Assert
     // the whole shaped step is identical whether the conv came from the fast

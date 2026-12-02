@@ -681,6 +681,7 @@ mod tests {
 
     #[test]
     fn all_valid_tiles_produce_a_zero_mask() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // 2 tiles, 2 patches each, both tiles valid, no patch padding.
         let ar_mask = mlxcel_core::from_slice_i32(&[1, 1], &[1, 2]);
         let mask = prepare_aspect_ratio_attention_mask(&ar_mask, 2, 2, 2);
@@ -698,6 +699,7 @@ mod tests {
 
     #[test]
     fn padding_tile_is_masked_out() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // 2 tiles, 2 patches each; tile 1 is a padding tile (aspect ratio 0).
         // Positions belonging to tile 1 (flattened indices 2,3) must be masked.
         let ar_mask = mlxcel_core::from_slice_i32(&[1, 0], &[1, 2]);
@@ -914,6 +916,7 @@ mod tests {
     /// reason a "run the tower on real tiles only" optimization is unsound.
     #[test]
     fn mask_keeps_real_to_padding_attention_open() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // 2 tiles, 2 patches each; tile 1 is a padding tile.
         // Flattened positions: 0,1 = tile 0 (real), 2,3 = tile 1 (padding).
         let ar_mask = mlxcel_core::from_slice_i32(&[1, 0], &[1, 2]);
@@ -1097,6 +1100,7 @@ mod tests {
     /// fast path would become legal. Revisit issue #527's perf follow-up then.
     #[test]
     fn padding_tile_content_reaches_real_tile_output() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let tower = forward_tower();
         let ar_ids = mlxcel_core::from_slice_i32(&[1], &[1, 1]);
         let ar_mask = mlxcel_core::from_slice_i32(&[1, 0, 0, 0], &[1, 1, 4]);

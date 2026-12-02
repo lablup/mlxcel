@@ -186,6 +186,7 @@ mod tests {
 
     #[test]
     fn siglip_normalization_maps_white_to_one() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let proc = Idefics2Processor::new(980, 14);
         let img = solid(28, 28, 255);
         let (pixels, _) = proc.preprocess_with_tiles(std::slice::from_ref(&img));

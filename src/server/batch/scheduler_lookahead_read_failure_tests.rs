@@ -169,6 +169,7 @@ fn check_failed_readback(next_prime_issued: bool) {
 
 #[test]
 fn failed_lookahead_read_is_request_local_with_and_without_a_next_prime() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     check_failed_readback(false);
     check_failed_readback(true);
 }

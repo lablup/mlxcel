@@ -51,6 +51,7 @@ fn assert_close(actual: &MlxArray, expected: &MlxArray) {
 
 #[test]
 fn dense_position_table_accepts_2d_and_singleton_3d_storage() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dense = dense();
     let expected = mlxcel_core::reshape(&dense, &[1, ROWS, DIM]);
     for stored in [
@@ -70,6 +71,7 @@ fn dense_position_table_accepts_2d_and_singleton_3d_storage() {
 
 #[test]
 fn quantized_position_table_accepts_2d_and_singleton_3d_storage() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dense = dense();
     let quantized = mlxcel_core::quantize_weights(&dense, 64, 4);
     let packed = mlxcel_core::quantized_weights_w(&quantized);

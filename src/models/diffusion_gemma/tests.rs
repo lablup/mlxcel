@@ -362,6 +362,7 @@ fn rejects_unknown_sampler_class() {
 
 #[test]
 fn split_gate_up_tensor_splits_output_axis() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // [experts = 2, out = 4, k = 3]: rows 0..2 are the gate half, rows
     // 2..4 the up half (gate first, matching the reference slicing).
     let data: Vec<f32> = (0..24).map(|v| v as f32).collect();
@@ -403,6 +404,7 @@ fn split_gate_up_tensor_rejects_bad_shapes() {
 
 #[test]
 fn dense_windowed_mask_is_correct_for_multi_token_offset_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 3 query tokens appended at offset 2000 with window 1024 over the FULL
     // dense key axis [0, 2003): query j (logical position 2000 + j) may
     // attend keys k with k <= 2000 + j and k > 976 + j.
@@ -447,6 +449,7 @@ fn dense_windowed_mask_is_correct_for_multi_token_offset_forward() {
 #[test]
 #[ignore = "real-model regression test; needs the DiffusionGemma checkpoint on disk"]
 fn real_model_forward_determinism() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("models/diffusiongemma-26b-a4b-it-4bit");
     if !dir.exists() {
@@ -671,6 +674,7 @@ fn computes_contiguous_vision_block_ids() {
 
 #[test]
 fn overlay_makes_image_block_bidirectional_keeps_text_causal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 5-token prompt at offset 0: positions 1..3 are one image block, 0/3/4
     // are text. The overlay must let the image block attend to itself in
     // BOTH directions while text stays causal and the sliding window is
@@ -708,6 +712,7 @@ fn overlay_makes_image_block_bidirectional_keeps_text_causal() {
 
 #[test]
 fn overlay_aligns_block_ids_to_windowed_key_axis() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // issue #164: when seq_len > sliding_window the sliding base mask caps its
     // key axis to the window (k < seq_len). The overlay must align the
     // block ids to the trailing `k` keys (the rotating window) instead of

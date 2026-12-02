@@ -80,6 +80,7 @@ fn quantization_metadata_follows_upstream_table() {
 
 #[test]
 fn dequantize_replaces_packed_triples_and_keeps_dense_tensors() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dense = det("layers.0.attention.to_q.weight", &[16, 64], 0.5, 0.0);
     let q = mlxcel_core::quantize_weights_with_mode(&dense, 32, 8, "affine");
     let mut weights = WeightMap::new();
@@ -163,6 +164,7 @@ fn tiny_vae_config() -> Flux2VaeConfig {
 
 #[test]
 fn vae_sanitize_is_a_no_op_on_a_converted_mlx_layout_directory() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // An mlx-vlm converted VAE: MLX conv layout and upstream's `to_out` name.
     let converted: WeightMap = vae_fixture()
         .into_iter()
@@ -217,6 +219,7 @@ fn vae_sanitize_renames_mflux_style_paths() {
 
 #[test]
 fn vae_encoder_without_quant_conv_returns_the_moments_mean() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `use_quant_conv: false`: dropping an identity quant_conv must not change
     // the encoding.
     let refs = vae_refs();
@@ -308,6 +311,7 @@ fn an_f32_tensor_is_kept_f32_because_f16_rounds_it() {
 
 #[test]
 fn cast_floats_widens_what_f16_cannot_hold_and_keeps_selected_keys() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let bf16 = |a: &mlxcel_core::MlxArray| mlxcel_core::astype(a, dtype::BFLOAT16);
     let mut weights = WeightMap::new();
     weights.insert("layers.0.w".into(), bf16(&det("a", &[32], 1.0, 0.0)));

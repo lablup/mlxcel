@@ -130,6 +130,7 @@ fn assert_restored_matches_cold(model: &Qwen4ExpModel, prompt: &[i32]) {
 /// blocks, a prompt ending mid-block, and a prompt containing EOS.
 #[test]
 fn restored_sequences_match_cold_prefill_bit_for_bit() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     let dense = DENSE_THROUGH - 1;
     assert!(
@@ -168,6 +169,7 @@ fn differs_from_cold(model: &Qwen4ExpModel, prompt: &[i32], parts: SnapshotParts
 /// after the restore, which the cold-prefill comparison catches.
 #[test]
 fn omitting_the_ngram_contexts_makes_the_comparison_fail() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     let parts = SnapshotParts {
         ple_contexts: false,
@@ -186,6 +188,7 @@ fn omitting_the_ngram_contexts_makes_the_comparison_fail() {
 /// as they stand, which is what shows the logit comparison covers this state.
 #[test]
 fn block_keys_are_compared_and_omitted_ones_are_recomputed_to_the_same_bits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     let prompt = tokens(36);
     let snapshot = snapshot_of(&model, &prompt, SnapshotParts::ALL);
@@ -343,6 +346,7 @@ fn a_snapshot_under_another_kv_mode_is_refused_by_name() {
 /// the claimed length the state is restorable and equal to a cold run.
 #[test]
 fn a_speculative_tail_is_refused_and_a_committed_one_snapshots_like_cold() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let pooled = crate::models::pooled_model::Pooled::new(tiny_model(&fixture("model")));
     let seq = SequenceId::from_raw(11);
     pooled.prepare_sequence_state(seq);
@@ -443,6 +447,7 @@ fn a_sequence_with_media_positions_declines_the_snapshot() {
 /// rebuilds from a turn-boundary checkpoint through `Pooled`.
 #[test]
 fn generic_scheduler_owned_snapshot_matches_encoder_and_round_trips_16_tokens() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let pooled = crate::models::pooled_model::Pooled::new(tiny_model(&fixture("model")));
     assert_eq!(
         pooled.sequence_state_layout().backend,
@@ -551,6 +556,7 @@ impl crate::models::qwen4_exp::ple_storage::PleRowStore for CountingStore {
 /// it restores to the same decode under another, and it stores no row data.
 #[test]
 fn a_snapshot_restores_identically_over_another_row_store() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut model = tiny_model(&fixture("model"));
     let lookups = std::rc::Rc::new(std::cell::Cell::new(0));
     let prompt = tokens(36);
@@ -623,6 +629,7 @@ fn snapshots_keep_every_tensor_at_its_stored_dtype() {
 /// agrees to rounding, as any two chunkings of this model do.
 #[test]
 fn a_multi_token_suffix_after_a_mid_block_restore_matches_a_cold_split() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     for boundary in [37_usize, 38, 39, 41] {
         let whole = tokens(boundary + 9);
@@ -667,6 +674,7 @@ fn a_multi_token_suffix_after_a_mid_block_restore_matches_a_cold_split() {
 /// through a shared buffer.
 #[test]
 fn a_snapshot_is_unaffected_by_the_donor_continuing() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     let prompt = tokens(30);
     let probes = decode_tokens();
@@ -701,6 +709,7 @@ fn a_snapshot_is_unaffected_by_the_donor_continuing() {
 /// rounding, which is the partition effect #2974 measured on the real model.
 #[test]
 fn a_chained_restore_matches_a_cold_run_of_the_same_partition() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     let probes = decode_tokens();
     for (a, b, n) in [(22_usize, 38_usize, 55_usize), (24, 40, 56), (10, 18, 47)] {

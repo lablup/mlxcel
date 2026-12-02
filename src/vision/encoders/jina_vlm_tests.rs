@@ -376,6 +376,7 @@ fn to_vec_f32(a: &MlxArray) -> Vec<f32> {
 
 #[test]
 fn the_connector_emits_one_pooled_token_per_window_in_the_text_hidden_size() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (config, model) = build_tiny_vision_model();
     let crops = 2i32;
     let patches = config.crop_patches() * config.crop_patches();
@@ -395,6 +396,7 @@ fn the_connector_emits_one_pooled_token_per_window_in_the_text_hidden_size() {
 
 #[test]
 fn an_all_negative_one_crop_is_zeroed_before_the_connector() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Upstream marks a fully padded crop with `-1` pixels and multiplies its
     // features by zero. The pad embedding is still added afterwards, so the
     // check is against the same crop run with a live mask, not against zero.
@@ -438,6 +440,7 @@ fn an_all_negative_one_crop_is_zeroed_before_the_connector() {
 
 #[test]
 fn the_pad_embedding_only_fires_where_the_mask_says_padding() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (config, model) = build_tiny_vision_model();
     let crops = 1i32;
     let patches = config.crop_patches() * config.crop_patches();

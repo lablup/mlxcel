@@ -1113,6 +1113,7 @@ mod tests {
 
     #[test]
     fn molmo2_uses_the_checkpoint_pytorch_tanh_gelu() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let input = mlxcel_core::from_slice_f32(&[-3.0, -1.0, 0.0, 1.0, 3.0], &[5]);
         let output = MOLMO2_VIT_GELU.apply(&input);
         mlxcel_core::eval(&output);
@@ -1129,6 +1130,7 @@ mod tests {
     #[cfg(any(feature = "xla-diagnostics", feature = "xla-diagnostics-cpu"))]
     #[test]
     fn diagnostic_probe_snapshots_the_row_containing_the_actual_failure() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let values = (0..(MOLMO2_VIT_PROBE_FLAT_ROW + 1) * 2)
             .map(|value| value as f32)
             .collect::<Vec<_>>();

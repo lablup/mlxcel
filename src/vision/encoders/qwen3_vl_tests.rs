@@ -46,7 +46,7 @@ fn vision_rotary_tables_match_eager_on_multi_image_video_grid() {
     let _guard = mlx_test_guard();
     let key = mlxcel_core::random_key(3635);
     // Concatenated tokens from one image (1x4x4 = 16) + one 2-frame video (2x2x4 = 16) = 32 tokens.
-    let total_tokens = 1 * 4 * 4 + 2 * 2 * 4;
+    let total_tokens = 4 * 4 + 2 * 2 * 4;
     let freqs = unsafe {
         mlxcel_core::random_uniform(-3.0, 3.0, &[total_tokens, 16], dtype::FLOAT32, &*key)
     };

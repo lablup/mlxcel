@@ -39,6 +39,7 @@ fn upstream_resize_boundaries() {
 
 #[test]
 fn white_composite_and_merge_block_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let p = OxrImageProcessor {
         min_pixels: 4096,
         max_pixels: 4096,

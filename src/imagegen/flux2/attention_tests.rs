@@ -39,6 +39,7 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn kv_cache_extract_then_cached_matches_full_attention() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // [txt 3, ref 4, img 5] tokens, 2 heads of 8.
     let (txt, nref, img) = (3, 4, 5);
     let total = txt + nref + img;
@@ -108,6 +109,7 @@ fn cached_mode_without_an_entry_errors() {
 
 #[test]
 fn rope_rotates_adjacent_pairs_in_f32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // One head, two positions, D = 4: pairs (x0, x1), (x2, x3).
     let x = mlxcel_core::from_slice_f32(&[1., 2., 3., 4., 5., 6., 7., 8.], &[1, 1, 2, 4]);
     let x = mlxcel_core::astype(&x, dtype::BFLOAT16);

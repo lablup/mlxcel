@@ -939,6 +939,7 @@ mod batched_decode_tests {
 
     #[test]
     fn masked_multi_token_window_matches_sequential_rows() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model = tiny_model();
         let layer = &model.layers[0];
         let row_mask = mlxcel_core::from_slice_f32(&[0.0; 8], &[2, 4]);

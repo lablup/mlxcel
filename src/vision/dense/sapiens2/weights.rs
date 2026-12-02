@@ -235,9 +235,9 @@ mod tests {
 
     #[test]
     fn sapiens2_bf16_linear_uses_fused_bias_epilogue() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // Every backend rounds `addmm` once at one row and at two (see
         // `addmm_oracle_test_support`), so both shapes expect the fused value.
-        let _device_lock = mlxcel_core::streams::lock_default_device();
         let bf16 = |values: &[f32], shape: &[i32]| {
             mlxcel_core::astype(
                 &mlxcel_core::from_slice_f32(values, shape),
@@ -316,6 +316,7 @@ mod tests {
 
     #[test]
     fn floating_weights_follow_attention_dtype() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let mut weights = WeightMap::new();
         weights.insert(
             "backbone.blocks.0.attn.wqkv.weight".into(),
@@ -337,6 +338,7 @@ mod tests {
 
     #[test]
     fn legacy_qkv_planes_merge_in_query_key_value_order() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let mut weights = WeightMap::new();
         for (name, values) in [("q", [1.0, 2.0]), ("k", [3.0, 4.0]), ("v", [5.0, 6.0])] {
             weights.insert(

@@ -55,6 +55,7 @@ fn bilinear_closed_form(
 
 #[test]
 fn pos_emb_bilinear_matches_half_pixel_formula() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A [4, 4, 1] ramp: value = 4 * y + x.
     let ramp: Vec<f32> = (0..16).map(|i| i as f32).collect();
     let grid = mlxcel_core::from_slice_f32(&ramp, &[4, 4, 1]);
@@ -107,6 +108,7 @@ fn pos_emb_bilinear_matches_half_pixel_formula() {
 
 #[test]
 fn quantized_divided_position_table_matches_dequantized_slice_reshape_and_resample() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let values: Vec<f32> = (0..2 * 2 * 64)
         .map(|index| (index as f32 * 0.041).cos())
         .collect();
@@ -161,6 +163,7 @@ fn quantized_divided_position_table_matches_dequantized_slice_reshape_and_resamp
 
 #[test]
 fn time_embedding_sincos() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dim = 1024;
     let table = to_vec(&time_embedding(3, dim));
     assert_eq!(table.len(), 3 * dim as usize);
@@ -203,6 +206,7 @@ fn time_embedding_sincos() {
 
 #[test]
 fn rope2d_angle_layout() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // head_dim 128 -> 32 frequencies f_j = 10000^(-4j / 128), 64 angles per
     // token alternating x * f_j, y * f_j. For h = 2, w = 3 the patch (y = 1,
     // x = 2) is token 1 * 3 + 2 = 5.
@@ -246,6 +250,7 @@ fn rope2d_angle_layout() {
 
 #[test]
 fn tpool_merge_averages_over_time_and_groups_2x2() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // t = 2, h = w = 4, dim = 1, value = 100 * t + 4 * y + x.
     let mut values = Vec::with_capacity(32);
     for t in 0..2 {
@@ -333,6 +338,7 @@ fn config_parses_published_fields_and_refuses_other_variants() {
 /// two images of different grids, then the projector.
 #[test]
 fn tower_runs_per_image_and_merges_to_projector_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::weights::WeightMap;
     let cfg = MoonViT3DConfig {
         vt_num_hidden_layers: 2,

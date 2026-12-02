@@ -462,6 +462,10 @@ jobs:
       # this job (#1283) reproduces on every feature set, so the cheapest one
       # that compiles the crate is enough, and it is the same command
       # pipeline-parallel-ci.yml already runs on its own path filter.
+      # `--examples` adds the example binaries at no extra feature cost: they
+      # reuse the lib's check output, and the ones that need an opt-in feature
+      # (`xla-*`, `voicechat-mic`) are skipped under default features.
+      # Without it a lint in an example went unseen (#3660).
       #
       # On the runner choice, measured rather than assumed, so the question does
       # not get re-litigated from scratch. This job is here and not on
@@ -492,6 +496,7 @@ jobs:
             -p mlxcel \
             --lib \
             --tests \
+            --examples \
             -- -D warnings
 
   cpu-link:

@@ -254,6 +254,7 @@ fn fnv1a32_bytes(data: &[u8]) -> u32 {
 
 #[test]
 fn initial_noise_is_bit_identical_to_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let noise = pipeline::initial_noise(32, 32, 42);
     assert_eq!(mlxcel_core::array_shape(&noise), [1, 1024, 128]);
     assert_eq!(

@@ -1282,6 +1282,7 @@ mod mrope_section_tests {
     /// every dim on the temporal frequencies).
     #[test]
     fn apply_mrope_writes_h_and_w_sections() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let rope = MRoPE::new(12, 10_000.0, vec![2, 2, 2]);
         // freqs [3, batch=1, seq=1, half=6]: axis T = 1.0, H = 2.0, W = 3.0.
         let mut data = Vec::new();

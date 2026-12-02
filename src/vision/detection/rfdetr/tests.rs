@@ -19,6 +19,7 @@ fn values(array: &mlxcel_core::MlxArray) -> Vec<f32> {
 
 #[test]
 fn window_partition_round_trips_spatial_tokens() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let input: Vec<f32> = (0..4 * 4 * 384).map(|value| value as f32).collect();
     let input = mlxcel_core::from_slice_f32(&input, &[1, 16, 384]);
     let windows = window_partition(&input, 1, 4, 4, 2);
@@ -30,6 +31,7 @@ fn window_partition_round_trips_spatial_tokens() {
 
 #[test]
 fn bbox_reparameterization_matches_hand_computation() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let delta = mlxcel_core::from_slice_f32(&[0.5, -1.0, 2.0_f32.ln(), 0.5_f32.ln()], &[1, 1, 4]);
     let reference = mlxcel_core::from_slice_f32(&[0.4, 0.3, 0.2, 0.1], &[1, 1, 4]);
     let actual = values(&bbox_reparameterize(&delta, &reference));
@@ -82,6 +84,7 @@ fn projector_norms_use_eps_1e6() {
 /// both resizes keep its sign pattern.
 #[test]
 fn mask_resize_is_bilinear_half_pixel() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let logits = [-1.0f32, 3.2, 3.2, -1.0];
     let detection = DecodedDetection {
         bbox: [0.0; 4],

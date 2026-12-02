@@ -878,6 +878,7 @@ mod tests {
 
     #[test]
     fn pytorch_tanh_gelu_matches_hugging_face_f32_golden() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // This is the only pre-existing test in this module that evaluates MLX
         // ops, and leaving it unguarded defeated the lock the sibling
         // `siglip_block_tests` take: running the two concurrently aborted the

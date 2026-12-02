@@ -42,6 +42,7 @@ fn assert_close(a: f32, b: f32, msg: &str) {
 
 #[test]
 fn rope_cos_sin_matches_reference_2x2() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // dim = 4 -> dim/4 = 1 base frequency, freq[0] = theta^0 = 1.0.
     // Grid (2, 2), row-major tokens (row y, col x): (0,0),(0,1),(1,0),(1,1).
     // angle[t] = [x_angle=col*1, y_angle=row*1]  (interleaved x then y).
@@ -72,6 +73,7 @@ fn rope_cos_sin_matches_reference_2x2() {
 
 #[test]
 fn apply_rope_interleaved_rotation() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // q = [1,2,3,4]; pair 0 rotated by 90deg (cos0=0, sin0=1) -> [-2, 1];
     // pair 1 rotated by 0deg (cos1=1, sin1=0) -> [3, 4].
     let q = mlxcel_core::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], &[1, 1, 4]);
@@ -87,6 +89,7 @@ fn apply_rope_interleaved_rotation() {
 
 #[test]
 fn patch_merger_2x2_groups_neighbours() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A single (2,2) image, dim=1, patch values 0..4 in row-major order.
     // A 2x2 merge collapses to one token carrying [0,1,2,3] (kh,kw order).
     let x = mlxcel_core::from_slice_f32(&[0.0, 1.0, 2.0, 3.0], &[4, 1]);
@@ -97,6 +100,7 @@ fn patch_merger_2x2_groups_neighbours() {
 
 #[test]
 fn bicubic_reproduces_constant_and_exact_grid() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Constant grid must resample to the same constant (cubic weights sum to 1).
     let dim = 2i32;
     let weight = mlxcel_core::from_slice_f32(&[5.0; 8], &[2, 2, dim]); // [2,2,2] all 5.0
@@ -144,6 +148,7 @@ fn insert(wm: &mut WeightMap, key: &str, data: &[f32], shape: &[i32]) {
 
 #[test]
 fn encoder_forward_smoke_synthetic_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A single (2,2) image = 4 patches, patch_size 1, C 2, embed_dim 4.
     let cfg = tiny_config();
     let p = "vision_tower";
@@ -267,6 +272,7 @@ fn encoder_forward_smoke_synthetic_weights() {
 
 #[test]
 fn temporal_sinusoid_shape_row0_and_closed_form() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Real embed_dim so the col split lands exactly on 576.
     let dim = 1152i32;
     let half = dim / 2; // 576
@@ -297,6 +303,7 @@ fn temporal_sinusoid_shape_row0_and_closed_form() {
 
 #[test]
 fn pos_emb_video_t1_equals_image_plus_frame0_temporal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Video table for grid (1, h, w) == image table for (h, w) plus the frame-0
     // temporal row broadcast to all h*w rows.
     let dim = 8i32;
@@ -331,6 +338,7 @@ fn pos_emb_video_t1_equals_image_plus_frame0_temporal() {
 
 #[test]
 fn rope_video_table_tiles_image_table() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // head_dim=4 -> dim/2 = 2 angle columns. The (t*h*w, 2) video table equals
     // the (h*w, 2) image table repeated t times along axis 0.
     let rope = Rope2DPosEmb::new(4);
@@ -357,6 +365,7 @@ fn rope_video_table_tiles_image_table() {
 
 #[test]
 fn merger_temporal_pool_is_frame_mean_then_merge() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // dim=1, grid (2,2), t=2 with distinct per-frame values.
     // frame-major packing: frame0=[0,1,2,3], frame1=[10,11,12,13].
     let dim = 1i32;
@@ -486,6 +495,7 @@ fn tiny_encoder_weights(p: &str, proj_bias: &[f32]) -> WeightMap {
 
 #[test]
 fn video_t1_equals_image_with_frame0_temporal_folded_into_bias() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A t=1 clip through the full tower equals the image-path output once the
     // frame-0 temporal constant is accounted for. We account for it by folding
     // the frame-0 temporal row into the image model's patch-embed bias, so both

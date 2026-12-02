@@ -53,21 +53,25 @@ fn assert_round_trip_is_exact(original: &MlxArray) {
 /// downstream stage computed in float32 and its logits left the dense ones.
 #[test]
 fn float16_activation_round_trips_in_float16() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_round_trip_is_exact(&activation(FLOAT16));
 }
 
 #[test]
 fn bfloat16_activation_round_trips_in_bfloat16() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_round_trip_is_exact(&activation(BFLOAT16));
 }
 
 #[test]
 fn float32_activation_round_trips_in_float32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_round_trip_is_exact(&activation(FLOAT32));
 }
 
 #[test]
 fn token_ids_round_trip_in_int32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let ids = mlxcel_core::from_slice_i32(&[128000, 9906, 13], &[1, 3]);
     assert_round_trip_is_exact(&ids);
 }
@@ -77,6 +81,7 @@ fn token_ids_round_trip_in_int32() {
 /// first half of its buffer widened byte by byte.
 #[test]
 fn int16_tensor_round_trips_bit_exactly() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let values = mlxcel_core::from_slice_i32(&[-32768, -1, 0, 1, 255, 256, 32767, 7], &[2, 4]);
     let arr = mlxcel_core::astype(&values, mlxcel_core::dtype::INT16);
     mlxcel_core::eval(&arr);
@@ -147,6 +152,7 @@ fn scalar_shape_with_empty_payload_is_rejected() {
 /// payload still decodes to the same bytes in bfloat16.
 #[test]
 fn hand_built_bfloat16_buffer_round_trips() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let original = activation(BFLOAT16);
     let bytes = mlxcel_core::array_to_raw_bytes(&original);
     let wire = hand_built_wire(TensorDtype::BFloat16, &[1, 3, 4], &bytes);
@@ -340,6 +346,7 @@ fn unknown_width_and_vocab_are_unbounded() {
 /// An honest activation still decodes under the stage limits.
 #[test]
 fn honest_activation_round_trips_under_stage_limits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let values: Vec<f32> = (0..16).map(|i| i as f32 * 0.25).collect();
     let arr = mlxcel_core::astype(
         &mlxcel_core::from_slice_f32(&values, &[1, 2, WIDTH as i32]),

@@ -21,6 +21,7 @@ fn values(a: &MlxArray) -> Vec<f32> {
 
 #[test]
 fn noise_has_the_latent_shape_and_depends_only_on_the_seed() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let a = initial_noise(42, 16, 512, 256);
     assert_eq!(mlxcel_core::array_shape(&a), [1, 16, 1, 32, 64]);
     assert_eq!(mlxcel_core::array_dtype(&a), dtype::FLOAT32);
@@ -32,6 +33,7 @@ fn noise_has_the_latent_shape_and_depends_only_on_the_seed() {
 
 #[test]
 fn noised_reference_mixes_with_the_start_sigma() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let schedule = FlowMatchEulerDiscrete::static_shift(8, 3.0).unwrap();
     let image = mlxcel_core::full_f32(&[1, 2, 1, 2, 2], 0.5, dtype::FLOAT32);
     let start = 3;
@@ -47,6 +49,7 @@ fn noised_reference_mixes_with_the_start_sigma() {
 
 #[test]
 fn reference_pixels_map_bytes_to_unit_range_in_nchw() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut img = image::RgbImage::new(16, 16);
     img.put_pixel(1, 0, image::Rgb([0, 255, 51]));
     let pixels = reference_pixels(&image::DynamicImage::ImageRgb8(img.clone()), 16, 16);

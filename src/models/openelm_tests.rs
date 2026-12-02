@@ -272,6 +272,7 @@ fn native_batched_decode_matches_three_unequal_rows_with_per_layer_heads() {
 
 #[test]
 fn forward_produces_vocab_sized_logits_and_advances_the_cache() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let weights = tiny_weights(&args);
     let model = OpenElmModel::from_weights(&weights, &args).expect("must build");

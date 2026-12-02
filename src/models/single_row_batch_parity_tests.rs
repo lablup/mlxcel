@@ -170,12 +170,14 @@ fn compare(model: &dyn LanguageModel, prompt: &[i32], ids: Option<(SequenceId, S
 #[test]
 #[ignore = "needs a real Qwen3 checkpoint and the GPU"]
 fn qwen3_single_row_matches_one_row_batched_bitwise() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     run("MLXCEL_QWEN3_MODEL", "models/mlx/qwen3-1.7b-4bit");
 }
 
 #[test]
 #[ignore = "needs a real Llama 3 checkpoint and the GPU"]
 fn llama3_single_row_matches_one_row_batched_bitwise() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     run(
         "MLXCEL_LLAMA3_MODEL",
         "models/mlx/llama-3.2-1b-instruct-4bit",

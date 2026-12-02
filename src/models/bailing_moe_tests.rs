@@ -473,6 +473,7 @@ fn router_lookup_is_anchored_against_the_expert_gate_proj() {
 
 #[test]
 fn selection_uses_the_biased_scores_while_the_weights_come_from_the_unbiased_ones() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `group_expert_select` captures `orig_scores` BEFORE adding the correction
     // bias, selects the top-k on the biased copy, and gathers the returned
     // weights from `orig_scores`. Gathering from the biased copy instead leaves
@@ -517,6 +518,7 @@ fn selection_uses_the_biased_scores_while_the_weights_come_from_the_unbiased_one
 
 #[test]
 fn norm_topk_prob_is_skipped_when_top_k_is_one() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Upstream normalizes only when `top_k > 1`. With a single expert the
     // normalization would divide the one weight by itself and hand back exactly
     // 1.0, discarding the router's confidence entirely.
@@ -547,6 +549,7 @@ fn norm_topk_prob_is_skipped_when_top_k_is_one() {
 
 #[test]
 fn norm_topk_prob_divides_by_the_sum_plus_a_1e_20_epsilon() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The denominator is `scores.sum(-1, keepdims=True) + 1e-20`, not a bare
     // sum. The epsilon is only observable on an all-zero score row, which the
     // softmax path cannot produce (it always sums to 1) but the sigmoid path
@@ -576,6 +579,7 @@ fn norm_topk_prob_divides_by_the_sum_plus_a_1e_20_epsilon() {
 
 #[test]
 fn routed_scaling_is_applied_even_when_the_flag_is_false() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `BailingMoeGate` upstream stores `moe_router_enable_routed_scaling` and
     // never reads it again: `group_expert_select` ends with an unconditional
     // `scores * routed_scaling_factor`. This port mirrors that, so a checkpoint
@@ -616,6 +620,7 @@ fn routed_scaling_is_applied_even_when_the_flag_is_false() {
 
 #[test]
 fn the_sigmoid_score_function_is_not_the_softmax_one() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Reusing DeepSeek-V3's gate as-is would land here: the scores stop being a
     // distribution over the experts and every routed weight changes, with
     // nothing about the shapes or the finiteness to show for it.
@@ -680,6 +685,7 @@ fn the_gate_casts_its_weights_back_to_the_router_logit_dtype() {
 
 #[test]
 fn group_mask_scores_keeps_the_groups_with_the_largest_top_two_sum() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 16 experts in 4 groups of 4, keeping the best 2 groups. The values are
     // chosen so that the three plausible group scores disagree about which two
     // groups survive:
@@ -736,6 +742,7 @@ fn group_mask_scores_keeps_the_groups_with_the_largest_top_two_sum() {
 
 #[test]
 fn grouped_routing_restricts_the_selection_to_the_surviving_groups() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 8 experts in 2 groups of 4, keeping 1 group. The single best expert is 0,
     // and the ungrouped top two are experts 0 and 4, which live in different
     // groups. Grouping scores each group by the sum of its top two softmax
@@ -884,6 +891,7 @@ fn config_validation_rejects_grouped_routing_that_would_index_out_of_range() {
 
 #[test]
 fn an_absurd_topk_group_saturates_rather_than_truncating_when_grouping_is_off() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `validate_routing` bounds `topk_group` to `1..=n_group - 1` only on the
     // grouped branch. `n_group` defaults to 1 (and `Ling-lite-1.5` declares
     // neither field), so on every real config `topk_group` is carried into the
@@ -912,6 +920,7 @@ fn an_absurd_topk_group_saturates_rather_than_truncating_when_grouping_is_off() 
 
 #[test]
 fn the_expert_bias_is_zero_filled_when_the_flag_is_set_but_no_tensor_ships() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Upstream initializes `expert_bias` to zeros when the flag is set, so a
     // checkpoint that carries no tensor still routes with a zero bias rather
     // than failing to load.
@@ -942,6 +951,7 @@ fn the_expert_bias_is_zero_filled_when_the_flag_is_set_but_no_tensor_ships() {
 
 #[test]
 fn the_expert_bias_is_loaded_when_the_checkpoint_ships_one_and_ignored_when_the_flag_is_clear() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let logits = [3.0f32, 2.0, 1.0, 0.0];
     let bias = [0.0f32, 0.0, 0.0, 10.0];
     let weights = router_weights(4, Some(&bias));
@@ -989,6 +999,7 @@ fn validate_weights_rejects_an_expert_bias_of_the_wrong_width() {
 
 #[test]
 fn normalize_lm_head_weight_divides_each_column_by_its_l2_norm_plus_1e_7() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Upstream's `sanitize` computes
     // `w / (linalg.norm(w.astype(float32), axis=0, keepdims=True) + 1e-7)` and
     // casts back. Axis 0 of an `[vocab_size, hidden_size]` head is the
@@ -1022,6 +1033,7 @@ fn normalize_lm_head_weight_divides_each_column_by_its_l2_norm_plus_1e_7() {
 
 #[test]
 fn norm_head_is_applied_only_when_the_flag_is_set() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut args = tiny_args();
     let weights = tiny_weights(&args);
     let x = filled(&[1, args.hidden_size as i32]);
@@ -1685,6 +1697,7 @@ fn validate_weights_rejects_an_output_head_that_disagrees_with_the_config() {
 
 #[test]
 fn a_tiny_model_prefills_then_decodes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let weights = tiny_weights(&args);
     let model = BailingMoeModel::from_weights(&weights, &args).unwrap();
@@ -1734,6 +1747,7 @@ fn native_batched_decode_matches_three_routed_rows() {
 
 #[test]
 fn a_dense_prefix_layer_is_a_plain_mlp_and_the_rest_are_sparse() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `first_k_dense_replace` is 0 on `Ling-lite-1.5`, so this branch is
     // unreachable from the real checkpoint and needs a synthetic config.
     let mut args = tiny_args();
@@ -1756,6 +1770,7 @@ fn a_dense_prefix_layer_is_a_plain_mlp_and_the_rest_are_sparse() {
 
 #[test]
 fn the_shared_expert_is_added_at_a_fixed_weight_of_one() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Upstream ends the block with `out = out + self.shared_experts(x)`: no
     // routing weight, no averaging, and never packed into the switch tensors.
     // Zeroing every routed expert leaves the block output equal to the shared

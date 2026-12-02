@@ -475,6 +475,7 @@ mod tests {
 
     #[test]
     fn glm_moe_dsa_wrapper_delegates_the_real_batched_forward() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let _runtime = crate::initialize_runtime();
         let model = tiny_wrapper();
         assert_eq!(

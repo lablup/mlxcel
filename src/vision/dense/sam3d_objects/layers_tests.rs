@@ -5,6 +5,7 @@ use super::*;
 
 #[test]
 fn unconditional_cross_attention_retains_value_and_output_bias() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = WeightMap::new();
     for (name, values, shape) in [
         ("a.to_q.weight", vec![1., 0., 0., 1.], vec![2, 2]),
@@ -29,6 +30,7 @@ fn unconditional_cross_attention_retains_value_and_output_bias() -> Result<()> {
 
 #[test]
 fn head_norm_keeps_bf16_and_finite_zero_heads() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = mx::astype(
         &mx::from_slice_f32(&[0., 0., 3., 4.], &[1, 1, 2, 2]),
         mx::dtype::BFLOAT16,
@@ -56,6 +58,7 @@ fn compiled_layers_reject_invalid_shapes_and_dtypes() {
 
 #[test]
 fn position_embedding_preserves_axis_order_and_zero_padding() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let coords = mx::from_slice_i32(&[0, 0, 0], &[1, 3]);
     let actual = position_embedding(&coords, 14);
     assert_eq!(mx::array_shape(&actual), [1, 14]);
@@ -82,8 +85,8 @@ fn exact_bf16(actual: &MlxArray, expected: &MlxArray, name: &str) {
 
 #[test]
 fn compiled_layers_match_pinned_bf16_oracle() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The modulate and residual fixtures follow the default device; hold it.
-    let _device_lock = mx::streams::lock_default_device();
     let w = layer_oracle()?;
     // CUDA's fused bf16 kernels round 11 modulate and 7 residual elements
     // differently from this ROCm capture; upstream `mlx` 0.32.4 CUDA on GB10
@@ -122,6 +125,7 @@ fn compiled_layers_match_pinned_bf16_oracle() -> Result<()> {
 
 #[test]
 fn compiled_objects_gelu_matches_pinned_weak_scalar_oracle() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let w = layer_oracle()?;
     let actual = mx::compiled_objects_gelu(&w["gelu.x"])?;
     exact_bf16(&actual, &w["gelu.out"], "weak scalar erf GELU");
@@ -183,10 +187,10 @@ fn tanh_oracle() -> Result<WeightMap> {
 
 #[test]
 fn compiled_objects_gelu_tanh_matches_authentic_power_oracle() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The oracle file and the F32 count follow the default device, so hold it
     // for the whole span; a concurrent CPU guard would otherwise switch the
     // device between choosing the oracle and computing the activation.
-    let _device_lock = mx::streams::lock_default_device();
     let w = tanh_oracle()?;
     let gpu = mx::default_device_is_gpu();
     let f32_differing = if gpu { 55 } else { 1 };
@@ -267,8 +271,8 @@ fn compiled_objects_gelu_tanh_matches_authentic_power_oracle() -> Result<()> {
 
 #[test]
 fn objects_feed_forward_routes_through_power_gelu() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `tanh_oracle` picks its file from the default device; hold it.
-    let _device_lock = mx::streams::lock_default_device();
     let oracle = tanh_oracle()?;
     let mut weights = WeightMap::new();
     let identity: Vec<f32> = (0..16)
@@ -299,6 +303,7 @@ fn objects_feed_forward_routes_through_power_gelu() -> Result<()> {
 /// reproducer: the original kernel also passed the bounded external probe.
 #[test]
 fn layer_norm_multiwave_mean_snapshot_is_stable() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for width in [32, 128, 512, 1024] {
         let values: Vec<f32> = (0..1024 * width)
             .map(|i| if i % 2 == 0 { 7.0 } else { 9.0 })

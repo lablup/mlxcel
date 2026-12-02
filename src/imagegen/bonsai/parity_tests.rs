@@ -73,6 +73,7 @@ fn options() -> RunOptions {
 #[test]
 #[ignore = "needs models/mlx/bonsai-image-ternary-4b-mlx-2bit and a GPU"]
 fn bonsai_generate_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(dir) = checkpoint() else {
         eprintln!("skipping: Bonsai checkpoint is absent");
         return;
@@ -149,6 +150,7 @@ fn bonsai_vae_decodes_upstream_latents_like_upstream() {
 #[test]
 #[ignore = "needs models/mlx/bonsai-image-ternary-4b-mlx-2bit, a GPU and MLXCEL_TEST_BONSAI_STEP0"]
 fn bonsai_transformer_step0_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (Some(dir), Some(step0)) = (
         checkpoint(),
         std::env::var_os("MLXCEL_TEST_BONSAI_STEP0").map(PathBuf::from),
@@ -202,6 +204,7 @@ fn bonsai_transformer_step0_matches_upstream() {
 #[test]
 #[ignore = "needs models/mlx/bonsai-image-ternary-4b-mlx-2bit, a GPU and MLXCEL_TEST_BONSAI_STEP0"]
 fn bonsai_prompt_embeds_match_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (Some(dir), Some(step0)) = (
         checkpoint(),
         std::env::var_os("MLXCEL_TEST_BONSAI_STEP0").map(PathBuf::from),
@@ -243,6 +246,7 @@ fn bonsai_prompt_embeds_match_upstream() {
 #[test]
 #[ignore = "needs models/mlx/bonsai-image-ternary-4b-mlx-2bit and a GPU"]
 fn bonsai_transformer_f32_matches_upstream_f32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(dir) = checkpoint() else {
         eprintln!("skipping: Bonsai checkpoint is absent");
         return;

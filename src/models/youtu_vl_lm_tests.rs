@@ -662,6 +662,7 @@ fn build_tied_model(config: &YoutuTextConfig) -> YoutuLanguageModel {
 /// build, forward, and land on `[batch, seq, vocab]` with finite logits.
 #[test]
 fn tied_embeddings_produce_logits_without_an_lm_head() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = minimal_config();
     assert!(config.tie_word_embeddings);
     let model = build_tied_model(&config);
@@ -715,6 +716,7 @@ fn youtu_latent_mla_batched_decode_harness_covers_ragged_single_and_empty() {
 /// wrong way with no error and no visible symptom beyond wrong text.
 #[test]
 fn rope_interleave_reaches_the_rope_call() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let interleaved = minimal_config();
     let mut half_split = minimal_config();
     half_split.rope_interleave = false;
@@ -756,6 +758,7 @@ fn rope_interleave_reaches_the_rope_call() {
 /// synthetic weights below it holds to the tolerance named at the assertion.
 #[test]
 fn prefill_and_decode_paths_agree_position_by_position() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = minimal_config();
     let model = build_tied_model(&config);
     let prompt: [i32; 4] = [1, 2, 3, 4];

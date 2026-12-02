@@ -32,6 +32,7 @@ fn assert_allclose(actual: &mlxcel_core::MlxArray, expected: &mlxcel_core::MlxAr
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn stack_and_mean_helpers_keep_expected_shapes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard().lock().unwrap();
     let arrays = vec![
         mlxcel_core::from_slice_f32(&[1.0, 3.0], &[1, 2]),
@@ -49,6 +50,7 @@ fn stack_and_mean_helpers_keep_expected_shapes() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn apply_softcap_limits_logit_magnitude() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard().lock().unwrap();
     let logits = mlxcel_core::from_slice_f32(&[10.0, -10.0], &[1, 2]);
     let capped = apply_softcap(&logits, 2.0);
@@ -62,6 +64,7 @@ fn apply_softcap_limits_logit_magnitude() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn slice_layer_input_selects_requested_layer_plane() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard().lock().unwrap();
     let data: Vec<f32> = (0..12).map(|n| n as f32).collect();
     let per_layer = mlxcel_core::from_slice_f32(&data, &[1, 2, 3, 2]);
@@ -75,6 +78,7 @@ fn slice_layer_input_selects_requested_layer_plane() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn slice_altup_plane_selects_stacked_prediction_plane() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard().lock().unwrap();
     let data: Vec<f32> = (0..16).map(|n| n as f32).collect();
     let stacked = mlxcel_core::from_slice_f32(&data, &[4, 1, 2, 2]);
@@ -88,6 +92,7 @@ fn slice_altup_plane_selects_stacked_prediction_plane() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn split_altup_after_per_layer_update_preserves_plane_zero_and_updates_tail() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = test_guard().lock().unwrap();
     let data: Vec<f32> = (0..16).map(|n| n as f32).collect();
     let stacked = mlxcel_core::from_slice_f32(&data, &[4, 1, 2, 2]);

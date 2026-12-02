@@ -1330,9 +1330,11 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Plamo3 => &["plamo3"],
         ModelType::GraniteMoeHybrid => &["granitemoehybrid"],
         ModelType::NemotronH => &["nemotron_h"],
-        ModelType::NemotronHNanoOmniVLM => {
-            &["nemotron_h_nano_omni", "nemotronh_nano_omni_reasoning_v3"]
-        }
+        ModelType::NemotronHNanoOmniVLM => &[
+            "nemotron_h_nano_omni",
+            "nemotronh_nano_omni_reasoning_v3",
+            "nemotron_h_omni",
+        ],
         ModelType::NemotronNAS => &["nemotron-nas"],
         ModelType::Rwkv7 => &["rwkv7"],
         ModelType::Z1t => &["z1t"],

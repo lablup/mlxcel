@@ -203,6 +203,7 @@ fn forward(model: &InklingModel, tokens: &[i32]) -> UniquePtr<MlxArray> {
 
 #[test]
 fn tiny_hybrid_prefill_is_causal_and_matches_incremental_decode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tokens = [1, 2, 3, 4, 5];
     let full = forward(&tiny_model(), &tokens);
 
@@ -237,6 +238,7 @@ fn tiny_hybrid_prefill_is_causal_and_matches_incremental_decode() {
 
 #[test]
 fn mtp_verify_argmax_matches_the_incremental_target_chain() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prompt = [1, 2, 3];
     let verify_input = [4, 5, 6];
     let model = tiny_model();
@@ -370,6 +372,7 @@ fn model_owned_batched_multistep() {
 
 #[test]
 fn batched_decode_initializes_absent_convolution_tails() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::cache::SequenceId;
     let model = crate::models::pooled_model::Pooled::new(tiny_model());
     let ids = [SequenceId::from_raw(71), SequenceId::from_raw(72)];

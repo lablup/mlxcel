@@ -171,6 +171,7 @@ impl Sapiens2Backbone {
 
 #[test]
 fn sapiens2_bf16_rope_matches_upstream_compiled_graph() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Exact MLX 0.32.5 / bff10220 ROCm oracle sampled from block zero of
     // facebook/sapiens2-pose-0.4b. On ROCm the second element distinguishes
     // the upstream compiled graph from the previous eager slice/concatenate
@@ -186,7 +187,6 @@ fn sapiens2_bf16_rope_matches_upstream_compiled_graph() {
     // `MLX_ENABLE_TF32=0`, this test's inputs through the
     // `generate_rope_oracle.py` graphs) gives -4.559755325317383e-6 compiled
     // and -4.589557647705078e-6 eager (issue #2739), so CUDA is keyed with ROCm.
-    let _device_lock = mlxcel_core::streams::lock_default_device();
     let eager_value = -4.589557647705078e-6;
     let compiled_value = if mlxcel_core::default_device_is_gpu()
         && matches!(

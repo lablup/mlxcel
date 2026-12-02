@@ -105,6 +105,7 @@ fn missing_layer_weight_is_an_error() {
 
 #[test]
 fn incremental_steps_match_one_shot_prefill() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let backbone = Gemma3Backbone::from_weights(&tiny_weights("bb", &args), "bb", &args).unwrap();
     let mut key = 99u64;
@@ -199,6 +200,7 @@ fn gelu_approx_f64(x: f64) -> f64 {
 
 #[test]
 fn backbone_gelu_stays_within_rounding_of_mlx_nn() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // #2548 folded the private op-for-op port onto the shared
     // `GeluActivation::Tanh` (`x * x * x` instead of `power`, a different
     // grouping of the halving), so this is a tolerance test, not the former
@@ -269,6 +271,7 @@ fn backbone_gelu_stays_within_rounding_of_mlx_nn() {
 /// widened backbone keeps an f32 stream through every norm.
 #[test]
 fn widened_norms_hold_the_stored_one_plus_w_in_f32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let mut weights = tiny_weights("bb", &args);
     // bf16 norms; the projections stay f32, as the TTS loader holds them.

@@ -222,6 +222,7 @@ mod tests {
     }
     #[test]
     fn sam3d_body_integer_tensor_owns_bytes_after_source_drop() -> Result<()> {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let integers: Vec<i32> = (0..4096).map(|i| i * 17 - 32768).collect();
         let integer_bytes: Vec<u8> = integers.iter().flat_map(|v| v.to_le_bytes()).collect();
         let masks: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();

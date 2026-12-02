@@ -271,6 +271,7 @@ fn the_parsed_flag_reaches_the_attention_block() {
 
 #[test]
 fn a_declared_flag_selects_exactly_the_interleaved_rotation() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The strongest oracle available without a checkpoint that ships the key,
     // and the one that actually proves the fix. It is not enough that the JSON
     // key changes the output: it has to change it to the *interleaved*
@@ -337,6 +338,7 @@ fn a_declared_flag_selects_exactly_the_interleaved_rotation() {
 
 #[test]
 fn the_batched_route_honors_the_parsed_flag_too() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The single-sequence path calls `fast_rope`, the batched decode and
     // batched/padded prefill path calls `fast_rope_batched`, and the paged
     // decode path rotates before its dispatch. Honoring the key on one and
@@ -477,6 +479,7 @@ fn quantized_attention_with(rope_traditional: bool, extra: &str) -> Attention {
 
 #[test]
 fn a_traditional_rope_block_is_routed_around_the_fused_prefill_launcher() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // #931 decided to keep bypassing the two fused launchers rather than extend
     // the cxx bridge signature; `Attention::forward` records the full reasoning.
     // This asserts the behavior that decision rests on, so the assumption fails
@@ -663,6 +666,7 @@ fn every_layer_of_a_scaled_model_gets_the_table() {
 
 #[test]
 fn a_llama3_scaling_block_actually_changes_the_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The value-level half. The two tables agree closely at low positions,
     // which is why a six-token prompt cannot see this change and why the real
     // validation for it needs a multi-thousand-token prompt against an oracle.
@@ -703,6 +707,7 @@ fn a_llama3_scaling_block_actually_changes_the_logits() {
 
 #[test]
 fn an_unimplemented_scheme_loads_the_model_on_the_unscaled_table() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // #1355 asked for a named load error on any scheme this path does not
     // implement. `models/internvl3-1b` declares `"dynamic"` in its
     // `text_config`, and `src/loading/vlm_internvl.rs` parses that straight
@@ -773,6 +778,7 @@ fn the_config_sanitizer_preserves_the_scaling_block() {
 
 #[test]
 fn the_batched_route_uses_the_same_frequency_table() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Single-sequence `forward` calls `fast_rope_with_freqs`; batched decode
     // and batched prefill call `fast_rope_batched_with_freqs`. Applying the
     // table on one and not the other would make a sequence decode differently
@@ -815,6 +821,7 @@ fn the_batched_route_uses_the_same_frequency_table() {
 
 #[test]
 fn a_scaled_block_is_routed_around_the_fused_prefill_launcher() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The launcher takes `rope_base` and derives its own frequencies inside
     // C++; there is no parameter for a table. Routing a scaled checkpoint
     // through it would rotate at the unscaled base while every tensor kept the
@@ -942,6 +949,7 @@ const UNFUSED_GREEDY_BASELINE: &[i32] = &[
 
 #[test]
 fn greedy_decode_is_token_identical_to_the_unfused_baseline() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tokens = greedy_sequence(UNFUSED_GREEDY_BASELINE.len());
     assert_eq!(
         tokens,
@@ -977,6 +985,7 @@ fn a_yarn_scaling_block_reaches_the_attention_block_with_its_mscale() {
 
 #[test]
 fn a_yarn_scaling_block_actually_changes_the_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Position 0 already differs, because the mscale magnitude correction
     // applies at every position; the frequency change itself needs longer
     // prompts, which the 64-position prompt in the llama3 sibling test covers.
@@ -1008,6 +1017,7 @@ fn a_yarn_scaling_block_actually_changes_the_logits() {
 /// advance for decode.
 #[test]
 fn last_logits_match_the_sliced_full_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = parse_llama_config("");
     let weights = tiny_weights(&args);
     let model = Llama3Model::from_weights(&weights, &args).unwrap();

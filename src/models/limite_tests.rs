@@ -47,6 +47,7 @@ fn bf16_array(data: &[f32], shape: &[i32]) -> UniquePtr<MlxArray> {
 
 #[test]
 fn rms_norm_uses_the_dtype_finfo_epsilon() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_eq!(finfo_eps(dtype::BFLOAT16), 0.0078125);
     assert_eq!(finfo_eps(dtype::FLOAT16), 0.0009765625);
     assert_eq!(finfo_eps(dtype::FLOAT32), 1.1920929e-07);
@@ -76,6 +77,7 @@ fn rms_norm_uses_the_dtype_finfo_epsilon() {
 
 #[test]
 fn fold_rounds_the_scalar_to_the_weight_dtype_first() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let scale = 1.005f32;
     let w: Vec<f32> = (1..=64).map(|i| bf16(i as f32 * 0.37)).collect();
     let weight = bf16_array(&w, &[8, 8]);
@@ -120,6 +122,7 @@ fn reference_rope(x: &[f32], head_dim: usize, pos: f32, n_pairs: usize, pairs: u
 
 #[test]
 fn partial_interleaved_rope_rotates_only_the_declared_pairs() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (heads, head_dim, n_pairs) = (2usize, 128usize, 32usize);
     let rope = PartialRope::new(n_pairs as i32, head_dim as i32, 1024.0);
     let x: Vec<f32> = (0..heads * head_dim)
@@ -164,6 +167,7 @@ fn partial_interleaved_rope_rotates_only_the_declared_pairs() {
 
 #[test]
 fn mudd_accumulates_three_taps_left_to_right_in_the_activation_dtype() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let hidden = 4;
     // dense2 = 0 makes the per-tap weight exactly the bias.
     let dense1 = bf16_array(&[0.1; 8], &[2, hidden]);
@@ -308,6 +312,7 @@ pub(super) fn tiny_wrapper() -> LimiteWrapper {
 
 #[test]
 fn sliding_cache_keeps_sliding_window_plus_one_keys() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_config(1024);
     let model = crate::models::pooled_model::Pooled::new(LimiteWrapper::new(
         LimiteModel::from_weights(&tiny_weights(&args), &args).unwrap(),
@@ -327,6 +332,7 @@ fn sliding_cache_keeps_sliding_window_plus_one_keys() {
 
 #[test]
 fn head_returns_sigmoid_softcapped_values() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_wrapper();
     let input = mlxcel_core::from_slice_i32(&[1, 2, 3], &[1, 3]);
     let logits = model.forward_with_sequence_id(&input, None, &mut [], None);
@@ -513,6 +519,7 @@ fn validate_refuses_eos_ids_outside_the_i32_range() {
 
 #[test]
 fn position_helpers_shape_and_values() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use super::limite_layers::positions_from_offsets;
     let p = positions_from_offset(5, 3);
     assert_eq!(mlxcel_core::array_shape(&p), vec![1, 3]);

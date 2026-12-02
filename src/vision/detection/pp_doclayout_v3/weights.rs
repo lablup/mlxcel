@@ -432,6 +432,7 @@ mod tests {
 
     #[test]
     fn checkpoint_finite_validation_rejects_nan() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let mut weights = WeightMap::new();
         weights.insert(
             "finite".into(),

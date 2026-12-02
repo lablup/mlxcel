@@ -3902,6 +3902,7 @@ const FAMILY_ORDER: &[&str] = &[
     "Muse VLM",
     "Step VLM",
     "Xiaomi",
+    "LLaVA-OneVision",
     "Other VLM",
 ];
 

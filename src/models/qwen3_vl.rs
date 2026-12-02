@@ -1701,6 +1701,7 @@ mod deepstack_injection_tests {
     /// dropped, silently skipping the whole injection).
     #[test]
     fn deepstack_process_adds_visual_embeds_at_image_positions() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let hidden = 4i32;
         let seq = 5i32;
         let h = mlxcel_core::full_f32(&[1, seq, hidden], 1.0, mlxcel_core::dtype::FLOAT32);

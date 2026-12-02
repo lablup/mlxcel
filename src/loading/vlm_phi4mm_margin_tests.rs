@@ -246,6 +246,7 @@ mod vision_bisect {
     #[test]
     #[ignore = "requires the pinned Phi4MM checkpoint plus MLX and IREE CUDA"]
     fn pinned_phi4mm_vision_bisect_probe() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let Ok(model_dir_env) = std::env::var("MLXCEL_PHI4MM_FIXTURE") else {
             panic!("set MLXCEL_PHI4MM_FIXTURE to the pinned Phi4MM checkpoint");
         };

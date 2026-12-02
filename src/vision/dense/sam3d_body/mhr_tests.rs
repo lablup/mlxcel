@@ -76,10 +76,10 @@ fn geometry(actual: &MlxArray, expected: &MlxArray, name: &str) -> Result<()> {
 
 #[test]
 fn sam3d_body_mhr_authentic_cpu_geometry_oracle() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // This fixture records CPU libm/reductions on x86_64 Linux. Run it on the
     // CPU even in a GPU build, and restore the caller's device when the test
     // finishes. See `NON_CAPTURE_HOST_MAX_ULP` for other hosts' math libraries.
-    let _device_lock = mx::streams::lock_default_device();
     let _cpu_device = mx::streams::DefaultDeviceGuard::cpu();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/sam3d_body/geometry.safetensors");
@@ -139,6 +139,7 @@ fn sam3d_body_mhr_authentic_cpu_geometry_oracle() -> Result<()> {
 }
 #[test]
 fn sam3d_body_mhr_scatter_preserves_order_batches_and_columns() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let input = mx::from_slice_f32(
         &[1e8, 2., 1., 3., -1e8, 4., 1., -1e8, 2., 1., 3., 1e8],
         &[2, 3, 2],
@@ -174,6 +175,7 @@ fn sam3d_body_mhr_rejects_invalid_rotations_and_topology() -> Result<()> {
 }
 #[test]
 fn sam3d_body_mhr_half_turn_quaternion_branches() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let q = mx::from_slice_f32(
         &[
             0., 0., 0., 1., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.,
@@ -187,6 +189,7 @@ fn sam3d_body_mhr_half_turn_quaternion_branches() -> Result<()> {
 
 #[test]
 fn sam3d_body_mhr_blend_fk_skinning_batches() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A three-joint chain with inverse bind transforms that cancel its rest
     // offsets. Two influences on vertex zero exercise weighted skinning.
     let f = |values: &[f32], shape: &[i32]| mx::from_slice_f32(values, shape);

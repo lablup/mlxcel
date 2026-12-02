@@ -102,6 +102,7 @@ fn normalize(input: &[f32]) -> Vec<f32> {
 
 #[test]
 fn bf16_embeddings_promote_to_fp32_for_fp32_affine_norm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut mixed = weights();
     let key = "model.wte.weight";
     let bf16 = mlxcel_core::astype(&mixed[key], mlxcel_core::dtype::BFLOAT16);
@@ -122,6 +123,7 @@ fn bf16_embeddings_promote_to_fp32_for_fp32_affine_norm() {
 
 #[test]
 fn both_branches_read_the_affine_output_of_the_only_layer_norm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = GptJModel::from_weights(&weights(), &args()).unwrap();
     let ids = from_slice_i32(&[2], &[1, 1]);
     let mut caches = model.make_caches();
@@ -151,6 +153,7 @@ fn both_branches_read_the_affine_output_of_the_only_layer_norm() {
 
 #[test]
 fn cached_keys_rotate_adjacent_pairs_only_inside_rotary_dim() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = GptJModel::from_weights(&weights(), &args()).unwrap();
     let mut caches = model.make_caches();
     let ids = from_slice_i32(&[3], &[1, 1]);
@@ -214,6 +217,7 @@ fn omitted_rotary_dim_defaults_to_64() {
 
 #[test]
 fn null_rotary_dim_rotates_the_full_head() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut null = config();
     null["rotary_dim"] = serde_json::Value::Null;
     let args: ModelArgs = serde_json::from_value(null).unwrap();

@@ -89,6 +89,7 @@ fn assert_close(actual: &mlxcel_core::MlxArray, expected: &mlxcel_core::MlxArray
 
 #[test]
 fn dense_parameter_is_copied_bit_identically_and_shape_checked() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let source = mlxcel_core::astype(&dense(&[3, 128]), dtype::BFLOAT16);
     let mut weights = WeightMap::new();
     weights.insert("table".into(), source);
@@ -110,6 +111,7 @@ fn dense_parameter_is_copied_bit_identically_and_shape_checked() {
 
 #[test]
 fn quantized_parameters_dequantize_in_one_two_and_three_dimensions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for shape in [&[128][..], &[3, 128], &[2, 3, 128]] {
         let source = dense(shape);
         let weights = quantized_map("table", &source, shape);
@@ -148,6 +150,7 @@ fn quantized_parameters_dequantize_in_one_two_and_three_dimensions() {
 
 #[test]
 fn shape_derived_modes_cover_nondefault_affine_mxfp4_mxfp8_and_nvfp4() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let shape = [2, 128];
     let source = dense(&shape);
     for (group_size, bits, mode) in [

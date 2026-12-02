@@ -16,7 +16,7 @@ use super::{
     MultimodalMask, masked_scatter, merge_llava, multimodal_attention_mask,
     prepare_inputs_for_multimodal,
 };
-use mlxcel_core::streams::{DefaultDeviceGuard, DefaultDeviceLock, lock_default_device};
+use mlxcel_core::streams::DefaultDeviceGuard;
 use mlxcel_core::{self, MlxArray, dtype};
 
 /// Run one test on the CPU and put the previous default device back when the
@@ -25,8 +25,10 @@ use mlxcel_core::{self, MlxArray, dtype};
 /// for good, so every test that ran after this module measured the CPU
 /// backend (issue #1421).
 ///
-/// The lock is `mlxcel_core::streams::lock_default_device`, the one
-/// process-wide lock every default-device mover takes. libtest runs one
+/// The lock is `mlx_test_guard`, which holds
+/// `mlxcel_core::streams::lock_default_device`, the one process-wide lock
+/// every default-device mover takes, and also keeps these evaluations off the
+/// GPU stream while another test runs there (issue #3660). libtest runs one
 /// binary's tests in parallel unless told otherwise, and a guard records the
 /// current default device when it is created, so unserialized movers
 /// interleave into exactly the leak this module was converted to remove: the
@@ -39,8 +41,11 @@ use mlxcel_core::{self, MlxArray, dtype};
 /// so the device guard must come first: releasing the lock before the device
 /// is restored would let the next test take the lock and record the *moved*
 /// device as its baseline.
-fn cpu_device() -> (DefaultDeviceGuard, DefaultDeviceLock) {
-    let lock = lock_default_device();
+fn cpu_device() -> (
+    DefaultDeviceGuard,
+    crate::models::embedding_test_support::MlxTestGuard,
+) {
+    let lock = crate::models::embedding_test_support::mlx_test_guard();
     let device = DefaultDeviceGuard::cpu();
     (device, lock)
 }

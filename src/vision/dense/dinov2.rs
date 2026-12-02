@@ -391,6 +391,7 @@ mod tests {
 
     #[test]
     fn processor_reads_hf_resize_crop_and_normalization() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(
             dir.path().join("preprocessor_config.json"),
@@ -439,11 +440,11 @@ mod tests {
 
     #[test]
     fn real_hf_processor_and_predictor_match_reference() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let Ok(checkpoint) = std::env::var("MLXCEL_TEST_DINOV2_SMALL_DIR") else {
             eprintln!("skipping DINOv2 predictor parity: MLXCEL_TEST_DINOV2_SMALL_DIR is unset");
             return;
         };
-        let _device_lock = mlxcel_core::streams::lock_default_device();
         let _cpu_device = mlxcel_core::streams::DefaultDeviceGuard::cpu();
         let source = (0..224 * 224 * 3)
             .map(|index| (index % 256) as u8)

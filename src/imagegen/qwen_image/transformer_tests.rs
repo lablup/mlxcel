@@ -218,6 +218,7 @@ fn edit_forward_with_and_without_the_kv_cache_matches_upstream() {
 
 #[test]
 fn edit_layout_errors_like_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let refs = tiny_refs();
     let case = edit_case(&refs);
     let t = timestep(0.5);

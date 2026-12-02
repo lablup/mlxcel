@@ -121,6 +121,7 @@ fn insert_switch_glu(
 
 #[test]
 fn routed_expert_grid_handles_shared_and_disjoint_expert_sets() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use super::phimoe::sparsemixer;
     use super::switch_layers::SwitchGLU;
 

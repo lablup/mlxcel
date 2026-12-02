@@ -4,6 +4,7 @@ use super::*;
 
 #[test]
 fn sam3d_body_rope_uses_split_half_preserves_prefix_and_promotes_tables() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let values: Vec<f32> = (0..28).map(|i| i as f32).collect();
     let q = mx::astype(
         &mx::from_slice_f32(&values, &[1, 1, 7, 4]),
@@ -26,6 +27,7 @@ fn sam3d_body_rope_uses_split_half_preserves_prefix_and_promotes_tables() -> Res
 
 #[test]
 fn sam3d_body_rope_axis_order_and_repeated_half() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut w = WeightMap::new();
     w.insert(
         "rope.periods".into(),

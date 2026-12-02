@@ -168,6 +168,7 @@ fn round_trip(case: u64, prompt_len: i32, partition: &[usize]) -> ModelStateSnap
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn an_unwrapped_ring_round_trips_bit_exact() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Six tokens under the 8-token window: the ring has not wrapped.
     let snapshot = round_trip(1, 6, &[4, 2]);
     let model = build_wrapper();
@@ -178,6 +179,7 @@ fn an_unwrapped_ring_round_trips_bit_exact() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn a_wrapped_ring_round_trips_bit_exact() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Twenty-four tokens in two pieces: the ring has wrapped, so the restore
     // has to reproduce the ring geometry and not only the buffer contents.
     let snapshot = round_trip(2, 24, &[10, 14]);
@@ -196,6 +198,7 @@ fn a_wrapped_ring_round_trips_bit_exact() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn a_truncation_inside_the_window_matches_the_shorter_prefill_bit_exact() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The source prefilled [4, 2]. Cut back to 4 tokens it holds exactly the
     // rows the first piece computed, which is what a cold prefill of those 4
     // tokens holds.
@@ -223,6 +226,7 @@ fn a_truncation_inside_the_window_matches_the_shorter_prefill_bit_exact() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn a_ring_checkpoint_over_a_longer_donor_matches_the_boundary_bit_exact() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // One sequence passes the 12-token boundary and goes on to 20 tokens.
     // The ring checkpoint taken at the boundary plus the 20-token snapshot
     // rebuild the boundary state.
@@ -270,6 +274,7 @@ fn contents(snapshot: &ModelStateSnapshot) -> Vec<(String, Vec<i32>, i32, Vec<u8
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn a_snapshot_has_the_tensors_the_model_owned_path_wrote() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Byte compatibility with the snapshots stored before Gemma 3 became
     // scheduler-owned. The reference is that path itself: the same forward
     // over the model-owned `Cache` enum, serialized by `Cache::snapshot_into`

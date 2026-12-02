@@ -110,6 +110,7 @@ fn a_checkpoint_keeps_the_whole_ring_and_only_the_ring() {
 /// the ring's next wrap.
 #[test]
 fn a_checkpoint_restore_matches_a_cold_run_to_the_same_length() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in TABLES {
         let target = WINDOW + 20;
         let checkpoint = ring_checkpoint(&snapshot_after(mode, target), "test", 2, NAMES)

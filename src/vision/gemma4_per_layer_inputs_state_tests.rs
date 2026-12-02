@@ -44,6 +44,7 @@ fn read_pli_scalar(arr: &mlxcel_core::MlxArray) -> f32 {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn fallback_round_trip_take_returns_value() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Legacy CLI path: `set_fallback` then `take_fallback` returns the
     // tensor and leaves the fallback empty for the next caller.
     let state = Gemma4PerLayerInputsState::new();
@@ -74,6 +75,7 @@ fn set_fallback_with_none_clears_slot() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn bind_fallback_drains_into_per_sequence_slot() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Server flow: vision wrapper writes the freshly projected tensor
     // to the fallback before the scheduler knows the request's id; the
     // scheduler then binds it to the allocated id. After bind the
@@ -121,6 +123,7 @@ fn bind_fallback_with_empty_slot_leaves_seq_absent() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn burst_enqueue_race_each_seq_consumes_its_own_tensor() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let state = Gemma4PerLayerInputsState::new();
     let row_a = SequenceId::from_raw(101);
     let row_b = SequenceId::from_raw(102);
@@ -182,6 +185,7 @@ fn release_drops_only_target_sequence() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn preemption_round_trip_carries_tensor_to_new_id() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let state = Gemma4PerLayerInputsState::new();
     let id_a = SequenceId::from_raw(301);
     let id_b = SequenceId::from_raw(302);

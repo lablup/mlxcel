@@ -261,6 +261,7 @@ fn layer_offsets(model: &Glm4MoeLiteModel, seq_id: Option<SequenceId>) -> Vec<i3
 /// the synthetic model and the argmax must agree exactly.
 #[test]
 fn verify_block_logits_match_single_token_decode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let prompt = [3_i32, 5, 7, 2, 11, 6];
     let block = [9_i32, 4, 13];
@@ -301,6 +302,7 @@ fn verify_block_logits_match_single_token_decode() {
 /// applies `model.norm` to it, and the `pre` tap hands it out unchanged.
 #[test]
 fn hidden_tap_applies_the_final_norm_by_default() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let mut caches = model.make_caches();
     let (_, hidden_pre) = model.forward_with_hidden(&ids(&[3, 5, 7]), &mut caches);
@@ -338,6 +340,7 @@ fn hidden_tap_env_parses_pre_spellings_only() {
 /// offset the drafter rebinds to.
 #[test]
 fn prefill_and_seed_reports_prompt_offset_and_full_hidden() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let adapter = Glm4MoeLiteMtpTargetAdapter::new(&model, None);
     let prompt = [3_i32, 5, 7, 2];
@@ -436,6 +439,7 @@ fn verify_finalize_trims_every_layer_to_accepted_prefix() {
 /// same prefix, which is what the deferred-greedy walk compares against.
 #[test]
 fn verify_forward_target_tokens_are_the_classic_greedy_tokens() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let prompt = [3_i32, 5, 7, 2, 11];
     let sampler = SamplingConfig::greedy();
@@ -496,6 +500,7 @@ fn exactness_probe_runs_on_the_tiny_model() {
 /// magnitude 30), the decided-position rule `docs/benchmarks.md` gives.
 #[test]
 fn real_checkpoint_verify_block_matches_decode_chain() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(dir) = std::env::var_os("MLXCEL_TEST_GLM_MTP_TARGET") else {
         eprintln!("MLXCEL_TEST_GLM_MTP_TARGET unset; skipping the real-checkpoint gate");
         return;
@@ -685,6 +690,7 @@ fn glm4_moe_lite_last_row_logits_match_the_full_forward() {
 /// same call stays the classic multi-token forward.
 #[test]
 fn a_token_only_verify_block_takes_the_row_wise_verify_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use crate::models::mla_batched::ROW_INVARIANT_TEST_MODE;
     use mlxcel_core::cache::DecodeLookaheadAppendScope;
 

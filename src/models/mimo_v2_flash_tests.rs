@@ -451,6 +451,7 @@ fn sorted_pairs(indices: &MlxArray, weights: &MlxArray) -> Vec<(i32, f32)> {
 
 #[test]
 fn routing_selects_on_biased_scores_but_weights_from_unbiased_ones() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     // sigmoid-like scores; the bias promotes expert 2 above both 1 and 0.
     let scores = mlxcel_core::from_slice_f32(&[0.9, 0.8, 0.7, 0.6], &[1, 4]);
@@ -469,6 +470,7 @@ fn routing_selects_on_biased_scores_but_weights_from_unbiased_ones() {
 
 #[test]
 fn routing_normalization_and_scaling_are_independent_switches() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let scores = mlxcel_core::from_slice_f32(&[0.9, 0.8, 0.7, 0.6], &[1, 4]);
 
@@ -501,6 +503,7 @@ fn the_correction_bias_is_loaded_in_float32() {
 
 #[test]
 fn a_missing_correction_bias_defaults_to_zeros() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let mut weights = WeightMap::new();
     let experts = args.num_routed_experts() as i32;
@@ -522,6 +525,7 @@ fn a_missing_correction_bias_defaults_to_zeros() {
 
 #[test]
 fn a_synthetic_model_builds_and_produces_finite_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let model = MiMoV2FlashModel::from_weights(&filled_weights(&args), &args)
         .expect("the tiny model builds");
@@ -566,6 +570,7 @@ fn the_qk_and_v_head_widths_stay_separate() {
 
 #[test]
 fn the_prefill_is_causal_even_though_generation_passes_no_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let weights = filled_weights(&args);
     let model = MiMoV2FlashModel::from_weights(&weights, &args).expect("builds");
@@ -592,6 +597,7 @@ fn the_prefill_is_causal_even_though_generation_passes_no_mask() {
 
 #[test]
 fn attention_value_scale_reaches_the_forward_pass() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let weights = filled_weights(&args);
 

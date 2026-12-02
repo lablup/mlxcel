@@ -20,6 +20,7 @@ fn wrapping_bf16_values(length: usize, seed: u32) -> Vec<f32> {
 
 #[test]
 fn sapiens2_bf16_instance_norm_matches_upstream_fused_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let input = mlxcel_core::astype(
         &mlxcel_core::from_slice_f32(
             &[
@@ -54,6 +55,7 @@ fn sapiens2_bf16_instance_norm_matches_upstream_fused_path() {
 
 #[test]
 fn sapiens2_bf16_deconv4_matches_upstream_gemm_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let input = mlxcel_core::astype(
         &mlxcel_core::from_slice_f32(
             &[
@@ -186,7 +188,7 @@ fn sapiens2_bf16_deconv4_matches_upstream_gemm_path() {
 #[cfg(feature = "rocm")]
 #[test]
 fn sapiens2_bf16_deconv4_rocm_layout_matches_upstream_graph() {
-    let _device_lock = mlxcel_core::streams::lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !mlxcel_core::default_device_is_gpu()
         || mlxcel_core::rocm_arch::device_gfx_target() != Some("gfx1151")
     {
@@ -220,7 +222,7 @@ fn sapiens2_bf16_deconv4_rocm_layout_matches_upstream_graph() {
 #[cfg(feature = "rocm")]
 #[test]
 fn sapiens2_bf16_silu_rocm_layout_matches_upstream_graph() {
-    let _device_lock = mlxcel_core::streams::lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if !mlxcel_core::default_device_is_gpu()
         || mlxcel_core::rocm_arch::device_gfx_target() != Some("gfx1151")
     {

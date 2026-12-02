@@ -80,9 +80,9 @@ fn unsupported_configs_fail_by_name() {
         (
             "quantization_config",
             serde_json::json!({"quant_method": "modelopt_fp4", "quant_algo": "MIXED_PRECISION",
-                "quantized_layers": {"lm_head": {"quant_algo": "FP8"},
+                "quantized_layers": {"lm_head": {"quant_algo": "W4A8_NVFP4_FP8"},
                     "model.layers.0.mlp.up_proj": {"quant_algo": "NVFP4", "group_size": 16}}}),
-            "layer lm_head uses quant_algo \"FP8\"",
+            "layer lm_head uses quant_algo \"W4A8_NVFP4_FP8\"",
         ),
         ("hidden_act", serde_json::json!("silu"), "hidden_act"),
         (

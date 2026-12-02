@@ -142,6 +142,7 @@ struct DFlashRunOutputSummary {
 /// forward, and left caches classic decode never builds.
 #[test]
 fn the_burst_prefill_follows_the_server_chunk_size() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = model(3, false);
     let prompt = long_prompt();
     let n = 24;

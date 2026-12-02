@@ -182,6 +182,7 @@ fn published_config_parses_from_media_proc_cfg() {
 
 #[test]
 fn patchify_is_row_major_channel_first_and_pads_black() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 30x16 RGB -> plan keeps the size (s = 1) and pads to 56x28: grid (2, 4),
     // 8 patches, 2 tokens. Left half red, right half blue.
     let mut rgb = RgbImage::new(30, 16);

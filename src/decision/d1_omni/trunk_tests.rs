@@ -74,6 +74,7 @@ fn max_gap(a: &[f32], b: &[f32]) -> f32 {
 /// outputs do change.
 #[test]
 fn prefix_outputs_do_not_depend_on_the_text() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let trunk = trunk();
     let media = media();
     let width = tiny_args().hidden_size;
@@ -97,6 +98,7 @@ fn prefix_outputs_do_not_depend_on_the_text() {
 /// The text reads the prefix: a different prefix moves the text outputs.
 #[test]
 fn text_outputs_read_the_prefix() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let trunk = trunk();
     let media = media();
     let shifted = media_with(13);
@@ -112,6 +114,7 @@ fn text_outputs_read_the_prefix() {
 /// `forward_hidden_bidirectional` to f32 rounding, padded rows included.
 #[test]
 fn text_rows_match_the_bidirectional_lfm2_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let trunk = trunk();
     let rows = vec![(vec![3u32, 9, 4, 11, 6], vec![1]), (vec![5u32, 2], vec![0])];
     let batch = MarkerBatch::pad(&rows, 0).expect("batch");
@@ -140,6 +143,7 @@ fn text_rows_match_the_bidirectional_lfm2_forward() {
 /// not a different model.
 #[test]
 fn shared_prefix_text_matches_the_full_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let trunk = trunk();
     let media = media();
     let rows = vec![

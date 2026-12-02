@@ -92,6 +92,7 @@ fn selected_index_set(topk_indices: &mlxcel_core::MlxArray) -> Vec<i32> {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn router_scores_are_full_softmax_gathered_when_norm_topk_prob_false() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let logits = mlxcel_core::from_slice_f32(&LOGITS, &[1, 4]);
     let (topk_indices, scores) = router_topk_scores(&logits, 2, false);
 
@@ -127,6 +128,7 @@ fn router_scores_are_full_softmax_gathered_when_norm_topk_prob_false() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn router_scores_are_renormalized_when_norm_topk_prob_true() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let logits = mlxcel_core::from_slice_f32(&LOGITS, &[1, 4]);
     let (topk_indices, scores) = router_topk_scores(&logits, 2, true);
 

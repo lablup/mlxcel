@@ -73,7 +73,7 @@ fn a_layer_index_past_the_config_falls_into_the_rest() {
 
 #[test]
 fn layer_materialization_keeps_the_values_and_the_cache_limit() {
-    let _lock = mlxcel_core::streams::lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let p = TEXT_PREFIX;
     let names = [
         format!("{p}layers.0.attn.wq.weight"),

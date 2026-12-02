@@ -642,6 +642,7 @@ fn turbo_cases() -> Vec<(&'static str, ImageRequest)> {
 #[test]
 #[ignore = "needs models/mlx/llada-image-turbo, MLXCEL_LLADA_IMAGE_ORACLE_DIR and a GPU"]
 fn turbo_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(root) = checkpoint("MLXCEL_LLADA_IMAGE_TURBO", "llada-image-turbo") else {
         return;
     };
@@ -656,6 +657,7 @@ fn turbo_matches_upstream() {
 #[test]
 #[ignore = "needs models/mlx/llada-image, MLXCEL_LLADA_IMAGE_ORACLE_DIR and a GPU"]
 fn base_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(root) = checkpoint("MLXCEL_LLADA_IMAGE_BASE", "llada-image") else {
         return;
     };
@@ -682,6 +684,7 @@ fn base_matches_upstream() {
 #[test]
 #[ignore = "needs models/mlx/llada-image-turbo, MLXCEL_LLADA_IMAGE_ORACLE_DIR and a GPU"]
 fn turbo_controls_are_rejected() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(root) = checkpoint("MLXCEL_LLADA_IMAGE_TURBO", "llada-image-turbo") else {
         return;
     };
