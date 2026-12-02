@@ -249,6 +249,37 @@ pub fn clear_cache() {
     ffi::clear_memory_cache();
 }
 
+/// Whether FP16 sliding-window families (Gemma 3, Gemma 4) keep their
+/// scheduler sequences in window-bounded paged blocks (issue #3256) by
+/// default: `MLXCEL_PAGED_SLIDING` (`1`/`true`/`on`/`yes` or
+/// `0`/`false`/`off`/`no`, read once), else on everywhere except CUDA.
+///
+/// On CUDA the paged single-row decode it selects measured slower than the
+/// ring storage it replaced: Gemma 4 31B NVFP4 on a B200 decoded at 63.1 tok/s
+/// before #3334 and 50 to 51 tok/s at it (pp512/tg128, CUDA graphs on), with
+/// paged attention plus a merge kernel per layer and per-step host arrays
+/// where the ring path ran one `sdpa_vector` kernel. Metal, where it was
+/// validated, keeps it on.
+pub fn paged_sliding_state_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let env = std::env::var("MLXCEL_PAGED_SLIDING").ok();
+        paged_sliding_state_default_from(
+            env.as_deref(),
+            crate::hardware::gpu_backend_kind() == crate::hardware::GpuBackendKind::Cuda,
+        )
+    })
+}
+
+/// Pure resolution behind [`paged_sliding_state_default`].
+pub fn paged_sliding_state_default_from(env: Option<&str>, cuda: bool) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "on" | "yes") => true,
+        Some("0" | "false" | "off" | "no") => false,
+        _ => !cuda,
+    }
+}
+
 /// Capture a coherent [`MemorySnapshot`] from MLX.
 #[inline]
 pub fn snapshot() -> MemorySnapshot {
@@ -460,6 +491,16 @@ mod tests {
             cached < 8 * LIMIT,
             "cache holds {cached} bytes under a {LIMIT}-byte limit"
         );
+    }
+
+    #[test]
+    fn paged_sliding_default_is_off_on_cuda_unless_requested() {
+        assert!(!paged_sliding_state_default_from(None, true));
+        assert!(paged_sliding_state_default_from(None, false));
+        assert!(paged_sliding_state_default_from(Some("on"), true));
+        assert!(!paged_sliding_state_default_from(Some("0"), false));
+        assert!(!paged_sliding_state_default_from(Some("junk"), true));
+        assert!(paged_sliding_state_default_from(Some("junk"), false));
     }
 
     #[test]
