@@ -89,7 +89,7 @@ A cell is reported only when the run is what it claims to be, following the `NOT
 - the completed output tokens are fewer than `num_prompts * output_len`, which means an EOS ended a request early and `--ignore-eos` was not honoured;
 - for mlxcel, the `mlxcel_batch_decode_steps_total` counter scraped from `/metrics` before and after the measured run did not move, or `/metrics` was unavailable.
 
-A client that exits non-zero marks the cell `FAILED` on stdout and writes no row. The process exits 1 when any cell was not reported or any engine aborted, 130 when interrupted.
+A client that exits non-zero marks the cell `FAILED` on stdout and writes no row. A launched server that exits during a cell (for example an OOM kill, exit code -9) aborts that engine after the cell, with the server log tail, instead of running the remaining cells against a closed port; the cells not run show as `not run` in the table. The process exits 1 when any cell was not reported or any engine aborted, 130 when interrupted.
 
 ## Tests
 

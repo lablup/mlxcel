@@ -945,6 +945,13 @@ def main(argv: list[str] | None = None) -> int:
                 for c in args.concurrency:
                     cell = run_cell(args, engine, host, port, shape, c, out_dir)
                     cells.append(cell)
+                    if proc is not None and proc.poll() is not None:
+                        # Later cells would only measure connection refusals.
+                        raise EngineError(
+                            f"{engine} server exited with code {proc.returncode} during "
+                            f"{shape.label} c={c} (an OOM kill shows as -9); log tail:\n"
+                            + tail(out_dir / f"{engine}_server.log", 5)
+                        )
                     if cell.status == "failed":
                         print(f"  {engine} {shape.label} c={c}: FAILED: {cell.reason}",
                               flush=True)
