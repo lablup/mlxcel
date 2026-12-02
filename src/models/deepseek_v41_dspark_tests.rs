@@ -167,6 +167,7 @@ fn sanitize_maps_stages_and_drops_confidence_head() {
         f32_tensor(&[16, 4], salt),
     );
 
+    raw.insert(format!("mtp.{}.unused", usize::MAX), f32_tensor(&[1], salt));
     let out = sanitize_dspark_weights(&raw, &config).expect("sanitize");
 
     assert!(out.contains_key("stages.0.self_attn.q_a_proj.weight"));
@@ -198,6 +199,7 @@ fn sanitize_maps_stages_and_drops_confidence_head() {
 
 #[test]
 fn quantized_markov_head_loads_without_cast() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = DeepseekV41DsparkConfig::from_json(&toy_config(1)).expect("config");
     let (vocab, rank) = (16, 32);
     let w1 = f32_tensor(&[vocab as i32, rank as i32], 3);
@@ -318,4 +320,21 @@ fn without_markov_tensors_the_generic_mtp_rule_still_captures_a_v41_declaration(
         resolve_drafter_kind(dir.path(), None).expect("resolve"),
         DrafterKind::Mtp
     );
+}
+
+#[test]
+fn attention_applies_each_sink_to_its_own_head_at_each_position() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let keys = mlxcel_core::from_slice_f32(&[4.0], &[1, 1, 1, 1]);
+    let sinks = mlxcel_core::from_slice_f32(&[0.0, 3.0_f32.ln()], &[2]);
+    for positions in [1, 3] {
+        let query = mlxcel_core::zeros(&[1, 2, positions, 1], mlxcel_core::dtype::FLOAT32);
+        let out = super::attention_with_sinks(&query, &keys, &sinks, 1.0);
+        assert_eq!(mlxcel_core::array_shape(&out), [1, 2, positions, 1]);
+        let values = mlxcel_core::utils::array_to_vec_f32(&out);
+        for (head, rows) in values.chunks(positions as usize).enumerate() {
+            let expected = [2.0, 1.0][head];
+            assert!(rows.iter().all(|value| (value - expected).abs() < 1e-5));
+        }
+    }
 }

@@ -188,7 +188,9 @@ impl DeepseekV41DsparkConfig {
                             .into(),
                     );
                 }
-                proposals + 1
+                proposals
+                    .checked_add(1)
+                    .ok_or("DSpark verify width overflow")?
             }
         };
         if verify_block < 2 {
@@ -349,7 +351,7 @@ fn rename_markov(body: &str) -> String {
 
 /// Split a `mtp.N.*` / `stages.N.*` / `markov_head.*` map into the canonical
 /// stage layout.
-fn collect_stage_parts(raw: &WeightMap) -> (Vec<WeightMap>, WeightMap) {
+fn collect_stage_parts(raw: &WeightMap, stage_count: usize) -> (Vec<WeightMap>, WeightMap) {
     let mut stages: Vec<WeightMap> = Vec::new();
     let mut global: WeightMap = WeightMap::new();
     for (key, value) in raw {
@@ -370,6 +372,9 @@ fn collect_stage_parts(raw: &WeightMap) -> (Vec<WeightMap>, WeightMap) {
         let Ok(stage) = stage.parse::<usize>() else {
             continue;
         };
+        if stage >= stage_count {
+            continue;
+        }
         if stages.len() <= stage {
             stages.resize_with(stage + 1, WeightMap::new);
         }
@@ -474,7 +479,13 @@ pub(crate) fn sanitize_dspark_weights(
     raw: &WeightMap,
     config: &DeepseekV41DsparkConfig,
 ) -> Result<WeightMap, String> {
-    let (mut stages, mut global) = collect_stage_parts(raw);
+    if config.stages > raw.len() {
+        return Err(format!(
+            "too few weight tensors for {} DSpark stages",
+            config.stages
+        ));
+    }
+    let (stages, mut global) = collect_stage_parts(raw, config.stages);
     if stages.len() < config.stages {
         return Err(format!(
             "the checkpoint provides {} DSpark stage(s) but the config declares {}",
@@ -482,7 +493,6 @@ pub(crate) fn sanitize_dspark_weights(
             config.stages
         ));
     }
-    stages.truncate(config.stages);
 
     let o_groups = config.target.o_groups;
     let mut out: WeightMap = WeightMap::new();
@@ -771,7 +781,7 @@ fn attention_with_sinks(
     let normalizer = mlxcel_core::logsumexp_axis(&scores, -1, true);
     let sinks = mlxcel_core::reshape(
         &mlxcel_core::astype(sinks, mlxcel_core::dtype::FLOAT32),
-        &[1, 1, heads, 1],
+        &[1, heads, 1, 1],
     );
     let normalizer = mlxcel_core::logaddexp(&normalizer, &sinks);
     let weights = mlxcel_core::exp(&mlxcel_core::subtract(&scores, &normalizer));

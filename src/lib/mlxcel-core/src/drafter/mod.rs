@@ -734,9 +734,11 @@ pub fn peek_deepseek_v41_dspark_configured_block_size(path: &Path) -> Option<usi
             .and_then(serde_json::Value::as_u64)
             .and_then(|n| usize::try_from(n).ok())
     };
-    let block = read("block_size")
-        .filter(|&n| n > 0)
-        .or_else(|| read("dspark_block_size").filter(|&n| n > 0).map(|n| n + 1))?;
+    let block = read("block_size").filter(|&n| n > 0).or_else(|| {
+        read("dspark_block_size")
+            .filter(|&n| n > 0)
+            .and_then(|n| n.checked_add(1))
+    })?;
     Some(
         read("runtime_block_size")
             .filter(|&n| n > 0)
@@ -2207,8 +2209,11 @@ mod tests {
         );
         // The Qwen3.8-Flash-Next native MTP head (issue #2880).
         assert_eq!(map.get("qwen4_exp_mtp"), Some(&DrafterKind::Mtp));
-        // The five MTP spellings plus the Muse assistant, nothing else.
-        assert_eq!(map.len(), 6);
+        assert_eq!(
+            map.get(DEEPSEEK_V41_DSPARK_MODEL_TYPE),
+            Some(&DrafterKind::Dflash)
+        );
+        assert_eq!(map.len(), 7);
     }
 
     #[test]
