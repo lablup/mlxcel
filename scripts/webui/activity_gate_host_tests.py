@@ -46,6 +46,38 @@ class Clock:
         self.t += seconds
 
 
+class BusyHostTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "loadavg").write_text("1.00 1.00 1.00 20/100 1234\n")
+        self.args = host.parse_args(["precheck", "--installed-dir", str(self.root / "installed"),
+                                     "--run-root", str(self.root), "--host-state", str(self.root / "host-state.json"),
+                                     "--quiet-timeout", "20", "--max-runnable", "5", "--min-free-gb", "0"])
+
+    def test_precheck_skips_only_a_cpu_busy_host(self) -> None:
+        clock = Clock()
+        with redirect_stdout(StringIO()) as out:
+            rc = host.precheck(self.args, root=self.root, gpu_query=lambda: [], read_runnable=lambda: 19, sleep=clock.sleep, clock=clock)
+        self.assertEqual(rc, os.EX_TEMPFAIL)
+        self.assertGreaterEqual(clock.t, 20)
+        self.assertIn("::warning::Activity performance gate SKIPPED (not measured): host did not become quiet within 20s", out.getvalue())
+        self.assertIn("host at skip:", out.getvalue())
+        state = json.loads((self.root / "host-state.json").read_text())
+        self.assertEqual(state["quiet"]["runnable_mean"], 19)
+        self.assertIn("host did not become quiet", state["skipped"])
+
+    def test_gpu_conflict_appearing_during_busy_wait_is_not_skipped(self) -> None:
+        clock = Clock()
+        queries = iter([[], [{"pid": os.getpid(), "process_name": "python", "used_mib": 1}]])
+        rc = host.precheck(self.args, root=self.root, gpu_query=lambda: next(queries), read_runnable=lambda: 19, sleep=clock.sleep, clock=clock)
+        self.assertEqual(rc, 1)
+        state = json.loads((self.root / "host-state.json").read_text())
+        self.assertIn("GPU compute processes", state["refused"])
+        self.assertNotIn("skipped", state)
+
+
 @unittest.skipUnless(sys.platform.startswith("linux") and SLEEP, "reads /proc")
 class ActivityGateHostTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -225,18 +257,6 @@ class ActivityGateHostTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertTrue(self.alive(live))
         self.assertIn("a live process of this job's identity is already running", out.getvalue())
-
-    def test_precheck_waits_then_refuses_a_busy_host(self) -> None:
-        clock = Clock()
-        with redirect_stdout(StringIO()) as out:
-            rc = host.precheck(self.args(quiet_timeout=20), gpu_query=lambda: [], read_runnable=lambda: 19, sleep=clock.sleep, clock=clock)
-        self.assertEqual(rc, 1)
-        self.assertGreaterEqual(clock.t, 20)
-        self.assertIn("::error::host did not become quiet within 20s", out.getvalue())
-        self.assertIn("host at refusal:", out.getvalue())
-        state = json.loads((self.root / "host-state.json").read_text())
-        self.assertEqual(state["quiet"]["runnable_mean"], 19)
-        self.assertIn("host did not become quiet", state["refused"])
 
     def test_precheck_fails_a_gpu_conflict_before_waiting_for_quiet(self) -> None:
         foreign = self.spawn([SLEEP, "60"])

@@ -1245,7 +1245,8 @@ jobs:
       # The precheck also refuses, as an infrastructure failure (#2940), when $RUNNER_TEMP has less
       # than 5 GB free, and a verifier failure whose log shows ENOSPC/EDQUOT/EIO is reported as
       # `activity gate infrastructure failure` instead of a performance verification failure.
-      - name: Run Activity performance gate with the hidden acceptance deferred
+      - name: Precheck the Activity host and measure when quiet
+        id: activity_gate
         timeout-minutes: 75
         env:
           MLXCEL_REQUIRE_MODELS: '1'
@@ -1259,14 +1260,20 @@ jobs:
           set -euo pipefail
           : > "$WEBUI_ACTIVITY_GATE_STARTED"
           echo "Activity gate body started at $(date -u +%FT%TZ), $(( $(date +%s) - WEBUI_ACTIVITY_WAIT_START ))s after the host GPU lock wait began"
+          precheck_rc=0
           python3 scripts/webui/activity_gate_host.py precheck \
             --installed-dir "$RUNNER_TEMP/mlxcel-webui-installed" \
             --run-root "$RUNNER_TEMP" \
             --host-state "$RUNNER_TEMP/webui-activity-host-state.json" \
             --min-free-gb 5 \
-            --quiet-timeout 600
+            --quiet-timeout 600 --max-runnable 5 || precheck_rc=$?
+          if [ "$precheck_rc" -eq 75 ]; then
+            echo 'Activity performance gate: **SKIPPED (not measured)** — runner remained busy after 600 seconds.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'busy=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$precheck_rc" -ne 0 ]; then exit "$precheck_rc"; fi
           full_evidence="$RUNNER_TEMP/webui-activity-performance-full.json"
-          summary_evidence="$RUNNER_TEMP/webui-activity-performance-summary.json"
           python3 scripts/webui/verify_activity_performance.py \
             --server-bin "$RUNNER_TEMP/mlxcel-webui-installed/mlxcel-server-webui" \
             --model "$RUNNER_TEMP/mlxcel-webui-activity-fixtures/qwen3-0.6b-4bit" \
@@ -1283,10 +1290,6 @@ jobs:
             --pid-file "$RUNNER_TEMP/webui-activity-gate.pid" \
             --host-state "$RUNNER_TEMP/webui-activity-host-state.json" \
             --perf-mode visible-only-headed
-          python3 scripts/webui/summarize_activity_evidence.py \
-            --input "$full_evidence" \
-            --output "$summary_evidence" \
-            --expect-hidden-native not-run
           GATE
           (
             # This flock serializes cooperating CI steps only; gpu-lock below covers development sessions on the host, and the precheck at the top of the gate body fails closed on any other GPU compute work.
@@ -1306,6 +1309,13 @@ jobs:
             echo "gpu-lock is not installed on this runner; running the Activity gate without the host GPU lock"
             bash "$gate_script"
           ) 9>"$HOME/.cache/mlxcel/ci-locks/webui-activity-gpu.lock"
+      - name: Validate Activity performance gate evidence (hidden acceptance deferred)
+        if: steps.activity_gate.outputs.busy != 'true'
+        run: |
+          python3 scripts/webui/summarize_activity_evidence.py \
+            --input "$RUNNER_TEMP/webui-activity-performance-full.json" \
+            --output "$RUNNER_TEMP/webui-activity-performance-summary.json" \
+            --expect-hidden-native not-run
       # The verifier's server, display, node and browser start their own sessions, so neither a
       # step timeout, a cancellation nor a killed verifier reaches them, and a survivor holds GPU
       # memory into the next job (#1949). Reap by the pid file the verifier writes and by this
@@ -1334,7 +1344,7 @@ jobs:
           path: ${{ runner.temp }}/webui-reverse-proxy-evidence.json
           if-no-files-found: warn
       - name: Upload Activity performance summary evidence
-        if: always()
+        if: always() && steps.activity_gate.outputs.busy != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: webui-activity-performance-${{ runner.os }}
