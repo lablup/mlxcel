@@ -279,6 +279,16 @@ pub fn clear_cache() {
 /// paged attention plus a merge kernel per layer and per-step host arrays
 /// where the ring path ran one `sdpa_vector` kernel. Metal, where it was
 /// validated, keeps it on.
+///
+/// Decode graphs (issue #3668) replay Gemma 4 steps only with paged sliding
+/// state, so on CUDA they take effect for Gemma 4 with `MLXCEL_PAGED_SLIDING=1`.
+/// The CUDA default stayed off at that issue. On GB10 (Gemma 4 12B 4bit) the
+/// paged path with graphs decoded faster than the dense default (14.0 and
+/// 13.7 against 12.1 and 12.4 steps/s at four rows, 16.5 and 16.6 against
+/// 16.1 and 15.8 at one), but its greedy output is not token-identical to
+/// the dense path's, with or without graphs, because the two read the keys
+/// through different kernels, and the B200 numbers above have not been
+/// re-measured with graphs.
 pub fn paged_sliding_state_default() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {

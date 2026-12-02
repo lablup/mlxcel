@@ -224,11 +224,10 @@ fn a_captured_step_replays_with_new_inputs_at_stable_addresses() {
     }
 
     // Capture step 0 and run it by launching the captured graph.
-    let mut captured_description = String::new();
-    let graph = {
+    let (graph, captured_description) = {
         let _scope = buffers.begin_step().expect("begin step");
         let out = build_step(&mut slab, &weight, &values, &rows, 0.5);
-        captured_description = StepWalk::describe(&out).expect("describe");
+        let description = StepWalk::describe(&out).expect("describe");
         let walk = StepWalk::of(&out).expect("walk");
         step_inputs::flush_active().expect("flush");
         let before = launches();
@@ -237,7 +236,7 @@ fn a_captured_step_replays_with_new_inputs_at_stable_addresses() {
         graph.launch().expect("launch");
         assert_eq!(launches(), before + 1, "the whole step is one graph");
         assert_eq!(f32s(&graph.read_bytes().expect("read")), expected);
-        graph
+        (graph, description)
     };
     let info = graph.info();
     assert!(info.nodes > CHAIN, "{info:?}");
