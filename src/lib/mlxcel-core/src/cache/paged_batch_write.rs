@@ -79,10 +79,15 @@ impl PagedBlockPool {
                 "PagedBlockPool::write_decode_rows: K shape {k_shape:?} does not match V shape {v_shape:?}"
             ));
         }
-        let dtype = ffi::array_dtype(k);
-        if ffi::array_dtype(v) != dtype {
+        if ffi::array_dtype(v) != ffi::array_dtype(k) {
             return Err("PagedBlockPool::write_decode_rows: K and V dtypes differ".to_string());
         }
+        // An FP8 pool encodes the step's rows once, so the batched in-place
+        // write below moves E4M3 bytes into the byte slabs (issue #3666).
+        let (k_enc, v_enc) = self.encode_kv_pair(layer_idx, k, v)?;
+        let k: &MlxArray = k_enc.as_deref().unwrap_or(k);
+        let v: &MlxArray = v_enc.as_deref().unwrap_or(v);
+        let dtype = ffi::array_dtype(k);
 
         let block_size = self.layout.block_size;
         let inplace = !self.is_turbo_mode()

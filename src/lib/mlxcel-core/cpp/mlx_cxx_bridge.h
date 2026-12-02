@@ -417,6 +417,8 @@ std::unique_ptr<MlxArray> diagonal(const MlxArray& a, int32_t offset, int32_t ax
 
 // Type conversion.
 std::unique_ptr<MlxArray> astype(const MlxArray& a, int32_t dtype);
+std::unique_ptr<MlxArray> to_fp8(const MlxArray& a);
+std::unique_ptr<MlxArray> from_fp8(const MlxArray& a, int32_t dtype);
 
 // Copy.
 std::unique_ptr<MlxArray> copy(const MlxArray& a);

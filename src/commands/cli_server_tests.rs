@@ -206,3 +206,19 @@ fn a_prompt_that_starts_like_a_short_flag_is_not_that_flag() {
     assert!(!short_numeric_flag_in(args(&["run", "-p", "-tfoo"]), 't'));
     assert!(!short_numeric_flag_in(args(&["run", "-p", "-t=x"]), 't'));
 }
+
+/// An fp8 KV request on an in-process command is refused, naming the command
+/// rather than a placeholder (issue #3666).
+#[test]
+fn fp8_kv_refusal_names_the_command() {
+    let turbo = mlxcel::cli::turbo_args::TurboKvCacheArgs {
+        cache_type_k: Some("fp8".to_string()),
+        cache_type_v: Some("fp8".to_string()),
+        ..Default::default()
+    };
+    let err = resolve_cli_kv_cache_mode(&turbo, "mlxcel run")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("mlxcel run"), "{err}");
+    assert!(!err.contains("this command"), "{err}");
+}

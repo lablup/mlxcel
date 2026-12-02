@@ -244,6 +244,7 @@ pub(crate) fn run_indic_ocr_pipeline(args: &GenerateArgs) -> Result<()> {
             generation.turbo.cache_type_v.as_deref(),
             generation.turbo.kv_cache_mode.as_deref(),
         )
+        .and_then(|mode| mlxcel::cli::kv_fp8::reject_fp8_without_pool(mode, "IndicOCR"))
         .map_err(|error| anyhow!("{error}"))?,
         &ocr_dir,
     );
