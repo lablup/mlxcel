@@ -390,6 +390,28 @@ fn resolve_cache_limit() -> Option<usize> {
     Some(clamp_to_usize(bytes))
 }
 
+/// The operator's explicit `MLXCEL_CACHE_LIMIT`, for the CUDA server memory
+/// plan (issue #3664), which derives a bound only when none was given.
+///
+/// - `None`: unset, empty or unparseable (the plan derives the bound)
+/// - `Some(None)`: `0` / `none`, an explicit request for no bound
+/// - `Some(Some(bytes))`: an explicit bound
+pub(crate) fn cache_limit_env_override() -> Option<Option<u64>> {
+    let raw = std::env::var(CACHE_LIMIT_ENV).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "0" || trimmed.eq_ignore_ascii_case("none") {
+        return Some(None);
+    }
+    match parse_memory_size(trimmed) {
+        Some(0) => Some(None),
+        Some(bytes) => Some(Some(bytes)),
+        None => None,
+    }
+}
+
 /// The cache bound for a raw `MLXCEL_CACHE_LIMIT` value and a backend
 /// default. Pure, so every case is unit-tested on every backend.
 ///

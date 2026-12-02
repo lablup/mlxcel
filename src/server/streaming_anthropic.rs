@@ -320,15 +320,17 @@ impl AnthropicBlockEmitter {
 pub(crate) struct AnthropicToolStream<'a> {
     tools: &'a [Tool],
     primed: bool,
+    allow_parallel_calls: bool,
     parser: IncrementalToolCallStreamer,
     fragments: std::collections::HashMap<usize, Vec<String>>,
 }
 
 impl<'a> AnthropicToolStream<'a> {
-    pub(crate) fn new(tools: &'a [Tool], primed: bool) -> Self {
+    pub(crate) fn new(tools: &'a [Tool], primed: bool, allow_parallel_calls: bool) -> Self {
         Self {
             tools,
             primed,
+            allow_parallel_calls,
             parser: IncrementalToolCallStreamer::inkling_only(tools, primed),
             fragments: Default::default(),
         }
@@ -360,6 +362,9 @@ impl<'a> AnthropicToolStream<'a> {
             return Err(parsed.errors.into_iter().next().unwrap());
         }
         let mut calls = parsed.tool_calls;
+        if !self.allow_parallel_calls {
+            calls.truncate(1);
+        }
         let plan = self.parser.plan_buffered(&mut calls, &origins, message_id);
         for entry in plan.calls {
             let AnthropicResponseBlock::ToolUse { id, name, input } =
@@ -543,7 +548,7 @@ mod tests {
                 tee: None,
             };
             let mut emitter = AnthropicBlockEmitter::new();
-            let mut stream = AnthropicToolStream::new(&tools, false);
+            let mut stream = AnthropicToolStream::new(&tools, false, true);
             for character in raw.chars() {
                 stream.feed(&character.to_string());
             }
@@ -594,7 +599,7 @@ mod tests {
             tee: None,
         };
         let mut emitter = AnthropicBlockEmitter::new();
-        let mut stream = AnthropicToolStream::new(&tools, false);
+        let mut stream = AnthropicToolStream::new(&tools, false, true);
         for character in spaced_raw.chars() {
             stream.feed(&character.to_string());
         }

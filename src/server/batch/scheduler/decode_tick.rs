@@ -600,7 +600,14 @@ impl BatchScheduler {
                 _ => return,
             }
         }
-        let input = mlxcel_core::from_slice_i32(&last_tokens, &[seq_ids.len() as i32, 1]);
+        let _step_inputs = match self.begin_step_inputs() {
+            Ok(scope) => scope,
+            Err(msg) => {
+                self.fail_forward_rows(seq_ids, &msg);
+                return;
+            }
+        };
+        let input = mlxcel_core::step_inputs::stage_i32(&last_tokens, &[seq_ids.len() as i32, 1]);
         self.decode_lookahead = self.prime_lookahead_with_input(seq_ids, &input, &params);
     }
 
@@ -617,6 +624,9 @@ impl BatchScheduler {
         input: &mlxcel_core::MlxArray,
         params: &FusedSampleParams,
     ) -> Option<DecodeLookahead> {
+        // Pad rows that bring the step to its bucket size (#3667); none
+        // outside the pooled CUDA path.
+        let pad_rows = self.decode_pad_rows_for(seq_ids);
         // Every row's token bias, in the per-row sampler's chain position.
         // Without this the gate could not admit a biased row at all, which is
         // what kept `ignore_eos` and `logit_bias` requests on the synchronous
@@ -637,7 +647,10 @@ impl BatchScheduler {
         {
             self.decode_forward_calls += 1;
         }
-        match self.engine.submit(&batch, params, &biases) {
+        match self
+            .engine
+            .submit_padded(&batch, params, &biases, &pad_rows)
+        {
             Ok(tokens) => {
                 // The schedule itself succeeded; the collect half evaluates
                 // the tokens through its own guard.
@@ -716,8 +729,19 @@ impl BatchScheduler {
             // (reshape + int32 cast to match the synchronous from_slice_i32
             // dtype), keeping the GPU busy through the host read below. This
             // appends a second speculative KV position per sequence.
-            let next_input = mlxcel_core::engine::lookahead_feedback_input(&la.tokens);
-            self.prime_lookahead_with_input(seq_ids, &next_input, params)
+            // The token ids stay on the device, so nothing is staged for
+            // them; the step's other inputs (RoPE offsets, page tables, write
+            // slots) go through the persistent buffers (#3667).
+            match self.begin_step_inputs() {
+                Ok(_step_inputs) => {
+                    let next_input = mlxcel_core::engine::lookahead_feedback_input(&la.tokens);
+                    self.prime_lookahead_with_input(seq_ids, &next_input, params)
+                }
+                Err(msg) => {
+                    self.fail_lookahead_readback(la, None, &msg);
+                    return;
+                }
+            }
         };
 
         // Step 2: read step n's tokens to host (the sync point) and finish-check.
@@ -919,7 +943,14 @@ impl BatchScheduler {
             last_tokens.push(*seq.generated_tokens.last().unwrap_or(&0));
         }
 
-        let input = mlxcel_core::from_slice_i32(&last_tokens, &[b as i32, 1]);
+        let _step_inputs = match self.begin_step_inputs() {
+            Ok(scope) => scope,
+            Err(msg) => {
+                self.fail_forward_rows(seq_ids, &msg);
+                return;
+            }
+        };
+        let input = mlxcel_core::step_inputs::stage_i32(&last_tokens, &[b as i32, 1]);
 
         debug_assert!(
             {
@@ -947,6 +978,7 @@ impl BatchScheduler {
     ) {
         let context = self.context_bound();
         let batch = StepBatch { seq_ids, input };
+        let pad_rows = self.decode_pad_rows_for(seq_ids);
         let stepped = {
             let Some(seqs) = self.active_batch.get_rows_mut(seq_ids) else {
                 tracing::warn!("a sequence left the active batch before its decode step");
@@ -961,7 +993,7 @@ impl BatchScheduler {
             {
                 self.decode_forward_calls += 1;
             }
-            self.engine.step(&batch, &mut rows)
+            self.engine.step_padded(&batch, &mut rows, &pad_rows)
         };
         match stepped {
             Ok(out) => {
@@ -1094,7 +1126,14 @@ impl BatchScheduler {
             .unwrap_or_default();
         self.enforce_max_kv_size_for(seq_id, retention);
 
-        let input = mlxcel_core::from_slice_i32(&[last_token], &[1, 1]);
+        let _step_inputs = match self.begin_step_inputs() {
+            Ok(scope) => scope,
+            Err(msg) => {
+                self.fail_forward_rows(std::slice::from_ref(&seq_id), &msg);
+                return;
+            }
+        };
+        let input = mlxcel_core::step_inputs::stage_i32(&[last_token], &[1, 1]);
         self.run_engine_step(std::slice::from_ref(&seq_id), &input);
     }
 
@@ -1253,6 +1292,12 @@ impl BatchScheduler {
 
                 tracing::debug!("Sequence {id} completed ({tokens_generated} tokens)");
             }
+        }
+
+        // An empty batch needs no pad rows (#3667): close them so an idle
+        // scheduler holds no sequence and no KV block of its own.
+        if self.active_batch.is_empty() {
+            self.release_decode_pad_rows();
         }
 
         if has_completed {

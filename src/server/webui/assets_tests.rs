@@ -34,10 +34,20 @@ async fn request(path: &str, method: Method) -> axum::response::Response {
         .expect("router answers")
 }
 
+// Most tests here run against whichever tree `build.rs` embedded: the real
+// bundle after `make webui`, or the committed placeholder (#3683). Tests that
+// need the real bundle's content return early on the placeholder; CI jobs that
+// build the bundle first run them in full.
+
 #[test]
 fn embedded_manifest_is_valid_and_budgeted() {
     let manifest: Value = serde_json::from_str(manifest_json()).expect("manifest is valid JSON");
     assert_eq!(manifest["schema_version"], 1);
+    assert_eq!(
+        manifest["placeholder"].as_bool().unwrap_or(false),
+        !EMBEDS_REAL_BUNDLE,
+        "the manifest and build.rs disagree about which tree is embedded"
+    );
     assert_eq!(manifest["package_manager"], "pnpm@12.23.0");
     let files = manifest["files"].as_array().expect("files list");
     assert!(files.iter().any(|file| file["path"] == "index.html"));
@@ -119,7 +129,28 @@ async fn head_errors_suppress_body() {
 }
 
 #[tokio::test]
+async fn index_serves_the_embedded_tree() {
+    let response = request("/webui/", Method::GET).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body read");
+    let html = std::str::from_utf8(&body).expect("index is UTF-8");
+    if EMBEDS_REAL_BUNDLE {
+        assert!(super::index_html_is_bootable(body.as_ref()));
+    } else {
+        assert!(html.contains("WebUI was not built"), "{html}");
+        assert!(html.contains("make webui"), "{html}");
+        // The served CSP blocks inline scripts, and the page needs none.
+        assert!(!html.contains("<script"), "{html}");
+    }
+}
+
+#[tokio::test]
 async fn static_assets_use_immutable_cache_and_correct_mime() {
+    if !EMBEDS_REAL_BUNDLE {
+        return;
+    }
     let manifest: Value = serde_json::from_str(manifest_json()).expect("manifest is valid JSON");
     let asset_path = manifest["files"]
         .as_array()
@@ -203,8 +234,8 @@ async fn nested_api_prefix_serves_assets() {
         .expect("files")
         .iter()
         .filter_map(|file| file["path"].as_str())
-        .find(|path| path.ends_with(".css"))
-        .expect("css asset");
+        .find(|path| *path != INDEX_PATH)
+        .expect("a non-index asset");
     let app = axum::Router::new().nest("/private", router::<()>());
     let response = app
         .oneshot(

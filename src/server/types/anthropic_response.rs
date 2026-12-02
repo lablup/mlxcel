@@ -36,11 +36,12 @@ pub struct AnthropicMessageResponse {
     pub content: Vec<AnthropicResponseBlock>,
     /// Echoed model identifier.
     pub model: String,
-    /// Why generation stopped: `end_turn`, `max_tokens`, `stop_sequence`,
-    /// `tool_use`, or `null` (streaming `message_start`).
+    /// Why generation stopped: `end_turn`, `max_tokens`,
+    /// `model_context_window_exceeded`, `stop_sequence`, `tool_use`, or
+    /// `null` (streaming `message_start`).
     pub stop_reason: Option<String>,
-    /// The matched stop sequence (when `stop_reason == "stop_sequence"`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The matched stop sequence when `stop_reason == "stop_sequence"`,
+    /// otherwise `null`. Always serialized, as the Messages API does.
     pub stop_sequence: Option<String>,
     /// Token usage.
     pub usage: AnthropicUsage,
@@ -194,8 +195,9 @@ mod tests {
         assert_eq!(v["stop_reason"], "end_turn");
         assert_eq!(v["usage"]["input_tokens"], 5);
         assert_eq!(v["usage"]["output_tokens"], 3);
-        // stop_sequence omitted when None
-        assert!(v.get("stop_sequence").is_none());
+        // stop_sequence is an explicit null when nothing matched.
+        assert!(v.as_object().unwrap().contains_key("stop_sequence"));
+        assert!(v["stop_sequence"].is_null());
     }
 
     #[test]

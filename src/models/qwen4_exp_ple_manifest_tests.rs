@@ -110,8 +110,28 @@ fn nvfp4_group_16_is_accepted() {
         PleManifest::from_value(&value, &path, None)
             .unwrap()
             .quantization,
-        PleQuantization::Nvfp4x16
+        PleQuantization::from_fields(Some(4), Some(16), Some("nvfp4")).unwrap()
     );
+}
+
+#[test]
+fn nvfp4_requires_whole_32_value_blocks_per_row() {
+    let (_dir, mut value, path) = fixture(interleaved_manifest);
+    value["quantization"] = json!({"bits": 4, "group_size": 16, "mode": "nvfp4"});
+    value["row_count"] = json!(1);
+    for (width, stride) in [(48, 27), (64, 36)] {
+        value["row_width"] = json!(width);
+        value["row_stride"] = json!(stride);
+        std::fs::write(path.with_file_name("rows"), vec![0; stride]).unwrap();
+        let result = PleManifest::from_value(&value, &path, None);
+        if width == 48 {
+            let error = result.unwrap_err();
+            assert_eq!(error.field, "row_width");
+            assert!(error.to_string().contains("32"), "{error}");
+        } else {
+            result.unwrap();
+        }
+    }
 }
 
 #[test]
@@ -133,7 +153,7 @@ fn rejects_an_unsupported_version() {
 #[test]
 fn rejects_an_unsupported_quantization() {
     let (_dir, mut value, path) = fixture(ranges_manifest);
-    value["quantization"] = json!({"bits": 8, "group_size": 32, "mode": "affine"});
+    value["quantization"] = json!({"bits": 7, "group_size": 32, "mode": "affine"});
     assert_field(&value, &path, "quantization");
 }
 
@@ -329,4 +349,36 @@ fn interleaved_follows_a_hugging_face_snapshot_symlink() {
     std::fs::rename(snapshot.join("rows"), &blob).unwrap();
     std::os::unix::fs::symlink("../../blobs/abc", snapshot.join("rows")).unwrap();
     PleManifest::from_value(&value, &snapshot.join("ple-store.json"), None).unwrap();
+}
+
+#[test]
+fn affine_row_sizes_follow_the_bit_width() {
+    // Row width 64 at group 32: packed weight is 64 * bits / 8 bytes, plus
+    // two BF16 scales and two BF16 biases.
+    for bits in [1u8, 2, 3, 4, 5, 6, 8] {
+        let quant = PleQuantization::from_fields(Some(bits.into()), Some(32), Some("affine"))
+            .unwrap_or_else(|| panic!("{bits}-bit affine must be supported"));
+        let packed = 64 * usize::from(bits) / 8;
+        assert_eq!(quant.packed_row_bytes(64), packed, "{bits}-bit");
+        assert!(packed.is_multiple_of(4), "{bits}-bit rows hold whole words");
+        assert_eq!(quant.row_stride(64), packed + 4 + 4, "{bits}-bit");
+        assert_eq!(quant.row_alignment(), 32);
+        assert_eq!(quant.manifest_json()["bits"], json!(bits));
+        let parsed = parse_quantization(&quant.manifest_json()).unwrap();
+        assert_eq!(parsed, quant, "{bits}-bit manifest round-trips");
+    }
+    for (bits, group, mode) in [(7, 32, "affine"), (4, 64, "affine"), (8, 16, "nvfp4")] {
+        assert!(
+            PleQuantization::from_fields(Some(bits), Some(group), Some(mode)).is_none(),
+            "{bits}/{group}/{mode} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn an_8_bit_ranges_manifest_rejects_a_4_bit_packed_weight_width() {
+    // The fixture shard packs width 32 as 4 words (4-bit); 8-bit needs 8.
+    let (_dir, mut value, path) = fixture(ranges_manifest);
+    value["quantization"] = json!({"bits": 8, "group_size": 32, "mode": "affine"});
+    assert_field(&value, &path, "shards[0].weight.shape");
 }
