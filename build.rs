@@ -14,8 +14,10 @@
 
 // Root build script for the `mlxcel` binary.
 //
-// It does NOTHING for default / `xla-backend` builds, so Apple-Silicon, CUDA, and
-// CI builds are unaffected. Under the `rocm` feature it adds the ROCm library
+// For every build it selects the WebUI asset tree the `webui` feature embeds
+// (`build_support/webui_bundle.rs`, issue #3683). Beyond that it does nothing
+// for default / `xla-backend` builds, so Apple-Silicon, CUDA, and CI builds are
+// unaffected. Under the `rocm` feature it adds the ROCm library
 // directory as an rpath (Linux) or the ROCm delay-load link arguments (Windows
 // MSVC), and under `cuda` on Windows MSVC it adds the CUDA delay-load link
 // arguments (see `main`). Only under the `xla-iree` feature (real
@@ -36,6 +38,9 @@ use std::path::PathBuf;
 #[path = "src/lib/mlxcel-core/build_support/rocm_rpath.rs"]
 mod rocm_rpath;
 
+#[path = "build_support/webui_bundle.rs"]
+mod webui_bundle;
+
 // Only the delay-load half is used here; mlxcel-core's build script uses the
 // CMake and import-library fields as well.
 #[allow(dead_code)]
@@ -49,6 +54,10 @@ mod windows_cuda;
 mod windows_rocm;
 
 fn main() {
+    // The real WebUI bundle when `make webui` built it, else the committed
+    // placeholder page (#3683).
+    webui_bundle::emit();
+
     // ROCm (`rocm` feature, #1802): mlxcel-core links the ROCm shared libraries,
     // but its rpath link arg does not reach this crate's binaries for the reason
     // given above, so this crate emits its own.
