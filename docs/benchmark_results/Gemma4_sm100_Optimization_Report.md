@@ -252,6 +252,22 @@ nsys over 25 s of the server decoding 8 concurrent requests showed the GPU busy 
 
 The remaining gap to vLLM and SGLang (8 to 10 ms TPOT at the same concurrency) is host time: synchronous frees and per-step graph updates.
 
+## Step 9: release the allocator cache between server steps only under memory pressure on CUDA
+
+The batch scheduler released MLX's whole buffer cache after every prefill (and after snapshot boundaries, model-owned slot releases and the warm-up), so the next decode step allocated its buffers again and updated every captured graph whose addresses moved. The decode loops already avoid this on CUDA (`MLXCEL_CACHE_CLEAR_INTERVAL` defaults to 0 there, #627); the scheduler's release was the remaining unconditional one. On Metal the release is the right design: it mirrors mlx-lm's `BatchGenerator` (a `mx.clear_cache()` per prefill chunk), bounds unified-memory residency, and an M1 Ultra measurement showed no decode cost even from releasing every step.
+
+`mlxcel_core::memory::clear_cache_between_steps` now takes the policy from `MLXCEL_STEP_CACHE_CLEAR`: `pressure` by default on CUDA (release only above 80% of the allocator limit), `always` elsewhere. All seven scheduler call sites use it.
+
+| mlxcel-server, `--parallel 32 --ctx-size 65536` | c=1 TPOT | c=8 TPOT | c=32 TPOT |
+|-------------------------------------------------|----------|----------|-----------|
+| `always` (before) | 23.10 ms | 48.64 ms | 153.23 ms |
+| `pressure` | **17.89 ms** | **42.58 ms** | 190.54 ms |
+| `pressure` + `MLXCEL_CACHE_LIMIT=16GB` | | 43.07 ms | **138.81 ms** |
+
+At 32 concurrent requests the GPU sat at 172 to 175 GB of 179 GB in every arm, also with `--kv-cache-budget 30000000000`, so the KV pool is not what fills memory: MLX's buffer cache keeps freed buffers up to 95% of device memory, and batched decode changes its buffer sizes every step (rows and KV lengths move), so the cache reaches the limit and the allocator releases and reallocates under load. Bounding the cache (`MLXCEL_CACHE_LIMIT=16GB`, GPU at 129 GB) brought c=32 to 138.8 ms. A profile at c=8 after this step still shows 99.7k `cudaFree` and 99.4k `cudaMallocManaged` calls and 1.04M `cudaGraphAddKernelNode` calls in the window, with graphs executing 16.6% of the time.
+
+That is the structural gap to vLLM and SGLang, which plan memory once at startup, keep a fixed KV pool sized per layer type (sliding layers hold only their window, FP8 KV), replay CUDA graphs captured per padded batch-size bucket with fixed input buffers, run each decode step's attention and GEMMs for the whole batch in single launches, and overlap the scheduler's host work with the GPU. mlxcel's server builds a new graph and new buffers per step.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -282,7 +298,8 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Reduced-precision attention projections and `lm_head` (over half the decode bytes) | open; changes numerics |
 | Arch-specific builds (`100a`, `103a`); B300 compile check | partly done: `fp_qmv.cu` and `fp_quantize.cu` already get the arch-specific image |
 | Server batched decode: MLP rows 9 to 32 fell to qmm_sm80 | done, Step 8 (TPOT at c=8 74.9 to 50.3 ms) |
-| Server batched decode host time: `cudaFree` and per-step `cudaGraphExecUpdate` with the GPU 25% busy | next; the largest remaining gap to vLLM and SGLang |
+| Server batched decode host time: unconditional cache release between steps | done, Step 9 (c=8 TPOT 48.6 to 42.6 ms; c=1 23.1 to 17.9 ms) |
+| Server architecture: static memory plan, per-layer-type KV pool, bucketed CUDA graph replay with fixed buffers, whole-batch kernels, host/GPU overlap, token-budget scheduling | proposed as an epic; the remaining gap to vLLM and SGLang is structural |
 | tcgen05 `kind::f8f6f4` GEMV (FP4 weights expanded inside the tensor core, FP8 activations, W4A8) | planned; changes numerics, measured with the logit trace |
 | Server single-stream decode 22.5 ms against 12.0 ms on the engine path | next |
 | Paged KV slab sized as full attention at the slot window in fp16; sliding layers and FP8 KV not used; `auto` budget unrelated to free memory | open |

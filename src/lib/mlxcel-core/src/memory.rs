@@ -280,6 +280,70 @@ pub fn paged_sliding_state_default_from(env: Option<&str>, cuda: bool) -> bool {
     }
 }
 
+/// How [`clear_cache_between_steps`] decides whether to release the cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepCacheClear {
+    /// Release the cache every time (the behaviour before this policy).
+    Always,
+    /// Release it only when active plus cached memory exceeds
+    /// [`STEP_CACHE_CLEAR_PRESSURE`] of the allocator limit.
+    Pressure,
+}
+
+/// Fraction of [`memory_limit`] above which [`StepCacheClear::Pressure`]
+/// releases the cache.
+pub const STEP_CACHE_CLEAR_PRESSURE: f64 = 0.8;
+
+/// The policy for [`clear_cache_between_steps`]: `MLXCEL_STEP_CACHE_CLEAR`
+/// (`always` or `pressure`, read once), else `Pressure` on CUDA and `Always`
+/// everywhere else.
+///
+/// Releasing the cache between scheduler steps exists to bound the peak of a
+/// unified-memory host. On a CUDA device it makes the next decode step
+/// allocate its buffers again and update every captured graph whose buffer
+/// addresses moved: with a 31B model serving 8 concurrent requests on a B200
+/// the GPU was busy 25% of the time, with 43k `cudaFree` calls and 2.9 s of
+/// `cudaGraphExecUpdate` in 25 s.
+pub fn step_cache_clear_policy() -> StepCacheClear {
+    static POLICY: std::sync::OnceLock<StepCacheClear> = std::sync::OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let env = std::env::var("MLXCEL_STEP_CACHE_CLEAR").ok();
+        step_cache_clear_policy_from(
+            env.as_deref(),
+            crate::hardware::gpu_backend_kind() == crate::hardware::GpuBackendKind::Cuda,
+        )
+    })
+}
+
+/// Pure policy resolution behind [`step_cache_clear_policy`].
+pub fn step_cache_clear_policy_from(env: Option<&str>, cuda: bool) -> StepCacheClear {
+    match env.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if v == "always" => StepCacheClear::Always,
+        Some(v) if v == "pressure" => StepCacheClear::Pressure,
+        _ if cuda => StepCacheClear::Pressure,
+        _ => StepCacheClear::Always,
+    }
+}
+
+/// Whether `Pressure` releases the cache at these readings.
+pub fn step_cache_clear_needed(active: u64, cache: u64, limit: u64) -> bool {
+    limit == 0 || (active.saturating_add(cache)) as f64 > limit as f64 * STEP_CACHE_CLEAR_PRESSURE
+}
+
+/// Release the allocator cache between scheduler steps under
+/// [`step_cache_clear_policy`]. Used by the server's prefill paths in place of
+/// an unconditional [`clear_cache`].
+pub fn clear_cache_between_steps() {
+    match step_cache_clear_policy() {
+        StepCacheClear::Always => clear_cache(),
+        StepCacheClear::Pressure => {
+            if step_cache_clear_needed(active_memory(), cache_memory(), memory_limit()) {
+                clear_cache();
+            }
+        }
+    }
+}
+
 /// Capture a coherent [`MemorySnapshot`] from MLX.
 #[inline]
 pub fn snapshot() -> MemorySnapshot {
@@ -501,6 +565,44 @@ mod tests {
         assert!(!paged_sliding_state_default_from(Some("0"), false));
         assert!(!paged_sliding_state_default_from(Some("junk"), true));
         assert!(paged_sliding_state_default_from(Some("junk"), false));
+    }
+
+    #[test]
+    fn step_cache_clear_policy_defaults_by_backend_and_env() {
+        assert_eq!(
+            step_cache_clear_policy_from(None, true),
+            StepCacheClear::Pressure
+        );
+        assert_eq!(
+            step_cache_clear_policy_from(None, false),
+            StepCacheClear::Always
+        );
+        assert_eq!(
+            step_cache_clear_policy_from(Some("always"), true),
+            StepCacheClear::Always
+        );
+        assert_eq!(
+            step_cache_clear_policy_from(Some(" Pressure "), false),
+            StepCacheClear::Pressure
+        );
+        assert_eq!(
+            step_cache_clear_policy_from(Some("bogus"), true),
+            StepCacheClear::Pressure
+        );
+        assert_eq!(
+            step_cache_clear_policy_from(Some("bogus"), false),
+            StepCacheClear::Always
+        );
+    }
+
+    #[test]
+    fn step_cache_clear_needed_only_above_the_pressure_fraction() {
+        let limit = 100_000;
+        assert!(!step_cache_clear_needed(40_000, 30_000, limit));
+        assert!(!step_cache_clear_needed(50_000, 30_000, limit));
+        assert!(step_cache_clear_needed(50_000, 30_001, limit));
+        // An unknown limit keeps the old behaviour.
+        assert!(step_cache_clear_needed(1, 1, 0));
     }
 
     #[test]

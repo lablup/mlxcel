@@ -166,3 +166,12 @@ s8-c32,2026-12-02,8-multirow-32,server,mlxcel-server --parallel 32 --ctx-size 65
 s8-c32,2026-12-02,8-multirow-32,server,mlxcel-server --parallel 32 --ctx-size 65536 with 32-row tensor-core GEMV,test-fast,default,random 512 in 128 out concurrency 32,mean_tpot,144.02,ms,vllm bench serve client
 s8-p1,2026-12-02,8-multirow-32,model,server batched decode profile (8 concurrent) before this step,test-fast,on,nsys 25 s window,gpu_busy,25.1,percent,qmm_sm80 212.6 us x 22332 = 55% of kernel time; cudaFree 3.45 s in 43169 calls; cudaGraphExecUpdate 2.93 s
 s8-v1,2026-12-02,8-multirow-32,microbench,nvfp4_w4a4_probe rows 1 to 32,test-fast,n/a,21504x5376 and 5376x21504,relative_error,1.66e-3,ratio,last row bit-identical to a single-row launch for every row count 1..32
+s9-01,2026-12-02,9-step-cache-clear,server,MLXCEL_STEP_CACHE_CLEAR=always (previous behaviour),test-fast,default,random 512 in 128 out concurrency 8,mean_tpot,48.64,ms,147.7 tok/s
+s9-02,2026-12-02,9-step-cache-clear,server,MLXCEL_STEP_CACHE_CLEAR=pressure (new CUDA default),test-fast,default,random 512 in 128 out concurrency 8,mean_tpot,42.58,ms,168.4 tok/s
+s9-03,2026-12-02,9-step-cache-clear,server,pressure,test-fast,default,random 512 in 128 out concurrency 1,mean_tpot,17.89,ms,was 23.10
+s9-04,2026-12-02,9-step-cache-clear,server,always,test-fast,default,random 512 in 128 out concurrency 32,mean_tpot,153.23,ms,184.4 tok/s; GPU 172 GB in use
+s9-05,2026-12-02,9-step-cache-clear,server,pressure,test-fast,default,random 512 in 128 out concurrency 32,mean_tpot,190.54,ms,154.6 tok/s; GPU 175 GB in use (allocator cache at its limit)
+s9-06,2026-12-02,9-step-cache-clear,server,pressure + --kv-cache-budget 30GB,test-fast,default,random 512 in 128 out concurrency 32,mean_tpot,189.63,ms,GPU still 175 GB: the KV pool is not what fills memory
+s9-07,2026-12-02,9-step-cache-clear,server,pressure + MLXCEL_CACHE_LIMIT=16GB,test-fast,default,random 512 in 128 out concurrency 32,mean_tpot,138.81,ms,202.2 tok/s; GPU 129 GB
+s9-08,2026-12-02,9-step-cache-clear,server,pressure + MLXCEL_CACHE_LIMIT=48GB,test-fast,default,random 512 in 128 out concurrency 32,mean_tpot,138.68,ms,203.7 tok/s; GPU 145 GB
+s9-p1,2026-12-02,9-step-cache-clear,server,profile at concurrency 8 after the policy (graph-level trace),test-fast,on,nsys,graph_gpu_time,16.6,percent,cudaFree 99701 calls 4.9 s; cudaMallocManaged 99407; cudaGraphAddKernelNode 1.04M
