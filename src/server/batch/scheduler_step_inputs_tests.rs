@@ -26,7 +26,8 @@
 //! The checkpoint comes from `MLXCEL_STEP_INPUTS_MODEL`, else
 //! `models/llama-3.2-1b-instruct-4bit`. A missing checkpoint or a non-CUDA
 //! backend is skipped with a message, and fails instead when
-//! `MLXCEL_REQUIRE_MODELS=1`.
+//! `MLXCEL_REQUIRE_MODELS=1`. `MLXCEL_STEP_INPUTS_FP8=1` stores the paged pool
+//! as FP8 E4M3 (issue #3666), the `--cache-type-k fp8 --cache-type-v fp8` arm.
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -172,6 +173,14 @@ const SLAB_BLOCKS: usize = 512;
 
 /// A scheduler over the checkpoint with the server's slab size, and one
 /// encoded prompt per topic.
+/// Tokens of a padded FP8 run that must match the unpadded run (see
+/// `padded_matches_unpadded`).
+const FP8_PREFIX: usize = 32;
+
+fn fp8_arm() -> bool {
+    std::env::var("MLXCEL_STEP_INPUTS_FP8").is_ok_and(|v| v == "1")
+}
+
 fn new_scheduler(
     path: &std::path::Path,
     topics: &[&str],
@@ -197,6 +206,11 @@ fn new_scheduler(
         DecodeStorageBackend::Auto,
     )
     .with_paged_slab_blocks(Some(vec![SLAB_BLOCKS]));
+    let sched = if fp8_arm() {
+        sched.with_kv_cache_mode(mlxcel_core::cache::KVCacheMode::Fp8E4m3)
+    } else {
+        sched
+    };
     install_thread_local_default_stream(sched.generation_stream.as_ref());
     (sched, prompts)
 }
@@ -396,8 +410,14 @@ fn padded_matches_unpadded(filler_words: usize, lookahead: bool) {
             MAX_TOKENS,
             "request {row} ran to max_tokens"
         );
+        // The fused FP8 kernel (#3666) is not batch-shape invariant: with
+        // `MLXCEL_STEP_INPUTS=0`, no padding, a request alone and the same
+        // request in a batch of three part ways near token 47. So the FP8 arm
+        // checks the prefix before that drift; the f16 arm checks every token.
+        let keep = if fp8_arm() { FP8_PREFIX } else { MAX_TOKENS };
         assert_eq!(
-            with_pad, without,
+            with_pad[..keep],
+            without[..keep],
             "request {row}: the padded step changed a real row's tokens"
         );
     }
