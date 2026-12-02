@@ -2065,8 +2065,29 @@ fn identity_gate(num_experts: i32) -> BailingMoeGate {
         topk_group: 1,
         routed_scaling_factor: 1.0,
         norm_topk_prob: false,
+        normalize_top1: false,
         score_function: ScoreFunction::Softmax,
         group_mask_fill: GroupMaskFill::Zero,
+    }
+}
+
+#[test]
+fn omoikane_normalize_top1_respects_norm_topk_prob_and_scaling() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut gate = identity_gate(2);
+    gate.score_function = ScoreFunction::Sigmoid;
+    gate.routed_scaling_factor = 4.0;
+    let x = row(&[-2.0, 0.0]);
+
+    // The winning expert has sigmoid(0) = 0.5 before normalization.
+    for (normalize_top1, norm_topk_prob, expected) in
+        [(false, true, 2.0), (true, false, 2.0), (true, true, 4.0)]
+    {
+        gate.normalize_top1 = normalize_top1;
+        gate.norm_topk_prob = norm_topk_prob;
+        let (indices, weights) = gate.forward(&x);
+        assert_eq!(sorted_indices(&indices), vec![1]);
+        assert_close_slice(&row_f32(&weights), &[expected]);
     }
 }
 

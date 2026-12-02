@@ -198,7 +198,12 @@ fn stream_anthropic(request: &AnthropicRequest, chunks: Vec<String>) -> Anthropi
     }
     events.push(AnthropicStreamEvent::MessageDelta {
         delta: AnthropicMessageDeltaBody {
-            stop_reason: Some(anthropic_stop_reason("stop", parsed_calls.is_some(), None)),
+            stop_reason: Some(anthropic_stop_reason(
+                "stop",
+                parsed_calls.is_some(),
+                None,
+                false,
+            )),
             stop_sequence: None,
         },
         usage: AnthropicMessageDeltaUsage { output_tokens: 18 },

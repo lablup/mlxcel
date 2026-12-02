@@ -156,6 +156,11 @@ pub struct HistogramSnapshot {
 /// exactness is not required for monitoring -- slight staleness is
 /// acceptable and avoids unnecessary memory barriers on the hot path.
 pub struct BatchObservability {
+    /// Last scheduler progress (or arrival of the first request) on the
+    /// monotonic [`stall_clock_ms`] scale, zero while idle (#3633).
+    pub(crate) last_step_ms: AtomicU64,
+    /// Progress timestamp for which a probe already logged a stall.
+    last_logged_stall: AtomicU64,
     // -- Counters (monotonically increasing) --
     /// Total sequences that entered the prefill stage.
     pub sequences_started: AtomicU64,
@@ -197,6 +202,11 @@ pub struct BatchObservability {
     /// do not increment this, so the ratio against `decode_steps_processed`
     /// reports how often lookahead actually engaged.
     pub decode_lookahead_steps: AtomicU64,
+
+    /// Decode forwards padded to a bucket size (issue #3667): the pooled CUDA
+    /// path ran pad rows beside the real ones. Zero off CUDA, with
+    /// `MLXCEL_DECODE_PADDING=0`, and for batches already at a bucket size.
+    pub decode_padded_steps: AtomicU64,
 
     // -- llama-server b10621 metric families (issue #1440) --
     /// Prompt tokens actually forwarded through prefill, excluding tokens
@@ -351,10 +361,56 @@ impl Default for BatchObservability {
     }
 }
 
+/// Offset added to the stall clock so a reading is never the idle sentinel
+/// `0`, and so a test can backdate a step by storing a small value.
+const STALL_CLOCK_BASE_MS: u64 = 1 << 32;
+
+/// Milliseconds on a process-local monotonic clock for the `/health` stall
+/// probe (#3633). `Instant` never moves backward or jumps with NTP or manual
+/// wall-clock changes, so a clock adjustment cannot fake or hide a stall.
+fn stall_clock_ms() -> u64 {
+    static ANCHOR: OnceLock<std::time::Instant> = OnceLock::new();
+    let elapsed = ANCHOR.get_or_init(std::time::Instant::now).elapsed();
+    STALL_CLOCK_BASE_MS.saturating_add(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+}
+
 impl BatchObservability {
+    /// Arm the probe before starting the first request, which may itself hang.
+    /// Additional arrivals must not extend the deadline for existing work.
+    pub(crate) fn scheduler_has_work(&self) {
+        if self.last_step_ms.load(Ordering::Relaxed) == 0 {
+            self.record_scheduler_step();
+        }
+    }
+
+    pub(crate) fn record_scheduler_step(&self) {
+        self.last_step_ms.store(stall_clock_ms(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn scheduler_idle(&self) {
+        self.last_step_ms.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_stalled(&self, timeout_seconds: u64) -> bool {
+        if timeout_seconds == 0 {
+            return false;
+        }
+        let last = self.last_step_ms.load(Ordering::Relaxed);
+        let elapsed_ms = stall_clock_ms().saturating_sub(last);
+        if last == 0 || elapsed_ms <= timeout_seconds.saturating_mul(1000) {
+            return false;
+        }
+        if self.last_logged_stall.fetch_max(last, Ordering::Relaxed) < last {
+            tracing::error!(elapsed_ms, timeout_seconds, "Engine stalled");
+        }
+        true
+    }
+
     /// Create a zeroed observability instance.
     pub fn new() -> Self {
         Self {
+            last_step_ms: AtomicU64::new(0),
+            last_logged_stall: AtomicU64::new(0),
             sequences_started: AtomicU64::new(0),
             sequences_completed: AtomicU64::new(0),
             total_prefill_tokens: AtomicU64::new(0),
@@ -366,6 +422,7 @@ impl BatchObservability {
             mixed_steps_processed: AtomicU64::new(0),
             prefill_grants_processed: AtomicU64::new(0),
             decode_lookahead_steps: AtomicU64::new(0),
+            decode_padded_steps: AtomicU64::new(0),
             llama_prompt_tokens_processed: AtomicU64::new(0),
             llama_prompt_tokens_cached: AtomicU64::new(0),
             llama_prompt_us_total: AtomicU64::new(0),
@@ -517,6 +574,11 @@ impl BatchObservability {
     /// pipeline (issue #632). Called once per steady pipelined tick.
     pub fn record_lookahead_step(&self) {
         self.decode_lookahead_steps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one decode forward that ran with pad rows (issue #3667).
+    pub fn record_padded_step(&self) {
+        self.decode_padded_steps.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record that a sequence has completed generation.
@@ -803,6 +865,7 @@ impl BatchObservability {
             mixed_steps_processed: self.mixed_steps_processed.load(Ordering::Relaxed),
             prefill_grants_processed: self.prefill_grants_processed.load(Ordering::Relaxed),
             decode_lookahead_steps: self.decode_lookahead_steps.load(Ordering::Relaxed),
+            decode_padded_steps: self.decode_padded_steps.load(Ordering::Relaxed),
             current_batch_size: self.current_batch_size.load(Ordering::Relaxed),
             current_queue_depth: self.current_queue_depth.load(Ordering::Relaxed),
             cache_pool_active: self.cache_pool_active.load(Ordering::Relaxed),
@@ -944,6 +1007,8 @@ pub struct ObservabilitySnapshot {
     pub prefill_grants_processed: u64,
     /// Decode steps served by the lookahead async_eval pipeline (issue #632).
     pub decode_lookahead_steps: u64,
+    /// Decode forwards padded to a bucket size (issue #3667).
+    pub decode_padded_steps: u64,
     pub current_batch_size: usize,
     pub current_queue_depth: usize,
     pub cache_pool_active: usize,
@@ -1074,6 +1139,34 @@ pub struct PromptCacheLastRejectSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stall probe runs on a monotonic scale that never reads as the idle
+    /// sentinel, and arrivals keep the deadline of the oldest pending work.
+    #[test]
+    fn stall_probe_uses_a_monotonic_deadline_that_arrivals_do_not_extend() {
+        let obs = BatchObservability::new();
+        let first = stall_clock_ms();
+        assert!(first >= STALL_CLOCK_BASE_MS);
+        assert!(stall_clock_ms() >= first);
+
+        assert!(!obs.is_stalled(1), "idle is never stalled");
+        obs.scheduler_has_work();
+        assert!(!obs.is_stalled(1), "fresh work is within the deadline");
+
+        let overdue = stall_clock_ms() - 5_000;
+        obs.last_step_ms.store(overdue, Ordering::Relaxed);
+        obs.scheduler_has_work();
+        assert_eq!(obs.last_step_ms.load(Ordering::Relaxed), overdue);
+        assert!(obs.is_stalled(1));
+        assert!(!obs.is_stalled(10), "a longer timeout is not yet exceeded");
+        assert!(!obs.is_stalled(0), "zero disables the probe");
+
+        obs.record_scheduler_step();
+        assert!(!obs.is_stalled(1), "a step restores readiness");
+        obs.last_step_ms.store(overdue, Ordering::Relaxed);
+        obs.scheduler_idle();
+        assert!(!obs.is_stalled(1), "going idle restores readiness");
+    }
 
     #[test]
     fn new_observability_starts_zeroed() {

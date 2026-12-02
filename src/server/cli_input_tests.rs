@@ -55,6 +55,7 @@ fn sample_input() -> ServerStartupInput {
         timeout: 3600,
         timeout_was_set: false,
         decode_timeout: 600,
+        stall_timeout: 0,
         decode_timeout_was_set: false,
         shutdown_timeout: 30,
         api_prefix: String::new(),
@@ -231,6 +232,7 @@ fn sample_input() -> ServerStartupInput {
         // paged KV pool block-budget directive (None = unbounded, the default).
         kv_cache_budget: None,
         kv_admission_watermark: None,
+        gpu_memory_utilization: None,
         // experimental VLM prefix-cache toggle off in tests (#124 step c).
         enable_vlm_prefix_cache: false,
         // CORS allow-list unset in tests (#244): permissive default.

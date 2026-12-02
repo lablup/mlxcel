@@ -1140,6 +1140,21 @@ pub trait LanguageModel {
         false
     }
 
+    /// Per-layer paged KV geometry for the startup memory plan (issue #3664).
+    ///
+    /// `None` (the default) keeps the uniform sizing every family had before:
+    /// one per-block cost derived from the architecture's marginal KV rate and
+    /// one slab size for all layers. A family whose layers differ (sliding
+    /// windows, per-layer head counts or head dimensions) returns one entry
+    /// per layer so the planner sizes each layer's slab and the block budget
+    /// from the real footprint. A wrapper must forward it.
+    ///
+    /// Used by: `mlxcel` server startup (`memory_estimate` slab sizing and
+    /// the CUDA memory plan).
+    fn paged_layer_geometry(&self) -> Option<Vec<crate::cache::PagedLayerGeometry>> {
+        None
+    }
+
     /// Describe how one sequence's runtime state should be allocated.
     ///
     /// A family that reports [`Self::layer_state_kinds`] is scheduler-owned.

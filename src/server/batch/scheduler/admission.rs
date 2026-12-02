@@ -77,6 +77,7 @@ impl BatchScheduler {
                 response_tx,
                 cancelled,
             } => {
+                self.batch_observability.scheduler_has_work();
                 let use_worker_token_bias = runtime.is_none();
                 self.enqueue_request(
                     prompt,

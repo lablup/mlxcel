@@ -279,6 +279,8 @@ pub struct ResponseIncompleteDetails {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ResponseErrorBody {
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub error_type: Option<&'static str>,
     pub code: String,
     pub message: String,
 }

@@ -544,6 +544,15 @@ struct ServerArgs {
     )]
     decode_timeout: u64,
 
+    /// Seconds without scheduler progress before /health returns 503 (0 disables)
+    #[arg(
+        long,
+        env = "MLXCEL_STALL_TIMEOUT",
+        default_value_t = 0,
+        value_name = "SECONDS"
+    )]
+    stall_timeout: u64,
+
     /// Seconds live connections get to finish after SIGTERM or SIGINT (#3483)
     ///
     /// On the first signal the server stops accepting, lets in-flight
@@ -1086,6 +1095,23 @@ struct ServerArgs {
         value_parser = mlxcel::server::parse_kv_admission_watermark
     )]
     kv_admission_watermark: Option<f64>,
+
+    /// Share of device memory the CUDA server plans for at startup (issue
+    /// #3664), in `(0, 1]`, named after vLLM's option. After the weights
+    /// load, the server profiles one prefill and sizes the paged KV pool from
+    /// `utilization * total - (weights + activation peak + cache limit)`,
+    /// bounded by free memory, and refuses to start when `--parallel`
+    /// sequences at the per-slot context do not fit. Read only with
+    /// `--kv-cache-budget auto`; an explicit budget wins. CUDA only: Metal and
+    /// ROCm ignore it. Defaults to 0.90. Also reads
+    /// `MLXCEL_GPU_MEMORY_UTILIZATION`.
+    #[arg(
+        long = "gpu-memory-utilization",
+        env = "MLXCEL_GPU_MEMORY_UTILIZATION",
+        value_name = "FRACTION",
+        value_parser = mlxcel::server::memory_plan::parse_gpu_memory_utilization
+    )]
+    gpu_memory_utilization: Option<f64>,
 
     /// Maximum number of responses persisted by the OpenAI
     /// `/v1/responses` store (in-memory). `0` disables persistence
@@ -2987,6 +3013,7 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         timeout_was_set: long_cli_flag_was_set("timeout")
             || std::env::var_os("LLAMA_ARG_TIMEOUT").is_some(),
         decode_timeout: args.decode_timeout,
+        stall_timeout: args.stall_timeout,
         shutdown_timeout: args.shutdown_timeout,
         sleep_idle_seconds: args.sleep_idle_seconds,
         decode_timeout_was_set: long_cli_flag_was_set("decode-timeout")
@@ -3192,6 +3219,8 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         kv_cache_budget: args.kv_cache_budget,
         // paged KV admission watermark (#2088).
         kv_admission_watermark: args.kv_admission_watermark,
+        // CUDA startup memory plan utilization (#3664).
+        gpu_memory_utilization: args.gpu_memory_utilization,
         // experimental VLM prompt-prefix cache toggle (#124 step c).
         enable_vlm_prefix_cache: args.enable_vlm_prefix_cache,
         // CORS allow-list origins (#244); validated in into_startup_config.

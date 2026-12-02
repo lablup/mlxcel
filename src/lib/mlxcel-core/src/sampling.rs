@@ -336,9 +336,11 @@ pub fn apply_token_bias_rows(
         vals.extend(idx.iter().map(|tok| bias.get(tok).copied().unwrap_or(0.0)));
     }
 
-    let idx_row = ffi::from_slice_i32(&idx, &[1, k]);
+    // The step's sampler inputs: views of the persistent step-input buffer
+    // inside a CUDA decode step (issue #3667), host-built arrays otherwise.
+    let idx_row = crate::step_inputs::stage_i32(&idx, &[1, k]);
     let idx2d = ffi::broadcast_to(&idx_row, &[rows, k]);
-    let upd = ffi::from_slice_f32(&vals, &[rows, k]);
+    let upd = crate::step_inputs::stage_f32(&vals, &[rows, k]);
     let flat = ffi::reshape(&logits, &[rows, vocab]);
     let current = ffi::take_along_axis(&flat, &idx2d, -1);
     let updated = ffi::add(&current, &upd);

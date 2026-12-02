@@ -2008,6 +2008,7 @@ fn load_gate(
         topk_group: i32::try_from(args.topk_group).unwrap_or(i32::MAX),
         routed_scaling_factor: args.routed_scaling_factor,
         norm_topk_prob: args.norm_topk_prob,
+        normalize_top1: false,
         score_function: args.score_function(),
         group_mask_fill: GroupMaskFill::Zero,
     })
