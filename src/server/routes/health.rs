@@ -135,7 +135,7 @@ mod tests {
                 "health-test".into(),
                 metrics.clone(),
             );
-            let last_step = &state.batch_observability.last_step_unix_ms;
+            let last_step = &state.batch_observability.last_step_ms;
             state.batch_observability.scheduler_has_work();
             assert_ne!(last_step.load(Ordering::Relaxed), 0);
             last_step.store(1, Ordering::Relaxed);

@@ -118,18 +118,25 @@ impl Folds {
 
     pub(super) fn apply(&self, messages: Vec<Value>) -> Value {
         let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+        // Whether the last emitted message holds folded system text. Only
+        // those user runs are joined, so two user turns the client sent back
+        // to back stay separate on a template that accepts them.
+        let mut last_folded = false;
         for (i, mut message) in messages.into_iter().enumerate() {
-            if self.system && i > 0 && message["role"] == "system" {
+            let folded_system = self.system && i > 0 && message["role"] == "system";
+            if folded_system {
                 message["role"] = json!("user");
             }
             if message["role"] == "user"
                 && let Some(last) = out.last_mut()
-                && ((self.system && last["role"] == "user")
+                && ((last["role"] == "user" && (folded_system || last_folded))
                     || (self.tool && last["role"] == "tool"))
                 && append_content(&mut last["content"], &mut message["content"])
             {
+                last_folded |= folded_system;
                 continue;
             }
+            last_folded = folded_system;
             out.push(message);
         }
         Value::Array(out)
@@ -174,6 +181,32 @@ mod tests {
         assert_eq!(
             processor.apply(&messages, None).unwrap(),
             "[system:first][user:question\n\nlater][assistant:reply]"
+        );
+    }
+
+    #[test]
+    fn system_fold_joins_only_the_user_run_that_holds_folded_text() {
+        let folds = Folds {
+            system: true,
+            tool: false,
+        };
+        let out = folds.apply(vec![
+            json!({"role":"system","content":"first"}),
+            json!({"role":"user","content":"a"}),
+            json!({"role":"user","content":"b"}),
+            json!({"role":"assistant","content":"reply"}),
+            json!({"role":"system","content":"later"}),
+            json!({"role":"user","content":"c"}),
+        ]);
+        assert_eq!(
+            out,
+            json!([
+                {"role":"system","content":"first"},
+                {"role":"user","content":"a"},
+                {"role":"user","content":"b"},
+                {"role":"assistant","content":"reply"},
+                {"role":"user","content":"later\n\nc"},
+            ])
         );
     }
 
