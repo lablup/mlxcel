@@ -1369,8 +1369,15 @@ at all, which is itself something to confirm rather than assume.
 
 Qwen ships the MTP head as part of the family rather than as a companion
 checkpoint, either split out (`Qwen3.8-27B-MTP-bf16`, `-4bit`) or carried inside
-the target. Same protocol, `qwen3.8-27b-4bit` with `qwen3.8-27b-mtp-4bit`, the
-code prompt above, 300 tokens, eight samples per arm:
+the target. For a base checkpoint that keeps the head, pass the same directory
+as `--draft-model` (#2400): only the `mtp.*` tensors are read through the
+checkpoint index, so no split directory is needed. The resolver auto-detects
+the head from `mtp_num_hidden_layers` (root or `text_config`, depending on the
+export) or from `num_nextn_predict_layers`, or from the `mtp.*` tensors
+themselves, so `--draft-kind mtp` is optional; an explicit kind still wins and
+warns on a mismatch. Same protocol, `qwen3.8-27b-4bit` with
+`qwen3.8-27b-mtp-4bit`, the code prompt above, 300 tokens, eight samples per
+arm:
 
 | Host | Path | decode tok/s | speedup |
 | --- | --- | ---: | ---: |

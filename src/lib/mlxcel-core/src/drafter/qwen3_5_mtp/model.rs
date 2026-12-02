@@ -55,7 +55,8 @@
 
 use crate::cache::KVCache;
 use crate::drafter::{
-    DraftForwardCost, DraftStepProfile, Drafter, DrafterError, DrafterKind, SharedKv,
+    DraftForwardCost, DraftStepProfile, Drafter, DrafterError, DrafterKind,
+    QWEN35_BASE_MODEL_TYPES, QWEN35_MTP_MODEL_TYPE, SharedKv,
 };
 use crate::ffi::{self, MlxArray};
 use crate::generate::{LanguageModel, SamplingConfig};
@@ -65,7 +66,7 @@ use cxx::UniquePtr;
 use std::path::Path;
 use std::time::Instant;
 
-use super::config::Qwen35MtpConfig;
+use super::config::{Qwen35MtpConfig, Qwen35MtpTextConfig};
 use super::layer::Qwen35MtpDecoderLayer;
 
 /// LM head borrowed from the target at `bind()` time.
@@ -217,6 +218,111 @@ impl Qwen35MtpDraftModel {
         // concat/matmul would silently promote to f32.
         crate::drafter::dflash::drafter::apply_drafter_load_dtype_policy(&mut weights);
         Self::from_weights(&weights, config)
+    }
+
+    /// Construct from a dense Qwen 3.5 / 3.6 / 3.8 **base checkpoint** that
+    /// carries its MTP head inline as raw `mtp.*` tensors (issue #2400),
+    /// instead of a split `qwen3_5_mtp` directory.
+    ///
+    /// The base checkpoint is also the target. Its config supplies the
+    /// drafter's text geometry: `qwen3_5` (multimodal) keeps it under
+    /// `text_config`, while `qwen3_5_text` (text-only export) has it at the
+    /// root, which becomes the whole text config
+    /// (Neywa-Labs/mlx-vlm#2677). `block_size` is derived by
+    /// [`Qwen35MtpConfig::normalize`] as `mtp_num_hidden_layers + 2`, the
+    /// same way the split path derives it when the checkpoint does not
+    /// declare one.
+    ///
+    /// Only `mtp.*` tensors are read, through the index-filtered loader, so
+    /// the target's shards are never loaded a second time and the drafter's
+    /// resident size is the head's. Sanitize, quantization, dtype policy and
+    /// construction are exactly [`Self::from_path`]'s. A checkpoint that
+    /// declares MTP layers but stores no `mtp.*` tensors is refused with
+    /// [`DrafterError::NoEmbeddedMtpHead`].
+    pub fn from_base_checkpoint(path: &Path) -> Result<Self, DrafterError> {
+        let config = Self::base_config(path)?;
+        let mut weights = crate::weights::load_weights_from_dir_index_filtered(
+            path,
+            crate::drafter::is_native_mtp_tensor_name,
+        )
+        .map_err(|reason| DrafterError::WeightLoad { reason })?;
+        if weights.is_empty() {
+            return Err(DrafterError::NoEmbeddedMtpHead {
+                path: path.display().to_string(),
+            });
+        }
+        let tensors = weights.len();
+        let resident_bytes: usize = weights.values().map(|w| crate::array_nbytes(w)).sum();
+
+        Self::sanitize_weights(&mut weights);
+        Self::quantize_dense_projections(&mut weights, &config).map_err(DrafterError::Config)?;
+        crate::drafter::dflash::drafter::apply_drafter_load_dtype_policy(&mut weights);
+        let model = Self::from_weights(&weights, config)?;
+
+        tracing::info!(
+            drafter = %path.display(),
+            tensors,
+            resident_bytes,
+            resident_gib = format!("{:.2}", resident_bytes as f64 / f64::from(1u32 << 30)),
+            "qwen3_5_mtp drafter: loaded the base checkpoint's bundled mtp.* head"
+        );
+        Ok(model)
+    }
+
+    /// Build the drafter config from a base checkpoint's `config.json`.
+    ///
+    /// The whole top-level object is never parsed as a drafter config: the
+    /// target's `model_type` (`qwen3_5`) would fail the drafter's own
+    /// inventory checks and the `qwen3_5_text` root carries target-only
+    /// fields. Only the text geometry is taken, from `text_config` for the
+    /// multimodal layout and from the root for the text-only one.
+    fn base_config(path: &Path) -> Result<Qwen35MtpConfig, DrafterError> {
+        let cfg_path = path.join("config.json");
+        let bytes = std::fs::read(&cfg_path).map_err(|e| DrafterError::ConfigIo {
+            path: cfg_path.display().to_string(),
+            source: e,
+        })?;
+        let root: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|e| DrafterError::ConfigParse {
+                path: cfg_path.display().to_string(),
+                source: e,
+            })?;
+        let model_type = root
+            .get("model_type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if !QWEN35_BASE_MODEL_TYPES.contains(&model_type) {
+            return Err(DrafterError::Config(format!(
+                "{} is not a dense Qwen 3.5 base checkpoint (model_type {model_type:?}); \
+                 expected one of {QWEN35_BASE_MODEL_TYPES:?}",
+                cfg_path.display()
+            )));
+        }
+        let text_json = if model_type == "qwen3_5_text" {
+            // The text-only export's root config *is* the text config.
+            root
+        } else {
+            root.get("text_config").cloned().ok_or_else(|| {
+                DrafterError::Config(format!(
+                    "{} has no text_config, so the bundled Qwen 3.5 MTP head's geometry \
+                     cannot be read",
+                    cfg_path.display()
+                ))
+            })?
+        };
+        let text_config: Qwen35MtpTextConfig =
+            serde_json::from_value(text_json).map_err(|e| DrafterError::ConfigParse {
+                path: cfg_path.display().to_string(),
+                source: e,
+            })?;
+        Qwen35MtpConfig {
+            model_type: QWEN35_MTP_MODEL_TYPE.to_string(),
+            block_size: None,
+            tie_word_embeddings: text_config.tie_word_embeddings,
+            text_config: Some(text_config),
+        }
+        .normalize()
+        .map_err(DrafterError::Config)
     }
 
     /// Quantize the drafter's dense 2-D projections in place, to the scheme
