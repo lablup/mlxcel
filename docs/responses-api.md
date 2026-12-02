@@ -574,6 +574,16 @@ tool list only, and a forced choice that ends without a call is logged at
 `warn`. A tool schema the grammar engine cannot express falls back to that same
 instruction-only path instead of failing the request.
 
+If the model attempts a tool call but none of its calls decode to a declared
+function, the response has `status: "failed"`. Its `error` has
+`type: "server_error"`, `code: "tool_call_parse_error"`, and a message describing
+the first rejected call. The output retains decoded text, not the rejected
+call markup. A stream ends with `response.failed` carrying that response.
+If any call decodes, the response keeps the usable calls instead of failing.
+If generation reaches the output-token limit on a tool-enabled turn, the
+response is `incomplete` with `incomplete_details.reason: "max_output_tokens"`,
+even when a complete call was already generated.
+
 A `call_id` the model emitted with the call is passed through to the
 `function_call` item (and its streaming events). The server mints a `call_`
 id only when the model gave none.

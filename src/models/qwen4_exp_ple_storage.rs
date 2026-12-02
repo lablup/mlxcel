@@ -37,7 +37,7 @@ use super::ple::ShardedEmbedding;
 use super::ple_cache::{AvailabilityGrowth, RowCache, RowCacheGrowth};
 use super::ple_io::{PleIoMode, RowSource};
 use super::ple_manifest::trust::resolve_contained;
-use super::ple_manifest::{PleManifest, PleManifestError, PleQuantization};
+use super::ple_manifest::{PleManifest, PleManifestError, PleMode, PleQuantization};
 use super::ple_stats::{LAST_TABLE, PleStats, PleStatsSnapshot};
 
 /// Environment override for the row-cache budget, in bytes.
@@ -283,15 +283,15 @@ impl ExternalPleTable {
         let groups = (row_width / quantization.group_size()) as i32;
         let weight = mlxcel_core::from_bytes(
             &column(0),
-            &[n, (row_width / 8) as i32],
+            &[n, (quantization.packed_row_bytes(row_width) / 4) as i32],
             mlxcel_core::dtype::UINT32,
         );
-        let (scales, biases) = match quantization {
-            PleQuantization::Affine4x32 => (
+        let (scales, biases) = match quantization.mode {
+            PleMode::Affine => (
                 mlxcel_core::from_bytes_f16(&column(1), &[n, groups], true),
                 Some(mlxcel_core::from_bytes_f16(&column(2), &[n, groups], true)),
             ),
-            PleQuantization::Nvfp4x16 => (
+            PleMode::Nvfp4 => (
                 mlxcel_core::from_bytes(&column(1), &[n, groups], mlxcel_core::dtype::UINT8),
                 None,
             ),
@@ -307,7 +307,7 @@ impl ExternalPleTable {
                 &scales,
                 biases_ptr,
                 quantization.group_size() as i32,
-                PleQuantization::BITS,
+                i32::from(quantization.bits),
                 quantization.mode(),
             )
         }

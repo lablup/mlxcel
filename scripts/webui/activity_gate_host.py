@@ -5,7 +5,8 @@
 ``precheck`` runs inside the gate, after the CI locks and before scoring. It
 stops any process an earlier run of this job leaked, waits a bounded time for
 the host to be quiet enough to measure, and then fails closed, naming each
-process, if any GPU compute process remains. It writes the host state it
+process, if any GPU compute process remains. CPU contention alone returns
+EX_TEMPFAIL (75) to tell CI not to score this run. It writes the host state it
 observed so the verifier can put it into the evidence JSON.
 
 ``reap`` runs as an ``always()`` step after the gate. It signals what the
@@ -55,6 +56,10 @@ class GateRefused(Exception):
         super().__init__(message)
         self.message = message
         self.quiet = quiet
+
+
+class QuietTimeout(GateRefused):
+    """The host stayed above the CPU threshold for the full quiet wait."""
 
 
 @dataclass(frozen=True)
@@ -341,7 +346,7 @@ def wait_for_quiet(
 ) -> dict[str, Any]:
     """Return once the mean runnable count over ``window`` samples is at most ``threshold``.
 
-    Raises GateRefused after ``timeout`` seconds without such a window, and never before the
+    Raises QuietTimeout after ``timeout`` seconds without such a window, and never before the
     window has filled, so a timeout shorter than the window still judges a full one.
     """
     started = clock()
@@ -355,7 +360,7 @@ def wait_for_quiet(
         if len(recent) == window and mean <= threshold:
             return stats
         if waited >= timeout and len(recent) == window:
-            raise GateRefused(f"host did not become quiet within {waited:.0f}s: mean runnable tasks {mean:.1f} over the last {window} samples, threshold {threshold:g}", stats)
+            raise QuietTimeout(f"host did not become quiet within {waited:.0f}s: mean runnable tasks {mean:.1f} over the last {window} samples, threshold {threshold:g}", stats)
         sleep(interval)
 
 
@@ -468,7 +473,14 @@ def precheck(args: argparse.Namespace, *, root: Path = PROC, gpu_query: Callable
         # reported as host load; again after it, for anything that started while waiting.
         state["at_start"] = host_snapshot(root)
         check_gpu()
-        quiet = wait_for_quiet(read_runnable or (lambda: runnable_now(root)), threshold=args.max_runnable, window=args.quiet_window, timeout=args.quiet_timeout, sleep=sleep, clock=clock)
+        try:
+            quiet = wait_for_quiet(read_runnable or (lambda: runnable_now(root)), threshold=args.max_runnable, window=args.quiet_window, timeout=args.quiet_timeout, sleep=sleep, clock=clock)
+        except QuietTimeout as busy:
+            state["quiet"] = busy.quiet
+            check_gpu()  # A GPU conflict during the wait is a failure, not a CPU-load skip.
+            state["skipped"] = busy.message
+            annotate("warning", f"Activity performance gate SKIPPED (not measured): {busy.message}")
+            return os.EX_TEMPFAIL
         state["quiet"] = quiet
         print(f"host quiet after {quiet['waited_seconds']}s: mean runnable tasks {quiet['runnable_mean']} over {quiet['window']} samples (threshold {quiet['threshold']:g})", flush=True)
         check_gpu()
@@ -476,13 +488,11 @@ def precheck(args: argparse.Namespace, *, root: Path = PROC, gpu_query: Callable
     except GateRefused as exc:
         state["refused"] = exc.message
         annotate("error", exc.message)
-        if exc.quiet is not None:
-            state["quiet"] = exc.quiet
         return 1
     finally:
         state["at_end"] = host_snapshot(root)
-        if "refused" in state and "quiet" in state and "host did not become quiet" in state["refused"]:
-            print(f"host at refusal: {json.dumps(state['at_end'])}", flush=True)
+        if "skipped" in state:
+            print(f"host at skip: {json.dumps(state['at_end'])}", flush=True)
         if args.host_state:
             # Best effort: after a disk refusal this write can fail too, and must not mask the refusal or its exit code.
             try:

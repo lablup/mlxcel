@@ -569,6 +569,12 @@ With an FP8 pool (`--cache-type-k fp8 --cache-type-v fp8`, or a checkpoint that 
 
 Gemma 4's `attention_k_eq_v` full-attention layers are planned with both K and V stored: they share the raw projection, but the cached K carries `k_norm` and partial RoPE while the cached V is a scale-free `v_norm` without RoPE, so the two stored tensors differ and cannot share one slab.
 
+#### Persistent step inputs and bucket padding on CUDA
+
+A decode step needs a few small integer arrays: token ids, RoPE offsets, the paged page tables and plan arrays, the KV write slots and the token-bias rows (the fused sampler's temperature, top-p, top-k and seed stay scalars passed by value). On CUDA the scheduler writes them once per step into a pinned host staging slot (two slots alternate, because the lookahead pipeline primes step N+1 while step N is in flight) and moves them to one device buffer whose address is fixed for the scheduler's life. The kernels read views of that buffer, so a steady decode step asks the CUDA allocator for no new unified buffer (`mlxcel_core::memory::unified_alloc_count` stays flat, and `mlxcel_cuda_unified_buffer_requests_total` on `/metrics` shows it). A step whose inputs do not fit the buffer, a pool that grows during decode and speculative verify steps use host-built arrays for that step and log once. The buffer is a CUDA-only structure: Metal, ROCm and CPU builds never create it. `MLXCEL_STEP_INPUTS=0` restores the host-built arrays.
+
+When every row of a step keeps its KV in the paged pool, the step is also padded to a bucket size (1, 2, 4, 8, 16, 24, 32, then every 16 up to `--parallel`) with pad rows that run token id 0 into a block no request reads and whose logits are dropped before sampling, so a few batch shapes cover every step. Dense rows (Gemma 4 on CUDA without `MLXCEL_PAGED_SLIDING=1`) and Gemma 4 sliding state run unpadded. `MLXCEL_DECODE_PADDING=0` turns padding off. Both variables are in [environment-variables.md](environment-variables.md). With an f16 pool the padded step's real rows match the unpadded step token for token; the fused FP8 kernel is not batch-shape invariant even without padding, so an FP8 pool can drift late in a long generation when the batch composition changes.
+
 #### Where the dense-versus-paged choice lives
 
 The kernel is picked by the cache, not by the model forward
