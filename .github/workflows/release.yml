@@ -112,6 +112,13 @@ jobs:
   # the pinned toolchain so the self-hosted and Windows runners need no Node, and
   # every platform embeds the same bytes. The manifest (per-file SHA-256, source
   # digest, budgets) is attached to the release as the record of what shipped.
+  #
+  # This job runs third-party npm code (the install and the Vite build), so it
+  # holds a read-only token; `attach-webui-manifest` does the release upload.
+  #
+  # A tree from before #3683 (no src/webui/placeholder/) commits its own bundle
+  # and may pin another pnpm, so a self-healing dispatch that rebuilds such a tag
+  # skips the build here and the platform jobs embed the committed bundle.
   build-webui:
     name: Build WebUI bundle
     needs: resolve-source
@@ -119,36 +126,73 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      generated: ${{ steps.layout.outputs.generated }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           persist-credentials: false
           ref: ${{ needs.resolve-source.outputs.sha }}
+      - name: Detect the WebUI source layout
+        id: layout
+        run: |
+          if [ -f src/webui/placeholder/index.html ]; then
+            echo "generated=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice title=Committed WebUI bundle::this source predates #3683 and commits its WebUI bundle; nothing is built here."
+            echo "generated=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-node@v7
+        if: steps.layout.outputs.generated == 'true'
         with:
           node-version: '26.5.1'
       - name: Install pnpm
+        if: steps.layout.outputs.generated == 'true'
         run: npm install --global pnpm@12.23.0
       - name: Install WebUI dependencies
+        if: steps.layout.outputs.generated == 'true'
         run: pnpm --dir webui install --frozen-lockfile
       - name: Build the WebUI bundle
+        if: steps.layout.outputs.generated == 'true'
         run: python3 scripts/webui/build_bundle.py
       - name: Upload the WebUI bundle for the platform builds
+        if: steps.layout.outputs.generated == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: webui-bundle
           path: src/webui/assets/
           if-no-files-found: error
           retention-days: 7
+
+  # Release upload of the manifest `build-webui` produced, from a job that runs no
+  # third-party code, so the write token never shares a job with the npm build.
+  attach-webui-manifest:
+    name: Attach WebUI manifest
+    needs: build-webui
+    if: |
+      github.repository == 'lablup/mlxcel' &&
+      needs.build-webui.outputs.generated == 'true' && (
+        github.event_name == 'release' ||
+        (github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download the WebUI bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: webui-bundle
+          path: webui-bundle
       - name: Attach the WebUI manifest to the release
-        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '')
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.event.release.tag_name || github.event.inputs.release_tag }}
           files: |
-            src/webui/assets/mlxcel-webui-manifest.json
+            webui-bundle/mlxcel-webui-manifest.json
 
   # ============================================================================
   # macOS ARM64 (Apple Silicon) build
@@ -197,7 +241,9 @@ jobs:
           ref: ${{ needs.resolve-source.outputs.sha }}
 
       # The bundle `build-webui` built; cargo embeds it from here (#3683).
+      # A pre-#3683 source commits its own bundle, so nothing is downloaded.
       - name: Download the WebUI bundle
+        if: needs.build-webui.outputs.generated == 'true'
         uses: actions/download-artifact@v8
         with:
           name: webui-bundle
@@ -699,7 +745,9 @@ jobs:
           ref: ${{ needs.resolve-source.outputs.sha }}
 
       # The bundle `build-webui` built; cargo embeds it from here (#3683).
+      # A pre-#3683 source commits its own bundle, so nothing is downloaded.
       - name: Download the WebUI bundle
+        if: needs.build-webui.outputs.generated == 'true'
         uses: actions/download-artifact@v8
         with:
           name: webui-bundle
@@ -945,7 +993,9 @@ jobs:
           ref: ${{ needs.resolve-source.outputs.sha }}
 
       # The bundle `build-webui` built; cargo embeds it from here (#3683).
+      # A pre-#3683 source commits its own bundle, so nothing is downloaded.
       - name: Download the WebUI bundle
+        if: needs.build-webui.outputs.generated == 'true'
         uses: actions/download-artifact@v8
         with:
           name: webui-bundle
@@ -1228,7 +1278,9 @@ jobs:
           ref: ${{ needs.resolve-source.outputs.sha }}
 
       # The bundle `build-webui` built; cargo embeds it from here (#3683).
+      # A pre-#3683 source commits its own bundle, so nothing is downloaded.
       - name: Download the WebUI bundle
+        if: needs.build-webui.outputs.generated == 'true'
         uses: actions/download-artifact@v8
         with:
           name: webui-bundle
@@ -1489,7 +1541,9 @@ jobs:
           ref: ${{ needs.resolve-source.outputs.sha }}
 
       # The bundle `build-webui` built; cargo embeds it from here (#3683).
+      # A pre-#3683 source commits its own bundle, so nothing is downloaded.
       - name: Download the WebUI bundle
+        if: needs.build-webui.outputs.generated == 'true'
         uses: actions/download-artifact@v8
         with:
           name: webui-bundle
@@ -1659,7 +1713,9 @@ jobs:
           ref: ${{ needs.resolve-source.outputs.sha }}
 
       # The bundle `build-webui` built; cargo embeds it from here (#3683).
+      # A pre-#3683 source commits its own bundle, so nothing is downloaded.
       - name: Download the WebUI bundle
+        if: needs.build-webui.outputs.generated == 'true'
         uses: actions/download-artifact@v8
         with:
           name: webui-bundle
