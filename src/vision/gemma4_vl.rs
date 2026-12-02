@@ -728,6 +728,10 @@ impl LanguageModel for Gemma4VLModel {
         mlxcel_core::generate::LanguageModel::supports_paged_sliding_state(&self.text_model)
     }
 
+    fn paged_layer_geometry(&self) -> Option<Vec<mlxcel_core::cache::PagedLayerGeometry>> {
+        mlxcel_core::generate::LanguageModel::paged_layer_geometry(&self.text_model)
+    }
+
     fn snapshot_sequence_state(
         &self,
         seq_id: SequenceId,

@@ -6117,6 +6117,29 @@ impl Gemma4Wrapper {
         }
     }
 
+    /// Paged KV geometry of the first `num_layers` layers of `config`
+    /// (issue #3664). Mirrors [`Self::layer_kind`] for the kind and the
+    /// attention constructor for the per-layer head count and head dim.
+    pub(crate) fn paged_geometry(
+        config: &TextConfig,
+        num_layers: usize,
+    ) -> Vec<mlxcel_core::cache::PagedLayerGeometry> {
+        use mlxcel_core::cache::PagedLayerGeometry;
+        (0..num_layers)
+            .map(|layer_idx| {
+                let n_kv_heads = config.num_kv_heads_for_layer(layer_idx).max(0) as usize;
+                let head_dim = config.head_dim_for_layer(layer_idx).max(0) as usize;
+                match Self::layer_kind(config, layer_idx) {
+                    LayerStateKind::Full => PagedLayerGeometry::full(n_kv_heads, head_dim),
+                    LayerStateKind::Sliding { window } => {
+                        PagedLayerGeometry::sliding(window.max(0) as usize, n_kv_heads, head_dim)
+                    }
+                    _ => PagedLayerGeometry::no_storage(),
+                }
+            })
+            .collect()
+    }
+
     /// Fresh scheduler-owned state for every layer under `modes`.
     fn build_layer_state(model: &Gemma4Model, modes: &KvCacheLayerModes) -> Vec<LayerState> {
         let config = &model.text_model.config;
@@ -7417,6 +7440,36 @@ impl LanguageModel for Gemma4Wrapper {
             (0..self.model.text_model.layers.len())
                 .map(|layer_idx| Self::layer_kind(config, layer_idx))
                 .collect(),
+        )
+    }
+
+    /// Per-layer paged KV geometry from the config (issue #3664): sliding
+    /// layers keep `sliding_window` tokens of `num_key_value_heads` x
+    /// `head_dim`, full layers keep everything at their own head count and
+    /// `global_head_dim`, and KV-shared layers store nothing. `shared_kv`
+    /// stays false on the `attention_k_eq_v` full layers: only the raw
+    /// projection is shared, while the cached K carries `k_norm` and partial
+    /// RoPE and the cached V a scale-free `v_norm` (see `project_kv_tensors`).
+    ///
+    /// Sliding layers are marked outside the pool when this wrapper keeps them
+    /// in dense ring caches (the CUDA default since #3676, or a non-FP16 KV
+    /// mode), so the planner reserves their window per sequence instead of
+    /// sizing a pool slab for them.
+    fn paged_layer_geometry(&self) -> Option<Vec<mlxcel_core::cache::PagedLayerGeometry>> {
+        let paged_sliding = self.supports_paged_sliding_state();
+        Some(
+            Self::paged_geometry(
+                &self.model.text_model.config,
+                self.model.text_model.layers.len(),
+            )
+            .into_iter()
+            .map(|layer| match layer.kind {
+                mlxcel_core::cache::PagedLayerKind::Sliding { .. } if !paged_sliding => {
+                    layer.outside_pool()
+                }
+                _ => layer,
+            })
+            .collect(),
         )
     }
 

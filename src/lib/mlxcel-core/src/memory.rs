@@ -138,6 +138,25 @@ pub fn host_shadow_memory() -> u64 {
     crate::rocm_host_shadow::host_shadow_stats().bytes
 }
 
+/// Live free memory of the default GPU in bytes (issue #3664).
+///
+/// Backed by the `free_memory` entry of MLX's `device_info()`, which is read
+/// fresh on every call (CUDA asks the driver). Returns 0 when the backend does
+/// not publish it (Metal, CPU-only builds), which callers treat as "unknown".
+/// On a unified-memory CUDA device such as the GB10 the driver reports free
+/// system RAM, so the figure excludes reclaimable page cache.
+#[inline]
+pub fn device_free_memory() -> u64 {
+    ffi::gpu_free_memory(0) as u64
+}
+
+/// Total memory of the default GPU in bytes, or 0 when the backend does not
+/// publish it (Metal publishes a working-set size instead).
+#[inline]
+pub fn device_total_memory() -> u64 {
+    ffi::gpu_total_memory(0) as u64
+}
+
 /// Set the soft allocator memory limit in bytes; returns the previous limit.
 ///
 /// Exceeding the limit during graph evaluation will raise an MLX exception

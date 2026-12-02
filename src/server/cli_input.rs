@@ -592,6 +592,10 @@ pub struct ServerStartupInput {
     /// budget kept free at admission while rows decode. `None` = the default.
     pub kv_admission_watermark: Option<f64>,
 
+    /// `--gpu-memory-utilization` (issue #3664): share of device memory the
+    /// CUDA server startup plan sizes against. `None` = the default.
+    pub gpu_memory_utilization: Option<f64>,
+
     /// `--enable-vlm-prefix-cache` (#124 step c). Default off. Enables
     /// experimental VLM prompt-prefix cache sharing for multi-turn same-image
     /// conversations; forwarded verbatim to the scheduler.
@@ -1356,6 +1360,7 @@ impl ServerStartupInput {
             // to a block count on the worker thread).
             kv_cache_budget: self.kv_cache_budget,
             kv_admission_watermark: self.kv_admission_watermark,
+            gpu_memory_utilization: self.gpu_memory_utilization,
             // forward the experimental VLM prefix-cache toggle (#124 step c).
             enable_vlm_prefix_cache: self.enable_vlm_prefix_cache,
             // forward the resolved CORS policy: the b10621 flags, or the

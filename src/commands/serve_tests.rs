@@ -46,6 +46,7 @@ fn sample_args() -> crate::ServeArgs {
         max_kv_size: 0,
         kv_cache_budget: None,
         kv_admission_watermark: None,
+        gpu_memory_utilization: None,
         enable_vlm_prefix_cache: false,
         allowed_origins: Vec::new(),
         startup_notices: Vec::new(),
