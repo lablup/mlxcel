@@ -437,10 +437,15 @@ fn paged_decode_rows(
     let layer_idx = backing.layer_idx;
 
     // Past this point the pool is mutated, so every exit must return `Some`.
-    for (b, cache) in caches.iter_mut().enumerate() {
-        let k_i = slice_row(k_batched, b);
-        let v_i = slice_row(v_batched, b);
-        cache.write_paged(&k_i, &v_i);
+    if !(batch > 1
+        && crate::memory::batched_decode_launches()
+        && write_rows_batched(&backing, caches, k_batched, v_batched))
+    {
+        for (b, cache) in caches.iter_mut().enumerate() {
+            let k_i = slice_row(k_batched, b);
+            let v_i = slice_row(v_batched, b);
+            cache.write_paged(&k_i, &v_i);
+        }
     }
 
     let states: Vec<Ref<'_, PagedSequenceState>> = caches
@@ -493,6 +498,52 @@ fn paged_decode_rows(
             panic!("PagedBlockPool::paged_decode_batched failed on layer {layer_idx}: {reason}");
         }
     }
+}
+
+/// The step's K/V append for every row through
+/// [`super::PagedBlockPool::write_decode_rows`] (issue #3665): host
+/// bookkeeping per row, the tensor writes as one indexed in-place write per
+/// side. Returns `false`, with nothing written, when two rows share one
+/// sequence state, so the caller's per-row loop runs instead.
+fn write_rows_batched(
+    backing: &super::PagedBacking,
+    caches: &mut [&mut KVCache],
+    k_batched: &MlxArray,
+    v_batched: &MlxArray,
+) -> bool {
+    let layer_idx = backing.layer_idx;
+    {
+        let mut guards = Vec::with_capacity(caches.len());
+        for cache in caches.iter() {
+            let state = &cache
+                .paged_backing
+                .as_ref()
+                .expect("checked by batch_is_servable")
+                .state;
+            match state.try_borrow_mut() {
+                Ok(guard) => guards.push(guard),
+                Err(_) => return false,
+            }
+        }
+        let mut states: Vec<&mut PagedSequenceState> =
+            guards.iter_mut().map(|g| &mut **g).collect();
+        // Bookkeeping that does not add up is a hard error, as in the
+        // per-row `write_paged` this replaces.
+        if let Err(reason) = backing.pool.borrow_mut().write_decode_rows(
+            &mut states,
+            layer_idx,
+            k_batched,
+            v_batched,
+        ) {
+            panic!("PagedBlockPool::write_decode_rows failed on layer {layer_idx}: {reason}");
+        }
+    }
+    // `write_paged` advances the cache offset with the pool length; the RoPE
+    // of the next step reads it.
+    for cache in caches.iter_mut() {
+        cache.offset += 1;
+    }
+    true
 }
 
 /// The visible-token floor of a batched step on `layer_idx`.

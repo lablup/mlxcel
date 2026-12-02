@@ -87,15 +87,18 @@ pub(crate) fn settings_from_flags(
     }
 }
 
-/// Resolve the `--cache-type-k` / `--cache-type-v` / `--kv-cache-mode` group.
+/// Resolve the `--cache-type-k` / `--cache-type-v` / `--kv-cache-mode` group
+/// for `command`, the name an fp8 refusal reports (issue #3666).
 pub(crate) fn resolve_cli_kv_cache_mode(
     turbo: &mlxcel::cli::turbo_args::TurboKvCacheArgs,
+    command: &str,
 ) -> Result<KVCacheMode> {
     let mode = mlxcel::cli::turbo_args::resolve_kv_cache_mode(
         turbo.cache_type_k.as_deref(),
         turbo.cache_type_v.as_deref(),
         turbo.kv_cache_mode.as_deref(),
     )
+    .and_then(|mode| mlxcel::cli::kv_fp8::reject_fp8_without_pool(mode, command))
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     mlxcel::cli::turbo_args::log_kv_cache_mode_precedence_notice(
         turbo.cache_type_k.as_deref(),

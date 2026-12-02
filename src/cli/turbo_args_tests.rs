@@ -529,3 +529,48 @@ fn int8_on_a_dsa_model_still_resolves_to_fp16() {
         ));
     }
 }
+
+/// `fp8` / `fp8_e4m3` select FP8 paged pool storage for K and V together
+/// (issue #3666); a mixed pair names both values.
+#[test]
+fn fp8_cache_type_pair_resolves_and_mixed_pairs_are_rejected() {
+    for (k, v) in [("fp8", "fp8"), ("fp8_e4m3", "fp8"), ("FP8", "fp8_e4m3")] {
+        assert_eq!(
+            resolve_kv_cache_mode(Some(k), Some(v), None).unwrap(),
+            KVCacheMode::Fp8E4m3,
+            "{k}/{v}"
+        );
+    }
+    for (k, v) in [
+        (Some("fp8"), Some("f16")),
+        (Some("f16"), Some("fp8")),
+        (Some("fp8"), None),
+        (Some("int8"), Some("fp8")),
+    ] {
+        let err = resolve_kv_cache_mode(k, v, None).unwrap_err();
+        assert!(err.contains("fp8_e4m3"), "{err}");
+        assert!(
+            err.contains("--cache-type-k") && err.contains("--cache-type-v"),
+            "{err}"
+        );
+    }
+    // The legacy shorthand spells it too.
+    assert_eq!(
+        resolve_kv_cache_mode(None, None, Some("fp8")).unwrap(),
+        KVCacheMode::Fp8E4m3
+    );
+    // `f16` restores fp16.
+    assert_eq!(
+        resolve_kv_cache_mode(Some("f16"), Some("f16"), None).unwrap(),
+        KVCacheMode::Fp16
+    );
+    // Display round-trips.
+    assert_eq!(
+        KVCacheMode::Fp8E4m3
+            .to_string()
+            .parse::<KVCacheMode>()
+            .unwrap(),
+        KVCacheMode::Fp8E4m3
+    );
+    assert_eq!(KVCacheMode::Fp8E4m3.dense_storage_mode(), KVCacheMode::Fp16);
+}

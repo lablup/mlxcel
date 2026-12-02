@@ -1391,6 +1391,16 @@ std::unique_ptr<MlxArray> astype(const MlxArray& a, int32_t dtype) {
     return std::make_unique<MlxArray>(mlx::core::astype(a.inner, to_dtype(dtype)));
 }
 
+// FP8 E4M3 storage conversion (issue #3666): `uint8` bytes holding E4M3
+// values, the representation the pinned MLX uses in place of a float8 dtype.
+std::unique_ptr<MlxArray> to_fp8(const MlxArray& a) {
+    return std::make_unique<MlxArray>(mlx::core::to_fp8(a.inner));
+}
+
+std::unique_ptr<MlxArray> from_fp8(const MlxArray& a, int32_t dtype) {
+    return std::make_unique<MlxArray>(mlx::core::from_fp8(a.inner, to_dtype(dtype)));
+}
+
 // Copy.
 std::unique_ptr<MlxArray> copy(const MlxArray& a) {
     return std::make_unique<MlxArray>(mlx::core::copy(a.inner));
@@ -4112,6 +4122,32 @@ std::unique_ptr<MlxArray> fast_rope_with_freqs(
     // When using custom freqs, pass nullopt for base (can't use both)
     return std::make_unique<MlxArray>(mlx::core::fast::rope(
         x.inner, dims, traditional, std::nullopt, scale, offset, freqs.inner
+    ));
+}
+
+std::unique_ptr<MlxArray> fast_rope_offsets(
+    const MlxArray& x,
+    int32_t dims,
+    bool traditional,
+    float base,
+    float scale,
+    const MlxArray& offsets
+) {
+    return std::make_unique<MlxArray>(mlx::core::fast::rope(
+        x.inner, dims, traditional, base, scale, offsets.inner
+    ));
+}
+
+std::unique_ptr<MlxArray> fast_rope_offsets_with_freqs(
+    const MlxArray& x,
+    int32_t dims,
+    bool traditional,
+    float scale,
+    const MlxArray& offsets,
+    const MlxArray& freqs
+) {
+    return std::make_unique<MlxArray>(mlx::core::fast::rope(
+        x.inner, dims, traditional, std::nullopt, scale, offsets.inner, freqs.inner
     ));
 }
 

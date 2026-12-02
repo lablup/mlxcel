@@ -192,6 +192,7 @@ export const startupValueStrings = [
   { key: 'settings.startup.kv_cache_mode.values.fp16_turbo3', en: 'FP16 keys, Turbo3 values', ko: 'K는 FP16, V는 Turbo3', test_id: 'settings-startup-kv-cache-mode-values-fp16-turbo3' },
   { key: 'settings.startup.kv_cache_mode.values.turbo4', en: 'Turbo4 keys and values', ko: 'K와 V 모두 Turbo4', test_id: 'settings-startup-kv-cache-mode-values-turbo4' },
   { key: 'settings.startup.kv_cache_mode.values.turbo4-delegated', en: 'FP16 keys, Turbo4 values, hot/cold split', ko: 'K는 FP16, V는 Turbo4(핫/콜드 분리)', test_id: 'settings-startup-kv-cache-mode-values-turbo4-delegated' },
+  { key: 'settings.startup.kv_cache_mode.values.fp8_e4m3', en: 'FP8 E4M3 paged pool (CUDA)', ko: '페이지드 풀 FP8 E4M3(CUDA)', test_id: 'settings-startup-kv-cache-mode-values-fp8-e4m3' },
   { key: 'settings.startup.batch_kv_quant.scheme.values.uniform', en: 'Uniform (affine)', ko: '균일(아핀)', test_id: 'settings-startup-batch-kv-quant-scheme-values-uniform' },
   { key: 'settings.startup.batch_kv_quant.scheme.values.turboquant', en: 'TurboQuant', ko: 'TurboQuant', test_id: 'settings-startup-batch-kv-quant-scheme-values-turboquant' },
   { key: 'settings.startup.kv_cache_budget.values.auto', en: 'Automatic', ko: '자동', test_id: 'settings-startup-kv-cache-budget-values-auto' },

@@ -317,6 +317,13 @@ impl PagedLayerState {
 pub(super) mod window;
 pub use window::REWIND_RESERVE_BLOCKS;
 
+#[path = "paged_batch_write.rs"]
+mod batch_write;
+
+#[path = "paged_fp8.rs"]
+pub(super) mod paged_fp8;
+pub use paged_fp8::{PagedKvDtype, PagedKvScale, validate_paged_kv_scales};
+
 impl Default for PagedLayerState {
     fn default() -> Self {
         Self::new()
@@ -598,6 +605,14 @@ pub struct PagedBlockPool {
     /// stay windowed, but never move head blocks to `retired` or release them
     /// while the sequence is live.
     swa_full: bool,
+    /// Storage dtype of the main K/V slabs (issue #3666). Set before the
+    /// first write through [`Self::set_kv_dtype`].
+    pub(super) kv_dtype: paged_fp8::PagedKvDtype,
+    /// Per-layer dequantization scales of an FP8 pool (1.0 by default).
+    pub(super) kv_scales: Vec<paged_fp8::PagedKvScale>,
+    /// Per-layer dtype of the first float write, which the FP8 gather path
+    /// decodes back to. `None` until a float write reaches the layer.
+    pub(super) kv_compute_dtype: Vec<Option<i32>>,
 }
 
 /// Default number of physical block rows per pool slab tensor. Growth appends
@@ -750,6 +765,9 @@ impl PagedBlockPool {
             retain_retired: false,
             retired_cap_blocks: usize::MAX,
             swa_full: false,
+            kv_dtype: paged_fp8::PagedKvDtype::Native,
+            kv_scales: vec![paged_fp8::PagedKvScale::default(); num_layers],
+            kv_compute_dtype: vec![None; num_layers],
         }
     }
 
@@ -1524,6 +1542,11 @@ impl PagedBlockPool {
         if !self.blocks.contains_key(&block_id) {
             return Err(format!("PagedBlockPool: unknown block {block_id}"));
         }
+        // An FP8 pool stores E4M3 bytes: a float block is encoded here, bytes
+        // (a copy-on-write fork, a transferred block) pass through (#3666).
+        let (k_enc, v_enc) = self.encode_kv_pair(layer_idx, k_block, v_block)?;
+        let k_block: &MlxArray = k_enc.as_deref().unwrap_or(k_block);
+        let v_block: &MlxArray = v_enc.as_deref().unwrap_or(v_block);
 
         // Normalize both inputs to a `[1, n_slots, n_kv_heads, head_dim]` slot
         // update matching layout A, and extract (n_slots, n_kv_heads, head_dim).
@@ -1727,6 +1750,12 @@ impl PagedBlockPool {
         if n_new <= 0 {
             return Ok(());
         }
+        // Encode the whole span once for an FP8 pool (issue #3666), so the
+        // per-block writes below move bytes and never re-encode.
+        let (k_enc, v_enc) = self.encode_kv_pair(layer_idx, k_prefill, v_prefill)?;
+        let k_prefill: &MlxArray = k_enc.as_deref().unwrap_or(k_prefill);
+        let v_prefill: &MlxArray = v_enc.as_deref().unwrap_or(v_prefill);
+        let k_dtype = ffi::array_dtype(k_prefill);
 
         let block_size = self.layout.block_size as i32;
         // A window-bounded sliding layer drops the keys this append can no
@@ -2054,7 +2083,7 @@ impl PagedBlockPool {
                     local.push((rows[j] % per_slab) as i32);
                     j += 1;
                 }
-                let idx = ffi::from_slice_i32(&local, &[local.len() as i32]);
+                let idx = crate::step_inputs::stage_i32_tail(&local, &[local.len() as i32]);
                 parts.push(ffi::take(&slabs[slab_i], &idx, 0));
                 i = j;
             }
@@ -2090,10 +2119,12 @@ impl PagedBlockPool {
             ffi::transpose_axes(&batched, &[0, 2, 1, 3])
         };
 
-        Ok(Some((
-            gather(&self.pool_k[layer_idx]),
-            gather(&self.pool_v[layer_idx]),
-        )))
+        let k = gather(&self.pool_k[layer_idx]);
+        let v = gather(&self.pool_v[layer_idx]);
+        // An FP8 pool hands SDPA the dequantized window (issue #3666).
+        let k = self.decode_kv(layer_idx, &k, false).unwrap_or(k);
+        let v = self.decode_kv(layer_idx, &v, true).unwrap_or(v);
+        Ok(Some((k, v)))
     }
 
     /// The layer's K and V pool tensors when it occupies exactly one slab.
@@ -2192,10 +2223,12 @@ impl PagedBlockPool {
         };
         let q_in: &MlxArray = q_f32.as_deref().unwrap_or(q);
 
+        let (scale, v_scale) = self.fused_scales(layer_idx, scale);
         let Some(out_f32) = crate::paged_v2::run_decode_v2(q_in, pool_k, pool_v, &view, scale)?
         else {
             return Ok(None);
         };
+        let out_f32 = paged_fp8::apply_v_scale(out_f32, v_scale);
         let out = if q_dtype == crate::dtype::FLOAT32 {
             out_f32
         } else {
@@ -2397,7 +2430,15 @@ impl PagedBlockPool {
                         // below through a *named* outcome rather than silently,
                         // so a benchmark arm can never measure flat while
                         // claiming cascade.
-                        match cascade_candidate(view, geometry) {
+                        // The cascade kernels have no fp8 port: an FP8 pool
+                        // always takes the flat launch (issue #3666).
+                        let cascade = if self.is_fp8() {
+                            None
+                        } else {
+                            cascade_candidate(view, geometry)
+                        };
+                        let (scale, v_scale) = self.fused_scales(layer_idx, scale);
+                        match cascade {
                             Some(cascade) => {
                                 match launch_cascade(
                                     q, pool_k, pool_v, &cascade, geometry, scale, target,
@@ -2416,19 +2457,24 @@ impl PagedBlockPool {
                                     Err(reason) => {
                                         outcome = PagedDecodeOutcome::CascadeFailed(reason);
                                         launched = launch_v2(q, pool_k, pool_v, view, plan, scale)
-                                            .map(Some);
+                                            .map(|out| {
+                                                Some(paged_fp8::apply_v_scale(out, v_scale))
+                                            });
                                     }
                                 }
                             }
                             None => {
+                                if self.is_fp8() {
+                                    paged_fp8::log_fp8_fused_once(layer_idx, batch);
+                                }
                                 outcome = PagedDecodeOutcome::Fused {
                                     batch,
                                     visible_tokens,
                                     chunks: plan.num_chunks,
                                     merged: plan.needs_merge,
                                 };
-                                launched =
-                                    launch_v2(q, pool_k, pool_v, view, plan, scale).map(Some);
+                                launched = launch_v2(q, pool_k, pool_v, view, plan, scale)
+                                    .map(|out| Some(paged_fp8::apply_v_scale(out, v_scale)));
                             }
                         }
                     }
@@ -2479,6 +2525,12 @@ impl PagedBlockPool {
             && let Some(out) = self.paged_decode_fused_v2(q, states, layer_idx, scale)?
         {
             return Ok(Some(out));
+        }
+
+        // The v1 kernel has no fp8 port: an FP8 pool takes the gather path,
+        // which dequantizes (issue #3666).
+        if self.is_fp8() {
+            return Ok(None);
         }
 
         // The fused kernel reads one contiguous pool buffer per side. With
@@ -2565,10 +2617,12 @@ impl PagedBlockPool {
         }
 
         let n_states = states.len() as i32;
-        let rows_arr = ffi::from_slice_i32(&rows, &[rows.len() as i32]);
-        let off_arr = ffi::from_slice_i32(&row_offsets, &[n_states + 1]);
-        let ls_arr = ffi::from_slice_i32(&logical_starts, &[n_states]);
-        let vl_arr = ffi::from_slice_i32(&visible_lens, &[n_states]);
+        // Views of the persistent step-input buffer inside a CUDA decode step
+        // (issue #3667), host-built arrays everywhere else.
+        let rows_arr = crate::step_inputs::stage_i32_tail(&rows, &[rows.len() as i32]);
+        let off_arr = crate::step_inputs::stage_i32(&row_offsets, &[n_states + 1]);
+        let ls_arr = crate::step_inputs::stage_i32(&logical_starts, &[n_states]);
+        let vl_arr = crate::step_inputs::stage_i32(&visible_lens, &[n_states]);
 
         // The kernel reads Q and writes its output in f32 deterministically (it
         // never re-specialises by dtype). Cast Q in and the result back to Q's
