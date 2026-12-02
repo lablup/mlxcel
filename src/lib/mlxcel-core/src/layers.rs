@@ -2600,6 +2600,38 @@ pub fn infer_quantization_mode(has_biases: bool, group_size: i32, bits: i32) -> 
     }
 }
 
+/// The `(mode, group_size, bits)` a bias-free block-float plane's shapes
+/// describe, or `None` when the scales are not the byte plane block-float
+/// stores (affine scales are floating point).
+///
+/// MLX packs `bits * in / 32` words per row and stores `in / group_size`
+/// scales, so `words / groups = bits * group_size / 32` is 2 for NVFP4 (4-bit,
+/// group 16), 4 for MXFP4 (4-bit, group 32) and 8 for MXFP8 (8-bit, group 32).
+/// Those three are the only bias-free modes MLX runs, and each has a distinct
+/// ratio, so the ratio alone identifies the layer. This is the same rule
+/// `SwitchLinear` applies to expert planes, lifted so a dense projection in a
+/// mixed-precision export keeps its own algorithm instead of being read at the
+/// model's single declared `group_size` / `bits`.
+fn infer_plane_block_float_layout(
+    weight: &MlxArray,
+    scales: &MlxArray,
+) -> Option<(&'static str, i32, i32)> {
+    if ffi::array_dtype(scales) != crate::dtype::UINT8 {
+        return None;
+    }
+    let words = *ffi::array_shape(weight).last()?;
+    let groups = *ffi::array_shape(scales).last()?;
+    if words < 1 || groups < 1 || words % groups != 0 {
+        return None;
+    }
+    match words / groups {
+        2 => Some(("nvfp4", 16, 4)),
+        4 => Some(("mxfp4", 32, 4)),
+        8 => Some(("mxfp8", 32, 8)),
+        _ => None,
+    }
+}
+
 /// [`infer_quantization_mode`] for a plane whose tensors are in `weights`.
 ///
 /// A block-float mode is tied to its block: MXFP4 packs 32 elements under one
@@ -3060,6 +3092,31 @@ impl UnifiedLinear {
         // this affine default) load non-affine weights correctly instead of
         // aborting in quantized_matmul ("Biases must be provided for affine").
         let has_biases = weights.get(&format!("{}.biases", prefix)).is_some();
+        // A bias-free plane's block-float layout is fully determined by its
+        // packed-width / scale-group ratio, independent of the caller's
+        // `group_size` / `bits`. That matters for a mixed-precision export,
+        // which declares one pair for the whole model while its layers carry
+        // NVFP4 (ratio 2), MXFP4 (4) and MXFP8 (8) side by side: trusting the
+        // declared pair reads an MXFP8 plane as NVFP4 at a group size MLX
+        // cannot run. The same inference `SwitchLinear` already applies keeps
+        // each layer on its own algorithm, which is what issue #3201 needs for
+        // the FP8 half of a ModelOpt `MIXED_PRECISION` checkpoint.
+        if !has_biases
+            && let (Some(weight), Some(scales)) = (
+                weights.get(&format!("{}.weight", prefix)),
+                weights.get(&format!("{}.scales", prefix)),
+            )
+            && let Some((mode, inferred_group_size, inferred_bits)) =
+                infer_plane_block_float_layout(weight, scales)
+        {
+            return Self::from_weights_with_mode(
+                weights,
+                prefix,
+                inferred_group_size,
+                inferred_bits,
+                mode,
+            );
+        }
         let mode = infer_plane_quantization_mode(weights, prefix, has_biases, group_size, bits);
         Self::from_weights_with_mode(weights, prefix, group_size, bits, mode)
     }
@@ -8558,6 +8615,27 @@ mod tests {
         assert_eq!(infer_quantization_mode(false, 16, 4), "nvfp4");
         assert_eq!(infer_quantization_mode(false, 64, 4), "mxfp4");
         assert_eq!(infer_quantization_mode(false, 32, 4), "mxfp4");
+    }
+
+    #[test]
+    fn bias_free_plane_layout_is_read_from_the_shape_ratio() {
+        // The shape ratio `packed_words / scale_groups` is
+        // `bits * group_size / 32`, and MLX's three bias-free modes each have
+        // a distinct ratio. A mixed-precision export declares one pair for the
+        // whole model, so this ratio is the only per-plane source of truth.
+        let plane = |words: i32, groups: i32, scale_dtype: i32| {
+            let weight = ffi::zeros(&[8, words], crate::dtype::UINT32);
+            let scales = ffi::zeros(&[8, groups], scale_dtype);
+            infer_plane_block_float_layout(&weight, &scales)
+        };
+        // Input width 256: NVFP4 words 32 / groups 16, MXFP4 32 / 8, MXFP8 64 / 8.
+        assert_eq!(plane(32, 16, crate::dtype::UINT8), Some(("nvfp4", 16, 4)));
+        assert_eq!(plane(32, 8, crate::dtype::UINT8), Some(("mxfp4", 32, 4)));
+        assert_eq!(plane(64, 8, crate::dtype::UINT8), Some(("mxfp8", 32, 8)));
+        // Affine scales are floating point, and a ratio no runnable mode has is
+        // left to the declared pair.
+        assert_eq!(plane(64, 8, crate::dtype::FLOAT16), None);
+        assert_eq!(plane(64, 4, crate::dtype::UINT8), None);
     }
 
     #[test]
