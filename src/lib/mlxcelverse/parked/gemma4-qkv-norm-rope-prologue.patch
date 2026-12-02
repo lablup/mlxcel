@@ -1,0 +1,680 @@
+diff --git a/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.h b/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.h
+index 7950adfe..a7ef5d98 100644
+--- a/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.h
++++ b/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.h
+@@ -2940,6 +2940,22 @@ bool gemma_norm_add_scale(
+     const MlxArray& scale,
+     std::unique_ptr<MlxArray>& out);
+ bool gemma_norm_fused_available();
++bool gemma_qkv_norm_rope(
++    const MlxArray& q,
++    const MlxArray& k,
++    const MlxArray& v,
++    const MlxArray& wq,
++    float eps_q,
++    const MlxArray& wk,
++    float eps_k,
++    float eps_v,
++    const MlxArray* freqs,
++    float rope_base,
++    int32_t head_dim,
++    int32_t offset,
++    std::unique_ptr<MlxArray>& q_out,
++    std::unique_ptr<MlxArray>& k_out,
++    std::unique_ptr<MlxArray>& v_out);
+ 
+ // Fused q/k RoPE + KV-append-layout kernel launcher (issue #905).
+ //
+diff --git a/src/lib/mlxcel-core/cpp/mlx_cxx_ext.cpp b/src/lib/mlxcel-core/cpp/mlx_cxx_ext.cpp
+index 6196d77f..41d9011a 100644
+--- a/src/lib/mlxcel-core/cpp/mlx_cxx_ext.cpp
++++ b/src/lib/mlxcel-core/cpp/mlx_cxx_ext.cpp
+@@ -403,6 +403,34 @@ bool gemma_norm_fused_available() {
+     return mlxcel::turbo::gemma_norm_fused_available();
+ }
+ 
++bool gemma_qkv_norm_rope(
++    const MlxArray& q,
++    const MlxArray& k,
++    const MlxArray& v,
++    const MlxArray& wq,
++    float eps_q,
++    const MlxArray& wk,
++    float eps_k,
++    float eps_v,
++    const MlxArray* freqs,
++    float rope_base,
++    int32_t head_dim,
++    int32_t offset,
++    std::unique_ptr<MlxArray>& q_out,
++    std::unique_ptr<MlxArray>& k_out,
++    std::unique_ptr<MlxArray>& v_out) {
++    auto outs = mlxcel::turbo::gemma_qkv_norm_rope(
++        q.inner, k.inner, v.inner, wq.inner, eps_q, wk.inner, eps_k, eps_v,
++        freqs != nullptr ? &freqs->inner : nullptr, rope_base, head_dim, offset);
++    if (outs.size() != 3) {
++        return false;
++    }
++    q_out = std::make_unique<MlxArray>(std::move(outs[0]));
++    k_out = std::make_unique<MlxArray>(std::move(outs[1]));
++    v_out = std::make_unique<MlxArray>(std::move(outs[2]));
++    return true;
++}
++
+ // Fused q/k RoPE + KV-append-layout kernel launcher (issue #905).
+ // Implementation in `src/lib/mlxcelverse/kernels/fused_rope_append.cpp`.
+ void fused_rope_qk_append(
+diff --git a/src/lib/mlxcel-core/src/gemma_norm_tests.rs b/src/lib/mlxcel-core/src/gemma_norm_tests.rs
+index 45da8acd..7c7a47d3 100644
+--- a/src/lib/mlxcel-core/src/gemma_norm_tests.rs
++++ b/src/lib/mlxcel-core/src/gemma_norm_tests.rs
+@@ -19,7 +19,7 @@
+ //! and a bf16-sized deviation on the rest.
+ 
+ use super::*;
+-use crate::layers::{RMSNorm, gemma_norm_add_norm, gemma_norm_add_scale};
++use crate::layers::{RMSNorm, gemma_norm_add_norm, gemma_norm_add_scale, gemma_qkv_norm_rope};
+ 
+ fn cuda_or_skip() -> Option<crate::streams::DefaultDeviceLock> {
+     let lock = crate::streams::lock_default_device();
+@@ -141,3 +141,85 @@ fn gemma_norm_fusion_declines_rows_wider_than_8192() {
+     let n = norm(43, 16384, dtype::BFLOAT16, 1e-6);
+     assert!(gemma_norm_add_norm(&h, &x, &n, &n).is_none());
+ }
++
++/// The separate ops `gemma_qkv_norm_rope` replaces, as Gemma 4 decode runs
++/// them: reshape, norm, transpose, RoPE for q and k; reshape, unweighted norm,
++/// transpose for v.
++fn unfused_head(
++    x: &MlxArray,
++    heads: i32,
++    d: i32,
++    norm: Option<&RMSNorm>,
++    freqs: Option<&MlxArray>,
++    base: f32,
++    offset: i32,
++) -> UniquePtr<MlxArray> {
++    let r = reshape(x, &[1, 1, heads, d]);
++    let n = match norm {
++        Some(n) => n.forward(&r),
++        None => fast_rms_norm_no_weight(&r, 1e-6),
++    };
++    let t = transpose_axes(&n, &[0, 2, 1, 3]);
++    match (norm, freqs) {
++        (None, _) => t,
++        (Some(_), Some(f)) => fast_rope_with_freqs(&t, d, false, 1.0, offset, f),
++        (Some(_), None) => fast_rope(&t, d, false, base, 1.0, offset),
++    }
++}
++
++#[test]
++fn gemma_qkv_norm_rope_matches_the_unfused_ops() {
++    let Some(_lock) = cuda_or_skip() else { return };
++    // Gemma 4 31B: sliding layers (D 256, 32 q / 16 kv heads, base 1e4) and
++    // full layers (D 512, 32 q / 4 kv heads, proportional frequencies with an
++    // `inf` tail past a quarter of the head).
++    for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
++        for &(d, hq, hkv, proportional) in &[(256, 32, 16, false), (512, 32, 4, true)] {
++            for &offset in &[0, 7, 1500, 30000] {
++                let q = random(51, &[1, 1, hq * d], dt, 0.0, 2.0);
++                let k = random(52, &[1, 1, hkv * d], dt, 0.0, 2.0);
++                let v = random(53, &[1, 1, hkv * d], dt, 0.0, 2.0);
++                let qn = norm(54, d, dt, 1e-6);
++                let kn = norm(55, d, dt, 1e-6);
++                let freqs = proportional.then(|| {
++                    let half = d / 2;
++                    let rotated = half / 4;
++                    let vals: Vec<f32> = (0..half)
++                        .map(|i| {
++                            if i < rotated {
++                                1e6f32.powf(2.0 * i as f32 / d as f32)
++                            } else {
++                                f32::INFINITY
++                            }
++                        })
++                        .collect();
++                    let f = from_slice_f32(&vals, &[half]);
++                    eval(&f);
++                    f
++                });
++                let f = freqs.as_deref();
++                let (gq, gk, gv) =
++                    gemma_qkv_norm_rope(&q, &k, &v, &qn, &kn, 1e-6, f, 10000.0, d, offset)
++                        .expect("eligible inputs run fused");
++                let label = format!("dtype {dt} D {d} offset {offset}");
++                assert_matches(
++                    &format!("{label} q"),
++                    &gq,
++                    &unfused_head(&q, hq, d, Some(&qn), f, 10000.0, offset),
++                );
++                assert_matches(
++                    &format!("{label} k"),
++                    &gk,
++                    &unfused_head(&k, hkv, d, Some(&kn), f, 10000.0, offset),
++                );
++                assert_matches(
++                    &format!("{label} v"),
++                    &gv,
++                    &unfused_head(&v, hkv, d, None, None, 0.0, offset),
++                );
++                assert_eq!(array_shape(&gq), vec![1, hq, 1, d]);
++                assert_eq!(array_shape(&gv), vec![1, hkv, 1, d]);
++            }
++        }
++    }
++}
+diff --git a/src/lib/mlxcel-core/src/layers.rs b/src/lib/mlxcel-core/src/layers.rs
+index 6ae4919b..38bf428e 100644
+--- a/src/lib/mlxcel-core/src/layers.rs
++++ b/src/lib/mlxcel-core/src/layers.rs
+@@ -1504,6 +1504,82 @@ pub fn gemma_norm_add_scale(
+     }
+ }
+ 
++/// Output of [`gemma_qkv_norm_rope`]: queries, keys and values in `[1, H, 1, D]`.
++pub type GemmaQkv = (
++    UniquePtr<MlxArray>,
++    UniquePtr<MlxArray>,
++    UniquePtr<MlxArray>,
++);
++
++/// The Gemma 4 single-token attention prologue in one CUDA kernel:
++/// `rope(q_norm(q))`, `rope(k_norm(k))` and `v_norm(v)` (unweighted), each
++/// reshaped from `[1, 1, H * D]` to `[1, H, 1, D]`. RoPE rotates the whole head
++/// at `offset`, from `freqs` when given (proportional RoPE) or from
++/// `rope_base`. `None` when the kernel cannot run or the inputs are not
++/// eligible; the caller then runs the separate ops. `MLXCEL_GEMMA_FUSED_NORMS=0`
++/// turns it off along with the sandwich norms.
++///
++/// Used by: Gemma 4 (`Attention::forward_mtp`)
++#[allow(clippy::too_many_arguments)]
++pub fn gemma_qkv_norm_rope(
++    q: &MlxArray,
++    k: &MlxArray,
++    v: &MlxArray,
++    q_norm: &RMSNorm,
++    k_norm: &RMSNorm,
++    v_eps: f32,
++    freqs: Option<&MlxArray>,
++    rope_base: f32,
++    head_dim: i32,
++    offset: i32,
++) -> Option<GemmaQkv> {
++    static QKV_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let qkv_on = *QKV_ON.get_or_init(|| {
++        !matches!(
++            std::env::var("MLXCEL_GEMMA_FUSED_QKV")
++                .ok()
++                .map(|v| v.trim().to_ascii_lowercase())
++                .as_deref(),
++            Some("0" | "false" | "off" | "no")
++        )
++    });
++    if !qkv_on
++        || q_norm.keep_input_dtype
++        || k_norm.keep_input_dtype
++        || !gemma_fused_norms_available()
++    {
++        return None;
++    }
++    let mut q_out = UniquePtr::null();
++    let mut k_out = UniquePtr::null();
++    let mut v_out = UniquePtr::null();
++    let freqs_ptr = freqs.map_or(std::ptr::null(), |f| f as *const MlxArray);
++    // SAFETY: `freqs_ptr` is null or borrows `freqs`, which outlives the call.
++    let ran = unsafe {
++        ffi::gemma_qkv_norm_rope(
++            q,
++            k,
++            v,
++            &q_norm.weight,
++            q_norm.eps,
++            &k_norm.weight,
++            k_norm.eps,
++            v_eps,
++            freqs_ptr,
++            rope_base,
++            head_dim,
++            offset,
++            &mut q_out,
++            &mut k_out,
++            &mut v_out,
++        )
++    };
++    match ran {
++        Ok(true) => Some((q_out, k_out, v_out)),
++        _ => None,
++    }
++}
++
+ /// Whether the fused RoPE + append kernel can run now. Same split between a
+ /// cached port check and a per-call device check as
+ /// [`fused_add_rms_norm_backend_available`].
+diff --git a/src/lib/mlxcel-core/src/lib.rs b/src/lib/mlxcel-core/src/lib.rs
+index 39f3322a..1e38efb7 100644
+--- a/src/lib/mlxcel-core/src/lib.rs
++++ b/src/lib/mlxcel-core/src/lib.rs
+@@ -2001,6 +2001,30 @@ mod ffi {
+         /// Whether the fused Gemma sandwich-norm kernels can run.
+         fn gemma_norm_fused_available() -> bool;
+ 
++        /// Gemma 4 single-token attention prologue, CUDA only
++        /// (`gemma_norm.cpp`): per-head RMSNorm and RoPE for q and k, the
++        /// unweighted RMSNorm for v, outputs in `[1, H, 1, D]`. `freqs` may be
++        /// null (base RoPE over the whole head). Returns false when the
++        /// inputs are not eligible.
++        #[allow(clippy::too_many_arguments)]
++        unsafe fn gemma_qkv_norm_rope(
++            q: &MlxArray,
++            k: &MlxArray,
++            v: &MlxArray,
++            wq: &MlxArray,
++            eps_q: f32,
++            wk: &MlxArray,
++            eps_k: f32,
++            eps_v: f32,
++            freqs: *const MlxArray,
++            rope_base: f32,
++            head_dim: i32,
++            offset: i32,
++            q_out: &mut UniquePtr<MlxArray>,
++            k_out: &mut UniquePtr<MlxArray>,
++            v_out: &mut UniquePtr<MlxArray>,
++        ) -> Result<bool>;
++
+         /// Fused q/k RoPE + KV-append-layout kernel (issue #905).
+         ///
+         /// Takes the whole row-contiguous fused-QKV projection output
+diff --git a/src/lib/mlxcelverse/kernels/gemma_norm.cpp b/src/lib/mlxcelverse/kernels/gemma_norm.cpp
+index 5dc87309..a85dd10b 100644
+--- a/src/lib/mlxcelverse/kernels/gemma_norm.cpp
++++ b/src/lib/mlxcelverse/kernels/gemma_norm.cpp
+@@ -42,10 +42,13 @@
+ 
+ #include <mlx/fast.h>
+ #include <mlx/ops.h>
++#include <mlx/transforms.h>
+ 
+ #include <mlx/backend/cuda/cuda.h>
+ 
+ #include <algorithm>
++#include <cmath>
++#include <cstring>
+ #include <cstdint>
+ #include <mutex>
+ #include <optional>
+@@ -261,6 +264,123 @@ bool eligible(
+     return true;
+ }
+ 
++// Gemma 4 decode attention prologue for one token: per-head RMSNorm of q and k
++// with their weights, RoPE on both, and the unweighted RMSNorm of v, writing
++// q, k and v straight into the `[1, H, 1, D]` layout attention reads. Unfused
++// that is three `rms_norm_small`, two RoPE kernels and the copies between the
++// `[1, 1, H, D]` and `[1, H, 1, D]` views per layer.
++//
++// One block per head (q heads, then k heads, then v heads), `D / NR` lanes of
++// one 16-byte vector each. The arithmetic is MLX's: `rms_norm_small` rounds the
++// normalized value to `T` before the weight multiply, and RoPE reads that
++// rounded row, computes `inv_freq` as `exp2(-d * log2(base))` or
++// `1 / freqs[i]` in double, and rotates pairs `(i, i + D/2)` in fp32.
++constexpr const char* GEMMA_QKV_NORM_ROPE_BODY = R"(
++    constexpr int NR = 16 / (int)sizeof(T);
++    constexpr uint32_t D = (uint32_t)Dim;
++    constexpr uint32_t lanes = D / (uint32_t)NR;
++    constexpr uint32_t half = D / 2u;
++    const uint32_t lid = threadIdx.x;
++    const uint32_t lane = lid % 32u;
++    const uint32_t sg = lid / 32u;
++    __shared__ float red[32];
++    __shared__ T row[Dim];
++
++    uint32_t h = blockIdx.x;
++    int role;
++    const T* src;
++    T* dst;
++    const T* w = nullptr;
++    float e;
++    if (h < (uint32_t)Hq) {
++        role = 0; src = q + h * D; dst = q_out + h * D; w = wq; e = __int_as_float(EpsQBits);
++    } else if (h < (uint32_t)(Hq + Hkv)) {
++        h -= Hq;
++        role = 1; src = k + h * D; dst = k_out + h * D; w = wk; e = __int_as_float(EpsKBits);
++    } else {
++        h -= Hq + Hkv;
++        role = 2; src = v + h * D; dst = v_out + h * D; e = __int_as_float(EpsVBits);
++    }
++
++    auto xv = load_vector<NR>(src, lid, D, T(0));
++    AlignedVector<T, NR> wv;
++    if (role < 2) {
++        wv = load_vector<NR>(w, lid, D, T(0));
++    }
++    float acc = 0.0f;
++    #pragma unroll
++    for (int j = 0; j < NR; j++) {
++        const float t = (float)xv[j];
++        acc += t * t;
++    }
++    #pragma unroll
++    for (int o = 16; o > 0; o /= 2) {
++        acc += __shfl_xor_sync(0xffffffffu, acc, o);
++    }
++    if (lanes > 32u) {
++        if (lane == 0) {
++            red[sg] = acc;
++        }
++        __syncthreads();
++        acc = 0.0f;
++        #pragma unroll
++        for (uint32_t i = 0; i < lanes / 32u; i++) {
++            acc += red[i];
++        }
++    }
++    const float n = rsqrtf(acc / (float)D + e);
++
++    AlignedVector<T, NR> o;
++    #pragma unroll
++    for (int j = 0; j < NR; j++) {
++        const T y = (T)((float)xv[j] * n);
++        o[j] = role < 2 ? (T)((float)wv[j] * (float)y) : y;
++    }
++    if (role == 2) {
++        store_vector<NR>(dst, lid, o, D);
++        return;
++    }
++    #pragma unroll
++    for (int j = 0; j < NR; j++) {
++        row[lid * NR + j] = o[j];
++    }
++    __syncthreads();
++
++    const float L = 1.0f * (float)pos[0];
++    #pragma unroll
++    for (int j = 0; j < NR; j++) {
++        const uint32_t idx = lid * (uint32_t)NR + (uint32_t)j;
++        const uint32_t p = idx < half ? idx : idx - half;
++        float inv_freq;
++        if (UseFreqs) {
++            inv_freq = 1.0 / freqs[p];
++        } else {
++            const float d = (float)p / (float)half;
++            inv_freq = exp2f(-d * __int_as_float(Log2BaseBits));
++        }
++        const float theta = L * inv_freq;
++        const float c = cosf(theta);
++        const float s = sinf(theta);
++        const float x1 = (float)row[p];
++        const float x2 = (float)row[p + half];
++        const float r = idx < half ? x1 * c - x2 * s : x1 * s + x2 * c;
++        o[j] = (T)r;
++    }
++    store_vector<NR>(dst, lid, o, D);
++)";
++
++mlx::core::fast::CustomKernelFunction& qkv_norm_rope_kernel() {
++    static KernelHolder holder;
++    std::call_once(holder.flag, [] {
++        holder.kernel = mlx::core::fast::cuda_kernel(
++            "mlxcel_gemma_qkv_norm_rope",
++            {"q", "k", "v", "wq", "wk", "freqs", "pos"},
++            {"q_out", "k_out", "v_out"},
++            GEMMA_QKV_NORM_ROPE_BODY);
++    });
++    return *holder.kernel;
++}
++
+ } // namespace
+ 
+ bool gemma_norm_fused_available() {
+@@ -345,4 +465,105 @@ std::vector<mlx::core::array> gemma_norm_add_scale(
+         {});
+ }
+ 
++namespace {
++
++// The position as a one-element device array, shared by every layer of a step.
++// A decode step asks for the same offset from all its layers, and a host array
++// per layer per step measured a tail of 300 to 400 us launches inside the CUDA
++// graph (the GPU reading a page the CPU just wrote). Keeping the last offset's
++// array per thread makes that one new array per step, and the reference held
++// here keeps MLX from donating its buffer to an output.
++mlx::core::array position_array(int offset) {
++    thread_local std::optional<std::pair<int, mlx::core::array>> last;
++    if (!last || last->first != offset) {
++        last.emplace(offset, mlx::core::array({offset}));
++    }
++    return last->second;
++}
++
++} // namespace
++
++std::vector<mlx::core::array> gemma_qkv_norm_rope(
++    const mlx::core::array& q,
++    const mlx::core::array& k,
++    const mlx::core::array& v,
++    const mlx::core::array& wq,
++    float eps_q,
++    const mlx::core::array& wk,
++    float eps_k,
++    float eps_v,
++    const mlx::core::array* freqs,
++    float rope_base,
++    int head_dim,
++    int offset) {
++    using mlx::core::fast::TemplateArg;
++    if (!gemma_norm_fused_available()) {
++        return {};
++    }
++    const auto t = q.dtype();
++    if ((t != mlx::core::bfloat16 && t != mlx::core::float16) || k.dtype() != t ||
++        v.dtype() != t || wq.dtype() != t || wk.dtype() != t) {
++        return {};
++    }
++    if (head_dim <= 0 || head_dim % 16 != 0 || head_dim > 2048 || wq.ndim() != 1 ||
++        wk.ndim() != 1 || wq.shape(0) != head_dim || wk.shape(0) != head_dim) {
++        return {};
++    }
++    // One token: q is [1, 1, Hq * D], k and v are [1, 1, Hkv * D].
++    auto one_token = [&](const mlx::core::array& a) {
++        return a.ndim() == 3 && a.shape(0) == 1 && a.shape(1) == 1 &&
++            a.shape(2) % head_dim == 0;
++    };
++    if (!one_token(q) || !one_token(k) || !one_token(v) || k.shape(2) != v.shape(2)) {
++        return {};
++    }
++    if (freqs != nullptr &&
++        (freqs->dtype() != mlx::core::float32 || freqs->size() != head_dim / 2)) {
++        return {};
++    }
++    const int hq = q.shape(2) / head_dim;
++    const int hkv = k.shape(2) / head_dim;
++    const int lanes = head_dim / 8;
++    // The sliding layers have no frequency table; one resident placeholder
++    // stands in rather than a new host array per call.
++    static const mlx::core::array placeholder = [] {
++        auto a = mlx::core::array({1.0f});
++        mlx::core::eval(a);
++        return a;
++    }();
++    const auto freqs_arr = freqs != nullptr ? *freqs : placeholder;
++    // MLX hands its RoPE kernel `std::log2(base)` computed in float. The
++    // constants ride in the template args as bit patterns: a host array per
++    // call per layer measured a long tail of 250 to 900 us launches.
++    const float log2base = std::log2(rope_base);
++    auto bits = [](float f) {
++        int i;
++        std::memcpy(&i, &f, sizeof(i));
++        return i;
++    };
++    std::vector<std::pair<std::string, TemplateArg>> template_args = {
++        // q, k, v, wq and wk share `T` (checked above); freqs is f32.
++        {"T", t},
++        {"TF", freqs_arr.dtype()},
++        {"Dim", head_dim},
++        {"Hq", hq},
++        {"Hkv", hkv},
++        {"UseFreqs", freqs != nullptr},
++        {"EpsQBits", bits(eps_q)},
++        {"EpsKBits", bits(eps_k)},
++        {"EpsVBits", bits(eps_v)},
++        {"Log2BaseBits", bits(log2base)},
++    };
++    return qkv_norm_rope_kernel()(
++        {q, k, v, wq, wk, freqs_arr, position_array(offset)},
++        {{1, hq, 1, head_dim}, {1, hkv, 1, head_dim}, {1, hkv, 1, head_dim}},
++        {t, t, t},
++        std::make_tuple(lanes * (hq + 2 * hkv), 1, 1),
++        std::make_tuple(lanes, 1, 1),
++        template_args,
++        std::nullopt,
++        false,
++        {});
++}
++
+ } // namespace mlxcel::turbo
+diff --git a/src/lib/mlxcelverse/kernels/gemma_norm.h b/src/lib/mlxcelverse/kernels/gemma_norm.h
+index cc686e60..852b76c8 100644
+--- a/src/lib/mlxcelverse/kernels/gemma_norm.h
++++ b/src/lib/mlxcelverse/kernels/gemma_norm.h
+@@ -47,4 +47,23 @@ std::vector<mlx::core::array> gemma_norm_add_scale(
+     float eps,
+     const mlx::core::array& scale);
+ 
++// Gemma 4 single-token attention prologue: q and k get per-head RMSNorm with
++// their weights and RoPE at `offset` (`freqs` when non-null, else
++// `rope_base`, rotating the whole head), v gets the unweighted RMSNorm.
++// Inputs are `[1, 1, H * head_dim]`; returns {q, k, v} as `[1, H, 1,
++// head_dim]`, or an empty vector when the inputs are not eligible.
++std::vector<mlx::core::array> gemma_qkv_norm_rope(
++    const mlx::core::array& q,
++    const mlx::core::array& k,
++    const mlx::core::array& v,
++    const mlx::core::array& wq,
++    float eps_q,
++    const mlx::core::array& wk,
++    float eps_k,
++    float eps_v,
++    const mlx::core::array* freqs,
++    float rope_base,
++    int head_dim,
++    int offset);
++
+ } // namespace mlxcel::turbo
+diff --git a/src/models/gemma4.rs b/src/models/gemma4.rs
+index f19f0e05..4ba4982a 100644
+--- a/src/models/gemma4.rs
++++ b/src/models/gemma4.rs
+@@ -2387,7 +2387,29 @@ impl Attention {
+             && l > 1
+             && tree_positions.is_none()
+             && rope_offsets.is_none();
+-        let queries = if row_rope {
++        // Single-token decode on CUDA: q/k norms, RoPE and the v norm in one
++        // kernel that writes the attention layout directly
++        // (`gemma_qkv_norm_rope`). Every other shape keeps the paths below.
++        let mut fused_kv = None;
++        let fused_queries = self
++            .fused_decode_qkv(
++                x,
++                &q_proj_out,
++                b,
++                l,
++                offset,
++                mtp_verify,
++                row_rope,
++                tree_positions,
++                rope_offsets,
++            )
++            .map(|(q, k, v)| {
++                fused_kv = Some((k, v));
++                q
++            });
++        let queries = if let Some(q) = fused_queries {
++            q
++        } else if row_rope {
+             self.head_rows_like_decode(&q_proj_out, &self.q_norm, self.n_heads, offset)
+         } else if let Some(positions) = tree_positions {
+             // Draft-tree verify: each node rotates at its own depth. Runs of
+@@ -2470,8 +2492,12 @@ impl Attention {
+             return (self.project_output(&attn_out, b, l), None);
+         }
+ 
+-        let (new_keys, new_values) =
+-            self.project_kv_tensors(x, b, l, offset, rope_offsets, tree_positions, row_rope);
++        let (new_keys, new_values) = match fused_kv {
++            Some(kv) => kv,
++            None => {
++                self.project_kv_tensors(x, b, l, offset, rope_offsets, tree_positions, row_rope)
++            }
++        };
+         if l == 1
+             && mask.is_none()
+             && !mtp_verify
+@@ -2560,6 +2586,66 @@ impl Attention {
+         }
+     }
+ 
++    /// The fused single-token prologue for [`Self::forward_mtp`]: q and k
++    /// norm + RoPE and the v norm in one CUDA kernel. `None` unless this is a
++    /// plain `[1, 1, hidden]` decode step of a layer with separate q/k/v
++    /// projections whose RoPE covers the whole head, or when the kernel
++    /// declines; the caller then runs the separate ops.
++    #[allow(clippy::too_many_arguments)]
++    fn fused_decode_qkv(
++        &self,
++        x: &MlxArray,
++        q_proj_out: &MlxArray,
++        b: i32,
++        l: i32,
++        offset: i32,
++        mtp_verify: bool,
++        row_rope: bool,
++        tree_positions: Option<&[i32]>,
++        rope_offsets: Option<&[i32]>,
++    ) -> Option<mlxcel_core::layers::GemmaQkv> {
++        if b != 1
++            || l != 1
++            || mtp_verify
++            || row_rope
++            || tree_positions.is_some()
++            || rope_offsets.is_some()
++        {
++            return None;
++        }
++        let AttentionProjection::Separate { k_proj, v_proj, .. } = &self.projection else {
++            return None;
++        };
++        let k_norm = self.k_norm.as_ref()?;
++        let freqs = match &self.proportional_rope_freqs {
++            // `compiled_q_path_proportional` rotates the whole head with the
++            // frequency table, which has an `inf` tail past the rotated dims.
++            Some(freqs) if self.proportional_partial_rotary_factor > 0.0 => Some(freqs.as_ref()?),
++            Some(_) => return None,
++            None if self.rope_dims == self.head_dim => None,
++            None => return None,
++        };
++        let raw_keys = k_proj.forward(x);
++        let raw_values = if self.use_k_eq_v {
++            None
++        } else {
++            Some(v_proj.as_ref()?.forward(x))
++        };
++        let values = raw_values.as_ref().unwrap_or(&raw_keys);
++        mlxcel_core::layers::gemma_qkv_norm_rope(
++            q_proj_out,
++            &raw_keys,
++            values,
++            &self.q_norm,
++            k_norm,
++            self.v_norm.eps,
++            freqs,
++            self.rope_theta,
++            self.head_dim,
++            offset,
++        )
++    }
++
+     fn project_output(&self, attn_out: &MlxArray, b: i32, l: i32) -> UniquePtr<MlxArray> {
+         let attn_out = mlxcel_core::transpose_axes(attn_out, &[0, 2, 1, 3]);
+         let attn_out = mlxcel_core::reshape(&attn_out, &[b, l, self.n_heads * self.head_dim]);

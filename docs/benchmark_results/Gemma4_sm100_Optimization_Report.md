@@ -322,7 +322,7 @@ Three differences carry the gap. The MLP runs as W4A4 on the tensor cores' FP4 p
 
 Exact kernel durations with graphs off (82 tokens) put mlxcel's decode token at: bf16 attention GEMV 3.87 ms, NVFP4 MLP GEMV 4.61 ms, RMSNorm 3.43 ms. The RMSNorm share is the surprise: `rms_norm_small` over one 5376-wide row takes 6.6 us in the model against 1.75 us in a warm-L2 microbenchmark; the norm weight and the input come from L2 or HBM cold after a 65 MB GEMV, and the kernel's two dependent load rounds each pay that latency (a 10 KB cold read adds 2.7 us in isolation). Keeping the weights in managed or device memory makes no difference (7.55 against 7.59 us).
 
-W4A4 decode was tried behind `MLXCEL_NVFP4_W4A4_DECODE=1` (not merged): one kernel computes the tensor amax, the FP4 codes, the tiled block scales and alpha (5.6 us, replacing five kernels that took 14 us), the tiled weight scales are swizzled once and cached, and cuBLASLt runs the block-scaled GEMM (gate/up 15.1 us, down 15.8 + 5.2 us split-K reduce). Kernel time per layer drops from 76.9 to 68.0 us and decode with graphs off rises from 63.8 to 66.1 tok/s, but with graphs on it falls from 83.1 to 73.1 tok/s: each cuBLASLt call is stream-captured into a child graph on every step. The weight-scale cache does not move W4A4 prefill (pp512 10214 against 10434 tok/s, pp2048 11297 against 11252). The patch is kept out of tree; the W4A4 MLP needs an in-house tcgen05 block-scaled kernel that is a plain graph node, not cuBLASLt.
+W4A4 decode was tried behind `MLXCEL_NVFP4_W4A4_DECODE=1` (not merged): one kernel computes the tensor amax, the FP4 codes, the tiled block scales and alpha (5.6 us, replacing five kernels that took 14 us), the tiled weight scales are swizzled once and cached, and cuBLASLt runs the block-scaled GEMM (gate/up 15.1 us, down 15.8 + 5.2 us split-K reduce). Kernel time per layer drops from 76.9 to 68.0 us and decode with graphs off rises from 63.8 to 66.1 tok/s, but with graphs on it falls from 83.1 to 73.1 tok/s: each cuBLASLt call is stream-captured into a child graph on every step. The weight-scale cache does not move W4A4 prefill (pp512 10214 against 10434 tok/s, pp2048 11297 against 11252). The patch is kept in [`src/lib/mlxcelverse/parked/`](../../src/lib/mlxcelverse/parked/README.md); the W4A4 MLP needs an in-house tcgen05 block-scaled kernel that is a plain graph node, not cuBLASLt.
 
 ## Step 13: fuse the Gemma sandwich norms
 
@@ -357,7 +357,7 @@ After Step 13 the largest group of small kernels sat before attention: per layer
 | Graphs on, warmup 200 tokens | 88.4 | 88.4 |
 | Graphs on, pp64, warmup 20 | 92.0 | 90.8 |
 
-With graphs off the kernel replaced five launches with one (median 5.5 us against about 16 us for what it replaced) and decode rose 23%. With graphs on, the path that ships, it gained nothing in steady state, so it was parked (patch kept outside the tree) rather than merged.
+With graphs off the kernel replaced five launches with one (median 5.5 us against about 16 us for what it replaced) and decode rose 23%. With graphs on, the path that ships, it gained nothing in steady state, so it was parked in [`src/lib/mlxcelverse/parked/`](../../src/lib/mlxcelverse/parked/README.md) rather than merged.
 
 Two measurement lessons came out of it:
 
@@ -384,7 +384,7 @@ The deeper load matched split-K on the down projection without a workspace or a 
 | Deeper loads | 91.0, 91.2, 91.3 |
 | Deeper loads + gate/up stacked at load | 91.4, 91.4, 91.3 |
 
-Greedy text is unchanged. Stacking gate and up at load (the projections becoming views of one plane, one GEMV per decode step) was bit-identical and worth 37.6 against 44.2 us alone, but on top of the deeper loads it added 0.15 tok/s while raising the load-time peak from 38.6 to 40.4 GB, so it was parked outside the tree with the other patches.
+Greedy text is unchanged. Stacking gate and up at load (the projections becoming views of one plane, one GEMV per decode step) was bit-identical and worth 37.6 against 44.2 us alone, but on top of the deeper loads it added 0.15 tok/s while raising the load-time peak from 38.6 to 40.4 GB, so it was parked in [`src/lib/mlxcelverse/parked/`](../../src/lib/mlxcelverse/parked/README.md) with the other patches.
 
 ## Build times on this host
 

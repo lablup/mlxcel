@@ -14,6 +14,7 @@ src/lib/mlxcelverse/
     cuda/                 # CUDA backend and core overlays (mlx/backend/cuda/**, mlx/*.cpp)
     rocm/                 # ROCm backend and core overlays (CMakeLists.txt, mlx/**) + records
   kernels/                # mlxcel's own fused kernels, launchers, and port dispatch
+  parked/                 # Measured but unmerged patches, never built (see parked/README.md)
 ```
 
 ## Two kinds of code, two maintenance rules
