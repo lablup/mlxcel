@@ -36,6 +36,8 @@ uint64_t graph_launch_count();
 void default_graph_limits(int* max_ops, int* max_mb);
 uint64_t counted_input_elements(
     uint64_t data_size, uint64_t rows_read, uint64_t rows);
+// Defined in the allocator.cpp overlay (lablup/mlxcel#3667).
+void mlxcel_unified_alloc_stats(uint64_t* out);
 } // namespace mlx::core::cu
 #endif
 
@@ -516,6 +518,26 @@ bool cuda_graph_commit_stats(rust::Slice<uint64_t> out) {
         static_cast<uint64_t>(std::max(max_ops, 0)),
         static_cast<uint64_t>(std::max(max_mb, 0)),
     };
+    const size_t n = std::min(out.size(), sizeof(fields) / sizeof(fields[0]));
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = fields[i];
+    }
+    return true;
+#else
+    (void)out;
+    return false;
+#endif
+}
+
+// Unified (host-visible) buffer counters of the CUDA allocator overlay
+// (lablup/mlxcel#3667): requests, moves to unified memory, driver allocations.
+bool cuda_unified_alloc_stats(rust::Slice<uint64_t> out) {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    if (!mlx::core::cu::is_available()) {
+        return false;
+    }
+    uint64_t fields[3] = {0, 0, 0};
+    mlx::core::cu::mlxcel_unified_alloc_stats(fields);
     const size_t n = std::min(out.size(), sizeof(fields) / sizeof(fields[0]));
     for (size_t i = 0; i < n; ++i) {
         out[i] = fields[i];

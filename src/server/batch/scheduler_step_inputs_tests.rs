@@ -1,0 +1,247 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Allocation-free steady decode on a real checkpoint (issue #3667).
+//!
+//! Four concurrent requests decode on the scheduler's batched path, and
+//! [`mlxcel_core::memory::unified_alloc_count`] must not move across 50
+//! steady steps: every per-step input (token ids, RoPE offsets, page tables,
+//! KV write slots) comes from the persistent step-input buffers, so the step
+//! asks the CUDA allocator for no host-visible buffer. Before #3667 each of
+//! those was a host-built array and the count grew by dozens per step.
+//!
+//! `#[ignore]`: needs the GPU and a checkpoint. Run with
+//! `cargo test --profile test-fast --features cuda --lib scheduler_step_inputs -- --ignored --nocapture --test-threads=1`.
+//! The checkpoint comes from `MLXCEL_STEP_INPUTS_MODEL`, else
+//! `models/llama-3.2-1b-instruct-4bit`. A missing checkpoint or a non-CUDA
+//! backend is skipped with a message, and fails instead when
+//! `MLXCEL_REQUIRE_MODELS=1`.
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, mpsc};
+
+use super::*;
+use crate::server::config::{DecodeStorageBackend, PreemptionPolicy, ReasoningBudgetOverride};
+use crate::server::model_provider::GenerateEvent;
+use crate::server::state::BatchMetrics;
+use mlxcel_core::generate::SamplingConfig;
+
+const ROWS: usize = 4;
+const WARMUP_STEPS: usize = 40;
+const MEASURED_STEPS: usize = 50;
+const MAX_TOKENS: usize = WARMUP_STEPS + MEASURED_STEPS + 24;
+
+fn skip_or_fail(reason: &str) {
+    if std::env::var("MLXCEL_REQUIRE_MODELS").is_ok_and(|v| v != "0") {
+        panic!("MLXCEL_REQUIRE_MODELS is set: {reason}");
+    }
+    eprintln!("SKIPPED scheduler_step_inputs: {reason}");
+}
+
+fn checkpoint() -> Option<PathBuf> {
+    let path = std::env::var("MLXCEL_STEP_INPUTS_MODEL").map_or_else(
+        |_| PathBuf::from("models/llama-3.2-1b-instruct-4bit"),
+        PathBuf::from,
+    );
+    if path.join("config.json").exists() {
+        Some(path)
+    } else {
+        skip_or_fail(&format!(
+            "no checkpoint at {} (set MLXCEL_STEP_INPUTS_MODEL)",
+            path.display()
+        ));
+        None
+    }
+}
+
+fn options() -> ServerGenerateOptions {
+    ServerGenerateOptions {
+        diffusion: Default::default(),
+        n_indent: 0,
+        t_max_predict_ms: None,
+        reasoning_budget_message: None,
+        retention: Default::default(),
+        dry_breaker_strings: None,
+        logit_bias: Vec::new(),
+        logit_bias_texts: Vec::new(),
+        post_sampling_probs: false,
+        max_tokens: MAX_TOKENS,
+        sampling: SamplingConfig::greedy(),
+        stop_sequences: None,
+        ignore_eos: true,
+        priority: RequestPriority::Normal,
+        lora_scales: None,
+        logprobs: Default::default(),
+        reasoning_budget: ReasoningBudgetOverride::InheritServerDefault,
+        thinking_enter_block_on_start: false,
+        thinking_primed_close: None,
+        reasoning_control: None,
+        prompt_cache_ctx: None,
+        structured: None,
+        grammar: None,
+        image_soft_tokens: None,
+        video_num_frames: None,
+        video_min_frames: None,
+        pre_rendered_prompt_tokens: None,
+        admission_notification: None,
+        count_prompt_only: false,
+        model_reasoning_effort: None,
+    }
+}
+
+fn enqueue(sched: &mut BatchScheduler, prompt: &[i32]) -> mpsc::Receiver<GenerateEvent> {
+    let (tx, rx) = mpsc::channel();
+    sched.enqueue_request(
+        "prompt".to_string(),
+        Some(prompt.to_vec()),
+        options(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        tx,
+        Arc::new(AtomicBool::new(false)),
+        true,
+    );
+    rx
+}
+
+/// Run scheduler actions until `steps` decode ticks have run all [`ROWS`]
+/// rows, returning how many did. Prefills and smaller ticks on the way are
+/// executed and not counted.
+fn run_full_batch_steps(sched: &mut BatchScheduler, steps: usize) -> usize {
+    let mut done = 0;
+    for _ in 0..(steps * 8 + 64) {
+        if done == steps {
+            break;
+        }
+        match sched.decide_action() {
+            BatchSchedulerAction::Prefill(id) => {
+                sched.discard_lookahead();
+                sched.execute_prefill(id);
+            }
+            BatchSchedulerAction::Decode(ids) => {
+                let full = ids.len() == ROWS;
+                sched.execute_decode_step(&ids);
+                done += usize::from(full);
+            }
+            BatchSchedulerAction::Idle => break,
+            other => panic!("unexpected scheduler action {other:?}"),
+        }
+        sched.finalize_completed();
+    }
+    done
+}
+
+/// `filler_words` pads every prompt: a few words keep the batch below the
+/// fused paged read's token floor (the gather path), a few hundred put it
+/// above (the fused v2 launch).
+fn run(filler_words: usize, lookahead: bool) {
+    let Some(before_any) = mlxcel_core::memory::unified_alloc_stats() else {
+        skip_or_fail("the unified allocation counter exists on the CUDA backend only");
+        return;
+    };
+    let Some(path) = checkpoint() else {
+        return;
+    };
+    let _runtime = crate::initialize_runtime();
+    let (model, tokenizer) = crate::load_model(&path).expect("load checkpoint");
+    let topics = ["tides", "bridges", "bread", "comets"];
+    let prompts: Vec<Vec<i32>> = topics
+        .iter()
+        .enumerate()
+        .map(|(i, topic)| {
+            let filler = vec!["background"; filler_words].join(" ");
+            let text = format!("Request {i}. {filler}\nWrite a long essay about {topic}.\n");
+            tokenizer
+                .encode(&text, true)
+                .expect("tokenize")
+                .into_iter()
+                .map(|t| t as i32)
+                .collect()
+        })
+        .collect();
+    let (_tx, rx) = mpsc::channel();
+    let mut sched = BatchScheduler::with_config(
+        model,
+        tokenizer,
+        Vec::new(),
+        rx,
+        ROWS,
+        8,
+        Arc::new(BatchMetrics::new()),
+        Arc::new(BatchObservability::new()),
+        0,
+        false,
+        PreemptionPolicy::default(),
+        1,
+        DecodeStorageBackend::Auto,
+    );
+    install_thread_local_default_stream(sched.generation_stream.as_ref());
+    sched.lookahead_force_sync = !lookahead;
+
+    let _rxs: Vec<_> = prompts.iter().map(|p| enqueue(&mut sched, p)).collect();
+    assert_eq!(
+        run_full_batch_steps(&mut sched, WARMUP_STEPS),
+        WARMUP_STEPS,
+        "the warmup decoded {ROWS} rows per step"
+    );
+    let paged_before = mlxcel_core::cache::paged_batch_decode_stats();
+    let before = mlxcel_core::memory::unified_alloc_stats().expect("CUDA backend");
+    assert_eq!(
+        run_full_batch_steps(&mut sched, MEASURED_STEPS),
+        MEASURED_STEPS,
+        "the measured window decoded {ROWS} rows per step"
+    );
+    let after = mlxcel_core::memory::unified_alloc_stats().expect("CUDA backend");
+    let paged_after = mlxcel_core::cache::paged_batch_decode_stats();
+    eprintln!(
+        "filler {filler_words}, lookahead {lookahead}: unified requests {} -> {} (+{}), moves {} -> {} (+{}), \
+         driver allocs +{}, since process start {:?}; paged v2 launches +{}, gather fallbacks +{}",
+        before.requests,
+        after.requests,
+        after.requests - before.requests,
+        before.moves,
+        after.moves,
+        after.moves - before.moves,
+        after.driver_allocs - before.driver_allocs,
+        before_any,
+        paged_after.v2_launches - paged_before.v2_launches,
+        paged_after.gather_fallbacks - paged_before.gather_fallbacks,
+    );
+    assert_eq!(
+        (after.requests + after.moves) - (before.requests + before.moves),
+        0,
+        "{MEASURED_STEPS} steady decode steps of a {ROWS}-row batch asked the CUDA allocator for \
+         unified buffers"
+    );
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn steady_decode_requests_no_unified_buffers_on_the_gather_path() {
+    run(8, false);
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn steady_decode_requests_no_unified_buffers_on_the_fused_path() {
+    run(600, false);
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn steady_decode_requests_no_unified_buffers_with_the_lookahead_pipeline() {
+    run(600, true);
+}

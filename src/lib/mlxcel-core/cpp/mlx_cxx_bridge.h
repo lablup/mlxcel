@@ -3013,6 +3013,10 @@ bool weight_load_transfer_stats(rust::Slice<uint64_t> out);
 // CUDA graphs launched so far and the default device's two per-graph budgets
 // (lablup/mlxcel#3387); false without CUDA.
 bool cuda_graph_commit_stats(rust::Slice<uint64_t> out);
+// Unified buffer counters of the CUDA allocator overlay (lablup/mlxcel#3667):
+// `out` receives the unified buffer requests, the moves to unified memory and
+// the driver allocations behind them. False off CUDA.
+bool cuda_unified_alloc_stats(rust::Slice<uint64_t> out);
 
 // What the CUDA encoder counts toward the byte budget for a `data_size`
 // element input of which a kernel reads `rows_read` of `rows` leading rows

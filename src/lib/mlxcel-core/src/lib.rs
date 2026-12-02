@@ -2063,6 +2063,14 @@ mod ffi {
         /// build without the CUDA backend or with no CUDA device.
         fn cuda_graph_commit_stats(out: &mut [u64]) -> bool;
 
+        /// Fill `out` with the CUDA allocator's unified (host-visible) buffer
+        /// counters (lablup/mlxcel#3667): requests for a unified buffer above
+        /// the scalar pool's block size, device buffers moved to unified
+        /// memory for a host read, and the driver allocations behind both.
+        /// Returns false, leaving `out` untouched, on a build without the
+        /// CUDA backend or with no CUDA device.
+        fn cuda_unified_alloc_stats(out: &mut [u64]) -> bool;
+
         /// What the CUDA encoder counts toward a graph's byte budget for an
         /// input of `data_size` elements of which a kernel reads `rows_read`
         /// of its `rows` leading rows (lablup/mlxcel#3387): the encoder's own
@@ -4922,6 +4930,9 @@ pub use command_buffer_budget::DecodeCommandBufferBudget;
 // Public so that the CLI generate path can surface post-load resident
 // memory and the preflight (#56) can call `set_memory_limit` to fail fast.
 pub mod memory;
+
+// Persistent per-step input buffers for the CUDA decode step (issue #3667).
+pub mod step_inputs;
 
 // What macOS can give right now, the reserve left for it, and the process
 // footprint (issue #2883).

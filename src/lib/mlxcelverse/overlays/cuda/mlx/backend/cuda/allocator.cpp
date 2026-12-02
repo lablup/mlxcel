@@ -7,6 +7,12 @@
 // moved that thread's live entry to the new pointer, so its next
 // `verify_graph` aborted with "invalid memory registered" although nothing
 // was invalid (lablup/mlxcel#3660).
+// Modified by mlxcel: counts the unified (host-visible) buffers handed out, so
+// a test can assert that a decode step asks for none (lablup/mlxcel#3667).
+// `mlxcel_unified_alloc_stats` reports the requests for a unified buffer
+// larger than the scalar pool's block (whether the buffer cache or the driver
+// served them), the device buffers moved to unified memory for a host read,
+// and the driver allocations behind both.
 
 #include "mlx/backend/cuda/allocator.h"
 #include "mlx/backend/cuda/device.h"
@@ -24,7 +30,9 @@
 #include <cuda_runtime.h>
 #include <fmt/format.h>
 
+#include <atomic>
 #include <cassert>
+#include <cstdint>
 #include <fstream>
 #include <limits>
 #include <string>
@@ -41,6 +49,17 @@ constexpr int small_block_size = 8;
 // The small pool size in bytes. This should be a multiple of the host page
 // size and small_block_size.
 constexpr int small_pool_size = 4 * page_size;
+
+// Unified buffer counters (lablup/mlxcel#3667); see the file header.
+std::atomic<uint64_t> unified_requests_{0};
+std::atomic<uint64_t> unified_moves_{0};
+std::atomic<uint64_t> unified_driver_allocs_{0};
+
+void mlxcel_unified_alloc_stats(uint64_t* out) {
+  out[0] = unified_requests_.load(std::memory_order_relaxed);
+  out[1] = unified_moves_.load(std::memory_order_relaxed);
+  out[2] = unified_driver_allocs_.load(std::memory_order_relaxed);
+}
 
 bool supports_managed_memory() {
   static bool managed_memory = []() {
@@ -67,6 +86,7 @@ bool supports_managed_memory() {
 }
 
 inline void* unified_malloc(size_t size) {
+  unified_driver_allocs_.fetch_add(1, std::memory_order_relaxed);
   void* data = nullptr;
   if (supports_managed_memory()) {
     CHECK_CUDA_ERROR(cudaMallocManaged(&data, size));
@@ -193,6 +213,9 @@ CudaAllocator::malloc_async(size_t size, int device, cudaStream_t stream) {
   if (size <= small_block_size || stream == nullptr) {
     device = -1;
   }
+  if (device == -1 && size > small_block_size) {
+    unified_requests_.fetch_add(1, std::memory_order_relaxed);
+  }
 
   // Find available buffer from cache.
   std::unique_lock lock(mutex_);
@@ -297,6 +320,7 @@ void CudaAllocator::move_to_unified_memory(
   if (buf.device == -1) {
     return;
   }
+  unified_moves_.fetch_add(1, std::memory_order_relaxed);
   void* data = unified_malloc(buf.size);
   cudaMemcpyKind kind =
       supports_managed_memory() ? cudaMemcpyDefault : cudaMemcpyDeviceToHost;

@@ -1261,6 +1261,10 @@ mod scheduler_lookahead_read_failure_tests;
 mod scheduler_real_batch_parity_tests;
 
 #[cfg(test)]
+#[path = "../scheduler_step_inputs_tests.rs"]
+mod scheduler_step_inputs_tests;
+
+#[cfg(test)]
 #[path = "../scheduler_prompt_cache_metrics_tests.rs"]
 mod scheduler_prompt_cache_metrics_tests;
 
