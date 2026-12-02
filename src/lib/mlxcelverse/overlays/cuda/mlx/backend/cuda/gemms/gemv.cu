@@ -1,0 +1,514 @@
+// Copyright © 2025 Apple Inc.
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/gemms/gemv.cu
+// Patched by mlxcel: a direct one-row-per-CTA kernel for 16-bit vectors
+// against wide weights (gemv_direct), after FlashInfer's DirectDenseGemmKernel.
+
+#include "mlx/backend/cuda/gemms/gemv.h"
+#include "mlx/backend/cuda/kernel_utils.cuh"
+#include "mlx/dtype_utils.h"
+
+#include <cooperative_groups.h>
+#include <cstdlib>
+#include <cooperative_groups/reduce.h>
+
+namespace mlx::core::cu {
+
+namespace cg = cooperative_groups;
+
+static constexpr int rows_per_block = 8;
+
+// Split batches across grid.y/z because both dimensions are capped at 65,535.
+inline dim3 get_gemv_grid_dims(uint32_t num_blocks_x, uint32_t batch_size) {
+  constexpr uint32_t max_grid_yz_dim = 65535;
+  uint32_t num_blocks_z = cuda::ceil_div(batch_size, max_grid_yz_dim);
+  uint32_t num_blocks_y = cuda::ceil_div(batch_size, num_blocks_z);
+  return {num_blocks_x, num_blocks_y, num_blocks_z};
+}
+
+// Accumulator type selection per input element type T.
+template <typename T>
+struct GemvAccType {
+  using type = T;
+};
+
+template <>
+struct GemvAccType<__half> {
+  using type = float;
+};
+
+template <>
+struct GemvAccType<__nv_bfloat16> {
+  using type = float;
+};
+
+template <>
+struct GemvAccType<float> {
+  using type = float;
+};
+
+template <>
+struct GemvAccType<double> {
+  using type = double;
+};
+
+template <>
+struct GemvAccType<cu::complex64_t> {
+  using type = cu::complex64_t;
+};
+
+template <typename T, int rows_per_block, int n_per_thread>
+__device__ void
+gemv_impl(const T* mat, const T* vec, T* out, int rows, int cols) {
+  auto block = cg::this_thread_block();
+  auto warp = cg::tiled_partition<WARP_SIZE>(block);
+
+  auto g_idx = block.group_index();
+  auto t_idx = block.thread_index();
+  int row = g_idx.x * rows_per_block + t_idx.y;
+
+  if (row < rows) {
+    using Acc = typename GemvAccType<T>::type;
+    Acc sum = Acc(0);
+    for (int col = n_per_thread * warp.thread_rank(); col < cols;
+         col += (WARP_SIZE * n_per_thread)) {
+      auto local_mat =
+          unsafe_load_vector<n_per_thread>(mat + row * cols + col, 0);
+      auto local_vec = unsafe_load_vector<n_per_thread>(vec + col, 0);
+#pragma unroll
+      for (int j = 0; j < n_per_thread; ++j) {
+        sum += static_cast<Acc>(local_mat[j]) * static_cast<Acc>(local_vec[j]);
+      }
+    }
+
+    sum = cg::reduce(warp, sum, cg::plus<Acc>{});
+    if (warp.thread_rank() == 0) {
+      out[row] = static_cast<T>(sum);
+    }
+  }
+}
+
+template <typename T, int rows_per_block, int n_per_thread>
+__global__ void
+gemv_single(const T* mat, const T* vec, T* out, int rows, int cols) {
+  gemv_impl<T, rows_per_block, n_per_thread>(mat, vec, out, rows, cols);
+}
+
+template <typename T, int rows_per_block, int n_per_thread>
+__global__ void gemv_batched(
+    const T* mat,
+    const T* vec,
+    T* out,
+    int rows,
+    int cols,
+    uint32_t batch_size,
+    const __grid_constant__ Shape batch_shape,
+    const __grid_constant__ Strides mat_batch_strides,
+    const __grid_constant__ Strides vec_batch_strides,
+    int batch_ndim) {
+  auto grid = cg::this_grid();
+  auto batch_idx =
+      grid.block_index().z * grid.dim_blocks().y + grid.block_index().y;
+  if (batch_idx >= batch_size) {
+    return;
+  }
+  auto [vec_offset, mat_offset] = elem_to_loc(
+      batch_idx,
+      batch_shape.data(),
+      vec_batch_strides.data(),
+      mat_batch_strides.data(),
+      batch_ndim);
+  gemv_impl<T, rows_per_block, n_per_thread>(
+      mat + mat_offset, vec + vec_offset, out + batch_idx * rows, rows, cols);
+}
+
+template <typename T, int rows_per_block, int n_per_thread>
+__global__ void gemv_gather(
+    const T* mat,
+    const T* vec,
+    T* out,
+    uint32_t* mat_indices,
+    uint32_t* vec_indices,
+    int rows,
+    int cols,
+    uint32_t batch_size,
+    const __grid_constant__ Shape mat_batch_shape,
+    const __grid_constant__ Strides mat_batch_strides,
+    int mat_batch_ndim,
+    const __grid_constant__ Shape vec_batch_shape,
+    const __grid_constant__ Strides vec_batch_strides,
+    int vec_batch_ndim,
+    const __grid_constant__ Shape index_shape,
+    const __grid_constant__ Strides mat_index_strides,
+    const __grid_constant__ Strides vec_index_strides,
+    int index_batch_ndim) {
+  auto grid = cg::this_grid();
+  auto indices_idx =
+      grid.block_index().z * grid.dim_blocks().y + grid.block_index().y;
+  if (indices_idx >= batch_size) {
+    return;
+  }
+  uint32_t index_mat, index_vec;
+  if (index_batch_ndim > 1) {
+    auto [mat_idx_offset, vec_idx_offset] = elem_to_loc(
+        indices_idx,
+        index_shape.data(),
+        mat_index_strides.data(),
+        vec_index_strides.data(),
+        index_batch_ndim);
+    index_mat = mat_indices[mat_idx_offset];
+    index_vec = vec_indices[vec_idx_offset];
+  } else {
+    index_mat = mat_indices[indices_idx * mat_index_strides[0]];
+    index_vec = vec_indices[indices_idx * vec_index_strides[0]];
+  }
+
+  int64_t mat_offset;
+  if (mat_batch_ndim > 1) {
+    mat_offset = elem_to_loc(
+        index_mat,
+        mat_batch_shape.data(),
+        mat_batch_strides.data(),
+        mat_batch_ndim);
+  } else {
+    mat_offset = index_mat * mat_batch_strides[0];
+  }
+
+  int64_t vec_offset;
+  if (vec_batch_ndim > 1) {
+    vec_offset = elem_to_loc(
+        index_vec,
+        vec_batch_shape.data(),
+        vec_batch_strides.data(),
+        vec_batch_ndim);
+  } else {
+    vec_offset = index_vec * vec_batch_strides[0];
+  }
+
+  gemv_impl<T, rows_per_block, n_per_thread>(
+      mat + mat_offset, vec + vec_offset, out + indices_idx * rows, rows, cols);
+}
+
+// [mlxcel] Direct GEMV for one 16-bit vector against a row-major weight: a
+// CTA owns `opb` output rows, each of its `bs` threads owns `kt` 16-byte
+// slices of every row (K = kt * bs * 8), and all of a thread's weight slices
+// are requested before any is used, so each thread keeps `kt * opb` loads in
+// flight. The design follows FlashInfer's DirectDenseGemmKernel
+// (https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/gemm/kernels/dense_bf16_gemm_direct.py),
+// which SGLang uses for Gemma 4 31B's bf16 attention projections at 6.5 to
+// 7.1 TB/s on a B200, where gemv_single (eight rows per 256-thread block)
+// reaches 3 to 5 TB/s. Accumulation is fp32 as in gemv_single, in a different
+// order.
+namespace mlxcel_gemv {
+
+__device__ __forceinline__ uint4 load_stream(const void* p) {
+  uint4 r;
+  asm volatile(
+      "ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+      : "l"(p));
+  return r;
+}
+
+template <typename T>
+__device__ __forceinline__ float dot8(const uint4& a, const uint4& b) {
+  const T* x = reinterpret_cast<const T*>(&a);
+  const T* y = reinterpret_cast<const T*>(&b);
+  float s = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    s += static_cast<float>(x[i]) * static_cast<float>(y[i]);
+  }
+  return s;
+}
+
+template <typename T, int bs, int kt, int opb>
+__global__ __launch_bounds__(bs) void gemv_direct(
+    const T* __restrict__ mat,
+    const T* __restrict__ vec,
+    T* __restrict__ out,
+    int rows) {
+  constexpr int K = bs * kt * 8;
+  constexpr int warps = bs / WARP_SIZE;
+  __shared__ float partial[opb][warps];
+  const int row0 = blockIdx.x * opb;
+  const int tid = threadIdx.x;
+  uint4 w[opb][kt];
+#pragma unroll
+  for (int o = 0; o < opb; ++o) {
+    const T* r = mat + size_t(row0 + o) * K;
+#pragma unroll
+    for (int t = 0; t < kt; ++t) {
+      w[o][t] = load_stream(r + (t * bs + tid) * 8);
+    }
+  }
+  float acc[opb];
+#pragma unroll
+  for (int o = 0; o < opb; ++o) {
+    acc[o] = 0.0f;
+  }
+#pragma unroll
+  for (int t = 0; t < kt; ++t) {
+    const uint4 xv = __ldg(reinterpret_cast<const uint4*>(vec + (t * bs + tid) * 8));
+#pragma unroll
+    for (int o = 0; o < opb; ++o) {
+      acc[o] += dot8<T>(w[o][t], xv);
+    }
+  }
+#pragma unroll
+  for (int o = 0; o < opb; ++o) {
+#pragma unroll
+    for (int m = WARP_SIZE / 2; m > 0; m /= 2) {
+      acc[o] += __shfl_xor_sync(0xffffffff, acc[o], m);
+    }
+    if (tid % WARP_SIZE == 0) {
+      partial[o][tid / WARP_SIZE] = acc[o];
+    }
+  }
+  __syncthreads();
+  if (tid < opb) {
+    float v = 0.0f;
+#pragma unroll
+    for (int i = 0; i < warps; ++i) {
+      v += partial[tid][i];
+    }
+    out[row0 + tid] = static_cast<T>(v);
+  }
+}
+
+// Threads per CTA: the largest of 256, 128 and 96 whose 16-byte tiling divides
+// K with at least two tiles per thread, at most eight (register budget).
+// Returns 0 when no layout fits, leaving the call to gemv_single.
+inline int pick_threads(int K) {
+  for (int bs : {256, 128, 96}) {
+    if (K % (bs * 8) == 0 && K / (bs * 8) >= 2 && K / (bs * 8) <= 8) {
+      return bs;
+    }
+  }
+  return 0;
+}
+
+template <int bs, typename F>
+bool dispatch_kt(int kt, F&& f) {
+  switch (kt) {
+    case 2: f(std::integral_constant<int, 2>{}); return true;
+    case 3: f(std::integral_constant<int, 3>{}); return true;
+    case 4: f(std::integral_constant<int, 4>{}); return true;
+    case 5: f(std::integral_constant<int, 5>{}); return true;
+    case 6: f(std::integral_constant<int, 6>{}); return true;
+    case 7: f(std::integral_constant<int, 7>{}); return true;
+    case 8: f(std::integral_constant<int, 8>{}); return true;
+    default: return false;
+  }
+}
+
+inline bool enabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("MLXCEL_GEMV_DIRECT");
+    return !(e && e[0] == '0' && e[1] == '\0');
+  }();
+  return on;
+}
+
+} // namespace mlxcel_gemv
+
+bool can_use_gemv(int M, int N, int K, bool a_transposed, bool b_transposed) {
+  return (M == 1 && b_transposed) || (N == 1 && !a_transposed);
+}
+
+template <typename F>
+void dispatch_n_per_thread(int n_per_thread, F&& f) {
+  switch (n_per_thread) {
+    case 1:
+      f(std::integral_constant<int, 1>{});
+      break;
+    case 2:
+      f(std::integral_constant<int, 2>{});
+      break;
+    case 4:
+      f(std::integral_constant<int, 4>{});
+      break;
+  }
+}
+
+void gemv(
+    const array& a,
+    const array& b,
+    array& out,
+    int M,
+    int N,
+    int K,
+    uint32_t batch_count,
+    const mlx::core::Shape& batch_shape,
+    const mlx::core::Strides& a_batch_strides,
+    const mlx::core::Strides& b_batch_strides,
+    CommandEncoder& encoder) {
+  encoder.set_input_array(a);
+  encoder.set_input_array(b);
+  encoder.set_output_array(out);
+  dispatch_inexact_types(out.dtype(), "gemv", [&](auto type_tag) {
+    using DataType = cuda_type_t<MLX_GET_TYPE(type_tag)>;
+    dim3 block_dims{WARP_SIZE, rows_per_block};
+    const DataType* mat;
+    const DataType* vec;
+    int rows;
+    int cols = K;
+    auto mat_strides = const_param(a_batch_strides);
+    auto vec_strides = const_param(b_batch_strides);
+
+    if (M == 1) {
+      mat = gpu_ptr<DataType>(b);
+      vec = gpu_ptr<DataType>(a);
+      rows = N;
+      std::swap(mat_strides, vec_strides);
+    } else {
+      mat = gpu_ptr<DataType>(a);
+      vec = gpu_ptr<DataType>(b);
+      rows = M;
+    }
+    // [mlxcel] One vector against a contiguous weight: the direct kernel.
+    if constexpr (
+        std::is_same_v<DataType, __nv_bfloat16> ||
+        std::is_same_v<DataType, __half>) {
+      const int bs = mlxcel_gemv::pick_threads(cols);
+      if (batch_count == 1 && bs != 0 && mlxcel_gemv::enabled() &&
+          is_aligned<8>(mat) && is_aligned<8>(vec)) {
+        const int kt = cols / (bs * 8);
+        // Two rows per CTA once the weight is large enough to fill the GPU
+        // with half as many CTAs (FlashInfer's default above 2M values).
+        const int opb =
+            (int64_t(rows) * cols >= (int64_t(1) << 21) && rows % 2 == 0) ? 2
+                                                                           : 1;
+        bool done = false;
+        auto launch = [&](auto bs_c) {
+          constexpr int BS = decltype(bs_c)::value;
+          done = mlxcel_gemv::dispatch_kt<BS>(kt, [&](auto kt_c) {
+            constexpr int KT = decltype(kt_c)::value;
+            auto kernel = opb == 2
+                ? mlxcel_gemv::gemv_direct<DataType, BS, KT, 2>
+                : mlxcel_gemv::gemv_direct<DataType, BS, KT, 1>;
+            encoder.add_kernel_node(
+                kernel,
+                dim3(rows / opb),
+                dim3(BS),
+                mat,
+                vec,
+                gpu_ptr<DataType>(out),
+                rows);
+          });
+        };
+        if (bs == 256) {
+          launch(std::integral_constant<int, 256>{});
+        } else if (bs == 128) {
+          launch(std::integral_constant<int, 128>{});
+        } else {
+          launch(std::integral_constant<int, 96>{});
+        }
+        if (done) {
+          return;
+        }
+      }
+    }
+    uint32_t num_blocks_x = (rows + rows_per_block - 1) / rows_per_block;
+    int n_per_t;
+    if (K % 128 == 0 && is_aligned<4>(mat) && is_aligned<4>(vec)) {
+      n_per_t = 4;
+    } else if (K % 64 == 0 && is_aligned<2>(mat) && is_aligned<2>(vec)) {
+      n_per_t = 2;
+    } else {
+      n_per_t = 1;
+    }
+    dispatch_n_per_thread(n_per_t, [&](auto n_per_thread) {
+      if (batch_count == 1) {
+        auto kernel = gemv_single<DataType, rows_per_block, n_per_thread()>;
+        encoder.add_kernel_node(
+            kernel,
+            num_blocks_x,
+            block_dims,
+            mat,
+            vec,
+            gpu_ptr<DataType>(out),
+            rows,
+            cols);
+      } else {
+        auto kernel = gemv_batched<DataType, rows_per_block, n_per_thread()>;
+        encoder.add_kernel_node(
+            kernel,
+            get_gemv_grid_dims(num_blocks_x, batch_count),
+            block_dims,
+            mat,
+            vec,
+            gpu_ptr<DataType>(out),
+            rows,
+            cols,
+            batch_count,
+            const_param(batch_shape),
+            mat_strides,
+            vec_strides,
+            batch_shape.size());
+      }
+    });
+  });
+}
+
+void gather_mv(
+    const array& mat_,
+    const array& vec_,
+    const array& mat_indices,
+    const array& vec_indices,
+    array& out,
+    int N,
+    int K,
+    CommandEncoder& encoder) {
+  encoder.set_input_array(mat_);
+  encoder.set_input_array(vec_);
+  encoder.set_input_array(mat_indices);
+  encoder.set_input_array(vec_indices);
+  encoder.set_output_array(out);
+  dispatch_inexact_types(out.dtype(), "gather_mv", [&](auto type_tag) {
+    using DataType = cuda_type_t<MLX_GET_TYPE(type_tag)>;
+    dim3 block_dims{WARP_SIZE, rows_per_block};
+    int rows = N;
+    int cols = K;
+    uint32_t batch_size = static_cast<uint32_t>(out.size() / N);
+    const DataType* mat = gpu_ptr<DataType>(mat_);
+    const DataType* vec = gpu_ptr<DataType>(vec_);
+
+    uint32_t num_blocks_x = (rows + rows_per_block - 1) / rows_per_block;
+    int n_per_t;
+    if (K % 128 == 0 && is_aligned<4>(mat) && is_aligned<4>(vec)) {
+      n_per_t = 4;
+    } else if (K % 64 == 0 && is_aligned<2>(mat) && is_aligned<2>(vec)) {
+      n_per_t = 2;
+    } else {
+      n_per_t = 1;
+    }
+
+    dispatch_n_per_thread(n_per_t, [&](auto n_per_thread) {
+      auto kernel = gemv_gather<DataType, rows_per_block, n_per_thread()>;
+      encoder.add_kernel_node(
+          kernel,
+          get_gemv_grid_dims(num_blocks_x, batch_size),
+          block_dims,
+          mat,
+          vec,
+          gpu_ptr<DataType>(out),
+          gpu_ptr<uint32_t>(mat_indices),
+          gpu_ptr<uint32_t>(vec_indices),
+          rows,
+          cols,
+          batch_size,
+          const_param(mat_.shape()),
+          const_param(mat_.strides()),
+          mat_.ndim() - 2,
+          const_param(vec_.shape()),
+          const_param(vec_.strides()),
+          vec_.ndim() - 2,
+          const_param(mat_indices.shape()),
+          const_param(mat_indices.strides()),
+          const_param(vec_indices.strides()),
+          mat_indices.ndim());
+    });
+  });
+}
+
+} // namespace mlx::core::cu

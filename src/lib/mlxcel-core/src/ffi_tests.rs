@@ -5483,6 +5483,42 @@ fn bit_identical(a: &MlxArray, b: &MlxArray) -> bool {
 /// large terms cancel exactly, and what survives of the small ones depends on
 /// which partial sums absorbed them. Giving the multi-row path a different
 /// warp split fails this test.
+/// The CUDA overlay routes a 16-bit vector times a transposed weight to
+/// `gemv_direct` when K splits into 96, 128 or 256 threads with two to eight
+/// 16-byte slices each (K = 5376, 8192, 16384 here), with one or two output
+/// rows per CTA depending on the row count, and to `gemv_single` otherwise
+/// (K = 2688). Every arm must agree with an f32 reference to bf16 rounding;
+/// a CTA writing the wrong row or skipping a slice misses by the size of the
+/// output itself.
+#[test]
+fn bf16_vector_matmul_matches_f32_reference_across_gemv_layouts() {
+    random_seed(3650);
+    let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
+    for k in [5376, 8192, 16384, 2688] {
+        for rows in [512, 301] {
+            let w = astype(&normal(&[rows, k]), dtype::BFLOAT16);
+            let x = astype(&normal(&[1, k]), dtype::BFLOAT16);
+            let out = matmul(&x, &transpose(&w));
+            let reference = matmul(
+                &astype(&x, dtype::FLOAT32),
+                &transpose(&astype(&w, dtype::FLOAT32)),
+            );
+            eval(&out);
+            eval(&reference);
+            let got = crate::utils::array_to_vec_f32(&astype(&out, dtype::FLOAT32));
+            let want = crate::utils::array_to_vec_f32(&reference);
+            assert_eq!(got.len(), rows as usize);
+            let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            for (i, (g, r)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (g - r).abs() <= 1.0e-2 * scale,
+                    "K={k} rows={rows} row {i}: {g} against reference {r} (max |ref| {scale})"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn nvfp4_vector_and_multi_row_paths_sum_rows_identically() {
     if !backend_runs_native_nvfp4("nvfp4_vector_and_multi_row_paths_sum_rows_identically") {

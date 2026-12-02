@@ -254,3 +254,16 @@ s17-11,2026-12-03,17-w4a4-cutlass,model,W4A4 CUTLASS node,test-fast,on,pp512/tg2
 s17-12,2026-12-03,17-w4a4-cutlass,model,W4A4 CUTLASS node,test-fast,on,pp512/tg256 warmup200,decode,81.01,tok/s,MLXCEL_NVFP4_W4A4_DECODE=1
 s17-13,2026-12-03,17-w4a4-cutlass,model,W4A4 CUTLASS GEMM in model,test-fast,off,pp128/tg32,kernel_time,18.8,us,mean over gate/up/down
 s17-14,2026-12-03,17-w4a4-cutlass,model,W4A4 activation prep kernel,test-fast,off,pp128/tg32,kernel_time,6.3,us,once per projection
+s18-01,2026-12-03,18-sglang-direct-gemv,sglang,SGLang 1.0.0 GPU time per token (union),release,on,prompt23/tg128,gpu_time,6.82,ms,937 kernels per token
+s18-02,2026-12-03,18-sglang-direct-gemv,sglang,SGLang layer time,release,on,prompt23/tg128,layer_time,103,us,one stream
+s18-03,2026-12-03,18-sglang-direct-gemv,sglang,SGLang W4A4 gate+up,release,on,prompt23/tg128,kernel_time,21.8,us,FlashInfer persistent block-scaled GEMM 148 CTAs
+s18-04,2026-12-03,18-sglang-direct-gemv,sglang,SGLang W4A4 down,release,on,prompt23/tg128,kernel_time,14.9,us,42 CTAs
+s18-05,2026-12-03,18-sglang-direct-gemv,sglang,SGLang bf16 qkv GEMV,release,on,prompt23/tg128,kernel_time,25.3,us,DirectDenseGemmKernel 16384 rows
+s18-06,2026-12-03,18-sglang-direct-gemv,model,MLXCEL_GEMV_DIRECT=0,test-fast,on,pp512/tg256 warmup200,decode,90.90,tok/s,
+s18-07,2026-12-03,18-sglang-direct-gemv,model,MLXCEL_GEMV_DIRECT=0,test-fast,on,pp512/tg256 warmup200,decode,90.99,tok/s,
+s18-08,2026-12-03,18-sglang-direct-gemv,model,direct GEMV,test-fast,on,pp512/tg256 warmup200,decode,92.68,tok/s,
+s18-09,2026-12-03,18-sglang-direct-gemv,model,direct GEMV,test-fast,on,pp512/tg256 warmup200,decode,92.84,tok/s,
+s18-10,2026-12-03,18-sglang-direct-gemv,model,direct GEMV,test-fast,on,pp512/tg256 warmup200,decode,92.80,tok/s,
+s18-11,2026-12-03,18-sglang-direct-gemv,model,direct GEMV + fused QKV,test-fast,on,pp512/tg256 warmup200,decode,92.70,tok/s,MLXCEL_GEMMA4_ENABLE_FUSED_QKV=1
+s18-12,2026-12-03,18-sglang-direct-gemv,model,mlxcel GPU time per token (union),test-fast,on,pp512/tg64,gpu_time,11.92,ms,1472 kernels per token
+s18-13,2026-12-03,18-sglang-direct-gemv,model,q proj sliding direct,test-fast,on,pp512/tg64,kernel_time,18.5,us,was 26.9

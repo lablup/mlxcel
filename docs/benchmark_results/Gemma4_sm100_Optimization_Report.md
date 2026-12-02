@@ -423,6 +423,36 @@ The down projection has only 42 output tiles for 148 SMs. CUTLASS's stream-K sch
 
 The GEMM is faster and the path is still slower, for reasons outside the GEMM. The activation kernel runs once per projection (gate and up quantize the same row twice) at 6.3 us, since every block reads the whole row for the amax; it puts a quantize-then-GEMM dependency where W4A16's gate and up GEMVs ran concurrently; and the weight global-scale multiplies and the GELU stay separate kernels. vLLM avoids each of these: a static `input_scale` from the checkpoint instead of a dynamic amax, the FP4 quantization fused into the RMSNorm before the MLP and into GELU x up before the down projection, and gate and up as one GEMM. Those are the next steps; the trace comparison of W4A4 against W4A16 waits until the path is worth turning on.
 
+## Step 18: SGLang's decode, layer by layer; direct bf16 GEMV (default)
+
+SGLang 1.0.0 was profiled on the same B200 and checkpoint (`--quantization modelopt_fp4`, 128 greedy tokens, `nsys --cuda-graph-trace=node`). It runs a token in 6.82 ms of GPU time (union of kernel intervals) with 937 kernels; mlxcel after this step needs 11.9 ms and 1472 kernels. SGLang runs every kernel of a layer on one stream, back to back, and a layer takes 103 us. The same layer takes mlxcel 156 to 179 us across about 110 streams:
+
+| Part of one layer (sliding) | SGLang | mlxcel |
+|---|---|---|
+| q, k, v projections (bf16) | one 16384-row GEMV, 25.3 us | three concurrent GEMVs, 27.6 us span |
+| q/k norm, RoPE, KV write, attention | 15.4 us: fused q/k norm, fused RoPE, FP8 KV write, TRT-LLM FMHA on FP8 K/V | 22.4 us |
+| o projection (bf16) | 13.6 us | 16.4 us |
+| RMSNorms and residual adds | about 8 us, five kernels | about 17 us, three kernels |
+| MLP | 43 us: activation quantize 1.5, gate+up W4A4 21.8, GELU x up 2.1, quantize 2.8, down W4A4 14.9 | 71 to 94 us: gate and up W4A16 (concurrent or not, by graph order), global-scale multiplies, GELU, down |
+
+The MLP is the largest single gap, about 30 to 50 us a layer (2 to 3 ms a token). FlashInfer's persistent CuTe DSL block-scaled GEMM does the down projection in 14.9 us on 42 CTAs, where Step 17's CUTLASS kernel needs 20.4 us for the same 42 output tiles, so the tile count alone does not explain Step 17's down time.
+
+The attention projections were the cheapest gap to close. SGLang reaches them through FlashInfer's `DirectDenseGemmKernel` (https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/gemm/kernels/dense_bf16_gemm_direct.py): one or two output rows per CTA, each thread owning a fixed set of 16-byte slices of the row and requesting all of them before using any. MLX's `gemv_single` gives a 256-thread block eight rows and walks K in a loop with one load in flight per thread. The new `gemv.cu` overlay adds `gemv_direct` with the same shape as FlashInfer's kernel (96, 128 or 256 threads, two to eight slices per thread, two rows per CTA when the weight holds at least 2M values) and routes a single bf16 or f16 vector to it when K fits; other shapes, batched calls and `MLXCEL_GEMV_DIRECT=0` keep `gemv_single`. Accumulation stays fp32, in a different order, so outputs are not bit-identical to `gemv_single`; the greedy reference text is unchanged.
+
+| Projection, graphs on | gemv_single (Step 16) | gemv_direct |
+|---|---|---|
+| q, sliding (8192 x 5376) | 26.9 us | 18.5 us |
+| k or v, sliding (4096 x 5376) | 17.4 us | 10.3 to 17.4 us (concurrent) |
+| o (5376 x 8192) | 16.7 us | 16.4 us |
+
+| pp512/tg256, graphs on, warmup 200 | Decode tok/s |
+|---|---|
+| `MLXCEL_GEMV_DIRECT=0` | 90.90, 90.99 |
+| default (direct) | 92.68, 92.84, 92.80 |
+| default, fused QKV (`MLXCEL_GEMMA4_ENABLE_FUSED_QKV=1`) | 92.70 |
+
+`bf16_vector_matmul_matches_f32_reference_across_gemv_layouts` checks every layout (96 and 256 threads, one and two rows per CTA, and the `gemv_single` fallback at K = 2688) against an f32 reference; an nsys run of the test confirms each kernel variant is launched. The change is in MLX's generic GEMV, so every model decoding bf16 or f16 projections on CUDA takes it.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -448,6 +478,8 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Small kernels around attention: RMSNorm (hidden and per-head), RoPE, elementwise; fusion candidates | hidden-size sandwich norms done, Step 13 (83.1 to 88.5 tok/s); attention prologue fusion measured no gain with graphs on, Step 14 |
 | NVFP4 MLP GEMV memory depth | done, Step 15 (down 29.6 to 23.9 us, decode 88.5 to 91.2 tok/s); gate/up stacking measured +0.2%, parked |
 | bf16 attention GEMVs: q/k/v in one launch | measured, Step 16: one GEMV saves 1.6 ms of kernel time and no wall time, since the graph already runs q, k and v concurrently; stays opt-in |
+| bf16 GEMV memory depth (FlashInfer direct GEMV) | done, Step 18 (90.9 to 92.8 tok/s), all CUDA bf16/f16 single-vector GEMVs |
+| Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |
 | Prefill `ternary_g_nd` (11% of a 2048-token prefill) | open |
