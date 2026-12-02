@@ -31,8 +31,9 @@ std::pair<std::string, bool> subgraph_to_key(cudaGraph_t graph);
 class Worker;
 
 // [mlxcel] One captured eval (lablup/mlxcel#3668): the instantiated graph and
-// every buffer its nodes read or write, held so no address is handed out
-// again while the graph can still be launched.
+// the buffers its step allocated, held so no such address is handed out again
+// while the graph can still be launched. Inputs keyed by device address (pool
+// slabs, weights, step inputs) are not held; see step_graph.h.
 struct StepGraphCapture {
   CudaGraphExec exec;
   std::vector<std::shared_ptr<array::Data>> held;
