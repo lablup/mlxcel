@@ -25,6 +25,14 @@
 //! CUDA only. [`enabled`] is the gate; on every other backend nothing here is
 //! constructed and every call site keeps the host-array code it had.
 
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use cxx::UniquePtr;
+
+use crate::ffi;
+use crate::ffi::MlxArray;
 use crate::hardware::GpuBackendKind;
 
 /// Environment switch for the persistent step-input buffers:
@@ -59,6 +67,261 @@ pub fn enabled_from(env: Option<&str>, backend: GpuBackendKind) -> bool {
         env.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
         Some("0" | "false" | "off" | "no")
     )
+}
+
+/// What the buffers have done since they were created.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StepInputStats {
+    /// Decode steps started.
+    pub steps: u64,
+    /// Uploads issued (one per step unless part of a step was evaluated
+    /// before the rest of it was staged).
+    pub uploads: u64,
+    /// Host-to-device copies behind those uploads (at most two per upload).
+    pub upload_copies: u64,
+    /// Bytes those copies moved.
+    pub upload_bytes: u64,
+    /// Arrays served from the buffers.
+    pub staged_arrays: u64,
+    /// Arrays that did not fit and took a host-built array instead.
+    pub rejected: u64,
+    /// Steps that had to wait for the copy last issued from their staging
+    /// slot.
+    pub slot_waits: u64,
+    /// Staged arrays a step left unevaluated when the next one began.
+    pub unevaluated: u64,
+}
+
+/// Smallest buffer the scheduler creates.
+pub const MIN_CAPACITY_BYTES: usize = 256 * 1024;
+/// Largest buffer the scheduler creates. A step whose inputs do not fit
+/// builds the rest as host arrays.
+pub const MAX_CAPACITY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Bytes of step-input buffer for a scheduler that decodes up to `max_batch`
+/// rows over pooled layers holding `layer_slab_blocks` blocks each.
+///
+/// A layer's page table names at most one pool row per block a row holds, and
+/// the rows of a batch together hold at most the layer's slab (twice that is
+/// kept for blocks shared between rows). The other per-layer arrays are a few
+/// `[max_batch]` vectors. A layer that grows past its slab leaves the fused
+/// read (#235), so the slab is the bound that matters.
+#[must_use]
+pub fn capacity_for(max_batch: usize, layer_slab_blocks: &[usize]) -> usize {
+    const I32: usize = std::mem::size_of::<i32>();
+    // Per layer: indptr, last_page_len, first_page_offset, two RoPE offset
+    // vectors, the write pairs and the plan's request and tile indices, with
+    // headroom for a plan that splits rows into several chunks.
+    let per_layer_fixed = 64 * max_batch.max(1) * I32;
+    let layers = layer_slab_blocks.len().max(1);
+    let page_tables: usize = layer_slab_blocks
+        .iter()
+        .map(|blocks| blocks.saturating_mul(2 * I32))
+        .fold(0usize, usize::saturating_add);
+    page_tables
+        .saturating_add(layers.saturating_mul(per_layer_fixed))
+        .saturating_add(64 * 1024)
+        .clamp(MIN_CAPACITY_BYTES, MAX_CAPACITY_BYTES)
+}
+
+thread_local! {
+    /// The buffers of the decode step being built on this thread, or null.
+    static ACTIVE: Cell<*const ffi::MlxStepInputs> = const { Cell::new(std::ptr::null()) };
+}
+
+static REJECT_LOGGED: AtomicBool = AtomicBool::new(false);
+static UNEVALUATED_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// One device-resident buffer and its pinned staging slots, created once per
+/// scheduler and alive for as long as it is. The device address never
+/// changes, which is what lets issue #3668 capture a decode step as a
+/// replayable graph.
+pub struct StepInputBuffers {
+    inner: Rc<UniquePtr<ffi::MlxStepInputs>>,
+}
+
+impl std::fmt::Debug for StepInputBuffers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StepInputBuffers")
+            .field("capacity_bytes", &self.capacity_bytes())
+            .field("device_address", &self.device_address())
+            .finish()
+    }
+}
+
+impl StepInputBuffers {
+    /// Allocate the buffers. `Err` carries the CUDA error string; the caller
+    /// keeps the host-array decode step.
+    pub fn new(capacity_bytes: usize) -> Result<Self, String> {
+        if !ffi::step_inputs_available() {
+            return Err("step-input buffers need the CUDA backend".to_string());
+        }
+        let inner = ffi::step_inputs_create(capacity_bytes).map_err(|e| e.to_string())?;
+        Ok(Self {
+            inner: Rc::new(inner),
+        })
+    }
+
+    /// Start a decode step: every [`stage_i32`] / [`stage_f32`] call on this
+    /// thread reads from these buffers until the returned scope is dropped.
+    /// The arrays staged in the step stay valid until the next `begin_step`.
+    ///
+    /// `Err` carries the CUDA error string of a failed wait on the staging
+    /// slot; the caller fails the step's requests with it.
+    ///
+    /// Used by: `BatchScheduler` decode ticks (synchronous step and lookahead
+    /// prime)
+    pub fn begin_step(&self) -> Result<StepInputScope, String> {
+        ffi::step_inputs_begin_step(&self.inner).map_err(|e| e.to_string())?;
+        let unevaluated = self.stats().unevaluated;
+        if unevaluated > 0 && !UNEVALUATED_LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                unevaluated,
+                "a decode step left staged step-input arrays unevaluated; a kernel that reads \
+                 one later fails its step instead of reading the next step's values"
+            );
+        }
+        let ptr: *const ffi::MlxStepInputs = &**self.inner;
+        let prev = ACTIVE.with(|active| active.replace(ptr));
+        Ok(StepInputScope {
+            prev,
+            _buffers: Rc::clone(&self.inner),
+        })
+    }
+
+    /// Counters since creation.
+    #[must_use]
+    pub fn stats(&self) -> StepInputStats {
+        let mut raw = [0u64; 8];
+        ffi::step_inputs_stats(&self.inner, &mut raw);
+        StepInputStats {
+            steps: raw[0],
+            uploads: raw[1],
+            upload_copies: raw[2],
+            upload_bytes: raw[3],
+            staged_arrays: raw[4],
+            rejected: raw[5],
+            slot_waits: raw[6],
+            unevaluated: raw[7],
+        }
+    }
+
+    /// Device address of the buffer. Fixed for the life of the buffers.
+    #[must_use]
+    pub fn device_address(&self) -> usize {
+        ffi::step_inputs_device_address(&self.inner)
+    }
+
+    /// Size of the device buffer (and of each staging slot) in bytes.
+    #[must_use]
+    pub fn capacity_bytes(&self) -> usize {
+        ffi::step_inputs_capacity(&self.inner)
+    }
+}
+
+/// The active window of [`StepInputBuffers::begin_step`]. Dropping it returns
+/// the thread to host-built arrays; arrays already staged stay valid.
+pub struct StepInputScope {
+    prev: *const ffi::MlxStepInputs,
+    /// Keeps the buffers `ACTIVE` points at alive for the scope.
+    _buffers: Rc<UniquePtr<ffi::MlxStepInputs>>,
+}
+
+impl Drop for StepInputScope {
+    fn drop(&mut self) {
+        ACTIVE.with(|active| active.set(self.prev));
+    }
+}
+
+/// Whether a decode step's buffers are active on this thread.
+#[must_use]
+pub fn active() -> bool {
+    ACTIVE.with(|active| !active.get().is_null())
+}
+
+/// Which end of the buffer an array is staged at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Region {
+    /// Fixed-size arrays, in call order from offset 0.
+    Head,
+    /// Variable-length arrays, from the end down.
+    Tail,
+}
+
+fn note_rejected(len: usize) {
+    if !REJECT_LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            elements = len,
+            "a decode step's inputs did not fit the persistent step-input buffers; the rest of \
+             the step builds host arrays (logged once)"
+        );
+    }
+}
+
+fn staged_i32(values: &[i32], shape: &[i32], region: Region) -> Option<UniquePtr<MlxArray>> {
+    let ptr = ACTIVE.with(Cell::get);
+    if ptr.is_null() || values.is_empty() {
+        return None;
+    }
+    // SAFETY: `ACTIVE` is non-null only inside a `StepInputScope` on this
+    // thread, and the scope holds an `Rc` to the pointee.
+    let buffers = unsafe { &*ptr };
+    match ffi::step_inputs_stage_i32(buffers, values, shape, region == Region::Tail) {
+        Ok(arr) if !arr.is_null() => Some(arr),
+        Ok(_) => {
+            note_rejected(values.len());
+            None
+        }
+        Err(err) => {
+            tracing::error!("step-input staging failed: {err}");
+            None
+        }
+    }
+}
+
+/// An int32 array of `shape` holding `values`: a view of the active step's
+/// persistent buffer on CUDA, and exactly [`crate::from_slice_i32`] when no
+/// step is active on this thread (every other backend, prefill, the CLI) or
+/// the buffer has no room.
+///
+/// For arrays whose size depends on the batch only. The array must be
+/// consumed by the step that staged it and never read on the host.
+///
+/// Used by: `BatchScheduler` decode token ids, `rope_offsets_array`
+/// (`fast_rope_batched`, `fast_rope_batched_with_freqs`), `V2Context::build`
+/// and `V2Context::launch_with_lse` (paged decode v2),
+/// `PagedBlockPool::write_decode_rows`, `PagedBlockPool::paged_decode_fused`,
+/// `apply_token_bias_rows`
+pub fn stage_i32(values: &[i32], shape: &[i32]) -> UniquePtr<MlxArray> {
+    staged_i32(values, shape, Region::Head).unwrap_or_else(|| ffi::from_slice_i32(values, shape))
+}
+
+/// [`stage_i32`] for an array whose length changes from step to step (a
+/// page table's block rows), staged at the far end of the buffer so the
+/// fixed-size arrays keep their offsets.
+///
+/// Used by: `V2Context::build` (CSR page indices),
+/// `PagedBlockPool::paged_decode_fused` (block rows),
+/// `PagedBlockPool::gather_visible` (slab row indices)
+pub fn stage_i32_tail(values: &[i32], shape: &[i32]) -> UniquePtr<MlxArray> {
+    staged_i32(values, shape, Region::Tail).unwrap_or_else(|| ffi::from_slice_i32(values, shape))
+}
+
+/// [`stage_i32`] for float32 values.
+///
+/// Used by: `apply_token_bias_rows` (the per-row bias deltas)
+pub fn stage_f32(values: &[f32], shape: &[i32]) -> UniquePtr<MlxArray> {
+    let ptr = ACTIVE.with(Cell::get);
+    if !ptr.is_null() && !values.is_empty() {
+        // SAFETY: as in `staged_i32`.
+        let buffers = unsafe { &*ptr };
+        match ffi::step_inputs_stage_f32(buffers, values, shape) {
+            Ok(arr) if !arr.is_null() => return arr,
+            Ok(_) => note_rejected(values.len()),
+            Err(err) => tracing::error!("step-input staging failed: {err}"),
+        }
+    }
+    ffi::from_slice_f32(values, shape)
 }
 
 #[cfg(test)]

@@ -2071,6 +2071,51 @@ mod ffi {
         /// CUDA backend or with no CUDA device.
         fn cuda_unified_alloc_stats(out: &mut [u64]) -> bool;
 
+        /// Persistent decode step-input buffers (lablup/mlxcel#3667): one
+        /// device buffer with a fixed address plus two pinned staging slots.
+        /// See `mlxcelverse/kernels/step_inputs.h` for the contract and
+        /// [`crate::step_inputs`] for the safe wrapper.
+        type MlxStepInputs;
+
+        /// Whether this build has the CUDA port and the GPU is the default
+        /// device.
+        fn step_inputs_available() -> bool;
+
+        /// Allocate the buffers; throws with the CUDA error string.
+        fn step_inputs_create(capacity_bytes: usize) -> Result<UniquePtr<MlxStepInputs>>;
+
+        /// Start a step in the other staging slot, waiting for the copy last
+        /// issued from it.
+        fn step_inputs_begin_step(s: &MlxStepInputs) -> Result<()>;
+
+        /// Stage int32 `values` as an array of `shape`: a lazy view of the
+        /// device buffer whose evaluation uploads the step's staged bytes.
+        /// `tail` stages from the end of the buffer. Null when it does not
+        /// fit.
+        fn step_inputs_stage_i32(
+            s: &MlxStepInputs,
+            values: &[i32],
+            shape: &[i32],
+            tail: bool,
+        ) -> Result<UniquePtr<MlxArray>>;
+
+        /// [`step_inputs_stage_i32`] for float32 values, head region.
+        fn step_inputs_stage_f32(
+            s: &MlxStepInputs,
+            values: &[f32],
+            shape: &[i32],
+        ) -> Result<UniquePtr<MlxArray>>;
+
+        /// Fill `out` with steps, uploads, upload copies, upload bytes,
+        /// staged arrays, rejected arrays, slot waits, unevaluated views.
+        fn step_inputs_stats(s: &MlxStepInputs, out: &mut [u64]);
+
+        /// Device address of the buffer.
+        fn step_inputs_device_address(s: &MlxStepInputs) -> usize;
+
+        /// Size of the buffer in bytes.
+        fn step_inputs_capacity(s: &MlxStepInputs) -> usize;
+
         /// What the CUDA encoder counts toward a graph's byte budget for an
         /// input of `data_size` elements of which a kernel reads `rows_read`
         /// of its `rows` leading rows (lablup/mlxcel#3387): the encoder's own
@@ -4372,11 +4417,11 @@ fn use_bool_causal_mask_path() -> bool {
 
 /// The int32 `[B]` offsets array MLX's array-offset `fast::rope` takes.
 ///
-/// Built once per call, so once per layer and step; a persistent per-step
-/// input buffer replaces it when the allocation-free decode work (#3667)
-/// lands.
+/// Inside a decode step with persistent step-input buffers (CUDA, issue
+/// #3667) this is a view of that buffer; everywhere else it is a host-built
+/// array, as before.
 pub fn rope_offsets_array(offsets: &[i32]) -> UniquePtr<MlxArray> {
-    from_slice_i32(offsets, &[offsets.len() as i32])
+    step_inputs::stage_i32(offsets, &[offsets.len() as i32])
 }
 
 /// Apply RoPE to a batched tensor using independent per-sequence offsets.

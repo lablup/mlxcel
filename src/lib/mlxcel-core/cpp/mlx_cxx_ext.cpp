@@ -12,6 +12,7 @@
 #include "fused_rope_append.h"      // fused q/k RoPE + KV-append layout (#905).
 #include "kv_inplace_write.h"       // in-place decode KV row write (#1959).
 #include "kv_inplace_scatter.h"     // in-place batched decode KV row write (#3665).
+#include "step_inputs.h"            // persistent decode step inputs (#3667).
 #ifdef MLXCEL_BRIDGE_CUDA_BACKEND
 #include "mlx/backend/cuda/load_staging.h"  // weight upload counters (#1564).
 #if !defined(_WIN32)
@@ -585,6 +586,92 @@ std::unique_ptr<MlxArray> inplace_scatter_rows(
     const MlxArray& pairs) {
     return std::make_unique<MlxArray>(
         mlxcel::turbo::inplace_scatter_rows(dst.inner, src.inner, pairs.inner));
+}
+
+// Persistent decode step inputs (#3667).
+// Implementation in `src/lib/mlxcelverse/kernels/step_inputs.cpp`.
+bool step_inputs_available() {
+    return mlxcel::step_inputs::available();
+}
+
+std::unique_ptr<MlxStepInputs> step_inputs_create(size_t capacity_bytes) {
+    return std::make_unique<MlxStepInputs>(
+        mlxcel::step_inputs::create(capacity_bytes));
+}
+
+void step_inputs_begin_step(const MlxStepInputs& s) {
+    mlxcel::step_inputs::begin_step(*s.state);
+}
+
+namespace {
+std::unique_ptr<MlxArray> step_inputs_stage(
+    const MlxStepInputs& s,
+    const void* data,
+    size_t bytes,
+    bool tail,
+    mlx::core::Dtype dtype,
+    rust::Slice<const int32_t> shape) {
+    mlx::core::Shape sh(shape.begin(), shape.end());
+    mlx::core::array out(0.0f);
+    if (!mlxcel::step_inputs::stage(
+            s.state, data, bytes, 0, tail, dtype, sh, &out)) {
+        return nullptr;
+    }
+    return std::make_unique<MlxArray>(std::move(out));
+}
+} // namespace
+
+std::unique_ptr<MlxArray> step_inputs_stage_i32(
+    const MlxStepInputs& s,
+    rust::Slice<const int32_t> values,
+    rust::Slice<const int32_t> shape,
+    bool tail) {
+    return step_inputs_stage(
+        s,
+        values.data(),
+        values.size() * sizeof(int32_t),
+        tail,
+        mlx::core::int32,
+        shape);
+}
+
+std::unique_ptr<MlxArray> step_inputs_stage_f32(
+    const MlxStepInputs& s,
+    rust::Slice<const float> values,
+    rust::Slice<const int32_t> shape) {
+    return step_inputs_stage(
+        s,
+        values.data(),
+        values.size() * sizeof(float),
+        false,
+        mlx::core::float32,
+        shape);
+}
+
+void step_inputs_stats(const MlxStepInputs& s, rust::Slice<uint64_t> out) {
+    const auto st = mlxcel::step_inputs::stats(*s.state);
+    const uint64_t fields[] = {
+        st.steps,
+        st.uploads,
+        st.upload_copies,
+        st.upload_bytes,
+        st.staged_arrays,
+        st.rejected,
+        st.slot_waits,
+        st.unevaluated,
+    };
+    const size_t n = std::min(out.size(), sizeof(fields) / sizeof(fields[0]));
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = fields[i];
+    }
+}
+
+size_t step_inputs_device_address(const MlxStepInputs& s) {
+    return static_cast<size_t>(mlxcel::step_inputs::device_address(*s.state));
+}
+
+size_t step_inputs_capacity(const MlxStepInputs& s) {
+    return mlxcel::step_inputs::capacity(*s.state);
 }
 
 std::unique_ptr<MlxLoadedWeights> mlx_load_safetensors(rust::Str path) {

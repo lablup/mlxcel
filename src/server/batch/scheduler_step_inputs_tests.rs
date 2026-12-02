@@ -144,10 +144,15 @@ fn run_full_batch_steps(sched: &mut BatchScheduler, steps: usize) -> usize {
     done
 }
 
+/// Blocks per layer slab, as the server's memory plan installs for this
+/// checkpoint at `--parallel 8 --ctx-size 16384`. The pool's own default of 32
+/// would split a layer over several slabs and keep it off the fused read.
+const SLAB_BLOCKS: usize = 512;
+
 /// `filler_words` pads every prompt: a few words keep the batch below the
 /// fused paged read's token floor (the gather path), a few hundred put it
-/// above (the fused v2 launch).
-fn run(filler_words: usize, lookahead: bool) {
+/// above (the fused v2 launch, `fused == true`).
+fn run(filler_words: usize, lookahead: bool, fused: bool) {
     let Some(before_any) = mlxcel_core::memory::unified_alloc_stats() else {
         skip_or_fail("the unified allocation counter exists on the CUDA backend only");
         return;
@@ -187,7 +192,8 @@ fn run(filler_words: usize, lookahead: bool) {
         PreemptionPolicy::default(),
         1,
         DecodeStorageBackend::Auto,
-    );
+    )
+    .with_paged_slab_blocks(Some(vec![SLAB_BLOCKS]));
     install_thread_local_default_stream(sched.generation_stream.as_ref());
     sched.lookahead_force_sync = !lookahead;
 
@@ -199,6 +205,9 @@ fn run(filler_words: usize, lookahead: bool) {
     );
     let paged_before = mlxcel_core::cache::paged_batch_decode_stats();
     let before = mlxcel_core::memory::unified_alloc_stats().expect("CUDA backend");
+    let inputs_before = sched
+        .step_input_buffers()
+        .map(|b| (b.stats(), b.device_address()));
     assert_eq!(
         run_full_batch_steps(&mut sched, MEASURED_STEPS),
         MEASURED_STEPS,
@@ -220,6 +229,37 @@ fn run(filler_words: usize, lookahead: bool) {
         paged_after.v2_launches - paged_before.v2_launches,
         paged_after.gather_fallbacks - paged_before.gather_fallbacks,
     );
+    let v2 = paged_after.v2_launches - paged_before.v2_launches;
+    let gathers = paged_after.gather_fallbacks - paged_before.gather_fallbacks;
+    if fused {
+        assert!(
+            v2 > 0 && gathers == 0,
+            "the fused paged read served the window"
+        );
+    } else {
+        assert!(gathers > 0 && v2 == 0, "the gather path served the window");
+    }
+    // With `MLXCEL_STEP_INPUTS=0` the scheduler has no buffers and the count
+    // below grows by a couple of hundred per step, as it did before #3667.
+    if let (Some((stats_before, address)), Some(buffers)) =
+        (inputs_before, sched.step_input_buffers())
+    {
+        let stats = buffers.stats();
+        eprintln!("step inputs before {stats_before:?}\nstep inputs after  {stats:?}");
+        assert_eq!(buffers.device_address(), address, "the buffer never moves");
+        assert!(stats.steps - stats_before.steps >= MEASURED_STEPS as u64);
+        assert!(stats.staged_arrays > stats_before.staged_arrays);
+        assert_eq!(stats.rejected, 0, "every step fit the buffer");
+        assert_eq!(
+            stats.unevaluated, 0,
+            "every staged array was read in its own step"
+        );
+        assert_eq!(
+            stats.uploads - stats_before.uploads,
+            stats.steps - stats_before.steps,
+            "one upload per decode step"
+        );
+    }
     assert_eq!(
         (after.requests + after.moves) - (before.requests + before.moves),
         0,
@@ -231,17 +271,17 @@ fn run(filler_words: usize, lookahead: bool) {
 #[test]
 #[ignore = "needs a real checkpoint and the CUDA backend"]
 fn steady_decode_requests_no_unified_buffers_on_the_gather_path() {
-    run(8, false);
+    run(8, false, false);
 }
 
 #[test]
 #[ignore = "needs a real checkpoint and the CUDA backend"]
 fn steady_decode_requests_no_unified_buffers_on_the_fused_path() {
-    run(600, false);
+    run(600, false, true);
 }
 
 #[test]
 #[ignore = "needs a real checkpoint and the CUDA backend"]
 fn steady_decode_requests_no_unified_buffers_with_the_lookahead_pipeline() {
-    run(600, true);
+    run(600, true, true);
 }

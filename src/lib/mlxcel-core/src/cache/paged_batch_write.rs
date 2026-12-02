@@ -169,7 +169,9 @@ impl PagedBlockPool {
             let v_rows = ffi::transpose_axes(v, &[0, 2, 1, 3]);
             for (slab, pairs) in batched {
                 let n = (pairs.len() / 2) as i32;
-                let pairs = ffi::from_slice_i32(&pairs, &[n, 2]);
+                // A view of the persistent step-input buffer inside a CUDA
+                // decode step (issue #3667), a host-built array otherwise.
+                let pairs = crate::step_inputs::stage_i32(&pairs, &[n, 2]);
                 let old_k =
                     std::mem::replace(&mut self.pool_k[layer_idx][slab], cxx::UniquePtr::null());
                 let old_v =

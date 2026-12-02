@@ -2057,7 +2057,7 @@ impl PagedBlockPool {
                     local.push((rows[j] % per_slab) as i32);
                     j += 1;
                 }
-                let idx = ffi::from_slice_i32(&local, &[local.len() as i32]);
+                let idx = crate::step_inputs::stage_i32_tail(&local, &[local.len() as i32]);
                 parts.push(ffi::take(&slabs[slab_i], &idx, 0));
                 i = j;
             }
@@ -2568,10 +2568,12 @@ impl PagedBlockPool {
         }
 
         let n_states = states.len() as i32;
-        let rows_arr = ffi::from_slice_i32(&rows, &[rows.len() as i32]);
-        let off_arr = ffi::from_slice_i32(&row_offsets, &[n_states + 1]);
-        let ls_arr = ffi::from_slice_i32(&logical_starts, &[n_states]);
-        let vl_arr = ffi::from_slice_i32(&visible_lens, &[n_states]);
+        // Views of the persistent step-input buffer inside a CUDA decode step
+        // (issue #3667), host-built arrays everywhere else.
+        let rows_arr = crate::step_inputs::stage_i32_tail(&rows, &[rows.len() as i32]);
+        let off_arr = crate::step_inputs::stage_i32(&row_offsets, &[n_states + 1]);
+        let ls_arr = crate::step_inputs::stage_i32(&logical_starts, &[n_states]);
+        let vl_arr = crate::step_inputs::stage_i32(&visible_lens, &[n_states]);
 
         // The kernel reads Q and writes its output in f32 deterministically (it
         // never re-specialises by dtype). Cast Q in and the result back to Q's

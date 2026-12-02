@@ -878,6 +878,10 @@ pub struct BatchScheduler {
     /// machine and every invalidation trigger.
     decode_lookahead: Option<DecodeLookahead>,
 
+    /// Persistent per-step input buffers (#3667): resolved at the first
+    /// decode step, `On` only on CUDA. See [`step_inputs`].
+    step_inputs: step_inputs::StepInputsSlot,
+
     /// `MLXCEL_FORCE_SYNC` kill switch, read once at construction (mirrors the
     /// CLI generation loop's hoisted env probe). When `true` the scheduler
     /// never engages the lookahead pipeline and every decode tick runs
@@ -1141,6 +1145,7 @@ mod request_memory;
 mod run_loop;
 mod shared_budget;
 mod speculative_finalize;
+mod step_inputs;
 pub(crate) mod step_rows;
 
 #[cfg(test)]

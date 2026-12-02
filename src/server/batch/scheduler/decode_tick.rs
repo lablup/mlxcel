@@ -600,7 +600,14 @@ impl BatchScheduler {
                 _ => return,
             }
         }
-        let input = mlxcel_core::from_slice_i32(&last_tokens, &[seq_ids.len() as i32, 1]);
+        let _step_inputs = match self.begin_step_inputs() {
+            Ok(scope) => scope,
+            Err(msg) => {
+                self.fail_forward_rows(seq_ids, &msg);
+                return;
+            }
+        };
+        let input = mlxcel_core::step_inputs::stage_i32(&last_tokens, &[seq_ids.len() as i32, 1]);
         self.decode_lookahead = self.prime_lookahead_with_input(seq_ids, &input, &params);
     }
 
@@ -716,8 +723,19 @@ impl BatchScheduler {
             // (reshape + int32 cast to match the synchronous from_slice_i32
             // dtype), keeping the GPU busy through the host read below. This
             // appends a second speculative KV position per sequence.
-            let next_input = mlxcel_core::engine::lookahead_feedback_input(&la.tokens);
-            self.prime_lookahead_with_input(seq_ids, &next_input, params)
+            // The token ids stay on the device, so nothing is staged for
+            // them; the step's other inputs (RoPE offsets, page tables, write
+            // slots) go through the persistent buffers (#3667).
+            match self.begin_step_inputs() {
+                Ok(_step_inputs) => {
+                    let next_input = mlxcel_core::engine::lookahead_feedback_input(&la.tokens);
+                    self.prime_lookahead_with_input(seq_ids, &next_input, params)
+                }
+                Err(msg) => {
+                    self.fail_lookahead_readback(la, None, &msg);
+                    return;
+                }
+            }
         };
 
         // Step 2: read step n's tokens to host (the sync point) and finish-check.
@@ -919,7 +937,14 @@ impl BatchScheduler {
             last_tokens.push(*seq.generated_tokens.last().unwrap_or(&0));
         }
 
-        let input = mlxcel_core::from_slice_i32(&last_tokens, &[b as i32, 1]);
+        let _step_inputs = match self.begin_step_inputs() {
+            Ok(scope) => scope,
+            Err(msg) => {
+                self.fail_forward_rows(seq_ids, &msg);
+                return;
+            }
+        };
+        let input = mlxcel_core::step_inputs::stage_i32(&last_tokens, &[b as i32, 1]);
 
         debug_assert!(
             {
@@ -1094,7 +1119,14 @@ impl BatchScheduler {
             .unwrap_or_default();
         self.enforce_max_kv_size_for(seq_id, retention);
 
-        let input = mlxcel_core::from_slice_i32(&[last_token], &[1, 1]);
+        let _step_inputs = match self.begin_step_inputs() {
+            Ok(scope) => scope,
+            Err(msg) => {
+                self.fail_forward_rows(std::slice::from_ref(&seq_id), &msg);
+                return;
+            }
+        };
+        let input = mlxcel_core::step_inputs::stage_i32(&[last_token], &[1, 1]);
         self.run_engine_step(std::slice::from_ref(&seq_id), &input);
     }
 
