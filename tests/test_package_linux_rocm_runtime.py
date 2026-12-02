@@ -115,7 +115,7 @@ class BuildPlanTests(unittest.TestCase):
         self.assertNotIn("licenses/rocblas/README.md", got)
 
     def test_rccl_is_opt_in_and_arch_filtered(self):
-        for pattern in ("librccl.so*", "libamd_smi.so*", "librocm-core.so*"):
+        for pattern in pkg.RCCL_LIBRARIES:
             shared_object(self.sdk / "lib", pattern)
         for component in ("rccl", "amd-smi-lib"):
             touch(self.sdk / "share/doc" / component / "LICENSE.txt")
@@ -130,8 +130,14 @@ class BuildPlanTests(unittest.TestCase):
         for name in ("librccl", "libamd_smi", "librocm-core"):
             self.assertEqual(os.readlink(dest / "lib" / f"{name}.so"), f"{name}.so.1")
             self.assertTrue((dest / "lib" / f"{name}.so.1").is_file())
+        for dep in ("nl_3", "nl_genl_3", "mnl"):
+            private_lib = dest / "lib/rocm_sysdeps/lib" / f"librocm_sysdeps_{dep}.so.1"
+            self.assertTrue(private_lib.is_file())
         self.assertTrue((dest / ".kpack/rccl_lib_gfx1151.kpack").is_file())
         self.assertFalse((dest / ".kpack/rccl_lib_gfx1201.kpack").exists())
+        (self.sdk / "lib/librccl.so").unlink()
+        with self.assertRaisesRegex(pkg.PackagingError, r"lib/librccl\.so"):
+            pkg.build_plan(self.sdk, ["gfx1151"], [], with_rccl=True)
         (self.sdk / ".kpack/rccl_lib_gfx1151.kpack").unlink()
         with self.assertRaisesRegex(pkg.PackagingError, "rccl_lib_gfx1151"):
             pkg.build_plan(self.sdk, ["gfx1151"], [], with_rccl=True)

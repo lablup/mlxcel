@@ -99,6 +99,16 @@ RUNTIME_LIBRARIES = (
     "rocm_sysdeps/lib/librocm_sysdeps_bz2.so*",
 )
 
+# RCCL links AMD SMI, which in turn needs the SDK-private netlink libraries.
+RCCL_LIBRARIES = (
+    "librccl.so*",
+    "libamd_smi.so*",
+    "librocm-core.so*",
+    "rocm_sysdeps/lib/librocm_sysdeps_nl_3.so*",
+    "rocm_sysdeps/lib/librocm_sysdeps_nl_genl_3.so*",
+    "rocm_sysdeps/lib/librocm_sysdeps_mnl.so*",
+)
+
 # Directories copied whole: the amdgcn device libraries comgr links into
 # every JIT-compiled kernel, and the headers hiprtc compiles against
 # (hip/hip_runtime.h, hip/hip_fp16.h and hip/hip_bfloat16.h and what they
@@ -292,7 +302,7 @@ def build_plan(
     families = KPACK_FAMILIES
     if with_rccl:
         families += ("rccl_lib",)
-        libraries += ("librccl.so*", "libamd_smi.so*", "librocm-core.so*")
+        libraries += RCCL_LIBRARIES
         components += ("rccl", "amd-smi-lib")
 
     # A bundle without kernel data for a target would load on that GPU and
@@ -309,6 +319,10 @@ def build_plan(
 
     plan = Plan()
     missing: list[str] = []
+
+    # IREE dlopens the unversioned name; SONAME-only installations cannot work.
+    if with_rccl and not (root / "lib/librccl.so").is_file():
+        missing.append(str(root / "lib/librccl.so"))
 
     for pattern in libraries:
         matches = sorted((root / "lib").glob(pattern))

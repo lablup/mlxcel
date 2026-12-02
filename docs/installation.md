@@ -1484,8 +1484,14 @@ release workflow publishes binaries only, not the bundle.
 
 For a build with the IREE HIP backend (`IREE_ROCM_HOME`, `xla-iree`), pass
 `--with-rccl` to the packager. IREE opens `librccl.so` by name; this option
-adds RCCL, AMD SMI, rocm-core and RCCL kernel archives for the requested
-`--arch` targets. The default bundle and the sizes above exclude RCCL.
+adds RCCL, AMD SMI (including its private netlink libraries), rocm-core and
+RCCL kernel archives for the requested `--arch` targets. The default bundle
+and the sizes above exclude RCCL. For `gfx1151`, adding RCCL gives a 161 MiB
+archive (603 MiB extracted), up from 140 MiB (574 MiB extracted).
+AMD's Ubuntu 24.04 ROCm 10.1.0-3 packages
+provide RCCL archives for six of the seven release targets, but not `gfx1150`.
+Requesting that target with `--with-rccl` fails rather than producing a
+bundle with missing kernels.
 
 ### Current status
 
