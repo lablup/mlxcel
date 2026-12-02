@@ -190,3 +190,8 @@ s11-03,2026-12-02,11-gemv-anatomy,microbench,TC4 weight loads only (no math),nvc
 s11-04,2026-12-02,11-gemv-anatomy,microbench,TC4 software prefetch depth 4,nvcc -O3 sm_100a,n/a,per launch,gemv,24.05,us,depth 2 26.13
 s11-05,2026-12-02,11-gemv-anatomy,microbench,TC4 fragment-ordered weights w8,nvcc -O3 sm_100a,n/a,per launch,gemv,21.08,us,bit-identical; down 5376x21504 w16 23.68 from 29.78
 s11-06,2026-12-02,11-gemv-anatomy,model,graph-node trace kernels per decoded token,test-fast,on,82 tokens,kernels_per_token,1759,count,651 average under 5 us
+s12-01,2026-12-02,12-vllm-review,model,vLLM 0.34.0 graph-node trace,vllm,full graphs,pp512 tg128,kernels_per_token,934,count,8.08 ms kernel time per token
+s12-02,2026-12-02,12-vllm-review,model,mlxcel graph-node trace,test-fast,on,pp64 tg64,kernels_per_token,1759,count,about 12 ms per token
+s12-03,2026-12-02,12-vllm-review,model,mlxcel graphs off exact rms_norm per token,test-fast,off,pp64 tg64,rms_norm_ms_per_token,3.43,ms,rms_norm_small 128x6 single row 6.6 us in model vs 1.75 us warm microbench
+s12-04,2026-12-02,12-w4a4-decode,model,MLXCEL_NVFP4_W4A4_DECODE=1 fused prep + cuBLASLt (parked),test-fast,on,pp512/tg128,decode,73.03,tok/s,default 83.09; graphs off 66.11 vs 63.80
+s12-05,2026-12-02,12-w4a4-decode,model,MLP kernel time per layer W4A4 vs TC GEMV,test-fast,off,pp64 tg64,mlp_us_per_layer,68.0,us,TC GEMV 76.9

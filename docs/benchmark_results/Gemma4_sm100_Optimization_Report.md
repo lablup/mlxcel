@@ -304,6 +304,26 @@ The loads, not the arithmetic, set the time, and adding loads in flight per warp
 
 The graph-node trace (`nsys --cuda-graph-trace=node`, 82 decoded tokens) also counts 1759 kernels per decoded token, 29 per layer, 651 of them averaging under 5 us. The microbenchmark floor of a near-empty kernel in a graph is 1.4 us, so kernel boundaries alone account for about 2.5 ms of the 12 ms token. Reducing the kernel count (fusing the norms, RoPE, residual adds and copies around each projection) and overlapping kernel prologues with the previous kernel's tail (programmatic dependent launch) are the next steps; each GEMV kernel's 2 to 5 us ramp is part of the same cost.
 
+## Step 12: what vLLM does differently at batch 1 (reviewed, W4A4 decode parked)
+
+`nsys --cuda-graph-trace=node` over one vLLM 0.34.0 generation (512-token prompt, 128 tokens, same checkpoint, same B200) counts 934 kernels and 8.08 ms of kernel time per decoded token; mlxcel runs 1759 kernels in about 12 ms. Per layer, vLLM runs:
+
+| vLLM kernel | Per token | Time | What it is |
+|-------------|-----------|------|-----------|
+| `Sm100BlockScaledPersistentDenseGemmKernel` (FlashInfer CUTLASS, tcgen05) | 60 | 22.0 us | MLP gate and up as one W4A4 NVFP4 GEMM (43008 x 5376) |
+| `Sm100BlockScaledSplitKGemmKernel` | 60 | 12.8 us | MLP down, W4A4, split-K |
+| `nvjet` 64x8 split-K, 128x8 (cuBLAS) | 70, 50 | 21.1, 28.5 us | bf16 attention projections, q/k/v merged |
+| `triton_red_fused_add_rms_norm_scaled_fp4_quant`, `triton_red_fused_add_mul_rms_norm` | 60 each | 7.8, 8.5 us | residual add, RMSNorm and the FP4 activation quantization in one kernel |
+| `cvt_fp16_to_fp4`, `triton_poi_fused_gelu_mul_scaled_fp4_quant` | 120, 60 | 1.9, 1.7 us | activation quantization, GELU x up fused with it |
+| `fmhaSm100f...QkvE4m3...` (TRT-LLM) | 50 + 10 | 6.9, 9.8 us | attention over an FP8 KV cache |
+| fused q/k norm + RoPE + cache write (`triton_per_fused_...rms_norm...`) | 59 x 3 | 1.4 to 3.6 us | |
+
+Three differences carry the gap. The MLP runs as W4A4 on the tensor cores' FP4 path with gate and up merged (34.8 us per layer against mlxcel's 76.9 us of W16A4 GEMV); the checkpoint's `input_scale` exists for this. Every RMSNorm is fused with the residual add before it and the quantization after it. And q/k norm, RoPE and the KV write are fused per layer.
+
+Exact kernel durations with graphs off (82 tokens) put mlxcel's decode token at: bf16 attention GEMV 3.87 ms, NVFP4 MLP GEMV 4.61 ms, RMSNorm 3.43 ms. The RMSNorm share is the surprise: `rms_norm_small` over one 5376-wide row takes 6.6 us in the model against 1.75 us in a warm-L2 microbenchmark; the norm weight and the input come from L2 or HBM cold after a 65 MB GEMV, and the kernel's two dependent load rounds each pay that latency (a 10 KB cold read adds 2.7 us in isolation). Keeping the weights in managed or device memory makes no difference (7.55 against 7.59 us).
+
+W4A4 decode was tried behind `MLXCEL_NVFP4_W4A4_DECODE=1` (not merged): one kernel computes the tensor amax, the FP4 codes, the tiled block scales and alpha (5.6 us, replacing five kernels that took 14 us), the tiled weight scales are swizzled once and cached, and cuBLASLt runs the block-scaled GEMM (gate/up 15.1 us, down 15.8 + 5.2 us split-K reduce). Kernel time per layer drops from 76.9 to 68.0 us and decode with graphs off rises from 63.8 to 66.1 tok/s, but with graphs on it falls from 83.1 to 73.1 tok/s: each cuBLASLt call is stream-captured into a child graph on every step. The weight-scale cache does not move W4A4 prefill (pp512 10214 against 10434 tok/s, pp2048 11297 against 11252). The patch is kept out of tree; the W4A4 MLP needs an in-house tcgen05 block-scaled kernel that is a plain graph node, not cuBLASLt.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
