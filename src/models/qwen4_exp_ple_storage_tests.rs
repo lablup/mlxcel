@@ -283,6 +283,7 @@ fn external_equals_resident_for_every_layout_and_quantization() {
 
 #[test]
 fn affine_bit_widths_match_full_shard_dequantization() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let ids = IDS.map(|id| id as i32);
     let indices = mlxcel_core::from_slice_i32(&ids, &[ids.len() as i32]);
     for bits in [1, 2, 3, 4, 5, 6, 8] {
