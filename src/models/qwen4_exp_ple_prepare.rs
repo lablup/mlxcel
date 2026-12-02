@@ -204,15 +204,21 @@ fn build_ranges(
                 dims.iter().filter_map(Value::as_u64).collect()
             });
         let [row_count, words] = shape[..] else {
-            bail!("PLE tensor {prefix}.weight has an invalid Q4 shape layout: {shape:?}");
+            bail!("PLE tensor {prefix}.weight has an invalid quantized shape layout: {shape:?}");
         };
-        let width = words
-            .checked_mul(8)
-            .and_then(|width| usize::try_from(width).ok())
-            .filter(|&width| width > 0 && words % 4 == 0)
+        let alignment = current.row_alignment();
+        let words_per_block = (current.packed_row_bytes(alignment) / 4) as u64;
+        if words == 0 || !words.is_multiple_of(words_per_block) {
+            bail!(
+                "PLE tensor {prefix}.weight shape {shape:?} requires a positive row_width divisible by the row alignment {alignment}"
+            );
+        }
+        let width = (words / words_per_block)
+            .checked_mul(alignment as u64)
+            .filter(|&width| width <= i32::MAX as u64 && words <= i32::MAX as u64 / 32)
             .ok_or_else(|| {
-                anyhow!("PLE tensor {prefix}.weight has an invalid Q4 shape layout: {shape:?}")
-            })?;
+                anyhow!("PLE tensor {prefix}.weight row_width exceeds the MLX i32 dimension limit")
+            })? as usize;
         if row_width != 0 && width != row_width {
             bail!(
                 "PLE shards disagree on row_width: {prefix} has {width}, earlier shards have {row_width}"
@@ -222,7 +228,7 @@ fn build_ranges(
         let groups = (row_width / current.group_size()) as u64;
         for &(name, ..) in current.tensors().iter().skip(1) {
             if entry[name]["shape"] != json!([row_count, groups]) {
-                bail!("PLE tensor {prefix}.{name} has an invalid Q4 shape layout");
+                bail!("PLE tensor {prefix}.{name} has an invalid quantized shape layout");
             }
         }
         entry.insert("row_start".to_string(), json!(row_start));

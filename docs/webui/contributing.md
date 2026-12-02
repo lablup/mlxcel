@@ -9,7 +9,8 @@ This page is the map for changing the bundled WebUI. The linked documents are th
 | Path | What it is | Edited by hand? |
 |---|---|---|
 | `webui/` | The React and TypeScript source of the WebUI, its tests, and its pinned `package.json` / `pnpm-lock.yaml`. | Yes |
-| `src/webui/assets/` | The generated shipping bundle that Cargo embeds into the binaries, with `mlxcel-webui-manifest.json` and `third-party-licenses.txt`. | No, regenerate it |
+| `src/webui/assets/` | The generated shipping bundle that Cargo embeds into the binaries, with `mlxcel-webui-manifest.json` and `third-party-licenses.txt`. Gitignored, built by `make webui`. | No, regenerate it |
+| `src/webui/placeholder/` | The committed page Cargo embeds when the bundle was not built. | Rarely; then run `build_bundle.py --write-placeholder-manifest` |
 | `src/server/webui/` | The Rust side: static router, security wrapper, typed UI API adapters. | Yes |
 | `docs/webui/api.yaml` | The machine contract for `{api_prefix}/ui-api/v1`. | Yes, contract first |
 | `docs/webui/generated/ui-api.d.ts` | TypeScript declarations generated from `api.yaml`. | No, regenerate it |
@@ -51,11 +52,11 @@ python3 scripts/webui/build_bundle.py
 make verify-webui-bundle
 ```
 
-`build_bundle.py` checks the toolchain versions, builds, writes the manifest, and validates budgets. Commit the regenerated `src/webui/assets/` together with the source change. `make verify-webui-bundle` rebuilds twice from clean and fails on any byte difference from the committed assets, a stale source digest, or an exceeded budget. `pnpm --dir webui run build` alone is not a shipping build. Details: [bundling.md](bundling.md).
+`build_bundle.py` checks the toolchain versions, builds, writes the manifest, and validates budgets. The bundle is gitignored, so commit only the source change. `make verify-webui-bundle` rebuilds twice from clean and fails when the two builds differ by a byte or exceed a budget. `pnpm --dir webui run build` alone is not a shipping build. Details: [bundling.md](bundling.md).
 
 ## Rust builds stay offline
 
-Cargo embeds the committed files in `src/webui/assets/`; it never runs Node or downloads frontend packages, so a Rust-only contributor needs no JavaScript toolchain. The UI is behind the `webui` Cargo feature, which is on by default:
+Cargo embeds the bundle in `src/webui/assets/` when `make webui` built it, and the committed placeholder page in `src/webui/placeholder/` otherwise; it never runs Node or downloads frontend packages, so a Rust-only contributor needs no JavaScript toolchain. Set `MLXCEL_REQUIRE_WEBUI_BUNDLE=1` to make a missing bundle a build error, as release builds do. The UI is behind the `webui` Cargo feature, which is on by default:
 
 | Build | WebUI |
 |---|---|

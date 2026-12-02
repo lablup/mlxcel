@@ -206,6 +206,11 @@ impl BatchScheduler {
             speculative_slice_grant_budget: 0,
             paged_handoff_geometry: None,
             decode_lookahead: None,
+            step_inputs: Default::default(),
+            decode_padding: mlxcel_core::step_inputs::padding_enabled(),
+            decode_pad_rows: Vec::new(),
+            #[cfg(test)]
+            decode_padded_forwards: 0,
             // Honor MLXCEL_FORCE_SYNC=1 as the pipeline kill switch, probed once
             // here (the server worker is long-lived, so a per-tick getenv would
             // be pure overhead).
