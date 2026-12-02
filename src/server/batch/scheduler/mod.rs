@@ -518,6 +518,8 @@ pub struct BatchScheduler {
     ///
     /// Defaults to [`KVCacheMode::Fp16`] (bit-exact baseline).
     kv_cache_mode: KVCacheMode,
+    /// Per-layer FP8 KV scales from the checkpoint (issue #3666).
+    paged_kv_scales: Option<Vec<mlxcel_core::cache::PagedKvScale>>,
 
     /// server-wide batch KV quantization configuration.
     ///
@@ -878,6 +880,22 @@ pub struct BatchScheduler {
     /// machine and every invalidation trigger.
     decode_lookahead: Option<DecodeLookahead>,
 
+    /// Persistent per-step input buffers (#3667): resolved at the first
+    /// decode step, `On` only on CUDA. See [`step_inputs`].
+    step_inputs: step_inputs::StepInputsSlot,
+
+    /// Whether a pooled decode step is padded to its bucket (#3667): the
+    /// `MLXCEL_DECODE_PADDING` resolution, read once at construction.
+    decode_padding: bool,
+
+    /// The open pad rows of [`Self::decode_padding`], reused from step to
+    /// step and closed when the batch empties.
+    decode_pad_rows: Vec<SequenceId>,
+
+    /// Decode forwards that ran with pad rows.
+    #[cfg(test)]
+    decode_padded_forwards: usize,
+
     /// `MLXCEL_FORCE_SYNC` kill switch, read once at construction (mirrors the
     /// CLI generation loop's hoisted env probe). When `true` the scheduler
     /// never engages the lookahead pipeline and every decode tick runs
@@ -1141,6 +1159,7 @@ mod request_memory;
 mod run_loop;
 mod shared_budget;
 mod speculative_finalize;
+mod step_inputs;
 pub(crate) mod step_rows;
 
 #[cfg(test)]
@@ -1259,6 +1278,10 @@ mod scheduler_lookahead_read_failure_tests;
 #[cfg(test)]
 #[path = "../scheduler_real_batch_parity_tests.rs"]
 mod scheduler_real_batch_parity_tests;
+
+#[cfg(test)]
+#[path = "../scheduler_step_inputs_tests.rs"]
+mod scheduler_step_inputs_tests;
 
 #[cfg(test)]
 #[path = "../scheduler_prompt_cache_metrics_tests.rs"]

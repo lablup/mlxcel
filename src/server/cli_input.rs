@@ -594,6 +594,10 @@ pub struct ServerStartupInput {
     /// budget kept free at admission while rows decode. `None` = the default.
     pub kv_admission_watermark: Option<f64>,
 
+    /// `--gpu-memory-utilization` (issue #3664): share of device memory the
+    /// CUDA server startup plan sizes against. `None` = the default.
+    pub gpu_memory_utilization: Option<f64>,
+
     /// `--enable-vlm-prefix-cache` (#124 step c). Default off. Enables
     /// experimental VLM prompt-prefix cache sharing for multi-turn same-image
     /// conversations; forwarded verbatim to the scheduler.
@@ -968,6 +972,31 @@ impl ServerStartupInput {
             self.kv_cache_mode_legacy.as_deref(),
         )
         .map_err(|e| anyhow::anyhow!("KV cache mode error: {e}"))?;
+        // FP8 E4M3 paged pool storage (issue #3666): an explicit `fp8` needs
+        // CUDA sm_89+, and with no KV flag a checkpoint that declares an FP8
+        // KV cache (`kv_cache_quant_algo: FP8`) selects it on such a device.
+        // Resolved here, after the environment defaults, so the device probe
+        // never runs before MLX's startup configuration.
+        let kv_flags_given = self.cache_type_k.is_some()
+            || self.cache_type_v.is_some()
+            || self.kv_cache_mode_legacy.is_some()
+            || self.kv_bits != 0;
+        let checkpoint_fp8 =
+            !kv_flags_given && crate::cli::kv_fp8::checkpoint_declares_fp8_kv(&self.model_path);
+        let (kv_cache_mode, fp8_line) = if kv_cache_mode == mlxcel_core::cache::KVCacheMode::Fp8E4m3
+            || checkpoint_fp8
+        {
+            crate::cli::kv_fp8::resolve_server_fp8_kv(
+                kv_cache_mode,
+                kv_flags_given,
+                checkpoint_fp8,
+                crate::cli::kv_fp8::fp8_kv_support(mlxcel_core::hardware::cuda_compute_capability()),
+            )
+            .map_err(|e| anyhow::anyhow!("KV cache mode error: {e}"))?
+        } else {
+            (kv_cache_mode, None)
+        };
+        startup_notices.extend(fp8_line.map(StartupNotice::info));
         startup_notices.extend(
             crate::cli::turbo_args::kv_cache_mode_precedence_notice(
                 self.cache_type_k.as_deref(),
@@ -989,6 +1018,14 @@ impl ServerStartupInput {
             self.kv_skip_last_layer,
         )
         .map_err(|e| anyhow::anyhow!("batch KV cache quant error: {e}"))?;
+        // #3666: `--kv-bits` builds its own int8/Turbo cache layout, which the
+        // fp8 pool cannot back, so the two would leave the plan halved over an
+        // unquantized-to-fp8 layout. Refuse the combination outright.
+        crate::cli::kv_fp8::reject_fp8_with_batch_kv_quant(
+            kv_cache_mode,
+            batch_kv_quant.is_enabled(),
+        )
+        .map_err(|e| anyhow::anyhow!("KV cache mode error: {e}"))?;
 
         // issue #1350: substitute the KV cache mode this model family can
         // really run. Done here, at the single fallible startup boundary, so
@@ -1359,6 +1396,7 @@ impl ServerStartupInput {
             // to a block count on the worker thread).
             kv_cache_budget: self.kv_cache_budget,
             kv_admission_watermark: self.kv_admission_watermark,
+            gpu_memory_utilization: self.gpu_memory_utilization,
             // forward the experimental VLM prefix-cache toggle (#124 step c).
             enable_vlm_prefix_cache: self.enable_vlm_prefix_cache,
             // forward the resolved CORS policy: the b10621 flags, or the

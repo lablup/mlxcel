@@ -592,6 +592,7 @@ fn main() -> Result<()> {
         args.turbo.cache_type_v.as_deref(),
         args.turbo.kv_cache_mode.as_deref(),
     )
+    .and_then(|mode| mlxcel::cli::kv_fp8::reject_fp8_without_pool(mode, "bench_decode"))
     .map_err(|err| anyhow::anyhow!("{err}"))?;
     // `resolve_kv_cache_mode` does not log the split-versus-legacy precedence
     // line (#2722), and this binary installs no tracing subscriber, so it goes

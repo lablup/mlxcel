@@ -628,6 +628,11 @@ pub struct ServerStartupConfig {
     /// #2088). `None` keeps [`crate::server::DEFAULT_KV_ADMISSION_WATERMARK`].
     pub kv_admission_watermark: Option<f64>,
 
+    /// CUDA startup memory plan utilization (`--gpu-memory-utilization`,
+    /// issue #3664). `None` keeps
+    /// [`crate::server::memory_plan::DEFAULT_GPU_MEMORY_UTILIZATION`].
+    pub gpu_memory_utilization: Option<f64>,
+
     /// maximum number of responses kept in the
     /// [`crate::server::responses_store::ResponsesStore`]. `0` disables
     /// response persistence entirely, in which case `GET /v1/responses/:id`
@@ -913,6 +918,7 @@ impl Default for ServerStartupConfig {
             // `--kv-cache-budget none`.
             kv_cache_budget: Some(crate::memory_estimate::PagedBudgetDirective::Auto),
             kv_admission_watermark: None,
+            gpu_memory_utilization: None,
             responses_store_max_entries: 1024,
             responses_store_max_bytes: super::responses_store::DEFAULT_RESPONSES_STORE_MAX_BYTES,
             responses_store_ttl_secs: 3600,
@@ -3815,6 +3821,8 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
     // default action or, as a container's PID 1, ignoring the signal.
     let _ = crate::server::shutdown::install();
     log_startup_notices(&startup);
+    // The model worker reads it when it plans CUDA memory (#3664).
+    crate::server::memory_plan::install_gpu_memory_utilization(startup.gpu_memory_utilization);
 
     // `--image-model` with no `-m` (#2825): no chat checkpoint exists, so
     // `model_path` is empty. Every consumer of it below is either skipped or
