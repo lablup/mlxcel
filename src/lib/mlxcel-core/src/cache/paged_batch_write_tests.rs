@@ -130,14 +130,17 @@ fn write_decode_rows_matches_per_row_writes_f16() {
 }
 
 /// With the CUDA port the rows whose blocks already own a pool row go through
-/// one write per side; the fresh block (sequence 3 at step 1, sequence 2 at
-/// step 2) is written per row. Without the port every row is per-row.
+/// one write per side. At the first step sequence 3 (4 tokens) starts a fresh
+/// block, which is written per row; at the second step that block owns its
+/// row and all four rows take the batched write. Without the port every row
+/// is per-row.
 fn check_routing(summaries: &[DecodeRowsWrite]) {
     let inplace = ffi::inplace_scatter_rows_available() && crate::cache::kv_inplace_write_enabled();
     for (s, summary) in summaries.iter().enumerate() {
         assert_eq!(summary.batched_rows + summary.per_row, 4, "step {s}");
         if inplace {
-            assert_eq!(summary.batched_rows, 3, "step {s}: {summary:?}");
+            let batched = if s == 0 { 3 } else { 4 };
+            assert_eq!(summary.batched_rows, batched, "step {s}: {summary:?}");
             assert_eq!(summary.batched_launches, 2, "step {s}: {summary:?}");
         } else {
             assert_eq!(summary.per_row, 4, "step {s}: {summary:?}");
