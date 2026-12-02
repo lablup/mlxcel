@@ -206,11 +206,16 @@ fn new_scheduler(
         DecodeStorageBackend::Auto,
     )
     .with_paged_slab_blocks(Some(vec![SLAB_BLOCKS]));
-    let sched = if fp8_arm() {
+    let mut sched = if fp8_arm() {
         sched.with_kv_cache_mode(mlxcel_core::cache::KVCacheMode::Fp8E4m3)
     } else {
         sched
     };
+    // These tests count the eager step's allocations and its gather or fused
+    // read choice (#3667). A decode-graph step always takes the fused read and
+    // plans it per page tier (#3668), so it is covered by
+    // `scheduler_decode_graphs_tests`, not here.
+    sched.decode_graph_mode = mlxcel_core::step_graph::DecodeGraphMode::Off;
     install_thread_local_default_stream(sched.generation_stream.as_ref());
     (sched, prompts)
 }
