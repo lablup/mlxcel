@@ -1391,6 +1391,16 @@ std::unique_ptr<MlxArray> astype(const MlxArray& a, int32_t dtype) {
     return std::make_unique<MlxArray>(mlx::core::astype(a.inner, to_dtype(dtype)));
 }
 
+// FP8 E4M3 storage conversion (issue #3666): `uint8` bytes holding E4M3
+// values, the representation the pinned MLX uses in place of a float8 dtype.
+std::unique_ptr<MlxArray> to_fp8(const MlxArray& a) {
+    return std::make_unique<MlxArray>(mlx::core::to_fp8(a.inner));
+}
+
+std::unique_ptr<MlxArray> from_fp8(const MlxArray& a, int32_t dtype) {
+    return std::make_unique<MlxArray>(mlx::core::from_fp8(a.inner, to_dtype(dtype)));
+}
+
 // Copy.
 std::unique_ptr<MlxArray> copy(const MlxArray& a) {
     return std::make_unique<MlxArray>(mlx::core::copy(a.inner));

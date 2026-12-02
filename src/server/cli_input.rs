@@ -970,6 +970,30 @@ impl ServerStartupInput {
             self.kv_cache_mode_legacy.as_deref(),
         )
         .map_err(|e| anyhow::anyhow!("KV cache mode error: {e}"))?;
+        // FP8 E4M3 paged pool storage (issue #3666): an explicit `fp8` needs
+        // CUDA sm_89+, and with no KV flag a checkpoint that declares an FP8
+        // KV cache (`kv_cache_quant_algo: FP8`) selects it on such a device.
+        // Resolved here, after the environment defaults, so the device probe
+        // never runs before MLX's startup configuration.
+        let kv_flags_given = self.cache_type_k.is_some()
+            || self.cache_type_v.is_some()
+            || self.kv_cache_mode_legacy.is_some();
+        let checkpoint_fp8 =
+            !kv_flags_given && crate::cli::kv_fp8::checkpoint_declares_fp8_kv(&self.model_path);
+        let (kv_cache_mode, fp8_line) = if kv_cache_mode == mlxcel_core::cache::KVCacheMode::Fp8E4m3
+            || checkpoint_fp8
+        {
+            crate::cli::kv_fp8::resolve_server_fp8_kv(
+                kv_cache_mode,
+                kv_flags_given,
+                checkpoint_fp8,
+                crate::cli::kv_fp8::fp8_kv_support(mlxcel_core::hardware::cuda_compute_capability()),
+            )
+            .map_err(|e| anyhow::anyhow!("KV cache mode error: {e}"))?
+        } else {
+            (kv_cache_mode, None)
+        };
+        startup_notices.extend(fp8_line.map(StartupNotice::info));
         startup_notices.extend(
             crate::cli::turbo_args::kv_cache_mode_precedence_notice(
                 self.cache_type_k.as_deref(),

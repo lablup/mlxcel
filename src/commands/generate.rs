@@ -553,7 +553,7 @@ fn print_kv_cache_mode_banner(
                  ~5.1x total KV savings){kv_cache_mode_suffix}"
             );
         }
-        KVCacheMode::Fp16 => {
+        KVCacheMode::Fp16 | KVCacheMode::Fp8E4m3 => {
             // Fp16 is the default and normally announces nothing. When it is
             // the *result* of a substitution the operator asked for something
             // else, so name the mode actually in force (issue #1350). The
@@ -3305,6 +3305,7 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
         args.generation.turbo.cache_type_v.as_deref(),
         args.generation.turbo.kv_cache_mode.as_deref(),
     )
+    .and_then(|mode| mlxcel::cli::kv_fp8::reject_fp8_without_pool(mode, "mlxcel generate"))
     .map_err(|e| anyhow::anyhow!("{}", e))?;
     mlxcel::cli::turbo_args::log_kv_cache_mode_precedence_notice(
         args.generation.turbo.cache_type_k.as_deref(),

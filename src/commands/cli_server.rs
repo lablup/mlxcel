@@ -96,6 +96,7 @@ pub(crate) fn resolve_cli_kv_cache_mode(
         turbo.cache_type_v.as_deref(),
         turbo.kv_cache_mode.as_deref(),
     )
+    .and_then(|mode| mlxcel::cli::kv_fp8::reject_fp8_without_pool(mode, "this command"))
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     mlxcel::cli::turbo_args::log_kv_cache_mode_precedence_notice(
         turbo.cache_type_k.as_deref(),

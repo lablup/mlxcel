@@ -251,3 +251,42 @@ fn no_geometry_keeps_the_uniform_budget_and_slab() {
         Some(vec![64; 60])
     );
 }
+
+/// An FP8 E4M3 pool (issue #3666) stores one byte per element: at the same
+/// byte budget it holds twice the blocks, and the slabs and retained prompt
+/// cache rows of the pooled layers cost half. The layers kept outside the
+/// pool (dense rings) are planned at f16 whatever the pool stores.
+#[test]
+fn fp8_pool_doubles_the_block_budget_at_the_same_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geometry = gemma4_31b(true);
+    let f16 =
+        paged_block_bytes_with_geometry(tmp.path(), 60, BLOCK, false, Some(&geometry)).unwrap();
+    let fp8 =
+        paged_block_bytes_with_geometry(tmp.path(), 60, BLOCK, true, Some(&geometry)).unwrap();
+    assert_eq!(fp8 * 2, f16);
+    let budget = |one_byte| {
+        resolve_paged_block_budget_with_geometry(
+            tmp.path(),
+            60,
+            BLOCK,
+            BATCH,
+            one_byte,
+            PagedBudgetDirective::Bytes(f16 * 1000),
+            Some(&geometry),
+        )
+    };
+    assert_eq!(budget(false), Some(1000));
+    assert_eq!(budget(true), Some(2000));
+
+    let slabs = planned_layer_slab_blocks(&geometry, BLOCK, BATCH, CTX, 0);
+    assert_eq!(
+        paged_slab_bytes(&geometry, &slabs, BLOCK, true) * 2,
+        paged_slab_bytes(&geometry, &slabs, BLOCK, false)
+    );
+    let row: u64 = (50 * 16384 + 10 * 8192) * 32;
+    assert_eq!(
+        prompt_cache_retained_rows(&geometry, BLOCK, true, 10 * row),
+        20
+    );
+}
