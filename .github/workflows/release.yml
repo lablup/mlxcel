@@ -33,6 +33,13 @@ on:
 # Default-deny top-level permissions; each job grants only what it needs.
 permissions: {}
 
+# The compiled WebUI bundle is not committed (issue #3683). `build-webui` builds
+# it once and every platform job downloads it into src/webui/assets/; with this
+# set, a build that would fall back to the placeholder page fails instead of
+# shipping it.
+env:
+  MLXCEL_REQUIRE_WEBUI_BUNDLE: "1"
+
 # This workflow does not store the pinned MLX C++ commit. Both Linux CUDA jobs
 # derive it from its single source of truth, GIT_TAG in
 # src/lib/mlxcelverse/CMakeLists.txt, via scripts/ci/mlx_pinned_commit.sh. The
@@ -99,11 +106,56 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
   # ============================================================================
+  # WebUI bundle (built once, embedded by every platform build)
+  # ============================================================================
+  # The bundle is generated, not committed (#3683). One hosted job builds it with
+  # the pinned toolchain so the self-hosted and Windows runners need no Node, and
+  # every platform embeds the same bytes. The manifest (per-file SHA-256, source
+  # digest, budgets) is attached to the release as the record of what shipped.
+  build-webui:
+    name: Build WebUI bundle
+    needs: resolve-source
+    if: github.repository == 'lablup/mlxcel'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ needs.resolve-source.outputs.sha }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26.5.1'
+      - name: Install pnpm
+        run: npm install --global pnpm@12.23.0
+      - name: Install WebUI dependencies
+        run: pnpm --dir webui install --frozen-lockfile
+      - name: Build the WebUI bundle
+        run: python3 scripts/webui/build_bundle.py
+      - name: Upload the WebUI bundle for the platform builds
+        uses: actions/upload-artifact@v7
+        with:
+          name: webui-bundle
+          path: src/webui/assets/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Attach the WebUI manifest to the release
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '')
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.event.release.tag_name || github.event.inputs.release_tag }}
+          files: |
+            src/webui/assets/mlxcel-webui-manifest.json
+
+  # ============================================================================
   # macOS ARM64 (Apple Silicon) build
   # ============================================================================
   build-macos:
     name: Build macOS (Apple Silicon)
-    needs: resolve-source
+    needs: [resolve-source, build-webui]
     runs-on: self-hosted-macos-27-arm64 # Self-hosted Apple Silicon runner with macOS 27 SDK + Metal 4
     environment: packaging
     timeout-minutes: 90
@@ -143,6 +195,13 @@ jobs:
           # Don't leave GITHUB_TOKEN in .git/config; release jobs only fetch.
           persist-credentials: false
           ref: ${{ needs.resolve-source.outputs.sha }}
+
+      # The bundle `build-webui` built; cargo embeds it from here (#3683).
+      - name: Download the WebUI bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: webui-bundle
+          path: src/webui/assets
 
       # Use persistent cache paths for self-hosted runner (outside workspace)
       - name: Setup persistent cache paths (self-hosted)
@@ -583,7 +642,7 @@ jobs:
   # ============================================================================
   build-linux-cuda:
     name: Build Linux aarch64 CUDA
-    needs: resolve-source
+    needs: [resolve-source, build-webui]
     runs-on: GB10
     environment: packaging
     # See the macOS job for the rationale behind these two guards.
@@ -638,6 +697,13 @@ jobs:
           # Don't leave GITHUB_TOKEN in .git/config; release jobs only fetch.
           persist-credentials: false
           ref: ${{ needs.resolve-source.outputs.sha }}
+
+      # The bundle `build-webui` built; cargo embeds it from here (#3683).
+      - name: Download the WebUI bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: webui-bundle
+          path: src/webui/assets
 
       # Use persistent cache paths for self-hosted runner (outside workspace)
       - name: Setup persistent cache paths (self-hosted)
@@ -821,7 +887,7 @@ jobs:
   # ============================================================================
   build-linux-x86_64-cuda:
     name: Build Linux x86_64 CUDA
-    needs: resolve-source
+    needs: [resolve-source, build-webui]
     # Self-hosted x86_64 NVIDIA runner. A Linux x64 self-hosted runner is given
     # the self-hosted/Linux/X64 default labels automatically; CUDA is the custom
     # label that marks the NVIDIA-equipped host (lablup-x64-cuda-build1).
@@ -877,6 +943,13 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.resolve-source.outputs.sha }}
+
+      # The bundle `build-webui` built; cargo embeds it from here (#3683).
+      - name: Download the WebUI bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: webui-bundle
+          path: src/webui/assets
 
       - name: Setup persistent cache paths (self-hosted)
         run: |
@@ -1085,7 +1158,7 @@ jobs:
   # ============================================================================
   build-linux-x86_64-rocm:
     name: Build Linux x86_64 ROCm (RDNA)
-    needs: resolve-source
+    needs: [resolve-source, build-webui]
     # Self-hosted gfx1151 (Radeon 8060S, Ryzen AI MAX+ 395) runner, the same
     # host ci.yml's parked `rocm-build` job targets through rocm-gfx1151. The
     # release job also requires rocm-10, because the shipped binaries link the
@@ -1153,6 +1226,13 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.resolve-source.outputs.sha }}
+
+      # The bundle `build-webui` built; cargo embeds it from here (#3683).
+      - name: Download the WebUI bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: webui-bundle
+          path: src/webui/assets
 
       - name: Setup persistent cache paths (self-hosted)
         run: |
@@ -1369,7 +1449,7 @@ jobs:
   # (these jobs alone).
   build-windows-x86_64-rocm:
     name: Build Windows x86_64 ROCm (RDNA)
-    needs: resolve-source
+    needs: [resolve-source, build-webui]
     if: |
       github.repository == 'lablup/mlxcel' && github.event_name == 'workflow_dispatch' && (
         github.event.inputs.windows == 'true' ||
@@ -1407,6 +1487,13 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.resolve-source.outputs.sha }}
+
+      # The bundle `build-webui` built; cargo embeds it from here (#3683).
+      - name: Download the WebUI bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: webui-bundle
+          path: src/webui/assets
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -1519,7 +1606,7 @@ jobs:
 
   build-windows-cuda:
     name: Build Windows ${{ matrix.arch }} CUDA
-    needs: resolve-source
+    needs: [resolve-source, build-webui]
     if: |
       github.repository == 'lablup/mlxcel' && github.event_name == 'workflow_dispatch' && (
         github.event.inputs.windows == 'true' ||
@@ -1570,6 +1657,13 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.resolve-source.outputs.sha }}
+
+      # The bundle `build-webui` built; cargo embeds it from here (#3683).
+      - name: Download the WebUI bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: webui-bundle
+          path: src/webui/assets
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

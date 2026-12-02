@@ -428,8 +428,23 @@ WEBUI_MODELS_DIR ?= ./models
 WEBUI_ARGS ?=
 WEBUI_SOURCE_ARG = $(if $(filter-out undefined default file,$(origin MODEL)),--model $(MODEL_ARG),--models-dir $(call model_arg,$(value WEBUI_MODELS_DIR)))
 
+# The compiled WebUI bundle is generated into src/webui/assets/ and never
+# committed (issue #3683). Without it, Cargo embeds the placeholder page in
+# src/webui/placeholder/. Needs Node 26.5.1 and pnpm 12.23.0.
+.PHONY: webui
+webui: ## Build the WebUI bundle into src/webui/assets/ so Cargo embeds it (Node 26.5.1, pnpm 12.23.0)
+	@echo "$(CYAN)Building the WebUI bundle into src/webui/assets/ ...$(RESET)"
+	@pnpm --dir webui install --frozen-lockfile
+	@$(WEBUI_BUNDLE_PY) scripts/webui/build_bundle.py
+
+# Rebuilds the bundle only when it is missing or older than the frontend sources.
+.PHONY: webui-ensure
+webui-ensure:
+	@$(WEBUI_BUNDLE_PY) scripts/webui/build_bundle.py --check >/dev/null 2>&1 || $(MAKE) --no-print-directory webui
+
 .PHONY: serve-webui
-serve-webui: release-server ## Start the release server with the WebUI at /webui/ (WEBUI_MODELS_DIR or MODEL)
+serve-webui: webui-ensure ## Start the release server with the WebUI at /webui/ (WEBUI_MODELS_DIR or MODEL); builds the bundle when missing
+	@$(MAKE) --no-print-directory release-server
 	@echo "$(CYAN)Starting server with WebUI at http://$(HOST):$(PORT)/webui/ ...$(RESET)"
 	./target/release/$(BIN_SERVER) --webui $(WEBUI_SOURCE_ARG) --host $(HOST) --port $(PORT) $(WEBUI_ARGS)
 
@@ -1042,7 +1057,7 @@ verify-webui-contract: ## Assert the WebUI API schema, DTOs, and fixtures stay i
 	@$(WEBUI_CONTRACT_PY) scripts/ci/check_webui_contract.py --self-test
 
 .PHONY: verify-webui-bundle
-verify-webui-bundle: ## Rebuild the bundled WebUI twice and compare it with checked-in assets (issue #1836)
+verify-webui-bundle: ## Build the WebUI twice from clean, require identical bytes and budgets, install it into src/webui/assets/ (issues #1836, #3683)
 	@echo "$(CYAN)[verify] WebUI frontend bundle reproducibility...$(RESET)"
 	@$(WEBUI_BUNDLE_PY) scripts/webui/build_bundle.py --verify
 
