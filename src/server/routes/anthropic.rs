@@ -324,6 +324,17 @@ pub async fn anthropic_messages(
     }
 }
 
+/// The scheduler stopped the sequence at the per-slot context bound rather
+/// than at the token budget, which Anthropic reports as
+/// `model_context_window_exceeded` even when the route did not clamp (a body
+/// with media, or a prompt the local count underestimated).
+fn stopped_at_context_window(stop_kind: &crate::server::model_provider::StopKind) -> bool {
+    matches!(
+        stop_kind,
+        crate::server::model_provider::StopKind::ContextExhausted
+    )
+}
+
 /// Leave an exhausted window to scheduler admission for the normal context-size error.
 fn clamp_anthropic_max_tokens(
     max_tokens: &mut usize,
@@ -568,7 +579,7 @@ async fn non_stream_messages(
         &result.finish_reason,
         parsed_tool_calls.is_some() && truncated.is_none(),
         stop_sequence.as_deref(),
-        limited_by_context,
+        limited_by_context || stopped_at_context_window(&result.stop_kind),
     );
 
     let stop_sequence = stop_sequence.filter(|_| stop_reason == "stop_sequence");
@@ -922,7 +933,7 @@ async fn stream_messages(
             &result.finish_reason,
             has_tool_calls && !truncated,
             stop_sequence.as_deref(),
-            limited_by_context,
+            limited_by_context || stopped_at_context_window(&result.stop_kind),
         );
 
         let stop_sequence = stop_sequence.filter(|_| stop_reason == "stop_sequence");

@@ -124,7 +124,7 @@ Claude Code can probe the server with `GET /api/hello` or `HEAD /api/hello`. Bot
 
 On `/v1/messages`, `thinking.type: "disabled"` sets the template's `enable_thinking` flag to false; other explicit thinking types set it to true. Omitting `thinking` preserves the template default, and explicit `chat_template_kwargs` take precedence. Templates that support reasoning effort receive `output_config.effort`. Setting `tool_choice.disable_parallel_tool_use` to true returns at most the first tool call, whether streaming or not.
 
-For a text-only prompt with a known per-slot context window and context shifting disabled, the server reduces the requested token budget to the space remaining. Hitting that reduced budget reports `model_context_window_exceeded`; hitting the ordinary output limit reports `max_tokens`. Either length reason takes precedence over tool use and stop sequences.
+For a text-only prompt with a known per-slot context window and context shifting disabled, the server reduces the requested token budget to the space remaining. Hitting that reduced budget, or the scheduler stopping a sequence at the per-slot context bound, reports `model_context_window_exceeded`; hitting the ordinary output limit reports `max_tokens`. Either length reason takes precedence over tool use and stop sequences. `stop_sequence` carries the matched string only when `stop_reason` is `stop_sequence` and is `null` otherwise, on the non-streaming body, on `message_start` and on the closing `message_delta`.
 
 ### Tokenization, templating and infill utilities (#1442)
 
