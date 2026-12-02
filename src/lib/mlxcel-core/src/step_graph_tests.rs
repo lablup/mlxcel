@@ -401,3 +401,6 @@ fn an_upload_left_to_the_capture_still_reaches_the_device() {
         [2.0, 4.0, 6.0, 8.0]
     );
 }
+
+#[path = "step_graph_failure_tests.rs"]
+mod failures;

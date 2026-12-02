@@ -32,7 +32,7 @@ use crate::engine::{Engine, StepRow, StepRowHooks, fused_params};
 use crate::ffi::MlxArray;
 use crate::generate::LanguageModel;
 use crate::sampling::FusedSampleParams;
-use crate::step_graph::{DecodeGraphMode, StepGraph, StepWalk};
+use crate::step_graph::{DecodeGraphMode, StepGraph, StepWalk, capture_error_is_fatal};
 use crate::step_inputs;
 
 /// Captured graphs kept per engine; the least recently launched is dropped
@@ -228,8 +228,9 @@ impl DecodeGraphs {
     /// A key with a captured graph launches it; a key seen for the second
     /// time is captured and launched; anything else is evaluated. `Err` is
     /// the step's failure (the caller fails every row with it): an eval
-    /// error, a CUDA error on a launch or readback, which also disables
-    /// replay for this engine, or a `verify` mismatch.
+    /// error, a CUDA error on a launch or readback or a capture that could
+    /// not run what it had evaluated, either of which also disables replay
+    /// for this engine, or a `verify` mismatch.
     pub fn run(
         &mut self,
         tokens: &MlxArray,
@@ -331,6 +332,15 @@ impl DecodeGraphs {
         let started = Instant::now();
         let graph = match StepGraph::capture(tokens, walk) {
             Ok(graph) => graph,
+            Err(err) if capture_error_is_fatal(&err) => {
+                // What the capture had evaluated could not be launched, so
+                // arrays of the step may be marked evaluated over unwritten
+                // buffers: an evaluation would read them as they are.
+                self.stats.capture_failures += 1;
+                self.last_capture_error = Some(err.clone());
+                self.disable(&format!("a decode graph capture failed: {err}"));
+                return Err(err);
+            }
             Err(err) => {
                 // What the capture had evaluated is launched; the rest of
                 // the step evaluates the ordinary way.

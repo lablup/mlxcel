@@ -148,6 +148,25 @@ mx::cu::CommandEncoder& encoder() {
   return mx::cu::get_command_encoder(mx::default_stream(mx::Device::gpu));
 }
 
+// A capture failure after which arrays of the step may be marked evaluated
+// over buffers no kernel wrote (`kCaptureFatal`, step_graph.h): the caller
+// must fail the step instead of evaluating it.
+[[noreturn]] void fatal(const std::string& what) {
+  throw std::runtime_error(std::string(kCaptureFatal) + what);
+}
+
+// Leave capture mode with what the evaluation captured launched once, so the
+// arrays it marked evaluated hold their values. Fatal when that fails.
+void abort_capture(mx::cu::CommandEncoder& enc) {
+  try {
+    enc.abort_step_capture();
+  } catch (const std::exception& e) {
+    fatal(std::string("launching the partly captured step failed: ") + e.what());
+  } catch (...) {
+    fatal("launching the partly captured step failed");
+  }
+}
+
 } // namespace
 
 class Graph {
@@ -259,13 +278,29 @@ Walk walk_impl(const std::vector<mx::array>& outputs, std::string* trace) {
             " contents " + std::to_string(content.h) + "\n";
       }
     } else {
+      // A view at the same address with the same shape but other strides
+      // reads other elements, so the layout is part of the key too.
       hasher.u64(2);
       hasher.u64(reinterpret_cast<std::uintptr_t>(base));
       hasher.u64(a.nbytes());
+      hasher.u64(a.data_size());
+      for (auto stride : a.strides()) {
+        hasher.u64(static_cast<uint64_t>(stride));
+      }
+      const uint64_t flags = (a.flags().row_contiguous ? 1 : 0) |
+          (a.flags().col_contiguous ? 2 : 0);
+      hasher.u64(flags);
       if (trace) {
+        std::string strides = "[";
+        for (auto stride : a.strides()) {
+          strides += std::to_string(stride) + ",";
+        }
         *trace += "leaf " + std::to_string(next - 1) + " " + shape_text(a) +
             " address " +
-            std::to_string(reinterpret_cast<std::uintptr_t>(base)) + "\n";
+            std::to_string(reinterpret_cast<std::uintptr_t>(base)) +
+            " strides " + strides + "] data size " +
+            std::to_string(a.data_size()) + " flags " +
+            std::to_string(flags) + "\n";
       }
     }
   };
@@ -386,69 +421,29 @@ std::shared_ptr<Graph> capture(
     return &it->second;
   };
 
+  // The encoder captures the default GPU stream only. A node on another
+  // stream (another GPU stream, the CPU) would run outside the graph at
+  // capture and never on a replay, whose `adopt` would still mark it
+  // evaluated. Refused before anything is evaluated.
+  const auto stream = mx::default_stream(mx::Device::gpu);
+  for (const auto& node : walked.nodes) {
+    if (node.has_primitive() && !(node.primitive().stream() == stream)) {
+      throw std::runtime_error(
+          std::string("[step_graph] ") + node.primitive().name() +
+          " runs on another stream than the capture's");
+    }
+  }
+
   std::vector<std::shared_ptr<mx::Primitive>> primitives;
   primitives.reserve(walked.nodes.size());
   for (const auto& node : walked.nodes) {
     primitives.push_back(node.primitive_ptr());
   }
 
-  auto& enc = encoder();
-  enc.device().make_current();
-  enc.begin_step_capture();
-  try {
-    mx::eval(outputs);
-  } catch (...) {
-    enc.abort_step_capture();
-    throw;
-  }
+  // Everything that can fail without the GPU comes before the evaluation.
   auto graph = std::make_shared<Graph>();
-  graph->capture_ = enc.end_step_capture();
-  graph->signature_ = walked.signature;
-  graph->primitives_ = std::move(primitives);
-
-  // Drop the references the capture took on address-keyed buffers.
-  auto& held = graph->capture_.held;
-  held.erase(
-      std::remove_if(
-          held.begin(),
-          held.end(),
-          [&](const std::shared_ptr<mx::array::Data>& data) {
-            return shared_leaf(data) != nullptr;
-          }),
-      held.end());
-
-  std::unordered_set<const void*> counted;
-  graph->nodes_.reserve(walked.nodes.size());
-  for (auto& node : walked.nodes) {
-    Graph::Node entry;
-    if (const auto* leaf = shared_leaf(node.data_shared_ptr())) {
-      entry.leaf = leaf->index;
-      entry.strides = node.strides();
-      entry.flags = node.flags();
-      entry.data_size = node.data_size();
-      entry.offset = node.itemsize() == 0
-          ? 0
-          : (node.offset() - leaf->offset) /
-              static_cast<int64_t>(node.itemsize());
-    } else {
-      if (auto* buf = buffer_of(node); buf && counted.insert(buf).second) {
-        graph->held_bytes_ += buf->size;
-      }
-      entry.owned = node;
-    }
-    graph->nodes_.push_back(std::move(entry));
-  }
-  walked.nodes.clear();
-
   size_t largest = 0;
   for (const auto& out : outputs) {
-    auto* buf = buffer_of(out);
-    if (!buf || !buf->data || !out.flags().row_contiguous) {
-      throw std::runtime_error(
-          "[step_graph] a captured output has no contiguous device buffer");
-    }
-    graph->outputs_.push_back(
-        {out, static_cast<char*>(buf->data) + out.offset(), out.nbytes()});
     largest = std::max(largest, out.nbytes());
   }
   graph->pinned_bytes_ = std::max<size_t>(largest, 64);
@@ -456,6 +451,89 @@ std::shared_ptr<Graph> capture(
       cudaHostAlloc(
           &graph->pinned_, graph->pinned_bytes_, cudaHostAllocDefault),
       "pinned readback allocation");
+
+  // From here on every exit leaves the step's arrays holding their values:
+  // the captured nodes are launched once (and waited for) before an
+  // ordinary failure is reported, and a failure to launch them is fatal.
+  auto& enc = encoder();
+  enc.device().make_current();
+  try {
+    enc.begin_step_capture();
+  } catch (const std::exception& e) {
+    // It launches what was pending first: a failure there leaves arrays of
+    // earlier evaluations unwritten.
+    fatal(std::string("starting the capture failed: ") + e.what());
+  }
+  try {
+    mx::eval(outputs);
+    graph->capture_ = enc.end_step_capture();
+  } catch (...) {
+    abort_capture(enc);
+    throw;
+  }
+  graph->signature_ = walked.signature;
+  graph->primitives_ = std::move(primitives);
+
+  try {
+    // Drop the references the capture took on address-keyed buffers.
+    auto& held = graph->capture_.held;
+    held.erase(
+        std::remove_if(
+            held.begin(),
+            held.end(),
+            [&](const std::shared_ptr<mx::array::Data>& data) {
+              return shared_leaf(data) != nullptr;
+            }),
+        held.end());
+
+    std::unordered_set<const void*> counted;
+    graph->nodes_.reserve(walked.nodes.size());
+    for (auto& node : walked.nodes) {
+      Graph::Node entry;
+      if (const auto* leaf = shared_leaf(node.data_shared_ptr())) {
+        entry.leaf = leaf->index;
+        entry.strides = node.strides();
+        entry.flags = node.flags();
+        entry.data_size = node.data_size();
+        entry.offset = node.itemsize() == 0
+            ? 0
+            : (node.offset() - leaf->offset) /
+                static_cast<int64_t>(node.itemsize());
+      } else {
+        if (auto* buf = buffer_of(node); buf && counted.insert(buf).second) {
+          graph->held_bytes_ += buf->size;
+        }
+        entry.owned = node;
+      }
+      graph->nodes_.push_back(std::move(entry));
+    }
+    walked.nodes.clear();
+
+    for (const auto& out : outputs) {
+      auto* buf = buffer_of(out);
+      if (!buf || !buf->data || !out.flags().row_contiguous) {
+        throw std::runtime_error(
+            "[step_graph] a captured output has no contiguous device buffer");
+      }
+      graph->outputs_.push_back(
+          {out, static_cast<char*>(buf->data) + out.offset(), out.nbytes()});
+    }
+  } catch (...) {
+    // The graph is instantiated but has not run, and the step's arrays are
+    // marked evaluated: run it once and wait for it before the graph and the
+    // buffers it holds go, so the caller may evaluate the step afterwards.
+    try {
+      enc.launch_step_graph(graph->capture_);
+      check(
+          cudaStreamSynchronize(enc.stream()),
+          "the one launch of a refused capture");
+    } catch (const std::exception& e) {
+      fatal(std::string("running a refused capture failed: ") + e.what());
+    } catch (...) {
+      fatal("running a refused capture failed");
+    }
+    throw;
+  }
   return graph;
 }
 

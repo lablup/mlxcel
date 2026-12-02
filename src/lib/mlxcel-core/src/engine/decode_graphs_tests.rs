@@ -294,3 +294,45 @@ fn the_graph_cap_evicts_the_least_recently_used_graph() {
     );
     assert_eq!(stats.evictions, 4);
 }
+
+/// A step whose sampled tokens are a strided view cannot be captured: the
+/// output has no contiguous buffer to read back. A refused capture still runs
+/// what it evaluated, so every step returns the tokens it sampled, never the
+/// contents of a buffer no kernel wrote.
+#[test]
+fn a_refused_capture_never_returns_unwritten_tokens() {
+    let Some(buffers) = ready() else {
+        return;
+    };
+    let mut graphs = DecodeGraphs::new(DecodeGraphMode::Replay, None);
+    for round in 0..6usize {
+        let peaks: [usize; ROWS] = std::array::from_fn(|row| (round * 5 + row * 7 + 1) % VOCAB);
+        let _inputs = buffers.begin_step().expect("begin step");
+        let _scope = StructureScope::enter();
+        // Twice the rows, every other one taken: a strided `[ROWS]` view.
+        let mut logits = vec![0.0f32; 2 * ROWS * VOCAB];
+        for (row, &peak) in peaks.iter().enumerate() {
+            logits[2 * row * VOCAB + peak] = 1.0;
+        }
+        let x = crate::step_inputs::stage_f32(&logits, &[2 * ROWS as i32, VOCAB as i32]);
+        let scaled = ffi::multiply(&x, &ffi::from_slice_f32(&[2.0], &[1]));
+        let all = ffi::argmax_last_axis(&scaled);
+        let tokens = ffi::as_strided(&all, &[ROWS as i32], &[2], 0);
+        assert_eq!(
+            graphs.run(&tokens, ROWS, 0),
+            Ok(expect(peaks)),
+            "round {round} ({:?})",
+            graphs.stats()
+        );
+    }
+    let stats = graphs.stats();
+    assert!(stats.capture_failures >= 1, "{stats:?}");
+    assert_eq!((stats.replays, stats.captures), (0, 0), "{stats:?}");
+    assert!(
+        graphs
+            .last_capture_error()
+            .is_some_and(|err| err.contains("contiguous")),
+        "{:?}",
+        graphs.last_capture_error()
+    );
+}

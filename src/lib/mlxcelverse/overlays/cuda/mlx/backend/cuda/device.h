@@ -148,9 +148,12 @@ class MLX_API CommandEncoder {
   // otherwise launched directly in stream order, each node depends on the
   // one before it, so the graph runs them in exactly that order.
   // `end_step_capture` instantiates that graph without launching it and
-  // hands over the buffers. `abort_step_capture` launches what was captured
-  // once through the ordinary path, so arrays already marked evaluated hold
-  // their values, and leaves capture mode.
+  // hands over the buffers; when it throws, the capture stays open with its
+  // nodes intact. `abort_step_capture` launches what was captured once, so
+  // arrays already marked evaluated hold their values, hands the buffers to
+  // a completion handler behind that launch, and leaves capture mode. It
+  // leaves the encoder clean even when it throws, and a throw means the
+  // captured nodes may not have run.
   void begin_step_capture();
   StepGraphCapture end_step_capture();
   void abort_step_capture();
@@ -223,6 +226,12 @@ class MLX_API CommandEncoder {
   // Step capture without CUDA graphs: nodes form one chain in encode order.
   bool step_chain_{false};
   cudaGraphNode_t chain_tail_{nullptr};
+  // [mlxcel] How far `finish_graph_edges` got on `graph_`, reset with the
+  // graph state. CUDA rejects an edge that already exists, so a graph whose
+  // edges were added is instantiated as it is, and one whose edges were
+  // only partly added cannot be launched in order (lablup/mlxcel#3668).
+  enum class GraphEdges { none, adding, added };
+  GraphEdges graph_edges_{GraphEdges::none};
 };
 
 class MLX_API Device {

@@ -299,6 +299,19 @@ pub struct StepGraphInfo {
     pub output_bytes: usize,
 }
 
+/// Prefix of a [`StepGraph::capture`] error after which the step cannot be
+/// evaluated: arrays of the step may be marked evaluated over buffers no
+/// kernel wrote, because what the capture had evaluated could not be
+/// launched. Mirrors `kCaptureFatal` in `mlxcelverse/kernels/step_graph.h`.
+pub const CAPTURE_FATAL_PREFIX: &str = "[step_graph] fatal:";
+
+/// Whether a [`StepGraph::capture`] error means the step must fail instead
+/// of being evaluated the ordinary way.
+#[must_use]
+pub fn capture_error_is_fatal(err: &str) -> bool {
+    err.contains(CAPTURE_FATAL_PREFIX)
+}
+
 /// One decode step captured as a CUDA graph.
 pub struct StepGraph {
     inner: UniquePtr<ffi::MlxStepGraph>,
@@ -316,7 +329,8 @@ impl StepGraph {
     /// Evaluate `output` as one captured graph. Nothing has run when this
     /// returns: [`Self::launch`] runs the step. `walk` is the walk of
     /// `output` taken before the call. On `Err` the step can still be
-    /// evaluated the ordinary way.
+    /// evaluated the ordinary way, unless [`capture_error_is_fatal`] holds
+    /// for the error: the step must then fail.
     pub fn capture(output: &MlxArray, walk: StepWalk) -> Result<Self, String> {
         ffi::step_graph_capture(output, &walk.inner)
             .map(|inner| Self { inner })

@@ -89,8 +89,14 @@ std::string describe(const std::vector<mlx::core::array>& outputs);
 // Evaluate `outputs` as one captured graph and return it, not yet launched:
 // the caller launches it once for this step and again for later ones.
 // `walked` is `walk(outputs)` taken before this call. Throws when the step
-// cannot be captured; what it had evaluated by then is launched once, so the
-// caller may evaluate `outputs` the ordinary way afterwards.
+// cannot be captured (a node on a stream other than the default GPU stream's
+// is refused before anything is evaluated); what it had evaluated by then is
+// launched once and waited for or held until it completes, so the caller may
+// evaluate `outputs` the ordinary way afterwards. The exception: a message
+// starting with `kCaptureFatal` means those nodes could not be launched, so
+// arrays of the step may be marked evaluated over unwritten buffers; the
+// caller must then fail the step instead of evaluating it.
+inline constexpr const char* kCaptureFatal = "[step_graph] fatal: ";
 std::shared_ptr<Graph> capture(
     const std::vector<mlx::core::array>& outputs,
     Walk walked);
