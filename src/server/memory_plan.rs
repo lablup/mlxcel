@@ -27,8 +27,9 @@
 //! 2. runs one profile prefill and records the activation peak above that,
 //! 3. reads total and free device memory (free system RAM on a unified-memory
 //!    device such as the GB10),
-//! 4. computes `kv_budget = utilization * total - (weights + activation peak +
-//!    v2 workspace + cache limit)`, further bounded by what is actually free,
+//! 4. computes `kv_budget = utilization * total - (weights + max(activation
+//!    peak, cache limit) + v2 workspace)`, further bounded by what is actually
+//!    free,
 //! 5. refuses to start when the per-layer slabs for `--parallel` sequences at
 //!    the per-slot context do not fit, and
 //! 6. bounds MLX's buffer cache (`1.25 * activation peak` within 2 to 8 GiB unless
