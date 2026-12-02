@@ -5484,7 +5484,9 @@ fn bit_identical(a: &MlxArray, b: &MlxArray) -> bool {
 /// which partial sums absorbed them. Giving the multi-row path a different
 /// warp split fails this test.
 /// The opt-in W4A4 GeGLU MLP (`nvfp4_w4a4_gelu_mlp`) quantizes activations to
-/// FP4 twice, so it cannot match the W4A16 path bit for bit; it must track
+/// FP4 twice, so it cannot match the W4A16 path bit for bit; with gate and up
+/// stacked into one plane (gate rows first, as the Gemma 4 loader stacks
+/// them) it must track
 /// the dequantized-weight f32 reference to FP4 activation noise, for every row
 /// of a multi-row block. Passing the down GEMM a doubled alpha, or the rows
 /// landing in the wrong output slot, misses by the size of the output.
@@ -5508,6 +5510,7 @@ fn nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference() {
     let (gw, gs, gd) = quant(&multiply(&normal(&[n, k]), &scale_scalar(0.05)));
     let (uw, us, ud) = quant(&multiply(&normal(&[n, k]), &scale_scalar(0.05)));
     let (dw, ds, dd) = quant(&multiply(&normal(&[m, n]), &scale_scalar(0.05)));
+    let (guw, gus) = (concatenate(&gw, &uw, 0), concatenate(&gs, &us, 0));
     let rows = 5;
     let x = astype(&normal(&[1, rows, k]), dtype::BFLOAT16);
     let xf = astype(&x, dtype::FLOAT32);
@@ -5519,10 +5522,8 @@ fn nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference() {
     let enc = |a: &MlxArray| multiply(&max_all(&abs(a)), &scale_scalar(1.0 / (448.0 * 6.0)));
     let (in_gu, in_d) = (enc(&xf), enc(&h));
     let run = |alpha_down: &MlxArray| {
-        let out = nvfp4_w4a4_gelu_mlp(
-            &x, &gw, &gs, &uw, &us, &dw, &ds, &in_gu, &in_d, &in_gu, alpha_down,
-        )
-        .expect("the W4A4 MLP takes this shape on compute capability 10.x");
+        let out = nvfp4_w4a4_gelu_mlp(&x, &guw, &gus, &dw, &ds, &in_gu, &in_d, &in_gu, alpha_down)
+            .expect("the W4A4 MLP takes this shape on compute capability 10.x");
         eval(&out);
         assert_eq!(crate::array_shape(&out), vec![1, rows, m]);
         crate::utils::array_to_vec_f32(&astype(&out, dtype::FLOAT32))

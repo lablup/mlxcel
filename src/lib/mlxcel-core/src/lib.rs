@@ -1131,16 +1131,15 @@ mod ffi {
 
         /// Opt-in W4A4 NVFP4 GeGLU MLP for decode on CUDA compute capability
         /// 10.x (`MLXCEL_NVFP4_W4A4_MLP=1`): static-scale FP4 activations, gate
-        /// and up as block-scaled FP4 GEMMs, GELU x up fused into the down
+        /// and up stacked into one plane (gate rows first) as one block-scaled
+        /// FP4 GEMM, GELU x up fused into the down
         /// projection's quantization, and `alpha` (input_scale x
         /// weight_scale_2) in each GEMM's epilogue. Errors on a build without
         /// the CUDA backend or on a shape the kernels do not take.
         fn nvfp4_w4a4_gelu_mlp(
             x: &MlxArray,
-            gate_w: &MlxArray,
-            gate_scales: &MlxArray,
-            up_w: &MlxArray,
-            up_scales: &MlxArray,
+            gate_up_w: &MlxArray,
+            gate_up_scales: &MlxArray,
             down_w: &MlxArray,
             down_scales: &MlxArray,
             input_scale_gate_up: &MlxArray,

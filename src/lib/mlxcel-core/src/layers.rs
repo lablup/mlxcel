@@ -3670,6 +3670,16 @@ impl UnifiedLinear {
         }
     }
 
+    /// Mutable access to the packed plane of a plain quantized linear, for a
+    /// load-time relayout that keeps the values (Gemma 4's W4A4 MLP stacks
+    /// gate and up into one plane). `None` for every other variant.
+    pub fn quantized_weight_mut(&mut self) -> Option<&mut QuantizedWeight> {
+        match self {
+            Self::Quantized { weight, .. } => Some(weight),
+            _ => None,
+        }
+    }
+
     /// Fused concatenated QKV projection + split + reshape + transpose + SuScaledRoPE.
     ///
     /// Returns Q/K/V already shaped `[B, H, T, D]`. Q/K match mlx-lm/mlx-vlm

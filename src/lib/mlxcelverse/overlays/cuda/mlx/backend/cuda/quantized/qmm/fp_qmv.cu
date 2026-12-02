@@ -1442,8 +1442,8 @@ bool mlxcel_nvfp4_w4a4_gemm(
 // [mlxcel] Activation quantization for the opt-in W4A4 Gemma MLP
 // (MLXCEL_NVFP4_W4A4_MLP=1) with the checkpoint's static `input_scale`, as
 // vLLM and SGLang serve ModelOpt NVFP4: no amax pass, so each thread owns one
-// 16-value group and nothing reduces across the tensor. With `up` given, the
-// value quantized is gelu_tanh(a) * up rounded to T, which fuses the GeGLU
+// 16-value group and nothing reduces across the tensor. In GeGLU form the
+// value quantized is gelu_tanh(gate) * up rounded to T, which fuses the GeGLU
 // activation into the down projection's quantization. Block scales go
 // straight into the 128 x 4 tiled layout the block-scaled GEMM reads; the
 // padding rows of that layout are left unwritten, since a GEMM column only
@@ -1451,30 +1451,39 @@ bool mlxcel_nvfp4_w4a4_gemm(
 namespace cu {
 
 constexpr int quant_static_threads = 128;
+// Four lanes share one 16-value group, four values each, so a decode row's
+// few hundred groups spread over enough warps to hide the load and tanh
+// latency; the group amax is combined with two shuffles.
+constexpr int quant_static_lanes = 4;
 
 template <typename T, bool kGeluMul>
 __global__ __launch_bounds__(quant_static_threads) void mlxcel_nvfp4_quant_static(
     const T* __restrict__ a,
-    const T* __restrict__ up,
+    int64_t lda,
+    int64_t up_offset,
     int64_t groups,
     int k_groups,
     const float* __restrict__ input_scale,
     uint8_t* __restrict__ xq,
     uint8_t* __restrict__ scales_tiled,
     int tiled_cols) {
-  const int64_t gi = int64_t(blockIdx.x) * quant_static_threads + threadIdx.x;
+  const int64_t t = int64_t(blockIdx.x) * quant_static_threads + threadIdx.x;
+  const int64_t gi = t / quant_static_lanes;
+  const int lane = static_cast<int>(t % quant_static_lanes);
+  // Whole groups per warp, so a group's lanes leave together.
   if (gi >= groups) {
     return;
   }
-  alignas(16) T v[16];
-  *reinterpret_cast<uint4*>(&v[0]) = reinterpret_cast<const uint4*>(a + gi * 16)[0];
-  *reinterpret_cast<uint4*>(&v[8]) = reinterpret_cast<const uint4*>(a + gi * 16)[1];
+  const int64_t row = gi / k_groups;
+  const int col = static_cast<int>(gi % k_groups);
+  const T* src = a + row * lda + int64_t(col) * 16 + lane * 4;
+  alignas(8) T v[4];
+  *reinterpret_cast<uint2*>(v) = *reinterpret_cast<const uint2*>(src);
   if constexpr (kGeluMul) {
-    alignas(16) T u[16];
-    *reinterpret_cast<uint4*>(&u[0]) = reinterpret_cast<const uint4*>(up + gi * 16)[0];
-    *reinterpret_cast<uint4*>(&u[8]) = reinterpret_cast<const uint4*>(up + gi * 16)[1];
+    alignas(8) T u[4];
+    *reinterpret_cast<uint2*>(u) = *reinterpret_cast<const uint2*>(src + up_offset);
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
+    for (int j = 0; j < 4; ++j) {
       const float g = static_cast<float>(v[j]);
       const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
       v[j] = static_cast<T>(0.5f * g * (1.0f + tanhf(inner)) * static_cast<float>(u[j]));
@@ -1482,50 +1491,52 @@ __global__ __launch_bounds__(quant_static_threads) void mlxcel_nvfp4_quant_stati
   }
   float bmax = 0.0f;
 #pragma unroll
-  for (int j = 0; j < 16; ++j) {
+  for (int j = 0; j < 4; ++j) {
     bmax = fmaxf(bmax, fabsf(static_cast<float>(v[j])));
   }
+  const unsigned mask = __activemask();
+  bmax = fmaxf(bmax, __shfl_xor_sync(mask, bmax, 1));
+  bmax = fmaxf(bmax, __shfl_xor_sync(mask, bmax, 2));
   const float scale_enc = 1.0f / *input_scale;
   const float scale_dec_b = fminf(bmax / F4E2M1_MAX * scale_enc, F8E4M3_MAX);
   auto sc = cutlass::float_e4m3_t(scale_dec_b);
   const float scf = float(sc);
   const float scale_enc_b = scf > 0.0f ? scale_enc / scf : 0.0f;
   using Tx4 = Vector4_t<T>;
-  uint16_t q[4];
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    q[j] = scale_cvt_Tx4_to_fp4x4<T, false>(
-        *reinterpret_cast<const Tx4*>(&v[4 * j]), scale_enc_b, 0u);
+  const uint16_t q = scale_cvt_Tx4_to_fp4x4<T, false>(
+      *reinterpret_cast<const Tx4*>(v), scale_enc_b, 0u);
+  *reinterpret_cast<uint16_t*>(xq + gi * 8 + lane * 2) = q;
+  if (lane == 0) {
+    const int64_t word = ((row / 128) * (tiled_cols / 4) + col / 4) * 128 +
+        (row % 32) * 4 + ((row / 32) % 4);
+    scales_tiled[word * 4 + (col % 4)] = sc.storage;
   }
-  *reinterpret_cast<uint2*>(xq + gi * 8) = *reinterpret_cast<const uint2*>(q);
-  const int64_t row = gi / k_groups;
-  const int col = static_cast<int>(gi % k_groups);
-  const int64_t word = ((row / 128) * (tiled_cols / 4) + col / 4) * 128 +
-      (row % 32) * 4 + ((row / 32) % 4);
-  scales_tiled[word * 4 + (col % 4)] = sc.storage;
 }
 
 } // namespace cu
 
 void mlxcel_nvfp4_quant_static(
     const array& a,
-    const array* up,
+    bool gelu_mul,
     const array& input_scale,
     array& xq,
     array& scales_tiled,
     cu::CommandEncoder& encoder) {
   encoder.set_input_array(a);
-  if (up) {
-    encoder.set_input_array(*up);
-  }
   encoder.set_input_array(input_scale);
   encoder.set_output_array(xq);
   encoder.set_output_array(scales_tiled);
-  int k_groups = a.shape(-1) / 16;
-  int64_t groups = a.size() / 16;
+  // In GeGLU form `a` is [rows, 2 * width] with gate in the first half of
+  // each row and up in the second.
+  int64_t lda = a.shape(-1);
+  int64_t width = gelu_mul ? lda / 2 : lda;
+  int64_t up_offset = width;
+  int k_groups = static_cast<int>(width / 16);
+  int64_t groups = (a.size() / lda) * k_groups;
   int tiled_cols = static_cast<int>(scales_tiled.shape(-1));
   const uint32_t blocks = static_cast<uint32_t>(
-      (groups + cu::quant_static_threads - 1) / cu::quant_static_threads);
+      (groups * cu::quant_static_lanes + cu::quant_static_threads - 1) /
+      cu::quant_static_threads);
   dispatch_float_types(a.dtype(), "mlxcel_nvfp4_quant_static", [&](auto type_tag) {
     using T = cuda_type_t<MLX_GET_TYPE(type_tag)>;
     if constexpr (std::is_same_v<T, __nv_bfloat16> || std::is_same_v<T, __half>) {
@@ -1535,7 +1546,8 @@ void mlxcel_nvfp4_quant_static(
             dim3{blocks},
             dim3{cu::quant_static_threads},
             gpu_ptr<T>(a),
-            up ? gpu_ptr<T>(*up) : static_cast<const T*>(nullptr),
+            lda,
+            up_offset,
             groups,
             k_groups,
             gpu_ptr<float>(input_scale),
@@ -1543,7 +1555,7 @@ void mlxcel_nvfp4_quant_static(
             gpu_ptr<uint8_t>(scales_tiled),
             tiled_cols);
       };
-      if (up) {
+      if (gelu_mul) {
         launch(cu::mlxcel_nvfp4_quant_static<T, true>);
       } else {
         launch(cu::mlxcel_nvfp4_quant_static<T, false>);

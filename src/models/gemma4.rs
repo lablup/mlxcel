@@ -936,29 +936,39 @@ pub struct MLP {
     pub(crate) gate_proj: UnifiedLinear,
     pub(crate) up_proj: UnifiedLinear,
     pub(crate) down_proj: UnifiedLinear,
-    /// Scalars of the opt-in W4A4 decode MLP, present only when
-    /// `MLXCEL_NVFP4_W4A4_MLP=1` and the checkpoint carries ModelOpt input
-    /// scales with gate and up sharing theirs.
-    pub(crate) w4a4: Option<W4a4MlpScales>,
+    /// The opt-in W4A4 decode MLP's stacked gate/up plane and scalars,
+    /// present only when `MLXCEL_NVFP4_W4A4_MLP=1` and the checkpoint carries
+    /// ModelOpt input scales with gate and up sharing theirs.
+    pub(crate) w4a4: Option<W4a4Mlp>,
 }
 
-/// Static activation scales and GEMM epilogue factors of the W4A4 MLP:
-/// `alpha = input_scale * weight_scale_2` per GEMM (gate and up share one).
-pub(crate) struct W4a4MlpScales {
+/// The W4A4 MLP's gate and up NVFP4 planes stacked into one (gate rows
+/// first), so one block-scaled GEMM computes both; `gate_proj` and `up_proj`
+/// become views into it, so the weights are not held twice. Also the static
+/// activation scales and the GEMM epilogue factors
+/// `alpha = input_scale * weight_scale_2` (gate and up share one).
+pub(crate) struct W4a4Mlp {
+    gate_up_w: UniquePtr<MlxArray>,
+    gate_up_s: UniquePtr<MlxArray>,
     input_gate_up: UniquePtr<MlxArray>,
     input_down: UniquePtr<MlxArray>,
     alpha_gate_up: UniquePtr<MlxArray>,
     alpha_down: UniquePtr<MlxArray>,
 }
 
-impl W4a4MlpScales {
-    fn from_weights(weights: &WeightMap, gate: &str, up: &str, down: &str) -> Option<Self> {
+impl W4a4Mlp {
+    fn build(
+        weights: &WeightMap,
+        prefixes: [&str; 3],
+        gate_proj: &mut UnifiedLinear,
+        up_proj: &mut UnifiedLinear,
+    ) -> Option<Self> {
         if !crate::models::sanitize::nvfp4_w4a4_mlp_enabled() {
             return None;
         }
+        let [gate, up, down] = prefixes;
         let scalar = |key: String| -> Option<f32> {
-            let w = weights.get(&key)?;
-            let a = mlxcel_core::astype(w, mlxcel_core::dtype::FLOAT32);
+            let a = mlxcel_core::astype(weights.get(&key)?, mlxcel_core::dtype::FLOAT32);
             mlxcel_core::eval(&a);
             mlxcel_core::utils::array_to_vec_f32(&a).first().copied()
         };
@@ -972,8 +982,41 @@ impl W4a4MlpScales {
         if in_gate != in_up || gs_gate != gs_up {
             return None;
         }
+        let (g, u) = (gate_proj.quantized_weight()?, up_proj.quantized_weight()?);
+        if g.mode != "nvfp4" || u.mode != "nvfp4" || g.biases.is_some() || u.biases.is_some() {
+            return None;
+        }
+        let (gw, uw) = (
+            mlxcel_core::array_shape(&g.weight),
+            mlxcel_core::array_shape(&u.weight),
+        );
+        let (gs, us) = (
+            mlxcel_core::array_shape(&g.scales),
+            mlxcel_core::array_shape(&u.scales),
+        );
+        if gw.len() != 2 || gw != uw || gs != us || gs.len() != 2 || gw[0] != gs[0] {
+            return None;
+        }
+        let rows = gw[0];
+        let gate_up_w = mlxcel_core::concatenate(&g.weight, &u.weight, 0);
+        let gate_up_s = mlxcel_core::concatenate(&g.scales, &u.scales, 0);
+        mlxcel_core::eval(&gate_up_w);
+        mlxcel_core::eval(&gate_up_s);
+        let view = |a: &MlxArray, lo: i32, hi: i32| {
+            let v = mlxcel_core::utils::slice_axis(a, 0, lo, hi);
+            mlxcel_core::eval(&v);
+            v
+        };
+        let gate_qw = gate_proj.quantized_weight_mut()?;
+        gate_qw.weight = view(&gate_up_w, 0, rows);
+        gate_qw.scales = view(&gate_up_s, 0, rows);
+        let up_qw = up_proj.quantized_weight_mut()?;
+        up_qw.weight = view(&gate_up_w, rows, 2 * rows);
+        up_qw.scales = view(&gate_up_s, rows, 2 * rows);
         let f = |v: f32| mlxcel_core::from_slice_f32(&[v], &[1]);
         Some(Self {
+            gate_up_w,
+            gate_up_s,
             input_gate_up: f(in_gate),
             input_down: f(in_down),
             alpha_gate_up: f(in_gate * gs_gate),
@@ -1127,10 +1170,8 @@ impl MLP {
                     <= 32
                 && let Ok(out) = mlxcel_core::nvfp4_w4a4_gelu_mlp(
                     x,
-                    &gate_qw.weight,
-                    &gate_qw.scales,
-                    &up_qw.weight,
-                    &up_qw.scales,
+                    &w.gate_up_w,
+                    &w.gate_up_s,
                     &down_qw.weight,
                     &down_qw.scales,
                     &w.input_gate_up,
@@ -1219,26 +1260,30 @@ impl MLP {
         let gate_quant = config.quant_params_for(&gate_prefix);
         let up_quant = config.quant_params_for(&up_prefix);
         let down_quant = config.quant_params_for(&down_prefix);
+        let mut gate_proj = UnifiedLinear::from_weights(
+            weights,
+            &gate_prefix,
+            gate_quant.group_size,
+            gate_quant.bits,
+        )?;
+        let mut up_proj =
+            UnifiedLinear::from_weights(weights, &up_prefix, up_quant.group_size, up_quant.bits)?;
+        let w4a4 = W4a4Mlp::build(
+            weights,
+            [&gate_prefix, &up_prefix, &down_prefix],
+            &mut gate_proj,
+            &mut up_proj,
+        );
         Ok(Self {
-            gate_proj: UnifiedLinear::from_weights(
-                weights,
-                &gate_prefix,
-                gate_quant.group_size,
-                gate_quant.bits,
-            )?,
-            up_proj: UnifiedLinear::from_weights(
-                weights,
-                &up_prefix,
-                up_quant.group_size,
-                up_quant.bits,
-            )?,
+            gate_proj,
+            up_proj,
             down_proj: UnifiedLinear::from_weights(
                 weights,
                 &down_prefix,
                 down_quant.group_size,
                 down_quant.bits,
             )?,
-            w4a4: W4a4MlpScales::from_weights(weights, &gate_prefix, &up_prefix, &down_prefix),
+            w4a4,
         })
     }
 }

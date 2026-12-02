@@ -276,3 +276,12 @@ s19-06,2026-12-03,19-w4a4-mlp,model,W4A4 down GEMM,test-fast,on,pp512/tg64,kerne
 s19-07,2026-12-03,19-w4a4-mlp,quality,chunk24 trace decided disagreement,test-fast,off,README 24x24,disagreement,16.887,%,candidate ppl -16.7%
 s19-08,2026-12-03,19-w4a4-mlp,quality,vLLM greedy common chars W4A16,test-fast,off,8 prompts tg128,chars,539,chars,of 4266
 s19-09,2026-12-03,19-w4a4-mlp,quality,vLLM greedy common chars W4A4,test-fast,off,8 prompts tg128,chars,595,chars,of 4266
+s20-01,2026-12-03,20-w4a4-gate-up,model,W4A16 default,test-fast,on,pp512/tg256 warmup200,decode,93.08,tok/s,
+s20-02,2026-12-03,20-w4a4-gate-up,model,W4A16 default,test-fast,on,pp512/tg256 warmup200,decode,92.71,tok/s,
+s20-03,2026-12-03,20-w4a4-gate-up,model,W4A4 MLP stacked gate/up,test-fast,on,pp512/tg256 warmup200,decode,101.13,tok/s,MLXCEL_NVFP4_W4A4_MLP=1
+s20-04,2026-12-03,20-w4a4-gate-up,model,W4A4 MLP stacked gate/up,test-fast,on,pp512/tg256 warmup200,decode,103.43,tok/s,MLXCEL_NVFP4_W4A4_MLP=1
+s20-05,2026-12-03,20-w4a4-gate-up,model,W4A4 MLP stacked gate/up + 4-lane quant,test-fast,on,pp512/tg256 warmup200,decode,102.47,tok/s,MLXCEL_NVFP4_W4A4_MLP=1
+s20-06,2026-12-03,20-w4a4-gate-up,model,W4A4 MLP stacked gate/up + 4-lane quant,test-fast,on,pp512/tg256 warmup200,decode,101.39,tok/s,MLXCEL_NVFP4_W4A4_MLP=1
+s20-07,2026-12-03,20-w4a4-gate-up,model,W4A4 gate/up GEMM 43008 rows,test-fast,on,pp512/tg64,kernel_time,24.6,us,27.5 in a second trace
+s20-08,2026-12-03,20-w4a4-gate-up,model,W4A4 MLP layer time,test-fast,on,pp512/tg64,layer_time,139,us,MLP 55 us
+s20-09,2026-12-03,20-w4a4-gate-up,model,load-time peak W4A4 stacked,test-fast,on,pp512/tg256,memory,40.44,GB,W4A16 38.55

@@ -83,7 +83,7 @@ bool mlxcel_nvfp4_w4a4_gemm(
     cu::CommandEncoder& encoder);
 void mlxcel_nvfp4_quant_static(
     const array& a,
-    const array* up,
+    bool gelu_mul,
     const array& input_scale,
     array& xq,
     array& scales_tiled,
@@ -1061,8 +1061,8 @@ void fast::Quantize::eval_gpu(
 // [mlxcel] Opt-in W4A4 GeGLU MLP for decode (MLXCEL_NVFP4_W4A4_MLP=1, set on
 // the Rust side), the way vLLM and SGLang run a ModelOpt NVFP4 MLP at batch
 // 1: the input is quantized once with the checkpoint's static gate/up
-// `input_scale`, gate and up run as block-scaled FP4 GEMMs against that one
-// quantization, gelu_tanh(gate) * up is quantized with the down projection's
+// `input_scale`, gate and up (stacked into one plane, gate rows first) run as
+// one block-scaled FP4 GEMM, gelu_tanh(gate) * up is quantized with the down projection's
 // static `input_scale` in the same kernel, and the down GEMM finishes the
 // MLP. The two `alpha` inputs are input_scale * weight_scale_2 for gate/up
 // (ModelOpt gives gate and up the same pair) and for down, applied in each
@@ -1083,12 +1083,12 @@ class MlxcelNvfp4GeluMlp : public UnaryPrimitive {
     auto& s = stream();
     auto& encoder = cu::get_command_encoder(s);
     array x = ensure_row_contiguous(inputs[0], encoder, s);
-    const array& wg = inputs[1];
-    const array& wu = inputs[3];
-    const array& wd = inputs[5];
+    const array& wgu = inputs[1];
+    const array& wd = inputs[3];
     const int K = x.shape(-1);
     const int rows = static_cast<int>(x.size() / K);
-    const int N = wg.shape(0);
+    const int N2 = wgu.shape(0);
+    const int N = N2 / 2;
     const int M = wd.shape(0);
     auto alloc = [&](Shape shape, Dtype dt) {
       int64_t n = 1;
@@ -1104,20 +1104,17 @@ class MlxcelNvfp4GeluMlp : public UnaryPrimitive {
       return std::make_pair(alloc({rows, k / 8}, uint32), alloc({po, pi}, uint8));
     };
     auto [xq, sx] = quantized(K);
-    mlxcel_nvfp4_quant_static(x, nullptr, inputs[7], xq, sx, encoder);
-    array g = alloc({rows, N}, x.dtype());
-    array u = alloc({rows, N}, x.dtype());
-    array sg = cached_tiled_weight_scales(inputs[2], encoder, s);
-    array su = cached_tiled_weight_scales(inputs[4], encoder, s);
-    array sd = cached_tiled_weight_scales(inputs[6], encoder, s);
+    mlxcel_nvfp4_quant_static(x, false, inputs[5], xq, sx, encoder);
+    array gu = alloc({rows, N2}, x.dtype());
+    array sgu = cached_tiled_weight_scales(inputs[2], encoder, s);
+    array sd = cached_tiled_weight_scales(inputs[4], encoder, s);
     auto [hq, sh] = quantized(N);
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
-    if (!mlxcel_nvfp4_w4a4_gemm(xq, sx, wg, sg, inputs[9], g, rows, N, K, encoder) ||
-        !mlxcel_nvfp4_w4a4_gemm(xq, sx, wu, su, inputs[9], u, rows, N, K, encoder)) {
+    if (!mlxcel_nvfp4_w4a4_gemm(xq, sx, wgu, sgu, inputs[7], gu, rows, N2, K, encoder)) {
       throw std::runtime_error("[mlxcel_nvfp4_w4a4_gelu_mlp] gate/up GEMM rejected the shape");
     }
-    mlxcel_nvfp4_quant_static(g, &u, inputs[8], hq, sh, encoder);
-    if (!mlxcel_nvfp4_w4a4_gemm(hq, sh, wd, sd, inputs[10], out, rows, M, N, encoder)) {
+    mlxcel_nvfp4_quant_static(gu, true, inputs[6], hq, sh, encoder);
+    if (!mlxcel_nvfp4_w4a4_gemm(hq, sh, wd, sd, inputs[8], out, rows, M, N, encoder)) {
       throw std::runtime_error("[mlxcel_nvfp4_w4a4_gelu_mlp] down GEMM rejected the shape");
     }
   }
@@ -1129,17 +1126,15 @@ class MlxcelNvfp4GeluMlp : public UnaryPrimitive {
 
 } // namespace
 
-// Inputs: x [..., K] (bf16 or f16); gate, up [N, K/8] and down [M, N/8] NVFP4
-// weights (uint32) with their e4m3 block scales; the static input scales of
+// Inputs: x [..., K] (bf16 or f16); gate and up stacked [2N, K/8] (gate rows
+// first) and down [M, N/8] NVFP4 weights (uint32) with their e4m3 block scales; the static input scales of
 // gate/up and of down; alpha (input_scale * weight_scale_2) for gate/up and
 // for down, all f32 scalars. Requires compute capability 10.x, at most 32
 // rows, N and M multiples of 128 and K and N multiples of 256.
 MLX_API array mlxcel_nvfp4_w4a4_gelu_mlp(
     const array& x,
-    const array& gate_w,
-    const array& gate_scales,
-    const array& up_w,
-    const array& up_scales,
+    const array& gate_up_w,
+    const array& gate_up_scales,
     const array& down_w,
     const array& down_scales,
     const array& input_scale_gate_up,
@@ -1149,12 +1144,13 @@ MLX_API array mlxcel_nvfp4_w4a4_gelu_mlp(
     StreamOrDevice s_) {
   auto s = to_stream(s_);
   const int K = x.shape(-1);
-  const int N = gate_w.shape(0);
+  const int N = gate_up_w.shape(0) / 2;
   const int M = down_w.shape(0);
   const int64_t rows = x.size() / K;
   if ((x.dtype() != bfloat16 && x.dtype() != float16) || rows < 1 || rows > 32 ||
       N % 128 != 0 || M % 128 != 0 || K % 256 != 0 || N % 256 != 0 ||
-      gate_w.shape(-1) * 8 != K || up_w.shape(0) != N || down_w.shape(-1) * 8 != N) {
+      gate_up_w.shape(0) != 2 * N || gate_up_w.shape(-1) * 8 != K ||
+      down_w.shape(-1) * 8 != N) {
     throw std::invalid_argument("[mlxcel_nvfp4_w4a4_gelu_mlp] unsupported shape or dtype");
   }
   auto shape = x.shape();
@@ -1164,7 +1160,7 @@ MLX_API array mlxcel_nvfp4_w4a4_gelu_mlp(
       std::move(shape),
       x.dtype(),
       std::make_shared<MlxcelNvfp4GeluMlp>(s),
-      {x, gate_w, gate_scales, up_w, up_scales, down_w, down_scales,
+      {x, gate_up_w, gate_up_scales, down_w, down_scales,
        f32(input_scale_gate_up), f32(input_scale_down), f32(alpha_gate_up), f32(alpha_down)});
 }
 

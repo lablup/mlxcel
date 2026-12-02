@@ -848,6 +848,18 @@ std::unique_ptr<MlxArray> compiled_gelu_approx_mlp_forward(
     rust::Str mode
 );
 
+// Opt-in W4A4 NVFP4 GeGLU MLP for decode on CUDA compute capability 10.x
+// (gate and up stacked into one plane). Used by: Gemma 4 dense MLP.
+std::unique_ptr<MlxArray> nvfp4_w4a4_gelu_mlp(
+    const MlxArray& x,
+    const MlxArray& gate_up_w,
+    const MlxArray& gate_up_scales,
+    const MlxArray& down_w,
+    const MlxArray& down_scales,
+    const MlxArray& input_scale_gate_up,
+    const MlxArray& input_scale_down,
+    const MlxArray& alpha_gate_up,
+    const MlxArray& alpha_down);
 // Compiled GELU-approx MLP forward with per-projection NVFP4 global-scale
 // sidecars folded in (issues #698/#705). The gate scale is applied before the
 // GeGLU activation, the up scale on the up product, and the down scale on the
@@ -856,18 +868,6 @@ std::unique_ptr<MlxArray> compiled_gelu_approx_mlp_forward(
 // shape-specific compiled graph so MLX can select the prefill qmm kernel while
 // still fusing the sidecar folds. NVFP4 carries no quant biases, so this
 // signature omits the bias operands. Used by: Gemma 4 dense MLP.
-std::unique_ptr<MlxArray> nvfp4_w4a4_gelu_mlp(
-    const MlxArray& x,
-    const MlxArray& gate_w,
-    const MlxArray& gate_scales,
-    const MlxArray& up_w,
-    const MlxArray& up_scales,
-    const MlxArray& down_w,
-    const MlxArray& down_scales,
-    const MlxArray& input_scale_gate_up,
-    const MlxArray& input_scale_down,
-    const MlxArray& alpha_gate_up,
-    const MlxArray& alpha_down);
 std::unique_ptr<MlxArray> compiled_gelu_approx_mlp_forward_global_scale(
     const MlxArray& x,
     const MlxArray& gate_proj,
