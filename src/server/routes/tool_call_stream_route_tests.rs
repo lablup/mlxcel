@@ -50,12 +50,20 @@ fn tools() -> Value {
 
 /// An app whose model generates `raw` one character per token.
 fn app_generating(raw: &str) -> Router {
+    scripted_app(raw, false)
+}
+
+fn scripted_app(raw: &str, at_limit: bool) -> Router {
     let (options_tx, _options_rx) = mpsc::channel();
     let (provider, handle) = ModelProvider::scripted_streaming_for_route_tests(options_tx);
     for ch in raw.chars() {
         handle.token(&ch.to_string());
     }
-    handle.finish();
+    if at_limit {
+        handle.finish_length();
+    } else {
+        handle.finish();
+    }
     let provider = Arc::new(provider);
     let batch_metrics = provider.batch_metrics().clone();
     create_app(AppState::new(
@@ -69,6 +77,15 @@ fn app_generating(raw: &str) -> Router {
 }
 
 async fn post_bytes(app: Router, path: &str, body: Value) -> axum::body::Bytes {
+    post_expect(app, path, body, StatusCode::OK).await
+}
+
+async fn post_expect(
+    app: Router,
+    path: &str,
+    body: Value,
+    expected: StatusCode,
+) -> axum::body::Bytes {
     let request = Request::builder()
         .method(Method::POST)
         .uri(path)
@@ -82,7 +99,7 @@ async fn post_bytes(app: Router, path: &str, body: Value) -> axum::body::Bytes {
         .expect("body collects");
     assert_eq!(
         status,
-        StatusCode::OK,
+        expected,
         "{path}: {}",
         String::from_utf8_lossy(&bytes)
     );
@@ -538,3 +555,158 @@ async fn responses_completed_output_matches_the_streamed_items() {
 
 #[path = "deepseek_v4_generation_route_tests.rs"]
 mod deepseek_v4_generation_route_tests;
+
+const MALFORMED_CALL: &str = r#"<tool_call>{"name": 1}</tool_call>"#;
+
+#[tokio::test]
+async fn chat_tool_call_parse_error_is_terminal_in_both_modes() {
+    let path = "/v1/chat/completions";
+    let mut body = json!({
+        "model": "tool-stream-test-model", "messages": [{"role": "user", "content": "weather?"}],
+        "tools": tools()
+    });
+    let response: Value = serde_json::from_slice(
+        &post_expect(
+            app_generating(MALFORMED_CALL),
+            path,
+            body.clone(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(response["error"]["type"], "server_error");
+    assert_eq!(response["error"]["code"], "tool_call_parse_error");
+    assert!(!response["error"]["message"].as_str().unwrap().is_empty());
+
+    body["stream"] = json!(true);
+    let bytes = post_bytes(app_generating(MALFORMED_CALL), path, body).await;
+    let frames: Vec<_> = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:").map(str::trim))
+        .collect();
+    assert_eq!(frames.last(), Some(&"[DONE]"));
+    assert_eq!(
+        serde_json::from_str::<Value>(frames[frames.len() - 2]).unwrap(),
+        response
+    );
+}
+
+#[tokio::test]
+async fn anthropic_tool_call_parse_error_is_terminal_in_both_modes() {
+    let path = "/v1/messages";
+    let mut body = json!({
+        "model": "tool-stream-test-model", "max_tokens": 256,
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": [{"name":"get_weather","input_schema":{"type":"object"}}]
+    });
+    let response: Value = serde_json::from_slice(
+        &post_expect(
+            app_generating(MALFORMED_CALL),
+            path,
+            body.clone(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(response["type"], "error");
+    assert_eq!(response["error"]["type"], "api_error");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("tool_call_parse_error: ")
+            .is_some_and(|detail| !detail.is_empty())
+    );
+    assert!(response["error"].get("code").is_none());
+
+    body["stream"] = json!(true);
+    let frames = post_sse(app_generating(MALFORMED_CALL), path, body).await;
+    let (event, data) = frames.last().unwrap();
+    assert_eq!(event.as_deref(), Some("error"));
+    assert_eq!(data, &response);
+}
+
+#[tokio::test]
+async fn chat_tool_calls_preserve_length_in_both_modes() {
+    let path = "/v1/chat/completions";
+    for (raw, expected_calls) in [(HERMES, 1), (r#"<tool_call>{"name":"#, 0)] {
+        let mut body = json!({
+            "model": "tool-stream-test-model", "messages":[{"role":"user","content":"weather?"}],
+            "tools": tools()
+        });
+        let response: Value =
+            serde_json::from_slice(&post_bytes(scripted_app(raw, true), path, body.clone()).await)
+                .unwrap();
+        assert_eq!(response["choices"][0]["finish_reason"], "length");
+        assert_eq!(
+            response["choices"][0]["message"]["tool_calls"]
+                .as_array()
+                .map_or(0, Vec::len),
+            expected_calls
+        );
+
+        body["stream"] = json!(true);
+        let frames = post_sse(scripted_app(raw, true), path, body).await;
+        assert!(frames.iter().all(|(_, frame)| frame.get("error").is_none()));
+        let (calls, reason) = reconstruct_chat(&frames);
+        assert_eq!(reason.as_deref(), Some("length"));
+        assert_eq!(calls.len(), expected_calls);
+    }
+}
+
+#[tokio::test]
+async fn responses_tool_calls_use_the_parse_outcome_in_both_modes() {
+    let invalid = format!("Checking.{MALFORMED_CALL}");
+    let mixed = format!("{MALFORMED_CALL}{HERMES}");
+    for (raw, length, status, call_count) in [
+        (invalid.as_str(), false, "failed", 0),
+        (mixed.as_str(), false, "completed", 1),
+        (HERMES, true, "incomplete", 1),
+        (r#"<tool_call>{"name":"#, true, "incomplete", 0),
+    ] {
+        for stream in [false, true] {
+            let body = json!({
+                "model": "tool-stream-test-model", "input": "weather?", "stream": stream,
+                "tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object"}}]
+            });
+            let app = scripted_app(raw, length);
+            let path = "/v1/responses";
+            let response = if stream {
+                let frames = post_sse(app, path, body).await;
+                let (name, event) = frames.last().unwrap();
+                assert_eq!(name.as_ref().unwrap(), &format!("response.{status}"));
+                event["response"].clone()
+            } else {
+                serde_json::from_slice(&post_bytes(app, path, body).await).unwrap()
+            };
+            assert_eq!(response["status"], status);
+            assert_eq!(
+                response["output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| item["type"] == "function_call")
+                    .count(),
+                call_count
+            );
+            if status == "failed" {
+                assert_eq!(response["error"]["type"], "server_error");
+                assert_eq!(response["error"]["code"], "tool_call_parse_error");
+                assert!(!response["error"]["message"].as_str().unwrap().is_empty());
+                assert_eq!(response["output_text"], "Checking.");
+                assert_eq!(response["output"][0]["content"][0]["text"], "Checking.");
+            } else {
+                assert!(response["error"].is_null());
+            }
+            if length {
+                assert_eq!(
+                    response["incomplete_details"]["reason"],
+                    "max_output_tokens"
+                );
+            }
+        }
+    }
+}

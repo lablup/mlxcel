@@ -61,7 +61,7 @@ use crate::server::tool_calls;
 use crate::server::tool_calls::stream_filter::StreamFilter;
 use crate::server::types::ErrorResponse;
 use crate::server::types::responses_request::CreateResponseRequest;
-use crate::server::types::responses_response::{ResponseObject, ResponseStatus};
+use crate::server::types::responses_response::{ResponseErrorBody, ResponseObject, ResponseStatus};
 #[cfg(test)]
 use crate::server::types::responses_response::{ResponseOutputItem, ResponseReasoningPart};
 use crate::server::{AppState, LiveSettings};
@@ -87,6 +87,21 @@ use super::chat::{
 use crate::server::request_options::{
     chat_carries_loop_amplifier, resolve_server_max_tokens_with_live,
 };
+
+/// A rejected call is a failed response only if there is no usable sibling
+/// and generation ended naturally (rather than at its output limit).
+pub(super) fn tool_parse_error(
+    parsed: Option<&tool_calls::types::ToolCallParseResult>,
+    finish_reason: &str,
+) -> Option<ResponseErrorBody> {
+    parsed
+        .filter(|p| p.failed(finish_reason))
+        .map(|p| ResponseErrorBody {
+            error_type: Some("server_error"),
+            code: "tool_call_parse_error".to_string(),
+            message: p.errors[0].clone(),
+        })
+}
 
 /// POST /v1/responses
 pub async fn create_response(
@@ -496,11 +511,7 @@ async fn non_stream_create_response(
         .then(|| tool_calls::inkling_output_at_limit(&result.text, &result.finish_reason))
         .flatten();
     let parse_text = complete_prefix.unwrap_or(&result.text);
-    let at_limit = stopped_at_limit(
-        auto.as_ref(),
-        &result.finish_reason,
-        complete_prefix.is_some(),
-    );
+    let at_limit = stopped_at_limit(auto.as_ref(), &result.finish_reason, parse_tools);
     let parsed_tools = if parse_tools {
         Some(tool_calls::parse_tool_calls_with_context(
             parse_text,
@@ -524,7 +535,8 @@ async fn non_stream_create_response(
     // Remember the `reasoning` item this reply carries for a follow-up that
     // echoes only the message item (#2118). A tool-calling turn is echoed back
     // with its function calls, which the store never fills.
-    if !parsed_tools.as_ref().is_some_and(|p| p.has_tool_calls()) {
+    let error = tool_parse_error(parsed_tools.as_ref(), &result.finish_reason);
+    if error.is_none() && !parsed_tools.as_ref().is_some_and(|p| p.has_tool_calls()) {
         crate::server::reasoning_echo::record_reply(
             &state,
             echo_scope.as_ref(),
@@ -535,7 +547,11 @@ async fn non_stream_create_response(
     }
 
     let completed_at = crate::server::clock::unix_seconds_now() as f64;
-    let (status, incomplete_reason) = final_status(at_limit);
+    let (status, incomplete_reason) = if error.is_some() {
+        (ResponseStatus::Failed, None)
+    } else {
+        final_status(at_limit)
+    };
     let mut response = build_response_object(OutboundContext {
         response_id: response_id.clone(),
         model_id: model_id.clone(),
@@ -551,7 +567,7 @@ async fn non_stream_create_response(
         parsed_tool_calls: parsed_tools.as_ref(),
         max_tool_calls: request.max_tool_calls,
         request: &request,
-        error: None,
+        error,
         incomplete_reason,
         finish_reason: result.finish_reason.clone(),
     });

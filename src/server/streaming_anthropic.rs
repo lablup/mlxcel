@@ -349,13 +349,16 @@ impl<'a> AnthropicToolStream<'a> {
         message_id: &str,
         sender: &AnthropicStreamSender,
         emitter: &mut AnthropicBlockEmitter,
-    ) -> (bool, bool) {
+    ) -> Result<(bool, bool), String> {
         let complete_prefix = tool_calls::inkling_output_at_limit(output, finish_reason);
         let (parsed, origins) = tool_calls::parse_tool_calls_for_stream(
             complete_prefix.unwrap_or(output),
             Some(self.tools),
             self.primed,
         );
+        if parsed.failed(finish_reason) {
+            return Err(parsed.errors.into_iter().next().unwrap());
+        }
         let mut calls = parsed.tool_calls;
         let plan = self.parser.plan_buffered(&mut calls, &origins, message_id);
         for entry in plan.calls {
@@ -377,7 +380,7 @@ impl<'a> AnthropicToolStream<'a> {
                 emitter.emit_tool_use(sender, id, name, &input.to_string());
             }
         }
-        (!calls.is_empty(), complete_prefix.is_some())
+        Ok((!calls.is_empty(), complete_prefix.is_some()))
     }
 }
 
@@ -546,7 +549,7 @@ mod tests {
             }
             assert_eq!(
                 stream.finish(&raw, reason, "msg_test", &sender, &mut emitter),
-                (expected_calls != 0, truncated)
+                Ok((expected_calls != 0, truncated))
             );
             drop(sender);
             let mut starts = 0;
@@ -597,7 +600,7 @@ mod tests {
         }
         assert_eq!(
             stream.finish(spaced_raw, "stop", "msg_spaced", &sender, &mut emitter),
-            (true, false)
+            Ok((true, false))
         );
         drop(sender);
         let mut fragments = Vec::new();

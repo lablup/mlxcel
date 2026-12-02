@@ -48,6 +48,7 @@ pub fn try_atem(text: &str) -> Option<ToolCallParseResult> {
     let text = capped_prefix(text, ATEM_MAX_INPUT_BYTES);
     let first = text.find(FUNCTION_CALLS_OPEN)?;
     let mut calls = Vec::new();
+    let mut errors = Vec::new();
     let mut content = String::with_capacity(text.len().min(4096));
     content.push_str(&text[..first]);
 
@@ -63,7 +64,7 @@ pub fn try_atem(text: &str) -> Option<ToolCallParseResult> {
             None => (&remaining[body_start..], remaining.len()),
         };
 
-        parse_invokes(body, &mut calls);
+        parse_invokes(body, &mut calls, &mut errors);
         if calls.len() >= ATEM_MAX_CALLS {
             remaining = "";
             break;
@@ -72,13 +73,14 @@ pub fn try_atem(text: &str) -> Option<ToolCallParseResult> {
     }
     content.push_str(remaining);
 
-    if calls.is_empty() {
+    if calls.is_empty() && errors.is_empty() {
         return None;
     }
     let (content, reasoning_content) = split_muse_channels(&content);
     Some(ToolCallParseResult {
         format: Some(ToolCallFormat::Atem),
         tool_calls: calls,
+        errors,
         content: clean_atem_channel_text(&content),
         reasoning_content,
     })
@@ -253,25 +255,25 @@ pub fn strip_atem_markup(text: &str) -> String {
     strip_stray_atem_tags(&out)
 }
 
-fn parse_invokes(body: &str, calls: &mut Vec<ParsedToolCall>) {
+fn parse_invokes(body: &str, calls: &mut Vec<ParsedToolCall>, errors: &mut Vec<String>) {
     let mut remaining = body;
     while let Some(start) = remaining.find(INVOKE_OPEN) {
         let tag_start = start + INVOKE_OPEN.len();
         let Some(tag_end) = remaining[tag_start..].find('>') else {
+            errors.push("unterminated invoke header".into());
             break;
         };
         let attrs = &remaining[tag_start..tag_start + tag_end];
         let body_start = tag_start + tag_end + 1;
-        let (invoke_body, next) = match remaining[body_start..].find(INVOKE_CLOSE) {
-            Some(end) => (
-                &remaining[body_start..body_start + end],
-                body_start + end + INVOKE_CLOSE.len(),
-            ),
-            None => (&remaining[body_start..], remaining.len()),
+        let Some(close) = remaining[body_start..].find(INVOKE_CLOSE) else {
+            errors.push("unterminated invoke".into());
+            break;
         };
+        let invoke_body = &remaining[body_start..body_start + close];
+        let next = body_start + close + INVOKE_CLOSE.len();
 
         if let Some(name) = extract_attr(attrs, "name")
-            && !name.is_empty()
+            && !name.trim().is_empty()
         {
             let arguments = parse_parameters(invoke_body);
             calls.push(ParsedToolCall {
@@ -282,6 +284,8 @@ fn parse_invokes(body: &str, calls: &mut Vec<ParsedToolCall>) {
             if calls.len() >= ATEM_MAX_CALLS {
                 break;
             }
+        } else {
+            errors.push("invoke requires a nonempty name".into());
         }
         remaining = &remaining[next..];
     }
