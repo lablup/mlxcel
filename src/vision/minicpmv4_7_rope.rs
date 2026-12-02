@@ -13,8 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Canvas M-RoPE for one unpadded prefill sequence, adapted from OpenBMB's
-//! CanvasRoPE (Blaizzy/mlx-vlm e928101a, Apache-2.0).
+//! Canvas M-RoPE for one unpadded prefill sequence.
+//!
+//! Portions of this file are derived from OpenBMB's CanvasRoPE via mlx-vlm
+//! (https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/models/minicpmv4_7/rope.py,
+//! commit e928101a), Copyright 2026 OpenBMB and the HuggingFace Inc. team,
+//! licensed under the Apache License, Version 2.0. See the top-level NOTICE
+//! file for the attribution carried forward.
 
 use std::ops::Range;
 
@@ -100,10 +105,12 @@ pub(crate) fn canvas_rope_index(
         );
         let height = (h / factor) as usize;
         let width = (w / factor) as usize;
+        let expected_positions = height.checked_mul(width).ok_or_else(|| {
+            anyhow::anyhow!("span {index}: merged grid {height}x{width} overflows")
+        })?;
         ensure!(
-            height * width == tokens.len(),
-            "span {index}: merged grid has {} positions but placeholder span has {} tokens",
-            height * width,
+            expected_positions == tokens.len(),
+            "span {index}: merged grid has {expected_positions} positions but placeholder span has {} tokens",
             tokens.len()
         );
         ensure!(

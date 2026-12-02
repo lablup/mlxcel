@@ -646,8 +646,8 @@ impl MiniCPMV46VisionModel {
     /// Compute how many vision tokens the full MiniCPM-V 4.6 vision pipeline
     /// emits for a preprocessed patch grid.
     ///
-    /// Used by: MiniCPM-V 4.6 and MiniCPM-OCR prompt preparation to reserve
-    /// one image-pad token per feature under the active merger geometry.
+    /// Used by: MiniCPM-V 4.6, MiniCPM-V 4.7, and MiniCPM-OCR prompt preparation
+    /// to reserve one image-pad token per feature under the active merger geometry.
     pub fn output_token_count_for_spatial_shape(
         &self,
         spatial_shape: (i32, i32),
@@ -683,7 +683,8 @@ impl MiniCPMV46VisionModel {
 
     /// Run the vision forward pass on one crop.
     ///
-    /// Used by: MiniCPM-V 4.6 (one crop) and MiniCPM-OCR (source and slices).
+    /// Used by: MiniCPM-V 4.6 (one crop), MiniCPM-V 4.7 (thumbnail and slices),
+    /// and MiniCPM-OCR (source and slices).
     ///
     /// `pixel_values`: `[1, H, W, 3]` (HWC, 1-batch)
     /// `spatial_shape`: `(h_patches, w_patches)`
