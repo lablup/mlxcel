@@ -1469,3 +1469,79 @@ fn inplace_slab_writes_touch_only_the_writers_own_block() {
     assert_ne!(flatten_fp32(&a_now), a_before, "the write itself landed");
     assert_eq!(flatten_fp32(&a_view), a_before, "shared block copied");
 }
+
+// ---------------------------------------------------------------------------
+// Per-layer slab sizes (issue #3664)
+// ---------------------------------------------------------------------------
+
+/// Each layer allocates its own planned slab size, rows map into that layer's
+/// slabs, and a layer that outgrows its slab appends a second one while the
+/// other layer keeps its single slab (so the fused path stays eligible there).
+#[test]
+fn per_layer_slab_sizes_allocate_and_map_rows_independently() {
+    let block_size = 4usize;
+    let mut pool = fp16_pool(block_size, 2);
+    pool.set_layer_slab_blocks(&[2, 8]).unwrap();
+    assert_eq!(pool.layer_slab_blocks(0), 2);
+    assert_eq!(pool.layer_slab_blocks(1), 8);
+    assert_eq!(pool.slab_blocks(), 8);
+
+    let mut state = PagedSequenceState::new(pool.layout());
+    // 3 blocks on each layer: layer 0 (2-row slabs) must grow to 2 slabs,
+    // layer 1 (8-row slab) stays in one.
+    for layer in 0..2 {
+        pool.append_tokens(&mut state, layer, 3 * block_size)
+            .unwrap();
+    }
+    for layer in 0..2 {
+        let ids = state.layer(layer).unwrap().block_ids.clone();
+        for (b, &block_id) in ids.iter().enumerate() {
+            let base = (layer * 100 + b) as f32;
+            let k = make_block(base, block_size as i32);
+            let v = make_block(base + 50.0, block_size as i32);
+            pool.write_block(block_id, layer, 0, &k, &v).unwrap();
+        }
+    }
+    assert_eq!(pool.slab_count(0), 2);
+    assert_eq!(pool.slab_count(1), 1);
+    assert!(pool.single_slab_tensors(0).is_none());
+    let (k1, _) = pool.single_slab_tensors(1).expect("layer 1 fits one slab");
+    assert_eq!(ffi::array_shape(k1)[0], 8);
+
+    // Rows read back in block order on both layers, across layer 0's slabs.
+    for layer in 0..2 {
+        let total = (3 * block_size) as i32;
+        let (gk, gv) = pool.gather_visible(&state, layer).unwrap().unwrap();
+        let blocks: Vec<(UniquePtr<MlxArray>, usize)> = (0..3)
+            .map(|b| {
+                (
+                    make_block((layer * 100 + b) as f32, block_size as i32),
+                    b * block_size,
+                )
+            })
+            .collect();
+        let v_blocks: Vec<(UniquePtr<MlxArray>, usize)> = (0..3)
+            .map(|b| {
+                (
+                    make_block((layer * 100 + b) as f32 + 50.0, block_size as i32),
+                    b * block_size,
+                )
+            })
+            .collect();
+        assert_eq!(
+            flatten_fp32(&gk),
+            flatten_fp32(&dense_reference(&blocks, total, 0, total))
+        );
+        assert_eq!(
+            flatten_fp32(&gv),
+            flatten_fp32(&dense_reference(&v_blocks, total, 0, total))
+        );
+    }
+
+    // Sizes are fixed once storage exists, and must cover every layer.
+    assert!(pool.set_layer_slab_blocks(&[4, 4]).is_err());
+    let fresh = fp16_pool(block_size, 2);
+    let mut fresh = fresh;
+    assert!(fresh.set_layer_slab_blocks(&[4]).is_err());
+    assert!(fresh.set_layer_slab_blocks(&[4, 0]).is_err());
+}

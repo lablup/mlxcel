@@ -654,6 +654,10 @@ jobs:
         run: python3 scripts/ci/check_native_env_writes.py
       - name: Check the native env guard rejects a direct write
         run: python3 -m unittest tests/test_check_native_env_writes.py -v
+      # A Makefile variable named like a cargo or rustc environment variable is
+      # exported over the caller's value into every recipe (#3682).
+      - name: Check RUSTFLAGS and RUSTDOCFLAGS pass through make unchanged
+        run: bash scripts/ci/makefile_env_passthrough_test.sh
 
   kernel-port-dispatch:
     name: kernel port dispatch
@@ -1539,6 +1543,9 @@ jobs:
 
       - name: Compile the diagnostics XLA feature set
         run: cargo check --no-default-features --features xla-diagnostics --all-targets
+
+      - name: Check the job's RUSTFLAGS reaches make recipes
+        run: make verify-makefile-env
 
       - name: Lint the standalone XLA backend
         run: make verify-clippy-xla

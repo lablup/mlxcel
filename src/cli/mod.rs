@@ -34,6 +34,7 @@ pub mod ggml_compat_args;
 pub mod grammar_args;
 pub mod in_process_client;
 pub mod infill_args;
+pub mod kv_fp8;
 pub mod llama_short_flags;
 pub mod logging_compat_args;
 pub mod max_tokens;

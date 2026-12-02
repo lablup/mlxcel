@@ -343,6 +343,95 @@ fn test_fast_rope_batched_non_contiguous_t1_symmetric() {
     );
 }
 
+/// Issue #3665: the array-offset RoPE on the transposed `[4, H, 1, D]` decode
+/// layout, made row-contiguous first, equals four per-row `fast_rope` calls
+/// with distinct offsets. Without the contiguous copy MLX's Metal kernel
+/// shifts row `b` by `b` positions; CUDA's kernel reads each axis by its own
+/// stride.
+#[test]
+fn test_fast_rope_offsets_matches_per_row_on_transposed_decode_layout() {
+    let (b, h, d) = (4, 2, 8);
+    let vals: Vec<f32> = (0..b * h * d)
+        .map(|i| ((i * 37 % 23) as f32) * 0.1 - 1.0)
+        .collect();
+    let x = from_slice_f32(&vals, &[b, 1, h, d]);
+    let x_t = transpose_axes(&x, &[0, 2, 1, 3]);
+    let offsets = [3, 17, 0, 250];
+
+    let off = from_slice_i32(&offsets, &[b]);
+    let batched = fast_rope_offsets(&contiguous(&x_t, false), d, false, 10000.0, 1.0, &off);
+    let freqs = from_slice_f32(&[1.0, 10.0, 100.0, 1000.0], &[d / 2]);
+    let batched_freqs =
+        fast_rope_offsets_with_freqs(&contiguous(&x_t, false), d, false, 1.0, &off, &freqs);
+
+    for (r, &offset) in offsets.iter().enumerate() {
+        let r = r as i32;
+        let row = slice(&x_t, &[r, 0, 0, 0], &[r + 1, i32::MAX, i32::MAX, i32::MAX]);
+        let want = fast_rope(&row, d, false, 10000.0, 1.0, offset);
+        let want_freqs = fast_rope_with_freqs(&row, d, false, 1.0, offset, &freqs);
+        for (got_all, want) in [(&batched, &want), (&batched_freqs, &want_freqs)] {
+            let got = slice(
+                got_all,
+                &[r, 0, 0, 0],
+                &[r + 1, i32::MAX, i32::MAX, i32::MAX],
+            );
+            let close = allclose(&got, want, 1e-3, 1e-3);
+            eval(&close);
+            assert!(
+                item_bool(&close),
+                "row {r} at offset {offset} differs from the per-row rope"
+            );
+        }
+    }
+}
+
+/// Issue #3665: `fast_rope_batched` gives the per-row result on the decode
+/// layout whichever form the backend gate selects.
+#[test]
+fn test_fast_rope_batched_distinct_offsets_match_per_row_on_decode_layout() {
+    let (b, h, d) = (4, 2, 8);
+    let vals: Vec<f32> = (0..b * h * d).map(|i| (i as f32).sin()).collect();
+    let x_t = transpose_axes(&from_slice_f32(&vals, &[b, 1, h, d]), &[0, 2, 1, 3]);
+    let offsets = [5, 1, 64, 9];
+    let got = fast_rope_batched(&x_t, d, false, 10000.0, 1.0, &offsets);
+    for (r, &offset) in offsets.iter().enumerate() {
+        let r = r as i32;
+        let row = slice(&x_t, &[r, 0, 0, 0], &[r + 1, i32::MAX, i32::MAX, i32::MAX]);
+        let want = fast_rope(&row, d, false, 10000.0, 1.0, offset);
+        let got = slice(&got, &[r, 0, 0, 0], &[r + 1, i32::MAX, i32::MAX, i32::MAX]);
+        let close = allclose(&got, &want, 1e-3, 1e-3);
+        eval(&close);
+        assert!(item_bool(&close), "row {r} at offset {offset}");
+    }
+}
+
+/// Issue #3665: the one-launch batched decode forms are the CUDA default
+/// only. Metal, ROCm and no-GPU builds keep the per-row code unless the
+/// environment forces it.
+#[test]
+fn test_batched_decode_launches_gate_is_cuda_only() {
+    use crate::hardware::GpuBackendKind;
+    for kind in GpuBackendKind::ALL {
+        assert_eq!(
+            crate::memory::batched_decode_launches_from(None, kind),
+            kind == GpuBackendKind::Cuda,
+            "{kind:?}"
+        );
+        assert!(!crate::memory::batched_decode_launches_from(
+            Some("0"),
+            kind
+        ));
+        assert!(crate::memory::batched_decode_launches_from(
+            Some(" ON "),
+            kind
+        ));
+        assert_eq!(
+            crate::memory::batched_decode_launches_from(Some("maybe"), kind),
+            kind == GpuBackendKind::Cuda
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pooled paged decode (#119): parity vs a dense attention reference.
 //
@@ -5281,5 +5370,95 @@ fn item_readers_convert_across_widths() {
             expected,
             "item_bool on a bfloat16 scalar holding {value}"
         );
+    }
+}
+
+/// Issue #3665: on bf16 decode-shaped input the one-launch forms are no
+/// less accurate than the per-row forms. Against an f32 reference of the same
+/// rotation, the batched result's error never exceeds the per-row result's.
+/// Measured on GB10: bit-identical except one element at one ulp in the
+/// uniform-offset proportional case, which is why the check is not equality.
+#[test]
+fn test_batched_rope_bf16_no_less_accurate_than_per_row() {
+    let (b, h, d) = (4, 8, 256);
+    let vals: Vec<f32> = (0..b * h * d)
+        .map(|i| ((i as f32) * 0.37).sin() * 3.0)
+        .collect();
+    let x_t = transpose_axes(
+        &astype(&from_slice_f32(&vals, &[b, 1, h, d]), dtype::BFLOAT16),
+        &[0, 2, 1, 3],
+    );
+    // Gemma 4 proportional table: 32 rotated pairs, `inf` tail.
+    let fv: Vec<f32> = (0..d / 2)
+        .map(|i| {
+            if i < 32 {
+                1_000_000f32.powf(2.0 * i as f32 / d as f32)
+            } else {
+                f32::INFINITY
+            }
+        })
+        .collect();
+    let freqs = from_slice_f32(&fv, &[d / 2]);
+    let max_diff = |a: &MlxArray, b: &MlxArray| {
+        let m = max_all(&abs(&subtract(
+            &astype(a, dtype::FLOAT32),
+            &astype(b, dtype::FLOAT32),
+        )));
+        eval(&m);
+        item_f32(&m)
+    };
+    for offsets in [[37, 37, 37, 37], [5, 90, 31, 64]] {
+        let base = fast_rope_batched(&x_t, d, false, 10000.0, 1.0, &offsets);
+        let prop = crate::rope_proportional::apply_proportional_rope_batched(
+            &x_t,
+            d,
+            0.25,
+            &offsets,
+            Some(&freqs),
+        );
+        for (r, &offset) in offsets.iter().enumerate() {
+            let r = r as i32;
+            let row = slice(&x_t, &[r, 0, 0, 0], &[r + 1, i32::MAX, i32::MAX, i32::MAX]);
+            let row32 = astype(&row, dtype::FLOAT32);
+            let cases = [
+                (
+                    "base",
+                    &base,
+                    fast_rope(&row, d, false, 10000.0, 1.0, offset),
+                    fast_rope(&row32, d, false, 10000.0, 1.0, offset),
+                ),
+                (
+                    "proportional",
+                    &prop,
+                    crate::rope_proportional::apply_proportional_rope(
+                        &row,
+                        d,
+                        0.25,
+                        offset,
+                        Some(&freqs),
+                    ),
+                    crate::rope_proportional::apply_proportional_rope(
+                        &row32,
+                        d,
+                        0.25,
+                        offset,
+                        Some(&freqs),
+                    ),
+                ),
+            ];
+            for (name, got_all, per_row, reference) in cases {
+                let got = slice(
+                    got_all,
+                    &[r, 0, 0, 0],
+                    &[r + 1, i32::MAX, i32::MAX, i32::MAX],
+                );
+                let batched_err = max_diff(&got, &reference);
+                let per_row_err = max_diff(&per_row, &reference);
+                assert!(
+                    batched_err <= per_row_err + 1e-6,
+                    "{name} row {r} offset {offset}: batched error {batched_err} exceeds per-row error {per_row_err}"
+                );
+            }
+        }
     }
 }

@@ -89,6 +89,9 @@ struct Harness {
     /// Blocks set aside for a parked chunked prefill, like
     /// `BatchScheduler::chunked_prefill_reserved_blocks`.
     reserved: usize,
+    /// Open sequences no request needs, like the scheduler's decode pad rows
+    /// (#3667): each holds one block per layer.
+    spare: Vec<SequenceId>,
 }
 
 impl Harness {
@@ -112,7 +115,16 @@ impl Harness {
             queued: Vec::new(),
             dropped: Vec::new(),
             reserved: 0,
+            spare: Vec::new(),
         }
+    }
+
+    /// Open a decode pad row: one position, so one block, on every layer.
+    fn pad_row(&mut self) -> SequenceId {
+        let id = self.pool.allocate(&self.model).unwrap();
+        self.append_all_layers(id, 1).unwrap();
+        self.spare.push(id);
+        id
     }
 
     /// Start a decoding sequence holding `tokens` KV positions on every layer.
@@ -215,6 +227,14 @@ impl PagedBlockReclaimer for Harness {
 
     fn reserved_blocks(&self) -> usize {
         self.reserved
+    }
+
+    fn release_spare_blocks(&mut self) -> bool {
+        let released = !self.spare.is_empty();
+        for id in std::mem::take(&mut self.spare) {
+            self.pool.release(id);
+        }
+        released
     }
 }
 
@@ -379,6 +399,9 @@ impl PagedBlockReclaimer for NoPreempt<'_> {
     }
     fn reserved_blocks(&self) -> usize {
         self.0.reserved_blocks()
+    }
+    fn release_spare_blocks(&mut self) -> bool {
+        self.0.release_spare_blocks()
     }
 }
 
@@ -653,4 +676,119 @@ fn admission_never_drops_another_requests_adoption() {
     queued_adoption(&mut h, 2 * BLOCK);
     assert!(!admit_with_watermark(&mut h, 2, 0, RequestPriority::Normal));
     assert!(h.dropped.is_empty());
+}
+
+/// Budget 8: a decoding row at a block boundary (2 blocks), a cached prefix
+/// (2) and two decode pad rows (2 each) fill it exactly (#3667).
+fn full_pool_with_pad_rows() -> (Harness, SequenceId) {
+    let mut h = Harness::new(8);
+    let row = h.decoding(BLOCK);
+    h.cache_prefix(BLOCK, 1);
+    h.pad_row();
+    h.pad_row();
+    assert_eq!(h.free_blocks(), Some(0), "pad rows fill the budget");
+    (h, row)
+}
+
+#[test]
+fn reclaim_releases_pad_rows_before_evicting_or_preempting() {
+    let (mut h, row) = full_pool_with_pad_rows();
+    let outcome = reclaim_blocks(&mut h, 2, 0, Some(RequestPriority::High), true);
+    assert!(outcome.fits);
+    assert!(outcome.released_spare);
+    assert_eq!((outcome.evicted, outcome.preempted), (0, 0));
+    assert!(h.spare.is_empty(), "every pad row is closed");
+    assert_eq!(h.store.len(), 1, "the cached prefix stays");
+    assert!(h.is_active(row));
+    h.release_store();
+}
+
+#[test]
+fn reclaim_with_room_keeps_the_pad_rows() {
+    let mut h = Harness::new(16);
+    h.decoding(BLOCK);
+    h.pad_row();
+    let outcome = reclaim_blocks(&mut h, 2, 0, None, true);
+    assert!(outcome.fits);
+    assert!(!outcome.released_spare, "nothing is reclaimed with room");
+    assert_eq!(h.spare.len(), 1);
+}
+
+#[test]
+fn decode_reservation_releases_pad_rows_before_evicting() {
+    let (mut h, row) = full_pool_with_pad_rows();
+    let reservation = reserve_decode_blocks(&mut h, &[row], 1);
+    assert_eq!(reservation.run, vec![row]);
+    let outcome = reservation.reclaim.expect("the pool had no room");
+    assert!(outcome.released_spare);
+    assert_eq!((outcome.evicted, outcome.preempted), (0, 0));
+    assert_eq!(h.store.len(), 1);
+    h.append_all_layers(row, 1).unwrap();
+    h.release_store();
+}
+
+#[test]
+fn admission_takes_pad_row_blocks_before_evicting_or_preempting() {
+    // A high-priority request could preempt the Normal row and evict the
+    // prefix, but the pad rows' 4 blocks cover it.
+    let (mut h, row) = full_pool_with_pad_rows();
+    assert!(admit_with_watermark(&mut h, 4, 0, RequestPriority::High));
+    assert!(h.spare.is_empty());
+    assert_eq!(h.store.len(), 1, "no prefix is evicted");
+    assert!(h.preempted.is_empty(), "no row is preempted");
+    assert!(h.is_active(row));
+    h.release_store();
+}
+
+#[test]
+fn chunk_reservation_takes_pad_row_blocks_before_evicting_or_preempting() {
+    // Budget 8: decode row (2) + parked prefill (2) + cached prefix (2) + one
+    // pad row (2). The chunk's 2 blocks come from the pad row alone.
+    let mut h = Harness::new(8);
+    let row = h.decoding(BLOCK);
+    let chunked = park_chunked_prefill(&mut h, BLOCK, BLOCK);
+    h.cache_prefix(BLOCK, 1);
+    h.pad_row();
+    assert_eq!(h.pool.free_paged_block_budget(), Some(0));
+
+    let need = h.pool.paged_blocks_to_append(chunked, BLOCK);
+    let chunk = reserve_chunk_blocks(&mut h, need);
+    assert!(chunk.fits);
+    assert!(chunk.released_spare);
+    assert_eq!((chunk.evicted, chunk.preempted), (0, 0));
+    assert!(h.is_active(row));
+    assert_eq!(h.store.len(), 1);
+    h.append_all_layers(chunked, BLOCK).unwrap();
+    h.release_store();
+}
+
+#[test]
+fn admission_evicts_after_pad_rows_when_they_do_not_cover_the_need() {
+    // Pad rows free 4 of the 6 blocks the request needs; the cold prefix
+    // supplies the rest, and still no row is preempted.
+    let (mut h, row) = full_pool_with_pad_rows();
+    assert!(admit_with_watermark(&mut h, 6, 0, RequestPriority::High));
+    assert!(h.spare.is_empty());
+    assert_eq!(h.store.len(), 0, "the prefix is evicted after the pad rows");
+    assert!(h.preempted.is_empty());
+    assert!(h.is_active(row));
+}
+
+#[test]
+fn reclaim_preempts_after_pad_rows_when_nothing_else_frees_enough() {
+    // Budget 6: two boundary rows (2 each) and a pad row (2), nothing cached.
+    // The pad row frees 2 of the 4 needed; one row is preempted for the rest.
+    let mut h = Harness::new(6);
+    let first = h.decoding(BLOCK);
+    let second = h.decoding(BLOCK);
+    h.pad_row();
+    assert_eq!(h.free_blocks(), Some(0));
+
+    let outcome = reclaim_blocks(&mut h, 4, 0, Some(RequestPriority::High), false);
+    assert!(outcome.fits);
+    assert!(outcome.released_spare);
+    assert_eq!((outcome.evicted, outcome.preempted), (0, 1));
+    assert_eq!(h.preempted, vec![second]);
+    assert!(h.is_active(first));
+    assert!(h.spare.is_empty());
 }

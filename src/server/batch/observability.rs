@@ -198,6 +198,11 @@ pub struct BatchObservability {
     /// reports how often lookahead actually engaged.
     pub decode_lookahead_steps: AtomicU64,
 
+    /// Decode forwards padded to a bucket size (issue #3667): the pooled CUDA
+    /// path ran pad rows beside the real ones. Zero off CUDA, with
+    /// `MLXCEL_DECODE_PADDING=0`, and for batches already at a bucket size.
+    pub decode_padded_steps: AtomicU64,
+
     // -- llama-server b10621 metric families (issue #1440) --
     /// Prompt tokens actually forwarded through prefill, excluding tokens
     /// satisfied by the prompt cache (b10621 `prompt_tokens_total`).
@@ -366,6 +371,7 @@ impl BatchObservability {
             mixed_steps_processed: AtomicU64::new(0),
             prefill_grants_processed: AtomicU64::new(0),
             decode_lookahead_steps: AtomicU64::new(0),
+            decode_padded_steps: AtomicU64::new(0),
             llama_prompt_tokens_processed: AtomicU64::new(0),
             llama_prompt_tokens_cached: AtomicU64::new(0),
             llama_prompt_us_total: AtomicU64::new(0),
@@ -517,6 +523,11 @@ impl BatchObservability {
     /// pipeline (issue #632). Called once per steady pipelined tick.
     pub fn record_lookahead_step(&self) {
         self.decode_lookahead_steps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one decode forward that ran with pad rows (issue #3667).
+    pub fn record_padded_step(&self) {
+        self.decode_padded_steps.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record that a sequence has completed generation.
@@ -803,6 +814,7 @@ impl BatchObservability {
             mixed_steps_processed: self.mixed_steps_processed.load(Ordering::Relaxed),
             prefill_grants_processed: self.prefill_grants_processed.load(Ordering::Relaxed),
             decode_lookahead_steps: self.decode_lookahead_steps.load(Ordering::Relaxed),
+            decode_padded_steps: self.decode_padded_steps.load(Ordering::Relaxed),
             current_batch_size: self.current_batch_size.load(Ordering::Relaxed),
             current_queue_depth: self.current_queue_depth.load(Ordering::Relaxed),
             cache_pool_active: self.cache_pool_active.load(Ordering::Relaxed),
@@ -944,6 +956,8 @@ pub struct ObservabilitySnapshot {
     pub prefill_grants_processed: u64,
     /// Decode steps served by the lookahead async_eval pipeline (issue #632).
     pub decode_lookahead_steps: u64,
+    /// Decode forwards padded to a bucket size (issue #3667).
+    pub decode_padded_steps: u64,
     pub current_batch_size: usize,
     pub current_queue_depth: usize,
     pub cache_pool_active: usize,

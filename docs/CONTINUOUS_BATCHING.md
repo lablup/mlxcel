@@ -545,6 +545,36 @@ of total work: at 1024 tokens of context per request the kernel runs 0.91x at
 batch 1 but 1.41x at batch 4 and 1.47x at batch 8, since a batched launch
 spreads the same chunk count over more requests and amortizes the merge pass.
 
+#### Startup memory plan on CUDA
+
+On a CUDA server with `--kv-cache-budget auto` (the default), a model that reports per-layer KV geometry (Gemma 4 today) has its memory planned once at startup, the way vLLM and SGLang do it (issue #3664):
+
+1. After the weights load, the worker records the active memory, runs one profile prefill of `min(--prefill-chunk-size, --max-batch-prefill-tokens)` tokens on throwaway caches, and takes the activation peak above the weights, minus the KV and logits the profile itself leaves alive.
+2. It reads total and free device memory. On a unified-memory device (GB10, Jetson Thor and Orin) the driver's free figure is free system RAM, so the kernel's `MemAvailable` is used when it is larger (page cache from reading the checkpoint is reclaimable).
+3. The KV budget is `--gpu-memory-utilization * total - (weights + max(activation peak, cache limit) + v2 workspace)`, and no more than what is free after the same margin. `--gpu-memory-utilization` (`MLXCEL_GPU_MEMORY_UTILIZATION`) defaults to 0.90. The activation peak and the cache limit are not added: the buffers the cache keeps are freed activations the next forward reuses.
+4. The KV need is computed per layer: a full-attention layer gets a pool slab of `ceil(per_slot_ctx / block_size) * --parallel` blocks, a sliding layer in the pool `(ceil(window / block_size) + 2) * --parallel`, both plus the rows the prompt cache may pin; a sliding layer kept in a dense ring cache (the CUDA default since #3676) is reserved at `window` tokens per sequence outside the pool. When the need does not fit the budget the worker refuses to serve and logs the weights, activation peak, KV need and free memory in GiB, with the knobs to turn.
+5. Unless `MLXCEL_CACHE_LIMIT` is set (including `0`/`none`), MLX's buffer cache is bounded to `1.25 * activation peak` kept within 2 GiB and 8 GiB (the 8 GiB cap is the best bound of the #3664 cache-limit sweep on GB10, where the uncapped 14 GiB trailed it by 6% TPOT at c=32), and the allocator limit is set to the planned total, so the CUDA allocator releases cached buffers before it reaches the device limit.
+
+The startup log shows the plan, the per-kind slab sizes and the capacity, for example:
+
+```text
+Startup memory plan (--gpu-memory-utilization 0.90): weights 20.10 GiB, activation peak 3.20 GiB, ...
+Paged KV slabs: 10 full layers x 8192 blocks, 50 dense (outside the pool) layers
+KV capacity: 262144 full-attention tokens (32 sequences at 8192 tokens per slot), sliding layers sized for 32 sequences
+```
+
+An explicit `--kv-cache-budget BYTES` (or `none`) skips the plan and keeps the previous behaviour, as does `MLXCEL_PAGED_SLAB_BLOCKS` (a benchmark override). Families without per-layer geometry keep the uniform sizing. Metal and ROCm never run the plan. A layer that still outgrows its planned slab appends a second one, as before, and logs one `paged KV planning miss` warning; the fused decode path then declines that layer.
+
+With an FP8 pool (`--cache-type-k fp8 --cache-type-v fp8`, or a checkpoint that declares `kv_cache_quant_algo: FP8`; issue #3666) every pooled layer costs one byte per element in the plan, the block budget and the prompt-cache rows, so the same byte budget holds twice the blocks; layers kept in dense ring caches are still reserved at f16, and so is every layer of a model whose caches stay dense on the current path (Gemma 4 without `MLXCEL_PAGED_SLIDING=1`). The `KV capacity` line carries `kv_pool_dtype=fp8_e4m3` when the pool is planned at one byte. See [turbo-kv-cache.md](turbo-kv-cache.md#fp8-paged-kv-pool).
+
+Gemma 4's `attention_k_eq_v` full-attention layers are planned with both K and V stored: they share the raw projection, but the cached K carries `k_norm` and partial RoPE while the cached V is a scale-free `v_norm` without RoPE, so the two stored tensors differ and cannot share one slab.
+
+#### Persistent step inputs and bucket padding on CUDA
+
+A decode step needs a few small integer arrays: token ids, RoPE offsets, the paged page tables and plan arrays, the KV write slots and the token-bias rows (the fused sampler's temperature, top-p, top-k and seed stay scalars passed by value). On CUDA the scheduler writes them once per step into a pinned host staging slot (two slots alternate, because the lookahead pipeline primes step N+1 while step N is in flight) and moves them to one device buffer whose address is fixed for the scheduler's life. The kernels read views of that buffer, so a steady decode step asks the CUDA allocator for no new unified buffer (`mlxcel_core::memory::unified_alloc_count` stays flat, and `mlxcel_cuda_unified_buffer_requests_total` on `/metrics` shows it). A step whose inputs do not fit the buffer, a pool that grows during decode and speculative verify steps use host-built arrays for that step and log once. The buffer is a CUDA-only structure: Metal, ROCm and CPU builds never create it. `MLXCEL_STEP_INPUTS=0` restores the host-built arrays.
+
+When every row of a step keeps its KV in the paged pool, the step is also padded to a bucket size (1, 2, 4, 8, 16, 24, 32, then every 16 up to `--parallel`) with pad rows that run token id 0 into a block no request reads and whose logits are dropped before sampling, so a few batch shapes cover every step. Dense rows (Gemma 4 on CUDA without `MLXCEL_PAGED_SLIDING=1`) and Gemma 4 sliding state run unpadded. `MLXCEL_DECODE_PADDING=0` turns padding off. Both variables are in [environment-variables.md](environment-variables.md). With an f16 pool the padded step's real rows match the unpadded step token for token; the fused FP8 kernel is not batch-shape invariant even without padding, so an FP8 pool can drift late in a long generation when the batch composition changes.
+
 #### Where the dense-versus-paged choice lives
 
 The kernel is picked by the cache, not by the model forward

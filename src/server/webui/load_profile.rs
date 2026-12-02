@@ -126,6 +126,18 @@ impl UiLoadProfile {
             let requested = mode.parse::<KVCacheMode>().map_err(|_| {
                 ProfileError::unsupported("load_profile.kv_cache_mode", "invalid KV cache mode")
             })?;
+            // An FP8 pool needs CUDA sm_89+, as for the startup flag (#3666).
+            if requested.is_paged_fp8()
+                && crate::cli::kv_fp8::fp8_kv_support(
+                    mlxcel_core::hardware::cuda_compute_capability(),
+                )
+                .is_err()
+            {
+                return Err(ProfileError::unsupported(
+                    "load_profile.kv_cache_mode",
+                    "fp8_e4m3 KV storage needs a CUDA GPU of compute capability 8.9 or newer",
+                ));
+            }
             let (effective, _) = crate::cli::turbo_args::resolve_effective_kv_cache_mode(
                 requested,
                 &startup.model_path,
