@@ -6090,7 +6090,10 @@ impl Gemma4Wrapper {
             model,
             fallback,
             kv_cache_layer_modes,
-            paged_sliding: true,
+            // Test builds keep the paged storage on so its tests run on every
+            // backend; the CUDA default is covered by
+            // `paged_sliding_state_default_from`'s own test.
+            paged_sliding: cfg!(test) || mlxcel_core::memory::paged_sliding_state_default(),
         }
     }
 
