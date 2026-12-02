@@ -13,8 +13,12 @@
 // limitations under the License.
 
 //! Mistral Multimodal Embed's text and image dual encoder.
-//! Derived from Mistral AI's Apache-2.0 reference and Neywa Labs' MIT-licensed
-//! mlx-vlm mistral_contrastive implementation (c745aa70).
+//!
+//! Portions of this file are derived from Mistral AI's Apache-2.0 reference
+//! and mlx-vlm
+//! (https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/mistral_contrastive/mistral_contrastive.py,
+//! commit c745aa70), licensed under the MIT License. See the top-level NOTICE
+//! file for the attribution carried forward.
 
 use anyhow::{Context, Result, ensure};
 use mlxcel_core as mx;

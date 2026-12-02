@@ -15,7 +15,10 @@
 //! Shared dense-model image preprocessing.
 //!
 //! Mistral contrastive preprocessing derives from Mistral AI's Apache-2.0
-//! reference via mlx-vlm's MIT-licensed processing_mistral_contrastive.py.
+//! reference via mlx-vlm
+//! (https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/mistral_contrastive/processing_mistral_contrastive.py),
+//! licensed under the MIT License. See the top-level NOTICE file for the
+//! attribution carried forward.
 
 use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, RgbImage};
