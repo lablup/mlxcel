@@ -1482,10 +1482,10 @@ assertions against a bundled binary when `MLXCEL_ROCM_SMOKE_BIN` names it; it
 then skips the build and leaves `LD_LIBRARY_PATH` as the caller set it. The
 release workflow publishes binaries only, not the bundle.
 
-The bundle covers the `rocm` build. A build with the IREE HIP backend
-(`IREE_ROCM_HOME`, `xla-iree`) finds `libamdhip64.so` in the bundle too, but
-IREE also opens `librccl.so`, which the bundle does not ship, so such a process
-takes RCCL and its dependencies from `/opt/rocm` when it exists.
+For a build with the IREE HIP backend (`IREE_ROCM_HOME`, `xla-iree`), pass
+`--with-rccl` to the packager. IREE opens `librccl.so` by name; this option
+adds RCCL, AMD SMI, rocm-core and RCCL kernel archives for the requested
+`--arch` targets. The default bundle and the sizes above exclude RCCL.
 
 ### Current status
 

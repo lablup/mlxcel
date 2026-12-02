@@ -252,7 +252,9 @@ def library_arches(lib_root: Path) -> set[str]:
     return found
 
 
-def missing_arch_data(root: Path, arches: set[str]) -> dict[str, list[str]]:
+def missing_arch_data(
+    root: Path, arches: set[str], families: tuple[str, ...]
+) -> dict[str, list[str]]:
     """For each of ``arches`` the SDK has no kernel data for, what is absent."""
     gaps: dict[str, list[str]] = {}
     present = {
@@ -263,7 +265,7 @@ def missing_arch_data(root: Path, arches: set[str]) -> dict[str, list[str]]:
     for arch in sorted(arches):
         absent = [
             f".kpack/{family}_{arch}.kpack"
-            for family in KPACK_FAMILIES
+            for family in families
             if not (root / ".kpack" / f"{family}_{arch}.kpack").is_file()
         ]
         absent += [
@@ -274,7 +276,9 @@ def missing_arch_data(root: Path, arches: set[str]) -> dict[str, list[str]]:
     return gaps
 
 
-def build_plan(root: Path, arches: list[str], add_binaries: list[Path]) -> Plan:
+def build_plan(
+    root: Path, arches: list[str], add_binaries: list[Path], *, with_rccl: bool = False
+) -> Plan:
     """Every entry of the bundle, or PackagingError naming what is missing."""
     arch_set = {a.lower() for a in arches}
     bad = sorted(a for a in arch_set if not ARCH_PATTERN.match(a))
@@ -283,9 +287,17 @@ def build_plan(root: Path, arches: list[str], add_binaries: list[Path]) -> Plan:
     if not arch_set:
         raise PackagingError("pass at least one --arch, e.g. --arch gfx1151")
 
+    libraries = RUNTIME_LIBRARIES
+    components = LICENSE_COMPONENTS
+    families = KPACK_FAMILIES
+    if with_rccl:
+        families += ("rccl_lib",)
+        libraries += ("librccl.so*", "libamd_smi.so*", "librocm-core.so*")
+        components += ("rccl", "amd-smi-lib")
+
     # A bundle without kernel data for a target would load on that GPU and
     # fail at the first GEMM, so every uncovered target stops the build.
-    gaps = missing_arch_data(root, arch_set)
+    gaps = missing_arch_data(root, arch_set, families)
     if gaps:
         lines = "\n  ".join(
             f"{arch}: {', '.join(absent)}" for arch, absent in gaps.items()
@@ -298,7 +310,7 @@ def build_plan(root: Path, arches: list[str], add_binaries: list[Path]) -> Plan:
     plan = Plan()
     missing: list[str] = []
 
-    for pattern in RUNTIME_LIBRARIES:
+    for pattern in libraries:
         matches = sorted((root / "lib").glob(pattern))
         if not matches:
             missing.append(str(root / "lib" / pattern))
@@ -317,14 +329,14 @@ def build_plan(root: Path, arches: list[str], add_binaries: list[Path]) -> Plan:
     if (root / "include" / "hip").is_dir() and not jit_header.is_file():
         missing.append(str(jit_header))
 
-    for family in KPACK_FAMILIES:
+    for family in families:
         for arch in sorted(arch_set):
             plan.add(
                 root / ".kpack" / f"{family}_{arch}.kpack",
                 f".kpack/{family}_{arch}.kpack",
             )
 
-    for component in LICENSE_COMPONENTS:
+    for component in components:
         doc = root / "share" / "doc" / component
         licenses = (
             sorted(p for p in doc.iterdir() if p.name.upper().startswith("LICENSE"))
@@ -418,6 +430,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=[],
         help="GPU architecture to keep kernels for, e.g. gfx1151 (repeatable)",
     )
+    parser.add_argument(
+        "--with-rccl", action="store_true",
+        help="include RCCL and its device kernels for the IREE HIP backend",
+    )
     out = parser.add_mutually_exclusive_group()
     out.add_argument(
         "--out",
@@ -451,7 +467,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.rocm_version
             else rocm_version(root)
         )
-        plan = build_plan(root, args.arch, [Path(p) for p in args.add_binary])
+        plan = build_plan(
+            root, args.arch, [Path(p) for p in args.add_binary], with_rccl=args.with_rccl
+        )
         top = archive_top(version)
         if args.stage_dir:
             dest = Path(args.stage_dir)
