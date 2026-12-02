@@ -266,7 +266,34 @@ def server_command(engine: str, args: argparse.Namespace, port: int) -> list[str
         extra = args.sglang_args
     else:  # pragma: no cover - argparse restricts the choices
         raise ValueError(engine)
-    return cmd + shlex.split(extra or "")
+    return override_flags(cmd, shlex.split(extra or ""))
+
+
+def override_flags(template: list[str], extra: list[str]) -> list[str]:
+    """Append ``extra`` to ``template``, dropping template flags that ``extra`` sets again.
+
+    mlxcel-server (clap) rejects a value flag given twice, so
+    ``--mlxcel-args='--ctx-size 131072'`` has to replace the template's
+    ``--ctx-size`` rather than repeat it. ``--host`` and ``--port`` stay owned
+    by the driver, which probes them; set them with the driver's own options.
+    """
+    given = {tok.split("=", 1)[0] for tok in extra if tok.startswith("--")}
+    owned = given & {"--host", "--port"}
+    if owned:
+        raise SystemExit(
+            f"set {' and '.join(sorted(owned))} with the driver's own option, not in *-args"
+        )
+    out: list[str] = []
+    i = 0
+    while i < len(template):
+        tok = template[i]
+        if tok.startswith("--") and tok in given:
+            has_value = i + 1 < len(template) and not template[i + 1].startswith("--")
+            i += 2 if has_value else 1
+            continue
+        out.append(tok)
+        i += 1
+    return out + extra
 
 
 def version_command(engine: str, args: argparse.Namespace) -> list[str]:

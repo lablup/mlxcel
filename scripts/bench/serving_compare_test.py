@@ -138,6 +138,18 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(sgl[:3], [sc.venv_bin("/s", "python"), "-m", "sglang.launch_server"])
         self.assertIn("modelopt_fp4", sgl)
 
+    def test_extra_args_replace_template_flags(self):
+        args = args_for("--engine", "mlxcel", "--mlxcel-bin", "/b/s",
+                        "--mlxcel-args=--ctx-size 131072 --metrics --no-warmup")
+        cmd = sc.server_command("mlxcel", args, 9000)
+        self.assertEqual(cmd.count("--ctx-size"), 1)
+        self.assertEqual(cmd[cmd.index("--ctx-size") + 1], "131072")
+        self.assertEqual(cmd.count("--metrics"), 1)
+        self.assertEqual(cmd[-1], "--no-warmup")
+        bad = args_for("--engine", "mlxcel", "--mlxcel-args=--port=1")
+        with self.assertRaises(SystemExit):
+            sc.server_command("mlxcel", bad, 9000)
+
     def test_client_command(self):
         args = args_for("--engine", "vllm", "--vllm-venv", "/v", "--seed", "7")
         warm = sc.client_command(args, "http://h:1", sc.Shape(512, 128), 8, 8, None, None)
