@@ -564,3 +564,143 @@ fn validates_large_layer_schedule_and_rope_boundaries() {
     args.hidden_size = i32::MAX;
     assert!(args.validate().unwrap_err().contains("hidden_size"));
 }
+
+/// The same widths as [`tiny_config`] with one full-attention layer.
+///
+/// A single layer cannot relay an earlier question through the state, so the
+/// set mask isolates a later question exactly. With two or more layers the
+/// state is a communication channel by design (`(q < s) | (k < s) |
+/// (g[q] == g[k])`), which is upstream's own behavior.
+fn single_full_config() -> Value {
+    let mut config = tiny_config();
+    config["num_hidden_layers"] = json!(1);
+    config["layer_types"] = json!(["full_attention"]);
+    config
+}
+
+/// Weights for [`single_full_config`]: one attention block.
+fn single_full_weights() -> WeightMap {
+    full_layer_weights(1)
+}
+
+/// Attention blocks in `layers` layers at the tiny widths.
+fn full_layer_weights(layers: usize) -> WeightMap {
+    let mut rng = Rng::new(3218);
+    let mut map = WeightMap::new();
+    let mut add = |key: String, shape: &[i32]| {
+        map.insert(key, rng.tensor(shape, 0.5));
+    };
+    add("model.embed_tokens.weight".into(), &[32, 16]);
+    add("model.embedding_norm.weight".into(), &[16]);
+    add("lm_head.weight".into(), &[32, 16]);
+    for i in 0..layers {
+        let mut layer =
+            |name: &str, shape: &[i32]| add(format!("model.layers.{i}.{name}.weight"), shape);
+        for name in [
+            "operator_norm",
+            "ffn_norm",
+            "post_ffn_norm",
+            "post_operator_norm",
+        ] {
+            layer(name, &[16]);
+        }
+        layer("feed_forward.w1", &[24, 16]);
+        layer("feed_forward.w3", &[24, 16]);
+        layer("feed_forward.w2", &[16, 24]);
+        for (name, shape) in [
+            ("q_proj", vec![16, 16]),
+            ("k_proj", vec![8, 16]),
+            ("v_proj", vec![8, 16]),
+            ("o_proj", vec![16, 16]),
+            ("gate_proj", vec![2, 16]),
+            ("q_norm", vec![8]),
+            ("k_norm", vec![8]),
+        ] {
+            layer(&format!("self_attn.{name}"), &shape);
+        }
+    }
+    map
+}
+
+fn hidden_with_masks(
+    model: &super::Lfm3Model,
+    ids: &[i32],
+    masks: &super::Lfm3LayerMasks,
+) -> Vec<f32> {
+    let ids = ids_array(ids, 1, ids.len() as i32);
+    let embeds = model.input_embeddings(&ids);
+    to_vec(&model.forward_hidden_with_layer_masks(&embeds, masks))
+}
+
+fn max_difference(left: &[f32], right: &[f32]) -> f32 {
+    left.iter()
+        .zip(right)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn unset_layer_masks_match_the_shared_hidden_forward() {
+    let _guard = mlx_test_guard();
+    let model = super::Lfm3Model::from_weights(
+        serde_json::from_value(tiny_config()).unwrap(),
+        weights(false),
+    )
+    .unwrap();
+    let ids: Vec<i32> = (0..24).map(|i| (i * 7 + 3) % 32).collect();
+    let input_ids = ids_array(&ids, 1, ids.len() as i32);
+    let embeds = model.input_embeddings(&input_ids);
+    let shared = to_vec(&model.forward_hidden_only(&embeds, None));
+    let per_kind = hidden_with_masks(&model, &ids, &super::Lfm3LayerMasks::default());
+    assert!(max_difference(&per_kind, &shared) <= 1e-6);
+}
+
+#[test]
+fn the_set_mask_blocks_a_later_group_from_an_earlier_one() {
+    let _guard = mlx_test_guard();
+    let model = super::Lfm3Model::from_weights(
+        serde_json::from_value(single_full_config()).unwrap(),
+        single_full_weights(),
+    )
+    .unwrap();
+    let state_len = 6;
+    let groups = [-1, -1, -1, -1, -1, -1, 1, 1, 1, 2, 2, 2];
+    let mask =
+        crate::decision::d1_lfm3::pack::full_set_mask(state_len, &groups).expect("set attention");
+    let masks = super::Lfm3LayerMasks {
+        full: Some(mask),
+        sliding: None,
+        conv: None,
+    };
+    let ids: Vec<i32> = (0..12).map(|i| (i * 5 + 1) % 32).collect();
+    let base = hidden_with_masks(&model, &ids, &masks);
+    let mut changed = ids.clone();
+    changed[6..9].copy_from_slice(&[8, 9, 10]);
+    let other = hidden_with_masks(&model, &changed, &masks);
+
+    // Under set attention the state reads every question, so its hidden
+    // moves; the later question never reads the earlier one, so its answer
+    // slot does not.
+    let state_at = 5 * 16;
+    assert!(
+        max_difference(
+            &base[state_at..state_at + 16],
+            &other[state_at..state_at + 16]
+        ) > 1e-4,
+        "the state should read the first question"
+    );
+    let slot_at = 11 * 16;
+    let isolated = max_difference(&base[slot_at..slot_at + 16], &other[slot_at..slot_at + 16]);
+    assert!(isolated <= 1e-6, "second question moved by {isolated}");
+
+    // Without the mask the full layers are causal, and the later question
+    // reads the earlier one.
+    let causal = super::Lfm3LayerMasks::default();
+    let causal_base = hidden_with_masks(&model, &ids, &causal);
+    let causal_other = hidden_with_masks(&model, &changed, &causal);
+    let causal_move = max_difference(
+        &causal_base[slot_at..slot_at + 16],
+        &causal_other[slot_at..slot_at + 16],
+    );
+    assert!(causal_move > 1e-4, "causal path moved by {causal_move}");
+}
