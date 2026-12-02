@@ -518,6 +518,7 @@ mod tests {
 
     #[test]
     fn mistral_contrastive_preprocess_rounds_ties_even_and_normalizes_rgb() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let image =
             DynamicImage::ImageRgb8(RgbImage::from_pixel(896, 57, image::Rgb([255, 0, 128])));
         let array = preprocess_mistral_contrastive(&image).unwrap();
