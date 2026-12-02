@@ -2162,6 +2162,10 @@ mod ffi {
             walk: &MlxStepWalk,
         ) -> Result<UniquePtr<MlxStepGraph>>;
 
+        /// Empty when every primitive of the walked step has the captured
+        /// step's parameters, else the name of the first that differs.
+        fn step_graph_mismatch(graph: &MlxStepGraph, walk: &MlxStepWalk) -> Result<String>;
+
         /// Launch the captured graph behind anything already encoded.
         fn step_graph_launch(graph: &MlxStepGraph) -> Result<()>;
 
@@ -4538,7 +4542,10 @@ pub fn fast_rope_batched(
     if batch == 0 {
         return ffi::copy(x);
     }
-    if batch == 1 {
+    // A decode-graph step (issue #3668) takes the array-offset launch for a
+    // single row too: the scalar route hands the offset over as a host
+    // constant, which a captured graph would freeze.
+    if batch == 1 && !step_graph::structure_active() {
         return ffi::fast_rope(x, dims, traditional, base, scale, offsets[0]);
     }
     if crate::memory::batched_decode_launches() {
@@ -4643,7 +4650,7 @@ pub fn fast_rope_batched_with_freqs(
     if batch == 0 {
         return ffi::copy(x);
     }
-    if batch == 1 {
+    if batch == 1 && !step_graph::structure_active() {
         return ffi::fast_rope_with_freqs(x, dims, traditional, scale, offsets[0], freqs);
     }
     if crate::memory::batched_decode_launches() {

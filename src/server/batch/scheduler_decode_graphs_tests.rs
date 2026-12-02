@@ -170,7 +170,7 @@ fn scheduler(path: &std::path::Path, arm: &Arm) -> BatchScheduler {
         Vec::new(),
         rx,
         arm.capacity,
-        8,
+        arm.capacity.max(8),
         Arc::new(BatchMetrics::new()),
         Arc::new(BatchObservability::new()),
         0,
@@ -320,6 +320,7 @@ fn replay_matches_eager_with(
         verify.full_steps
     );
     assert_eq!(stats.verify_mismatches, 0);
+    assert_eq!(stats.parameter_mismatches, 0, "{stats:?}");
     assert!(
         stats.replays as usize * 2 > verify.full_steps,
         "most steps were replayed and checked ({stats:?}, {} steps)",
@@ -459,6 +460,7 @@ fn runs_eagerly(arm: Arm, tweak: &dyn Fn(&mut ServerGenerateOptions, &MlxcelToke
 fn a_stochastic_draw_runs_eagerly() {
     runs_eagerly(Arm::new(DecodeGraphMode::Replay, 4), &|o, _| {
         o.sampling.temperature = 0.8;
+        o.sampling.top_k = 40;
         o.sampling.top_p = 0.95;
     });
 }

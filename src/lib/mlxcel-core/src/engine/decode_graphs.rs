@@ -76,6 +76,9 @@ pub struct DecodeGraphStats {
     pub misses: u64,
     /// Captures that failed; the step was evaluated.
     pub capture_failures: u64,
+    /// Steps whose key matched a graph but whose primitives carried other
+    /// parameters (a slice bound, an axis); they were evaluated.
+    pub parameter_mismatches: u64,
     /// `verify` mode: replays whose tokens differed from the evaluation.
     pub verify_mismatches: u64,
     /// Graphs dropped as least recently used.
@@ -220,6 +223,19 @@ impl DecodeGraphs {
         tokens: &MlxArray,
         walk: &StepWalk,
     ) -> Result<Vec<i32>, String> {
+        if let Err(primitive) = self.entries[index].graph.matches(walk) {
+            // Same structure, another host parameter inside a primitive: the
+            // captured graph would compute something else.
+            if self.stats.parameter_mismatches == 0 {
+                tracing::info!(
+                    primitive,
+                    "a decode step matched a captured graph's structure but not its primitive \
+                     parameters; such steps are evaluated (logged once)"
+                );
+            }
+            self.stats.parameter_mismatches += 1;
+            return evaluate(tokens);
+        }
         self.entries[index].last_used = self.clock;
         let graph = &self.entries[index].graph;
         let host = match graph.launch().and_then(|()| graph.read_tokens()) {

@@ -16,6 +16,7 @@
 
 #include "step_graph.h"
 
+#include <mlx/fast_primitives.h>
 #include <mlx/primitives.h>
 #include <mlx/transforms.h>
 #include <mlx/utils.h>
@@ -31,6 +32,8 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <typeinfo>
+#include <variant>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -82,6 +85,52 @@ struct Hasher {
   }
 };
 
+// A custom kernel's launch parameters: which kernel, its grid and block,
+// its shared memory and the scalars it takes by value.
+void hash_custom_kernel(Hasher& hasher, const mx::fast::CustomKernel& kernel) {
+  const auto state = kernel.state();
+  hasher.str(std::get<0>(state).c_str());
+  hasher.u64(std::get<2>(state));
+  for (const auto& dims : {std::get<3>(state), std::get<4>(state)}) {
+    hasher.u64(static_cast<uint64_t>(std::get<0>(dims)));
+    hasher.u64(static_cast<uint64_t>(std::get<1>(dims)));
+    hasher.u64(static_cast<uint64_t>(std::get<2>(dims)));
+  }
+  const auto& init = std::get<7>(state);
+  hasher.u64(init.has_value() ? 1 : 0);
+  if (init) {
+    float v = *init;
+    hasher.bytes(&v, sizeof(v));
+  }
+  for (const auto& scalar : std::get<8>(state)) {
+    hasher.u64(scalar.index());
+    std::visit(
+        [&hasher](auto v) {
+          double d = static_cast<double>(v);
+          hasher.bytes(&d, sizeof(d));
+        },
+        scalar);
+  }
+  hasher.u64(static_cast<uint64_t>(std::get<10>(state)));
+}
+
+// Primitives with no `is_equivalent` whose parameters are covered elsewhere:
+// a staged view's offset and shape by the staging layout hash, the upload
+// node by the buffer's address, and a custom kernel by `hash_custom_kernel`.
+bool parameters_covered(const char* name) {
+  static const char* const covered[] = {
+      "StepInputsView",
+      "StepInputsUpload",
+      "CustomKernel",
+  };
+  for (const char* c : covered) {
+    if (std::strcmp(name, c) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool is_lazy(const mx::array& a) {
   return a.status() == mx::array::Status::unscheduled && a.has_primitive();
 }
@@ -118,6 +167,10 @@ class Graph {
   // their buffers to a replayed step's arrays, and they keep every buffer
   // the graph writes alive.
   std::vector<mx::array> nodes_;
+  // The captured step's primitives, one per entry of `nodes_` (siblings
+  // share one), kept after the arrays detach from them so a later step's
+  // primitives can be compared (`mismatch`).
+  std::vector<std::shared_ptr<mx::Primitive>> primitives_;
   std::vector<Output> outputs_;
   uint64_t signature_{0};
   size_t held_bytes_{0};
@@ -198,6 +251,10 @@ Walk walk(const std::vector<mx::array>& outputs) {
       }
       hasher.u64(0x90de);
       hasher.str(node.primitive().name());
+      if (auto* kernel =
+              dynamic_cast<const mx::fast::CustomKernel*>(&node.primitive())) {
+        hash_custom_kernel(hasher, *kernel);
+      }
       hasher.u64(static_cast<uint64_t>(node.primitive().stream().index));
       hasher.u64(node.inputs().size());
       for (const auto& in : node.inputs()) {
@@ -236,6 +293,12 @@ std::shared_ptr<Graph> capture(
     }
   }
 
+  std::vector<std::shared_ptr<mx::Primitive>> primitives;
+  primitives.reserve(walked.nodes.size());
+  for (const auto& node : walked.nodes) {
+    primitives.push_back(node.primitive_ptr());
+  }
+
   auto& enc = encoder();
   enc.device().make_current();
   enc.begin_step_capture();
@@ -249,6 +312,7 @@ std::shared_ptr<Graph> capture(
   graph->capture_ = enc.end_step_capture();
   graph->signature_ = walked.signature;
   graph->nodes_ = std::move(walked.nodes);
+  graph->primitives_ = std::move(primitives);
 
   std::unordered_set<const void*> counted;
   for (const auto& node : graph->nodes_) {
@@ -275,6 +339,35 @@ std::shared_ptr<Graph> capture(
           &graph->pinned_, graph->pinned_bytes_, cudaHostAllocDefault),
       "pinned readback allocation");
   return graph;
+}
+
+std::string mismatch(const Graph& graph, const Walk& walked) {
+  if (walked.signature != graph.signature_ ||
+      walked.nodes.size() != graph.primitives_.size()) {
+    return "signature";
+  }
+  const mx::Primitive* last = nullptr;
+  for (size_t i = 0; i < walked.nodes.size(); ++i) {
+    const auto& captured = *graph.primitives_[i];
+    if (&captured == last) {
+      continue; // a sibling of the previous node
+    }
+    last = &captured;
+    if (!walked.nodes[i].has_primitive()) {
+      return "evaluated node";
+    }
+    const auto& now = walked.nodes[i].primitive();
+    if (typeid(captured) != typeid(now)) {
+      return std::string(now.name()) + " (type)";
+    }
+    if (parameters_covered(now.name())) {
+      continue;
+    }
+    if (!captured.is_equivalent(now)) {
+      return now.name();
+    }
+  }
+  return {};
 }
 
 void launch(Graph& graph) {
@@ -363,6 +456,10 @@ Walk walk(const std::vector<mx::array>&) {
 
 std::shared_ptr<Graph> capture(const std::vector<mx::array>&, Walk) {
   throw std::runtime_error("[step_graph] this build has no CUDA port");
+}
+
+std::string mismatch(const Graph&, const Walk&) {
+  return "no CUDA port";
 }
 
 void launch(Graph&) {

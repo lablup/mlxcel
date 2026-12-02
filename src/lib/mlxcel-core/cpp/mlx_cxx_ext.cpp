@@ -723,6 +723,12 @@ std::unique_ptr<MlxStepGraph> step_graph_capture(
         {output.inner}, std::move(*walk.walk)));
 }
 
+rust::String step_graph_mismatch(
+    const MlxStepGraph& graph,
+    const MlxStepWalk& walk) {
+    return rust::String(mlxcel::step_graph::mismatch(*graph.graph, *walk.walk));
+}
+
 void step_graph_launch(const MlxStepGraph& graph) {
     mlxcel::step_graph::launch(*graph.graph);
 }

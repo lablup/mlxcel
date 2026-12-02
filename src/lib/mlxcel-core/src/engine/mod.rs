@@ -570,7 +570,10 @@ impl<M: LanguageModel> Engine<M> {
     fn forward_rows(&mut self, batch: &StepBatch<'_>) -> Result<UniquePtr<MlxArray>, EngineError> {
         match batch.seq_ids {
             [] => Err(EngineError::Batch("empty step batch".to_string())),
-            [id] => {
+            // A decode-graph step (issue #3668) runs a single row through
+            // the batched entry: its RoPE offset and write slot are then
+            // staged arrays, not host values a captured graph would freeze.
+            [id] if !crate::step_graph::structure_active() => {
                 if let Some(result) =
                     self.forward_layer_state_row(*id, LayerStateForward::tokens(batch.input))
                 {

@@ -3085,6 +3085,9 @@ size_t step_graph_walk_arrays(const MlxStepWalk& walk);
 std::unique_ptr<MlxStepGraph> step_graph_capture(
     const MlxArray& output,
     const MlxStepWalk& walk);
+// Empty when every primitive of the walked step has the captured step's
+// parameters, else the name of the first one that differs.
+rust::String step_graph_mismatch(const MlxStepGraph& graph, const MlxStepWalk& walk);
 void step_graph_launch(const MlxStepGraph& graph);
 void step_graph_read(const MlxStepGraph& graph, rust::Slice<uint8_t> out);
 void step_graph_adopt(const MlxStepGraph& graph, const MlxStepWalk& walk);

@@ -29,9 +29,11 @@
 // address (weights, pool slabs, the step-input buffer) or, for a small
 // host-built constant, its contents. A step whose signature equals a captured
 // one would hand the GPU the same kernels on the same buffers, so launching
-// the captured graph computes what evaluating it would. Values a kernel
-// takes by value (a slice offset, a kernel scalar) are not visible to the
-// walk: the caller folds those into the key it looks the graph up by.
+// the captured graph computes what evaluating it would. A custom kernel's
+// name, grid and scalar arguments are part of the signature. The parameters
+// of MLX's own primitives (a slice's bounds, an axis) are not: `mismatch`
+// compares them against the captured step's primitives before a replay, and
+// the caller folds values it knows vary into the key.
 //
 // `adopt` then gives every lazy array of the replayed step the buffer the
 // captured step's matching node wrote, and marks it evaluated, so state the
@@ -45,6 +47,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace mlxcel::step_graph {
@@ -71,6 +74,15 @@ Walk walk(const std::vector<mlx::core::array>& outputs);
 std::shared_ptr<Graph> capture(
     const std::vector<mlx::core::array>& outputs,
     Walk walked);
+
+// Whether every primitive of `walked` has the parameters of the captured
+// step's matching primitive (`Primitive::is_equivalent`): a slice's bounds,
+// an axis, a kernel scalar. The signature cannot see those, so a step is
+// replayed only when this holds too. Returns an empty string on a match, the
+// name of the first primitive that differs otherwise. A primitive that
+// defines no equivalence is reported as differing, except the ones whose
+// parameters the signature and the staging layout already cover.
+std::string mismatch(const Graph& graph, const Walk& walked);
 
 // Launch the graph on MLX's stream, behind anything already encoded.
 void launch(Graph& graph);

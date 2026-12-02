@@ -283,6 +283,18 @@ impl StepGraph {
             .map_err(|e| e.to_string())
     }
 
+    /// `Ok` when every primitive of `walk` has the parameters of the
+    /// captured step's matching primitive (a slice's bounds, an axis), which
+    /// the signature does not cover. `Err` names the first that differs: the
+    /// step must then be evaluated, not replayed.
+    pub fn matches(&self, walk: &StepWalk) -> Result<(), String> {
+        match ffi::step_graph_mismatch(&self.inner, &walk.inner) {
+            Ok(name) if name.is_empty() => Ok(()),
+            Ok(name) => Err(name),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
     /// Launch the graph on MLX's stream. `Err` carries the CUDA error string.
     pub fn launch(&self) -> Result<(), String> {
         ffi::step_graph_launch(&self.inner).map_err(|e| e.to_string())
