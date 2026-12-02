@@ -349,6 +349,23 @@ impl BatchScheduler {
             self.run_prompt_lookup_tick(seq_ids);
             return;
         }
+        // A decode-graph step (#3668) replaces the evaluation the lookahead
+        // pipeline overlaps with the host, so it runs synchronously.
+        if self.decode_graph_tick(seq_ids) {
+            let live = match self.decode_lookahead.take() {
+                Some(la) => {
+                    let failed =
+                        self.apply_lookahead_trim(&la.ids, lookahead_teardown_positions(false));
+                    Self::without_failed(seq_ids, &failed)
+                }
+                None => seq_ids.to_vec(),
+            };
+            if !live.is_empty() {
+                self.dispatch_sync_decode(&live);
+                self.publish_decode_graph_stats();
+            }
+            return;
+        }
         let params = self.lookahead_params(seq_ids);
 
         // The raised command-buffer input budget (`DecodeCommandBufferBudget`)

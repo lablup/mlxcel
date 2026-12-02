@@ -2097,11 +2097,15 @@ mod ffi {
         /// device buffer whose evaluation uploads the step's staged bytes.
         /// `tail` stages from the end of the buffer. Null when it does not
         /// fit.
+        /// `reserve_elems`, when larger than `values`, is the space kept for
+        /// the array, so the offsets of what is staged after it do not move
+        /// with its length (lablup/mlxcel#3668).
         fn step_inputs_stage_i32(
             s: &MlxStepInputs,
             values: &[i32],
             shape: &[i32],
             tail: bool,
+            reserve_elems: usize,
         ) -> Result<UniquePtr<MlxArray>>;
 
         /// [`step_inputs_stage_i32`] for float32 values, head region.
@@ -2120,6 +2124,60 @@ mod ffi {
 
         /// Size of the buffer in bytes.
         fn step_inputs_capacity(s: &MlxStepInputs) -> usize;
+
+        /// Upload the step's staged bytes now (lablup/mlxcel#3668); the
+        /// upload node then evaluates without another copy.
+        fn step_inputs_flush(s: &MlxStepInputs) -> Result<()>;
+
+        /// Mark the step's staged views as consumed by a replayed graph.
+        fn step_inputs_mark_consumed(s: &MlxStepInputs);
+
+        /// Hash of the step's staging layout so far.
+        fn step_inputs_layout_hash(s: &MlxStepInputs) -> u64;
+
+        /// Place this step's tail requests in the head region, so offsets
+        /// depend on the call sequence alone.
+        fn step_inputs_pin_layout(s: &MlxStepInputs);
+
+        /// A decode step captured as one CUDA graph, and the walk of a
+        /// step's lazy graph (lablup/mlxcel#3668). See
+        /// `mlxcelverse/kernels/step_graph.h` for the contract and
+        /// [`crate::step_graph`] for the safe wrapper.
+        type MlxStepGraph;
+        type MlxStepWalk;
+
+        /// Whether this build can capture a step: CUDA, the GPU as default
+        /// device, and MLX building CUDA graphs.
+        fn step_graph_available() -> bool;
+
+        /// Walk the lazy graph under `output` and hash it.
+        fn step_graph_walk(output: &MlxArray) -> Result<UniquePtr<MlxStepWalk>>;
+        fn step_graph_walk_signature(walk: &MlxStepWalk) -> u64;
+        fn step_graph_walk_arrays(walk: &MlxStepWalk) -> usize;
+
+        /// Evaluate `output` as one captured graph, not yet launched. Takes
+        /// the walk's arrays; throws when the step cannot be captured.
+        fn step_graph_capture(
+            output: &MlxArray,
+            walk: &MlxStepWalk,
+        ) -> Result<UniquePtr<MlxStepGraph>>;
+
+        /// Launch the captured graph behind anything already encoded.
+        fn step_graph_launch(graph: &MlxStepGraph) -> Result<()>;
+
+        /// Copy the output of the last launch into `out` and wait for it.
+        fn step_graph_read(graph: &MlxStepGraph, out: &mut [u8]) -> Result<()>;
+
+        /// Give the walked step's lazy arrays the captured step's buffers.
+        fn step_graph_adopt(graph: &MlxStepGraph, walk: &MlxStepWalk) -> Result<()>;
+
+        /// signature, CUDA graph nodes, lazy arrays, held bytes, output
+        /// address, output bytes.
+        fn step_graph_info(graph: &MlxStepGraph, out: &mut [u64]);
+
+        /// Device address of an evaluated array's data, read without moving
+        /// the buffer; 0 without data or without CUDA.
+        fn step_graph_array_address(array: &MlxArray) -> usize;
 
         /// What the CUDA encoder counts toward a graph's byte budget for an
         /// input of `data_size` elements of which a kernel reads `rows_read`
@@ -4982,6 +5040,7 @@ pub use command_buffer_budget::DecodeCommandBufferBudget;
 pub mod memory;
 
 // Persistent per-step input buffers for the CUDA decode step (issue #3667).
+pub mod step_graph;
 pub mod step_inputs;
 
 // What macOS can give right now, the reserve left for it, and the process

@@ -135,8 +135,57 @@ class State {
   std::optional<mx::array> upload_node_;
   uint64_t views_created_{0};
   uint64_t views_evaluated_{0};
+  // Issue #3668: the generation `flush` uploaded, the running layout hash
+  // and whether tail requests go to the head region this step.
+  uint64_t flushed_gen_{0};
+  uint64_t layout_hash_{0};
+  bool pinned_{false};
   Stats stats_;
+
+  // The copy an upload performs: commit, one copy per used extent from
+  // `head_start` and up to `tail_end`, then the slot's event.
+  void upload(
+      mx::cu::CommandEncoder& encoder,
+      size_t head_start,
+      size_t tail_end);
 };
+
+void State::upload(
+    mx::cu::CommandEncoder& encoder,
+    size_t head_start,
+    size_t tail_end) {
+  // Everything staged so far belongs to this generation.
+  const size_t head_end = head_;
+  const size_t tail_start = tail_;
+  uploaded_gen_ = gen_;
+  stats_.uploads++;
+  // Kernels already encoded must run before the copy overwrites what they
+  // read, so flush them to the stream first.
+  encoder.commit();
+  auto* dst = mx::gpu_ptr<uint8_t>(base_);
+  const auto* src = static_cast<const uint8_t*>(staging_[slot_]);
+  auto copy = [&](size_t begin, size_t end) {
+    if (end <= begin) {
+      return;
+    }
+    check(
+        cudaMemcpyAsync(
+            dst + begin,
+            src + begin,
+            end - begin,
+            cudaMemcpyDefault,
+            encoder.stream()),
+        "upload (cudaMemcpyAsync)");
+    stats_.upload_copies++;
+    stats_.upload_bytes += end - begin;
+  };
+  copy(head_start, head_end);
+  copy(tail_start, tail_end);
+  check(
+      cudaEventRecord(slot_event_[slot_], encoder.stream()),
+      "upload (cudaEventRecord)");
+  slot_pending_[slot_] = true;
+}
 
 namespace {
 
@@ -170,38 +219,11 @@ class Upload : public mx::UnaryPrimitive {
           "[step_inputs] an upload was evaluated after its decode step ended");
     }
     out.copy_shared_buffer(inputs[0]);
-    auto& encoder = cu::get_command_encoder(stream());
-    // Everything staged so far belongs to this generation.
-    const size_t head_end = st->head_;
-    const size_t tail_start = st->tail_;
-    st->uploaded_gen_ = gen_;
-    st->stats_.uploads++;
-    // Kernels already encoded must run before the copy overwrites what they
-    // read, so flush them to the stream first.
-    encoder.commit();
-    auto* dst = mx::gpu_ptr<uint8_t>(out);
-    const auto* src = static_cast<const uint8_t*>(st->staging_[st->slot_]);
-    auto copy = [&](size_t begin, size_t end) {
-      if (end <= begin) {
-        return;
-      }
-      check(
-          cudaMemcpyAsync(
-              dst + begin,
-              src + begin,
-              end - begin,
-              cudaMemcpyDefault,
-              encoder.stream()),
-          "upload (cudaMemcpyAsync)");
-      st->stats_.upload_copies++;
-      st->stats_.upload_bytes += end - begin;
-    };
-    copy(head_start_, head_end);
-    copy(tail_start, tail_end_);
-    check(
-        cudaEventRecord(st->slot_event_[st->slot_], encoder.stream()),
-        "upload (cudaEventRecord)");
-    st->slot_pending_[st->slot_] = true;
+    if (st->flushed_gen_ == gen_) {
+      // `flush` already moved this generation's bytes (issue #3668).
+      return;
+    }
+    st->upload(cu::get_command_encoder(stream()), head_start_, tail_end_);
   }
 
   const char* name() const override {
@@ -329,6 +351,8 @@ void begin_step(State& st) {
   }
   st.head_ = 0;
   st.tail_ = st.capacity_;
+  st.layout_hash_ = 0;
+  st.pinned_ = false;
   st.epoch_++;
   st.stats_.steps++;
 }
@@ -383,6 +407,9 @@ std::optional<mx::array> stage(
             stream, state, st.epoch_, st.gen_, st.head_, st.tail_),
         {st.base_});
   }
+  if (st.pinned_) {
+    tail = false;
+  }
   size_t offset;
   if (tail) {
     st.tail_ -= need;
@@ -395,11 +422,57 @@ std::optional<mx::array> stage(
       static_cast<uint8_t*>(st.staging_[st.slot_]) + offset, data, bytes);
   st.views_created_++;
   st.stats_.staged_arrays++;
+  {
+    // FNV-1a over what fixes this array's device address and extent.
+    auto mix = [&st](uint64_t v) {
+      for (int i = 0; i < 8; ++i) {
+        st.layout_hash_ ^= (v >> (8 * i)) & 0xff;
+        st.layout_hash_ *= 1099511628211ull;
+      }
+    };
+    if (st.layout_hash_ == 0) {
+      st.layout_hash_ = 1469598103934665603ull;
+    }
+    mix(tail ? 1 : 0);
+    mix(offset);
+    mix(need);
+    mix(static_cast<uint64_t>(dtype.val()));
+    mix(shape.size());
+    for (auto d : shape) {
+      mix(static_cast<uint64_t>(d));
+    }
+  }
   return mx::array(
       shape,
       dtype,
       std::make_shared<View>(stream, state, st.epoch_, offset, shape),
       {*st.upload_node_});
+}
+
+void flush(State& st) {
+  if (!st.upload_node_ || st.uploaded_gen_ == st.gen_) {
+    // Nothing staged since the last upload.
+    return;
+  }
+  namespace cu = mx::cu;
+  auto& encoder = cu::get_command_encoder(mx::default_stream(mx::Device::gpu));
+  encoder.device().make_current();
+  // A flushed step is one generation: it starts at offset 0 and ends at the
+  // buffer's end, the extents its upload node was created with.
+  st.upload(encoder, 0, st.capacity_);
+  st.flushed_gen_ = st.gen_;
+}
+
+void mark_consumed(State& st) {
+  st.views_evaluated_ = st.views_created_;
+}
+
+uint64_t layout_hash(const State& st) {
+  return st.layout_hash_;
+}
+
+void pin_layout(State& st) {
+  st.pinned_ = true;
 }
 
 Stats stats(const State& st) {
@@ -438,6 +511,16 @@ std::optional<mx::array> stage(
     const mx::Shape&) {
   return std::nullopt;
 }
+
+void flush(State&) {}
+
+void mark_consumed(State&) {}
+
+uint64_t layout_hash(const State&) {
+  return 0;
+}
+
+void pin_layout(State&) {}
 
 Stats stats(const State&) {
   return {};

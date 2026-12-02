@@ -888,6 +888,15 @@ pub struct BatchScheduler {
     /// `MLXCEL_DECODE_PADDING` resolution, read once at construction.
     decode_padding: bool,
 
+    /// How decode steps use captured CUDA graphs (#3668): the
+    /// `MLXCEL_DECODE_GRAPHS` resolution, off on every backend but CUDA.
+    /// Applied to the engine when the step-input buffers resolve to on.
+    decode_graph_mode: mlxcel_core::step_graph::DecodeGraphMode,
+
+    /// Largest bucket captured as a decode graph: the
+    /// `MLXCEL_DECODE_GRAPH_MAX_BS` resolution, `None` for no cap.
+    decode_graph_max_bucket: Option<usize>,
+
     /// The open pad rows of [`Self::decode_padding`], reused from step to
     /// step and closed when the batch empties.
     decode_pad_rows: Vec<SequenceId>,
@@ -1141,6 +1150,7 @@ mod admission;
 mod admission_watermark;
 mod block_reclaim;
 mod config;
+mod decode_graphs;
 mod decode_tick;
 mod handoff;
 #[path = "../scheduler.rs"]
@@ -1282,6 +1292,10 @@ mod scheduler_real_batch_parity_tests;
 #[cfg(test)]
 #[path = "../scheduler_step_inputs_tests.rs"]
 mod scheduler_step_inputs_tests;
+
+#[cfg(test)]
+#[path = "../scheduler_decode_graphs_tests.rs"]
+mod scheduler_decode_graphs_tests;
 
 #[cfg(test)]
 #[path = "../scheduler_prompt_cache_metrics_tests.rs"]

@@ -2,7 +2,10 @@
 // Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/device.h
 // Modified by mlxcel: CaptureContext holds capture_lifetime_mutex shared for
 // the whole capture, so handle teardown that synchronizes the context waits
-// until no capture is open (lablup/mlxcel#3574).
+// until no capture is open (lablup/mlxcel#3574). Step capture: between
+// `begin_step_capture` and `end_step_capture` every commit is deferred, so
+// the nodes of a whole eval land in one graph that is instantiated once and
+// replayed with `launch_step_graph` (lablup/mlxcel#3668).
 
 #pragma once
 
@@ -26,6 +29,15 @@ std::shared_mutex& capture_lifetime_mutex();
 std::pair<std::string, bool> subgraph_to_key(cudaGraph_t graph);
 
 class Worker;
+
+// [mlxcel] One captured eval (lablup/mlxcel#3668): the instantiated graph and
+// every buffer its nodes read or write, held so no address is handed out
+// again while the graph can still be launched.
+struct StepGraphCapture {
+  CudaGraphExec exec;
+  std::vector<std::shared_ptr<array::Data>> held;
+  int nodes{0};
+};
 
 class MLX_API CommandEncoder {
  public:
@@ -125,6 +137,25 @@ class MLX_API CommandEncoder {
   bool needs_commit();
   void commit();
   void synchronize();
+
+  // [mlxcel] Step capture (lablup/mlxcel#3668). While a capture is open,
+  // `commit` launches nothing and keeps the graph state, `needs_commit` is
+  // false and `synchronize` throws: the nodes of everything evaluated in
+  // between accumulate in one graph, with the dependencies the tracker
+  // derives across what would have been commit boundaries, and no input or
+  // temporary is released, so no buffer is reused inside the graph.
+  // `end_step_capture` instantiates that graph without launching it and
+  // hands over the buffers. `abort_step_capture` launches what was captured
+  // once through the ordinary path, so arrays already marked evaluated hold
+  // their values, and leaves capture mode.
+  void begin_step_capture();
+  StepGraphCapture end_step_capture();
+  void abort_step_capture();
+  bool step_capturing() const {
+    return step_capture_;
+  }
+  // Commits anything pending, then launches the captured graph.
+  void launch_step_graph(StepGraphCapture& capture);
 #ifndef NDEBUG
   void verify_graph(const char* primitive_name);
 #endif
@@ -152,6 +183,7 @@ class MLX_API CommandEncoder {
   };
 
   void commit_impl();
+  void finish_graph_edges();
   void clear_graph_state();
   void insert_graph_dependencies(GraphNode node);
   void insert_graph_dependencies(std::vector<GraphNode> nodes);
@@ -184,6 +216,7 @@ class MLX_API CommandEncoder {
   int max_mb_per_graph_;
 
   bool force_single_root_;
+  bool step_capture_{false};
 };
 
 class MLX_API Device {

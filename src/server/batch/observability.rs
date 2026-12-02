@@ -202,6 +202,12 @@ pub struct BatchObservability {
     /// path ran pad rows beside the real ones. Zero off CUDA, with
     /// `MLXCEL_DECODE_PADDING=0`, and for batches already at a bucket size.
     pub decode_padded_steps: AtomicU64,
+    /// Decode graphs (issue #3668): steps answered by a captured CUDA graph,
+    /// steps captured, graphs held and the bytes their buffers keep.
+    pub decode_graph_replays: AtomicU64,
+    pub decode_graph_captures: AtomicU64,
+    pub decode_graphs: AtomicU64,
+    pub decode_graph_bytes: AtomicU64,
 
     // -- llama-server b10621 metric families (issue #1440) --
     /// Prompt tokens actually forwarded through prefill, excluding tokens
@@ -372,6 +378,10 @@ impl BatchObservability {
             prefill_grants_processed: AtomicU64::new(0),
             decode_lookahead_steps: AtomicU64::new(0),
             decode_padded_steps: AtomicU64::new(0),
+            decode_graph_replays: AtomicU64::new(0),
+            decode_graph_captures: AtomicU64::new(0),
+            decode_graphs: AtomicU64::new(0),
+            decode_graph_bytes: AtomicU64::new(0),
             llama_prompt_tokens_processed: AtomicU64::new(0),
             llama_prompt_tokens_cached: AtomicU64::new(0),
             llama_prompt_us_total: AtomicU64::new(0),
@@ -528,6 +538,16 @@ impl BatchObservability {
     /// Record one decode forward that ran with pad rows (issue #3667).
     pub fn record_padded_step(&self) {
         self.decode_padded_steps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Publish the engine's decode-graph counters (issue #3668): the totals
+    /// of replayed and captured steps, the graphs held and their bytes.
+    pub fn record_decode_graphs(&self, replays: u64, captures: u64, graphs: u64, bytes: u64) {
+        self.decode_graph_replays.store(replays, Ordering::Relaxed);
+        self.decode_graph_captures
+            .store(captures, Ordering::Relaxed);
+        self.decode_graphs.store(graphs, Ordering::Relaxed);
+        self.decode_graph_bytes.store(bytes, Ordering::Relaxed);
     }
 
     /// Record that a sequence has completed generation.
@@ -815,6 +835,10 @@ impl BatchObservability {
             prefill_grants_processed: self.prefill_grants_processed.load(Ordering::Relaxed),
             decode_lookahead_steps: self.decode_lookahead_steps.load(Ordering::Relaxed),
             decode_padded_steps: self.decode_padded_steps.load(Ordering::Relaxed),
+            decode_graph_replays: self.decode_graph_replays.load(Ordering::Relaxed),
+            decode_graph_captures: self.decode_graph_captures.load(Ordering::Relaxed),
+            decode_graphs: self.decode_graphs.load(Ordering::Relaxed),
+            decode_graph_bytes: self.decode_graph_bytes.load(Ordering::Relaxed),
             current_batch_size: self.current_batch_size.load(Ordering::Relaxed),
             current_queue_depth: self.current_queue_depth.load(Ordering::Relaxed),
             cache_pool_active: self.cache_pool_active.load(Ordering::Relaxed),
@@ -958,6 +982,10 @@ pub struct ObservabilitySnapshot {
     pub decode_lookahead_steps: u64,
     /// Decode forwards padded to a bucket size (issue #3667).
     pub decode_padded_steps: u64,
+    pub decode_graph_replays: u64,
+    pub decode_graph_captures: u64,
+    pub decode_graphs: u64,
+    pub decode_graph_bytes: u64,
     pub current_batch_size: usize,
     pub current_queue_depth: usize,
     pub cache_pool_active: usize,

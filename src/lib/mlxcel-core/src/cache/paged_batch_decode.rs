@@ -437,7 +437,11 @@ fn paged_decode_rows(
     let layer_idx = backing.layer_idx;
 
     // Past this point the pool is mutated, so every exit must return `Some`.
-    if !(batch > 1
+    // A decode-graph step (issue #3668) writes a single row through the
+    // batched write too: its slot is then a staged array, where the per-row
+    // write takes the slot as a host value a captured graph would freeze.
+    let structure = crate::step_graph::structure_active();
+    if !((batch > 1 || structure)
         && crate::memory::batched_decode_launches()
         && write_rows_batched(&backing, caches, k_batched, v_batched))
     {
@@ -462,7 +466,13 @@ fn paged_decode_rows(
     let state_refs: Vec<&PagedSequenceState> = states.iter().map(|state| &**state).collect();
 
     let mut pool = backing.pool.borrow_mut();
-    let floor = floor.unwrap_or_else(|| batch_floor(&state_refs, layer_idx));
+    // The same step always takes the fused launch: the gather path's shapes
+    // grow with the context.
+    let floor = if structure {
+        0
+    } else {
+        floor.unwrap_or_else(|| batch_floor(&state_refs, layer_idx))
+    };
     match pool.paged_decode_batched_with_floor(q_batched, &state_refs, layer_idx, scale, floor) {
         Ok((launched, outcome)) => {
             // Which kernel a server actually ran has to be visible without a

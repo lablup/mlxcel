@@ -91,6 +91,28 @@ std::optional<mlx::core::array> stage(
     mlx::core::Dtype dtype,
     const mlx::core::Shape& shape);
 
+// Upload the step's staged bytes now (issue #3668): commit MLX's pending
+// graph, then one `cudaMemcpyAsync` per used extent, exactly what evaluating
+// the upload node does. The node then evaluates to the buffer without
+// another copy. A decode-graph step calls this before it launches a captured
+// graph, which reads the buffer but holds no upload node.
+void flush(State& state);
+
+// Mark every staged view of this step as consumed: a replayed graph read
+// them from the buffer without evaluating the lazy views.
+void mark_consumed(State& state);
+
+// A hash of this step's staging layout so far: the region, offset, reserved
+// size, dtype and shape of every staged array, in call order. Two steps with
+// the same hash placed every array at the same device address.
+uint64_t layout_hash(const State& state);
+
+// Make this step's layout address-stable (issue #3668): tail requests are
+// placed in the head region, so with `reserve_bytes` the offsets of a step
+// depend on the call sequence alone and the whole step is one upload extent.
+// Reset by `begin_step`.
+void pin_layout(State& state);
+
 Stats stats(const State& state);
 
 // Device address of the buffer, for an address-stability assertion.

@@ -60,6 +60,10 @@ impl BatchScheduler {
     pub(super) fn begin_step_inputs(&mut self) -> Result<Option<StepInputScope>, String> {
         if matches!(self.step_inputs, StepInputsSlot::Unresolved) {
             self.step_inputs = self.create_step_inputs();
+            if matches!(self.step_inputs, StepInputsSlot::On(_)) {
+                // A captured graph reads its inputs from these buffers.
+                self.enable_decode_graphs();
+            }
         }
         match &self.step_inputs {
             StepInputsSlot::On(buffers) => buffers.begin_step().map(Some),

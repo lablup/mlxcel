@@ -1,0 +1,215 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Tests for the engine's decode-graph policy (issue #3668).
+
+use cxx::UniquePtr;
+
+use super::*;
+use crate::cuda_graph_budget::CudaGraphCommitStats;
+use crate::ffi;
+use crate::step_graph::StructureScope;
+use crate::step_inputs::StepInputBuffers;
+
+#[test]
+fn only_an_argmax_draw_is_a_graph_step() {
+    let params = |temperature: f32, top_k: i32| FusedSampleParams {
+        temperature,
+        top_k,
+        top_p: 1.0,
+        min_p: 0.0,
+        top_n_sigma: 0.0,
+        p_less: false,
+        typical_p: 1.0,
+    };
+    assert!(greedy_draw(&params(0.0, 0)));
+    assert!(greedy_draw(&params(0.8, 1)));
+    assert!(!greedy_draw(&params(0.8, 0)));
+    assert!(!greedy_draw(&params(1.0, 40)));
+}
+
+#[test]
+fn the_bucket_cap_and_the_mode_decide_what_is_accepted() {
+    let off = DecodeGraphs::new(DecodeGraphMode::Off, None);
+    assert!(!off.accepts(1) && !off.replaying());
+    let eager = DecodeGraphs::new(DecodeGraphMode::Structure, None);
+    assert!(eager.accepts(64) && !eager.replaying());
+    let capped = DecodeGraphs::new(DecodeGraphMode::Replay, Some(8));
+    assert!(capped.accepts(8) && !capped.accepts(16) && capped.replaying());
+}
+
+fn ready() -> Option<StepInputBuffers> {
+    if !ffi::step_graph_available() {
+        eprintln!("SKIPPED: decode-graph capture needs the CUDA backend");
+        return None;
+    }
+    Some(StepInputBuffers::new(64 * 1024).expect("allocate step-input buffers"))
+}
+
+const ROWS: usize = 4;
+const VOCAB: usize = 32;
+
+/// A stand-in decode step: staged `[ROWS, VOCAB]` logits scaled by a host
+/// constant, argmax per row. `peaks[r]` is the token row `r` must sample.
+fn tokens_for(peaks: &[usize; ROWS], scale: f32) -> UniquePtr<MlxArray> {
+    let mut logits = vec![0.0f32; ROWS * VOCAB];
+    for (row, &peak) in peaks.iter().enumerate() {
+        logits[row * VOCAB + peak] = 1.0;
+    }
+    let x = crate::step_inputs::stage_f32(&logits, &[ROWS as i32, VOCAB as i32]);
+    let scaled = ffi::multiply(&x, &ffi::from_slice_f32(&[scale], &[1]));
+    ffi::argmax_last_axis(&scaled)
+}
+
+fn launches() -> u64 {
+    CudaGraphCommitStats::snapshot()
+        .expect("CUDA graph counters")
+        .graphs_launched
+}
+
+fn step(
+    graphs: &mut DecodeGraphs,
+    buffers: &StepInputBuffers,
+    peaks: [usize; ROWS],
+    scale: f32,
+    notes: u64,
+) -> Result<Vec<i32>, String> {
+    let _inputs = buffers.begin_step().expect("begin step");
+    let _scope = StructureScope::enter();
+    let tokens = tokens_for(&peaks, scale);
+    graphs.run(&tokens, ROWS, notes)
+}
+
+fn expect(peaks: [usize; ROWS]) -> Vec<i32> {
+    peaks.iter().map(|&p| p as i32).collect()
+}
+
+#[test]
+fn a_step_is_evaluated_then_captured_then_replayed() {
+    let Some(buffers) = ready() else {
+        return;
+    };
+    let mut graphs = DecodeGraphs::new(DecodeGraphMode::Replay, None);
+    let a = [1, 5, 9, 30];
+    let b = [0, 31, 7, 2];
+    let c = [4, 4, 4, 4];
+
+    assert_eq!(step(&mut graphs, &buffers, a, 2.0, 0), Ok(expect(a)));
+    assert_eq!(
+        graphs.stats(),
+        DecodeGraphStats {
+            misses: 1,
+            ..Default::default()
+        },
+        "the first sighting of a structure is evaluated"
+    );
+    assert_eq!(step(&mut graphs, &buffers, b, 2.0, 0), Ok(expect(b)));
+    let stats = graphs.stats();
+    assert_eq!(
+        (stats.captures, stats.graphs),
+        (1, 1),
+        "the second is captured"
+    );
+    assert_eq!(graphs.buckets(), [ROWS]);
+
+    let before = launches();
+    assert_eq!(step(&mut graphs, &buffers, c, 2.0, 0), Ok(expect(c)));
+    assert_eq!(
+        launches(),
+        before + 1,
+        "a replayed step is one graph launch"
+    );
+    assert_eq!(graphs.stats().replays, 1);
+    assert_eq!(buffers.stats().unevaluated, 0);
+}
+
+#[test]
+fn a_step_with_another_key_does_not_reuse_the_graph() {
+    let Some(buffers) = ready() else {
+        return;
+    };
+    let mut graphs = DecodeGraphs::new(DecodeGraphMode::Replay, None);
+    let a = [3, 2, 1, 0];
+    for _ in 0..3 {
+        assert_eq!(step(&mut graphs, &buffers, a, 2.0, 0), Ok(expect(a)));
+    }
+    assert_eq!(graphs.stats().replays, 1);
+    // A host constant with another value: its contents are part of the
+    // signature, so the captured graph (which holds 2.0) is not launched.
+    // With a negative scale each row's peak is its minimum, so the argmax is
+    // the first other column.
+    assert_eq!(
+        step(&mut graphs, &buffers, a, -2.0, 0),
+        Ok(vec![0, 0, 0, 1])
+    );
+    // A value a kernel would take by value, folded in through the notes.
+    assert_eq!(step(&mut graphs, &buffers, a, 2.0, 7), Ok(expect(a)));
+    let stats = graphs.stats();
+    assert_eq!((stats.replays, stats.misses), (1, 3), "{stats:?}");
+}
+
+#[test]
+fn verify_mode_accepts_a_faithful_replay() {
+    let Some(buffers) = ready() else {
+        return;
+    };
+    let mut graphs = DecodeGraphs::new(DecodeGraphMode::Verify, None);
+    for peaks in [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [0, 0, 31, 31]] {
+        assert_eq!(
+            step(&mut graphs, &buffers, peaks, 1.5, 0),
+            Ok(expect(peaks))
+        );
+    }
+    let stats = graphs.stats();
+    assert_eq!(
+        (stats.replays, stats.verify_mismatches),
+        (2, 0),
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn eager_structure_mode_never_captures() {
+    let Some(buffers) = ready() else {
+        return;
+    };
+    let mut graphs = DecodeGraphs::new(DecodeGraphMode::Structure, None);
+    for peaks in [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]] {
+        assert_eq!(
+            step(&mut graphs, &buffers, peaks, 1.5, 0),
+            Ok(expect(peaks))
+        );
+    }
+    assert_eq!(graphs.stats(), DecodeGraphStats::default());
+}
+
+#[test]
+fn clearing_drops_the_graphs_and_the_next_steps_capture_again() {
+    let Some(buffers) = ready() else {
+        return;
+    };
+    let mut graphs = DecodeGraphs::new(DecodeGraphMode::Replay, None);
+    let a = [8, 9, 10, 11];
+    for _ in 0..3 {
+        assert_eq!(step(&mut graphs, &buffers, a, 2.0, 0), Ok(expect(a)));
+    }
+    assert!(graphs.stats().held_bytes > 0);
+    graphs.clear();
+    assert_eq!(graphs.stats().graphs, 0);
+    for _ in 0..3 {
+        assert_eq!(step(&mut graphs, &buffers, a, 2.0, 0), Ok(expect(a)));
+    }
+    let stats = graphs.stats();
+    assert_eq!((stats.captures, stats.replays), (2, 2), "{stats:?}");
+}

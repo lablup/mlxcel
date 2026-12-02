@@ -191,6 +191,18 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
          # HELP mlxcel_batch_decode_padded_steps_total Decode forwards padded to a bucket size on the pooled CUDA path (issue #3667)\n\
          # TYPE mlxcel_batch_decode_padded_steps_total counter\n\
          mlxcel_batch_decode_padded_steps_total {decode_padded_steps}\n\
+         # HELP mlxcel_batch_decode_graph_replays_total Decode steps answered by launching a captured CUDA graph (issue #3668); 0 off CUDA\n\
+         # TYPE mlxcel_batch_decode_graph_replays_total counter\n\
+         mlxcel_batch_decode_graph_replays_total {decode_graph_replays}\n\
+         # HELP mlxcel_batch_decode_graph_captures_total Decode steps captured as a CUDA graph (issue #3668)\n\
+         # TYPE mlxcel_batch_decode_graph_captures_total counter\n\
+         mlxcel_batch_decode_graph_captures_total {decode_graph_captures}\n\
+         # HELP mlxcel_batch_decode_graphs Captured decode graphs held now (issue #3668)\n\
+         # TYPE mlxcel_batch_decode_graphs gauge\n\
+         mlxcel_batch_decode_graphs {decode_graphs}\n\
+         # HELP mlxcel_batch_decode_graph_bytes Bytes of the buffers the captured decode graphs keep alive (issue #3668)\n\
+         # TYPE mlxcel_batch_decode_graph_bytes gauge\n\
+         mlxcel_batch_decode_graph_bytes {decode_graph_bytes}\n\
          # HELP mlxcel_cuda_unified_buffer_requests_total Unified (host-visible) buffers the CUDA allocator handed out: host-built arrays above 8 bytes and device buffers moved for a host read (issue #3667); 0 off CUDA\n\
          # TYPE mlxcel_cuda_unified_buffer_requests_total counter\n\
          mlxcel_cuda_unified_buffer_requests_total {unified_buffer_requests}\n\
@@ -311,6 +323,10 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
         decode_steps = obs.decode_steps_processed,
         decode_lookahead_steps = obs.decode_lookahead_steps,
         decode_padded_steps = obs.decode_padded_steps,
+        decode_graph_replays = obs.decode_graph_replays,
+        decode_graph_captures = obs.decode_graph_captures,
+        decode_graphs = obs.decode_graphs,
+        decode_graph_bytes = obs.decode_graph_bytes,
         unified_buffer_requests = mlxcel_core::memory::unified_alloc_count(),
         prefill_chunks = obs.prefill_chunks_processed,
         mixed_steps = obs.mixed_steps_processed,

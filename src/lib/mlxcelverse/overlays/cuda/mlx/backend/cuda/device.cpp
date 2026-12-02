@@ -18,6 +18,10 @@
 // cuDNN and cuSOLVER handle teardown takes it exclusively, so a teardown that
 // synchronizes the context cannot invalidate another thread's capture
 // (lablup/mlxcel#3574).
+// Modified by mlxcel: step capture defers every commit between
+// begin_step_capture and end_step_capture, so one eval becomes one graph
+// that is instantiated once and replayed by launch_step_graph
+// (lablup/mlxcel#3668).
 // Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/device.cpp
 
 #include "mlx/backend/cuda/device.h"
@@ -777,6 +781,9 @@ void CommandEncoder::add_graph_node(
 }
 
 bool CommandEncoder::needs_commit() {
+  if (step_capture_) {
+    return false;
+  }
   return (node_count_ > max_ops_per_graph_) ||
       ((bytes_in_graph_ >> 20) > max_mb_per_graph_);
 }
@@ -810,6 +817,13 @@ void CommandEncoder::commit() {
 }
 
 void CommandEncoder::synchronize() {
+  if (step_capture_) {
+    // Nothing captured has run, so a host read here would see unwritten
+    // buffers, and the completion handler below would never fire.
+    throw std::runtime_error(
+        "[step capture] the step synchronizes the stream, so it cannot be "
+        "captured as one graph");
+  }
   CHECK_CUDA_ERROR(cudaStreamSynchronize(stream_));
   auto p = std::make_shared<std::promise<void>>();
   std::future<void> f = p->get_future();
@@ -831,38 +845,116 @@ void CommandEncoder::verify_graph(const char* primitive_name) {
 }
 #endif
 
+// [mlxcel] The edges a graph gets before it is instantiated: a single no-op
+// root over several roots, then every dependency the tracker collected.
+// Shared by `commit_impl` and `end_step_capture` (lablup/mlxcel#3668).
+void CommandEncoder::finish_graph_edges() {
+  // Give a graph with several roots a single no-op root.
+  if (roots_.size() > 1) {
+    cudaKernelNodeParams params = {};
+    params.func = get_noop_kernel_ptr();
+    params.gridDim = dim3(1);
+    params.blockDim = dim3(1);
+    cudaGraphNode_t root;
+    CHECK_CUDA_ERROR(cudaGraphAddKernelNode(&root, graph_, NULL, 0, &params));
+    for (auto node : roots_) {
+      from_nodes_.push_back(root);
+      to_nodes_.push_back(node);
+    }
+    graph_nodes_key_ += "R-";
+  }
+  if (!from_nodes_.empty()) {
+#if CUDART_VERSION >= 13000
+    CHECK_CUDA_ERROR(cudaGraphAddDependencies(
+        graph_,
+        from_nodes_.data(),
+        to_nodes_.data(),
+        nullptr, // edgeData
+        from_nodes_.size()));
+#else
+    CHECK_CUDA_ERROR(cudaGraphAddDependencies(
+        graph_, from_nodes_.data(), to_nodes_.data(), from_nodes_.size()));
+#endif
+  }
+}
+
+void CommandEncoder::begin_step_capture() {
+  if (!use_cuda_graphs()) {
+    throw std::runtime_error(
+        "[step capture] needs CUDA graphs (MLX_USE_CUDA_GRAPHS=0 is set)");
+  }
+  if (step_capture_) {
+    throw std::runtime_error("[step capture] a capture is already open");
+  }
+  // Launch whatever is pending, so the capture starts from an empty graph.
+  commit();
+  step_capture_ = true;
+}
+
+StepGraphCapture CommandEncoder::end_step_capture() {
+  if (!step_capture_) {
+    throw std::runtime_error("[step capture] no capture is open");
+  }
+  StepGraphCapture capture;
+  try {
+    if (node_count_ == 0) {
+      throw std::runtime_error("[step capture] the step added no graph node");
+    }
+    finish_graph_edges();
+    device_.make_current();
+    capture.exec.instantiate(graph_);
+  } catch (...) {
+    // The nodes are still in the builder graph: launch them once, so what
+    // the eval marked evaluated is written, then report the failure.
+    cudaGetLastError();
+    try {
+      abort_step_capture();
+    } catch (...) {
+    }
+    throw;
+  }
+  capture.nodes = node_count_;
+  capture.held = std::move(temporaries_);
+  temporaries_.clear();
+  step_capture_ = false;
+  clear_graph_state();
+  graph_ = CudaGraph(device_);
+  node_count_ = 0;
+  bytes_in_graph_ = 0;
+  return capture;
+}
+
+void CommandEncoder::abort_step_capture() {
+  if (!step_capture_) {
+    return;
+  }
+  step_capture_ = false;
+  // One throwaway launch: keep it out of the exec cache.
+  is_graph_updatable_ = false;
+  commit();
+}
+
+void CommandEncoder::launch_step_graph(StepGraphCapture& capture) {
+  if (step_capture_) {
+    throw std::runtime_error("[step capture] launch inside an open capture");
+  }
+  commit();
+  device_.make_current();
+  CHECK_CUDA_ERROR(cudaGraphLaunch(capture.exec, stream_));
+  graphs_launched.fetch_add(1, std::memory_order_relaxed);
+}
+
 void CommandEncoder::commit_impl() {
+  if (step_capture_) {
+    // Deferred: the graph, its dependency state and every temporary stay
+    // until `end_step_capture` (lablup/mlxcel#3668).
+    return;
+  }
   if (!temporaries_.empty()) {
     add_completed_handler([temporaries = std::move(temporaries_)]() {});
   }
   if (use_cuda_graphs() && node_count_ > 0) {
-    // Give a graph with several roots a single no-op root.
-    if (roots_.size() > 1) {
-      cudaKernelNodeParams params = {};
-      params.func = get_noop_kernel_ptr();
-      params.gridDim = dim3(1);
-      params.blockDim = dim3(1);
-      cudaGraphNode_t root;
-      CHECK_CUDA_ERROR(cudaGraphAddKernelNode(&root, graph_, NULL, 0, &params));
-      for (auto node : roots_) {
-        from_nodes_.push_back(root);
-        to_nodes_.push_back(node);
-      }
-      graph_nodes_key_ += "R-";
-    }
-    if (!from_nodes_.empty()) {
-#if CUDART_VERSION >= 13000
-      CHECK_CUDA_ERROR(cudaGraphAddDependencies(
-          graph_,
-          from_nodes_.data(),
-          to_nodes_.data(),
-          nullptr, // edgeData
-          from_nodes_.size()));
-#else
-      CHECK_CUDA_ERROR(cudaGraphAddDependencies(
-          graph_, from_nodes_.data(), to_nodes_.data(), from_nodes_.size()));
-#endif
-    }
+    finish_graph_edges();
 
     device_.make_current();
 

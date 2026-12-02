@@ -100,9 +100,9 @@ pub use dispatch::{
 pub use launch::{V2Context, geometry_from_shapes, resolve_plan, run_decode_v2};
 pub use outcome::{PAGED_DECODE_OUTCOME_KINDS, PagedDecodeOutcome};
 pub use plan::{
-    MAX_CHUNKS, PagedDecodeGeometry, PagedDecodePlan, TARGET_CTAS_ENV, chunks_for_batch,
-    chunks_for_request, device_target_ctas, max_pages_per_chunk, min_pages_per_chunk,
-    search_pages_per_chunk,
+    MAX_CHUNKS, MIN_TIER_PAGES, PagedDecodeGeometry, PagedDecodePlan, TARGET_CTAS_ENV,
+    chunks_for_batch, chunks_for_request, device_target_ctas, max_pages_per_chunk,
+    min_pages_per_chunk, search_pages_per_chunk, tier_pages,
 };
 pub use plan_cache::{DecodeBatchKey, PagedDecodeV2Cache, PlanCacheStats, RequestFingerprint};
 pub use sparse::{

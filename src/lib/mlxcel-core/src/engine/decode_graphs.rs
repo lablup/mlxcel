@@ -1,0 +1,424 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The engine's captured decode graphs (issue #3668).
+//!
+//! [`DecodeGraphs`] owns the graphs one engine has captured and decides, per
+//! step, whether the step's lazy graph is evaluated, captured, or answered by
+//! launching a captured graph ([`DecodeGraphs::run`]). The capture primitive
+//! and the signature that makes a replay sound are [`crate::step_graph`].
+//!
+//! A step reaches [`DecodeGraphs::run`] only through
+//! [`Engine::graph_step_params`]: every row pool-backed, one shared greedy
+//! fused draw, no mask, override or logprobs payload, and a bucket within
+//! the cap. Everything else runs the step the engine ran
+//! before this module existed.
+
+use std::time::Instant;
+
+use crate::cache::SequenceId;
+use crate::engine::{Engine, StepRow, StepRowHooks, fused_params};
+use crate::ffi::MlxArray;
+use crate::generate::LanguageModel;
+use crate::sampling::FusedSampleParams;
+use crate::step_graph::{DecodeGraphMode, StepGraph, StepWalk};
+use crate::step_inputs;
+
+/// Captured graphs kept per engine; the least recently launched is dropped
+/// beyond this. A graph exists per bucket and per paged plan tier, so a
+/// server cycling through more shapes than this recaptures some of them.
+const MAX_GRAPHS: usize = 24;
+/// Keys remembered as seen once. A step is captured the second time its key
+/// comes up, so a structure that never repeats costs no capture.
+const MAX_SEEN: usize = 64;
+/// After this many captures with fewer replays than captures, the step's
+/// structure is not stable: capture stops for the process.
+const THRASH_CAPTURES: u64 = 48;
+
+/// Everything a captured graph is keyed by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct StepKey {
+    /// [`StepWalk::signature`]: primitives, shapes, topology, input
+    /// addresses and small constants.
+    signature: u64,
+    /// The step-input staging layout: every staged array's offset and size.
+    layout: u64,
+    /// Host values kernels take by value ([`crate::step_graph::note`]).
+    notes: u64,
+}
+
+struct Entry {
+    key: StepKey,
+    graph: StepGraph,
+    bucket: usize,
+    last_used: u64,
+}
+
+/// Counters of one engine's decode graphs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecodeGraphStats {
+    /// Steps answered by launching a captured graph.
+    pub replays: u64,
+    /// Steps captured (and run by launching the new graph).
+    pub captures: u64,
+    /// Graph-eligible steps evaluated because no graph matched yet.
+    pub misses: u64,
+    /// Captures that failed; the step was evaluated.
+    pub capture_failures: u64,
+    /// `verify` mode: replays whose tokens differed from the evaluation.
+    pub verify_mismatches: u64,
+    /// Graphs dropped as least recently used.
+    pub evictions: u64,
+    /// Graphs held now and the bytes of the buffers they keep alive.
+    pub graphs: usize,
+    pub held_bytes: usize,
+}
+
+/// One engine's captured decode graphs.
+pub struct DecodeGraphs {
+    mode: DecodeGraphMode,
+    max_bucket: Option<usize>,
+    entries: Vec<Entry>,
+    seen: Vec<StepKey>,
+    clock: u64,
+    stats: DecodeGraphStats,
+    /// Set by a CUDA error on a launch or readback, or by capture thrash:
+    /// every later step is evaluated.
+    disabled: bool,
+    capture_seconds: f64,
+}
+
+impl std::fmt::Debug for DecodeGraphs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecodeGraphs")
+            .field("mode", &self.mode)
+            .field("max_bucket", &self.max_bucket)
+            .field("stats", &self.stats())
+            .field("disabled", &self.disabled)
+            .finish()
+    }
+}
+
+fn evaluate(tokens: &MlxArray) -> Result<Vec<i32>, String> {
+    crate::try_eval(tokens).map_err(|e| e.to_string())?;
+    super::tokens_to_host(tokens)
+}
+
+impl DecodeGraphs {
+    #[must_use]
+    pub fn new(mode: DecodeGraphMode, max_bucket: Option<usize>) -> Self {
+        Self {
+            mode,
+            max_bucket,
+            entries: Vec::new(),
+            seen: Vec::new(),
+            clock: 0,
+            stats: DecodeGraphStats::default(),
+            disabled: false,
+            capture_seconds: 0.0,
+        }
+    }
+
+    #[must_use]
+    pub fn mode(&self) -> DecodeGraphMode {
+        self.mode
+    }
+
+    /// Whether a step of `bucket` rows is built in the replayable structure.
+    #[must_use]
+    pub fn accepts(&self, bucket: usize) -> bool {
+        self.mode.stable_structure() && self.max_bucket.is_none_or(|cap| bucket <= cap)
+    }
+
+    /// Whether matching steps are answered by a captured graph.
+    #[must_use]
+    pub fn replaying(&self) -> bool {
+        self.mode.replays() && !self.disabled
+    }
+
+    #[must_use]
+    pub fn stats(&self) -> DecodeGraphStats {
+        DecodeGraphStats {
+            graphs: self.entries.len(),
+            held_bytes: self.entries.iter().map(|e| e.graph.info().held_bytes).sum(),
+            ..self.stats
+        }
+    }
+
+    /// Buckets with a captured graph, ascending, one entry per graph.
+    #[must_use]
+    pub fn buckets(&self) -> Vec<usize> {
+        let mut buckets: Vec<usize> = self.entries.iter().map(|e| e.bucket).collect();
+        buckets.sort_unstable();
+        buckets
+    }
+
+    /// Drop every captured graph (the buffers they hold go back to the
+    /// allocator). Later steps capture again.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.seen.clear();
+    }
+
+    /// Run the step whose sampled tokens are the lazy `tokens` (`[bucket]`),
+    /// built inside a [`crate::step_graph::StructureScope`] whose notes are
+    /// `notes`, and return the tokens on the host.
+    ///
+    /// A key with a captured graph launches it; a key seen for the second
+    /// time is captured and launched; anything else is evaluated. `Err` is
+    /// the step's failure (the caller fails every row with it): an eval
+    /// error, a CUDA error on a launch or readback, which also disables
+    /// replay for this engine, or a `verify` mismatch.
+    pub fn run(
+        &mut self,
+        tokens: &MlxArray,
+        bucket: usize,
+        notes: u64,
+    ) -> Result<Vec<i32>, String> {
+        if !self.replaying() {
+            return evaluate(tokens);
+        }
+        let walk = StepWalk::of(tokens)?;
+        let key = StepKey {
+            signature: walk.signature(),
+            layout: step_inputs::active_layout_hash(),
+            notes,
+        };
+        // One upload for the step whichever way it runs: the upload node of
+        // an evaluated or captured step then finds its bytes on the device.
+        step_inputs::flush_active()?;
+        self.clock += 1;
+
+        if let Some(index) = self.entries.iter().position(|e| e.key == key) {
+            return self.replay(index, tokens, &walk);
+        }
+        if self.seen.contains(&key) {
+            return self.capture(key, tokens, walk, bucket);
+        }
+        if self.seen.len() == MAX_SEEN {
+            self.seen.remove(0);
+        }
+        self.seen.push(key);
+        self.stats.misses += 1;
+        evaluate(tokens)
+    }
+
+    fn replay(
+        &mut self,
+        index: usize,
+        tokens: &MlxArray,
+        walk: &StepWalk,
+    ) -> Result<Vec<i32>, String> {
+        self.entries[index].last_used = self.clock;
+        let graph = &self.entries[index].graph;
+        let host = match graph.launch().and_then(|()| graph.read_tokens()) {
+            Ok(host) => host,
+            Err(err) => {
+                self.disable(&format!("a captured decode graph failed: {err}"));
+                return Err(err);
+            }
+        };
+        if self.mode == DecodeGraphMode::Verify {
+            // The evaluation repeats the step on the same buffers: the KV
+            // write lands in the same slots with the same values, so it
+            // leaves the state the replay left.
+            let evaluated = evaluate(tokens)?;
+            if evaluated != host {
+                self.stats.verify_mismatches += 1;
+                return Err(format!(
+                    "decode graph verify: the replayed step sampled {host:?}, its evaluation \
+                     {evaluated:?}"
+                ));
+            }
+        } else {
+            graph.adopt(walk)?;
+            step_inputs::mark_active_consumed();
+        }
+        self.stats.replays += 1;
+        Ok(host)
+    }
+
+    fn capture(
+        &mut self,
+        key: StepKey,
+        tokens: &MlxArray,
+        walk: StepWalk,
+        bucket: usize,
+    ) -> Result<Vec<i32>, String> {
+        let started = Instant::now();
+        let graph = match StepGraph::capture(tokens, walk) {
+            Ok(graph) => graph,
+            Err(err) => {
+                // What the capture had evaluated is launched; the rest of
+                // the step evaluates the ordinary way.
+                self.stats.capture_failures += 1;
+                self.seen.retain(|k| *k != key);
+                tracing::warn!("decode graph capture failed, the step is evaluated: {err}");
+                if self.stats.capture_failures >= 3 {
+                    self.disable("three decode graph captures failed");
+                }
+                return evaluate(tokens);
+            }
+        };
+        let host = match graph.launch().and_then(|()| graph.read_tokens()) {
+            Ok(host) => host,
+            Err(err) => {
+                self.disable(&format!("a freshly captured decode graph failed: {err}"));
+                return Err(err);
+            }
+        };
+        self.seen.retain(|k| *k != key);
+        if self.entries.len() == MAX_GRAPHS
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(i, _)| i)
+        {
+            self.entries.swap_remove(oldest);
+            self.stats.evictions += 1;
+        }
+        let info = graph.info();
+        self.entries.push(Entry {
+            key,
+            graph,
+            bucket,
+            last_used: self.clock,
+        });
+        self.stats.captures += 1;
+        let seconds = started.elapsed().as_secs_f64();
+        self.capture_seconds += seconds;
+        let stats = self.stats();
+        tracing::info!(
+            "Captured {} decode graphs (buckets {:?}) in {:.2} s, arena {:.3} GiB (new: bucket \
+             {bucket}, {} CUDA graph nodes, {:.0} ms)",
+            stats.graphs,
+            self.buckets(),
+            self.capture_seconds,
+            stats.held_bytes as f64 / (1u64 << 30) as f64,
+            info.nodes,
+            seconds * 1e3,
+        );
+        if self.stats.captures >= THRASH_CAPTURES && self.stats.replays < self.stats.captures {
+            self.disable("decode steps keep changing structure (more captures than replays)");
+        }
+        Ok(host)
+    }
+
+    fn disable(&mut self, reason: &str) {
+        if !self.disabled {
+            tracing::error!(
+                "decode graphs disabled for this process, steps are evaluated: {reason}"
+            );
+        }
+        self.disabled = true;
+        self.entries.clear();
+        self.seen.clear();
+    }
+}
+
+/// Fold the fused sampler's parameters into the step's key: they select
+/// kernels and constants the walk does not see.
+pub(super) fn note_params(params: &FusedSampleParams) {
+    use crate::step_graph::note;
+    note(u64::from(params.temperature.to_bits()));
+    note(params.top_k as u64);
+    note(u64::from(params.top_p.to_bits()));
+    note(u64::from(params.min_p.to_bits()));
+    note(u64::from(params.top_n_sigma.to_bits()));
+    note(u64::from(params.p_less));
+    note(u64::from(params.typical_p.to_bits()));
+}
+
+/// Whether the fused draw is an argmax: no random key enters the graph. A
+/// stochastic draw spends a host-advanced key per step, which a captured
+/// graph would repeat.
+#[must_use]
+pub fn greedy_draw(params: &FusedSampleParams) -> bool {
+    params.temperature == 0.0 || params.top_k == 1
+}
+
+impl<M: LanguageModel> Engine<M> {
+    /// Use captured decode graphs in `mode` for buckets up to `max_bucket`.
+    ///
+    /// Used by: `BatchScheduler` construction (CUDA only, see
+    /// [`crate::step_graph::mode`])
+    pub fn enable_decode_graphs(&mut self, mode: DecodeGraphMode, max_bucket: Option<usize>) {
+        self.decode_graphs = mode
+            .stable_structure()
+            .then(|| DecodeGraphs::new(mode, max_bucket));
+    }
+
+    /// The engine's decode graphs, when enabled.
+    #[must_use]
+    pub fn decode_graphs(&self) -> Option<&DecodeGraphs> {
+        self.decode_graphs.as_ref()
+    }
+
+    /// Mutable access, for dropping the graphs.
+    pub fn decode_graphs_mut(&mut self) -> Option<&mut DecodeGraphs> {
+        self.decode_graphs.as_mut()
+    }
+
+    /// Whether `ids` padded to `bucket` rows may run as a decode-graph step,
+    /// as far as the rows' storage goes: decode graphs are on, the bucket is
+    /// within the cap and every row keeps every layer's KV in the paged
+    /// pool, as plain per-layer caches or as scheduler-owned layer state (a
+    /// dense or model-owned row has per-step shapes or addresses a graph
+    /// cannot hold).
+    ///
+    /// Used by: `BatchScheduler::decode_graph_tick`, [`Self::graph_step_params`]
+    pub fn graph_rows(&mut self, ids: &[SequenceId], bucket: usize) -> bool {
+        if !self
+            .decode_graphs
+            .as_ref()
+            .is_some_and(|g| g.accepts(bucket))
+        {
+            return false;
+        }
+        ids.iter().all(|&id| match self.pool.layer_state(id) {
+            // Scheduler-owned layer state (Gemma 4 with paged sliding state):
+            // every layer reads and writes the pool.
+            Some(layers) => {
+                !layers.is_empty() && layers.iter().all(crate::cache::LayerState::is_pool_backed)
+            }
+            None => self.pool.get_caches_mut(id).is_some_and(|caches| {
+                !caches.is_empty() && caches.iter().all(|cache| cache.is_paged_backed())
+            }),
+        })
+    }
+
+    /// The shared fused parameters when this step runs as a decode-graph
+    /// step: [`Self::graph_rows`] and one greedy fused draw for every row
+    /// (token bias is staged data, so a biased row stays eligible). `None`
+    /// runs the step the ordinary way.
+    pub(super) fn graph_step_params<H: StepRowHooks>(
+        &mut self,
+        ids: &[SequenceId],
+        rows: &[StepRow<'_, H>],
+        pad_ids: &[SequenceId],
+    ) -> Option<FusedSampleParams> {
+        self.decode_graphs.as_ref()?;
+        let params = fused_params(rows).filter(greedy_draw)?;
+        let mut all = Vec::with_capacity(ids.len() + pad_ids.len());
+        all.extend_from_slice(ids);
+        all.extend_from_slice(pad_ids);
+        self.graph_rows(&all, all.len()).then_some(params)
+    }
+}
+
+#[cfg(test)]
+#[path = "decode_graphs_tests.rs"]
+mod tests;

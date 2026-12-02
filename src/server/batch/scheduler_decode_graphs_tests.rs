@@ -1,0 +1,584 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Decode graphs on a real checkpoint (issue #3668).
+//!
+//! A decode step that is answered by launching a captured CUDA graph must
+//! sample exactly what evaluating the step samples. Three arms run the same
+//! requests through one scheduler configuration each:
+//!
+//! - `verify`: every replayed step is also evaluated and the two token rows
+//!   compared, so a value frozen into the graph (a host offset, a slot, a
+//!   page count) fails the step it first differs on;
+//! - `replay` against `eager`: the same replayable step structure, replayed
+//!   in one arm and evaluated in the other, must give identical streams;
+//! - `replay` against graphs off: informational, because the off arm keeps
+//!   the pre-#3668 structure (gather below the fused floor, a per-step plan),
+//!   which rounds differently.
+//!
+//! Requests have different prompt lengths and generate past several page
+//! boundaries and one plan tier boundary, so block tables, slots, the page
+//! table and the plan all change under the captured graph.
+//!
+//! `#[ignore]`: needs the GPU and a checkpoint. Run with
+//! `cargo test --profile test-fast --features cuda --lib scheduler_decode_graphs -- --ignored --nocapture --test-threads=1`.
+//! The checkpoint comes from `MLXCEL_DECODE_GRAPHS_MODEL`, else
+//! `models/llama-3.2-1b-instruct-4bit`. `MLXCEL_DECODE_GRAPHS_FP8=1` stores
+//! the paged pool as FP8 E4M3 (issue #3666).
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, mpsc};
+
+use super::*;
+use crate::server::config::{DecodeStorageBackend, PreemptionPolicy, ReasoningBudgetOverride};
+use crate::server::model_provider::GenerateEvent;
+use crate::server::state::BatchMetrics;
+use mlxcel_core::cuda_graph_budget::CudaGraphCommitStats;
+use mlxcel_core::engine::DecodeGraphStats;
+use mlxcel_core::generate::SamplingConfig;
+use mlxcel_core::step_graph::DecodeGraphMode;
+
+fn skip_or_fail(reason: &str) {
+    if std::env::var("MLXCEL_REQUIRE_MODELS").is_ok_and(|v| v != "0") {
+        panic!("MLXCEL_REQUIRE_MODELS is set: {reason}");
+    }
+    eprintln!("SKIPPED scheduler_decode_graphs: {reason}");
+}
+
+fn checkpoint() -> Option<PathBuf> {
+    if !mlxcel_core::step_graph::available() {
+        skip_or_fail("decode graphs exist on the CUDA backend only");
+        return None;
+    }
+    let path = std::env::var("MLXCEL_DECODE_GRAPHS_MODEL").map_or_else(
+        |_| PathBuf::from("models/llama-3.2-1b-instruct-4bit"),
+        PathBuf::from,
+    );
+    if path.join("config.json").exists() {
+        Some(path)
+    } else {
+        skip_or_fail(&format!(
+            "no checkpoint at {} (set MLXCEL_DECODE_GRAPHS_MODEL)",
+            path.display()
+        ));
+        None
+    }
+}
+
+fn fp8_arm() -> bool {
+    std::env::var("MLXCEL_DECODE_GRAPHS_FP8").is_ok_and(|v| v == "1")
+}
+
+fn options(max_tokens: usize) -> ServerGenerateOptions {
+    ServerGenerateOptions {
+        diffusion: Default::default(),
+        n_indent: 0,
+        t_max_predict_ms: None,
+        reasoning_budget_message: None,
+        retention: Default::default(),
+        dry_breaker_strings: None,
+        logit_bias: Vec::new(),
+        logit_bias_texts: Vec::new(),
+        post_sampling_probs: false,
+        max_tokens,
+        sampling: SamplingConfig::greedy(),
+        stop_sequences: None,
+        ignore_eos: true,
+        priority: RequestPriority::Normal,
+        lora_scales: None,
+        logprobs: Default::default(),
+        reasoning_budget: ReasoningBudgetOverride::InheritServerDefault,
+        thinking_enter_block_on_start: false,
+        thinking_primed_close: None,
+        reasoning_control: None,
+        prompt_cache_ctx: None,
+        structured: None,
+        grammar: None,
+        image_soft_tokens: None,
+        video_num_frames: None,
+        video_min_frames: None,
+        pre_rendered_prompt_tokens: None,
+        admission_notification: None,
+        count_prompt_only: false,
+        model_reasoning_effort: None,
+    }
+}
+
+const TOPICS: [&str; 8] = [
+    "tides", "bridges", "bread", "comets", "rivers", "clocks", "maps", "glass",
+];
+
+/// One prompt per row, each a few tokens longer than the last, so rows cross
+/// page boundaries on different steps.
+fn prompts(tokenizer: &MlxcelTokenizer, rows: usize, filler_words: usize) -> Vec<Vec<i32>> {
+    (0..rows)
+        .map(|i| {
+            let filler = vec!["background"; filler_words + 3 * (i % 11)].join(" ");
+            let topic = TOPICS[i % TOPICS.len()];
+            let text = format!("Request {i}. {filler}\nWrite a long essay about {topic}.\n");
+            tokenizer
+                .encode(&text, true)
+                .expect("tokenize")
+                .into_iter()
+                .map(|t| t as i32)
+                .collect()
+        })
+        .collect()
+}
+
+struct Arm {
+    mode: DecodeGraphMode,
+    capacity: usize,
+    slab_blocks: usize,
+    backend: DecodeStorageBackend,
+    max_bucket: Option<usize>,
+}
+
+impl Arm {
+    fn new(mode: DecodeGraphMode, capacity: usize) -> Self {
+        Self {
+            mode,
+            capacity,
+            // Room for every row's blocks in one slab per layer: a second
+            // slab takes a layer off the fused read.
+            slab_blocks: (capacity * 16).max(512),
+            backend: DecodeStorageBackend::Auto,
+            max_bucket: None,
+        }
+    }
+}
+
+fn scheduler(path: &std::path::Path, arm: &Arm) -> BatchScheduler {
+    let _runtime = crate::initialize_runtime();
+    let (model, tokenizer) = crate::load_model(path).expect("load checkpoint");
+    let (_tx, rx) = mpsc::channel();
+    let sched = BatchScheduler::with_config(
+        model,
+        tokenizer,
+        Vec::new(),
+        rx,
+        arm.capacity,
+        8,
+        Arc::new(BatchMetrics::new()),
+        Arc::new(BatchObservability::new()),
+        0,
+        false,
+        PreemptionPolicy::default(),
+        1,
+        arm.backend,
+    )
+    .with_paged_slab_blocks(Some(vec![arm.slab_blocks]));
+    let mut sched = if fp8_arm() {
+        sched.with_kv_cache_mode(mlxcel_core::cache::KVCacheMode::Fp8E4m3)
+    } else {
+        sched
+    };
+    sched.decode_graph_mode = arm.mode;
+    sched.decode_graph_max_bucket = arm.max_bucket;
+    install_thread_local_default_stream(sched.generation_stream.as_ref());
+    sched
+}
+
+fn enqueue(
+    sched: &mut BatchScheduler,
+    prompt: &[i32],
+    options: ServerGenerateOptions,
+) -> mpsc::Receiver<GenerateEvent> {
+    let (tx, rx) = mpsc::channel();
+    sched.enqueue_request(
+        "prompt".to_string(),
+        Some(prompt.to_vec()),
+        options,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        tx,
+        Arc::new(AtomicBool::new(false)),
+        true,
+    );
+    rx
+}
+
+/// What one arm did.
+struct Outcome {
+    tokens: Vec<Vec<i32>>,
+    stats: Option<DecodeGraphStats>,
+    /// Decode ticks that ran every row.
+    full_steps: usize,
+    /// Graph launches per step over the steps that were replays, as
+    /// `(launches, steps)`.
+    replay_launches: (u64, u64),
+}
+
+/// Run `rows` requests of `max_tokens` tokens to completion.
+fn run_arm(
+    path: &std::path::Path,
+    arm: &Arm,
+    rows: usize,
+    max_tokens: usize,
+    tweak: &dyn Fn(&mut ServerGenerateOptions, &MlxcelTokenizer),
+) -> Outcome {
+    let mut sched = scheduler(path, arm);
+    let prompts = prompts(&sched.tokenizer, rows, 24);
+    let rxs: Vec<_> = prompts
+        .iter()
+        .map(|p| {
+            let mut options = options(max_tokens);
+            tweak(&mut options, &sched.tokenizer);
+            enqueue(&mut sched, p, options)
+        })
+        .collect();
+    let mut full_steps = 0;
+    let mut replay_launches = (0u64, 0u64);
+    for _ in 0..(max_tokens * 8 + 64 * rows) {
+        match sched.decide_action() {
+            BatchSchedulerAction::Prefill(id) => {
+                sched.discard_lookahead();
+                sched.execute_prefill(id);
+            }
+            BatchSchedulerAction::Decode(ids) => {
+                full_steps += usize::from(ids.len() == rows);
+                let replays = sched.decode_graph_stats().map_or(0, |s| s.replays);
+                let launches = CudaGraphCommitStats::snapshot().map_or(0, |s| s.graphs_launched);
+                sched.execute_decode_step(&ids);
+                if sched.decode_graph_stats().map_or(0, |s| s.replays) == replays + 1 {
+                    let after = CudaGraphCommitStats::snapshot().map_or(0, |s| s.graphs_launched);
+                    replay_launches.0 += after - launches;
+                    replay_launches.1 += 1;
+                }
+            }
+            BatchSchedulerAction::Idle => break,
+            other => panic!("unexpected scheduler action {other:?}"),
+        }
+        sched.finalize_completed();
+    }
+    let tokens = rxs
+        .iter()
+        .map(|rx| {
+            rx.try_iter()
+                .find_map(|event| match event {
+                    GenerateEvent::Done(result) => Some(result.generated_token_ids),
+                    GenerateEvent::Error(err) => panic!("generation error: {err}"),
+                    _ => None,
+                })
+                .expect("request finished")
+        })
+        .collect();
+    if let Some(buffers) = sched.step_input_buffers() {
+        let stats = buffers.stats();
+        assert_eq!(stats.rejected, 0, "every step fit the step-input buffers");
+        assert_eq!(stats.unevaluated, 0, "no staged array was left unread");
+    }
+    Outcome {
+        tokens,
+        stats: sched.decode_graph_stats(),
+        full_steps,
+        replay_launches,
+    }
+}
+
+fn plain(_: &mut ServerGenerateOptions, _: &MlxcelTokenizer) {}
+
+/// Replay against evaluation for `rows` requests in a scheduler of
+/// `capacity` rows.
+fn replay_matches_eager(rows: usize, capacity: usize, max_tokens: usize) {
+    replay_matches_eager_with(rows, capacity, max_tokens, &plain);
+}
+
+fn replay_matches_eager_with(
+    rows: usize,
+    capacity: usize,
+    max_tokens: usize,
+    plain: &dyn Fn(&mut ServerGenerateOptions, &MlxcelTokenizer),
+) {
+    let Some(path) = checkpoint() else {
+        return;
+    };
+
+    let verify = run_arm(
+        &path,
+        &Arm::new(DecodeGraphMode::Verify, capacity),
+        rows,
+        max_tokens,
+        plain,
+    );
+    let stats = verify.stats.expect("decode graphs are on");
+    eprintln!(
+        "rows {rows}: verify {stats:?}, {} full steps",
+        verify.full_steps
+    );
+    assert_eq!(stats.verify_mismatches, 0);
+    assert!(
+        stats.replays as usize * 2 > verify.full_steps,
+        "most steps were replayed and checked ({stats:?}, {} steps)",
+        verify.full_steps
+    );
+
+    let replay = run_arm(
+        &path,
+        &Arm::new(DecodeGraphMode::Replay, capacity),
+        rows,
+        max_tokens,
+        plain,
+    );
+    let stats = replay.stats.expect("decode graphs are on");
+    eprintln!(
+        "rows {rows}: replay {stats:?}, {} full steps, {} graph launches over {} replayed steps",
+        replay.full_steps, replay.replay_launches.0, replay.replay_launches.1
+    );
+    assert!(
+        stats.replays as usize * 10 >= replay.full_steps * 8,
+        "at least 80% of the steps were replayed ({stats:?}, {} steps)",
+        replay.full_steps
+    );
+    assert_eq!(
+        replay.replay_launches.0, replay.replay_launches.1,
+        "a replayed step is one CUDA graph launch"
+    );
+
+    let eager = run_arm(
+        &path,
+        &Arm::new(DecodeGraphMode::Structure, capacity),
+        rows,
+        max_tokens,
+        plain,
+    );
+    assert_eq!(eager.stats.map(|s| (s.replays, s.captures)), Some((0, 0)));
+    for (row, (replayed, evaluated)) in replay.tokens.iter().zip(&eager.tokens).enumerate() {
+        assert_eq!(
+            replayed.len(),
+            max_tokens,
+            "request {row} ran to max_tokens"
+        );
+        assert_eq!(
+            replayed, evaluated,
+            "request {row}: a replayed step sampled another token than its evaluation"
+        );
+    }
+    assert_eq!(verify.tokens, replay.tokens, "verify and replay agree");
+
+    let off = run_arm(
+        &path,
+        &Arm::new(DecodeGraphMode::Off, capacity),
+        rows,
+        max_tokens,
+        plain,
+    );
+    assert!(off.stats.is_none(), "graphs off constructs nothing");
+    let same = replay
+        .tokens
+        .iter()
+        .zip(&off.tokens)
+        .filter(|(a, b)| a == b)
+        .count();
+    let prefix: usize = replay
+        .tokens
+        .iter()
+        .zip(&off.tokens)
+        .map(|(a, b)| a.iter().zip(b).take_while(|(x, y)| x == y).count())
+        .min()
+        .unwrap_or(0);
+    eprintln!(
+        "rows {rows}: replay vs graphs off (pre-#3668 step structure): {same}/{rows} requests \
+         identical over {max_tokens} tokens, shortest common prefix {prefix}"
+    );
+}
+
+/// Long enough to cross the 8-page plan tier (256 tokens at 32 per page).
+const LONG: usize = 280;
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn bucket_1_replays_what_it_evaluates() {
+    replay_matches_eager(1, 4, LONG);
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn bucket_4_replays_what_it_evaluates() {
+    replay_matches_eager(4, 4, LONG);
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn three_rows_padded_to_bucket_4_replay_what_they_evaluate() {
+    replay_matches_eager(3, 8, LONG);
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn bucket_8_replays_what_it_evaluates() {
+    replay_matches_eager(8, 8, LONG);
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn bucket_32_replays_what_it_evaluates() {
+    replay_matches_eager(32, 32, 120);
+}
+
+#[test]
+#[ignore = "needs a real checkpoint, the CUDA backend and memory for 256 rows"]
+fn bucket_256_replays_what_it_evaluates() {
+    replay_matches_eager(256, 256, 72);
+}
+
+/// A step outside the eligibility rule never reaches a graph: nothing is
+/// captured or replayed, and the requests finish through the eager step.
+fn runs_eagerly(arm: Arm, tweak: &dyn Fn(&mut ServerGenerateOptions, &MlxcelTokenizer)) {
+    let Some(path) = checkpoint() else {
+        return;
+    };
+    let out = run_arm(&path, &arm, 4, 24, tweak);
+    assert!(out.tokens.iter().all(|t| t.len() == 24));
+    assert!(out.full_steps >= 20);
+    let touched = out
+        .stats
+        .map_or((0, 0, 0), |s| (s.replays, s.captures, s.misses));
+    assert_eq!(
+        touched,
+        (0, 0, 0),
+        "an ineligible step reached the decode graphs"
+    );
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn a_stochastic_draw_runs_eagerly() {
+    runs_eagerly(Arm::new(DecodeGraphMode::Replay, 4), &|o, _| {
+        o.sampling.temperature = 0.8;
+        o.sampling.top_p = 0.95;
+    });
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn a_penalty_runs_eagerly() {
+    runs_eagerly(Arm::new(DecodeGraphMode::Replay, 4), &|o, _| {
+        o.sampling.repetition_penalty = 1.2;
+    });
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn logprobs_run_eagerly() {
+    runs_eagerly(Arm::new(DecodeGraphMode::Replay, 4), &|o, _| {
+        o.logprobs.enabled = true;
+        o.logprobs.top_k = 2;
+    });
+}
+
+/// A token bias is staged data (the ids and the per-row values), so a biased
+/// step replays. Every arm of these tests already carries one: `ignore_eos`
+/// biases the end-of-sequence ids. Here two rows add a request `logit_bias`.
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn a_request_logit_bias_replays_what_it_evaluates() {
+    replay_matches_eager_with(4, 4, 96, &|o, _| {
+        o.logit_bias = vec![(1000, -5.0), (279, -100.0), (264, 3.0)];
+    });
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn a_structured_output_mask_runs_eagerly() {
+    runs_eagerly(Arm::new(DecodeGraphMode::Replay, 4), &|o, tokenizer| {
+        o.ignore_eos = false;
+        o.structured = Some(
+            crate::server::structured::build_json_schema_constraint(
+                tokenizer,
+                serde_json::json!({"type": "array", "items": {"type": "integer"}, "minItems": 64}),
+            )
+            .expect("compile schema"),
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn dense_caches_run_eagerly() {
+    let mut arm = Arm::new(DecodeGraphMode::Replay, 4);
+    arm.backend = DecodeStorageBackend::Dense;
+    runs_eagerly(arm, &plain);
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn a_bucket_over_the_cap_runs_eagerly() {
+    let mut arm = Arm::new(DecodeGraphMode::Replay, 4);
+    arm.max_bucket = Some(2);
+    runs_eagerly(arm, &plain);
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn graphs_off_constructs_nothing() {
+    let Some(path) = checkpoint() else {
+        return;
+    };
+    let out = run_arm(&path, &Arm::new(DecodeGraphMode::Off, 4), 4, 24, &plain);
+    assert!(out.stats.is_none());
+    assert!(out.tokens.iter().all(|t| t.len() == 24));
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn a_speculative_dispatch_keeps_the_tick_off_the_graphs() {
+    let Some(path) = checkpoint() else {
+        return;
+    };
+    let arm = Arm::new(DecodeGraphMode::Replay, 4);
+    let mut sched = scheduler(&path, &arm);
+    let prompts = prompts(&sched.tokenizer, 2, 8);
+    let _rxs: Vec<_> = prompts
+        .iter()
+        .map(|p| enqueue(&mut sched, p, options(16)))
+        .collect();
+    let mut ids = Vec::new();
+    for _ in 0..64 {
+        match sched.decide_action() {
+            BatchSchedulerAction::Prefill(id) => sched.execute_prefill(id),
+            BatchSchedulerAction::Decode(step) => {
+                sched.execute_decode_step(&step);
+                if step.len() == 2 {
+                    ids = step;
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    assert_eq!(ids.len(), 2, "both requests decode together");
+    assert!(
+        sched.decode_graph_tick(&ids),
+        "a plain greedy tick is a graph tick"
+    );
+    sched.max_kv_size = Some(4096);
+    assert!(
+        !sched.decode_graph_tick(&ids),
+        "--max-kv-size trims mid-decode"
+    );
+    sched.max_kv_size = None;
+    sched.speculative_dispatch = crate::server::SpeculativeDispatch::Mtp {
+        draft_model_path: PathBuf::from("unused"),
+        block_size: 4,
+        block_size_source: crate::cli::draft_block_policy::BlockSizeSource::Override,
+        user_requested_explicit_kind: true,
+    };
+    assert!(
+        !sched.decode_graph_tick(&ids),
+        "an MTP dispatch drives its own decode loop"
+    );
+}
