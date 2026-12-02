@@ -1242,6 +1242,10 @@ jobs:
       # moved the score by more than the 2 percent budget), and then fails closed, naming each
       # process, if any GPU compute process remains. The step timeout covers both 600-second lock
       # waits and the 600-second quiet wait on top of the 45 minutes the gate itself was given.
+      # A host that stays CPU-busy (mean runnable tasks above 5, unchanged) for the whole quiet wait
+      # with no GPU conflict makes the precheck exit 75 (#2822): the step then writes SKIPPED (not
+      # measured) to the job summary and a warning annotation, sets busy=true, and the evidence
+      # validation and score upload are skipped. Every other precheck failure still fails the step.
       # The precheck also refuses, as an infrastructure failure (#2940), when $RUNNER_TEMP has less
       # than 5 GB free, and a verifier failure whose log shows ENOSPC/EDQUOT/EIO is reported as
       # `activity gate infrastructure failure` instead of a performance verification failure.
@@ -1268,7 +1272,7 @@ jobs:
             --min-free-gb 5 \
             --quiet-timeout 600 --max-runnable 5 || precheck_rc=$?
           if [ "$precheck_rc" -eq 75 ]; then
-            echo 'Activity performance gate: **SKIPPED (not measured)** — runner remained busy after 600 seconds.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Activity performance gate: **SKIPPED (not measured)**: the mean runnable-task count stayed above 5 for 600 seconds; this is not a pass. See the host-state diagnostics artifact.' >> "$GITHUB_STEP_SUMMARY"
             echo 'busy=true' >> "$GITHUB_OUTPUT"
             exit 0
           fi
