@@ -469,6 +469,7 @@
       "fp16",
       "fp16+turbo3",
       "fp16+turbo4",
+      "fp8_e4m3",
       "int8",
       "turbo4",
       "turbo4-delegated"
