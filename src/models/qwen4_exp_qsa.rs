@@ -311,7 +311,44 @@ impl QsaIndexer {
         complete_counts: &MlxArray,
         topk: i32,
     ) -> UniquePtr<MlxArray> {
-        const CHUNK: i32 = 4096;
+        let shape = mlxcel_core::array_shape(query);
+        let (batch, heads, len, dim) = (shape[0], shape[1], shape[2], shape[3]);
+        let blocks = mlxcel_core::array_shape(pooled)[2];
+        let short = len <= 16;
+        if short || blocks <= Self::KEY_BLOCK {
+            return Self::select_rows(query, pooled, complete_counts, topk, Self::KEY_BLOCK, short);
+        }
+
+        // A 4096-wide matmul produces one score per *head*, not just per
+        // query. Tile independent query rows as well, leaving space for
+        // ReLU, masking and partition inputs/outputs. Finish each tile so
+        // only its integer ids (not floating-point scores) survive.
+        let rows = (len / heads / 4).max(1);
+        let key_step = (i64::from(len) * i64::from(Self::KEY_BLOCK)
+            / (4 * i64::from(heads) * i64::from(rows)))
+        .clamp(1, i64::from(Self::KEY_BLOCK)) as i32;
+        let mut selected = Vec::new();
+        for start in (0..len).step_by(rows as usize) {
+            let end = start.saturating_add(rows).min(len);
+            let q = mlxcel_core::slice(query, &[0, 0, start, 0], &[batch, heads, end, dim]);
+            let counts = mlxcel_core::slice(complete_counts, &[0, start, 0], &[1, end, 1]);
+            let ids = Self::select_rows(&q, pooled, &counts, topk, key_step, false);
+            mlxcel_core::eval(&ids);
+            selected.push(ids);
+        }
+        mlxcel_core::concatenate_many(&selected.iter().map(|ids| &**ids).collect::<Vec<_>>(), 1)
+    }
+
+    const KEY_BLOCK: i32 = 4096;
+
+    fn select_rows(
+        query: &MlxArray,
+        pooled: &MlxArray,
+        complete_counts: &MlxArray,
+        topk: i32,
+        key_step: i32,
+        short: bool,
+    ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(query);
         let (batch, seq_len, dim) = (shape[0], shape[2], shape[3]);
         let blocks = mlxcel_core::array_shape(pooled)[2];
@@ -327,10 +364,10 @@ impl QsaIndexer {
             mlxcel_core::divide_scalar(&scores, (dim as f32).sqrt())
         };
         // Decode and speculative verification have few enough rows for one matmul.
-        let short_scores = (seq_len <= 16).then(|| score(0, blocks));
+        let short_scores = short.then(|| score(0, blocks));
         let mut pages: Vec<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> = Vec::new();
-        for start in (0..blocks).step_by(CHUNK as usize) {
-            let end = start.saturating_add(CHUNK).min(blocks);
+        for start in (0..blocks).step_by(key_step as usize) {
+            let end = start.saturating_add(key_step).min(blocks);
             let scores = match &short_scores {
                 Some(scores) => mlxcel_core::slice(scores, &[0, 0, start], &[batch, seq_len, end]),
                 None => score(start, end),
@@ -345,8 +382,8 @@ impl QsaIndexer {
 
             let previous = std::mem::take(&mut pages);
             let mut previous = previous.into_iter();
-            for offset in (0..topk).step_by(CHUNK as usize) {
-                let capacity = CHUNK.min(topk - offset);
+            for offset in (0..topk).step_by(Self::KEY_BLOCK as usize) {
+                let capacity = Self::KEY_BLOCK.min(topk - offset);
                 if let Some((old_scores, old_ids)) = previous.next() {
                     scores = concatenate(&old_scores, &scores, -1);
                     ids = concatenate(&old_ids, &ids, -1);
@@ -365,7 +402,7 @@ impl QsaIndexer {
                     mlxcel_core::take_along_axis(&ids, &best, -1),
                 );
                 pages.push(retained);
-                if topk - offset <= CHUNK {
+                if topk - offset <= Self::KEY_BLOCK {
                     break;
                 }
                 let rest = mlxcel_core::slice(&order, &[0, 0, 0], &[batch, seq_len, cut]);

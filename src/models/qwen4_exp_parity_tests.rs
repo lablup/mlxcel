@@ -397,7 +397,7 @@ fn qsa_running_topk_matches_a_cpu_ranking_over_9000_blocks() {
         2, 6500, BLOCKS, 5, 4000, 4096, 4097, 7000, 8000, 8192, 8193, 512, 513, 100, 1, 6501, 8888,
     ];
     let complete = mlxcel_core::from_slice_i32(&counts, &[1, 17, 1]);
-    let query = mlxcel_core::ones(&[1, 1, 17, 1], dtype::FLOAT32);
+    let query = mlxcel_core::ones(&[1, 4, 17, 1], dtype::FLOAT32);
     for k in [512, 5000] {
         let selected = QsaIndexer::select_blocks(&query, &pooled, &complete, k);
         assert_eq!(mlxcel_core::array_shape(&selected), [1, 17, k]);
