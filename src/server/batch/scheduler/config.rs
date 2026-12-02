@@ -559,8 +559,25 @@ impl BatchScheduler {
     /// worker thread. Applied to the pool when it is lazily created; a failure
     /// (a pool that already has storage) is logged and ignored, because an
     /// unsized slab costs performance, not correctness.
-    pub fn with_paged_slab_blocks(mut self, slab_blocks: Option<usize>) -> Self {
-        if let Err(reason) = self.engine.pool_mut().set_paged_slab_blocks(slab_blocks) {
+    ///
+    /// Since issue #3664 the value is one entry per layer. A uniform vector
+    /// (every family without [`mlxcel_core::generate::LanguageModel::paged_layer_geometry`],
+    /// and the `MLXCEL_PAGED_SLAB_BLOCKS` override) installs exactly the
+    /// single slab size it did before; differing entries install per-layer
+    /// slabs, which also arms the pool's one-time planning-miss warning.
+    pub fn with_paged_slab_blocks(mut self, slab_blocks: Option<Vec<usize>>) -> Self {
+        let result = match slab_blocks.as_deref() {
+            None => self.engine.pool_mut().set_paged_slab_blocks(None),
+            Some([first, rest @ ..]) if rest.iter().all(|n| n == first) => {
+                self.engine.pool_mut().set_paged_slab_blocks(Some(*first))
+            }
+            Some([]) => Ok(()),
+            Some(_) => self
+                .engine
+                .pool_mut()
+                .set_paged_layer_slab_blocks(slab_blocks),
+        };
+        if let Err(reason) = result {
             tracing::warn!("could not install the paged KV slab size: {reason}");
         }
         self

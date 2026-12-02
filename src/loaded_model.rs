@@ -835,6 +835,10 @@ impl LanguageModel for LoadedModel {
         delegate_language_model!(self, supports_paged_sliding_state())
     }
 
+    fn paged_layer_geometry(&self) -> Option<Vec<mlxcel_core::cache::PagedLayerGeometry>> {
+        delegate_language_model!(self, paged_layer_geometry())
+    }
+
     fn make_layer_state(&self) -> Option<Vec<mlxcel_core::cache::LayerState>> {
         delegate_language_model!(self, make_layer_state())
     }

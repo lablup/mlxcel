@@ -158,6 +158,12 @@ rust::String gpu_architecture(int32_t index);
 // and falls back to this.
 size_t gpu_total_memory(int32_t index);
 
+// Live free device memory in bytes from `device_info()["free_memory"]`, read
+// fresh on every call (issue #3664), or 0 when the backend does not publish it
+// (Metal, CPU-only) or the read fails. On a unified-memory CUDA device (GB10)
+// the driver reports free system RAM here.
+size_t gpu_free_memory(int32_t index);
+
 // New stream pinned to GPU `index` (0-based). `index` must be in
 // `[0, gpu_device_count())`; the Rust wrapper validates this before
 // calling, so an out-of-range index here is undefined per MLX.

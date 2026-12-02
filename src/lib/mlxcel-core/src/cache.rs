@@ -121,6 +121,8 @@ pub mod paged_batch_decode;
 /// kernels (issue #898).
 pub mod paged_csr;
 mod paged_detach;
+/// Per-layer paged KV geometry for the startup memory plan (issue #3664).
+mod paged_geometry;
 #[cfg(test)]
 #[path = "cache/paged_pool_tests.rs"]
 mod paged_pool_tests;
@@ -174,6 +176,7 @@ pub use paged_batch_decode::{
 };
 pub use paged_csr::{PagedCsrView, build_paged_csr_view};
 pub use paged_detach::DetachedPagedCacheSet;
+pub use paged_geometry::{PagedLayerGeometry, PagedLayerKind, paged_layer_bytes_per_token};
 pub use paged_sliding::PagedSlidingKVCache;
 pub use ring::RingSlidingKVCache;
 pub use snapshot_parts::{
@@ -6901,6 +6904,10 @@ pub struct CachePool {
     /// behaviour. The scheduler sets it when decode storage is paged, so the
     /// fused decode kernels can serve a layer whose rows all live in one slab.
     paged_slab_blocks: Option<usize>,
+    /// Per-layer slab sizes from the startup memory plan (issue #3664). Wins
+    /// over [`Self::paged_slab_blocks`] when set; applied at pool creation the
+    /// same way.
+    paged_layer_slab_blocks: Option<Vec<usize>>,
     /// Full-size sliding-window retention (`--swa-full`, issue #3257)
     /// remembered across lazy pool creation.
     swa_full: bool,
@@ -6917,6 +6924,7 @@ impl CachePool {
             detached: HashMap::new(),
             paged_block_budget: None,
             paged_slab_blocks: None,
+            paged_layer_slab_blocks: None,
             swa_full: false,
         }
     }
@@ -7544,6 +7552,28 @@ impl CachePool {
         self.paged_slab_blocks
     }
 
+    /// Set each layer's paged slab size from the startup memory plan (issue
+    /// #3664). Stored like [`Self::set_paged_slab_blocks`] and applied when
+    /// the pool is born; on a live pool it is forwarded to
+    /// [`PagedBlockPool::set_layer_slab_blocks`], which rejects it once storage
+    /// exists. `None` falls back to the uniform value.
+    pub fn set_paged_layer_slab_blocks(
+        &mut self,
+        per_layer: Option<Vec<usize>>,
+    ) -> Result<(), String> {
+        let result = match (self.paged_pool.as_ref(), per_layer.as_deref()) {
+            (Some(pool), Some(blocks)) => pool.borrow_mut().set_layer_slab_blocks(blocks),
+            _ => Ok(()),
+        };
+        self.paged_layer_slab_blocks = per_layer;
+        result
+    }
+
+    /// The planned per-layer slab sizes, if a plan installed them.
+    pub fn paged_layer_slab_blocks(&self) -> Option<&[usize]> {
+        self.paged_layer_slab_blocks.as_deref()
+    }
+
     /// Blocks still **acquirable** before the paged budget is hit, counted
     /// per layer (see [`PagedBlockPool::free_block_budget`]), or `None` when
     /// unbounded / no paged pool. `Some(0)`
@@ -8042,6 +8072,13 @@ impl CachePool {
         // write, which is exactly here: the pool has no storage yet.
         if let Some(slab_blocks) = self.paged_slab_blocks {
             pool.set_slab_blocks(slab_blocks)?;
+        }
+        // Per-layer sizes from the startup memory plan (issue #3664) win over
+        // the uniform value when their length matches this layout.
+        if let Some(per_layer) = self.paged_layer_slab_blocks.as_deref()
+            && per_layer.len() == layout.num_layers
+        {
+            pool.set_layer_slab_blocks(per_layer)?;
         }
         pool.set_swa_full(self.swa_full);
         self.paged_pool = Some(Rc::new(RefCell::new(pool)));

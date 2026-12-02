@@ -5,7 +5,7 @@
 # Configuration
 # ============================================================================
 
-CARGO ?= cargo
+CARGO := cargo
 
 # Cargo parallelism for the ROCm targets below, as a whole flag so that
 # `ROCM_JOBS=` disables the cap.
@@ -25,6 +25,10 @@ CARGO ?= cargo
 # co-tenants really were the constraint. `verify-rocm-smoke` reports available
 # memory before it starts for that reason.
 ROCM_JOBS ?= -j 6
+# Command prefix for the release builds. It must not be named RUSTFLAGS: make
+# exports a variable that shadows an environment variable, so every recipe
+# would see RUSTFLAGS='RUSTFLAGS="-C target-cpu=native"' and a caller's own
+# RUSTFLAGS (CI's -D warnings) would be lost (#3682).
 NATIVE_RUSTFLAGS := RUSTFLAGS="-C target-cpu=native"
 WEBUI_CONTRACT_PY ?= python3
 WEBUI_BUNDLE_PY ?= python3
@@ -772,10 +776,6 @@ pre-commit: fmt clippy test ## Pre-commit checks
 # mlxcel-core that other crates inherit lints from.
 # ----------------------------------------------------------------------------
 
-.PHONY: verify-makefile-env
-verify-makefile-env: ## Check that make preserves Cargo flag environment variables
-	bash scripts/ci/makefile_env_passthrough_test.sh
-
 .PHONY: verify-fmt
 verify-fmt: ## CI-faithful: cargo fmt --all -- --check
 	@echo "$(CYAN)[verify] fmt check...$(RESET)"
@@ -834,6 +834,11 @@ verify-test-rocm: ## ROCm gate (experimental): cargo test --workspace --profile 
 verify-clippy-rocm: ## ROCm lint: clippy --workspace --all-targets --features rocm -- -D warnings
 	@echo "$(CYAN)[verify] clippy (workspace, all targets, features=rocm)...$(RESET)"
 	$(CARGO) clippy --workspace --all-targets $(ROCM_JOBS) --features rocm -- -D warnings
+
+.PHONY: verify-makefile-env
+verify-makefile-env: ## Assert RUSTFLAGS and RUSTDOCFLAGS reach recipes unchanged (#3682)
+	@echo "$(CYAN)[verify] Makefile environment passthrough...$(RESET)"
+	@bash scripts/ci/makefile_env_passthrough_test.sh
 
 .PHONY: verify-clippy-xla verify-clippy-xla-iree
 verify-clippy-xla: ## Lint the standalone OpenXLA backend
@@ -1169,7 +1174,7 @@ bump-version: ## Release: set every version-tracking crate and the Helm chart to
 	@python3 scripts/ci/gen_reports_index.py
 
 .PHONY: verify
-verify: verify-makefile-env verify-versions verify-kernel-dtype-keys verify-used-by verify-env-var-docs verify-kernel-port-dispatch verify-llama-compat verify-rocm-overlay verify-cuda-runtime-dir verify-python-tooling verify-fmt verify-clippy verify-test ## Run the full CI-faithful gate locally (recommended before push)
+verify: verify-versions verify-makefile-env verify-kernel-dtype-keys verify-used-by verify-env-var-docs verify-kernel-port-dispatch verify-llama-compat verify-rocm-overlay verify-cuda-runtime-dir verify-python-tooling verify-fmt verify-clippy verify-test ## Run the full CI-faithful gate locally (recommended before push)
 	@echo "$(GREEN)[verify] OK: matches the nightly-verify GitHub Actions job$(RESET)"
 
 .PHONY: verify-clean

@@ -115,7 +115,6 @@ jobs:
       rust: ${{ steps.filter.outputs.rust }}
       deps: ${{ steps.filter.outputs.deps }}
       mlx_pin: ${{ steps.filter.outputs.mlx_pin }}
-      makefile_env: ${{ steps.filter.outputs.makefile_env }}
       xla_link: ${{ steps.filter.outputs.xla_link }}
       cuda_arch: ${{ steps.filter.outputs.cuda_arch }}
       rocm: ${{ steps.filter.outputs.rocm }}
@@ -148,9 +147,6 @@ jobs:
           # reduces to `some` (lablup/mlxcel#1992).
           predicate-quantifier: 'some-with-excludes'
           filters: |
-            makefile_env:
-              - 'Makefile'
-              - 'scripts/ci/makefile_env_passthrough_test.sh'
             # Every path whose change can move a Rust build, a lint or a
             # formatting result. `rust-toolchain.toml` belongs here because a
             # pin bump changes rustc, rustfmt and clippy together: without it a
@@ -652,6 +648,10 @@ jobs:
         run: python3 scripts/ci/check_native_env_writes.py
       - name: Check the native env guard rejects a direct write
         run: python3 -m unittest tests/test_check_native_env_writes.py -v
+      # A Makefile variable named like a cargo or rustc environment variable is
+      # exported over the caller's value into every recipe (#3682).
+      - name: Check RUSTFLAGS and RUSTDOCFLAGS pass through make unchanged
+        run: bash scripts/ci/makefile_env_passthrough_test.sh
 
   kernel-port-dispatch:
     name: kernel port dispatch
@@ -1472,7 +1472,7 @@ jobs:
       github.repository == 'lablup/mlxcel'
       && (github.event_name != 'pull_request'
           || github.event.pull_request.head.repo.full_name == github.repository)
-      && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.makefile_env == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+      && (needs.changes.outputs.rust == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     runs-on: GB10
     permissions:
       contents: read
@@ -1504,9 +1504,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check Makefile environment passthrough
-        run: make verify-makefile-env
-
       - name: Use a persistent target directory
         run: |
           # Separate from the release job's directory so a CI check cannot
@@ -1531,6 +1528,9 @@ jobs:
 
       - name: Compile the diagnostics XLA feature set
         run: cargo check --no-default-features --features xla-diagnostics --all-targets
+
+      - name: Check the job's RUSTFLAGS reaches make recipes
+        run: make verify-makefile-env
 
       - name: Lint the standalone XLA backend
         run: make verify-clippy-xla
