@@ -350,3 +350,105 @@ fn nemotron_vlm_native_batch_delegation() {
         crate::models::pooled_model::Pooled::new(tiny_wrapper())
     });
 }
+
+// ---------------------------------------------------------------------------
+// Mixed token-count image concatenation
+// ---------------------------------------------------------------------------
+
+const VISION_EMBED_DIM: usize = 32;
+
+/// Wrapper whose projector input matches the pixel-shuffled vision features
+/// (`EMBED_DIM * downsample_factor^2`), so `extract_image_features` can run.
+fn feature_wrapper() -> super::NemotronHNanoOmniVlModel {
+    use crate::vision::encoders::nemotron_h_nano_omni::NemotronHNanoOmniVisionModel;
+    use crate::vision::encoders::nemotron_h_nano_omni::tests::{
+        build_synthetic_weights, small_config,
+    };
+    use crate::vision::processors::nemotron_h_nano_omni::NemotronHNanoOmniImageProcessor;
+
+    let vision_config = small_config();
+    let vision_weights = build_synthetic_weights("vision_model.radio_model", &vision_config);
+    let vision_tower = NemotronHNanoOmniVisionModel::from_weights(
+        &vision_weights,
+        "vision_model.radio_model",
+        &vision_config,
+        64,
+        4,
+    )
+    .expect("synthetic vision tower must load");
+
+    // 2x2 pixel shuffle turns a 32-wide feature into 128 channels.
+    let projector_in = VISION_EMBED_DIM * 4;
+    let mut projector_weights = WeightMap::new();
+    projector_weights.insert(
+        "mlp1.layers.0.weight".to_string(),
+        mlxcel_core::ones(&[projector_in as i32], mlxcel_core::dtype::FLOAT32),
+    );
+    projector_weights.insert(
+        "mlp1.layers.1.weight".to_string(),
+        ramp(&[PROJ_HIDDEN as i32, projector_in as i32], 1e-3),
+    );
+    projector_weights.insert(
+        "mlp1.layers.3.weight".to_string(),
+        ramp(&[TEXT_HIDDEN as i32, PROJ_HIDDEN as i32], 1e-3),
+    );
+    let projector = NemotronHNanoOmniProjector::from_weights(&projector_weights, "mlp1", 64, 4)
+        .expect("build projector");
+
+    let config = NemotronHNanoOmniVlConfig {
+        vit_hidden_size: VISION_EMBED_DIM,
+        projector_hidden_size: PROJ_HIDDEN,
+        text_hidden_size: TINY_HIDDEN as usize,
+        downsample_ratio: 0.5,
+        ps_version: "v1".to_string(),
+        img_context_token_id: 3,
+        image_start_token_id: 0,
+        image_end_token_id: 0,
+        sound_context_token_id: None,
+        sound_start_token_id: 0,
+        sound_end_token_id: 0,
+        eos_token_ids: vec![1],
+    };
+    super::NemotronHNanoOmniVlModel::new(
+        tiny_attention_text_model(),
+        vision_tower,
+        projector,
+        NemotronHNanoOmniImageProcessor::new(Default::default()),
+        config,
+    )
+}
+
+fn image_input(height: i32, width: i32) -> super::NemotronHNanoOmniImageInput {
+    use crate::vision::processors::nemotron_h_nano_omni::NemotronHNanoOmniImageInput;
+    let patch_h = height / 16;
+    let patch_w = width / 16;
+    let num_tokens = (patch_h * patch_w) / 4;
+    NemotronHNanoOmniImageInput {
+        pixel_values: mlxcel_core::ones(&[1, 3, height, width], mlxcel_core::dtype::FLOAT32),
+        patch_grid: (patch_h as usize, patch_w as usize),
+        num_tokens: num_tokens as usize,
+    }
+}
+
+/// Two images that yield different token counts (256 and 512 tokens) must
+/// concatenate on the row axis. Before the fix the per-image `[1, n_i, H]`
+/// results were concatenated on axis 0, which is a shape error when the `n_i`
+/// differ.
+#[test]
+fn two_images_with_different_token_counts_concatenate() {
+    let model = feature_wrapper();
+    let first = image_input(512, 512);
+    let second = image_input(512, 1024);
+    let expected_rows = first.num_tokens + second.num_tokens;
+    assert_eq!(first.num_tokens, 256);
+    assert_eq!(second.num_tokens, 512);
+
+    let features = model
+        .extract_image_features(&[first, second])
+        .expect("two images must produce features");
+    assert_eq!(
+        mlxcel_core::array_shape(&features),
+        vec![1, expected_rows as i32, TEXT_HIDDEN as i32],
+        "features must hold n_1 + n_2 rows"
+    );
+}

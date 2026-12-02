@@ -302,6 +302,29 @@ fn nemotron_voicechat_model_type_is_detected() {
 }
 
 #[test]
+fn nemotron_h_omni_routes_to_the_omni_vlm() {
+    // Nemotron 3.5 Super VL declares `nemotron_h_omni` at the top level and
+    // nests the Nemotron-H decoder under `llm_config`. Both Nano Omni and
+    // Super VL load through the same Omni VLM path.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        json!({
+            "model_type": "nemotron_h_omni",
+            "architectures": ["NemotronH_Omni_Reasoning_V3"],
+            "llm_config": {"model_type": "nemotron_h"},
+            "vision_config": {"model_type": "radio_v2_5_h"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        super::detection::get_model_type(dir.path()).unwrap(),
+        ModelType::NemotronHNanoOmniVLM
+    );
+}
+
+#[test]
 fn florence2_model_type_is_detected() {
     // Florence-2 declares `model_type: "florence2"` at the top level. The
     // real checkpoint's `vision_config.model_type` is an empty string, so
