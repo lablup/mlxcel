@@ -612,12 +612,12 @@ std::unique_ptr<MlxArray> step_inputs_stage(
     mlx::core::Dtype dtype,
     rust::Slice<const int32_t> shape) {
     mlx::core::Shape sh(shape.begin(), shape.end());
-    mlx::core::array out(0.0f);
-    if (!mlxcel::step_inputs::stage(
-            s.state, data, bytes, 0, tail, dtype, sh, &out)) {
+    auto out =
+        mlxcel::step_inputs::stage(s.state, data, bytes, 0, tail, dtype, sh);
+    if (!out) {
         return nullptr;
     }
-    return std::make_unique<MlxArray>(std::move(out));
+    return std::make_unique<MlxArray>(std::move(*out));
 }
 } // namespace
 

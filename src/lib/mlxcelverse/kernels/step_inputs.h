@@ -49,6 +49,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace mlxcel::step_inputs {
 
@@ -80,16 +81,15 @@ void begin_step(State& state);
 // Stage `bytes` of host data as an array of `dtype` and `shape` (their product
 // times the item size must equal `bytes`). `reserve_bytes`, when larger than
 // `bytes`, is the space kept for it, so a caller can pin the offsets of what
-// follows. Returns false, staging nothing, when the region has no room.
-bool stage(
+// follows. Returns nothing, staging nothing, when the region has no room.
+std::optional<mlx::core::array> stage(
     const std::shared_ptr<State>& state,
     const void* data,
     size_t bytes,
     size_t reserve_bytes,
     bool tail,
     mlx::core::Dtype dtype,
-    const mlx::core::Shape& shape,
-    mlx::core::array* out);
+    const mlx::core::Shape& shape);
 
 Stats stats(const State& state);
 

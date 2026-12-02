@@ -333,29 +333,44 @@ void begin_step(State& st) {
   st.stats_.steps++;
 }
 
-bool stage(
+std::optional<mx::array> stage(
     const std::shared_ptr<State>& state,
     const void* data,
     size_t bytes,
     size_t reserve_bytes,
     bool tail,
     mx::Dtype dtype,
-    const mx::Shape& shape,
-    mx::array* out) {
+    const mx::Shape& shape) {
   State& st = *state;
+  // Every dimension is checked before it is multiplied, so a negative
+  // dimension cannot wrap the product back to `bytes`.
   size_t elems = 1;
   for (auto d : shape) {
+    if (d < 0) {
+      throw std::invalid_argument("[step_inputs] negative dimension");
+    }
     elems *= static_cast<size_t>(d);
+    if (elems > st.capacity_) {
+      break;
+    }
+  }
+  if (elems > st.capacity_) {
+    // More elements than the buffer has bytes: it cannot fit.
+    st.stats_.rejected++;
+    return std::nullopt;
   }
   if (bytes == 0 || elems * mx::size_of(dtype) != bytes) {
     throw std::invalid_argument(
         "[step_inputs] the staged bytes do not match the shape and dtype");
   }
-  const size_t need = align_up(std::max(bytes, reserve_bytes), kAlign);
-  if (need > st.tail_ - st.head_) {
+  // Compared before rounding so a huge reservation cannot wrap `need`.
+  const size_t want = std::max(bytes, reserve_bytes);
+  if (want > st.tail_ - st.head_ ||
+      align_up(want, kAlign) > st.tail_ - st.head_) {
     st.stats_.rejected++;
-    return false;
+    return std::nullopt;
   }
+  const size_t need = align_up(want, kAlign);
   auto stream = mx::default_stream(mx::default_device());
   // Open a generation when the step has none, or when the open one has
   // already been uploaded (something evaluated part of the step early).
@@ -380,12 +395,11 @@ bool stage(
       static_cast<uint8_t*>(st.staging_[st.slot_]) + offset, data, bytes);
   st.views_created_++;
   st.stats_.staged_arrays++;
-  *out = mx::array(
+  return mx::array(
       shape,
       dtype,
       std::make_shared<View>(stream, state, st.epoch_, offset, shape),
       {*st.upload_node_});
-  return true;
 }
 
 Stats stats(const State& st) {
@@ -414,16 +428,15 @@ std::shared_ptr<State> create(size_t) {
 
 void begin_step(State&) {}
 
-bool stage(
+std::optional<mx::array> stage(
     const std::shared_ptr<State>&,
     const void*,
     size_t,
     size_t,
     bool,
     mx::Dtype,
-    const mx::Shape&,
-    mx::array*) {
-  return false;
+    const mx::Shape&) {
+  return std::nullopt;
 }
 
 Stats stats(const State&) {

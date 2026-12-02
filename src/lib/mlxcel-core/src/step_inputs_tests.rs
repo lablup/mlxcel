@@ -242,6 +242,26 @@ fn a_step_that_overflows_the_buffer_falls_back_to_host_arrays() {
     assert_eq!(host_i32(&first), big);
 }
 
+/// A shape whose negative dimensions multiply back to the byte count is an
+/// error, not an array, and a shape with more elements than the buffer has
+/// bytes is a plain rejection; neither stages anything.
+#[test]
+fn staging_rejects_negative_and_oversized_shapes() {
+    let Some(buffers) = buffers(MIN_CAPACITY_BYTES) else {
+        return;
+    };
+    let _scope = buffers.begin_step().unwrap();
+    let values = [1, 2, 3, 4];
+    assert!(ffi::step_inputs_stage_i32(&buffers.inner, &values, &[-1, -4], false).is_err());
+    let huge = i32::MAX;
+    let oversized = ffi::step_inputs_stage_i32(&buffers.inner, &values, &[huge, huge], false)
+        .expect("an oversized shape is a rejection");
+    assert!(oversized.is_null());
+    let stats = buffers.stats();
+    assert_eq!(stats.staged_arrays, 0);
+    assert_eq!(stats.rejected, 1);
+}
+
 /// Part of a step evaluated before the rest of it is staged: the arrays
 /// staged afterwards ride a second upload and both halves read their values.
 #[test]

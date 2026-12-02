@@ -187,11 +187,20 @@ impl BatchScheduler {
     /// A pad row holds its slot only until a request wants it
     /// (`allocate_sequence_state` closes the pad rows and retries).
     fn open_decode_pad_row(&mut self, seq_ids: &[SequenceId]) -> Option<SequenceId> {
+        // The real rows' need and the headroom do not depend on the pad row:
+        // with no block left beyond them, skip the open and close a pad row
+        // would cost on every tick a busy pool runs (a pad row needs at least
+        // one block).
+        let reserved = decode_block_need(self, seq_ids, 2) + self.paged_admission_headroom();
+        if self
+            .available_paged_blocks()
+            .is_some_and(|free| free <= reserved)
+        {
+            return None;
+        }
         let id = self.open_sequence_state().ok()?;
         let fits = self.row_is_pooled(id) && {
-            let need = decode_block_need(self, &[id], 2)
-                + decode_block_need(self, seq_ids, 2)
-                + self.paged_admission_headroom();
+            let need = decode_block_need(self, &[id], 2) + reserved;
             self.available_paged_blocks()
                 .is_none_or(|free| free >= need)
         };
