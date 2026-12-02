@@ -115,6 +115,7 @@ fn load(dir: &Path) -> (PackedLinears, WeightMap) {
 
 #[test]
 fn listed_modules_load_as_2_bit_group_128_and_the_rest_dense() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tmp = tempfile::tempdir().unwrap();
     packed_dir(tmp.path(), &tensors(true, false), quant(PACKED_FORMAT, 2));
     let (source, raw) = load(tmp.path());

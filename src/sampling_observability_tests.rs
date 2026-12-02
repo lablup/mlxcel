@@ -120,6 +120,7 @@ fn reset_counters() {
 /// sampling calls (Acceptance Criteria §1).
 #[test]
 fn metric_not_incremented_when_bias_empty() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = counter_lock();
     reset_counters();
 
@@ -151,6 +152,7 @@ fn metric_not_incremented_when_bias_empty() {
 /// (Acceptance Criteria §2).
 #[test]
 fn metric_incremented_when_bias_applied() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = counter_lock();
     reset_counters();
 
@@ -188,6 +190,7 @@ fn metric_incremented_when_bias_applied() {
 /// Negative case: logits[2] = 5.0 (highest), bias[0] = -inf (not top-1) → not suppressed.
 #[test]
 fn tokens_suppressed_metric_increments_only_on_neg_inf_top1() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = counter_lock();
     reset_counters();
 
@@ -239,6 +242,7 @@ fn tokens_suppressed_metric_increments_only_on_neg_inf_top1() {
 /// suppression increments only the total counter.
 #[test]
 fn byte_fragment_suppression_counter_tracks_opt_in_entries() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = counter_lock();
     reset_counters();
 

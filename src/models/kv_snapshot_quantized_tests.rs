@@ -118,6 +118,7 @@ fn tensor_names(snapshot: &ModelStateSnapshot) -> Vec<String> {
 /// the tokens were chunked.
 #[test]
 fn the_fixture_depends_on_the_position_and_not_on_the_chunking() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let long = keys(0, 9);
     assert_same_bytes(
         &mlxcel_core::slice(&long, &[0, 0, 4, 0], &[1, QH, 9, QD]),
@@ -144,6 +145,7 @@ fn the_fixture_depends_on_the_position_and_not_on_the_chunking() {
 /// is long enough to cross the next turbo block.
 #[test]
 fn a_restored_quantized_cache_decodes_like_the_uninterrupted_one() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in STANDARD_MODES {
         for prefill in [1, 31, 32, 37, 255, 256, 257] {
             let mut source = KVCache::new_with_mode(mode);
@@ -173,6 +175,7 @@ fn a_restored_quantized_cache_decodes_like_the_uninterrupted_one() {
 /// built by two prefill chunks, since each takes a different growth path.
 #[test]
 fn a_restored_quantized_cache_matches_whatever_built_the_source() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in STANDARD_MODES {
         let mut stepped = KVCache::new_with_mode(mode);
         for t in 0..40 {
@@ -205,6 +208,7 @@ fn a_restored_quantized_cache_matches_whatever_built_the_source() {
 /// what the scheduler runs for the new suffix of a prompt) agrees too.
 #[test]
 fn a_restored_quantized_cache_takes_a_prefill_suffix() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in STANDARD_MODES {
         for (prefill, suffix) in [(37, 19), (256, 1), (256, 300), (1, 255)] {
             let mut source = KVCache::new_with_mode(mode);
@@ -228,6 +232,7 @@ fn a_restored_quantized_cache_takes_a_prefill_suffix() {
 /// was taken from and with every cache restored from it.
 #[test]
 fn a_quantized_snapshot_survives_appends_to_the_caches_that_share_it() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in STANDARD_MODES {
         let mut source = KVCache::new_with_mode(mode);
         let _ = source.update_and_fetch(keys(0, 37), values(0, 37));
@@ -263,6 +268,7 @@ fn a_quantized_snapshot_survives_appends_to_the_caches_that_share_it() {
 /// ordinary cut, from snapshots on both sides of a buffer growth step.
 #[test]
 fn a_truncated_quantized_restore_matches_a_cold_fill_of_the_prefix() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in STANDARD_MODES {
         for (stored, target) in [
             (37, 37),
@@ -332,6 +338,7 @@ fn quantized_truncation_is_refused_past_the_stored_length() {
 /// fresh one.
 #[test]
 fn a_quantized_restore_truncated_to_zero_fills_like_a_fresh_cache() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in STANDARD_MODES {
         let mut source = KVCache::new_with_mode(mode);
         let _ = source.update_and_fetch(keys(0, 37), values(0, 37));
@@ -352,6 +359,7 @@ fn a_quantized_restore_truncated_to_zero_fills_like_a_fresh_cache() {
 /// window start across the round trip.
 #[test]
 fn an_int8_cache_with_a_trimmed_front_restores_its_live_window() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut source = KVCache::new_with_mode(KVCacheMode::Int8);
     let _ = source.update_and_fetch(keys(0, 40), values(0, 40));
     assert_eq!(source.trim_front(10), 10);
@@ -626,6 +634,7 @@ fn an_fp16_snapshot_stores_the_same_names_as_before() {
 /// window, and past it (wrapped), by decode steps.
 #[test]
 fn a_labelled_fp16_ring_round_trips_before_at_and_after_the_wrap() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for label in FP16_RING_LABELS {
         for filled in [1, 40, WINDOW - 1, WINDOW, WINDOW + 1, 100, 3 * WINDOW] {
             let mut source = RotatingKVCache::new_with_mode(WINDOW, label);
@@ -655,6 +664,7 @@ fn a_labelled_fp16_ring_round_trips_before_at_and_after_the_wrap() {
 /// snapshots differ in the `mode` scalar and in nothing else.
 #[test]
 fn a_labelled_fp16_ring_stores_what_an_fp16_ring_stores() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for label in FP16_RING_LABELS {
         for filled in [40, 100] {
             let mut plain = RotatingKVCache::new(WINDOW);
@@ -695,6 +705,7 @@ fn a_labelled_fp16_ring_stores_what_an_fp16_ring_stores() {
 /// for one step; the snapshot taken there restores under a label too.
 #[test]
 fn a_labelled_fp16_ring_round_trips_after_an_over_window_prefill() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for label in FP16_RING_LABELS {
         let prefill = WINDOW + 20;
         let mut source = RotatingKVCache::new_with_mode(WINDOW, label);
@@ -714,6 +725,7 @@ fn a_labelled_fp16_ring_round_trips_after_an_over_window_prefill() {
 /// unwrapped, refused once it has wrapped.
 #[test]
 fn a_labelled_fp16_ring_truncates_only_while_unwrapped() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for label in FP16_RING_LABELS {
         let mut unwrapped = RotatingKVCache::new_with_mode(WINDOW, label);
         for t in 0..40 {
@@ -809,6 +821,7 @@ fn a_ring_snapshot_is_refused_by_a_ring_of_another_label() {
 /// agrees with the source step by step across the next wrap.
 #[test]
 fn a_turbo4_asym_ring_round_trips_before_at_and_after_the_wrap() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for filled in [
         1,
         31,
@@ -844,6 +857,7 @@ fn a_turbo4_asym_ring_round_trips_before_at_and_after_the_wrap() {
 /// exactly, and one longer than the window.
 #[test]
 fn a_turbo4_asym_ring_round_trips_after_a_prefill() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for prefill in [20, WINDOW, WINDOW + 20] {
         let mut source = RotatingKVCache::new_with_mode(WINDOW, KVCacheMode::Turbo4Asym);
         let _ = source.update_and_fetch(keys(0, prefill), values(0, prefill));
@@ -886,6 +900,7 @@ fn a_turbo4_asym_ring_round_trips_after_a_prefill() {
 /// wrapped one is refused, as for FP16.
 #[test]
 fn a_turbo4_asym_ring_truncates_only_while_unwrapped() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut unwrapped = RotatingKVCache::new_with_mode(WINDOW, KVCacheMode::Turbo4Asym);
     for t in 0..40 {
         let _ = unwrapped.update_and_fetch(keys(t, 1), values(t, 1));

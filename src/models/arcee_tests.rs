@@ -84,6 +84,7 @@ fn afm_4_5b_config_translates_to_llama3_args() {
 
 #[test]
 fn afm_4_5b_yarn_matches_transformers_attention_factor() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // transformers: mscale set, mscale_all_dim absent -> get_mscale(20) =
     // 0.1 * ln(20) + 1 = 1.29957; the shared path must apply the same.
     let config = parse(&afm_4_5b()).unwrap();
@@ -253,6 +254,7 @@ fn put(w: &mut WeightMap, key: &str, shape: &[i32], seed: f32) {
 
 #[test]
 fn mlp_is_gate_free_squared_relu() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // up: [3, 2], down: [2, 3]. x = [1, -2].
     let mut w = WeightMap::new();
     let up = [1.0f32, 0.5, -1.0, 0.25, 2.0, 1.0];

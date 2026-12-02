@@ -279,6 +279,7 @@ fn as_f32_vec(arr: &mlxcel_core::MlxArray) -> Vec<f32> {
 /// dtype must also be byte-identical.
 #[test]
 fn fused_xielu_kernel_matches_graph_every_dtype() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let backend = gpu_backend_kind();
     if matches!(backend, GpuBackendKind::Metal | GpuBackendKind::Rocm) {
         assert!(

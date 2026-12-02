@@ -50,6 +50,7 @@ fn preprocess_batches_along_the_leading_axis() {
 /// differ per channel, so a swapped mean/std pair or an RGB/BGR mix-up shows.
 #[test]
 fn normalization_uses_clip_mean_and_std_per_channel() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let processor = GotOcrImageProcessor::default();
     for (rgb, scaled) in [([0u8, 0, 0], 0.0f32), ([255, 255, 255], 1.0)] {
         let pixels = processor.preprocess(&[solid(8, 8, rgb)]);
@@ -89,6 +90,7 @@ fn clip_constants_match_the_reference_defaults() {
 /// whole canvas, so no background band survives at the edges.
 #[test]
 fn resize_stretches_instead_of_padding() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut image = RgbImage::from_pixel(200, 50, Rgb([255, 0, 0]));
     // A distinct bottom row would land inside the canvas under a stretch and at
     // the very edge under letterboxing with a grey/black band beyond it.

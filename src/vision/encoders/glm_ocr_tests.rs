@@ -66,6 +66,7 @@ fn assert_close(a: &MlxArray, b: &MlxArray) {
 
 #[test]
 fn patch_embed_both_conv_layouts_yield_identical_weight() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Canonical flatten order for the linear: (out, kT, in, kH, kW).
     let (out, kt, inc, kh, kw) = (2i32, 2i32, 3i32, 2i32, 2i32);
     let n = (out * kt * inc * kh * kw) as usize;
@@ -95,6 +96,7 @@ fn patch_embed_both_conv_layouts_yield_identical_weight() {
 
 #[test]
 fn downsample_both_conv_layouts_yield_identical_weight() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Canonical flatten order: (out, kH, kW, in) with in == hidden_size.
     let (out, kh, kw, hidden) = (2i32, 2i32, 2i32, 3i32);
     let n = (out * kh * kw * hidden) as usize;

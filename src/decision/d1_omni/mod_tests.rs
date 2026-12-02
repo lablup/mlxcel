@@ -204,6 +204,7 @@ fn a_misshaped_quantized_head_tensor_fails_at_load() {
 /// `[out, in]` weight, with the scales and biases dropped.
 #[test]
 fn a_quantized_head_tensor_dequantizes_to_its_dense_weight() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dense: Vec<f32> = (0..8 * 64).map(|i| (i % 7) as f32 * 0.25 - 0.5).collect();
     let dense = mlxcel_core::from_slice_f32(&dense, &[8, 64]);
     let packed = mlxcel_core::quantize_weights(&dense, 64, 8);

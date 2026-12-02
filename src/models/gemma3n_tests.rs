@@ -262,6 +262,7 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 /// 6.7e-2 without it.
 #[test]
 fn kv_shared_layers_ignore_chunking() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let whole = last_logits(&model, &[12]);
     assert_eq!(whole.len(), VOCAB as usize);
@@ -402,6 +403,7 @@ fn the_text_only_prefix_follows_the_embedding_table() {
 /// found: language_model.model.embed_tokens.weight".
 #[test]
 fn a_text_only_checkpoint_loads_from_a_directory_in_each_layout() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `load_text_weights` reads the process-global surgery pipeline slot.
     #[cfg(feature = "surgery")]
     let _env_guard = crate::test_support::env_lock::env_lock();

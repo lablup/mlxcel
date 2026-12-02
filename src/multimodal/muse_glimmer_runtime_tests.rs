@@ -37,6 +37,7 @@ fn to_vec_f32(a: &mlxcel_core::MlxArray) -> Vec<f32> {
 
 #[test]
 fn muse_glimmer_one_image_scatter_matches_patch_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prompt = vec![
         10,
         DEFAULT_IMAGE_START_TOKEN_ID,
@@ -75,6 +76,7 @@ fn muse_glimmer_one_image_scatter_matches_patch_order() {
 
 #[test]
 fn muse_glimmer_two_image_scatter_preserves_image_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prompt = vec![
         DEFAULT_IMAGE_START_TOKEN_ID,
         DEFAULT_IMAGE_TOKEN_ID,
@@ -179,6 +181,7 @@ fn muse_glimmer_scatter_rejects_non_divisible_grid() {
 
 #[test]
 fn muse_glimmer_differing_length_requests_do_not_share_scatter_state() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let short_prompt = vec![
         DEFAULT_IMAGE_START_TOKEN_ID,
         DEFAULT_IMAGE_TOKEN_ID,

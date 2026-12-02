@@ -17,6 +17,7 @@ use mx::utils::array_to_vec_f32;
 
 #[test]
 fn reference_shuffle_and_positions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // mlx-vlm granite_docling/vision.py, coarse 4x4 patches -> 2x2 tokens.
     let sequence: Vec<_> = (0..16).map(|i| i as f32).collect();
     let x = mx::from_slice_f32(&sequence, &[1, 16, 1]);
@@ -130,6 +131,7 @@ fn weights(quantize: bool) -> WeightMap {
 
 #[test]
 fn dense_and_packed_towers_agree_for_multiple_tiles() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let cfg = config();
     let pixels: Vec<_> = (0..384).map(|i| (i as f32 * 0.175).sin()).collect();
     let pixels = mx::from_slice_f32(&pixels, &[2, 8, 8, 3]);

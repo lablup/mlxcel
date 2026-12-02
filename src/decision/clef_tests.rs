@@ -309,6 +309,7 @@ fn answers_keep_request_order() {
 
 #[test]
 fn head_sanitize_splits_pytorch_in_proj_and_renames_sequential_indices() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut raw = mlxcel_core::weights::WeightMap::new();
     let packed: Vec<f32> = (0..12).map(|v| v as f32).collect();
     raw.insert(

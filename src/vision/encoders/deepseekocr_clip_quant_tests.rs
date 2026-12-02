@@ -107,6 +107,7 @@ fn dense_values(shape: &[i32], phase: f32) -> UniquePtr<MlxArray> {
 
 #[test]
 fn quantized_class_and_position_tables_match_explicit_dequantized_clip() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prefix = "vision_model";
     let class_key = format!("{prefix}.embeddings.class_embedding");
     let position_key = format!("{prefix}.embeddings.position_embedding.weight");
@@ -205,6 +206,7 @@ fn activation_probe_layer(dim: i32) -> ClipLayer {
 /// GELU gives 0.84134.
 #[test]
 fn clip_mlp_activation_is_quick_gelu() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dim = 64;
     let layer = activation_probe_layer(dim);
     let x = mlxcel_core::zeros(&[1, 2, dim], mlxcel_core::dtype::FLOAT32);
@@ -257,6 +259,7 @@ fn position_probe_encoder(values: &MlxArray) -> ClipEncoder {
 /// `bicubic_resample(.., true)`, which differs from the plain kernel.
 #[test]
 fn clip_position_resample_is_antialiased() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (src, tgt, hidden) = (16i32, 10i32, 64i32);
     let table = dense_values(&[src * src + 1, hidden], 0.9);
     let encoder = position_probe_encoder(&table);

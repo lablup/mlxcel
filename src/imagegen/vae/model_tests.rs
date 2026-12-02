@@ -124,6 +124,7 @@ fn smooth_image(n: usize) -> UniquePtr<MlxArray> {
 
 #[test]
 fn tiny_decode_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (weights, refs) = load_fixture("vae_tiny.safetensors");
     let vae = tiny_vae(weights, false, dtype::FLOAT32).unwrap();
     let out = vae.decode(&refs["latents"]).unwrap();
@@ -134,6 +135,7 @@ fn tiny_decode_matches_upstream() {
 
 #[test]
 fn tiny_packed_decode_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (weights, refs) = load_fixture("vae_tiny.safetensors");
     let vae = tiny_vae(weights, false, dtype::FLOAT32).unwrap();
     let out = vae.decode_packed_latents(&refs["packed"]).unwrap();
@@ -143,6 +145,7 @@ fn tiny_packed_decode_matches_upstream() {
 
 #[test]
 fn tiny_encode_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (weights, refs) = load_fixture("vae_tiny.safetensors");
     let vae = tiny_vae(weights, true, dtype::FLOAT32).unwrap();
     assert!(vae.has_encoder());
@@ -156,6 +159,7 @@ fn tiny_encode_matches_upstream() {
 /// has one (FLUX.2, ERNIE-Image, LLaDA-Image) still loads and applies it.
 #[test]
 fn quant_conv_is_loaded_and_applied_when_present() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (weights, refs) = load_fixture("vae_tiny.safetensors");
     assert!(weights.contains_key("quant_conv.weight"));
     let mut without = WeightMap::new();
@@ -181,6 +185,7 @@ fn quant_conv_is_loaded_and_applied_when_present() {
 
 #[test]
 fn already_converted_mlx_layout_is_not_permuted_twice() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (weights, refs) = load_fixture("vae_tiny.safetensors");
     let vae = tiny_vae(to_mlx_layout(weights), true, dtype::FLOAT32).unwrap();
     let decode = vae.decode(&refs["latents"]).unwrap();
@@ -309,6 +314,7 @@ fn a_vae_without_batch_norm_cannot_decode_packed_latents_but_can_decode() {
 /// packed decode still denormalizes and matches upstream.
 #[test]
 fn bare_batch_norm_statistics_are_read_as_bn() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (mut weights, refs) = load_fixture("vae_tiny.safetensors");
     weights.retain(|k, _| !k.starts_with("encoder.") && !k.starts_with("quant_conv."));
     for name in ["running_mean", "running_var"] {
@@ -324,6 +330,7 @@ fn bare_batch_norm_statistics_are_read_as_bn() {
 /// A checkpoint that carries both spellings keeps its `bn.*` copy.
 #[test]
 fn prefixed_batch_norm_statistics_win_over_bare_ones() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (mut weights, refs) = load_fixture("vae_tiny.safetensors");
     weights.insert(
         "running_mean".to_string(),
@@ -337,6 +344,7 @@ fn prefixed_batch_norm_statistics_win_over_bare_ones() {
 
 #[test]
 fn a_vae_without_post_quant_conv_skips_that_stage() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Z-Image's FLUX.1 AutoencoderKL layout: no post_quant_conv, no bn.
     let (mut weights, refs) = load_fixture("vae_tiny.safetensors");
     weights.retain(|k, _| !k.starts_with("post_quant_conv.") && !k.starts_with("bn."));
@@ -349,6 +357,7 @@ fn a_vae_without_post_quant_conv_skips_that_stage() {
 
 #[test]
 fn scaling_and_shift_follow_the_config() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (weights, refs) = load_fixture("vae_tiny.safetensors");
     let plain = tiny_vae(weights, false, dtype::FLOAT32).unwrap();
     let (weights, _) = load_fixture("vae_tiny.safetensors");
@@ -376,6 +385,7 @@ fn scaling_and_shift_follow_the_config() {
 
 #[test]
 fn a_singleton_frame_axis_is_accepted_everywhere() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (weights, refs) = load_fixture("vae_tiny.safetensors");
     let vae = tiny_vae(weights, true, dtype::FLOAT32).unwrap();
     let framed = mlxcel_core::reshape(&refs["latents"], &[1, 4, 1, 4, 4]);
@@ -394,6 +404,7 @@ fn a_singleton_frame_axis_is_accepted_everywhere() {
 
 #[test]
 fn half_precision_decodes_stay_finite_and_close_to_f32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (_, refs) = load_fixture("vae_tiny.safetensors");
     for (dt, bound) in [(dtype::FLOAT16, 2e-2), (dtype::BFLOAT16, 8e-2)] {
         let (weights, _) = load_fixture("vae_tiny.safetensors");
@@ -426,6 +437,7 @@ fn the_default_dtype_follows_the_project_policy() {
 #[test]
 #[ignore = "needs models/ERNIE-Image-Turbo/vae (baidu/ERNIE-Image-Turbo)"]
 fn ernie_image_turbo_vae_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models/ERNIE-Image-Turbo");
     if !model_dir
         .join("vae")

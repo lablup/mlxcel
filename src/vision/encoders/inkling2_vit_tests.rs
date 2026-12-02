@@ -215,6 +215,7 @@ fn max_abs_diff(a: &MlxArray, b: &MlxArray) -> f32 {
 
 #[test]
 fn quantized_tables_and_linears_match_their_dequantized_dense_tower() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (quantized, reference) = quantized_and_reference();
     let config = config();
     let quantized = Inkling2VisionTower::from_weights(&quantized, &config, (GROUP, BITS))

@@ -222,6 +222,7 @@ fn attend_indicator(mask: &MlxArray) -> mlxcel_core::UniquePtr<MlxArray> {
 /// block-aligned constructed case.
 #[test]
 fn blocksparse_mask_matches_reference_pattern() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Small, block-aligned case so the block structure is unambiguous.
     let n_heads = 4;
     let block_size = 2;
@@ -279,6 +280,7 @@ fn blocksparse_mask_matches_reference_pattern() {
 /// vertical-stride semantics are pinned independent of the bulk comparison.
 #[test]
 fn blocksparse_selected_key_blocks_are_local_plus_vertical() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let n_heads = 4;
     let block_size = 2;
     let local_blocks = 2; // current + previous block are local
@@ -372,6 +374,7 @@ fn make_qkv(
 /// is exactly the plain causal mask (no key masked that causality allows).
 #[test]
 fn short_context_mask_equals_causal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let n_heads = 8;
     let block_size = 4;
     let local_blocks = 8; // window = 32 tokens
@@ -408,6 +411,7 @@ fn short_context_mask_equals_causal() {
 /// (`causal_attention`).
 #[test]
 fn short_context_output_matches_dense_fallback() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let n_heads = 8;
     let n_kv_heads = 2;
     let head_dim = 16;
@@ -450,6 +454,7 @@ fn short_context_output_matches_dense_fallback() {
 /// plain causality would allow, i.e. it is genuinely sparser than dense.
 #[test]
 fn long_context_mask_is_sparser_than_causal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let n_heads = 8;
     let block_size = 4;
     let local_blocks = 2; // window = 8 tokens
@@ -516,6 +521,7 @@ fn long_context_mask_is_sparser_than_causal() {
 /// blocksparse layer drops far, non-selected keys that dense would include).
 #[test]
 fn long_context_output_diverges_from_dense() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let n_heads = 8;
     let n_kv_heads = 2;
     let head_dim = 16;
@@ -553,6 +559,7 @@ fn long_context_output_diverges_from_dense() {
 /// `[1, n_heads, 1, kv_len]` and follows the per-head vertical-stride pattern.
 #[test]
 fn decode_single_row_mask_follows_pattern() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let n_heads = 8;
     let block_size = 4;
     let local_blocks = 2; // window = 8 tokens

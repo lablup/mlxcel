@@ -1057,6 +1057,7 @@ mod tests {
     /// base.
     #[test]
     fn text_only_xdrope_degenerates_to_standard_rope() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let head_dim = 128usize;
         let base = 10_000.0f32 * 1000.0f32.powf(128.0 / 126.0);
         let (batch, heads, seq) = (1i32, 2i32, 5i32);

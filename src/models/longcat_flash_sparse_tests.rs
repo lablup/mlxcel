@@ -266,6 +266,7 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 /// (1 + n)` does not.
 #[test]
 fn ngram_fusion_divides_only_the_projection() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let word = mlxcel_core::from_slice_f32(&[10.0, -4.0, 2.0, 0.5], &[1, 1, 4]);
     let proj = mlxcel_core::from_slice_f32(&[13.0, 26.0, -39.0, 6.5], &[1, 1, 4]);
     let n = 12;
@@ -288,6 +289,7 @@ fn ngram_fusion_divides_only_the_projection() {
 /// that one projection.
 #[test]
 fn ngram_embedding_uses_the_fused_projection_and_fusion() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_config(8, 1, 2);
     let raw = tiny_weights(&args, 8);
     let parts: Vec<UniquePtr<MlxArray>> = (0..4)
@@ -353,6 +355,7 @@ fn ngram_embedding_uses_the_fused_projection_and_fusion() {
 /// columns selects by score alone and drops them.
 #[test]
 fn lsa_selection_forces_sink_and_local_columns() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // One query at position 9 over 10 keys; scores rise with distance from the
     // query except the two worst, columns 0 (sink) and 9 (local).
     let scores: Vec<f32> = vec![-5.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, -6.0];
@@ -400,6 +403,7 @@ fn lsa_selection_forces_sink_and_local_columns() {
 /// mask keeps exactly the selected past keys.
 #[test]
 fn lsa_prefill_selection_and_mask_are_causal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Three queries at positions 3..6 over 6 keys, future keys scored highest.
     let mut values = Vec::new();
     for _ in 0..3 {
@@ -471,6 +475,7 @@ fn lsa_prefill_selection_and_mask_are_causal() {
 /// keys.
 #[test]
 fn incremental_steps_match_the_full_forward_with_lsa_active() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let _ = model.make_caches();
     let full = model.forward(&ids(&TOKENS), &mut [], None);
@@ -500,6 +505,7 @@ fn incremental_steps_match_the_full_forward_with_lsa_active() {
 /// fixture's `index_topk`, and agree before it.
 #[test]
 fn the_selection_is_active_on_the_fixture() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let sparse = tiny_model();
     let _ = sparse.make_caches();
     let sparse_logits = sparse.forward(&ids(&TOKENS), &mut [], None);
@@ -528,6 +534,7 @@ fn the_selection_is_active_on_the_fixture() {
 /// decode that recomputes the whole sequence from fresh state each step.
 #[test]
 fn engine_decode_matches_recompute_greedy() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let greedy = SamplingConfig::greedy();
     let engine = DirectEngine::new(&model, 0)
@@ -554,6 +561,7 @@ fn engine_decode_matches_recompute_greedy() {
 /// exactly as `forward` does.
 #[test]
 fn last_row_logits_match_the_full_forward_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let _ = model.make_caches();
     let full = model.forward(&ids(&TOKENS[..7]), &mut [], None);
@@ -594,6 +602,7 @@ fn max_rel_error(got: &[f32], want: &[f32]) -> f32 {
 /// fp16. The default table is fp16.
 #[test]
 fn the_quantized_latent_modes_are_accepted_and_fp16_stays_the_default() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert!(mlxcel_core::mla::stores_quantized_latent_pair(MODEL_TYPE));
     let model = tiny_model_with(QUANTIZABLE_RANK, 1, 2);
     assert!(model.quantized_latent.get());
@@ -637,6 +646,7 @@ fn the_quantized_latent_modes_are_accepted_and_fp16_stays_the_default() {
 /// within the codec's bound.
 #[test]
 fn sparse_decode_gathers_the_quantized_latent_and_tracks_fp16() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prefill = 5;
     let fp16 = tiny_model_with(QUANTIZABLE_RANK, 1, 2);
     let _ = fp16.make_caches();
@@ -691,6 +701,7 @@ fn sparse_decode_gathers_the_quantized_latent_and_tracks_fp16() {
 /// re-select.
 #[test]
 fn a_quantized_gather_reads_the_rows_it_selected() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let rows = 7;
     let window = {
         let mut cache = KVCache::new_with_mode(KVCacheMode::Int8);
@@ -750,6 +761,7 @@ fn an_int8_engine_run_matches_fp16_greedy() {
 /// at `language_model.`) and the HF layout build the same model.
 #[test]
 fn mlx_and_hf_layouts_build_the_same_model() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_config(8, 1, 2);
     let converted = sanitize_weights(tiny_weights(&args, 8), &args).unwrap();
     let mut rooted = WeightMap::new();
@@ -775,6 +787,7 @@ fn mlx_and_hf_layouts_build_the_same_model() {
 /// Config shapes this port would run wrongly are refused by name.
 #[test]
 fn unsupported_configs_are_refused() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let base = tiny_config(8, 1, 2);
     assert!(base.validate().is_ok());
     assert!(base.uses_lsa());

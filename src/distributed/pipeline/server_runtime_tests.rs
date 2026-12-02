@@ -195,6 +195,7 @@ fn pipeline_server_model_uses_runtime_for_forward_paths() {
 /// the last-logits variant slices the position the engine asked for.
 #[test]
 fn pipeline_server_model_try_forwards_use_the_runtime() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let log = Arc::new(RuntimeLog::default());
     let model = model_with(FakeRuntime {
         log: log.clone(),
@@ -351,6 +352,7 @@ fn pipeline_server_model_prefill_requests_only_the_sampled_row() {
 /// still yields the sampled row: the model slices it out of the full answer.
 #[test]
 fn pipeline_server_model_slices_the_row_when_the_runtime_answers_every_position() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     struct FullOnly;
     impl PipelineModelRuntime for FullOnly {
         fn prepare_sequence_state(&self, _seq_id: SequenceId) -> anyhow::Result<()> {

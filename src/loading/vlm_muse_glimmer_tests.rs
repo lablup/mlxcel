@@ -241,6 +241,7 @@ fn published_weight_roots_match_checkpoint_index_keys() {
 
 #[test]
 fn synthetic_muse_vlm_builder_exposes_typed_methods() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_vlm_model(vec![7, 8]);
 
     assert_eq!(model.image_token_id(), MUSE_GLIMMER_IMAGE_TOKEN_ID);

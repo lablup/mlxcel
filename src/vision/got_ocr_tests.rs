@@ -198,6 +198,7 @@ fn thin_config() -> SamConfig {
 /// projector keeps that shape.
 #[test]
 fn tower_output_is_256_tokens_of_1024() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = thin_config();
     let weights = sam_weights(&config, "vision_tower");
     let tower = SamEncoder::from_weights(&weights, "vision_tower", config.clone())
@@ -248,6 +249,7 @@ fn tower_output_is_256_tokens_of_1024() {
 /// plausible-but-wrong text rather than as an error.
 #[test]
 fn grid_flatten_is_row_major_over_the_16x16_grid() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let c = 2i32;
     let mut data = Vec::new();
     for h in 0..16 {

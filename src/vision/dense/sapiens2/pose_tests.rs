@@ -21,6 +21,7 @@ fn sapiens2_bbox_padding_aspect_and_clip() {
 
 #[test]
 fn sapiens2_dark_udp_recovers_fractional_gaussian_peak() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut heat = Vec::with_capacity(64 * 64);
     for y in 0..64 {
         for x in 0..64 {
@@ -38,6 +39,7 @@ fn sapiens2_dark_udp_recovers_fractional_gaussian_peak() {
 
 #[test]
 fn sapiens2_udp_empty_response_keeps_sentinel() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let heat = mlxcel_core::from_slice_f32(&[0.; 25], &[1, 5, 5, 1]);
     let (keys, scores) = udp_decode_batch(&heat, (4, 4), 3).unwrap();
     assert_eq!(mlxcel_core::utils::array_to_vec_f32(&keys), vec![-1., -1.]);
@@ -57,6 +59,7 @@ fn sapiens2_flip_permutation_is_involution() {
 
 #[test]
 fn sapiens2_keypoints_map_to_source_coordinates() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let points = mlxcel_core::from_slice_f32(&[0., 0., 50., 100., 100., 200.], &[1, 3, 2]);
     let mapped = keypoints_to_image(&points, (100, 200), &[[60., 120.]], &[[80., 160.]]).unwrap();
     assert_eq!(

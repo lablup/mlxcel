@@ -74,9 +74,9 @@ mod tests {
 
     #[test]
     fn biased_bf16_projection_matches_mlx_addmm_rounding() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // Every backend rounds `addmm` once at one row and at two (see
         // `addmm_oracle_test_support`), so both shapes expect the fused value.
-        let _device_lock = mlxcel_core::streams::lock_default_device();
         let bf16 = |values: &[f32], shape: &[i32]| {
             mlxcel_core::astype(
                 &mlxcel_core::from_slice_f32(values, shape),

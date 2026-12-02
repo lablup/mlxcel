@@ -93,6 +93,7 @@ fn the_clip_limit_is_mlx_vlms_per_dtype() {
 
 #[test]
 fn a_feature_past_the_float16_maximum_stays_finite_and_local() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = text_embeddings(dtype::FLOAT16);
     #[rustfmt::skip]
     let features = array(
@@ -136,6 +137,7 @@ fn a_feature_past_the_float16_maximum_stays_finite_and_local() {
 
 #[test]
 fn features_inside_the_range_merge_exactly_as_before() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     #[rustfmt::skip]
     let in_range = [
         1.0,   -1000.5,  0.03125, 250.0,
@@ -159,6 +161,7 @@ fn features_inside_the_range_merge_exactly_as_before() {
 
 #[test]
 fn wide_text_dtypes_keep_large_features_and_only_lose_non_finite_ones() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     #[rustfmt::skip]
     let values = [
         1.0, OVER_RANGE,    -2.0,              0.5,
@@ -190,6 +193,7 @@ fn wide_text_dtypes_keep_large_features_and_only_lose_non_finite_ones() {
 
 #[test]
 fn float16_features_are_clamped_in_their_own_dtype() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A tower that already ran in float16 hands over +inf where it overflowed;
     // the clamp brings it back to the float16 limit whatever the text dtype is.
     let features = array(

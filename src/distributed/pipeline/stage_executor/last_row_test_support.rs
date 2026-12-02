@@ -69,14 +69,15 @@ fn run(
 }
 
 /// `build` makes an executor for a filter over the family's `layers` layers
-/// and `vocab`-wide head; `tol` is the row comparison tolerance.
+/// and `vocab`-wide head; `tol` is the row comparison tolerance. The caller
+/// holds `mlx_test_guard()` from its first statement, because it builds the
+/// fixture weights before calling this (issue #3660).
 pub(super) fn assert_last_row_matches_full(
     build: impl Fn(&LayerFilter) -> Box<dyn FamilyStageExecutor>,
     layers: usize,
     vocab: i32,
     tol: f32,
 ) {
-    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tokens: Vec<i32> = (0..SEQ_LEN).map(|i| (i * 5 + 3) % vocab).collect();
     let ids = mlxcel_core::from_slice_i32(&tokens, &[1, SEQ_LEN]);
     let ids = ids.as_ref().unwrap();

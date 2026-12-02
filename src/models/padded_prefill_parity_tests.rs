@@ -247,6 +247,7 @@ fn glm_embeddings<'a, M: LanguageModel>(
 
 #[test]
 fn glm4v_maskless_padded_prefill_matches_masked_with_and_without_image_positions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = guard();
     let model = crate::models::vlm_family_batched_decode_test_support::tiny_glm4v_model();
     assert!(model.supports_maskless_padded_prefill());
@@ -273,6 +274,7 @@ fn glm4v_maskless_padded_prefill_matches_masked_with_and_without_image_positions
 
 #[test]
 fn glm4v_moe_maskless_padded_prefill_matches_masked_with_and_without_image_positions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _guard = guard();
     let model = crate::models::vlm_family_batched_decode_test_support::tiny_glm4v_moe_model();
     assert!(model.supports_maskless_padded_prefill());
@@ -301,6 +303,7 @@ fn glm4v_moe_maskless_padded_prefill_matches_masked_with_and_without_image_posit
 
 #[test]
 fn nemotron_nas_maskless_padded_prefill_matches_masked_through_model_owned_trim() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use crate::models::nemotron_nas::engine_tests::tiny_model;
     let _guard = guard();
     let model = tiny_model();

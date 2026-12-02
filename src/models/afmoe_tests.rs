@@ -538,6 +538,7 @@ fn read_all(array: &MlxArray) -> Vec<f32> {
 
 #[test]
 fn a_synthetic_model_builds_and_produces_finite_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = small_args();
     let weights = filled_weights(&args);
     let model = AfmoeModel::from_weights(&weights, &args).expect("the model builds");
@@ -567,6 +568,7 @@ fn a_synthetic_model_builds_and_produces_finite_logits() {
 
 #[test]
 fn small_float_moe_keeps_the_native_batched_expert_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = small_args();
     let weights = filled_weights(&args);
     let moe = AfmoeMoe::from_weights(&weights, &args, "model.layers.2.mlp").unwrap();
@@ -597,6 +599,7 @@ fn small_float_moe_keeps_the_native_batched_expert_path() {
 
 #[test]
 fn the_prefill_is_causal_without_being_handed_a_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Generation calls `forward` with `mask == None` and the model builds its
     // own masks, one causal and one windowed. A bidirectional prefill produces
     // fluent text, so position 0 is compared directly against a one-token run.
@@ -671,6 +674,7 @@ impl crate::models::gemma3::CacheInterface for StubCache {
 
 #[test]
 fn a_full_attention_layer_is_nope_and_a_sliding_one_is_not() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Upstream builds `self.rope` only when `is_local_attention`, so global
     // layers apply no positional encoding at all. Rotating them anyway loads
     // every tensor, costs nothing, and is invisible at position 0 (where the
@@ -770,6 +774,7 @@ fn a_full_attention_layer_is_nope_and_a_sliding_one_is_not() {
 
 #[test]
 fn the_mup_scale_actually_reaches_the_hidden_state() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The scale is a config flag, not a tensor, so nothing in the checkpoint
     // disagrees if it is dropped. Run the same weights with it on and off.
     let args = small_args();
@@ -845,6 +850,7 @@ mod snapshot_prompt_cache {
 
     #[test]
     fn snapshot_restore_matches_cold_decode() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let cold = model();
         let seq_cold = SequenceId::from_raw(SEQ_BASE + 21);
         let prompt: Vec<i32> = (0..12).map(|i| i % 90 + 1).collect();
@@ -944,6 +950,7 @@ mod snapshot_prompt_cache {
 
 #[test]
 fn afmoe_loaded_model_chunking_contract_is_safe() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use crate::models::pooled_model::Pooled;
     use mlxcel_core::cache::SequenceId;
 

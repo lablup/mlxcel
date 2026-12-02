@@ -26,6 +26,7 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
 
 #[test]
 fn offloaded_table_reads_only_the_requested_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dir = tempfile::tempdir().expect("tempdir");
     let rows: [[f32; 4]; 6] = [
         [0.0, 1.0, 2.0, 3.0],
@@ -65,6 +66,7 @@ fn offloaded_table_reads_only_the_requested_rows() {
 
 #[test]
 fn offloaded_table_accepts_a_language_model_prefixed_shard() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dir = tempfile::tempdir().expect("tempdir");
     let bytes = f32_bytes(&[1.0, 2.0, 3.0, 4.0]);
     let view = TensorView::new(Dtype::F32, vec![2, 2], &bytes).expect("view");
@@ -86,6 +88,7 @@ fn offloaded_table_accepts_a_language_model_prefixed_shard() {
 
 #[test]
 fn offloaded_table_accepts_the_native_singular_scale_alias() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Native packs name the plane `scale`, converted checkpoints `scales`.
     // The reference tries both (`removesuffix("s")`), so neither may be read
     // as an unquantized table.
@@ -230,6 +233,7 @@ fn a_scale_plane_with_the_wrong_row_count_is_rejected() {
 
 #[test]
 fn gathering_out_of_range_ids_clamps_instead_of_panicking() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dir = tempfile::tempdir().expect("tempdir");
     let mut flat = Vec::new();
     for row in 0..6 {

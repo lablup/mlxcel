@@ -78,6 +78,7 @@ fn positions_cover_grid_exactly_once() {
 
 #[test]
 fn rotate_half_is_interleaved() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = mlxcel_core::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], &[1, 4]);
     let out = array_to_vec_f32(&rotate_half_interleaved(&x));
     assert_eq!(out, vec![-2.0, 1.0, -4.0, 3.0]);
@@ -115,6 +116,7 @@ fn rotary_angles_concatenate_the_half_table_with_itself() {
 
 #[test]
 fn apply_rotary_matches_the_upstream_formula() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Single lane pair with angles (a0, a1): out = x*cos + rot(x)*sin where
     // rot((x0, x1)) = (-x1, x0).
     let (a0, a1) = (0.3f32, 1.1f32);
@@ -142,6 +144,7 @@ fn attention_windows_split_long_clips_only() {
 
 #[test]
 fn patch_kernel_channels_last_matches_processor_row_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // out=1, C=3, P=2. Put a 1 at channels-last position (dy=1, dx=0, c=2).
     let (c, p) = (3usize, 2usize);
     let mut data = vec![0f32; p * p * c];
@@ -255,6 +258,7 @@ fn rows_for(grids: &[(i32, i32, i32)], patch: usize, seed: u64) -> UniquePtr<Mlx
 
 #[test]
 fn forward_output_rows_equal_patches_over_four() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_config();
     let encoder =
         MageVlVisionEncoder::from_weights(&tiny_weights(&config), &config, "vision_tower", 64, 4)
@@ -281,6 +285,7 @@ fn forward_output_rows_equal_patches_over_four() {
 
 #[test]
 fn images_do_not_attend_to_each_other() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_config();
     let encoder =
         MageVlVisionEncoder::from_weights(&tiny_weights(&config), &config, "vision_tower", 64, 4)
@@ -364,6 +369,7 @@ const HALF_DTYPES: [i32; 2] = [mlxcel_core::dtype::FLOAT16, mlxcel_core::dtype::
 /// round each row to two values.
 #[test]
 fn mage_layer_norm_rounds_once_from_f32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (rows, width) = (8usize, 1024usize);
     let weight: Vec<f32> = noise(width, 32, 0.5).iter().map(|v| 1.0 + v).collect();
     let bias = noise(width, 33, 0.25);
@@ -451,6 +457,7 @@ fn erf(x: f64) -> f64 {
 /// keeps a bf16 input in bf16, which is the case this has to catch.
 #[test]
 fn mage_gelu_rounds_once_from_f32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let f32_dtype = mlxcel_core::dtype::FLOAT32;
     for dtype in HALF_DTYPES {
         let x = half_array(&noise(4 * 1024, 41, 6.0), &[4, 1024], dtype);

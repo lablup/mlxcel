@@ -377,6 +377,7 @@ fn hf_weights(args: &ModelArgs) -> WeightMap {
 /// config, not the erf GELU mlx-lm applies (#2794).
 #[test]
 fn mlp_forward_applies_the_configured_tanh_gelu() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let weights = hf_weights(&args);
     let mlp = MLP::from_weights(&weights, &args, "transformer.h.0.mlp").expect("MLP loads");

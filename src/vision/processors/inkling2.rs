@@ -153,6 +153,7 @@ mod tests {
 
     #[test]
     fn grid_is_ceil_division_with_negative_one_padding() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let mut image = RgbImage::new(41, 39);
         image.put_pixel(40, 0, image::Rgb([255, 0, 51]));
         let output = Inkling2ImageProcessor

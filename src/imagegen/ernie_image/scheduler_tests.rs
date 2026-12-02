@@ -62,6 +62,7 @@ fn a_zero_step_schedule_is_rejected() {
 
 #[test]
 fn the_step_accumulates_in_f32_and_keeps_the_sample_dtype() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let s = ErnieScheduler::new(8).unwrap();
     let sample = mlxcel_core::astype(
         &mlxcel_core::from_slice_f32(&[1.0, -2.0], &[2]),

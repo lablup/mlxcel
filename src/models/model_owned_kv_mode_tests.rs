@@ -123,6 +123,7 @@ fn all_int8(modes: &[KVCacheMode], n_layers: usize) -> bool {
 
 #[test]
 fn exaone4_sequence_caches_take_the_injected_kv_mode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = super::pooled_model::Pooled::new(exaone());
     let modes = int8_sequence_modes(&model, |m, id| m.sequence_kv_modes(id));
     assert!(all_int8(&modes, model.num_layers()), "got {modes:?}");
@@ -130,11 +131,13 @@ fn exaone4_sequence_caches_take_the_injected_kv_mode() {
 
 #[test]
 fn exaone4_int8_greedy_run_matches_fp16_first_token() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_int8_greedy_matches_fp16_first_token(|| super::pooled_model::Pooled::new(exaone()));
 }
 
 #[test]
 fn gpt_oss_sequence_caches_take_the_injected_kv_mode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = super::gpt_oss::batching_tests::tiny(false);
     let modes = int8_sequence_modes(&model, |m, id| m.sequence_kv_modes(id));
     assert!(all_int8(&modes, model.num_layers()), "got {modes:?}");
@@ -142,11 +145,13 @@ fn gpt_oss_sequence_caches_take_the_injected_kv_mode() {
 
 #[test]
 fn gpt_oss_int8_greedy_run_matches_fp16_first_token() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_int8_greedy_matches_fp16_first_token(|| super::gpt_oss::batching_tests::tiny(false));
 }
 
 #[test]
 fn ministral3_sequence_caches_take_the_injected_kv_mode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = super::pooled_model::Pooled::new(ministral());
     let modes = int8_sequence_modes(&model, |m, id| m.sequence_kv_modes(id));
     assert!(all_int8(&modes, model.num_layers()), "got {modes:?}");
@@ -154,11 +159,13 @@ fn ministral3_sequence_caches_take_the_injected_kv_mode() {
 
 #[test]
 fn ministral3_int8_greedy_run_matches_fp16_first_token() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_int8_greedy_matches_fp16_first_token(|| super::pooled_model::Pooled::new(ministral()));
 }
 
 #[test]
 fn step3p5_sequence_caches_take_the_injected_kv_mode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = super::pooled_model::Pooled::new(step());
     let modes = int8_sequence_modes(&model, |m, id| m.sequence_kv_modes(id));
     assert!(all_int8(&modes, model.num_layers()), "got {modes:?}");
@@ -166,11 +173,13 @@ fn step3p5_sequence_caches_take_the_injected_kv_mode() {
 
 #[test]
 fn step3p5_int8_greedy_run_matches_fp16_first_token() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_int8_greedy_matches_fp16_first_token(|| super::pooled_model::Pooled::new(step()));
 }
 
 #[test]
 fn mellum_sequence_caches_take_the_injected_kv_mode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = super::pooled_model::Pooled::new(mellum());
     let modes = int8_sequence_modes(&model, |m, id| m.sequence_kv_modes(id));
     assert!(all_int8(&modes, model.num_layers()), "got {modes:?}");
@@ -178,11 +187,13 @@ fn mellum_sequence_caches_take_the_injected_kv_mode() {
 
 #[test]
 fn mellum_int8_greedy_run_matches_fp16_first_token() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_int8_greedy_matches_fp16_first_token(|| super::pooled_model::Pooled::new(mellum()));
 }
 
 #[test]
 fn laguna_sequence_caches_take_the_injected_kv_mode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = super::pooled_model::Pooled::new(laguna());
     let modes = int8_sequence_modes(&model, |m, id| m.sequence_kv_modes(id));
     assert!(all_int8(&modes, model.num_layers()), "got {modes:?}");
@@ -190,11 +201,13 @@ fn laguna_sequence_caches_take_the_injected_kv_mode() {
 
 #[test]
 fn laguna_int8_greedy_run_matches_fp16_first_token() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_int8_greedy_matches_fp16_first_token(|| super::pooled_model::Pooled::new(laguna()));
 }
 
 #[test]
 fn flint_sequence_caches_take_the_injected_kv_mode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = super::pooled_model::Pooled::new(super::flint_tests::wrapper());
     let modes = int8_sequence_modes(&model, |m, id| m.sequence_kv_modes(id));
     assert!(all_int8(&modes, model.num_layers()), "got {modes:?}");
@@ -202,6 +215,7 @@ fn flint_sequence_caches_take_the_injected_kv_mode() {
 
 #[test]
 fn flint_int8_greedy_run_matches_fp16_first_token() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_int8_greedy_matches_fp16_first_token(|| {
         super::pooled_model::Pooled::new(super::flint_tests::wrapper())
     });
@@ -226,6 +240,7 @@ fn flint_sliding_layers_report_fp16_storage_under_quantized_modes() {
 
 #[test]
 fn limite_sequence_caches_take_the_injected_kv_mode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = super::pooled_model::Pooled::new(super::limite_tests::tiny_wrapper());
     let modes = int8_sequence_modes(&model, |m, id| m.sequence_kv_modes(id));
     assert!(all_int8(&modes, model.num_layers()), "got {modes:?}");
@@ -233,6 +248,7 @@ fn limite_sequence_caches_take_the_injected_kv_mode() {
 
 #[test]
 fn limite_int8_greedy_run_matches_fp16_first_token() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_int8_greedy_matches_fp16_first_token(|| {
         super::pooled_model::Pooled::new(super::limite_tests::tiny_wrapper())
     });
@@ -355,6 +371,7 @@ fn assert_misaligned_turbo4_asym_window_falls_back_to_fp16<M: LanguageModel>(
 
 #[test]
 fn turbo4_asym_on_a_misaligned_window_falls_back_to_fp16() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_misaligned_turbo4_asym_window_falls_back_to_fp16(&gemma3(100), |m, id| {
         m.sequence_kv_modes(id)
     });

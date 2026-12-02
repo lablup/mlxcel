@@ -890,6 +890,7 @@ mod tests {
 
     #[test]
     fn uniform_attention_fast_path_matches_sequential_segments() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let attention = tiny_attention();
         let q = varied(&[1, 2, 8, 4], 0);
         let k = varied(&[1, 2, 8, 4], 7);
@@ -903,6 +904,7 @@ mod tests {
 
     #[test]
     fn bucketed_attention_fast_path_matches_sequential_segments() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let attention = tiny_attention();
         let q = varied(&[1, 2, 14, 4], 0);
         let k = varied(&[1, 2, 14, 4], 5);

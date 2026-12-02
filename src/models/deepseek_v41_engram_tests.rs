@@ -94,6 +94,7 @@ fn expected_ids(tokens: &[i64], multipliers: &[i64]) -> Vec<i64> {
 
 #[test]
 fn hash_ids_match_an_independent_integer_implementation() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tokens = [1_i64, 1, 0, 3, 4, 1];
     let multipliers: Vec<i64> = hash_multipliers(&[1], 4, 5)
         .into_iter()
@@ -120,6 +121,7 @@ fn hash_ids_match_an_independent_integer_implementation() {
 
 #[test]
 fn hash_ids_are_deterministic_across_constructions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tokens = [1_i64, 1, 0, 3, 4, 1];
     let input = mlxcel_core::from_slice_i64(&tokens, &[1, 6]);
     let mut first = EngramHistory::default();
@@ -131,6 +133,7 @@ fn hash_ids_are_deterministic_across_constructions() {
 
 #[test]
 fn chunked_history_matches_one_shot_at_the_same_positions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tokens = [1_i64, 1, 0, 3, 4, 1];
     let input = mlxcel_core::from_slice_i64(&tokens, &[1, 6]);
     let state = hash_state();
@@ -150,6 +153,7 @@ fn chunked_history_matches_one_shot_at_the_same_positions() {
 
 #[test]
 fn token_map_pads_through_the_configured_pad_token() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A token mask that marks the second position dead forces the pad token
     // into every n-gram that would span it.
     let tokens = [1_i64, 3, 4];
@@ -183,6 +187,7 @@ fn hash_state_rejects_a_token_map_of_the_wrong_size() {
 
 #[test]
 fn array_helper_keeps_large_ids_exact() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Sanity check the readback helper used above against f32, which would
     // round an id above 2**24.
     let values = [16_777_219_i64, 1, 33_554_433];
@@ -228,6 +233,7 @@ fn layout_accepts_the_published_table_size() {
 /// past the same boundary.
 #[test]
 fn image_span_blocks_look_back_so_post_span_ids_match_a_fresh_sequence() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let state = hash_state();
     // Positions 0..=2 are the image span (dead); 3..=6 are live text.
     let tokens = [4_i64, 3, 2, 1, 0, 4, 3];

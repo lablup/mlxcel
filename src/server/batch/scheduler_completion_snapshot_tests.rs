@@ -147,6 +147,7 @@ fn stored_len_and_offset(
 /// request saw, and must equal the offset the state holds.
 #[test]
 fn length_finish_snapshot_claims_only_forwarded_tokens() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(true);
     let store = test_store();
     let mut sched = scheduler(store.clone());
@@ -171,6 +172,7 @@ fn length_finish_snapshot_claims_only_forwarded_tokens() {
 /// stored entry is the prompt alone.
 #[test]
 fn one_decoded_token_snapshot_is_the_prompt_alone() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let store = test_store();
     let mut sched = scheduler(store.clone());
     let first = prompt(40);
@@ -187,6 +189,7 @@ fn one_decoded_token_snapshot_is_the_prompt_alone() {
 /// tiny model's greedy first token).
 #[test]
 fn eos_stop_snapshot_keeps_every_pushed_token() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let store = test_store();
     let mut sched = scheduler(store.clone());
     let first = prompt(40);
@@ -254,6 +257,7 @@ fn model_owned_sequence_primes_the_decode_lookahead_only_with_a_rewind() {
 /// the decode-written reply.
 #[test]
 fn a_decoded_request_stores_only_its_prompt_boundary() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(false);
     let store = test_store();
     let mut sched = scheduler(store.clone());
@@ -278,6 +282,7 @@ fn a_decoded_request_stores_only_its_prompt_boundary() {
 /// prompt-boundary copy.
 #[test]
 fn the_decoded_tail_switch_keeps_the_end_of_generation_entry() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _tail = crate::server::prompt_cache::decoded_tail::override_decoded_tail_for_test(true);
     let store = test_store();
     let mut sched = scheduler(store.clone());

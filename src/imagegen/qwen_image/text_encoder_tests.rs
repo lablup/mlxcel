@@ -56,6 +56,7 @@ fn ints(key: &str) -> Vec<i32> {
 #[test]
 #[ignore = "needs the real Qwen-Image-2.1 processor tokenizer (models/mlx/qwen-image-2.1)"]
 fn drop_idx_and_prompt_ids_match_the_processor_tokenizer() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tokenizer = tokenizer();
     let drop = drop_idx(&tokenizer).unwrap();
     assert_eq!(drop, ints("gen.drop_idx")[0] as usize);
@@ -93,6 +94,7 @@ const COND_TEXT_REL_RMS: f64 = 6e-2;
 #[test]
 #[ignore = "loads the real Qwen-Image-2.1 text encoder (GPU, ~17 GB)"]
 fn conditioner_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let root = model_dir().expect("models/mlx/qwen-image-2.1 is present");
     let encoder = TextEncoder::load(&root).unwrap();
     let encoded = encoder.encode(GEN_PROMPT).unwrap();

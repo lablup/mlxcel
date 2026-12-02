@@ -134,6 +134,7 @@ fn vec_f32(a: &MlxArray) -> Vec<f32> {
 
 #[test]
 fn dynamic_step_accumulates_in_f32_and_returns_the_output_dtype() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let s = FlowMatchEulerDiscrete::dynamic(1024, 4, DynamicShift::default()).unwrap();
     let sample = mlxcel_core::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], &[1, 4]);
     let out = mlxcel_core::from_slice_f32(&[0.5, -0.5, 1.0, 0.0], &[1, 4]);
@@ -157,6 +158,7 @@ fn dynamic_step_accumulates_in_f32_and_returns_the_output_dtype() {
 
 #[test]
 fn static_step_runs_in_the_sample_dtype() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let s = FlowMatchEulerDiscrete::static_shift(4, 6.0).unwrap();
     let sample = mlxcel_core::astype(
         &mlxcel_core::from_slice_f32(&[1.0, 1.0], &[2]),

@@ -417,6 +417,7 @@ fn drafted<T: DenseSpeculativeTarget>(
 /// final norm.
 #[test]
 fn the_speculative_forward_returns_generation_logits_and_layer_outputs() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     fn check<M: DenseSpeculativeBackbone>(model: &M) {
         let tokens = [3, 17, 42, 8, 60];
         let mut plain_caches = model.make_caches();
@@ -500,6 +501,7 @@ fn the_speculative_forward_returns_generation_logits_and_layer_outputs() {
 /// before any forward).
 #[test]
 fn a_tap_at_the_last_layer_is_captured_and_one_past_it_is_not() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_qwen3();
     let mut caches = model.make_caches();
     let out = forward_speculative(
@@ -522,6 +524,7 @@ fn a_tap_at_the_last_layer_is_captured_and_one_past_it_is_not() {
 /// the cache then continues as if only the kept rows had been forwarded.
 #[test]
 fn rollback_trims_the_rejected_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     fn check<M: DenseSpeculativeTarget + DenseSpeculativeBackbone>(model: &M) {
         let prompt = [3, 17, 42, 8];
         let block = [11, 23, 35, 47, 59];
@@ -570,6 +573,7 @@ fn rollback_trims_the_rejected_rows() {
 /// concatenated back to one row per prompt token.
 #[test]
 fn the_planned_prefill_covers_every_prompt_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_llama();
     let prompt: Vec<i32> = (0..23).map(|i| (i * 7 + 3) % VOCAB).collect();
     let single = {
@@ -805,6 +809,7 @@ fn both_targets_admit_a_dspark_drafter_and_refuse_a_mismatched_one() {
 /// and one longer than it (and longer than a prefill chunk).
 #[test]
 fn drafted_greedy_tokens_equal_classic_greedy_tokens() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     fn check<T: DenseSpeculativeTarget>(target: &T, family: &str) {
         let prompts: [Vec<i32>; 3] = [
             vec![7],
@@ -840,6 +845,7 @@ fn drafted_greedy_tokens_equal_classic_greedy_tokens() {
 /// a target id from the `d2t` image, and the text is still the classic one.
 #[test]
 fn a_reduced_vocabulary_drafter_proposes_target_ids() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let target = tiny_qwen3();
     // 24 draft ids spread over the 96-id target vocabulary: draft id `t` is
     // target id `4 t + 1`.

@@ -316,6 +316,7 @@ fn helium_still_needs_the_conversion_because_its_config_omits_the_key() {
 
 #[test]
 fn traditional_and_split_half_rope_are_different_rotations() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Why any of this matters: the two conventions rotate different channel
     // pairs, so they disagree on values while agreeing on every shape.
     let x = filled(&[1, 2, 4, 8]);
@@ -354,6 +355,7 @@ fn attention_carries_the_traditional_flag_from_its_args() {
 
 #[test]
 fn helium_logits_differ_from_the_same_weights_with_split_half_rope() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // THE regression test. If the flag is ever dropped between the config and
     // `fast_rope`, both models become the same graph and this fails.
     let args = tiny_args();
@@ -406,6 +408,7 @@ fn helium_logits_differ_from_the_same_weights_with_split_half_rope() {
 
 #[test]
 fn every_rope_route_honors_the_flag_consistently() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Three code paths can rotate Q and K on this decoder: the single-sequence
     // graph path, the batched path (`fast_rope_batched`), and the two fused
     // quantized launchers, which cannot express the convention and are therefore
@@ -451,6 +454,7 @@ fn every_rope_route_honors_the_flag_consistently() {
 
 #[test]
 fn the_fused_qkv_rope_launcher_cannot_express_traditional_rope() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // This is the fact the bypass in `Attention::forward` rests on, so it is
     // asserted rather than assumed. `fused_qkv_project_split_rope` applies RoPE
     // inside C++ with `traditional` hardcoded to `false` and takes no flag, and

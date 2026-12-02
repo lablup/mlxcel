@@ -317,6 +317,7 @@ fn every_load_path_adapts_only_the_lookup_on_an_untied_checkpoint() {
 
 #[test]
 fn a_tied_runtime_embedding_term_at_scale_zero_is_byte_identical_to_base() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `POST /lora-adapters` writes the shared handle both ends read; at zero
     // neither the lookup nor the head adds an operation.
     let model = checkpoint("embed_scale_zero", true);
@@ -377,6 +378,7 @@ fn dump(dir: Option<&Path>, name: &str, logits: &[f32]) {
 #[test]
 #[ignore = "real-checkpoint gate; set MLXCEL_TEST_EMBED_LORA_MODEL"]
 fn real_checkpoint_embedding_adapter_parity() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(model) = gate_env("MLXCEL_TEST_EMBED_LORA_MODEL") else {
         eprintln!("skipping: MLXCEL_TEST_EMBED_LORA_MODEL not set");
         return;

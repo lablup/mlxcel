@@ -351,6 +351,7 @@ fn fused_geometry_block(dff: i32) -> SparseMoeBlock {
 /// `fused_moe_kernels_available()` says both ports exist.
 #[test]
 fn qwen3_moe_fused_kernel_declines_experts_wider_than_the_dff_bound() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     if std::env::var_os("MLXCEL_FUSED_MOE_MAX_DFF").is_some() {
         eprintln!(
             "skipping: MLXCEL_FUSED_MOE_MAX_DFF is set, so the default bound this test pins is \
@@ -505,6 +506,7 @@ fn qwen3_moe_rope_scaling_reaches_model_layer_and_attention_constructors() {
 
 #[test]
 fn qwen3_moe_graph_rope_uses_linear_scale_and_frequency_tables() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let weights = make_moe_weight_map();
     let q =
         mlxcel_core::from_slice_f32(&[0.1, -0.2, 0.3, -0.1, 0.4, 0.5, -0.3, 0.2], &[1, 2, 2, 2]);

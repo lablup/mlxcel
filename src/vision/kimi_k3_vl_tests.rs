@@ -33,6 +33,7 @@ fn tiny_projector() -> KimiK3Projector {
 
 #[test]
 fn projector_shapes_and_merge_count_mismatch_errors() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let projector = tiny_projector();
 
     // Three merged tokens of [4, 2] flatten to [3, 8] and project to [3, 6].

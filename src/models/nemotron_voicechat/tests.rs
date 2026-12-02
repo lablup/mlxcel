@@ -121,6 +121,7 @@ fn take_llm_weights_renames_onto_nemotron_h_layout() {
 
 #[test]
 fn forward_embeds_to_hidden_matches_forward_on_embedded_ids() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = tiny_voicechat_weights();
     let lm = VoiceChatLanguageModel::from_weights(tiny_text_config(), None, &mut weights, 2.0)
         .expect("tiny VoiceChat LM loads");

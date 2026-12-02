@@ -29,6 +29,7 @@ use crate::models::ssm_a::ssm_a_from_log;
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn mamba_conv_state_shape_plateaus_after_50_steps() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let batch = 1i32;
     let channels = 4i32;
     let k = 4usize; // conv_kernel_size
@@ -648,6 +649,7 @@ fn tiny_mamba_block(use_bcdt_rms: bool, mixer_rms_eps: f32) -> super::MambaBlock
 /// loose to catch a regression back to the double call.
 #[test]
 fn mamba_mixer_norm_applies_the_bridge_norm_exactly_once() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let eps = 1e-6f32;
     let block = tiny_mamba_block(true, eps);
     let x = mlxcel_core::from_slice_f32(&[3.0, 4.0, -2.0, 1.0], &[1, 4]);
@@ -677,6 +679,7 @@ fn mamba_mixer_norm_applies_the_bridge_norm_exactly_once() {
 /// unnormalized, matching the Python reference's `if self.use_bcdt_rms:` gate.
 #[test]
 fn mamba_mixer_norm_is_identity_when_bcdt_rms_disabled() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let block = tiny_mamba_block(false, 1e-6);
     let x = mlxcel_core::from_slice_f32(&[3.0, 4.0, -2.0, 1.0], &[1, 4]);
 
@@ -758,6 +761,7 @@ fn rows(arr: &mlxcel_core::MlxArray) -> Vec<f32> {
 /// without the Falcon-Mamba mixer norm.
 #[test]
 fn mamba_block_prefill_rows_match_token_by_token_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let h = 8usize;
     for use_bcdt_rms in [false, true] {
         for (warm, chunk) in [(0usize, 7usize), (3, 5)] {
@@ -938,6 +942,7 @@ fn mamba_f16_converted_bf16_checkpoint_produces_finite_logits() {
 /// the value an f16 `exp` cannot represent.
 #[test]
 fn mamba_ssm_a_is_float32_and_finite_for_an_f16_a_log() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let a_log = mlxcel_core::astype(
         &mlxcel_core::from_slice_f32(&[0.0, 11.0, 19.5], &[1, 3]),
         dtype::FLOAT16,

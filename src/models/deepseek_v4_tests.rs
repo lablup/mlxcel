@@ -533,6 +533,7 @@ fn v4_rope_padded_freqs_prefix_negate_and_scale() {
 
 #[test]
 fn v4_rope_forward_then_inverse_is_identity() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let rope = V4Rope::new(4, 10000.0, None, 1, &[(8, false), (8, true)]).expect("rope");
     let x = mlxcel_core::from_slice_f32(&noise(2 * 8, 7), &[1, 1, 2, 8]);
     let roped = rope.apply(&x, 37, false);
@@ -599,6 +600,7 @@ fn hc_fixture_weights() -> WeightMap {
 
 #[test]
 fn hyper_connection_matches_reference_sinkhorn_math() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let weights = hc_fixture_weights();
     let hc = hyper::HyperConnection::from_weights(&weights, "hc", 2, 4, 5, 1e-6, 1e-6)
         .expect("hc fixture loads");
@@ -624,6 +626,7 @@ fn hyper_connection_matches_reference_sinkhorn_math() {
 
 #[test]
 fn hc_expand_folds_output_back_into_widened_residual() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let weights = hc_fixture_weights();
     let hc = hyper::HyperConnection::from_weights(&weights, "hc", 2, 4, 5, 1e-6, 1e-6)
         .expect("hc fixture loads");
@@ -649,6 +652,7 @@ fn hc_expand_folds_output_back_into_widened_residual() {
 
 #[test]
 fn hyper_head_collapse_is_sigmoid_gated_sum() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // fn = 0, base = 0, scale = 1 -> pre = sigmoid(0) + eps per lane, so the
     // head must collapse to (0.5 + eps) * sum over the widened axis.
     let mut w = WeightMap::new();
@@ -739,6 +743,7 @@ fn attention_rejects_wrong_shaped_attn_sink() {
 
 #[test]
 fn pooling_cache_prompt_then_decode_emits_full_windows_only() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut pool = PoolingCache::new(4);
     let vals: Vec<f32> = (0..12).map(|v| v as f32).collect(); // [1, 6, 2]
     let kv = mlxcel_core::from_slice_f32(&vals, &[1, 6, 2]);
@@ -800,6 +805,7 @@ fn pooling_cache_prompt_then_decode_emits_full_windows_only() {
 
 #[test]
 fn pooling_cache_eval_state_is_safe_and_neutral_in_every_state() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `eval_state` is a barrier, not a mutation: it must be callable in every
     // state the cache can be in, and a cache driven WITH it must emit exactly
     // what an identically driven cache without it emits.
@@ -886,6 +892,7 @@ fn pooling_cache_eval_state_is_safe_and_neutral_in_every_state() {
 
 #[test]
 fn pooling_cache_remainder_survives_an_overlapping_tail_write() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A prompt-mode call that both completes a window across the previous
     // remainder AND leaves a new remainder reads the old remainder rows out of
     // `buf_kv` (lazily, through `r_kv`) and writes the new tail over the same
@@ -897,7 +904,6 @@ fn pooling_cache_remainder_survives_an_overlapping_tail_write() {
     // full windows (rows 0..8) and a new remainder of 1 written at row 0.
     // Hold the default device so a concurrent CPU-guarded test cannot move
     // this one off the GPU.
-    let _lock = mlxcel_core::streams::lock_default_device();
     let vals: Vec<f32> = (0..18).map(|v| v as f32).collect();
     let mut cache = PoolingCache::new(4);
     let head = mlxcel_core::from_slice_f32(&vals[..4], &[1, 2, 2]);
@@ -928,6 +934,7 @@ fn pooling_cache_remainder_survives_an_overlapping_tail_write() {
 
 #[test]
 fn tiny_model_chunked_prefill_with_pool_remainder_matches_cpu() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Model-level form of the test above. A 14 + 4 split leaves a ratio-4
     // remainder of 2 after the first chunk, and the second chunk completes a
     // window across it while leaving a new remainder of 2, so the tail write
@@ -936,7 +943,6 @@ fn tiny_model_chunked_prefill_with_pool_remainder_matches_cpu() {
     // the logits moved. The split also crosses a window boundary, so it is
     // compared with the same split on the CPU stream rather than with a
     // single pass (see `tiny_model_chunked_prefill_matches_single_pass`).
-    let _lock = mlxcel_core::streams::lock_default_device();
     let args = tiny_args();
     let weights = tiny_weight_map(&args);
     let model = DeepSeekV4Model::from_weights(&weights, &args).expect("tiny model builds");
@@ -987,6 +993,7 @@ const SC_OUT: &[f32] = &[0.8170678, 1.1328485, 1.2514179, -0.66871358];
 
 #[test]
 fn simple_compress_matches_reference_math() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let kv = mlxcel_core::from_slice_f32(SC_KV, &[1, 2, 2, 2]);
     let gate = mlxcel_core::from_slice_f32(SC_GATE, &[1, 2, 2, 2]);
     let ape = mlxcel_core::from_slice_f32(SC_APE, &[2, 2]);
@@ -1007,6 +1014,7 @@ const OC_OUT: &[f32] = &[0.21600919, 0.46424951, 0.756_068_8, 0.713_791_5];
 
 #[test]
 fn overlap_compress_matches_reference_math() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let kv = mlxcel_core::from_slice_f32(OC_KV, &[1, 2, 2, 4]);
     let gate = mlxcel_core::from_slice_f32(OC_GATE, &[1, 2, 2, 4]);
     let ape = mlxcel_core::from_slice_f32(OC_APE, &[2, 4]);
@@ -1055,6 +1063,7 @@ const LSW_OUT: &[f32] = &[-4.1223072e-07, 0.33464255, 0.0, -14.899607, 4.999773]
 
 #[test]
 fn limited_swiglu_clamps_match_reference() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let gate = mlxcel_core::from_slice_f32(LSW_GATE, &[5]);
     let up = mlxcel_core::from_slice_f32(LSW_UP, &[5]);
     let out = limited_swiglu(&gate, &up, 10.0);
@@ -1073,6 +1082,7 @@ const SSP_OUT: &[f32] = &[0.13472167, 0.55969785, 0.83255461, 0.986_953_4, 1.746
 
 #[test]
 fn moe_gate_bias_selects_but_unbiased_scores_weight() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // hidden = 5, experts = 5: x = one-hot rows so logits = gate row dot,
     // with gate weight = I * SSP_IN scaled so scores are exactly
     // sqrtsoftplus(SSP_IN) per expert for x = all-ones? Simpler: hidden = 1,
@@ -1119,6 +1129,7 @@ fn moe_gate_bias_selects_but_unbiased_scores_weight() {
 
 #[test]
 fn moe_gate_hash_routing_takes_indices_from_tid2eid() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let mut w = WeightMap::new();
     put(&mut w, "gate.weight", &[4, 8], 99);
@@ -1236,6 +1247,7 @@ fn positive(n: usize, seed: u32) -> Vec<f32> {
 
 #[test]
 fn hisa_selection_agrees_with_flat_fallback() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // block=2, keep=6 keeps every one of the 6 blocks of Np = 12 pooled
     // rows, so the hierarchy must select exactly what the flat path selects
     // on the same scores.
@@ -1288,6 +1300,7 @@ fn hisa_selection_agrees_with_flat_fallback() {
 
 #[test]
 fn indexer_forward_dispatches_and_respects_visibility() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // End-to-end through the projections and pooling: 48 tokens at ratio 4
     // produce Np = 12 >= index_block * index_keep, so the batched HiSA path
     // runs; the selection must stay inside each row's visible prefix
@@ -1608,6 +1621,7 @@ fn sanitize_rejects_wo_a_plane_that_does_not_divide_into_groups() {
 
 #[test]
 fn tiny_model_prefill_and_decode_produce_finite_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let weights = tiny_weight_map(&args);
     let model = DeepSeekV4Model::from_weights(&weights, &args).expect("tiny model builds");
@@ -1654,6 +1668,7 @@ fn tiny_model_prefill_and_decode_produce_finite_logits() {
 
 #[test]
 fn tiny_model_chunked_prefill_matches_single_pass() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let weights = tiny_weight_map(&args);
     let model = DeepSeekV4Model::from_weights(&weights, &args).expect("tiny model builds");
@@ -1690,6 +1705,7 @@ fn tiny_model_chunked_prefill_matches_single_pass() {
 
 #[test]
 fn tiny_model_cache_barrier_is_observationally_neutral() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let weights = tiny_weight_map(&args);
     let model = DeepSeekV4Model::from_weights(&weights, &args).expect("tiny model builds");
@@ -1822,6 +1838,7 @@ fn eos_token_ids_falls_back_to_default_when_absent_or_empty() {
 /// and that neither hierarchical path does.
 #[test]
 fn hisa_selection_never_returns_a_tail_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).expect("parse");
     cfg["index_keep"] = serde_json::json!(6);
     let args: ModelArgs = serde_json::from_value(cfg).expect("parse");
@@ -1891,6 +1908,7 @@ fn hisa_selection_never_returns_a_tail_row() {
 /// `swiglu_limit`, so dropping the clamp on either side breaks the identity.
 #[test]
 fn routed_and_shared_experts_clamp_swiglu_identically() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     const INTER: i32 = 3;
     let mut cfg: serde_json::Value = serde_json::from_str(tiny_args_json()).expect("parse");
     cfg["moe_intermediate_size"] = serde_json::json!(INTER);
@@ -2019,6 +2037,7 @@ fn use_hierarchy_gates_on_size_and_honours_the_flat_override() {
 /// handed `int32` router indices.
 #[test]
 fn limited_switch_glu_shares_gather_indices_and_is_bit_identical_to_per_call_form() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let weights = tiny_weight_map(&args);
     let moe = DeepseekV4MoE::from_weights(&weights, &args, "model.layers.1.ffn", 1).expect("moe");

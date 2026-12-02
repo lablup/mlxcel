@@ -37,6 +37,7 @@ const BASE: SchedulerConfig = SchedulerConfig {
 
 #[test]
 fn turbo_sigmas_are_shifted_uniform_steps() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let s = LladaScheduler::new(TURBO, 4).unwrap();
     let got = host(s.sigmas());
     // 3s / (1 + 2s) at s = 1, 0.75, 0.5, 0.25, 0.
@@ -48,6 +49,7 @@ fn turbo_sigmas_are_shifted_uniform_steps() {
 
 #[test]
 fn base_schedule_matches_numpy_float64() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // numpy: 1 - (1 - (1 - linspace(0.001, 1, 51)[:-1] ** 1.17) ** 0.8) ** 1.1
     let sigmas = base_unshifted_sigmas(50);
     assert_eq!(sigmas.len(), 51);
@@ -63,6 +65,7 @@ fn base_schedule_matches_numpy_float64() {
 
 #[test]
 fn steps_follow_upstream_formulas() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let s = LladaScheduler::new(TURBO, 4).unwrap();
     let sample = mlxcel_core::from_slice_f32(&[1.0, -2.0], &[2]);
     let prediction = mlxcel_core::from_slice_f32(&[0.5, 0.25], &[2]);

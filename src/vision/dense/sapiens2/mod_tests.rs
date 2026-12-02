@@ -159,6 +159,7 @@ fn pose_boxes_default_empty_clip_and_validate() {
 #[test]
 #[ignore = "requires SAPIENS2_POSE_MODEL, SAPIENS2_POSE_STAGES_REFERENCE and SAPIENS2_POSE_OUTPUT_REFERENCE"]
 fn sapiens2_pose_real_checkpoint_stage_parity() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model_path = std::env::var("SAPIENS2_POSE_MODEL").expect("set SAPIENS2_POSE_MODEL");
     let reference_path = std::env::var("SAPIENS2_POSE_STAGES_REFERENCE")
         .expect("set SAPIENS2_POSE_STAGES_REFERENCE");

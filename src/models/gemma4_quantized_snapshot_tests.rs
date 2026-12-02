@@ -89,6 +89,7 @@ const MODES: [KVCacheMode; 3] = [
 /// A whole-state round trip, from before the ring wraps and from after.
 #[test]
 fn gemma4_layers_round_trip_under_a_quantized_table() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in MODES {
         for tokens in [40, WINDOW + 30] {
             let mut source = layers(mode);
@@ -121,6 +122,7 @@ fn gemma4_layers_round_trip_under_a_quantized_table() {
 /// it and leave it covering the whole snapshot.
 #[test]
 fn a_truncated_gemma4_restore_cuts_every_populated_layer() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in MODES {
         for (stored, target) in [(40, 25), (40, 32), (40, 1), (WINDOW, WINDOW - 1)] {
             let mut source = layers(mode);
@@ -171,6 +173,7 @@ fn a_truncated_gemma4_restore_cuts_every_populated_layer() {
 /// Once a ring has wrapped, the state does not truncate, under any table.
 #[test]
 fn a_wrapped_gemma4_ring_is_not_truncatable_under_a_quantized_table() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in MODES {
         let mut source = layers(mode);
         for t in 0..WINDOW + 30 {

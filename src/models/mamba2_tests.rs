@@ -26,6 +26,7 @@ use mlxcel_core::{dtype, generate::ModelStateSnapshot, utils::slice_axis};
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn mamba2_conv_state_shape_plateaus_after_50_steps() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let batch = 1i32;
     let channels = 8i32;
     let k = 4usize; // conv_kernel_size

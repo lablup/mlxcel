@@ -252,6 +252,7 @@ fn assert_close(a: &[f32], b: &[f32], what: &str) {
 /// sequence's prefill attended over the first sequence's history.
 #[test]
 fn sequence_ids_keep_isolated_state_on_token_and_embedding_paths() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use crate::LanguageModel;
     use mlxcel_core::cache::{SequenceId, SequenceStateLayout};
     use mlxcel_core::generate::BatchedDecodeKind;

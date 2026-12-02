@@ -2853,8 +2853,10 @@ mod tests {
     /// checks availability and runs its graph. Parallel libtest workers can
     /// otherwise observe a temporary CPU guard from an unrelated test and
     /// either skip this test or make the kernel decline midway through it.
-    fn metal_kernel_or_skip() -> Option<mlxcel_core::streams::DefaultDeviceLock> {
-        let device = mlxcel_core::streams::lock_default_device();
+    /// `mlx_test_guard` holds the default-device lock and also keeps the graph
+    /// off the GPU stream while another test evaluates there (issue #3660).
+    fn metal_kernel_or_skip() -> Option<crate::models::embedding_test_support::MlxTestGuard> {
+        let device = crate::models::embedding_test_support::mlx_test_guard();
         if !mlxcel_core::metal_is_available() {
             eprintln!("no Metal backend; the switch_gate_up kernel is Metal, skipping");
             return None;
@@ -2891,6 +2893,7 @@ mod tests {
 
     #[test]
     fn expert_scales_broadcast_over_multiple_tokens_and_experts() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let mut weights = WeightMap::new();
         let gate: Vec<f32> = (0..12).map(|i| (i as f32 + 1.0) / 20.0).collect();
         let up: Vec<f32> = (0..12).map(|i| (i as f32 + 2.0) / 17.0).collect();
@@ -2948,6 +2951,7 @@ mod tests {
 
     #[test]
     fn moe_weighted_sum_preserves_bf16_output_dtype() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let expert_f32 = mlxcel_core::from_slice_f32(
             &[
                 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, //
@@ -2967,6 +2971,7 @@ mod tests {
 
     #[test]
     fn moe_weighted_sum_preserves_f16_output_dtype() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let expert_f32 = mlxcel_core::from_slice_f32(
             &[
                 1.0, 0.0, 3.0, 0.0, 5.0, 0.0, 7.0, 0.0, //
@@ -3486,6 +3491,7 @@ mod tests {
 
     #[test]
     fn stacked_experts_outlive_the_weight_map_they_were_borrowed_from() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // The per-expert stack is now built from pointers borrowed out of the
         // `WeightMap` rather than from copies (issue #948). That is only sound
         // because the C++ `stack` shim copies each refcounted `mx::array` handle
@@ -3880,6 +3886,7 @@ mod tests {
     /// path it wraps.
     #[test]
     fn group_mask_scores_zeroes_only_the_weakest_groups_in_range() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
 
         #[rustfmt::skip]
@@ -3989,6 +3996,7 @@ mod tests {
     /// tie-break order while the weights stay plausible.
     #[test]
     fn group_mask_scores_leaves_scores_untouched_when_topk_group_exceeds_n_group() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
         assert_eq!(
             row_f32(&group_mask_scores(&scores, 4, 5)),
@@ -4000,6 +4008,7 @@ mod tests {
     /// `n_group + k`, zeroing the wrong *number* of groups. Also silent.
     #[test]
     fn group_mask_scores_leaves_scores_untouched_when_topk_group_is_well_past_n_group() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
         assert_eq!(
             row_f32(&group_mask_scores(&scores, 4, 6)),
@@ -4013,6 +4022,7 @@ mod tests {
     /// assertion at all is the point of this test.
     #[test]
     fn group_mask_scores_returns_instead_of_aborting_when_topk_group_is_far_out_of_range() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
         assert_eq!(
             row_f32(&group_mask_scores(&scores, 4, 8)),
@@ -4024,6 +4034,7 @@ mod tests {
     /// silent shape as `n_group + 1`.
     #[test]
     fn group_mask_scores_leaves_scores_untouched_when_topk_group_is_zero() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
         assert_eq!(
             row_f32(&group_mask_scores(&scores, 4, 0)),
@@ -4037,6 +4048,7 @@ mod tests {
     /// regime from the other direction.
     #[test]
     fn group_mask_scores_returns_instead_of_aborting_when_topk_group_is_negative() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
         assert_eq!(
             row_f32(&group_mask_scores(&scores, 4, -1)),
@@ -4053,6 +4065,7 @@ mod tests {
     /// It stays the identity and is not reported as a bad config.
     #[test]
     fn group_mask_scores_is_the_identity_when_topk_group_equals_n_group() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
         assert_eq!(
             row_f32(&group_mask_scores(&scores, 4, 4)),
@@ -4064,6 +4077,7 @@ mod tests {
     /// threw one step before the `topk_group` arithmetic was ever reached.
     #[test]
     fn group_mask_scores_returns_instead_of_aborting_when_experts_do_not_divide_evenly() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
         assert_eq!(
             row_f32(&group_mask_scores(&scores, 3, 2)),
@@ -4075,6 +4089,7 @@ mod tests {
     /// 1)` on a one-expert group axis is out of range and threw.
     #[test]
     fn group_mask_scores_returns_instead_of_aborting_when_a_group_holds_one_expert() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
         assert_eq!(
             row_f32(&group_mask_scores(&scores, 16, 8)),
@@ -4087,6 +4102,7 @@ mod tests {
     /// additionally divided by zero in `experts_per_group`.
     #[test]
     fn group_mask_scores_leaves_scores_untouched_when_grouping_is_disabled() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let scores = grouped_scores_16();
         for n_group in [1, 0, -1] {
             assert_eq!(

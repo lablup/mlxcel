@@ -746,6 +746,7 @@ fn mlx_converted_weights(args: &ModelArgs) -> WeightMap {
 
 #[test]
 fn interleaved_qkv_split_pins_the_head_major_layout() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 1 token, 2 heads of width 4, so the fused projection is 24 channels laid
     // out head-major:
     //
@@ -793,6 +794,7 @@ fn interleaved_qkv_split_pins_the_head_major_layout() {
 
 #[test]
 fn a_flat_three_way_split_would_take_different_channels() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The mistake this family invites: reuse the GPT-2 / GPT-BigCode pattern of
     // slicing the *unreshaped* projection into three contiguous `hidden_size`
     // blocks. With the same 24-channel projection that would take channels
@@ -827,6 +829,7 @@ fn a_flat_three_way_split_would_take_different_channels() {
 
 #[test]
 fn attention_forward_returns_the_interleaved_v_block() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // An end-to-end pin that does not depend on the internal helper. With a
     // single token, attention softmaxes over exactly one key, so its output is V
     // verbatim; with an identity `dense` and no bias, the block output *is* the
@@ -868,6 +871,7 @@ fn attention_forward_returns_the_interleaved_v_block() {
 
 #[test]
 fn partial_rope_leaves_the_unrotated_channels_untouched() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // With `rotary_pct` 0.5 the first 2 of each head's 4 channels rotate. At
     // offset 0 the rotation is the identity, so instead compare against a
     // deliberately wrong full rotation: if `rope_dims` were ignored and the
@@ -911,6 +915,7 @@ fn partial_rope_leaves_the_unrotated_channels_untouched() {
 
 #[test]
 fn batched_partial_rope_leaves_passthrough_channels_bit_exact() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let data: Vec<f32> = (0..16).map(|i| i as f32 * 0.125 - 0.75).collect();
     let q = mlxcel_core::from_slice_f32(&data, &[2, 2, 1, 4]);
     let rotated = mlxcel_core::fast_rope_batched(&q, 2, false, 10_000.0, 1.0, &[3, 9]);
@@ -956,6 +961,7 @@ fn detection_rejects_a_weight_map_with_no_known_layout() {
 
 #[test]
 fn both_layouts_build_the_same_model() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let raw = GptNeoxModel::from_weights(&hf_weights(&args), &args).expect("raw builds");
     let converted =
@@ -1007,6 +1013,7 @@ fn strips_the_registered_buffers_but_keeps_the_real_projection_biases() {
 
 #[test]
 fn the_model_builds_whether_or_not_the_buffers_were_stripped() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `load()` strips before constructing, but `from_weights` is also reachable
     // directly (the owned-weights route), and the graph must simply never ask
     // for those keys.
@@ -1303,6 +1310,7 @@ fn an_untied_config_requires_a_real_embed_out() {
 
 #[test]
 fn parallel_residual_feeds_both_sub_layers_the_same_pre_norm_input() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `out = x + attn(input_layernorm(x)) + mlp(post_attention_layernorm(x))`.
     // Recomputing the sum from the block's own sub-modules pins the wiring
     // rather than the arithmetic: the MLP must read `x`, not the post-attention
@@ -1334,6 +1342,7 @@ fn parallel_residual_feeds_both_sub_layers_the_same_pre_norm_input() {
 
 #[test]
 fn sequential_residual_feeds_the_mlp_the_post_attention_residual() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `h = x + attn(input_layernorm(x)); out = h + mlp(post_attention_layernorm(h))`.
     // The distinguishing input to `post_attention_layernorm` is `h`, not `x`.
     let mut args = tiny_args();
@@ -1365,6 +1374,7 @@ fn sequential_residual_feeds_the_mlp_the_post_attention_residual() {
 
 #[test]
 fn the_two_residual_layouts_are_not_interchangeable() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Both produce identically shaped output from identical weights, so only the
     // values separate them. Running the wrong one is a silent quality
     // regression, not a crash.

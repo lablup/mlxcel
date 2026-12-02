@@ -122,6 +122,7 @@ impl StageExecutor for FakeStageExecutor {
 
 #[test]
 fn stage_worker_loop_preserves_input_order_across_micro_batches() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = PipelineConfig::new(2, 1).unwrap();
     let executors: Vec<Box<dyn StageExecutor>> = vec![
         Box::new(FakeStageExecutor::new(0, FakeStageKind::Entry)),
@@ -158,6 +159,7 @@ fn stage_worker_loop_preserves_input_order_across_micro_batches() {
 
 #[test]
 fn stage_worker_loop_retains_request_scoped_caches_across_runs() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = PipelineConfig::new(2, 1).unwrap();
     let executors: Vec<Box<dyn StageExecutor>> = vec![
         Box::new(FakeStageExecutor::new(0, FakeStageKind::Entry)),
@@ -299,6 +301,7 @@ impl StageExecutor for RowLogitsFinal {
 /// the full output; without it every position comes back.
 #[test]
 fn stage_worker_loop_carries_last_pos_to_the_final_stage() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for honors in [true, false] {
         let config = PipelineConfig::new(2, 1).unwrap();
         let final_stage = RowLogitsFinal::new(honors);

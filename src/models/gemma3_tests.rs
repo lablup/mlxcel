@@ -129,6 +129,7 @@ fn projection_by_projection(
 
 #[test]
 fn a_mixed_bit_mlp_runs_each_projection_on_its_own_layout() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Layer 2 of `mlx-community/gemma-3-1b-it-DQ`: gate and down at 8 bits, up
     // at 4. The fused forward takes one layout for the three and was handed the
     // gate's, which MLX refuses for `up_proj` with an exception that crosses
@@ -152,6 +153,7 @@ fn a_mixed_bit_mlp_runs_each_projection_on_its_own_layout() {
 
 #[test]
 fn a_uniform_mlp_keeps_the_fused_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for bits in [4, 8] {
         let mlp = mlp_quantized_at([bits; 3]);
         assert!(
@@ -334,6 +336,7 @@ fn an_unsupported_scheme_fails_every_layer_not_just_the_global_ones() {
 
 #[test]
 fn global_layer_rope_matches_scaled_positions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `theta_{p,i} = (p * scale) * base^(-2i/head_dim)`, so with `factor = 8` a
     // global layer at cache offset 4096 must rotate exactly as an unscaled
     // layer at position 512. This is the arithmetic the whole issue reduces to,
@@ -618,6 +621,7 @@ pub(crate) mod snapshot_prompt_cache {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn snapshot_restore_matches_cold_decode() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // 24 prefill tokens plus 8 decode steps puts the sliding layer well
         // past its 8-token window, so the ring has wrapped and the restore
         // has to reproduce the ring geometry, not just the buffer contents.
@@ -653,6 +657,7 @@ pub(crate) mod snapshot_prompt_cache {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn appended_prefill_after_a_restore_matches_a_cold_run() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // The server's own shape, which single-token decode after a restore
         // does not reach: turn one prefills and decodes, the snapshot is
         // donated at the end of it, and turn two restores that snapshot and
@@ -692,6 +697,7 @@ pub(crate) mod snapshot_prompt_cache {
     #[test]
     #[ignore = "requires serial MLX execution"]
     fn truncated_restore_matches_a_cold_prefill_of_the_same_prefix() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // Under the 8-token window a 6-token prefill leaves the sliding ring
         // unwrapped, which is the whole precondition for a truncating restore.
         let source = build_wrapper();
@@ -790,6 +796,7 @@ pub(crate) mod snapshot_prompt_cache {
     /// global layer still goes maskless.
     #[test]
     fn prefill_rows_match_token_by_token_decode() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let vocab = VOCAB as usize;
         for (case, (warm, chunk)) in [(0usize, 6usize), (3, 4), (0, 12), (5, 6)]
             .into_iter()
@@ -1109,6 +1116,7 @@ mod cache_attend_entry {
 
     #[test]
     fn global_fp16_layer_takes_the_route_the_block_ran() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         assert_entry_matches_block(
             Cache::Standard(KVCache::new()),
             Cache::Standard(KVCache::new()),
@@ -1123,6 +1131,7 @@ mod cache_attend_entry {
     /// global Int8 layer still runs `update_and_fetch` plus SDPA, op for op.
     #[test]
     fn global_int8_layer_takes_the_route_the_block_ran() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         assert_entry_matches_block(
             Cache::Standard(KVCache::new_with_mode(KVCacheMode::Int8)),
             Cache::Standard(KVCache::new_with_mode(KVCacheMode::Int8)),
@@ -1143,6 +1152,7 @@ mod cache_attend_entry {
     /// the block's ops.
     #[test]
     fn global_turbo4_delegated_layer_decodes_through_the_delegated_route() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let delegated =
             mlxcel_core::cache::turbo::sparse_v::turbo4_delegated_compressed_attention_enabled();
         let mut got = Cache::Standard(KVCache::new_with_mode(KVCacheMode::Turbo4Delegated));
@@ -1170,6 +1180,7 @@ mod cache_attend_entry {
 
     #[test]
     fn sliding_fp16_layer_takes_the_route_the_block_ran_through_the_wrap() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let window = 6;
         assert_entry_matches_block(
             Cache::Rotating(RotatingKVCache::new(window)),
@@ -1186,6 +1197,7 @@ mod cache_attend_entry {
     /// ops for quantized sliding storage as for FP16.
     #[test]
     fn sliding_turbo4_asym_layer_takes_the_route_the_block_ran() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let window = 32;
         assert_entry_matches_block(
             Cache::Rotating(RotatingKVCache::new_with_mode(
@@ -1219,6 +1231,7 @@ mod batched_decode_entry {
     /// `Cache::attend`, the single-row route through the same entry.
     #[test]
     fn batched_decode_matches_single_row_decode_past_the_window() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let wrapper = build_wrapper_with_window(4);
         let vocab = VOCAB as usize;
         let prompts = [ids(0..10), ids(3..10)];
@@ -1281,6 +1294,7 @@ mod paged_sliding;
 // projections unscaled, with no error.
 #[test]
 fn a_gemma3_mlp_preserves_each_projection_global_scale() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::hardware::{QuantMode, QuantModeSupport, quant_mode_support};
     use mlxcel_core::weights::WeightMap;
 

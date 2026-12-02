@@ -302,6 +302,7 @@ fn sample() -> mlxcel_core::UniquePtr<mlxcel_core::MlxArray> {
 
 #[test]
 fn apply_uses_unit_scale_and_the_plain_base_inside_max_position() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let rope = DynamicNtkRope::from_scaling(
         16,
         BASE,
@@ -332,6 +333,7 @@ fn apply_uses_unit_scale_and_the_plain_base_inside_max_position() {
 
 #[test]
 fn apply_uses_the_rescaled_base_past_max_position() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `max_position_embeddings` of 8 puts an 11-position forward past the
     // boundary, which is the only cheap way to exercise the branch that a
     // 32768-token prompt would otherwise be needed for.
@@ -359,6 +361,7 @@ fn apply_uses_the_rescaled_base_past_max_position() {
 
 #[test]
 fn apply_divides_positions_for_a_linear_block() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let rope = DynamicNtkRope::from_scaling(
         16,
         BASE,
@@ -377,6 +380,7 @@ fn apply_divides_positions_for_a_linear_block() {
 
 #[test]
 fn apply_honors_the_traditional_flag() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let rope = DynamicNtkRope::from_scaling(16, BASE, true, MAX_POS, None, "probe")
         .expect("absent block must resolve");
     let x = sample();

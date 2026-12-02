@@ -101,6 +101,7 @@ fn shared_reads_resolve_the_published_layer_lists() {
 
 #[test]
 fn candidate_selection_always_keeps_the_newest_block() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 4 blocks of 8. Block 3 (the newest) carries the lowest score, so only
     // the unconditional keep can select it.
     let mut scores = Vec::new();
@@ -126,6 +127,7 @@ fn candidate_selection_always_keeps_the_newest_block() {
 
 #[test]
 fn candidate_selection_takes_the_highest_scoring_other_blocks() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut scores = Vec::new();
     for (block, value) in [1.0_f32, 10.0, 5.0, f32::NEG_INFINITY].iter().enumerate() {
         let _ = block;
@@ -148,6 +150,7 @@ fn candidate_selection_takes_the_highest_scoring_other_blocks() {
 
 #[test]
 fn candidate_selection_newest_is_the_last_visible_block() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 20 visible entries -> newest block is block 2 (entries 16..23).
     let mut scores = Vec::new();
     for (block, value) in [10.0_f32, 5.0, f32::NEG_INFINITY, f32::NEG_INFINITY]

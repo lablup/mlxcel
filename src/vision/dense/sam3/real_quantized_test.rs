@@ -26,6 +26,7 @@ const CAT_IMAGE: &[u8] = include_bytes!(concat!(
 #[test]
 #[ignore = "loads the real affine 4-bit SAM 3 checkpoint and runs inference"]
 fn pinned_affine_4bit_checkpoint_runs_inference() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Ok(model_dir) = std::env::var("MLXCEL_SAM3_4BIT_MODEL") else {
         eprintln!("skip: MLXCEL_SAM3_4BIT_MODEL is not set");
         return;

@@ -1109,6 +1109,7 @@ static MLX_MEMORY_SERIAL: Mutex<()> = Mutex::new(());
 
 #[test]
 fn observe_worker_exit_releases_the_workers_mlx_cache() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _serial = MLX_MEMORY_SERIAL
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());

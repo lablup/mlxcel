@@ -210,11 +210,13 @@ fn run_variant(variant: &str, checkpoint_variable: &str, queries: usize, masks: 
 #[test]
 #[ignore = "requires authenticated Base checkpoint and ROCm GPU"]
 fn base_raw_and_postprocess_parity() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     run_variant("base", "MLXCEL_TEST_RFDETR_BASE_DIR", 300, false);
 }
 
 #[test]
 #[ignore = "requires authenticated Seg Small checkpoint and ROCm GPU"]
 fn seg_small_raw_and_postprocess_parity() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     run_variant("seg", "MLXCEL_TEST_RFDETR_SEG_DIR", 100, true);
 }

@@ -293,6 +293,7 @@ fn run_case(case: &str, root: &Path, req: &ImageRequest, bounds: &Bounds) {
 #[test]
 #[ignore = "runs the real ideogram-4-fp8 checkpoint (GPU, about 60 GB peak)"]
 fn turbo_512_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some(root) = checkpoint() else { return };
     let mut req = ImageRequest::generate(PROMPT, 0);
     req.extra

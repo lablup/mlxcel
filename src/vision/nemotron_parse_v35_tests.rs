@@ -111,6 +111,7 @@ fn close(x: &MlxArray, y: &MlxArray, tol: f32) {
 
 #[test]
 fn causal_prefix_matches_concatenation_chunked_and_left_padded_prefill() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let m = model(&weights());
     let page = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(64, 16, image::Rgb([255; 3])));
     let text = [2, 0, 1, 42];
@@ -187,6 +188,7 @@ fn causal_prefix_matches_concatenation_chunked_and_left_padded_prefill() {
 
 #[test]
 fn packed_vision_weights_match_dense_and_reject_bad_sidecars() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut w = weights();
     let mut dense_weights = weights();
     for key in [

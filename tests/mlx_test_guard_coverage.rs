@@ -26,6 +26,7 @@
 //! It is a plain text scan with no crate dependencies. Braces inside string,
 //! char and comment text are skipped while matching the function body.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -97,19 +98,66 @@ fn body_end(src: &str, start: usize) -> Option<usize> {
     None
 }
 
-/// True when `body` calls one of `names` as a function (`name(` or `name::<`),
-/// not preceded by an identifier character.
+/// The identifiers `body` calls as functions (`name(` or `name::<`), not
+/// counting a match that is the tail of a longer identifier or one inside a
+/// line comment or string literal. A method call
+/// keeps its dot (`.eval`) and an associated function keeps its type
+/// (`Tokenizer::from_bytes`), so a free function name never matches a method
+/// or constructor of the same name on an unrelated type. Module paths
+/// (`mlxcel_core::zeros`, `mx::eval`) reduce to the bare name.
+fn called_names(body: &str) -> Vec<(usize, &str)> {
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let b = body.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let char_literal = i > 0 && b[i - 1] == b'\'' && b.get(i + 1) == Some(&b'\'');
+        if b[i] == b'"' && !char_literal {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                i += 1 + usize::from(b[i] == b'\\');
+            }
+            i += 1;
+            continue;
+        }
+        if !is_ident(b[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && is_ident(b[i]) {
+            i += 1;
+        }
+        let rest = &body[i..];
+        if rest.starts_with('(') || rest.starts_with("::<") {
+            let method = start > 0 && b[start - 1] == b'.';
+            let mut from = start - usize::from(method);
+            if start >= 2 && &b[start - 2..start] == b"::" {
+                let mut seg = start - 2;
+                while seg > 0 && is_ident(b[seg - 1]) {
+                    seg -= 1;
+                }
+                if b[seg].is_ascii_uppercase() {
+                    from = seg;
+                }
+            }
+            out.push((start, &body[from..i]));
+        }
+    }
+    out
+}
+
+/// True when `body` calls one of `names` as a function.
 fn calls_any(body: &str, names: &[String]) -> bool {
-    names.iter().any(|f| {
-        body.match_indices(f.as_str()).any(|(i, _)| {
-            let before_ok = body[..i]
-                .chars()
-                .next_back()
-                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
-            let rest = &body[i + f.len()..];
-            before_ok && (rest.starts_with('(') || rest.starts_with("::<"))
-        })
-    })
+    called_names(body)
+        .into_iter()
+        .any(|(_, c)| names.iter().any(|f| f == c))
 }
 
 /// One parsed `fn`: name, byte range of its body, and whether `#[test]`
@@ -129,6 +177,11 @@ fn parse_fns(src: &str) -> Vec<FnItem> {
             .next_back()
             .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
         {
+            continue;
+        }
+        // `fn name` quoted in a comment is not a definition.
+        let line_start = src[..pos].rfind('\n').map_or(0, |i| i + 1);
+        if src[line_start..pos].contains("//") {
             continue;
         }
         let name: String = src[pos + 3..]
@@ -177,20 +230,85 @@ fn parse_fns(src: &str) -> Vec<FnItem> {
 /// take the guard itself (found by iterating to a fixed point). A helper that
 /// takes the guard is the one place that holds it, so its callers are fine.
 fn unguarded_tests(src: &str, harness_fns: &[String]) -> Vec<(String, usize)> {
+    unguarded_tests_by(
+        src,
+        harness_fns,
+        Some("batched_decode_harness::"),
+        &[],
+        None,
+    )
+}
+
+/// The scan behind [`unguarded_tests`] and [`unguarded_eval_tests`].
+///
+/// `triggers` are the calls that make a test need the guard, `marker` is an
+/// optional path prefix that does the same, and a test that calls one of
+/// `guard_helpers` (non-test functions anywhere under `src/` that take the
+/// guard for their caller) counts as guarded. With `helper_scope`, only
+/// helpers defined inside those byte ranges are followed.
+fn unguarded_tests_by(
+    src: &str,
+    triggers: &[String],
+    marker: Option<&str>,
+    guard_helpers: &[String],
+    helper_scope: Option<&[std::ops::Range<usize>]>,
+) -> Vec<(String, usize)> {
     let fns = parse_fns(src);
-    let mut names: Vec<String> = harness_fns.to_vec();
+    let calls: Vec<Vec<(usize, &str)>> = fns
+        .iter()
+        .map(|f| called_names(&src[f.start..f.end]))
+        .collect();
+    let mut guards: HashSet<&str> = guard_helpers.iter().map(String::as_str).collect();
+    guards.insert("mlx_test_guard");
+    // This file's own guard-taking helpers, such as a `guard()` wrapper.
+    loop {
+        let before = guards.len();
+        for (i, f) in fns.iter().enumerate() {
+            if !f.is_test && calls[i].iter().any(|(_, c)| guards.contains(c)) {
+                guards.insert(f.name.as_str());
+            }
+        }
+        if guards.len() == before {
+            break;
+        }
+    }
+    let mut names: HashSet<&str> = triggers.iter().map(String::as_str).collect();
+    // Offset of the first guard acquisition in the body; a guard helper itself
+    // holds the guard from its first byte.
+    let first_guard = |i: usize| {
+        if guards.contains(fns[i].name.as_str()) {
+            return Some(0);
+        }
+        calls[i]
+            .iter()
+            .find(|(_, c)| guards.contains(c))
+            .map(|&(at, _)| at)
+    };
+    let first_trigger = |i: usize, names: &HashSet<&str>| {
+        let body = &src[fns[i].start..fns[i].end];
+        let call = calls[i]
+            .iter()
+            .find(|(_, c)| names.contains(c))
+            .map(|&(at, _)| at);
+        let mark = marker.and_then(|m| body.find(m));
+        call.into_iter().chain(mark).min()
+    };
+    // Needs the guard and reaches a trigger before acquiring it: a test that
+    // builds its weights first and calls a guard-taking helper afterwards
+    // still runs MLX work unguarded.
+    let unguarded = |i: usize, names: &HashSet<&str>| {
+        first_trigger(i, names).is_some_and(|t| first_guard(i).is_none_or(|g| g > t))
+    };
     loop {
         let before = names.len();
-        for f in fns
-            .iter()
-            .filter(|f| !f.is_test && !f.name.starts_with('$'))
-        {
-            let body = &src[f.start..f.end];
-            if !names.contains(&f.name)
-                && (body.contains("batched_decode_harness::") || calls_any(body, &names))
-                && !body.contains("mlx_test_guard()")
+        for (i, f) in fns.iter().enumerate() {
+            if !f.is_test
+                && !f.name.starts_with('$')
+                && helper_scope.is_none_or(|scope| scope.iter().any(|r| r.contains(&f.start)))
+                && !names.contains(f.name.as_str())
+                && unguarded(i, &names)
             {
-                names.push(f.name.clone());
+                names.insert(f.name.as_str());
             }
         }
         if names.len() == before {
@@ -198,13 +316,9 @@ fn unguarded_tests(src: &str, harness_fns: &[String]) -> Vec<(String, usize)> {
         }
     }
     fns.iter()
-        .filter(|f| f.is_test)
-        .filter(|f| {
-            let body = &src[f.start..f.end];
-            (body.contains("batched_decode_harness::") || calls_any(body, &names))
-                && !body.contains("mlx_test_guard()")
-        })
-        .map(|f| {
+        .enumerate()
+        .filter(|&(i, f)| f.is_test && unguarded(i, &names))
+        .map(|(_, f)| {
             let line = src[..f.start].bytes().filter(|&c| c == b'\n').count() + 1;
             (f.name.clone(), line)
         })
@@ -379,4 +493,300 @@ fn guards_before_dispatch() {
             format!("{}: takes_guard_too_late", module.display()),
         ]
     );
+}
+
+// Every lib test that evaluates an MLX graph or reads an array back must hold
+// `mlx_test_guard()` (issue #3660). MLX's CUDA command encoder is per stream
+// and not thread safe, so two tests evaluating on the default GPU stream at
+// once abort the lib test binary with "invalid memory registered when calling
+// Gather::eval_gpu" under `cargo test --lib -- --test-threads=4`.
+
+/// Calls that run an MLX graph or copy an array to the host. Building a graph
+/// is lazy and does not need the guard; these are where the GPU work happens.
+const EVAL_CALLS: &[&str] = &[
+    "eval",
+    ".eval",
+    "try_eval",
+    "eval_all",
+    "async_eval",
+    "item_f32",
+    "item_i32",
+    "item_i64",
+    "item_bool",
+    "array_to_raw_bytes",
+    "try_array_to_raw_bytes",
+    "array_evaluated_bytes",
+    "array_to_vec_f32",
+];
+
+/// Paths under `src/` that belong to the binary crate or to another workspace
+/// crate, where `crate::models::embedding_test_support` does not exist.
+const OUTSIDE_LIB_CRATE: &[&str] = &["lib/", "bin/", "commands/", "main.rs", "main_tests.rs"];
+
+/// `path:test` entries that evaluate without the guard on purpose. Keep it
+/// empty unless a test provably never reaches a GPU stream.
+const EVAL_GUARD_ALLOWLIST: &[&str] = &[];
+
+/// Function names defined exactly once under `src/`, the only ones safe to
+/// resolve across files by name.
+fn defined_once(sources: &[(String, String)]) -> HashSet<String> {
+    let mut count: std::collections::HashMap<String, usize> = Default::default();
+    for (_, src) in sources {
+        for f in parse_fns(src) {
+            *count.entry(f.name).or_default() += 1;
+        }
+    }
+    count
+        .into_iter()
+        .filter(|&(_, n)| n == 1)
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Non-test functions that take the guard for their caller, such as a gate
+/// helper shared by several files, found by iterating to a fixed point. Only
+/// names defined once in the crate count here; a module's own `guard()`
+/// wrapper is found per file by [`unguarded_tests_by`]. A test calling one of
+/// them must not take the non-reentrant guard again.
+fn guard_helpers(sources: &[(String, String)]) -> Vec<String> {
+    let once = defined_once(sources);
+    let mut helpers = vec!["mlx_test_guard".to_string()];
+    let sources: Vec<_> = sources
+        .iter()
+        .filter(|(_, src)| src.contains("mlx_test_guard()"))
+        .collect();
+    let parsed: Vec<_> = sources.iter().map(|(_, src)| parse_fns(src)).collect();
+    loop {
+        let before = helpers.len();
+        for ((_, src), fns) in sources.iter().copied().zip(&parsed) {
+            for f in fns.iter().filter(|f| !f.is_test && once.contains(&f.name)) {
+                if !helpers.contains(&f.name) && calls_any(&src[f.start..f.end], &helpers) {
+                    helpers.push(f.name.clone());
+                }
+            }
+        }
+        if helpers.len() == before {
+            return helpers;
+        }
+    }
+}
+
+/// [`EVAL_CALLS`] plus the non-test helpers in shared test-support modules (a
+/// path with `test_support` in it, or a `testing.rs`) that reach one of them without taking the
+/// guard, found by iterating to a fixed point. Tests call readback helpers
+/// from those modules, which a same-file scan cannot see. Only names defined
+/// once in the crate are followed, and other files not at all: names such as
+/// `new`, `run` or `values` are too generic to resolve by name, and following
+/// them flags CPU-only tests.
+fn eval_triggers(sources: &[(String, String)], guard_helpers: &[String]) -> Vec<String> {
+    let mut triggers: Vec<String> = EVAL_CALLS.iter().map(|s| s.to_string()).collect();
+    let guards: HashSet<&str> = guard_helpers.iter().map(String::as_str).collect();
+    let once = defined_once(sources);
+    let mut helpers: Vec<(String, Vec<(usize, &str)>)> = Vec::new();
+    for (_, src) in sources
+        .iter()
+        .filter(|(rel, _)| rel.contains("test_support") || rel.ends_with("testing.rs"))
+    {
+        for f in parse_fns(src)
+            .into_iter()
+            .filter(|f| once.contains(&f.name))
+        {
+            let body = &src[f.start..f.end];
+            let calls = called_names(body);
+            if !(f.is_test
+                || f.name.starts_with('$')
+                || guards.contains(f.name.as_str())
+                || body.contains("mlx_test_guard()")
+                || calls.iter().any(|(_, c)| guards.contains(c)))
+            {
+                helpers.push((f.name, calls));
+            }
+        }
+    }
+    let mut known: HashSet<String> = triggers.iter().cloned().collect();
+    loop {
+        let before = known.len();
+        for (name, calls) in &helpers {
+            if !known.contains(name) && calls.iter().any(|(_, c)| known.contains(*c)) {
+                known.insert(name.clone());
+                triggers.push(name.clone());
+            }
+        }
+        if known.len() == before {
+            return triggers;
+        }
+    }
+}
+
+/// Byte ranges of `src` that hold test-only code: the whole file for a test or
+/// test-support module, otherwise each `#[cfg(test)] mod` block. Helpers are
+/// followed only there; a production function in the same file (a config
+/// estimator, a loader) is not a test helper, and following it by name flags
+/// CPU-only tests.
+fn test_only_ranges(rel: &str, src: &str) -> Vec<std::ops::Range<usize>> {
+    let stem = rel.rsplit('/').next().unwrap_or(rel);
+    if stem.ends_with("tests.rs") || rel.contains("test_support") || stem == "testing.rs" {
+        return std::iter::once(0..src.len()).collect();
+    }
+    src.match_indices("#[cfg(test)]")
+        .filter_map(|(at, _)| {
+            let rest = src[at..].trim_start_matches("#[cfg(test)]").trim_start();
+            let is_mod = rest.starts_with("mod ") || rest.starts_with("pub(crate) mod ");
+            let open = at + src[at..].find('{')?;
+            let semi = src[at..].find(';').map(|n| at + n);
+            (is_mod && semi.is_none_or(|semi| semi > open))
+                .then(|| body_end(src, open).map(|end| open..end))
+                .flatten()
+        })
+        .collect()
+}
+
+/// `(function name, 1-based line)` for each test that touches MLX arrays,
+/// directly, through a test helper in the same file, or through one of
+/// `triggers`, before holding the guard.
+fn unguarded_eval_tests(
+    rel: &str,
+    src: &str,
+    triggers: &[String],
+    guard_helpers: &[String],
+) -> Vec<(String, usize)> {
+    let scope = test_only_ranges(rel, src);
+    unguarded_tests_by(src, triggers, None, guard_helpers, Some(&scope))
+}
+
+#[test]
+fn mlx_evaluating_lib_tests_take_mlx_test_guard() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&root, &mut files);
+    files.sort();
+    let sources: Vec<(String, String)> = files
+        .iter()
+        .filter_map(|file| {
+            let rel = file
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            if OUTSIDE_LIB_CRATE.iter().any(|p| rel.starts_with(p)) {
+                return None;
+            }
+            let src = fs::read_to_string(file)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", file.display()));
+            Some((rel, src))
+        })
+        .collect();
+    let helpers = guard_helpers(&sources);
+    let triggers = eval_triggers(&sources, &helpers);
+
+    let mut missing = Vec::new();
+    for (rel, src) in sources.iter().filter(|(_, src)| src.contains("#[test]")) {
+        for (name, line) in unguarded_eval_tests(rel, src, &triggers, &helpers) {
+            if !EVAL_GUARD_ALLOWLIST.contains(&format!("{rel}:{name}").as_str()) {
+                missing.push(format!("src/{rel}:{line} {name}"));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "{} test(s) evaluate MLX arrays without \
+         `let _guard = crate::models::embedding_test_support::mlx_test_guard();` \
+         as their first statement (issue #3660):\n{}",
+        missing.len(),
+        missing.join("\n")
+    );
+}
+
+#[test]
+fn eval_scanner_flags_readbacks_and_accepts_guard_helpers() {
+    let src = r#"
+fn readback(x: &MlxArray) -> f32 {
+    mlxcel_core::item_f32(x)
+}
+
+fn guard() -> MlxTestGuard {
+    crate::models::embedding_test_support::mlx_test_guard()
+}
+
+#[test]
+fn evaluates() {
+    let x = mlxcel_core::from_slice_f32(&[1.0], &[1]);
+    mlxcel_core::eval(&x);
+}
+
+#[test]
+fn reads_back_through_a_helper() {
+    readback(&mlxcel_core::ones(&[1], F32));
+}
+
+#[test]
+fn evaluates_with_a_method_call() {
+    cache.eval();
+}
+
+#[test]
+fn guarded() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    mlxcel_core::eval(&x);
+}
+
+#[test]
+fn guarded_by_a_module_wrapper() {
+    let _guard = guard();
+    mlxcel_core::eval(&x);
+}
+
+#[test]
+fn cpu_only() {
+    let _ = mlxcel_core::add(&a, &b);
+    let _ = re_eval(&a) + model.evaluate(&a) + Tokenizer::from_bytes(&b);
+    // eval(&a) in a comment, and "eval(" in a string, are not calls.
+    let label = "eval(";
+}
+"#;
+    // A readback helper in a shared test-support file counts as a trigger in
+    // every other file, while a production function of the same shape does not.
+    let support = "pub(crate) fn to_vec_f32(x: &MlxArray) -> Vec<f32> {\n    \
+                   bytes(mlxcel_core::array_to_raw_bytes(x))\n}\n";
+    let production = "pub(crate) fn forward_logits(x: &MlxArray) {\n    eval(x);\n}\n";
+    let sources = vec![
+        ("models/x_tests.rs".to_string(), src.to_string()),
+        ("models/x_test_support.rs".to_string(), support.to_string()),
+        ("models/x.rs".to_string(), production.to_string()),
+    ];
+    let helpers = guard_helpers(&sources);
+    assert!(helpers.contains(&"guard".to_string()));
+    let triggers = eval_triggers(&sources, &helpers);
+    assert!(triggers.contains(&"to_vec_f32".to_string()));
+    assert!(!triggers.contains(&"forward_logits".to_string()));
+    let other = "#[test]\nfn a() {\n    to_vec_f32(&x);\n}\n#[test]\nfn b() {\n    forward_logits(&x);\n}\n";
+    let hits: Vec<String> = unguarded_eval_tests("models/y_tests.rs", other, &triggers, &helpers)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(hits, ["a"]);
+    let hits: Vec<String> = unguarded_eval_tests("models/x_tests.rs", src, &triggers, &helpers)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(
+        hits,
+        [
+            "evaluates",
+            "reads_back_through_a_helper",
+            "evaluates_with_a_method_call"
+        ]
+    );
+
+    // In a production file only the `#[cfg(test)]` module is test code: a
+    // production function that touches MLX is not followed by name.
+    let production = "pub fn estimate(cfg: &Config) -> u64 {\n    mlxcel_core::eval(&w);\n    0\n}\n\
+                      #[cfg(test)]\nmod tests {\n    fn tiny() {\n        mlxcel_core::eval(&w);\n    }\n\
+                      #[test]\n    fn cpu() {\n        estimate(&cfg);\n    }\n\
+                      #[test]\n    fn gpu() {\n        tiny();\n    }\n}\n";
+    let hits: Vec<String> = unguarded_eval_tests("models/x.rs", production, &triggers, &helpers)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(hits, ["gpu"]);
 }

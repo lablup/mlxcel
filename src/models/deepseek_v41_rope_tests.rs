@@ -27,6 +27,7 @@ fn values(count: usize) -> Vec<f32> {
 /// offsets. This pins the transpose.
 #[test]
 fn rank_four_rotates_the_token_axis_not_the_head_axis() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let rope = V41Rope::new(2, 10_000.0, None).expect("rope");
     // [B=1, L=3, H=2, D=2]; both heads of each position hold the same pair.
     let mut data = Vec::new();
@@ -58,6 +59,7 @@ fn rank_four_rotates_the_token_axis_not_the_head_axis() {
 /// `(first_group + j) * ratio`.
 #[test]
 fn compressed_groups_rotate_at_the_scaled_group_offset() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let rope = V41Rope::new(2, 10_000.0, None).expect("rope");
     // [B=1, G=2, D=2], each group a single pair (1, 0), so the rotation is
     // (cos, sin) of the group's absolute angle.
@@ -83,6 +85,7 @@ fn compressed_groups_rotate_at_the_scaled_group_offset() {
 /// The inverse rotation undoes the forward one on the rank-4 path.
 #[test]
 fn inverse_rope_restores_the_query_tensor() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let rope = V41Rope::new(2, 10_000.0, None).expect("rope");
     let x = mlxcel_core::from_slice_f32(&values(12), &[1, 3, 2, 2]);
     let forward = rope.apply(&x, 5, 1.0, false);

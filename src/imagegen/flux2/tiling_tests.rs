@@ -45,6 +45,7 @@ fn latent(h: i32, w: i32) -> UniquePtr<MlxArray> {
 
 #[test]
 fn tiled_decode_equals_untiled_for_a_local_decoder() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 64x48 latent cells = a 512x384 image; FLUX.2 tiles of 128 px (16 cells)
     // with an 8-cell (64 px) overlap.
     let z = latent(64, 48);

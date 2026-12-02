@@ -187,6 +187,7 @@ fn tiny_routed_weights(args: &ModelArgs) -> WeightMap {
 
 #[test]
 fn correction_bias_changes_selection_not_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut args = tiny_routed_args();
     args.hidden_size = 4;
     let mut weights = tiny_routed_weights(&args);
@@ -225,6 +226,7 @@ fn correction_bias_changes_selection_not_weights() {
 
 #[test]
 fn correction_bias_loads_from_moe_statics_and_squeezes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut args = tiny_routed_args();
     args.moe_num_experts = 4;
     let mut weights = tiny_routed_weights(&args);
@@ -266,6 +268,7 @@ fn correction_bias_loads_from_moe_statics_and_squeezes() {
 
 #[test]
 fn router_runs_in_f32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut args = tiny_routed_args();
     args.hidden_size = 2;
     args.moe_num_experts = 2;
@@ -289,6 +292,7 @@ fn router_runs_in_f32() {
 
 #[test]
 fn quantized_router_runs_in_f32_with_bf16_scales() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut args = tiny_routed_args();
     args.hidden_size = 64;
     args.moe_num_experts = 2;
@@ -389,11 +393,13 @@ fn checkpoint_layout_loads_fused_shared_glu_at_stored_width() {
 
 #[test]
 fn checkpoint_layout_stacks_numbered_experts_in_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     check_numbered_expert_planes(false);
 }
 
 #[test]
 fn checkpoint_layout_stacks_affine_expert_planes_in_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     check_numbered_expert_planes(true);
 }
 

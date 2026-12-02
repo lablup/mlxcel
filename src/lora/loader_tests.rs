@@ -97,6 +97,7 @@ fn test_compute_lora_delta_peft_format() {
 
 #[test]
 fn test_fuse_lora_weights_basic() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Create base weights
     let mut base_weights = WeightMap::new();
     base_weights.insert(
@@ -135,6 +136,7 @@ fn test_fuse_lora_weights_basic() {
 /// give.
 #[test]
 fn an_integer_lora_pair_fuses_like_the_same_values_in_f32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // mlx-lm orientation: a = [in=4, rank=2], b = [rank=2, out=3].
     let a_values: Vec<i32> = vec![1, -2, 0, 3, 2, 1, -1, 0];
     let b_values: Vec<i32> = vec![1, 0, 2, -1, 3, 1];
@@ -199,6 +201,7 @@ fn an_integer_lora_pair_fuses_like_the_same_values_in_f32() {
 /// removing the adapter's cost (Qwen3-1.7B bf16: 65 -> 27 tok/s).
 #[test]
 fn a_fused_weight_keeps_the_base_dtype() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for dtype in [
         mlxcel_core::dtype::BFLOAT16,
         mlxcel_core::dtype::FLOAT16,
@@ -291,6 +294,7 @@ fn conv1d_layout_detection_reads_the_fused_qkv_projection() {
 
 #[test]
 fn conv1d_checkpoint_rejects_fusion_into_the_square_attention_c_proj() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The case that produces no error today: base and delta are both
     // [n_embd, n_embd], the add broadcasts, and the model silently runs
     // `W + Dᵀ` after `conv1d_linear` transposes at construction time.
@@ -392,6 +396,7 @@ fn conv1d_checkpoint_reports_every_affected_projection_at_once() {
 
 #[test]
 fn conv1d_checkpoint_still_fuses_an_adapter_that_targets_nothing_transposed() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The verdict is whole-map, but the rejection is per-target: an adapter that
     // never lands on a Conv1D-stored projection is unaffected.
     let args = tiny_args();
@@ -414,6 +419,7 @@ fn conv1d_checkpoint_still_fuses_an_adapter_that_targets_nothing_transposed() {
 
 #[test]
 fn an_already_transposed_gpt2_checkpoint_still_fuses_correctly() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The guard must not misfire on the layout adapters are actually published
     // against: an MLX conversion, whose projections are already [out, in].
     let args = tiny_args();
@@ -447,6 +453,7 @@ fn an_already_transposed_gpt2_checkpoint_still_fuses_correctly() {
 
 #[test]
 fn a_transposed_base_weight_is_reported_instead_of_reaching_mlx_add() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // No `c_attn` anywhere, so only the generic shape guard can catch this.
     let mut base = WeightMap::new();
     base.insert(
@@ -546,6 +553,7 @@ fn the_fusion_loop_refuses_a_packed_width_delta_on_a_quantized_linear() {
 
 #[test]
 fn a_quantized_target_is_refused_before_any_dense_pair_is_written() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The dense `mlp.up_proj` pair sorts ahead of the quantized `q_proj`; the
     // refusal is taken up front, so the dense weight is not touched either.
     let q_layer = "model.layers.0.self_attn.q_proj";
@@ -703,6 +711,7 @@ fn fused_count_reports_applied_pairs() {
 
 #[test]
 fn a_peft_base_layer_pair_resolves_to_the_wrapped_weight() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // HuggingFace PEFT wraps the frozen projection, so `<layer>.base_layer`
     // has to resolve to `<layer>.weight`. Dropping the no-match fallback must
     // not lose that.
@@ -780,6 +789,7 @@ fn an_adapter_that_applies_nothing_is_refused() {
 
 #[test]
 fn a_valid_adapter_directory_still_applies_and_names_its_directory_on_failure() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dir = temp_dir("valid");
     let mut tensors = adapter_pair_tensors("layer", 4, 2, 3);
     tensors.insert("layer.m".to_string(), ones_vector(3));

@@ -137,6 +137,7 @@ fn noise_fnv(seed: u64) -> (u32, Vec<f32>) {
 
 #[test]
 fn initial_noise_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let want = parity();
     let (fnv, head) = noise_fnv(SEED);
     for case in ["gen", "rgba"] {
@@ -447,6 +448,7 @@ fn run_cases(checkpoint: &str, cases: &[(&str, &str)]) -> Vec<CaseResult> {
 #[test]
 #[ignore = "runs the real bf16 Ming-Image checkpoint (GPU, ~55 GB peak)"]
 fn bf16_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let results = run_cases(
         "ming-image-0.1-design",
         &[("gen", GEN_PROMPT), ("rgba", RGBA_PROMPT)],
@@ -506,6 +508,7 @@ fn bf16_matches_upstream() {
 #[test]
 #[ignore = "runs the real 4-bit Ming-Image checkpoint (GPU); recorded, not gated"]
 fn q4_is_recorded_against_upstream_on_the_same_checkpoint() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let results = run_cases("ming-image-0.1-design-mlx-4bit", &[("q4", GEN_PROMPT)]);
     let r = &results[0];
     eprintln!(
@@ -568,6 +571,7 @@ fn denoise_without_cap2(model: &MingImageModel, cap_feats: &MlxArray) -> UniqueP
 #[test]
 #[ignore = "runs the real bf16 Ming-Image denoiser (GPU); needs MLXCEL_MING_IMAGE_ORACLE_DIR"]
 fn bf16_on_upstream_conditioning_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let root = model_dir("ming-image-0.1-design").expect("models/mlx/ming-image-0.1-design");
     if std::env::var_os("MLXCEL_MING_IMAGE_ORACLE_DIR").is_none() {
         eprintln!("skipping: set MLXCEL_MING_IMAGE_ORACLE_DIR");

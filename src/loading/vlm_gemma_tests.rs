@@ -448,6 +448,7 @@ fn tensor_bytes(weights: &WeightMap, key: &str) -> Vec<u8> {
 /// loader is told so it can give the text config the layout.
 #[test]
 fn an_nvfp4_checkpoint_is_repacked_on_the_gemma3_vlm_route() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dir = tempfile::tempdir().expect("tempdir");
     let base = "model.layers.0.mlp.gate_proj";
     let mut planes = Vec::new();

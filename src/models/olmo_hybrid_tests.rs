@@ -529,6 +529,7 @@ fn sanitize_drops_a_tied_head_and_transposes_conv_weights() {
 /// onto the native key names and builds.
 #[test]
 fn transforms_five_norm_names_are_undone() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_config();
     let weights = tiny_weights(&config);
     let mut renamed = WeightMap::new();

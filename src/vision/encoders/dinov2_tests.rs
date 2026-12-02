@@ -225,6 +225,7 @@ fn assert_probes(array: &MlxArray, expected: &[(usize, f32)]) {
 
 #[test]
 fn positional_interpolation_matches_hugging_face_modes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tokens = filled(&[1, 1441, 2], 0.0);
     let mut model = tiny_model(518, 14, 1, 0);
     let identity_tokens = filled(&[1, 1370, 2], 0.0);
@@ -278,6 +279,7 @@ fn positional_interpolation_matches_hugging_face_modes() {
 
 #[test]
 fn masks_registers_and_zero_register_path_preserve_token_contract() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let image = filled(&[1, 4, 4, 3], 0.0);
     let model = tiny_model(4, 2, 1, 2);
     let mask_values = mlxcel_core::from_slice_f32(&[1.0, 0.0, 0.0, 0.0], &[1, 4]);
@@ -350,6 +352,7 @@ fn public_scoped_constructor_keeps_parent_checkpoint_reusable() {
 
 #[test]
 fn intermediate_layers_are_normalized_ordered_and_exclude_registers() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut model = tiny_model(4, 2, 12, 2);
     model.config.intermediate_layers = vec![4, 11];
     let image = filled(&[1, 4, 4, 3], 0.0);
@@ -403,6 +406,7 @@ fn invalid_spatial_shapes_and_size_configs_are_rejected() {
 
 #[test]
 fn sanitizer_fuses_hf_projections_and_keeps_convolution_channels_last() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use super::super::dinov2_weights::sanitize_weights;
 
     let mut weights = WeightMap::new();
@@ -542,6 +546,7 @@ fn run_reference(checkpoint: PathBuf, fixture_name: &str, expected_tokens: usize
 
 #[test]
 fn public_hf_small_checkpoints_match_reference_outputs() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Ok(standard) = std::env::var("MLXCEL_TEST_DINOV2_SMALL_DIR") else {
         eprintln!("skipping DINOv2 reference parity: MLXCEL_TEST_DINOV2_SMALL_DIR is unset");
         return;
@@ -552,7 +557,6 @@ fn public_hf_small_checkpoints_match_reference_outputs() {
         );
         return;
     };
-    let _device_lock = mlxcel_core::streams::lock_default_device();
     let _cpu_device = mlxcel_core::streams::DefaultDeviceGuard::cpu();
     run_reference(PathBuf::from(standard), "small_reference.safetensors", 257);
     run_reference(

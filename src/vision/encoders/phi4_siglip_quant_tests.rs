@@ -52,6 +52,7 @@ fn maps() -> (WeightMap, WeightMap) {
 
 #[test]
 fn quantized_phi4_position_resize_matches_explicit_dequantize() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (packed, dense) = maps();
     let config = Phi4SigLipVisionConfig {
         hidden_size: 64,

@@ -256,6 +256,7 @@ mod tests {
 
     #[test]
     fn video_clip_patches_frame_major_with_t_h_w_grid() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // patch 14, merge 2 -> crop unit 28. 56x56 frames -> (4,4) grid = 16
         // patches per frame. A 3-frame clip -> 48 patches, grid (3, 4, 4).
         let proc = KimiVLProcessor::new(14, [2, 2], 4096);
@@ -284,6 +285,7 @@ mod tests {
 
     #[test]
     fn clip_normalization_is_applied() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // A constant gray (128/255) image normalizes to (128/255 - mean)/std.
         let proc = KimiVLProcessor::new(14, [2, 2], 4096);
         let (pixels, _) = proc.preprocess_with_grid(&[gray(28, 28)]);

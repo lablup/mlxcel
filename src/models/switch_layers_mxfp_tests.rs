@@ -64,7 +64,7 @@
 //! decode, bf16 and f16) to show the bound is not tuned to one GPU.
 
 use mlxcel_core::layers::UnifiedLinear;
-use mlxcel_core::streams::{DefaultDeviceGuard, lock_default_device};
+use mlxcel_core::streams::DefaultDeviceGuard;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
 
@@ -460,7 +460,7 @@ fn check_dense(
 /// compare against the wrong numbers.
 #[test]
 fn mxfp_host_decode_matches_mlx_dequantize() {
-    let _device = lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in [Mode::Mxfp8, Mode::Mxfp4] {
         let stack = quantize_stack(mode, &[OUT_FEATURES as i32, IN_FEATURES as i32], 19);
         // SAFETY: `packed` and `scales` are live arrays from `quantize_stack`,
@@ -495,13 +495,13 @@ fn mxfp_host_decode_matches_mlx_dequantize() {
 
 #[test]
 fn mxfp8_gather_qmm_matches_host_reference() {
-    let _device = lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     check_gather(Mode::Mxfp8, OUT_FEATURES, &GATHER_CASES, &ACTIVATIONS);
 }
 
 #[test]
 fn mxfp4_gather_qmm_matches_host_reference() {
-    let _device = lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     check_gather(Mode::Mxfp4, OUT_FEATURES, &GATHER_CASES, &ACTIVATIONS);
 }
 
@@ -510,7 +510,7 @@ fn mxfp4_gather_qmm_matches_host_reference() {
 /// exercising the consumer Blackwell 128-row CTA policy.
 #[test]
 fn mxfp_sorted_prefill_aligned_width_matches_host_reference() {
-    let _device = lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in [Mode::Mxfp4, Mode::Mxfp8] {
         check_gather(
             mode,
@@ -523,7 +523,7 @@ fn mxfp_sorted_prefill_aligned_width_matches_host_reference() {
 
 #[test]
 fn mxfp8_quantized_matmul_matches_host_reference() {
-    let _device = lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     check_dense(Mode::Mxfp8, OUT_FEATURES, &DENSE_ROWS, &ACTIVATIONS);
 }
 
@@ -543,7 +543,7 @@ fn mxfp8_quantized_matmul_matches_host_reference() {
 /// new kernel branch on the CPU. The GPU arms above run the full matrix.
 #[test]
 fn mxfp_matmuls_match_host_reference_on_cpu_device() {
-    let _device = lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _cpu = DefaultDeviceGuard::cpu();
     let cases = [
         GatherCase::PrefillUnsorted,

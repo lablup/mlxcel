@@ -54,6 +54,7 @@ fn stacked_keys(cache: &Cache) -> (Vec<i32>, Vec<f32>, i32) {
 
 #[test]
 fn ragged_rows_stack_with_history_first_and_a_zero_tail() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let stacked = stack_prefilled_rows(vec![
         vec![standard(0, 3), rotating(0, 3, 8)],
         vec![standard(1, 5), rotating(1, 5, 8)],
@@ -80,6 +81,7 @@ fn ragged_rows_stack_with_history_first_and_a_zero_tail() {
 
 #[test]
 fn equal_rows_stack_unchanged_even_past_the_window() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let stacked = stack_prefilled_rows(vec![vec![rotating(0, 10, 4)], vec![rotating(1, 10, 4)]])
         .expect("equal-length rows always stack");
     let (shape, keys, offset) = stacked_keys(&stacked[0]);
@@ -112,6 +114,7 @@ fn quantized_rows_are_refused() {
 
 #[test]
 fn per_row_concatenates_row_results_in_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = mlxcel_core::from_slice_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[3, 2]);
     let out = per_row(&x, |row| mlxcel_core::multiply_scalar(row, 2.0));
     assert_eq!(mlxcel_core::array_shape(&out), [3, 2]);

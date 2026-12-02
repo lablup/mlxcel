@@ -116,6 +116,7 @@ fn values(a: &mlxcel_core::MlxArray) -> Vec<f32> {
 
 #[test]
 fn hub_layout_and_mlx_layout_build_the_same_patch_embed() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let cfg = config();
     let mut mlx = tower(mlx_layout());
     // PyTorch's Conv3d order, [out, in, kT, kH, kW] = [4, 3, 2, 2, 2].
@@ -155,6 +156,7 @@ fn hub_layout_and_mlx_layout_build_the_same_patch_embed() {
 
 #[test]
 fn an_already_normalized_layout_is_left_unchanged() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let cfg = config();
     let original = mlx_layout();
     let mut weights = tower(mlxcel_core::copy(&original));

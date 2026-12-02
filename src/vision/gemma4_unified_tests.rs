@@ -115,6 +115,7 @@ fn block_ids_adjacent_spans_separated_by_eoi_boi_are_distinct() {
 
 #[test]
 fn mask_overlay_with_audio_matches_image_only() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // BOI, image, image, EOI, audio, audio, text
     let input = vec![255_999, 258_880, 258_880, 258_882, 258_881, 258_881, 9];
     let block_ids = compute_vision_block_ids(&input, IDS, true).expect("vision block present");

@@ -343,6 +343,7 @@ mod tests {
 
     #[test]
     fn pixel_shuffle_collapses_spatial_into_channels() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // InternVL3-1b: 1024 patches (32x32 grid) of dim 1024, r=0.5.
         // Expected: 256 tokens of dim 4096 (= 1024 / 0.5^2).
         let n = 1024i32;
@@ -362,6 +363,7 @@ mod tests {
 
     #[test]
     fn pixel_shuffle_preserves_first_row_values() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // The first 4096 output values must be a permutation of input values,
         // and the very first element maps from input index 0 (top-left patch,
         // channel 0) since both reshapes keep [0,0,..] at the origin.

@@ -95,6 +95,7 @@ fn token_count_equals_base_plus_unpad_area() {
 
 #[test]
 fn preprocess_emits_base_tile_first_and_channels_last() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let p = AnyResProcessor::new(granite_pinpoints(), 384);
     let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
         1000,

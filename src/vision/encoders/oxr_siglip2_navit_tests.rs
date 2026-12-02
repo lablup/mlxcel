@@ -38,6 +38,7 @@ fn bicubic_matches_torch_basis_planes() {
 
 #[test]
 fn rotary_uses_block_coordinates_for_both_axes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let angles = rotary_angles(4, 6, 8);
     let rows = [
         0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3, 2, 2, 3, 3,

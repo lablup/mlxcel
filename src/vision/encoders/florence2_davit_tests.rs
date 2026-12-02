@@ -366,6 +366,7 @@ fn tiny_weights(config: &Florence2VisionConfig) -> WeightMap {
 
 #[test]
 fn synthetic_forward_follows_the_stage_shape_progression() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_config();
     let weights = tiny_weights(&config);
     let model =
@@ -415,6 +416,7 @@ fn real_geometry_fast_config() -> Florence2VisionConfig {
 /// checkpoint-gated parity test).
 #[test]
 fn synthetic_forward_exercises_window_padding_at_real_geometry() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = real_geometry_fast_config();
     let weights = tiny_weights(&config);
     let model = Florence2DaViT::from_weights(&weights, &config, "")

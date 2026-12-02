@@ -53,6 +53,7 @@ fn tensor_names(snapshot: &ModelStateSnapshot) -> Vec<String> {
 
 #[test]
 fn a_quantized_attention_layer_round_trips() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in CARRIED {
         // One token, a turbo block edge, an ordinary length, a growth step.
         for tokens in [1, 32, 37, 256, 257] {
@@ -139,6 +140,7 @@ fn an_attention_layer_stores_these_tensors() {
 /// is the cache a cold prefill of the shorter prefix builds.
 #[test]
 fn a_quantized_attention_layer_is_cut_back_from_a_longer_donor() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for mode in CARRIED {
         for (have, keep) in [(37, 36), (37, 32), (37, 1), (300, 256), (300, 257)] {
             let donor_cache = filled(mode, have);
@@ -270,6 +272,7 @@ fn an_attention_layer_with_no_tokens_stores_its_tag_only() {
 /// Qwen3-Next reaches the shared arm through its cache enum.
 #[test]
 fn a_qwen3_next_attention_cache_round_trips_in_int8() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut source = Qwen3NextCache::Attention(filled(KVCacheMode::Int8, 37));
     let mut snapshot = ModelStateSnapshot::new("qwen3_next", 37);
     source

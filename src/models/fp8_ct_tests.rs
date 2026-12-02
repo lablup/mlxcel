@@ -541,6 +541,7 @@ fn compressed_tensors_config_detection() {
 /// host-expanded product produces, and stay inside the documented error bound.
 #[test]
 fn compressed_tensors_channel_requantize_matches_direct_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prefix = "model.layers.0.mlp.down_proj";
     // 130 rows is not a multiple of any block extent; 96 columns is a multiple
     // of the mxfp8 group size, as every real projection is.
@@ -625,6 +626,7 @@ fn compressed_tensors_channel_requantize_matches_direct_path() {
 /// would be a load failure on the real checkpoint.
 #[test]
 fn compressed_tensors_channel_scale_accepts_a_column_vector() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prefix = "model.layers.1.self_attn.o_proj";
     let CtFixture {
         weights,
@@ -643,6 +645,7 @@ fn compressed_tensors_channel_scale_accepts_a_column_vector() {
 /// must match quantizing the host-expanded product directly (#3201).
 #[test]
 fn compressed_tensors_tensor_scale_requantizes_to_mxfp8() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prefix = "model.layers.0.linear_attn.in_proj_qkv";
     let CtFixture {
         weights,
@@ -713,6 +716,7 @@ fn compressed_tensors_tensor_scale_refuses_a_non_scalar() {
 /// the padding and the slice-back on both axes.
 #[test]
 fn compressed_tensors_block_requantize_pads_partial_blocks() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prefix = "model.layers.2.mlp.gate_proj";
     let layout = Fp8CtScaleLayout::Block { rows: 64, cols: 64 };
     let CtFixture {

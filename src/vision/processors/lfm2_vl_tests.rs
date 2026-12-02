@@ -177,6 +177,7 @@ fn packs_patch_dim_and_grid() {
 
 #[test]
 fn white_pixel_normalizes_to_one() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let p = processor();
     let (pixels, _) = p.preprocess_with_grid(std::slice::from_ref(&solid(64, 64)));
     let first = mlxcel_core::slice(&pixels, &[0, 0, 0], &[1, 1, 1]);

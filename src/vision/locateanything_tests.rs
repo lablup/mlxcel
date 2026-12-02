@@ -67,6 +67,7 @@ fn build(input_dim: i32, text_hidden: i32) -> LocateAnythingConnector {
 
 #[test]
 fn projects_merged_patches_into_the_text_hidden_size() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // vision_hidden d = 4, merge 2x2 -> input_dim = 16; text_hidden = 3.
     let d = 4i32;
     let input_dim = 16i32;
@@ -96,6 +97,7 @@ fn projects_merged_patches_into_the_text_hidden_size() {
 
 #[test]
 fn feature_row_count_tracks_the_merged_patch_count() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A different image grid must produce exactly as many rows as there will be
     // <IMG_CONTEXT> placeholders. 9 merged patches -> 9 rows.
     let input_dim = 16i32;
@@ -116,6 +118,7 @@ fn feature_row_count_tracks_the_merged_patch_count() {
 
 #[test]
 fn layer_norm_spans_the_flattened_merged_patch() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The connector flattens `[total_merged, kh*kw, vision_hidden]` to
     // `[total_merged, vision_hidden*kh*kw]` BEFORE normalizing, matching the
     // real checkpoint whose `layer_norm.weight` is 4608 wide (= 1152 * 2 * 2)

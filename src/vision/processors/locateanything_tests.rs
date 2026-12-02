@@ -64,6 +64,7 @@ fn downscales_when_over_the_token_budget() {
 
 #[test]
 fn normalization_is_the_plain_half_rescale() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // mean = std = 0.5 -> value maps to 2*(v/255) - 1.
     let proc = LocateAnythingProcessor::new(14, [2, 2], 25_600);
     let (pixels, _) = proc.preprocess_with_grid(&[solid(28, 28, [128, 128, 128])]);
@@ -85,6 +86,7 @@ fn merged_token_count_divides_by_the_merge_kernel() {
 
 #[test]
 fn multiple_images_concatenate_in_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let proc = LocateAnythingProcessor::new(14, [2, 2], 25_600);
     let (pixels, grids) =
         proc.preprocess_with_grid(&[solid(56, 56, [0, 0, 0]), solid(28, 28, [255, 255, 255])]);

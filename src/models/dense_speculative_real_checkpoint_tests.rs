@@ -352,6 +352,7 @@ fn check_pairing<T: DenseSpeculativeTarget + DenseSpeculativeBackbone>(
 
 #[test]
 fn qwen3_4b_with_the_speculators_dspark_drafter_emits_classic_tokens() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (Some(target_dir), Some(drafter_dir)) = (
         local_checkpoint("Qwen/Qwen3-4B", &["qwen3-4b-bf16"]),
         local_checkpoint(
@@ -371,6 +372,7 @@ fn qwen3_4b_with_the_speculators_dspark_drafter_emits_classic_tokens() {
 
 #[test]
 fn minicpm5_2b_with_the_openbmb_dspark_drafter_emits_classic_tokens() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (Some(target_dir), Some(drafter_dir)) = (
         local_checkpoint("openbmb/MiniCPM5-2B", &["minicpm5-2b"]),
         local_checkpoint("openbmb/MiniCPM5-2B-DSpark", &["minicpm5-2b-dspark"]),

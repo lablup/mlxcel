@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 
 use image::DynamicImage;
 use mlxcel_core::dtype;
-use mlxcel_core::streams::{DefaultDeviceGuard, DefaultDeviceLock, lock_default_device};
+use mlxcel_core::streams::{DefaultDeviceGuard, lock_default_device};
 
 use super::export::validate_sequence_capacity;
 use super::{
@@ -43,9 +43,11 @@ static DEFAULT_DEVICE_BEFORE: OnceLock<bool> = OnceLock::new();
 /// under `--test-threads=1` every real-checkpoint gate that sorted after this
 /// module measured the CPU backend (issue #1421).
 ///
-/// The lock is `mlxcel_core::streams::lock_default_device`, the one
-/// process-wide lock every default-device mover takes, and not a lock private
-/// to this module. A private lock would exclude only the tests in this file,
+/// The lock is `mlx_test_guard`, which holds
+/// `mlxcel_core::streams::lock_default_device`, the one process-wide lock
+/// every default-device mover takes, and not a lock private to this module.
+/// It also keeps these evaluations off the GPU stream while another test runs
+/// there (issue #3660). A private lock would exclude only the tests in this file,
 /// while `vision::merge` holds a CPU guard for each of its own four tests and
 /// `mlx_test_guard` measures real checkpoints through the same device; with
 /// two separate locks those spans interleave and the baseline recorded below
@@ -55,8 +57,11 @@ static DEFAULT_DEVICE_BEFORE: OnceLock<bool> = OnceLock::new();
 /// so the device guard must come first: releasing the lock before the device
 /// is restored would let the next test take the lock and record the *moved*
 /// device as its baseline, which is the leak this helper exists to prevent.
-fn cpu_device() -> (DefaultDeviceGuard, DefaultDeviceLock) {
-    let lock = lock_default_device();
+fn cpu_device() -> (
+    DefaultDeviceGuard,
+    crate::models::embedding_test_support::MlxTestGuard,
+) {
+    let lock = crate::models::embedding_test_support::mlx_test_guard();
     DEFAULT_DEVICE_BEFORE.get_or_init(mlxcel_core::default_device_is_gpu);
     let device = DefaultDeviceGuard::cpu();
     (device, lock)
