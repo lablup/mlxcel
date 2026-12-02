@@ -36,62 +36,87 @@ const STR_DELIM: &str = "<|\"|\u{200b}>";
 ///
 /// Multiple tool calls may appear sequentially.
 pub fn try_hermes(text: &str) -> Option<ToolCallParseResult> {
-    let tag_open = "<tool_call>";
-    let tag_close = "</tool_call>";
-
-    if !text.contains(tag_open) {
+    // Functionary, Qwen3-Coder and MiniMax can use this same outer wrapper.
+    let (_, body) = text.split_once("<tool_call>")?;
+    let body = body.trim_start();
+    if body.starts_with("<function=") || body.starts_with("<invoke ") {
         return None;
     }
+    tagged_calls(
+        text,
+        "<tool_call>",
+        "</tool_call>",
+        ToolCallFormat::Hermes,
+        parse_hermes_json,
+    )
+}
 
-    let mut calls = Vec::new();
-    let mut content = String::new();
-    let mut remaining = text;
-
-    // Collect content before the first tool_call tag
-    if let Some(first_pos) = remaining.find(tag_open) {
-        let before = remaining[..first_pos].trim();
-        if !before.is_empty() {
-            content = before.to_string();
-        }
-        remaining = &remaining[first_pos..];
-    }
-
-    while let Some(start) = remaining.find(tag_open) {
-        let json_start = start + tag_open.len();
-        let end = remaining[json_start..].find(tag_close);
-
-        let json_str = if let Some(end_offset) = end {
-            let s = &remaining[json_start..json_start + end_offset];
-            remaining = &remaining[json_start + end_offset + tag_close.len()..];
-            s
-        } else {
-            // No closing tag: take the rest
-            let s = &remaining[json_start..];
-            remaining = "";
-            s
+/// Scan explicitly delimited regions without discarding the surrounding prose.
+/// A missing terminator invalidates the call even if its JSON happens to be complete.
+fn tagged_calls(
+    text: &str,
+    open: &str,
+    close: &str,
+    format: ToolCallFormat,
+    parse: impl Fn(&str) -> Option<ParsedToolCall>,
+) -> Option<ToolCallParseResult> {
+    let (prefix, mut tail) = text.split_once(open)?;
+    let mut result = ToolCallParseResult::none(prefix.to_string());
+    result.format = Some(format);
+    loop {
+        let (body, after) = match tail.split_once(close) {
+            Some(parts) => parts,
+            None => {
+                result
+                    .errors
+                    .push(format!("unterminated tool call: missing {close}"));
+                break;
+            }
         };
-
-        if let Some(call) = parse_hermes_json(json_str.trim()) {
-            calls.push(call);
+        match parse(body.trim()) {
+            Some(call) => result.tool_calls.push(call),
+            None => {
+                // If an earlier call lost its close marker, recover the last
+                // complete call. Only inspect nested openers after parsing fails
+                // so marker text inside valid string arguments remains literal.
+                let mut blocks = body.rsplit(open);
+                let last = blocks.next().unwrap_or_default();
+                if last.len() != body.len() {
+                    result
+                        .errors
+                        .extend(blocks.map(|_| format!("unterminated tool call: missing {close}")));
+                }
+                if last.len() != body.len()
+                    && let Some(call) = parse(last.trim())
+                {
+                    result.tool_calls.push(call);
+                } else {
+                    result.errors.push(
+                        "invalid tool call: expected a function name and object arguments".into(),
+                    );
+                }
+            }
+        }
+        if let Some((prose, next)) = after.split_once(open) {
+            result.content.push_str(prose);
+            tail = next;
+        } else {
+            result.content.push_str(after);
+            break;
         }
     }
-
-    if calls.is_empty() {
-        return None;
-    }
-
-    Some(ToolCallParseResult {
-        format: Some(ToolCallFormat::Hermes),
-        tool_calls: calls,
-        content,
-        reasoning_content: None,
-    })
+    result.content = result.content.trim().to_string();
+    Some(result)
 }
 
 /// Parse a single Hermes-format JSON object.
 fn parse_hermes_json(json_str: &str) -> Option<ParsedToolCall> {
     let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
-    let name = v.get("name")?.as_str()?.to_string();
+    let name = v
+        .get("name")?
+        .as_str()
+        .filter(|s| !s.trim().is_empty())?
+        .to_string();
     let arguments = v.get("arguments")?;
     Some(ParsedToolCall {
         name,
@@ -105,33 +130,23 @@ fn parse_hermes_json(json_str: &str) -> Option<ParsedToolCall> {
 /// A string value is unwrapped. An object value keeps the raw model text of
 /// the member (`raw_object` is the call object's source, already validated by
 /// `serde_json`), so the streamed argument deltas, which are slices of that
-/// text, concatenate to exactly this string. Any other value, or an object
-/// whose source is unavailable, is re-serialized as before.
-// Used by: parse_hermes_json, parse_llama3_value, try_mistral_nemo, try_mistral_bracket
+/// text, concatenate to exactly this string. Encoded strings must also
+/// represent JSON objects; arrays, scalars and invalid JSON are rejected.
 fn arguments_text(
     value: &serde_json::Value,
     raw_object: Option<&str>,
     key: &str,
 ) -> Option<String> {
     if let Some(text) = value.as_str() {
-        return Some(text.to_string());
+        return is_argument_object(text).then(|| text.to_string());
     }
-    if value.is_object()
-        && let Some(raw) = raw_object.and_then(|raw| super::json_scan::raw_member(raw, key))
-    {
+    if !value.is_object() {
+        return None;
+    }
+    if let Some(raw) = raw_object.and_then(|raw| super::json_scan::raw_member(raw, key)) {
         return Some(raw.to_string());
     }
     serde_json::to_string(value).ok()
-}
-
-/// [`arguments_text`] for a value that is itself the raw `arguments` text
-/// (the Mistral bracket form, where no enclosing call object exists).
-fn raw_value_arguments_text(value: &serde_json::Value, raw: &str) -> String {
-    match value {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Object(_) => raw.trim().to_string(),
-        other => serde_json::to_string(other).unwrap_or_default(),
-    }
 }
 
 /// Try parsing Llama 3.x format:
@@ -151,44 +166,56 @@ pub fn try_llama3(text: &str) -> Option<ToolCallParseResult> {
         None => (String::new(), text.trim()),
     };
 
-    // May be a single call or array of calls
-    if cleaned.starts_with('[') {
-        let arr: Vec<serde_json::Value> = serde_json::from_str(cleaned).ok()?;
-        let raw = raw_elements_for(cleaned, arr.len());
-        let calls: Vec<ParsedToolCall> = arr
-            .iter()
-            .enumerate()
-            .filter_map(|(i, v)| parse_llama3_value(v, raw.as_ref().map(|r| r[i])))
-            .collect();
-        if calls.is_empty() {
-            return None;
+    let tagged = text.contains(PYTHON_TAG);
+    let mut result = ToolCallParseResult::none(content);
+    result.format = Some(ToolCallFormat::Llama3);
+    let value: serde_json::Value = match serde_json::from_str(cleaned) {
+        Ok(value) => value,
+        Err(err) if tagged => {
+            result
+                .errors
+                .push(format!("invalid Llama tool call: {err}"));
+            return Some(result);
         }
-        return Some(ToolCallParseResult {
-            format: Some(ToolCallFormat::Llama3),
-            tool_calls: calls,
-            content,
-            reasoning_content: None,
-        });
+        Err(_) => return None,
+    };
+    let (items, raw) = match &value {
+        serde_json::Value::Array(items) => {
+            (items.as_slice(), raw_elements_for(cleaned, items.len()))
+        }
+        _ => (std::slice::from_ref(&value), Some(vec![cleaned])),
+    };
+    if !tagged
+        && !items.iter().any(|v| {
+            v.get("name").is_some()
+                && (v.get("parameters").is_some() || v.get("arguments").is_some())
+        })
+    {
+        return None;
     }
-
-    if cleaned.starts_with('{') {
-        let v: serde_json::Value = serde_json::from_str(cleaned).ok()?;
-        let call = parse_llama3_value(&v, Some(cleaned))?;
-        return Some(ToolCallParseResult {
-            format: Some(ToolCallFormat::Llama3),
-            tool_calls: vec![call],
-            content,
-            reasoning_content: None,
-        });
+    for (i, item) in items.iter().enumerate() {
+        if let Some(call) = parse_llama3_value(item, raw.as_ref().map(|r| r[i])) {
+            result.tool_calls.push(call);
+        } else {
+            result
+                .errors
+                .push("expected a function name and object arguments".into());
+        }
     }
-
-    None
+    if items.is_empty() {
+        result.errors.push("empty Llama tool call list".into());
+    }
+    Some(result)
 }
 
 /// One Llama 3 call object. `raw` is the object's source text, which keeps
 /// the arguments as the model wrote them (see [`arguments_text`]).
 fn parse_llama3_value(v: &serde_json::Value, raw: Option<&str>) -> Option<ParsedToolCall> {
-    let name = v.get("name")?.as_str()?.to_string();
+    let name = v
+        .get("name")?
+        .as_str()
+        .filter(|s| !s.trim().is_empty())?
+        .to_string();
     // Llama uses "parameters" instead of "arguments"
     let (key, args) = match v.get("parameters") {
         Some(args) => ("parameters", args),
@@ -232,13 +259,27 @@ pub fn try_mistral_nemo(text: &str) -> Option<ToolCallParseResult> {
     let trimmed = text.trim();
     let json_part = trimmed.strip_prefix("[TOOL_CALLS]")?.trim();
 
-    let arr: Vec<serde_json::Value> = serde_json::from_str(json_part).ok()?;
+    let arr: Vec<serde_json::Value> = match serde_json::from_str(json_part) {
+        Ok(arr) => arr,
+        Err(err) => {
+            let mut result = ToolCallParseResult::none(String::new());
+            result.format = Some(ToolCallFormat::MistralNemo);
+            result
+                .errors
+                .push(format!("invalid Mistral tool call list: {err}"));
+            return Some(result);
+        }
+    };
     let raw = raw_elements_for(json_part, arr.len());
     let calls: Vec<ParsedToolCall> = arr
         .iter()
         .enumerate()
         .filter_map(|(i, v)| {
-            let name = v.get("name")?.as_str()?.to_string();
+            let name = v
+                .get("name")?
+                .as_str()
+                .filter(|s| !s.trim().is_empty())?
+                .to_string();
             let arguments = v.get("arguments")?;
             let id = v
                 .get("id")
@@ -253,9 +294,10 @@ pub fn try_mistral_nemo(text: &str) -> Option<ToolCallParseResult> {
         })
         .collect();
 
-    if calls.is_empty() {
-        return None;
-    }
+    let errors = vec![
+        "expected a function name and object arguments".to_string();
+        arr.len().max(1) - calls.len()
+    ];
 
     // Ids must be unique within the result: a repeated id falls back to a
     // minted one (the first occurrence keeps it).
@@ -271,6 +313,7 @@ pub fn try_mistral_nemo(text: &str) -> Option<ToolCallParseResult> {
 
     Some(ToolCallParseResult {
         format: Some(ToolCallFormat::MistralNemo),
+        errors,
         tool_calls: calls,
         content: String::new(),
         reasoning_content: None,
@@ -297,12 +340,13 @@ pub fn try_mistral_bracket(text: &str) -> Option<ToolCallParseResult> {
     // be hyphenated (`get-weather`).
     let re = Regex::new(MISTRAL_HEADER_PATTERN).ok()?;
 
+    let mut errors = Vec::new();
     let mut calls = Vec::new();
     let mut pos = 0usize;
     // The first header must start the body (modulo whitespace) so the older
     // JSON-array Nemo format still falls through; later headers follow the
     // previous JSON value directly (modulo whitespace).
-    while pos < rest.len() && calls.len() < MISTRAL_MAX_CALLS {
+    while pos < rest.len() && calls.len() + errors.len() < MISTRAL_MAX_CALLS {
         let tail = &rest[pos..];
         let Ok(Some(caps)) = re.captures(tail) else {
             break;
@@ -315,32 +359,35 @@ pub fn try_mistral_bracket(text: &str) -> Option<ToolCallParseResult> {
         }
         let args_start = pos + whole.end();
 
-        // Read exactly one JSON value (Python `raw_decode`); a decode failure
-        // means a truncated generation, so stop with the calls so far.
+        // Read exactly one JSON value; recover at a later header if possible.
         let mut stream = serde_json::Deserializer::from_str(&rest[args_start..])
             .into_iter::<serde_json::Value>();
         let Some(Ok(value)) = stream.next() else {
+            errors.push("invalid Mistral tool call arguments".into());
+            if let Ok(Some(next)) = re.find(&rest[args_start..]) {
+                pos = args_start + next.start();
+                continue;
+            }
             break;
         };
         let consumed = stream.byte_offset();
 
-        // Coerce like the other parsers: unwrap a JSON-string value, keep an
-        // object as the model wrote it, and re-serialize anything else.
-        let arguments = raw_value_arguments_text(&value, &rest[args_start..args_start + consumed]);
-        calls.push(ParsedToolCall {
-            name: name.as_str().to_string(),
-            arguments,
-            id: None,
-        });
+        let raw = &rest[args_start..args_start + consumed];
         pos = args_start + consumed;
+        if let Some(call) = object_call(name.as_str(), value.as_str().unwrap_or(raw)) {
+            calls.push(call);
+        } else {
+            errors.push("expected object arguments".into());
+        }
     }
 
-    if calls.is_empty() {
+    if calls.is_empty() && errors.is_empty() {
         return None;
     }
 
     Some(ToolCallParseResult {
         format: Some(ToolCallFormat::Mistral),
+        errors,
         tool_calls: calls,
         content: String::new(),
         reasoning_content: None,
@@ -350,69 +397,51 @@ pub fn try_mistral_bracket(text: &str) -> Option<ToolCallParseResult> {
 /// Try parsing Functionary v3.1 format:
 /// `<function=fn_name>{"key": "val"}</function>`
 pub fn try_functionary_v31(text: &str) -> Option<ToolCallParseResult> {
-    let prefix = "<function=";
-    if !text.contains(prefix) {
-        return None;
-    }
-
-    let mut calls = Vec::new();
-    let mut content = String::new();
-    let mut remaining = text;
-
-    if let Some(first_pos) = remaining.find(prefix) {
-        let before = remaining[..first_pos].trim();
-        if !before.is_empty() {
-            content = before.to_string();
-        }
-        remaining = &remaining[first_pos..];
-    }
-
-    while let Some(start) = remaining.find(prefix) {
-        let name_start = start + prefix.len();
-        // Use if-let instead of ? to avoid early return from the entire
-        // function when a single malformed tag is missing its closing '>'.
-        let Some(name_end) = remaining[name_start..].find('>') else {
-            // Malformed tag without '>': skip past the prefix and continue
-            remaining = &remaining[name_start..];
-            continue;
-        };
-        let name = remaining[name_start..name_start + name_end].to_string();
-
-        let json_start = name_start + name_end + 1; // skip '>'
-        let close_tag = "</function>";
-        let json_end = remaining[json_start..].find(close_tag);
-
-        let json_str = if let Some(end_offset) = json_end {
-            let s = &remaining[json_start..json_start + end_offset];
-            remaining = &remaining[json_start + end_offset + close_tag.len()..];
-            s
-        } else {
-            let s = &remaining[json_start..];
-            remaining = "";
-            s
-        };
-
-        let arguments = json_str.trim().to_string();
-        // Validate it's valid JSON
-        if serde_json::from_str::<serde_json::Value>(&arguments).is_ok() {
-            calls.push(ParsedToolCall {
-                name,
-                arguments,
-                id: None,
-            });
+    let (_, first) = text.split_once("<function=")?;
+    // Qwen3-Coder uses the same header with XML parameters (or no parameters).
+    if let Some((header, body)) = first.split_once('>') {
+        let body = body.trim_start();
+        if header.contains("<parameter=")
+            || body.starts_with("<parameter=")
+            || body.starts_with("</function>")
+        {
+            return None;
         }
     }
+    let mut result = tagged_calls(
+        text,
+        "<function=",
+        "</function>",
+        ToolCallFormat::FunctionaryV31,
+        |body| {
+            let (name, arguments) = body.split_once('>')?;
+            object_call(name, arguments)
+        },
+    )?;
+    result.content = result
+        .content
+        .replace("<tool_call>", "")
+        .replace("</tool_call>", "")
+        .trim()
+        .to_string();
+    Some(result)
+}
 
-    if calls.is_empty() {
+fn object_call(name: &str, arguments: &str) -> Option<ParsedToolCall> {
+    let name = name.trim();
+    let arguments = arguments.trim();
+    if name.is_empty() || !is_argument_object(arguments) {
         return None;
     }
-
-    Some(ToolCallParseResult {
-        format: Some(ToolCallFormat::FunctionaryV31),
-        tool_calls: calls,
-        content,
-        reasoning_content: None,
+    Some(ParsedToolCall {
+        name: name.to_string(),
+        arguments: arguments.to_string(),
+        id: None,
     })
+}
+
+fn is_argument_object(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_object())
 }
 
 /// Try parsing Functionary v3.2 format:
@@ -422,79 +451,53 @@ pub fn try_functionary_v31(text: &str) -> Option<ToolCallParseResult> {
 /// This prevents false positives when `>>>` appears mid-line (e.g. in shell
 /// output or blockquotes).
 pub fn try_functionary_v32(text: &str) -> Option<ToolCallParseResult> {
-    let trimmed = text.trim();
-    // Guard: >>> must appear at line start (position 0 or after a newline)
-    if !trimmed.starts_with(">>>") && !trimmed.contains("\n>>>") {
-        return None;
-    }
-
-    let mut calls = Vec::new();
-    let mut content = String::new();
-    let mut found_first = false;
-
-    // Walk line by line, treating each ">>>" line-start as a segment header.
-    // Lines before the first ">>>" header become the `content` prefix.
-    let mut current_name: Option<String> = None;
-    let mut current_args_lines: Vec<&str> = Vec::new();
-
-    for line in trimmed.lines() {
-        if let Some(stripped) = line.strip_prefix(">>>") {
-            // Flush any pending call
-            if let Some(name) = current_name.take() {
-                let json_str = current_args_lines.join("\n");
-                let json_str = json_str.trim();
-                if serde_json::from_str::<serde_json::Value>(json_str).is_ok() {
-                    calls.push(ParsedToolCall {
-                        name,
-                        arguments: json_str.to_string(),
-                        id: None,
-                    });
-                }
-                current_args_lines.clear();
+    let mut result = ToolCallParseResult::none(String::new());
+    result.format = Some(ToolCallFormat::FunctionaryV32);
+    let mut name = None;
+    let mut body = Vec::new();
+    let mut claimed = false;
+    let mut lines = text.trim().lines().peekable();
+    while let Some(line) = lines.next() {
+        // Ordinary Python transcripts and Markdown quotes also begin with
+        // ">>> ". Only a tool-name header claims a Functionary region.
+        if let Some(header) = line.strip_prefix(">>>")
+            && plausible_fn_name(header.trim())
+            && (!header.starts_with(char::is_whitespace)
+                || header.trim() == "all"
+                || lines
+                    .peek()
+                    .is_some_and(|line| line.trim_start().starts_with('{')))
+        {
+            if let Some(name) = name.take() {
+                record_object_call(&mut result, name, &body.join("\n"));
+                body.clear();
             }
-
-            found_first = true;
-            let name = stripped.trim().to_string();
-            // Skip "all" which is a common delimiter for general text
-            if name != "all" && !name.is_empty() {
-                current_name = Some(name);
+            if header.trim() != "all" {
+                claimed = true;
+                name = Some(header.trim());
             }
-        } else if found_first {
-            if current_name.is_some() {
-                current_args_lines.push(line);
-            }
+        } else if name.is_some() {
+            body.push(line);
         } else {
-            // Content before the first >>> marker
-            if !content.is_empty() {
-                content.push('\n');
-            }
-            content.push_str(line);
+            result.content.push_str(line);
+            result.content.push('\n');
         }
     }
-
-    // Flush last pending call
-    if let Some(name) = current_name.take() {
-        let json_str = current_args_lines.join("\n");
-        let json_str = json_str.trim().to_string();
-        if serde_json::from_str::<serde_json::Value>(&json_str).is_ok() {
-            calls.push(ParsedToolCall {
-                name,
-                arguments: json_str,
-                id: None,
-            });
-        }
+    if let Some(name) = name {
+        record_object_call(&mut result, name, &body.join("\n"));
     }
+    result.content = result.content.trim().to_string();
+    claimed.then_some(result)
+}
 
-    if calls.is_empty() {
-        return None;
+fn record_object_call(result: &mut ToolCallParseResult, name: &str, args: &str) {
+    if let Some(call) = object_call(name, args) {
+        result.tool_calls.push(call);
+    } else {
+        result
+            .errors
+            .push("expected a function name and object arguments".into());
     }
-
-    Some(ToolCallParseResult {
-        format: Some(ToolCallFormat::FunctionaryV32),
-        tool_calls: calls,
-        content: content.trim().to_string(),
-        reasoning_content: None,
-    })
 }
 
 /// Try parsing Command R7B format:
@@ -502,56 +505,35 @@ pub fn try_functionary_v32(text: &str) -> Option<ToolCallParseResult> {
 ///
 /// Multiple calls may appear sequentially, each starting with `Action:`.
 pub fn try_command_r(text: &str) -> Option<ToolCallParseResult> {
-    // Guard: text must contain both the "Action:" and "Action Input:" markers.
-    // Checking only "Action:" would cause false positives on normal prose
-    // such as "Required Action: none".
     if !text.contains("Action:") || !text.contains("Action Input:") {
         return None;
     }
-
-    let mut calls = Vec::new();
-    let mut content = String::new();
-    let mut found_first = false;
-    let mut pending_name: Option<String> = None;
-
+    let mut result = ToolCallParseResult::none(String::new());
+    result.format = Some(ToolCallFormat::CommandR);
+    let mut pending = None;
+    let mut claimed = false;
     for line in text.lines() {
-        let trimmed_line = line.trim();
-        if let Some(name) = trimmed_line.strip_prefix("Action:") {
-            // Flush any pending action that had no Action Input line
-            pending_name = Some(name.trim().to_string());
-            if !found_first {
-                found_first = true;
+        if let Some(name) = line.trim().strip_prefix("Action:")
+            && (name.trim().is_empty() || plausible_fn_name(name.trim()))
+        {
+            if pending.replace(name.trim()).is_some() {
+                result.errors.push("missing Action Input".into());
             }
-        } else if let Some(json_part) = trimmed_line.strip_prefix("Action Input:") {
-            if let Some(name) = pending_name.take() {
-                let json_str = json_part.trim();
-                if serde_json::from_str::<serde_json::Value>(json_str).is_ok() {
-                    calls.push(ParsedToolCall {
-                        name,
-                        arguments: json_str.to_string(),
-                        id: None,
-                    });
-                }
-            }
-        } else if !found_first {
-            // Accumulate content before the first Action: marker
-            if !content.is_empty() {
-                content.push('\n');
-            }
-            content.push_str(line);
+        } else if let Some(args) = line.trim().strip_prefix("Action Input:")
+            && let Some(name) = pending.take()
+        {
+            claimed = true;
+            record_object_call(&mut result, name, args);
+        } else {
+            result.content.push_str(line);
+            result.content.push('\n');
         }
     }
-
-    if calls.is_empty() {
-        return None;
+    if pending.is_some() {
+        result.errors.push("missing Action Input".into());
     }
-
-    Some(ToolCallParseResult {
-        format: Some(ToolCallFormat::CommandR),
-        tool_calls: calls,
-        content: content.trim().to_string(),
-        reasoning_content: None,
-    })
+    result.content = result.content.trim().to_string();
+    claimed.then_some(result)
 }
 
 /// Try parsing Granite 3.3 format:
@@ -594,6 +576,13 @@ pub fn try_granite(text: &str) -> Option<ToolCallParseResult> {
         }
     }
 
+    if let Some(end) = inner_end {
+        result
+            .content
+            .push_str(&trimmed[inner_start + end + end_tag.len()..]);
+        result.content = result.content.trim().to_string();
+    }
+
     // Override the format to Granite
     result.format = Some(ToolCallFormat::Granite);
     Some(result)
@@ -607,68 +596,23 @@ pub fn try_granite(text: &str) -> Option<ToolCallParseResult> {
 /// sequentially.  String values are delimited by `<|"|>` markers; non-string
 /// values (numbers, booleans, null) are written without delimiters.
 pub fn try_gemma4(text: &str) -> Option<ToolCallParseResult> {
-    let tag_open = "<|tool_call>";
-    let tag_close = "<tool_call|>";
-
-    if !text.contains(tag_open) {
-        return None;
-    }
-
-    let mut calls = Vec::new();
-    let mut content = String::new();
-    let mut remaining = text;
-
-    // Collect content before the first tool_call tag
-    if let Some(first_pos) = remaining.find(tag_open) {
-        let before = remaining[..first_pos].trim();
-        if !before.is_empty() {
-            content = before.to_string();
-        }
-        remaining = &remaining[first_pos..];
-    }
-
-    while let Some(start) = remaining.find(tag_open) {
-        let block_start = start + tag_open.len();
-        let block_end = remaining[block_start..].find(tag_close);
-
-        let block = if let Some(end_offset) = block_end {
-            let s = &remaining[block_start..block_start + end_offset];
-            remaining = &remaining[block_start + end_offset + tag_close.len()..];
-            s
-        } else {
-            // No closing tag: take the rest
-            let s = &remaining[block_start..];
-            remaining = "";
-            s
-        };
-
-        if let Some(call) = parse_gemma4_block(block.trim()) {
-            calls.push(call);
-        }
-    }
-
-    if calls.is_empty() {
-        return None;
-    }
-
-    // Strip Gemma 4 structural markers from content (e.g. trailing `<turn|>`,
-    // stray `<channel|>` left over from an out-of-order thinking close when
-    // `thinking_budget_tokens` force-injected the close marker). `<|channel>`
-    // is included for symmetry so partial/malformed emissions don't leak.
-    let content = content
+    let mut result = tagged_calls(
+        text,
+        "<|tool_call>",
+        "<tool_call|>",
+        ToolCallFormat::Gemma4,
+        parse_gemma4_block,
+    )?;
+    result.content = result
+        .content
         .replace("<turn|>", "")
         .replace("<|turn>", "")
         .replace("<|think|>", "")
         .replace("<channel|>", "")
-        .replace("<|channel>", "");
-    let content = content.trim().to_string();
-
-    Some(ToolCallParseResult {
-        format: Some(ToolCallFormat::Gemma4),
-        tool_calls: calls,
-        content,
-        reasoning_content: None,
-    })
+        .replace("<|channel>", "")
+        .trim()
+        .to_string();
+    Some(result)
 }
 
 /// Parse a single Gemma 4 tool call block: `call:function_name{args_body}`
@@ -729,17 +673,15 @@ fn gemma4_args_to_json(args: &str) -> Option<String> {
         let key = pair[..colon_pos].trim();
         let value_raw = pair[colon_pos + 1..].trim();
 
+        if key.is_empty() {
+            return None;
+        }
         let json_key = format!("\"{}\"", escape_json_string(key));
 
         let json_value = if value_raw.starts_with(STR_DELIM) {
             // String value: strip delimiters and JSON-escape the content
             let without_open = value_raw.strip_prefix(STR_DELIM)?;
-            let content = if let Some(end) = without_open.rfind(STR_DELIM) {
-                &without_open[..end]
-            } else {
-                // Unterminated string: take everything
-                without_open
-            };
+            let content = without_open.strip_suffix(STR_DELIM)?;
             format!("\"{}\"", escape_json_string(content))
         } else if value_raw.starts_with('{') {
             // Nested object: recurse
@@ -797,11 +739,7 @@ fn gemma4_array_to_json(arr: &str) -> Option<String> {
         let item = item.trim();
         if item.starts_with(STR_DELIM) {
             let without_open = item.strip_prefix(STR_DELIM)?;
-            let content = if let Some(end) = without_open.rfind(STR_DELIM) {
-                &without_open[..end]
-            } else {
-                without_open
-            };
+            let content = without_open.strip_suffix(STR_DELIM)?;
             json_items.push(format!("\"{}\"", escape_json_string(content)));
         } else if item.starts_with('{') {
             let restored = item.replace(STR_DELIM, "<|\"|>");
@@ -873,56 +811,13 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
 /// scanning below mirrors [`try_gemma4`]'s structure while
 /// [`function_gemma_arguments`] handles the format-specific argument syntax.
 pub fn try_function_gemma(text: &str) -> Option<ToolCallParseResult> {
-    let tag_open = "<start_function_call>";
-    let tag_close = "<end_function_call>";
-
-    if !text.contains(tag_open) {
-        return None;
-    }
-
-    let mut calls = Vec::new();
-    let mut content = String::new();
-    let mut remaining = text;
-
-    // Collect content before the first function-call tag.
-    if let Some(first_pos) = remaining.find(tag_open) {
-        let before = remaining[..first_pos].trim();
-        if !before.is_empty() {
-            content = before.to_string();
-        }
-        remaining = &remaining[first_pos..];
-    }
-
-    while let Some(start) = remaining.find(tag_open) {
-        let block_start = start + tag_open.len();
-        let block_end = remaining[block_start..].find(tag_close);
-
-        let block = if let Some(end_offset) = block_end {
-            let s = &remaining[block_start..block_start + end_offset];
-            remaining = &remaining[block_start + end_offset + tag_close.len()..];
-            s
-        } else {
-            // No closing tag: take the rest.
-            let s = &remaining[block_start..];
-            remaining = "";
-            s
-        };
-
-        if let Some(call) = parse_function_gemma_block(block.trim()) {
-            calls.push(call);
-        }
-    }
-
-    if calls.is_empty() {
-        return None;
-    }
-
-    Some(ToolCallParseResult {
-        format: Some(ToolCallFormat::FunctionGemma),
-        tool_calls: calls,
-        content: content.trim().to_string(),
-        reasoning_content: None,
-    })
+    tagged_calls(
+        text,
+        "<start_function_call>",
+        "<end_function_call>",
+        ToolCallFormat::FunctionGemma,
+        parse_function_gemma_block,
+    )
 }
 
 /// Parse a single function-calling Gemma call block: `call:function_name{args_body}`.
@@ -952,7 +847,7 @@ fn parse_function_gemma_block(block: &str) -> Option<ParsedToolCall> {
 
     Some(ParsedToolCall {
         name,
-        arguments: function_gemma_arguments(inner),
+        arguments: function_gemma_arguments(inner)?,
         id: None,
     })
 }
@@ -967,7 +862,7 @@ fn parse_function_gemma_block(block: &str) -> Option<ParsedToolCall> {
 /// either an escaped literal (kept verbatim; it may itself contain commas
 /// and braces) or a bare token parsed as JSON, falling back to a raw string
 /// when it is not valid JSON.
-fn function_gemma_arguments(args_raw: &str) -> String {
+fn function_gemma_arguments(args_raw: &str) -> Option<String> {
     const ESCAPE_TAG: &str = "<escape>";
 
     let normalised = args_raw.replace(ESCAPE_TAG, STR_DELIM);
@@ -980,22 +875,17 @@ fn function_gemma_arguments(args_raw: &str) -> String {
             continue;
         }
 
-        let Some(colon_pos) = pair.find(':') else {
-            continue;
-        };
+        let colon_pos = pair.find(':')?;
         let key = pair[..colon_pos].trim();
         let value_raw = pair[colon_pos + 1..].trim();
-        if key.is_empty() {
-            continue;
+        if key.is_empty() || value_raw.is_empty() {
+            return None;
         }
 
         let value = if let Some(without_open) = value_raw.strip_prefix(STR_DELIM) {
             // Escaped literal string: the content may itself contain commas
             // and braces, so it is kept verbatim rather than re-parsed.
-            let content = match without_open.rfind(STR_DELIM) {
-                Some(end) => &without_open[..end],
-                None => without_open,
-            };
+            let content = without_open.strip_suffix(STR_DELIM)?;
             serde_json::Value::String(content.to_string())
         } else {
             // Bare token: parse as JSON (covers numbers, booleans, null,
@@ -1007,7 +897,7 @@ fn function_gemma_arguments(args_raw: &str) -> String {
         map.insert(key.to_string(), value);
     }
 
-    serde_json::to_string(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".to_string())
+    serde_json::to_string(&map).ok()
 }
 
 /// Maximum number of `<invoke>` blocks the MiniMax M2 parser will accept from a
@@ -1035,14 +925,21 @@ pub fn try_minimax_m2(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPars
     let invoke_open = "<invoke name=";
     let invoke_close = "</invoke>";
 
-    if !text.contains(invoke_open) {
-        return None;
-    }
+    let first = text.find(invoke_open)?;
+    let content = text[..first]
+        .trim_end()
+        .trim_end_matches("<tool_call>")
+        .trim()
+        .to_string();
 
     let mut calls = Vec::new();
-    let mut remaining = text;
+    let mut errors = Vec::new();
+    let mut remaining = &text[first..];
 
     while let Some(start) = remaining.find(invoke_open) {
+        if calls.len() + errors.len() >= MINIMAX_M2_MAX_CALLS {
+            break;
+        }
         let after_tag = start + invoke_open.len();
 
         // Extract the function name (inside quotes or until ">").
@@ -1050,12 +947,13 @@ pub fn try_minimax_m2(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPars
         // `<invoke name=` (without a closing `>`) does not discard
         // already-parsed calls — same fix pattern as `try_functionary_v31`.
         let Some(name_end) = remaining[after_tag..].find('>') else {
-            // Malformed tag without '>': stop scanning, keep prior calls
+            errors.push("unterminated invoke tag".to_string());
             break;
         };
         let raw_name = &remaining[after_tag..after_tag + name_end];
         let function_name = extract_quoted_name(raw_name);
         if function_name.is_empty() {
+            errors.push("missing function name in invoke tag".to_string());
             remaining = &remaining[after_tag + name_end + 1..];
             continue;
         }
@@ -1082,22 +980,14 @@ pub fn try_minimax_m2(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPars
             arguments,
             id: None,
         });
-
-        // Defensive cap: bound parallel-call memory under adversarial output.
-        if calls.len() >= MINIMAX_M2_MAX_CALLS {
-            break;
-        }
-    }
-
-    if calls.is_empty() {
-        return None;
     }
 
     Some(ToolCallParseResult {
         format: Some(ToolCallFormat::MinimaxM2),
         tool_calls: calls,
-        content: String::new(),
+        content,
         reasoning_content: None,
+        errors,
     })
 }
 
@@ -1370,14 +1260,20 @@ pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPar
     let content = text[..boundary].trim().to_string();
 
     let mut calls = Vec::new();
+    let mut errors = Vec::new();
     let mut remaining = &text[fn_pos..];
 
     while let Some(start) = remaining.find(fn_open) {
+        if calls.len() + errors.len() >= QWEN3_CODER_MAX_CALLS {
+            break;
+        }
         let name_start = start + fn_open.len();
         // if-let rather than `?` so a single malformed `<function=` opener
         // with no matchable name does not discard already-parsed calls.
         let Some((function_name, consumed)) = match_qwen_name(&remaining[name_start..]) else {
-            break;
+            errors.push("missing or incomplete function name".to_string());
+            remaining = &remaining[name_start..];
+            continue;
         };
 
         let body_start = name_start + consumed;
@@ -1404,14 +1300,6 @@ pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPar
                 id: None,
             });
         }
-
-        if calls.len() >= QWEN3_CODER_MAX_CALLS {
-            break;
-        }
-    }
-
-    if calls.is_empty() {
-        return None;
     }
 
     Some(ToolCallParseResult {
@@ -1419,6 +1307,7 @@ pub fn try_qwen3_coder(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPar
         tool_calls: calls,
         content,
         reasoning_content: None,
+        errors,
     })
 }
 
@@ -1496,50 +1385,33 @@ fn extract_qwen_parameters(body: &str, fn_schema: Option<&serde_json::Value>) ->
 ///
 /// Also handles arrays: `[{"name": ..., "arguments": ...}, ...]`
 pub fn try_generic_json(text: &str) -> Option<ToolCallParseResult> {
-    let trimmed = text.trim();
+    let value: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    let entries = value
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(&value));
+    // Bare JSON has no tool delimiter. Require the call shape before
+    // claiming an object or list; unrelated JSON remains an ordinary answer.
+    if !entries.iter().any(|v| {
+        v.get("name").is_some() && (v.get("arguments").is_some() || v.get("parameters").is_some())
+    }) {
+        return None;
+    }
 
-    // Try as array
-    if trimmed.starts_with('[')
-        && let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(trimmed)
-    {
-        let calls: Vec<ParsedToolCall> = arr.iter().filter_map(parse_generic_value).collect();
-        if !calls.is_empty() {
-            return Some(ToolCallParseResult {
-                format: Some(ToolCallFormat::GenericJson),
-                tool_calls: calls,
-                content: String::new(),
-                reasoning_content: None,
-            });
+    let mut calls = Vec::new();
+    let mut errors = Vec::new();
+    for entry in entries {
+        match parse_llama3_value(entry, None) {
+            Some(call) => calls.push(call),
+            None => errors.push("expected a tool name and an arguments object".to_string()),
         }
     }
-
-    // Try as single object
-    if trimmed.starts_with('{')
-        && let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
-        && let Some(call) = parse_generic_value(&v)
-    {
-        return Some(ToolCallParseResult {
-            format: Some(ToolCallFormat::GenericJson),
-            tool_calls: vec![call],
-            content: String::new(),
-            reasoning_content: None,
-        });
-    }
-
-    None
-}
-
-fn parse_generic_value(v: &serde_json::Value) -> Option<ParsedToolCall> {
-    let name = v.get("name")?.as_str()?.to_string();
-    let args = v.get("arguments").or_else(|| v.get("parameters"))?;
-    Some(ParsedToolCall {
-        name,
-        arguments: if args.is_string() {
-            args.as_str().unwrap_or_default().to_string()
-        } else {
-            serde_json::to_string(args).ok()?
-        },
-        id: None,
+    Some(ToolCallParseResult {
+        format: Some(ToolCallFormat::GenericJson),
+        tool_calls: calls,
+        content: String::new(),
+        reasoning_content: None,
+        errors,
     })
 }
 
@@ -1586,11 +1458,12 @@ pub fn try_harmony(text: &str) -> Option<ToolCallParseResult> {
     const CHANNEL: &str = "<|channel|>";
     const MESSAGE: &str = "<|message|>";
 
-    if !text.contains(CHANNEL) || !text.contains(MESSAGE) {
+    if !text.contains(CHANNEL) {
         return None;
     }
-
+    let mut saw_message = false;
     let mut calls = Vec::new();
+    let mut errors = Vec::new();
     let mut content = String::new();
     let mut reasoning = String::new();
 
@@ -1599,13 +1472,16 @@ pub fn try_harmony(text: &str) -> Option<ToolCallParseResult> {
         // Header = everything between `<|channel|>` and the message marker:
         // the channel name plus any `to=` recipient and `<|constrain|>` hint.
         let after_channel = &rest[ch_pos + CHANNEL.len()..];
+        // A recipient may also sit in the role header in front of the channel.
+        let role = harmony_role_suffix(&rest[..ch_pos]).unwrap_or("");
         let Some(msg_off) = after_channel.find(MESSAGE) else {
+            if harmony_route(role, after_channel) == HarmonyRoute::ToolCall {
+                errors.push("unterminated Harmony tool header".into());
+            }
             break;
         };
+        saw_message = true;
         let header = &after_channel[..msg_off];
-        // A recipient may also sit in the role header in front of the channel
-        // (`<|start|>assistant to=functions.NAME<|channel|>...`, #2464).
-        let role = harmony_role_suffix(&rest[..ch_pos]).unwrap_or("");
         let body_region = &after_channel[msg_off + MESSAGE.len()..];
 
         // Body runs until the earliest terminator (or end of text).
@@ -1616,7 +1492,15 @@ pub fn try_harmony(text: &str) -> Option<ToolCallParseResult> {
             .unwrap_or(body_region.len());
         let body = &body_region[..body_end];
 
-        route_harmony_segment(role, header, body, &mut calls, &mut content, &mut reasoning);
+        route_harmony_segment(
+            role,
+            header,
+            body,
+            &mut calls,
+            &mut errors,
+            &mut content,
+            &mut reasoning,
+        );
 
         // Advance past this body; `body_region` starts inside `rest`, and the
         // header consumed at least the `<|channel|>` marker, so `rest` strictly
@@ -1624,10 +1508,14 @@ pub fn try_harmony(text: &str) -> Option<ToolCallParseResult> {
         rest = &body_region[body_end..];
     }
 
+    if !saw_message && errors.is_empty() {
+        return None;
+    }
     let reasoning = reasoning.trim();
     Some(ToolCallParseResult {
         format: Some(ToolCallFormat::Harmony),
         tool_calls: calls,
+        errors,
         content: content.trim().to_string(),
         reasoning_content: if reasoning.is_empty() {
             None
@@ -1701,6 +1589,7 @@ fn route_harmony_segment(
     header: &str,
     body: &str,
     calls: &mut Vec<ParsedToolCall>,
+    errors: &mut Vec<String>,
     content: &mut String,
     reasoning: &mut String,
 ) {
@@ -1709,16 +1598,22 @@ fn route_harmony_segment(
             let recipient = harmony_recipient(header)
                 .or_else(|| harmony_recipient(role))
                 .unwrap_or_default();
-            let name = recipient
-                .strip_prefix("functions.")
-                .unwrap_or(recipient)
-                .to_string();
-            if !name.is_empty() {
-                calls.push(ParsedToolCall {
-                    name,
-                    arguments: harmony_arguments(body),
-                    id: None,
-                });
+            let name = recipient.strip_prefix("functions.").unwrap_or(recipient);
+            if name.is_empty() {
+                errors.push("missing tool name".to_string());
+            } else {
+                let raw = body.trim();
+                let raw = if raw.is_empty() { "{}" } else { raw };
+                match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw) {
+                    Ok(arguments) => calls.push(ParsedToolCall {
+                        name: name.to_string(),
+                        arguments: serde_json::Value::Object(arguments).to_string(),
+                        id: None,
+                    }),
+                    Err(_) => errors.push(format!(
+                        "invalid arguments for {name}: expected a JSON object"
+                    )),
+                }
             }
             return;
         }
@@ -1749,26 +1644,7 @@ fn harmony_recipient(header: &str) -> Option<&str> {
         .flatten()
         .min()
         .unwrap_or(after.len());
-    let recipient = after[..end].trim();
-    (!recipient.is_empty()).then_some(recipient)
-}
-
-/// Normalize a Harmony tool-call body into a JSON `arguments` string.
-///
-/// The body is JSON when the header carried `<|constrain|>json` (the common
-/// case). Valid JSON is re-serialized to drop the model's pretty-printing (and,
-/// with serde_json's `preserve_order`, keep key order); a body that does not
-/// parse falls back to its trimmed form, and an empty body to `{}`, so a
-/// malformed call never yields invalid `arguments`.
-fn harmony_arguments(body: &str) -> String {
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return "{}".to_string();
-    }
-    match serde_json::from_str::<serde_json::Value>(trimmed) {
-        Ok(value) => serde_json::to_string(&value).unwrap_or_else(|_| trimmed.to_string()),
-        Err(_) => trimmed.to_string(),
-    }
+    Some(after[..end].trim())
 }
 
 /// Try parsing the Kimi K2 sectioned tool-call format:
@@ -1792,14 +1668,10 @@ pub fn try_kimi_k2(text: &str) -> Option<ToolCallParseResult> {
     const CALL_BEGIN: &str = "<|tool_call_begin|>";
     const CALL_END: &str = "<|tool_call_end|>";
 
-    let section_start = text.find(SECTION_BEGIN)?;
-    let content = text[..section_start].trim().to_string();
-    let body_start = section_start + SECTION_BEGIN.len();
-
-    let body = match text[body_start..].find(SECTION_END) {
-        Some(end_offset) => &text[body_start..body_start + end_offset],
-        None => &text[body_start..],
-    };
+    let (prefix, tail) = text.split_once(SECTION_BEGIN)?;
+    let section = tail.split_once(SECTION_END);
+    let (body, suffix) = section.unwrap_or((tail, ""));
+    let content = format!("{prefix}{suffix}").trim().to_string();
 
     // Name/argument marker: `functions.NAME:INDEX<|tool_call_argument_begin|>`.
     // Group 1 (unused downstream) is the full id `functions.NAME:INDEX`;
@@ -1812,39 +1684,35 @@ pub fn try_kimi_k2(text: &str) -> Option<ToolCallParseResult> {
     };
 
     let mut calls = Vec::new();
+    let mut errors = Vec::new();
 
+    let parse_call = |body: &str, calls: &mut Vec<ParsedToolCall>, errors: &mut Vec<String>| {
+        if let Some(call) = parse_kimi_k2_call(body, &name_re) {
+            calls.push(call);
+        } else {
+            errors.push("expected a tool name and object arguments".to_string());
+        }
+    };
     if body.contains(CALL_BEGIN) {
-        let mut remaining = body;
-        while let Some(start) = remaining.find(CALL_BEGIN) {
-            let call_start = start + CALL_BEGIN.len();
-            let call_body = match remaining[call_start..].find(CALL_END) {
-                Some(end_offset) => {
-                    let b = &remaining[call_start..call_start + end_offset];
-                    remaining = &remaining[call_start + end_offset + CALL_END.len()..];
-                    b
-                }
-                None => {
-                    // No closing wrapper: take the rest as the last call body.
-                    let b = &remaining[call_start..];
-                    remaining = "";
-                    b
-                }
-            };
-            if let Some(call) = parse_kimi_k2_call(call_body, &name_re) {
-                calls.push(call);
+        for segment in body.split(CALL_BEGIN).skip(1) {
+            if let Some((call, _)) = segment.split_once(CALL_END) {
+                parse_call(call, &mut calls, &mut errors);
+            } else {
+                errors.push("unterminated tool call".to_string());
             }
         }
-    } else if let Some(call) = parse_kimi_k2_call(body, &name_re) {
-        calls.push(call);
-    }
-
-    if calls.is_empty() {
-        return None;
+    } else if !body.trim().is_empty() {
+        if section.is_none() {
+            errors.push("unterminated tool call".to_string());
+        } else {
+            parse_call(body, &mut calls, &mut errors);
+        }
     }
 
     Some(ToolCallParseResult {
         format: Some(ToolCallFormat::KimiK2),
         tool_calls: calls,
+        errors,
         content,
         reasoning_content: None,
     })
@@ -1864,11 +1732,7 @@ fn parse_kimi_k2_call(call_body: &str, name_re: &Regex) -> Option<ParsedToolCall
     }
     let marker_end = caps.get(0)?.end();
     let args_raw = call_body[marker_end..].trim();
-    Some(ParsedToolCall {
-        name,
-        arguments: kimi_k2_arguments(args_raw),
-        id: None,
-    })
+    object_call(&name, &kimi_k2_arguments(args_raw))
 }
 
 /// Convert raw Kimi K2 argument text (everything after
@@ -1878,8 +1742,7 @@ fn parse_kimi_k2_call(call_body: &str, name_re: &Regex) -> Option<ParsedToolCall
 /// Parse order: strict JSON first (the common case — Kimi K2 emits a JSON
 /// object literal); if that fails, a loose literal reparse that tolerates
 /// Python-dict-repr spellings (single-quoted strings, `True`/`False`/`None`);
-/// if both fail, the raw text is kept verbatim so a malformed call still
-/// produces a call instead of being dropped.
+/// if both fail, the caller rejects the raw text during object validation.
 fn kimi_k2_arguments(raw: &str) -> String {
     if raw.is_empty() {
         return "{}".to_string();
@@ -1965,16 +1828,15 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// Opens a delimited Pythonic call list.
+pub(super) const PYTHONIC_OPEN: &str = "<|tool_call_start|>";
+
 /// Try parsing the pythonic bracketed-call tool-call format:
 /// `<|tool_call_start|>[func(arg=value, ...)]<|tool_call_end|>`
 ///
-/// Used by Llama-family "pythonic" tool use chat templates and some
-/// Nemotron templates. The call regex `\[(\w+)\((.*?)\)\]` (dotall, so it
-/// spans embedded newlines) only requires `[word(...)]` somewhere in the
-/// text, so it naturally ignores the surrounding `<|tool_call_start|>` /
-/// `<|tool_call_end|>` markers: marker-wrapped and bare bodies share this
-/// one code path. Only the FIRST match is used — the format carries a
-/// single call per message in practice.
+/// Llama-family and Nemotron templates emit either explicit markers or a
+/// bare call list. Parse each marked region separately so a malformed one
+/// does not hide a later valid call. For bare output keep the first match.
 ///
 /// Every `name(...)` in the bracketed list becomes one call. Nested calls,
 /// `[...]` lists and JSON-syntax `{...}` dicts inside a value are matched with
@@ -1994,16 +1856,47 @@ pub fn try_pythonic(text: &str) -> Option<ToolCallParseResult> {
         return None;
     }
 
-    let calls = scan_pythonic_calls(text);
-    if calls.is_empty() {
-        return None;
+    const CLOSE: &str = "<|tool_call_end|>";
+    if let Some((prefix, mut tail)) = text.split_once(PYTHONIC_OPEN) {
+        let mut result = ToolCallParseResult::none(prefix.to_string());
+        result.format = Some(ToolCallFormat::Pythonic);
+        loop {
+            let Some((body, rest)) = tail.split_once(CLOSE) else {
+                result.errors.push("unterminated Pythonic tool call".into());
+                break;
+            };
+            match scan_pythonic_calls(body) {
+                Some((calls, truncated)) => {
+                    result.tool_calls.extend(calls);
+                    if truncated {
+                        result.errors.push("unterminated Pythonic call list".into());
+                    }
+                }
+                None => result.errors.push("expected a Pythonic call list".into()),
+            }
+            if let Some((prose, next)) = rest.split_once(PYTHONIC_OPEN) {
+                result.content.push_str(prose);
+                tail = next;
+            } else {
+                result.content.push_str(rest);
+                break;
+            }
+        }
+        result.content = result.content.trim().to_string();
+        return Some(result);
     }
 
+    let (calls, truncated) = scan_pythonic_calls(text)?;
     Some(ToolCallParseResult {
         format: Some(ToolCallFormat::Pythonic),
         tool_calls: calls,
         content: String::new(),
         reasoning_content: None,
+        errors: if truncated {
+            vec!["unterminated Pythonic tool call".to_string()]
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -2013,7 +1906,7 @@ pub fn try_pythonic(text: &str) -> Option<ToolCallParseResult> {
 /// list literals do not truncate it. The scan stops at the outer `]`; a list
 /// that does not start with a call, or does not close with `]` right after its
 /// last call, is skipped and the next `[` is tried.
-fn scan_pythonic_calls(text: &str) -> Vec<ParsedToolCall> {
+fn scan_pythonic_calls(text: &str) -> Option<(Vec<ParsedToolCall>, bool)> {
     let bytes = text.as_bytes();
     let mut search_from = 0usize;
     // Bounded retries: only a candidate that reaches `name(` and scans for its
@@ -2025,20 +1918,29 @@ fn scan_pythonic_calls(text: &str) -> Vec<ParsedToolCall> {
             break;
         };
         let open = search_from + off;
-        let (calls, scanned) = scan_pythonic_list(text, bytes, open + 1);
-        if !calls.is_empty() {
-            return calls;
+        let (calls, end, scanned) = scan_pythonic_list(text, bytes, open + 1);
+        if bytes.get(end) == Some(&b']') && !calls.is_empty() {
+            return Some((calls, false));
+        }
+        // At EOF a standalone list beginning with a call is unambiguous;
+        // never claim prose merely because it contains an unmatched bracket.
+        if end == bytes.len() && scanned && text[..open].trim().is_empty() {
+            return Some((calls, true));
         }
         if scanned {
             scans += 1;
         }
         search_from = open + 1;
     }
-    Vec::new()
+    None
 }
 
-/// Returns the calls plus whether `find_pythonic_call_end` was invoked.
-fn scan_pythonic_list(text: &str, bytes: &[u8], mut i: usize) -> (Vec<ParsedToolCall>, bool) {
+/// Returns the complete calls, the stopping position, and whether `find_pythonic_call_end` was invoked.
+fn scan_pythonic_list(
+    text: &str,
+    bytes: &[u8],
+    mut i: usize,
+) -> (Vec<ParsedToolCall>, usize, bool) {
     let mut calls = Vec::new();
     let mut scanned = false;
     loop {
@@ -2051,13 +1953,14 @@ fn scan_pythonic_list(text: &str, bytes: &[u8], mut i: usize) -> (Vec<ParsedTool
             i += 1;
         }
         if i == name_start || i >= bytes.len() || bytes[i] != b'(' {
+            i = name_start;
             break;
         }
         let name = &text[name_start..i];
         let args_start = i + 1;
         scanned = true;
         let Some(args_end) = find_pythonic_call_end(text, args_start) else {
-            break;
+            return (calls, bytes.len(), true);
         };
         calls.push(ParsedToolCall {
             name: name.to_string(),
@@ -2066,13 +1969,7 @@ fn scan_pythonic_list(text: &str, bytes: &[u8], mut i: usize) -> (Vec<ParsedTool
         });
         i = args_end + 1; // past ')'
     }
-    // The list must close right after the last call (modulo whitespace and
-    // commas); prose such as `[note(x) for details]` or an unterminated list is
-    // not a call list.
-    if i >= bytes.len() || bytes[i] != b']' {
-        return (Vec::new(), scanned);
-    }
-    (calls, scanned)
+    (calls, i, scanned)
 }
 
 /// Find the `)` closing a call whose argument text starts at `start`, tracking
@@ -2326,8 +2223,7 @@ enum M3Type {
 /// string.
 ///
 /// A recursive-descent scan over the namespaced tags is used rather than a
-/// regex because parameter nesting matters. Malformed markup yields `None` (or
-/// drops the offending fragment) rather than panicking.
+/// regex because parameter nesting matters. An invalid invoke records a parse error.
 pub fn try_minimax_m3(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallParseResult> {
     let tool_call_open = format!("{MINIMAX_M3_NS}<tool_call>");
     let invoke_open = format!("{MINIMAX_M3_NS}<invoke");
@@ -2343,14 +2239,19 @@ pub fn try_minimax_m3(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPars
     let content = text[..first_marker].trim().to_string();
 
     let mut calls = Vec::new();
+    let mut errors = Vec::new();
     let mut remaining = &text[first_marker..];
 
     while let Some(start) = remaining.find(&invoke_open) {
+        if calls.len() + errors.len() >= MINIMAX_M3_MAX_CALLS {
+            break;
+        }
         let after = start + invoke_open.len();
         // The open tag runs until '>'; between the marker and '>' is the
         // attribute region carrying `name="NAME"`. Use if-let (not `?`) so a
         // trailing malformed opener does not discard already-parsed calls.
         let Some(gt_rel) = remaining[after..].find('>') else {
+            errors.push("unterminated invoke tag".to_string());
             break;
         };
         let attr_region = &remaining[after..after + gt_rel];
@@ -2367,16 +2268,11 @@ pub fn try_minimax_m3(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPars
                 arguments,
                 id: None,
             });
-            if calls.len() >= MINIMAX_M3_MAX_CALLS {
-                break;
-            }
+        } else {
+            errors.push("missing function name in invoke tag".to_string());
         }
 
         remaining = &remaining[body_start + rest_rel..];
-    }
-
-    if calls.is_empty() {
-        return None;
     }
 
     Some(ToolCallParseResult {
@@ -2384,6 +2280,7 @@ pub fn try_minimax_m3(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPars
         tool_calls: calls,
         content,
         reasoning_content: None,
+        errors,
     })
 }
 
@@ -2906,42 +2803,50 @@ fn try_kv_grammar(
     tools: Option<&[Tool]>,
     tags: &KvGrammarTags,
 ) -> Option<ToolCallParseResult> {
-    let first = text.find(tags.block_open)?;
-    let content = text[..first].trim().to_string();
-
+    let mut remaining = text;
+    let mut content = String::new();
     let mut calls = Vec::new();
-    let mut remaining = &text[first..];
-
-    while let Some(start) = remaining.find(tags.block_open) {
-        let body_start = start + tags.block_open.len();
-        let (body, next) = match remaining[body_start..].find(tags.block_close) {
-            Some(end) => (
-                &remaining[body_start..body_start + end],
-                body_start + end + tags.block_close.len(),
-            ),
-            // No closing tag: take the rest of the text as the block body.
-            None => (&remaining[body_start..], remaining.len()),
-        };
-
-        if let Some(call) = parse_kv_block(body.trim(), tools, tags) {
-            calls.push(call);
-            if calls.len() >= KV_GRAMMAR_MAX_CALLS {
-                break;
+    let mut errors = Vec::new();
+    while let Some((before, after)) = remaining.split_once(tags.block_open) {
+        content.push_str(before);
+        let closed = after.split_once(tags.block_close);
+        let (body, rest) = closed.unwrap_or((after, ""));
+        let body = body.trim();
+        let call = parse_kv_block(body, tools, tags);
+        // GLM shares its delimiters with Hermes and Qwen: rejected bodies
+        // without a KV signature must be left for the appropriate parser.
+        let claimed = call.is_some()
+            || !tags.defer_hermes_json
+            || (!body.starts_with('{') && body.contains(tags.key_open))
+            || body
+                .split_once('{')
+                .is_some_and(|(name, _)| plausible_fn_name(name.trim()));
+        if claimed {
+            if closed.is_none() {
+                errors.push("unterminated tool call".to_string());
+            } else if let Some(call) = call {
+                calls.push(call);
+            } else {
+                errors.push("expected a tool name and arguments".to_string());
             }
         }
-
-        remaining = &remaining[next..];
+        remaining = rest;
+        if calls.len() + errors.len() >= KV_GRAMMAR_MAX_CALLS {
+            break;
+        }
     }
-
-    if calls.is_empty() {
+    if calls.is_empty() && errors.is_empty() {
         return None;
     }
-
+    if calls.len() + errors.len() < KV_GRAMMAR_MAX_CALLS {
+        content.push_str(remaining);
+    }
     Some(ToolCallParseResult {
         format: Some(tags.format),
         tool_calls: calls,
-        content,
+        content: content.trim().to_string(),
         reasoning_content: None,
+        errors,
     })
 }
 
@@ -2952,7 +2857,9 @@ fn parse_kv_block(
     tools: Option<&[Tool]>,
     tags: &KvGrammarTags,
 ) -> Option<ParsedToolCall> {
-    if let Some(key_pos) = body.find(tags.key_open) {
+    if !body.starts_with('{')
+        && let Some(key_pos) = body.find(tags.key_open)
+    {
         return parse_kv_primary(body, key_pos, tools, tags);
     }
     parse_kv_fallback(body, tools, tags)
@@ -3080,12 +2987,11 @@ fn kv_call_from_name_args(
         .or_else(|| obj.get("function"))
         .and_then(|n| n.as_str())?
         .to_string();
-    if name.is_empty() {
+    if name.trim().is_empty() {
         return None;
     }
     let arguments = match obj.get("arguments").or_else(|| obj.get("parameters")) {
-        Some(v) if v.is_string() => v.as_str().unwrap_or_default().to_string(),
-        Some(v) => serde_json::to_string(v).ok()?,
+        Some(value) => arguments_text(value, None, "arguments")?,
         None => "{}".to_string(),
     };
     Some(ParsedToolCall {
@@ -3391,19 +3297,21 @@ pub fn try_kimi_k3(text: &str) -> Option<ToolCallParseResult> {
     };
 
     let mut calls = Vec::new();
+    let mut errors = Vec::new();
     if let Some(tools_at) = tools_region {
         let body = &rest[tools_at + K3_TOOLS_OPEN.len()..];
         let body = match body.find(K3_TOOLS_CLOSE) {
             Some(close) => &body[..close],
             None => body,
         };
-        parse_kimi_k3_calls(body, &mut calls);
+        parse_kimi_k3_calls(body, &mut calls, &mut errors);
     }
 
     let reasoning = reasoning.map(str::trim).filter(|r| !r.is_empty());
     Some(ToolCallParseResult {
         format: Some(ToolCallFormat::KimiK3),
         tool_calls: calls,
+        errors,
         content: strip_kimi_k3_markers(content).trim().to_string(),
         reasoning_content: reasoning.map(str::to_string),
     })
@@ -3411,29 +3319,41 @@ pub fn try_kimi_k3(text: &str) -> Option<ToolCallParseResult> {
 
 /// Parse the `<|open|>call ...<|sep|> ... <|close|>call<|sep|>` blocks inside a
 /// `tools` region.
-fn parse_kimi_k3_calls(body: &str, calls: &mut Vec<ParsedToolCall>) {
+fn parse_kimi_k3_calls(body: &str, calls: &mut Vec<ParsedToolCall>, errors: &mut Vec<String>) {
     let mut rest = body;
     while let Some(at) = rest.find(K3_CALL_OPEN) {
         let after = &rest[at + K3_CALL_OPEN.len()..];
         let Some(header_end) = after.find(K3_SEP) else {
+            errors.push("unterminated tool call header".to_string());
             break;
         };
         let header = &after[..header_end];
         let call_body_start = &after[header_end + K3_SEP.len()..];
         let (call_body, consumed) = match call_body_start.find(K3_CALL_CLOSE) {
             Some(close) => (&call_body_start[..close], close + K3_CALL_CLOSE.len()),
-            None => (call_body_start, call_body_start.len()),
-        };
-
-        if let Some(name) = kimi_k3_attribute(header, "tool") {
-            calls.push(ParsedToolCall {
-                name,
-                arguments: parse_kimi_k3_arguments(call_body),
-                id: None,
-            });
-            if calls.len() >= KIMI_K3_MAX_CALLS {
+            None => {
+                errors.push("unterminated tool call".to_string());
                 break;
             }
+        };
+
+        if let Some(name) = kimi_k3_attribute(header, "tool").filter(|n| !n.trim().is_empty()) {
+            if let Some(arguments) = parse_kimi_k3_arguments(call_body) {
+                calls.push(ParsedToolCall {
+                    name,
+                    arguments,
+                    id: None,
+                });
+            } else {
+                errors.push(format!(
+                    "invalid arguments for {name}: expected a JSON object"
+                ));
+            }
+        } else {
+            errors.push("missing tool name".to_string());
+        }
+        if calls.len() + errors.len() >= KIMI_K3_MAX_CALLS {
+            break;
         }
         rest = &call_body_start[consumed..];
     }
@@ -3449,7 +3369,7 @@ fn parse_kimi_k3_calls(body: &str, calls: &mut Vec<ParsedToolCall>) {
 /// output; it is text a model wrote, and previously taking it as the whole
 /// arguments object let a model quote attacker-controlled text into a string
 /// argument and have it silently replace every argument already parsed.
-fn parse_kimi_k3_arguments(call_body: &str) -> String {
+fn parse_kimi_k3_arguments(call_body: &str) -> Option<String> {
     let json_at = call_body.find(K3_JSON_OPEN);
     let argument_at = call_body.find(K3_ARGUMENT_OPEN);
     let json_leads = match (json_at, argument_at) {
@@ -3459,44 +3379,31 @@ fn parse_kimi_k3_arguments(call_body: &str) -> String {
     };
     if json_leads && let Some(at) = json_at {
         let after = &call_body[at + K3_JSON_OPEN.len()..];
-        if let Some(header_end) = after.find(K3_SEP) {
-            let raw_start = &after[header_end + K3_SEP.len()..];
-            let raw = match raw_start.find(K3_JSON_CLOSE) {
-                Some(close) => &raw_start[..close],
-                None => raw_start,
-            };
-            return match serde_json::from_str::<serde_json::Value>(raw) {
-                Ok(value) if value.is_object() => {
-                    serde_json::to_string(&value).unwrap_or_else(|_| raw.to_string())
-                }
-                _ => raw.to_string(),
-            };
-        }
+        let header_end = after.find(K3_SEP)?;
+        let raw_start = &after[header_end + K3_SEP.len()..];
+        let (raw, _) = raw_start.split_once(K3_JSON_CLOSE)?;
+        let object =
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw).ok()?;
+        return Some(serde_json::Value::Object(object).to_string());
     }
 
     let mut object = serde_json::Map::new();
     let mut rest = call_body;
     while let Some(at) = rest.find(K3_ARGUMENT_OPEN) {
         let after = &rest[at + K3_ARGUMENT_OPEN.len()..];
-        let Some(header_end) = after.find(K3_SEP) else {
-            break;
-        };
+        let header_end = after.find(K3_SEP)?;
         let header = &after[..header_end];
         let value_start = &after[header_end + K3_SEP.len()..];
-        let (value, consumed) = match value_start.find(K3_ARGUMENT_CLOSE) {
-            Some(close) => (&value_start[..close], close + K3_ARGUMENT_CLOSE.len()),
-            None => (value_start, value_start.len()),
-        };
-        if let Some(key) = kimi_k3_attribute(header, "key") {
-            let value_type = kimi_k3_attribute(header, "type").unwrap_or_default();
-            object.insert(key, kimi_k3_typed_value(&value_type, value));
-            if object.len() >= KIMI_K3_MAX_ARGUMENTS_PER_CALL {
-                break;
-            }
+        let (value, remainder) = value_start.split_once(K3_ARGUMENT_CLOSE)?;
+        let key = kimi_k3_attribute(header, "key")?;
+        let value_type = kimi_k3_attribute(header, "type").unwrap_or_default();
+        object.insert(key, kimi_k3_typed_value(&value_type, value));
+        if object.len() >= KIMI_K3_MAX_ARGUMENTS_PER_CALL {
+            break;
         }
-        rest = &value_start[consumed..];
+        rest = remainder;
     }
-    serde_json::to_string(&serde_json::Value::Object(object)).unwrap_or_else(|_| "{}".to_string())
+    Some(serde_json::Value::Object(object).to_string())
 }
 
 /// Coerce one argument body by the `type` attribute the renderer wrote.
@@ -3832,7 +3739,8 @@ mod tests {
             elapsed.as_secs() < 2,
             "parsing took {elapsed:?}; suggests catastrophic backtracking"
         );
-        assert!(result.is_none());
+        assert!(result.is_none()); // Let Nemo handle the shared prefix.
+        assert!(try_mistral_nemo(&text).unwrap().failed("stop"));
     }
 
     #[test]
@@ -3853,7 +3761,7 @@ mod tests {
             elapsed.as_secs() < 2,
             "parsing took {elapsed:?}; suggests catastrophic backtracking"
         );
-        assert!(result.is_none());
+        assert!(result.unwrap().failed("stop"));
     }
 
     // -- Functionary v3.1 --
@@ -3919,6 +3827,27 @@ mod tests {
     }
 
     #[test]
+    fn functionary_v32_ignores_python_prompts_and_quotes() {
+        for text in [
+            ">>> print(1)\n1",
+            "Example:\n>>> answer\n42",
+            ">>> quoted text",
+        ] {
+            assert!(try_functionary_v32(text).is_none(), "{text}");
+        }
+        assert!(
+            try_functionary_v32(">>> get_weather\n{}")
+                .unwrap()
+                .has_tool_calls()
+        );
+        assert!(
+            try_functionary_v32(">>>get_weather\n{")
+                .unwrap()
+                .failed("stop")
+        );
+    }
+
+    #[test]
     fn functionary_v32_no_false_positive_blockquote() {
         // >>> in a blockquote-like context mid-sentence must not match
         let text = "Here is an example: >>>function_name\n{}";
@@ -3966,12 +3895,17 @@ mod tests {
     fn command_r_no_match() {
         assert!(try_command_r("Hello, world!").is_none());
         assert!(try_command_r("Action without colon").is_none());
+        assert!(try_command_r("Action: review\nSee the Action Input: field below.").is_none());
+        assert!(try_command_r("Action Input: {}\nAction: review").is_none());
+        assert!(
+            try_command_r("Action: Review the proposal\nAction Input: meeting notes").is_none()
+        );
     }
 
     #[test]
-    fn command_r_invalid_json_skipped() {
+    fn command_r_invalid_json_reported() {
         let text = "Action: fn\nAction Input: not-json";
-        assert!(try_command_r(text).is_none());
+        assert!(try_command_r(text).unwrap().failed("stop"));
     }
 
     // -- Granite 3.3 --
@@ -4244,10 +4178,10 @@ mod tests {
     }
 
     #[test]
-    fn function_gemma_malformed_call_body_returns_none() {
+    fn function_gemma_malformed_call_body_reports_error() {
         // Markers present, but no `call:NAME{...}` body inside them.
         let text = "<start_function_call>not a call<end_function_call>";
-        assert!(try_function_gemma(text).is_none());
+        assert!(try_function_gemma(text).unwrap().failed("stop"));
     }
 
     // -- Generic JSON --
@@ -4265,6 +4199,16 @@ mod tests {
         let text = r#"[{"name": "a", "arguments": {}}, {"name": "b", "parameters": {"x": 1}}]"#;
         let result = try_generic_json(text).unwrap();
         assert_eq!(result.tool_calls.len(), 2);
+    }
+
+    #[test]
+    fn generic_json_reports_rejected_members() {
+        let result =
+            try_generic_json(r#"[{"name":"ok","arguments":{}},{"name":"bad","arguments":7}]"#)
+                .unwrap();
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.errors.len(), 1);
+        assert!(result.content.is_empty());
     }
 
     #[test]
@@ -4410,6 +4354,7 @@ mod tests {
         // `functionary_v31_malformed_trailing_tag_preserves_prior_calls`.
         let text = "<invoke name=\"get_weather\">\n<parameter name=\"loc\">Paris</parameter>\n</invoke><invoke name=\"broken_no_close";
         let result = try_minimax_m2(text, None).unwrap();
+        assert_eq!(result.errors.len(), 1);
         assert_eq!(result.tool_calls.len(), 1);
         assert_eq!(result.tool_calls[0].name, "get_weather");
         let args: serde_json::Value =
@@ -4532,6 +4477,21 @@ mod tests {
     }
 
     #[test]
+    fn harmony_rejected_calls_do_not_hide_valid_siblings_or_leak_arguments() {
+        let text = concat!(
+            "<|channel|>commentary to=functions.bad<|message|>[]<|call|>",
+            "<|channel|>commentary to=<|message|>{}<|call|>",
+            "<|channel|>commentary to=functions.good<|message|>{}<|call|>",
+            "<|channel|>final<|message|>Done.<|return|>",
+        );
+        let result = try_harmony(text).unwrap();
+        assert_eq!(result.errors.len(), 2);
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].name, "good");
+        assert_eq!(result.content, "Done.");
+    }
+
+    #[test]
     fn harmony_constrain_marker_optional() {
         // Some outputs omit `<|constrain|>json` and go straight to `<|message|>`.
         let text = "<|channel|>commentary to=functions.get_weather<|message|>\
@@ -4619,8 +4579,10 @@ mod tests {
         // A channel header with no following `<|message|>`: must not panic and
         // must not produce a bogus call.
         let text = "<|channel|>commentary to=functions.fn <|constrain|>json";
-        // `contains("<|message|>")` is false, so this is not claimed at all.
-        assert!(try_harmony(text).is_none());
+        let parsed = try_harmony(text).unwrap();
+        assert!(parsed.failed("stop"));
+        assert_eq!(parsed.errors.len(), 1);
+        assert!(parsed.content.is_empty());
     }
 
     #[test]
@@ -4679,16 +4641,14 @@ mod tests {
     }
 
     #[test]
-    fn kimi_k2_malformed_json_args_falls_back_to_raw_string() {
+    fn kimi_k2_malformed_json_args_reports_error() {
         let text = "<|tool_calls_section_begin|>\
                      <|tool_call_begin|>functions.broken:0<|tool_call_argument_begin|>{not valid json at all<|tool_call_end|>\
                      <|tool_calls_section_end|>";
         let result = try_kimi_k2(text).unwrap();
-        assert_eq!(result.tool_calls.len(), 1);
-        assert_eq!(result.tool_calls[0].name, "broken");
-        // Falls back to the raw (trimmed) argument text rather than panicking
-        // or dropping the call.
-        assert_eq!(result.tool_calls[0].arguments, "{not valid json at all");
+        assert!(result.tool_calls.is_empty());
+        assert_eq!(result.errors.len(), 1);
+        assert!(result.content.is_empty());
     }
 
     #[test]
@@ -4938,6 +4898,15 @@ mod tests {
     fn pythonic_non_matching_text_returns_none() {
         assert!(try_pythonic("Hello, world!").is_none());
         assert!(try_pythonic(r#"{"name": "fn", "arguments": {}}"#).is_none());
+    }
+
+    #[test]
+    fn pythonic_rejected_region_keeps_surrounding_text() {
+        let result =
+            try_pythonic("before<|tool_call_start|>not a list<|tool_call_end|>after").unwrap();
+        assert_eq!(result.content, "beforeafter");
+        assert_eq!(result.errors.len(), 1);
+        assert!(result.tool_calls.is_empty());
     }
 
     #[test]
@@ -5358,7 +5327,7 @@ mod tests {
     }
 
     #[test]
-    fn minimax_m3_malformed_returns_none_no_panic() {
+    fn minimax_m3_reports_malformed_invoke_but_ignores_unclaimed_text() {
         // No invoke marker at all.
         assert!(try_minimax_m3("just some text", None).is_none());
         // A tool_call wrapper with no invoke is not a usable call.
@@ -5366,7 +5335,10 @@ mod tests {
         assert!(try_minimax_m3(&empty, None).is_none());
         // Truncated invoke opener (no closing '>').
         let trunc = format!("{MINIMAX_M3_NS}<tool_call>{MINIMAX_M3_NS}<invoke name=\"f\"");
-        assert!(try_minimax_m3(&trunc, None).is_none());
+        let result = try_minimax_m3(&trunc, None).unwrap();
+        assert!(result.tool_calls.is_empty());
+        assert_eq!(result.errors.len(), 1);
+        assert!(result.content.is_empty());
     }
 
     #[test]
@@ -5637,7 +5609,7 @@ mod tests {
     }
 
     #[test]
-    fn glm47_malformed_returns_none() {
+    fn glm47_reports_only_claimed_malformed_bodies() {
         // No block markers at all.
         assert!(try_glm47("just plain text, no markers", None).is_none());
         // Empty block body.
@@ -5650,7 +5622,7 @@ mod tests {
                 "<tool_call><arg_key>k</arg_key><arg_value>v</arg_value></tool_call>",
                 None
             )
-            .is_none()
+            .is_some_and(|result| !result.errors.is_empty())
         );
     }
 
@@ -5768,9 +5740,12 @@ mod tests {
     }
 
     #[test]
-    fn longcat_malformed_returns_none() {
+    fn longcat_reports_malformed_block_only() {
         assert!(try_longcat("plain text with no markers", None).is_none());
-        assert!(try_longcat("<longcat_tool_call></longcat_tool_call>", None).is_none());
+        assert!(
+            try_longcat("<longcat_tool_call></longcat_tool_call>", None)
+                .is_some_and(|result| !result.errors.is_empty())
+        );
     }
 
     // ------------------------------------------------------------------
@@ -6373,11 +6348,11 @@ mod tests {
         let result = try_kimi_k3(text).expect("K3");
         assert_eq!(result.tool_calls[0].arguments, r#"{"a":1,"b":[2]}"#);
 
-        // A body that is not an object reaches the caller as the model wrote
-        // it rather than as an invented shape.
+        // Invalid arguments are not surfaced as an executable tool call.
         let malformed = text.replace(r#"{"a": 1, "b": [2]}"#, "not json");
         let result = try_kimi_k3(&malformed).expect("K3");
-        assert_eq!(result.tool_calls[0].arguments, "not json");
+        assert!(result.tool_calls.is_empty());
+        assert_eq!(result.errors.len(), 1);
     }
 
     #[test]
@@ -6659,7 +6634,11 @@ mod tests {
         let r = try_qwen3_coder(text, None).unwrap();
         assert_eq!(r.tool_calls.len(), 1);
         assert_eq!(r.tool_calls[0].name, "f");
-        assert!(try_qwen3_coder("<function=read_file", None).is_none());
+        assert_eq!(r.errors.len(), 1);
+        let result = try_qwen3_coder("Before <function=read_file", None).unwrap();
+        assert!(result.tool_calls.is_empty());
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(result.content, "Before");
     }
 
     #[test]
@@ -6712,8 +6691,12 @@ mod tests {
     }
 
     #[test]
-    fn mistral_bracket_truncated_first_call_returns_none() {
-        assert!(try_mistral_bracket(r#"[TOOL_CALLS]a[ARGS]{"x":"#).is_none());
+    fn mistral_bracket_truncated_first_call_reports_error() {
+        assert!(
+            try_mistral_bracket(r#"[TOOL_CALLS]a[ARGS]{"x":"#)
+                .unwrap()
+                .failed("stop")
+        );
     }
 
     #[test]
@@ -6774,10 +6757,12 @@ mod tests {
     }
 
     #[test]
-    fn pythonic_declines_unclosed_or_prose_lists() {
+    fn pythonic_declines_prose_but_keeps_calls_before_truncation() {
         assert!(try_pythonic("see [note(appendix) for details").is_none());
         assert!(try_pythonic("squares = [sq(x) for x in range(10)]").is_none());
-        assert!(try_pythonic(r#"[a(x=1), b(y="#).is_none());
+        let partial = try_pythonic(r#"[a(x=1), b(y="#).unwrap();
+        assert_eq!(partial.tool_calls.len(), 1);
+        assert_eq!(partial.errors.len(), 1);
     }
 
     #[test]
