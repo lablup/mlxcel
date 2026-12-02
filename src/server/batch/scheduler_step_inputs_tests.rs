@@ -203,8 +203,11 @@ fn new_scheduler(
 
 /// `filler_words` pads every prompt: a few words keep the batch below the
 /// fused paged read's token floor (the gather path), a few hundred put it
-/// above (the fused v2 launch, `fused == true`).
-fn run(filler_words: usize, lookahead: bool, fused: bool) {
+/// above (the fused v2 launch, `fused == Some(true)`). `None` skips the
+/// path check, for a checkpoint whose decode path is not the pooled Llama one
+/// (Gemma 4: dense by default on CUDA, scheduler-owned paged sliding state
+/// with `MLXCEL_PAGED_SLIDING=1`).
+fn run(filler_words: usize, lookahead: bool, fused: Option<bool>) {
     let Some(before_any) = mlxcel_core::memory::unified_alloc_stats() else {
         skip_or_fail("the unified allocation counter exists on the CUDA backend only");
         return;
@@ -253,13 +256,13 @@ fn run(filler_words: usize, lookahead: bool, fused: bool) {
     );
     let v2 = paged_after.v2_launches - paged_before.v2_launches;
     let gathers = paged_after.gather_fallbacks - paged_before.gather_fallbacks;
-    if fused {
-        assert!(
+    match fused {
+        Some(true) => assert!(
             v2 > 0 && gathers == 0,
             "the fused paged read served the window"
-        );
-    } else {
-        assert!(gathers > 0 && v2 == 0, "the gather path served the window");
+        ),
+        Some(false) => assert!(gathers > 0 && v2 == 0, "the gather path served the window"),
+        None => {}
     }
     // With `MLXCEL_STEP_INPUTS=0` the scheduler has no buffers and the count
     // below grows by a couple of hundred per step, as it did before #3667.
@@ -293,19 +296,33 @@ fn run(filler_words: usize, lookahead: bool, fused: bool) {
 #[test]
 #[ignore = "needs a real checkpoint and the CUDA backend"]
 fn steady_decode_requests_no_unified_buffers_on_the_gather_path() {
-    run(8, false, false);
+    run(8, false, Some(false));
 }
 
 #[test]
 #[ignore = "needs a real checkpoint and the CUDA backend"]
 fn steady_decode_requests_no_unified_buffers_on_the_fused_path() {
-    run(600, false, true);
+    run(600, false, Some(true));
 }
 
 #[test]
 #[ignore = "needs a real checkpoint and the CUDA backend"]
 fn steady_decode_requests_no_unified_buffers_with_the_lookahead_pipeline() {
-    run(600, true, true);
+    run(600, true, Some(true));
+}
+
+/// For a checkpoint named by `MLXCEL_STEP_INPUTS_MODEL` whose decode path is
+/// its own (Gemma 4 dense, or paged sliding under `MLXCEL_PAGED_SLIDING=1`).
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn steady_decode_requests_no_unified_buffers_on_the_checkpoints_own_path() {
+    run(200, false, None);
+}
+
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn steady_decode_requests_no_unified_buffers_on_the_checkpoints_own_path_with_lookahead() {
+    run(200, true, None);
 }
 
 /// Tick until the scheduler is idle and return each request's tokens.

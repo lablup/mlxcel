@@ -446,6 +446,9 @@ impl BatchScheduler {
             return None;
         }
         self.discard_lookahead();
+        // Decode pad rows (#3667) hold one block per layer each; they go
+        // before any prefix is evicted or any request preempted.
+        self.release_decode_pad_rows();
         let reservation = reserve_decode_blocks(self, seq_ids, tokens_per_row);
         if let Some(outcome) = reservation.reclaim {
             tracing::info!(

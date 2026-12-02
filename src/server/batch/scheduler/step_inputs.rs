@@ -151,6 +151,7 @@ impl BatchScheduler {
         {
             self.decode_padded_forwards += 1;
         }
+        self.batch_observability.record_padded_step();
         self.decode_pad_rows[..pad].to_vec()
     }
 
@@ -174,11 +175,13 @@ impl BatchScheduler {
         })
     }
 
-    /// Open one pad row, or `None` when the pool has no slot for it, it does
-    /// not come out pooled, or its one block per layer would take budget this
-    /// step's real rows (and the lookahead prime behind them) may need.
+    /// Open one pad row, or `None` when the pool has no free slot for it, it
+    /// does not come out pooled, or its one block per layer would take budget
+    /// this step's real rows (and the lookahead prime behind them) may need.
+    /// A pad row holds its slot only until a request wants it
+    /// (`allocate_sequence_state` closes the pad rows and retries).
     fn open_decode_pad_row(&mut self, seq_ids: &[SequenceId]) -> Option<SequenceId> {
-        let id = self.allocate_sequence_state().ok()?;
+        let id = self.open_sequence_state().ok()?;
         let fits = self.row_is_pooled(id) && {
             let need = decode_block_need(self, &[id], 2) + decode_block_need(self, seq_ids, 2);
             self.available_paged_blocks()

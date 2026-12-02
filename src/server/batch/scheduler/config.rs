@@ -86,9 +86,7 @@ impl BatchScheduler {
         // (no real KV caches), so we size the pool to cover both the active
         // batch and the prefill queue so requests can be queued while another
         // sequence is generating.
-        // Plus one slot per pad row a padded decode step can hold (#3667):
-        // a bucket never exceeds the batch limit, so that is below it.
-        let pool_capacity = max_batch_size + max_queue_depth + max_batch_size;
+        let pool_capacity = max_batch_size + max_queue_depth;
         // issue #350: resolve the model's reserved output-illegal placeholder
         // ids once, before `model` is moved into the scheduler. Empty for
         // non-multimodal models (zero cost on the enqueue path).
