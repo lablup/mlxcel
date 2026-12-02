@@ -213,3 +213,84 @@ fn clearing_drops_the_graphs_and_the_next_steps_capture_again() {
     let stats = graphs.stats();
     assert_eq!((stats.captures, stats.replays), (2, 2), "{stats:?}");
 }
+
+/// A host-built constant above the content-hash size is keyed by its device
+/// address, not left out of the key. A captured graph reads that address at
+/// launch, so a later step whose fresh constant lands on the recycled address
+/// replays with the new contents, and one that lands elsewhere is evaluated.
+/// Either way the step samples from the values it was built with.
+#[test]
+fn a_large_host_constant_is_read_live_or_misses() {
+    const WIDE: usize = 4096;
+    let Some(buffers) = ready() else {
+        return;
+    };
+    let mut graphs = DecodeGraphs::new(DecodeGraphMode::ReplayAlways, None);
+    for round in 0..16usize {
+        let peaks: [usize; ROWS] = std::array::from_fn(|row| (round * 131 + row * 977) % WIDE);
+        let mut logits = vec![0.0f32; ROWS * WIDE];
+        for (row, &peak) in peaks.iter().enumerate() {
+            logits[row * WIDE + peak] = 1.0;
+        }
+        let _inputs = buffers.begin_step().expect("begin step");
+        let _scope = StructureScope::enter();
+        // 64 KiB of host data per step, well above the 4096-byte limit.
+        let x = ffi::from_slice_f32(&logits, &[ROWS as i32, WIDE as i32]);
+        let scaled = ffi::multiply(&x, &ffi::from_slice_f32(&[2.0], &[1]));
+        let tokens = ffi::argmax_last_axis(&scaled);
+        assert_eq!(
+            graphs.run(&tokens, ROWS, 0),
+            Ok(expect(peaks)),
+            "round {round} sampled from stale values ({:?})",
+            graphs.stats()
+        );
+    }
+    let stats = graphs.stats();
+    eprintln!("large host constant: {stats:?}");
+    assert_eq!(stats.replays + stats.captures + stats.misses, 16);
+}
+
+/// Beyond the graph cap the least recently launched graph is dropped. Its
+/// key then counts as unseen: the next two sightings evaluate and recapture
+/// it, and every step in between still samples correctly.
+#[test]
+fn the_graph_cap_evicts_the_least_recently_used_graph() {
+    let Some(buffers) = ready() else {
+        return;
+    };
+    let mut graphs = DecodeGraphs::new(DecodeGraphMode::ReplayAlways, None);
+    let peaks = [2, 3, 5, 7];
+    let keys = MAX_GRAPHS as u64 + 3;
+    for notes in 0..keys {
+        for _ in 0..2 {
+            assert_eq!(
+                step(&mut graphs, &buffers, peaks, 2.0, notes),
+                Ok(expect(peaks))
+            );
+        }
+    }
+    let stats = graphs.stats();
+    assert_eq!(stats.captures, keys);
+    assert_eq!(stats.graphs, MAX_GRAPHS);
+    assert_eq!(stats.evictions, 3);
+
+    // The newest key replays; the oldest was evicted and is captured again.
+    assert_eq!(
+        step(&mut graphs, &buffers, peaks, 2.0, keys - 1),
+        Ok(expect(peaks))
+    );
+    assert_eq!(graphs.stats().replays, 1);
+    for _ in 0..2 {
+        assert_eq!(
+            step(&mut graphs, &buffers, peaks, 2.0, 0),
+            Ok(expect(peaks))
+        );
+    }
+    let stats = graphs.stats();
+    assert_eq!(
+        (stats.captures, stats.graphs),
+        (keys + 1, MAX_GRAPHS),
+        "{stats:?}"
+    );
+    assert_eq!(stats.evictions, 4);
+}
