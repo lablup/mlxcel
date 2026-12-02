@@ -549,17 +549,6 @@ impl ModelArgs {
                     self.topk_group, self.n_group
                 ));
             }
-            // `topk_group == n_group` skips the mask entirely, so only a real
-            // group drop needs at least two experts per group for the top-2
-            // group score.
-            let experts_per_group = self.num_experts / self.n_group;
-            if self.topk_group < self.n_group && experts_per_group < 2 {
-                return Err(format!(
-                    "Bailing hybrid n_group ({}) leaves {experts_per_group} expert(s) per group; \
-                     grouped routing scores each group by the sum of its top two experts",
-                    self.n_group
-                ));
-            }
         }
         if !self.routed_scaling_factor.is_finite() {
             return Err(format!(
@@ -1712,6 +1701,7 @@ fn load_gate(
         topk_group: i32::try_from(args.topk_group).unwrap_or(i32::MAX),
         routed_scaling_factor: args.routed_scaling_factor,
         norm_topk_prob: args.norm_topk_prob,
+        normalize_top1: false,
         score_function: args.score_function(),
         // The one routing difference from the other Bailing families: a kept
         // score can be negative here because `expert_bias` is added before

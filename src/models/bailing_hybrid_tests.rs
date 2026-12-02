@@ -272,6 +272,7 @@ fn identity_gate(
         topk_group,
         routed_scaling_factor: 1.0,
         norm_topk_prob: false,
+        normalize_top1: false,
         score_function: crate::models::bailing_moe::ScoreFunction::Sigmoid,
         group_mask_fill: fill,
     }
@@ -654,6 +655,13 @@ fn validation_rejects_an_unusable_rotary_width() {
     args.partial_rotary_factor = 1.5;
     let error = args.validate().unwrap_err();
     assert!(error.contains("rotary width"), "{error}");
+}
+
+#[test]
+fn validation_accepts_one_expert_per_group() {
+    let mut args = real_config();
+    args.n_group = args.num_experts;
+    args.validate().unwrap();
 }
 
 #[test]
