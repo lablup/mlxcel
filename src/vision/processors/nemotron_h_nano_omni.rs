@@ -23,14 +23,17 @@
 //! The dynamic-resolution math mirrors NVIDIA's reference and vLLM's
 //! tiler: each image is fit into a `(target_w_patches, target_h_patches)`
 //! grid bounded by `min_num_patches` and `max_num_patches`, divisible by
-//! `1 / downsample_ratio`. Resize uses bicubic resampling to match the
-//! Python reference.
+//! `1 / downsample_ratio`. Resize uses float32 antialiased bicubic
+//! resampling (the shared [`interp_matrix`] kernel), matching the Python
+//! reference's `resize_bicubic_nhwc(..., antialias=True)` before
+//! normalization, so the resize never rounds or clips to u8.
 //!
 //! Used by: Nemotron H Nano Omni VLM
 
 use image::DynamicImage;
-use image::imageops::FilterType;
 use mlxcel_core::{MlxArray, UniquePtr};
+
+use crate::vision::encoders::resample_matrix::{ResampleKernel, interp_matrix, separable_resample};
 
 /// Preprocessed output for a single image.
 ///
@@ -142,24 +145,19 @@ impl NemotronHNanoOmniImageProcessor {
         let target_h = target_h_patches * self.config.patch_size;
         let target_w = target_w_patches * self.config.patch_size;
 
-        let resized = if orig_h == target_h && orig_w == target_w {
-            rgb
-        } else {
-            // PIL bicubic resampling for parity with upstream.
-            DynamicImage::ImageRgb8(rgb)
-                .resize_exact(target_w as u32, target_h as u32, FilterType::CatmullRom)
-                .to_rgb8()
-        };
+        // Match the reference: float32 antialiased bicubic resampling on the
+        // unrounded `[0, 255]` pixels. PIL's u8 path would round and clip
+        // before normalization.
+        let resized = self.resize_float_bicubic(&rgb, target_h, target_w);
 
-        // Channel-first packing, normalize to `(arr / 255 - mean) / std`.
+        // Pack channel-first, normalize to `(arr / 255 - mean) / std`.
         let channels = 3usize;
         let mut data = vec![0.0f32; channels * target_h * target_w];
-        let inv_255 = 1.0_f32 / 255.0;
         for y in 0..target_h {
             for x in 0..target_w {
-                let pixel = resized.get_pixel(x as u32, y as u32);
+                let base = (y * target_w + x) * channels;
                 for c in 0..channels {
-                    let value = pixel[c] as f32 * inv_255;
+                    let value = resized[base + c] * (1.0_f32 / 255.0);
                     let dst = c * target_h * target_w + y * target_w + x;
                     data[dst] = (value - self.config.norm_mean[c]) / self.config.norm_std[c];
                 }
@@ -180,6 +178,55 @@ impl NemotronHNanoOmniImageProcessor {
             patch_grid: (target_h_patches, target_w_patches),
             num_tokens,
         }
+    }
+
+    /// Resize an RGB8 image to `(target_h, target_w)` as float32 in the
+    /// original `[0, 255]` scale, using the separable antialiased bicubic
+    /// matrix from [`interp_matrix`].
+    ///
+    /// Returns row-major `[target_h, target_w, 3]`. A same-size request is
+    /// returned unchanged, mirroring upstream's `img.size` check. Upstream
+    /// reference:
+    /// <https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/nemotron_h_nano_omni/image_processing_nemotron_h_nano_omni.py>
+    fn resize_float_bicubic(
+        &self,
+        rgb: &image::RgbImage,
+        target_h: usize,
+        target_w: usize,
+    ) -> Vec<f32> {
+        let orig_h = rgb.height() as usize;
+        let orig_w = rgb.width() as usize;
+
+        let mut src = Vec::with_capacity(orig_h * orig_w * 3);
+        for pixel in rgb.pixels() {
+            src.push(pixel[0] as f32);
+            src.push(pixel[1] as f32);
+            src.push(pixel[2] as f32);
+        }
+
+        if orig_h == target_h && orig_w == target_w {
+            return src;
+        }
+
+        let grid = mlxcel_core::from_slice_f32(&src, &[orig_h as i32, orig_w as i32, 3]);
+        let w_h = interp_matrix(orig_h as i32, target_h as i32, ResampleKernel::Cubic, true);
+        let w_w = interp_matrix(orig_w as i32, target_w as i32, ResampleKernel::Cubic, true);
+        let resized = separable_resample(
+            &grid,
+            orig_h as i32,
+            orig_w as i32,
+            3,
+            target_h as i32,
+            target_w as i32,
+            &w_h,
+            &w_w,
+        );
+
+        mlxcel_core::eval(&resized);
+        mlxcel_core::array_to_raw_bytes(&resized)
+            .chunks_exact(4)
+            .map(|b| f32::from_ne_bytes(b.try_into().expect("4-byte chunk")))
+            .collect()
     }
 
     /// Mirror of upstream `_compute_target_patches`. Returns

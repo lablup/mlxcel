@@ -685,6 +685,7 @@ mod tests {
 
     #[test]
     fn cache_miss_populates_cache_and_matches_uncached_embeddings() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model = build_synthetic_lfm2_vl();
         // One 2x2 patch grid -> ceil(2/2)*ceil(2/2) = 1 compressed image token.
         let layouts = vec![Lfm2VlImageLayout {
@@ -731,6 +732,7 @@ mod tests {
 
     #[test]
     fn partial_multi_image_cache_hit_reuses_first_image_and_encodes_second() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model = build_synthetic_lfm2_vl();
         // Two images, each a 2x2 patch grid (1 compressed token each).
         let layouts = vec![
@@ -788,6 +790,7 @@ mod tests {
 
     #[test]
     fn multi_view_tiled_layout_caches_concatenated_views_and_advances_offset() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model = build_synthetic_lfm2_vl();
         // Image 0 has two 2x2 views (2 compressed tokens total); image 1 has one
         // 2x2 view (1 compressed token).
@@ -840,6 +843,7 @@ mod tests {
 
     #[test]
     fn mismatched_cached_row_count_is_ignored_and_overwritten() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model = build_synthetic_lfm2_vl();
         let layouts = vec![Lfm2VlImageLayout {
             views: vec![(2, 2)],
@@ -878,6 +882,7 @@ mod tests {
 
     #[test]
     fn vlm_runtime_derives_distinct_per_image_hash_keys_for_lfm2_vl() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let loaded = LoadedModel::Lfm2VL(build_synthetic_lfm2_vl());
         let caches = ModelVisionCaches::new(8);
 

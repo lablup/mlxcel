@@ -64,6 +64,7 @@ fn json_f32s(v: &serde_json::Value) -> Vec<f32> {
 #[test]
 #[ignore = "needs models/kimi-k3-8l-mxfp4 (about 1.5 GB of vision shards)"]
 fn kimi_k3_tower_real_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use crate::vision::kimi_k3_vl::{KimiK3VLModel, sanitize_kimi_k3_vision_weights};
     use crate::vision::processors::kimi_k3::KimiK3ImageProcessor;
     use std::path::Path;

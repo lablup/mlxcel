@@ -149,6 +149,7 @@ fn checkpoint(mode: &str) -> tempfile::TempDir {
 
 #[test]
 fn minicpm_ocr_encoder_modes_run_the_declared_mergers() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for (mode, expected) in [("4x", 196), ("16x", 49), ("v46", 49)] {
         let dir = checkpoint(mode);
         if mode == "v46" {
@@ -180,6 +181,7 @@ fn minicpm_ocr_encoder_modes_run_the_declared_mergers() {
 
 #[test]
 fn minicpm_ocr_bf16_norm_and_chunked_prefill() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dir = checkpoint("4x");
     let LoadedModel::MiniCPMV46VLM(model) = load_minicpmv4_6_vlm(dir.path()).unwrap() else {
         panic!("wrong wrapper")
@@ -275,4 +277,77 @@ fn minicpm_ocr_invalid_mode_names_family_and_processor_file() {
             assert!(error.contains(file), "{error}");
         }
     }
+}
+
+#[test]
+fn minicpmv47_loader_and_sequence_canvas() {
+    use mlxcel_core::cache::SequenceId;
+    let dir = checkpoint("4x");
+    let path = dir.path().join("config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config.as_object_mut().unwrap().extend(
+        json!({
+            "model_type": "minicpmv4_7", "mrope_mode": "canvas",
+            "image_token_id": 31, "video_token_id": 32, "image_start_id": 33,
+            "image_end_id": 34, "slice_start_id": 35, "slice_end_id": 36, "newline_id": 37,
+            "eos_token_id": [41, 42]
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    config["text_config"]["rope_parameters"]["mrope_section"] = json!([1, 0, 0]);
+    for bad in ["qwen3_5_moe_text", "unsupported"] {
+        config["text_config"]["model_type"] = json!(bad);
+        std::fs::write(&path, config.to_string()).unwrap();
+        let error = load_minicpmv4_6_vlm(dir.path()).err().unwrap().to_string();
+        assert!(error.contains(bad), "{error}");
+    }
+    config["text_config"]["model_type"] = json!("qwen3_5_text");
+    std::fs::write(&path, config.to_string()).unwrap();
+    let loaded = load_minicpmv4_6_vlm(dir.path()).unwrap();
+    let LoadedModel::MiniCPMV46VLM(model) = &loaded else {
+        panic!("wrong wrapper")
+    };
+    assert_eq!(model.eos_token_ids, [41, 42]);
+    let marker = "<|image_pad|>";
+    let (crops, prepared) = model
+        .prepare_images(
+            &[image::DynamicImage::new_rgb8(8, 8)],
+            "test",
+            &mut |text, _| {
+                if text == marker {
+                    vec![31]
+                } else if text.contains(marker) {
+                    vec![1, 31, 2]
+                } else {
+                    vec![3]
+                }
+            },
+        )
+        .unwrap();
+    let seq = SequenceId::from_raw(1);
+    let restored = SequenceId::from_raw(2);
+    model.prepare_canvas(&prepared.tokens, &crops).unwrap();
+    loaded.bind_qwen_vl_mrope_state_to_sequence(seq);
+    let snapshot = loaded.take_qwen_vl_mrope_entry(seq);
+    loaded.install_qwen_vl_mrope_entry(restored, snapshot);
+    let entry = model.text_model.take_mrope_entry(restored).unwrap();
+    assert!(entry.rope_deltas.unwrap() < 0);
+    assert_eq!(
+        array_shape(entry.position_ids.as_ref().unwrap()),
+        [3, 1, prepared.tokens.len() as i32]
+    );
+
+    model.prepare_canvas(&prepared.tokens, &crops).unwrap();
+    loaded.clear_vlm_fallback_state();
+    loaded.bind_qwen_vl_mrope_state_to_sequence(seq);
+    assert!(
+        model
+            .text_model
+            .take_mrope_entry(seq)
+            .unwrap()
+            .position_ids
+            .is_none()
+    );
 }

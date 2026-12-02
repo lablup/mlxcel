@@ -5114,6 +5114,7 @@ mod sanitize_tests {
 
     #[test]
     fn sanitize_weights_preserves_per_expert_gate_up_down_stack_order() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let num_experts: usize = 2;
         let out = 2i32;
         let in_dim = 4i32;

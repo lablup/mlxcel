@@ -36,6 +36,7 @@ fn read_f32(arr: &MlxArray) -> Vec<f32> {
 
 #[test]
 fn upsample_nearest_2x_doubles_hw() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // (1, 2, 2, 1) with values [[1,2],[3,4]] -> (1, 4, 4, 1) nearest.
     let data = [1.0f32, 2.0, 3.0, 4.0];
     let x = mlxcel_core::from_slice_f32(&data, &[1, 2, 2, 1]);
@@ -54,6 +55,7 @@ fn upsample_nearest_2x_doubles_hw() {
 
 #[test]
 fn max_pool_3x3_s2_p1_on_4x4() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 4x4 ramp 0..16, single channel. With kernel 3, stride 2, pad 1 ->
     // out = floor((4 + 2 - 3) / 2) + 1 = 2x2.
     let data: Vec<f32> = (0..16).map(|i| i as f32).collect();
@@ -72,6 +74,7 @@ fn max_pool_3x3_s2_p1_on_4x4() {
 
 #[test]
 fn grid_sample_center_is_bilinear_mean() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 2x2 single-channel image [[0,1],[2,3]]. Sample at normalized (0,0) which
     // (align_corners=False) maps to pixel (0.5, 0.5) -> bilinear average of all
     // four corners = (0+1+2+3)/4 = 1.5.
@@ -88,6 +91,7 @@ fn grid_sample_center_is_bilinear_mean() {
 
 #[test]
 fn grid_sample_out_of_bounds_is_zero_padded() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let img = [5.0f32, 6.0, 7.0, 8.0];
     let x = mlxcel_core::from_slice_f32(&img, &[1, 2, 2, 1]);
     // Far outside [-1,1] -> all four corners out of bounds -> zero.
@@ -99,6 +103,7 @@ fn grid_sample_out_of_bounds_is_zero_padded() {
 
 #[test]
 fn generate_anchors_shapes_and_logit_consistency() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Two tiny levels: 2x2 and 1x1.
     let shapes = [(2, 2), (1, 1)];
     let (anchors, mask) = generate_anchors(&shapes);
@@ -125,6 +130,7 @@ fn generate_anchors_shapes_and_logit_consistency() {
 
 #[test]
 fn inverse_sigmoid_is_logit() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // inverse_sigmoid(0.5) == log(0.5/0.5) == 0.
     let x = mlxcel_core::from_slice_f32(&[0.5], &[1]);
     let out = inverse_sigmoid(&x, 1e-5);

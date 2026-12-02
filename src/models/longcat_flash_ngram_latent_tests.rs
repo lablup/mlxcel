@@ -112,6 +112,7 @@ fn production_longcat_keeps_the_int8_latent() {
 /// reported fp16).
 #[test]
 fn an_int8_table_is_kept_and_reported() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for family in FAMILIES {
         let model = opted_in(family, QUANTIZABLE_RANK);
         let n = model.num_layers();
@@ -161,6 +162,7 @@ fn a_turbo_layer_falls_back_to_fp16_and_int8_is_kept() {
 /// one, and the logits track the fp16 latent within the codec bound.
 #[test]
 fn int8_decode_tracks_the_fp16_latent_on_the_absorbed_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for family in FAMILIES {
         let fp16 = opted_in(family, QUANTIZABLE_RANK);
         let want = teacher_forced(&fp16, 4);
@@ -234,6 +236,7 @@ fn an_int8_engine_run_stores_the_latent_and_matches_fp16_greedy() {
 /// uses (`longcat_counts_two_latent_caches_per_layer`).
 #[test]
 fn runtime_bytes_per_token_are_two_affine_caches_per_layer() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = opted_in("longcat_flash", 512);
     model.set_kv_cache_layer_modes(vec![KVCacheMode::Int8; model.num_layers()]);
     let _ = model.make_caches();
@@ -294,6 +297,7 @@ fn a_bf16_model_stays_bf16_over_the_int8_latent() {
 /// the default list.
 #[test]
 fn a_forced_latent_precision_decides_the_model_owned_caches() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use crate::models::mla_latent_test_support as support;
     use mlxcel_core::mla::{MlaLatentQuant, with_mla_latent_quant};
 

@@ -195,11 +195,13 @@ mod tests {
 
     #[test]
     fn even_grid_matches_reference() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         run_case(4, 6, 3, 2);
     }
 
     #[test]
     fn odd_grid_zero_pads_matches_reference() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // 3x5 grid, f=2 -> padded to 4x6 -> 2x3 output.
         run_case(3, 5, 2, 2);
     }

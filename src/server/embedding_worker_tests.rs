@@ -161,6 +161,7 @@ fn worker_survives_a_panicking_request_and_keeps_serving() {
 
 #[test]
 fn request_timeout_returns_timeout_error() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     struct SlowModel;
     impl EmbeddingModel for SlowModel {
         fn embed(&self, batch: &EmbeddingBatch) -> anyhow::Result<EmbeddingOutput> {
@@ -199,6 +200,7 @@ fn request_timeout_returns_timeout_error() {
 
 #[test]
 fn queue_full_returns_queuefull_error() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     struct BlockingModel {
         gate: std::cell::Cell<Option<mpsc::Receiver<()>>>,
         started: mpsc::Sender<()>,

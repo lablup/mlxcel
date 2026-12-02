@@ -180,6 +180,7 @@ fn tiny_pixels() -> UniquePtr<MlxArray> {
 
 #[test]
 fn encoder_output_is_compressed_grid_plus_summary_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let enc = model.encode_image(&tiny_pixels()).unwrap();
     // 4x4 patches, 4x horizontal compression -> 4 rows, plus 1 summary row.
@@ -213,6 +214,7 @@ fn untied_head_is_required_when_embeddings_are_not_tied() {
 
 #[test]
 fn decoder_prenorm_layer_shape_and_cache_growth() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let enc = model.encode_image(&tiny_pixels()).unwrap();
     let seq = [2, 5, 7, 9];

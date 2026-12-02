@@ -129,6 +129,7 @@ struct VideoFrameReference {
 #[test]
 #[ignore = "loads the real SAM 3 checkpoint and runs CLIP on the accelerator"]
 fn pinned_checkpoint_matches_mlx_vlm_text() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Ok(model_dir) = std::env::var("MLXCEL_SAM3_MODEL") else {
         eprintln!("skip: MLXCEL_SAM3_MODEL is not set");
         return;
@@ -226,6 +227,7 @@ fn pinned_checkpoint_matches_mlx_vlm_text() {
 #[test]
 #[ignore = "loads the real SAM 3 checkpoint and runs cat segmentation"]
 fn pinned_checkpoint_matches_mlx_vlm_cat() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Ok(model_dir) = std::env::var("MLXCEL_SAM3_MODEL") else {
         eprintln!("skip: MLXCEL_SAM3_MODEL is not set");
         return;
@@ -238,6 +240,7 @@ fn pinned_checkpoint_matches_mlx_vlm_cat() {
 #[test]
 #[ignore = "loads the real SAM 3 checkpoint and runs box-prompt segmentation"]
 fn pinned_checkpoint_matches_mlx_vlm_box_prompt() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Ok(model_dir) = std::env::var("MLXCEL_SAM3_MODEL") else {
         eprintln!("skip: MLXCEL_SAM3_MODEL is not set");
         return;
@@ -286,6 +289,7 @@ fn assert_image_parity(
 #[test]
 #[ignore = "loads the real SAM 3 checkpoint and propagates three video frames"]
 fn pinned_checkpoint_matches_mlx_vlm_video_tracking() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Ok(model_dir) = std::env::var("MLXCEL_SAM3_MODEL") else {
         eprintln!("skip: MLXCEL_SAM3_MODEL is not set");
         return;

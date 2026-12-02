@@ -2110,6 +2110,7 @@ pub(crate) mod tests {
     /// same way.
     #[test]
     fn moe_gate_applies_grouped_routing_to_rank_3_scores() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let _runtime = crate::initialize_runtime();
         let (e, hidden) = (4i32, 6i32);
         let weight: Vec<f32> = [2.0f32, 0.0, -2.0, 1.5]
@@ -2145,6 +2146,7 @@ pub(crate) mod tests {
 
     #[test]
     fn switch_glu_forward_preserves_rank_for_2d_and_3d() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let (e, hidden, inter, top_k) = (4i32, 64i32, 64i32, 2i32);
         let glu = tiny_switch_glu(e, hidden, inter);
         let gate = tiny_gate(e, hidden, top_k);
@@ -2190,6 +2192,7 @@ pub(crate) mod tests {
 
     #[test]
     fn float_switch_glu_matches_per_expert_clipped_swiglu_reference() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let _runtime = crate::initialize_runtime();
         let (e, hidden, inter) = (3i32, 4i32, 5i32);
         let (h, n) = (hidden as usize, inter as usize);
@@ -2348,6 +2351,7 @@ pub(crate) mod tests {
 
     #[test]
     fn moe_block_3d_forward_matches_reference_shape() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // Full MoE block on a 3D `[batch, seq, hidden]` input exercises the exact
         // crash path: gate -> SwitchGLU -> moe_weighted_sum. Before the fix this
         // aborted on the broadcast mismatch; it must now return `[batch, seq, hidden]`.
@@ -2706,6 +2710,7 @@ pub(crate) mod tests {
     /// and mlx-vlm kimi_vl/language.py) and produce finite logits end to end.
     #[test]
     fn from_weights_builds_all_num_hidden_layers() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let cfg = test_config_dense_direct_q();
         let weights = tiny_dense_model_weights(&cfg);
         let weights =
@@ -2766,6 +2771,7 @@ pub(crate) mod tests {
     /// above the first cached future-contaminated K/V.
     #[test]
     fn prefill_is_causal_without_caller_mask() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let cfg = test_config_dense_direct_q();
         let mut weights = WeightMap::new();
         insert_dense_layer_weights(&mut weights, &cfg, 0);
@@ -2803,6 +2809,7 @@ pub(crate) mod tests {
     /// would overflow to inf (the issue #525 round-3 "!" spam source).
     #[test]
     fn clipped_swiglu_prevents_f16_overflow() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // Overflow case: silu(300) * 300 = 90000 > 65504 (f16 max) -> inf
         // unclipped; clip(silu(300)) * 300 = 100 * 300 = 30000 stays finite.
         let big = mlxcel_core::astype(
@@ -2852,6 +2859,7 @@ pub(crate) mod tests {
     /// deepseek_v3.py / mlx-vlm kimi_vl language.py `group_expert_select`).
     #[test]
     fn moe_gate_routes_in_f32_for_f16_activations() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let (e, hidden, top_k) = (4i32, 64i32, 2i32);
         let mut gate = tiny_gate(e, hidden, top_k);
         gate.weight = mlxcel_core::astype(&gate.weight, mlxcel_core::dtype::FLOAT16);

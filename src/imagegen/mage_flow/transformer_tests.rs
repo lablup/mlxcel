@@ -198,6 +198,7 @@ fn checkpoint_keys_sanitize_onto_the_module_layout() {
 
 #[test]
 fn rope_positions_of_a_32x48_grid_match_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let refs = refs();
     let want = to_vec(&refs["rope.grid_positions"]);
     let got: Vec<f32> = rope_positions(&[(1, 32, 48)])
@@ -238,6 +239,7 @@ fn max_abs(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn rope_tables_match_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let refs = refs();
     let (cos, sin) = rope_tables(&[(1, 32, 48)], [16, 56, 56], 10000.0).unwrap();
     let e = max_abs(
@@ -274,6 +276,7 @@ fn inputs(
 
 #[test]
 fn f32_generate_and_edit_layouts_match_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let refs = refs();
     let model = tiny_model(dtype::FLOAT32);
     let (img, txt, edit_img) = inputs(dtype::FLOAT32);
@@ -290,6 +293,7 @@ fn f32_generate_and_edit_layouts_match_upstream() {
 
 #[test]
 fn bf16_forward_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let refs = refs();
     let model = tiny_model(dtype::BFLOAT16);
     let (img, txt, _) = inputs(dtype::BFLOAT16);
@@ -341,6 +345,7 @@ fn quantize_blocks(weights: &mut WeightMap, group_size: i32, bits: i32) -> Vec<S
 
 #[test]
 fn quantized_block_projections_load_and_run() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = sanitized_weights(dtype::FLOAT32);
     let keys = quantize_blocks(&mut weights, 32, 8);
     assert!(!keys.is_empty());

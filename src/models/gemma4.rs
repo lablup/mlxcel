@@ -5078,8 +5078,9 @@ fn trimmed_family_row_mask(
 /// weight_scale_2}` triplet layout the sanitize layer repacks at load.
 ///
 /// A ModelOpt `MIXED_PRECISION` export (`quant_method` `modelopt_fp4`) counts
-/// too when every `quantized_layers` entry is NVFP4, W4A16_NVFP4 or MXFP8
-/// ([`crate::models::modelopt_mixed_precision`], issue #3437).
+/// too when every `quantized_layers` entry is NVFP4, W4A16_NVFP4, MXFP8 or
+/// per-tensor FP8 ([`crate::models::modelopt_mixed_precision`], issues #3437
+/// and #3201).
 ///
 /// Used by: [`validate_quantization_scheme`], and `load_text_weights` /
 /// `modelopt_nvfp4_group_size` in `src/models/sanitize.rs`, which apply the
@@ -6090,7 +6091,10 @@ impl Gemma4Wrapper {
             model,
             fallback,
             kv_cache_layer_modes,
-            paged_sliding: true,
+            // Test builds keep the paged storage on so its tests run on every
+            // backend; the CUDA default is covered by
+            // `paged_sliding_state_default_from`'s own test.
+            paged_sliding: cfg!(test) || mlxcel_core::memory::paged_sliding_state_default(),
         }
     }
 
@@ -6112,6 +6116,29 @@ impl Gemma4Wrapper {
         } else {
             LayerStateKind::sliding(config.sliding_window as i32)
         }
+    }
+
+    /// Paged KV geometry of the first `num_layers` layers of `config`
+    /// (issue #3664). Mirrors [`Self::layer_kind`] for the kind and the
+    /// attention constructor for the per-layer head count and head dim.
+    pub(crate) fn paged_geometry(
+        config: &TextConfig,
+        num_layers: usize,
+    ) -> Vec<mlxcel_core::cache::PagedLayerGeometry> {
+        use mlxcel_core::cache::PagedLayerGeometry;
+        (0..num_layers)
+            .map(|layer_idx| {
+                let n_kv_heads = config.num_kv_heads_for_layer(layer_idx).max(0) as usize;
+                let head_dim = config.head_dim_for_layer(layer_idx).max(0) as usize;
+                match Self::layer_kind(config, layer_idx) {
+                    LayerStateKind::Full => PagedLayerGeometry::full(n_kv_heads, head_dim),
+                    LayerStateKind::Sliding { window } => {
+                        PagedLayerGeometry::sliding(window.max(0) as usize, n_kv_heads, head_dim)
+                    }
+                    _ => PagedLayerGeometry::no_storage(),
+                }
+            })
+            .collect()
     }
 
     /// Fresh scheduler-owned state for every layer under `modes`.
@@ -7417,6 +7444,36 @@ impl LanguageModel for Gemma4Wrapper {
         )
     }
 
+    /// Per-layer paged KV geometry from the config (issue #3664): sliding
+    /// layers keep `sliding_window` tokens of `num_key_value_heads` x
+    /// `head_dim`, full layers keep everything at their own head count and
+    /// `global_head_dim`, and KV-shared layers store nothing. `shared_kv`
+    /// stays false on the `attention_k_eq_v` full layers: only the raw
+    /// projection is shared, while the cached K carries `k_norm` and partial
+    /// RoPE and the cached V a scale-free `v_norm` (see `project_kv_tensors`).
+    ///
+    /// Sliding layers are marked outside the pool when this wrapper keeps them
+    /// in dense ring caches (the CUDA default since #3676, or a non-FP16 KV
+    /// mode), so the planner reserves their window per sequence instead of
+    /// sizing a pool slab for them.
+    fn paged_layer_geometry(&self) -> Option<Vec<mlxcel_core::cache::PagedLayerGeometry>> {
+        let paged_sliding = self.supports_paged_sliding_state();
+        Some(
+            Self::paged_geometry(
+                &self.model.text_model.config,
+                self.model.text_model.layers.len(),
+            )
+            .into_iter()
+            .map(|layer| match layer.kind {
+                mlxcel_core::cache::PagedLayerKind::Sliding { .. } if !paged_sliding => {
+                    layer.outside_pool()
+                }
+                _ => layer,
+            })
+            .collect(),
+        )
+    }
+
     fn make_layer_state(&self) -> Option<Vec<LayerState>> {
         Some(Self::build_layer_state(
             &self.model,
@@ -7542,6 +7599,7 @@ mod gemma4_unified_mask_tests {
 
     #[test]
     fn overlay_opens_intra_block_bidirectionally() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // Sequence layout (block ids): text(-1) img(0) img(0) text(-1).
         // Base mask is plain causal [4, 4]; the overlay must additionally allow
         // the two image positions (1, 2) to attend to each other in BOTH
@@ -7578,6 +7636,7 @@ mod gemma4_unified_mask_tests {
 
     #[test]
     fn overlay_separate_blocks_do_not_cross_attend() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // text img(0) text img(1): the two images are in different blocks and
         // must NOT attend to each other bidirectionally.
         let base = create_causal_mask(4, 0);
@@ -7609,6 +7668,7 @@ mod gemma4_unified_mask_tests {
     /// chunk's `update_and_fetch` returns after a `--max-kv-size` trim.
     #[test]
     fn first_cache_live_len_sizes_global_mask_from_live_window_after_trim() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         const H: i32 = 2;
         const D: i32 = 4;
         let (n1, trimmed, m) = (8, 3, 4);
@@ -7822,6 +7882,7 @@ mod gemma4_unified_mask_tests {
     /// the attention call aborts the test process with the error above.
     #[test]
     fn turbo4_past_window_sliding_mask_is_accepted_by_sdpa() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         const HQ: i32 = 4;
         const H: i32 = 2;
         // Turbo V quantization needs a head dim its rotation supports.
@@ -8059,6 +8120,7 @@ mod gemma4_unified_mask_tests {
     /// whose later rows lose their oldest keys to it.
     #[test]
     fn pre_fix_sliding_mask_right_crop_is_the_visible_band() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         const H: i32 = 1;
         const D: i32 = 2;
         const WINDOW: i32 = 16;
@@ -8171,6 +8233,7 @@ mod gemma4_unified_mask_tests {
     /// divergence was entirely in this mask's key axis.
     #[test]
     fn chunked_continuation_sliding_mask_matches_returned_keys() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         const H: i32 = 2;
         const D: i32 = 4;
         let window = 4;
@@ -8222,6 +8285,7 @@ mod gemma4_unified_mask_tests {
     /// (`create_causal_mask(l, global_live_len)`) matches the returned keys.
     #[test]
     fn chunked_continuation_global_mask_matches_returned_keys() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         const H: i32 = 2;
         const D: i32 = 4;
         let n1 = 4; // first chunk
@@ -8259,6 +8323,7 @@ mod gemma4_unified_mask_tests {
     /// caller-mask path changes behavior (issue #1204).
     #[test]
     fn sliding_mask_from_caller_is_identity_below_the_window() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let mask = create_causal_mask(4, 8); // [4, 12]
         let out = sliding_mask_from_caller(&mask, 4, 8, 64);
         mlxcel_core::eval(&out);
@@ -8277,6 +8342,7 @@ mod gemma4_unified_mask_tests {
     /// chain path it is defined to reproduce.
     #[test]
     fn sliding_mask_from_caller_adds_the_band_past_the_window() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         const L: i32 = 4;
         const WINDOW: i32 = 8;
         const LIVE: i32 = 16;
@@ -8306,6 +8372,7 @@ mod gemma4_unified_mask_tests {
     /// band a second time has to be a no-op rather than a tightening.
     #[test]
     fn sliding_mask_from_caller_leaves_an_already_banded_mask_alone() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         const L: i32 = 4;
         const WINDOW: i32 = 8;
         const LIVE: i32 = 16;
@@ -8323,6 +8390,7 @@ mod gemma4_unified_mask_tests {
     /// preserved for `query_len > 1`.
     #[test]
     fn trim_mask_to_keys_crops_when_mask_longer_than_keys() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         const H: i32 = 2;
         const D: i32 = 4;
         let keys = make_kv(H, 4, D, 0.0); // 4 returned keys
@@ -8362,6 +8430,7 @@ mod gemma4_unified_mask_tests {
     /// future draft slots, and compare each row with the single-token chain.
     #[test]
     fn trimmed_verify_mask_matches_chain_over_buffered_keys() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         const WINDOW: i32 = 8;
         const LIVE: i32 = 11;
         const WIDTH: i32 = 4;

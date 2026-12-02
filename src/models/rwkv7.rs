@@ -1543,6 +1543,7 @@ mod tests {
 
     #[test]
     fn rwkv7_loaded_model_chunking_contract_is_safe() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let config = rwkv7_test_config();
         let weights = rwkv7_test_weights();
 

@@ -223,6 +223,7 @@ fn candidate_degrees_sees_the_padded_degree_four_grid() {
 
 #[test]
 fn unfuse_degree_one_recovers_q_k_v() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = full_attention_args();
     let weights = fused_checkpoint(1, 0);
     let out = unfuse_qkv(weights, &args).expect("degree 1 unfuses");
@@ -246,6 +247,7 @@ fn unfuse_degree_one_recovers_q_k_v() {
 
 #[test]
 fn unfuse_degree_four_with_padded_grid_recovers_q_k_v() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = full_attention_args();
     let weights = fused_checkpoint(4, 108);
     let out = unfuse_qkv(weights, &args).expect("degree 4 unfuses");
@@ -362,6 +364,7 @@ fn loader_entry_point_is_wired() {
 
 #[test]
 fn native_layout_is_dequantized_and_stacked_into_switch_mlp() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut args = full_attention_args();
     args.num_hidden_layers = 3;
     args.hybrid_layer_pattern = vec![0, 1, 1];

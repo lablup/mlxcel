@@ -65,6 +65,7 @@ fn read_all(array: &MlxArray) -> Vec<f32> {
 
 #[test]
 fn tiny_mimovl_matches_upstream_fixture() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let fixture = fixture();
     let config: MimovlVisionConfig =
         serde_json::from_value(fixture["config"].clone()).expect("fixture config parses");

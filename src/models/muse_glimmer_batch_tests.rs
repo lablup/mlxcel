@@ -128,6 +128,7 @@ fn mixed_cache_boundaries_keep_sliding_rotating_and_full_growing() {
 
 #[test]
 fn batched_decode_with_sequence_ids_matches_isolated_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = test_config();
     let batch = build_wrapper(&config);
     let single_a = build_wrapper(&config);
@@ -175,6 +176,7 @@ fn batched_decode_with_sequence_ids_matches_isolated_rows() {
 
 #[test]
 fn embedding_prefill_populates_the_same_sequence_cache() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = test_config();
     let with_ids = build_wrapper(&config);
     let with_embeds = build_wrapper(&config);
@@ -231,6 +233,7 @@ fn concurrent_sequences_do_not_share_or_overwrite_state() {
 
 #[test]
 fn release_reset_and_snapshot_restore_make_reuse_equivalent() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = test_config();
     let wrapper = build_wrapper(&config);
     let seq_a = SequenceId::from_raw(50);

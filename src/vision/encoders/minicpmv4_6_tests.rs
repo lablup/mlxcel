@@ -127,6 +127,7 @@ fn insert_merger_block_weights(
 
 #[test]
 fn merger_two_rounds_2x2_reduces_32x32_grid_to_64_tokens() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 32x32 = 1024 tokens -> round0 (2x2) -> 16x16 = 256 -> round1 (2x2) -> 8x8 = 64.
     let inner_dim = 2i32;
     let merge_tokens = 4i32; // 2 * 2
@@ -159,6 +160,7 @@ fn merger_two_rounds_2x2_reduces_32x32_grid_to_64_tokens() {
 
 #[test]
 fn merger_single_round_honors_4x4_merge_kernel_size() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // M1 regression: a single 4x4 merge round collapses 32x32 -> 8x8 = 64 tokens.
     // With the previously hardcoded 2x2 this would have produced 16x16 = 256.
     let inner_dim = 2i32;
@@ -227,4 +229,18 @@ fn minicpm_ocr_unknown_downsample_mode_names_value() {
             .to_string()
             .contains("8x")
     );
+}
+
+#[test]
+fn minicpmv47_has_tanh_mergers_without_changing_older_models() {
+    use mlxcel_core::utils::GeluActivation::{Erf, Tanh, TanhF32Compiled};
+    for (family, activations) in [
+        ("minicpmv4_7", (Tanh, Tanh)),
+        ("minicpmv4_6", (TanhF32Compiled, Erf)),
+        ("minicpm_ocr", (TanhF32Compiled, Erf)),
+    ] {
+        let cfg: MiniCPMV46Config =
+            serde_json::from_value(serde_json::json!({"model_type":family})).unwrap();
+        assert_eq!(cfg.merger_activations(), activations);
+    }
 }

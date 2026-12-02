@@ -129,6 +129,7 @@ fn tiny_fusion_weights(config: &MuseGlimmerConfig) -> WeightMap {
 
 #[test]
 fn pixel_shuffle_uses_reference_channel_major_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let input =
         mlxcel_core::from_slice_f32(&[0.0, 100.0, 1.0, 101.0, 2.0, 102.0, 3.0, 103.0], &[4, 2]);
     let out = pixel_shuffle_2x2(&input, &[(1, 2, 2)], 2, 2).unwrap();
@@ -142,6 +143,7 @@ fn pixel_shuffle_uses_reference_channel_major_order() {
 
 #[test]
 fn pixel_shuffle_preserves_ordered_multi_image_boundaries() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let input =
         mlxcel_core::from_slice_f32(&(0..12).map(|v| v as f32).collect::<Vec<_>>(), &[12, 1]);
     let out = pixel_shuffle_2x2(&input, &[(1, 2, 2), (1, 2, 4)], 2, 1).unwrap();
@@ -171,6 +173,7 @@ fn pixel_shuffle_rejects_bad_grid_and_feature_rows() {
 
 #[test]
 fn fusion_adapter_projection_output_shape_is_finite() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_config();
     let weights = tiny_fusion_weights(&config);
     let fusion = MuseGlimmerVisionFusion::from_weights(&weights, &config).unwrap();
@@ -185,6 +188,7 @@ fn fusion_adapter_projection_output_shape_is_finite() {
 
 #[test]
 fn weightless_perception_norm_matches_rms_without_scale() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let input = mlxcel_core::from_slice_f32(&[3.0, 4.0], &[1, 2]);
     let out = weightless_perception_norm(&input, 1e-6);
     let values = to_vec_f32(&out);

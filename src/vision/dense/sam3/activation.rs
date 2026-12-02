@@ -29,6 +29,7 @@ mod tests {
     #[test]
     #[ignore = "requires MLX BF16 execution"]
     fn matches_authentic_sam3_layer_zero_bf16_values() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         const INPUT: [f32; 8] = [
             2.765625, 2.3125, 1.3359375, 1.2578125, 1.578125, 1.6484375, 1.515625, 1.8203125,
         ];

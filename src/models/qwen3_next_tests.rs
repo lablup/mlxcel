@@ -541,7 +541,7 @@ fn relative_l2(out: &[f32], reference: &[f32]) -> f64 {
 /// activations to bf16 and is off by about 2e-3.)
 #[test]
 fn qwen3_next_switch_linear_loads_a_block_float_expert_plane() {
-    let _device = mlxcel_core::streams::lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (experts, out, input) = (3i32, 64i32, 64i32);
     let count = (experts * out * input) as usize;
     let x_host = deterministic_values(4102, 2 * input as usize, 1.0);
@@ -621,7 +621,7 @@ fn qwen3_next_switch_linear_still_refuses_an_affine_plane_without_biases() {
 /// check. The router plane's own shapes give its pair.
 #[test]
 fn qwen3_next_router_gate_loads_its_own_affine_layout() {
-    let _device = mlxcel_core::streams::lock_default_device();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (experts, hidden) = (8i32, 64i32);
     let source = mlxcel_core::from_slice_f32(
         &deterministic_values(4103, (experts * hidden) as usize, 0.5),

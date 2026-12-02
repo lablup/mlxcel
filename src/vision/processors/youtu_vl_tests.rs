@@ -172,6 +172,7 @@ fn try_preprocess_rejects_resize_factor_above_u32() {
 
 #[test]
 fn normalization_matches_siglip_default() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let p = synthetic_processor();
     // A pure mid-gray image should normalize close to zero (val - 0.5)/0.5.
     let img = solid_image(64, 64, [128, 128, 128]);
@@ -203,6 +204,7 @@ fn normalization_matches_siglip_default() {
 /// the patch, green identifies the row within the patch, blue the column.
 #[test]
 fn patches_are_emitted_merge_block_major_with_channel_last_features() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let p = synthetic_processor();
     let patch_size = 16u32;
     let grid = 4u32; // 4x4 patches == 2x2 merge blocks

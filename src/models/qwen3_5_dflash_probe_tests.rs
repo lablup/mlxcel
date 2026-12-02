@@ -164,6 +164,7 @@ fn block_chain_exactness_verdicts_on_the_real_checkpoint() {
 #[test]
 #[ignore = "needs the real Qwen 3.5 4B checkpoint and a GPU"]
 fn per_layer_block_versus_chain_bisect() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some((model, dir)) = load_text_model() else {
         return;
     };
@@ -313,6 +314,7 @@ fn compare_caches(a: &[Qwen3NextCache], b: &[Qwen3NextCache]) -> Option<(usize, 
 #[test]
 #[ignore = "needs the real Qwen 3.5 4B checkpoint and a GPU"]
 fn classic_forward_versus_speculative_forward_at_one_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some((model, dir)) = load_text_model() else {
         return;
     };
@@ -380,6 +382,7 @@ fn classic_forward_versus_speculative_forward_at_one_row() {
 #[test]
 #[ignore = "needs the real Qwen 3.5 4B checkpoint and a GPU"]
 fn rollback_after_partial_accept_matches_the_decode_chain() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some((model, dir)) = load_text_model() else {
         return;
     };
@@ -526,6 +529,7 @@ fn argmax_row(logits: &MlxArray, index: i32) -> i32 {
 #[test]
 #[ignore = "needs the real Qwen 3.5 4B checkpoint, a GPU and a recorded transcript"]
 fn reference_replay_classic_versus_burst_shape() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some((model, dir)) = load_text_model() else {
         return;
     };
@@ -628,6 +632,7 @@ fn reference_replay_classic_versus_burst_shape() {
 #[test]
 #[ignore = "needs the real Qwen 3.5 4B checkpoint, a GPU and a recorded transcript"]
 fn round_loop_cache_dynamics_with_rollback_match_the_chain() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some((model, dir)) = load_text_model() else {
         return;
     };
@@ -901,6 +906,7 @@ fn served_burst_wrapper_with_real_drafter_matches_the_chain() {
 #[test]
 #[ignore = "needs the real Qwen 3.5 4B checkpoint, a GPU and a recorded transcript"]
 fn speculative_t1_forward_versus_classic_on_the_real_transcript() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some((model, dir)) = load_text_model() else {
         return;
     };
@@ -999,6 +1005,7 @@ fn speculative_t1_forward_versus_classic_on_the_real_transcript() {
 #[test]
 #[ignore = "needs the real Qwen 3.5 4B checkpoint, a GPU and a recorded transcript"]
 fn block_versus_chain_byte_bisect_on_the_real_transcript() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let Some((mut model, dir)) = load_text_model() else {
         return;
     };

@@ -255,6 +255,7 @@ fn assert_ragged_batched_attention_matches_rows(attn: &MLAAttention) {
 
 #[test]
 fn expanded_and_absorbed_mla_batched_decode_match_ragged_rows() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let args = mla_test_args();
     let weights = mla_test_weights(&args, 0x2560);
@@ -278,6 +279,7 @@ fn expanded_and_absorbed_mla_batched_decode_match_ragged_rows() {
 
 #[test]
 fn absorbed_decode_preserves_each_row_layout_in_a_mixed_storage_batch() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let args = mla_test_args();
     let weights = mla_test_weights(&args, 0x2562);
@@ -370,6 +372,7 @@ fn absorbed_decode_preserves_each_row_layout_in_a_mixed_storage_batch() {
 /// row's own forward returns.
 #[test]
 fn int8_cache_stores_a_quantized_latent_and_decodes_like_its_own_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let mut args = mla_test_args();
     args.kv_lora_rank = 64;
@@ -456,6 +459,7 @@ fn int8_cache_stores_a_quantized_latent_and_decodes_like_its_own_row() {
 /// float32 and carried it through `o_proj` into the residual stream.
 #[test]
 fn a_bf16_layer_keeps_bf16_over_an_int8_latent() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let bf16 = mlxcel_core::dtype::BFLOAT16;
     let mut args = mla_test_args();
@@ -586,6 +590,7 @@ fn deepseek_v2_batched_decode_harness_covers_ragged_single_and_empty() {
 
 #[test]
 fn absorbed_mla_attention_matches_the_decompressed_block_step_for_step() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = mla_test_args();
     let weights = mla_test_weights(&args, 0x907);
     let geometry = MlaGeometry {

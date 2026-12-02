@@ -319,6 +319,7 @@ fn native_keys_map_to_exact_names_and_shapes() {
 
 #[test]
 fn message_queries_are_attn_k_v_mlp() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let out = sanitize_weights(native(), H as usize).unwrap();
     let fused = out.get("language_model.model.message_queries").unwrap();
     let values = array_to_vec_f32(&mlxcel_core::astype(fused, dtype::FLOAT32));
@@ -329,6 +330,7 @@ fn message_queries_are_attn_k_v_mlp() {
 
 #[test]
 fn weight_scale_2_is_amax_over_denominator() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let out = sanitize_weights(native(), H as usize).unwrap();
     let scale = out
         .get("language_model.model.layers.0.mlp.switch_mlp.gate_proj.native_global_scale")
@@ -457,6 +459,7 @@ fn transformers_layout_maps_to_the_same_names() {
 
 #[test]
 fn early_mlx_loop_weights_match_converted_keys_and_values() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let layer = format!("{TEXT_PREFIX}layers.6");
     let mut weights = WeightMap::new();
     let mut expected = BTreeMap::new();

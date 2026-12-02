@@ -1394,6 +1394,7 @@ mod exaone_moe_mask_tests {
     /// is strictly wider (the crash this fix prevents).
     #[test]
     fn global_mask_sizes_from_live_len_not_offset_after_trim() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         const H: i32 = 2;
         const D: i32 = 4;
         let (n1, trimmed, m) = (8, 3, 4);

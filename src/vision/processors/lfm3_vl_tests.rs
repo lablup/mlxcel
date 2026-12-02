@@ -98,6 +98,7 @@ fn image_grids_and_pixel_shapes_match_the_reference_resize() {
 
 #[test]
 fn patch_rows_use_channel_slowest_then_temporal_feature_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let processor = tiny_processor();
     let red = [200u8, 100, 50];
     let (pixels, grids) = processor.preprocess_images(&[top_left_patch(red)]).unwrap();
@@ -121,6 +122,7 @@ fn patch_rows_use_channel_slowest_then_temporal_feature_order() {
 
 #[test]
 fn video_patch_rows_put_temporal_groups_first() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let processor = tiny_processor();
     let frames = vec![
         top_left_patch([255, 0, 0]),

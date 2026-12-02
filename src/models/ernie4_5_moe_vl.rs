@@ -1388,6 +1388,7 @@ mod tests {
     /// with `traditional = true` and the same base.
     #[test]
     fn text_only_mrope_degenerates_to_traditional_rope() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let head_dim = 128usize;
         let base = 500_000.0f32;
         let (batch, heads, seq) = (1i32, 2i32, 5i32);
@@ -1461,6 +1462,7 @@ mod tests {
     /// changing the mixing weights (which come from the uncorrected probs).
     #[test]
     fn correction_bias_is_selection_only() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // 1 token, hidden 4, 3 experts. Gate weight rows chosen so the raw
         // probs order experts as [e0 > e1 > e2]; a large bias on e2 must pull
         // it into the top-2 selection while its mixing weight stays the raw

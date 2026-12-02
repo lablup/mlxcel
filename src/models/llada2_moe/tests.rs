@@ -394,6 +394,7 @@ const GATE_LOGITS: [f32; 8] = [2.0, -2.0, 1.5, -3.0, 0.8, 0.4, -1.5, -1.8];
 
 #[test]
 fn gate_selects_grouped_experts_bias_only_affects_selection() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Identity gate weight -> logits == x. Bias on expert 5 flips the within-
     // group selection (5 over 4) without changing the gathered weights.
     let bias = [0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0];
@@ -447,6 +448,7 @@ fn gate_selects_grouped_experts_bias_only_affects_selection() {
 
 #[test]
 fn gate_group_mask_fills_non_kept_groups_below_all_biased() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The fill constant orders masked experts strictly last even when the
     // real biased scores span a wide range including negatives.
     let biased = f32_array(&[0.9, -0.4, 0.8, 0.7, -0.9, 0.95, 0.1, 0.2], &[1, 8]);
@@ -486,6 +488,7 @@ fn moe_test_args() -> ModelArgs {
 
 #[test]
 fn moe_block_matches_naive_per_expert_loop() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let hidden = 4usize;
     let moe = 3usize;
     let experts = 8usize;
@@ -853,6 +856,7 @@ fn synthetic_checkpoint_detects_loads_and_generates() {
 
 #[test]
 fn synthetic_checkpoint_forward_logits_are_finite() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dir = unique_temp_dir("logits");
     build_tiny_checkpoint(&dir);
     let model = Llada2MoeModel::load(&dir).expect("model loads");

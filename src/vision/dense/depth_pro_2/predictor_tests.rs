@@ -205,6 +205,7 @@ fn working_set_grows_with_the_window_and_resolution() {
 
 #[test]
 fn image_outputs_carry_focal_metadata_but_no_stream_settings() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let options = PredictOptions::parse(json!({}).as_object().unwrap()).unwrap();
     let focal = Focal {
         f_px: 100.0,

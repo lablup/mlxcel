@@ -176,6 +176,7 @@ fn layer_rope_full_uses_yarn_partial_and_sliding_uses_default() {
 
 #[test]
 fn router_sigmoid_selects_with_bias_but_weights_without_bias() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Expert 2 has the top score but a large negative bias pushes it out of
     // the top-2; expert 3 has the lowest score and a bias that lifts it in.
     let logits = f32_array(&[1.0, 0.5, 3.0, -2.0], &[1, 4]);
@@ -231,6 +232,7 @@ fn legacy_router_use_sigmoid_flag_resolves_the_score_function() {
 
 #[test]
 fn router_sqrtsoftplus_matches_formula() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let z = [-100.0f32, -3.0, 0.0, 2.5, 30.0];
     let logits = f32_array(&z, &[1, 5]);
     let scores = to_vec(&router_scores(&logits, RouterScoreFunc::SqrtSoftplus));
@@ -378,6 +380,7 @@ impl RoutedBlockWeights {
 /// 3.4:1 under sqrt-softplus.
 #[test]
 fn sqrtsoftplus_router_routes_and_weights_a_forward_pass() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let sigmoid: fn(f64) -> f64 = |z| 1.0 / (1.0 + (-z).exp());
     let sqrt_softplus: fn(f64) -> f64 = |z| z.exp().ln_1p().sqrt();
     let params = RoutedBlockWeights::new();
@@ -480,6 +483,7 @@ fn gate_test_weights() -> WeightMap {
 
 #[test]
 fn per_head_gate_applies_softplus_per_head() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = f32_array(&[1.0; 12], &[1, 3, 4]);
     let run = |gating: serde_json::Value| {
         let args = gate_test_args(gating);
@@ -566,6 +570,7 @@ fn sink_test_weights(sink: Option<[f32; 2]>) -> WeightMap {
 /// checkpoint sets the flag, so this is the only coverage the arm has.
 #[test]
 fn sliding_attention_sink_joins_the_softmax_on_prefill_and_decode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let sink = [0.0f32, 3f32.ln()];
     let window = 3usize;
     let mut rng = Lcg(0x5117);
@@ -722,6 +727,7 @@ fn compressed_tensors_weights(num_experts: usize) -> (WeightMap, Vec<f32>, Vec<u
 
 #[test]
 fn sanitize_compressed_tensors_nvfp4_stacks_experts_and_keeps_global_scale() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut args = xs_config();
     args.num_hidden_layers = 2;
     args.num_experts = 2;
@@ -807,6 +813,7 @@ fn sanitize_compressed_tensors_nvfp4_stacks_experts_and_keeps_global_scale() {
 
 #[test]
 fn sanitize_transcodes_dense_shared_expert_triplet() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut args = xs_config();
     args.num_hidden_layers = 1;
     args.num_experts = 0;
@@ -848,6 +855,7 @@ fn sanitize_transcodes_dense_shared_expert_triplet() {
 
 #[test]
 fn sanitize_splits_prestacked_gate_up() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut args = xs_config();
     args.num_hidden_layers = 1;
     args.num_experts = 2;
@@ -880,6 +888,7 @@ fn sanitize_splits_prestacked_gate_up() {
 
 #[test]
 fn sanitize_stacks_bf16_experts_and_pops_tied_head() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut args = xs_config();
     args.num_hidden_layers = 1;
     args.num_experts = 2;
@@ -1056,6 +1065,7 @@ fn tiny_model_builds_mixed_caches_and_eos() {
 
 #[test]
 fn prefill_is_causal_on_both_layer_types() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (model, args) = tiny_model();
     let n = 96usize;
     let mut rng = Lcg(7);
@@ -1101,6 +1111,7 @@ fn prefill_is_causal_on_both_layer_types() {
 
 #[test]
 fn decode_matches_prefill_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The last-position logits of a single-pass prefill must equal the
     // logits of prefilling the prefix and decoding the last token, on both
     // cache kinds and beyond the sliding window.
@@ -1146,6 +1157,7 @@ fn router_weight_on_input_is_rejected() {
 /// (small token counts) and the sorted layout (`gather_sort` output).
 #[test]
 fn switch_linear_applies_per_expert_global_scale_after_gather_qmm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use super::switch_layers::{SwitchLinear, gather_sort};
     let (out_dim, in_dim, experts) = (8i32, 64i32, 2i32);
     let mut rng = Lcg(21);
@@ -1287,6 +1299,7 @@ fn validate_rejects_routing_values_that_abort_inside_mlx() {
 /// emitted, so no `num_experts_per_tok` can reach `argpartition` out of range.
 #[test]
 fn router_select_clamps_the_partition_pivot_into_the_score_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let scores = f32_array(&[0.1, 0.9, 0.5, 0.3], &[1, 4]);
 
     // k = 0 used to compute `kth = 4` on a 4-wide row, which MLX rejects by

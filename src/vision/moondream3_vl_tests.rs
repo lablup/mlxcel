@@ -25,6 +25,7 @@ fn mask_value(mask: &mlxcel_core::MlxArray, row: i32, col: i32) -> f32 {
 
 #[test]
 fn moondream3_attention_mask_keeps_prefix_fully_connected() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mask = build_moondream3_attention_mask(3, 2);
     assert_eq!(mlxcel_core::array_shape(&mask), vec![1, 1, 5, 5]);
     assert_eq!(mask_value(&mask, 0, 0), 0.0);
@@ -34,6 +35,7 @@ fn moondream3_attention_mask_keeps_prefix_fully_connected() {
 
 #[test]
 fn moondream3_attention_mask_uses_causal_prompt_rows_after_prefix() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mask = build_moondream3_attention_mask(2, 3);
     assert_eq!(mask_value(&mask, 2, 0), 0.0);
     assert_eq!(mask_value(&mask, 2, 2), 0.0);

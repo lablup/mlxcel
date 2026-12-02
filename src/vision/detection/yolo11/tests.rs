@@ -57,6 +57,7 @@ fn letterbox_matches_upstream_for_a_wide_screenshot() {
 
 #[test]
 fn letterbox_pads_and_centres_odd_remainders() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // 100 x 50 at native size pads to 128 x 64, leaving 14 and 7 pixels.
     let letterbox = prepare_image(&solid(100, 50), None);
     assert_eq!(

@@ -279,6 +279,7 @@ mod tests {
 
     #[test]
     fn projector_projects_merged_patches_to_text_hidden() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // vision_hidden d=4, merge 2x2 -> merged_hidden = 4*4 = 16; text_hidden = 3.
         let d = 4i32;
         let merged_hidden = 16i32;

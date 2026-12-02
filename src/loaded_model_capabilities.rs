@@ -369,7 +369,7 @@ impl LoadedModel {
     /// fallback slot can no longer leak across requests.
     ///
     /// Covers the Qwen VL family (including GLM-4V, GLM-4V-MoE and Cohere
-    /// Compass), Qwen3-Omni, PaddleOCR-VL, ERNIE-4.5-MoE-VL and Hunyuan-VL
+    /// Compass), MiniCPM-V 4.7, Qwen3-Omni, PaddleOCR-VL, ERNIE-4.5-MoE-VL and Hunyuan-VL
     /// (#2634); a no-op for every other model. The caller passes the id the
     /// scheduler already allocated for this request; the VLM runtime then
     /// transfers the fallback slot's MRoPE state into its per-`SequenceId`
@@ -382,6 +382,9 @@ impl LoadedModel {
             // way (#2567).
             Some(VlmRuntimeRef::Qwen3OmniMoe(omni)) => {
                 omni.text_model.bind_mrope_state_to_sequence(seq_id);
+            }
+            Some(VlmRuntimeRef::MiniCPMV46(model)) if model.uses_canvas() => {
+                model.text_model.bind_mrope_state_to_sequence(seq_id)
             }
             Some(VlmRuntimeRef::PaddleOcr(paddle)) => paddle.bind_mrope_state_to_sequence(seq_id),
             Some(VlmRuntimeRef::Ernie45MoeVl(ernie)) => ernie.bind_mrope_state_to_sequence(seq_id),
@@ -426,6 +429,9 @@ impl LoadedModel {
                     omni.text_model.take_deepstack_entry(seq_id),
                 )
             }
+            Some(VlmRuntimeRef::MiniCPMV46(model)) if model.uses_canvas() => {
+                qwen_vl::QwenVlMRopeSnapshot::mrope_only(model.text_model.take_mrope_entry(seq_id))
+            }
             Some(VlmRuntimeRef::PaddleOcr(paddle)) => {
                 qwen_vl::QwenVlMRopeSnapshot::mrope_only(paddle.text_model.take_mrope_entry(seq_id))
             }
@@ -465,6 +471,11 @@ impl LoadedModel {
             }
             // These families carry no DeepStack state; only the MRoPE half
             // of the snapshot is ever populated for them.
+            Some(VlmRuntimeRef::MiniCPMV46(model)) if model.uses_canvas() => {
+                if let (Some(entry), _) = snapshot.into_parts() {
+                    model.text_model.install_mrope_entry(seq_id, entry);
+                }
+            }
             Some(VlmRuntimeRef::PaddleOcr(paddle)) => {
                 if let (Some(entry), _) = snapshot.into_parts() {
                     paddle.text_model.install_mrope_entry(seq_id, entry);
@@ -675,6 +686,9 @@ impl LoadedModel {
             Some(VlmRuntimeRef::Qwen3OmniMoe(omni)) => {
                 omni.text_model.clear_mrope_state();
                 omni.text_model.clear_deepstack_state();
+            }
+            Some(VlmRuntimeRef::MiniCPMV46(model)) if model.uses_canvas() => {
+                model.text_model.clear_mrope_state()
             }
             Some(VlmRuntimeRef::PaddleOcr(paddle)) => paddle.text_model.clear_mrope_state(),
             Some(VlmRuntimeRef::Ernie45MoeVl(ernie)) => ernie.text_model.clear_mrope_state(),

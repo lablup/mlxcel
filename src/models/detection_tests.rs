@@ -66,6 +66,26 @@ fn temp_path(name: &str) -> PathBuf {
 }
 
 #[test]
+fn minicpmv47_detects_dense_and_moe_as_ordered_frame_vlms() {
+    for text_type in ["qwen3_5_text", "qwen3_5_moe_text"] {
+        let model_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            model_dir.path().join("config.json"),
+            json!({
+                "model_type": "minicpmv4_7",
+                "architectures": ["MiniCPMV4_7ForConditionalGeneration"],
+                "text_config": {"model_type": text_type}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let family = super::detection::get_model_type(model_dir.path()).unwrap();
+        assert_eq!(family, ModelType::MiniCPMV47VLM);
+        assert!(!super::detection::model_type_has_native_video(family));
+    }
+}
+
+#[test]
 fn inkling_model_type_aliases_are_detected() {
     for model_type in ["inkling_mm_model", "inkling"] {
         let model_dir = temp_path(model_type);
@@ -279,6 +299,29 @@ fn nemotron_voicechat_model_type_is_detected() {
     assert_eq!(detected, ModelType::NemotronVoiceChat);
 
     fs::remove_dir_all(model_dir).unwrap();
+}
+
+#[test]
+fn nemotron_h_omni_routes_to_the_omni_vlm() {
+    // Nemotron 3.5 Super VL declares `nemotron_h_omni` at the top level and
+    // nests the Nemotron-H decoder under `llm_config`. Both Nano Omni and
+    // Super VL load through the same Omni VLM path.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        json!({
+            "model_type": "nemotron_h_omni",
+            "architectures": ["NemotronH_Omni_Reasoning_V3"],
+            "llm_config": {"model_type": "nemotron_h"},
+            "vision_config": {"model_type": "radio_v2_5_h"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        super::detection::get_model_type(dir.path()).unwrap(),
+        ModelType::NemotronHNanoOmniVLM
+    );
 }
 
 #[test]

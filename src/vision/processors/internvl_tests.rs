@@ -58,6 +58,7 @@ fn wide_image_splits_into_multiple_tiles_plus_thumbnail() {
 
 #[test]
 fn normalization_uses_imagenet_statistics() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // For a solid pixel the normalized value must equal (v/255 - mean)/std.
     let proc = make_processor();
     let img = solid_image(448, 448);

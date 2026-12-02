@@ -127,6 +127,7 @@ mod tests {
     /// projections replaced by Qwen3-Next's fused `in_proj_qkvz` and `in_proj_ba`.
     #[test]
     fn last_row_matches_the_full_forward_row() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let (mut weights, config) = two_layer_weights_and_config(8);
         let config = config.to_qwen3next_config();
         let linear = "model.layers.0.linear_attn";

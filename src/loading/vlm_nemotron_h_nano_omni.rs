@@ -42,6 +42,7 @@
 //!     conv ops can consume them directly.
 
 use anyhow::Result;
+use mlxcel_core::layers::LayerNorm;
 use mlxcel_core::weights::WeightMap;
 use serde_json::Value;
 use std::path::Path;
@@ -158,23 +159,71 @@ fn sanitize_audio_weights(weights: WeightMap) -> WeightMap {
     out
 }
 
-/// Mirror upstream `Model.sanitize` mlp1 layer rename:
-/// `mlp1.{0,1,3}.` → `mlp1.layers.{0,1,3}.`.
-fn rename_projector_weights(raw: WeightMap) -> WeightMap {
+/// Mirror upstream `Model.sanitize` for the vision tower and projector:
+/// - drop `vision_model.summary_idxs` and `vision_model.radio_model.summary_idxs`
+///   (training-only index metadata),
+/// - rename `vision_projector.vision_final_layernorm.*` →
+///   `vision_final_layernorm.*`,
+/// - rename `mlp1.{0,1,3}.` → `mlp1.layers.{0,1,3}.`.
+fn sanitize_vision_weights(raw: WeightMap) -> WeightMap {
     let mut out = WeightMap::new();
     for (key, value) in raw {
-        let new_key = if key.starts_with("mlp1.0.") {
-            key.replacen("mlp1.0.", "mlp1.layers.0.", 1)
-        } else if key.starts_with("mlp1.1.") {
-            key.replacen("mlp1.1.", "mlp1.layers.1.", 1)
-        } else if key.starts_with("mlp1.3.") {
-            key.replacen("mlp1.3.", "mlp1.layers.3.", 1)
-        } else {
-            key
-        };
+        if key == "vision_model.summary_idxs" || key == "vision_model.radio_model.summary_idxs" {
+            continue;
+        }
+        let new_key =
+            if let Some(rest) = key.strip_prefix("vision_projector.vision_final_layernorm.") {
+                format!("vision_final_layernorm.{rest}")
+            } else if key.starts_with("mlp1.0.") {
+                key.replacen("mlp1.0.", "mlp1.layers.0.", 1)
+            } else if key.starts_with("mlp1.1.") {
+                key.replacen("mlp1.1.", "mlp1.layers.1.", 1)
+            } else if key.starts_with("mlp1.3.") {
+                key.replacen("mlp1.3.", "mlp1.layers.3.", 1)
+            } else {
+                key
+            };
         out.insert(new_key, value);
     }
     out
+}
+
+/// Upstream `Model.__init__`: an explicit top-level `vision_final_layernorm`
+/// wins. When that key is absent the flag defaults to
+/// `text_config.num_nextn_predict_layers > 0`, so a checkpoint that ships an
+/// MTP head has the final LayerNorm weights, and one that does not has none.
+fn vision_final_layernorm_enabled(full_config: &Value) -> bool {
+    if let Some(flag) = full_config
+        .get("vision_final_layernorm")
+        .and_then(Value::as_bool)
+    {
+        return flag;
+    }
+    full_config
+        .get("text_config")
+        .or_else(|| full_config.get("llm_config"))
+        .and_then(|text| text.get("num_nextn_predict_layers"))
+        .and_then(Value::as_u64)
+        .is_some_and(|layers| layers > 0)
+}
+
+/// Load the optional vision final LayerNorm. The weight is required when the
+/// config enables the layer; the bias is optional because `LayerNorm` models a
+/// missing bias as `None`.
+fn load_vision_final_layernorm(weights: &WeightMap, eps: f32) -> Result<LayerNorm> {
+    let weight = weights
+        .get("vision_final_layernorm.weight")
+        .map(|w| mlxcel_core::copy(w))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Missing vision_final_layernorm.weight: the checkpoint enables \
+                 vision_final_layernorm but ships no such tensor"
+            )
+        })?;
+    let bias = weights
+        .get("vision_final_layernorm.bias")
+        .map(|w| mlxcel_core::copy(w));
+    Ok(LayerNorm::new(weight, bias, eps))
 }
 
 /// Split the unified weight map into text-model weights (with
@@ -370,11 +419,13 @@ pub(crate) fn load_nemotron_h_nano_omni_vlm(model_path: &Path) -> Result<LoadedM
         .and_then(Value::as_i64)
         .unwrap_or(0) as i32;
 
-    // Parse audio config. Audio is opt-in: when
-    // `sound_config` is absent the loader stays bit-for-bit identical
-    // to the issue- path.
+    // Parse audio config. Audio is opt-in: when `sound_config` is absent or
+    // explicitly `null` the loader stays bit-for-bit identical to the
+    // vision-only path. Nemotron 3.5 Super VL's config keeps the key but stores
+    // `null`, so a bare `get` would try to deserialize `null` into the struct.
     let audio_config = full_config
         .get("sound_config")
+        .filter(|value| !value.is_null())
         .map(|value| -> Result<NemotronOmniAudioConfig> {
             serde_json::from_value(value.clone()).map_err(|e| {
                 anyhow::anyhow!("Failed to parse Nemotron H Nano Omni sound_config: {e}")
@@ -395,6 +446,7 @@ pub(crate) fn load_nemotron_h_nano_omni_vlm(model_path: &Path) -> Result<LoadedM
         .unwrap_or(0) as i32;
 
     let eos_token_ids = parse_eos_token_ids(model_path, &full_config);
+    let use_vision_final_layernorm = vision_final_layernorm_enabled(&full_config);
 
     // 2. Load weights. When the checkpoint ships a sound_config we
     // keep audio weights and run the upstream `sanitize_audio_weights`
@@ -407,7 +459,7 @@ pub(crate) fn load_nemotron_h_nano_omni_vlm(model_path: &Path) -> Result<LoadedM
     } else {
         raw_weights
     };
-    let raw_weights = rename_projector_weights(raw_weights);
+    let raw_weights = sanitize_vision_weights(raw_weights);
     let (text_weights, other_weights) = split_text_and_others(raw_weights);
 
     // 3. Build the text model using the existing Nemotron-H sanitizer
@@ -459,6 +511,15 @@ pub(crate) fn load_nemotron_h_nano_omni_vlm(model_path: &Path) -> Result<LoadedM
     };
     let mut model =
         NemotronHNanoOmniVlModel::new(text_model, vision_tower, projector, processor, vl_config);
+
+    // Nemotron 3.5 Super VL enables an optional final LayerNorm on the RADIO
+    // features. When the config enables it the tensors must be present, so a
+    // missing `vision_final_layernorm.weight` is a load error rather than a
+    // silently different model.
+    if use_vision_final_layernorm {
+        let layernorm = load_vision_final_layernorm(&other_weights, vision_config.layer_norm_eps)?;
+        model = model.with_vision_final_layernorm(layernorm);
+    }
 
     if let Some(audio_config) = audio_config {
         let encoder = NemotronOmniSoundEncoder::from_weights(
@@ -714,5 +775,92 @@ mod tests {
             audio_shape(&twice, SUBSAMPLE_CONV2D)
         );
         assert_eq!(audio_shape(&twice, SUBSAMPLE_CONV2D), vec![4, 3, 3, 1]);
+    }
+
+    #[test]
+    fn vision_projector_final_layernorm_is_renamed_and_summary_idxs_dropped() {
+        let mut weights = WeightMap::new();
+        weights.insert(
+            "vision_projector.vision_final_layernorm.weight".into(),
+            ones(&[8]),
+        );
+        weights.insert(
+            "vision_projector.vision_final_layernorm.bias".into(),
+            ones(&[8]),
+        );
+        weights.insert("vision_model.summary_idxs".into(), ones(&[4]));
+        weights.insert("vision_model.radio_model.summary_idxs".into(), ones(&[4]));
+        weights.insert("mlp1.0.weight".into(), ones(&[8]));
+        weights.insert("mlp1.1.weight".into(), ones(&[8]));
+        weights.insert("mlp1.3.weight".into(), ones(&[8]));
+        weights.insert(
+            "vision_model.radio_model.model.patch_generator.pos_embed".into(),
+            ones(&[1, 4, 8]),
+        );
+
+        let out = sanitize_vision_weights(weights);
+
+        assert!(out.contains_key("vision_final_layernorm.weight"));
+        assert!(out.contains_key("vision_final_layernorm.bias"));
+        assert!(!out.contains_key("vision_projector.vision_final_layernorm.weight"));
+        assert!(!out.contains_key("vision_projector.vision_final_layernorm.bias"));
+        assert!(!out.contains_key("vision_model.summary_idxs"));
+        assert!(!out.contains_key("vision_model.radio_model.summary_idxs"));
+        assert!(out.contains_key("mlp1.layers.0.weight"));
+        assert!(out.contains_key("mlp1.layers.1.weight"));
+        assert!(out.contains_key("mlp1.layers.3.weight"));
+        // Unrelated vision keys pass through untouched.
+        assert!(out.contains_key("vision_model.radio_model.model.patch_generator.pos_embed"));
+    }
+
+    #[test]
+    fn final_layernorm_defaults_on_when_mtp_layers_declared() {
+        // Absent top-level key plus one MTP layer enables it.
+        let config = serde_json::json!({
+            "text_config": {"num_nextn_predict_layers": 1}
+        });
+        assert!(vision_final_layernorm_enabled(&config));
+
+        // Absent plus zero disables it.
+        let config = serde_json::json!({
+            "text_config": {"num_nextn_predict_layers": 0}
+        });
+        assert!(!vision_final_layernorm_enabled(&config));
+
+        // An explicit `false` wins over a declared MTP layer.
+        let config = serde_json::json!({
+            "vision_final_layernorm": false,
+            "text_config": {"num_nextn_predict_layers": 1}
+        });
+        assert!(!vision_final_layernorm_enabled(&config));
+
+        // An explicit `true` wins the other way too.
+        let config = serde_json::json!({
+            "vision_final_layernorm": true,
+            "text_config": {"num_nextn_predict_layers": 0}
+        });
+        assert!(vision_final_layernorm_enabled(&config));
+
+        // The nested decoder may be named `llm_config` instead of `text_config`.
+        let config = serde_json::json!({
+            "llm_config": {"num_nextn_predict_layers": 1}
+        });
+        assert!(vision_final_layernorm_enabled(&config));
+
+        // Neither key present: disabled.
+        assert!(!vision_final_layernorm_enabled(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn missing_final_layernorm_weight_names_the_tensor() {
+        let weights = WeightMap::new();
+        let err = match load_vision_final_layernorm(&weights, 1e-6) {
+            Ok(_) => panic!("enabled layernorm with no tensors must fail"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            err.contains("vision_final_layernorm.weight"),
+            "error must name vision_final_layernorm.weight, got: {err}"
+        );
     }
 }

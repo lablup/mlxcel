@@ -138,6 +138,25 @@ pub fn host_shadow_memory() -> u64 {
     crate::rocm_host_shadow::host_shadow_stats().bytes
 }
 
+/// Live free memory of the default GPU in bytes (issue #3664).
+///
+/// Backed by the `free_memory` entry of MLX's `device_info()`, which is read
+/// fresh on every call (CUDA asks the driver). Returns 0 when the backend does
+/// not publish it (Metal, CPU-only builds), which callers treat as "unknown".
+/// On a unified-memory CUDA device such as the GB10 the driver reports free
+/// system RAM, so the figure excludes reclaimable page cache.
+#[inline]
+pub fn device_free_memory() -> u64 {
+    ffi::gpu_free_memory(0) as u64
+}
+
+/// Total memory of the default GPU in bytes, or 0 when the backend does not
+/// publish it (Metal publishes a working-set size instead).
+#[inline]
+pub fn device_total_memory() -> u64 {
+    ffi::gpu_total_memory(0) as u64
+}
+
 /// Set the soft allocator memory limit in bytes; returns the previous limit.
 ///
 /// Exceeding the limit during graph evaluation will raise an MLX exception
@@ -247,6 +266,113 @@ pub fn reset_peak_memory() {
 #[inline]
 pub fn clear_cache() {
     ffi::clear_memory_cache();
+}
+
+/// Whether FP16 sliding-window families (Gemma 3, Gemma 4) keep their
+/// scheduler sequences in window-bounded paged blocks (issue #3256) by
+/// default: `MLXCEL_PAGED_SLIDING` (`1`/`true`/`on`/`yes` or
+/// `0`/`false`/`off`/`no`, read once), else on everywhere except CUDA.
+///
+/// On CUDA the paged single-row decode it selects measured slower than the
+/// ring storage it replaced: Gemma 4 31B NVFP4 on a B200 decoded at 63.1 tok/s
+/// before #3334 and 50 to 51 tok/s at it (pp512/tg128, CUDA graphs on), with
+/// paged attention plus a merge kernel per layer and per-step host arrays
+/// where the ring path ran one `sdpa_vector` kernel. Metal, where it was
+/// validated, keeps it on.
+pub fn paged_sliding_state_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let env = std::env::var("MLXCEL_PAGED_SLIDING").ok();
+        paged_sliding_state_default_from(
+            env.as_deref(),
+            crate::hardware::gpu_backend_kind() == crate::hardware::GpuBackendKind::Cuda,
+        )
+    })
+}
+
+/// Pure resolution behind [`paged_sliding_state_default`].
+pub fn paged_sliding_state_default_from(env: Option<&str>, cuda: bool) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "on" | "yes") => true,
+        Some("0" | "false" | "off" | "no") => false,
+        _ => !cuda,
+    }
+}
+
+/// Whether a batched decode step issues its per-row work as one launch per
+/// layer for the whole batch (issue #3665): RoPE with a `[B]` offsets array
+/// instead of a slice, rotate and concatenate per row, and the paged KV write
+/// as one in-place indexed write per side instead of a slice and a write per
+/// row. `MLXCEL_BATCHED_DECODE_LAUNCHES` (`1`/`true`/`on`/`yes` or
+/// `0`/`false`/`off`/`no`, read once), else on CUDA only.
+///
+/// Metal keeps the per-row forms: its RoPE kernel confuses the batch stride
+/// with the sequence stride on the transposed `[B, H, 1, D]` decode tensor
+/// (see `fast_rope_batched`), and the in-place indexed write has only a CUDA
+/// port. Metal may switch only with a measurement; forcing it on there takes
+/// the RoPE change alone.
+pub fn batched_decode_launches() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let env = std::env::var("MLXCEL_BATCHED_DECODE_LAUNCHES").ok();
+        batched_decode_launches_from(env.as_deref(), crate::hardware::gpu_backend_kind())
+    })
+}
+
+/// Pure resolution behind [`batched_decode_launches`].
+pub fn batched_decode_launches_from(
+    env: Option<&str>,
+    backend: crate::hardware::GpuBackendKind,
+) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "on" | "yes") => true,
+        Some("0" | "false" | "off" | "no") => false,
+        _ => backend == crate::hardware::GpuBackendKind::Cuda,
+    }
+}
+
+/// The CUDA allocator's unified (host-visible) buffer counters (issue #3667).
+///
+/// An array built from host data, and a device array the host reads back,
+/// take a unified buffer: managed memory on a discrete GPU, freed with a
+/// synchronous `cudaFree`. The allocator's buffer cache usually serves the
+/// request, so the driver calls a profiler shows depend on what the cache
+/// holds; `requests` and `moves` count what the decode step asked for, which
+/// does not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnifiedAllocStats {
+    /// Requests for a unified buffer larger than the scalar pool's 8-byte
+    /// block, whether the buffer cache or the driver served them.
+    pub requests: u64,
+    /// Device buffers moved to unified memory because the host read them.
+    pub moves: u64,
+    /// Driver allocations of unified memory behind both.
+    pub driver_allocs: u64,
+}
+
+/// [`UnifiedAllocStats`] of this process, or `None` off CUDA.
+#[must_use]
+pub fn unified_alloc_stats() -> Option<UnifiedAllocStats> {
+    let mut raw = [0u64; 3];
+    ffi::cuda_unified_alloc_stats(&mut raw).then_some(UnifiedAllocStats {
+        requests: raw[0],
+        moves: raw[1],
+        driver_allocs: raw[2],
+    })
+}
+
+/// Unified buffers the CUDA allocator has handed out so far: host-built
+/// arrays above 8 bytes plus device buffers moved for a host read
+/// ([`UnifiedAllocStats::requests`] + [`UnifiedAllocStats::moves`]). A steady
+/// decode step that reads every per-step input from
+/// [`crate::step_inputs::StepInputBuffers`] leaves it unchanged. `0` off CUDA,
+/// where the count does not apply.
+///
+/// Used by: the scheduler's allocation-free decode test
+/// (`scheduler_step_inputs_tests`)
+#[must_use]
+pub fn unified_alloc_count() -> u64 {
+    unified_alloc_stats().map_or(0, |stats| stats.requests + stats.moves)
 }
 
 /// Capture a coherent [`MemorySnapshot`] from MLX.
@@ -460,6 +586,16 @@ mod tests {
             cached < 8 * LIMIT,
             "cache holds {cached} bytes under a {LIMIT}-byte limit"
         );
+    }
+
+    #[test]
+    fn paged_sliding_default_is_off_on_cuda_unless_requested() {
+        assert!(!paged_sliding_state_default_from(None, true));
+        assert!(paged_sliding_state_default_from(None, false));
+        assert!(paged_sliding_state_default_from(Some("on"), true));
+        assert!(!paged_sliding_state_default_from(Some("0"), false));
+        assert!(!paged_sliding_state_default_from(Some("junk"), true));
+        assert!(paged_sliding_state_default_from(Some("junk"), false));
     }
 
     #[test]

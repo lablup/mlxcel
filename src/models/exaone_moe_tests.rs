@@ -193,6 +193,7 @@ fn exaone_native_batch_matches_three_rows_past_the_sliding_window() {
 
 #[test]
 fn exaone_language_model_cache_matches_persistent_any_cache_past_the_window() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let model = ExaoneMoeModel::from_weights(&tiny_weights(&args), &args).unwrap();
     let mut standard =
@@ -327,6 +328,7 @@ fn exaone_moe_chunked_continuation_past_the_window_matches_single_pass() {
 
 #[test]
 fn exaone_moe_maskless_padded_prefill_matches_masked_past_the_sliding_window() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use crate::models::padded_prefill_parity_tests::{
         assert_arms_agree, assert_arms_agree_with, prompt, standard_arm,
     };

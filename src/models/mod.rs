@@ -673,6 +673,7 @@ pub enum ModelType {
     SmolVLM,  // SmolVLM/SmolVLM2 (smolvlm): SigLIP + pixel-shuffle connector + SmolLM2 text
     Idefics2, // Idefics2 (idefics2): SigLIP + perceiver-resampler connector + Mistral text
     MiniCPMOVLM, // MiniCPM-o (dynamic SigLIP + resampler + Qwen3-VL text)
+    MiniCPMV47VLM, // MiniCPM-V 4.7 (canvas M-RoPE)
     MiniCPMV46VLM, // MiniCPM-V 4.6 (SigLIP + VitMerger + Merger + Qwen3.5 text)
     MiniCPMOcrVLM, // MiniCPM-OCR 1.0 (sliced pages + Qwen3.5 text)
     Moondream3VLM, // Moondream3 (custom ViT + custom text decoder, query/caption image path)
@@ -1042,6 +1043,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Idefics2,
     ModelType::MiniCPMOVLM,
     ModelType::MiniCPMV46VLM,
+    ModelType::MiniCPMV47VLM,
     ModelType::MiniCPMOcrVLM,
     ModelType::Moondream3VLM,
     ModelType::Moondream2VLM,
@@ -1713,6 +1715,10 @@ impl ModelType {
                 "MiniCPM-OCR 1.0 (minicpm_ocr; sliced SigLIP + Qwen3.5 text)",
                 "Other VLM",
             ),
+            ModelType::MiniCPMV47VLM => (
+                "MiniCPM-V 4.7 (minicpmv4_7; SigLIP + canvas M-RoPE + Qwen3.5 dense or MoE text)",
+                "Other VLM",
+            ),
             ModelType::MiniCPMV46VLM => (
                 "MiniCPM-V 4.6 (SigLIP + VitMerger + Merger + Qwen3.5 text)",
                 "Other VLM",
@@ -1839,6 +1845,7 @@ mod metadata_tests {
             Idefics2,
             MiniCPMOVLM,
             MiniCPMV46VLM,
+            MiniCPMV47VLM,
             MiniCPMOcrVLM,
             Moondream3VLM,
             Moondream2VLM,

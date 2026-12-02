@@ -80,11 +80,10 @@ impl MiniCPMOcrProcessor {
     }
 
     fn plan(&self, size: (u32, u32)) -> Result<CropPlan> {
-        let factor = if self.downsample_mode == Some(DownsampleMode::X16) {
-            4
-        } else {
-            2
-        };
+        let factor = self
+            .downsample_mode
+            .unwrap_or(DownsampleMode::X4)
+            .merge_factor() as u32;
         CropPlan::new(
             size,
             self.scale_resolution,

@@ -143,6 +143,7 @@ mod tests {
 
     #[test]
     fn mux_demux_preserves_three_objects_and_padding() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let state = MultiplexState::new(3).unwrap();
         let input = mlxcel_core::from_slice_f32(&[1.0, 2.0, 3.0], &[3, 1]);
         let muxed = state.mux(&input).unwrap();
@@ -162,11 +163,13 @@ mod tests {
 
     #[test]
     fn mux_demux_preserves_full_bucket() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         roundtrip(16);
     }
 
     #[test]
     fn mux_demux_preserves_two_bucket_order() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let state = MultiplexState::new(17).unwrap();
         let valid = state.valid_slots();
         mlxcel_core::eval(&valid);

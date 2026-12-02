@@ -292,7 +292,7 @@ impl KVCacheSnapshotParts<'_> {
         // What each of the nine buffers must look like in this mode, in the
         // order: keys, values, then `KV_SIDECAR_FIELDS`.
         let wanted: [Option<Expect>; 9] = match mode {
-            KVCacheMode::Fp16 => [
+            KVCacheMode::Fp16 | KVCacheMode::Fp8E4m3 => [
                 Some(ROWS),
                 Some(ROWS),
                 None,

@@ -40,6 +40,7 @@ fn assert_values_close(left: &MlxArray, right: &MlxArray) {
 // which runs torch.nn.functional.interpolate on the fixed inputs below.
 #[test]
 fn upstream_bilinear_literals_match_in_both_directions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let a = input(7, 9);
     assert_probes(
         &resize_bilinear_nhwc(&a, (14, 5), false, false).unwrap(),
@@ -103,6 +104,7 @@ fn upstream_bilinear_literals_match_in_both_directions() {
 
 #[test]
 fn upstream_bicubic_size_literals_match_in_both_directions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let a = input(7, 9);
     assert_probes(
         &resize_bicubic_nhwc(&a, Some((14, 5)), None, false).unwrap(),
@@ -166,6 +168,7 @@ fn upstream_bicubic_size_literals_match_in_both_directions() {
 
 #[test]
 fn upstream_bicubic_scale_factor_literals_match_in_both_directions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let a = input(7, 9);
     assert_probes(
         &resize_bicubic_nhwc(&a, None, Some((2.0, 0.6)), false).unwrap(),
@@ -229,6 +232,7 @@ fn upstream_bicubic_scale_factor_literals_match_in_both_directions() {
 
 #[test]
 fn antialiased_bicubic_uses_the_floored_output_size_scale() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let source = input(7, 9);
     let from_scale = resize_bicubic_nhwc(&source, None, Some((1.3, 0.72)), true).unwrap();
     let from_size = resize_bicubic_nhwc(&source, Some((9, 6)), None, true).unwrap();
@@ -250,6 +254,7 @@ fn antialiased_bicubic_uses_the_floored_output_size_scale() {
 
 #[test]
 fn identity_size_paths_preserve_dtype_even_for_a_nonunit_scale() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let source = mlxcel_core::astype(&input(7, 9), mlxcel_core::dtype::FLOAT16);
 
     let bilinear = resize_bilinear_nhwc(&source, (7, 9), false, true).unwrap();
@@ -271,6 +276,7 @@ fn identity_size_paths_preserve_dtype_even_for_a_nonunit_scale() {
 
 #[test]
 fn upstream_nearest_literals_match_in_both_directions() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     assert_probes(
         &resize_nearest_nhwc(&input(7, 9), (14, 5)).unwrap(),
         &[
@@ -303,6 +309,7 @@ fn upstream_nearest_literals_match_in_both_directions() {
 
 #[test]
 fn sapiens2_grid_sample_matches_upstream_boundary_literals() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // mlx-vlm abd3b2d, MLX CPU 0.32.4: half-pixel coordinates, zero padding.
     let image = mlxcel_core::from_slice_f32(&[1., 2., 3., 4.], &[1, 2, 2, 1]);
     let grid = mlxcel_core::from_slice_f32(
@@ -318,6 +325,7 @@ fn sapiens2_grid_sample_matches_upstream_boundary_literals() {
 
 #[test]
 fn sapiens2_grid_sample_preserves_batch_and_channels() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let image = mlxcel_core::from_slice_f32(&[1., 10., 2., 20., 3., 30., 4., 40.], &[2, 1, 2, 2]);
     let grid = mlxcel_core::from_slice_f32(&[0., 0., 0., 0.], &[2, 1, 1, 2]);
     let out = super::grid_sample(&image, &grid).unwrap();

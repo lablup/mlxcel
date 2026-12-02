@@ -121,6 +121,7 @@ fn logits_differ(a: &[UniquePtr<MlxArray>], b: &[UniquePtr<MlxArray>]) -> Option
 /// writes, bit for bit, and so is every decode step after it.
 #[test]
 fn a_checkpoint_over_a_longer_snapshot_matches_a_direct_prefill_bit_for_bit() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model(&fixture("model"));
     let probes = decode_tokens();
     for &(keep, have) in CASES {

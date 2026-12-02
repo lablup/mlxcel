@@ -141,6 +141,7 @@ fn vae_sanitize_drops_unread_tensors_and_permutes_torch_convs() {
 
 #[test]
 fn component_metadata_merges_the_index_and_shard_headers() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("model.safetensors.index.json"),

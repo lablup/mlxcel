@@ -411,6 +411,24 @@ size_t gpu_total_memory(int32_t index) {
     return device_description(index).total_memory;
 }
 
+size_t gpu_free_memory(int32_t index) {
+    // Not cached: `free_memory` is the one live entry of `device_info()`, and
+    // the startup memory plan (issue #3664) reads it after the weights load.
+    try {
+        const Device device(Device::gpu, index);
+        const auto& info = mlx::core::device_info(device);
+        if (auto found = info.find("free_memory"); found != info.end()) {
+            if (const auto* value = std::get_if<size_t>(&found->second)) {
+                return *value;
+            }
+        }
+    } catch (...) {
+        // Same reasoning as `device_description`: a noexcept cxx shim must not
+        // let anything escape, and "not reported" is the safe answer.
+    }
+    return 0;
+}
+
 std::unique_ptr<MlxStream> new_stream_on_gpu_index(int32_t index) {
     return std::make_unique<MlxStream>(
         mlx::core::new_stream(Device(Device::gpu, index)));
@@ -1371,6 +1389,16 @@ std::unique_ptr<MlxArray> diagonal(const MlxArray& a, int32_t offset, int32_t ax
 // Type conversion.
 std::unique_ptr<MlxArray> astype(const MlxArray& a, int32_t dtype) {
     return std::make_unique<MlxArray>(mlx::core::astype(a.inner, to_dtype(dtype)));
+}
+
+// FP8 E4M3 storage conversion (issue #3666): `uint8` bytes holding E4M3
+// values, the representation the pinned MLX uses in place of a float8 dtype.
+std::unique_ptr<MlxArray> to_fp8(const MlxArray& a) {
+    return std::make_unique<MlxArray>(mlx::core::to_fp8(a.inner));
+}
+
+std::unique_ptr<MlxArray> from_fp8(const MlxArray& a, int32_t dtype) {
+    return std::make_unique<MlxArray>(mlx::core::from_fp8(a.inner, to_dtype(dtype)));
 }
 
 // Copy.
@@ -4094,6 +4122,32 @@ std::unique_ptr<MlxArray> fast_rope_with_freqs(
     // When using custom freqs, pass nullopt for base (can't use both)
     return std::make_unique<MlxArray>(mlx::core::fast::rope(
         x.inner, dims, traditional, std::nullopt, scale, offset, freqs.inner
+    ));
+}
+
+std::unique_ptr<MlxArray> fast_rope_offsets(
+    const MlxArray& x,
+    int32_t dims,
+    bool traditional,
+    float base,
+    float scale,
+    const MlxArray& offsets
+) {
+    return std::make_unique<MlxArray>(mlx::core::fast::rope(
+        x.inner, dims, traditional, base, scale, offsets.inner
+    ));
+}
+
+std::unique_ptr<MlxArray> fast_rope_offsets_with_freqs(
+    const MlxArray& x,
+    int32_t dims,
+    bool traditional,
+    float scale,
+    const MlxArray& offsets,
+    const MlxArray& freqs
+) {
+    return std::make_unique<MlxArray>(mlx::core::fast::rope(
+        x.inner, dims, traditional, std::nullopt, scale, offsets.inner, freqs.inner
     ));
 }
 

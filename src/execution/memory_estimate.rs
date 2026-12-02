@@ -1282,6 +1282,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::Idefics2 => "idefics2",
         ModelType::MiniCPMOVLM => "minicpmo_vlm",
         ModelType::MiniCPMV46VLM => "minicpmv4_6_vlm",
+        ModelType::MiniCPMV47VLM => "minicpmv4_7_vlm",
         ModelType::MiniCPMOcrVLM => "minicpm_ocr_vlm",
         ModelType::Moondream3VLM => "moondream3_vlm",
         ModelType::Moondream2VLM => "moondream2_vlm",
@@ -1749,6 +1750,356 @@ pub fn resolve_paged_slab_blocks(
     Some(capped.max(mlxcel_core::cache::POOL_SLAB_BLOCKS))
 }
 
+// ── Per-layer paged KV geometry (issue #3664) ─────────────────────────────────
+
+/// Linux `MemAvailable` in bytes for the CUDA server memory plan on a
+/// unified-memory device (issue #3664); `None` off Linux or when unreadable.
+#[must_use]
+pub fn linux_mem_available_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        read_linux_available_memory_bytes()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+use mlxcel_core::cache::{PagedLayerGeometry, PagedLayerKind};
+
+/// Bytes per element of the paged pool's storage dtype.
+fn paged_pool_dtype_bytes(kv_dtype_int8: bool) -> u64 {
+    if kv_dtype_int8 { 1 } else { 2 }
+}
+
+/// Byte cost of one paged KV block of each layer: `block_size` tokens of
+/// that layer's K+V at the pool dtype (0 for a layer that stores nothing).
+#[must_use]
+pub fn paged_layer_block_bytes(
+    geometry: &[PagedLayerGeometry],
+    block_size: usize,
+    kv_dtype_int8: bool,
+) -> Vec<u64> {
+    mlxcel_core::cache::paged_layer_bytes_per_token(geometry, paged_pool_dtype_bytes(kv_dtype_int8))
+        .into_iter()
+        .map(|per_token| per_token.saturating_mul(block_size as u64))
+        .collect()
+}
+
+/// [`paged_block_bytes`] with optional per-layer geometry (issue #3664).
+///
+/// With `Some(geometry)` the per-block cost is the mean of the real per-layer
+/// block costs over the layers kept in the pool, so a budget in bytes converts into the same count of
+/// per-layer blocks the pool mints. That fixes the under-count the uniform
+/// formula has on a mixed sliding/full family, whose marginal rate leaves the
+/// sliding layers out (Gemma 4 31B: 469 KiB per block instead of 43 KiB).
+/// `None` is exactly [`paged_block_bytes`].
+#[must_use]
+pub fn paged_block_bytes_with_geometry(
+    model_dir: &Path,
+    num_layers: usize,
+    block_size: usize,
+    kv_dtype_int8: bool,
+    geometry: Option<&[PagedLayerGeometry]>,
+) -> Option<u64> {
+    let Some(geometry) = geometry.filter(|g| !g.is_empty()) else {
+        return paged_block_bytes(model_dir, num_layers, block_size, kv_dtype_int8);
+    };
+    if block_size == 0 {
+        return None;
+    }
+    let bytes = paged_layer_block_bytes(geometry, block_size, kv_dtype_int8);
+    let (total, pooled) = geometry
+        .iter()
+        .zip(&bytes)
+        .filter(|(layer, _)| layer.in_pool())
+        .fold((0u64, 0u64), |(sum, n), (_, b)| {
+            (sum.saturating_add(*b), n + 1)
+        });
+    if pooled == 0 {
+        return None;
+    }
+    let per_block = total / pooled;
+    (per_block > 0).then_some(per_block)
+}
+
+/// [`resolve_paged_block_budget`] with optional per-layer geometry (issue
+/// #3664). The byte budget resolves exactly as before; only the per-block
+/// cost it is divided by comes from [`paged_block_bytes_with_geometry`].
+/// `None` is exactly [`resolve_paged_block_budget`].
+#[must_use]
+pub fn resolve_paged_block_budget_with_geometry(
+    model_dir: &Path,
+    num_layers: usize,
+    block_size: usize,
+    batch: u64,
+    kv_dtype_int8: bool,
+    directive: PagedBudgetDirective,
+    geometry: Option<&[PagedLayerGeometry]>,
+) -> Option<usize> {
+    let Some(geometry) = geometry.filter(|g| !g.is_empty()) else {
+        return resolve_paged_block_budget(
+            model_dir,
+            num_layers,
+            block_size,
+            batch,
+            kv_dtype_int8,
+            directive,
+        );
+    };
+    let per_block = paged_block_bytes_with_geometry(
+        model_dir,
+        num_layers,
+        block_size,
+        kv_dtype_int8,
+        Some(geometry),
+    )?;
+    let budget_bytes = match directive {
+        PagedBudgetDirective::Disabled => return None,
+        PagedBudgetDirective::Bytes(bytes) => bytes,
+        PagedBudgetDirective::Auto => {
+            let est = estimate_total_memory(
+                model_dir,
+                DEFAULT_CTX_LEN,
+                batch.max(1),
+                QuantHint::Default,
+                paged_pool_kv_mode(kv_dtype_int8),
+            );
+            auto_kv_budget_bytes(&est)
+        }
+    };
+    let workspace = paged_v2_workspace_reserve_bytes(model_dir, num_layers, batch);
+    let budget_bytes = budget_bytes.saturating_sub(workspace);
+    Some(usize::try_from(budget_bytes / per_block).unwrap_or(usize::MAX))
+}
+
+/// Slab rows a sliding layer keeps beyond its window: the block the window
+/// straddles at each end (issue #3664).
+pub const SLIDING_SLAB_EXTRA_BLOCKS: usize = 2;
+
+/// Per-layer slab sizes for one layer geometry table (issue #3664).
+///
+/// * `Full` layers: `ceil(per_slot_ctx / block_size) * batch`.
+/// * `Sliding { window }`: `(ceil(min(window, ctx) / block_size) + 2) * batch`.
+/// * Every layer that stores KV also gets `retained_rows`, the rows the prompt
+///   cache may keep pinned (see [`prompt_cache_retained_rows`]).
+/// * `NoStorage` layers and layers kept outside the pool keep the pool
+///   default; their pool storage is never written.
+///
+/// Every entry is floored at [`mlxcel_core::cache::POOL_SLAB_BLOCKS`].
+#[must_use]
+pub fn planned_layer_slab_blocks(
+    geometry: &[PagedLayerGeometry],
+    block_size: usize,
+    batch: u64,
+    per_slot_ctx: u64,
+    retained_rows: usize,
+) -> Vec<usize> {
+    let block_size = block_size.max(1) as u64;
+    let batch = batch.max(1);
+    let ctx = if per_slot_ctx == 0 {
+        DEFAULT_CTX_LEN
+    } else {
+        per_slot_ctx
+    };
+    let floor = mlxcel_core::cache::POOL_SLAB_BLOCKS;
+    geometry
+        .iter()
+        .map(|layer| {
+            if !layer.in_pool() {
+                return floor;
+            }
+            let per_seq = match layer.kind {
+                PagedLayerKind::Full => ctx.div_ceil(block_size),
+                PagedLayerKind::Sliding { window } => (window as u64)
+                    .min(ctx)
+                    .div_ceil(block_size)
+                    .saturating_add(SLIDING_SLAB_EXTRA_BLOCKS as u64),
+                PagedLayerKind::NoStorage => return floor,
+            };
+            let rows = usize::try_from(per_seq.saturating_mul(batch)).unwrap_or(usize::MAX);
+            rows.saturating_add(retained_rows).max(floor)
+        })
+        .collect()
+}
+
+/// Rows per layer the prompt cache can keep pinned in the pool (issue
+/// #3664): its byte capacity divided by what one block-row costs across every
+/// layer (a stored entry holds the same token span on every layer). 0 when
+/// the cache is off or the geometry stores nothing.
+#[must_use]
+pub fn prompt_cache_retained_rows(
+    geometry: &[PagedLayerGeometry],
+    block_size: usize,
+    kv_dtype_int8: bool,
+    prompt_cache_capacity_bytes: u64,
+) -> usize {
+    let row_bytes: u64 = paged_layer_block_bytes(geometry, block_size, kv_dtype_int8)
+        .iter()
+        .zip(geometry)
+        .filter(|(_, layer)| layer.in_pool())
+        .map(|(bytes, _)| *bytes)
+        .sum();
+    if row_bytes == 0 {
+        return 0;
+    }
+    usize::try_from(prompt_cache_capacity_bytes / row_bytes).unwrap_or(usize::MAX)
+}
+
+/// Total bytes the per-layer slabs `slabs` occupy for `geometry`.
+#[must_use]
+pub fn paged_slab_bytes(
+    geometry: &[PagedLayerGeometry],
+    slabs: &[usize],
+    block_size: usize,
+    kv_dtype_int8: bool,
+) -> u64 {
+    paged_layer_block_bytes(geometry, block_size, kv_dtype_int8)
+        .iter()
+        .zip(slabs)
+        .zip(geometry)
+        .filter(|((bytes, _), layer)| **bytes > 0 && layer.in_pool())
+        .map(|((bytes, rows), _)| bytes.saturating_mul(*rows as u64))
+        .sum()
+}
+
+/// KV bytes the layers kept outside the pool hold for `batch` sequences at
+/// `per_slot_ctx` tokens (issue #3664): a sliding layer's dense ring keeps
+/// `min(window, ctx)` tokens, a dense full layer keeps `ctx`. The plan
+/// reserves this next to the pool slabs; it is not part of the block budget.
+#[must_use]
+pub fn dense_layer_kv_bytes(
+    geometry: &[PagedLayerGeometry],
+    batch: u64,
+    per_slot_ctx: u64,
+    kv_dtype_int8: bool,
+) -> u64 {
+    let ctx = if per_slot_ctx == 0 {
+        DEFAULT_CTX_LEN
+    } else {
+        per_slot_ctx
+    };
+    let dtype = paged_pool_dtype_bytes(kv_dtype_int8);
+    geometry
+        .iter()
+        .filter(|layer| !layer.pooled)
+        .map(|layer| {
+            let tokens = match layer.kind {
+                PagedLayerKind::Full => ctx,
+                PagedLayerKind::Sliding { window } => (window as u64).min(ctx),
+                PagedLayerKind::NoStorage => 0,
+            };
+            layer
+                .bytes_per_token(dtype)
+                .saturating_mul(tokens)
+                .saturating_mul(batch.max(1))
+        })
+        .sum()
+}
+
+/// [`resolve_paged_slab_blocks`] with optional per-layer geometry, returning
+/// one slab size per layer (issue #3664).
+///
+/// * `MLXCEL_PAGED_SLAB_BLOCKS` keeps applying uniformly (benchmark override),
+///   and `0` keeps pinning the pool default (`None`).
+/// * `None` geometry: the uniform [`resolve_paged_slab_blocks`] value for
+///   every layer, so every family without geometry is unchanged.
+/// * `Some(geometry)`: [`planned_layer_slab_blocks`], scaled down together
+///   when the slabs would exceed the byte value of `block_budget` (the same
+///   clamp the uniform path applies through the even per-layer share).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn resolve_paged_layer_slab_blocks(
+    model_dir: &Path,
+    num_layers: usize,
+    block_size: usize,
+    batch: u64,
+    per_slot_ctx: u64,
+    kv_dtype_int8: bool,
+    block_budget: Option<usize>,
+    geometry: Option<&[PagedLayerGeometry]>,
+    retained_rows: usize,
+) -> Option<Vec<usize>> {
+    let geometry = geometry.filter(|g| g.len() == num_layers && !g.is_empty());
+    let env_set = std::env::var_os(PAGED_SLAB_BLOCKS_ENV).is_some();
+    let Some(geometry) = geometry.filter(|_| !env_set) else {
+        return resolve_paged_slab_blocks(
+            model_dir,
+            num_layers,
+            block_size,
+            batch,
+            per_slot_ctx,
+            kv_dtype_int8,
+            block_budget,
+        )
+        .map(|blocks| vec![blocks; num_layers]);
+    };
+    if block_size == 0 {
+        return None;
+    }
+    let mut slabs =
+        planned_layer_slab_blocks(geometry, block_size, batch, per_slot_ctx, retained_rows);
+    if let Some(budget) = block_budget {
+        let per_block = paged_block_bytes_with_geometry(
+            model_dir,
+            num_layers,
+            block_size,
+            kv_dtype_int8,
+            Some(geometry),
+        )?;
+        let budget_bytes = (budget as u64).saturating_mul(per_block);
+        let want_bytes = paged_slab_bytes(geometry, &slabs, block_size, kv_dtype_int8);
+        if want_bytes > budget_bytes && want_bytes > 0 {
+            let ratio = budget_bytes as f64 / want_bytes as f64;
+            for rows in &mut slabs {
+                *rows = ((*rows as f64 * ratio).floor() as usize)
+                    .max(mlxcel_core::cache::POOL_SLAB_BLOCKS);
+            }
+        }
+    }
+    Some(slabs)
+}
+
+/// One startup line per layer kind for the planned slabs, e.g. `50 sliding
+/// layers x 1088 blocks, 10 full layers x 8192 blocks` (issue #3664).
+#[must_use]
+pub fn describe_layer_slabs(geometry: Option<&[PagedLayerGeometry]>, slabs: &[usize]) -> String {
+    use std::collections::BTreeMap;
+    let mut groups: BTreeMap<(u8, usize), usize> = BTreeMap::new();
+    for (idx, rows) in slabs.iter().enumerate() {
+        let layer = geometry.and_then(|g| g.get(idx));
+        let kind = match layer.map(|g| (g.kind, g.in_pool())) {
+            Some((PagedLayerKind::Sliding { .. }, true)) => 0,
+            Some((PagedLayerKind::Full, true)) | None => 1,
+            Some((PagedLayerKind::NoStorage, _)) => 2,
+            Some((_, false)) => 3,
+        };
+        *groups.entry((kind, *rows)).or_default() += 1;
+    }
+    groups
+        .iter()
+        .map(|((kind, rows), count)| {
+            let label = match kind {
+                0 => "sliding",
+                1 if geometry.is_some() => "full",
+                1 => "",
+                2 => "KV-shared",
+                _ => "dense (outside the pool)",
+            };
+            let noun = if *count == 1 { "layer" } else { "layers" };
+            if *kind >= 2 {
+                format!("{count} {label} {noun}")
+            } else if label.is_empty() {
+                format!("{count} {noun} x {rows} blocks")
+            } else {
+                format!("{count} {label} {noun} x {rows} blocks")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 // ── Output formatting ─────────────────────────────────────────────────────────
 
 /// Format a byte count as a human-readable string (GiB, MiB, or exact bytes).
@@ -2000,6 +2351,10 @@ pub fn enforce_preflight(
 #[cfg(test)]
 #[path = "memory_estimate_inflight_tests.rs"]
 mod inflight_tests;
+
+#[cfg(test)]
+#[path = "memory_estimate_geometry_tests.rs"]
+mod geometry_tests;
 
 #[cfg(test)]
 mod tests {

@@ -301,6 +301,7 @@ fn flat_f32(x: &MlxArray) -> Vec<f32> {
 
 #[test]
 fn group_mask_with_neg_inf_keeps_a_negative_kept_group_over_a_zero_fill() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Four experts in two groups; sigmoid(0) = 0.5, and the bias makes every
     // selection score negative:
     //   group 0: -1.5, -1.5  (sum -3.0)
@@ -321,6 +322,7 @@ fn group_mask_with_neg_inf_keeps_a_negative_kept_group_over_a_zero_fill() {
 
 #[test]
 fn the_hybrid_gate_selects_the_kept_group_when_its_scores_are_negative() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Same row through the router: logits 0 -> sigmoid 0.5, bias as above.
     let bias = [-2.0, -2.0, -1.0, -1.0];
     let gate = identity_gate(&bias, 2, 1, GroupMaskFill::NegInf);
@@ -344,6 +346,7 @@ fn the_hybrid_gate_selects_the_kept_group_when_its_scores_are_negative() {
 
 #[test]
 fn topk_group_equal_to_n_group_skips_the_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // n_drop == 0 keeps every group, so a negative score survives untouched.
     let gate = identity_gate(&[-2.0, -2.0, -1.0, -1.0], 2, 2, GroupMaskFill::NegInf);
     let (indices, _) = gate.forward(&row(&[0.0, 0.0, 0.0, 0.0]));
@@ -394,6 +397,7 @@ fn small_config(n_layers: usize) -> ModelArgs {
 
 #[test]
 fn sanitize_splits_kv_b_proj_and_drops_the_mtp_layer() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = small_config(2);
     let mut weights = WeightMap::new();
     weights.insert(
@@ -923,6 +927,7 @@ fn assert_finite(x: &MlxArray, what: &str) {
 
 #[test]
 fn synthetic_forward_runs_prefill_and_decode_over_both_layer_kinds() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::generate::LanguageModel;
 
     let args = tiny_config();
@@ -963,6 +968,7 @@ fn synthetic_forward_runs_prefill_and_decode_over_both_layer_kinds() {
 
 #[test]
 fn synthetic_state_snapshots_round_trip_both_cache_kinds() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::cache::SequenceId;
     use mlxcel_core::generate::LanguageModel;
 
@@ -1013,6 +1019,7 @@ fn synthetic_state_snapshots_round_trip_both_cache_kinds() {
 
 #[test]
 fn synthetic_batched_decode_matches_per_row_forwards() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::cache::SequenceId;
     use mlxcel_core::generate::LanguageModel;
 

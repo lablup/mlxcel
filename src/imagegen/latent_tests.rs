@@ -30,6 +30,7 @@ fn shape(a: &MlxArray) -> Vec<i32> {
 
 #[test]
 fn patchify_folds_each_2x2_block_into_channels() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // One channel, 2x4 grid:  0 1 2 3
     //                         4 5 6 7
     let x = arange(&[1, 1, 2, 4]);
@@ -41,6 +42,7 @@ fn patchify_folds_each_2x2_block_into_channels() {
 
 #[test]
 fn patchify_then_unpatchify_is_the_identity() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = arange(&[2, 3, 6, 4]);
     let round = unpatchify_latents(&patchify_latents(&x).unwrap()).unwrap();
     assert_eq!(shape(&round), [2, 3, 6, 4]);
@@ -49,6 +51,7 @@ fn patchify_then_unpatchify_is_the_identity() {
 
 #[test]
 fn patchify_accepts_a_singleton_frame_axis() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = arange(&[1, 2, 1, 4, 4]);
     let flat = arange(&[1, 2, 4, 4]);
     assert_eq!(
@@ -72,6 +75,7 @@ fn unpatchify_needs_a_channel_count_divisible_by_four() {
 
 #[test]
 fn pack_flattens_the_grid_to_tokens() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // [B=1, C=2, H=2, W=2] -> [1, 4, 2]; token t holds (c0[t], c1[t]).
     let x = arange(&[1, 2, 2, 2]);
     let packed = pack_latents(&x).unwrap();
@@ -81,6 +85,7 @@ fn pack_flattens_the_grid_to_tokens() {
 
 #[test]
 fn pack_then_unpack_is_the_identity() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = arange(&[2, 5, 3, 4]);
     let round = unpack_latents(&pack_latents(&x).unwrap(), 3, 4).unwrap();
     assert_eq!(shape(&round), [2, 5, 3, 4]);
@@ -89,6 +94,7 @@ fn pack_then_unpack_is_the_identity() {
 
 #[test]
 fn unpack_leaves_a_grid_alone_and_checks_the_token_count() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let grid = arange(&[1, 2, 3, 4]);
     assert_eq!(values(&unpack_latents(&grid, 9, 9).unwrap()), values(&grid));
     let tokens = arange(&[1, 12, 2]);
@@ -98,6 +104,7 @@ fn unpack_leaves_a_grid_alone_and_checks_the_token_count() {
 
 #[test]
 fn the_full_pipeline_layout_round_trips() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // latents -> patchify -> pack (what the DiT sees) -> unpack -> unpatchify
     let latents = arange(&[1, 32, 8, 8]);
     let packed = pack_latents(&patchify_latents(&latents).unwrap()).unwrap();
@@ -109,6 +116,7 @@ fn the_full_pipeline_layout_round_trips() {
 
 #[test]
 fn prepare_grid_ids_lists_t_h_w_zero_row_major() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let grid = mlxcel_core::zeros(&[2, 4, 2, 3], mlxcel_core::dtype::FLOAT32);
     let ids = prepare_grid_ids(&grid, 10).unwrap();
     assert_eq!(shape(&ids), [2, 6, 4]);
@@ -123,6 +131,7 @@ fn prepare_grid_ids_lists_t_h_w_zero_row_major() {
 
 #[test]
 fn prepare_packed_latents_draws_one_f32_normal_then_packs() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let p = prepare_packed_latents(9909, 512, 384, 2, 32, 8, mlxcel_core::dtype::BFLOAT16).unwrap();
     assert_eq!((p.latent_height, p.latent_width), (32, 24));
     assert_eq!(shape(&p.latents), [2, 32 * 24, 128]);

@@ -551,6 +551,7 @@ fn stripped_raw(config: &KimiK3TextConfig) -> WeightMap {
 
 #[test]
 fn situ_matches_formula() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let up = noise_arr(&[2, 3, 5], 7, 6.0);
     let gate = noise_arr(&[2, 3, 5], 8, 6.0);
     let up_v = read(&up);
@@ -590,6 +591,7 @@ fn situ_matches_formula() {
 
 #[test]
 fn gated_delta_lower_bound_gate_range() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let h = KDA_HEADS as i32;
     let d = KDA_HEAD_DIM as i32;
     let a_log = arr(&[0.0, 1.0], &[h, 1]);
@@ -648,6 +650,7 @@ fn kda_attention(config: &KimiK3TextConfig, layer: usize) -> KimiK3DeltaAttentio
 
 #[test]
 fn kda_fused_qkv_equals_separate_projections() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_text_config();
     let attn = kda_attention(&config, 0);
     let x = noise_arr(&[1, 16, HIDDEN as i32], 21, 2.0);
@@ -702,6 +705,7 @@ fn kda_fused_qkv_equals_separate_projections() {
 
 #[test]
 fn decode_matches_prefill() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_text_config();
     let attn = kda_attention(&config, 0);
     let x = noise_arr(&[1, 16, HIDDEN as i32], 22, 2.0);
@@ -791,6 +795,7 @@ fn mla_reference(raw: &WeightMap, prefix: &str, x: &MlxArray) -> UniquePtr<MlxAr
 
 #[test]
 fn mla_q_lora_and_output_gate() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_text_config();
     let weights = sanitized(&config);
     let prefix = "model.layers.1.self_attn";
@@ -835,6 +840,7 @@ fn mla_q_lora_and_output_gate() {
 /// and a warm two-token chunk on the absorbed side.
 #[test]
 fn mla_causal_mode_prefill_and_chunk_match_the_reference() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_text_config();
     let weights = sanitized(&config);
     let prefix = "model.layers.1.self_attn";
@@ -874,6 +880,7 @@ fn mla_causal_mode_prefill_and_chunk_match_the_reference() {
 
 #[test]
 fn latent_moe_forward_shapes_and_norm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_text_config();
     let weights = sanitized(&config);
     let prefix = "model.layers.1.mlp";
@@ -966,6 +973,7 @@ fn latent_moe_forward_shapes_and_norm() {
 
 #[test]
 fn attn_res_mix_matches_reference() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let d = HIDDEN as i32;
     let partial = noise_arr(&[1, 2, d], 51, 2.0);
     let w_eff = noise_arr(&[d, 1], 52, 1.0);
@@ -1022,6 +1030,7 @@ fn attn_res_mix_matches_reference() {
 
 #[test]
 fn attn_res_block_size_two_over_four_layers_stores_two_blocks() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_text_config();
     let weights = sanitized(&config);
     let model = KimiK3Model::from_weights(&weights, &config).expect("tiny model loads");
@@ -1043,6 +1052,7 @@ fn attn_res_block_size_two_over_four_layers_stores_two_blocks() {
 
 #[test]
 fn sanitize_mxfp4_experts_and_fused_conv() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut config = tiny_text_config();
     config.num_experts = 2;
     let mut raw = raw_checkpoint(
@@ -1240,6 +1250,7 @@ fn e2m1(code: u32) -> f32 {
 
 #[test]
 fn mxfp4_repack_matches_scalar_dequant() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // One expert, 4 rows of 32 codes: every nibble value appears, low nibble
     // first inside each byte, with a different E8M0 scale per row.
     let mut config = tiny_text_config();
@@ -1293,6 +1304,7 @@ fn mxfp4_repack_matches_scalar_dequant() {
 
 #[test]
 fn prefill_is_causal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_text_config();
     let weights = sanitized(&config);
     let model = KimiK3Model::from_weights(&weights, &config).expect("tiny model loads");
@@ -1337,6 +1349,7 @@ fn prefill_is_causal() {
 
 #[test]
 fn model_without_attention_residuals_takes_the_plain_residual_form() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut config = tiny_text_config();
     config.attn_res_block_size = None;
     let weights = sanitized(&config);
@@ -1822,6 +1835,7 @@ fn published_config_parses_and_derives_the_layer_schedule() {
 /// small-norm block are covered, the second being where the eps is live.
 #[test]
 fn kda_qk_norm_is_bit_identical_after_switching_to_normalize_qk() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = KimiK3Config::from_json_str(PUBLISHED_CONFIG).expect("published config parses");
     let text = &config.text_config;
     let head_dim = text.delta_head_dim();

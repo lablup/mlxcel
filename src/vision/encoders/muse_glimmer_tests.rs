@@ -178,6 +178,7 @@ fn assert_vec_close(actual: &[f32], expected: &[f32]) {
 
 #[test]
 fn patch_embedder_loads_exact_default_projection_shape_and_position_add() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = MuseGlimmerVisionConfig::default();
     let root = MUSE_GLIMMER_VISION_TOWER_ROOT;
     let mut weights = WeightMap::new();
@@ -233,6 +234,7 @@ fn tower_records_three_window_one_full_schedule_and_rejects_mutation() {
 
 #[test]
 fn tower_restores_window_order_after_layer_boundary() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_config();
     let weights = tiny_tower_weights(&config);
     let tower = MuseGlimmerVisionTower::from_weights(&weights, &config).unwrap();
@@ -258,6 +260,7 @@ fn tower_restores_window_order_after_layer_boundary() {
 
 #[test]
 fn reduced_tower_forward_is_finite() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = tiny_config();
     let weights = tiny_tower_weights(&config);
     let tower = MuseGlimmerVisionTower::from_weights(&weights, &config).unwrap();

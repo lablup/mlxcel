@@ -392,6 +392,7 @@ fn blend_block(
 
 #[test]
 fn the_shared_expert_is_blended_not_added() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // With a zeroed routed branch, an implementation that ADDS would return
     // `shared` unchanged, while the blend returns `shared * coef[1]`. Choosing
     // logits whose softmax is far from 1 makes the two readings numerically
@@ -423,6 +424,7 @@ fn the_shared_expert_is_blended_not_added() {
 
 #[test]
 fn the_blend_weights_come_from_the_coefficient_head_per_token() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A different coefficient must give a different mix, which pins that the
     // weights are read from `mlp.coefficient` rather than hardcoded.
     let hidden = 4;
@@ -613,6 +615,7 @@ fn filled_weights(args: &ModelArgs) -> WeightMap {
 
 #[test]
 fn a_synthetic_model_builds_and_produces_finite_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = small_args();
     let weights = filled_weights(&args);
     let model = KlearModel::from_weights(&weights, &args).expect("the model builds");
@@ -666,6 +669,7 @@ fn native_batched_decode_matches_three_routed_rows() {
 
 #[test]
 fn the_prefill_is_causal_without_being_handed_a_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Generation calls `forward` with `mask == None` and the model must build
     // its own causal mask. A fully bidirectional prefill is fluent and wrong.
     //
@@ -705,6 +709,7 @@ fn the_prefill_is_causal_without_being_handed_a_mask() {
 
 #[test]
 fn attention_bias_is_plumbed_into_every_projection() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `attention_bias` is false on the published checkpoint, so a real-model run
     // never exercises the bias path; it is checked here instead.
     let mut args = small_args();

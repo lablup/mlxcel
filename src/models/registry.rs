@@ -769,6 +769,7 @@ impl ModelType {
             ModelType::Idefics2 => "idefics2",
             ModelType::MiniCPMOVLM => "minicpmo_vlm",
             ModelType::MiniCPMV46VLM => "minicpmv4_6_vlm",
+            ModelType::MiniCPMV47VLM => "minicpmv4_7_vlm",
             ModelType::MiniCPMOcrVLM => "minicpm_ocr_vlm",
             ModelType::Moondream3VLM => "moondream3_vlm",
             ModelType::Moondream2VLM => "moondream2_vlm",
@@ -1329,9 +1330,11 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Plamo3 => &["plamo3"],
         ModelType::GraniteMoeHybrid => &["granitemoehybrid"],
         ModelType::NemotronH => &["nemotron_h"],
-        ModelType::NemotronHNanoOmniVLM => {
-            &["nemotron_h_nano_omni", "nemotronh_nano_omni_reasoning_v3"]
-        }
+        ModelType::NemotronHNanoOmniVLM => &[
+            "nemotron_h_nano_omni",
+            "nemotronh_nano_omni_reasoning_v3",
+            "nemotron_h_omni",
+        ],
         ModelType::NemotronNAS => &["nemotron-nas"],
         ModelType::Rwkv7 => &["rwkv7"],
         ModelType::Z1t => &["z1t"],
@@ -1372,6 +1375,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Idefics2 => &["idefics2"],
         ModelType::MiniCPMOVLM => &["minicpmo"],
         ModelType::MiniCPMV46VLM => &["minicpmv4_6"],
+        ModelType::MiniCPMV47VLM => &["minicpmv4_7"],
         ModelType::MiniCPMOcrVLM => &["minicpm_ocr"],
         ModelType::Moondream3VLM => &["moondream3"],
         ModelType::Moondream2VLM => &["moondream2", "moondream1"],

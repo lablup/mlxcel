@@ -203,6 +203,7 @@ fn raw_checkpoint_keys_sanitize_onto_the_module_layout() {
 
 #[test]
 fn padded_streams_match_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let refs = refs();
     let model = tiny_model();
     // 15 image and 5 caption tokens: both streams are padded to 32.
@@ -218,6 +219,7 @@ fn padded_streams_match_upstream() {
 
 #[test]
 fn a_shared_caption_broadcasts_over_the_batch() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let refs = refs();
     let model = tiny_model();
     let x = det("latents_b2", &[2, 4, 1, 4, 4], 1.0, 0.0);

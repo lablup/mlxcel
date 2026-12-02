@@ -233,6 +233,7 @@ fn mirrored_rope_ref(x: &[f32], pos: f32, base: f32) -> Vec<f32> {
 
 #[test]
 fn negative_freq_rope_rotates_backwards() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // One pair (head_dim 2) at position 1, base 10000: f_0 = 1, angle = 1 rad.
     let (q0, q1) = (0.7f32, -0.4f32);
     let x = mlxcel_core::from_slice_f32(&[q0, q1], &[1, 1, 1, 2]);
@@ -250,6 +251,7 @@ fn negative_freq_rope_rotates_backwards() {
 
 #[test]
 fn qk_norm_runs_after_rope() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let head_dim = 8;
     let attn = tiny_attention(head_dim, 10000.0);
     let qv = lcg(head_dim, 11, 2.0);
@@ -277,6 +279,7 @@ fn qk_norm_runs_after_rope() {
 
 #[test]
 fn softcap_bounds_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let vals: Vec<f32> = lcg(64, 5, 1000.0);
     let x = mlxcel_core::from_slice_f32(&vals, &[1, 1, 64]);
     let capped = to_vec(&apply_softcap(mlxcel_core::copy(&x), Some(15.0)));
@@ -356,6 +359,7 @@ fn prefill(model: &NanoChatModel, ids: &[i32]) -> Vec<f32> {
 
 #[test]
 fn tiny_model_prefill_is_causal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let long: Vec<i32> = (0..96).map(|i| (i * 7 + 3) % 32).collect();
     let vocab = 32;
@@ -370,6 +374,7 @@ fn tiny_model_prefill_is_causal() {
 
 #[test]
 fn tiny_model_decode_matches_prefill_and_last_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let ids: Vec<i32> = (0..10).map(|i| (i * 5 + 1) % 32).collect();
     let full = prefill(&model, &ids);
@@ -421,6 +426,7 @@ fn tiny_model_decode_matches_prefill_and_last_logits() {
 
 #[test]
 fn transformers_layout_loads_and_matches() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_args();
     let mlx = tiny_weights(&args);
     let keys: Vec<String> = mlx.keys().cloned().collect();

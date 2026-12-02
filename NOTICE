@@ -865,3 +865,12 @@ The text and image encoders in src/models/mistral_contrastive.rs and the
 corresponding image preprocessing in src/vision/dense/preprocess.rs derive
 from Mistral AI's Apache-2.0 Mistral Multimodal Embed reference via mlx-vlm
 (https://github.com/Neywa-Labs/mlx-vlm, MIT project license).
+
+MiniCPM-V 4.7
+-------------
+
+The MiniCPM-V 4.7 canvas position implementation in
+src/vision/minicpmv4_7_rope.rs derives from the upstream CanvasRoPE
+implementation via mlx-vlm (https://github.com/Blaizzy/mlx-vlm, commit
+e928101a, MIT project license), Copyright 2026 OpenBMB and the HuggingFace
+Inc. team, licensed under the Apache License, Version 2.0.

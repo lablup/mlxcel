@@ -292,6 +292,7 @@ mod tests {
 
     #[test]
     fn process_packs_padded_tiles_and_masks() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let p = processor();
         let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(560, 560));
         let out = p.process(std::slice::from_ref(&img));

@@ -198,6 +198,7 @@ fn mlp_width_resolution_accepts_both_spellings() {
 
 #[test]
 fn banded_bias_matches_reference_formula() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (batch, length, heads, d_rel, source, extent, window) = (1, 5, 2, 3, 9, 6, 4);
     let r_data: Vec<f32> = (0..batch * length * heads * d_rel)
         .map(|i| (i as f32 - 7.0) / 13.0)
@@ -234,6 +235,7 @@ fn banded_bias_matches_reference_formula() {
 
 #[test]
 fn log_scaling_tau_is_identity_below_floor() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tau = log_scaling_tau(9, 0, 8.0, 0.1);
     let values = f32_values(&tau);
     assert!(values[..8].iter().all(|value| (*value - 1.0).abs() < 1e-6));
@@ -242,6 +244,7 @@ fn log_scaling_tau_is_identity_below_floor() {
 
 #[test]
 fn sconv_prefill_continuation_matches_one_shot_and_state() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = WeightMap::new();
     let weight =
         mlxcel_core::from_slice_f32(&[0.1, 0.2, -0.3, 0.4, -0.2, 0.5, 0.25, -0.1], &[2, 4, 1]);
@@ -276,6 +279,7 @@ fn sconv_prefill_continuation_matches_one_shot_and_state() {
 
 #[test]
 fn router_normalizes_selected_and_shared_raw_logits_together() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let raw_logits = [0.1_f32, 0.2, 2.0, -1.0, 0.3, -0.4];
     let logits = mlxcel_core::from_slice_f32(&raw_logits, &[1, 6]);
     let correction = mlxcel_core::from_slice_f32(&[5.0, 0.0, 0.0, 0.0], &[4]);
@@ -361,6 +365,7 @@ fn sanitize_original_layout_maps_audio_and_drops_visual_tower() {
 
 #[test]
 fn sanitize_native_nvfp4_preserves_packing_and_expert_scales() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = WeightMap::new();
     weights.insert(
         "model.llm.layers.0.mlp.experts.w13_weight".into(),

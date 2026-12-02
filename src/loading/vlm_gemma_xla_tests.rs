@@ -1117,6 +1117,7 @@ pub mod reference_boundary {
     #[test]
     #[ignore = "requires pinned Gemma3 checkpoint, image, MLX CUDA, and IREE local-task"]
     fn pinned_gemma3_eager_mlx_matches_iree_prepared_boundary() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model = PathBuf::from(
             std::env::var("MLXCEL_GEMMA3_FIXTURE")
                 .expect("MLXCEL_GEMMA3_FIXTURE must name the pinned checkpoint"),

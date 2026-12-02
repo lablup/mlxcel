@@ -310,6 +310,10 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_TEST_GLM_MTP_STEPS",
         "MLXCEL_TEST_GLM_MTP_TARGET",
     )),
+    ("test-only: base-checkpoint directory of the Qwen 3.5 bundled-MTP "
+     "real-checkpoint gate in drafter/qwen3_5_mtp/tests.rs", (
+        "MLXCEL_TEST_QWEN35_MTP_BASE",
+    )),
     ("test-only: checkpoint directory of the FLUX.2 real-checkpoint parity "
      "tests in imagegen/flux2/parity_tests.rs", (
         "MLXCEL_TEST_FLUX2_DIR",
@@ -412,6 +416,8 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_GEMMA3_MODEL",
         "MLXCEL_LLAMA3_MODEL",
         "MLXCEL_QWEN3_MODEL",
+        "MLXCEL_STEP_INPUTS_MODEL",
+        "MLXCEL_STEP_INPUTS_FP8",
         "MLXCEL_TEST_GRANITE_DOCLING_TOKENIZER",
         "MLXCEL_TEST_GRANITE_VISION_DIR",
         "MLXCEL_TEST_INDIC_LAYOUT_DIR",

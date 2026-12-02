@@ -798,6 +798,7 @@ fn read_first_i32(arr: &MlxArray) -> i32 {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn forward_batched_with_seq_ids_dispatch_routes_each_row_to_its_seq_id() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = StubTextModel::new();
 
     // input_ids is [B, T] = [2, 1] with row 0 = 100, row 1 = 200 so the
@@ -852,6 +853,7 @@ fn forward_batched_with_seq_ids_dispatch_routes_each_row_to_its_seq_id() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn forward_batched_with_seq_ids_dispatch_single_row_uses_forward_with_sequence_id() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = StubTextModel::new();
     let input_ids = mlxcel_core::from_slice_i32(&[42], &[1, 1]);
     let mut row_caches: Vec<KVCache> = Vec::new();
@@ -879,6 +881,7 @@ fn forward_batched_with_seq_ids_dispatch_single_row_uses_forward_with_sequence_i
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn forward_batched_with_seq_ids_dispatch_no_seq_ids_falls_through_to_batched() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = StubTextModel::new();
     let input_ids = mlxcel_core::from_slice_i32(&[7, 8], &[2, 1]);
     let mut row0_caches: Vec<KVCache> = Vec::new();

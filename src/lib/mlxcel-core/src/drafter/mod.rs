@@ -550,6 +550,21 @@ pub enum DrafterError {
          conversion that keeps the mtp.* tensors"
     )]
     NoEmbeddedMtpHead { path: String },
+
+    /// The checkpoint passed as the drafter declares a bundled MTP head in
+    /// its config, but mlxcel has no built-in drafter runtime for that
+    /// family (issue #2400). [`load_drafter`] returns this by name instead
+    /// of falling into the Gemma 4 assistant loader, whose weight-inventory
+    /// error would blame the wrong family. `hint` carries the family's
+    /// remedy.
+    #[error(
+        "the {model_type} checkpoint carries a bundled MTP head, but mlxcel has no MTP \
+         drafter runtime for that family: {hint}"
+    )]
+    NoBundledDrafterRuntime {
+        model_type: String,
+        hint: &'static str,
+    },
 }
 
 /// Subset of the drafter's `config.json` that [`resolve_drafter_kind`] and
@@ -619,6 +634,89 @@ pub fn strip_qwen4_exp_mtp_prefix(name: &str) -> Option<&str> {
 pub fn has_qwen4_exp_mtp_tensors(path: &Path) -> Result<bool, DrafterError> {
     crate::weights::dir_has_tensor_name(path, is_qwen4_exp_mtp_tensor_name)
         .map_err(|reason| DrafterError::WeightLoad { reason })
+}
+
+/// `model_type` values of the dense Qwen 3.5 / 3.6 / 3.8 base checkpoints
+/// that can carry their MTP head inline (issue #2400). `qwen3_5` is the
+/// multimodal export, whose text geometry (and `mtp_num_hidden_layers`) sits
+/// under `text_config`; `qwen3_5_text` is the text-only export, whose root
+/// config *is* the text config (issue scope extension, Neywa-Labs/mlx-vlm#2677).
+pub const QWEN35_BASE_MODEL_TYPES: [&str; 2] = ["qwen3_5", "qwen3_5_text"];
+
+/// `model_type` values of the MoE Qwen 3.5 base checkpoints. They declare a
+/// bundled MTP head but the dense-only drafter cannot execute it, so
+/// [`load_drafter`] refuses them by name.
+pub const QWEN35_MOE_BASE_MODEL_TYPES: [&str; 2] = ["qwen3_5_moe", "qwen3_5_moe_text"];
+
+/// Prefix of a bundled MTP head tensor in a raw Hugging Face base checkpoint
+/// (`mtp.fc.weight`, `mtp.layers.0.*`). The three published Qwen 3.5 / 3.6 /
+/// 3.8 base layouts store the head at the root under this prefix.
+pub const NATIVE_MTP_TENSOR_PREFIX: &str = "mtp.";
+
+/// Whether `name` is a tensor of a base checkpoint's bundled MTP head.
+///
+/// Used by: [`has_native_mtp_tensors`], `Qwen35MtpDraftModel::from_base_checkpoint`
+/// (the index-filtered load).
+pub fn is_native_mtp_tensor_name(name: &str) -> bool {
+    name.starts_with(NATIVE_MTP_TENSOR_PREFIX)
+}
+
+/// Whether the checkpoint at `path` stores any `mtp.*` tensor. Reads the
+/// index and the safetensors headers only; with an index, only the shards it
+/// maps head tensors to are opened.
+fn has_native_mtp_tensors(path: &Path) -> Result<bool, DrafterError> {
+    crate::weights::dir_has_tensor_name(path, is_native_mtp_tensor_name)
+        .map_err(|reason| DrafterError::WeightLoad { reason })
+}
+
+/// Whether `path/config.json` (root, or its `text_config`) declares an MTP
+/// head depth. Reads `mtp_num_hidden_layers` (Qwen 3.5 / 3.6 / 3.8,
+/// GLM-4.7-Flash) and `num_nextn_predict_layers` (DeepSeek-V3 style). The
+/// file is read leniently: a missing or malformed config answers `false`,
+/// matching [`resolve_drafter_kind`]'s fallback policy.
+fn config_declares_mtp_layers(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path.join("config.json")) else {
+        return false;
+    };
+    let Ok(config) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let scope_declares = |scope: &serde_json::Value| {
+        ["mtp_num_hidden_layers", "num_nextn_predict_layers"]
+            .iter()
+            .any(|key| {
+                scope
+                    .get(*key)
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|layers| layers > 0)
+            })
+    };
+    scope_declares(&config) || config.get("text_config").is_some_and(scope_declares)
+}
+
+/// The named refusal for a base checkpoint whose bundled MTP head has no
+/// built-in drafter runtime (issue #2400). `glm4_moe_lite` has a splitter
+/// (`mlxcel split-mtp`); the MoE Qwen families have neither a split head nor
+/// a dense drafter that could run one.
+fn no_bundled_drafter_runtime(model_type: &str) -> DrafterError {
+    let hint = match model_type {
+        "glm4_moe_lite" => {
+            "split the head out with `mlxcel split-mtp` and pass the resulting \
+             glm4_moe_lite_mtp directory as --draft-model"
+        }
+        "qwen3_5_moe" | "qwen3_5_moe_text" => {
+            "the MTP drafter implements only the dense decoder layer; serve this model \
+             without --draft-model"
+        }
+        _ => {
+            "serve the target without --draft-model, or pass a split drafter directory \
+              built for this family"
+        }
+    };
+    DrafterError::NoBundledDrafterRuntime {
+        model_type: model_type.to_string(),
+        hint,
+    }
 }
 
 fn read_drafter_config_peek(model_path: &Path) -> Option<DrafterConfigPeek> {
@@ -837,6 +935,32 @@ pub fn resolve_drafter_kind(
                 path: model_path.display().to_string(),
             });
         }
+    }
+
+    // Generic bundled-MTP detection (issue #2400). It sits after every
+    // model-specific arm above (Gemma 4 assistant via the kind map, Inkling,
+    // Inkling 2 DSpark, qwen4_exp) and only runs when the kind map has no
+    // entry, so a family that carries its own bundled drafter is never
+    // captured here. Issue #3262's DeepSeek-V4.1 DSpark arm must likewise be
+    // added above this block (and, if it can fall through, to the exclusion
+    // below). `qwen4_exp` is excluded explicitly because its dedicated arm
+    // intentionally keeps the pre-#2917 resolution for a head-less
+    // conversion. A base checkpoint is a native MTP source when its config
+    // declares an MTP depth (root or `text_config`) or when it stores
+    // `mtp.*` tensors; a split drafter directory already maps through
+    // `drafter_kind_by_model_type` and is skipped by `expected.is_none()`.
+    if kind.is_none()
+        && expected.is_none()
+        && model_type.as_deref() != Some(QWEN4_EXP_MODEL_TYPE)
+        && (config_declares_mtp_layers(model_path) || has_native_mtp_tensors(model_path)?)
+    {
+        tracing::info!(
+            drafter = %model_path.display(),
+            model_type = ?model_type,
+            resolved = %DrafterKind::Mtp,
+            "Auto-detected a base checkpoint's bundled MTP head from its config or mtp.* tensors"
+        );
+        return Ok(DrafterKind::Mtp);
     }
 
     match (kind, expected) {
@@ -1680,6 +1804,20 @@ pub fn load_drafter(path: &Path, kind: Option<DrafterKind>) -> Result<LoadedDraf
                     let model = qwen3_5_mtp::Qwen35MtpDraftModel::from_path(path)?;
                     Ok((Box::new(model), resolved))
                 }
+                // A dense Qwen 3.5 / 3.6 / 3.8 base checkpoint passed as its
+                // own drafter (issue #2400): build the head from the inline
+                // `mtp.*` tensors. `qwen3_5_text` is the text-only export
+                // whose root config is the text config.
+                Some(mt) if QWEN35_BASE_MODEL_TYPES.contains(&mt) => {
+                    let model = qwen3_5_mtp::Qwen35MtpDraftModel::from_base_checkpoint(path)?;
+                    Ok((Box::new(model), resolved))
+                }
+                // The MoE base checkpoints declare a bundled head, but the
+                // drafter is dense-only. Refuse by name rather than falling
+                // into the Gemma 4 assistant loader below.
+                Some(mt) if QWEN35_MOE_BASE_MODEL_TYPES.contains(&mt) => {
+                    Err(no_bundled_drafter_runtime(mt))
+                }
                 // Built in the binary crate (it reuses the glm4_moe_lite
                 // decoder block). Refuse by name rather than letting the
                 // directory fall into the Gemma 4 assistant loader below,
@@ -1698,6 +1836,17 @@ pub fn load_drafter(path: &Path, kind: Option<DrafterKind>) -> Result<LoadedDraf
                     model_type: QWEN4_EXP_MODEL_TYPE.to_string(),
                 }),
                 _ => {
+                    // A base checkpoint with a declared bundled head but no
+                    // built-in runtime (`deepseek_v3`, `glm4_moe_lite`, …,
+                    // issue #2400) must not reach the Gemma 4 assistant
+                    // loader: its weight-inventory error would blame the
+                    // wrong family. Hand-rolled Gemma fixtures declare no MTP
+                    // depth and keep the fallback.
+                    if config_declares_mtp_layers(path) {
+                        return Err(no_bundled_drafter_runtime(
+                            model_type.as_deref().unwrap_or("unknown"),
+                        ));
+                    }
                     let model = gemma4_assistant::Gemma4AssistantDraftModel::from_path(path)?;
                     Ok((Box::new(model), resolved))
                 }
@@ -1961,6 +2110,25 @@ mod tests {
         assert!(err.to_string().contains("qwen4_exp_mtp"), "{err}");
     }
 
+    /// The generic bundled-MTP rule must not capture the `qwen4_exp` target:
+    /// its dedicated arm deliberately keeps the old DFlash-default
+    /// resolution when the checkpoint's text config declares an MTP depth but
+    /// the conversion dropped the head tensors (#2917).
+    #[test]
+    fn qwen4_exp_config_declaring_mtp_depth_without_tensors_keeps_the_old_resolution() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type": "qwen4_exp", "text_config": {"mtp_num_hidden_layers": 1}}"#,
+        )
+        .unwrap();
+        write_one_tensor(
+            &dir.path().join("model.safetensors"),
+            "language_model.model.embed_tokens.weight",
+        );
+        assert_eq!(resolve(dir.path(), None).unwrap(), DEFAULT_DRAFTER_KIND);
+    }
+
     #[test]
     fn qwen4_exp_head_probe_names_a_missing_indexed_shard() {
         // The index maps the head to a shard that is not on disk: the probe
@@ -2008,6 +2176,126 @@ mod tests {
         write_drafter_config(&dir, Some("glm4_moe_lite_mtp"));
         let resolved = resolve(dir.path(), None).unwrap();
         assert_eq!(resolved, DrafterKind::Mtp);
+    }
+
+    // ----- Bundled MTP detection from a base checkpoint (issue #2400) ------
+
+    #[test]
+    fn qwen35_base_config_with_mtp_layers_resolves_to_mtp() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text", "mtp_num_hidden_layers": 1}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve(dir.path(), None).unwrap(), DrafterKind::Mtp);
+    }
+
+    #[test]
+    fn deepseek_v3_config_with_num_nextn_predict_layers_resolves_to_mtp() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type": "deepseek_v3", "num_nextn_predict_layers": 1}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve(dir.path(), None).unwrap(), DrafterKind::Mtp);
+    }
+
+    #[test]
+    fn qwen35_text_root_config_with_mtp_layers_resolves_to_mtp() {
+        let dir = tempdir().unwrap();
+        // The text-only export has no nested text_config: the root is the
+        // text config (Neywa-Labs/mlx-vlm#2677).
+        fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type": "qwen3_5_text", "mtp_num_hidden_layers": 1}"#,
+        )
+        .unwrap();
+        write_one_tensor(&dir.path().join("model.safetensors"), "mtp.fc.weight");
+        assert_eq!(resolve(dir.path(), None).unwrap(), DrafterKind::Mtp);
+    }
+
+    #[test]
+    fn bundled_mtp_tensor_presence_alone_resolves_to_mtp() {
+        // A native checkpoint that does not declare the depth in its config
+        // is still detected from the mtp.* tensors.
+        let dir = tempdir().unwrap();
+        write_drafter_config(&dir, Some("qwen3_5_text"));
+        write_one_tensor(&dir.path().join("model.safetensors"), "mtp.fc.weight");
+        assert_eq!(resolve(dir.path(), None).unwrap(), DrafterKind::Mtp);
+    }
+
+    #[test]
+    fn plain_dflash_dir_still_resolves_to_dflash() {
+        // No MTP depth in the config and no mtp.* tensors: the DFlash default
+        // is untouched by the generic rule.
+        let dir = tempdir().unwrap();
+        write_drafter_config(&dir, None);
+        write_one_tensor(
+            &dir.path().join("model.safetensors"),
+            "layers.0.self_attn.q_proj.weight",
+        );
+        assert_eq!(resolve(dir.path(), None).unwrap(), DEFAULT_DRAFTER_KIND);
+    }
+
+    #[test]
+    fn load_refuses_deepseek_v3_bundled_head_by_name() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type": "deepseek_v3", "num_nextn_predict_layers": 1}"#,
+        )
+        .unwrap();
+        let err = load(dir.path(), None).expect_err("must refuse");
+        assert!(
+            matches!(
+                err,
+                DrafterError::NoBundledDrafterRuntime { ref model_type, .. }
+                    if model_type == "deepseek_v3"
+            ),
+            "unexpected error: {err}"
+        );
+        assert!(!err.to_string().contains("gemma"), "{err}");
+    }
+
+    #[test]
+    fn load_refuses_qwen35_moe_text_bundled_head_by_name() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type": "qwen3_5_moe_text", "mtp_num_hidden_layers": 1}"#,
+        )
+        .unwrap();
+        let err = load(dir.path(), None).expect_err("must refuse");
+        assert!(
+            matches!(
+                err,
+                DrafterError::NoBundledDrafterRuntime { ref model_type, .. }
+                    if model_type == "qwen3_5_moe_text"
+            ),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn load_refuses_glm4_moe_lite_target_with_the_split_mtp_hint() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type": "glm4_moe_lite", "num_nextn_predict_layers": 1}"#,
+        )
+        .unwrap();
+        let err = load(dir.path(), None).expect_err("must refuse");
+        assert!(
+            matches!(
+                err,
+                DrafterError::NoBundledDrafterRuntime { ref model_type, .. }
+                    if model_type == "glm4_moe_lite"
+            ),
+            "unexpected error: {err}"
+        );
+        assert!(err.to_string().contains("split-mtp"), "{err}");
     }
 
     #[test]

@@ -28,7 +28,9 @@
 //! it builds those two itself and delegates everything else to core
 //! unchanged, except the Qwen 3.5 MTP head (`qwen3_5_mtp`), which core loads
 //! and this wrapper finishes by installing the YaRN table its config's
-//! `rope_parameters` declares (issue #3479). The table builder lives in this
+//! `rope_parameters` declares (issue #3479), and a dense Qwen 3.5 base
+//! checkpoint passed as its own drafter (issue #2400), which needs the same
+//! finishing. The table builder lives in this
 //! crate ([`crate::models::qwen3_5::qwen35_yarn`]), so core cannot do it.
 
 use std::path::Path;
@@ -36,7 +38,8 @@ use std::path::Path;
 use mlxcel_core::drafter::qwen3_5_mtp::{Qwen35MtpDraftModel, Qwen35MtpTextConfig};
 use mlxcel_core::drafter::{
     DrafterError, DrafterKind, GLM4_MOE_LITE_MTP_MODEL_TYPE, LoadedDrafter, QWEN4_EXP_MODEL_TYPE,
-    QWEN4_EXP_MTP_MODEL_TYPE, QWEN35_MTP_MODEL_TYPE, peek_drafter_model_type, resolve_drafter_kind,
+    QWEN4_EXP_MTP_MODEL_TYPE, QWEN35_BASE_MODEL_TYPES, QWEN35_MTP_MODEL_TYPE,
+    peek_drafter_model_type, resolve_drafter_kind,
 };
 
 use crate::models::glm4_moe_lite_mtp_drafter::Glm4MoeLiteMtpDraftModel;
@@ -73,6 +76,15 @@ pub fn load_drafter(path: &Path, kind: Option<DrafterKind>) -> Result<LoadedDraf
                 let model = load_qwen35_mtp(path)?;
                 return Ok((Box::new(model), resolved));
             }
+            // A dense Qwen 3.5 / 3.6 / 3.8 base checkpoint passed as its own
+            // drafter (issue #2400). The YaRN table, when the base config
+            // declares one, is installed here for the same reason as the
+            // split path.
+            Some(mt) if QWEN35_BASE_MODEL_TYPES.contains(&mt) => {
+                let model =
+                    install_qwen35_mtp_yarn(Qwen35MtpDraftModel::from_base_checkpoint(path)?)?;
+                return Ok((Box::new(model), resolved));
+            }
             _ => {}
         }
     }
@@ -83,7 +95,15 @@ pub fn load_drafter(path: &Path, kind: Option<DrafterKind>) -> Result<LoadedDraf
 /// its `rope_parameters` declares, the table the target builds from the same
 /// block (issue #3479). Without YaRN the drafter keeps plain `rope_theta`.
 pub(crate) fn load_qwen35_mtp(path: &Path) -> Result<Qwen35MtpDraftModel, DrafterError> {
-    let mut model = Qwen35MtpDraftModel::from_path(path)?;
+    install_qwen35_mtp_yarn(Qwen35MtpDraftModel::from_path(path)?)
+}
+
+/// Install the YaRN rotation a Qwen 3.5 MTP drafter's `rope_parameters`
+/// declares (issue #3479), for both load paths: a split `qwen3_5_mtp`
+/// directory and a base checkpoint's bundled head (#2400).
+fn install_qwen35_mtp_yarn(
+    mut model: Qwen35MtpDraftModel,
+) -> Result<Qwen35MtpDraftModel, DrafterError> {
     if let Some(yarn) = qwen35_mtp_yarn(model.config().text_config())? {
         model.set_yarn_rope(&yarn.freqs, yarn.attention_factor);
     }

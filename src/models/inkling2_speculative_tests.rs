@@ -77,6 +77,7 @@ fn greedy_reference(model: &Inkling2Model, prompt: &[i32], n: usize) -> Vec<i32>
 
 #[test]
 fn captures_follow_the_request_and_end_at_the_final_norm() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = model(3, false);
     assert_eq!(model.dspark_target_shape().visit_count, VISITS);
     let mut caches = model.make_speculative_caches();
@@ -111,6 +112,7 @@ fn captures_follow_the_request_and_end_at_the_final_norm() {
 
 #[test]
 fn suppressed_ids_never_win_a_verify_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = model(3, false);
     let mut caches = model.make_speculative_caches();
     let plain = model.forward_speculative(
@@ -139,6 +141,7 @@ fn suppressed_ids_never_win_a_verify_row() {
 
 #[test]
 fn a_rolled_back_block_continues_like_the_accepted_prefix() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = model(3, false);
     let none = TokenBiasMap::new();
     let block = [5, 11, 6, 20];
@@ -326,6 +329,7 @@ impl Drafter for ScheduledDrafter {
 
 #[test]
 fn emitted_tokens_equal_the_verify_argmax_of_every_round() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = model(3, false);
     let n = 30;
     let prompt = prompt();

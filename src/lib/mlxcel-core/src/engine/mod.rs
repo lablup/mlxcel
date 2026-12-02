@@ -47,6 +47,7 @@ mod direct;
 mod direct_decode;
 mod direct_decode_rows;
 mod lookahead;
+mod padding;
 mod prefill;
 pub mod rows;
 mod speculative;
@@ -281,6 +282,21 @@ impl<M: LanguageModel> Engine<M> {
         batch: &StepBatch<'_>,
         rows: &mut [StepRow<'_, H>],
     ) -> Result<StepOutput, EngineError> {
+        self.step_padded(batch, rows, &[])
+    }
+
+    /// [`Engine::step`] with the forward padded by `pad_ids` (issue #3667):
+    /// the pad rows run through the model after the batch's rows and their
+    /// logits are dropped, so `rows`, the sampling and every offset are the
+    /// unpadded step's. See [`padding`] for what a pad row is.
+    ///
+    /// Used by: `BatchScheduler::run_engine_step`
+    pub fn step_padded<H: StepRowHooks>(
+        &mut self,
+        batch: &StepBatch<'_>,
+        rows: &mut [StepRow<'_, H>],
+        pad_ids: &[SequenceId],
+    ) -> Result<StepOutput, EngineError> {
         // Checked before the forward: a mismatch would append KV to rows the
         // sampler never finishes or advances.
         if rows.len() != batch.seq_ids.len() {
@@ -290,7 +306,7 @@ impl<M: LanguageModel> Engine<M> {
                 batch.seq_ids.len()
             )));
         }
-        let logits = self.forward(batch)?;
+        let logits = self.forward_padded(batch, pad_ids)?;
         let outcomes = sample_and_finish(&logits, rows);
         self.advance_continuing(&outcomes);
         Ok(StepOutput { rows: outcomes })
@@ -315,7 +331,25 @@ impl<M: LanguageModel> Engine<M> {
         params: &FusedSampleParams,
         biases: &[&TokenBiasMap],
     ) -> Result<UniquePtr<MlxArray>, EngineError> {
-        let logits = self.speculative_forward(batch)?;
+        self.submit_padded(batch, params, biases, &[])
+    }
+
+    /// [`Engine::submit`] with the forward padded by `pad_ids` (issue
+    /// #3667). The draw runs over the batch's rows only, so the returned
+    /// tokens are `[B]` as without padding.
+    ///
+    /// Used by: `BatchScheduler::prime_lookahead_with_input`
+    pub fn submit_padded(
+        &mut self,
+        batch: &StepBatch<'_>,
+        params: &FusedSampleParams,
+        biases: &[&TokenBiasMap],
+        pad_ids: &[SequenceId],
+    ) -> Result<UniquePtr<MlxArray>, EngineError> {
+        let logits = {
+            let _speculative = DecodeLookaheadAppendScope::enter();
+            self.forward_padded(batch, pad_ids)?
+        };
         // Graph construction spends a thread-local RNG key before scheduling.
         // Retain it for a failed fused submit without adding another async_eval.
         // The snapshot never leaves this synchronous call or its owning thread.

@@ -46,6 +46,7 @@ fn env_path(name: &str) -> Result<PathBuf> {
 #[test]
 #[ignore = "requires authenticated checkpoint/input assets and an exclusive GPU slot"]
 fn sam3d_objects_rgba_stage_capture() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let path = env_path("MLXCEL_SAM3D_OBJECTS_MODEL")?;
     let input = env_path("MLXCEL_SAM3D_OBJECTS_INPUT_DIR")?.join("object-rgba.png");
     let output = env_path("MLXCEL_SAM3D_OBJECTS_DIAGNOSTIC_DIR")?;

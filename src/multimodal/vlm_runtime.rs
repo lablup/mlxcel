@@ -1641,6 +1641,7 @@ where
             *prompt_tokens = prepared.tokens;
 
             let input_ids_arr = prompt_ids_array(prompt_tokens);
+            minicpmv46.prepare_canvas(prompt_tokens, &processed_images)?;
             let embeddings = minicpmv46.get_input_embeddings(
                 &input_ids_arr,
                 &processed_images,

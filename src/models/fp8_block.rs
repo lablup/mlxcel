@@ -57,10 +57,16 @@
 //!
 //! Compressed-tensors `float-quantized` FP8 checkpoints (llm-compressor's
 //! `FP8-dynamic` releases) are a second, disjoint layout: E4M3 bytes in
-//! `<name>.weight` with a per-channel or per-block `<name>.weight_scale` and no
-//! `.weight_scale_2`. They live in [`crate::models::fp8_ct`], and
+//! `<name>.weight` with a per-channel, per-block or per-tensor
+//! `<name>.weight_scale` and no `.weight_scale_2`. They live in
+//! [`crate::models::fp8_ct`], and
 //! [`crate::models::fp8_checkpoint::fp8_checkpoint_quantization`] selects
 //! whichever route a config declares.
+//!
+//! A ModelOpt `MIXED_PRECISION` export's FP8 layers are a third spelling of the
+//! per-tensor layout (one f32 scalar per tensor), reconstructed by
+//! [`crate::models::modelopt_mixed_precision`] through the same decoder and
+//! target.
 //!
 //! This module deliberately lives outside `sanitize.rs`: that file is already
 //! 3k lines, and the FP8 path is a self-contained pre-pass with its own tests.
@@ -256,6 +262,38 @@ pub(crate) fn merge_quantization_block(
     Ok(true)
 }
 
+/// Whether the running backend can execute the `mxfp8` layout every FP8 route
+/// requantizes to, read from the one capability table (issue #1806).
+///
+/// A backend with native `mxfp8` kernels needs nothing more. One that reports a
+/// conversion (`ConvertTo`) or no support (`Unsupported`) cannot run the
+/// converted weights, so the load fails by name instead of aborting at the
+/// first forward pass. No backend reports either today; the check exists so a
+/// future backend follows the table rather than a build feature.
+///
+/// Used by: [`requantize_block_fp8_weights`],
+/// [`crate::models::fp8_ct::requantize_compressed_tensors_fp8_weights`], and
+/// the ModelOpt mixed-precision FP8 pass
+/// ([`crate::models::modelopt_mixed_precision`])
+pub(crate) fn require_native_mxfp8(what: &str) -> Result<(), String> {
+    use mlxcel_core::hardware::{QuantMode, QuantModeSupport, quant_mode_support};
+    let backend = mlxcel_core::hardware::gpu_backend_kind();
+    match quant_mode_support(QuantMode::Mxfp8) {
+        QuantModeSupport::Native => Ok(()),
+        QuantModeSupport::ConvertTo(target) => Err(format!(
+            "{what} cannot be loaded on the {} backend: it has no native mxfp8 kernel, and the \
+             capability table names a conversion to {target} that mlxcel does not implement for \
+             FP8 checkpoints",
+            backend.display_name()
+        )),
+        QuantModeSupport::Unsupported => Err(format!(
+            "{what} cannot be loaded on the {} backend: mxfp8 is not supported there and cannot \
+             be converted at load. Run it on Metal or CUDA",
+            backend.display_name()
+        )),
+    }
+}
+
 /// Whether `weights` carries at least one FP8 block-scale sidecar.
 ///
 /// Cheap enough to gate the pre-pass on: a detected `quantization_config` says
@@ -433,6 +471,9 @@ pub fn requantize_block_fp8_weights(
     }
     // Deterministic order so a failure reports the same tensor on every run.
     scale_keys.sort();
+    // The target layout is mxfp8; the capability table decides whether the
+    // running backend can execute it (issue #1806).
+    require_native_mxfp8("vendor block FP8")?;
 
     let started = std::time::Instant::now();
     let total = scale_keys.len();

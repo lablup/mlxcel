@@ -39,6 +39,7 @@ fn tracking_mask_budget_accounts_for_fixed_tracker_canvas() {
 
 #[test]
 fn float_mask_downsampling_matches_pillow_mode_f_bilinear() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let values: Vec<f32> = (0..7)
         .flat_map(|_| [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0])
         .collect();

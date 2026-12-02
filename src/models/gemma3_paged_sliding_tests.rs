@@ -89,6 +89,7 @@ fn an_fp16_sequence_is_allocated_on_paged_blocks() {
 
 #[test]
 fn paged_storage_decodes_like_the_ring_past_the_window() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (paged, ring) = (paged(), ring());
     let seq = SequenceId::from_raw(SEQ_BASE + 1);
     paged.prepare_sequence_state(seq);
@@ -113,6 +114,7 @@ fn paged_storage_decodes_like_the_ring_past_the_window() {
 
 #[test]
 fn live_sliding_blocks_stay_within_the_window_bound() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = paged();
     let seq = SequenceId::from_raw(SEQ_BASE + 2);
     model.prepare_sequence_state(seq);
@@ -138,6 +140,7 @@ fn live_sliding_blocks_stay_within_the_window_bound() {
 
 #[test]
 fn a_batched_paged_decode_matches_each_row_alone() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (batched, single) = (paged(), paged());
     let seqs = [
         SequenceId::from_raw(SEQ_BASE + 10),

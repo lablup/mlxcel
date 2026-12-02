@@ -312,6 +312,7 @@ fn assert_lookahead_matches_force_sync(backend: DecodeStorageBackend, scenario: 
 
 #[test]
 fn single_sequence_lookahead_matches_force_sync_past_the_window() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // `--parallel 1`-shaped: no paged override, the sequence is allocated
     // `ModelOwned`. The late admission tears a wrapped pipeline down by one
     // position; each finish tears it down by two.
@@ -327,6 +328,7 @@ fn single_sequence_lookahead_matches_force_sync_past_the_window() {
 
 #[test]
 fn batched_lookahead_matches_force_sync_past_the_window() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Default server shape (paged override, shadow accounting) with up to
     // four concurrent sequences on the batched decode forward.
     assert_lookahead_matches_force_sync(

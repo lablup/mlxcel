@@ -13,11 +13,11 @@ fn put(w: &mut WeightMap, key: &str, values: &[f32], dims: &[i32], dtype: i32) {
 #[test]
 #[allow(clippy::excessive_precision)] // Preserve the authenticated oracle's exact literals.
 fn sam3d_body_linear_preserves_bf16_and_authentic_addmm_rounding() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Existing authenticated Sapiens2 MLX oracle (source JSON SHA256
     // ab93240df9362f37bdc00fa5a179cf850630af7a9903c13d2eae52a2098e35b8).
     // Every backend rounds `addmm` once at one row and at two (see
     // `addmm_oracle_test_support`), so both shapes expect the fused value.
-    let _device_lock = mx::streams::lock_default_device();
     let mut w = WeightMap::new();
     put(
         &mut w,
@@ -62,6 +62,7 @@ fn sam3d_body_linear_preserves_bf16_and_authentic_addmm_rounding() -> Result<()>
 
 #[test]
 fn sam3d_body_norm_matches_analytic_affine_and_restores_upcast_dtype() -> Result<()> {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for dtype in [mx::dtype::FLOAT32, mx::dtype::BFLOAT16] {
         let mut w = WeightMap::new();
         put(&mut w, "norm.weight", &[2., 4.], &[2], dtype);

@@ -121,6 +121,7 @@ fn noise_summary(seed: u64) -> (u32, Vec<f32>) {
 
 #[test]
 fn initial_noise_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let want = parity();
     for case in ["gen", "edit"] {
         let (fnv, head) = noise_summary(SEED);
@@ -245,6 +246,7 @@ const EDIT_BOUNDS: Bounds = Bounds { latents_pool: 2e-2 };
 #[test]
 #[ignore = "runs the real Qwen-Image-2.1 checkpoint (GPU, ~33 GB)"]
 fn generate_matches_upstream() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let root = model_dir().expect("models/mlx/qwen-image-2.1 is present");
     let model = QwenImageModel::load(&root).unwrap();
     let req = request(ImageTask::Generate, Vec::new(), serde_json::json!({}));
@@ -290,6 +292,7 @@ fn generate_matches_upstream() {
 #[test]
 #[ignore = "runs the real Qwen-Image-2.1 checkpoint (GPU, ~35 GB); needs MLXCEL_QWEN_IMAGE_ORACLE_DIR"]
 fn edit_matches_upstream_with_and_without_the_kv_cache() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let root = model_dir().expect("models/mlx/qwen-image-2.1 is present");
     let Some(dir) = oracle_dir() else {
         eprintln!(

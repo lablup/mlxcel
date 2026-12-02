@@ -16,6 +16,7 @@ use super::*;
 
 #[test]
 fn block_float_point_embedding_concatenates_with_bfloat16_sparse_tokens() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let source = mlxcel_core::from_slice_f32(&[0.25; 4 * 32], &[4, 32]);
     let quantized = mlxcel_core::quantize_weights_with_mode(&source, 32, 4, "mxfp4");
     let mut weights = WeightMap::new();

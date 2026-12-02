@@ -244,6 +244,7 @@ fn run_case(iters: usize, hc_eps: f32) -> (RefParams, Vec<f32>, Vec<f32>, Vec<f3
 /// Sinkhorn make the eps placement and the normalization order visible.
 #[test]
 fn hyper_connection_matches_the_xing_reference_and_not_the_v4_variants() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (params, post, comb, collapsed) = run_case(2, 0.05);
     let (x, _) = hc_input();
     let want = reference(&params, &x, Variant::Xing);
@@ -282,6 +283,7 @@ fn hyper_connection_matches_the_xing_reference_and_not_the_v4_variants() {
 /// the reference, and `comb` is doubly stochastic.
 #[test]
 fn hyper_connection_matches_the_reference_at_released_settings() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (params, post, comb, collapsed) = run_case(20, 1e-6);
     let (x, _) = hc_input();
     let want = reference(&params, &x, Variant::Xing);
@@ -298,6 +300,7 @@ fn hyper_connection_matches_the_reference_at_released_settings() {
 /// `comb` against hand-computed values; `comb.T @ x` gives different ones.
 #[test]
 fn expand_uses_comb_times_x_not_its_transpose() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let comb = [[0.8f32, 0.2], [0.35, 0.65]];
     let x = [[1.0f32, 2.0], [-3.0, 0.5]];
     let post = [1.5f32, 0.25];
@@ -335,6 +338,7 @@ fn expand_uses_comb_times_x_not_its_transpose() {
 /// Item 8: the head is the plain mean over the streams, with no weights.
 #[test]
 fn head_collapses_by_mean() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = mlxcel_core::from_slice_f32(&[1.0, 3.0, -2.0, 5.0], &[1, 1, 2, 2]);
     let got = array_to_vec_f32(&hc_head(&x));
     assert_eq!(got, vec![-0.5, 4.0]);
@@ -343,6 +347,7 @@ fn head_collapses_by_mean() {
 /// Item 9: embeddings enter repeated across the streams.
 #[test]
 fn widen_repeats_each_row_hc_times() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let h = mlxcel_core::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], &[1, 2, 2]);
     let w = hc_widen(&h, 3);
     assert_eq!(mlxcel_core::array_shape(&w), vec![1, 2, 3, 2]);
@@ -533,6 +538,7 @@ fn load_refuses_an_hc_fn_of_the_wrong_shape() {
 
 #[test]
 fn tiny_model_forward_is_finite_and_last_row_matches() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let cfg = tiny_config(None);
     let model = tiny_model(&cfg);
     assert_eq!(model.layers.len(), cfg.base.num_hidden_layers);
@@ -630,6 +636,7 @@ fn yarn_rope_scaling_installs_a_table_on_every_attention() {
 /// changes nothing but the frequencies.
 #[test]
 fn plain_frequency_table_reproduces_the_default_rope() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let cfg = tiny_config(None);
     let weights = Xing40Model::sanitize_weights(tiny_weights(&cfg), &cfg).unwrap();
     let make = || {
@@ -665,6 +672,7 @@ fn plain_frequency_table_reproduces_the_default_rope() {
 /// instead of storing the declared 4, which `quantized_matmul` aborts on.
 #[test]
 fn mla_multi_linear_takes_a_per_path_width_from_the_shapes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::layers::MultiLinear;
     let shape = [2, 8, 64];
     let w = mlxcel_core::from_slice_f32(&ramp(2 * 8 * 64), &shape);
@@ -708,6 +716,7 @@ fn mla_multi_linear_takes_a_per_path_width_from_the_shapes() {
 /// `gather_qmm` sees a consistent triple per projection.
 #[test]
 fn routed_expert_planes_take_per_path_widths_from_the_shapes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let cfg = test_config_dense_direct_q();
     let (e, hidden, inter) = (2, 64, 64);
     let mut weights = WeightMap::new();

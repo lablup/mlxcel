@@ -318,6 +318,7 @@ mod tests {
 
     #[test]
     fn deepseek_vl2_wrapper_delegates_the_real_batched_forward() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let _runtime = crate::initialize_runtime();
         let model = tiny_wrapper();
         assert_eq!(model.batched_decode_kind(), BatchedDecodeKind::Native);

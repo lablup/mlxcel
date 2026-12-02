@@ -61,6 +61,7 @@ fn each_layout_is_detected_against_the_vocabulary() {
 
 #[test]
 fn a_square_table_reads_the_mlx_lm_layout() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // vocab == hidden: `a = [16, 2]`, `b = [2, 16]` fits both the mlx-lm
     // embedding layout and the linear one; the mlx-lm reading wins, so the
     // delta is `a @ b`, not its transpose.
@@ -79,6 +80,7 @@ fn a_square_table_reads_the_mlx_lm_layout() {
 
 #[test]
 fn every_layout_canonicalizes_to_the_same_delta() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // A = [3, 1] (vocab 3, rank 1), B = [1, 2] (hidden 2): delta = A @ B.
     let a_vals = [1.0f32, 2.0, 3.0];
     let b_vals = [10.0f32, 20.0];
@@ -120,6 +122,7 @@ fn every_layout_canonicalizes_to_the_same_delta() {
 
 #[test]
 fn the_fused_table_keeps_the_base_dtype_and_applies_the_scale() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // mlx_lm.fuse writes `W + (scale * a @ b).astype(W.dtype)`; a fused linear
     // promotes to f32, an embedding table must not.
     let base = mlxcel_core::astype(

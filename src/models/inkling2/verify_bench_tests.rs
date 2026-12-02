@@ -55,6 +55,7 @@ const ROUNDS: usize = 30;
 #[test]
 #[ignore = "needs the Inkling 2 Mini checkpoint and the GPU lock"]
 fn verify_round_timing() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let path =
         std::env::var("INKLING2_VERIFY_MODEL").unwrap_or_else(|_| "models/inkling-2-mini".into());
     if !std::path::Path::new(&path).join("config.json").exists() {

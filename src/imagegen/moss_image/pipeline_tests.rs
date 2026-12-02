@@ -97,6 +97,7 @@ fn tiny_decoder_only_vae(
 
 #[test]
 fn decoding_denormalizes_with_the_exported_statistics() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let (vae, packed) = tiny_decoder_only_vae(true);
     let pixels = decode_to_pixels(&vae, &packed).unwrap();
     let expected = vae.decode_packed_latents(&packed).unwrap();

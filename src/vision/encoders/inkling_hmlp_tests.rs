@@ -79,6 +79,7 @@ fn reference_scale_and_layer_plans_match_upstream() {
 
 #[test]
 fn fold_preserves_reference_timespace_channel_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let input = mlxcel_core::from_slice_f32(
         &(0..32).map(|value| value as f32).collect::<Vec<_>>(),
         &[1, 2, 4, 4, 1],
@@ -98,6 +99,7 @@ fn fold_preserves_reference_timespace_channel_order() {
 
 #[test]
 fn one_layer_tower_accepts_reference_tiles_and_emits_text_width() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut config = reference_config();
     config.n_layers = 1;
     config.text_hidden_size = 8;

@@ -1028,6 +1028,7 @@ fn qwen35_batched_step(
 
 #[test]
 fn tensor_parallel_qwen35_tp2_preserves_mixed_and_released_sequence_state() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let sequential = make_tp_qwen35_model(2);
     let batched = make_tp_qwen35_model(2);
     let seq_ids = [SequenceId::from_raw(50_001), SequenceId::from_raw(50_002)];
@@ -1263,6 +1264,7 @@ fn validate_supported_runtime_accepts_gemma4_replicated_path() {
 
 #[test]
 fn tensor_parallel_llama_matches_full_model_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = make_test_model_args();
     let weights = make_test_weight_map();
     let full = Llama3Model::from_weights(&weights, &args).unwrap();
@@ -1494,6 +1496,7 @@ fn tensor_parallel_qwen3_propagates_rope_scaling_to_every_rank() {
 
 #[test]
 fn tensor_parallel_qwen2_matches_full_model_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = make_test_model_args();
     let weights = make_test_weight_map();
     let full = Qwen2Model::from_weights(&weights, &args).unwrap();
@@ -1516,6 +1519,7 @@ fn tensor_parallel_qwen2_matches_full_model_logits() {
 
 #[test]
 fn tensor_parallel_qwen3_matches_full_model_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = make_test_qwen3_args();
     let weights = make_test_qwen3_weight_map();
     let full = Qwen3Model::from_weights(&weights, &args).unwrap();
@@ -1538,6 +1542,7 @@ fn tensor_parallel_qwen3_matches_full_model_logits() {
 
 #[test]
 fn tensor_parallel_qwen35_matches_full_model_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = make_test_qwen35_args();
     let weights = make_test_qwen35_weight_map();
     let full = Qwen35Model::from_weights(&weights, &args).unwrap();
@@ -1561,6 +1566,7 @@ fn tensor_parallel_qwen35_matches_full_model_logits() {
 #[test]
 #[ignore = "requires local qwen3.5 large weights and CUDA runtime"]
 fn tensor_parallel_qwen35_text_only_9b_debug_linear_attn_stages() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("models")
         .join("qwen3.5-9b-4bit");
@@ -1751,6 +1757,7 @@ fn tensor_parallel_qwen35_text_only_9b_debug_linear_attn_stages() {
 #[test]
 #[ignore = "requires local qwen3.5 large weights and CUDA runtime"]
 fn tensor_parallel_qwen35_text_only_9b_prefill_logits_match_full_model() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("models")
         .join("qwen3.5-9b-4bit");
@@ -1807,12 +1814,14 @@ fn tensor_parallel_qwen35_text_only_9b_prefill_logits_match_full_model() {
 #[test]
 #[ignore = "requires local qwen3.5 large weights and CUDA runtime"]
 fn tensor_parallel_qwen35_text_only_9b_debug_layerwise_runtime_divergence() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     run_qwen35_text_only_layerwise_runtime_divergence("qwen3.5-9b-4bit", 2);
 }
 
 #[test]
 #[ignore = "requires local qwen3.5 large weights and CUDA runtime"]
 fn tensor_parallel_qwen35_text_only_27b_debug_layerwise_runtime_divergence() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     run_qwen35_text_only_layerwise_runtime_divergence("qwen3.5-27b-4bit", 4);
 }
 
@@ -2029,6 +2038,7 @@ fn run_qwen35_text_only_layerwise_runtime_divergence(model_name: &str, tp_size: 
 
 #[test]
 fn tensor_parallel_ernie45_matches_full_model_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = make_test_ernie45_args();
     let weights = make_test_weight_map();
     let full = Ernie45Model::from_weights(&weights, &args).unwrap();
@@ -2051,6 +2061,7 @@ fn tensor_parallel_ernie45_matches_full_model_logits() {
 
 #[test]
 fn tensor_parallel_hunyuan_v1_dense_matches_full_model_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = make_test_hunyuan_v1_dense_args();
     let weights = make_test_hunyuan_v1_dense_weight_map();
     let full = HunyuanV1DenseModel::from_weights(&weights, &args).unwrap();
@@ -2073,6 +2084,7 @@ fn tensor_parallel_hunyuan_v1_dense_matches_full_model_logits() {
 
 #[test]
 fn tensor_parallel_gemma3_matches_full_model_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = make_test_gemma3_args();
     let weights = make_test_gemma3_weight_map();
     let full =
@@ -2096,6 +2108,7 @@ fn tensor_parallel_gemma3_matches_full_model_logits() {
 
 #[test]
 fn tensor_parallel_gemma4_matches_full_model_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = make_test_gemma4_args();
     let weights = make_test_gemma4_weight_map();
     let full =
@@ -2132,6 +2145,7 @@ fn tensor_parallel_gemma4_matches_full_model_logits() {
 /// by comparing it to the full model.
 #[test]
 fn tensor_parallel_gemma4_embed_scale_not_doubled_for_input_embeddings() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = make_test_gemma4_args();
     let weights = make_test_gemma4_weight_map();
     // hidden_size = 4, so sqrt(hidden_size) = 2.0
@@ -2277,6 +2291,7 @@ fn assert_last_row_matches_full_row<M: LanguageModel>(model: &M, with_embeddings
 
 #[test]
 fn tensor_parallel_llama_last_row_matches_full_forward_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for tp_size in [1, 2] {
         assert_last_row_matches_full_row(&make_tp_llama_model(tp_size), true);
     }
@@ -2284,6 +2299,7 @@ fn tensor_parallel_llama_last_row_matches_full_forward_row() {
 
 #[test]
 fn tensor_parallel_qwen3_last_row_matches_full_forward_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for tp_size in [1, 2] {
         assert_last_row_matches_full_row(&make_tp_qwen3_model(tp_size), true);
     }
@@ -2291,6 +2307,7 @@ fn tensor_parallel_qwen3_last_row_matches_full_forward_row() {
 
 #[test]
 fn tensor_parallel_qwen35_last_row_matches_full_forward_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for tp_size in [1, 2] {
         assert_last_row_matches_full_row(&make_tp_qwen35_model(tp_size), true);
     }
@@ -2298,6 +2315,7 @@ fn tensor_parallel_qwen35_last_row_matches_full_forward_row() {
 
 #[test]
 fn tensor_parallel_ernie45_last_row_matches_full_forward_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for tp_size in [1, 2] {
         assert_last_row_matches_full_row(&make_tp_ernie45_model(tp_size), false);
     }
@@ -2305,6 +2323,7 @@ fn tensor_parallel_ernie45_last_row_matches_full_forward_row() {
 
 #[test]
 fn tensor_parallel_hunyuan_v1_dense_last_row_matches_full_forward_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for tp_size in [1, 2] {
         assert_last_row_matches_full_row(&make_tp_hunyuan_v1_dense_model(tp_size), false);
     }
@@ -2312,6 +2331,7 @@ fn tensor_parallel_hunyuan_v1_dense_last_row_matches_full_forward_row() {
 
 #[test]
 fn tensor_parallel_gemma3_last_row_matches_full_forward_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for tp_size in [1, 2] {
         assert_last_row_matches_full_row(&make_tp_gemma3_model(tp_size), true);
     }
@@ -2319,6 +2339,7 @@ fn tensor_parallel_gemma3_last_row_matches_full_forward_row() {
 
 #[test]
 fn tensor_parallel_gemma4_last_row_matches_full_forward_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = make_test_gemma4_args();
     let weights = make_test_gemma4_weight_map();
     for tp_size in [1, 2] {

@@ -2487,6 +2487,7 @@ fn builtin_chat_template(family: Option<crate::models::ModelType>) -> Option<&'s
         crate::models::ModelType::UnlimitedOcrVLM => Some(UNLIMITED_OCR_CHAT_TEMPLATE),
         crate::models::ModelType::MiniCPMOcrVLM
         | crate::models::ModelType::MiniCPMV46VLM
+        | crate::models::ModelType::MiniCPMV47VLM
         | crate::models::ModelType::MiniCPMOVLM => Some(MINICPM_CHATML_TEMPLATE),
         _ => None,
     }

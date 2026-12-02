@@ -100,6 +100,7 @@ fn assert_close(actual: &MlxArray, expected: &MlxArray) {
 
 #[test]
 fn lfm2_vl_flat_quantized_position_table_matches_explicit_dequant_resample() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prefix = "lfm2.position_embedding";
     let weights = quantized_table(prefix, &[INIT_H * INIT_W, DIM]);
     let loaded = Learnable2DInterpPosEmb::from_weights(
@@ -123,6 +124,7 @@ fn lfm2_vl_flat_quantized_position_table_matches_explicit_dequant_resample() {
 
 #[test]
 fn kimi_vl_grid_quantized_position_table_matches_explicit_dequant_resample() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prefix = "kimi.position_embedding";
     let weights = quantized_table(prefix, &[INIT_H, INIT_W, DIM]);
     let loaded = Learnable2DInterpPosEmb::from_weights(

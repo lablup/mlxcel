@@ -51,6 +51,7 @@ fn assert_close(actual: &[f32], expected: &[f32]) {
 
 #[test]
 fn mean_pooling_ignores_padding() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let h = hidden(2, 3, 2);
     let m = mask(&[&[1, 1, 0], &[0, 1, 1]]);
     let out = pool(&h, &m, PoolingMode::Mean);
@@ -61,6 +62,7 @@ fn mean_pooling_ignores_padding() {
 
 #[test]
 fn mean_pooling_all_padding_row_is_zero_not_nan() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let h = hidden(1, 2, 2);
     let m = mask(&[&[0, 0]]);
     let out = array_to_vec_f32(&pool(&h, &m, PoolingMode::Mean));
@@ -70,6 +72,7 @@ fn mean_pooling_all_padding_row_is_zero_not_nan() {
 
 #[test]
 fn cls_pooling_picks_first_real_token_with_left_padding() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let h = hidden(2, 3, 2);
     let m = mask(&[&[1, 1, 1], &[0, 0, 1]]);
     let out = array_to_vec_f32(&pool(&h, &m, PoolingMode::Cls));
@@ -79,6 +82,7 @@ fn cls_pooling_picks_first_real_token_with_left_padding() {
 
 #[test]
 fn lasttoken_pooling_right_padding() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let h = hidden(2, 4, 1);
     let m = mask(&[&[1, 1, 0, 0], &[1, 1, 1, 1]]);
     let out = array_to_vec_f32(&pool(&h, &m, PoolingMode::LastToken));
@@ -87,6 +91,7 @@ fn lasttoken_pooling_right_padding() {
 
 #[test]
 fn lasttoken_pooling_left_padding() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let h = hidden(2, 4, 1);
     let m = mask(&[&[0, 0, 1, 1], &[0, 1, 1, 1]]);
     let out = array_to_vec_f32(&pool(&h, &m, PoolingMode::LastToken));
@@ -95,6 +100,7 @@ fn lasttoken_pooling_left_padding() {
 
 #[test]
 fn lasttoken_all_padding_row_uses_last_index() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let h = hidden(2, 3, 1);
     let m = mask(&[&[0, 0, 0], &[1, 0, 0]]);
     let out = array_to_vec_f32(&pool(&h, &m, PoolingMode::LastToken));
@@ -104,6 +110,7 @@ fn lasttoken_all_padding_row_uses_last_index() {
 
 #[test]
 fn max_pooling_ignores_padding() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Make the padding row the largest value so a leak would show.
     let data = [1.0, 5.0, 9.0, 3.0, 2.0, 8.0];
     let h = mlxcel_core::from_slice_f32(&data, &[1, 3, 2]);
@@ -234,6 +241,7 @@ fn resolve_pooling_mode_prefers_config_then_default_then_env() {
 
 #[test]
 fn normalize_unit_norm_and_eps_guard() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = mlxcel_core::from_slice_f32(&[3.0, 4.0, 0.0, 0.0], &[2, 2]);
     let out = array_to_vec_f32(&normalize_l2(&x));
     assert_close(&out, &[0.6, 0.8, 0.0, 0.0]);
@@ -245,6 +253,7 @@ fn normalize_unit_norm_and_eps_guard() {
 
 #[test]
 fn truncate_dimensions_renormalizes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let x = mlxcel_core::from_slice_f32(&[3.0, 4.0, 12.0], &[1, 3]);
     let unit = normalize_l2(&x);
     let truncated = truncate_dimensions(&unit, 2);

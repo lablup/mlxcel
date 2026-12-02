@@ -106,6 +106,7 @@ pub(crate) fn tiny_model() -> JambaModel {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn jamba_conv_state_shape_plateaus_after_50_steps() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let batch = 1i32;
     let channels = 8i32;
     let k = 4usize; // conv_kernel_size (mamba_d_conv)
@@ -551,6 +552,7 @@ fn to_f32(arr: &mlxcel_core::MlxArray) -> Vec<f32> {
 /// offset. Varied embeddings and projections make a non-causal pass differ.
 #[test]
 fn jamba_prefill_rows_match_token_by_token_decode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::cache::SequenceId;
     use mlxcel_core::generate::LanguageModel;
 
@@ -670,6 +672,7 @@ fn mamba_weights() -> WeightMap {
 /// empty state and continuing from an existing conv and SSM state.
 #[test]
 fn jamba_mamba_prefill_rows_match_token_by_token_decode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::cache::SequenceId;
     use mlxcel_core::generate::LanguageModel;
 
@@ -728,6 +731,7 @@ fn jamba_mamba_prefill_rows_match_token_by_token_decode() {
 /// it.
 #[test]
 fn jamba_mamba_prefill_takes_the_fused_scan_where_a_port_exists() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     use mlxcel_core::cache::SequenceId;
     use mlxcel_core::generate::LanguageModel;
     use mlxcel_core::hardware::{GpuBackendKind, gpu_backend_kind};

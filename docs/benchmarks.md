@@ -161,6 +161,23 @@ Every drop is reported with its reason. A pair count alone hides what it left ou
 
 The tool exists because six published figures from the 2026-09 campaign were wrong in exactly these ways, and each comparison had been written separately with a different subset of the checks. Replaying them against the tool: the 0.35x cross-host deficit and the 298% margin both refuse outright, the 61% parity figure exits non-zero on the harness mismatch, and the pair count disagreement between two hosts resolves because the roster policy is in one place. The corrected margins reproduce, 105% on M5 Max and 108% on M1 Ultra.
 
+## Serving claims in CUDA performance PRs (issue #3663)
+
+A CUDA performance PR that claims a serving change reports it with `scripts/bench/serving_compare.py`, not a hand-run client. The script starts each engine's server (mlxcel-server, and on hosts that have them vLLM and SGLang), measures every cell with the same `vllm bench serve` client (OpenAI chat endpoint, random dataset, `--ignore-eos`, one warmup, 16 prompts at c=1 and `4 * c` otherwise, one seed for every engine), and prints the comparison table in the layout the CUDA serving epic (#3671) uses. It keeps the raw client JSON under `bench_results/serving/<UTC timestamp>/` and appends one row per cell to `docs/benchmark_results/serving_compare.csv`. A cell with a failed request, an early EOS, or (for mlxcel) no decode steps in `/metrics` prints `NOT COMPARABLE` and writes no row.
+
+```bash
+# mlxcel only, before and after a change, on a host without vLLM or SGLang servers
+gpu-lock run --tag serving-compare -- python3 scripts/bench/serving_compare.py \
+    --engine mlxcel --model models/gemma-4-31b-it-nvfp4 --concurrency 1,8,32 --shapes 512x128
+
+# all three engines, the epic's reference comparison
+gpu-lock run --tag serving-compare -- python3 scripts/bench/serving_compare.py \
+    --engine mlxcel --engine vllm --engine sglang \
+    --model nvidia/Gemma-4-31B-IT-NVFP4 --concurrency 1,8,32 --shapes 512x128
+```
+
+The client install, server command templates, `--external` for a server started under a profiler, outputs and guard rules are in [`scripts/bench/serving_compare.md`](../scripts/bench/serving_compare.md). Single runs on GB10 are noisy, so a before/after claim still needs repeats and paired deltas as described above.
+
 ## Suggested benchmark commands
 
 The repository contains benchmark helper scripts under `scripts/`. The exact
@@ -1369,8 +1386,15 @@ at all, which is itself something to confirm rather than assume.
 
 Qwen ships the MTP head as part of the family rather than as a companion
 checkpoint, either split out (`Qwen3.8-27B-MTP-bf16`, `-4bit`) or carried inside
-the target. Same protocol, `qwen3.8-27b-4bit` with `qwen3.8-27b-mtp-4bit`, the
-code prompt above, 300 tokens, eight samples per arm:
+the target. For a base checkpoint that keeps the head, pass the same directory
+as `--draft-model` (#2400): only the `mtp.*` tensors are read through the
+checkpoint index, so no split directory is needed. The resolver auto-detects
+the head from `mtp_num_hidden_layers` (root or `text_config`, depending on the
+export) or from `num_nextn_predict_layers`, or from the `mtp.*` tensors
+themselves, so `--draft-kind mtp` is optional; an explicit kind still wins and
+warns on a mismatch. Same protocol, `qwen3.8-27b-4bit` with
+`qwen3.8-27b-mtp-4bit`, the code prompt above, 300 tokens, eight samples per
+arm:
 
 | Host | Path | decode tok/s | speedup |
 | --- | --- | ---: | ---: |

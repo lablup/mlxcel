@@ -173,6 +173,7 @@ fn indexer_top_indices_none_at_short_context() {
 
 #[test]
 fn indexer_top_indices_selects_highest_scoring_keys() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Constructed long-context case: with q=[1,0] the score of key j reduces to
     // relu(k_j[0]); n_heads=1 and a positive weight preserve that ordering.
     // Keys' first component: [1, 5, 2, 4, 3] -> the two largest are at
@@ -198,6 +199,7 @@ fn indexer_top_indices_selects_highest_scoring_keys() {
 
 #[test]
 fn indexer_top_indices_respects_causal_mask() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // The additive causal mask must push masked positions out of the top-k.
     // Same key ordering as above, but mask out position 1 (the top score) with
     // -inf; the top-2 set then becomes {3, 4} (values 4 and 3).
@@ -319,6 +321,7 @@ fn mla_hidden(len: usize, hidden: usize, seed: f32) -> UniquePtr<MlxArray> {
 /// physical live cache length while RoPE keeps the monotonic absolute offset.
 #[test]
 fn batched_dsa_mixes_dense_and_sparse_rows_after_live_cache_trim() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let args = tiny_mla_config(2);
     let attn = tiny_mla_attention(&args, true);
@@ -425,6 +428,7 @@ fn deepseek_v32_batched_decode_harness_covers_mixed_threshold_single_and_empty()
 /// assertion, post-#618).
 #[test]
 fn prefill_is_causal_without_caller_mask_dense() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     // index_topk large -> indexer returns None -> dense path.
     let args = tiny_mla_config(2048);
@@ -458,6 +462,7 @@ fn prefill_is_causal_without_caller_mask_dense() {
 /// both be causal when the caller passes no mask.
 #[test]
 fn prefill_is_causal_without_caller_mask_sparse() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     // index_topk 2 with a 4-token prefill -> kv_len 4 > 2 -> sparse path.
     let args = tiny_mla_config(2);
@@ -497,6 +502,7 @@ fn prefill_is_causal_without_caller_mask_sparse() {
 /// produces finite output.
 #[test]
 fn decode_step_stays_maskless_after_prefill() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let args = tiny_mla_config(2048);
     let attn = tiny_mla_attention(&args, false);
@@ -664,6 +670,7 @@ fn deepseek_v32_switch_linear_rejects_quantization_params_that_would_abort_gathe
 /// refused by name.
 #[test]
 fn deepseek_v32_switch_linear_loads_the_pre_stacked_switch_mlp_plane() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let values = |a: &MlxArray| mlxcel_core::utils::array_to_vec_f32(a);
     for quantized in [true, false] {
@@ -763,6 +770,7 @@ fn deepseek_v32_switch_linear_loads_the_pre_stacked_switch_mlp_plane() {
 ///   block returns `[B, L, hidden]` instead of failing to broadcast.
 #[test]
 fn moe_block_applies_grouped_routing_and_returns_the_hidden_shape() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let _runtime = crate::initialize_runtime();
     let json = r#"{
         "model_type": "deepseek_v32",

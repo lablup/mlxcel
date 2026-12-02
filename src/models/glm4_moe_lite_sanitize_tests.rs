@@ -399,6 +399,7 @@ fn sanitize_rejects_a_kv_b_proj_that_disagrees_with_the_config() {
 /// half as stored.
 #[test]
 fn sanitize_splits_the_halves_in_the_order_the_reference_layout_stores_them() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let args = tiny_config();
     let (weights, kv_b) = ramp_kv_b_proj_checkpoint();
 

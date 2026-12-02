@@ -425,6 +425,7 @@ mod tests {
 
     #[test]
     fn pixel_shuffle_matches_reference_shape_and_values() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // 4x4 patch grid (seq=16), channel dim 3, scale_factor 2.
         let seq = 16usize;
         let c = 3usize;
@@ -455,6 +456,7 @@ mod tests {
 
     #[test]
     fn pixel_shuffle_preserves_element_count_and_origin() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         // 6x6 grid, channel dim 4, scale 2 -> 9 tokens of dim 16.
         let seq = 36i32;
         let c = 4i32;

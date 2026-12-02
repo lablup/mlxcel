@@ -228,6 +228,7 @@ mod tests {
 
     #[test]
     fn shared_transformer_stage_model_preserves_hidden_states() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let model = TransformerStageModel::new(
             LayerFilter {
                 layer_range: 1..3,
@@ -290,6 +291,7 @@ mod tests {
     /// (#3074).
     #[test]
     fn last_row_execution_matches_the_full_forward_row() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let norm_weight = mlxcel_core::from_slice_f32(&[1.0, 0.5, 2.0, 1.5], &[4]);
         let head_weight = mlxcel_core::from_slice_f32(
             &(0..20).map(|v| (v as f32) * 0.1 - 0.7).collect::<Vec<_>>(),

@@ -128,6 +128,7 @@ fn reference_allowed(tokens: &[i32], ids: &FalconOcrTokenIds, q: usize, kv: usiz
 
 #[test]
 fn the_hybrid_mask_is_bidirectional_inside_the_image_and_causal_outside() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tokens = prompt_2x2();
     let mask = build_hybrid_mask(&tokens, &ids());
     assert_eq!(
@@ -164,6 +165,7 @@ fn the_hybrid_mask_is_bidirectional_inside_the_image_and_causal_outside() {
 
 #[test]
 fn the_hybrid_mask_is_plain_causal_without_images() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tokens = vec![7, 8, 9];
     let mask = build_hybrid_mask(&tokens, &ids());
     let bytes =
@@ -203,6 +205,7 @@ fn the_temporal_frequencies_match_the_reference_formula() {
 /// half-split implementation would move the energy to index D/2 instead.
 #[test]
 fn the_rotary_rotates_interleaved_pairs() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dim = 8usize;
     let mut x = vec![0.0f32; dim];
     x[0] = 1.0;
@@ -232,6 +235,7 @@ fn the_rotary_rotates_interleaved_pairs() {
 /// makes running the golden rotary over text tokens safe.
 #[test]
 fn a_zero_spatial_position_makes_the_golden_rotary_the_identity() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let heads = 2i32;
     let freqs_len = 2i32;
     let head_dim = 8i32;

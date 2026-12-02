@@ -16,6 +16,7 @@ use super::*;
 
 #[test]
 fn quantized_hunyuan_cls_grid_table_matches_explicit_dequantize() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let values: Vec<f32> = (0..5 * 64)
         .map(|index| (index as f32 * 0.023).sin())
         .collect();

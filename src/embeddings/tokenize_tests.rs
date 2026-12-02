@@ -96,6 +96,7 @@ fn opts(max_length: usize, with_token_type_ids: bool) -> EncodeOptions {
 
 #[test]
 fn encode_batch_right_pads_and_counts_real_tokens() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let tokenizer = bert_like_tokenizer(false);
     let batch = encode_batch(
         &tokenizer,

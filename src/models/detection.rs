@@ -1242,7 +1242,10 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         // type must win before any text_config fallback routes it to NemotronH.
         "nemotron_voicechat" => Ok(ModelType::NemotronVoiceChat),
         "nemotron_h" => Ok(ModelType::NemotronH),
-        "nemotron_h_nano_omni" | "nemotronh_nano_omni_reasoning_v3" => {
+        // `nemotron_h_omni` is Nemotron 3.5 Super VL: the same Omni VLM path as
+        // Nano Omni with a larger Nemotron-H decoder, an optional vision final
+        // LayerNorm, and the same RADIO tower.
+        "nemotron_h_nano_omni" | "nemotronh_nano_omni_reasoning_v3" | "nemotron_h_omni" => {
             Ok(ModelType::NemotronHNanoOmniVLM)
         }
         "nemotron-nas" => Ok(ModelType::NemotronNAS),
@@ -1345,6 +1348,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "idefics2" => Ok(ModelType::Idefics2),
         "minicpmo" => Ok(ModelType::MiniCPMOVLM),
         "minicpmv4_6" => Ok(ModelType::MiniCPMV46VLM),
+        "minicpmv4_7" => Ok(ModelType::MiniCPMV47VLM),
         "minicpm_ocr" => Ok(ModelType::MiniCPMOcrVLM),
         "moondream3" => Ok(ModelType::Moondream3VLM),
         "moondream2" | "moondream1" => Ok(ModelType::Moondream2VLM),

@@ -17,6 +17,7 @@ use serde_json::json;
 
 #[test]
 fn hf_remaps_vision_projector_and_decoder_and_fuses_qkv_in_order() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let mut weights = WeightMap::new();
     for (index, name) in ["q_proj", "k_proj", "v_proj"].into_iter().enumerate() {
         weights.insert(
@@ -91,6 +92,7 @@ fn internvl_hf_rejects_unsupported_text_and_vision_configs() {
 
 #[test]
 fn internvl_hf_and_chat_select_different_gelu() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let hf =
         internvl_activation(&json!({"model_type":"internvl","text_config":{"model_type":"qwen3"}}))
             .unwrap();

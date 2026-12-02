@@ -667,6 +667,7 @@ mod tests {
 
     #[test]
     fn slot1_overwrite_touches_only_the_tail() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let pixels = mlxcel_core::zeros(&[5, 2, 40, 40, 3], mlxcel_core::dtype::FLOAT32);
         let seconds = mlxcel_core::ones(&[2, 40, 40, 3], mlxcel_core::dtype::FLOAT32);
         let spliced = splice_video_slot1(&pixels, &seconds).unwrap();

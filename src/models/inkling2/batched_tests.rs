@@ -93,6 +93,7 @@ fn reports_native_batched_decode_and_padded_prefill() {
 /// steps, a trim of one row after a batched step, a row leaving mid-batch.
 #[test]
 fn batched_decode_rows_equal_single_row_decodes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = model(3, false);
     let prompts = [tokens(3, 1), tokens(12, 2), tokens(30, 3)];
     let batch = fresh(3, 100);
@@ -133,6 +134,7 @@ fn batched_decode_rows_equal_single_row_decodes() {
 /// A one-row batch keeps the single-sequence graph.
 #[test]
 fn one_row_batch_is_the_single_sequence_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = model(3, false);
     let (a, b) = (SequenceId::from_raw(300), SequenceId::from_raw(301));
     let prompt = tokens(9, 4);
@@ -172,6 +174,7 @@ fn state(model: &Inkling2Model, id: SequenceId, prompt_len: i32) -> Vec<(i32, Ve
 /// trim of the padding (43 and 25 rows are past the convolution margin).
 #[test]
 fn padded_cohort_prefill_equals_unpadded_prefill() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = model(3, false);
     let lens = [5usize, 23, 40];
     let padded = 48usize;

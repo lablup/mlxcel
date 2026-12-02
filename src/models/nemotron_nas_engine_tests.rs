@@ -224,6 +224,7 @@ fn nemotron_nas_direct_engine_run_completes() {
 
 #[test]
 fn nemotron_nas_consecutive_direct_engine_runs_match_recompute() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let greedy = SamplingConfig::greedy();
     let mut engine = DirectEngine::new(&model, 0);
@@ -266,6 +267,7 @@ fn worst_incremental_diff(model: &NemotronNASModel, pieces: &[usize]) -> f32 {
 
 #[test]
 fn nemotron_nas_incremental_logits_match_full_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let worst = worst_incremental_diff(&tiny_model(), &[4, 1, 1, 1, 1, 1, 1]);
     assert!(
         worst <= 1e-3,
@@ -278,6 +280,7 @@ fn nemotron_nas_incremental_logits_match_full_forward() {
 /// slot, which belongs to a linear replacement block here.
 #[test]
 fn nemotron_nas_linear_first_chunked_prefill_matches_full_forward() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = model_with_blocks(LINEAR_FIRST_BLOCKS);
     let worst = worst_incremental_diff(&model, &[3, 3, 1, 1, 1, 1]);
     assert!(
@@ -294,6 +297,7 @@ use mlxcel_core::cache::KVCacheMode;
 
 #[test]
 fn nemotron_nas_slot_caches_take_the_injected_kv_mode() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let int8 = vec![KVCacheMode::Int8; model.num_layers()];
     model.set_kv_cache_layer_modes(int8.clone());
@@ -339,6 +343,7 @@ fn nemotron_nas_kv_mode_table_is_indexed_by_block_layer() {
 /// before every sequence the way `mlxcel generate --kv-cache-mode` does.
 #[test]
 fn nemotron_nas_int8_greedy_run_matches_fp16_first_token() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let greedy = SamplingConfig::greedy();
     let fp16 = DirectEngine::new(&tiny_model(), 0)
         .run(&PROMPT, 8, &greedy)

@@ -70,6 +70,7 @@ fn try_reuse_position_ids(
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn sufficiency_check_accepts_exact_boundary() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // total_len = 20, chunk [0, 20) → cache_offset=0, seq_len=20, batch=1
     let stored = make_position_ids(20);
     let result = try_reuse_position_ids(&stored, 1, 0, 20);
@@ -94,6 +95,7 @@ fn sufficiency_check_accepts_exact_boundary() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn sufficiency_check_accepts_chunked_prefill_with_nonzero_cache_offset() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Simulate: full prefill position_ids = [3, 1, 20], sent in two 10-token chunks.
     // Second chunk: cache_offset=10, seq_len=10, batch=1
     let stored = make_position_ids(20);
@@ -120,6 +122,7 @@ fn sufficiency_check_accepts_chunked_prefill_with_nonzero_cache_offset() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn chunked_prefill_slice_contains_correct_position_values() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // total_len = 20; first chunk cache_offset=0, seq_len=8; second cache_offset=8, seq_len=8
     let stored = make_position_ids(20);
 
@@ -228,6 +231,7 @@ fn batch_size_mismatch_rejects_cached_position_ids() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn same_batch_size_still_accepted_with_sufficient_seq_len() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Request 1: batch_size=1, prompt_len=8 → caches [3, 1, 8] position_ids.
     let stored = make_position_ids_with_batch(1, 8);
 
@@ -251,6 +255,7 @@ fn same_batch_size_still_accepted_with_sufficient_seq_len() {
 #[test]
 #[ignore = "requires serial MLX execution"]
 fn batch_two_cache_accepted_for_matching_batch_two_request() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Prefill with batch_size=2, prompt_len=8 → caches [3, 2, 8] position_ids.
     let stored = make_position_ids_with_batch(2, 8);
 

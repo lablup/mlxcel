@@ -224,6 +224,7 @@ mod tests {
 
     #[test]
     fn tiler_includes_exact_width_trailing_column() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
         let image = DynamicImage::ImageRgb8(RgbImage::new(80, 100));
         let output = InklingImageProcessor::default()
             .preprocess_with_counts(&[image])
