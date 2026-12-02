@@ -423,6 +423,7 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_TEST_OLMOE_DIR",
         "MLXCEL_TEST_QWEN25VL_MLX_DIR",
         "MLXCEL_TEST_QWEN25VL_RAW_DIR",
+        "MLXCEL_TEST_QWEN35_MTP_BASE",
         "MLXCEL_TEST_QWEN35_MTP_DRAFTER",
     )),
 )
