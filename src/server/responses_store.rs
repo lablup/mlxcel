@@ -899,6 +899,7 @@ impl ResponsesStore {
         failed.output_text = String::new();
         failed.incomplete_details = None;
         failed.error = Some(ResponseErrorBody {
+            error_type: None,
             code: "server_error".to_string(),
             message: format!(
                 "The response exceeded the response store budget of {max_bytes} bytes \

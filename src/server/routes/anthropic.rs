@@ -524,6 +524,15 @@ async fn non_stream_messages(
     } else {
         None
     };
+    if let Some(parsed) = &parsed_tools
+        && parsed.failed(&result.finish_reason)
+    {
+        return AnthropicErrorResponse::api_error(format!(
+            "tool_call_parse_error: {}",
+            parsed.errors[0]
+        ))
+        .into_response();
+    }
     let parsed_tool_calls = parsed_tools
         .as_ref()
         .filter(|p| p.has_tool_calls())
@@ -906,7 +915,7 @@ async fn stream_messages(
 
         // An unclosed invoke at the generation limit is not a completed
         // call, even when its JSON body happened to be complete.
-        let (has_tool_calls, truncated) = call_stream.map_or((false, false), |streamer| {
+        let outcome = call_stream.map_or(Ok((false, false)), |streamer| {
             streamer.finish(
                 &full_raw,
                 &result.finish_reason,
@@ -916,6 +925,19 @@ async fn stream_messages(
             )
         });
         emitter.close_open_block(&sender);
+
+        let (has_tool_calls, truncated) = match outcome {
+            Ok(outcome) => outcome,
+            Err(detail) => {
+                let _ = sender.send_event(&AnthropicStreamEvent::Error {
+                    error: AnthropicStreamError {
+                        error_type: "api_error".to_string(),
+                        message: format!("tool_call_parse_error: {detail}"),
+                    },
+                });
+                return;
+            }
+        };
 
         // Stop-sequence detection on the visible text (skip when tool calls
         // were produced, mirroring upstream). The scheduler's own match wins
@@ -1151,6 +1173,7 @@ mod tests {
             tool_calls: Vec::new(),
             content: String::new(),
             reasoning_content: Some("analysis scratchpad".to_string()),
+            errors: Vec::new(),
         };
         let (visible, reasoning) =
             split_visible_reasoning("<|channel|>analysis<|message|>x", Some(&parsed));

@@ -168,6 +168,7 @@ fn duplicate_parameter_drops_only_that_invoke() {
         invoke("last", &[("y", Some("false"), "2")]),
     ));
     let result = try_deepseek_v4(&text).expect("siblings survive");
+    assert_eq!(result.errors, ["invoke dup repeats parameter x"]);
     assert_eq!(
         calls(&result),
         vec![("first", r#"{"x":"1"}"#), ("last", r#"{"y":2}"#)]
@@ -183,11 +184,14 @@ fn content_outside_block_is_kept() {
 }
 
 #[test]
-fn no_opener_or_no_complete_invoke_declines() {
+fn no_invoke_declines_but_unterminated_invoke_reports_error() {
     assert!(try_deepseek_v4("plain text").is_none());
     assert!(try_deepseek_v4("<｜DSML｜invoke name=\"f\"></｜DSML｜invoke>").is_none());
     assert!(try_deepseek_v4(&block("nothing here")).is_none());
-    assert!(try_deepseek_v4(&format!("{DSML_BLOCK_OPEN}<｜DSML｜invoke name=\"f\">")).is_none());
+    let text = format!(r#"{DSML_BLOCK_OPEN}<｜DSML｜invoke name="f">"#);
+    let result = try_deepseek_v4(&text).expect("unterminated invoke is claimed");
+    assert!(!result.has_tool_calls());
+    assert_eq!(result.errors, ["unterminated invoke for f"]);
 }
 
 #[test]
@@ -368,7 +372,7 @@ fn adversarial_output_parses_in_linear_time() {
     let unclosed_invokes = invoke.repeat(big / invoke.len());
     timed("unclosed invokes", &|| {
         let mut calls = Vec::new();
-        parse_invokes(&unclosed_invokes, &mut calls);
+        parse_invokes(&unclosed_invokes, &mut calls, &mut Vec::new());
         assert!(calls.is_empty());
     });
     // Valid parameter headers, no parameter close anywhere.
@@ -384,7 +388,7 @@ fn adversarial_output_parses_in_linear_time() {
     let failing = "<｜DSML｜invoke name=\"x\"y".repeat(big / 25);
     timed("failing headers", &|| {
         let mut calls = Vec::new();
-        parse_invokes(&failing, &mut calls);
+        parse_invokes(&failing, &mut calls, &mut Vec::new());
         assert!(calls.is_empty());
     });
     // Through the public entry points, at the input cap.
