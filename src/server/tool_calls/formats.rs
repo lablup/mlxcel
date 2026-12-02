@@ -456,8 +456,18 @@ pub fn try_functionary_v32(text: &str) -> Option<ToolCallParseResult> {
     let mut name = None;
     let mut body = Vec::new();
     let mut claimed = false;
-    for line in text.trim().lines() {
-        if let Some(header) = line.strip_prefix(">>>") {
+    let mut lines = text.trim().lines().peekable();
+    while let Some(line) = lines.next() {
+        // Ordinary Python transcripts and Markdown quotes also begin with
+        // ">>> ". Only a tool-name header claims a Functionary region.
+        if let Some(header) = line.strip_prefix(">>>")
+            && plausible_fn_name(header.trim())
+            && (!header.starts_with(char::is_whitespace)
+                || header.trim() == "all"
+                || lines
+                    .peek()
+                    .is_some_and(|line| line.trim_start().starts_with('{')))
+        {
             if let Some(name) = name.take() {
                 record_object_call(&mut result, name, &body.join("\n"));
                 body.clear();
@@ -503,7 +513,9 @@ pub fn try_command_r(text: &str) -> Option<ToolCallParseResult> {
     let mut pending = None;
     let mut claimed = false;
     for line in text.lines() {
-        if let Some(name) = line.trim().strip_prefix("Action:") {
+        if let Some(name) = line.trim().strip_prefix("Action:")
+            && (name.trim().is_empty() || plausible_fn_name(name.trim()))
+        {
             claimed = true;
             if pending.replace(name.trim()).is_some() {
                 result.errors.push("missing Action Input".into());
@@ -3813,6 +3825,27 @@ mod tests {
     }
 
     #[test]
+    fn functionary_v32_ignores_python_prompts_and_quotes() {
+        for text in [
+            ">>> print(1)\n1",
+            "Example:\n>>> answer\n42",
+            ">>> quoted text",
+        ] {
+            assert!(try_functionary_v32(text).is_none(), "{text}");
+        }
+        assert!(
+            try_functionary_v32(">>> get_weather\n{}")
+                .unwrap()
+                .has_tool_calls()
+        );
+        assert!(
+            try_functionary_v32(">>>get_weather\n{")
+                .unwrap()
+                .failed("stop")
+        );
+    }
+
+    #[test]
     fn functionary_v32_no_false_positive_blockquote() {
         // >>> in a blockquote-like context mid-sentence must not match
         let text = "Here is an example: >>>function_name\n{}";
@@ -3860,6 +3893,9 @@ mod tests {
     fn command_r_no_match() {
         assert!(try_command_r("Hello, world!").is_none());
         assert!(try_command_r("Action without colon").is_none());
+        assert!(
+            try_command_r("Action: Review the proposal\nAction Input: meeting notes").is_none()
+        );
     }
 
     #[test]
