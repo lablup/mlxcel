@@ -636,3 +636,66 @@ fn a_panicking_gather_ahead_clears_the_in_flight_flag() {
     assert!(outcome.is_err());
     assert!(!*shared.in_flight.0.lock().unwrap());
 }
+
+/// Writes a one-row, one-shard checkpoint whose PLE tensors have the given
+/// `(name, dtype, width, item bytes)` layout.
+fn write_single_shard_checkpoint(dir: &Path, tensors: &[(&str, &str, u64, u64)], quant: Value) {
+    let mut header = serde_json::Map::new();
+    let mut weight_map = serde_json::Map::new();
+    let mut end = 0u64;
+    for &(name, dtype, width, item) in tensors {
+        let key = format!("{PREFIX}.shards.0.{name}");
+        let next = end + width * item;
+        header.insert(
+            key.clone(),
+            json!({"dtype": dtype, "shape": [1, width], "data_offsets": [end, next]}),
+        );
+        weight_map.insert(key, json!("model-00001.safetensors"));
+        end = next;
+    }
+    let header = serde_json::to_vec(&Value::Object(header)).unwrap();
+    let mut file = (header.len() as u64).to_le_bytes().to_vec();
+    file.extend_from_slice(&header);
+    file.resize(file.len() + end as usize, 0);
+    std::fs::write(dir.join("model-00001.safetensors"), file).unwrap();
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        serde_json::to_vec(&json!({"metadata": {}, "weight_map": weight_map})).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec(&json!({"text_config": {}, "quantization": quant})).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_helper_rejects_an_nvfp4_row_without_whole_32_value_blocks() {
+    // Width 48: 6 packed words and 3 scale groups of 16, half a 32-value block short.
+    let source = TempDir::new().unwrap();
+    write_single_shard_checkpoint(
+        source.path(),
+        &[("weight", "U32", 6, 4), ("scales", "U8", 3, 1)],
+        json!({"group_size": 16, "bits": 4, "mode": "nvfp4"}),
+    );
+    let error = prepare_error(source.path());
+    assert!(error.contains("row alignment 32"), "{error}");
+}
+
+#[test]
+fn the_helper_rejects_an_affine_word_count_that_is_not_whole_groups() {
+    // 3-bit affine packs 32 values into 3 words, so 4 words is not a whole group.
+    let source = TempDir::new().unwrap();
+    write_single_shard_checkpoint(
+        source.path(),
+        &[
+            ("weight", "U32", 4, 4),
+            ("scales", "BF16", 1, 2),
+            ("biases", "BF16", 1, 2),
+        ],
+        json!({"group_size": 32, "bits": 3, "mode": "affine"}),
+    );
+    let error = prepare_error(source.path());
+    assert!(error.contains("row alignment 32"), "{error}");
+}
