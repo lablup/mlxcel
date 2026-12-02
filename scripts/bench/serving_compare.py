@@ -180,6 +180,26 @@ def venv_bin(venv: str, name: str) -> str:
     return str(Path(os.path.expanduser(venv)) / "bin" / name)
 
 
+MLXCEL_PARALLEL = 32
+MLXCEL_CTX_SIZE = 65536
+TEMPLATE_HEADROOM = 256
+
+
+def mlxcel_ctx_size(shapes: list[Shape]) -> int:
+    """``--ctx-size`` for mlxcel-server: 65536 (the epic's setting) unless a shape needs more.
+
+    An explicit ``--parallel N`` splits ``--ctx-size`` into N per-slot windows,
+    so each slot holds ``ctx / 32`` tokens (2048 at the default). A shape fits
+    when input + output + template headroom is within one slot; the 8192x128
+    long-prompt shape gets per-slot windows of the next power of two.
+    """
+    need = max(s.input_len + s.output_len for s in shapes) + TEMPLATE_HEADROOM
+    per_slot = MLXCEL_CTX_SIZE // MLXCEL_PARALLEL
+    while per_slot < need:
+        per_slot *= 2
+    return max(MLXCEL_CTX_SIZE, per_slot * MLXCEL_PARALLEL)
+
+
 def vllm_max_model_len(shapes: list[Shape]) -> int:
     """``--max-model-len`` for vLLM: 8192 (the epic's setting) unless a shape needs more.
 
@@ -187,7 +207,7 @@ def vllm_max_model_len(shapes: list[Shape]) -> int:
     shape fits when input + output + 256 is within the window. The 8192x128
     long-prompt shape does not fit 8192 and gets the next power of two.
     """
-    need = max(s.input_len + s.output_len for s in shapes) + 256
+    need = max(s.input_len + s.output_len for s in shapes) + TEMPLATE_HEADROOM
     length = 8192
     while length < need:
         length *= 2
@@ -202,9 +222,10 @@ def server_command(engine: str, args: argparse.Namespace, port: int) -> list[str
             "-m",
             args.model,
             "--parallel",
-            "32",
+            str(MLXCEL_PARALLEL),
             "--ctx-size",
-            "65536",
+            str(mlxcel_ctx_size(args.shapes)),
+            "--metrics",
             "--port",
             str(port),
         ]

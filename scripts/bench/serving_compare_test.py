@@ -123,9 +123,11 @@ class CommandTest(unittest.TestCase):
                         "--sglang-venv", "/s")
         self.assertEqual(
             sc.server_command("mlxcel", args, 9000),
-            ["/b/mlxcel-server", "-m", "m", "--parallel", "32", "--ctx-size", "65536",
-             "--port", "9000", "--max-batch-prefill", "4"],
+            ["/b/mlxcel-server", "-m", "m", "--parallel", "32", "--ctx-size", "524288",
+             "--metrics", "--port", "9000", "--max-batch-prefill", "4"],
         )
+        self.assertEqual(sc.mlxcel_ctx_size([sc.Shape(512, 128)]), 65536)
+        self.assertEqual(sc.mlxcel_ctx_size([sc.Shape(1536, 256)]), 65536)
         vllm = sc.server_command("vllm", args, 9000)
         self.assertEqual(vllm[:3], ["/v/bin/vllm", "serve", "m"])
         self.assertIn("modelopt", vllm)

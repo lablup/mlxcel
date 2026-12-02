@@ -58,11 +58,11 @@ python3 scripts/bench/serving_compare.py --engine mlxcel \
 
 | Engine | Default command | Health endpoint |
 |---|---|---|
-| mlxcel | `target/release/mlxcel-server -m MODEL --parallel 32 --ctx-size 65536 --port P` | `/health` |
+| mlxcel | `target/release/mlxcel-server -m MODEL --parallel 32 --ctx-size 65536 --metrics --port P` | `/health` |
 | vLLM | `VLLM_VENV/bin/vllm serve MODEL --quantization modelopt --max-model-len 8192 --gpu-memory-utilization 0.85 --port P` | `/health` |
 | SGLang | `SGLANG_VENV/bin/python -m sglang.launch_server --model-path MODEL --quantization modelopt_fp4 --port P` | `/v1/models` |
 
-`--mlxcel-args`, `--vllm-args` and `--sglang-args` append to these commands; their values start with `--`, so pass them with `=` (`--mlxcel-args='--max-batch-prefill 4'`). `--mlxcel-bin`, `--vllm-venv` and `--sglang-venv` set the executable paths. vLLM's `--max-model-len` stays 8192 unless a requested shape does not fit (input + output + 256 template tokens), in which case it becomes the next power of two: the default `8192x128` shape runs vLLM at 16384.
+`--mlxcel-args`, `--vllm-args` and `--sglang-args` append to these commands; their values start with `--`, so pass them with `=` (`--mlxcel-args='--max-batch-prefill 4'`). `--mlxcel-bin`, `--vllm-venv` and `--sglang-venv` set the executable paths. `--metrics` is part of the mlxcel command because the guard reads `/metrics`. Two windows are sized from the requested shapes so the long-prompt shape fits; both keep the epic's values when every shape fits (input + output + 256 template tokens). vLLM's `--max-model-len` stays 8192 or becomes the next power of two (16384 for `8192x128`). mlxcel's explicit `--parallel 32` splits `--ctx-size` into 32 per-slot windows of 2048 tokens at 65536, so a longer shape raises `--ctx-size` to 32 times the next power of two (524288 for `8192x128`).
 
 Each launched server runs in its own process group with its log in `OUT_DIR/<engine>_server.log`. The driver waits up to `--startup-timeout` seconds (default 900, since model load is slow) for the health endpoint; a server that exits or does not become healthy aborts that engine with the log tail and the driver moves to the next engine. A port already in use is an error before launch. The server is stopped with SIGTERM to its process group and SIGKILL after 30 s, also on Ctrl-C and on SIGTERM to the driver.
 
