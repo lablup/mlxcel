@@ -55,6 +55,7 @@ fn sample_input() -> ServerStartupInput {
         timeout: 3600,
         timeout_was_set: false,
         decode_timeout: 600,
+        stall_timeout: 0,
         decode_timeout_was_set: false,
         shutdown_timeout: 30,
         api_prefix: String::new(),

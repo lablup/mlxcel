@@ -544,6 +544,15 @@ struct ServerArgs {
     )]
     decode_timeout: u64,
 
+    /// Seconds without scheduler progress before /health returns 503 (0 disables)
+    #[arg(
+        long,
+        env = "MLXCEL_STALL_TIMEOUT",
+        default_value_t = 0,
+        value_name = "SECONDS"
+    )]
+    stall_timeout: u64,
+
     /// Seconds live connections get to finish after SIGTERM or SIGINT (#3483)
     ///
     /// On the first signal the server stops accepting, lets in-flight
@@ -2987,6 +2996,7 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         timeout_was_set: long_cli_flag_was_set("timeout")
             || std::env::var_os("LLAMA_ARG_TIMEOUT").is_some(),
         decode_timeout: args.decode_timeout,
+        stall_timeout: args.stall_timeout,
         shutdown_timeout: args.shutdown_timeout,
         sleep_idle_seconds: args.sleep_idle_seconds,
         decode_timeout_was_set: long_cli_flag_was_set("decode-timeout")

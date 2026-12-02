@@ -2360,6 +2360,15 @@ pub(crate) struct ServeArgs {
     )]
     decode_timeout: u64,
 
+    /// Seconds without scheduler progress before /health returns 503 (0 disables)
+    #[arg(
+        long,
+        env = "MLXCEL_STALL_TIMEOUT",
+        default_value_t = 0,
+        value_name = "SECONDS"
+    )]
+    stall_timeout: u64,
+
     /// Seconds live connections get to finish after SIGTERM or SIGINT (#3483)
     ///
     /// On the first signal the server stops accepting, lets in-flight

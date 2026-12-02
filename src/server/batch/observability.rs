@@ -156,6 +156,10 @@ pub struct HistogramSnapshot {
 /// exactness is not required for monitoring -- slight staleness is
 /// acceptable and avoids unnecessary memory barriers on the hot path.
 pub struct BatchObservability {
+    /// Last scheduler progress (or arrival of the first request), zero while idle.
+    pub last_step_unix_ms: AtomicU64,
+    /// Progress timestamp for which a probe already logged a stall.
+    last_logged_stall: AtomicU64,
     // -- Counters (monotonically increasing) --
     /// Total sequences that entered the prefill stage.
     pub sequences_started: AtomicU64,
@@ -352,9 +356,44 @@ impl Default for BatchObservability {
 }
 
 impl BatchObservability {
+    /// Arm the probe before starting the first request, which may itself hang.
+    /// Additional arrivals must not extend the deadline for existing work.
+    pub(crate) fn scheduler_has_work(&self) {
+        if self.last_step_unix_ms.load(Ordering::Relaxed) == 0 {
+            self.record_scheduler_step();
+        }
+    }
+
+    pub(crate) fn record_scheduler_step(&self) {
+        let now = crate::server::clock::unix_millis_now().max(1) as u64;
+        self.last_step_unix_ms.store(now, Ordering::Relaxed);
+    }
+
+    pub(crate) fn scheduler_idle(&self) {
+        self.last_step_unix_ms.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_stalled(&self, timeout_seconds: u64) -> bool {
+        if timeout_seconds == 0 {
+            return false;
+        }
+        let last = self.last_step_unix_ms.load(Ordering::Relaxed);
+        let now = crate::server::clock::unix_millis_now().max(0) as u64;
+        let elapsed_ms = now.saturating_sub(last);
+        if last == 0 || elapsed_ms <= timeout_seconds.saturating_mul(1000) {
+            return false;
+        }
+        if self.last_logged_stall.fetch_max(last, Ordering::Relaxed) < last {
+            tracing::error!(elapsed_ms, timeout_seconds, "Engine stalled");
+        }
+        true
+    }
+
     /// Create a zeroed observability instance.
     pub fn new() -> Self {
         Self {
+            last_step_unix_ms: AtomicU64::new(0),
+            last_logged_stall: AtomicU64::new(0),
             sequences_started: AtomicU64::new(0),
             sequences_completed: AtomicU64::new(0),
             total_prefill_tokens: AtomicU64::new(0),

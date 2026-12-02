@@ -89,6 +89,8 @@ pub struct ServerStartupInput {
     pub timeout: u64,
     pub timeout_was_set: bool,
     pub decode_timeout: u64,
+    /// Scheduler stall threshold in seconds (zero disables).
+    pub stall_timeout: u64,
     pub decode_timeout_was_set: bool,
     /// `--shutdown-timeout` / `MLXCEL_SHUTDOWN_TIMEOUT` (#3483): the HTTP
     /// drain bound after SIGTERM or SIGINT, in seconds.
@@ -1179,6 +1181,7 @@ impl ServerStartupInput {
             http_timeout: self.timeout,
             shutdown_timeout: self.shutdown_timeout,
             decode_timeout: self.decode_timeout,
+            stall_timeout: self.stall_timeout,
             sleep_idle_seconds: self.sleep_idle_seconds,
             api_prefix,
             webui_enabled: self.webui_enabled,
