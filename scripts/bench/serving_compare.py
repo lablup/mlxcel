@@ -849,7 +849,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.external and len(engines) != 1:
         raise SystemExit("--external benchmarks one running server: pass exactly one --engine")
 
-    now = dt.datetime.now(dt.UTC)
+    now = dt.datetime.now(dt.timezone.utc)
     run_id = now.strftime("%Y%m%dT%H%M%SZ")
     out_dir = args.out_dir or (REPO_ROOT / "bench_results" / "serving" / run_id)
 
