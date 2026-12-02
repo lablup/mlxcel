@@ -146,6 +146,18 @@ pub struct MemoryPlanInputs {
     pub kv_need_bytes: u64,
 }
 
+impl MemoryPlanInputs {
+    /// Memory the plan reserves for transient buffers: the larger of the
+    /// activation peak and the buffer-cache bound, not their sum. The buffers
+    /// the cache keeps are freed activations that the next forward reuses, so
+    /// the two occupy the same bytes; an unbounded cache (0) leaves the
+    /// activation peak.
+    #[must_use]
+    pub fn transient_bytes(&self) -> u64 {
+        self.activation_peak_bytes.max(self.cache_limit_bytes)
+    }
+}
+
 /// The resolved plan.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MemoryPlan {
@@ -184,19 +196,18 @@ fn gib(bytes: u64) -> f64 {
 pub fn compute_memory_plan(inputs: MemoryPlanInputs) -> Result<MemoryPlan, String> {
     let utilization = inputs.utilization.clamp(f64::MIN_POSITIVE, 1.0);
     let utilization_cap_bytes = (inputs.total_bytes as f64 * utilization).floor() as u64;
+    let transient = inputs.transient_bytes();
     let committed = inputs
         .active_after_load_bytes
-        .saturating_add(inputs.activation_peak_bytes)
-        .saturating_add(inputs.workspace_bytes)
-        .saturating_add(inputs.cache_limit_bytes);
+        .saturating_add(transient)
+        .saturating_add(inputs.workspace_bytes);
     let kv_from_utilization_bytes = utilization_cap_bytes.saturating_sub(committed);
     let kv_from_free_bytes = (inputs.free_bytes > 0).then(|| {
         let margin = inputs.total_bytes.saturating_sub(utilization_cap_bytes);
         inputs
             .free_bytes
-            .saturating_sub(inputs.activation_peak_bytes)
+            .saturating_sub(transient)
             .saturating_sub(inputs.workspace_bytes)
-            .saturating_sub(inputs.cache_limit_bytes)
             .saturating_sub(margin)
     });
     let kv_budget_bytes = kv_from_free_bytes.map_or(kv_from_utilization_bytes, |free| {
@@ -254,7 +265,8 @@ impl MemoryPlan {
 }
 
 /// Run one profile prefill of `tokens` tokens and return the peak MLX memory
-/// it needed above what was active before it (the activation peak).
+/// it needed above what was active before it, minus what stays alive after
+/// it (the profile's own KV and logits): the transient activation peak.
 ///
 /// Runs on throwaway caches from [`LanguageModel::make_caches`] and a fresh
 /// runtime state, both released afterwards, and clears the buffer cache so
@@ -265,17 +277,21 @@ pub fn profile_activation_peak<M: LanguageModel + ?Sized>(model: &M, tokens: usi
     let baseline = mlxcel_core::memory::active_memory();
     mlxcel_core::memory::reset_peak_memory();
     model.reset_runtime_state();
-    {
+    let retained = {
         let ids: Vec<i32> = vec![0; tokens];
         let input = mlxcel_core::from_slice_i32(&ids, &[1, tokens as i32]);
         let mut caches = model.make_caches();
         let logits = model.forward_last_logits(&input, &mut caches, None, tokens - 1);
         mlxcel_core::eval(&logits);
-    }
+        // What is still alive here is the profile's own KV (the throwaway
+        // caches, or the model's fallback state) and the last-row logits:
+        // KV the plan already counts per layer, not transient activation.
+        mlxcel_core::memory::active_memory().saturating_sub(baseline)
+    };
     let peak = mlxcel_core::memory::peak_memory();
     model.reset_runtime_state();
     mlxcel_core::memory::clear_cache();
-    peak.saturating_sub(baseline)
+    peak.saturating_sub(baseline).saturating_sub(retained)
 }
 
 #[cfg(test)]
