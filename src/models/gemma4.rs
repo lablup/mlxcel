@@ -2360,9 +2360,14 @@ impl Attention {
         };
         let rope_offsets: Option<&[i32]> = divergent_rows.map(|ctx| ctx.ve);
 
+        // A fused projection yields k and v with q; keep them so the k/v
+        // branch below does not run the whole GEMV a second time (MLX does
+        // not merge two identical matmul nodes).
+        let mut fused_kv = None;
         let q_proj_out = match &self.projection {
             AttentionProjection::Fused(proj) => {
-                let (q, _, _) = proj.forward(x);
+                let (q, k, v) = proj.forward(x);
+                fused_kv = Some((k, v));
                 q
             }
             AttentionProjection::Separate { q_proj, .. }
@@ -2470,8 +2475,16 @@ impl Attention {
             return (self.project_output(&attn_out, b, l), None);
         }
 
-        let (new_keys, new_values) =
-            self.project_kv_tensors(x, b, l, offset, rope_offsets, tree_positions, row_rope);
+        let (new_keys, new_values) = self.project_kv_tensors(
+            x,
+            fused_kv,
+            b,
+            l,
+            offset,
+            rope_offsets,
+            tree_positions,
+            row_rope,
+        );
         if l == 1
             && mask.is_none()
             && !mtp_verify
@@ -2570,6 +2583,7 @@ impl Attention {
     fn project_kv_tensors(
         &self,
         x: &MlxArray,
+        fused_kv: Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
         b: i32,
         l: i32,
         offset: i32,
@@ -2579,7 +2593,10 @@ impl Attention {
     ) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>) {
         let (raw_keys, raw_values) = match &self.projection {
             AttentionProjection::Fused(proj) => {
-                let (_, k, v) = proj.forward(x);
+                let (k, v) = fused_kv.unwrap_or_else(|| {
+                    let (_, k, v) = proj.forward(x);
+                    (k, v)
+                });
                 (k, Some(v))
             }
             AttentionProjection::Separate { k_proj, v_proj, .. } => {

@@ -231,3 +231,12 @@ s15-15,2026-12-02,15-gemv-depth,model,deeper loads + gate/up stacked,test-fast,o
 s15-16,2026-12-02,15-gemv-depth,model,deeper loads,test-fast,on,load,peak_memory,38.58,GB,
 s15-17,2026-12-02,15-gemv-depth,model,deeper loads + gate/up stacked,test-fast,on,load,peak_memory,40.44,GB,
 s15-18,2026-12-02,15-gemv-depth,model,gate/up stacked alone (step 13 kernel),test-fast,on,pp512/tg256 warmup200,decode,89.71,tok/s,second run; first run 83.25 outlier
+s16-01,2026-12-03,16-fused-qkv,model,separate q/k/v,test-fast,on,pp512/tg256 warmup200,decode,91.21,tok/s,
+s16-02,2026-12-03,16-fused-qkv,model,separate q/k/v,test-fast,on,pp512/tg256 warmup200,decode,90.89,tok/s,
+s16-03,2026-12-03,16-fused-qkv,model,separate q/k/v,test-fast,on,pp512/tg256 warmup200,decode,90.92,tok/s,
+s16-04,2026-12-03,16-fused-qkv,model,fused q/k/v one GEMV,test-fast,on,pp512/tg256 warmup200,decode,91.05,tok/s,MLXCEL_GEMMA4_ENABLE_FUSED_QKV=1
+s16-05,2026-12-03,16-fused-qkv,model,fused q/k/v one GEMV,test-fast,on,pp512/tg256 warmup200,decode,91.37,tok/s,MLXCEL_GEMMA4_ENABLE_FUSED_QKV=1
+s16-06,2026-12-03,16-fused-qkv,model,fused q/k/v one GEMV,test-fast,on,pp512/tg256 warmup200,decode,91.01,tok/s,MLXCEL_GEMMA4_ENABLE_FUSED_QKV=1
+s16-07,2026-12-03,16-fused-qkv,model,separate q/k/v sliding layers,test-fast,on,nsys graph node trace,kernel_time,61.7,us,q 26.9 + k 17.4 + v 17.4 per layer
+s16-08,2026-12-03,16-fused-qkv,model,fused q/k/v sliding layers,test-fast,on,nsys graph node trace,kernel_time,29.0,us,one N=16384 GEMV per layer
+s16-09,2026-12-03,16-fused-qkv,model,decode step,test-fast,on,nsys graph node trace,overlapped_kernel_time,4.95,ms,per token; about 110 streams in the graph

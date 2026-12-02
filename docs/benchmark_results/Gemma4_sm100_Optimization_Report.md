@@ -386,6 +386,21 @@ The deeper load matched split-K on the down projection without a workspace or a 
 
 Greedy text is unchanged. Stacking gate and up at load (the projections becoming views of one plane, one GEMV per decode step) was bit-identical and worth 37.6 against 44.2 us alone, but on top of the deeper loads it added 0.15 tok/s while raising the load-time peak from 38.6 to 40.4 GB, so it was parked in [`src/lib/mlxcelverse/parked/`](../../src/lib/mlxcelverse/parked/README.md) with the other patches.
 
+## Step 16: one GEMV for q, k and v (no gain; the graph already runs them concurrently)
+
+With graphs on, the sliding layers' bf16 projections looked slow per kernel: q (N = 8192) at 26.9 us and k, v (N = 4096) at 17.4 us each, 2.5 to 3.3 TB/s, against 5.7 TB/s for the full layers' N = 16384 q. Gemma 4 already has a concatenated projection behind `MLXCEL_GEMMA4_ENABLE_FUSED_QKV`, documented as slower on 31B decode. It was slower for a plain reason: the q branch and the k/v branch each called the fused projection, and MLX does not merge two identical matmul nodes, so the whole GEMV ran twice. The attention now hands the k and v from the q branch's call to the k/v branch.
+
+With that fix the sliding layers run one N = 16384 GEMV at 29.0 us in place of 61.7 us of separate kernels (1.6 ms of kernel time per token), and greedy text is unchanged, but decode does not move:
+
+| pp512/tg256, graphs on, warmup 200 | Decode tok/s |
+|---|---|
+| Separate q/k/v | 91.21, 90.89, 90.92 |
+| Fused, one GEMV | 91.05, 91.37, 91.01 |
+
+The trace explains it. MLX's CUDA graph for a decode step spreads its nodes over about 110 streams, and about 5 ms of kernel time per token overlaps with other kernels. The q, k and v GEMVs are independent nodes, so they already run at the same time and share the memory bandwidth; their per-kernel rates understate the combined rate, and merging them only changes how the same bytes are scheduled. The same holds for the gate and up projections, which is why stacking them in Step 15 gained 0.2%. Kernel sums from `--cuda-graph-trace=node` overstate the time per token for the same reason; only the union of busy intervals or the measured tok/s says what a change is worth.
+
+The fused projection stays opt-in. The fix is kept because without it the opt-in path computes the projection twice on every backend.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -410,7 +425,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | MTP: hardware-unpack multi-row kernel, host time between drafter and verify | open |
 | Small kernels around attention: RMSNorm (hidden and per-head), RoPE, elementwise; fusion candidates | hidden-size sandwich norms done, Step 13 (83.1 to 88.5 tok/s); attention prologue fusion measured no gain with graphs on, Step 14 |
 | NVFP4 MLP GEMV memory depth | done, Step 15 (down 29.6 to 23.9 us, decode 88.5 to 91.2 tok/s); gate/up stacking measured +0.2%, parked |
-| bf16 attention GEMVs: q/k/v in one launch, small-N shapes at 4.1 to 4.7 TB/s | open |
+| bf16 attention GEMVs: q/k/v in one launch | measured, Step 16: one GEMV saves 1.6 ms of kernel time and no wall time, since the graph already runs q, k and v concurrently; stays opt-in |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |
 | Prefill `ternary_g_nd` (11% of a 2048-token prefill) | open |
