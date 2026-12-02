@@ -345,7 +345,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     }
   }
 
-  // [mlxcel] NVFP4 prefill on compute capability 10.x: dequantize the weight
+  // [mlxcel] NVFP4 and MXFP8 prefill on compute capability 10.x: dequantize the weight
   // to the activation dtype once and run a cuBLASLt GEMM. qmm_sm80 is an
   // Ampere-style mma.sync kernel that dequantizes inside its mainloop; on a
   // B200 it ran Gemma 4 31B's 2048 x 21504 x 5376 MLP projection in 1.72 ms
@@ -363,7 +363,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       return std::atoi(e);
     }();
     const int64_t rows = static_cast<int64_t>(x.size()) / K;
-    if (min_rows > 0 && rows >= min_rows && mode_ == QuantizationMode::Nvfp4 &&
+    if (min_rows > 0 && rows >= min_rows &&
+        (mode_ == QuantizationMode::Nvfp4 || mode_ == QuantizationMode::Mxfp8) &&
         inputs.size() == 3 && transpose_ && w.ndim() == 2 &&
         (x.dtype() == bfloat16 || x.dtype() == float16) &&
         out.dtype() == x.dtype() &&

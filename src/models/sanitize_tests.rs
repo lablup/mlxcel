@@ -2734,3 +2734,19 @@ fn nvfp4_device_transcode_declines_a_scale_plane_of_the_wrong_shape() {
     assert_eq!(mlxcel_core::array_dtype(weight), dtype::UINT8);
     assert!(!weights.contains_key("layer.global_scale"));
 }
+
+#[test]
+fn dense_attention_quant_mode_parses_only_the_two_block_float_modes() {
+    use super::sanitize::{DenseAttnQuant, dense_attention_quant_mode_from};
+    assert_eq!(
+        dense_attention_quant_mode_from(Some("mxfp8")),
+        Some(DenseAttnQuant::Mxfp8)
+    );
+    assert_eq!(
+        dense_attention_quant_mode_from(Some(" NVFP4 ")),
+        Some(DenseAttnQuant::Nvfp4)
+    );
+    assert_eq!(dense_attention_quant_mode_from(Some("bf16")), None);
+    assert_eq!(dense_attention_quant_mode_from(Some("")), None);
+    assert_eq!(dense_attention_quant_mode_from(None), None);
+}

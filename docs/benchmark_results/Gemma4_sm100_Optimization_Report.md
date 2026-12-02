@@ -268,6 +268,22 @@ At 32 concurrent requests the GPU sat at 172 to 175 GB of 179 GB in every arm, a
 
 That is the structural gap to vLLM and SGLang, which plan memory once at startup, keep a fixed KV pool sized per layer type (sliding layers hold only their window, FP8 KV), replay CUDA graphs captured per padded batch-size bucket with fixed input buffers, run each decode step's attention and GEMMs for the whole batch in single launches, and overlap the scheduler's host work with the GPU. mlxcel's server builds a new graph and new buffers per step.
 
+## Main regression from #3334 (fixed upstream in #3676)
+
+After rebasing on main the engine-path decode fell from 83 to 60 tok/s on this branch. Bisected on the stock arm (every switch this branch adds turned off, CUDA graphs on): the parent of #3334 decodes at 63.16 and 63.14 tok/s, #3334 itself at 49.94 and 51.02. #3334 put FP16 Gemma 3 and Gemma 4 sliding layers in window-bounded paged blocks on every backend. On CUDA that replaced one `sdpa_vector` per sliding layer (1.34 ms per token) with a paged-attention plus merge kernel pair (about 2.2 ms), and the paged v2 launcher builds four host arrays per layer per step, which land in managed memory and force graph updates: the GPU went from 96.6% to 77.9% busy. Issue #3675 and PR #3676 (merged) default paged sliding off on CUDA (`MLXCEL_PAGED_SLIDING`), and the branch rebased on it decodes at 83.25 and 83.15 tok/s again. Making the paged path fast on CUDA is #3667 and #3668 under epic #3671.
+
+## Step 10: requantize the bf16 attention projections (opt-in)
+
+`MLXCEL_DENSE_ATTN_QUANT=mxfp8|nvfp4` requantizes the dense text attention projections at load and registers their layout so Gemma 4's `quant_params_for` loads them (an 8-bit group-32 plane has the same packed shape as a 4-bit group-64 one, so the shapes alone cannot tell). The dequantize + cuBLASLt prefill path now also takes MXFP8.
+
+| Attention projections | pp512 prefill | tg128 decode | Resident | Trace vs bf16: top-1 changes on decided positions (gap >= 2) |
+|-----------------------|---------------|--------------|----------|----------------------------------------------------|
+| bf16 (checkpoint) | 4444 tok/s | 84.2 tok/s | 32.6 GB | |
+| MXFP8 | 3658 tok/s | 87.8 tok/s | 24.4 GB | 0.68% (2 of 295), none above a gap of 3.1 |
+| NVFP4 | 3768 tok/s | 90.6 tok/s | 20.5 GB | 14.9% (44 of 295), some above a gap of 10 |
+
+The trace uses chunk mode (64 tokens x 8 chunks of README prose, no separate prefill); the weights it compares are the same ones decode multiplies, since every dequantization involved is exact. NVFP4 attention changes decided predictions, which is presumably why ModelOpt excluded attention from quantization; MXFP8 changes only near-ties. The decode gain is small because, with CUDA graphs on, decode is no longer dominated by attention weight bytes, and prefill pays a dequantization per attention projection. It stays opt-in; MXFP8 is the safer choice.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -300,6 +316,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Server batched decode: MLP rows 9 to 32 fell to qmm_sm80 | done, Step 8 (TPOT at c=8 74.9 to 50.3 ms) |
 | Server batched decode host time: unconditional cache release between steps | done, Step 9 (c=8 TPOT 48.6 to 42.6 ms; c=1 23.1 to 17.9 ms) |
 | Server architecture: static memory plan, per-layer-type KV pool, bucketed CUDA graph replay with fixed buffers, whole-batch kernels, host/GPU overlap, token-budget scheduling | proposed as an epic; the remaining gap to vLLM and SGLang is structural |
+| Requantized attention projections (opt-in, Step 10) | done; MXFP8 +4% decode at near-tie-only changes, NVFP4 rejected on quality |
 | tcgen05 `kind::f8f6f4` GEMV (FP4 weights expanded inside the tensor core, FP8 activations, W4A8) | planned; changes numerics, measured with the logit trace |
 | Server single-stream decode 22.5 ms against 12.0 ms on the engine path | next |
 | Paged KV slab sized as full attention at the slot window in fp16; sliding layers and FP8 KV not used; `auto` budget unrelated to free memory | open |

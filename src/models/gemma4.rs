@@ -136,6 +136,12 @@ impl QuantizationArgs {
     /// falling back to the root defaults for that field, rather than
     /// silently mis-routing the load (issue #691).
     fn quant_params_for(&self, prefix: &str) -> QuantizationParams {
+        // A dense projection requantized at load (`MLXCEL_DENSE_ATTN_QUANT`)
+        // uses its new block-float layout whatever the checkpoint declares.
+        if let Some((group_size, bits)) = crate::models::sanitize::dense_requantized_params(prefix)
+        {
+            return QuantizationParams { group_size, bits };
+        }
         let mut params = QuantizationParams {
             group_size: self.group_size as i32,
             bits: self.bits as i32,
@@ -429,6 +435,10 @@ impl TextConfig {
     }
 
     pub(crate) fn quant_params_for(&self, prefix: &str) -> QuantizationParams {
+        if let Some((group_size, bits)) = crate::models::sanitize::dense_requantized_params(prefix)
+        {
+            return QuantizationParams { group_size, bits };
+        }
         self.quantization
             .as_ref()
             .map(|q| q.quant_params_for(prefix))
@@ -2921,8 +2931,10 @@ impl Attention {
                 q_proj: UnifiedLinear::from_weights(
                     weights,
                     &format!("{}.q_proj", prefix),
-                    config.group_size(),
-                    config.bits(),
+                    config
+                        .quant_params_for(&format!("{}.q_proj", prefix))
+                        .group_size,
+                    config.quant_params_for(&format!("{}.q_proj", prefix)).bits,
                 )?,
             }
         } else if use_k_eq_v {
@@ -2930,14 +2942,18 @@ impl Attention {
                 q_proj: UnifiedLinear::from_weights(
                     weights,
                     &format!("{}.q_proj", prefix),
-                    config.group_size(),
-                    config.bits(),
+                    config
+                        .quant_params_for(&format!("{}.q_proj", prefix))
+                        .group_size,
+                    config.quant_params_for(&format!("{}.q_proj", prefix)).bits,
                 )?,
                 k_proj: UnifiedLinear::from_weights(
                     weights,
                     &format!("{}.k_proj", prefix),
-                    config.group_size(),
-                    config.bits(),
+                    config
+                        .quant_params_for(&format!("{}.k_proj", prefix))
+                        .group_size,
+                    config.quant_params_for(&format!("{}.k_proj", prefix)).bits,
                 )?,
                 v_proj: None,
             }
@@ -2956,20 +2972,26 @@ impl Attention {
                 q_proj: UnifiedLinear::from_weights(
                     weights,
                     &format!("{}.q_proj", prefix),
-                    config.group_size(),
-                    config.bits(),
+                    config
+                        .quant_params_for(&format!("{}.q_proj", prefix))
+                        .group_size,
+                    config.quant_params_for(&format!("{}.q_proj", prefix)).bits,
                 )?,
                 k_proj: UnifiedLinear::from_weights(
                     weights,
                     &format!("{}.k_proj", prefix),
-                    config.group_size(),
-                    config.bits(),
+                    config
+                        .quant_params_for(&format!("{}.k_proj", prefix))
+                        .group_size,
+                    config.quant_params_for(&format!("{}.k_proj", prefix)).bits,
                 )?,
                 v_proj: Some(UnifiedLinear::from_weights(
                     weights,
                     &format!("{}.v_proj", prefix),
-                    config.group_size(),
-                    config.bits(),
+                    config
+                        .quant_params_for(&format!("{}.v_proj", prefix))
+                        .group_size,
+                    config.quant_params_for(&format!("{}.v_proj", prefix)).bits,
                 )?),
             }
         };
@@ -2990,8 +3012,10 @@ impl Attention {
             o_proj: UnifiedLinear::from_weights(
                 weights,
                 &format!("{}.o_proj", prefix),
-                config.group_size(),
-                config.bits(),
+                config
+                    .quant_params_for(&format!("{}.o_proj", prefix))
+                    .group_size,
+                config.quant_params_for(&format!("{}.o_proj", prefix)).bits,
             )?,
             q_norm: RMSNorm::new(
                 get_weight_copy(weights, &format!("{}.q_norm.weight", prefix))?,

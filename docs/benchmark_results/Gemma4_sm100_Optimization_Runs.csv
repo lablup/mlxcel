@@ -175,3 +175,12 @@ s9-06,2026-12-02,9-step-cache-clear,server,pressure + --kv-cache-budget 30GB,tes
 s9-07,2026-12-02,9-step-cache-clear,server,pressure + MLXCEL_CACHE_LIMIT=16GB,test-fast,default,random 512 in 128 out concurrency 32,mean_tpot,138.81,ms,202.2 tok/s; GPU 129 GB
 s9-08,2026-12-02,9-step-cache-clear,server,pressure + MLXCEL_CACHE_LIMIT=48GB,test-fast,default,random 512 in 128 out concurrency 32,mean_tpot,138.68,ms,203.7 tok/s; GPU 145 GB
 s9-p1,2026-12-02,9-step-cache-clear,server,profile at concurrency 8 after the policy (graph-level trace),test-fast,on,nsys,graph_gpu_time,16.6,percent,cudaFree 99701 calls 4.9 s; cudaMallocManaged 99407; cudaGraphAddKernelNode 1.04M
+r-01,2026-12-02,regression-3334,model,parent of #3334 (b6757354) stock,test-fast,on,pp512/tg128,decode,63.16,tok/s,two runs 63.16 and 63.14
+r-02,2026-12-02,regression-3334,model,#3334 (5e167c2a) stock,test-fast,on,pp512/tg128,decode,49.94,tok/s,two runs 49.94 and 51.02
+r-03,2026-12-02,regression-3334,model,main + MLXCEL_PAGED_SLIDING=0 stock,test-fast,on,pp512/tg128,decode,63.30,tok/s,fixed upstream in #3676 (issue #3675)
+r-04,2026-12-02,regression-3334,model,this branch rebased on the fix,test-fast,default,pp512/tg128,decode,83.25,tok/s,83.15 on a second run
+s10-01,2026-12-02,10-dense-attn-quant,model,attention bf16 (checkpoint),test-fast,default,pp512/tg128,decode,84.16,tok/s,prefill 4443.76; 32.64 GB resident
+s10-02,2026-12-02,10-dense-attn-quant,model,MLXCEL_DENSE_ATTN_QUANT=mxfp8,test-fast,default,pp512/tg128,decode,87.82,tok/s,prefill 3657.95; 24.42 GB resident
+s10-03,2026-12-02,10-dense-attn-quant,model,MLXCEL_DENSE_ATTN_QUANT=nvfp4,test-fast,default,pp512/tg128,decode,90.57,tok/s,prefill 3768.06; 20.45 GB resident
+s10-q1,2026-12-02,10-dense-attn-quant,model,trace mxfp8 vs bf16 attention,test-fast,n/a,README 64x8 chunks,decided_disagreement,0.678,percent,2 of 295 at gap >= 2; none above gap 3.125
+s10-q2,2026-12-02,10-dense-attn-quant,model,trace nvfp4 vs bf16 attention,test-fast,n/a,README 64x8 chunks,decided_disagreement,14.915,percent,44 of 295; disagreements reach gap > 10
