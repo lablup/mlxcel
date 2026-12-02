@@ -15,10 +15,12 @@
 | `src/webui/assets/` | `MLXCEL_REQUIRE_WEBUI_BUNDLE` | 결과 |
 |---|---|---|
 | `index.html`, `mlxcel-webui-manifest.json`, `third-party-licenses.txt`가 모두 있음 | 무관 | 실제 번들 임베드 |
-| 없거나 일부만 있음 | 미설정 또는 `0` | 커밋된 `src/webui/placeholder/`를 임베드하고 cargo 경고 출력 |
+| 없거나 일부만 있음 | 미설정, 빈 값, `0` 또는 `false` | 커밋된 `src/webui/placeholder/`를 임베드하고 cargo 경고 출력 |
 | 없거나 일부만 있음 | `1` | 빌드 실패 |
 
 플레이스홀더 `/webui/` 페이지는 WebUI가 빌드되지 않았으니 `make webui`를 실행하라고 안내합니다. 서버와 API는 그대로 동작하며, 서버는 플레이스홀더를 마운트할 때 경고 로그를 남깁니다. 플레이스홀더 매니페스트는 번들과 같은 스키마에 `"placeholder": true`를 더한 형태라서 `manifest_json()`을 읽는 코드도 그대로 동작합니다. 따라서 Node가 없어도 기본 feature로 `cargo build`가 됩니다. 릴리스 빌드는 `MLXCEL_REQUIRE_WEBUI_BUNDLE=1`로 빌드하므로 플레이스홀더가 릴리스에 들어갈 수 없습니다. `build.rs`는 `src/webui/` 아래가 바뀌면 다시 실행되므로 번들을 만들거나 지우면 다음 `cargo build`에 반영됩니다. 다만 번들이 완전한지만 확인하고 현재 프런트엔드 소스와 일치하는지는 확인하지 않습니다. 프런트엔드를 바꾼 뒤에는 `make webui`를 다시 실행하거나, 없거나 오래된 번들을 먼저 다시 빌드하는 `make serve-webui`를 쓰세요.
+
+기존 체크아웃: 번들 커밋을 중단한 변경(#3683)을 pull하면 그동안 추적되던 `src/webui/assets/` 파일이 삭제되므로, 다음 `cargo build`는 플레이스홀더를 임베드하고 cargo 경고를 출력합니다. 실제 WebUI를 되찾으려면 `make webui`를 실행한 뒤 다시 빌드하세요. `src/webui/assets/`에 로컬 변경(다시 빌드했지만 커밋하지 않은 번들)이 있어 `git pull`이 거부되면 먼저 `git restore src/webui/assets`로 버리세요. 번들은 어차피 다시 생성됩니다. #3683 이전의 브랜치나 태그를 체크아웃하면 무시 대상인 생성 번들이 그 커밋의 추적 파일로 바뀌고, 다시 돌아오면 삭제되므로 돌아온 뒤 `make webui`를 다시 실행하세요.
 
 ## 표준 빌드 파이프라인
 

@@ -15,10 +15,12 @@ The root `build.rs` (`build_support/webui_bundle.rs`) picks the tree at compile 
 | `src/webui/assets/` | `MLXCEL_REQUIRE_WEBUI_BUNDLE` | Result |
 |---|---|---|
 | Has `index.html`, `mlxcel-webui-manifest.json` and `third-party-licenses.txt` | any | Embeds the real bundle |
-| Missing or incomplete | unset or `0` | Embeds the committed placeholder in `src/webui/placeholder/` and prints a cargo warning |
+| Missing or incomplete | unset, empty, `0` or `false` | Embeds the committed placeholder in `src/webui/placeholder/` and prints a cargo warning |
 | Missing or incomplete | `1` | Fails the build |
 
 The placeholder `/webui/` page says the WebUI was not built and to run `make webui`; the server and its APIs work normally, and the server logs a warning when it mounts the placeholder. Its manifest has the bundle's schema with `"placeholder": true`, so `manifest_json()` consumers keep working. A Node-less `cargo build` therefore still compiles with the default features. Release builds set `MLXCEL_REQUIRE_WEBUI_BUNDLE=1`, so a release can never ship the placeholder. `build.rs` reruns when anything under `src/webui/` changes, so building or deleting the bundle takes effect on the next `cargo build`. It checks only that the bundle is complete, not that it matches the current frontend sources: rerun `make webui` after a frontend change, or use `make serve-webui`, which rebuilds a missing or stale bundle first.
+
+Existing checkouts: pulling the change that stopped committing the bundle (#3683) deletes the formerly tracked files under `src/webui/assets/`, so the next `cargo build` embeds the placeholder and prints the cargo warning; run `make webui` and rebuild to get the real WebUI back. If `git pull` refuses because `src/webui/assets/` has local changes (a bundle rebuilt but not committed), discard them with `git restore src/webui/assets` first; the bundle is regenerated anyway. Checking out a branch or tag from before #3683 replaces the ignored generated bundle with that commit's tracked copy, and switching back removes it, so run `make webui` again after returning.
 
 ## Canonical build pipeline
 
