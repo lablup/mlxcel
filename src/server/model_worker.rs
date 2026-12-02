@@ -814,7 +814,19 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // #3666: an FP8 pool stores one byte per element, so every
                 // pool-side size (block cost, slabs, retained rows) halves.
                 // Layers outside the pool keep f16.
-                let pool_one_byte = sched_config.kv_cache_mode.is_paged_fp8();
+                // A family with model-owned layer state that does not keep its
+                // layers in the pool (Gemma 4 with `MLXCEL_PAGED_SLIDING`
+                // unset, the CUDA default since #3676) decodes from dense f16
+                // caches, so its plan keeps counting two bytes.
+                let pool_one_byte = sched_config.kv_cache_mode.is_paged_fp8()
+                    && (model.layer_state_kinds().is_none()
+                        || model.supports_paged_sliding_state());
+                if sched_config.kv_cache_mode.is_paged_fp8() && !pool_one_byte {
+                    tracing::info!(
+                        "fp8_e4m3 KV selected, but this model keeps its KV caches dense on this \
+                         path (MLXCEL_PAGED_SLIDING unset); they stay f16 and are planned at f16"
+                    );
+                }
                 let paged_kv_scales = if pool_one_byte {
                     crate::cli::kv_fp8::read_checkpoint_kv_scales(&model_path, model.num_layers())
                 } else {

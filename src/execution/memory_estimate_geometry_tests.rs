@@ -264,7 +264,8 @@ fn fp8_pool_doubles_the_block_budget_at_the_same_bytes() {
         paged_block_bytes_with_geometry(tmp.path(), 60, BLOCK, false, Some(&geometry)).unwrap();
     let fp8 =
         paged_block_bytes_with_geometry(tmp.path(), 60, BLOCK, true, Some(&geometry)).unwrap();
-    assert_eq!(fp8 * 2, f16);
+    // The per-block mean over 60 layers truncates, so allow one byte.
+    assert!(f16.abs_diff(fp8 * 2) <= 1, "{fp8} x 2 vs {f16}");
     let budget = |one_byte| {
         resolve_paged_block_budget_with_geometry(
             tmp.path(),

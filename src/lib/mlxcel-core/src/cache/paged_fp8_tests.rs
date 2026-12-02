@@ -163,7 +163,15 @@ fn fp8_copy_on_write_keeps_bytes() {
     p.write_prefill(&mut b, 0, &k2, &k2).unwrap();
     let (kb, _) = p.gather_visible(&b, 0).unwrap().unwrap();
     let kb = to_f32(&kb);
-    assert_eq!(&kb[..], &before[..], "b's prefix must be a's bytes");
+    // Gathered as [1, H, L, D]: compare each head's first 6 positions.
+    let (heads, d) = (2, 64);
+    for h in 0..heads {
+        assert_eq!(
+            &kb[h * 9 * d..h * 9 * d + 6 * d],
+            &before[h * 6 * d..(h + 1) * 6 * d],
+            "head {h}: b's prefix must be a's bytes"
+        );
+    }
     let (ka2, _) = p.gather_visible(&a, 0).unwrap().unwrap();
     assert_eq!(to_f32(&ka2), before, "a is untouched by b's write");
 }
@@ -213,7 +221,12 @@ fn fp8_fused_decode_matches_f16_reference() {
         .paged_decode_batched_with_floor(&q, &r16, 0, scale, 0)
         .unwrap();
     let out16 = out16.expect("f16 fused decode");
+    assert!(
+        matches!(outcome8, crate::paged_v2::PagedDecodeOutcome::Fused { .. }),
+        "fp8 pool must take the fused v2 launch, got {outcome8:?}"
+    );
     let e = rms(&to_f32(&out8), &to_f32(&out16));
+    eprintln!("fp8 vs f16 fused decode RMS {e:.3e}");
     assert!(e < 2e-2, "fp8 vs f16 fused RMS {e}");
 
     // The fp8 kernel and the dequantizing gather read the same bytes.
@@ -231,6 +244,7 @@ fn fp8_fused_decode_matches_f16_reference() {
         gathered.extend(to_f32(&ffi::matmul(&p, &ffi::astype(&v, dtype::FLOAT32))));
     }
     let e = rms(&to_f32(&out8), &gathered);
+    eprintln!("fp8 kernel vs fp8 gather RMS {e:.3e}");
     assert!(e < 5e-3, "fp8 kernel vs fp8 gather RMS {e}");
 }
 
