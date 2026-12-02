@@ -44,7 +44,7 @@ use crate::vision::processors::nemotron_h_nano_omni::{
     NemotronHNanoOmniImageInput, NemotronHNanoOmniImageProcessor,
 };
 use mlxcel_core::cache::SequenceId;
-use mlxcel_core::layers::{KVCache, RMSNorm, UnifiedLinear};
+use mlxcel_core::layers::{KVCache, LayerNorm, RMSNorm, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
@@ -140,6 +140,10 @@ pub struct NemotronHNanoOmniVlModel {
     pub projector: NemotronHNanoOmniProjector,
     pub processor: NemotronHNanoOmniImageProcessor,
     pub config: NemotronHNanoOmniVlConfig,
+    /// Optional vision final LayerNorm applied to the RADIO features before
+    /// the pixel-shuffle reshape. Nemotron 3.5 Super VL builds it; Nano Omni
+    /// ships no such tensors and leaves this `None`.
+    pub vision_final_layernorm: Option<LayerNorm>,
     /// Optional audio bundle. Present when the checkpoint shipped a
     /// `sound_config` block and the loader successfully built the
     /// audio encoder/projector.
@@ -169,8 +173,16 @@ impl NemotronHNanoOmniVlModel {
             projector,
             processor,
             config,
+            vision_final_layernorm: None,
             audio: None,
         }
+    }
+
+    /// Builder-style attach for the optional vision final LayerNorm, used by
+    /// the loader when the checkpoint enables it.
+    pub fn with_vision_final_layernorm(mut self, layernorm: LayerNorm) -> Self {
+        self.vision_final_layernorm = Some(layernorm);
+        self
     }
 
     /// Builder-style attach for the audio bundle, used by the loader
@@ -199,7 +211,12 @@ impl NemotronHNanoOmniVlModel {
     ) -> UniquePtr<MlxArray> {
         let pixel_values = image.pixel_values.as_ref().unwrap();
         let radio = self.vision_tower.forward(pixel_values, false);
-        let features = radio.features;
+        // Nemotron 3.5 Super VL applies an optional LayerNorm to the RADIO
+        // features before the pixel-shuffle reshape; Nano Omni has none.
+        let features = match &self.vision_final_layernorm {
+            Some(layernorm) => layernorm.forward(&radio.features),
+            None => radio.features,
+        };
 
         let in_shape = mlxcel_core::array_shape(pixel_values);
         let height = in_shape[2];
@@ -222,7 +239,10 @@ impl NemotronHNanoOmniVlModel {
 
     /// Run the vision pipeline across all images and concatenate the
     /// per-image features along the token axis. Mirrors upstream
-    /// `extract_feature` behaviour for a list of pixel tensors.
+    /// `extract_feature` behaviour for a list of pixel tensors: each image's
+    /// projected features are flattened to `[n_i, H]` before the
+    /// concatenation, so images with different token counts stack on the row
+    /// axis, and the leading batch axis is restored for the scatter.
     pub fn extract_image_features(
         &self,
         images: &[NemotronHNanoOmniImageInput],
@@ -230,14 +250,19 @@ impl NemotronHNanoOmniVlModel {
         if images.is_empty() {
             return None;
         }
-        let mut iter = images.iter();
-        let first = self.extract_image_features_single(iter.next()?);
-        let mut acc = first;
-        for image in iter {
+        let mut acc: Option<UniquePtr<MlxArray>> = None;
+        for image in images {
             let features = self.extract_image_features_single(image);
-            acc = mlxcel_core::concatenate(&acc, &features, 0);
+            let shape = mlxcel_core::array_shape(&features);
+            let flat = mlxcel_core::reshape(&features, &[shape[1], shape[2]]);
+            acc = Some(match acc {
+                None => flat,
+                Some(previous) => mlxcel_core::concatenate(&previous, &flat, 0),
+            });
         }
-        Some(acc)
+        let acc = acc?;
+        let shape = mlxcel_core::array_shape(&acc);
+        Some(mlxcel_core::reshape(&acc, &[1, shape[0], shape[1]]))
     }
 
     /// Compose vision features with text embeddings at image-token slots.

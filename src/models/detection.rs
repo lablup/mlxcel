@@ -1242,7 +1242,10 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         // type must win before any text_config fallback routes it to NemotronH.
         "nemotron_voicechat" => Ok(ModelType::NemotronVoiceChat),
         "nemotron_h" => Ok(ModelType::NemotronH),
-        "nemotron_h_nano_omni" | "nemotronh_nano_omni_reasoning_v3" => {
+        // `nemotron_h_omni` is Nemotron 3.5 Super VL: the same Omni VLM path as
+        // Nano Omni with a larger Nemotron-H decoder, an optional vision final
+        // LayerNorm, and the same RADIO tower.
+        "nemotron_h_nano_omni" | "nemotronh_nano_omni_reasoning_v3" | "nemotron_h_omni" => {
             Ok(ModelType::NemotronHNanoOmniVLM)
         }
         "nemotron-nas" => Ok(ModelType::NemotronNAS),
