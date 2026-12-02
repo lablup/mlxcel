@@ -18,12 +18,13 @@
 
 use super::config::Qwen35MtpConfig;
 use super::model::Qwen35MtpDraftModel;
-use crate::drafter::{Drafter, DrafterError, SharedKv};
+use crate::drafter::{Drafter, DrafterError, SharedKv, is_native_mtp_tensor_name};
 use crate::ffi::{self, MlxArray};
 use crate::generate::{LanguageModel, SamplingConfig};
 use crate::layers::{UnifiedEmbedding, UnifiedLinear};
-use crate::weights::WeightMap;
+use crate::weights::{WeightMap, load_weights_from_dir_index_filtered};
 use cxx::UniquePtr;
+use std::path::Path;
 
 const HIDDEN: i32 = 8;
 const VOCAB: i32 = 16;
@@ -475,6 +476,209 @@ fn quantize_dense_projections_only_validates_when_it_would_quantize() {
             .is_ok(),
         "nothing to quantize, so the config values are never used"
     );
+}
+
+// ── Bundled head in a base checkpoint (issue #2400) ───────────────────────
+
+/// Shape of each of the 15 tensors the MTP head stores, in the raw Hugging
+/// Face `mtp.*` layout, matching [`tiny_weights`] after sanitize.
+fn raw_mtp_tensors() -> Vec<(String, Vec<i32>)> {
+    [
+        ("mtp.fc.weight", vec![8, 16]),
+        ("mtp.pre_fc_norm_embedding.weight", vec![8]),
+        ("mtp.pre_fc_norm_hidden.weight", vec![8]),
+        ("mtp.norm.weight", vec![8]),
+        ("mtp.layers.0.input_layernorm.weight", vec![8]),
+        ("mtp.layers.0.post_attention_layernorm.weight", vec![8]),
+        ("mtp.layers.0.self_attn.q_proj.weight", vec![16, 8]),
+        ("mtp.layers.0.self_attn.k_proj.weight", vec![4, 8]),
+        ("mtp.layers.0.self_attn.v_proj.weight", vec![4, 8]),
+        ("mtp.layers.0.self_attn.o_proj.weight", vec![8, 8]),
+        ("mtp.layers.0.self_attn.q_norm.weight", vec![4]),
+        ("mtp.layers.0.self_attn.k_norm.weight", vec![4]),
+        ("mtp.layers.0.mlp.gate_proj.weight", vec![16, 8]),
+        ("mtp.layers.0.mlp.up_proj.weight", vec![16, 8]),
+        ("mtp.layers.0.mlp.down_proj.weight", vec![8, 16]),
+    ]
+    .into_iter()
+    .map(|(name, shape)| (name.to_string(), shape))
+    .collect()
+}
+
+/// Write a minimal valid F32 safetensors file holding `tensors`.
+fn write_safetensors(path: &Path, tensors: &[(String, Vec<i32>)]) {
+    use std::io::Write as _;
+    let mut header = serde_json::Map::new();
+    let mut offset = 0u64;
+    let mut data = Vec::new();
+    for (name, shape) in tensors {
+        let count: usize = shape.iter().map(|dim| *dim as usize).product();
+        let bytes = (count * std::mem::size_of::<f32>()) as u64;
+        header.insert(
+            name.clone(),
+            serde_json::json!({
+                "dtype": "F32",
+                "shape": shape,
+                "data_offsets": [offset, offset + bytes],
+            }),
+        );
+        offset += bytes;
+        data.extend(std::iter::repeat_n(1.0f32, count));
+    }
+    let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    while !header_bytes.len().is_multiple_of(8) {
+        header_bytes.push(b' ');
+    }
+    let mut file = std::fs::File::create(path).unwrap();
+    file.write_all(&(header_bytes.len() as u64).to_le_bytes())
+        .unwrap();
+    file.write_all(&header_bytes).unwrap();
+    for value in data {
+        file.write_all(&value.to_le_bytes()).unwrap();
+    }
+}
+
+/// Geometry shared by the two base layouts, at the tiny sizes the drafter
+/// tests run at.
+fn base_text_geometry() -> serde_json::Value {
+    serde_json::json!({
+        "model_type": "qwen3_5_text",
+        "hidden_size": 8,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 4,
+        "intermediate_size": 16,
+        "vocab_size": 16,
+        "rms_norm_eps": 1e-6,
+        "rope_parameters": {"rope_theta": 10000.0, "partial_rotary_factor": 0.5},
+        "mtp_num_hidden_layers": 1,
+        "tie_word_embeddings": false,
+    })
+}
+
+/// Write a base checkpoint whose `mtp.*` tensors live in their own shard and
+/// whose target tensors live in a second shard that is deliberately not a
+/// valid safetensors file. A loader that touches the target shard fails.
+fn write_base_checkpoint(dir: &Path, root_model_type: &str) {
+    let config = if root_model_type == "qwen3_5_text" {
+        base_text_geometry()
+    } else {
+        serde_json::json!({
+            "model_type": root_model_type,
+            "text_config": base_text_geometry(),
+        })
+    };
+    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+
+    let mtp = raw_mtp_tensors();
+    write_safetensors(&dir.join("mtp.safetensors"), &mtp);
+    std::fs::write(dir.join("target.safetensors"), b"not safetensors").unwrap();
+
+    let mut weight_map = serde_json::Map::new();
+    for (name, _) in &mtp {
+        weight_map.insert(name.clone(), serde_json::json!("mtp.safetensors"));
+    }
+    weight_map.insert(
+        "model.embed_tokens.weight".to_string(),
+        serde_json::json!("target.safetensors"),
+    );
+    weight_map.insert(
+        "model.layers.0.self_attn.q_proj.weight".to_string(),
+        serde_json::json!("target.safetensors"),
+    );
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        serde_json::json!({"weight_map": weight_map}).to_string(),
+    )
+    .unwrap();
+}
+
+/// The sanitized head inventory of `dir`, as `(name, shape)` pairs sorted by
+/// name. Independent of [`Qwen35MtpDraftModel::from_base_checkpoint`], so a
+/// test can compare two checkpoint layouts.
+fn sanitized_inventory(dir: &Path) -> Vec<(String, Vec<i32>)> {
+    let mut weights = load_weights_from_dir_index_filtered(dir, is_native_mtp_tensor_name)
+        .expect("index-filtered load");
+    Qwen35MtpDraftModel::sanitize_weights(&mut weights);
+    let mut inventory: Vec<(String, Vec<i32>)> = weights
+        .iter()
+        .map(|(name, value)| (name.clone(), crate::array_shape(value)))
+        .collect();
+    inventory.sort();
+    inventory
+}
+
+#[test]
+fn from_base_checkpoint_loads_only_mtp_tensors_and_matches_the_split_inventory() {
+    let dir = tempfile::tempdir().unwrap();
+    write_base_checkpoint(dir.path(), "qwen3_5");
+
+    let model =
+        Qwen35MtpDraftModel::from_base_checkpoint(dir.path()).expect("the bundled head must load");
+    assert_eq!(model.config().model_type, "qwen3_5_mtp");
+    assert_eq!(model.config().block_size(), 3);
+    assert_eq!(model.config().text_config().hidden_size, 8);
+
+    let mut expected: Vec<(String, Vec<i32>)> = tiny_weights()
+        .iter()
+        .map(|(name, value)| (name.clone(), crate::array_shape(value)))
+        .collect();
+    expected.sort();
+    assert_eq!(sanitized_inventory(dir.path()), expected);
+}
+
+#[test]
+fn from_base_checkpoint_reads_a_text_only_root_as_its_text_config() {
+    let multimodal = tempfile::tempdir().unwrap();
+    write_base_checkpoint(multimodal.path(), "qwen3_5");
+    let text_only = tempfile::tempdir().unwrap();
+    write_base_checkpoint(text_only.path(), "qwen3_5_text");
+
+    let model = Qwen35MtpDraftModel::from_base_checkpoint(text_only.path())
+        .expect("a text-only root is the text config");
+    assert_eq!(model.config().block_size(), 3);
+    assert_eq!(model.config().text_config().hidden_size, 8);
+    assert_eq!(
+        sanitized_inventory(text_only.path()),
+        sanitized_inventory(multimodal.path()),
+        "both base layouts build the same sanitized head inventory"
+    );
+}
+
+/// A conversion that drops the head tensors but keeps the `text_config`'s
+/// `mtp_num_hidden_layers` (the local `qwen3.5-0.8b-4bit` pack does) is
+/// refused by name instead of failing on missing weights.
+#[test]
+fn from_base_checkpoint_refuses_a_head_less_conversion() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = serde_json::json!({
+        "model_type": "qwen3_5",
+        "text_config": base_text_geometry(),
+    });
+    std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+    let target = [("model.embed_tokens.weight".to_string(), vec![16, 8])];
+    write_safetensors(&dir.path().join("model.safetensors"), &target);
+
+    let err = Qwen35MtpDraftModel::from_base_checkpoint(dir.path()).expect_err("no head");
+    assert!(
+        matches!(err, DrafterError::NoEmbeddedMtpHead { .. }),
+        "unexpected error: {err}"
+    );
+}
+
+/// Real-checkpoint check for issue #2400, run by hand with
+/// `MLXCEL_TEST_QWEN35_MTP_BASE=<dir> cargo test ... -- --ignored`, where the
+/// directory is `Qwen/Qwen3.5-0.8B` as downloaded. It must load the inline
+/// head without reading the target's non-`mtp.*` tensors.
+#[test]
+#[ignore = "needs Qwen/Qwen3.5-0.8B in MLXCEL_TEST_QWEN35_MTP_BASE"]
+fn real_base_checkpoint_loads_the_bundled_head() {
+    let dir = std::env::var("MLXCEL_TEST_QWEN35_MTP_BASE")
+        .expect("set MLXCEL_TEST_QWEN35_MTP_BASE to Qwen/Qwen3.5-0.8B");
+    let dir = Path::new(&dir);
+    let model = Qwen35MtpDraftModel::from_base_checkpoint(dir).expect("the bundled head must load");
+    assert_eq!(model.config().model_type, "qwen3_5_mtp");
+    assert!(model.config().block_size() >= 2);
 }
 
 /// Real-checkpoint check for issue #1790, run by hand with
