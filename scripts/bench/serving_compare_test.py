@@ -158,14 +158,34 @@ class CommandTest(unittest.TestCase):
         for flag in ("--ignore-eos", "--max-concurrency", "--random-input-len"):
             self.assertIn(flag, warm)
         # The warmup draws different prompts so no measured prompt is pre-cached.
-        self.assertEqual(warm[warm.index("--seed") + 1], "8")
+        warm_seed = int(warm[warm.index("--seed") + 1])
+        self.assertEqual(warm_seed, sc.cell_seed(7, sc.Shape(512, 128), 8, warmup=True))
         self.assertEqual(warm[warm.index("--backend") + 1], "openai-chat")
         self.assertEqual(warm[warm.index("--endpoint") + 1], "/v1/chat/completions")
         meas = sc.client_command(args, "http://h:1", sc.Shape(512, 128), 8, 32,
                                  pathlib.Path("/out"), "x.json")
         self.assertEqual(meas[meas.index("--num-prompts") + 1], "32")
         self.assertEqual(meas[meas.index("--result-filename") + 1], "x.json")
-        self.assertEqual(meas[meas.index("--seed") + 1], "7")
+        meas_seed = int(meas[meas.index("--seed") + 1])
+        self.assertEqual(meas_seed, sc.cell_seed(7, sc.Shape(512, 128), 8, warmup=False))
+        self.assertNotEqual(meas_seed, warm_seed)
+        # Same seed for every engine.
+        other = args_for("--engine", "mlxcel", "--seed", "7")
+        o = sc.client_command(other, "http://h:2", sc.Shape(512, 128), 8, 32,
+                              pathlib.Path("/out"), "x.json")
+        self.assertEqual(int(o[o.index("--seed") + 1]), meas_seed)
+
+    def test_cell_seeds_are_distinct(self):
+        # Cells must not share a seed: the random dataset draws prompts in
+        # order from the seed, so a shared seed nests prompt sets across
+        # concurrency levels and shapes against the same running server.
+        seeds = []
+        for shape in (sc.Shape(512, 128), sc.Shape(8192, 128)):
+            for c in (1, 2, 4, 8, 16, 32, 64):
+                for warm in (False, True):
+                    seeds.append(sc.cell_seed(0, shape, c, warm))
+        self.assertEqual(len(seeds), len(set(seeds)))
+        self.assertTrue(all(0 <= s < 2**32 for s in seeds))
 
     def test_dry_run_launches_nothing(self):
         out = io.StringIO()

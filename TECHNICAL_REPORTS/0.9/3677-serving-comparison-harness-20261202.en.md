@@ -32,9 +32,9 @@ All three engines are measured by `vllm bench serve` from the vLLM venv, includi
 
 The last rule exists because a fast mlxcel number can come from a path that is not the batched decode path the epic is changing. It reuses `parse_metrics` and `batch_delta` from `scripts/bench_serving_metrics.py` rather than a second scraper. A consequence is that the mlxcel template always passes `--metrics` (mlxcel-server serves `/metrics` only with that flag), and an `--external` mlxcel server started without it yields only `NOT COMPARABLE` cells. A client that exits non-zero is a separate state, `FAILED`, and also writes no row.
 
-### 2.3 The warmup uses a different seed
+### 2.3 Every cell and warmup uses its own seed
 
-Each cell runs a discarded warmup of `c` prompts before the measured run. The client's random dataset draws prompt offsets from the seed in order, so a warmup on the measured seed would send the first `c` measured prompts ahead of time, and each engine's prefix cache would serve them in the measured run (25% of requests at c=8 and c=32). The warmup therefore uses `--seed + 1`, while the measured seed stays identical across engines. A check against the vLLM 0.34.0 client and the Gemma 4 tokenizer confirmed that the `seed + 1` warmup prompts share no prompt with the measured set.
+Each cell runs a discarded warmup of `c` prompts before the measured run. The client's random dataset draws prompt offsets from the seed in order, so a warmup on the measured seed would send the first `c` measured prompts ahead of time, and each engine's prefix cache would serve them in the measured run (25% of requests at c=8 and c=32). The harness therefore derives one seed per (shape, concurrency) cell from `--seed` (`cell_seed`), and the warmup takes the next value; the seeds are identical across engines. A check against the vLLM 0.34.0 client and the Gemma 4 tokenizer confirmed that prompts drawn from different seeds share no prompt.
 
 ### 2.4 Context windows follow the requested shapes
 
@@ -77,15 +77,9 @@ The Gemma 4 31B NVFP4 run at c=1,8,32 did not produce a table on GB10. The first
 
 ## 4. Open Findings and Unverified Parts
 
-### 4.1 Measured prompt sets nest across concurrency levels
+### 4.1 Measured prompt sets nested across concurrency levels (fixed before merge)
 
-The warmup seed fix (section 2.3) separates the warmup from its own cell, but the cells of one shape all use the measured seed, and the server stays up across cells. The random dataset draws offsets sequentially and builds prompt `i` from `offset_i + i`, so a larger prompt count reproduces the smaller one as its prefix. Checked against the vLLM 0.34.0 `RandomDataset` with the Gemma 4 tokenizer:
-
-- the 16 measured prompts of c=1 equal the first 16 of the 32 at c=8;
-- the 32 of c=8 equal the first 32 of the 128 at c=32;
-- each 8192-token prompt shares its first 500 tokens with the 512-token prompt of the same index.
-
-With the default ladder, half of the c=8 requests and a quarter of the c=32 requests repeat a prompt the same server already served, and every 8192 request starts with a prefix from the 512 shape. vLLM's automatic prefix caching, SGLang's radix cache, and mlxcel's prompt cache may serve those prefixes, which would lower TTFT and raise throughput for whichever engine retains them. This is derived from the client source; the effect on any engine's numbers was not measured. Possible fixes are a per-cell seed offset that is still identical across engines, or a server restart per cell. The B200 reference table may have the same exposure, depending on how it was run.
+The first version gave the warmup `--seed + 1` but used the measured seed for every cell of a shape, with the server up across cells. The random dataset draws offsets sequentially, so c=1's 16 prompts were the first 16 of c=8's 32, c=8's 32 the first 32 of c=32's 128, and each 8192-token prompt began with the first 500 tokens of the 512-token prompt at the same index (checked against the vLLM 0.34.0 `RandomDataset` with the Gemma 4 tokenizer). Half of the c=8 and a quarter of the c=32 requests would have repeated prompts a prefix cache could serve. Before merge the harness moved to a per-cell seed (`cell_seed`, section 2.3), still identical across engines, so no cell repeats another cell's prompts. The B200 reference table in the epic may have the same exposure, depending on how it was run; the B200 follow-up measurement should use this harness.
 
 ### 4.2 Not verified
 
@@ -116,5 +110,4 @@ With the default ladder, half of the c=8 requests and a quarter of the c=32 requ
 ## 7. Follow-up Actions
 
 - Run the three-engine reference on a B200 and compare it with the epic's table (acceptance criterion 1).
-- Decide whether to make each cell's prompts disjoint (section 4.1) before the epic's sub-issues start reporting before/after tables with this harness.
 - Re-run the 31B NVFP4 mlxcel configuration on an idle, freshly booted GB10 to settle whether `--parallel 32 --ctx-size 65536` fits.

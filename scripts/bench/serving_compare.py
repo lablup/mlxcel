@@ -24,8 +24,8 @@ drives every engine, so the client is never a variable.
 
 Per cell: one warmup run (``--num-prompts`` equal to the concurrency,
 discarded), then the measured run with 16 prompts at c=1 and ``4 * c``
-otherwise, random dataset, ``--ignore-eos``, OpenAI chat endpoint, and the same
-``--seed`` for every engine. Outputs: the raw client JSON per cell under
+otherwise, random dataset, ``--ignore-eos``, OpenAI chat endpoint, and a per-cell
+seed derived from ``--seed`` that is identical for every engine. Outputs: the raw client JSON per cell under
 ``--out-dir``, a Markdown table on stdout, and one CSV row per comparable cell
 appended to ``--csv``.
 
@@ -58,6 +58,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import datetime as dt
 import http.client
 import json
@@ -312,6 +313,23 @@ def client_binary(args: argparse.Namespace) -> str:
     return args.client or venv_bin(args.vllm_venv, "vllm")
 
 
+def cell_seed(base_seed: int, shape: Shape, concurrency: int, warmup: bool) -> int:
+    """Client seed for one cell, identical for every engine.
+
+    ``vllm bench serve``'s random dataset draws its prompts in order from the
+    seed alone, and the server stays up between cells. One seed for every
+    cell would make each cell's prompts a prefix of the next larger cell's
+    (c=1's 16 are the first 16 of c=8's 32) and give each long-shape prompt
+    the same leading tokens as the short-shape prompt at its index, so prefix
+    caches would serve repeats. Every (shape, concurrency) cell therefore
+    gets its own seed, derived only from the base seed and the cell, and the
+    warmup takes the next one so no measured prompt is sent ahead of time.
+    """
+    key = f"{shape.input_len}x{shape.output_len}@{concurrency}".encode()
+    cell_id = int.from_bytes(hashlib.sha256(key).digest()[:4], "big") >> 2
+    return base_seed + 2 * cell_id + (1 if warmup else 0)
+
+
 def client_command(
     args: argparse.Namespace,
     base_url: str,
@@ -323,13 +341,10 @@ def client_command(
 ) -> list[str]:
     """A ``vllm bench serve`` invocation; ``result_dir=None`` is the warmup.
 
-    The warmup uses ``--seed + 1``. With the default ``--random-range-ratio``
-    the random dataset draws its prompts from the seed alone, so a warmup on
-    the measured seed would send the first ``c`` measured prompts ahead of
-    time and every engine's prefix cache would serve them during the
-    measured run. The measured seed is the same for every engine.
+    The seed is per cell and per warmup (see ``cell_seed``) so no prompt is
+    repeated against the same server; it is the same for every engine.
     """
-    seed = args.seed if result_dir is not None else args.seed + 1
+    seed = cell_seed(args.seed, shape, concurrency, warmup=result_dir is None)
     cmd = [
         client_binary(args),
         "bench",

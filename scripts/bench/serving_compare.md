@@ -70,10 +70,10 @@ Each launched server runs in its own process group with its log in `OUT_DIR/<eng
 
 The default ladder is `--concurrency 1,8,32` and `--shapes 512x128,8192x128` (input x output tokens). Per cell:
 
-1. One warmup run with `--num-prompts` equal to the concurrency, discarded. It uses `--seed + 1`: the random dataset draws its prompts from the seed, so a warmup on the measured seed would send the first `c` measured prompts ahead of time and each engine's prefix cache would serve them in the measured run.
+1. One warmup run with `--num-prompts` equal to the concurrency, discarded. Every cell and every warmup gets its own client seed, derived from `--seed`, the shape and the concurrency (`cell_seed`), and identical for every engine. The random dataset draws its prompts in order from the seed alone and the server stays up between cells, so one shared seed would make c=1's prompts the first 16 of c=8's, c=8's the first 32 of c=32's, and give each 8192-token prompt the leading tokens of the 512-token prompt at its index; a warmup on the measured seed would also send the first `c` measured prompts ahead of time. Prefix caches would serve those repeats.
 2. The measured run with `--num-prompts 16` at c=1 and `4 * c` otherwise.
 
-Both runs use `--backend openai-chat --endpoint /v1/chat/completions --dataset-name random --random-input-len I --random-output-len O --ignore-eos --max-concurrency c` and the same measured `--seed` (default 0) for every engine. `--client-args` appends to the client command, `--tokenizer` names a tokenizer when the client cannot load one from `--model`, and `--cell-timeout` (default 3600 s) bounds each client run.
+Both runs use `--backend openai-chat --endpoint /v1/chat/completions --dataset-name random --random-input-len I --random-output-len O --ignore-eos --max-concurrency c` and the same per-cell seed (from `--seed`, default 0) for every engine. `--client-args` appends to the client command, `--tokenizer` names a tokenizer when the client cannot load one from `--model`, and `--cell-timeout` (default 3600 s) bounds each client run.
 
 ## Outputs
 
