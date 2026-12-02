@@ -298,3 +298,24 @@ fn a_request_takes_back_the_slot_of_a_decode_pad_row() {
         "two requests fill the pool, as without padding"
     );
 }
+
+/// Every block reclaim (decode, prefill admission, chunked prefill) releases
+/// the decode pad rows (#3667) before it evicts a prefix or preempts a
+/// request, through the scheduler's `release_spare_blocks`.
+#[test]
+fn block_reclaim_releases_the_decode_pad_rows_first() {
+    use super::block_reclaim::PagedBlockReclaimer;
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut scheduler = scheduler(text_only_qwen3_vl(), true);
+    let pad = scheduler.open_sequence_state().expect("a free slot");
+    scheduler.decode_pad_rows.push(pad);
+
+    assert!(PagedBlockReclaimer::release_spare_blocks(&mut scheduler));
+    assert!(scheduler.decode_pad_rows.is_empty());
+    assert!(!scheduler.engine.is_open(pad), "the pad row was closed");
+    assert!(
+        !PagedBlockReclaimer::release_spare_blocks(&mut scheduler),
+        "nothing is left to release"
+    );
+}

@@ -156,7 +156,10 @@ impl BatchScheduler {
     }
 
     /// Close every pad row. Called when the batch empties, so an idle
-    /// scheduler holds no sequence and no block of its own.
+    /// scheduler holds no sequence and no block of its own; when a request
+    /// needs a pool slot (`allocate_sequence_state`); and as the first step
+    /// of every block reclaim (`release_spare_blocks`), so a pad row never
+    /// costs a cached prefix or a running request its blocks.
     pub(super) fn release_decode_pad_rows(&mut self) {
         for id in std::mem::take(&mut self.decode_pad_rows) {
             self.engine.close(id);
@@ -177,13 +180,18 @@ impl BatchScheduler {
 
     /// Open one pad row, or `None` when the pool has no free slot for it, it
     /// does not come out pooled, or its one block per layer would take budget
-    /// this step's real rows (and the lookahead prime behind them) may need.
+    /// this step's real rows (and the lookahead prime behind them) may need,
+    /// or the headroom the admission watermark keeps for new prefills. A pad
+    /// row inside that headroom would be released by the next admission's
+    /// reclaim and reopened the tick after, churning every tick.
     /// A pad row holds its slot only until a request wants it
     /// (`allocate_sequence_state` closes the pad rows and retries).
     fn open_decode_pad_row(&mut self, seq_ids: &[SequenceId]) -> Option<SequenceId> {
         let id = self.open_sequence_state().ok()?;
         let fits = self.row_is_pooled(id) && {
-            let need = decode_block_need(self, &[id], 2) + decode_block_need(self, seq_ids, 2);
+            let need = decode_block_need(self, &[id], 2)
+                + decode_block_need(self, seq_ids, 2)
+                + self.paged_admission_headroom();
             self.available_paged_blocks()
                 .is_none_or(|free| free >= need)
         };
