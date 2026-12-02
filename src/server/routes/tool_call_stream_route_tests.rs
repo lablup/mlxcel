@@ -956,3 +956,55 @@ async fn responses_tool_calls_use_the_parse_outcome_in_both_modes() {
         }
     }
 }
+
+#[tokio::test]
+async fn undecodable_call_markup_never_reaches_a_stream() {
+    let raw = format!("Checking.{MALFORMED_CALL}");
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "tool-stream-test-model", "stream": true, "tools": tools(),
+                "messages": [{"role": "user", "content": "weather?"}]
+            }),
+        ),
+        (
+            "/v1/responses",
+            json!({
+                "model": "tool-stream-test-model", "stream": true, "input": "weather?",
+                "tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object"}}]
+            }),
+        ),
+        (
+            "/v1/messages",
+            json!({
+                "model": "tool-stream-test-model", "stream": true, "max_tokens": 256,
+                "messages": [{"role": "user", "content": "weather?"}],
+                "tools": [{"name": "get_weather", "input_schema": {"type": "object"}}]
+            }),
+        ),
+    ] {
+        let bytes = post_bytes(app_generating(&raw), path, body).await;
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("tool_call_parse_error"), "{path}: {text}");
+        assert!(!text.contains("<tool_call>"), "{path}: {text}");
+        assert!(!text.contains("tool_use"), "{path}: {text}");
+        assert!(!text.contains("\"tool_calls\""), "{path}: {text}");
+        assert!(!text.contains("function_call"), "{path}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn prose_with_a_bracketed_call_is_an_ordinary_answer() {
+    let raw = "Count them with [len(items)] in Python.";
+    let body = json!({
+        "model": "tool-stream-test-model", "tools": tools(),
+        "messages": [{"role": "user", "content": "how?"}]
+    });
+    let response: Value = serde_json::from_slice(
+        &post_bytes(app_generating(raw), "/v1/chat/completions", body).await,
+    )
+    .unwrap();
+    assert_eq!(response["choices"][0]["finish_reason"], "stop");
+    assert_eq!(response["choices"][0]["message"]["content"], raw);
+}

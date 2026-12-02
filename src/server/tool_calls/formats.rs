@@ -1828,6 +1828,9 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// Opens a delimited Pythonic call list.
+pub(super) const PYTHONIC_OPEN: &str = "<|tool_call_start|>";
+
 /// Try parsing the pythonic bracketed-call tool-call format:
 /// `<|tool_call_start|>[func(arg=value, ...)]<|tool_call_end|>`
 ///
@@ -1853,9 +1856,8 @@ pub fn try_pythonic(text: &str) -> Option<ToolCallParseResult> {
         return None;
     }
 
-    const OPEN: &str = "<|tool_call_start|>";
     const CLOSE: &str = "<|tool_call_end|>";
-    if let Some((prefix, mut tail)) = text.split_once(OPEN) {
+    if let Some((prefix, mut tail)) = text.split_once(PYTHONIC_OPEN) {
         let mut result = ToolCallParseResult::none(prefix.to_string());
         result.format = Some(ToolCallFormat::Pythonic);
         loop {
@@ -1872,7 +1874,7 @@ pub fn try_pythonic(text: &str) -> Option<ToolCallParseResult> {
                 }
                 None => result.errors.push("expected a Pythonic call list".into()),
             }
-            if let Some((prose, next)) = rest.split_once(OPEN) {
+            if let Some((prose, next)) = rest.split_once(PYTHONIC_OPEN) {
                 result.content.push_str(prose);
                 tail = next;
             } else {

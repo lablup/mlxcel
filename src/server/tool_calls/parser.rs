@@ -608,7 +608,7 @@ fn parse_with_origins(
             record_origin(start);
             true
         });
-        if !calls.is_empty() || !errors.is_empty() {
+        if !calls.is_empty() || (declares_tools(tools) && !errors.is_empty()) {
             return report_errors(
                 ToolCallParseResult {
                     errors,
@@ -676,12 +676,22 @@ fn parse_with_origins(
         Plain(formats::try_command_r), // Action: / Action Input: is the least specific
     ];
 
+    // A request without tools never fails, so a parser that only rejected
+    // regions falls through to the plain-content path, as does an
+    // undelimited Pythonic match whose names are all undeclared: that scan
+    // claims `[name(...)]` anywhere in prose, which is not a call attempt.
     for parser in parsers {
-        if let Some(result) = parser.run(text, tools)
-            && (result.has_tool_calls() || !result.errors.is_empty())
-        {
-            return finish_parse(result, tools);
+        let Some(result) = parser.run(text, tools) else {
+            continue;
+        };
+        if !result.has_tool_calls() && (!declares_tools(tools) || result.errors.is_empty()) {
+            continue;
         }
+        let result = finish_parse(result, tools);
+        if result.tool_calls.is_empty() && is_prose_pythonic_match(&result, text) {
+            continue;
+        }
+        return result;
     }
 
     // No tool calls found: return cleaned content (thinking blocks and
@@ -704,7 +714,7 @@ fn finish_parse(mut result: ToolCallParseResult, tools: Option<&[Tool]>) -> Tool
                 call.name = name.to_string();
                 true
             } else {
-                result.errors.push(format!("unknown tool {}", call.name));
+                result.errors.push(format!("{UNKNOWN_TOOL}{}", call.name));
                 false
             }
         });
@@ -712,8 +722,24 @@ fn finish_parse(mut result: ToolCallParseResult, tools: Option<&[Tool]>) -> Tool
     report_errors(result, tools)
 }
 
+fn declares_tools(tools: Option<&[Tool]>) -> bool {
+    tools.is_some_and(|tools| !tools.is_empty())
+}
+
+/// An undelimited Pythonic scan whose only rejections are undeclared names.
+fn is_prose_pythonic_match(result: &ToolCallParseResult, text: &str) -> bool {
+    result.format == Some(ToolCallFormat::Pythonic)
+        && !text.contains(formats::PYTHONIC_OPEN)
+        && result
+            .errors
+            .iter()
+            .all(|error| error.starts_with(UNKNOWN_TOOL))
+}
+
+const UNKNOWN_TOOL: &str = "unknown tool ";
+
 fn report_errors(mut result: ToolCallParseResult, tools: Option<&[Tool]>) -> ToolCallParseResult {
-    if tools.is_none_or(<[Tool]>::is_empty) {
+    if !declares_tools(tools) {
         result.errors.clear();
     } else if let Some(format) = result.format {
         for error in &result.errors {
@@ -803,6 +829,23 @@ mod tests {
         let tools = vec![make_tool("get_weather")];
         let result = parse_tool_calls(output, Some(&tools));
         assert!(!result.has_tool_calls());
+    }
+
+    #[test]
+    fn prose_and_undelimited_calls_without_a_tool_region_stay_content() {
+        let tools = [make_tool("known")];
+        for text in ["Count them with [len(items)] in Python.", "[len(items)]"] {
+            let result = parse_tool_calls(text, Some(&tools));
+            assert!(!result.failed("stop"), "{text}: {result:?}");
+            assert!(result.tool_calls.is_empty());
+            assert!(result.errors.is_empty(), "{text}: {result:?}");
+            assert_eq!(result.content, text);
+        }
+        // Without declared tools nothing is a failure, and the text around a
+        // malformed region stays content.
+        let result = parse_tool_calls(r#"visible <tool_call>{"name":1}</tool_call>"#, None);
+        assert!(!result.failed("stop"));
+        assert!(result.content.contains("visible"));
     }
 
     #[test]
