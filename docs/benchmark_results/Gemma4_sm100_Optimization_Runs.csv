@@ -364,3 +364,6 @@ s30-08,2026-12-03,30-gemv-32b,model,on,test-fast,on,pp512/tg256 warmup200,decode
 s30-09,2026-12-03,30-gemv-32b,model,off,test-fast,on,pp512/tg256 warmup200,decode,104.07,tok/s,W16
 s30-10,2026-12-03,30-gemv-32b,model,on,test-fast,on,pp512/tg256 warmup200,decode,104.41,tok/s,W16
 s30-11,2026-12-03,30-gemv-32b,trace,on vs off,test-fast,on,decode width 192 positions,decided disagreement,2/123,positions,max gap 8.9
+s31-01,2026-12-03,31-down-prefetch,model,no prefetch,test-fast,on,pp512/tg256 warmup200,decode,122.86,tok/s,W4A4; second run 122.77
+s31-02,2026-12-03,31-down-prefetch,model,prefetch after gate+up,test-fast,on,pp512/tg256 warmup200,decode,121.43,tok/s,W4A4; second run 121.22
+s31-03,2026-12-03,31-down-prefetch,model,prefetch alongside gate+up,test-fast,on,pp512/tg256 warmup200,decode,119.34,tok/s,W4A4; second run 119.83

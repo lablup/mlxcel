@@ -676,6 +676,18 @@ At K = 5376 a row is 336 32-byte slices, which no warp-multiple block size divid
 
 The summation order differs, so greedy output changes after the first sentence. Against an fp64 reference on random weights, both kernels have the same maximum error (7.6e-7 and 7.8e-7 at outputs up to 6.6), and their bf16 outputs agree on all 5376 rows. The decode-width trace disagrees with the 16-byte kernel on 2 of 123 decided positions (gap up to 8.9), the same size as Step 24's last-bit normalizer differences (3 of 122); this model amplifies one-ulp changes. `bf16_vector_matmul_matches_f32_reference_across_gemv_layouts` now also covers the 32-byte kernel at K = 8192 and 16384. The change is in MLX's generic GEMV, so every model with K in that range takes it on sm_100.
 
+## Step 31: deeper W4A4 pipelines and an L2 prefetch of the down weights (no gain)
+
+CUTLASS's stage counts for these GEMMs are 7 (1SM, 128x64x256), 8 (2SM, 256x64x256) and 17 (2SM with a 128-wide K tile, half-size stages); every variant fills the 227 KB of shared memory and keeps about the same weight bytes in flight per SM (112 to 136 KB), so the tile K does not raise the per-CTA rate. Prefetching the down projection's 58 MB plane into L2 from inside the W4A4 MLP primitive (a `cp.async.bulk.prefetch.L2` kernel node, as in Step 27) was tried at two points:
+
+| W4A4 decode, pp512/tg256 | tok/s |
+|---|---|
+| no prefetch | 122.86, 122.77 |
+| prefetch after gate+up (alongside the down quantization) | 121.43, 121.22 |
+| prefetch alongside gate+up | 119.34, 119.83 |
+
+Both lose: the copy competes with gate+up for HBM, and starting it after gate+up leaves the GEMM's own loads queued behind it. Reverted.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -714,6 +726,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | W4A4 GEMMs on SM pairs (CUTLASS 2SM, 256x64 tile) | done, Step 28 (W4A4 117.8 to 121.3 tok/s, bit-identical) |
 | Direct NVFP4 GEMV with CUDA-core dequantization (W16 path) | slower, Step 29 (104.1 to 99.8); parked |
 | 32-byte weight loads in the bf16 GEMV for K 8192 to 16384 | done, Step 30 (W4A4 122.2 to 123.3 tok/s) |
+| L2 prefetch of the W4A4 down plane; 128-wide K tile for more stages | slower or equal, Step 31; reverted |
 | Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |
