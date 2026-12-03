@@ -843,9 +843,10 @@ fn a_speculative_dispatch_keeps_the_tick_off_the_graphs() {
         }
     }
     assert_eq!(ids.len(), 2, "both requests decode together");
+    let decline = sched.decode_graph_decline(&ids);
     assert!(
-        sched.decode_graph_tick(&ids),
-        "a plain greedy tick is a graph tick"
+        decline.is_none(),
+        "a plain greedy tick is a graph tick (declined: {decline:?})"
     );
     sched.speculative_dispatch = crate::server::SpeculativeDispatch::Mtp {
         draft_model_path: PathBuf::from("unused"),

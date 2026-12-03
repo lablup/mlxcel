@@ -45,6 +45,17 @@ struct Run {
     stats: Option<DecodeGraphStats>,
     /// Ticks after which a live row's KV length broke the invariant.
     kv_violations: Vec<String>,
+    /// Row KV lengths checked, and how many of them held a speculative
+    /// append (a stored lookahead covered the row).
+    kv_checks: usize,
+    kv_speculative: usize,
+}
+
+#[derive(Default)]
+struct KvCheck {
+    violations: Vec<String>,
+    checks: usize,
+    speculative: usize,
 }
 
 /// Layer-0 KV length of `id`, from its layer state or its pool caches.
@@ -62,7 +73,7 @@ fn kv_len(sched: &mut BatchScheduler, id: SequenceId) -> Option<i32> {
 /// Every live row's KV holds its prompt and all but its last committed
 /// token (the synchronous invariant), plus one speculative append when the
 /// stored lookahead covers it.
-fn check_kv(sched: &mut BatchScheduler, tick: usize, violations: &mut Vec<String>) {
+fn check_kv(sched: &mut BatchScheduler, tick: usize, kv: &mut KvCheck) {
     let lookahead: Vec<SequenceId> = sched
         .decode_lookahead
         .as_ref()
@@ -81,11 +92,11 @@ fn check_kv(sched: &mut BatchScheduler, tick: usize, violations: &mut Vec<String
         .collect();
     for (id, committed) in rows {
         let speculative = usize::from(lookahead.contains(&id));
-        let Some(len) = kv_len(sched, id) else {
-            continue;
-        };
+        let len = kv_len(sched, id).expect("a live row has KV");
+        kv.checks += 1;
+        kv.speculative += speculative;
         if len as usize != committed + speculative {
-            violations.push(format!(
+            kv.violations.push(format!(
                 "tick {tick}: row {id} holds {len} KV positions, expected {committed} + \
                  {speculative}"
             ));
@@ -125,7 +136,7 @@ fn run_rows(
             rx
         })
         .collect();
-    let mut kv_violations = Vec::new();
+    let mut kv = KvCheck::default();
     let max_tokens = per_row.iter().map(|o| o.max_tokens).max().unwrap_or(0);
     for tick in 0..(max_tokens * 8 + 64 * per_row.len()) {
         if let Some((row, at)) = cancel
@@ -140,7 +151,7 @@ fn run_rows(
             }
             BatchSchedulerAction::Decode(ids) => {
                 sched.execute_decode_step(&ids);
-                check_kv(&mut sched, tick, &mut kv_violations);
+                check_kv(&mut sched, tick, &mut kv);
             }
             BatchSchedulerAction::Idle => break,
             other => panic!("unexpected scheduler action {other:?}"),
@@ -166,7 +177,9 @@ fn run_rows(
     Run {
         finished,
         stats: sched.decode_graph_stats(),
-        kv_violations,
+        kv_violations: kv.violations,
+        kv_checks: kv.checks,
+        kv_speculative: kv.speculative,
     }
 }
 
@@ -209,6 +222,13 @@ fn arms_agree(per_row: &[ServerGenerateOptions], cancel: Option<(usize, usize)>)
                 stats.pipelined_replays > 0,
                 "the pipelined arm pipelined replays ({stats:?})"
             );
+            assert!(
+                run.kv_speculative > 0 && run.kv_checks > run.kv_speculative,
+                "the invariant was checked with and without a step in flight ({} checks, {} \
+                 speculative)",
+                run.kv_checks,
+                run.kv_speculative
+            );
         }
         match &reference {
             None => reference = Some(run.finished),
@@ -236,11 +256,11 @@ fn rows_that_stop_with_the_next_step_in_flight_match_the_synchronous_path() {
 }
 
 /// A stop string is matched on the host after the token is committed, with
-/// the row's next step already launched; and a natural end of sequence ends
-/// a row that does not ignore it.
+/// the row's next step already launched. One row also honours the end of
+/// sequence (it does not set `ignore_eos`), so its draw carries no EOS bias.
 #[test]
 #[ignore = "needs a real checkpoint and the CUDA backend"]
-fn a_stop_string_and_an_eos_with_the_next_step_in_flight_match_the_synchronous_path() {
+fn a_stop_string_with_the_next_step_in_flight_matches_the_synchronous_path() {
     let mut per_row: Vec<_> = [48, 48, 48, 48].into_iter().map(row_options).collect();
     per_row[1].stop_sequences = Some(vec![" and".to_string()]);
     per_row[2].stop_sequences = Some(vec![".".to_string()]);

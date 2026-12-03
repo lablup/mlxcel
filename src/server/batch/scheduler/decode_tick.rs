@@ -646,6 +646,13 @@ impl BatchScheduler {
     /// builds the `[B, 1]` input, and schedules the forward + fused sample.
     /// No-op unless eligible, safe, and every sequence is still live.
     pub(super) fn maybe_prime_lookahead(&mut self, seq_ids: &[SequenceId]) {
+        // An unarmed prime runs the eager structure, and when the next tick
+        // is a pipelined graph tick that tick unwinds it (`run_decode_tick`),
+        // so it would only cost a forward and a trim (#3669).
+        if self.pipelined_graphs() && !self.decode_graphs_armed() && self.decode_graph_tick(seq_ids)
+        {
+            return;
+        }
         let Some(params) = self.lookahead_params(seq_ids) else {
             return;
         };
