@@ -124,10 +124,13 @@ impl Mode {
 /// 1.0e-3 (f16) on the reduced matrix the CPU test runs, and 7.9e-3, 1.0e-3
 /// and 1.2e-7 on the full matrix, so the bf16 and f16 bounds sit about 2.4x
 /// above the least accurate correct backend seen. The f32 bound is not set by those numbers:
-/// on CUDA sm80 and later the sorted prefill case takes MLX's grouped GEMM
-/// (`B >= 8 * E`), which with `MLX_ENABLE_TF32` at its default of on runs
+/// on CUDA sm80 and later a sorted prefill batch from `B >= 22 * E` takes
+/// MLX's grouped GEMM, which with `MLX_ENABLE_TF32` at its default of on runs
 /// f32 through TF32 tensor cores, rounding the activations to a 10-bit
-/// mantissa (unit roundoff 2^-11, about 4.9e-4). 2e-3 covers that with room
+/// mantissa (unit roundoff 2^-11, about 4.9e-4). The sorted prefill case
+/// below (`B = 16 * E`) took that path while the gate was `B >= 8 * E`; it
+/// now stays on the per-pair kernels, but the bound is kept for a batch that
+/// crosses the gate. 2e-3 covers that with room
 /// and is still three orders of magnitude below the defect these tests exist
 /// for, fp weights read with the affine formula (`LOCAL_FIXES.md` item 10),
 /// which measured between 1.0 and 1e34.

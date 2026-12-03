@@ -24,9 +24,10 @@
 //! device symbols with byte-identical bodies either way). It is the check the
 //! issue asked for and nobody had made. The grouped GEMM is what every
 //! non-quantized MoE checkpoint routes its experts through, and what a
-//! quantized one routes prefill through above #629's `B >= 8 * num_experts`
-//! gate, on a tag that named the wrong architecture; the one test that touched
-//! it asserted the output shape and never looked at a value. A CUTLASS
+//! quantized one routes prefill through above #629's `B >= 22 * num_experts`
+//! gate (`8 * num_experts` when this was written), on a tag that named the
+//! wrong architecture; the one test that touched it asserted the output shape
+//! and never looked at a value. A CUTLASS
 //! configuration compiled for an architecture it does not match can return
 //! plausible numbers that are wrong, and greedy text generation will not
 //! reveal it.
