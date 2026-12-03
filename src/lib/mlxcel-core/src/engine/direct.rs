@@ -566,7 +566,8 @@ impl<M: LanguageModel> DirectEngine<M> {
         id: SequenceId,
         prompt_tokens: &[i32],
     ) -> Result<UniquePtr<MlxArray>, DirectEngineError> {
-        let caps = PrefillCaps::for_model(self.model(), prefill_tile_alignment_enabled());
+        let caps = PrefillCaps::for_model(self.model(), prefill_tile_alignment_enabled())
+            .merging_short_tail_unless_pinned(self.prefill_chunk);
         let plan = PrefillPlan::new(prompt_tokens.len(), self.prefill_chunk, caps);
         // A model that picks its RoPE table from the whole prompt's length
         // makes that choice once for the prompt, not once per piece.

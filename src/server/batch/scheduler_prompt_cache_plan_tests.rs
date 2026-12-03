@@ -166,7 +166,9 @@ fn adaptive_chunk_policy_executes_and_resumes_real_prefill_forwards() {
         let (alone, rx) = queued_prompt(&mut sched, 3000);
         start_recorded_prefill(&mut sched, alone);
         finish_recorded_prefill(&mut sched, &rx);
-        assert_eq!(sched.prefill_forward_lengths, vec![2048, 952]);
+        // #3052 item 1: 952 leaves the 256-token half-chunk threshold behind,
+        // so the tail folds and the prompt is one 3000-token forward.
+        assert_eq!(sched.prefill_forward_lengths, vec![3000]);
     }
 
     // The decode row drains after the first forward. The parked request is
@@ -187,7 +189,9 @@ fn adaptive_chunk_policy_executes_and_resumes_real_prefill_forwards() {
             .remove(live_id)
             .expect("decode row exists");
         finish_recorded_prefill(&mut sched, &rx);
-        assert_eq!(sched.prefill_forward_lengths, vec![512, 2048, 2048, 392]);
+        // 392 is under the half-chunk threshold, so it folds into the 2048
+        // before it (#3052 item 1) and no stub forward is left.
+        assert_eq!(sched.prefill_forward_lengths, vec![512, 2048, 2440]);
     }
 }
 

@@ -189,6 +189,13 @@ pub struct PrefillCaps {
     pub align_prefill: bool,
     /// Token ids or pre-merged embeddings.
     pub input: PrefillInput,
+    /// Whether a short trailing piece may fold into the one before it
+    /// (#3052).
+    ///
+    /// Off unless a caller that owns the *default* policy turns it on: a
+    /// pinned `--prefill-chunk-size` / `MLXCEL_PREFILL_CHUNK` is the
+    /// operator's shape, and the planner does not rebalance it.
+    pub merge_short_tail: bool,
 }
 
 impl PrefillCaps {
@@ -203,7 +210,29 @@ impl PrefillCaps {
             supports_maskless_padded_prefill: model.supports_maskless_padded_prefill(),
             align_prefill,
             input: PrefillInput::Tokens,
+            merge_short_tail: false,
         }
+    }
+
+    /// Turn on the short-tail merge when `chunk` is the unpinned default
+    /// policy value (#3052).
+    ///
+    /// A `--prefill-chunk-size` / `MLXCEL_PREFILL_CHUNK` override reaches the
+    /// planner as an ordinary `usize`, so this compares against
+    /// [`prefill_chunk_len`]: a caller that already knows it is running the
+    /// default policy asks for the rebalance and an operator's number keeps
+    /// its shape.
+    #[must_use]
+    pub fn merging_short_tail_unless_pinned(self, chunk: usize) -> Self {
+        let pinned = prefill_chunk_override().is_some_and(|pinned| pinned != 0);
+        self.with_short_tail_merge(!pinned && chunk == prefill_chunk_len())
+    }
+
+    /// The same capabilities with the short-tail merge turned on or off.
+    #[must_use]
+    pub fn with_short_tail_merge(mut self, merge: bool) -> Self {
+        self.merge_short_tail = merge;
+        self
     }
 
     /// The same capabilities for `input`.
@@ -425,7 +454,11 @@ impl PrefillPlan {
             cursor = boundary;
         }
         let step = chunk.unwrap_or(remaining.max(1));
+        let tail_first = pieces.len();
         append_pieces(&mut pieces, cursor, prompt_len, step, can_pad);
+        if caps.merge_short_tail {
+            merge_short_tail(&mut pieces, tail_first, step, can_pad);
+        }
 
         Self {
             prompt_len,
@@ -472,7 +505,11 @@ impl PrefillPlan {
             at = boundary;
         }
         let step = chunk.unwrap_or((prompt_len - at).max(1));
+        let tail_first = pieces.len();
         append_pieces(&mut pieces, at, prompt_len, step, can_pad);
+        if caps.merge_short_tail {
+            merge_short_tail(&mut pieces, tail_first, step, can_pad);
+        }
         Self {
             prompt_len,
             adopted,
@@ -730,6 +767,47 @@ fn append_pieces(
     while let Some(piece) = piece_from_cursor(cursor, prompt_len, step, can_pad) {
         cursor = piece.range.end;
         pieces.push(piece);
+    }
+}
+
+/// The share of `step` a trailing piece must fill to be left on its own.
+///
+/// A piece shorter than half a chunk falls back instead of fusing on M5
+/// (#3052): the chunked Metal kernel wants a tile-aligned, full-size block, and
+/// a stub tail pays the fallback cost on the critical path of TTFT. Merging it
+/// into the piece before it caps that piece at `step + step / 2`, so the peak
+/// stays bounded instead of growing towards the whole prompt.
+const TAIL_MERGE_MIN_DENOMINATOR: usize = 2;
+
+/// Fold a short trailing piece into the one before it, so that
+/// `[0..2048, 2048..4096, 4096..4548]` becomes `[0..2048, 2048..4548]`
+/// (#3052).
+///
+/// Only the trailing piece of one chunk sequence moves. Boundary pieces keep
+/// their shape (they end on a snapshot the prompt cache describes), and so does
+/// a piece that already fills half a step.
+fn merge_short_tail(pieces: &mut Vec<PrefillPiece>, first: usize, step: usize, can_pad: bool) {
+    if step == 0 || pieces.len() < first + 2 {
+        return;
+    }
+    let last = pieces.len() - 1;
+    let tail_len = pieces[last].range.len();
+    if tail_len * TAIL_MERGE_MIN_DENOMINATOR >= step {
+        return;
+    }
+    let start = pieces[last - 1].range.start;
+    let end = pieces[last].range.end;
+    pieces[last - 1] = piece_spanning(start, end, can_pad);
+    pieces.truncate(last);
+}
+
+/// Build one piece covering `start..end`, padded the way
+/// [`piece_from_cursor`] pads.
+fn piece_spanning(start: usize, end: usize, can_pad: bool) -> PrefillPiece {
+    let len = end - start;
+    PrefillPiece {
+        range: start..end,
+        padded_len: if can_pad { align_to_na_tile(len) } else { len },
     }
 }
 
