@@ -149,7 +149,7 @@ struct Outcome {
     forward_lengths: Vec<usize>,
 }
 
-fn run_mode(path: &PathBuf, budget: Option<usize>) -> Outcome {
+fn run_mode(path: &std::path::Path, budget: Option<usize>) -> Outcome {
     let (model, tokenizer) = crate::load_model(path).expect("load checkpoint");
     let encode = |text: &str| -> Vec<i32> {
         tokenizer
