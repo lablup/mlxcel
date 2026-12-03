@@ -931,6 +931,11 @@ pub struct BatchScheduler {
     /// The worker's output thread (#3669), started by
     /// [`Self::enable_output_thread`] on CUDA. `None` keeps every request's
     /// detokenization and streaming on the scheduler thread.
+    ///
+    /// Keep this field after every field that holds a `SequenceInfo`
+    /// (`active_batch`, `prefill_queue`, `chunked_prefill_seq`): fields drop
+    /// in declaration order, and the worker's drop joins its thread, which
+    /// ends only once every routed row has dropped its queue handle.
     output_worker: Option<crate::server::batch::output_thread::OutputWorker>,
 
     /// The open pad rows of [`Self::decode_padding`], reused from step to
