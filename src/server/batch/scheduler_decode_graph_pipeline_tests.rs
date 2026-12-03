@@ -385,3 +385,70 @@ fn a_discarded_in_flight_replay_is_waited_for_and_its_failure_counted() {
         kv.violations
     );
 }
+
+/// A row that joins the pipeline only on a graph tick (pool-backed layer
+/// state, Gemma 4) is never primed eagerly: when an armed tick's step turns
+/// out not to be a graph step (here the bucket is over a cap set after the
+/// tick was routed, as a capture over the byte cap does), no lookahead is
+/// stored for it. A row the eager pipeline accepts (Llama) still primes the
+/// ordinary way. Run with `MLXCEL_DECODE_GRAPHS_MODEL` on a Gemma 4
+/// checkpoint to exercise the refusal.
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn an_armed_tick_that_is_not_a_graph_step_does_not_prime_a_graph_only_row_eagerly() {
+    let Some(path) = checkpoint() else {
+        return;
+    };
+    let arm = Arm::new(DecodeGraphMode::Replay, 4);
+    let mut sched = scheduler(&path, &arm);
+    let prompts = prompts(&sched.tokenizer, 2, arm.filler_words);
+    let _rxs: Vec<_> = prompts
+        .iter()
+        .map(|prompt| enqueue(&mut sched, prompt, options(64)))
+        .collect();
+    let mut ids = Vec::new();
+    for tick in 0..64 {
+        match sched.decide_action() {
+            BatchSchedulerAction::Prefill(id) => {
+                sched.discard_lookahead();
+                sched.execute_prefill(id);
+            }
+            BatchSchedulerAction::Decode(decode) => {
+                sched.execute_decode_step(&decode);
+                if decode.len() == 2 {
+                    ids = decode;
+                    break;
+                }
+            }
+            other => panic!("unexpected scheduler action {other:?} at tick {tick}"),
+        }
+        sched.finalize_completed();
+    }
+    assert_eq!(ids.len(), 2, "both rows decode");
+    sched.discard_lookahead();
+    // Graphs that no longer accept a two-row bucket.
+    sched
+        .engine
+        .enable_decode_graphs(DecodeGraphMode::Replay, Some(1));
+    let graph_only = ids.iter().any(|&id| !sched.engine.can_unwind_lookahead(id));
+    sched.arm_decode_graphs(true);
+    sched.maybe_prime_lookahead(&ids);
+    sched.arm_decode_graphs(false);
+    if graph_only {
+        assert!(
+            sched.decode_lookahead.is_none(),
+            "a graph-only row was primed on the eager structure"
+        );
+    } else {
+        assert!(
+            sched.decode_lookahead.as_ref().is_some_and(|la| matches!(
+                la.read,
+                super::super::graph_pipeline::LookaheadRead::Lazy
+            )),
+            "an eager-eligible row primes the ordinary way"
+        );
+    }
+    let mut kv = KvCheck::default();
+    check_kv(&mut sched, 0, &mut kv);
+    assert!(kv.violations.is_empty(), "{:?}", kv.violations);
+}

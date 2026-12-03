@@ -736,6 +736,20 @@ impl BatchScheduler {
                 graph.tokens,
                 graph_pipeline::LookaheadRead::Graph(graph.read),
             )),
+            // A row the eager pipeline refuses joined only because the tick
+            // is a graph tick (pool-backed layer state, `lookahead_params_with`).
+            // When the step is not a graph step after all (graphs were
+            // disabled, suspended or capped earlier in this tick) it is not
+            // primed eagerly either: nothing was appended, so the caller just
+            // decodes the next tick synchronously.
+            Ok(None)
+                if self.decode_graphs_armed()
+                    && seq_ids
+                        .iter()
+                        .any(|&id| !self.engine.can_unwind_lookahead(id)) =>
+            {
+                return None;
+            }
             Ok(None) => self
                 .engine
                 .submit_padded(&batch, params, &biases, &pad_rows)
