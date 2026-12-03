@@ -3,7 +3,7 @@
 **Date**: 2026-12-03
 **Status**: Open draft (part 1 of #3669, which stays open; part of epic #3671)
 **Language**: Rust (scheduler tick routing, a new `graph_pipeline` scheduler module, engine submit path, metrics), C++ (asynchronous graph launch with pinned readback, device-fed step-input staging), Markdown (scheduler and env-var docs)
-**Risk**: Medium. On CUDA, a decode-graph tick that the #632 lookahead pipeline can run now launches step n+1's graph before step n's tokens are read, and the arrays of that launch are marked evaluated before their kernels have run. That is sound only for consumers on the same stream, so every path that drops an in-flight step has to wait for it first; three such paths were found missing in review and fixed. The PR also changes the default routing: multi-row ticks that used to run on the eager lookahead pipeline now run as pipelined graph replays, and the replayable step structure does not always round like the eager one. Kill switch: `MLXCEL_DECODE_GRAPH_PIPELINE=0` restores #3668's routing exactly. Metal, ROCm and CPU cannot reach any of this.
+**Risk**: Medium. On CUDA, a decode-graph tick that the #632 lookahead pipeline can run now launches step n+1's graph before step n's tokens are read, and the arrays of that launch are marked evaluated before their kernels have run. That is sound only for consumers on the same stream, so every path that drops an in-flight step has to wait for it first; review found four drop sites that did not wait (one MEDIUM finding), and they were fixed. The PR also changes the default routing: multi-row ticks that used to run on the eager lookahead pipeline now run as pipelined graph replays, and the replayable step structure does not always round like the eager one. Kill switch: `MLXCEL_DECODE_GRAPH_PIPELINE=0` restores #3668's routing exactly. Metal, ROCm and CPU cannot reach any of this.
 
 ## Summary
 
@@ -15,7 +15,7 @@ This is item 1 of #3669 only. Admissions joining at step N+2, off-thread detoken
 
 ## 1. Problem
 
-#3714 section 4.2 and the decode-graphs section of `docs/CONTINUOUS_BATCHING.md` measured the cost of synchronous replay on GB10 with Llama 3.2 1B: the eager lookahead pipeline decoded 134 and 100 steps/s at four and eight rows, against 126 and 95 replayed. A single row replayed faster (206 against 180). Replay removed most host launch cost, but it gave up the pipeline's overlap of one step's host work with the next step's GPU work, and at four and eight rows that overlap was worth more. #3714 therefore replayed multi-row ticks only with `MLXCEL_DECODE_GRAPHS=always`, and its sections 5.2 and 5.4 listed pipelined replay as not built.
+#3714 section 2.6 and the decode-graphs section of `docs/CONTINUOUS_BATCHING.md` measured the cost of synchronous replay on GB10 with Llama 3.2 1B: the eager lookahead pipeline decoded 134 and 100 steps/s at four and eight rows, against 126 and 95 replayed. A single row replayed faster (206 against 180). Replay removed most host launch cost, but it gave up the pipeline's overlap of one step's host work with the next step's GPU work, and at four and eight rows that overlap was worth more. #3714 therefore replayed multi-row ticks only with `MLXCEL_DECODE_GRAPHS=always`, and its sections 5.2 and 5.4 listed pipelined replay as not built.
 
 Issue #3669 asked for four things to overlap host and GPU work in decode:
 
@@ -184,7 +184,7 @@ LOW, not fixed:
 
 ### 5.2 Known limits and test gaps
 
-- **Not always token-identical to main's default (MEDIUM).** Multi-row CUDA ticks now use the replayable structure (section 2.8). Llama 3.2 1B was 7 of 8 against main's default.
+- **Not always token-identical to main's default.** Multi-row CUDA ticks now use the replayable structure (section 2.8). Llama 3.2 1B was 7 of 8 against main's default.
 - **Natural end of sequence with a step in flight is not exercised.** The EOS-honoring row in the stop-string test did not reach EOS within 48 tokens.
 - **The window test does not assert that a head block was retired.** It runs past 1024 tokens with a 1024 window and checks tokens and KV length only.
 - **No test waits on a `PendingTokens` after its graph is dropped,** or asks for more rows than the output holds.
@@ -224,8 +224,8 @@ No B200 measurement backs anything in this report.
 
 ## 6. Learning points
 
-- **Marking arrays evaluated before they run moves the burden to every drop site.** Adopting a replay's arrays at launch is what lets the host build the next step without a sync, but it makes "evaluated" a promise that only same-stream consumers can rely on. Every path that drops an in-flight step, not only the ones that read it, has to wait on the step's event. Review found three paths that trimmed without waiting.
+- **Marking arrays evaluated before they run moves the burden to every drop site.** Adopting a replay's arrays at launch is what lets the host build the next step without a sync, but it makes "evaluated" a promise that only same-stream consumers can rely on. Every path that drops an in-flight step, not only the ones that read it, has to wait on the step's event. Review found four drop sites that trimmed without waiting.
 - **Keep the device feed on the same key.** The device-to-device copy writes into the same slot and layout a host-staged token would occupy, so the pipelined step hashes to the graph the synchronous step captured. A feed with its own layout would have doubled the captures and broken the synchronous-vs-pipelined parity test.
 - **A sequence number per slot turns reuse into an error.** With two slots and at most two steps in flight, reuse should never happen. The guard makes a violated assumption fail loudly instead of returning later tokens.
 - **Do not mix step structures inside one pipeline.** An eager lookahead fed into a graph tick drifted by one near-tie token over long runs. Equality across three arms (pipelined, synchronous replay, evaluated replayable structure) is the gate that caught it, and the fix keeps each pipeline run on a single structure.
-- **Name the baseline structure.** "Eager" means both the evaluated replayable structure and main's ordinary step. Parity against the first is exact. Against the second it is the #3714 rounding difference, so a 7 of 8 result against main is a routing change, confirmed by the 8 of 8 control against main forced to replay.
+- **Name the baseline structure.** "Eager" means both the evaluated replayable structure and main's ordinary step. Parity against the first is exact. Against the second it is the #3714 rounding difference, so a 7 of 8 result against main's default is consistent with the routing change, and the 8 of 8 control against main forced to replay supports that reading without isolating it (section 3.3).
