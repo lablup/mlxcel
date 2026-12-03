@@ -1124,6 +1124,9 @@ impl BatchScheduler {
             );
             return;
         }
+        // Off-thread streaming (#3669): a request whose text cannot decide
+        // its next step streams through the output thread from here on.
+        self.route_output(&mut seq);
         if let Err(err) = self.active_batch.add(seq) {
             tracing::error!("Failed to add sequence to active batch: {err}");
         }

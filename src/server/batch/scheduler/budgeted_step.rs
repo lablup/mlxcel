@@ -164,18 +164,26 @@ impl BatchScheduler {
             decode_rows: ids.len(),
             prefill: Vec::new(),
         });
-        if !step.prefill.is_empty() {
+        // With admissions joining the pipeline (#3669, CUDA) the decode below
+        // keeps it, and its lookahead is prepared for the prefill pieces after
+        // the decode, as the Prefill arm prepares it.
+        let join = self.admission_joins_pipeline();
+        if !step.prefill.is_empty() && !join {
             // Admission and chunk continuation change batch membership or the
             // KV caches outside the decode fast path, so a prebuilt lookahead
             // goes first (#632 invalidation), as in the Prefill and MixedStep
             // arms. A decode-only step keeps the lookahead pipeline.
-            self.discard_lookahead();
+            // (`prepare_admission` is that teardown while the join is off.)
+            self.prepare_admission();
         }
         // Decode first, against the id set captured at planning time, so a
         // prompt this step admits joins the batch for the next tick.
         if !ids.is_empty() {
             self.execute_decode_step(ids);
             self.batch_observability.record_scheduler_step();
+        }
+        if !step.prefill.is_empty() && join {
+            self.prepare_admission();
         }
         let ran = self.run_budgeted_prefill(&step.prefill);
         if ran != step.prefill_tokens() {

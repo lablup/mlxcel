@@ -87,6 +87,13 @@ impl BatchScheduler {
     /// Shared by slot preemption ([`Self::try_evict_for_preemption`]) and paged
     /// block reclaim, which choose their victims differently (issue #1982).
     pub(super) fn preempt_sequence(&mut self, victim_id: SequenceId) -> bool {
+        // An admission keeps the pipelined lookahead (#3669), so one can be
+        // stored here, covering the victim: unwind it before the victim's
+        // caches are released. Without the join every caller has torn it
+        // down already.
+        if self.admission_joins_pipeline() {
+            self.discard_lookahead();
+        }
         if let Some(mut victim) = self.active_batch.remove(victim_id) {
             tracing::info!(
                 "Preempting sequence {} (priority={:?}, {} tokens generated)",
@@ -94,6 +101,9 @@ impl BatchScheduler {
                 victim.priority,
                 victim.generated_tokens.len()
             );
+            // A request streaming on the output thread (#3669) takes its
+            // client sender back: its re-prefill streams on this thread.
+            Self::unroute_output(&mut victim);
 
             // follow-up: when the victim is a VL request the
             // text model holds a per-sequence MRoPE entry under the old
@@ -419,6 +429,17 @@ impl BatchScheduler {
                 let _decode_budget = mlxcel_core::DecodeCommandBufferBudget::enter();
                 self.pipelined_steady_decode(la, seq_ids, &params.unwrap());
             }
+            // Rows admitted while the lookahead's step ran join it (#3669):
+            // the step ran with the old membership, its tokens are committed
+            // and the next step is primed over the whole batch.
+            Some(la)
+                if params.is_some()
+                    && self.lookahead_safe()
+                    && self.admission_join_applies(&la, seq_ids) =>
+            {
+                let _decode_budget = mlxcel_core::DecodeCommandBufferBudget::enter();
+                self.pipelined_join_decode(la, seq_ids);
+            }
             Some(la) => {
                 // Stale id set or no longer eligible/safe: no step n+1 prime was
                 // issued, so undo the one speculative KV position and fall back
@@ -508,6 +529,12 @@ impl BatchScheduler {
     /// (queue non-empty), a chunked-prefill interleave, or a pending
     /// preemption, each of which mutates batch membership next tick.
     pub(super) fn lookahead_safe(&self) -> bool {
+        // A pipelined decode-graph tick keeps its lookahead across admissions
+        // and prefill chunks (#3669, `admission_join`): only a pending
+        // preemption, which unwinds it, makes the prime pointless.
+        if self.admission_joins_pipeline() && self.decode_graphs_armed() {
+            return !self.should_preempt();
+        }
         lookahead_pipeline_safe(
             self.prefill_queue.is_empty(),
             self.chunked_prefill_seq.is_some(),
@@ -608,7 +635,7 @@ impl BatchScheduler {
     }
 
     /// `seq_ids` without the ids a failed teardown just finished.
-    fn without_failed(seq_ids: &[SequenceId], failed: &[SequenceId]) -> Vec<SequenceId> {
+    pub(super) fn without_failed(seq_ids: &[SequenceId], failed: &[SequenceId]) -> Vec<SequenceId> {
         seq_ids
             .iter()
             .copied()
@@ -1328,8 +1355,6 @@ impl BatchScheduler {
                 // text the non-streaming result.text still carries (issue #633).
                 // The tail passes through the stop matcher, which also releases
                 // whatever the matcher itself was holding back (issue #1466).
-                let tail = seq.decode_state.flush(&self.tokenizer);
-                seq.close_text_stream(tail);
                 let cached = seq.already_cached_tokens;
                 // Classic decode reports no acceptance block (#1314); a
                 // prompt-lookup row reports its verify rounds (#2255).
@@ -1337,29 +1362,19 @@ impl BatchScheduler {
                     .token_only
                     .as_ref()
                     .and_then(|row| row.speculative_stats());
-                let result = seq.take_generation_result(&self.tokenizer, cached, speculative);
-                // Per-request TTFT / decode-rate telemetry (epic #623 #624).
-                // Recorded once here, where the finished sequence's timings are
-                // available, never on the per-token hot path.
-                self.batch_observability.record_request_completion(
-                    result.prompt_tokens,
-                    result.cached_tokens,
-                    result.prompt_eval_ms,
-                    result.generation_only_ms,
-                    result.completion_tokens,
-                    result.decode_window_tokens,
-                );
-                tracing::info!(
-                    prompt_tokens = seq.prompt_tokens.len(),
-                    cached_tokens = cached,
-                    generation_time_ms = result.generation_time_ms,
-                    "prompt-cache: request completed: \
-                     cached={}/{} prompt tokens, total {}ms",
-                    cached,
-                    seq.prompt_tokens.len(),
-                    result.generation_time_ms,
-                );
-                let _ = seq.response_tx.send(GenerateEvent::Done(result));
+                if let Some(routed) = seq.routed.take() {
+                    // Streaming on the output thread (#3669): it holds the
+                    // detokenizer, so it streams the held tail, builds the
+                    // result, records the completion telemetry and sends
+                    // `Done`, after every event queued before. A routed
+                    // request has no stop strings, so nothing here could
+                    // reclassify its finish.
+                    routed.finish(seq.result_template(cached, speculative));
+                } else {
+                    let tail = seq.decode_state.flush(&self.tokenizer);
+                    seq.close_text_stream(tail);
+                    self.send_finished_result(&mut seq, cached, speculative);
+                }
 
                 // donate the full KV cache back to
                 // the prompt-cache store on *healthy* finishes (Stop /
@@ -1409,6 +1424,39 @@ impl BatchScheduler {
         if has_completed {
             self.publish_metrics();
         }
+    }
+
+    /// Build `seq`'s final result on this thread, record its completion
+    /// telemetry and send `Done` (a request streaming on this thread).
+    fn send_finished_result(
+        &mut self,
+        seq: &mut SequenceInfo,
+        cached: usize,
+        speculative: Option<crate::server::model_provider::SpeculativeStats>,
+    ) {
+        let result = seq.take_generation_result(&self.tokenizer, cached, speculative);
+        // Per-request TTFT / decode-rate telemetry (epic #623 #624).
+        // Recorded once here, where the finished sequence's timings are
+        // available, never on the per-token hot path.
+        self.batch_observability.record_request_completion(
+            result.prompt_tokens,
+            result.cached_tokens,
+            result.prompt_eval_ms,
+            result.generation_only_ms,
+            result.completion_tokens,
+            result.decode_window_tokens,
+        );
+        tracing::info!(
+            prompt_tokens = seq.prompt_tokens.len(),
+            cached_tokens = cached,
+            generation_time_ms = result.generation_time_ms,
+            "prompt-cache: request completed: \
+             cached={}/{} prompt tokens, total {}ms",
+            cached,
+            seq.prompt_tokens.len(),
+            result.generation_time_ms,
+        );
+        let _ = seq.response_tx.send(GenerateEvent::Done(result));
     }
 
     /// Remove queued sequences whose client has already disconnected.

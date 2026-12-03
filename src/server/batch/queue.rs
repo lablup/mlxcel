@@ -360,6 +360,7 @@ mod tests {
         let decode_state = StreamingDecodeState::new(&tokenizer, &prompt_tokens);
 
         let seq = SequenceInfo {
+            routed: None,
             bounds: Default::default(),
             retention: Default::default(),
             seq_id: SequenceId::from_raw(id_val),

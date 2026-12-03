@@ -656,6 +656,7 @@ impl BatchScheduler {
 
         let sampler = RowSampler::new(&sampling);
         let seq = SequenceInfo {
+            routed: None,
             retention,
             seq_id,
             state: SequenceState::Queued,

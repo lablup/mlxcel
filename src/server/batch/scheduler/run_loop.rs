@@ -284,11 +284,12 @@ impl BatchScheduler {
             match action {
                 BatchSchedulerAction::Prefill(seq_id) => {
                     // Admission / chunked-prefill interleave / preemption all
-                    // change batch membership; tear down any prebuilt lookahead
-                    // (trimming its speculative KV) before the prefill runs so
-                    // the next decode rebuilds against the new batch (#632
-                    // invalidation).
-                    self.discard_lookahead();
+                    // change batch membership. A pipelined decode-graph
+                    // lookahead is kept for the next decode tick to join the
+                    // new rows to (#3669, `admission_join`); any other is torn
+                    // down (trimming its speculative KV) before the prefill
+                    // runs (#632 invalidation).
+                    self.prepare_admission();
                     // Use batched prefill when max_batch_prefill > 1 and at
                     // least 2 requests are waiting, otherwise take the regular
                     // single-request path so there is zero overhead for the

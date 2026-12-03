@@ -38,6 +38,32 @@ struct Finished {
     tokens: Vec<i32>,
     text: String,
     finish_reason: String,
+    /// The streamed text pieces, in order.
+    pieces: Vec<String>,
+}
+
+/// The pieces a request streamed and how it finished. Waits a bounded time
+/// for a request streamed by an output thread.
+fn collect_finished(rx: &mpsc::Receiver<GenerateEvent>) -> Finished {
+    let mut pieces = Vec::new();
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(GenerateEvent::Token(text, _) | GenerateEvent::TokenWithLogprobs(text, _, _)) => {
+                pieces.push(text);
+            }
+            Ok(GenerateEvent::Done(result)) => {
+                return Finished {
+                    tokens: result.generated_token_ids,
+                    text: result.text,
+                    finish_reason: result.finish_reason,
+                    pieces,
+                };
+            }
+            Ok(GenerateEvent::Error(err)) => panic!("generation error: {err}"),
+            Ok(_) => {}
+            Err(err) => panic!("request did not finish: {err}"),
+        }
+    }
 }
 
 struct Run {
@@ -49,6 +75,8 @@ struct Run {
     /// append (a stored lookahead covered the row).
     kv_checks: usize,
     kv_speculative: usize,
+    /// Requests routed to the output thread, when the arm ran one.
+    routed: Option<u64>,
 }
 
 #[derive(Default)]
@@ -112,8 +140,22 @@ fn run_rows(
     per_row: &[ServerGenerateOptions],
     cancel: Option<(usize, usize)>,
 ) -> Run {
+    run_rows_with(path, arm, per_row, cancel, None)
+}
+
+/// [`run_rows`] with the given prompts instead of the generated ones.
+fn run_rows_with(
+    path: &std::path::Path,
+    arm: &Arm,
+    per_row: &[ServerGenerateOptions],
+    cancel: Option<(usize, usize)>,
+    given: Option<&[Vec<i32>]>,
+) -> Run {
     let mut sched = scheduler(path, arm);
-    let prompts = prompts(&sched.tokenizer, per_row.len(), arm.filler_words);
+    let prompts = match given {
+        Some(given) => given.to_vec(),
+        None => prompts(&sched.tokenizer, per_row.len(), arm.filler_words),
+    };
     let mut flags = Vec::new();
     let rxs: Vec<_> = prompts
         .iter()
@@ -146,7 +188,7 @@ fn run_rows(
         }
         match sched.decide_action() {
             BatchSchedulerAction::Prefill(id) => {
-                sched.discard_lookahead();
+                sched.prepare_admission();
                 sched.execute_prefill(id);
             }
             BatchSchedulerAction::Decode(ids) => {
@@ -158,25 +200,16 @@ fn run_rows(
         }
         sched.finalize_completed();
     }
-    let finished = rxs
-        .iter()
-        .map(|rx| {
-            rx.try_iter()
-                .find_map(|event| match event {
-                    GenerateEvent::Done(result) => Some(Finished {
-                        tokens: result.generated_token_ids,
-                        text: result.text,
-                        finish_reason: result.finish_reason,
-                    }),
-                    GenerateEvent::Error(err) => panic!("generation error: {err}"),
-                    _ => None,
-                })
-                .expect("request finished")
-        })
-        .collect();
+    let stats = sched.decode_graph_stats();
+    let routed = sched.routed_requests();
+    // Dropping the scheduler joins its output thread, if any, after every
+    // record it was handed.
+    drop(sched);
+    let finished = rxs.iter().map(collect_finished).collect();
     Run {
         finished,
-        stats: sched.decode_graph_stats(),
+        routed,
+        stats,
         kv_violations: kv.violations,
         kv_checks: kv.checks,
         kv_speculative: kv.speculative,
@@ -451,4 +484,297 @@ fn an_armed_tick_that_is_not_a_graph_step_does_not_prime_a_graph_only_row_eagerl
     let mut kv = KvCheck::default();
     check_kv(&mut sched, 0, &mut kv);
     assert!(kv.violations.is_empty(), "{:?}", kv.violations);
+}
+
+/// What a staggered-arrival run left.
+struct ArrivalRun {
+    finished: Vec<Finished>,
+    joins: usize,
+    admission_teardowns: u64,
+    kv: KvCheck,
+    /// Pool slab addresses when the first late row arrived, and at the end.
+    slabs: (Vec<usize>, Vec<usize>),
+    budgeted_steps: u64,
+}
+
+/// Run one request per entry of `per_row`, enqueuing row `i` before tick
+/// `arrivals[i]`, through the run loop's arms: the Prefill arm prepares the
+/// stored lookahead for the admission (`prepare_admission`), and with
+/// `budget` set the budgeted planner's steps run as the run loop runs them.
+fn run_arrivals(
+    path: &std::path::Path,
+    arm: &Arm,
+    join: bool,
+    budget: Option<usize>,
+    per_row: &[ServerGenerateOptions],
+    arrivals: &[usize],
+) -> ArrivalRun {
+    let mut sched = scheduler(path, arm);
+    sched.admission_join = join;
+    sched.max_num_batched_tokens = budget;
+    let prompts = prompts(&sched.tokenizer, per_row.len(), arm.filler_words);
+    let mut rxs: Vec<Option<mpsc::Receiver<GenerateEvent>>> =
+        (0..per_row.len()).map(|_| None).collect();
+    let mut kv = KvCheck::default();
+    let mut slabs_before = Vec::new();
+    let first_late = arrivals.iter().copied().filter(|&a| a > 0).min();
+    let max_tokens = per_row.iter().map(|o| o.max_tokens).max().unwrap_or(0);
+    let last_arrival = arrivals.iter().copied().max().unwrap_or(0);
+    for tick in 0..(last_arrival + max_tokens * 8 + 64 * per_row.len()) {
+        for (row, &at) in arrivals.iter().enumerate() {
+            if at == tick {
+                if Some(at) == first_late {
+                    slabs_before = slab_addresses(&sched);
+                }
+                rxs[row] = Some(enqueue(&mut sched, &prompts[row], per_row[row].clone()));
+            }
+        }
+        match sched.decide_action() {
+            BatchSchedulerAction::Prefill(id) => {
+                sched.prepare_admission();
+                sched.execute_prefill_action(id);
+            }
+            BatchSchedulerAction::Decode(ids) => {
+                sched.execute_decode_step(&ids);
+                check_kv(&mut sched, tick, &mut kv);
+            }
+            BatchSchedulerAction::BudgetedStep(ids) => {
+                sched.execute_budgeted_step(&ids);
+                check_kv(&mut sched, tick, &mut kv);
+            }
+            BatchSchedulerAction::Idle if tick < last_arrival => {}
+            BatchSchedulerAction::Idle => break,
+            other => panic!("unexpected scheduler action {other:?}"),
+        }
+        sched.finalize_completed();
+    }
+    let slabs_after = slab_addresses(&sched);
+    let snapshot = sched.batch_observability.snapshot();
+    let joins = sched.admission_joins;
+    drop(sched);
+    let finished = rxs
+        .iter()
+        .map(|rx| collect_finished(rx.as_ref().expect("every row arrived")))
+        .collect();
+    ArrivalRun {
+        finished,
+        joins,
+        admission_teardowns: snapshot.decode_lookahead_admission_teardowns,
+        kv,
+        slabs: (slabs_before, slabs_after),
+        budgeted_steps: snapshot.budgeted_steps_processed,
+    }
+}
+
+/// Rows arrive while the others decode on the pipeline: each admission
+/// keeps the in-flight step, which runs with the old membership, and the
+/// new row joins at the step after next. Nothing is torn down, every row's
+/// KV stays at its committed tokens plus the stored lookahead's append, the
+/// pool slabs stay in place, and the tokens are those of the run that tears
+/// the pipeline down at each admission. Run with and without a per-step
+/// token budget (`--max-num-batched-tokens`, #3670).
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn an_admission_during_the_pipeline_joins_at_the_step_after_next() {
+    let Some(path) = checkpoint() else {
+        return;
+    };
+    let per_row: Vec<_> = [48, 48, 40, 32].into_iter().map(row_options).collect();
+    let arrivals = [0, 0, 14, 27];
+    for budget in [None, Some(256)] {
+        let arm = Arm::new(DecodeGraphMode::Replay, 4);
+        let joined = run_arrivals(&path, &arm, true, budget, &per_row, &arrivals);
+        let torn = run_arrivals(&path, &arm, false, budget, &per_row, &arrivals);
+        eprintln!(
+            "budget {budget:?}: joined {} joins, {} admission teardowns, {} budgeted steps; \
+             teardown arm {} joins, {} admission teardowns",
+            joined.joins,
+            joined.admission_teardowns,
+            joined.budgeted_steps,
+            torn.joins,
+            torn.admission_teardowns
+        );
+        assert!(
+            joined.joins >= 2,
+            "both late rows joined ({} joins, budget {budget:?})",
+            joined.joins
+        );
+        assert_eq!(
+            joined.admission_teardowns, 0,
+            "no admission tore the pipeline down (budget {budget:?})"
+        );
+        assert_eq!(torn.joins, 0, "the teardown arm joined nothing");
+        // Without a budget the queued prompt reaches the Prefill arm with the
+        // lookahead stored, which tears it down. With one, the queued prompt
+        // makes the step's decode unsafe for the lookahead first, so the
+        // decode tick unwinds it before any admission sees it.
+        if budget.is_none() {
+            assert!(
+                torn.admission_teardowns > 0,
+                "the teardown arm tore down at admissions"
+            );
+        }
+        if budget.is_some() {
+            assert!(joined.budgeted_steps > 0, "the budget engaged");
+        }
+        for (name, run) in [("joined", &joined), ("teardown", &torn)] {
+            assert!(
+                run.kv.violations.is_empty(),
+                "{name}: KV length broke the invariant: {:?}",
+                &run.kv.violations[..run.kv.violations.len().min(8)]
+            );
+        }
+        assert!(
+            joined.kv.speculative > 0,
+            "the invariant was checked with a step in flight"
+        );
+        assert!(joined.slabs.0.iter().all(|&a| a != 0));
+        assert_eq!(
+            joined.slabs.0, joined.slabs.1,
+            "a pool slab moved across the admissions"
+        );
+        for (row, (got, want)) in joined.finished.iter().zip(&torn.finished).enumerate() {
+            assert_eq!(
+                got, want,
+                "row {row} differs between the join and the teardown (budget {budget:?})"
+            );
+        }
+    }
+}
+
+/// Rows that end on their own end-of-sequence token, with the next step in
+/// flight, match the synchronous paths. The prompts are chat turns that
+/// ask for a one-line answer, so the model ends its turn well within the
+/// budget.
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn a_natural_end_of_sequence_with_the_next_step_in_flight_matches_the_synchronous_path() {
+    let Some(path) = checkpoint() else {
+        return;
+    };
+    // One-sentence answers: long enough for the step graphs to be captured
+    // and replayed, short enough to end well within the budget.
+    let questions = [
+        "In one short sentence, why is the sky blue?",
+        "In one short sentence, what does a bee do?",
+        "In one short sentence, what is a prime number?",
+    ];
+    let per_row: Vec<_> = questions
+        .iter()
+        .map(|_| {
+            let mut o = row_options(96);
+            o.ignore_eos = false;
+            o
+        })
+        .collect();
+    let capacity = 4;
+    let mut reference: Option<Vec<Finished>> = None;
+    for (name, arm) in arms(capacity) {
+        let sched = scheduler(&path, &arm);
+        let prompts: Vec<Vec<i32>> = questions
+            .iter()
+            .map(|q| chat_prompt(&sched.tokenizer, q))
+            .collect();
+        drop(sched);
+        let run = run_rows_with(&path, &arm, &per_row, None, Some(&prompts));
+        assert!(
+            run.kv_violations.is_empty(),
+            "{name}: {:?}",
+            run.kv_violations
+        );
+        for (row, done) in run.finished.iter().enumerate() {
+            eprintln!(
+                "{name} row {row}: {} tokens, finish {}: {:?}",
+                done.tokens.len(),
+                done.finish_reason,
+                done.text
+            );
+        }
+        if name == "pipelined" {
+            assert!(
+                run.finished
+                    .iter()
+                    .any(|d| d.finish_reason == "stop" && d.tokens.len() < 96),
+                "a row ended on its end of sequence"
+            );
+            assert!(run.stats.is_some_and(|s| s.pipelined_replays > 0));
+        }
+        match &reference {
+            None => reference = Some(run.finished),
+            Some(expected) => assert_eq!(&run.finished, expected, "{name} differs"),
+        }
+    }
+}
+
+/// Whether the checkpoint's tokenizer speaks the Llama 3 chat format that
+/// [`chat_prompt`] renders.
+fn llama3_chat(tokenizer: &MlxcelTokenizer) -> bool {
+    tokenizer
+        .encode_with_special("<|start_header_id|>", false, true)
+        .is_ok_and(|ids| ids.len() == 1)
+}
+
+/// A Llama 3 chat turn for `question`.
+fn chat_prompt(tokenizer: &MlxcelTokenizer, question: &str) -> Vec<i32> {
+    let text = format!(
+        "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{question}<|eot_id|>\
+         <|start_header_id|>assistant<|end_header_id|>\n\n"
+    );
+    tokenizer
+        .encode_with_special(&text, false, true)
+        .expect("tokenize")
+        .into_iter()
+        .map(|t| t as i32)
+        .collect()
+}
+
+/// Four concurrent requests whose replies carry multi-byte UTF-8 stream the
+/// same pieces, text and finish whether the scheduler thread or the output
+/// thread detokenizes them (#3669 item 3).
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn four_concurrent_multibyte_requests_stream_the_same_on_the_output_thread() {
+    let Some(path) = checkpoint() else {
+        return;
+    };
+    let questions = [
+        "한국어로 바다에 대한 짧은 시를 써 주세요.",
+        "日本語で富士山について二文で説明してください。",
+        "Écris deux phrases en français sur le café, avec des emoji.",
+        "Напиши два предложения по-русски о зиме и добавь эмодзи.",
+    ];
+    let per_row: Vec<_> = questions.iter().map(|_| row_options(40)).collect();
+    let mut runs = Vec::new();
+    for output_thread in [false, true] {
+        let mut arm = Arm::new(DecodeGraphMode::Replay, 4);
+        arm.output_thread = output_thread;
+        let sched = scheduler(&path, &arm);
+        if !llama3_chat(&sched.tokenizer) {
+            eprintln!("skipped: the prompts use the Llama 3 chat format");
+            return;
+        }
+        let prompts: Vec<Vec<i32>> = questions
+            .iter()
+            .map(|q| chat_prompt(&sched.tokenizer, q))
+            .collect();
+        drop(sched);
+        runs.push(run_rows_with(&path, &arm, &per_row, None, Some(&prompts)));
+    }
+    let (scheduler_thread, output_thread) = (&runs[0], &runs[1]);
+    assert_eq!(output_thread.routed, Some(4), "every request was routed");
+    let multibyte = scheduler_thread
+        .finished
+        .iter()
+        .filter(|d| d.pieces.iter().any(|p| !p.is_ascii()))
+        .count();
+    assert!(multibyte >= 2, "replies carry multi-byte text");
+    for (row, (got, want)) in output_thread
+        .finished
+        .iter()
+        .zip(&scheduler_thread.finished)
+        .enumerate()
+    {
+        assert_eq!(got.pieces.concat(), got.text, "row {row} streamed its text");
+        assert_eq!(got, want, "row {row} differs on the output thread");
+    }
 }

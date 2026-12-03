@@ -151,6 +151,8 @@ struct Arm {
     /// Pipelined decode graphs (#3669, `MLXCEL_DECODE_GRAPH_PIPELINE`);
     /// `false` keeps every replay synchronous, as #3668 shipped it.
     pipeline: bool,
+    /// Stream routed requests through an output thread (#3669 item 3).
+    output_thread: bool,
 }
 
 impl Arm {
@@ -166,6 +168,7 @@ impl Arm {
             filler_words: 24,
             force_sync: false,
             pipeline: true,
+            output_thread: false,
         }
     }
 }
@@ -200,6 +203,15 @@ fn scheduler(path: &std::path::Path, arm: &Arm) -> BatchScheduler {
     sched.decode_graph_pipeline = arm.pipeline;
     if arm.force_sync {
         sched.lookahead_force_sync = true;
+    }
+    if arm.output_thread {
+        sched.output_worker = Some(
+            crate::server::batch::output_thread::OutputWorker::spawn(
+                Arc::clone(&sched.tokenizer),
+                None,
+            )
+            .expect("spawn the output thread"),
+        );
     }
     install_thread_local_default_stream(sched.generation_stream.as_ref());
     sched

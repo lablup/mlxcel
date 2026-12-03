@@ -1080,7 +1080,12 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                             scheduler.serve();
                         }
                     }
-                    ServingMode::Hybrid | ServingMode::Router => scheduler.serve(),
+                    ServingMode::Hybrid | ServingMode::Router => {
+                        // Detokenization and streaming off the scheduler
+                        // thread (#3669, CUDA only).
+                        scheduler.enable_output_thread();
+                        scheduler.serve();
+                    }
                 }
 
                 // The loop ends here unless the idle window expired. A serving
