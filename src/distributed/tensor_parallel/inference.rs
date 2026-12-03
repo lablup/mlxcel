@@ -234,6 +234,9 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::InternLM2 => "internlm2",
         ModelType::InternLM3 => "internlm3",
         ModelType::Baichuan => "baichuan",
+        // GLM is not TP-enabled (no `glm` plan); this arm keeps the dispatch
+        // table total.
+        ModelType::Glm => "glm",
         ModelType::Glm4 | ModelType::Glm4v | ModelType::GlmOcr => "glm4",
         ModelType::Glm4Moe | ModelType::Glm4vMoe => "glm4_moe",
         ModelType::Glm4MoeLite => "glm4_moe_lite",

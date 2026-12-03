@@ -1120,6 +1120,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "internlm3" => Ok(ModelType::InternLM3),
         "baichuan_m1" => Ok(ModelType::Baichuan),
         "bitnet" => Ok(ModelType::BitNet),
+        "glm" => Ok(ModelType::Glm),
         "glm4" => Ok(ModelType::Glm4),
         "glm4_moe" => Ok(ModelType::Glm4Moe),
         "solar_open" => Ok(ModelType::SolarOpen),

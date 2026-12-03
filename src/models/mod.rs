@@ -219,6 +219,7 @@ pub mod gemma3_embedding;
 pub mod gemma3n;
 pub mod gemma4;
 pub mod gemma4_mtp_target;
+pub mod glm;
 pub mod glm4;
 pub mod glm4_moe;
 pub mod glm4_moe_lite;
@@ -452,6 +453,7 @@ pub use gemma2::Gemma2Model;
 pub use gemma3::{Gemma3Model, Gemma3Wrapper};
 pub use gemma3n::Gemma3nModel;
 pub use gemma4::{Gemma4Model, Gemma4SpeculativeSinks, Gemma4Wrapper};
+pub use glm::GlmModel;
 pub use glm_moe_dsa::GlmMoeDsaModel;
 pub use glm4::Glm4Model;
 pub use glm4_moe::Glm4MoeModel;
@@ -750,6 +752,9 @@ pub enum ModelType {
     InternLM2,
     InternLM3,
     Baichuan,
+    /// GLM (`glm`, `GlmForCausalLM`): GLM-4-9B (`-hf`) and GLM-Edge, the
+    /// GLM-4 block without its two post-norms.
+    Glm,
     Glm4,
     Glm4Moe,
     Glm4MoeLite,
@@ -1098,6 +1103,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::InternLM2,
     ModelType::InternLM3,
     ModelType::Baichuan,
+    ModelType::Glm,
     ModelType::Glm4,
     ModelType::Glm4Moe,
     ModelType::Glm4MoeLite,
@@ -1376,6 +1382,7 @@ impl ModelType {
             ModelType::InternLM3 => ("InternLM 3", "InternLM"),
 
             // ----- GLM -----
+            ModelType::Glm => ("GLM (GLM-4-9B, GLM-Edge)", "GLM"),
             ModelType::Glm4 => ("GLM 4", "GLM"),
             ModelType::Glm4Moe => ("GLM 4 MoE", "GLM"),
             ModelType::Glm4MoeLite => ("GLM 4 MoE Lite", "GLM"),
@@ -1901,6 +1908,7 @@ mod metadata_tests {
             InternLM2,
             InternLM3,
             Baichuan,
+            Glm,
             Glm4,
             Glm4Moe,
             Glm4MoeLite,
