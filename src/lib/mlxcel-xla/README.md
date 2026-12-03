@@ -72,7 +72,9 @@ Validated on a GB10 (Grace-Blackwell, sm_121): token-exact 48/48, ~5 tok/s
 
 Like the CUDA path, the ROCm/HIP path uses a **source-built HIP-enabled IREE
 runtime** (`IREE_ROCM_HOME`) paired with a **ROCm-capable `iree-compile`**
-(`MLXCEL_XLA_IREE_COMPILE`) at the same pinned version (`3.12.0rc20260721`).
+(`MLXCEL_XLA_IREE_COMPILE`) at the same pinned version (the stable release
+`v3.14.0`, iree-org commit `5332c682`; its `iree-compile --version` reports
+`3.14.0rc20261115`).
 `make iree-rocm` (wrapping `scripts/iree/setup-rocm.sh`) installs the pinned
 compiler wheel into `<IREE_ROCM_HOME>/venv`, source-builds the runtime with the
 `local-task`, `local-sync`, and `hip` HAL drivers, and auto-detects the single
