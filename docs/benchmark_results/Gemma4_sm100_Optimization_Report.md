@@ -688,6 +688,17 @@ CUTLASS's stage counts for these GEMMs are 7 (1SM, 128x64x256), 8 (2SM, 256x64x2
 
 Both lose: the copy competes with gate+up for HBM, and starting it after gate+up leaves the GEMM's own loads queued behind it. Reverted.
 
+## Step 32: rolling TMA L2 prefetch in the W4A4 mainloop (parked)
+
+FlashInfer's CuTe DSL block-scaled GEMM (`dense_blockscaled_gemm_sm100.py`, `use_prefetch`) and CUTLASS's own SM103 mainloop issue a TMA L2 prefetch (`cp.async.bulk.prefetch.tensor`) for the k-tile `prefetch_dist` steps ahead of each shared-memory load, which raises the bytes a CTA has in flight past what its stages hold. `W4A4PrefetchMainloop` subclasses CUTLASS's SM100 block-scaled collective and overrides only `load` to do the same for the weight operand and its scale factors.
+
+| W4A4 decode, pp512/tg256 | Distance 0 | 4 | 8 | 16 |
+|---|---|---|---|---|
+| prefetch in both GEMMs | 122.85, 124.01 | 109.75 | 108.79, 109.08 | 112.18, 112.09 |
+| prefetch in the down GEMM only | 125.02 | 108.82 | 110.48 | 111.43 |
+
+Greedy output is unchanged (prefetches are hints), but every distance costs 10 to 13%, even on the 42-CTA down projection alone, which loses about 13 us a layer. The cause was not isolated (no performance counters on this host); the prefetches may serialize with the loads in the TMA unit or address the 2SM tile wrongly. Parked as `parked/cuda-w4a4-tma-l2-prefetch.patch`.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -727,6 +738,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Direct NVFP4 GEMV with CUDA-core dequantization (W16 path) | slower, Step 29 (104.1 to 99.8); parked |
 | 32-byte weight loads in the bf16 GEMV for K 8192 to 16384 | done, Step 30 (W4A4 122.2 to 123.3 tok/s) |
 | L2 prefetch of the W4A4 down plane; 128-wide K tile for more stages | slower or equal, Step 31; reverted |
+| Rolling TMA L2 prefetch in the W4A4 mainloop (FlashInfer `use_prefetch`) | 10 to 13% slower, Step 32; parked |
 | Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |

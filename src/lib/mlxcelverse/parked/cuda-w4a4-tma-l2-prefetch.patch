@@ -1,0 +1,131 @@
+diff --git a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu
+index 3c299635..fa8691f9 100644
+--- a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu
++++ b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu
+@@ -1293,7 +1293,64 @@ void mlxcel_nvfp4_act_prep(
+ // 5376 x 21504, against 21.3, 36.5 and 23.9 us for the W4A16 GEMV.
+ namespace cu {
+ 
+-template <typename TD, bool TwoSm = false>
++// [mlxcel] CUTLASS's SM100 block-scaled mainloop with a rolling L2 prefetch
++// of the weight operand (A) and its scale factors `PfDist` k-tiles ahead of
++// the TMA loads into shared memory, as FlashInfer's CuTe DSL block-scaled GEMM
++// does (`use_prefetch`, `prefetch_dist = num_ab_stage`) and CUTLASS's SM103
++// mainloop does. At decode the weight plane is streamed once and the stage
++// count caps the bytes each CTA has in flight; the prefetches raise that cap
++// without shared memory. Only `load` differs from the base collective.
++template <class Base, int PfDist>
++struct W4A4PrefetchMainloop : Base {
++  using Base::Base;
++
++  template <class LoadParams, class TileCoordMNKL, class KTileIterator>
++  CUTLASS_DEVICE auto load(
++      typename Base::MainloopPipeline mainloop_pipeline,
++      typename Base::MainloopPipelineState mainloop_pipe_producer_state,
++      LoadParams const& load_inputs,
++      TileCoordMNKL const& cta_coord_mnkl,
++      KTileIterator k_tile_iter,
++      int k_tile_count) {
++    using namespace cute;
++    auto [unused_k_tiles,
++          tAgA_mkl, tBgB_nkl, tAsA, tBsB,
++          tAgSFA_mkl, tBgSFB_nkl, tAsSFA, tBsSFB,
++          mcast_mask_a, mcast_mask_b, mcast_mask_sfa, mcast_mask_sfb] = load_inputs;
++    Tensor tAgA = tAgA_mkl(_, get<0>(cta_coord_mnkl) / size(typename Base::TiledMma::AtomThrID{}), _, get<3>(cta_coord_mnkl));
++    Tensor tBgB = tBgB_nkl(_, get<1>(cta_coord_mnkl), _, get<3>(cta_coord_mnkl));
++    Tensor tAgSFA = tAgSFA_mkl(_, get<0>(cta_coord_mnkl) / size(typename Base::TiledMma::AtomThrID{}), _, get<3>(cta_coord_mnkl));
++    Tensor tBgSFB = tBgSFB_nkl(_, get<1>(cta_coord_mnkl), _, get<3>(cta_coord_mnkl));
++
++    auto barrier_token = mainloop_pipeline.producer_try_acquire(mainloop_pipe_producer_state);
++    CUTLASS_PRAGMA_NO_UNROLL
++    while (k_tile_count > 0) {
++      mainloop_pipeline.producer_acquire(mainloop_pipe_producer_state, barrier_token);
++      using BarrierType = typename Base::MainloopPipeline::ProducerBarrierType;
++      BarrierType* tma_barrier = mainloop_pipeline.producer_get_barrier(mainloop_pipe_producer_state);
++      int write_stage = mainloop_pipe_producer_state.index();
++      ++mainloop_pipe_producer_state;
++      barrier_token = mainloop_pipeline.producer_try_acquire(mainloop_pipe_producer_state);
++      if (cute::elect_one_sync()) {
++        copy(this->observed_tma_load_a_->with(*tma_barrier, mcast_mask_a), tAgA(_,*k_tile_iter), tAsA(_,write_stage));
++        copy(this->observed_tma_load_b_->with(*tma_barrier, mcast_mask_b), tBgB(_,*k_tile_iter), tBsB(_,write_stage));
++        copy(this->observed_tma_load_sfa_->with(*tma_barrier, mcast_mask_sfa), tAgSFA(_,*k_tile_iter), tAsSFA(_,write_stage));
++        copy(this->observed_tma_load_sfb_->with(*tma_barrier, mcast_mask_sfb), tBgSFB(_,*k_tile_iter), tBsSFB(_,write_stage));
++        if constexpr (PfDist > 0) {
++          if (k_tile_count > PfDist) {
++            prefetch(*this->observed_tma_load_a_, tAgA(_, *k_tile_iter + PfDist));
++            prefetch(*this->observed_tma_load_sfa_, tAgSFA(_, *k_tile_iter + PfDist));
++          }
++        }
++      }
++      --k_tile_count;
++      ++k_tile_iter;
++    }
++    return cute::make_tuple(mainloop_pipe_producer_state, k_tile_iter);
++  }
++};
++
++template <typename TD, bool TwoSm = false, int PfDist = 0>
+ struct W4A4Gemm {
+   using Elem = cutlass::nv_float4_t<cutlass::float_e2m1_t>;
+   using Tile = cute::Shape<cute::Int<TwoSm ? 256 : 128>, cute::_64, cute::_256>;
+@@ -1334,8 +1391,14 @@ struct W4A4Gemm {
+           TwoSm,
+           cutlass::gemm::KernelTmaWarpSpecialized2SmNvf4Sm100,
+           cutlass::gemm::KernelTmaWarpSpecialized1SmNvf4Sm100>>::CollectiveOp;
+-  using Kernel = cutlass::gemm::kernel::
+-      GemmUniversal<cute::Shape<int, int, int, int>, Mainloop, Epilogue, void>;
++  using Kernel = cutlass::gemm::kernel::GemmUniversal<
++      cute::Shape<int, int, int, int>,
++      std::conditional_t<
++          (PfDist > 0),
++          W4A4PrefetchMainloop<Mainloop, PfDist>,
++          Mainloop>,
++      Epilogue,
++      void>;
+ };
+ 
+ // Packed strides for the (rows, cols, batch) operands, as CUTLASS's
+@@ -1390,8 +1453,9 @@ bool mlxcel_nvfp4_w4a4_gemm(
+   }();
+   auto run = [&](auto tag, auto n_tag) {
+     using TD = decltype(tag);
+-    constexpr bool kTwo = decltype(n_tag)::value;
+-    using Kernel = typename cu::W4A4Gemm<TD, kTwo>::Kernel;
++    constexpr bool kTwo = decltype(n_tag)::value % 2 == 1;
++    constexpr int kPf = decltype(n_tag)::value / 2;
++    using Kernel = typename cu::W4A4Gemm<TD, kTwo, kPf>::Kernel;
+     if (kTwo && M % 256 != 0) {
+       return;
+     }
+@@ -1454,14 +1518,28 @@ bool mlxcel_nvfp4_w4a4_gemm(
+   encoder.set_input_array(alpha);
+   encoder.set_output_array(out);
+   if (out.dtype() == bfloat16) {
++    static const int tmp_pf = [] {
++      const char* e = std::getenv("MLXCEL_TMP_W4A4_PFD");
++      return e ? std::atoi(e) : 0;
++    }();
+     if (two_sm) {
+-      run(cutlass::bfloat16_t{}, std::true_type{});
++      if (M > 8192) {
++        run(cutlass::bfloat16_t{}, std::integral_constant<int, 1>{});
++      } else if (tmp_pf == 4) {
++        run(cutlass::bfloat16_t{}, std::integral_constant<int, 9>{});
++      } else if (tmp_pf == 8) {
++        run(cutlass::bfloat16_t{}, std::integral_constant<int, 17>{});
++      } else if (tmp_pf == 16) {
++        run(cutlass::bfloat16_t{}, std::integral_constant<int, 33>{});
++      } else {
++        run(cutlass::bfloat16_t{}, std::integral_constant<int, 1>{});
++      }
+     }
+     if (!launched) {
+-      run(cutlass::bfloat16_t{}, std::false_type{});
++      run(cutlass::bfloat16_t{}, std::integral_constant<int, 0>{});
+     }
+   } else {
+-    run(cutlass::half_t{}, std::false_type{});
++    run(cutlass::half_t{}, std::integral_constant<int, 0>{});
+   }
+   return launched;
+ #else
