@@ -114,7 +114,13 @@ impl BatchScheduler {
         let queued = self
             .prefill_queue
             .iter()
-            .take(self.max_batch_prefill)
+            .take(
+                self.max_batch_prefill.min(
+                    self.active_batch
+                        .max_size()
+                        .saturating_sub(self.active_batch.len()),
+                ),
+            )
             .map(|seq| candidate(seq, seq.prefill_start_offset))
             .collect();
         let admission_open = self
@@ -228,8 +234,10 @@ impl BatchScheduler {
             Some(seq) if seq.seq_id == chunk.seq_id => {
                 seq.prefill_offset.saturating_sub(chunk.start)
             }
-            // The prompt finished (or its request failed and was dropped).
-            _ => len,
+            // The prompt finished and joined the batch.
+            _ if self.active_batch.get(chunk.seq_id).is_some() => len,
+            // The request failed (reservation or forward) and was dropped.
+            _ => 0,
         };
         (self.chunked_prefill_seq.is_none(), forwarded)
     }
@@ -240,11 +248,13 @@ impl BatchScheduler {
     /// piece that does not fit first gets the reclaim that throws nothing
     /// running away (spare decode pad rows, cold prompt-cache prefixes), then
     /// is halved until it fits, so tight KV shortens the piece instead of
-    /// preempting a row for it. When not even one halving fits, the planned
-    /// piece runs and the continuation's own reservation
-    /// (`reserve_prefill_chunk_blocks`) reclaims, preempts or fails exactly as
-    /// the classic tick's continuation does, so a parked prompt never waits on
-    /// the whole batch draining.
+    /// preempting a row for it. When not even one halving fits, a piece no
+    /// longer than the contended chunk runs and the continuation's own
+    /// reservation (`reserve_prefill_chunk_blocks`) reclaims, preempts or
+    /// fails as the classic tick's continuation does, so a parked prompt never
+    /// waits on the whole batch draining. The check counts unpadded positions;
+    /// a tile-padded piece can still need one more block, which that
+    /// reservation then reclaims.
     fn fit_continuation_to_kv(&mut self, seq_id: SequenceId, len: usize) -> usize {
         let fits = |s: &Self, n: usize| {
             s.engine
@@ -261,7 +271,13 @@ impl BatchScheduler {
         while fit > 0 && !fits(self, fit) {
             fit /= 2;
         }
-        if fit == 0 { len } else { fit }
+        if fit > 0 {
+            return fit;
+        }
+        // Not one token fits even after the gentle reclaim: run the smallest
+        // useful piece through the continuation's own reservation, so its
+        // preempting reclaim frees as little as it can.
+        len.min(self.prefill_chunk_policy.contended.max(1))
     }
 
     /// Admit the planned queued prompts in order. Consecutive prompts the plan

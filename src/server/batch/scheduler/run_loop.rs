@@ -355,9 +355,9 @@ impl BatchScheduler {
                     // Issue #3670 (`--max-num-batched-tokens`): decode every
                     // active row, then the prefill pieces the budget planned,
                     // in this tick. See `budgeted_step.rs`.
+                    // Metrics publish at the top of the loop, as for Decode.
                     self.execute_budgeted_step(&ids);
                     self.speculative_slice_yielded = false;
-                    self.publish_metrics();
                 }
                 BatchSchedulerAction::SpeculativeRound => {
                     // Same invariant as the Prefill arm: any action that can

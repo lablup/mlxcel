@@ -1062,7 +1062,7 @@ pub struct ObservabilitySnapshot {
     /// Budgeted steps (issue #3670); zero unless `--max-num-batched-tokens`
     /// is set.
     pub budgeted_steps_processed: u64,
-    /// Prefill tokens the budgeted planner scheduled (issue #3670).
+    /// Prompt tokens the budgeted steps' prefill pieces ran (issue #3670).
     pub budgeted_prefill_tokens: u64,
     /// Budgeted steps that decoded and prefilled in the same tick (#3670).
     pub budgeted_mixed_steps: u64,
