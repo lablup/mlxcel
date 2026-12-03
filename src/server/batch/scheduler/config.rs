@@ -130,7 +130,7 @@ impl BatchScheduler {
             // `with_prefill_grant_interval` overrides this later with an
             // explicit CLI value when one was passed.
             prefill_grant_interval: resolve_prefill_grant_interval(None),
-            max_num_batched_tokens: None,
+            max_num_batched_tokens: super::super::tick_policy::max_num_batched_tokens_default(),
             pending_budgeted_step: None,
             prefill_chunk_override: None,
             paged_admission_watermark: DEFAULT_KV_ADMISSION_WATERMARK,

@@ -190,7 +190,13 @@ impl BatchScheduler {
     /// whether the parked slot is free afterwards, which is what lets the
     /// step go on to admit.
     fn run_budgeted_continuation(&mut self, chunk: PlannedChunk) -> bool {
-        if self.chunked_prefill_seq.as_ref().map(|seq| seq.seq_id) != Some(chunk.seq_id) {
+        // Only the prompt and cursor the plan saw: anything else means the
+        // parked state moved since planning, and the next tick re-plans.
+        let planned = self
+            .chunked_prefill_seq
+            .as_ref()
+            .is_some_and(|seq| seq.seq_id == chunk.seq_id && seq.prefill_offset == chunk.start);
+        if !planned {
             return self.chunked_prefill_seq.is_none();
         }
         let len = self.fit_continuation_to_kv(chunk.seq_id, chunk.len);

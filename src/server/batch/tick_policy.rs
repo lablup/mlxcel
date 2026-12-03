@@ -394,9 +394,6 @@ fn next_grant_counter(state: &TickState, choice: TickChoice) -> u32 {
 // Per-step token budget (issue #3670, ADR 0011)
 // ----------------------------------------------------------------------
 
-/// Environment form of `--max-num-batched-tokens` (issue #3670).
-pub(crate) const MAX_NUM_BATCHED_TOKENS_ENV: &str = "MLXCEL_MAX_NUM_BATCHED_TOKENS";
-
 /// The shipped default of `--max-num-batched-tokens`: unset on every backend.
 ///
 /// Unset keeps the [`decide_tick`] alternation byte for byte. The CUDA default
