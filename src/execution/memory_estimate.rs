@@ -1350,6 +1350,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::Apertus => "apertus",
         ModelType::SeedOss => "seed_oss",
         ModelType::Granite => "granite",
+        ModelType::GraniteMoe => "granitemoe",
         ModelType::BitNet => "bitnet",
         ModelType::ExaOne => "exaone",
         ModelType::ExaOne4 => "exaone4",

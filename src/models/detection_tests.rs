@@ -665,6 +665,54 @@ fn gptj_model_type_is_detected() {
 }
 
 #[test]
+fn granitemoe_model_type_is_detected_apart_from_granite_and_the_hybrid() {
+    let detected = detect_config(
+        "granitemoe",
+        json!({
+            "model_type": "granitemoe",
+            "architectures": ["GraniteMoeForCausalLM"],
+            "num_local_experts": 32,
+            "num_experts_per_tok": 8
+        }),
+    );
+    assert_eq!(detected, ModelType::GraniteMoe);
+    assert_eq!(
+        detect_config("granite", json!({ "model_type": "granite" })),
+        ModelType::Granite
+    );
+    assert_eq!(
+        detect_config(
+            "granitemoehybrid",
+            json!({ "model_type": "granitemoehybrid" })
+        ),
+        ModelType::GraniteMoeHybrid
+    );
+
+    // GraniteMoeShared adds a shared expert this port does not load, so it must
+    // stay unsupported rather than load as `granitemoe` without that expert.
+    let model_dir = temp_path("granitemoeshared");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        json!({
+            "model_type": "granitemoeshared",
+            "architectures": ["GraniteMoeSharedForCausalLM"],
+            "num_local_experts": 32,
+            "num_experts_per_tok": 8,
+            "shared_intermediate_size": 1024
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = super::detection::get_model_type(&model_dir)
+        .unwrap_err()
+        .to_string();
+    fs::remove_dir_all(model_dir).unwrap();
+    assert!(err.contains("Unsupported model type"), "{err}");
+    assert!(err.contains("granitemoeshared"), "{err}");
+}
+
+#[test]
 fn gpt_neox_model_type_is_detected() {
     // GPT-NeoX shares the `GPT` prefix in `architectures` with GPT-2 and
     // GPT-BigCode but uses the modern `hidden_size` / `num_attention_heads`

@@ -1768,7 +1768,7 @@ impl SwitchGLU {
     /// `up_proj` take `hidden`, `down_proj` takes `intermediate`. `prefix` is
     /// the `switch_mlp` key the stacks were loaded from.
     ///
-    /// Used by: Flint, Raon1Mini (`RaonMoe::check_input_widths`)
+    /// Used by: Flint, GraniteMoe, Omoikane, Raon1Mini (`RaonMoe::check_input_widths`)
     pub fn check_input_widths(
         &self,
         prefix: &str,
@@ -1837,7 +1837,7 @@ impl SwitchGLU {
     ///
     /// Used by: AfMoE, BailingMoe, BailingMoeLinear, Cohere2Moe, Dbrx,
     ///          DeepSeekV2, DeepSeekV3, DeepSeekV32, Dots1, Ernie4_5MoeVL,
-    ///          GLM4Moe, GraniteMoeHybrid, Jamba, KimiK3, KimiLinear, Klear,
+    ///          GLM4Moe, GraniteMoe, GraniteMoeHybrid, Jamba, KimiK3, KimiLinear, Klear,
     ///          Kolibri1, Laguna, Lfm2, LongcatFlashNgram, Mellum, MiniMax, Mistral4,
     ///          Mixtral, OLMoE, PhiMoE, Qwen2Moe, Qwen3_5, Qwen3Moe,
     ///          Qwen3VLMoe, SolarOpen, Step3p5, and Inkling through
