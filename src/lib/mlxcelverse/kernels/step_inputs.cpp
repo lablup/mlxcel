@@ -149,7 +149,6 @@ class State {
     mx::array src;
     size_t offset;
     size_t bytes;
-    bool issued;
   };
   std::vector<Feed> feeds_[2];
   Stats stats_;
@@ -195,8 +194,12 @@ void State::upload(
   copy(tail_start, tail_end);
   // Device-fed regions overwrite what the host copy just put there. The
   // commit above put the kernels that write each source on the stream first.
+  // A feed is copied by every upload whose host copy covers it, not only by
+  // the first: a `flush` after an early upload re-copies the whole head from
+  // the staging slot, whose bytes for a fed region were never written, so a
+  // feed issued once would be overwritten by garbage.
   for (auto& feed : feeds_[slot_]) {
-    if (feed.issued) {
+    if (feed.offset < head_start || feed.offset >= head_end) {
       continue;
     }
     const auto src = mlxcel::step_graph::array_address(feed.src);
@@ -212,7 +215,6 @@ void State::upload(
             cudaMemcpyDefault,
             encoder.stream()),
         "device feed (cudaMemcpyAsync)");
-    feed.issued = true;
     stats_.upload_copies++;
     stats_.upload_bytes += feed.bytes;
   }
@@ -536,7 +538,7 @@ std::optional<mx::array> stage_from_device(
   auto view = stage_at(
       state, nullptr, bytes, 0, false, dtype, shape, &offset);
   if (view) {
-    state->feeds_[state->slot_].push_back({src, offset, bytes, false});
+    state->feeds_[state->slot_].push_back({src, offset, bytes});
   }
   return view;
 }

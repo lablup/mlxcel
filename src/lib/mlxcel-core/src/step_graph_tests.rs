@@ -572,5 +572,47 @@ fn a_device_feed_needs_an_evaluated_source_of_the_same_item_size() {
     assert_eq!(i32s(&ffi::array_to_raw_bytes(&read)), [2, 3, 4, 5]);
 }
 
+/// A device-fed region keeps its device bytes when an early upload is
+/// followed by a `flush` of a later generation in the same step: the flush
+/// re-copies the whole head from the host staging slot, whose bytes for the
+/// fed region were never written, so the feed has to be copied again after
+/// it (issue #3669 review).
+#[test]
+fn a_flush_after_an_early_upload_keeps_a_device_fed_region() {
+    let Some(buffers) = capture_ready() else {
+        return;
+    };
+    // Leave known, different bytes at the head of both staging slots.
+    for _ in 0..2 {
+        let _scope = buffers.begin_step().expect("begin step");
+        let _stale = step_inputs::stage_i32(&[-7, -7, -7, -7], &[4, 1]);
+        step_inputs::flush_active().expect("flush");
+        step_inputs::mark_active_consumed();
+    }
+    let src = ffi::from_slice_i32(&[101, 102, 103, 104], &[4]);
+    ffi::eval(&src);
+    let _scope = buffers.begin_step().expect("begin step");
+    let fed = step_inputs::stage_i32_from_device(&src, &[4, 1]).expect("staged");
+    let host = step_inputs::stage_i32(&[5, 6], &[2]);
+    // Something in the step evaluates early: the first generation uploads.
+    let early = ffi::add(&host, &ffi::from_slice_i32(&[0], &[1]));
+    ffi::eval(&early);
+    assert_eq!(i32s(&ffi::array_to_raw_bytes(&early)), [5, 6]);
+    // More inputs open a second generation, which the step then flushes.
+    let later = step_inputs::stage_i32(&[8, 9], &[2]);
+    step_inputs::flush_active().expect("flush");
+    let read = ffi::add(&fed, &ffi::from_slice_i32(&[0], &[1]));
+    let read_later = ffi::add(&later, &ffi::from_slice_i32(&[0], &[1]));
+    ffi::eval(&read);
+    ffi::eval(&read_later);
+    assert_eq!(
+        i32s(&ffi::array_to_raw_bytes(&read)),
+        [101, 102, 103, 104],
+        "the flush must not leave the staging slot's bytes in a fed region"
+    );
+    assert_eq!(i32s(&ffi::array_to_raw_bytes(&read_later)), [8, 9]);
+    step_inputs::mark_active_consumed();
+}
+
 #[path = "step_graph_failure_tests.rs"]
 mod failures;
