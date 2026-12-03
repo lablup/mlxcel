@@ -208,6 +208,8 @@ impl BatchScheduler {
             decode_lookahead: None,
             step_inputs: Default::default(),
             decode_padding: mlxcel_core::step_inputs::padding_enabled(),
+            decode_graph_mode: mlxcel_core::step_graph::mode(),
+            decode_graph_max_bucket: mlxcel_core::step_graph::max_bucket(),
             decode_pad_rows: Vec::new(),
             #[cfg(test)]
             decode_padded_forwards: 0,

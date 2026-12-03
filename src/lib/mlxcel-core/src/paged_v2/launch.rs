@@ -75,11 +75,25 @@ impl<'a> V2Context<'a> {
     ) -> Result<Self, String> {
         view.validate()?;
         let batch = view.batch() as i32;
+        // A decode-graph step (issue #3668) stages the page table at its
+        // tier's size, so the array's shape and the offset of everything
+        // staged after it do not move with the page counts. The kernel
+        // addresses pages through `indptr`, so the padding is never read.
+        let indices = if crate::step_graph::structure_active() {
+            let max_pages = view.page_counts().into_iter().max().unwrap_or(0);
+            let len = view.batch() * crate::paged_v2::tier_pages(max_pages);
+            let mut padded = Vec::with_capacity(len);
+            padded.extend_from_slice(&view.indices);
+            padded.resize(len.max(view.indices.len()), 0);
+            step_inputs::stage_i32_tail(&padded, &[padded.len() as i32])
+        } else {
+            step_inputs::stage_i32_tail(&view.indices, &[view.indices.len() as i32])
+        };
         Ok(Self {
             q,
             k_pool,
             v_pool,
-            indices: step_inputs::stage_i32_tail(&view.indices, &[view.indices.len() as i32]),
+            indices,
             indptr: step_inputs::stage_i32(&view.indptr, &[batch + 1]),
             last_page_len: step_inputs::stage_i32(&view.last_page_len, &[batch]),
             first_page_offset: step_inputs::stage_i32(&view.first_page_offset, &[batch]),

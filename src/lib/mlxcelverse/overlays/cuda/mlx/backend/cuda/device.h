@@ -2,7 +2,10 @@
 // Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/device.h
 // Modified by mlxcel: CaptureContext holds capture_lifetime_mutex shared for
 // the whole capture, so handle teardown that synchronizes the context waits
-// until no capture is open (lablup/mlxcel#3574).
+// until no capture is open (lablup/mlxcel#3574). Step capture: between
+// `begin_step_capture` and `end_step_capture` every commit is deferred, so
+// the nodes of a whole eval land in one graph that is instantiated once and
+// replayed with `launch_step_graph` (lablup/mlxcel#3668).
 
 #pragma once
 
@@ -26,6 +29,16 @@ std::shared_mutex& capture_lifetime_mutex();
 std::pair<std::string, bool> subgraph_to_key(cudaGraph_t graph);
 
 class Worker;
+
+// [mlxcel] One captured eval (lablup/mlxcel#3668): the instantiated graph and
+// the buffers its step allocated, held so no such address is handed out again
+// while the graph can still be launched. Inputs keyed by device address (pool
+// slabs, weights, step inputs) are not held; see step_graph.h.
+struct StepGraphCapture {
+  CudaGraphExec exec;
+  std::vector<std::shared_ptr<array::Data>> held;
+  int nodes{0};
+};
 
 class MLX_API CommandEncoder {
  public:
@@ -125,6 +138,31 @@ class MLX_API CommandEncoder {
   bool needs_commit();
   void commit();
   void synchronize();
+
+  // [mlxcel] Step capture (lablup/mlxcel#3668). While a capture is open,
+  // `commit` launches nothing and keeps the graph state, `needs_commit` is
+  // false and `synchronize` throws: the nodes of everything evaluated in
+  // between accumulate in one graph, and no input or temporary is released,
+  // so no buffer is reused inside the graph. With CUDA graphs on, the nodes
+  // get the dependencies the tracker derives across what would have been
+  // commit boundaries. With `MLX_USE_CUDA_GRAPHS=0`, where kernels are
+  // otherwise launched directly in stream order, each node depends on the
+  // one before it, so the graph runs them in exactly that order.
+  // `end_step_capture` instantiates that graph without launching it and
+  // hands over the buffers; when it throws, the capture stays open with its
+  // nodes intact. `abort_step_capture` launches what was captured once, so
+  // arrays already marked evaluated hold their values, hands the buffers to
+  // a completion handler behind that launch, and leaves capture mode. It
+  // leaves the encoder clean even when it throws, and a throw means the
+  // captured nodes may not have run.
+  void begin_step_capture();
+  StepGraphCapture end_step_capture();
+  void abort_step_capture();
+  bool step_capturing() const {
+    return step_capture_;
+  }
+  // Commits anything pending, then launches the captured graph.
+  void launch_step_graph(StepGraphCapture& capture);
 #ifndef NDEBUG
   void verify_graph(const char* primitive_name);
 #endif
@@ -152,6 +190,7 @@ class MLX_API CommandEncoder {
   };
 
   void commit_impl();
+  void finish_graph_edges();
   void clear_graph_state();
   void insert_graph_dependencies(GraphNode node);
   void insert_graph_dependencies(std::vector<GraphNode> nodes);
@@ -184,6 +223,16 @@ class MLX_API CommandEncoder {
   int max_mb_per_graph_;
 
   bool force_single_root_;
+  bool step_capture_{false};
+  // Step capture without CUDA graphs: nodes form one chain in encode order.
+  bool step_chain_{false};
+  cudaGraphNode_t chain_tail_{nullptr};
+  // [mlxcel] How far `finish_graph_edges` got on `graph_`, reset with the
+  // graph state. CUDA rejects an edge that already exists, so a graph whose
+  // edges were added is instantiated as it is, and one whose edges were
+  // only partly added cannot be launched in order (lablup/mlxcel#3668).
+  enum class GraphEdges { none, adding, added };
+  GraphEdges graph_edges_{GraphEdges::none};
 };
 
 class MLX_API Device {

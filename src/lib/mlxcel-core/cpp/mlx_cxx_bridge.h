@@ -14,6 +14,11 @@ namespace mlxcel::step_inputs {
 class State;
 } // namespace mlxcel::step_inputs
 
+namespace mlxcel::step_graph {
+class Graph;
+struct Walk;
+} // namespace mlxcel::step_graph
+
 namespace mlx_cxx {
 
 // A copy of the pinned MLX KeySequence retains only its lazy key array.
@@ -42,6 +47,22 @@ struct MlxStepInputs {
 
     explicit MlxStepInputs(std::shared_ptr<::mlxcel::step_inputs::State> s)
         : state(std::move(s)) {}
+};
+
+// A captured decode step and the walk of a step's lazy graph
+// (lablup/mlxcel#3668); see `src/lib/mlxcelverse/kernels/step_graph.h`.
+struct MlxStepGraph {
+    std::shared_ptr<::mlxcel::step_graph::Graph> graph;
+
+    explicit MlxStepGraph(std::shared_ptr<::mlxcel::step_graph::Graph> g)
+        : graph(std::move(g)) {}
+};
+
+struct MlxStepWalk {
+    std::shared_ptr<::mlxcel::step_graph::Walk> walk;
+
+    explicit MlxStepWalk(std::shared_ptr<::mlxcel::step_graph::Walk> w)
+        : walk(std::move(w)) {}
 };
 
 struct MlxQuantizedWeights {
@@ -3038,7 +3059,8 @@ std::unique_ptr<MlxArray> step_inputs_stage_i32(
     const MlxStepInputs& s,
     rust::Slice<const int32_t> values,
     rust::Slice<const int32_t> shape,
-    bool tail);
+    bool tail,
+    size_t reserve_elems);
 std::unique_ptr<MlxArray> step_inputs_stage_f32(
     const MlxStepInputs& s,
     rust::Slice<const float> values,
@@ -3046,6 +3068,38 @@ std::unique_ptr<MlxArray> step_inputs_stage_f32(
 void step_inputs_stats(const MlxStepInputs& s, rust::Slice<uint64_t> out);
 size_t step_inputs_device_address(const MlxStepInputs& s);
 size_t step_inputs_capacity(const MlxStepInputs& s);
+// Decode-graph support (lablup/mlxcel#3668): upload the staged bytes now,
+// mark the step's views consumed by a replayed graph, the hash of the step's
+// staging layout, and an address-stable layout for the current step.
+void step_inputs_flush(const MlxStepInputs& s);
+void step_inputs_mark_consumed(const MlxStepInputs& s);
+uint64_t step_inputs_layout_hash(const MlxStepInputs& s);
+void step_inputs_pin_layout(const MlxStepInputs& s);
+
+// Whole-step CUDA graph capture and replay (lablup/mlxcel#3668). `capture`,
+// `launch`, `read` and `adopt` throw with the CUDA error string.
+bool step_graph_available();
+std::unique_ptr<MlxStepWalk> step_graph_walk(const MlxArray& output);
+// The walk as text, one line per leaf and node (a diagnostic).
+rust::String step_graph_describe(const MlxArray& output);
+uint64_t step_graph_walk_signature(const MlxStepWalk& walk);
+size_t step_graph_walk_arrays(const MlxStepWalk& walk);
+// Overwrite a walk's signature (a test of the checks behind the signature).
+void step_graph_walk_set_signature(const MlxStepWalk& walk, uint64_t signature);
+std::unique_ptr<MlxStepGraph> step_graph_capture(
+    const MlxArray& output,
+    const MlxStepWalk& walk);
+// Empty when every primitive of the walked step has the captured step's
+// parameters, else the name of the first one that differs.
+rust::String step_graph_mismatch(const MlxStepGraph& graph, const MlxStepWalk& walk);
+void step_graph_launch(const MlxStepGraph& graph);
+void step_graph_read(const MlxStepGraph& graph, rust::Slice<uint8_t> out);
+void step_graph_adopt(const MlxStepGraph& graph, const MlxStepWalk& walk);
+// signature, CUDA graph nodes, lazy arrays, held bytes, output address,
+// output bytes.
+void step_graph_info(const MlxStepGraph& graph, rust::Slice<uint64_t> out);
+// Device address of an evaluated array's data, read without moving it.
+size_t step_graph_array_address(const MlxArray& array);
 
 // Unified buffer counters of the CUDA allocator overlay (lablup/mlxcel#3667):
 // `out` receives the unified buffer requests, the moves to unified memory and

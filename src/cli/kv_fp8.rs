@@ -385,7 +385,7 @@ pub fn decide_paged_fp8(
     if !kv_in_pool {
         return off(
             "this model keeps its KV caches outside the paged pool on this path \
-             (for Gemma 4, MLXCEL_PAGED_SLIDING=1 puts them in the pool)",
+             (for Gemma 4, MLXCEL_PAGED_SLIDING=0 keeps them out of the pool)",
         );
     }
     match scales {

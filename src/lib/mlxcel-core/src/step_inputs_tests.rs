@@ -252,9 +252,9 @@ fn staging_rejects_negative_and_oversized_shapes() {
     };
     let _scope = buffers.begin_step().unwrap();
     let values = [1, 2, 3, 4];
-    assert!(ffi::step_inputs_stage_i32(&buffers.inner, &values, &[-1, -4], false).is_err());
+    assert!(ffi::step_inputs_stage_i32(&buffers.inner, &values, &[-1, -4], false, 0).is_err());
     let huge = i32::MAX;
-    let oversized = ffi::step_inputs_stage_i32(&buffers.inner, &values, &[huge, huge], false)
+    let oversized = ffi::step_inputs_stage_i32(&buffers.inner, &values, &[huge, huge], false, 0)
         .expect("an oversized shape is a rejection");
     assert!(oversized.is_null());
     let stats = buffers.stats();
