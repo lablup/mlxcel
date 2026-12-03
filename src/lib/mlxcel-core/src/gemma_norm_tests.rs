@@ -19,7 +19,9 @@
 //! and a bf16-sized deviation on the rest.
 
 use super::*;
-use crate::layers::{RMSNorm, gemma_norm_add_norm, gemma_norm_add_scale};
+use crate::layers::{
+    RMSNorm, gemma_norm_add_norm, gemma_norm_add_scale, gemma_norm_add_scale_norm,
+};
 
 fn cuda_or_skip() -> Option<crate::streams::DefaultDeviceLock> {
     let lock = crate::streams::lock_default_device();
@@ -60,10 +62,12 @@ fn compare(got: &MlxArray, want: &MlxArray) -> (f64, f64) {
     (same as f64 / g.len() as f64, max / rms)
 }
 
+/// The kernels use MLX's launch shape and reduction for the sums of squares,
+/// so every element must match the separate ops bit for bit.
 fn assert_matches(label: &str, got: &MlxArray, want: &MlxArray) {
     let (same, max) = compare(got, want);
     assert!(
-        same >= 0.99 && max < 7e-2,
+        same == 1.0 && max == 0.0,
         "{label}: {:.4}% identical, max deviation {max:.3e} of the reference RMS",
         same * 100.0
     );
@@ -109,7 +113,7 @@ fn gemma_norm_add_norm_matches_the_unfused_ops() {
 fn gemma_norm_add_scale_matches_the_unfused_ops() {
     let Some(_lock) = cuda_or_skip() else { return };
     for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
-        for &(rows, dim) in &[(1, 5376), (4, 5376), (1, 2560), (1, 8192)] {
+        for &(rows, dim) in &[(1, 5376), (20, 5376), (512, 5376), (1, 2560), (1, 8192)] {
             let h = random(21, &[1, rows, dim], dt, 0.0, 3.0);
             let x = random(22, &[1, rows, dim], dt, 0.0, 1.0);
             let n = norm(23, dim, dt, 1e-6);
@@ -117,6 +121,28 @@ fn gemma_norm_add_scale_matches_the_unfused_ops() {
             let got = gemma_norm_add_scale(&h, &x, &n, &scale).expect("eligible inputs run fused");
             let want = multiply(&add(&x, &n.forward(&h)), &scale);
             assert_matches(&format!("dtype {dt} rows {rows} dim {dim}"), &got, &want);
+        }
+    }
+}
+
+#[test]
+fn gemma_norm_add_scale_norm_matches_the_unfused_ops() {
+    let Some(_lock) = cuda_or_skip() else { return };
+    for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
+        for &(rows, dim) in &[(1, 5376), (20, 5376), (512, 5376), (1, 2560), (1, 8192)] {
+            let h = random(31, &[1, rows, dim], dt, 0.0, 3.0);
+            let x = random(32, &[1, rows, dim], dt, 0.0, 1.0);
+            let n = norm(33, dim, dt, 1e-6);
+            let next = norm(35, dim, dt, 1e-6);
+            let scale = random(34, &[1], dt, 0.7, 0.0);
+            let (out, normed) = gemma_norm_add_scale_norm(&h, &x, &n, &scale, &next)
+                .expect("eligible inputs run fused");
+            let want = multiply(&add(&x, &n.forward(&h)), &scale);
+            let label = format!("dtype {dt} rows {rows} dim {dim}");
+            assert_matches(&format!("{label} out"), &out, &want);
+            // The norm is taken of the kernel's own output, as the next layer
+            // would take it.
+            assert_matches(&format!("{label} normed"), &normed, &next.forward(&out));
         }
     }
 }

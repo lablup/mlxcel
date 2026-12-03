@@ -2994,6 +2994,16 @@ bool gemma_norm_add_scale(
     float eps,
     const MlxArray& scale,
     std::unique_ptr<MlxArray>& out);
+bool gemma_norm_add_scale_norm(
+    const MlxArray& h,
+    const MlxArray& residual,
+    const MlxArray& w,
+    float eps,
+    const MlxArray& scale,
+    const MlxArray& w2,
+    float eps2,
+    std::unique_ptr<MlxArray>& out,
+    std::unique_ptr<MlxArray>& normed_out);
 bool gemma_norm_fused_available();
 
 // Fused q/k RoPE + KV-append-layout kernel launcher (issue #905).

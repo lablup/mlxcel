@@ -2047,6 +2047,21 @@ mod ffi {
             out: &mut UniquePtr<MlxArray>,
         ) -> Result<bool>;
 
+        /// `gemma_norm_add_scale` plus `normed = rms_norm(out, w2)`, the next
+        /// decoder layer's input norm, in the same kernel. CUDA only.
+        #[allow(clippy::too_many_arguments)]
+        fn gemma_norm_add_scale_norm(
+            h: &MlxArray,
+            residual: &MlxArray,
+            w: &MlxArray,
+            eps: f32,
+            scale: &MlxArray,
+            w2: &MlxArray,
+            eps2: f32,
+            out: &mut UniquePtr<MlxArray>,
+            normed_out: &mut UniquePtr<MlxArray>,
+        ) -> Result<bool>;
+
         /// Whether the fused Gemma sandwich-norm kernels can run.
         fn gemma_norm_fused_available() -> bool;
 

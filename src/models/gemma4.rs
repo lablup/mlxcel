@@ -3353,7 +3353,7 @@ impl DecoderLayer {
         UniquePtr<MlxArray>,
         Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
     ) {
-        self.forward_with_profile(
+        let (h, stored_kv, _) = self.forward_with_profile(
             x,
             mask,
             cache,
@@ -3365,7 +3365,10 @@ impl DecoderLayer {
             None,
             false,
             false,
-        )
+            None,
+            None,
+        );
+        (h, stored_kv)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3382,9 +3385,12 @@ impl DecoderLayer {
         tree_positions: Option<&[i32]>,
         mtp_verify: bool,
         capture_probe: bool,
+        normed_input: Option<UniquePtr<MlxArray>>,
+        next_norm: Option<&RMSNorm>,
     ) -> (
         UniquePtr<MlxArray>,
         Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)>,
+        Option<UniquePtr<MlxArray>>,
     ) {
         let mut timer = SubopTimer::new(profile_subops, layer_idx);
         // Mirror mlx-lm's `residual = x` aliasing by holding a reference to
@@ -3392,7 +3398,12 @@ impl DecoderLayer {
         // `mlxcel_core::copy` calls produced a MLX Copy primitive and a fresh
         // UniquePtr<MlxArray> per layer; both are wasted work since the
         // residual is only *read* by the final `add`.
-        let h_attn = self.input_layernorm.forward(x);
+        // The previous layer's fused post-feed-forward kernel may already have
+        // applied this layer's input norm to `x`.
+        let h_attn = match normed_input {
+            Some(normed) => normed,
+            None => self.input_layernorm.forward(x),
+        };
         timer.tick("input_layernorm", &h_attn);
         let (h_attn, stored_kv) = self.self_attn.forward_mtp(
             &h_attn,
@@ -3407,7 +3418,7 @@ impl DecoderLayer {
         if capture_probe {
             probe_trace::capture(layer_idx, &self.layer_type, "attention output", &h_attn);
         }
-        let h = self.finish_layer(
+        let (h, normed) = self.finish_layer_with_next(
             x,
             &h_attn,
             per_layer_input,
@@ -3415,8 +3426,9 @@ impl DecoderLayer {
             capture_probe,
             layer_idx,
             mtp_verify,
+            next_norm,
         );
-        (h, stored_kv)
+        (h, stored_kv, normed)
     }
 
     /// Everything after self-attention: post-attention norm and residual, the
@@ -3435,6 +3447,35 @@ impl DecoderLayer {
         layer_idx: usize,
         verify_block: bool,
     ) -> UniquePtr<MlxArray> {
+        self.finish_layer_with_next(
+            x,
+            h_attn,
+            per_layer_input,
+            timer,
+            capture_probe,
+            layer_idx,
+            verify_block,
+            None,
+        )
+        .0
+    }
+
+    /// [`Self::finish_layer`] that, given the next decoder layer's input norm,
+    /// may also return that norm of the output, computed by the same fused
+    /// kernel as the post-feed-forward norm (CUDA). `None` in the second slot
+    /// means the next layer has to normalize its input itself.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_layer_with_next(
+        &self,
+        x: &MlxArray,
+        h_attn: &MlxArray,
+        per_layer_input: Option<&MlxArray>,
+        timer: &mut SubopTimer,
+        capture_probe: bool,
+        layer_idx: usize,
+        verify_block: bool,
+        next_norm: Option<&RMSNorm>,
+    ) -> (UniquePtr<MlxArray>, Option<UniquePtr<MlxArray>>) {
         // A dense layer on CUDA runs the post-attention norm, the residual add
         // and the pre-feed-forward norm as one kernel, and the post-feed-forward
         // norm, add and layer scalar as another (`gemma_norm.cpp`). The
@@ -3477,6 +3518,19 @@ impl DecoderLayer {
             && per_layer_input.is_some();
         if fused_ok
             && !has_per_layer_gate
+            && let Some(next_norm) = next_norm
+            && let Some((h, normed)) = mlxcel_core::layers::gemma_norm_add_scale_norm(
+                &ffn_out,
+                &after_attn,
+                &self.post_feedforward_layernorm,
+                &self.layer_scalar,
+                next_norm,
+            )
+        {
+            return (h, Some(normed));
+        }
+        if fused_ok
+            && !has_per_layer_gate
             && let Some(h) = mlxcel_core::layers::gemma_norm_add_scale(
                 &ffn_out,
                 &after_attn,
@@ -3484,7 +3538,7 @@ impl DecoderLayer {
                 &self.layer_scalar,
             )
         {
-            return h;
+            return (h, None);
         }
 
         let ffn_out = self.post_feedforward_layernorm.forward(&ffn_out);
@@ -3558,7 +3612,7 @@ impl DecoderLayer {
         if capture_probe {
             probe_trace::capture(layer_idx, &self.layer_type, "layer output", &h);
         }
-        h
+        (h, None)
     }
 
     /// Shared feed-forward stage: dense MLP branch plus (when present) the
@@ -4556,6 +4610,9 @@ impl Gemma4TextModel {
 
         let mut cur_l = l;
         let mut tail_trimmed = false;
+        // The next layer's input norm of `h`, when the layer that produced `h`
+        // computed it in its fused post-feed-forward kernel.
+        let mut normed_h: Option<UniquePtr<MlxArray>> = None;
 
         for (i, layer) in self.layers.iter().enumerate() {
             let mut shared_placeholder = SharedKvCachePlaceholder::default();
@@ -4587,6 +4644,7 @@ impl Gemma4TextModel {
                 )
             {
                 h = slice_axis(&h, 1, p, p + 1);
+                normed_h = None;
                 if let Some(inputs) = per_layer_inputs.as_mut() {
                     *inputs = slice_axis(inputs, 1, p, p + 1);
                 }
@@ -4640,7 +4698,18 @@ impl Gemma4TextModel {
             } else {
                 None
             };
-            let (next_h, stored_kv) = if let Some(offsets) = row_offsets.as_deref() {
+            // The fused norm is bit-identical to the next layer's own
+            // `input_layernorm` (same launch shape and reduction as MLX's
+            // kernel). Not handed to the layer that may trim the tail first
+            // (its input changes shape there), nor across the per-row verify
+            // path.
+            let next_norm = self.layers.get(i + 1).and_then(|next| {
+                let trims = trim_row.is_some() && i + 1 == self.config.first_kv_shared_layer_idx();
+                (!trims && row_offsets.is_none() && !profile_per_layer)
+                    .then_some(&next.input_layernorm)
+            });
+            let normed_input = normed_h.take();
+            let (next_h, stored_kv, next_normed) = if let Some(offsets) = row_offsets.as_deref() {
                 let (next_h, stored_kv, inexact) = layer.forward_verify_rows(
                     &h,
                     cache,
@@ -4652,7 +4721,7 @@ impl Gemma4TextModel {
                 if inexact && let Some(s) = sinks.as_mut() {
                     s.row_verify_inexact = true;
                 }
-                (next_h, stored_kv)
+                (next_h, stored_kv, None)
             } else {
                 layer.forward_with_profile(
                     &h,
@@ -4672,9 +4741,12 @@ impl Gemma4TextModel {
                             has_padding || divergent_verify,
                         ),
                     sinks.as_ref().is_some_and(|s| s.capture_probe),
+                    normed_input,
+                    next_norm,
                 )
             };
             h = next_h;
+            normed_h = next_normed;
             if let Some(start) = layer_build_start {
                 eprintln!(
                     "[LAYER_BUILD {:02}] type={} seq_len={} ms={:.3}",

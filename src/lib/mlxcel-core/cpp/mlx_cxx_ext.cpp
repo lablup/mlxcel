@@ -403,6 +403,26 @@ bool gemma_norm_add_scale(
     return true;
 }
 
+bool gemma_norm_add_scale_norm(
+    const MlxArray& h,
+    const MlxArray& residual,
+    const MlxArray& w,
+    float eps,
+    const MlxArray& scale,
+    const MlxArray& w2,
+    float eps2,
+    std::unique_ptr<MlxArray>& out,
+    std::unique_ptr<MlxArray>& normed_out) {
+    auto outs = mlxcel::turbo::gemma_norm_add_scale_norm(
+        h.inner, residual.inner, w.inner, eps, scale.inner, w2.inner, eps2);
+    if (outs.size() != 2) {
+        return false;
+    }
+    out = std::make_unique<MlxArray>(std::move(outs[0]));
+    normed_out = std::make_unique<MlxArray>(std::move(outs[1]));
+    return true;
+}
+
 bool gemma_norm_fused_available() {
     return mlxcel::turbo::gemma_norm_fused_available();
 }

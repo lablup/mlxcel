@@ -322,3 +322,12 @@ s23-10,2026-12-03,23-device-scalars,model,plus NVFP4 global_scale,test-fast,on,p
 s23-11,2026-12-03,23-device-scalars,model,plus NVFP4 global_scale,test-fast,on,pp512/tg256 warmup200,decode,115.46,tok/s,W4A4
 s23-12,2026-12-03,23-device-scalars,model,decode kernel takes verify-row mask,test-fast,on,pp512/tg256 warmup200,decode,101.67,tok/s,W16; greedy output unchanged
 s23-13,2026-12-03,23-device-scalars,model,decode kernel takes verify-row mask,test-fast,on,pp512/tg256 warmup200,decode,114.62,tok/s,W4A4; greedy output unchanged
+s24-01,2026-12-03,24-next-norm,model,next norm fused inexact first version,test-fast,on,pp512/tg256 warmup200,decode,105.64,tok/s,W16; off 101.90
+s24-02,2026-12-03,24-next-norm,model,next norm fused inexact first version,test-fast,on,pp512/tg256 warmup200,decode,119.47,tok/s,W4A4; off 114.71
+s24-03,2026-12-03,24-next-norm,trace,next norm fused inexact first version,test-fast,on,decode-width trace 192 positions,decided_disagreement,3,of 122,rejected; greedy changed from token 1
+s24-04,2026-12-03,24-next-norm,model,MLX launch shape 128 lanes x 6 vectors,test-fast,on,pp512/tg256 warmup200,decode,95.90,tok/s,W16 on; 87.81 first run; off 94.24; exact but slow; rejected
+s24-05,2026-12-03,24-next-norm,trace,MLX order exact,test-fast,on,decode-width trace 192 positions,decided_disagreement,0,of 123,all 192 positions agree
+s24-06,2026-12-03,24-next-norm,model,exact order one vector per thread,test-fast,on,pp512/tg256 warmup200,decode,104.17,tok/s,W16; off 100.89
+s24-07,2026-12-03,24-next-norm,model,exact order one vector per thread,test-fast,on,pp512/tg256 warmup200,decode,104.44,tok/s,W16; off 102.49
+s24-08,2026-12-03,24-next-norm,model,exact order one vector per thread,test-fast,on,pp512/tg256 warmup200,decode,117.17,tok/s,W4A4
+s24-09,2026-12-03,24-next-norm,model,exact order one vector per thread,test-fast,on,pp512/tg256 warmup200,decode,118.16,tok/s,W4A4

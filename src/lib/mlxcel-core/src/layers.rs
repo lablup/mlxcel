@@ -1504,6 +1504,53 @@ pub fn gemma_norm_add_scale(
     }
 }
 
+/// [`gemma_norm_add_scale`] that also returns `next_norm(out)`, the following
+/// decoder layer's input norm, from the same kernel, so that layer skips its
+/// own norm launch. `None` under the same conditions as
+/// [`gemma_norm_add_norm`], or with `MLXCEL_GEMMA_FUSED_NEXT_NORM=0`.
+///
+/// Used by: Gemma 4 (`Gemma4DecoderLayer::finish_layer`)
+pub fn gemma_norm_add_scale_norm(
+    h: &MlxArray,
+    residual: &MlxArray,
+    norm: &RMSNorm,
+    scale: &MlxArray,
+    next_norm: &RMSNorm,
+) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        !matches!(
+            std::env::var("MLXCEL_GEMMA_FUSED_NEXT_NORM")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    });
+    if !*ENABLED
+        || norm.keep_input_dtype
+        || next_norm.keep_input_dtype
+        || !gemma_fused_norms_available()
+    {
+        return None;
+    }
+    let mut out = UniquePtr::null();
+    let mut normed = UniquePtr::null();
+    match ffi::gemma_norm_add_scale_norm(
+        h,
+        residual,
+        &norm.weight,
+        norm.eps,
+        scale,
+        &next_norm.weight,
+        next_norm.eps,
+        &mut out,
+        &mut normed,
+    ) {
+        Ok(true) => Some((out, normed)),
+        _ => None,
+    }
+}
+
 /// Whether the fused RoPE + append kernel can run now. Same split between a
 /// cached port check and a per-call device check as
 /// [`fused_add_rms_norm_backend_available`].

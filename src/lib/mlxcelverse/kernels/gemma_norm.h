@@ -47,4 +47,16 @@ std::vector<mlx::core::array> gemma_norm_add_scale(
     float eps,
     const mlx::core::array& scale);
 
+// out    = (residual + rms_norm(h, w, eps)) * scale
+// normed = rms_norm(out, w2, eps2), the next layer's input norm.
+// Returns {out, normed}, or an empty vector when the inputs are not eligible.
+std::vector<mlx::core::array> gemma_norm_add_scale_norm(
+    const mlx::core::array& h,
+    const mlx::core::array& residual,
+    const mlx::core::array& w,
+    float eps,
+    const mlx::core::array& scale,
+    const mlx::core::array& w2,
+    float eps2);
+
 } // namespace mlxcel::turbo

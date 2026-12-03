@@ -560,6 +560,23 @@ Running the scoped Gemma 4 tests for this step found a regression from Step 21: 
 
 The Metal backend has unified memory and does not have this cost; the helper still runs there (one eight-element multiply per scalar at load). ROCm builds share the CUDA allocator and would see the same PCIe reads on a discrete card, unmeasured.
 
+## Step 24: the next layer's input norm in the post-feed-forward kernel (default)
+
+Each dense layer ended with the fused post-feed-forward kernel (`gemma_norm_add_scale`, Step 13) writing `h`, and the next layer began with `input_layernorm(h)`, a separate `rms_norm_small` launch that read the row back (about 6 us in the decode chain). `gemma_norm_add_scale_norm` does both: it writes `h` and, from the same registers, the next layer's input norm of `h`. The layer loop in `Gemma4Model` hands each layer its successor's `input_layernorm` and passes the result on; the next layer uses it instead of its own norm. It is not used across the per-row verify path, at the layer that may trim the KV-shared tail (its input changes shape there), or where the unfused path runs (MoE layers, the per-layer input gate, the sub-op timer, the probe). `MLXCEL_GEMMA_FUSED_NEXT_NORM=0` turns it off.
+
+The first version changed greedy output from the first token. Unit tests on random rows passed (at least 99% of elements bit-identical), and in the model the fused norm matched `input_layernorm` at every decode layer but one, and differed in the last bit at two layers of a 20-token prefill. A decode-width trace disagreed with the off arm on 3 of 122 decided positions. The reason was the sum of squares: these kernels summed over 672 one-vector lanes with an xor-shuffle tree, while MLX's `rms_norm_small` sums the same row over 128 lanes of six vectors each, then with `cg::reduce`. Two equal inputs could therefore get normalizers one ulp apart, and with this fusion that difference reaches the next layer's attention input instead of staying inside one layer.
+
+All three Gemma norm kernels now reproduce MLX's order. The launch shape is chosen as MLX's `dispatch_num_chunks` chooses it (128 lanes of six vectors at 5376, bf16). Each of those lanes adds its squares in MLX's sequence, reading from shared memory, followed by MLX's two-stage `cg::reduce`. Every vector still has its own thread for the loads; running the 128-lane shape directly cost 7% of decode (W16 88 to 96 tok/s). The unit tests now require every element to be bit-identical to the separate ops (bf16 and f16, 1 to 512 rows, widths 1024 to 8192). In the model the fused norm equals `input_layernorm` at every layer in both modes, the decode-width trace agrees with the off arm at all 192 positions, and W16 greedy output is unchanged from before Step 23.
+
+| pp512/tg256, graphs on, warmup 200 | Off (`MLXCEL_GEMMA_FUSED_NEXT_NORM=0`) | On, exact |
+|---|---|---|
+| W16 decode | 100.89, 102.49 | **104.17, 104.44** |
+| W4A4 decode (`MLXCEL_NVFP4_W4A4_MLP=1`) | 110.92, 114.32 (inexact build) | **117.17, 118.16** |
+
+The inexact first version ran at 105.2 (W16) and 119.2 to 121.4 (W4A4); the exact order costs about 1%. W4A4 greedy output now differs from the Step 23 baseline. W4A4 is the mode that runs the fused norms on the prefill rows its quantization kernels see. The exact kernels make every fused norm equal the separate op, so this is the earlier kernels' rounding being removed, not a new difference: with the exact kernels, W4A4 output with fused norms equals the output with `MLXCEL_GEMMA_FUSED_NORMS=0`.
+
+The kernels are CUDA-only. Metal has its own `rms_norm` and none of these fusions, and ROCm would need the same `cg::reduce` order checked against its own `rms_norm` before reusing them.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -591,6 +608,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | W4A4 down GEMM split-K (stream-K scheduler) | measured, Step 21: 42 to 126 CTAs left it at 20 us; reverted |
 | Programmatic dependent launch (encoder, GEMV, norms, SDPA, W4A4) | parked, Step 22: +2.5% W16 decode, 0 on W4A4, wrong output with some site combinations |
 | Kernel-read scalars in managed memory (norm eps/rows, layer scalar, W4A4 scales, NVFP4 global scales) | done, Step 23 (W16 about 101.5, W4A4 115 to 117 tok/s) |
+| Next layer input norm fused into the post-feed-forward kernel; Gemma norm kernels made bit-identical to MLX `rms_norm` | done, Step 24 (W16 about 104.3, W4A4 about 117.7 tok/s) |
 | Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |
