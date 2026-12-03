@@ -101,8 +101,8 @@ impl PoolingConfig {
 
     /// Read `<model_dir>/1_Pooling/config.json`. `Ok(None)` when the file is
     /// absent; an error when it names a mode this runtime does not implement
-    /// (`weightedmean`, `mean_sqrt_len_tokens`, `include_prompt: false`, or
-    /// more than one legacy flag set).
+    /// (`weightedmean`, `mean_sqrt_len_tokens`, `include_prompt: false` on any
+    /// mode but `cls`, or more than one legacy flag set).
     pub fn read(model_dir: &Path) -> Result<Option<PoolingMode>> {
         let path = model_dir.join(Self::RELATIVE_PATH);
         if !path.exists() {
@@ -120,15 +120,35 @@ impl PoolingConfig {
     /// Parse a pooling config object. Accepts the new-style `"pooling_mode"`
     /// string and the legacy `pooling_mode_*` booleans; exactly one legacy
     /// flag may be true and none true means `mean`.
+    ///
+    /// `include_prompt: false` makes Sentence Transformers drop the prompt
+    /// prefix from the pooled tokens. CLS pooling reads token 0 whatever the
+    /// mask says, so the flag changes nothing there and is accepted
+    /// (`ibm-granite/granite-embedding-748m-vision-r2` ships `cls` with it).
+    /// `mean` and `max` would need the prefix length, which the request does
+    /// not carry. `lasttoken` reads the last unmasked token, which a prefix
+    /// mask only changes when the whole row is prompt; it stays rejected
+    /// conservatively. All of these remain errors.
     pub fn parse(value: &Value) -> Result<PoolingMode> {
-        if value
-            .get("include_prompt")
-            .and_then(Value::as_bool)
-            .is_some_and(|include| !include)
+        let mode = Self::parse_mode(value)?;
+        if mode != PoolingMode::Cls
+            && value
+                .get("include_prompt")
+                .and_then(Value::as_bool)
+                .is_some_and(|include| !include)
         {
-            bail!("`include_prompt: false` (prompt tokens excluded from pooling) is not supported");
+            bail!(
+                "`include_prompt: false` (prompt tokens excluded from pooling) is not supported \
+                 with `{}` pooling; only `cls` pooling ignores it",
+                mode.as_str()
+            );
         }
+        Ok(mode)
+    }
 
+    /// The pooling mode a config object names, before the `include_prompt`
+    /// check in [`Self::parse`].
+    fn parse_mode(value: &Value) -> Result<PoolingMode> {
         if let Some(mode) = value.get("pooling_mode") {
             let Some(mode) = mode.as_str() else {
                 bail!("`pooling_mode` must be a string");

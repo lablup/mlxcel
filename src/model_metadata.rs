@@ -321,6 +321,7 @@ macro_rules! for_each_model_registration {
     EmbeddingGemma2 => { kind: Embedding, directory: Nonstandard, weight: None, adapter: Some("EmbeddingGemma 2 is an embedding model served through /v1/embeddings; adapters are not supported") };
             Qwen3Embedding => { kind: Embedding, directory: Nonstandard, weight: None, adapter: Some("Qwen3-Embedding is an embedding model served through /v1/embeddings; adapters are not supported") };
             MistralContrastive => { kind: Embedding, directory: Nonstandard, weight: None, adapter: Some("Mistral Multimodal Embed is an embedding model served through /v1/embeddings; adapters are not supported") };
+            GraniteEmbeddingVision => { kind: Embedding, directory: Nonstandard, weight: None, adapter: Some("Granite Embedding Vision R2 is an embedding model served through /v1/embeddings; adapters are not supported") };
             Qwen3VLEmbedding => { kind: Embedding, directory: Nonstandard, weight: None, adapter: Some("Qwen3-VL-Embedding is an embedding model served through /v1/embeddings; adapters are not supported") };
             Lfm2Embedding => { kind: Embedding, directory: Nonstandard, weight: None, adapter: Some("LFM2 bidirectional embedding is an embedding model served through /v1/embeddings; adapters are not supported") };
             Ministral3Embedding => { kind: Embedding, directory: Nonstandard, weight: None, adapter: Some("Ministral3 bidirectional embedding is an embedding model served through /v1/embeddings; adapters are not supported") };

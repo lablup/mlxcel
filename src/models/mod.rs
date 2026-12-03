@@ -235,6 +235,7 @@ pub mod gpt_oss;
 pub(crate) mod gpt_oss_common;
 pub mod gptj;
 pub mod granite;
+pub mod granite_embedding_vision;
 pub mod granitemoehybrid;
 pub mod helium;
 pub mod hunyuan_moe;
@@ -956,6 +957,7 @@ pub enum ModelType {
     EmbeddingGemma2,          // EmbeddingGemma 2 (embedding_gemma2 / embedding_gemma2_text)
     Qwen3Embedding,           // Qwen3-Embedding (qwen3 + 1_Pooling lasttoken)
     MistralContrastive,       // Mistral Multimodal Embed (mistral_contrastive)
+    GraniteEmbeddingVision,   // Granite Embedding Vision R2 (modernvbertr2_granite_naflex_qformer)
     Qwen3VLEmbedding,         // Qwen3-VL-Embedding (qwen3_vl)
     Lfm2Embedding,            // LFM2 bidirectional embedder (lfm2)
     Ministral3Embedding,      // Ministral3 bidirectional embedder (ministral3)
@@ -1225,6 +1227,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::EmbeddingGemma2,
     ModelType::Qwen3Embedding,
     ModelType::MistralContrastive,
+    ModelType::GraniteEmbeddingVision,
     ModelType::Qwen3VLEmbedding,
     ModelType::Lfm2Embedding,
     ModelType::Ministral3Embedding,
@@ -1566,6 +1569,9 @@ impl ModelType {
             ),
             ModelType::Qwen3Embedding => ("Qwen3-Embedding (last-token)", "Embedding"),
             ModelType::MistralContrastive => ("Mistral Multimodal Embed (multimodal)", "Embedding"),
+            ModelType::GraniteEmbeddingVision => {
+                ("Granite Embedding Vision R2 (multimodal)", "Embedding")
+            }
             ModelType::Qwen3VLEmbedding => ("Qwen3-VL-Embedding (multimodal)", "Embedding"),
             ModelType::Lfm2Embedding => ("LFM2.5-Embedding (bidirectional LFM2)", "Embedding"),
             ModelType::Ministral3Embedding => {
@@ -2006,6 +2012,7 @@ mod metadata_tests {
             EmbeddingGemma2,
             Qwen3Embedding,
             MistralContrastive,
+            GraniteEmbeddingVision,
             Qwen3VLEmbedding,
             Lfm2Embedding,
             Ministral3Embedding,

@@ -519,6 +519,7 @@ const ENCODER_ONLY_MODEL_TYPES: &[&str] = &[
     "embedding_gemma2",
     "embedding_gemma2_text",
     "mistral_contrastive",
+    "modernvbertr2_granite_naflex_qformer",
 ];
 
 pub(crate) fn is_encoder_only_model_type(model_type: &str) -> bool {
@@ -645,6 +646,7 @@ pub(crate) fn embedding_variant_for_model_type(model_type: &str) -> Option<Model
         "embedding_gemma2" | "embedding_gemma2_text" => ModelType::EmbeddingGemma2,
         "qwen3" => ModelType::Qwen3Embedding,
         "mistral_contrastive" => ModelType::MistralContrastive,
+        "modernvbertr2_granite_naflex_qformer" => ModelType::GraniteEmbeddingVision,
         "qwen3_vl" => ModelType::Qwen3VLEmbedding,
         "lfm2" => ModelType::Lfm2Embedding,
         "ministral3" => ModelType::Ministral3Embedding,
