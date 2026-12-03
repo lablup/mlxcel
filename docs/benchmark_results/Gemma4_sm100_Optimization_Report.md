@@ -699,6 +699,42 @@ FlashInfer's CuTe DSL block-scaled GEMM (`dense_blockscaled_gemm_sm100.py`, `use
 
 Greedy output is unchanged (prefetches are hints), but every distance costs 10 to 13%, even on the 42-CTA down projection alone, which loses about 13 us a layer. The cause was not isolated (no performance counters on this host); the prefetches may serialize with the loads in the TMA unit or address the 2SM tile wrongly. Parked as `parked/cuda-w4a4-tma-l2-prefetch.patch`.
 
+## Step 33: a row-wide bf16 GEMV, the norm kernel's cost, and gaps between kernels (no gain)
+
+`gemv_wide` gives each thread one 16-byte slice of a row, makes the block as wide as the row (K / 8 threads, up to 1024) and puts four rows in a CTA. A standalone graph benchmark with a cold L2 favors it at most of this model's shapes (16384 x 5376 in 25.6 against 27.2 us, 8192 x 5376 in 14.0 against 14.4, 2048 x 5376 in 4.9 against 5.8, 5376 x 8192 in 14.2 against 15.8), and in the model nsys shows the shorter kernels (sliding-layer q 19.0 to 14.6 us, k and v 16.2 to 9.4 us). Decode does not move: W4A4 123.83 and 122.52 tok/s with it, 124.43 and 122.70 without, and 122.97 and 122.71 with the fused q/k/v weight. q, k and v already run concurrently on three streams and share the bandwidth, so a faster kernel in isolation finishes the three no sooner. Parked as `parked/cuda-gemv-wide.patch`.
+
+The JIT'd post-feed-forward norm kernel (Step 24) was also compiled with nvcc from the source NVRTC saw: 4.77 us in a chained graph, the same as in the model, so NVRTC's code generation is not the cost. Removing the scale load saves 0.13 us, the bounds-checked vector loads 0.29 us and the first store 0.08 us; the rest is the two exact reductions (Step 24 measured 3.29 us for two reductions on their own).
+
+Finally, the graph-node trace puts the gaps shorter than 5 us between kernels at about 118 us per token (1.5%). The token is kernel time, not launch gaps, so fewer kernels only help where the fused kernel is shorter than the pieces.
+
+## Step 34: 8-wide activation tiles for the W4A4 decode GEMMs (default under W4A4)
+
+FlashInfer's CuTe DSL kernels, timed directly at this model's shapes (one activation row, cold weights, CUDA graph of 60 launches), show where the down projection's gap comes from:
+
+| FlashInfer tactic (swap_ab, 1x1 cluster unless noted) | down 5376 x 21504 | gate+up 43008 x 5376 |
+|---|---|---|
+| 128 x 8 tile (its default for M = 1) | 14.9 us | 22.1 us |
+| 128 x 16 | 15.6 to 15.7 us | 22.1 us |
+| 128 x 32 | 16.8 us | 23.0 us |
+| 128 x 64 | 19.0 us | 27.6 us |
+| 256 x 64, 2x1 cluster | 17.9 us | 23.9 us |
+| 128 x 8 with its rolling TMA prefetch | 19.0 us | 25.1 us |
+| 128 x 8, split-K over a 1x1x2 cluster (DSMEM reduction) | 13.3 us | n/a |
+
+Its 64-wide tiles take what mlxcel's CUTLASS kernels take (1SM 19.1, 2SM 17.6 us), so the difference is the tile width on the activation side, not the kernel. A decode step has one activation row, and a 64-wide tile spends a third of each pipeline stage on zero-filled activation rows and their scales; an 8-wide stage is almost all weight, which fits 10 stages instead of 7. The table also settles Step 32: prefetch is off in FlashInfer's default tactic and costs it the same 25% it cost here.
+
+CUTLASS v4.4.2 rejects block-scaled N tiles below 64 (`sm100_common.inl`, `sm100_blockscaled_mma_warpspecialized.hpp`), though the tcgen05 MMA takes N = 8. Whole-file overlays of the two headers (`overlays/cuda/cutlass/include`, first on the mlx target's include path) accept 8 and 16: the scale-factor TMA tensor repeats each 128-row block across the tiles it holds through a zero stride, as upstream already does for 64. The TMEM scale address is not shifted per tile, so `mlxcel_nvfp4_w4a4_gemm` only takes the narrow tiles when the rows fit in the first one (8-wide up to 8 rows, 16-wide up to 16, the 64-wide kernels above that, so prefill is unchanged). `MLXCEL_NVFP4_W4A4_NARROW=0` restores the 64-wide tiles.
+
+| W4A4 decode, pp512/tg256 | 64-wide (2SM) | 8-wide | 16-wide | 16-wide 2SM |
+|---|---|---|---|---|
+| tok/s | 124.88, 123.03, 122.55, 122.58 | 125.81, 125.50, 125.25, 126.11, 123.98 | 125.51, 125.45 | 125.20, 124.10 |
+| down GEMM (nsys) | 17.6 to 18.2 us | 15.9 us | | |
+| gate+up GEMM (nsys) | 22.7 to 23.5 us | 23.2 us | | |
+
+Greedy output and the logit trace are identical (0 of 192 positions differ, 0 of 131 decided): the tile width does not change the K order. `nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width` checks that a row comes out bit for bit the same through the 8-, 16- and 64-wide tiles, and fails when the 8-wide tile is allowed past its first tile. The W16 default is unaffected (104.03 tok/s).
+
+Split-K on top of the 8-wide tile (CUTLASS stream-K in deterministic split-K mode, 2 to 4 splits) was tried once more, since FlashInfer's split-K kernel is the fastest row in the table: the GEMM runs on 84 CTAs and still takes 15.9 us, the workspace-clearing kernel adds its node, and decode falls to 120.2, 119.0 and 118.9 tok/s. FlashInfer's split-K reduces through distributed shared memory inside a cluster, with no workspace or second kernel; CUTLASS's stream-K scheduler is not that kernel. Apple Silicon and ROCm have no counterpart (the tcgen05 block-scaled MMA is sm_100).
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -739,6 +775,9 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | 32-byte weight loads in the bf16 GEMV for K 8192 to 16384 | done, Step 30 (W4A4 122.2 to 123.3 tok/s) |
 | L2 prefetch of the W4A4 down plane; 128-wide K tile for more stages | slower or equal, Step 31; reverted |
 | Rolling TMA L2 prefetch in the W4A4 mainloop (FlashInfer `use_prefetch`) | 10 to 13% slower, Step 32; parked |
+| Row-wide bf16 GEMV (one 16-byte slice per thread, 4 rows per CTA) | faster alone, no decode change (q/k/v already concurrent), Step 33; parked |
+| 8-wide activation tile for W4A4 decode GEMMs (FlashInfer's M = 1 tactic) | +2%, down 17.6 to 15.9 us, bit-identical, Step 34; default under W4A4 |
+| Split-K on the 8-wide tile (CUTLASS stream-K) | 120.2 against 125.5 tok/s, Step 34 (fourth split-K attempt; only a cluster DSMEM reduction like FlashInfer's is left untried) |
 | Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |

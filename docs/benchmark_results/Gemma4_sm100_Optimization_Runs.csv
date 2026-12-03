@@ -372,3 +372,19 @@ s32-02,2026-12-03,32-tma-prefetch,model,distance 4 both GEMMs,test-fast,on,pp512
 s32-03,2026-12-03,32-tma-prefetch,model,distance 8 both GEMMs,test-fast,on,pp512/tg256 warmup200,decode,108.79,tok/s,W4A4; second run 109.08
 s32-04,2026-12-03,32-tma-prefetch,model,distance 16 both GEMMs,test-fast,on,pp512/tg256 warmup200,decode,112.18,tok/s,W4A4; second run 112.09
 s32-05,2026-12-03,32-tma-prefetch,model,distance 8 down only,test-fast,on,pp512/tg256 warmup200,decode,110.48,tok/s,W4A4; distance 0 125.02
+s33-01,2026-12-04,33-gemv-wide,model,gemv_wide on,test-fast,on,pp512/tg256 warmup200,decode,123.83,tok/s,W4A4; second run 122.52
+s33-02,2026-12-04,33-gemv-wide,model,gemv_wide off,test-fast,on,pp512/tg256 warmup200,decode,124.43,tok/s,W4A4; second run 122.70
+s33-03,2026-12-04,33-gemv-wide,model,gemv_wide on + fused qkv,test-fast,on,pp512/tg256 warmup200,decode,122.97,tok/s,W4A4; second run 122.71
+s33-04,2026-12-04,33-norm-nvcc,microbench,JIT norm source compiled by nvcc,nvcc -O3,on,graph 200 chained,kernel,4.77,us,same as NVRTC in model
+s33-05,2026-12-04,33-gaps,nsys,gaps under 5 us between kernels,test-fast,on,node trace,per token,118,us,about 1.5% of token
+s34-01,2026-12-04,34-fi-tactics,microbench,FlashInfer 128x8 swap_ab,python cute-dsl,graph 60,cold weights,down 5376x21504,14.9,us,gate+up 22.1
+s34-02,2026-12-04,34-fi-tactics,microbench,FlashInfer 128x64,python cute-dsl,graph 60,cold weights,down 5376x21504,19.0,us,gate+up 27.6
+s34-03,2026-12-04,34-fi-tactics,microbench,FlashInfer 128x8 split-K 2 cluster,python cute-dsl,graph 60,cold weights,down 5376x21504,13.3,us,4 slices 16.4
+s34-04,2026-12-04,34-fi-tactics,microbench,FlashInfer 128x8 prefetch on,python cute-dsl,graph 60,cold weights,down 5376x21504,19.0,us,gate+up 25.1
+s34-05,2026-12-04,34-narrow,model,8-wide tile,test-fast,on,pp512/tg256 warmup200,decode,125.81,tok/s,W4A4; 125.50 125.25 126.11 123.98
+s34-06,2026-12-04,34-narrow,model,64-wide 2SM (NARROW=0),test-fast,on,pp512/tg256 warmup200,decode,124.88,tok/s,W4A4; 123.03 122.55 122.58
+s34-07,2026-12-04,34-narrow,model,16-wide tile,test-fast,on,pp512/tg256 warmup200,decode,125.51,tok/s,W4A4; 125.45
+s34-08,2026-12-04,34-narrow,nsys,8-wide down GEMM,test-fast,on,node trace,kernel,15.9,us,2SM 64-wide 17.6 to 18.2
+s34-09,2026-12-04,34-narrow,logit trace,8-wide vs 64-wide,test-fast,on,README 192,decided disagreement,0,of 131,bit-identical
+s34-10,2026-12-04,34-splitk,model,8-wide + stream-K split 2,test-fast,on,pp512/tg256 warmup200,decode,120.21,tok/s,3 splits 119.02; 4 splits 118.93; GEMM 15.9 us on 84 CTAs
+s34-11,2026-12-04,34-narrow,model,W16 default,test-fast,on,pp512/tg256 warmup200,decode,104.03,tok/s,unaffected

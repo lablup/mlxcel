@@ -5556,6 +5556,65 @@ fn nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference() {
     );
 }
 
+/// Up to 8 rows run the W4A4 GEMMs on an 8-wide activation tile, up to 16 on
+/// a 16-wide one, and more on the 64-wide tiles (`W4A4Gemm` in the CUDA
+/// overlay's fp_qmv.cu, backed by the CUTLASS header overlays). The tile width
+/// does not change the K order, and the static activation scales make each
+/// row's quantization independent of the others, so a row must come out bit
+/// for bit the same in a 5-, 12- and 21-row call. A narrow tile that read the
+/// wrong scale factors, or ran past its first tile, breaks this.
+#[test]
+fn nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width() {
+    if crate::cuda_arch::cuda_compute_capability().map(|c| c.0) != Some(10) {
+        eprintln!(
+            "skipping nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width: needs CUDA compute capability 10.x"
+        );
+        return;
+    }
+    random_seed(3651);
+    let (k, n, m) = (1024, 2048, 512);
+    let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
+    let quant = |w: &MlxArray| {
+        let q = quantize_weights_with_mode(w, 16, 4, "nvfp4");
+        (quantized_weights_w(&q), quantized_weights_scales(&q))
+    };
+    let (gw, gs) = quant(&multiply(&normal(&[n, k]), &scale_scalar(0.05)));
+    let (uw, us) = quant(&multiply(&normal(&[n, k]), &scale_scalar(0.05)));
+    let (dw, ds) = quant(&multiply(&normal(&[m, n]), &scale_scalar(0.05)));
+    let (guw, gus) = (concatenate(&gw, &uw, 0), concatenate(&gs, &us, 0));
+    let x = astype(&normal(&[1, 21, k]), dtype::BFLOAT16);
+    let in_gu = scale_scalar(4.0 / (448.0 * 6.0));
+    let in_d = scale_scalar(1.0 / (448.0 * 6.0));
+    let run = |rows: i32| {
+        let xr = slice(&x, &[0, 0, 0], &[1, rows, k]);
+        let out = nvfp4_w4a4_gelu_mlp(&xr, &guw, &gus, &dw, &ds, &in_gu, &in_d, &in_gu, &in_d)
+            .expect("the W4A4 MLP takes this shape on compute capability 10.x");
+        eval(&out);
+        crate::utils::array_to_vec_f32(&astype(&out, dtype::FLOAT32))
+    };
+    let (narrow8, narrow16, wide) = (run(5), run(12), run(21));
+    let first = 5 * m as usize;
+    assert!(
+        narrow8.iter().any(|v| *v != 0.0),
+        "the 5-row call produced zeros"
+    );
+    assert_eq!(
+        narrow8[..],
+        wide[..first],
+        "8-wide tile against 64-wide tile"
+    );
+    assert_eq!(
+        narrow16[..first],
+        wide[..first],
+        "16-wide tile against 64-wide tile"
+    );
+    assert_eq!(
+        narrow16[..],
+        wide[..12 * m as usize],
+        "all 12 rows of the 16-wide call"
+    );
+}
+
 /// The CUDA overlay routes a 16-bit vector times a transposed weight to
 /// `gemv_direct` when K splits into 96, 128 or 256 threads with two to eight
 /// 16-byte slices each (K = 5376, 8192, 16384 here), with one or two output

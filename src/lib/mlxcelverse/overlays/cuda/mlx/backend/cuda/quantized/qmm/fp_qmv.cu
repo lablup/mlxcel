@@ -1293,10 +1293,19 @@ void mlxcel_nvfp4_act_prep(
 // 5376 x 21504, against 21.3, 36.5 and 23.9 us for the W4A16 GEMV.
 namespace cu {
 
-template <typename TD, bool TwoSm = false>
+// TileN is the width of the activation side of the tile. A decode step has
+// one to a few rows, and a 64-wide tile spends most of each pipeline stage's
+// shared memory on zero-filled activation rows and their scales; an 8-wide
+// tile leaves room for 10 stages of weights instead of 7. CUTLASS v4.4.2 only
+// accepts 64 to 256, so the 8- and 16-wide tiles rely on the header overlays
+// in overlays/cuda/cutlass/include, which are only correct when the
+// activation rows fit in one tile (checked in mlxcel_nvfp4_w4a4_gemm). This
+// is FlashInfer's decode tactic for these shapes (CuTe DSL
+// Sm100BlockScaledPersistentDenseGemmKernel, mma tile 128 x 8, swap_ab).
+template <typename TD, bool TwoSm = false, int TileN = 64>
 struct W4A4Gemm {
   using Elem = cutlass::nv_float4_t<cutlass::float_e2m1_t>;
-  using Tile = cute::Shape<cute::Int<TwoSm ? 256 : 128>, cute::_64, cute::_256>;
+  using Tile = cute::Shape<cute::Int<TwoSm ? 256 : 128>, cute::Int<TileN>, cute::_256>;
   using Cluster = cute::Shape<cute::Int<TwoSm ? 2 : 1>, cute::_1, cute::_1>;
   using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
       cutlass::arch::Sm100,
@@ -1388,11 +1397,27 @@ bool mlxcel_nvfp4_w4a4_gemm(
     const char* e = std::getenv("MLXCEL_NVFP4_W4A4_2SM");
     return !(e && e[0] == '0' && e[1] == '\0');
   }();
+  // An 8- or 16-wide activation tile when the rows fit in it (W4A4Gemm).
+  // Measured on a B200, Gemma 4 31B decode: down 17.6 to 15.9 us, gate+up
+  // 22.7 to 23.2 us against the 2SM kernel, decode 124.0 to 125.5 tok/s, the
+  // sums unchanged (the K order is the same). MLXCEL_NVFP4_W4A4_NARROW=0
+  // keeps the 64-wide tiles.
+  static const bool narrow = [] {
+    const char* e = std::getenv("MLXCEL_NVFP4_W4A4_NARROW");
+    return !(e && e[0] == '0' && e[1] == '\0');
+  }();
+  // n_tag: 0 or 1 for the 64-wide 1-SM or 2-SM tile, 16 or 32 for the 8- or
+  // 16-wide 1-SM tile.
   auto run = [&](auto tag, auto n_tag) {
     using TD = decltype(tag);
-    constexpr bool kTwo = decltype(n_tag)::value;
-    using Kernel = typename cu::W4A4Gemm<TD, kTwo>::Kernel;
+    constexpr int kTag = decltype(n_tag)::value;
+    constexpr bool kTwo = kTag == 1;
+    constexpr int kTileN = kTag >= 16 ? kTag / 2 : 64;
+    using Kernel = typename cu::W4A4Gemm<TD, kTwo, kTileN>::Kernel;
     if (kTwo && M % 256 != 0) {
+      return;
+    }
+    if (kTileN < 64 && rows > kTileN) {
       return;
     }
     using Main = typename Kernel::CollectiveMainloop;
@@ -1454,14 +1479,19 @@ bool mlxcel_nvfp4_w4a4_gemm(
   encoder.set_input_array(alpha);
   encoder.set_output_array(out);
   if (out.dtype() == bfloat16) {
-    if (two_sm) {
-      run(cutlass::bfloat16_t{}, std::true_type{});
+    if (narrow && rows <= 8) {
+      run(cutlass::bfloat16_t{}, std::integral_constant<int, 16>{});
+    } else if (narrow && rows <= 16) {
+      run(cutlass::bfloat16_t{}, std::integral_constant<int, 32>{});
+    }
+    if (two_sm && !launched) {
+      run(cutlass::bfloat16_t{}, std::integral_constant<int, 1>{});
     }
     if (!launched) {
-      run(cutlass::bfloat16_t{}, std::false_type{});
+      run(cutlass::bfloat16_t{}, std::integral_constant<int, 0>{});
     }
   } else {
-    run(cutlass::half_t{}, std::false_type{});
+    run(cutlass::half_t{}, std::integral_constant<int, 0>{});
   }
   return launched;
 #else
