@@ -162,6 +162,7 @@ pub mod baichuan;
 pub mod bailing_hybrid;
 pub mod bailing_moe;
 pub mod bailing_moe_linear;
+pub mod bailing_moe_v3;
 pub mod bert;
 // Facade: the two config types are re-exported from `bert`, so callers keep
 // one public path (`models::bert::BertArgs`).
@@ -404,6 +405,7 @@ pub use baichuan::BaichuanModel;
 pub use bailing_hybrid::BailingHybridModel;
 pub use bailing_moe::BailingMoeModel;
 pub use bailing_moe_linear::BailingMoeLinearModel;
+pub use bailing_moe_v3::BailingMoeV3Model;
 pub use bitnet::BitNetModel;
 pub use cohere::CohereModel;
 pub use cohere_compass::CohereCompassTextModel;
@@ -777,8 +779,13 @@ pub enum ModelType {
     /// Ant Group Ling-2.6-flash (`bailing_hybrid`): GLA linear attention
     /// interleaved with absorbed MLA every `layer_group_size`-th layer, a
     /// float32 GLA state and a `-inf` group-limited router mask. Ling-3.x
-    /// shares the `model_type` but is a different architecture and is refused.
+    /// shares the `model_type` but is a different architecture (see
+    /// [`ModelType::BailingMoeV3`]).
     BailingHybrid,
+    /// Ant Group Ling-3.0 (`bailing_hybrid` + `BailingMoeV3ForCausalLM`): Kimi
+    /// delta attention interleaved with head-gated absorbed MLA every
+    /// `layer_group_size`-th layer, feeding the group-limited sigmoid MoE.
+    BailingMoeV3,
     /// Omoikane (`omoikane`): Gated DeltaNet layers interleaved with MLA
     /// layers, dense or group-limited routed FFNs, and a dropped MTP layer.
     Omoikane,
@@ -1112,6 +1119,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::BailingMoe,
     ModelType::BailingMoeLinear,
     ModelType::BailingHybrid,
+    ModelType::BailingMoeV3,
     ModelType::Omoikane,
     ModelType::Afmoe,
     ModelType::Arcee,
@@ -1403,6 +1411,10 @@ impl ModelType {
             ),
             ModelType::BailingHybrid => (
                 "Ling-2.6-flash hybrid (GLA + MLA interleave, group-limited MoE)",
+                "Bailing",
+            ),
+            ModelType::BailingMoeV3 => (
+                "Ling-3.0 hybrid (KDA + head-gated MLA interleave, group-limited MoE)",
                 "Bailing",
             ),
 
@@ -1915,6 +1927,7 @@ mod metadata_tests {
             BailingMoe,
             BailingMoeLinear,
             BailingHybrid,
+            BailingMoeV3,
             Omoikane,
             Afmoe,
             Arcee,

@@ -208,6 +208,7 @@ const EXPECTED_DELEGATING: &[&str] = &[
 const EXPECTED_PER_ROW_FALLBACK: &[&str] = &[
     "BaichuanModel@src/models/baichuan.rs",
     "BailingHybridModel@src/models/bailing_hybrid.rs",
+    "BailingMoeV3Model@src/models/bailing_moe_v3.rs",
     "DeepSeekV41Model@src/models/deepseek_v41.rs",
     "Granite4VisionVLModel@src/vision/granite4_vision.rs",
     "HyV4Model@src/models/hy_v4.rs",
