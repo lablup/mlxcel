@@ -42,12 +42,12 @@ The per-prompt ceiling is the idle `--prefill-chunk-size` (2048 by default), not
 A budgeted step runs in `src/server/batch/scheduler/budgeted_step.rs`, as one run-loop arm (`BatchSchedulerAction::BudgetedStep`):
 
 1. The decode step over every active row (the replayed CUDA graph for its bucket where #3668 applies).
-2. The parked prefill's continuation, with the piece pinned to the planned length. The plan is made before the decode takes its KV blocks, so the piece is halved until it fits the free paged blocks rather than failing the request; when nothing fits and no row is decoding, the classic continuation runs and its own reservation reclaims or fails as before.
+2. The parked prefill's continuation, with the piece pinned to the planned length. The plan is made before the decode takes its KV blocks, so a piece that does not fit the free paged blocks first reclaims blocks without preempting any row, then is halved until it fits, and when nothing fits a contended-size piece runs through the continuation's own reservation (whether or not rows are decoding), so the parked prefill never waits for the batch to drain.
 3. The planned admissions. Two or more consecutive prompts the plan finishes whole go through the existing cold-cohort batched prefill, capped at that count; a prompt the plan leaves partial starts its chunked prefill and parks. Each admission re-checks that the queue head is the planned sequence, that a slot and the parked slot are free, and that the head's LoRA snapshot matches the batch, and the step stops at the first mismatch or paged-KV deferral. The next tick re-plans from the real state.
 
 The admission core of `execute_prefill` moved into `admit_queue_head`, which reports what it did instead of running a decode step on a deferral; the classic path keeps that decode fallback in its wrapper, so the unset path is unchanged.
 
-`/metrics` reports `mlxcel_batch_budgeted_steps_total` (the dispatch proof: zero unless the budget is set), `mlxcel_batch_budgeted_mixed_steps_total` (steps that decoded and prefilled in the same tick) and `mlxcel_batch_budgeted_prefill_tokens_total` (prefill tokens planned).
+`/metrics` reports `mlxcel_batch_budgeted_steps_total` (the dispatch proof: zero unless the budget is set), `mlxcel_batch_budgeted_mixed_steps_total` (steps that decoded and prefilled in the same tick) and `mlxcel_batch_budgeted_prefill_tokens_total` (prefill tokens that ran: a continuation counts the tokens its cursor advanced, an admission counts its planned length).
 
 ### The fused ragged forward: ADR 0005 revisited
 
