@@ -977,7 +977,7 @@ mixed 2048-token sliding plus growing full-layer cache.
 
 | Capability | Current summary |
 |------------|-----------------|
-| Tensor parallelism | Advertised for selected dense text families such as Llama, Qwen, Gemma text, ERNIE 4.5, and Hunyuan dense. Validate per model/rank count. |
+| Tensor parallelism | Advertised for selected dense text families such as Llama, Qwen, Gemma text, ERNIE 4.5, and Hunyuan dense, plus Qwen 3 MoE (within-expert sharding). Validate per model/rank count. |
 | Pipeline parallelism | Best validated for Llama-family text models; stage executors exist for more families with less operator coverage. |
 | VLM under TP/PP | Partial. Vision tower / projector partitioning is not uniformly supported. |
 | Disaggregated inference | Infrastructure exists; validate per topology and workload. |

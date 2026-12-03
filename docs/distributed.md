@@ -51,12 +51,30 @@ head modes for many families.
 The help text in `src/main.rs` and `src/bin/mlx_server.rs` is the source of
 truth for the currently advertised TP family list. At the time of this docs
 pass, it includes dense Llama, Qwen 2/2.5/3/3.5 text, Gemma 3/4 text,
-ERNIE 4.5, and Hunyuan v1 Dense, with additional implementation pieces for
-other families.
+ERNIE 4.5, and Hunyuan v1 Dense, plus Qwen 3 MoE, with additional
+implementation pieces for other families.
 
-Under `mlxcel-server --parallel N`, the TP Llama, Qwen 3, Qwen 3.5, Gemma 3,
-ERNIE 4.5, and Hunyuan v1 Dense runtimes execute one native multi-row decode
-graph per rank and layer; startup reports `decode path: native batched forward`.
+Qwen 3 MoE (`qwen3_moe`, such as `Qwen3-30B-A3B` and `Qwen3-235B-A22B`) shards
+within each expert, as mlx-lm's `qwen3_moe` `Model.shard` does: every rank
+holds every expert, with `gate_proj`/`up_proj` split along the expert
+intermediate dimension and `down_proj` along its input, the router is
+replicated so all ranks pick the same experts, and each MoE layer reduces its
+weighted expert sum once. Attention and any dense MLP layer
+(`mlp_only_layers`, `decoder_sparse_step`) shard as in the dense Qwen 3 runtime.
+`--tp-moe-mode` does not change this; whole-expert placement would need
+token all-to-all dispatch, which the runtime does not have. A quantized
+checkpoint can only split its expert `down_proj` scales on whole quantization
+groups, so startup refuses a rank count for which `moe_intermediate_size /
+tp_size` is not a multiple of the group size and names both numbers
+(`mlx-community/Qwen3-30B-A3B-4bit`, width 768 at group size 64, splits
+cleanly at `--tp-size` 2 and 4). Like the other TP runtimes, every
+rank is materialized on one device, so this does not yet reduce per-device
+memory.
+
+Under `mlxcel-server --parallel N`, the TP Llama, Qwen 3, Qwen 3 MoE, Qwen 3.5,
+Gemma 3, ERNIE 4.5, and Hunyuan v1 Dense runtimes execute one native multi-row
+decode graph per rank and layer; startup reports
+`decode path: native batched forward`.
 TP Gemma 4 remains on the per-row fallback until issue #2546 supplies its
 batched rank-layer path.
 

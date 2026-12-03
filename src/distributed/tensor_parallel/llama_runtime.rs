@@ -47,6 +47,7 @@ fn select_last_row(hidden: UniquePtr<MlxArray>, last_pos: Option<usize>) -> Uniq
 pub enum TensorParallelRuntimeKind {
     LlamaStyle,
     Qwen3,
+    Qwen3Moe,
     Qwen35,
     Gemma3,
     Gemma4,
@@ -1844,6 +1845,289 @@ impl LanguageModel for TensorParallelQwen3Model {
     }
 }
 
+/// Tensor-parallel Qwen3 MoE (`qwen3_moe`, #2405).
+///
+/// Attention and any dense MLP layer are sharded as in the `Qwen3` kind. The
+/// sparse MoE layers use within-expert sharding
+/// ([`super::MoEParallelMode::WithinExpertSharding`]): every rank holds every
+/// expert, with `gate_proj`/`up_proj` split along the expert intermediate
+/// dimension and `down_proj` along its input, and the router replicated. Each
+/// rank therefore runs the same router and picks the same top-k experts, its
+/// `SparseMoeBlock` applies the routing weights to its partial expert outputs
+/// and casts the weighted sum back to the activation dtype
+/// (`moe_weighted_sum`), and the partial sums are reduced once per MoE layer,
+/// the placement of mlx-lm's `all_sum` in `qwen3_moe.Model.shard`. Expert
+/// parallelism (whole experts per rank) would need token all-to-all dispatch,
+/// which this runtime does not have, so `--tp-moe-mode` does not change it.
+///
+/// Every reduction is accumulated in float32 and returned in the activation
+/// dtype ([`reduce_sum`]), so the residual stream keeps the dtype the
+/// single-rank model carries.
+pub struct TensorParallelQwen3MoeModel {
+    ranks: Vec<crate::models::Qwen3MoeModel>,
+    num_layers_per_rank: usize,
+}
+
+impl TensorParallelQwen3MoeModel {
+    pub fn from_model_dir(model_dir: &Path, shard_config: ShardConfig) -> Result<Self> {
+        let support = validate_supported_runtime(model_dir, shard_config, None)?;
+        ensure!(
+            support.kind == TensorParallelRuntimeKind::Qwen3Moe,
+            "tensor-parallel Qwen3 MoE runtime cannot load {:?}",
+            support.summary.model_type
+        );
+        let config_path = model_dir.join("config.json");
+        let config_str = std::fs::read_to_string(&config_path)
+            .with_context(|| format!("failed to read {}", config_path.display()))?;
+        let config_str = crate::models::sanitize_config_json(&config_str);
+        let mut args: crate::models::qwen3_moe::ModelArgs =
+            serde_json::from_str(&config_str).context("failed to parse qwen3_moe config")?;
+        args.set_checkpoint_label(model_dir);
+        // Refuse an unshardable geometry before the expert weights are read.
+        local_qwen3_moe_args(&args, &support.summary.plan)?;
+        let weights = models::load_text_weights(model_dir, None).map_err(anyhow::Error::msg)?;
+        Self::from_full_weights(&args, &weights, &support.summary.plan)
+    }
+
+    fn from_full_weights(
+        args: &crate::models::qwen3_moe::ModelArgs,
+        weights: &WeightMap,
+        plan: &ModelShardPlan,
+    ) -> Result<Self> {
+        let rank_args = local_qwen3_moe_args(args, plan)?;
+        let mut ranks = Vec::with_capacity(plan.tp_size);
+        for rank in 0..plan.tp_size {
+            let rank_weights = shard_qwen3_moe_weight_map(weights, plan, rank, args)?;
+            let rank_model = crate::models::Qwen3MoeModel::from_weights(&rank_weights, &rank_args)
+                .map_err(anyhow::Error::msg)?;
+            ranks.push(rank_model);
+        }
+
+        Ok(Self {
+            ranks,
+            num_layers_per_rank: args.num_hidden_layers,
+        })
+    }
+
+    fn final_logits(&self, hidden: &MlxArray) -> UniquePtr<MlxArray> {
+        if let Some(ref lm_head) = self.ranks[0].lm_head {
+            lm_head.forward(hidden)
+        } else {
+            self.ranks[0].embed_tokens.as_linear(hidden)
+        }
+    }
+
+    /// One MLP step: every rank runs its dense-MLP shard or its
+    /// `SparseMoeBlock` (replicated router, expert shard, weighted sum in the
+    /// activation dtype) and the partial outputs are reduced once.
+    fn mlp_out(&self, layer_idx: usize, ffn_norm: &MlxArray) -> UniquePtr<MlxArray> {
+        let parts: Vec<_> = self
+            .ranks
+            .iter()
+            .map(|rank| rank.layers[layer_idx].mlp.forward(ffn_norm))
+            .collect();
+        reduce_sum(parts)
+    }
+
+    /// Forward pass shared by `forward` and the last-row prefill entry points.
+    ///
+    /// `last_pos = Some(p)` slices the hidden state to row `p` before the
+    /// final norm and LM head (#3074). `None` keeps the full
+    /// `[batch, seq, vocab]` output.
+    fn forward_rows(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+        last_pos: Option<usize>,
+    ) -> UniquePtr<MlxArray> {
+        let mut rank_caches = split_rank_caches(caches, self.num_layers_per_rank, self.ranks.len())
+            .expect("tensor-parallel caches must match num_layers");
+        let mut h = match input_embeddings {
+            Some(embeddings) => mlxcel_core::copy(embeddings),
+            None => self.ranks[0].embed_tokens.forward(input_ids),
+        };
+
+        for layer_idx in 0..self.num_layers_per_rank {
+            let attn_norm = self.ranks[0].layers[layer_idx].input_layernorm.forward(&h);
+            let attn_parts: Vec<_> = self
+                .ranks
+                .iter()
+                .zip(rank_caches.iter_mut())
+                .map(|(rank, caches)| {
+                    rank.layers[layer_idx].self_attn.forward(
+                        &attn_norm,
+                        &mut caches[layer_idx],
+                        mask,
+                    )
+                })
+                .collect();
+            h = mlxcel_core::add(&h, &reduce_sum(attn_parts));
+
+            let ffn_norm = self.ranks[0].layers[layer_idx]
+                .post_attention_layernorm
+                .forward(&h);
+            h = mlxcel_core::add(&h, &self.mlp_out(layer_idx, &ffn_norm));
+        }
+
+        let h = select_last_row(h, last_pos);
+        let h = self.ranks[0].norm.forward(&h);
+        self.final_logits(&h)
+    }
+
+    fn forward_batched_impl(
+        &self,
+        input_ids: &MlxArray,
+        batch_caches: &mut [&mut [KVCache]],
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        let mut row_rank_caches = split_batched_rank_caches(
+            batch_caches,
+            self.num_layers_per_rank,
+            self.ranks.len(),
+            "tensor-parallel Qwen3 MoE",
+        );
+        let mut h = self.ranks[0].embed_tokens.forward(input_ids);
+
+        for layer_idx in 0..self.num_layers_per_rank {
+            let attn_norm = self.ranks[0].layers[layer_idx].input_layernorm.forward(&h);
+            let attn_parts: Vec<_> = self
+                .ranks
+                .iter()
+                .enumerate()
+                .map(|(rank_idx, rank)| {
+                    let mut caches: Vec<&mut KVCache> = row_rank_caches
+                        .iter_mut()
+                        .map(|row| &mut row[rank_idx][layer_idx])
+                        .collect();
+                    let (q, k, v) = rank.layers[layer_idx]
+                        .self_attn
+                        .qkv_proj
+                        .forward(&attn_norm);
+                    let seq_len = mlxcel_core::array_shape(&q)[1];
+                    let context = format!("tensor-parallel Qwen3 MoE rank {rank_idx}");
+                    let metadata = crate::models::batched_decode_cache::uniform_layer_metadata(
+                        &caches, seq_len, 0, &context, layer_idx,
+                    );
+                    let hidden = mlxcel_core::batched_decode::forward_split_attention(
+                        &rank.layers[layer_idx].self_attn,
+                        &q,
+                        &k,
+                        &v,
+                        &mut caches,
+                        &metadata,
+                        mask,
+                    );
+                    rank.layers[layer_idx].self_attn.o_proj.forward(&hidden)
+                })
+                .collect();
+            h = mlxcel_core::add(&h, &reduce_sum(attn_parts));
+
+            let ffn_norm = self.ranks[0].layers[layer_idx]
+                .post_attention_layernorm
+                .forward(&h);
+            h = mlxcel_core::add(&h, &self.mlp_out(layer_idx, &ffn_norm));
+        }
+
+        let h = self.ranks[0].norm.forward(&h);
+        self.final_logits(&h)
+    }
+}
+
+impl LanguageModel for TensorParallelQwen3MoeModel {
+    fn batched_decode_kind(&self) -> BatchedDecodeKind {
+        BatchedDecodeKind::Native
+    }
+
+    fn forward(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        self.forward_rows(input_ids, None, caches, mask, None)
+    }
+
+    fn forward_with_embeddings(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        self.forward_rows(input_ids, input_embeddings, caches, mask, None)
+    }
+
+    fn forward_last_logits(
+        &self,
+        input_ids: &MlxArray,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+        last_pos: usize,
+    ) -> UniquePtr<MlxArray> {
+        self.forward_rows(input_ids, None, caches, mask, Some(last_pos))
+    }
+
+    fn forward_last_logits_with_sequence_id(
+        &self,
+        input_ids: &MlxArray,
+        _seq_id: Option<SequenceId>,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+        last_pos: usize,
+    ) -> UniquePtr<MlxArray> {
+        self.forward_rows(input_ids, None, caches, mask, Some(last_pos))
+    }
+
+    fn forward_last_logits_with_embeddings_and_sequence_id(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        _seq_id: Option<SequenceId>,
+        caches: &mut [KVCache],
+        mask: Option<&MlxArray>,
+        last_pos: usize,
+    ) -> UniquePtr<MlxArray> {
+        self.forward_rows(input_ids, input_embeddings, caches, mask, Some(last_pos))
+    }
+
+    fn embed_tokens(&self, input_ids: &MlxArray) -> Option<UniquePtr<MlxArray>> {
+        Some(self.ranks[0].embed_tokens.forward(input_ids))
+    }
+
+    fn make_caches(&self) -> Vec<KVCache> {
+        (0..self.num_layers()).map(|_| KVCache::new()).collect()
+    }
+
+    fn num_layers(&self) -> usize {
+        self.num_layers_per_rank * self.ranks.len()
+    }
+
+    fn eos_token_ids(&self) -> Vec<i32> {
+        LanguageModel::eos_token_ids(&self.ranks[0])
+    }
+
+    fn supports_batching(&self) -> bool {
+        true
+    }
+
+    fn supports_batched_prefill(&self) -> bool {
+        false
+    }
+
+    fn forward_batched(
+        &self,
+        input_ids: &MlxArray,
+        batch_caches: &mut [&mut [KVCache]],
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        route_batched_decode(self, input_ids, batch_caches, |caches| {
+            self.forward_batched_impl(input_ids, caches, mask)
+        })
+    }
+}
+
 impl TensorParallelQwen35Model {
     /// Forward pass shared by `forward` and the last-row prefill entry points.
     ///
@@ -2574,7 +2858,7 @@ pub fn validate_supported_runtime(
     );
     let kind = kind.ok_or_else(|| {
         anyhow::anyhow!(
-            "tensor-parallel runtime currently supports only dense Llama/Qwen2/Qwen3/Qwen3.5/Gemma3/Gemma4/ERNIE/Hunyuan models, got {:?} ({})",
+            "tensor-parallel runtime currently supports only dense Llama/Qwen2/Qwen3/Qwen3.5/Gemma3/Gemma4/ERNIE/Hunyuan and Qwen3 MoE models, got {:?} ({})",
             summary.model_type,
             summary.architecture
         )
@@ -2594,6 +2878,7 @@ fn runtime_supports_server_batching(kind: TensorParallelRuntimeKind) -> bool {
         kind,
         TensorParallelRuntimeKind::LlamaStyle
             | TensorParallelRuntimeKind::Qwen3
+            | TensorParallelRuntimeKind::Qwen3Moe
             | TensorParallelRuntimeKind::Qwen35
             | TensorParallelRuntimeKind::Gemma3
             | TensorParallelRuntimeKind::Gemma4
@@ -2704,6 +2989,92 @@ fn local_qwen3_args(
     local.num_attention_heads /= plan.tp_size;
     local.num_key_value_heads /= plan.tp_size;
     local.intermediate_size /= plan.tp_size;
+    Ok(local)
+}
+
+/// The quantization group size of a quantized Qwen3 MoE checkpoint, `None`
+/// for an unquantized one.
+fn qwen3_moe_quant_group_size(args: &crate::models::qwen3_moe::ModelArgs) -> Option<usize> {
+    args.is_quantized()
+        .then(|| usize::try_from(args.group_size()).unwrap_or(0))
+}
+
+/// Refuse a sharded MLP width whose per-rank slice does not start on a
+/// quantization group boundary: the row-parallel `down_proj` keeps one scale
+/// and bias per `group_size` input columns, so its `.scales`/`.biases` can
+/// only be split between ranks on whole groups.
+fn ensure_qwen3_moe_group_aligned(
+    field: &str,
+    size: usize,
+    tp_size: usize,
+    group_size: Option<usize>,
+) -> Result<()> {
+    ensure!(
+        size.is_multiple_of(tp_size),
+        "{field} ({size}) must be divisible by tp_size ({tp_size}) for Qwen3 MoE tensor parallelism"
+    );
+    if let Some(group_size) = group_size {
+        let local = size / tp_size;
+        ensure!(
+            group_size > 0 && local.is_multiple_of(group_size),
+            "Qwen3 MoE tensor parallelism splits {field} ({size}) into {local} columns per rank at \
+             tp_size {tp_size}, which is not a multiple of the quantization group_size \
+             ({group_size}); the quantized down_proj scales and biases can only be split on whole \
+             groups, so choose a tp_size for which {field} / tp_size is a multiple of {group_size}"
+        );
+    }
+    Ok(())
+}
+
+fn local_qwen3_moe_args(
+    args: &crate::models::qwen3_moe::ModelArgs,
+    plan: &ModelShardPlan,
+) -> Result<crate::models::qwen3_moe::ModelArgs> {
+    ensure!(
+        args.num_attention_heads.is_multiple_of(plan.tp_size),
+        "num_attention_heads ({}) must be divisible by tp_size ({})",
+        args.num_attention_heads,
+        plan.tp_size
+    );
+    ensure!(
+        args.num_key_value_heads >= plan.tp_size
+            && args.num_key_value_heads.is_multiple_of(plan.tp_size),
+        "num_key_value_heads ({}) must be divisible by tp_size ({}) for the current tensor-parallel runtime",
+        args.num_key_value_heads,
+        plan.tp_size
+    );
+
+    let group_size = qwen3_moe_quant_group_size(args);
+    let has_moe_layers = (0..args.num_hidden_layers).any(|idx| args.is_moe_layer(idx));
+    let has_dense_layers = (0..args.num_hidden_layers).any(|idx| !args.is_moe_layer(idx));
+    if has_moe_layers {
+        ensure_qwen3_moe_group_aligned(
+            "moe_intermediate_size",
+            args.moe_intermediate_size,
+            plan.tp_size,
+            group_size,
+        )?;
+    }
+    // `intermediate_size` sizes only the dense MLP layers; a checkpoint with
+    // none (every Qwen3 MoE release so far) never reads it.
+    if has_dense_layers {
+        ensure_qwen3_moe_group_aligned(
+            "intermediate_size",
+            args.intermediate_size,
+            plan.tp_size,
+            group_size,
+        )?;
+    }
+
+    let mut local = args.clone();
+    local.num_attention_heads /= plan.tp_size;
+    local.num_key_value_heads /= plan.tp_size;
+    if has_moe_layers {
+        local.moe_intermediate_size /= plan.tp_size;
+    }
+    if has_dense_layers {
+        local.intermediate_size /= plan.tp_size;
+    }
     Ok(local)
 }
 
@@ -2968,6 +3339,9 @@ fn runtime_kind_for(summary: &TensorParallelPlanSummary) -> Option<TensorParalle
         }
         ModelType::Qwen3 if is_qwen3_architecture(&summary.architecture) => {
             Some(TensorParallelRuntimeKind::Qwen3)
+        }
+        ModelType::Qwen3Moe if summary.architecture == "qwen3_moe" => {
+            Some(TensorParallelRuntimeKind::Qwen3Moe)
         }
         ModelType::Qwen35 | ModelType::Qwen35VLM
             if is_qwen35_architecture(&summary.architecture) =>
@@ -3430,6 +3804,171 @@ fn shard_gemma4_weight_map(
         };
 
         let sharded_tensor = shard_tensor(tensor, &spec)?;
+        sharded.insert(name.clone(), sharded_tensor);
+    }
+
+    Ok(sharded)
+}
+
+/// The shard of one Qwen3 MoE MLP tensor, or `None` for a tensor that is not
+/// an MLP projection (attention, norms, router, embeddings), which the shard
+/// plan places.
+///
+/// Covers the stacked expert layout (`mlp.switch_mlp.{proj}`, `[experts, out,
+/// in]`), the per-expert layout `SwitchGLU` stacks at load
+/// (`mlp.experts.{e}.{proj}`, `[out, in]`) and the dense MLP of the
+/// `mlp_only_layers` / `decoder_sparse_step` layers (`mlp.{proj}`). Experts
+/// are split on `moe_intermediate_size`, dense layers on `intermediate_size`,
+/// with the rank's range from [`super::compute_local_moe_shapes`] in
+/// within-expert mode or [`super::compute_local_ffn_shapes`]. `gate_proj` and
+/// `up_proj` are column-parallel on their output rows (axis `-2`, the same
+/// rows for `.weight`, `.scales` and `.biases`); `down_proj` is row-parallel on
+/// its last axis, whose length is the intermediate width scaled by the
+/// packing (`.weight`) or by the group size (`.scales`/`.biases`), so the
+/// range is scaled the same way and must land on whole elements.
+fn qwen3_moe_mlp_shard_spec(
+    logical_name: &str,
+    shape: &[usize],
+    rank: usize,
+    tp_size: usize,
+    expert_range: Option<&std::ops::Range<usize>>,
+    dense_range: Option<&std::ops::Range<usize>>,
+    args: &crate::models::qwen3_moe::ModelArgs,
+) -> Result<Option<ShardSpec>> {
+    let Some((module, proj)) = logical_name
+        .strip_suffix(".weight")
+        .and_then(|stem| stem.rsplit_once('.'))
+    else {
+        return Ok(None);
+    };
+    let is_column = matches!(proj, "gate_proj" | "up_proj");
+    if !is_column && proj != "down_proj" {
+        return Ok(None);
+    }
+    let is_expert = module.ends_with(".mlp.switch_mlp")
+        || module
+            .rsplit_once(".mlp.experts.")
+            .is_some_and(|(_, idx)| idx.parse::<usize>().is_ok());
+    let (range, intermediate) = if is_expert {
+        (expert_range, args.moe_intermediate_size)
+    } else if module.ends_with(".mlp") {
+        (dense_range, args.intermediate_size)
+    } else {
+        return Ok(None);
+    };
+    // A tensor of a kind no layer of this config builds (an expert stack in a
+    // config with no MoE layer, say) is never read by the rank model; leave
+    // it to the plan, which replicates it, as the single-rank load ignores it.
+    let Some(range) = range else {
+        return Ok(None);
+    };
+    ensure!(
+        shape.len() >= 2,
+        "{logical_name}: expected a 2-D or 3-D MLP tensor, got shape {shape:?}"
+    );
+
+    let (shard_axis, start_index, end_index, strategy) = if is_column {
+        let axis = shape.len() - 2;
+        ensure!(
+            shape[axis] == intermediate,
+            "{logical_name}: expected {intermediate} output rows on axis {axis} to shard, got shape {shape:?}"
+        );
+        (axis, range.start, range.end, ShardStrategy::ColumnParallel)
+    } else {
+        let axis = shape.len() - 1;
+        let len = shape[axis];
+        ensure!(
+            (range.start * len).is_multiple_of(intermediate)
+                && (range.end * len).is_multiple_of(intermediate),
+            "{logical_name}: the rank {rank} input range {range:?} of {intermediate} does not map to \
+             whole elements of axis {axis} (length {len}) at tp_size {tp_size}"
+        );
+        (
+            axis,
+            range.start * len / intermediate,
+            range.end * len / intermediate,
+            ShardStrategy::RowParallel,
+        )
+    };
+    Ok(Some(ShardSpec {
+        rank,
+        tp_size,
+        shard_axis,
+        start_index,
+        end_index,
+        padded: false,
+        pad_count: 0,
+        strategy,
+    }))
+}
+
+fn shard_qwen3_moe_weight_map(
+    weights: &WeightMap,
+    plan: &ModelShardPlan,
+    rank: usize,
+    args: &crate::models::qwen3_moe::ModelArgs,
+) -> Result<WeightMap> {
+    let has_moe_layers = (0..args.num_hidden_layers).any(|idx| args.is_moe_layer(idx));
+    let has_dense_layers = (0..args.num_hidden_layers).any(|idx| !args.is_moe_layer(idx));
+    let expert_range = if has_moe_layers {
+        let meta = super::compute_local_moe_shapes(&super::TPMoEConfig {
+            tp_rank: rank,
+            tp_size: plan.tp_size,
+            num_experts: args.num_experts,
+            experts_per_token: args.num_experts_per_tok,
+            expert_intermediate_size: args.moe_intermediate_size,
+            hidden_size: args.hidden_size,
+            has_shared_expert: false,
+            shared_expert_intermediate_size: None,
+            mode: super::MoEParallelMode::WithinExpertSharding,
+            activation: super::FFNActivationType::SiLU,
+        })?;
+        Some(meta.expert_ffn_meta.intermediate_range)
+    } else {
+        None
+    };
+    let dense_range = if has_dense_layers {
+        let meta = super::compute_local_ffn_shapes(&super::TPFFNConfig {
+            tp_rank: rank,
+            tp_size: plan.tp_size,
+            intermediate_size: args.intermediate_size,
+            hidden_size: args.hidden_size,
+            activation: super::FFNActivationType::SiLU,
+        })?;
+        Some(meta.intermediate_range)
+    } else {
+        None
+    };
+
+    let mut sharded = HashMap::with_capacity(weights.len());
+    for (name, tensor) in weights {
+        let logical_name = logical_weight_name(name);
+        let shape = mlxcel_core::array_shape(tensor);
+        let shape: Vec<usize> = shape
+            .into_iter()
+            .map(|dim| usize::try_from(dim).context("negative tensor dimension"))
+            .collect::<Result<_>>()?;
+
+        let sharded_tensor = match qwen3_moe_mlp_shard_spec(
+            &logical_name,
+            &shape,
+            rank,
+            plan.tp_size,
+            expert_range.as_ref(),
+            dense_range.as_ref(),
+            args,
+        )? {
+            // An MLP shard is a strided view of the full tensor. The CUDA
+            // `gather_qmm` kernels need the last two axes of the expert weight
+            // and its scales row-contiguous and refuse the view, so each rank
+            // gets its own contiguous copy (which also lets the full tensor
+            // be released once every rank has materialized its slice).
+            Some(spec) => mlxcel_core::contiguous(&*shard_tensor(tensor, &spec)?, false),
+            None => shard_tensor(
+                tensor,
+                &compute_shard_spec(&logical_name, &shape, plan, rank)?,
+            )?,
+        };
         sharded.insert(name.clone(), sharded_tensor);
     }
 

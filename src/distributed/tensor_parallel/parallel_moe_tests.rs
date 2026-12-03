@@ -521,3 +521,44 @@ fn test_router_always_replicated() {
         assert_eq!(meta.router_weight_shape, [4096, 8]);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Qwen3 MoE within-expert ranges (#2405)
+// ---------------------------------------------------------------------------
+
+/// The Qwen3-30B-A3B geometry (128 experts, top-8, `moe_intermediate_size`
+/// 768) as the tensor-parallel Qwen3 MoE runtime requests it: within-expert
+/// ranges that tile the expert width exactly once at every supported rank
+/// count, every rank holding all 128 experts and reducing once.
+#[test]
+fn test_qwen3_moe_within_expert_ranges_tile_the_expert_width() {
+    for tp_size in [1usize, 2, 4, 8] {
+        let config = TPMoEConfig {
+            tp_rank: 0,
+            tp_size,
+            num_experts: 128,
+            experts_per_token: 8,
+            expert_intermediate_size: 768,
+            hidden_size: 2048,
+            has_shared_expert: false,
+            shared_expert_intermediate_size: None,
+            mode: MoEParallelMode::WithinExpertSharding,
+            activation: FFNActivationType::SiLU,
+        };
+        let all_meta = compute_all_rank_moe_metadata(&config).unwrap();
+        let ffn: Vec<_> = all_meta
+            .iter()
+            .map(|meta| meta.expert_ffn_meta.clone())
+            .collect();
+        super::super::parallel_ffn::verify_intermediate_coverage(&ffn, 768).unwrap();
+        for (rank, meta) in all_meta.iter().enumerate() {
+            let width = 768 / tp_size;
+            assert_eq!(
+                meta.expert_ffn_meta.intermediate_range,
+                rank * width..(rank + 1) * width
+            );
+            assert_eq!(meta.needs_allreduce, tp_size > 1);
+            assert!(!meta.needs_all_to_all);
+        }
+    }
+}
