@@ -1372,6 +1372,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::Flint => "flint",
         ModelType::Laguna => "laguna",
         ModelType::Limite => "limite",
+        ModelType::Ricursive => "ricursive",
         ModelType::Helium => "helium",
         ModelType::Lille130m => "lille_130m",
         ModelType::K2Horizon => "k2_horizon",
