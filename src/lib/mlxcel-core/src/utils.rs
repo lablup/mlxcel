@@ -22,6 +22,34 @@ use crate::ffi;
 use crate::ffi::MlxArray;
 use cxx::UniquePtr;
 use std::sync::OnceLock;
+/// A copy of a one-element array (a layer scalar, a static activation scale,
+/// a GEMM epilogue factor) that a kernel reads through a pointer every step,
+/// placed where reading it is cheap. The MLX CUDA allocator puts any buffer of
+/// eight bytes or less in a managed-memory scalar pool, and on a discrete GPU
+/// each kernel read of one is a PCIe round trip (about 2 us on a B200 over
+/// PCIe 5) in the middle of the decode chain. This computes the value
+/// broadcast to eight elements on the device, which a GPU allocation of that
+/// size keeps in device memory, and returns a view of its first element with
+/// the input's shape. The value is unchanged (a multiply by one). Arrays of
+/// more than one element are returned as a plain copy. Other backends get
+/// the same values in a buffer that is eight elements wide.
+///
+/// Used by: every NVFP4 checkpoint's `global_scale` sidecar
+/// (`QuantizedWeight` loading in `layers.rs`), Gemma 4 (`layer_scalar`, the
+/// W4A4 MLP's input scales and alphas).
+pub fn device_resident_scalar(a: &MlxArray) -> UniquePtr<MlxArray> {
+    let shape = ffi::array_shape(a);
+    if ffi::array_size(a) != 1 {
+        return ffi::copy(a);
+    }
+    let wide = ffi::broadcast_to(&ffi::reshape(a, &[1]), &[8]);
+    let wide = ffi::multiply(&wide, &ffi::ones_like(&wide));
+    ffi::eval(&wide);
+    let first = slice_axis(&wide, 0, 0, 1);
+    let out = ffi::reshape(&first, &shape);
+    ffi::eval(&out);
+    out
+}
 
 // Array Slicing Utilities.
 /// Slice an array along a specified axis.
@@ -2056,6 +2084,10 @@ mod embedding_mask_tests;
 #[cfg(test)]
 #[path = "utils_gelu_tests.rs"]
 mod gelu_tests;
+
+#[cfg(test)]
+#[path = "utils_device_scalar_tests.rs"]
+mod device_scalar_tests;
 
 #[cfg(test)]
 #[path = "utils_state_tail_tests.rs"]

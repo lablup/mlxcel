@@ -3270,7 +3270,11 @@ impl UnifiedLinear {
             // Emitted by the direct ModelOpt transcode (issue #693); absent for
             // affine, mxfp4, mxfp8, and the dense/affine NVFP4 fallbacks.
             let global_scale_name = format!("{}.global_scale", prefix);
-            let global_scale = weights.get(&global_scale_name).map(|w| ffi::copy(w));
+            // Read by the scaled GEMV epilogue or the global-scale multiply on
+            // every step, so it is placed in device memory on CUDA.
+            let global_scale = weights
+                .get(&global_scale_name)
+                .map(|w| crate::utils::device_resident_scalar(w));
 
             // Unfused LoRA terms staged for this layer (issue #1439), pinned to
             // the logical input width, groups times the reconciled group size,

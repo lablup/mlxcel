@@ -499,11 +499,17 @@ __device__ __forceinline__ void load_row(T (&dst)[N], const T* src) {
   }
 }
 
-template <typename T, int D, int G>
+// With HasMask, M is an additive mask of the query dtype read at
+// M[b * mask_strides.x + h * mask_strides.y + key * mask_strides.z]; a zero
+// entry leaves the score bit-identical to the unmasked kernel, so speculative
+// verify rows (which carry a mask) match plain decode byte for byte.
+template <typename T, int D, int G, bool HasMask>
 __global__ __launch_bounds__(kDecodeWarps * 32) void mlxcel_sdpa_decode_split(
     const T* Q,
     const T* K,
     const T* V,
+    const T* M,
+    longlong3 mask_strides,
     float* part_o,
     float2* part_ml,
     int chunk,
@@ -580,6 +586,16 @@ __global__ __launch_bounds__(kDecodeWarps * 32) void mlxcel_sdpa_decode_split(
           PRAGMA_LOOP_UNROLL
           for (int g = 0; g < G; g++) {
             sc[g] += __shfl_xor_sync(0xffffffffu, sc[g], off);
+          }
+        }
+        if constexpr (HasMask) {
+          const int tt = t + u * kDecodeWarps;
+          PRAGMA_LOOP_UNROLL
+          for (int g = 0; g < G; g++) {
+            sc[g] += 1.44269504089f *
+                static_cast<float>(
+                         M[b * mask_strides.x + (h0 + g) * mask_strides.y +
+                           tt * mask_strides.z]);
           }
         }
         PRAGMA_LOOP_UNROLL
@@ -1028,7 +1044,8 @@ void sdpa_decode_gqa(
     const array& v,
     const float scale,
     array& o,
-    const std::optional<array>& sinks) {
+    const std::optional<array>& sinks,
+    const std::optional<array>& mask) {
   cu::AttnParams params{
       /* int B = */ q.shape(0),
       /* int H = */ q.shape(1),
@@ -1072,6 +1089,14 @@ void sdpa_decode_gqa(
   encoder.add_temporary(part_o);
   encoder.add_temporary(part_ml);
 
+  // A broadcast (size 1) mask dimension reads with stride 0.
+  longlong3 mask_strides{0, 0, 0};
+  if (mask) {
+    const auto& m = *mask;
+    auto st = [&](int d) { return m.shape(d) == 1 ? 0LL : m.strides(d); };
+    mask_strides = make_longlong3(st(0), st(1), st(3));
+  }
+
   dispatch_float_types(o.dtype(), "mlxcel_sdpa_decode", [&](auto type_tag) {
     using DataType = cuda_type_t<MLX_GET_TYPE(type_tag)>;
     if constexpr (
@@ -1083,18 +1108,27 @@ void sdpa_decode_gqa(
         // Kernel arguments are passed by address, so they must not be const.
         int chunk_arg = chunk;
         int splits_arg = splits;
+        longlong3 mask_strides_arg = mask_strides;
         encoder.set_input_array(q);
         encoder.set_input_array(k);
         encoder.set_input_array(v);
+        if (mask) {
+          encoder.set_input_array(*mask);
+        }
         encoder.set_output_array(part_o);
         encoder.set_output_array(part_ml);
+        auto split_kernel = mask
+            ? cu::mlxcel_sdpa_decode_split<DataType, D, G, true>
+            : cu::mlxcel_sdpa_decode_split<DataType, D, G, false>;
         encoder.add_kernel_node(
-            cu::mlxcel_sdpa_decode_split<DataType, D, G>,
+            split_kernel,
             dim3(params.H / G, splits, params.B),
             dim3(cu::kDecodeWarps * 32, 1, 1),
             gpu_ptr<DataType>(q),
             gpu_ptr<DataType>(k),
             gpu_ptr<DataType>(v),
+            mask ? gpu_ptr<DataType>(*mask) : nullptr,
+            mask_strides_arg,
             gpu_ptr<float>(part_o),
             reinterpret_cast<float2*>(gpu_ptr<float>(part_ml)),
             chunk_arg,
@@ -1152,11 +1186,17 @@ void sdpa_vector_fallback(
     const float scale,
     array& o,
     bool do_causal,
-    const std::optional<array>& sinks) {
+    const std::optional<array>& sinks,
+    const std::optional<array>& mask) {
   int kL = k.shape(2);
 
   if (sdpa_decode_gqa_eligible(q, k, v)) {
-    return sdpa_decode_gqa(encoder, q, k, v, scale, o, sinks);
+    return sdpa_decode_gqa(encoder, q, k, v, scale, o, sinks, mask);
+  }
+  if (mask) {
+    throw std::runtime_error(
+        "sdpa_vector: an array mask needs the single-query decode kernel, "
+        "whose layout checks failed");
   }
   if (q.shape(3) == 512) {
     throw std::runtime_error(
@@ -1203,10 +1243,13 @@ bool supports_sdpa_vector(
 
   // mlxcel: head_dim 512 (Gemma 4 full-attention layers) only for
   // single-query decode, which sdpa_decode_gqa serves; the vector kernels
-  // are not instantiated at 512.
+  // are not instantiated at 512. That kernel also takes an additive array
+  // mask, so a masked single query (a speculative verify row) runs the same
+  // arithmetic as plain decode.
   if (large_d_enabled && sdpa_decode_gqa_enabled() && query_head_dim == 512 &&
       value_head_dim == 512 &&
-      query_sequence_length == 1 && !has_arr_mask &&
+      query_sequence_length == 1 &&
+      (q.dtype() == bfloat16 || q.dtype() == float16) &&
       q.shape(1) % k.shape(1) == 0) {
     const int g = q.shape(1) / k.shape(1);
     return g == 1 || g == 2 || g == 4 || g == 8;
@@ -1226,6 +1269,7 @@ void sdpa_vector(
     array& o,
     bool do_causal,
     const std::optional<array>& sinks_pre,
+    const std::optional<array>& mask_pre,
     Stream s) {
   auto& encoder = cu::get_command_encoder(s);
   std::vector<array> copies;
@@ -1317,7 +1361,24 @@ void sdpa_vector(
       encoder.add_temporary(cp);
     }
 
-    sdpa_vector_fallback(s, encoder, q, k, v, scale, o, do_causal, sinks);
+    // mlxcel: the decode kernel reads the mask in the query dtype with a unit
+    // stride or a broadcast along keys.
+    std::optional<array> mask;
+    if (mask_pre) {
+      const array& m = *mask_pre;
+      if (m.dtype() != q.dtype() || (m.shape(3) > 1 && m.strides(3) != 1)) {
+        array conv(m.shape(), q.dtype(), nullptr, {});
+        copy_gpu(m, conv, CopyType::General, s);
+        // Not pushed to `copies`: q, k and v may refer into it.
+        encoder.add_temporary(conv);
+        mask = conv;
+      } else {
+        mask = m;
+      }
+    }
+
+    sdpa_vector_fallback(
+        s, encoder, q, k, v, scale, o, do_causal, sinks, mask);
   }
 
   // Full attention mode should never reach here

@@ -538,6 +538,28 @@ Greedy output was wrong with PDL on: the first chat answer turned to `<pad>` wit
 
 With at most 2.5% on W16 decode and nothing on W4A4, the patch is parked (`src/lib/mlxcelverse/parked/cuda-pdl-graph-edges.patch`, with its site bitmask and two temporary debug switches) rather than merged. Fusing the single-row kernels removes the same latency without depending on PDL, which is the next step.
 
+## Step 23: scalars out of managed memory (default)
+
+The single-row norms cost 5.6 to 6.6 us in the model against 2 us alone, and Step 22's isolation pointed at what they read rather than how they were scheduled. The MLX CUDA allocator puts every buffer of eight bytes or less in a scalar pool of managed memory, and leaves host-created buffers under 16 KB in unified memory. On a discrete GPU a kernel read of such a buffer is a PCIe round trip: a graph of 200 one-warp kernels that each read two floats took 1.39 us per kernel from device memory and 3.36 to 3.46 us from the managed pool (B200, PCIe 5).
+
+Three things in the decode chain read managed scalars every step: the fused Gemma norms read `eps` and the row count from one-element arrays built per call (two dependent round trips per norm, two norms per layer), the post-feed-forward norm reads `layer_scalar`, and the opt-in W4A4 MLP reads its static input scales in the quantization kernels and its GEMM alphas in the CUTLASS epilogue.
+
+- The norm kernels take `eps` as a template argument (its float bits) and the row count from `h`'s shape, so they read no scalar arrays.
+- `mlxcel_core::utils::device_resident_scalar` makes a one-element array that a kernel reads through a pointer live in device memory: it computes the value broadcast to eight elements on the GPU (a GPU allocation of that size is a device buffer) and returns a view of the first element with the original shape and dtype, unchanged bit for bit. Gemma 4 uses it for `layer_scalar` and the W4A4 scales and alphas, and every NVFP4 checkpoint's `global_scale` sidecar now loads through it.
+
+| pp512/tg256, graphs on, warmup 200 | Before (Step 22 runs with `MLXCEL_CUDA_PDL=0`) | Norm eps and rows | Plus device scalars |
+|---|---|---|---|
+| W16 decode | 98.31, 98.58, 99.99 | 102.23, 101.34 | 101.27, 101.74 |
+| W4A4 decode (`MLXCEL_NVFP4_W4A4_MLP=1`) | 108.54, 109.49 | 111.57, 111.23 | **117.09, 115.46** |
+
+W16 gained from the norms only; its NVFP4 GEMV folds `global_scale` into its own scales, so moving that sidecar changed nothing there. Greedy chat output is byte-identical to the build before the change in both modes, and `device_scalar_tests` checks value, dtype and shape for f32, bf16 and f16 scalars of rank 0 to 2.
+
+Two allocator-level versions were slower and were not kept. Moving every host-created buffer above eight bytes to device memory (instead of from 16 KB) brought W16 decode from 100.0 to 76.6 tok/s, because the move synchronizes the encoder and small host arrays are created every step. Allocating every kernel-written scalar in device memory instead of the pool brought W16 from 101.3 to 72.6 and W4A4 from 111.2 to 80.9: per-step scalars the host reads (sampled tokens) then need a synchronizing move to unified memory. The fix therefore stays at the arrays that are known to be read by kernels and never by the host.
+
+Running the scoped Gemma 4 tests for this step found a regression from Step 21: `full_head_verify_rows_are_byte_equal_to_decode_queries` failed with `MLXCEL_SDPA_DECODE_GQA=1` and passed with `=0`. Speculative verify scores each draft row as one query with an array mask, and a masked query still took the materializing fallback while unmasked decode took the new split kernel, so the two summed in different orders (bf16 outputs differed in the last bit). The decode kernel now takes an additive mask in the query dtype, with broadcast dimensions read at stride 0; a zero entry leaves the score unchanged, so verify rows and decode rows go through the same arithmetic again. A masked query with a window is not routed there (the mask would need the same slice as the keys), and the head-dim-512 route is limited to bf16 and f16 queries, since an f32 query was accepted by the dispatch and then rejected by the kernel. All 316 Gemma 4 unit tests pass.
+
+The Metal backend has unified memory and does not have this cost; the helper still runs there (one eight-element multiply per scalar at load). ROCm builds share the CUDA allocator and would see the same PCIe reads on a discrete card, unmeasured.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -568,6 +590,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Decode attention: KV read once per KV head, head dim 512 on a fused path | done, Step 21 (93 to 99.5 tok/s W4A16, 103 to 110 W4A4) |
 | W4A4 down GEMM split-K (stream-K scheduler) | measured, Step 21: 42 to 126 CTAs left it at 20 us; reverted |
 | Programmatic dependent launch (encoder, GEMV, norms, SDPA, W4A4) | parked, Step 22: +2.5% W16 decode, 0 on W4A4, wrong output with some site combinations |
+| Kernel-read scalars in managed memory (norm eps/rows, layer scalar, W4A4 scales, NVFP4 global scales) | done, Step 23 (W16 about 101.5, W4A4 115 to 117 tok/s) |
 | Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |

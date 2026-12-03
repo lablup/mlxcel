@@ -47,6 +47,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -93,12 +94,18 @@ constexpr const char* GEMMA_NORM_REDUCE = R"(
         __syncthreads();
         return r;
     };
-    const uint64_t rows = (uint64_t)n_rows[0];
+    // Rows from the shape, eps from the template: scalar arrays built per
+    // call live in the CUDA scalar pool (managed memory), and on a discrete
+    // GPU each read of one was a PCIe round trip in the decode chain.
+    uint64_t rows = 1;
+    for (int i = 0; i < h_ndim - 1; ++i) {
+        rows *= (uint64_t)h_shape[i];
+    }
 )";
 
 constexpr const char* GEMMA_NORM_ADD_NORM_BODY = R"(
-    const float e1 = eps1[0];
-    const float e2 = eps2[0];
+    const float e1 = __int_as_float(Eps1Bits);
+    const float e2 = __int_as_float(Eps2Bits);
     for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const uint64_t base = row * (uint64_t)dim;
         AlignedVector<T, NR> hv[Chunks], rv[Chunks], av[Chunks];
@@ -153,7 +160,7 @@ constexpr const char* GEMMA_NORM_ADD_NORM_BODY = R"(
 )";
 
 constexpr const char* GEMMA_NORM_ADD_SCALE_BODY = R"(
-    const float e = eps[0];
+    const float e = __int_as_float(EpsBits);
     const float sc = (float)scale[0];
     for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const uint64_t base = row * (uint64_t)dim;
@@ -192,6 +199,12 @@ constexpr const char* GEMMA_NORM_ADD_SCALE_BODY = R"(
 
 constexpr std::int64_t GEMMA_NORM_MAX_BLOCKS = 1024;
 
+int float_bits(float f) {
+    int i;
+    std::memcpy(&i, &f, sizeof(i));
+    return i;
+}
+
 struct KernelHolder {
     std::optional<mlx::core::fast::CustomKernelFunction> kernel;
     std::once_flag flag;
@@ -202,7 +215,7 @@ mlx::core::fast::CustomKernelFunction& add_norm_kernel() {
     std::call_once(holder.flag, [] {
         holder.kernel = mlx::core::fast::cuda_kernel(
             "mlxcel_gemma_norm_add_norm",
-            {"h", "residual", "w1", "w2", "eps1", "eps2", "n_rows"},
+            {"h", "residual", "w1", "w2"},
             {"new_residual", "normed"},
             std::string(GEMMA_NORM_REDUCE) + GEMMA_NORM_ADD_NORM_BODY);
     });
@@ -214,7 +227,7 @@ mlx::core::fast::CustomKernelFunction& add_scale_kernel() {
     std::call_once(holder.flag, [] {
         holder.kernel = mlx::core::fast::cuda_kernel(
             "mlxcel_gemma_norm_add_scale",
-            {"h", "residual", "w", "scale", "eps", "n_rows"},
+            {"h", "residual", "w", "scale"},
             {"out"},
             std::string(GEMMA_NORM_REDUCE) + GEMMA_NORM_ADD_SCALE_BODY);
     });
@@ -294,10 +307,11 @@ std::vector<mlx::core::array> gemma_norm_add_norm(
         {"Dim", dim},
         {"Threads", threads},
         {"Chunks", chunks},
+        {"Eps1Bits", float_bits(eps1)},
+        {"Eps2Bits", float_bits(eps2)},
     };
     return add_norm_kernel()(
-        {h, residual, w1, w2, mlx::core::array({eps1}), mlx::core::array({eps2}),
-         mlx::core::array({rows})},
+        {h, residual, w1, w2},
         {h.shape(), h.shape()},
         {h.dtype(), h.dtype()},
         std::make_tuple(threads * static_cast<int>(blocks), 1, 1),
@@ -331,10 +345,10 @@ std::vector<mlx::core::array> gemma_norm_add_scale(
         {"Dim", dim},
         {"Threads", threads},
         {"Chunks", chunks},
+        {"EpsBits", float_bits(eps)},
     };
     return add_scale_kernel()(
-        {h, residual, w, mlx::core::reshape(scale, {1}), mlx::core::array({eps}),
-         mlx::core::array({rows})},
+        {h, residual, w, mlx::core::reshape(scale, {1})},
         {h.shape()},
         {h.dtype()},
         std::make_tuple(threads * static_cast<int>(blocks), 1, 1),

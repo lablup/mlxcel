@@ -309,3 +309,16 @@ s22-07,2026-12-03,22-pdl,model,PDL off,test-fast,on,pp512/tg256 warmup200,decode
 s22-08,2026-12-03,22-pdl,model,PDL on,test-fast,on,pp512/tg256 warmup200,decode,108.79,tok/s,W4A4
 s22-09,2026-12-03,22-pdl,model,PDL on,test-fast,on,pp512/tg256 warmup200,decode,108.05,tok/s,W4A4
 s22-10,2026-12-03,22-pdl,model,PDL on,test-fast,on,pp2048/tg16,prefill,7569,tok/s,PDL off 7569; second pair 7604 vs 7616
+s23-01,2026-12-03,23-device-scalars,kernel,two scalar reads per kernel device memory,isolated,on,graph of 200 one-warp kernels,kernel_time,1.39,us,
+s23-02,2026-12-03,23-device-scalars,kernel,two scalar reads per kernel managed pool,isolated,on,graph of 200 one-warp kernels,kernel_time,3.36,us,3.46 second pass
+s23-03,2026-12-03,23-device-scalars,model,norm eps template rows from shape,test-fast,on,pp512/tg256 warmup200,decode,102.23,tok/s,W16
+s23-04,2026-12-03,23-device-scalars,model,norm eps template rows from shape,test-fast,on,pp512/tg256 warmup200,decode,111.57,tok/s,W4A4
+s23-05,2026-12-03,23-device-scalars,model,allocator small host buffers to device,test-fast,on,pp512/tg256 warmup200,decode,76.61,tok/s,W16; 99.99 with the switch off; rejected
+s23-06,2026-12-03,23-device-scalars,model,allocator kernel-written scalars to device,test-fast,on,pp512/tg256 warmup200,decode,72.56,tok/s,W16; 101.34 off; rejected
+s23-07,2026-12-03,23-device-scalars,model,allocator kernel-written scalars to device,test-fast,on,pp512/tg256 warmup200,decode,80.87,tok/s,W4A4; 111.23 off; rejected
+s23-08,2026-12-03,23-device-scalars,model,device_resident_scalar layer_scalar and W4A4 scales,test-fast,on,pp512/tg256 warmup200,decode,101.27,tok/s,W16
+s23-09,2026-12-03,23-device-scalars,model,device_resident_scalar layer_scalar and W4A4 scales,test-fast,on,pp512/tg256 warmup200,decode,117.09,tok/s,W4A4
+s23-10,2026-12-03,23-device-scalars,model,plus NVFP4 global_scale,test-fast,on,pp512/tg256 warmup200,decode,101.74,tok/s,W16
+s23-11,2026-12-03,23-device-scalars,model,plus NVFP4 global_scale,test-fast,on,pp512/tg256 warmup200,decode,115.46,tok/s,W4A4
+s23-12,2026-12-03,23-device-scalars,model,decode kernel takes verify-row mask,test-fast,on,pp512/tg256 warmup200,decode,101.67,tok/s,W16; greedy output unchanged
+s23-13,2026-12-03,23-device-scalars,model,decode kernel takes verify-row mask,test-fast,on,pp512/tg256 warmup200,decode,114.62,tok/s,W4A4; greedy output unchanged
