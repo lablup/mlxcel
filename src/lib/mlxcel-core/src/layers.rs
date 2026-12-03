@@ -6202,7 +6202,11 @@ fn query_chunk_len(per_row_bytes: usize, q_len: i32, budget: usize) -> Option<i3
     }
     let n_chunks = scores.div_ceil(budget).max(2);
     let chunk = (q_len as usize).div_ceil(n_chunks).max(1);
-    Some(chunk as i32)
+    // Round down to a whole Neural Accelerator tile (#3052). A chunk that is
+    // not a tile multiple changes the kernel's reduction and cost 1 to 2 fp16
+    // ulp against the single call on M5; the floor keeps the count inside the
+    // budget that produced it, which rounding up would not.
+    Some(crate::utils::align_to_na_tile_floor(chunk) as i32)
 }
 
 /// Query-chunk length for a prefill SDPA that would materialize a score
@@ -7160,6 +7164,7 @@ pub fn compiled_gelu_mlp_fp16(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::NA_TILE_SIZE;
 
     fn seeded(shape: &[i32], seed: u64) -> UniquePtr<MlxArray> {
         let len: usize = shape.iter().map(|d| *d as usize).product();
@@ -9524,7 +9529,8 @@ mod tests {
         // Fits: no chunking.
         assert_eq!(query_chunk_len(100, 10, 1000), None);
         assert_eq!(query_chunk_len(100, 10, 1_000_000), None);
-        // 10 rows * 100 B = 1000 B over a 400 B budget -> 3 chunks of 4/4/2.
+        // 10 rows * 100 B = 1000 B over a 400 B budget -> 3 chunks of 4/4/2;
+        // a chunk below one tile is left as the budget derived it.
         assert_eq!(query_chunk_len(100, 10, 400), Some(4));
         // Exactly one row over budget still splits in two.
         assert_eq!(query_chunk_len(100, 10, 999), Some(5));
@@ -9535,6 +9541,38 @@ mod tests {
         // Every chunk's scores stay within budget.
         let chunk = query_chunk_len(1000, 100, 7000).unwrap();
         assert!(chunk as usize * 1000 <= 7000);
+        // #3052: the row count is a whole Neural Accelerator tile, so the
+        // kernel's reduction does not change with the chunk boundary.
+        // Cells where the budget-derived count is above one tile and not a
+        // tile multiple, so the floor has to do work: the head_dim 512 shape
+        // from #3052 (209 rows) and a smaller one (100 rows). The last two
+        // stay below one tile, where the budget's own value has to stand.
+        for (per_row, q_len, budget) in [
+            (1_280_000, 20000, 256 << 20),
+            (1000, 2000, 100_000),
+            (100, 1000, 2_100),
+            (100, 10, 400),
+            (1000, 100, 7000),
+        ] {
+            let Some(chunk) = query_chunk_len(per_row, q_len, budget) else {
+                continue;
+            };
+            let chunk = chunk as usize;
+            // Above one tile the row count is a whole tile; below it the
+            // budget's own value stands, because rounding up would overspend.
+            if chunk >= NA_TILE_SIZE {
+                assert_eq!(
+                    chunk % NA_TILE_SIZE,
+                    0,
+                    "chunk {chunk} is not a tile multiple \
+                     (per_row {per_row}, q_len {q_len}, budget {budget})"
+                );
+            }
+            assert!(
+                chunk * per_row <= budget.max(per_row),
+                "chunk {chunk} of {per_row} B rows leaves the budget {budget}"
+            );
+        }
     }
 
     #[test]
