@@ -516,13 +516,19 @@ fn text_decode_delegates_sequence_local_native_batching() {
     use mlxcel_core::generate::BatchedDecodeKind;
     let wrapper = build_wrapper();
     assert!(wrapper.supports_batching());
-    assert!(!wrapper.supports_padded_prefill());
+    assert_eq!(
+        wrapper.supports_padded_prefill(),
+        wrapper.backbone.supports_padded_prefill()
+    );
     assert_eq!(wrapper.batched_decode_kind(), BatchedDecodeKind::Native);
     assert_eq!(
         wrapper.sequence_state_layout(),
         wrapper.backbone.sequence_state_layout()
     );
 
+    // The backbone's state is scheduler-owned (#3648), so by-id calls go
+    // through the wrapper's `forward_layer_state` on pool layer state.
+    let wrapper = mlxcel::models::pooled_model::Pooled::new(wrapper);
     let mut pool = CachePool::new(1);
     let paged = PagedKvLayout::uniform(wrapper.num_layers(), 4, 4).unwrap();
     let paged_id = pool
@@ -546,7 +552,7 @@ fn text_decode_delegates_sequence_local_native_batching() {
             .layers
             .iter()
             .all(|layer| layer.visible_len() > 0),
-        "Step3p7 must delegate model-owned paged shadow accounting"
+        "Step3p7 must delegate scheduler-owned paged shadow accounting"
     );
     wrapper.release_sequence_state_by_id(paged_id);
 

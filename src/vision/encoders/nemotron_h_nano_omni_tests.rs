@@ -274,6 +274,7 @@ fn raw_bytes(arr: &mlxcel_core::MlxArray) -> Vec<u8> {
 /// results match bit-for-bit once the float32 arm is cast back to bf16.
 #[test]
 fn pos_embed_resample_runs_in_f32() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let config = small_config();
     let mut probe = build_synthetic_weights("vision_model.radio_model", &config);
     let f32_table = probe.remove(POS_EMBED_KEY).expect("synthetic pos_embed");
