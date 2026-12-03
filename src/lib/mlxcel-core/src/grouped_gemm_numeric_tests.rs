@@ -398,3 +398,146 @@ fn gather_mm_half_precision_matches_reference() {
         assert_close(&as_f32(&out), &want, rtol, rtol, name);
     }
 }
+
+/// Expert planes cut from a fused stack must be read at their own expert
+/// stride, not at `rows * cols`.
+///
+/// GraniteMoE (`input_linear`), the Granite 4 hybrid MoE and Mistral 4
+/// (`gate_up_proj`) store gate and up fused as `[experts, 2 * ffn, hidden]` and
+/// split it along axis 1 at load. Each half is a view: its last two axes are
+/// packed, but consecutive experts sit `2 * ffn * hidden` apart. The grouped
+/// GEMM arms of `GatherMM::eval_gpu` used to take such a view as packed and
+/// read every expert after the first from the wrong rows, so an unquantized
+/// GraniteMoE checkpoint decoded noise on CUDA from its first prefill token
+/// (`f32` hid it only because `astype` repacks). The gemv arm (`m == 1`,
+/// unsorted) always addressed the view correctly and is the control.
+///
+/// Both halves are covered: the first starts at offset 0, so only its expert
+/// stride is wrong, and the second also starts mid-buffer. The indices are
+/// sorted, as `gather_mm_rhs` requires, and name every expert.
+#[test]
+fn gather_mm_reads_expert_planes_cut_from_a_fused_stack() {
+    if !crate::gpu_backend_available() {
+        return;
+    }
+
+    let (experts, batch, k, n) = (4usize, 8usize, 128usize, 64usize);
+    let arms = [
+        (1usize, true, "m=1 sorted, grouped GEMM (prefill)"),
+        (1, false, "m=1 unsorted, gemv (decode)"),
+        (4, false, "m=4 unsorted, general grouped GEMM"),
+        (4, true, "m=4 sorted, general grouped GEMM"),
+    ];
+    let idx: Vec<i32> = (0..batch).map(|i| (i * experts / batch) as i32).collect();
+    for &(dt, name, tol) in &[
+        (dtype::FLOAT32, "float32", 1e-4f32),
+        (dtype::BFLOAT16, "bfloat16", 4e-2f32),
+    ] {
+        for half in 0..2usize {
+            for &(m, sorted, arm) in &arms {
+                let label = format!("{name}, half {half}, {arm}");
+                let mut seed = 3745u64 + half as u64;
+                let a_host = fill(batch * m * k, &mut seed);
+                // On disk each expert is `[out, in]`, the two halves stacked
+                // along `out`.
+                let fused_host = fill(experts * 2 * n * k, &mut seed);
+                let a = astype(
+                    &from_slice_f32(&a_host, &[batch as i32, m as i32, k as i32]),
+                    dt,
+                );
+                let fused = astype(
+                    &from_slice_f32(&fused_host, &[experts as i32, (2 * n) as i32, k as i32]),
+                    dt,
+                );
+                eval(&a);
+                eval(&fused);
+                // Reference from the bytes the device holds, so the comparison
+                // measures the GEMM and not the cast.
+                let a_round = as_f32(&a);
+                let fused_round = as_f32(&fused);
+                let mut b_host = vec![0.0f32; experts * k * n];
+                for e in 0..experts {
+                    for c in 0..n {
+                        for d in 0..k {
+                            b_host[e * k * n + d * n + c] =
+                                fused_round[e * 2 * n * k + (half * n + c) * k + d];
+                        }
+                    }
+                }
+
+                let plane = slice(
+                    &fused,
+                    &[0, (half * n) as i32, 0],
+                    &[experts as i32, ((half + 1) * n) as i32, k as i32],
+                );
+                let b = swap_axes(&plane, -1, -2);
+                let indices = from_slice_i32(&idx, &[batch as i32]);
+                let out = unsafe {
+                    gather_mm(
+                        &a,
+                        &b,
+                        std::ptr::null(),
+                        indices.as_ref().unwrap() as *const MlxArray,
+                        sorted,
+                    )
+                };
+                eval(&out);
+                let want = reference_gather_mm(&a_round, batch, m, k, &b_host, n, &idx);
+                assert_close(&as_f32(&out), &want, tol, tol, &label);
+            }
+        }
+    }
+}
+
+/// The general arm's `a` gets the same treatment: rows cut from a wider batch
+/// (`[batch, 2 * m, k]` sliced along axis 1) are packed per matrix but not
+/// across the batch, and `cutlass_gather_mm` walks `a` with the packed batch
+/// stride. The sorted `m == 1` arm already repacks `a` (#2462).
+#[test]
+fn gather_mm_general_arm_reads_lhs_cut_from_a_wider_batch() {
+    if !crate::gpu_backend_available() {
+        return;
+    }
+
+    let (experts, batch, m, k, n) = (4usize, 6usize, 3usize, 96usize, 40usize);
+    let mut seed = 2462u64;
+    let wide_host = fill(batch * 2 * m * k, &mut seed);
+    let b_host = fill(experts * k * n, &mut seed);
+    let idx: Vec<i32> = vec![2, 0, 3, 1, 1, 2];
+    // The second `m` rows of each batch entry.
+    let mut a_host = vec![0.0f32; batch * m * k];
+    for i in 0..batch {
+        for r in 0..m {
+            for d in 0..k {
+                a_host[i * m * k + r * k + d] = wide_host[i * 2 * m * k + (m + r) * k + d];
+            }
+        }
+    }
+
+    let wide = from_slice_f32(&wide_host, &[batch as i32, (2 * m) as i32, k as i32]);
+    let a = slice(
+        &wide,
+        &[0, m as i32, 0],
+        &[batch as i32, (2 * m) as i32, k as i32],
+    );
+    let b = from_slice_f32(&b_host, &[experts as i32, k as i32, n as i32]);
+    let indices = from_slice_i32(&idx, &[batch as i32]);
+    let out = unsafe {
+        gather_mm(
+            &a,
+            &b,
+            std::ptr::null(),
+            indices.as_ref().unwrap() as *const MlxArray,
+            false,
+        )
+    };
+    eval(&out);
+    let want = reference_gather_mm(&a_host, batch, m, k, &b_host, n, &idx);
+    assert_close(
+        &as_f32(&out),
+        &want,
+        1e-4,
+        1e-4,
+        "lhs cut from a wider batch",
+    );
+}
