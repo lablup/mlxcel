@@ -403,9 +403,20 @@ impl OutputThread {
                 }
                 continue;
             }
+            // No record follows a finish, a detach or a close, so a request
+            // failed on one of those is not remembered as failed.
+            let last = matches!(
+                record,
+                OutputRecord::Finish { .. }
+                    | OutputRecord::Detach { .. }
+                    | OutputRecord::Close { .. }
+            );
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| self.handle(record)));
             if let Err(panic) = outcome {
                 self.fail(key, &panic_message(panic.as_ref()));
+                if last {
+                    self.failed.remove(&key);
+                }
             }
         }
     }
@@ -463,7 +474,9 @@ impl OutputThread {
                 }
             }
             OutputRecord::Finish { key, template } => {
-                let Some(mut row) = self.rows.remove(&key) else {
+                // The row stays registered until `Done` is sent, so a panic
+                // while finishing still answers the client with an error.
+                let Some(row) = self.rows.get_mut(&key) else {
                     return;
                 };
                 // `close_text_stream` with an inactive stop matcher: the held
@@ -477,7 +490,11 @@ impl OutputThread {
                     };
                     let _ = row.client.send(GenerateEvent::Token(tail, meta));
                 }
-                let result = template.build(row.state);
+                let state = std::mem::replace(
+                    &mut row.state,
+                    StreamingDecodeState::new(&self.tokenizer, &[]),
+                );
+                let result = template.build(state);
                 if let Some(obs) = &self.observability {
                     obs.record_request_completion(
                         result.prompt_tokens,
@@ -497,7 +514,9 @@ impl OutputThread {
                     result.prompt_tokens,
                     result.generation_time_ms,
                 );
-                let _ = row.client.send(GenerateEvent::Done(result));
+                if let Some(row) = self.rows.remove(&key) {
+                    let _ = row.client.send(GenerateEvent::Done(result));
+                }
             }
             OutputRecord::Detach { key, reply } => {
                 let _ = reply.send(self.rows.remove(&key).map(|row| row.client));
