@@ -1293,11 +1293,11 @@ void mlxcel_nvfp4_act_prep(
 // 5376 x 21504, against 21.3, 36.5 and 23.9 us for the W4A16 GEMV.
 namespace cu {
 
-template <typename TD>
+template <typename TD, bool TwoSm = false>
 struct W4A4Gemm {
   using Elem = cutlass::nv_float4_t<cutlass::float_e2m1_t>;
-  using Tile = cute::Shape<cute::_128, cute::_64, cute::_256>;
-  using Cluster = cute::Shape<cute::_1, cute::_1, cute::_1>;
+  using Tile = cute::Shape<cute::Int<TwoSm ? 256 : 128>, cute::_64, cute::_256>;
+  using Cluster = cute::Shape<cute::Int<TwoSm ? 2 : 1>, cute::_1, cute::_1>;
   using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
       cutlass::arch::Sm100,
       cutlass::arch::OpClassBlockScaledTensorOp,
@@ -1312,7 +1312,10 @@ struct W4A4Gemm {
       TD,
       cutlass::layout::ColumnMajor,
       8,
-      cutlass::epilogue::TmaWarpSpecialized1Sm>::CollectiveOp;
+      std::conditional_t<
+          TwoSm,
+          cutlass::epilogue::TmaWarpSpecialized2Sm,
+          cutlass::epilogue::TmaWarpSpecialized1Sm>>::CollectiveOp;
   using Mainloop = typename cutlass::gemm::collective::CollectiveBuilder<
       cutlass::arch::Sm100,
       cutlass::arch::OpClassBlockScaledTensorOp,
@@ -1327,7 +1330,10 @@ struct W4A4Gemm {
       Cluster,
       cutlass::gemm::collective::StageCountAutoCarveout<
           static_cast<int>(sizeof(typename Epilogue::SharedStorage))>,
-      cutlass::gemm::KernelTmaWarpSpecialized1SmNvf4Sm100>::CollectiveOp;
+      std::conditional_t<
+          TwoSm,
+          cutlass::gemm::KernelTmaWarpSpecialized2SmNvf4Sm100,
+          cutlass::gemm::KernelTmaWarpSpecialized1SmNvf4Sm100>>::CollectiveOp;
   using Kernel = cutlass::gemm::kernel::
       GemmUniversal<cute::Shape<int, int, int, int>, Mainloop, Epilogue, void>;
 };
@@ -1372,9 +1378,23 @@ bool mlxcel_nvfp4_w4a4_gemm(
     return false;
   }
   bool launched = false;
-  auto run = [&](auto tag) {
+  // A 256-row tile on a pair of SMs (CUTLASS's 2SM kernel) when the weight's
+  // row count allows it: each SM of the pair holds half of the activation
+  // tile, which leaves shared memory for more pipeline stages, and at decode
+  // the down projection streams its weight from 42 SMs. Measured on a B200,
+  // Gemma 4 31B: gate+up 26.2 to 22.7 us, down 19.1 to 17.6 us; the sums are
+  // unchanged. MLXCEL_NVFP4_W4A4_2SM=0 keeps the 1SM kernel.
+  static const bool two_sm = [] {
+    const char* e = std::getenv("MLXCEL_NVFP4_W4A4_2SM");
+    return !(e && e[0] == '0' && e[1] == '\0');
+  }();
+  auto run = [&](auto tag, auto n_tag) {
     using TD = decltype(tag);
-    using Kernel = typename cu::W4A4Gemm<TD>::Kernel;
+    constexpr bool kTwo = decltype(n_tag)::value;
+    using Kernel = typename cu::W4A4Gemm<TD, kTwo>::Kernel;
+    if (kTwo && M % 256 != 0) {
+      return;
+    }
     using Main = typename Kernel::CollectiveMainloop;
     using Sm = typename Main::Sm1xxBlkScaledConfig;
     using EA = typename cutlass::float_e2m1_t;
@@ -1419,7 +1439,12 @@ bool mlxcel_nvfp4_w4a4_gemm(
     }();
     (void)attr_set;
     encoder.add_kernel_node_ex(
-        kernel, grid, block, dim3{1, 1, 1}, uint32_t(smem), params);
+        kernel,
+        grid,
+        block,
+        dim3{kTwo ? 2u : 1u, 1, 1},
+        uint32_t(smem),
+        params);
     launched = true;
   };
   encoder.set_input_array(xq);
@@ -1429,9 +1454,14 @@ bool mlxcel_nvfp4_w4a4_gemm(
   encoder.set_input_array(alpha);
   encoder.set_output_array(out);
   if (out.dtype() == bfloat16) {
-    run(cutlass::bfloat16_t{});
+    if (two_sm) {
+      run(cutlass::bfloat16_t{}, std::true_type{});
+    }
+    if (!launched) {
+      run(cutlass::bfloat16_t{}, std::false_type{});
+    }
   } else {
-    run(cutlass::half_t{});
+    run(cutlass::half_t{}, std::false_type{});
   }
   return launched;
 #else

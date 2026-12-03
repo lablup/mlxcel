@@ -343,3 +343,13 @@ s27-01,2026-12-03,27-l2-prefetch,model,off,test-fast,on,pp512/tg256 warmup200,de
 s27-02,2026-12-03,27-l2-prefetch,model,o_proj prefetch,test-fast,on,pp512/tg256 warmup200,decode,103.35,tok/s,W16; greedy same
 s27-03,2026-12-03,27-l2-prefetch,model,off,test-fast,on,pp512/tg256 warmup200,decode,118.68,tok/s,W4A4
 s27-04,2026-12-03,27-l2-prefetch,model,o_proj prefetch,test-fast,on,pp512/tg256 warmup200,decode,115.07,tok/s,W4A4
+s28-01,2026-12-03,28-w4a4-2sm,kernel,1SM down K=512 chained,test-fast,on,42 CTAs,gemm,3.3,us,fixed cost probe
+s28-02,2026-12-03,28-w4a4-2sm,kernel,1SM down K=2048 chained,test-fast,on,42 CTAs,gemm,4.4,us,
+s28-03,2026-12-03,28-w4a4-2sm,kernel,1SM down K=21504 chained,test-fast,on,42 CTAs,gemm,19.1,us,about 82 GB/s per CTA
+s28-04,2026-12-03,28-w4a4-2sm,kernel,1SM gate+up chained,test-fast,on,336 CTAs,gemm,26.2,us,
+s28-05,2026-12-03,28-w4a4-2sm,kernel,2SM down K=21504 chained,test-fast,on,21x2 CTAs,gemm,17.6,us,
+s28-06,2026-12-03,28-w4a4-2sm,kernel,2SM gate+up chained,test-fast,on,168x2 CTAs,gemm,22.7,us,
+s28-07,2026-12-03,28-w4a4-2sm,model,1SM,test-fast,on,pp512/tg256 warmup200,decode,117.74,tok/s,W4A4; second run 117.79
+s28-08,2026-12-03,28-w4a4-2sm,model,2SM,test-fast,on,pp512/tg256 warmup200,decode,121.16,tok/s,W4A4; second run 121.50; greedy same
+s29-01,2026-12-03,29-fp4-gemv-direct,model,fp_qmv_tc_single,test-fast,on,pp512/tg256 warmup200,decode,104.07,tok/s,W16
+s29-02,2026-12-03,29-fp4-gemv-direct,model,fp4_gemv_direct,test-fast,on,pp512/tg256 warmup200,decode,99.75,tok/s,W16; gate/up 26.0 us down 22.8 us

@@ -609,6 +609,45 @@ At decode, the attention core and its prologue (about 15 us per layer) barely re
 
 The prefetch runs while the k and v GEMVs are still streaming, so it competes with them for HBM, and in W16 the bf16 plane is 88 MB of the 126 MB L2. Launching it later (after the attention core) would leave too little time for 88 MB at about 5 TB/s. Parked as `parked/cuda-l2-weight-prefetch.patch`; the kernel and the `depends` tie are reusable for a smaller plane.
 
+## Step 28: the W4A4 GEMMs on SM pairs (default under W4A4)
+
+The W4A4 GEMMs were timed alone, chained 40 deep so they run back to back, at the real shapes and with K or the row count cut down:
+
+| W4A4 GEMM (1SM, 128x64x256 tile) | CTAs | us |
+|---|---|---|
+| down, K = 512 | 42 | 3.3 |
+| down, K = 2048 | 42 | 4.4 |
+| down, K = 21504 | 42 | 19.1 |
+| gate+up, 512 rows | 8 | 6.0 |
+| gate+up, 43008 rows | 336 | 26.2 |
+
+The down projection grows linearly with K at about 82 GB/s per CTA over a fixed 2.8 us, so 42 CTAs reach 3.4 TB/s: it is limited by how many bytes each CTA keeps in flight, not by the HBM. This conflicts with Step 26, where splitting K over 126 CTAs left it at 20 us; that was not resolved here. The bytes in flight are set by the pipeline stages, and each stage carries a 64-column activation tile (64 is the smallest N CUTLASS accepts for block-scaled MMA; 16 and 32 fail its static assertions) of which one column is used at decode.
+
+CUTLASS's 2SM kernel (`KernelTmaWarpSpecialized2SmNvf4Sm100`, 256x64x256 tile on a 2x1 cluster) splits each 256-row tile over an SM pair, so each SM holds half the activation tile and fits more stages. The down projection still runs on 42 SMs (21 pairs).
+
+| W4A4 GEMM | 1SM | 2SM |
+|---|---|---|
+| gate+up (43008 x 5376) | 26.2 us | **22.7 us** |
+| down (5376 x 21504) | 19.1 us | **17.6 us** |
+
+| W4A4 decode, pp512/tg256, graphs on, warmup 200 | 1SM | 2SM |
+|---|---|---|
+| tok/s | 117.74, 117.79 | **121.16, 121.50** |
+
+Greedy output is identical and the logit trace agrees at every position (each output is still one MMA chain along K). It is the default for W4A4 GEMMs whose row count is a multiple of 256; `MLXCEL_NVFP4_W4A4_2SM=0` restores the 1SM kernel. Prefill is unchanged (pp512 4682 against 4668 tok/s). Apple Silicon and ROCm have no counterpart; the 2SM UMMA is specific to sm_100.
+
+## Step 29: a direct NVFP4 GEMV for the W16 path (parked)
+
+The W16 path's NVFP4 GEMV (`fp_qmv_tc_single`) runs the down projection at 2.3 TB/s (25.6 us), while the bf16 `gemv_direct` reaches 5.6 TB/s on `o_proj`. `fp4_gemv_direct` applies `gemv_direct`'s layout to NVFP4: two rows per CTA, every 16-byte weight slice and its two scale bytes loaded before use, no shared-memory staging of x, dequantization with `cvt.rn.f16x2.e2m1x2` and fp32 FMAs per scale group (`MLXCEL_FP4_GEMV_DIRECT=1`).
+
+| W16 path | `fp_qmv_tc_single` | `fp4_gemv_direct` |
+|---|---|---|
+| gate or up (21504 x 5376) | 25.3 us | 26.0 us |
+| down (5376 x 21504) | 25.6 us | 22.8 us |
+| decode tok/s | 104.07 | 99.75 |
+
+A 16-byte FP4 slice is 32 values, four times a bf16 slice, and dequantizing and multiplying them on CUDA cores costs about 100 instructions per slice, so the kernel is issue-bound before it is bandwidth-bound. Greedy text changes wording after the first paragraph (different rounding). Parked as `parked/cuda-fp4-gemv-direct.patch`; a faster W16 GEMV needs the tensor cores, as `fp_qmv_tc_single` uses them, with its weight loads pipelined across iterations.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -644,6 +683,8 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Every checkpoint weight under 16 KB moved to device memory at load | no gain, Step 25; hook removed, `device_resident` kept |
 | W4A4 down GEMM deterministic split-K, 2 to 4 splits | slower, Step 26 (third attempt after Steps 17 and 21); parked |
 | L2 prefetch of `o_proj` during the attention core | slower, Step 27 (W4A4 118.7 to 115.1); parked |
+| W4A4 GEMMs on SM pairs (CUTLASS 2SM, 256x64 tile) | done, Step 28 (W4A4 117.8 to 121.3 tok/s, bit-identical) |
+| Direct NVFP4 GEMV with CUDA-core dequantization (W16 path) | slower, Step 29 (104.1 to 99.8); parked |
 | Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |
