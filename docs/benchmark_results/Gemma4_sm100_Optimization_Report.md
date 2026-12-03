@@ -522,6 +522,22 @@ Two side findings. Split-K for the W4A4 down GEMM (CUTLASS's stream-K scheduler 
 
 The Metal backend already has its own GQA-aware decode kernels; the ROCm overlay keeps the upstream vector kernels and could take the same change, which needs hardware to measure.
 
+## Step 22: programmatic dependent launch (parked)
+
+After Step 21 a sliding layer still spends about 50 of its 137 us outside weight streaming, and single-row kernels cost far more in the model than alone: a one-block RMSNorm over 5376 values takes 1.7 to 2.0 us in an isolated graph of 200 launches but 5.6 to 6.6 us in the model, where its weight and residual come from DRAM. SGLang's kernels use programmatic dependent launch (PDL): a kernel starts while its predecessor drains, loads what the graph does not write (weights) and then issues `griddepcontrol.wait` before reading activations.
+
+The patch adds PDL to the CUDA command encoder. A launch site marks the next kernel; in a graph that kernel's edge from its kernel predecessor becomes programmatic (`cudaGraphKernelNodePortProgrammatic`), and outside graphs it gets the stream-serialization attribute. Marked: the direct bf16 GEMV (weight rows loaded before the wait when the graph does not produce the matrix), the Gemma norm kernels (weights first, inputs declared through a source tag that `custom_kernel.cpp` checks against the graph), the decode SDPA split and combine, the NVFP4 activation quantization and the W4A4 CUTLASS GEMMs (`CUTLASS_ENABLE_GDC_FOR_SM100`).
+
+| pp512/tg256, warmup 200 | `MLXCEL_CUDA_PDL=0` | PDL |
+|---|---|---|
+| W16 decode | 98.31, 98.58 | 100.31, 101.04 |
+| W4A4 decode | 108.54, 109.49 | 108.79, 108.05 |
+| pp2048 prefill | 7569, 7616 | 7569, 7604 |
+
+Greedy output was wrong with PDL on: the first chat answer turned to `<pad>` within 20 tokens. Without CUDA graphs (stream attribute) it was correct. Bisecting by launch site with a bitmask: the GEMV alone and the combine alone were correct, the SDPA split alone (three predecessors: RoPE of q and the two cache copies) was wrong, and so were the norms alone. Limiting programmatic edges to nodes with a single kernel dependency fixed the split but not the norms, and under W4A4 the GEMV and combine together were wrong again. Each kernel was checked in SASS to issue `ACQBULK` before its first load; turning off the graph-exec update, moving the norms' wait ahead of the weight loads and removing their trigger all left the output wrong. Standalone graphs with the same edge shapes (a programmatic edge plus full edges from a slower branch, an 8192-block primary that triggers at its start) ordered correctly every time, so the hazard is in how this graph's nodes rely on each other beyond their declared edges, and it was not found.
+
+With at most 2.5% on W16 decode and nothing on W4A4, the patch is parked (`src/lib/mlxcelverse/parked/cuda-pdl-graph-edges.patch`, with its site bitmask and two temporary debug switches) rather than merged. Fusing the single-row kernels removes the same latency without depending on PDL, which is the next step.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -551,6 +567,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | W4A4 MLP with static activation scales, one primitive | done as opt-in, Steps 19 and 20 (92.7 to 101 to 103 tok/s with gate and up as one GEMM); quality not shown better or worse than W4A16 |
 | Decode attention: KV read once per KV head, head dim 512 on a fused path | done, Step 21 (93 to 99.5 tok/s W4A16, 103 to 110 W4A4) |
 | W4A4 down GEMM split-K (stream-K scheduler) | measured, Step 21: 42 to 126 CTAs left it at 20 us; reverted |
+| Programmatic dependent launch (encoder, GEMV, norms, SDPA, W4A4) | parked, Step 22: +2.5% W16 decode, 0 on W4A4, wrong output with some site combinations |
 | Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |

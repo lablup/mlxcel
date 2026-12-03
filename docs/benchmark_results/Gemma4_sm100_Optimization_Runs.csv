@@ -299,3 +299,13 @@ s21-11,2026-12-03,21-decode-attention,kernel,GQA split+combine d512 kl513,test-f
 s21-12,2026-12-03,21-decode-attention,model,decode-width logit trace,test-fast,on,README 192 positions after 512,decided_disagreement,0,positions,0 of 121
 s21-13,2026-12-03,21-decode-attention,model,W4A4 down GEMM split-K 3,test-fast,on,pp512/tg64 nsys,kernel_time,20.0,us,42x3 CTAs; 19.4 without split; reverted
 s21-14,2026-12-03,21-decode-attention,model,W4A4 split-K auto,test-fast,on,pp512/tg256 warmup200,decode,101.29,tok/s,MLXCEL_NVFP4_W4A4_MLP=1; 100.81 without
+s22-01,2026-12-03,22-pdl,kernel,single-row norm 5376 one block,isolated,on,graph of 200 chained launches,kernel_time,1.96,us,PDL attribute 1.72; in model 5.6 to 6.6
+s22-02,2026-12-03,22-pdl,model,PDL off,test-fast,on,pp512/tg256 warmup200,decode,98.58,tok/s,W16 MLXCEL_CUDA_PDL=0
+s22-03,2026-12-03,22-pdl,model,PDL off,test-fast,on,pp512/tg256 warmup200,decode,98.31,tok/s,W16 MLXCEL_CUDA_PDL=0
+s22-04,2026-12-03,22-pdl,model,PDL on,test-fast,on,pp512/tg256 warmup200,decode,101.04,tok/s,W16; greedy output wrong
+s22-05,2026-12-03,22-pdl,model,PDL on,test-fast,on,pp512/tg256 warmup200,decode,100.31,tok/s,W16; greedy output wrong
+s22-06,2026-12-03,22-pdl,model,PDL off,test-fast,on,pp512/tg256 warmup200,decode,108.54,tok/s,W4A4 MLXCEL_CUDA_PDL=0
+s22-07,2026-12-03,22-pdl,model,PDL off,test-fast,on,pp512/tg256 warmup200,decode,109.49,tok/s,W4A4 MLXCEL_CUDA_PDL=0
+s22-08,2026-12-03,22-pdl,model,PDL on,test-fast,on,pp512/tg256 warmup200,decode,108.79,tok/s,W4A4
+s22-09,2026-12-03,22-pdl,model,PDL on,test-fast,on,pp512/tg256 warmup200,decode,108.05,tok/s,W4A4
+s22-10,2026-12-03,22-pdl,model,PDL on,test-fast,on,pp2048/tg16,prefill,7569,tok/s,PDL off 7569; second pair 7604 vs 7616
