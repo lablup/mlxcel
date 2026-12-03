@@ -76,6 +76,7 @@ export const startupSettingStrings = [
   { key: 'settings.startup.prefill_chunk_size', en: 'Prefill chunk size', ko: '프리필 청크 크기', test_id: 'settings-startup-prefill-chunk-size' },
   { key: 'settings.startup.prefill_chunk_size_contended', en: 'Prefill chunk size under contention', ko: '경합 시 프리필 청크 크기', test_id: 'settings-startup-prefill-chunk-size-contended' },
   { key: 'settings.startup.prefill_grant_interval', en: 'Prefill grant interval', ko: '프리필 할당 간격', test_id: 'settings-startup-prefill-grant-interval' },
+  { key: 'settings.startup.max_num_batched_tokens', en: 'Max batched tokens per step', ko: '스텝당 최대 배치 토큰 수', test_id: 'settings-startup-max-num-batched-tokens' },
   { key: 'settings.startup.enable_preemption', en: 'Preemption', ko: '선점', test_id: 'settings-startup-enable-preemption' },
   { key: 'settings.startup.preemption_policy', en: 'Preemption policy', ko: '선점 정책', test_id: 'settings-startup-preemption-policy' },
   { key: 'settings.startup.no_batch', en: 'Batching off', ko: '배치 처리 끔', test_id: 'settings-startup-no-batch' },

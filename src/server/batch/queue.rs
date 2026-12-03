@@ -181,6 +181,18 @@ impl PrefillQueue {
             .or_else(|| self.low.front())
     }
 
+    /// Iterate the queued sequences in [`Self::dequeue`] order: the high lane,
+    /// then normal, then low, FIFO within each.
+    ///
+    /// Used by: the per-step token budget planner (issue #3670), which plans
+    /// admissions over the next few heads.
+    pub fn iter(&self) -> impl Iterator<Item = &SequenceInfo> {
+        self.high
+            .iter()
+            .chain(self.normal.iter())
+            .chain(self.low.iter())
+    }
+
     /// Peek at the prompt length (in tokens) of the next sequence that
     /// [`Self::dequeue`] would return, without removing it.
     ///

@@ -739,7 +739,8 @@ impl BatchScheduler {
 
     /// Determine the next action. Runs in O(1) time.
     ///
-    /// The policy itself lives in [`decide_tick`], a pure function over
+    /// The policy itself lives in
+    /// [`decide_tick`](crate::server::batch::tick_policy::decide_tick), a pure function over
     /// [`TickState`]; this method only snapshots the state and attaches the
     /// active sequence ids that `Decode` and `MixedStep` carry. The split
     /// exists because the unit tests used to re-implement the policy locally
@@ -772,7 +773,13 @@ impl BatchScheduler {
             prefill_grant_wait = self.decode_ticks_since_prefill_grant,
             "scheduler tick"
         );
-        let decision = decide_tick(&self.tick_state());
+        // Issue #3670: with `--max-num-batched-tokens` engaged the budgeted
+        // planner owns the tick; unset, this is `decide_tick` itself.
+        let budget = self.budget_state();
+        let decision = match decide_scheduler_tick(&self.tick_state(), budget.as_ref()) {
+            SchedulerTick::Classic(decision) => decision,
+            SchedulerTick::Budgeted(step) => return self.budgeted_action(step),
+        };
         // A granted tick is one the parked prefill took from a live decode
         // batch. Count it before the action runs, from the arbitration itself,
         // so the counter answers "did the fairness policy engage" and not
