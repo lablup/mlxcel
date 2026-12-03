@@ -169,9 +169,11 @@ impl ModelArgs {
 /// scale = 1 + beta * ln(1 + floor(pos / max_pos))
 ///
 /// Used by: Ministral 3 generation and the ERNIE-Image text conditioner and
-/// prompt enhancer (`Ministral3Model::forward_hidden_states`), and
+/// prompt enhancer (`Ministral3Model::forward_hidden_states`),
 /// Nemotron-3-Embed (`crate::models::ministral3_embedding`), which needs the
-/// same schedule at offset 0 for its single bidirectional prefill.
+/// same schedule at offset 0 for its single bidirectional prefill, and the
+/// Nemotron-Labs-Diffusion block-diffusion forward
+/// (`crate::models::nemotron_labs_diffusion`).
 pub(crate) fn get_llama4_attn_scale(
     size: i32,
     offset: i32,
@@ -239,25 +241,8 @@ impl Attention {
         let offset = cache.offset();
 
         // Apply RoPE (YaRN: scale by mscale, then rotate with its frequencies)
-        let (q, k) = if let Some(freqs) = self.rope_freqs.as_ref() {
-            let (q, k) = if (self.rope_mscale - 1.0).abs() > 1e-6 {
-                (
-                    mlxcel_core::multiply_scalar(&q, self.rope_mscale),
-                    mlxcel_core::multiply_scalar(&k, self.rope_mscale),
-                )
-            } else {
-                (q, k)
-            };
-            (
-                mlxcel_core::fast_rope_with_freqs(&q, self.head_dim, false, 1.0, offset, freqs),
-                mlxcel_core::fast_rope_with_freqs(&k, self.head_dim, false, 1.0, offset, freqs),
-            )
-        } else {
-            (
-                mlxcel_core::fast_rope(&q, self.head_dim, false, self.rope_base, 1.0, offset),
-                mlxcel_core::fast_rope(&k, self.head_dim, false, self.rope_base, 1.0, offset),
-            )
-        };
+        let q = self.rotate(&q, offset);
+        let k = self.rotate(&k, offset);
 
         // Apply Llama 4 attention scaling.
         //
@@ -312,6 +297,27 @@ impl Attention {
 
         // Output projection
         self.o_proj.forward(&attn_out)
+    }
+
+    /// RoPE for `x` `[B, heads, L, head_dim]` starting at position `offset`.
+    /// YaRN scales by `rope_mscale` and rotates with `rope_freqs`; otherwise
+    /// `x` rotates with `rope_base`.
+    ///
+    /// Used by: `Attention::forward` (Ministral 3) and the Nemotron-Labs-Diffusion
+    /// block-diffusion layer forward (`crate::models::nemotron_labs_diffusion`).
+    pub(crate) fn rotate(&self, x: &MlxArray, offset: i32) -> UniquePtr<MlxArray> {
+        if let Some(freqs) = self.rope_freqs.as_ref() {
+            let scaled;
+            let x = if (self.rope_mscale - 1.0).abs() > 1e-6 {
+                scaled = mlxcel_core::multiply_scalar(x, self.rope_mscale);
+                &*scaled
+            } else {
+                x
+            };
+            mlxcel_core::fast_rope_with_freqs(x, self.head_dim, false, 1.0, offset, freqs)
+        } else {
+            mlxcel_core::fast_rope(x, self.head_dim, false, self.rope_base, 1.0, offset)
+        }
     }
 
     pub fn forward_batched_decode(
@@ -1061,6 +1067,7 @@ pub struct Ministral3Wrapper {
     model: Ministral3Model,
     fallback: RefCell<Vec<LayerState>>,
     kv_cache_layer_modes: KvCacheLayerModes,
+    eos_token_ids: Vec<i32>,
 }
 
 impl Ministral3Wrapper {
@@ -1070,7 +1077,24 @@ impl Ministral3Wrapper {
             model,
             fallback,
             kv_cache_layer_modes: KvCacheLayerModes::new(),
+            eos_token_ids: vec![2], // Mistral/Ministral EOS token
         }
+    }
+
+    /// Replace the built-in Mistral EOS (`2`) with a checkpoint's own set.
+    ///
+    /// Used by: Nemotron-Labs-Diffusion, whose EOS is `<|im_end|>` (11).
+    pub fn with_eos_token_ids(mut self, eos_token_ids: Vec<i32>) -> Self {
+        self.eos_token_ids = eos_token_ids;
+        self
+    }
+
+    /// The wrapped decoder.
+    ///
+    /// Used by: Nemotron-Labs-Diffusion's block-diffusion engine, which runs
+    /// its own forwards over the same layers.
+    pub(crate) fn model(&self) -> &Ministral3Model {
+        &self.model
     }
 
     fn fresh_state(&self) -> Vec<LayerState> {
@@ -1266,7 +1290,7 @@ impl mlxcel_core::generate::LanguageModel for Ministral3Wrapper {
     }
 
     fn eos_token_ids(&self) -> Vec<i32> {
-        vec![2] // Mistral/Ministral EOS token
+        self.eos_token_ids.clone()
     }
 }
 

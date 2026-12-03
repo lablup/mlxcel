@@ -309,6 +309,7 @@ pub mod nanbeige;
 pub mod nanochat;
 pub mod nemotron;
 pub mod nemotron_h;
+pub mod nemotron_labs_diffusion;
 pub mod nemotron_nas;
 pub mod nemotron_parse;
 pub mod nemotron_parse_v35;
@@ -517,6 +518,7 @@ pub use nanbeige::NanbeigeModel;
 pub use nanochat::NanoChatModel;
 pub use nemotron::NemotronModel;
 pub use nemotron_h::NemotronHModel;
+pub use nemotron_labs_diffusion::NemotronLabsDiffusionModel;
 pub use nemotron_nas::NemotronNASModel;
 pub use nemotron_parse::{
     NemotronParseConfig, NemotronParseModel, NemotronParseRunOutput, NemotronParseVlmModel,
@@ -859,6 +861,9 @@ pub enum ModelType {
     Mistral3,
     Mistral4,
     Nemotron,
+    /// Nemotron-Labs-Diffusion (`nemotron_labs_diffusion`): autoregressive and
+    /// block-diffusion decoding on a Ministral 3 encoder.
+    NemotronLabsDiffusion,
 
     // SSM/Mamba models
     Mamba,
@@ -1001,6 +1006,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Gemma4,
     ModelType::DiffusionGemma,
     ModelType::Llada2Moe,
+    ModelType::NemotronLabsDiffusion,
     ModelType::Gemma3VLM,
     ModelType::Gemma4VLM,
     ModelType::Gemma4Unified,
@@ -1313,6 +1319,10 @@ impl ModelType {
             ),
             ModelType::Llada2Moe => (
                 "LLaDA-2 MoE (masked-diffusion LM, DeepSeek-V3-style MoE)",
+                "Diffusion",
+            ),
+            ModelType::NemotronLabsDiffusion => (
+                "Nemotron-Labs-Diffusion (AR + block diffusion, Ministral 3 encoder)",
                 "Diffusion",
             ),
             ModelType::RecurrentGemma => ("RecurrentGemma (Griffin: RGLRU + attention)", "Gemma"),
@@ -1809,6 +1819,7 @@ mod metadata_tests {
             Gemma4,
             DiffusionGemma,
             Llada2Moe,
+            NemotronLabsDiffusion,
             Gemma3VLM,
             Gemma4VLM,
             Gemma4Unified,

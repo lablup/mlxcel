@@ -74,6 +74,11 @@ pub enum LoadedModel {
     /// DiffusionGemma it is a model-owned batch-1 block generator; the CLI and
     /// server route it to the shared diffusion worker loop.
     Llada2Moe(models::Llada2MoeModel),
+    /// Nemotron-Labs-Diffusion (`nemotron_labs_diffusion`). Decodes
+    /// autoregressively through its Ministral 3 decoder (the dispatch below
+    /// forwards to it); `mlxcel generate --generation-mode diffusion` runs
+    /// the model-owned block-diffusion loop instead.
+    NemotronLabsDiffusion(models::NemotronLabsDiffusionModel),
     // Vision-language models
     Gemma3VLM(vision::VisionLanguageModel),
     Gemma4VLM(vision::Gemma4VLModel),
@@ -319,6 +324,7 @@ macro_rules! delegate_language_model {
             LoadedModel::Gemma4(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::DiffusionGemma(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Llada2Moe(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::NemotronLabsDiffusion(inner) => LanguageModel::$method(inner.language_model(), $($arg),*),
             LoadedModel::Gemma3VLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Gemma4VLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Gemma4Unified(inner) => LanguageModel::$method(inner, $($arg),*),
