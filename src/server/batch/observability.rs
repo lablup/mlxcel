@@ -225,6 +225,13 @@ pub struct BatchObservability {
     pub decode_graphs: AtomicU64,
     pub decode_graph_bytes: AtomicU64,
     pub decode_graph_pipelined_replays: AtomicU64,
+    /// Admissions joined to the pipelined decode loop (issue #3669): a
+    /// decode tick committed the kept lookahead's step to the old rows and
+    /// primed the next step over the joined batch.
+    pub decode_lookahead_admission_joins: AtomicU64,
+    /// Admissions that tore a stored lookahead down (issue #3669): every
+    /// admission off CUDA, or with `MLXCEL_PIPELINE_ADMISSION_JOIN=0`.
+    pub decode_lookahead_admission_teardowns: AtomicU64,
 
     // -- llama-server b10621 metric families (issue #1440) --
     /// Prompt tokens actually forwarded through prefill, excluding tokens
@@ -449,6 +456,8 @@ impl BatchObservability {
             decode_graphs: AtomicU64::new(0),
             decode_graph_bytes: AtomicU64::new(0),
             decode_graph_pipelined_replays: AtomicU64::new(0),
+            decode_lookahead_admission_joins: AtomicU64::new(0),
+            decode_lookahead_admission_teardowns: AtomicU64::new(0),
             llama_prompt_tokens_processed: AtomicU64::new(0),
             llama_prompt_tokens_cached: AtomicU64::new(0),
             llama_prompt_us_total: AtomicU64::new(0),
@@ -613,6 +622,18 @@ impl BatchObservability {
     /// pipeline (issue #632). Called once per steady pipelined tick.
     pub fn record_lookahead_step(&self) {
         self.decode_lookahead_steps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one admission joined to the pipelined decode loop (#3669).
+    pub fn record_admission_join(&self) {
+        self.decode_lookahead_admission_joins
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one admission that tore a stored lookahead down (#3669).
+    pub fn record_admission_teardown(&self) {
+        self.decode_lookahead_admission_teardowns
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record one decode forward that ran with pad rows (issue #3667).
@@ -932,6 +953,12 @@ impl BatchObservability {
             decode_graph_pipelined_replays: self
                 .decode_graph_pipelined_replays
                 .load(Ordering::Relaxed),
+            decode_lookahead_admission_joins: self
+                .decode_lookahead_admission_joins
+                .load(Ordering::Relaxed),
+            decode_lookahead_admission_teardowns: self
+                .decode_lookahead_admission_teardowns
+                .load(Ordering::Relaxed),
             current_batch_size: self.current_batch_size.load(Ordering::Relaxed),
             current_queue_depth: self.current_queue_depth.load(Ordering::Relaxed),
             cache_pool_active: self.cache_pool_active.load(Ordering::Relaxed),
@@ -1087,6 +1114,10 @@ pub struct ObservabilitySnapshot {
     pub decode_graphs: u64,
     pub decode_graph_bytes: u64,
     pub decode_graph_pipelined_replays: u64,
+    /// Admissions joined to the pipelined decode loop (issue #3669).
+    pub decode_lookahead_admission_joins: u64,
+    /// Admissions that tore a stored lookahead down (issue #3669).
+    pub decode_lookahead_admission_teardowns: u64,
     pub current_batch_size: usize,
     pub current_queue_depth: usize,
     pub cache_pool_active: usize,

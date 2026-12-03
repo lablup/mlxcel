@@ -379,7 +379,8 @@ pub struct BatchScheduler {
     active_batch: ActiveBatch,
 
     // -- Tokenizer --
-    tokenizer: MlxcelTokenizer,
+    /// Shared with the output thread (#3669), which detokenizes routed rows.
+    tokenizer: Arc<MlxcelTokenizer>,
     /// Memo for the tokenized `--reasoning-budget-message` (#1470), keyed by
     /// the message text so a changed live setting re-encodes. One entry is
     /// enough: the message is a server-wide setting delivered per request.
@@ -918,6 +919,25 @@ pub struct BatchScheduler {
     /// never off CUDA. See [`graph_pipeline`].
     decode_graph_pipeline: bool,
 
+    /// Whether `MLXCEL_PIPELINE_ADMISSION_JOIN` leaves admissions joining the
+    /// pipelined decode loop on (#3669). Takes effect only with pipelined
+    /// decode graphs, so never off CUDA. See [`admission_join`].
+    admission_join: bool,
+
+    /// Admission joins this scheduler ran (#3669), for tests.
+    #[cfg(test)]
+    pub(super) admission_joins: usize,
+
+    /// The worker's output thread (#3669), started by
+    /// [`Self::enable_output_thread`] on CUDA. `None` keeps every request's
+    /// detokenization and streaming on the scheduler thread.
+    ///
+    /// Keep this field after every field that holds a `SequenceInfo`
+    /// (`active_batch`, `prefill_queue`, `chunked_prefill_seq`): fields drop
+    /// in declaration order, and the worker's drop joins its thread, which
+    /// ends only once every routed row has dropped its queue handle.
+    output_worker: Option<crate::server::batch::output_thread::OutputWorker>,
+
     /// The open pad rows of [`Self::decode_padding`], reused from step to
     /// step and closed when the batch empties.
     decode_pad_rows: Vec<SequenceId>,
@@ -1171,6 +1191,7 @@ fn validate_dense_detached_kv_modes_against_table(
 }
 
 mod admission;
+mod admission_join;
 mod admission_watermark;
 mod block_reclaim;
 mod budgeted_step;
@@ -1181,6 +1202,7 @@ mod graph_pipeline;
 mod handoff;
 #[path = "../scheduler.rs"]
 mod mtp_dispatch;
+mod output_routing;
 mod pad_trim;
 mod paged_layout;
 mod paged_sliding;

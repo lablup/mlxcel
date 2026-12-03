@@ -400,6 +400,14 @@ pub struct SequenceInfo {
     /// `scheduler::prompt_lookup`).
     pub(crate) token_only:
         Option<Box<crate::server::batch::scheduler::prompt_lookup::TokenOnlyRow>>,
+
+    // -- Off-thread streaming (#3669) --
+    /// Set when the request is routed to the worker's output thread: its
+    /// detokenizer state and client sender live there, `decode_state` is an
+    /// empty placeholder and `response_tx` feeds this link's private channel,
+    /// so every event still reaches the client in the order it was sent.
+    /// `None` streams on the scheduler thread, as before.
+    pub(crate) routed: Option<crate::server::batch::output_thread::RoutedOutput>,
 }
 
 impl SequenceInfo {
@@ -625,11 +633,72 @@ impl SequenceInfo {
             &mut self.decode_state,
             StreamingDecodeState::new(tokenizer, &[]),
         );
-        let prompt_len = self.prompt_tokens.len();
-        let mut result = match self.stop_matcher.matched() {
-            Some(word) => state.finish_stopped_by_word(
-                word.to_string(),
-                self.stop_matcher.emitted_len(),
+        self.result_template(cached_tokens, speculative)
+            .build(state)
+    }
+
+    /// Everything [`Self::take_generation_result`] reads from the sequence
+    /// besides its detokenizer state, so the result can be built where that
+    /// state lives: on the output thread for a routed request (#3669).
+    pub(crate) fn result_template(
+        &self,
+        cached_tokens: usize,
+        speculative: Option<SpeculativeStats>,
+    ) -> ResultTemplate {
+        ResultTemplate {
+            created_at: self.created_at,
+            prompt_len: self.prompt_tokens.len(),
+            max_tokens: self.max_tokens,
+            cached_tokens,
+            stopped_by: self
+                .stop_matcher
+                .matched()
+                .map(|word| (word.to_string(), self.stop_matcher.emitted_len())),
+            context_exhausted: self.retention.context_exhausted,
+            bound: self.bounds.fired(),
+            generated_token_ids: self.generated_tokens.clone(),
+            speculative,
+        }
+    }
+}
+
+/// The parts of a finished request's [`GenerationResult`] that do not come
+/// from its detokenizer, taken from the sequence by
+/// [`SequenceInfo::result_template`].
+///
+/// [`GenerationResult`]: crate::server::model_provider::GenerationResult
+#[derive(Debug)]
+pub(crate) struct ResultTemplate {
+    created_at: Instant,
+    prompt_len: usize,
+    max_tokens: usize,
+    cached_tokens: usize,
+    /// The stop string that matched and the bytes that reached the client.
+    stopped_by: Option<(String, usize)>,
+    context_exhausted: bool,
+    bound: Option<BoundStop>,
+    generated_token_ids: Vec<i32>,
+    speculative: Option<SpeculativeStats>,
+}
+
+impl ResultTemplate {
+    /// Generated tokens of the request, which the stream's tail flush
+    /// reports as its count.
+    pub(crate) fn generated_len(&self) -> usize {
+        self.generated_token_ids.len()
+    }
+
+    /// The final result from the request's detokenizer `state`.
+    pub(crate) fn build(
+        self,
+        state: StreamingDecodeState,
+    ) -> crate::server::model_provider::GenerationResult {
+        let prompt_len = self.prompt_len;
+        let cached_tokens = self.cached_tokens;
+        let mut result = match self.stopped_by {
+            Some((word, emitted)) => state.finish_stopped_by_word(
+                word,
+                emitted,
                 self.created_at,
                 prompt_len,
                 self.max_tokens,
@@ -643,7 +712,7 @@ impl SequenceInfo {
         // OpenAI string is "length" and the native pair is `stop_type:
         // "limit"` with `truncated: true`, which the finish helpers cannot
         // derive because the token count sits below `max_tokens`.
-        if self.retention.context_exhausted
+        if self.context_exhausted
             && !matches!(
                 result.stop_kind,
                 crate::server::model_provider::StopKind::Word(_)
@@ -660,7 +729,7 @@ impl SequenceInfo {
         if !matches!(
             result.stop_kind,
             crate::server::model_provider::StopKind::Word(_)
-        ) && let Some(bound) = self.bounds.fired()
+        ) && let Some(bound) = self.bound
         {
             if let BoundStop::Indent { keep_bytes } = bound {
                 // Upstream's "cut the last line": the text is erased from the
@@ -677,10 +746,10 @@ impl SequenceInfo {
         // token that completed a string stop sequence even though its text is
         // excluded from `content` (measured against the pinned binary, #1477).
         // `generated_tokens` is exactly that sequence.
-        result.generated_token_ids = self.generated_tokens.clone();
+        result.generated_token_ids = self.generated_token_ids;
         // The drafter acceptance summary the caller's round loop produced
         // (#1314), or `None` on every classic-decode path.
-        result.speculative = speculative;
+        result.speculative = self.speculative;
         result
     }
 }

@@ -206,6 +206,12 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
          # HELP mlxcel_batch_decode_graph_pipelined_replays_total Replayed decode steps launched before the previous step's tokens were read (issue #3669); 0 off CUDA\n\
          # TYPE mlxcel_batch_decode_graph_pipelined_replays_total counter\n\
          mlxcel_batch_decode_graph_pipelined_replays_total {decode_graph_pipelined_replays}\n\
+         # HELP mlxcel_batch_decode_lookahead_admission_joins_total Admissions joined to the pipelined decode loop without a teardown (issue #3669); 0 off CUDA\n\
+         # TYPE mlxcel_batch_decode_lookahead_admission_joins_total counter\n\
+         mlxcel_batch_decode_lookahead_admission_joins_total {decode_lookahead_admission_joins}\n\
+         # HELP mlxcel_batch_decode_lookahead_admission_teardowns_total Admissions that tore a stored decode lookahead down (issue #3669)\n\
+         # TYPE mlxcel_batch_decode_lookahead_admission_teardowns_total counter\n\
+         mlxcel_batch_decode_lookahead_admission_teardowns_total {decode_lookahead_admission_teardowns}\n\
          # HELP mlxcel_cuda_unified_buffer_requests_total Unified (host-visible) buffers the CUDA allocator handed out: host-built arrays above 8 bytes and device buffers moved for a host read (issue #3667); 0 off CUDA\n\
          # TYPE mlxcel_cuda_unified_buffer_requests_total counter\n\
          mlxcel_cuda_unified_buffer_requests_total {unified_buffer_requests}\n\
@@ -340,6 +346,8 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
         decode_graphs = obs.decode_graphs,
         decode_graph_bytes = obs.decode_graph_bytes,
         decode_graph_pipelined_replays = obs.decode_graph_pipelined_replays,
+        decode_lookahead_admission_joins = obs.decode_lookahead_admission_joins,
+        decode_lookahead_admission_teardowns = obs.decode_lookahead_admission_teardowns,
         unified_buffer_requests = mlxcel_core::memory::unified_alloc_count(),
         prefill_chunks = obs.prefill_chunks_processed,
         mixed_steps = obs.mixed_steps_processed,
