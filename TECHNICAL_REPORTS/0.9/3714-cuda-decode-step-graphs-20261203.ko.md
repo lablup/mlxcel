@@ -109,7 +109,7 @@ stochastic draw는 랜덤 키가 호스트에서 진행되므로 대상이 아�
 
 - **Llama, Qwen 등 pool 기반 패밀리.** 기본 실행에서 한 행은 재생되고(95스텝 중 90), 네 행은 파이프라인으로 간다(95스텝 중 93).
 - **Gemma 4.** 파이프라인이 Gemma 4 행을 실행하지 않으므로, 다중 행 틱도 기본으로 재생된다.
-- **Gemma 3.** Llama처럼 다중 행 틱은 파이프라인으로 간다(한 행은 63스텝 중 60 재생).
+- **Gemma 3.** `MLXCEL_PAGED_SLIDING=1`에서는 Llama처럼 다중 행 틱이 파이프라인으로 간다(한 행은 63스텝 중 60 재생). 기본값에서는 CUDA에서 dense 슬라이딩 상태를 유지하므로(페이지드 슬라이딩 결정 참고) 재생하지 않는다.
 
 그래프 틱이면 `run_decode_tick`은 실행 중인 lookahead를 정리하고(speculative 위치 trim), 엔진을 arm한 뒤 동기 스텝을 실행하고 disarm한다.
 
@@ -179,7 +179,7 @@ greedy 이득은 재생에서 온다. 캡처할 수 있는 경로는 paged뿐이
 **파급 효과.**
 
 - **FP8을 선언한 Gemma 4 체크포인트.** Gemma 4 레이어가 pool에 있으므로, FP8 KV를 선언한 체크포인트(31B NVFP4)는 이제 CUDA sm_89 이상에서 기본으로 FP8을 저장한다. 이 체크포인트는 실행하지 않았다. 12B 4bit는 아무것도 선언하지 않으며, 로그로 f16 실행을 확인했다. `docs/turbo-kv-cache.md`, `docs/CONTINUOUS_BATCHING.md`, `kv_fp8.rs` 경고 문구는 pool에서 빠지는 방법으로 `MLXCEL_PAGED_SLIDING=0`을 안내하도록 수정됐다.
-- **Gemma 3.** 최종 바이너리의 Gemma 3 1B 4bit는 정상 출력을 냈고, 한 행과 네 행에서 `verify` 불일치가 없었다. `MLXCEL_PAGED_SLIDING=0`과 비교하면 요청 1개에서 토큰이 같았고, 요청 4개에서는 네 행 중 세 행이 같았다.
+- **Gemma 3.** 처음에는 기본값 변경이 Gemma 3에도 적용됐다. 기본 실행에서 네 행 틱은 파이프라인에서 eager로 돌았고 페이지드 경로가 dense보다 느렸다(Gemma 3 1B 4bit, 교차 2라운드: 페이지드 123.1, 123.4 스텝/s 대 dense 130.8, 135.7. 한 행 재생은 102.2, 97.5 대 78.1, 79.2로 더 빨랐다). 그래서 마지막 커밋은 Gemma 3에 별도의 `gemma3_paged_sliding_state_default`를 주어 #3676의 CUDA 기본값(off)을 유지한다. 최종 바이너리의 기본 실행은 main과 토큰 단위로 동일하고 재생은 0이다. `MLXCEL_PAGED_SLIDING=1`에서는 정상 출력, 한 행과 네 행에서 `verify` 불일치 없음, dense 대비 요청 1개에서 동일, 4개에서 네 행 중 세 행 동일이었다.
 - **환경 변수 없는 Gemma 4 12B.** 기본 실행에서 paged 경로를 탄다. 요청 1개에서 63스텝 중 60, 요청 4개 이후 126스텝 중 121을 재생했고, 앞서 `MLXCEL_PAGED_SLIDING=1`을 명시한 실행과 같은 토큰을 냈다.
 
 #3676의 B200 수치는 그래프를 켠 상태로 다시 측정하지 않았다. 이 결정은 GB10 결과에만 근거한다.

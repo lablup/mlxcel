@@ -109,7 +109,7 @@ Routing differs by family:
 
 - **Llama, Qwen and other pooled families.** In a default launch one row replays (90 of 95 steps) and four rows go to the pipeline (93 of 95).
 - **Gemma 4.** The pipeline does not run Gemma 4 rows, so its multi-row ticks replay by default.
-- **Gemma 3.** Multi-row ticks go to the pipeline like Llama (one row replayed, 60 of 63 steps).
+- **Gemma 3.** With `MLXCEL_PAGED_SLIDING=1`, multi-row ticks go to the pipeline like Llama (one row replayed, 60 of 63 steps). By default Gemma 3 stays on dense sliding state on CUDA (see the paged-sliding decision), so it does not replay.
 
 When a tick is a graph tick, `run_decode_tick` tears down any running lookahead (trimming its speculative position), arms the engine, runs the synchronous step and disarms.
 
@@ -179,7 +179,7 @@ The margin is at most 0.125 nats, one step of the logits' resolution, so this is
 **Knock-ons.**
 
 - **FP8 for Gemma 4 checkpoints that declare it.** With Gemma 4's layers in the pool, a checkpoint that declares FP8 KV (the 31B NVFP4) now stores FP8 by default on CUDA sm_89 and newer. That checkpoint was not run. The 12B 4bit declares none and ran f16, as its log confirms. `docs/turbo-kv-cache.md`, `docs/CONTINUOUS_BATCHING.md` and the `kv_fp8.rs` warning text were updated to describe `MLXCEL_PAGED_SLIDING=0` as the way out of the pool.
-- **Gemma 3.** Gemma 3 1B 4bit on the final binary gave coherent output, no `verify` mismatch at one and four rows, and against `MLXCEL_PAGED_SLIDING=0` the same tokens at one request and in three of four rows at four.
+- **Gemma 3.** The flip first moved Gemma 3 too. At its default launch its four-row ticks ran eagerly on the pipeline and the paged path was slower than dense (Gemma 3 1B 4bit, two interleaved rounds: 123.1 and 123.4 steps/s paged against 130.8 and 135.7 dense; one replayed row was faster, 102.2 and 97.5 against 78.1 and 79.2), so the final commit gives Gemma 3 its own `gemma3_paged_sliding_state_default`, which keeps the #3676 CUDA default off. Its default launch on the final binary is token-identical to main with 0 replays. With `MLXCEL_PAGED_SLIDING=1` it gave coherent output, no `verify` mismatch at one and four rows, and against dense the same tokens at one request and in three of four rows at four.
 - **Gemma 4 12B with no environment set.** The default launch takes the paged path, replays 60 of 63 steps at one request and 121 of 126 after four, and gives the same tokens as the earlier explicit `MLXCEL_PAGED_SLIDING=1` run.
 
 #3676's B200 figure has not been re-measured with graphs. The decision rests on GB10 alone.
