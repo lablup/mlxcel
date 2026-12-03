@@ -37,7 +37,7 @@ Pass a Whisper checkpoint directory to `-m`. The server detects `model_type: "wh
 mlxcel-server -m models/whisper-base
 ```
 
-Both the native MLX key layout and the HuggingFace `WhisperForConditionalGeneration` layout load without conversion. The checkpoint directory must contain `config.json`, one or more SafeTensors weight files, and `tokenizer.json`.
+Both the native MLX key layout and the HuggingFace `WhisperForConditionalGeneration` layout load without conversion. The checkpoint directory must contain `config.json`, one or more SafeTensors weight files, and a tokenizer: `tokenizer.json`, or the openai/whisper rank file the MLX exports ship instead (`multilingual.tiktoken`, or `gpt2.tiktoken` for the English-only models). A rank file is read only when `tokenizer.json` is absent, and its special tokens are numbered the way openai/whisper numbers them for the model's `n_vocab`.
 
 Loading a Whisper checkpoint occupies the audio slot only; the server does not serve `/v1/chat/completions` or generation requests from that process. Chat and STT are separate server instances.
 
@@ -45,7 +45,9 @@ Loading a Whisper checkpoint occupies the audio slot only; the server does not s
 
 **Long audio.** Audio longer than 30 seconds is split into consecutive 30-second windows, each transcribed independently. The results are concatenated in order. Word-level timestamps, segment-level timestamps, and VAD-gated chunking are follow-ups.
 
-**Current limitations.** Non-quantized (fp16/f32) checkpoints only; quantized Whisper weights are not yet supported. Greedy decoding only; beam search is a follow-up.
+**Quantized checkpoints.** MLX affine exports, which declare `"quantization": {"group_size": 64, "bits": 4}` (or `8`) in `config.json`, load as published, for example `mlx-community/whisper-tiny-4bit` or `mlx-community/whisper-large-v3-turbo-4bit`. Every projection and the token embedding that ship a `.scales` tensor run as quantized matmuls, including the tied output head; the convolutions and positional tables stay dense, as in the reference loader. Other quantization modes are refused at load.
+
+**Current limitations.** Greedy decoding only; beam search is a follow-up. A checkpoint that ships its weights only as `weights.npz`, or no tokenizer file at all (mlx-whisper falls back to the rank files bundled in its Python package), does not load.
 
 ## Kokoro TTS setup
 

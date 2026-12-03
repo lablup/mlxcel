@@ -339,6 +339,14 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_TEST_EMBED_LORA_PROMPT",
         "MLXCEL_TEST_EMBED_LORA_TOLERANCE",
     )),
+    ("test-only: checkpoint directory, mlx-whisper reference files and "
+     "openai/whisper tokenizer.json of the Whisper real-checkpoint parity "
+     "tests in models/whisper/real_tests.rs", (
+        "MLXCEL_TEST_WHISPER_DIR",
+        "MLXCEL_TEST_WHISPER_HF_TOKENIZER",
+        "MLXCEL_TEST_WHISPER_REFERENCE",
+        "MLXCEL_TEST_WHISPER_TOKENIZER_REFERENCE",
+    )),
     ("test-only: input of the Qwen3-VL vision stage-dump test in "
      "qwen3_vl_stage_dump_tests.rs", (
         "MLXCEL_QWEN3_VL_STAGE_DUMP_DIR",
