@@ -106,6 +106,7 @@ pub use sequence::{
     BatchSchedulerAction, ContextRetentionPolicy, FinishReason, RequestPriority, SequenceInfo,
     SequenceRetention, SequenceState,
 };
+pub(crate) use tick_policy::PREFILL_GRANT_INTERVAL_ENV;
 #[cfg(feature = "xla-iree")]
 pub(crate) use xla_worker::XlaServeWorker;
 

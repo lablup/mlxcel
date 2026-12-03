@@ -4147,6 +4147,12 @@
       "test_id": "settings-startup-prefill-grant-interval"
     },
     {
+      "key": "settings.startup.max_num_batched_tokens",
+      "en": "Max batched tokens per step",
+      "ko": "스텝당 최대 배치 토큰 수",
+      "test_id": "settings-startup-max-num-batched-tokens"
+    },
+    {
       "key": "settings.startup.enable_preemption",
       "en": "Preemption",
       "ko": "선점",

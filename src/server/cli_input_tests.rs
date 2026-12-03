@@ -18,8 +18,8 @@ use super::{
     DecodeStorageBackend, MAX_KV_SIZE_MIN, ServerStartupInput, env_fallback_cache_type_k,
     env_fallback_cache_type_v, env_fallback_kv_bits, env_fallback_kv_group_size,
     env_fallback_kv_quant_scheme, env_fallback_kv_skip_last_layer, env_fallback_settings_endpoint,
-    resolve_compat_toggle, resolve_kv_cache_mode, resolve_max_kv_size, resolve_prefill_chunk_size,
-    resolve_seed,
+    resolve_compat_toggle, resolve_kv_cache_mode, resolve_max_kv_size,
+    resolve_max_num_batched_tokens, resolve_prefill_chunk_size, resolve_seed,
 };
 use crate::lang_bias::LangBiasCliArgs;
 // Tests that mutate env vars (via `EnvGuard` or directly) must acquire the
@@ -95,6 +95,7 @@ fn sample_input() -> ServerStartupInput {
         decision_model_path: None,
         prefill_chunk_size: None,
         prefill_grant_interval: None,
+        max_num_batched_tokens: None,
         batch_size: None,
         ubatch_size: None,
         enable_preemption: false,
@@ -3397,4 +3398,31 @@ fn value_less_server_flag_envs_follow_b10621s_truthy_set() {
     let mut flags = (true, true, true);
     super::env_fallback_value_less_server_flags(&mut flags.0, &mut flags.1, &mut flags.2);
     assert_eq!(flags, (true, true, true));
+}
+
+#[test]
+fn max_num_batched_tokens_unset_stays_unset() {
+    assert_eq!(resolve_max_num_batched_tokens(None, 0, 4), Ok(None));
+    assert_eq!(resolve_max_num_batched_tokens(None, 4096, 32), Ok(None));
+}
+
+#[test]
+fn max_num_batched_tokens_rejects_zero() {
+    assert!(resolve_max_num_batched_tokens(Some(0), 4096, 4).is_err());
+    assert!(resolve_max_num_batched_tokens(Some(0), 0, 4).is_err());
+}
+
+#[test]
+fn max_num_batched_tokens_rejects_more_than_ctx_times_parallel() {
+    assert_eq!(
+        resolve_max_num_batched_tokens(Some(16384), 4096, 4),
+        Ok(Some(16384))
+    );
+    assert!(resolve_max_num_batched_tokens(Some(16385), 4096, 4).is_err());
+    // `--ctx-size 0` is the model's own context, unknown here: only the zero
+    // check applies.
+    assert_eq!(
+        resolve_max_num_batched_tokens(Some(1 << 20), 0, 4),
+        Ok(Some(1 << 20))
+    );
 }

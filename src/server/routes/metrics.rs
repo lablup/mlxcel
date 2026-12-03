@@ -215,6 +215,15 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
          # HELP mlxcel_batch_prefill_grants_total Fairness grants handed to a parked chunked prefill (issue #1011; zero when --prefill-grant-interval is 0)\n\
          # TYPE mlxcel_batch_prefill_grants_total counter\n\
          mlxcel_batch_prefill_grants_total {prefill_grants}\n\
+         # HELP mlxcel_batch_budgeted_steps_total Scheduler ticks run by the per-step token budget planner (issue #3670; zero unless --max-num-batched-tokens is set)\n\
+         # TYPE mlxcel_batch_budgeted_steps_total counter\n\
+         mlxcel_batch_budgeted_steps_total {budgeted_steps}\n\
+         # HELP mlxcel_batch_budgeted_mixed_steps_total Budgeted steps that decoded and ran a prefill piece in the same tick (issue #3670)\n\
+         # TYPE mlxcel_batch_budgeted_mixed_steps_total counter\n\
+         mlxcel_batch_budgeted_mixed_steps_total {budgeted_mixed_steps}\n\
+         # HELP mlxcel_batch_budgeted_prefill_tokens_total Prompt tokens the budgeted steps forwarded (issue #3670)\n\
+         # TYPE mlxcel_batch_budgeted_prefill_tokens_total counter\n\
+         mlxcel_batch_budgeted_prefill_tokens_total {budgeted_prefill_tokens}\n\
          # HELP mlxcel_batch_current_size Current active batch size\n\
          # TYPE mlxcel_batch_current_size gauge\n\
          mlxcel_batch_current_size {batch_size}\n\
@@ -331,6 +340,9 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
         prefill_chunks = obs.prefill_chunks_processed,
         mixed_steps = obs.mixed_steps_processed,
         prefill_grants = obs.prefill_grants_processed,
+        budgeted_steps = obs.budgeted_steps_processed,
+        budgeted_mixed_steps = obs.budgeted_mixed_steps,
+        budgeted_prefill_tokens = obs.budgeted_prefill_tokens,
         batch_size = obs.current_batch_size,
         cache_active = obs.cache_pool_active,
         paged_block_size = obs.cache_pool_paged_block_size,

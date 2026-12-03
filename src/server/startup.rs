@@ -314,6 +314,9 @@ pub struct ServerStartupConfig {
     /// #1011: `--prefill-grant-interval`. `None` keeps the env override /
     /// shipped default; `Some(0)` disables the fairness grant.
     pub prefill_grant_interval: Option<usize>,
+    /// #3670: `--max-num-batched-tokens`, the per-step token budget (`None`
+    /// keeps the tick alternation).
+    pub max_num_batched_tokens: Option<usize>,
     /// Preemption policy string from CLI (parsed into enum at build_server_config).
     pub preemption_policy: String,
     /// Force the legacy sequential worker, bypassing the batch scheduler.
@@ -795,6 +798,7 @@ impl Default for ServerStartupConfig {
             cors_policy: crate::server::CorsPolicy::default(),
             // #1011: unset -> scheduler resolves the env override / default.
             prefill_grant_interval: None,
+            max_num_batched_tokens: None,
             preemption_policy: "longest-first".to_string(),
             no_batch: false,
             // Serving-throughput default: batched prefill up to 4 requests (#628).
@@ -2084,6 +2088,7 @@ pub(super) fn build_server_config(
         // #1011: pass the explicit --prefill-grant-interval through untouched
         // (the scheduler resolves env / shipped default when this is None).
         prefill_grant_interval: startup.prefill_grant_interval,
+        max_num_batched_tokens: startup.max_num_batched_tokens,
         enable_preemption: startup.enable_preemption,
         preemption_policy: parse_preemption_policy(&startup.preemption_policy),
         no_batch: startup.no_batch,
