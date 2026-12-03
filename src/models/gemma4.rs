@@ -1015,9 +1015,8 @@ impl W4a4Mlp {
         up_qw.scales = view(&gate_up_s, rows, 2 * rows);
         // Read through a pointer by the quantization kernel and the GEMM
         // epilogue every decode step.
-        let f = |v: f32| {
-            mlxcel_core::utils::device_resident_scalar(&mlxcel_core::from_slice_f32(&[v], &[1]))
-        };
+        let f =
+            |v: f32| mlxcel_core::utils::device_resident(&mlxcel_core::from_slice_f32(&[v], &[1]));
         Some(Self {
             gate_up_w,
             gate_up_s,
@@ -3869,7 +3868,7 @@ impl DecoderLayer {
                 None
             },
             // Read by the fused post-feed-forward norm every decode step.
-            layer_scalar: mlxcel_core::utils::device_resident_scalar(&*get_weight_copy(
+            layer_scalar: mlxcel_core::utils::device_resident(&*get_weight_copy(
                 weights,
                 &format!("{}.layer_scalar", prefix),
             )?),

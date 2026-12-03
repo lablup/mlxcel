@@ -331,3 +331,15 @@ s24-06,2026-12-03,24-next-norm,model,exact order one vector per thread,test-fast
 s24-07,2026-12-03,24-next-norm,model,exact order one vector per thread,test-fast,on,pp512/tg256 warmup200,decode,104.44,tok/s,W16; off 102.49
 s24-08,2026-12-03,24-next-norm,model,exact order one vector per thread,test-fast,on,pp512/tg256 warmup200,decode,117.17,tok/s,W4A4
 s24-09,2026-12-03,24-next-norm,model,exact order one vector per thread,test-fast,on,pp512/tg256 warmup200,decode,118.16,tok/s,W4A4
+s25-01,2026-12-03,25-small-weights,model,as loaded,test-fast,on,pp512/tg256 warmup200,decode,104.03,tok/s,W16; second run 96.31
+s25-02,2026-12-03,25-small-weights,model,device memory,test-fast,on,pp512/tg256 warmup200,decode,103.84,tok/s,W16; second run 104.05
+s25-03,2026-12-03,25-small-weights,model,as loaded,test-fast,on,pp512/tg256 warmup200,decode,117.87,tok/s,W4A4; second run 117.93
+s25-04,2026-12-03,25-small-weights,model,device memory,test-fast,on,pp512/tg256 warmup200,decode,117.81,tok/s,W4A4; second run 118.75
+s26-01,2026-12-03,26-splitk,model,splits 1,test-fast,on,pp512/tg256 warmup200,decode,117.88,tok/s,W4A4; greedy same
+s26-02,2026-12-03,26-splitk,model,splits 2 deterministic,test-fast,on,pp512/tg256 warmup200,decode,116.10,tok/s,W4A4; greedy differs
+s26-03,2026-12-03,26-splitk,model,splits 3 deterministic,test-fast,on,pp512/tg256 warmup200,decode,115.15,tok/s,W4A4; GEMM 20.0 us on 126 CTAs plus 1.6 us zeroing
+s26-04,2026-12-03,26-splitk,model,splits 4 deterministic,test-fast,on,pp512/tg256 warmup200,decode,114.14,tok/s,W4A4
+s27-01,2026-12-03,27-l2-prefetch,model,off,test-fast,on,pp512/tg256 warmup200,decode,103.87,tok/s,W16
+s27-02,2026-12-03,27-l2-prefetch,model,o_proj prefetch,test-fast,on,pp512/tg256 warmup200,decode,103.35,tok/s,W16; greedy same
+s27-03,2026-12-03,27-l2-prefetch,model,off,test-fast,on,pp512/tg256 warmup200,decode,118.68,tok/s,W4A4
+s27-04,2026-12-03,27-l2-prefetch,model,o_proj prefetch,test-fast,on,pp512/tg256 warmup200,decode,115.07,tok/s,W4A4

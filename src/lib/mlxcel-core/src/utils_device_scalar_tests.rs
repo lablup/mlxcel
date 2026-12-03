@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Tests for `device_resident_scalar`: the value, dtype and shape of a
+//! Tests for `device_resident`: the value, dtype and shape of a
 //! one-element array survive the move, and a larger array comes back as an
 //! equal copy.
 
-use super::device_resident_scalar;
+use super::device_resident;
 use crate::dtype;
 use crate::ffi;
 
@@ -39,7 +39,7 @@ fn one_element_arrays_keep_value_dtype_and_shape() {
             dt,
         );
         ffi::eval(&src);
-        let out = device_resident_scalar(&src);
+        let out = device_resident(&src);
         assert_eq!(ffi::array_shape(&out), shape);
         assert_eq!(ffi::array_dtype(&out), dt);
         assert_eq!(bits(&out), bits(&src));
@@ -49,7 +49,31 @@ fn one_element_arrays_keep_value_dtype_and_shape() {
 #[test]
 fn larger_arrays_come_back_as_equal_copies() {
     let src = ffi::from_slice_f32(&[1.5, -2.0, 0.25], &[3]);
-    let out = device_resident_scalar(&src);
+    let out = device_resident(&src);
     assert_eq!(ffi::array_shape(&out), vec![3]);
     assert_eq!(bits(&out), vec![1.5, -2.0, 0.25]);
+}
+
+#[test]
+fn small_arrays_keep_their_bits() {
+    // A norm-sized bf16 row, a two-element f16 array (four bytes, padded on
+    // the device) and a u32 plane.
+    let row: Vec<f32> = (0..5376)
+        .map(|i| ((i * 37 % 101) as f32 - 50.0) / 7.0)
+        .collect();
+    let cases = [
+        ffi::astype(&ffi::from_slice_f32(&row, &[5376]), dtype::BFLOAT16),
+        ffi::astype(&ffi::from_slice_f32(&[-0.0, 3.5], &[1, 2]), dtype::FLOAT16),
+        ffi::astype(
+            &ffi::from_slice_f32(&[7.0, 65535.0, 1.0], &[3]),
+            dtype::UINT32,
+        ),
+    ];
+    for src in &cases {
+        ffi::eval(src);
+        let out = device_resident(src);
+        assert_eq!(ffi::array_shape(&out), ffi::array_shape(src));
+        assert_eq!(ffi::array_dtype(&out), ffi::array_dtype(src));
+        assert_eq!(ffi::array_to_raw_bytes(&out), ffi::array_to_raw_bytes(src));
+    }
 }

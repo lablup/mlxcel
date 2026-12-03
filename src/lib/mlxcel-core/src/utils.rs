@@ -22,31 +22,65 @@ use crate::ffi;
 use crate::ffi::MlxArray;
 use cxx::UniquePtr;
 use std::sync::OnceLock;
-/// A copy of a one-element array (a layer scalar, a static activation scale,
-/// a GEMM epilogue factor) that a kernel reads through a pointer every step,
-/// placed where reading it is cheap. The MLX CUDA allocator puts any buffer of
-/// eight bytes or less in a managed-memory scalar pool, and on a discrete GPU
-/// each kernel read of one is a PCIe round trip (about 2 us on a B200 over
-/// PCIe 5) in the middle of the decode chain. This computes the value
-/// broadcast to eight elements on the device, which a GPU allocation of that
-/// size keeps in device memory, and returns a view of its first element with
-/// the input's shape. The value is unchanged (a multiply by one). Arrays of
-/// more than one element are returned as a plain copy. Other backends get
-/// the same values in a buffer that is eight elements wide.
+/// A bit-identical copy of `a` that a CUDA kernel reads from device memory.
 ///
-/// Used by: every NVFP4 checkpoint's `global_scale` sidecar
-/// (`QuantizedWeight` loading in `layers.rs`), Gemma 4 (`layer_scalar`, the
-/// W4A4 MLP's input scales and alphas).
-pub fn device_resident_scalar(a: &MlxArray) -> UniquePtr<MlxArray> {
-    let shape = ffi::array_shape(a);
-    if ffi::array_size(a) != 1 {
+/// The MLX CUDA allocator keeps buffers of eight bytes or less in a managed
+/// scalar pool, and leaves host-created buffers under 16 KB (MLX's page size)
+/// in unified memory on the grounds that they are cheap to read over PCIe. In
+/// a decode step they are not: every kernel that reads one (a norm weight, a
+/// layer scalar, a static activation scale) waits on a PCIe round trip, about
+/// 2 us on a B200, in the middle of the dependency chain. This copies the
+/// bytes through an integer view on the GPU, so the output is a GPU
+/// allocation, padded to at least 16 bytes so it does not land in the scalar
+/// pool, and returns a view with the input's shape and dtype. Other backends
+/// (unified memory on Apple Silicon) get a shallow copy.
+///
+/// Moving every checkpoint weight under 16 KB this way at load (norm weights
+/// included) measured no decode change on Gemma 4 31B, so only arrays built
+/// on the host per model, which the allocator puts in the scalar pool, use it.
+///
+/// Used by: every NVFP4 `global_scale`
+/// sidecar (`QuantizedWeight` loading in `layers.rs`), Gemma 4
+/// (`layer_scalar`, the W4A4 MLP's input scales and alphas).
+pub fn device_resident(a: &MlxArray) -> UniquePtr<MlxArray> {
+    if !(ffi::default_device_is_gpu() && ffi::cuda_is_available()) {
         return ffi::copy(a);
     }
-    let wide = ffi::broadcast_to(&ffi::reshape(a, &[1]), &[8]);
-    let wide = ffi::multiply(&wide, &ffi::ones_like(&wide));
-    ffi::eval(&wide);
-    let first = slice_axis(&wide, 0, 0, 1);
-    let out = ffi::reshape(&first, &shape);
+    let shape = ffi::array_shape(a);
+    let dt = ffi::array_dtype(a);
+    let n = ffi::array_size(a) as i32;
+    let nbytes = ffi::array_nbytes(a);
+    let int_dt = match ffi::array_itemsize(a) {
+        1 => dtype::UINT8,
+        2 => dtype::UINT16,
+        4 => dtype::UINT32,
+        8 => dtype::UINT64,
+        _ => return ffi::copy(a),
+    };
+    if n == 0 {
+        return ffi::copy(a);
+    }
+    let flat = ffi::reshape(&ffi::view(a, int_dt), &[n]);
+    let reps = if nbytes <= 8 {
+        16usize.div_ceil(nbytes) as i32
+    } else {
+        1
+    };
+    let wide = if reps > 1 {
+        ffi::tile(&flat, &[reps])
+    } else {
+        flat
+    };
+    // An integer multiply by one: exact for every bit pattern, and computed on
+    // the GPU, so its output is a device allocation.
+    let copy = ffi::multiply(&wide, &ffi::ones_like(&wide));
+    ffi::eval(&copy);
+    let first = if reps > 1 {
+        slice_axis(&copy, 0, 0, n)
+    } else {
+        copy
+    };
+    let out = ffi::view(&ffi::reshape(&first, &shape), dt);
     ffi::eval(&out);
     out
 }

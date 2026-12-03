@@ -577,6 +577,38 @@ The inexact first version ran at 105.2 (W16) and 119.2 to 121.4 (W4A4); the exac
 
 The kernels are CUDA-only. Metal has its own `rms_norm` and none of these fusions, and ROCm would need the same `cg::reduce` order checked against its own `rms_norm` before reusing them.
 
+## Step 25: small checkpoint weights in device memory (no gain)
+
+Step 23 found that a kernel reading an array from MLX's managed scalar pool pays about 2 us more than one reading device memory. The same allocator also keeps every host-created array under 16 KB in unified memory, which covers every norm weight of this model (5376 or 256 values). `device_resident` (the Step 23 helper, generalized from one element to any small array; it copies through a GPU op so the result is allocated as a GPU output) was applied at load to every checkpoint weight under 16 KB, behind a temporary switch.
+
+| pp512/tg256, graphs on, warmup 200 | Small weights as loaded | Small weights in device memory |
+|---|---|---|
+| W16 decode | 104.03, 96.31 | 103.84, 104.05 |
+| W4A4 decode | 117.87, 117.93 | 117.81, 118.75 |
+
+Greedy output is unchanged and the arms are inside run-to-run noise. Unified memory that is only read stays resident on the GPU after the first touch, so only the managed scalar pool costs time. The load-time hook was removed; the generalized `device_resident` stays, with tests for one-element, small and large arrays of each dtype (`utils_device_scalar_tests.rs`).
+
+## Step 26: deterministic split-K for the W4A4 down GEMM (parked, third attempt)
+
+The down projection runs on 42 of 148 SMs, so split-K was tried again, this time with CUTLASS's stream-K scheduler in deterministic split-K mode (each split adds its partial in K order) behind `MLXCEL_NVFP4_W4A4_SPLITK=N`. This repeats Steps 17 and 21, which were found in this report only after the measurement; the result is the same.
+
+| W4A4 decode, pp512/tg256 | Splits 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| tok/s | 117.88 | 116.10 | 115.15 | 114.14 |
+
+At 3 splits the GEMM takes 20.0 us on 126 CTAs (19.5 us on 42 without split-K) and the workspace-clearing kernel adds 1.6 us per launch. Greedy output changes with any split count, as expected for a different summation order. The down GEMM is not short of SMs; its gap to SGLang's 14.9 us has to come from the kernel itself (FlashInfer's persistent CuTe DSL GEMM). The change is kept as `parked/cuda-w4a4-split-k.patch` so it is not tried a fourth time.
+
+## Step 27: L2 prefetch of the output projection (parked)
+
+At decode, the attention core and its prologue (about 15 us per layer) barely read HBM, while the output projection that follows starts cold. A CUDA kernel issuing `cp.async.bulk.prefetch.L2` over `o_proj`'s weight plane was launched once `q_proj`'s output existed and tied to the projection's output with `mlx::core::depends`, behind `MLXCEL_L2_PREFETCH=1`. Greedy output is unchanged (prefetches are hints).
+
+| pp512/tg256, graphs on, warmup 200 | Off | On |
+|---|---|---|
+| W16 decode | 103.87 | 103.35 |
+| W4A4 decode | 118.68 | 115.07 |
+
+The prefetch runs while the k and v GEMVs are still streaming, so it competes with them for HBM, and in W16 the bf16 plane is 88 MB of the 126 MB L2. Launching it later (after the attention core) would leave too little time for 88 MB at about 5 TB/s. Parked as `parked/cuda-l2-weight-prefetch.patch`; the kernel and the `depends` tie are reusable for a smaller plane.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -609,6 +641,9 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Programmatic dependent launch (encoder, GEMV, norms, SDPA, W4A4) | parked, Step 22: +2.5% W16 decode, 0 on W4A4, wrong output with some site combinations |
 | Kernel-read scalars in managed memory (norm eps/rows, layer scalar, W4A4 scales, NVFP4 global scales) | done, Step 23 (W16 about 101.5, W4A4 115 to 117 tok/s) |
 | Next layer input norm fused into the post-feed-forward kernel; Gemma norm kernels made bit-identical to MLX `rms_norm` | done, Step 24 (W16 about 104.3, W4A4 about 117.7 tok/s) |
+| Every checkpoint weight under 16 KB moved to device memory at load | no gain, Step 25; hook removed, `device_resident` kept |
+| W4A4 down GEMM deterministic split-K, 2 to 4 splits | slower, Step 26 (third attempt after Steps 17 and 21); parked |
+| L2 prefetch of `o_proj` during the attention core | slower, Step 27 (W4A4 118.7 to 115.1); parked |
 | Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |

@@ -3321,7 +3321,7 @@ impl UnifiedLinear {
             // every step, so it is placed in device memory on CUDA.
             let global_scale = weights
                 .get(&global_scale_name)
-                .map(|w| crate::utils::device_resident_scalar(w));
+                .map(|w| crate::utils::device_resident(w));
 
             // Unfused LoRA terms staged for this layer (issue #1439), pinned to
             // the logical input width, groups times the reconciled group size,
