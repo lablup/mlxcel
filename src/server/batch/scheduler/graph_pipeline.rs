@@ -51,7 +51,9 @@
 use mlxcel_core::engine::StepTokens;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use super::{BatchScheduler, DecodeLookahead, SequenceId, decode_tick};
+use super::{
+    BatchScheduler, DecodeLookahead, SequenceId, decode_tick, lookahead_teardown_positions,
+};
 
 /// How a [`DecodeLookahead`]'s tokens reach the host.
 #[derive(Debug)]
@@ -122,12 +124,37 @@ impl BatchScheduler {
             LookaheadRead::Lazy => mlxcel_core::try_eval(&la.tokens).map_err(|e| e.to_string()),
             LookaheadRead::Graph(StepTokens::Host(_)) => Ok(()),
             LookaheadRead::Graph(StepTokens::Pending(pending)) => {
+                decode_tick::injected_lookahead_read_failure()?;
                 match self.engine.decode_graphs_mut() {
                     Some(graphs) => graphs.wait(pending, 0).map(drop),
                     None => pending.wait(0).map(drop),
                 }
             }
         }
+    }
+
+    /// Unwind a stored lookahead that is dropped unread (an admission, a
+    /// preemption, a completion, a stale id set): trim its one speculative
+    /// append per row and return the rows whose rewind failed, like
+    /// [`Self::apply_lookahead_trim`].
+    ///
+    /// A pipelined replay still in flight is waited for first. Its tokens are
+    /// not needed, but its wait is the only place a CUDA failure of that
+    /// launch surfaces against the step that caused it: the wait disables
+    /// decode graphs and the failure is counted here, instead of the error
+    /// surfacing later in an unrelated evaluation (an admitted prompt's
+    /// prefill). The wait also completes the step before anything reads the
+    /// arrays it adopted, which carry no event. An eager or already-read step
+    /// is trimmed as before, without a wait.
+    pub(super) fn unwind_stored_lookahead(&mut self, la: DecodeLookahead) -> Vec<SequenceId> {
+        if matches!(la.read, LookaheadRead::Graph(StepTokens::Pending(_)))
+            && let Err(err) = self.quiesce_lookahead(&la)
+        {
+            let _ = self.record_eval_failure(&err);
+        }
+        let failed = self.apply_lookahead_trim(&la.ids, lookahead_teardown_positions(false));
+        drop(la);
+        failed
     }
 
     /// The `[B, 1]` input of the step after `la`, fed from `la`'s tokens on

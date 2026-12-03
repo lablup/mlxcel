@@ -602,9 +602,7 @@ impl BatchScheduler {
             Some(la) => {
                 // Stale id set or no longer eligible / safe: unwind the one
                 // in-flight append (I2) and decode synchronously.
-                let failed =
-                    self.apply_lookahead_trim(&la.ids, lookahead_teardown_positions(false));
-                drop(la);
+                let failed = self.unwind_stored_lookahead(la);
                 let live: Vec<SequenceId> = seq_ids
                     .iter()
                     .copied()

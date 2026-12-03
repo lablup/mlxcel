@@ -388,8 +388,7 @@ impl BatchScheduler {
             // Any other decode-graph step (#3668) runs synchronously.
             let live = match self.decode_lookahead.take() {
                 Some(la) => {
-                    let failed =
-                        self.apply_lookahead_trim(&la.ids, lookahead_teardown_positions(false));
+                    let failed = self.unwind_stored_lookahead(la);
                     Self::without_failed(seq_ids, &failed)
                 }
                 None => seq_ids.to_vec(),
@@ -424,9 +423,7 @@ impl BatchScheduler {
                 // Stale id set or no longer eligible/safe: no step n+1 prime was
                 // issued, so undo the one speculative KV position and fall back
                 // to a clean sync step.
-                let failed =
-                    self.apply_lookahead_trim(&la.ids, lookahead_teardown_positions(false));
-                drop(la);
+                let failed = self.unwind_stored_lookahead(la);
                 let live = Self::without_failed(seq_ids, &failed);
                 if live.is_empty() {
                     return;
@@ -635,9 +632,11 @@ impl BatchScheduler {
             // single generation stream, so the lazy slice the trim enqueues is
             // dependency-ordered after the append. The finishing path's eval
             // is defensive, not required for safety.
+            // A pipelined decode-graph replay still in flight is waited for
+            // first (`unwind_stored_lookahead`), so its failure is not lost.
             // A failed model-owned rewind already finished its sequence with
             // an error; `finalize_completed` releases it.
-            let _ = self.apply_lookahead_trim(&la.ids, lookahead_teardown_positions(false));
+            let _ = self.unwind_stored_lookahead(la);
         }
     }
 

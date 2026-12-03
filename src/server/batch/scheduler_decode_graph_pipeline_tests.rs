@@ -195,13 +195,27 @@ fn arms(capacity: usize) -> [(&'static str, Arm); 3] {
 /// Run `per_row` through every arm and require identical outcomes, no KV
 /// invariant violation, and pipelined replays in the pipelined arm.
 fn arms_agree(per_row: &[ServerGenerateOptions], cancel: Option<(usize, usize)>) {
+    arms_agree_with(
+        per_row,
+        cancel,
+        Arm::new(DecodeGraphMode::Replay, 4).filler_words,
+    );
+}
+
+/// [`arms_agree`] with `filler_words` of filler in the shortest prompt.
+fn arms_agree_with(
+    per_row: &[ServerGenerateOptions],
+    cancel: Option<(usize, usize)>,
+    filler_words: usize,
+) {
     let Some(path) = checkpoint() else {
         return;
     };
     // A power of two at least four, so three and five rows run padded.
     let capacity = per_row.len().next_power_of_two().max(4);
     let mut reference: Option<Vec<Finished>> = None;
-    for (name, arm) in arms(capacity) {
+    for (name, mut arm) in arms(capacity) {
+        arm.filler_words = filler_words;
         let run = run_rows(&path, &arm, per_row, cancel);
         eprintln!("{name}: {:?}", run.stats);
         for (row, done) in run.finished.iter().enumerate() {
@@ -292,4 +306,82 @@ fn eight_and_padded_rows_pipeline_what_they_evaluate() {
     arms_agree(&per_row, None);
     let per_row: Vec<_> = (0..5).map(|_| row_options(48)).collect();
     arms_agree(&per_row, None);
+}
+
+/// Prompts of about a thousand tokens whose rows stop on different steps
+/// past 1024 tokens: on Gemma 4 with paged sliding state the sliding
+/// windows have retired head blocks when a row's teardown unwinds two
+/// speculative appends, which must bring the window start back exactly
+/// (`MLXCEL_DECODE_GRAPHS_MODEL` selects the checkpoint).
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn rows_that_stop_after_the_window_slid_match_the_synchronous_path() {
+    let per_row: Vec<_> = [120, 150, 180].into_iter().map(row_options).collect();
+    arms_agree_with(&per_row, None, 900);
+}
+
+/// A stored lookahead whose pipelined replay is still in flight is waited
+/// for when it is torn down unread (an admission, a preemption, a
+/// completion), so a failure of that launch is counted against the step that
+/// caused it instead of surfacing in an unrelated evaluation later. The
+/// injected failure stands in for a CUDA error on the readback event.
+#[test]
+#[ignore = "needs a real checkpoint and the CUDA backend"]
+fn a_discarded_in_flight_replay_is_waited_for_and_its_failure_counted() {
+    let Some(path) = checkpoint() else {
+        return;
+    };
+    let arm = Arm::new(DecodeGraphMode::Replay, 4);
+    let mut sched = scheduler(&path, &arm);
+    let prompts = prompts(&sched.tokenizer, 2, arm.filler_words);
+    let _rxs: Vec<_> = prompts
+        .iter()
+        .map(|prompt| enqueue(&mut sched, prompt, options(64)))
+        .collect();
+    let mut in_flight = false;
+    for tick in 0..256 {
+        match sched.decide_action() {
+            BatchSchedulerAction::Prefill(id) => {
+                sched.discard_lookahead();
+                sched.execute_prefill(id);
+            }
+            BatchSchedulerAction::Decode(ids) => sched.execute_decode_step(&ids),
+            other => panic!("unexpected scheduler action {other:?} at tick {tick}"),
+        }
+        sched.finalize_completed();
+        in_flight = sched.decode_lookahead.as_ref().is_some_and(|la| {
+            matches!(
+                la.read,
+                super::super::graph_pipeline::LookaheadRead::Graph(
+                    mlxcel_core::engine::StepTokens::Pending(_)
+                )
+            )
+        });
+        if in_flight
+            && sched
+                .decode_graph_stats()
+                .is_some_and(|s| s.pipelined_replays > 4)
+        {
+            break;
+        }
+    }
+    assert!(in_flight, "a pipelined replay was left in flight");
+    assert_eq!(sched.consecutive_decode_eval_failures, 0);
+    let _failure =
+        super::super::decode_tick::inject_lookahead_read_failure("injected readback failure");
+    sched.discard_lookahead();
+    assert!(sched.decode_lookahead.is_none());
+    assert_eq!(
+        sched.consecutive_decode_eval_failures, 1,
+        "the discard waited for the in-flight replay and counted its failure"
+    );
+    // The speculative append was unwound: every row is back at the
+    // synchronous invariant.
+    let mut kv = KvCheck::default();
+    check_kv(&mut sched, 0, &mut kv);
+    assert!(
+        kv.checks > 0 && kv.violations.is_empty(),
+        "{:?}",
+        kv.violations
+    );
 }
