@@ -19,9 +19,10 @@
 //! its lazy MLX graph (see `mlxcel_core::step_graph` and
 //! `mlxcel_core::engine::decode_graphs`). The scheduler's part is small: it
 //! switches the feature on once the persistent step-input buffers exist,
-//! routes a graph-eligible tick to the synchronous step (a replayed step has
-//! no host work left for the lookahead pipeline to overlap), and publishes
-//! the counters. Every other backend never enables it.
+//! routes a graph-eligible tick either to the lookahead pipeline with the
+//! engine armed (pipelined replay, #3669, see `graph_pipeline`) or to the
+//! synchronous step, and publishes the counters. Every other backend never
+//! enables it.
 
 use mlxcel_core::cache::SequenceId;
 #[cfg(test)]
@@ -84,9 +85,12 @@ impl BatchScheduler {
         if !self.engine.graph_rows(seq_ids, bucket) {
             return Some("a row keeps KV outside the paged pool, or the bucket is over the cap");
         }
-        // A replayed step is synchronous. Where the lookahead pipeline can
-        // run a multi-row tick, the default mode leaves the tick to it.
+        // Without pipelined graphs (#3669) a replayed step is synchronous, so
+        // where the lookahead pipeline can run a multi-row tick the default
+        // mode leaves the tick to it. Pipelined, the tick replays on the
+        // pipeline (`run_decode_tick`).
         if self.decode_graph_mode.yields_to_lookahead()
+            && !self.pipelined_graphs()
             && seq_ids.len() > 1
             && self.lookahead_params(seq_ids).is_some()
             && self.lookahead_safe()
@@ -113,6 +117,8 @@ impl BatchScheduler {
                 stats.graphs as u64,
                 stats.held_bytes as u64,
             );
+            self.batch_observability
+                .record_decode_graph_pipelined_replays(stats.pipelined_replays);
         }
     }
 

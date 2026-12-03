@@ -224,6 +224,7 @@ pub struct BatchObservability {
     pub decode_graph_captures: AtomicU64,
     pub decode_graphs: AtomicU64,
     pub decode_graph_bytes: AtomicU64,
+    pub decode_graph_pipelined_replays: AtomicU64,
 
     // -- llama-server b10621 metric families (issue #1440) --
     /// Prompt tokens actually forwarded through prefill, excluding tokens
@@ -447,6 +448,7 @@ impl BatchObservability {
             decode_graph_captures: AtomicU64::new(0),
             decode_graphs: AtomicU64::new(0),
             decode_graph_bytes: AtomicU64::new(0),
+            decode_graph_pipelined_replays: AtomicU64::new(0),
             llama_prompt_tokens_processed: AtomicU64::new(0),
             llama_prompt_tokens_cached: AtomicU64::new(0),
             llama_prompt_us_total: AtomicU64::new(0),
@@ -626,6 +628,13 @@ impl BatchObservability {
             .store(captures, Ordering::Relaxed);
         self.decode_graphs.store(graphs, Ordering::Relaxed);
         self.decode_graph_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Publish how many of the replayed decode steps were launched before
+    /// the previous step's tokens were read (issue #3669).
+    pub fn record_decode_graph_pipelined_replays(&self, replays: u64) {
+        self.decode_graph_pipelined_replays
+            .store(replays, Ordering::Relaxed);
     }
 
     /// Record that a sequence has completed generation.
@@ -920,6 +929,9 @@ impl BatchObservability {
             decode_graph_captures: self.decode_graph_captures.load(Ordering::Relaxed),
             decode_graphs: self.decode_graphs.load(Ordering::Relaxed),
             decode_graph_bytes: self.decode_graph_bytes.load(Ordering::Relaxed),
+            decode_graph_pipelined_replays: self
+                .decode_graph_pipelined_replays
+                .load(Ordering::Relaxed),
             current_batch_size: self.current_batch_size.load(Ordering::Relaxed),
             current_queue_depth: self.current_queue_depth.load(Ordering::Relaxed),
             cache_pool_active: self.cache_pool_active.load(Ordering::Relaxed),
@@ -1074,6 +1086,7 @@ pub struct ObservabilitySnapshot {
     pub decode_graph_captures: u64,
     pub decode_graphs: u64,
     pub decode_graph_bytes: u64,
+    pub decode_graph_pipelined_replays: u64,
     pub current_batch_size: usize,
     pub current_queue_depth: usize,
     pub cache_pool_active: usize,

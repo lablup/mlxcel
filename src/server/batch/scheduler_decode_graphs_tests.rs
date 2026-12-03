@@ -148,6 +148,9 @@ struct Arm {
     filler_words: usize,
     /// Run without the lookahead pipeline (`MLXCEL_FORCE_SYNC`).
     force_sync: bool,
+    /// Pipelined decode graphs (#3669, `MLXCEL_DECODE_GRAPH_PIPELINE`);
+    /// `false` keeps every replay synchronous, as #3668 shipped it.
+    pipeline: bool,
 }
 
 impl Arm {
@@ -162,6 +165,7 @@ impl Arm {
             max_bucket: None,
             filler_words: 24,
             force_sync: false,
+            pipeline: true,
         }
     }
 }
@@ -193,6 +197,7 @@ fn scheduler(path: &std::path::Path, arm: &Arm) -> BatchScheduler {
     };
     sched.decode_graph_mode = arm.mode;
     sched.decode_graph_max_bucket = arm.max_bucket;
+    sched.decode_graph_pipeline = arm.pipeline;
     if arm.force_sync {
         sched.lookahead_force_sync = true;
     }
@@ -382,6 +387,21 @@ fn replay_matches_eager_with(
     assert_eq!(
         replay.replay_launches.0, replay.replay_launches.1,
         "a replayed step is one CUDA graph launch"
+    );
+    // The replay arm pipelines (#3669); the synchronous replay #3668 shipped
+    // must sample the same tokens.
+    assert!(
+        stats.pipelined_replays * 2 > stats.replays,
+        "most replays were pipelined ({stats:?})"
+    );
+    let mut sync_arm = arm(DecodeGraphMode::ReplayAlways);
+    sync_arm.pipeline = false;
+    let sync_replay = run_arm(&path, &sync_arm, rows, max_tokens, plain);
+    let sync_stats = sync_replay.stats.expect("decode graphs are on");
+    assert_eq!(sync_stats.pipelined_replays, 0, "{sync_stats:?}");
+    assert_eq!(
+        replay.tokens, sync_replay.tokens,
+        "pipelined and synchronous replay sample the same tokens"
     );
 
     let eager = run_arm(
@@ -716,41 +736,59 @@ fn pipeline_can_run(path: &std::path::Path) -> bool {
     }
 }
 
-/// The default mode leaves a multi-row tick to the lookahead pipeline where
-/// the pipeline can run it, and replays a single row. With the pipeline
-/// forced off every tick is a graph tick again.
+/// The default mode replays multi-row ticks on the lookahead pipeline
+/// (#3669): step n+1's graph is launched before step n's tokens are read, so
+/// nearly every replay is a pipelined one. With pipelined graphs off it is
+/// #3668's routing: a multi-row tick the pipeline can run stays eager, a
+/// single row replays synchronously, and with the pipeline forced off every
+/// tick is a synchronous graph tick again.
 #[test]
 #[ignore = "needs a real checkpoint and the CUDA backend"]
-fn the_default_mode_yields_multi_row_ticks_to_the_lookahead_pipeline() {
+fn the_default_mode_pipelines_multi_row_replays() {
     let Some(path) = checkpoint() else {
         return;
     };
     let four = run_arm(&path, &Arm::new(DecodeGraphMode::Replay, 4), 4, 96, &plain);
     let stats = four.stats.expect("decode graphs are on");
     eprintln!("default mode, four rows: {stats:?}");
+    assert!(
+        (stats.pipelined_replays as usize) * 10 > four.full_steps * 8,
+        "four rows replay on the pipeline ({stats:?}, {} steps)",
+        four.full_steps
+    );
+    assert!(stats.captures <= 4, "no capture churn ({stats:?})");
+    assert!(four.tokens.iter().all(|t| t.len() == 96));
+
+    let one = run_arm(&path, &Arm::new(DecodeGraphMode::Replay, 4), 1, 96, &plain);
+    let stats = one.stats.expect("decode graphs are on");
+    eprintln!("default mode, one row: {stats:?}");
+    assert!(
+        stats.pipelined_replays > 80,
+        "a single row replays on the pipeline ({stats:?})"
+    );
+
+    let mut unpipelined = Arm::new(DecodeGraphMode::Replay, 4);
+    unpipelined.pipeline = false;
+    let four = run_arm(&path, &unpipelined, 4, 96, &plain);
+    let stats = four.stats.expect("decode graphs are on");
+    eprintln!("pipelined graphs off, four rows: {stats:?}");
+    assert_eq!(stats.pipelined_replays, 0);
     if pipeline_can_run(&path) {
         assert!(
             (stats.replays as usize) * 10 < four.full_steps,
-            "four rows decode through the lookahead pipeline ({stats:?}, {} steps)",
+            "four rows decode through the eager lookahead pipeline ({stats:?}, {} steps)",
             four.full_steps
         );
     } else {
-        // A family whose caches cannot unwind a speculative append (Gemma 4's
-        // scheduler-owned sliding state) never runs the pipeline, so there
-        // is nothing to yield to and the default mode replays every tick.
-        eprintln!("{} cannot run the lookahead pipeline", path.display());
+        // A family the eager pipeline cannot unwind (Gemma 4's
+        // scheduler-owned state) has nothing to yield to.
+        eprintln!("{} cannot run the eager lookahead pipeline", path.display());
         assert!(
             (stats.replays as usize) * 10 > four.full_steps * 8,
             "without the pipeline four rows replay ({stats:?}, {} steps)",
             four.full_steps
         );
     }
-    assert!(four.tokens.iter().all(|t| t.len() == 96));
-
-    let one = run_arm(&path, &Arm::new(DecodeGraphMode::Replay, 4), 1, 96, &plain);
-    let stats = one.stats.expect("decode graphs are on");
-    eprintln!("default mode, one row: {stats:?}");
-    assert!(stats.replays > 80, "a single row replays ({stats:?})");
 
     let mut sync = Arm::new(DecodeGraphMode::Replay, 4);
     sync.force_sync = true;
@@ -760,7 +798,11 @@ fn the_default_mode_yields_multi_row_ticks_to_the_lookahead_pipeline() {
         stats.replays > 80,
         "without the pipeline four rows replay ({stats:?})"
     );
+    assert_eq!(stats.pipelined_replays, 0);
 }
+
+#[path = "scheduler_decode_graph_pipeline_tests.rs"]
+mod pipeline;
 
 #[test]
 #[ignore = "needs a real checkpoint and the CUDA backend"]
@@ -801,9 +843,10 @@ fn a_speculative_dispatch_keeps_the_tick_off_the_graphs() {
         }
     }
     assert_eq!(ids.len(), 2, "both requests decode together");
+    let decline = sched.decode_graph_decline(&ids);
     assert!(
-        sched.decode_graph_tick(&ids),
-        "a plain greedy tick is a graph tick"
+        decline.is_none(),
+        "a plain greedy tick is a graph tick (declined: {decline:?})"
     );
     sched.speculative_dispatch = crate::server::SpeculativeDispatch::Mtp {
         draft_model_path: PathBuf::from("unused"),

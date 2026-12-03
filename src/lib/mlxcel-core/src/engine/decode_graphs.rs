@@ -27,12 +27,15 @@
 
 use std::time::{Duration, Instant};
 
-use crate::cache::SequenceId;
-use crate::engine::{Engine, StepRow, StepRowHooks, fused_params};
+use crate::UniquePtr;
+use crate::cache::{DecodeLookaheadAppendScope, SequenceId};
+use crate::engine::{Engine, EngineError, StepBatch, StepRow, StepRowHooks, fused_params};
 use crate::ffi::MlxArray;
 use crate::generate::LanguageModel;
-use crate::sampling::FusedSampleParams;
-use crate::step_graph::{DecodeGraphMode, StepGraph, StepWalk, capture_error_is_fatal};
+use crate::sampling::{FusedSampleParams, TokenBiasMap, batched_fused_sample_tokens};
+use crate::step_graph::{
+    DecodeGraphMode, PendingTokens, StepGraph, StepWalk, capture_error_is_fatal,
+};
 use crate::step_inputs;
 
 /// Captured graphs kept per engine; the least recently launched is dropped
@@ -83,6 +86,30 @@ struct Entry {
     last_used: u64,
 }
 
+/// The sampled tokens of a decode-graph step run through
+/// [`DecodeGraphs::submit`].
+#[derive(Debug)]
+pub enum StepTokens {
+    /// The step was evaluated or captured, so it has run: its tokens, all
+    /// rows of the bucket.
+    Host(Vec<i32>),
+    /// A replayed step launched without waiting (issue #3669); read with
+    /// [`DecodeGraphs::wait`].
+    Pending(PendingTokens),
+}
+
+/// A pipelined decode-graph step submitted by
+/// [`Engine::submit_graph_padded`].
+pub struct GraphSubmit {
+    /// The step's `[bucket]` sampled tokens, the batch's rows first, then
+    /// the pad rows. Evaluated, or adopted from a launched graph: it holds
+    /// the values once the step has run, for consumers on the stream (a
+    /// device feed into the next step), and is never read on the host.
+    pub tokens: UniquePtr<MlxArray>,
+    /// How to read the tokens on the host.
+    pub read: StepTokens,
+}
+
 /// Counters of one engine's decode graphs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DecodeGraphStats {
@@ -99,6 +126,9 @@ pub struct DecodeGraphStats {
     pub parameter_mismatches: u64,
     /// `verify` mode: replays whose tokens differed from the evaluation.
     pub verify_mismatches: u64,
+    /// Replays launched before the previous step's tokens were read
+    /// (issue #3669); a subset of `replays`.
+    pub pipelined_replays: u64,
     /// Graphs dropped as least recently used.
     pub evictions: u64,
     /// Times decode graphs were suspended after a run of steps that matched
@@ -205,6 +235,12 @@ impl DecodeGraphs {
         self.armed = armed;
     }
 
+    /// Whether the caller armed the engine for a decode-graph step.
+    #[must_use]
+    pub fn armed(&self) -> bool {
+        self.armed
+    }
+
     /// Whether matching steps are answered by a captured graph.
     #[must_use]
     pub fn replaying(&self) -> bool {
@@ -257,8 +293,48 @@ impl DecodeGraphs {
         bucket: usize,
         notes: u64,
     ) -> Result<Vec<i32>, String> {
+        match self.run_step(tokens, bucket, notes, false)? {
+            StepTokens::Host(host) => Ok(host),
+            StepTokens::Pending(pending) => self.wait(&pending, bucket),
+        }
+    }
+
+    /// [`Self::run`] for a pipelined step (issue #3669): a replay is
+    /// launched with its readback queued behind it and returns
+    /// [`StepTokens::Pending`] at once, so the caller can read the previous
+    /// step's tokens while this one runs. The arrays of the step are adopted
+    /// right away; they hold this step's values only once its kernels have
+    /// run, which every later consumer on the stream waits for, and must not
+    /// be read on the host. A step that is evaluated or captured has run when
+    /// this returns. `verify` mode never pipelines.
+    pub fn submit(
+        &mut self,
+        tokens: &MlxArray,
+        bucket: usize,
+        notes: u64,
+    ) -> Result<StepTokens, String> {
+        let pipelined = self.mode.pipelines();
+        self.run_step(tokens, bucket, notes, pipelined)
+    }
+
+    /// The first `rows` tokens of a step [`Self::submit`] left pending. A
+    /// CUDA error disables replay for this engine, like a failed
+    /// synchronous readback.
+    pub fn wait(&mut self, pending: &PendingTokens, rows: usize) -> Result<Vec<i32>, String> {
+        pending.wait(rows).inspect_err(|err| {
+            self.disable(&format!("a pipelined decode graph failed: {err}"));
+        })
+    }
+
+    fn run_step(
+        &mut self,
+        tokens: &MlxArray,
+        bucket: usize,
+        notes: u64,
+        pipelined: bool,
+    ) -> Result<StepTokens, String> {
         if !self.replaying() {
-            return evaluate(tokens);
+            return evaluate(tokens).map(StepTokens::Host);
         }
         let walk = StepWalk::of(tokens)?;
         let key = StepKey {
@@ -272,10 +348,15 @@ impl DecodeGraphs {
         self.clock += 1;
 
         if let Some(index) = self.entries.iter().position(|e| e.key == key) {
-            return self.replay(index, tokens, walk);
+            if pipelined {
+                return self.replay_pipelined(index, tokens, walk);
+            }
+            return self.replay(index, tokens, walk).map(StepTokens::Host);
         }
         if self.seen.contains(&key) {
-            return self.capture(key, tokens, walk, bucket);
+            return self
+                .capture(key, tokens, walk, bucket)
+                .map(StepTokens::Host);
         }
         if self.seen.len() == MAX_SEEN {
             self.seen.remove(0);
@@ -287,7 +368,46 @@ impl DecodeGraphs {
         // The walk references the step's inputs; an evaluation must run
         // without it, or MLX could not donate a pool slab to a write.
         drop(walk);
-        evaluate(tokens)
+        evaluate(tokens).map(StepTokens::Host)
+    }
+
+    /// [`Self::replay`] without the wait: launch, queue the readback, adopt.
+    fn replay_pipelined(
+        &mut self,
+        index: usize,
+        tokens: &MlxArray,
+        walk: StepWalk,
+    ) -> Result<StepTokens, String> {
+        if let Err(primitive) = self.entries[index].graph.matches(&walk) {
+            if self.stats.parameter_mismatches == 0 {
+                tracing::info!(
+                    primitive,
+                    "a decode step matched a captured graph's structure but not its primitive \
+                     parameters; such steps are evaluated (logged once)"
+                );
+            }
+            self.stats.parameter_mismatches += 1;
+            self.note_unmatched();
+            drop(walk);
+            return evaluate(tokens).map(StepTokens::Host);
+        }
+        self.entries[index].last_used = self.clock;
+        let graph = &self.entries[index].graph;
+        let pending = match graph.launch_async() {
+            Ok(pending) => pending,
+            Err(err) => {
+                self.disable(&format!("a captured decode graph failed: {err}"));
+                return Err(err);
+            }
+        };
+        // Adopting before the kernels ran is sound for every consumer on the
+        // stream; the host reads the tokens from `pending` only.
+        graph.adopt(&walk)?;
+        step_inputs::mark_active_consumed();
+        self.stats.replays += 1;
+        self.stats.pipelined_replays += 1;
+        self.miss_streak = 0;
+        Ok(StepTokens::Pending(pending))
     }
 
     fn replay(
@@ -622,6 +742,60 @@ impl<M: LanguageModel> Engine<M> {
                 !caches.is_empty() && caches.iter().all(|cache| cache.is_paged_backed())
             }),
         })
+    }
+
+    /// The submit half of a pipelined decode-graph step (issue #3669): what
+    /// [`Engine::submit_padded`] does for the lookahead pipeline, built in
+    /// the replayable structure and run through [`DecodeGraphs::submit`], so
+    /// a step that matches a captured graph is launched without waiting.
+    ///
+    /// `Ok(None)` when the step is not a decode-graph step (the engine is not
+    /// armed, the draw is not greedy, or a row keeps KV outside the pool);
+    /// nothing was built and the caller submits it the ordinary way. On
+    /// `Ok(Some)` the forward appended one speculative KV position per row,
+    /// like [`Engine::submit_padded`], and the caller collects with
+    /// [`Engine::finish_rows`] or unwinds with [`Engine::unwind_appends`].
+    /// [`EngineError::Eval`] means the step failed after the appends (a
+    /// failed evaluation, launch or capture), which the caller unwinds too.
+    ///
+    /// Used by: `BatchScheduler::prime_lookahead_with_input`
+    pub fn submit_graph_padded(
+        &mut self,
+        batch: &StepBatch<'_>,
+        params: &FusedSampleParams,
+        biases: &[&TokenBiasMap],
+        pad_ids: &[SequenceId],
+    ) -> Result<Option<GraphSubmit>, EngineError> {
+        if !self.decode_graphs.as_ref().is_some_and(|g| g.armed) || !greedy_draw(params) {
+            return Ok(None);
+        }
+        let mut all = Vec::with_capacity(batch.seq_ids.len() + pad_ids.len());
+        all.extend_from_slice(batch.seq_ids);
+        all.extend_from_slice(pad_ids);
+        if !self.graph_rows(&all, all.len()) {
+            return Ok(None);
+        }
+        let bucket = all.len();
+        let scope = crate::step_graph::StructureScope::enter();
+        step_inputs::pin_active_layout();
+        let logits = {
+            let _speculative = DecodeLookaheadAppendScope::enter();
+            self.forward_padded_all(batch, pad_ids)?
+        };
+        note_params(params);
+        let unbiased = TokenBiasMap::default();
+        let mut biases = biases.to_vec();
+        biases.resize(bucket, &unbiased);
+        let tokens = batched_fused_sample_tokens(&logits, params, &biases);
+        drop(biases);
+        let notes = scope.notes();
+        let read = match self.decode_graphs.as_mut() {
+            Some(graphs) => graphs.submit(&tokens, bucket, notes),
+            None => Err("decode graphs are not enabled".to_string()),
+        };
+        drop(scope);
+        let read = read.map_err(EngineError::Eval)?;
+        Ok(Some(GraphSubmit { tokens, read }))
     }
 
     /// The shared fused parameters when this step runs as a decode-graph

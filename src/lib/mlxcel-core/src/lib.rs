@@ -2108,6 +2108,15 @@ mod ffi {
             reserve_elems: usize,
         ) -> Result<UniquePtr<MlxArray>>;
 
+        /// [`step_inputs_stage_i32`] whose bytes are copied on the device
+        /// from the leading elements of `src` (lablup/mlxcel#3669). Null
+        /// when nothing was staged.
+        fn step_inputs_stage_i32_from_device(
+            s: &MlxStepInputs,
+            src: &MlxArray,
+            shape: &[i32],
+        ) -> Result<UniquePtr<MlxArray>>;
+
         /// [`step_inputs_stage_i32`] for float32 values, head region.
         fn step_inputs_stage_f32(
             s: &MlxStepInputs,
@@ -2175,6 +2184,17 @@ mod ffi {
 
         /// Copy the output of the last launch into `out` and wait for it.
         fn step_graph_read(graph: &MlxStepGraph, out: &mut [u8]) -> Result<()>;
+
+        /// An asynchronous readback of a launched graph (lablup/mlxcel#3669).
+        type MlxStepGraphRead;
+
+        /// Launch the captured graph and queue a copy of its output into a
+        /// pinned slot behind it, without waiting.
+        fn step_graph_launch_async(graph: &MlxStepGraph) -> Result<UniquePtr<MlxStepGraphRead>>;
+
+        /// Wait for that copy and move the leading `out.len()` bytes into
+        /// `out`. Throws when a later launch reused the slot.
+        fn step_graph_read_wait(read: &MlxStepGraphRead, out: &mut [u8]) -> Result<()>;
 
         /// Give the walked step's lazy arrays the captured step's buffers.
         fn step_graph_adopt(graph: &MlxStepGraph, walk: &MlxStepWalk) -> Result<()>;

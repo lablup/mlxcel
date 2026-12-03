@@ -55,7 +55,7 @@ mod speculative;
 mod speculative_plain;
 mod verify_round;
 
-pub use decode_graphs::{DecodeGraphStats, DecodeGraphs};
+pub use decode_graphs::{DecodeGraphStats, DecodeGraphs, GraphSubmit, StepTokens};
 pub use direct::{BareHooks, DirectEngine, DirectEngineError, DirectRequest, DirectRun};
 pub use lookahead::{FORCE_SYNC_ENV, force_sync_requested, lookahead_feedback_input};
 pub use prefill::{PrefillOutcome, PrefillStep, piece_input, trim_padded_prefill};
