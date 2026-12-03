@@ -5617,20 +5617,27 @@ fn nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width() {
 
 /// The CUDA overlay routes a 16-bit vector times a transposed weight to
 /// `gemv_direct` when K splits into 96, 128 or 256 threads with two to eight
-/// 16-byte slices each (K = 5376, 8192, 16384 here), with one or two output
-/// rows per CTA depending on the row count, and to `gemv_single` otherwise
-/// (K = 2688). On compute capability 10.x, K = 8192 and 16384 with two rows
-/// per CTA (512 rows) take `gemv_direct32`, which loads 32-byte slices. Every arm must agree with an f32 reference to bf16 rounding;
-/// a CTA writing the wrong row or skipping a slice misses by the size of the
-/// output itself.
+/// 16-byte slices each (K = 5376, 8192, 16384, 4096, 14336 here), with one or
+/// two output rows per CTA depending on the row count, and to `gemv_single`
+/// otherwise (K = 2688). On compute capability 10.x the same K values take
+/// one row per CTA with three or four slices per thread (224, 256, 512, 128
+/// and 448 threads), summed with sm_100's mixed-precision FMA, and
+/// `gemv_direct32` stays reachable with `MLXCEL_GEMV_ROW_CTA=0`. Every arm,
+/// in bf16 and f16, must agree with an f32 reference to 16-bit rounding; a
+/// CTA writing the wrong row, skipping a slice or pairing the wrong halves
+/// of a 32-bit word misses by the size of the output itself.
 #[test]
 fn bf16_vector_matmul_matches_f32_reference_across_gemv_layouts() {
     random_seed(3650);
     let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
-    for k in [5376, 8192, 16384, 2688] {
+    for (k, dt) in [5376, 8192, 16384, 2688, 4096, 14336]
+        .into_iter()
+        .map(|k| (k, dtype::BFLOAT16))
+        .chain([(5376, dtype::FLOAT16), (8192, dtype::FLOAT16)])
+    {
         for rows in [512, 301] {
-            let w = astype(&normal(&[rows, k]), dtype::BFLOAT16);
-            let x = astype(&normal(&[1, k]), dtype::BFLOAT16);
+            let w = astype(&normal(&[rows, k]), dt);
+            let x = astype(&normal(&[1, k]), dt);
             let out = matmul(&x, &transpose(&w));
             let reference = matmul(
                 &astype(&x, dtype::FLOAT32),

@@ -735,6 +735,32 @@ Greedy output and the logit trace are identical (0 of 192 positions differ, 0 of
 
 Split-K on top of the 8-wide tile (CUTLASS stream-K in deterministic split-K mode, 2 to 4 splits) was tried once more, since FlashInfer's split-K kernel is the fastest row in the table: the GEMM runs on 84 CTAs and still takes 15.9 us, the workspace-clearing kernel adds its node, and decode falls to 120.2, 119.0 and 118.9 tok/s. FlashInfer's split-K reduces through distributed shared memory inside a cluster, with no workspace or second kernel; CUTLASS's stream-K scheduler is not that kernel. Apple Silicon and ROCm have no counterpart (the tcgen05 block-scaled MMA is sm_100).
 
+## Step 35: one row per CTA and sm_100's mixed-precision FMA in the bf16 GEMV (default on sm_100)
+
+FlashInfer's direct bf16 GEMM, timed in the same cold-L2 graph benchmark, runs 4 to 7% ahead of mlxcel's port of it at every attention shape (5376 x 8192 in 13.67 against 14.4 us, 8192 x 5376 in 13.68 against 14.45, 4096 x 5376 in 7.62 against 8.17, 5376 x 16384 in 25.23 against 26.4), and at the same layout (256 threads, four slices, one row) mlxcel's kernel takes 16.1 us to its 13.7. The cache hint is not it (`ld.global.cs`, `.nc.L1::no_allocate`, `.lu` and `__ldg` all within 0.3 us). Its SASS is: the products are `FHFMA.BF16`, sm_100's mixed-precision FMA (PTX `fma.rn.f32.bf16`), one instruction per product, where converting both bf16 operands and an FFMA take about three (mlxcel's kernel compiled to 357 SHF, 284 PRMT and 217 IMAD around 328 FFMA). The product of two 16-bit floats is exact in fp32 and the add rounds once, so the result is bit for bit the converted FFMA's.
+
+`dot8` now uses `fma.rn.f32.bf16` (and `.f16`) on sm_100, which changes no output of the existing layouts. With the products cheap, the layout that wins also changes: one output row per CTA with three or four 16-byte slices per thread (`pick_row_layout`), against the two-row layouts and `gemv_direct32`, all with the FMA:
+
+| Shape (rows x K), cold L2 | two rows per CTA (Step 18/30) | one row, 3 or 4 slices |
+|---|---|---|
+| 8192 x 5376 (q) | 14.32 us (96 x 7) | 13.41 us (224 x 3) |
+| 4096 x 5376 (k, v) | 8.11 us | 7.41 us |
+| 2048 x 5376 (full-layer k) | 5.53 us | 4.48 us |
+| 16384 x 5376 (full-layer q) | 26.83 us | 25.10 us |
+| 5376 x 8192 (o) | 14.21 us (`gemv_direct32`) | 13.48 us (256 x 4) |
+| 5376 x 16384 (full-layer o) | 25.96 us (`gemv_direct32`) | 25.32 us (512 x 4) |
+| 4096 x 4096, 14336 x 4096, 4096 x 14336, 8192 x 2048 | 6.57, 18.20, 19.32, 6.38 us | 6.00, 17.44, 17.72, 6.07 us |
+
+Without the FMA the one-row layout is the slower one (16.1 against 15.8 us at 5376 x 8192), so it is used only on compute capability 10 and later; `MLXCEL_GEMV_ROW_CTA=0` restores the previous layouts.
+
+| Decode, pp512/tg256 | `MLXCEL_GEMV_ROW_CTA=0` | default |
+|---|---|---|
+| W16 | 105.15, 105.31 | 106.16, 106.12 |
+| W4A4 | 125.71, 125.31 | 125.63, 126.72 |
+| MTP with the bf16 assistant drafter (`MLXCEL_MTP_ALLOW_INEXACT=1`, 240 tokens) | 83.21, 82.20 | 84.66, 84.16 |
+
+The model gains less than the table: q, k and v run concurrently and share the bandwidth (Step 33), so only o_proj's 0.7 to 1 us is on the critical path. The summation order changes with the slice split: on the W16 path the logit trace disagrees at 2 of 125 decided positions (1.6%, five of nine disagreements at rank 2), the size Step 30 accepted for 32-byte loads; on the W4A4 path, whose activation quantization amplifies the difference and whose README trace is already at a perplexity near 4e5, 20 of 131. Greedy text changes wording after the first paragraph. Llama 3.2 3B and Qwen3 0.6B (4-bit) produce the same greedy text with and without it, and MTP acceptance with the drafter is unchanged (79 of 123). `bf16_vector_matmul_matches_f32_reference_across_gemv_layouts` now covers K = 4096 and 14336 and f16, and fails when the f16 FMA pairs the wrong halves. Apple Silicon and ROCm have no counterpart; the instruction is sm_100's.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -778,6 +804,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Row-wide bf16 GEMV (one 16-byte slice per thread, 4 rows per CTA) | faster alone, no decode change (q/k/v already concurrent), Step 33; parked |
 | 8-wide activation tile for W4A4 decode GEMMs (FlashInfer's M = 1 tactic) | +2%, down 17.6 to 15.9 us, bit-identical, Step 34; default under W4A4 |
 | Split-K on the 8-wide tile (CUTLASS stream-K) | 120.2 against 125.5 tok/s, Step 34 (fourth split-K attempt; only a cluster DSMEM reduction like FlashInfer's is left untried) |
+| bf16 GEMV with `fma.rn.f32.bf16` and one row per CTA (FlashInfer direct GEMM's SASS) | W16 +0.9%, o_proj 14.4 to 13.5 us; trace 2/125 decided, Step 35; default on sm_100 |
 | Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |

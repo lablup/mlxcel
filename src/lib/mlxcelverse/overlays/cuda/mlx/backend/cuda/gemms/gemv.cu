@@ -209,8 +209,46 @@ __device__ __forceinline__ uint4 load_stream(const void* p) {
   return r;
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+// sm_100's mixed-precision FMA (FHFMA): a 16-bit pair times a 16-bit pair into
+// an fp32 accumulator, one instruction per product where converting both
+// operands and an FFMA take about three. The product of two 16-bit floats is
+// exact in fp32 and the add rounds once, so the result is bit for bit the
+// converted FFMA's. FlashInfer's direct GEMM compiles to the same instruction.
+template <typename T>
+__device__ __forceinline__ float fma_pair(uint32_t a, uint32_t b, float c) {
+  float d;
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    asm("{ .reg .b16 a0, a1, b0, b1; .reg .f32 t;\n\t"
+        "mov.b32 {a0, a1}, %1;\n\t"
+        "mov.b32 {b0, b1}, %2;\n\t"
+        "fma.rn.f32.bf16 t, a0, b0, %3;\n\t"
+        "fma.rn.f32.bf16 %0, a1, b1, t; }"
+        : "=f"(d)
+        : "r"(a), "r"(b), "f"(c));
+  } else {
+    asm("{ .reg .b16 a0, a1, b0, b1; .reg .f32 t;\n\t"
+        "mov.b32 {a0, a1}, %1;\n\t"
+        "mov.b32 {b0, b1}, %2;\n\t"
+        "fma.rn.f32.f16 t, a0, b0, %3;\n\t"
+        "fma.rn.f32.f16 %0, a1, b1, t; }"
+        : "=f"(d)
+        : "r"(a), "r"(b), "f"(c));
+  }
+  return d;
+}
+#endif
+
 template <typename T>
 __device__ __forceinline__ float dot8(const uint4& a, const uint4& b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  float s = 0.0f;
+  s = fma_pair<T>(a.x, b.x, s);
+  s = fma_pair<T>(a.y, b.y, s);
+  s = fma_pair<T>(a.z, b.z, s);
+  s = fma_pair<T>(a.w, b.w, s);
+  return s;
+#else
   const T* x = reinterpret_cast<const T*>(&a);
   const T* y = reinterpret_cast<const T*>(&b);
   float s = 0.0f;
@@ -219,6 +257,7 @@ __device__ __forceinline__ float dot8(const uint4& a, const uint4& b) {
     s += static_cast<float>(x[i]) * static_cast<float>(y[i]);
   }
   return s;
+#endif
 }
 
 template <typename T, int bs, int kt, int opb>
@@ -395,6 +434,71 @@ bool dispatch_kt(int kt, F&& f) {
   }
 }
 
+// One row per CTA with three or four 16-byte slices per thread, for sm_100
+// where dot8 is one FHFMA per product. Returns {threads, slices} with the
+// threads a multiple of 32 from 64 to 512, preferring four slices, or {0, 0}.
+// Measured on a B200 with a cold L2 against the two-row layouts below:
+// 8192 x 5376 in 13.4 against 14.5 us, 4096 x 5376 in 7.4 against 8.2,
+// 2048 x 5376 in 4.5 against 5.8, 16384 x 5376 in 25.1 against 27.2,
+// 5376 x 8192 in 13.5 against 14.4 (gemv_direct32), 5376 x 16384 in 25.3
+// against 26.4, 4096 x 4096 in 6.0 against 6.8, 4096 x 14336 in 17.7
+// against 19.8. Without FHFMA the same layout is slower than the two-row
+// ones, so it is not used before sm_100.
+struct RowLayout {
+  int bs;
+  int kt;
+};
+inline RowLayout pick_row_layout(int K) {
+  if (K % 8 != 0) {
+    return {0, 0};
+  }
+  const int slices = K / 8;
+  for (int kt : {4, 3}) {
+    if (slices % kt == 0) {
+      const int bs = slices / kt;
+      if (bs % 32 == 0 && bs >= 64 && bs <= 512 &&
+          (bs <= 256 || bs % 64 == 0)) {
+        return {bs, kt};
+      }
+    }
+  }
+  return {0, 0};
+}
+
+inline bool row_layout_enabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("MLXCEL_GEMV_ROW_CTA");
+    return !(e && e[0] == '0' && e[1] == '\0');
+  }();
+  return on;
+}
+
+template <typename F>
+bool dispatch_row_layout(RowLayout l, F&& f) {
+  auto go = [&](auto bs_c) {
+    if (l.kt == 4) {
+      f(bs_c, std::integral_constant<int, 4>{});
+    } else {
+      f(bs_c, std::integral_constant<int, 3>{});
+    }
+    return true;
+  };
+  switch (l.bs) {
+    case 64: return go(std::integral_constant<int, 64>{});
+    case 96: return go(std::integral_constant<int, 96>{});
+    case 128: return go(std::integral_constant<int, 128>{});
+    case 160: return go(std::integral_constant<int, 160>{});
+    case 192: return go(std::integral_constant<int, 192>{});
+    case 224: return go(std::integral_constant<int, 224>{});
+    case 256: return go(std::integral_constant<int, 256>{});
+    case 320: return go(std::integral_constant<int, 320>{});
+    case 384: return go(std::integral_constant<int, 384>{});
+    case 448: return go(std::integral_constant<int, 448>{});
+    case 512: return go(std::integral_constant<int, 512>{});
+    default: return false;
+  }
+}
+
 inline bool enabled() {
   static const bool on = [] {
     const char* e = std::getenv("MLXCEL_GEMV_DIRECT");
@@ -463,6 +567,27 @@ void gemv(
     if constexpr (
         std::is_same_v<DataType, __nv_bfloat16> ||
         std::is_same_v<DataType, __half>) {
+      // sm_100: one row per CTA (pick_row_layout).
+      const auto row_layout = mlxcel_gemv::pick_row_layout(cols);
+      if (batch_count == 1 && row_layout.bs != 0 && mlxcel_gemv::enabled() &&
+          mlxcel_gemv::row_layout_enabled() &&
+          encoder.device().compute_capability_major() >= 10 &&
+          is_aligned<16>(mat) && is_aligned<16>(vec)) {
+        if (mlxcel_gemv::dispatch_row_layout(row_layout, [&](auto bs_c, auto kt_c) {
+              constexpr int BS = decltype(bs_c)::value;
+              constexpr int KT = decltype(kt_c)::value;
+              encoder.add_kernel_node(
+                  mlxcel_gemv::gemv_direct<DataType, BS, KT, 1>,
+                  dim3(rows),
+                  dim3(BS),
+                  mat,
+                  vec,
+                  gpu_ptr<DataType>(out),
+                  rows);
+            })) {
+          return;
+        }
+      }
       const int bs = mlxcel_gemv::pick_threads(cols);
       if (batch_count == 1 && bs != 0 && mlxcel_gemv::enabled() &&
           is_aligned<8>(mat) && is_aligned<8>(vec)) {

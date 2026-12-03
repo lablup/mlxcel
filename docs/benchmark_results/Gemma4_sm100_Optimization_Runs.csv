@@ -388,3 +388,13 @@ s34-08,2026-12-04,34-narrow,nsys,8-wide down GEMM,test-fast,on,node trace,kernel
 s34-09,2026-12-04,34-narrow,logit trace,8-wide vs 64-wide,test-fast,on,README 192,decided disagreement,0,of 131,bit-identical
 s34-10,2026-12-04,34-splitk,model,8-wide + stream-K split 2,test-fast,on,pp512/tg256 warmup200,decode,120.21,tok/s,3 splits 119.02; 4 splits 118.93; GEMM 15.9 us on 84 CTAs
 s34-11,2026-12-04,34-narrow,model,W16 default,test-fast,on,pp512/tg256 warmup200,decode,104.03,tok/s,unaffected
+s35-01,2026-12-04,35-fhfma,microbench,FlashInfer direct 5376x8192,python cute-dsl,graph 60,cold weights,kernel,13.67,us,mlxcel same layout 16.07
+s35-02,2026-12-04,35-fhfma,microbench,mlxcel bs256 kt4 opb1 with fma.rn.f32.bf16,nvcc -O3,graph 60,cold weights,5376x8192,13.39,us,without 16.07
+s35-03,2026-12-04,35-fhfma,microbench,one-row layout 8192x5376,nvcc -O3,graph 60,cold weights,kernel,13.41,us,two-row 14.32
+s35-04,2026-12-04,35-fhfma,model,W16 default,test-fast,on,pp512/tg256 warmup200,decode,106.16,tok/s,second run 106.12
+s35-05,2026-12-04,35-fhfma,model,W16 MLXCEL_GEMV_ROW_CTA=0,test-fast,on,pp512/tg256 warmup200,decode,105.15,tok/s,second run 105.31
+s35-06,2026-12-04,35-fhfma,model,W4A4 default,test-fast,on,pp512/tg256 warmup200,decode,125.63,tok/s,second run 126.72
+s35-07,2026-12-04,35-fhfma,model,W4A4 MLXCEL_GEMV_ROW_CTA=0,test-fast,on,pp512/tg256 warmup200,decode,125.71,tok/s,second run 125.31
+s35-08,2026-12-04,35-fhfma,logit trace,W16 row layout vs not,test-fast,on,README 192,decided disagreement,2,of 125,rank 2 five of nine
+s35-09,2026-12-04,35-fhfma,logit trace,W4A4 row layout vs not,test-fast,on,README 192,decided disagreement,20,of 131,W4A4 trace ppl near 4e5
+s35-10,2026-12-04,35-fhfma,model,MTP bf16 drafter default,test-fast,on,240 tokens,decode,84.66,tok/s,second 84.16; off 83.21 82.20
