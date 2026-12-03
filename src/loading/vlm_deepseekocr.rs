@@ -143,8 +143,9 @@ fn deepseekocr_language_args(
 }
 
 /// The CLIP encoder configuration [`load_deepseekocr_vlm`] builds: the
-/// DeepSeek-OCR encoder layers normalize at eps 1e-6 (mlx-vlm
-/// `deepseekocr/config.py` `VisionConfig.layer_norm_eps`).
+/// DeepSeek-OCR encoder layers normalize at eps 1e-5 (mlx-vlm
+/// `deepseekocr/config.py` `VisionConfig.layer_norm_eps` since c6a0d788, and
+/// the checkpoint's own `deepencoder.py`), which is the [`ClipConfig`] default.
 fn deepseekocr_clip_config() -> ClipConfig {
     ClipConfig::default()
 }
@@ -153,7 +154,9 @@ fn deepseekocr_clip_config() -> ClipConfig {
 /// released Unlimited-OCR encoder layers normalize at the PyTorch default eps
 /// 1e-5 (mlx-vlm `unlimited_ocr/config.py`, #3235). Neither
 /// `baidu/Unlimited-OCR` nor `mlx-community/Unlimited-OCR-4bit` declares
-/// `vision_config.layer_norm_eps`, so it is hardcoded as upstream does.
+/// `vision_config.layer_norm_eps`, so it is hardcoded as upstream does. It now
+/// equals [`deepseekocr_clip_config`]; it stays explicit because each follows
+/// its own upstream `config.py`.
 fn unlimited_ocr_clip_config() -> ClipConfig {
     ClipConfig {
         layer_norm_eps: 1e-5,

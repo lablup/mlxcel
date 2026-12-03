@@ -25,6 +25,7 @@ use super::{
     deepseekocr_clip_config, deepseekocr_language_args, unlimited_ocr_clip_config,
     unlimited_ocr_sliding_window,
 };
+use crate::vision::encoders::deepseekocr_clip::ClipConfig;
 use serde_json::{Value, json};
 
 /// The `family` labels the three loaders in this module pass to
@@ -246,7 +247,7 @@ fn unlimited_ocr_window_falls_back_and_clamps() {
 fn unlimited_ocr_clip_uses_layer_norm_eps_1e5() {
     let config = unlimited_ocr_clip_config();
     assert_eq!(config.layer_norm_eps, 1e-5);
-    // Only the eps differs from the DeepSeek-OCR encoder.
+    // The geometry is the DeepSeek-OCR encoder's.
     let base = deepseekocr_clip_config();
     assert_eq!(config.hidden_size, base.hidden_size);
     assert_eq!(config.num_heads, base.num_heads);
@@ -254,11 +255,16 @@ fn unlimited_ocr_clip_uses_layer_norm_eps_1e5() {
     assert_eq!(config.pos_grid, base.pos_grid);
 }
 
-/// DeepSeek-OCR keeps its CLIP encoder layers at eps 1e-6 (mlx-vlm
-/// `deepseekocr/config.py`).
+/// DeepSeek-OCR's CLIP encoder layers normalize at eps 1e-5: the checkpoint's
+/// `deepencoder.py` sets `layernorm_epsilon = 1e-5`, mlx-vlm's
+/// `deepseekocr/config.py` defaults to it since c6a0d788
+/// (`test_deepseek_ocr_clip_norm_default`), and `config.json` declares none.
+/// The `ClipConfig` default carries the same value, so the encoder parity test
+/// that builds from it runs what the loader runs.
 #[test]
-fn deepseekocr_clip_keeps_layer_norm_eps_1e6() {
-    assert_eq!(deepseekocr_clip_config().layer_norm_eps, 1e-6);
+fn deepseekocr_clip_uses_layer_norm_eps_1e5() {
+    assert_eq!(deepseekocr_clip_config().layer_norm_eps, 1e-5);
+    assert_eq!(ClipConfig::default().layer_norm_eps, 1e-5);
 }
 
 #[test]
