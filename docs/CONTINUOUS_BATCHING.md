@@ -33,7 +33,8 @@ the speculative burst generators stay in the scheduler. Relevant flags:
 | `--max-batch-prefill-tokens N` | (derived) | Padded-token budget bounding one batched prefill's transient memory. Unset derives `2 * max_batch_prefill * min(prefill_chunk_size, 512)`; `0` disables the cap. |
 | `--max-queue-depth N` | 32 | Maximum queued (not yet admitted) requests. |
 | `--prefill-chunk-size N` | 2048 alone; 512 with live decode | Token chunk size for both scheduler states when explicitly set. `--batch-size` / `LLAMA_ARG_BATCH` and `MLXCEL_PREFILL_CHUNK` are equivalent overrides. Without one, the scheduler chooses per tick to preserve single-stream TTFT while bounding admission's effect on active decode latency (#2228). |
-| `--prefill-grant-interval N` | 16 | Decode ticks a parked chunked prefill yields before it is granted one; bounds an admitted long prompt's time to first token. `0` disables the grant (unbounded wait). |
+| `--prefill-grant-interval N` | 16 | Decode ticks a parked chunked prefill yields before it is granted one; bounds an admitted long prompt's time to first token. `0` disables the grant (unbounded wait). Ignored while `--max-num-batched-tokens` is set. |
+| `--max-num-batched-tokens N` | unset | Per-step token budget (vLLM's `max_num_batched_tokens`, env `MLXCEL_MAX_NUM_BATCHED_TOKENS`). Each step decodes every running row and spends the rest of `N` on chunked prefill and admission in the same tick. Unset keeps the tick alternation. See below. |
 | `--kv-admission-watermark F` | 0.01 | Fraction of the paged KV block budget (`0.0` to `0.5`) a prefill admission keeps free while rows are decoding, so they can grow without being preempted. `0` disables it. See below. |
 | `--enable-preemption` | off | Allow evicting a lower-priority sequence to admit a waiting one. |
 | `--no-batch` | off | Disable batching and serve sequentially (the legacy single worker). |
@@ -431,6 +432,30 @@ operator knob. `scripts/bench_mixed_step_admission.py` drives the scenario and
 attributes each run through `mlxcel_batch_mixed_steps_total` (the #908
 prototype) and `mlxcel_batch_prefill_grants_total` (the #1011 grant);
 `scripts/bench/starvation_probe.sh` samples the same counters over time.
+
+### A per-step token budget (`--max-num-batched-tokens`)
+
+`--max-num-batched-tokens N` (env `MLXCEL_MAX_NUM_BATCHED_TOKENS`, issue #3670, [ADR 0014](adr/0014-token-budget-scheduling.md)) replaces the alternation above with a step planned against a token budget, the way vLLM and SGLang schedule:
+
+- Every decoding row is scheduled each step and costs one token. Decode never waits for a prefill to finish across ticks.
+- The remaining `N - decoding rows` tokens go first to the parked chunked prefill, then to queued prompts in arrival order (priority lane first), each taking `min(remaining prompt, remaining budget, --prefill-chunk-size)` tokens, for at most `--max-batch-prefill` prompts per step and while a batch slot is free. A queued prompt is admitted in the same tick even while another prompt is parked, which the alternation never allows.
+- The first prompt the step cannot finish ends the plan, so at most one prompt is mid-prefill at a time and arrival order holds. A prompt longer than `N` is chunked over several steps; a prompt that cannot be split (pre-merged VLM embeddings) runs whole when it fits, or as the first prefill of a step.
+- Only the uncached suffix of a prompt-cache hit counts against the budget. Image and audio placeholder tokens count like text.
+- With `N` at or below the number of decoding rows a step is decode only (startup logs that the budget is below `--parallel`).
+
+Within a step the decode forward runs first (the replayed decode graph on CUDA where it applies), then the prefill pieces back to back; two or more prompts finished whole in one step share one batched prefill forward. The forwards are not fused into one ragged forward: ADR 0014 records the B200 measurement that would decide that. `--prefill-grant-interval` is ignored while a budget is set (startup warns when both are given). The budget does not apply, with a startup warning, at `--parallel 1` or `--no-cont-batching`, with speculative decoding configured, or under the request-memory admission policy.
+
+`0`, or a value above `--ctx-size` times `--parallel`, is a startup error. The flag is unset by default on every backend; a CUDA default waits on the B200 sweep the issue specifies. Attribute a run with `mlxcel_batch_budgeted_steps_total` (zero unless the budget is set), `mlxcel_batch_budgeted_mixed_steps_total` (steps that decoded and prefilled in one tick) and `mlxcel_batch_budgeted_prefill_tokens_total` on `/metrics`.
+
+### Mapping from vLLM and SGLang options
+
+| vLLM / SGLang | mlxcel |
+|---|---|
+| `max_num_seqs` | `--parallel` / `--max-batch-size` |
+| `max_num_batched_tokens` | `--max-num-batched-tokens` (unset by default: the tick alternation with `--prefill-chunk-size` / `-b` (2048, 512 while others decode), `--max-batch-prefill` (4), `--max-batch-prefill-tokens` and `--prefill-grant-interval`) |
+| `max_model_len` | `--ctx-size` |
+| `gpu_memory_utilization` | `--gpu-memory-utilization` on CUDA (the static memory plan, #3664); `--kv-cache-budget` caps the paged KV pool on every backend |
+| `kv_cache_dtype` | `--cache-type-k` / `--cache-type-v` |
 
 ### Bounding the batched-prefill transient (`--max-batch-prefill-tokens`)
 

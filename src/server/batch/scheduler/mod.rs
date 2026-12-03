@@ -93,7 +93,8 @@ use super::sequence::{
 };
 use super::stop_matcher::StopMatcher;
 use super::tick_policy::{
-    TickChoice, TickState, decide_tick, mixed_step_enabled, resolve_prefill_grant_interval,
+    SchedulerTick, TickChoice, TickState, decide_scheduler_tick, mixed_step_enabled,
+    resolve_prefill_grant_interval,
 };
 
 use pad_trim::should_align_prefill;
@@ -450,6 +451,21 @@ pub struct BatchScheduler {
     /// once at construction so the tick loop never touches the environment.
     /// `0` disables the grant and restores the pre-#1011 starvation.
     prefill_grant_interval: u32,
+
+    /// `--max-num-batched-tokens` (issue #3670): the per-step token budget
+    /// that, when set, replaces the tick alternation with
+    /// [`super::tick_policy::plan_budgeted_step`]. `None` (the default on
+    /// every backend) keeps `decide_tick` unchanged.
+    max_num_batched_tokens: Option<usize>,
+
+    /// The budgeted step [`Self::decide_action`] planned for this tick, taken
+    /// by the run loop's `BudgetedStep` arm (issue #3670).
+    pending_budgeted_step: Option<super::tick_policy::BudgetedStep>,
+
+    /// Piece size a budgeted step assigns to the prefill it is running; `None`
+    /// outside that window, so [`Self::prefill_chunk_for_tick`] keeps its
+    /// adaptive policy (issue #3670).
+    prefill_chunk_override: Option<usize>,
 
     /// Issue #1011 fairness ledger: consecutive contended ticks that resolved
     /// to `Decode` since the parked chunked prefill last ran a chunk.
@@ -1149,6 +1165,7 @@ fn validate_dense_detached_kv_modes_against_table(
 mod admission;
 mod admission_watermark;
 mod block_reclaim;
+mod budgeted_step;
 mod config;
 mod decode_graphs;
 mod decode_tick;

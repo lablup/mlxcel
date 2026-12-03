@@ -803,6 +803,11 @@ pub enum BatchSchedulerAction {
     /// variable unset the scheduler never produces this variant and a chunked
     /// prefill sharing a tick with decode work resolves to `Decode`.
     MixedStep(Vec<SequenceId>),
+    /// Run one budgeted step (issue #3670, `--max-num-batched-tokens`): decode
+    /// the listed active sequences, then the prefill pieces the token budget
+    /// planned (the parked chunked prefill and new admissions), within one
+    /// tick. Emitted only when a budget is configured.
+    BudgetedStep(Vec<SequenceId>),
     /// No work available -- the engine should block until a new request
     /// arrives.
     Idle,
