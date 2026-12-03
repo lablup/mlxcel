@@ -203,6 +203,9 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
          # HELP mlxcel_batch_decode_graph_bytes Bytes of the buffers the captured decode graphs keep alive (issue #3668)\n\
          # TYPE mlxcel_batch_decode_graph_bytes gauge\n\
          mlxcel_batch_decode_graph_bytes {decode_graph_bytes}\n\
+         # HELP mlxcel_batch_decode_graph_pipelined_replays_total Replayed decode steps launched before the previous step's tokens were read (issue #3669); 0 off CUDA\n\
+         # TYPE mlxcel_batch_decode_graph_pipelined_replays_total counter\n\
+         mlxcel_batch_decode_graph_pipelined_replays_total {decode_graph_pipelined_replays}\n\
          # HELP mlxcel_cuda_unified_buffer_requests_total Unified (host-visible) buffers the CUDA allocator handed out: host-built arrays above 8 bytes and device buffers moved for a host read (issue #3667); 0 off CUDA\n\
          # TYPE mlxcel_cuda_unified_buffer_requests_total counter\n\
          mlxcel_cuda_unified_buffer_requests_total {unified_buffer_requests}\n\
@@ -327,6 +330,7 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
         decode_graph_captures = obs.decode_graph_captures,
         decode_graphs = obs.decode_graphs,
         decode_graph_bytes = obs.decode_graph_bytes,
+        decode_graph_pipelined_replays = obs.decode_graph_pipelined_replays,
         unified_buffer_requests = mlxcel_core::memory::unified_alloc_count(),
         prefill_chunks = obs.prefill_chunks_processed,
         mixed_steps = obs.mixed_steps_processed,

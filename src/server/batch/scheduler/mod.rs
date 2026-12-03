@@ -897,6 +897,11 @@ pub struct BatchScheduler {
     /// `MLXCEL_DECODE_GRAPH_MAX_BS` resolution, `None` for no cap.
     decode_graph_max_bucket: Option<usize>,
 
+    /// Whether `MLXCEL_DECODE_GRAPH_PIPELINE` leaves pipelined decode graphs
+    /// on (#3669). Takes effect only where `decode_graph_mode` pipelines, so
+    /// never off CUDA. See [`graph_pipeline`].
+    decode_graph_pipeline: bool,
+
     /// The open pad rows of [`Self::decode_padding`], reused from step to
     /// step and closed when the batch empties.
     decode_pad_rows: Vec<SequenceId>,
@@ -929,9 +934,12 @@ struct DecodeLookahead {
     /// Active sequence id set this step was built for, in batch order. The
     /// pipeline is only consumed when the next tick decodes this identical set.
     ids: Vec<SequenceId>,
-    /// `[B]` device token-id array (uint32), one per `ids` entry, already
-    /// scheduled with `async_eval`.
+    /// Device token-id array (uint32) whose first `ids.len()` entries are
+    /// the rows' tokens: `[B]` scheduled with `async_eval`, or the `[bucket]`
+    /// tokens of a pipelined decode-graph step (#3669), pad rows last.
     tokens: UniquePtr<mlxcel_core::MlxArray>,
+    /// How the tokens reach the host; see [`graph_pipeline`].
+    read: graph_pipeline::LookaheadRead,
 }
 
 /// Pure decision: may the lookahead pipeline stay engaged for the next tick?
@@ -1152,6 +1160,7 @@ mod block_reclaim;
 mod config;
 mod decode_graphs;
 mod decode_tick;
+mod graph_pipeline;
 mod handoff;
 #[path = "../scheduler.rs"]
 mod mtp_dispatch;

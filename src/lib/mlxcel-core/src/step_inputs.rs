@@ -337,6 +337,31 @@ pub fn stage_i32_tail(values: &[i32], shape: &[i32]) -> UniquePtr<MlxArray> {
     staged_i32(values, shape, Region::Tail, 0).unwrap_or_else(|| ffi::from_slice_i32(values, shape))
 }
 
+/// [`stage_i32`] whose values are the leading elements of the device array
+/// `src` (issue #3669): the step's upload copies them on the device, so the
+/// tokens one step sampled become the next step's input without a host
+/// round trip. The staged view has exactly the layout [`stage_i32`] would
+/// give `shape`, so a step fed this way keys like one staged from the host
+/// and replays the same captured graph.
+///
+/// `None` outside a step, when the buffer has no room, or when `src` has no
+/// buffer yet, a different item size or is not row-contiguous: the caller
+/// then builds the input another way.
+///
+/// Used by: `BatchScheduler::pipelined_steady_decode` (pipelined decode
+/// graphs)
+pub fn stage_i32_from_device(src: &MlxArray, shape: &[i32]) -> Option<UniquePtr<MlxArray>> {
+    let buffers = ACTIVE.with(|active| active.borrow().clone())?;
+    match ffi::step_inputs_stage_i32_from_device(&buffers, src, shape) {
+        Ok(arr) if !arr.is_null() => Some(arr),
+        Ok(_) => None,
+        Err(err) => {
+            tracing::error!("device-fed step-input staging failed: {err}");
+            None
+        }
+    }
+}
+
 /// [`stage_i32`] for float32 values.
 ///
 /// Used by: `apply_token_bias_rows` (the per-row bias deltas)

@@ -656,7 +656,7 @@ impl BatchScheduler {
         la: DecodeLookahead,
         seq_ids: &[SequenceId],
     ) {
-        let toks = match super::decode_tick::read_lookahead_tokens(&la.tokens) {
+        let toks = match self.read_lookahead(&la) {
             Ok(tokens) => tokens,
             Err(msg) => {
                 self.fail_lookahead_readback(la, None, &msg);

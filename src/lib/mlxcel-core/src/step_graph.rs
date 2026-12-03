@@ -64,6 +64,15 @@ pub const DECODE_GRAPH_MAX_BS_ENV: &str = "MLXCEL_DECODE_GRAPH_MAX_BS";
 /// that differ between two files are what changes from step to step.
 pub const DECODE_GRAPH_DUMP_ENV: &str = "MLXCEL_DECODE_GRAPH_DUMP";
 
+/// Controls pipelined decode graphs (issue #3669). Unset or anything but an
+/// off spelling (`0`/`false`/`off`/`no`) is on: a tick the lookahead
+/// pipeline can run and that is a decode-graph step launches step n+1's
+/// graph before it reads step n's tokens, so the host bookkeeping of step n
+/// runs while the GPU executes step n+1. Off restores the #3668 routing (a
+/// replayed step is synchronous and a multi-row pipeline tick stays eager).
+/// Only meaningful where decode graphs replay, so CUDA only.
+pub const DECODE_GRAPH_PIPELINE_ENV: &str = "MLXCEL_DECODE_GRAPH_PIPELINE";
+
 /// How the decode step uses captured graphs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeGraphMode {
@@ -102,6 +111,39 @@ impl DecodeGraphMode {
     pub fn yields_to_lookahead(self) -> bool {
         self == Self::Replay
     }
+
+    /// Whether a replayed step may be launched before the previous step's
+    /// tokens are read (issue #3669). Not in `verify` mode, which evaluates
+    /// every replayed step again and compares on the host.
+    #[must_use]
+    pub fn pipelines(self) -> bool {
+        matches!(self, Self::Replay | Self::ReplayAlways)
+    }
+}
+
+/// Pure decision: pipelined replay is on when `mode` replays without
+/// verifying and [`DECODE_GRAPH_PIPELINE_ENV`] is not an off spelling. `mode`
+/// is [`DecodeGraphMode::Off`] off CUDA ([`mode_from`]), so the result is
+/// false on Metal, ROCm and CPU whatever the environment says.
+#[must_use]
+pub fn pipeline_from(env: Option<&str>, mode: DecodeGraphMode) -> bool {
+    mode.pipelines() && !pipeline_env_off(env)
+}
+
+fn pipeline_env_off(env: Option<&str>) -> bool {
+    matches!(
+        env.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// Whether [`DECODE_GRAPH_PIPELINE_ENV`] leaves pipelined replay on, read
+/// once. The scheduler combines it with its mode, as [`pipeline_from`] does.
+///
+/// Used by: `BatchScheduler` construction
+pub fn pipeline_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !pipeline_env_off(std::env::var(DECODE_GRAPH_PIPELINE_ENV).ok().as_deref()))
 }
 
 /// Whether this build can capture a step: the CUDA backend with the GPU as
@@ -361,6 +403,15 @@ impl StepGraph {
         ffi::step_graph_launch(&self.inner).map_err(|e| e.to_string())
     }
 
+    /// Launch the graph and queue a copy of its output into a pinned slot
+    /// behind it, without waiting (issue #3669). The host can then build and
+    /// launch the next step while this one runs; [`PendingTokens::wait`]
+    /// reads the tokens. `Err` carries the CUDA error string.
+    pub fn launch_async(&self) -> Result<PendingTokens, String> {
+        let inner = ffi::step_graph_launch_async(&self.inner).map_err(|e| e.to_string())?;
+        Ok(PendingTokens { inner })
+    }
+
     /// Wait for the last launch and read its output's bytes: one
     /// device-to-host copy and one stream synchronize.
     pub fn read_bytes(&self) -> Result<Vec<u8>, String> {
@@ -398,6 +449,33 @@ impl StepGraph {
             output_address: raw[4] as usize,
             output_bytes: raw[5] as usize,
         }
+    }
+}
+
+/// The tokens of a step launched with [`StepGraph::launch_async`], still on
+/// their way to the host. Holds the graph, so an eviction of the graph does
+/// not free the pinned slot under the copy.
+pub struct PendingTokens {
+    inner: UniquePtr<ffi::MlxStepGraphRead>,
+}
+
+impl std::fmt::Debug for PendingTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingTokens").finish_non_exhaustive()
+    }
+}
+
+impl PendingTokens {
+    /// Wait for the copy and return the first `rows` token ids. `Err`
+    /// carries the CUDA error string, or says that two later launches of the
+    /// same graph reused the copy's slot before this read.
+    pub fn wait(&self, rows: usize) -> Result<Vec<i32>, String> {
+        let mut bytes = vec![0u8; rows * 4];
+        ffi::step_graph_read_wait(&self.inner, &mut bytes).map_err(|e| e.to_string())?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|c| i32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
     }
 }
 

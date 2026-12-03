@@ -639,6 +639,19 @@ std::unique_ptr<MlxArray> step_inputs_stage_i32(
         shape);
 }
 
+std::unique_ptr<MlxArray> step_inputs_stage_i32_from_device(
+    const MlxStepInputs& s,
+    const MlxArray& src,
+    rust::Slice<const int32_t> shape) {
+    mlx::core::Shape sh(shape.begin(), shape.end());
+    auto out = mlxcel::step_inputs::stage_from_device(
+        s.state, src.inner, mlx::core::int32, sh);
+    if (!out) {
+        return nullptr;
+    }
+    return std::make_unique<MlxArray>(std::move(*out));
+}
+
 std::unique_ptr<MlxArray> step_inputs_stage_f32(
     const MlxStepInputs& s,
     rust::Slice<const float> values,
@@ -743,6 +756,19 @@ void step_graph_launch(const MlxStepGraph& graph) {
 
 void step_graph_read(const MlxStepGraph& graph, rust::Slice<uint8_t> out) {
     mlxcel::step_graph::read_output(*graph.graph, 0, out.data(), out.size());
+}
+
+std::unique_ptr<MlxStepGraphRead> step_graph_launch_async(const MlxStepGraph& graph) {
+    const auto read = mlxcel::step_graph::launch_async(*graph.graph);
+    return std::make_unique<MlxStepGraphRead>(graph.graph, read.slot, read.seq);
+}
+
+void step_graph_read_wait(const MlxStepGraphRead& read, rust::Slice<uint8_t> out) {
+    mlxcel::step_graph::wait_read(
+        *read.graph,
+        mlxcel::step_graph::AsyncRead{read.slot, read.seq},
+        out.data(),
+        out.size());
 }
 
 void step_graph_adopt(const MlxStepGraph& graph, const MlxStepWalk& walk) {
