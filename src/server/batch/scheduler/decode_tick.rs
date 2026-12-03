@@ -360,9 +360,28 @@ impl BatchScheduler {
             // (#3669): the same state machine with the engine armed, so step
             // n+1's graph is launched before step n's tokens are read.
             if self.graph_pipeline_tick(seq_ids) {
-                self.arm_decode_graphs(true);
-                self.run_lookahead_tick(seq_ids);
-                self.arm_decode_graphs(false);
+                // A lookahead primed outside a graph tick (the prime after a
+                // prefill) ran the eager step's structure, which does not
+                // round like the replayable one (#3714). Unwind it, as the
+                // synchronous graph path below does, so every step of a graph
+                // tick samples what the synchronous replay samples.
+                let live = match self.decode_lookahead.take() {
+                    Some(la) if matches!(la.read, graph_pipeline::LookaheadRead::Lazy) => {
+                        let failed =
+                            self.apply_lookahead_trim(&la.ids, lookahead_teardown_positions(false));
+                        drop(la);
+                        Self::without_failed(seq_ids, &failed)
+                    }
+                    other => {
+                        self.decode_lookahead = other;
+                        seq_ids.to_vec()
+                    }
+                };
+                if !live.is_empty() {
+                    self.arm_decode_graphs(true);
+                    self.run_lookahead_tick(&live);
+                    self.arm_decode_graphs(false);
+                }
                 self.publish_decode_graph_stats();
                 return;
             }
