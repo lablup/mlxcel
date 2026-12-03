@@ -648,6 +648,34 @@ The W16 path's NVFP4 GEMV (`fp_qmv_tc_single`) runs the down projection at 2.3 T
 
 A 16-byte FP4 slice is 32 values, four times a bf16 slice, and dequantizing and multiplying them on CUDA cores costs about 100 instructions per slice, so the kernel is issue-bound before it is bandwidth-bound. Greedy text changes wording after the first paragraph (different rounding). Parked as `parked/cuda-fp4-gemv-direct.patch`; a faster W16 GEMV needs the tensor cores, as `fp_qmv_tc_single` uses them, with its weight loads pipelined across iterations.
 
+## Step 30: 32-byte weight loads in the bf16 GEMV (default on sm_100)
+
+FlashInfer's `DirectDenseGemmKernel`, which SGLang runs for the attention projections, differs from `gemv_direct` (Step 18) mainly in its cache hints (streaming loads for the weight) and a 64-register cap. A standalone graph of 60 launches over six weight copies (cold L2) measured those and Blackwell's 32-byte vector load (`ld.global.v8.u32`):
+
+| `o_proj` 5376 x 8192, bf16 | us | TB/s |
+|---|---|---|
+| `gemv_direct` (16-byte, 256 threads x 4, two rows) | 15.82 | 5.57 |
+| same with `ld.global.cs` | 15.85 | 5.56 |
+| same with `L2::256B` prefetch | 15.96 | 5.52 |
+| 32-byte slices, 256 threads x 2 | 14.70 | 5.99 |
+| 32-byte slices, 128 threads x 4 | **14.41** | **6.11** |
+
+| Shape | 16-byte | 32-byte, best layout |
+|---|---|---|
+| q, sliding (8192 x 5376) | 14.44 us | 14.92 us |
+| k or v (4096 x 5376) | 8.16 us | 8.79 us |
+| o, full (5376 x 16384) | 28.72 us | 26.37 us |
+| q, full (16384 x 5376) | 27.13 us | 27.35 us |
+
+At K = 5376 a row is 336 32-byte slices, which no warp-multiple block size divides, and the guarded layouts lose; the 16-byte kernel already reaches 6.1 to 6.5 TB/s there. `gemv_direct32` therefore takes only K = 128 x 16 x (4 to 8) with two rows per CTA, on compute capability 10.x (`MLXCEL_GEMV_DIRECT32=0` turns it off).
+
+| pp512/tg256, graphs on, warmup 200 | Off | On |
+|---|---|---|
+| W4A4 decode | 122.18, 122.18 | **123.23, 123.26** |
+| W16 decode | 104.07 | 104.41 |
+
+The summation order differs, so greedy output changes after the first sentence. Against an fp64 reference on random weights, both kernels have the same maximum error (7.6e-7 and 7.8e-7 at outputs up to 6.6), and their bf16 outputs agree on all 5376 rows. The decode-width trace disagrees with the 16-byte kernel on 2 of 123 decided positions (gap up to 8.9), the same size as Step 24's last-bit normalizer differences (3 of 122); this model amplifies one-ulp changes. `bf16_vector_matmul_matches_f32_reference_across_gemv_layouts` now also covers the 32-byte kernel at K = 8192 and 16384. The change is in MLX's generic GEMV, so every model with K in that range takes it on sm_100.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -685,6 +713,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | L2 prefetch of `o_proj` during the attention core | slower, Step 27 (W4A4 118.7 to 115.1); parked |
 | W4A4 GEMMs on SM pairs (CUTLASS 2SM, 256x64 tile) | done, Step 28 (W4A4 117.8 to 121.3 tok/s, bit-identical) |
 | Direct NVFP4 GEMV with CUDA-core dequantization (W16 path) | slower, Step 29 (104.1 to 99.8); parked |
+| 32-byte weight loads in the bf16 GEMV for K 8192 to 16384 | done, Step 30 (W4A4 122.2 to 123.3 tok/s) |
 | Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |

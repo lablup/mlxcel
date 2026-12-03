@@ -353,3 +353,14 @@ s28-07,2026-12-03,28-w4a4-2sm,model,1SM,test-fast,on,pp512/tg256 warmup200,decod
 s28-08,2026-12-03,28-w4a4-2sm,model,2SM,test-fast,on,pp512/tg256 warmup200,decode,121.16,tok/s,W4A4; second run 121.50; greedy same
 s29-01,2026-12-03,29-fp4-gemv-direct,model,fp_qmv_tc_single,test-fast,on,pp512/tg256 warmup200,decode,104.07,tok/s,W16
 s29-02,2026-12-03,29-fp4-gemv-direct,model,fp4_gemv_direct,test-fast,on,pp512/tg256 warmup200,decode,99.75,tok/s,W16; gate/up 26.0 us down 22.8 us
+s30-01,2026-12-03,30-gemv-32b,kernel,gemv_direct 16B 256x4,standalone,on,o_proj 5376x8192 cold L2,gemv,15.82,us,5.57 TB/s
+s30-02,2026-12-03,30-gemv-32b,kernel,ld.global.cs,standalone,on,o_proj 5376x8192 cold L2,gemv,15.85,us,
+s30-03,2026-12-03,30-gemv-32b,kernel,32B 128x4,standalone,on,o_proj 5376x8192 cold L2,gemv,14.41,us,6.11 TB/s
+s30-04,2026-12-03,30-gemv-32b,kernel,16B,standalone,on,o_proj full 5376x16384 cold L2,gemv,28.72,us,
+s30-05,2026-12-03,30-gemv-32b,kernel,32B 128x8,standalone,on,o_proj full 5376x16384 cold L2,gemv,26.37,us,
+s30-06,2026-12-03,30-gemv-32b,kernel,16B,standalone,on,q 8192x5376 cold L2,gemv,14.44,us,32B best 14.92
+s30-07,2026-12-03,30-gemv-32b,model,off,test-fast,on,pp512/tg256 warmup200,decode,122.18,tok/s,W4A4; second run 122.18
+s30-08,2026-12-03,30-gemv-32b,model,on,test-fast,on,pp512/tg256 warmup200,decode,123.23,tok/s,W4A4; second run 123.26
+s30-09,2026-12-03,30-gemv-32b,model,off,test-fast,on,pp512/tg256 warmup200,decode,104.07,tok/s,W16
+s30-10,2026-12-03,30-gemv-32b,model,on,test-fast,on,pp512/tg256 warmup200,decode,104.41,tok/s,W16
+s30-11,2026-12-03,30-gemv-32b,trace,on vs off,test-fast,on,decode width 192 positions,decided disagreement,2/123,positions,max gap 8.9

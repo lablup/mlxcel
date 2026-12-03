@@ -275,6 +275,100 @@ __global__ __launch_bounds__(bs) void gemv_direct(
   }
 }
 
+// 32-byte slices on compute capability 10.x (`ld.global.v8`): a thread owns
+// `kt` 32-byte slices of every row (K = kt * bs * 16). Measured on a B200 with
+// a cold L2, 5376 rows: K = 8192 runs in 14.4 us against 15.8 us with 16-byte
+// slices, K = 16384 in 26.4 against 28.7 us; at K = 5376 the 16-byte layout
+// stays faster, so only K with four to eight 32-byte slices per thread at
+// 128 threads take this kernel. Summation order differs from gemv_direct's.
+__device__ __forceinline__ void load_stream32(const void* p, uint4& a, uint4& b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  asm volatile(
+      "ld.global.nc.L1::no_allocate.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+      : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w),
+        "=r"(b.x), "=r"(b.y), "=r"(b.z), "=r"(b.w)
+      : "l"(p));
+#else
+  a = load_stream(p);
+  b = load_stream(static_cast<const char*>(p) + 16);
+#endif
+}
+
+template <typename T, int bs, int kt, int opb>
+__global__ __launch_bounds__(bs) void gemv_direct32(
+    const T* __restrict__ mat,
+    const T* __restrict__ vec,
+    T* __restrict__ out,
+    int rows) {
+  constexpr int K = bs * kt * 16;
+  constexpr int warps = bs / WARP_SIZE;
+  __shared__ float partial[opb][warps];
+  const int row0 = blockIdx.x * opb;
+  const int tid = threadIdx.x;
+  uint4 w[opb][kt][2];
+#pragma unroll
+  for (int o = 0; o < opb; ++o) {
+    const T* r = mat + size_t(row0 + o) * K;
+#pragma unroll
+    for (int t = 0; t < kt; ++t) {
+      load_stream32(r + (t * bs + tid) * 16, w[o][t][0], w[o][t][1]);
+    }
+  }
+  float acc[opb];
+#pragma unroll
+  for (int o = 0; o < opb; ++o) {
+    acc[o] = 0.0f;
+  }
+#pragma unroll
+  for (int t = 0; t < kt; ++t) {
+    const uint4* xp = reinterpret_cast<const uint4*>(vec + (t * bs + tid) * 16);
+    const uint4 x0 = __ldg(xp);
+    const uint4 x1 = __ldg(xp + 1);
+#pragma unroll
+    for (int o = 0; o < opb; ++o) {
+      acc[o] += dot8<T>(w[o][t][0], x0);
+      acc[o] += dot8<T>(w[o][t][1], x1);
+    }
+  }
+#pragma unroll
+  for (int o = 0; o < opb; ++o) {
+#pragma unroll
+    for (int m = WARP_SIZE / 2; m > 0; m /= 2) {
+      acc[o] += __shfl_xor_sync(0xffffffff, acc[o], m);
+    }
+    if (tid % WARP_SIZE == 0) {
+      partial[o][tid / WARP_SIZE] = acc[o];
+    }
+  }
+  __syncthreads();
+  if (tid < opb) {
+    float v = 0.0f;
+#pragma unroll
+    for (int i = 0; i < warps; ++i) {
+      v += partial[tid][i];
+    }
+    out[row0 + tid] = static_cast<T>(v);
+  }
+}
+
+// Slices per thread for gemv_direct32 at 128 threads, or 0 when K is not
+// 128 * 16 * (4 to 8).
+inline int pick_kt32(int K) {
+  if (K % (128 * 16) != 0) {
+    return 0;
+  }
+  const int kt = K / (128 * 16);
+  return (kt >= 4 && kt <= 8) ? kt : 0;
+}
+
+inline bool direct32_enabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("MLXCEL_GEMV_DIRECT32");
+    return !(e && e[0] == '0' && e[1] == '\0');
+  }();
+  return on;
+}
+
 // Threads per CTA: the largest of 256, 128 and 96 whose 16-byte tiling divides
 // K with at least two tiles per thread, at most eight (register budget).
 // Returns 0 when no layout fits, leaving the call to gemv_single.
@@ -378,6 +472,25 @@ void gemv(
         const int opb =
             (int64_t(rows) * cols >= (int64_t(1) << 21) && rows % 2 == 0) ? 2
                                                                            : 1;
+        const int kt32 = mlxcel_gemv::pick_kt32(cols);
+        if (kt32 != 0 && opb == 2 && mlxcel_gemv::direct32_enabled() &&
+            encoder.device().compute_capability_major() >= 10 &&
+            is_aligned<16>(mat) && is_aligned<16>(vec)) {
+          bool done32 = mlxcel_gemv::dispatch_kt<128>(kt32, [&](auto kt_c) {
+            constexpr int KT = decltype(kt_c)::value;
+            encoder.add_kernel_node(
+                mlxcel_gemv::gemv_direct32<DataType, 128, KT, 2>,
+                dim3(rows / 2),
+                dim3(128),
+                mat,
+                vec,
+                gpu_ptr<DataType>(out),
+                rows);
+          });
+          if (done32) {
+            return;
+          }
+        }
         bool done = false;
         auto launch = [&](auto bs_c) {
           constexpr int BS = decltype(bs_c)::value;

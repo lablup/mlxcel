@@ -5560,7 +5560,8 @@ fn nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference() {
 /// `gemv_direct` when K splits into 96, 128 or 256 threads with two to eight
 /// 16-byte slices each (K = 5376, 8192, 16384 here), with one or two output
 /// rows per CTA depending on the row count, and to `gemv_single` otherwise
-/// (K = 2688). Every arm must agree with an f32 reference to bf16 rounding;
+/// (K = 2688). On compute capability 10.x, K = 8192 and 16384 with two rows
+/// per CTA (512 rows) take `gemv_direct32`, which loads 32-byte slices. Every arm must agree with an f32 reference to bf16 rounding;
 /// a CTA writing the wrong row or skipping a slice misses by the size of the
 /// output itself.
 #[test]
