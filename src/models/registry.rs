@@ -478,6 +478,26 @@ const STANDALONE_ARCHITECTURE_FAMILIES: &[StandaloneArchitectureFamily] = &[
         drafters: NO_DRAFTERS,
         kv_modes: KV_FP16,
     },
+    // Checked against mlx-vlm on CUDA (GB10) only, so Metal is partial.
+    StandaloneArchitectureFamily {
+        id: "flux3",
+        display_name: "FLUX.3 Image Klein",
+        category: "image generation",
+        model_types: &["flux3"],
+        aliases: &["flux3-klein", "flux3-klein-base", "flux-3-image-klein"],
+        runtimes: IMAGE_GENERATE,
+        modalities_in: TEXT_IMAGE,
+        output: OutputKind::Image,
+        backends: BackendSupport {
+            metal: BackendStatus::Partial,
+            cuda: BackendStatus::Supported,
+            rocm: ROCM_FIRST_PASS,
+        },
+        tensor_parallel: false,
+        pipeline_parallel: false,
+        drafters: NO_DRAFTERS,
+        kv_modes: KV_FP16,
+    },
     StandaloneArchitectureFamily {
         id: "z_image",
         display_name: "Z-Image",
