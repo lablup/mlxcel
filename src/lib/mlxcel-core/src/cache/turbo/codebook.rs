@@ -336,9 +336,64 @@ pub(crate) fn boundary_indices_on_device(
         "boundary_indices_on_device: boundaries must be 1-D with 1..=255 values; \
          got shape {boundary_shape:?}"
     );
-    let above = ffi::greater(&ffi::expand_dims(x, -1), boundaries);
+    // Compare in the integer domain. A float32 `greater` is wrong here on
+    // Metal, where the kernels compile with flush-to-zero: a positive
+    // subnormal (the smallest is `f32::from_bits(1)`) reads as `0.0`, so it
+    // stops being above a `0.0` boundary and takes a lower bucket than the
+    // host rule. Every symmetric codebook from 3 bits up has such a boundary,
+    // which is how #3652 exposed it. `monotonic_key_on_device` maps the IEEE
+    // compare order onto unsigned integer order, and integer compares are
+    // exact.
+    let order = monotonic_key_on_device(x);
+    let boundary_order = monotonic_key_on_device(boundaries);
+    let above = ffi::greater(
+        &ffi::expand_dims(&order, -1),
+        &ffi::expand_dims(&boundary_order, 0),
+    );
     ffi::astype(&ffi::sum_axis(&above, -1, false), dtype::UINT8)
 }
+
+/// An unsigned key whose integer order is the IEEE-754 compare order of the
+/// float it came from, so a device `greater` on keys means the same thing as a
+/// host `>` on the floats, without any float compare.
+///
+/// Two rules the host comparator has that the raw bits do not:
+///
+/// - `-0.0` and `+0.0` compare equal, so both map to the same key; the
+///   negative zero's bits are folded to zero first.
+/// - NaN is greater than nothing, so it sorts below every value including
+///   `-inf`. The host function reaches that by counting `b < NaN` as false for
+///   every boundary; the key reaches it by mapping any NaN to 0.
+///
+/// Every other float uses the standard monotonic transform: flip the sign bit
+/// for non-negative values, flip all bits for negative ones.
+fn monotonic_key_on_device(a: &MlxArray) -> UniquePtr<MlxArray> {
+    let zero = ffi::from_slice_u32(&[0], &[1]);
+    let sign_mask = ffi::from_slice_u32(&[MONOTONIC_KEY_SIGN_BIT], &[1]);
+    let abs_mask = ffi::from_slice_u32(&[0x7fff_ffff], &[1]);
+    let infinity_bits = ffi::from_slice_u32(&[0x7f80_0000], &[1]);
+    let sign_shift_amount = ffi::from_slice_u32(&[31], &[1]);
+
+    let bits = ffi::view(a, dtype::UINT32);
+    // Fold -0.0 onto +0.0 before the sign enters the transform.
+    let is_negative_zero = ffi::equal(&bits, &sign_mask);
+    let bits = ffi::where_cond(&is_negative_zero, &zero, &bits);
+
+    // NaN: exponent all ones with a non-zero mantissa.
+    let magnitude = ffi::bitwise_and(&bits, &abs_mask);
+    let is_nan = ffi::greater(&magnitude, &infinity_bits);
+
+    // `0 - (bits >> 31)` is all ones for negative inputs and zero otherwise.
+    let sign_shift = ffi::right_shift(&bits, &sign_shift_amount);
+    let negative_mask = ffi::subtract(&zero, &sign_shift);
+    // Non-negative values flip the sign bit; negative values flip every bit.
+    let flip = ffi::bitwise_or(&negative_mask, &sign_mask);
+    let key = ffi::bitwise_xor(&bits, &flip);
+    ffi::where_cond(&is_nan, &zero, &key)
+}
+
+/// Sign bit of an IEEE-754 binary32, as the integer key transform needs it.
+const MONOTONIC_KEY_SIGN_BIT: u32 = 0x8000_0000;
 
 // ---------------------------------------------------------------------------
 // Lloyd-Max iteration (f64 precision)
@@ -1009,6 +1064,53 @@ mod tests {
                     assert_eq!(device[12 + 3 * j + 1], j as u8 + 1, "above boundary {j}");
                     assert_eq!(device[12 + 3 * j + 2], j as u8, "below boundary {j}");
                 }
+            }
+        }
+    }
+
+    /// #3652: Metal kernels compile with flush-to-zero, so a float32 `greater`
+    /// reads a positive subnormal as `0.0`. Every symmetric codebook from 3
+    /// bits up has a `0.0` boundary, and `f32::from_bits(1)` sits one bucket
+    /// above it on the host while a float compare put it on the boundary. The
+    /// device path compares integer order keys instead, and this pins that: if
+    /// someone puts the float compare back, this fails on Metal and nowhere
+    /// else, which is exactly how the nightly found it.
+    #[test]
+    fn device_boundary_indices_keep_subnormals_above_a_zero_boundary() {
+        for &bits in &[3_u8, 4] {
+            for &head_dim in &[64_u32, 128, 256] {
+                let cb = optimal_codebook(bits, head_dim);
+                let zero_boundary = cb
+                    .boundaries
+                    .iter()
+                    .position(|b| *b == 0.0)
+                    .expect("a symmetric codebook has a 0.0 boundary");
+                let smallest_positive = f32::from_bits(1);
+                assert!(
+                    smallest_positive.is_subnormal() && smallest_positive > 0.0,
+                    "the probe value must be a positive subnormal"
+                );
+                let values = [
+                    smallest_positive,
+                    smallest_positive.next_up(),
+                    f32::MIN_POSITIVE,
+                ];
+                let device = device_indices(&values, &cb);
+                let host = host_indices(&values, &cb);
+                assert_eq!(device, host, "bits {bits} head_dim {head_dim}");
+                assert_eq!(
+                    device[0],
+                    zero_boundary as u8 + 1,
+                    "a positive subnormal is above the 0.0 boundary (bits {bits}, \
+                     head_dim {head_dim})"
+                );
+                // The negative side must stay put: a negative subnormal is
+                // below 0.0 and belongs one bucket lower.
+                let negative = [-smallest_positive];
+                let device_negative = device_indices(&negative, &cb);
+                let host_negative = host_indices(&negative, &cb);
+                assert_eq!(device_negative, host_negative);
+                assert_eq!(device_negative[0], zero_boundary as u8);
             }
         }
     }
