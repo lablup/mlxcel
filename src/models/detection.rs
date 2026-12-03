@@ -924,6 +924,14 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         return Ok(ModelType::LongcatFlashSparse);
     }
 
+    // `speridlabs/idol` publishes no `model_type`; the dense registry names it
+    // from its network layout, so point at `mlxcel predict` here as well.
+    if crate::vision::dense::idol::is_idol_config(v) {
+        return Err(anyhow::anyhow!(
+            "dense prediction checkpoint (idol): use `mlxcel predict`"
+        ));
+    }
+
     let model_type_raw = v["model_type"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("model_type not found"))?;
