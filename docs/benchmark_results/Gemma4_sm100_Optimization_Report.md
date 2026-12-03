@@ -761,6 +761,20 @@ Without the FMA the one-row layout is the slower one (16.1 against 15.8 us at 53
 
 The model gains less than the table: q, k and v run concurrently and share the bandwidth (Step 33), so only o_proj's 0.7 to 1 us is on the critical path. The summation order changes with the slice split: on the W16 path the logit trace disagrees at 2 of 125 decided positions (1.6%, five of nine disagreements at rank 2), the size Step 30 accepted for 32-byte loads; on the W4A4 path, whose activation quantization amplifies the difference and whose README trace is already at a perplexity near 4e5, 20 of 131. Greedy text changes wording after the first paragraph. Llama 3.2 3B and Qwen3 0.6B (4-bit) produce the same greedy text with and without it, and MTP acceptance with the drafter is unchanged (79 of 123). `bf16_vector_matmul_matches_f32_reference_across_gemv_layouts` now covers K = 4096 and 14336 and f16, and fails when the f16 FMA pairs the wrong halves. Apple Silicon and ROCm have no counterpart; the instruction is sm_100's.
 
+## Step 36: the W4A4 input quantization inside the post-attention norm kernel (parked)
+
+vLLM runs the residual add, the RMSNorm and the FP4 activation quantization as one kernel (`triton_red_fused_add_rms_norm_scaled_fp4_quant`, Step 12). The same here: `gemma_norm_add_norm_fp4` adds the NVFP4 quantization of `normed` to the add_norm kernel (Step 13), with `mlxcel_nvfp4_quant_static`'s arithmetic through inline PTX (`cvt.rn.satfinite.e4m3x2.f32` for the block scale, `cvt.rn.satfinite.e2m1x2.f32` for the values; NVRTC compiles for `sm_100a`), each 16-value group split across two threads and joined with one shuffle, scales written straight into the tiled layout. `mlxcel_nvfp4_w4a4_gelu_mlp_prequantized` takes the packed input and skips its own quantization.
+
+It is bit-identical: the W4A4 logit trace is byte for byte the same with and without it, and a unit test (rows 1, 5 and 21, bf16 and f16) gets the same MLP output from the fused quantization as from the MLP's own. It is slower:
+
+| W4A4 decode, pp512/tg256 | separate quantization | fused |
+|---|---|---|
+| tok/s | 126.84, 126.40 | 125.24, 125.39 |
+| norm kernel (nsys) | 5.2 us | 6.2 us |
+| quantization launch | 1.7 us (42 CTAs) | none |
+
+The norm kernel is one CTA per row, so at decode the scale conversion, the value conversion and the scattered scale writes run on one SM after the second reduction, on the critical path; the separate launch did the same work across 42 CTAs. The net saving per layer, 0.7 us in kernel time, does not show, and decode loses 1%. Parked as `parked/gemma4-w4a4-norm-fp4-quant.patch`; it becomes worth retrying with a norm that spans more than one CTA (a cluster sharing the reduction) or once a separate launch costs nothing (PDL).
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -805,6 +819,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | 8-wide activation tile for W4A4 decode GEMMs (FlashInfer's M = 1 tactic) | +2%, down 17.6 to 15.9 us, bit-identical, Step 34; default under W4A4 |
 | Split-K on the 8-wide tile (CUTLASS stream-K) | 120.2 against 125.5 tok/s, Step 34 (fourth split-K attempt; only a cluster DSMEM reduction like FlashInfer's is left untried) |
 | bf16 GEMV with `fma.rn.f32.bf16` and one row per CTA (FlashInfer direct GEMM's SASS) | W16 +0.9%, o_proj 14.4 to 13.5 us; trace 2/125 decided, Step 35; default on sm_100 |
+| W4A4 input quantization fused into the post-attention norm (vLLM's fused add/RMSNorm/FP4 quant) | bit-identical but 125.3 against 126.6 tok/s, Step 36; parked (one-CTA norm puts the quantization on one SM) |
 | Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |

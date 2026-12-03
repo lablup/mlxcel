@@ -398,3 +398,7 @@ s35-07,2026-12-04,35-fhfma,model,W4A4 MLXCEL_GEMV_ROW_CTA=0,test-fast,on,pp512/t
 s35-08,2026-12-04,35-fhfma,logit trace,W16 row layout vs not,test-fast,on,README 192,decided disagreement,2,of 125,rank 2 five of nine
 s35-09,2026-12-04,35-fhfma,logit trace,W4A4 row layout vs not,test-fast,on,README 192,decided disagreement,20,of 131,W4A4 trace ppl near 4e5
 s35-10,2026-12-04,35-fhfma,model,MTP bf16 drafter default,test-fast,on,240 tokens,decode,84.66,tok/s,second 84.16; off 83.21 82.20
+s36-01,2026-12-04,36-norm-fp4,model,W4A4 fused norm+quant,test-fast,on,pp512/tg256 warmup200,decode,125.24,tok/s,second 125.39
+s36-02,2026-12-04,36-norm-fp4,model,W4A4 separate quant (FUSED_QUANT=0),test-fast,on,pp512/tg256 warmup200,decode,126.84,tok/s,second 126.40
+s36-03,2026-12-04,36-norm-fp4,nsys,fused norm kernel,test-fast,on,node trace,kernel,6.2,us,add_norm 5.2 + quant 1.7 separately
+s36-04,2026-12-04,36-norm-fp4,logit trace,fused vs separate,test-fast,on,README 192,decided disagreement,0,of 121,byte-identical
