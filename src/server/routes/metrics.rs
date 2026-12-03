@@ -218,10 +218,10 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
          # HELP mlxcel_batch_budgeted_steps_total Scheduler ticks run by the per-step token budget planner (issue #3670; zero unless --max-num-batched-tokens is set)\n\
          # TYPE mlxcel_batch_budgeted_steps_total counter\n\
          mlxcel_batch_budgeted_steps_total {budgeted_steps}\n\
-         # HELP mlxcel_batch_budgeted_mixed_steps_total Budgeted steps that decoded and prefilled in the same tick (issue #3670)\n\
+         # HELP mlxcel_batch_budgeted_mixed_steps_total Budgeted steps that decoded and ran a prefill piece in the same tick (issue #3670)\n\
          # TYPE mlxcel_batch_budgeted_mixed_steps_total counter\n\
          mlxcel_batch_budgeted_mixed_steps_total {budgeted_mixed_steps}\n\
-         # HELP mlxcel_batch_budgeted_prefill_tokens_total Prefill tokens the token budget planner scheduled (issue #3670)\n\
+         # HELP mlxcel_batch_budgeted_prefill_tokens_total Prompt tokens the budgeted steps forwarded (issue #3670)\n\
          # TYPE mlxcel_batch_budgeted_prefill_tokens_total counter\n\
          mlxcel_batch_budgeted_prefill_tokens_total {budgeted_prefill_tokens}\n\
          # HELP mlxcel_batch_current_size Current active batch size\n\

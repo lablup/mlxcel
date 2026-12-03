@@ -271,18 +271,6 @@ impl BatchScheduler {
     /// startup refuses it before it gets here.
     pub fn with_max_num_batched_tokens(mut self, budget: Option<usize>) -> Self {
         self.max_num_batched_tokens = budget.filter(|&n| n > 0);
-        if let Some(n) = self.max_num_batched_tokens {
-            let parallel = self.active_batch.max_size();
-            if n < parallel {
-                tracing::warn!(
-                    max_num_batched_tokens = n,
-                    parallel,
-                    "--max-num-batched-tokens is below --parallel: a step with more \
-                     decoding rows than the budget runs decode only and admits nothing \
-                     until rows finish"
-                );
-            }
-        }
         self
     }
 

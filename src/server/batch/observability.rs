@@ -198,12 +198,12 @@ pub struct BatchObservability {
     /// increment per tick the token-budget planner ran; zero unless the budget
     /// is set, which makes it the dispatch proof for the budget.
     pub budgeted_steps_processed: AtomicU64,
-    /// Prefill tokens the budgeted planner scheduled across those steps (the
-    /// planned share of the budget; a snapshot-boundary or unsplittable piece
-    /// can forward a different count).
+    /// Prompt tokens the planned prefill pieces of those steps ran: a piece
+    /// shortened to free KV blocks or an admission that was deferred counts
+    /// what it forwarded, not what was planned.
     pub budgeted_prefill_tokens: AtomicU64,
     /// Budgeted steps that ran decode rows and at least one prefill piece in
-    /// the same tick.
+    /// the same tick (a planned piece that did not run does not count).
     pub budgeted_mixed_steps: AtomicU64,
     /// Number of decode steps served by the lookahead async_eval pipeline
     /// (issue #632). One increment per steady pipelined tick where the batch
@@ -578,8 +578,9 @@ impl BatchObservability {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Record one budgeted step (issue #3670): `prefill_tokens` planned for
-    /// it, and whether it ran decode rows and prefill in the same tick.
+    /// Record one budgeted step (issue #3670): the `prefill_tokens` its
+    /// prefill pieces ran, and whether it ran decode rows and prefill in the
+    /// same tick.
     pub fn record_budgeted_step(&self, prefill_tokens: usize, mixed: bool) {
         self.budgeted_steps_processed
             .fetch_add(1, Ordering::Relaxed);

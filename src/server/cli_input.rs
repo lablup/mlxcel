@@ -926,6 +926,28 @@ impl ServerStartupInput {
                     .to_string(),
             ));
         }
+        if let Some(n) = max_num_batched_tokens {
+            let parallel = max_batch_size.unwrap_or(self.n_parallel).max(1);
+            if n < parallel {
+                startup_notices.push(StartupNotice::warn(format!(
+                    "warning: --max-num-batched-tokens {n} is below --parallel {parallel}: a step \
+                     with more decoding rows than the budget runs decode only and admits nothing \
+                     until rows finish"
+                )));
+            }
+            if std::env::var("MLXCEL_MIXED_STEP").is_ok_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            }) {
+                startup_notices.push(StartupNotice::warn(
+                    "warning: MLXCEL_MIXED_STEP is ignored while --max-num-batched-tokens is set: \
+                     every budgeted step already mixes decode and prefill"
+                        .to_string(),
+                ));
+            }
+        }
         let prefill_chunk_policy =
             mlxcel_core::prefill_plan::PrefillChunkPolicy::resolve(resolution.explicit);
         // resolve the server-wide thinking budget once, up-front.

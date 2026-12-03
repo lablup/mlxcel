@@ -239,9 +239,14 @@ fn budgeted_steps_decode_and_prefill_together_on_a_real_model() {
         "some step decoded and prefilled in the same tick"
     );
     assert!(budgeted.budgeted_prefill_tokens > 0);
-    // Once rows decode, no prefill piece exceeds what the budget leaves them.
+    // The long prompt arrives while two rows decode, so it is chunked over
+    // several pieces and none exceeds what the budget leaves those rows.
     assert!(
-        budgeted.forward_lengths.iter().any(|&len| len < BUDGET),
+        budgeted.forward_lengths.len() >= 2
+            && budgeted
+                .forward_lengths
+                .iter()
+                .all(|&len| len <= BUDGET - 2),
         "the long prompt was chunked under the budget: {:?}",
         budgeted.forward_lengths
     );

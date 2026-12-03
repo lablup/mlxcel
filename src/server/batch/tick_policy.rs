@@ -391,7 +391,7 @@ fn next_grant_counter(state: &TickState, choice: TickChoice) -> u32 {
 }
 
 // ----------------------------------------------------------------------
-// Per-step token budget (issue #3670, ADR 0011)
+// Per-step token budget (issue #3670, ADR 0014)
 // ----------------------------------------------------------------------
 
 /// The shipped default of `--max-num-batched-tokens`: unset on every backend.

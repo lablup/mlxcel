@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Per-step token budget execution (issue #3670, ADR 0011).
+//! Per-step token budget execution (issue #3670, ADR 0014).
 //!
 //! With `--max-num-batched-tokens N` set, every tick is planned by
 //! [`plan_budgeted_step`](super::super::tick_policy::plan_budgeted_step): all
@@ -21,7 +21,7 @@
 //! tick. This module snapshots the scheduler state the planner reads and runs
 //! the plan: the decode step first (the replayed CUDA graph for its bucket
 //! where #3668 applies), then the prefill pieces back to back. The forwards
-//! are not fused into one ragged forward; ADR 0011 records why and what
+//! are not fused into one ragged forward; ADR 0014 records why and what
 //! measurement would reopen that.
 //!
 //! The plan is advisory. Each admission re-checks that the queue head is the
@@ -59,6 +59,9 @@ impl BatchScheduler {
         } else if self.should_dispatch_speculative() {
             Some("speculative decoding is configured, and it runs its own prefill and decode")
         } else if self.request_memory_policy_enabled() {
+            // Unreachable today (the policy requires a one-wide batch, caught
+            // above); kept so a later change to that policy cannot silently
+            // mix it with the budget.
             Some("the request-memory admission policy admits one request at a time")
         } else {
             None
@@ -155,9 +158,6 @@ impl BatchScheduler {
             decode_rows: ids.len(),
             prefill: Vec::new(),
         });
-        let mixed = !ids.is_empty() && !step.prefill.is_empty();
-        self.batch_observability
-            .record_budgeted_step(step.prefill_tokens(), mixed);
         if !step.prefill.is_empty() {
             // Admission and chunk continuation change batch membership or the
             // KV caches outside the decode fast path, so a prebuilt lookahead
@@ -171,25 +171,48 @@ impl BatchScheduler {
             self.execute_decode_step(ids);
             self.batch_observability.record_scheduler_step();
         }
-        if step.prefill.is_empty() {
-            return;
+        let ran = self.run_budgeted_prefill(&step.prefill);
+        if ran != step.prefill_tokens() {
+            tracing::trace!(
+                planned = step.prefill_tokens(),
+                ran,
+                "budgeted step forwarded a different prefill count than planned"
+            );
         }
-        let mut pieces = step.prefill.iter().copied().peekable();
-        if let Some(chunk) = pieces.next_if(|chunk| !chunk.admit)
-            && !self.run_budgeted_continuation(chunk)
-        {
+        // Count what ran, not what was planned: a continuation shortened to
+        // the free KV blocks or an admission the head check deferred forwards
+        // fewer tokens than the plan, and a step whose prefill did not run is
+        // not a mixed step.
+        self.batch_observability
+            .record_budgeted_step(ran, !ids.is_empty() && ran > 0);
+        if !step.prefill.is_empty() {
             self.batch_observability.record_scheduler_step();
-            return;
+        }
+    }
+
+    /// Run the planned prefill pieces after the decode step and return the
+    /// prompt tokens they forwarded.
+    fn run_budgeted_prefill(&mut self, prefill: &[PlannedChunk]) -> usize {
+        if prefill.is_empty() {
+            return 0;
+        }
+        let mut pieces = prefill.iter().copied().peekable();
+        let mut ran = 0;
+        if let Some(chunk) = pieces.next_if(|chunk| !chunk.admit) {
+            let (slot_free, forwarded) = self.run_budgeted_continuation(chunk);
+            ran += forwarded;
+            if !slot_free {
+                return ran;
+            }
         }
         let admits: Vec<PlannedChunk> = pieces.collect();
-        self.run_budgeted_admissions(&admits);
-        self.batch_observability.record_scheduler_step();
+        ran + self.run_budgeted_admissions(&admits)
     }
 
     /// Advance the parked chunked prefill by the planned piece. Returns
     /// whether the parked slot is free afterwards, which is what lets the
-    /// step go on to admit.
-    fn run_budgeted_continuation(&mut self, chunk: PlannedChunk) -> bool {
+    /// step go on to admit, and the prompt tokens the piece forwarded.
+    fn run_budgeted_continuation(&mut self, chunk: PlannedChunk) -> (bool, usize) {
         // Only the prompt and cursor the plan saw: anything else means the
         // parked state moved since planning, and the next tick re-plans.
         let planned = self
@@ -197,44 +220,58 @@ impl BatchScheduler {
             .as_ref()
             .is_some_and(|seq| seq.seq_id == chunk.seq_id && seq.prefill_offset == chunk.start);
         if !planned {
-            return self.chunked_prefill_seq.is_none();
+            return (self.chunked_prefill_seq.is_none(), 0);
         }
         let len = self.fit_continuation_to_kv(chunk.seq_id, chunk.len);
-        if len > 0 {
-            self.with_prefill_chunk_override(len, Self::continue_chunked_prefill);
-        }
-        self.chunked_prefill_seq.is_none()
+        self.with_prefill_chunk_override(len, Self::continue_chunked_prefill);
+        let forwarded = match self.chunked_prefill_seq.as_ref() {
+            Some(seq) if seq.seq_id == chunk.seq_id => {
+                seq.prefill_offset.saturating_sub(chunk.start)
+            }
+            // The prompt finished (or its request failed and was dropped).
+            _ => len,
+        };
+        (self.chunked_prefill_seq.is_none(), forwarded)
     }
 
     /// Shorten a continuation piece to the paged KV blocks free now.
     ///
-    /// The plan was made before this tick's decode step took its blocks, and
-    /// a continuation whose block reservation fails aborts its request, so the
-    /// piece is halved until it fits rather than failed. When nothing fits
-    /// and no row is decoding, nothing will free a block by waiting, so the
-    /// planned piece runs and the continuation's own reservation reclaims or
-    /// fails exactly as the classic tick's does.
-    fn fit_continuation_to_kv(&self, seq_id: SequenceId, len: usize) -> usize {
-        let pool = self.engine.pool();
-        let Some(free) = pool.free_paged_block_budget() else {
-            return len;
+    /// The plan was made before this tick's decode step took its blocks. A
+    /// piece that does not fit first gets the reclaim that throws nothing
+    /// running away (spare decode pad rows, cold prompt-cache prefixes), then
+    /// is halved until it fits, so tight KV shortens the piece instead of
+    /// preempting a row for it. When not even one halving fits, the planned
+    /// piece runs and the continuation's own reservation
+    /// (`reserve_prefill_chunk_blocks`) reclaims, preempts or fails exactly as
+    /// the classic tick's continuation does, so a parked prompt never waits on
+    /// the whole batch draining.
+    fn fit_continuation_to_kv(&mut self, seq_id: SequenceId, len: usize) -> usize {
+        let fits = |s: &Self, n: usize| {
+            s.engine
+                .pool()
+                .free_paged_block_budget()
+                .is_none_or(|free| s.engine.pool().paged_blocks_to_append(seq_id, n) <= free)
         };
+        if fits(self, len) {
+            return len;
+        }
+        let need = self.engine.pool().paged_blocks_to_append(seq_id, len);
+        self.reclaim_chunk_blocks_without_preemption(need);
         let mut fit = len;
-        while fit > 0 && pool.paged_blocks_to_append(seq_id, fit) > free {
+        while fit > 0 && !fits(self, fit) {
             fit /= 2;
         }
-        if fit == 0 && self.active_batch.is_empty() {
-            return len;
-        }
-        fit
+        if fit == 0 { len } else { fit }
     }
 
     /// Admit the planned queued prompts in order. Consecutive prompts the plan
     /// finishes whole go through the cold-cohort batched prefill when two or
     /// more of them line up, as the classic Prefill tick does; a prompt the
     /// plan leaves partial starts its chunked prefill and parks.
-    fn run_budgeted_admissions(&mut self, admits: &[PlannedChunk]) {
+    /// Returns the prompt tokens the admitted pieces forwarded.
+    fn run_budgeted_admissions(&mut self, admits: &[PlannedChunk]) -> usize {
         let mut next = 0;
+        let mut ran = 0;
         while let Some(planned) = admits.get(next) {
             if self.prefill_queue.peek().map(|seq| seq.seq_id) != Some(planned.seq_id)
                 || self.active_batch.is_full()
@@ -258,14 +295,26 @@ impl BatchScheduler {
                 if taken == 0 {
                     break;
                 }
+                // The batched window is the planned rows from the head on:
+                // only the head id is re-checked because nothing else can
+                // reorder the queue inside one tick.
+                ran += admits[next..next + taken.min(admits.len() - next)]
+                    .iter()
+                    .map(|chunk| chunk.len)
+                    .sum::<usize>();
                 next += taken;
                 continue;
             }
             match self.with_prefill_chunk_override(planned.len, Self::admit_queue_head) {
-                HeadAdmission::Started | HeadAdmission::Dropped => next += 1,
+                HeadAdmission::Started => {
+                    ran += planned.len;
+                    next += 1;
+                }
+                HeadAdmission::Dropped => next += 1,
                 HeadAdmission::Deferred | HeadAdmission::Empty => break,
             }
         }
+        ran
     }
 
     /// Run `f` with the prefill piece size pinned to `chunk`, restoring the
