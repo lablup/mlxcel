@@ -5629,3 +5629,71 @@ fn nvfp4_vector_and_multi_row_paths_sum_rows_identically() {
         }
     }
 }
+
+/// Single-query decode SDPA with grouped query heads (the CUDA
+/// `sdpa_decode_gqa` kernels at head dim 256 and 512) against the
+/// materializing reference, with each KV group's query heads laid out as
+/// that group's query rows. Covers GQA factors 1, 2 and 8, a KV view into a
+/// larger cache, and a key count that is not a multiple of the split.
+#[test]
+fn single_query_decode_sdpa_matches_grouped_reference() {
+    random_seed(3650);
+    let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
+    for &(hq, hkv, d, kl, cap) in &[
+        (32, 16, 256, 513, 768),
+        (32, 4, 512, 513, 768),
+        (8, 8, 256, 37, 64),
+        (16, 2, 512, 1029, 1100),
+    ] {
+        let q = astype(&normal(&[1, hq, 1, d]), dtype::BFLOAT16);
+        let kc = astype(&normal(&[1, hkv, cap, d]), dtype::BFLOAT16);
+        let vc = astype(&normal(&[1, hkv, cap, d]), dtype::BFLOAT16);
+        let k = slice(&kc, &[0, 0, 0, 0], &[1, hkv, kl, d]);
+        let v = slice(&vc, &[0, 0, 0, 0], &[1, hkv, kl, d]);
+        let scale = 1.0 / (d as f32).sqrt();
+        let out = unsafe { fast_scaled_dot_product_attention(&q, &k, &v, scale, std::ptr::null()) };
+        let f = |a: &MlxArray| astype(a, dtype::FLOAT32);
+        let qg = reshape(&f(&q), &[1, hkv, hq / hkv, d]);
+        let reference =
+            unsafe { scaled_dot_product_attention(&qg, &f(&k), &f(&v), scale, std::ptr::null()) };
+        let reference = reshape(&reference, &[1, hq, 1, d]);
+        let got = crate::utils::array_to_vec_f32(&f(&out));
+        let want = crate::utils::array_to_vec_f32(&reference);
+        assert_eq!(got.len(), want.len());
+        let peak = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        for (i, (g, r)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                (g - r).abs() <= 1.0e-2 * peak,
+                "hq={hq} hkv={hkv} d={d} kl={kl} element {i}: {g} against reference {r} (max |ref| {peak})"
+            );
+        }
+    }
+}
+
+/// Decode-shaped SDPA timing loop for nsys (Gemma 4 31B sliding layer: 32
+/// query heads over 16 KV heads, head_dim 256, 513 keys in a 768-slot cache).
+/// Run with `--ignored` under `nsys profile`; it asserts nothing.
+#[test]
+#[ignore]
+fn sdpa_decode_timing_loop() {
+    let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
+    for &(hq, hkv, d, kl, cap) in &[(32, 16, 256, 513, 768), (32, 4, 512, 513, 768)] {
+        let q = astype(&normal(&[1, hq, 1, d]), dtype::BFLOAT16);
+        let kc = astype(&normal(&[1, hkv, cap, d]), dtype::BFLOAT16);
+        let vc = astype(&normal(&[1, hkv, cap, d]), dtype::BFLOAT16);
+        let k = slice(&kc, &[0, 0, 0, 0], &[1, hkv, kl, d]);
+        let v = slice(&vc, &[0, 0, 0, 0], &[1, hkv, kl, d]);
+        eval(&q);
+        eval(&k);
+        eval(&v);
+        let t = std::time::Instant::now();
+        for _ in 0..200 {
+            let o = unsafe { fast_scaled_dot_product_attention(&q, &k, &v, 1.0, std::ptr::null()) };
+            eval(&o);
+        }
+        eprintln!(
+            "sdpa hq={hq} hkv={hkv} d={d} kl={kl}: {:.1} us/call wall",
+            t.elapsed().as_secs_f64() * 1e6 / 200.0
+        );
+    }
+}

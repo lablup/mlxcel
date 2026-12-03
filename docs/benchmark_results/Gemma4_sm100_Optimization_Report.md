@@ -497,6 +497,31 @@ Under `MLXCEL_NVFP4_W4A4_MLP=1` the loader now stacks each layer's gate and up N
 
 The two quantization kernels stay at 3.5 us (input, 336 groups) and 6.3 us (GeGLU, 1344 groups) whether a group is one thread's work or split over four lanes with a shuffle for the amax, so their time is not the per-thread arithmetic; the four-lane form is kept since it is no slower. What remains between this MLP and SGLang's is these two kernels (about 10 us against SGLang's 4.3), the down GEMM (19.3 against 14.9 us on the same 42 output tiles) and the gate/up GEMM (about 3 to 5 us).
 
+## Step 21: decode attention that reads each KV head once (default)
+
+A layer-by-layer trace put the attention core, not the MLP, at the head of the gap: on a sliding layer the q/k norms, RoPE, cache writes and `sdpa_vector`'s two passes took 27.7 us against SGLang's 15.4, and the ten full-attention layers (head dim 512, which `sdpa_vector` does not take) ran the materializing fallback: a batched cuBLAS GEMV for the scores, a softmax, a second GEMV and three elementwise kernels, about 30 us each. `kernel_sdpav_2pass_1` spent 12 to 14 us reading about 8 MB of keys and values at 513 keys. It gives each query head its own blocks, so with 32 query heads over 16 KV heads every key is read twice, and each warp walks its keys one dependent round at a time; loading four keys per warp before scoring them made it slower (15.5 us), so the time was not the load latency of a single warp.
+
+The new kernels follow FlashInfer's decode layout. `mlxcel_sdpa_decode_split` gives a block one KV head, up to four of the query heads that share it, and one slice of the keys (at least 16, about four blocks per SM); each warp takes every fourth key of the slice with 16-byte loads, two keys in flight, and keeps an online softmax per query head, and the warps meet in shared memory to write one partial per query head and slice. `mlxcel_sdpa_decode_combine` folds the slices with one block per query head, splitting the slices over four thread groups so a thread loads a quarter of them. Sinks are applied in the combine. It takes single-query decode at head dim 256 and 512 with a GQA factor of 1, 2, 4 or 8, and `supports_sdpa_vector` now accepts head dim 512 for that shape only.
+
+| Kernel time, isolated (513 keys of a 768-slot cache) | Before | After |
+|---|---|---|
+| head dim 256, 32 query / 16 KV heads | 13.9 + 4.6 us (2-pass) | 4.6 + 3.3 us |
+| head dim 512, 32 query / 4 KV heads | about 30 us (GEMV, softmax, GEMV, elementwise) | 7.1 + 3.3 us |
+| In the model (535 to 575 keys) | 16.5 us sliding, about 30 us full | 9.1 us sliding, 12.2 us full |
+
+Slices of 8 keys made the head-dim-512 split 10.2 us, because 65 slices of 4 query heads wrote 4 MB of partials; 16 keys is the default (`MLXCEL_SDPA_DECODE_MIN_CHUNK`).
+
+| pp512/tg256, graphs on, warmup 200 | `MLXCEL_SDPA_DECODE_GQA=0` | default |
+|---|---|---|
+| W4A16 | 93.36, 85.66 | **99.67, 99.34** |
+| `MLXCEL_NVFP4_W4A4_MLP=1` | 102.69, 102.96 | **110.18, 110.44** |
+
+The arithmetic is the same online softmax in fp32 with a different summation order. `single_query_decode_sdpa_matches_grouped_reference` checks four shapes (GQA 1, 2 and 8, head dim 256 and 512, a KV view into a larger cache, a key count that does not divide into the slices) against the materializing reference within 1% of the peak output, and fails when the combine drops one slice. A decode-width trace (`MLXCEL_TRACE_BATCH_ROWS=1`, 512 tokens of context, 192 positions) disagrees with the old kernels on 0 of 121 decided positions, and greedy output on three chat prompts is identical for 400 tokens.
+
+Two side findings. Split-K for the W4A4 down GEMM (CUTLASS's stream-K scheduler in split-K mode, 3 splits so 126 CTAs instead of 42) left it at 20.0 us, so that GEMM is not short of SMs; it was reverted. It needed a counter-clearing node before the GEMM, and MLX's encoder hands its pending inputs to the next node added, so the GEMM had to declare its operands again after that node or the graph ran it unordered (wrong results, sometimes a hang). Separately, every engine tried degenerates on this instruction-tuned checkpoint when given raw text without its chat template (vLLM: "when when when la la la" from the first tokens; mlxcel: repeated words after 100 to 150 tokens, the same in both attention arms), so greedy comparisons here use the chat template.
+
+The Metal backend already has its own GQA-aware decode kernels; the ROCm overlay keeps the upstream vector kernels and could take the same change, which needs hardware to measure.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -524,6 +549,8 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | bf16 attention GEMVs: q/k/v in one launch | measured, Step 16: one GEMV saves 1.6 ms of kernel time and no wall time, since the graph already runs q, k and v concurrently; stays opt-in |
 | bf16 GEMV memory depth (FlashInfer direct GEMV) | done, Step 18 (90.9 to 92.8 tok/s), all CUDA bf16/f16 single-vector GEMVs |
 | W4A4 MLP with static activation scales, one primitive | done as opt-in, Steps 19 and 20 (92.7 to 101 to 103 tok/s with gate and up as one GEMM); quality not shown better or worse than W4A16 |
+| Decode attention: KV read once per KV head, head dim 512 on a fused path | done, Step 21 (93 to 99.5 tok/s W4A16, 103 to 110 W4A4) |
+| W4A4 down GEMM split-K (stream-K scheduler) | measured, Step 21: 42 to 126 CTAs left it at 20 us; reverted |
 | Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |

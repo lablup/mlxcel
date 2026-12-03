@@ -285,3 +285,17 @@ s20-06,2026-12-03,20-w4a4-gate-up,model,W4A4 MLP stacked gate/up + 4-lane quant,
 s20-07,2026-12-03,20-w4a4-gate-up,model,W4A4 gate/up GEMM 43008 rows,test-fast,on,pp512/tg64,kernel_time,24.6,us,27.5 in a second trace
 s20-08,2026-12-03,20-w4a4-gate-up,model,W4A4 MLP layer time,test-fast,on,pp512/tg64,layer_time,139,us,MLP 55 us
 s20-09,2026-12-03,20-w4a4-gate-up,model,load-time peak W4A4 stacked,test-fast,on,pp512/tg256,memory,40.44,GB,W4A16 38.55
+s21-01,2026-12-03,21-decode-attention,model,sdpa_vector 2-pass (GQA off),test-fast,on,pp512/tg256 warmup200,decode,93.36,tok/s,MLXCEL_SDPA_DECODE_GQA=0
+s21-02,2026-12-03,21-decode-attention,model,sdpa_vector 2-pass (GQA off),test-fast,on,pp512/tg256 warmup200,decode,85.66,tok/s,MLXCEL_SDPA_DECODE_GQA=0
+s21-03,2026-12-03,21-decode-attention,model,GQA decode attention,test-fast,on,pp512/tg256 warmup200,decode,99.67,tok/s,
+s21-04,2026-12-03,21-decode-attention,model,GQA decode attention,test-fast,on,pp512/tg256 warmup200,decode,99.34,tok/s,
+s21-05,2026-12-03,21-decode-attention,model,W4A4 MLP + sdpa_vector 2-pass,test-fast,on,pp512/tg256 warmup200,decode,102.69,tok/s,MLXCEL_NVFP4_W4A4_MLP=1 MLXCEL_SDPA_DECODE_GQA=0
+s21-06,2026-12-03,21-decode-attention,model,W4A4 MLP + sdpa_vector 2-pass,test-fast,on,pp512/tg256 warmup200,decode,102.96,tok/s,MLXCEL_NVFP4_W4A4_MLP=1 MLXCEL_SDPA_DECODE_GQA=0
+s21-07,2026-12-03,21-decode-attention,model,W4A4 MLP + GQA decode attention,test-fast,on,pp512/tg256 warmup200,decode,110.18,tok/s,MLXCEL_NVFP4_W4A4_MLP=1
+s21-08,2026-12-03,21-decode-attention,model,W4A4 MLP + GQA decode attention,test-fast,on,pp512/tg256 warmup200,decode,110.44,tok/s,MLXCEL_NVFP4_W4A4_MLP=1
+s21-09,2026-12-03,21-decode-attention,kernel,sdpav 2-pass d256 kl513,test-fast,on,isolated,kernel_time,18.5,us,13.9 + 4.6
+s21-10,2026-12-03,21-decode-attention,kernel,GQA split+combine d256 kl513,test-fast,on,isolated,kernel_time,7.9,us,4.6 + 3.3
+s21-11,2026-12-03,21-decode-attention,kernel,GQA split+combine d512 kl513,test-fast,on,isolated,kernel_time,10.4,us,7.1 + 3.3; fallback about 30 us
+s21-12,2026-12-03,21-decode-attention,model,decode-width logit trace,test-fast,on,README 192 positions after 512,decided_disagreement,0,positions,0 of 121
+s21-13,2026-12-03,21-decode-attention,model,W4A4 down GEMM split-K 3,test-fast,on,pp512/tg64 nsys,kernel_time,20.0,us,42x3 CTAs; 19.4 without split; reverted
+s21-14,2026-12-03,21-decode-attention,model,W4A4 split-K auto,test-fast,on,pp512/tg256 warmup200,decode,101.29,tok/s,MLXCEL_NVFP4_W4A4_MLP=1; 100.81 without
