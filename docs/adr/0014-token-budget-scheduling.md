@@ -61,7 +61,17 @@ where `D` is the decode step at the measured concurrency, `D_lin` its non-attent
 
 **Decision rule.** Measure on the B200 with `nvidia/Gemma-4-31B-IT-NVFP4` at c=32: `D`, `D_lin` from an nsys trace of the replayed decode graph, and `P` at `C` in {256, 512, 1024}. If `saving` is at least 15% at c=32 with the chosen budget, open a follow-up issue for a fused ragged decode+prefill forward for Gemma 4 on CUDA and link it here; otherwise record the rejection here with the B200 numbers. This ADR does not implement the fused forward either way.
 
-**Status of the measurement.** The B200 is not available on the development host, so the rule is evaluated in the B200 follow-up issue of epic #3671. GB10 values are not a substitute: the GB10 decode step is launch-bound and bimodal (ADR 0005's appendix and the #755 lessons), and the host is shared. GB10 indicative serving numbers from the PR that introduced this ADR (#3670) are in that PR's body, labeled as such.
+**Status of the measurement.** The B200 is not available on the development host, so the rule is evaluated in the B200 follow-up issue of epic #3671. GB10 values are not a substitute: the GB10 decode step is launch-bound and bimodal (ADR 0005's appendix and the #755 lessons), and the host is shared.
+
+**GB10 indicative values (not the decision input).** Measured on one GB10 (sm_121, shared host, load average 6 to 9) with `llama-3.2-1b-instruct-4bit`, `--parallel 32`, `scripts/bench/serving_compare.py` at 512x128, two interleaved rounds per arm. They come from serving metrics, not from nsys, so `D_lin` and therefore `saving` are not measured here:
+
+| Term | GB10 value | Source |
+|---|---|---|
+| `D` (c=32) | about 52 ms | mean TPOT at c=32 with the budget unset (51.5 and 51.8 ms), which includes the interleaved admission ticks |
+| `P` (C=512) | about 10,700 tokens/s | 512 tokens over the c=1 mean TTFT (47.6 and 48.1 ms), which includes HTTP and tokenization overhead |
+| `D_lin`, `saving` | not measured | needs an nsys trace of the replayed decode graph; B200 follow-up |
+
+The same runs give the indicative effect of `--max-num-batched-tokens 4096` at c=32: mean TTFT 966 to 631 ms (about -35%, both rounds), mean TPOT 51.6 to 55.5 ms (about +7.5%), output throughput about -4%. More prompts reach decode sooner, so each step decodes a fuller batch and carries prefill. Whether a fused forward recovers that TPOT is exactly what the B200 `saving` decides.
 
 ### The CUDA default
 
