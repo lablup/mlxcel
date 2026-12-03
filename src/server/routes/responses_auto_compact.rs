@@ -21,6 +21,10 @@
 //! same [`compact_history_counted`] and [`ResponsesCompactionBackend`] as
 //! `POST /v1/responses/compact`, and generation runs on the compacted
 //! context. The response output then starts with the `compaction` item.
+//! Unlike that route, a history longer than the window is compacted too: a
+//! summarized prefix too long for one summary pass is folded in bounded
+//! passes (issue #2523). The summary budget follows the window, and a
+//! summary cut at it is retried once with a larger budget.
 //!
 //! For every `context_management` request, compacted or not, generation is
 //! capped at the context left after the prompt (Blaizzy/mlx-vlm#2458), and a
@@ -138,10 +142,19 @@ impl AutoCompaction {
     }
 }
 
-/// Summary output budget of an automatic pass: 1/16 of the context, between
-/// 128 and 1024 tokens (upstream's automatic default).
+/// Summary output budget of an automatic pass: 1/8 of the context, between
+/// 256 and 1024 tokens (upstream's automatic budget).
 fn auto_summary_tokens(context_tokens: usize) -> usize {
-    (context_tokens / 16).clamp(128, 1024)
+    (context_tokens / 8).clamp(256, 1024)
+}
+
+/// Budget of the one retry an automatic pass cut at `summary_tokens` gets:
+/// twice that, at most 1/4 of the context, and never below `summary_tokens`
+/// (upstream's automatic retry). Equal to `summary_tokens` means no retry.
+fn auto_retry_tokens(context_tokens: usize, summary_tokens: usize) -> usize {
+    (context_tokens / 4)
+        .min(summary_tokens * 2)
+        .max(summary_tokens)
 }
 
 fn context_length_exceeded(message: String) -> ErrorResponse {
@@ -159,6 +172,9 @@ fn context_length_exceeded(message: String) -> ErrorResponse {
 ///
 /// A history with no safe split point proceeds uncompacted while it still
 /// fits; every other compaction failure is returned, and nothing is replaced.
+/// A history over the window is folded in bounded passes
+/// ([`CompactionLimits::multi_pass`]); one whose newest turn alone fills the
+/// window still fails with `context_length_exceeded`.
 pub(crate) async fn apply_auto_compaction(
     state: &AppState,
     live: &std::sync::Arc<LiveSettings>,
@@ -190,11 +206,13 @@ pub(crate) async fn apply_auto_compaction(
     template.context_management = None;
     // The summary pass is one non-streamed generation.
     template.stream = false;
+    let summary_tokens = auto_summary_tokens(context_tokens);
     let backend = ResponsesCompactionBackend {
         state,
         live,
         template: &template,
-        summary_tokens: auto_summary_tokens(context_tokens),
+        summary_tokens,
+        retry_tokens: Some(auto_retry_tokens(context_tokens, summary_tokens)),
         media: MediaCache::default(),
     };
     let tokens_before = backend
@@ -223,6 +241,7 @@ pub(crate) async fn apply_auto_compaction(
     let limits = CompactionLimits {
         context_tokens,
         keep_tokens: default_keep_tokens(context_tokens),
+        multi_pass: true,
     };
     let outcome = match compact_history_counted(&backend, items, limits, tokens_before).await {
         Ok(outcome) => outcome,
