@@ -147,11 +147,13 @@ fn qwen4_moe_builds_without_the_head_are_refused_by_name() {
 /// The B=1 MTP gate by Apple GPU generation (issue #1217) applies to this
 /// family unchanged: `qwen4_exp` and `qwen4_moe` load on the same
 /// batch-capable `Qwen4ExpModel`, so the static default keeps MTP off on
-/// generation 13 (M1, M2), where a multi-token verify does not amortize, and
-/// on from M3. The adaptive policy falls back to that default for an
-/// ambiguous profile, which is where the `oQ4e-mtp` pairing measured on an
-/// M1 Ultra landed (estimated speedup 1.14); the FP8 pairing's 0.73 declines
-/// on any host. `MLXCEL_ENABLE_MTP_B1=1` still forces the burst on.
+/// Apple GPU generations 13 and 14 (M1, M2), where a multi-token verify does
+/// not amortize, and on from M3. The adaptive policy falls back to that
+/// default for an ambiguous profile, which is where the `oQ4e-mtp` pairing
+/// measured on an M1 Ultra landed (estimated speedup 1.14); an estimate in
+/// the decline zone, such as the FP8 pairing's 0.73 on that host, declines
+/// whatever the static default. `MLXCEL_ENABLE_MTP_B1=1` still forces the
+/// burst on.
 #[test]
 fn qwen4_moe_mtp_follows_the_apple_gpu_generation_gate() {
     use mlxcel_core::generate::LanguageModel;
