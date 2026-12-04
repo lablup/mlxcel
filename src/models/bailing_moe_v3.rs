@@ -1862,3 +1862,7 @@ impl LanguageModel for BailingMoeV3Model {
 #[cfg(test)]
 #[path = "bailing_moe_v3_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "bailing_moe_v3_mla_parity_tests.rs"]
+mod mla_parity_tests;

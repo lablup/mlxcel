@@ -160,6 +160,8 @@ pub mod apertus;
 pub mod arcee;
 pub mod baichuan;
 pub mod bailing_hybrid;
+#[cfg(test)]
+pub(crate) mod bailing_mla_parity_oracle;
 pub mod bailing_moe;
 pub mod bailing_moe_linear;
 pub mod bailing_moe_v3;

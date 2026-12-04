@@ -2340,3 +2340,7 @@ impl LanguageModel for BailingHybridModel {
 #[cfg(test)]
 #[path = "bailing_hybrid_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "bailing_hybrid_mla_parity_tests.rs"]
+mod mla_parity_tests;
