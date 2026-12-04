@@ -284,11 +284,12 @@ impl BatchScheduler {
             match action {
                 BatchSchedulerAction::Prefill(seq_id) => {
                     // Admission / chunked-prefill interleave / preemption all
-                    // change batch membership; tear down any prebuilt lookahead
-                    // (trimming its speculative KV) before the prefill runs so
-                    // the next decode rebuilds against the new batch (#632
-                    // invalidation).
-                    self.discard_lookahead();
+                    // change batch membership. A pipelined decode-graph
+                    // lookahead is kept for the next decode tick to join the
+                    // new rows to (#3669, `admission_join`); any other is torn
+                    // down (trimming its speculative KV) before the prefill
+                    // runs (#632 invalidation).
+                    self.prepare_admission();
                     // Use batched prefill when max_batch_prefill > 1 and at
                     // least 2 requests are waiting, otherwise take the regular
                     // single-request path so there is zero overhead for the
@@ -323,14 +324,16 @@ impl BatchScheduler {
                     // explains why that split is the useful experiment.
                     //
                     // Same #632 invalidation invariant as the Prefill arm.
-                    // Like the SpeculativeRound arm's discard, this is a
-                    // guaranteed no-op rather than load-bearing cleanup:
-                    // `lookahead_safe()` returns false whenever a chunked
-                    // prefill is parked, so no lookahead can exist on any tick
-                    // that reaches here, and the decode below cannot build one.
-                    // Kept so the invariant holds by construction if that
-                    // precondition ever changes.
-                    self.discard_lookahead();
+                    // Without the admission join this discard is a no-op kept
+                    // for the invariant: `lookahead_safe()` is false while a
+                    // chunked prefill is parked, so no lookahead exists here.
+                    // With the join (#3669, CUDA) the decode keeps and primes
+                    // one, and `prepare_admission` settles it before the chunk
+                    // runs, as in `execute_budgeted_step`.
+                    let join = self.admission_joins_pipeline();
+                    if !join {
+                        self.discard_lookahead();
+                    }
                     // Decode runs first, against the id set `decide_action`
                     // captured. The terminal chunk calls `finish_prefill`,
                     // which admits the prompt into the active batch; decoding
@@ -338,6 +341,9 @@ impl BatchScheduler {
                     // freshly admitted sequence start decoding on the next one.
                     self.execute_decode_step(&ids);
                     self.batch_observability.record_scheduler_step();
+                    if join {
+                        self.prepare_admission();
+                    }
                     // Count the tick only when a chunk really ran. The counter
                     // is this prototype's dispatch proof, so it must not move
                     // on a tick where the parked sequence was already drained
@@ -350,6 +356,14 @@ impl BatchScheduler {
                     // in-flight speculative slice, if any (issue #734).
                     self.speculative_slice_yielded = false;
                     self.publish_metrics();
+                }
+                BatchSchedulerAction::BudgetedStep(ids) => {
+                    // Issue #3670 (`--max-num-batched-tokens`): decode every
+                    // active row, then the prefill pieces the budget planned,
+                    // in this tick. See `budgeted_step.rs`.
+                    // Metrics publish at the top of the loop, as for Decode.
+                    self.execute_budgeted_step(&ids);
+                    self.speculative_slice_yielded = false;
                 }
                 BatchSchedulerAction::SpeculativeRound => {
                     // Same invariant as the Prefill arm: any action that can

@@ -95,7 +95,7 @@ impl BatchScheduler {
             engine: Engine::new(model, CachePool::new(pool_capacity)),
             prefill_queue: PrefillQueue::with_capacity(max_queue_depth),
             active_batch: ActiveBatch::new(max_batch_size),
-            tokenizer,
+            tokenizer: Arc::new(tokenizer),
             forced_reasoning_message: std::cell::RefCell::new(None),
             sleep_idle: None,
             idle_sleep_due: false,
@@ -130,6 +130,9 @@ impl BatchScheduler {
             // `with_prefill_grant_interval` overrides this later with an
             // explicit CLI value when one was passed.
             prefill_grant_interval: resolve_prefill_grant_interval(None),
+            max_num_batched_tokens: super::super::tick_policy::max_num_batched_tokens_default(),
+            pending_budgeted_step: None,
+            prefill_chunk_override: None,
             paged_admission_watermark: DEFAULT_KV_ADMISSION_WATERMARK,
             decode_ticks_since_prefill_grant: 0,
             shutdown_requested: false,
@@ -208,6 +211,13 @@ impl BatchScheduler {
             decode_lookahead: None,
             step_inputs: Default::default(),
             decode_padding: mlxcel_core::step_inputs::padding_enabled(),
+            decode_graph_mode: mlxcel_core::step_graph::mode(),
+            decode_graph_max_bucket: mlxcel_core::step_graph::max_bucket(),
+            decode_graph_pipeline: mlxcel_core::step_graph::pipeline_requested(),
+            admission_join: admission_join::admission_join_requested(),
+            #[cfg(test)]
+            admission_joins: 0,
+            output_worker: None,
             decode_pad_rows: Vec::new(),
             #[cfg(test)]
             decode_padded_forwards: 0,
@@ -257,6 +267,21 @@ impl BatchScheduler {
     pub fn with_prefill_grant_interval(mut self, configured: Option<usize>) -> Self {
         self.prefill_grant_interval = resolve_prefill_grant_interval(configured);
         self
+    }
+
+    /// Set the per-step token budget (`--max-num-batched-tokens`, issue
+    /// #3670). `None` keeps the classic tick alternation; `Some(n)` runs the
+    /// budgeted planner whenever the scheduler can (see
+    /// `BatchScheduler::budget_engaged`). `Some(0)` is treated as unset;
+    /// startup refuses it before it gets here.
+    pub fn with_max_num_batched_tokens(mut self, budget: Option<usize>) -> Self {
+        self.max_num_batched_tokens = budget.filter(|&n| n > 0);
+        self
+    }
+
+    /// Returns the configured per-step token budget. Exposed for tests.
+    pub fn max_num_batched_tokens(&self) -> Option<usize> {
+        self.max_num_batched_tokens
     }
 
     /// Install the paged KV admission watermark (issue #2088,

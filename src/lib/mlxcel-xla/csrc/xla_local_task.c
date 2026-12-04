@@ -43,6 +43,35 @@
 #include <iree/hal/local/loaders/registration/init.h>
 #include <iree/task/api.h>
 
+#if defined(__linux__)
+// Defined by the ROCm overlay's rocm.cpp (lablup/mlxcel#3599) when the build
+// links MLX's ROCm backend, and null otherwise: weak, so CPU and CUDA builds
+// link without it. Writes the mixed-runtime message into `out` (truncated,
+// NUL-terminated) and returns its full length, 0 when every ROCm library
+// loaded in the process comes from one directory.
+extern size_t mlx_rocm_mixed_runtime_error(char* out, size_t out_size)
+    __attribute__((weak));
+#endif
+
+// The ROCm guard in rocm.cpp runs during static initialization, before the
+// IREE HIP HAL driver dlopens librccl.so, so a system RCCL picked up beside a
+// bundled HIP runtime would go unnoticed. Run it again once a device is open.
+static iree_status_t xla_check_single_rocm_runtime(void) {
+#if defined(__linux__)
+  if (!mlx_rocm_mixed_runtime_error) return iree_ok_status();
+  char message[2048];
+  size_t length = mlx_rocm_mixed_runtime_error(message, sizeof(message));
+  if (length == 0) return iree_ok_status();
+  return iree_make_status(
+      IREE_STATUS_FAILED_PRECONDITION,
+      "[runtime-init] %s%s\nA runtime bundle for a build with the IREE HIP "
+      "backend needs package_linux_rocm_runtime.py --with-rccl.",
+      message, length >= sizeof(message) ? " ..." : "");
+#else
+  return iree_ok_status();
+#endif
+}
+
 // IREE's `--task_topology_max_group_count` default: the cap on workers when
 // the count comes from the physical-core query.
 #define XLA_LOCAL_TASK_MAX_GROUP_COUNT 64
@@ -168,8 +197,14 @@ iree_status_t xla_open_device(iree_runtime_instance_t* instance,
                               iree_hal_device_t** out_device) {
   *out_device = NULL;
   if (!xla_device_uri_is_local_task(device_uri)) {
-    return iree_runtime_instance_try_create_default_device(
-        instance, iree_make_cstring_view(device_uri), out_device);
+    IREE_RETURN_IF_ERROR(iree_runtime_instance_try_create_default_device(
+        instance, iree_make_cstring_view(device_uri), out_device));
+    iree_status_t status = xla_check_single_rocm_runtime();
+    if (!iree_status_is_ok(status)) {
+      iree_hal_device_release(*out_device);
+      *out_device = NULL;
+    }
+    return status;
   }
   iree_status_t status = xla_open_local_task_device(
       local_task_workers, iree_runtime_instance_host_allocator(instance),

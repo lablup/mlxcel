@@ -38,6 +38,9 @@
 //! - `d1_omni`: the LiquidAI d1-omni scorer (`d1_omni`): a bidirectional
 //!   LFM2 trunk over a media prefix (images or audio) read by the marker
 //!   head.
+//! - `d1_lfm3`: the LiquidAI d1 checkpoints on LFM3 (`lfm3_vl` and
+//!   `lfm3_omni` with `D1Model`): set attention over packed questions, read
+//!   at the option tokens of the tied head.
 //! - `head_layers`, `marker_head`: head building blocks shared across
 //!   families (linear, GELU, masked multi-head attention; the pre-norm
 //!   marker decision head and its calibration).
@@ -75,6 +78,7 @@ pub(crate) mod clef_media;
 pub(crate) mod clef_sequence;
 pub mod cli;
 pub(crate) mod d1;
+pub(crate) mod d1_lfm3;
 pub(crate) mod d1_omni;
 pub(crate) mod d1_prompt;
 pub(crate) mod decider2;

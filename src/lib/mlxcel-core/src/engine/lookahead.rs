@@ -53,6 +53,26 @@ pub fn lookahead_feedback_input(tokens: &MlxArray) -> UniquePtr<MlxArray> {
 }
 
 impl<M: LanguageModel> Engine<M> {
+    /// Whether `id` keeps every layer in pool-backed layer state (paged
+    /// `KVCache` layers and paged sliding layers, as Gemma 4 does with paged
+    /// sliding state, #3324), which the default
+    /// [`LanguageModel::rewind_layer_state`] unwinds exactly through the
+    /// pool's block tables. A family that keeps any other per-sequence state
+    /// (recurrent layers, a dense ring, an undo log) has a layer that is not
+    /// pool-backed, so it does not qualify.
+    ///
+    /// The scheduler uses this only for pipelined decode-graph ticks (issue
+    /// #3669), which exist on CUDA only, so a family that
+    /// [`Self::can_unwind_lookahead`] refuses keeps its synchronous path on
+    /// every other backend.
+    ///
+    /// Used by: `BatchScheduler::lookahead_params_with`
+    pub fn pool_layer_state_unwinds(&self, id: SequenceId) -> bool {
+        self.pool.layer_state(id).is_some_and(|layers| {
+            !layers.is_empty() && layers.iter().all(crate::cache::LayerState::is_pool_backed)
+        })
+    }
+
     /// Whether [`Engine::unwind_appends`] undoes a pipelined step's
     /// speculative appends on `id` exactly, so the sequence may decode on the
     /// lookahead pipeline.

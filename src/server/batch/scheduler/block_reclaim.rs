@@ -388,7 +388,13 @@ impl BatchScheduler {
                     seq.prefill_start_offset,
                     splits,
                     cursor,
-                    self.prefill_chunk_for_tick(),
+                    // Under a token budget a piece can be as long as the
+                    // planner's ceiling, not the contended chunk (#3670).
+                    if self.budget_engaged() {
+                        self.prefill_chunk_policy.alone
+                    } else {
+                        self.prefill_chunk_for_tick()
+                    },
                     caps,
                 )
             };
@@ -407,6 +413,26 @@ impl BatchScheduler {
                 .pool()
                 .paged_blocks_to_append(seq.seq_id, remaining + pad)
         })
+    }
+
+    /// Free `need` blocks for the parked chunked prefill's next piece without
+    /// costing any request its work: release spare decode pad rows and evict
+    /// cold prompt-cache prefixes, never preempt and never drop a queued
+    /// request's adopted prefix. Reads the pool figure, since the parked
+    /// prefill's own reservation is what it is reclaiming for. Used by the
+    /// per-step token budget (#3670) before it shortens a continuation.
+    pub(super) fn reclaim_chunk_blocks_without_preemption(&mut self, need: usize) -> bool {
+        if Unreserved(&mut *self)
+            .free_blocks()
+            .is_none_or(|free| free >= need)
+        {
+            return true;
+        }
+        // Eviction changes nothing a prebuilt lookahead read, but releasing
+        // pad rows does; the budgeted step has discarded it already, so this
+        // keeps the #632 invariant explicit at no cost.
+        self.discard_lookahead();
+        reclaim_blocks(&mut Unreserved(self), need, usize::MAX, None, false).fits
     }
 
     /// Paged blocks acquirable without reclaim once the parked chunked

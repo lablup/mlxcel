@@ -194,6 +194,7 @@ mod tests {
         let prompt_tokens = vec![1; prompt_len];
         let decode_state = StreamingDecodeState::new(&tokenizer, &prompt_tokens);
         let seq = SequenceInfo {
+            routed: None,
             bounds: Default::default(),
             retention: Default::default(),
             seq_id: SequenceId::from_raw(id),

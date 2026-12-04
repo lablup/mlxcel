@@ -91,6 +91,43 @@ std::optional<mlx::core::array> stage(
     mlx::core::Dtype dtype,
     const mlx::core::Shape& shape);
 
+// Issue #3669: stage an array of `dtype` and `shape` in the head region like
+// `stage`, but take its bytes from the leading elements of the device array
+// `src` instead of the host: the upload copies them device to device after
+// the host bytes. `src` must have a buffer now (evaluated, or scheduled on
+// the same stream, whose kernels the upload's commit puts ahead of the
+// copy), the same item size and be row-contiguous; otherwise, or when the
+// region has no room, nothing is staged. The layout is exactly what `stage`
+// would give the same shape, so a step fed this way keys like one staged
+// from the host. `src` is held until this slot is reused.
+std::optional<mlx::core::array> stage_from_device(
+    const std::shared_ptr<State>& state,
+    const mlx::core::array& src,
+    mlx::core::Dtype dtype,
+    const mlx::core::Shape& shape);
+
+// Upload the step's staged bytes now (issue #3668): commit MLX's pending
+// graph, then one `cudaMemcpyAsync` per used extent, exactly what evaluating
+// the upload node does. The node then evaluates to the buffer without
+// another copy. A decode-graph step calls this before it launches a captured
+// graph, which reads the buffer but holds no upload node.
+void flush(State& state);
+
+// Mark every staged view of this step as consumed: a replayed graph read
+// them from the buffer without evaluating the lazy views.
+void mark_consumed(State& state);
+
+// A hash of this step's staging layout so far: the region, offset, reserved
+// size, dtype and shape of every staged array, in call order. Two steps with
+// the same hash placed every array at the same device address.
+uint64_t layout_hash(const State& state);
+
+// Make this step's layout address-stable (issue #3668): tail requests are
+// placed in the head region, so with `reserve_bytes` the offsets of a step
+// depend on the call sequence alone and the whole step is one upload extent.
+// Reset by `begin_step`.
+void pin_layout(State& state);
+
 Stats stats(const State& state);
 
 // Device address of the buffer, for an address-stability assertion.

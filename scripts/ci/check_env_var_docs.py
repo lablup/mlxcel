@@ -419,10 +419,13 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     )),
     ("test-only: checkpoint, image or device input of an opt-in real-model "
      "test in a *_tests.rs or tests.rs module", (
+        "MLXCEL_BUDGET_TEST_MODEL",
         "MLXCEL_FLOOR_MODEL",
         "MLXCEL_GEMMA3_MODEL",
         "MLXCEL_LLAMA3_MODEL",
         "MLXCEL_QWEN3_MODEL",
+        "MLXCEL_DECODE_GRAPHS_MODEL",
+        "MLXCEL_DECODE_GRAPHS_FP8",
         "MLXCEL_STEP_INPUTS_MODEL",
         "MLXCEL_STEP_INPUTS_FP8",
         "MLXCEL_TEST_GRANITE_DOCLING_TOKENIZER",

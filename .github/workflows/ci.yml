@@ -302,6 +302,9 @@ jobs:
               - 'scripts/ci/mlx_pinned_commit.sh'
               - 'build.rs'
               - 'src/lib/mlxcel-core/build.rs'
+              # rocm_runtime_dir_test.sh checks that the IREE shim reruns the
+              # mixed-runtime guard (#3599).
+              - 'src/lib/mlxcel-xla/csrc/xla_local_task.c'
             # The OpenAPI contract, its generated DTO, the requirement map and
             # the fixtures. The checker reads docs/webui/** and
             # tests/fixtures/webui/** and nothing else, so a frontend component

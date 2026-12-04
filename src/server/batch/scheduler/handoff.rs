@@ -401,6 +401,7 @@ impl BatchScheduler {
         let decode_state = StreamingDecodeState::new(&self.tokenizer, &prompt_tokens);
         let sampler = RowSampler::new(&sampling);
         let seq = SequenceInfo {
+            routed: None,
             retention: Default::default(),
             seq_id,
             state: SequenceState::Queued,
@@ -535,6 +536,7 @@ impl BatchScheduler {
 
         let sampler = RowSampler::new(&sampling);
         let seq = SequenceInfo {
+            routed: None,
             retention: Default::default(),
             seq_id,
             state: SequenceState::Decoding,
