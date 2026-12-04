@@ -632,6 +632,25 @@ async fn a_turn_too_long_for_any_pass_fails_without_summarizing() {
 }
 
 #[tokio::test]
+async fn a_history_beyond_what_the_pass_bound_can_fold_fails_before_any_work() {
+    let size = 300;
+    let room = one_turn_per_pass_room(size, "H");
+    let context = room * 2;
+    // Each turn is about half a window, so this is well over nine windows.
+    let items = turns_history(4 * (MAX_SUMMARY_PASSES + 1), size);
+    assert!(tokens(&items) > context * (MAX_SUMMARY_PASSES + 1));
+    let backend = FakeBackend::with_pass_room("H", room);
+    let err = compact_history(&backend, items, multi_pass_limits(context))
+        .await
+        .expect_err("a history no pass budget can fold is refused");
+    assert!(
+        matches!(&err, CompactionError::ContextLengthExceeded(message) if message.contains("can fold")),
+        "{err:?}"
+    );
+    assert!(backend.heads().is_empty(), "no pass ran");
+}
+
+#[tokio::test]
 async fn a_newest_turn_that_fills_the_window_fails_before_any_pass() {
     let size = 300;
     let room = one_turn_per_pass_room(size, "H");

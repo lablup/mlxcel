@@ -506,7 +506,9 @@ as the selection above, so a `function_call` never leaves its
 come out shorter than what it read, and the compacted context must leave room
 for output; otherwise the request fails with `context_length_exceeded`, as it
 does when a single turn is too long for one pass, when the newest turn alone
-fills the window, or when 8 passes are not enough. Each pass is one more
+fills the window, or when 8 passes are not enough. A history above nine
+context windows is refused before any pass runs, since 8 passes cannot fold it.
+Each pass is one more
 summary generation (two when it retries) before the answer starts; a
 streamed request receives no bytes until every pass has finished.
 

@@ -325,6 +325,22 @@ async fn compact_history_inner<B: CompactionBackend>(
             limits.context_tokens
         )));
     }
+    // Each pass reads at most one window of turns and the instructions plus
+    // retained turns fit one more, so a history above `MAX_SUMMARY_PASSES + 1`
+    // windows can never fold. Refuse it before any count or generation, so a
+    // crafted history cannot buy every summary pass only to fail at the pass
+    // bound, nor make each search count re-tokenize an unbounded prefix.
+    let fold_limit = limits
+        .context_tokens
+        .saturating_mul(MAX_SUMMARY_PASSES + 1);
+    if limits.multi_pass && tokens_before > fold_limit {
+        return Err(CompactionError::ContextLengthExceeded(format!(
+            "input is {tokens_before} tokens, above the {fold_limit} tokens that \
+             {MAX_SUMMARY_PASSES} summary passes of the {}-token context window can fold; \
+             original context preserved",
+            limits.context_tokens
+        )));
+    }
     let (instructions, conversation): (Vec<_>, Vec<_>) =
         items.into_iter().partition(is_instruction);
     let boundaries = safe_boundaries(&conversation);
