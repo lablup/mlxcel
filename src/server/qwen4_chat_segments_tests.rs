@@ -28,7 +28,13 @@ const FIM_PAD: i32 = THINK + 4;
 /// A character-level BPE with the Qwen control tokens as added vocabulary:
 /// three special ones and one (`<|fim_pad|>`) that, as in the real
 /// vocabulary, is added but not special.
-pub(crate) fn char_tokenizer() -> MlxcelTokenizer {
+fn char_tokenizer() -> MlxcelTokenizer {
+    MlxcelTokenizer::HuggingFace(char_tokenizer_json(None).parse().expect("tokenizer json"))
+}
+
+/// The tokenizer's `tokenizer.json`. `marker`, when given, is one more added
+/// token, so two files can be told apart after loading.
+fn char_tokenizer_json(marker: Option<&str>) -> String {
     let vocab: serde_json::Map<String, Value> = CHARS
         .chars()
         .enumerate()
@@ -40,17 +46,21 @@ pub(crate) fn char_tokenizer() -> MlxcelTokenizer {
             "rstrip": false, "normalized": false, "special": special
         })
     };
+    let mut added_tokens = vec![
+        added(THINK, "<think>", true),
+        added(THINK + 1, "</think>", true),
+        added(IM_START, "<|im_start|>", true),
+        added(IM_END, "<|im_end|>", true),
+        added(FIM_PAD, "<|fim_pad|>", false),
+    ];
+    if let Some(marker) = marker {
+        added_tokens.push(added(FIM_PAD + 1, marker, true));
+    }
     let tokenizer = json!({
         "version": "1.0",
         "truncation": null,
         "padding": null,
-        "added_tokens": [
-            added(THINK, "<think>", true),
-            added(THINK + 1, "</think>", true),
-            added(IM_START, "<|im_start|>", true),
-            added(IM_END, "<|im_end|>", true),
-            added(FIM_PAD, "<|fim_pad|>", false),
-        ],
+        "added_tokens": added_tokens,
         "normalizer": null,
         "pre_tokenizer": null,
         "post_processor": null,
@@ -61,7 +71,7 @@ pub(crate) fn char_tokenizer() -> MlxcelTokenizer {
             "fuse_unk": false, "byte_fallback": false, "vocab": vocab, "merges": []
         }
     });
-    MlxcelTokenizer::HuggingFace(tokenizer.to_string().parse().expect("tokenizer json"))
+    tokenizer.to_string()
 }
 
 fn encoder() -> Qwen4SegmentEncoder {
@@ -425,4 +435,94 @@ async fn the_readme_worked_example_produces_the_reference_token_ids() {
             dir.display()
         );
     }
+}
+
+/// The official `Qwen/Qwen4-35B-A3B` layout: no root `tokenizer.json`, a root
+/// `tokenizer_config.json` for the remote-code tokenizer with no template,
+/// and the conventional tokenizer plus the Jinja template under
+/// `tokenizer-compat/`. Both are picked up from there, and a root
+/// `tokenizer.json` (the mlx-community conversions) wins when present.
+#[test]
+fn the_tokenizer_compat_directory_is_the_fallback_for_the_official_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("config.json"),
+        json!({"model_type": "qwen4_moe"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tokenizer_config.json"),
+        json!({"tokenizer_class": "Qwen4Tokenizer", "eos_token": "<|root_eos|>"}).to_string(),
+    )
+    .unwrap();
+    // No tokenizer anywhere yet: nothing to fall back to.
+    assert!(crate::tokenizer::tokenizer_compat_dir(root).is_none());
+
+    let compat = root.join(crate::tokenizer::TOKENIZER_COMPAT_DIR);
+    std::fs::create_dir(&compat).unwrap();
+    std::fs::write(
+        compat.join("tokenizer.json"),
+        char_tokenizer_json(Some("<|compat|>")),
+    )
+    .unwrap();
+    std::fs::write(
+        compat.join("tokenizer_config.json"),
+        json!({"eos_token": "<|im_end|>"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(compat.join("chat_template.jinja"), QWEN4_TEMPLATE).unwrap();
+
+    assert_eq!(
+        crate::tokenizer::tokenizer_compat_dir(root),
+        Some(compat.clone())
+    );
+    let tokenizer = crate::tokenizer::load_tokenizer(root).expect("the compat tokenizer loads");
+    assert_eq!(
+        tokenizer.token_to_id("<|compat|>"),
+        Some(FIM_PAD as u32 + 1)
+    );
+    assert_eq!(tokenizer.token_to_id("<think>"), Some(THINK as u32));
+
+    // The server's own loader, which also derives the thinking default from
+    // the tokenizer's `<think>` markers.
+    let processor = crate::server::chat_front::load_model_chat_template(root, &tokenizer)
+        .expect("the compat template loads");
+    let rendered = processor
+        .apply_raw(&json!([{"role": "user", "content": "hi"}]), None)
+        .unwrap();
+    assert!(
+        rendered.contains("Reasoning effort is set to"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.ends_with("<|im_start|>assistant\n<think>"),
+        "{rendered}"
+    );
+
+    // The whole server front: the compat tokenizer and template, with the
+    // data-segment encoder attached because the checkpoint is a qwen4_moe one.
+    let (_, processor) = crate::server::state::attach_native_chat_renderer_for_model(
+        tokenizer,
+        processor,
+        Some(root),
+    );
+    assert!(processor.qwen4_segments().is_some());
+
+    // A root tokenizer.json wins, and the root is then where the template is read.
+    std::fs::write(
+        root.join("tokenizer.json"),
+        char_tokenizer_json(Some("<|root|>")),
+    )
+    .unwrap();
+    assert!(crate::tokenizer::tokenizer_compat_dir(root).is_none());
+    let tokenizer = crate::tokenizer::load_tokenizer(root).unwrap();
+    assert!(tokenizer.token_to_id("<|root|>").is_some());
+    assert!(tokenizer.token_to_id("<|compat|>").is_none());
+    assert!(
+        crate::server::chat_template::ChatTemplateProcessor::from_model_path(root)
+            .unwrap()
+            .is_none(),
+        "with a root tokenizer.json the template is not taken from tokenizer-compat/"
+    );
 }

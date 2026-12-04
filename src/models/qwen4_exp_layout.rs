@@ -28,8 +28,9 @@
 //! decided from the text prefix, the same evidence mlx-lm's `sanitize` uses
 //! (`fold` in
 //! <https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/qwen4_exp/checkpoint.py>),
-//! and a checkpoint that mixes prefixes is refused by name rather than
-//! guessed at.
+//! and a checkpoint whose keys do not settle it (mixed prefixes, or bare
+//! `model.*` keys beside tensors only an unconverted Hugging Face export
+//! carries) is refused by name rather than guessed at.
 //!
 //! The other two differences are recognized by shape or key and brought back
 //! to the layout the model reads: a merged `input_mix_weight_down`
@@ -109,6 +110,17 @@ pub enum Qwen4ExpLayoutError {
         second: &'static str,
         second_key: String,
     },
+    /// Bare `model.*` keys say mlx-lm (`1 + w`), but the checkpoint carries a
+    /// tensor no mlx-lm save contains, which says an unconverted Hugging Face
+    /// export (`w`).
+    #[error(
+        "Qwen4-Exp checkpoint layout is ambiguous: the text keys are bare `model.*` (e.g. \
+         `{norm_key}`), the mlx-lm layout whose zero-centered norms are stored as 1 + w, but \
+         `{artifact}` is a Hugging Face tensor that an mlx-lm conversion never stores, which \
+         points at norms stored as w; refusing to guess. If you know how this checkpoint was \
+         written, set MLXCEL_QWEN4_NORM_STORAGE=zero_centered or =folded"
+    )]
+    ConflictingNormLayout { norm_key: String, artifact: String },
     #[error(
         "Qwen4-Exp {module} has {rows} output rows; expected hc_lowrank = {lowrank}, or \
          hc_lowrank + hc_count = {merged} when the block inject is merged into it"
@@ -150,6 +162,19 @@ fn text_prefix(key: &str) -> Option<TextPrefix> {
     }
 }
 
+/// Whether `key` is a text tensor only an unconverted Hugging Face export
+/// carries. mlx-lm's `sanitize` stacks the experts into `switch_mlp`, renames
+/// `shard_K` to `shards.K` (or folds the shards into per-head tables), and
+/// checks and drops the n-gram hash state, so none of these survive a
+/// conversion that also folds the norms.
+fn is_hugging_face_only_tensor(key: &str) -> bool {
+    key.contains(".mlp.experts.")
+        || key.contains(".ngram_embedding.shard_")
+        || key.ends_with("ple_embedding.layer_multipliers")
+        || key.ends_with("ple_embedding.ngram_heads_vocab_sizes")
+        || key.ends_with("ple_embedding.ngram_heads_offsets")
+}
+
 fn is_text_zero_centered_norm(key: &str) -> bool {
     // Vision towers and the MTP head carry norms of their own; only the text
     // stack's are folded.
@@ -170,14 +195,27 @@ fn is_text_zero_centered_norm(key: &str) -> bool {
 /// converter folded the norms, and stays authoritative.
 ///
 /// `Ok(None)` means the checkpoint has no zero-centered text norm at all, so
-/// there is nothing to decide. Norms under more than one prefix are
-/// [`Qwen4ExpLayoutError::AmbiguousNormLayout`].
+/// there is nothing to decide. Two shapes are refused rather than guessed:
+/// norms under more than one prefix
+/// ([`Qwen4ExpLayoutError::AmbiguousNormLayout`]), and bare `model.*` keys
+/// beside a tensor only an unconverted Hugging Face export carries
+/// ([`Qwen4ExpLayoutError::ConflictingNormLayout`]). The second is a
+/// text-only Hugging Face export, which mlx-vlm's text-only sanitize reads
+/// as `w` and mlx-lm's prefix rule would read as `1 + w`.
 pub fn detect_norm_storage<'a>(
     keys: impl IntoIterator<Item = &'a str>,
     optiq_marker: bool,
 ) -> Result<Option<NormStorage>, Qwen4ExpLayoutError> {
     let mut seen: Vec<(TextPrefix, &'a str)> = Vec::new();
+    let mut bare_hugging_face_tensor: Option<&'a str> = None;
     for key in keys {
+        if bare_hugging_face_tensor.is_none()
+            && text_prefix(key) == Some(TextPrefix::MlxLm)
+            && !super::sanitize::is_mtp_key(key)
+            && is_hugging_face_only_tensor(key)
+        {
+            bare_hugging_face_tensor = Some(key);
+        }
         if !is_text_zero_centered_norm(key) {
             continue;
         }
@@ -191,11 +229,14 @@ pub fn detect_norm_storage<'a>(
     seen.sort_by_key(|(prefix, _)| *prefix);
     match seen.as_slice() {
         [] => Ok(None),
-        [(prefix, _)] => Ok(Some(if optiq_marker {
-            NormStorage::Folded
-        } else {
-            prefix.norm_storage()
-        })),
+        [(_, _)] if optiq_marker => Ok(Some(NormStorage::Folded)),
+        [(TextPrefix::MlxLm, norm_key)] if bare_hugging_face_tensor.is_some() => {
+            Err(Qwen4ExpLayoutError::ConflictingNormLayout {
+                norm_key: (*norm_key).to_string(),
+                artifact: bare_hugging_face_tensor.unwrap_or_default().to_string(),
+            })
+        }
+        [(prefix, _)] => Ok(Some(prefix.norm_storage())),
         [(first, first_key), (second, second_key), ..] => {
             Err(Qwen4ExpLayoutError::AmbiguousNormLayout {
                 first: first.describe(),

@@ -1025,12 +1025,15 @@ async fn route_chat(
     // bodies, so the request is refused instead of served with a prompt whose
     // structure the caller could influence. DeepSeek-VL2 also lands here: it
     // encodes each turn separately, and the joined string would re-tokenize
-    // differently at the turn boundaries.
+    // differently at the turn boundaries. A Qwen4 request whose message text
+    // spells a control token lands here for the same reason (issue #3767):
+    // its ids come from the data-segment encoder, and the flat string would
+    // re-tokenize that text as the control token.
     if prepared.prompt_token_ids.is_some() {
         anyhow::bail!(
             "the disaggregated router does not support native chat formats (Kimi K3, \
-             DeepSeek-VL2): their pre-rendered prompt token ids cannot be carried to a remote \
-             worker"
+             DeepSeek-VL2) or a Qwen4 request whose message text spells a control token: their \
+             pre-rendered prompt token ids cannot be carried to a remote worker"
         );
     }
 

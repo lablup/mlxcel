@@ -115,6 +115,55 @@ fn norms_under_two_prefixes_are_a_named_error() {
     ));
 }
 
+/// A text-only Hugging Face export has bare `model.*` keys, like an mlx-lm
+/// conversion, but keeps tensors no mlx-lm save contains. mlx-vlm's text-only
+/// sanitize reads it as `w`; mlx-lm's prefix rule would read it as `1 + w`.
+/// It is refused by name instead of silently unfolded.
+#[test]
+fn bare_keys_with_hugging_face_only_tensors_are_a_named_error() {
+    for artifact in [
+        "model.layers.0.mlp.experts.gate_up_proj",
+        "model.layers.0.mlp.experts.3.gate_proj.weight",
+        "model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+        "model.layers.1.ple.ple_embedding.layer_multipliers",
+        "model.layers.1.ple.ple_embedding.ngram_heads_offsets",
+    ] {
+        let keys = [
+            "model.embed_tokens.weight",
+            "model.layers.0.attn_hyper_connection.hc_norm.weight",
+            artifact,
+        ];
+        let error = detect(&keys, false).expect_err(artifact);
+        assert!(
+            matches!(
+                &error,
+                Qwen4ExpLayoutError::ConflictingNormLayout { artifact: named, .. } if named == artifact
+            ),
+            "{artifact}: {error:?}"
+        );
+        let text = error.to_string();
+        assert!(text.contains("layout is ambiguous"), "{text}");
+        assert!(text.contains("MLXCEL_QWEN4_NORM_STORAGE"), "{text}");
+        // OptiQ's marker is its converter's own statement and still decides.
+        assert_eq!(detect(&keys, true), Ok(Some(NormStorage::Folded)));
+    }
+    // What an mlx-lm save does contain is not a conflict: stacked experts,
+    // `shards.K` row shards and a separate block inject (the layout mlx-lm's
+    // released converter and OptiQ write), or per-head tables.
+    let mlx_lm_main = [
+        "model.layers.0.attn_hyper_connection.hc_norm.weight",
+        "model.layers.0.attn_hyper_connection.block_inject_weight.weight",
+        "model.layers.0.mlp.switch_mlp.gate_proj.weight",
+        "model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight",
+    ];
+    assert_eq!(detect(&mlx_lm_main, false), Ok(Some(NormStorage::Folded)));
+    // The same tensors under the Hugging Face prefix are simply Hugging Face.
+    assert_eq!(
+        detect(HUGGING_FACE, false),
+        Ok(Some(NormStorage::ZeroCentered))
+    );
+}
+
 /// Vision towers and the MTP head carry norms too, under prefixes that say
 /// nothing about how the text stack's are stored.
 #[test]
