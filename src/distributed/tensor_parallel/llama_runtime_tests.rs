@@ -25,7 +25,7 @@ use super::{
     TensorParallelHunyuanV1DenseModel, TensorParallelLlamaModel, TensorParallelQwen3Model,
     TensorParallelQwen3MoeModel, TensorParallelQwen35Model, TensorParallelRuntimeKind,
     local_llama_args, local_qwen3_args, local_qwen3_moe_args, logical_weight_name,
-    validate_supported_runtime,
+    shard_qwen3_moe_weight_map, validate_supported_runtime,
 };
 use crate::distributed::tensor_parallel::{ShardConfig, generate_shard_plan};
 use crate::models::batched_decode_harness::{
@@ -2797,6 +2797,52 @@ fn tensor_parallel_qwen3_moe_per_expert_layout_matches_stacked() {
         let diff = max_abs_diff(&want, &got);
         assert!(diff < 1e-4, "tp {tp_size}: max_abs_diff {diff}");
     }
+}
+
+/// A ModelOpt NVFP4 Qwen3 MoE checkpoint carries 0-d `k_scale`/`v_scale`
+/// scalars on every attention layer. The shard plan refuses an empty shape,
+/// so before the fix `--tp-size 2` on `qwen3-30b-a3b-nvfp4` failed with
+/// "weight '...v_proj.v_scale' has empty shape". Every rank must get the
+/// scalar unchanged, and the logits must still match the single-rank model.
+#[test]
+fn tensor_parallel_qwen3_moe_replicates_scalar_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = make_test_qwen3_moe_args();
+    let mut weights = make_test_qwen3_moe_weight_map(&args);
+    let k_scale = "model.layers.0.self_attn.k_proj.k_scale";
+    let v_scale = "model.layers.0.self_attn.v_proj.v_scale";
+    weights.insert(
+        k_scale.to_string(),
+        mlxcel_core::from_slice_f32(&[0.5], &[]),
+    );
+    weights.insert(
+        v_scale.to_string(),
+        mlxcel_core::from_slice_f32(&[0.25], &[]),
+    );
+
+    let plan = generate_shard_plan(
+        "qwen3_moe",
+        args.num_hidden_layers,
+        &ShardConfig::with_tp_size(2),
+    )
+    .unwrap();
+    for rank in 0..2 {
+        let sharded = shard_qwen3_moe_weight_map(&weights, &plan, rank, &args).unwrap();
+        let k = sharded.get(k_scale).expect("k_scale kept");
+        assert!(mlxcel_core::array_shape(k).is_empty());
+        assert_eq!(mlxcel_core::item_f32(k), 0.5);
+        assert_eq!(mlxcel_core::item_f32(sharded.get(v_scale).unwrap()), 0.25);
+    }
+
+    let full = Qwen3MoeModel::from_weights(&weights, &args).unwrap();
+    let input_ids = mlxcel_core::from_slice_i32(&[3, 17, 9, 28], &[1, 4]);
+    let mut full_caches = full.make_caches();
+    let want = full.forward(&input_ids, &mut full_caches, None);
+    let tp = make_tp_qwen3_moe_model_from(&args, &weights, 2);
+    let mut caches = tp.make_caches();
+    let got = tp.forward(&input_ids, &mut caches, None);
+    let diff = max_abs_diff(&want, &got);
+    assert!(diff < 1e-4, "tp 2: max_abs_diff {diff}");
 }
 
 fn quantize_into(weights: &mut WeightMap, name: &str, group_size: i32, bits: i32) {

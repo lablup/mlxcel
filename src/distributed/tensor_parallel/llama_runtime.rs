@@ -3949,6 +3949,14 @@ fn shard_qwen3_moe_weight_map(
             .map(|dim| usize::try_from(dim).context("negative tensor dimension"))
             .collect::<Result<_>>()?;
 
+        // A 0-d tensor (the per-layer `k_scale`/`v_scale` scalars a ModelOpt
+        // NVFP4 checkpoint carries) has no axis to shard and every rank needs
+        // the same value; the shard plan refuses an empty shape, so copy it.
+        if shape.is_empty() {
+            sharded.insert(name.clone(), mlxcel_core::copy(tensor));
+            continue;
+        }
+
         let sharded_tensor = match qwen3_moe_mlp_shard_spec(
             &logical_name,
             &shape,
