@@ -364,6 +364,7 @@ pub(crate) mod raon_mhc;
 pub(crate) mod raon_rda;
 pub mod reasoning_effort_steering;
 pub mod recurrent_gemma;
+pub mod ricursive;
 pub mod rwkv7;
 pub mod seed_oss;
 pub mod siglip_text;
@@ -553,6 +554,7 @@ pub use qwen3_vl_moe::Qwen3VLMoeModel;
 pub use qwen4_exp::Qwen4ExpModel;
 pub use raon1_mini::Raon1MiniModel;
 pub use recurrent_gemma::GriffinModel;
+pub use ricursive::{RicursiveModel, RicursiveWrapper};
 pub use rwkv7::Rwkv7;
 pub(crate) use sanitize::{
     Gemma4WeightBacking, config_has_quantization_metadata, is_modelopt_nvfp4_text_checkpoint,
@@ -854,6 +856,7 @@ pub enum ModelType {
     Laguna, // Poolside Laguna XS / S (hybrid sliding/full MoE with NVFP4 experts)
 
     Limite, // Paradigma Limite (MUDD dense connections, sliding/NoPE-global, sigmoid-softcapped head)
+    Ricursive, // Ricursive Ripple (sandwich norms, sliding RoPE / NoPE-global, value residuals)
 
     // Other Transformer models
     Lille130m, // Lille 130M (fused-QKV GQA, in-sublayer RMSNorm, traditional RoPE)
@@ -1160,6 +1163,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Mellum,
     ModelType::Laguna,
     ModelType::Limite,
+    ModelType::Ricursive,
     // Other Transformer models
     ModelType::Helium,
     ModelType::Lille130m,
@@ -1642,6 +1646,10 @@ impl ModelType {
             ModelType::Flint => ("Flint (RecursiveSI hybrid MoE)", "MoE (other)"),
             ModelType::Laguna => ("Laguna XS / S (Poolside code, hybrid MoE)", "Specialized"),
             ModelType::Limite => ("Paradigma Limite (MUDD, sliding/global)", "Specialized"),
+            ModelType::Ricursive => (
+                "Ricursive Ripple (sliding/NoPE-global, value residuals)",
+                "Specialized",
+            ),
             ModelType::StableLM => ("StableLM", "Specialized"),
             ModelType::Baichuan => ("Baichuan", "Specialized"),
             ModelType::MiniCPM => ("MiniCPM 1", "Specialized"),
@@ -1961,6 +1969,7 @@ mod metadata_tests {
             Flint,
             Laguna,
             Limite,
+            Ricursive,
             Helium,
             Lille130m,
             K2Horizon,

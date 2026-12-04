@@ -37,9 +37,9 @@ use std::path::Path;
 
 use mlxcel_core::drafter::qwen3_5_mtp::{Qwen35MtpDraftModel, Qwen35MtpTextConfig};
 use mlxcel_core::drafter::{
-    DrafterError, DrafterKind, GLM4_MOE_LITE_MTP_MODEL_TYPE, LoadedDrafter, QWEN4_EXP_MODEL_TYPE,
+    DrafterError, DrafterKind, GLM4_MOE_LITE_MTP_MODEL_TYPE, LoadedDrafter,
     QWEN4_EXP_MTP_MODEL_TYPE, QWEN35_BASE_MODEL_TYPES, QWEN35_MTP_MODEL_TYPE,
-    peek_drafter_model_type, resolve_drafter_kind,
+    is_qwen4_exp_family_model_type, peek_drafter_model_type, resolve_drafter_kind,
 };
 
 use crate::models::deepseek_v41_dspark::DeepseekV41DsparkDrafter;
@@ -78,7 +78,7 @@ pub fn load_drafter(path: &Path, kind: Option<DrafterKind>) -> Result<LoadedDraf
             // embedded `mtp.*` head (issue #2917). `resolve_drafter_kind`
             // resolves `Mtp` here only when the head's tensors exist; an
             // explicit `--draft-kind mtp` without them is refused there.
-            Some(QWEN4_EXP_MODEL_TYPE) => {
+            Some(mt) if is_qwen4_exp_family_model_type(mt) => {
                 let model = Qwen4ExpMtpDraftModel::from_target_checkpoint(path)?;
                 return Ok((Box::new(model), resolved));
             }

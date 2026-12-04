@@ -413,6 +413,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::Flint => "flint",
         ModelType::Laguna => "laguna",
         ModelType::Limite => "limite",
+        ModelType::Ricursive => "ricursive",
         ModelType::MiniCPM | ModelType::MiniCPMOVLM => "minicpm",
         ModelType::MiniCPM3 => "minicpm3",
         ModelType::StableLM => "stablelm",

@@ -1082,6 +1082,17 @@ fn mellum_model_type_is_detected() {
 }
 
 #[test]
+fn ricursive_model_type_is_detected() {
+    assert_eq!(
+        detect_config(
+            "ricursive",
+            json!({ "model_type": "ricursive", "architectures": ["RicursiveForCausalLM"] })
+        ),
+        ModelType::Ricursive
+    );
+}
+
+#[test]
 fn limite_model_type_is_detected() {
     let model_dir = temp_path("limite_text");
     fs::create_dir_all(&model_dir).unwrap();
@@ -3083,4 +3094,51 @@ fn olmo_hybrid_model_type_is_detected() {
         ModelType::OlmoHybrid
     );
     fs::remove_dir_all(model_dir).unwrap();
+}
+
+/// Issue #3767: the released `Qwen/Qwen4-35B-A3B` `config.json` (revision
+/// `c06f0c19d9411aba77f8d5948f69ae825c7161cb`) and the text-only mlx-lm
+/// conversion's (`mlx-community/Qwen4-35B-A3B-4bit-text`, revision
+/// `a273992c21ffb7ce7fdfd67c360a6497d5bb364f`, which has no `vision_config`)
+/// both detect as the `qwen4_exp` model type.
+#[test]
+fn qwen4_moe_released_configs_detect_as_the_qwen4_exp_model_type() {
+    for (name, config) in [
+        (
+            "qwen4_moe_official",
+            include_str!("../../tests/fixtures/qwen4_moe/Qwen4-35B-A3B.config.json"),
+        ),
+        (
+            "qwen4_moe_4bit_text",
+            include_str!("../../tests/fixtures/qwen4_moe/Qwen4-35B-A3B-4bit-text.config.json"),
+        ),
+    ] {
+        let config: serde_json::Value = serde_json::from_str(config).unwrap();
+        assert_eq!(config["model_type"], "qwen4_moe", "{name}");
+        assert_eq!(
+            config["text_config"]["model_type"], "qwen4_moe_text",
+            "{name}"
+        );
+        assert_eq!(
+            detect_config(name, config),
+            ModelType::Qwen4ExpVLM,
+            "{name}"
+        );
+    }
+}
+
+/// Every spelling in the shared alias list detects, including a text-only
+/// export that declares `qwen4_moe_text` at the top level.
+#[test]
+fn every_qwen4_exp_family_model_type_detects() {
+    for model_type in mlxcel_core::drafter::QWEN4_EXP_FAMILY_MODEL_TYPES {
+        assert_eq!(
+            detect_config(
+                &format!("family_{model_type}"),
+                json!({"model_type": model_type, "text_config": {}})
+            ),
+            ModelType::Qwen4ExpVLM,
+            "{model_type}"
+        );
+    }
 }
