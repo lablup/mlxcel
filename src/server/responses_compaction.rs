@@ -30,6 +30,12 @@
 //!   `keep_tokens`, and summarizes the rest through a [`CompactionBackend`].
 //!   Splits fall only before a user turn or after a completed tool group
 //!   (Blaizzy/mlx-vlm#2501), so a call is never separated from its output.
+//! - **Multi-pass folding** (issue #2523). When the summarized prefix does
+//!   not fit one summary pass and the caller allows it
+//!   ([`CompactionLimits::multi_pass`]), the prefix is folded in at most
+//!   [`MAX_SUMMARY_PASSES`] passes: each pass summarizes the previous
+//!   handoff plus the longest run of whole turns that fits, at the same safe
+//!   boundaries, and must come out shorter than what it read.
 //!
 //! Upstream reference:
 //! <https://github.com/Blaizzy/mlx-vlm/blob/main/mlx_vlm/server/compaction.py>
@@ -59,6 +65,9 @@ pub(crate) const MAX_SUMMARY_TOKENS: usize = 16384;
 pub(crate) const MAX_DEFAULT_KEEP_TOKENS: usize = 8192;
 /// Error `code` for every compaction that cannot fit or cannot shrink.
 pub(crate) const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
+/// Most summary passes one compaction may run when the summarized prefix is
+/// longer than one summary pass (the bound issue #2523 names).
+pub(crate) const MAX_SUMMARY_PASSES: usize = 8;
 
 /// Fixed handoff instruction appended, as a user turn, to the summarized
 /// prefix.
@@ -189,7 +198,9 @@ impl CompactionError {
     }
 }
 
-/// Token usage of the one summary generation.
+/// The handoff text and the token usage of its summary generation; after a
+/// multi-pass compaction, the last pass's text and the usage summed over
+/// every pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SummaryPass {
     pub text: String,
@@ -211,11 +222,21 @@ pub(crate) trait CompactionBackend {
 
     /// Generate the handoff for `head` with [`SUMMARY_INSTRUCTION`] appended.
     /// Fails with [`CompactionError::ContextLengthExceeded`] when that prompt
-    /// plus the output budget does not fit the window.
+    /// plus the output budget does not fit the window. A backend may retry a
+    /// summary cut at its budget once with a larger one; the usage then
+    /// covers both generations.
     fn summarize(
         &self,
         head: &[ResponseInputItem],
     ) -> impl Future<Output = Result<SummaryPass, CompactionError>> + Send;
+
+    /// Whether [`Self::summarize`] on `head` fits the window: its prompt,
+    /// [`SUMMARY_INSTRUCTION`] included, plus the largest output budget it
+    /// may use (a retry's included). Generates nothing.
+    fn summary_fits(
+        &self,
+        head: &[ResponseInputItem],
+    ) -> impl Future<Output = Result<bool, CompactionError>> + Send;
 }
 
 /// Bounds of one compaction.
@@ -225,6 +246,12 @@ pub(crate) struct CompactionLimits {
     pub context_tokens: usize,
     /// Token budget of the retained turns.
     pub keep_tokens: usize,
+    /// Fold a summarized prefix that does not fit one summary pass in at
+    /// most [`MAX_SUMMARY_PASSES`] passes, which also lets a history longer
+    /// than the window compact (issue #2523). Automatic compaction sets it;
+    /// `POST /v1/responses/compact` does not, so its input must fit one
+    /// window and be summarized in one pass, as upstream does.
+    pub multi_pass: bool,
 }
 
 /// A successful compaction: the new context is `instructions`, the summary,
@@ -246,9 +273,14 @@ pub(crate) fn default_keep_tokens(context_tokens: usize) -> usize {
 /// Compact `items` (capsules already expanded) into a summary plus the
 /// newest turns that fit `limits.keep_tokens`.
 ///
-/// Fails without changing anything when the history exceeds one window
-/// (multi-pass summarization is out of scope), when there is no safe split,
-/// or when the summarized context would not be shorter than the original.
+/// Fails without changing anything when the history exceeds one window and
+/// `limits.multi_pass` is off, when there is no safe split, when the
+/// summarized context would not be shorter than the original, or when it
+/// would leave no room for output in the window. With `multi_pass`, a
+/// prefix too long for one summary pass is folded in bounded passes (see
+/// `summarize_in_passes`); a single turn too long for any pass, or a
+/// newest turn that alone fills the window, still fails with
+/// [`CompactionError::ContextLengthExceeded`].
 pub(crate) async fn compact_history<B: CompactionBackend>(
     backend: &B,
     items: Vec<ResponseInputItem>,
@@ -286,10 +318,24 @@ async fn compact_history_inner<B: CompactionBackend>(
     limits: CompactionLimits,
     tokens_before: usize,
 ) -> Result<CompactionOutcome, CompactionError> {
-    if tokens_before > limits.context_tokens {
+    if tokens_before > limits.context_tokens && !limits.multi_pass {
         return Err(CompactionError::ContextLengthExceeded(format!(
             "input is {tokens_before} tokens, above the {}-token context window; compaction \
              summarizes at most one window. Original context preserved.",
+            limits.context_tokens
+        )));
+    }
+    // Each pass reads at most one window of turns and the instructions plus
+    // retained turns fit one more, so a history above `MAX_SUMMARY_PASSES + 1`
+    // windows can never fold. Refuse it before any count or generation, so a
+    // crafted history cannot buy every summary pass only to fail at the pass
+    // bound, nor make each search count re-tokenize an unbounded prefix.
+    let fold_limit = limits.context_tokens.saturating_mul(MAX_SUMMARY_PASSES + 1);
+    if limits.multi_pass && tokens_before > fold_limit {
+        return Err(CompactionError::ContextLengthExceeded(format!(
+            "input is {tokens_before} tokens, above the {fold_limit} tokens that \
+             {MAX_SUMMARY_PASSES} summary passes of the {}-token context window can fold; \
+             original context preserved",
             limits.context_tokens
         )));
     }
@@ -318,6 +364,20 @@ async fn compact_history_inner<B: CompactionBackend>(
     }
     let cut = boundaries[low];
     let retained = retained_after(&conversation, cut);
+    // Only a history at or over the window can have a newest turn that fills
+    // it on its own; refuse that before any summary pass runs.
+    if tokens_before >= limits.context_tokens {
+        let mut kept = instructions.clone();
+        kept.extend(retained.iter().cloned());
+        let kept_tokens = backend.count(&kept).await?;
+        if kept_tokens >= limits.context_tokens {
+            return Err(CompactionError::ContextLengthExceeded(format!(
+                "the instructions and the newest turn alone are {kept_tokens} tokens, which \
+                 leaves no room in the {}-token context window; original context preserved",
+                limits.context_tokens
+            )));
+        }
+    }
     tracing::info!(
         tokens_before,
         keep_tokens = limits.keep_tokens,
@@ -328,7 +388,11 @@ async fn compact_history_inner<B: CompactionBackend>(
 
     let mut head = instructions.clone();
     head.extend_from_slice(&conversation[..cut]);
-    let summary = backend.summarize(&head).await?;
+    let summary = if limits.multi_pass && !backend.summary_fits(&head).await? {
+        summarize_in_passes(backend, &instructions, &conversation[..cut], limits).await?
+    } else {
+        backend.summarize(&head).await?
+    };
     let Some(summary_item) = summary_message(&summary.text) else {
         return Err(CompactionError::SummaryFailed(
             "compaction produced an empty summary; original context preserved".to_string(),
@@ -345,6 +409,15 @@ async fn compact_history_inner<B: CompactionBackend>(
              tokens); original context preserved"
         )));
     }
+    // Reachable only from a history over the window: a single-pass input
+    // fits, and the result is shorter than it.
+    if tokens_after >= limits.context_tokens {
+        return Err(CompactionError::ContextLengthExceeded(format!(
+            "the compacted conversation is {tokens_after} tokens, which leaves no room in the \
+             {}-token context window; original context preserved",
+            limits.context_tokens
+        )));
+    }
     tracing::info!(
         tokens_before,
         tokens_after,
@@ -357,4 +430,104 @@ async fn compact_history_inner<B: CompactionBackend>(
         tokens_before,
         tokens_after,
     })
+}
+
+/// Fold `head` (the summarized prefix, instructions removed) into one handoff
+/// in at most [`MAX_SUMMARY_PASSES`] passes (issue #2523).
+///
+/// Each pass summarizes `instructions`, the previous pass's handoff, and the
+/// longest run of whole turns at the front of what is left that still fits
+/// one summary pass. Runs end at the [`safe_boundaries`] of the remainder or
+/// at its end, so a call is never separated from its output, and every pass
+/// consumes at least one turn. A pass whose handoff is not shorter than what
+/// it read fails, as does a turn too long for any pass or a prefix that
+/// needs more passes. The returned text is the last handoff; the usage is
+/// summed over every pass.
+///
+/// Each pass binary-searches its end, since a longer run never fits where a
+/// shorter one does not: `O(log n)` counts of at most one window per pass.
+async fn summarize_in_passes<B: CompactionBackend>(
+    backend: &B,
+    instructions: &[ResponseInputItem],
+    head: &[ResponseInputItem],
+    limits: CompactionLimits,
+) -> Result<SummaryPass, CompactionError> {
+    let mut pending = head;
+    let mut handoff: Option<ResponseInputItem> = None;
+    let mut total = SummaryPass::default();
+    for pass in 1..=MAX_SUMMARY_PASSES {
+        let mut prefix = instructions.to_vec();
+        prefix.extend(handoff.take());
+        let chunk = |end: usize| {
+            let mut chunk = prefix.clone();
+            chunk.extend_from_slice(&pending[..end]);
+            chunk
+        };
+        let mut ends = safe_boundaries(pending);
+        ends.push(pending.len());
+        // `low` ends fit; the search keeps the longest of them.
+        let (mut low, mut high) = (0usize, ends.len());
+        while low < high {
+            let middle = (low + high) / 2;
+            if backend.summary_fits(&chunk(ends[middle])).await? {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        if low == 0 {
+            // After the first pass, the turn is read beside the previous
+            // handoff, which may be what does not fit.
+            let what = if pass == 1 {
+                "a turn of the history is"
+            } else {
+                "the previous pass's handoff plus the next turn of the history are"
+            };
+            return Err(CompactionError::ContextLengthExceeded(format!(
+                "{what} too long for one summary pass in the {}-token context window; \
+                 original context preserved",
+                limits.context_tokens
+            )));
+        }
+        let end = ends[low - 1];
+        let input = chunk(end);
+        let step = backend.summarize(&input).await?;
+        let Some(item) = summary_message(&step.text) else {
+            return Err(CompactionError::SummaryFailed(format!(
+                "compaction pass {pass} produced an empty summary; original context preserved"
+            )));
+        };
+        let read = backend.count(&input).await?;
+        let mut folded = instructions.to_vec();
+        folded.push(item.clone());
+        let written = backend.count(&folded).await?;
+        if written >= read {
+            return Err(CompactionError::ContextLengthExceeded(format!(
+                "compaction pass {pass} did not shorten its input ({read} -> {written} tokens); \
+                 original context preserved"
+            )));
+        }
+        total.prompt_tokens += step.prompt_tokens;
+        total.completion_tokens += step.completion_tokens;
+        total.cached_tokens += step.cached_tokens;
+        total.text = step.text;
+        pending = &pending[end..];
+        tracing::info!(
+            pass,
+            summarized_items = end,
+            remaining_items = pending.len(),
+            read_tokens = read,
+            handoff_tokens = written,
+            "Responses compaction pass completed"
+        );
+        if pending.is_empty() {
+            return Ok(total);
+        }
+        handoff = Some(item);
+    }
+    Err(CompactionError::ContextLengthExceeded(format!(
+        "the history needs more than {MAX_SUMMARY_PASSES} summary passes to fit the {}-token \
+         context window; original context preserved",
+        limits.context_tokens
+    )))
 }

@@ -1697,7 +1697,8 @@ struct ServerArgs {
     ///
     /// Current multi-rank runtime support is limited to dense Llama, Qwen2/2.5,
     /// Qwen3, Qwen3.5 text, Gemma 3 text, Gemma 4 text, ERNIE 4.5, and
-    /// Hunyuan v1 Dense models.
+    /// Hunyuan v1 Dense models, plus Qwen3 MoE (experts sharded within each
+    /// expert whatever `--tp-moe-mode` says).
     #[arg(long = "tp-size", default_value_t = 1, value_name = "N")]
     tp_size: usize,
 
