@@ -468,8 +468,10 @@ impl BatchScheduler {
     /// already rejects penalties/token-history, token bias, structured-output
     /// masks, thinking-budget overrides, and per-token logprobs) and further
     /// requires a trimmable KV tail (dense or pool-backed paged; model-owned
-    /// SSM / hybrid / mixed-cache backends stay synchronous), no
-    /// `--max-kv-size`, no kind-specific speculative dispatch (MTP / DFlash
+    /// SSM / hybrid / mixed-cache backends stay synchronous), no KV bound
+    /// that trims (`--max-kv-size` or the per-slot context with
+    /// `--context-shift`; a bound that only stops the row keeps the
+    /// pipeline), no kind-specific speculative dispatch (MTP / DFlash
     /// drive their own loop; prompt lookup keeps the pipeline for ticks where
     /// no row proposes, #2255), and `MLXCEL_FORCE_SYNC` unset.
     pub(super) fn lookahead_params(&self, seq_ids: &[SequenceId]) -> Option<FusedSampleParams> {
@@ -495,9 +497,17 @@ impl BatchScheduler {
         if self.should_dispatch_speculative() {
             return None;
         }
-        // --max-kv-size trims the live window mid-decode (trim_front); keep
-        // those runs synchronous so the speculative +1 accounting stays simple.
-        if self.max_kv_size.is_some() {
+        // With context shifting on, the KV bound trims the live window
+        // mid-decode (trim_front); keep those runs synchronous so the
+        // speculative +1 accounting stays simple. Without it (the default)
+        // the bound never trims: the finish step stops the row at the bound
+        // (`ContextBound::stop_due`), which the pipeline runs on every
+        // committed token, and the one speculative append past the stopping
+        // token stays below the bound and is unwound like any other. The
+        // server sets the bound from `--ctx-size / --parallel` whenever
+        // slots are split, so gating on the bound alone kept every such
+        // deployment off the pipeline, decode graphs included.
+        if self.max_kv_size.is_some() && self.context_retention.context_shift {
             return None;
         }
         // The batched fused gate rejects every per-row feature the device
