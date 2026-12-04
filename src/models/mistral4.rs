@@ -1033,8 +1033,20 @@ pub fn sanitize_weights(
         if let Some(gate_up) = weights.remove(&fused_key) {
             let shape = mlxcel_core::array_shape(&gate_up);
             let half = shape[1] / 2;
-            let gate_proj = slice_axis(&gate_up, 1, 0, half);
-            let up_proj = slice_axis(&gate_up, 1, half, -1);
+            // Each half is packed into its own buffer here, once. As a slice
+            // it would be a view whose expert stride is `2 * intermediate *
+            // hidden`; the CUDA grouped `gather_mm` arms then repack it on
+            // every prefill and batched-decode call (lablup/mlxcel#3760).
+            // Materialized per layer so the fused buffer is released as we go.
+            let gate_proj = mlxcel_core::contiguous(&slice_axis(&gate_up, 1, 0, half), false);
+            let up_proj = mlxcel_core::contiguous(&slice_axis(&gate_up, 1, half, -1), false);
+            let ptrs: Vec<*const MlxArray> = [&gate_proj, &up_proj]
+                .into_iter()
+                .map(|a| a.as_ref().unwrap() as *const MlxArray)
+                .collect();
+            // SAFETY: both pointers borrow arrays that live until the inserts
+            // below.
+            unsafe { mlxcel_core::eval_all(&ptrs) };
             weights.insert(
                 format!("{layer_prefix}.switch_mlp.gate_proj.weight"),
                 gate_proj,
@@ -1258,6 +1270,82 @@ mod mismatched_expert_tests {
             "{err}"
         );
         assert!(!weights.contains_key("model.layers.0.mlp.switch_mlp.gate_proj.weight"));
+    }
+}
+
+#[cfg(test)]
+mod split_gate_up_tests {
+    use super::*;
+
+    /// The fused `experts.gate_up_proj` split stores each half in its own
+    /// packed buffer (lablup/mlxcel#3760). A plain slice would be a view whose
+    /// expert stride is `2 * intermediate * hidden`, which the CUDA grouped
+    /// `gather_mm` arms repack on every prefill and batched-decode call.
+    #[test]
+    fn sanitize_weights_stores_gate_and_up_batch_packed() {
+        let _guard = crate::models::embedding_test_support::mlx_test_guard();
+        const E: usize = 2;
+        const F: usize = 4;
+        const H: usize = 8;
+        let config: Mistral4Config = serde_json::from_value(serde_json::json!({
+            "vocab_size": 32,
+            "hidden_size": H,
+            "intermediate_size": F,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "rms_norm_eps": 1e-5,
+            "kv_lora_rank": 4,
+            "qk_rope_head_dim": 2,
+            "qk_nope_head_dim": 2,
+            "v_head_dim": 4,
+            "n_routed_experts": E,
+            "moe_intermediate_size": F
+        }))
+        .expect("tiny config parses");
+        let host: Vec<f32> = (0..E * 2 * F * H).map(|i| i as f32 * 0.25 - 3.0).collect();
+        let fused = mlxcel_core::from_slice_f32(&host, &[E as i32, (2 * F) as i32, H as i32]);
+        let split_gate = slice_axis(&fused, 1, 0, F as i32);
+        mlxcel_core::eval(&split_gate);
+        // The control: the split itself is the view the grouped GEMM repacks.
+        assert_eq!(
+            mlxcel_core::array_strides(&split_gate),
+            vec![(2 * F * H) as i64, H as i64, 1]
+        );
+        let mut weights = WeightMap::new();
+        weights.insert(
+            "model.layers.0.mlp.experts.gate_up_proj".to_string(),
+            mlxcel_core::copy(&fused),
+        );
+
+        sanitize_weights(&mut weights, &config, "").expect("fused gate_up_proj splits");
+
+        let packed = vec![(F * H) as i64, H as i64, 1];
+        for (half, name) in ["gate_proj", "up_proj"].into_iter().enumerate() {
+            let want: Vec<f32> = (0..E)
+                .flat_map(|e| {
+                    let start = e * 2 * F * H + half * F * H;
+                    host[start..start + F * H].to_vec()
+                })
+                .collect();
+            let key = format!("model.layers.0.mlp.switch_mlp.{name}.weight");
+            let stored = weights
+                .get(&key)
+                .unwrap_or_else(|| panic!("{key} is stored"));
+            // Already materialized by the sanitizer; this eval only makes the
+            // check independent of that.
+            mlxcel_core::eval(stored);
+            assert_eq!(
+                mlxcel_core::array_strides(stored),
+                packed,
+                "{key} must be batch-packed"
+            );
+            assert_eq!(
+                mlxcel_core::utils::array_to_vec_f32(stored),
+                want,
+                "{key} values"
+            );
+        }
+        assert!(!weights.contains_key("model.layers.0.mlp.experts.gate_up_proj"));
     }
 }
 

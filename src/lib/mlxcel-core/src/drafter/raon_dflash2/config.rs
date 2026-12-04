@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! [`RaonDFlash2Config`]: the `config.json` contract of the Raon-1 mini
-//! DFlash2 drafter.
+//! [`RaonDFlash2Config`]: the `config.json` contract of a DFlash2 drafter,
+//! the Raon-1 mini one (issue #3436) or the SpecForge Qwen4-35B-A3B one
+//! (issue #3771); `parse.rs` resolves either layout.
 //!
 //! `config.json` is untrusted input. Every width that sizes an allocation
 //! or a reshape is bounded here, before any weight is read, because an MLX
@@ -21,14 +22,9 @@
 
 use std::path::Path;
 
-use serde::Deserialize;
-
 /// `architectures[0]` of the published drafter.
 pub const RAON_DFLASH2_ARCHITECTURE: &str = "DFlash2DraftModel";
 
-/// Largest draft block (bonus plus proposals) the drafter serves. The vendor
-/// runtime drafts 5 or 7 tokens (blocks of 6 or 8); the target's
-/// row-invariant verify covers up to 16 rows.
 /// Verify width (one bonus row and two drafts) when `--draft-block-size` is
 /// not given: the fastest width of 3, 5 and 7 on the mean of the prompts and
 /// checkpoints of `docs/benchmark_results/raon-perf-m3ultra-2026-11-26.md`.
@@ -37,65 +33,30 @@ pub const RAON_DFLASH2_ARCHITECTURE: &str = "DFlash2DraftModel";
 /// and width 5 fell below plain decode on low-acceptance prose.
 pub const DEFAULT_VERIFY_WIDTH: usize = 3;
 
+/// Verify width of a mixed-hidden drafter (the Qwen4-35B-A3B one) when
+/// `--draft-block-size` is not given; see `docs/supported-models.md` for the
+/// measurement behind it.
+pub const MIXED_HIDDEN_DEFAULT_VERIFY_WIDTH: usize = 3;
+
+/// Largest draft block (bonus plus proposals) the drafter serves. The vendor
+/// runtime drafts 5 or 7 tokens (blocks of 6 or 8); the target's
+/// row-invariant verify covers up to 16 rows.
 pub const MAX_BLOCK_SIZE: usize = 16;
 
 /// Upper bound on any single width read from the config.
 const MAX_WIDTH: usize = 1 << 20;
 
-/// Nested `dflash_config` block.
-#[derive(Debug, Clone, Deserialize)]
-struct DFlashBlock {
-    block_size: usize,
-    #[serde(default)]
-    causal: bool,
-    conv_group_size: usize,
-    conv_kernel_size: usize,
-    mask_token_id: i32,
-    #[serde(default = "default_true")]
-    selector_enabled: bool,
-    selector_rank: usize,
-    selector_top_k: usize,
-    swa_window_size: usize,
-    target_feature_size: usize,
-    target_layer_ids: Vec<usize>,
-    #[serde(default = "default_streams")]
-    target_streams_per_layer: usize,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct RopeParameters {
-    rope_theta: f64,
-}
-
-/// Raw top-level fields, before validation.
-#[derive(Debug, Clone, Deserialize)]
-struct RawConfig {
-    #[serde(default)]
-    architectures: Vec<String>,
-    hidden_size: usize,
-    intermediate_size: usize,
-    num_hidden_layers: usize,
-    num_attention_heads: usize,
-    num_key_value_heads: usize,
-    head_dim: usize,
-    #[serde(default = "default_rms_norm_eps")]
-    rms_norm_eps: f32,
-    vocab_size: usize,
-    #[serde(default)]
-    rope_theta: Option<f64>,
-    #[serde(default)]
-    rope_parameters: Option<RopeParameters>,
-    dflash_config: DFlashBlock,
-}
-
-fn default_true() -> bool {
-    true
-}
-fn default_streams() -> usize {
-    4
-}
-fn default_rms_norm_eps() -> f32 {
-    1e-5
+/// What `fc` reads at each tap layer of the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DFlash2FeatureLayout {
+    /// Every mHC residual stream of the layer, before the target's mixer:
+    /// `target_streams_per_layer * hidden_size` features (Raon-1 mini, issue
+    /// #3436).
+    PreMixerStreams,
+    /// The layer's output collapsed by the target's hyper-connection mixer,
+    /// `hidden_size` features (the SpecForge Qwen4-35B-A3B drafter, issue
+    /// #3771).
+    MixedHidden,
 }
 
 /// Validated DFlash2 drafter configuration.
@@ -128,6 +89,13 @@ pub struct RaonDFlash2Config {
     pub target_streams_per_layer: usize,
     /// `len(target_layer_ids) * target_streams_per_layer * hidden_size`.
     pub target_feature_size: usize,
+    /// Which target state `fc` reads ([`DFlash2FeatureLayout`]).
+    pub layout: DFlash2FeatureLayout,
+    /// Whether a block row attends only the rows before it (and the context
+    /// inside its sliding window), as sglang runs an `is_causal` draft.
+    pub causal: bool,
+    /// Target depth the drafter was trained against, when the config says.
+    pub num_target_layers: Option<usize>,
 }
 
 impl RaonDFlash2Config {
@@ -156,62 +124,25 @@ impl RaonDFlash2Config {
     /// # Errors
     /// Returns a message naming the offending field.
     pub fn from_json(value: &serde_json::Value) -> Result<Self, String> {
-        let raw: RawConfig = serde_json::from_value(value.clone())
-            .map_err(|e| format!("Raon DFlash2 config.json: {e}"))?;
-        if !raw
-            .architectures
-            .iter()
-            .any(|a| a == RAON_DFLASH2_ARCHITECTURE)
-        {
-            return Err(format!(
-                "Raon DFlash2 config.json: architectures {:?} does not name \
-                 {RAON_DFLASH2_ARCHITECTURE}",
-                raw.architectures
-            ));
+        super::parse::resolve(value)
+    }
+
+    /// The verify width to run when `--draft-block-size` is not given.
+    pub fn default_verify_width(&self) -> usize {
+        match self.layout {
+            DFlash2FeatureLayout::PreMixerStreams => DEFAULT_VERIFY_WIDTH,
+            DFlash2FeatureLayout::MixedHidden => MIXED_HIDDEN_DEFAULT_VERIFY_WIDTH,
         }
-        let d = raw.dflash_config;
-        let rope_theta = raw
-            .rope_parameters
-            .map(|r| r.rope_theta)
-            .or(raw.rope_theta)
-            .ok_or("Raon DFlash2 config.json: rope_parameters.rope_theta is missing")?;
-        let config = Self {
-            hidden_size: raw.hidden_size,
-            intermediate_size: raw.intermediate_size,
-            num_hidden_layers: raw.num_hidden_layers,
-            num_attention_heads: raw.num_attention_heads,
-            num_key_value_heads: raw.num_key_value_heads,
-            head_dim: raw.head_dim,
-            rms_norm_eps: raw.rms_norm_eps,
-            rope_theta: rope_theta as f32,
-            vocab_size: raw.vocab_size,
-            block_size: d.block_size,
-            mask_token_id: d.mask_token_id,
-            window: d.swa_window_size,
-            conv_taps: d.conv_kernel_size,
-            conv_group_size: d.conv_group_size,
-            selector_top_k: d.selector_top_k,
-            selector_rank: d.selector_rank,
-            target_layer_ids: d.target_layer_ids,
-            target_streams_per_layer: d.target_streams_per_layer,
-            target_feature_size: d.target_feature_size,
-        };
-        if d.causal {
-            return Err(
-                "Raon DFlash2 config.json: dflash_config.causal is true; the \
-                        DFlash2 drafter attends its block non-causally"
-                    .to_string(),
-            );
-        }
-        if !d.selector_enabled {
-            return Err(
-                "Raon DFlash2 config.json: dflash_config.selector_enabled is \
-                        false; only the candidate-selector head is implemented"
-                    .to_string(),
-            );
-        }
-        config.validate()?;
-        Ok(config)
+        .min(self.block_size)
+    }
+
+    /// The parsed config of `path/config.json`, when it is a DFlash2 one.
+    pub fn from_dir(path: &Path) -> Option<Self> {
+        let bytes = std::fs::read(path.join("config.json")).ok()?;
+        let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        Self::is_raon_dflash2_config(&json)
+            .then(|| Self::from_json(&json).ok())
+            .flatten()
     }
 
     /// Bounds and cross-field consistency.
@@ -226,7 +157,10 @@ impl RaonDFlash2Config {
             ("num_attention_heads", self.num_attention_heads),
             ("num_key_value_heads", self.num_key_value_heads),
             ("head_dim", self.head_dim),
-            ("dflash_config.swa_window_size", self.window),
+            (
+                "context window (swa_window_size / sliding_window)",
+                self.window,
+            ),
             ("dflash_config.conv_kernel_size", self.conv_taps),
             ("dflash_config.conv_group_size", self.conv_group_size),
             ("dflash_config.selector_top_k", self.selector_top_k),
@@ -239,7 +173,7 @@ impl RaonDFlash2Config {
         for (name, value) in widths {
             if value == 0 || value > MAX_WIDTH {
                 return Err(format!(
-                    "Raon DFlash2 config.json: {name} = {value} is outside 1..={MAX_WIDTH}"
+                    "DFlash2 config.json: {name} = {value} is outside 1..={MAX_WIDTH}"
                 ));
             }
         }
@@ -268,33 +202,33 @@ impl RaonDFlash2Config {
         for (name, value) in products {
             if !fits(value) {
                 return Err(format!(
-                    "Raon DFlash2 config.json: {name} does not fit an i32 tensor dimension"
+                    "DFlash2 config.json: {name} does not fit an i32 tensor dimension"
                 ));
             }
         }
         if self.vocab_size == 0 || self.vocab_size > i32::MAX as usize {
             return Err(format!(
-                "Raon DFlash2 config.json: vocab_size = {} is outside 1..=i32::MAX",
+                "DFlash2 config.json: vocab_size = {} is outside 1..=i32::MAX",
                 self.vocab_size
             ));
         }
         if self.mask_token_id < 0 || self.mask_token_id as usize >= self.vocab_size {
             return Err(format!(
-                "Raon DFlash2 config.json: dflash_config.mask_token_id {} is outside the \
+                "DFlash2 config.json: dflash_config.mask_token_id {} is outside the \
                  vocabulary (vocab_size {})",
                 self.mask_token_id, self.vocab_size
             ));
         }
         if !(2..=MAX_BLOCK_SIZE).contains(&self.block_size) {
             return Err(format!(
-                "Raon DFlash2 config.json: dflash_config.block_size {} is outside \
+                "DFlash2 config.json: dflash_config.block_size {} is outside \
                  2..={MAX_BLOCK_SIZE}",
                 self.block_size
             ));
         }
         if !self.hidden_size.is_multiple_of(self.conv_group_size) {
             return Err(format!(
-                "Raon DFlash2 config.json: hidden_size {} is not a multiple of \
+                "DFlash2 config.json: hidden_size {} is not a multiple of \
                  dflash_config.conv_group_size {}",
                 self.hidden_size, self.conv_group_size
             ));
@@ -304,22 +238,22 @@ impl RaonDFlash2Config {
             .is_multiple_of(self.num_key_value_heads)
         {
             return Err(format!(
-                "Raon DFlash2 config.json: num_attention_heads {} is not a multiple of \
+                "DFlash2 config.json: num_attention_heads {} is not a multiple of \
                  num_key_value_heads {}",
                 self.num_attention_heads, self.num_key_value_heads
             ));
         }
         if self.selector_top_k > self.vocab_size {
             return Err(format!(
-                "Raon DFlash2 config.json: dflash_config.selector_top_k {} exceeds \
+                "DFlash2 config.json: dflash_config.selector_top_k {} exceeds \
                  vocab_size {}",
                 self.selector_top_k, self.vocab_size
             ));
         }
         if self.window < MAX_BLOCK_SIZE {
             return Err(format!(
-                "Raon DFlash2 config.json: dflash_config.swa_window_size {} is smaller \
-                 than the widest block ({MAX_BLOCK_SIZE})",
+                "DFlash2 config.json: the context window {} is smaller than the widest \
+                 block ({MAX_BLOCK_SIZE})",
                 self.window
             ));
         }
@@ -332,7 +266,7 @@ impl RaonDFlash2Config {
         let ids = &self.target_layer_ids;
         if ids.is_empty() || ids.windows(2).any(|w| w[0] >= w[1]) {
             return Err(format!(
-                "Raon DFlash2 config.json: dflash_config.target_layer_ids {ids:?} must be a \
+                "DFlash2 config.json: dflash_config.target_layer_ids {ids:?} must be a \
                  non-empty, strictly ascending list"
             ));
         }
@@ -342,18 +276,29 @@ impl RaonDFlash2Config {
             .and_then(|n| n.checked_mul(self.hidden_size));
         if expected != Some(self.target_feature_size) {
             return Err(format!(
-                "Raon DFlash2 config.json: dflash_config.target_layer_ids {ids:?} x \
+                "DFlash2 config.json: dflash_config.target_layer_ids {ids:?} x \
                  target_streams_per_layer {} x hidden_size {} does not equal \
                  target_feature_size {}",
                 self.target_streams_per_layer, self.hidden_size, self.target_feature_size
+            ));
+        }
+        if let (Some(depth), Some(&last)) = (self.num_target_layers, ids.last())
+            && last >= depth
+        {
+            return Err(format!(
+                "DFlash2 config.json: dflash_config.target_layer_ids {ids:?} names layer \
+                 {last}, but num_target_layers is {depth}"
             ));
         }
         Ok(())
     }
 
     /// Whether the target can feed this drafter: every tap layer exists, the
-    /// target carries `target_streams_per_layer` residual streams of
-    /// `hidden_size` features, and the vocabularies agree.
+    /// hidden widths and the vocabularies agree, and, for the stream layout,
+    /// the target carries `target_streams_per_layer` residual streams. The
+    /// mixed layout reads each tap layer's collapsed `hidden_size` row, so it
+    /// needs a target with more than one residual stream (a mixer to
+    /// collapse them) but not a particular count.
     ///
     /// # Errors
     /// Returns a message naming the mismatch (`target_layer_ids`,
@@ -369,28 +314,45 @@ impl RaonDFlash2Config {
             && last >= target_layers
         {
             return Err(format!(
-                "Raon DFlash2 drafter target_layer_ids {:?} names layer {last}, but the \
+                "DFlash2 drafter target_layer_ids {:?} names layer {last}, but the \
                  target has {target_layers} decoder layers",
                 self.target_layer_ids
             ));
         }
-        if target_streams != Some(self.target_streams_per_layer) {
+        if self.layout == DFlash2FeatureLayout::PreMixerStreams
+            && target_streams != Some(self.target_streams_per_layer)
+        {
             return Err(format!(
-                "Raon DFlash2 drafter reads target_streams_per_layer = {} residual streams \
+                "DFlash2 drafter reads target_streams_per_layer = {} residual streams \
                  per tap layer, but the target carries {}",
                 self.target_streams_per_layer,
                 target_streams.map_or_else(|| "none".to_string(), |n| n.to_string())
             ));
         }
+        // The mixed layout reads the target's hyper-connection mixer output,
+        // so the target must carry residual streams for there to be a mixer.
+        // A plain-residual target of the same widths (Qwen3.5-35B-A3B: 40
+        // layers, hidden 2048, vocabulary 248320) would otherwise pass every
+        // check below and feed the drafter features it was not trained on.
+        if self.layout == DFlash2FeatureLayout::MixedHidden
+            && !target_streams.is_some_and(|n| n > 1)
+        {
+            return Err(
+                "DFlash2 drafter reads each tap layer's hyper-connection mixer output, but the \
+                 target carries no hyper-connection residual streams (it is not a qwen4_exp \
+                 target)"
+                    .to_string(),
+            );
+        }
         if target_hidden != self.hidden_size {
             return Err(format!(
-                "Raon DFlash2 drafter hidden_size {} differs from the target's {target_hidden}",
+                "DFlash2 drafter hidden_size {} differs from the target's {target_hidden}",
                 self.hidden_size
             ));
         }
         if target_vocab != self.vocab_size {
             return Err(format!(
-                "Raon DFlash2 drafter vocab_size {} differs from the target's {target_vocab}",
+                "DFlash2 drafter vocab_size {} differs from the target's {target_vocab}",
                 self.vocab_size
             ));
         }

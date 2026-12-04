@@ -254,8 +254,8 @@ pub struct ChatTemplateProcessor {
     /// path that constructs a processor without a corresponding tokenizer
     /// (template-string overrides, `Default`, tests).
     default_enable_thinking: bool,
-    /// The OCR checkpoint primes document transcription with a closed think block.
-    minicpm_ocr: bool,
+    /// The model uses the closed thinking block for ordinary chat or transcription.
+    prefer_direct_answers: bool,
     /// Text appended to a *generation* render whose output stops at a bare
     /// role opener the checkpoint's own processor completes in Python.
     ///
@@ -560,6 +560,18 @@ impl ChatTemplateProcessor {
             template
         };
 
+        // Converted V4.1 packs without a template use direct chat by default.
+        // Explicit thinking requests still select the full upstream reasoning prompt.
+        let prefer_direct_answers = family == Some(crate::models::ModelType::MiniCPMOcrVLM)
+            || (template.is_none()
+                && matches!(
+                    family,
+                    Some(
+                        crate::models::ModelType::DeepSeekV41
+                            | crate::models::ModelType::DeepSeekV41VLM
+                    )
+                ));
+
         // A conversion can legitimately lose the template. Fall back to a
         // built-in only after every declared source has come up empty, so this
         // can never shadow what a checkpoint actually ships.
@@ -600,7 +612,7 @@ impl ChatTemplateProcessor {
             supports_tools_cached: None,
             forced_tool_call_format,
             default_enable_thinking: false,
-            minicpm_ocr: family == Some(crate::models::ModelType::MiniCPMOcrVLM),
+            prefer_direct_answers,
             generation_prompt_suffix: family.and_then(generation_prompt_suffix_for),
             numbered_image_tags: None,
             deepseek_vl2: None,
@@ -639,7 +651,7 @@ impl ChatTemplateProcessor {
             supports_tools_cached: None,
             forced_tool_call_format,
             default_enable_thinking: false,
-            minicpm_ocr: false,
+            prefer_direct_answers: false,
             generation_prompt_suffix: None,
             numbered_image_tags: None,
             deepseek_vl2: None,
@@ -1044,7 +1056,7 @@ impl ChatTemplateProcessor {
     /// Used by: `commands::generate` and `server::startup` before flipping the
     /// `enable_thinking` default for a thinking-marker tokenizer.
     pub fn wants_thinking_default_off(&self) -> bool {
-        self.minicpm_ocr || self.is_gemma4_thinking_channel_template()
+        self.prefer_direct_answers || self.is_gemma4_thinking_channel_template()
     }
 
     /// Detect a chat template that gates its `<think>` block on a bare
@@ -2602,6 +2614,9 @@ const MINICPM_CHATML_TEMPLATE: &str = concat!(
 /// every request at the task-marker parse.
 fn builtin_chat_template(family: Option<crate::models::ModelType>) -> Option<&'static str> {
     match family? {
+        crate::models::ModelType::DeepSeekV41 | crate::models::ModelType::DeepSeekV41VLM => {
+            Some(include_str!("deepseek_v41_chat_template.jinja"))
+        }
         crate::models::ModelType::JinaVLM => Some(JINA_VLM_CHAT_TEMPLATE),
         crate::models::ModelType::Florence2VLM => Some(FLORENCE2_CHAT_TEMPLATE),
         // Same text-verbatim contract: the rendered text is the task prompt
@@ -2766,6 +2781,35 @@ mod tests {
                 "family {family}"
             );
         }
+    }
+
+    #[test]
+    fn deepseek_v41_missing_template_renders_the_trained_chat_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"deepseek_v41_text"}"#,
+        )
+        .unwrap();
+        let processor = ChatTemplateProcessor::from_model_path(dir.path())
+            .unwrap()
+            .unwrap();
+        assert!(processor.wants_thinking_default_off());
+        let messages = serde_json::json!([{"role":"user", "content":"Hello"}]);
+        let mut kwargs = ChatTemplateKwargs::new();
+        let prompt = processor
+            .apply_raw_with_kwargs(&messages, None, &kwargs)
+            .unwrap();
+        assert_eq!(
+            prompt,
+            "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜></think>"
+        );
+        kwargs.set("enable_thinking", true.into());
+        let prompt = processor
+            .apply_raw_with_kwargs(&messages, None, &kwargs)
+            .unwrap();
+        assert!(prompt.contains("Reasoning Effort: 75"));
+        assert!(prompt.ends_with("<｜User｜>Hello<｜Assistant｜><think>"));
     }
 
     #[test]

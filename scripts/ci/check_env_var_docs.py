@@ -431,12 +431,18 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_SAM3D_OBJECTS_INPUT_DIR",
         "MLXCEL_SAM3D_OBJECTS_MODEL",
     )),
+    ("test-only: output directory for the logits and block traces the "
+     "opt-in Nemotron-Labs-Diffusion real-model test in "
+     "models/nemotron_labs_diffusion/tests.rs writes", (
+        "MLXCEL_NLD_DUMP_DIR",
+    )),
     ("test-only: checkpoint, image or device input of an opt-in real-model "
      "test in a *_tests.rs or tests.rs module", (
         "MLXCEL_BUDGET_TEST_MODEL",
         "MLXCEL_FLOOR_MODEL",
         "MLXCEL_GEMMA3_MODEL",
         "MLXCEL_LLAMA3_MODEL",
+        "MLXCEL_NLD_MODEL",
         "MLXCEL_QWEN3_MODEL",
         "MLXCEL_DECODE_GRAPHS_MODEL",
         "MLXCEL_DECODE_GRAPHS_FP8",

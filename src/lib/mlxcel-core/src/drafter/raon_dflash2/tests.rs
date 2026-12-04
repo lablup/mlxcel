@@ -30,7 +30,7 @@ use serde_json::json;
 
 /// The published `KRAFTON/Raon-1-mini-dflash2` config (revision 777533d8),
 /// reduced to the fields the loader reads plus the markers.
-fn release_config() -> serde_json::Value {
+pub(super) fn release_config() -> serde_json::Value {
     json!({
         "architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "block_size": 8,
         "dflash_config": {
@@ -135,7 +135,7 @@ fn config_rejects_bad_contract() {
     assert!(RaonDFlash2Config::from_json(&c).is_err());
 }
 
-fn values(x: &ffi::MlxArray) -> Vec<f32> {
+pub(super) fn values(x: &ffi::MlxArray) -> Vec<f32> {
     let x = ffi::astype(x, dtype::FLOAT32);
     ffi::eval(&x);
     crate::utils::array_to_vec_f32(&x)
@@ -233,7 +233,7 @@ fn selector_chain_matches_a_hand_computed_three_step_case() {
     );
 }
 
-struct Lcg(u64);
+pub(super) struct Lcg(pub(super) u64);
 
 impl Lcg {
     fn next(&mut self, scale: f32) -> f32 {
@@ -243,14 +243,14 @@ impl Lcg {
             .wrapping_add(1442695040888963407);
         (((self.0 >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0) * scale
     }
-    fn array(&mut self, shape: &[i32], scale: f32) -> cxx::UniquePtr<ffi::MlxArray> {
+    pub(super) fn array(&mut self, shape: &[i32], scale: f32) -> cxx::UniquePtr<ffi::MlxArray> {
         let n: i32 = shape.iter().product();
         let data: Vec<f32> = (0..n).map(|_| self.next(scale)).collect();
         ffi::from_slice_f32(&data, shape)
     }
 }
 
-fn tiny_weights(cfg: &RaonDFlash2Config, seed: u64) -> WeightMap {
+pub(super) fn tiny_weights(cfg: &RaonDFlash2Config, seed: u64) -> WeightMap {
     let mut rng = Lcg(seed);
     let mut w = WeightMap::new();
     for (key, shape) in expected_shapes(cfg) {

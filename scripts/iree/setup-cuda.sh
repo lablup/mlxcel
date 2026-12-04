@@ -25,12 +25,12 @@
 set -euo pipefail
 
 # --- pinned IREE version. The compiler wheel comes from the matching official
-# GitHub candidate release; IREE_SHA is that tag's exact iree-org commit, so the
-# source-built runtime is byte-version-matched to the compiler that lowers the
-# vmfbs. ---
-IREE_VERSION="3.12.0rc20260721"
-IREE_TAG="iree-$IREE_VERSION"
-IREE_SHA="dc9601f88654749456c7cee4ae87e13de2654e1e"
+# GitHub stable release (tag v$IREE_VERSION); IREE_SHA is the commit that tag
+# points at, so the source-built runtime is byte-version-matched to the
+# compiler that lowers the vmfbs. ---
+IREE_VERSION="3.14.0"
+IREE_TAG="v$IREE_VERSION"
+IREE_SHA="5332c68297a68fafd596277d7686f91009ebf1cb"
 
 # Version the default cache directory so a pin bump cannot silently reuse an
 # older compiler/runtime build. Explicit MLXCEL_IREE_CUDA_DIR overrides remain
@@ -100,12 +100,12 @@ case "$(uname -m)" in
 esac
 WHEEL="iree_base_compiler-${IREE_VERSION}-${PY_TAG}-manylinux_2_27_${WHEEL_ARCH}.manylinux_2_28_${WHEEL_ARCH}.whl"
 case "${PY_TAG}/${WHEEL_ARCH}" in
-  cp310-cp310/aarch64) WHEEL_SHA256="292f92ea749da937d9557fae27dafdd227eb79d8d62d2a4dffd25285b8b11aaf" ;;
-  cp310-cp310/x86_64) WHEEL_SHA256="8ca7f0610c5c51efc898a4e647687b6f64fef0ccbc6aeb9fd0217597b03768b8" ;;
-  cp311-cp311/aarch64) WHEEL_SHA256="fa288fd6824b343fae186d51d6e80a046f1440fe772afc790fa3c6f39deaa6b1" ;;
-  cp311-cp311/x86_64) WHEEL_SHA256="91f725e7de1964ad195e9299d922b12e2e416126ee94d550e6452851997d6c80" ;;
-  cp312-abi3/aarch64) WHEEL_SHA256="2aa7b17adbeab2d406e54f6c4814896256a9f6687b3e35b44a2b18ca4da42784" ;;
-  cp312-abi3/x86_64) WHEEL_SHA256="496e003f14a8eefa9fb5182949fd1ab5604f8b7a5bfb66c897cfd2e3b25d6652" ;;
+  cp310-cp310/aarch64) WHEEL_SHA256="a9bfa552d9a7b3bf2a066f327a9b85f59ebcb7c8ec995fe4508958771bd4b4b1" ;;
+  cp310-cp310/x86_64) WHEEL_SHA256="2993ccbb0e6c15578557745b55f60eb564055dcfd4280633d9378d780db18c7b" ;;
+  cp311-cp311/aarch64) WHEEL_SHA256="5effffdcdd59b8c92a54bab706bd62eafc8d66eb6e5a1285694cd20fedf16ab8" ;;
+  cp311-cp311/x86_64) WHEEL_SHA256="11baa09ea95f642803079e3e857dc270c6e3c56c752d9bb01dee93587dc6dc96" ;;
+  cp312-abi3/aarch64) WHEEL_SHA256="c423147631b93919abca5cb4a8b5d709970bc8c1ff07e770ecbdc39c2b5d4adb" ;;
+  cp312-abi3/x86_64) WHEEL_SHA256="df19f8598fd90bdbdd5b5bc2aebb96a9b9059cbf2fb740c874eff4baea7c0955" ;;
 esac
 
 mkdir -p "$IREE_DIR"

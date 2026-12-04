@@ -1429,6 +1429,17 @@ pub(crate) struct DiffusionCliOptions {
     /// only)
     #[arg(long = "diffusion-full-canvas", default_value_t = false)]
     pub(crate) diffusion_full_canvas: bool,
+
+    /// Decode mode for models trained for both autoregressive and block
+    /// diffusion decoding (Nemotron-Labs-Diffusion; default: the
+    /// checkpoint's `default_generation_mode`, `ar` when absent). Other
+    /// models refuse `diffusion` and ignore `ar`.
+    #[arg(
+        long = "generation-mode",
+        value_name = "MODE",
+        value_parser = ["ar", "diffusion"]
+    )]
+    pub(crate) generation_mode: Option<String>,
 }
 
 // Manual `Default` kept in lock-step with the `#[arg(default_value*)]`
@@ -1442,6 +1453,7 @@ impl Default for DiffusionCliOptions {
             diffusion_min_canvas_length: 64,
             diffusion_max_canvas_length: None,
             diffusion_full_canvas: false,
+            generation_mode: None,
         }
     }
 }

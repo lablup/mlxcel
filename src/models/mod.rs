@@ -239,6 +239,7 @@ pub mod gpt_oss;
 pub(crate) mod gpt_oss_common;
 pub mod gptj;
 pub mod granite;
+pub mod granite_embedding_vision;
 pub mod granitemoe;
 pub mod granitemoehybrid;
 pub mod helium;
@@ -314,6 +315,7 @@ pub mod nanbeige;
 pub mod nanochat;
 pub mod nemotron;
 pub mod nemotron_h;
+pub mod nemotron_labs_diffusion;
 pub mod nemotron_nas;
 pub mod nemotron_parse;
 pub mod nemotron_parse_v35;
@@ -526,6 +528,7 @@ pub use nanbeige::NanbeigeModel;
 pub use nanochat::NanoChatModel;
 pub use nemotron::NemotronModel;
 pub use nemotron_h::NemotronHModel;
+pub use nemotron_labs_diffusion::NemotronLabsDiffusionModel;
 pub use nemotron_nas::NemotronNASModel;
 pub use nemotron_parse::{
     NemotronParseConfig, NemotronParseModel, NemotronParseRunOutput, NemotronParseVlmModel,
@@ -880,6 +883,9 @@ pub enum ModelType {
     Mistral3,
     Mistral4,
     Nemotron,
+    /// Nemotron-Labs-Diffusion (`nemotron_labs_diffusion`): autoregressive and
+    /// block-diffusion decoding on a Ministral 3 encoder.
+    NemotronLabsDiffusion,
 
     // SSM/Mamba models
     Mamba,
@@ -977,6 +983,7 @@ pub enum ModelType {
     EmbeddingGemma2,          // EmbeddingGemma 2 (embedding_gemma2 / embedding_gemma2_text)
     Qwen3Embedding,           // Qwen3-Embedding (qwen3 + 1_Pooling lasttoken)
     MistralContrastive,       // Mistral Multimodal Embed (mistral_contrastive)
+    GraniteEmbeddingVision,   // Granite Embedding Vision R2 (modernvbertr2_granite_naflex_qformer)
     Qwen3VLEmbedding,         // Qwen3-VL-Embedding (qwen3_vl)
     Lfm2Embedding,            // LFM2 bidirectional embedder (lfm2)
     Ministral3Embedding,      // Ministral3 bidirectional embedder (ministral3)
@@ -1022,6 +1029,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Gemma4,
     ModelType::DiffusionGemma,
     ModelType::Llada2Moe,
+    ModelType::NemotronLabsDiffusion,
     ModelType::Gemma3VLM,
     ModelType::Gemma4VLM,
     ModelType::Gemma4Unified,
@@ -1250,6 +1258,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::EmbeddingGemma2,
     ModelType::Qwen3Embedding,
     ModelType::MistralContrastive,
+    ModelType::GraniteEmbeddingVision,
     ModelType::Qwen3VLEmbedding,
     ModelType::Lfm2Embedding,
     ModelType::Ministral3Embedding,
@@ -1338,6 +1347,10 @@ impl ModelType {
             ),
             ModelType::Llada2Moe => (
                 "LLaDA-2 MoE (masked-diffusion LM, DeepSeek-V3-style MoE)",
+                "Diffusion",
+            ),
+            ModelType::NemotronLabsDiffusion => (
+                "Nemotron-Labs-Diffusion (AR + block diffusion, Ministral 3 encoder)",
                 "Diffusion",
             ),
             ModelType::RecurrentGemma => ("RecurrentGemma (Griffin: RGLRU + attention)", "Gemma"),
@@ -1597,6 +1610,9 @@ impl ModelType {
             ),
             ModelType::Qwen3Embedding => ("Qwen3-Embedding (last-token)", "Embedding"),
             ModelType::MistralContrastive => ("Mistral Multimodal Embed (multimodal)", "Embedding"),
+            ModelType::GraniteEmbeddingVision => {
+                ("Granite Embedding Vision R2 (multimodal)", "Embedding")
+            }
             ModelType::Qwen3VLEmbedding => ("Qwen3-VL-Embedding (multimodal)", "Embedding"),
             ModelType::Lfm2Embedding => ("LFM2.5-Embedding (bidirectional LFM2)", "Embedding"),
             ModelType::Ministral3Embedding => {
@@ -1844,6 +1860,7 @@ mod metadata_tests {
             Gemma4,
             DiffusionGemma,
             Llada2Moe,
+            NemotronLabsDiffusion,
             Gemma3VLM,
             Gemma4VLM,
             Gemma4Unified,
@@ -2045,6 +2062,7 @@ mod metadata_tests {
             EmbeddingGemma2,
             Qwen3Embedding,
             MistralContrastive,
+            GraniteEmbeddingVision,
             Qwen3VLEmbedding,
             Lfm2Embedding,
             Ministral3Embedding,

@@ -166,7 +166,7 @@ impl Engram {
         let idx = mlxcel_core::astype(hash_ids, mlxcel_core::dtype::INT32);
         let embeddings = self.table.gather(&idx);
         let embeddings = mlxcel_core::reshape(
-            &mlxcel_core::astype(&embeddings, mlxcel_core::dtype::FLOAT32),
+            &mlxcel_core::astype(&embeddings, dtype),
             &[b, l, n_cols * self.head_dim],
         );
         let embeddings =

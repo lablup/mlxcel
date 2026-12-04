@@ -566,6 +566,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // worker loop, never routed to tensor-parallel text inference; the
         // planner's supported-architecture validation rejects this string.
         ModelType::Llada2Moe => "llada2_moe",
+        ModelType::NemotronLabsDiffusion => "nemotron_labs_diffusion",
         // Florence-2 is an encoder-decoder (seq2seq) VLM served through its
         // own CLI task pipeline and, on the server, its own single-stream
         // seq2seq worker (issue #1073); never routed to tensor-parallel text
@@ -596,6 +597,7 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         | ModelType::EmbeddingGemma2
         | ModelType::Qwen3Embedding
         | ModelType::MistralContrastive
+        | ModelType::GraniteEmbeddingVision
         | ModelType::Qwen3VLEmbedding
         | ModelType::Lfm2Embedding
         | ModelType::Ministral3Embedding

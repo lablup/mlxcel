@@ -507,6 +507,10 @@ because they are part of the trained prompt; no weights are vendored. The MIT
 License requires that its copyright notice and permission notice be included
 in substantial portions of the Software:
 
+The same license covers src/server/deepseek_v41_chat_template.jinja, copied
+from chat_template.jinja at revision 314113f8a7dadb388215396ba5fbee2c610a04d6
+of https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash.
+
     MIT License
 
     Copyright (c) 2023 DeepSeek
@@ -937,3 +941,16 @@ under the Apache License, Version 2.0 (per the repository's LICENSE). The
 repository ships no NOTICE file, so there is no notice text to carry
 forward under Section 4(d). No weights and no upstream Python source files
 are vendored.
+
+Granite Embedding Vision R2
+---------------------------
+
+The Granite Embedding Vision R2 embedder in
+src/models/granite_embedding_vision.rs, its window Q-Former connector in
+src/vision/connectors/granite_embedding_vision.rs and its image processor in
+src/vision/processors/granite_embedding_vision.rs derive from mlx-vlm
+(https://github.com/Blaizzy/mlx-vlm, commit ce13e795, MIT project license),
+mlx_vlm/models/granite_embedding_vision, which follows the checkpoint
+implementation IBM publishes under the Apache License, Version 2.0
+(https://huggingface.co/ibm-granite/granite-embedding-748m-vision-r2). No
+reference source file is copied or redistributed here.

@@ -86,7 +86,7 @@ mod block;
 mod deepseek_v41_tests;
 
 pub use block::V41LayerCache;
-pub(crate) use block::{hc_collapse, window_indices};
+pub(crate) use block::hc_collapse;
 pub(crate) use config::{ModelArgs, ScoringFunc};
 pub(crate) use fakequant::fake_quant_fp8_ue8m0;
 pub(crate) use moe::V41Moe;
@@ -399,7 +399,6 @@ impl DeepSeekV41Model {
         let shape = mlxcel_core::array_shape(input_ids);
         let (b, l) = (shape[0], shape[1]);
         let start_pos = caches.first().map(|cache| cache.offset).unwrap_or(0);
-        let previous = caches.first().map(|cache| cache.window_len()).unwrap_or(0);
 
         // Image spans keep `image_token_id` at every position, so the mask is
         // read from the ids. It is all-false on decode (no image ids there) and
@@ -424,11 +423,6 @@ impl DeepSeekV41Model {
         let zeros_tail = mlxcel_core::zeros(&[b, l, self.hc_mult - 1], mlxcel_core::dtype::FLOAT32);
         let ones = mlxcel_core::full_f32(&[b, l, 1], 1.0, mlxcel_core::dtype::FLOAT32);
         let mut pre_mix = mlxcel_core::concatenate(&ones, &zeros_tail, -1);
-
-        let window_idx = window_indices(previous, l, self.sliding_window);
-        let width = mlxcel_core::array_shape(&window_idx)[1];
-        let window_idx = mlxcel_core::expand_dims(&window_idx, 0);
-        let window_idx = mlxcel_core::broadcast_to(&window_idx, &[b, l, width]);
 
         let engram_hashes = match (&self.engram_hash, caches.first_mut()) {
             (Some(hash), Some(cache)) => Some(hash.forward(
@@ -456,7 +450,6 @@ impl DeepSeekV41Model {
                 &h,
                 &pre_mix,
                 start_pos,
-                &window_idx,
                 cache,
                 &mut shared,
                 image_mask.as_deref(),
@@ -472,7 +465,7 @@ impl DeepSeekV41Model {
         let h = mlxcel_core::generate::select_row(h, row);
         let h = self.norm.forward(&h);
         let logits = match &self.lm_head {
-            Some(head) => head.forward(&h),
+            Some(head) => head.forward(&mlxcel_core::astype(&h, mlxcel_core::dtype::FLOAT32)),
             None => self.embed_tokens.as_linear(&h),
         };
         (logits, captured)

@@ -122,6 +122,7 @@ macro_rules! for_each_model_registration {
             Gemma4 => { kind: Text, directory: ConfigBacked, weight: Some(WeightLoadRoute::ConfigBacked), adapter: None, config_backed: { dir_loader: models::Gemma4Model::load, args: models::gemma4::ModelArgs, weight_builder: models::Gemma4Model::from_weights, wrap: |m| LoadedModel::Gemma4(models::Gemma4Wrapper::new(m)) } };
             DiffusionGemma => { kind: Text, directory: Nonstandard, weight: None, adapter: Some("DiffusionGemma cannot be loaded with LoRA adapters yet") };
             Llada2Moe => { kind: Text, directory: Nonstandard, weight: None, adapter: Some("LLaDA-2 MoE cannot be loaded with LoRA adapters yet") };
+            NemotronLabsDiffusion => { kind: Text, directory: Nonstandard, weight: None, adapter: Some("Nemotron-Labs-Diffusion cannot be loaded with LoRA adapters yet") };
             Gemma3VLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Gemma3 VLM cannot be loaded with LoRA adapters yet") };
             Gemma4VLM => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Gemma4 VLM cannot be loaded with LoRA adapters yet") };
             Gemma4Unified => { kind: Vlm, directory: Vlm, weight: None, adapter: Some("Gemma4 Unified cannot be loaded with LoRA adapters yet") };
@@ -325,6 +326,7 @@ macro_rules! for_each_model_registration {
     EmbeddingGemma2 => { kind: Embedding, directory: Nonstandard, weight: None, adapter: Some("EmbeddingGemma 2 is an embedding model served through /v1/embeddings; adapters are not supported") };
             Qwen3Embedding => { kind: Embedding, directory: Nonstandard, weight: None, adapter: Some("Qwen3-Embedding is an embedding model served through /v1/embeddings; adapters are not supported") };
             MistralContrastive => { kind: Embedding, directory: Nonstandard, weight: None, adapter: Some("Mistral Multimodal Embed is an embedding model served through /v1/embeddings; adapters are not supported") };
+            GraniteEmbeddingVision => { kind: Embedding, directory: Nonstandard, weight: None, adapter: Some("Granite Embedding Vision R2 is an embedding model served through /v1/embeddings; adapters are not supported") };
             Qwen3VLEmbedding => { kind: Embedding, directory: Nonstandard, weight: None, adapter: Some("Qwen3-VL-Embedding is an embedding model served through /v1/embeddings; adapters are not supported") };
             Lfm2Embedding => { kind: Embedding, directory: Nonstandard, weight: None, adapter: Some("LFM2 bidirectional embedding is an embedding model served through /v1/embeddings; adapters are not supported") };
             Ministral3Embedding => { kind: Embedding, directory: Nonstandard, weight: None, adapter: Some("Ministral3 bidirectional embedding is an embedding model served through /v1/embeddings; adapters are not supported") };

@@ -768,6 +768,7 @@ impl ModelType {
             ModelType::Gear => "gear",
             ModelType::DiffusionGemma => "diffusion_gemma",
             ModelType::Llada2Moe => "llada2_moe",
+            ModelType::NemotronLabsDiffusion => "nemotron_labs_diffusion",
             ModelType::Gemma3VLM => "gemma3_vlm",
             ModelType::Gemma4VLM => "gemma4_vlm",
             ModelType::Gemma4Unified => "gemma4_unified",
@@ -968,6 +969,7 @@ impl ModelType {
             ModelType::EmbeddingGemma2 => "embedding_gemma2",
             ModelType::Qwen3Embedding => "qwen3_embedding",
             ModelType::MistralContrastive => "mistral_contrastive",
+            ModelType::GraniteEmbeddingVision => "granite_embedding_vision",
             ModelType::Qwen3VLEmbedding => "qwen3_vl_embedding",
             ModelType::Lfm2Embedding => "lfm2_embedding",
             ModelType::Ministral3Embedding => "ministral3_embedding",
@@ -989,6 +991,7 @@ impl ModelType {
             | ModelType::EmbeddingGemma2
             | ModelType::Qwen3Embedding
             | ModelType::MistralContrastive
+            | ModelType::GraniteEmbeddingVision
             | ModelType::Qwen3VLEmbedding
             | ModelType::Lfm2Embedding
             | ModelType::Ministral3Embedding
@@ -1014,6 +1017,7 @@ impl ModelType {
             | ModelType::EmbeddingGemma2
             | ModelType::Qwen3Embedding
             | ModelType::MistralContrastive
+            | ModelType::GraniteEmbeddingVision
             | ModelType::Qwen3VLEmbedding
             | ModelType::Lfm2Embedding
             | ModelType::Ministral3Embedding
@@ -1086,6 +1090,7 @@ impl ModelType {
             | ModelType::EmbeddingGemma2
             | ModelType::Qwen3Embedding
             | ModelType::MistralContrastive
+            | ModelType::GraniteEmbeddingVision
             | ModelType::Qwen3VLEmbedding
             | ModelType::Lfm2Embedding
             | ModelType::Ministral3Embedding
@@ -1097,7 +1102,9 @@ impl ModelType {
             ModelType::Whisper => "asr",
             ModelType::Kokoro => "tts",
             ModelType::NemotronVoiceChat => "speech_to_speech",
-            ModelType::DiffusionGemma | ModelType::Llada2Moe => "diffusion",
+            ModelType::DiffusionGemma | ModelType::Llada2Moe | ModelType::NemotronLabsDiffusion => {
+                "diffusion"
+            }
             ModelType::BailingMoeLinear
             | ModelType::BailingHybrid
             | ModelType::BailingMoeV3
@@ -1276,6 +1283,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Gemma3n | ModelType::Gemma3nVLM => &["gemma3n", "gemma3n_text"],
         ModelType::DiffusionGemma => &["diffusion_gemma", "diffusion_gemma_text"],
         ModelType::Llada2Moe => &["llada2_moe"],
+        ModelType::NemotronLabsDiffusion => &["nemotron_labs_diffusion"],
         ModelType::Phi => &["phi", "phi-msft"],
         ModelType::Phixtral => &["phi", "phi-msft"],
         ModelType::Phi3 => &["phi3"],
@@ -1471,6 +1479,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::EmbeddingGemma2 => &["embedding_gemma2", "embedding_gemma2_text"],
         ModelType::Qwen3Embedding => &["qwen3"],
         ModelType::MistralContrastive => &["mistral_contrastive"],
+        ModelType::GraniteEmbeddingVision => &["modernvbertr2_granite_naflex_qformer"],
         ModelType::Qwen3VLEmbedding => &["qwen3_vl"],
         ModelType::Lfm2Embedding => &["lfm2"],
         ModelType::Ministral3Embedding => &["ministral3"],
@@ -1490,6 +1499,7 @@ fn modalities_for(model_type: ModelType) -> &'static [Modality] {
         ModelType::Lfm3Omni => TEXT_IMAGE_VIDEO_AUDIO,
         ModelType::EmbeddingGemma2
         | ModelType::MistralContrastive
+        | ModelType::GraniteEmbeddingVision
         | ModelType::Qwen3VLEmbedding
         | ModelType::LlamaNemotronVLEmbedding
         | ModelType::ColIdefics3

@@ -7,6 +7,9 @@
 // symbol. GNU ld dropped the unused vtable; MSVC's link refuses it.
 // MLXCEL_CUDA_DISABLE_GEMV diagnostic switch on the dense gemv dispatch
 // (gemv-vs-cuBLASLt decode A/B).
+// Grouped GEMM operands whose batch axes are not packed against the matrix
+// (a middle-axis slice of a fused expert stack) are copied first: see
+// `batch_packed` (lablup/mlxcel#3760).
 
 #include "mlx/backend/common/matmul.h"
 #include "mlx/backend/cuda/device.h"
@@ -40,16 +43,36 @@ check_transpose(cu::CommandEncoder& enc, const Stream& s, const array& arr) {
   }
 }
 
+// [mlxcel #3760] The grouped GEMMs (`cutlass_grouped_gemm_unaligned`,
+// `cutlass_gather_mm`, `grouped_mm`) step from one batch matrix to the next by
+// rows * cols elements. A view whose last two axes are packed (row or column
+// major) but whose batch axis is not, such as the gate or up half of a fused
+// `[experts, 2 * ffn, hidden]` expert stack cut along axis 1 (an expert stride
+// of 2 * ffn * hidden), would otherwise be read as packed and every expert
+// after the first taken from the wrong offset. Size-1 axes carry no stride.
+bool batch_packed(const array& x) {
+  int64_t expected = static_cast<int64_t>(x.shape(-2)) * x.shape(-1);
+  for (int i = static_cast<int>(x.ndim()) - 3; i >= 0; --i) {
+    if (x.shape(i) != 1 && x.strides(i) != expected) {
+      return false;
+    }
+    expected *= x.shape(i);
+  }
+  return true;
+}
+
 std::tuple<bool, int64_t, array>
 ensure_batch_contiguous(const array& x, cu::CommandEncoder& encoder, Stream s) {
   if (x.flags().row_contiguous) {
     return std::make_tuple(false, x.shape(-1), x);
   }
 
-  bool rc = true;
-  for (int i = 0; i < static_cast<int>(x.ndim()) - 3; i++) {
-    rc &= (x.strides(i + 1) * x.shape(i)) == x.strides(i);
-  }
+  // [mlxcel #3760] `batch_packed` checks every batch axis. Upstream's loop
+  // here compared `strides(i + 1) * shape(i)` with `strides(i)` (it should
+  // be `shape(i + 1)`), so a packed 4-D `[A, B, rows, cols]` operand with
+  // A != B was copied for nothing, and the loop never ran for a 3-D expert
+  // stack, so it could not see an unpacked expert stride.
+  bool rc = batch_packed(x);
   if (rc) {
     return check_transpose(encoder, s, x);
   }
@@ -482,6 +505,21 @@ void GatherMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   // [mlxcel] General case: M>1, N>1
   // Use CUTLASS grouped GEMM with GPU-side pointer preparation.
   // Each output batch element selects A and B matrices via indices.
+  // [mlxcel #3760] `check_transpose` only looks at the last two axes, and the
+  // pointer preparation assumes packed batches, so repack any operand that is
+  // not (`batch_packed`).
+  if (!batch_packed(a_)) {
+    a_ = contiguous_copy_gpu(a_, s);
+    encoder.add_temporary(a_);
+    transposed_a = false;
+    lda = a_.shape(-1);
+  }
+  if (!batch_packed(b_)) {
+    b_ = contiguous_copy_gpu(b_, s);
+    encoder.add_temporary(b_);
+    transposed_b = false;
+    ldb = b_.shape(-1);
+  }
   auto lhs_idx = ensure_row_contiguous(lhs_indices, encoder, s);
   auto rhs_idx = ensure_row_contiguous(rhs_indices, encoder, s);
 
