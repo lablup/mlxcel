@@ -37,6 +37,10 @@
       ]
     },
     {
+      "name": "stall_timeout_seconds",
+      "sub_fields": []
+    },
+    {
       "name": "sleep_idle_seconds",
       "sub_fields": []
     },
@@ -262,6 +266,10 @@
     },
     {
       "name": "prefill_grant_interval",
+      "sub_fields": []
+    },
+    {
+      "name": "max_num_batched_tokens",
       "sub_fields": []
     },
     {

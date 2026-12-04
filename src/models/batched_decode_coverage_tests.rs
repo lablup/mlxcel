@@ -216,6 +216,7 @@ const EXPECTED_PER_ROW_FALLBACK: &[&str] = &[
     "MuseGlimmerTextWrapper@src/models/muse_glimmer.rs",
     "NemotronParseV35VlModel@src/vision/nemotron_parse_v35.rs",
     "OlmoHybridModel@src/models/olmo_hybrid.rs",
+    "OmoikaneModel@src/models/omoikane.rs",
     "PipelineServerModel@src/distributed/pipeline/server_runtime.rs",
     "Qwen4ExpModel@src/models/qwen4_exp.rs",
     "TensorParallelGemma4Model@src/distributed/tensor_parallel/llama_runtime.rs",

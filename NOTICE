@@ -874,3 +874,17 @@ src/vision/minicpmv4_7_rope.rs derives from the upstream CanvasRoPE
 implementation via mlx-vlm (https://github.com/Blaizzy/mlx-vlm, commit
 e928101a, MIT project license), Copyright 2026 OpenBMB and the HuggingFace
 Inc. team, licensed under the Apache License, Version 2.0.
+LiquidAI d1 on LFM3
+-------------------
+
+The d1 System One prompt, question normalization, packing, set-attention
+mask, readout and calibration code in src/decision/d1_lfm3/ derives from
+mlx-vlm (https://github.com/Blaizzy/mlx-vlm, MIT project license) and its
+d1_lfm3_vl and d1_lfm3_omni modules (Blaizzy/mlx-vlm#2611, merge 29e033ae).
+mlx-vlm in turn adapts the system_one code shipped with the LiquidAI d1
+checkpoints, Copyright (c) 2026 Liquid AI, Inc., under the LFM Open License
+v1.0 (LICENSE in the d1_lfm3_vl module and in the checkpoint repos). No
+reference source file is copied or redistributed here. The checkpoint
+weights (LiquidAI/d1-2B, LiquidAI/d1-Omni-2B and their MLX conversions) are
+licensed separately under the LFM Open License v1.0; no model weights are
+part of this repository.

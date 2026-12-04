@@ -156,6 +156,11 @@ pub struct HistogramSnapshot {
 /// exactness is not required for monitoring -- slight staleness is
 /// acceptable and avoids unnecessary memory barriers on the hot path.
 pub struct BatchObservability {
+    /// Last scheduler progress (or arrival of the first request) on the
+    /// monotonic [`stall_clock_ms`] scale, zero while idle (#3633).
+    pub(crate) last_step_ms: AtomicU64,
+    /// Progress timestamp for which a probe already logged a stall.
+    last_logged_stall: AtomicU64,
     // -- Counters (monotonically increasing) --
     /// Total sequences that entered the prefill stage.
     pub sequences_started: AtomicU64,
@@ -189,6 +194,17 @@ pub struct BatchObservability {
     /// grant disabled (or one where no prefill was ever contended) rather than
     /// the shipped policy.
     pub prefill_grants_processed: AtomicU64,
+    /// Budgeted steps executed (issue #3670, `--max-num-batched-tokens`). One
+    /// increment per tick the token-budget planner ran; zero unless the budget
+    /// is set, which makes it the dispatch proof for the budget.
+    pub budgeted_steps_processed: AtomicU64,
+    /// Prompt tokens the planned prefill pieces of those steps ran: a piece
+    /// shortened to free KV blocks or an admission that was deferred counts
+    /// what it forwarded, not what was planned.
+    pub budgeted_prefill_tokens: AtomicU64,
+    /// Budgeted steps that ran decode rows and at least one prefill piece in
+    /// the same tick (a planned piece that did not run does not count).
+    pub budgeted_mixed_steps: AtomicU64,
     /// Number of decode steps served by the lookahead async_eval pipeline
     /// (issue #632). One increment per steady pipelined tick where the batch
     /// committed a token from a prebuilt (async-scheduled) forward instead of
@@ -202,6 +218,20 @@ pub struct BatchObservability {
     /// path ran pad rows beside the real ones. Zero off CUDA, with
     /// `MLXCEL_DECODE_PADDING=0`, and for batches already at a bucket size.
     pub decode_padded_steps: AtomicU64,
+    /// Decode graphs (issue #3668): steps answered by a captured CUDA graph,
+    /// steps captured, graphs held and the bytes their buffers keep.
+    pub decode_graph_replays: AtomicU64,
+    pub decode_graph_captures: AtomicU64,
+    pub decode_graphs: AtomicU64,
+    pub decode_graph_bytes: AtomicU64,
+    pub decode_graph_pipelined_replays: AtomicU64,
+    /// Admissions joined to the pipelined decode loop (issue #3669): a
+    /// decode tick committed the kept lookahead's step to the old rows and
+    /// primed the next step over the joined batch.
+    pub decode_lookahead_admission_joins: AtomicU64,
+    /// Admissions that tore a stored lookahead down (issue #3669): every
+    /// admission off CUDA, or with `MLXCEL_PIPELINE_ADMISSION_JOIN=0`.
+    pub decode_lookahead_admission_teardowns: AtomicU64,
 
     // -- llama-server b10621 metric families (issue #1440) --
     /// Prompt tokens actually forwarded through prefill, excluding tokens
@@ -356,10 +386,56 @@ impl Default for BatchObservability {
     }
 }
 
+/// Offset added to the stall clock so a reading is never the idle sentinel
+/// `0`, and so a test can backdate a step by storing a small value.
+const STALL_CLOCK_BASE_MS: u64 = 1 << 32;
+
+/// Milliseconds on a process-local monotonic clock for the `/health` stall
+/// probe (#3633). `Instant` never moves backward or jumps with NTP or manual
+/// wall-clock changes, so a clock adjustment cannot fake or hide a stall.
+fn stall_clock_ms() -> u64 {
+    static ANCHOR: OnceLock<std::time::Instant> = OnceLock::new();
+    let elapsed = ANCHOR.get_or_init(std::time::Instant::now).elapsed();
+    STALL_CLOCK_BASE_MS.saturating_add(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+}
+
 impl BatchObservability {
+    /// Arm the probe before starting the first request, which may itself hang.
+    /// Additional arrivals must not extend the deadline for existing work.
+    pub(crate) fn scheduler_has_work(&self) {
+        if self.last_step_ms.load(Ordering::Relaxed) == 0 {
+            self.record_scheduler_step();
+        }
+    }
+
+    pub(crate) fn record_scheduler_step(&self) {
+        self.last_step_ms.store(stall_clock_ms(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn scheduler_idle(&self) {
+        self.last_step_ms.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_stalled(&self, timeout_seconds: u64) -> bool {
+        if timeout_seconds == 0 {
+            return false;
+        }
+        let last = self.last_step_ms.load(Ordering::Relaxed);
+        let elapsed_ms = stall_clock_ms().saturating_sub(last);
+        if last == 0 || elapsed_ms <= timeout_seconds.saturating_mul(1000) {
+            return false;
+        }
+        if self.last_logged_stall.fetch_max(last, Ordering::Relaxed) < last {
+            tracing::error!(elapsed_ms, timeout_seconds, "Engine stalled");
+        }
+        true
+    }
+
     /// Create a zeroed observability instance.
     pub fn new() -> Self {
         Self {
+            last_step_ms: AtomicU64::new(0),
+            last_logged_stall: AtomicU64::new(0),
             sequences_started: AtomicU64::new(0),
             sequences_completed: AtomicU64::new(0),
             total_prefill_tokens: AtomicU64::new(0),
@@ -370,8 +446,18 @@ impl BatchObservability {
             decode_steps_processed: AtomicU64::new(0),
             mixed_steps_processed: AtomicU64::new(0),
             prefill_grants_processed: AtomicU64::new(0),
+            budgeted_steps_processed: AtomicU64::new(0),
+            budgeted_prefill_tokens: AtomicU64::new(0),
+            budgeted_mixed_steps: AtomicU64::new(0),
             decode_lookahead_steps: AtomicU64::new(0),
             decode_padded_steps: AtomicU64::new(0),
+            decode_graph_replays: AtomicU64::new(0),
+            decode_graph_captures: AtomicU64::new(0),
+            decode_graphs: AtomicU64::new(0),
+            decode_graph_bytes: AtomicU64::new(0),
+            decode_graph_pipelined_replays: AtomicU64::new(0),
+            decode_lookahead_admission_joins: AtomicU64::new(0),
+            decode_lookahead_admission_teardowns: AtomicU64::new(0),
             llama_prompt_tokens_processed: AtomicU64::new(0),
             llama_prompt_tokens_cached: AtomicU64::new(0),
             llama_prompt_us_total: AtomicU64::new(0),
@@ -503,6 +589,19 @@ impl BatchObservability {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record one budgeted step (issue #3670): the `prefill_tokens` its
+    /// prefill pieces ran, and whether it ran decode rows and prefill in the
+    /// same tick.
+    pub fn record_budgeted_step(&self, prefill_tokens: usize, mixed: bool) {
+        self.budgeted_steps_processed
+            .fetch_add(1, Ordering::Relaxed);
+        self.budgeted_prefill_tokens
+            .fetch_add(prefill_tokens as u64, Ordering::Relaxed);
+        if mixed {
+            self.budgeted_mixed_steps.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Record that one decode step was executed for a batch of the given size.
     pub fn record_decode_step(&self, batch_size: usize) {
         self.decode_steps_processed.fetch_add(1, Ordering::Relaxed);
@@ -525,9 +624,38 @@ impl BatchObservability {
         self.decode_lookahead_steps.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record one admission joined to the pipelined decode loop (#3669).
+    pub fn record_admission_join(&self) {
+        self.decode_lookahead_admission_joins
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one admission that tore a stored lookahead down (#3669).
+    pub fn record_admission_teardown(&self) {
+        self.decode_lookahead_admission_teardowns
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Record one decode forward that ran with pad rows (issue #3667).
     pub fn record_padded_step(&self) {
         self.decode_padded_steps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Publish the engine's decode-graph counters (issue #3668): the totals
+    /// of replayed and captured steps, the graphs held and their bytes.
+    pub fn record_decode_graphs(&self, replays: u64, captures: u64, graphs: u64, bytes: u64) {
+        self.decode_graph_replays.store(replays, Ordering::Relaxed);
+        self.decode_graph_captures
+            .store(captures, Ordering::Relaxed);
+        self.decode_graphs.store(graphs, Ordering::Relaxed);
+        self.decode_graph_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Publish how many of the replayed decode steps were launched before
+    /// the previous step's tokens were read (issue #3669).
+    pub fn record_decode_graph_pipelined_replays(&self, replays: u64) {
+        self.decode_graph_pipelined_replays
+            .store(replays, Ordering::Relaxed);
     }
 
     /// Record that a sequence has completed generation.
@@ -813,8 +941,24 @@ impl BatchObservability {
             decode_steps_processed: self.decode_steps_processed.load(Ordering::Relaxed),
             mixed_steps_processed: self.mixed_steps_processed.load(Ordering::Relaxed),
             prefill_grants_processed: self.prefill_grants_processed.load(Ordering::Relaxed),
+            budgeted_steps_processed: self.budgeted_steps_processed.load(Ordering::Relaxed),
+            budgeted_prefill_tokens: self.budgeted_prefill_tokens.load(Ordering::Relaxed),
+            budgeted_mixed_steps: self.budgeted_mixed_steps.load(Ordering::Relaxed),
             decode_lookahead_steps: self.decode_lookahead_steps.load(Ordering::Relaxed),
             decode_padded_steps: self.decode_padded_steps.load(Ordering::Relaxed),
+            decode_graph_replays: self.decode_graph_replays.load(Ordering::Relaxed),
+            decode_graph_captures: self.decode_graph_captures.load(Ordering::Relaxed),
+            decode_graphs: self.decode_graphs.load(Ordering::Relaxed),
+            decode_graph_bytes: self.decode_graph_bytes.load(Ordering::Relaxed),
+            decode_graph_pipelined_replays: self
+                .decode_graph_pipelined_replays
+                .load(Ordering::Relaxed),
+            decode_lookahead_admission_joins: self
+                .decode_lookahead_admission_joins
+                .load(Ordering::Relaxed),
+            decode_lookahead_admission_teardowns: self
+                .decode_lookahead_admission_teardowns
+                .load(Ordering::Relaxed),
             current_batch_size: self.current_batch_size.load(Ordering::Relaxed),
             current_queue_depth: self.current_queue_depth.load(Ordering::Relaxed),
             cache_pool_active: self.cache_pool_active.load(Ordering::Relaxed),
@@ -954,10 +1098,26 @@ pub struct ObservabilitySnapshot {
     /// when `--prefill-grant-interval 0` disables the policy, or when no
     /// chunked prefill ever competed with a live decode batch.
     pub prefill_grants_processed: u64,
+    /// Budgeted steps (issue #3670); zero unless `--max-num-batched-tokens`
+    /// is set.
+    pub budgeted_steps_processed: u64,
+    /// Prompt tokens the budgeted steps' prefill pieces ran (issue #3670).
+    pub budgeted_prefill_tokens: u64,
+    /// Budgeted steps that decoded and prefilled in the same tick (#3670).
+    pub budgeted_mixed_steps: u64,
     /// Decode steps served by the lookahead async_eval pipeline (issue #632).
     pub decode_lookahead_steps: u64,
     /// Decode forwards padded to a bucket size (issue #3667).
     pub decode_padded_steps: u64,
+    pub decode_graph_replays: u64,
+    pub decode_graph_captures: u64,
+    pub decode_graphs: u64,
+    pub decode_graph_bytes: u64,
+    pub decode_graph_pipelined_replays: u64,
+    /// Admissions joined to the pipelined decode loop (issue #3669).
+    pub decode_lookahead_admission_joins: u64,
+    /// Admissions that tore a stored lookahead down (issue #3669).
+    pub decode_lookahead_admission_teardowns: u64,
     pub current_batch_size: usize,
     pub current_queue_depth: usize,
     pub cache_pool_active: usize,
@@ -1088,6 +1248,34 @@ pub struct PromptCacheLastRejectSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stall probe runs on a monotonic scale that never reads as the idle
+    /// sentinel, and arrivals keep the deadline of the oldest pending work.
+    #[test]
+    fn stall_probe_uses_a_monotonic_deadline_that_arrivals_do_not_extend() {
+        let obs = BatchObservability::new();
+        let first = stall_clock_ms();
+        assert!(first >= STALL_CLOCK_BASE_MS);
+        assert!(stall_clock_ms() >= first);
+
+        assert!(!obs.is_stalled(1), "idle is never stalled");
+        obs.scheduler_has_work();
+        assert!(!obs.is_stalled(1), "fresh work is within the deadline");
+
+        let overdue = stall_clock_ms() - 5_000;
+        obs.last_step_ms.store(overdue, Ordering::Relaxed);
+        obs.scheduler_has_work();
+        assert_eq!(obs.last_step_ms.load(Ordering::Relaxed), overdue);
+        assert!(obs.is_stalled(1));
+        assert!(!obs.is_stalled(10), "a longer timeout is not yet exceeded");
+        assert!(!obs.is_stalled(0), "zero disables the probe");
+
+        obs.record_scheduler_step();
+        assert!(!obs.is_stalled(1), "a step restores readiness");
+        obs.last_step_ms.store(overdue, Ordering::Relaxed);
+        obs.scheduler_idle();
+        assert!(!obs.is_stalled(1), "going idle restores readiness");
+    }
 
     #[test]
     fn new_observability_starts_zeroed() {

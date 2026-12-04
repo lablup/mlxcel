@@ -301,6 +301,11 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
         ),
         reg("/v1/completions", Method::POST, post(routes::completions)),
         reg("/v1/models", Method::GET, get(routes::list_models)),
+        reg(
+            "/v1/models/{*id}",
+            Method::GET,
+            get(routes::models::get_model),
+        ),
         // Embeddings (OpenAI /v1/embeddings surface), served by the embedding
         // worker when one is loaded; a structured 501 otherwise.
         reg(
@@ -352,6 +357,7 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
             post(routes::compact_response),
         ),
         // Anthropic Messages API (/v1/messages surface).
+        reg("/api/hello", Method::GET, get(|| async {})),
         reg(
             "/v1/messages",
             Method::POST,
@@ -428,6 +434,7 @@ pub(crate) fn route_inventory(config: &crate::server::ServerConfig) -> Vec<Route
             post(routes::native_completion),
         ),
         reg("/models", Method::GET, get(routes::list_models)),
+        reg("/models/{*id}", Method::GET, get(routes::models::get_model)),
         reg("/embedding", Method::POST, post(routes::native_embeddings)),
         reg("/embeddings", Method::POST, post(routes::native_embeddings)),
         reg(

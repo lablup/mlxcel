@@ -2097,11 +2097,24 @@ mod ffi {
         /// device buffer whose evaluation uploads the step's staged bytes.
         /// `tail` stages from the end of the buffer. Null when it does not
         /// fit.
+        /// `reserve_elems`, when larger than `values`, is the space kept for
+        /// the array, so the offsets of what is staged after it do not move
+        /// with its length (lablup/mlxcel#3668).
         fn step_inputs_stage_i32(
             s: &MlxStepInputs,
             values: &[i32],
             shape: &[i32],
             tail: bool,
+            reserve_elems: usize,
+        ) -> Result<UniquePtr<MlxArray>>;
+
+        /// [`step_inputs_stage_i32`] whose bytes are copied on the device
+        /// from the leading elements of `src` (lablup/mlxcel#3669). Null
+        /// when nothing was staged.
+        fn step_inputs_stage_i32_from_device(
+            s: &MlxStepInputs,
+            src: &MlxArray,
+            shape: &[i32],
         ) -> Result<UniquePtr<MlxArray>>;
 
         /// [`step_inputs_stage_i32`] for float32 values, head region.
@@ -2120,6 +2133,79 @@ mod ffi {
 
         /// Size of the buffer in bytes.
         fn step_inputs_capacity(s: &MlxStepInputs) -> usize;
+
+        /// Upload the step's staged bytes now (lablup/mlxcel#3668); the
+        /// upload node then evaluates without another copy.
+        fn step_inputs_flush(s: &MlxStepInputs) -> Result<()>;
+
+        /// Mark the step's staged views as consumed by a replayed graph.
+        fn step_inputs_mark_consumed(s: &MlxStepInputs);
+
+        /// Hash of the step's staging layout so far.
+        fn step_inputs_layout_hash(s: &MlxStepInputs) -> u64;
+
+        /// Place this step's tail requests in the head region, so offsets
+        /// depend on the call sequence alone.
+        fn step_inputs_pin_layout(s: &MlxStepInputs);
+
+        /// A decode step captured as one CUDA graph, and the walk of a
+        /// step's lazy graph (lablup/mlxcel#3668). See
+        /// `mlxcelverse/kernels/step_graph.h` for the contract and
+        /// [`crate::step_graph`] for the safe wrapper.
+        type MlxStepGraph;
+        type MlxStepWalk;
+
+        /// Whether this build can capture a step: CUDA with the GPU as the
+        /// default device.
+        fn step_graph_available() -> bool;
+
+        /// Walk the lazy graph under `output` and hash it.
+        fn step_graph_walk(output: &MlxArray) -> Result<UniquePtr<MlxStepWalk>>;
+        /// The walk as text, one line per leaf and node (a diagnostic).
+        fn step_graph_describe(output: &MlxArray) -> Result<String>;
+        fn step_graph_walk_signature(walk: &MlxStepWalk) -> u64;
+        fn step_graph_walk_arrays(walk: &MlxStepWalk) -> usize;
+        /// Overwrite a walk's signature (a test of the checks behind it).
+        fn step_graph_walk_set_signature(walk: &MlxStepWalk, signature: u64);
+
+        /// Evaluate `output` as one captured graph, not yet launched. Takes
+        /// the walk's arrays; throws when the step cannot be captured.
+        fn step_graph_capture(
+            output: &MlxArray,
+            walk: &MlxStepWalk,
+        ) -> Result<UniquePtr<MlxStepGraph>>;
+
+        /// Empty when every primitive of the walked step has the captured
+        /// step's parameters, else the name of the first that differs.
+        fn step_graph_mismatch(graph: &MlxStepGraph, walk: &MlxStepWalk) -> Result<String>;
+
+        /// Launch the captured graph behind anything already encoded.
+        fn step_graph_launch(graph: &MlxStepGraph) -> Result<()>;
+
+        /// Copy the output of the last launch into `out` and wait for it.
+        fn step_graph_read(graph: &MlxStepGraph, out: &mut [u8]) -> Result<()>;
+
+        /// An asynchronous readback of a launched graph (lablup/mlxcel#3669).
+        type MlxStepGraphRead;
+
+        /// Launch the captured graph and queue a copy of its output into a
+        /// pinned slot behind it, without waiting.
+        fn step_graph_launch_async(graph: &MlxStepGraph) -> Result<UniquePtr<MlxStepGraphRead>>;
+
+        /// Wait for that copy and move the leading `out.len()` bytes into
+        /// `out`. Throws when a later launch reused the slot.
+        fn step_graph_read_wait(read: &MlxStepGraphRead, out: &mut [u8]) -> Result<()>;
+
+        /// Give the walked step's lazy arrays the captured step's buffers.
+        fn step_graph_adopt(graph: &MlxStepGraph, walk: &MlxStepWalk) -> Result<()>;
+
+        /// signature, CUDA graph nodes, lazy arrays, held bytes, output
+        /// address, output bytes.
+        fn step_graph_info(graph: &MlxStepGraph, out: &mut [u64]);
+
+        /// Device address of an evaluated array's data, read without moving
+        /// the buffer; 0 without data or without CUDA.
+        fn step_graph_array_address(array: &MlxArray) -> usize;
 
         /// What the CUDA encoder counts toward a graph's byte budget for an
         /// input of `data_size` elements of which a kernel reads `rows_read`
@@ -4480,7 +4566,10 @@ pub fn fast_rope_batched(
     if batch == 0 {
         return ffi::copy(x);
     }
-    if batch == 1 {
+    // A decode-graph step (issue #3668) takes the array-offset launch for a
+    // single row too: the scalar route hands the offset over as a host
+    // constant, which a captured graph would freeze.
+    if batch == 1 && !step_graph::structure_active() {
         return ffi::fast_rope(x, dims, traditional, base, scale, offsets[0]);
     }
     if crate::memory::batched_decode_launches() {
@@ -4585,7 +4674,7 @@ pub fn fast_rope_batched_with_freqs(
     if batch == 0 {
         return ffi::copy(x);
     }
-    if batch == 1 {
+    if batch == 1 && !step_graph::structure_active() {
         return ffi::fast_rope_with_freqs(x, dims, traditional, scale, offsets[0], freqs);
     }
     if crate::memory::batched_decode_launches() {
@@ -4982,6 +5071,7 @@ pub use command_buffer_budget::DecodeCommandBufferBudget;
 pub mod memory;
 
 // Persistent per-step input buffers for the CUDA decode step (issue #3667).
+pub mod step_graph;
 pub mod step_inputs;
 
 // What macOS can give right now, the reserve left for it, and the process

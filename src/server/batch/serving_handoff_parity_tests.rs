@@ -177,6 +177,7 @@ fn make_request_with(
     let (tx, rx) = mpsc::channel();
     let decode_state = StreamingDecodeState::new(tokenizer, &prompt_tokens);
     let seq = SequenceInfo {
+        routed: None,
         bounds: Default::default(),
         retention: Default::default(),
         seq_id,

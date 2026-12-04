@@ -194,10 +194,9 @@ fn atem_malformed_truncated_and_unknown_tags_do_not_panic() {
         "<atem:unknown>ignored</atem:unknown>",
         "<atem:parameter name=\"script\">echo hi"
     );
-    let result = parse_tool_calls(truncated, None);
-    assert_eq!(result.format, Some(ToolCallFormat::Atem));
-    assert_eq!(result.tool_calls.len(), 1);
-    assert_eq!(parsed_args(&result.tool_calls[0])["script"], "echo hi");
+    let result = try_atem(truncated).expect("unterminated invoke is claimed");
+    assert!(!result.has_tool_calls());
+    assert_eq!(result.errors, ["unterminated invoke"]);
 
     let malformed = "<atem:function_calls><atem:invoke name=\"run\"";
     let result = parse_tool_calls(malformed, None);

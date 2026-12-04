@@ -544,6 +544,15 @@ struct ServerArgs {
     )]
     decode_timeout: u64,
 
+    /// Seconds without scheduler progress before /health returns 503 (0 disables)
+    #[arg(
+        long,
+        env = "MLXCEL_STALL_TIMEOUT",
+        default_value_t = 0,
+        value_name = "SECONDS"
+    )]
+    stall_timeout: u64,
+
     /// Seconds live connections get to finish after SIGTERM or SIGINT (#3483)
     ///
     /// On the first signal the server stops accepting, lets in-flight
@@ -923,6 +932,24 @@ struct ServerArgs {
     /// `MLXCEL_PREFILL_GRANT_INTERVAL` (the flag wins).
     #[arg(long = "prefill-grant-interval", value_name = "N")]
     prefill_grant_interval: Option<usize>,
+
+    /// Per-step token budget (#3670), vLLM's `max_num_batched_tokens`.
+    ///
+    /// When set, every scheduler step decodes each running sequence one token
+    /// and spends the rest of the N tokens on prefill in the same step: first
+    /// the parked chunked prompt, then queued prompts in arrival order, up to
+    /// `--max-batch-prefill` prompts and at most `--prefill-chunk-size` tokens
+    /// per prompt. Admission no longer waits for a parked prefill, and
+    /// `--prefill-grant-interval` is ignored. Unset (the default on every
+    /// backend) keeps the decode/prefill tick alternation. Not applied with
+    /// `--parallel 1`, speculative decoding, or the request-memory admission
+    /// policy. Env: `MLXCEL_MAX_NUM_BATCHED_TOKENS` (the flag wins).
+    #[arg(
+        long = "max-num-batched-tokens",
+        env = "MLXCEL_MAX_NUM_BATCHED_TOKENS",
+        value_name = "N"
+    )]
+    max_num_batched_tokens: Option<usize>,
 
     /// Prefill batch size [llama-server alias for --prefill-chunk-size]
     #[arg(
@@ -3004,6 +3031,7 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         timeout_was_set: long_cli_flag_was_set("timeout")
             || std::env::var_os("LLAMA_ARG_TIMEOUT").is_some(),
         decode_timeout: args.decode_timeout,
+        stall_timeout: args.stall_timeout,
         shutdown_timeout: args.shutdown_timeout,
         sleep_idle_seconds: args.sleep_idle_seconds,
         decode_timeout_was_set: long_cli_flag_was_set("decode-timeout")
@@ -3046,6 +3074,7 @@ fn build_startup_input(mut args: ServerArgs) -> anyhow::Result<ServerStartupInpu
         decision_model_path,
         prefill_chunk_size: args.prefill_chunk_size,
         prefill_grant_interval: args.prefill_grant_interval,
+        max_num_batched_tokens: args.max_num_batched_tokens,
         batch_size: args.batch_size,
         ubatch_size: args.ubatch_size,
         enable_preemption: args.enable_preemption,

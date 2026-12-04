@@ -96,6 +96,8 @@
 //! frontier plus a shared tick); see
 //! `docs/adr/0005-mixed-prefill-decode-step-execution.md`.
 
+use mlxcel_core::cache::SequenceId;
+
 /// Whether the mixed prefill/decode step prototype is enabled (issue #908).
 ///
 /// Default **off**: with `MLXCEL_MIXED_STEP` unset the mixed-step branch is
@@ -387,6 +389,249 @@ fn next_grant_counter(state: &TickState, choice: TickChoice) -> u32 {
         TickChoice::Idle => state.decode_ticks_since_prefill_grant,
     }
 }
+
+// ----------------------------------------------------------------------
+// Per-step token budget (issue #3670, ADR 0014)
+// ----------------------------------------------------------------------
+
+/// The shipped default of `--max-num-batched-tokens`: unset on every backend.
+///
+/// Unset keeps the [`decide_tick`] alternation byte for byte. The CUDA default
+/// is decided by the B200 sweep that issue #3670 specifies (smallest `N` whose
+/// c=32 TTFT is within 10% of the best at a TPOT within 10% of budget-off);
+/// that sweep cannot run on the GB10 development host, so this stays `None`
+/// until the B200 follow-up measures it. Metal stays unset by design.
+pub(crate) const fn max_num_batched_tokens_default() -> Option<usize> {
+    None
+}
+
+/// One prompt the budgeted planner may give tokens to this step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrefillCandidate {
+    /// The sequence.
+    pub seq_id: SequenceId,
+    /// Prompt position the next forward starts at: the parked cursor, or the
+    /// adopted prompt-cache prefix for a queued prompt, so a cache hit only
+    /// charges its uncached suffix against the budget.
+    pub start: usize,
+    /// Prompt tokens still to forward from `start`. Image and audio
+    /// placeholder tokens count like any other token.
+    pub remaining: usize,
+    /// Whether the prompt can be split across steps. A VLM prompt with
+    /// pre-merged embeddings, or a model without chunked prefill, runs whole.
+    pub chunkable: bool,
+}
+
+/// The scheduler state the budgeted planner reads, flattened to plain data
+/// like [`TickState`] so the tests run the shipped planner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BudgetState {
+    /// `--max-num-batched-tokens`: tokens one step may forward in total.
+    pub budget: usize,
+    /// Sequences decoding this step; each costs one token.
+    pub decode_rows: usize,
+    /// Batch slots a newly admitted prompt can take. The parked prefill's slot
+    /// is already subtracted: it is not in the active batch yet, but it joins
+    /// it when its last chunk runs.
+    pub free_slots: usize,
+    /// `--max-batch-prefill`: prompts that may take prefill tokens in one
+    /// step, the parked prefill included.
+    pub max_prefill_seqs: usize,
+    /// Largest piece one prompt forwards in a step (`--prefill-chunk-size`);
+    /// `0` means no per-prompt ceiling.
+    pub chunk_ceiling: usize,
+    /// The chunked prefill parked mid-prompt, if any.
+    pub parked: Option<PrefillCandidate>,
+    /// Queued prompts in dequeue order (priority lane, then FIFO), at most
+    /// `max_prefill_seqs` of them.
+    pub queued: Vec<PrefillCandidate>,
+    /// Whether the queue head may be admitted at all this step (false when
+    /// its runtime-LoRA snapshot differs from the decoding batch's, #1439).
+    pub admission_open: bool,
+}
+
+/// One planned prefill piece of a budgeted step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlannedChunk {
+    /// The sequence.
+    pub seq_id: SequenceId,
+    /// First prompt position the piece forwards.
+    pub start: usize,
+    /// Tokens the piece forwards.
+    pub len: usize,
+    /// `true` for a queued prompt admitted by this step, `false` for the
+    /// parked prefill's continuation.
+    pub admit: bool,
+    /// Whether the piece reaches the end of the prompt.
+    pub completes: bool,
+}
+
+/// One budgeted step: every decoding row advances one token, then the planned
+/// prefill pieces run, in order, within the same scheduler tick.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct BudgetedStep {
+    /// Decode rows scheduled (always every active row).
+    pub decode_rows: usize,
+    /// Prefill pieces: the parked continuation first, then admissions in
+    /// dequeue order.
+    pub prefill: Vec<PlannedChunk>,
+}
+
+impl BudgetedStep {
+    /// Prefill tokens the step planned.
+    pub(crate) fn prefill_tokens(&self) -> usize {
+        self.prefill.iter().map(|c| c.len).sum()
+    }
+
+    /// Whether the step has nothing to run.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.decode_rows == 0 && self.prefill.is_empty()
+    }
+}
+
+/// Plan one budgeted step (issue #3670).
+///
+/// Decode rows are scheduled first and cost one token each. The budget left,
+/// `budget - decode_rows`, goes to the parked chunked prefill and then to
+/// queued prompts in dequeue order, each taking
+/// `min(remaining prompt, remaining budget, chunk ceiling)` tokens, for at most
+/// `max_prefill_seqs` prompts and while a batch slot is free. Admission no
+/// longer waits for a parked prefill to drain, which is the corollary ADR 0005
+/// recorded for this policy.
+///
+/// The first prompt the step cannot finish ends the plan. That keeps at most
+/// one prompt mid-prefill across steps, which is the scheduler's single
+/// parked slot, and it keeps FIFO order: nothing behind an unfinished prompt
+/// is admitted ahead of it. A prompt that cannot be split (VLM embeddings, a
+/// model without chunked prefill) is admitted whole when it fits the budget
+/// left, or when it is the first prefill of the step, so a prompt longer than
+/// the budget still makes progress instead of waiting forever.
+///
+/// When `budget <= decode_rows` the step is decode only.
+pub(crate) fn plan_budgeted_step(state: &BudgetState) -> BudgetedStep {
+    let mut step = BudgetedStep {
+        decode_rows: state.decode_rows,
+        prefill: Vec::new(),
+    };
+    let mut left = state.budget.saturating_sub(state.decode_rows);
+    let ceiling = if state.chunk_ceiling == 0 {
+        usize::MAX
+    } else {
+        state.chunk_ceiling
+    };
+    let take_for = |candidate: &PrefillCandidate, left: usize, first: bool| -> usize {
+        if !candidate.chunkable {
+            return if candidate.remaining <= left || (first && left > 0) {
+                candidate.remaining
+            } else {
+                0
+            };
+        }
+        candidate.remaining.min(left).min(ceiling)
+    };
+
+    if let Some(parked) = state.parked.as_ref() {
+        if state.max_prefill_seqs == 0 {
+            return step;
+        }
+        let take = take_for(parked, left, true);
+        if take == 0 {
+            return step;
+        }
+        step.prefill.push(PlannedChunk {
+            seq_id: parked.seq_id,
+            start: parked.start,
+            len: take,
+            admit: false,
+            completes: take >= parked.remaining,
+        });
+        left = left.saturating_sub(take);
+        if take < parked.remaining {
+            return step;
+        }
+    }
+
+    if !state.admission_open {
+        return step;
+    }
+    let mut free_slots = state.free_slots;
+    for candidate in &state.queued {
+        if step.prefill.len() >= state.max_prefill_seqs || free_slots == 0 || left == 0 {
+            break;
+        }
+        let take = take_for(candidate, left, step.prefill.is_empty());
+        if take == 0 {
+            break;
+        }
+        step.prefill.push(PlannedChunk {
+            seq_id: candidate.seq_id,
+            start: candidate.start,
+            len: take,
+            admit: true,
+            completes: take >= candidate.remaining,
+        });
+        left = left.saturating_sub(take);
+        free_slots -= 1;
+        if take < candidate.remaining {
+            break;
+        }
+    }
+    step
+}
+
+/// The tick the scheduler runs: the classic arbitration or a budgeted step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SchedulerTick {
+    /// [`decide_tick`]'s choice and its fairness counter.
+    Classic(TickDecision),
+    /// A budgeted step (`--max-num-batched-tokens`, issue #3670).
+    Budgeted(BudgetedStep),
+}
+
+/// Select this tick: [`decide_tick`] when no budget is engaged, else the
+/// budgeted planner.
+///
+/// With `budget == None` this is `decide_tick` itself, which is what keeps the
+/// unset flag byte-identical to the pre-#3670 policy (pinned over the full
+/// state space by `tick_budget_tests`). With a budget, the classic policy
+/// still answers the two cases the planner does not own: a speculative slice
+/// (the budget and speculative dispatch exclude each other, so this only
+/// keeps the function total) and a preemption while nothing is parked. The
+/// #1011 grant counter has no meaning under a budget and stays at zero.
+pub(crate) fn decide_scheduler_tick(
+    state: &TickState,
+    budget: Option<&BudgetState>,
+) -> SchedulerTick {
+    let Some(budget) = budget else {
+        return SchedulerTick::Classic(decide_tick(state));
+    };
+    if state.speculative_pending || (state.should_preempt && !state.chunked_prefill_in_progress) {
+        return SchedulerTick::Classic(decide_tick(state));
+    }
+    let step = plan_budgeted_step(budget);
+    if step.is_empty() {
+        let choice = if state.active_is_empty
+            && state.queue_is_empty
+            && !state.chunked_prefill_in_progress
+        {
+            TickChoice::Idle
+        } else {
+            // Work exists that the planner could not schedule (a queued head
+            // blocked with nothing decoding). The classic prefill arm owns the
+            // defer and reject paths for that case.
+            TickChoice::Prefill
+        };
+        return SchedulerTick::Classic(TickDecision {
+            choice,
+            decode_ticks_since_prefill_grant: 0,
+        });
+    }
+    SchedulerTick::Budgeted(step)
+}
+
+#[cfg(test)]
+#[path = "tick_budget_tests.rs"]
+mod tick_budget_tests;
 
 #[cfg(test)]
 #[path = "tick_policy_tests.rs"]

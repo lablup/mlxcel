@@ -269,6 +269,7 @@ inline constexpr std::string_view kSingleRuntimeLibraries[] = {
     "libhiprtc",
     "libamd_comgr",
     "libhsa-runtime64",
+    "librccl", // optional, loaded by the IREE HIP backend
 };
 
 // Whether `filename` is the shared object of `lib`: `<lib>.so` or

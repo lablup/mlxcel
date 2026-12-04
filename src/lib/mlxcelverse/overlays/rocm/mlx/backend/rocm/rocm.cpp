@@ -42,6 +42,13 @@ std::string real_path(const std::string& path) {
   return out;
 }
 
+// The mixed_runtime_error() message for the objects loaded right now.
+std::string current_mixed_runtime_error() {
+  std::vector<std::string> loaded;
+  dl_iterate_phdr(collect_loaded_object, &loaded);
+  return mixed_runtime_error(loaded_runtime_libraries(loaded, real_path));
+}
+
 } // namespace
 
 // [mlxcel #3594] The loader, not mlxcel, picks where each ROCm library comes
@@ -52,10 +59,7 @@ std::string real_path(const std::string& path) {
 void require_single_rocm_runtime() {
   static std::once_flag once;
   std::call_once(once, [] {
-    std::vector<std::string> loaded;
-    dl_iterate_phdr(collect_loaded_object, &loaded);
-    std::string error =
-        mixed_runtime_error(loaded_runtime_libraries(loaded, real_path));
+    std::string error = current_mixed_runtime_error();
     if (!error.empty()) {
       std::fprintf(stderr, "[mlx-rocm] %s\n", error.c_str());
       std::fflush(stderr);
@@ -64,6 +68,26 @@ void require_single_rocm_runtime() {
       std::_Exit(EXIT_FAILURE);
     }
   });
+}
+
+// [mlxcel #3599] Libraries opened after static initialization escape the
+// check above: the IREE HIP HAL driver dlopens librccl.so when an IREE device
+// is created. The IREE shim (mlxcel-xla's csrc/xla_local_task.c) calls this,
+// through a weak reference so builds without this backend still link, after it
+// opens a device. Copies the message, truncated to `out_size` with a NUL, into
+// `out` and returns its full length, 0 when one directory holds every library.
+extern "C" __attribute__((visibility("default"))) size_t
+mlx_rocm_mixed_runtime_error(char* out, size_t out_size) noexcept {
+  std::string error;
+  try {
+    error = current_mixed_runtime_error();
+  } catch (...) {
+    error = "the ROCm mixed-runtime check failed to run";
+  }
+  if (out && out_size > 0) {
+    std::snprintf(out, out_size, "%s", error.c_str());
+  }
+  return error.size();
 }
 
 std::string rocm_hip_library_path() {

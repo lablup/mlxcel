@@ -38,8 +38,23 @@ use crate::vision;
 
 /// Load an LFM3-Omni checkpoint.
 pub(crate) fn load_lfm3_omni(model_path: &Path) -> Result<LoadedModel> {
+    load_lfm3_omni_stack(model_path, false)
+}
+
+/// Load an LFM3-Omni checkpoint for the decision loader.
+///
+/// `LiquidAI/d1-Omni-2B` shares `model_type: lfm3_omni` and is refused by the
+/// generation loader. The decision path reads the same vision tower, audio
+/// encoder and text backbone; only the `D1Model` refusal is skipped.
+///
+/// Used by: `crate::decision::d1_lfm3`.
+pub(crate) fn load_lfm3_omni_decision(model_path: &Path) -> Result<LoadedModel> {
+    load_lfm3_omni_stack(model_path, true)
+}
+
+fn load_lfm3_omni_stack(model_path: &Path, allow_d1: bool) -> Result<LoadedModel> {
     let (config_str, full_config) = read_sanitized_vlm_config(model_path)?;
-    if crate::loading::is_lfm3_d1_config(&full_config) {
+    if !allow_d1 && crate::loading::is_lfm3_d1_config(&full_config) {
         bail!(
             "{} is a LiquidAI d1 decision checkpoint; it does not generate text",
             model_path.display()

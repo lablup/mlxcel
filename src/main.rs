@@ -2077,6 +2077,20 @@ pub(crate) struct ServeArgs {
     #[arg(long, value_name = "N")]
     prefill_grant_interval: Option<usize>,
 
+    /// Per-step token budget (#3670), vLLM's `max_num_batched_tokens`.
+    ///
+    /// When set, every scheduler step decodes each running sequence one token
+    /// and spends the rest of the N tokens on prefill in the same step: first
+    /// the parked chunked prompt, then queued prompts in arrival order, up to
+    /// `--max-batch-prefill` prompts and at most `--prefill-chunk-size` tokens
+    /// per prompt. Admission no longer waits for a parked prefill, and
+    /// `--prefill-grant-interval` is ignored. Unset (the default on every
+    /// backend) keeps the decode/prefill tick alternation. Not applied with
+    /// `--parallel 1`, speculative decoding, or the request-memory admission
+    /// policy. Env: `MLXCEL_MAX_NUM_BATCHED_TOKENS` (the flag wins).
+    #[arg(long, env = "MLXCEL_MAX_NUM_BATCHED_TOKENS", value_name = "N")]
+    max_num_batched_tokens: Option<usize>,
+
     /// Prefill batch size [llama-server alias for --prefill-chunk-size]
     #[arg(
         short = 'b',
@@ -2376,6 +2390,15 @@ pub(crate) struct ServeArgs {
         value_name = "N"
     )]
     decode_timeout: u64,
+
+    /// Seconds without scheduler progress before /health returns 503 (0 disables)
+    #[arg(
+        long,
+        env = "MLXCEL_STALL_TIMEOUT",
+        default_value_t = 0,
+        value_name = "SECONDS"
+    )]
+    stall_timeout: u64,
 
     /// Seconds live connections get to finish after SIGTERM or SIGINT (#3483)
     ///

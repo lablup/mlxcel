@@ -91,11 +91,13 @@ mod lfm3_vl;
 // LFM3-Omni composes the LFM3-VL loader's sanitize chain and d1 guard rather
 // than copying them (issue #3216).
 pub(crate) use self::lfm3_vl::{
-    is_lfm3_d1_config, sanitize_lfm3_vl_weights, validate_lfm3_vl_quantization,
+    is_lfm3_d1_config, load_lfm3_vl_decision, sanitize_lfm3_vl_weights,
+    validate_lfm3_vl_quantization,
 };
 #[path = "vlm_lfm3_omni.rs"]
 mod lfm3_omni;
 pub(crate) use self::lfm3_omni::load_lfm3_omni;
+pub(crate) use self::lfm3_omni::load_lfm3_omni_decision;
 #[path = "vlm_llava.rs"]
 mod llava;
 #[path = "vlm_llmjp_vl.rs"]

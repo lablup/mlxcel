@@ -72,6 +72,28 @@ fn resolve(patch: Value) -> Result<ResolvedQwen4ExpConfig, Qwen4ExpConfigError> 
 }
 
 #[test]
+fn sparse_attention_switches_default_and_override_independently() {
+    let defaults = resolve(json!({})).unwrap().raw;
+    assert!(defaults.sparse_attention);
+    assert_eq!(defaults.sparse_prefill_min_context, 32768);
+    assert!(defaults.sparse_prefill_fused);
+
+    let config = resolve(json!({
+        "sparse_attention": false,
+        "sparse_prefill_min_context": 0,
+        "sparse_prefill_fused": false,
+        "num_hidden_layers": 2,
+        "layer_types": ["linear_attention", "indexed_attention"],
+        "ple_layer_ids": [1],
+    }))
+    .unwrap();
+    assert!(!config.raw.sparse_attention);
+    assert_eq!(config.raw.sparse_prefill_min_context, 0);
+    assert!(!config.raw.sparse_prefill_fused);
+    assert_eq!(config.layer_types.unwrap()[1], QWEN_SPARSE_ATTENTION);
+}
+
+#[test]
 fn released_config_resolves_to_the_published_geometry() {
     let config = resolve(json!({})).unwrap();
     assert_eq!(config.head_dim, 256);

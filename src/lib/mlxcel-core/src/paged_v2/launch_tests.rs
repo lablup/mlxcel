@@ -328,6 +328,98 @@ fn chunk_size_does_not_change_the_answer() {
     }
 }
 
+/// Run v2 the way a decode-graph step does (issue #3668): inside a
+/// structure scope, so the page table is staged at the tier's size, with the
+/// uniform plan of `tier` pages aimed at `target` CTAs.
+fn run_uniform(batch: &Batch, tier: usize, target: usize) -> (Vec<f32>, PagedDecodePlan) {
+    let _scope = crate::step_graph::StructureScope::enter();
+    let q = batch.q_array(dtype::FLOAT32);
+    let view = batch.pool.paged_csr_view(&batch.state_refs(), 0).unwrap();
+    let (pool_k, pool_v) = batch.pool.single_slab_tensors(0).expect("single-slab pool");
+    let ctx = V2Context::build(&q, pool_k, pool_v, &view, batch.geometry(), batch.scale()).unwrap();
+    assert_eq!(
+        crate::ffi::array_shape(&ctx.indices),
+        [
+            (view.batch()
+                * crate::paged_v2::tier_pages(view.page_counts().into_iter().max().unwrap()))
+                as i32
+        ],
+        "the page table is staged at the tier's size"
+    );
+    let plan = PagedDecodePlan::uniform(batch.geometry(), view.batch(), tier, target);
+    plan.validate().unwrap();
+    (to_vec_f32(&ctx.launch(&plan).unwrap()), plan)
+}
+
+/// The plan of a decode-graph step gives every request its tier's chunks,
+/// whatever its length. Rows of very different lengths, one of a single
+/// token (a pad row), must still come out as the host reference: a chunk
+/// past a row's last page contributes nothing.
+#[test]
+fn the_uniform_tier_plan_matches_the_reference_for_unequal_rows() {
+    crate::test_support::kernel_ports::require_paged_v2_port!();
+    for pool_dtype in [dtype::FLOAT32, dtype::FLOAT16] {
+        let batch = Batch::new(
+            32,
+            8,
+            2,
+            64,
+            &[200, 97, 1, 33],
+            &[0, 0, 0, 0],
+            pool_dtype,
+            0x3668,
+        );
+        let want = batch.reference();
+        let tolerance = if pool_dtype == dtype::FLOAT32 {
+            2e-3
+        } else {
+            2e-2
+        };
+        let heuristic = run_with_chunk(&batch, 2);
+        // The row of 200 tokens holds 7 pages: its own tier is 8, and a
+        // longer-lived graph may still serve it at 16 or 64. A small target
+        // gives one chunk per request (no merge), a large one a chunk per
+        // page, most of them empty for the short rows.
+        for tier in [8usize, 16, 64] {
+            for target in [1usize, 64, 1 << 20] {
+                let (got, plan) = run_uniform(&batch, tier, target);
+                let per_request = plan.num_chunks / plan.batch;
+                assert_eq!(plan.num_chunks, per_request * plan.batch);
+                assert!(
+                    plan.o_indptr
+                        .windows(2)
+                        .all(|w| (w[1] - w[0]) as usize == per_request),
+                    "every request has the same chunk count"
+                );
+                let err = max_rel_error(&got, &want);
+                assert!(
+                    err < tolerance,
+                    "dtype {pool_dtype} tier {tier} target {target} ({per_request} chunks per \
+                     request): relative error {err}"
+                );
+                let cross = max_rel_error(&got, &heuristic);
+                assert!(
+                    cross < 2e-3,
+                    "dtype {pool_dtype} tier {tier} target {target}: deviation {cross} from the \
+                     per-step plan"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn page_tiers_are_powers_of_two_with_a_floor() {
+    use crate::paged_v2::{MIN_TIER_PAGES, tier_pages};
+    assert_eq!(tier_pages(0), MIN_TIER_PAGES);
+    assert_eq!(tier_pages(1), MIN_TIER_PAGES);
+    assert_eq!(tier_pages(MIN_TIER_PAGES), MIN_TIER_PAGES);
+    assert_eq!(tier_pages(MIN_TIER_PAGES + 1), 2 * MIN_TIER_PAGES);
+    assert_eq!(tier_pages(1000), 1024);
+    assert_eq!(tier_pages(1024), 1024);
+    assert_eq!(tier_pages(1025), 2048);
+}
+
 #[test]
 fn gqa_groups_read_the_right_kv_head() {
     crate::test_support::kernel_ports::require_paged_v2_port!();

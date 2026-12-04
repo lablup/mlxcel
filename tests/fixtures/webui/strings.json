@@ -3793,6 +3793,12 @@
       "test_id": "settings-startup-api-keys-redacted"
     },
     {
+      "key": "settings.startup.stall_timeout_seconds",
+      "en": "Engine stall timeout (seconds)",
+      "ko": "엔진 정지 판정 시간(초)",
+      "test_id": "settings-startup-stall-timeout-seconds"
+    },
+    {
       "key": "settings.startup.sleep_idle_seconds",
       "en": "Idle time before sleep (seconds)",
       "ko": "유휴 절전 대기 시간(초)",
@@ -4139,6 +4145,12 @@
       "en": "Prefill grant interval",
       "ko": "프리필 할당 간격",
       "test_id": "settings-startup-prefill-grant-interval"
+    },
+    {
+      "key": "settings.startup.max_num_batched_tokens",
+      "en": "Max batched tokens per step",
+      "ko": "스텝당 최대 배치 토큰 수",
+      "test_id": "settings-startup-max-num-batched-tokens"
     },
     {
       "key": "settings.startup.enable_preemption",

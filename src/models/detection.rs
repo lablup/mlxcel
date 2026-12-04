@@ -1146,6 +1146,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         // The architectures field separates them; see
         // [`bailing_hybrid_model_type`].
         "bailing_hybrid" => bailing_hybrid_model_type(v),
+        "omoikane" => Ok(ModelType::Omoikane),
         "afmoe" => Ok(ModelType::Afmoe),
         "arcee" => Ok(ModelType::Arcee),
         // `Kwai-Klear/Klear-46B-A2.5B-Instruct` declares the CAPITALIZED

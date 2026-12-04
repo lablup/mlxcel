@@ -52,6 +52,7 @@ pub const CLASSIFIED_SERVER_CONFIG_FIELDS: &[&str] = &[
     "reasoning_budget_message",
     "api_keys",
     "decode_timeout_seconds",
+    "stall_timeout_seconds",
     "sleep_idle_seconds",
     "api_prefix",
     "sse_ping_interval",
@@ -123,6 +124,7 @@ pub const CLASSIFIED_SERVER_CONFIG_FIELDS: &[&str] = &[
     "prefill_chunk_size",
     "prefill_chunk_size_contended",
     "prefill_grant_interval",
+    "max_num_batched_tokens",
     "enable_preemption",
     "preemption_policy",
     "no_batch",
@@ -476,6 +478,7 @@ fn read_only_reason(field: &str) -> &'static str {
         | "default_logit_bias" => UNSUPPORTED_LIVE_REASON,
         "gcp"
         | "api_keys"
+        | "stall_timeout_seconds"
         | "api_prefix"
         | "enable_slots_endpoint"
         | "enable_props_endpoint"
@@ -503,6 +506,7 @@ fn read_only_reason(field: &str) -> &'static str {
         | "prefill_chunk_size"
         | "prefill_chunk_size_contended"
         | "prefill_grant_interval"
+        | "max_num_batched_tokens"
         | "enable_preemption"
         | "preemption_policy"
         | "no_batch"
@@ -552,6 +556,7 @@ fn read_only_value(config: &ServerConfig, field: &str) -> Value {
         "skip_chat_parsing" => json!(config.skip_chat_parsing),
         "no_prefill_assistant" => json!(config.no_prefill_assistant),
         "reasoning_budget_message" => json!(config.reasoning_budget_message),
+        "stall_timeout_seconds" => json!(config.stall_timeout_seconds),
         "sleep_idle_seconds" => json!(config.sleep_idle_seconds),
         "api_keys" => json!({
             "configured": !config.api_keys.is_empty(),
@@ -652,6 +657,7 @@ fn read_only_value(config: &ServerConfig, field: &str) -> Value {
         "prefill_chunk_size" => json!(config.prefill_chunk_size),
         "prefill_chunk_size_contended" => json!(config.prefill_chunk_size_contended),
         "prefill_grant_interval" => json!(config.prefill_grant_interval),
+        "max_num_batched_tokens" => json!(config.max_num_batched_tokens),
         "enable_preemption" => json!(config.enable_preemption),
         "preemption_policy" => json!(config.preemption_policy.as_str()),
         "no_batch" => json!(config.no_batch),
@@ -728,7 +734,8 @@ fn read_only_kind(field: &str) -> KnobKind {
         | "swa_full"
         | "model_is_gemma4_family"
         | "default_adaptive_p_named" => KnobKind::Bool,
-        "context_size"
+        "stall_timeout_seconds"
+        | "context_size"
         | "context_size_total"
         | "n_parallel"
         | "n_keep"
@@ -760,6 +767,7 @@ fn read_only_kind(field: &str) -> KnobKind {
         | "draft_block_size"
         | "embedding_max_length"
         | "prefill_grant_interval"
+        | "max_num_batched_tokens"
         | "explicit_max_kv_size"
         | "max_batch_prefill_tokens"
         | "max_kv_size"

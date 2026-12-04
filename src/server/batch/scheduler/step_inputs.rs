@@ -60,6 +60,10 @@ impl BatchScheduler {
     pub(super) fn begin_step_inputs(&mut self) -> Result<Option<StepInputScope>, String> {
         if matches!(self.step_inputs, StepInputsSlot::Unresolved) {
             self.step_inputs = self.create_step_inputs();
+            if matches!(self.step_inputs, StepInputsSlot::On(_)) {
+                // A captured graph reads its inputs from these buffers.
+                self.enable_decode_graphs();
+            }
         }
         match &self.step_inputs {
             StepInputsSlot::On(buffers) => buffers.begin_step().map(Some),
@@ -118,7 +122,7 @@ impl BatchScheduler {
     /// Padding applies on the pooled CUDA path only: the persistent
     /// step-input buffers are on, `MLXCEL_DECODE_PADDING` is not `0`, the
     /// step has at least two rows, and every row keeps its KV in the paged
-    /// block pool. A dense or model-owned row (Gemma 4 on CUDA by default),
+    /// block pool. A dense or model-owned row (Gemma 4, paged or dense),
     /// a single row, a step already at a bucket size, and a pool with no
     /// slot or block to spare for a pad row all run unpadded, as before.
     pub(super) fn decode_pad_rows_for(&mut self, seq_ids: &[SequenceId]) -> Vec<SequenceId> {
@@ -161,6 +165,12 @@ impl BatchScheduler {
     /// of every block reclaim (`release_spare_blocks`), so a pad row never
     /// costs a cached prefix or a running request its blocks.
     pub(super) fn release_decode_pad_rows(&mut self) {
+        // A pipelined decode-graph step kept across an admission (#3669) may
+        // still be running over the pad rows: let it finish before their
+        // blocks go back to the pool.
+        if !self.decode_pad_rows.is_empty() {
+            self.settle_lookahead();
+        }
         for id in std::mem::take(&mut self.decode_pad_rows) {
             self.engine.close(id);
         }

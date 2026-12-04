@@ -286,12 +286,17 @@ fn note_rejected(len: usize) {
     }
 }
 
-fn staged_i32(values: &[i32], shape: &[i32], region: Region) -> Option<UniquePtr<MlxArray>> {
+fn staged_i32(
+    values: &[i32],
+    shape: &[i32],
+    region: Region,
+    reserve: usize,
+) -> Option<UniquePtr<MlxArray>> {
     if values.is_empty() {
         return None;
     }
     let buffers = ACTIVE.with(|active| active.borrow().clone())?;
-    match ffi::step_inputs_stage_i32(&buffers, values, shape, region == Region::Tail) {
+    match ffi::step_inputs_stage_i32(&buffers, values, shape, region == Region::Tail, reserve) {
         Ok(arr) if !arr.is_null() => Some(arr),
         Ok(_) => {
             note_rejected(values.len());
@@ -318,7 +323,7 @@ fn staged_i32(values: &[i32], shape: &[i32], region: Region) -> Option<UniquePtr
 /// `PagedBlockPool::write_decode_rows`, `PagedBlockPool::paged_decode_fused`,
 /// `apply_token_bias_rows`
 pub fn stage_i32(values: &[i32], shape: &[i32]) -> UniquePtr<MlxArray> {
-    staged_i32(values, shape, Region::Head).unwrap_or_else(|| ffi::from_slice_i32(values, shape))
+    staged_i32(values, shape, Region::Head, 0).unwrap_or_else(|| ffi::from_slice_i32(values, shape))
 }
 
 /// [`stage_i32`] for an array whose length changes from step to step (a
@@ -329,7 +334,32 @@ pub fn stage_i32(values: &[i32], shape: &[i32]) -> UniquePtr<MlxArray> {
 /// `PagedBlockPool::paged_decode_fused` (block rows),
 /// `PagedBlockPool::gather_visible` (slab row indices)
 pub fn stage_i32_tail(values: &[i32], shape: &[i32]) -> UniquePtr<MlxArray> {
-    staged_i32(values, shape, Region::Tail).unwrap_or_else(|| ffi::from_slice_i32(values, shape))
+    staged_i32(values, shape, Region::Tail, 0).unwrap_or_else(|| ffi::from_slice_i32(values, shape))
+}
+
+/// [`stage_i32`] whose values are the leading elements of the device array
+/// `src` (issue #3669): the step's upload copies them on the device, so the
+/// tokens one step sampled become the next step's input without a host
+/// round trip. The staged view has exactly the layout [`stage_i32`] would
+/// give `shape`, so a step fed this way keys like one staged from the host
+/// and replays the same captured graph.
+///
+/// `None` outside a step, when the buffer has no room, or when `src` has no
+/// buffer yet, a different item size or is not row-contiguous: the caller
+/// then builds the input another way.
+///
+/// Used by: `BatchScheduler::pipelined_steady_decode` (pipelined decode
+/// graphs)
+pub fn stage_i32_from_device(src: &MlxArray, shape: &[i32]) -> Option<UniquePtr<MlxArray>> {
+    let buffers = ACTIVE.with(|active| active.borrow().clone())?;
+    match ffi::step_inputs_stage_i32_from_device(&buffers, src, shape) {
+        Ok(arr) if !arr.is_null() => Some(arr),
+        Ok(_) => None,
+        Err(err) => {
+            tracing::error!("device-fed step-input staging failed: {err}");
+            None
+        }
+    }
 }
 
 /// [`stage_i32`] for float32 values.
@@ -349,6 +379,41 @@ pub fn stage_f32(values: &[f32], shape: &[i32]) -> UniquePtr<MlxArray> {
         }
     }
     ffi::from_slice_f32(values, shape)
+}
+
+fn with_active<R>(f: impl FnOnce(&ffi::MlxStepInputs) -> R) -> Option<R> {
+    let buffers = ACTIVE.with(|active| active.borrow().clone())?;
+    Some(f(&buffers))
+}
+
+/// Upload the active step's staged bytes now instead of when a consumer is
+/// evaluated (issue #3668): a captured graph reads the buffer but holds no
+/// upload node. `Err` carries the CUDA error string. A no-op outside a step.
+///
+/// Used by: `crate::engine::decode_graphs`
+pub fn flush_active() -> Result<(), String> {
+    with_active(|buffers| ffi::step_inputs_flush(buffers).map_err(|e| e.to_string()))
+        .unwrap_or(Ok(()))
+}
+
+/// Mark the active step's staged views as consumed by a replayed graph, so
+/// the next step does not count them as left unevaluated.
+pub fn mark_active_consumed() {
+    with_active(ffi::step_inputs_mark_consumed);
+}
+
+/// Hash of the active step's staging layout: the region, offset, reserved
+/// size, dtype and shape of every staged array, in call order. `0` outside a
+/// step or before anything is staged.
+#[must_use]
+pub fn active_layout_hash() -> u64 {
+    with_active(ffi::step_inputs_layout_hash).unwrap_or(0)
+}
+
+/// Give the active step an address-stable layout: tail requests are placed
+/// in the head region, so offsets depend on the call sequence alone.
+pub fn pin_active_layout() {
+    with_active(ffi::step_inputs_pin_layout);
 }
 
 #[cfg(test)]

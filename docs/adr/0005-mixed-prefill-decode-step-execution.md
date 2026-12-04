@@ -1,6 +1,6 @@
 # ADR 0005: Mixed prefill/decode step execution
 
-**Status:** Accepted (2026-08-03), issue #908, final sub-issue of epic #909.
+**Status:** Accepted (2026-08-03), issue #908, final sub-issue of epic #909. Amended by [ADR 0014](0014-token-budget-scheduling.md) (issue #3670): `--max-num-batched-tokens` adds an opt-in per-step token budget that decodes and prefills in every tick and admits past a parked prefill; the fused ragged forward is re-evaluated there with B200 measurements.
 
 **Decision in one line:** reject model-level ragged mixing and kernel-level mixing on the MLX path; keep tick alternation; fix the chunked-prefill starvation this spike found, which is the real defect behind the symptom issue #908 set out to solve.
 
