@@ -38,9 +38,10 @@ use std::time::Instant;
 
 use anyhow::{Result, anyhow};
 use mlxcel::LoadedModel;
+use mlxcel::models::drafter_loader::load_drafter;
 use mlxcel::vision::merge::InputEmbeddings;
 use mlxcel_core::drafter::dflash::{DFlashGenerator, SpeculativeTarget};
-use mlxcel_core::drafter::{Drafter, DrafterKind, load_drafter};
+use mlxcel_core::drafter::{Drafter, DrafterKind};
 use mlxcel_core::generate::{GenerationStats, LanguageModel, SamplingConfig};
 use mlxcel_core::generation_policy::{initial_token_history, merged_eos_token_ids};
 use mlxcel_core::sampling::{LogprobsConfig, TokenBiasMap, sample_token_optimized};
@@ -54,6 +55,8 @@ pub(super) fn offline_dflash_target_supported(model: &LoadedModel) -> bool {
             | LoadedModel::Raon1Mini(_)
             | LoadedModel::Qwen3(_)
             | LoadedModel::Llama(_)
+            | LoadedModel::DeepSeekV41(_)
+            | LoadedModel::DeepSeekV41VLM(_)
     )
 }
 
@@ -161,9 +164,43 @@ pub(super) fn run_offline_dflash(
                 token_bias,
             )
         }
+        LoadedModel::DeepSeekV41(model) => {
+            if vlm_embeddings.is_some() {
+                return Err(anyhow!(
+                    "this DeepSeek-V4.1 checkpoint is a text model; --draft-kind dflash takes a \
+                     text prompt"
+                ));
+            }
+            run_deepseek_v41(
+                model,
+                draft_model_path,
+                prompt_tokens,
+                max_tokens,
+                sampling_config,
+                block_size,
+                token_bias,
+            )
+        }
+        LoadedModel::DeepSeekV41VLM(vlm) => {
+            if vlm_embeddings.is_some() {
+                return Err(anyhow!(
+                    "--draft-kind dflash does not serve image prompts on DeepSeek-V4.1; rerun \
+                     with a text-only prompt, or omit --draft-model"
+                ));
+            }
+            run_deepseek_v41_vlm(
+                vlm,
+                draft_model_path,
+                prompt_tokens,
+                max_tokens,
+                sampling_config,
+                block_size,
+                token_bias,
+            )
+        }
         _ => Err(anyhow!(
             "--draft-kind dflash is only wired offline for Laguna, Inkling 2, Raon-1 mini, \
-             Qwen3 and Llama targets (the Qwen 3.5 DFlash pairing runs through \
+             Qwen3, Llama and DeepSeek-V4.1 targets (the Qwen 3.5 DFlash pairing runs through \
              mlxcel-server); omit --draft-model to run classic decode"
         )),
     }
@@ -525,6 +562,129 @@ fn run_inkling2(
             vlm.prefill_forward_with_capture_layers(&prompt_arr, &mut caches, &capture_layer_ids)
         }
     };
+    drive_round_loop(
+        vlm,
+        drafter,
+        &mut caches,
+        verify_out,
+        prompt_tokens,
+        max_tokens,
+        sampling_config,
+        block_size,
+        token_bias,
+        prefill_start,
+    )
+}
+
+/// DeepSeek-V4.1 drafting with the DSpark head bundled in its own checkpoint
+/// (issue #3262). The drafter reads target hidden taps from the HyperConnection
+/// mean at `dspark_target_layer_ids`, and verification replays each row as a
+/// classic decode step, so the output is the target's own greedy continuation.
+#[allow(clippy::too_many_arguments)]
+fn run_deepseek_v41(
+    model: &mlxcel::models::DeepSeekV41Model,
+    draft_model_path: &Path,
+    prompt_tokens: &[i32],
+    max_tokens: usize,
+    sampling_config: &SamplingConfig,
+    block_size: usize,
+    token_bias: TokenBiasMap,
+) -> Result<(Vec<i32>, GenerationStats)> {
+    let target_lm: &dyn LanguageModel = model;
+    let (drafter, capture_layer_ids) = load_paired_drafter(
+        draft_model_path,
+        target_lm,
+        |d| d.is_deepseek_v41_dspark(),
+        || {
+            format!(
+                "the target is a DeepSeek-V4.1 checkpoint and the drafter at \
+                 {draft_model_path:?} is not its bundled DSpark head; pass the same checkpoint \
+                 (or a split deepseek_v41_dspark directory) to --draft-model, or drop it to \
+                 run classic decode."
+            )
+        },
+    )?;
+    let trained = drafter.configured_block_size().unwrap_or(block_size);
+    if !(2..=trained).contains(&block_size) {
+        return Err(anyhow!(
+            "the DeepSeek-V4.1 DSpark drafter serves verify blocks of 2..={trained} rows (its \
+             trained width); got --draft-block-size {block_size}"
+        ));
+    }
+    refuse_sampling(sampling_config)?;
+    if !token_bias.is_empty() {
+        return Err(anyhow!(
+            "--draft-kind dflash cannot honour a token bias (--lang-bias or a model's \
+             suppressed-token set): the verify argmax applies none. Drop --draft-model to \
+             decode classically with the bias."
+        ));
+    }
+    println!("DeepSeek-V4.1 DSpark drafter loaded and bound (block_size = {block_size}).");
+    let prefill_start = Instant::now();
+    let mut caches = model.make_speculative_caches();
+    let prompt_arr = mlxcel_core::from_slice_i32(prompt_tokens, &[1, prompt_tokens.len() as i32]);
+    let verify_out =
+        model.prefill_forward_with_capture_layers(&prompt_arr, &mut caches, &capture_layer_ids);
+    drive_round_loop(
+        model,
+        drafter,
+        &mut caches,
+        verify_out,
+        prompt_tokens,
+        max_tokens,
+        sampling_config,
+        block_size,
+        token_bias,
+        prefill_start,
+    )
+}
+
+/// The VL wrapper's text-only path: same head, same text decoder.
+#[allow(clippy::too_many_arguments)]
+fn run_deepseek_v41_vlm(
+    vlm: &mlxcel::vision::DeepSeekV41VlModel,
+    draft_model_path: &Path,
+    prompt_tokens: &[i32],
+    max_tokens: usize,
+    sampling_config: &SamplingConfig,
+    block_size: usize,
+    token_bias: TokenBiasMap,
+) -> Result<(Vec<i32>, GenerationStats)> {
+    let target_lm: &dyn LanguageModel = vlm;
+    let (drafter, capture_layer_ids) = load_paired_drafter(
+        draft_model_path,
+        target_lm,
+        |d| d.is_deepseek_v41_dspark(),
+        || {
+            format!(
+                "the target is a DeepSeek-V4.1 checkpoint and the drafter at \
+                 {draft_model_path:?} is not its bundled DSpark head; pass the same checkpoint \
+                 (or a split deepseek_v41_dspark directory) to --draft-model, or drop it to \
+                 run classic decode."
+            )
+        },
+    )?;
+    let trained = drafter.configured_block_size().unwrap_or(block_size);
+    if !(2..=trained).contains(&block_size) {
+        return Err(anyhow!(
+            "the DeepSeek-V4.1 DSpark drafter serves verify blocks of 2..={trained} rows (its \
+             trained width); got --draft-block-size {block_size}"
+        ));
+    }
+    refuse_sampling(sampling_config)?;
+    if !token_bias.is_empty() {
+        return Err(anyhow!(
+            "--draft-kind dflash cannot honour a token bias (--lang-bias or a model's \
+             suppressed-token set): the verify argmax applies none. Drop --draft-model to \
+             decode classically with the bias."
+        ));
+    }
+    println!("DeepSeek-V4.1 DSpark drafter loaded and bound (block_size = {block_size}).");
+    let prefill_start = Instant::now();
+    let mut caches = vlm.text_model.make_speculative_caches();
+    let prompt_arr = mlxcel_core::from_slice_i32(prompt_tokens, &[1, prompt_tokens.len() as i32]);
+    let verify_out =
+        vlm.prefill_forward_with_capture_layers(&prompt_arr, &mut caches, &capture_layer_ids);
     drive_round_loop(
         vlm,
         drafter,

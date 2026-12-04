@@ -54,7 +54,7 @@ use super::{
 /// the structs require (`hidden_size`) filled in. Only the processor geometry
 /// (`patch_size`, `spatial_merge_size`, ...) is read from it, so a missing or
 /// empty block falls back to the family defaults.
-fn text_only_vision_config<T: serde::de::DeserializeOwned>(
+pub(super) fn text_only_vision_config<T: serde::de::DeserializeOwned>(
     full_config: &serde_json::Value,
     label: &str,
 ) -> Result<T> {

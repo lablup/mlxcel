@@ -26,8 +26,9 @@
 //!    it. The test asserts the selected set, so a zero fill fails it.
 //! 4. **Sanitize**, which splits `kv_b_proj` and drops the MTP trailer layer.
 //!
-//! A fifth test pins the named refusal of `BailingMoeV3ForCausalLM`, the
-//! Ling-3.x stack that shares this `model_type`.
+//! A fifth test pins the dispatch of `BailingMoeV3ForCausalLM`, the Ling-3.x
+//! stack that shares this `model_type`, to the separate `bailing_moe_v3`
+//! decoder.
 
 use super::{
     ModelArgs, Quantization, TokenIdField, chunked_prefill_enabled_from, sanitize_weights,
@@ -479,20 +480,20 @@ fn sanitize_splits_kv_b_proj_and_drops_the_mtp_layer() {
     );
 }
 
-// 5. The Ling-3.x refusal.
+// 5. The Ling-3.x dispatch.
 
 #[test]
-fn bailing_moe_v3_config_is_refused_by_name() {
+fn bailing_moe_v3_config_selects_the_v3_decoder() {
+    // Ling-3.0 shares this `model_type` but is the KDA + head-gated MLA stack
+    // (#2385); `architectures` routes it to its own decoder, never this one.
     let v = json!({
         "model_type": "bailing_hybrid",
         "architectures": ["BailingMoeV3ForCausalLM"],
     });
-    let error = bailing_hybrid_model_type(&v).unwrap_err().to_string();
-    assert!(
-        error.contains("Ling-3.0 (bailing_moe_v3) is not supported yet"),
-        "{error}"
+    assert_eq!(
+        bailing_hybrid_model_type(&v).unwrap(),
+        crate::models::ModelType::BailingMoeV3
     );
-    assert!(!error.is_empty());
 }
 
 #[test]
@@ -532,7 +533,7 @@ fn bailing_hybrid_detection_reads_architectures() {
 #[test]
 fn detection_end_to_end_does_not_load_v3_as_bailing_hybrid() {
     // The dispatch path, not just the helper: a directory whose config.json is
-    // the V3 architecture under this model_type must fail detection.
+    // the V3 architecture under this model_type must not detect as this family.
     let dir = temp_path("v3");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -544,12 +545,9 @@ fn detection_end_to_end_does_not_load_v3_as_bailing_hybrid() {
         .to_string(),
     )
     .unwrap();
-    let error = crate::models::detection::get_model_type(&dir)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("Ling-3.0 (bailing_moe_v3) is not supported yet"),
-        "{error}"
+    assert_eq!(
+        crate::models::detection::get_model_type(&dir).unwrap(),
+        crate::models::ModelType::BailingMoeV3
     );
     std::fs::remove_dir_all(&dir).unwrap();
 

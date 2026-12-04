@@ -70,7 +70,7 @@ pub(crate) fn window_indices(previous: i32, length: i32, window: i32) -> UniqueP
 
 /// Per-layer state: window, closed compressed groups and index keys, and the
 /// rows of the open group. Not trimmable (evicted rows cannot be restored).
-pub(crate) struct V41LayerCache {
+pub struct V41LayerCache {
     pub(crate) offset: i32,
     window: Option<UniquePtr<MlxArray>>,
     pub(crate) compress_kv: Option<UniquePtr<MlxArray>>,
@@ -79,6 +79,44 @@ pub(crate) struct V41LayerCache {
     pub(crate) pending_gate: Option<UniquePtr<MlxArray>>,
     pub(crate) engram_history: EngramHistory,
     window_size: i32,
+    /// The open speculation transaction, if any (issue #3262).
+    speculation: Option<Speculation>,
+}
+
+/// One point-in-time copy of [`V41LayerCache`]. Every array is a deep copy, so
+/// a restore is exact even though the cache replaces its handles lazily.
+struct V41CacheSnapshot {
+    offset: i32,
+    window: Option<UniquePtr<MlxArray>>,
+    compress_kv: Option<UniquePtr<MlxArray>>,
+    index_k: Option<UniquePtr<MlxArray>>,
+    pending_kv: Option<UniquePtr<MlxArray>>,
+    pending_gate: Option<UniquePtr<MlxArray>>,
+    engram: Option<UniquePtr<MlxArray>>,
+}
+
+/// A speculation transaction over one cache: the pre-transaction state plus
+/// the state after each verified token.
+///
+/// `steps[i]` is the state after `i + 1` tokens, so `commit(n)` restores
+/// `steps[n - 1]` (or `initial` for `n == 0`).
+struct Speculation {
+    initial: V41CacheSnapshot,
+    steps: Vec<V41CacheSnapshot>,
+    len: usize,
+}
+
+fn snapshot_array(array: &Option<UniquePtr<MlxArray>>) -> Option<UniquePtr<MlxArray>> {
+    array.as_ref().map(|array| mlxcel_core::copy(array))
+}
+
+#[cfg(test)]
+fn arrays_match(a: &Option<UniquePtr<MlxArray>>, b: &Option<UniquePtr<MlxArray>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => mlxcel_core::item_bool(&mlxcel_core::array_equal(a, b, false)),
+        _ => false,
+    }
 }
 
 impl V41LayerCache {
@@ -92,7 +130,150 @@ impl V41LayerCache {
             pending_gate: None,
             engram_history: EngramHistory::default(),
             window_size,
+            speculation: None,
         }
+    }
+
+    /// Copy the whole cache state.
+    fn snapshot_state(&self) -> V41CacheSnapshot {
+        V41CacheSnapshot {
+            offset: self.offset,
+            window: snapshot_array(&self.window),
+            compress_kv: snapshot_array(&self.compress_kv),
+            index_k: snapshot_array(&self.index_k),
+            pending_kv: snapshot_array(&self.pending_kv),
+            pending_gate: snapshot_array(&self.pending_gate),
+            engram: self.engram_history.snapshot(),
+        }
+    }
+
+    fn restore_state(&mut self, snapshot: V41CacheSnapshot) {
+        self.offset = snapshot.offset;
+        self.window = snapshot.window;
+        self.compress_kv = snapshot.compress_kv;
+        self.index_k = snapshot.index_k;
+        self.pending_kv = snapshot.pending_kv;
+        self.pending_gate = snapshot.pending_gate;
+        self.engram_history.restore(snapshot.engram);
+    }
+
+    /// Open a speculation transaction that will verify `len` tokens.
+    ///
+    /// Every verified token must then be followed by
+    /// [`Self::record_speculation_step`]. Starting a second transaction while
+    /// one is open is an error, never a silent reset: the open transaction is
+    /// the only way back to the pre-verify state, so discarding it would make
+    /// a rollback restore the wrong cache.
+    pub(crate) fn start_speculation(&mut self, len: usize) -> Result<(), String> {
+        if self.speculation.is_some() {
+            return Err(
+                "a speculation transaction is already active on this DeepSeek-V4.1 cache; commit \
+                 or abort it before starting another"
+                    .to_string(),
+            );
+        }
+        self.speculation = Some(Speculation {
+            initial: self.snapshot_state(),
+            steps: Vec::with_capacity(len),
+            len,
+        });
+        Ok(())
+    }
+
+    /// Record the state after one verified token.
+    pub(crate) fn record_speculation_step(&mut self) -> Result<(), String> {
+        let Some(speculation) = &self.speculation else {
+            return Err("no speculation transaction is active on this cache".to_string());
+        };
+        if speculation.steps.len() >= speculation.len {
+            return Err(format!(
+                "speculation transaction already recorded {} of {} tokens",
+                speculation.steps.len(),
+                speculation.len
+            ));
+        }
+        let state = self.snapshot_state();
+        self.speculation
+            .as_mut()
+            .expect("checked above")
+            .steps
+            .push(state);
+        Ok(())
+    }
+
+    /// Keep the first `accepted` verified tokens and discard the rest.
+    ///
+    /// `accepted` must be in `0..=len`; a value outside that range is an
+    /// error rather than a clamp, because either end would silently leave the
+    /// cache at a state no classic forward ever produced.
+    pub(crate) fn commit_speculation(&mut self, accepted: usize) -> Result<(), String> {
+        let Some(speculation) = &self.speculation else {
+            return Err("no speculation transaction is active on this cache".to_string());
+        };
+        if accepted > speculation.steps.len() || accepted > speculation.len {
+            return Err(format!(
+                "speculation commit of {accepted} tokens is outside 0..={} (the transaction \
+                 recorded {} tokens)",
+                speculation.len,
+                speculation.steps.len()
+            ));
+        }
+        let speculation = self
+            .speculation
+            .take()
+            .expect("the transaction was checked above");
+        let state = if accepted == 0 {
+            speculation.initial
+        } else {
+            speculation
+                .steps
+                .into_iter()
+                .nth(accepted - 1)
+                .expect("index checked")
+        };
+        self.restore_state(state);
+        Ok(())
+    }
+
+    /// Restore the pre-transaction state.
+    #[allow(dead_code)]
+    pub(crate) fn abort_speculation(&mut self) -> Result<(), String> {
+        let Some(speculation) = self.speculation.take() else {
+            return Err("no speculation transaction is active on this cache".to_string());
+        };
+        self.restore_state(speculation.initial);
+        Ok(())
+    }
+
+    /// Commit everything a still-open transaction recorded. The round loop
+    /// leaves a transaction open after a full-accept round (it only calls
+    /// `rollback_partial` on partial acceptance), so the next verify closes it
+    /// here instead of tripping the "already active" guard.
+    pub(crate) fn finish_speculation(&mut self) {
+        if let Some(accepted) = self
+            .speculation
+            .as_ref()
+            .map(|speculation| speculation.steps.len())
+        {
+            let _ = self.commit_speculation(accepted);
+        }
+    }
+
+    /// Whether two caches hold the same state. Test-only: the speculation test
+    /// compares a committed cache against a plain forward over the same token
+    /// count.
+    #[cfg(test)]
+    pub(crate) fn state_matches(&self, other: &Self) -> bool {
+        self.offset == other.offset
+            && arrays_match(&self.window, &other.window)
+            && arrays_match(&self.compress_kv, &other.compress_kv)
+            && arrays_match(&self.index_k, &other.index_k)
+            && arrays_match(&self.pending_kv, &other.pending_kv)
+            && arrays_match(&self.pending_gate, &other.pending_gate)
+            && arrays_match(
+                &self.engram_history.snapshot(),
+                &other.engram_history.snapshot(),
+            )
     }
 
     /// Append `kv` (`[B, L, D]`) and return the untrimmed window that the
