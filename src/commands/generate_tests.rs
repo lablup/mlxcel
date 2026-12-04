@@ -21,9 +21,9 @@ use super::{
     BannerLayers, CliPromptMedia, CliSamplingFlagState, CliVideoFrameGroup, CliVideoFrames,
     OfflineDraftRoute, apply_user_chat_template, apply_vlm_chat_template,
     build_cli_sampling_config_with_flags, cli_pipeline_requested, cli_video_content_part_count,
-    ensure_mtp_prompt_not_empty, estimate_delta_label_and_bytes, generated_suffix,
-    generation_stats_from_duration, kv_cache_mode_banner_suffix, memory_preflight_ctx_len,
-    repl_drafter, resolve_cli_pipeline_assignments, resolve_cli_prompt,
+    collect_tokens_until_eos, ensure_mtp_prompt_not_empty, estimate_delta_label_and_bytes,
+    generated_suffix, generation_stats_from_duration, kv_cache_mode_banner_suffix,
+    memory_preflight_ctx_len, repl_drafter, resolve_cli_pipeline_assignments, resolve_cli_prompt,
     resolve_offline_draft_route, should_route_offline_mtp, strip_trailing_eos,
     validate_cli_reasoning_effort, validate_muse_glimmer_cli_unsupported_options,
     validate_pipeline_parallel_args, validate_prompt_lookup_args, validate_tensor_parallel_args,
@@ -1948,4 +1948,37 @@ fn cli_reasoning_effort_is_checked_against_the_steering_block_before_load() {
     )
     .unwrap();
     assert!(validate_cli_reasoning_effort(plain.path(), Some("minimal")).is_ok());
+}
+
+/// #3781: the pipeline-parallel CLI loop ends on an EOS sample without
+/// appending it, so `--pp-size` prints and counts what the single-process loop
+/// does, and the model is not advanced past the EOS.
+#[test]
+fn pipeline_decode_stops_on_eos_without_appending_it() {
+    let samples = [11, 12, 2, 13];
+    let mut seen = Vec::new();
+    let tokens = collect_tokens_until_eos(8, &[2], |previous| {
+        seen.push(previous);
+        Ok(samples[seen.len() - 1])
+    })
+    .unwrap();
+    assert_eq!(tokens, vec![11, 12]);
+    assert_eq!(seen, vec![None, Some(11), Some(12)]);
+}
+
+#[test]
+fn pipeline_decode_stops_at_max_tokens_without_an_extra_step() {
+    let mut calls = 0;
+    let tokens = collect_tokens_until_eos(3, &[2], |_| {
+        calls += 1;
+        Ok(100 + calls)
+    })
+    .unwrap();
+    assert_eq!(tokens, vec![101, 102, 103]);
+    assert_eq!(calls, 3);
+    assert!(
+        collect_tokens_until_eos(0, &[2], |_| unreachable!())
+            .unwrap()
+            .is_empty()
+    );
 }
