@@ -1005,9 +1005,13 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
             ModelType::Qwen35Moe,
             ModelType::Qwen35MoeVLM,
         ),
-        // Qwen3.8-Flash-Next. Only the vision-language model exists; a prompt
-        // without images runs through the same wrapper.
-        "qwen4_exp" => Ok(ModelType::Qwen4ExpVLM),
+        // Qwen3.8-Flash-Next (`qwen4_exp`) and Qwen4-35B-A3B (`qwen4_moe`,
+        // `qwen4_moe_text`; issue #3767). One wrapper serves both builds: a
+        // prompt without images runs through it, and a checkpoint with no
+        // `vision_config` loads it without a vision tower.
+        mt if mlxcel_core::drafter::is_qwen4_exp_family_model_type(mt) => {
+            Ok(ModelType::Qwen4ExpVLM)
+        }
         // mlx-vlm's text-only Qwen 3.5 exports (`mlx_vlm/models/qwen3_5_text`):
         // always the text model, so no VLM weight probe (#2384).
         "qwen3_5_text" => Ok(ModelType::Qwen35),
