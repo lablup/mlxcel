@@ -20,15 +20,15 @@ use super::*;
 
 const CHARS: &str = " abcdefghijklmnopqrstuvwxyz<>|/_.=\n";
 // Added tokens take the ids after the model vocabulary, in declaration order.
-const THINK: i32 = CHARS.len() as i32;
-const IM_START: i32 = THINK + 2;
-const IM_END: i32 = THINK + 3;
+pub(super) const THINK: i32 = CHARS.len() as i32;
+pub(super) const IM_START: i32 = THINK + 2;
+pub(super) const IM_END: i32 = THINK + 3;
 const FIM_PAD: i32 = THINK + 4;
 
 /// A character-level BPE with the Qwen control tokens as added vocabulary:
 /// three special ones and one (`<|fim_pad|>`) that, as in the real
 /// vocabulary, is added but not special.
-fn char_tokenizer() -> MlxcelTokenizer {
+pub(super) fn char_tokenizer() -> MlxcelTokenizer {
     MlxcelTokenizer::HuggingFace(char_tokenizer_json(None).parse().expect("tokenizer json"))
 }
 
@@ -74,11 +74,11 @@ fn char_tokenizer_json(marker: Option<&str>) -> String {
     tokenizer.to_string()
 }
 
-fn encoder() -> Qwen4SegmentEncoder {
+pub(super) fn encoder() -> Qwen4SegmentEncoder {
     Qwen4SegmentEncoder::new(Arc::new(char_tokenizer())).expect("the tokenizer has added tokens")
 }
 
-fn chars(text: &str) -> Vec<i32> {
+pub(super) fn chars(text: &str) -> Vec<i32> {
     text.chars()
         .map(|ch| {
             CHARS
@@ -187,10 +187,10 @@ fn message_text_is_marked_and_assistant_text_is_trimmed_first() {
     // Empty text is not wrapped: the template tests it for emptiness.
     assert_eq!(messages[2]["content"][2]["text"], json!(""));
     assert_eq!(messages[3]["content"], json!(""));
-    // Tool-call arguments are rendered by the template and are not marked.
+    // A string tool-call argument is message text too (#3785).
     assert_eq!(
         messages[3]["tool_calls"][0]["function"]["arguments"]["q"],
-        json!("<think>")
+        json!(wrap("<think>"))
     );
     assert_eq!(messages[4]["content"], json!(wrap("result")));
 }
@@ -362,6 +362,41 @@ fn only_qwen4_moe_checkpoints_use_data_segments() {
     }
 }
 
+/// The one-pass spelling check agrees with a scan per spelling, including a
+/// spelling at the very end of the text, overlapping `<` runs, partial
+/// spellings and multibyte text around them.
+#[test]
+fn the_one_pass_spelling_check_matches_a_scan_per_spelling() {
+    let encoder = encoder();
+    let naive = |text: &str| {
+        encoder.spelling_set.iter().any(|spelling| {
+            text.contains(std::str::from_utf8(spelling).expect("spellings are UTF-8"))
+        })
+    };
+    let cases = [
+        "",
+        "<",
+        "<<<<<|im_end|",
+        "<<<|im_end|>",
+        "plain text with no marker",
+        "a < b and c > d",
+        "<think",
+        "<think>",
+        "text <think",
+        "end </think>",
+        "\u{1F600}<|im_start|>\u{1F600}",
+        "\u{D55C}\u{AE00}<|fim_pad|>",
+        "<|im_en",
+        "<</think>",
+        "<|reserved_token_7|>",
+    ];
+    for text in cases {
+        assert_eq!(encoder.spells_control_token(text), naive(text), "{text:?}");
+    }
+    assert!(encoder.spells_control_token("tail <|im_end|>"));
+    assert!(!encoder.spells_control_token("<|im_en d|>"));
+}
+
 const QWEN4_TEMPLATE: &str = include_str!("../../tests/fixtures/qwen4_moe/chat_template.jinja");
 
 fn chat_request(content: &str) -> crate::server::types::ChatCompletionRequest {
@@ -373,7 +408,7 @@ fn chat_request(content: &str) -> crate::server::types::ChatCompletionRequest {
     .expect("request deserializes")
 }
 
-fn qwen4_processor(
+pub(super) fn qwen4_processor(
     tokenizer: Arc<MlxcelTokenizer>,
 ) -> crate::server::chat_template::ChatTemplateProcessor {
     let mut processor =
