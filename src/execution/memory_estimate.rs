@@ -1327,6 +1327,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::InternLM2 => "internlm2",
         ModelType::InternLM3 => "internlm3",
         ModelType::Baichuan => "baichuan",
+        ModelType::Glm => "glm",
         ModelType::Glm4 => "glm4",
         ModelType::Glm4Moe => "glm4_moe",
         ModelType::Glm4MoeLite => "glm4_moe_lite",
