@@ -642,7 +642,7 @@ fn expert_streaming_is_off_for_an_fp8_checkpoint() {
             None => std::env::remove_var(EXPERT_STREAM_ENV),
         }
     }
-    let error = forced.err().expect("=1 must be refused for FP8");
+    let error = forced.expect_err("=1 must be refused for FP8");
     assert!(error.contains("FP8"), "{error}");
     assert!(auto.expect("auto must not error").is_none());
 }
