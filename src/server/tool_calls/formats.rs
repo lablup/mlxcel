@@ -2218,9 +2218,16 @@ enum M3Type {
 /// `tools` supplies the per-function JSON schema used for schema-aware value
 /// coercion: `int`/`uint`/`long` normalise to integer, `num`/`float` to number,
 /// `dict` to object, `list` to array, with `anyOf`/`oneOf`/`enum` handled. A
-/// value whose declared-type parse fails (or that has no schema) falls back to a
-/// JSON parse, then a loose literal parse (numbers and booleans), then the raw
-/// string.
+/// value whose declared-type parse fails falls back to a JSON parse, then a
+/// loose literal parse (numbers and booleans), then the raw string.
+///
+/// A value with no schema of its own follows mlx-vlm's `schema_context` rule
+/// instead (see [`minimax_m3_schemaless_leaf`]): on a request that declares
+/// tools it stays the string the model wrote, except the word `null`, because
+/// the tool did not type it and `02134`, `true` or `42` may be exactly the text
+/// it wants; without tools it is JSON-decoded and otherwise kept as written.
+/// A schema that carries no type to apply (`{}`, a `description` alone) counts
+/// as no schema here (see [`minimax_m3_leaf`]).
 ///
 /// A recursive-descent scan over the namespaced tags is used rather than a
 /// regex because parameter nesting matters. An invalid invoke records a parse error.
@@ -2237,6 +2244,11 @@ pub fn try_minimax_m3(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPars
 
     // Any prose before the first namespaced marker is user-visible content.
     let content = text[..first_marker].trim().to_string();
+
+    // mlx-vlm: `schema_context = bool(tools) or isinstance(schema, dict)`. A
+    // function's schema can only be found in a non-empty tool list, so the
+    // list alone decides it, also for a call to a function it does not name.
+    let schema_context = tools.is_some_and(|tools| !tools.is_empty());
 
     let mut calls = Vec::new();
     let mut errors = Vec::new();
@@ -2262,7 +2274,7 @@ pub fn try_minimax_m3(text: &str, tools: Option<&[Tool]>) -> Option<ToolCallPars
 
         if let Some(name) = function_name {
             let schema = minimax_m3_function_schema(tools, &name);
-            let arguments = minimax_m3_parse_arguments(body, schema);
+            let arguments = minimax_m3_parse_arguments(body, schema, schema_context);
             calls.push(ParsedToolCall {
                 name,
                 arguments,
@@ -2443,8 +2455,15 @@ fn minimax_m3_scan_children(body: &str) -> (Vec<(String, &str)>, String) {
 }
 
 /// Parse an `<invoke>` body into a JSON arguments object string.
-fn minimax_m3_parse_arguments(body: &str, schema: Option<&serde_json::Value>) -> String {
-    let value = minimax_m3_element_value(body, schema, 0, true);
+///
+/// `schema_context` is set when the request declares tools; see
+/// [`minimax_m3_schemaless_leaf`].
+fn minimax_m3_parse_arguments(
+    body: &str,
+    schema: Option<&serde_json::Value>,
+    schema_context: bool,
+) -> String {
+    let value = minimax_m3_element_value(body, schema, schema_context, 0, true);
     serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
 }
 
@@ -2455,9 +2474,18 @@ fn minimax_m3_parse_arguments(body: &str, schema: Option<&serde_json::Value>) ->
 /// body whose children are all `item` tags becomes an array; and any other set
 /// of children becomes an object, folding repeated names into arrays and routing
 /// interstitial text to `$text`.
+///
+/// `schema_context` says how a leaf with no schema of its own is read
+/// ([`minimax_m3_schemaless_leaf`]). It passes to the children as mlx-vlm's
+/// `_node_to_value` passes it: it stays set, and an element with a schema sets
+/// it for its children, except that `item` children of an element whose schema
+/// admits neither an array nor an object ([`minimax_m3_schema_kinds`]) are read
+/// without it, as mlx-vlm reads that list with `_node_to_value(child)` and its
+/// default `schema_context=False`.
 fn minimax_m3_element_value(
     body: &str,
     schema: Option<&serde_json::Value>,
+    schema_context: bool,
     depth: usize,
     force_object: bool,
 ) -> serde_json::Value {
@@ -2471,16 +2499,22 @@ fn minimax_m3_element_value(
         if force_object {
             return serde_json::Value::Object(serde_json::Map::new());
         }
-        return minimax_m3_coerce_leaf(text.trim(), schema);
+        return minimax_m3_leaf(text.trim(), schema, schema_context);
     }
 
+    let child_context = schema_context || schema.is_some();
     let all_item = children.iter().all(|(n, _)| n == "item");
     if all_item && !force_object {
+        let item_context = schema.is_some_and(|s| {
+            minimax_m3_schema_kinds(s)
+                .iter()
+                .any(|k| matches!(k, M3Type::Array | M3Type::Object))
+        });
         let items = children
             .into_iter()
             .map(|(name, inner)| {
                 let child_schema = minimax_m3_schema_for_child(schema, &name);
-                minimax_m3_element_value(inner, child_schema, depth + 1, false)
+                minimax_m3_element_value(inner, child_schema, item_context, depth + 1, false)
             })
             .collect();
         return serde_json::Value::Array(items);
@@ -2489,15 +2523,163 @@ fn minimax_m3_element_value(
     let mut map = serde_json::Map::new();
     for (name, inner) in children {
         let child_schema = minimax_m3_schema_for_child(schema, &name);
-        let val = minimax_m3_element_value(inner, child_schema, depth + 1, false);
+        let val = minimax_m3_element_value(inner, child_schema, child_context, depth + 1, false);
         minimax_m3_insert_folding(&mut map, name, val);
     }
     let text_trim = text.trim();
     if !text_trim.is_empty() {
+        // mlx-vlm reads the mixed text as one more child element, so it takes
+        // the leaf rule a child would: a `$text` property's schema, else the
+        // schema-less rule.
+        let text_schema = minimax_m3_schema_for_child(schema, "$text");
         map.entry("$text".to_string())
-            .or_insert_with(|| serde_json::Value::String(text_trim.to_string()));
+            .or_insert_with(|| minimax_m3_leaf(text_trim, text_schema, child_context));
     }
     serde_json::Value::Object(map)
+}
+
+/// Read a MiniMax M3 leaf against its own schema when that schema gives the
+/// coercion a type to apply, and by the schema-less rule otherwise.
+///
+/// A schema with no type to apply (`{}`, a `description` or `title` alone,
+/// Pydantic's `Optional[Any]` `anyOf: [{}, {"type": "null"}]`, or a boolean
+/// schema) is no schema here, as in mlx-vlm, whose schema step finds nothing in
+/// it and leaves the value to the `schema_context` rule. Without this, such a
+/// leaf would take the loose fallback and `02134` would become `2134`. An
+/// `array`-typed leaf that is not a JSON array literal is one occurrence of a
+/// repeated tag, so its own schema is the `items` schema.
+fn minimax_m3_leaf(
+    raw: &str,
+    schema: Option<&serde_json::Value>,
+    schema_context: bool,
+) -> serde_json::Value {
+    let own = match schema {
+        Some(s) if minimax_m3_schema_type(s) == Some(M3Type::Array) && !raw.starts_with('[') => {
+            s.get("items")
+        }
+        other => other,
+    };
+    if own.is_some_and(minimax_m3_schema_is_typed) {
+        minimax_m3_coerce_leaf(raw, schema)
+    } else {
+        minimax_m3_schemaless_leaf(raw, schema_context)
+    }
+}
+
+/// Whether [`minimax_m3_typed_coerce`] has a type to apply for `schema`: a
+/// `type` [`minimax_m3_schema_type`] knows, an `enum`, or an `anyOf`/`oneOf`
+/// with such an alternative.
+fn minimax_m3_schema_is_typed(schema: &serde_json::Value) -> bool {
+    if minimax_m3_schema_type(schema).is_some()
+        || schema.get("enum").and_then(|e| e.as_array()).is_some()
+    {
+        return true;
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(subs) = schema.get(key).and_then(|s| s.as_array()) {
+            return subs.iter().any(minimax_m3_schema_is_typed);
+        }
+    }
+    false
+}
+
+/// The JSON types a schema admits, as mlx-vlm's `_schema_kinds` infers them.
+///
+/// Every listed `type` counts (not only the first). Without a `type`, the kinds
+/// of the `anyOf` (else `oneOf`) alternatives are used; failing that, an
+/// `anyOf`/`oneOf` means an object, an `enum` a string, `items` an array, and
+/// `properties`/`additionalProperties` an object. Type names are normalised
+/// with mlx-vlm's aliases (`map`, `sequence`, `arr`, `int*`, ...). MiniMax M3
+/// uses this only to decide which `item` lists keep the schema context; value
+/// coercion keeps [`minimax_m3_schema_type`].
+fn minimax_m3_schema_kinds(schema: &serde_json::Value) -> Vec<M3Type> {
+    let Some(schema) = schema.as_object() else {
+        return Vec::new();
+    };
+    let named: Vec<&str> = match schema.get("type") {
+        Some(serde_json::Value::String(s)) => vec![s.as_str()],
+        Some(serde_json::Value::Array(list)) => list.iter().filter_map(|v| v.as_str()).collect(),
+        _ => Vec::new(),
+    };
+    if !named.is_empty() {
+        return named
+            .into_iter()
+            .filter_map(minimax_m3_normalise_kind)
+            .collect();
+    }
+    let mut composite_seen = false;
+    for key in ["anyOf", "oneOf"] {
+        if let Some(options) = schema.get(key).and_then(|o| o.as_array()) {
+            composite_seen = true;
+            let kinds: Vec<M3Type> = options.iter().flat_map(minimax_m3_schema_kinds).collect();
+            if !kinds.is_empty() {
+                return kinds;
+            }
+        }
+    }
+    let inferred = if composite_seen {
+        M3Type::Object
+    } else if schema.contains_key("enum") {
+        M3Type::Str
+    } else if schema.contains_key("items") {
+        M3Type::Array
+    } else if schema.contains_key("properties") || schema.contains_key("additionalProperties") {
+        M3Type::Object
+    } else {
+        return Vec::new();
+    };
+    vec![inferred]
+}
+
+/// Normalise one type name the way mlx-vlm's `_schema_kinds` does. `null` and
+/// unknown names give `None`; only the array and object kinds are read.
+fn minimax_m3_normalise_kind(kind: &str) -> Option<M3Type> {
+    let kind = kind.trim().to_lowercase();
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|p| kind.starts_with(p));
+    if starts(&["int", "uint", "long", "short", "unsigned"]) {
+        return Some(M3Type::Integer);
+    }
+    if starts(&["num", "float"]) {
+        return Some(M3Type::Number);
+    }
+    if starts(&["dict"]) {
+        return Some(M3Type::Object);
+    }
+    if starts(&["list"]) {
+        return Some(M3Type::Array);
+    }
+    match kind.as_str() {
+        "string" | "str" | "text" | "varchar" | "char" | "enum" => Some(M3Type::Str),
+        "double" => Some(M3Type::Number),
+        "boolean" | "bool" | "binary" => Some(M3Type::Boolean),
+        "object" | "map" => Some(M3Type::Object),
+        "array" | "arr" | "sequence" => Some(M3Type::Array),
+        _ => None,
+    }
+}
+
+/// Read a MiniMax M3 leaf that has no schema of its own, as mlx-vlm's
+/// `_coerce_scalar` does once its schema-directed step has nothing to go on.
+///
+/// With `schema_context` (the request declares tools) the text stays the string
+/// the model wrote, except the word `null` in any casing, which is JSON null:
+/// the tool did not type the value, and reading `02134` as `2134` or `true` as a
+/// boolean would change what it receives. Without it the text is JSON-decoded
+/// and otherwise kept as written, so `5` and `true` still decode but `02134`,
+/// `True` and `+5`, which are not JSON, stay strings. Empty text is the empty
+/// string either way. MiniMax M3 only: the other XML grammars keep the loose
+/// rules of [`minimax_m3_fallback_coerce`] for a value without a declaration.
+fn minimax_m3_schemaless_leaf(raw: &str, schema_context: bool) -> serde_json::Value {
+    if raw.is_empty() {
+        return serde_json::Value::String(String::new());
+    }
+    if schema_context {
+        if raw.eq_ignore_ascii_case("null") {
+            return serde_json::Value::Null;
+        }
+        return serde_json::Value::String(raw.to_string());
+    }
+    serde_json::from_str(raw).unwrap_or_else(|_| serde_json::Value::String(raw.to_string()))
 }
 
 /// Insert `val` under `name`, folding a repeated name into an array.
@@ -2521,7 +2703,9 @@ fn minimax_m3_insert_folding(
 /// Resolve the schema for a child element given its parent element's schema.
 ///
 /// An `item` child resolves to the parent's `items` schema; a named child
-/// resolves to `properties[name]`. `anyOf`/`oneOf` alternatives are searched.
+/// resolves to `properties[name]`, else to an `additionalProperties` schema
+/// (mlx-vlm's `_schema_property`; `additionalProperties: true` names no
+/// schema). `anyOf`/`oneOf` alternatives are searched.
 fn minimax_m3_schema_for_child<'a>(
     parent: Option<&'a serde_json::Value>,
     child_name: &str,
@@ -2555,6 +2739,11 @@ fn minimax_m3_child_in_schema<'a>(
         .get("properties")
         .and_then(|p| p.as_object())
         .and_then(|props| props.get(child_name))
+        .or_else(|| {
+            schema
+                .get("additionalProperties")
+                .filter(|additional| additional.is_object())
+        })
 }
 
 /// Coerce a leaf value string using the element's schema, then a JSON parse,
@@ -5333,6 +5522,447 @@ mod tests {
         assert_eq!(args["name"], "Alice");
     }
 
+    /// The `validate_policy` tool of mlx-vlm's MiniMax M3 parser tests: one
+    /// parameter declared only as an object, so nothing under it has a schema.
+    fn m3_policy_tool() -> Tool {
+        m3_tool(
+            "validate_policy",
+            serde_json::json!({
+                "type": "object",
+                "properties": {"policy": {"type": "object"}},
+                "required": ["policy"]
+            }),
+        )
+    }
+
+    /// `policy.Condition.StringEquals` holding `leaves`, plus any `extra` body.
+    fn m3_policy_call(leaves: &str, extra: &str) -> String {
+        let condition = m3_el("Condition", &m3_el("StringEquals", leaves));
+        m3_block(&[(
+            "validate_policy",
+            &format!("{}{extra}", m3_el("policy", &condition)),
+        )])
+    }
+
+    #[test]
+    fn minimax_m3_schemaless_leaves_match_mlx_vlm_with_and_without_tools() {
+        // #3739: the expected values are mlx-vlm 2208690a `parse_tool_call` on
+        // the same text, with the tool list and with `tools=None`.
+        let leaves = [m3_el("k", "true"), m3_el("zip", "02134"), m3_el("n", "42")].concat();
+        let output = m3_policy_call(&leaves, &m3_el("flag", "true"));
+        let with_tools = try_minimax_m3(&output, Some(&[m3_policy_tool()])).unwrap();
+        assert_eq!(
+            m3_args(&with_tools, 0),
+            serde_json::json!({
+                "policy": {"Condition": {"StringEquals": {"k": "true", "zip": "02134", "n": "42"}}},
+                "flag": "true"
+            })
+        );
+        let without = try_minimax_m3(&output, None).unwrap();
+        assert_eq!(
+            m3_args(&without, 0),
+            serde_json::json!({
+                "policy": {"Condition": {"StringEquals": {"k": true, "zip": "02134", "n": 42}}},
+                "flag": true
+            })
+        );
+        // An empty tool list is no tools, as `bool([])` is false in mlx-vlm.
+        let empty: &[Tool] = &[];
+        assert_eq!(
+            m3_args(&try_minimax_m3(&output, Some(empty)).unwrap(), 0),
+            m3_args(&without, 0)
+        );
+    }
+
+    #[test]
+    fn minimax_m3_schemaless_leaf_boundaries() {
+        // One schema-less parameter per case; `(text, with tools, without)`.
+        let cases: &[(&str, serde_json::Value, serde_json::Value)] = &[
+            ("", "".into(), "".into()),
+            ("   ", "".into(), "".into()),
+            ("0", "0".into(), 0.into()),
+            ("00", "00".into(), "00".into()),
+            (" 42 ", "42".into(), 42.into()),
+            ("-7", "-7".into(), (-7).into()),
+            ("+5", "+5".into(), "+5".into()),
+            ("5.", "5.".into(), "5.".into()),
+            ("2.5", "2.5".into(), 2.5.into()),
+            ("1e5", "1e5".into(), 100000.0.into()),
+            (
+                "18446744073709551615",
+                "18446744073709551615".into(),
+                u64::MAX.into(),
+            ),
+            ("true", "true".into(), true.into()),
+            ("True", "True".into(), "True".into()),
+            ("false", "false".into(), false.into()),
+            ("null", serde_json::Value::Null, serde_json::Value::Null),
+            ("NULL", serde_json::Value::Null, "NULL".into()),
+            ("Null", serde_json::Value::Null, "Null".into()),
+            ("none", "none".into(), "none".into()),
+            ("\"q\"", "\"q\"".into(), "q".into()),
+            ("[1, 2]", "[1, 2]".into(), serde_json::json!([1, 2])),
+            (
+                "{\"a\": 1}",
+                "{\"a\": 1}".into(),
+                serde_json::json!({"a": 1}),
+            ),
+            ("{not json", "{not json".into(), "{not json".into()),
+            ("Paris", "Paris".into(), "Paris".into()),
+        ];
+        // A tool that declares no parameters still makes the request one with
+        // tools; mlx-vlm keys the rule on the tool list, not on this schema.
+        let tools = [Tool {
+            tool_type: "function".to_string(),
+            function: crate::server::types::request::FunctionDefinition {
+                name: "f".to_string(),
+                description: None,
+                parameters: None,
+            },
+        }];
+        for (text, with_tools, without) in cases {
+            let output = m3_block(&[("f", &m3_el("x", text))]);
+            let got = m3_args(&try_minimax_m3(&output, Some(&tools)).unwrap(), 0);
+            assert_eq!(&got["x"], with_tools, "{text:?} with tools");
+            let got = m3_args(&try_minimax_m3(&output, None).unwrap(), 0);
+            assert_eq!(&got["x"], without, "{text:?} without tools");
+        }
+    }
+
+    #[test]
+    fn minimax_m3_call_to_an_undeclared_function_keeps_schemaless_leaves() {
+        // mlx-vlm sets the context from the tool list, so a call to a function
+        // the list does not name reads its values as strings too.
+        let output = m3_block(&[("other", &m3_el("zip", "02134"))]);
+        let result = try_minimax_m3(&output, Some(&[m3_policy_tool()])).unwrap();
+        assert_eq!(m3_args(&result, 0), serde_json::json!({"zip": "02134"}));
+    }
+
+    #[test]
+    fn minimax_m3_typed_leaves_are_unchanged_next_to_schemaless_ones() {
+        // A leaf with its own schema still takes its declared type; only its
+        // undeclared sibling and the keys of an untyped object stay strings.
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "n": {"type": "integer"},
+                "ok": {"type": "boolean"},
+                "meta": {"type": "object", "properties": {"id": {"type": "integer"}}}
+            }
+        });
+        let meta = [m3_el("id", "7"), m3_el("rev", "7")].concat();
+        let body = [
+            m3_el("n", "42"),
+            m3_el("ok", "true"),
+            m3_el("meta", &meta),
+            m3_el("extra", "42"),
+        ]
+        .concat();
+        let output = m3_block(&[("f", &body)]);
+        let result = try_minimax_m3(&output, Some(&[m3_tool("f", schema)])).unwrap();
+        assert_eq!(
+            m3_args(&result, 0),
+            serde_json::json!({"n": 42, "ok": true, "meta": {"id": 7, "rev": "7"}, "extra": "42"})
+        );
+    }
+
+    #[test]
+    fn minimax_m3_item_lists_take_the_schema_context_mlx_vlm_gives_them() {
+        // mlx-vlm reads an `item` list whose element has no array or object
+        // schema without the context, so its items decode even with tools; an
+        // array-typed element keeps it, so its untyped items stay strings.
+        let items = [m3_el("item", "42"), m3_el("item", "true")].concat();
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"typed": {"type": "array"}}
+        });
+        let body = [m3_el("typed", &items), m3_el("loose", &items)].concat();
+        let output = m3_block(&[("f", &body)]);
+        let result = try_minimax_m3(&output, Some(&[m3_tool("f", schema)])).unwrap();
+        assert_eq!(
+            m3_args(&result, 0),
+            serde_json::json!({"typed": ["42", "true"], "loose": [42, true]})
+        );
+    }
+
+    #[test]
+    fn minimax_m3_mixed_text_takes_the_schemaless_leaf_rule() {
+        // mlx-vlm reads the mixed text as one more child, so it decodes
+        // without tools and stays a string with them.
+        let note = format!("42{}", m3_el("flag", "true"));
+        let output = m3_block(&[("annotate", &m3_el("note", &note))]);
+        let without = try_minimax_m3(&output, None).unwrap();
+        assert_eq!(
+            m3_args(&without, 0),
+            serde_json::json!({"note": {"flag": true, "$text": 42}})
+        );
+        let tools = [m3_tool("annotate", serde_json::json!({"type": "object"}))];
+        let with_tools = try_minimax_m3(&output, Some(&tools)).unwrap();
+        assert_eq!(
+            m3_args(&with_tools, 0),
+            serde_json::json!({"note": {"flag": "true", "$text": "42"}})
+        );
+    }
+
+    #[test]
+    fn minimax_m3_schemaless_rule_does_not_reach_the_other_xml_grammars() {
+        // #1575 keeps the loose rules for an undeclared value in the grammars
+        // that share the fallback; only the MiniMax M3 path changed.
+        let tools = vec![m3_tool("other", zip_and_count_schema())];
+        let qwen = try_qwen3_coder(&qwen_block("f", &[("zip", "02134")]), Some(&tools)).unwrap();
+        assert_eq!(xml_args(&qwen, 0)["zip"], 2134);
+        let m2 = try_minimax_m2(&m2_block("f", &[("zip", "02134")]), Some(&tools)).unwrap();
+        assert_eq!(xml_args(&m2, 0)["zip"], 2134);
+        let glm = try_glm47(&glm_block("f", &[("zip", "02134")]), Some(&tools)).unwrap();
+        assert_eq!(kv_args(&glm, 0)["zip"], 2134);
+        let longcat = try_longcat(&longcat_block("f", &[("zip", "02134")]), Some(&tools)).unwrap();
+        assert_eq!(kv_args(&longcat, 0)["zip"], 2134);
+    }
+
+    #[test]
+    fn minimax_m3_many_schemaless_leaves_stay_linear() {
+        // The context is a flag passed down the existing descent; 1,024 leaves
+        // (the per-element child cap) under an untyped object read in one pass.
+        let leaves: String = (0..MINIMAX_M3_MAX_CHILDREN)
+            .map(|i| m3_el(&format!("k{i}"), &format!("0{i}")))
+            .collect();
+        let output = m3_policy_call(&leaves, "");
+        let args = m3_args(
+            &try_minimax_m3(&output, Some(&[m3_policy_tool()])).unwrap(),
+            0,
+        );
+        let map = args["policy"]["Condition"]["StringEquals"]
+            .as_object()
+            .unwrap();
+        assert_eq!(map.len(), MINIMAX_M3_MAX_CHILDREN);
+        assert_eq!(map["k0"], "00");
+        assert_eq!(map["k1023"], "01023");
+    }
+
+    /// Parse one call to `f` declaring `params`, and return its arguments.
+    fn m3_args_with(params: serde_json::Value, body: &str) -> serde_json::Value {
+        let output = m3_block(&[("f", body)]);
+        m3_args(
+            &try_minimax_m3(&output, Some(&[m3_tool("f", params)])).unwrap(),
+            0,
+        )
+    }
+
+    /// `item` children holding `42`, `true` and `02134`.
+    fn m3_three_items() -> String {
+        [
+            m3_el("item", "42"),
+            m3_el("item", "true"),
+            m3_el("item", "02134"),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn minimax_m3_additional_properties_schema_types_the_values() {
+        // mlx-vlm's `_schema_property` falls back to an `additionalProperties`
+        // schema, so Pydantic's `Dict[str, int]` keeps its integers. Every
+        // expected value is mlx-vlm 2208690a `parse_tool_call` on the same input.
+        let dict = |value: serde_json::Value| {
+            serde_json::json!({
+                "type": "object",
+                "properties": {"d": {"type": "object", "additionalProperties": value}}
+            })
+        };
+        let pairs = [m3_el("a", "5"), m3_el("b", "02134")].concat();
+        let body = m3_el("d", &pairs);
+        let int = m3_args_with(dict(serde_json::json!({"type": "integer"})), &body);
+        assert_eq!(int, serde_json::json!({"d": {"a": 5, "b": 2134}}));
+        let bool_body = m3_el("d", &m3_el("x", "true"));
+        let boolean = m3_args_with(dict(serde_json::json!({"type": "boolean"})), &bool_body);
+        assert_eq!(boolean, serde_json::json!({"d": {"x": true}}));
+        let string = m3_args_with(dict(serde_json::json!({"type": "string"})), &body);
+        assert_eq!(string, serde_json::json!({"d": {"a": "5", "b": "02134"}}));
+        // `true` and `{}` give no type, so the values keep the schema-less rule.
+        let open = m3_args_with(dict(serde_json::json!(true)), &body);
+        assert_eq!(open, serde_json::json!({"d": {"a": "5", "b": "02134"}}));
+        let any = m3_args_with(dict(serde_json::json!({})), &body);
+        assert_eq!(any, serde_json::json!({"d": {"a": "5", "b": "02134"}}));
+        // Mixed text is one more child, so it takes the same schema.
+        let mixed = m3_el("d", &format!("7{}", m3_el("x", "5")));
+        let mixed = m3_args_with(dict(serde_json::json!({"type": "integer"})), &mixed);
+        assert_eq!(mixed, serde_json::json!({"d": {"x": 5, "$text": 7}}));
+        // On the parameters object itself, and next to a declared property,
+        // which keeps its own schema.
+        let top = serde_json::json!({
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "additionalProperties": {"type": "integer"}
+        });
+        let body = [m3_el("name", "42"), m3_el("other", "42")].concat();
+        assert_eq!(
+            m3_args_with(top, &body),
+            serde_json::json!({"name": "42", "other": 42})
+        );
+    }
+
+    #[test]
+    fn minimax_m3_schema_without_a_type_takes_the_schemaless_rule() {
+        // mlx-vlm's schema step finds nothing to apply in these, so the leaf
+        // takes the `schema_context` rule as if it had no schema. Expected
+        // values are mlx-vlm 2208690a output on the same input.
+        let one = |schema: serde_json::Value, text: &str| {
+            let params = serde_json::json!({"type": "object", "properties": {"v": schema}});
+            m3_args_with(params, &m3_el("v", text))["v"].clone()
+        };
+        // A description alone, under parameters that only imply `object`.
+        let described = serde_json::json!({"properties": {"v": {"description": "zip"}}});
+        assert_eq!(
+            m3_args_with(described, &m3_el("v", "02134")),
+            serde_json::json!({"v": "02134"})
+        );
+        assert_eq!(one(serde_json::json!({}), "02134"), "02134");
+        // Pydantic `Any`.
+        assert_eq!(one(serde_json::json!({"title": "V"}), "true"), "true");
+        assert_eq!(
+            one(serde_json::json!({"title": "V"}), "null"),
+            serde_json::Value::Null
+        );
+        // Pydantic `Optional[Any]`.
+        let optional_any = serde_json::json!({"anyOf": [{}, {"type": "null"}]});
+        assert_eq!(one(optional_any.clone(), "02134"), "02134");
+        assert_eq!(one(optional_any, "null"), serde_json::Value::Null);
+        // A boolean schema, a type name mlxcel does not know, `null` alone.
+        assert_eq!(one(serde_json::json!(true), "5"), "5");
+        assert_eq!(one(serde_json::json!({"type": "text"}), "02134"), "02134");
+        assert_eq!(one(serde_json::json!({"type": "null"}), "02134"), "02134");
+        // Pydantic `List[Any]`: the items are `{}`.
+        let list_any = serde_json::json!({"type": "array", "items": {}});
+        assert_eq!(
+            one(list_any.clone(), &m3_three_items()),
+            serde_json::json!(["42", "true", "02134"])
+        );
+        // A repeated tag declared as an array with untyped or no items.
+        let repeated = [m3_el("v", "42"), m3_el("v", "02134")].concat();
+        for schema in [list_any, serde_json::json!({"type": "array"})] {
+            let params = serde_json::json!({"type": "object", "properties": {"v": schema}});
+            assert_eq!(
+                m3_args_with(params, &repeated),
+                serde_json::json!({"v": ["42", "02134"]})
+            );
+        }
+    }
+
+    #[test]
+    fn minimax_m3_item_list_context_follows_mlx_vlm_kind_inference() {
+        // mlx-vlm keeps the context for an `item` list when `_schema_kinds`
+        // finds an array or an object in the element's schema, also without a
+        // `type`. Expected values are mlx-vlm 2208690a output on the same input.
+        let list = |schema: serde_json::Value| {
+            let params = serde_json::json!({"type": "object", "properties": {"xs": schema}});
+            m3_args_with(params, &m3_el("xs", &m3_three_items()))["xs"].clone()
+        };
+        let strings = serde_json::json!(["42", "true", "02134"]);
+        for schema in [
+            // Pydantic `Optional[list]`.
+            serde_json::json!({"anyOf": [{"items": {}, "type": "array"}, {"type": "null"}]}),
+            serde_json::json!({"anyOf": [{"type": "array"}, {"type": "null"}]}),
+            serde_json::json!({"oneOf": [{"type": "array"}, {"type": "string"}]}),
+            serde_json::json!({"items": {}}),
+            serde_json::json!({"type": "sequence"}),
+            serde_json::json!({"type": "arr"}),
+            serde_json::json!({"type": "list"}),
+            serde_json::json!({"type": ["string", "array"]}),
+            serde_json::json!({"type": ["null", "array"]}),
+        ] {
+            assert_eq!(list(schema.clone()), strings, "{schema}");
+        }
+        // Object kinds keep the context too. mlx-vlm then reads the list as an
+        // object (`{"item": [...]}`) with the same three strings; mlxcel keeps
+        // its array shape.
+        for schema in [
+            serde_json::json!({"type": "map"}),
+            serde_json::json!({"properties": {}}),
+            serde_json::json!({"additionalProperties": {}}),
+            serde_json::json!({"anyOf": [{"type": "object"}, {"type": "null"}]}),
+            serde_json::json!({"anyOf": [{}, {}]}),
+        ] {
+            assert_eq!(list(schema.clone()), strings, "{schema}");
+        }
+        // No array or object kind: the items are read without the context.
+        let decoded = serde_json::json!([42, true, "02134"]);
+        assert_eq!(list(serde_json::json!({"type": "string"})), decoded);
+        assert_eq!(list(serde_json::json!({"enum": ["a"]})), decoded);
+    }
+
+    #[test]
+    fn minimax_m3_client_schema_walk_is_bounded() {
+        // The schema walks (`minimax_m3_schema_kinds`, `minimax_m3_schema_is_typed`)
+        // recurse only into `anyOf`/`oneOf` values that are physically nested in
+        // the request JSON, so their depth is bounded by serde_json's recursion
+        // limit on the request body. `$ref` is never resolved (as in mlx-vlm and
+        // vLLM), so a self-referential schema cannot loop: it has no type to
+        // apply and its leaves take the schema-less rule.
+        // Each level is an object plus an array, so 60 levels sit just under
+        // serde_json's 128 nesting limit.
+        let depth = 60;
+        let mut text = String::from(r#"{"type": "array"}"#);
+        for _ in 0..depth {
+            text = format!(r#"{{"anyOf": [{text}, {{"type": "null"}}]}}"#);
+        }
+        let deep: serde_json::Value = serde_json::from_str(&text).expect("within serde limit");
+        let params = serde_json::json!({"type": "object", "properties": {"xs": deep}});
+        assert_eq!(
+            m3_args_with(params, &m3_el("xs", &m3_three_items()))["xs"],
+            serde_json::json!(["42", "true", "02134"])
+        );
+
+        let params = serde_json::json!({
+            "type": "object",
+            "$defs": {"node": {"$ref": "#/$defs/node"}},
+            "properties": {"n": {"$ref": "#/$defs/node"}, "xs": {"$ref": "#"}}
+        });
+        let body = [m3_el("n", "02134"), m3_el("xs", &m3_three_items())].concat();
+        assert_eq!(
+            m3_args_with(params, &body),
+            serde_json::json!({"n": "02134", "xs": [42, true, "02134"]})
+        );
+    }
+
+    #[test]
+    fn minimax_m3_declared_types_keep_their_mlxcel_reading() {
+        // Deliberate differences from mlx-vlm, which gives the raw string for
+        // each of these. A declared type whose parse fails keeps the loose
+        // fallback #1575 chose (`5.5`); `integer` accepts a zero fraction; an
+        // item schema inside `anyOf` and the `items` of a repeated tag still
+        // type their values.
+        let int = serde_json::json!({"type": "object", "properties": {"n": {"type": "integer"}}});
+        assert_eq!(m3_args_with(int.clone(), &m3_el("n", "5.5"))["n"], 5.5);
+        assert_eq!(m3_args_with(int, &m3_el("n", "5.0"))["n"], 5);
+        let dict = serde_json::json!({
+            "type": "object",
+            "additionalProperties": {"type": "integer"}
+        });
+        assert_eq!(m3_args_with(dict, &m3_el("a", "5.5"))["a"], 5.5);
+        let object = serde_json::json!({"type": "object", "properties": {"o": {"type": "object"}}});
+        assert_eq!(m3_args_with(object, &m3_el("o", "02134"))["o"], 2134);
+        let optional_ints = serde_json::json!({
+            "type": "object",
+            "properties": {"xs": {"anyOf": [
+                {"type": "array", "items": {"type": "integer"}},
+                {"type": "null"}
+            ]}}
+        });
+        assert_eq!(
+            m3_args_with(optional_ints, &m3_el("xs", &m3_three_items()))["xs"],
+            serde_json::json!([42, true, 2134])
+        );
+        let ints = serde_json::json!({
+            "type": "object",
+            "properties": {"v": {"type": "array", "items": {"type": "integer"}}}
+        });
+        let repeated = [m3_el("v", "42"), m3_el("v", "7")].concat();
+        assert_eq!(
+            m3_args_with(ints, &repeated)["v"],
+            serde_json::json!([42, 7])
+        );
+    }
+
     #[test]
     fn minimax_m3_content_before_block_preserved() {
         let output = format!("Let me check.{}", m3_block(&[("f", &m3_el("x", "1"))]));
@@ -5376,10 +6006,9 @@ mod tests {
     /// `aws:ResourceTag/team` as `aws:ResourceTag` (the close tag was cut the
     /// same way, so it still matched), so the key lost everything from the `/`.
     ///
-    /// The value is `team-a` where upstream's test uses `true`, so this test
-    /// is about the key alone and does not depend on how a leaf with no schema
-    /// of its own is read. Upstream expects the string `"true"` for it; that
-    /// reading is tracked in #3739.
+    /// The value is upstream's `true`. `policy` is typed `object` with no
+    /// `properties`, so the leaf has no schema of its own and, with a tool
+    /// list present, stays the string `"true"` (#3739).
     #[test]
     fn minimax_m3_object_keys_keep_slash_and_punctuation() {
         let schema = serde_json::json!({
@@ -5394,7 +6023,7 @@ mod tests {
             "aws:RequestTag/${TagKey}",
             "application/json",
         ] {
-            let condition = m3_el("Condition", &m3_el("StringEquals", &m3_el(key, "team-a")));
+            let condition = m3_el("Condition", &m3_el("StringEquals", &m3_el(key, "true")));
             let output = m3_block(&[("validate_policy", &m3_el("policy", &condition))]);
             let result = try_minimax_m3(&output, Some(&tools)).unwrap();
             assert!(result.errors.is_empty(), "{key}: {:?}", result.errors);
@@ -5402,7 +6031,7 @@ mod tests {
             assert_eq!(result.tool_calls[0].name, "validate_policy");
             assert_eq!(
                 m3_args(&result, 0),
-                serde_json::json!({"policy": {"Condition": {"StringEquals": {key: "team-a"}}}}),
+                serde_json::json!({"policy": {"Condition": {"StringEquals": {key: "true"}}}}),
                 "{key}"
             );
         }

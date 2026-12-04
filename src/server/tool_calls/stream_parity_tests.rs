@@ -765,6 +765,77 @@ fn harmony_content_messages_are_joined_with_a_newline() {
 }
 
 #[test]
+fn minimax_m3_schemaless_leaves_are_the_same_streamed_and_not() {
+    // #3739: under a tool schema a leaf with no schema of its own stays the
+    // string the model wrote, whichever way the stream was chunked.
+    const NS: &str = "]<]minimax[>[";
+    let el = |name: &str, body: &str| format!("{NS}<{name}>{body}{NS}</{name}>");
+    let leaves = [el("k", "true"), el("zip", "02134"), el("n", "42")].concat();
+    let policy = el("policy", &el("Condition", &el("StringEquals", &leaves)));
+    let raw = format!(
+        "Checking.{NS}<tool_call>{NS}<invoke name=\"validate_policy\">{policy}{}{NS}</invoke>{NS}</tool_call>",
+        el("flag", "true")
+    );
+    let mut tools = [tool("validate_policy")];
+    tools[0].function.parameters = Some(serde_json::json!({
+        "type": "object",
+        "properties": {"policy": {"type": "object"}},
+        "required": ["policy"]
+    }));
+    let (content, _, calls) = assert_parity(&raw, Some(&tools));
+    assert_eq!(content, "Checking.");
+    let calls = calls.expect("a request with tools parses calls");
+    assert_eq!(calls.len(), 1);
+    let args: serde_json::Value = serde_json::from_str(&calls[0].arguments).unwrap();
+    assert_eq!(
+        args,
+        serde_json::json!({
+            "policy": {"Condition": {"StringEquals": {"k": "true", "zip": "02134", "n": "42"}}},
+            "flag": "true"
+        })
+    );
+    // A tool that declares no parameters still puts the call in that context.
+    let (_, _, calls) = assert_parity(&raw, Some(&[tool("validate_policy")]));
+    let args: serde_json::Value =
+        serde_json::from_str(&calls.expect("calls")[0].arguments).unwrap();
+    assert_eq!(args["flag"], "true");
+    assert_eq!(args["policy"]["Condition"]["StringEquals"]["zip"], "02134");
+}
+
+#[test]
+fn minimax_m3_schema_shapes_are_the_same_streamed_and_not() {
+    // #3739: an `additionalProperties` schema types its values, an `item` list
+    // under Pydantic's `Optional[list]` keeps the context, and an untyped `{}`
+    // is no schema, whichever way the stream was chunked.
+    const NS: &str = "]<]minimax[>[";
+    let el = |name: &str, body: &str| format!("{NS}<{name}>{body}{NS}</{name}>");
+    let items = [el("item", "42"), el("item", "true"), el("item", "02134")].concat();
+    let body = [
+        el("scores", &el("a", "5")),
+        el("xs", &items),
+        el("v", "02134"),
+    ]
+    .concat();
+    let raw = format!("{NS}<tool_call>{NS}<invoke name=\"f\">{body}{NS}</invoke>{NS}</tool_call>");
+    let mut tools = [tool("f")];
+    tools[0].function.parameters = Some(serde_json::json!({
+        "type": "object",
+        "properties": {
+            "scores": {"type": "object", "additionalProperties": {"type": "integer"}},
+            "xs": {"anyOf": [{"items": {}, "type": "array"}, {"type": "null"}]},
+            "v": {}
+        }
+    }));
+    let (_, _, calls) = assert_parity(&raw, Some(&tools));
+    let args: serde_json::Value =
+        serde_json::from_str(&calls.expect("calls")[0].arguments).unwrap();
+    assert_eq!(
+        args,
+        serde_json::json!({"scores": {"a": 5}, "xs": ["42", "true", "02134"], "v": "02134"})
+    );
+}
+
+#[test]
 fn minimax_m3_block_leaves_no_namespace_residue_without_tools() {
     // Item 5: the namespace token in front of `<tool_call>` is part of the
     // block, not content.
