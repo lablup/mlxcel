@@ -47,10 +47,14 @@ const EXPERTS: i32 = 64;
 const QMV_BELOW: i32 = 8;
 
 fn randn(shape: &[i32], seed: u64) -> UniquePtr<MlxArray> {
+    randn_as(shape, seed, dtype::BFLOAT16)
+}
+
+fn randn_as(shape: &[i32], seed: u64, dt: i32) -> UniquePtr<MlxArray> {
     let key = random_key(seed);
     // SAFETY: `key` lives across the call.
     let x = unsafe { random_normal(shape, dtype::FLOAT32, key.as_ref().unwrap() as *const _) };
-    astype(&x, dtype::BFLOAT16)
+    astype(&x, dt)
 }
 
 struct Stack {
@@ -59,17 +63,26 @@ struct Stack {
     biases: UniquePtr<MlxArray>,
     n: i32,
     k: i32,
+    bits: i32,
+    /// Activation (and scale) dtype.
+    dt: i32,
 }
 
 fn stack(n: i32, k: i32) -> Stack {
-    let w = multiply_scalar(&randn(&[EXPERTS, n, k], 3), 0.02);
-    let q = quantize_weights(&w, GROUP, BITS);
+    stack_with(n, k, BITS, dtype::BFLOAT16)
+}
+
+fn stack_with(n: i32, k: i32, bits: i32, dt: i32) -> Stack {
+    let w = multiply_scalar(&randn_as(&[EXPERTS, n, k], 3, dt), 0.02);
+    let q = quantize_weights(&w, GROUP, bits);
     let s = Stack {
         w: quantized_weights_w(&q),
         scales: quantized_weights_scales(&q),
         biases: quantized_weights_biases(&q),
         n,
         k,
+        bits,
+        dt,
     };
     eval(&s.w);
     eval(&s.scales);
@@ -89,7 +102,7 @@ fn gather(x: &MlxArray, rhs: &MlxArray, s: &Stack, sorted: bool) -> UniquePtr<Ml
             rhs as *const _,
             true,
             GROUP,
-            BITS,
+            s.bits,
             sorted,
             "affine",
             std::ptr::null(),
@@ -226,14 +239,22 @@ fn small_layouts() -> Vec<Layout> {
 
 /// x for `layout` and the `[pairs, K]` row each pair reads.
 fn inputs(layout: &Layout, k: i32) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>, Vec<i32>) {
+    inputs_as(layout, k, dtype::BFLOAT16)
+}
+
+fn inputs_as(
+    layout: &Layout,
+    k: i32,
+    dt: i32,
+) -> (UniquePtr<MlxArray>, UniquePtr<MlxArray>, Vec<i32>) {
     let pairs = layout.pairs();
     if layout.sorted {
-        let x = randn(&[pairs, 1, k], 11);
+        let x = randn_as(&[pairs, 1, k], 11, dt);
         eval(&x);
         let rhs = from_slice_u32(&layout.experts, &[pairs]);
         (x, rhs, (0..pairs).collect())
     } else {
-        let x = randn(&[layout.tokens, 1, 1, k], 9);
+        let x = randn_as(&[layout.tokens, 1, 1, k], 9, dt);
         eval(&x);
         let rhs = from_slice_u32(&layout.experts, &[layout.tokens, layout.top_k]);
         (x, rhs, (0..pairs).map(|p| p / layout.top_k).collect())
@@ -248,7 +269,7 @@ fn reference(x_rows: &MlxArray, layout: &Layout, s: &Stack) -> UniquePtr<MlxArra
             &s.scales,
             s.biases.as_ref().unwrap() as *const _,
             GROUP,
-            BITS,
+            s.bits,
             "affine",
         )
     };
@@ -268,7 +289,7 @@ fn x_rows(x: &MlxArray, rows: &[i32], k: i32) -> UniquePtr<MlxArray> {
 
 fn check_bitwise(layout: &Layout, s: &Stack) {
     let pairs = layout.pairs();
-    let (x, rhs, rows) = inputs(layout, s.k);
+    let (x, rhs, rows) = inputs_as(layout, s.k, s.dt);
     let all = reshape(&gather(&x, &rhs, s, layout.sorted), &[pairs, s.n]);
     eval(&all);
     let all_bytes = array_to_raw_bytes(&all);
@@ -369,5 +390,38 @@ fn below_eight_pairs_and_qmm_sm80_shapes_keep_their_kernels() {
             "{} (N=2816 K=704): strays from the dequantized reference",
             layout.name
         );
+    }
+}
+
+#[test]
+fn other_bit_widths_and_f32_one_row_gathers_match_each_pair_gathered_alone() {
+    if !default_device_is_gpu() {
+        eprintln!("skipping: no GPU default device");
+        return;
+    }
+    // `qmm_sm80` takes only 4 and 8 bits with bf16/f16 activations, so every
+    // one-row gather of a 3-, 5- or 6-bit stack, and every f32 one, took
+    // qmm_naive from eight pairs on and now takes `gather_qmv` at any N. Pin
+    // those to the single-pair bits and the reference too: Qwen3-30B-A3B's
+    // gate/up (N = 768, a multiple of 128) and down (N = 2048) at 3 and 6 bits,
+    // 5 bits at gate/up, 8 bits at N = 704 (off qmm_sm80 by N), and 4-bit f32.
+    let cases: [(i32, i32, i32, i32); 6] = [
+        (768, 2048, 3, dtype::BFLOAT16),
+        (2048, 768, 3, dtype::BFLOAT16),
+        (768, 2048, 5, dtype::BFLOAT16),
+        (2048, 768, 6, dtype::BFLOAT16),
+        (704, 2816, 8, dtype::BFLOAT16),
+        (768, 2048, 4, dtype::FLOAT32),
+    ];
+    for (n, k, bits, dt) in cases {
+        let s = stack_with(n, k, bits, dt);
+        // The smallest gather that took qmm_naive, Gemma 4's 4-client decode,
+        // and a sorted 8-client one.
+        for layout in layouts()
+            .into_iter()
+            .filter(|l| l.pairs() == 8 || l.pairs() == 32 || (l.sorted && l.pairs() == 64))
+        {
+            check_bitwise(&layout, &s);
+        }
     }
 }
