@@ -42,7 +42,8 @@
 //!
 //! For a dense checkpoint (`granite-4.0-h-350m`, `num_local_experts == 0`) the
 //! per-layer feed-forward is a standard SwiGLU `GraniteMoeHybridMLP`. For an MoE
-//! checkpoint the feed-forward is `block_sparse_moe(x) + shared_mlp(x)`, where
+//! checkpoint (`granite-4.0-h-tiny`, `tests/granitemoehybrid_moe_parity.rs`) the
+//! feed-forward is `block_sparse_moe(x) + shared_mlp(x)`, where
 //! `block_sparse_moe` routes through [`SwitchGLU`] with a softmax-over-top-k
 //! gate and `shared_mlp` is an always-on fused gate/up SwiGLU.
 //!

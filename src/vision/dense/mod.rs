@@ -19,6 +19,7 @@ pub mod dinov2;
 mod dinov2_resize;
 pub mod geometry_io;
 mod geometry_output;
+pub mod idol;
 pub mod interpolate;
 pub mod moge3;
 pub mod output;

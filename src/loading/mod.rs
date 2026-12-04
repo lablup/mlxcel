@@ -32,7 +32,7 @@ use crate::LoadedModel;
 use crate::distributed::{
     ShardConfig, TensorParallelErnie45Model, TensorParallelGemma3Model, TensorParallelGemma4Model,
     TensorParallelHunyuanV1DenseModel, TensorParallelLlamaModel, TensorParallelQwen3Model,
-    TensorParallelQwen35Model, validate_supported_runtime,
+    TensorParallelQwen3MoeModel, TensorParallelQwen35Model, validate_supported_runtime,
 };
 use crate::lora;
 use crate::model_metadata::{
@@ -1062,6 +1062,9 @@ pub fn load_model_with_tensor_parallel(
         ),
         ModelType::Qwen3 => LoadedModel::TensorParallelQwen3(
             TensorParallelQwen3Model::from_model_dir(model_path, shard_config.clone())?,
+        ),
+        ModelType::Qwen3Moe => LoadedModel::TensorParallelQwen3Moe(
+            TensorParallelQwen3MoeModel::from_model_dir(model_path, shard_config.clone())?,
         ),
         ModelType::Qwen35 | ModelType::Qwen35VLM => LoadedModel::TensorParallelQwen35(
             TensorParallelQwen35Model::from_model_dir(model_path, shard_config.clone())?,

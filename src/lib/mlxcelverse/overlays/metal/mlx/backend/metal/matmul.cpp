@@ -1,12 +1,15 @@
 // Copyright © 2024 Apple Inc.
 // Patched by mlxcel: few-row dense products keep GEMV on GPU generations 13/14.
-// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/metal/matmul.cpp
+// Modified from upstream MLX 6371f1ce724c2b48928fe5e2c32d5d16266d8c45 mlx/backend/metal/matmul.cpp
 //
 // Why it exists (lablup/mlxcel#2587). Generation 15 and later send a dense
-// float16/bfloat16 product with M >= 2 rows to `gemv_wide`. Older generations
-// are excluded from it and fall to the steel GEMM tile, whose cost is flat in
-// M but 2.5 to 5 times a one-row GEMV at batched decode shapes on M1 Ultra, so
-// a two-row decode step cost more than two one-row steps. This runs those few
+// float16/bfloat16/float32 product with M >= 2 rows to `gemv_wide` (float32
+// since ml-explore/mlx#4977). Older generations are excluded from it and fall
+// to the steel GEMM tile, whose cost is flat in M but 2.5 to 5 times a one-row
+// GEMV at batched decode shapes on M1 Ultra, so a two-row decode step cost
+// more than two one-row steps. That was measured before ml-explore/mlx#4961
+// gave few-row products a 32x32 steel tile; this branch runs first, so rows up
+// to the cap never reach that tile. This runs those few
 // rows through the existing GEMV kernel as a batch: one dispatch, grid depth M,
 // the vector stride set to a row and the matrix stride to 0. Each row is
 // computed exactly as it is alone.
@@ -405,6 +408,14 @@ void steel_matmul_regular_axpby(
 
   char devc = d.get_architecture().back();
   GEMM_TPARAM_MACRO(devc)
+  // Few rows: a 32x32 tile holds all rows and gives more threadgroups.
+  if (M <= 32 && static_cast<int64_t>(batch_size_out) * K * N >= (1 << 18)) {
+    bm = 32;
+    bn = 32;
+    bk = 16;
+    wm = 2;
+    wn = 2;
+  }
 
   // Prepare kernel name
   std::ostringstream kname;
@@ -1454,6 +1465,11 @@ inline std::optional<GemvWideConfig> gemv_wide_config(
     return std::nullopt;
   }
 
+  if ((out.dtype() != float16) && (out.dtype() != bfloat16) &&
+      (out.dtype() != float32)) {
+    return std::nullopt;
+  }
+
   auto all_aligned = [](const Strides& strides, int alignment) {
     return std::all_of(
         strides.begin(), strides.end(), [alignment](int64_t stride) {
@@ -1461,21 +1477,22 @@ inline std::optional<GemvWideConfig> gemv_wide_config(
         });
   };
 
-  bool vec4_aligned = mat_offset % 8 == 0 && vec_offset % 8 == 0 &&
-      mat_ld % 4 == 0 && vec_ld % 4 == 0 && all_aligned(mat_batch_stride, 4) &&
+  int vec4_bytes = 4 * out.itemsize();
+  bool vec4_aligned = (mat_offset % vec4_bytes == 0) &&
+      (vec_offset % vec4_bytes == 0) && (mat_ld % 4 == 0) &&
+      (vec_ld % 4 == 0) && all_aligned(mat_batch_stride, 4) &&
       all_aligned(vec_batch_stride, 4);
 
   // Wide amortizes one matrix stream over several vectors; M == 1 has
   // nothing to amortize and stays with gemv.
-  if (M <= 1 || N <= 1 || K % 4 != 0 ||
-      (out.dtype() != float16 && out.dtype() != bfloat16) || !vec4_aligned) {
+  if ((M <= 1) || (N <= 1) || (K % 4 != 0) || !vec4_aligned) {
     return std::nullopt;
   }
 
-  // A register tile holds at most five vectors (wider collapses occupancy);
-  // M balances across passes that each re-stream the matrix, and a fourth
-  // pass no longer pays.
-  int passes = (M + 4) / 5;
+  // A register tile holds at most 5 vectors for half types, and 4 for float32,
+  // wider would collapse occupancy.
+  int tile_cap = (out.dtype() == float32) ? 4 : 5;
+  int passes = ceildiv(M, tile_cap);
   if (passes > 3) {
     return std::nullopt;
   }

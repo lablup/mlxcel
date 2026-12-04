@@ -66,6 +66,8 @@ impl DensePredictor for Stub {
             instances: Vec::new(),
             meshes: Vec::new(),
             gaussians: Vec::new(),
+            images: Vec::new(),
+            documents: Vec::new(),
             meta: Map::new(),
         })
     }

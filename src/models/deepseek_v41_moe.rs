@@ -202,9 +202,15 @@ impl V41Moe {
         args: &ModelArgs,
         prefix: &str,
     ) -> Result<Self, String> {
+        let experts =
+            if weights.contains_key(&format!("{prefix}.experts.switch_mlp.gate_proj.weight")) {
+                format!("{prefix}.experts.switch_mlp")
+            } else {
+                format!("{prefix}.switch_mlp")
+            };
         let mut projs = Vec::with_capacity(3);
         for name in ["gate_proj", "up_proj", "down_proj"] {
-            let proj_prefix = format!("{prefix}.switch_mlp.{name}");
+            let proj_prefix = format!("{experts}.{name}");
             let (group_size, bits, mode) = args.expert_quantization(&proj_prefix);
             validate_expert_quantization_params(&proj_prefix, group_size, bits)?;
             if let (Some(w), Some(s)) = (

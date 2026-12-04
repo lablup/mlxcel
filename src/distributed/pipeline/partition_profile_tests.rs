@@ -107,6 +107,78 @@ fn build_profile_separates_dense_and_moe_in_deepseek() {
 }
 
 #[test]
+fn build_profile_prices_deepseek_v32_like_deepseek_v3() {
+    // DeepSeek-V3.2 shares V3's dense/MoE layout keys (#2404).
+    let config = |model_type: &str| {
+        json!({
+            "model_type": model_type,
+            "num_hidden_layers": 6,
+            "hidden_size": 512,
+            "intermediate_size": 1024,
+            "moe_intermediate_size": 512,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 8,
+            "head_dim": 64,
+            "vocab_size": 2048,
+            "first_k_dense_replace": 2,
+            "moe_layer_freq": 1,
+            "n_routed_experts": 8,
+        })
+    };
+    let v32 = build_profile_from_json(&config("deepseek_v32"), 6)
+        .layer_bytes
+        .unwrap();
+    let v3 = build_profile_from_json(&config("deepseek_v3"), 6)
+        .layer_bytes
+        .unwrap();
+    assert_eq!(v32, v3);
+    assert!(v32[2] > v32[1]);
+}
+
+#[test]
+fn build_profile_follows_qwen3_moe_sparse_step_and_mlp_only_layers() {
+    // Qwen3 MoE (#2404): with `decoder_sparse_step` 2 the MoE layers are the
+    // odd indices, and `mlp_only_layers` turns layer 3 back to dense, so only
+    // layer 1 carries the experts.
+    let config = json!({
+        "model_type": "qwen3_moe",
+        "num_hidden_layers": 4,
+        "hidden_size": 512,
+        "intermediate_size": 1024,
+        "moe_intermediate_size": 256,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 4,
+        "head_dim": 64,
+        "vocab_size": 2048,
+        "num_experts": 16,
+        "num_experts_per_tok": 4,
+        "decoder_sparse_step": 2,
+        "mlp_only_layers": [3],
+    });
+    let layers = build_profile_from_json(&config, 4).layer_bytes.unwrap();
+    assert!(layers[1] > layers[0] * 2, "{layers:?}");
+    assert_eq!(layers[0], layers[2]);
+    assert_eq!(layers[0], layers[3]);
+
+    // No experts (or the default step with no exclusions) prices every
+    // layer the same.
+    let mut dense = config.clone();
+    dense["num_experts"] = json!(0);
+    let dense = build_profile_from_json(&dense, 4).layer_bytes.unwrap();
+    assert!(dense.iter().all(|&b| b == layers[0]), "{dense:?}");
+    // Step 0 makes no layer MoE in the model, so none is priced as one.
+    let mut no_step = config.clone();
+    no_step["decoder_sparse_step"] = json!(0);
+    let no_step = build_profile_from_json(&no_step, 4).layer_bytes.unwrap();
+    assert!(no_step.iter().all(|&b| b == layers[0]), "{no_step:?}");
+    let mut all_moe = config;
+    all_moe["decoder_sparse_step"] = json!(1);
+    all_moe["mlp_only_layers"] = json!([]);
+    let all_moe = build_profile_from_json(&all_moe, 4).layer_bytes.unwrap();
+    assert!(all_moe.iter().all(|&b| b == layers[1]), "{all_moe:?}");
+}
+
+#[test]
 fn build_profile_kimi_k3_distinguishes_kda_mla_and_moe_layers() {
     // Kimi K3: layer 0 dense KDA, layers 1..3 MoE, layer 3 (1-based 4) MLA.
     // The text geometry sits under `text_config`; the routed experts are
