@@ -1563,10 +1563,22 @@ pub(crate) fn target_flags(device: &str) -> Result<Vec<String>, String> {
 
 /// The active `gfx` architecture, from the same validated flag the compiler uses.
 fn rocm_arch() -> Result<String, String> {
-    target_flags("hip")?
-        .into_iter()
-        .find_map(|flag| flag.strip_prefix("--iree-rocm-target=").map(str::to_string))
+    rocm_target_of(&target_flags("hip")?).map(str::to_string)
+}
+
+/// The `--iree-rocm-target` value carried by already-built hip target flags.
+fn rocm_target_of(flags: &[String]) -> Result<&str, String> {
+    flags
+        .iter()
+        .find_map(|flag| flag.strip_prefix("--iree-rocm-target="))
         .ok_or_else(|| "hip target flags carry no --iree-rocm-target".to_string())
+}
+
+/// The tuning spec flag for the target the hip `flags` compile for, so the
+/// spec variant always follows the same `--iree-rocm-target` the compile uses
+/// (gfx11 gets the prefill projection match, other targets the base spec).
+fn hip_tuning_spec_flag(flags: &[String], cache: &Path) -> Result<String, String> {
+    crate::tuning::rocm_tuning_spec_flag_in(cache, rocm_target_of(flags)?)
 }
 
 fn compiled_graph_paths<S: AsRef<str>>(
@@ -1705,9 +1717,12 @@ fn bundle_compile_flags(
     // K >= 4096) and, since issues #2921 and #2956, the grouped-query decode
     // score and context contractions. Gemma3n has its own emitters (some with
     // native qmv) and was not measured with it, so it stays on the compiler
-    // defaults.
+    // defaults. Issue #3763 adds the batched prefill projection match on
+    // gfx11 only (it names the RDNA3 WMMA intrinsic), so the spec is chosen
+    // from the same `--iree-rocm-target` the compile uses.
     if device == "hip" && matches!(cfg, RuntimeConfig::Dense(_)) {
-        flags.push(crate::tuning::rocm_tuning_spec_flag_in(cache)?);
+        let spec = hip_tuning_spec_flag(&flags, cache)?;
+        flags.push(spec);
     }
     Ok(flags)
 }
