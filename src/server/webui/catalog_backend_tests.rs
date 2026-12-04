@@ -94,12 +94,12 @@ fn runnable_on_backend_follows_the_resolved_backend() {
     let qwen3 = family_for_registry_id("qwen3").expect("registry has a qwen3 family");
     let kind = gpu_backend_kind();
     assert_eq!(
-        runnable_on_backend(&qwen3),
+        runnable_on_backend(&qwen3, kind),
         kind != GpuBackendKind::None,
         "qwen3 runnability on {kind:?}"
     );
     assert_eq!(
-        runnable_on_backend(&qwen3),
+        runnable_on_backend(&qwen3, kind),
         matches!(
             backend_status_for(kind, &qwen3.backends),
             Supported | Partial

@@ -437,12 +437,12 @@ worker, so each count takes a worker slot as `/v1/responses/input_tokens` does.
 
 | Condition | Status | Error |
 |-----------|--------|-------|
-| Input longer than one context window (multi-pass summarization is not implemented) | 400 | `type: exceed_context_size_error`, `code: context_length_exceeded` |
+| Input longer than one context window (this route summarizes in one pass; automatic compaction folds such a history, see [Automatic compaction](#automatic-compaction)) | 400 | `type: exceed_context_size_error`, `code: context_length_exceeded` |
 | Summary prompt plus `max_output_tokens` exceeds the window | 400 | same |
 | Summarized context is not shorter than the input | 400 | same |
 | Compacted output exceeds the request body limit on replay | 400 | `invalid_request_error`; reduce retained media or `keep_tokens` |
 | No safe split before the latest turn | 400 | `invalid_request_error` |
-| Summary empty or stopped at `max_output_tokens` | 502 | `server_error` |
+| Summary empty or stopped at `max_output_tokens` (this route does not retry) | 502 | `server_error` |
 
 The error type matches the server's existing context-overflow error; the code
 is OpenAI's, so either kind of client recognizes it.
@@ -482,12 +482,35 @@ Before generation the server counts the rendered input on the
 `/v1/responses/input_tokens` path. The input is the full history: chained
 `previous_response_id` or `conversation` items plus `input`, with any capsule
 already expanded. When the count reaches `compact_threshold`, or leaves no room
-for output in the context window, the history is compacted exactly as
-`POST /v1/responses/compact` does (same selection, default `keep_tokens` and
-failures), and generation runs on the compacted context. The summary budget is
-1/16 of the context window, between 128 and 1024 tokens. Unused
+for output in the context window, the history is compacted as
+`POST /v1/responses/compact` does (same selection and default `keep_tokens`;
+the summary budget and the multi-pass folding below differ), and generation
+runs on the compacted context. The summary budget is 1/8 of the context
+window, between 256 and 1024 tokens. A summary that reaches it is generated
+once more with twice the budget, at most 1/4 of the window (512 and 1024
+tokens at a 4096-token window, 1024 and 2048 at 8192 and above), and
+fails with 502 `server_error` only if the retry reaches its budget too. Unused
 `max_output_tokens` does not count toward the threshold. Compaction never runs
 during generation.
+
+Unlike `POST /v1/responses/compact`, automatic compaction also takes a history
+longer than the context window. When the summarized prefix does not fit one
+summary pass (its prompt plus the retry budget above the window, so a retry
+never overflows it), it is folded in at most 8 passes. This also applies to a
+history under the window whose prefix leaves no room for that budget. Each
+pass summarizes the system and developer messages, the previous pass's
+handoff, and the longest run of whole turns at
+the front of what is left that fits one pass, split at the same safe points
+as the selection above, so a `function_call` never leaves its
+`function_call_output`. The last handoff becomes the summary. Every pass must
+come out shorter than what it read, and the compacted context must leave room
+for output; otherwise the request fails with `context_length_exceeded`, as it
+does when a single turn is too long for one pass, when the newest turn alone
+fills the window, or when 8 passes are not enough. A history above nine
+context windows is refused before any pass runs, since 8 passes cannot fold it.
+Each pass is one more
+summary generation (two when it retries) before the answer starts; a
+streamed request receives no bytes until every pass has finished.
 
 The response `output` then starts with the `compaction` item, followed by the
 generated items. `usage` counts the final generation only, not the summary
@@ -532,8 +555,8 @@ they carry the counts, not live progress. No compaction means no events.
 `POST /v1/responses/compact` (see the table above) before any output is
 generated, for streaming requests too, since the stream has not opened yet:
 for example 400 `exceed_context_size_error` with code
-`context_length_exceeded` for a history over one window or a summary that does
-not shorten it. Nothing is generated from a context that would overflow. When
+`context_length_exceeded` for a newest turn that alone fills the window or a
+summary that does not shorten the history. Nothing is generated from a context that would overflow. When
 the history has no safe split (a single turn, or one unfinished tool group),
 the request proceeds uncompacted if the input still leaves room for output, as
 upstream mlx-vlm does, and fails with `context_length_exceeded` otherwise. A
@@ -542,8 +565,7 @@ other than `compaction`, or a `compact_threshold` that is not an integer from
 1 to 100000000) returns 400 `invalid_request_error`.
 
 Not implemented: automatic compaction on `/v1/chat/completions` and
-`/v1/messages`, the Codex `compaction_trigger` input item, and multi-pass
-summarization of a history longer than one window.
+`/v1/messages`, and the Codex `compaction_trigger` input item.
 
 ## Tool choice enforcement
 

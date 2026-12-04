@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Qwen3.8-Flash-Next (`qwen4_exp`) vision-language model: the Qwen3-VL
-//! vision tower without deepstack features in front of the Qwen4-Exp text
-//! backbone, with Qwen-VL prompt expansion and MRoPE positions.
+//! Qwen3.8-Flash-Next (`qwen4_exp`) and Qwen4-35B-A3B (`qwen4_moe`)
+//! vision-language model: the Qwen3-VL vision tower without deepstack
+//! features in front of the Qwen4-Exp text backbone, with Qwen-VL prompt
+//! expansion and MRoPE positions. A checkpoint without a vision tower loads
+//! the same wrapper text-only.
 
 use super::{encoders, merge, processors};
 use crate::LanguageModel;
@@ -26,7 +28,11 @@ use mlxcel_core::{MlxArray, UniquePtr};
 
 pub struct Qwen4ExpVLModel {
     pub text_model: Qwen4ExpModel,
-    pub vision_encoder: encoders::qwen3_vl::Qwen3VLVisionEncoder,
+    /// `None` for a checkpoint with no vision tower (a `qwen4_moe` text-only
+    /// conversion, issue #3767).
+    pub vision_encoder: Option<encoders::qwen3_vl::Qwen3VLVisionEncoder>,
+    /// Model directory of a text-only load, used in the media rejection error.
+    pub text_only_path: Option<String>,
     pub processor: processors::qwen2_vl::Qwen2VLProcessor,
     pub image_token_id: i32,
     pub video_token_id: i32,
@@ -49,6 +55,8 @@ impl Qwen4ExpVLModel {
             mlxcel_core::astype(pixel_values, mlxcel_core::array_dtype(&inputs_embeds));
         let vision_output = self
             .vision_encoder
+            .as_ref()
+            .expect(crate::multimodal::qwen_vl::NO_VISION_TOWER_GUARD)
             .forward_with_grid(&pixel_values, grid_thw);
         let merged = merge::merge_llava_any(
             &[self.image_token_id, self.video_token_id],

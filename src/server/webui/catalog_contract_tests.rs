@@ -26,7 +26,7 @@ fn thousand_entry_inventory_paginates_without_duplicates() {
             RouterModelSource::ModelsDir,
         ));
     }
-    let cache = CatalogProjectionCache::new();
+    let cache = test_cache();
     let mut cursor = None;
     let mut seen = std::collections::BTreeSet::new();
     loop {
@@ -202,7 +202,7 @@ fn catalog_cache_projects_fresh_lifecycle_without_metadata_rescan() {
     let root = temp_dir("fresh-lifecycle");
     let path = write_model(&root, "alpha", "qwen3");
     let id = stable_model_identity("models_dir", 1, "test-root", "alpha").0;
-    let cache = CatalogProjectionCache::new();
+    let cache = test_cache();
     let first = get_catalog_entry_with_cache(
         &cache,
         vec![model_with_lifecycle(
@@ -312,7 +312,7 @@ fn cached_single_model_catalog_accessor_projects_fresh_app_state_provider() {
         batch_metrics,
     );
     state.media_support.image = true;
-    let cache = CatalogProjectionCache::new();
+    let cache = test_cache();
 
     let entry = single_model_entry_from_state_with_cache(&cache, &state);
     assert_eq!(entry.identity.inference_id, "served-alias");
