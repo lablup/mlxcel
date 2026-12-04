@@ -194,6 +194,17 @@ pub struct BatchObservability {
     /// grant disabled (or one where no prefill was ever contended) rather than
     /// the shipped policy.
     pub prefill_grants_processed: AtomicU64,
+    /// Budgeted steps executed (issue #3670, `--max-num-batched-tokens`). One
+    /// increment per tick the token-budget planner ran; zero unless the budget
+    /// is set, which makes it the dispatch proof for the budget.
+    pub budgeted_steps_processed: AtomicU64,
+    /// Prompt tokens the planned prefill pieces of those steps ran: a piece
+    /// shortened to free KV blocks or an admission that was deferred counts
+    /// what it forwarded, not what was planned.
+    pub budgeted_prefill_tokens: AtomicU64,
+    /// Budgeted steps that ran decode rows and at least one prefill piece in
+    /// the same tick (a planned piece that did not run does not count).
+    pub budgeted_mixed_steps: AtomicU64,
     /// Number of decode steps served by the lookahead async_eval pipeline
     /// (issue #632). One increment per steady pipelined tick where the batch
     /// committed a token from a prebuilt (async-scheduled) forward instead of
@@ -213,6 +224,14 @@ pub struct BatchObservability {
     pub decode_graph_captures: AtomicU64,
     pub decode_graphs: AtomicU64,
     pub decode_graph_bytes: AtomicU64,
+    pub decode_graph_pipelined_replays: AtomicU64,
+    /// Admissions joined to the pipelined decode loop (issue #3669): a
+    /// decode tick committed the kept lookahead's step to the old rows and
+    /// primed the next step over the joined batch.
+    pub decode_lookahead_admission_joins: AtomicU64,
+    /// Admissions that tore a stored lookahead down (issue #3669): every
+    /// admission off CUDA, or with `MLXCEL_PIPELINE_ADMISSION_JOIN=0`.
+    pub decode_lookahead_admission_teardowns: AtomicU64,
 
     // -- llama-server b10621 metric families (issue #1440) --
     /// Prompt tokens actually forwarded through prefill, excluding tokens
@@ -427,12 +446,18 @@ impl BatchObservability {
             decode_steps_processed: AtomicU64::new(0),
             mixed_steps_processed: AtomicU64::new(0),
             prefill_grants_processed: AtomicU64::new(0),
+            budgeted_steps_processed: AtomicU64::new(0),
+            budgeted_prefill_tokens: AtomicU64::new(0),
+            budgeted_mixed_steps: AtomicU64::new(0),
             decode_lookahead_steps: AtomicU64::new(0),
             decode_padded_steps: AtomicU64::new(0),
             decode_graph_replays: AtomicU64::new(0),
             decode_graph_captures: AtomicU64::new(0),
             decode_graphs: AtomicU64::new(0),
             decode_graph_bytes: AtomicU64::new(0),
+            decode_graph_pipelined_replays: AtomicU64::new(0),
+            decode_lookahead_admission_joins: AtomicU64::new(0),
+            decode_lookahead_admission_teardowns: AtomicU64::new(0),
             llama_prompt_tokens_processed: AtomicU64::new(0),
             llama_prompt_tokens_cached: AtomicU64::new(0),
             llama_prompt_us_total: AtomicU64::new(0),
@@ -564,6 +589,19 @@ impl BatchObservability {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record one budgeted step (issue #3670): the `prefill_tokens` its
+    /// prefill pieces ran, and whether it ran decode rows and prefill in the
+    /// same tick.
+    pub fn record_budgeted_step(&self, prefill_tokens: usize, mixed: bool) {
+        self.budgeted_steps_processed
+            .fetch_add(1, Ordering::Relaxed);
+        self.budgeted_prefill_tokens
+            .fetch_add(prefill_tokens as u64, Ordering::Relaxed);
+        if mixed {
+            self.budgeted_mixed_steps.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Record that one decode step was executed for a batch of the given size.
     pub fn record_decode_step(&self, batch_size: usize) {
         self.decode_steps_processed.fetch_add(1, Ordering::Relaxed);
@@ -586,6 +624,18 @@ impl BatchObservability {
         self.decode_lookahead_steps.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record one admission joined to the pipelined decode loop (#3669).
+    pub fn record_admission_join(&self) {
+        self.decode_lookahead_admission_joins
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one admission that tore a stored lookahead down (#3669).
+    pub fn record_admission_teardown(&self) {
+        self.decode_lookahead_admission_teardowns
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Record one decode forward that ran with pad rows (issue #3667).
     pub fn record_padded_step(&self) {
         self.decode_padded_steps.fetch_add(1, Ordering::Relaxed);
@@ -599,6 +649,13 @@ impl BatchObservability {
             .store(captures, Ordering::Relaxed);
         self.decode_graphs.store(graphs, Ordering::Relaxed);
         self.decode_graph_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Publish how many of the replayed decode steps were launched before
+    /// the previous step's tokens were read (issue #3669).
+    pub fn record_decode_graph_pipelined_replays(&self, replays: u64) {
+        self.decode_graph_pipelined_replays
+            .store(replays, Ordering::Relaxed);
     }
 
     /// Record that a sequence has completed generation.
@@ -884,12 +941,24 @@ impl BatchObservability {
             decode_steps_processed: self.decode_steps_processed.load(Ordering::Relaxed),
             mixed_steps_processed: self.mixed_steps_processed.load(Ordering::Relaxed),
             prefill_grants_processed: self.prefill_grants_processed.load(Ordering::Relaxed),
+            budgeted_steps_processed: self.budgeted_steps_processed.load(Ordering::Relaxed),
+            budgeted_prefill_tokens: self.budgeted_prefill_tokens.load(Ordering::Relaxed),
+            budgeted_mixed_steps: self.budgeted_mixed_steps.load(Ordering::Relaxed),
             decode_lookahead_steps: self.decode_lookahead_steps.load(Ordering::Relaxed),
             decode_padded_steps: self.decode_padded_steps.load(Ordering::Relaxed),
             decode_graph_replays: self.decode_graph_replays.load(Ordering::Relaxed),
             decode_graph_captures: self.decode_graph_captures.load(Ordering::Relaxed),
             decode_graphs: self.decode_graphs.load(Ordering::Relaxed),
             decode_graph_bytes: self.decode_graph_bytes.load(Ordering::Relaxed),
+            decode_graph_pipelined_replays: self
+                .decode_graph_pipelined_replays
+                .load(Ordering::Relaxed),
+            decode_lookahead_admission_joins: self
+                .decode_lookahead_admission_joins
+                .load(Ordering::Relaxed),
+            decode_lookahead_admission_teardowns: self
+                .decode_lookahead_admission_teardowns
+                .load(Ordering::Relaxed),
             current_batch_size: self.current_batch_size.load(Ordering::Relaxed),
             current_queue_depth: self.current_queue_depth.load(Ordering::Relaxed),
             cache_pool_active: self.cache_pool_active.load(Ordering::Relaxed),
@@ -1029,6 +1098,13 @@ pub struct ObservabilitySnapshot {
     /// when `--prefill-grant-interval 0` disables the policy, or when no
     /// chunked prefill ever competed with a live decode batch.
     pub prefill_grants_processed: u64,
+    /// Budgeted steps (issue #3670); zero unless `--max-num-batched-tokens`
+    /// is set.
+    pub budgeted_steps_processed: u64,
+    /// Prompt tokens the budgeted steps' prefill pieces ran (issue #3670).
+    pub budgeted_prefill_tokens: u64,
+    /// Budgeted steps that decoded and prefilled in the same tick (#3670).
+    pub budgeted_mixed_steps: u64,
     /// Decode steps served by the lookahead async_eval pipeline (issue #632).
     pub decode_lookahead_steps: u64,
     /// Decode forwards padded to a bucket size (issue #3667).
@@ -1037,6 +1113,11 @@ pub struct ObservabilitySnapshot {
     pub decode_graph_captures: u64,
     pub decode_graphs: u64,
     pub decode_graph_bytes: u64,
+    pub decode_graph_pipelined_replays: u64,
+    /// Admissions joined to the pipelined decode loop (issue #3669).
+    pub decode_lookahead_admission_joins: u64,
+    /// Admissions that tore a stored lookahead down (issue #3669).
+    pub decode_lookahead_admission_teardowns: u64,
     pub current_batch_size: usize,
     pub current_queue_depth: usize,
     pub cache_pool_active: usize,

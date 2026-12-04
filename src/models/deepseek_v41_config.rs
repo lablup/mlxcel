@@ -88,6 +88,13 @@ pub struct ModelArgs {
     pub engram_compressed_vocab_size: usize,
     pub tie_word_embeddings: bool,
     pub image_token_id: usize,
+    /// Layers whose HyperConnection-mean input the bundled DSpark drafter taps
+    /// (`dspark_target_layer_ids`, issue #3262). Empty on a checkpoint with no
+    /// bundled head.
+    pub dspark_target_layer_ids: Vec<usize>,
+    /// Number of bundled DSpark stages (`num_nextn_predict_layers`), for
+    /// information; the drafter parses its own config.
+    pub num_nextn_predict_layers: usize,
     /// Vision tower dimensions, flattened from a nested `vision_config` the
     /// way the reference `from_dict` does. Defaults describe the published
     /// DeepSeek-V4.1 tower and are inert on a text-only checkpoint.
@@ -155,6 +162,8 @@ impl Default for ModelArgs {
             engram_compressed_vocab_size: 99_092,
             tie_word_embeddings: false,
             image_token_id: 129_264,
+            dspark_target_layer_ids: Vec::new(),
+            num_nextn_predict_layers: 0,
             vision_num_layers: 32,
             vision_hidden_size: 1024,
             vision_num_heads: 16,
@@ -435,6 +444,14 @@ impl ModelArgs {
                 return Err(format!(
                     "engram_pad_token_id {} is outside the compressed vocabulary {}",
                     self.engram_pad_token_id, self.engram_compressed_vocab_size
+                ));
+            }
+        }
+        for &layer in &self.dspark_target_layer_ids {
+            if layer >= self.num_hidden_layers {
+                return Err(format!(
+                    "dspark_target_layer_ids entry {layer} is out of range for {} layers",
+                    self.num_hidden_layers
                 ));
             }
         }

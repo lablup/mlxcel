@@ -972,6 +972,11 @@ pub struct ServerConfig {
     /// the scheduler resolve `MLXCEL_PREFILL_GRANT_INTERVAL` or the shipped
     /// default; `Some(0)` disables the grant (pre-#1011 unbounded wait).
     pub prefill_grant_interval: Option<usize>,
+    /// #3670 per-step token budget (`--max-num-batched-tokens`,
+    /// `MLXCEL_MAX_NUM_BATCHED_TOKENS`). `Some(n)` replaces the tick
+    /// alternation with the budgeted step planner; `None` (the default on
+    /// every backend) keeps it.
+    pub max_num_batched_tokens: Option<usize>,
     /// Whether preemptive eviction is enabled. When true and the batch is
     /// full, a high-priority incoming request may evict a lower-priority
     /// or longer-running active sequence.
@@ -1336,6 +1341,7 @@ impl Default for ServerConfig {
             prefill_chunk_size_contended: prefill_chunk_policy.contended,
             // #1011: unset -> scheduler resolves the env override / default.
             prefill_grant_interval: None,
+            max_num_batched_tokens: None,
             enable_preemption: false,
             preemption_policy: PreemptionPolicy::default(),
             no_batch: false,

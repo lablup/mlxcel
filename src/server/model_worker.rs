@@ -65,6 +65,9 @@ pub(crate) struct WorkerSchedulerConfig {
     /// `MLXCEL_PREFILL_GRANT_INTERVAL` override or the shipped default;
     /// `Some(0)` disables the grant (pre-#1011 unbounded parked wait).
     pub prefill_grant_interval: Option<usize>,
+    /// #3670: `--max-num-batched-tokens`, the per-step token budget. `None`
+    /// keeps the tick alternation.
+    pub max_num_batched_tokens: Option<usize>,
     pub enable_preemption: bool,
     pub preemption_policy: crate::server::config::PreemptionPolicy,
     /// Maximum number of requests to batch together for prefill (default: 1).
@@ -981,6 +984,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                 // bound a parked chunked prefill's wait behind a live decode batch
                 // with --prefill-grant-interval (#1011).
                 .with_prefill_grant_interval(sched_config.prefill_grant_interval)
+                // plan each tick against --max-num-batched-tokens (#3670).
+                .with_max_num_batched_tokens(sched_config.max_num_batched_tokens)
                 .with_token_bias(token_bias)
                 .with_xtc_newline_token_ids(xtc_newline_token_ids)
                 .with_reasoning_budget(sched_config.reasoning_budget, thinking_ids)
@@ -1040,6 +1045,8 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                         ),
                     ),
                 );
+                // #3670: say once when a configured token budget cannot apply.
+                scheduler.warn_budget_inactive_once();
 
                 // The request that woke this worker from idle sleep is prefilled by
                 // the scheduler it just rebuilt, not answered separately (#1440):
@@ -1073,7 +1080,12 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                             scheduler.serve();
                         }
                     }
-                    ServingMode::Hybrid | ServingMode::Router => scheduler.serve(),
+                    ServingMode::Hybrid | ServingMode::Router => {
+                        // Detokenization and streaming off the scheduler
+                        // thread (#3669, CUDA only).
+                        scheduler.enable_output_thread();
+                        scheduler.serve();
+                    }
                 }
 
                 // The loop ends here unless the idle window expired. A serving

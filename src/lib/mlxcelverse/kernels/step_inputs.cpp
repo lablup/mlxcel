@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "step_inputs.h"
+#include "step_graph.h"
 
 #include <mlx/primitives.h>
 #include <mlx/utils.h>
@@ -140,6 +141,16 @@ class State {
   uint64_t flushed_gen_{0};
   uint64_t layout_hash_{0};
   bool pinned_{false};
+  // Issue #3669: regions whose bytes come from a device array instead of
+  // the staging slot, per slot. The upload copies each one device to device
+  // after the slot's host bytes, before the slot's event, and the source is
+  // held until the slot comes around again (its event has then completed).
+  struct Feed {
+    mx::array src;
+    size_t offset;
+    size_t bytes;
+  };
+  std::vector<Feed> feeds_[2];
   Stats stats_;
 
   // The copy an upload performs: commit, one copy per used extent from
@@ -181,6 +192,32 @@ void State::upload(
   };
   copy(head_start, head_end);
   copy(tail_start, tail_end);
+  // Device-fed regions overwrite what the host copy just put there. The
+  // commit above put the kernels that write each source on the stream first.
+  // A feed is copied by every upload whose host copy covers it, not only by
+  // the first: a `flush` after an early upload re-copies the whole head from
+  // the staging slot, whose bytes for a fed region were never written, so a
+  // feed issued once would be overwritten by garbage.
+  for (auto& feed : feeds_[slot_]) {
+    if (feed.offset < head_start || feed.offset >= head_end) {
+      continue;
+    }
+    const auto src = mlxcel::step_graph::array_address(feed.src);
+    if (src == 0) {
+      throw std::runtime_error(
+          "[step_inputs] a device-fed input lost its source buffer");
+    }
+    check(
+        cudaMemcpyAsync(
+            dst + feed.offset,
+            reinterpret_cast<const void*>(src),
+            feed.bytes,
+            cudaMemcpyDefault,
+            encoder.stream()),
+        "device feed (cudaMemcpyAsync)");
+    stats_.upload_copies++;
+    stats_.upload_bytes += feed.bytes;
+  }
   check(
       cudaEventRecord(slot_event_[slot_], encoder.stream()),
       "upload (cudaEventRecord)");
@@ -349,6 +386,8 @@ void begin_step(State& st) {
     }
     st.slot_pending_[st.slot_] = false;
   }
+  // The copies that read these sources were queued before the slot's event.
+  st.feeds_[st.slot_].clear();
   st.head_ = 0;
   st.tail_ = st.capacity_;
   st.layout_hash_ = 0;
@@ -357,14 +396,17 @@ void begin_step(State& st) {
   st.stats_.steps++;
 }
 
-std::optional<mx::array> stage(
+namespace {
+
+std::optional<mx::array> stage_at(
     const std::shared_ptr<State>& state,
     const void* data,
     size_t bytes,
     size_t reserve_bytes,
     bool tail,
     mx::Dtype dtype,
-    const mx::Shape& shape) {
+    const mx::Shape& shape,
+    size_t* offset_out) {
   State& st = *state;
   // Every dimension is checked before it is multiplied, so a negative
   // dimension cannot wrap the product back to `bytes`.
@@ -418,8 +460,13 @@ std::optional<mx::array> stage(
     offset = st.head_;
     st.head_ += need;
   }
-  std::memcpy(
-      static_cast<uint8_t*>(st.staging_[st.slot_]) + offset, data, bytes);
+  if (data) {
+    std::memcpy(
+        static_cast<uint8_t*>(st.staging_[st.slot_]) + offset, data, bytes);
+  }
+  if (offset_out) {
+    *offset_out = offset;
+  }
   st.views_created_++;
   st.stats_.staged_arrays++;
   {
@@ -447,6 +494,53 @@ std::optional<mx::array> stage(
       dtype,
       std::make_shared<View>(stream, state, st.epoch_, offset, shape),
       {*st.upload_node_});
+}
+
+} // namespace
+
+std::optional<mx::array> stage(
+    const std::shared_ptr<State>& state,
+    const void* data,
+    size_t bytes,
+    size_t reserve_bytes,
+    bool tail,
+    mx::Dtype dtype,
+    const mx::Shape& shape) {
+  return stage_at(
+      state, data, bytes, reserve_bytes, tail, dtype, shape, nullptr);
+}
+
+std::optional<mx::array> stage_from_device(
+    const std::shared_ptr<State>& state,
+    const mx::array& src,
+    mx::Dtype dtype,
+    const mx::Shape& shape) {
+  size_t elems = 1;
+  for (auto d : shape) {
+    if (d < 0) {
+      throw std::invalid_argument("[step_inputs] negative dimension");
+    }
+    elems *= static_cast<size_t>(d);
+    if (elems > state->capacity_) {
+      return std::nullopt;
+    }
+  }
+  const size_t bytes = elems * mx::size_of(dtype);
+  // The source's leading `bytes` are copied as they are: same item size, one
+  // contiguous run, and a buffer that exists now (an evaluated or scheduled
+  // array; an unscheduled one has none yet).
+  if (bytes == 0 || src.itemsize() != mx::size_of(dtype) ||
+      src.size() < elems || !src.flags().row_contiguous ||
+      mlxcel::step_graph::array_address(src) == 0) {
+    return std::nullopt;
+  }
+  size_t offset = 0;
+  auto view = stage_at(
+      state, nullptr, bytes, 0, false, dtype, shape, &offset);
+  if (view) {
+    state->feeds_[state->slot_].push_back({src, offset, bytes});
+  }
+  return view;
 }
 
 void flush(State& st) {
@@ -507,6 +601,14 @@ std::optional<mx::array> stage(
     size_t,
     size_t,
     bool,
+    mx::Dtype,
+    const mx::Shape&) {
+  return std::nullopt;
+}
+
+std::optional<mx::array> stage_from_device(
+    const std::shared_ptr<State>&,
+    const mx::array&,
     mx::Dtype,
     const mx::Shape&) {
   return std::nullopt;

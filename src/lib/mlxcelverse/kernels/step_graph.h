@@ -119,6 +119,22 @@ std::string mismatch(const Graph& graph, const Walk& walked);
 // Launch the graph on MLX's stream, behind anything already encoded.
 void launch(Graph& graph);
 
+// Issue #3669: launch the graph and queue, behind it on the same stream, a
+// copy of output 0 into one of the graph's two pinned readback slots, then
+// an event. Returns without waiting. `wait_read` waits on that event only, so
+// the host can build and launch the next step before reading this one. A
+// third launch of the same graph reuses the slot of the first: its read is
+// refused (`wait_read` throws) instead of returning the later tokens.
+struct AsyncRead {
+  int slot{0};
+  uint64_t seq{0};
+};
+AsyncRead launch_async(Graph& graph);
+
+// Wait for the copy `read` names and move its first `bytes` (at most the
+// output's size) to `dst`.
+void wait_read(Graph& graph, const AsyncRead& read, void* dst, size_t bytes);
+
 // Copy output `index` of the last launch to `dst` (`bytes` must be the
 // output's size) and wait for it: one `cudaMemcpyAsync` and one stream
 // synchronize.
@@ -126,7 +142,11 @@ void read_output(Graph& graph, size_t index, void* dst, size_t bytes);
 
 // Give the lazy arrays of `walked`, a step whose signature equals the
 // graph's, the buffers the captured step's nodes own, and mark them
-// evaluated. Call after `read_output`, when the launch has completed.
+// evaluated. Call after `read_output`, when the launch has completed, or
+// right after `launch_async` (issue #3669): the arrays are then marked
+// available before their kernels ran, which is sound only for consumers on
+// the same stream. They must not be read on the host through MLX; the step's
+// tokens come from `wait_read`.
 void adopt(Graph& graph, Walk& walked);
 
 struct Info {

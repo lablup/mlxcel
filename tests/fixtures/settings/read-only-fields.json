@@ -269,6 +269,10 @@
       "sub_fields": []
     },
     {
+      "name": "max_num_batched_tokens",
+      "sub_fields": []
+    },
+    {
       "name": "enable_preemption",
       "sub_fields": []
     },
