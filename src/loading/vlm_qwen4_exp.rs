@@ -167,8 +167,17 @@ pub(crate) fn load_qwen4_exp_vlm(model_path: &Path) -> Result<LoadedModel> {
     use vision::encoders::qwen3_vl::Qwen3VLVisionConfig;
 
     let (_config_str, full_config) = read_sanitized_vlm_config(model_path)?;
-    let mut text_config = models::qwen4_exp::text_config_from_full(&full_config)
+    // Vendor block FP8 (issue #3768) is decided from config.json before
+    // anything reads the tensors: the text config needs the mxfp8 block, and
+    // expert streaming must not read E4M3 bytes as packed experts. The vision
+    // config keeps the original JSON, since the tower ships dense.
+    let fp8 =
+        models::qwen4_exp::fp8::detect(&full_config).map_err(|error| anyhow::anyhow!(error))?;
+    let text_source = models::qwen4_exp::fp8::text_config_source(&full_config, fp8)
         .map_err(|error| anyhow::anyhow!(error))?;
+    let mut text_config = models::qwen4_exp::text_config_from_full(&text_source)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    drop(text_source);
     text_config.model_dir = Some(model_path.to_path_buf());
     reject_deepstack(&full_config)?;
 
@@ -189,6 +198,12 @@ pub(crate) fn load_qwen4_exp_vlm(model_path: &Path) -> Result<LoadedModel> {
              checking the checkpoint layout"
         );
     }
+    let skip_ngram_weight_scale = models::qwen4_exp::fp8::skip_ngram_scale_override(
+        std::env::var(models::qwen4_exp::fp8::SKIP_NGRAM_SCALE_ENV)
+            .ok()
+            .as_deref(),
+    )
+    .map_err(|error| anyhow::anyhow!(error))?;
     let weights = load_vlm_weights_common(model_path, None)?;
     let models::qwen4_exp::SanitizedWeights {
         text,
@@ -204,6 +219,8 @@ pub(crate) fn load_qwen4_exp_vlm(model_path: &Path) -> Result<LoadedModel> {
                 .get("optiq_vision")
                 .is_some_and(Value::is_object),
             norm_storage_override: forced_norm_storage,
+            fp8_block: fp8.map(|detected| detected.block_rows),
+            skip_ngram_weight_scale,
         },
     )
     .map_err(|error| anyhow::anyhow!(error))?;

@@ -262,7 +262,8 @@ fn sanitize_splits_the_fused_gate_up_with_its_sidecars_and_keeps_the_router_dens
         tensor(&[hidden], 700.0),
     );
 
-    Qwen4ExpMtpDraftModel::sanitize_weights(&mut weights, experts as usize).expect("sanitize");
+    Qwen4ExpMtpDraftModel::sanitize_weights(&mut weights, experts as usize, None)
+        .expect("sanitize");
 
     let mut keys: Vec<&String> = weights.keys().collect();
     keys.sort();
@@ -327,7 +328,7 @@ fn sanitize_leaves_an_already_split_layout_untouched() {
         weights.insert(name.into(), tensor(&[2, 2], 0.0));
     }
     let before: Vec<String> = weights.keys().cloned().collect();
-    Qwen4ExpMtpDraftModel::sanitize_weights(&mut weights, 2).expect("sanitize");
+    Qwen4ExpMtpDraftModel::sanitize_weights(&mut weights, 2, None).expect("sanitize");
     let mut after: Vec<String> = weights.keys().cloned().collect();
     let mut before = before;
     before.sort();

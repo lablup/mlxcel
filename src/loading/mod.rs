@@ -153,7 +153,8 @@ fn parse_eos_token_ids(config: &serde_json::Value) -> Vec<i32> {
 /// [`parse_eos_token_ids`] skips them. The error names the offending value.
 ///
 /// Used by: `models::limite_config::ModelArgs::validate`,
-/// `models::xing4_0::Xing40Config` deserialization.
+/// `models::xing4_0::Xing40Config` deserialization,
+/// `models::glm::ModelArgs::eos_token_ids`.
 pub(crate) fn checked_eos_token_ids(value: Option<&serde_json::Value>) -> Result<Vec<i32>, String> {
     let items: &[serde_json::Value] = match value {
         Some(serde_json::Value::Array(items)) => items,

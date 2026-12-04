@@ -1327,6 +1327,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::InternLM2 => "internlm2",
         ModelType::InternLM3 => "internlm3",
         ModelType::Baichuan => "baichuan",
+        ModelType::Glm => "glm",
         ModelType::Glm4 => "glm4",
         ModelType::Glm4Moe => "glm4_moe",
         ModelType::Glm4MoeLite => "glm4_moe_lite",
@@ -2741,6 +2742,46 @@ mod tests {
             est.total_bytes,
             est.weights_bytes + est.kv_cache_bytes + est.runtime_headroom_bytes,
         );
+    }
+
+    /// Issue #3768: a vendor block-FP8 `qwen4_moe` checkpoint is counted at
+    /// its shard bytes (about one byte per parameter, the size it keeps once
+    /// requantized to mxfp8), never at a bf16 analytical figure, and even a
+    /// forced expert stream does not shrink it to an arena: FP8 experts never
+    /// stream. The mxfp8 scale planes (one byte per 32 values, about 3%) are
+    /// left to the runtime headroom rather than added.
+    #[test]
+    fn a_block_fp8_qwen4_checkpoint_is_counted_at_its_shard_bytes() {
+        let _env = crate::test_support::env_lock::env_lock();
+        let _stream = EnvRestore::set("MLXCEL_EXPERT_STREAM", "1");
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = serde_json::json!({
+            "model_type": "qwen4_moe",
+            "quantization_config": {
+                "quant_method": "fp8",
+                "weight_block_size": [128, 128],
+            },
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "hidden_size": 2048,
+                "num_hidden_layers": 40,
+                "num_experts": 256,
+                "vocab_size": 248320,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+            },
+        });
+        std::fs::write(
+            tmp.path().join("config.json"),
+            serde_json::to_string(&cfg).unwrap(),
+        )
+        .unwrap();
+        // The released FP8 build's index total.
+        write_safetensors_index(tmp.path(), 60_200_000_000);
+
+        let (bytes, source) = resolve_weight_bytes(tmp.path());
+        assert_eq!(source, WeightsSource::ExactSafetensors);
+        assert_eq!(bytes, 60_200_000_000);
     }
 
     #[test]

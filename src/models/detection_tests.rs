@@ -665,6 +665,31 @@ fn gptj_model_type_is_detected() {
 }
 
 #[test]
+fn glm_model_type_is_detected_apart_from_glm4() {
+    // `GlmForCausalLM` (GLM-4-9B `-hf`, GLM-Edge) says `glm`; it is not the
+    // `glm4` block with the two extra post-norms.
+    assert_eq!(
+        detect_config(
+            "glm",
+            json!({
+                "model_type": "glm",
+                "architectures": ["GlmForCausalLM"],
+                "num_attention_heads": 32,
+                "num_key_value_heads": 2
+            }),
+        ),
+        ModelType::Glm
+    );
+    assert_eq!(
+        detect_config(
+            "glm4-not-glm",
+            json!({ "model_type": "glm4", "architectures": ["Glm4ForCausalLM"] })
+        ),
+        ModelType::Glm4
+    );
+}
+
+#[test]
 fn granitemoe_model_type_is_detected_apart_from_granite_and_the_hybrid() {
     let detected = detect_config(
         "granitemoe",
