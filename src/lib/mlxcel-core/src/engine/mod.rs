@@ -348,7 +348,10 @@ impl<M: LanguageModel> Engine<M> {
         let unbiased = TokenBiasMap::default();
         let mut biases = row_biases(rows);
         biases.resize(rows.len() + pad_ids.len(), &unbiased);
-        let tokens = batched_fused_sample_tokens(&logits, params, &biases);
+        let tokens = {
+            let _key = decode_graphs::SampleKeyScope::enter(params);
+            batched_fused_sample_tokens(&logits, params, &biases)
+        };
         drop(biases);
         let bucket = rows.len() + pad_ids.len();
         let notes = scope.notes();

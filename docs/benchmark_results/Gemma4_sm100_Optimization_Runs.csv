@@ -456,3 +456,8 @@ s45-01,2026-12-05,45-same-sampler,server,SGLang greedy c=1 / c=8,release,n/a,512
 s45-02,2026-12-05,45-same-sampler,server,mlxcel greedy c=1 / c=8,test-fast,on,512x128 serving_compare --temperature 0,TPOT c=1,7.56,ms,c=8 433.3 tok/s TPOT 14.32; TTFT 124.1
 s45-03,2026-12-05,45-same-sampler,server,SGLang model sampler c=1 / c=8,release,n/a,512x128 T1.0 k64 p0.95 minp0,TPOT c=1,6.90,ms,c=8 883.7 tok/s TPOT 7.58; TTFT 68.7
 s45-04,2026-12-05,45-same-sampler,server,mlxcel model sampler c=1 / c=8,test-fast,on,512x128 T1.0 k64 p0.95 minp0,TPOT c=1,9.90,ms,c=8 311.9 tok/s TPOT 21.46; no decode graph when sampling
+s46-01,2026-12-05,46-sampled-graphs,server,model sampler c=1 / c=8,test-fast,on,512x128 T1.0 k64 p0.95 minp0,TPOT c=1,8.08,ms,c=8 285.6 tok/s TPOT 22.47; 389 replays 386 pipelined
+s46-02,2026-12-05,46-sampled-graphs,server,greedy c=1 / c=8,test-fast,on,512x128 --temperature 0,TPOT c=1,7.54,ms,c=8 433.7 tok/s TPOT 14.30
+s47-01,2026-12-05,47-topk-kernel,kernel,sampler per step c=1 chain / rejection / topk,test-fast,on,server nsys model sampler,GPU time,137,us,chain ~600 (sum 698); rejection 354; topk partial 67 + finish 70
+s47-02,2026-12-05,47-topk-kernel,server,model sampler c=1 / c=8,test-fast,on,512x128 T1.0 k64 p0.95 minp0,TPOT c=1,7.64,ms,c=8 429.2 tok/s TPOT 14.49; SGLang 6.90 / 883.7
+s47-03,2026-12-05,47-topk-kernel,server,verify mode sampled,test-fast,verify,4x128 sampled requests,replays,385,steps,no mismatch

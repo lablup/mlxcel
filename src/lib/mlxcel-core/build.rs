@@ -226,6 +226,7 @@ fn main() {
         // chain with a shrinking probability interval resolved by two pivots
         // per vocabulary sweep.
         .file("../mlxcelverse/kernels/sampling_rejection.cpp")
+        .file("../mlxcelverse/kernels/sampling_topk.cpp")
         // Fused residual-add + RMSNorm and fused q/k RoPE + KV-append-layout
         // decode kernel launchers (#905). Both are two/three-output custom
         // kernels: MLX arrays are immutable from the graph's perspective, so
@@ -551,6 +552,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/sampling_gumbel_hip.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/sampling_rejection.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/sampling_rejection.cpp");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/sampling_topk.h");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/sampling_topk.cpp");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/sampling_rejection_hip.h");
     // Fused residual-add RMSNorm and fused RoPE + KV-append kernel launchers (#905).
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm.h");

@@ -20,7 +20,7 @@
 //! and has MLX encode it, which on CUDA means rebuilding and updating the
 //! step's CUDA graphs on the host each token. Where the engine can answer a
 //! step by launching a captured graph ([`super::DecodeGraphs`]: CUDA, a
-//! greedy fused draw, every layer in the paged pool), the pipeline submits
+//! fused draw, every layer in the paged pool), the pipeline submits
 //! the step through [`super::Engine::submit_graph_padded`] instead:
 //!
 //! - **Submit.** Step n+1 is built in the replayable structure. A step that

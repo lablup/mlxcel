@@ -40,6 +40,8 @@
 
 #include <mlx/array.h>
 
+#include <optional>
+
 namespace mlxcel::turbo {
 
 // True when the Gumbel-max kernel can run on the active backend: a GPU default
@@ -84,5 +86,16 @@ int gumbel_num_splits(int batch, int vocab);
 mlx::core::array gumbel_max_sample(
     const mlx::core::array& logits,
     float temperature);
+
+// The key a sampler on this thread draws from instead of MLX's default key
+// sequence, while one is set: a `[2]` uint32 view of the decode step's
+// persistent input buffer, so a captured decode graph reads a fresh key at
+// the same address on every replay. Unset (the default), each sampler takes
+// `random::bits` / `random::categorical` from the default sequence as before.
+//
+// Used by: `gumbel_max_sample`, `rejection_sample` and the bridge's
+// `fused_sample` chain; set by `mlx_cxx::set_sample_key_override`.
+void set_sample_key_override(std::optional<mlx::core::array> key);
+const std::optional<mlx::core::array>& sample_key_override();
 
 } // namespace mlxcel::turbo

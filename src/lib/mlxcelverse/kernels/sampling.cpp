@@ -476,7 +476,7 @@ mlx::core::array gumbel_max_sample(
     // therefore advances the shared random state once, and
     // `mlx::core::random::seed(...)` reproduces the stream. Two u32 words are
     // the Philox key; the counter carries the (row, element) pair.
-    auto rng_key = mlx::core::random::bits(Shape{2}, 4);
+    auto rng_key = mlx::core::random::bits(Shape{2}, 4, sample_key_override());
     auto temp_arr =
         mlx::core::full(Shape{1}, temperature, mlx::core::float32);
 
@@ -521,6 +521,18 @@ mlx::core::array gumbel_max_sample(
     auto picked = mlx::core::take_along_axis(
         results[1], mlx::core::astype(best, mlx::core::int32), -1);
     return mlx::core::reshape(picked, Shape{batch});
+}
+
+namespace {
+thread_local std::optional<mlx::core::array> g_sample_key_override;
+} // namespace
+
+void set_sample_key_override(std::optional<mlx::core::array> key) {
+    g_sample_key_override = std::move(key);
+}
+
+const std::optional<mlx::core::array>& sample_key_override() {
+    return g_sample_key_override;
 }
 
 } // namespace mlxcel::turbo

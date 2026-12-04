@@ -27,7 +27,6 @@
 use mlxcel_core::cache::SequenceId;
 #[cfg(test)]
 use mlxcel_core::engine::DecodeGraphStats;
-use mlxcel_core::engine::decode_graphs::greedy_draw;
 
 use super::{BatchScheduler, step_rows};
 
@@ -71,12 +70,9 @@ impl BatchScheduler {
         if self.should_dispatch_speculative() {
             return Some("a speculative dispatch drives the tick");
         }
-        let Some(params) = self.batched_decode_fused_params(seq_ids) else {
+        let Some(_params) = self.batched_decode_fused_params(seq_ids) else {
             return Some("the rows do not share one fused draw");
         };
-        if !greedy_draw(&params) {
-            return Some("the draw is stochastic");
-        }
         let bucket = if self.decode_padding && seq_ids.len() >= 2 {
             step_rows::decode_bucket_for(seq_ids.len(), self.active_batch.max_size())
         } else {

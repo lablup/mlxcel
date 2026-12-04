@@ -910,6 +910,33 @@ SGLang pays 0.04 ms a token for sampling; mlxcel pays 2.3 ms at c=1 and 7 ms at 
 
 The server default now follows SGLang and vLLM: when `generation_config.json` names any of temperature, top_p, top_k or min_p, the ones it leaves out are off (top_p 1.0, top_k 0, min_p 0.0, temperature 1.0) instead of llama-server's values, and a passed flag (`--min-p` included, now tracked like the others) still wins. A checkpoint naming none of them keeps llama-server's defaults. For Gemma 4 the only change is min_p 0.05 to 0, so a request that names no sampler now samples exactly what SGLang samples. Test `model_sampler_fields_it_leaves_out_are_off_unless_a_flag_sets_them`; `--min-p` is recorded `by_design` in the b10621 manifest.
 
+## Step 46: sampled steps replay as decode graphs
+
+A sampled request took no decode graph: the samplers split a key off MLX's default key sequence every step, a new array at a new address, so the step's signature never repeated. nsys on four sampled 128-token requests (c=1, the model sampler) showed 2.3 ms of idle GPU between the sampler's last kernel and the next forward. Now a decode-graph step with a stochastic draw stages its key: the next word of a host splitmix64 stream (`next_sample_key`, reseeded by `random_seed`, so a seeded run repeats) goes into the step-input buffer like the token ids, and `sample_key_override` makes the Gumbel-max kernel, the rejection kernel and the stock chain's `categorical` read it instead of the default sequence. The greedy gates on `graph_step_params`, `submit_graph_padded` and the scheduler's decline are gone.
+
+Test `a_sampled_step_replays_with_a_fresh_key_each_step` runs eight steps of each sampler (Gumbel-max, rejection, stock chain) through capture and replay and checks one capture, six replays, at least six distinct draws, and replayed tokens equal to the eager run's at the same seed; without the staged key it records five misses and one replay. On the server the profiled run replayed 389 steps (386 pipelined) after one capture.
+
+| `serving_compare` 512x128, model sampler | TPOT c=1 | output tok/s c=8 | TPOT c=8 |
+|---|---|---|---|
+| Step 45 | 9.90 ms | 311.9 | 21.46 ms |
+| sampled graphs | 8.08 ms | 285.6 | 22.47 ms |
+
+## Step 47: a small-top-k sampling kernel
+
+With the graph replaying, the draw itself was left: top-k 64 with top-p 0.95 at Gemma's 262144-entry vocabulary runs the `argpartition` chain (three sorts and two scans of the row, about 600 us of GPU time a step). The rejection kernel, which `fused_sample` routes for top-k with top-p only up to vocab 32768 (a Metal measurement), took 354 us with a temporary override: one CTA per row walking 262144 entries for several rounds, plus a one-CTA softmax.
+
+SGLang samples this configuration with FlashInfer's `top_k_top_p_sampling_from_probs(filter_apply_order="joint")`, whose support is the rejection kernel's. For `2 <= top_k <= 64` only the k largest logits and the row's normalizer matter, so `sampling_topk.cpp` does it in two launches: one CTA per 4096-entry slice sorts its slice in shared memory and keeps 64 candidates plus the slice's max and exp-sum; one CTA per row sorts the candidates, combines the normalizers, applies top-k, top-p and min-p against the untruncated distribution and draws with one Philox uniform. Partial 67 us, finish 70 us at one row. `MLXCEL_SAMPLING_TOPK=0` restores the previous routing.
+
+Tests: `topk_kernel_draws_from_the_joint_support` (every draw inside the f64 joint support, chi-square at p = 1e-6 over 8192 draws, a 20000-entry row in five slices, f32 and bf16, with top-p and min-p) fails with a normalizer that merges one slice (chi-square 11880); `topk_kernel_repeats_under_a_seed`. The rejection routing tests moved from top-k 40 to 100, which this kernel does not take. Replay verification on the server (`MLXCEL_DECODE_GRAPHS=verify`, which also evaluates every replayed step and fails it on a mismatch): four sampled requests, 385 replays, no mismatch.
+
+| `serving_compare` 512x128, model sampler | TPOT c=1 | TTFT c=1 | output tok/s c=8 | TPOT c=8 |
+|---|---|---|---|---|
+| SGLang 1.0.0 (Step 45) | 6.90 ms | 68.7 ms | 883.7 | 7.58 ms |
+| Step 45 | 9.90 ms | 125.2 ms | 311.9 | 21.46 ms |
+| Steps 46 and 47 | 7.64 ms | 125.1 ms | 429.2 | 14.49 ms |
+
+A sampled request now costs what a greedy one does (7.56 ms, 433.7 tok/s).
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:

@@ -23,7 +23,7 @@ use crate::step_graph::StructureScope;
 use crate::step_inputs::StepInputBuffers;
 
 #[test]
-fn only_an_argmax_draw_is_a_graph_step() {
+fn only_an_argmax_draw_is_greedy() {
     let params = |temperature: f32, top_k: i32| FusedSampleParams {
         temperature,
         top_k,
@@ -375,4 +375,77 @@ fn a_graph_over_the_byte_cap_is_dropped_and_its_bucket_capped() {
     assert_eq!((stats.captures, stats.graphs, stats.held_bytes), (1, 0, 0));
     assert!(!graphs.accepts(ROWS) && graphs.accepts(ROWS - 1));
     assert!(graphs.replaying(), "only the bucket is capped");
+}
+
+/// A stochastic draw over flat staged logits, its key staged by
+/// [`SampleKeyScope`] exactly as `Engine::graph_step` stages it.
+fn sampled_step(
+    graphs: &mut DecodeGraphs,
+    buffers: &StepInputBuffers,
+    params: &FusedSampleParams,
+) -> Result<Vec<i32>, String> {
+    let _inputs = buffers.begin_step().expect("begin step");
+    let _scope = StructureScope::enter();
+    let logits =
+        crate::step_inputs::stage_f32(&[0.0f32; ROWS * VOCAB], &[ROWS as i32, VOCAB as i32]);
+    note_params(params);
+    let unbiased = TokenBiasMap::default();
+    let tokens = {
+        let _key = SampleKeyScope::enter(params);
+        batched_fused_sample_tokens(&logits, params, &[&unbiased; ROWS])
+    };
+    graphs.run(&tokens, ROWS, 0)
+}
+
+/// A sampled step reads its key from the step-input buffer, so it is
+/// captured and replayed like a greedy one, every replay draws with a fresh
+/// key, and a seeded run replays exactly the tokens the eager steps draw
+/// with the same seed. Covers the three samplers: the Gumbel-max kernel
+/// (temperature alone), the rejection kernel (top-p) and the stock chain's
+/// `categorical` (top-k alone).
+#[test]
+fn a_sampled_step_replays_with_a_fresh_key_each_step() {
+    let Some(buffers) = ready() else {
+        return;
+    };
+    let params = |temperature: f32, top_k: i32, top_p: f32| FusedSampleParams {
+        temperature,
+        top_k,
+        top_p,
+        min_p: 0.0,
+        top_n_sigma: 0.0,
+        p_less: false,
+        typical_p: 1.0,
+    };
+    for sampler in [
+        params(1.0, 0, 1.0),
+        params(1.0, 0, 0.9),
+        params(1.0, 16, 1.0),
+    ] {
+        let run = |mode: DecodeGraphMode| {
+            ffi::random_seed(3650);
+            let mut graphs = DecodeGraphs::new(mode, None);
+            let tokens: Vec<Vec<i32>> = (0..8)
+                .map(|_| sampled_step(&mut graphs, &buffers, &sampler).expect("sampled step"))
+                .collect();
+            (tokens, graphs.stats())
+        };
+        let (replayed, stats) = run(DecodeGraphMode::Replay);
+        assert_eq!(
+            (stats.captures, stats.replays),
+            (1, 6),
+            "{sampler:?}: {stats:?}"
+        );
+        let (eager, _) = run(DecodeGraphMode::Structure);
+        assert_eq!(
+            replayed, eager,
+            "{sampler:?}: replay against eager at one seed"
+        );
+        let distinct: std::collections::HashSet<_> = replayed.iter().collect();
+        assert!(
+            distinct.len() >= 6,
+            "{sampler:?}: the key did not change: {replayed:?}"
+        );
+    }
+    assert_eq!(buffers.stats().unevaluated, 0);
 }

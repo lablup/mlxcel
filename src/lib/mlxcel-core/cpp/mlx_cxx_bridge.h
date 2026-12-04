@@ -520,6 +520,9 @@ std::unique_ptr<MlxArray> equal(const MlxArray& a, const MlxArray& b);
 
 // Seed the global MLX random number generator
 void random_seed(uint64_t seed);
+uint64_t next_sample_key();
+void set_sample_key_override(const MlxArray& key);
+void clear_sample_key_override();
 
 // The qmv_wide off-switch carried by the mlx/backend/metal/quantized.cpp
 // overlay (issue #1187). Disabling it forces every quantized matmul with

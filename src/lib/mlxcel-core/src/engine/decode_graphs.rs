@@ -20,8 +20,9 @@
 //! and the signature that makes a replay sound are [`crate::step_graph`].
 //!
 //! A step reaches [`DecodeGraphs::run`] only through
-//! [`Engine::graph_step_params`]: every row pool-backed, one shared greedy
-//! fused draw, no mask, override or logprobs payload, and a bucket within
+//! [`Engine::graph_step_params`]: every row pool-backed, one shared fused
+//! draw (a stochastic one reads its key from the step-input buffer, see
+//! [`SampleKeyScope`]), no mask, override or logprobs payload, and a bucket within
 //! the cap. Everything else runs the step the engine ran
 //! before this module existed.
 
@@ -678,12 +679,45 @@ pub(super) fn note_params(params: &FusedSampleParams) {
     note(u64::from(params.typical_p.to_bits()));
 }
 
-/// Whether the fused draw is an argmax: no random key enters the graph. A
-/// stochastic draw spends a host-advanced key per step, which a captured
-/// graph would repeat.
+/// Whether the fused draw is an argmax: no random key enters the graph.
 #[must_use]
 pub fn greedy_draw(params: &FusedSampleParams) -> bool {
     params.temperature == 0.0 || params.top_k == 1
+}
+
+/// The sampler key of one stochastic decode-graph step, staged while the
+/// step's lazy graph is built.
+///
+/// The samplers otherwise split a key off MLX's default key sequence: a new
+/// array on every step, so the step's signature never repeated and a sampled
+/// step never replayed. Here the key is the next word of the host key stream
+/// ([`crate::ffi::next_sample_key`], reseeded by `random_seed`), staged into
+/// the step-input buffer like the token ids, so the graph reads a fresh key
+/// at the same address on every replay. Greedy draws stage nothing.
+///
+/// Used by: `Engine::graph_step`, `Engine::submit_graph_padded`
+pub(crate) struct SampleKeyScope(bool);
+
+impl SampleKeyScope {
+    pub(crate) fn enter(params: &FusedSampleParams) -> Self {
+        if greedy_draw(params) {
+            return Self(false);
+        }
+        let word = crate::ffi::next_sample_key();
+        // Two uint32 Philox words, carried as int32 in the staging buffer.
+        let words = [word as u32 as i32, (word >> 32) as u32 as i32];
+        let key = step_inputs::stage_i32(&words, &[2]);
+        crate::ffi::set_sample_key_override(&key);
+        Self(true)
+    }
+}
+
+impl Drop for SampleKeyScope {
+    fn drop(&mut self) {
+        if self.0 {
+            crate::ffi::clear_sample_key_override();
+        }
+    }
 }
 
 impl<M: LanguageModel> Engine<M> {
@@ -750,7 +784,7 @@ impl<M: LanguageModel> Engine<M> {
     /// a step that matches a captured graph is launched without waiting.
     ///
     /// `Ok(None)` when the step is not a decode-graph step (the engine is not
-    /// armed, the draw is not greedy, or a row keeps KV outside the pool);
+    /// armed, or a row keeps KV outside the pool);
     /// nothing was built and the caller submits it the ordinary way. On
     /// `Ok(Some)` the forward appended one speculative KV position per row,
     /// like [`Engine::submit_padded`], and the caller collects with
@@ -766,7 +800,7 @@ impl<M: LanguageModel> Engine<M> {
         biases: &[&TokenBiasMap],
         pad_ids: &[SequenceId],
     ) -> Result<Option<GraphSubmit>, EngineError> {
-        if !self.decode_graphs.as_ref().is_some_and(|g| g.armed) || !greedy_draw(params) {
+        if !self.decode_graphs.as_ref().is_some_and(|g| g.armed) {
             return Ok(None);
         }
         let mut all = Vec::with_capacity(batch.seq_ids.len() + pad_ids.len());
@@ -786,7 +820,10 @@ impl<M: LanguageModel> Engine<M> {
         let unbiased = TokenBiasMap::default();
         let mut biases = biases.to_vec();
         biases.resize(bucket, &unbiased);
-        let tokens = batched_fused_sample_tokens(&logits, params, &biases);
+        let tokens = {
+            let _key = SampleKeyScope::enter(params);
+            batched_fused_sample_tokens(&logits, params, &biases)
+        };
         drop(biases);
         let notes = scope.notes();
         let read = match self.decode_graphs.as_mut() {
@@ -799,7 +836,7 @@ impl<M: LanguageModel> Engine<M> {
     }
 
     /// The shared fused parameters when this step runs as a decode-graph
-    /// step: [`Self::graph_rows`] and one greedy fused draw for every row
+    /// step: [`Self::graph_rows`] and one fused draw for every row
     /// (token bias is staged data, so a biased row stays eligible). `None`
     /// runs the step the ordinary way.
     pub(super) fn graph_step_params<H: StepRowHooks>(
@@ -811,7 +848,7 @@ impl<M: LanguageModel> Engine<M> {
         if !self.decode_graphs.as_ref()?.armed {
             return None;
         }
-        let params = fused_params(rows).filter(greedy_draw)?;
+        let params = fused_params(rows)?;
         let mut all = Vec::with_capacity(ids.len() + pad_ids.len());
         all.extend_from_slice(ids);
         all.extend_from_slice(pad_ids);

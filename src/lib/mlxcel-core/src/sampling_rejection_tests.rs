@@ -1129,6 +1129,8 @@ fn fused_sample_routes_only_the_configurations_that_measured_faster() {
         return;
     }
     // vocab 1024, below the joint ceiling, so top-p and top-k+top-p both route.
+    // top_k 100: 2..=64 takes the small-top-k kernel first on CUDA
+    // (`sampling_topk_tests.rs`), so these rows would not reach this routing.
     let logits = spread_logits(1024, 0x90A);
     let rows = 32usize;
     let batched = tiled(&logits, rows);
@@ -1136,11 +1138,11 @@ fn fused_sample_routes_only_the_configurations_that_measured_faster() {
     for (top_k, top_p, min_p, want_kernel) in [
         (0i32, 0.9f32, 0.0f32, true),
         (0, 0.9, 0.05, true),
-        (40, 0.9, 0.0, true),
-        (40, 0.9, 0.05, true),
-        (40, 1.0, 0.0, false),
+        (100, 0.9, 0.0, true),
+        (100, 0.9, 0.05, true),
+        (100, 1.0, 0.0, false),
         (0, 1.0, 0.05, false),
-        (40, 1.0, 0.05, false),
+        (100, 1.0, 0.05, false),
     ] {
         assert_eq!(
             took_the_kernel(&batched, top_k, top_p, min_p),
@@ -1168,7 +1170,8 @@ fn a_large_vocabulary_sends_the_joint_config_back_to_the_stock_chain() {
     if !gpu_backend() {
         return;
     }
-    // The llama-server default (top-k 40 + top-p 0.9) above the measured
+    // A top-k + top-p configuration (top-k 100, past the small-top-k kernel's
+    // 64, which takes 2..=64 first on CUDA) above the measured
     // ceiling, which is per build (#2157): 65536 on a build capped at 32768
     // (M1 Ultra measured the joint case losing above it), and gpt-oss's
     // 201088 on a ROCm build capped at 152064 (unmeasured above the cap). It
@@ -1183,12 +1186,12 @@ fn a_large_vocabulary_sends_the_joint_config_back_to_the_stock_chain() {
     let batched = tiled(&logits, 4);
 
     assert!(
-        !took_the_kernel(&batched, 40, 0.9, 0.0),
+        !took_the_kernel(&batched, 100, 0.9, 0.0),
         "a {vocab}-vocabulary top-k + top-p launch reached the kernel"
     );
 
     reset_sampling_dispatch();
-    let tokens = u32_values(&fused_sample(&batched, 1.0, 40, 0.9, 0.0));
+    let tokens = u32_values(&fused_sample(&batched, 1.0, 100, 0.9, 0.0));
     assert_eq!(tokens.len(), 4);
     let lines = recorded_dispatch();
     let vocab_text = vocab.to_string();

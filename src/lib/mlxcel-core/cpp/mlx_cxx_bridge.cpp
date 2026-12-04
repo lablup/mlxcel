@@ -17,6 +17,7 @@
 #endif
 
 #include "sampling.h" // Gumbel-max categorical sampling kernel (#900).
+#include "sampling_topk.h" // small-top-k filtered sampling (CUDA).
 #include "sampling_rejection.h" // Dual-pivot rejection sampling kernel (#901).
 
 #include <cctype>
@@ -1577,8 +1578,38 @@ std::unique_ptr<MlxArray> equal(const MlxArray& a, const MlxArray& b) {
     return std::make_unique<MlxArray>(mlx::core::equal(a.inner, b.inner));
 }
 
+namespace {
+// Host-side key stream for decode-graph sampling: splitmix64 over a
+// thread-local state, reseeded with MLX's own key by `random_seed`, so a
+// seeded run draws the same keys again.
+thread_local uint64_t g_sample_key_state = 0;
+thread_local bool g_sample_key_seeded = false;
+} // namespace
+
 void random_seed(uint64_t seed) {
     mlx::core::random::seed(seed);
+    g_sample_key_state = seed ^ 0x6a09e667f3bcc909ull;
+    g_sample_key_seeded = true;
+}
+
+uint64_t next_sample_key() {
+    if (!g_sample_key_seeded) {
+        g_sample_key_state = mlx::core::random::KeySequence::default_seed();
+        g_sample_key_seeded = true;
+    }
+    uint64_t z = (g_sample_key_state += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+void set_sample_key_override(const MlxArray& key) {
+    mlxcel::turbo::set_sample_key_override(
+        mlx::core::view(key.inner, mlx::core::uint32));
+}
+
+void clear_sample_key_override() {
+    mlxcel::turbo::set_sample_key_override(std::nullopt);
 }
 
 #ifdef MLXCEL_BRIDGE_METAL_BACKEND
@@ -5947,7 +5978,8 @@ namespace {
         SAMPLING_DISPATCH_REJECTION_VERIFIED = 8,
         SAMPLING_DISPATCH_NOT_ROUTED = 9,
         SAMPLING_DISPATCH_XTC_CHAIN = 10,
-        SAMPLING_DISPATCH_KIND_COUNT = 11,
+        SAMPLING_DISPATCH_TOPK_KERNEL = 11,
+        SAMPLING_DISPATCH_KIND_COUNT = 12,
     };
 
     struct SamplingDispatchState {
@@ -6188,6 +6220,36 @@ static bool gumbel_sample_applies(
         return false;
     }
     return mlxcel::turbo::gumbel_max_sample_accepts(x);
+}
+
+// Whether a stochastic draw takes the small-top-k kernel
+// (`sampling_topk.h`): `2 <= top_k <= 64` with any top-p / min-p, on a
+// backend with the port (CUDA), unless `MLXCEL_SAMPLING_TOPK` is off. With
+// top-k and top-p both active the kernel keeps the joint support, the
+// rejection kernel's and FlashInfer's (SGLang's), where the stock chain
+// renormalises over the top-k set first.
+static bool sampling_topk_applies(
+    const mlx::core::array& x,
+    float temperature,
+    int32_t top_k
+) {
+    static const bool env_enabled = [] {
+        const char* raw = std::getenv("MLXCEL_SAMPLING_TOPK");
+        if (raw == nullptr) {
+            return true;
+        }
+        std::string v(raw);
+        for (auto& c : v) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        return !(v == "0" || v == "false" || v == "off" || v == "no");
+    }();
+    if (!env_enabled || !(temperature > 0.0f) || top_k < 2 ||
+        top_k > mlxcel::turbo::TOPK_SAMPLE_MAX_K) {
+        return false;
+    }
+    return mlxcel::turbo::topk_sample_supported() &&
+        mlxcel::turbo::topk_sample_accepts(x);
 }
 
 // ---------------------------------------------------------------------------
@@ -6610,7 +6672,8 @@ static mlx::core::array fused_sample_argpartition_chain(
     if (temperature == 0.0f) {
         return mlx::core::argmax(filtered, -1, false);
     }
-    return mlx::core::random::categorical(filtered, -1);
+    return mlx::core::random::categorical(
+        filtered, -1, mlxcel::turbo::sample_key_override());
 }
 
 // True when `fused_sample` will send this configuration to the rejection
@@ -7135,6 +7198,21 @@ static std::unique_ptr<MlxArray> fused_sample_impl(
         }
         return std::make_unique<MlxArray>(
             mlxcel::turbo::gumbel_max_sample(x, temperature));
+    }
+
+    // Small top-k (2..64), with or without top-p / min-p: the k candidates
+    // and the row's normalizer decide the draw, so no sort of the row and no
+    // rejection rounds (CUDA). Joint support, like the rejection kernel.
+    if (sampling_topk_applies(x, temperature, top_k)) {
+        if (sampling_dispatch_is_new(SAMPLING_DISPATCH_TOPK_KERNEL)) {
+            std::ostringstream os;
+            os << "top-k kernel: top_k " << top_k << " (at most "
+               << mlxcel::turbo::TOPK_SAMPLE_MAX_K << "), top_p " << top_p
+               << ", min_p " << min_p << ", joint support";
+            sampling_dispatch_record(SAMPLING_DISPATCH_TOPK_KERNEL, os.str());
+        }
+        return std::make_unique<MlxArray>(mlxcel::turbo::topk_sample(
+            x, temperature, top_k, top_p, min_p));
     }
 
     // Sorting-free filtered sampling (#901).

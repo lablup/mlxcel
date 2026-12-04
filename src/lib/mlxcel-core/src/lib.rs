@@ -644,8 +644,22 @@ mod ffi {
         /// Equal comparison
         fn equal(a: &MlxArray, b: &MlxArray) -> UniquePtr<MlxArray>;
 
-        /// Seed the global MLX random number generator
+        /// Seed the global MLX random number generator (and the host key
+        /// stream of [`next_sample_key`]).
         fn random_seed(seed: u64);
+
+        /// The next word of this thread's host key stream: splitmix64,
+        /// reseeded by [`random_seed`]. A decode-graph step stages it as
+        /// its sampler key.
+        fn next_sample_key() -> u64;
+
+        /// Make every sampler on this thread draw from `key` (a `[2]` int32
+        /// array, reinterpreted as the uint32 Philox key) instead of MLX's
+        /// default key sequence, until [`clear_sample_key_override`].
+        fn set_sample_key_override(key: &MlxArray);
+
+        /// Restore the default key sequence for this thread's samplers.
+        fn clear_sample_key_override();
 
         /// Force every quantized matmul with `M >= 2` onto plain `qmv`
         /// instead of `qmv_wide`, which is what restores block-vs-chain
@@ -5405,6 +5419,11 @@ mod sampling_gumbel_tests;
 #[cfg(test)]
 #[path = "sampling_rejection_tests.rs"]
 mod sampling_rejection_tests;
+
+// Support and chi-square tests for the small-top-k sampling kernel (CUDA).
+#[cfg(test)]
+#[path = "sampling_topk_tests.rs"]
+mod sampling_topk_tests;
 
 // Fixed-key and graph-parity tests shared by every port of the two sampler
 // kernels (#2064): the kernel's draw recomputed from the key it consumed, and a
