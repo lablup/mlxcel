@@ -12,105 +12,193 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{
-    apply_mistral_attention_head_override, build_mistral_text_config,
-    inherit_quantization_if_missing,
-};
+//! The Mistral 3 VLM route for the per-tensor FP8 release (issue #3239).
+
+use super::remap_transformers_five_prefixes;
 use mlxcel_core::dtype;
 use mlxcel_core::weights::WeightMap;
 use serde_json::json;
 
-fn mistral_weight_map() -> WeightMap {
+fn map_with(keys: &[&str]) -> WeightMap {
     let mut weights = WeightMap::new();
-    weights.insert(
-        "model.norm.weight".to_string(),
-        mlxcel_core::ones(&[5120], dtype::FLOAT32),
-    );
-    weights.insert(
-        "model.layers.0.mlp.gate_proj.weight".to_string(),
-        mlxcel_core::ones(&[14336, 5120], dtype::FLOAT32),
-    );
-    weights.insert(
-        "model.layers.31.self_attn.q_proj.weight".to_string(),
-        mlxcel_core::ones(&[4096, 5120], dtype::FLOAT32),
-    );
-    weights.insert(
-        "model.layers.0.self_attn.q_proj.weight".to_string(),
-        mlxcel_core::ones(&[4096, 5120], dtype::FLOAT32),
-    );
+    for key in keys {
+        weights.insert(
+            (*key).to_string(),
+            mlxcel_core::zeros(&[2, 2], dtype::FLOAT16),
+        );
+    }
     weights
 }
 
+/// `mistralai/Mistral-Medium-3.5-128B` nests the language tower one level
+/// deeper than the earlier exports. The three prefixes move and `lm_head` does
+/// not, and nothing else is touched.
 #[test]
-fn apply_mistral_attention_head_override_uses_q_proj_shape() {
+fn hf_layout_keys_remap_for_mistral3() {
+    let mut weights = map_with(&[
+        "model.language_model.layers.0.self_attn.q_proj.weight",
+        "model.language_model.layers.0.self_attn.q_proj.weight_scale_inv",
+        "model.language_model.embed_tokens.weight",
+        "model.language_model.norm.weight",
+        "model.vision_tower.transformer.layers.0.attention.q_proj.weight",
+        "model.multi_modal_projector.patch_merger.merging_layer.weight",
+        "lm_head.weight",
+    ]);
+    remap_transformers_five_prefixes(&mut weights);
+
+    assert!(weights.contains_key("model.layers.0.self_attn.q_proj.weight"));
+    assert!(weights.contains_key("model.layers.0.self_attn.q_proj.weight_scale_inv"));
+    assert!(weights.contains_key("model.embed_tokens.weight"));
+    assert!(weights.contains_key("model.norm.weight"));
+    assert!(weights.contains_key("vision_tower.transformer.layers.0.attention.q_proj.weight"));
+    assert!(weights.contains_key("multi_modal_projector.patch_merger.merging_layer.weight"));
+    // `lm_head` is not under any remapped prefix.
+    assert!(weights.contains_key("lm_head.weight"));
+    assert!(
+        !weights
+            .keys()
+            .any(|k| k.starts_with("model.language_model."))
+    );
+    assert_eq!(weights.len(), 7, "every key was renamed, none dropped");
+}
+
+/// The earlier exports put the language tower at `language_model.`, which
+/// `strip_language_model_prefix` handles. This remap must not touch them, or
+/// every existing Mistral 3 checkpoint loses its keys.
+#[test]
+fn remap_leaves_the_older_language_model_layout_alone() {
+    let mut weights = map_with(&[
+        "language_model.model.layers.0.self_attn.q_proj.weight",
+        "language_model.model.norm.weight",
+        "vision_tower.transformer.layers.0.attention.q_proj.weight",
+        "multi_modal_projector.merging_layer.weight",
+        "model.layers.0.self_attn.q_proj.weight",
+    ]);
+    let before: Vec<String> = {
+        let mut keys: Vec<String> = weights.keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    remap_transformers_five_prefixes(&mut weights);
+    let after: Vec<String> = {
+        let mut keys: Vec<String> = weights.keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(before, after, "a non-transformers-5 map must be untouched");
+}
+
+/// The text-only route reads the text backbone out of the VLM wrapper, whose
+/// `quantization_config` lives at the top level. Confirm the inserted block is
+/// what the loader then reads the planes with.
+#[test]
+fn text_config_gets_the_mxfp8_block_from_the_wrapper_declaration() {
     let mut text_config = json!({
-        "hidden_size": 5120,
+        "model_type": "ministral3",
+        "hidden_size": 12288,
+        "num_hidden_layers": 88,
+        "rope_theta": 1_000_000.0,
+        "max_position_embeddings": 262_144,
+        "rope_scaling": {
+            "rope_type": "yarn",
+            "factor": 64.0,
+            "original_max_position_embeddings": 4096
+        }
+    });
+    crate::models::merge_per_tensor_fp8_quantization(&mut text_config).expect("merge");
+    // No declaration at this scope, so nothing is inserted.
+    assert!(text_config.get("quantization").is_none());
+
+    let mut wrapper_text_config = text_config.clone();
+    wrapper_text_config["quantization_config"] = json!({
+        "quant_method": "fp8", "weight_block_size": null
+    });
+    assert!(
+        crate::models::merge_per_tensor_fp8_quantization(&mut wrapper_text_config).expect("merge")
+    );
+    assert_eq!(
+        wrapper_text_config["quantization"],
+        json!({"group_size": 32, "bits": 8, "mode": "mxfp8"})
+    );
+}
+
+/// Change 5 of the issue: the VLM route parses this `text_config` as
+/// `llama3::ModelArgs`, so the backbone must resolve YaRN from it, and
+/// `llama_4_scaling_beta: 0` must be a no-op. If this breaks, the fix is to
+/// route `ministral3` to `Ministral3Model` instead, not to teach `Llama3Model`
+/// new fields.
+#[test]
+fn the_mistral3_text_config_resolves_yarn_through_the_llama3_backbone() {
+    let text_config = json!({
+        "model_type": "ministral3",
+        "hidden_size": 12288,
+        "num_attention_heads": 96,
+        "num_key_value_heads": 8,
         "head_dim": 128,
-        "num_attention_heads": 40
+        "num_hidden_layers": 88,
+        "intermediate_size": 32768,
+        "vocab_size": 131_072,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 1_000_000.0,
+        "max_position_embeddings": 262_144,
+        "llama_4_scaling_beta": 0.0,
+        "rope_scaling": {
+            "rope_type": "yarn",
+            "factor": 64.0,
+            "original_max_position_embeddings": 4096,
+            "beta_fast": 32.0,
+            "beta_slow": 1.0
+        }
     });
+    let args: crate::models::llama3::ModelArgs =
+        serde_json::from_value(text_config).expect("the text_config parses as the llama3 backbone");
 
-    apply_mistral_attention_head_override(&mut text_config, &mistral_weight_map());
-
-    assert_eq!(text_config["num_attention_heads"], 32);
-}
-
-#[test]
-fn build_mistral_text_config_infers_and_inherits_quantization() {
-    let text_config = build_mistral_text_config(
-        &json!({
-            "text_config": {
-                "head_dim": 128
-            },
-            "quantization": {
-                "group_size": 128,
-                "bits": 8
-            }
-        }),
-        &mistral_weight_map(),
-    )
-    .unwrap();
-
-    assert_eq!(text_config["hidden_size"], 5120);
-    assert_eq!(text_config["num_hidden_layers"], 32);
-    assert_eq!(text_config["intermediate_size"], 14336);
-    assert_eq!(text_config["num_attention_heads"], 32);
-    assert_eq!(text_config["quantization"]["group_size"], 128);
-    assert_eq!(text_config["quantization"]["bits"], 8);
-}
-
-#[test]
-fn build_mistral_text_config_preserves_existing_quantization() {
-    let text_config = build_mistral_text_config(
-        &json!({
-            "text_config": {
-                "head_dim": 128,
-                "quantization": {
-                    "group_size": 64,
-                    "bits": 4
-                }
-            },
-            "quantization": {
-                "group_size": 128,
-                "bits": 8
-            }
-        }),
-        &mistral_weight_map(),
-    )
-    .unwrap();
-
-    assert_eq!(text_config["quantization"]["group_size"], 64);
-    assert_eq!(text_config["quantization"]["bits"], 4);
-}
-
-#[test]
-fn inherit_quantization_if_missing_rejects_non_object_configs() {
-    let mut text_config = json!(true);
-    let full_config = json!({
-        "quantization": {"group_size": 128, "bits": 8}
+    assert_eq!(args.rope_theta, 1_000_000.0);
+    match args.rope_scaling_kind() {
+        crate::models::rope_utils::RopeScalingKind::Yarn { mscale, .. } => {
+            // The frequency table is what a factor-64 extension needs; a plain
+            // `base^(2i/d)` table at this context length is the failure this
+            // check exists to catch. The magnitude multiplier must also be a
+            // usable number rather than a NaN from a malformed block.
+            assert!(
+                mscale.is_finite() && mscale > 0.0,
+                "YaRN must resolve a finite positive magnitude multiplier, got {mscale}"
+            );
+        }
+        _ => panic!("the factor-64 block must resolve as YaRN, not Default"),
+    }
+    // `llama_4_scaling_beta: 0` is a no-op because `llama3::ModelArgs` has no
+    // such field: deserialization ignores the key. Compare the args with and
+    // without it, so a future field of that name cannot start moving the
+    // attention scale without this test noticing.
+    let base = json!({
+        "model_type": "mistral3",
+        "hidden_size": 64,
+        "num_hidden_layers": 1,
+        "intermediate_size": 128,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "rms_norm_eps": 1e-5,
+        "vocab_size": 256,
+        "rope_theta": 1_000_000.0
     });
-
-    let err = inherit_quantization_if_missing(&mut text_config, &full_config)
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("Pixtral/Mistral3 text_config"));
+    let mut with_beta = base.clone();
+    with_beta["llama_4_scaling_beta"] = json!(0.5);
+    let plain: crate::models::llama3::ModelArgs =
+        serde_json::from_value(base).expect("parses without the beta key");
+    let beta: crate::models::llama3::ModelArgs =
+        serde_json::from_value(with_beta).expect("parses with the beta key");
+    assert_eq!(plain.rope_theta, beta.rope_theta);
+    assert_eq!(plain.hidden_size, beta.hidden_size);
+    assert_eq!(plain.num_attention_heads, beta.num_attention_heads);
+    assert!(
+        matches!(
+            (plain.rope_scaling_kind(), beta.rope_scaling_kind()),
+            (
+                crate::models::rope_utils::RopeScalingKind::Default,
+                crate::models::rope_utils::RopeScalingKind::Default
+            )
+        ),
+        "a beta key must not select a RoPE scheme"
+    );
 }

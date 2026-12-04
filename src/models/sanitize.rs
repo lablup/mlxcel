@@ -2418,6 +2418,14 @@ pub fn load_text_weights<P: AsRef<std::path::Path>>(
     let is_bitnet = parsed_config
         .as_ref()
         .is_some_and(|c| c.get("model_type").and_then(|m| m.as_str()) == Some("bitnet"));
+    // A per-tensor FP8 checkpoint's `.weight_scale_inv` sidecars are read from
+    // their BF16 value in [`rewrite_per_tensor_fp8`], never through f16 (issue
+    // #3239): the released scalars sit at 1.35e-4 to 4.8e-4, and anything
+    // below about 6.1e-5 becomes an f16 subnormal whose value moves by more
+    // than the 1% the scale itself carries.
+    let per_tensor_fp8 = parsed_config
+        .as_ref()
+        .is_some_and(crate::models::per_tensor_fp8_declared);
 
     // nanochat keeps the residual stream unnormalized (every norm is weightless
     // and only feeds the sublayers), so hidden magnitudes grow past the f16 max
@@ -2586,7 +2594,9 @@ pub fn load_text_weights<P: AsRef<std::path::Path>>(
         && !is_limite
         && !is_decider2
     {
-        let had_bf16 = if keep_gemma3n_bf16 {
+        let had_bf16 = if per_tensor_fp8 {
+            convert_bf16_weights_with_keep(&mut weights, crate::models::is_per_tensor_fp8_sidecar)
+        } else if keep_gemma3n_bf16 {
             convert_bf16_weights_with_keep(&mut weights, gemma3n_bf16_key)
         } else {
             convert_bf16_weights(&mut weights)
