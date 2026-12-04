@@ -1070,12 +1070,32 @@ fn validate_stacked_experts(
 /// because `stack_individual_experts` gathers contiguously from 0 until the first
 /// gap and would otherwise register a short stack that the router can index past.
 fn validate_experts(weights: &WeightMap, args: &ModelArgs, mlp_prefix: &str) -> Result<(), String> {
-    let num_experts = args.num_experts();
-    let hidden = args.hidden_size;
-    let moe_intermediate = args.moe_intermediate_size();
-    let group_size = args.group_size();
-    let bits = args.bits();
+    validate_routed_experts(
+        weights,
+        mlp_prefix,
+        args.num_experts(),
+        args.hidden_size,
+        args.moe_intermediate_size(),
+        args.group_size(),
+        args.bits(),
+    )
+}
 
+/// [`validate_experts`] on scalar sizes, for a family whose config is not this
+/// module's [`ModelArgs`]. Same two layouts, same per-index probe for the
+/// per-expert form; `num_experts` bounds that probe, so the caller must have
+/// bounded it in its own config validation.
+///
+/// Used by: BailingMoe ([`validate_experts`]), BailingMoeV3 (`validate_weights`).
+pub(crate) fn validate_routed_experts(
+    weights: &WeightMap,
+    mlp_prefix: &str,
+    num_experts: usize,
+    hidden: usize,
+    moe_intermediate: usize,
+    group_size: i32,
+    bits: i32,
+) -> Result<(), String> {
     for (leaf, out_features, in_features) in [
         ("gate_proj", moe_intermediate, hidden),
         ("up_proj", moe_intermediate, hidden),
@@ -1121,6 +1141,8 @@ fn validate_experts(weights: &WeightMap, args: &ModelArgs, mlp_prefix: &str) -> 
 ///
 /// Returns the prefix without the `.weight` suffix, ready for
 /// `UnifiedLinear::from_weights`.
+///
+/// Used by: BailingMoe, BailingMoeLinear, Bailing Hybrid, BailingMoeV3.
 pub fn router_prefix(weights: &WeightMap, mlp_prefix: &str) -> Result<String, String> {
     router_prefix_named(weights, mlp_prefix, "gate")
 }
@@ -1411,7 +1433,8 @@ impl BailingMoeGate {
     /// Returns `(expert_indices, expert_weights)` for a `[n_tokens, hidden]`
     /// input.
     ///
-    /// Used by: BailingMoe, BailingMoeLinear, Bailing Hybrid, MingImage, Omoikane.
+    /// Used by: BailingMoe, BailingMoeLinear, Bailing Hybrid, BailingMoeV3, MingImage,
+    /// Omoikane.
     ///
     /// The ordering below is upstream's, and three steps of it are load-bearing
     /// in ways nothing downstream can detect:

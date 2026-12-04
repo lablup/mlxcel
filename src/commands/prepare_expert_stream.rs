@@ -36,18 +36,9 @@ pub(crate) fn run_prepare_expert_stream(args: PrepareExpertStreamArgs) -> Result
         &std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
     )
     .with_context(|| format!("parsing {}", path.display()))?;
-    if config["model_type"].as_str() != Some("qwen4_exp") {
-        bail!("{} is not a qwen4_exp checkpoint", args.model.display());
-    }
-    let text = config.get("text_config").unwrap_or(&config);
-    let dim = |name: &str| {
-        text[name]
-            .as_u64()
-            .map(|v| v as usize)
-            .ok_or_else(|| anyhow!("{} has no {name}", path.display()))
-    };
-    let report = write_contiguous_file(&args.model, dim("num_hidden_layers")?, dim("num_experts")?)
-        .map_err(|error| anyhow!(error))?;
+    let (layers, num_experts) = stream_dimensions(&config, &args.model)?;
+    let report =
+        write_contiguous_file(&args.model, layers, num_experts).map_err(|error| anyhow!(error))?;
     println!(
         "Wrote {} ({:.2} GiB for {} layers), verified against the checkpoint.",
         report.path.display(),
@@ -55,4 +46,60 @@ pub(crate) fn run_prepare_expert_stream(args: PrepareExpertStreamArgs) -> Result
         report.layers,
     );
     Ok(())
+}
+
+/// The layer and expert counts the contiguous file is laid out by, or the
+/// refusal for a checkpoint outside the `qwen4_exp` family. The family test
+/// is the loader's own (`stream_geometry`), so the two cannot disagree about
+/// which checkpoints stream.
+fn stream_dimensions(config: &Value, model: &std::path::Path) -> Result<(usize, usize)> {
+    if !mlxcel_core::drafter::config_is_qwen4_exp_family(config) {
+        bail!(
+            "{} is not a qwen4_exp-family checkpoint (model_type must be one of {:?})",
+            model.display(),
+            mlxcel_core::drafter::QWEN4_EXP_FAMILY_MODEL_TYPES
+        );
+    }
+    mlxcel::models::qwen4_exp::stream::stream_geometry(config).ok_or_else(|| {
+        anyhow!(
+            "{}/config.json has no num_hidden_layers / num_experts",
+            model.display()
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::stream_dimensions;
+
+    /// Every `qwen4_exp` family spelling is accepted (issue #3767); the
+    /// released `qwen4_moe` sizes come back as the file's layout.
+    #[test]
+    fn every_family_model_type_is_accepted() {
+        let model = std::path::Path::new("ckpt");
+        for model_type in mlxcel_core::drafter::QWEN4_EXP_FAMILY_MODEL_TYPES {
+            let config = json!({
+                "model_type": model_type,
+                "text_config": {"num_hidden_layers": 40, "num_experts": 256},
+            });
+            assert_eq!(
+                stream_dimensions(&config, model).unwrap(),
+                (40, 256),
+                "{model_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn another_family_is_refused_by_name() {
+        let config = json!({
+            "model_type": "qwen3_5_moe",
+            "text_config": {"num_hidden_layers": 40, "num_experts": 256},
+        });
+        let error = stream_dimensions(&config, std::path::Path::new("ckpt")).unwrap_err();
+        assert!(error.to_string().contains("qwen4_exp-family"), "{error}");
+        assert!(error.to_string().contains("qwen4_moe"), "{error}");
+    }
 }
