@@ -20,8 +20,8 @@ use mlxcel_core::layers::LayerNorm;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use super::WhisperDims;
 use super::layers::ResidualAttentionBlock;
+use super::{WhisperDims, WhisperQuantization};
 
 fn conv_weight(weights: &WeightMap, key: &str) -> Result<UniquePtr<MlxArray>, String> {
     weights
@@ -65,6 +65,7 @@ impl AudioEncoder {
         weights: &WeightMap,
         dims: &WhisperDims,
         dtype: i32,
+        quant: WhisperQuantization,
     ) -> Result<Self, String> {
         let positional_data = sinusoids(dims.n_audio_ctx as usize, dims.n_audio_state as usize);
         let positional =
@@ -78,6 +79,7 @@ impl AudioEncoder {
                 &format!("encoder.blocks.{i}"),
                 dims.n_audio_head,
                 false,
+                quant,
             )?);
         }
 

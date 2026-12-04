@@ -873,7 +873,7 @@ mlxcel loads Whisper-style encoder-decoder ASR checkpoints (`model_type: "whispe
 
 When the server's loaded checkpoint is detected as Whisper, the speech-to-text slot is populated and `POST /v1/audio/transcriptions` (transcribe in place) and `POST /v1/audio/translations` (translate to English) return the recognized text. Uploaded audio is decoded with the shared WAV reader, resampled to 16 kHz, and processed in consecutive 30-second windows. An explicit `language` hint is honored; otherwise the language is detected from the first decoder step. Token suppression follows the Whisper rules: `suppress_blank`, the non-speech symbol set, and `<|notimestamps|>`.
 
-This first port targets non-quantized (fp16/f32) checkpoints with greedy decoding, and the loader accepts both the native MLX and HuggingFace key layouts. Loading a Whisper checkpoint serves speech-to-text only; chat generation is not available in the same process. Beam search, word-level and segment timestamps, quantized checkpoints, and streaming transcription are follow-ups.
+The port decodes greedily, and the loader accepts both the native MLX and HuggingFace key layouts, fp16/f32 weights and the MLX affine 4-bit and 8-bit exports (`mlx-community/whisper-*-4bit`, `-8bit`), with either `tokenizer.json` or the openai/whisper `multilingual.tiktoken` / `gpt2.tiktoken` rank file those exports ship (see [Whisper STT setup](audio-api.md#whisper-stt-setup)). Loading a Whisper checkpoint serves speech-to-text only; chat generation is not available in the same process. Beam search, word-level and segment timestamps, and streaming transcription are follow-ups.
 
 ## Text-to-speech (TTS)
 
