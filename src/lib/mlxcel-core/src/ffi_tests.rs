@@ -5561,8 +5561,11 @@ fn nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference() {
 /// overlay's fp_qmv.cu, backed by the CUTLASS header overlays). The tile width
 /// does not change the K order, and the static activation scales make each
 /// row's quantization independent of the others, so a row must come out bit
-/// for bit the same in a 5-, 12- and 21-row call. A narrow tile that read the
-/// wrong scale factors, or ran past its first tile, breaks this.
+/// for bit the same in a 5-, 12- and 21-row call, and in a 300-row prefill
+/// call, which spans five 64-row tiles (the last one partial): its last row
+/// must also equal that row run alone. A narrow tile that read the wrong
+/// scale factors, ran past its first tile, or a prefill tile that wrote the
+/// wrong rows, breaks this.
 #[test]
 fn nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width() {
     if crate::cuda_arch::cuda_compute_capability().map(|c| c.0) != Some(10) {
@@ -5582,17 +5585,25 @@ fn nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width() {
     let (uw, us) = quant(&multiply(&normal(&[n, k]), &scale_scalar(0.05)));
     let (dw, ds) = quant(&multiply(&normal(&[m, n]), &scale_scalar(0.05)));
     let (guw, gus) = (concatenate(&gw, &uw, 0), concatenate(&gs, &us, 0));
-    let x = astype(&normal(&[1, 21, k]), dtype::BFLOAT16);
+    let x = astype(&normal(&[1, 300, k]), dtype::BFLOAT16);
     let in_gu = scale_scalar(4.0 / (448.0 * 6.0));
     let in_d = scale_scalar(1.0 / (448.0 * 6.0));
-    let run = |rows: i32| {
-        let xr = slice(&x, &[0, 0, 0], &[1, rows, k]);
+    let run_from = |start: i32, rows: i32| {
+        let xr = contiguous(&slice(&x, &[0, start, 0], &[1, start + rows, k]), false);
         let out = nvfp4_w4a4_gelu_mlp(&xr, &guw, &gus, &dw, &ds, &in_gu, &in_d, &in_gu, &in_d)
             .expect("the W4A4 MLP takes this shape on compute capability 10.x");
         eval(&out);
         crate::utils::array_to_vec_f32(&astype(&out, dtype::FLOAT32))
     };
+    let run = |rows: i32| run_from(0, rows);
     let (narrow8, narrow16, wide) = (run(5), run(12), run(21));
+    let prefill = run(300);
+    assert_eq!(prefill[..21 * m as usize], wide[..], "300-row call against 21-row call");
+    assert_eq!(
+        prefill[299 * m as usize..],
+        run_from(299, 1)[..],
+        "the 300-row call's last row against that row alone"
+    );
     let first = 5 * m as usize;
     assert!(
         narrow8.iter().any(|v| *v != 0.0),

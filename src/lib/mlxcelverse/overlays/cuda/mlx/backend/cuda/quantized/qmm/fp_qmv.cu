@@ -1382,7 +1382,7 @@ bool mlxcel_nvfp4_w4a4_gemm(
     int K,
     cu::CommandEncoder& encoder) {
 #if defined(CUTLASS_ARCH_MMA_SM100_SUPPORTED)
-  if (rows < 1 || rows > 64 || M % 128 != 0 || K % 256 != 0 ||
+  if (rows < 1 || M % 128 != 0 || K % 256 != 0 ||
       (out.dtype() != bfloat16 && out.dtype() != float16)) {
     return false;
   }

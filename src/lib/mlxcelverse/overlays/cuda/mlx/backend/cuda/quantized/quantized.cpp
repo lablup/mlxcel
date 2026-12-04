@@ -1137,8 +1137,8 @@ class MlxcelNvfp4GeluMlp : public UnaryPrimitive {
 // Inputs: x [..., K] (bf16 or f16); gate and up stacked [2N, K/8] (gate rows
 // first) and down [M, N/8] NVFP4 weights (uint32) with their e4m3 block scales; the static input scales of
 // gate/up and of down; alpha (input_scale * weight_scale_2) for gate/up and
-// for down, all f32 scalars. Requires compute capability 10.x, at most 32
-// rows, N and M multiples of 128 and K and N multiples of 256.
+// for down, all f32 scalars. Requires compute capability 10.x, N and M
+// multiples of 128 and K and N multiples of 256.
 MLX_API array mlxcel_nvfp4_w4a4_gelu_mlp(
     const array& x,
     const array& gate_up_w,
@@ -1155,7 +1155,7 @@ MLX_API array mlxcel_nvfp4_w4a4_gelu_mlp(
   const int N = gate_up_w.shape(0) / 2;
   const int M = down_w.shape(0);
   const int64_t rows = x.size() / K;
-  if ((x.dtype() != bfloat16 && x.dtype() != float16) || rows < 1 || rows > 32 ||
+  if ((x.dtype() != bfloat16 && x.dtype() != float16) || rows < 1 || rows > INT32_MAX ||
       N % 128 != 0 || M % 128 != 0 || K % 256 != 0 || N % 256 != 0 ||
       gate_up_w.shape(0) != 2 * N || gate_up_w.shape(-1) * 8 != K ||
       down_w.shape(-1) * 8 != N) {

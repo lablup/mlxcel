@@ -461,3 +461,6 @@ s46-02,2026-12-05,46-sampled-graphs,server,greedy c=1 / c=8,test-fast,on,512x128
 s47-01,2026-12-05,47-topk-kernel,kernel,sampler per step c=1 chain / rejection / topk,test-fast,on,server nsys model sampler,GPU time,137,us,chain ~600 (sum 698); rejection 354; topk partial 67 + finish 70
 s47-02,2026-12-05,47-topk-kernel,server,model sampler c=1 / c=8,test-fast,on,512x128 T1.0 k64 p0.95 minp0,TPOT c=1,7.64,ms,c=8 429.2 tok/s TPOT 14.49; SGLang 6.90 / 883.7
 s47-03,2026-12-05,47-topk-kernel,server,verify mode sampled,test-fast,verify,4x128 sampled requests,replays,385,steps,no mismatch
+s48-01,2026-12-05,48-w4a4-prefill,model,W4A16 prefill vs W4A4 prefill,test-fast,on,pp512/tg256,prefill,8228.55,tok/s,base 4169.40; decode 134.44 vs 133.64
+s48-02,2026-12-05,48-w4a4-prefill,trace,W4A4 prefill vs W4A16,test-fast,off,architecture.md 1024 pos chunk 256,decided disagree,12.846,%,79/615; ppl 2419.6 -> 1347.7
+s48-03,2026-12-05,48-w4a4-prefill,server,model sampler c=1 / c=8,test-fast,on,512x128 T1.0 k64 p0.95 minp0,TTFT c=1,56.1,ms,TPOT c=1 7.64; c=8 550.7 tok/s TPOT 12.64; SGLang TTFT 68.7

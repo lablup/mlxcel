@@ -1164,13 +1164,13 @@ impl MLP {
             // because their bridge fallback remains eager rather than compiled.
             let single_token = mlxcel_core::array_shape(x)[1] == 1;
 
-            // Opt-in W4A4 decode MLP (FP4 activations, changes numerics). A
-            // shape or backend the kernels refuse falls through to W4A16.
+            // W4A4 MLP (FP4 activations, on by default for ModelOpt NVFP4 on
+            // sm_100) at every row count: decode, batched decode and prefill,
+            // as vLLM and SGLang serve the checkpoint. Prefill took twice as
+            // long through dequantize + bf16 GEMM (Report Step 48). A shape
+            // or backend the kernels refuse falls through to W4A16.
             if let Some(w) = &self.w4a4
                 && gate_qw.mode == "nvfp4"
-                && mlxcel_core::array_size(x)
-                    / mlxcel_core::array_shape(x).last().copied().unwrap_or(1) as usize
-                    <= 32
                 && let Ok(out) = mlxcel_core::nvfp4_w4a4_gelu_mlp(
                     x,
                     &w.gate_up_w,

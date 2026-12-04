@@ -937,6 +937,22 @@ Tests: `topk_kernel_draws_from_the_joint_support` (every draw inside the f64 joi
 
 A sampled request now costs what a greedy one does (7.56 ms, 433.7 tok/s).
 
+## Step 48: W4A4 MLPs in prefill
+
+The W4A4 MLP (on by default for ModelOpt NVFP4 on sm_100 since Step 41) only took forwards of up to 32 rows, so prefill ran its MLPs as dequantize + bf16 GEMM. nsys on a 512-token prefill: 164.8 ms window, 130.2 ms of kernels, 58.2 ms of it in `fp_dequantize`. The CUTLASS block-scaled GEMM and the static-scale activation quantizer take any row count (the 64-wide tile loops over row tiles), so the row caps in `gemma4.rs`, `mlxcel_nvfp4_w4a4_gelu_mlp` and `mlxcel_nvfp4_w4a4_gemm` are gone. Decode and prefill now run the same MLP numerics.
+
+pp512 prefill 4169 to 8229 tok/s in the same-build A/B (5507 in a later single run), decode unchanged (134.4, 133.6).
+
+Quality. Logit trace on docs/architecture.md (1024 positions, prefill in 256-token chunks) against W4A16 (`MLXCEL_NVFP4_W4A4_MLP=0`): the old default (W4A4 decode only, W4A16 prefill) is identical to it in this prefill-only trace (0 of 615 decided positions); W4A4 prefill disagrees at 79 of 615 decided positions (12.8%) and its perplexity is 44% lower (2419.6 to 1347.7), the direction Step 19 saw for chunk-mode W4A4. `nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width` now also runs a 300-row call (five 64-row tiles, the last partial) and checks its first 21 rows and its last row bit for bit against smaller calls.
+
+| `serving_compare` 512x128, model sampler | TPOT c=1 | TTFT c=1 | output tok/s c=8 | TPOT c=8 |
+|---|---|---|---|---|
+| SGLang 1.0.0 (Step 45) | 6.90 ms | 68.7 ms | 883.7 | 7.58 ms |
+| Step 47 | 7.64 ms | 125.1 ms | 429.2 | 14.49 ms |
+| Step 48 | 7.64 ms | 56.1 ms | 550.7 | 12.64 ms |
+
+TTFT is below SGLang's for the first time. The c=8 gap is now the decode step at eight rows (12.6 against 7.6 ms).
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
