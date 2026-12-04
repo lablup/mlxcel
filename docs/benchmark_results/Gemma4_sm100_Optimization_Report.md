@@ -775,6 +775,37 @@ It is bit-identical: the W4A4 logit trace is byte for byte the same with and wit
 
 The norm kernel is one CTA per row, so at decode the scale conversion, the value conversion and the scattered scale writes run on one SM after the second reduction, on the critical path; the separate launch did the same work across 42 CTAs. The net saving per layer, 0.7 us in kernel time, does not show, and decode loses 1%. Parked as `parked/gemma4-w4a4-norm-fp4-quant.patch`; it becomes worth retrying with a norm that spans more than one CTA (a cluster sharing the reduction) or once a separate launch costs nothing (PDL).
 
+## Step 37: main's paged decode path (#3668) and a paged split-KV decode kernel
+
+Merging main brought the server refactoring epic (#3671), and with it #3668's default: Gemma 4 on CUDA keeps its sliding layers in the paged pool (`MLXCEL_PAGED_SLIDING`), so `mlxcel generate`, `mlxcel-bench-decode` and the server all decode through the paged pool and the paged v2 attention kernels. The compute path is shared, so the regression showed in the CLI as well: W4A4 decode fell from 126.3 to 75 tok/s. Three causes, fixed in this order:
+
+1. The raw-completion engine (`DirectEngine`) refused the lookahead pipeline for Gemma 4. `Engine::can_unwind_lookahead` asks a model-owned family to rewind its own state, and Gemma 4's scheduler-owned layer state does not claim that, although every layer is pool-backed and the pool trim undoes a speculative append exactly. The scheduler already accepted this case for pipelined decode-graph ticks (`pool_layer_state_unwinds`); the engine now applies the same rule. Without it the host waited for each token before building the next forward (126 to 79 tok/s with the dense ring forced on the same path).
+2. Each paged step built its page-table arrays from host data, which MLX's CUDA allocator places in managed memory. `DirectEngine` now opens a step-input scope (`MLXCEL_STEP_INPUTS`, #3667) around each submitted step, as the scheduler does, so those arrays are staged into one device buffer.
+3. The paged v2 kernels cost 17 us (partial) plus 6.5 us (merge) per sliding layer, against 5.5 plus 3.2 us for the dense ring's split `sdpa_vector`. `paged_decode_split.cpp` adds a paged counterpart of the dense split pair for head dims 256 and 512: each CTA takes a group of query heads that share a KV head (up to four) and a slice of the visible tokens, reads the slice's page rows into shared memory once, streams K and V in 16-byte vectors with two keys in flight, and a combine pass writes the output in the query's dtype. The FP8 E4M3 pool has its own kernel name (a JIT cache key per dtype). `MLXCEL_PAGED_DECODE_SPLIT=0` restores v2.
+
+| Per sliding layer (nsys, W4A4) | partial or split | merge or combine |
+|---|---|---|
+| dense ring, `mlxcel_sdpa_decode_split` | 5.5 us | 3.2 us |
+| paged v2 | 17.0 us | 6.5 us |
+| paged split, page rows read through global memory | 10.2 us | 3.6 us |
+| paged split, page rows in shared memory | 6.4 us | 3.5 us |
+
+The full-attention layers (head dim 512) went from 24.4 plus 6.5 us to 11.9 plus 6.4 us. In a standalone benchmark with the L2 flushed before each launch, the split kernel takes 8.8 us (D 256) and 14.4 us (D 512) at 80 tokens and 12.8 and 20.5 us at 689.
+
+| pp512/tg256, tok/s | paged (default) | dense ring (`MLXCEL_PAGED_SLIDING=0`) |
+|---|---|---|
+| W4A16 | 108.41, 108.50 | 109.84 |
+| W4A4 MLP | 115.60, 116.10, 116.32 | 126.48, 127.48, 127.52 |
+| W4A4 prefill | 4072 to 4098 | 4684 to 4694 |
+
+Server, `serving_compare.py` 512x128 with the default FP8 paged pool and W4A4: TPOT at one request 13.50 ms with v2 and 12.89 ms with the split kernel, TTFT 144.0 to 122.9 ms; at eight requests both give 254.4 output tok/s (27.3 against 27.5 ms TPOT).
+
+Logit trace (`MLXCEL_TRACE_BATCH_ROWS=1`), dense ring as the reference: on README.md (192 positions) the split kernel disagrees at 2 of 124 decided positions (largest gap 8.125) and v2 at 0; on docs/architecture.md (256 positions) both disagree at 1 of 168 (gaps 5.375 and 2.625), with perplexity 4.1% lower and 0.15% higher than the reference. To tell a kernel bug from rounding, a diagnostic run launched both kernels at every paged call of the README trace (11136 calls) and compared them: the largest difference was 0.0625 on outputs of magnitude about 21, half a bf16 step there (v2 returns f32, the split kernel bf16), median 0.027. That run's trace is identical to the split run's, so the two README positions come from that rounding, carried through the following layers. A unit test (`paged_decode_split_matches_the_gathered_window`, bf16 and FP8 pools, GQA groups of 2 and 8, unaligned sliding starts, lengths across page boundaries) gives RMS 4.8e-4 to 4.9e-4 against the gathered window and fails when the page row lookup is broken.
+
+The W4A4 gap that remains is not kernel time: nsys gives 7.81 ms of GPU work per token paged and 7.64 ms dense, while the walls without the profiler are 8.65 and 7.91 ms. Both arms rebuild their MLX CUDA graphs each step (about 330 `cudaGraphAddKernelNode` calls per token), and the paged step splits into 5.1 graphs per token against 4.1, so the host falls behind the GPU on the paged path. The engine's decode-graph replay (#3668), which launches a whole captured step at once, is used only by the server's scheduler; bringing it to the raw-completion engine is the next step.
+
+Two attempts on the v2 kernel changed nothing: vector loads with two keys in flight in its CUDA port (bit-identical, parked as `src/lib/mlxcelverse/parked/cuda-paged-v2-vector-loads.patch`), and passing the page-table scalars as template arguments instead of reading them from managed memory. In the standalone benchmark neither more loads in flight nor removing the page indirection moved the v2 partial kernel either, which is why the replacement is a different decomposition rather than a tuned v2.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -820,6 +851,9 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Split-K on the 8-wide tile (CUTLASS stream-K) | 120.2 against 125.5 tok/s, Step 34 (fourth split-K attempt; only a cluster DSMEM reduction like FlashInfer's is left untried) |
 | bf16 GEMV with `fma.rn.f32.bf16` and one row per CTA (FlashInfer direct GEMM's SASS) | W16 +0.9%, o_proj 14.4 to 13.5 us; trace 2/125 decided, Step 35; default on sm_100 |
 | W4A4 input quantization fused into the post-attention norm (vLLM's fused add/RMSNorm/FP4 quant) | bit-identical but 125.3 against 126.6 tok/s, Step 36; parked (one-CTA norm puts the quantization on one SM) |
+| Paged decode after main's #3668 (CLI and server on the paged pool): lookahead for pool-backed layer state, step-input staging in `DirectEngine`, paged split-KV kernel | done, Step 37 (W4A4 75 to 116 tok/s; dense ring 126.5; server c=1 TPOT 13.50 to 12.89 ms) |
+| Vector loads in the paged v2 partial kernel; page-table scalars as template arguments | no gain, Step 37; parked / reverted |
+| Decode-graph replay (#3668) in the raw-completion engine, to remove the per-step MLX graph rebuild | open, Step 37 |
 | Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |

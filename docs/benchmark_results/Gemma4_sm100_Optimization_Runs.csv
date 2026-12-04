@@ -402,3 +402,19 @@ s36-01,2026-12-04,36-norm-fp4,model,W4A4 fused norm+quant,test-fast,on,pp512/tg2
 s36-02,2026-12-04,36-norm-fp4,model,W4A4 separate quant (FUSED_QUANT=0),test-fast,on,pp512/tg256 warmup200,decode,126.84,tok/s,second 126.40
 s36-03,2026-12-04,36-norm-fp4,nsys,fused norm kernel,test-fast,on,node trace,kernel,6.2,us,add_norm 5.2 + quant 1.7 separately
 s36-04,2026-12-04,36-norm-fp4,logit trace,fused vs separate,test-fast,on,README 192,decided disagreement,0,of 121,byte-identical
+s37-01,2026-12-04,37-paged-split,model,paged v2 after merging main (before fixes) W4A4,test-fast,on,pp512/tg256 warmup200,decode,75,tok/s,MLXCEL_PAGED_SLIDING default on since #3668
+s37-02,2026-12-04,37-paged-split,model,dense ring on synchronous path (lookahead refused) W4A4,test-fast,on,pp512/tg256 warmup200,decode,79,tok/s,can_unwind_lookahead refused pool-backed Gemma 4 state
+s37-03,2026-12-04,37-paged-split,model,paged split W4A4,test-fast,on,pp512/tg256 warmup200,decode,115.60,tok/s,also 116.10 116.32
+s37-04,2026-12-04,37-paged-split,model,dense ring W4A4 (MLXCEL_PAGED_SLIDING=0),test-fast,on,pp512/tg256 warmup200,decode,126.48,tok/s,also 127.48 127.52
+s37-05,2026-12-04,37-paged-split,model,paged split W16,test-fast,on,pp512/tg256 warmup200,decode,108.41,tok/s,also 108.50
+s37-06,2026-12-04,37-paged-split,model,dense ring W16,test-fast,on,pp512/tg256 warmup200,decode,109.84,tok/s,
+s37-07,2026-12-04,37-paged-split,nsys,paged v2 partial+merge sliding layer,test-fast,on,node trace,kernel,23.5,us,17.0 + 6.5
+s37-08,2026-12-04,37-paged-split,nsys,paged split+combine sliding layer,test-fast,on,node trace,kernel,9.9,us,6.4 + 3.5 (page rows in shared memory; 10.2 + 3.6 before)
+s37-09,2026-12-04,37-paged-split,nsys,dense sdpa split+combine sliding layer,test-fast,on,node trace,kernel,8.7,us,5.5 + 3.2
+s37-10,2026-12-04,37-paged-split,server,v2 FP8 pool W4A4 c=1,test-fast,on,512x128 serving_compare,TPOT,13.50,ms,TTFT 144.0
+s37-11,2026-12-04,37-paged-split,server,split FP8 pool W4A4 c=1,test-fast,on,512x128 serving_compare,TPOT,12.89,ms,TTFT 122.9
+s37-12,2026-12-04,37-paged-split,server,split FP8 pool W4A4 c=8,test-fast,on,512x128 serving_compare,output tok/s,254.4,tok/s,v2 also 254.4
+s37-13,2026-12-04,37-paged-split,logit trace,split vs dense,test-fast,on,README 192,decided disagreement,2,of 124,v2 0 of 124; in-model split vs v2 max diff 0.0625 at magnitude 21
+s37-14,2026-12-04,37-paged-split,logit trace,split vs dense,test-fast,on,architecture.md 256,decided disagreement,1,of 168,v2 also 1 of 168
+s37-15,2026-12-04,37-paged-split,nsys,GPU busy per token paged vs dense W4A4,test-fast,on,graph trace,busy,7.81,ms/tok,dense 7.64; 5.1 vs 4.1 graphs per token
+s37-16,2026-12-04,37-paged-split,model,v2 vector loads (parked),test-fast,on,pp512/tg256 warmup200,kernel,17,us,unchanged; bit-identical
