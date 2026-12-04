@@ -430,3 +430,7 @@ s38-09,2026-12-04,38-direct-graphs,verify,MLXCEL_DECODE_GRAPHS=verify W4A4 and W
 s38-10,2026-12-04,38-direct-graphs,server,W4A4 c=1 default sampling,test-fast,on,512x128 serving_compare,TPOT,12.77,ms,c=8 254.0 tok/s
 s38-11,2026-12-04,38-direct-graphs,server,W4A4 c=1 temperature 0,test-fast,on,512x128 serving_compare,TPOT,12.32,ms,c=8 270.8 tok/s 25.54 ms
 s38-12,2026-12-04,38-direct-graphs,server,W16 c=1 default sampling,test-fast,on,512x128 serving_compare,TPOT,14.69,ms,c=8 221.6 tok/s
+s39-01,2026-12-04,39-paged-next-norm,model,replay W4A4 fused next norm on paged decode,test-fast,on,pp512/tg256 warmup200,decode,134.30,tok/s,prefill 4170
+s39-02,2026-12-04,39-paged-next-norm,model,replay W16 fused next norm on paged decode,test-fast,on,pp512/tg256 warmup200,decode,110.34,tok/s,prefill 4159
+s39-03,2026-12-04,39-paged-next-norm,model,replay W4A4 MLXCEL_GEMMA_FUSED_NEXT_NORM=0,test-fast,on,pp512/tg256 warmup200,decode,129.07,tok/s,prefill 4128
+s39-04,2026-12-04,39-paged-next-norm,parity,fused vs unfused W4A4 and W16,test-fast,on,300 greedy tokens,identical,1,bool,also identical to Step 38 replay

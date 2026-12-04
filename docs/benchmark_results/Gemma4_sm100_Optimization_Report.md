@@ -828,6 +828,18 @@ W4A4 decode is the fastest this model has run here, above the dense ring. W4A16 
 
 The server did not move: TPOT at one request 12.77 ms (W4A4) and 14.69 ms (W16), at eight 254.0 and 221.6 output tok/s. `vllm bench serve` sends no temperature, so the server samples with its default and no step is a graph step; with `--client-args "--temperature 0"` it is 12.32 ms and 270.8 tok/s (25.54 ms TPOT), still far from the 7.7 ms a token the bench decodes in. The server's own per-step cost is the next thing to look at.
 
+## Step 39: the fused next-layer norm on the paged decode path
+
+The Step 38 profile had the GPU busy 7.43 ms of each 7.60 ms token, so the rest of the gap is kernel time. Norm kernels came to about 1.3 ms of it, and one stood out: a one-CTA `rms_norm_small` over the 5376-wide hidden state, 6.3 us, 61 times a token. Step 24 fused each layer's input norm into the previous layer's post-feed-forward kernel (`gemma_norm_add_scale_norm`), but only in the ordinary forward. The per-kernel counts showed prefill (512 rows) running the fused kernel and decode (1 row) running `gemma_norm_add_scale` plus a separate `rms_norm_small`: Gemma 4's paged decode goes through `forward_batched_decode` (`gemma4_batched.rs`, since #3671 made the paged pool the default), which never got the fusion. It now passes the next layer's input norm, and after the last layer the final norm, to `finish_layer_with_next`, and the next layer takes the normalized input from it. `MLXCEL_GEMMA_FUSED_NEXT_NORM=0` still turns it off.
+
+| pp512/tg256, decode replayed | Step 38 | fused next norm | `MLXCEL_GEMMA_FUSED_NEXT_NORM=0` |
+|---|---|---|---|
+| W4A4 decode, tok/s | 129.40 | 134.30 | 129.07 |
+| W4A4 prefill, tok/s | 4246 | 4170 | 4128 |
+| W4A16 decode, tok/s | 106.82 | 110.34 | |
+
+The fused norm is bit-identical: 300 greedy tokens are byte-identical with the fusion on and off, for W4A4 and W4A16, and identical to Step 38's replay.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -877,6 +889,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Vector loads in the paged v2 partial kernel; page-table scalars as template arguments | no gain, Step 37; parked / reverted |
 | Decode-graph replay (#3668) in the raw-completion engine, to remove the per-step MLX graph rebuild | done, Step 38 (W4A4 115.6 to 129.5 tok/s; W16 108.5 to 107); needed `is_equivalent` on the W4A4 primitive and device copies of captured constants |
 | Server per-step overhead (c=1 greedy TPOT 12.3 ms against 7.7 ms a token in the bench) | open, Step 38 |
+| Next-layer input norm fused on the paged decode path (`forward_batched_decode`), plus the final norm | done, Step 39 (W4A4 129.4 to 134.3, W16 106.8 to 110.3 tok/s; bit-identical) |
 | Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |

@@ -178,15 +178,23 @@ impl DecoderLayer {
         shared_kv: Option<&BatchedSharedKv>,
         layer_idx: usize,
         profile_subops: bool,
-    ) -> (UniquePtr<MlxArray>, Option<BatchedSharedKv>) {
+        normed_input: Option<UniquePtr<MlxArray>>,
+        next_norm: Option<&mlxcel_core::layers::RMSNorm>,
+    ) -> (
+        UniquePtr<MlxArray>,
+        Option<BatchedSharedKv>,
+        Option<UniquePtr<MlxArray>>,
+    ) {
         let mut timer = SubopTimer::new(profile_subops, layer_idx);
-        let attention_input = self.input_layernorm.forward(x);
+        // The previous layer's fused kernel may already have normalized `x`
+        // with this layer's input norm (bit-identical to the norm below).
+        let attention_input = normed_input.unwrap_or_else(|| self.input_layernorm.forward(x));
         timer.tick("input_layernorm", &attention_input);
         let (attention, stored_kv) =
             self.self_attn
                 .forward_batched_decode(&attention_input, caches, shared_kv);
         timer.tick("self_attn", &attention);
-        let hidden = self.finish_layer(
+        let (hidden, next_normed) = self.finish_layer_with_next(
             x,
             &attention,
             per_layer_input,
@@ -194,8 +202,9 @@ impl DecoderLayer {
             false,
             layer_idx,
             false,
+            next_norm,
         );
-        (hidden, stored_kv)
+        (hidden, stored_kv, next_normed)
     }
 }
 
@@ -224,6 +233,7 @@ impl Gemma4TextModel {
         let profile_subops = std::env::var_os("MLXCEL_PROFILE_LAYER_SUBOPS").is_some();
         let mut shared_kv_store: HashMap<usize, BatchedSharedKv> = HashMap::new();
         let layer_count = self.layers.len();
+        let mut normed: Option<UniquePtr<MlxArray>> = None;
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let shared_kv = layer
                 .self_attn
@@ -243,15 +253,27 @@ impl Gemma4TextModel {
                 .map(|caches| &mut caches.as_mut()[layer_idx])
                 .collect();
             let started = profile_per_layer.then(std::time::Instant::now);
-            let (next_hidden, stored_kv) = layer.forward_batched_decode(
+            // The next layer's input norm, or the final norm after the last
+            // layer, runs in this layer's post-feed-forward kernel where it
+            // can (`gemma_norm_add_scale_norm`); not when the per-layer timing
+            // evaluates each layer on its own.
+            let next_norm = (!profile_per_layer).then(|| {
+                self.layers
+                    .get(layer_idx + 1)
+                    .map_or(&self.norm, |next| &next.input_layernorm)
+            });
+            let (next_hidden, stored_kv, next_normed) = layer.forward_batched_decode(
                 &hidden,
                 &mut layer_caches,
                 layer_input.as_deref(),
                 shared_kv,
                 layer_idx,
                 profile_subops,
+                normed.take(),
+                next_norm,
             );
             hidden = next_hidden;
+            normed = next_normed;
             if let Some(started) = started {
                 mlxcel_core::eval(&hidden);
                 eprintln!(
@@ -265,7 +287,7 @@ impl Gemma4TextModel {
             }
             mlxcel_core::utils::pipeline_hint(&hidden, layer_idx, layer_count);
         }
-        self.norm.forward(&hidden)
+        normed.unwrap_or_else(|| self.norm.forward(&hidden))
     }
 }
 
