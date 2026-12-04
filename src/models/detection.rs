@@ -823,20 +823,22 @@ const BAILING_HYBRID_V2_5_ARCHITECTURE: &str = "BailingMoeV2_5ForCausalLM";
 
 /// `architectures[0]` of the Ling-3.0 / Ling-3.1-flash stack that shares the
 /// `bailing_hybrid` `model_type` but is a different architecture (#2385).
-const BAILING_HYBRID_V3_ARCHITECTURE: &str = "BailingMoeV3ForCausalLM";
+const BAILING_HYBRID_V3_ARCHITECTURE: &str =
+    crate::models::bailing_moe_v3::BAILING_MOE_V3_ARCHITECTURE;
 
 /// Classify a `bailing_hybrid` config by its `architectures[0]`.
 ///
 /// `BailingMoeV2_5ForCausalLM` (and an absent or empty list) is the GLA plus
-/// MLA stack this crate implements. `BailingMoeV3ForCausalLM` is Ling-3.0 /
-/// Ling-3.1-flash: KDA plus head-gated MLA with no GLA, tracked in #2385.
-/// Loading it here would run the wrong recurrence and wrong attention on
-/// weights that still decode fluent text, so it is refused by name rather than
-/// silently routed onto the V2.5 path.
+/// MLA stack of Ling-2.6-flash. `BailingMoeV3ForCausalLM` is Ling-3.0 /
+/// Ling-3.1-flash: KDA plus head-gated MLA with no GLA (#2385), a different
+/// decoder that the same `model_type` string cannot tell apart. Loading either
+/// on the other's decoder would run the wrong attention and recurrence on
+/// weights that still decode fluent text, which is why the dispatch reads
+/// `architectures`, as mlx-lm's `MODEL_ARCHITECTURE_REMAPPING` does.
 ///
-/// Any other architecture string under this `model_type` is likewise refused:
-/// there is no third spelling of this stack, and guessing would repeat the
-/// silent-wrong-model failure the named V3 error exists to prevent.
+/// Any other architecture string under this `model_type` is refused: there is
+/// no third spelling of these stacks, and guessing would repeat the
+/// silent-wrong-model failure the architecture dispatch exists to prevent.
 pub(crate) fn bailing_hybrid_model_type(v: &Value) -> Result<ModelType> {
     let architecture = v
         .get("architectures")
@@ -847,19 +849,12 @@ pub(crate) fn bailing_hybrid_model_type(v: &Value) -> Result<ModelType> {
         Some(BAILING_HYBRID_V2_5_ARCHITECTURE) => Ok(ModelType::BailingHybrid),
         // mlx-lm's own V2.5 reference exposes no `architectures` entry at all.
         None => Ok(ModelType::BailingHybrid),
-        Some(BAILING_HYBRID_V3_ARCHITECTURE) => Err(anyhow::anyhow!(
-            "this checkpoint declares architectures[0] = BailingMoeV3ForCausalLM under \
-             model_type \"bailing_hybrid\". Ling-3.0 (bailing_moe_v3) is not supported yet: it is \
-             a KDA plus head-gated MLA stack with no GLA, tracked in #2385, and loading it on the \
-             Ling-2.6-flash decoder would run the wrong attention and recurrence on weights that \
-             still decode plausible text. Use a Ling-2.6-flash checkpoint \
-             (BailingMoeV2_5ForCausalLM) until #2385 lands."
-        )),
+        Some(BAILING_HYBRID_V3_ARCHITECTURE) => Ok(ModelType::BailingMoeV3),
         Some(other) => Err(anyhow::anyhow!(
             "config.json declares model_type \"bailing_hybrid\" with architectures[0] = \
-             {other:?}, which is neither BailingMoeV2_5ForCausalLM (Ling-2.6-flash, supported) nor \
-             BailingMoeV3ForCausalLM (Ling-3.0, not supported yet, #2385). Refusing rather than \
-             loading an unknown architecture on the Ling-2.6-flash decoder."
+             {other:?}, which is neither BailingMoeV2_5ForCausalLM (Ling-2.6-flash) nor \
+             BailingMoeV3ForCausalLM (Ling-3.0 / Ling-3.1-flash). Refusing rather than loading \
+             an unknown architecture on either Bailing hybrid decoder."
         )),
     }
 }

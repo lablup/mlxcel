@@ -153,6 +153,15 @@ fn a_restored_quantized_state_reproduces_a_cold_split_prefill_bit_for_bit() {
 /// that prefix builds, while the sliding ring is unwrapped. Under a label
 /// that leaves the ring holding plain rows, that used to be refused because
 /// of the label alone.
+///
+/// The donor forwards the prefix it keeps and the tokens the cut drops as two
+/// calls, so the kept rows come out of the same forward the control runs.
+/// From a single forward they would not be bit-identical on Metal: a cold
+/// 32-token prefill gives rows 16 to 30 logits that differ in the last bits
+/// from a cold 31-token prefill of the same tokens, at any window and in
+/// `Fp16` as well (#3652). That is the prefill-split difference any prompt
+/// cache hit already carries, not one the cut makes, and comparing against it
+/// would measure the backend's matmul rather than the truncation.
 #[test]
 fn a_truncated_quantized_restore_reproduces_a_cold_prefill_of_the_prefix() {
     let _guard = mlx_test_guard();
@@ -160,7 +169,10 @@ fn a_truncated_quantized_restore_reproduces_a_cold_prefill_of_the_prefix() {
         for (stored, target) in [(6, 4), (6, 1), (6, 6), (window, window - 1)] {
             let tokens = ids(0..stored + 4);
             let what = format!("{mode:?}, window {window}, {stored} tokens cut to {target}");
-            let (donor, donor_seq) = cold(window, mode, 5, &tokens[..stored as usize]);
+            let (donor, donor_seq) = cold(window, mode, 5, &tokens[..target as usize]);
+            if stored > target {
+                let _ = logit_bytes(&donor, donor_seq, &tokens[target as usize..stored as usize]);
+            }
             let snapshot = donor
                 .snapshot_sequence_state(donor_seq, stored as usize)
                 .unwrap_or_else(|| panic!("{what}: the state must be donated"));

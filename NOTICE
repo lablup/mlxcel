@@ -54,6 +54,19 @@ moss-image-mlx NOTICE file, as required by Apache License 2.0 Section 4(d):
     torch_randn.py and the strip-decoding VAE are adapted from felix-ab/flux3-mlx (Apache License 2.0).
 
 
+FLUX.3 Image Klein (mlx-vlm, Black Forest Labs)
+-----------------------------------------------
+
+The FLUX.3 Image Klein port under src/imagegen/flux3/ derives from
+mlx-vlm's mlx_vlm/models/flux3 (Blaizzy/mlx-vlm#2537), covered by the MIT
+notice in the mlx-lm, mlx-vlm, and mlx-audio section below. mlx-vlm in turn
+credits Black Forest Labs' reference implementation,
+https://github.com/black-forest-labs/flux-3-image-klein, Copyright Black
+Forest Labs, licensed under the Apache License, Version 2.0. The FLUX.3 model
+weights are not distributed with mlxcel; they are published under the FLUX
+Kommunity License and are gated on the Hugging Face Hub.
+
+
 mlx-lm, mlx-vlm, and mlx-audio
 ------------------------------
 

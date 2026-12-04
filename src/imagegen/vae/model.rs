@@ -438,7 +438,7 @@ impl Flux2Vae {
     /// normalization of patchified latents `[B, 4C, H, W]` and unpatchify them
     /// to `[B, C, 2H, 2W]`, ready for [`Self::decode`] (whole or tiled).
     ///
-    /// Used by: Flux2, Bonsai (tiled decode), and `decode_packed_latents`.
+    /// Used by: Flux2, Bonsai (tiled decode), Flux3, and `decode_packed_latents`.
     pub fn denormalize_packed_latents(&self, packed: &MlxArray) -> Result<UniquePtr<MlxArray>> {
         let packed = squeeze_frames(packed)?;
         let (mean, std) = self.bn_mean_std()?;
@@ -449,7 +449,7 @@ impl Flux2Vae {
     /// Upstream `_bn_normalize_vae_encoded_latents`: `(x - mean) / std` on
     /// patchified encoder latents, with the statistics cast to `x`'s dtype.
     ///
-    /// Used by: Flux2 (edit reference latents), Bonsai, ErnieImage, IDOL.
+    /// Used by: Flux2 (edit reference latents), Bonsai, ErnieImage, Flux3, IDOL.
     pub fn bn_normalize(&self, latents: &MlxArray) -> Result<UniquePtr<MlxArray>> {
         let (mean, std) = self.bn_mean_std()?;
         let dt = mlxcel_core::array_dtype(latents);

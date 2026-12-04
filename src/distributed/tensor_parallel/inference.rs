@@ -280,6 +280,10 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         // split and the model-owned per-sequence state, neither of which the
         // generic shard rules name.
         ModelType::BailingHybrid => "bailing_hybrid",
+        // Same refusal as `BailingHybrid`: the KDA layers carry a recurrent
+        // state and the MLA layers a split `kv_b_proj`. The config shares its
+        // `model_type` string.
+        ModelType::BailingMoeV3 => "bailing_hybrid",
         ModelType::Omoikane => "omoikane",
         // Not shardable by the generic transformer plan: the experts live
         // under `mlp.experts` and the sliding layers carry a rotating cache,
