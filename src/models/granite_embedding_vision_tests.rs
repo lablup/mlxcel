@@ -493,6 +493,10 @@ mod synthetic {
         {
             vocab.insert((*word).to_string(), json!(id));
         }
+        // The added tokens must also sit in the model vocabulary, or the
+        // tokenizer assigns them the next free ids instead.
+        vocab.insert("<row>".to_string(), json!(ROW_TOKEN));
+        vocab.insert("<image>".to_string(), json!(IMAGE_TOKEN));
         let added = |id: u32, content: &str| {
             json!({"id": id, "content": content, "single_word": false, "lstrip": false,
                    "rstrip": false, "normalized": false, "special": true})
