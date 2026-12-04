@@ -898,6 +898,18 @@ pub(crate) fn submit_next_turn_warmup(
     if state.chat_template.kimi_k3().is_some() {
         return;
     }
+    // Qwen4 opts out only for the requests its data-segment path handles: a
+    // control spelling in message text makes the follow-up's ids final, and
+    // the flat-tokenized warm-up probe would turn that spelling into protocol
+    // tokens, so the entry can never match (issue #3767).
+    if crate::server::chat_request::qwen4_warmup_never_matches(
+        &state.chat_template,
+        request,
+        reply,
+        reply_reasoning,
+    ) {
+        return;
+    }
     let Some(history) = crate::server::chat_request::render_next_turn_history(
         &state.chat_template,
         request,

@@ -37,7 +37,8 @@
 use serde_json::{Map, Value, json};
 
 use mlxcel_core::drafter::{
-    DrafterError, QWEN4_EXP_MODEL_TYPE, QWEN4_EXP_MTP_MODEL_TYPE, strip_qwen4_exp_mtp_prefix,
+    DrafterError, QWEN4_EXP_FAMILY_MODEL_TYPES, QWEN4_EXP_MODEL_TYPE, QWEN4_EXP_MTP_MODEL_TYPE,
+    is_qwen4_exp_family_model_type, strip_qwen4_exp_mtp_prefix,
 };
 
 use super::qwen4_exp::config::QWEN_SPARSE_ATTENTION;
@@ -139,7 +140,9 @@ impl Qwen4ExpMtpConfig {
             .and_then(Value::as_bool)
             .or_else(|| object.get("tie_word_embeddings").and_then(Value::as_bool))
             .unwrap_or(false);
-        let config: Qwen4ExpConfig = serde_json::from_value(Value::Object(text))
+        let mut text = Value::Object(text);
+        super::qwen4_exp::config::normalize_qwen4_moe_text_config(&mut text);
+        let config: Qwen4ExpConfig = serde_json::from_value(text)
             .map_err(|error| format!("Qwen4ExpMtpConfig.text_config: {error}"))?;
         let layer = config
             .resolve()
@@ -168,10 +171,11 @@ impl Qwen4ExpMtpConfig {
             .as_object()
             .ok_or_else(|| "Qwen4ExpMtpConfig: config.json must be a JSON object".to_string())?;
         let model_type = object.get("model_type").and_then(Value::as_str);
-        if model_type != Some(QWEN4_EXP_MODEL_TYPE) {
+        if !model_type.is_some_and(is_qwen4_exp_family_model_type) {
             return Err(format!(
                 "Qwen4ExpMtpConfig: an embedded MTP head is read from a {QWEN4_EXP_MODEL_TYPE:?} \
-                 target config, got model_type {model_type:?}"
+                 family target config ({QWEN4_EXP_FAMILY_MODEL_TYPES:?}), got model_type \
+                 {model_type:?}"
             ));
         }
         let mut text: Map<String, Value> = object

@@ -99,7 +99,7 @@ roofline, while per-request decode rate falls proportionally. The defaults:
   sliding/full attention split, and its DeepStack state is keyed by sequence
   id as well (#2567). ERNIE decode always
   uses the text expert bank; its image-token expert dispatch remains prefill
-  only. The tensor-parallel Llama, Qwen 3, Qwen 3.5,
+  only. The tensor-parallel Llama, Qwen 3, Qwen 3 MoE, Qwen 3.5,
   Gemma 3, ERNIE 4.5, and
   Hunyuan v1 dense runtimes also share one native decode graph across active
   rows at each rank and layer. Phi-3V, Phi-4-SigLIP, Granite Vision,

@@ -1835,7 +1835,7 @@ impl SwitchGLU {
     /// MLX's default lhs is that same arange, so leaving it to MLX costs three
     /// small index nodes per projection on the prefill graph and nothing else.
     ///
-    /// Used by: AfMoE, BailingMoe, BailingMoeLinear, Cohere2Moe, Dbrx,
+    /// Used by: AfMoE, BailingMoe, BailingMoeLinear, BailingMoeV3, Cohere2Moe, Dbrx,
     ///          DeepSeekV2, DeepSeekV3, DeepSeekV32, Dots1, Ernie4_5MoeVL,
     ///          GLM4Moe, GraniteMoeHybrid, Jamba, KimiK3, KimiLinear, Klear,
     ///          Kolibri1, Laguna, Lfm2, LongcatFlashNgram, Mellum, MiniMax, Mistral4,
@@ -2155,7 +2155,7 @@ impl SwitchGLU {
     /// else, so Kimi K3's SiTU experts stay on the gather path). Gated by the
     /// caller (`MLXCEL_FUSED_MOE`).
     ///
-    /// Used by: AfMoE, BailingMoe, Cohere2Moe, Dbrx, Dots1, GraniteMoeHybrid,
+    /// Used by: AfMoE, BailingMoe, BailingMoeV3, Cohere2Moe, Dbrx, Dots1, GraniteMoeHybrid,
     ///          Inkling, Klear, Kolibri1, Laguna, Lfm2, Mellum, MiniMax, Mixtral,
     ///          OLMoE, PhiMoE, Qwen2Moe, Qwen3Moe, and Qwen3VLMoE
     pub fn forward_fused_kernel(
@@ -2659,7 +2659,7 @@ pub fn group_mask_scores(scores: &MlxArray, n_group: i32, topk_group: i32) -> Un
 /// `topk_group == n_group` and the unmasked fallback for an out-of-range pair.
 ///
 /// Used by: [`group_mask_scores`], BailingMoe and BailingMoeLinear (`Zero`),
-///          Bailing Hybrid and Omoikane (`NegInf`).
+///          Bailing Hybrid, BailingMoeV3 and Omoikane (`NegInf`).
 pub fn group_mask_scores_with_fill(
     scores: &MlxArray,
     n_group: i32,
