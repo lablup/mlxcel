@@ -20,27 +20,27 @@
 //! rotates the **trailing** `qk_rope_head_dim` lanes, FP8 fake-quantizes the
 //! KV (block 32) into the window, and attends over
 //!
-//! * the window rows `window_idx` picks (always the query's causal window),
+//! * the rows inside each query's causal sliding window,
 //! * plus the compressed rows the indexer's top-k picks, when this layer has
 //!   a compression ratio and compressed rows exist.
 //!
 //! The attention softmax runs in float32 with per-head learned sinks. The
 //! output is inversely rotated before the block-diagonal `o_a_proj`
-//! (`o_groups`-way SwitchLinear) and `o_b_proj`.
+//! (`o_groups` independent projections) and `o_b_proj`.
 //!
 //! Window-only layers (`ratio == 0`) use `rope_theta` with no YaRN.
 //! Compressing layers use `compress_rope_theta` with the config's
 //! `rope_scaling`. Compressed rows are FP4 e2m1 fake-quantized (block 16,
 //! e4m3 scale); index queries and keys use FP4 e2m1 (block 32, ue8m0).
 
-use mlxcel_core::layers::{RMSNorm, UnifiedLinear};
+use mlxcel_core::layers::{MultiLinear, RMSNorm, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use crate::models::switch_layers::{SwitchLinear, prepare_gather_indices};
-
 use super::compress::Compressor;
-use super::fakequant::{fake_quant_fp4_e4m3, fake_quant_fp4_ue8m0, fake_quant_fp8_ue8m0};
+use super::fakequant::{
+    fake_quant_fp4_e4m3, fake_quant_fp4_ue8m0, fake_quant_fp8_ue8m0, linear_input_fp8,
+};
 use super::indexer::Indexer;
 use super::rope::V41Rope;
 use super::{ModelArgs, V41LayerCache, get_weight_copy};
@@ -75,7 +75,7 @@ pub(crate) struct V41Attention {
     q_b_proj: UnifiedLinear,
     kv_proj: UnifiedLinear,
     kv_norm: RMSNorm,
-    o_a_proj: SwitchLinear,
+    o_a_proj: MultiLinear,
     o_b_proj: UnifiedLinear,
     sinks: UniquePtr<MlxArray>,
     rope: V41Rope,
@@ -170,7 +170,7 @@ impl V41Attention {
                 get_weight_copy(weights, &format!("{prefix}.kv_norm.weight"))?,
                 args.rms_norm_eps,
             ),
-            o_a_proj: SwitchLinear::from_weights(
+            o_a_proj: MultiLinear::from_weights(
                 weights,
                 &format!("{prefix}.o_a_proj"),
                 args.group_size(),
@@ -193,26 +193,25 @@ impl V41Attention {
         &self,
         x: &MlxArray,
         start_pos: i32,
-        window_idx: &MlxArray,
         cache: &mut V41LayerCache,
         shared: &mut SharedState,
     ) -> UniquePtr<MlxArray> {
         let shape = mlxcel_core::array_shape(x);
         let (b, l) = (shape[0], shape[1]);
 
-        let q_residual = self.q_a_norm.forward(&self.q_a_proj.forward(x));
+        let input = linear_input_fp8(x);
+        let q_residual = self.q_a_norm.forward(&self.q_a_proj.forward(&input));
+        let q_residual = linear_input_fp8(&q_residual);
         let q = self.q_b_proj.forward(&q_residual);
         let q = mlxcel_core::reshape(&q, &[b, l, self.num_heads, self.head_dim]);
         let q = self.rope.apply(&q, start_pos, 1.0, false);
 
-        let kv = self.kv_norm.forward(&self.kv_proj.forward(x));
+        let kv = self.kv_norm.forward(&self.kv_proj.forward(&input));
         let kv = self.rope.apply(&kv, start_pos, 1.0, false);
         let kv = fake_quant_fp8_ue8m0(&kv, 32).expect("head width is a multiple of 32");
         let window = cache.update_window(&kv);
 
-        let mut kvs: Vec<UniquePtr<MlxArray>> = vec![window];
-        let mut indices: Vec<UniquePtr<MlxArray>> = vec![mlxcel_core::copy(window_idx)];
-
+        let mut pool = None;
         if self.ratio > 0 {
             if self.is_kv_source {
                 self.compress(x, start_pos, cache, shared);
@@ -236,35 +235,30 @@ impl V41Attention {
             if let (Some(compressed), Some(topk)) = (compressed, topk)
                 && mlxcel_core::array_shape(topk).last().copied().unwrap_or(0) > 0
             {
-                kvs.push(mlxcel_core::copy(compressed));
-                indices.push(mlxcel_core::copy(topk));
+                pool = Some((compressed, topk));
             }
         }
-
-        let outputs: Vec<&MlxArray> = kvs.iter().map(|kv| &**kv).collect();
-        let index_refs: Vec<&MlxArray> = indices.iter().map(|idx| &**idx).collect();
-        let out = sparse_attention(&q, &outputs, &index_refs, &self.sinks, self.scale);
+        let out = attend_window(
+            &q,
+            &window,
+            cache.window_size,
+            pool,
+            &self.sinks,
+            self.scale,
+        );
         let out = self.rope.apply(&out, start_pos, 1.0, true);
 
         // Block-diagonal output projection: one group per o_groups slice.
         let heads_per_group = self.num_heads / self.o_groups;
         let grouped = mlxcel_core::reshape(
             &out,
-            &[b * l, self.o_groups, 1, heads_per_group * self.head_dim],
+            &[b, l, self.o_groups, heads_per_group * self.head_dim],
         );
-        let group_ids = mlxcel_core::broadcast_to(
-            &mlxcel_core::reshape(
-                &mlxcel_core::arange_i32(0, self.o_groups, 1),
-                &[1, self.o_groups],
-            ),
-            &[b * l, self.o_groups],
-        );
-        let gather = prepare_gather_indices(&grouped, &group_ids);
-        let projected =
-            self.o_a_proj
-                .forward_indexed(&grouped, gather.lhs.as_deref(), &gather.rhs, false);
+        let grouped = mlxcel_core::transpose_axes(&grouped, &[0, 2, 1, 3]);
+        let projected = self.o_a_proj.forward(&grouped);
+        let projected = mlxcel_core::transpose_axes(&projected, &[0, 2, 1, 3]);
         let projected = mlxcel_core::reshape(&projected, &[b, l, self.o_groups * self.o_lora_rank]);
-        self.o_b_proj.forward(&projected)
+        self.o_b_proj.forward(&linear_input_fp8(&projected))
     }
 
     fn compress(
@@ -306,64 +300,69 @@ impl V41Attention {
     }
 }
 
-/// Gather each query's rows from one KV array: `[B, K, D]`, indices
-/// `[B, L, k]` (-1 picks nothing) -> `[B, L, k, D]`.
-fn gather_rows(values: &MlxArray, indices: &MlxArray) -> UniquePtr<MlxArray> {
-    let shape = mlxcel_core::array_shape(indices);
-    let (b, l, k) = (shape[0], shape[1], shape[2]);
-    let d = mlxcel_core::array_shape(values)[2];
-    let safe = mlxcel_core::maximum(indices, &mlxcel_core::from_slice_i32(&[0], &[1]));
-    let flat = mlxcel_core::reshape(&safe, &[b, l * k]);
-    let expanded = mlxcel_core::expand_dims(&flat, -1);
-    let expanded = mlxcel_core::broadcast_to(&expanded, &[b, l * k, d]);
-    let gathered = mlxcel_core::take_along_axis(values, &expanded, 1);
-    mlxcel_core::reshape(&gathered, &[b, l, k, d])
-}
-
-/// Float32 softmax attention over the gathered window and compressed rows,
-/// sharing one log-normalizer with the per-head sinks.
-fn sparse_attention(
+/// Bound prefill attention to a window-sized query chunk, with exactly the
+/// preceding keys visible to its first query. Compressed indices stay relative
+/// to the shared pool when slicing the query axis.
+pub(super) fn attend_window(
     q: &MlxArray,
-    kvs: &[&MlxArray],
-    indices: &[&MlxArray],
+    kv: &MlxArray,
+    window: i32,
+    pool: Option<(&MlxArray, &MlxArray)>,
     sinks: &MlxArray,
     scale: f32,
 ) -> UniquePtr<MlxArray> {
-    let q_shape = mlxcel_core::array_shape(q);
-    let (b, l, h, _d) = (q_shape[0], q_shape[1], q_shape[2], q_shape[3]);
-    let mut keys: Option<UniquePtr<MlxArray>> = None;
-    let mut mask: Option<UniquePtr<MlxArray>> = None;
-    for (kv, idx) in kvs.iter().zip(indices.iter()) {
-        let gathered = mlxcel_core::astype(&gather_rows(kv, idx), mlxcel_core::dtype::FLOAT32);
-        let valid = mlxcel_core::greater_equal(idx, &mlxcel_core::from_slice_i32(&[0], &[1]));
-        keys = Some(match keys {
-            None => gathered,
-            Some(acc) => mlxcel_core::concatenate(&acc, &gathered, 2),
-        });
-        mask = Some(match mask {
-            None => valid,
-            Some(acc) => mlxcel_core::concatenate(&acc, &valid, -1),
-        });
+    let length = mlxcel_core::array_shape(q)[1];
+    let history = mlxcel_core::array_shape(kv)[1] - length;
+    let mut chunks = Vec::new();
+    for start in (0..length).step_by(window as usize) {
+        let end = start.saturating_add(window).min(length);
+        let first = (history + start - window + 1).max(0);
+        let kv_rows = mlxcel_core::utils::slice_axis(kv, 1, first, history + end);
+        let keys = mlxcel_core::expand_dims(&kv_rows, 1);
+        let rows = mlxcel_core::utils::slice_axis(q, 1, start, end);
+        let queries = mlxcel_core::transpose_axes(&rows, &[0, 2, 1, 3]);
+        let pos = mlxcel_core::expand_dims(
+            &mlxcel_core::arange_i32(history + start, history + end, 1),
+            -1,
+        );
+        let cols = mlxcel_core::arange_i32(first, history + end, 1);
+        let distance = mlxcel_core::subtract(&pos, &cols);
+        let zero = mlxcel_core::from_slice_i32(&[0], &[1]);
+        let valid = mlxcel_core::logical_and(
+            &mlxcel_core::greater_equal(&distance, &zero),
+            &mlxcel_core::less(&distance, &mlxcel_core::from_slice_i32(&[window], &[1])),
+        );
+        let out = if let Some((latents, indices)) = pool {
+            let idx = mlxcel_core::utils::slice_axis(indices, 1, start, end);
+            let keep = mlxcel_core::expand_dims(&mlxcel_core::greater_equal(&idx, &zero), 1);
+            let additive = |mask: &MlxArray| {
+                mlxcel_core::where_cond(mask, &scalar_f32(0.0), &scalar_f32(f32::MIN))
+            };
+            super::super::deepseek_v4::sparse_pooled_attention(
+                &queries,
+                &keys,
+                latents,
+                &mlxcel_core::maximum(&idx, &zero),
+                Some(&additive(&valid)),
+                Some(&additive(&keep)),
+                scale,
+                sinks,
+            )
+        } else {
+            let sinks = mlxcel_core::astype(sinks, mlxcel_core::array_dtype(&queries));
+            unsafe {
+                mlxcel_core::fast_scaled_dot_product_attention_with_sinks(
+                    &queries, &keys, &keys, scale, &*valid, &*sinks,
+                )
+            }
+        };
+        chunks.push(mlxcel_core::transpose_axes(&out, &[0, 2, 1, 3]));
     }
-    let keys = keys.expect("the window always contributes keys");
-    let mask = mask.expect("the window always contributes a mask");
-    let total = mlxcel_core::array_shape(&keys)[2];
-
-    let q_f = mlxcel_core::astype(q, mlxcel_core::dtype::FLOAT32);
-    let keys_t = mlxcel_core::transpose_axes(&keys, &[0, 1, 3, 2]);
-    let scores = mlxcel_core::multiply_scalar(&mlxcel_core::matmul(&q_f, &keys_t), scale);
-    let mask = mlxcel_core::expand_dims(&mask, 2);
-    let mask = mlxcel_core::broadcast_to(&mask, &[b, l, h, total]);
-    let neg_inf = scalar_f32(f32::NEG_INFINITY);
-    let masked = mlxcel_core::where_cond(&mask, &scores, &neg_inf);
-
-    let normalizer = mlxcel_core::logsumexp_axis(&masked, -1, true);
-    let sinks = mlxcel_core::reshape(
-        &mlxcel_core::astype(sinks, mlxcel_core::dtype::FLOAT32),
-        &[1, 1, h, 1],
-    );
-    let normalizer = mlxcel_core::logaddexp(&normalizer, &sinks);
-    let weights = mlxcel_core::exp(&mlxcel_core::subtract(&masked, &normalizer));
-    let out = mlxcel_core::matmul(&weights, &keys);
-    mlxcel_core::astype(&out, mlxcel_core::array_dtype(q))
+    if chunks.len() == 1 {
+        return chunks.pop().unwrap();
+    }
+    if chunks.is_empty() {
+        return mlxcel_core::copy(q);
+    }
+    mlxcel_core::concatenate_many(&chunks.iter().map(|x| &**x).collect::<Vec<_>>(), 1)
 }

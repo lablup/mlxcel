@@ -20,17 +20,13 @@ use mlxcel_core::layers::RMSNorm;
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
-use crate::models::deepseek_v4::hyper::{HyperConnection, hc_expand};
+use crate::models::deepseek_v4::hyper::HyperConnection;
 
 use super::attention::{SharedState, V41Attention};
 use super::engram::EngramHistory;
 use super::engram_apply::Engram;
 use super::moe::V41Moe;
 use super::{ModelArgs, get_weight_copy};
-
-fn scalar_i32(value: i32) -> UniquePtr<MlxArray> {
-    mlxcel_core::from_slice_i32(&[value], &[1])
-}
 
 /// Collapse the hyper-connection streams with a supplied `pre` mix.
 pub(crate) fn hc_collapse(streams: &MlxArray, pre: &MlxArray) -> UniquePtr<MlxArray> {
@@ -41,31 +37,28 @@ pub(crate) fn hc_collapse(streams: &MlxArray, pre: &MlxArray) -> UniquePtr<MlxAr
     mlxcel_core::astype(&mlxcel_core::sum_axis(&weighted, 2, false), dtype)
 }
 
-/// The window rows each query attends to, `-1` for none. The window holds the
-/// previous impl rows then this call's.
-pub(crate) fn window_indices(previous: i32, length: i32, window: i32) -> UniquePtr<MlxArray> {
-    let width = window.min(previous + length);
-    let end = mlxcel_core::add(
-        &mlxcel_core::arange_i32(0, length, 1),
-        &scalar_i32(previous),
+/// Expand the residual using FP32 products rounded before the reduction.
+fn hc_expand(
+    x: &MlxArray,
+    residual: &MlxArray,
+    post: &MlxArray,
+    comb: &MlxArray,
+) -> UniquePtr<MlxArray> {
+    let fp32 = mlxcel_core::dtype::FLOAT32;
+    let residual = mlxcel_core::expand_dims(&mlxcel_core::astype(residual, fp32), -2);
+    let mixed = mlxcel_core::sum_axis(
+        &mlxcel_core::multiply(&mlxcel_core::expand_dims(comb, -1), &residual),
+        2,
+        false,
     );
-    let start = mlxcel_core::maximum(
-        &mlxcel_core::add(
-            &mlxcel_core::subtract(&end, &scalar_i32(window)),
-            &scalar_i32(1),
-        ),
-        &scalar_i32(0),
+    let branch = mlxcel_core::multiply(
+        &mlxcel_core::expand_dims(post, -1),
+        &mlxcel_core::expand_dims(&mlxcel_core::astype(x, fp32), 2),
     );
-    let start = mlxcel_core::reshape(&start, &[length, 1]);
-    let cols = mlxcel_core::reshape(&mlxcel_core::arange_i32(0, width, 1), &[1, width]);
-    let indices = mlxcel_core::add(
-        &mlxcel_core::broadcast_to(&start, &[length, width]),
-        &mlxcel_core::broadcast_to(&cols, &[length, width]),
-    );
-    let end = mlxcel_core::reshape(&end, &[length, 1]);
-    let end = mlxcel_core::broadcast_to(&end, &[length, width]);
-    let keep = mlxcel_core::less_equal(&indices, &end);
-    mlxcel_core::where_cond(&keep, &indices, &scalar_i32(-1))
+    mlxcel_core::astype(
+        &mlxcel_core::add(&mixed, &branch),
+        mlxcel_core::array_dtype(x),
+    )
 }
 
 /// Per-layer state: window, closed compressed groups and index keys, and the
@@ -78,7 +71,7 @@ pub struct V41LayerCache {
     pub(crate) pending_kv: Option<UniquePtr<MlxArray>>,
     pub(crate) pending_gate: Option<UniquePtr<MlxArray>>,
     pub(crate) engram_history: EngramHistory,
-    window_size: i32,
+    pub(crate) window_size: i32,
     /// The open speculation transaction, if any (issue #3262).
     speculation: Option<Speculation>,
 }
@@ -276,8 +269,7 @@ impl V41LayerCache {
             )
     }
 
-    /// Append `kv` (`[B, L, D]`) and return the untrimmed window that the
-    /// model's `window_idx` indexes. Storage keeps only the last rows.
+    /// Append `kv` (`[B, L, D]`) and return the previous window plus all new rows. Storage keeps only the last rows.
     pub(crate) fn update_window(&mut self, kv: &MlxArray) -> UniquePtr<MlxArray> {
         let window = match self.window.take() {
             Some(previous) => mlxcel_core::concatenate(&previous, kv, 1),
@@ -293,13 +285,6 @@ impl V41LayerCache {
         ));
         self.offset += mlxcel_core::array_shape(kv)[1];
         window
-    }
-
-    pub(crate) fn window_len(&self) -> i32 {
-        self.window
-            .as_ref()
-            .map(|w| mlxcel_core::array_shape(w)[1])
-            .unwrap_or(0)
     }
 
     pub(crate) fn eval_state(&self) {
@@ -391,7 +376,6 @@ impl V41Block {
         streams: &MlxArray,
         pre_mix: &MlxArray,
         start_pos: i32,
-        window_idx: &MlxArray,
         cache: &mut V41LayerCache,
         shared: &mut SharedState,
         image_mask: Option<&MlxArray>,
@@ -399,7 +383,7 @@ impl V41Block {
         let (attn_pre, attn_post, attn_comb) = self.attn_hc.coefficients(streams);
         let x = hc_collapse(streams, pre_mix);
         let x = self.input_layernorm.forward(&x);
-        let x = self.attn.forward(&x, start_pos, window_idx, cache, shared);
+        let x = self.attn.forward(&x, start_pos, cache, shared);
         let streams = hc_expand(&x, streams, &attn_post, &attn_comb);
 
         let (ffn_pre, ffn_post, ffn_comb) = self.ffn_hc.coefficients(&streams);

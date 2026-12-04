@@ -311,8 +311,15 @@ impl Indexer {
             return (topk, out_candidates);
         }
         let k = self.index_topk.min(n).max(1);
-        let order = mlxcel_core::argpartition(&mlxcel_core::negative(&scores), k - 1, -1);
-        let chosen = mlxcel_core::utils::slice_axis(&order, -1, 0, k);
+        // The sparse dot product accumulates the selected rows in position
+        // order. Preserve that order even while all cached rows fit in top-k.
+        let chosen = if k == n {
+            mlxcel_core::broadcast_to(&cols, &[b, l, n])
+        } else {
+            let order = mlxcel_core::argsort(&mlxcel_core::negative(&scores), -1);
+            let top = mlxcel_core::utils::slice_axis(&order, -1, 0, k);
+            mlxcel_core::sort(&top, -1)
+        };
         let neg_one = scalar_i32(-1);
         let lens3 = mlxcel_core::reshape(&lens, &[1, l, 1]);
         let lens3 = mlxcel_core::broadcast_to(&lens3, &[b, l, k]);
