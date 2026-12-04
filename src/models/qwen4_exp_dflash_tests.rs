@@ -46,10 +46,15 @@ fn values(array: &MlxArray) -> Vec<f32> {
         .collect()
 }
 
-/// `max |a - b| / max |b|`.
+/// `max |a - b| / max |b|`. Both sides must be finite: `f32::max` drops a
+/// NaN, so a NaN tensor would otherwise compare with zero error.
 fn rel_diff(actual: &MlxArray, expected: &MlxArray) -> f32 {
     let (actual, expected) = (values(actual), values(expected));
     assert_eq!(actual.len(), expected.len(), "shape mismatch");
+    assert!(
+        actual.iter().chain(&expected).all(|v| v.is_finite()),
+        "non-finite value in a compared tensor"
+    );
     let scale = expected
         .iter()
         .fold(0.0f32, |m, v| m.max(v.abs()))

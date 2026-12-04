@@ -83,6 +83,8 @@ struct RopeParameters {
     rope_type: Option<String>,
     #[serde(default)]
     partial_rotary_factor: Option<f64>,
+    #[serde(default)]
+    use_fope: Option<bool>,
 }
 
 /// Raw top-level fields, before validation.
@@ -103,10 +105,16 @@ struct RawConfig {
     rope_theta: Option<f64>,
     #[serde(default)]
     rope_parameters: Option<RopeParameters>,
+    /// HF alias of `rope_parameters`; validated the same way, never read
+    /// for values the forward uses.
+    #[serde(default)]
+    rope_scaling: Option<RopeParameters>,
     #[serde(default)]
     is_causal: Option<bool>,
     #[serde(default)]
     sliding_window: Option<usize>,
+    #[serde(default)]
+    use_sliding_window: Option<bool>,
     #[serde(default)]
     layer_types: Option<Vec<String>>,
     #[serde(default)]
@@ -225,6 +233,13 @@ pub(super) fn resolve(value: &serde_json::Value) -> Result<RaonDFlash2Config, St
 /// The context window of the mixed layout: `sliding_window`, with every
 /// layer a `sliding_attention` layer.
 fn sliding_window(raw: &RawConfig) -> Result<usize, String> {
+    if raw.use_sliding_window == Some(false) {
+        return Err(
+            "DFlash2 config.json: use_sliding_window is false; only sliding_attention layers \
+             (a bounded context window) are implemented"
+                .to_string(),
+        );
+    }
     if let Some(types) = &raw.layer_types {
         if types.len() != raw.num_hidden_layers {
             return Err(format!(
@@ -304,21 +319,27 @@ fn refuse_unimplemented(raw: &RawConfig) -> Result<(), String> {
     if raw.rope_is_neox_style == Some(false) {
         return refuse("rope_is_neox_style", "is false");
     }
-    let partial = raw
-        .rope_parameters
-        .as_ref()
-        .and_then(|r| r.partial_rotary_factor)
-        .or(raw.partial_rotary_factor);
-    if partial.is_some_and(|p| p != 1.0) {
+    if raw.partial_rotary_factor.is_some_and(|p| p != 1.0) {
         return refuse("partial_rotary_factor", "is not 1.0");
     }
-    if let Some(kind) = raw
-        .rope_parameters
-        .as_ref()
-        .and_then(|r| r.rope_type.as_ref())
-        && kind != "default"
-    {
-        return refuse("rope_parameters.rope_type", &format!("is {kind:?}"));
+    // `rope_scaling` is the HF alias of `rope_parameters`; a scheme named in
+    // either one would be silently dropped by the plain-RoPE forward.
+    for (name, rope) in [
+        ("rope_parameters", raw.rope_parameters.as_ref()),
+        ("rope_scaling", raw.rope_scaling.as_ref()),
+    ] {
+        let Some(rope) = rope else { continue };
+        if rope.partial_rotary_factor.is_some_and(|p| p != 1.0) {
+            return refuse(&format!("{name}.partial_rotary_factor"), "is not 1.0");
+        }
+        if let Some(kind) = rope.rope_type.as_ref()
+            && kind != "default"
+        {
+            return refuse(&format!("{name}.rope_type"), &format!("is {kind:?}"));
+        }
+        if rope.use_fope == Some(true) {
+            return refuse(&format!("{name}.use_fope"), "is true");
+        }
     }
     if d.output_multiplier.is_some_and(|m| m != 1.0) {
         return refuse("dflash_config.output_multiplier", "is not 1.0");

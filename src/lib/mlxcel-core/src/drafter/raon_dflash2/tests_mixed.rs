@@ -79,10 +79,18 @@ fn the_qwen4_config_parses_as_the_mixed_causal_layout() {
     );
     assert!(RaonDFlash2Config::is_raon_dflash2_config(&qwen4_config()));
 
-    // A 40-layer, 2048-wide target with 248320 tokens feeds it whatever its
-    // stream count; a tap past the depth, another width or vocabulary does not.
+    // A 40-layer, 2048-wide hyper-connection target with 248320 tokens feeds
+    // it whatever its stream count; a tap past the depth, another width or
+    // vocabulary does not, and neither does a plain-residual target of the
+    // same widths (Qwen3.5-35B-A3B), which has no mixer to collapse.
     cfg.validate_target(40, Some(4), 2048, 248320)
         .expect("Qwen4-35B-A3B matches");
+    for streams in [None, Some(1)] {
+        let err = cfg
+            .validate_target(40, streams, 2048, 248320)
+            .expect_err("a plain-residual target of the same widths");
+        assert!(err.contains("hyper-connection"), "{err}");
+    }
     let err = cfg
         .validate_target(35, Some(4), 2048, 248320)
         .expect_err("layer 35 of 35");
@@ -112,7 +120,7 @@ fn the_raon_config_keeps_its_layout_and_values() {
 
 #[test]
 fn the_mixed_layout_refuses_what_the_forward_does_not_implement() {
-    let cases: [(&str, &str, serde_json::Value); 9] = [
+    let cases: [(&str, &str, serde_json::Value); 12] = [
         (
             "output_multiplier",
             "dflash_config",
@@ -142,6 +150,21 @@ fn the_mixed_layout_refuses_what_the_forward_does_not_implement() {
                                    "sliding_attention", "sliding_attention"]}),
         ),
         ("sliding_window", "", json!({"sliding_window": null})),
+        (
+            "use_sliding_window",
+            "",
+            json!({"use_sliding_window": false}),
+        ),
+        (
+            "rope_scaling.rope_type",
+            "",
+            json!({"rope_scaling": {"rope_theta": 10000000, "rope_type": "yarn"}}),
+        ),
+        (
+            "rope_parameters.use_fope",
+            "",
+            json!({"rope_parameters": {"rope_theta": 10000000, "use_fope": true}}),
+        ),
         ("disagree", "dflash_config", json!({"causal": false})),
     ];
     for (field, block, patch) in cases {

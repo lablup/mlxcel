@@ -788,7 +788,7 @@ impl Qwen4ExpModel {
 
     /// `[3, B, L]` text positions continuing from `offset`.
     ///
-    /// Used by: [`Self::forward_hidden_streams`], the `qwen4_exp_mtp` drafter.
+    /// Used by: [`Self::forward_hidden_streams_tapped`], the `qwen4_exp_mtp` drafter.
     pub(crate) fn text_positions(batch: i32, seq_len: i32, offset: i32) -> UniquePtr<MlxArray> {
         let positions = mlxcel_core::arange_i32(offset, offset + seq_len, 1);
         let positions = mlxcel_core::reshape(&positions, &[1, 1, seq_len]);
@@ -837,8 +837,9 @@ impl Qwen4ExpModel {
     /// `capture_layer_ids` hidden). The collapse is a side branch: the
     /// streams the next layer reads are untouched.
     ///
-    /// Used by: [`Self::forward_hidden_streams`], the DFlash target
-    /// (`dflash::Qwen4ExpDFlashOutput`).
+    /// Used by: [`Self::forward_hidden_streams`] (MTP, prompt lookup, classic
+    /// decode), the DFlash target (`Qwen4ExpModel::dflash_prefill`,
+    /// `Qwen4ExpModel::dflash_verify`).
     pub(crate) fn forward_hidden_streams_tapped<C: Qwen4ExpLayerCache>(
         &self,
         input_ids: &MlxArray,
@@ -1353,7 +1354,9 @@ impl Qwen4ExpModel {
     /// the `MLXCEL_MTP_ALLOW_INEXACT` override.
     ///
     /// Used by: `speculative_burst::mtp_capable_target`, the offline
-    /// `run_offline_mtp` gate.
+    /// `run_offline_mtp` gate, and the server DFlash target
+    /// (`DFlashTargetModel::exactness_allows` for `Qwen4ExpVLModel`), whose
+    /// verify block is this forward plus side-branch tap captures.
     pub fn mtp_exactness_allows(&self, block_size: usize) -> bool {
         if !mlxcel_core::metal_is_available() {
             return false;

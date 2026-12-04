@@ -296,8 +296,9 @@ impl RaonDFlash2Config {
     /// Whether the target can feed this drafter: every tap layer exists, the
     /// hidden widths and the vocabularies agree, and, for the stream layout,
     /// the target carries `target_streams_per_layer` residual streams. The
-    /// mixed layout reads each tap layer's collapsed `hidden_size` row, which
-    /// any target produces, so the stream count is not its business.
+    /// mixed layout reads each tap layer's collapsed `hidden_size` row, so it
+    /// needs a target with more than one residual stream (a mixer to
+    /// collapse them) but not a particular count.
     ///
     /// # Errors
     /// Returns a message naming the mismatch (`target_layer_ids`,
@@ -327,6 +328,21 @@ impl RaonDFlash2Config {
                 self.target_streams_per_layer,
                 target_streams.map_or_else(|| "none".to_string(), |n| n.to_string())
             ));
+        }
+        // The mixed layout reads the target's hyper-connection mixer output,
+        // so the target must carry residual streams for there to be a mixer.
+        // A plain-residual target of the same widths (Qwen3.5-35B-A3B: 40
+        // layers, hidden 2048, vocabulary 248320) would otherwise pass every
+        // check below and feed the drafter features it was not trained on.
+        if self.layout == DFlash2FeatureLayout::MixedHidden
+            && !target_streams.is_some_and(|n| n > 1)
+        {
+            return Err(
+                "DFlash2 drafter reads each tap layer's hyper-connection mixer output, but the \
+                 target carries no hyper-connection residual streams (it is not a qwen4_exp \
+                 target)"
+                    .to_string(),
+            );
         }
         if target_hidden != self.hidden_size {
             return Err(format!(
