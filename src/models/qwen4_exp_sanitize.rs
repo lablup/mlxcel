@@ -17,8 +17,10 @@
 //!
 //! Canonical text keys are `model.*` and `lm_head.*`, vision keys are
 //! `vision_tower.*`. Hugging Face (`model.language_model.*`, `model.visual.*`),
-//! mlx-vlm (`language_model.model.*`) and mlx-lm/OptiQ (`model.*`) layouts all
-//! map onto them.
+//! mlx-vlm (`language_model.model.*`) and mlx-lm/OptiQ (`model.*`,
+//! `model.vision_tower.*`) layouts all map onto them. What the layouts
+//! disagree on beyond key names (norm storage, the merged block inject, the
+//! n-gram `weight_scale`) is resolved in [`super::layout`].
 
 use std::collections::BTreeSet;
 
@@ -26,10 +28,35 @@ use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::config::ResolvedQwen4ExpConfig;
+use super::layout::{self, NormStorage};
 
 pub struct SanitizedWeights {
     pub text: WeightMap,
     pub vision: WeightMap,
+    /// How the checkpoint stored its zero-centered norms, as decided from the
+    /// key layout. `text` always holds `w`; this records what was undone.
+    /// `None` when the checkpoint has no such norm.
+    pub norm_storage: Option<NormStorage>,
+    /// `(block_inject_weight module, input_mix_weight_down module)` for every
+    /// hyper-connection whose inject was split out of a merged mix-down. The
+    /// inject has no `quantization` entry of its own, so the loader hands
+    /// these to [`super::config::QuantizationTable::inherit`].
+    pub split_injects: Vec<(String, String)>,
+    /// The vision tower came in mlx-lm's layout (`model.vision_tower.*`),
+    /// whose patch embedding is a 2-D `Linear` in `[C, T, H, W]` order.
+    pub mlx_lm_vision: bool,
+}
+
+/// What the caller knows about the checkpoint beyond its tensors.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SanitizeOptions {
+    /// `config.json` carries an `optiq_vision` block: OptiQ's converter
+    /// folded `1 + w` into the stored norms.
+    pub optiq_marker: bool,
+    /// Skip the layout detection and treat the norms as stored this way.
+    /// Production loads leave it `None`; the layout-parity negative control
+    /// sets it to show that a skipped detection is a wrong model.
+    pub norm_storage_override: Option<NormStorage>,
 }
 
 pub(crate) fn canonical_key(key: &str) -> String {
@@ -42,6 +69,9 @@ pub(crate) fn canonical_key(key: &str) -> String {
     } else if let Some(rest) = key.strip_prefix("language_model.lm_head") {
         format!("lm_head{rest}")
     } else if let Some(rest) = key.strip_prefix("model.visual.") {
+        format!("vision_tower.{rest}")
+    } else if let Some(rest) = key.strip_prefix("model.vision_tower.") {
+        // mlx-lm keeps the tower inside the text model (ml-explore/mlx-lm#2141).
         format!("vision_tower.{rest}")
     } else {
         key.to_string()
@@ -79,6 +109,28 @@ pub fn sanitize_weights(
     weights: WeightMap,
     config: &ResolvedQwen4ExpConfig,
 ) -> Result<SanitizedWeights, String> {
+    sanitize_weights_with(weights, config, SanitizeOptions::default())
+}
+
+/// [`sanitize_weights`] with the loader's knowledge of `config.json`.
+pub fn sanitize_weights_with(
+    weights: WeightMap,
+    config: &ResolvedQwen4ExpConfig,
+    options: SanitizeOptions,
+) -> Result<SanitizedWeights, String> {
+    // Decided on the original keys: canonicalization erases the prefix that
+    // tells a `w` checkpoint from a `1 + w` one.
+    let norm_storage = match options.norm_storage_override {
+        Some(storage) => Some(storage),
+        None => {
+            layout::detect_norm_storage(weights.keys().map(String::as_str), options.optiq_marker)
+                .map_err(|error| error.to_string())?
+        }
+    };
+    let mlx_lm_vision = weights
+        .keys()
+        .any(|key| key.starts_with("model.vision_tower."));
+
     if let Some(key) = weights.keys().find(|key| key.ends_with("weight_scale_inv")) {
         return Err(format!(
             "Qwen4-Exp FP8 checkpoints (block-scaled `weight_scale_inv` tensors, e.g. `{key}`) \
@@ -103,11 +155,6 @@ pub fn sanitize_weights(
         }
         if key.starts_with("vision_tower.") {
             vision.insert(key, value);
-            continue;
-        }
-        // An external table is read from its manifest, whatever the shards
-        // still hold.
-        if config.ple_storage.is_some() && key.contains(".ple.ple_embedding.ngram_embedding.") {
             continue;
         }
         if config.raw.tie_word_embeddings && key.starts_with("lm_head.") {
@@ -135,7 +182,26 @@ pub fn sanitize_weights(
     for prefix in &expert_blocks {
         canonicalize_expert_block(&mut text, prefix, config.raw.num_experts)?;
     }
-    Ok(SanitizedWeights { text, vision })
+
+    layout::apply_ngram_weight_scale(&mut text, config.ple_storage.is_some())
+        .map_err(|error| error.to_string())?;
+    // An external table is read from its manifest, whatever the shards
+    // still hold.
+    if config.ple_storage.is_some() {
+        text.retain(|key, _| !key.contains(".ple.ple_embedding.ngram_embedding."));
+    }
+    let split_injects =
+        layout::split_merged_block_inject(&mut text, config).map_err(|error| error.to_string())?;
+    if norm_storage == Some(NormStorage::Folded) {
+        layout::unfold_zero_centered_norms(&mut text);
+    }
+    Ok(SanitizedWeights {
+        text,
+        vision,
+        norm_storage,
+        split_injects,
+        mlx_lm_vision,
+    })
 }
 
 /// The MTP head's prefixes in every checkpoint layout: raw Hugging Face

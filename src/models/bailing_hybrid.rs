@@ -201,7 +201,8 @@ pub enum TokenIdField {
 }
 
 impl TokenIdField {
-    fn ids(&self) -> Vec<i32> {
+    /// Used by: Bailing Hybrid, BailingMoeV3 (`ModelArgs::eos_token_ids`).
+    pub(crate) fn ids(&self) -> Vec<i32> {
         match self {
             Self::Single(id) => vec![*id],
             Self::Multiple(ids) => ids.clone(),
@@ -634,29 +635,41 @@ impl ModelArgs {
     /// Mirrors mlx-lm's `apply_yarn_mscale`: no block, a `"default"` type, a
     /// zero `mscale_all_dim` or a `factor <= 1` leaves the scale untouched.
     pub fn attention_scale(&self) -> f32 {
-        let scale = (self.q_head_dim() as f32).powf(-0.5);
-        let Some(block) = self.rope_scaling.as_ref() else {
-            return scale;
-        };
-        let kind = block
-            .get("rope_type")
-            .or_else(|| block.get("type"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("default");
-        let mscale_all_dim = block
-            .get("mscale_all_dim")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(0.0);
-        let factor = block
-            .get("factor")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(1.0);
-        if kind == "default" || mscale_all_dim == 0.0 || factor <= 1.0 {
-            return scale;
-        }
-        let s = (0.1 * mscale_all_dim * factor.ln() + 1.0) as f32;
-        scale * s * s
+        mla_attention_scale(self.q_head_dim(), self.rope_scaling.as_ref())
     }
+}
+
+/// `q_head_dim ** -0.5` with the YaRN magnitude folded in, mlx-lm's
+/// `apply_yarn_mscale`: no block, a `"default"` type, a zero `mscale_all_dim`
+/// or a `factor <= 1` leaves the scale untouched.
+///
+/// Used by: Bailing Hybrid (`ModelArgs::attention_scale`), BailingMoeV3.
+pub(crate) fn mla_attention_scale(
+    q_head_dim: usize,
+    rope_scaling: Option<&HashMap<String, serde_json::Value>>,
+) -> f32 {
+    let scale = (q_head_dim as f32).powf(-0.5);
+    let Some(block) = rope_scaling else {
+        return scale;
+    };
+    let kind = block
+        .get("rope_type")
+        .or_else(|| block.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("default");
+    let mscale_all_dim = block
+        .get("mscale_all_dim")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0);
+    let factor = block
+        .get("factor")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(1.0);
+    if kind == "default" || mscale_all_dim == 0.0 || factor <= 1.0 {
+        return scale;
+    }
+    let s = (0.1 * mscale_all_dim * factor.ln() + 1.0) as f32;
+    scale * s * s
 }
 
 mlxcel_core::impl_rope_lifting_deserialize!(ModelArgs);
@@ -674,7 +687,9 @@ mlxcel_core::impl_rope_lifting_deserialize!(ModelArgs);
 ///   Skipped when `embed_q` already exists, which is the mlx-community
 ///   `-mlx-*bit` layout: the converter runs this sanitizer and then quantizes
 ///   through the model's `quant_predicate`, which keeps `embed_q` /
-///   `unembed_out` unquantized.
+///   `unembed_out` unquantized. The published
+///   `mlx-community/Ling-2.6-flash-mlx-4bit` (revision `bd458afd`) nevertheless
+///   ships both planes 4-bit quantized; `MultiLinear` loads either form.
 /// - Every `model.layers.N.*` with `N >= num_hidden_layers` is dropped. The
 ///   checkpoint appends its MTP layer after the decoder stack. The check names
 ///   the layer index exactly, so the shared expert at `mlp.shared_experts` and
@@ -724,7 +739,9 @@ pub fn sanitize_weights(mut weights: WeightMap, args: &ModelArgs) -> Result<Weig
 /// Whether `key` belongs to a decoder layer at or past `n_layers` (the MTP
 /// trailer). Anchored to `model.layers.<digits>.` so an unrelated key that
 /// merely contains a large number is never dropped.
-fn is_mtp_layer_key(key: &str, n_layers: usize) -> bool {
+///
+/// Used by: Bailing Hybrid, BailingMoeV3 (`sanitize_weights`).
+pub(crate) fn is_mtp_layer_key(key: &str, n_layers: usize) -> bool {
     let Some(rest) = key.strip_prefix("model.layers.") else {
         return false;
     };
@@ -813,7 +830,8 @@ fn quant_mode(weights: &WeightMap, prefix: &str, group_size: i32, bits: i32) -> 
     mlxcel_core::layers::infer_quantization_mode(has_biases, group_size, bits)
 }
 
-fn validate_quantized_packing(
+/// Used by: Bailing Hybrid, BailingMoeV3 (`validate_weights`).
+pub(crate) fn validate_quantized_packing(
     weights: &WeightMap,
     prefix: &str,
     in_features: usize,
@@ -846,7 +864,8 @@ fn validate_quantized_packing(
     )
 }
 
-fn validate_projection(
+/// Used by: Bailing Hybrid, BailingMoeV3 (`validate_weights`).
+pub(crate) fn validate_projection(
     weights: &WeightMap,
     prefix: &str,
     out_features: usize,
@@ -879,7 +898,8 @@ fn validate_projection(
     Ok(())
 }
 
-fn validate_norm(weights: &WeightMap, key: &str, dim: usize) -> Result<(), String> {
+/// Used by: Bailing Hybrid, BailingMoeV3 (`validate_weights`).
+pub(crate) fn validate_norm(weights: &WeightMap, key: &str, dim: usize) -> Result<(), String> {
     let weight = weights
         .get(key)
         .ok_or_else(|| format!("Weight not found: {key}"))?;
@@ -899,7 +919,9 @@ fn validate_norm(weights: &WeightMap, key: &str, dim: usize) -> Result<(), Strin
 /// output or input axis aborts inside MLX at the first forward pass rather than
 /// returning a load error. The shipped `-mlx-*bit` layout carries these planes
 /// pre-split, which puts them outside every other check in this module.
-fn validate_multi_linear(
+///
+/// Used by: Bailing Hybrid, BailingMoeV3 (`validate_weights`).
+pub(crate) fn validate_multi_linear(
     weights: &WeightMap,
     prefix: &str,
     num_heads: usize,
@@ -931,7 +953,8 @@ fn validate_multi_linear(
     validate_quantized_packing(weights, prefix, in_features, group_size, bits)
 }
 
-fn validate_mlp(
+/// Used by: Bailing Hybrid, BailingMoeV3 (`validate_weights`).
+pub(crate) fn validate_mlp(
     weights: &WeightMap,
     prefix: &str,
     hidden: usize,
@@ -1048,12 +1071,17 @@ pub fn validate_weights(weights: &WeightMap, args: &ModelArgs) -> Result<(), Str
             if weights.contains_key(&format!("{embed_q}.weight"))
                 || weights.contains_key(&format!("{unembed_out}.weight"))
             {
+                // `embed_q` maps the `qk_nope_head_dim` query slice into the
+                // latent, so it is `[H, kv_lora, nope]` (what `split_kv_b_proj`
+                // and mlx-lm's `MultiLinear(nope, kv_lora, H)` produce), while
+                // `unembed_out` maps the latent back out and is
+                // `[H, v, kv_lora]`.
                 validate_multi_linear(
                     weights,
                     &embed_q,
                     args.num_attention_heads,
-                    args.qk_nope_head_dim,
                     args.kv_lora_rank,
+                    args.qk_nope_head_dim,
                     group_size,
                     bits,
                 )?;

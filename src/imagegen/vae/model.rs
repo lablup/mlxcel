@@ -438,7 +438,7 @@ impl Flux2Vae {
     /// normalization of patchified latents `[B, 4C, H, W]` and unpatchify them
     /// to `[B, C, 2H, 2W]`, ready for [`Self::decode`] (whole or tiled).
     ///
-    /// Used by: Flux2, Bonsai (tiled decode), and `decode_packed_latents`.
+    /// Used by: Flux2, Bonsai (tiled decode), Flux3, and `decode_packed_latents`.
     pub fn denormalize_packed_latents(&self, packed: &MlxArray) -> Result<UniquePtr<MlxArray>> {
         let packed = squeeze_frames(packed)?;
         let (mean, std) = self.bn_mean_std()?;
@@ -449,7 +449,7 @@ impl Flux2Vae {
     /// Upstream `_bn_normalize_vae_encoded_latents`: `(x - mean) / std` on
     /// patchified encoder latents, with the statistics cast to `x`'s dtype.
     ///
-    /// Used by: Flux2 (edit reference latents), Bonsai, ErnieImage.
+    /// Used by: Flux2 (edit reference latents), Bonsai, ErnieImage, Flux3, IDOL.
     pub fn bn_normalize(&self, latents: &MlxArray) -> Result<UniquePtr<MlxArray>> {
         let (mean, std) = self.bn_mean_std()?;
         let dt = mlxcel_core::array_dtype(latents);
@@ -461,9 +461,13 @@ impl Flux2Vae {
         ))
     }
 
-    /// Encode `[B, in_channels, H, W]` pixels to `[B, latent_channels, H/8, W/8]`
-    /// latents (the posterior mean).
-    pub fn encode(&self, image: &MlxArray) -> Result<UniquePtr<MlxArray>> {
+    /// The posterior of `[B, in_channels, H, W]` pixels: its mean and its
+    /// log-variance clipped to `[-30, 20]`, both channel-last
+    /// `[B, H/8, W/8, latent_channels]` as the encoder produces them.
+    ///
+    /// Used by: [`Self::encode`] (the mean) and IDOL, which samples the
+    /// posterior (`src/vision/dense/idol/conditioning.rs`).
+    pub fn moments(&self, image: &MlxArray) -> Result<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
         let Some(encoder) = &self.encoder else {
             bail!("Flux2Vae was loaded without encoder weights");
         };
@@ -480,6 +484,20 @@ impl Flux2Vae {
             &[0, 0, 0, 0],
             &[shape[0], shape[1], shape[2], half],
         );
+        let logvar = mlxcel_core::slice(&moments, &[0, 0, 0, half], &shape);
+        let dt = mlxcel_core::array_dtype(&logvar);
+        let logvar = mlxcel_core::clip(
+            &logvar,
+            &mlxcel_core::full_f32(&[], -30.0, dt),
+            &mlxcel_core::full_f32(&[], 20.0, dt),
+        );
+        Ok((mean, logvar))
+    }
+
+    /// Encode `[B, in_channels, H, W]` pixels to `[B, latent_channels, H/8, W/8]`
+    /// latents (the posterior mean).
+    pub fn encode(&self, image: &MlxArray) -> Result<UniquePtr<MlxArray>> {
+        let (mean, _) = self.moments(image)?;
         let dt = mlxcel_core::array_dtype(&mean);
         let shift = mlxcel_core::full_f32(&[1], self.config.shift_factor, dt);
         let scale = mlxcel_core::full_f32(&[1], self.config.scaling_factor, dt);
