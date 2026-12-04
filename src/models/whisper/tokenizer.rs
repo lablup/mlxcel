@@ -57,7 +57,15 @@ pub(crate) struct WhisperTokenizer {
     /// First token produced by encoding a single space (suppressed on the first
     /// generated step). `None` if it could not be resolved.
     pub blank: Option<i32>,
-    /// True when the checkpoint carries language tags (multilingual model).
+    /// True when the model is multilingual, decided from the vocabulary size
+    /// (`n_vocab >= 51865`) as openai/whisper's `is_multilingual` and
+    /// mlx-whisper's `Whisper.is_multilingual` do (issue #3747).
+    ///
+    /// Not from the presence of language tags: every Whisper vocabulary numbers
+    /// `<|en|>` through `<|su|>`, the English-only `.en` checkpoints included,
+    /// so tag presence says nothing. The size comes from the checkpoint's own
+    /// `n_vocab`, which [`WhisperDims::from_config`] already reads, so
+    /// [`Self::from_dir`] takes it as an argument.
     pub multilingual: bool,
     /// Resolved `(code, id)` pairs for every available language tag.
     pub language_ids: Vec<(&'static str, i32)>,
@@ -66,18 +74,28 @@ pub(crate) struct WhisperTokenizer {
     pub suppress: Vec<i32>,
 }
 
+/// The smallest `n_vocab` a multilingual Whisper checkpoint has, from
+/// openai/whisper's `is_multilingual` (`n_vocab >= 51865`) and mlx-whisper's
+/// `Whisper.is_multilingual`. English-only checkpoints sit at 51864.
+pub(crate) const MULTILINGUAL_MIN_VOCAB: i32 = 51865;
+
 impl WhisperTokenizer {
     /// Load the byte-level BPE from `<dir>/tokenizer.json` and resolve the
     /// Whisper special tokens on top of it.
-    pub(crate) fn from_dir(model_path: &Path) -> Result<Self> {
+    ///
+    /// `n_vocab` is the vocabulary size the checkpoint's config declares; see
+    /// [`MULTILINGUAL_MIN_VOCAB`] for why the multilingual decision needs it.
+    pub(crate) fn from_dir(model_path: &Path, n_vocab: i32) -> Result<Self> {
         let path = model_path.join("tokenizer.json");
         let tokenizer = Tokenizer::from_file(&path)
             .map_err(|e| anyhow!("Failed to load Whisper tokenizer from {path:?}: {e}"))?;
-        Self::from_tokenizer(tokenizer)
+        Self::from_tokenizer(tokenizer, n_vocab)
     }
 
     /// Resolve the special tokens against an already-built tokenizer.
-    pub(crate) fn from_tokenizer(tokenizer: Tokenizer) -> Result<Self> {
+    ///
+    /// `n_vocab` decides [`Self::multilingual`]; pass the declared size.
+    pub(crate) fn from_tokenizer(tokenizer: Tokenizer, n_vocab: i32) -> Result<Self> {
         let tid = |s: &str| tokenizer.token_to_id(s).map(|v| v as i32);
 
         let sot = tid("<|startoftranscript|>")
@@ -92,11 +110,19 @@ impl WhisperTokenizer {
             .ok_or_else(|| anyhow!("not a Whisper tokenizer: missing <|0.00|> timestamp token"))?;
         let translate = tid("<|translate|>");
 
-        let language_ids: Vec<(&'static str, i32)> = LANGUAGES
-            .iter()
-            .filter_map(|&code| tid(&format!("<|{code}|>")).map(|id| (code, id)))
-            .collect();
-        let multilingual = !language_ids.is_empty();
+        let language_ids: Vec<(&'static str, i32)> = if n_vocab >= MULTILINGUAL_MIN_VOCAB {
+            LANGUAGES
+                .iter()
+                .filter_map(|&code| tid(&format!("<|{code}|>")).map(|id| (code, id)))
+                .collect()
+        } else {
+            // An English-only model was never trained with a language or task
+            // token, so resolving them would only let `initial_tokens` prompt
+            // the decoder with a token the model does not expect. The reference
+            // builds no such tokens for `multilingual=False`.
+            Vec::new()
+        };
+        let multilingual = n_vocab >= MULTILINGUAL_MIN_VOCAB;
 
         let blank = encode_first(&tokenizer, " ");
         let non_speech = non_speech_tokens(&tokenizer);
@@ -280,7 +306,7 @@ mod tests {
     /// Build a synthetic tokenizer that carries the Whisper special tokens as
     /// added tokens, plus a tiny regular vocabulary, so the special-token
     /// resolution can be exercised without a real checkpoint.
-    fn synthetic_tokenizer() -> Tokenizer {
+    pub(super) fn synthetic_tokenizer() -> Tokenizer {
         let json = r#"{
             "version": "1.0",
             "truncation": null,
@@ -341,7 +367,7 @@ mod tests {
         let en = want("<|en|>").unwrap();
         let ko = want("<|ko|>").unwrap();
 
-        let tok = WhisperTokenizer::from_tokenizer(raw).expect("resolve");
+        let tok = WhisperTokenizer::from_tokenizer(raw, MULTILINGUAL_MIN_VOCAB).expect("resolve");
         assert_eq!(tok.sot, sot);
         assert_eq!(tok.eot, eot);
         assert_eq!(tok.transcribe, transcribe);
@@ -367,7 +393,7 @@ mod tests {
             id("<|translate|>"),
             id("<|notimestamps|>"),
         );
-        let tok = WhisperTokenizer::from_tokenizer(raw).expect("resolve");
+        let tok = WhisperTokenizer::from_tokenizer(raw, MULTILINGUAL_MIN_VOCAB).expect("resolve");
         // transcribe, Korean hint
         assert_eq!(
             tok.initial_tokens(Some("ko"), false),
@@ -386,7 +412,7 @@ mod tests {
     fn suppress_set_includes_task_and_start_tokens() {
         let raw = synthetic_tokenizer();
         let translate = raw.token_to_id("<|translate|>").unwrap() as i32;
-        let tok = WhisperTokenizer::from_tokenizer(raw).expect("resolve");
+        let tok = WhisperTokenizer::from_tokenizer(raw, MULTILINGUAL_MIN_VOCAB).expect("resolve");
         assert!(tok.suppress.contains(&tok.sot));
         assert!(tok.suppress.contains(&tok.transcribe));
         assert!(tok.suppress.contains(&translate));
@@ -405,7 +431,8 @@ mod tests {
 
     #[test]
     fn decode_text_drops_special_and_timestamp_tokens() {
-        let tok = WhisperTokenizer::from_tokenizer(synthetic_tokenizer()).expect("resolve");
+        let tok = WhisperTokenizer::from_tokenizer(synthetic_tokenizer(), MULTILINGUAL_MIN_VOCAB)
+            .expect("resolve");
         // Mix text tokens (ids below eot: "a"=0, "b"=2) with specials/timestamps.
         let ids = vec![
             tok.sot,
@@ -420,5 +447,87 @@ mod tests {
             !text.contains("<|"),
             "special tokens must not survive decode: {text:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod multilingual_gate_tests {
+    use super::*;
+
+    /// Issue #3747: the English-only `.en` vocabularies also number `<|en|>`
+    /// through `<|su|>`, so language-tag presence cannot decide this. The
+    /// reference (`openai/whisper`, mlx-whisper 0.4.3) reads
+    /// `n_vocab >= 51865`.
+    #[test]
+    fn english_only_is_decided_by_the_vocabulary_size_not_the_language_tags() {
+        let raw = super::tests::synthetic_tokenizer();
+        // The synthetic vocabulary carries `<|en|>` and `<|ko|>`, so tag
+        // presence would say multilingual here.
+        assert!(raw.token_to_id("<|en|>").is_some());
+
+        let english = WhisperTokenizer::from_tokenizer(raw, 51864).expect("english-only");
+        assert!(
+            !english.multilingual,
+            "a 51864-vocabulary checkpoint is English-only"
+        );
+        assert!(
+            english.language_ids.is_empty(),
+            "an English-only tokenizer must resolve no language tokens"
+        );
+        assert_eq!(english.language_token("en"), None);
+
+        let multilingual =
+            WhisperTokenizer::from_tokenizer(super::tests::synthetic_tokenizer(), 51865)
+                .expect("multilingual");
+        assert!(multilingual.multilingual);
+        assert!(multilingual.language_token("en").is_some());
+    }
+
+    /// The prompt is the visible symptom: an English-only model must not be
+    /// given a detected language or a task token. The reference prompts
+    /// `[<|startoftranscript|>, <|notimestamps|>]` (`[50257, 50362]` on
+    /// `whisper-tiny.en`) and ignores both the language hint and `translate`.
+    #[test]
+    fn english_only_prompt_has_no_language_and_no_task_token() {
+        let raw = super::tests::synthetic_tokenizer();
+        let id = |s: &str| raw.token_to_id(s).unwrap() as i32;
+        let (sot, nts, en, tr) = (
+            id("<|startoftranscript|>"),
+            id("<|notimestamps|>"),
+            id("<|en|>"),
+            id("<|transcribe|>"),
+        );
+        let english = WhisperTokenizer::from_tokenizer(raw, 51864).expect("english-only");
+        for (language, translate) in [
+            (None, false),
+            (Some("en"), false),
+            (Some("ko"), false),
+            (None, true),
+        ] {
+            let prompt = english.initial_tokens(language, translate);
+            assert_eq!(
+                prompt,
+                vec![sot, nts],
+                "prompt must be sot + notimestamps only for {language:?}/{translate}"
+            );
+            assert!(!prompt.contains(&en) && !prompt.contains(&tr));
+        }
+    }
+
+    /// A multilingual checkpoint keeps the sequence it always had.
+    #[test]
+    fn multilingual_prompt_is_unchanged() {
+        let raw = super::tests::synthetic_tokenizer();
+        let ids: Vec<i32> = [
+            "<|startoftranscript|>",
+            "<|ko|>",
+            "<|transcribe|>",
+            "<|notimestamps|>",
+        ]
+        .iter()
+        .map(|s| raw.token_to_id(s).unwrap() as i32)
+        .collect();
+        let tok = WhisperTokenizer::from_tokenizer(raw, 51865).expect("multilingual");
+        assert_eq!(tok.initial_tokens(Some("ko"), false), ids);
     }
 }

@@ -152,7 +152,7 @@ impl WhisperModel {
             .map_err(|e| anyhow!("Failed to build Whisper encoder: {e}"))?;
         let decoder = TextDecoder::from_weights(&weights, &dims, dtype)
             .map_err(|e| anyhow!("Failed to build Whisper decoder: {e}"))?;
-        let tokenizer = WhisperTokenizer::from_dir(model_path)?;
+        let tokenizer = WhisperTokenizer::from_dir(model_path, dims.n_vocab)?;
 
         Ok(Self {
             dims,
