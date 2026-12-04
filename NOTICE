@@ -923,3 +923,15 @@ reference source file is copied or redistributed here. The checkpoint
 weights (LiquidAI/d1-2B, LiquidAI/d1-Omni-2B and their MLX conversions) are
 licensed separately under the LFM Open License v1.0; no model weights are
 part of this repository.
+
+Qwen/Qwen4-35B-A3B (tokenizer pattern, control block and chat template)
+-----------------------------------------------------------------------
+
+The Qwen4 pre-tokenization pattern and 276-slot control-token block in
+src/tokenizer/tiktoken_qwen4.rs are ported from tokenization_qwen4.py in
+Qwen/Qwen4-35B-A3B (https://huggingface.co/Qwen/Qwen4-35B-A3B), and
+tests/fixtures/qwen4_moe/chat_template.jinja, compiled into the binary by
+src/server/qwen4_bundled_template.rs, is that repository's
+tokenizer-compat/chat_template.jinja. Copyright 2026 the Qwen team, Alibaba
+Group, licensed under the Apache License, Version 2.0. No weights and no
+upstream Python source files are vendored.

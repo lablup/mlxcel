@@ -926,6 +926,16 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
              re-tokenize as control ids"
         );
     }
+    // Same shape for Qwen4 (issue #3770): the checkpoint's reference
+    // tokenizer keeps message text as data, and without the segment encoder
+    // the flat encode would turn a typed `<think>` into the control token.
+    if processor.qwen4_segments_unavailable() {
+        anyhow::bail!(
+            "Qwen4 chat: the loaded tokenizer cannot encode message text as data (no \
+             data-segment encoder could be attached); refusing to tokenize the rendered prompt \
+             flat, which would let message text re-tokenize as control tokens"
+        );
+    }
 
     let declared_images = request.image_urls().len();
     let declared_audio = request.audio_inputs().len();

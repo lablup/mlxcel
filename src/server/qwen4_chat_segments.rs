@@ -47,6 +47,10 @@
 //! encodings of the message text agree and the ordinary tokenize-the-string
 //! path runs untouched.
 //!
+//! Two tokenizer backends carry it: the `tokenizer.json` one (#3767) and
+//! the native Qwen4 tiktoken vocabulary (#3770). Both encode data as plain
+//! BPE and scaffold with control tokens recognized, so they agree.
+//!
 //! Not reproduced: the reference also draws segment boundaries inside the
 //! template's own scaffolding (around each tool schema line, and around a
 //! historical tool call's body). Those stay tokenized as rendered.
@@ -136,16 +140,31 @@ pub(crate) struct Qwen4SegmentEncoder {
 
 impl Qwen4SegmentEncoder {
     /// `None` when the tokenizer has no added vocabulary to protect message
-    /// text from, or is not a `tokenizer.json` tokenizer.
+    /// text from, or is neither a `tokenizer.json` tokenizer nor a Qwen4
+    /// tiktoken vocabulary.
+    ///
+    /// The tiktoken backend (issue #3770) protects every slot of the
+    /// 276-slot control block, `<|reserved_token_N|>` included: its flat
+    /// `encode` recognizes all of them, while `tokenizer.json` knows only the
+    /// 33 named ones. Data segments are encoded the same way on both
+    /// backends, as plain BPE, so the two produce the same ids.
     pub(crate) fn new(tokenizer: Arc<MlxcelTokenizer>) -> Option<Self> {
-        let hf = tokenizer.hf_tokenizer()?;
-        let mut control_spellings: Vec<String> = hf
-            .get_added_vocabulary()
-            .get_vocab()
-            .keys()
-            .filter(|spelling| !spelling.is_empty())
-            .cloned()
-            .collect();
+        let mut control_spellings: Vec<String> = if let Some(hf) = tokenizer.hf_tokenizer() {
+            hf.get_added_vocabulary()
+                .get_vocab()
+                .keys()
+                .filter(|spelling| !spelling.is_empty())
+                .cloned()
+                .collect()
+        } else {
+            tokenizer
+                .tiktoken()
+                .filter(|t| t.family() == crate::tokenizer::TiktokenFamily::Qwen4)?
+                .control_spellings()
+                .filter(|spelling| !spelling.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
         if control_spellings.is_empty() {
             return None;
         }
@@ -244,6 +263,11 @@ impl Qwen4SegmentEncoder {
 
     /// Ordinary text: no added-vocabulary token is ever produced.
     fn encode_data(&self, text: &str) -> Result<Vec<u32>> {
+        // A tiktoken vocabulary encodes plain BPE directly, which is the
+        // reference's `encode(text, disallowed_special=())`.
+        if let Some(tiktoken) = self.tokenizer.tiktoken() {
+            return tiktoken.encode_without_special_parsing(text);
+        }
         let plain = self
             .plain
             .get_or_init(|| {

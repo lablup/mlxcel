@@ -16,9 +16,9 @@
 //!
 //! Supports loading `.tiktoken` vocabulary files (base64-encoded byte sequences
 //! with integer ranks) and performing byte-level BPE encoding/decoding.
-//! Used by: HunYuan models, Kimi K3
+//! Used by: HunYuan models, Kimi K3, Qwen4 (`qwen4_moe`)
 //!
-//! Two families share this loader, selected by [`TiktokenFamily::detect`] from
+//! Three families share this loader, selected by [`TiktokenFamily::detect`] from
 //! the checkpoint's `config.json`. They differ in the pre-tokenization pattern
 //! and in how the control-token block above the BPE ranks is named; everything
 //! below that (rank table, BPE merge loop, decoding) is shared.
@@ -26,12 +26,16 @@
 //! The Kimi K3 pre-tokenization pattern and its 256-entry control-token block
 //! are derived from `tokenization_kimi.py` in moonshotai/Kimi-K3
 //! (<https://huggingface.co/moonshotai/Kimi-K3/blob/main/tokenization_kimi.py>).
+//! The Qwen4 pattern and its 276-slot block live in [`qwen4`].
 
 use anyhow::Result;
 use base64::Engine;
 use fancy_regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+#[path = "tiktoken_qwen4.rs"]
+mod qwen4;
 
 /// Pre-tokenization regex pattern used by HunYuan's tiktoken tokenizer.
 /// Matches contractions, letter sequences, digits, punctuation runs, and whitespace.
@@ -77,8 +81,8 @@ const MAX_NO_WHITESPACE_CHARS: usize = 25_000;
 ///
 /// The family selects the pre-tokenization pattern and the naming of the
 /// control-token block that sits above the BPE ranks. Anything that is not
-/// recognized as Kimi K3 stays [`TiktokenFamily::HunYuan`], which is the
-/// behavior every `.tiktoken` checkpoint had before Kimi K3 was added.
+/// recognized as Kimi K3 or Qwen4 stays [`TiktokenFamily::HunYuan`], which is
+/// the behavior every `.tiktoken` checkpoint had before Kimi K3 was added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TiktokenFamily {
     /// HunYuan: 5 named specials plus `<|extra_N|>` filler, HunYuan pattern.
@@ -86,6 +90,10 @@ pub enum TiktokenFamily {
     /// Kimi K3: 256 control tokens named from `tokenizer_config.json`
     /// (`<|reserved_token_N|>` for the unnamed ones), K3 pattern.
     KimiK3,
+    /// Qwen4 (`qwen4_moe`): 276 control slots named from
+    /// `tokenizer_config.json` (`<|reserved_token_N|>` for the unnamed ones),
+    /// Qwen4 pattern, no chunking.
+    Qwen4,
 }
 
 impl TiktokenFamily {
@@ -96,10 +104,15 @@ impl TiktokenFamily {
     /// vocabulary when the directory actually ships `tiktoken.model` (a
     /// `kimi_linear` checkpoint converted with a `tokenizer.json` never reaches
     /// this loader at all).
+    ///
+    /// Qwen4 is a `qwen4_moe` / `qwen4_moe_text` directory with
+    /// `tiktoken.model`, or one whose `tokenizer_config.json` names
+    /// `Qwen4Tokenizer` (issue #3770).
     pub fn detect(model_path: &Path) -> Self {
         match super::read_config_model_type(model_path).as_deref() {
             Some("kimi_k3") => Self::KimiK3,
             Some("kimi_linear") if model_path.join("tiktoken.model").exists() => Self::KimiK3,
+            _ if qwen4::declares_qwen4_vocabulary(model_path) => Self::Qwen4,
             _ => Self::HunYuan,
         }
     }
@@ -109,6 +122,7 @@ impl TiktokenFamily {
         match self {
             Self::HunYuan => HUNYUAN_PAT,
             Self::KimiK3 => KIMI_K3_PAT,
+            Self::Qwen4 => qwen4::QWEN4_PAT,
         }
     }
 }
@@ -158,6 +172,10 @@ pub struct TiktokenTokenizer {
     pat: Regex,
     /// Which family's pattern and control-token naming this instance uses.
     family: TiktokenFamily,
+    /// Control ids that `decode(skip_special_tokens = true)` keeps, because
+    /// the checkpoint marks them `special: false` (Qwen4 only; empty for the
+    /// other families, which drop the whole block).
+    kept_on_skip: HashSet<u32>,
 }
 
 impl TiktokenTokenizer {
@@ -245,14 +263,31 @@ impl TiktokenTokenizer {
                 );
             }
             TiktokenFamily::KimiK3 => {
-                Self::build_kimi_k3_control_tokens(
+                Self::build_named_control_block(
                     model_path,
                     special_start_id,
+                    KIMI_K3_RESERVED_CONTROL_TOKENS,
+                    &mut special_encoder,
+                    &mut special_decoder,
+                );
+            }
+            TiktokenFamily::Qwen4 => {
+                Self::build_named_control_block(
+                    model_path,
+                    special_start_id,
+                    qwen4::QWEN4_RESERVED_CONTROL_TOKENS,
                     &mut special_encoder,
                     &mut special_decoder,
                 );
             }
         }
+        let kept_on_skip = match family {
+            TiktokenFamily::Qwen4 => qwen4::nonspecial_control_ids(model_path)
+                .into_iter()
+                .filter(|id| special_decoder.contains_key(id))
+                .collect(),
+            TiktokenFamily::HunYuan | TiktokenFamily::KimiK3 => HashSet::new(),
+        };
 
         let mut special_by_first_byte: Vec<Vec<(String, u32)>> = vec![Vec::new(); 256];
         for (name, &id) in &special_encoder {
@@ -283,26 +318,28 @@ impl TiktokenTokenizer {
             special_by_first_byte,
             pat,
             family,
+            kept_on_skip,
         })
     }
 
-    /// Build Kimi K3's 256-entry control-token block.
+    /// Build a `count`-slot control-token block (Kimi K3: 256, Qwen4: 276).
     ///
-    /// Mirrors `TikTokenTokenizer.__init__`: every id in
-    /// `base .. base + 256` is a control token, named from
+    /// Mirrors `TikTokenTokenizer.__init__` (K3) and `Qwen4Tokenizer.__init__`:
+    /// every id in `base .. base + count` is a control token, named from
     /// `tokenizer_config.json`'s `added_tokens_decoder` when that file names
     /// it and `<|reserved_token_{id}|>` otherwise. The reference builds the
     /// same block regardless of each entry's `special` flag, so `<|open|>`,
     /// `<|close|>` and `<|sep|>` (all `special: false` in the config) are
-    /// control tokens here too.
-    fn build_kimi_k3_control_tokens(
+    /// control tokens here too, as are Qwen4's FIM and repo tokens.
+    fn build_named_control_block(
         model_path: &Path,
         base: u32,
+        count: u32,
         special_encoder: &mut HashMap<String, u32>,
         special_decoder: &mut HashMap<u32, String>,
     ) {
         let named = Self::read_added_tokens_decoder(model_path);
-        for id in base..base + KIMI_K3_RESERVED_CONTROL_TOKENS {
+        for id in base..base + count {
             let name = named
                 .get(&id)
                 .cloned()
@@ -505,7 +542,9 @@ impl TiktokenTokenizer {
     fn encode_text_into(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
         match self.family {
             // Byte-identical to the pre-K3 path: one regex sweep, no chunking.
-            TiktokenFamily::HunYuan => self.pretokenize_into(text, out),
+            // Qwen4's reference is a plain `tiktoken` encode with no chunk
+            // guard either, so it takes the same path.
+            TiktokenFamily::HunYuan | TiktokenFamily::Qwen4 => self.pretokenize_into(text, out),
             TiktokenFamily::KimiK3 => {
                 for chunk in char_chunks(text, TIKTOKEN_MAX_ENCODE_CHARS) {
                     for piece in split_whitespaces_or_nonwhitespaces(chunk, MAX_NO_WHITESPACE_CHARS)
@@ -567,6 +606,12 @@ impl TiktokenTokenizer {
         })
     }
 
+    /// Every control-token spelling of this vocabulary, reserved ones
+    /// included (in no particular order).
+    pub fn control_spellings(&self) -> impl Iterator<Item = &str> {
+        self.special_encoder.keys().map(String::as_str)
+    }
+
     /// The id a vocabulary entry holds, by its exact spelling.
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
         self.special_encoder
@@ -605,12 +650,15 @@ impl TiktokenTokenizer {
     }
 
     /// Decode token IDs back to a string.
+    ///
+    /// `skip_special_tokens` drops the control block, except the ids a Qwen4
+    /// checkpoint marks `special: false`, which Hugging Face keeps as text.
     pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String> {
         let mut bytes = Vec::new();
 
         for &id in ids {
             if let Some(special) = self.special_decoder.get(&id) {
-                if !skip_special_tokens {
+                if !skip_special_tokens || self.kept_on_skip.contains(&id) {
                     bytes.extend_from_slice(special.as_bytes());
                 }
             } else if let Some(token_bytes) = self.decoder.get(&id) {

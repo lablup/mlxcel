@@ -774,11 +774,29 @@ pub(crate) fn attach_native_chat_renderer_for_model(
     // Qwen4 (`qwen4_moe`): message text is data to the reference tokenizer
     // (issue #3767). The model directory decides, so an operator template
     // override does not switch the tokenization the checkpoint was trained on.
-    if model_dir.is_some_and(super::qwen4_chat_segments::model_uses_data_segments)
-        && let Some(encoder) =
-            super::qwen4_chat_segments::Qwen4SegmentEncoder::new(Arc::clone(&tokenizer))
+    // A Qwen4 tiktoken vocabulary (issue #3770) decides too, since it can be
+    // detected from `tokenizer_class` alone. When either says the encoder is
+    // needed and the tokenizer has none to offer, requests are refused rather
+    // than tokenized flat.
+    let qwen4_tiktoken = tokenizer
+        .tiktoken()
+        .is_some_and(|t| t.family() == crate::tokenizer::TiktokenFamily::Qwen4);
+    if qwen4_tiktoken || model_dir.is_some_and(super::qwen4_chat_segments::model_uses_data_segments)
     {
-        chat_template.attach_qwen4_segments(Arc::new(encoder));
+        match super::qwen4_chat_segments::Qwen4SegmentEncoder::new(Arc::clone(&tokenizer)) {
+            Some(encoder) => chat_template.attach_qwen4_segments(Arc::new(encoder)),
+            // A `tokenizer.json` without added vocabulary has no control
+            // token a typed spelling could become, so the flat path is the
+            // reference's there; any other backend cannot keep text as data.
+            None if tokenizer.hf_tokenizer().is_none() => {
+                tracing::error!(
+                    "Qwen4 checkpoint loaded with a tokenizer that cannot encode message text \
+                     as data; refusing chat requests rather than tokenizing them flat"
+                );
+                chat_template.mark_qwen4_segments_unavailable();
+            }
+            None => {}
+        }
     }
     if let Some(renderer) = super::kimi_k3_chat::KimiK3Renderer::new(Arc::clone(&tokenizer)) {
         tracing::info!("Kimi K3 tiktoken vocabulary detected; using the native XTML chat renderer");

@@ -982,6 +982,16 @@ async fn route_chat(
         );
     }
 
+    // A Qwen4 tiktoken vocabulary with no data-segment encoder (issue #3770)
+    // is refused by request preparation below; checked here too so the
+    // router never renders such a prompt at all.
+    if state.chat_template.qwen4_segments_unavailable() {
+        anyhow::bail!(
+            "Qwen4 chat: the loaded tokenizer cannot encode message text as data; the \
+             disaggregated router refuses rather than forwarding a flat prompt"
+        );
+    }
+
     // Render the chat template.
     let thinking_markers = state
         .tokenizer

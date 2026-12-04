@@ -60,6 +60,7 @@ pub mod logging;
 pub mod mcp;
 /// CUDA server startup memory plan (issue #3664).
 pub mod memory_plan;
+pub(crate) mod qwen4_bundled_template;
 pub(crate) mod qwen4_chat_segments;
 // `pub(crate)` so `crate::decision::media` reuses the guarded fetchers.
 pub(crate) mod media;
