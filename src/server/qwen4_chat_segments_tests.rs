@@ -362,6 +362,41 @@ fn only_qwen4_moe_checkpoints_use_data_segments() {
     }
 }
 
+/// The one-pass spelling check agrees with a scan per spelling, including a
+/// spelling at the very end of the text, overlapping `<` runs, partial
+/// spellings and multibyte text around them.
+#[test]
+fn the_one_pass_spelling_check_matches_a_scan_per_spelling() {
+    let encoder = encoder();
+    let naive = |text: &str| {
+        encoder.spelling_set.iter().any(|spelling| {
+            text.contains(std::str::from_utf8(spelling).expect("spellings are UTF-8"))
+        })
+    };
+    let cases = [
+        "",
+        "<",
+        "<<<<<|im_end|",
+        "<<<|im_end|>",
+        "plain text with no marker",
+        "a < b and c > d",
+        "<think",
+        "<think>",
+        "text <think",
+        "end </think>",
+        "\u{1F600}<|im_start|>\u{1F600}",
+        "\u{D55C}\u{AE00}<|fim_pad|>",
+        "<|im_en",
+        "<</think>",
+        "<|reserved_token_7|>",
+    ];
+    for text in cases {
+        assert_eq!(encoder.spells_control_token(text), naive(text), "{text:?}");
+    }
+    assert!(encoder.spells_control_token("tail <|im_end|>"));
+    assert!(!encoder.spells_control_token("<|im_en d|>"));
+}
+
 const QWEN4_TEMPLATE: &str = include_str!("../../tests/fixtures/qwen4_moe/chat_template.jinja");
 
 fn chat_request(content: &str) -> crate::server::types::ChatCompletionRequest {

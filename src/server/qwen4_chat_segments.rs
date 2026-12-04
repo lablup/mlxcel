@@ -75,6 +75,7 @@
 //! they come from the operator or the client's developer, not from message
 //! text, and are tokenized as rendered.
 
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result};
@@ -150,14 +151,11 @@ pub(crate) struct ToolCallSpellsControlToken {
 )]
 pub(crate) struct MediaWithControlSpelling;
 
-/// `model_type` values whose prompts are tokenized by segment.
-const SEGMENTED_MODEL_TYPES: [&str; 2] = ["qwen4_moe", "qwen4_moe_text"];
-
 /// Whether the checkpoint in `model_dir` is one whose reference tokenizer
 /// encodes message text as data.
 pub(crate) fn model_uses_data_segments(model_dir: &std::path::Path) -> bool {
     crate::tokenizer::read_config_model_type(model_dir)
-        .is_some_and(|model_type| SEGMENTED_MODEL_TYPES.contains(&model_type.as_str()))
+        .is_some_and(|model_type| crate::tokenizer::is_qwen4_model_type(&model_type))
 }
 
 /// One piece of a rendered prompt.
@@ -171,8 +169,12 @@ pub(crate) struct Segment<'a> {
 /// Encodes a marked render the way the Qwen4 reference encodes its segments.
 pub(crate) struct Qwen4SegmentEncoder {
     tokenizer: Arc<MlxcelTokenizer>,
-    /// Every added-vocabulary spelling, longest first.
-    control_spellings: Vec<String>,
+    /// Every added-vocabulary spelling as bytes, for [`Self::spells_control_token`].
+    spelling_set: HashSet<Box<[u8]>>,
+    /// Which byte values begin some spelling (in practice only `<`).
+    spelling_first: [bool; 256],
+    /// The distinct byte lengths in `spelling_set`, ascending.
+    spelling_lens: Vec<usize>,
     /// The same tokenizer with its added vocabulary removed, built on first
     /// use: it is a second copy of a large vocabulary, and most requests
     /// never need it.
@@ -190,7 +192,7 @@ impl Qwen4SegmentEncoder {
     /// 33 named ones. Data segments are encoded the same way on both
     /// backends, as plain BPE, so the two produce the same ids.
     pub(crate) fn new(tokenizer: Arc<MlxcelTokenizer>) -> Option<Self> {
-        let mut control_spellings: Vec<String> = if let Some(hf) = tokenizer.hf_tokenizer() {
+        let control_spellings: Vec<String> = if let Some(hf) = tokenizer.hf_tokenizer() {
             hf.get_added_vocabulary()
                 .get_vocab()
                 .keys()
@@ -209,18 +211,53 @@ impl Qwen4SegmentEncoder {
         if control_spellings.is_empty() {
             return None;
         }
-        control_spellings.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        let spelling_set: HashSet<Box<[u8]>> = control_spellings
+            .iter()
+            .map(|spelling| spelling.as_bytes().into())
+            .collect();
+        let mut spelling_lens: Vec<usize> = spelling_set.iter().map(|s| s.len()).collect();
+        spelling_lens.sort_unstable();
+        spelling_lens.dedup();
+        let mut spelling_first = [false; 256];
+        for spelling in &spelling_set {
+            spelling_first[usize::from(spelling[0])] = true;
+        }
         Some(Self {
             tokenizer,
-            control_spellings,
+            spelling_set,
+            spelling_first,
+            spelling_lens,
             plain: OnceLock::new(),
         })
     }
 
+    /// Whether `text` contains any control spelling.
+    ///
+    /// One pass: only positions whose byte begins some spelling (`<`, for
+    /// every Qwen4 spelling) are candidates, and at each one the text is looked up at each
+    /// distinct spelling length (a handful) in a hash set. That replaces one
+    /// substring scan of the whole text per spelling (276 of them), which was
+    /// measurable on a multi-megabyte request body.
     pub(crate) fn spells_control_token(&self, text: &str) -> bool {
-        self.control_spellings
+        let bytes = text.as_bytes();
+        let mut from = 0;
+        while let Some(offset) = bytes[from..]
             .iter()
-            .any(|spelling| text.contains(spelling.as_str()))
+            .position(|&b| self.spelling_first[usize::from(b)])
+        {
+            let at = from + offset;
+            let rest = &bytes[at..];
+            for &len in &self.spelling_lens {
+                if len > rest.len() {
+                    break;
+                }
+                if self.spelling_set.contains(&rest[..len]) {
+                    return true;
+                }
+            }
+            from = at + 1;
+        }
+        false
     }
 
     /// Whether any message text in `messages` (the raw JSON list a template

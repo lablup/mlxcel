@@ -39,6 +39,8 @@ mod bpe;
 #[path = "tiktoken_qwen4.rs"]
 mod qwen4;
 
+pub use qwen4::is_qwen4_model_type;
+
 /// Pre-tokenization regex pattern used by HunYuan's tiktoken tokenizer.
 /// Matches contractions, letter sequences, digits, punctuation runs, and whitespace.
 const HUNYUAN_PAT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";

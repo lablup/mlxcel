@@ -52,8 +52,14 @@ pub(super) const QWEN4_PAT: &str = concat!(
 pub(super) const QWEN4_RESERVED_CONTROL_TOKENS: u32 = 276;
 
 /// `model_type` values whose `tiktoken.model` is a Qwen4 vocabulary. The
-/// same list gates the server's data-segment encoding.
+/// server's data-segment encoding reads this same list
+/// ([`is_qwen4_model_type`]), so the two cannot drift.
 const QWEN4_MODEL_TYPES: [&str; 2] = ["qwen4_moe", "qwen4_moe_text"];
+
+/// Whether `model_type` is one of the Qwen4 text model types.
+pub fn is_qwen4_model_type(model_type: &str) -> bool {
+    QWEN4_MODEL_TYPES.contains(&model_type)
+}
 
 /// The reference tokenizer class `tokenizer_config.json` names.
 const QWEN4_TOKENIZER_CLASS: &str = "Qwen4Tokenizer";
@@ -66,9 +72,7 @@ const QWEN4_TOKENIZER_CLASS: &str = "Qwen4Tokenizer";
 /// (a conversion that rewrote `model_type` still carries the class).
 pub(super) fn declares_qwen4_vocabulary(model_path: &Path) -> bool {
     let model_type = crate::tokenizer::read_config_model_type(model_path);
-    if model_type
-        .as_deref()
-        .is_some_and(|model_type| QWEN4_MODEL_TYPES.contains(&model_type))
+    if model_type.as_deref().is_some_and(is_qwen4_model_type)
         && model_path.join("tiktoken.model").exists()
     {
         return true;

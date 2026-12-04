@@ -27,7 +27,7 @@ use std::path::Path;
 
 pub use fim::{FimToken, FimTokens, FimTriple};
 pub use thinking::{THINK_EFFORT_VARIANTS, ThinkingMarkers, find_subseq, rfind_subseq};
-pub use tiktoken::{KimiK3ControlIds, TiktokenFamily, TiktokenTokenizer};
+pub use tiktoken::{KimiK3ControlIds, TiktokenFamily, TiktokenTokenizer, is_qwen4_model_type};
 
 /// Unified tokenizer supporting HuggingFace (tokenizer.json), SentencePiece (tokenizer.model),
 /// and Tiktoken (.tiktoken) formats

@@ -51,11 +51,20 @@ pub(crate) fn bundled_qwen4_template(model_path: &Path) -> Option<&'static str> 
     if !tiktoken_only || !super::qwen4_chat_segments::model_uses_data_segments(model_path) {
         return None;
     }
-    tracing::info!(
-        "{}: no chat template shipped; using the bundled Qwen4 template \
-         (Qwen/Qwen4-35B-A3B tokenizer-compat/chat_template.jinja)",
-        model_path.display()
-    );
+    // The CLI resolves the template from this directory twice (chat template
+    // and thinking markers), so the notice is logged once per directory per
+    // process. The server resolves it once and still logs it.
+    static LOGGED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+    if let Ok(mut logged) = LOGGED.lock()
+        && !logged.iter().any(|seen| seen == model_path)
+    {
+        logged.push(model_path.to_path_buf());
+        tracing::info!(
+            "{}: no chat template shipped; using the bundled Qwen4 template \
+             (Qwen/Qwen4-35B-A3B tokenizer-compat/chat_template.jinja)",
+            model_path.display()
+        );
+    }
     Some(QWEN4_CHAT_TEMPLATE)
 }
 
