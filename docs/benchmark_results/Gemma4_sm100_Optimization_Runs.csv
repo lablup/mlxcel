@@ -434,3 +434,11 @@ s39-01,2026-12-04,39-paged-next-norm,model,replay W4A4 fused next norm on paged 
 s39-02,2026-12-04,39-paged-next-norm,model,replay W16 fused next norm on paged decode,test-fast,on,pp512/tg256 warmup200,decode,110.34,tok/s,prefill 4159
 s39-03,2026-12-04,39-paged-next-norm,model,replay W4A4 MLXCEL_GEMMA_FUSED_NEXT_NORM=0,test-fast,on,pp512/tg256 warmup200,decode,129.07,tok/s,prefill 4128
 s39-04,2026-12-04,39-paged-next-norm,parity,fused vs unfused W4A4 and W16,test-fast,on,300 greedy tokens,identical,1,bool,also identical to Step 38 replay
+s40-01,2026-12-04,40-server-pipeline-gate,server,W4A4 c=1 temperature 0,test-fast,on,512x128 serving_compare,TPOT,8.58,ms,also 8.57; was 12.32 (synchronous replay)
+s40-02,2026-12-04,40-server-pipeline-gate,server,W4A4 c=8 temperature 0,test-fast,on,512x128 serving_compare,output tok/s,314.9,tok/s,TPOT 21.31; one run 200.0 not reproduced; alone 311.7; pipeline off 297.4
+s40-03,2026-12-04,40-server-pipeline-gate,server,W16 c=1 temperature 0,test-fast,on,512x128 serving_compare,TPOT,10.17,ms,c=8 267.2 tok/s
+s41-01,2026-12-04,41-fp8-split-hw-decode,kernel,paged_decode_split_fp8 D256 (sliding),test-fast,on,server nsys,median,5.9,us,was 13.6
+s41-02,2026-12-04,41-fp8-split-hw-decode,kernel,paged_decode_split_fp8 D512 (global),test-fast,on,server nsys,median,11.3,us,was 58.1
+s41-03,2026-12-04,41-fp8-split-hw-decode,server,W4A4 c=1 temperature 0,test-fast,on,512x128 serving_compare,TPOT,7.56,ms,c=8 303.8 tok/s 21.06 ms; SGLang 6.90
+s41-04,2026-12-04,41-fp8-split-hw-decode,server,W16 c=1 temperature 0,test-fast,on,512x128 serving_compare,TPOT,9.19,ms,c=8 340.9 tok/s 19.35 ms
+s41-05,2026-12-04,41-fp8-split-hw-decode,server,W4A4 c=1 default sampling,test-fast,on,512x128 serving_compare,TPOT,9.93,ms,c=8 311.2 tok/s 21.53 ms

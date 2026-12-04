@@ -397,3 +397,67 @@ fn paged_decode_split_matches_the_gathered_window() {
         }
     }
 }
+
+/// The FP8 split kernel decodes E4M3 with the hardware pair conversion on
+/// sm_89 and later. Every E4M3 value is exact in bf16, so a native pool
+/// holding the decoded keys and values must give bit-identical attention:
+/// the decode is the only step where the two kernels differ.
+#[test]
+fn paged_decode_split_fp8_is_bit_identical_to_its_decoded_values() {
+    if !ffi::paged_attention_kernels_available() || !ffi::default_device_is_gpu() {
+        return;
+    }
+    if crate::hardware::gpu_backend_kind() != crate::hardware::GpuBackendKind::Cuda {
+        return;
+    }
+    let lens = [70i32, 582, 17, 1024];
+    for (hq, hkv, d) in [(32, 16, 256), (32, 4, 512)] {
+        let mut fp8 = pool(1, PagedKvDtype::Fp8E4m3);
+        let mut native = pool(1, PagedKvDtype::Native);
+        fp8.set_slab_blocks(512).unwrap();
+        native.set_slab_blocks(512).unwrap();
+        let (mut fp8_states, mut native_states) = (Vec::new(), Vec::new());
+        for (i, &n) in lens.iter().enumerate() {
+            // Scaled so some values land in E4M3's subnormal range.
+            let k = ffi::multiply(
+                &random(40 + i as u32, hkv, n, d, dtype::BFLOAT16),
+                &ffi::full_f32(&[1], 0.05, dtype::BFLOAT16),
+            );
+            let v = random(60 + i as u32, hkv, n, d, dtype::BFLOAT16);
+            let mut s = PagedSequenceState::new(fp8.layout());
+            fp8.write_prefill(&mut s, 0, &k, &v).unwrap();
+            let (dk, dv) = fp8.gather_visible(&s, 0).unwrap().unwrap();
+            assert_eq!(ffi::array_dtype(&dk), dtype::BFLOAT16);
+            let mut t = PagedSequenceState::new(native.layout());
+            native.write_prefill(&mut t, 0, &dk, &dv).unwrap();
+            fp8_states.push(s);
+            native_states.push(t);
+        }
+        let q = random(7, hq * lens.len() as i32, 1, d, dtype::BFLOAT16);
+        let q = ffi::reshape(&q, &[lens.len() as i32, hq, 1, d]);
+        let scale = 1.0 / (d as f32).sqrt();
+        let mut outs = Vec::new();
+        for (p, states) in [(&mut fp8, &fp8_states), (&mut native, &native_states)] {
+            let (pk, pv) = p.single_slab_tensors(0).expect("single slab");
+            assert!(ffi::paged_decode_split_eligible(&q, pk, pv));
+            let refs: Vec<&PagedSequenceState> = states.iter().collect();
+            let (out, outcome) = p
+                .paged_decode_batched_with_floor(&q, &refs, 0, scale, 0)
+                .unwrap();
+            outs.push(to_f32(
+                &out.unwrap_or_else(|| panic!("fused decode declined: {outcome:?}")),
+            ));
+        }
+        let differing = outs[0]
+            .iter()
+            .zip(&outs[1])
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(
+            differing,
+            0,
+            "d {d}: {differing} of {} outputs differ",
+            outs[0].len()
+        );
+    }
+}

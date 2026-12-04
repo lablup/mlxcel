@@ -57,6 +57,13 @@ template <int N> struct mlxcel_vec;
 template <> struct mlxcel_vec<16> { typedef uint4 type; };
 template <> struct mlxcel_vec<8> { typedef uint2 type; };
 #define MLXCEL_KV(x) ((float)(x))
+template <int N, typename T>
+__device__ __forceinline__ void mlxcel_kv_to_f32(const T* x, float* out) {
+    #pragma unroll
+    for (int i = 0; i < N; i++) {
+        out[i] = (float)x[i];
+    }
+}
 )";
 
 // Same E4M3 decode as the v2 FP8 port (`PAGED_V2_FP8_HEADER`).
@@ -78,6 +85,29 @@ __device__ __forceinline__ float mlxcel_e4m3_to_f32(unsigned char b) {
     return (b & 0x80u) ? -v : v;
 }
 #define MLXCEL_KV(x) mlxcel_e4m3_to_f32(x)
+// Pairs through the hardware E4M3 conversion on sm_89 and later (exact: every
+// E4M3 value, NaN included, is an f16), the scalar decode elsewhere.
+template <int N, typename T>
+__device__ __forceinline__ void mlxcel_kv_to_f32(const T* x, float* out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const unsigned short* x2 = reinterpret_cast<const unsigned short*>(x);
+    #pragma unroll
+    for (int i = 0; i < N / 2; i++) {
+        unsigned int h2;
+        asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(x2[i]));
+        float lo, hi;
+        asm("{.reg .b16 l, h;\n mov.b32 {l, h}, %2;\n cvt.f32.f16 %0, l;\n cvt.f32.f16 %1, h;}"
+            : "=f"(lo), "=f"(hi) : "r"(h2));
+        out[2 * i] = lo;
+        out[2 * i + 1] = hi;
+    }
+#else
+    #pragma unroll
+    for (int i = 0; i < N; i++) {
+        out[i] = mlxcel_e4m3_to_f32(x[i]);
+    }
+#endif
+}
 )";
 
 // Grid (in blocks): (Hq / G, Splits, B); 128 threads. Template args: Dim,
@@ -186,15 +216,17 @@ constexpr const char* SPLIT_SOURCE = R"(
         #pragma unroll
         for (int u = 0; u < U; u++) {
             if (t + u * W < t1) {
-                auto kk = reinterpret_cast<decltype(k_pool)>(&kr[u][0]);
-                auto vv = reinterpret_cast<decltype(v_pool)>(&vr[u][0]);
+                // Each key and value decoded once, for every query head.
+                float kf[VPT], vf[VPT];
+                mlxcel_kv_to_f32<VPT>(reinterpret_cast<decltype(k_pool)>(&kr[u][0]), kf);
+                mlxcel_kv_to_f32<VPT>(reinterpret_cast<decltype(v_pool)>(&vr[u][0]), vf);
                 float sc[G];
                 #pragma unroll
                 for (int g = 0; g < G; g++) {
                     float acc = 0.f;
                     #pragma unroll
                     for (int j = 0; j < VPT; j++) {
-                        acc += qv[g][j] * MLXCEL_KV(kk[j]);
+                        acc += qv[g][j] * kf[j];
                     }
                     sc[g] = acc;
                 }
@@ -214,7 +246,7 @@ constexpr const char* SPLIT_SOURCE = R"(
                     l[g] = l[g] * f + p;
                     #pragma unroll
                     for (int j = 0; j < VPT; j++) {
-                        o[g][j] = o[g][j] * f + p * MLXCEL_KV(vv[j]);
+                        o[g][j] = o[g][j] * f + p * vf[j];
                     }
                 }
             }

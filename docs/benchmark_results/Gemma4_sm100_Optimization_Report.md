@@ -840,6 +840,31 @@ The Step 38 profile had the GPU busy 7.43 ms of each 7.60 ms token, so the rest 
 
 The fused norm is bit-identical: 300 greedy tokens are byte-identical with the fusion on and off, for W4A4 and W4A16, and identical to Step 38's replay.
 
+## Step 40: the server's decode pipeline was off for every `--parallel` launch
+
+The server replayed its decode graphs (`mlxcel_batch_decode_graph_replays_total` counted every step) but `mlxcel_batch_decode_graph_pipelined_replays_total` stayed at zero, and nsys showed each token taking 11.9 ms for 8.1 ms of kernels: every replay was synchronous. `BatchScheduler::lookahead_params_with` refused the lookahead pipeline whenever `max_kv_size` was set, and the server sets it to the per-slot context (`--ctx-size / --parallel`, 512 in the profile, 2048 in `serving_compare`) whenever slots are split. The rule dates from `--max-kv-size` trimming the window mid-decode; since #1472 the bound only trims with `--context-shift`, and without it the finish step stops the row at the bound (`ContextBound::stop_due`), which the pipeline runs on every committed token. The speculative append past the stopping token lands at position bound - 2 and is unwound like any other. The gate now refuses only a bound that trims. New test: `a_stopping_kv_bound_keeps_the_lookahead_pipeline` (pipelined and synchronous rows stop at the same token under a bound; a shifting bound stays synchronous); the 503 scheduler tests pass.
+
+| `serving_compare`, 512x128, `--temperature 0` | before (Step 38) | pipeline under the per-slot bound |
+|---|---|---|
+| W4A4 TPOT c=1 | 12.32 ms | 8.58, 8.57 ms |
+| W4A4 c=8 output tok/s (TPOT) | 270.8 (25.54 ms) | 200.0 (33.77 ms) once, then 314.9 (21.31 ms); 311.7 alone, 297.4 with `MLXCEL_DECODE_GRAPH_PIPELINE=0` |
+| W16 TPOT c=1 | 14.69 ms (default sampling) | 10.17 ms |
+
+The one 200.0 run did not reproduce in two reruns.
+
+## Step 41: the FP8 split kernel decodes E4M3 in hardware, once per key
+
+The server stores KV as FP8 (the checkpoint's `kv_cache_quant_algo`), and its split attention kernel took 13.6 us per sliding layer and 58 us per global layer against 6.3 and 11.7 us on the bench's bf16 pool, about 0.8 ms a token. It decoded each E4M3 byte with a branchy scalar function, and inside the query-head loop. It now converts each key and value vector to f32 once per key, through `cvt.rn.f16x2.e4m3x2` on sm_89 and later (two bytes per instruction; every E4M3 value is exact in f16, so the decoded values are unchanged) and the scalar decode elsewhere. Sliding layer 13.6 to 5.9 us, global layer 58 to 11.3 us; the server's GPU span fell to 7.38 ms a token. New test: `paged_decode_split_fp8_is_bit_identical_to_its_decoded_values` (an FP8 pool and a bf16 pool holding its decoded values give bit-identical attention, with keys scaled into E4M3's subnormal range).
+
+| `serving_compare`, 512x128 | TPOT c=1 | TTFT c=1 | c=8 output tok/s | TPOT c=8 |
+|---|---|---|---|---|
+| W4A4, `--temperature 0` | 7.56 ms | 122.9 ms | 303.8 | 21.06 ms |
+| W16, `--temperature 0` | 9.19 ms | 124.6 ms | 340.9 | 19.35 ms |
+| W4A4, client default sampling | 9.93 ms | 124.8 ms | 311.2 | 21.53 ms |
+| SGLang 1.0.0 (top of this report) | 6.90 ms | 67.7 ms | 921.8 | |
+
+At one request the greedy server is within 10% of SGLang. With the client's default sampling (no temperature sent, so the server samples and no step is a graph step) it is 9.93 ms. At eight requests it is three times slower: 21 ms a step for eight rows, where SGLang's 921.8 tok/s implies about 8.7 ms.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -888,7 +913,9 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Paged decode after main's #3668 (CLI and server on the paged pool): lookahead for pool-backed layer state, step-input staging in `DirectEngine`, paged split-KV kernel | done, Step 37 (W4A4 75 to 116 tok/s; dense ring 126.5; server c=1 TPOT 13.50 to 12.89 ms) |
 | Vector loads in the paged v2 partial kernel; page-table scalars as template arguments | no gain, Step 37; parked / reverted |
 | Decode-graph replay (#3668) in the raw-completion engine, to remove the per-step MLX graph rebuild | done, Step 38 (W4A4 115.6 to 129.5 tok/s; W16 108.5 to 107); needed `is_equivalent` on the W4A4 primitive and device copies of captured constants |
-| Server per-step overhead (c=1 greedy TPOT 12.3 ms against 7.7 ms a token in the bench) | open, Step 38 |
+| Server per-step overhead (c=1 greedy TPOT 12.3 ms against 7.7 ms a token in the bench) | done, Steps 40 and 41: the per-slot KV bound kept every `--parallel` launch off the pipeline, and the FP8 split kernel decoded E4M3 in software (c=1 greedy 7.56 ms) |
+| Server c=8 (21 ms a step for eight rows against SGLang's about 8.7 ms) | open, Step 41 |
+| Server decode graphs for sampled (non-greedy) requests | open, Step 41 (9.93 ms against 7.56 greedy) |
 | Next-layer input norm fused on the paged decode path (`forward_batched_decode`), plus the final norm | done, Step 39 (W4A4 129.4 to 134.3, W16 106.8 to 110.3 tok/s; bit-identical) |
 | Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
