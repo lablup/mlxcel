@@ -370,6 +370,17 @@ pub fn prepare_external_ple_model(
         .ok_or_else(|| anyhow!("{} has no weight_map", index_path.display()))?
         .clone();
     let mut config = read_json(&source.join("config.json"))?;
+    // The manifest records rows exactly as the shards store them, and an FP8
+    // table's rows are E4M3 bytes that only mean something times their
+    // per-tensor weight_scale (issue #3768).
+    if super::fp8::declares_fp8(&config) {
+        bail!(
+            "{} is an FP8 checkpoint: its n-gram table is E4M3 with a per-tensor weight_scale, \
+             which an external PLE table cannot carry; load it without ple_storage (the table is \
+             requantized to mxfp8 at load) or convert it to an MLX quantization first",
+            source.display()
+        );
+    }
 
     let ranges = build_ranges(&source, &config, &weight_map)?;
     let stride = ranges.quantization.row_stride(ranges.row_width);

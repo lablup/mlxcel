@@ -199,6 +199,18 @@ impl ExpertStream {
         if request == StreamRequest::Off {
             return Ok(None);
         }
+        if checkpoint_declares_fp8(model_dir) {
+            // A slot is filled with the checkpoint's expert bytes, which for an
+            // FP8 build are E4M3 bytes the resident load requantizes first.
+            return match request {
+                StreamRequest::On => Err(format!(
+                    "{EXPERT_STREAM_ENV}=1: expert streaming reads packed experts straight from \
+                     the checkpoint, but this checkpoint stores FP8 experts that are requantized \
+                     to mxfp8 at load; unset {EXPERT_STREAM_ENV} to load them resident"
+                )),
+                _ => Ok(None),
+            };
+        }
         if !cfg!(target_os = "macos") {
             return match request {
                 StreamRequest::On => Err(format!(
@@ -384,6 +396,14 @@ pub fn expert_stream_stats_line() -> Option<String> {
     ))
 }
 
+/// Whether `model_dir/config.json` declares FP8 weights (issue #3768).
+fn checkpoint_declares_fp8(model_dir: &Path) -> bool {
+    std::fs::read(model_dir.join("config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|config| super::fp8::declares_fp8(&config))
+}
+
 /// Bytes of `model_dir`'s weights that would be resident: the shard sizes, or
 /// the external-table footprint when the n-gram table is on disk (#2881).
 pub fn resident_weight_bytes(model_dir: &Path) -> u64 {
@@ -409,7 +429,9 @@ pub fn resident_weight_bytes(model_dir: &Path) -> u64 {
 ///
 /// Used by: [`preflight_resident_bytes`], `mlxcel prepare-expert-stream`.
 pub fn stream_geometry(config: &serde_json::Value) -> Option<(usize, usize)> {
-    if !mlxcel_core::drafter::config_is_qwen4_exp_family(config) {
+    // FP8 experts are requantized at load and never stream (issue #3768).
+    if !mlxcel_core::drafter::config_is_qwen4_exp_family(config) || super::fp8::declares_fp8(config)
+    {
         return None;
     }
     let text = config.get("text_config").unwrap_or(config);

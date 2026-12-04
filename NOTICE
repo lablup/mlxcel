@@ -136,6 +136,28 @@ inverse-depth, depth, focal-length and field-of-view values are outputs that
 mlx-vlm computed with those checkpoints, on crops of the DAVIS frames already
 committed for Video Depth Anything.
 
+IDOL (mlx-vlm, Sperid Labs idol-sdk, diffusers Wan)
+---------------------------------------------------
+
+The IDOL port in src/vision/dense/idol/ is translated from mlx-vlm's
+mlx_vlm/models/idol (Blaizzy/mlx-vlm#2644), covered by the MIT notice in the
+mlx-lm, mlx-vlm, and mlx-audio section above. mlx-vlm in turn adapts the Idol
+SDK (https://github.com/speridlabs/idol-sdk, commit 4702a7f0), Copyright Sperid
+Labs, licensed under the Apache License, Version 2.0. The denoiser follows
+diffusers' transformer_wan.py
+(https://github.com/huggingface/diffusers/blob/main/src/diffusers/models/transformers/transformer_wan.py),
+Copyright 2025 The Wan Team and The HuggingFace Team, licensed under the
+Apache License, Version 2.0.
+
+No model weights are part of this repository. speridlabs/idol is licensed
+under the Apache License, Version 2.0. The image encoders it uses,
+facebook/dinov3-vith16plus-pretrain-lvd1689m (DINOv3 License) and the VAE of
+black-forest-labs/FLUX.2-dev (FLUX.2-dev Non-Commercial License), keep their
+own licenses and are not redistributed. The test fixture
+tests/fixtures/idol/reference.safetensors holds no weights, but its latent,
+camera and Gaussian values are outputs that mlx-vlm computed with
+speridlabs/idol from seeded random inputs.
+
 LFM3-Audio (mlx-vlm, LiquidAI)
 --------------------------------
 

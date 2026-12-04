@@ -51,6 +51,8 @@ pub enum OutputKind {
     Boxes,
     DenseMap,
     Mesh,
+    /// Standard 3D Gaussian Splatting points (IDOL's `gaussian.ply`).
+    GaussianSplats,
     Keypoints,
     Masks,
     Image,
@@ -124,6 +126,7 @@ const ALL_OUTPUT_KINDS: &[OutputKind] = &[
     OutputKind::Boxes,
     OutputKind::DenseMap,
     OutputKind::Mesh,
+    OutputKind::GaussianSplats,
     OutputKind::Keypoints,
     OutputKind::Masks,
     OutputKind::Image,
@@ -334,6 +337,25 @@ const STANDALONE_ARCHITECTURE_FAMILIES: &[StandaloneArchitectureFamily] = &[
         runtimes: PREDICT,
         modalities_in: IMAGE,
         output: OutputKind::Mesh,
+        backends: BackendSupport {
+            metal: BackendStatus::Supported,
+            cuda: BackendStatus::Supported,
+            rocm: ROCM_FIRST_PASS,
+        },
+        tensor_parallel: false,
+        pipeline_parallel: false,
+        drafters: NO_DRAFTERS,
+        kv_modes: KV_FP16,
+    },
+    StandaloneArchitectureFamily {
+        id: "idol",
+        display_name: "IDOL",
+        category: "dense_prediction",
+        model_types: &["idol"],
+        aliases: EMPTY_KEYS,
+        runtimes: PREDICT,
+        modalities_in: IMAGE,
+        output: OutputKind::GaussianSplats,
         backends: BackendSupport {
             metal: BackendStatus::Supported,
             cuda: BackendStatus::Supported,
@@ -838,6 +860,7 @@ impl ModelType {
             ModelType::InternLM2 => "internlm2",
             ModelType::InternLM3 => "internlm3",
             ModelType::Baichuan => "baichuan",
+            ModelType::Glm => "glm",
             ModelType::Glm4 => "glm4",
             ModelType::Glm4Moe => "glm4_moe",
             ModelType::Glm4MoeLite => "glm4_moe_lite",
@@ -862,6 +885,7 @@ impl ModelType {
             ModelType::Apertus => "apertus",
             ModelType::SeedOss => "seed_oss",
             ModelType::Granite => "granite",
+            ModelType::GraniteMoe => "granitemoe",
             ModelType::BitNet => "bitnet",
             ModelType::ExaOne => "exaone",
             ModelType::ExaOne4 => "exaone4",
@@ -1112,6 +1136,7 @@ impl ModelType {
             | ModelType::Mixtral
             | ModelType::Qwen2Moe
             | ModelType::OLMoE
+            | ModelType::GraniteMoe
             | ModelType::Dbrx
             | ModelType::DeepSeek
             | ModelType::DeepSeekV2
@@ -1285,6 +1310,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::InternLM3 => &["internlm3"],
         ModelType::Baichuan => &["baichuan_m1"],
         ModelType::BitNet => &["bitnet"],
+        ModelType::Glm => &["glm"],
         ModelType::Glm4 => &["glm4"],
         ModelType::Glm4Moe => &["glm4_moe"],
         ModelType::Glm4MoeLite => &["glm4_moe_lite"],
@@ -1312,6 +1338,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Apertus => &["apertus"],
         ModelType::SeedOss => &["seed_oss"],
         ModelType::Granite => &["granite"],
+        ModelType::GraniteMoe => &["granitemoe"],
         ModelType::ExaOne => &["exaone"],
         ModelType::ExaOne4 => &["exaone4"],
         ModelType::ExaOneMoe => &["exaone_moe"],

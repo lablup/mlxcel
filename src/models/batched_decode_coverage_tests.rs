@@ -56,6 +56,7 @@ const EXPECTED_NATIVE: &[&str] = &[
     "Glm4vMoeModel@src/vision/glm4v_moe.rs",
     "Glm4vMoeTextModel@src/models/glm4v_moe.rs",
     "Glm4vTextModel@src/models/glm4v.rs",
+    "GlmModel@src/models/glm.rs",
     "GlmOcrModel@src/vision/glm_ocr.rs",
     "Gpt2Model@src/models/gpt2.rs",
     "GptBigCodeModel@src/models/gpt_bigcode.rs",
@@ -64,6 +65,7 @@ const EXPECTED_NATIVE: &[&str] = &[
     "GptOssWrapper@src/models/gpt_oss.rs",
     "GraniteModel@src/models/granite.rs",
     "GraniteMoeHybridModel@src/models/granitemoehybrid.rs",
+    "GraniteMoeModel@src/models/granitemoe.rs",
     "GriffinModel@src/models/recurrent_gemma.rs",
     "HeliumModel@src/models/helium.rs",
     "HunyuanMoeModel@src/models/hunyuan_moe.rs",
@@ -153,6 +155,7 @@ const EXPECTED_NATIVE: &[&str] = &[
     "TensorParallelLlamaModel@src/distributed/tensor_parallel/llama_runtime.rs",
     "TensorParallelQwen35Model@src/distributed/tensor_parallel/llama_runtime.rs",
     "TensorParallelQwen3Model@src/distributed/tensor_parallel/llama_runtime.rs",
+    "TensorParallelQwen3MoeModel@src/distributed/tensor_parallel/llama_runtime.rs",
     "Xing40Model@src/models/xing4_0.rs",
     "YoutuLanguageModel@src/models/youtu_vl_lm.rs",
     "Z1t@src/models/z1t.rs",
@@ -308,6 +311,7 @@ fn issue_2559_moe_families_use_the_shared_native_route_and_attention() {
         "src/models/solar_open.rs",
         "src/models/exaone_moe.rs",
         "src/models/cohere2_moe.rs",
+        "src/models/granitemoe.rs",
     ] {
         let source = fs::read_to_string(root.join(relative)).expect("model source is readable");
         assert!(

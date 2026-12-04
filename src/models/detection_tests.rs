@@ -665,6 +665,79 @@ fn gptj_model_type_is_detected() {
 }
 
 #[test]
+fn glm_model_type_is_detected_apart_from_glm4() {
+    // `GlmForCausalLM` (GLM-4-9B `-hf`, GLM-Edge) says `glm`; it is not the
+    // `glm4` block with the two extra post-norms.
+    assert_eq!(
+        detect_config(
+            "glm",
+            json!({
+                "model_type": "glm",
+                "architectures": ["GlmForCausalLM"],
+                "num_attention_heads": 32,
+                "num_key_value_heads": 2
+            }),
+        ),
+        ModelType::Glm
+    );
+    assert_eq!(
+        detect_config(
+            "glm4-not-glm",
+            json!({ "model_type": "glm4", "architectures": ["Glm4ForCausalLM"] })
+        ),
+        ModelType::Glm4
+    );
+}
+
+#[test]
+fn granitemoe_model_type_is_detected_apart_from_granite_and_the_hybrid() {
+    let detected = detect_config(
+        "granitemoe",
+        json!({
+            "model_type": "granitemoe",
+            "architectures": ["GraniteMoeForCausalLM"],
+            "num_local_experts": 32,
+            "num_experts_per_tok": 8
+        }),
+    );
+    assert_eq!(detected, ModelType::GraniteMoe);
+    assert_eq!(
+        detect_config("granite", json!({ "model_type": "granite" })),
+        ModelType::Granite
+    );
+    assert_eq!(
+        detect_config(
+            "granitemoehybrid",
+            json!({ "model_type": "granitemoehybrid" })
+        ),
+        ModelType::GraniteMoeHybrid
+    );
+
+    // GraniteMoeShared adds a shared expert this port does not load, so it must
+    // stay unsupported rather than load as `granitemoe` without that expert.
+    let model_dir = temp_path("granitemoeshared");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(
+        model_dir.join("config.json"),
+        json!({
+            "model_type": "granitemoeshared",
+            "architectures": ["GraniteMoeSharedForCausalLM"],
+            "num_local_experts": 32,
+            "num_experts_per_tok": 8,
+            "shared_intermediate_size": 1024
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = super::detection::get_model_type(&model_dir)
+        .unwrap_err()
+        .to_string();
+    fs::remove_dir_all(model_dir).unwrap();
+    assert!(err.contains("Unsupported model type"), "{err}");
+    assert!(err.contains("granitemoeshared"), "{err}");
+}
+
+#[test]
 fn gpt_neox_model_type_is_detected() {
     // GPT-NeoX shares the `GPT` prefix in `architectures` with GPT-2 and
     // GPT-BigCode but uses the modern `hidden_size` / `num_attention_heads`
@@ -2764,6 +2837,34 @@ fn dense_checkpoint_redirects_generate_to_predict() {
             format!("dense prediction checkpoint ({model_type}): use `mlxcel predict`")
         );
     }
+}
+
+#[test]
+fn idol_checkpoint_without_model_type_redirects_to_predict() {
+    // `speridlabs/idol` has no `model_type`; its network layout names it.
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"denoiser":{"name":"LatentSeqMMFlowModel","args":{}},"decoder_gs":{},"image_encoders":{}}"#,
+    )
+    .unwrap();
+    let error = super::detection::get_model_type(dir.path())
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "dense prediction checkpoint (idol): use `mlxcel predict`"
+    );
+    // Without the IDOL keys the missing `model_type` is still reported.
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"denoiser":{"name":"LatentSeqMMFlowModel"}}"#,
+    )
+    .unwrap();
+    let error = super::detection::get_model_type(dir.path())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("model_type not found"), "{error}");
 }
 
 #[test]

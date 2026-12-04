@@ -919,6 +919,14 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         return Ok(ModelType::LongcatFlashSparse);
     }
 
+    // `speridlabs/idol` publishes no `model_type`; the dense registry names it
+    // from its network layout, so point at `mlxcel predict` here as well.
+    if crate::vision::dense::idol::is_idol_config(v) {
+        return Err(anyhow::anyhow!(
+            "dense prediction checkpoint (idol): use `mlxcel predict`"
+        ));
+    }
+
     let model_type_raw = v["model_type"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("model_type not found"))?;
@@ -1119,6 +1127,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "internlm3" => Ok(ModelType::InternLM3),
         "baichuan_m1" => Ok(ModelType::Baichuan),
         "bitnet" => Ok(ModelType::BitNet),
+        "glm" => Ok(ModelType::Glm),
         "glm4" => Ok(ModelType::Glm4),
         "glm4_moe" => Ok(ModelType::Glm4Moe),
         "solar_open" => Ok(ModelType::SolarOpen),
@@ -1160,6 +1169,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "apertus" => Ok(ModelType::Apertus),
         "seed_oss" => Ok(ModelType::SeedOss),
         "granite" => Ok(ModelType::Granite),
+        "granitemoe" => Ok(ModelType::GraniteMoe),
         "exaone" => Ok(ModelType::ExaOne),
         "exaone4" => Ok(ModelType::ExaOne4),
         "exaone_moe" => Ok(ModelType::ExaOneMoe),

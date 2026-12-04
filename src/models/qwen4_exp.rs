@@ -52,14 +52,15 @@
 //! exact-prefix snapshot store, and restores it into a fresh sequence. Reuse
 //! is exact-prefix only and is declined for image and video requests.
 //!
-//! Out of scope: FP8 checkpoints, the fused QSA Metal kernel, batched
-//! prefill, MTP windows with `B > 1` or with image and video requests,
-//! DFlash.
+//! Out of scope: the fused QSA Metal kernel, batched prefill, and MTP
+//! windows with `B > 1` or with image and video requests.
 
 #[path = "qwen4_exp_config.rs"]
 pub mod config;
 #[path = "qwen4_exp_dflash.rs"]
 pub mod dflash;
+#[path = "qwen4_exp_fp8.rs"]
+pub mod fp8;
 #[path = "qwen4_exp_gated_delta.rs"]
 mod gated_delta;
 #[path = "qwen4_exp_hyper.rs"]
