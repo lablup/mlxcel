@@ -5598,7 +5598,11 @@ fn nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width() {
     let run = |rows: i32| run_from(0, rows);
     let (narrow8, narrow16, wide) = (run(5), run(12), run(21));
     let prefill = run(300);
-    assert_eq!(prefill[..21 * m as usize], wide[..], "300-row call against 21-row call");
+    assert_eq!(
+        prefill[..21 * m as usize],
+        wide[..],
+        "300-row call against 21-row call"
+    );
     assert_eq!(
         prefill[299 * m as usize..],
         run_from(299, 1)[..],

@@ -148,6 +148,11 @@ impl<M: LanguageModel> Engine<M> {
         } else {
             Ok(())
         };
+        // Run the prefill's paged-pool writes now rather than inside the
+        // first decode step, which could then not replay a decode graph.
+        if eval.is_ok() && (step.eval || step.embeddings.is_some()) {
+            self.schedule_pool_writes();
+        }
         let trim = self.trim_sequence_padding(step.seq_id, step.trim_excess);
         if step.embeddings.is_some() {
             // The logits were evaluated above: `after_prefill` may replace

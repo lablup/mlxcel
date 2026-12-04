@@ -464,3 +464,7 @@ s47-03,2026-12-05,47-topk-kernel,server,verify mode sampled,test-fast,verify,4x1
 s48-01,2026-12-05,48-w4a4-prefill,model,W4A16 prefill vs W4A4 prefill,test-fast,on,pp512/tg256,prefill,8228.55,tok/s,base 4169.40; decode 134.44 vs 133.64
 s48-02,2026-12-05,48-w4a4-prefill,trace,W4A4 prefill vs W4A16,test-fast,off,architecture.md 1024 pos chunk 256,decided disagree,12.846,%,79/615; ppl 2419.6 -> 1347.7
 s48-03,2026-12-05,48-w4a4-prefill,server,model sampler c=1 / c=8,test-fast,on,512x128 T1.0 k64 p0.95 minp0,TTFT c=1,56.1,ms,TPOT c=1 7.64; c=8 550.7 tok/s TPOT 12.64; SGLang TTFT 68.7
+s49-01,2026-12-05,49-prefill-kv-runs,server,per-block writes vs runs + scheduled slabs,test-fast,on,417-token prompt 8 output tokens nsys,request time,104,ms,base 141; first decode step 46 -> 15 ms; second 14 -> 11 ms
+s49-02,2026-12-05,49-prefill-kv-runs,server,MLX scatter per slab (rejected),test-fast,on,512x128 model sampler,TTFT c=1,75.5,ms,76.5 repeat; without 56.1 / 57.7
+s49-03,2026-12-05,49-prefill-kv-runs,server,slabs queued before first draw (rejected),test-fast,on,512x128 model sampler,TTFT c=1,66.1,ms,TPOT 7.52; c=8 571.3
+s49-04,2026-12-05,49-prefill-kv-runs,server,model sampler c=1 / c=8,test-fast,on,512x128 T1.0 k64 p0.95 minp0,TPOT c=1,7.57,ms,TTFT 57.6 / 60.1; c=8 519.6 / 568.6 tok/s

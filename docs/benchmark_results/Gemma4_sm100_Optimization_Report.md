@@ -953,6 +953,23 @@ Quality. Logit trace on docs/architecture.md (1024 positions, prefill in 256-tok
 
 TTFT is below SGLang's for the first time. The c=8 gap is now the decode step at eight rows (12.6 against 7.6 ms).
 
+## Step 49: the first decode step after a prefill replays
+
+nsys on a warm server (five sequential requests, distinct prompts of 417 tokens after the chat template, 8 output tokens) showed every request's first decode step taking 46 ms and its second 14 ms, against 7.3 ms for a replayed step. `write_prefill` wrote a prefill's KV into the paged pool with one `slice_update` per block, per side, per layer: 1680 copies for 28 blocks over 60 layers. Those writes are not inputs of the logits, so evaluating the first token left them lazy and the first decode step evaluated them: about 30 command-buffer commits of host time (`cudaGraphExecUpdate`, kernel node creation), and a step graph no captured decode graph matched, so the step ran eagerly.
+
+Two changes. `write_prefill` merges a multi-block span into runs (blocks whose rows follow each other in one slab are one contiguous range of the slab's token-row view) and writes each run with one `slice_update` per side; a fresh prefill's blocks usually get consecutive rows, so a layer takes one or two writes. `Engine::complete_prefill` (and `Engine::prefill` when it evaluates) queues the pool slabs for evaluation right after the first token is drawn, so the first token does not wait for them and the first decode step does not contain them.
+
+Request timeline (nsys, 8 output tokens): 141 to 104 ms; first decode step 46 to 15 ms, second 14 to 11 ms; prefill unchanged (31.6 ms).
+
+Negative results. One MLX `scatter` per slab instead of the runs: `serving_compare` TTFT c=1 56.1 to 57.7 ms without it, 75.5 and 76.5 ms with it (interleaved runs), cause not isolated (MLX's CUDA scatter moves one element per thread, 57 us for a 1.7 MB FP8 layer before viewing the rows as uint32 words, and the shapes vary with the row split). Queuing the slabs before the first draw instead of after: TTFT 66.1 ms, the first token waits for the writes.
+
+| `serving_compare` 512x128, model sampler | TPOT c=1 | TTFT c=1 | output tok/s c=8 | TPOT c=8 |
+|---|---|---|---|---|
+| Step 48 (same session) | 7.64 ms | 57.1 ms | 525.1 | 13.03 ms |
+| Step 49 | 7.57 ms | 57.6, 60.1 ms | 519.6, 568.6 | 12.62, 11.97 ms |
+
+The c=8 figure moves by 10% between runs of one build, so this step is judged on the request timeline. Tests: the cache suite (715) passes through the run path; merging blocks whose rows are not contiguous into one run fails `write_prefill_cow_forks_shared_partial_tail_block`, where the copy-on-write fork breaks the row order.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:

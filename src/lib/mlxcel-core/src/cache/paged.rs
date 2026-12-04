@@ -1825,6 +1825,25 @@ impl PagedBlockPool {
             k_dtype,
         )?;
 
+        // A span of two or more blocks goes in as contiguous runs, one write
+        // per run and side, instead of one write per block: a 417-token prompt on a
+        // 60-layer model made 1680 slab writes, evaluated in the first decode
+        // step after the prefill, and their host cost (about 30 command
+        // buffer commits) made that step 45 ms on a B200 (Report Step 49).
+        // An MLX `scatter` per slab measured 19 ms worse TTFT in serving, so
+        // the writes stay `slice_update`s.
+        // Decode-graph steps keep the per-block writes and their structure
+        // notes.
+        if last_block > first_block
+            && !crate::step_graph::structure_active()
+            && self.pool_meta[layer_idx].is_some_and(|meta| {
+                meta.n_kv_heads == n_kv_heads && meta.head_dim == head_dim && meta.dtype == k_dtype
+            })
+        {
+            return self
+                .write_prefill_runs(state, layer_idx, k_prefill, v_prefill, first_abs, last_abs);
+        }
+
         for block_index in first_block..=last_block {
             let block_start_abs = block_index as i32 * block_size;
             let slot_start = (first_abs.max(block_start_abs) - block_start_abs) as usize;
@@ -1862,6 +1881,122 @@ impl PagedBlockPool {
             let v_slice = ffi::slice(v_prefill, &starts, &stops);
 
             self.write_block(target_id, layer_idx, slot_start, &k_slice, &v_slice)?;
+        }
+        Ok(())
+    }
+
+    /// Queue every pool slab for evaluation. A prefill's slab writes are not
+    /// inputs of its logits, so evaluating the logits leaves them lazy and
+    /// the next decode step would evaluate them: that step then walks a
+    /// graph no captured decode graph matches and runs eagerly (46 ms on a
+    /// B200 serving Gemma 4 31B, against 7.3 ms replayed; Report Step 49).
+    /// Slabs already evaluated cost nothing.
+    ///
+    /// Used by: `Engine::prefill`.
+    pub fn schedule_slab_writes(&self) {
+        let slabs: Vec<*const MlxArray> = self
+            .pool_k
+            .iter()
+            .chain(self.pool_v.iter())
+            .flatten()
+            .filter(|slab| !slab.is_null())
+            .map(|slab| slab.as_ref().expect("checked non-null") as *const MlxArray)
+            .collect();
+        if !slabs.is_empty() {
+            // SAFETY: every pointer refers to a slab owned by `self`, which
+            // outlives the call; `async_eval_all` only reads them.
+            unsafe { ffi::async_eval_all(&slabs) };
+        }
+    }
+
+    /// [`Self::write_prefill`]'s multi-block span written as runs: blocks
+    /// whose rows follow each other in one slab form one contiguous range of
+    /// the slab's token-row view (`[slab_blocks * block_size, Hkv, D]`), and
+    /// each range takes one `slice_update` per side. A fresh prefill's blocks
+    /// usually get consecutive rows, so a layer costs one or two writes
+    /// rather than one per block. The bookkeeping per block (copy-on-write of
+    /// a shared block, the row assignment) is the per-block path's, and so
+    /// are the stored bytes and the copying semantics. Expects the span sized
+    /// by `presize_for_span` and the pool geometry checked by the caller.
+    fn write_prefill_runs(
+        &mut self,
+        state: &mut PagedSequenceState,
+        layer_idx: usize,
+        k_prefill: &MlxArray,
+        v_prefill: &MlxArray,
+        first_abs: i32,
+        last_abs: i32,
+    ) -> Result<(), String> {
+        let block_size = self.layout.block_size as i32;
+        let n_new = last_abs - first_abs;
+        let first_block = (first_abs / block_size) as usize;
+        let last_block = ((last_abs - 1) / block_size) as usize;
+        // (slab, first token row in the slab, first prefill token, length)
+        let mut runs: Vec<(usize, i32, i32, i32)> = Vec::new();
+        for block_index in first_block..=last_block {
+            let block_start_abs = block_index as i32 * block_size;
+            let abs_begin = first_abs.max(block_start_abs);
+            let abs_end = last_abs.min(block_start_abs + block_size);
+            if abs_end <= abs_begin {
+                continue;
+            }
+            let layer = &mut state.layers[layer_idx];
+            let slot = block_index.checked_sub(layer.block_base).ok_or_else(|| {
+                format!(
+                    "PagedBlockPool::write_prefill: block {block_index} on layer {layer_idx} is before the live table"
+                )
+            })?;
+            let block_id = layer.block_ids[slot];
+            let target_id = if self.refcount(block_id) > 1 {
+                let fresh = self.copy_on_write_block(layer_idx, block_id)?;
+                state.layers[layer_idx].block_ids[slot] = fresh;
+                fresh
+            } else {
+                block_id
+            };
+            let row = self.assign_row(target_id, layer_idx)?;
+            let (slab, row_in_slab) = self.slab_coords(layer_idx, row);
+            let dst = row_in_slab * block_size + (abs_begin - block_start_abs);
+            let src = abs_begin - first_abs;
+            let len = abs_end - abs_begin;
+            match runs.last_mut() {
+                Some(run) if run.0 == slab && run.1 + run.3 == dst && run.2 + run.3 == src => {
+                    run.3 += len;
+                }
+                _ => runs.push((slab, dst, src, len)),
+            }
+        }
+        // `[n_new, Hkv, D]`: one token row per prefill token.
+        let k_shape = ffi::array_shape(k_prefill);
+        let (n_kv_heads, head_dim) = (k_shape[1], k_shape[3]);
+        let rows_of = |a: &MlxArray| {
+            ffi::reshape(
+                &ffi::transpose_axes(a, &[0, 2, 1, 3]),
+                &[n_new, n_kv_heads, head_dim],
+            )
+        };
+        let (k_rows, v_rows) = (rows_of(k_prefill), rows_of(v_prefill));
+        for (slab, dst, src, len) in runs {
+            for (pool, rows) in [(&mut self.pool_k, &k_rows), (&mut self.pool_v, &v_rows)] {
+                let upd = if len == n_new {
+                    None
+                } else {
+                    Some(ffi::slice(
+                        rows,
+                        &[src, 0, 0],
+                        &[src + len, n_kv_heads, head_dim],
+                    ))
+                };
+                let upd: &MlxArray = upd.as_deref().unwrap_or(rows);
+                let old = std::mem::replace(&mut pool[layer_idx][slab], UniquePtr::null());
+                let shape = ffi::array_shape(&old);
+                let flat = ffi::reshape(&old, &[shape[0] * shape[1], shape[2], shape[3]]);
+                drop(old);
+                let written =
+                    ffi::slice_update(&flat, upd, &[dst, 0, 0], &[dst + len, n_kv_heads, head_dim]);
+                drop(flat);
+                pool[layer_idx][slab] = ffi::reshape(&written, &shape);
+            }
         }
         Ok(())
     }
