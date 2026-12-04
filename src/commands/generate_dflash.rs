@@ -38,9 +38,10 @@ use std::time::Instant;
 
 use anyhow::{Result, anyhow};
 use mlxcel::LoadedModel;
+use mlxcel::models::drafter_loader::load_drafter;
 use mlxcel::vision::merge::InputEmbeddings;
 use mlxcel_core::drafter::dflash::{DFlashGenerator, SpeculativeTarget};
-use mlxcel_core::drafter::{Drafter, DrafterKind, load_drafter};
+use mlxcel_core::drafter::{Drafter, DrafterKind};
 use mlxcel_core::generate::{GenerationStats, LanguageModel, SamplingConfig};
 use mlxcel_core::generation_policy::{initial_token_history, merged_eos_token_ids};
 use mlxcel_core::sampling::{LogprobsConfig, TokenBiasMap, sample_token_optimized};

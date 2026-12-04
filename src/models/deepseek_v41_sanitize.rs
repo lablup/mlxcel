@@ -56,7 +56,8 @@ fn rename_native(key: &str) -> String {
         .replace(".attn_sink", ".sinks")
         .replace(".wq_a.", ".q_a_proj.")
         .replace(".wq_b.", ".q_b_proj.")
-        .replace(".wkv.", ".kv_proj.")
+        .replace(".self_attn.wkv.", ".self_attn.kv_proj.")
+        .replace(".compressor.wkv.", ".compressor.kv_proj.")
         .replace(".wgate.", ".gate_proj.")
         .replace(".wo_a.", ".o_a_proj.")
         .replace(".wo_b.", ".o_b_proj.")
@@ -97,6 +98,8 @@ fn parse_expert_key(key: &str) -> Option<(usize, usize, &'static str, &'static s
     let kind = match kind {
         "weight" => "weight",
         "scale" => "scale",
+        "scales" => "scales",
+        "biases" => "biases",
         _ => return None,
     };
     Some((layer, expert, proj, kind))
@@ -180,7 +183,7 @@ pub(crate) fn sanitize_weights_with_mode(
         .collect();
 
     let mut clean: WeightMap = HashMap::new();
-    let mut experts: HashMap<(usize, &'static str), BTreeMap<usize, Expert>> = HashMap::new();
+    let mut experts = BTreeMap::new();
 
     for (key, value) in &stripped {
         if is_dropped(key, keep_vision) {
@@ -188,15 +191,10 @@ pub(crate) fn sanitize_weights_with_mode(
         }
         // Native per-expert planes stack into one SwitchLinear.
         if let Some((layer, expert, proj, kind)) = parse_expert_key(key) {
-            let entry = experts
-                .entry((layer, proj))
-                .or_default()
-                .entry(expert)
-                .or_default();
-            match kind {
-                "weight" => entry.weight = Some(mlxcel_core::copy(value)),
-                _ => entry.scale = Some(mlxcel_core::copy(value)),
-            }
+            experts
+                .entry((layer, proj, kind))
+                .or_insert_with(BTreeMap::new)
+                .insert(expert, &***value);
             continue;
         }
         // A native singular `.scale` plane follows its weight; a `.scale`
@@ -240,7 +238,11 @@ pub(crate) fn sanitize_weights_with_mode(
         }
         // Only the native flattened `wo_a` needs the group split; an
         // already-converted `o_a_proj` plane is grouped.
-        if key.ends_with(".wo_a.weight") {
+        if key
+            .rsplit_once('.')
+            .is_some_and(|(stem, _)| stem.ends_with(".wo_a"))
+            && mlxcel_core::array_shape(&value).len() == 2
+        {
             value = split_o_a_groups(&value, args.o_groups)?;
         }
         clean.insert(canonical.clone(), value);
@@ -257,62 +259,40 @@ pub(crate) fn sanitize_weights_with_mode(
 
     // Stack the native expert planes.
     let n_experts = args.n_routed_experts;
-    for ((layer, proj), rows) in experts {
-        if rows.len() != n_experts {
+    for ((layer, proj, kind), rows) in experts {
+        if rows.len() != n_experts || rows.keys().copied().ne(0..n_experts) {
             return Err(format!(
-                "layer {layer} has {} {proj} expert weights, but the config declares {n_experts}",
-                rows.len()
+                "layer {layer} has an incomplete {proj} expert {kind} plane (expected {n_experts} experts in order)"
             ));
         }
-        let mut weights_vec = Vec::with_capacity(n_experts);
-        let mut scales_vec = Vec::with_capacity(n_experts);
-        let mut has_scales = false;
-        for index in 0..n_experts {
-            let entry = rows
-                .get(&index)
-                .ok_or_else(|| format!("layer {layer} {proj} expert {index} is missing"))?;
-            let weight = entry
-                .weight
-                .as_ref()
-                .ok_or_else(|| format!("layer {layer} {proj} expert {index} has no weight"))?;
-            weights_vec.push(&**weight);
-            if let Some(scale) = &entry.scale {
-                has_scales = true;
-                scales_vec.push(Some(&**scale));
-            } else {
-                scales_vec.push(None);
-            }
-        }
-        // SAFETY: every pointer names a live array for the duration of the
-        // call, and all rows have the same shape.
-        let weight_ptrs: Vec<*const MlxArray> = weights_vec
-            .iter()
-            .map(|w| &**w as *const MlxArray)
+        let pointers: Vec<*const MlxArray> = rows
+            .values()
+            .map(|value| *value as *const MlxArray)
             .collect();
-        let weight = mlxcel_core::stack(&weight_ptrs, 0);
-        let name = format!("model.layers.{layer}.mlp.experts.switch_mlp.{proj}.weight");
-        clean.insert(name.clone(), mlxcel_core::copy(&weight));
-        if has_scales {
-            let scale_ptrs: Vec<*const MlxArray> = scales_vec
-                .iter()
-                .map(|s| (*s).expect("every expert carries a scale") as *const MlxArray)
-                .collect();
-            // SAFETY: same argument as the stacked weights above.
-            let scale = mlxcel_core::stack(&scale_ptrs, 0);
-            let (_, packed) = repack(&weight, &scale);
-            clean.insert(
-                format!("{}.scales", name.trim_end_matches(".weight")),
-                packed,
-            );
-        }
+        let stacked = mlxcel_core::stack(&pointers, 0);
+        let prefix = format!("model.layers.{layer}.mlp.experts.switch_mlp.{proj}");
+        clean.insert(format!("{prefix}.{kind}"), stacked);
+    }
+    let native: Vec<_> = clean
+        .keys()
+        .filter_map(|key| {
+            key.strip_suffix(".scale")
+                .filter(|stem| stem.contains(".experts.switch_mlp."))
+                .map(str::to_owned)
+        })
+        .collect();
+    for stem in native {
+        let scale = clean
+            .remove(&format!("{stem}.scale"))
+            .expect("collected scale key");
+        let weight = clean
+            .get(&format!("{stem}.weight"))
+            .ok_or_else(|| format!("missing {stem}.weight"))?;
+        let (weight, scale) = repack(weight, &scale);
+        clean.insert(format!("{stem}.weight"), weight);
+        clean.insert(format!("{stem}.scales"), scale);
     }
     Ok(clean)
-}
-
-#[derive(Default)]
-struct Expert {
-    weight: Option<mlxcel_core::UniquePtr<MlxArray>>,
-    scale: Option<mlxcel_core::UniquePtr<MlxArray>>,
 }
 
 /// Minimal load-parity check: every canonical tensor the builder reads must

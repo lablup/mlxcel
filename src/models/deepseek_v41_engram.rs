@@ -374,6 +374,8 @@ impl NgramHashState {
             );
             rolling = mlxcel_core::bitwise_xor(&rolling, &factor);
             let prime = mlxcel_core::utils::slice_axis(&self.primes, 1, ngram - 1, ngram);
+            // Broadcast [layers, heads] over the batch and token dimensions.
+            let prime = mlxcel_core::squeeze_axis(&prime, 1);
             let remainder = mlxcel_core::remainder(&mlxcel_core::expand_dims(&rolling, -1), &prime);
             hashes = Some(match hashes {
                 None => remainder,
