@@ -1141,6 +1141,20 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
             native_tokens = Some(super::deepseek_vl2_chat::encode_turns(tokenizer, &turns)?);
         }
         (turns.concat(), None, None)
+    } else if let Some((rendered, ids)) = qwen4_segmented_prompt(
+        processor,
+        request,
+        preserve_thinking,
+        effective_tools,
+        &merged_kwargs,
+        prefill.is_some() || declared_images + declared_audio + declared_videos > 0,
+    )? {
+        // Qwen4 (issue #3767): some message text spells a control token, so
+        // the prompt is encoded by data segment and its ids are final. No
+        // boundary render is kept: a history string tokenized as a flat
+        // string would not prefix these ids.
+        native_tokens = Some(ids);
+        (rendered, None, None)
     } else if has_tool_fields(request)
         || has_reasoning_fields(request)
         || media_parts_need_raw_render
@@ -1480,6 +1494,50 @@ fn prepare_kimi_k3_chat_request(
         audio_data: Vec::new(),
         videos: Vec::new(),
     })
+}
+
+/// Render and encode a Qwen4 (`qwen4_moe`) prompt by data segment when the
+/// request needs it (issue #3767, [`super::qwen4_chat_segments`]).
+///
+/// `Ok(None)` hands the request back to the ordinary render: the loaded model
+/// is not a Qwen4 one, no message text spells a control token, or the request
+/// carries a prefill or media (`unsupported`), which this path does not
+/// handle. A deliberate template refusal fails the request exactly as it does
+/// on the ordinary path; any other failure falls back to that path, which
+/// reports it in its own way.
+fn qwen4_segmented_prompt(
+    processor: &ChatTemplateProcessor,
+    request: &ChatCompletionRequest,
+    preserve_thinking: bool,
+    effective_tools: Option<&[Tool]>,
+    merged_kwargs: &ChatTemplateKwargs,
+    unsupported: bool,
+) -> Result<Option<(String, Vec<i32>)>> {
+    let Some(encoder) = processor.qwen4_segments() else {
+        return Ok(None);
+    };
+    if unsupported {
+        return Ok(None);
+    }
+    let raw_messages = build_raw_json_messages_with_thinking(
+        request,
+        preserve_thinking,
+        processor.numbered_image_tags(),
+        processor.keeps_typed_media_content(),
+    );
+    match super::qwen4_chat_segments::render_and_encode(encoder, &raw_messages, |marked| {
+        processor.apply_raw_with_kwargs(marked, effective_tools, merged_kwargs)
+    }) {
+        Ok(encoded) => Ok(encoded),
+        Err(err) => {
+            let err = reject_or_return_render_error(err)?;
+            tracing::warn!(
+                "Qwen4 data-segment encoding failed, tokenizing the rendered prompt instead: \
+                 {err:#}"
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// The DeepSeek-V4 encoder options for one request (#3205).

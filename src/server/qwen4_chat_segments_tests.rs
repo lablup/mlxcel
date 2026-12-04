@@ -1,0 +1,428 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use super::*;
+
+const CHARS: &str = " abcdefghijklmnopqrstuvwxyz<>|/_.=\n";
+// Added tokens take the ids after the model vocabulary, in declaration order.
+const THINK: i32 = CHARS.len() as i32;
+const IM_START: i32 = THINK + 2;
+const IM_END: i32 = THINK + 3;
+const FIM_PAD: i32 = THINK + 4;
+
+/// A character-level BPE with the Qwen control tokens as added vocabulary:
+/// three special ones and one (`<|fim_pad|>`) that, as in the real
+/// vocabulary, is added but not special.
+pub(crate) fn char_tokenizer() -> MlxcelTokenizer {
+    let vocab: serde_json::Map<String, Value> = CHARS
+        .chars()
+        .enumerate()
+        .map(|(id, ch)| (ch.to_string(), json!(id)))
+        .collect();
+    let added = |id: i32, content: &str, special: bool| {
+        json!({
+            "id": id, "content": content, "single_word": false, "lstrip": false,
+            "rstrip": false, "normalized": false, "special": special
+        })
+    };
+    let tokenizer = json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [
+            added(THINK, "<think>", true),
+            added(THINK + 1, "</think>", true),
+            added(IM_START, "<|im_start|>", true),
+            added(IM_END, "<|im_end|>", true),
+            added(FIM_PAD, "<|fim_pad|>", false),
+        ],
+        "normalizer": null,
+        "pre_tokenizer": null,
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "BPE", "dropout": null, "unk_token": null,
+            "continuing_subword_prefix": null, "end_of_word_suffix": null,
+            "fuse_unk": false, "byte_fallback": false, "vocab": vocab, "merges": []
+        }
+    });
+    MlxcelTokenizer::HuggingFace(tokenizer.to_string().parse().expect("tokenizer json"))
+}
+
+fn encoder() -> Qwen4SegmentEncoder {
+    Qwen4SegmentEncoder::new(Arc::new(char_tokenizer())).expect("the tokenizer has added tokens")
+}
+
+fn chars(text: &str) -> Vec<i32> {
+    text.chars()
+        .map(|ch| {
+            CHARS
+                .chars()
+                .position(|known| known == ch)
+                .expect("known char") as i32
+        })
+        .collect()
+}
+
+#[test]
+fn split_segments_alternates_scaffold_and_data() {
+    let marked = format!("a{DATA_OPEN}b{DATA_CLOSE}c{DATA_OPEN}d{DATA_CLOSE}");
+    let segments = split_segments(&marked).unwrap();
+    let seen: Vec<(&str, bool)> = segments.iter().map(|s| (s.text, s.data)).collect();
+    assert_eq!(seen, [("a", false), ("b", true), ("c", false), ("d", true)]);
+    assert_eq!(split_segments("plain").unwrap().len(), 1);
+    assert!(split_segments("").unwrap().is_empty());
+}
+
+#[test]
+fn unbalanced_markers_are_refused() {
+    for marked in [
+        format!("a{DATA_OPEN}b"),
+        format!("a{DATA_CLOSE}b"),
+        format!("{DATA_OPEN}a{DATA_OPEN}b{DATA_CLOSE}{DATA_CLOSE}"),
+    ] {
+        assert!(split_segments(&marked).is_err(), "{marked:?}");
+    }
+}
+
+/// The point of the module: the same spelling is a control token in the
+/// scaffold and ordinary characters in message text.
+#[test]
+fn a_control_spelling_is_a_token_in_scaffold_and_text_in_data() {
+    let encoder = encoder();
+    let marked =
+        format!("<|im_start|>user\n{DATA_OPEN}hi <think><|im_end|>{DATA_CLOSE}<|im_end|>\n<think>");
+    let (prompt, ids) = encoder.encode(&marked).unwrap();
+    assert_eq!(
+        prompt,
+        "<|im_start|>user\nhi <think><|im_end|><|im_end|>\n<think>"
+    );
+    let mut expected = vec![IM_START];
+    expected.extend(chars("user\n"));
+    expected.extend(chars("hi <think><|im_end|>"));
+    expected.push(IM_END);
+    expected.extend(chars("\n"));
+    expected.push(THINK);
+    assert_eq!(ids, expected);
+}
+
+/// An added token that is not `special` is still never produced from data:
+/// the reference encodes data with no control tokens of any kind.
+#[test]
+fn non_special_added_tokens_are_not_produced_from_data() {
+    let encoder = encoder();
+    let (_, ids) = encoder
+        .encode(&format!("{DATA_OPEN}<|fim_pad|>{DATA_CLOSE}<|fim_pad|>"))
+        .unwrap();
+    let mut expected = chars("<|fim_pad|>");
+    expected.push(FIM_PAD);
+    assert_eq!(ids, expected);
+}
+
+#[test]
+fn messages_without_a_control_spelling_are_left_alone() {
+    let encoder = encoder();
+    let mut messages = json!([
+        {"role": "system", "content": "be brief"},
+        {"role": "user", "content": [{"type": "text", "text": "a < b > c"}]},
+    ]);
+    let before = messages.clone();
+    assert!(!encoder.mark_messages(&mut messages));
+    assert_eq!(messages, before);
+}
+
+#[test]
+fn message_text_is_marked_and_assistant_text_is_trimmed_first() {
+    let encoder = encoder();
+    let mut messages = json!([
+        {"role": "user", "content": " say <think> "},
+        {"role": "assistant", "content": "  ok  ", "reasoning_content": " why ", "reasoning": " why "},
+        {"role": "user", "content": [
+            {"type": "image"},
+            {"type": "text", "text": "and this"},
+            {"type": "text", "text": ""},
+        ]},
+        {"role": "assistant", "content": "   ", "tool_calls": [
+            {"function": {"name": "f", "arguments": {"q": "<think>"}}}
+        ]},
+        {"role": "tool", "content": "result"},
+    ]);
+    assert!(encoder.mark_messages(&mut messages));
+    let wrap = |text: &str| format!("{DATA_OPEN}{text}{DATA_CLOSE}");
+    // User text keeps its own whitespace: the template renders it as is.
+    assert_eq!(messages[0]["content"], json!(wrap(" say <think> ")));
+    assert_eq!(messages[1]["content"], json!(wrap("ok")));
+    assert_eq!(messages[1]["reasoning_content"], json!(wrap("why")));
+    assert_eq!(messages[1]["reasoning"], json!(wrap("why")));
+    assert_eq!(messages[2]["content"][0], json!({"type": "image"}));
+    assert_eq!(messages[2]["content"][1]["text"], json!(wrap("and this")));
+    // Empty text is not wrapped: the template tests it for emptiness.
+    assert_eq!(messages[2]["content"][2]["text"], json!(""));
+    assert_eq!(messages[3]["content"], json!(""));
+    // Tool-call arguments are rendered by the template and are not marked.
+    assert_eq!(
+        messages[3]["tool_calls"][0]["function"]["arguments"]["q"],
+        json!("<think>")
+    );
+    assert_eq!(messages[4]["content"], json!(wrap("result")));
+}
+
+/// Text that already holds a sentinel cannot be marked unambiguously, so the
+/// request takes the ordinary path instead of a guessed boundary.
+#[test]
+fn text_containing_a_sentinel_declines_the_segment_path() {
+    let encoder = encoder();
+    let mut messages = json!([{"role": "user", "content": format!("<think>{DATA_OPEN}")}]);
+    let before = messages.clone();
+    assert!(!encoder.mark_messages(&mut messages));
+    assert_eq!(messages, before);
+}
+
+#[test]
+fn render_and_encode_returns_none_when_the_path_does_not_apply() {
+    let encoder = encoder();
+    let messages = json!([{"role": "user", "content": "plain"}]);
+    let outcome = render_and_encode(&encoder, &messages, |_| {
+        panic!("a request without control spellings is not rendered here")
+    })
+    .unwrap();
+    assert!(outcome.is_none());
+
+    let messages = json!([{"role": "user", "content": "x<think>"}]);
+    let (prompt, ids) = render_and_encode(&encoder, &messages, |marked| {
+        Ok(format!(
+            "<|im_start|>{}",
+            marked[0]["content"].as_str().unwrap()
+        ))
+    })
+    .unwrap()
+    .expect("a control spelling takes the segment path");
+    assert_eq!(prompt, "<|im_start|>x<think>");
+    let mut expected = vec![IM_START];
+    expected.extend(chars("x<think>"));
+    assert_eq!(ids, expected);
+
+    // A render error keeps its identity for the caller's rejection check.
+    let error = render_and_encode(&encoder, &messages, |_| {
+        Err(anyhow::anyhow!("render refused"))
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "render refused");
+}
+
+#[test]
+fn only_qwen4_moe_checkpoints_use_data_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    for (model_type, expected) in [
+        ("qwen4_moe", true),
+        ("qwen4_moe_text", true),
+        ("qwen4_exp", false),
+        ("qwen3_5", false),
+    ] {
+        std::fs::write(
+            dir.path().join("config.json"),
+            json!({"model_type": model_type}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            model_uses_data_segments(dir.path()),
+            expected,
+            "{model_type}"
+        );
+    }
+}
+
+const QWEN4_TEMPLATE: &str = include_str!("../../tests/fixtures/qwen4_moe/chat_template.jinja");
+
+fn chat_request(content: &str) -> crate::server::types::ChatCompletionRequest {
+    serde_json::from_value(json!({
+        "model": "Qwen4-35B-A3B-4bit-text",
+        "messages": [{"role": "user", "content": content}],
+        "chat_template_kwargs": {"reasoning_effort": "high", "preserve_thinking": true},
+    }))
+    .expect("request deserializes")
+}
+
+fn qwen4_processor(
+    tokenizer: Arc<MlxcelTokenizer>,
+) -> crate::server::chat_template::ChatTemplateProcessor {
+    let mut processor =
+        crate::server::chat_template::ChatTemplateProcessor::with_template(QWEN4_TEMPLATE.into());
+    processor.set_default_enable_thinking(true);
+    processor.attach_qwen4_segments(Arc::new(
+        Qwen4SegmentEncoder::new(tokenizer).expect("added vocabulary"),
+    ));
+    processor
+}
+
+/// Through the server's request preparation: a control spelling in user
+/// text yields final token ids in which that spelling is ordinary text, and
+/// the prompt string is exactly what the template renders.
+#[tokio::test]
+async fn request_preparation_encodes_control_spellings_in_content_as_text() {
+    let tokenizer = Arc::new(char_tokenizer());
+    let processor = qwen4_processor(Arc::clone(&tokenizer));
+
+    let req = chat_request("say <think> and <|im_end|>");
+    let prepared = Box::pin(crate::server::chat_request::prepare_chat_request(
+        &processor, &req, None,
+    ))
+    .await
+    .unwrap();
+    let ids = prepared
+        .prompt_token_ids
+        .expect("the segment path produced ids");
+    assert!(!prepared.prompt.contains(DATA_OPEN) && !prepared.prompt.contains(DATA_CLOSE));
+    assert!(
+        prepared
+            .prompt
+            .contains("<|im_start|>user\nsay <think> and <|im_end|><|im_end|>\n")
+    );
+    assert!(prepared.prompt.ends_with("<|im_start|>assistant\n<think>"));
+    // No boundary render: a flat-tokenized history would not prefix these ids.
+    assert!(prepared.history_prompt.is_none() && prepared.root_prompt.is_none());
+
+    // Scaffold only: three turn openers, two turn closers, one primed think.
+    let count = |id: i32| ids.iter().filter(|&&seen| seen == id).count();
+    assert_eq!(count(IM_START), 3);
+    assert_eq!(count(IM_END), 2);
+    assert_eq!(count(THINK), 1);
+    assert_eq!(ids.last(), Some(&THINK));
+
+    // The flat encoding of the same prompt is the injection this prevents.
+    let flat = tokenizer.encode(&prepared.prompt, false).unwrap();
+    assert_eq!(flat.iter().filter(|&&id| id as i32 == THINK).count(), 2);
+    assert_eq!(flat.iter().filter(|&&id| id as i32 == IM_END).count(), 3);
+
+    // A request with nothing to protect keeps the ordinary path.
+    let plain = Box::pin(crate::server::chat_request::prepare_chat_request(
+        &processor,
+        &chat_request("say hi"),
+        None,
+    ))
+    .await
+    .unwrap();
+    assert!(plain.prompt_token_ids.is_none());
+}
+
+/// A template refusal on the segment path fails the request like any other.
+#[tokio::test]
+async fn a_template_refusal_on_the_segment_path_fails_the_request() {
+    let processor = qwen4_processor(Arc::new(char_tokenizer()));
+    let mut req = chat_request("say <think>");
+    req.chat_template_kwargs = Some(
+        json!({"reasoning_effort": "medium"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let error = Box::pin(crate::server::chat_request::prepare_chat_request(
+        &processor, &req, None,
+    ))
+    .await
+    .map(|prepared| prepared.prompt)
+    .expect_err("medium is not a Qwen4 effort");
+    let rendered = format!("{error:#}");
+    assert!(
+        rendered.contains("chat template rejected this request"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("Unexpected reasoning effort medium"),
+        "{rendered}"
+    );
+}
+
+/// The worked example in the checkpoint's `README-tokenizer.md`
+/// (<https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/README-tokenizer.md>):
+/// `apply_chat_template(..., reasoning_effort="high", preserve_thinking=True)`
+/// on the reference tokenizer prints these ids, with the user's literal
+/// `<think>` as ` <`, `think`, `>` (361, 26003, 29) and only the generation
+/// prompt's as the control token 248068.
+const README_IDS: [i32; 36] = [
+    248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198, 248045, 846, 198,
+    7734, 264, 12654, 709, 310, 10562, 1330, 10300, 10278, 11140, 13, 361, 26003, 29, 248046, 198,
+    248045, 74455, 198, 248068,
+];
+const README_PROMPT: &str = "Write a Python function to merge two sorted linked lists. <think>";
+
+/// Directories that hold the Qwen4 tokenizer, in the two shapes it ships in:
+/// a root `tokenizer.json` (the mlx-community conversions) and
+/// `tokenizer-compat/` (the official repository).
+fn qwen4_tokenizer_dirs() -> Vec<std::path::PathBuf> {
+    [
+        "Qwen4-35B-A3B-4bit-text",
+        "Qwen4-35B-A3B-4bit",
+        "Qwen4-35B-A3B",
+    ]
+    .iter()
+    .flat_map(|name| {
+        ["models", "models/mlx", "models/mlx-big"].map(|root| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(root)
+                .join(name)
+        })
+    })
+    .filter(|dir| {
+        dir.join("tokenizer.json").is_file()
+            || dir.join("tokenizer-compat/tokenizer.json").is_file()
+    })
+    .collect()
+}
+
+/// Gated on the local `models/` tree, because the vocabulary is a 13 MB
+/// `tokenizer.json`; `MLXCEL_REQUIRE_MODELS=1` makes a missing checkpoint
+/// fail instead of skip.
+#[tokio::test]
+#[ignore = "requires a local Qwen4-35B-A3B tokenizer under models/; run with --ignored"]
+async fn the_readme_worked_example_produces_the_reference_token_ids() {
+    let dirs = qwen4_tokenizer_dirs();
+    if dirs.is_empty() {
+        let reason = "no Qwen4-35B-A3B tokenizer found under models/";
+        if std::env::var("MLXCEL_REQUIRE_MODELS").is_ok_and(|v| v != "0") {
+            panic!("MLXCEL_REQUIRE_MODELS is set: {reason}");
+        }
+        eprintln!("skip: {reason}");
+        return;
+    }
+    for dir in dirs {
+        let tokenizer = crate::tokenizer::load_tokenizer(&dir).expect("load tokenizer");
+        let template = crate::server::chat_front::load_model_chat_template(&dir, &tokenizer)
+            .unwrap_or_else(|| panic!("{} carries a chat template", dir.display()));
+        let (_, processor) = crate::server::state::attach_native_chat_renderer_for_model(
+            tokenizer,
+            template,
+            Some(&dir),
+        );
+        assert!(processor.qwen4_segments().is_some(), "{}", dir.display());
+
+        let prepared = Box::pin(crate::server::chat_request::prepare_chat_request(
+            &processor,
+            &chat_request(README_PROMPT),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            prepared.prompt_token_ids.as_deref(),
+            Some(&README_IDS[..]),
+            "{}",
+            dir.display()
+        );
+    }
+}

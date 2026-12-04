@@ -1134,6 +1134,27 @@ fn remote_tokenizer_repo_for_model(model_path: &Path) -> Option<&'static str> {
     remote_tokenizer_repo_for_model_type(&model_type)
 }
 
+/// The directory name the Qwen4 release keeps its conventional Hugging Face
+/// tokenizer and Jinja chat template under.
+pub(crate) const TOKENIZER_COMPAT_DIR: &str = "tokenizer-compat";
+
+/// `<model>/tokenizer-compat` when the checkpoint has no root
+/// `tokenizer.json` but ships a conventional tokenizer there, as
+/// `Qwen/Qwen4-35B-A3B` does (see its `README-tokenizer.md`,
+/// <https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/README-tokenizer.md>).
+/// A root `tokenizer.json` always wins, so conversions that copied the
+/// tokenizer to the root are unaffected.
+///
+/// Used by: [`load_tokenizer`], the chat-template loader
+/// (`ChatTemplateProcessor::from_model_path`).
+pub(crate) fn tokenizer_compat_dir(model_path: &Path) -> Option<std::path::PathBuf> {
+    if model_path.join("tokenizer.json").exists() {
+        return None;
+    }
+    let compat = model_path.join(TOKENIZER_COMPAT_DIR);
+    compat.join("tokenizer.json").is_file().then_some(compat)
+}
+
 pub(crate) fn read_config_model_type(model_path: &Path) -> Option<String> {
     let config_path = model_path.join("config.json");
     let content = std::fs::read_to_string(config_path).ok()?;
@@ -2467,6 +2488,19 @@ pub fn load_tokenizer(model_path: &Path) -> Result<MlxcelTokenizer> {
         // `<image>`, issue #1683) are registered the way transformers does.
         added_tokens::reconcile_config_added_tokens(&mut tokenizer, model_path);
         ensure_bos_post_processor(&mut tokenizer, model_path);
+        return Ok(MlxcelTokenizer::HuggingFace(tokenizer));
+    }
+
+    // Qwen4-35B-A3B's official repository ships no root `tokenizer.json`: its
+    // reference tokenizer is remote Python code over `tiktoken.model`, which
+    // mlxcel does not run. The conventional tokenizer lives in
+    // `tokenizer-compat/` (issue #3767).
+    if let Some(compat_dir) = tokenizer_compat_dir(model_path) {
+        let mut tokenizer = tokenizers::Tokenizer::from_file(compat_dir.join("tokenizer.json"))
+            .map_err(|e| anyhow::anyhow!(e))?;
+        clear_serialized_padding_and_truncation(&mut tokenizer);
+        added_tokens::reconcile_config_added_tokens(&mut tokenizer, &compat_dir);
+        ensure_bos_post_processor(&mut tokenizer, &compat_dir);
         return Ok(MlxcelTokenizer::HuggingFace(tokenizer));
     }
 
