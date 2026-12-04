@@ -244,6 +244,7 @@ fn skipping_the_norm_fold_detection_breaks_parity_in_both_directions() {
             SanitizeOptions {
                 optiq_marker: false,
                 norm_storage_override: Some(wrong),
+                ..SanitizeOptions::default()
             },
         );
         let error = worst_error(&model, &reference);

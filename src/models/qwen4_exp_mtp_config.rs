@@ -68,6 +68,10 @@ pub struct Qwen4ExpMtpConfig {
     /// The target text config resolved with the head's layer layout: one QSA
     /// layer at index 0, no PLE.
     pub layer: ResolvedQwen4ExpConfig,
+    /// Block extent of the vendor block FP8 the config declares (issue
+    /// #3768): the head's `.weight_scale_inv` experts are requantized to
+    /// `mxfp8` before stacking. `None` for every other checkpoint.
+    pub fp8_block: Option<usize>,
 }
 
 impl Qwen4ExpMtpConfig {
@@ -130,6 +134,14 @@ impl Qwen4ExpMtpConfig {
         {
             text.insert("quantization".to_string(), quantization.clone());
         }
+        // A vendor block-FP8 head loads its requantized experts as mxfp8 and
+        // everything else dense, as the target does.
+        let fp8 = super::qwen4_exp::fp8::detect(full)?;
+        if let Some(detected) = fp8
+            && !text.contains_key("quantization")
+        {
+            text.insert("quantization".to_string(), detected.effective_config());
+        }
         text.insert("num_hidden_layers".to_string(), json!(1));
         text.insert("layer_types".to_string(), json!([QWEN_SPARSE_ATTENTION]));
         text.insert("full_attention_interval".to_string(), json!(1));
@@ -151,6 +163,7 @@ impl Qwen4ExpMtpConfig {
             block_size,
             tie_word_embeddings,
             layer,
+            fp8_block: fp8.map(|detected| detected.block_rows),
         })
     }
 
@@ -201,6 +214,9 @@ impl Qwen4ExpMtpConfig {
         drafter.insert("block_size".to_string(), json!(EMBEDDED_HEAD_BLOCK_SIZE));
         if let Some(tie) = object.get("tie_word_embeddings") {
             drafter.insert("tie_word_embeddings".to_string(), tie.clone());
+        }
+        if let Some(fp8) = object.get("quantization_config") {
+            drafter.insert("quantization_config".to_string(), fp8.clone());
         }
         drafter.insert("text_config".to_string(), Value::Object(text));
         Self::from_json(&Value::Object(drafter))

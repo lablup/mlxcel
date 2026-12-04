@@ -225,6 +225,11 @@ pub(crate) struct ShardedEmbedding {
     /// Row offset of each part, plus the total row count.
     offsets: Vec<i64>,
     row_width: i32,
+    /// Per-tensor scale multiplied into every looked-up row: the
+    /// `weight_scale` of an FP8 table requantized from its unscaled values
+    /// (issue #3768, [`super::fp8::ngram_row_scale`]). `None` when the scale
+    /// was folded into the stored rows or is 1.
+    row_scale: Option<f32>,
 }
 
 impl ShardedEmbedding {
@@ -294,7 +299,9 @@ impl ShardedEmbedding {
                 )
             })
             .collect::<Vec<_>>();
-        Self::from_parts(weights, config, &parts, row_width)
+        let mut table = Self::from_parts(weights, config, &parts, row_width)?;
+        table.row_scale = super::fp8::ngram_row_scale(weights, prefix)?;
+        Ok(table)
     }
 
     /// The per-head layout: table `h` holds exactly the `head_vocab_sizes[h]`
@@ -312,7 +319,9 @@ impl ShardedEmbedding {
             .enumerate()
             .map(|(head, &rows)| (format!("{prefix}.{head}"), rows as u64))
             .collect::<Vec<_>>();
-        Self::from_parts(weights, config, &parts, row_width)
+        let mut table = Self::from_parts(weights, config, &parts, row_width)?;
+        table.row_scale = super::fp8::ngram_row_scale(weights, prefix)?;
+        Ok(table)
     }
 
     fn from_parts(
@@ -367,6 +376,7 @@ impl ShardedEmbedding {
             shards,
             offsets,
             row_width: row_width as i32,
+            row_scale: None,
         })
     }
 
@@ -402,7 +412,17 @@ impl ShardedEmbedding {
         let parts: Vec<&MlxArray> = parts.iter().map(|part| &**part).collect();
         let gathered = mlxcel_core::concatenate_many(&parts, 0);
         let order = mlxcel_core::from_slice_i32(&source_row, &[source_row.len() as i32]);
-        mlxcel_core::take(&gathered, &order, 0)
+        let rows = mlxcel_core::take(&gathered, &order, 0);
+        match self.row_scale {
+            None => rows,
+            Some(scale) => {
+                let scale = mlxcel_core::astype(
+                    &mlxcel_core::from_slice_f32(&[scale], &[1]),
+                    mlxcel_core::array_dtype(&rows),
+                );
+                mlxcel_core::multiply(&rows, &scale)
+            }
+        }
     }
 }
 
