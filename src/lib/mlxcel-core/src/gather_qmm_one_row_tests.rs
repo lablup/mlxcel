@@ -37,18 +37,14 @@ use super::*;
 
 const GROUP: i32 = 64;
 const BITS: i32 = 4;
-/// A sorted gather of at least `8 * E` pairs takes the dequantize + grouped GEMM
-/// prefill path (#629, `MLXCEL_GATHER_QMM_GROUPED_MIN_ROWS` at its default of
-/// 8) before the one-row dispatch is reached. 64 experts keep every sorted
-/// layout here below that 512-pair floor; Gemma 4 26B's 128 experts put it at
-/// 1024.
+/// A sorted gather of at least `22 * E` pairs takes the dequantize + grouped
+/// GEMM prefill path (#629, `MLXCEL_GATHER_QMM_GROUPED_MIN_ROWS` at its default
+/// of 22, 8 when these tests were written) before the one-row dispatch is
+/// reached. 64 experts keep every sorted layout here below that 1408-pair floor
+/// (and below the old 512-pair one); Gemma 4 26B's 128 experts put it at 2816.
 const EXPERTS: i32 = 64;
 /// Below this many pairs `gather_qmv` already ran (`M * B < 8`).
 const QMV_BELOW: i32 = 8;
-
-fn randn(shape: &[i32], seed: u64) -> UniquePtr<MlxArray> {
-    randn_as(shape, seed, dtype::BFLOAT16)
-}
 
 fn randn_as(shape: &[i32], seed: u64, dt: i32) -> UniquePtr<MlxArray> {
     let key = random_key(seed);
@@ -194,7 +190,7 @@ fn layouts() -> Vec<Layout> {
             sorted: true,
         },
         Layout {
-            name: "511 pairs sorted, one below the grouped GEMM floor",
+            name: "511 pairs sorted, one below the old 8 * E grouped GEMM floor",
             tokens: 511,
             top_k: 1,
             experts: sorted511,
