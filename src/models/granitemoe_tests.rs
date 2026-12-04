@@ -566,6 +566,47 @@ fn last_row_logits_match_full_and_chunked_prefill() {
     );
 }
 
+#[test]
+fn last_row_logits_match_on_the_embeddings_path() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    crate::models::last_row_logits_harness::assert_last_row_logits_with_embeddings(
+        || tiny_model(2, true),
+        &[3, 1, 4, 1, 5, 9, 2, 6],
+    );
+}
+
+/// A prompt prefill followed by single-token cached decode steps gives, at
+/// every position, the row one uncached forward over the whole sequence
+/// gives there (two layers, top-2 of 4 experts, tied head).
+#[test]
+fn prefill_then_decode_matches_full_forward() {
+    use mlxcel_core::generate::LanguageModel;
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let tokens: &[i32] = &[3, 1, 4, 1, 5, 9, 2, 6];
+    let prompt_len = 4;
+    let model = tiny_model(2, true);
+
+    let full_ids = mlxcel_core::from_slice_i32(tokens, &[1, tokens.len() as i32]);
+    let full = to_vec(&model.forward(&full_ids, &mut model.make_caches(), None));
+    assert_eq!(full.len(), tokens.len() * VOCAB);
+
+    let mut caches = model.make_caches();
+    let prompt = mlxcel_core::from_slice_i32(&tokens[..prompt_len], &[1, prompt_len as i32]);
+    let mut rows = to_vec(&model.forward(&prompt, &mut caches, None));
+    for &t in &tokens[prompt_len..] {
+        let step = mlxcel_core::from_slice_i32(&[t], &[1, 1]);
+        rows.extend(to_vec(&model.forward(&step, &mut caches, None)));
+    }
+    assert_eq!(rows.len(), full.len());
+    for (pos, (a, b)) in rows.chunks(VOCAB).zip(full.chunks(VOCAB)).enumerate() {
+        let diff = max_abs_diff(a, b);
+        assert!(
+            diff < 1e-4,
+            "position {pos}: incremental and full forward differ by {diff}"
+        );
+    }
+}
+
 /// The four Granite scalar multipliers, in the order they apply.
 #[derive(Clone, Copy, Debug)]
 struct Multipliers {
