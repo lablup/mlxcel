@@ -184,11 +184,15 @@ pub enum NldStepTrace {
 
 /// Lengths of the blocks covering `gen_length` tokens: full blocks, then the
 /// remainder (mlx-vlm `current_block_length = min(block_length, remaining)`).
-pub fn block_lengths(gen_length: usize, block_length: usize) -> Vec<usize> {
+///
+/// Lazy, so a huge `gen_length` costs nothing until generation reaches it.
+pub fn block_lengths(
+    gen_length: usize,
+    block_length: usize,
+) -> impl ExactSizeIterator<Item = usize> {
     let block_length = block_length.max(1);
     (0..gen_length.div_ceil(block_length))
-        .map(|i| block_length.min(gen_length - i * block_length))
-        .collect()
+        .map(move |i| block_length.min(gen_length - i * block_length))
 }
 
 /// Denoising steps a block of `len` positions gets: `min(steps, len)`, at
@@ -451,8 +455,9 @@ impl NemotronLabsDiffusionModel {
         let generation_start = Instant::now();
 
         let lengths = block_lengths(options.max_new_tokens, options.block_length);
+        let num_blocks = lengths.len();
         let mask = self.mask_token_id;
-        'blocks: for (block_idx, &len) in lengths.iter().enumerate() {
+        'blocks: for (block_idx, len) in lengths.enumerate() {
             stats.blocks += 1;
             let mut block = vec![mask; len];
             block[0] = next;
@@ -541,7 +546,7 @@ impl NemotronLabsDiffusionModel {
                 stats.finish_reason = NldFinishReason::Stop;
                 break;
             }
-            if block_idx + 1 == lengths.len() {
+            if block_idx + 1 == num_blocks {
                 stats.finish_reason = NldFinishReason::Length;
                 break;
             }

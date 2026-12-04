@@ -134,7 +134,7 @@ pub(crate) fn run_nld_diffusion_generation(
     print_generation_preamble(user_prompt, !args.generation.no_chat_template)?;
 
     let mut decode_state = StreamingDecodeState::new(tokenizer, prompt_tokens);
-    let mut generated: Vec<i32> = Vec::with_capacity(options.max_new_tokens);
+    let mut generated: Vec<i32> = Vec::with_capacity(options.max_new_tokens.min(4096));
     let mut streamed = String::new();
     let mut stdout = io::stdout();
     let stats = model

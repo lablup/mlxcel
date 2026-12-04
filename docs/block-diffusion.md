@@ -183,6 +183,10 @@ each sampled position, with the probability taken under the filtered logits
 as in the reference; the other sampling flags, `--diffusion-sampler` and the
 canvas-length flags do not apply to this mode.
 
+`mlxcel run <model> -p "..." --generation-mode diffusion` takes the same
+`generate` path. The interactive REPL (`mlxcel run` without `-p`) refuses the
+flag, because it chats through the server, which decodes autoregressively.
+
 Not supported in this mode yet: the reference's self-speculative
 `linear_speculative` mode (the `linear_spec_lora` adapter), its alternative
 samplers, the server (which always decodes autoregressively), and tensor or

@@ -337,19 +337,23 @@ fn generation_mode_names() {
 
 #[test]
 fn block_lengths_cover_the_budget_with_a_short_tail() {
-    assert!(block_lengths(0, 32).is_empty());
-    assert_eq!(block_lengths(1, 32), vec![1]);
-    assert_eq!(block_lengths(31, 32), vec![31]);
-    assert_eq!(block_lengths(32, 32), vec![32]);
-    assert_eq!(block_lengths(33, 32), vec![32, 1]);
-    assert_eq!(block_lengths(96, 32), vec![32, 32, 32]);
-    assert_eq!(block_lengths(3, 1), vec![1, 1, 1]);
+    assert_eq!(block_lengths(0, 32).len(), 0);
+    assert_eq!(block_lengths(1, 32).collect::<Vec<_>>(), vec![1]);
+    assert_eq!(block_lengths(31, 32).collect::<Vec<_>>(), vec![31]);
+    assert_eq!(block_lengths(32, 32).collect::<Vec<_>>(), vec![32]);
+    assert_eq!(block_lengths(33, 32).collect::<Vec<_>>(), vec![32, 1]);
+    assert_eq!(block_lengths(96, 32).collect::<Vec<_>>(), vec![32, 32, 32]);
+    assert_eq!(block_lengths(3, 1).collect::<Vec<_>>(), vec![1, 1, 1]);
     // A zero block length is clamped (the engine rejects it before this).
-    assert_eq!(block_lengths(2, 0), vec![1, 1]);
+    assert_eq!(block_lengths(2, 0).collect::<Vec<_>>(), vec![1, 1]);
     // Linear in the budget, no quadratic work.
     let long = block_lengths(1 << 20, 32);
     assert_eq!(long.len(), 1 << 15);
-    assert_eq!(long.iter().sum::<usize>(), 1 << 20);
+    assert_eq!(long.sum::<usize>(), 1 << 20);
+    // Lazy: an absurd explicit budget allocates nothing up front.
+    let mut huge = block_lengths(usize::MAX, 32);
+    assert_eq!(huge.len(), usize::MAX.div_ceil(32));
+    assert_eq!(huge.next(), Some(32));
 }
 
 #[test]
