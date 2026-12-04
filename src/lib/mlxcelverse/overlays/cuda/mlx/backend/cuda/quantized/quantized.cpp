@@ -1058,7 +1058,7 @@ void fast::Quantize::eval_gpu(
   }
 }
 
-// [mlxcel] Opt-in W4A4 GeGLU MLP for decode (MLXCEL_NVFP4_W4A4_MLP=1, set on
+// [mlxcel] W4A4 GeGLU MLP for decode (default on sm_100, MLXCEL_NVFP4_W4A4_MLP=0 off; set on
 // the Rust side), the way vLLM and SGLang run a ModelOpt NVFP4 MLP at batch
 // 1: the input is quantized once with the checkpoint's static gate/up
 // `input_scale`, gate and up (stacked into one plane, gate rows first) run as

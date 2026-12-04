@@ -936,8 +936,8 @@ pub struct MLP {
     pub(crate) gate_proj: UnifiedLinear,
     pub(crate) up_proj: UnifiedLinear,
     pub(crate) down_proj: UnifiedLinear,
-    /// The opt-in W4A4 decode MLP's stacked gate/up plane and scalars,
-    /// present only when `MLXCEL_NVFP4_W4A4_MLP=1` and the checkpoint carries
+    /// The W4A4 decode MLP's stacked gate/up plane and scalars,
+    /// present only on compute capability 10.x without `MLXCEL_NVFP4_W4A4_MLP=0`, and only when the checkpoint carries
     /// ModelOpt input scales with gate and up sharing theirs.
     pub(crate) w4a4: Option<W4a4Mlp>,
 }

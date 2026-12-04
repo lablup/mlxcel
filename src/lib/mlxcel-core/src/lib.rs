@@ -1130,7 +1130,7 @@ mod ffi {
         ) -> UniquePtr<MlxArray>;
 
         /// Opt-in W4A4 NVFP4 GeGLU MLP for decode on CUDA compute capability
-        /// 10.x (`MLXCEL_NVFP4_W4A4_MLP=1`): static-scale FP4 activations, gate
+        /// 10.x (on by default there; `MLXCEL_NVFP4_W4A4_MLP=0` turns it off): static-scale FP4 activations, gate
         /// and up stacked into one plane (gate rows first) as one block-scaled
         /// FP4 GEMM, GELU x up fused into the down
         /// projection's quantization, and `alpha` (input_scale x

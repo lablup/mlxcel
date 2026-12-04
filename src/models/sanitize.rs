@@ -767,12 +767,34 @@ fn nvfp4_layer_not_repacked(
     Ok(())
 }
 
-/// Whether the opt-in W4A4 NVFP4 MLP (`MLXCEL_NVFP4_W4A4_MLP=1`) is on. It
-/// keeps each ModelOpt projection's static `input_scale` through the repack
-/// and routes Gemma 4's decode MLP through `nvfp4_w4a4_gelu_mlp`. Read once.
+/// Whether the W4A4 NVFP4 MLP is on: by default on CUDA compute capability
+/// 10.x, the only one its CUTLASS block-scaled kernels are built for, and off
+/// with `MLXCEL_NVFP4_W4A4_MLP=0`. It keeps each ModelOpt projection's static
+/// `input_scale` through the repack and routes Gemma 4's decode MLP through
+/// `nvfp4_w4a4_gelu_mlp`, the way vLLM and SGLang serve these checkpoints
+/// (the static scale is the activation calibration ModelOpt ships for FP4
+/// activations). A checkpoint without `input_scale` (MXFP4, or NVFP4 not
+/// from ModelOpt) never takes it. Read once.
 pub(crate) fn nvfp4_w4a4_mlp_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MLXCEL_NVFP4_W4A4_MLP").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        w4a4_mlp_switch(
+            std::env::var("MLXCEL_NVFP4_W4A4_MLP").ok().as_deref(),
+            mlxcel_core::cuda_arch::cuda_compute_capability(),
+        )
+    })
+}
+
+/// [`nvfp4_w4a4_mlp_enabled`]'s rule: on for compute capability 10.x unless
+/// the switch says `0`, `false`, `off` or `no` (case-insensitive).
+pub(crate) fn w4a4_mlp_switch(env: Option<&str>, cc: Option<(u32, u32)>) -> bool {
+    let off = env.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    });
+    !off && matches!(cc, Some((10, _)))
 }
 
 /// Repack ModelOpt NVFP4-packed weights to an MLX quantized layout in-place.

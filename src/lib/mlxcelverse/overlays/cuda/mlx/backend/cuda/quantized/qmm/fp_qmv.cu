@@ -1500,7 +1500,7 @@ bool mlxcel_nvfp4_w4a4_gemm(
 }
 
 // [mlxcel] Activation quantization for the opt-in W4A4 Gemma MLP
-// (MLXCEL_NVFP4_W4A4_MLP=1) with the checkpoint's static `input_scale`, as
+// (default on sm_100; MLXCEL_NVFP4_W4A4_MLP=0 turns it off) with the checkpoint's static `input_scale`, as
 // vLLM and SGLang serve ModelOpt NVFP4: no amax pass, so each thread owns one
 // 16-value group and nothing reduces across the tensor. In GeGLU form the
 // value quantized is gelu_tanh(gate) * up rounded to T, which fuses the GeGLU

@@ -865,6 +865,17 @@ The server stores KV as FP8 (the checkpoint's `kv_cache_quant_algo`), and its sp
 
 At one request the greedy server is within 10% of SGLang. With the client's default sampling (no temperature sent, so the server samples and no step is a graph step) it is 9.93 ms. At eight requests it is three times slower: 21 ms a step for eight rows, where SGLang's 921.8 tok/s implies about 8.7 ms.
 
+## Step 42: W4A4 on by default for ModelOpt NVFP4 on sm_100
+
+The ModelOpt NVFP4 export ships a static activation `input_scale` per projection, the calibration for FP4 activations, and vLLM and SGLang run these checkpoints as W4A4. `MLXCEL_NVFP4_W4A4_MLP` is now on by default on compute capability 10.x and off with `0` (`false`, `off`, `no`). Elsewhere it stays off whatever the switch says, since the CUTLASS SM100 block-scaled kernels run only on sm_100: GB10 (sm_121) has FP4 tensor cores but needs an SM120 port, and its decode is bound by 273 GB/s of memory bandwidth, where W4A4 and W4A16 read the same 4-bit weights. MXFP4 checkpoints carry no activation scale and never take this path; their counterpart would be MXFP8 activations (W4A8), a separate change.
+
+| pp512/tg256, B200 | default | `MLXCEL_NVFP4_W4A4_MLP=0` |
+|---|---|---|
+| decode, tok/s | 134.56 | 110.13 |
+| prefill, tok/s | 4204 | 4176 |
+
+From this step on, measurements without `MLXCEL_NVFP4_W4A4_MLP` are W4A4 and W16 arms set it to `0`.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -914,6 +925,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Vector loads in the paged v2 partial kernel; page-table scalars as template arguments | no gain, Step 37; parked / reverted |
 | Decode-graph replay (#3668) in the raw-completion engine, to remove the per-step MLX graph rebuild | done, Step 38 (W4A4 115.6 to 129.5 tok/s; W16 108.5 to 107); needed `is_equivalent` on the W4A4 primitive and device copies of captured constants |
 | Server per-step overhead (c=1 greedy TPOT 12.3 ms against 7.7 ms a token in the bench) | done, Steps 40 and 41: the per-slot KV bound kept every `--parallel` launch off the pipeline, and the FP8 split kernel decoded E4M3 in software (c=1 greedy 7.56 ms) |
+| W4A4 as the default for ModelOpt NVFP4 | done, Step 42 (sm_100 only; GB10 needs an SM120 port, MXFP4 has no activation scale) |
 | Server c=8 (21 ms a step for eight rows against SGLang's about 8.7 ms) | open, Step 41 |
 | Server decode graphs for sampled (non-greedy) requests | open, Step 41 (9.93 ms against 7.56 greedy) |
 | Next-layer input norm fused on the paged decode path (`forward_batched_decode`), plus the final norm | done, Step 39 (W4A4 129.4 to 134.3, W16 106.8 to 110.3 tok/s; bit-identical) |
