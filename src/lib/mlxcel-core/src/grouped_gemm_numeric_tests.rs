@@ -402,15 +402,18 @@ fn gather_mm_half_precision_matches_reference() {
 /// Expert planes cut from a fused stack must be read at their own expert
 /// stride, not at `rows * cols`.
 ///
-/// GraniteMoE (`input_linear`), the Granite 4 hybrid MoE and Mistral 4
-/// (`gate_up_proj`) store gate and up fused as `[experts, 2 * ffn, hidden]` and
-/// split it along axis 1 at load. Each half is a view: its last two axes are
-/// packed, but consecutive experts sit `2 * ffn * hidden` apart. The grouped
-/// GEMM arms of `GatherMM::eval_gpu` used to take such a view as packed and
-/// read every expert after the first from the wrong rows, so an unquantized
-/// GraniteMoE checkpoint decoded noise on CUDA from its first prefill token
-/// (`f32` hid it only because `astype` repacks). The gemv arm (`m == 1`,
-/// unsorted) always addressed the view correctly and is the control.
+/// `granitemoehybrid` (`block_sparse_moe.input_linear`) and `mistral4`
+/// (`experts.gate_up_proj`) store gate and up fused as
+/// `[experts, 2 * ffn, hidden]` and split it along axis 1 at load. Sliced, each
+/// half is a view: its last two axes are packed, but consecutive experts sit
+/// `2 * ffn * hidden` apart. Both sanitizers now pack each half into its own
+/// buffer, so this is the safety net for any view that still arrives. The
+/// grouped GEMM arms of `GatherMM::eval_gpu` used to take such a view as packed
+/// and read every expert after the first from the wrong rows; on an earlier
+/// GraniteMoE build (#3745), which split the same way, an unquantized
+/// checkpoint decoded noise on CUDA from its first prefill token (`f32` hid it
+/// only because `astype` repacks). The gemv arm (`m == 1`, unsorted) always
+/// addressed the view correctly and is the control.
 ///
 /// Both halves are covered: the first starts at offset 0, so only its expert
 /// stride is wrong, and the second also starts mid-buffer. The indices are
@@ -539,5 +542,91 @@ fn gather_mm_general_arm_reads_lhs_cut_from_a_wider_batch() {
         1e-4,
         1e-4,
         "lhs cut from a wider batch",
+    );
+}
+
+/// A packed batch of column-major matrices with more than one batch axis goes
+/// to the grouped GEMM as it is, without a copy.
+///
+/// `ensure_batch_contiguous` (the sorted `m == 1` arm and `GroupedMM`) used to
+/// check the outer batch axes with `strides(i + 1) * shape(i) == strides(i)`,
+/// which holds for a packed `[A, B, rows, cols]` only when `A == B`. A packed
+/// `[2, 3, k, n]` stack therefore took a full copy before every call. The
+/// result is the same either way, so the test reads the allocator's peak: the
+/// copy is a whole extra stack, the GEMM's own output is a few KiB. CUDA only,
+/// because the check lives in the CUDA overlay (the `mlxcel-core` CUDA suite
+/// runs single threaded, so the peak is this test's own).
+#[cfg(feature = "cuda")]
+#[test]
+fn gather_mm_sorted_rhs_takes_a_packed_four_d_stack_without_a_copy() {
+    if !crate::gpu_backend_available() {
+        return;
+    }
+
+    let (outer, inner, k, n) = (2usize, 3usize, 512usize, 1024usize);
+    let experts = outer * inner;
+    let batch = experts;
+    let mut seed = 3761u64;
+    let a_host = fill(batch * k, &mut seed);
+    // Stored `[outer, inner, n, k]`, passed as the column-major
+    // `[outer, inner, k, n]` view, as `SwitchLinear` passes its weights.
+    let stored_host = fill(experts * n * k, &mut seed);
+    let mut b_host = vec![0.0f32; experts * k * n];
+    for e in 0..experts {
+        for c in 0..n {
+            for d in 0..k {
+                b_host[e * k * n + d * n + c] = stored_host[e * n * k + c * k + d];
+            }
+        }
+    }
+    let idx: Vec<i32> = (0..batch as i32).collect();
+
+    let a = from_slice_f32(&a_host, &[batch as i32, 1, k as i32]);
+    let stored = from_slice_f32(
+        &stored_host,
+        &[outer as i32, inner as i32, n as i32, k as i32],
+    );
+    let indices = from_slice_i32(&idx, &[batch as i32]);
+    eval(&a);
+    eval(&stored);
+    eval(&indices);
+    let b = swap_axes(&stored, -1, -2);
+    // A transpose is a view: evaluating it shares `stored`'s buffer and sets
+    // the strides checked below.
+    eval(&b);
+    assert_eq!(
+        array_strides(&b),
+        vec![(inner * n * k) as i64, (n * k) as i64, 1, k as i64],
+        "the operand is a packed batch of column-major matrices"
+    );
+    let stack_bytes = (experts * k * n * 4) as u64;
+
+    crate::memory::clear_cache();
+    let before = crate::memory::active_memory();
+    crate::memory::reset_peak_memory();
+    let out = unsafe {
+        gather_mm(
+            &a,
+            &b,
+            std::ptr::null(),
+            indices.as_ref().unwrap() as *const MlxArray,
+            true,
+        )
+    };
+    eval(&out);
+    let extra = crate::memory::peak_memory().saturating_sub(before);
+
+    let want = reference_gather_mm(&a_host, batch, 1, k, &b_host, n, &idx);
+    assert_close(
+        &as_f32(&out),
+        &want,
+        1e-4,
+        1e-4,
+        "packed [2, 3, k, n] stack",
+    );
+    assert!(
+        extra < stack_bytes / 2,
+        "gather_mm allocated {extra} bytes above the {before} live before it; \
+         a copy of the packed {stack_bytes}-byte [2, 3, k, n] stack was made"
     );
 }

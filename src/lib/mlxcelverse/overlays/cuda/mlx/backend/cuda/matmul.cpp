@@ -67,13 +67,12 @@ ensure_batch_contiguous(const array& x, cu::CommandEncoder& encoder, Stream s) {
     return std::make_tuple(false, x.shape(-1), x);
   }
 
-  bool rc = true;
-  for (int i = 0; i < static_cast<int>(x.ndim()) - 3; i++) {
-    rc &= (x.strides(i + 1) * x.shape(i)) == x.strides(i);
-  }
-  // [mlxcel #3760] The loop above never runs for a 3-D expert stack, so it
-  // cannot see an unpacked expert stride; `batch_packed` does.
-  rc = rc && batch_packed(x);
+  // [mlxcel #3760] `batch_packed` checks every batch axis. Upstream's loop
+  // here compared `strides(i + 1) * shape(i)` with `strides(i)` (it should
+  // be `shape(i + 1)`), so a packed 4-D `[A, B, rows, cols]` operand with
+  // A != B was copied for nothing, and the loop never ran for a 3-D expert
+  // stack, so it could not see an unpacked expert stride.
+  bool rc = batch_packed(x);
   if (rc) {
     return check_transpose(encoder, s, x);
   }
