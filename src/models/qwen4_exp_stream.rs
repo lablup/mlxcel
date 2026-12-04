@@ -204,7 +204,9 @@ impl ExpertStream {
             // FP8 build are E4M3 bytes the resident load requantizes first.
             return match request {
                 StreamRequest::On => Err(format!(
-                    "{EXPERT_STREAM_ENV}=1: expert streaming reads packed experts straight from                      the checkpoint, but this checkpoint stores FP8 experts that are requantized                      to mxfp8 at load; unset {EXPERT_STREAM_ENV} to load them resident"
+                    "{EXPERT_STREAM_ENV}=1: expert streaming reads packed experts straight from \
+                     the checkpoint, but this checkpoint stores FP8 experts that are requantized \
+                     to mxfp8 at load; unset {EXPERT_STREAM_ENV} to load them resident"
                 )),
                 _ => Ok(None),
             };

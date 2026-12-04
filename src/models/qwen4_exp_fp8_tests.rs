@@ -644,6 +644,10 @@ fn expert_streaming_is_off_for_an_fp8_checkpoint() {
     }
     let error = forced.expect_err("=1 must be refused for FP8");
     assert!(error.contains("FP8"), "{error}");
+    assert!(
+        !error.contains("  "),
+        "the refusal must read as one sentence: {error:?}"
+    );
     assert!(auto.expect("auto must not error").is_none());
 }
 

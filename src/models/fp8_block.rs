@@ -72,8 +72,10 @@
 //! 3k lines, and the FP8 path is a self-contained pre-pass with its own tests.
 //!
 //! Used by: the Qwen3.5 text loader (`Qwen35Model::load`), the Qwen3.5 VLM
-//! loader (`load_qwen3_5_vlm_with_variant`), and the adapter-side special
-//! loader (`try_load_special_model_from_weights`).
+//! loader (`load_qwen3_5_vlm_with_variant`), the adapter-side special
+//! loader (`try_load_special_model_from_weights`), and the Qwen4-Exp /
+//! Qwen4-MoE loader and `qwen4_exp_mtp` drafter through
+//! `crate::models::qwen4_exp::fp8`.
 
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr, dtype};
@@ -272,9 +274,10 @@ pub(crate) fn merge_quantization_block(
 /// future backend follows the table rather than a build feature.
 ///
 /// Used by: [`requantize_block_fp8_weights`],
-/// [`crate::models::fp8_ct::requantize_compressed_tensors_fp8_weights`], and
+/// [`crate::models::fp8_ct::requantize_compressed_tensors_fp8_weights`],
 /// the ModelOpt mixed-precision FP8 pass
-/// ([`crate::models::modelopt_mixed_precision`])
+/// ([`crate::models::modelopt_mixed_precision`]), and the Qwen4-Exp FP8
+/// n-gram table pass (`crate::models::qwen4_exp::fp8::convert_ngram_tables`)
 pub(crate) fn require_native_mxfp8(what: &str) -> Result<(), String> {
     use mlxcel_core::hardware::{QuantMode, QuantModeSupport, quant_mode_support};
     let backend = mlxcel_core::hardware::gpu_backend_kind();
