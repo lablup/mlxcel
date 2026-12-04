@@ -74,8 +74,11 @@ pub struct ModelArgs {
     #[serde(default = "default_attention_bias")]
     pub attention_bias: bool,
 
+    /// `None` when the config omits the field. mlx-lm treats an absent field
+    /// as tied, so a checkpoint without `lm_head` then reuses the embedding;
+    /// an explicit `false` still requires `lm_head`.
     #[serde(default)]
-    pub tie_word_embeddings: bool,
+    pub tie_word_embeddings: Option<bool>,
 
     #[serde(default = "default_max_position_embeddings")]
     pub max_position_embeddings: usize,
@@ -467,7 +470,10 @@ impl GlmModel {
         let norm_weight = get_weight_copy(weights, "model.norm.weight")?;
         let norm = RMSNorm::new(norm_weight, args.rms_norm_eps);
 
-        let lm_head = if args.tie_word_embeddings {
+        let tied = args
+            .tie_word_embeddings
+            .unwrap_or(!weights.contains_key("lm_head.weight"));
+        let lm_head = if tied {
             None
         } else {
             Some(UnifiedLinear::from_weights(
