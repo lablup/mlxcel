@@ -23,7 +23,23 @@
 //! The reference ids are mlx-lm 0.32.2 (mlx 0.32.5) greedy decode on the same
 //! checkpoint, from the same prompt ids: a prefill of the whole prompt, then an
 //! argmax loop of single-token steps with no EOS stop. Feeding raw ids keeps
-//! tokenizer differences out of the comparison.
+//! tokenizer differences out of the comparison. To regenerate a `*_REF_OUT`
+//! table (with mlx-lm installed; `ids` is the matching `*_PROMPT` list):
+//!
+//! ```text
+//! import mlx.core as mx
+//! from mlx_lm import load
+//! from mlx_lm.models.cache import make_prompt_cache
+//! model, _ = load("mlx-community/granite-4.0-h-tiny-4bit", revision="02c8783d")
+//! cache = make_prompt_cache(model)
+//! logits = model(mx.array([ids]), cache=cache)
+//! out = []
+//! for _ in range(64):
+//!     tok = mx.argmax(logits[0, -1]).item()
+//!     out.append(tok)
+//!     logits = model(mx.array([[tok]]), cache=cache)
+//! print(out)
+//! ```
 //!
 //! The gates teacher-force the reference continuation instead of comparing a
 //! free-running greedy decode. This 4-bit checkpoint has near-ties a free run
@@ -51,10 +67,11 @@ const CHECKPOINT: &str = "granite-4.0-h-tiny-4bit";
 
 /// Largest allowed gap between mlxcel's maximum logit and the logit it gives
 /// the mlx-lm token at one step. Measured on GB10 the deficit is 0 at all 128
-/// steps with the fused single-token MoE kernel, and at most 0.125 (step 5 of
-/// the long prompt, the near-tie above) with `MLXCEL_FUSED_MOE=0`; 1.0 is a few
-/// bf16 logit ulps at this magnitude (about 30) and far below the gap a wrong
-/// expert or gate opens.
+/// steps with `MLX_ENABLE_TF32=0`; with TF32 on (the default) or with
+/// `MLXCEL_FUSED_MOE=0` the only nonzero deficit is 0.125 to 0.25 at step 5 of
+/// the long prompt (the near-tie above). 1.0 is a few bf16 logit ulps at this
+/// magnitude (about 30) and far below the gap a wrong expert or gate opens
+/// (dropping the `shared_mlp` term opens 14 to 16.5).
 const MAX_REFERENCE_DEFICIT: f32 = 1.0;
 
 /// 26 ids: the chat template around one user turn, "Explain in three sentences
