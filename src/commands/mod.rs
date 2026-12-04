@@ -37,6 +37,7 @@ mod generate_indic_ocr;
 mod generate_lfm3_audio;
 mod generate_llada2;
 mod generate_nemotron_parse;
+mod generate_nld;
 mod generate_vlm;
 mod generate_voicechat;
 #[cfg(feature = "xla-backend")]

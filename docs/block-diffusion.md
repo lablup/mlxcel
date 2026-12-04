@@ -57,6 +57,7 @@ All diffusion flags appear in the `mlxcel generate --help` output under the
 | `--diffusion-max-canvas-length N` | model `canvas_length` (typically 256) | Cap on the per-block canvas length. |
 | `--diffusion-full-canvas` | off | Always allocate the model's full `canvas_length` per block. |
 | `--seed N` | unset (nondeterministic) | Seeds MLX's global RNG, which also controls canvas initialization. Two runs with the same seed and temperature 0 produce identical output. |
+| `--generation-mode ar\|diffusion` | checkpoint `default_generation_mode` (`ar` when absent) | Nemotron-Labs-Diffusion only; see [below](#nemotron-labs-diffusion). Other models refuse `diffusion`. |
 
 ## Throughput
 
@@ -145,6 +146,57 @@ The checkpoint is a thinking-channel model. The assistant fills a `reasoning_con
 ## Remaining limitations
 
 - **Tensor parallelism**: The TP planner has a placeholder arm for this family.
+
+## Nemotron-Labs-Diffusion
+
+`nvidia/Nemotron-Labs-Diffusion-3B` (`model_type: nemotron_labs_diffusion`)
+is trained for both left-to-right and block-diffusion decoding, and its
+checkpoint defaults to the first. Its encoder is a Ministral 3 decoder stack,
+so mlxcel loads it as one and runs the default mode through the ordinary
+engine: `mlxcel generate`, `mlxcel run`, `mlxcel chat` and `mlxcel-server`
+decode it autoregressively, and the server batches it like any text model.
+
+`mlxcel generate --generation-mode diffusion` runs block diffusion instead,
+ported from mlx-vlm's `generate_blocks` with the settings `mlx_vlm.generate`
+uses:
+
+1. The prompt is prefilled causally and the head picks the next token.
+2. Each block of 32 positions holds that token followed by `mask_token_id`
+   (the last block is cut to the remaining `--max-tokens`). Up to
+   `--max-denoising-steps` steps (default: the checkpoint's
+   `default_diffusion_steps`, 32), clamped to the block length, run the block
+   bidirectionally against the cached prefix, score the still-masked
+   positions, and reveal every one whose chosen-token probability is at least
+   `--diffusion-threshold` (0.9), plus the most confident one. The last step
+   reveals the rest.
+3. The block is appended to the KV caches and the head picks the token that
+   opens the next block.
+4. Generation stops after the block holding the first `<|im_end|>`, or at
+   `--max-tokens`.
+
+The probability and the threshold comparison stay in the logits' dtype, as
+in the reference, so on the bf16 checkpoint the threshold is
+`bf16(0.9) = 0.8984375`. Every forward in this mode uses the reference's f32
+eager attention: f32 scores and softmax, weights cast back to the activation
+dtype before the value product. `--temp`, `--top-k` and `--top-p` apply to
+each sampled position, with the probability taken under the filtered logits
+as in the reference; the other sampling flags, `--diffusion-sampler` and the
+canvas-length flags do not apply to this mode.
+
+`mlxcel run <model> -p "..." --generation-mode diffusion` takes the same
+`generate` path. The interactive REPL (`mlxcel run` without `-p`) refuses the
+flag, because it chats through the server, which decodes autoregressively.
+
+Not supported in this mode yet: the reference's self-speculative
+`linear_speculative` mode (the `linear_spec_lora` adapter), its alternative
+samplers, the server (which always decodes autoregressively), and tensor or
+pipeline parallelism.
+
+```
+mlxcel generate -m nvidia/Nemotron-Labs-Diffusion-3B \
+  -p "Explain why the sky is blue in two sentences." \
+  --max-tokens 96 --temp 0 --generation-mode diffusion
+```
 
 ## Usage example
 
