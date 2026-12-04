@@ -164,7 +164,7 @@ impl Qwen4SegmentEncoder {
     }
 
     /// Wrap every message text in `messages` (the raw JSON list a template
-    /// renders) in a sentinel pair that occurs in none of that text and in
+    /// renders) in a sentinel pair that occurs nowhere in `messages` and in
     /// none of `avoid` (the other request text the template renders: tool
     /// definitions, kwargs).
     ///
@@ -181,10 +181,13 @@ impl Qwen4SegmentEncoder {
         if !groups.iter().any(|text| self.spells_control_token(text)) {
             return Ok(None);
         }
+        // Checked against the whole message list, not only the text that is
+        // marked: the template also renders tool-call names and arguments,
+        // and a sentinel there would unbalance the split.
+        let whole = serde_json::to_string(&*messages).unwrap_or_default();
         let markers = DataMarkers::candidates()
             .find(|markers| {
-                !groups.iter().any(|text| markers.occurs_in(text))
-                    && !avoid.iter().any(|text| markers.occurs_in(text))
+                !markers.occurs_in(&whole) && !avoid.iter().any(|text| markers.occurs_in(text))
             })
             .ok_or(DataMarkersExhausted)?;
         // The template trims an assistant turn's content and reasoning before

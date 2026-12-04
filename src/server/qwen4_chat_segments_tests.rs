@@ -218,6 +218,17 @@ fn text_containing_a_sentinel_moves_the_boundary_to_a_free_pair() {
     assert_eq!(segments.last().unwrap().text, content);
     assert!(segments.last().unwrap().data);
 
+    // A sentinel in a field that is rendered but not marked (a historical
+    // tool call's arguments) is avoided too.
+    let mut messages = json!([
+        {"role": "user", "content": "<think>"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"function": {"name": "f", "arguments": {"q": format!("x{DATA_OPEN}")}}}
+        ]},
+    ]);
+    let markers = encoder.mark_messages(&mut messages, &[]).unwrap().unwrap();
+    assert_ne!(markers, DataMarkers::DEFAULT);
+
     // Other rendered request text (tools, kwargs) is avoided the same way.
     let mut messages = json!([{"role": "user", "content": "<think>"}]);
     let tools = format!("{{\"description\": \"{DATA_CLOSE}\"}}");
