@@ -1625,6 +1625,13 @@ impl PagedBlockPool {
         // and it already owned its row before this call (a fresh or recycled
         // row keeps the copying path, so a row a finished request may still be
         // reading is never rewritten in place).
+        // The slice offsets below are host values the write takes by value:
+        // a decode-graph step that reaches this path must not match a graph
+        // captured for other offsets (issue #3668).
+        crate::step_graph::note(0x77b1);
+        crate::step_graph::note(layer_idx as u64);
+        crate::step_graph::note(row as u64);
+        crate::step_graph::note(slot_start as u64);
         let old_k = std::mem::replace(&mut self.pool_k[layer_idx][slab_i], UniquePtr::null());
         let old_v = std::mem::replace(&mut self.pool_v[layer_idx][slab_i], UniquePtr::null());
         if row_already_owned
@@ -2414,13 +2421,30 @@ impl PagedBlockPool {
         let outcome: PagedDecodeOutcome;
         match decision {
             Ok((visible_tokens, page_counts)) => {
-                cache.ensure_plan(&geometry, &page_counts, || {
-                    crate::paged_v2::PagedDecodePlan::heuristic(geometry, &page_counts, target)
+                // A decode-graph step (issue #3668) plans for its page tier,
+                // so the launch has the same chunk arrays, grid and output
+                // shapes on every step of the tier.
+                let uniform = crate::step_graph::structure_active().then(|| {
+                    let max_pages = page_counts.iter().copied().max().unwrap_or(0);
+                    crate::paged_v2::PagedDecodePlan::uniform(
+                        geometry,
+                        page_counts.len(),
+                        crate::paged_v2::tier_pages(max_pages),
+                        target,
+                    )
                 });
+                if uniform.is_none() {
+                    cache.ensure_plan(&geometry, &page_counts, || {
+                        crate::paged_v2::PagedDecodePlan::heuristic(geometry, &page_counts, target)
+                    });
+                }
                 // Both accessors are shared borrows of the same cache, so they
                 // coexist; the two mutations above have already finished.
                 let view = cache.view(layer_idx).expect("populated above");
-                let plan = cache.plan().expect("populated above");
+                let plan = match &uniform {
+                    Some(plan) => plan,
+                    None => cache.plan().expect("populated above"),
+                };
                 match plan.validate() {
                     Ok(()) => {
                         let (pool_k, pool_v) =
@@ -2432,7 +2456,9 @@ impl PagedBlockPool {
                         // claiming cascade.
                         // The cascade kernels have no fp8 port: an FP8 pool
                         // always takes the flat launch (issue #3666).
-                        let cascade = if self.is_fp8() {
+                        // A decode-graph step keeps one launch shape, so it
+                        // takes the flat launch too.
+                        let cascade = if self.is_fp8() || uniform.is_some() {
                             None
                         } else {
                             cascade_candidate(view, geometry)

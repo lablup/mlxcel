@@ -1679,10 +1679,11 @@ impl Gemma3Wrapper {
             model,
             fallback,
             kv_cache_layer_modes,
-            // Test builds keep the paged storage on so its tests run on every
-            // backend; the CUDA default is covered by
-            // `paged_sliding_state_default_from`'s own test.
-            paged_sliding: cfg!(test) || mlxcel_core::memory::paged_sliding_state_default(),
+            // Test builds keep the paged storage on whatever the environment
+            // says; the default and its off switch are covered by
+            // `gemma3_paged_sliding_state_default_from`'s own test. Gemma 3
+            // keeps the dense ring on CUDA by default (see that function).
+            paged_sliding: cfg!(test) || mlxcel_core::memory::gemma3_paged_sliding_state_default(),
         }
     }
 
@@ -1995,7 +1996,18 @@ impl mlxcel_core::generate::LanguageModel for Gemma3Wrapper {
                 rows[row].len()
             ));
         }
-        if let [state] = rows {
+        // A decode-graph step (issue #3668) runs a single row's plain decode
+        // token through the batched forward below: its RoPE offsets, write
+        // slots and page tables are then staged arrays, where the single-row
+        // forward hands them over as host values.
+        let graph_step_row = mlxcel_core::step_graph::structure_active()
+            && shape[1] == 1
+            && request.mask.is_none()
+            && request.input_embeddings.is_none()
+            && request.last_pos.is_none();
+        if let [state] = rows
+            && !graph_step_row
+        {
             return Ok(self.forward_row(request.input_ids, request, state));
         }
         if shape[1] != 1 || request.mask.is_some() {

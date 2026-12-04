@@ -187,6 +187,10 @@ pub struct ServerStartupInput {
     /// prefill yields before the scheduler grants it one. `None` = env override
     /// / shipped default; `Some(0)` = grant disabled (pre-#1011 starvation).
     pub prefill_grant_interval: Option<usize>,
+    /// #3670: `--max-num-batched-tokens`, the per-step token budget. `None`
+    /// keeps the tick alternation; validated in
+    /// [`resolve_max_num_batched_tokens`].
+    pub max_num_batched_tokens: Option<usize>,
     /// llama-server alias for `--prefill-chunk-size` (`--batch-size` / `-b`).
     ///
     /// When set, maps to `prefill_chunk_size`. If both are present and differ,
@@ -903,6 +907,47 @@ impl ServerStartupInput {
             .resolve_kv_unified(self.parallel_auto, self.max_batch_size.is_some());
         let resolution =
             resolve_prefill_chunk_size(self.prefill_chunk_size, self.batch_size, self.ubatch_size);
+        // #3670: refuse a budget that can never be right, and say that the
+        // grant interval stops applying once a budget is set.
+        let max_num_batched_tokens = resolve_max_num_batched_tokens(
+            self.max_num_batched_tokens,
+            self.ctx_size,
+            max_batch_size.unwrap_or(self.n_parallel).max(1),
+        )
+        .map_err(|e| anyhow::anyhow!("--max-num-batched-tokens: {e}"))?;
+        if max_num_batched_tokens.is_some()
+            && (self.prefill_grant_interval.is_some()
+                || std::env::var_os(crate::server::batch::PREFILL_GRANT_INTERVAL_ENV).is_some())
+        {
+            startup_notices.push(StartupNotice::warn(
+                "warning: --prefill-grant-interval (or MLXCEL_PREFILL_GRANT_INTERVAL) is ignored \
+                 while --max-num-batched-tokens is set: every budgeted step advances the parked \
+                 prefill, so there is no grant to space out"
+                    .to_string(),
+            ));
+        }
+        if let Some(n) = max_num_batched_tokens {
+            let parallel = max_batch_size.unwrap_or(self.n_parallel).max(1);
+            if n < parallel {
+                startup_notices.push(StartupNotice::warn(format!(
+                    "warning: --max-num-batched-tokens {n} is below --parallel {parallel}: a step \
+                     with more decoding rows than the budget runs decode only and admits nothing \
+                     until rows finish"
+                )));
+            }
+            if std::env::var("MLXCEL_MIXED_STEP").is_ok_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            }) {
+                startup_notices.push(StartupNotice::warn(
+                    "warning: MLXCEL_MIXED_STEP is ignored while --max-num-batched-tokens is set: \
+                     every budgeted step already mixes decode and prefill"
+                        .to_string(),
+                ));
+            }
+        }
         let prefill_chunk_policy =
             mlxcel_core::prefill_plan::PrefillChunkPolicy::resolve(resolution.explicit);
         // resolve the server-wide thinking budget once, up-front.
@@ -1258,6 +1303,7 @@ impl ServerStartupInput {
             prefill_chunk_size: prefill_chunk_policy.alone,
             prefill_chunk_size_contended: prefill_chunk_policy.contended,
             prefill_grant_interval: self.prefill_grant_interval,
+            max_num_batched_tokens,
             batch_size_conflict: resolution.batch_size_conflict,
             ubatch_size_provided: resolution.ubatch_size_provided,
             enable_preemption: self.enable_preemption,
@@ -1425,6 +1471,32 @@ impl ServerStartupInput {
             rope_override,
         })
     }
+}
+
+/// Validate `--max-num-batched-tokens` (issue #3670).
+///
+/// `0` is refused (a step that may forward no token never makes progress),
+/// and so is a budget above `ctx_size * parallel`, which no step can ever use.
+/// `ctx_size == 0` means the model's own context length, which is not known
+/// here, so only the zero check applies then.
+pub fn resolve_max_num_batched_tokens(
+    raw: Option<usize>,
+    ctx_size: usize,
+    parallel: usize,
+) -> Result<Option<usize>, String> {
+    let Some(budget) = raw else {
+        return Ok(None);
+    };
+    if budget == 0 {
+        return Err("must be at least 1 (unset it to keep the tick alternation)".to_string());
+    }
+    let ceiling = ctx_size.saturating_mul(parallel.max(1));
+    if ctx_size > 0 && budget > ceiling {
+        return Err(format!(
+            "{budget} exceeds --ctx-size ({ctx_size}) times --parallel ({parallel}) = {ceiling} tokens"
+        ));
+    }
+    Ok(Some(budget))
 }
 
 /// Resolve b10621's `--parallel` value domain (#1472).

@@ -234,7 +234,9 @@ pub fn apply_proportional_rope_batched(
     if batch == 0 {
         return copy(x);
     }
-    if batch == 1 {
+    // A decode-graph step (issue #3668) takes the array-offset launch for a
+    // single row too: the scalar route makes the offset a host constant.
+    if batch == 1 && !crate::step_graph::structure_active() {
         return apply_proportional_rope(x, head_dim, partial_rotary_factor, offsets[0], freqs);
     }
 

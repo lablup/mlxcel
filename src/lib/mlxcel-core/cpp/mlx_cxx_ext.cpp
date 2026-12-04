@@ -14,6 +14,7 @@
 #include "kv_inplace_write.h"       // in-place decode KV row write (#1959).
 #include "kv_inplace_scatter.h"     // in-place batched decode KV row write (#3665).
 #include "step_inputs.h"            // persistent decode step inputs (#3667).
+#include "step_graph.h"             // whole-step graph capture and replay (#3668).
 #ifdef MLXCEL_BRIDGE_CUDA_BACKEND
 #include "mlx/backend/cuda/load_staging.h"  // weight upload counters (#1564).
 #if !defined(_WIN32)
@@ -668,12 +669,13 @@ std::unique_ptr<MlxArray> step_inputs_stage(
     const MlxStepInputs& s,
     const void* data,
     size_t bytes,
+    size_t reserve_bytes,
     bool tail,
     mlx::core::Dtype dtype,
     rust::Slice<const int32_t> shape) {
     mlx::core::Shape sh(shape.begin(), shape.end());
-    auto out =
-        mlxcel::step_inputs::stage(s.state, data, bytes, 0, tail, dtype, sh);
+    auto out = mlxcel::step_inputs::stage(
+        s.state, data, bytes, reserve_bytes, tail, dtype, sh);
     if (!out) {
         return nullptr;
     }
@@ -685,14 +687,29 @@ std::unique_ptr<MlxArray> step_inputs_stage_i32(
     const MlxStepInputs& s,
     rust::Slice<const int32_t> values,
     rust::Slice<const int32_t> shape,
-    bool tail) {
+    bool tail,
+    size_t reserve_elems) {
     return step_inputs_stage(
         s,
         values.data(),
         values.size() * sizeof(int32_t),
+        reserve_elems * sizeof(int32_t),
         tail,
         mlx::core::int32,
         shape);
+}
+
+std::unique_ptr<MlxArray> step_inputs_stage_i32_from_device(
+    const MlxStepInputs& s,
+    const MlxArray& src,
+    rust::Slice<const int32_t> shape) {
+    mlx::core::Shape sh(shape.begin(), shape.end());
+    auto out = mlxcel::step_inputs::stage_from_device(
+        s.state, src.inner, mlx::core::int32, sh);
+    if (!out) {
+        return nullptr;
+    }
+    return std::make_unique<MlxArray>(std::move(*out));
 }
 
 std::unique_ptr<MlxArray> step_inputs_stage_f32(
@@ -703,6 +720,7 @@ std::unique_ptr<MlxArray> step_inputs_stage_f32(
         s,
         values.data(),
         values.size() * sizeof(float),
+        0,
         false,
         mlx::core::float32,
         shape);
@@ -732,6 +750,111 @@ size_t step_inputs_device_address(const MlxStepInputs& s) {
 
 size_t step_inputs_capacity(const MlxStepInputs& s) {
     return mlxcel::step_inputs::capacity(*s.state);
+}
+
+void step_inputs_flush(const MlxStepInputs& s) {
+    mlxcel::step_inputs::flush(*s.state);
+}
+
+void step_inputs_mark_consumed(const MlxStepInputs& s) {
+    mlxcel::step_inputs::mark_consumed(*s.state);
+}
+
+uint64_t step_inputs_layout_hash(const MlxStepInputs& s) {
+    return mlxcel::step_inputs::layout_hash(*s.state);
+}
+
+void step_inputs_pin_layout(const MlxStepInputs& s) {
+    mlxcel::step_inputs::pin_layout(*s.state);
+}
+
+// Whole-step CUDA graph capture and replay (#3668).
+// Implementation in `src/lib/mlxcelverse/kernels/step_graph.cpp`.
+bool step_graph_available() {
+    return mlxcel::step_graph::available();
+}
+
+std::unique_ptr<MlxStepWalk> step_graph_walk(const MlxArray& output) {
+    return std::make_unique<MlxStepWalk>(
+        std::make_shared<mlxcel::step_graph::Walk>(
+            mlxcel::step_graph::walk({output.inner})));
+}
+
+rust::String step_graph_describe(const MlxArray& output) {
+    return rust::String(mlxcel::step_graph::describe({output.inner}));
+}
+
+uint64_t step_graph_walk_signature(const MlxStepWalk& walk) {
+    return walk.walk->signature;
+}
+
+size_t step_graph_walk_arrays(const MlxStepWalk& walk) {
+    return walk.walk->nodes.size();
+}
+
+void step_graph_walk_set_signature(const MlxStepWalk& walk, uint64_t signature) {
+    walk.walk->signature = signature;
+}
+
+std::unique_ptr<MlxStepGraph> step_graph_capture(
+    const MlxArray& output,
+    const MlxStepWalk& walk) {
+    // The graph takes the walk's arrays: they are the captured step's nodes.
+    return std::make_unique<MlxStepGraph>(mlxcel::step_graph::capture(
+        {output.inner}, std::move(*walk.walk)));
+}
+
+rust::String step_graph_mismatch(
+    const MlxStepGraph& graph,
+    const MlxStepWalk& walk) {
+    return rust::String(mlxcel::step_graph::mismatch(*graph.graph, *walk.walk));
+}
+
+void step_graph_launch(const MlxStepGraph& graph) {
+    mlxcel::step_graph::launch(*graph.graph);
+}
+
+void step_graph_read(const MlxStepGraph& graph, rust::Slice<uint8_t> out) {
+    mlxcel::step_graph::read_output(*graph.graph, 0, out.data(), out.size());
+}
+
+std::unique_ptr<MlxStepGraphRead> step_graph_launch_async(const MlxStepGraph& graph) {
+    const auto read = mlxcel::step_graph::launch_async(*graph.graph);
+    return std::make_unique<MlxStepGraphRead>(graph.graph, read.slot, read.seq);
+}
+
+void step_graph_read_wait(const MlxStepGraphRead& read, rust::Slice<uint8_t> out) {
+    mlxcel::step_graph::wait_read(
+        *read.graph,
+        mlxcel::step_graph::AsyncRead{read.slot, read.seq},
+        out.data(),
+        out.size());
+}
+
+void step_graph_adopt(const MlxStepGraph& graph, const MlxStepWalk& walk) {
+    mlxcel::step_graph::adopt(*graph.graph, *walk.walk);
+}
+
+size_t step_graph_array_address(const MlxArray& array) {
+    return static_cast<size_t>(mlxcel::step_graph::array_address(array.inner));
+}
+
+void step_graph_info(const MlxStepGraph& graph, rust::Slice<uint64_t> out) {
+    const auto i = mlxcel::step_graph::info(*graph.graph);
+    const uint64_t fields[] = {
+        i.signature,
+        i.nodes,
+        i.arrays,
+        i.held_bytes,
+        i.outputs == 0
+            ? 0
+            : mlxcel::step_graph::output_address(*graph.graph, 0),
+        i.outputs == 0 ? 0 : mlxcel::step_graph::output_bytes(*graph.graph, 0),
+    };
+    const size_t n = std::min(out.size(), sizeof(fields) / sizeof(fields[0]));
+    for (size_t k = 0; k < n; ++k) {
+        out[k] = fields[k];
+    }
 }
 
 std::unique_ptr<MlxLoadedWeights> mlx_load_safetensors(rust::Str path) {

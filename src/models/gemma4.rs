@@ -2206,6 +2206,10 @@ pub struct Attention {
     pub(crate) is_kv_shared_layer: bool,
     pub(crate) kv_shared_layer_index: Option<usize>,
     pub(crate) store_full_length_kv: bool,
+    /// The checkpoint has no KV-shared layer, so nothing reads what a donor
+    /// layer stores. A decode-graph step (issue #3668) then skips the
+    /// per-row donor path, whose gathered window grows with the context.
+    pub(crate) stored_kv_unread: bool,
     pub(crate) use_k_eq_v: bool,
     pub(crate) window_size: i32,
     /// MTP verify issues each query row as its own maskless M=1 attention
@@ -3168,6 +3172,7 @@ impl Attention {
             is_kv_shared_layer,
             kv_shared_layer_index,
             store_full_length_kv,
+            stored_kv_unread: first_kv_shared_idx >= config.layer_types.len(),
             use_k_eq_v,
             window_size: if config.is_sliding_layer(layer_idx) {
                 config.sliding_window as i32
@@ -6362,8 +6367,8 @@ impl Gemma4Wrapper {
             model,
             fallback,
             kv_cache_layer_modes,
-            // Test builds keep the paged storage on so its tests run on every
-            // backend; the CUDA default is covered by
+            // Test builds keep the paged storage on whatever the environment
+            // says; the default and its off switch are covered by
             // `paged_sliding_state_default_from`'s own test.
             paged_sliding: cfg!(test) || mlxcel_core::memory::paged_sliding_state_default(),
         }
@@ -6543,7 +6548,20 @@ impl Gemma4Wrapper {
                 rows[row].len()
             ));
         }
-        if let [state] = rows {
+        // A decode-graph step (issue #3668) runs a single row's plain decode
+        // token through the batched forward below: its RoPE offsets, write
+        // slots and page tables are then staged arrays, where the single-row
+        // forward hands them over as host values.
+        let graph_step_row = mlxcel_core::step_graph::structure_active()
+            && shape[1] == 1
+            && request.mask.is_none()
+            && request.input_embeddings.is_none()
+            && request.last_pos.is_none()
+            && per_layer_inputs.is_none()
+            && bidirectional_block_ids.is_none();
+        if let [state] = rows
+            && !graph_step_row
+        {
             return Ok(self.forward_layer_state_row(
                 request.input_ids,
                 request,
@@ -7724,7 +7742,7 @@ impl LanguageModel for Gemma4Wrapper {
     /// RoPE and the cached V a scale-free `v_norm` (see `project_kv_tensors`).
     ///
     /// Sliding layers are marked outside the pool when this wrapper keeps them
-    /// in dense ring caches (the CUDA default since #3676, or a non-FP16 KV
+    /// in dense ring caches (`MLXCEL_PAGED_SLIDING=0`, or a non-FP16 KV
     /// mode), so the planner reserves their window per sequence instead of
     /// sizing a pool slab for them.
     fn paged_layer_geometry(&self) -> Option<Vec<mlxcel_core::cache::PagedLayerGeometry>> {

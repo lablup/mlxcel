@@ -72,6 +72,15 @@ if ! code_has "$rocm_cpp" 'mixed_runtime_error(loaded_runtime_libraries(' ||
   printf 'rocm.cpp no longer runs the Linux mixed-runtime guard at load\n' >&2
   exit 1
 fi
+# IREE dlopens librccl.so after that check, so the IREE shim runs it again once
+# it opens a device (#3599).
+xla_local_task="$repo_root/src/lib/mlxcel-xla/csrc/xla_local_task.c"
+if ! code_has "$rocm_cpp" 'mlx_rocm_mixed_runtime_error(char* out, size_t out_size)' ||
+  ! code_has "$xla_local_task" 'mlx_rocm_mixed_runtime_error(message, sizeof(message))' ||
+  ! code_has "$xla_local_task" 'status = xla_check_single_rocm_runtime();'; then
+  printf 'the IREE shim no longer reruns the Linux mixed-runtime guard after opening a device\n' >&2
+  exit 1
+fi
 "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror \
   -I"$overlay" \
   "$repo_root/scripts/mlxcelverse/rocm_linux_runtime_test.cpp" \

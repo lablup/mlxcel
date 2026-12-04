@@ -99,7 +99,9 @@ pub(crate) use self::vlm::load_qwen3_vl;
 // unchanged and only replace the head with an answer-slot readout.
 pub(crate) use self::vlm::load_lfm2_vl;
 pub(crate) use self::vlm::load_lfm3_omni;
+pub(crate) use self::vlm::load_lfm3_omni_decision;
 pub(crate) use self::vlm::load_lfm3_vl;
+pub(crate) use self::vlm::load_lfm3_vl_decision;
 // The LFM3-Omni model composes the LFM3-VL sanitize chain and d1 guard, and
 // its own loader reuses them (issue #3216).
 pub(crate) use self::vlm::{

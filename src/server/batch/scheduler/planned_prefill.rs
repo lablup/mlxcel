@@ -92,6 +92,11 @@ impl BatchScheduler {
 
     /// Chunk selected for this scheduler tick.
     pub(super) fn prefill_chunk_for_tick(&self) -> usize {
+        // A budgeted step (issue #3670) sizes each piece from its token
+        // budget; the override is set only for the prefill half of that step.
+        if let Some(chunk) = self.prefill_chunk_override {
+            return chunk;
+        }
         self.prefill_chunk_policy
             .chunk(!self.active_batch.is_empty())
     }

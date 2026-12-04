@@ -259,6 +259,31 @@ impl PagedDecodePlan {
         Self::with_chunk_size(geometry, page_counts, ppc, target_ctas, Source::Default)
     }
 
+    /// The plan of a decode-graph step (issue #3668): every request gets the
+    /// chunks a request of `tier_pages` pages would, so the chunk arrays, the
+    /// chunk count and with it the launch's grid and the partial output
+    /// shape depend only on the batch size and the tier, not on how long
+    /// each request is this step. A chunk past a request's last page reads no
+    /// token: the partial kernel emits a zero value and an LSE of `-inf` for
+    /// it, which the merge kernel skips.
+    ///
+    /// The chunk size is the heuristic's for `batch` requests of
+    /// `tier_pages` pages, so a batch that fills its tier gets the plan it
+    /// would get without this.
+    ///
+    /// Used by: `PagedBlockPool::paged_decode_batched_with_floor` inside a
+    /// [`crate::step_graph::StructureScope`]
+    #[must_use]
+    pub fn uniform(
+        geometry: PagedDecodeGeometry,
+        batch: usize,
+        tier_pages: usize,
+        target_ctas: usize,
+    ) -> Self {
+        let page_counts = vec![tier_pages.max(1); batch];
+        Self::heuristic(geometry, &page_counts, target_ctas)
+    }
+
     /// f32 elements of the partial-V workspace the run step will allocate.
     #[must_use]
     pub fn workspace_partial_v_elems(&self) -> usize {
@@ -462,6 +487,19 @@ pub fn device_target_ctas() -> usize {
             DEFAULT_TARGET_CTAS
         }
     })
+}
+
+/// Smallest page tier a decode-graph step plans for.
+pub const MIN_TIER_PAGES: usize = 8;
+
+/// The page tier of a decode-graph step: the smallest power of two that is
+/// at least `max_pages` (the longest request's page count) and
+/// [`MIN_TIER_PAGES`]. A captured graph serves every step of its tier, so a
+/// request crossing a tier boundary costs one capture per doubling of its
+/// context.
+#[must_use]
+pub fn tier_pages(max_pages: usize) -> usize {
+    max_pages.max(MIN_TIER_PAGES).next_power_of_two()
 }
 
 #[cfg(test)]

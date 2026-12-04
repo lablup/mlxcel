@@ -18,6 +18,22 @@ use super::*;
 use mlxcel_core::prefill_plan::PrefillPlan;
 use mlxcel_core::prefill_span::PrefillSpan;
 
+/// What [`BatchScheduler::admit_queue_head`] did with the queue head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeadAdmission {
+    /// The queue was empty.
+    Empty,
+    /// The head's prefill ran (fully, or its first chunk with the rest
+    /// parked), or a speculative burst took it.
+    Started,
+    /// The head was dropped: cancelled, rejected by a memory gate, or failed
+    /// to start.
+    Dropped,
+    /// The paged block-budget gate re-queued the head for a later tick, or
+    /// rejected it because it can never fit.
+    Deferred,
+}
+
 impl BatchScheduler {
     // ------------------------------------------------------------------
     // Prefill execution (chunked or full)
@@ -133,9 +149,29 @@ impl BatchScheduler {
             return;
         }
 
+        if self.admit_queue_head() == HeadAdmission::Deferred {
+            // A deferred head waits for running rows to free blocks, so
+            // the tick must advance them: `decide_action` keeps choosing
+            // Prefill while the queue is non-empty, and without this decode
+            // step the deferral spins without ever freeing a block (#1982).
+            let ids = self.active_batch.sequence_ids();
+            if !ids.is_empty() {
+                self.execute_decode_step(&ids);
+            }
+        }
+    }
+
+    /// Dequeue the queue head and run its admission and prefill: the shared
+    /// budget and request-memory gates, the paged block-budget gate, the
+    /// speculative burst, and the planned prefill (issue #3670 split this out
+    /// of [`Self::execute_prefill`] so the budgeted step can admit without the
+    /// decode fallbacks the classic tick runs on a deferral).
+    ///
+    /// Used by: `execute_prefill`, `execute_budgeted_step`
+    pub(super) fn admit_queue_head(&mut self) -> HeadAdmission {
         let seq = match self.prefill_queue.dequeue() {
             Some(s) => s,
-            None => return,
+            None => return HeadAdmission::Empty,
         };
         if seq.images.is_empty()
             && seq.audio.is_empty()
@@ -148,13 +184,13 @@ impl BatchScheduler {
             );
             self.prompt_cache_seq_ctx.remove(&seq.seq_id);
             self.release_sequence_caches(seq.seq_id);
-            return;
+            return HeadAdmission::Dropped;
         }
 
         if seq.cancelled.load(Ordering::Acquire) {
             self.prompt_cache_seq_ctx.remove(&seq.seq_id);
             self.release_sequence_caches(seq.seq_id);
-            return;
+            return HeadAdmission::Dropped;
         }
         if let Err(rejection) = self.check_request_memory(&seq) {
             let _ = seq
@@ -162,7 +198,7 @@ impl BatchScheduler {
                 .send(GenerateEvent::RequestMemoryRejected(rejection));
             self.prompt_cache_seq_ctx.remove(&seq.seq_id);
             self.release_sequence_caches(seq.seq_id);
-            return;
+            return HeadAdmission::Dropped;
         }
         // Provider-held HTTP admission waiters may now commit SSE headers.
         // Non-target requests ignore this event and retain their previous path.
@@ -171,7 +207,7 @@ impl BatchScheduler {
         {
             self.prompt_cache_seq_ctx.remove(&seq.seq_id);
             self.release_sequence_caches(seq.seq_id);
-            return;
+            return HeadAdmission::Dropped;
         }
 
         // #122 b2: paged KV block-budget admission gate. Opt-in — a no-op
@@ -183,17 +219,9 @@ impl BatchScheduler {
         // was deferred or rejected and this tick is done.
         let seq = match self.admit_paged_prefill(seq) {
             Some(s) => s,
-            None => {
-                // A deferred head waits for running rows to free blocks, so
-                // the tick must advance them: `decide_action` keeps choosing
-                // Prefill while the queue is non-empty, and without this decode
-                // step the deferral spins without ever freeing a block (#1982).
-                let ids = self.active_batch.sequence_ids();
-                if !ids.is_empty() {
-                    self.execute_decode_step(&ids);
-                }
-                return;
-            }
+            // Deferred (re-queued) or rejected; the caller decides whether
+            // the tick advances the decode batch instead.
+            None => return HeadAdmission::Deferred,
         };
 
         // speculative-decoding burst path.
@@ -228,7 +256,7 @@ impl BatchScheduler {
             // Burst (B=1 or batched) handled the request(s) end-to-end,
             // or the scheduler took ownership of the sequence as a
             // slice-slot grant waiter (issue #746).
-            None => return,
+            None => return HeadAdmission::Started,
             // Burst declined; route the returned head sequence through
             // the classic prefill path. Any sibling rows that were
             // collected into a declined window were re-routed by
@@ -240,7 +268,7 @@ impl BatchScheduler {
         if let Err(err) = Self::begin_prefill(&mut seq) {
             tracing::error!("State transition error: {err}");
             self.abort_sequence(seq, &err);
-            return;
+            return HeadAdmission::Dropped;
         }
 
         // The plan decides between one forward and a piece per tick. VLM image
@@ -250,6 +278,7 @@ impl BatchScheduler {
         // and they always take the full-prefill path, mirroring the batched
         // dispatch which already forces VLM requests to `execute_full_prefill`.
         self.run_planned_prefill(seq);
+        HeadAdmission::Started
     }
 
     /// Attempt to handle the dequeued head sequence through the
@@ -386,7 +415,17 @@ impl BatchScheduler {
     /// in window order, and the queue dequeues in priority order, so request
     /// priority / FIFO fairness is preserved across cohort boundaries.
     pub(super) fn execute_batched_prefill(&mut self) {
-        let batch_size = self.max_batch_prefill.min(self.prefill_queue.len());
+        self.execute_batched_prefill_rows(self.max_batch_prefill);
+    }
+
+    /// [`Self::execute_batched_prefill`] draining at most `max_rows` requests
+    /// (issue #3670: the budgeted step caps the window at the prompts its
+    /// token budget planned to admit whole).
+    pub(super) fn execute_batched_prefill_rows(&mut self, max_rows: usize) {
+        let batch_size = self
+            .max_batch_prefill
+            .min(max_rows)
+            .min(self.prefill_queue.len());
 
         // Collect up to `batch_size` requests from the queue. The queue
         // dequeues in priority order (high lane, then normal, then low; FIFO
@@ -1085,6 +1124,9 @@ impl BatchScheduler {
             );
             return;
         }
+        // Off-thread streaming (#3669): a request whose text cannot decide
+        // its next step streams through the output thread from here on.
+        self.route_output(&mut seq);
         if let Err(err) = self.active_batch.add(seq) {
             tracing::error!("Failed to add sequence to active batch: {err}");
         }

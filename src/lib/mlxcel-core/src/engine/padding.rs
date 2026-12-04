@@ -51,24 +51,38 @@ impl<M: LanguageModel> Engine<M> {
         batch: &StepBatch<'_>,
         pad_ids: &[SequenceId],
     ) -> Result<UniquePtr<MlxArray>, EngineError> {
+        let logits = self.forward_padded_all(batch, pad_ids)?;
+        if pad_ids.is_empty() {
+            return Ok(logits);
+        }
+        Ok(real_rows(&logits, batch.seq_ids.len()))
+    }
+
+    /// [`Self::forward_padded`] without dropping the pad rows: the
+    /// `[B + pads, 1, vocab]` logits of every row that ran.
+    ///
+    /// Used by: [`Self::forward_padded`], `Engine::graph_step`
+    pub(super) fn forward_padded_all(
+        &mut self,
+        batch: &StepBatch<'_>,
+        pad_ids: &[SequenceId],
+    ) -> Result<UniquePtr<MlxArray>, EngineError> {
         if pad_ids.is_empty() {
             return self.forward(batch);
         }
         for &id in pad_ids {
             self.rewind_pad_row(id)?;
         }
-        let rows = batch.seq_ids.len();
-        let mut ids = Vec::with_capacity(rows + pad_ids.len());
+        let mut ids = Vec::with_capacity(batch.seq_ids.len() + pad_ids.len());
         ids.extend_from_slice(batch.seq_ids);
         ids.extend_from_slice(pad_ids);
         let pad_tokens =
             crate::step_inputs::stage_i32(&vec![0; pad_ids.len()], &[pad_ids.len() as i32, 1]);
         let input = crate::concatenate(batch.input, &pad_tokens, 0);
-        let logits = self.forward(&StepBatch {
+        self.forward(&StepBatch {
             seq_ids: &ids,
             input: &input,
-        })?;
-        Ok(real_rows(&logits, rows))
+        })
     }
 
     /// Rewind a pad row to [`PAD_ROW_KEPT_TOKENS`], undoing the appends of

@@ -140,11 +140,23 @@ impl PagedBlockPool {
             let geometry_matches = self.pool_meta[layer_idx].is_some_and(|meta| {
                 meta.n_kv_heads == n_kv_heads && meta.head_dim == head_dim && meta.dtype == dtype
             });
-            let owned_row = self.block_rows[layer_idx].get(&target_id).copied();
             let exclusive = self
                 .blocks
                 .get(&target_id)
                 .is_some_and(|block| block.refcount == 1);
+            // A decode-graph step (issue #3668) runs synchronously, so no
+            // earlier step still reads a fresh or recycled row: the block
+            // gets its row now and takes the batched write, which keeps the
+            // step's structure the same when a row crosses a page boundary.
+            if crate::step_graph::structure_active()
+                && inplace
+                && exclusive
+                && geometry_matches
+                && !self.block_rows[layer_idx].contains_key(&target_id)
+            {
+                self.assign_row(target_id, layer_idx)?;
+            }
+            let owned_row = self.block_rows[layer_idx].get(&target_id).copied();
             match owned_row {
                 Some(row) if inplace && exclusive && geometry_matches => {
                     let (slab, row_in_slab) = self.slab_coords(layer_idx, row);

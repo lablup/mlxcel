@@ -761,7 +761,11 @@ impl LayerState {
         rows: &mut [&mut LayerState],
         scale: f32,
     ) -> UniquePtr<MlxArray> {
-        if rows.len() > 1 && rows.iter().all(|row| row.is_pool_backed()) {
+        // A decode-graph step (issue #3668) sends a single row through the
+        // pooled entry too, so its write slot and page table are staged data.
+        if (rows.len() > 1 || crate::step_graph::structure_active())
+            && rows.iter().all(|row| row.is_pool_backed())
+        {
             let mut caches: Vec<&mut KVCache> = rows
                 .iter_mut()
                 .filter_map(|row| match &mut **row {

@@ -1482,10 +1482,20 @@ assertions against a bundled binary when `MLXCEL_ROCM_SMOKE_BIN` names it; it
 then skips the build and leaves `LD_LIBRARY_PATH` as the caller set it. The
 release workflow publishes binaries only, not the bundle.
 
-The bundle covers the `rocm` build. A build with the IREE HIP backend
-(`IREE_ROCM_HOME`, `xla-iree`) finds `libamdhip64.so` in the bundle too, but
-IREE also opens `librccl.so`, which the bundle does not ship, so such a process
-takes RCCL and its dependencies from `/opt/rocm` when it exists.
+For a build with the IREE HIP backend (`IREE_ROCM_HOME`, `xla-iree`), pass
+`--with-rccl` to the packager. IREE opens `librccl.so` by name; this option
+adds RCCL, AMD SMI (including its private netlink libraries), rocm-core and
+RCCL kernel archives for the requested `--arch` targets. The default bundle
+and the sizes above exclude RCCL. For `gfx1151`, adding RCCL gives a 161 MiB
+archive (603 MiB extracted), up from 140 MiB (574 MiB extracted).
+AMD's Ubuntu 24.04 ROCm 10.1.0-3 packages
+provide RCCL archives for six of the seven release targets, but not `gfx1150`.
+Requesting that target with `--with-rccl` fails rather than producing a
+bundle with missing kernels. RCCL is held to the same one-installation rule as
+the other ROCm libraries: when IREE opens its HIP device, mlxcel checks the
+libraries loaded at that point again, and a `librccl.so` from `/opt/rocm`
+beside a bundled HIP runtime (a bundle built without `--with-rccl` on
+`LD_LIBRARY_PATH`) fails the device open with the list of directories.
 
 ### Current status
 

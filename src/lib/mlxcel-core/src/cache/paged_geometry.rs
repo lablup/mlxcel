@@ -58,8 +58,8 @@ pub struct PagedLayerGeometry {
     /// RoPE, so the two stored tensors differ (issue #3664).
     pub shared_kv: bool,
     /// Whether the layer's KV lives in the server's paged block pool. A
-    /// sliding layer kept in a dense ring cache instead (Gemma 4 on CUDA by
-    /// default since #3676) still holds `window` tokens per sequence, which
+    /// sliding layer kept in a dense ring cache instead (Gemma 4 with
+    /// `MLXCEL_PAGED_SLIDING=0`) still holds `window` tokens per sequence, which
     /// the planner reserves outside the pool, but it gets no pool slab.
     pub pooled: bool,
 }

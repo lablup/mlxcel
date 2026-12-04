@@ -389,6 +389,9 @@ fn sanitize(weights: &mut WeightMap) {
             }
         }
     }
+    // Raw HF exports store the downsampler kernels channels-first; the MLX
+    // conversions already hold the MLX layout.
+    relayout_audio_convs(weights);
     // The speech modules stay bf16; `load_text_weights` can promote non-quantized
     // weights on some backends, so pin the four speech prefixes back to bf16 and leave the
     // quantized backbone (and the codec, loaded separately) unchanged.
@@ -399,6 +402,45 @@ fn sanitize(weights: &mut WeightMap) {
             || name.starts_with("codebook_embedding.")
         {
             *value = mlxcel_core::astype(value, mlxcel_core::dtype::BFLOAT16);
+        }
+    }
+}
+
+/// Raw HF exports store the downsampler kernels channels-first `(O, I, kh, kw)`;
+/// MLX convolutions take `(O, kh, kw, I)`. `lin_out` is a 1x1 convolution in
+/// those exports and becomes a two-dimensional `Linear`. The MLX conversions
+/// already hold the MLX layout, so the rule leaves them alone and is idempotent.
+fn relayout_audio_convs(weights: &mut WeightMap) {
+    let names: Vec<String> = weights
+        .keys()
+        .filter(|name| name.starts_with("audio_tower.downsample.") && name.ends_with(".weight"))
+        .cloned()
+        .collect();
+    for name in names {
+        let Some(value) = weights.get(&name) else {
+            continue;
+        };
+        let shape = mlxcel_core::array_shape(value);
+        if name.ends_with(".lin_out.weight") {
+            if shape.len() > 2
+                && let Some(value) = weights.remove(&name)
+            {
+                weights.insert(name, mlxcel_core::reshape(&value, &shape[..2]));
+            }
+            continue;
+        }
+        if shape.len() != 4 {
+            continue;
+        }
+        // Pointwise: OIHW is `(O, I, 1, 1)`, OHWI is `(O, 1, 1, I)`.
+        // Depthwise and 1-channel-input: OIHW has `I == 1` with `kh > 1`.
+        let channels_first = if shape[2] == 1 && shape[3] == 1 {
+            shape[1] != 1
+        } else {
+            shape[1] == 1 && shape[2] != 1
+        };
+        if channels_first && let Some(value) = weights.remove(&name) {
+            weights.insert(name, mlxcel_core::transpose_axes(&value, &[0, 2, 3, 1]));
         }
     }
 }
