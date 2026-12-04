@@ -58,6 +58,18 @@ const N_VOCAB_WITHOUT_LANGUAGES: i32 = 51765;
 /// Number of `<|t.tt|>` timestamp tokens, 0.00 to 30.00 in 0.02 s steps.
 const TIMESTAMP_TOKENS: usize = 1501;
 
+/// Largest `.tiktoken` rank file read. openai/whisper's `multilingual.tiktoken`
+/// and `gpt2.tiktoken` are about 0.8 MiB; anything twenty times that is not a
+/// Whisper vocabulary and is refused before it is read into memory.
+const MAX_TIKTOKEN_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Longest decoded token accepted from a rank file. The longest token in
+/// `gpt2.tiktoken` is 128 bytes and in `multilingual.tiktoken` 33. Merge
+/// recovery hashes every split of every token, so the cost is quadratic in the
+/// token length; this cap keeps a hostile file from turning one long line into
+/// minutes of hashing.
+const MAX_TIKTOKEN_TOKEN_BYTES: usize = 256;
+
 /// Whether a checkpoint with this `n_vocab` is multilingual, as the reference
 /// decides it.
 pub(crate) fn is_multilingual_vocab(n_vocab: i32) -> bool {
@@ -300,8 +312,23 @@ fn byte_level_alphabet() -> [char; 256] {
 /// `usize::MAX`) cannot size an allocation or overflow `rank + 1`; the table
 /// never holds more than `max_ranks` entries.
 fn parse_tiktoken_ranks(path: &Path, max_ranks: usize) -> Result<Vec<Vec<u8>>> {
-    let content = std::fs::read_to_string(path)
+    use std::io::Read;
+    let file = std::fs::File::open(path)
         .map_err(|e| anyhow!("Failed to read Whisper tokenizer {path:?}: {e}"))?;
+    // Read one byte past the cap so an oversized file is detected without
+    // trusting the metadata length (which a FIFO or a growing file lacks).
+    let mut raw = Vec::new();
+    file.take(MAX_TIKTOKEN_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| anyhow!("Failed to read Whisper tokenizer {path:?}: {e}"))?;
+    if raw.len() as u64 > MAX_TIKTOKEN_FILE_BYTES {
+        return Err(anyhow!(
+            "Whisper tokenizer {path:?} is larger than {MAX_TIKTOKEN_FILE_BYTES} bytes; \
+             an openai/whisper rank file is under 1 MiB"
+        ));
+    }
+    let content = String::from_utf8(raw)
+        .map_err(|e| anyhow!("Whisper tokenizer {path:?} is not UTF-8: {e}"))?;
     let mut by_rank: Vec<Option<Vec<u8>>> = Vec::new();
     let mut seen: HashMap<Vec<u8>, usize> = HashMap::new();
     for (line_no, line) in content.lines().enumerate() {
@@ -321,6 +348,12 @@ fn parse_tiktoken_ranks(path: &Path, max_ranks: usize) -> Result<Vec<Vec<u8>>> {
                 .decode(token)
                 .map_err(|e| bad(&format!("invalid base64 token: {e}")))?
         };
+        if bytes.len() > MAX_TIKTOKEN_TOKEN_BYTES {
+            return Err(bad(&format!(
+                "token is {} bytes; a Whisper BPE token is at most {MAX_TIKTOKEN_TOKEN_BYTES}",
+                bytes.len()
+            )));
+        }
         let rank: usize = rank
             .parse()
             .map_err(|e| bad(&format!("invalid rank {rank:?}: {e}")))?;
@@ -1050,6 +1083,38 @@ pub(super) mod tests {
         // A zero bound refuses every rank, including 0.
         let err = parse_tiktoken_ranks(&path, 0).unwrap_err().to_string();
         assert!(err.contains("rank 0 is out of range"), "{err}");
+    }
+
+    #[test]
+    fn tiktoken_rank_file_bounds_file_and_token_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = base64::engine::general_purpose::STANDARD;
+        let path = dir.path().join("tokens");
+        // The longest token accepted is MAX_TIKTOKEN_TOKEN_BYTES; one byte
+        // more is refused on its own line, before merge recovery sees it.
+        let longest = engine.encode(vec![b'-'; MAX_TIKTOKEN_TOKEN_BYTES]);
+        std::fs::write(&path, format!("{longest} 0\n")).unwrap();
+        assert_eq!(parse_tiktoken_ranks(&path, 8).unwrap()[0].len(), 256);
+        let too_long = engine.encode(vec![b'-'; MAX_TIKTOKEN_TOKEN_BYTES + 1]);
+        std::fs::write(&path, format!("{longest} 0\n{too_long} 1\n")).unwrap();
+        let err = parse_tiktoken_ranks(&path, 8).unwrap_err().to_string();
+        assert!(
+            err.contains("line 2") && err.contains("token is 257 bytes"),
+            "{err}"
+        );
+        // A file past the size cap is refused before it is parsed, even when
+        // every line would be valid.
+        let big = dir.path().join("big");
+        let line = format!("{} 0\n", engine.encode("a"));
+        let copies = (MAX_TIKTOKEN_FILE_BYTES as usize / line.len()) + 1;
+        std::fs::write(&big, line.repeat(copies)).unwrap();
+        let err = parse_tiktoken_ranks(&big, 8).unwrap_err().to_string();
+        assert!(err.contains("larger than"), "{err}");
+        // Invalid UTF-8 is an error, not a panic.
+        let bin = dir.path().join("bin");
+        std::fs::write(&bin, [0xFFu8, 0xFE, b' ', b'0', b'\n']).unwrap();
+        let err = parse_tiktoken_ranks(&bin, 8).unwrap_err().to_string();
+        assert!(err.contains("not UTF-8"), "{err}");
     }
 
     /// Append `line` to a full-size synthetic `multilingual.tiktoken` and
