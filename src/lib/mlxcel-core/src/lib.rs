@@ -1673,7 +1673,7 @@ mod ffi {
 
         /// SAM Objects tanh GELU with the upstream Power(x, 3) primitive.
         /// Used by: SAM 3D Objects, LLaDA-Image (QueryFormer and text
-        /// projection `nn.gelu_approx`).
+        /// projection `nn.gelu_approx`), IDOL (every transformer MLP).
         fn compiled_objects_gelu_tanh(x: &MlxArray) -> Result<UniquePtr<MlxArray>>;
 
         /// Objects-only bundled MoGe focal solver, eager initialization plus 30

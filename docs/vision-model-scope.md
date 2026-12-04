@@ -70,6 +70,7 @@ family below is now implemented through one of those native runtimes.
 | `sam3` | `sam3_video` or `sam3` | `lablup/mlxcel#2429` | Native `mlxcel predict` detector, instance masks and memory tracker with text or pixel-box prompts. |
 | `sam3_1` | `sam3.1_video` or `sam3.1` | `lablup/mlxcel#2430` | Same as `sam3`, plus Object Multiplex tracking of up to 16 objects per pass. The video checkpoint contains a `sam3.1` detector sub-config and shares most components with `sam3`. |
 | `sam3d_objects` | `sam3d_objects` | `lablup/mlxcel#2381` | Native image-and-mask object reconstruction to RGB OBJ or Gaussian PLY. |
+| `idol` | none; detected from the `LatentSeqMMFlowModel` denoiser, `decoder_gs` and `image_encoders` | `lablup/mlxcel#3232` | Native single-image object to 3D Gaussian splats (`gaussian.ply`), with BiRefNet background removal and the gated DINOv3-H+ and FLUX.2-dev VAE encoders. |
 | `sam3d_body` | `sam3d_body` with a `dinov3` vision sub-config | `lablup/mlxcel#2432` | Native human mesh, 3D keypoint, joint-coordinate, and camera prediction. |
 | `rf-detr` | `rf-detr` (alias `rfdetr`) | `lablup/mlxcel#2431` | Native `mlxcel detect` implementation with the released windowed DINOv2 backbone, C2f projector, deformable decoder, COCO boxes, and optional source-resolution segmentation masks through `--masks-dir`. |
 

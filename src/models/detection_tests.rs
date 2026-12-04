@@ -2767,6 +2767,34 @@ fn dense_checkpoint_redirects_generate_to_predict() {
 }
 
 #[test]
+fn idol_checkpoint_without_model_type_redirects_to_predict() {
+    // `speridlabs/idol` has no `model_type`; its network layout names it.
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"denoiser":{"name":"LatentSeqMMFlowModel","args":{}},"decoder_gs":{},"image_encoders":{}}"#,
+    )
+    .unwrap();
+    let error = super::detection::get_model_type(dir.path())
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "dense prediction checkpoint (idol): use `mlxcel predict`"
+    );
+    // Without the IDOL keys the missing `model_type` is still reported.
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"denoiser":{"name":"LatentSeqMMFlowModel"}}"#,
+    )
+    .unwrap();
+    let error = super::detection::get_model_type(dir.path())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("model_type not found"), "{error}");
+}
+
+#[test]
 fn indic_ocr_ocr_stage_routes_to_the_qwen35_vlm_loader() {
     let directory = tempfile::TempDir::new().unwrap();
     std::fs::write(
