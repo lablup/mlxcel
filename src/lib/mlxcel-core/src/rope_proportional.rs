@@ -29,8 +29,8 @@
 //! Used by: Gemma4, Lfm3
 
 use crate::{
-    MlxArray, UniquePtr, array_shape, compiled_proportional_rope, concatenate, copy,
-    fast_rope_with_freqs, from_slice_f32, slice,
+    MlxArray, UniquePtr, array_shape, compiled_proportional_rope, concatenate, contiguous, copy,
+    fast_rope_offsets_with_freqs, fast_rope_with_freqs, from_slice_f32, slice,
 };
 
 /// Compute the frequency table for proportional RoPE.
@@ -207,7 +207,10 @@ pub fn apply_proportional_rope(
 /// layers that use the proportional-frequency variant. A uniform-offset
 /// batch collapses back to the scalar compiled proportional path; mixed
 /// offsets slice the leading batch dimension, apply scalar proportional RoPE
-/// per row, and concatenate the rows again.
+/// per row, and concatenate the rows again. Where
+/// [`crate::memory::batched_decode_launches`] holds (CUDA by default) a
+/// full-head input instead takes one array-offset `fast::rope` call for the
+/// whole batch, uniform or not (issue #3665).
 ///
 /// Used by: Gemma 4 native batched decode and the MTP assistant batched
 /// drafter when rows have different logical offsets and therefore need
@@ -231,8 +234,33 @@ pub fn apply_proportional_rope_batched(
     if batch == 0 {
         return copy(x);
     }
-    if batch == 1 {
+    // A decode-graph step (issue #3668) takes the array-offset launch for a
+    // single row too: the scalar route makes the offset a host constant.
+    if batch == 1 && !crate::step_graph::structure_active() {
         return apply_proportional_rope(x, head_dim, partial_rotary_factor, offsets[0], freqs);
+    }
+
+    if crate::memory::batched_decode_launches()
+        && let Some(freqs) = freqs
+        && let Some(&last_dim) = shape.last()
+        && last_dim == head_dim
+    {
+        let rope_angles = ((partial_rotary_factor as f64) * (head_dim as f64) / 2.0).floor() as i32;
+        if rope_angles <= 0 {
+            return copy(x);
+        }
+        // One array-offset launch for the batch (issue #3665), the call the
+        // compiled full-head path makes per row: `fast::rope` over the whole
+        // head with the `inf`-tailed table, base unset, scale 1.
+        let offsets = crate::rope_offsets_array(offsets);
+        return fast_rope_offsets_with_freqs(
+            &contiguous(x, false),
+            head_dim,
+            false,
+            1.0,
+            &offsets,
+            freqs,
+        );
     }
 
     let first_offset = offsets[0];

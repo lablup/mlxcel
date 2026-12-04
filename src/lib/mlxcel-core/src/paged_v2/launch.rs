@@ -38,6 +38,7 @@ use crate::cache::paged_csr::PagedCsrView;
 use crate::ffi;
 use crate::ffi::MlxArray;
 use crate::paged_v2::plan::{PagedDecodeGeometry, PagedDecodePlan, device_target_ctas};
+use crate::step_inputs;
 
 /// Everything a v2 launch needs except the plan.
 ///
@@ -60,6 +61,10 @@ pub struct V2Context<'a> {
 
 impl<'a> V2Context<'a> {
     /// Materialize the CSR view as MLX arrays.
+    ///
+    /// Inside a decode step with persistent step-input buffers (CUDA, issue
+    /// #3667) the four arrays are views of that buffer, the page indices at
+    /// its variable-length end; everywhere else they are host-built arrays.
     pub fn build(
         q: &'a MlxArray,
         k_pool: &'a MlxArray,
@@ -70,14 +75,28 @@ impl<'a> V2Context<'a> {
     ) -> Result<Self, String> {
         view.validate()?;
         let batch = view.batch() as i32;
+        // A decode-graph step (issue #3668) stages the page table at its
+        // tier's size, so the array's shape and the offset of everything
+        // staged after it do not move with the page counts. The kernel
+        // addresses pages through `indptr`, so the padding is never read.
+        let indices = if crate::step_graph::structure_active() {
+            let max_pages = view.page_counts().into_iter().max().unwrap_or(0);
+            let len = view.batch() * crate::paged_v2::tier_pages(max_pages);
+            let mut padded = Vec::with_capacity(len);
+            padded.extend_from_slice(&view.indices);
+            padded.resize(len.max(view.indices.len()), 0);
+            step_inputs::stage_i32_tail(&padded, &[padded.len() as i32])
+        } else {
+            step_inputs::stage_i32_tail(&view.indices, &[view.indices.len() as i32])
+        };
         Ok(Self {
             q,
             k_pool,
             v_pool,
-            indices: ffi::from_slice_i32(&view.indices, &[view.indices.len() as i32]),
-            indptr: ffi::from_slice_i32(&view.indptr, &[batch + 1]),
-            last_page_len: ffi::from_slice_i32(&view.last_page_len, &[batch]),
-            first_page_offset: ffi::from_slice_i32(&view.first_page_offset, &[batch]),
+            indices,
+            indptr: step_inputs::stage_i32(&view.indptr, &[batch + 1]),
+            last_page_len: step_inputs::stage_i32(&view.last_page_len, &[batch]),
+            first_page_offset: step_inputs::stage_i32(&view.first_page_offset, &[batch]),
             scale,
             geometry,
         })
@@ -114,8 +133,10 @@ impl<'a> V2Context<'a> {
         plan.validate()?;
         let n = i32::try_from(plan.num_chunks)
             .map_err(|_| format!("paged decode v2: {} chunks overflows i32", plan.num_chunks))?;
-        let request_indices = ffi::from_slice_i32(&plan.request_indices, &[n]);
-        let kv_tile_indices = ffi::from_slice_i32(&plan.kv_tile_indices, &[n]);
+        // The chunk count moves with the page counts, so both go to the
+        // buffer's variable-length end (issue #3667).
+        let request_indices = step_inputs::stage_i32_tail(&plan.request_indices, &[n]);
+        let kv_tile_indices = step_inputs::stage_i32_tail(&plan.kv_tile_indices, &[n]);
         let params = ffi::from_slice_i32(&[plan.pages_per_chunk], &[1]);
 
         let mut partial_v = UniquePtr::null();
@@ -146,7 +167,7 @@ impl<'a> V2Context<'a> {
             return Ok((partial_v, lse));
         }
 
-        let o_indptr = ffi::from_slice_i32(&plan.o_indptr, &[batch + 1]);
+        let o_indptr = step_inputs::stage_i32(&plan.o_indptr, &[batch + 1]);
         let mut merged_v = UniquePtr::null();
         let mut merged_lse = UniquePtr::null();
         ffi::paged_attention_merge_states(

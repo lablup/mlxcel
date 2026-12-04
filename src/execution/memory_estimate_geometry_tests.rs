@@ -1,0 +1,293 @@
+// Copyright 2025-2026 Lablup Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Per-layer paged KV geometry sizing (issue #3664).
+
+use super::*;
+use mlxcel_core::cache::PagedLayerGeometry;
+
+struct EnvRestore {
+    key: &'static str,
+    previous: Option<String>,
+}
+
+impl EnvRestore {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var(key).ok();
+        // SAFETY: callers hold crate::test_support::env_lock() while this
+        // guard is alive, serializing process-global environment mutation.
+        unsafe { std::env::set_var(key, value) };
+        Self { key, previous }
+    }
+
+    fn unset(key: &'static str) -> Self {
+        let previous = std::env::var(key).ok();
+        // SAFETY: as for `set`.
+        unsafe { std::env::remove_var(key) };
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        // SAFETY: the creating test holds crate::test_support::env_lock()
+        // until after this guard is dropped.
+        unsafe {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+const BLOCK: usize = 32;
+const BATCH: u64 = 32;
+const CTX: u64 = 8192;
+
+/// Gemma 4 31B: 60 layers, every sixth one full attention (4 KV heads x 512),
+/// the rest sliding (window 1024, 16 KV heads x 256).
+fn gemma4_31b(paged_sliding: bool) -> Vec<PagedLayerGeometry> {
+    (0..60)
+        .map(|i| {
+            if i % 6 == 5 {
+                PagedLayerGeometry::full(4, 512)
+            } else {
+                let layer = PagedLayerGeometry::sliding(1024, 16, 256);
+                if paged_sliding {
+                    layer
+                } else {
+                    layer.outside_pool()
+                }
+            }
+        })
+        .collect()
+}
+
+fn write_llama_config(dir: &Path) {
+    let cfg = serde_json::json!({
+        "hidden_size": 4096,
+        "num_hidden_layers": 32,
+        "vocab_size": 32000,
+        "intermediate_size": 11008,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+    });
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_string(&cfg).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn gemma4_31b_slabs_follow_each_layer_kind() {
+    let geometry = gemma4_31b(true);
+    let slabs = planned_layer_slab_blocks(&geometry, BLOCK, BATCH, CTX, 0);
+    for (layer, rows) in geometry.iter().zip(&slabs) {
+        match layer.kind {
+            PagedLayerKind::Sliding { .. } => assert_eq!(*rows, (32 + 2) * 32),
+            PagedLayerKind::Full => assert_eq!(*rows, 256 * 32),
+            PagedLayerKind::NoStorage => unreachable!(),
+        }
+    }
+    // Hand calculation: 50 sliding layers x 32 sequences x (1024 + 64) tokens
+    // x 16 KiB per token-layer, plus 10 full layers x 32 x 8192 tokens x
+    // 8 KiB (K and V both stored: 4 heads x 512 x 2 bytes x 2). About 28.5 GB
+    // + 21.5 GB, against the ~257 GB a uniform full-attention slab asked for.
+    let hand = 50.0 * 32.0 * 1088.0 * 16384.0 + 10.0 * 32.0 * 8192.0 * 8192.0;
+    let got = paged_slab_bytes(&geometry, &slabs, BLOCK, false) as f64;
+    assert!((got - hand).abs() / hand < 0.01, "{got} vs {hand}");
+    assert!(got < 60.0e9, "{got}");
+    assert_eq!(
+        describe_layer_slabs(Some(&geometry), &slabs),
+        "50 sliding layers x 1088 blocks, 10 full layers x 8192 blocks"
+    );
+}
+
+#[test]
+fn ring_sliding_layers_are_reserved_outside_the_pool() {
+    // `MLXCEL_PAGED_SLIDING=0`: sliding layers live in dense ring caches.
+    let geometry = gemma4_31b(false);
+    let slabs = planned_layer_slab_blocks(&geometry, BLOCK, BATCH, CTX, 0);
+    let pool = paged_slab_bytes(&geometry, &slabs, BLOCK, false);
+    assert_eq!(pool, 10 * 32 * 8192 * 8192);
+    assert_eq!(
+        dense_layer_kv_bytes(&geometry, BATCH, CTX, false),
+        50 * 32 * 1024 * 16384
+    );
+    // The per-block cost is that of the pooled (full) layers only.
+    let tmp = tempfile::tempdir().unwrap();
+    assert_eq!(
+        paged_block_bytes_with_geometry(tmp.path(), 60, BLOCK, false, Some(&geometry)),
+        Some(32 * 8192)
+    );
+    assert_eq!(
+        describe_layer_slabs(Some(&geometry), &slabs),
+        "10 full layers x 8192 blocks, 50 dense (outside the pool) layers"
+    );
+}
+
+#[test]
+fn gemma4_per_block_cost_counts_the_sliding_layers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geometry = gemma4_31b(true);
+    // (50 x 16 KiB + 10 x 8 KiB) per token over 60 layers, x 32 tokens.
+    let expected = (50 * 16384 + 10 * 8192) * 32 / 60;
+    assert_eq!(
+        paged_block_bytes_with_geometry(tmp.path(), 60, BLOCK, false, Some(&geometry)),
+        Some(expected)
+    );
+    // An explicit budget divides by that cost.
+    let budget = resolve_paged_block_budget_with_geometry(
+        tmp.path(),
+        60,
+        BLOCK,
+        BATCH,
+        false,
+        PagedBudgetDirective::Bytes(expected * 1000),
+        Some(&geometry),
+    );
+    assert_eq!(budget, Some(1000));
+}
+
+#[test]
+fn prompt_cache_rows_are_added_to_every_pooled_layer() {
+    let geometry = gemma4_31b(true);
+    let row: u64 = (50 * 16384 + 10 * 8192) * 32;
+    let retained = prompt_cache_retained_rows(&geometry, BLOCK, false, 10 * row + 5);
+    assert_eq!(retained, 10);
+    let slabs = planned_layer_slab_blocks(&geometry, BLOCK, BATCH, CTX, retained);
+    assert_eq!(slabs[0], 1088 + 10);
+    assert_eq!(slabs[5], 8192 + 10);
+}
+
+#[test]
+fn slabs_are_scaled_down_to_the_block_budget() {
+    let _env = crate::test_support::env_lock::env_lock();
+    let _unset = EnvRestore::unset(PAGED_SLAB_BLOCKS_ENV);
+    let tmp = tempfile::tempdir().unwrap();
+    let geometry = gemma4_31b(true);
+    let per_block =
+        paged_block_bytes_with_geometry(tmp.path(), 60, BLOCK, false, Some(&geometry)).unwrap();
+    let want = paged_slab_bytes(
+        &geometry,
+        &planned_layer_slab_blocks(&geometry, BLOCK, BATCH, CTX, 0),
+        BLOCK,
+        false,
+    );
+    let half_budget = usize::try_from(want / 2 / per_block).unwrap();
+    let slabs = resolve_paged_layer_slab_blocks(
+        tmp.path(),
+        60,
+        BLOCK,
+        BATCH,
+        CTX,
+        false,
+        Some(half_budget),
+        Some(&geometry),
+        0,
+    )
+    .unwrap();
+    let got = paged_slab_bytes(&geometry, &slabs, BLOCK, false);
+    assert!(got <= want / 2 + per_block, "{got} > {}", want / 2);
+    assert!(slabs[5] < 8192 && slabs[0] < 1088);
+}
+
+/// A model without geometry (`None`) keeps the pre-#3664 block budget and
+/// slab size, pinned on the Llama-shaped fixture the older tests use.
+#[test]
+fn no_geometry_keeps_the_uniform_budget_and_slab() {
+    let _env = crate::test_support::env_lock::env_lock();
+    let _unset = EnvRestore::unset(PAGED_SLAB_BLOCKS_ENV);
+    let tmp = tempfile::tempdir().unwrap();
+    write_llama_config(tmp.path());
+    assert_eq!(
+        paged_block_bytes_with_geometry(tmp.path(), 32, 32, false, None),
+        Some(131_072)
+    );
+    let workspace = paged_v2_workspace_reserve_bytes(tmp.path(), 32, 1);
+    assert_eq!(
+        resolve_paged_block_budget_with_geometry(
+            tmp.path(),
+            32,
+            32,
+            1,
+            false,
+            PagedBudgetDirective::Bytes((131_072 * 100u64).saturating_add(workspace)),
+            None,
+        ),
+        Some(100)
+    );
+    assert_eq!(
+        resolve_paged_layer_slab_blocks(tmp.path(), 32, 32, 4, 8192, false, None, None, 0),
+        Some(vec![8192 / 32 * 4; 32])
+    );
+    // A benchmark override still applies uniformly even with geometry.
+    let _set = EnvRestore::set(PAGED_SLAB_BLOCKS_ENV, "64");
+    assert_eq!(
+        resolve_paged_layer_slab_blocks(
+            tmp.path(),
+            60,
+            32,
+            32,
+            8192,
+            false,
+            None,
+            Some(&gemma4_31b(true)),
+            0
+        ),
+        Some(vec![64; 60])
+    );
+}
+
+/// An FP8 E4M3 pool (issue #3666) stores one byte per element: at the same
+/// byte budget it holds twice the blocks, and the slabs and retained prompt
+/// cache rows of the pooled layers cost half. The layers kept outside the
+/// pool (dense rings) are planned at f16 whatever the pool stores.
+#[test]
+fn fp8_pool_doubles_the_block_budget_at_the_same_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let geometry = gemma4_31b(true);
+    let f16 =
+        paged_block_bytes_with_geometry(tmp.path(), 60, BLOCK, false, Some(&geometry)).unwrap();
+    let fp8 =
+        paged_block_bytes_with_geometry(tmp.path(), 60, BLOCK, true, Some(&geometry)).unwrap();
+    // The per-block mean over 60 layers truncates, so allow one byte.
+    assert!(f16.abs_diff(fp8 * 2) <= 1, "{fp8} x 2 vs {f16}");
+    let budget = |one_byte| {
+        resolve_paged_block_budget_with_geometry(
+            tmp.path(),
+            60,
+            BLOCK,
+            BATCH,
+            one_byte,
+            PagedBudgetDirective::Bytes(f16 * 1000),
+            Some(&geometry),
+        )
+    };
+    assert_eq!(budget(false), Some(1000));
+    assert_eq!(budget(true), Some(2000));
+
+    let slabs = planned_layer_slab_blocks(&geometry, BLOCK, BATCH, CTX, 0);
+    assert_eq!(
+        paged_slab_bytes(&geometry, &slabs, BLOCK, true) * 2,
+        paged_slab_bytes(&geometry, &slabs, BLOCK, false)
+    );
+    let row: u64 = (50 * 16384 + 10 * 8192) * 32;
+    assert_eq!(
+        prompt_cache_retained_rows(&geometry, BLOCK, true, 10 * row),
+        20
+    );
+}

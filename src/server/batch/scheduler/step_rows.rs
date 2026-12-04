@@ -35,6 +35,44 @@ use super::*;
 use crate::server::batch::finish::{ContextBound, SequenceFinishHooks};
 use crate::server::batch::sequence::{FirstTokenOrigin, stamp_first_token};
 
+/// The decode batch sizes a step is padded to (issue #3667): 1, 2, 4, 8, 16,
+/// 24, 32, then every 16 above that.
+const DECODE_BUCKETS: [usize; 7] = [1, 2, 4, 8, 16, 24, 32];
+/// Bucket spacing above the last entry of [`DECODE_BUCKETS`].
+const DECODE_BUCKET_STEP: usize = 16;
+
+/// The padded row count of a decode step that runs `rows` real rows on a
+/// scheduler that decodes at most `max_batch` at once: the smallest bucket
+/// (1, 2, 4, 8, 16, 24, 32, then steps of 16) that holds `rows`, capped at
+/// `max_batch`, which is therefore always the largest bucket.
+///
+/// A step padded to its bucket gives every intermediate one of a handful of
+/// shapes, so the allocator's size-keyed cache hits after warmup, and the
+/// same list is what the whole-step graph capture (#3668) keys its graphs
+/// on: this function is the single source of both.
+///
+/// Panics when `rows` exceeds `max_batch`: the scheduler never decodes more
+/// rows than its batch limit, so a larger step is a bookkeeping bug.
+///
+/// Used by: `BatchScheduler::decode_padding_for` (#3667), whole-step graph
+/// capture (#3668)
+pub(crate) fn decode_bucket_for(rows: usize, max_batch: usize) -> usize {
+    let max_batch = max_batch.max(1);
+    assert!(
+        rows <= max_batch,
+        "decode step of {rows} rows exceeds the largest bucket {max_batch}"
+    );
+    if rows == 0 {
+        return 0;
+    }
+    DECODE_BUCKETS
+        .iter()
+        .copied()
+        .find(|&bucket| bucket >= rows)
+        .unwrap_or_else(|| rows.div_ceil(DECODE_BUCKET_STEP) * DECODE_BUCKET_STEP)
+        .min(max_batch)
+}
+
 /// [`StepRowHooks`] over the disjoint `SequenceInfo` fields a step touches
 /// besides what the [`StepRow`] itself borrows.
 pub(crate) struct SequenceStepHooks<'s> {
@@ -133,6 +171,7 @@ pub(crate) fn step_row<'s>(
         stop_matcher,
         bounds,
         response_tx,
+        routed,
         prompt_tokens,
         vlm_embeddings,
         thinking,
@@ -149,6 +188,7 @@ pub(crate) fn step_row<'s>(
             stop_matcher,
             bounds,
             response_tx,
+            routed: routed.as_ref(),
             tokenizer,
             logprobs: None,
             prompt_len: prompt_tokens.len(),
@@ -248,3 +288,7 @@ impl BatchScheduler {
         true
     }
 }
+
+#[cfg(test)]
+#[path = "step_rows_bucket_tests.rs"]
+mod bucket_tests;

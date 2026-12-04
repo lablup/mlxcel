@@ -202,10 +202,14 @@ fn lfm2_vl_without_d1_auto_map_is_refused() {
     let mut other = published_config();
     other["auto_map"] = json!({"AutoModel": "modeling_lfm2_vl.Lfm2VlModel"});
     assert!(detect_decision_kind(&other).is_err());
-    // A D1Model auto_map on another backbone is not this scorer's either.
+    // A D1Model auto_map on a backbone no scorer owns is refused.
     let mut other_backbone = published_config();
-    other_backbone["model_type"] = json!("lfm3_vl");
+    other_backbone["model_type"] = json!("qwen3_vl");
     assert!(detect_decision_kind(&other_backbone).is_err());
+    // Since #3218, `lfm3_vl` with a D1Model marker belongs to the LFM3 scorer.
+    let mut lfm3 = published_config();
+    lfm3["model_type"] = json!("lfm3_vl");
+    assert_eq!(detect_decision_kind(&lfm3).unwrap(), DecisionKind::D1Lfm3Vl);
 }
 
 #[test]

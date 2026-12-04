@@ -29,7 +29,7 @@ opt-in seams, diagnostics harnesses, or test scaffolding.
 | Feature | Default | Effect |
 |---------|---------|--------|
 | `surgery` | **on** | Axis A weight-load surgery. Exposes `--surgery <config.yaml>` and `MLXCEL_SURGERY` for `scale` / `add` / `prune` / `replace` / `interpolate` weight-space edits at load time, and pulls in the `mlxcel-surgery` crate. When no surgery config is supplied the load path is byte-for-byte identical to a build without the feature. |
-| `webui` | **on** | Bundled offline browser shell for the administrative WebUI (issue #1836). Embeds the committed `src/webui/assets/` bundle through `rust-embed` and `mime_guess`, so the binaries serve it with no Node step; see [WebUI bundling](webui/bundling.md). `--no-default-features` drops the assets and the embedding dependencies. |
+| `webui` | **on** | Bundled offline browser shell for the administrative WebUI (issue #1836). Embeds the `src/webui/assets/` bundle that `make webui` generates (a placeholder page when it was not built; release binaries always carry the real bundle) through `rust-embed` and `mime_guess`, so the binaries serve it with no Node step at run time; see [WebUI bundling](webui/bundling.md). `--no-default-features` drops the assets and the embedding dependencies. |
 | `metal` | off | Apple Silicon Metal GPU backend (delegates to `mlxcel-core/metal`). Standard on macOS. |
 | `accelerate` | off | Apple Accelerate CPU BLAS backend (delegates to `mlxcel-core/accelerate`). Standard on macOS. |
 | `cuda` | off | NVIDIA CUDA GPU backend (delegates to `mlxcel-core/cuda`). Required on NVIDIA hosts; a plain build is CPU-only (see the footgun note below). |
@@ -1482,10 +1482,20 @@ assertions against a bundled binary when `MLXCEL_ROCM_SMOKE_BIN` names it; it
 then skips the build and leaves `LD_LIBRARY_PATH` as the caller set it. The
 release workflow publishes binaries only, not the bundle.
 
-The bundle covers the `rocm` build. A build with the IREE HIP backend
-(`IREE_ROCM_HOME`, `xla-iree`) finds `libamdhip64.so` in the bundle too, but
-IREE also opens `librccl.so`, which the bundle does not ship, so such a process
-takes RCCL and its dependencies from `/opt/rocm` when it exists.
+For a build with the IREE HIP backend (`IREE_ROCM_HOME`, `xla-iree`), pass
+`--with-rccl` to the packager. IREE opens `librccl.so` by name; this option
+adds RCCL, AMD SMI (including its private netlink libraries), rocm-core and
+RCCL kernel archives for the requested `--arch` targets. The default bundle
+and the sizes above exclude RCCL. For `gfx1151`, adding RCCL gives a 161 MiB
+archive (603 MiB extracted), up from 140 MiB (574 MiB extracted).
+AMD's Ubuntu 24.04 ROCm 10.1.0-3 packages
+provide RCCL archives for six of the seven release targets, but not `gfx1150`.
+Requesting that target with `--with-rccl` fails rather than producing a
+bundle with missing kernels. RCCL is held to the same one-installation rule as
+the other ROCm libraries: when IREE opens its HIP device, mlxcel checks the
+libraries loaded at that point again, and a `librccl.so` from `/opt/rocm`
+beside a bundled HIP runtime (a bundle built without `--with-rccl` on
+`LD_LIBRARY_PATH`) fails the device open with the list of directories.
 
 ### Current status
 

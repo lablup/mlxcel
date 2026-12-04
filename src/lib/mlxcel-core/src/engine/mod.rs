@@ -43,16 +43,19 @@ use crate::generate::LanguageModel;
 use crate::sampling::{FusedSampleParams, TokenBiasMap, batched_fused_sample_tokens};
 use crate::{MlxArray, UniquePtr};
 
+pub mod decode_graphs;
 mod direct;
 mod direct_decode;
 mod direct_decode_rows;
 mod lookahead;
+mod padding;
 mod prefill;
 pub mod rows;
 mod speculative;
 mod speculative_plain;
 mod verify_round;
 
+pub use decode_graphs::{DecodeGraphStats, DecodeGraphs, GraphSubmit, StepTokens};
 pub use direct::{BareHooks, DirectEngine, DirectEngineError, DirectRequest, DirectRun};
 pub use lookahead::{FORCE_SYNC_ENV, force_sync_requested, lookahead_feedback_input};
 pub use prefill::{PrefillOutcome, PrefillStep, piece_input, trim_padded_prefill};
@@ -148,6 +151,9 @@ pub struct StepOutput {
 pub struct Engine<M: LanguageModel> {
     model: M,
     pool: CachePool,
+    /// Captured decode graphs (issue #3668): `None` unless the scheduler
+    /// enabled them, which it does on CUDA only.
+    decode_graphs: Option<DecodeGraphs>,
 }
 
 impl<M: LanguageModel> fmt::Debug for Engine<M> {
@@ -162,7 +168,11 @@ impl<M: LanguageModel> Engine<M> {
     /// Build an engine over `model` and the pool that will hold its
     /// sequences.
     pub fn new(model: M, pool: CachePool) -> Self {
-        Self { model, pool }
+        Self {
+            model,
+            pool,
+            decode_graphs: None,
+        }
     }
 
     /// Build an engine with a fresh pool of `max_sequences` dense entries.
@@ -281,6 +291,21 @@ impl<M: LanguageModel> Engine<M> {
         batch: &StepBatch<'_>,
         rows: &mut [StepRow<'_, H>],
     ) -> Result<StepOutput, EngineError> {
+        self.step_padded(batch, rows, &[])
+    }
+
+    /// [`Engine::step`] with the forward padded by `pad_ids` (issue #3667):
+    /// the pad rows run through the model after the batch's rows and their
+    /// logits are dropped, so `rows`, the sampling and every offset are the
+    /// unpadded step's. See [`padding`] for what a pad row is.
+    ///
+    /// Used by: `BatchScheduler::run_engine_step`
+    pub fn step_padded<H: StepRowHooks>(
+        &mut self,
+        batch: &StepBatch<'_>,
+        rows: &mut [StepRow<'_, H>],
+        pad_ids: &[SequenceId],
+    ) -> Result<StepOutput, EngineError> {
         // Checked before the forward: a mismatch would append KV to rows the
         // sampler never finishes or advances.
         if rows.len() != batch.seq_ids.len() {
@@ -290,8 +315,63 @@ impl<M: LanguageModel> Engine<M> {
                 batch.seq_ids.len()
             )));
         }
-        let logits = self.forward(batch)?;
+        if let Some(params) = self.graph_step_params(batch.seq_ids, rows, pad_ids) {
+            return self.graph_step(batch, rows, pad_ids, &params);
+        }
+        let logits = self.forward_padded(batch, pad_ids)?;
         let outcomes = sample_and_finish(&logits, rows);
+        self.advance_continuing(&outcomes);
+        Ok(StepOutput { rows: outcomes })
+    }
+
+    /// [`Engine::step_padded`] for a decode-graph step (issue #3668): the
+    /// forward is built in its replayable structure, the fused draw runs
+    /// over every row of the bucket, pad rows included, so one graph serves
+    /// the bucket whatever the live row count, and
+    /// [`DecodeGraphs::run`] evaluates the step, captures it, or launches a
+    /// captured graph. The pad rows' tokens are dropped on the host.
+    fn graph_step<H: StepRowHooks>(
+        &mut self,
+        batch: &StepBatch<'_>,
+        rows: &mut [StepRow<'_, H>],
+        pad_ids: &[SequenceId],
+        params: &FusedSampleParams,
+    ) -> Result<StepOutput, EngineError> {
+        let scope = crate::step_graph::StructureScope::enter();
+        // One upload extent at offsets that follow the call sequence alone.
+        crate::step_inputs::pin_active_layout();
+        let logits = self.forward_padded_all(batch, pad_ids)?;
+        decode_graphs::note_params(params);
+        // Token bias is staged data: one map per row of the bucket, empty
+        // for the pad rows.
+        let unbiased = TokenBiasMap::default();
+        let mut biases = row_biases(rows);
+        biases.resize(rows.len() + pad_ids.len(), &unbiased);
+        let tokens = batched_fused_sample_tokens(&logits, params, &biases);
+        drop(biases);
+        let bucket = rows.len() + pad_ids.len();
+        let notes = scope.notes();
+        let host = match self.decode_graphs.as_mut() {
+            Some(graphs) => graphs.run(&tokens, bucket, notes),
+            None => Err("decode graphs are not enabled".to_string()),
+        };
+        drop(scope);
+        let outcomes = match host {
+            Ok(host) if host.len() >= rows.len() => rows
+                .iter_mut()
+                .zip(host)
+                .map(|(row, token)| rows::finish_row(row, token, token, None, false))
+                .collect(),
+            Ok(host) => fail_batch(
+                rows,
+                &format!(
+                    "fused draw returned {} tokens for {} rows",
+                    host.len(),
+                    rows.len()
+                ),
+            ),
+            Err(err) => fail_batch(rows, &err),
+        };
         self.advance_continuing(&outcomes);
         Ok(StepOutput { rows: outcomes })
     }
@@ -315,7 +395,25 @@ impl<M: LanguageModel> Engine<M> {
         params: &FusedSampleParams,
         biases: &[&TokenBiasMap],
     ) -> Result<UniquePtr<MlxArray>, EngineError> {
-        let logits = self.speculative_forward(batch)?;
+        self.submit_padded(batch, params, biases, &[])
+    }
+
+    /// [`Engine::submit`] with the forward padded by `pad_ids` (issue
+    /// #3667). The draw runs over the batch's rows only, so the returned
+    /// tokens are `[B]` as without padding.
+    ///
+    /// Used by: `BatchScheduler::prime_lookahead_with_input`
+    pub fn submit_padded(
+        &mut self,
+        batch: &StepBatch<'_>,
+        params: &FusedSampleParams,
+        biases: &[&TokenBiasMap],
+        pad_ids: &[SequenceId],
+    ) -> Result<UniquePtr<MlxArray>, EngineError> {
+        let logits = {
+            let _speculative = DecodeLookaheadAppendScope::enter();
+            self.forward_padded(batch, pad_ids)?
+        };
         // Graph construction spends a thread-local RNG key before scheduling.
         // Retain it for a failed fused submit without adding another async_eval.
         // The snapshot never leaves this synchronous call or its owning thread.
@@ -472,7 +570,10 @@ impl<M: LanguageModel> Engine<M> {
     fn forward_rows(&mut self, batch: &StepBatch<'_>) -> Result<UniquePtr<MlxArray>, EngineError> {
         match batch.seq_ids {
             [] => Err(EngineError::Batch("empty step batch".to_string())),
-            [id] => {
+            // A decode-graph step (issue #3668) runs a single row through
+            // the batched entry: its RoPE offset and write slot are then
+            // staged arrays, not host values a captured graph would freeze.
+            [id] if !crate::step_graph::structure_active() => {
                 if let Some(result) =
                     self.forward_layer_state_row(*id, LayerStateForward::tokens(batch.input))
                 {

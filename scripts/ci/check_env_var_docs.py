@@ -135,6 +135,13 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_MLX_COMMIT",
         "MLXCEL_ROCM_ARCHITECTURES",
     )),
+    ("build-internal: set by the root build script (build_support/"
+     "webui_bundle.rs) through cargo:rustc-env to the WebUI asset tree it "
+     "selected and read with env!; MLXCEL_REQUIRE_WEBUI_BUNDLE is the "
+     "documented input (#3683)", (
+        "MLXCEL_WEBUI_ASSETS_DIR",
+        "MLXCEL_WEBUI_REAL_BUNDLE",
+    )),
     ("build-internal: a CMake option the mlxcel-core build script sets from "
      "the Cargo profile (config.define), which compiles the PTX disk cache's "
      "test-only hook into jit_module.cpp; not an environment variable", (
@@ -412,10 +419,15 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     )),
     ("test-only: checkpoint, image or device input of an opt-in real-model "
      "test in a *_tests.rs or tests.rs module", (
+        "MLXCEL_BUDGET_TEST_MODEL",
         "MLXCEL_FLOOR_MODEL",
         "MLXCEL_GEMMA3_MODEL",
         "MLXCEL_LLAMA3_MODEL",
         "MLXCEL_QWEN3_MODEL",
+        "MLXCEL_DECODE_GRAPHS_MODEL",
+        "MLXCEL_DECODE_GRAPHS_FP8",
+        "MLXCEL_STEP_INPUTS_MODEL",
+        "MLXCEL_STEP_INPUTS_FP8",
         "MLXCEL_TEST_GRANITE_DOCLING_TOKENIZER",
         "MLXCEL_TEST_GRANITE_VISION_DIR",
         "MLXCEL_TEST_INDIC_LAYOUT_DIR",

@@ -162,6 +162,8 @@ pub struct ServerStartupConfig {
     /// after SIGTERM or SIGINT before they are aborted; `0` aborts at once.
     pub shutdown_timeout: u64,
     pub decode_timeout: u64,
+    /// Scheduler stall threshold in seconds (zero disables).
+    pub stall_timeout: u64,
     /// b10621 `--sleep-idle-seconds` (#1440); negative disables.
     pub sleep_idle_seconds: i64,
     /// `--api-prefix`, already validated by
@@ -312,6 +314,9 @@ pub struct ServerStartupConfig {
     /// #1011: `--prefill-grant-interval`. `None` keeps the env override /
     /// shipped default; `Some(0)` disables the fairness grant.
     pub prefill_grant_interval: Option<usize>,
+    /// #3670: `--max-num-batched-tokens`, the per-step token budget (`None`
+    /// keeps the tick alternation).
+    pub max_num_batched_tokens: Option<usize>,
     /// Preemption policy string from CLI (parsed into enum at build_server_config).
     pub preemption_policy: String,
     /// Force the legacy sequential worker, bypassing the batch scheduler.
@@ -626,6 +631,11 @@ pub struct ServerStartupConfig {
     /// #2088). `None` keeps [`crate::server::DEFAULT_KV_ADMISSION_WATERMARK`].
     pub kv_admission_watermark: Option<f64>,
 
+    /// CUDA startup memory plan utilization (`--gpu-memory-utilization`,
+    /// issue #3664). `None` keeps
+    /// [`crate::server::memory_plan::DEFAULT_GPU_MEMORY_UTILIZATION`].
+    pub gpu_memory_utilization: Option<f64>,
+
     /// maximum number of responses kept in the
     /// [`crate::server::responses_store::ResponsesStore`]. `0` disables
     /// response persistence entirely, in which case `GET /v1/responses/:id`
@@ -736,6 +746,7 @@ impl Default for ServerStartupConfig {
             http_timeout: crate::server::transport::DEFAULT_HTTP_TIMEOUT_SECS,
             shutdown_timeout: crate::server::transport::DEFAULT_SHUTDOWN_TIMEOUT_SECS,
             decode_timeout: crate::server::transport::DEFAULT_DECODE_TIMEOUT_SECS,
+            stall_timeout: 0,
             sleep_idle_seconds: -1,
             api_prefix: String::new(),
             sse_ping_interval: Some(std::time::Duration::from_secs(
@@ -787,6 +798,7 @@ impl Default for ServerStartupConfig {
             cors_policy: crate::server::CorsPolicy::default(),
             // #1011: unset -> scheduler resolves the env override / default.
             prefill_grant_interval: None,
+            max_num_batched_tokens: None,
             preemption_policy: "longest-first".to_string(),
             no_batch: false,
             // Serving-throughput default: batched prefill up to 4 requests (#628).
@@ -910,6 +922,7 @@ impl Default for ServerStartupConfig {
             // `--kv-cache-budget none`.
             kv_cache_budget: Some(crate::memory_estimate::PagedBudgetDirective::Auto),
             kv_admission_watermark: None,
+            gpu_memory_utilization: None,
             responses_store_max_entries: 1024,
             responses_store_max_bytes: super::responses_store::DEFAULT_RESPONSES_STORE_MAX_BYTES,
             responses_store_ttl_secs: 3600,
@@ -1979,6 +1992,7 @@ pub(super) fn build_server_config(
         reasoning_budget_message: startup.reasoning_budget_message.clone(),
         api_keys,
         decode_timeout_seconds: startup.decode_timeout,
+        stall_timeout_seconds: startup.stall_timeout,
         sleep_idle_seconds: startup.sleep_idle_seconds,
         api_prefix: startup.api_prefix.clone(),
         sse_ping_interval: startup.sse_ping_interval,
@@ -2074,6 +2088,7 @@ pub(super) fn build_server_config(
         // #1011: pass the explicit --prefill-grant-interval through untouched
         // (the scheduler resolves env / shipped default when this is None).
         prefill_grant_interval: startup.prefill_grant_interval,
+        max_num_batched_tokens: startup.max_num_batched_tokens,
         enable_preemption: startup.enable_preemption,
         preemption_policy: parse_preemption_policy(&startup.preemption_policy),
         no_batch: startup.no_batch,
@@ -3811,6 +3826,8 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
     // default action or, as a container's PID 1, ignoring the signal.
     let _ = crate::server::shutdown::install();
     log_startup_notices(&startup);
+    // The model worker reads it when it plans CUDA memory (#3664).
+    crate::server::memory_plan::install_gpu_memory_utilization(startup.gpu_memory_utilization);
 
     // `--image-model` with no `-m` (#2825): no chat checkpoint exists, so
     // `model_path` is empty. Every consumer of it below is either skipped or

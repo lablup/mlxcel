@@ -302,6 +302,9 @@ jobs:
               - 'scripts/ci/mlx_pinned_commit.sh'
               - 'build.rs'
               - 'src/lib/mlxcel-core/build.rs'
+              # rocm_runtime_dir_test.sh checks that the IREE shim reruns the
+              # mixed-runtime guard (#3599).
+              - 'src/lib/mlxcel-xla/csrc/xla_local_task.c'
             # The OpenAPI contract, its generated DTO, the requirement map and
             # the fixtures. The checker reads docs/webui/** and
             # tests/fixtures/webui/** and nothing else, so a frontend component
@@ -321,22 +324,28 @@ jobs:
             # generated OpenAPI DTO, so `docs/webui/**` belongs here as well as
             # under `webui_contract`. It reads no Cargo manifest and no server
             # source, so neither is on this list: the pnpm job below cannot be
-            # moved by them.
+            # moved by them. The generated bundle is not committed (#3683);
+            # `--verify` also checks the committed placeholder's manifest.
             webui_bundle:
               - 'webui/**'
-              - 'src/webui/assets/**'
+              - 'src/webui/placeholder/**'
               - 'docs/webui/**'
               - 'tests/fixtures/webui/**'
               - 'scripts/webui/**'
               - 'scripts/ci/*webui*'
-            # The installed artifact: the checked-in bundle the binary embeds,
-            # the verifier scripts that drive it, and what the binary is built
-            # from. Frontend sources are not here: a `webui/**` change must
-            # rebuild `src/webui/assets/**` (webui-bundle fails otherwise), and
-            # the rebuilt assets are what this job serves. `docs/webui/**` is
-            # likewise reached only through the rebuilt assets.
+            # The installed artifact: the bundle the binary embeds, the
+            # verifier scripts that drive it, and what the binary is built from.
+            # The job builds the bundle from source (#3683), so the frontend
+            # sources and the two `docs/webui/` files `build_bundle.py` digests
+            # are inputs, as are the placeholder and the build script that
+            # selects between the two trees.
             webui_installed:
-              - 'src/webui/assets/**'
+              - 'webui/**'
+              - 'docs/webui/api.yaml'
+              - 'docs/webui/generated/**'
+              - 'src/webui/placeholder/**'
+              - 'build.rs'
+              - 'build_support/**'
               - 'scripts/webui/**'
               - 'src/server/**'
               - 'src/cli/**'
@@ -648,6 +657,10 @@ jobs:
         run: python3 scripts/ci/check_native_env_writes.py
       - name: Check the native env guard rejects a direct write
         run: python3 -m unittest tests/test_check_native_env_writes.py -v
+      # A Makefile variable named like a cargo or rustc environment variable is
+      # exported over the caller's value into every recipe (#3682).
+      - name: Check RUSTFLAGS and RUSTDOCFLAGS pass through make unchanged
+        run: bash scripts/ci/makefile_env_passthrough_test.sh
 
   kernel-port-dispatch:
     name: kernel port dispatch
@@ -985,7 +998,10 @@ jobs:
           path: |
             webui/test-results/**/*.png
           if-no-files-found: warn
-      - name: Verify generated WebUI bundle
+      # Two clean builds must be byte-identical and within budget, and the
+      # committed placeholder's manifest must be current. Nothing is compared
+      # with a checked-in bundle: none is committed (#3683).
+      - name: Verify WebUI bundle determinism and budgets
         run: python3 scripts/webui/build_bundle.py --verify
 
   webui-contract:
@@ -1051,6 +1067,9 @@ jobs:
       # reuse, so it opts out. Cleaning and retrying on a link failure was rejected: it hides the
       # cause and pays a full rebuild. Other GB10 target directories keep the profile default.
       CARGO_INCREMENTAL: "0"
+      # This job verifies the real WebUI, so a build that would fall back to the
+      # placeholder page fails instead (#3683).
+      MLXCEL_REQUIRE_WEBUI_BUNDLE: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -1060,6 +1079,16 @@ jobs:
           CARGO_TARGET="$HOME/.cargo-target/mlxcel-webui-installed-ci"
           mkdir -p "$CARGO_TARGET"
           echo "CARGO_TARGET_DIR=$CARGO_TARGET" >> $GITHUB_ENV
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26.5.1'
+      - name: Install pnpm
+        run: npm install --global pnpm@12.23.0
+      - name: Install WebUI dependencies
+        run: pnpm --dir webui install --frozen-lockfile
+      # The bundle is not committed (#3683): build it before Cargo embeds it.
+      - name: Build the WebUI bundle
+        run: python3 scripts/webui/build_bundle.py
       - name: Build installed server and CLI artifacts once
         run: cargo build --profile test-fast --features cuda,webui --bin mlxcel-server --bin mlxcel
       - name: Preserve WebUI-enabled installed artifacts before feature-off build
@@ -1073,13 +1102,6 @@ jobs:
         run: |
           cp "$CARGO_TARGET_DIR/test-fast/mlxcel-server" "$RUNNER_TEMP/mlxcel-webui-installed/mlxcel-server-feature-off"
           cp "$CARGO_TARGET_DIR/test-fast/mlxcel" "$RUNNER_TEMP/mlxcel-webui-installed/mlxcel-feature-off"
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '26.5.1'
-      - name: Install pnpm for real-router browser harness
-        run: npm install --global pnpm@12.23.0
-      - name: Install WebUI dependencies for real-router browser harness
-        run: pnpm --dir webui install --frozen-lockfile
       - name: Install Chromium runtime for real-router browser harness
         run: pnpm --dir webui exec playwright install chromium
       - name: Probe Chromium runtime for real-router browser harness
@@ -1238,10 +1260,15 @@ jobs:
       # moved the score by more than the 2 percent budget), and then fails closed, naming each
       # process, if any GPU compute process remains. The step timeout covers both 600-second lock
       # waits and the 600-second quiet wait on top of the 45 minutes the gate itself was given.
+      # A host that stays CPU-busy (mean runnable tasks above 5, unchanged) for the whole quiet wait
+      # with no GPU conflict makes the precheck exit 75 (#2822): the step then writes SKIPPED (not
+      # measured) to the job summary and a warning annotation, sets busy=true, and the evidence
+      # validation and score upload are skipped. Every other precheck failure still fails the step.
       # The precheck also refuses, as an infrastructure failure (#2940), when $RUNNER_TEMP has less
       # than 5 GB free, and a verifier failure whose log shows ENOSPC/EDQUOT/EIO is reported as
       # `activity gate infrastructure failure` instead of a performance verification failure.
-      - name: Run Activity performance gate with the hidden acceptance deferred
+      - name: Precheck the Activity host and measure when quiet
+        id: activity_gate
         timeout-minutes: 75
         env:
           MLXCEL_REQUIRE_MODELS: '1'
@@ -1255,14 +1282,20 @@ jobs:
           set -euo pipefail
           : > "$WEBUI_ACTIVITY_GATE_STARTED"
           echo "Activity gate body started at $(date -u +%FT%TZ), $(( $(date +%s) - WEBUI_ACTIVITY_WAIT_START ))s after the host GPU lock wait began"
+          precheck_rc=0
           python3 scripts/webui/activity_gate_host.py precheck \
             --installed-dir "$RUNNER_TEMP/mlxcel-webui-installed" \
             --run-root "$RUNNER_TEMP" \
             --host-state "$RUNNER_TEMP/webui-activity-host-state.json" \
             --min-free-gb 5 \
-            --quiet-timeout 600
+            --quiet-timeout 600 --max-runnable 5 || precheck_rc=$?
+          if [ "$precheck_rc" -eq 75 ]; then
+            echo 'Activity performance gate: **SKIPPED (not measured)**: the mean runnable-task count stayed above 5 for 600 seconds; this is not a pass. See the host-state diagnostics artifact.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'busy=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$precheck_rc" -ne 0 ]; then exit "$precheck_rc"; fi
           full_evidence="$RUNNER_TEMP/webui-activity-performance-full.json"
-          summary_evidence="$RUNNER_TEMP/webui-activity-performance-summary.json"
           python3 scripts/webui/verify_activity_performance.py \
             --server-bin "$RUNNER_TEMP/mlxcel-webui-installed/mlxcel-server-webui" \
             --model "$RUNNER_TEMP/mlxcel-webui-activity-fixtures/qwen3-0.6b-4bit" \
@@ -1279,10 +1312,6 @@ jobs:
             --pid-file "$RUNNER_TEMP/webui-activity-gate.pid" \
             --host-state "$RUNNER_TEMP/webui-activity-host-state.json" \
             --perf-mode visible-only-headed
-          python3 scripts/webui/summarize_activity_evidence.py \
-            --input "$full_evidence" \
-            --output "$summary_evidence" \
-            --expect-hidden-native not-run
           GATE
           (
             # This flock serializes cooperating CI steps only; gpu-lock below covers development sessions on the host, and the precheck at the top of the gate body fails closed on any other GPU compute work.
@@ -1302,6 +1331,13 @@ jobs:
             echo "gpu-lock is not installed on this runner; running the Activity gate without the host GPU lock"
             bash "$gate_script"
           ) 9>"$HOME/.cache/mlxcel/ci-locks/webui-activity-gpu.lock"
+      - name: Validate Activity performance gate evidence (hidden acceptance deferred)
+        if: steps.activity_gate.outputs.busy != 'true'
+        run: |
+          python3 scripts/webui/summarize_activity_evidence.py \
+            --input "$RUNNER_TEMP/webui-activity-performance-full.json" \
+            --output "$RUNNER_TEMP/webui-activity-performance-summary.json" \
+            --expect-hidden-native not-run
       # The verifier's server, display, node and browser start their own sessions, so neither a
       # step timeout, a cancellation nor a killed verifier reaches them, and a survivor holds GPU
       # memory into the next job (#1949). Reap by the pid file the verifier writes and by this
@@ -1330,7 +1366,7 @@ jobs:
           path: ${{ runner.temp }}/webui-reverse-proxy-evidence.json
           if-no-files-found: warn
       - name: Upload Activity performance summary evidence
-        if: always()
+        if: always() && steps.activity_gate.outputs.busy != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: webui-activity-performance-${{ runner.os }}
@@ -1524,6 +1560,9 @@ jobs:
 
       - name: Compile the diagnostics XLA feature set
         run: cargo check --no-default-features --features xla-diagnostics --all-targets
+
+      - name: Check the job's RUSTFLAGS reaches make recipes
+        run: make verify-makefile-env
 
       - name: Lint the standalone XLA backend
         run: make verify-clippy-xla

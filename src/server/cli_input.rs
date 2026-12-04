@@ -89,6 +89,8 @@ pub struct ServerStartupInput {
     pub timeout: u64,
     pub timeout_was_set: bool,
     pub decode_timeout: u64,
+    /// Scheduler stall threshold in seconds (zero disables).
+    pub stall_timeout: u64,
     pub decode_timeout_was_set: bool,
     /// `--shutdown-timeout` / `MLXCEL_SHUTDOWN_TIMEOUT` (#3483): the HTTP
     /// drain bound after SIGTERM or SIGINT, in seconds.
@@ -185,6 +187,10 @@ pub struct ServerStartupInput {
     /// prefill yields before the scheduler grants it one. `None` = env override
     /// / shipped default; `Some(0)` = grant disabled (pre-#1011 starvation).
     pub prefill_grant_interval: Option<usize>,
+    /// #3670: `--max-num-batched-tokens`, the per-step token budget. `None`
+    /// keeps the tick alternation; validated in
+    /// [`resolve_max_num_batched_tokens`].
+    pub max_num_batched_tokens: Option<usize>,
     /// llama-server alias for `--prefill-chunk-size` (`--batch-size` / `-b`).
     ///
     /// When set, maps to `prefill_chunk_size`. If both are present and differ,
@@ -592,6 +598,10 @@ pub struct ServerStartupInput {
     /// budget kept free at admission while rows decode. `None` = the default.
     pub kv_admission_watermark: Option<f64>,
 
+    /// `--gpu-memory-utilization` (issue #3664): share of device memory the
+    /// CUDA server startup plan sizes against. `None` = the default.
+    pub gpu_memory_utilization: Option<f64>,
+
     /// `--enable-vlm-prefix-cache` (#124 step c). Default off. Enables
     /// experimental VLM prompt-prefix cache sharing for multi-turn same-image
     /// conversations; forwarded verbatim to the scheduler.
@@ -897,6 +907,47 @@ impl ServerStartupInput {
             .resolve_kv_unified(self.parallel_auto, self.max_batch_size.is_some());
         let resolution =
             resolve_prefill_chunk_size(self.prefill_chunk_size, self.batch_size, self.ubatch_size);
+        // #3670: refuse a budget that can never be right, and say that the
+        // grant interval stops applying once a budget is set.
+        let max_num_batched_tokens = resolve_max_num_batched_tokens(
+            self.max_num_batched_tokens,
+            self.ctx_size,
+            max_batch_size.unwrap_or(self.n_parallel).max(1),
+        )
+        .map_err(|e| anyhow::anyhow!("--max-num-batched-tokens: {e}"))?;
+        if max_num_batched_tokens.is_some()
+            && (self.prefill_grant_interval.is_some()
+                || std::env::var_os(crate::server::batch::PREFILL_GRANT_INTERVAL_ENV).is_some())
+        {
+            startup_notices.push(StartupNotice::warn(
+                "warning: --prefill-grant-interval (or MLXCEL_PREFILL_GRANT_INTERVAL) is ignored \
+                 while --max-num-batched-tokens is set: every budgeted step advances the parked \
+                 prefill, so there is no grant to space out"
+                    .to_string(),
+            ));
+        }
+        if let Some(n) = max_num_batched_tokens {
+            let parallel = max_batch_size.unwrap_or(self.n_parallel).max(1);
+            if n < parallel {
+                startup_notices.push(StartupNotice::warn(format!(
+                    "warning: --max-num-batched-tokens {n} is below --parallel {parallel}: a step \
+                     with more decoding rows than the budget runs decode only and admits nothing \
+                     until rows finish"
+                )));
+            }
+            if std::env::var("MLXCEL_MIXED_STEP").is_ok_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            }) {
+                startup_notices.push(StartupNotice::warn(
+                    "warning: MLXCEL_MIXED_STEP is ignored while --max-num-batched-tokens is set: \
+                     every budgeted step already mixes decode and prefill"
+                        .to_string(),
+                ));
+            }
+        }
         let prefill_chunk_policy =
             mlxcel_core::prefill_plan::PrefillChunkPolicy::resolve(resolution.explicit);
         // resolve the server-wide thinking budget once, up-front.
@@ -966,6 +1017,31 @@ impl ServerStartupInput {
             self.kv_cache_mode_legacy.as_deref(),
         )
         .map_err(|e| anyhow::anyhow!("KV cache mode error: {e}"))?;
+        // FP8 E4M3 paged pool storage (issue #3666): an explicit `fp8` needs
+        // CUDA sm_89+, and with no KV flag a checkpoint that declares an FP8
+        // KV cache (`kv_cache_quant_algo: FP8`) selects it on such a device.
+        // Resolved here, after the environment defaults, so the device probe
+        // never runs before MLX's startup configuration.
+        let kv_flags_given = self.cache_type_k.is_some()
+            || self.cache_type_v.is_some()
+            || self.kv_cache_mode_legacy.is_some()
+            || self.kv_bits != 0;
+        let checkpoint_fp8 =
+            !kv_flags_given && crate::cli::kv_fp8::checkpoint_declares_fp8_kv(&self.model_path);
+        let (kv_cache_mode, fp8_line) = if kv_cache_mode == mlxcel_core::cache::KVCacheMode::Fp8E4m3
+            || checkpoint_fp8
+        {
+            crate::cli::kv_fp8::resolve_server_fp8_kv(
+                kv_cache_mode,
+                kv_flags_given,
+                checkpoint_fp8,
+                crate::cli::kv_fp8::fp8_kv_support(mlxcel_core::hardware::cuda_compute_capability()),
+            )
+            .map_err(|e| anyhow::anyhow!("KV cache mode error: {e}"))?
+        } else {
+            (kv_cache_mode, None)
+        };
+        startup_notices.extend(fp8_line.map(StartupNotice::info));
         startup_notices.extend(
             crate::cli::turbo_args::kv_cache_mode_precedence_notice(
                 self.cache_type_k.as_deref(),
@@ -987,6 +1063,14 @@ impl ServerStartupInput {
             self.kv_skip_last_layer,
         )
         .map_err(|e| anyhow::anyhow!("batch KV cache quant error: {e}"))?;
+        // #3666: `--kv-bits` builds its own int8/Turbo cache layout, which the
+        // fp8 pool cannot back, so the two would leave the plan halved over an
+        // unquantized-to-fp8 layout. Refuse the combination outright.
+        crate::cli::kv_fp8::reject_fp8_with_batch_kv_quant(
+            kv_cache_mode,
+            batch_kv_quant.is_enabled(),
+        )
+        .map_err(|e| anyhow::anyhow!("KV cache mode error: {e}"))?;
 
         // issue #1350: substitute the KV cache mode this model family can
         // really run. Done here, at the single fallible startup boundary, so
@@ -1179,6 +1263,7 @@ impl ServerStartupInput {
             http_timeout: self.timeout,
             shutdown_timeout: self.shutdown_timeout,
             decode_timeout: self.decode_timeout,
+            stall_timeout: self.stall_timeout,
             sleep_idle_seconds: self.sleep_idle_seconds,
             api_prefix,
             webui_enabled: self.webui_enabled,
@@ -1218,6 +1303,7 @@ impl ServerStartupInput {
             prefill_chunk_size: prefill_chunk_policy.alone,
             prefill_chunk_size_contended: prefill_chunk_policy.contended,
             prefill_grant_interval: self.prefill_grant_interval,
+            max_num_batched_tokens,
             batch_size_conflict: resolution.batch_size_conflict,
             ubatch_size_provided: resolution.ubatch_size_provided,
             enable_preemption: self.enable_preemption,
@@ -1356,6 +1442,7 @@ impl ServerStartupInput {
             // to a block count on the worker thread).
             kv_cache_budget: self.kv_cache_budget,
             kv_admission_watermark: self.kv_admission_watermark,
+            gpu_memory_utilization: self.gpu_memory_utilization,
             // forward the experimental VLM prefix-cache toggle (#124 step c).
             enable_vlm_prefix_cache: self.enable_vlm_prefix_cache,
             // forward the resolved CORS policy: the b10621 flags, or the
@@ -1384,6 +1471,32 @@ impl ServerStartupInput {
             rope_override,
         })
     }
+}
+
+/// Validate `--max-num-batched-tokens` (issue #3670).
+///
+/// `0` is refused (a step that may forward no token never makes progress),
+/// and so is a budget above `ctx_size * parallel`, which no step can ever use.
+/// `ctx_size == 0` means the model's own context length, which is not known
+/// here, so only the zero check applies then.
+pub fn resolve_max_num_batched_tokens(
+    raw: Option<usize>,
+    ctx_size: usize,
+    parallel: usize,
+) -> Result<Option<usize>, String> {
+    let Some(budget) = raw else {
+        return Ok(None);
+    };
+    if budget == 0 {
+        return Err("must be at least 1 (unset it to keep the tick alternation)".to_string());
+    }
+    let ceiling = ctx_size.saturating_mul(parallel.max(1));
+    if ctx_size > 0 && budget > ceiling {
+        return Err(format!(
+            "{budget} exceeds --ctx-size ({ctx_size}) times --parallel ({parallel}) = {ceiling} tokens"
+        ));
+    }
+    Ok(Some(budget))
 }
 
 /// Resolve b10621's `--parallel` value domain (#1472).

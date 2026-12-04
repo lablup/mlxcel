@@ -107,6 +107,10 @@ mod ffi {
         /// does not publish it.
         fn gpu_total_memory(index: i32) -> usize;
 
+        /// Live free device memory of GPU `index` in bytes, or 0 when the
+        /// backend does not publish it (issue #3664).
+        fn gpu_free_memory(index: i32) -> usize;
+
         /// Create a new stream pinned to GPU `index` (0-based, unvalidated).
         fn new_stream_on_gpu_index(index: i32) -> UniquePtr<MlxStream>;
 
@@ -552,6 +556,11 @@ mod ffi {
         // Type conversion.
         /// Convert array to specified dtype
         fn astype(a: &MlxArray, dtype: i32) -> UniquePtr<MlxArray>;
+        /// Float array to FP8 E4M3 bytes (`uint8`, saturating at +-448;
+        /// issue #3666).
+        fn to_fp8(a: &MlxArray) -> UniquePtr<MlxArray>;
+        /// FP8 E4M3 bytes (`uint8`) to the float `dtype` (issue #3666).
+        fn from_fp8(a: &MlxArray, dtype: i32) -> UniquePtr<MlxArray>;
 
         // Copy.
         /// Copy array
@@ -1594,6 +1603,27 @@ mod ffi {
             freqs: &MlxArray,
         ) -> UniquePtr<MlxArray>;
 
+        /// RoPE with one offset per batch row: MLX's array-offset
+        /// `fast::rope`, `offsets` an int32 `[B]` array (issue #3665).
+        fn fast_rope_offsets(
+            x: &MlxArray,
+            dims: i32,
+            traditional: bool,
+            base: f32,
+            scale: f32,
+            offsets: &MlxArray,
+        ) -> UniquePtr<MlxArray>;
+
+        /// [`fast_rope_offsets`] against a frequency table (no base).
+        fn fast_rope_offsets_with_freqs(
+            x: &MlxArray,
+            dims: i32,
+            traditional: bool,
+            scale: f32,
+            offsets: &MlxArray,
+            freqs: &MlxArray,
+        ) -> UniquePtr<MlxArray>;
+
         /// Compiled ProportionalRoPE: mirrors mlx-lm's full-head RoPE call
         /// with an `inf` frequency tail inside one `mx::core::compile`
         /// graph. Only valid when `rotated_dims > 0` and the input's last
@@ -2038,6 +2068,145 @@ mod ffi {
         /// build without the CUDA backend or with no CUDA device.
         fn cuda_graph_commit_stats(out: &mut [u64]) -> bool;
 
+        /// Fill `out` with the CUDA allocator's unified (host-visible) buffer
+        /// counters (lablup/mlxcel#3667): requests for a unified buffer above
+        /// the scalar pool's block size, device buffers moved to unified
+        /// memory for a host read, and the driver allocations behind both.
+        /// Returns false, leaving `out` untouched, on a build without the
+        /// CUDA backend or with no CUDA device.
+        fn cuda_unified_alloc_stats(out: &mut [u64]) -> bool;
+
+        /// Persistent decode step-input buffers (lablup/mlxcel#3667): one
+        /// device buffer with a fixed address plus two pinned staging slots.
+        /// See `mlxcelverse/kernels/step_inputs.h` for the contract and
+        /// [`crate::step_inputs`] for the safe wrapper.
+        type MlxStepInputs;
+
+        /// Whether this build has the CUDA port and the GPU is the default
+        /// device.
+        fn step_inputs_available() -> bool;
+
+        /// Allocate the buffers; throws with the CUDA error string.
+        fn step_inputs_create(capacity_bytes: usize) -> Result<UniquePtr<MlxStepInputs>>;
+
+        /// Start a step in the other staging slot, waiting for the copy last
+        /// issued from it.
+        fn step_inputs_begin_step(s: &MlxStepInputs) -> Result<()>;
+
+        /// Stage int32 `values` as an array of `shape`: a lazy view of the
+        /// device buffer whose evaluation uploads the step's staged bytes.
+        /// `tail` stages from the end of the buffer. Null when it does not
+        /// fit.
+        /// `reserve_elems`, when larger than `values`, is the space kept for
+        /// the array, so the offsets of what is staged after it do not move
+        /// with its length (lablup/mlxcel#3668).
+        fn step_inputs_stage_i32(
+            s: &MlxStepInputs,
+            values: &[i32],
+            shape: &[i32],
+            tail: bool,
+            reserve_elems: usize,
+        ) -> Result<UniquePtr<MlxArray>>;
+
+        /// [`step_inputs_stage_i32`] whose bytes are copied on the device
+        /// from the leading elements of `src` (lablup/mlxcel#3669). Null
+        /// when nothing was staged.
+        fn step_inputs_stage_i32_from_device(
+            s: &MlxStepInputs,
+            src: &MlxArray,
+            shape: &[i32],
+        ) -> Result<UniquePtr<MlxArray>>;
+
+        /// [`step_inputs_stage_i32`] for float32 values, head region.
+        fn step_inputs_stage_f32(
+            s: &MlxStepInputs,
+            values: &[f32],
+            shape: &[i32],
+        ) -> Result<UniquePtr<MlxArray>>;
+
+        /// Fill `out` with steps, uploads, upload copies, upload bytes,
+        /// staged arrays, rejected arrays, slot waits, unevaluated views.
+        fn step_inputs_stats(s: &MlxStepInputs, out: &mut [u64]);
+
+        /// Device address of the buffer.
+        fn step_inputs_device_address(s: &MlxStepInputs) -> usize;
+
+        /// Size of the buffer in bytes.
+        fn step_inputs_capacity(s: &MlxStepInputs) -> usize;
+
+        /// Upload the step's staged bytes now (lablup/mlxcel#3668); the
+        /// upload node then evaluates without another copy.
+        fn step_inputs_flush(s: &MlxStepInputs) -> Result<()>;
+
+        /// Mark the step's staged views as consumed by a replayed graph.
+        fn step_inputs_mark_consumed(s: &MlxStepInputs);
+
+        /// Hash of the step's staging layout so far.
+        fn step_inputs_layout_hash(s: &MlxStepInputs) -> u64;
+
+        /// Place this step's tail requests in the head region, so offsets
+        /// depend on the call sequence alone.
+        fn step_inputs_pin_layout(s: &MlxStepInputs);
+
+        /// A decode step captured as one CUDA graph, and the walk of a
+        /// step's lazy graph (lablup/mlxcel#3668). See
+        /// `mlxcelverse/kernels/step_graph.h` for the contract and
+        /// [`crate::step_graph`] for the safe wrapper.
+        type MlxStepGraph;
+        type MlxStepWalk;
+
+        /// Whether this build can capture a step: CUDA with the GPU as the
+        /// default device.
+        fn step_graph_available() -> bool;
+
+        /// Walk the lazy graph under `output` and hash it.
+        fn step_graph_walk(output: &MlxArray) -> Result<UniquePtr<MlxStepWalk>>;
+        /// The walk as text, one line per leaf and node (a diagnostic).
+        fn step_graph_describe(output: &MlxArray) -> Result<String>;
+        fn step_graph_walk_signature(walk: &MlxStepWalk) -> u64;
+        fn step_graph_walk_arrays(walk: &MlxStepWalk) -> usize;
+        /// Overwrite a walk's signature (a test of the checks behind it).
+        fn step_graph_walk_set_signature(walk: &MlxStepWalk, signature: u64);
+
+        /// Evaluate `output` as one captured graph, not yet launched. Takes
+        /// the walk's arrays; throws when the step cannot be captured.
+        fn step_graph_capture(
+            output: &MlxArray,
+            walk: &MlxStepWalk,
+        ) -> Result<UniquePtr<MlxStepGraph>>;
+
+        /// Empty when every primitive of the walked step has the captured
+        /// step's parameters, else the name of the first that differs.
+        fn step_graph_mismatch(graph: &MlxStepGraph, walk: &MlxStepWalk) -> Result<String>;
+
+        /// Launch the captured graph behind anything already encoded.
+        fn step_graph_launch(graph: &MlxStepGraph) -> Result<()>;
+
+        /// Copy the output of the last launch into `out` and wait for it.
+        fn step_graph_read(graph: &MlxStepGraph, out: &mut [u8]) -> Result<()>;
+
+        /// An asynchronous readback of a launched graph (lablup/mlxcel#3669).
+        type MlxStepGraphRead;
+
+        /// Launch the captured graph and queue a copy of its output into a
+        /// pinned slot behind it, without waiting.
+        fn step_graph_launch_async(graph: &MlxStepGraph) -> Result<UniquePtr<MlxStepGraphRead>>;
+
+        /// Wait for that copy and move the leading `out.len()` bytes into
+        /// `out`. Throws when a later launch reused the slot.
+        fn step_graph_read_wait(read: &MlxStepGraphRead, out: &mut [u8]) -> Result<()>;
+
+        /// Give the walked step's lazy arrays the captured step's buffers.
+        fn step_graph_adopt(graph: &MlxStepGraph, walk: &MlxStepWalk) -> Result<()>;
+
+        /// signature, CUDA graph nodes, lazy arrays, held bytes, output
+        /// address, output bytes.
+        fn step_graph_info(graph: &MlxStepGraph, out: &mut [u64]);
+
+        /// Device address of an evaluated array's data, read without moving
+        /// the buffer; 0 without data or without CUDA.
+        fn step_graph_array_address(array: &MlxArray) -> usize;
+
         /// What the CUDA encoder counts toward a graph's byte budget for an
         /// input of `data_size` elements of which a kernel reads `rows_read`
         /// of its `rows` leading rows (lablup/mlxcel#3387): the encoder's own
@@ -2069,6 +2238,20 @@ mod ffi {
             dst: &MlxArray,
             rows: &MlxArray,
             start: &[i32],
+        ) -> UniquePtr<MlxArray>;
+
+        /// Whether the in-place indexed KV row write has a port here: a
+        /// CUDA build with the GPU as the default device (issue #3665).
+        fn inplace_scatter_rows_available() -> bool;
+
+        /// `dst` with row `pairs[j, 0]` of `src` written at row `pairs[j, 1]`
+        /// for every `j`, sharing `dst`'s buffer (issue #3665). Rows are the
+        /// leading axis of each; `pairs` is int32 `[n, 2]`. Sound only for
+        /// rows no other reader depends on, as for `inplace_slice_write`.
+        fn inplace_scatter_rows(
+            dst: &MlxArray,
+            src: &MlxArray,
+            pairs: &MlxArray,
         ) -> UniquePtr<MlxArray>;
 
         fn sdpa_supports_fast_path(
@@ -4323,12 +4506,25 @@ fn use_bool_causal_mask_path() -> bool {
     })
 }
 
+/// The int32 `[B]` offsets array MLX's array-offset `fast::rope` takes.
+///
+/// Inside a decode step with persistent step-input buffers (CUDA, issue
+/// #3667) this is a view of that buffer; everywhere else it is a host-built
+/// array, as before.
+pub fn rope_offsets_array(offsets: &[i32]) -> UniquePtr<MlxArray> {
+    step_inputs::stage_i32(offsets, &[offsets.len() as i32])
+}
+
 /// Apply RoPE to a batched tensor using independent per-sequence offsets.
 ///
 /// Slices the batch dimension and applies MLX's scalar-offset `fast_rope`
 /// kernel to each `[1, n_heads, T, D]` slice independently, then
 /// concatenates the results back together.  For `batch == 1` the slice /
-/// concat overhead is skipped via an early return.
+/// concat overhead is skipped via an early return.  Where
+/// [`crate::memory::batched_decode_launches`] holds (CUDA by default) the
+/// batch instead takes one array-offset `fast::rope` call on a row-contiguous
+/// copy of `x` (issue #3665); CUDA's rope kernel indexes every axis by its
+/// own stride, so the confusion described below is Metal's alone.
 ///
 /// **Why there is no uniform-batch fast path**: when every offset in
 /// `offsets` is the same value one might expect to call `fast_rope(x, ...,
@@ -4347,7 +4543,8 @@ fn use_bool_causal_mask_path() -> bool {
 ///
 /// Used by: Llama3 batched decode (unscaled `rope_scaling` only; a scaled table
 /// goes through [`fast_rope_batched_with_freqs`]), Qwen3 batched decode, Gemma3
-/// batched decode, Llama4 batched decode
+/// batched decode, Llama4 batched decode, Gemma 4 batched decode (sliding
+/// layers, `Attention::rotate_batched_decode`)
 pub fn fast_rope_batched(
     x: &MlxArray,
     dims: i32,
@@ -4369,8 +4566,25 @@ pub fn fast_rope_batched(
     if batch == 0 {
         return ffi::copy(x);
     }
-    if batch == 1 {
+    // A decode-graph step (issue #3668) takes the array-offset launch for a
+    // single row too: the scalar route hands the offset over as a host
+    // constant, which a captured graph would freeze.
+    if batch == 1 && !step_graph::structure_active() {
         return ffi::fast_rope(x, dims, traditional, base, scale, offsets[0]);
+    }
+    if crate::memory::batched_decode_launches() {
+        // One launch for the batch (issue #3665). `x` is made row-contiguous
+        // first so its batch stride differs from its sequence stride, the
+        // layout the per-row path below exists to avoid on Metal.
+        let offsets = rope_offsets_array(offsets);
+        return ffi::fast_rope_offsets(
+            &ffi::contiguous(x, false),
+            dims,
+            traditional,
+            base,
+            scale,
+            &offsets,
+        );
     }
 
     // NOTE: The uniform-batch fast path (calling fast_rope on the full
@@ -4422,7 +4636,8 @@ pub fn fast_rope_batched(
 
 /// [`fast_rope_batched`] against a precomputed frequency table.
 ///
-/// Same per-row slicing structure and the same reason for it: MLX's
+/// Same per-row slicing structure, the same reason for it and the same
+/// one-call CUDA form (issue #3665): MLX's
 /// `fast::rope` kernel confuses the batch stride for the sequence stride on the
 /// `[B, n_heads, 1, D]` tensors the decode path hands it, so every row is
 /// rotated on its own with `B == 1`. Read [`fast_rope_batched`]'s comment for
@@ -4459,8 +4674,20 @@ pub fn fast_rope_batched_with_freqs(
     if batch == 0 {
         return ffi::copy(x);
     }
-    if batch == 1 {
+    if batch == 1 && !step_graph::structure_active() {
         return ffi::fast_rope_with_freqs(x, dims, traditional, scale, offsets[0], freqs);
+    }
+    if crate::memory::batched_decode_launches() {
+        // One launch for the batch, as in [`fast_rope_batched`] (issue #3665).
+        let offsets = rope_offsets_array(offsets);
+        return ffi::fast_rope_offsets_with_freqs(
+            &ffi::contiguous(x, false),
+            dims,
+            traditional,
+            scale,
+            &offsets,
+            freqs,
+        );
     }
 
     let rank = shape.len();
@@ -4842,6 +5069,10 @@ pub use command_buffer_budget::DecodeCommandBufferBudget;
 // Public so that the CLI generate path can surface post-load resident
 // memory and the preflight (#56) can call `set_memory_limit` to fail fast.
 pub mod memory;
+
+// Persistent per-step input buffers for the CUDA decode step (issue #3667).
+pub mod step_graph;
+pub mod step_inputs;
 
 // What macOS can give right now, the reserve left for it, and the process
 // footprint (issue #2883).

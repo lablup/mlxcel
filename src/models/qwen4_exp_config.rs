@@ -96,6 +96,12 @@ pub struct Qwen4ExpConfig {
     pub indexer_head_dim: usize,
     #[serde(default = "default_indexer_budget")]
     pub indexer_budget: usize,
+    #[serde(default = "default_true")]
+    pub sparse_attention: bool,
+    #[serde(default = "default_sparse_prefill_min_context")]
+    pub sparse_prefill_min_context: usize,
+    #[serde(default = "default_true")]
+    pub sparse_prefill_fused: bool,
     #[serde(default = "default_indexer_compress_ratio")]
     pub indexer_compress_ratio: usize,
     #[serde(default = "default_output_gate_type")]
@@ -151,6 +157,9 @@ fn default_indexer_kv_heads() -> usize {
 fn default_indexer_head_dim() -> usize {
     128
 }
+fn default_sparse_prefill_min_context() -> usize {
+    32768
+}
 fn default_indexer_budget() -> usize {
     2048
 }
@@ -178,7 +187,7 @@ pub enum Qwen4ExpConfigError {
     )]
     LayerTypesLength { got: usize, expected: usize },
     #[error(
-        "Qwen4-Exp layer_types contains unsupported entries {0:?}; only linear_attention and qwen_sparse_attention (full_attention) are defined"
+        "Qwen4-Exp layer_types contains unsupported entries {0:?}; only linear_attention and qwen_sparse_attention (aliases full_attention and indexed_attention) are defined"
     )]
     UnsupportedLayerTypes(Vec<String>),
     #[error("Qwen4-Exp requires hc_count > 1, got {0}")]
@@ -330,7 +339,7 @@ impl Qwen4ExpConfig {
             kinds
                 .iter()
                 .map(|kind| {
-                    if kind == "full_attention" {
+                    if matches!(kind.as_str(), "full_attention" | "indexed_attention") {
                         QWEN_SPARSE_ATTENTION.to_string()
                     } else {
                         kind.clone()

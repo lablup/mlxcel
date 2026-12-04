@@ -103,7 +103,13 @@ impl Attention {
         };
         let queries = self.heads_batched_decode(&raw_queries, &self.q_norm, self.n_heads, &offsets);
 
-        let mut stored_rows = self.store_full_length_kv.then(|| Vec::with_capacity(batch));
+        // A decode-graph step of a checkpoint with no KV-shared layer does not
+        // keep the donor rows: nothing reads them, and producing them takes
+        // the per-row path below, which gathers each row's window (a shape
+        // that grows with the context) instead of the fused paged read.
+        let store_rows = self.store_full_length_kv
+            && !(self.stored_kv_unread && mlxcel_core::step_graph::structure_active());
+        let mut stored_rows = store_rows.then(|| Vec::with_capacity(batch));
         let attention = if let Some(shared) = shared_kv {
             debug_assert_eq!(shared.rows.len(), batch);
             let mut outputs = Vec::with_capacity(batch);
@@ -128,7 +134,7 @@ impl Attention {
             let values = self.v_norm.forward(&values);
             let values = mlxcel_core::transpose_axes(&values, &[0, 2, 1, 3]);
 
-            if !self.store_full_length_kv
+            if !store_rows
                 && let Some(batched) = C::attend_batch(&queries, &keys, &values, caches, self.scale)
             {
                 batched

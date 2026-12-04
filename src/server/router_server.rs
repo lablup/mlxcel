@@ -33,7 +33,6 @@ use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 
 use axum::body::Body;
-#[cfg(feature = "webui")]
 use axum::extract::Path as AxumPath;
 use axum::extract::{Query, State};
 #[cfg(feature = "webui")]
@@ -409,6 +408,23 @@ async fn router_models_list(
         .map(|snapshot| router_model_json(snapshot, created))
         .collect();
     Json(serde_json::json!({ "data": data, "object": "list" })).into_response()
+}
+
+async fn router_model_card(
+    State(state): State<RouterServerState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    router_card_by_id(&state, &id)
+}
+
+fn router_card_by_id(state: &RouterServerState, id: &str) -> Response {
+    let card = state
+        .pool
+        .snapshot()
+        .iter()
+        .find(|snapshot| !snapshot.hidden && snapshot.name == id)
+        .map(|snapshot| router_model_json(snapshot, crate::server::clock::unix_seconds_now()));
+    super::routes::models::model_card_response(id, card)
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -1533,8 +1549,20 @@ fn router_base_routes() -> axum::Router<RouterServerState> {
                 .delete(router_models_delete),
         )
         .route("/v1/models", get(router_models_list))
-        .route("/models/load", post(router_models_load))
-        .route("/models/unload", post(router_models_unload))
+        .route("/v1/models/{*id}", get(router_model_card))
+        .route("/models/{*id}", get(router_model_card))
+        .route(
+            "/models/load",
+            post(router_models_load).get(|State(state): State<RouterServerState>| async move {
+                router_card_by_id(&state, "load")
+            }),
+        )
+        .route(
+            "/models/unload",
+            post(router_models_unload).get(|State(state): State<RouterServerState>| async move {
+                router_card_by_id(&state, "unload")
+            }),
+        )
         .route("/models/sse", get(router_models_sse))
 }
 

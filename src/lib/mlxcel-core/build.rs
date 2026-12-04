@@ -234,6 +234,15 @@ fn main() {
         // adopts the cache buffer, since slice_update copies it whole while the
         // previous pipelined step still references it.
         .file("../mlxcelverse/kernels/kv_inplace_write.cpp")
+        // In-place indexed KV row write for a batched decode step (#3665).
+        // Its CUDA port includes MLX's CUDA backend headers, which the include
+        // paths added below for a CUDA build make reachable; every other build
+        // compiles the refusing stub.
+        .file("../mlxcelverse/kernels/kv_inplace_scatter.cpp")
+        .file("../mlxcelverse/kernels/step_inputs.cpp")
+        // Whole-step CUDA graph capture and replay (#3668); a refusing stub
+        // on every build without the CUDA backend.
+        .file("../mlxcelverse/kernels/step_graph.cpp")
         // C shim over the `qmm_naive` CTA tile selector (#1541), so
         // `qmm_naive_tile_tests.rs` can sweep the shipped selection function on
         // the host. The selector is pure integer arithmetic with no CUDA in it,
@@ -308,6 +317,15 @@ fn main() {
     // them only when CMake built that backend.
     if env::var_os("CARGO_FEATURE_CUDA").is_some() {
         bridge.define("MLXCEL_BRIDGE_CUDA_BACKEND", None);
+        // `kv_inplace_scatter.cpp` (#3665) launches through MLX's CUDA JIT
+        // module, whose header needs the toolkit's `cuda.h` and fmt.
+        bridge.include(cuda_toolkit_include_dir_for(
+            "the CUDA build (kv_inplace_scatter, #3665)",
+        ));
+        let fetched_fmt = mlx_dst.join("build/_deps/fmt-src/include");
+        if fetched_fmt.is_dir() {
+            bridge.include(fetched_fmt);
+        }
     }
 
     // Any GPU backend (#2108). MLX defines its GPU-side helpers, such as
@@ -537,6 +555,12 @@ fn main() {
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_rope_append_hip.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/kv_inplace_write.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/kv_inplace_write.cpp");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/kv_inplace_scatter.h");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/kv_inplace_scatter.cpp");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/step_inputs.h");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/step_inputs.cpp");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/step_graph.h");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/step_graph.cpp");
     // Fused tanh-GELU real Metal port (#2857).
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/gelu_tanh_f32.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/gelu_tanh_f32.cpp");
@@ -603,11 +627,17 @@ fn stage_cuda_oxide_fused_norm(manifest_dir: &std::path::Path, out_dir: &std::pa
 /// that includes MLX's CUDA backend headers. Same lookup order as the `nvcc`
 /// choice in `build_mlx`: `CUDA_HOME`, then `/usr/local/cuda`.
 fn cuda_toolkit_include_dir() -> PathBuf {
+    cuda_toolkit_include_dir_for("MLXCEL_BUILD_CUDA_OXIDE_FUSED_NORM")
+}
+
+/// The CUDA toolkit include directory, panicking with `who` named when it has
+/// no `cuda.h`.
+fn cuda_toolkit_include_dir_for(who: &str) -> PathBuf {
     let root = env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".to_string());
     let include = PathBuf::from(root).join("include");
     if !include.join("cuda.h").is_file() {
         panic!(
-            "mlxcel-core: MLXCEL_BUILD_CUDA_OXIDE_FUSED_NORM needs the CUDA toolkit headers, but {} has no cuda.h; set CUDA_HOME",
+            "mlxcel-core: {who} needs the CUDA toolkit headers, but {} has no cuda.h; set CUDA_HOME",
             include.display()
         );
     }

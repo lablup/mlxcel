@@ -545,6 +545,7 @@ fn build_server_config_applies_normalized_startup_values() {
         // spelling. The asserts below check each reaches its own consumer.
         http_timeout: 7,
         decode_timeout: 42,
+        stall_timeout: 15,
         api_prefix: "/llama".to_string(),
         sse_ping_interval: Some(std::time::Duration::from_secs(45)),
         ctx_size: 2048,
@@ -593,6 +594,7 @@ fn build_server_config_applies_normalized_startup_values() {
         startup.http_timeout, 7,
         "the socket budget stays on --timeout and never reaches the decode watchdog"
     );
+    assert_eq!(config.stall_timeout_seconds, 15);
     assert_eq!(config.api_prefix, "/llama");
     assert_eq!(
         config.sse_ping_interval,

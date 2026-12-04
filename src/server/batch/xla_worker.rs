@@ -760,6 +760,12 @@ impl<E: XlaServingEngine> BatchEngine for XlaServeWorker<E> {
             // If the engine has no work, block for the next request so the thread
             // does not spin; otherwise pick up any newly queued requests and pump.
             let block = self.engine.is_idle() && !self.shutdown;
+            if self.engine.is_idle()
+                && self.pending_images.is_empty()
+                && self.pending_audio.is_empty()
+            {
+                self.batch_observability.scheduler_idle();
+            }
             self.drain_incoming(block);
             self.drain_preprocessed();
             self.evict_cancelled();
@@ -777,6 +783,7 @@ impl<E: XlaServingEngine> BatchEngine for XlaServeWorker<E> {
 
             match self.engine.pump() {
                 Ok(events) => {
+                    self.batch_observability.record_scheduler_step();
                     // Each `Token` event is one token produced this step across the
                     // active batch, so the count is the step's decode width.
                     let decoded = sampled_token_count(&events);
@@ -794,6 +801,7 @@ impl<E: XlaServingEngine> BatchEngine for XlaServeWorker<E> {
                 }
             }
         }
+        self.batch_observability.scheduler_idle();
         tracing::info!("OpenXLA serve worker stopped");
     }
 }

@@ -10,6 +10,15 @@
 #include "rust/cxx.h"
 #include "mlx/mlx.h"
 
+namespace mlxcel::step_inputs {
+class State;
+} // namespace mlxcel::step_inputs
+
+namespace mlxcel::step_graph {
+class Graph;
+struct Walk;
+} // namespace mlxcel::step_graph
+
 namespace mlx_cxx {
 
 // A copy of the pinned MLX KeySequence retains only its lazy key array.
@@ -29,6 +38,45 @@ struct MlxArray {
 
     explicit MlxArray(mlx::core::array&& arr) : inner(std::move(arr)) {}
     explicit MlxArray(const mlx::core::array& arr) : inner(arr) {}
+};
+
+// Persistent decode step-input buffers (lablup/mlxcel#3667); see
+// `src/lib/mlxcelverse/kernels/step_inputs.h`.
+struct MlxStepInputs {
+    std::shared_ptr<::mlxcel::step_inputs::State> state;
+
+    explicit MlxStepInputs(std::shared_ptr<::mlxcel::step_inputs::State> s)
+        : state(std::move(s)) {}
+};
+
+// A captured decode step and the walk of a step's lazy graph
+// (lablup/mlxcel#3668); see `src/lib/mlxcelverse/kernels/step_graph.h`.
+struct MlxStepGraph {
+    std::shared_ptr<::mlxcel::step_graph::Graph> graph;
+
+    explicit MlxStepGraph(std::shared_ptr<::mlxcel::step_graph::Graph> g)
+        : graph(std::move(g)) {}
+};
+
+// An asynchronous readback of a launched step graph (lablup/mlxcel#3669).
+// Holds the graph, so its pinned slot outlives an eviction of the graph.
+struct MlxStepGraphRead {
+    std::shared_ptr<::mlxcel::step_graph::Graph> graph;
+    int slot;
+    uint64_t seq;
+
+    MlxStepGraphRead(
+        std::shared_ptr<::mlxcel::step_graph::Graph> g,
+        int s,
+        uint64_t q)
+        : graph(std::move(g)), slot(s), seq(q) {}
+};
+
+struct MlxStepWalk {
+    std::shared_ptr<::mlxcel::step_graph::Walk> walk;
+
+    explicit MlxStepWalk(std::shared_ptr<::mlxcel::step_graph::Walk> w)
+        : walk(std::move(w)) {}
 };
 
 struct MlxQuantizedWeights {
@@ -157,6 +205,12 @@ rust::String gpu_architecture(int32_t index);
 // `gpu_max_memory_size()`, which prefers Metal's recommended working-set size
 // and falls back to this.
 size_t gpu_total_memory(int32_t index);
+
+// Live free device memory in bytes from `device_info()["free_memory"]`, read
+// fresh on every call (issue #3664), or 0 when the backend does not publish it
+// (Metal, CPU-only) or the read fails. On a unified-memory CUDA device (GB10)
+// the driver reports free system RAM here.
+size_t gpu_free_memory(int32_t index);
 
 // New stream pinned to GPU `index` (0-based). `index` must be in
 // `[0, gpu_device_count())`; the Rust wrapper validates this before
@@ -398,6 +452,8 @@ std::unique_ptr<MlxArray> diagonal(const MlxArray& a, int32_t offset, int32_t ax
 
 // Type conversion.
 std::unique_ptr<MlxArray> astype(const MlxArray& a, int32_t dtype);
+std::unique_ptr<MlxArray> to_fp8(const MlxArray& a);
+std::unique_ptr<MlxArray> from_fp8(const MlxArray& a, int32_t dtype);
 
 // Copy.
 std::unique_ptr<MlxArray> copy(const MlxArray& a);
@@ -1175,6 +1231,28 @@ std::unique_ptr<MlxArray> fast_rope_with_freqs(
     bool traditional,
     float scale,
     int32_t offset,
+    const MlxArray& freqs
+);
+
+// RoPE with one position offset per batch row (issue #3665): MLX's
+// array-offset `fast::rope` overload, `offsets` an int32 `[B]` array matching
+// `x`'s leading axis. One launch rotates the whole batch.
+std::unique_ptr<MlxArray> fast_rope_offsets(
+    const MlxArray& x,
+    int32_t dims,
+    bool traditional,
+    float base,
+    float scale,
+    const MlxArray& offsets
+);
+
+// `fast_rope_offsets` against a frequency table (no base).
+std::unique_ptr<MlxArray> fast_rope_offsets_with_freqs(
+    const MlxArray& x,
+    int32_t dims,
+    bool traditional,
+    float scale,
+    const MlxArray& offsets,
     const MlxArray& freqs
 );
 
@@ -2985,6 +3063,68 @@ bool weight_load_transfer_stats(rust::Slice<uint64_t> out);
 // CUDA graphs launched so far and the default device's two per-graph budgets
 // (lablup/mlxcel#3387); false without CUDA.
 bool cuda_graph_commit_stats(rust::Slice<uint64_t> out);
+// Persistent decode step-input buffers (lablup/mlxcel#3667). `create` and
+// `begin_step` throw with the CUDA error string; a `stage_*` call returns null
+// when the buffer has no room, and the caller builds a host array instead.
+bool step_inputs_available();
+std::unique_ptr<MlxStepInputs> step_inputs_create(size_t capacity_bytes);
+void step_inputs_begin_step(const MlxStepInputs& s);
+std::unique_ptr<MlxArray> step_inputs_stage_i32(
+    const MlxStepInputs& s,
+    rust::Slice<const int32_t> values,
+    rust::Slice<const int32_t> shape,
+    bool tail,
+    size_t reserve_elems);
+std::unique_ptr<MlxArray> step_inputs_stage_f32(
+    const MlxStepInputs& s,
+    rust::Slice<const float> values,
+    rust::Slice<const int32_t> shape);
+void step_inputs_stats(const MlxStepInputs& s, rust::Slice<uint64_t> out);
+size_t step_inputs_device_address(const MlxStepInputs& s);
+size_t step_inputs_capacity(const MlxStepInputs& s);
+// Decode-graph support (lablup/mlxcel#3668): upload the staged bytes now,
+// mark the step's views consumed by a replayed graph, the hash of the step's
+// staging layout, and an address-stable layout for the current step.
+void step_inputs_flush(const MlxStepInputs& s);
+void step_inputs_mark_consumed(const MlxStepInputs& s);
+uint64_t step_inputs_layout_hash(const MlxStepInputs& s);
+void step_inputs_pin_layout(const MlxStepInputs& s);
+
+// Whole-step CUDA graph capture and replay (lablup/mlxcel#3668). `capture`,
+// `launch`, `read` and `adopt` throw with the CUDA error string.
+bool step_graph_available();
+std::unique_ptr<MlxStepWalk> step_graph_walk(const MlxArray& output);
+// The walk as text, one line per leaf and node (a diagnostic).
+rust::String step_graph_describe(const MlxArray& output);
+uint64_t step_graph_walk_signature(const MlxStepWalk& walk);
+size_t step_graph_walk_arrays(const MlxStepWalk& walk);
+// Overwrite a walk's signature (a test of the checks behind the signature).
+void step_graph_walk_set_signature(const MlxStepWalk& walk, uint64_t signature);
+std::unique_ptr<MlxStepGraph> step_graph_capture(
+    const MlxArray& output,
+    const MlxStepWalk& walk);
+// Empty when every primitive of the walked step has the captured step's
+// parameters, else the name of the first one that differs.
+rust::String step_graph_mismatch(const MlxStepGraph& graph, const MlxStepWalk& walk);
+void step_graph_launch(const MlxStepGraph& graph);
+void step_graph_read(const MlxStepGraph& graph, rust::Slice<uint8_t> out);
+std::unique_ptr<MlxStepGraphRead> step_graph_launch_async(const MlxStepGraph& graph);
+void step_graph_read_wait(const MlxStepGraphRead& read, rust::Slice<uint8_t> out);
+std::unique_ptr<MlxArray> step_inputs_stage_i32_from_device(
+    const MlxStepInputs& s,
+    const MlxArray& src,
+    rust::Slice<const int32_t> shape);
+void step_graph_adopt(const MlxStepGraph& graph, const MlxStepWalk& walk);
+// signature, CUDA graph nodes, lazy arrays, held bytes, output address,
+// output bytes.
+void step_graph_info(const MlxStepGraph& graph, rust::Slice<uint64_t> out);
+// Device address of an evaluated array's data, read without moving it.
+size_t step_graph_array_address(const MlxArray& array);
+
+// Unified buffer counters of the CUDA allocator overlay (lablup/mlxcel#3667):
+// `out` receives the unified buffer requests, the moves to unified memory and
+// the driver allocations behind them. False off CUDA.
+bool cuda_unified_alloc_stats(rust::Slice<uint64_t> out);
 
 // What the CUDA encoder counts toward the byte budget for a `data_size`
 // element input of which a kernel reads `rows_read` of `rows` leading rows
@@ -3005,6 +3145,15 @@ std::unique_ptr<MlxArray> inplace_slice_write(
     const MlxArray& dst,
     const MlxArray& rows,
     rust::Slice<const int32_t> start);
+
+// Wraps `mlxcel::turbo::inplace_scatter_rows` (#3665): `dst` with row
+// `pairs[j, 0]` of `src` written at row `pairs[j, 1]` for every `j`, sharing
+// `dst`'s buffer. See `src/lib/mlxcelverse/kernels/kv_inplace_scatter.h`.
+bool inplace_scatter_rows_available();
+std::unique_ptr<MlxArray> inplace_scatter_rows(
+    const MlxArray& dst,
+    const MlxArray& src,
+    const MlxArray& pairs);
 
 // Opaque holder for weights loaded via MLX's native load_safetensors().
 // Arrays are lazy — MLX manages the mmap internally, no eager copy needed.

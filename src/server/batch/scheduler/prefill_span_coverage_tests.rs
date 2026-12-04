@@ -149,7 +149,9 @@ fn collapsed(body: &str) -> String {
 fn forwards_the_model(collapsed_body: &str) -> bool {
     [
         "self.engine.step(",
+        "self.engine.step_padded(",
         "self.engine.submit(",
+        "self.engine.submit_padded(",
         "self.engine.verify_round(",
         "self.engine.prefill(",
         "self.engine.prefill_cohort(",

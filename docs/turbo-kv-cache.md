@@ -25,8 +25,25 @@ Implementation entry points:
 | `turbo4` / `turbo4-sym` | `KVCacheMode::Turbo4` | 4-bit TurboQuant K and V. K-side quantization is quality-sensitive; use only on validated/allowlisted families. |
 | `turbo4-delegated` | `KVCacheMode::Turbo4Delegated` | Hot/cold split on the V side with packed cold storage. Validate speed on target hardware. |
 | `fp16+turbo3` / `turbo3-asym` / `turbo3` | `KVCacheMode::Turbo3Asym` | FP16 K, 3-bit TurboQuant V. More aggressive than Turbo4 V. |
+| `fp8` / `fp8_e4m3` | `KVCacheMode::Fp8E4m3` | FP8 E4M3 K and V in the server's paged KV pool, CUDA sm_89+ only (see [FP8 paged KV pool](#fp8-paged-kv-pool)). |
 
 Symmetric Turbo3 is not exposed.
+
+### FP8 paged KV pool
+
+`--cache-type-k fp8 --cache-type-v fp8` (alias `fp8_e4m3`, the same E4M3 format as vLLM's `--kv-cache-dtype fp8`) stores the paged KV pool of `mlxcel-server` as FP8 E4M3 (issue #3666). K and V are both fp8 or neither; a mixed pair is a startup error naming both values. It needs the CUDA backend and a GPU of compute capability 8.9 or newer; anywhere else the explicit flag fails at startup with the compute capability in the message, never a silent fallback. `mlxcel generate`, the chat REPL and `bench_decode` keep dense caches and refuse the value.
+
+| | fp16 | fp8 |
+|---|---|---|
+| Pool storage | f16/bf16 | `uint8` E4M3 bytes, one scalar scale per layer and side |
+| Bytes per element | 2 | 1 |
+| Fused decode | v1, v2, cascade | v2 (fp8 port); v1 and cascade decline to the flat v2 launch or the gather path |
+| Gather fallback | f16 rows | dequantized to the compute dtype before SDPA |
+| Prefill attention | pool rows | history dequantized from the pool, the chunk just written at its computed precision |
+
+When no KV flag is given and the checkpoint declares an FP8 KV cache, the server selects fp8 on a supported device and logs `KV cache dtype: fp8_e4m3 (from checkpoint kv_cache_quant_algo)`. The declaration is read from `hf_quant_config.json` (`quantization.kv_cache_quant_algo: "FP8"`, ModelOpt) or from `config.json`'s `quantization_config` (`kv_cache_quant_algo: "FP8"`, or `kv_cache_scheme: {type: float, num_bits: 8}`). On Metal or an older GPU such a checkpoint keeps f16 with an info line. `--cache-type-k f16 --cache-type-v f16` opts out. Per-layer `k_scale` / `v_scale` tensors (`*.k_proj.k_scale`, `*.v_proj.v_scale`) are read when the checkpoint carries them; otherwise every scale is 1.0, as in vLLM, and values beyond +-448 saturate.
+
+FP8 is a property of the pool, not of a sequence's caches: every layer whose KV lives in the paged pool stores E4M3, and a layer kept in a dense cache stores f16. On CUDA that means the pooled families (Llama, Qwen and the other pool-backed dense families) store FP8 by default once the flag or checkpoint selects it, and so does Gemma 4, whose layers live in the pool by default since issue #3668 turned paged sliding state back on for CUDA. A Gemma 4 checkpoint that declares FP8 KV, such as the 31B NVFP4, therefore stores FP8 in the pool by default on CUDA sm_89 and newer (that checkpoint was not exercised when the default changed; the measurements were on the 12B 4bit, which declares none). `MLXCEL_PAGED_SLIDING=0` returns Gemma 4 to dense per-sequence caches, which keep f16. The startup memory plan and the block budget count one byte per element for pooled layers, so the same byte budget holds twice the blocks. A model whose KV does not live in the pool (model-owned state, the dense decode backend, or Gemma 4 with `MLXCEL_PAGED_SLIDING=0`) keeps f16: the server warns that fp8 is not applied, plans it at f16, and produces the same tokens as an f16 run. Disaggregated serving (a prefill-only or decode-only node) also keeps f16, because the block handoff carries f16 blocks without scales. Models loaded by the router from `--models-dir` do not read the checkpoint declaration yet; pass the flags explicitly there. `--kv-bits` counts as a KV flag, so it also opts out of the checkpoint default.
 
 ## Measured speed and the memory trade-off
 

@@ -23,7 +23,10 @@
 //! for a separately loaded embedder or reranker) are additive keys and
 //! entries a b10621 client ignores.
 
-use axum::{Json, extract::State};
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 
 use crate::server::AppState;
 use crate::server::model_meta::{model_facts, vocab_type_code};
@@ -126,11 +129,10 @@ fn b10621_ollama_entry(state: &AppState) -> serde_json::Value {
     })
 }
 
-/// GET /models, GET /v1/models
-pub async fn list_models(State(state): State<AppState>) -> Json<serde_json::Value> {
+fn model_cards(state: &AppState) -> Vec<serde_json::Value> {
     // b10621 stamps the current time on every call rather than a load time.
     let created = crate::server::clock::unix_seconds_now();
-    let mut data = vec![b10621_model_info(&state, created)];
+    let mut data = vec![b10621_model_info(state, created)];
 
     // mlxcel extension entries: a separately loaded embedding model
     // (`--embedding-model`) and reranker (`--reranker-model`) are listed next
@@ -172,11 +174,39 @@ pub async fn list_models(State(state): State<AppState>) -> Json<serde_json::Valu
         }));
     }
 
+    data
+}
+
+/// GET /models, GET /v1/models
+pub async fn list_models(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "models": [b10621_ollama_entry(&state)],
         "object": "list",
-        "data": data,
+        "data": model_cards(&state),
     }))
+}
+
+pub(crate) async fn get_model(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let card = model_cards(&state)
+        .into_iter()
+        .find(|card| card["id"] == id);
+    model_card_response(&id, card)
+}
+
+pub(crate) fn model_card_response(id: &str, card: Option<serde_json::Value>) -> Response {
+    if let Some(card) = card {
+        return Json(card).into_response();
+    }
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({"error": {
+            "message": format!("The model {id} does not exist."),
+            "type": "invalid_request_error",
+            "param": "model",
+            "code": "model_not_found"
+        }})),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

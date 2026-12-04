@@ -30,8 +30,9 @@
 //!
 //! Families: LiquidAI d1 (`lfm2_vl` with a `D1Model` auto_map, #2367),
 //! Decider-2b (`decider2`, #2359), Clef (`clef`, #2365), Laya (`laya`,
-//! #2363) and LiquidAI d1-omni (`d1_omni`, #2368), plus the `#[cfg(test)]`
-//! stub.
+//! #2363), LiquidAI d1-omni (`d1_omni`, #2368), LiquidAI d1 on LFM3
+//! (`lfm3_vl` and `lfm3_omni` with a `D1Model` marker, #3218), plus the
+//! `#[cfg(test)]` stub.
 //!
 //! A checkpoint no arm recognizes fails with "<path> is not a decision
 //! checkpoint".
@@ -60,6 +61,12 @@ pub enum DecisionKind {
     Laya,
     /// LiquidAI d1-omni (`model_type: d1_omni`), `src/decision/d1_omni/`.
     D1Omni,
+    /// LiquidAI d1-2B (`lfm3_vl` with a `D1Model` marker),
+    /// `src/decision/d1_lfm3/`.
+    D1Lfm3Vl,
+    /// LiquidAI d1-Omni-2B (`lfm3_omni` with a `D1Model` marker),
+    /// `src/decision/d1_lfm3/`.
+    D1Lfm3Omni,
     /// The deterministic test model in `src/decision/stub.rs`.
     #[cfg(test)]
     Stub,
@@ -75,6 +82,8 @@ impl DecisionKind {
             DecisionKind::Clef => "clef",
             DecisionKind::Laya => "laya",
             DecisionKind::D1Omni => "d1_omni",
+            DecisionKind::D1Lfm3Vl => "d1_lfm3_vl",
+            DecisionKind::D1Lfm3Omni => "d1_lfm3_omni",
             #[cfg(test)]
             DecisionKind::Stub => "stub",
         }
@@ -108,6 +117,13 @@ pub fn detect_decision_kind(config: &Value) -> Result<DecisionKind> {
         .unwrap_or("");
     if super::d1::is_d1_config(config) {
         return Ok(DecisionKind::D1);
+    }
+    if super::d1_lfm3::is_d1_config(config) {
+        match model_type {
+            "lfm3_vl" | "lfm3-vl" => return Ok(DecisionKind::D1Lfm3Vl),
+            "lfm3_omni" => return Ok(DecisionKind::D1Lfm3Omni),
+            _ => {}
+        }
     }
     if model_type == super::decider2::DECIDER2_MODEL_TYPE {
         return Ok(DecisionKind::Decider2);
@@ -173,6 +189,12 @@ fn construct(kind: DecisionKind, model_dir: &Path) -> Result<Box<dyn DecisionMod
         DecisionKind::Clef => Ok(Box::new(super::clef::ClefModel::load(model_dir)?)),
         DecisionKind::Laya => Ok(Box::new(super::laya::LayaModel::load(model_dir)?)),
         DecisionKind::D1Omni => Ok(Box::new(super::d1_omni::D1OmniModel::load(model_dir)?)),
+        DecisionKind::D1Lfm3Vl => Ok(Box::new(super::d1_lfm3::D1Lfm3VlDecisionModel::load(
+            model_dir,
+        )?)),
+        DecisionKind::D1Lfm3Omni => Ok(Box::new(super::d1_lfm3::D1Lfm3OmniDecisionModel::load(
+            model_dir,
+        )?)),
         #[cfg(test)]
         DecisionKind::Stub => Ok(Box::new(super::stub::StubDecisionModel::load(model_dir))),
     }

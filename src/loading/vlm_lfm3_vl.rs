@@ -223,12 +223,35 @@ pub(crate) fn load_lfm3_vl(model_path: &Path) -> Result<LoadedModel> {
     load_lfm3_vl_with(model_path, || load_vlm_weights_common(model_path, None))
 }
 
+/// Load an LFM3-VL checkpoint for the decision loader.
+///
+/// `LiquidAI/d1-2B` shares `model_type: lfm3_vl` and is refused by the
+/// generation loader. The decision path reads the same stack with the same
+/// tower, projector and text backbone; only the `D1Model` refusal is skipped.
+///
+/// Used by: `crate::decision::d1_lfm3`.
+pub(crate) fn load_lfm3_vl_decision(model_path: &Path) -> Result<LoadedModel> {
+    load_lfm3_vl_stack(
+        model_path,
+        || load_vlm_weights_common(model_path, None),
+        true,
+    )
+}
+
 fn load_lfm3_vl_with(
     model_path: &Path,
     load_weights: impl FnOnce() -> Result<mlxcel_core::weights::WeightMap>,
 ) -> Result<LoadedModel> {
+    load_lfm3_vl_stack(model_path, load_weights, false)
+}
+
+fn load_lfm3_vl_stack(
+    model_path: &Path,
+    load_weights: impl FnOnce() -> Result<mlxcel_core::weights::WeightMap>,
+    allow_d1: bool,
+) -> Result<LoadedModel> {
     let (config_str, full_config) = read_sanitized_vlm_config(model_path)?;
-    if is_lfm3_d1_config(&full_config) {
+    if !allow_d1 && is_lfm3_d1_config(&full_config) {
         bail!(
             "{} is a LiquidAI d1 decision checkpoint; it does not generate text",
             model_path.display()

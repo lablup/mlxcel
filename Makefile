@@ -25,7 +25,11 @@ CARGO := cargo
 # co-tenants really were the constraint. `verify-rocm-smoke` reports available
 # memory before it starts for that reason.
 ROCM_JOBS ?= -j 6
-RUSTFLAGS := RUSTFLAGS="-C target-cpu=native"
+# Command prefix for the release builds. It must not be named RUSTFLAGS: make
+# exports a variable that shadows an environment variable, so every recipe
+# would see RUSTFLAGS='RUSTFLAGS="-C target-cpu=native"' and a caller's own
+# RUSTFLAGS (CI's -D warnings) would be lost (#3682).
+NATIVE_RUSTFLAGS := RUSTFLAGS="-C target-cpu=native"
 WEBUI_CONTRACT_PY ?= python3
 WEBUI_BUNDLE_PY ?= python3
 WEBUI_EVIDENCE_PY ?= python3
@@ -184,14 +188,14 @@ build-server: ## Build only the server binary
 .PHONY: release
 release: ## Build in release mode (optimized; macOS adds metal,accelerate)
 	@echo "$(CYAN)Building in release mode...$(RESET)"
-	$(RUSTFLAGS) $(CARGO) build --release $(RELEASE_FEATURE_FLAG)
+	$(NATIVE_RUSTFLAGS) $(CARGO) build --release $(RELEASE_FEATURE_FLAG)
 	@echo "$(GREEN)Release build complete!$(RESET)"
 	@echo "Binaries: target/release/$(BIN_CLI), target/release/$(BIN_SERVER)"
 
 .PHONY: release-cli
 release-cli: ## Build CLI in release mode
 	@echo "$(CYAN)Building CLI in release mode...$(RESET)"
-	$(RUSTFLAGS) $(CARGO) build --release $(RELEASE_FEATURE_FLAG) --bin $(BIN_CLI)
+	$(NATIVE_RUSTFLAGS) $(CARGO) build --release $(RELEASE_FEATURE_FLAG) --bin $(BIN_CLI)
 
 .PHONY: recipes-registry
 recipes-registry: release-cli ## Rebuild the committed recipes architecture registry snapshot
@@ -211,7 +215,7 @@ recipes-registry: release-cli ## Rebuild the committed recipes architecture regi
 .PHONY: release-server
 release-server: ## Build server in release mode
 	@echo "$(CYAN)Building server in release mode...$(RESET)"
-	$(RUSTFLAGS) $(CARGO) build --release $(RELEASE_FEATURE_FLAG) --bin $(BIN_SERVER)
+	$(NATIVE_RUSTFLAGS) $(CARGO) build --release $(RELEASE_FEATURE_FLAG) --bin $(BIN_SERVER)
 
 # ----------------------------------------------------------------------------
 # Linux accelerator release targets (explicit, opt-in)
@@ -223,14 +227,14 @@ release-server: ## Build server in release mode
 .PHONY: release-cuda
 release-cuda: ## Build in release mode with CUDA (Linux/NVIDIA)
 	@echo "$(CYAN)Building in release mode with CUDA...$(RESET)"
-	$(RUSTFLAGS) $(CARGO) build --release --features cuda
+	$(NATIVE_RUSTFLAGS) $(CARGO) build --release --features cuda
 	@echo "$(GREEN)Release (CUDA) build complete!$(RESET)"
 	@echo "Binaries: target/release/$(BIN_CLI), target/release/$(BIN_SERVER)"
 
 .PHONY: release-rocm
 release-rocm: ## Build in release mode with ROCm (Linux/AMD, experimental; MLX_ROCM_ARCHITECTURES picks gfx targets)
 	@echo "$(CYAN)Building in release mode with ROCm (experimental)...$(RESET)"
-	$(RUSTFLAGS) $(CARGO) build --release --features rocm
+	$(NATIVE_RUSTFLAGS) $(CARGO) build --release --features rocm
 	@echo "$(GREEN)Release (ROCm) build complete!$(RESET)"
 	@echo "Binaries: target/release/$(BIN_CLI), target/release/$(BIN_SERVER)"
 
@@ -428,8 +432,23 @@ WEBUI_MODELS_DIR ?= ./models
 WEBUI_ARGS ?=
 WEBUI_SOURCE_ARG = $(if $(filter-out undefined default file,$(origin MODEL)),--model $(MODEL_ARG),--models-dir $(call model_arg,$(value WEBUI_MODELS_DIR)))
 
+# The compiled WebUI bundle is generated into src/webui/assets/ and never
+# committed (issue #3683). Without it, Cargo embeds the placeholder page in
+# src/webui/placeholder/. Needs Node 26.5.1 and pnpm 12.23.0.
+.PHONY: webui
+webui: ## Build the WebUI bundle into src/webui/assets/ so Cargo embeds it (Node 26.5.1, pnpm 12.23.0)
+	@echo "$(CYAN)Building the WebUI bundle into src/webui/assets/ ...$(RESET)"
+	@pnpm --dir webui install --frozen-lockfile
+	@$(WEBUI_BUNDLE_PY) scripts/webui/build_bundle.py
+
+# Rebuilds the bundle only when it is missing or older than the frontend sources.
+.PHONY: webui-ensure
+webui-ensure:
+	@$(WEBUI_BUNDLE_PY) scripts/webui/build_bundle.py --check >/dev/null 2>&1 || $(MAKE) --no-print-directory webui
+
 .PHONY: serve-webui
-serve-webui: release-server ## Start the release server with the WebUI at /webui/ (WEBUI_MODELS_DIR or MODEL)
+serve-webui: webui-ensure ## Start the release server with the WebUI at /webui/ (WEBUI_MODELS_DIR or MODEL); builds the bundle when missing
+	@$(MAKE) --no-print-directory release-server
 	@echo "$(CYAN)Starting server with WebUI at http://$(HOST):$(PORT)/webui/ ...$(RESET)"
 	./target/release/$(BIN_SERVER) --webui $(WEBUI_SOURCE_ARG) --host $(HOST) --port $(PORT) $(WEBUI_ARGS)
 
@@ -831,6 +850,11 @@ verify-clippy-rocm: ## ROCm lint: clippy --workspace --all-targets --features ro
 	@echo "$(CYAN)[verify] clippy (workspace, all targets, features=rocm)...$(RESET)"
 	$(CARGO) clippy --workspace --all-targets $(ROCM_JOBS) --features rocm -- -D warnings
 
+.PHONY: verify-makefile-env
+verify-makefile-env: ## Assert RUSTFLAGS and RUSTDOCFLAGS reach recipes unchanged (#3682)
+	@echo "$(CYAN)[verify] Makefile environment passthrough...$(RESET)"
+	@bash scripts/ci/makefile_env_passthrough_test.sh
+
 .PHONY: verify-clippy-xla verify-clippy-xla-iree
 verify-clippy-xla: ## Lint the standalone OpenXLA backend
 	$(CARGO) clippy --features xla-backend --all-targets -- -D warnings
@@ -1042,7 +1066,7 @@ verify-webui-contract: ## Assert the WebUI API schema, DTOs, and fixtures stay i
 	@$(WEBUI_CONTRACT_PY) scripts/ci/check_webui_contract.py --self-test
 
 .PHONY: verify-webui-bundle
-verify-webui-bundle: ## Rebuild the bundled WebUI twice and compare it with checked-in assets (issue #1836)
+verify-webui-bundle: ## Build the WebUI twice from clean, require identical bytes and budgets, install it into src/webui/assets/ (issues #1836, #3683)
 	@echo "$(CYAN)[verify] WebUI frontend bundle reproducibility...$(RESET)"
 	@$(WEBUI_BUNDLE_PY) scripts/webui/build_bundle.py --verify
 
@@ -1078,6 +1102,7 @@ verify-webui-rust: ## Run CPU-safe Rust WebUI/router contract tests only; does n
 verify-webui-helper-tests: ## Run pure-Python WebUI verifier helper tests; no server/browser/model launch (issue #1848)
 	@echo "$(CYAN)[verify] WebUI verifier helper unit tests...$(RESET)"
 	@$(WEBUI_EVIDENCE_PY) scripts/ci/check_webui_evidence.py --self-test
+	@$(WEBUI_BUNDLE_PY) scripts/webui/build_bundle_tests.py
 	@$(WEBUI_BUNDLE_PY) scripts/webui/verify_installed_artifact_tests.py
 	@$(WEBUI_BUNDLE_PY) scripts/webui/verify_generated_key_helper_tests.py
 	@$(WEBUI_BUNDLE_PY) scripts/webui/measure_startup_tests.py
@@ -1165,7 +1190,7 @@ bump-version: ## Release: set every version-tracking crate and the Helm chart to
 	@python3 scripts/ci/gen_reports_index.py
 
 .PHONY: verify
-verify: verify-versions verify-kernel-dtype-keys verify-used-by verify-env-var-docs verify-kernel-port-dispatch verify-llama-compat verify-rocm-overlay verify-cuda-runtime-dir verify-python-tooling verify-fmt verify-clippy verify-test ## Run the full CI-faithful gate locally (recommended before push)
+verify: verify-versions verify-makefile-env verify-kernel-dtype-keys verify-used-by verify-env-var-docs verify-kernel-port-dispatch verify-llama-compat verify-rocm-overlay verify-cuda-runtime-dir verify-python-tooling verify-fmt verify-clippy verify-test ## Run the full CI-faithful gate locally (recommended before push)
 	@echo "$(GREEN)[verify] OK: matches the nightly-verify GitHub Actions job$(RESET)"
 
 .PHONY: verify-clean

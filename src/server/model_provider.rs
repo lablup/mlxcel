@@ -1086,6 +1086,8 @@ impl ModelProvider {
                 config.max_batch_prefill_tokens,
                 // forward the --prefill-grant-interval fairness dial (#1011).
                 config.prefill_grant_interval,
+                // forward the --max-num-batched-tokens step budget (#3670).
+                config.max_num_batched_tokens,
                 config.decode_storage_backend,
                 config.pipeline_parallel_runtime.clone(),
                 config.vision_cache_size,
@@ -1656,6 +1658,7 @@ impl ModelProvider {
             max_batch_prefill,
             max_batch_prefill_tokens,
             prefill_grant_interval,
+            None,
             decode_storage_backend,
             pipeline_parallel_runtime,
             vision_cache_size,
@@ -1702,6 +1705,7 @@ impl ModelProvider {
         max_batch_prefill: usize,
         max_batch_prefill_tokens: Option<usize>,
         prefill_grant_interval: Option<usize>,
+        max_num_batched_tokens: Option<usize>,
         decode_storage_backend: crate::server::DecodeStorageBackend,
         pipeline_parallel_runtime: Option<crate::server::PipelineParallelRuntimeConfig>,
         vision_cache_size: usize,
@@ -1772,6 +1776,8 @@ impl ModelProvider {
             // #1011: forward the explicit --prefill-grant-interval value; the
             // scheduler resolves the env override / shipped default otherwise.
             prefill_grant_interval,
+            // #3670: the per-step token budget; `None` keeps the alternation.
+            max_num_batched_tokens,
             decode_storage_backend,
             pipeline_parallel_runtime,
             tensor_parallel: crate::distributed::ShardConfig::default(),
@@ -1908,6 +1914,7 @@ impl ModelProvider {
             lora_adapters: Vec::new(),
             lora_runtime: None,
             prefill_grant_interval: None,
+            max_num_batched_tokens: None,
             enable_preemption: false,
             preemption_policy: crate::server::config::PreemptionPolicy::default(),
             max_batch_prefill: 1,

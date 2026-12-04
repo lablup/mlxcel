@@ -46,6 +46,76 @@ class Clock:
         self.t += seconds
 
 
+class BusyHostTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "loadavg").write_text("1.00 1.00 1.00 20/100 1234\n")
+        self.args = host.parse_args(["precheck", "--installed-dir", str(self.root / "installed"),
+                                     "--run-root", str(self.root), "--host-state", str(self.root / "host-state.json"),
+                                     "--quiet-timeout", "20", "--max-runnable", "5", "--min-free-gb", "0"])
+
+    def test_precheck_skips_only_a_cpu_busy_host(self) -> None:
+        clock = Clock()
+        with redirect_stdout(StringIO()) as out:
+            rc = host.precheck(self.args, root=self.root, gpu_query=lambda: [], read_runnable=lambda: 19, sleep=clock.sleep, clock=clock)
+        self.assertEqual(rc, os.EX_TEMPFAIL)
+        self.assertGreaterEqual(clock.t, 20)
+        self.assertIn("::warning::Activity performance gate SKIPPED (not measured): host did not become quiet within 20s", out.getvalue())
+        self.assertIn("host at skip:", out.getvalue())
+        state = json.loads((self.root / "host-state.json").read_text())
+        self.assertEqual(state["quiet"]["runnable_mean"], 19)
+        self.assertIn("host did not become quiet", state["skipped"])
+
+    def test_gpu_conflict_appearing_during_busy_wait_is_not_skipped(self) -> None:
+        clock = Clock()
+        queries = iter([[], [{"pid": os.getpid(), "process_name": "python", "used_mib": 1}]])
+        rc = host.precheck(self.args, root=self.root, gpu_query=lambda: next(queries), read_runnable=lambda: 19, sleep=clock.sleep, clock=clock)
+        self.assertEqual(rc, 1)
+        state = json.loads((self.root / "host-state.json").read_text())
+        self.assertIn("GPU compute processes", state["refused"])
+        self.assertNotIn("skipped", state)
+
+    def test_host_at_the_threshold_is_measured_not_skipped(self) -> None:
+        # The skip must not swallow a measurable run: a mean of exactly 5 is quiet.
+        clock = Clock()
+        with redirect_stdout(StringIO()) as out:
+            rc = host.precheck(self.args, root=self.root, gpu_query=lambda: [], read_runnable=lambda: 5, sleep=clock.sleep, clock=clock)
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertNotIn("SKIPPED", out.getvalue())
+        state = json.loads((self.root / "host-state.json").read_text())
+        self.assertNotIn("skipped", state)
+        self.assertEqual(state["quiet"]["runnable_mean"], 5)
+
+    def test_disk_refusal_on_a_busy_host_fails_instead_of_skipping(self) -> None:
+        args = host.parse_args(["precheck", "--installed-dir", str(self.root / "installed"), "--run-root", str(self.root),
+                                "--host-state", str(self.root / "host-state.json"), "--quiet-timeout", "20", "--max-runnable", "5", "--min-free-gb", "5"])
+        clock = Clock()
+        with redirect_stdout(StringIO()):
+            rc = host.precheck(args, root=self.root, gpu_query=lambda: [], read_runnable=lambda: 19, sleep=clock.sleep, clock=clock,
+                               disk_usage=lambda _path: Namespace(free=1_000_000_000))
+        self.assertEqual(rc, 1)
+        state = json.loads((self.root / "host-state.json").read_text())
+        self.assertIn("infrastructure", state["refused"])
+        self.assertNotIn("skipped", state)
+
+    def test_ci_skips_only_on_the_precheck_tempfail_with_threshold_five(self) -> None:
+        # Pins the workflow contract: the threshold stays at 5 (#2822), only precheck exit 75 skips,
+        # and a skip suppresses evidence validation and the score upload rather than passing them.
+        ci = (Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml").read_text()
+        start = ci.index("- name: Precheck the Activity host and measure when quiet")
+        step = ci[start:ci.index("- name: Reap Activity gate processes", start)]
+        self.assertIn("--quiet-timeout 600 --max-runnable 5 || precheck_rc=$?", step)
+        self.assertIn('if [ "$precheck_rc" -eq 75 ]; then', step)
+        self.assertIn('if [ "$precheck_rc" -ne 0 ]; then exit "$precheck_rc"; fi', step)
+        self.assertEqual(step.count("busy=true"), 1)
+        self.assertIn("SKIPPED (not measured)", step)
+        self.assertIn("if: steps.activity_gate.outputs.busy != 'true'", step)
+        upload = ci[ci.index("- name: Upload Activity performance summary evidence"):]
+        self.assertIn("if: always() && steps.activity_gate.outputs.busy != 'true'", upload.splitlines()[1])
+
+
 @unittest.skipUnless(sys.platform.startswith("linux") and SLEEP, "reads /proc")
 class ActivityGateHostTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -225,18 +295,6 @@ class ActivityGateHostTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertTrue(self.alive(live))
         self.assertIn("a live process of this job's identity is already running", out.getvalue())
-
-    def test_precheck_waits_then_refuses_a_busy_host(self) -> None:
-        clock = Clock()
-        with redirect_stdout(StringIO()) as out:
-            rc = host.precheck(self.args(quiet_timeout=20), gpu_query=lambda: [], read_runnable=lambda: 19, sleep=clock.sleep, clock=clock)
-        self.assertEqual(rc, 1)
-        self.assertGreaterEqual(clock.t, 20)
-        self.assertIn("::error::host did not become quiet within 20s", out.getvalue())
-        self.assertIn("host at refusal:", out.getvalue())
-        state = json.loads((self.root / "host-state.json").read_text())
-        self.assertEqual(state["quiet"]["runnable_mean"], 19)
-        self.assertIn("host did not become quiet", state["refused"])
 
     def test_precheck_fails_a_gpu_conflict_before_waiting_for_quiet(self) -> None:
         foreign = self.spawn([SLEEP, "60"])

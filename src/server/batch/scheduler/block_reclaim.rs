@@ -68,6 +68,13 @@ pub(super) trait PagedBlockReclaimer {
     /// chunk runs, so a row short only by these blocks waits a tick instead of
     /// being shed.
     fn reserved_blocks(&self) -> usize;
+    /// Release blocks held by something no request needs, such as the decode
+    /// pad rows a padded CUDA step keeps open (#3667). [`reclaim_blocks`]
+    /// calls it before anything is evicted or preempted, so spare blocks are
+    /// always the first to go. `true` when anything was released.
+    fn release_spare_blocks(&mut self) -> bool {
+        false
+    }
 }
 
 /// What one reclaim pass did.
@@ -75,6 +82,8 @@ pub(super) trait PagedBlockReclaimer {
 pub(super) struct ReclaimOutcome {
     /// `need` blocks are acquirable now.
     pub fits: bool,
+    /// Spare blocks (decode pad rows) were released first.
+    pub released_spare: bool,
     /// Prompt-cache entries evicted.
     pub evicted: usize,
     /// Queued requests whose adopted prefix was dropped.
@@ -84,7 +93,9 @@ pub(super) struct ReclaimOutcome {
 }
 
 /// Reclaim pool blocks until at least `need` are acquirable, or no further
-/// reclamation is possible. Evicts cold prompt-cache prefixes first, then
+/// reclamation is possible. Releases spare blocks first
+/// ([`PagedBlockReclaimer::release_spare_blocks`]), then evicts cold
+/// prompt-cache prefixes, then
 /// (when `drop_queued` is set) drops prefixes queued requests adopted, then
 /// preempts running sequences while more than `preempt_floor` remain active.
 /// The order is by what each step throws away: an unused cache entry, a
@@ -101,6 +112,10 @@ pub(super) struct ReclaimOutcome {
 /// back to the same point. Decode and the chunk reservation set `drop_queued`
 /// (the alternative is shedding or preempting); admission does not, since a
 /// queued request can simply wait rather than cost another one its hit.
+///
+/// Used by: [`reserve_decode_blocks`], [`reserve_chunk_blocks`] and
+/// `admission_watermark::admit_with_watermark`, the single choke point every
+/// block reclaim goes through.
 pub(super) fn reclaim_blocks<R: PagedBlockReclaimer + ?Sized>(
     r: &mut R,
     need: usize,
@@ -110,6 +125,11 @@ pub(super) fn reclaim_blocks<R: PagedBlockReclaimer + ?Sized>(
 ) -> ReclaimOutcome {
     let room = |r: &R| r.free_blocks().is_none_or(|free| free >= need);
     let mut outcome = ReclaimOutcome::default();
+    // 0. Release blocks nothing needs (decode pad rows, #3667). Every loop
+    //    below rechecks the room, so this may leave nothing else to do.
+    if !room(r) {
+        outcome.released_spare = r.release_spare_blocks();
+    }
     // 1. Evict cold cross-request prefixes; releasing their pins frees blocks.
     while !room(r) && r.evict_cold_prefix() {
         outcome.evicted += 1;
@@ -237,6 +257,9 @@ impl<R: PagedBlockReclaimer + ?Sized> PagedBlockReclaimer for Unreserved<'_, R> 
     fn reserved_blocks(&self) -> usize {
         0
     }
+    fn release_spare_blocks(&mut self) -> bool {
+        self.0.release_spare_blocks()
+    }
 }
 
 /// Reserve the `need` blocks the parked chunked prefill's next chunk will
@@ -323,6 +346,18 @@ impl PagedBlockReclaimer for BatchScheduler {
     fn reserved_blocks(&self) -> usize {
         self.chunked_prefill_reserved_blocks()
     }
+
+    fn release_spare_blocks(&mut self) -> bool {
+        if self.decode_pad_rows.is_empty() {
+            return false;
+        }
+        // A prebuilt lookahead ran its forward over the pad rows; every
+        // reclaim caller tears it down already, so this is a no-op kept for
+        // the invariant (#632).
+        self.discard_lookahead();
+        self.release_decode_pad_rows();
+        true
+    }
 }
 
 impl BatchScheduler {
@@ -353,7 +388,13 @@ impl BatchScheduler {
                     seq.prefill_start_offset,
                     splits,
                     cursor,
-                    self.prefill_chunk_for_tick(),
+                    // Under a token budget a piece can be as long as the
+                    // planner's ceiling, not the contended chunk (#3670).
+                    if self.budget_engaged() {
+                        self.prefill_chunk_policy.alone
+                    } else {
+                        self.prefill_chunk_for_tick()
+                    },
                     caps,
                 )
             };
@@ -372,6 +413,26 @@ impl BatchScheduler {
                 .pool()
                 .paged_blocks_to_append(seq.seq_id, remaining + pad)
         })
+    }
+
+    /// Free `need` blocks for the parked chunked prefill's next piece without
+    /// costing any request its work: release spare decode pad rows and evict
+    /// cold prompt-cache prefixes, never preempt and never drop a queued
+    /// request's adopted prefix. Reads the pool figure, since the parked
+    /// prefill's own reservation is what it is reclaiming for. Used by the
+    /// per-step token budget (#3670) before it shortens a continuation.
+    pub(super) fn reclaim_chunk_blocks_without_preemption(&mut self, need: usize) -> bool {
+        if Unreserved(&mut *self)
+            .free_blocks()
+            .is_none_or(|free| free >= need)
+        {
+            return true;
+        }
+        // Eviction changes nothing a prebuilt lookahead read, but releasing
+        // pad rows does; the budgeted step has discarded it already, so this
+        // keeps the #632 invariant explicit at no cost.
+        self.discard_lookahead();
+        reclaim_blocks(&mut Unreserved(self), need, usize::MAX, None, false).fits
     }
 
     /// Paged blocks acquirable without reclaim once the parked chunked
@@ -414,6 +475,7 @@ impl BatchScheduler {
             need,
             free_before = free_before.unwrap_or_default(),
             free_after = self.engine.pool().free_paged_block_budget().unwrap_or_default(),
+            released_pad_rows = outcome.released_spare,
             evicted_prefixes = outcome.evicted,
             dropped_adoptions = outcome.dropped_adoptions,
             preempted = outcome.preempted,
@@ -445,6 +507,8 @@ impl BatchScheduler {
         if free_before.is_none_or(|free| free >= need) {
             return None;
         }
+        // Under pressure the reclaim loop releases decode pad rows (#3667)
+        // before it evicts any prefix or preempts any request.
         self.discard_lookahead();
         let reservation = reserve_decode_blocks(self, seq_ids, tokens_per_row);
         if let Some(outcome) = reservation.reclaim {
@@ -452,6 +516,7 @@ impl BatchScheduler {
                 need,
                 free_before = free_before.unwrap_or_default(),
                 free_after = self.available_paged_blocks().unwrap_or_default(),
+                released_pad_rows = outcome.released_spare,
                 evicted_prefixes = outcome.evicted,
                 dropped_adoptions = outcome.dropped_adoptions,
                 preempted = outcome.preempted,
