@@ -315,6 +315,57 @@ fn write_u8_previews(
     Ok(paths)
 }
 
+/// Image and JSON attachments use fixed names, so they can never overwrite
+/// `meta.json`, `keypoints.json` or a map preview.
+fn validate_attachments(output: &DenseOutput) -> Result<()> {
+    let mut names = std::collections::BTreeSet::new();
+    for (name, image) in &output.images {
+        ensure!(
+            name == "input" && names.insert(name.as_str()),
+            "unsupported or duplicate image output name {name}"
+        );
+        ensure!(
+            image.width() > 0 && image.height() > 0,
+            "image output {name} is empty"
+        );
+    }
+    for (name, _) in &output.documents {
+        ensure!(
+            name == "camera" && names.insert(name.as_str()),
+            "unsupported or duplicate JSON output name {name}"
+        );
+    }
+    Ok(())
+}
+
+/// Write each attachment over a file or symlink of the same name.
+///
+/// `input.png` and `camera.json` are deliberately not on the stale-artifact
+/// list: they are common names for a user's own files, and a family that
+/// does not produce them (every family except IDOL) must leave them alone.
+/// IDOL writes both on every run, so a rerun never leaves a stale copy.
+fn write_attachments(output_dir: &Path, output: &DenseOutput) -> Result<Vec<PathBuf>> {
+    let mut written = Vec::new();
+    for (name, image) in &output.images {
+        let path = output_dir.join(format!("{name}.png"));
+        remove_owned_file(&path)?;
+        image
+            .save(&path)
+            .with_context(|| format!("write {}", path.display()))?;
+        written.push(path);
+    }
+    for (name, document) in &output.documents {
+        let path = output_dir.join(format!("{name}.json"));
+        remove_owned_file(&path)?;
+        let file =
+            std::fs::File::create(&path).with_context(|| format!("create {}", path.display()))?;
+        serde_json::to_writer_pretty(file, document)
+            .with_context(|| format!("write {}", path.display()))?;
+        written.push(path);
+    }
+    Ok(written)
+}
+
 /// Write the stable dense-prediction file contract and return every written path.
 pub fn write_dense_output(
     output_dir: &Path,
@@ -341,6 +392,7 @@ pub fn write_dense_output(
         }
     }
     super::geometry_output::validate(output)?;
+    validate_attachments(output)?;
     remove_stale_owned_artifacts(output_dir)?;
     instances.remove_stale(output_dir)?;
 
@@ -451,6 +503,7 @@ pub fn write_dense_output(
     written.insert(0, safetensors_path);
     written.extend(instances.write(output_dir)?);
     written.extend(super::geometry_output::write(output_dir, output)?);
+    written.extend(write_attachments(output_dir, output)?);
 
     if !output.keypoints.is_empty() {
         let path = output_dir.join("keypoints.json");

@@ -72,7 +72,7 @@ fn bf16_fixture(file: &str, key: &str) -> (Vec<u8>, Vec<f32>) {
 
 /// [`bf16_fixture`] for a safetensors file at any path.
 ///
-/// Used by: Flux2 and Bonsai parity tests.
+/// Used by: Flux2, Bonsai and Flux3 parity tests.
 pub(crate) fn bf16_tensor(path: &Path, key: &str) -> (Vec<u8>, Vec<f32>) {
     let bytes = std::fs::read(path).unwrap();
     let tensors = safetensors::SafeTensors::deserialize(&bytes).unwrap();
@@ -91,7 +91,7 @@ fn f32_fixture(file: &str, key: &str) -> Vec<f32> {
 
 /// [`f32_fixture`] for a safetensors file at any path.
 ///
-/// Used by: Flux2 and Bonsai parity tests.
+/// Used by: Flux2, Bonsai and Flux3 parity tests.
 pub(crate) fn f32_tensor(path: &Path, key: &str) -> Vec<f32> {
     let bytes = std::fs::read(path).unwrap();
     let tensors = safetensors::SafeTensors::deserialize(&bytes).unwrap();
