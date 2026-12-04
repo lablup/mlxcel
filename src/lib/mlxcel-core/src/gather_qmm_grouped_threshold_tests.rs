@@ -215,8 +215,9 @@ fn sorted_gather_keeps_the_per_pair_path_below_the_default_rows_per_expert() {
     if skip() {
         return;
     }
-    // N = 704 (not a multiple of 128) runs qmm_naive per pair, N = 256 runs
-    // qmm_sm80 per pair on sm_80 and later.
+    // N = 704 (not a multiple of 128) runs gather_qmv per pair (qmm_naive
+    // with MLXCEL_GATHER_QMM_ONE_ROW_QMV=0), N = 256 runs qmm_sm80 per pair on
+    // sm_80 and later.
     for (n, k) in [(704, 2816), (256, 2048)] {
         let experts = 8;
         let s = quantize_stack(experts, n, k, 4);
