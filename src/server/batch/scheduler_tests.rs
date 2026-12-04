@@ -549,6 +549,7 @@ fn first_chunk_is_terminal(
         supports_maskless_padded_prefill: false,
         align_prefill: false,
         input: mlxcel_core::prefill_plan::PrefillInput::Tokens,
+        merge_short_tail: false,
     };
     let plan = mlxcel_core::prefill_plan::PrefillPlan::with_prefix(
         prompt_len,

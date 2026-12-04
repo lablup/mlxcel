@@ -228,6 +228,7 @@ pub(crate) fn mtp_prefill_ranges(
         supports_maskless_padded_prefill: false,
         align_prefill: false,
         input: mlxcel_core::prefill_plan::PrefillInput::Tokens,
+        merge_short_tail: false,
     };
     mlxcel_core::prefill_plan::PrefillPlan::with_prefix(len, start, boundary, chunk_size, caps)
         .ranges()

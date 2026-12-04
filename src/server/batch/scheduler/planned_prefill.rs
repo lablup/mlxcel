@@ -78,14 +78,16 @@ impl BatchScheduler {
         } else {
             PrefillInput::Tokens
         };
-        let caps =
-            PrefillCaps::for_model(self.engine.model(), should_align_prefill()).with_input(input);
+        let chunk = self.prefill_chunk_for_tick();
+        let caps = PrefillCaps::for_model(self.engine.model(), should_align_prefill())
+            .with_input(input)
+            .merging_short_tail_unless_pinned(chunk);
         PrefillPlan::resume_at(
             seq.prompt_tokens.len(),
             seq.prefill_start_offset,
             self.snapshot_splits(seq),
             seq.prefill_offset,
-            self.prefill_chunk_for_tick(),
+            chunk,
             caps,
         )
     }

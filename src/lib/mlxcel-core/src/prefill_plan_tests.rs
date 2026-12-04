@@ -21,6 +21,7 @@ fn tokens(align: bool) -> PrefillCaps {
         supports_maskless_padded_prefill: false,
         align_prefill: align,
         input: PrefillInput::Tokens,
+        merge_short_tail: false,
     }
 }
 
@@ -638,4 +639,89 @@ fn embedding_input_ignores_every_boundary() {
     let plan = PrefillPlan::with_prefix(400, 0, [100, 200], 512, caps);
     assert_eq!(ranges(&plan), vec![0..400]);
     assert!(plan.splits().is_empty());
+}
+
+fn merging(align: bool) -> PrefillCaps {
+    tokens(align).with_short_tail_merge(true)
+}
+
+/// #3052 item 1: a stub tail folds into the piece before it, so 4548 tokens
+/// are 2048 + 2500 and not 2048 + 2048 + 452, which fell back on M5.
+#[test]
+fn a_short_tail_folds_into_the_previous_piece() {
+    let plan = PrefillPlan::new(4548, DEFAULT_PREFILL_CHUNK, merging(true));
+    assert_eq!(ranges(&plan), vec![0..2048, 2048..4548]);
+    // The merged piece is longer than a chunk, which is the trade the issue
+    // asked for; it never grows to the whole prompt.
+    assert_eq!(plan.pieces()[1].range.len(), 2500);
+    assert!(plan.pieces()[1].range.len() < 2 * DEFAULT_PREFILL_CHUNK);
+
+    // A tail that already fills half a chunk stands on its own.
+    let kept = PrefillPlan::new(4096 + 1024, DEFAULT_PREFILL_CHUNK, merging(true));
+    assert_eq!(ranges(&kept), vec![0..2048, 2048..4096, 4096..5120]);
+
+    // A whole multiple of the chunk is untouched, and so is a short prompt.
+    assert_eq!(
+        ranges(&PrefillPlan::new(
+            4096,
+            DEFAULT_PREFILL_CHUNK,
+            merging(true)
+        )),
+        vec![0..2048, 2048..4096]
+    );
+    assert_eq!(
+        ranges(&PrefillPlan::new(700, DEFAULT_PREFILL_CHUNK, merging(true))),
+        vec![0..700]
+    );
+}
+
+/// The merge is a policy of the default chunk, not of a shape the operator
+/// pinned: without the cap the planner must keep every piece it built.
+#[test]
+fn the_tail_merge_is_off_unless_the_caller_asks_for_it() {
+    let pinned = PrefillPlan::new(4548, DEFAULT_PREFILL_CHUNK, tokens(true));
+    assert_eq!(
+        ranges(&pinned),
+        vec![0..2048, 2048..4096, 4096..4548],
+        "an unpinned chunk still keeps the plain split unless the merge is on"
+    );
+}
+
+/// A snapshot boundary must keep ending its piece; the merge only ever folds
+/// the tail of the last segment, never across a boundary.
+///
+/// The input that makes this testable is a last segment that is a single
+/// short piece: 800 tokens with a snapshot at 700 and chunk 512 gives
+/// `[0..512, 512..700, 700..800]`, and the 100-token tail is under half a
+/// chunk. Folding it into `512..700` would look correct in piece count and
+/// destroy the snapshot the prompt cache describes, so the merge must decline.
+#[test]
+fn the_tail_merge_never_crosses_a_snapshot_boundary() {
+    let merged = PrefillPlan::with_prefix(800, 0, [700], 512, merging(false));
+    assert_eq!(
+        ranges(&merged),
+        vec![0..512, 512..700, 700..800],
+        "700 must stay a piece end"
+    );
+
+    // Within one segment the same rule still applies, so the merge is not
+    // simply disabled: 1300 tokens after a boundary at 700 does fold its
+    // 88-token stub.
+    let folded = PrefillPlan::with_prefix(1300, 0, [700], 512, merging(false));
+    assert_eq!(
+        ranges(&folded),
+        vec![0..512, 512..700, 700..1300],
+        "the last segment's stub folds into that segment's chunk"
+    );
+    assert_eq!(
+        ranges(&PrefillPlan::with_prefix(
+            1300,
+            0,
+            [700],
+            512,
+            tokens(false)
+        )),
+        vec![0..512, 512..700, 700..1212, 1212..1300],
+        "without the merge the stub stands alone"
+    );
 }
