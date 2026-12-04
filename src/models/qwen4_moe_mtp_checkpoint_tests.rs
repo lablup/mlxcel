@@ -21,7 +21,9 @@
 //! `weight_scale_inv`), the official bf16 build (fused
 //! `experts.gate_up_proj`) and the mlx-vlm `oQ4e-mtp` build (stacked
 //! `switch_mlp`, per-module 8-bit overrides). The builds that drop the head
-//! (`-4bit`, `-4bit-text`) are refused by name.
+//! (`-4bit`, `-4bit-text`) are refused by name. The last test, which needs
+//! no checkpoint, pins the family to the B=1 MTP gate by Apple GPU
+//! generation.
 
 use std::path::{Path, PathBuf};
 
@@ -138,6 +140,54 @@ fn qwen4_moe_builds_without_the_head_are_refused_by_name() {
             mlxcel_core::drafter::resolve_drafter_kind(&dir, None).ok(),
             Some(mlxcel_core::drafter::DrafterKind::Mtp),
             "{name}"
+        );
+    }
+}
+
+/// The B=1 MTP gate by Apple GPU generation (issue #1217) applies to this
+/// family unchanged: `qwen4_exp` and `qwen4_moe` load on the same
+/// batch-capable `Qwen4ExpModel`, so the static default keeps MTP off on
+/// generation 13 (M1, M2), where a multi-token verify does not amortize, and
+/// on from M3. The adaptive policy falls back to that default for an
+/// ambiguous profile, which is where the `oQ4e-mtp` pairing measured on an
+/// M1 Ultra landed (estimated speedup 1.14); the FP8 pairing's 0.73 declines
+/// on any host. `MLXCEL_ENABLE_MTP_B1=1` still forces the burst on.
+#[test]
+fn qwen4_moe_mtp_follows_the_apple_gpu_generation_gate() {
+    use mlxcel_core::generate::LanguageModel;
+    use mlxcel_core::hardware::AppleSiliconGen;
+
+    use crate::server::batch::mtp_policy::{classify_speedup, resolve_verdict};
+    use crate::server::batch::speculative_burst::mtp_b1_default;
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let fixture = crate::models::qwen4_exp::parity_tests::fixture("model");
+    let model = crate::models::qwen4_exp::parity_tests::tiny_model(&fixture);
+    let batching = model.supports_batching();
+    assert!(batching, "the qwen4_exp-family target is batch-capable");
+
+    for (chip, on_by_default) in [
+        (AppleSiliconGen::M1, false),
+        (AppleSiliconGen::M2, false),
+        (AppleSiliconGen::M3, true),
+        (AppleSiliconGen::M4, true),
+        (AppleSiliconGen::M5, true),
+    ] {
+        let wide = chip.wide_quantized_projections();
+        let static_default = mtp_b1_default(None, batching, wide);
+        assert_eq!(static_default, on_by_default, "{chip:?}");
+        assert_eq!(
+            resolve_verdict(Some(classify_speedup(1.14)), static_default),
+            on_by_default,
+            "ambiguous profile on {chip:?}"
+        );
+        assert!(
+            !resolve_verdict(Some(classify_speedup(0.73)), static_default),
+            "unfavorable profile on {chip:?}"
+        );
+        assert!(
+            mtp_b1_default(Some("1"), batching, wide),
+            "{chip:?} forced on"
         );
     }
 }
