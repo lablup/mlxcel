@@ -247,7 +247,7 @@ pub(crate) fn values(a: &mlxcel_core::MlxArray) -> Vec<f32> {
 
 /// `||a - b|| / ||b||`.
 ///
-/// Used by: the ERNIE-Image parity tests.
+/// Used by: the ERNIE-Image and FLUX.3 parity tests.
 pub(crate) fn rel_rms(a: &[f32], b: &[f32]) -> f64 {
     assert_eq!(a.len(), b.len());
     let num: f64 = a.iter().zip(b).map(|(x, y)| f64::from(x - y).powi(2)).sum();
@@ -257,7 +257,7 @@ pub(crate) fn rel_rms(a: &[f32], b: &[f32]) -> f64 {
 
 /// Peak signal-to-noise ratio of two 8-bit images, in dB.
 ///
-/// Used by: the ERNIE-Image parity tests.
+/// Used by: the ERNIE-Image and FLUX.3 parity tests.
 pub(crate) fn psnr(a: &[u8], b: &[u8]) -> f64 {
     assert_eq!(a.len(), b.len());
     let mse = a
@@ -287,7 +287,8 @@ pub(crate) fn fnv1a32_bytes(bytes: &[u8]) -> u32 {
 /// (`shift` 0 for f32, 16 for bf16 values widened to f32); `u32::MAX` when
 /// the signs differ, which no ulp bound should accept.
 ///
-/// Used by: the Qwen-Image and Ming-Image parity tests.
+/// Used by: the Qwen-Image and Ming-Image parity tests, and the FLUX.3
+/// pipeline tests through [`assert_noise_head`].
 pub(crate) fn ulps(a: f32, b: f32, shift: u32) -> u32 {
     if a == b {
         return 0;
@@ -308,7 +309,8 @@ pub(crate) fn ulps(a: f32, b: f32, shift: u32) -> u32 {
 /// or sampling order still shows in the head, which [`assert_noise_head`]
 /// gates to a few ulps everywhere.
 ///
-/// Used by: the Qwen-Image and Ming-Image parity tests.
+/// Used by: the Qwen-Image and Ming-Image parity tests, the FLUX.3 pipeline
+/// tests.
 pub(crate) fn noise_checksum_is_exact() -> bool {
     use mlxcel_core::hardware::{GpuBackendKind, gpu_backend_kind};
     matches!(gpu_backend_kind(), GpuBackendKind::Cuda)
@@ -316,7 +318,8 @@ pub(crate) fn noise_checksum_is_exact() -> bool {
 
 /// `got` within `max_ulps` of `want`, element by element (see [`ulps`]).
 ///
-/// Used by: the Qwen-Image and Ming-Image parity tests.
+/// Used by: the Qwen-Image and Ming-Image parity tests, the FLUX.3 pipeline
+/// tests.
 pub(crate) fn assert_noise_head(got: &[f32], want: &[f32], shift: u32, max_ulps: u32, label: &str) {
     assert_eq!(got.len(), want.len(), "{label}");
     for (i, (g, w)) in got.iter().zip(want).enumerate() {

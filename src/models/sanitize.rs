@@ -1591,8 +1591,9 @@ fn modelopt_quantization_config(
 /// compressed-tensors NVFP4 one, whose triplets its loader must repack (issue
 /// #2351).
 ///
-/// Used by: [`load_text_weights`], and the Qwen3.5 VLM loader's
-/// `split_qwen3_5_vlm_weights`
+/// Used by: [`load_text_weights`], the Qwen3.5 VLM loader's
+/// `split_qwen3_5_vlm_weights`, and Ricursive's loader, which refuses the
+/// export by name
 pub(crate) fn is_modelopt_nvfp4_text_checkpoint(
     config: Option<&Value>,
     model_dir: &std::path::Path,
@@ -2381,8 +2382,9 @@ pub fn load_and_sanitize_weights<P: AsRef<std::path::Path>>(
 /// active-pipeline lookup is compiled out entirely).
 ///
 /// Used by: text model `load()` (all 60+ entry points in src/models/),
-/// stage_executor pipeline (deepseek_v3, glm4, glm_moe_dsa, llama,
-/// llama4, mistral, mixtral, qwen3), tensor_parallel llama_runtime
+/// stage_executor pipeline (deepseek_v3, deepseek_v32, glm4, glm_moe_dsa,
+/// llama (also the qwen2 stage), llama4, mistral, mixtral, qwen3,
+/// qwen3_moe), tensor_parallel llama_runtime
 pub fn load_text_weights<P: AsRef<std::path::Path>>(
     model_dir: P,
     transform: Option<&dyn mlxcel_core::weights::WeightTransform>,
@@ -2705,6 +2707,14 @@ fn is_talkie_config(config: &Value) -> bool {
     config.get("model_type").and_then(Value::as_str) == Some("talkie")
 }
 
+/// Whether `config` describes a Ricursive (Ripple) checkpoint
+/// (`model_type: ricursive`).
+///
+/// Used by: [`bf16_to_f16_at_load`].
+fn is_ricursive_config(config: &Value) -> bool {
+    config.get("model_type").and_then(Value::as_str) == Some("ricursive")
+}
+
 /// Whether `config` describes an Inkling checkpoint: the HMLP-wrapped
 /// `inkling_mm_model`, the standalone `inkling` text model, or a config whose
 /// `text_config` is `inkling_text`. `inkling2` is a different family.
@@ -2792,6 +2802,13 @@ pub fn bf16_to_f16_at_load(is_quantized: bool, config: Option<&Value>) -> bool {
     // 1.46e5 and its MLP output 3.36e5 before the 0.024 `mlp_gain`, measured
     // with mlx-lm on bf16. An f16 load overflows those to inf.
     if config.is_some_and(is_talkie_config) {
+        return false;
+    }
+    // Ricursive (Ripple, issue #3224) stays in its checkpoint dtype. mlx-vlm
+    // runs it in bf16, and its `value_res_lambda` scalars must stay f32 or
+    // bf16: an f16 cast made the loader refuse every layer. The residual
+    // stream also carries the 71.55 `embed_scale` through 80 layers.
+    if config.is_some_and(is_ricursive_config) {
         return false;
     }
     if pre_ampere_cuda() {
@@ -3234,6 +3251,51 @@ mod tests {
         ));
         assert!(!bf16_to_f16_at_load(false, Some(&talkie)));
         assert!(!bf16_to_f16_at_load(true, Some(&talkie)));
+    }
+
+    /// Ricursive keeps its checkpoint dtype (issue #3224) on every arm that
+    /// would otherwise cast: Apple Silicon for unquantized checkpoints, and
+    /// on CUDA the `MLXCEL_CUDA_F16_NORMALIZE` opt-in (pre-Ampere parts also
+    /// cast quantized ones). The opt-in is set here so the CUDA arm is
+    /// exercised on Ampere and later too.
+    #[test]
+    fn ricursive_configs_keep_checkpoint_dtype() {
+        let _guard = crate::test_support::env_lock::env_lock();
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> =
+            ["MLXCEL_CUDA_F16_NORMALIZE", "MLXCEL_KEEP_BF16"]
+                .into_iter()
+                .map(|name| (name, std::env::var_os(name)))
+                .collect();
+        // SAFETY: tests are serialized through `env_lock`.
+        unsafe {
+            std::env::set_var("MLXCEL_CUDA_F16_NORMALIZE", "1");
+            std::env::remove_var("MLXCEL_KEEP_BF16");
+        }
+        let ripple = serde_json::json!({
+            "model_type": "ricursive",
+            "architectures": ["RicursiveForCausalLM"]
+        });
+        let quantized = serde_json::json!({
+            "model_type": "ricursive",
+            "quantization": {"group_size": 64, "bits": 4}
+        });
+        let unquantized = !bf16_to_f16_at_load(false, Some(&ripple));
+        let packed = !bf16_to_f16_at_load(true, Some(&quantized));
+        // SAFETY: tests are serialized through `env_lock`.
+        unsafe {
+            for (name, value) in saved {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+        assert!(is_ricursive_config(&ripple));
+        assert!(!is_ricursive_config(
+            &serde_json::json!({"model_type": "exaone4"})
+        ));
+        assert!(unquantized, "an unquantized Ripple checkpoint was cast");
+        assert!(packed, "a quantized Ripple checkpoint was cast");
     }
 
     #[test]

@@ -478,6 +478,26 @@ const STANDALONE_ARCHITECTURE_FAMILIES: &[StandaloneArchitectureFamily] = &[
         drafters: NO_DRAFTERS,
         kv_modes: KV_FP16,
     },
+    // Checked against mlx-vlm on CUDA (GB10) only, so Metal is partial.
+    StandaloneArchitectureFamily {
+        id: "flux3",
+        display_name: "FLUX.3 Image Klein",
+        category: "image generation",
+        model_types: &["flux3"],
+        aliases: &["flux3-klein", "flux3-klein-base", "flux-3-image-klein"],
+        runtimes: IMAGE_GENERATE,
+        modalities_in: TEXT_IMAGE,
+        output: OutputKind::Image,
+        backends: BackendSupport {
+            metal: BackendStatus::Partial,
+            cuda: BackendStatus::Supported,
+            rocm: ROCM_FIRST_PASS,
+        },
+        tensor_parallel: false,
+        pipeline_parallel: false,
+        drafters: NO_DRAFTERS,
+        kv_modes: KV_FP16,
+    },
     StandaloneArchitectureFamily {
         id: "z_image",
         display_name: "Z-Image",
@@ -680,6 +700,7 @@ const PIPELINE_PARALLEL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Llama4VLM,
     ModelType::Mixtral,
     ModelType::DeepSeekV3,
+    ModelType::DeepSeekV32,
     ModelType::GptOss,
     ModelType::Gemma3,
     ModelType::Gemma4,
@@ -688,7 +709,9 @@ const PIPELINE_PARALLEL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Glm4Moe,
     ModelType::Glm4MoeLite,
     ModelType::GlmMoeDsa,
+    ModelType::Qwen2,
     ModelType::Qwen3,
+    ModelType::Qwen3Moe,
     ModelType::Qwen3Next,
     ModelType::Qwen35,
     ModelType::Qwen35VLM,
@@ -829,6 +852,7 @@ impl ModelType {
             ModelType::BailingMoe => "bailing_moe",
             ModelType::BailingMoeLinear => "bailing_moe_linear",
             ModelType::BailingHybrid => "bailing_hybrid",
+            ModelType::BailingMoeV3 => "bailing_moe_v3",
             ModelType::Omoikane => "omoikane",
             ModelType::Afmoe => "afmoe",
             ModelType::Arcee => "arcee",
@@ -860,6 +884,7 @@ impl ModelType {
             ModelType::Flint => "flint",
             ModelType::Laguna => "laguna",
             ModelType::Limite => "limite",
+            ModelType::Ricursive => "ricursive",
             ModelType::Helium => "helium",
             ModelType::Lille130m => "lille_130m",
             ModelType::K2Horizon => "k2_horizon",
@@ -1051,6 +1076,7 @@ impl ModelType {
             ModelType::DiffusionGemma | ModelType::Llada2Moe => "diffusion",
             ModelType::BailingMoeLinear
             | ModelType::BailingHybrid
+            | ModelType::BailingMoeV3
             | ModelType::Omoikane
             | ModelType::KimiLinear
             | ModelType::KimiK3
@@ -1274,6 +1300,8 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::BailingMoe => &["bailing_moe"],
         ModelType::BailingMoeLinear => &["bailing_moe_linear"],
         ModelType::BailingHybrid => &["bailing_hybrid"],
+        // Same `model_type` as Ling-2.6-flash; `architectures` selects it.
+        ModelType::BailingMoeV3 => &["bailing_hybrid"],
         ModelType::Omoikane => &["omoikane"],
         ModelType::Afmoe => &["afmoe"],
         ModelType::Arcee => &["arcee"],
@@ -1307,6 +1335,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Flint => &["flint"],
         ModelType::Laguna => &["laguna"],
         ModelType::Limite => &["limite"],
+        ModelType::Ricursive => &["ricursive"],
         ModelType::MiniCPM => &["minicpm"],
         ModelType::MiniCPM3 => &["minicpm3"],
         ModelType::StableLM => &["stablelm"],
