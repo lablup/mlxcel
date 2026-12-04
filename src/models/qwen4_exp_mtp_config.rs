@@ -117,6 +117,7 @@ impl Qwen4ExpMtpConfig {
                  (a multi-layer head needs one cache and one rollback capture per layer)"
             ));
         }
+        refuse_unsupported_head_wiring(&text)?;
         let block_size = match object.get("block_size") {
             None | Some(Value::Null) => depth + 1,
             Some(value) => value
@@ -263,6 +264,40 @@ fn read_config(path: &std::path::Path) -> Result<Value, DrafterError> {
     })
 }
 
+/// Refuse the two `mtp` wiring switches this port does not implement, so a
+/// checkpoint that sets them is a named config error instead of a head fed
+/// the wrong embedding table or the wrong hidden state (issue #3769).
+///
+/// `mtp_use_dedicated_embeddings: true` would give the head an embedding
+/// table of its own; the drafter always embeds through the target's table
+/// (bound at `bind()`). A non-null `mtp.mtp_use_hidden_state_from_layer`
+/// would feed the head an intermediate layer's streams; the target hands it
+/// the last layer's pre-mixer streams. Both released `qwen4_moe` checkpoints
+/// set `false` and `null`, and a config that omits either key is accepted.
+fn refuse_unsupported_head_wiring(text: &Map<String, Value>) -> Result<(), String> {
+    match text.get("mtp_use_dedicated_embeddings") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(other) => {
+            return Err(format!(
+                "Qwen4ExpMtpConfig.text_config.mtp_use_dedicated_embeddings = {other} is not \
+                 supported: this drafter embeds its input tokens through the target's embedding \
+                 table"
+            ));
+        }
+    }
+    let layer = text
+        .get("mtp")
+        .and_then(Value::as_object)
+        .and_then(|mtp| mtp.get("mtp_use_hidden_state_from_layer"));
+    match layer {
+        None | Some(Value::Null) => Ok(()),
+        Some(other) => Err(format!(
+            "Qwen4ExpMtpConfig.text_config.mtp.mtp_use_hidden_state_from_layer = {other} is not \
+             supported: this drafter consumes the target's last-layer pre-mixer residual streams"
+        )),
+    }
+}
+
 /// The head's view of a target `quantization` block: the top-level default
 /// scalars (`group_size`, `bits`, `mode`) plus the `mtp.*` module entries
 /// under their stripped names. Every other module entry belongs to the
@@ -283,3 +318,7 @@ fn head_quantization(quantization: &Value) -> Result<Value, String> {
     }
     Ok(Value::Object(head))
 }
+
+#[cfg(test)]
+#[path = "qwen4_moe_mtp_config_tests.rs"]
+mod qwen4_moe_tests;

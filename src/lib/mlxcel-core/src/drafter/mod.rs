@@ -1105,8 +1105,10 @@ pub fn resolve_drafter_kind(
         if has_qwen4_exp_mtp_tensors(model_path)? {
             tracing::info!(
                 drafter = %model_path.display(),
+                model_type = model_type.as_deref().unwrap_or_default(),
                 resolved = %DrafterKind::Mtp,
-                "Auto-detected the qwen4_exp checkpoint's embedded MTP head from mtp.* tensors"
+                "Auto-detected the embedded MTP head of a qwen4_exp-family checkpoint from mtp.* \
+                 tensors"
             );
             return Ok(DrafterKind::Mtp);
         }
