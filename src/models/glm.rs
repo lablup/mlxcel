@@ -74,8 +74,13 @@ pub struct ModelArgs {
     #[serde(default = "default_attention_bias")]
     pub attention_bias: bool,
 
+    /// `None` when the checkpoint omits the field. mlx-lm defaults this to
+    /// `true` while transformers defaults it to `false`, so an absent field is
+    /// ambiguous and has to be resolved against the weights: `from_weights`
+    /// uses the tied embedding when `lm_head.weight` is missing, and honours an
+    /// explicit `false` even then (issue #3783).
     #[serde(default)]
-    pub tie_word_embeddings: bool,
+    pub tie_word_embeddings: Option<bool>,
 
     #[serde(default = "default_max_position_embeddings")]
     pub max_position_embeddings: usize,
@@ -467,7 +472,14 @@ impl GlmModel {
         let norm_weight = get_weight_copy(weights, "model.norm.weight")?;
         let norm = RMSNorm::new(norm_weight, args.rms_norm_eps);
 
-        let lm_head = if args.tie_word_embeddings {
+        // An absent field leaves the export ambiguous: mlx-lm writes MLX
+        // checkpoints without `lm_head` by default, so read the weights too.
+        // An explicit `false` still demands `lm_head`.
+        let tie = match args.tie_word_embeddings {
+            Some(declared) => declared,
+            None => !weights.contains_key("lm_head.weight"),
+        };
+        let lm_head = if tie {
             None
         } else {
             Some(UnifiedLinear::from_weights(

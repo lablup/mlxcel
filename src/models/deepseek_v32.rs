@@ -1130,7 +1130,12 @@ impl DeepSeekV32Model {
                                 }
                                 if !expert_arrays.is_empty() {
                                     let stacked = stack_arrays(&expert_arrays, 0);
-                                    let new_key = format!("{}.mlp.experts.{}.{}", prefix, m, k);
+                                    // Write the plane where `load_stacked_switch_linear`
+                                    // reads it: `{mlp}.switch_mlp.{proj}.{k}`. Leaving
+                                    // it under `mlp.experts` made the stack invisible to
+                                    // the loader, which then looked for the per-expert
+                                    // keys this loop removes (issue #3783).
+                                    let new_key = format!("{}.mlp.switch_mlp.{}.{}", prefix, m, k);
                                     weights.insert(new_key, stacked);
                                     for e in 0..n_routed {
                                         let key =

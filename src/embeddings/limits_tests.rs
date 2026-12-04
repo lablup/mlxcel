@@ -89,3 +89,40 @@ fn resolve_vocab_size_reads_text_vocab_size() {
         131_072
     );
 }
+
+/// Issue #3783 item 3: Granite Embedding Vision accepts ids up to
+/// `text_config.vocab_size + additional_vocab_size`, but the request validator
+/// only knew the text vocab, so the extra ids worked as text and were refused
+/// as token-id inputs.
+#[test]
+fn resolve_vocab_size_adds_the_top_level_additional_vocab() {
+    let loaded = crate::embeddings::stub::stub_loaded_model(false);
+    let config = serde_json::json!({
+        "text_config": { "vocab_size": 262_152 },
+        "additional_vocab_size": 40,
+    });
+    assert_eq!(
+        super::resolve_vocab_size(&config, &loaded.tokenizer),
+        262_192,
+        "262152 text ids plus 40 extra ids"
+    );
+}
+
+/// Without the field the size is unchanged, and a declared `0` is a no-op.
+#[test]
+fn resolve_vocab_size_without_additional_vocab_is_unchanged() {
+    let loaded = crate::embeddings::stub::stub_loaded_model(false);
+    for config in [
+        serde_json::json!({ "text_config": { "vocab_size": 262_152 } }),
+        serde_json::json!({
+            "text_config": { "vocab_size": 262_152 },
+            "additional_vocab_size": 0,
+        }),
+    ] {
+        assert_eq!(
+            super::resolve_vocab_size(&config, &loaded.tokenizer),
+            262_152,
+            "{config} must resolve to the text vocab alone"
+        );
+    }
+}

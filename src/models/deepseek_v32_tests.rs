@@ -983,3 +983,90 @@ fn deepseek_v32_last_row_logits_match_the_full_forward() {
         crate::models::last_row_logits_harness::TOKENS,
     );
 }
+
+/// Issue #3783 item 2: `sanitize_weights` stacked `mlp.experts.{e}.{proj}.{k}`
+/// back under `mlp.experts.{proj}.{k}`, but `load_switch_linear` only reads the
+/// pre-stacked `{mlp}.switch_mlp.{proj}` plane or the per-expert keys — which
+/// the stack removes. The stored plane must land where the loader looks, or a
+/// per-expert checkpoint fails with "Weight not found:
+/// model.layers.1.mlp.experts.0.gate_proj.weight".
+#[test]
+fn sanitize_writes_the_stacked_expert_plane_where_the_loader_reads_it() {
+    use super::DeepSeekV32Model;
+
+    let values = |a: &MlxArray| mlxcel_core::utils::array_to_vec_f32(a);
+
+    for quantized in [false, true] {
+        // One decoder layer holding the routed experts in per-expert form.
+        let mut weights = WeightMap::new();
+        for e in 0..QUANT_EXPERTS {
+            for proj in ["gate_proj", "up_proj", "down_proj"] {
+                let base = format!("model.layers.0.mlp.experts.{e}.{proj}");
+                weights.insert(
+                    format!("{base}.weight"),
+                    f32_weight(&[QUANT_OUT, QUANT_PACKED_IN]),
+                );
+                if quantized {
+                    weights.insert(
+                        format!("{base}.scales"),
+                        f32_weight(&[QUANT_OUT, QUANT_NUM_GROUPS]),
+                    );
+                    weights.insert(
+                        format!("{base}.biases"),
+                        f32_weight(&[QUANT_OUT, QUANT_NUM_GROUPS]),
+                    );
+                }
+            }
+        }
+
+        let mut args = tiny_mla_config(2048);
+        args.n_routed_experts = Some(QUANT_EXPERTS);
+        let sanitized =
+            DeepSeekV32Model::sanitize_weights(weights, &args).expect("experts sanitize");
+
+        // The stack is visible where `load_stacked_switch_linear` reads it...
+        let stacked_key = "model.layers.0.mlp.switch_mlp.gate_proj.weight";
+        assert!(
+            sanitized.contains_key(stacked_key),
+            "quantized={quantized}: the stacked plane must be stored at {stacked_key}"
+        );
+        // ...and the per-expert keys it replaced are gone.
+        assert!(
+            !sanitized.contains_key("model.layers.0.mlp.experts.0.gate_proj.weight"),
+            "quantized={quantized}: the per-expert keys must be consumed"
+        );
+        if quantized {
+            assert!(sanitized.contains_key("model.layers.0.mlp.switch_mlp.gate_proj.scales"));
+            assert!(sanitized.contains_key("model.layers.0.mlp.switch_mlp.gate_proj.biases"));
+        }
+
+        // The loader reads that plane instead of the removed per-expert keys.
+        let stacked = match super::load_switch_linear(
+            &sanitized,
+            QUANT_EXPERTS,
+            "model.layers.0.mlp.experts",
+            "gate_proj",
+            QUANT_GROUP_SIZE,
+            QUANT_BITS,
+        )
+        .expect("the sanitized plane loads")
+        {
+            super::SwitchLinear::Regular { weight } => weight,
+            super::SwitchLinear::Quantized { weight, .. } => weight,
+        };
+
+        // Every expert was seeded with the same `f32_weight`, so the plane must
+        // be that vector repeated once per expert in order: the sanitizer
+        // changes the layout, not the values.
+        let one = values(&f32_weight(&[QUANT_OUT, QUANT_PACKED_IN]));
+        let mut expected = Vec::with_capacity(one.len() * QUANT_EXPERTS);
+        for _ in 0..QUANT_EXPERTS {
+            expected.extend_from_slice(&one);
+        }
+        assert_eq!(
+            values(&stacked),
+            expected,
+            "quantized={quantized}: the plane must concatenate the experts in order"
+        );
+    }
+}

@@ -155,8 +155,14 @@ pub fn resolve_pad_token_id(model_dir: &Path, tokenizer: &MlxcelTokenizer) -> u3
 /// Vocabulary size the request validator checks token-id inputs against:
 /// `config.json` `vocab_size` (top level, then `text_config`, then
 /// `text_vocab_size`), falling back to the tokenizer's own vocabulary.
+///
+/// A top-level `additional_vocab_size` is added on top: families such as
+/// Granite Embedding Vision accept ids up to `vocab_size +
+/// additional_vocab_size` (see `GraniteEmbeddingVision::from_config`), and
+/// without the sum those ids are accepted as text tokens but rejected as
+/// token-id inputs (issue #3783).
 pub fn resolve_vocab_size(config: &Value, tokenizer: &MlxcelTokenizer) -> usize {
-    config
+    let base = config
         .get("vocab_size")
         .or_else(|| config.get("text_config")?.get("vocab_size"))
         .or_else(|| config.get("text_vocab_size"))
@@ -164,7 +170,12 @@ pub fn resolve_vocab_size(config: &Value, tokenizer: &MlxcelTokenizer) -> usize 
         .filter(|&v| v > 0)
         .map(|v| v as usize)
         .or_else(|| tokenizer.hf_tokenizer().map(|t| t.get_vocab_size(true)))
-        .unwrap_or(0)
+        .unwrap_or(0);
+    let additional = config
+        .get("additional_vocab_size")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    base.saturating_add(additional)
 }
 
 /// `config.json` `normalize` flag (default `true`), for families that let

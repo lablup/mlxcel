@@ -150,7 +150,7 @@ fn glm4_9b_config_rotates_half_of_each_head() {
     assert_eq!(args.partial_rotary_factor, 0.5);
     assert_eq!(args.rope_dims(), 64);
     assert!(args.attention_bias);
-    assert!(!args.tie_word_embeddings);
+    assert_eq!(args.tie_word_embeddings, Some(false));
     assert_eq!(args.rms_norm_eps, 1.5625e-07);
     assert_eq!(args.eos_token_ids().unwrap(), vec![151329, 151336, 151338]);
     args.validate().expect("9B config is supported");
@@ -161,7 +161,7 @@ fn glm_edge_config_rotates_the_whole_head_and_ties_the_head() {
     let args: ModelArgs = serde_json::from_str(GLM_EDGE_1_5B_CONFIG).expect("edge config parses");
     assert_eq!(args.partial_rotary_factor, 1.0);
     assert_eq!(args.rope_dims(), 128);
-    assert!(args.tie_word_embeddings);
+    assert_eq!(args.tie_word_embeddings, Some(true));
     assert_eq!(args.rms_norm_eps, 1e-5);
     assert_eq!(args.eos_token_ids().unwrap(), vec![59246, 59253, 59255]);
     args.validate().expect("edge config is supported");
@@ -184,7 +184,9 @@ fn missing_keys_take_the_transformers_glm_config_defaults() {
     assert_eq!(args.rope_theta, 10000.0);
     assert_eq!(args.rms_norm_eps, 1.5625e-07);
     assert!(args.attention_bias);
-    assert!(!args.tie_word_embeddings);
+    // Kept distinct from an explicit `false`: mlx-lm defaults the tying to
+    // `true`, so an absent field may only be resolved against the weights.
+    assert_eq!(args.tie_word_embeddings, None);
     assert_eq!(args.eos_token_ids().unwrap(), vec![151329, 151336, 151338]);
 }
 
@@ -582,13 +584,89 @@ fn missing_post_attention_norm_or_lm_head_is_reported_by_name() {
     assert!(err.contains("lm_head"), "{err}");
 }
 
+/// Issue #3783 item 1: an MLX export that omits `tie_word_embeddings` and
+/// drops `lm_head` must load, using the tied embedding, because mlx-lm's
+/// default is tied while transformers' is untied.
+#[test]
+fn absent_tie_word_embeddings_uses_the_tied_embedding_when_lm_head_is_missing() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let t = tables();
+    let tokens = [0i32, 3, 7];
+
+    // `tiny_args` sets the field; drop it to model the MLX export.
+    let mut config = minimal(json!({
+        "num_hidden_layers": LAYERS,
+        "rms_norm_eps": EPS,
+        "attention_bias": true
+    }));
+    config
+        .as_object_mut()
+        .unwrap()
+        .remove("tie_word_embeddings");
+    let args = parse(config.clone()).unwrap();
+    assert_eq!(args.tie_word_embeddings, None, "the field must be absent");
+
+    // `tables()` has no `lm_head.weight`, so this is the failing case on main.
+    let model = GlmModel::from_weights(&t.weight_map(), &args)
+        .expect("an absent field with no lm_head must tie the embedding");
+    assert!(model.lm_head.is_none());
+
+    // The tied head is the embedding matrix, so the logits match the tied
+    // reference forward exactly rather than only approximately.
+    let tied_args = tiny_args(json!({}));
+    let tied = GlmModel::from_weights(&t.weight_map(), &tied_args).expect("tied model");
+    let got = mlxcel_logits(&model, &tokens);
+    let want = mlxcel_logits(&tied, &tokens);
+    assert!(
+        max_abs_diff(&got, &want) == 0.0,
+        "tied forward must be byte-identical: {}",
+        max_abs_diff(&got, &want)
+    );
+    assert_eq!(got.len(), tokens.len());
+}
+
+/// Issue #3783 item 1: an absent field does not override a real `lm_head`,
+/// and an explicit `false` still demands one.
+#[test]
+fn lm_head_wins_over_an_absent_field_and_false_still_demands_it() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut t = tables();
+    // `lm_head` of shape [V, H], distinct from the embedding.
+    t.add("lm_head.weight".into(), &[V, H], 0.25, 0.4);
+
+    let mut config = minimal(json!({
+        "num_hidden_layers": LAYERS,
+        "rms_norm_eps": EPS,
+        "attention_bias": true
+    }));
+    config
+        .as_object_mut()
+        .unwrap()
+        .remove("tie_word_embeddings");
+    let absent = parse(config).unwrap();
+    let model = GlmModel::from_weights(&t.weight_map(), &absent)
+        .expect("an absent field with lm_head present loads");
+    assert!(
+        model.lm_head.is_some(),
+        "a present lm_head must be used when the field is absent"
+    );
+
+    // An explicit `false` without `lm_head.weight` is still an error.
+    let mut weights = t.weight_map();
+    weights.remove("lm_head.weight");
+    let err = GlmModel::from_weights(&weights, &tiny_args(json!({"tie_word_embeddings": false})))
+        .err()
+        .expect("explicit false without lm_head must fail");
+    assert!(err.contains("lm_head"), "{err}");
+}
+
 #[test]
 fn glm_edge_v_config_parses_as_the_text_decoder() {
     let args: ModelArgs = serde_json::from_str(GLM_EDGE_V_2B_CONFIG).expect("edge-v config parses");
     assert!(args.has_vision_tower());
     // The text decoder is GLM-Edge's: whole-head rotation, tied head.
     assert_eq!(args.rope_dims(), 128);
-    assert!(args.tie_word_embeddings);
+    assert_eq!(args.tie_word_embeddings, Some(true));
     assert_eq!(args.eos_token_ids().unwrap(), vec![59246, 59253, 59255]);
     args.validate()
         .expect("a vision_config does not refuse the text decoder");
