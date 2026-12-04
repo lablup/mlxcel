@@ -114,10 +114,32 @@ pub(crate) fn requantize_expert_projection(
     block: usize,
     lut: &MlxArray,
 ) -> Result<(), String> {
+    let mut capability_checked = false;
     for expert in 0..num_experts {
         let module = format!("{prefix}.experts.{expert}.{projection}");
         if weights.contains_key(&format!("{module}{FP8_BLOCK_SCALE_SUFFIX}")) {
+            if !capability_checked {
+                // The target layout is mxfp8; refuse by name on a backend that
+                // cannot run it, as `requantize_block_fp8_weights` does.
+                crate::models::fp8_block::require_native_mxfp8("Qwen4-Exp FP8 experts")?;
+                capability_checked = true;
+            }
             requantize_block_fp8_pair(weights, &module, block, lut)?;
+            continue;
+        }
+        let weight_key = format!("{module}.weight");
+        let Some(weight) = weights.get(&weight_key) else {
+            // Stop at the first absent expert instead of probing the whole
+            // configured count: `stack_per_expert` reports it by name.
+            break;
+        };
+        if mlxcel_core::array_dtype(weight) == dtype::UINT8
+            && !weights.contains_key(&format!("{module}.scales"))
+        {
+            return Err(format!(
+                "Qwen4-Exp checkpoint stores {weight_key} as raw FP8 bytes but has no \
+                 {module}{FP8_BLOCK_SCALE_SUFFIX} sidecar to read them by"
+            ));
         }
     }
     Ok(())
@@ -136,7 +158,7 @@ pub(crate) fn realize_stacked(weights: &WeightMap, prefix: &str, projection: &st
 /// Read a per-tensor n-gram `weight_scale` as one finite, non-zero `f32`.
 fn read_scalar_scale(key: &str, scale: &MlxArray) -> Result<f32, String> {
     let shape = mlxcel_core::array_shape(scale);
-    if shape.iter().product::<i32>() != 1 {
+    if !shape.iter().all(|&dim| dim == 1) {
         return Err(format!(
             "Qwen4-Exp {key} must be a scalar, got shape {shape:?}"
         ));
@@ -237,12 +259,17 @@ pub(crate) fn convert_ngram_tables(
 
 /// The per-tensor row scale [`convert_ngram_tables`] left for `table`, if any.
 ///
+/// The sanitizer refuses checkpoint tensors under [`ROW_SCALE_SUFFIX`], so the
+/// value here is the one the FP8 pass wrote; it is still validated as a
+/// finite, non-zero scalar so a bad entry is a load error, not an MLX abort.
+///
 /// Used by: the PLE n-gram table (`ShardedEmbedding`) constructors.
-pub(crate) fn ngram_row_scale(weights: &WeightMap, table: &str) -> Option<f32> {
-    let scale = weights.get(&format!("{table}{ROW_SCALE_SUFFIX}"))?;
-    let scale = mlxcel_core::reshape(&mlxcel_core::astype(scale, dtype::FLOAT32), &[]);
-    mlxcel_core::eval(&scale);
-    Some(mlxcel_core::item_f32(&scale))
+pub(crate) fn ngram_row_scale(weights: &WeightMap, table: &str) -> Result<Option<f32>, String> {
+    let key = format!("{table}{ROW_SCALE_SUFFIX}");
+    match weights.get(&key) {
+        None => Ok(None),
+        Some(scale) => read_scalar_scale(&key, scale).map(Some),
+    }
 }
 
 /// Refuse any tensor that still holds raw FP8 after sanitize: a leftover

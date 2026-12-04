@@ -379,7 +379,13 @@ fn a_block_fp8_expert_without_its_sidecar_is_refused() {
     let (mut fp8_weights, _) = moe_checkpoint();
     fp8_weights.remove(&format!("{LAYER}.experts.2.up_proj.weight_scale_inv"));
     let (config, block) = resolved(&full_config(true));
-    assert!(sanitize(fp8_weights, &config, options(block, false)).is_err());
+    let error = sanitize(fp8_weights, &config, options(block, false))
+        .err()
+        .expect("an expert without its sidecar must be refused");
+    assert!(
+        error.contains("experts.2.up_proj") && error.contains("weight_scale_inv"),
+        "the refusal names the expert and its missing sidecar: {error}"
+    );
 }
 
 const TABLE: &str = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
@@ -703,4 +709,115 @@ fn the_embedded_mtp_head_requantizes_its_fp8_experts() {
     let error = Qwen4ExpMtpDraftModel::sanitize_weights(&mut weights, EXPERTS, None)
         .expect_err("undeclared FP8 must be refused");
     assert!(error.contains("weight_scale_inv"), "{error}");
+}
+
+/// Dense n-gram shards with a non-unit `weight_scale`, in the checkpoint's
+/// raw key layout.
+fn dense_ngram_checkpoint() -> (WeightMap, Vec<f32>) {
+    let mut rng = Rng(0x0002_3768);
+    let mut weights = WeightMap::new();
+    let mut values = Vec::new();
+    for shard in 0..SHARDS {
+        let part: Vec<f32> = (0..SHARD_ROWS * ROW_WIDTH).map(|_| rng.unit()).collect();
+        weights.insert(
+            format!("{TABLE}.shard_{shard}.weight"),
+            dense(&part, &[SHARD_ROWS, ROW_WIDTH]),
+        );
+        values.extend(part);
+    }
+    weights.insert(format!("{TABLE}.weight_scale"), bf16_scalar(NGRAM_SCALE));
+    (weights, values)
+}
+
+/// [`SKIP_NGRAM_SCALE_ENV`] is scoped to the FP8 table: a dense table still
+/// gets its `weight_scale` with the switch on.
+#[test]
+fn the_skip_switch_leaves_a_dense_table_scaled() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let (config, _) = resolved(&full_config(false));
+    let (weights, values) = dense_ngram_checkpoint();
+    let loaded = sanitize(weights, &config, options(None, true))
+        .unwrap_or_else(|error| panic!("dense sanitize: {error}"));
+    let stored = read_f32(&loaded.text[&format!("{CANONICAL_TABLE}.shards.0.weight")]);
+    for (k, (actual, raw)) in stored.iter().zip(&values).enumerate() {
+        let wanted = raw * NGRAM_SCALE;
+        assert!(
+            (actual - wanted).abs() <= 1e-7,
+            "element {k}: {actual} != {wanted}; the dense table lost its scale"
+        );
+    }
+}
+
+/// With `ple_storage` the switch cannot bypass the refusal of a non-unit
+/// scale the external table has no place for.
+#[test]
+fn the_skip_switch_does_not_bypass_the_external_table_refusal() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut full = full_config(false);
+    full["text_config"]["ple_storage"] = json!({"manifest": "ple.json"});
+    let (config, _) = resolved(&full);
+    assert!(config.ple_storage.is_some());
+    let (weights, _) = dense_ngram_checkpoint();
+    let error = sanitize(weights, &config, options(None, true))
+        .err()
+        .expect("a non-unit scale with an external table must be refused");
+    assert!(error.contains("weight_scale"), "{error}");
+}
+
+/// A checkpoint tensor under the loader-reserved row-scale suffix is refused
+/// rather than trusted as the n-gram row scale.
+#[test]
+fn a_checkpoint_row_scale_tensor_is_refused() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    for fp8 in [false, true] {
+        let (config, block) = resolved(&full_config(fp8));
+        let (mut weights, _) = dense_ngram_checkpoint();
+        weights.insert(
+            format!("{TABLE}{ROW_SCALE_SUFFIX}"),
+            dense(&[4.0, 4.0], &[2]),
+        );
+        let error = sanitize(weights, &config, options(block, false))
+            .err()
+            .expect("a reserved-suffix tensor must be refused");
+        assert!(error.contains(ROW_SCALE_SUFFIX), "{error}");
+    }
+}
+
+/// A non-scalar row scale is a load error from the table constructor, not a
+/// scalar reshape abort in MLX.
+#[test]
+fn a_non_scalar_row_scale_is_a_load_error() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut weights = WeightMap::new();
+    weights.insert(
+        format!("{CANONICAL_TABLE}{ROW_SCALE_SUFFIX}"),
+        dense(&[4.0, 4.0], &[2]),
+    );
+    let error = ngram_row_scale(&weights, CANONICAL_TABLE).expect_err("not a scalar");
+    assert!(error.contains("scalar"), "{error}");
+}
+
+/// The per-expert FP8 pass stops at the first absent expert instead of
+/// probing the whole configured count, so an overstated `num_experts` costs
+/// nothing before the stacking step names the missing tensor.
+#[test]
+fn the_expert_pass_does_not_probe_past_the_stored_experts() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut weights = WeightMap::new();
+    let lut = crate::models::fp8_block::e4m3_lookup_table();
+    let started = std::time::Instant::now();
+    requantize_expert_projection(
+        &mut weights,
+        "model.layers.0.mlp",
+        "gate_proj",
+        1 << 40,
+        SUPPORTED_FP8_BLOCK,
+        &lut,
+    )
+    .expect("nothing to requantize");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "probed {:?}",
+        started.elapsed()
+    );
 }

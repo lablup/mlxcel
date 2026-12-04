@@ -300,7 +300,7 @@ impl ShardedEmbedding {
             })
             .collect::<Vec<_>>();
         let mut table = Self::from_parts(weights, config, &parts, row_width)?;
-        table.row_scale = super::fp8::ngram_row_scale(weights, prefix);
+        table.row_scale = super::fp8::ngram_row_scale(weights, prefix)?;
         Ok(table)
     }
 
@@ -320,7 +320,7 @@ impl ShardedEmbedding {
             .map(|(head, &rows)| (format!("{prefix}.{head}"), rows as u64))
             .collect::<Vec<_>>();
         let mut table = Self::from_parts(weights, config, &parts, row_width)?;
-        table.row_scale = super::fp8::ngram_row_scale(weights, prefix);
+        table.row_scale = super::fp8::ngram_row_scale(weights, prefix)?;
         Ok(table)
     }
 

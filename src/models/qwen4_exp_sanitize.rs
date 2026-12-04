@@ -149,6 +149,19 @@ pub fn sanitize_weights_with(
         ));
     }
 
+    // The row scale is written only by the FP8 pass; a checkpoint tensor
+    // under that name would otherwise rescale the n-gram table.
+    if let Some(key) = weights
+        .keys()
+        .find(|key| key.ends_with(fp8::ROW_SCALE_SUFFIX))
+    {
+        return Err(format!(
+            "Qwen4-Exp checkpoint tensor `{key}` uses the reserved suffix `{}`, which only the \
+             loader's FP8 n-gram pass may write",
+            fp8::ROW_SCALE_SUFFIX
+        ));
+    }
+
     let mut text = WeightMap::new();
     let mut vision = WeightMap::new();
     for (key, value) in weights {
@@ -203,12 +216,22 @@ pub fn sanitize_weights_with(
             fp8::convert_ngram_tables(&mut text, !options.skip_ngram_weight_scale)?;
         }
     }
+    // The switch is scoped to the FP8 table, whose scale `convert_ngram_tables`
+    // consumes above. A dense or affine table keeps its scale, and with
+    // `ple_storage` a non-unit scale is still refused below.
     if options.skip_ngram_weight_scale {
-        tracing::warn!(
-            "{}: the n-gram table loads without its weight_scale",
-            fp8::SKIP_NGRAM_SCALE_ENV
-        );
-        text.retain(|key, _| !key.ends_with(".ngram_embedding.weight_scale"));
+        if options.fp8_block.is_some() && config.ple_storage.is_none() {
+            tracing::warn!(
+                "{}: the FP8 n-gram table loads without its weight_scale",
+                fp8::SKIP_NGRAM_SCALE_ENV
+            );
+        } else {
+            tracing::warn!(
+                "{} has no effect: it applies only to a vendor FP8 n-gram table loaded from the \
+                 checkpoint shards",
+                fp8::SKIP_NGRAM_SCALE_ENV
+            );
+        }
     }
 
     layout::apply_ngram_weight_scale(&mut text, config.ple_storage.is_some())
