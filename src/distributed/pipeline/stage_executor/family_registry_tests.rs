@@ -78,6 +78,26 @@ fn qwen3_next_family_is_registered() {
 }
 
 #[test]
+fn issue_2404_families_are_registered_with_stable_names() {
+    // Floor test for the Qwen3 MoE, Qwen2 and DeepSeek-V3.2 stage families
+    // (#2404). The names are the cluster-handshake identifiers; changing or
+    // dropping one without bumping the pipeline capability protocol version
+    // would break running multi-host deployments of that family.
+    let families: HashSet<StageFamily> = supported_families().iter().copied().collect();
+    for (family, name) in [
+        (StageFamily::Qwen3Moe, "qwen3_moe"),
+        (StageFamily::Qwen2, "qwen2"),
+        (StageFamily::DeepSeekV32, "deepseek_v32"),
+    ] {
+        assert!(
+            families.contains(&family),
+            "StageFamily::{family:?} must appear in supported_families()",
+        );
+        assert_eq!(family.name(), name);
+    }
+}
+
+#[test]
 fn all_stage_family_variants_have_stable_names() {
     // If a new variant is added, this match must be updated to give it a
     // stable on-the-wire name. The `#[non_exhaustive]` attribute would

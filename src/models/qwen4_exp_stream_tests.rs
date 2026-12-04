@@ -626,3 +626,37 @@ fn resolve_refuses_streaming_off_metal() {
     let resolved = super::ExpertStream::resolve(dir, 2, 8, 2, 0).expect("auto must not error");
     assert!(resolved.is_none(), "auto must stay resident off Metal");
 }
+
+/// Issue #3767: SSD expert streaming and its memory preflight take every
+/// `qwen4_exp` family spelling. The preflight used to compare the literal
+/// `"qwen4_exp"` and so counted a streaming `qwen4_moe` load as fully
+/// resident.
+#[test]
+fn stream_geometry_accepts_every_family_model_type() {
+    use serde_json::json;
+    for model_type in mlxcel_core::drafter::QWEN4_EXP_FAMILY_MODEL_TYPES {
+        let config = json!({
+            "model_type": model_type,
+            "text_config": {"num_hidden_layers": 40, "num_experts": 256},
+        });
+        assert_eq!(
+            super::stream_geometry(&config),
+            Some((40, 256)),
+            "{model_type}"
+        );
+    }
+    // A flat text-only config carries the sizes at the top level.
+    assert_eq!(
+        super::stream_geometry(
+            &json!({"model_type": "qwen4_moe_text", "num_hidden_layers": 4, "num_experts": 8})
+        ),
+        Some((4, 8))
+    );
+    assert_eq!(
+        super::stream_geometry(&json!({
+            "model_type": "qwen3_5_moe",
+            "text_config": {"num_hidden_layers": 40, "num_experts": 256},
+        })),
+        None
+    );
+}

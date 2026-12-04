@@ -59,7 +59,7 @@ pub(super) fn build_per_layer_bytes(
                 *slot = moe_layer_bytes;
             }
         }
-        "deepseek_v3" | "deepseek_v2" | "deepseek" | "nemotron_h" => {
+        "deepseek_v3" | "deepseek_v32" | "deepseek_v2" | "deepseek" | "nemotron_h" => {
             let experts = expert_count(text, root);
             let first_dense = text
                 .and_then(|t| t.get("first_k_dense_replace"))
@@ -85,6 +85,44 @@ pub(super) fn build_per_layer_bytes(
                 if is_moe {
                     *slot = dense_layer_bytes
                         .saturating_sub(mlp_only)
+                        .saturating_add(expert_block);
+                }
+            }
+        }
+        "qwen3_moe" => {
+            // A layer is MoE unless `mlp_only_layers` lists it or it falls
+            // off the `decoder_sparse_step` cadence, the rule
+            // `models::qwen3_moe::DecoderLayer` applies; the others keep the
+            // `intermediate_size` dense MLP the base cost already prices.
+            let experts = expert_count(text, root);
+            let step = text
+                .and_then(|t| t.get("decoder_sparse_step"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| root.get("decoder_sparse_step").and_then(|v| v.as_u64()))
+                .unwrap_or(1) as usize;
+            let mlp_only: Vec<u64> = text
+                .and_then(|t| t.get("mlp_only_layers"))
+                .or_else(|| root.get("mlp_only_layers"))
+                .and_then(|v| v.as_array())
+                .map(|layers| layers.iter().filter_map(|v| v.as_u64()).collect())
+                .unwrap_or_default();
+            let dense_intermediate = text
+                .and_then(|t| t.get("intermediate_size"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| root.get("intermediate_size").and_then(|v| v.as_u64()))
+                .unwrap_or(hidden_size * 4);
+            let moe_intermediate = moe_intermediate_size(text, root).unwrap_or(dense_intermediate);
+            let expert_block =
+                moe_expert_block_bytes(hidden_size, moe_intermediate, experts, bits_per_weight);
+            let dense_mlp = dense_mlp_bytes(hidden_size, dense_intermediate, bits_per_weight);
+            for (i, slot) in out.iter_mut().enumerate() {
+                let is_moe = experts > 0
+                    && step > 0
+                    && !mlp_only.contains(&(i as u64))
+                    && (i + 1).is_multiple_of(step);
+                if is_moe {
+                    *slot = dense_layer_bytes
+                        .saturating_sub(dense_mlp)
                         .saturating_add(expert_block);
                 }
             }

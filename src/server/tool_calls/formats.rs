@@ -2333,6 +2333,20 @@ pub(super) fn minimax_m3_function_schema<'a>(
 /// Returns `(is_close, tag_name, end)` where `end` is the byte index just after
 /// the tag's closing `>`. Returns `None` if the tag has no closing `>` (a
 /// truncated / malformed tail).
+///
+/// The tag name runs to the first whitespace or the closing `>`, so it keeps
+/// every other character: parameter names are JSON object keys, and keys such
+/// as `aws:ResourceTag/team`, `aws:RequestTag/${TagKey}` or `application/json`
+/// are legal. On a well-formed tag the name is exactly what mlx-vlm accepts
+/// with `_TAG_NAME_RE = [^\s<>]+` (Blaizzy/mlx-vlm@2208690a). A trailing `/`
+/// therefore stays in the name (`<x/>` reads as `x/`), as it does upstream,
+/// which has no self-closing form.
+///
+/// Upstream matches the regex against everything between `<` and `>` and
+/// rejects the whole call when it does not match, for example on text after
+/// whitespace such as `<k/v type="s">`. This parser keeps its existing, more
+/// lenient behaviour there: the name ends at the first whitespace and the rest
+/// of the tag is ignored.
 fn minimax_m3_read_tag(s: &str, m: usize) -> Option<(bool, &str, usize)> {
     // `m` indexes the namespace token; skip `]<]minimax[>[<` to reach the tag.
     let after = m + MINIMAX_M3_NS_LT.len();
@@ -2344,7 +2358,7 @@ fn minimax_m3_read_tag(s: &str, m: usize) -> Option<(bool, &str, usize)> {
     let end = name_start + gt + 1;
     let name_slice = &region[..gt];
     let name_len = name_slice
-        .find(|c: char| c == '>' || c == '/' || c.is_whitespace())
+        .find(|c: char| c.is_whitespace())
         .unwrap_or(name_slice.len());
     Some((is_close, &name_slice[..name_len], end))
 }
@@ -5352,6 +5366,90 @@ mod tests {
         assert_eq!(result.tool_calls.len(), 1);
         assert_eq!(result.tool_calls[0].name, "f");
         assert_eq!(m3_args(&result, 0)["x"], 1);
+    }
+
+    /// Parameter names are JSON object keys, so a tag name keeps `/`, `$`, `{`
+    /// and `}`: the four keys of mlx-vlm's
+    /// `test_object_keys_with_json_legal_punctuation_are_kept`
+    /// (Blaizzy/mlx-vlm@2208690a), nested the same way under
+    /// `policy -> Condition -> StringEquals`. Cutting the name at `/` read
+    /// `aws:ResourceTag/team` as `aws:ResourceTag` (the close tag was cut the
+    /// same way, so it still matched), so the key lost everything from the `/`.
+    ///
+    /// The value is `team-a` where upstream's test uses `true`, so this test
+    /// is about the key alone and does not depend on how a leaf with no schema
+    /// of its own is read. Upstream expects the string `"true"` for it; that
+    /// reading is tracked in #3739.
+    #[test]
+    fn minimax_m3_object_keys_keep_slash_and_punctuation() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"policy": {"type": "object"}},
+            "required": ["policy"]
+        });
+        let tools = vec![m3_tool("validate_policy", schema)];
+        for key in [
+            "aws:SourceAccount",
+            "aws:ResourceTag/team",
+            "aws:RequestTag/${TagKey}",
+            "application/json",
+        ] {
+            let condition = m3_el("Condition", &m3_el("StringEquals", &m3_el(key, "team-a")));
+            let output = m3_block(&[("validate_policy", &m3_el("policy", &condition))]);
+            let result = try_minimax_m3(&output, Some(&tools)).unwrap();
+            assert!(result.errors.is_empty(), "{key}: {:?}", result.errors);
+            assert_eq!(result.tool_calls.len(), 1, "{key}");
+            assert_eq!(result.tool_calls[0].name, "validate_policy");
+            assert_eq!(
+                m3_args(&result, 0),
+                serde_json::json!({"policy": {"Condition": {"StringEquals": {key: "team-a"}}}}),
+                "{key}"
+            );
+        }
+    }
+
+    /// Boundaries of the same rule: sibling keys that differ only after a `/`
+    /// stay distinct (the old cut merged them into one name), a repeated
+    /// slashed key still folds into an array, a key ending in `/` reads whole
+    /// (`<x/>` is the name `x/`, as upstream, which has no self-closing form),
+    /// and whitespace still ends the name. The last case is this parser's own
+    /// leniency, kept from before: upstream rejects a tag with text after the
+    /// name (`<k/v type="s">`) and fails the call.
+    #[test]
+    fn minimax_m3_slashed_keys_are_distinct_fold_and_end_at_whitespace() {
+        let body = [
+            m3_el("aws:ResourceTag", "base"),
+            m3_el("aws:ResourceTag/team", "a"),
+            m3_el("aws:ResourceTag/env", "prod"),
+            m3_el("a/b/c", "x"),
+            m3_el("a/b/c", "y"),
+            m3_el("path/", "p"),
+        ]
+        .concat();
+        let result = try_minimax_m3(&m3_block(&[("f", &body)]), None).unwrap();
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            m3_args(&result, 0),
+            serde_json::json!({
+                "aws:ResourceTag": "base",
+                "aws:ResourceTag/team": "a",
+                "aws:ResourceTag/env": "prod",
+                "a/b/c": ["x", "y"],
+                "path/": "p",
+            })
+        );
+
+        // An attribute after the name is not part of it. mlxcel-only
+        // leniency: upstream rejects this tag and with it the whole call.
+        let spaced = format!(
+            "{MINIMAX_M3_NS}<k/v type=\"s\">1{MINIMAX_M3_NS}</k/v>{}",
+            m3_el("next", "2")
+        );
+        let result = try_minimax_m3(&m3_block(&[("f", &spaced)]), None).unwrap();
+        assert_eq!(
+            m3_args(&result, 0),
+            serde_json::json!({"k/v": 1, "next": 2})
+        );
     }
 
     // ------------------------------------------------------------------

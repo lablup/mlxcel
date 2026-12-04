@@ -162,6 +162,7 @@ pub mod baichuan;
 pub mod bailing_hybrid;
 pub mod bailing_moe;
 pub mod bailing_moe_linear;
+pub mod bailing_moe_v3;
 pub mod bert;
 // Facade: the two config types are re-exported from `bert`, so callers keep
 // one public path (`models::bert::BertArgs`).
@@ -188,6 +189,8 @@ pub mod deepseek_v3;
 pub mod deepseek_v32;
 pub mod deepseek_v4;
 pub mod deepseek_v41;
+/// DeepSeek-V4.1 bundled DSpark drafter (issue #3262).
+pub mod deepseek_v41_dspark;
 /// Dense Qwen3 and Llama as DSpark speculative-decoding targets (issue #3261).
 pub mod dense_speculative;
 pub mod diffusion_gemma;
@@ -362,6 +365,7 @@ pub(crate) mod raon_mhc;
 pub(crate) mod raon_rda;
 pub mod reasoning_effort_steering;
 pub mod recurrent_gemma;
+pub mod ricursive;
 pub mod rwkv7;
 pub mod seed_oss;
 pub mod siglip_text;
@@ -405,6 +409,7 @@ pub use baichuan::BaichuanModel;
 pub use bailing_hybrid::BailingHybridModel;
 pub use bailing_moe::BailingMoeModel;
 pub use bailing_moe_linear::BailingMoeLinearModel;
+pub use bailing_moe_v3::BailingMoeV3Model;
 pub use bitnet::BitNetModel;
 pub use cohere::CohereModel;
 pub use cohere_compass::CohereCompassTextModel;
@@ -551,6 +556,7 @@ pub use qwen3_vl_moe::Qwen3VLMoeModel;
 pub use qwen4_exp::Qwen4ExpModel;
 pub use raon1_mini::Raon1MiniModel;
 pub use recurrent_gemma::GriffinModel;
+pub use ricursive::{RicursiveModel, RicursiveWrapper};
 pub use rwkv7::Rwkv7;
 pub(crate) use sanitize::{
     Gemma4WeightBacking, config_has_quantization_metadata, is_modelopt_nvfp4_text_checkpoint,
@@ -782,8 +788,13 @@ pub enum ModelType {
     /// Ant Group Ling-2.6-flash (`bailing_hybrid`): GLA linear attention
     /// interleaved with absorbed MLA every `layer_group_size`-th layer, a
     /// float32 GLA state and a `-inf` group-limited router mask. Ling-3.x
-    /// shares the `model_type` but is a different architecture and is refused.
+    /// shares the `model_type` but is a different architecture (see
+    /// [`ModelType::BailingMoeV3`]).
     BailingHybrid,
+    /// Ant Group Ling-3.0 (`bailing_hybrid` + `BailingMoeV3ForCausalLM`): Kimi
+    /// delta attention interleaved with head-gated absorbed MLA every
+    /// `layer_group_size`-th layer, feeding the group-limited sigmoid MoE.
+    BailingMoeV3,
     /// Omoikane (`omoikane`): Gated DeltaNet layers interleaved with MLA
     /// layers, dense or group-limited routed FFNs, and a dropped MTP layer.
     Omoikane,
@@ -850,6 +861,7 @@ pub enum ModelType {
     Laguna, // Poolside Laguna XS / S (hybrid sliding/full MoE with NVFP4 experts)
 
     Limite, // Paradigma Limite (MUDD dense connections, sliding/NoPE-global, sigmoid-softcapped head)
+    Ricursive, // Ricursive Ripple (sandwich norms, sliding RoPE / NoPE-global, value residuals)
 
     // Other Transformer models
     Lille130m, // Lille 130M (fused-QKV GQA, in-sublayer RMSNorm, traditional RoPE)
@@ -1118,6 +1130,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::BailingMoe,
     ModelType::BailingMoeLinear,
     ModelType::BailingHybrid,
+    ModelType::BailingMoeV3,
     ModelType::Omoikane,
     ModelType::Afmoe,
     ModelType::Arcee,
@@ -1156,6 +1169,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::Mellum,
     ModelType::Laguna,
     ModelType::Limite,
+    ModelType::Ricursive,
     // Other Transformer models
     ModelType::Helium,
     ModelType::Lille130m,
@@ -1412,6 +1426,10 @@ impl ModelType {
                 "Ling-2.6-flash hybrid (GLA + MLA interleave, group-limited MoE)",
                 "Bailing",
             ),
+            ModelType::BailingMoeV3 => (
+                "Ling-3.0 hybrid (KDA + head-gated MLA interleave, group-limited MoE)",
+                "Bailing",
+            ),
 
             // ----- IBM Granite -----
             ModelType::Granite => ("Granite (dense)", "Granite"),
@@ -1635,6 +1653,10 @@ impl ModelType {
             ModelType::Flint => ("Flint (RecursiveSI hybrid MoE)", "MoE (other)"),
             ModelType::Laguna => ("Laguna XS / S (Poolside code, hybrid MoE)", "Specialized"),
             ModelType::Limite => ("Paradigma Limite (MUDD, sliding/global)", "Specialized"),
+            ModelType::Ricursive => (
+                "Ricursive Ripple (sliding/NoPE-global, value residuals)",
+                "Specialized",
+            ),
             ModelType::StableLM => ("StableLM", "Specialized"),
             ModelType::Baichuan => ("Baichuan", "Specialized"),
             ModelType::MiniCPM => ("MiniCPM 1", "Specialized"),
@@ -1923,6 +1945,7 @@ mod metadata_tests {
             BailingMoe,
             BailingMoeLinear,
             BailingHybrid,
+            BailingMoeV3,
             Omoikane,
             Afmoe,
             Arcee,
@@ -1954,6 +1977,7 @@ mod metadata_tests {
             Flint,
             Laguna,
             Limite,
+            Ricursive,
             Helium,
             Lille130m,
             K2Horizon,

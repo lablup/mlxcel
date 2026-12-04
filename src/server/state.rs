@@ -771,6 +771,15 @@ pub(crate) fn attach_native_chat_renderer_for_model(
     if let Some(renderer) = &mut chat_template.deepseek_vl2 {
         renderer.tokenizer = Some(Arc::clone(&tokenizer));
     }
+    // Qwen4 (`qwen4_moe`): message text is data to the reference tokenizer
+    // (issue #3767). The model directory decides, so an operator template
+    // override does not switch the tokenization the checkpoint was trained on.
+    if model_dir.is_some_and(super::qwen4_chat_segments::model_uses_data_segments)
+        && let Some(encoder) =
+            super::qwen4_chat_segments::Qwen4SegmentEncoder::new(Arc::clone(&tokenizer))
+    {
+        chat_template.attach_qwen4_segments(Arc::new(encoder));
+    }
     if let Some(renderer) = super::kimi_k3_chat::KimiK3Renderer::new(Arc::clone(&tokenizer)) {
         tracing::info!("Kimi K3 tiktoken vocabulary detected; using the native XTML chat renderer");
         let renderer = match model_dir

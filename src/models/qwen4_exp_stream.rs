@@ -402,18 +402,30 @@ pub fn resident_weight_bytes(model_dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// `(num_hidden_layers, num_experts)` of a `config.json` whose checkpoint can
+/// stream its routed experts: any member of the `qwen4_exp` family
+/// (`mlxcel_core::drafter::QWEN4_EXP_FAMILY_MODEL_TYPES`, issue #3767).
+/// `None` for another family or a config without those sizes.
+///
+/// Used by: [`preflight_resident_bytes`], `mlxcel prepare-expert-stream`.
+pub fn stream_geometry(config: &serde_json::Value) -> Option<(usize, usize)> {
+    if !mlxcel_core::drafter::config_is_qwen4_exp_family(config) {
+        return None;
+    }
+    let text = config.get("text_config").unwrap_or(config);
+    Some((
+        text["num_hidden_layers"].as_u64()? as usize,
+        text["num_experts"].as_u64()? as usize,
+    ))
+}
+
 /// What the memory preflight should count as resident for `model_dir` when
 /// it will stream: the non-expert weights plus the arena. `None` keeps the
 /// usual whole-checkpoint figure.
 pub fn preflight_resident_bytes(model_dir: &Path) -> Option<u64> {
     let config: serde_json::Value =
         serde_json::from_slice(&std::fs::read(model_dir.join("config.json")).ok()?).ok()?;
-    if config["model_type"].as_str() != Some("qwen4_exp") {
-        return None;
-    }
-    let text = config.get("text_config").unwrap_or(&config);
-    let layers = text["num_hidden_layers"].as_u64()? as usize;
-    let num_experts = text["num_experts"].as_u64()? as usize;
+    let (layers, num_experts) = stream_geometry(&config)?;
     let request = StreamRequest::parse(std::env::var(EXPERT_STREAM_ENV).ok().as_deref()).ok()?;
     if load_surgery_active() {
         return None;
