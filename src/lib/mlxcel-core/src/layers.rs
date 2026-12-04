@@ -5790,11 +5790,13 @@ pub fn metal4_causal_attention(
 /// (`mla/decode.rs`, `mla/prefill.rs`), `prefill_sdpa.rs`, `window_sdpa.rs`,
 /// the image-generation blocks, the encoder-only models (BERT, ModernBERT,
 /// EmbeddingGemma2, MistralContrastive), Gemma4, LLaDA2-MoE, Qwen3-Next, Qwen4-Exp, and several
-/// vision encoders and detectors.
+/// vision encoders and detectors. Qwen3 calls it directly only from its
+/// cache-free explicit-position path (`Attention::forward_at_positions`, the
+/// FLUX.3 text conditioner); its generation path goes through `cache.attend`.
 ///
-/// Not used by Llama3, Qwen3, Gemma2 or Gemma3 directly: the first, second
-/// and fourth call `cache.attend`, and Gemma2 calls [`attention_from_ptr`] and
-/// `causal_attention`. A change here still reaches all four.
+/// Not used by Llama3, Gemma2 or Gemma3 directly: the first and third call
+/// `cache.attend`, and Gemma2 calls [`attention_from_ptr`] and
+/// `causal_attention`. A change here still reaches all three.
 ///
 /// The direct caller set is too large to enumerate by name without going
 /// stale, so the groups above are a summary. Regenerate the exact list with

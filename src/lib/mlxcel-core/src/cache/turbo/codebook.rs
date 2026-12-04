@@ -336,7 +336,31 @@ pub(crate) fn boundary_indices_on_device(
         "boundary_indices_on_device: boundaries must be 1-D with 1..=255 values; \
          got shape {boundary_shape:?}"
     );
-    let above = ffi::greater(&ffi::expand_dims(x, -1), boundaries);
+    // Metal floating-point comparisons may flush subnormals to zero. Compare
+    // signed integer order keys so adjacent values remain distinct at zero.
+    // The magnitude mapping also gives both signed zeros the same key.
+    let zero = ffi::from_slice_i32(&[0], &[]);
+    let mask = ffi::from_slice_i32(&[i32::MAX], &[]);
+    let infinity = ffi::from_slice_i32(&[f32::INFINITY.to_bits() as i32], &[]);
+    let order_key = |value: &MlxArray| {
+        let bits = ffi::view(&ffi::astype(value, dtype::FLOAT32), dtype::INT32);
+        let magnitude = ffi::bitwise_and(&bits, &mask);
+        let ordered = ffi::where_cond(
+            &ffi::less(&bits, &zero),
+            &ffi::negative(&magnitude),
+            &magnitude,
+        );
+        (ordered, magnitude)
+    };
+    let (values, magnitude) = order_key(x);
+    let (limits, _) = order_key(boundaries);
+    // Boundaries are finite codebook midpoints. Map input NaNs below them.
+    let values = ffi::where_cond(
+        &ffi::greater(&magnitude, &infinity),
+        &ffi::negative(&infinity),
+        &values,
+    );
+    let above = ffi::greater(&ffi::expand_dims(&values, -1), &limits);
     ffi::astype(&ffi::sum_axis(&above, -1, false), dtype::UINT8)
 }
 

@@ -109,6 +109,17 @@ single-process only, and a layer-truncated local copy (lower
 layers past it) is the single-host check for loading, shapes and finite logits.
 Its output text is meaningless by construction.
 
+A pipeline stage is built by a per-family stage executor. These stage families
+exist, named as a cluster advertises them at handshake (`supported_families()`
+in `src/distributed/pipeline/stage_executor/mod.rs`): `deepseek_v3`,
+`deepseek_v32`, `gemma3`, `gemma4`, `gemma4_vlm`, `glm4`, `glm4_moe`,
+`glm4_moe_lite`, `glm_moe_dsa`, `gpt_oss`, `jamba`, `llama` (also IQuest-Coder),
+`llama4` (text and VLM checkpoints), `mistral`, `mixtral`, `nemotron_h`,
+`qwen2`, `qwen3`, `qwen3_5`, `qwen3_5_moe`, `qwen3_5_moe_vlm`, `qwen3_5_vlm`,
+`qwen3_moe` and `qwen3_next`. `--pp-size` and `--pp-layers` refuse any other
+`model_type` at load. Only the `llama` family composes a LoRA adapter on a
+pipeline stage.
+
 ### In-process CLI path
 
 ```bash
