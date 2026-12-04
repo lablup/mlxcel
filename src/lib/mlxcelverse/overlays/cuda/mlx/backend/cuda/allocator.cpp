@@ -196,6 +196,18 @@ CudaAllocator::CudaAllocator()
   }
 }
 
+std::atomic<bool>& small_outputs_on_device() {
+  static std::atomic<bool> on{false};
+  return on;
+}
+
+// mlxcel: see `CudaAllocator::malloc_async`. Called by the step-graph
+// capture (src/lib/mlxcelverse/kernels/step_graph.cpp) around the captured
+// evaluation.
+void mlxcel_set_small_outputs_on_device(bool on) {
+  small_outputs_on_device().store(on, std::memory_order_relaxed);
+}
+
 Buffer
 CudaAllocator::malloc_async(size_t size, int device, cudaStream_t stream) {
   if (size == 0) {
@@ -210,7 +222,15 @@ CudaAllocator::malloc_async(size_t size, int device, cudaStream_t stream) {
     size = page_size * ((size + page_size - 1) / page_size);
   }
 
-  if (size <= small_block_size || stream == nullptr) {
+  // mlxcel: while a decode step is captured into a CUDA graph (#3668), a
+  // GPU output of at most 8 bytes goes to device memory instead of the
+  // managed scalar pool. The graph keeps such a buffer and reads it on every
+  // replay, while the host keeps allocating its next steps' scalars in the
+  // same managed pages, so each replay paid a page fault per shared page
+  // (about 200 us each on a B200).
+  const bool capturing = stream != nullptr &&
+      small_outputs_on_device().load(std::memory_order_relaxed);
+  if ((size <= small_block_size && !capturing) || stream == nullptr) {
     device = -1;
   }
   if (device == -1 && size > small_block_size) {
@@ -219,7 +239,10 @@ CudaAllocator::malloc_async(size_t size, int device, cudaStream_t stream) {
 
   // Find available buffer from cache.
   std::unique_lock lock(mutex_);
-  CudaBuffer* buf = buffer_cache_.reuse_from_cache(size);
+  // A capture takes fresh buffers: the cache can hand out a managed buffer
+  // a host array freed, which the graph would then keep reading.
+  CudaBuffer* buf =
+      capturing ? nullptr : buffer_cache_.reuse_from_cache(size);
   if (!buf) {
     // If we have a lot of memory pressure try to reclaim memory from the cache.
     auto cache_size = buffer_cache_.cache_size();
@@ -233,7 +256,7 @@ CudaAllocator::malloc_async(size_t size, int device, cudaStream_t stream) {
     }
 
     // Try the scalar pool first
-    if (size <= small_block_size) {
+    if (size <= small_block_size && device == -1) {
       buf = scalar_pool_.malloc();
     }
     lock.unlock();
@@ -299,6 +322,14 @@ void CudaAllocator::free(Buffer buffer) {
 
   std::unique_lock lock(mutex_);
   active_memory_ -= buf->size;
+  // mlxcel: a device scalar exists only for a captured decode step (see
+  // `malloc_async`). Cached, it would be handed to a host scalar request,
+  // which moves it to a new managed allocation each time (a
+  // `cudaMallocManaged` per request; prefill fell from 4050 to 2000 tok/s).
+  if (buf->device >= 0 && buf->size <= small_block_size) {
+    free_cuda_buffer(buf);
+    return;
+  }
   if (buffer_cache_.cache_size() < max_pool_size_) {
     buffer_cache_.recycle_to_cache(buf);
   } else {

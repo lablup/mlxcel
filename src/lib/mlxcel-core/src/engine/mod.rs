@@ -46,6 +46,7 @@ use crate::{MlxArray, UniquePtr};
 pub mod decode_graphs;
 mod direct;
 mod direct_decode;
+mod direct_decode_graphs;
 mod direct_decode_rows;
 mod lookahead;
 mod padding;

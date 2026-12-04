@@ -418,3 +418,15 @@ s37-13,2026-12-04,37-paged-split,logit trace,split vs dense,test-fast,on,README 
 s37-14,2026-12-04,37-paged-split,logit trace,split vs dense,test-fast,on,architecture.md 256,decided disagreement,1,of 168,v2 also 1 of 168
 s37-15,2026-12-04,37-paged-split,nsys,GPU busy per token paged vs dense W4A4,test-fast,on,graph trace,busy,7.81,ms/tok,dense 7.64; 5.1 vs 4.1 graphs per token
 s37-16,2026-12-04,37-paged-split,model,v2 vector loads (parked),test-fast,on,pp512/tg256 warmup200,kernel,17,us,unchanged; bit-identical
+s38-01,2026-12-04,38-direct-graphs,model,replay W4A4 (before is_equivalent),test-fast,on,pp512/tg256 warmup200,decode,101.97,tok/s,every step a parameter mismatch (MlxcelNvfp4GeluMlp)
+s38-02,2026-12-04,38-direct-graphs,model,replay W4A4 with managed constants,test-fast,on,pp512/tg256 warmup200,decode,72.39,tok/s,UM page faults about 200 us each in q/k/v norms
+s38-03,2026-12-04,38-direct-graphs,model,replay W4A4 + small weights device at load,test-fast,on,pp512/tg256 warmup200,decode,80.19,tok/s,dead end
+s38-04,2026-12-04,38-direct-graphs,model,replay W4A4 + scalar pool preferred cpu / gpu,test-fast,on,pp512/tg256 warmup200,decode,80.40,tok/s,gpu 59.59; dead end
+s38-05,2026-12-04,38-direct-graphs,model,replay W4A4 device constants (device scalars cached),test-fast,on,pp512/tg256 warmup200,prefill,1989,tok/s,decode 129.46; 62 extra cudaMallocManaged
+s38-06,2026-12-04,38-direct-graphs,model,replay W4A4 final,test-fast,on,pp512/tg256 warmup200,decode,129.40,tok/s,prefill 4246; also 128.76 (prefill 4233)
+s38-07,2026-12-04,38-direct-graphs,model,eager pipeline W4A4 (MLXCEL_DECODE_GRAPH_PIPELINE=0),test-fast,on,pp512/tg256 warmup200,decode,115.60,tok/s,also 115.84
+s38-08,2026-12-04,38-direct-graphs,model,replay W16,test-fast,on,pp512/tg256 warmup200,decode,106.82,tok/s,eager 108.46
+s38-09,2026-12-04,38-direct-graphs,verify,MLXCEL_DECODE_GRAPHS=verify W4A4 and W16,test-fast,on,300 greedy tokens,mismatches,0,steps,text identical to replay
+s38-10,2026-12-04,38-direct-graphs,server,W4A4 c=1 default sampling,test-fast,on,512x128 serving_compare,TPOT,12.77,ms,c=8 254.0 tok/s
+s38-11,2026-12-04,38-direct-graphs,server,W4A4 c=1 temperature 0,test-fast,on,512x128 serving_compare,TPOT,12.32,ms,c=8 270.8 tok/s 25.54 ms
+s38-12,2026-12-04,38-direct-graphs,server,W16 c=1 default sampling,test-fast,on,512x128 serving_compare,TPOT,14.69,ms,c=8 221.6 tok/s

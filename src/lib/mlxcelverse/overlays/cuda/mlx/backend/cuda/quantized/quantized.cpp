@@ -1122,6 +1122,14 @@ class MlxcelNvfp4GeluMlp : public UnaryPrimitive {
   const char* name() const override {
     return "MlxcelNvfp4GeluMlp";
   }
+
+  // The primitive carries no parameters: every shape comes from its inputs,
+  // which a captured decode step (#3668) already keys by shape and address.
+  // Without this the default `false` made every replay of a W4A4 step fall
+  // back to evaluation.
+  bool is_equivalent(const Primitive&) const override {
+    return true;
+  }
 };
 
 } // namespace

@@ -806,6 +806,28 @@ The W4A4 gap that remains is not kernel time: nsys gives 7.81 ms of GPU work per
 
 Two attempts on the v2 kernel changed nothing: vector loads with two keys in flight in its CUDA port (bit-identical, parked as `src/lib/mlxcelverse/parked/cuda-paged-v2-vector-loads.patch`), and passing the page-table scalars as template arguments instead of reading them from managed memory. In the standalone benchmark neither more loads in flight nor removing the page indirection moved the v2 partial kernel either, which is why the replacement is a different decomposition rather than a tuned v2.
 
+## Step 38: decode-graph replay in the raw-completion engine, and why the first replay was slower
+
+Step 37 left the W4A4 gap on the host: every paged decode step rebuilt its MLX CUDA graphs (about 330 `cudaGraphAddKernelNode` per token). #3668 already answers a server decode step by launching a captured graph (`DecodeGraphs`), and #3669 pipelines it, but only the scheduler used either. `DirectEngine::decode_pipelined` (`mlxcel generate`, `mlxcel-bench-decode`, the inference session) now submits each greedy step through `Engine::submit_graph_padded` and feeds the next step its token on the device (`step_inputs::stage_i32_from_device`), the same three halves the scheduler's `graph_pipeline` has; a pipelined replay is read from its pinned readback and waited for before any teardown. `MLXCEL_DECODE_GRAPH_PIPELINE=0` keeps the eager pipeline.
+
+Three things stood between that and a speedup:
+
+1. `MlxcelNvfp4GeluMlp` (the W4A4 MLP primitive, Step 19) had no `is_equivalent`, and the default is `false`, so the replay check refused every W4A4 step as a parameter mismatch and evaluated it. It has no parameters and now says so.
+2. With every step replayed, decode fell to 72 tok/s. nsys showed the q/k/v `rms_norm_small` kernels of each layer stretched to 150 to 225 us, together with unified-memory migrations (`copyKind` 11 and 12, cause "page fault") of about 38 pages, roughly 18 a token in each direction. Logging `cudaMallocManaged` showed the pages hold small managed allocations: the 512 and 1024-byte q/k norm weights and other arrays under 16 KB, which `cudaMallocManaged` packs several to a page. The graph reads its captured buffer of each small host-built constant (a content-keyed leaf) on every replay while the host keeps allocating and writing the next step's arrays in the same pages, so each host write pulls the page back and the graph's next read faults it in. The capture (`step_graph.cpp`) now points each such leaf at a fresh device copy for the capture and restores it afterwards; the graph keeps the copies (a capture holds every buffer it read that is not address-keyed), and the model's arrays are untouched, so the key does not change. During the capture every allocation is also a fresh device buffer, outputs of 8 bytes or less included, which otherwise come from MLX's managed scalar pool (allocator overlay, `mlxcel_set_small_outputs_on_device`). `MLXCEL_STEP_GRAPH_DEVICE_CONSTANTS=0` captures the managed buffers.
+3. Those device scalars, once freed, went into the allocator's cache, where a host scalar request took them and moved each into a new `cudaMallocManaged` allocation: 62 more such calls in the measured pass, and prefill fell from 4050 to 2000 tok/s. A device scalar is now freed instead of cached.
+
+Two dead ends on the way: moving every checkpoint weight under 16 KB to device memory at load (Step 25's hook) left replay at 80 tok/s, because the Gemma 4 q/k norm weights the graph reads are not among the loaded weights it reaches; a preferred location (CPU or GPU) on the scalar pool gave 80 and 60 tok/s. And `array::data` moves a device buffer to unified memory (`Buffer::raw_ptr`), so the first version of the copy, which read through it, put every copy back into managed memory; the copy reads the CUDA buffers directly.
+
+| pp512/tg256 | eager pipeline (`MLXCEL_DECODE_GRAPH_PIPELINE=0`) | replayed | dense ring |
+|---|---|---|---|
+| W4A4 decode, tok/s | 115.60, 115.84 | 129.46, 129.49, 129.40, 128.76 | 125.95 |
+| W4A4 prefill, tok/s | 4064, 4103 | 4246, 4233 | 4654 |
+| W4A16 decode, tok/s | 108.47, 108.46 | 107.14, 106.82 | 109.84 |
+
+W4A4 decode is the fastest this model has run here, above the dense ring. W4A16 does not gain: its step is GPU-bound, and replay is about 1% slower there. With `MLXCEL_DECODE_GRAPHS=verify`, which replays and also evaluates every step and fails it on a token mismatch, 300 greedy tokens ran without a mismatch for both W4A4 and W4A16, and the text is byte-identical to replay's. It differs from the eager pipeline's text after about 40 tokens: graph steps always take the fused paged read and plan it for the page tier, a different (equally valid) structure than the eager step's.
+
+The server did not move: TPOT at one request 12.77 ms (W4A4) and 14.69 ms (W16), at eight 254.0 and 221.6 output tok/s. `vllm bench serve` sends no temperature, so the server samples with its default and no step is a graph step; with `--client-args "--temperature 0"` it is 12.32 ms and 270.8 tok/s (25.54 ms TPOT), still far from the 7.7 ms a token the bench decodes in. The server's own per-step cost is the next thing to look at.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -853,7 +875,8 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | W4A4 input quantization fused into the post-attention norm (vLLM's fused add/RMSNorm/FP4 quant) | bit-identical but 125.3 against 126.6 tok/s, Step 36; parked (one-CTA norm puts the quantization on one SM) |
 | Paged decode after main's #3668 (CLI and server on the paged pool): lookahead for pool-backed layer state, step-input staging in `DirectEngine`, paged split-KV kernel | done, Step 37 (W4A4 75 to 116 tok/s; dense ring 126.5; server c=1 TPOT 13.50 to 12.89 ms) |
 | Vector loads in the paged v2 partial kernel; page-table scalars as template arguments | no gain, Step 37; parked / reverted |
-| Decode-graph replay (#3668) in the raw-completion engine, to remove the per-step MLX graph rebuild | open, Step 37 |
+| Decode-graph replay (#3668) in the raw-completion engine, to remove the per-step MLX graph rebuild | done, Step 38 (W4A4 115.6 to 129.5 tok/s; W16 108.5 to 107); needed `is_equivalent` on the W4A4 primitive and device copies of captured constants |
+| Server per-step overhead (c=1 greedy TPOT 12.3 ms against 7.7 ms a token in the bench) | open, Step 38 |
 | Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
 | NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
 | Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |

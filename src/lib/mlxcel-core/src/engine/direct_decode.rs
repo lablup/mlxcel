@@ -29,6 +29,11 @@
 //! what the synchronous loop leaves. The token that spends the budget never
 //! has a next forward submitted after it.
 //!
+//! The fused pipeline itself lives in `direct_decode_graphs`: on CUDA, where
+//! decode graphs replay, it submits each step as a decode-graph step
+//! ([`super::Engine::submit_graph_padded`]), so a step that matches a
+//! captured graph is one graph launch instead of a rebuilt MLX graph.
+//!
 //! Eligibility mirrors the scheduler's gate (`BatchScheduler::lookahead_params`)
 //! through the same two rules: [`shared_fused_params`] (the draw is one fused
 //! sample, so no history penalty, mask, override, per-token logprobs or
@@ -55,8 +60,7 @@
 //! sequences outlive a tick (prompt-cache donation, preemption).
 
 use super::direct::{BareHooks, DirectEngine, DirectEngineError, delivers_to_callback};
-use super::lookahead::lookahead_feedback_input;
-use super::rows::{FusedRowGate, shared_fused_params, try_tokens_to_host};
+use super::rows::{FusedRowGate, shared_fused_params};
 use super::{EngineError, RowOutcome, StepBatch, StepRow};
 use crate::cache::{SequenceId, SequenceStateBackend};
 use crate::generate::{LanguageModel, SamplingConfig};
@@ -279,95 +283,6 @@ impl<M: LanguageModel> DirectEngine<M> {
                 return Ok(());
             }
         }
-    }
-
-    /// The lookahead pipeline (see the module docs). Holds at most two
-    /// speculative appends: the forward fed by the last committed token,
-    /// whose draw is still unread, and the next one submitted before the read.
-    fn decode_pipelined<F: FnMut(i32) -> bool>(
-        &mut self,
-        state: &mut DecodeState<'_>,
-        params: &FusedSampleParams,
-        teardown: Teardown,
-        on_token: &mut F,
-    ) -> Result<(), DirectEngineError> {
-        let id = state.id;
-        let input = crate::from_slice_i32(&[state.last_token()?], &[1, 1]);
-        let mut pending = match self.submit_lookahead(id, state.sampling, &input, params) {
-            Ok(tokens) => tokens,
-            Err(err) => {
-                self.unwind_failed_submit(id, &err, 0, teardown)?;
-                return self.decode_sync(state, on_token);
-            }
-        };
-        loop {
-            // `pending` holds token number `generated.len()`; when that one
-            // spends the budget no forward follows it.
-            let spends_budget = state.generated.len() + 1 >= state.max_tokens;
-            let next = if spends_budget {
-                None
-            } else {
-                let input = lookahead_feedback_input(&pending);
-                match self.submit_lookahead(id, state.sampling, &input, params) {
-                    Ok(tokens) => Some(tokens),
-                    Err(err) => {
-                        self.unwind_failed_submit(id, &err, 0, teardown)?;
-                        if self.commit_fused_pending(state, pending, None, teardown, on_token)? {
-                            return Ok(());
-                        }
-                        return self.decode_sync(state, on_token);
-                    }
-                }
-            };
-            if self.commit_fused_pending(state, pending, next.as_deref(), teardown, on_token)? {
-                return Ok(());
-            }
-            match next {
-                Some(tokens) => pending = tokens,
-                // The budget check above and the finish step's length rule
-                // agree, so this is unreachable; the synchronous loop
-                // continues from the committed state if it ever is not.
-                None => return self.decode_sync(state, on_token),
-            }
-        }
-    }
-
-    /// Read and commit the pending draw, shared by normal and failed submits.
-    /// Returns whether the run finished; `next` owns only an uncommitted append.
-    fn commit_fused_pending<F: FnMut(i32) -> bool>(
-        &mut self,
-        state: &mut DecodeState<'_>,
-        pending: UniquePtr<MlxArray>,
-        next: Option<&MlxArray>,
-        teardown: Teardown,
-        on_token: &mut F,
-    ) -> Result<bool, DirectEngineError> {
-        let id = state.id;
-        // Wait only for pending, preserving overlap with the next forward.
-        let host = match try_tokens_to_host(&pending) {
-            Ok(host) => host,
-            Err(msg) => {
-                drop(pending);
-                self.retire(id, next, 1 + i32::from(next.is_some()), teardown)?;
-                return Err(DirectEngineError::Row(msg));
-            }
-        };
-        drop(pending);
-        let before = state.generated.len();
-        let outcome = single(self.engine_mut().finish_rows(&host, &mut [state.row()]))?;
-        if let Some(error) = outcome.error {
-            self.retire(id, next, 1 + i32::from(next.is_some()), teardown)?;
-            return Err(DirectEngineError::Row(error.message().to_string()));
-        }
-        let stopped =
-            delivers_to_callback(&state.generated, before, &outcome) && !on_token(outcome.token);
-        if stopped || outcome.finish.is_some() {
-            if next.is_some() {
-                self.retire(id, next, 1, teardown)?;
-            }
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     /// Submit one pipelined step for `id` on `input` (`[1, 1]`).

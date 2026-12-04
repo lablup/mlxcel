@@ -17,6 +17,7 @@
 #include "step_graph.h"
 
 #include <mlx/fast_primitives.h>
+#include <mlx/ops.h>
 #include <mlx/primitives.h>
 #include <mlx/transforms.h>
 #include <mlx/utils.h>
@@ -32,12 +33,18 @@
 #include <algorithm>
 #include <cstring>
 #include <optional>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <typeinfo>
 #include <variant>
 #include <unordered_map>
 #include <unordered_set>
+
+namespace mlx::core::cu {
+// Defined in the allocator overlay (overlays/cuda/mlx/backend/cuda/allocator.cpp).
+void mlxcel_set_small_outputs_on_device(bool on);
+} // namespace mlx::core::cu
 
 namespace mlxcel::step_graph {
 
@@ -146,6 +153,92 @@ mx::cu::CudaBuffer* buffer_of(const mx::array& a) {
 
 mx::cu::CommandEncoder& encoder() {
   return mx::cu::get_command_encoder(mx::default_stream(mx::Device::gpu));
+}
+
+// A content-keyed leaf pointed at a device copy for the capture, and an
+// alias of its own buffer to point it back with afterwards.
+struct MovedConstant {
+  mx::array leaf;
+  mx::array original;
+};
+
+// Point every content-keyed leaf of `walked` (a small host-built constant in
+// managed memory) at a fresh device copy, so the capture records device
+// addresses. The caller restores each leaf with `restore_constants` once
+// the capture ran: the graph holds the copies (a capture keeps every buffer
+// it read that is not address-keyed), and the arrays the model keeps (a
+// small norm weight loaded from the host) are left as they were, so later
+// steps key exactly as this one did. `MLXCEL_STEP_GRAPH_DEVICE_CONSTANTS=0`
+// captures the managed buffers.
+std::vector<MovedConstant> move_constants_to_device(const Walk& walked) {
+  static const bool enabled = [] {
+    const char* e = std::getenv("MLXCEL_STEP_GRAPH_DEVICE_CONSTANTS");
+    return !(e && std::string(e) == "0");
+  }();
+  std::vector<MovedConstant> moved;
+  if (!enabled) {
+    return moved;
+  }
+  const auto stream = mx::default_stream(mx::Device::gpu);
+  auto& enc = encoder();
+  // An alias of each constant's buffer: MLX's `Copy` of a row-contiguous
+  // array shares the buffer instead of copying (checked below).
+  std::vector<size_t> index;
+  std::vector<mx::array> aliases;
+  for (size_t i = 0; i < walked.leaves.size(); ++i) {
+    if (walked.leaf_by_content[i]) {
+      index.push_back(i);
+      aliases.push_back(mx::copy(walked.leaves[i], stream));
+    }
+  }
+  if (index.empty()) {
+    return moved;
+  }
+  mx::eval(aliases);
+  mx::cu::mlxcel_set_small_outputs_on_device(true);
+  try {
+    for (size_t j = 0; j < index.size(); ++j) {
+      mx::array leaf = walked.leaves[index[j]];
+      if (buffer_of(aliases[j]) != buffer_of(leaf) ||
+          aliases[j].offset() != leaf.offset()) {
+        continue; // not an alias: the leaf could not be restored
+      }
+      mx::array dev(
+          mx::cu::malloc_async(leaf.nbytes(), enc), leaf.shape(), leaf.dtype());
+      // Through the CUDA buffers: `array::data` would move a device buffer
+      // to unified memory.
+      const auto* src =
+          static_cast<const char*>(buffer_of(leaf)->data) + leaf.offset();
+      check(
+          cudaMemcpyAsync(
+              buffer_of(dev)->data,
+              src,
+              leaf.nbytes(),
+              cudaMemcpyDefault,
+              enc.stream()),
+          "copying a step constant to device memory");
+      leaf.copy_shared_buffer(dev);
+      moved.push_back(MovedConstant{std::move(leaf), std::move(aliases[j])});
+    }
+  } catch (...) {
+    mx::cu::mlxcel_set_small_outputs_on_device(false);
+    for (auto& m : moved) {
+      m.leaf.copy_shared_buffer(m.original);
+    }
+    throw;
+  }
+  mx::cu::mlxcel_set_small_outputs_on_device(false);
+  if (!moved.empty()) {
+    check(cudaStreamSynchronize(enc.stream()), "step constant copy");
+  }
+  return moved;
+}
+
+void restore_constants(std::vector<MovedConstant>& moved) {
+  for (auto& m : moved) {
+    m.leaf.copy_shared_buffer(m.original);
+  }
+  moved.clear();
 }
 
 // A capture failure after which arrays of the step may be marked evaluated
@@ -429,6 +522,22 @@ std::shared_ptr<Graph> capture(
           data.get(), AddressLeaf{data, i, walked.leaves[i].offset()});
     }
   }
+  // A host-built constant (a content-keyed leaf) lives in managed memory,
+  // which `cudaMallocManaged` packs several to a page, and the graph reads
+  // the captured buffer on every replay while the host keeps allocating and
+  // writing the next steps' arrays in the same pages. Each host write moves
+  // the page to the host and the graph's next read faults it back, about
+  // 200 us per fault on a B200 (Gemma 4 31B NVFP4 replayed at 72 tok/s
+  // against 114 evaluated). Point every such leaf at a device copy first, so
+  // the capture records device addresses. The key is the contents, which the
+  // copy keeps.
+  // Restored on every exit; the graph keeps the device copies.
+  struct RestoreConstants {
+    std::vector<MovedConstant> moved;
+    ~RestoreConstants() {
+      restore_constants(moved);
+    }
+  } moved_constants{move_constants_to_device(walked)};
   walked.leaves.clear();
   // The leaf `data` shares its buffer with, if any. The control-block
   // comparison rules out a new `Data` that reused a freed one's address.
@@ -488,7 +597,18 @@ std::shared_ptr<Graph> capture(
     // earlier evaluations unwritten.
     fatal(std::string("starting the capture failed: ") + e.what());
   }
+  // Every buffer the captured step allocates is a fresh device buffer, so
+  // the graph never reads managed memory the host writes between replays.
+  struct DeviceOutputs {
+    DeviceOutputs() {
+      mx::cu::mlxcel_set_small_outputs_on_device(true);
+    }
+    ~DeviceOutputs() {
+      mx::cu::mlxcel_set_small_outputs_on_device(false);
+    }
+  };
   try {
+    DeviceOutputs device_outputs;
     mx::eval(outputs);
     graph->capture_ = enc.end_step_capture();
   } catch (...) {
