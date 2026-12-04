@@ -104,6 +104,8 @@ async fn compact(state: &AppState, body: Value) -> Result<Value, CompactionError
     let limits = CompactionLimits {
         context_tokens,
         keep_tokens: keep_tokens.unwrap_or_else(|| default_keep_tokens(context_tokens)),
+        // Explicit compaction takes one window and summarizes it in one pass.
+        multi_pass: false,
     };
     let live = state.live();
     let backend = ResponsesCompactionBackend {
@@ -111,6 +113,8 @@ async fn compact(state: &AppState, body: Value) -> Result<Value, CompactionError
         live: &live,
         template: &request,
         summary_tokens,
+        // A summary cut at the requested budget is refused, not retried.
+        retry_tokens: None,
         media: MediaCache::default(),
     };
     let outcome = compact_history(&backend, items, limits).await?;
@@ -194,6 +198,9 @@ pub(crate) struct ResponsesCompactionBackend<'a> {
     pub template: &'a CreateResponseRequest,
     /// Requested summary output budget.
     pub summary_tokens: usize,
+    /// Budget of the one retry a summary cut at `summary_tokens` gets, when
+    /// above it (automatic compaction); `None` refuses the cut summary.
+    pub retry_tokens: Option<usize>,
     /// Images read once for every render of this compaction.
     pub media: MediaCache,
 }
@@ -237,6 +244,44 @@ impl ResponsesCompactionBackend<'_> {
         request.store = Some(false);
         request
     }
+
+    /// The retry budget when a summary cut at `summary_tokens` is retried.
+    fn retry_budget(&self) -> Option<usize> {
+        self.retry_tokens
+            .filter(|&retry_tokens| retry_tokens > self.summary_tokens)
+    }
+
+    /// The summary pass for `head`: [`SUMMARY_INSTRUCTION`] appended, as one
+    /// deterministic, tool-free, thinking-free request of at most
+    /// `max_tokens` output tokens.
+    async fn summary_request(
+        &self,
+        head: &[ResponseInputItem],
+        max_tokens: usize,
+    ) -> Result<ChatCompletionRequest, CompactionError> {
+        let mut items = self.localized_items(head).await?;
+        items.push(ResponseInputItem::Message {
+            role: ResponseInputRole::User,
+            content: ResponseInputContent::Text(SUMMARY_INSTRUCTION.to_string()),
+            name: None,
+        });
+        let mut request = self.request_with(items);
+        // A deterministic, tool-free, thinking-free pass: the instruction says
+        // not to call tools, and no grammar or tool parser should run.
+        request.tools = None;
+        request.tool_choice = None;
+        request.text = None;
+        request.max_tool_calls = None;
+        request.max_output_tokens = Some(max_tokens);
+        request.sampling.max_tokens = Some(max_tokens);
+        request.temperature = Some(0.0);
+        request.sampling.temperature = Some(0.0);
+        request.reasoning = Some(ResponseReasoningConfig {
+            effort: Some("none".to_string()),
+            summary: None,
+        });
+        self.translate(&request)
+    }
 }
 
 impl CompactionBackend for ResponsesCompactionBackend<'_> {
@@ -251,31 +296,73 @@ impl CompactionBackend for ResponsesCompactionBackend<'_> {
             .map_err(|err| CompactionError::Response(err.into_error_response()))
     }
 
+    /// One summary generation; with a retry budget, a summary cut at
+    /// `summary_tokens` is generated once more with the retry budget (as
+    /// upstream's automatic compaction does), and the usage covers both.
     async fn summarize(&self, head: &[ResponseInputItem]) -> Result<SummaryPass, CompactionError> {
-        let mut items = self.localized_items(head).await?;
-        items.push(ResponseInputItem::Message {
-            role: ResponseInputRole::User,
-            content: ResponseInputContent::Text(SUMMARY_INSTRUCTION.to_string()),
-            name: None,
-        });
-        let mut request = self.request_with(items);
-        // A deterministic, tool-free, thinking-free pass: the instruction says
-        // not to call tools, and no grammar or tool parser should run.
-        request.tools = None;
-        request.tool_choice = None;
-        request.text = None;
-        request.max_tool_calls = None;
-        request.max_output_tokens = Some(self.summary_tokens);
-        request.sampling.max_tokens = Some(self.summary_tokens);
-        request.temperature = Some(0.0);
-        request.sampling.temperature = Some(0.0);
-        request.reasoning = Some(ResponseReasoningConfig {
-            effort: Some("none".to_string()),
-            summary: None,
-        });
-        let chat = self.translate(&request)?;
-        generate_summary(self.state, self.live, chat).await
+        let chat = self.summary_request(head, self.summary_tokens).await?;
+        let first = generate_summary(self.state, self.live, chat).await?;
+        if !first.reached_budget {
+            return Ok(first.pass);
+        }
+        let Some(retry_tokens) = self.retry_budget() else {
+            return Err(CompactionError::SummaryFailed(format!(
+                "the summary reached max_output_tokens ({}) before it finished; raise \
+                 max_output_tokens. Original context preserved.",
+                first.max_tokens
+            )));
+        };
+        tracing::info!(
+            summary_tokens = first.max_tokens,
+            retry_tokens,
+            "Responses compaction summary reached its budget; retrying once"
+        );
+        let chat = self.summary_request(head, retry_tokens).await?;
+        let retry = generate_summary(self.state, self.live, chat).await?;
+        if retry.reached_budget {
+            // The automatic budget follows the context window, not the
+            // client's `max_output_tokens`, so there is nothing to raise.
+            return Err(CompactionError::SummaryFailed(format!(
+                "the compaction summary reached its {}-token budget, and its {}-token retry, \
+                 before it finished; original context preserved",
+                first.max_tokens, retry.max_tokens
+            )));
+        }
+        let mut pass = retry.pass;
+        pass.prompt_tokens += first.pass.prompt_tokens;
+        pass.completion_tokens += first.pass.completion_tokens;
+        pass.cached_tokens += first.pass.cached_tokens;
+        Ok(pass)
     }
+
+    /// The headroom test [`generate_summary`] makes before it generates, on
+    /// the count path, so a media prompt is counted on the worker. It holds
+    /// room for the retry budget, so a retry never overflows the window.
+    async fn summary_fits(&self, head: &[ResponseInputItem]) -> Result<bool, CompactionError> {
+        let budget = self.retry_budget().unwrap_or(self.summary_tokens);
+        let chat = self.summary_request(head, budget).await?;
+        let max_tokens = resolve_server_max_tokens_with_live(
+            &self.state.config,
+            self.live,
+            chat.params.max_tokens,
+        );
+        let prepared = render_chat_prompt(self.state, self.live, chat)
+            .await
+            .map_err(CompactionError::Response)?;
+        let prompt_tokens = count_prompt_tokens(self.state, self.live, prepared)
+            .await
+            .map_err(|err| CompactionError::Response(err.into_error_response()))?;
+        Ok(prompt_tokens + max_tokens <= self.state.effective_context_size())
+    }
+}
+
+/// One summary generation and whether it stopped at its output budget.
+struct SummaryGeneration {
+    pass: SummaryPass,
+    /// Finished with `length`: the handoff is cut off and unusable.
+    reached_budget: bool,
+    /// The output budget the generation ran with.
+    max_tokens: usize,
 }
 
 /// One non-streaming generation through the provider call
@@ -285,7 +372,7 @@ async fn generate_summary(
     state: &AppState,
     live: &std::sync::Arc<LiveSettings>,
     chat: ChatCompletionRequest,
-) -> Result<SummaryPass, CompactionError> {
+) -> Result<SummaryGeneration, CompactionError> {
     if !state.can_accept_request() {
         return Err(CompactionError::Response(
             ErrorResponse::service_unavailable("All slots are busy. Please try again later."),
@@ -377,12 +464,7 @@ async fn generate_summary(
         result.completion_tokens,
         result.generation_time_ms,
     );
-    if result.finish_reason == "length" {
-        return Err(CompactionError::SummaryFailed(format!(
-            "the summary reached max_output_tokens ({max_tokens}) before it finished; raise \
-             max_output_tokens. Original context preserved."
-        )));
-    }
+    let reached_budget = result.finish_reason == "length";
     let (text, _reasoning) =
         super::responses::split_reasoning(&result.text, None, primed_open_thinking);
     let text = if tool_calls::answer_wrapper_enabled(&state.tokenizer) {
@@ -390,11 +472,15 @@ async fn generate_summary(
     } else {
         text
     };
-    Ok(SummaryPass {
-        text,
-        prompt_tokens: result.prompt_tokens,
-        completion_tokens: result.completion_tokens,
-        cached_tokens: result.cached_tokens,
+    Ok(SummaryGeneration {
+        pass: SummaryPass {
+            text,
+            prompt_tokens: result.prompt_tokens,
+            completion_tokens: result.completion_tokens,
+            cached_tokens: result.cached_tokens,
+        },
+        reached_budget,
+        max_tokens,
     })
 }
 
