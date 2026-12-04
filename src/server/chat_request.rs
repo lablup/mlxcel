@@ -1141,6 +1141,20 @@ pub(crate) async fn prepare_chat_request_with_cache_and_video_allowlist(
             native_tokens = Some(super::deepseek_vl2_chat::encode_turns(tokenizer, &turns)?);
         }
         (turns.concat(), None, None)
+    } else if let Some((rendered, ids)) = qwen4_segmented_prompt(
+        processor,
+        request,
+        preserve_thinking,
+        effective_tools,
+        &merged_kwargs,
+        prefill.is_some() || declared_images + declared_audio + declared_videos > 0,
+    )? {
+        // Qwen4 (issue #3767): some message text spells a control token, so
+        // the prompt is encoded by data segment and its ids are final. No
+        // boundary render is kept: a history string tokenized as a flat
+        // string would not prefix these ids.
+        native_tokens = Some(ids);
+        (rendered, None, None)
     } else if has_tool_fields(request)
         || has_reasoning_fields(request)
         || media_parts_need_raw_render
@@ -1480,6 +1494,118 @@ fn prepare_kimi_k3_chat_request(
         audio_data: Vec::new(),
         videos: Vec::new(),
     })
+}
+
+/// Render and encode a Qwen4 (`qwen4_moe`) prompt by data segment when the
+/// request needs it (issue #3767, [`super::qwen4_chat_segments`]).
+///
+/// `Ok(None)` hands the request back to the ordinary render: the loaded model
+/// is not a Qwen4 one, no message text spells a control token, or the request
+/// carries a prefill or media (`unsupported`), which this path does not
+/// handle. A deliberate template refusal fails the request exactly as it does
+/// on the ordinary path, and so does a request whose text leaves no free
+/// sentinel pair (`DataMarkersExhausted`). Any other failure is a request
+/// error too ([`qwen4_segment_failure`]): once the path applies, the flat
+/// encoding is never a fallback.
+fn qwen4_segmented_prompt(
+    processor: &ChatTemplateProcessor,
+    request: &ChatCompletionRequest,
+    preserve_thinking: bool,
+    effective_tools: Option<&[Tool]>,
+    merged_kwargs: &ChatTemplateKwargs,
+    unsupported: bool,
+) -> Result<Option<(String, Vec<i32>)>> {
+    let Some(encoder) = processor.qwen4_segments() else {
+        return Ok(None);
+    };
+    if unsupported {
+        return Ok(None);
+    }
+    let raw_messages = build_raw_json_messages_with_thinking(
+        request,
+        preserve_thinking,
+        processor.numbered_image_tags(),
+        processor.keeps_typed_media_content(),
+    );
+    // The sentinel pair must not occur in anything else the template renders
+    // either, or the split would misplace the data boundary.
+    let tools_json = effective_tools
+        .map(|tools| serde_json::to_string(tools).unwrap_or_default())
+        .unwrap_or_default();
+    let kwargs_json = serde_json::to_string(merged_kwargs.as_map()).unwrap_or_default();
+    match super::qwen4_chat_segments::render_and_encode_avoiding(
+        encoder,
+        &raw_messages,
+        &[&tools_json, &kwargs_json],
+        |marked| processor.apply_raw_with_kwargs(marked, effective_tools, merged_kwargs),
+    ) {
+        Ok(encoded) => Ok(encoded),
+        Err(err) => Err(qwen4_segment_failure(err)),
+    }
+}
+
+/// Whether the next-turn warm-up for `request` can never be matched by a
+/// Qwen4 follow-up: the request, or the reply the follow-up will carry as
+/// history, spells a control token in message text.
+///
+/// Such a follow-up is encoded by data segment (final ids, no boundary
+/// render), while the warm-up probes are tokenized as flat strings, so the
+/// warmed vector would turn the spelling into protocol tokens and no real
+/// request could share its prefix. The caller skips the warm-up instead of
+/// paying a background prefill for an entry that cannot hit.
+pub(crate) fn qwen4_warmup_never_matches(
+    processor: &ChatTemplateProcessor,
+    request: &ChatCompletionRequest,
+    reply: &str,
+    reply_reasoning: Option<&str>,
+) -> bool {
+    let Some(encoder) = processor.qwen4_segments() else {
+        return false;
+    };
+    if encoder.spells_control_token(reply)
+        || reply_reasoning.is_some_and(|reasoning| encoder.spells_control_token(reasoning))
+    {
+        return true;
+    }
+    let raw_messages = build_raw_json_messages_with_thinking(
+        request,
+        true,
+        processor.numbered_image_tags(),
+        processor.keeps_typed_media_content(),
+    );
+    encoder.messages_spell_control_token(&raw_messages)
+}
+
+/// Test seam for [`qwen4_segment_failure`].
+#[cfg(test)]
+pub(crate) fn qwen4_segment_failure_for_test(err: anyhow::Error) -> anyhow::Error {
+    qwen4_segment_failure(err)
+}
+
+/// The request error for a failed Qwen4 data-segment encoding.
+///
+/// The segment path only runs once a message text spells a control token, so
+/// every error out of it belongs to such a request, and the flat encoding
+/// would turn those spellings into protocol tokens. None of them is a
+/// fallback: a template refusal keeps its own wording, and any other failure
+/// is reported as a request error naming the segment path.
+fn qwen4_segment_failure(err: anyhow::Error) -> anyhow::Error {
+    if err
+        .downcast_ref::<super::qwen4_chat_segments::DataMarkersExhausted>()
+        .is_some()
+    {
+        return err;
+    }
+    match reject_or_return_render_error(err) {
+        Err(rejected) => rejected,
+        Ok(err) => {
+            tracing::warn!("Qwen4 data-segment encoding failed: {err:#}");
+            err.context(
+                "Qwen4 chat: message text spells a control token and could not be encoded as \
+                 data, so the request is refused rather than tokenized as protocol tokens",
+            )
+        }
+    }
 }
 
 /// The DeepSeek-V4 encoder options for one request (#3205).

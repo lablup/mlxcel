@@ -608,6 +608,35 @@ pub const QWEN4_EXP_MTP_MODEL_TYPE: &str = "qwen4_exp_mtp";
 /// `mlxcel::models::drafter_loader` builds the head from those tensors.
 pub const QWEN4_EXP_MODEL_TYPE: &str = "qwen4_exp";
 
+/// Every `model_type` spelling that loads on the `qwen4_exp` implementation
+/// (issue #3767): Qwen3.8-Flash-Next (`qwen4_exp`), and Qwen4-35B-A3B
+/// (`qwen4_moe`, with `qwen4_moe_text` for a text-only export), which
+/// transformers defines as subclasses of the `Qwen4Exp*` classes.
+///
+/// This list is the single place a new alias is added. Every gate that used
+/// to compare the literal `"qwen4_exp"` (detection, the registry aliases,
+/// prompt-cache snapshot sizing, SSD expert streaming and its prepare
+/// command, embedded MTP head detection) goes through
+/// [`is_qwen4_exp_family_model_type`] or [`config_is_qwen4_exp_family`].
+pub const QWEN4_EXP_FAMILY_MODEL_TYPES: [&str; 3] =
+    [QWEN4_EXP_MODEL_TYPE, "qwen4_moe", "qwen4_moe_text"];
+
+/// Whether `model_type` loads on the `qwen4_exp` implementation.
+#[must_use]
+pub fn is_qwen4_exp_family_model_type(model_type: &str) -> bool {
+    QWEN4_EXP_FAMILY_MODEL_TYPES.contains(&model_type)
+}
+
+/// Whether a parsed `config.json` declares a `qwen4_exp`-family checkpoint
+/// at its top level. See [`QWEN4_EXP_FAMILY_MODEL_TYPES`].
+#[must_use]
+pub fn config_is_qwen4_exp_family(config: &serde_json::Value) -> bool {
+    config
+        .get("model_type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(is_qwen4_exp_family_model_type)
+}
+
 /// `model_type` values of the DeepSeek-V4.1 text checkpoints: the nested VLM
 /// export and the text-only export. Both can carry the DSpark head bundled in
 /// `mtp.{0..num_nextn_predict_layers}.*` (issue #3262).
@@ -1062,7 +1091,9 @@ pub fn resolve_drafter_kind(
     // #2917): detected by the head's tensors, like Inkling above. An explicit
     // `--draft-kind mtp` on a checkpoint without them is refused by name; any
     // other explicit kind is honored without probing.
-    if model_type.as_deref() == Some(QWEN4_EXP_MODEL_TYPE)
+    if model_type
+        .as_deref()
+        .is_some_and(is_qwen4_exp_family_model_type)
         && matches!(kind, None | Some(DrafterKind::Mtp))
     {
         if has_qwen4_exp_mtp_tensors(model_path)? {
@@ -1111,7 +1142,9 @@ pub fn resolve_drafter_kind(
     // skipped by `expected.is_none()`.
     if kind.is_none()
         && expected.is_none()
-        && model_type.as_deref() != Some(QWEN4_EXP_MODEL_TYPE)
+        && !model_type
+            .as_deref()
+            .is_some_and(is_qwen4_exp_family_model_type)
         && (config_declares_mtp_layers(model_path) || has_native_mtp_tensors(model_path)?)
     {
         tracing::info!(
@@ -2016,9 +2049,11 @@ pub fn load_drafter(path: &Path, kind: Option<DrafterKind>) -> Result<LoadedDraf
                     model_type: QWEN4_EXP_MTP_MODEL_TYPE.to_string(),
                 }),
                 // The same head embedded in the target checkpoint (#2917).
-                Some(QWEN4_EXP_MODEL_TYPE) => Err(DrafterError::BinaryCrateDrafter {
-                    model_type: QWEN4_EXP_MODEL_TYPE.to_string(),
-                }),
+                Some(mt) if is_qwen4_exp_family_model_type(mt) => {
+                    Err(DrafterError::BinaryCrateDrafter {
+                        model_type: mt.to_string(),
+                    })
+                }
                 _ => {
                     // A base checkpoint with a declared bundled head but no
                     // built-in runtime (`deepseek_v3`, `glm4_moe_lite`, …,
@@ -2268,6 +2303,70 @@ mod tests {
             assert!(
                 matches!(err, DrafterError::BinaryCrateDrafter { ref model_type } if model_type == "qwen4_exp"),
                 "unexpected error: {err}"
+            );
+        }
+    }
+
+    /// Issue #3767: `qwen4_moe` (Qwen4-35B-A3B) is the same architecture as
+    /// `qwen4_exp`, and every embedded-head gate takes the whole family. A
+    /// literal compare against `"qwen4_exp"` here would send a `qwen4_moe`
+    /// checkpoint that keeps its head (the official repository,
+    /// `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`) into the wrong loader, and a
+    /// head-less one that still declares `mtp_num_hidden_layers`
+    /// (`mlx-community/Qwen4-35B-A3B-4bit`) into the generic bundled-MTP rule.
+    #[test]
+    fn every_qwen4_exp_family_model_type_takes_the_embedded_head_gates() {
+        assert!(QWEN4_EXP_FAMILY_MODEL_TYPES.contains(&QWEN4_EXP_MODEL_TYPE));
+        assert!(QWEN4_EXP_FAMILY_MODEL_TYPES.contains(&"qwen4_moe"));
+        assert!(!is_qwen4_exp_family_model_type("qwen4_exp_mtp"));
+        assert!(!is_qwen4_exp_family_model_type("qwen3_5_moe"));
+        for model_type in QWEN4_EXP_FAMILY_MODEL_TYPES {
+            assert!(is_qwen4_exp_family_model_type(model_type));
+            assert!(config_is_qwen4_exp_family(
+                &serde_json::json!({"model_type": model_type})
+            ));
+
+            // With the head: detected from its tensors, built by the binary crate.
+            let dir = tempdir().unwrap();
+            write_drafter_config(&dir, Some(model_type));
+            write_one_tensor(
+                &dir.path().join("model.safetensors"),
+                "mtp.fc_hidden.weight",
+            );
+            assert_eq!(
+                resolve(dir.path(), None).unwrap(),
+                DrafterKind::Mtp,
+                "{model_type}"
+            );
+            let err = load(dir.path(), None).expect_err("must refuse");
+            assert!(
+                matches!(err, DrafterError::BinaryCrateDrafter { model_type: ref named } if named == model_type),
+                "{model_type}: unexpected error: {err}"
+            );
+
+            // Without it, but with the depth still declared in the config:
+            // not an MTP drafter, and `--draft-kind mtp` names the missing head.
+            let dir = tempdir().unwrap();
+            fs::write(
+                dir.path().join("config.json"),
+                format!(
+                    r#"{{"model_type": "{model_type}", "text_config": {{"mtp_num_hidden_layers": 1}}}}"#
+                ),
+            )
+            .unwrap();
+            write_one_tensor(
+                &dir.path().join("model.safetensors"),
+                "model.embed_tokens.weight",
+            );
+            assert_eq!(
+                resolve(dir.path(), None).unwrap(),
+                DEFAULT_DRAFTER_KIND,
+                "{model_type}"
+            );
+            let err = resolve(dir.path(), Some(DrafterKind::Mtp)).expect_err("no head");
+            assert!(
+                matches!(err, DrafterError::NoEmbeddedMtpHead { .. }),
+                "{model_type}: unexpected error: {err}"
             );
         }
     }
