@@ -261,3 +261,427 @@ fn split_weights_reads_upstream_and_converted_layouts() {
     missing.insert("text_model.final_norm.weight".to_string(), tensor());
     assert!(split_weights(missing).is_err());
 }
+
+// Synthetic checkpoint: a tiny random-weight directory on disk, loaded
+// through the production `load_embedding_model` path (detection, pooling
+// config, tokenizer check) and run through the `EmbeddingEngine`.
+
+mod synthetic {
+    use std::path::{Path, PathBuf};
+
+    use serde_json::{Value, json};
+
+    use super::super::GraniteEmbeddingVisionModel;
+    use crate::embeddings::engine::{EmbedOptions, EmbeddingEngine, EmbeddingEngineError};
+    use crate::embeddings::loader::load_embedding_model;
+    use crate::embeddings::model::{EmbeddingBatch, EmbeddingModel, ImageInput};
+    use crate::models::ModelType;
+    use crate::models::embedding_test_support::{
+        Rng, max_abs_diff, mlx_test_guard, temp_dir, to_vec, write_f32_safetensors,
+    };
+
+    const HIDDEN: i32 = 8;
+    const TEXT_INTERMEDIATE: i32 = 6;
+    const TEXT_LAYERS: usize = 3;
+    const VOCAB: i32 = 16;
+    const ADDITIONAL: i32 = 4;
+    /// `<row>` (the first additional-vocabulary id) and `<image>`.
+    const ROW_TOKEN: u32 = 16;
+    const IMAGE_TOKEN: u32 = 17;
+    const VISION_HIDDEN: i32 = 8;
+    const VISION_INTERMEDIATE: i32 = 12;
+    const PATCH: i32 = 2;
+    const QFORMER_INTERMEDIATE: i32 = 12;
+
+    fn config() -> Value {
+        json!({
+            "model_type": "modernvbertr2_granite_naflex_qformer",
+            "additional_vocab_size": ADDITIONAL,
+            "image_token_id": IMAGE_TOKEN,
+            "downsample_rate": "2/4",
+            "projector_pos_embed_grid_size": 2,
+            "use_projector_pos_embed": true,
+            "use_image_newline": true,
+            "qformer_spatial_offset": null,
+            "qformer_config": {
+                "encoder_hidden_size": VISION_HIDDEN, "hidden_act": "gelu",
+                "hidden_size": VISION_HIDDEN, "intermediate_size": QFORMER_INTERMEDIATE,
+                "layer_norm_eps": 1e-12, "num_attention_heads": 2, "num_hidden_layers": 1
+            },
+            "text_config": {
+                "classifier_activation": "silu", "global_attn_every_n_layers": 3,
+                "hidden_activation": "gelu", "hidden_size": HIDDEN,
+                "intermediate_size": TEXT_INTERMEDIATE, "layer_norm_eps": 1e-5,
+                "layer_types": ["full_attention", "sliding_attention", "sliding_attention"],
+                "local_attention": 8, "max_position_embeddings": 64,
+                "model_type": "modernbert", "norm_bias": false, "norm_eps": 1e-5,
+                "num_attention_heads": 2, "num_hidden_layers": TEXT_LAYERS,
+                "pad_token_id": 0,
+                "rope_parameters": {
+                    "full_attention": {"rope_theta": 150000.0, "rope_type": "default"},
+                    "sliding_attention": {"rope_theta": 160000.0, "rope_type": "default"}
+                },
+                "vocab_size": VOCAB
+            },
+            "vision_config": {
+                "hidden_act": "gelu_pytorch_tanh", "hidden_size": VISION_HIDDEN,
+                "intermediate_size": VISION_INTERMEDIATE, "layer_norm_eps": 1e-6,
+                "num_attention_heads": 2, "num_channels": 3, "num_hidden_layers": 1,
+                "num_patches": 16, "patch_size": PATCH
+            }
+        })
+    }
+
+    fn weight_specs() -> Vec<(String, Vec<i32>, Vec<f32>)> {
+        let mut rng = Rng::new(0x6e5b);
+        let mut specs = Vec::new();
+        let mut push = |name: String, shape: Vec<i32>, scale: f32| {
+            let count = shape.iter().map(|&d| d as usize).product();
+            specs.push((name, shape, rng.values(count, scale)));
+        };
+        let norm = |push: &mut dyn FnMut(String, Vec<i32>, f32), prefix: &str, width: i32| {
+            push(format!("{prefix}.weight"), vec![width], 0.2);
+            push(format!("{prefix}.bias"), vec![width], 0.1);
+        };
+        let linear =
+            |push: &mut dyn FnMut(String, Vec<i32>, f32), prefix: &str, out: i32, inp: i32| {
+                push(format!("{prefix}.weight"), vec![out, inp], 0.5);
+                push(format!("{prefix}.bias"), vec![out], 0.1);
+            };
+
+        // ModernBERT text model (upstream key layout).
+        push(
+            "text_model.embeddings.tok_embeddings.weight".into(),
+            vec![VOCAB, HIDDEN],
+            1.0,
+        );
+        push(
+            "text_model.embeddings.tok_embeddings.additional_embedding.weight".into(),
+            vec![ADDITIONAL, HIDDEN],
+            1.0,
+        );
+        push(
+            "text_model.embeddings.norm.weight".into(),
+            vec![HIDDEN],
+            0.2,
+        );
+        push("text_model.final_norm.weight".into(), vec![HIDDEN], 0.2);
+        for layer in 0..TEXT_LAYERS {
+            let p = format!("text_model.layers.{layer}");
+            push(
+                format!("{p}.attn.Wqkv.weight"),
+                vec![3 * HIDDEN, HIDDEN],
+                0.5,
+            );
+            push(format!("{p}.attn.Wo.weight"), vec![HIDDEN, HIDDEN], 0.5);
+            push(
+                format!("{p}.mlp.Wi.weight"),
+                vec![2 * TEXT_INTERMEDIATE, HIDDEN],
+                0.5,
+            );
+            push(
+                format!("{p}.mlp.Wo.weight"),
+                vec![HIDDEN, TEXT_INTERMEDIATE],
+                0.5,
+            );
+            push(format!("{p}.mlp_norm.weight"), vec![HIDDEN], 0.2);
+            if layer > 0 {
+                push(format!("{p}.attn_norm.weight"), vec![HIDDEN], 0.2);
+            }
+        }
+
+        // SigLIP2 packed-patch tower.
+        let v = "vision_model";
+        linear(
+            &mut push,
+            &format!("{v}.embeddings.patch_embedding"),
+            VISION_HIDDEN,
+            PATCH * PATCH * 3,
+        );
+        push(
+            format!("{v}.embeddings.position_embedding.weight"),
+            vec![16, VISION_HIDDEN],
+            0.5,
+        );
+        let l = format!("{v}.encoder.layers.0");
+        norm(&mut push, &format!("{l}.layer_norm1"), VISION_HIDDEN);
+        norm(&mut push, &format!("{l}.layer_norm2"), VISION_HIDDEN);
+        for proj in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+            linear(
+                &mut push,
+                &format!("{l}.self_attn.{proj}"),
+                VISION_HIDDEN,
+                VISION_HIDDEN,
+            );
+        }
+        linear(
+            &mut push,
+            &format!("{l}.mlp.fc1"),
+            VISION_INTERMEDIATE,
+            VISION_HIDDEN,
+        );
+        linear(
+            &mut push,
+            &format!("{l}.mlp.fc2"),
+            VISION_HIDDEN,
+            VISION_INTERMEDIATE,
+        );
+        norm(&mut push, &format!("{v}.post_layernorm"), VISION_HIDDEN);
+
+        // Window Q-Former connector.
+        let c = "connector";
+        norm(&mut push, &format!("{c}.norm"), VISION_HIDDEN);
+        push(format!("{c}.query"), vec![1, 4, VISION_HIDDEN], 0.5);
+        push(
+            format!("{c}.image_positions"),
+            vec![1, 16, VISION_HIDDEN],
+            0.5,
+        );
+        norm(&mut push, &format!("{c}.qformer.layernorm"), VISION_HIDDEN);
+        let q = format!("{c}.qformer.encoder.layer.0");
+        for attn in ["attention", "crossattention"] {
+            for proj in ["query", "key", "value"] {
+                linear(
+                    &mut push,
+                    &format!("{q}.{attn}.attention.{proj}"),
+                    VISION_HIDDEN,
+                    VISION_HIDDEN,
+                );
+            }
+            linear(
+                &mut push,
+                &format!("{q}.{attn}.output.dense"),
+                VISION_HIDDEN,
+                VISION_HIDDEN,
+            );
+            norm(
+                &mut push,
+                &format!("{q}.{attn}.output.LayerNorm"),
+                VISION_HIDDEN,
+            );
+        }
+        linear(
+            &mut push,
+            &format!("{q}.intermediate_query.dense"),
+            QFORMER_INTERMEDIATE,
+            VISION_HIDDEN,
+        );
+        linear(
+            &mut push,
+            &format!("{q}.output_query.dense"),
+            VISION_HIDDEN,
+            QFORMER_INTERMEDIATE,
+        );
+        norm(
+            &mut push,
+            &format!("{q}.output_query.LayerNorm"),
+            VISION_HIDDEN,
+        );
+        linear(&mut push, &format!("{c}.out_linear"), HIDDEN, VISION_HIDDEN);
+        push(format!("{c}.pos_embed"), vec![4, HIDDEN], 0.5);
+        push(format!("{c}.newline"), vec![HIDDEN], 0.5);
+        specs
+    }
+
+    /// Whitespace `WordLevel` tokenizer with `<row>` and `<image>` as added
+    /// tokens at the additional-vocabulary ids.
+    fn write_tokenizer(dir: &Path) {
+        let mut vocab = serde_json::Map::new();
+        for (id, word) in ["<pad>", "hello", "world", "page", "<unk>"]
+            .iter()
+            .enumerate()
+        {
+            vocab.insert((*word).to_string(), json!(id));
+        }
+        let added = |id: u32, content: &str| {
+            json!({"id": id, "content": content, "single_word": false, "lstrip": false,
+                   "rstrip": false, "normalized": false, "special": true})
+        };
+        let tokenizer = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [added(ROW_TOKEN, "<row>"), added(IMAGE_TOKEN, "<image>")],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "<unk>"}
+        });
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            serde_json::to_string(&tokenizer).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn checkpoint(name: &str) -> PathBuf {
+        let dir = temp_dir(name);
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_string(&config()).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("processor_config.json"),
+            serde_json::to_string(&json!({
+                "image_token": "<image>",
+                "image_processor": {
+                    "patch_size": PATCH, "min_num_patches": 16, "max_num_patches": 64,
+                    "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+                    "resample": 2
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("1_Pooling")).unwrap();
+        std::fs::write(
+            dir.join("1_Pooling/config.json"),
+            r#"{"embedding_dimension": 8, "pooling_mode": "cls", "include_prompt": false}"#,
+        )
+        .unwrap();
+        write_tokenizer(&dir);
+        write_f32_safetensors(&dir.join("model.safetensors"), &weight_specs());
+        dir
+    }
+
+    fn gradient(width: u32, height: u32, seed: u8) -> ImageInput {
+        let image = image::RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([
+                (x * 29 + u32::from(seed)) as u8,
+                (y * 31) as u8,
+                ((x + y) * 13 + u32::from(seed) * 7) as u8,
+            ])
+        });
+        ImageInput {
+            image: image::DynamicImage::ImageRgb8(image),
+        }
+    }
+
+    fn norm(values: &[f32]) -> f32 {
+        values.iter().map(|v| v * v).sum::<f32>().sqrt()
+    }
+
+    #[test]
+    fn synthetic_checkpoint_embeds_text_and_images_through_the_engine() {
+        let _guard = mlx_test_guard();
+        let dir = checkpoint("granite_embedding_vision_engine");
+        let loaded = load_embedding_model(&dir).unwrap();
+        assert_eq!(loaded.model_type, ModelType::GraniteEmbeddingVision);
+        let engine = EmbeddingEngine::new(loaded, 4);
+        assert_eq!(engine.dim(), HIDDEN as usize);
+        assert!(engine.supports_images());
+        let options = EmbedOptions::default();
+
+        // Texts: unit vectors, and a padded micro-batch matches single runs.
+        let texts = ["hello world page".to_string(), "world".to_string()];
+        let batched = engine.embed_texts(&texts, &options).unwrap();
+        assert_eq!(batched.prompt_tokens, 4);
+        for (i, text) in texts.iter().enumerate() {
+            let single = engine
+                .embed_texts(std::slice::from_ref(text), &options)
+                .unwrap();
+            let (a, b) = (&batched.vectors[i].values, &single.vectors[0].values);
+            assert_eq!(a.len(), HIDDEN as usize);
+            assert!((norm(a) - 1.0).abs() < 1e-4, "text {i} norm {}", norm(a));
+            assert!(max_abs_diff(a, b) < 1e-4, "text {i} batched vs single");
+        }
+
+        // A literal `<image>` in text is a client error naming the row.
+        let err = engine
+            .embed_texts(&["hello".to_string(), "page <image>".to_string()], &options)
+            .unwrap_err();
+        assert!(
+            matches!(err, EmbeddingEngineError::InvalidRow { index: 1, .. }),
+            "{err:?}"
+        );
+
+        // Images: 8x8 px is a 4x4 patch grid (2x2 connector rows plus a
+        // newline per row); 16x8 px a 4x8 grid (2x4 rows plus newlines).
+        for (image, tokens) in [(gradient(8, 8, 0), 2 * 3), (gradient(16, 8, 5), 2 * 5)] {
+            let reply = engine.embed_image(image, &options).unwrap();
+            assert_eq!(reply.prompt_tokens, tokens);
+            let values = &reply.vectors[0].values;
+            assert_eq!(values.len(), HIDDEN as usize);
+            assert!(values.iter().all(|v| v.is_finite()));
+            assert!(
+                (norm(values) - 1.0).abs() < 1e-4,
+                "image norm {}",
+                norm(values)
+            );
+        }
+        let a = engine.embed_image(gradient(8, 8, 0), &options).unwrap();
+        let b = engine.embed_image(gradient(8, 8, 90), &options).unwrap();
+        assert!(
+            max_abs_diff(&a.vectors[0].values, &b.vectors[0].values) > 1e-3,
+            "different images must embed differently"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn input_embeddings_route_extra_vocabulary_and_image_rows() {
+        let _guard = mlx_test_guard();
+        let dir = checkpoint("granite_embedding_vision_gather");
+        let config: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+                .unwrap();
+        let model = GraniteEmbeddingVisionModel::load(&dir, &config).unwrap();
+        let specs = weight_specs();
+        let table = |key: &str| {
+            specs
+                .iter()
+                .find(|(name, _, _)| name == key)
+                .map(|(_, _, values)| values.clone())
+                .unwrap()
+        };
+        let tokens = table("text_model.embeddings.tok_embeddings.weight");
+        let additional = table("text_model.embeddings.tok_embeddings.additional_embedding.weight");
+        let d = HIDDEN as usize;
+
+        // Text with an extra-vocabulary id: row 1 reads `additional[0]`.
+        let ids = mlxcel_core::from_slice_i32(&[1, ROW_TOKEN as i32, 2], &[1, 3]);
+        let mask = mlxcel_core::from_slice_i32(&[1, 1, 1], &[1, 3]);
+        let batch = EmbeddingBatch {
+            input_ids: &ids,
+            attention_mask: &mask,
+            token_type_ids: None,
+            images: None,
+        };
+        let rows = to_vec(&model.input_embeddings(&batch).unwrap());
+        assert_eq!(&rows[..d], &tokens[d..2 * d]);
+        assert_eq!(&rows[d..2 * d], &additional[..d]);
+        assert_eq!(&rows[2 * d..], &tokens[2 * d..3 * d]);
+
+        // Image prompt: every placeholder reads the connector rows in order.
+        let images = [gradient(8, 8, 3)];
+        let expanded = model.expand_image_tokens(&[IMAGE_TOKEN], &images).unwrap();
+        assert_eq!(expanded.len(), 6);
+        let ids_i32: Vec<i32> = expanded.iter().map(|&id| id as i32).collect();
+        let ids = mlxcel_core::from_slice_i32(&ids_i32, &[1, 6]);
+        let mask = mlxcel_core::from_slice_i32(&[1; 6], &[1, 6]);
+        let batch = EmbeddingBatch {
+            input_ids: &ids,
+            attention_mask: &mask,
+            token_type_ids: None,
+            images: Some(&images),
+        };
+        let rows = to_vec(&model.input_embeddings(&batch).unwrap());
+        let features = to_vec(&model.image_features(&images[0]).unwrap());
+        assert_eq!(rows.len(), features.len());
+        assert!(max_abs_diff(&rows, &features) < 1e-6);
+
+        // Placeholders without images are rejected inside the model too.
+        let ids = mlxcel_core::from_slice_i32(&[1, IMAGE_TOKEN as i32], &[1, 2]);
+        let mask = mlxcel_core::from_slice_i32(&[1, 1], &[1, 2]);
+        let batch = EmbeddingBatch {
+            input_ids: &ids,
+            attention_mask: &mask,
+            token_type_ids: None,
+            images: None,
+        };
+        assert!(model.input_embeddings(&batch).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
