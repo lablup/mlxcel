@@ -210,6 +210,7 @@ fn generation_and_edit_match_upstream() {
         prompt,
         negative: "",
         references,
+        encoded_references: None,
         seed: 42,
         steps: 16,
         width: 512,

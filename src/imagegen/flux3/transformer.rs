@@ -31,7 +31,7 @@
 //! `apply_rope` are reused where their arithmetic is the reference's; see
 //! [`flux3_timestep_embedding`] for the one difference in the time embedding.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 use mlxcel_core::layers::UnifiedLinear;
@@ -372,9 +372,75 @@ pub fn expected_keys(config: &Flux3Config) -> BTreeSet<String> {
     keys
 }
 
+/// The shape every expected tensor must have under `config`, keyed as the
+/// package names it.
+#[must_use]
+pub fn expected_shapes(config: &Flux3Config) -> BTreeMap<String, Vec<i32>> {
+    let h = config.hidden;
+    let mlp = config.mlp_hidden();
+    let d = config.head_dim();
+    let ch = &config.in_channels;
+    expected_keys(config)
+        .into_iter()
+        .map(|key| {
+            let shape = if key.ends_with("_norm.scale") {
+                vec![d]
+            } else if key.ends_with("mlp_in.weight") {
+                vec![2 * mlp, h]
+            } else if key.ends_with("mlp_out.weight") {
+                vec![h, mlp]
+            } else if key.ends_with(".lin.weight") {
+                vec![3 * h, h]
+            } else if key.ends_with("adaLN_modulation.1.weight") {
+                vec![2 * h, h]
+            } else if key.ends_with("in_layer.weight") {
+                vec![h, TIME_EMBED_DIM]
+            } else if key == "emb_in.image.weight" {
+                vec![h, ch.image]
+            } else if key == "emb_in.image_cond.weight" {
+                vec![h, ch.image_cond]
+            } else if key == "txt_in.weight" {
+                vec![h, ch.text]
+            } else if key == "final_layer.image.linear.weight" {
+                vec![ch.image, h]
+            } else {
+                vec![h, h]
+            };
+            (key, shape)
+        })
+        .collect()
+}
+
 /// Upstream `load_weights(strict=True)`: every expected tensor present and no
-/// other, reporting all mismatches at once.
+/// other, reporting all mismatches at once; then every tensor's shape against
+/// the config, so a package whose weights disagree with its `config.json`
+/// fails at load with the tensor named rather than inside a matmul.
 pub fn check_keys(config: &Flux3Config, weights: &WeightMap) -> Result<()> {
+    check_key_names(config, weights)?;
+    let mut wrong: Vec<String> = expected_shapes(config)
+        .into_iter()
+        .filter_map(|(key, shape)| {
+            let actual = mlxcel_core::array_shape(weights.get(&key)?);
+            (actual != shape).then(|| format!("{key} is {actual:?}, expected {shape:?}"))
+        })
+        .collect();
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    let more = wrong.len().saturating_sub(8);
+    wrong.truncate(8);
+    bail!(
+        "FLUX.3 transformer weights do not match the config: {}{}",
+        wrong.join("; "),
+        if more > 0 {
+            format!(" (and {more} more)")
+        } else {
+            String::new()
+        }
+    );
+}
+
+fn check_key_names(config: &Flux3Config, weights: &WeightMap) -> Result<()> {
     let expected = expected_keys(config);
     let mut missing: Vec<&str> = expected
         .iter()

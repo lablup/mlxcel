@@ -205,36 +205,7 @@ fn formula(count: usize, k: usize, scale: f64) -> Vec<f32> {
 
 /// The shape of every tensor of the tiny model, keyed as the package names it.
 fn shapes(config: &Flux3Config) -> Vec<(String, Vec<i32>)> {
-    let h = config.hidden;
-    let mlp = config.mlp_hidden();
-    let d = config.head_dim();
-    expected_keys(config)
-        .into_iter()
-        .map(|key| {
-            let shape = if key.ends_with("_norm.scale") {
-                vec![d]
-            } else if key.ends_with("mlp_in.weight") {
-                vec![2 * mlp, h]
-            } else if key.ends_with("mlp_out.weight") {
-                vec![h, mlp]
-            } else if key.ends_with(".lin.weight") {
-                vec![3 * h, h]
-            } else if key.ends_with("adaLN_modulation.1.weight") {
-                vec![2 * h, h]
-            } else if key.ends_with("in_layer.weight") {
-                vec![h, TIME_EMBED_DIM]
-            } else if key == "emb_in.image.weight" || key == "emb_in.image_cond.weight" {
-                vec![h, 8]
-            } else if key == "txt_in.weight" {
-                vec![h, 12]
-            } else if key == "final_layer.image.linear.weight" {
-                vec![8, h]
-            } else {
-                vec![h, h]
-            };
-            (key, shape)
-        })
-        .collect()
+    expected_shapes(config).into_iter().collect()
 }
 
 /// The closed-form weights, tensor `k` in sorted key order.
@@ -417,6 +388,26 @@ fn a_mismatched_package_names_missing_and_unexpected_tensors() {
         .to_string();
     assert!(e.contains("missing [txt_in.weight]"), "{e}");
     assert!(e.contains("unexpected [transformer.extra.weight]"), "{e}");
+}
+
+#[test]
+fn a_tensor_whose_shape_disagrees_with_the_config_is_named_at_load() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let config = tiny_config(true);
+    let mut weights = tiny_weights(&config);
+    // A text projection sized for a different conditioner width.
+    weights.insert(
+        "txt_in.weight".into(),
+        mlxcel_core::zeros(&[config.hidden, 16], dtype::FLOAT32),
+    );
+    let e = Flux3Transformer::from_weights(config, weights, dtype::FLOAT32)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        e.contains("txt_in.weight is [32, 16], expected [32, 12]"),
+        "{e}"
+    );
 }
 
 #[test]

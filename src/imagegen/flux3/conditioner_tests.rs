@@ -50,3 +50,30 @@ fn padding_positions_scale_linearly() {
     assert_eq!(positions[2999], 2999);
     assert!(positions[3000..].iter().all(|&p| p == 1));
 }
+
+#[test]
+fn the_text_backbone_must_match_the_transformer_text_width() {
+    let config = Flux3Config::default();
+    // Qwen3-VL-4B: 36 layers of 2560, nested under `text_config`.
+    let vl = serde_json::json!({"text_config": {"num_hidden_layers": 36, "hidden_size": 2560}});
+    assert_eq!(check_backbone_config(&vl, &config).unwrap(), 36);
+    let flat = serde_json::json!({"num_hidden_layers": 36, "hidden_size": 2560});
+    assert_eq!(check_backbone_config(&flat, &config).unwrap(), 36);
+    // 8 taps of 2048 are 16384 wide, not the transformer's 20480.
+    let narrow = serde_json::json!({"num_hidden_layers": 36, "hidden_size": 2048});
+    let e = check_backbone_config(&narrow, &config)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("8 layers x 2048 = 16384"), "{e}");
+    assert!(e.contains("20480"), "{e}");
+    // Layer 32 is tapped, so a 28-layer backbone is too shallow.
+    let shallow = serde_json::json!({"num_hidden_layers": 28, "hidden_size": 2560});
+    let e = check_backbone_config(&shallow, &config)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("28-layer"), "{e}");
+    let e = check_backbone_config(&serde_json::json!({}), &config)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("num_hidden_layers"), "{e}");
+}

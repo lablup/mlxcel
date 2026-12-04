@@ -122,14 +122,8 @@ pub struct Flux3TextEncoder {
 impl Flux3TextEncoder {
     /// Load layers `1..=max(text_layers)` of `text_encoder/` in bf16.
     pub fn load(text_encoder: &Path, config: &Flux3Config) -> Result<Self> {
-        let total_layers = backbone_depth(text_encoder)?;
+        let total_layers = check_backbone(text_encoder, config)?;
         let last = config.last_text_layer();
-        if last > total_layers {
-            bail!(
-                "FLUX.3 text feature layers {:?} are outside the {total_layers}-layer text backbone",
-                config.text_layers
-            );
-        }
         let encoder = Qwen3TextEncoder::load_first_layers(text_encoder, last, dtype::BFLOAT16)?;
         Ok(Self {
             encoder,
@@ -173,18 +167,54 @@ impl Flux3TextEncoder {
     }
 }
 
-/// `text_config.num_hidden_layers` (or the top-level field) of `config.json`.
-fn backbone_depth(text_encoder: &Path) -> Result<usize> {
+/// Check `text_encoder/config.json` against the transformer config: every
+/// tapped layer exists, and the tapped hidden states concatenate to the
+/// transformer's text input width. Returns the backbone depth.
+///
+/// The pipeline runs this when the package loads, so a mismatched text
+/// encoder fails with a named error before any request rather than as a
+/// shape error inside the first denoising step.
+pub fn check_backbone(text_encoder: &Path, config: &Flux3Config) -> Result<usize> {
     let path = text_encoder.join("config.json");
     let text = std::fs::read_to_string(&path)
         .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
-    let config: serde_json::Value = serde_json::from_str(&text)?;
-    let inner = config.get("text_config").unwrap_or(&config);
-    inner
-        .get("num_hidden_layers")
-        .and_then(serde_json::Value::as_u64)
-        .map(|n| n as usize)
-        .ok_or_else(|| anyhow::anyhow!("{} has no num_hidden_layers", path.display()))
+    let value: serde_json::Value =
+        serde_json::from_str(&crate::models::sanitize_config_json(&text))
+            .map_err(|e| anyhow::anyhow!("cannot parse {}: {e}", path.display()))?;
+    check_backbone_config(&value, config).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+}
+
+/// [`check_backbone`] on a parsed `config.json`.
+pub fn check_backbone_config(value: &serde_json::Value, config: &Flux3Config) -> Result<usize> {
+    let inner = value
+        .get("text_config")
+        .filter(|v| v.is_object())
+        .unwrap_or(value);
+    let field = |key: &str| {
+        inner
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| anyhow::anyhow!("text encoder config has no {key}"))
+    };
+    let total_layers = field("num_hidden_layers")?;
+    let hidden = field("hidden_size")?;
+    if config.last_text_layer() > total_layers {
+        bail!(
+            "FLUX.3 text feature layers {:?} are outside the {total_layers}-layer text backbone",
+            config.text_layers
+        );
+    }
+    let width = hidden * config.text_layers.len();
+    if usize::try_from(config.in_channels.text).ok() != Some(width) {
+        bail!(
+            "FLUX.3 text features are {} layers x {hidden} = {width} wide, but \
+             `dit.in_channels.text` is {}",
+            config.text_layers.len(),
+            config.in_channels.text
+        );
+    }
+    Ok(total_layers)
 }
 
 #[cfg(test)]

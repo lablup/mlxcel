@@ -291,6 +291,7 @@ impl ImageGenerationModel for Flux3Model {
                     prompt: &prompt,
                     negative,
                     references: &[],
+                    encoded_references: None,
                     seed: req.seed,
                     steps,
                     width: req.width,
@@ -310,12 +311,15 @@ impl ImageGenerationModel for Flux3Model {
                     size: (width, height),
                     crop,
                 } = Self::plan_edit(&req.reference_images, req.width, req.height)?;
+                // Encode the references once for all `n` images.
+                let encoded = self.pipeline.encode_references(&references)?;
                 for i in 0..req.n {
                     let seed = req.seed_for(i);
                     let pixels = self.pipeline.run(&RunSpec {
                         prompt: &prompt,
                         negative,
                         references: &references,
+                        encoded_references: encoded.as_ref(),
                         seed,
                         steps,
                         width,

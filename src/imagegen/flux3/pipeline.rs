@@ -144,6 +144,10 @@ pub struct RunSpec<'a> {
     /// The unconditional prompt for the base model's CFG pass.
     pub negative: &'a str,
     pub references: &'a [RgbImage],
+    /// `references` already encoded by [`Flux3Pipeline::encode_references`];
+    /// an edit that samples several images encodes them once and passes
+    /// them here, and `references` is then not read.
+    pub encoded_references: Option<&'a EncodedReferences>,
     pub seed: u64,
     pub steps: u32,
     pub width: u32,
@@ -153,6 +157,10 @@ pub struct RunSpec<'a> {
     pub max_sequence_length: Option<usize>,
     pub crop: Option<CropBox>,
 }
+
+/// VAE tokens `[1, sum L_r, 128]` bf16 and ids `[sum L_r, 4]` of the
+/// references of one edit.
+pub type EncodedReferences = (UniquePtr<MlxArray>, UniquePtr<MlxArray>);
 
 /// Components of one FLUX.3 package.
 pub struct Flux3Pipeline {
@@ -175,6 +183,7 @@ fn clone_features(p: &PromptFeatures) -> PromptFeatures {
 impl Flux3Pipeline {
     /// Read the tokenizer; the networks load on demand.
     pub fn new(layout: Flux3Layout, config: Flux3Config) -> Result<Self> {
+        super::conditioner::check_backbone(&layout.text_encoder, &config)?;
         let tokenizer = Flux3Tokenizer::load(&layout.text_encoder, &config)?;
         Ok(Self {
             layout,
@@ -245,10 +254,32 @@ impl Flux3Pipeline {
                 load_transformer(&self.layout.transformer, &self.config, TRANSFORMER_DTYPE)?;
             *self.transformer.borrow_mut() = Some(transformer);
         }
+        self.ensure_vae()
+    }
+
+    /// Load the VAE if it is not resident.
+    fn ensure_vae(&self) -> Result<()> {
         if self.vae.borrow().is_none() {
             *self.vae.borrow_mut() = Some(load_vae(&self.layout.vae)?);
         }
         Ok(())
+    }
+
+    /// Load the VAE (only: the transformer still loads after the text
+    /// encoder is evicted), then encode `references` as the `image_cond`
+    /// stream; `None` when there are none.
+    pub fn encode_references(&self, references: &[RgbImage]) -> Result<Option<EncodedReferences>> {
+        if references.is_empty() {
+            return Ok(None);
+        }
+        self.ensure_vae()?;
+        let vae = self.vae.borrow();
+        let vae = vae.as_ref().context("VAE is not loaded")?;
+        Ok(Some(encode_references(
+            vae,
+            references,
+            self.config.image_rope_scale,
+        )?))
     }
 
     /// The denoising loop: final latent tokens `[n, L, 128]` f32.
@@ -260,16 +291,13 @@ impl Flux3Pipeline {
             None
         };
         self.ensure_transformer_and_vae()?;
-        let references = if spec.references.is_empty() {
-            None
-        } else {
-            let vae = self.vae.borrow();
-            let vae = vae.as_ref().context("VAE is not loaded")?;
-            Some(encode_references(
-                vae,
-                spec.references,
-                self.config.image_rope_scale,
-            )?)
+        let encoded;
+        let references = match spec.encoded_references {
+            Some(given) => Some(given),
+            None => {
+                encoded = self.encode_references(spec.references)?;
+                encoded.as_ref()
+            }
         };
         let batch = spec.batch;
         let broadcast = |a: &MlxArray| {
@@ -282,7 +310,7 @@ impl Flux3Pipeline {
         };
         let text = broadcast(&positive.embeds);
         let negative_text = negative.as_ref().map(|n| broadcast(&n.embeds));
-        let cond = references.as_ref().map(|(tokens, _)| broadcast(tokens));
+        let cond = references.map(|(tokens, _)| broadcast(tokens));
         let image_ids = image_ids(spec.height, spec.width, None, self.config.image_rope_scale);
         let mut latents = initial_noise(
             spec.seed,
@@ -296,7 +324,7 @@ impl Flux3Pipeline {
         let transformer = transformer.as_ref().context("transformer is not loaded")?;
         let cond_input = cond
             .as_ref()
-            .zip(references.as_ref())
+            .zip(references)
             .map(|(c, (_, ids))| (&**c, &**ids));
         for pair in schedule.windows(2) {
             let (t, target) = (pair[0], pair[1]);
