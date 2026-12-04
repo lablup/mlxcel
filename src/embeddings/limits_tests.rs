@@ -89,3 +89,22 @@ fn resolve_vocab_size_reads_text_vocab_size() {
         131_072
     );
 }
+
+#[test]
+fn resolve_vocab_size_adds_additional_vocab_size() {
+    let loaded = crate::embeddings::stub::stub_loaded_model(false);
+    let config = serde_json::json!({
+        "text_config": { "vocab_size": 262_152 },
+        "additional_vocab_size": 40
+    });
+    assert_eq!(
+        super::resolve_vocab_size(&config, &loaded.tokenizer),
+        262_192
+    );
+    // Without the field the bound is unchanged for other models.
+    let plain = serde_json::json!({ "text_config": { "vocab_size": 262_152 } });
+    assert_eq!(
+        super::resolve_vocab_size(&plain, &loaded.tokenizer),
+        262_152
+    );
+}
