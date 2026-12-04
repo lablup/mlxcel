@@ -5545,19 +5545,6 @@ mod tests {
     }
 
     #[test]
-    fn minimax_m3_object_key_value_true_stays_a_string_under_a_tool_schema() {
-        // mlx-vlm 2208690a `test_object_keys_with_json_legal_punctuation_are_kept`,
-        // for its key without a `/` (a `/` in a tag name is #3738).
-        let output = m3_policy_call(&m3_el("aws:SourceAccount", "true"), "");
-        let result = try_minimax_m3(&output, Some(&[m3_policy_tool()])).unwrap();
-        assert_eq!(result.tool_calls[0].name, "validate_policy");
-        assert_eq!(
-            m3_args(&result, 0),
-            serde_json::json!({"policy": {"Condition": {"StringEquals": {"aws:SourceAccount": "true"}}}})
-        );
-    }
-
-    #[test]
     fn minimax_m3_schemaless_leaves_match_mlx_vlm_with_and_without_tools() {
         // #3739: the expected values are mlx-vlm 2208690a `parse_tool_call` on
         // the same text, with the tool list and with `tools=None`.
@@ -5904,6 +5891,40 @@ mod tests {
     }
 
     #[test]
+    fn minimax_m3_client_schema_walk_is_bounded() {
+        // The schema walks (`minimax_m3_schema_kinds`, `minimax_m3_schema_is_typed`)
+        // recurse only into `anyOf`/`oneOf` values that are physically nested in
+        // the request JSON, so their depth is bounded by serde_json's recursion
+        // limit on the request body. `$ref` is never resolved (as in mlx-vlm and
+        // vLLM), so a self-referential schema cannot loop: it has no type to
+        // apply and its leaves take the schema-less rule.
+        // Each level is an object plus an array, so 60 levels sit just under
+        // serde_json's 128 nesting limit.
+        let depth = 60;
+        let mut text = String::from(r#"{"type": "array"}"#);
+        for _ in 0..depth {
+            text = format!(r#"{{"anyOf": [{text}, {{"type": "null"}}]}}"#);
+        }
+        let deep: serde_json::Value = serde_json::from_str(&text).expect("within serde limit");
+        let params = serde_json::json!({"type": "object", "properties": {"xs": deep}});
+        assert_eq!(
+            m3_args_with(params, &m3_el("xs", &m3_three_items()))["xs"],
+            serde_json::json!(["42", "true", "02134"])
+        );
+
+        let params = serde_json::json!({
+            "type": "object",
+            "$defs": {"node": {"$ref": "#/$defs/node"}},
+            "properties": {"n": {"$ref": "#/$defs/node"}, "xs": {"$ref": "#"}}
+        });
+        let body = [m3_el("n", "02134"), m3_el("xs", &m3_three_items())].concat();
+        assert_eq!(
+            m3_args_with(params, &body),
+            serde_json::json!({"n": "02134", "xs": [42, true, "02134"]})
+        );
+    }
+
+    #[test]
     fn minimax_m3_declared_types_keep_their_mlxcel_reading() {
         // Deliberate differences from mlx-vlm, which gives the raw string for
         // each of these. A declared type whose parse fails keeps the loose
@@ -5985,10 +6006,9 @@ mod tests {
     /// `aws:ResourceTag/team` as `aws:ResourceTag` (the close tag was cut the
     /// same way, so it still matched), so the key lost everything from the `/`.
     ///
-    /// The value is `team-a` where upstream's test uses `true`, so this test
-    /// is about the key alone and does not depend on how a leaf with no schema
-    /// of its own is read. Upstream expects the string `"true"` for it; that
-    /// reading is tracked in #3739.
+    /// The value is upstream's `true`. `policy` is typed `object` with no
+    /// `properties`, so the leaf has no schema of its own and, with a tool
+    /// list present, stays the string `"true"` (#3739).
     #[test]
     fn minimax_m3_object_keys_keep_slash_and_punctuation() {
         let schema = serde_json::json!({
@@ -6003,7 +6023,7 @@ mod tests {
             "aws:RequestTag/${TagKey}",
             "application/json",
         ] {
-            let condition = m3_el("Condition", &m3_el("StringEquals", &m3_el(key, "team-a")));
+            let condition = m3_el("Condition", &m3_el("StringEquals", &m3_el(key, "true")));
             let output = m3_block(&[("validate_policy", &m3_el("policy", &condition))]);
             let result = try_minimax_m3(&output, Some(&tools)).unwrap();
             assert!(result.errors.is_empty(), "{key}: {:?}", result.errors);
@@ -6011,7 +6031,7 @@ mod tests {
             assert_eq!(result.tool_calls[0].name, "validate_policy");
             assert_eq!(
                 m3_args(&result, 0),
-                serde_json::json!({"policy": {"Condition": {"StringEquals": {key: "team-a"}}}}),
+                serde_json::json!({"policy": {"Condition": {"StringEquals": {key: "true"}}}}),
                 "{key}"
             );
         }
