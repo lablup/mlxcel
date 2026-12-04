@@ -165,6 +165,12 @@ impl BatchScheduler {
     /// of every block reclaim (`release_spare_blocks`), so a pad row never
     /// costs a cached prefix or a running request its blocks.
     pub(super) fn release_decode_pad_rows(&mut self) {
+        // A pipelined decode-graph step kept across an admission (#3669) may
+        // still be running over the pad rows: let it finish before their
+        // blocks go back to the pool.
+        if !self.decode_pad_rows.is_empty() {
+            self.settle_lookahead();
+        }
         for id in std::mem::take(&mut self.decode_pad_rows) {
             self.engine.close(id);
         }

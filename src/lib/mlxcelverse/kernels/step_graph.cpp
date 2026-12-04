@@ -172,6 +172,16 @@ void abort_capture(mx::cu::CommandEncoder& enc) {
 class Graph {
  public:
   ~Graph() {
+    for (int i = 0; i < 2; ++i) {
+      if (read_event_[i]) {
+        // A queued readback must finish before its pinned slot goes.
+        cudaEventSynchronize(read_event_[i]);
+        cudaEventDestroy(read_event_[i]);
+      }
+      if (read_pinned_[i]) {
+        cudaFreeHost(read_pinned_[i]);
+      }
+    }
     if (pinned_) {
       cudaFreeHost(pinned_);
     }
@@ -214,6 +224,14 @@ class Graph {
   size_t held_bytes_{0};
   void* pinned_{nullptr};
   size_t pinned_bytes_{0};
+  // Issue #3669: two pinned slots an asynchronous launch copies output 0
+  // into, the events recorded behind those copies, and which launch last
+  // wrote each slot. Allocated at the first `launch_async`.
+  void* read_pinned_[2] = {nullptr, nullptr};
+  cudaEvent_t read_event_[2] = {nullptr, nullptr};
+  uint64_t read_seq_[2] = {0, 0};
+  uint64_t read_counter_{0};
+  int read_slot_{0};
 };
 
 bool available() {
@@ -585,6 +603,64 @@ void launch(Graph& graph) {
   encoder().launch_step_graph(graph.capture_);
 }
 
+AsyncRead launch_async(Graph& graph) {
+  if (graph.outputs_.empty()) {
+    throw std::invalid_argument("[step_graph] the graph has no output");
+  }
+  auto& enc = encoder();
+  enc.device().make_current();
+  for (int i = 0; i < 2; ++i) {
+    if (!graph.read_pinned_[i]) {
+      check(
+          cudaHostAlloc(
+              &graph.read_pinned_[i],
+              graph.pinned_bytes_,
+              cudaHostAllocDefault),
+          "pinned asynchronous readback allocation");
+    }
+    if (!graph.read_event_[i]) {
+      check(
+          cudaEventCreateWithFlags(
+              &graph.read_event_[i], cudaEventDisableTiming),
+          "readback event creation");
+    }
+  }
+  enc.launch_step_graph(graph.capture_);
+  const int slot = graph.read_slot_;
+  graph.read_slot_ ^= 1;
+  const auto& out = graph.outputs_[0];
+  // The copy is queued behind the graph on the same stream, so it reads this
+  // launch's output before a later launch of the graph overwrites it.
+  check(
+      cudaMemcpyAsync(
+          graph.read_pinned_[slot],
+          out.device_ptr,
+          out.bytes,
+          cudaMemcpyDefault,
+          enc.stream()),
+      "asynchronous readback (cudaMemcpyAsync)");
+  check(
+      cudaEventRecord(graph.read_event_[slot], enc.stream()),
+      "asynchronous readback (cudaEventRecord)");
+  graph.read_seq_[slot] = ++graph.read_counter_;
+  return {slot, graph.read_seq_[slot]};
+}
+
+void wait_read(Graph& graph, const AsyncRead& read, void* dst, size_t bytes) {
+  if (read.slot < 0 || read.slot > 1 || read.seq == 0 ||
+      graph.read_seq_[read.slot] != read.seq) {
+    throw std::runtime_error(
+        "[step_graph] a pending readback was overwritten by a later launch");
+  }
+  if (bytes > graph.outputs_.at(0).bytes) {
+    throw std::invalid_argument("[step_graph] readback larger than the output");
+  }
+  check(
+      cudaEventSynchronize(graph.read_event_[read.slot]),
+      "asynchronous readback (cudaEventSynchronize)");
+  std::memcpy(dst, graph.read_pinned_[read.slot], bytes);
+}
+
 void read_output(Graph& graph, size_t index, void* dst, size_t bytes) {
   if (index >= graph.outputs_.size() || bytes != graph.outputs_[index].bytes) {
     throw std::invalid_argument("[step_graph] output index or size mismatch");
@@ -689,6 +765,14 @@ void launch(Graph&) {
 }
 
 void read_output(Graph&, size_t, void*, size_t) {
+  throw std::runtime_error("[step_graph] this build has no CUDA port");
+}
+
+AsyncRead launch_async(Graph&) {
+  throw std::runtime_error("[step_graph] this build has no CUDA port");
+}
+
+void wait_read(Graph&, const AsyncRead&, void*, size_t) {
   throw std::runtime_error("[step_graph] this build has no CUDA port");
 }
 

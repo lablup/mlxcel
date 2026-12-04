@@ -231,7 +231,11 @@ pub(crate) fn load_lfm3_vl(model_path: &Path) -> Result<LoadedModel> {
 ///
 /// Used by: `crate::decision::d1_lfm3`.
 pub(crate) fn load_lfm3_vl_decision(model_path: &Path) -> Result<LoadedModel> {
-    load_lfm3_vl_stack(model_path, || load_vlm_weights_common(model_path, None), true)
+    load_lfm3_vl_stack(
+        model_path,
+        || load_vlm_weights_common(model_path, None),
+        true,
+    )
 }
 
 fn load_lfm3_vl_with(

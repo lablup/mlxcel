@@ -73,6 +73,7 @@ fn sample_args() -> crate::ServeArgs {
         decision_model: None,
         prefill_chunk_size: Some(512),
         prefill_grant_interval: None,
+        max_num_batched_tokens: None,
         batch_size: None,
         ubatch_size: None,
         enable_preemption: false,
