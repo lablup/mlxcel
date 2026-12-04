@@ -35,9 +35,17 @@
 //! reference encodes its segments, the wrapped text with no added-vocabulary
 //! matching and everything else with control tokens recognized.
 //!
+//! The sentinels are a pair of Unicode noncharacters chosen per request so
+//! that neither occurs in any message text, tool definition or template
+//! kwarg. Text that holds the default pair therefore moves the boundary to
+//! another pair instead of opting the request out of the data boundary; only
+//! a request that spells every candidate is refused.
+//!
 //! The path is taken only when some message text actually spells a control
-//! token; for every other request the two encodings of the message text
-//! agree and the ordinary tokenize-the-string path runs untouched.
+//! token, checked over each message's joined content so a spelling split
+//! across adjacent text parts still counts. For every other request the two
+//! encodings of the message text agree and the ordinary tokenize-the-string
+//! path runs untouched.
 //!
 //! Not reproduced: the reference also draws segment boundaries inside the
 //! template's own scaffolding (around each tool schema line, and around a
@@ -50,10 +58,52 @@ use serde_json::Value;
 
 use crate::tokenizer::MlxcelTokenizer;
 
-/// Opens a data span. A Unicode noncharacter, reserved for internal use.
+/// Opens a data span in the default pair. A Unicode noncharacter, reserved
+/// for internal use.
 const DATA_OPEN: char = '\u{FDD0}';
-/// Closes a data span.
+/// Closes a data span in the default pair.
 const DATA_CLOSE: char = '\u{FDD1}';
+
+/// The sentinel pair that brackets message text in one render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DataMarkers {
+    pub(crate) open: char,
+    pub(crate) close: char,
+}
+
+impl DataMarkers {
+    /// The first candidate, used whenever the request does not contain it.
+    pub(crate) const DEFAULT: Self = Self {
+        open: DATA_OPEN,
+        close: DATA_CLOSE,
+    };
+
+    /// Every candidate: the 32 noncharacters U+FDD0..=U+FDEF, two at a time.
+    pub(crate) fn candidates() -> impl Iterator<Item = Self> {
+        (0..16u32).filter_map(|pair| {
+            Some(Self {
+                open: char::from_u32(0xFDD0 + 2 * pair)?,
+                close: char::from_u32(0xFDD1 + 2 * pair)?,
+            })
+        })
+    }
+
+    fn occurs_in(self, text: &str) -> bool {
+        text.contains(self.open) || text.contains(self.close)
+    }
+}
+
+/// Every candidate sentinel pair occurs in the request, so message text
+/// cannot be bracketed. The request is refused: falling back to the flat
+/// encoding would turn control-token spellings in that text into protocol
+/// tokens, which is exactly what the segment path exists to prevent.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Qwen4 chat: the request uses every reserved data-marker character (U+FDD0..U+FDEF) and \
+     also spells a control token in message text, so that text cannot be kept as data; remove \
+     the noncharacters from the request"
+)]
+pub(crate) struct DataMarkersExhausted;
 
 /// `model_type` values whose prompts are tokenized by segment.
 const SEGMENTED_MODEL_TYPES: [&str; 2] = ["qwen4_moe", "qwen4_moe_text"];
@@ -114,42 +164,58 @@ impl Qwen4SegmentEncoder {
     }
 
     /// Wrap every message text in `messages` (the raw JSON list a template
-    /// renders) in the data sentinels.
+    /// renders) in a sentinel pair that occurs in none of that text and in
+    /// none of `avoid` (the other request text the template renders: tool
+    /// definitions, kwargs).
     ///
-    /// Returns `false`, leaving `messages` untouched, when the segment path
-    /// does not apply: no text spells a control token (the flat encoding is
-    /// then already the reference's for message text), or some text already
-    /// contains a sentinel character and so cannot be marked unambiguously.
-    pub(crate) fn mark_messages(&self, messages: &mut Value) -> bool {
-        let mut texts = Vec::new();
-        visit_message_texts(messages, &mut |_, text| texts.push(text.to_string()));
-        if texts
-            .iter()
-            .any(|text| text.contains(DATA_OPEN) || text.contains(DATA_CLOSE))
-            || !texts.iter().any(|text| self.spells_control_token(text))
-        {
-            return false;
+    /// Returns `Ok(None)`, leaving `messages` untouched, when no message
+    /// spells a control token: the flat encoding is then already the
+    /// reference's for message text. Returns [`DataMarkersExhausted`] when a
+    /// control token is spelled but every candidate pair is taken.
+    pub(crate) fn mark_messages(
+        &self,
+        messages: &mut Value,
+        avoid: &[&str],
+    ) -> Result<Option<DataMarkers>, DataMarkersExhausted> {
+        let groups = message_text_groups(messages);
+        if !groups.iter().any(|text| self.spells_control_token(text)) {
+            return Ok(None);
         }
-        visit_message_texts(messages, &mut |trim, text| {
-            // The template trims an assistant turn's content and reasoning
-            // before it renders them. Trim first, so the sentinels do not
-            // shield whitespace the template would have removed.
-            let body = if trim { text.trim() } else { text.as_str() };
-            if !body.is_empty() {
-                *text = format!("{DATA_OPEN}{body}{DATA_CLOSE}");
-            } else if trim {
-                text.clear();
+        let markers = DataMarkers::candidates()
+            .find(|markers| {
+                !groups.iter().any(|text| markers.occurs_in(text))
+                    && !avoid.iter().any(|text| markers.occurs_in(text))
+            })
+            .ok_or(DataMarkersExhausted)?;
+        // The template trims an assistant turn's content and reasoning before
+        // it renders them. Trim first, so the sentinels do not shield
+        // whitespace the template would have removed.
+        trim_assistant_edges(messages);
+        visit_message_texts(messages, &mut |text| {
+            if !text.is_empty() {
+                *text = format!("{}{text}{}", markers.open, markers.close);
             }
         });
-        true
+        Ok(Some(markers))
     }
 
-    /// Split a marked render into its segments and encode them.
+    /// [`Self::encode_with`] for a render marked with the default pair.
+    #[cfg(test)]
+    pub(crate) fn encode(&self, marked: &str) -> Result<(String, Vec<i32>)> {
+        self.encode_with(marked, DataMarkers::DEFAULT)
+    }
+
+    /// Split a render marked with `markers` into its segments and encode
+    /// them.
     ///
     /// Returns the prompt text with the sentinels removed (what the request
     /// logs, keys and diagnostics see) and its token ids.
-    pub(crate) fn encode(&self, marked: &str) -> Result<(String, Vec<i32>)> {
-        let segments = split_segments(marked)?;
+    pub(crate) fn encode_with(
+        &self,
+        marked: &str,
+        markers: DataMarkers,
+    ) -> Result<(String, Vec<i32>)> {
+        let segments = split_segments_with(marked, markers)?;
         let mut prompt = String::with_capacity(marked.len());
         let mut ids = Vec::new();
         for segment in &segments {
@@ -204,59 +270,155 @@ fn without_added_vocabulary(tokenizer: &tokenizers::Tokenizer) -> Option<tokeniz
     Some(plain)
 }
 
-/// Call `visit(trim, text)` on every message text the template renders as
-/// content or reasoning: a string `content`, the `text` of each text part of
-/// a list `content`, and a string `reasoning` / `reasoning_content`.
-///
-/// `trim` is set where the template trims the rendered value (an assistant
-/// turn's content and reasoning). For a list content only the outer edges are
-/// trimmed by the template, so only a single text part is marked for trimming.
-fn visit_message_texts(messages: &mut Value, visit: &mut dyn FnMut(bool, &mut String)) {
+/// The text of one content part the template renders as message text: a
+/// bare string part, or the `text` of a `{"type": "text"}` part. `None` for
+/// media and any other part.
+fn part_text(part: &mut Value) -> Option<&mut String> {
+    match part {
+        Value::String(text) => Some(text),
+        Value::Object(part) if part.get("type").and_then(Value::as_str) == Some("text") => {
+            match part.get_mut("text") {
+                Some(Value::String(text)) => Some(text),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Call `visit(text)` on every message text the template renders as content
+/// or reasoning: a string `content`, the text of each text part of a list
+/// `content`, and a string `reasoning` / `reasoning_content`.
+fn visit_message_texts(messages: &mut Value, visit: &mut dyn FnMut(&mut String)) {
     let Some(messages) = messages.as_array_mut() else {
         return;
     };
     for message in messages {
-        let assistant = message.get("role").and_then(Value::as_str) == Some("assistant");
         let Some(message) = message.as_object_mut() else {
             continue;
         };
         match message.get_mut("content") {
-            Some(Value::String(text)) => visit(assistant, text),
+            Some(Value::String(text)) => visit(text),
             Some(Value::Array(parts)) => {
-                let single = parts.len() == 1;
-                for part in parts {
-                    match part {
-                        Value::String(text) => visit(assistant && single, text),
-                        Value::Object(part)
-                            if part.get("type").and_then(Value::as_str) == Some("text") =>
-                        {
-                            if let Some(Value::String(text)) = part.get_mut("text") {
-                                visit(assistant && single, text);
-                            }
-                        }
-                        _ => {}
-                    }
+                for text in parts.iter_mut().filter_map(part_text) {
+                    visit(text);
                 }
             }
             _ => {}
         }
         for key in ["reasoning_content", "reasoning"] {
             if let Some(Value::String(text)) = message.get_mut(key) {
-                visit(true, text);
+                visit(text);
             }
         }
     }
 }
 
-/// Split a marked render on the sentinels. The spans must be well formed:
-/// every open is closed before the next one opens.
+/// The message text the template renders as one contiguous run, per message:
+/// the content (a list's text parts joined, as the template concatenates
+/// adjacent parts with no separator) and each reasoning field. A control
+/// spelling split across two text parts is whole in the joined text.
+fn message_text_groups(messages: &Value) -> Vec<String> {
+    let mut groups = Vec::new();
+    let Some(messages) = messages.as_array() else {
+        return groups;
+    };
+    for message in messages {
+        match message.get("content") {
+            Some(Value::String(text)) => groups.push(text.clone()),
+            Some(Value::Array(parts)) => {
+                let mut joined = String::new();
+                for part in parts {
+                    match part {
+                        Value::String(text) => joined.push_str(text),
+                        Value::Object(object)
+                            if object.get("type").and_then(Value::as_str) == Some("text") =>
+                        {
+                            if let Some(text) = object.get("text").and_then(Value::as_str) {
+                                joined.push_str(text);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                groups.push(joined);
+            }
+            _ => {}
+        }
+        for key in ["reasoning_content", "reasoning"] {
+            if let Some(text) = message.get(key).and_then(Value::as_str) {
+                groups.push(text.to_string());
+            }
+        }
+    }
+    groups
+}
+
+/// Apply the template's `| trim` of an assistant turn's content and
+/// reasoning to the message text itself.
+///
+/// A string is trimmed whole. A list content is trimmed at its rendered
+/// edges only: leading whitespace from the first text parts until one keeps
+/// a character (or a media part ends the run), trailing whitespace the same
+/// way from the end. Whitespace between parts is rendered as is.
+fn trim_assistant_edges(messages: &mut Value) {
+    fn trim_run<'a>(parts: impl Iterator<Item = &'a mut Value>, trim: impl Fn(&str) -> &str) {
+        for part in parts {
+            let Some(text) = part_text(part) else {
+                return;
+            };
+            let kept = trim(text).to_string();
+            *text = kept;
+            if !text.is_empty() {
+                return;
+            }
+        }
+    }
+    let Some(messages) = messages.as_array_mut() else {
+        return;
+    };
+    for message in messages {
+        if message.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(message) = message.as_object_mut() else {
+            continue;
+        };
+        match message.get_mut("content") {
+            Some(Value::String(text)) => *text = text.trim().to_string(),
+            Some(Value::Array(parts)) => {
+                trim_run(parts.iter_mut(), str::trim_start);
+                trim_run(parts.iter_mut().rev(), str::trim_end);
+            }
+            _ => {}
+        }
+        for key in ["reasoning_content", "reasoning"] {
+            if let Some(Value::String(text)) = message.get_mut(key) {
+                *text = text.trim().to_string();
+            }
+        }
+    }
+}
+
+/// [`split_segments_with`] for a render marked with the default pair.
+#[cfg(test)]
 pub(crate) fn split_segments(marked: &str) -> Result<Vec<Segment<'_>>> {
+    split_segments_with(marked, DataMarkers::DEFAULT)
+}
+
+/// Split a render marked with `markers` on its sentinels. The spans must be
+/// well formed: every open is closed before the next one opens.
+pub(crate) fn split_segments_with(marked: &str, markers: DataMarkers) -> Result<Vec<Segment<'_>>> {
+    let DataMarkers {
+        open: data_open,
+        close: data_close,
+    } = markers;
     let mut segments = Vec::new();
     let mut start = 0;
     let mut in_data = false;
     for (index, ch) in marked.char_indices() {
-        let expected = if in_data { DATA_CLOSE } else { DATA_OPEN };
-        if ch != DATA_OPEN && ch != DATA_CLOSE {
+        let expected = if in_data { data_close } else { data_open };
+        if ch != data_open && ch != data_close {
             continue;
         }
         if ch != expected {
@@ -286,24 +448,39 @@ pub(crate) fn split_segments(marked: &str) -> Result<Vec<Segment<'_>>> {
     Ok(segments)
 }
 
-/// Render `messages` through `render` with message text marked as data, and
-/// encode the result by segment.
-///
-/// `Ok(None)` means the segment path does not apply to this request and the
-/// caller should render and tokenize as usual. A render error is returned as
-/// is, so a template refusal keeps its identity.
+/// [`render_and_encode_avoiding`] with no other request text to avoid.
+#[cfg(test)]
 pub(crate) fn render_and_encode(
     encoder: &Qwen4SegmentEncoder,
     messages: &Value,
     render: impl FnOnce(&Value) -> Result<String>,
 ) -> Result<Option<(String, Vec<i32>)>> {
+    render_and_encode_avoiding(encoder, messages, &[], render)
+}
+
+/// Render `messages` through `render` with message text marked as data, and
+/// encode the result by segment. `avoid` is the other request text the
+/// template renders (tool definitions, kwargs); the sentinel pair occurs in
+/// none of it.
+///
+/// `Ok(None)` means the segment path does not apply to this request and the
+/// caller should render and tokenize as usual. A render error is returned as
+/// is, so a template refusal keeps its identity, and so is
+/// [`DataMarkersExhausted`], which the caller must not answer with the flat
+/// encoding.
+pub(crate) fn render_and_encode_avoiding(
+    encoder: &Qwen4SegmentEncoder,
+    messages: &Value,
+    avoid: &[&str],
+    render: impl FnOnce(&Value) -> Result<String>,
+) -> Result<Option<(String, Vec<i32>)>> {
     let mut marked = messages.clone();
-    if !encoder.mark_messages(&mut marked) {
+    let Some(markers) = encoder.mark_messages(&mut marked, avoid)? else {
         return Ok(None);
-    }
+    };
     let rendered = render(&marked)?;
     encoder
-        .encode(&rendered)
+        .encode_with(&rendered, markers)
         .context("Qwen4 chat: encoding the prompt by data segment failed")
         .map(Some)
 }

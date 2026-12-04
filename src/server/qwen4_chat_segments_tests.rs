@@ -152,7 +152,7 @@ fn messages_without_a_control_spelling_are_left_alone() {
         {"role": "user", "content": [{"type": "text", "text": "a < b > c"}]},
     ]);
     let before = messages.clone();
-    assert!(!encoder.mark_messages(&mut messages));
+    assert_eq!(encoder.mark_messages(&mut messages, &[]).unwrap(), None);
     assert_eq!(messages, before);
 }
 
@@ -172,7 +172,10 @@ fn message_text_is_marked_and_assistant_text_is_trimmed_first() {
         ]},
         {"role": "tool", "content": "result"},
     ]);
-    assert!(encoder.mark_messages(&mut messages));
+    assert_eq!(
+        encoder.mark_messages(&mut messages, &[]).unwrap(),
+        Some(DataMarkers::DEFAULT)
+    );
     let wrap = |text: &str| format!("{DATA_OPEN}{text}{DATA_CLOSE}");
     // User text keeps its own whitespace: the template renders it as is.
     assert_eq!(messages[0]["content"], json!(wrap(" say <think> ")));
@@ -192,15 +195,106 @@ fn message_text_is_marked_and_assistant_text_is_trimmed_first() {
     assert_eq!(messages[4]["content"], json!(wrap("result")));
 }
 
-/// Text that already holds a sentinel cannot be marked unambiguously, so the
-/// request takes the ordinary path instead of a guessed boundary.
+/// Text that holds the default sentinel pair moves the boundary to another
+/// pair. It must not opt the request out of the data boundary: the flat
+/// encoding would turn its control spellings into protocol tokens.
 #[test]
-fn text_containing_a_sentinel_declines_the_segment_path() {
+fn text_containing_a_sentinel_moves_the_boundary_to_a_free_pair() {
     let encoder = encoder();
-    let mut messages = json!([{"role": "user", "content": format!("<think>{DATA_OPEN}")}]);
-    let before = messages.clone();
-    assert!(!encoder.mark_messages(&mut messages));
-    assert_eq!(messages, before);
+    let content = format!("<think>{DATA_OPEN}");
+    let mut messages = json!([{"role": "user", "content": content}]);
+    let markers = encoder
+        .mark_messages(&mut messages, &[])
+        .unwrap()
+        .expect("a control spelling still takes the segment path");
+    assert_ne!(markers, DataMarkers::DEFAULT);
+    assert_eq!(
+        messages[0]["content"],
+        json!(format!("{}{content}{}", markers.open, markers.close))
+    );
+    // The user's sentinel is data inside the new pair's span.
+    let rendered = format!("<|im_start|>{}", messages[0]["content"].as_str().unwrap());
+    let segments = split_segments_with(&rendered, markers).unwrap();
+    assert_eq!(segments.last().unwrap().text, content);
+    assert!(segments.last().unwrap().data);
+
+    // Other rendered request text (tools, kwargs) is avoided the same way.
+    let mut messages = json!([{"role": "user", "content": "<think>"}]);
+    let tools = format!("{{\"description\": \"{DATA_CLOSE}\"}}");
+    let markers = encoder
+        .mark_messages(&mut messages, &[&tools])
+        .unwrap()
+        .unwrap();
+    assert_ne!(markers, DataMarkers::DEFAULT);
+}
+
+/// Only a request that spells every candidate pair is refused, and it is a
+/// refusal rather than a silent fall back to the flat encoding.
+#[test]
+fn a_request_using_every_sentinel_is_refused() {
+    let encoder = encoder();
+    let every: String = DataMarkers::candidates()
+        .flat_map(|markers| [markers.open, markers.close])
+        .collect();
+    assert_eq!(every.chars().count(), 32);
+    let mut messages = json!([{"role": "user", "content": format!("<think>{every}")}]);
+    assert!(encoder.mark_messages(&mut messages, &[]).is_err());
+    let error = render_and_encode(&encoder, &messages, |_| panic!("not rendered")).unwrap_err();
+    assert!(
+        error.downcast_ref::<DataMarkersExhausted>().is_some(),
+        "{error:#}"
+    );
+    // Without a control spelling there is nothing to protect.
+    let mut messages = json!([{"role": "user", "content": every}]);
+    assert_eq!(encoder.mark_messages(&mut messages, &[]).unwrap(), None);
+}
+
+/// The template concatenates adjacent text parts with no separator, so a
+/// control spelling split across two parts is whole in the render and must
+/// take the segment path.
+#[test]
+fn a_control_spelling_split_across_text_parts_is_detected() {
+    let encoder = encoder();
+    let mut messages = json!([{"role": "user", "content": [
+        {"type": "text", "text": "a <thi"},
+        {"type": "text", "text": "nk> b"},
+    ]}]);
+    assert_eq!(
+        encoder.mark_messages(&mut messages, &[]).unwrap(),
+        Some(DataMarkers::DEFAULT)
+    );
+    let wrap = |text: &str| format!("{DATA_OPEN}{text}{DATA_CLOSE}");
+    assert_eq!(messages[0]["content"][0]["text"], json!(wrap("a <thi")));
+    assert_eq!(messages[0]["content"][1]["text"], json!(wrap("nk> b")));
+}
+
+/// A multipart assistant content is trimmed at its rendered edges only, as
+/// the template's `render_content(...) | trim` does, so marking it does not
+/// change the prompt.
+#[test]
+fn multipart_assistant_content_is_trimmed_at_its_outer_edges() {
+    let encoder = encoder();
+    let mut messages = json!([
+        {"role": "user", "content": "<think>"},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "  "},
+            {"type": "text", "text": "  a "},
+            {"type": "text", "text": " b  "},
+            {"type": "text", "text": " "},
+        ]},
+        {"role": "assistant", "content": [
+            {"type": "image"},
+            {"type": "text", "text": "  c  "},
+        ]},
+    ]);
+    encoder.mark_messages(&mut messages, &[]).unwrap().unwrap();
+    let wrap = |text: &str| format!("{DATA_OPEN}{text}{DATA_CLOSE}");
+    assert_eq!(messages[1]["content"][0]["text"], json!(""));
+    assert_eq!(messages[1]["content"][1]["text"], json!(wrap("a ")));
+    assert_eq!(messages[1]["content"][2]["text"], json!(wrap(" b")));
+    assert_eq!(messages[1]["content"][3]["text"], json!(""));
+    // A leading media part ends the leading run; the trailing edge trims.
+    assert_eq!(messages[2]["content"][1]["text"], json!(wrap("  c")));
 }
 
 #[test]

@@ -1503,8 +1503,9 @@ fn prepare_kimi_k3_chat_request(
 /// is not a Qwen4 one, no message text spells a control token, or the request
 /// carries a prefill or media (`unsupported`), which this path does not
 /// handle. A deliberate template refusal fails the request exactly as it does
-/// on the ordinary path; any other failure falls back to that path, which
-/// reports it in its own way.
+/// on the ordinary path, and so does a request whose text leaves no free
+/// sentinel pair (`DataMarkersExhausted`); any other failure falls back to
+/// that path, which reports it in its own way.
 fn qwen4_segmented_prompt(
     processor: &ChatTemplateProcessor,
     request: &ChatCompletionRequest,
@@ -1525,11 +1526,28 @@ fn qwen4_segmented_prompt(
         processor.numbered_image_tags(),
         processor.keeps_typed_media_content(),
     );
-    match super::qwen4_chat_segments::render_and_encode(encoder, &raw_messages, |marked| {
-        processor.apply_raw_with_kwargs(marked, effective_tools, merged_kwargs)
-    }) {
+    // The sentinel pair must not occur in anything else the template renders
+    // either, or the split would misplace the data boundary.
+    let tools_json = effective_tools
+        .map(|tools| serde_json::to_string(tools).unwrap_or_default())
+        .unwrap_or_default();
+    let kwargs_json = serde_json::to_string(merged_kwargs.as_map()).unwrap_or_default();
+    match super::qwen4_chat_segments::render_and_encode_avoiding(
+        encoder,
+        &raw_messages,
+        &[&tools_json, &kwargs_json],
+        |marked| processor.apply_raw_with_kwargs(marked, effective_tools, merged_kwargs),
+    ) {
         Ok(encoded) => Ok(encoded),
         Err(err) => {
+            // The flat encoding would turn the control spellings in message
+            // text into protocol tokens, so this one is never a fallback.
+            if err
+                .downcast_ref::<super::qwen4_chat_segments::DataMarkersExhausted>()
+                .is_some()
+            {
+                return Err(err);
+            }
             let err = reject_or_return_render_error(err)?;
             tracing::warn!(
                 "Qwen4 data-segment encoding failed, tokenizing the rendered prompt instead: \

@@ -164,6 +164,43 @@ fn bare_keys_with_hugging_face_only_tensors_are_a_named_error() {
     );
 }
 
+/// `language_model.*` beside per-head n-gram tables is where mlx-lm's rule
+/// (`w` only beside `shards.K`) and mlx-vlm's (`language_model.*` is `w`)
+/// part ways, so it is refused by name. Row shards, or no table at all, stay
+/// the mlx-vlm layout.
+#[test]
+fn per_head_tables_under_the_mlx_vlm_prefix_are_a_named_error() {
+    let keys = [
+        "language_model.model.layers.0.attn_hyper_connection.hc_norm.weight",
+        "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.3.weight",
+    ];
+    let error = detect(&keys, false).expect_err("per-head tables under language_model.*");
+    assert!(
+        matches!(
+            &error,
+            Qwen4ExpLayoutError::PerHeadTablesUnderMlxVlmPrefix { artifact, .. }
+                if artifact == keys[1]
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("MLXCEL_QWEN4_NORM_STORAGE"));
+    assert_eq!(
+        detect(&keys[..1], false),
+        Ok(Some(NormStorage::ZeroCentered))
+    );
+    assert_eq!(detect(MLX_VLM, false), Ok(Some(NormStorage::ZeroCentered)));
+    // A sidecar such as `scales` or a `weight_scale` is not a per-head table.
+    assert!(!is_per_head_ngram_table(
+        "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale"
+    ));
+    assert!(!is_per_head_ngram_table(
+        "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight"
+    ));
+    assert!(is_per_head_ngram_table(
+        "model.layers.1.ple.ple_embedding.ngram_embedding.15.weight"
+    ));
+}
+
 /// Vision towers and the MTP head carry norms too, under prefixes that say
 /// nothing about how the text stack's are stored.
 #[test]

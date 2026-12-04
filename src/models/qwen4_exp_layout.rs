@@ -121,6 +121,18 @@ pub enum Qwen4ExpLayoutError {
          written, set MLXCEL_QWEN4_NORM_STORAGE=zero_centered or =folded"
     )]
     ConflictingNormLayout { norm_key: String, artifact: String },
+    /// `language_model.*` keys say mlx-vlm (`w`), but the n-gram table is
+    /// stored one table per head, which only an mlx-lm conversion writes.
+    /// mlx-lm's own rule reads `language_model.*` as `w` only beside
+    /// `shards.K` row shards, so the two references disagree here.
+    #[error(
+        "Qwen4-Exp checkpoint layout is ambiguous: the text keys are `language_model.*` (e.g. \
+         `{norm_key}`), the mlx-vlm layout whose zero-centered norms are stored as w, but \
+         `{artifact}` is a per-head n-gram table that only an mlx-lm conversion (norms stored \
+         as 1 + w) writes; refusing to guess. If you know how this checkpoint was written, set \
+         MLXCEL_QWEN4_NORM_STORAGE=zero_centered or =folded"
+    )]
+    PerHeadTablesUnderMlxVlmPrefix { norm_key: String, artifact: String },
     #[error(
         "Qwen4-Exp {module} has {rows} output rows; expected hc_lowrank = {lowrank}, or \
          hc_lowrank + hc_count = {merged} when the block inject is merged into it"
@@ -175,6 +187,14 @@ fn is_hugging_face_only_tensor(key: &str) -> bool {
         || key.ends_with("ple_embedding.ngram_heads_offsets")
 }
 
+/// Whether `key` is one of mlx-lm's per-head n-gram tables
+/// (`...ngram_embedding.<h>.weight`, ml-explore/mlx-lm#2140).
+fn is_per_head_ngram_table(key: &str) -> bool {
+    key.split_once(".ngram_embedding.")
+        .and_then(|(_, rest)| rest.strip_suffix(".weight"))
+        .is_some_and(|head| !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn is_text_zero_centered_norm(key: &str) -> bool {
     // Vision towers and the MTP head carry norms of their own; only the text
     // stack's are folded.
@@ -189,8 +209,14 @@ fn is_text_zero_centered_norm(key: &str) -> bool {
 /// Decide how the checkpoint stores its zero-centered norms from the
 /// **original** (unsanitized) keys.
 ///
-/// The rule is mlx-lm's `fold`: `model.language_model.*` and
-/// `language_model.*` hold `w`; bare `model.*` holds `1 + w`. `optiq_marker`
+/// The rule follows mlx-lm's `fold`: `model.language_model.*` and
+/// `language_model.*` hold `w`; bare `model.*` holds `1 + w`. mlx-lm reads
+/// `language_model.*` as `w` only beside `shards.K` row shards; mlxcel reads
+/// it as `w` whenever the tables are not per-head (an mlx-vlm save with
+/// external `ple_storage` has no table at all and still stores `w`), and
+/// refuses `language_model.*` beside per-head tables, where the two rules
+/// would disagree
+/// ([`Qwen4ExpLayoutError::PerHeadTablesUnderMlxVlmPrefix`]). `optiq_marker`
 /// (a `config.json` `optiq_vision` block) is OptiQ's own statement that its
 /// converter folded the norms, and stays authoritative.
 ///
@@ -208,7 +234,14 @@ pub fn detect_norm_storage<'a>(
 ) -> Result<Option<NormStorage>, Qwen4ExpLayoutError> {
     let mut seen: Vec<(TextPrefix, &'a str)> = Vec::new();
     let mut bare_hugging_face_tensor: Option<&'a str> = None;
+    let mut mlx_vlm_per_head_table: Option<&'a str> = None;
     for key in keys {
+        if mlx_vlm_per_head_table.is_none()
+            && text_prefix(key) == Some(TextPrefix::MlxVlm)
+            && is_per_head_ngram_table(key)
+        {
+            mlx_vlm_per_head_table = Some(key);
+        }
         if bare_hugging_face_tensor.is_none()
             && text_prefix(key) == Some(TextPrefix::MlxLm)
             && !super::sanitize::is_mtp_key(key)
@@ -234,6 +267,12 @@ pub fn detect_norm_storage<'a>(
             Err(Qwen4ExpLayoutError::ConflictingNormLayout {
                 norm_key: (*norm_key).to_string(),
                 artifact: bare_hugging_face_tensor.unwrap_or_default().to_string(),
+            })
+        }
+        [(TextPrefix::MlxVlm, norm_key)] if mlx_vlm_per_head_table.is_some() => {
+            Err(Qwen4ExpLayoutError::PerHeadTablesUnderMlxVlmPrefix {
+                norm_key: (*norm_key).to_string(),
+                artifact: mlx_vlm_per_head_table.unwrap_or_default().to_string(),
             })
         }
         [(prefix, _)] => Ok(Some(prefix.norm_storage())),
