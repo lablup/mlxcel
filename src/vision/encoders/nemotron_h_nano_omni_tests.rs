@@ -27,6 +27,8 @@
 use super::*;
 use mlxcel_core::weights::WeightMap;
 
+use crate::models::embedding_test_support::mlx_test_guard;
+
 const PATCH_SIZE: usize = 16;
 const EMBED_DIM: usize = 32;
 const NUM_HEADS: usize = 4;
@@ -177,6 +179,7 @@ fn config_derives_skip_and_cls_counts() {
 
 #[test]
 fn vision_tower_loads_synthetic_weights_and_produces_radio_output() {
+    let _guard = mlx_test_guard();
     let config = small_config();
     let weights = build_synthetic_weights("vision_model.radio_model", &config);
     let model = NemotronHNanoOmniVisionModel::from_weights(
@@ -207,6 +210,7 @@ fn vision_tower_loads_synthetic_weights_and_produces_radio_output() {
 
 #[test]
 fn vision_tower_features_count_matches_patch_grid() {
+    let _guard = mlx_test_guard();
     let config = small_config();
     let weights = build_synthetic_weights("vision_model.radio_model", &config);
     let model = NemotronHNanoOmniVisionModel::from_weights(
@@ -232,6 +236,7 @@ fn vision_tower_features_count_matches_patch_grid() {
 
 #[test]
 fn missing_weight_is_a_loader_error_not_a_panic() {
+    let _guard = mlx_test_guard();
     let config = small_config();
     let mut weights = build_synthetic_weights("vision_model.radio_model", &config);
     weights.remove("vision_model.radio_model.model.patch_generator.embedder.weight");
@@ -274,7 +279,7 @@ fn raw_bytes(arr: &mlxcel_core::MlxArray) -> Vec<u8> {
 /// results match bit-for-bit once the float32 arm is cast back to bf16.
 #[test]
 fn pos_embed_resample_runs_in_f32() {
-    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let _guard = mlx_test_guard();
     let config = small_config();
     let mut probe = build_synthetic_weights("vision_model.radio_model", &config);
     let f32_table = probe.remove(POS_EMBED_KEY).expect("synthetic pos_embed");
