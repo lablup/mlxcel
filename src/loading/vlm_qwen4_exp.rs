@@ -111,16 +111,29 @@ fn restore_mlx_lm_patch_embed(
     if shape.len() != 2 {
         return Ok(());
     }
+    let dim = |name: &str, value: usize| {
+        i32::try_from(value)
+            .map_err(|_| anyhow::anyhow!("Qwen4-Exp vision config {name} = {value} is too large"))
+    };
     let (channels, frames, patch) = (
-        config.in_channels as i32,
-        config.temporal_patch_size as i32,
-        config.patch_size as i32,
+        dim("in_channels", config.in_channels)?,
+        dim("temporal_patch_size", config.temporal_patch_size)?,
+        dim("patch_size", config.patch_size)?,
     );
-    if shape[1] != channels * frames * patch * patch {
+    let columns = channels
+        .checked_mul(frames)
+        .and_then(|value| value.checked_mul(patch))
+        .and_then(|value| value.checked_mul(patch))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Qwen4-Exp vision config in_channels * temporal_patch_size * patch_size^2 \
+                 ({channels} * {frames} * {patch}^2) overflows"
+            )
+        })?;
+    if shape[1] != columns {
         anyhow::bail!(
             "Qwen4-Exp {KEY} has shape {shape:?}, but the vision config implies \
-             in_channels * temporal_patch_size * patch_size^2 = {} input columns",
-            channels * frames * patch * patch
+             in_channels * temporal_patch_size * patch_size^2 = {columns} input columns"
         );
     }
     let conv = mlxcel_core::reshape(weight, &[shape[0], channels, frames, patch, patch]);

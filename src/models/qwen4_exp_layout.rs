@@ -155,6 +155,21 @@ pub enum Qwen4ExpLayoutError {
     #[error("Qwen4-Exp {key} must be a scalar, got shape {shape:?}")]
     WeightScaleShape { key: String, shape: Vec<i32> },
     #[error(
+        "Qwen4-Exp {key} = {scale} is not a usable n-gram table scale; it must be finite and \
+         non-zero"
+    )]
+    WeightScaleInvalid { key: String, scale: f32 },
+    #[error(
+        "Qwen4-Exp {key} has shape {shape:?}, but the merged {module} has {rows} output rows; \
+         the scales and biases must carry the same leading row axis"
+    )]
+    MixDownSidecarShape {
+        module: String,
+        key: String,
+        shape: Vec<i32>,
+        rows: i32,
+    },
+    #[error(
         "Qwen4-Exp {key} = {scale} is not 1, but the n-gram table is read from external \
          ple_storage, which stores unscaled rows; rebuild the external table from a checkpoint \
          whose scale is applied"
@@ -175,16 +190,17 @@ fn text_prefix(key: &str) -> Option<TextPrefix> {
 }
 
 /// Whether `key` is a text tensor only an unconverted Hugging Face export
-/// carries. mlx-lm's `sanitize` stacks the experts into `switch_mlp`, renames
-/// `shard_K` to `shards.K` (or folds the shards into per-head tables), and
-/// checks and drops the n-gram hash state, so none of these survive a
-/// conversion that also folds the norms.
+/// carries. mlx-lm's `sanitize` stacks the experts into `switch_mlp` and
+/// renames `shard_K` to `shards.K` (or folds the shards into per-head
+/// tables), so neither survives a conversion that also folds the norms.
+///
+/// The n-gram hash state (`layer_multipliers`, `ngram_heads_vocab_sizes`,
+/// `ngram_heads_offsets`) is deliberately not listed: the OptiQ
+/// Qwen3.8-Flash-Next checkpoint keeps it under bare `model.*`, so treating it
+/// as Hugging Face evidence would refuse a text-only OptiQ build that has no
+/// `optiq_vision` marker.
 fn is_hugging_face_only_tensor(key: &str) -> bool {
-    key.contains(".mlp.experts.")
-        || key.contains(".ngram_embedding.shard_")
-        || key.ends_with("ple_embedding.layer_multipliers")
-        || key.ends_with("ple_embedding.ngram_heads_vocab_sizes")
-        || key.ends_with("ple_embedding.ngram_heads_offsets")
+    key.contains(".mlp.experts.") || key.contains(".ngram_embedding.shard_")
 }
 
 /// Whether `key` is one of mlx-lm's per-head n-gram tables
@@ -367,6 +383,23 @@ pub(crate) fn split_merged_block_inject(
                 inject: format!("{inject}.weight"),
             });
         }
+        // Check every part before touching any, so a refusal leaves the map
+        // as it was and a rank-0 sidecar cannot panic the row slice.
+        for part in LINEAR_PARTS {
+            let key = format!("{module}.{part}");
+            let Some(value) = weights.get(&key) else {
+                continue;
+            };
+            let shape = mlxcel_core::array_shape(value);
+            if shape.first() != Some(&rows) {
+                return Err(Qwen4ExpLayoutError::MixDownSidecarShape {
+                    module,
+                    key,
+                    shape,
+                    rows,
+                });
+            }
+        }
         for part in LINEAR_PARTS {
             let Some(value) = weights.remove(&format!("{module}.{part}")) else {
                 continue;
@@ -415,6 +448,9 @@ pub(crate) fn apply_ngram_weight_scale(
         let scale = mlxcel_core::reshape(&mlxcel_core::astype(&scale, dtype::FLOAT32), &[]);
         mlxcel_core::eval(&scale);
         let value = mlxcel_core::item_f32(&scale);
+        if !value.is_finite() || value == 0.0 {
+            return Err(Qwen4ExpLayoutError::WeightScaleInvalid { key, scale: value });
+        }
         if value == 1.0 {
             continue;
         }

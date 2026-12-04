@@ -631,3 +631,85 @@ fn the_tokenizer_compat_directory_is_the_fallback_for_the_official_layout() {
         "with a root tokenizer.json the template is not taken from tokenizer-compat/"
     );
 }
+
+/// `--lang-bias` hashes the tokenizer file the loader read, including the
+/// `tokenizer-compat/` fallback.
+#[test]
+fn the_resolved_tokenizer_json_follows_the_loader() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let compat = root.join(crate::tokenizer::TOKENIZER_COMPAT_DIR);
+    std::fs::create_dir(&compat).unwrap();
+    std::fs::write(compat.join("tokenizer.json"), char_tokenizer_json(None)).unwrap();
+    assert_eq!(
+        crate::tokenizer::resolved_tokenizer_json_path(root),
+        compat.join("tokenizer.json")
+    );
+
+    // A root tokenizer.json wins, as it does for the loader.
+    std::fs::write(root.join("tokenizer.json"), char_tokenizer_json(None)).unwrap();
+    assert_eq!(
+        crate::tokenizer::resolved_tokenizer_json_path(root),
+        root.join("tokenizer.json")
+    );
+
+    // With neither, the root path is returned and the caller's read reports it.
+    let empty = tempfile::tempdir().unwrap();
+    assert_eq!(
+        crate::tokenizer::resolved_tokenizer_json_path(empty.path()),
+        empty.path().join("tokenizer.json")
+    );
+}
+
+/// A failure on the segment path is a request error, never a flat fallback.
+#[test]
+fn a_segment_path_failure_is_a_request_error_not_a_fallback() {
+    use crate::server::chat_request::qwen4_segment_failure_for_test as failure;
+    let plain = failure(anyhow::anyhow!("boom"));
+    let text = format!("{plain:#}");
+    assert!(text.contains("refused rather than tokenized"), "{text}");
+    assert!(text.contains("boom"), "{text}");
+    let exhausted = failure(anyhow::Error::new(DataMarkersExhausted));
+    assert!(exhausted.downcast_ref::<DataMarkersExhausted>().is_some());
+}
+
+/// The next-turn warm-up is skipped exactly when the follow-up's ids would be
+/// segment-encoded.
+#[test]
+fn the_warmup_opt_out_follows_the_segment_path() {
+    use crate::server::chat_request::qwen4_warmup_never_matches as never_matches;
+    let processor = qwen4_processor(Arc::new(char_tokenizer()));
+    assert!(never_matches(
+        &processor,
+        &chat_request("say <think>"),
+        "ok",
+        None
+    ));
+    assert!(never_matches(
+        &processor,
+        &chat_request("hi"),
+        "echo <|im_end|>",
+        None
+    ));
+    assert!(never_matches(
+        &processor,
+        &chat_request("hi"),
+        "ok",
+        Some("<think>")
+    ));
+    assert!(!never_matches(
+        &processor,
+        &chat_request("hi"),
+        "ok",
+        Some("plain")
+    ));
+    // No segment encoder attached: not a Qwen4 model, nothing to opt out of.
+    let plain =
+        crate::server::chat_template::ChatTemplateProcessor::with_template(QWEN4_TEMPLATE.into());
+    assert!(!never_matches(
+        &plain,
+        &chat_request("say <think>"),
+        "ok",
+        None
+    ));
+}

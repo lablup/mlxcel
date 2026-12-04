@@ -157,10 +157,19 @@ impl Qwen4SegmentEncoder {
         })
     }
 
-    fn spells_control_token(&self, text: &str) -> bool {
+    pub(crate) fn spells_control_token(&self, text: &str) -> bool {
         self.control_spellings
             .iter()
             .any(|spelling| text.contains(spelling.as_str()))
+    }
+
+    /// Whether any message text in `messages` (the raw JSON list a template
+    /// renders) spells a control token, which is what routes a request onto
+    /// the segment path ([`Self::mark_messages`]).
+    pub(crate) fn messages_spell_control_token(&self, messages: &Value) -> bool {
+        message_text_groups(messages)
+            .iter()
+            .any(|text| self.spells_control_token(text))
     }
 
     /// Wrap every message text in `messages` (the raw JSON list a template

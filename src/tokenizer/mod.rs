@@ -1155,6 +1155,19 @@ pub(crate) fn tokenizer_compat_dir(model_path: &Path) -> Option<std::path::PathB
     compat.join("tokenizer.json").is_file().then_some(compat)
 }
 
+/// The `tokenizer.json` the loader reads for `model_path`: the root file, or
+/// `tokenizer-compat/tokenizer.json` when only that one exists
+/// ([`tokenizer_compat_dir`]). Callers that hash or re-read the tokenizer file
+/// (the `--lang-bias` vocabulary cache key) must use this so they see the
+/// bytes the loaded tokenizer came from.
+///
+/// Used by: `resolve_worker_token_bias`.
+pub(crate) fn resolved_tokenizer_json_path(model_path: &Path) -> std::path::PathBuf {
+    tokenizer_compat_dir(model_path)
+        .unwrap_or_else(|| model_path.to_path_buf())
+        .join("tokenizer.json")
+}
+
 pub(crate) fn read_config_model_type(model_path: &Path) -> Option<String> {
     let config_path = model_path.join("config.json");
     let content = std::fs::read_to_string(config_path).ok()?;

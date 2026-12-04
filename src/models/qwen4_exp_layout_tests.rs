@@ -125,8 +125,6 @@ fn bare_keys_with_hugging_face_only_tensors_are_a_named_error() {
         "model.layers.0.mlp.experts.gate_up_proj",
         "model.layers.0.mlp.experts.3.gate_proj.weight",
         "model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
-        "model.layers.1.ple.ple_embedding.layer_multipliers",
-        "model.layers.1.ple.ple_embedding.ngram_heads_offsets",
     ] {
         let keys = [
             "model.embed_tokens.weight",
@@ -147,6 +145,24 @@ fn bare_keys_with_hugging_face_only_tensors_are_a_named_error() {
         // OptiQ's marker is its converter's own statement and still decides.
         assert_eq!(detect(&keys, true), Ok(Some(NormStorage::Folded)));
     }
+    // The n-gram hash state is not Hugging Face evidence: the OptiQ
+    // Qwen3.8-Flash-Next checkpoint stores it under bare `model.*`, so a
+    // text-only OptiQ build without the vision marker is still mlx-lm layout.
+    let optiq_text_only = [
+        "model.embed_tokens.weight",
+        "model.layers.0.attn_hyper_connection.hc_norm.weight",
+        "model.layers.1.ple.ple_embedding.layer_multipliers",
+        "model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
+        "model.layers.1.ple.ple_embedding.ngram_heads_offsets",
+    ];
+    assert_eq!(
+        detect(&optiq_text_only, false),
+        Ok(Some(NormStorage::Folded))
+    );
+    assert_eq!(
+        detect(&optiq_text_only, true),
+        Ok(Some(NormStorage::Folded))
+    );
     // What an mlx-lm save does contain is not a conflict: stacked experts,
     // `shards.K` row shards and a separate block inject (the layout mlx-lm's
     // released converter and OptiQ write), or per-head tables.
@@ -535,4 +551,55 @@ fn a_non_unit_weight_scale_over_an_external_table_is_refused() {
         matches!(error, Qwen4ExpLayoutError::WeightScaleWithExternalTable { scale, .. } if scale == 0.5),
         "{error:?}"
     );
+}
+
+#[test]
+fn a_non_finite_or_zero_weight_scale_is_a_named_error() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0] {
+        for external in [false, true] {
+            let mut weights = table(Some(bad), false);
+            let error = apply_ngram_weight_scale(&mut weights, external).unwrap_err();
+            assert!(
+                // The scale is stored in bf16, so compare the class, not the bits.
+                matches!(&error, Qwen4ExpLayoutError::WeightScaleInvalid { scale, .. }
+                    if scale.is_nan() == bad.is_nan() && (bad.is_nan() || *scale == bad)),
+                "{bad}: {error:?}"
+            );
+            assert!(error.to_string().contains("finite and non-zero"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn a_malformed_merged_mix_down_sidecar_is_refused_without_panicking() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let config = tiny_config(json!({}));
+    let prefix = "model.layers.0.attn_hyper_connection";
+    // A rank-0 scale, and a scale whose leading axis is not the row axis.
+    for (scales, label) in [
+        (mlxcel_core::from_slice_f32(&[1.0], &[]), "rank 0"),
+        (ramp(&[4, 1]), "wrong first dimension"),
+    ] {
+        let mut weights = WeightMap::new();
+        weights.insert(
+            format!("{prefix}.input_mix_weight_down.weight"),
+            ramp(&[5, 4]),
+        );
+        weights.insert(format!("{prefix}.input_mix_weight_down.scales"), scales);
+        let error = split_merged_block_inject(&mut weights, &config).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                Qwen4ExpLayoutError::MixDownSidecarShape { rows: 5, .. }
+            ),
+            "{label}: {error:?}"
+        );
+        // Nothing was split before the refusal.
+        assert!(!weights.contains_key(&format!("{prefix}.block_inject_weight.weight")));
+        assert_eq!(
+            mlxcel_core::array_shape(&weights[&format!("{prefix}.input_mix_weight_down.weight")]),
+            [5, 4]
+        );
+    }
 }

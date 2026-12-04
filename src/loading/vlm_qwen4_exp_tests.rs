@@ -177,6 +177,19 @@ fn the_mlx_lm_linear_patch_embed_becomes_the_conv3d_layout() {
     );
     let error = super::restore_mlx_lm_patch_embed(&mut wrong, &config).unwrap_err();
     assert!(error.to_string().contains("input columns"), "{error}");
+
+    // Config dimensions whose product overflows i32 are a named error, not a
+    // wrapped (or debug-panicking) multiplication.
+    let mut huge: Qwen3VLVisionConfig = config.clone();
+    huge.patch_size = 50_000;
+    huge.in_channels = 3;
+    let mut weights = WeightMap::new();
+    weights.insert(
+        KEY.into(),
+        mlxcel_core::zeros(&[8, 24], mlxcel_core::dtype::FLOAT32),
+    );
+    let error = super::restore_mlx_lm_patch_embed(&mut weights, &huge).unwrap_err();
+    assert!(error.to_string().contains("overflows"), "{error}");
 }
 
 #[test]

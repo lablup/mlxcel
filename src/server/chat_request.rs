@@ -1504,8 +1504,9 @@ fn prepare_kimi_k3_chat_request(
 /// carries a prefill or media (`unsupported`), which this path does not
 /// handle. A deliberate template refusal fails the request exactly as it does
 /// on the ordinary path, and so does a request whose text leaves no free
-/// sentinel pair (`DataMarkersExhausted`); any other failure falls back to
-/// that path, which reports it in its own way.
+/// sentinel pair (`DataMarkersExhausted`). Any other failure is a request
+/// error too ([`qwen4_segment_failure`]): once the path applies, the flat
+/// encoding is never a fallback.
 fn qwen4_segmented_prompt(
     processor: &ChatTemplateProcessor,
     request: &ChatCompletionRequest,
@@ -1539,21 +1540,70 @@ fn qwen4_segmented_prompt(
         |marked| processor.apply_raw_with_kwargs(marked, effective_tools, merged_kwargs),
     ) {
         Ok(encoded) => Ok(encoded),
-        Err(err) => {
-            // The flat encoding would turn the control spellings in message
-            // text into protocol tokens, so this one is never a fallback.
-            if err
-                .downcast_ref::<super::qwen4_chat_segments::DataMarkersExhausted>()
-                .is_some()
-            {
-                return Err(err);
-            }
-            let err = reject_or_return_render_error(err)?;
-            tracing::warn!(
-                "Qwen4 data-segment encoding failed, tokenizing the rendered prompt instead: \
-                 {err:#}"
-            );
-            Ok(None)
+        Err(err) => Err(qwen4_segment_failure(err)),
+    }
+}
+
+/// Whether the next-turn warm-up for `request` can never be matched by a
+/// Qwen4 follow-up: the request, or the reply the follow-up will carry as
+/// history, spells a control token in message text.
+///
+/// Such a follow-up is encoded by data segment (final ids, no boundary
+/// render), while the warm-up probes are tokenized as flat strings, so the
+/// warmed vector would turn the spelling into protocol tokens and no real
+/// request could share its prefix. The caller skips the warm-up instead of
+/// paying a background prefill for an entry that cannot hit.
+pub(crate) fn qwen4_warmup_never_matches(
+    processor: &ChatTemplateProcessor,
+    request: &ChatCompletionRequest,
+    reply: &str,
+    reply_reasoning: Option<&str>,
+) -> bool {
+    let Some(encoder) = processor.qwen4_segments() else {
+        return false;
+    };
+    if encoder.spells_control_token(reply)
+        || reply_reasoning.is_some_and(|reasoning| encoder.spells_control_token(reasoning))
+    {
+        return true;
+    }
+    let raw_messages = build_raw_json_messages_with_thinking(
+        request,
+        true,
+        processor.numbered_image_tags(),
+        processor.keeps_typed_media_content(),
+    );
+    encoder.messages_spell_control_token(&raw_messages)
+}
+
+/// Test seam for [`qwen4_segment_failure`].
+#[cfg(test)]
+pub(crate) fn qwen4_segment_failure_for_test(err: anyhow::Error) -> anyhow::Error {
+    qwen4_segment_failure(err)
+}
+
+/// The request error for a failed Qwen4 data-segment encoding.
+///
+/// The segment path only runs once a message text spells a control token, so
+/// every error out of it belongs to such a request, and the flat encoding
+/// would turn those spellings into protocol tokens. None of them is a
+/// fallback: a template refusal keeps its own wording, and any other failure
+/// is reported as a request error naming the segment path.
+fn qwen4_segment_failure(err: anyhow::Error) -> anyhow::Error {
+    if err
+        .downcast_ref::<super::qwen4_chat_segments::DataMarkersExhausted>()
+        .is_some()
+    {
+        return err;
+    }
+    match reject_or_return_render_error(err) {
+        Err(rejected) => rejected,
+        Ok(err) => {
+            tracing::warn!("Qwen4 data-segment encoding failed: {err:#}");
+            err.context(
+                "Qwen4 chat: message text spells a control token and could not be encoded as \
+                 data, so the request is refused rather than tokenized as protocol tokens",
+            )
         }
     }
 }
