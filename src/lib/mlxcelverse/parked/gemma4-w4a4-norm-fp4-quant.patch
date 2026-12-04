@@ -1,0 +1,686 @@
+diff --git a/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.cpp b/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.cpp
+index 28ccd3a0..fd9d08c1 100644
+--- a/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.cpp
++++ b/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.cpp
+@@ -72,6 +72,19 @@ array mlxcel_nvfp4_w4a4_gelu_mlp(
+     const array& alpha_gate_up,
+     const array& alpha_down,
+     StreamOrDevice s);
++array mlxcel_nvfp4_w4a4_gelu_mlp_prequantized(
++    const array& x,
++    const array& xq,
++    const array& sx,
++    const array& gate_up_w,
++    const array& gate_up_scales,
++    const array& down_w,
++    const array& down_scales,
++    const array& input_scale_gate_up,
++    const array& input_scale_down,
++    const array& alpha_gate_up,
++    const array& alpha_down,
++    StreamOrDevice s);
+ } // namespace mlx::core
+ #endif
+ 
+@@ -3020,6 +3033,29 @@ std::unique_ptr<MlxArray> nvfp4_w4a4_gelu_mlp(
+ #endif
+ }
+ 
++std::unique_ptr<MlxArray> nvfp4_w4a4_gelu_mlp_prequantized(
++    const MlxArray& x,
++    const MlxArray& xq,
++    const MlxArray& sx,
++    const MlxArray& gate_up_w,
++    const MlxArray& gate_up_scales,
++    const MlxArray& down_w,
++    const MlxArray& down_scales,
++    const MlxArray& input_scale_gate_up,
++    const MlxArray& input_scale_down,
++    const MlxArray& alpha_gate_up,
++    const MlxArray& alpha_down) {
++#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
++    return std::make_unique<MlxArray>(::mlx::core::mlxcel_nvfp4_w4a4_gelu_mlp_prequantized(
++        x.inner, xq.inner, sx.inner, gate_up_w.inner, gate_up_scales.inner, down_w.inner, down_scales.inner,
++        input_scale_gate_up.inner, input_scale_down.inner, alpha_gate_up.inner, alpha_down.inner, {}));
++#else
++    (void)x; (void)xq; (void)sx; (void)gate_up_w; (void)gate_up_scales; (void)down_w; (void)down_scales;
++    (void)input_scale_gate_up; (void)input_scale_down; (void)alpha_gate_up; (void)alpha_down;
++    throw std::runtime_error("nvfp4_w4a4_gelu_mlp_prequantized needs the CUDA backend");
++#endif
++}
++
+ std::unique_ptr<MlxArray> compiled_gelu_approx_mlp_forward_global_scale(
+     const MlxArray& x,
+     const MlxArray& gate_proj,
+diff --git a/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.h b/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.h
+index 35db33c4..8c5ff4ca 100644
+--- a/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.h
++++ b/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.h
+@@ -873,6 +873,20 @@ std::unique_ptr<MlxArray> nvfp4_w4a4_gelu_mlp(
+     const MlxArray& input_scale_down,
+     const MlxArray& alpha_gate_up,
+     const MlxArray& alpha_down);
++// nvfp4_w4a4_gelu_mlp on an input already quantized by gemma_norm_add_norm_fp4
++// (`x` only gives the output shape and dtype). Used by: Gemma 4 dense MLP.
++std::unique_ptr<MlxArray> nvfp4_w4a4_gelu_mlp_prequantized(
++    const MlxArray& x,
++    const MlxArray& xq,
++    const MlxArray& sx,
++    const MlxArray& gate_up_w,
++    const MlxArray& gate_up_scales,
++    const MlxArray& down_w,
++    const MlxArray& down_scales,
++    const MlxArray& input_scale_gate_up,
++    const MlxArray& input_scale_down,
++    const MlxArray& alpha_gate_up,
++    const MlxArray& alpha_down);
+ // Compiled GELU-approx MLP forward with per-projection NVFP4 global-scale
+ // sidecars folded in (issues #698/#705). The gate scale is applied before the
+ // GeGLU activation, the up scale on the up product, and the down scale on the
+@@ -2987,6 +3001,18 @@ bool gemma_norm_add_norm(
+     float eps2,
+     std::unique_ptr<MlxArray>& new_residual_out,
+     std::unique_ptr<MlxArray>& normed_out);
++bool gemma_norm_add_norm_fp4(
++    const MlxArray& h,
++    const MlxArray& residual,
++    const MlxArray& w1,
++    float eps1,
++    const MlxArray& w2,
++    float eps2,
++    const MlxArray& input_scale,
++    std::unique_ptr<MlxArray>& new_residual_out,
++    std::unique_ptr<MlxArray>& normed_out,
++    std::unique_ptr<MlxArray>& xq_out,
++    std::unique_ptr<MlxArray>& sx_out);
+ bool gemma_norm_add_scale(
+     const MlxArray& h,
+     const MlxArray& residual,
+diff --git a/src/lib/mlxcel-core/cpp/mlx_cxx_ext.cpp b/src/lib/mlxcel-core/cpp/mlx_cxx_ext.cpp
+index d7f66819..92c78078 100644
+--- a/src/lib/mlxcel-core/cpp/mlx_cxx_ext.cpp
++++ b/src/lib/mlxcel-core/cpp/mlx_cxx_ext.cpp
+@@ -387,6 +387,30 @@ bool gemma_norm_add_norm(
+     return true;
+ }
+ 
++bool gemma_norm_add_norm_fp4(
++    const MlxArray& h,
++    const MlxArray& residual,
++    const MlxArray& w1,
++    float eps1,
++    const MlxArray& w2,
++    float eps2,
++    const MlxArray& input_scale,
++    std::unique_ptr<MlxArray>& new_residual_out,
++    std::unique_ptr<MlxArray>& normed_out,
++    std::unique_ptr<MlxArray>& xq_out,
++    std::unique_ptr<MlxArray>& sx_out) {
++    auto outs = mlxcel::turbo::gemma_norm_add_norm_fp4(
++        h.inner, residual.inner, w1.inner, eps1, w2.inner, eps2, input_scale.inner);
++    if (outs.size() != 4) {
++        return false;
++    }
++    new_residual_out = std::make_unique<MlxArray>(std::move(outs[0]));
++    normed_out = std::make_unique<MlxArray>(std::move(outs[1]));
++    xq_out = std::make_unique<MlxArray>(std::move(outs[2]));
++    sx_out = std::make_unique<MlxArray>(std::move(outs[3]));
++    return true;
++}
++
+ bool gemma_norm_add_scale(
+     const MlxArray& h,
+     const MlxArray& residual,
+diff --git a/src/lib/mlxcel-core/src/gemma_norm_tests.rs b/src/lib/mlxcel-core/src/gemma_norm_tests.rs
+index 8c77aab4..4654d5f7 100644
+--- a/src/lib/mlxcel-core/src/gemma_norm_tests.rs
++++ b/src/lib/mlxcel-core/src/gemma_norm_tests.rs
+@@ -20,7 +20,8 @@
+ 
+ use super::*;
+ use crate::layers::{
+-    RMSNorm, gemma_norm_add_norm, gemma_norm_add_scale, gemma_norm_add_scale_norm,
++    RMSNorm, gemma_norm_add_norm, gemma_norm_add_norm_fp4, gemma_norm_add_scale,
++    gemma_norm_add_scale_norm,
+ };
+ 
+ fn cuda_or_skip() -> Option<crate::streams::DefaultDeviceLock> {
+@@ -167,3 +168,56 @@ fn gemma_norm_fusion_declines_rows_wider_than_8192() {
+     let n = norm(43, 16384, dtype::BFLOAT16, 1e-6);
+     assert!(gemma_norm_add_norm(&h, &x, &n, &n).is_none());
+ }
++
++/// The add_norm kernel's NVFP4 variant (`gemma_norm_add_norm_fp4`) quantizes
++/// the normalized row for the W4A4 MLP in the same kernel. Its packed values
++/// and tiled block scales must be the ones the MLP's own quantization writes,
++/// so the MLP output from them is bit-identical to the MLP run on `normed`,
++/// and its residual and `normed` outputs are the add_norm kernel's. A wrong
++/// nibble order, group maximum, scale rounding or scale position changes the
++/// output. Rows 1, 5 and 21 cover the 8-wide and 64-wide GEMM tiles.
++#[test]
++fn gemma_norm_add_norm_fp4_feeds_the_w4a4_mlp_like_its_own_quantization() {
++    let Some(_lock) = cuda_or_skip() else { return };
++    if crate::cuda_arch::cuda_compute_capability().map(|c| c.0) != Some(10) {
++        eprintln!("skipping: the W4A4 MLP needs CUDA compute capability 10.x");
++        return;
++    }
++    let (k, n, m) = (1024, 2048, 512);
++    let quant = |w: &MlxArray| {
++        let q = quantize_weights_with_mode(w, 16, 4, "nvfp4");
++        (quantized_weights_w(&q), quantized_weights_scales(&q))
++    };
++    let (gw, gs) = quant(&random(21, &[n, k], dtype::FLOAT32, 0.0, 0.05));
++    let (uw, us) = quant(&random(22, &[n, k], dtype::FLOAT32, 0.0, 0.05));
++    let (dw, ds) = quant(&random(23, &[m, n], dtype::FLOAT32, 0.0, 0.05));
++    let (guw, gus) = (concatenate(&gw, &uw, 0), concatenate(&gs, &us, 0));
++    let in_gu = full_f32(&[1], 4.0 / (448.0 * 6.0), dtype::FLOAT32);
++    let in_d = full_f32(&[1], 1.0 / (448.0 * 6.0), dtype::FLOAT32);
++    for &dt in &[dtype::BFLOAT16, dtype::FLOAT16] {
++        for &rows in &[1, 5, 21] {
++            let h = random(24, &[1, rows, k], dt, 0.0, 3.0);
++            let x = random(25, &[1, rows, k], dt, 0.0, 1.0);
++            let n1 = norm(26, k, dt, 1e-6);
++            let n2 = norm(27, k, dt, 1e-6);
++            let label = format!("dtype {dt} rows {rows}");
++            let f = gemma_norm_add_norm_fp4(&h, &x, &n1, &n2, &in_gu)
++                .expect("eligible inputs run fused");
++            let (after, normed) =
++                gemma_norm_add_norm(&h, &x, &n1, &n2).expect("eligible inputs run fused");
++            assert_matches(&format!("{label} new_residual"), &f.new_residual, &after);
++            assert_matches(&format!("{label} normed"), &f.normed, &normed);
++            let want = nvfp4_w4a4_gelu_mlp(&normed, &guw, &gus, &dw, &ds, &in_gu, &in_d, &in_gu, &in_d)
++                .expect("the W4A4 MLP takes this shape");
++            let got = nvfp4_w4a4_gelu_mlp_prequantized(
++                &f.normed, &f.xq, &f.sx, &guw, &gus, &dw, &ds, &in_gu, &in_d, &in_gu, &in_d,
++            )
++            .expect("the W4A4 MLP takes the quantized input");
++            assert!(
++                values(&want).iter().any(|v| *v != 0.0),
++                "{label}: the MLP produced zeros"
++            );
++            assert_matches(&format!("{label} MLP output"), &got, &want);
++        }
++    }
++}
+diff --git a/src/lib/mlxcel-core/src/layers.rs b/src/lib/mlxcel-core/src/layers.rs
+index 528faae8..e1ec185a 100644
+--- a/src/lib/mlxcel-core/src/layers.rs
++++ b/src/lib/mlxcel-core/src/layers.rs
+@@ -1483,6 +1483,64 @@ pub fn gemma_norm_add_norm(
+     }
+ }
+ 
++/// The arrays [`gemma_norm_add_norm_fp4`] returns: the new residual, the
++/// normalized row, and that row quantized to NVFP4 (packed FP4 words and the
++/// tiled e4m3 block scales the W4A4 GEMM reads).
++pub struct GemmaNormFp4 {
++    pub new_residual: UniquePtr<MlxArray>,
++    pub normed: UniquePtr<MlxArray>,
++    pub xq: UniquePtr<MlxArray>,
++    pub sx: UniquePtr<MlxArray>,
++}
++
++/// [`gemma_norm_add_norm`] that also quantizes the normalized row to NVFP4
++/// with the static `input_scale`, in the same kernel, bit-identical to
++/// quantizing it separately (the opt-in W4A4 MLP's first step). `None` under
++/// the same conditions, or when the width is not a multiple of 64, or with
++/// `MLXCEL_NVFP4_W4A4_FUSED_QUANT=0`.
++///
++/// Used by: Gemma 4 (`Gemma4DecoderLayer::finish_layer_with_next`)
++pub fn gemma_norm_add_norm_fp4(
++    h: &MlxArray,
++    residual: &MlxArray,
++    norm1: &RMSNorm,
++    norm2: &RMSNorm,
++    input_scale: &MlxArray,
++) -> Option<GemmaNormFp4> {
++    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
++        std::env::var("MLXCEL_NVFP4_W4A4_FUSED_QUANT").map_or(true, |v| v != "0")
++    });
++    if !*ENABLED
++        || norm1.keep_input_dtype
++        || norm2.keep_input_dtype
++        || !gemma_fused_norms_available()
++    {
++        return None;
++    }
++    let mut out = GemmaNormFp4 {
++        new_residual: UniquePtr::null(),
++        normed: UniquePtr::null(),
++        xq: UniquePtr::null(),
++        sx: UniquePtr::null(),
++    };
++    match ffi::gemma_norm_add_norm_fp4(
++        h,
++        residual,
++        &norm1.weight,
++        norm1.eps,
++        &norm2.weight,
++        norm2.eps,
++        input_scale,
++        &mut out.new_residual,
++        &mut out.normed,
++        &mut out.xq,
++        &mut out.sx,
++    ) {
++        Ok(true) => Some(out),
++        _ => None,
++    }
++}
++
+ /// `(residual + norm(h)) * scale` in one CUDA kernel, the Gemma
+ /// post-feed-forward norm, residual add and layer scalar. `None` under the
+ /// same conditions as [`gemma_norm_add_norm`].
+diff --git a/src/lib/mlxcel-core/src/lib.rs b/src/lib/mlxcel-core/src/lib.rs
+index 398af68f..4f5bd7b2 100644
+--- a/src/lib/mlxcel-core/src/lib.rs
++++ b/src/lib/mlxcel-core/src/lib.rs
+@@ -1148,6 +1148,24 @@ mod ffi {
+             alpha_down: &MlxArray,
+         ) -> Result<UniquePtr<MlxArray>>;
+ 
++        /// [`nvfp4_w4a4_gelu_mlp`] whose input is already quantized (`xq`,
++        /// `sx`, as `gemma_norm_add_norm_fp4` returns them); `x` gives the
++        /// output's shape and dtype and is not read.
++        #[allow(clippy::too_many_arguments)]
++        fn nvfp4_w4a4_gelu_mlp_prequantized(
++            x: &MlxArray,
++            xq: &MlxArray,
++            sx: &MlxArray,
++            gate_up_w: &MlxArray,
++            gate_up_scales: &MlxArray,
++            down_w: &MlxArray,
++            down_scales: &MlxArray,
++            input_scale_gate_up: &MlxArray,
++            input_scale_down: &MlxArray,
++            alpha_gate_up: &MlxArray,
++            alpha_down: &MlxArray,
++        ) -> Result<UniquePtr<MlxArray>>;
++
+         /// Compiled GeGLU SwitchGLU MLP forward for quantized MoE experts.
+         /// Wraps three `gather_qmm` calls (gate/up/down) plus a tanh-approx
+         /// GeGLU activation into a single `mx::core::compile` window so
+@@ -2036,6 +2054,25 @@ mod ffi {
+             normed_out: &mut UniquePtr<MlxArray>,
+         ) -> Result<bool>;
+ 
++        /// `gemma_norm_add_norm` that also quantizes `normed` to NVFP4 with
++        /// the static `input_scale` (packed FP4 words and tiled e4m3 block
++        /// scales, the W4A4 MLP's input), bit-identical to quantizing it
++        /// separately. CUDA only; false when not eligible.
++        #[allow(clippy::too_many_arguments)]
++        fn gemma_norm_add_norm_fp4(
++            h: &MlxArray,
++            residual: &MlxArray,
++            w1: &MlxArray,
++            eps1: f32,
++            w2: &MlxArray,
++            eps2: f32,
++            input_scale: &MlxArray,
++            new_residual_out: &mut UniquePtr<MlxArray>,
++            normed_out: &mut UniquePtr<MlxArray>,
++            xq_out: &mut UniquePtr<MlxArray>,
++            sx_out: &mut UniquePtr<MlxArray>,
++        ) -> Result<bool>;
++
+         /// `out = (residual + rms_norm(h, w)) * scale` in one kernel, CUDA
+         /// only. Returns false when the inputs are not eligible.
+         fn gemma_norm_add_scale(
+diff --git a/src/lib/mlxcelverse/kernels/gemma_norm.cpp b/src/lib/mlxcelverse/kernels/gemma_norm.cpp
+index f5e0f4ce..54baeb9f 100644
+--- a/src/lib/mlxcelverse/kernels/gemma_norm.cpp
++++ b/src/lib/mlxcelverse/kernels/gemma_norm.cpp
+@@ -151,6 +151,82 @@ constexpr const char* GEMMA_NORM_ADD_NORM_BODY = R"(
+     }
+ )";
+ 
++// The add_norm body followed by the NVFP4 quantization of `normed` with a
++// static input scale, the opt-in W4A4 MLP's first step (vLLM's
++// `fused_add_rms_norm_scaled_fp4_quant` does the same). Thread `v` holds
++// eight values, half of one 16-value group, and its partner `v ^ 1` the other
++// half, so the group maximum is one shuffle. The arithmetic is
++// `mlxcel_nvfp4_quant_static`'s (fp_qmv.cu) on the rounded `normed` values,
++// so the packed values and the block scales are bit-identical to quantizing
++// `normed` separately. Scales go into the 128 x 4 tiled layout the
++// block-scaled GEMM reads, padding left unwritten as there.
++constexpr const char* GEMMA_NORM_ADD_NORM_FP4_BODY = R"(
++    const float e1 = __int_as_float(Eps1Bits);
++    const float e2 = __int_as_float(Eps2Bits);
++    const float scale_enc = 1.0f / in_scale[0];
++    for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
++        const uint64_t base = row * (uint64_t)dim;
++        const AlignedVector<T, NR> hv = load_vector<NR>(h + base, lid, dim, T(0));
++        const AlignedVector<T, NR> rv = load_vector<NR>(residual + base, lid, dim, T(0));
++        const AlignedVector<T, NR> g1 = load_vector<NR>(w1, lid, dim, T(0));
++        const AlignedVector<T, NR> g2 = load_vector<NR>(w2, lid, dim, T(0));
++        const float n1 = rsqrtf(sumsq(hv) / (float)dim + e1);
++        AlignedVector<T, NR> av;
++        #pragma unroll
++        for (int j = 0; j < NR; j++) {
++            const T y = (T)((float)hv[j] * n1);
++            const T nn = (T)((float)g1[j] * (float)y);
++            av[j] = (T)((float)rv[j] + (float)nn);
++        }
++        if (lid < nvec) {
++            store_vector<NR>(new_residual + base, lid, av, dim);
++        }
++        const float n2 = rsqrtf(sumsq(av) / (float)dim + e2);
++        AlignedVector<T, NR> o;
++        #pragma unroll
++        for (int j = 0; j < NR; j++) {
++            const T y = (T)((float)av[j] * n2);
++            o[j] = (T)((float)g2[j] * (float)y);
++        }
++        if (lid < nvec) {
++            store_vector<NR>(normed + base, lid, o, dim);
++        }
++        float bmax = 0.0f;
++        #pragma unroll
++        for (int j = 0; j < NR; j++) {
++            bmax = fmaxf(bmax, fabsf((float)o[j]));
++        }
++        bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, 1));
++        const float scale_dec_b = fminf(bmax / 6.0f * scale_enc, 448.0f);
++        uint16_t sc2;
++        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(sc2) : "f"(0.0f), "f"(scale_dec_b));
++        uint32_t sch;
++        asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(sch) : "h"(sc2));
++        float scf;
++        asm("{ .reg .b16 lo, hi; mov.b32 {lo, hi}, %1; cvt.f32.f16 %0, lo; }" : "=f"(scf) : "r"(sch));
++        const float scale_enc_b = scf > 0.0f ? scale_enc / scf : 0.0f;
++        uint32_t packed = 0;
++        #pragma unroll
++        for (int k = 0; k < NR / 2; k++) {
++            const float x0 = (float)o[2 * k] * scale_enc_b;
++            const float x1 = (float)o[2 * k + 1] * scale_enc_b;
++            uint16_t q;
++            asm("{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b, %1, %2; cvt.u16.u8 %0, b; }"
++                : "=h"(q) : "f"(x1), "f"(x0));
++            packed |= (uint32_t)(q & 0xffu) << (8 * k);
++        }
++        if (lid < nvec) {
++            xq[row * (uint64_t)nvec + lid] = packed;
++            if ((lid & 1u) == 0u) {
++                const uint64_t col = lid / 2u;
++                const uint64_t word = ((row / 128u) * ((uint64_t)TiledCols / 4u) + col / 4u) * 128u +
++                    (row % 32u) * 4u + (row / 32u) % 4u;
++                sx[word * 4u + col % 4u] = (uint8_t)(sc2 & 0xffu);
++            }
++        }
++    }
++)";
++
+ constexpr const char* GEMMA_NORM_ADD_SCALE_BODY = R"(
+     const float e = __int_as_float(EpsBits);
+     const float sc = (float)scale[0];
+@@ -243,6 +319,19 @@ mlx::core::fast::CustomKernelFunction& add_norm_kernel() {
+     return *holder.kernel;
+ }
+ 
++mlx::core::fast::CustomKernelFunction& add_norm_fp4_kernel() {
++    static KernelHolder holder;
++    std::call_once(holder.flag, [] {
++        holder.kernel = mlx::core::fast::cuda_kernel(
++            "mlxcel_gemma_norm_add_norm_fp4",
++            {"h", "residual", "w1", "w2", "in_scale"},
++            {"new_residual", "normed", "xq", "sx"},
++            std::string(GEMMA_NORM_REDUCE) + GEMMA_NORM_ADD_NORM_FP4_BODY,
++            GEMMA_NORM_HEADER);
++    });
++    return *holder.kernel;
++}
++
+ mlx::core::fast::CustomKernelFunction& add_scale_kernel() {
+     static KernelHolder holder;
+     std::call_once(holder.flag, [] {
+@@ -368,6 +457,55 @@ std::vector<mlx::core::array> gemma_norm_add_norm(
+         {});
+ }
+ 
++std::vector<mlx::core::array> gemma_norm_add_norm_fp4(
++    const mlx::core::array& h,
++    const mlx::core::array& residual,
++    const mlx::core::array& w1,
++    float eps1,
++    const mlx::core::array& w2,
++    float eps2,
++    const mlx::core::array& input_scale) {
++    using mlx::core::fast::TemplateArg;
++    if (!eligible(h, residual, {&w1, &w2}) || input_scale.size() != 1) {
++        return {};
++    }
++    const int dim = h.shape().back();
++    if (w1.ndim() != 1 || w2.ndim() != 1 || w1.shape(0) != dim ||
++        w2.shape(0) != dim || dim % 64 != 0) {
++        return {};
++    }
++    const auto rows = static_cast<std::int64_t>(h.size() / dim);
++    // The tiled scale layout: rows padded to 128, groups to 4.
++    const int padded_rows = static_cast<int>((rows + 127) / 128 * 128);
++    const int tiled_cols = (dim / 16 + 3) / 4 * 4;
++    auto [lanes, chunks] = launch_shape(dim, 8);
++    const int threads = lanes * chunks;
++    const std::int64_t blocks = std::min(rows, GEMMA_NORM_MAX_BLOCKS);
++    std::vector<std::pair<std::string, TemplateArg>> template_args = {
++        // h, residual, w1 and w2 share `T`; `in_scale` is always float32.
++        {"T", h.dtype()},
++        {"Dim", dim},
++        {"Lanes", lanes},
++        {"Chunks", chunks},
++        {"Eps1Bits", float_bits(eps1)},
++        {"Eps2Bits", float_bits(eps2)},
++        {"TiledCols", tiled_cols},
++    };
++    auto xq_shape = h.shape();
++    xq_shape.back() = dim / 8;
++    return add_norm_fp4_kernel()(
++        {h, residual, w1, w2,
++         mlx::core::astype(mlx::core::reshape(input_scale, {1}), mlx::core::float32)},
++        {h.shape(), h.shape(), xq_shape, {padded_rows, tiled_cols}},
++        {h.dtype(), h.dtype(), mlx::core::uint32, mlx::core::uint8},
++        std::make_tuple(threads * static_cast<int>(blocks), 1, 1),
++        std::make_tuple(threads, 1, 1),
++        template_args,
++        std::nullopt,
++        false,
++        {});
++}
++
+ std::vector<mlx::core::array> gemma_norm_add_scale(
+     const mlx::core::array& h,
+     const mlx::core::array& residual,
+diff --git a/src/lib/mlxcelverse/kernels/gemma_norm.h b/src/lib/mlxcelverse/kernels/gemma_norm.h
+index f8bcc231..8d8ac21a 100644
+--- a/src/lib/mlxcelverse/kernels/gemma_norm.h
++++ b/src/lib/mlxcelverse/kernels/gemma_norm.h
+@@ -38,6 +38,22 @@ std::vector<mlx::core::array> gemma_norm_add_norm(
+     const mlx::core::array& w2,
+     float eps2);
+ 
++// gemma_norm_add_norm plus the NVFP4 quantization of `normed` with the static
++// one-element `input_scale` (the opt-in W4A4 MLP's input). Returns
++// {new_residual, normed, xq, sx}: xq packs `normed` as FP4 in uint32 words
++// ([..., dim / 8]) and sx holds its e4m3 block scales in the 128 x 4 tiled
++// layout ([rows padded to 128, dim / 16 padded to 4]), bit-identical to
++// quantizing `normed` with `mlxcel_nvfp4_quant_static`. Empty when not
++// eligible (as above, or the width is not a multiple of 64).
++std::vector<mlx::core::array> gemma_norm_add_norm_fp4(
++    const mlx::core::array& h,
++    const mlx::core::array& residual,
++    const mlx::core::array& w1,
++    float eps1,
++    const mlx::core::array& w2,
++    float eps2,
++    const mlx::core::array& input_scale);
++
+ // out = (residual + rms_norm(h, w, eps)) * scale, with `scale` a one-element
+ // array. Returns {out}, or an empty vector when the inputs are not eligible.
+ std::vector<mlx::core::array> gemma_norm_add_scale(
+diff --git a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/quantized.cpp b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/quantized.cpp
+index 163119b5..972599c8 100644
+--- a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/quantized.cpp
++++ b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/quantized.cpp
+@@ -1082,7 +1082,7 @@ class MlxcelNvfp4GeluMlp : public UnaryPrimitive {
+     nvtx3::scoped_range r("MlxcelNvfp4GeluMlp::eval_gpu");
+     auto& s = stream();
+     auto& encoder = cu::get_command_encoder(s);
+-    array x = ensure_row_contiguous(inputs[0], encoder, s);
++    array x = inputs.size() == 11 ? inputs[0] : ensure_row_contiguous(inputs[0], encoder, s);
+     const array& wgu = inputs[1];
+     const array& wd = inputs[3];
+     const int K = x.shape(-1);
+@@ -1103,8 +1103,13 @@ class MlxcelNvfp4GeluMlp : public UnaryPrimitive {
+       auto [po, pi] = get_padded_scale_dims(rows, k / 16);
+       return std::make_pair(alloc({rows, k / 8}, uint32), alloc({po, pi}, uint8));
+     };
+-    auto [xq, sx] = quantized(K);
+-    mlxcel_nvfp4_quant_static(x, false, inputs[5], xq, sx, encoder);
++    // Eleven inputs: the input arrives quantized (gemma_norm_add_norm_fp4)
++    // and `x` is not read.
++    const bool prequantized = inputs.size() == 11;
++    auto [xq, sx] = prequantized ? std::make_pair(inputs[9], inputs[10]) : quantized(K);
++    if (!prequantized) {
++      mlxcel_nvfp4_quant_static(x, false, inputs[5], xq, sx, encoder);
++    }
+     array gu = alloc({rows, N2}, x.dtype());
+     array sgu = cached_tiled_weight_scales(inputs[2], encoder, s);
+     array sd = cached_tiled_weight_scales(inputs[4], encoder, s);
+@@ -1164,4 +1169,37 @@ MLX_API array mlxcel_nvfp4_w4a4_gelu_mlp(
+        f32(input_scale_gate_up), f32(input_scale_down), f32(alpha_gate_up), f32(alpha_down)});
+ }
+ 
++// mlxcel_nvfp4_w4a4_gelu_mlp on an input already quantized with the gate/up
++// input scale: `xq` [..., K/8] uint32 and `sx` the tiled e4m3 block scales
++// (rows padded to 128, K/16 padded to 4), as gemma_norm_add_norm_fp4 writes
++// them. `x` gives the output's shape and dtype and is not read.
++MLX_API array mlxcel_nvfp4_w4a4_gelu_mlp_prequantized(
++    const array& x,
++    const array& xq,
++    const array& sx,
++    const array& gate_up_w,
++    const array& gate_up_scales,
++    const array& down_w,
++    const array& down_scales,
++    const array& input_scale_gate_up,
++    const array& input_scale_down,
++    const array& alpha_gate_up,
++    const array& alpha_down,
++    StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  const int K = x.shape(-1);
++  const int64_t rows = x.size() / K;
++  auto base = mlxcel_nvfp4_w4a4_gelu_mlp(
++      x, gate_up_w, gate_up_scales, down_w, down_scales, input_scale_gate_up,
++      input_scale_down, alpha_gate_up, alpha_down, s);
++  if (xq.dtype() != uint32 || xq.size() != rows * (K / 8) || sx.dtype() != uint8 ||
++      sx.ndim() != 2 || sx.shape(0) < rows || sx.shape(1) * 16 < K) {
++    throw std::invalid_argument("[mlxcel_nvfp4_w4a4_gelu_mlp_prequantized] bad quantized input");
++  }
++  auto inputs = base.inputs();
++  inputs.push_back(xq);
++  inputs.push_back(sx);
++  return array(base.shape(), base.dtype(), base.primitive_ptr(), std::move(inputs));
++}
++
+ } // namespace mlx::core
+diff --git a/src/models/gemma4.rs b/src/models/gemma4.rs
+index 985c88f7..b3eafbcb 100644
+--- a/src/models/gemma4.rs
++++ b/src/models/gemma4.rs
+@@ -1118,6 +1118,51 @@ fn dense_mlp_scaled_fused_path_eligible(
+ }
+ 
+ impl MLP {
++    /// The static gate/up input scale when [`Self::forward`] would run `x`
++    /// through the opt-in W4A4 path, so the caller can quantize `x` inside
++    /// the norm kernel that produces it and call
++    /// [`Self::forward_w4a4_prequantized`].
++    pub(crate) fn w4a4_input_scale(&self, x: &MlxArray) -> Option<&MlxArray> {
++        let w = self.w4a4.as_ref()?;
++        let gate_qw = self.gate_proj.quantized_weight()?;
++        self.down_proj.quantized_weight()?;
++        let shape = mlxcel_core::array_shape(x);
++        let width = shape.last().copied().unwrap_or(1).max(1) as usize;
++        (gate_qw.mode == "nvfp4" && mlxcel_core::array_size(x) / width <= 32)
++            .then_some(&*w.input_gate_up)
++    }
++
++    /// The W4A4 MLP on `x` already quantized with
++    /// [`Self::w4a4_input_scale`] (`xq`, `sx` from
++    /// `mlxcel_core::layers::gemma_norm_add_norm_fp4`); `x` gives the
++    /// output's shape and dtype. Falls back to [`Self::forward`] on `x` when
++    /// the kernels refuse the shape.
++    pub(crate) fn forward_w4a4_prequantized(
++        &self,
++        x: &MlxArray,
++        xq: &MlxArray,
++        sx: &MlxArray,
++    ) -> UniquePtr<MlxArray> {
++        if let (Some(w), Some(down_qw)) = (&self.w4a4, self.down_proj.quantized_weight())
++            && let Ok(out) = mlxcel_core::nvfp4_w4a4_gelu_mlp_prequantized(
++                x,
++                xq,
++                sx,
++                &w.gate_up_w,
++                &w.gate_up_s,
++                &down_qw.weight,
++                &down_qw.scales,
++                &w.input_gate_up,
++                &w.input_down,
++                &w.alpha_gate_up,
++                &w.alpha_down,
++            )
++        {
++            return out;
++        }
++        self.forward(x)
++    }
++
+     pub fn forward(&self, x: &MlxArray) -> UniquePtr<MlxArray> {
+         // Dense quantized MLP with a shared gate/up/down quant layout uses the
+         // fused gate/up/gelu/down C++ path. When the projections carry a native
+@@ -3481,18 +3526,42 @@ impl DecoderLayer {
+         // per-op timer and probe split is kept on the unfused path, which also
+         // serves every other backend and the MoE layers.
+         let fused_ok = self.router.is_none() && !timer.enabled && !capture_probe;
+-        let fused_pre = if fused_ok {
++        // Under the opt-in W4A4 MLP the same kernel also quantizes the MLP
++        // input, which saves the MLP its own quantization launch.
++        let fused_fp4 = if fused_ok
++            && let Some(input_scale) = self.mlp.w4a4_input_scale(h_attn)
++        {
++            mlxcel_core::layers::gemma_norm_add_norm_fp4(
++                h_attn,
++                x,
++                &self.post_attention_layernorm,
++                &self.pre_feedforward_layernorm,
++                input_scale,
++            )
++        } else {
++            None
++        };
++        let fused_pre = if let Some(f) = fused_fp4 {
++            let out = self.mlp.forward_w4a4_prequantized(&f.normed, &f.xq, &f.sx);
++            Some((f.new_residual, Err(out)))
++        } else if fused_ok {
+             mlxcel_core::layers::gemma_norm_add_norm(
+                 h_attn,
+                 x,
+                 &self.post_attention_layernorm,
+                 &self.pre_feedforward_layernorm,
+             )
++            .map(|(r, n)| (r, Ok(n)))
+         } else {
+             None
+         };
++        // `Ok` carries the normalized MLP input, `Err` the MLP output already
++        // computed from the quantized one.
+         let (after_attn, ffn_out) = if let Some((after_attn, h_norm)) = fused_pre {
+-            let out = self.mlp.forward(&h_norm);
++            let out = match h_norm {
++                Ok(h_norm) => self.mlp.forward(&h_norm),
++                Err(out) => out,
++            };
+             (after_attn, out)
+         } else {
+             let h_attn = self.post_attention_layernorm.forward(h_attn);

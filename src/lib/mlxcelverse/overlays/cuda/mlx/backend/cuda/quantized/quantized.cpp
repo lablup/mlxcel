@@ -24,11 +24,18 @@
 // fast path already declines nvfp4 above, and `call_qmm_naive` / `call_qmv`
 // forward `global_scale` into each batch chunk.
 //
+// mlxcel also sends NVFP4 QuantizedMatmul calls with at least
+// MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS rows on compute capability 10.x to a
+// dequantize + cuBLASLt GEMM path (see the block after the M/N/K/B setup).
+//
 // Re-verify these call sites against qmm.h on the next pin bump; an overlay
 // that silently reverts an upstream change is how #830 / #831 happened.
 
 #include "mlx/backend/cuda/quantized/quantized.h"
 #include "mlx/backend/cuda/device.h"
+#include "mlx/backend/cuda/gemms/cublas_gemm.h"
+#include "mlx/backend/cuda/quantized/qqmm_impl.h"
+#include "mlx/backend/cuda/quantized/qqmm_utils.h"
 #include "mlx/backend/cuda/gemms/grouped_gemm.h"
 #include "mlx/backend/cuda/quantized/qmm/qmm.h"
 #include "mlx/backend/cuda/quantized/quantized_utils.h"
@@ -36,6 +43,8 @@
 #include "mlx/dtype_utils.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/primitives.h"
+#include "mlx/ops.h"
+#include "mlx/utils.h"
 
 #include <nvtx3/nvtx3.hpp>
 
@@ -44,10 +53,79 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <unordered_map>
 
 namespace mlx::core {
 
+// Defined in the mlxcel overlay of qmm/fp_qmv.cu.
+void mlxcel_nvfp4_tensor_amax(
+    const array& x,
+    array& amax,
+    array& unit,
+    cu::CommandEncoder& encoder);
+void mlxcel_nvfp4_act_prep(
+    const array& x,
+    array& xq,
+    array& scales_tiled,
+    array& alpha,
+    array& beta,
+    int group_size,
+    cu::CommandEncoder& encoder);
+bool mlxcel_nvfp4_w4a4_gemm(
+    const array& xq,
+    const array& scales_x_tiled,
+    const array& w,
+    const array& scales_w_tiled,
+    const array& alpha,
+    array& out,
+    int rows,
+    int M,
+    int K,
+    cu::CommandEncoder& encoder);
+void mlxcel_nvfp4_quant_static(
+    const array& a,
+    bool gelu_mul,
+    const array& input_scale,
+    array& xq,
+    array& scales_tiled,
+    cu::CommandEncoder& encoder);
+bool fp_qmv_tc_rows(
+    const array& x,
+    const array& w,
+    const array& scales,
+    array& out,
+    int bits,
+    int group_size,
+    cu::CommandEncoder& encoder);
+
 namespace {
+
+// [mlxcel] A weight's NVFP4 block scales in cuBLASLt's tiled layout, swizzled
+// on first use and kept for the life of the process. The W4A4 paths below
+// otherwise re-swizzle every weight's scales on every call (5 us per Gemma 4
+// 31B MLP projection, about as long as an activation quantization). The
+// entry also holds the source scales array, so its buffer, the key, cannot be
+// freed and reused while the entry exists.
+array cached_tiled_weight_scales(
+    const array& scales,
+    cu::CommandEncoder& encoder,
+    const Stream& s) {
+  static std::mutex mu;
+  static std::unordered_map<const void*, std::pair<array, array>> cache;
+  const void* key = scales.buffer().ptr();
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = cache.find(key);
+    if (it != cache.end() && it->second.first.shape() == scales.shape()) {
+      return it->second.second;
+    }
+  }
+  array tiled = pad_and_swizzle_scales(scales, encoder, s);
+  std::lock_guard<std::mutex> lock(mu);
+  cache.insert_or_assign(key, std::make_pair(scales, tiled));
+  return tiled;
+}
 
 // One-shot report of the quantized-matmul path this build actually takes,
 // gated on MLXCEL_TRACE_ARCH (lablup/mlxcel#1537). Which of qmm_sm90 /
@@ -242,6 +320,221 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   int N = out.shape(-1);
   int K = x.shape(-1);
   int B = out.size() / M / N;
+
+  // [mlxcel] 2 to 32 NVFP4 rows on compute capability 10.x (speculative
+  // verify blocks, batched decode): the multi-row tensor-core kernel reads the
+  // weight once for every row, where qmm_sm80 took about 212 us for an 8-row
+  // Gemma 4 31B MLP projection in the server's batched decode.
+  // [mlxcel] Opt-in W4A4 NVFP4 decode on compute capability 10.x
+  // (MLXCEL_NVFP4_W4A4_DECODE=1), up to 32 rows: one kernel prepares the
+  // activation side (mlxcel_nvfp4_act_prep) and CUTLASS's block-scaled FP4
+  // GEMM (mlxcel_nvfp4_w4a4_gemm, cuBLASLt for shapes it does not take) runs
+  // against the cached tiled weight scales. This is how
+  // vLLM serves ModelOpt NVFP4 checkpoints (CUTLASS block-scaled GEMM on FP4
+  // activations); it changes the numerics, so it is off by default.
+  {
+    static const bool w4a4_decode = [] {
+      const char* e = std::getenv("MLXCEL_NVFP4_W4A4_DECODE");
+      return e && e[0] == '1' && e[1] == '\0';
+    }();
+    const int64_t rows = static_cast<int64_t>(x.size()) / K;
+    if (w4a4_decode && rows >= 1 && rows <= 32 &&
+        mode_ == QuantizationMode::Nvfp4 && inputs.size() == 3 && transpose_ &&
+        w.ndim() == 2 && group_size_ == 16 &&
+        (x.dtype() == bfloat16 || x.dtype() == float16) &&
+        out.dtype() == x.dtype() && K % 64 == 0 && x.flags().row_contiguous &&
+        encoder.device().compute_capability_major() == 10) {
+      auto [pad_outer, pad_inner] =
+          get_padded_scale_dims(static_cast<int>(rows), K / group_size_);
+      array x_q(
+          cu::malloc_async(x.size() * bits_ / 8, encoder),
+          {static_cast<int>(rows), K * bits_ / 32},
+          uint32);
+      array scales_x(
+          cu::malloc_async(int64_t(pad_outer) * pad_inner, encoder),
+          {pad_outer, pad_inner},
+          uint8);
+      array alpha(cu::malloc_async(4 * sizeof(float), encoder), {4}, float32);
+      array beta(cu::malloc_async(4 * sizeof(float), encoder), {4}, float32);
+      encoder.add_temporary(x_q);
+      encoder.add_temporary(scales_x);
+      encoder.add_temporary(alpha);
+      encoder.add_temporary(beta);
+      mlxcel_nvfp4_act_prep(
+          x, x_q, scales_x, alpha, beta, group_size_, encoder);
+      array scales_w_tiled = cached_tiled_weight_scales(scales, encoder, s);
+      out.set_data(cu::malloc_async(out.nbytes(), encoder));
+      if (mlxcel_nvfp4_w4a4_gemm(
+              x_q,
+              scales_x,
+              w,
+              scales_w_tiled,
+              alpha,
+              out,
+              static_cast<int>(rows),
+              N,
+              K,
+              encoder)) {
+        return;
+      }
+      GemmScalars scalars{alpha, beta};
+      qqmm_impl(
+          encoder,
+          static_cast<int>(rows),
+          N,
+          K,
+          /* a_transposed = */ false,
+          /* lda = */ K,
+          /* b_transposed = */ true,
+          /* ldb = */ K,
+          out,
+          x_q,
+          w,
+          scales_x,
+          scales_w_tiled,
+          mode_,
+          scalars);
+      return;
+    }
+  }
+
+  if (mode_ == QuantizationMode::Nvfp4 && inputs.size() == 3 && transpose_ &&
+      fp_qmv_tc_rows(x, w, scales, out, bits_, group_size_, encoder)) {
+    return;
+  }
+
+  // [mlxcel] Opt-in W4A4 NVFP4 prefill on compute capability 10.x
+  // (MLXCEL_NVFP4_W4A4_PREFILL=1): quantize the activations to NVFP4 with a
+  // per-call tensor amax, swizzle both scale planes into cuBLASLt's tiled
+  // layout and run the block-scaled FP4 GEMM, as upstream QQMatmul does. The
+  // weight carries no global scale here (a ModelOpt weight_scale_2 is applied
+  // by the caller), so its block scales are used as absolute values and
+  // alpha = amax(x) / (448 * 6). This changes the numerics (the activations
+  // lose precision), so it is off by default. Same row threshold as the
+  // dequantize path below.
+  {
+    static const bool w4a4 = [] {
+      const char* e = std::getenv("MLXCEL_NVFP4_W4A4_PREFILL");
+      return e && e[0] == '1' && e[1] == '\0';
+    }();
+    static const int w4a4_min_rows = [] {
+      const char* e = std::getenv("MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS");
+      if (!e || !*e) {
+        return 33;
+      }
+      return std::atoi(e);
+    }();
+    const int64_t rows = static_cast<int64_t>(x.size()) / K;
+    if (w4a4 && w4a4_min_rows > 0 && rows >= w4a4_min_rows &&
+        mode_ == QuantizationMode::Nvfp4 && inputs.size() == 3 && transpose_ &&
+        w.ndim() == 2 && (x.dtype() == bfloat16 || x.dtype() == float16) &&
+        out.dtype() == x.dtype() && K % 64 == 0 &&
+        encoder.device().compute_capability_major() == 10) {
+      // x is row-contiguous, so the rowwise quantizer and the amax kernel take
+      // it as is.
+      const array& x2 = x;
+      // Scalars are 16-byte buffers: the CUDA allocator places 8-byte and
+      // smaller requests in its managed-memory small pool, where the amax
+      // atomics and cuBLASLt's device-pointer alpha cost milliseconds per call.
+      array amax(cu::malloc_async(4 * sizeof(float), encoder), {4}, float32);
+      array unit(cu::malloc_async(4 * sizeof(float), encoder), {4}, float32);
+      encoder.add_temporary(amax);
+      encoder.add_temporary(unit);
+      mlxcel_nvfp4_tensor_amax(x2, amax, unit, encoder);
+
+      const int scales_inner = K / group_size_;
+      auto [pad_outer, pad_inner] =
+          get_padded_scale_dims(static_cast<int>(rows), scales_inner);
+      array x_q(
+          cu::malloc_async(x2.size() * bits_ / 8, encoder),
+          {static_cast<int>(rows), K * bits_ / 32},
+          uint32);
+      array scales_x(
+          cu::malloc_async(int64_t(pad_outer) * pad_inner, encoder),
+          {pad_outer, scales_inner},
+          uint8);
+      encoder.add_temporary(x_q);
+      encoder.add_temporary(scales_x);
+      fp_quantize(x2, x_q, scales_x, group_size_, bits_, amax, encoder, s);
+      array scales_x_tiled = pad_and_swizzle_scales(scales_x, encoder, s);
+      array scales_w_tiled = cached_tiled_weight_scales(scales, encoder, s);
+
+      array alpha(cu::malloc_async(4 * sizeof(float), encoder), {4}, float32);
+      array beta(cu::malloc_async(4 * sizeof(float), encoder), {4}, float32);
+      compute_qqmm_pointers(alpha, beta, amax, unit, encoder);
+      encoder.add_temporary(alpha);
+      encoder.add_temporary(beta);
+      GemmScalars scalars{alpha, beta};
+
+      out.set_data(cu::malloc_async(out.nbytes(), encoder));
+      qqmm_impl(
+          encoder,
+          static_cast<int>(rows),
+          N,
+          K,
+          /* a_transposed = */ false,
+          /* lda = */ K,
+          /* b_transposed = */ true,
+          /* ldb = */ K,
+          out,
+          x_q,
+          w,
+          scales_x_tiled,
+          scales_w_tiled,
+          mode_,
+          scalars);
+      return;
+    }
+  }
+
+  // [mlxcel] NVFP4 and MXFP8 prefill on compute capability 10.x: dequantize the weight
+  // to the activation dtype once and run a cuBLASLt GEMM. qmm_sm80 is an
+  // Ampere-style mma.sync kernel that dequantizes inside its mainloop; on a
+  // B200 it ran Gemma 4 31B's 2048 x 21504 x 5376 MLP projection in 1.72 ms
+  // (about 275 TFLOPS). e2m1 times an e4m3 block scale is exact in bf16 and
+  // f16, so the GEMM sees the same weights qmm_sm80 multiplies. Applied from
+  // MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS input rows (default 33, 0 disables; up to 32 rows take the multi-row matrix-vector kernel) to
+  // a 2D transposed weight without a global scale; smaller row counts keep the
+  // matrix-vector kernels.
+  {
+    static const int min_rows = [] {
+      const char* e = std::getenv("MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS");
+      if (!e || !*e) {
+        return 33;
+      }
+      return std::atoi(e);
+    }();
+    const int64_t rows = static_cast<int64_t>(x.size()) / K;
+    if (min_rows > 0 && rows >= min_rows &&
+        (mode_ == QuantizationMode::Nvfp4 || mode_ == QuantizationMode::Mxfp8) &&
+        inputs.size() == 3 && transpose_ && w.ndim() == 2 &&
+        (x.dtype() == bfloat16 || x.dtype() == float16) &&
+        out.dtype() == x.dtype() &&
+        encoder.device().compute_capability_major() == 10) {
+      array w_deq({N, K}, x.dtype(), nullptr, {});
+      w_deq.set_data(cu::malloc_async(w_deq.nbytes(), encoder));
+      encoder.add_temporary(w_deq);
+      fp_dequantize(
+          w, scales, w_deq, group_size_, bits_, std::nullopt, encoder, s);
+      out.set_data(cu::malloc_async(out.nbytes(), encoder));
+      CublasGemm gemm(
+          encoder.device(),
+          x.dtype(),
+          /* a_transposed = */ false,
+          rows,
+          K,
+          /* lda = */ K,
+          /* b_transposed = */ true,
+          K,
+          N,
+          /* ldb = */ K,
+          /* batch_count = */ 1,
+          /* a_batch_stride = */ 0,
+          /* b_batch_stride = */ 0);
+      gemm.run(encoder, out, x, w_deq, {1}, {0}, {0});
+      return;
+    }
+  }
 
   // [mlxcel #2690] Fold a batch that shares one 2D weight into rows.
   // Batched decode hands every projection x = [B, 1, K]; taken as B
@@ -790,6 +1083,120 @@ void fast::Quantize::eval_gpu(
       fp_quantize(w, wq, scales, group_size_, bits_, global_scale, enc, s);
     }
   }
+}
+
+// [mlxcel] Opt-in W4A4 GeGLU MLP for decode (MLXCEL_NVFP4_W4A4_MLP=1, set on
+// the Rust side), the way vLLM and SGLang run a ModelOpt NVFP4 MLP at batch
+// 1: the input is quantized once with the checkpoint's static gate/up
+// `input_scale`, gate and up (stacked into one plane, gate rows first) run as
+// one block-scaled FP4 GEMM, gelu_tanh(gate) * up is quantized with the down projection's
+// static `input_scale` in the same kernel, and the down GEMM finishes the
+// MLP. The two `alpha` inputs are input_scale * weight_scale_2 for gate/up
+// (ModelOpt gives gate and up the same pair) and for down, applied in each
+// GEMM's epilogue, so no separate global-scale multiply or activation kernel
+// remains. It changes the numerics (FP4 activations), hence opt-in.
+namespace {
+
+class MlxcelNvfp4GeluMlp : public UnaryPrimitive {
+ public:
+  explicit MlxcelNvfp4GeluMlp(Stream stream) : UnaryPrimitive(stream) {}
+
+  void eval_cpu(const std::vector<array>&, array&) override {
+    throw std::runtime_error("[mlxcel_nvfp4_w4a4_gelu_mlp] CUDA only");
+  }
+
+  void eval_gpu(const std::vector<array>& inputs, array& out) override {
+    nvtx3::scoped_range r("MlxcelNvfp4GeluMlp::eval_gpu");
+    auto& s = stream();
+    auto& encoder = cu::get_command_encoder(s);
+    array x = ensure_row_contiguous(inputs[0], encoder, s);
+    const array& wgu = inputs[1];
+    const array& wd = inputs[3];
+    const int K = x.shape(-1);
+    const int rows = static_cast<int>(x.size() / K);
+    const int N2 = wgu.shape(0);
+    const int N = N2 / 2;
+    const int M = wd.shape(0);
+    auto alloc = [&](Shape shape, Dtype dt) {
+      int64_t n = 1;
+      for (auto d : shape) {
+        n *= d;
+      }
+      array a(cu::malloc_async(n * size_of(dt), encoder), std::move(shape), dt);
+      encoder.add_temporary(a);
+      return a;
+    };
+    auto quantized = [&](int k) {
+      auto [po, pi] = get_padded_scale_dims(rows, k / 16);
+      return std::make_pair(alloc({rows, k / 8}, uint32), alloc({po, pi}, uint8));
+    };
+    auto [xq, sx] = quantized(K);
+    mlxcel_nvfp4_quant_static(x, false, inputs[5], xq, sx, encoder);
+    array gu = alloc({rows, N2}, x.dtype());
+    array sgu = cached_tiled_weight_scales(inputs[2], encoder, s);
+    array sd = cached_tiled_weight_scales(inputs[4], encoder, s);
+    auto [hq, sh] = quantized(N);
+    out.set_data(cu::malloc_async(out.nbytes(), encoder));
+    if (!mlxcel_nvfp4_w4a4_gemm(xq, sx, wgu, sgu, inputs[7], gu, rows, N2, K, encoder)) {
+      throw std::runtime_error("[mlxcel_nvfp4_w4a4_gelu_mlp] gate/up GEMM rejected the shape");
+    }
+    mlxcel_nvfp4_quant_static(gu, true, inputs[6], hq, sh, encoder);
+    if (!mlxcel_nvfp4_w4a4_gemm(hq, sh, wd, sd, inputs[8], out, rows, M, N, encoder)) {
+      throw std::runtime_error("[mlxcel_nvfp4_w4a4_gelu_mlp] down GEMM rejected the shape");
+    }
+  }
+
+  const char* name() const override {
+    return "MlxcelNvfp4GeluMlp";
+  }
+
+  // The primitive carries no parameters: every shape comes from its inputs,
+  // which a captured decode step (#3668) already keys by shape and address.
+  // Without this the default `false` made every replay of a W4A4 step fall
+  // back to evaluation.
+  bool is_equivalent(const Primitive&) const override {
+    return true;
+  }
+};
+
+} // namespace
+
+// Inputs: x [..., K] (bf16 or f16); gate and up stacked [2N, K/8] (gate rows
+// first) and down [M, N/8] NVFP4 weights (uint32) with their e4m3 block scales; the static input scales of
+// gate/up and of down; alpha (input_scale * weight_scale_2) for gate/up and
+// for down, all f32 scalars. Requires compute capability 10.x, at most 32
+// rows, N and M multiples of 128 and K and N multiples of 256.
+MLX_API array mlxcel_nvfp4_w4a4_gelu_mlp(
+    const array& x,
+    const array& gate_up_w,
+    const array& gate_up_scales,
+    const array& down_w,
+    const array& down_scales,
+    const array& input_scale_gate_up,
+    const array& input_scale_down,
+    const array& alpha_gate_up,
+    const array& alpha_down,
+    StreamOrDevice s_) {
+  auto s = to_stream(s_);
+  const int K = x.shape(-1);
+  const int N = gate_up_w.shape(0) / 2;
+  const int M = down_w.shape(0);
+  const int64_t rows = x.size() / K;
+  if ((x.dtype() != bfloat16 && x.dtype() != float16) || rows < 1 || rows > 32 ||
+      N % 128 != 0 || M % 128 != 0 || K % 256 != 0 || N % 256 != 0 ||
+      gate_up_w.shape(0) != 2 * N || gate_up_w.shape(-1) * 8 != K ||
+      down_w.shape(-1) * 8 != N) {
+    throw std::invalid_argument("[mlxcel_nvfp4_w4a4_gelu_mlp] unsupported shape or dtype");
+  }
+  auto shape = x.shape();
+  shape.back() = M;
+  auto f32 = [&](const array& a) { return astype(reshape(a, {1}, s), float32, s); };
+  return array(
+      std::move(shape),
+      x.dtype(),
+      std::make_shared<MlxcelNvfp4GeluMlp>(s),
+      {x, gate_up_w, gate_up_scales, down_w, down_scales,
+       f32(input_scale_gate_up), f32(input_scale_down), f32(alpha_gate_up), f32(alpha_down)});
 }
 
 } // namespace mlx::core

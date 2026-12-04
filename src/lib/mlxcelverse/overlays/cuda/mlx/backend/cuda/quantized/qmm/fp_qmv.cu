@@ -1,0 +1,1627 @@
+// Copyright © 2025-2026 Apple Inc.
+// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/quantized/qmm/fp_qmv.cu
+// Patched by mlxcel: a tensor-core NVFP4 matrix-vector kernel
+// (`fp_qmv_tc_single`) for single-vector decode on compute capability 10.x
+// (B200, B300). The stock `fp_qmv_single` dequantizes every weight on CUDA
+// cores and multiplies in fp32; on a B200 that is instruction-issue bound and
+// streams the weights at about 1.5 TB/s. The tensor-core kernel converts each
+// e2m1 pair with the hardware `cvt.rn.f16x2.e2m1x2` (architecture-specific
+// targets only; a CUTLASS software conversion otherwise), multiplies by the
+// e4m3 block scale in f16, and runs `mma.sync m16n8k16` with fp32
+// accumulation. Every weight times its block scale is exact in f16 (at most six
+// significant bits), and the activation vector is staged in shared memory as
+// f16 times a power of two chosen from its largest magnitude, which keeps the
+// bf16 inputs exact; only the fp32 accumulation order differs from the stock
+// kernel. Selection: compute capability 10.x, nvfp4 (group 16), one input row,
+// K % 128 == 0 and N % 16 == 0, f16 or bf16 activations.
+//
+// A second kernel, `fp_qmv_tc_multi`, takes 2 to 32 bf16 input rows (a
+// speculative verify block, a decode batch) in up to four groups of eight mma
+// B columns that share each dequantized A fragment, so the weights are read
+// and unpacked once rather than once per row. Its A
+// is the same exact product in bf16, and its k order, warp split and
+// accumulation match `fp_qmv_tc_single`, so a row's result is bit-identical
+// whether it runs alone or among up to eight rows; that keeps an MTP verify
+// block byte-identical to the decode steps it replaces. Kill switch for both:
+// MLXCEL_FP_QMV_TC=0. Everything else is upstream.
+
+#include "mlx/backend/common/quantized.h"
+#include "mlx/backend/cuda/device/utils.cuh"
+#include "mlx/backend/cuda/kernel_utils.cuh"
+#include "mlx/backend/cuda/quantized/qmm/qmm.h"
+#include "mlx/backend/cuda/quantized/nvfp4_quantize.cuh"
+#include "mlx/backend/cuda/quantized/quantized_utils.h"
+#include "mlx/dtype_utils.h"
+
+#include <cooperative_groups.h>
+#include <cooperative_groups/reduce.h>
+#include <cuda_fp8.h>
+#include <cutlass/float8.h>
+#include <cutlass/numeric_conversion.h>
+
+// [mlxcel] CUTLASS block-scaled NVFP4 GEMM for the W4A4 decode path.
+#include <cute/tensor.hpp>
+#include <cutlass/detail/sm100_blockscaled_layout.hpp>
+#include <cutlass/epilogue/collective/collective_builder.hpp>
+#include <cutlass/gemm/collective/collective_builder.hpp>
+#include <cutlass/gemm/device/gemm_universal_adapter.h>
+#include <cutlass/gemm/kernel/gemm_universal.hpp>
+#include <cutlass/kernel_hardware_info.h>
+
+#include <algorithm>
+#include <cstdlib>
+
+namespace mlx::core {
+
+constexpr int rows_per_block = 8;
+
+namespace cu {
+
+namespace cg = cooperative_groups;
+
+template <typename T>
+__device__ void adjust_matrix_offsets(
+    const T*& x,
+    const uint32_t*& w,
+    const uint8_t*& scales,
+    T*& y,
+    int output_stride,
+    const int& x_batch_ndims,
+    const Shape x_shape,
+    const Strides x_strides,
+    const int& w_batch_ndims,
+    const Shape w_shape,
+    const Strides w_strides,
+    const Strides s_strides) {
+  uint32_t idx = cg::this_grid().block_index().z;
+  if (x_batch_ndims == 1) {
+    x += idx * x_strides[0];
+  } else {
+    x += elem_to_loc(idx, x_shape.data(), x_strides.data(), x_batch_ndims);
+  }
+  if (w_batch_ndims == 1) {
+    w += idx * w_strides[0];
+    scales += idx * s_strides[0];
+  } else {
+    auto [w_idx, s_idx] = elem_to_loc(
+        idx, w_shape.data(), w_strides.data(), s_strides.data(), w_batch_ndims);
+    w += w_idx;
+    scales += s_idx;
+  }
+  y += idx * output_stride;
+}
+
+template <
+    typename T,
+    int rows_per_block,
+    int n_per_thread,
+    int bits,
+    int group_size,
+    bool use_mx_scale>
+__device__ void fp_qmv_impl(
+    const uint32_t* mat,
+    const uint8_t* scales_,
+    const T* vec,
+    T* out,
+    float scale,
+    int rows,
+    int cols) {
+  auto block = cg::this_thread_block();
+  auto warp = cg::tiled_partition<WARP_SIZE>(block);
+
+  constexpr int vals_per_item = bits == 8 ? 4 : 8;
+  constexpr int nv_per_thread = vals_per_item * n_per_thread;
+  auto g_idx = block.group_index();
+  auto t_idx = block.thread_index();
+  int row = g_idx.y * rows_per_block + t_idx.y;
+
+  vec += g_idx.x * cols;
+  out += g_idx.x * rows;
+
+  using ScaleType = std::conditional_t<
+      use_mx_scale,
+      cutlass::float_ue8m0_t,
+      cutlass::float_e4m3_t>;
+  auto scales = (ScaleType*)(scales_);
+  auto packed_cols = cols / vals_per_item;
+
+  if (row < rows) {
+    constexpr int scales_per_step = std::max(nv_per_thread / group_size, 1);
+    constexpr int scale_step = (WARP_SIZE * nv_per_thread) / group_size;
+    constexpr int n_per_step = n_per_thread / scales_per_step;
+    // Offset scales to correct row
+    scales += row * (cols / group_size) +
+        (warp.thread_rank() * nv_per_thread) / group_size;
+    float sum = 0.0f;
+    for (int col = n_per_thread * warp.thread_rank(); col < packed_cols;
+         col += (WARP_SIZE * n_per_thread)) {
+      auto local_vec =
+          unsafe_load_vector<nv_per_thread>(vec + vals_per_item * col, 0);
+      auto local_mat =
+          unsafe_load_vector<n_per_thread>(mat + row * packed_cols + col, 0);
+#pragma unroll
+      for (int i = 0; i < scales_per_step; ++i) {
+        float2 local_sum = {0.0f, 0.0f};
+#pragma unroll
+        for (int j = 0; j < n_per_step; ++j) {
+          int k = n_per_step * i + j;
+          if constexpr (bits == 8) {
+            cutlass::NumericArrayConverter<float, cutlass::float_e4m3_t, 4>
+                converter;
+            auto v = converter(
+                *reinterpret_cast<cutlass::Array<cutlass::float_e4m3_t, 4>*>(
+                    &local_mat[k]));
+            local_sum.x +=
+                v[0] * static_cast<float>(local_vec[vals_per_item * k]);
+            local_sum.x +=
+                v[1] * static_cast<float>(local_vec[vals_per_item * k + 1]);
+            local_sum.y +=
+                v[2] * static_cast<float>(local_vec[vals_per_item * k + 2]);
+            local_sum.y +=
+                v[3] * static_cast<float>(local_vec[vals_per_item * k + 3]);
+          } else {
+            cutlass::NumericArrayConverter<float, cutlass::float_e2m1_t, 8>
+                converter;
+            auto v = converter(
+                *reinterpret_cast<cutlass::Array<cutlass::float_e2m1_t, 8>*>(
+                    &local_mat[k]));
+            local_sum.x +=
+                v[0] * static_cast<float>(local_vec[vals_per_item * k]);
+            local_sum.y +=
+                v[1] * static_cast<float>(local_vec[vals_per_item * k + 1]);
+            local_sum.x +=
+                v[2] * static_cast<float>(local_vec[vals_per_item * k + 2]);
+            local_sum.y +=
+                v[3] * static_cast<float>(local_vec[vals_per_item * k + 3]);
+            local_sum.x +=
+                v[4] * static_cast<float>(local_vec[vals_per_item * k + 4]);
+            local_sum.y +=
+                v[5] * static_cast<float>(local_vec[vals_per_item * k + 5]);
+            local_sum.x +=
+                v[6] * static_cast<float>(local_vec[vals_per_item * k + 6]);
+            local_sum.y +=
+                v[7] * static_cast<float>(local_vec[vals_per_item * k + 7]);
+          }
+        }
+        sum += (local_sum.x + local_sum.y) * float(scales[i]);
+      }
+      scales += scale_step;
+    }
+
+    sum = cg::reduce(warp, sum, cg::plus<float>{});
+    if (warp.thread_rank() == 0) {
+      out[row] = static_cast<T>(sum * scale);
+    }
+  }
+}
+
+template <
+    typename T,
+    int rows_per_block,
+    int n_per_thread,
+    int bits,
+    int group_size,
+    bool use_mx_scale>
+__global__ void fp_qmv_single(
+    const uint32_t* mat,
+    const uint8_t* scales,
+    const T* vec,
+    T* out,
+    int rows,
+    int cols) {
+  fp_qmv_impl<T, rows_per_block, n_per_thread, bits, group_size, use_mx_scale>(
+      mat, scales, vec, out, 1.0f, rows, cols);
+}
+
+template <
+    typename T,
+    int rows_per_block,
+    int n_per_thread,
+    int bits,
+    int group_size,
+    bool use_mx_scale>
+__global__ void fp_qmv_batched(
+    const uint32_t* mat,
+    const uint8_t* scales,
+    const T* vec,
+    T* out,
+    int rows,
+    int cols,
+    int vec_batch_ndims,
+    const __grid_constant__ Shape vec_shape,
+    const __grid_constant__ Strides vec_strides,
+    int mat_batch_ndims,
+    const __grid_constant__ Shape mat_shape,
+    const __grid_constant__ Strides mat_strides,
+    const __grid_constant__ Strides scales_strides) {
+  adjust_matrix_offsets<T>(
+      vec,
+      mat,
+      scales,
+      out,
+      rows * vec_shape[vec_batch_ndims],
+      vec_batch_ndims,
+      vec_shape,
+      vec_strides,
+      mat_batch_ndims,
+      mat_shape,
+      mat_strides,
+      scales_strides);
+  fp_qmv_impl<T, rows_per_block, n_per_thread, bits, group_size, use_mx_scale>(
+      mat, scales, vec, out, 1.0f, rows, cols);
+}
+
+template <
+    typename T,
+    int rows_per_block,
+    int n_per_thread,
+    int bits,
+    int group_size,
+    bool use_mx_scale>
+__global__ void fp_gather_qmv(
+    const uint32_t* mat,
+    const uint8_t* scales,
+    const float* global_scale,
+    const T* vec,
+    T* out,
+    const uint32_t* lhs_indices,
+    const uint32_t* rhs_indices,
+    int rows,
+    int cols) {
+  constexpr int vals_per_item = bits == 8 ? 4 : 8;
+  uint32_t idx = cg::this_grid().block_index().z;
+  int64_t mat_size = static_cast<int64_t>(rows) * (cols / vals_per_item);
+  int64_t scales_size = static_cast<int64_t>(rows) * (cols / group_size);
+  mat += rhs_indices[idx] * mat_size;
+  scales += rhs_indices[idx] * scales_size;
+  vec += static_cast<int64_t>(lhs_indices[idx]) * cols;
+  out += static_cast<int64_t>(idx) * rows;
+  float scale = global_scale
+      ? global_scale[rhs_indices[idx]] / (F8E4M3_MAX * F4E2M1_MAX)
+      : 1.0f;
+  fp_qmv_impl<T, rows_per_block, n_per_thread, bits, group_size, use_mx_scale>(
+      mat, scales, vec, out, scale, rows, cols);
+}
+
+// [mlxcel] Tensor-core NVFP4 matrix-vector product, see the file header.
+//
+// A block owns 16 output rows and `warps` warps that split K between them. In
+// the m16n8k16 fragment layout lane (g, t) = (lane / 4, lane % 4) holds A rows
+// g and g + 8; each lane streams 16 contiguous bytes (32 e2m1 values) of both
+// rows per step, so a quad covers 128 contiguous values of a row and a warp
+// step covers 16 rows x 128 values. Because every weight is pre-multiplied by
+// its own block scale, the k slots of one mma may come from different scale
+// groups, and each lane feeds its own 32 values as 8 k slots of 4 mmas.
+// B column 0 carries the activations (lanes with g == 0); the other seven
+// columns are zero.
+constexpr int fp_qmv_tc_rows = 16;
+constexpr int fp_qmv_tc_k_step = 128;
+
+__device__ __forceinline__ uint32_t fp_qmv_tc_e2m1x2_to_f16x2(uint32_t b) {
+#if (CUDART_VERSION >= 12080) && (__CUDA_ARCH__ >= 1000) && \
+    defined(__CUDA_ARCH_SPECIFIC__)
+  uint32_t d;
+  asm("{\n .reg .b8 b8;\n cvt.u8.u32 b8, %1;\n cvt.rn.f16x2.e2m1x2 %0, b8;\n}"
+      : "=r"(d)
+      : "r"(b));
+  return d;
+#else
+  // e2m1 magnitude -> f16 high byte (the low byte is always zero):
+  // 0, 0.5, 1, 1.5, 2, 3, 4, 6 -> 0x00, 0x38, 0x3C, 0x3E, 0x40, 0x42, 0x44, 0x46.
+  uint32_t sel = ((b & 0x7u) << 4) | ((b & 0x70u) << 8);
+  uint32_t mag = __byte_perm(0x3E3C3800u, 0x46444240u, sel);
+  return mag | ((b & 0x8u) << 12) | ((b & 0x80u) << 24);
+#endif
+}
+
+__device__ __forceinline__ uint32_t fp_qmv_tc_e4m3_to_f16x2(uint32_t b) {
+  __half_raw h = __nv_cvt_fp8_to_halfraw(
+      static_cast<__nv_fp8_storage_t>(b & 0xFFu), __NV_E4M3);
+  uint32_t u = h.x;
+  return u | (u << 16);
+}
+
+__device__ __forceinline__ uint32_t fp_qmv_tc_hmul2(uint32_t a, uint32_t b) {
+  __half2 r = __hmul2(
+      *reinterpret_cast<const __half2*>(&a),
+      *reinterpret_cast<const __half2*>(&b));
+  return *reinterpret_cast<uint32_t*>(&r);
+}
+
+__device__ __forceinline__ void fp_qmv_tc_mma(
+    float c[4],
+    uint32_t a0,
+    uint32_t a1,
+    uint32_t a2,
+    uint32_t a3,
+    uint32_t b0,
+    uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ uint4 fp_qmv_tc_load_stream(const void* p) {
+  uint4 r;
+  asm volatile(
+      "ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+      : "l"(p));
+  return r;
+}
+
+// `nv` consecutive k steps go to one warp per iteration and their weights are
+// loaded before any is used, so each lane has `2 * nv` 16-byte loads in flight
+// (the CUTLASS block-scaled GEMV gets its depth the same way). Every warp still
+// accumulates its steps in ascending order, and fp_qmv_tc_multi uses the same
+// assignment, so the two kernels sum each row identically.
+template <typename T, int warps, int nv>
+__global__ __launch_bounds__(WARP_SIZE* warps) void fp_qmv_tc_single(
+    const uint32_t* __restrict__ mat,
+    const uint8_t* __restrict__ scales,
+    const T* __restrict__ vec,
+    T* __restrict__ out,
+    int rows,
+    int cols) {
+  extern __shared__ __align__(16) uint8_t fp_qmv_tc_smem[];
+  __shared__ float partial[warps][fp_qmv_tc_rows];
+  __shared__ float warp_max[warps];
+  const int packed_cols = cols / 8;
+  const int scale_cols = cols / 16;
+  // Shared memory: the block's 16 rows of e4m3 scales, then x as f16.
+  uint8_t* s_scales = fp_qmv_tc_smem;
+  uint32_t* s_x =
+      reinterpret_cast<uint32_t*>(fp_qmv_tc_smem + fp_qmv_tc_rows * scale_cols);
+  const int lane = threadIdx.x % WARP_SIZE;
+  const int warp = threadIdx.x / WARP_SIZE;
+  const int g = lane / 4;
+  const int t = lane % 4;
+  const int row0 = blockIdx.x * fp_qmv_tc_rows;
+
+  // Stage x and the scales, and find max |x|.
+  float m = 0.0f;
+  for (int i = threadIdx.x; i < cols / 2; i += WARP_SIZE * warps) {
+    float2 f;
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+      f = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(vec)[i]);
+    } else {
+      f = __half22float2(reinterpret_cast<const __half2*>(vec)[i]);
+    }
+    m = fmaxf(m, fmaxf(fabsf(f.x), fabsf(f.y)));
+    s_x[i] = *reinterpret_cast<const uint32_t*>(&reinterpret_cast<const T*>(vec)[2 * i]);
+  }
+  {
+    const uint4* src =
+        reinterpret_cast<const uint4*>(scales + size_t(row0) * scale_cols);
+    uint4* dst = reinterpret_cast<uint4*>(s_scales);
+    for (int i = threadIdx.x; i < scale_cols; i += WARP_SIZE * warps) {
+      dst[i] = src[i];
+    }
+  }
+#pragma unroll
+  for (int o = WARP_SIZE / 2; o > 0; o /= 2) {
+    m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+  }
+  if (lane == 0) {
+    warp_max[warp] = m;
+  }
+  __syncthreads();
+  m = 0.0f;
+#pragma unroll
+  for (int w = 0; w < warps; ++w) {
+    m = fmaxf(m, warp_max[w]);
+  }
+  // x * 2^e keeps the largest magnitude in [2^14, 2^15), inside f16's range
+  // with every bf16 input exact; a non-finite max leaves x unscaled so it
+  // propagates as it would in the stock kernel.
+  const int e = (m > 0.0f && isfinite(m)) ? (14 - ilogbf(m)) : 0;
+  const float x_scale = ldexpf(1.0f, e);
+  const float inv_scale = ldexpf(1.0f, -e);
+  // f16 input with e == 0 is already in place.
+  if (!(std::is_same_v<T, __half> && e == 0)) {
+    for (int i = threadIdx.x; i < cols / 2; i += WARP_SIZE * warps) {
+      uint32_t u = s_x[i];
+      float2 f;
+      if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        f = __bfloat1622float2(*reinterpret_cast<__nv_bfloat162*>(&u));
+      } else {
+        f = __half22float2(*reinterpret_cast<__half2*>(&u));
+      }
+      __half2 h = __floats2half2_rn(f.x * x_scale, f.y * x_scale);
+      s_x[i] = *reinterpret_cast<uint32_t*>(&h);
+    }
+  }
+  __syncthreads();
+
+  const uint32_t* w_g = mat + size_t(row0 + g) * packed_cols;
+  const uint32_t* w_h = mat + size_t(row0 + g + 8) * packed_cols;
+  const uint8_t* s_g = s_scales + g * scale_cols;
+  const uint8_t* s_h = s_scales + (g + 8) * scale_cols;
+  const __half* x_h = reinterpret_cast<const __half*>(s_x);
+  float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  const int iters = cols / (fp_qmv_tc_k_step * nv);
+  for (int it = warp; it < iters; it += warps) {
+    uint4 wa_v[nv], wb_v[nv];
+#pragma unroll
+    for (int v = 0; v < nv; ++v) {
+      const int k = (it * nv + v) * fp_qmv_tc_k_step + 32 * t;
+      wa_v[v] = fp_qmv_tc_load_stream(w_g + k / 8);
+      wb_v[v] = fp_qmv_tc_load_stream(w_h + k / 8);
+    }
+#pragma unroll
+    for (int v = 0; v < nv; ++v) {
+    const int k = (it * nv + v) * fp_qmv_tc_k_step + 32 * t;
+    const uint4& wa = wa_v[v];
+    const uint4& wb = wb_v[v];
+    uint32_t sa = *reinterpret_cast<const uint16_t*>(s_g + k / 16);
+    uint32_t sb = *reinterpret_cast<const uint16_t*>(s_h + k / 16);
+    uint4 xv[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      xv[i] = (g == 0) ? *reinterpret_cast<const uint4*>(x_h + k + 8 * i)
+                       : make_uint4(0, 0, 0, 0);
+    }
+    const uint32_t* qa = reinterpret_cast<const uint32_t*>(&wa);
+    const uint32_t* qb = reinterpret_cast<const uint32_t*>(&wb);
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      // Word w holds values 8w..8w+7 of this lane's 32, in scale group w / 2.
+      uint32_t scale_a = fp_qmv_tc_e4m3_to_f16x2(sa >> (8 * (w / 2)));
+      uint32_t scale_b = fp_qmv_tc_e4m3_to_f16x2(sb >> (8 * (w / 2)));
+      uint32_t ra[4], rb[4];
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        ra[p] = fp_qmv_tc_hmul2(
+            fp_qmv_tc_e2m1x2_to_f16x2(qa[w] >> (8 * p)), scale_a);
+        rb[p] = fp_qmv_tc_hmul2(
+            fp_qmv_tc_e2m1x2_to_f16x2(qb[w] >> (8 * p)), scale_b);
+      }
+      const uint32_t* xw = reinterpret_cast<const uint32_t*>(&xv[w]);
+      fp_qmv_tc_mma(c, ra[0], rb[0], ra[1], rb[1], xw[0], xw[1]);
+      fp_qmv_tc_mma(c, ra[2], rb[2], ra[3], rb[3], xw[2], xw[3]);
+    }
+    }
+  }
+  if (t == 0) {
+    partial[warp][g] = c[0];
+    partial[warp][g + 8] = c[2];
+  }
+  __syncthreads();
+  if (threadIdx.x < fp_qmv_tc_rows) {
+    float v = 0.0f;
+#pragma unroll
+    for (int w = 0; w < warps; ++w) {
+      v += partial[w][threadIdx.x];
+    }
+    out[row0 + threadIdx.x] = static_cast<T>(v * inv_scale);
+  }
+}
+
+// [mlxcel] Multi-row variant for 2 to 8 bf16 input rows (a speculative verify
+// block, a small decode batch). The m16n8k16 B operand has 8 columns, so row j
+// of x rides in column j and the weights are read once for all rows; the stock
+// kernel reads them once per row. A is bf16(e2m1 x e4m3), exact (at most six
+// significant bits), built with a byte-permute table, so x enters the mma as
+// bf16 with no conversion and no shared-memory stage. Lane (g, t) loads x row g
+// when g < rows_x.
+__device__ __forceinline__ void fp_qmv_tc_e2m1x8_to_bf16(
+    uint32_t q,
+    uint32_t r[4]) {
+  // bf16 bytes of the e2m1 magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6:
+  // high 0x00 3F 3F 3F 40 40 40 40, low 0x00 00 80 C0 00 40 80 C0.
+  const uint32_t hi0 = 0x3F3F3F00u, hi1 = 0x40404040u;
+  const uint32_t lo0 = 0xC0800000u, lo1 = 0xC0804000u;
+  uint32_t q7 = q & 0x77777777u;
+  uint32_t h_lo = __byte_perm(hi0, hi1, q7);
+  uint32_t l_lo = __byte_perm(lo0, lo1, q7);
+  uint32_t h_hi = __byte_perm(hi0, hi1, q7 >> 16);
+  uint32_t l_hi = __byte_perm(lo0, lo1, q7 >> 16);
+  // r[p] holds values 2p and 2p + 1, each with its sign bit.
+  r[0] = __byte_perm(l_lo, h_lo, 0x5140) | ((q << 12) & 0x00008000u) |
+      ((q << 24) & 0x80000000u);
+  r[1] = __byte_perm(l_lo, h_lo, 0x7362) | ((q << 4) & 0x00008000u) |
+      ((q << 16) & 0x80000000u);
+  r[2] = __byte_perm(l_hi, h_hi, 0x5140) | ((q >> 4) & 0x00008000u) |
+      ((q << 8) & 0x80000000u);
+  r[3] = __byte_perm(l_hi, h_hi, 0x7362) | ((q >> 12) & 0x00008000u) |
+      (q & 0x80000000u);
+}
+
+__device__ __forceinline__ uint32_t fp_qmv_tc_e4m3_to_bf16x2(uint32_t b) {
+  __half_raw h = __nv_cvt_fp8_to_halfraw(
+      static_cast<__nv_fp8_storage_t>(b & 0xFFu), __NV_E4M3);
+  __nv_bfloat16 v = __float2bfloat16(__half2float(__half(h)));
+  uint32_t u = *reinterpret_cast<uint16_t*>(&v);
+  return u | (u << 16);
+}
+
+__device__ __forceinline__ uint32_t fp_qmv_tc_bmul2(uint32_t a, uint32_t b) {
+  __nv_bfloat162 r = __hmul2(
+      *reinterpret_cast<const __nv_bfloat162*>(&a),
+      *reinterpret_cast<const __nv_bfloat162*>(&b));
+  return *reinterpret_cast<uint32_t*>(&r);
+}
+
+__device__ __forceinline__ void fp_qmv_tc_mma_bf16(
+    float c[4],
+    uint32_t a0,
+    uint32_t a1,
+    uint32_t a2,
+    uint32_t a3,
+    uint32_t b0,
+    uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// NG groups of eight columns: up to 8 * NG input rows share each dequantized
+// A fragment, so the weights are read and unpacked once for all of them.
+// Column j of group G is input row 8 * G + j; every column accumulates in the
+// same k order as `fp_qmv_tc_single`, which keeps each row bit-identical to
+// a single-row launch whatever NG is.
+template <int warps, int nv, int NG>
+__global__ __launch_bounds__(WARP_SIZE* warps) void fp_qmv_tc_multi(
+    const uint32_t* __restrict__ mat,
+    const uint8_t* __restrict__ scales,
+    const __nv_bfloat16* __restrict__ vec,
+    __nv_bfloat16* __restrict__ out,
+    int rows,
+    int cols,
+    int rows_x) {
+  __shared__ float partial[warps][fp_qmv_tc_rows][8 * NG];
+  const int lane = threadIdx.x % WARP_SIZE;
+  const int warp = threadIdx.x / WARP_SIZE;
+  const int g = lane / 4;
+  const int t = lane % 4;
+  const int row0 = blockIdx.x * fp_qmv_tc_rows;
+  const int packed_cols = cols / 8;
+  const int scale_cols = cols / 16;
+  const uint32_t* w_g = mat + size_t(row0 + g) * packed_cols;
+  const uint32_t* w_h = mat + size_t(row0 + g + 8) * packed_cols;
+  const uint8_t* s_g = scales + size_t(row0 + g) * scale_cols;
+  const uint8_t* s_h = scales + size_t(row0 + g + 8) * scale_cols;
+  bool has_x[NG];
+  const __nv_bfloat16* x_row[NG];
+#pragma unroll
+  for (int j = 0; j < NG; ++j) {
+    has_x[j] = 8 * j + g < rows_x;
+    x_row[j] = vec + size_t(has_x[j] ? 8 * j + g : 0) * cols;
+  }
+  float c[NG][4] = {};
+  const int iters = cols / (fp_qmv_tc_k_step * nv);
+  for (int it = warp; it < iters; it += warps) {
+    uint4 wa_v[nv], wb_v[nv];
+#pragma unroll
+    for (int v = 0; v < nv; ++v) {
+      const int k = (it * nv + v) * fp_qmv_tc_k_step + 32 * t;
+      wa_v[v] = fp_qmv_tc_load_stream(w_g + k / 8);
+      wb_v[v] = fp_qmv_tc_load_stream(w_h + k / 8);
+    }
+#pragma unroll
+    for (int v = 0; v < nv; ++v) {
+    const int k = (it * nv + v) * fp_qmv_tc_k_step + 32 * t;
+    const uint4& wa = wa_v[v];
+    const uint4& wb = wb_v[v];
+    uint32_t sa = *reinterpret_cast<const uint16_t*>(s_g + k / 16);
+    uint32_t sb = *reinterpret_cast<const uint16_t*>(s_h + k / 16);
+    const uint32_t* qa = reinterpret_cast<const uint32_t*>(&wa);
+    const uint32_t* qb = reinterpret_cast<const uint32_t*>(&wb);
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      uint32_t scale_a = fp_qmv_tc_e4m3_to_bf16x2(sa >> (8 * (w / 2)));
+      uint32_t scale_b = fp_qmv_tc_e4m3_to_bf16x2(sb >> (8 * (w / 2)));
+      uint32_t ra[4], rb[4];
+      fp_qmv_tc_e2m1x8_to_bf16(qa[w], ra);
+      fp_qmv_tc_e2m1x8_to_bf16(qb[w], rb);
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        ra[p] = fp_qmv_tc_bmul2(ra[p], scale_a);
+        rb[p] = fp_qmv_tc_bmul2(rb[p], scale_b);
+      }
+#pragma unroll
+      for (int j = 0; j < NG; ++j) {
+        uint4 xv = has_x[j]
+            ? __ldg(reinterpret_cast<const uint4*>(x_row[j] + k + 8 * w))
+            : make_uint4(0, 0, 0, 0);
+        const uint32_t* xw = reinterpret_cast<const uint32_t*>(&xv);
+        fp_qmv_tc_mma_bf16(c[j], ra[0], rb[0], ra[1], rb[1], xw[0], xw[1]);
+        fp_qmv_tc_mma_bf16(c[j], ra[2], rb[2], ra[3], rb[3], xw[2], xw[3]);
+      }
+    }
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < NG; ++j) {
+    partial[warp][g][8 * j + 2 * t] = c[j][0];
+    partial[warp][g][8 * j + 2 * t + 1] = c[j][1];
+    partial[warp][g + 8][8 * j + 2 * t] = c[j][2];
+    partial[warp][g + 8][8 * j + 2 * t + 1] = c[j][3];
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < fp_qmv_tc_rows * rows_x;
+       i += WARP_SIZE * warps) {
+    const int r = i % fp_qmv_tc_rows;
+    const int col = i / fp_qmv_tc_rows;
+    float v = 0.0f;
+#pragma unroll
+    for (int w = 0; w < warps; ++w) {
+      v += partial[w][r][col];
+    }
+    out[size_t(col) * rows + row0 + r] = __float2bfloat16(v);
+  }
+}
+
+} // namespace cu
+
+template <typename F>
+void dispatch_1_2_4(int n, F&& f) {
+  switch (n) {
+    case 1:
+      f(std::integral_constant<int, 1>{});
+      break;
+    case 2:
+      f(std::integral_constant<int, 2>{});
+      break;
+    case 4:
+      f(std::integral_constant<int, 4>{});
+      break;
+  }
+}
+
+// Packed words loaded per thread, limited by the alignment of the inputs.
+template <typename T>
+int fp_qmv_n_per_thread(
+    const uint32_t* mat,
+    const T* vec,
+    uint32_t K,
+    int bits) {
+  if (K % 32 == 0 && cu::is_aligned<4>(mat) &&
+      ((bits == 4 && cu::is_aligned<8>(vec)) || cu::is_aligned<4>(vec))) {
+    return 4;
+  }
+  if (cu::is_aligned<2>(mat) &&
+      ((bits == 4 && cu::is_aligned<4>(vec)) || cu::is_aligned<2>(vec))) {
+    return 2;
+  }
+  return 1;
+}
+
+// [mlxcel] Device-side tensor amax for the opt-in W4A4 NVFP4 prefill in the
+// quantized overlay: amax[0] = max |x| (as the global scale fp_quantize
+// expects), and unit[0] = 448 * 6, the global scale that makes a weight's own
+// e4m3 block scales absolute in compute_qqmm_pointers.
+namespace cu {
+
+__global__ void mlxcel_amax_init(float* amax, float* unit) {
+  amax[0] = 0.0f;
+  unit[0] = F8E4M3_MAX * F4E2M1_MAX;
+}
+
+template <typename T>
+__global__ void mlxcel_amax(const T* __restrict__ x, int64_t n, float* amax) {
+  float m = 0.0f;
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += int64_t(gridDim.x) * blockDim.x) {
+    m = fmaxf(m, fabsf(static_cast<float>(x[i])));
+  }
+  for (int o = WARP_SIZE / 2; o > 0; o /= 2) {
+    m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+  }
+  if (threadIdx.x % WARP_SIZE == 0) {
+    // Non-negative floats order like their bit patterns.
+    atomicMax(reinterpret_cast<unsigned int*>(amax), __float_as_uint(m));
+  }
+}
+
+} // namespace cu
+
+void mlxcel_nvfp4_tensor_amax(
+    const array& x,
+    array& amax,
+    array& unit,
+    cu::CommandEncoder& encoder) {
+  // The encoder clears its registered inputs and outputs at every node, so
+  // each launch registers its own; that orders the reduction after both the
+  // initialisation and the kernel that writes x.
+  encoder.set_output_array(amax);
+  encoder.set_output_array(unit);
+  encoder.add_kernel_node(
+      cu::mlxcel_amax_init,
+      dim3{1},
+      dim3{1},
+      gpu_ptr<float>(amax),
+      gpu_ptr<float>(unit));
+  encoder.set_input_array(x);
+  encoder.set_output_array(amax);
+  dispatch_float_types(x.dtype(), "mlxcel_amax", [&](auto type_tag) {
+    using T = cuda_type_t<MLX_GET_TYPE(type_tag)>;
+    if constexpr (!std::is_same_v<T, double>) {
+      int64_t n = x.size();
+      uint32_t blocks = uint32_t(std::min<int64_t>((n + 1023) / 1024, 1024));
+      encoder.add_kernel_node(
+          cu::mlxcel_amax<T>,
+          dim3{std::max<uint32_t>(blocks, 1)},
+          dim3{256},
+          gpu_ptr<T>(x),
+          n,
+          gpu_ptr<float>(amax));
+    }
+  });
+}
+
+// [mlxcel] Whether the tensor-core kernel takes this call; see the file header.
+bool fp_qmv_tc_enabled() {
+  static const bool enabled = [] {
+    const char* e = std::getenv("MLXCEL_FP_QMV_TC");
+    return !(e && e[0] == '0' && e[1] == '\0');
+  }();
+  return enabled;
+}
+
+// How a block splits K: the warp count and the steps each warp loads at once
+// (`nv`, see fp_qmv_tc_single), encoded as 10 * warps + nv. Measured on a B200
+// for Gemma 4 31B NVFP4: K = 21504 runs in 23.9 us at 8 warps x 3 against
+// 29.6 us at 16 x 1, and K = 5376 in 21.3 us at 4 x 2 against 22.1 us at 4 x 1.
+// A K that the wider load does not divide keeps the one-step layout.
+int fp_qmv_tc_config(uint32_t K) {
+  uint32_t steps = K / cu::fp_qmv_tc_k_step;
+  if (steps >= 128) {
+    if (steps % 3 == 0) {
+      return 83;
+    }
+    return steps % 2 == 0 ? 82 : 161;
+  }
+  if (steps >= 64) {
+    return 81;
+  }
+  return steps % 2 == 0 ? 42 : 41;
+}
+
+template <typename T, int warps, int nv>
+void fp_qmv_tc_launch(
+    const uint32_t* mat,
+    const uint8_t* scales,
+    const T* vec,
+    T* out,
+    uint32_t N,
+    uint32_t K,
+    cu::CommandEncoder& encoder) {
+  auto kernel = cu::fp_qmv_tc_single<T, warps, nv>;
+  uint32_t smem = cu::fp_qmv_tc_rows * (K / 16) + 2 * K;
+  // The attribute is per function and per device; it only needs to cover the
+  // largest K seen so far on this device.
+  static uint32_t smem_set[64] = {};
+  int dev = encoder.device().cuda_device();
+  if (dev < 0 || dev >= 64 || smem > smem_set[dev]) {
+    CHECK_CUDA_ERROR(cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    if (dev >= 0 && dev < 64) {
+      smem_set[dev] = smem;
+    }
+  }
+  encoder.add_kernel_node_ex(
+      kernel,
+      dim3{N / cu::fp_qmv_tc_rows},
+      dim3{uint32_t(WARP_SIZE * warps)},
+      dim3{},
+      smem,
+      mat,
+      scales,
+      vec,
+      out,
+      int(N),
+      int(K));
+}
+
+// [mlxcel] 2 to 32 bf16 rows against one 2D NVFP4 weight on compute capability
+// 10.x, weights read once (see fp_qmv_tc_multi). Returns false when the call
+// does not qualify, leaving it to the caller's other paths.
+template <int warps, int nv>
+void fp_qmv_tc_multi_launch(
+    int ng,
+    const uint32_t* mat,
+    const uint8_t* scales,
+    const __nv_bfloat16* vec,
+    __nv_bfloat16* out,
+    uint32_t N,
+    uint32_t K,
+    uint32_t rows_x,
+    cu::CommandEncoder& encoder) {
+  dim3 grid{N / cu::fp_qmv_tc_rows};
+  dim3 block{uint32_t(WARP_SIZE * warps)};
+  auto launch = [&](auto kernel) {
+    encoder.add_kernel_node(
+        kernel, grid, block, mat, scales, vec, out, int(N), int(K), int(rows_x));
+  };
+  if (ng == 1) {
+    launch(cu::fp_qmv_tc_multi<warps, nv, 1>);
+  } else if (ng == 2) {
+    launch(cu::fp_qmv_tc_multi<warps, nv, 2>);
+  } else {
+    launch(cu::fp_qmv_tc_multi<warps, nv, 4>);
+  }
+}
+
+bool fp_qmv_tc_rows(
+    const array& x,
+    const array& w,
+    const array& scales,
+    array& out,
+    int bits,
+    int group_size,
+    cu::CommandEncoder& encoder) {
+  const uint32_t K = x.shape(-1);
+  const uint32_t N = out.shape(-1);
+  if (K == 0 || N == 0) {
+    return false;
+  }
+  const uint32_t rows_x = x.size() / K;
+  if (rows_x < 2 || rows_x > 32 || bits != 4 || group_size != 16 ||
+      w.ndim() != 2 || K % cu::fp_qmv_tc_k_step != 0 ||
+      N % cu::fp_qmv_tc_rows != 0 || x.dtype() != bfloat16 ||
+      out.dtype() != bfloat16 || !x.flags().row_contiguous ||
+      !w.flags().row_contiguous || !scales.flags().row_contiguous ||
+      encoder.device().compute_capability_major() != 10 ||
+      !fp_qmv_tc_enabled()) {
+    return false;
+  }
+  out.set_data(cu::malloc_async(out.nbytes(), encoder));
+  encoder.set_input_array(w);
+  encoder.set_input_array(scales);
+  encoder.set_input_array(x);
+  encoder.set_output_array(out);
+  const int ng = rows_x <= 8 ? 1 : (rows_x <= 16 ? 2 : 4);
+  const uint32_t* mat_ptr = gpu_ptr<uint32_t>(w);
+  const uint8_t* s_ptr = gpu_ptr<uint8_t>(scales);
+  const __nv_bfloat16* vec_ptr = gpu_ptr<__nv_bfloat16>(x);
+  __nv_bfloat16* out_ptr = gpu_ptr<__nv_bfloat16>(out);
+  auto multi = [&](auto launch) {
+    launch(ng, mat_ptr, s_ptr, vec_ptr, out_ptr, N, K, rows_x, encoder);
+  };
+  switch (fp_qmv_tc_config(K)) {
+    case 83:
+      multi(fp_qmv_tc_multi_launch<8, 3>);
+      break;
+    case 82:
+      multi(fp_qmv_tc_multi_launch<8, 2>);
+      break;
+    case 161:
+      multi(fp_qmv_tc_multi_launch<16, 1>);
+      break;
+    case 81:
+      multi(fp_qmv_tc_multi_launch<8, 1>);
+      break;
+    case 42:
+      multi(fp_qmv_tc_multi_launch<4, 2>);
+      break;
+    default:
+      multi(fp_qmv_tc_multi_launch<4, 1>);
+      break;
+  }
+  return true;
+}
+
+void fp_qmv(
+    const array& x,
+    const array& w,
+    const array& scales_,
+    array& out,
+    int bits,
+    int group_size,
+    cu::CommandEncoder& encoder,
+    Stream s) {
+  uint32_t M = x.shape(-2);
+  uint32_t N = out.shape(-1);
+  uint32_t K = x.shape(-1);
+  uint32_t B = out.size() / (M * N);
+
+  // Make sure the last two dims of x and w, s, b are contiguous. This should
+  // be relaxed for x.
+  array vec = ensure_row_contiguous_matrix(x, encoder, s);
+  array mat = ensure_row_contiguous_matrix(w, encoder, s);
+  array scales = ensure_row_contiguous_matrix(scales_, encoder, s);
+
+  encoder.set_input_array(mat);
+  encoder.set_input_array(scales);
+  encoder.set_input_array(vec);
+  encoder.set_output_array(out);
+
+  // [mlxcel] Tensor-core path for one NVFP4 vector on compute capability 10.x.
+  // The shared-memory stage holds 3 * K bytes, which bounds K at 64K.
+  if (B == 1 && x.size() == K && bits == 4 && group_size == 16 &&
+      K % cu::fp_qmv_tc_k_step == 0 && K <= 65536 &&
+      N % cu::fp_qmv_tc_rows == 0 &&
+      (out.dtype() == bfloat16 || out.dtype() == float16) &&
+      encoder.device().compute_capability_major() == 10 &&
+      fp_qmv_tc_enabled()) {
+    dispatch_float_types(out.dtype(), "fp_qmv_tc", [&](auto type_tag) {
+      using T = cuda_type_t<MLX_GET_TYPE(type_tag)>;
+      if constexpr (
+          std::is_same_v<T, __nv_bfloat16> || std::is_same_v<T, __half>) {
+        const uint32_t* mat_ptr = gpu_ptr<uint32_t>(mat);
+        const uint8_t* s_ptr = gpu_ptr<uint8_t>(scales);
+        const T* vec_ptr = gpu_ptr<T>(vec);
+        T* out_ptr = gpu_ptr<T>(out);
+        auto single = [&](auto launch) {
+          launch(mat_ptr, s_ptr, vec_ptr, out_ptr, N, K, encoder);
+        };
+        switch (fp_qmv_tc_config(K)) {
+          case 83:
+            single(fp_qmv_tc_launch<T, 8, 3>);
+            break;
+          case 82:
+            single(fp_qmv_tc_launch<T, 8, 2>);
+            break;
+          case 161:
+            single(fp_qmv_tc_launch<T, 16, 1>);
+            break;
+          case 81:
+            single(fp_qmv_tc_launch<T, 8, 1>);
+            break;
+          case 42:
+            single(fp_qmv_tc_launch<T, 4, 2>);
+            break;
+          default:
+            single(fp_qmv_tc_launch<T, 4, 1>);
+            break;
+        }
+      }
+    });
+    return;
+  }
+
+  dispatch_float_types(out.dtype(), "qmv", [&](auto type_tag) {
+    using T = cuda_type_t<MLX_GET_TYPE(type_tag)>;
+    if constexpr (!std::is_same_v<T, double>) {
+      dim3 block_dims{WARP_SIZE, rows_per_block};
+      uint32_t blocks_y = (N + rows_per_block - 1) / rows_per_block;
+      const uint32_t* mat_ptr = gpu_ptr<uint32_t>(mat);
+      const T* vec_ptr = gpu_ptr<T>(vec);
+      int n = fp_qmv_n_per_thread(mat_ptr, vec_ptr, K, bits);
+      dispatch_1_2_4(n, [&](auto n) {
+        if (B == 1) {
+          auto kernel =
+              cu::fp_qmv_single<T, rows_per_block, n.value, 4, 32, true>;
+          if (bits == 8) {
+            kernel = cu::fp_qmv_single<T, rows_per_block, n.value, 8, 32, true>;
+          } else if (group_size == 16) {
+            kernel =
+                cu::fp_qmv_single<T, rows_per_block, n.value, 4, 16, false>;
+          }
+          encoder.add_kernel_node(
+              kernel,
+              {uint32_t(x.size() / K), blocks_y},
+              block_dims,
+              mat_ptr,
+              gpu_ptr<uint8_t>(scales),
+              vec_ptr,
+              gpu_ptr<T>(out),
+              N,
+              K);
+        } else {
+          auto kernel =
+              cu::fp_qmv_batched<T, rows_per_block, n.value, 4, 32, true>;
+          if (bits == 8) {
+            kernel =
+                cu::fp_qmv_batched<T, rows_per_block, n.value, 8, 32, true>;
+          } else if (group_size == 16) {
+            kernel =
+                cu::fp_qmv_batched<T, rows_per_block, n.value, 4, 16, false>;
+          }
+          encoder.add_kernel_node(
+              kernel,
+              {M, blocks_y, B},
+              block_dims,
+              mat_ptr,
+              gpu_ptr<uint8_t>(scales),
+              vec_ptr,
+              gpu_ptr<T>(out),
+              N,
+              K,
+              vec.ndim() - 2,
+              const_param(vec.shape()),
+              const_param(vec.strides()),
+              mat.ndim() - 2,
+              const_param(mat.shape()),
+              const_param(mat.strides()),
+              const_param(scales.strides()));
+        }
+      });
+    }
+  });
+}
+
+bool supports_fp_gather_qmv(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const std::optional<array>& biases,
+    const array& out,
+    bool transpose,
+    int bits,
+    int group_size,
+    QuantizationMode mode,
+    cu::Device& device) {
+  constexpr uint32_t max_grid_yz_dim = 65535;
+  if (mode == QuantizationMode::Affine || !transpose) {
+    return false;
+  }
+  if (out.shape(-2) != 1) {
+    return false;
+  }
+  if (!w.flags().row_contiguous || !scales.flags().row_contiguous) {
+    return false;
+  }
+  int k = x.shape(-1);
+  if (k < 512 || k % 32 != 0) {
+    return false;
+  }
+  uint32_t n = out.shape(-1);
+  if (n > rows_per_block * max_grid_yz_dim ||
+      out.size() / n > max_grid_yz_dim) {
+    return false;
+  }
+  return true;
+}
+
+void fp_gather_qmv(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const std::optional<array>& global_scale,
+    const array& lhs_indices,
+    const array& rhs_indices,
+    array& out,
+    int bits,
+    int group_size,
+    cu::CommandEncoder& encoder) {
+  uint32_t N = out.shape(-1);
+  uint32_t K = x.shape(-1);
+  uint32_t B = out.size() / N;
+
+  encoder.set_input_array(w);
+  encoder.set_input_array(scales);
+  if (global_scale) {
+    encoder.set_input_array(*global_scale);
+  }
+  encoder.set_input_array(x);
+  encoder.set_input_array(lhs_indices);
+  encoder.set_input_array(rhs_indices);
+  encoder.set_output_array(out);
+  dispatch_float_types(out.dtype(), "gather_qmv", [&](auto type_tag) {
+    using T = cuda_type_t<MLX_GET_TYPE(type_tag)>;
+    if constexpr (!std::is_same_v<T, double>) {
+      dim3 block_dims{WARP_SIZE, rows_per_block};
+      uint32_t blocks_y = (N + rows_per_block - 1) / rows_per_block;
+      const uint32_t* mat_ptr = gpu_ptr<uint32_t>(w);
+      const T* vec_ptr = gpu_ptr<T>(x);
+      int n = fp_qmv_n_per_thread(mat_ptr, vec_ptr, K, bits);
+      dispatch_1_2_4(n, [&](auto n) {
+        auto kernel =
+            cu::fp_gather_qmv<T, rows_per_block, n.value, 4, 32, true>;
+        if (bits == 8) {
+          kernel = cu::fp_gather_qmv<T, rows_per_block, n.value, 8, 32, true>;
+        } else if (group_size == 16) {
+          kernel = cu::fp_gather_qmv<T, rows_per_block, n.value, 4, 16, false>;
+        }
+        encoder.add_kernel_node(
+            kernel,
+            {1, blocks_y, B},
+            block_dims,
+            mat_ptr,
+            gpu_ptr<uint8_t>(scales),
+            global_scale ? gpu_ptr<float>(*global_scale) : nullptr,
+            vec_ptr,
+            gpu_ptr<T>(out),
+            gpu_ptr<uint32_t>(lhs_indices),
+            gpu_ptr<uint32_t>(rhs_indices),
+            N,
+            K);
+      });
+    }
+  });
+}
+
+// [mlxcel] Activation side of the opt-in W4A4 NVFP4 decode
+// (MLXCEL_NVFP4_W4A4_DECODE=1) in one launch: the tensor amax, the NVFP4
+// codes, the block scales written straight into cuBLASLt's tiled layout (with
+// the padding rows zeroed) and the GEMM's alpha and beta. It replaces five
+// kernels (amax init, amax, rowwise quantize, scale swizzle, alpha) and
+// reproduces the numerics of that sequence: the global encode scale
+// (448 * 6) / amax, e4m3 block scales from block_amax / 6, and the same fp4
+// conversion. Every block reduces the whole input for the amax (a few rows,
+// read from L2), so the blocks need no grid-wide synchronisation; each then
+// quantizes its share of the 16-value groups and zeroes its share of the
+// padding rows, which no group writes.
+namespace cu {
+
+constexpr int act_prep_threads = 256;
+
+template <typename T>
+__global__ __launch_bounds__(act_prep_threads) void mlxcel_nvfp4_act_prep(
+    const T* __restrict__ x,
+    int64_t n,
+    int rows,
+    int k_groups,
+    uint8_t* __restrict__ xq,
+    uint8_t* __restrict__ scales_tiled,
+    int pad_rows,
+    int tiled_cols,
+    float* __restrict__ alpha,
+    float* __restrict__ beta) {
+  __shared__ float red[act_prep_threads / WARP_SIZE];
+  float m = 0.0f;
+  for (int64_t i = threadIdx.x; i < n / 8; i += act_prep_threads) {
+    uint4 u = reinterpret_cast<const uint4*>(x)[i];
+    const T* v = reinterpret_cast<const T*>(&u);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      m = fmaxf(m, fabsf(static_cast<float>(v[j])));
+    }
+  }
+  for (int o = WARP_SIZE / 2; o > 0; o /= 2) {
+    m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+  }
+  if (threadIdx.x % WARP_SIZE == 0) {
+    red[threadIdx.x / WARP_SIZE] = m;
+  }
+  __syncthreads();
+  float amax = 0.0f;
+#pragma unroll
+  for (int w = 0; w < act_prep_threads / WARP_SIZE; ++w) {
+    amax = fmaxf(amax, red[w]);
+  }
+  // An all-zero input keeps a finite encode scale (its codes are zero either
+  // way); the unfused sequence would divide by zero here.
+  const float scale_enc =
+      amax > 0.0f ? (F8E4M3_MAX * F4E2M1_MAX) / amax : 1.0f;
+  const int64_t tid = int64_t(blockIdx.x) * act_prep_threads + threadIdx.x;
+  const int64_t nthreads = int64_t(gridDim.x) * act_prep_threads;
+  if (tid == 0) {
+    constexpr float inv_scale_sq =
+        1.0f / (F8E4M3_MAX * F4E2M1_MAX * F8E4M3_MAX * F4E2M1_MAX);
+    *alpha = amax * (F8E4M3_MAX * F4E2M1_MAX) * inv_scale_sq;
+    *beta = 0.0f;
+  }
+  // Tiled scale layout: 128-row x 4-column tiles, each stored as
+  // [row % 32][row / 32 % 4][col % 4], so the four columns of one tile row
+  // are one 32-bit word.
+  auto tiled_word = [&](int64_t row, int col4) {
+    return ((row / 128) * (tiled_cols / 4) + col4) * 128 + (row % 32) * 4 +
+        ((row / 32) % 4);
+  };
+  const int col_words = tiled_cols / 4;
+  const int64_t pad_words = int64_t(pad_rows - rows) * col_words;
+  for (int64_t i = tid; i < pad_words; i += nthreads) {
+    const int64_t row = rows + i / col_words;
+    reinterpret_cast<uint32_t*>(scales_tiled)[tiled_word(
+        row, static_cast<int>(i % col_words))] = 0u;
+  }
+  using Tx4 = Vector4_t<T>;
+  const int64_t groups = n / 16;
+  for (int64_t gi = tid; gi < groups; gi += nthreads) {
+    alignas(16) T v[16];
+    *reinterpret_cast<uint4*>(&v[0]) =
+        reinterpret_cast<const uint4*>(x + gi * 16)[0];
+    *reinterpret_cast<uint4*>(&v[8]) =
+        reinterpret_cast<const uint4*>(x + gi * 16)[1];
+    float bmax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      bmax = fmaxf(bmax, fabsf(static_cast<float>(v[j])));
+    }
+    float scale_dec_b = bmax / F4E2M1_MAX;
+    scale_dec_b *= scale_enc;
+    auto sc = cutlass::float_e4m3_t(scale_dec_b);
+    const float scale_enc_b = scale_enc / float(sc);
+    uint16_t q[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      q[j] = scale_cvt_Tx4_to_fp4x4<T, false>(
+          *reinterpret_cast<const Tx4*>(&v[4 * j]), scale_enc_b, 0u);
+    }
+    *reinterpret_cast<uint2*>(xq + gi * 8) =
+        *reinterpret_cast<const uint2*>(q);
+    const int64_t row = gi / k_groups;
+    const int col = static_cast<int>(gi % k_groups);
+    scales_tiled[tiled_word(row, col / 4) * 4 + (col % 4)] = sc.storage;
+  }
+}
+
+} // namespace cu
+
+void mlxcel_nvfp4_act_prep(
+    const array& x,
+    array& xq,
+    array& scales_tiled,
+    array& alpha,
+    array& beta,
+    int group_size,
+    cu::CommandEncoder& encoder) {
+  encoder.set_input_array(x);
+  encoder.set_output_array(xq);
+  encoder.set_output_array(scales_tiled);
+  encoder.set_output_array(alpha);
+  encoder.set_output_array(beta);
+  const int K = x.shape(-1);
+  const int rows = static_cast<int>(x.size() / K);
+  const int pad_rows = static_cast<int>(scales_tiled.shape(0));
+  const int tiled_cols = static_cast<int>(scales_tiled.shape(-1));
+  const int64_t groups = x.size() / group_size;
+  const int64_t pad_words = int64_t(pad_rows - rows) * (tiled_cols / 4);
+  const int64_t work = std::max<int64_t>(groups, pad_words / 8);
+  const uint32_t blocks = static_cast<uint32_t>(std::clamp<int64_t>(
+      (work + cu::act_prep_threads - 1) / cu::act_prep_threads, 1, 64));
+  dispatch_float_types(x.dtype(), "mlxcel_nvfp4_act_prep", [&](auto type_tag) {
+    using T = cuda_type_t<MLX_GET_TYPE(type_tag)>;
+    if constexpr (std::is_same_v<T, __nv_bfloat16> || std::is_same_v<T, __half>) {
+      encoder.add_kernel_node(
+          cu::mlxcel_nvfp4_act_prep<T>,
+          dim3{blocks},
+          dim3{cu::act_prep_threads},
+          gpu_ptr<T>(x),
+          static_cast<int64_t>(x.size()),
+          static_cast<int>(rows),
+          static_cast<int>(K / group_size),
+          gpu_ptr<uint8_t>(xq),
+          gpu_ptr<uint8_t>(scales_tiled),
+          static_cast<int>(pad_rows),
+          static_cast<int>(tiled_cols),
+          gpu_ptr<float>(alpha),
+          gpu_ptr<float>(beta));
+    }
+  });
+}
+
+// [mlxcel] W4A4 NVFP4 GEMM for a few activation rows (decode, verify blocks),
+// as CUTLASS's sm100 block-scaled kernel with one CTA per 128 x 64 output tile
+// (tcgen05 `kind::mxf4nvf4`, FP4 on both operands). The weight is operand A
+// (M = output features, K-major) and the quantized activations operand B
+// (N = rows, padded to the 64-wide tile by TMA's zero fill), so the output
+// tile is column-major [N, M], which is the row-major [rows, out] MLX expects.
+// Both scale operands are in the 128 x 4 tiled layout that
+// mlxcel_nvfp4_act_prep and pad_and_swizzle_scales write (the same layout
+// cuBLASLt reads). The kernel is added as a plain graph node, unlike
+// cuBLASLt's call, which CUDA graphs capture as a child graph on every step
+// (Step 12 of the Gemma 4 sm_100 report). On a B200 it takes 17.0 us for a
+// 21504 x 5376 projection, 25.5 us for 43008 x 5376 and 20.4 us for
+// 5376 x 21504, against 21.3, 36.5 and 23.9 us for the W4A16 GEMV.
+namespace cu {
+
+// TileN is the width of the activation side of the tile. A decode step has
+// one to a few rows, and a 64-wide tile spends most of each pipeline stage's
+// shared memory on zero-filled activation rows and their scales; an 8-wide
+// tile leaves room for 10 stages of weights instead of 7. CUTLASS v4.4.2 only
+// accepts 64 to 256, so the 8- and 16-wide tiles rely on the header overlays
+// in overlays/cuda/cutlass/include, which are only correct when the
+// activation rows fit in one tile (checked in mlxcel_nvfp4_w4a4_gemm). This
+// is FlashInfer's decode tactic for these shapes (CuTe DSL
+// Sm100BlockScaledPersistentDenseGemmKernel, mma tile 128 x 8, swap_ab).
+template <typename TD, bool TwoSm = false, int TileN = 64>
+struct W4A4Gemm {
+  using Elem = cutlass::nv_float4_t<cutlass::float_e2m1_t>;
+  using Tile = cute::Shape<cute::Int<TwoSm ? 256 : 128>, cute::Int<TileN>, cute::_256>;
+  using Cluster = cute::Shape<cute::Int<TwoSm ? 2 : 1>, cute::_1, cute::_1>;
+  using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
+      cutlass::arch::Sm100,
+      cutlass::arch::OpClassBlockScaledTensorOp,
+      Tile,
+      Cluster,
+      cutlass::epilogue::collective::EpilogueTileAuto,
+      float,
+      float,
+      void,
+      cutlass::layout::ColumnMajor,
+      8,
+      TD,
+      cutlass::layout::ColumnMajor,
+      8,
+      std::conditional_t<
+          TwoSm,
+          cutlass::epilogue::TmaWarpSpecialized2Sm,
+          cutlass::epilogue::TmaWarpSpecialized1Sm>>::CollectiveOp;
+  using Mainloop = typename cutlass::gemm::collective::CollectiveBuilder<
+      cutlass::arch::Sm100,
+      cutlass::arch::OpClassBlockScaledTensorOp,
+      Elem,
+      cutlass::layout::RowMajor,
+      32,
+      Elem,
+      cutlass::layout::ColumnMajor,
+      32,
+      float,
+      Tile,
+      Cluster,
+      cutlass::gemm::collective::StageCountAutoCarveout<
+          static_cast<int>(sizeof(typename Epilogue::SharedStorage))>,
+      std::conditional_t<
+          TwoSm,
+          cutlass::gemm::KernelTmaWarpSpecialized2SmNvf4Sm100,
+          cutlass::gemm::KernelTmaWarpSpecialized1SmNvf4Sm100>>::CollectiveOp;
+  using Kernel = cutlass::gemm::kernel::
+      GemmUniversal<cute::Shape<int, int, int, int>, Mainloop, Epilogue, void>;
+};
+
+// Packed strides for the (rows, cols, batch) operands, as CUTLASS's
+// make_cute_packed_stride sets them: a K-major or row-major operand takes
+// `cols` as its leading stride, a column-major output its row count.
+template <class IntT>
+cute::Stride<IntT, cute::Int<1>, int64_t>
+w4a4_packed(cute::Stride<IntT, cute::Int<1>, int64_t> s, int rows, int cols) {
+  cute::get<0>(s) = static_cast<IntT>(cols);
+  cute::get<2>(s) = int64_t(rows) * cols;
+  return s;
+}
+template <class IntT>
+cute::Stride<cute::Int<1>, IntT, int64_t>
+w4a4_packed(cute::Stride<cute::Int<1>, IntT, int64_t> s, int rows, int cols) {
+  cute::get<1>(s) = static_cast<IntT>(rows);
+  cute::get<2>(s) = int64_t(rows) * cols;
+  return s;
+}
+
+} // namespace cu
+
+// out[rows, M] = alpha * (xq[rows, K] . w[M, K]^T), both operands NVFP4 with
+// tiled e4m3 block scales; `alpha` is a device scalar. Returns false when the
+// GEMM cannot take the shape, leaving the caller to its other paths.
+bool mlxcel_nvfp4_w4a4_gemm(
+    const array& xq,
+    const array& scales_x_tiled,
+    const array& w,
+    const array& scales_w_tiled,
+    const array& alpha,
+    array& out,
+    int rows,
+    int M,
+    int K,
+    cu::CommandEncoder& encoder) {
+#if defined(CUTLASS_ARCH_MMA_SM100_SUPPORTED)
+  if (rows < 1 || rows > 64 || M % 128 != 0 || K % 256 != 0 ||
+      (out.dtype() != bfloat16 && out.dtype() != float16)) {
+    return false;
+  }
+  bool launched = false;
+  // A 256-row tile on a pair of SMs (CUTLASS's 2SM kernel) when the weight's
+  // row count allows it: each SM of the pair holds half of the activation
+  // tile, which leaves shared memory for more pipeline stages, and at decode
+  // the down projection streams its weight from 42 SMs. Measured on a B200,
+  // Gemma 4 31B: gate+up 26.2 to 22.7 us, down 19.1 to 17.6 us; the sums are
+  // unchanged. MLXCEL_NVFP4_W4A4_2SM=0 keeps the 1SM kernel.
+  static const bool two_sm = [] {
+    const char* e = std::getenv("MLXCEL_NVFP4_W4A4_2SM");
+    return !(e && e[0] == '0' && e[1] == '\0');
+  }();
+  // An 8- or 16-wide activation tile when the rows fit in it (W4A4Gemm).
+  // Measured on a B200, Gemma 4 31B decode: down 17.6 to 15.9 us, gate+up
+  // 22.7 to 23.2 us against the 2SM kernel, decode 124.0 to 125.5 tok/s, the
+  // sums unchanged (the K order is the same). MLXCEL_NVFP4_W4A4_NARROW=0
+  // keeps the 64-wide tiles.
+  static const bool narrow = [] {
+    const char* e = std::getenv("MLXCEL_NVFP4_W4A4_NARROW");
+    return !(e && e[0] == '0' && e[1] == '\0');
+  }();
+  // n_tag: 0 or 1 for the 64-wide 1-SM or 2-SM tile, 16 or 32 for the 8- or
+  // 16-wide 1-SM tile.
+  auto run = [&](auto tag, auto n_tag) {
+    using TD = decltype(tag);
+    constexpr int kTag = decltype(n_tag)::value;
+    constexpr bool kTwo = kTag == 1;
+    constexpr int kTileN = kTag >= 16 ? kTag / 2 : 64;
+    using Kernel = typename cu::W4A4Gemm<TD, kTwo, kTileN>::Kernel;
+    if (kTwo && M % 256 != 0) {
+      return;
+    }
+    if (kTileN < 64 && rows > kTileN) {
+      return;
+    }
+    using Main = typename Kernel::CollectiveMainloop;
+    using Sm = typename Main::Sm1xxBlkScaledConfig;
+    using EA = typename cutlass::float_e2m1_t;
+    using ES = typename cutlass::float_ue4m3_t;
+    auto sA = cu::w4a4_packed(typename Kernel::StrideA{}, M, K);
+    auto sB = cu::w4a4_packed(typename Kernel::StrideB{}, rows, K);
+    auto sD = cu::w4a4_packed(typename Kernel::StrideD{}, M, rows);
+    auto shape = cute::make_shape(M, rows, K, 1);
+    auto lSFA = Sm::tile_atom_to_shape_SFA(shape);
+    auto lSFB = Sm::tile_atom_to_shape_SFB(shape);
+    static const int sm_count =
+        cutlass::KernelHardwareInfo::query_device_multiprocessor_count(
+            encoder.device().cuda_device());
+    typename Kernel::Arguments args{
+        cutlass::gemm::GemmUniversalMode::kGemm,
+        {M, rows, K, 1},
+        {reinterpret_cast<const EA*>(gpu_ptr<uint8_t>(w)),
+         sA,
+         reinterpret_cast<const EA*>(gpu_ptr<uint8_t>(xq)),
+         sB,
+         reinterpret_cast<const ES*>(gpu_ptr<uint8_t>(scales_w_tiled)),
+         lSFA,
+         reinterpret_cast<const ES*>(gpu_ptr<uint8_t>(scales_x_tiled)),
+         lSFB},
+        {{}, nullptr, sD, reinterpret_cast<TD*>(gpu_ptr<uint8_t>(out)), sD}};
+    args.epilogue.thread.alpha_ptr = gpu_ptr<float>(alpha);
+    args.epilogue.thread.beta = 0.0f;
+    args.hw_info.device_id = encoder.device().cuda_device();
+    args.hw_info.sm_count = sm_count;
+    if (!Kernel::can_implement(args)) {
+      return;
+    }
+    auto params = Kernel::to_underlying_arguments(args, nullptr);
+    const dim3 grid = Kernel::get_grid_shape(params);
+    const dim3 block = Kernel::get_block_shape();
+    constexpr int smem = Kernel::SharedStorageSize;
+    auto kernel = cutlass::device_kernel<Kernel>;
+    static bool attr_set = [&] {
+      CHECK_CUDA_ERROR(cudaFuncSetAttribute(
+          kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+      return true;
+    }();
+    (void)attr_set;
+    encoder.add_kernel_node_ex(
+        kernel,
+        grid,
+        block,
+        dim3{kTwo ? 2u : 1u, 1, 1},
+        uint32_t(smem),
+        params);
+    launched = true;
+  };
+  encoder.set_input_array(xq);
+  encoder.set_input_array(scales_x_tiled);
+  encoder.set_input_array(w);
+  encoder.set_input_array(scales_w_tiled);
+  encoder.set_input_array(alpha);
+  encoder.set_output_array(out);
+  if (out.dtype() == bfloat16) {
+    if (narrow && rows <= 8) {
+      run(cutlass::bfloat16_t{}, std::integral_constant<int, 16>{});
+    } else if (narrow && rows <= 16) {
+      run(cutlass::bfloat16_t{}, std::integral_constant<int, 32>{});
+    }
+    if (two_sm && !launched) {
+      run(cutlass::bfloat16_t{}, std::integral_constant<int, 1>{});
+    }
+    if (!launched) {
+      run(cutlass::bfloat16_t{}, std::integral_constant<int, 0>{});
+    }
+  } else {
+    run(cutlass::half_t{}, std::integral_constant<int, 0>{});
+  }
+  return launched;
+#else
+  return false;
+#endif
+}
+
+// [mlxcel] Activation quantization for the opt-in W4A4 Gemma MLP
+// (MLXCEL_NVFP4_W4A4_MLP=1) with the checkpoint's static `input_scale`, as
+// vLLM and SGLang serve ModelOpt NVFP4: no amax pass, so each thread owns one
+// 16-value group and nothing reduces across the tensor. In GeGLU form the
+// value quantized is gelu_tanh(gate) * up rounded to T, which fuses the GeGLU
+// activation into the down projection's quantization. Block scales go
+// straight into the 128 x 4 tiled layout the block-scaled GEMM reads; the
+// padding rows of that layout are left unwritten, since a GEMM column only
+// reads its own row's scales and the problem's N stops at `rows`.
+namespace cu {
+
+constexpr int quant_static_threads = 128;
+// Four lanes share one 16-value group, four values each, so a decode row's
+// few hundred groups spread over enough warps to hide the load and tanh
+// latency; the group amax is combined with two shuffles.
+constexpr int quant_static_lanes = 4;
+
+template <typename T, bool kGeluMul>
+__global__ __launch_bounds__(quant_static_threads) void mlxcel_nvfp4_quant_static(
+    const T* __restrict__ a,
+    int64_t lda,
+    int64_t up_offset,
+    int64_t groups,
+    int k_groups,
+    const float* __restrict__ input_scale,
+    uint8_t* __restrict__ xq,
+    uint8_t* __restrict__ scales_tiled,
+    int tiled_cols) {
+  const int64_t t = int64_t(blockIdx.x) * quant_static_threads + threadIdx.x;
+  const int64_t gi = t / quant_static_lanes;
+  const int lane = static_cast<int>(t % quant_static_lanes);
+  // Whole groups per warp, so a group's lanes leave together.
+  if (gi >= groups) {
+    return;
+  }
+  const int64_t row = gi / k_groups;
+  const int col = static_cast<int>(gi % k_groups);
+  const T* src = a + row * lda + int64_t(col) * 16 + lane * 4;
+  alignas(8) T v[4];
+  *reinterpret_cast<uint2*>(v) = *reinterpret_cast<const uint2*>(src);
+  if constexpr (kGeluMul) {
+    alignas(8) T u[4];
+    *reinterpret_cast<uint2*>(u) = *reinterpret_cast<const uint2*>(src + up_offset);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float g = static_cast<float>(v[j]);
+      const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+      v[j] = static_cast<T>(0.5f * g * (1.0f + tanhf(inner)) * static_cast<float>(u[j]));
+    }
+  }
+  float bmax = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    bmax = fmaxf(bmax, fabsf(static_cast<float>(v[j])));
+  }
+  const unsigned mask = __activemask();
+  bmax = fmaxf(bmax, __shfl_xor_sync(mask, bmax, 1));
+  bmax = fmaxf(bmax, __shfl_xor_sync(mask, bmax, 2));
+  const float scale_enc = 1.0f / *input_scale;
+  const float scale_dec_b = fminf(bmax / F4E2M1_MAX * scale_enc, F8E4M3_MAX);
+  auto sc = cutlass::float_e4m3_t(scale_dec_b);
+  const float scf = float(sc);
+  const float scale_enc_b = scf > 0.0f ? scale_enc / scf : 0.0f;
+  using Tx4 = Vector4_t<T>;
+  const uint16_t q = scale_cvt_Tx4_to_fp4x4<T, false>(
+      *reinterpret_cast<const Tx4*>(v), scale_enc_b, 0u);
+  *reinterpret_cast<uint16_t*>(xq + gi * 8 + lane * 2) = q;
+  if (lane == 0) {
+    const int64_t word = ((row / 128) * (tiled_cols / 4) + col / 4) * 128 +
+        (row % 32) * 4 + ((row / 32) % 4);
+    scales_tiled[word * 4 + (col % 4)] = sc.storage;
+  }
+}
+
+} // namespace cu
+
+void mlxcel_nvfp4_quant_static(
+    const array& a,
+    bool gelu_mul,
+    const array& input_scale,
+    array& xq,
+    array& scales_tiled,
+    cu::CommandEncoder& encoder) {
+  encoder.set_input_array(a);
+  encoder.set_input_array(input_scale);
+  encoder.set_output_array(xq);
+  encoder.set_output_array(scales_tiled);
+  // In GeGLU form `a` is [rows, 2 * width] with gate in the first half of
+  // each row and up in the second.
+  int64_t lda = a.shape(-1);
+  int64_t width = gelu_mul ? lda / 2 : lda;
+  int64_t up_offset = width;
+  int k_groups = static_cast<int>(width / 16);
+  int64_t groups = (a.size() / lda) * k_groups;
+  int tiled_cols = static_cast<int>(scales_tiled.shape(-1));
+  const uint32_t blocks = static_cast<uint32_t>(
+      (groups * cu::quant_static_lanes + cu::quant_static_threads - 1) /
+      cu::quant_static_threads);
+  dispatch_float_types(a.dtype(), "mlxcel_nvfp4_quant_static", [&](auto type_tag) {
+    using T = cuda_type_t<MLX_GET_TYPE(type_tag)>;
+    if constexpr (std::is_same_v<T, __nv_bfloat16> || std::is_same_v<T, __half>) {
+      auto launch = [&](auto kernel) {
+        encoder.add_kernel_node(
+            kernel,
+            dim3{blocks},
+            dim3{cu::quant_static_threads},
+            gpu_ptr<T>(a),
+            lda,
+            up_offset,
+            groups,
+            k_groups,
+            gpu_ptr<float>(input_scale),
+            gpu_ptr<uint8_t>(xq),
+            gpu_ptr<uint8_t>(scales_tiled),
+            tiled_cols);
+      };
+      if (gelu_mul) {
+        launch(cu::mlxcel_nvfp4_quant_static<T, true>);
+      } else {
+        launch(cu::mlxcel_nvfp4_quant_static<T, false>);
+      }
+    }
+  });
+}
+
+} // namespace mlx::core

@@ -1268,6 +1268,7 @@ void sdpa_vector(
     array& o,
     bool do_causal,
     const std::optional<array>& sinks,
+    const std::optional<array>& mask,
     Stream s);
 
 namespace fast {
@@ -1293,9 +1294,11 @@ std::tuple<bool, std::string> has_fused_kernel(
   }
   window_size = clip_window(q, k, window_size);
   // The vector kernel supports a window only for one query.
+  // mlxcel: a masked query is not windowed there (the mask would need the
+  // same slice as the keys).
   bool vector_ok =
       supports_sdpa_vector(q, k, v, has_arr_mask, output_logsumexp) &&
-      (window_size <= 0 || q.shape(2) == 1);
+      (window_size <= 0 || (q.shape(2) == 1 && !has_arr_mask));
   if (!supports_sdpa_cudnn(q, k, v, has_arr_mask, do_causal, window_size, s) &&
       !vector_ok) {
     std::ostringstream msg;
@@ -1401,7 +1404,7 @@ void ScaledDotProductAttention::eval_gpu(
       k = slice_last_kv(k, window_size, s);
       v = slice_last_kv(v, window_size, s);
     }
-    sdpa_vector(q, k, v, scale_, out, do_causal_, sinks, s);
+    sdpa_vector(q, k, v, scale_, out, do_causal_, sinks, mask_arr, s);
   }
 }
 

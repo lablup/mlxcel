@@ -1,0 +1,436 @@
+run_id,date,step,level,variant,build,cuda_graphs,workload,metric,value,unit,notes
+s0-01,2026-12-02,0-baseline,model,upstream,release,off,pp512/tg128,prefill,2494.07,tok/s,first run; checkpoint on NFS
+s0-01,2026-12-02,0-baseline,model,upstream,release,off,pp512/tg128,decode,60.33,tok/s,first run; checkpoint on NFS; not reproduced on the local copy
+s0-02,2026-12-02,0-baseline,model,upstream,release,off,pp512/tg128,prefill,2899.59,tok/s,local copy
+s0-02,2026-12-02,0-baseline,model,upstream,release,off,pp512/tg128,decode,51.33,tok/s,local copy
+s0-03,2026-12-02,0-baseline,model,upstream,release,on,pp512/tg128,prefill,2990.09,tok/s,MLX_USE_CUDA_GRAPHS=1
+s0-03,2026-12-02,0-baseline,model,upstream,release,on,pp512/tg128,decode,63.67,tok/s,MLX_USE_CUDA_GRAPHS=1
+s0-04,2026-12-02,0-baseline,model,upstream,test-fast,off,pp512/tg128,prefill,2903.80,tok/s,
+s0-04,2026-12-02,0-baseline,model,upstream,test-fast,off,pp512/tg128,decode,51.67,tok/s,
+s0-05,2026-12-02,0-baseline,model,upstream,test-fast,on,pp512/tg128,prefill,2951.38,tok/s,
+s0-05,2026-12-02,0-baseline,model,upstream,test-fast,on,pp512/tg128,decode,58.96,tok/s,
+s1-01,2026-12-02,1-profile,model,upstream,release,off,tg64,gpu_busy,97.2,percent,nsys decode window
+s1-01,2026-12-02,1-profile,model,upstream,release,off,tg64,fp_qmv_single,7.777,ms/token,177 launches per token
+s1-01,2026-12-02,1-profile,model,upstream,release,off,tg64,gemv_single,3.701,ms/token,227 launches per token
+s1-01,2026-12-02,1-profile,model,upstream,release,off,tg64,rms_norm_small,2.441,ms/token,414 launches per token
+s1-01,2026-12-02,1-profile,model,upstream,release,off,tg64,kernel_sdpav_1pass,1.329,ms/token,49 launches per token
+s2-mb-ld,2026-12-02,2-nvfp4-gemv,microbench,load-only,nvcc sm_100a,n/a,21504x5376,kernel_time,10.78,us,memory floor for the access pattern
+s2-mb-ld,2026-12-02,2-nvfp4-gemv,microbench,load-only,nvcc sm_100a,n/a,5376x21504,kernel_time,10.79,us,memory floor for the access pattern
+s2-mb-up,2026-12-02,2-nvfp4-gemv,model,upstream fp_qmv_single,release,off,21504x5376+5376x21504,kernel_time,43.9,us,average over gate/up/down from nsys
+s2-mb-v1,2026-12-02,2-nvfp4-gemv,microbench,V1 R=4 U=2 W=4 (CUDA cores; f16 bit-trick; fp32 FMA),nvcc sm_100a,n/a,21504x5376,kernel_time,29.38,us,
+s2-mb-v1,2026-12-02,2-nvfp4-gemv,microbench,V1 R=2 U=4 W=4 (CUDA cores; f16 bit-trick; fp32 FMA),nvcc sm_100a,n/a,5376x21504,kernel_time,33.30,us,
+s2-mb-v2,2026-12-02,2-nvfp4-gemv,microbench,V2 R=2 U=2 W=4 (CUDA cores; integer-only dequant),nvcc sm_100a,n/a,21504x5376,kernel_time,32.58,us,no better than V1
+s2-mb-v2,2026-12-02,2-nvfp4-gemv,microbench,V2 R=2 U=2 W=4 (CUDA cores; integer-only dequant),nvcc sm_100a,n/a,5376x21504,kernel_time,35.28,us,no better than V1
+s2-mb-tc1,2026-12-02,2-nvfp4-gemv,microbench,TC1 one warp per 16 rows (bf16 mma; prmt LUT dequant),nvcc sm_100a,n/a,21504x5376,kernel_time,40.67,us,too few warps
+s2-mb-tc1,2026-12-02,2-nvfp4-gemv,microbench,TC1 one warp per 16 rows (bf16 mma; prmt LUT dequant),nvcc sm_100a,n/a,5376x21504,kernel_time,95.92,us,too few warps
+s2-mb-tc2,2026-12-02,2-nvfp4-gemv,microbench,TC2 split-K W=8 (bf16 mma; prmt LUT dequant),nvcc sm_100a,n/a,21504x5376,kernel_time,29.05,us,issue bound on PRMT/LOP3
+s2-mb-tc2,2026-12-02,2-nvfp4-gemv,microbench,TC2 split-K W=16 (bf16 mma; prmt LUT dequant),nvcc sm_100a,n/a,5376x21504,kernel_time,35.54,us,issue bound on PRMT/LOP3
+s2-mb-tc3,2026-12-02,2-nvfp4-gemv,microbench,TC3 TC2 + scales and x staged in smem,nvcc sm_100a,n/a,21504x5376,kernel_time,30.67,us,no gain
+s2-mb-tc3,2026-12-02,2-nvfp4-gemv,microbench,TC3 TC2 + scales and x staged in smem,nvcc sm_100a,n/a,5376x21504,kernel_time,36.91,us,no gain
+s2-mb-tc4,2026-12-02,2-nvfp4-gemv,microbench,TC4 f16 mma; hardware cvt.e2m1x2; scaled f16 x in smem; W=4,nvcc sm_100a,n/a,21504x5376,kernel_time,21.40,us,selected
+s2-mb-tc4,2026-12-02,2-nvfp4-gemv,microbench,TC4 f16 mma; hardware cvt.e2m1x2; scaled f16 x in smem; W=16,nvcc sm_100a,n/a,5376x21504,kernel_time,25.56,us,selected
+s2-mb-tc5,2026-12-02,2-nvfp4-gemv,microbench,TC5 TC4 with persistent blocks,nvcc sm_100a,n/a,21504x5376,kernel_time,22.14,us,no gain
+s2-mb-tc5,2026-12-02,2-nvfp4-gemv,microbench,TC5 TC4 with persistent blocks,nvcc sm_100a,n/a,5376x21504,kernel_time,26.67,us,no gain
+s2-mb-tc6,2026-12-02,2-nvfp4-gemv,microbench,TC6 TC4 with T row tiles per block,nvcc sm_100a,n/a,21504x5376,kernel_time,20.73,us,T=2 W=8; worse for down
+s2-mb-tc6,2026-12-02,2-nvfp4-gemv,microbench,TC6 TC4 with T row tiles per block,nvcc sm_100a,n/a,5376x21504,kernel_time,30.48,us,T=2 W=16
+s2-mb-tc7,2026-12-02,2-nvfp4-gemv,microbench,TC7 TC4 without prologue (x pre-converted),nvcc sm_100a,n/a,21504x5376,kernel_time,17.52,us,needs a 3.5 us prep kernel
+s2-mb-tc7,2026-12-02,2-nvfp4-gemv,microbench,TC7 TC4 without prologue (x pre-converted),nvcc sm_100a,n/a,5376x21504,kernel_time,24.28,us,needs a 7.1 us prep kernel
+s2-01,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),test-fast,off,pp512/tg128,decode,51.29,tok/s,
+s2-01,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),test-fast,off,pp512/tg128,prefill,2623.09,tok/s,
+s2-02,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),test-fast,on,pp512/tg128,decode,60.40,tok/s,
+s2-02,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),test-fast,on,pp512/tg128,prefill,2951.90,tok/s,
+s2-03,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,test-fast,off,pp512/tg128,decode,57.11,tok/s,
+s2-03,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,test-fast,off,pp512/tg128,prefill,2882.08,tok/s,
+s2-04,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,test-fast,on,pp512/tg128,decode,79.44,tok/s,
+s2-04,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,test-fast,on,pp512/tg128,prefill,2986.64,tok/s,
+s2-val-01,2026-12-02,2-nvfp4-gemv,microbench,stock arithmetic vs fp64,nvcc sm_100a,n/a,21504x5376,relative_error,1.64e-3,ratio,same for TC4
+s2-val-01,2026-12-02,2-nvfp4-gemv,microbench,stock arithmetic vs fp64,nvcc sm_100a,n/a,5376x21504,relative_error,1.66e-3,ratio,same for TC4
+s2-val-02,2026-12-02,2-nvfp4-gemv,model,TC4 vs stock greedy,test-fast,off,8 prompts x 200 tokens,identical_sequences,5,of 8,others first differ at tokens 76/117/150 on near-ties
+s2-r1,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),release,off,pp512/tg128,decode,51.73,tok/s,rep 1
+s2-r1,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),release,off,pp512/tg128,prefill,2904.27,tok/s,rep 1
+s2-r2,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),release,on,pp512/tg128,decode,63.15,tok/s,rep 1
+s2-r2,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),release,on,pp512/tg128,prefill,2966.64,tok/s,rep 1
+s2-r3,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,off,pp512/tg128,decode,61.70,tok/s,rep 1
+s2-r3,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,off,pp512/tg128,prefill,2897.82,tok/s,rep 1
+s2-r4,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,on,pp512/tg128,decode,79.36,tok/s,rep 1
+s2-r4,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,on,pp512/tg128,prefill,2983.17,tok/s,rep 1
+s2-r5,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),release,off,pp512/tg128,decode,51.29,tok/s,rep 2
+s2-r5,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),release,off,pp512/tg128,prefill,2907.63,tok/s,rep 2
+s2-r6,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),release,on,pp512/tg128,decode,63.31,tok/s,rep 2
+s2-r6,2026-12-02,2-nvfp4-gemv,model,upstream (MLXCEL_FP_QMV_TC=0),release,on,pp512/tg128,prefill,2975.31,tok/s,rep 2
+s2-r7,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,off,pp512/tg128,decode,57.24,tok/s,rep 2; graphs-off decode varies with host state
+s2-r7,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,off,pp512/tg128,prefill,2885.06,tok/s,rep 2
+s2-r8,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,on,pp512/tg128,decode,79.45,tok/s,rep 2
+s2-r8,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,on,pp512/tg128,prefill,2737.16,tok/s,rep 2
+s2-p1,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,off,tg64,fp_qmv_tc_single,4.528,ms/token,nsys; was 7.777 for fp_qmv_single
+s2-p1,2026-12-02,2-nvfp4-gemv,model,TC4 fp_qmv_tc_single,release,off,tg64,gpu_kernel_time,15.32,ms/token,nsys; was 18.60
+s3-v1,2026-12-02,3-cuda-graphs,model,graphs on vs off greedy (first pass),test-fast,on,8 prompts x 200 tokens,identical_sequences,8,of 8,TC on in both arms
+s3-v2,2026-12-02,3-cuda-graphs,model,graphs on vs off greedy (second pass),test-fast,on,8 prompts x 200 tokens,identical_sequences,8,of 8,a repeated pass diverges at token 38 of prompt 5 in both arms (prefix-cache prefill)
+s3-01,2026-12-02,3-cuda-graphs,model,graphs default-on for Gemma 4 on CC 10.x,test-fast,default,pp512/tg128,decode,80.33,tok/s,no MLX_USE_CUDA_GRAPHS set
+s3-01,2026-12-02,3-cuda-graphs,model,graphs default-on for Gemma 4 on CC 10.x,test-fast,default,pp512/tg128,prefill,2964.31,tok/s,no MLX_USE_CUDA_GRAPHS set
+s3-b1,2026-12-02,3-cuda-graphs,build,release incremental (CMakeLists + overlay change),release,n/a,cargo build --bin mlxcel-bench-decode,wall_time,1159,s,6.5 min on 8 cores (MLX C++/CUDA) then 12.5 min on 1 core (Rust fat LTO)
+s3-b2,2026-12-02,3-cuda-graphs,build,test-fast incremental (CMakeLists + overlay change),test-fast,n/a,cargo build --bin mlxcel-bench-decode,wall_time,579,s,7 min on 8 cores then 2.5 min on 1 core
+s3-b3,2026-12-02,3-cuda-graphs,build,test-fast incremental (Rust-only change),test-fast,n/a,cargo build --bin mlxcel-bench-decode,wall_time,108,s,
+s4-01,2026-12-02,4-sdpa-split,model,MLXCEL_SDPA_VECTOR_SPLIT_MIN_KL=0 (1-pass as upstream),test-fast,default,pp512/tg128,decode,79.48,tok/s,
+s4-02,2026-12-02,4-sdpa-split,model,2-pass for KV >= 256 on CC 10.x,test-fast,default,pp512/tg128,decode,82.95,tok/s,
+s4-v1,2026-12-02,4-sdpa-split,model,split from 16 keys vs off greedy,test-fast,default,8 prompts x 200 tokens,identical_sequences,4,of 8,others first differ at tokens 20/117/119/150 on near-ties (chosen logprob -0.625 to -1.0)
+s4-b1,2026-12-02,4-sdpa-split,build,test-fast incremental (one overlay .cu),test-fast,n/a,cargo build --bin mlxcel-bench-decode --bin mlxcel-server,wall_time,111,s,
+s5-mb1,2026-12-02,5-multirow-gemv,microbench,fp_qmv_tc_multi M=1..8 W=8,nvcc sm_100a,n/a,21504x5376,kernel_time,34.4,us,flat in M (34.4 at M=1 to 34.9 at M=8)
+s5-mb1,2026-12-02,5-multirow-gemv,microbench,fp_qmv_tc_multi M=1..8 W=16,nvcc sm_100a,n/a,5376x21504,kernel_time,41.1,us,flat in M (41.1 to 41.5)
+s5-mb2,2026-12-02,5-multirow-gemv,microbench,per-row stock-shaped kernel,nvcc sm_100a,n/a,21504x5376,kernel_time,431.9,us,M=2; reads the weights once per row
+s5-mb3,2026-12-02,5-multirow-gemv,microbench,fp_qmv_tc_single vs fp_qmv_tc_multi bit identity,nvcc sm_100a,n/a,both shapes,mismatching_outputs,0,count,4 rows; x with occasional 30x outliers
+s5-01,2026-12-02,5-multirow-gemv,model,MTP block 4 with stock multi-row (MLXCEL_FP_QMV_TC=0),test-fast,default,speculative_bench default prompt x 256,decode,53.1,tok/s,acceptance 59.3% mean accepted 1.78
+s5-02,2026-12-02,5-multirow-gemv,model,MTP block 4 with fp_qmv_tc_multi,test-fast,default,speculative_bench default prompt x 256,decode,78.8,tok/s,acceptance 61.3% mean accepted 1.84
+s5-03,2026-12-02,5-multirow-gemv,model,MTP block 2 with fp_qmv_tc_multi,test-fast,default,speculative_bench default prompt x 256,decode,75.3,tok/s,acceptance 83.3% mean accepted 0.83
+s5-04,2026-12-02,5-multirow-gemv,model,MTP block 3 with fp_qmv_tc_multi,test-fast,default,speculative_bench default prompt x 256,decode,79.6,tok/s,acceptance 67.6% mean accepted 1.35
+s5-05,2026-12-02,5-multirow-gemv,model,no drafter,test-fast,default,speculative_bench default prompt x 256,decode,89.1,tok/s,classic decode on the same prompt
+s5-p1,2026-12-02,5-multirow-gemv,model,MTP block 4 nsys (graphs off),test-fast,off,speculative_bench default prompt x 256,gpu_busy,68,percent,fp_qmv_tc_multi 38.5 us per call at M=4
+s5-v1,2026-12-02,5-multirow-gemv,model,current build sequential vs Step 2 sequential greedy,test-fast,default,8 prompts x 200 tokens,identical_sequences,8,of 8,
+s5-v2,2026-12-02,5-multirow-gemv,model,8 concurrent (batched) vs sequential greedy,test-fast,default,8 prompts x 200 tokens,identical_sequences,5,of 8,TC off arm: 7 of 8 (batched decode is not row-invariant in other ops)
+s5-mb4,2026-12-02,5-multirow-gemv,microbench,f16 hardware-unpack multi-row (per-row 2^e),nvcc sm_100a,n/a,21504x5376,kernel_time,31.52,us,M=4; bf16 multi 36.02; bit-identical to single-row; not integrated (M=8 slower and MTP is host bound)
+s5-mb4,2026-12-02,5-multirow-gemv,microbench,f16 hardware-unpack multi-row (per-row 2^e),nvcc sm_100a,n/a,5376x21504,kernel_time,38.78,us,M=4; bf16 multi 41.12
+s6-p1,2026-12-02,6-prefill-dequant-gemm,model,upstream qmm_sm80 prefill,test-fast,off,pp2048,qmm_sm80_kernel,1.724,ms/call,63% of prefill kernel time; about 275 TFLOPS
+s6-01,2026-12-02,6-prefill-dequant-gemm,model,MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS=0 (qmm_sm80),test-fast,default,pp512/tg32,prefill,2933.21,tok/s,
+s6-02,2026-12-02,6-prefill-dequant-gemm,model,dequant + cuBLASLt from 64 rows,test-fast,default,pp512/tg32,prefill,4535.94,tok/s,+55%
+s6-03,2026-12-02,6-prefill-dequant-gemm,model,MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS=0 (qmm_sm80),test-fast,default,pp2048/tg32,prefill,4429.72,tok/s,
+s6-04,2026-12-02,6-prefill-dequant-gemm,model,dequant + cuBLASLt from 64 rows,test-fast,default,pp2048/tg32,prefill,7660.94,tok/s,+73%
+s6-v1,2026-12-02,6-prefill-dequant-gemm,model,dequant GEMM from 2 rows vs qmm_sm80 greedy,test-fast,default,8 prompts x 200 tokens,identical_sequences,4,of 8,others first differ at tokens 117/150/154/167 on near-ties
+s7-a1,2026-12-02,7-w4a4-prefill,model,W4A4 first attempt (4-byte scalars in the small pool),test-fast,default,pp512/tg16,prefill,364.02,tok/s,amax kernel 7.5 ms per call on managed memory; synchronous copies
+s7-a2,2026-12-02,7-w4a4-prefill,model,W4A4 with 16-byte scalars but unordered amax launches,test-fast,default,8 prompts greedy,coherent_outputs,0,of 8,amax raced its initialisation; output collapsed
+s7-p1,2026-12-02,7-w4a4-prefill,microbench,nvfp4_w4a4_probe W4A16 paths (rows 1/4/64/256),test-fast,n/a,21504x5376 and 5376x21504,relative_error,1.66e-3,ratio,matrix-vector single and multi-row and dequant+cuBLASLt all at bf16 rounding
+s7-p2,2026-12-02,7-w4a4-prefill,microbench,nvfp4_w4a4_probe W4A4 gaussian x,test-fast,n/a,rows 64 to 512,relative_error,9.5e-2,ratio,inherent FP4 activation error on gaussian input
+s7-p3,2026-12-02,7-w4a4-prefill,microbench,nvfp4_w4a4_probe W4A4 with 100x outlier channels,test-fast,n/a,rows 64 and 256,relative_error,6.9e-2,ratio,5.2e-2 to 6.9e-2
+s7-01,2026-12-02,7-w4a4-prefill,model,W4A4 prefill (MLXCEL_NVFP4_W4A4_PREFILL=1),test-fast,default,pp512/tg16,prefill,10069.33,tok/s,W4A16 dequant path 4552
+s7-02,2026-12-02,7-w4a4-prefill,model,W4A4 prefill (MLXCEL_NVFP4_W4A4_PREFILL=1),test-fast,default,pp2048/tg16,prefill,11252.69,tok/s,W4A16 dequant path 7662
+s7-v1,2026-12-02,7-w4a4-prefill,model,W4A4 vs W4A16 prefill greedy (forced from 2 rows),test-fast,default,8 prompts x 200 tokens,identical_sequences,2,of 8,others first differ at tokens 5 to 25; all 8 outputs coherent
+f-01,2026-12-02,summary,model,shipped default (all branch switches off; graphs off),release,off,pp512/tg128,prefill,2919.97,tok/s,MLX_USE_CUDA_GRAPHS=0 MLXCEL_FP_QMV_TC=0 MLXCEL_SDPA_VECTOR_SPLIT_MIN_KL=0 MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS=0
+f-01,2026-12-02,summary,model,shipped default (all branch switches off; graphs off),release,off,pp512/tg128,decode,51.69,tok/s,
+f-02,2026-12-02,summary,model,branch default,release,default,pp512/tg128,prefill,4491.08,tok/s,
+f-02,2026-12-02,summary,model,branch default,release,default,pp512/tg128,decode,83.12,tok/s,
+f-03,2026-12-02,summary,model,branch + MLXCEL_NVFP4_W4A4_PREFILL=1,release,default,pp512/tg128,prefill,10303.67,tok/s,
+f-03,2026-12-02,summary,model,branch + MLXCEL_NVFP4_W4A4_PREFILL=1,release,default,pp512/tg128,decode,83.30,tok/s,
+f-04,2026-12-02,summary,model,shipped default (all branch switches off; graphs off),release,off,pp2048/tg128,prefill,4334.60,tok/s,
+f-04,2026-12-02,summary,model,shipped default (all branch switches off; graphs off),release,off,pp2048/tg128,decode,45.27,tok/s,
+f-05,2026-12-02,summary,model,branch default,release,default,pp2048/tg128,prefill,7655.18,tok/s,
+f-05,2026-12-02,summary,model,branch default,release,default,pp2048/tg128,decode,79.64,tok/s,
+f-06,2026-12-02,summary,model,branch + MLXCEL_NVFP4_W4A4_PREFILL=1,release,default,pp2048/tg128,prefill,11223.38,tok/s,
+f-06,2026-12-02,summary,model,branch + MLXCEL_NVFP4_W4A4_PREFILL=1,release,default,pp2048/tg128,decode,73.95,tok/s,single run; decode path is the same as f-05
+t-01,2026-12-02,trace-check,model,mlxcel logit_trace gemma-4-e4b-it-4bit,test-fast,default,docs/architecture.md 64x4,mean_nll,5.921,nats,top-1 36%
+t-02,2026-12-02,trace-check,model,mlx-lm reference gemma-4-e4b-it-4bit (mlx[cuda13] 0.32.5),n/a,n/a,docs/architecture.md 64x4,mean_nll,5.936,nats,top-1 36%
+t-03,2026-12-02,trace-check,model,mlxcel logit_trace gemma-4-31b-it-nvfp4,test-fast,default,counting text 64x2,mean_nll,0.151,nats,top-1 95%
+t-04,2026-12-02,trace-check,model,mlxcel logit_trace gemma-4-31b-it-nvfp4,test-fast,default,README prose 64x2,mean_nll,2.997,nats,top-1 75% (e4b 1.698 and 79%)
+b-vllm-c1,2026-12-02,baseline-engines,server,vLLM 0.34.0 (modelopt; FP8 KV; TRTLLM attention; CUDA graphs),n/a,engine default,random 512 in 128 out concurrency 1,output_throughput,119.68,tok/s,vllm bench serve client; completed 16
+b-vllm-c1,2026-12-02,baseline-engines,server,vLLM 0.34.0 (modelopt; FP8 KV; TRTLLM attention; CUDA graphs),n/a,engine default,random 512 in 128 out concurrency 1,mean_ttft,30.75,ms,vllm bench serve client; completed 16
+b-vllm-c1,2026-12-02,baseline-engines,server,vLLM 0.34.0 (modelopt; FP8 KV; TRTLLM attention; CUDA graphs),n/a,engine default,random 512 in 128 out concurrency 1,mean_tpot,8.18,ms,vllm bench serve client; completed 16
+b-vllm-c8,2026-12-02,baseline-engines,server,vLLM 0.34.0 (modelopt; FP8 KV; TRTLLM attention; CUDA graphs),n/a,engine default,random 512 in 128 out concurrency 8,output_throughput,827.37,tok/s,vllm bench serve client; completed 32
+b-vllm-c8,2026-12-02,baseline-engines,server,vLLM 0.34.0 (modelopt; FP8 KV; TRTLLM attention; CUDA graphs),n/a,engine default,random 512 in 128 out concurrency 8,mean_ttft,159.30,ms,vllm bench serve client; completed 32
+b-vllm-c8,2026-12-02,baseline-engines,server,vLLM 0.34.0 (modelopt; FP8 KV; TRTLLM attention; CUDA graphs),n/a,engine default,random 512 in 128 out concurrency 8,mean_tpot,8.48,ms,vllm bench serve client; completed 32
+b-vllm-c32,2026-12-02,baseline-engines,server,vLLM 0.34.0 (modelopt; FP8 KV; TRTLLM attention; CUDA graphs),n/a,engine default,random 512 in 128 out concurrency 32,output_throughput,2531.65,tok/s,vllm bench serve client; completed 128
+b-vllm-c32,2026-12-02,baseline-engines,server,vLLM 0.34.0 (modelopt; FP8 KV; TRTLLM attention; CUDA graphs),n/a,engine default,random 512 in 128 out concurrency 32,mean_ttft,289.74,ms,vllm bench serve client; completed 128
+b-vllm-c32,2026-12-02,baseline-engines,server,vLLM 0.34.0 (modelopt; FP8 KV; TRTLLM attention; CUDA graphs),n/a,engine default,random 512 in 128 out concurrency 32,mean_tpot,10.43,ms,vllm bench serve client; completed 128
+b-sglang-c1,2026-12-02,baseline-engines,server,SGLang 1.0.0 (modelopt_fp4; trtllm_mha; decode CUDA graphs),n/a,engine default,random 512 in 128 out concurrency 1,output_throughput,135.55,tok/s,vllm bench serve client; completed 16
+b-sglang-c1,2026-12-02,baseline-engines,server,SGLang 1.0.0 (modelopt_fp4; trtllm_mha; decode CUDA graphs),n/a,engine default,random 512 in 128 out concurrency 1,mean_ttft,67.73,ms,vllm bench serve client; completed 16
+b-sglang-c1,2026-12-02,baseline-engines,server,SGLang 1.0.0 (modelopt_fp4; trtllm_mha; decode CUDA graphs),n/a,engine default,random 512 in 128 out concurrency 1,mean_tpot,6.90,ms,vllm bench serve client; completed 16
+b-sglang-c8,2026-12-02,baseline-engines,server,SGLang 1.0.0 (modelopt_fp4; trtllm_mha; decode CUDA graphs),n/a,engine default,random 512 in 128 out concurrency 8,output_throughput,921.77,tok/s,vllm bench serve client; completed 32
+b-sglang-c8,2026-12-02,baseline-engines,server,SGLang 1.0.0 (modelopt_fp4; trtllm_mha; decode CUDA graphs),n/a,engine default,random 512 in 128 out concurrency 8,mean_ttft,152.29,ms,vllm bench serve client; completed 32
+b-sglang-c8,2026-12-02,baseline-engines,server,SGLang 1.0.0 (modelopt_fp4; trtllm_mha; decode CUDA graphs),n/a,engine default,random 512 in 128 out concurrency 8,mean_tpot,7.54,ms,vllm bench serve client; completed 32
+b-sglang-c32,2026-12-02,baseline-engines,server,SGLang 1.0.0 (modelopt_fp4; trtllm_mha; decode CUDA graphs),n/a,engine default,random 512 in 128 out concurrency 32,output_throughput,2390.05,tok/s,vllm bench serve client; completed 128
+b-sglang-c32,2026-12-02,baseline-engines,server,SGLang 1.0.0 (modelopt_fp4; trtllm_mha; decode CUDA graphs),n/a,engine default,random 512 in 128 out concurrency 32,mean_ttft,508.59,ms,vllm bench serve client; completed 128
+b-sglang-c32,2026-12-02,baseline-engines,server,SGLang 1.0.0 (modelopt_fp4; trtllm_mha; decode CUDA graphs),n/a,engine default,random 512 in 128 out concurrency 32,mean_tpot,9.48,ms,vllm bench serve client; completed 128
+b-mlxcel-c1,2026-12-02,baseline-engines,server,mlxcel-server --parallel 4 (auto) default ctx,n/a,engine default,random 512 in 128 out concurrency 1,output_throughput,34.72,tok/s,vllm bench serve client; completed 16
+b-mlxcel-c1,2026-12-02,baseline-engines,server,mlxcel-server --parallel 4 (auto) default ctx,n/a,engine default,random 512 in 128 out concurrency 1,mean_ttft,631.33,ms,vllm bench serve client; completed 16
+b-mlxcel-c1,2026-12-02,baseline-engines,server,mlxcel-server --parallel 4 (auto) default ctx,n/a,engine default,random 512 in 128 out concurrency 1,mean_tpot,24.02,ms,vllm bench serve client; completed 16
+b-mlxcel-c8,2026-12-02,baseline-engines,server,mlxcel-server --parallel 4 (auto) default ctx,n/a,engine default,random 512 in 128 out concurrency 8,output_throughput,93.12,tok/s,vllm bench serve client; completed 32
+b-mlxcel-c8,2026-12-02,baseline-engines,server,mlxcel-server --parallel 4 (auto) default ctx,n/a,engine default,random 512 in 128 out concurrency 8,mean_ttft,5243.54,ms,vllm bench serve client; completed 32
+b-mlxcel-c8,2026-12-02,baseline-engines,server,mlxcel-server --parallel 4 (auto) default ctx,n/a,engine default,random 512 in 128 out concurrency 8,mean_tpot,39.85,ms,vllm bench serve client; completed 32
+b-mlxcel-c32,2026-12-02,baseline-engines,server,mlxcel-server --parallel 4 (auto) default ctx,n/a,engine default,random 512 in 128 out concurrency 32,output_throughput,91.43,tok/s,vllm bench serve client; completed 128
+b-mlxcel-c32,2026-12-02,baseline-engines,server,mlxcel-server --parallel 4 (auto) default ctx,n/a,engine default,random 512 in 128 out concurrency 32,mean_ttft,34749.14,ms,vllm bench serve client; completed 128
+b-mlxcel-c32,2026-12-02,baseline-engines,server,mlxcel-server --parallel 4 (auto) default ctx,n/a,engine default,random 512 in 128 out concurrency 32,mean_tpot,40.65,ms,vllm bench serve client; completed 128
+b-mlxcel_np32-c1,2026-12-02,baseline-engines,server,mlxcel-server --parallel 32 --ctx-size 65536,n/a,engine default,random 512 in 128 out concurrency 1,output_throughput,42.07,tok/s,vllm bench serve client; completed 16
+b-mlxcel_np32-c1,2026-12-02,baseline-engines,server,mlxcel-server --parallel 32 --ctx-size 65536,n/a,engine default,random 512 in 128 out concurrency 1,mean_ttft,171.66,ms,vllm bench serve client; completed 16
+b-mlxcel_np32-c1,2026-12-02,baseline-engines,server,mlxcel-server --parallel 32 --ctx-size 65536,n/a,engine default,random 512 in 128 out concurrency 1,mean_tpot,22.54,ms,vllm bench serve client; completed 16
+b-mlxcel_np32-c8,2026-12-02,baseline-engines,server,mlxcel-server --parallel 32 --ctx-size 65536,n/a,engine default,random 512 in 128 out concurrency 8,output_throughput,99.51,tok/s,vllm bench serve client; completed 32
+b-mlxcel_np32-c8,2026-12-02,baseline-engines,server,mlxcel-server --parallel 32 --ctx-size 65536,n/a,engine default,random 512 in 128 out concurrency 8,mean_ttft,774.79,ms,vllm bench serve client; completed 32
+b-mlxcel_np32-c8,2026-12-02,baseline-engines,server,mlxcel-server --parallel 32 --ctx-size 65536,n/a,engine default,random 512 in 128 out concurrency 8,mean_tpot,74.89,ms,vllm bench serve client; completed 32
+b-mlxcel_np32-c32,2026-12-02,baseline-engines,server,mlxcel-server --parallel 32 --ctx-size 65536,n/a,engine default,random 512 in 128 out concurrency 32,output_throughput,153.02,tok/s,vllm bench serve client; completed 128
+b-mlxcel_np32-c32,2026-12-02,baseline-engines,server,mlxcel-server --parallel 32 --ctx-size 65536,n/a,engine default,random 512 in 128 out concurrency 32,mean_ttft,2801.23,ms,vllm bench serve client; completed 128
+b-mlxcel_np32-c32,2026-12-02,baseline-engines,server,mlxcel-server --parallel 32 --ctx-size 65536,n/a,engine default,random 512 in 128 out concurrency 32,mean_tpot,187.55,ms,vllm bench serve client; completed 128
+s8-c1,2026-12-02,8-multirow-32,server,mlxcel-server --parallel 32 --ctx-size 65536 with 32-row tensor-core GEMV,test-fast,default,random 512 in 128 out concurrency 1,output_throughput,41.14,tok/s,vllm bench serve client
+s8-c1,2026-12-02,8-multirow-32,server,mlxcel-server --parallel 32 --ctx-size 65536 with 32-row tensor-core GEMV,test-fast,default,random 512 in 128 out concurrency 1,mean_ttft,171.88,ms,vllm bench serve client
+s8-c1,2026-12-02,8-multirow-32,server,mlxcel-server --parallel 32 --ctx-size 65536 with 32-row tensor-core GEMV,test-fast,default,random 512 in 128 out concurrency 1,mean_tpot,23.10,ms,vllm bench serve client
+s8-c8,2026-12-02,8-multirow-32,server,mlxcel-server --parallel 32 --ctx-size 65536 with 32-row tensor-core GEMV,test-fast,default,random 512 in 128 out concurrency 8,output_throughput,142.89,tok/s,vllm bench serve client
+s8-c8,2026-12-02,8-multirow-32,server,mlxcel-server --parallel 32 --ctx-size 65536 with 32-row tensor-core GEMV,test-fast,default,random 512 in 128 out concurrency 8,mean_ttft,775.16,ms,vllm bench serve client
+s8-c8,2026-12-02,8-multirow-32,server,mlxcel-server --parallel 32 --ctx-size 65536 with 32-row tensor-core GEMV,test-fast,default,random 512 in 128 out concurrency 8,mean_tpot,50.27,ms,vllm bench serve client
+s8-c32,2026-12-02,8-multirow-32,server,mlxcel-server --parallel 32 --ctx-size 65536 with 32-row tensor-core GEMV,test-fast,default,random 512 in 128 out concurrency 32,output_throughput,191.88,tok/s,vllm bench serve client
+s8-c32,2026-12-02,8-multirow-32,server,mlxcel-server --parallel 32 --ctx-size 65536 with 32-row tensor-core GEMV,test-fast,default,random 512 in 128 out concurrency 32,mean_ttft,2782.31,ms,vllm bench serve client
+s8-c32,2026-12-02,8-multirow-32,server,mlxcel-server --parallel 32 --ctx-size 65536 with 32-row tensor-core GEMV,test-fast,default,random 512 in 128 out concurrency 32,mean_tpot,144.02,ms,vllm bench serve client
+s8-p1,2026-12-02,8-multirow-32,model,server batched decode profile (8 concurrent) before this step,test-fast,on,nsys 25 s window,gpu_busy,25.1,percent,qmm_sm80 212.6 us x 22332 = 55% of kernel time; cudaFree 3.45 s in 43169 calls; cudaGraphExecUpdate 2.93 s
+s8-v1,2026-12-02,8-multirow-32,microbench,nvfp4_w4a4_probe rows 1 to 32,test-fast,n/a,21504x5376 and 5376x21504,relative_error,1.66e-3,ratio,last row bit-identical to a single-row launch for every row count 1..32
+s9-01,2026-12-02,9-step-cache-clear,server,MLXCEL_STEP_CACHE_CLEAR=always (previous behaviour),test-fast,default,random 512 in 128 out concurrency 8,mean_tpot,48.64,ms,147.7 tok/s
+s9-02,2026-12-02,9-step-cache-clear,server,MLXCEL_STEP_CACHE_CLEAR=pressure (new CUDA default),test-fast,default,random 512 in 128 out concurrency 8,mean_tpot,42.58,ms,168.4 tok/s
+s9-03,2026-12-02,9-step-cache-clear,server,pressure,test-fast,default,random 512 in 128 out concurrency 1,mean_tpot,17.89,ms,was 23.10
+s9-04,2026-12-02,9-step-cache-clear,server,always,test-fast,default,random 512 in 128 out concurrency 32,mean_tpot,153.23,ms,184.4 tok/s; GPU 172 GB in use
+s9-05,2026-12-02,9-step-cache-clear,server,pressure,test-fast,default,random 512 in 128 out concurrency 32,mean_tpot,190.54,ms,154.6 tok/s; GPU 175 GB in use (allocator cache at its limit)
+s9-06,2026-12-02,9-step-cache-clear,server,pressure + --kv-cache-budget 30GB,test-fast,default,random 512 in 128 out concurrency 32,mean_tpot,189.63,ms,GPU still 175 GB: the KV pool is not what fills memory
+s9-07,2026-12-02,9-step-cache-clear,server,pressure + MLXCEL_CACHE_LIMIT=16GB,test-fast,default,random 512 in 128 out concurrency 32,mean_tpot,138.81,ms,202.2 tok/s; GPU 129 GB
+s9-08,2026-12-02,9-step-cache-clear,server,pressure + MLXCEL_CACHE_LIMIT=48GB,test-fast,default,random 512 in 128 out concurrency 32,mean_tpot,138.68,ms,203.7 tok/s; GPU 145 GB
+s9-p1,2026-12-02,9-step-cache-clear,server,profile at concurrency 8 after the policy (graph-level trace),test-fast,on,nsys,graph_gpu_time,16.6,percent,cudaFree 99701 calls 4.9 s; cudaMallocManaged 99407; cudaGraphAddKernelNode 1.04M
+r-01,2026-12-02,regression-3334,model,parent of #3334 (b6757354) stock,test-fast,on,pp512/tg128,decode,63.16,tok/s,two runs 63.16 and 63.14
+r-02,2026-12-02,regression-3334,model,#3334 (5e167c2a) stock,test-fast,on,pp512/tg128,decode,49.94,tok/s,two runs 49.94 and 51.02
+r-03,2026-12-02,regression-3334,model,main + MLXCEL_PAGED_SLIDING=0 stock,test-fast,on,pp512/tg128,decode,63.30,tok/s,fixed upstream in #3676 (issue #3675)
+r-04,2026-12-02,regression-3334,model,this branch rebased on the fix,test-fast,default,pp512/tg128,decode,83.25,tok/s,83.15 on a second run
+s10-01,2026-12-02,10-dense-attn-quant,model,attention bf16 (checkpoint),test-fast,default,pp512/tg128,decode,84.16,tok/s,prefill 4443.76; 32.64 GB resident
+s10-02,2026-12-02,10-dense-attn-quant,model,MLXCEL_DENSE_ATTN_QUANT=mxfp8,test-fast,default,pp512/tg128,decode,87.82,tok/s,prefill 3657.95; 24.42 GB resident
+s10-03,2026-12-02,10-dense-attn-quant,model,MLXCEL_DENSE_ATTN_QUANT=nvfp4,test-fast,default,pp512/tg128,decode,90.57,tok/s,prefill 3768.06; 20.45 GB resident
+s10-q1,2026-12-02,10-dense-attn-quant,model,trace mxfp8 vs bf16 attention,test-fast,n/a,README 64x8 chunks,decided_disagreement,0.678,percent,2 of 295 at gap >= 2; none above gap 3.125
+s10-q2,2026-12-02,10-dense-attn-quant,model,trace nvfp4 vs bf16 attention,test-fast,n/a,README 64x8 chunks,decided_disagreement,14.915,percent,44 of 295; disagreements reach gap > 10
+s11-01,2026-12-02,11-gemv-anatomy,microbench,TC4 gate/up 21504x5376 as shipped,nvcc -O3 sm_100a,n/a,per launch,gemv,22.07,us,2.95 TB/s
+s11-02,2026-12-02,11-gemv-anatomy,microbench,read-only 65 MB (same bytes),nvcc -O3 sm_100a,n/a,per launch,read,11.62,us,5.25 TB/s; 1.4 GB reaches 6.86 TB/s
+s11-03,2026-12-02,11-gemv-anatomy,microbench,TC4 weight loads only (no math),nvcc -O3 sm_100a,n/a,per launch,gemv,22.05,us,same run full kernel 30.08
+s11-04,2026-12-02,11-gemv-anatomy,microbench,TC4 software prefetch depth 4,nvcc -O3 sm_100a,n/a,per launch,gemv,24.05,us,depth 2 26.13
+s11-05,2026-12-02,11-gemv-anatomy,microbench,TC4 fragment-ordered weights w8,nvcc -O3 sm_100a,n/a,per launch,gemv,21.08,us,bit-identical; down 5376x21504 w16 23.68 from 29.78
+s11-06,2026-12-02,11-gemv-anatomy,model,graph-node trace kernels per decoded token,test-fast,on,82 tokens,kernels_per_token,1759,count,651 average under 5 us
+s12-01,2026-12-02,12-vllm-review,model,vLLM 0.34.0 graph-node trace,vllm,full graphs,pp512 tg128,kernels_per_token,934,count,8.08 ms kernel time per token
+s12-02,2026-12-02,12-vllm-review,model,mlxcel graph-node trace,test-fast,on,pp64 tg64,kernels_per_token,1759,count,about 12 ms per token
+s12-03,2026-12-02,12-vllm-review,model,mlxcel graphs off exact rms_norm per token,test-fast,off,pp64 tg64,rms_norm_ms_per_token,3.43,ms,rms_norm_small 128x6 single row 6.6 us in model vs 1.75 us warm microbench
+s12-04,2026-12-02,12-w4a4-decode,model,MLXCEL_NVFP4_W4A4_DECODE=1 fused prep + cuBLASLt (parked),test-fast,on,pp512/tg128,decode,73.03,tok/s,default 83.09; graphs off 66.11 vs 63.80
+s12-05,2026-12-02,12-w4a4-decode,model,MLP kernel time per layer W4A4 vs TC GEMV,test-fast,off,pp64 tg64,mlp_us_per_layer,68.0,us,TC GEMV 76.9
+s13-01,2026-12-02,13-gemma-fused-norms,model,separate ops rep1,test-fast,on,pp512/tg256,decode,83.0,tok/s,MLXCEL_GEMMA_FUSED_NORMS alternating; greedy text identical
+s13-02,2026-12-02,13-gemma-fused-norms,model,fused norms rep1,test-fast,on,pp512/tg256,decode,88.48,tok/s,MLXCEL_GEMMA_FUSED_NORMS alternating; greedy text identical
+s13-03,2026-12-02,13-gemma-fused-norms,model,separate ops rep2,test-fast,on,pp512/tg256,decode,83.15,tok/s,MLXCEL_GEMMA_FUSED_NORMS alternating; greedy text identical
+s13-04,2026-12-02,13-gemma-fused-norms,model,fused norms rep2,test-fast,on,pp512/tg256,decode,88.67,tok/s,MLXCEL_GEMMA_FUSED_NORMS alternating; greedy text identical
+s13-05,2026-12-02,13-gemma-fused-norms,model,separate ops rep3,test-fast,on,pp512/tg256,decode,83.24,tok/s,MLXCEL_GEMMA_FUSED_NORMS alternating; greedy text identical
+s13-06,2026-12-02,13-gemma-fused-norms,model,fused norms rep3,test-fast,on,pp512/tg256,decode,88.45,tok/s,MLXCEL_GEMMA_FUSED_NORMS alternating; greedy text identical
+s13-07,2026-12-02,13-gemma-fused-norms,model,separate ops warmup200 rep1,test-fast,on,pp512/tg256 warmup200,decode,82.98,tok/s,re-check with longer warmup
+s13-08,2026-12-02,13-gemma-fused-norms,model,fused norms warmup200 rep1,test-fast,on,pp512/tg256 warmup200,decode,88.42,tok/s,re-check with longer warmup
+s13-09,2026-12-02,13-gemma-fused-norms,model,separate ops warmup200 rep2,test-fast,on,pp512/tg256 warmup200,decode,83.08,tok/s,re-check with longer warmup
+s13-10,2026-12-02,13-gemma-fused-norms,model,fused norms warmup200 rep2,test-fast,on,pp512/tg256 warmup200,decode,89.33,tok/s,re-check with longer warmup
+s14-01,2026-12-02,14-attn-prologue,model,prologue fused graphs off,test-fast,off,pp64/tg64,decode,75.37,tok/s,separate ops 61.41 (s13 trace run)
+s14-02,2026-12-02,14-attn-prologue,model,prologue separate warmup20,test-fast,on,pp512/tg256,decode,88.71,tok/s,
+s14-03,2026-12-02,14-attn-prologue,model,prologue fused warmup20,test-fast,on,pp512/tg256,decode,80.71,tok/s,short warmup leaves first-touch costs in the window
+s14-04,2026-12-02,14-attn-prologue,model,prologue separate warmup200,test-fast,on,pp512/tg256 warmup200,decode,88.4,tok/s,
+s14-05,2026-12-02,14-attn-prologue,model,prologue fused warmup200,test-fast,on,pp512/tg256 warmup200,decode,88.42,tok/s,steady state: no gain; parked
+s14-06,2026-12-02,14-attn-prologue,model,prologue separate pp64,test-fast,on,pp64/tg256,decode,91.98,tok/s,
+s14-07,2026-12-02,14-attn-prologue,model,prologue fused pp64,test-fast,on,pp64/tg256,decode,90.77,tok/s,
+s14-08,2026-12-02,14-attn-prologue,model,prologue fused with per-call host arrays: slow launches per window,test-fast,off,pp64/tg64,slow_launches,151,count,count over 50us; 13 after constants moved to template args and one position array per step
+s15-01,2026-12-02,15-gemv-depth,microbench,step2 kernel gate/up 21504x5376,nvcc -O3 sm_100a,n/a,gemv N=21504 K=5376,time,22.08,us,4 warps
+s15-02,2026-12-02,15-gemv-depth,microbench,step2 kernel down 5376x21504,nvcc -O3 sm_100a,n/a,gemv N=5376 K=21504,time,29.57,us,16 warps
+s15-03,2026-12-02,15-gemv-depth,microbench,TMA bulk + mbarrier gate/up,nvcc -O3 sm_100a,n/a,gemv N=21504 K=5376,time,31,us,best of 31 to 50; rejected
+s15-04,2026-12-02,15-gemv-depth,microbench,TMA bulk + mbarrier down,nvcc -O3 sm_100a,n/a,gemv N=5376 K=21504,time,36,us,best of 36 to 58; rejected
+s15-05,2026-12-02,15-gemv-depth,microbench,split-K 7 splits w4 down,nvcc -O3 sm_100a,n/a,gemv N=5376 K=21504,time,24.50,us,bf16 identical
+s15-06,2026-12-02,15-gemv-depth,microbench,gate+up stacked N=43008,nvcc -O3 sm_100a,n/a,gemv N=43008 K=5376,time,37.57,us,44.2 us as two GEMVs
+s15-07,2026-12-02,15-gemv-depth,microbench,nv=2 4 warps gate/up,nvcc -O3 sm_100a,n/a,gemv N=21504 K=5376,time,21.25,us,
+s15-08,2026-12-02,15-gemv-depth,microbench,nv=3 8 warps down,nvcc -O3 sm_100a,n/a,gemv N=5376 K=21504,time,23.89,us,bf16 identical
+s15-09,2026-12-02,15-gemv-depth,microbench,nv=2 4 warps gate+up stacked,nvcc -O3 sm_100a,n/a,gemv N=43008 K=5376,time,36.45,us,
+s15-10,2026-12-02,15-gemv-depth,model,deeper loads,test-fast,on,pp512/tg256 warmup200,decode,90.97,tok/s,
+s15-11,2026-12-02,15-gemv-depth,model,deeper loads,test-fast,on,pp512/tg256 warmup200,decode,91.20,tok/s,
+s15-12,2026-12-02,15-gemv-depth,model,deeper loads,test-fast,on,pp512/tg256 warmup200,decode,91.27,tok/s,
+s15-13,2026-12-02,15-gemv-depth,model,deeper loads + gate/up stacked,test-fast,on,pp512/tg256 warmup200,decode,91.38,tok/s,parked
+s15-14,2026-12-02,15-gemv-depth,model,deeper loads + gate/up stacked,test-fast,on,pp512/tg256 warmup200,decode,91.42,tok/s,parked
+s15-15,2026-12-02,15-gemv-depth,model,deeper loads + gate/up stacked,test-fast,on,pp512/tg256 warmup200,decode,91.32,tok/s,parked
+s15-16,2026-12-02,15-gemv-depth,model,deeper loads,test-fast,on,load,peak_memory,38.58,GB,
+s15-17,2026-12-02,15-gemv-depth,model,deeper loads + gate/up stacked,test-fast,on,load,peak_memory,40.44,GB,
+s15-18,2026-12-02,15-gemv-depth,model,gate/up stacked alone (step 13 kernel),test-fast,on,pp512/tg256 warmup200,decode,89.71,tok/s,second run; first run 83.25 outlier
+s16-01,2026-12-03,16-fused-qkv,model,separate q/k/v,test-fast,on,pp512/tg256 warmup200,decode,91.21,tok/s,
+s16-02,2026-12-03,16-fused-qkv,model,separate q/k/v,test-fast,on,pp512/tg256 warmup200,decode,90.89,tok/s,
+s16-03,2026-12-03,16-fused-qkv,model,separate q/k/v,test-fast,on,pp512/tg256 warmup200,decode,90.92,tok/s,
+s16-04,2026-12-03,16-fused-qkv,model,fused q/k/v one GEMV,test-fast,on,pp512/tg256 warmup200,decode,91.05,tok/s,MLXCEL_GEMMA4_ENABLE_FUSED_QKV=1
+s16-05,2026-12-03,16-fused-qkv,model,fused q/k/v one GEMV,test-fast,on,pp512/tg256 warmup200,decode,91.37,tok/s,MLXCEL_GEMMA4_ENABLE_FUSED_QKV=1
+s16-06,2026-12-03,16-fused-qkv,model,fused q/k/v one GEMV,test-fast,on,pp512/tg256 warmup200,decode,91.01,tok/s,MLXCEL_GEMMA4_ENABLE_FUSED_QKV=1
+s16-07,2026-12-03,16-fused-qkv,model,separate q/k/v sliding layers,test-fast,on,nsys graph node trace,kernel_time,61.7,us,q 26.9 + k 17.4 + v 17.4 per layer
+s16-08,2026-12-03,16-fused-qkv,model,fused q/k/v sliding layers,test-fast,on,nsys graph node trace,kernel_time,29.0,us,one N=16384 GEMV per layer
+s16-09,2026-12-03,16-fused-qkv,model,decode step,test-fast,on,nsys graph node trace,overlapped_kernel_time,4.95,ms,per token; about 110 streams in the graph
+s17-01,2026-12-03,17-w4a4-cutlass,microbench,CUTLASS W4A4 128x64 tile gate/up,nvcc -O3 sm_100a,n/a,gemm M=21504 N=8 K=5376,time,17.03,us,
+s17-02,2026-12-03,17-w4a4-cutlass,microbench,CUTLASS W4A4 128x64 tile gate+up stacked,nvcc -O3 sm_100a,n/a,gemm M=43008 N=8 K=5376,time,25.48,us,
+s17-03,2026-12-03,17-w4a4-cutlass,microbench,CUTLASS W4A4 128x64 tile down,nvcc -O3 sm_100a,n/a,gemm M=5376 N=8 K=21504,time,20.38,us,
+s17-04,2026-12-03,17-w4a4-cutlass,microbench,CUTLASS W4A4 128x128 tile gate/up,nvcc -O3 sm_100a,n/a,gemm M=21504 N=8 K=5376,time,22.07,us,
+s17-05,2026-12-03,17-w4a4-cutlass,microbench,CUTLASS W4A4 stream-K split-K 2 down,nvcc -O3 sm_100a,n/a,gemm M=5376 N=8 K=21504,time,21.30,us,includes 1.4 MB workspace memset
+s17-06,2026-12-03,17-w4a4-cutlass,microbench,CUTLASS W4A4 stream-K split-K 4 down,nvcc -O3 sm_100a,n/a,gemm M=5376 N=8 K=21504,time,24.27,us,includes workspace memset
+s17-07,2026-12-03,17-w4a4-cutlass,model,W4A16 default,test-fast,on,pp512/tg256 warmup200,decode,90.98,tok/s,
+s17-08,2026-12-03,17-w4a4-cutlass,model,W4A16 default,test-fast,on,pp512/tg256 warmup200,decode,90.94,tok/s,
+s17-09,2026-12-03,17-w4a4-cutlass,model,W4A16 default,test-fast,on,pp512/tg256 warmup200,decode,90.90,tok/s,
+s17-10,2026-12-03,17-w4a4-cutlass,model,W4A4 CUTLASS node,test-fast,on,pp512/tg256 warmup200,decode,81.41,tok/s,MLXCEL_NVFP4_W4A4_DECODE=1
+s17-11,2026-12-03,17-w4a4-cutlass,model,W4A4 CUTLASS node,test-fast,on,pp512/tg256 warmup200,decode,82.73,tok/s,MLXCEL_NVFP4_W4A4_DECODE=1
+s17-12,2026-12-03,17-w4a4-cutlass,model,W4A4 CUTLASS node,test-fast,on,pp512/tg256 warmup200,decode,81.01,tok/s,MLXCEL_NVFP4_W4A4_DECODE=1
+s17-13,2026-12-03,17-w4a4-cutlass,model,W4A4 CUTLASS GEMM in model,test-fast,off,pp128/tg32,kernel_time,18.8,us,mean over gate/up/down
+s17-14,2026-12-03,17-w4a4-cutlass,model,W4A4 activation prep kernel,test-fast,off,pp128/tg32,kernel_time,6.3,us,once per projection
+s18-01,2026-12-03,18-sglang-direct-gemv,sglang,SGLang 1.0.0 GPU time per token (union),release,on,prompt23/tg128,gpu_time,6.82,ms,937 kernels per token
+s18-02,2026-12-03,18-sglang-direct-gemv,sglang,SGLang layer time,release,on,prompt23/tg128,layer_time,103,us,one stream
+s18-03,2026-12-03,18-sglang-direct-gemv,sglang,SGLang W4A4 gate+up,release,on,prompt23/tg128,kernel_time,21.8,us,FlashInfer persistent block-scaled GEMM 148 CTAs
+s18-04,2026-12-03,18-sglang-direct-gemv,sglang,SGLang W4A4 down,release,on,prompt23/tg128,kernel_time,14.9,us,42 CTAs
+s18-05,2026-12-03,18-sglang-direct-gemv,sglang,SGLang bf16 qkv GEMV,release,on,prompt23/tg128,kernel_time,25.3,us,DirectDenseGemmKernel 16384 rows
+s18-06,2026-12-03,18-sglang-direct-gemv,model,MLXCEL_GEMV_DIRECT=0,test-fast,on,pp512/tg256 warmup200,decode,90.90,tok/s,
+s18-07,2026-12-03,18-sglang-direct-gemv,model,MLXCEL_GEMV_DIRECT=0,test-fast,on,pp512/tg256 warmup200,decode,90.99,tok/s,
+s18-08,2026-12-03,18-sglang-direct-gemv,model,direct GEMV,test-fast,on,pp512/tg256 warmup200,decode,92.68,tok/s,
+s18-09,2026-12-03,18-sglang-direct-gemv,model,direct GEMV,test-fast,on,pp512/tg256 warmup200,decode,92.84,tok/s,
+s18-10,2026-12-03,18-sglang-direct-gemv,model,direct GEMV,test-fast,on,pp512/tg256 warmup200,decode,92.80,tok/s,
+s18-11,2026-12-03,18-sglang-direct-gemv,model,direct GEMV + fused QKV,test-fast,on,pp512/tg256 warmup200,decode,92.70,tok/s,MLXCEL_GEMMA4_ENABLE_FUSED_QKV=1
+s18-12,2026-12-03,18-sglang-direct-gemv,model,mlxcel GPU time per token (union),test-fast,on,pp512/tg64,gpu_time,11.92,ms,1472 kernels per token
+s18-13,2026-12-03,18-sglang-direct-gemv,model,q proj sliding direct,test-fast,on,pp512/tg64,kernel_time,18.5,us,was 26.9
+s19-01,2026-12-03,19-w4a4-mlp,model,W4A16 default,test-fast,on,pp512/tg256 warmup200,decode,92.77,tok/s,
+s19-02,2026-12-03,19-w4a4-mlp,model,W4A16 default,test-fast,on,pp512/tg256 warmup200,decode,92.71,tok/s,
+s19-03,2026-12-03,19-w4a4-mlp,model,W4A4 MLP,test-fast,on,pp512/tg256 warmup200,decode,98.04,tok/s,MLXCEL_NVFP4_W4A4_MLP=1
+s19-04,2026-12-03,19-w4a4-mlp,model,W4A4 MLP,test-fast,on,pp512/tg256 warmup200,decode,99.51,tok/s,MLXCEL_NVFP4_W4A4_MLP=1
+s19-05,2026-12-03,19-w4a4-mlp,model,W4A4 MLP layer time,test-fast,on,pp512/tg64,layer_time,145,us,MLP 59 us
+s19-06,2026-12-03,19-w4a4-mlp,model,W4A4 down GEMM,test-fast,on,pp512/tg64,kernel_time,19.2,us,42 CTAs
+s19-07,2026-12-03,19-w4a4-mlp,quality,chunk24 trace decided disagreement,test-fast,off,README 24x24,disagreement,16.887,%,candidate ppl -16.7%
+s19-08,2026-12-03,19-w4a4-mlp,quality,vLLM greedy common chars W4A16,test-fast,off,8 prompts tg128,chars,539,chars,of 4266
+s19-09,2026-12-03,19-w4a4-mlp,quality,vLLM greedy common chars W4A4,test-fast,off,8 prompts tg128,chars,595,chars,of 4266
+s20-01,2026-12-03,20-w4a4-gate-up,model,W4A16 default,test-fast,on,pp512/tg256 warmup200,decode,93.08,tok/s,
+s20-02,2026-12-03,20-w4a4-gate-up,model,W4A16 default,test-fast,on,pp512/tg256 warmup200,decode,92.71,tok/s,
+s20-03,2026-12-03,20-w4a4-gate-up,model,W4A4 MLP stacked gate/up,test-fast,on,pp512/tg256 warmup200,decode,101.13,tok/s,MLXCEL_NVFP4_W4A4_MLP=1
+s20-04,2026-12-03,20-w4a4-gate-up,model,W4A4 MLP stacked gate/up,test-fast,on,pp512/tg256 warmup200,decode,103.43,tok/s,MLXCEL_NVFP4_W4A4_MLP=1
+s20-05,2026-12-03,20-w4a4-gate-up,model,W4A4 MLP stacked gate/up + 4-lane quant,test-fast,on,pp512/tg256 warmup200,decode,102.47,tok/s,MLXCEL_NVFP4_W4A4_MLP=1
+s20-06,2026-12-03,20-w4a4-gate-up,model,W4A4 MLP stacked gate/up + 4-lane quant,test-fast,on,pp512/tg256 warmup200,decode,101.39,tok/s,MLXCEL_NVFP4_W4A4_MLP=1
+s20-07,2026-12-03,20-w4a4-gate-up,model,W4A4 gate/up GEMM 43008 rows,test-fast,on,pp512/tg64,kernel_time,24.6,us,27.5 in a second trace
+s20-08,2026-12-03,20-w4a4-gate-up,model,W4A4 MLP layer time,test-fast,on,pp512/tg64,layer_time,139,us,MLP 55 us
+s20-09,2026-12-03,20-w4a4-gate-up,model,load-time peak W4A4 stacked,test-fast,on,pp512/tg256,memory,40.44,GB,W4A16 38.55
+s21-01,2026-12-03,21-decode-attention,model,sdpa_vector 2-pass (GQA off),test-fast,on,pp512/tg256 warmup200,decode,93.36,tok/s,MLXCEL_SDPA_DECODE_GQA=0
+s21-02,2026-12-03,21-decode-attention,model,sdpa_vector 2-pass (GQA off),test-fast,on,pp512/tg256 warmup200,decode,85.66,tok/s,MLXCEL_SDPA_DECODE_GQA=0
+s21-03,2026-12-03,21-decode-attention,model,GQA decode attention,test-fast,on,pp512/tg256 warmup200,decode,99.67,tok/s,
+s21-04,2026-12-03,21-decode-attention,model,GQA decode attention,test-fast,on,pp512/tg256 warmup200,decode,99.34,tok/s,
+s21-05,2026-12-03,21-decode-attention,model,W4A4 MLP + sdpa_vector 2-pass,test-fast,on,pp512/tg256 warmup200,decode,102.69,tok/s,MLXCEL_NVFP4_W4A4_MLP=1 MLXCEL_SDPA_DECODE_GQA=0
+s21-06,2026-12-03,21-decode-attention,model,W4A4 MLP + sdpa_vector 2-pass,test-fast,on,pp512/tg256 warmup200,decode,102.96,tok/s,MLXCEL_NVFP4_W4A4_MLP=1 MLXCEL_SDPA_DECODE_GQA=0
+s21-07,2026-12-03,21-decode-attention,model,W4A4 MLP + GQA decode attention,test-fast,on,pp512/tg256 warmup200,decode,110.18,tok/s,MLXCEL_NVFP4_W4A4_MLP=1
+s21-08,2026-12-03,21-decode-attention,model,W4A4 MLP + GQA decode attention,test-fast,on,pp512/tg256 warmup200,decode,110.44,tok/s,MLXCEL_NVFP4_W4A4_MLP=1
+s21-09,2026-12-03,21-decode-attention,kernel,sdpav 2-pass d256 kl513,test-fast,on,isolated,kernel_time,18.5,us,13.9 + 4.6
+s21-10,2026-12-03,21-decode-attention,kernel,GQA split+combine d256 kl513,test-fast,on,isolated,kernel_time,7.9,us,4.6 + 3.3
+s21-11,2026-12-03,21-decode-attention,kernel,GQA split+combine d512 kl513,test-fast,on,isolated,kernel_time,10.4,us,7.1 + 3.3; fallback about 30 us
+s21-12,2026-12-03,21-decode-attention,model,decode-width logit trace,test-fast,on,README 192 positions after 512,decided_disagreement,0,positions,0 of 121
+s21-13,2026-12-03,21-decode-attention,model,W4A4 down GEMM split-K 3,test-fast,on,pp512/tg64 nsys,kernel_time,20.0,us,42x3 CTAs; 19.4 without split; reverted
+s21-14,2026-12-03,21-decode-attention,model,W4A4 split-K auto,test-fast,on,pp512/tg256 warmup200,decode,101.29,tok/s,MLXCEL_NVFP4_W4A4_MLP=1; 100.81 without
+s22-01,2026-12-03,22-pdl,kernel,single-row norm 5376 one block,isolated,on,graph of 200 chained launches,kernel_time,1.96,us,PDL attribute 1.72; in model 5.6 to 6.6
+s22-02,2026-12-03,22-pdl,model,PDL off,test-fast,on,pp512/tg256 warmup200,decode,98.58,tok/s,W16 MLXCEL_CUDA_PDL=0
+s22-03,2026-12-03,22-pdl,model,PDL off,test-fast,on,pp512/tg256 warmup200,decode,98.31,tok/s,W16 MLXCEL_CUDA_PDL=0
+s22-04,2026-12-03,22-pdl,model,PDL on,test-fast,on,pp512/tg256 warmup200,decode,101.04,tok/s,W16; greedy output wrong
+s22-05,2026-12-03,22-pdl,model,PDL on,test-fast,on,pp512/tg256 warmup200,decode,100.31,tok/s,W16; greedy output wrong
+s22-06,2026-12-03,22-pdl,model,PDL off,test-fast,on,pp512/tg256 warmup200,decode,108.54,tok/s,W4A4 MLXCEL_CUDA_PDL=0
+s22-07,2026-12-03,22-pdl,model,PDL off,test-fast,on,pp512/tg256 warmup200,decode,109.49,tok/s,W4A4 MLXCEL_CUDA_PDL=0
+s22-08,2026-12-03,22-pdl,model,PDL on,test-fast,on,pp512/tg256 warmup200,decode,108.79,tok/s,W4A4
+s22-09,2026-12-03,22-pdl,model,PDL on,test-fast,on,pp512/tg256 warmup200,decode,108.05,tok/s,W4A4
+s22-10,2026-12-03,22-pdl,model,PDL on,test-fast,on,pp2048/tg16,prefill,7569,tok/s,PDL off 7569; second pair 7604 vs 7616
+s23-01,2026-12-03,23-device-scalars,kernel,two scalar reads per kernel device memory,isolated,on,graph of 200 one-warp kernels,kernel_time,1.39,us,
+s23-02,2026-12-03,23-device-scalars,kernel,two scalar reads per kernel managed pool,isolated,on,graph of 200 one-warp kernels,kernel_time,3.36,us,3.46 second pass
+s23-03,2026-12-03,23-device-scalars,model,norm eps template rows from shape,test-fast,on,pp512/tg256 warmup200,decode,102.23,tok/s,W16
+s23-04,2026-12-03,23-device-scalars,model,norm eps template rows from shape,test-fast,on,pp512/tg256 warmup200,decode,111.57,tok/s,W4A4
+s23-05,2026-12-03,23-device-scalars,model,allocator small host buffers to device,test-fast,on,pp512/tg256 warmup200,decode,76.61,tok/s,W16; 99.99 with the switch off; rejected
+s23-06,2026-12-03,23-device-scalars,model,allocator kernel-written scalars to device,test-fast,on,pp512/tg256 warmup200,decode,72.56,tok/s,W16; 101.34 off; rejected
+s23-07,2026-12-03,23-device-scalars,model,allocator kernel-written scalars to device,test-fast,on,pp512/tg256 warmup200,decode,80.87,tok/s,W4A4; 111.23 off; rejected
+s23-08,2026-12-03,23-device-scalars,model,device_resident_scalar layer_scalar and W4A4 scales,test-fast,on,pp512/tg256 warmup200,decode,101.27,tok/s,W16
+s23-09,2026-12-03,23-device-scalars,model,device_resident_scalar layer_scalar and W4A4 scales,test-fast,on,pp512/tg256 warmup200,decode,117.09,tok/s,W4A4
+s23-10,2026-12-03,23-device-scalars,model,plus NVFP4 global_scale,test-fast,on,pp512/tg256 warmup200,decode,101.74,tok/s,W16
+s23-11,2026-12-03,23-device-scalars,model,plus NVFP4 global_scale,test-fast,on,pp512/tg256 warmup200,decode,115.46,tok/s,W4A4
+s23-12,2026-12-03,23-device-scalars,model,decode kernel takes verify-row mask,test-fast,on,pp512/tg256 warmup200,decode,101.67,tok/s,W16; greedy output unchanged
+s23-13,2026-12-03,23-device-scalars,model,decode kernel takes verify-row mask,test-fast,on,pp512/tg256 warmup200,decode,114.62,tok/s,W4A4; greedy output unchanged
+s24-01,2026-12-03,24-next-norm,model,next norm fused inexact first version,test-fast,on,pp512/tg256 warmup200,decode,105.64,tok/s,W16; off 101.90
+s24-02,2026-12-03,24-next-norm,model,next norm fused inexact first version,test-fast,on,pp512/tg256 warmup200,decode,119.47,tok/s,W4A4; off 114.71
+s24-03,2026-12-03,24-next-norm,trace,next norm fused inexact first version,test-fast,on,decode-width trace 192 positions,decided_disagreement,3,of 122,rejected; greedy changed from token 1
+s24-04,2026-12-03,24-next-norm,model,MLX launch shape 128 lanes x 6 vectors,test-fast,on,pp512/tg256 warmup200,decode,95.90,tok/s,W16 on; 87.81 first run; off 94.24; exact but slow; rejected
+s24-05,2026-12-03,24-next-norm,trace,MLX order exact,test-fast,on,decode-width trace 192 positions,decided_disagreement,0,of 123,all 192 positions agree
+s24-06,2026-12-03,24-next-norm,model,exact order one vector per thread,test-fast,on,pp512/tg256 warmup200,decode,104.17,tok/s,W16; off 100.89
+s24-07,2026-12-03,24-next-norm,model,exact order one vector per thread,test-fast,on,pp512/tg256 warmup200,decode,104.44,tok/s,W16; off 102.49
+s24-08,2026-12-03,24-next-norm,model,exact order one vector per thread,test-fast,on,pp512/tg256 warmup200,decode,117.17,tok/s,W4A4
+s24-09,2026-12-03,24-next-norm,model,exact order one vector per thread,test-fast,on,pp512/tg256 warmup200,decode,118.16,tok/s,W4A4
+s25-01,2026-12-03,25-small-weights,model,as loaded,test-fast,on,pp512/tg256 warmup200,decode,104.03,tok/s,W16; second run 96.31
+s25-02,2026-12-03,25-small-weights,model,device memory,test-fast,on,pp512/tg256 warmup200,decode,103.84,tok/s,W16; second run 104.05
+s25-03,2026-12-03,25-small-weights,model,as loaded,test-fast,on,pp512/tg256 warmup200,decode,117.87,tok/s,W4A4; second run 117.93
+s25-04,2026-12-03,25-small-weights,model,device memory,test-fast,on,pp512/tg256 warmup200,decode,117.81,tok/s,W4A4; second run 118.75
+s26-01,2026-12-03,26-splitk,model,splits 1,test-fast,on,pp512/tg256 warmup200,decode,117.88,tok/s,W4A4; greedy same
+s26-02,2026-12-03,26-splitk,model,splits 2 deterministic,test-fast,on,pp512/tg256 warmup200,decode,116.10,tok/s,W4A4; greedy differs
+s26-03,2026-12-03,26-splitk,model,splits 3 deterministic,test-fast,on,pp512/tg256 warmup200,decode,115.15,tok/s,W4A4; GEMM 20.0 us on 126 CTAs plus 1.6 us zeroing
+s26-04,2026-12-03,26-splitk,model,splits 4 deterministic,test-fast,on,pp512/tg256 warmup200,decode,114.14,tok/s,W4A4
+s27-01,2026-12-03,27-l2-prefetch,model,off,test-fast,on,pp512/tg256 warmup200,decode,103.87,tok/s,W16
+s27-02,2026-12-03,27-l2-prefetch,model,o_proj prefetch,test-fast,on,pp512/tg256 warmup200,decode,103.35,tok/s,W16; greedy same
+s27-03,2026-12-03,27-l2-prefetch,model,off,test-fast,on,pp512/tg256 warmup200,decode,118.68,tok/s,W4A4
+s27-04,2026-12-03,27-l2-prefetch,model,o_proj prefetch,test-fast,on,pp512/tg256 warmup200,decode,115.07,tok/s,W4A4
+s28-01,2026-12-03,28-w4a4-2sm,kernel,1SM down K=512 chained,test-fast,on,42 CTAs,gemm,3.3,us,fixed cost probe
+s28-02,2026-12-03,28-w4a4-2sm,kernel,1SM down K=2048 chained,test-fast,on,42 CTAs,gemm,4.4,us,
+s28-03,2026-12-03,28-w4a4-2sm,kernel,1SM down K=21504 chained,test-fast,on,42 CTAs,gemm,19.1,us,about 82 GB/s per CTA
+s28-04,2026-12-03,28-w4a4-2sm,kernel,1SM gate+up chained,test-fast,on,336 CTAs,gemm,26.2,us,
+s28-05,2026-12-03,28-w4a4-2sm,kernel,2SM down K=21504 chained,test-fast,on,21x2 CTAs,gemm,17.6,us,
+s28-06,2026-12-03,28-w4a4-2sm,kernel,2SM gate+up chained,test-fast,on,168x2 CTAs,gemm,22.7,us,
+s28-07,2026-12-03,28-w4a4-2sm,model,1SM,test-fast,on,pp512/tg256 warmup200,decode,117.74,tok/s,W4A4; second run 117.79
+s28-08,2026-12-03,28-w4a4-2sm,model,2SM,test-fast,on,pp512/tg256 warmup200,decode,121.16,tok/s,W4A4; second run 121.50; greedy same
+s29-01,2026-12-03,29-fp4-gemv-direct,model,fp_qmv_tc_single,test-fast,on,pp512/tg256 warmup200,decode,104.07,tok/s,W16
+s29-02,2026-12-03,29-fp4-gemv-direct,model,fp4_gemv_direct,test-fast,on,pp512/tg256 warmup200,decode,99.75,tok/s,W16; gate/up 26.0 us down 22.8 us
+s30-01,2026-12-03,30-gemv-32b,kernel,gemv_direct 16B 256x4,standalone,on,o_proj 5376x8192 cold L2,gemv,15.82,us,5.57 TB/s
+s30-02,2026-12-03,30-gemv-32b,kernel,ld.global.cs,standalone,on,o_proj 5376x8192 cold L2,gemv,15.85,us,
+s30-03,2026-12-03,30-gemv-32b,kernel,32B 128x4,standalone,on,o_proj 5376x8192 cold L2,gemv,14.41,us,6.11 TB/s
+s30-04,2026-12-03,30-gemv-32b,kernel,16B,standalone,on,o_proj full 5376x16384 cold L2,gemv,28.72,us,
+s30-05,2026-12-03,30-gemv-32b,kernel,32B 128x8,standalone,on,o_proj full 5376x16384 cold L2,gemv,26.37,us,
+s30-06,2026-12-03,30-gemv-32b,kernel,16B,standalone,on,q 8192x5376 cold L2,gemv,14.44,us,32B best 14.92
+s30-07,2026-12-03,30-gemv-32b,model,off,test-fast,on,pp512/tg256 warmup200,decode,122.18,tok/s,W4A4; second run 122.18
+s30-08,2026-12-03,30-gemv-32b,model,on,test-fast,on,pp512/tg256 warmup200,decode,123.23,tok/s,W4A4; second run 123.26
+s30-09,2026-12-03,30-gemv-32b,model,off,test-fast,on,pp512/tg256 warmup200,decode,104.07,tok/s,W16
+s30-10,2026-12-03,30-gemv-32b,model,on,test-fast,on,pp512/tg256 warmup200,decode,104.41,tok/s,W16
+s30-11,2026-12-03,30-gemv-32b,trace,on vs off,test-fast,on,decode width 192 positions,decided disagreement,2/123,positions,max gap 8.9
+s31-01,2026-12-03,31-down-prefetch,model,no prefetch,test-fast,on,pp512/tg256 warmup200,decode,122.86,tok/s,W4A4; second run 122.77
+s31-02,2026-12-03,31-down-prefetch,model,prefetch after gate+up,test-fast,on,pp512/tg256 warmup200,decode,121.43,tok/s,W4A4; second run 121.22
+s31-03,2026-12-03,31-down-prefetch,model,prefetch alongside gate+up,test-fast,on,pp512/tg256 warmup200,decode,119.34,tok/s,W4A4; second run 119.83
+s32-01,2026-12-03,32-tma-prefetch,model,distance 0,test-fast,on,pp512/tg256 warmup200,decode,122.85,tok/s,W4A4; second run 124.01
+s32-02,2026-12-03,32-tma-prefetch,model,distance 4 both GEMMs,test-fast,on,pp512/tg256 warmup200,decode,109.75,tok/s,W4A4
+s32-03,2026-12-03,32-tma-prefetch,model,distance 8 both GEMMs,test-fast,on,pp512/tg256 warmup200,decode,108.79,tok/s,W4A4; second run 109.08
+s32-04,2026-12-03,32-tma-prefetch,model,distance 16 both GEMMs,test-fast,on,pp512/tg256 warmup200,decode,112.18,tok/s,W4A4; second run 112.09
+s32-05,2026-12-03,32-tma-prefetch,model,distance 8 down only,test-fast,on,pp512/tg256 warmup200,decode,110.48,tok/s,W4A4; distance 0 125.02
+s33-01,2026-12-04,33-gemv-wide,model,gemv_wide on,test-fast,on,pp512/tg256 warmup200,decode,123.83,tok/s,W4A4; second run 122.52
+s33-02,2026-12-04,33-gemv-wide,model,gemv_wide off,test-fast,on,pp512/tg256 warmup200,decode,124.43,tok/s,W4A4; second run 122.70
+s33-03,2026-12-04,33-gemv-wide,model,gemv_wide on + fused qkv,test-fast,on,pp512/tg256 warmup200,decode,122.97,tok/s,W4A4; second run 122.71
+s33-04,2026-12-04,33-norm-nvcc,microbench,JIT norm source compiled by nvcc,nvcc -O3,on,graph 200 chained,kernel,4.77,us,same as NVRTC in model
+s33-05,2026-12-04,33-gaps,nsys,gaps under 5 us between kernels,test-fast,on,node trace,per token,118,us,about 1.5% of token
+s34-01,2026-12-04,34-fi-tactics,microbench,FlashInfer 128x8 swap_ab,python cute-dsl,graph 60,cold weights,down 5376x21504,14.9,us,gate+up 22.1
+s34-02,2026-12-04,34-fi-tactics,microbench,FlashInfer 128x64,python cute-dsl,graph 60,cold weights,down 5376x21504,19.0,us,gate+up 27.6
+s34-03,2026-12-04,34-fi-tactics,microbench,FlashInfer 128x8 split-K 2 cluster,python cute-dsl,graph 60,cold weights,down 5376x21504,13.3,us,4 slices 16.4
+s34-04,2026-12-04,34-fi-tactics,microbench,FlashInfer 128x8 prefetch on,python cute-dsl,graph 60,cold weights,down 5376x21504,19.0,us,gate+up 25.1
+s34-05,2026-12-04,34-narrow,model,8-wide tile,test-fast,on,pp512/tg256 warmup200,decode,125.81,tok/s,W4A4; 125.50 125.25 126.11 123.98
+s34-06,2026-12-04,34-narrow,model,64-wide 2SM (NARROW=0),test-fast,on,pp512/tg256 warmup200,decode,124.88,tok/s,W4A4; 123.03 122.55 122.58
+s34-07,2026-12-04,34-narrow,model,16-wide tile,test-fast,on,pp512/tg256 warmup200,decode,125.51,tok/s,W4A4; 125.45
+s34-08,2026-12-04,34-narrow,nsys,8-wide down GEMM,test-fast,on,node trace,kernel,15.9,us,2SM 64-wide 17.6 to 18.2
+s34-09,2026-12-04,34-narrow,logit trace,8-wide vs 64-wide,test-fast,on,README 192,decided disagreement,0,of 131,bit-identical
+s34-10,2026-12-04,34-splitk,model,8-wide + stream-K split 2,test-fast,on,pp512/tg256 warmup200,decode,120.21,tok/s,3 splits 119.02; 4 splits 118.93; GEMM 15.9 us on 84 CTAs
+s34-11,2026-12-04,34-narrow,model,W16 default,test-fast,on,pp512/tg256 warmup200,decode,104.03,tok/s,unaffected
+s35-01,2026-12-04,35-fhfma,microbench,FlashInfer direct 5376x8192,python cute-dsl,graph 60,cold weights,kernel,13.67,us,mlxcel same layout 16.07
+s35-02,2026-12-04,35-fhfma,microbench,mlxcel bs256 kt4 opb1 with fma.rn.f32.bf16,nvcc -O3,graph 60,cold weights,5376x8192,13.39,us,without 16.07
+s35-03,2026-12-04,35-fhfma,microbench,one-row layout 8192x5376,nvcc -O3,graph 60,cold weights,kernel,13.41,us,two-row 14.32
+s35-04,2026-12-04,35-fhfma,model,W16 default,test-fast,on,pp512/tg256 warmup200,decode,106.16,tok/s,second run 106.12
+s35-05,2026-12-04,35-fhfma,model,W16 MLXCEL_GEMV_ROW_CTA=0,test-fast,on,pp512/tg256 warmup200,decode,105.15,tok/s,second run 105.31
+s35-06,2026-12-04,35-fhfma,model,W4A4 default,test-fast,on,pp512/tg256 warmup200,decode,125.63,tok/s,second run 126.72
+s35-07,2026-12-04,35-fhfma,model,W4A4 MLXCEL_GEMV_ROW_CTA=0,test-fast,on,pp512/tg256 warmup200,decode,125.71,tok/s,second run 125.31
+s35-08,2026-12-04,35-fhfma,logit trace,W16 row layout vs not,test-fast,on,README 192,decided disagreement,2,of 125,rank 2 five of nine
+s35-09,2026-12-04,35-fhfma,logit trace,W4A4 row layout vs not,test-fast,on,README 192,decided disagreement,20,of 131,W4A4 trace ppl near 4e5
+s35-10,2026-12-04,35-fhfma,model,MTP bf16 drafter default,test-fast,on,240 tokens,decode,84.66,tok/s,second 84.16; off 83.21 82.20
+s36-01,2026-12-04,36-norm-fp4,model,W4A4 fused norm+quant,test-fast,on,pp512/tg256 warmup200,decode,125.24,tok/s,second 125.39
+s36-02,2026-12-04,36-norm-fp4,model,W4A4 separate quant (FUSED_QUANT=0),test-fast,on,pp512/tg256 warmup200,decode,126.84,tok/s,second 126.40
+s36-03,2026-12-04,36-norm-fp4,nsys,fused norm kernel,test-fast,on,node trace,kernel,6.2,us,add_norm 5.2 + quant 1.7 separately
+s36-04,2026-12-04,36-norm-fp4,logit trace,fused vs separate,test-fast,on,README 192,decided disagreement,0,of 121,byte-identical
+s37-01,2026-12-04,37-paged-split,model,paged v2 after merging main (before fixes) W4A4,test-fast,on,pp512/tg256 warmup200,decode,75,tok/s,MLXCEL_PAGED_SLIDING default on since #3668
+s37-02,2026-12-04,37-paged-split,model,dense ring on synchronous path (lookahead refused) W4A4,test-fast,on,pp512/tg256 warmup200,decode,79,tok/s,can_unwind_lookahead refused pool-backed Gemma 4 state
+s37-03,2026-12-04,37-paged-split,model,paged split W4A4,test-fast,on,pp512/tg256 warmup200,decode,115.60,tok/s,also 116.10 116.32
+s37-04,2026-12-04,37-paged-split,model,dense ring W4A4 (MLXCEL_PAGED_SLIDING=0),test-fast,on,pp512/tg256 warmup200,decode,126.48,tok/s,also 127.48 127.52
+s37-05,2026-12-04,37-paged-split,model,paged split W16,test-fast,on,pp512/tg256 warmup200,decode,108.41,tok/s,also 108.50
+s37-06,2026-12-04,37-paged-split,model,dense ring W16,test-fast,on,pp512/tg256 warmup200,decode,109.84,tok/s,
+s37-07,2026-12-04,37-paged-split,nsys,paged v2 partial+merge sliding layer,test-fast,on,node trace,kernel,23.5,us,17.0 + 6.5
+s37-08,2026-12-04,37-paged-split,nsys,paged split+combine sliding layer,test-fast,on,node trace,kernel,9.9,us,6.4 + 3.5 (page rows in shared memory; 10.2 + 3.6 before)
+s37-09,2026-12-04,37-paged-split,nsys,dense sdpa split+combine sliding layer,test-fast,on,node trace,kernel,8.7,us,5.5 + 3.2
+s37-10,2026-12-04,37-paged-split,server,v2 FP8 pool W4A4 c=1,test-fast,on,512x128 serving_compare,TPOT,13.50,ms,TTFT 144.0
+s37-11,2026-12-04,37-paged-split,server,split FP8 pool W4A4 c=1,test-fast,on,512x128 serving_compare,TPOT,12.89,ms,TTFT 122.9
+s37-12,2026-12-04,37-paged-split,server,split FP8 pool W4A4 c=8,test-fast,on,512x128 serving_compare,output tok/s,254.4,tok/s,v2 also 254.4
+s37-13,2026-12-04,37-paged-split,logit trace,split vs dense,test-fast,on,README 192,decided disagreement,2,of 124,v2 0 of 124; in-model split vs v2 max diff 0.0625 at magnitude 21
+s37-14,2026-12-04,37-paged-split,logit trace,split vs dense,test-fast,on,architecture.md 256,decided disagreement,1,of 168,v2 also 1 of 168
+s37-15,2026-12-04,37-paged-split,nsys,GPU busy per token paged vs dense W4A4,test-fast,on,graph trace,busy,7.81,ms/tok,dense 7.64; 5.1 vs 4.1 graphs per token
+s37-16,2026-12-04,37-paged-split,model,v2 vector loads (parked),test-fast,on,pp512/tg256 warmup200,kernel,17,us,unchanged; bit-identical
+s38-01,2026-12-04,38-direct-graphs,model,replay W4A4 (before is_equivalent),test-fast,on,pp512/tg256 warmup200,decode,101.97,tok/s,every step a parameter mismatch (MlxcelNvfp4GeluMlp)
+s38-02,2026-12-04,38-direct-graphs,model,replay W4A4 with managed constants,test-fast,on,pp512/tg256 warmup200,decode,72.39,tok/s,UM page faults about 200 us each in q/k/v norms
+s38-03,2026-12-04,38-direct-graphs,model,replay W4A4 + small weights device at load,test-fast,on,pp512/tg256 warmup200,decode,80.19,tok/s,dead end
+s38-04,2026-12-04,38-direct-graphs,model,replay W4A4 + scalar pool preferred cpu / gpu,test-fast,on,pp512/tg256 warmup200,decode,80.40,tok/s,gpu 59.59; dead end
+s38-05,2026-12-04,38-direct-graphs,model,replay W4A4 device constants (device scalars cached),test-fast,on,pp512/tg256 warmup200,prefill,1989,tok/s,decode 129.46; 62 extra cudaMallocManaged
+s38-06,2026-12-04,38-direct-graphs,model,replay W4A4 final,test-fast,on,pp512/tg256 warmup200,decode,129.40,tok/s,prefill 4246; also 128.76 (prefill 4233)
+s38-07,2026-12-04,38-direct-graphs,model,eager pipeline W4A4 (MLXCEL_DECODE_GRAPH_PIPELINE=0),test-fast,on,pp512/tg256 warmup200,decode,115.60,tok/s,also 115.84
+s38-08,2026-12-04,38-direct-graphs,model,replay W16,test-fast,on,pp512/tg256 warmup200,decode,106.82,tok/s,eager 108.46
+s38-09,2026-12-04,38-direct-graphs,verify,MLXCEL_DECODE_GRAPHS=verify W4A4 and W16,test-fast,on,300 greedy tokens,mismatches,0,steps,text identical to replay
+s38-10,2026-12-04,38-direct-graphs,server,W4A4 c=1 default sampling,test-fast,on,512x128 serving_compare,TPOT,12.77,ms,c=8 254.0 tok/s
+s38-11,2026-12-04,38-direct-graphs,server,W4A4 c=1 temperature 0,test-fast,on,512x128 serving_compare,TPOT,12.32,ms,c=8 270.8 tok/s 25.54 ms
+s38-12,2026-12-04,38-direct-graphs,server,W16 c=1 default sampling,test-fast,on,512x128 serving_compare,TPOT,14.69,ms,c=8 221.6 tok/s
+s39-01,2026-12-04,39-paged-next-norm,model,replay W4A4 fused next norm on paged decode,test-fast,on,pp512/tg256 warmup200,decode,134.30,tok/s,prefill 4170
+s39-02,2026-12-04,39-paged-next-norm,model,replay W16 fused next norm on paged decode,test-fast,on,pp512/tg256 warmup200,decode,110.34,tok/s,prefill 4159
+s39-03,2026-12-04,39-paged-next-norm,model,replay W4A4 MLXCEL_GEMMA_FUSED_NEXT_NORM=0,test-fast,on,pp512/tg256 warmup200,decode,129.07,tok/s,prefill 4128
+s39-04,2026-12-04,39-paged-next-norm,parity,fused vs unfused W4A4 and W16,test-fast,on,300 greedy tokens,identical,1,bool,also identical to Step 38 replay

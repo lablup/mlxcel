@@ -372,6 +372,17 @@ if(MLX_BUILD_CUDA)
     endif()
   endif()
 
+  # Whole-file overlays of CUTLASS headers (overlays/cuda/cutlass/include):
+  # the SM100 block-scaled GEMM collective and its builder helpers, extended
+  # to 8- and 16-wide N tiles for the W4A4 decode GEMMs in fp_qmv.cu. MLX adds
+  # the fetched CUTLASS as a SYSTEM include; this directory goes in front of
+  # it, so CUTLASS's own `#include "cutlass/..."` lines resolve to the copies
+  # here. Each copy names the upstream version it was modified from; re-merge
+  # them when MLX moves its CUTLASS pin. The NVRTC JIT path below keeps the
+  # unmodified headers.
+  target_include_directories(
+    mlx BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/overlays/cuda/cutlass/include")
+
   # CUTLASS/CuTe headers for the runtime-JIT'd quantized kernels (MLX #3706/
   # #3576 moved qmm_sm80/sm90/naive and gather_gemm to NVRTC JIT compilation,
   # and those kernels include <cute/...> / <cutlass/...> at runtime). Upstream
@@ -492,6 +503,26 @@ if(MLX_BUILD_CUDA)
     message(
       STATUS
         "Hardware block-float converter: fp_quantize.cu also compiled for "
+        "${_fp_quantize_arch_flags}")
+    # The same reasoning covers the decode side: the mlxcel overlay of
+    # `qmm/fp_qmv.cu` uses the hardware `cvt.rn.f16x2.e2m1x2` unpack in its
+    # tensor-core NVFP4 matrix-vector kernel, under the same
+    # `__CUDA_ARCH_SPECIFIC__` guard, and falls back to a software unpack in
+    # the plain image. Its kernels are internal to the TU as well.
+    set(_fp_qmv "${mlx_SOURCE_DIR}/mlx/backend/cuda/quantized/qmm/fp_qmv.cu")
+    if(NOT EXISTS "${_fp_qmv}")
+      message(
+        FATAL_ERROR
+          "MLX_CUDA_ARCHITECTURES names a Blackwell target but ${_fp_qmv} "
+          "does not exist, so the tensor-core NVFP4 decode kernel would lose "
+          "its hardware e2m1 unpack. Update this path for the current MLX pin.")
+    endif()
+    set_source_files_properties(
+      "${_fp_qmv}" TARGET_DIRECTORY mlx PROPERTIES COMPILE_OPTIONS
+      "${_fp_quantize_arch_flags}")
+    message(
+      STATUS
+        "Hardware e2m1 unpack: qmm/fp_qmv.cu also compiled for "
         "${_fp_quantize_arch_flags}")
   endif()
 endif()

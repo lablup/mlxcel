@@ -58,6 +58,23 @@ int mlxcel_mb_per_buffer_override();
 } // namespace mlx::core::metal
 #endif
 
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+namespace mlx::core {
+// Defined in the mlxcel overlay of backend/cuda/quantized/quantized.cpp.
+array mlxcel_nvfp4_w4a4_gelu_mlp(
+    const array& x,
+    const array& gate_up_w,
+    const array& gate_up_scales,
+    const array& down_w,
+    const array& down_scales,
+    const array& input_scale_gate_up,
+    const array& input_scale_down,
+    const array& alpha_gate_up,
+    const array& alpha_down,
+    StreamOrDevice s);
+} // namespace mlx::core
+#endif
+
 namespace mlx_cxx {
 
 using namespace mlx::core;
@@ -2979,6 +2996,28 @@ namespace {
         auto dt = out.dtype();
         return mlx::core::astype(mlx::core::multiply(out, scale->inner), dt);
     }
+}
+
+
+std::unique_ptr<MlxArray> nvfp4_w4a4_gelu_mlp(
+    const MlxArray& x,
+    const MlxArray& gate_up_w,
+    const MlxArray& gate_up_scales,
+    const MlxArray& down_w,
+    const MlxArray& down_scales,
+    const MlxArray& input_scale_gate_up,
+    const MlxArray& input_scale_down,
+    const MlxArray& alpha_gate_up,
+    const MlxArray& alpha_down) {
+#ifdef MLXCEL_BRIDGE_CUDA_BACKEND
+    return std::make_unique<MlxArray>(::mlx::core::mlxcel_nvfp4_w4a4_gelu_mlp(
+        x.inner, gate_up_w.inner, gate_up_scales.inner, down_w.inner, down_scales.inner, input_scale_gate_up.inner,
+        input_scale_down.inner, alpha_gate_up.inner, alpha_down.inner, {}));
+#else
+    (void)x; (void)gate_up_w; (void)gate_up_scales; (void)down_w; (void)down_scales; (void)input_scale_gate_up;
+    (void)input_scale_down; (void)alpha_gate_up; (void)alpha_down;
+    throw std::runtime_error("nvfp4_w4a4_gelu_mlp needs the CUDA backend");
+#endif
 }
 
 std::unique_ptr<MlxArray> compiled_gelu_approx_mlp_forward_global_scale(

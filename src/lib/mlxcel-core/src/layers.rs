@@ -1430,6 +1430,127 @@ fn fused_add_rms_norm_backend_available() -> bool {
     gpu_port_available(&PORTED, ffi::fused_add_rms_norm_available)
 }
 
+/// Whether `MLXCEL_GEMMA_FUSED_NORMS` leaves the fused Gemma sandwich norms on
+/// (read once): anything but `0`, `false`, `off` or `no` keeps them on.
+fn gemma_fused_norms_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("MLXCEL_GEMMA_FUSED_NORMS")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+fn gemma_fused_norms_available() -> bool {
+    static PORTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    gemma_fused_norms_enabled() && gpu_port_available(&PORTED, ffi::gemma_norm_fused_available)
+}
+
+/// `(residual + norm1(h), norm2(residual + norm1(h)))` in one CUDA kernel, the
+/// Gemma post-attention norm, residual add and pre-feed-forward norm. `None`
+/// when the kernel cannot run or the inputs are not eligible (non-CUDA
+/// backend, dtypes that differ, `MLXCEL_GEMMA_FUSED_NORMS=0`); the caller then
+/// runs the three ops.
+///
+/// Used by: Gemma 4 (`Gemma4DecoderLayer::finish_layer`)
+pub fn gemma_norm_add_norm(
+    h: &MlxArray,
+    residual: &MlxArray,
+    norm1: &RMSNorm,
+    norm2: &RMSNorm,
+) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
+    if norm1.keep_input_dtype || norm2.keep_input_dtype || !gemma_fused_norms_available() {
+        return None;
+    }
+    let mut new_residual = UniquePtr::null();
+    let mut normed = UniquePtr::null();
+    match ffi::gemma_norm_add_norm(
+        h,
+        residual,
+        &norm1.weight,
+        norm1.eps,
+        &norm2.weight,
+        norm2.eps,
+        &mut new_residual,
+        &mut normed,
+    ) {
+        Ok(true) => Some((new_residual, normed)),
+        _ => None,
+    }
+}
+
+/// `(residual + norm(h)) * scale` in one CUDA kernel, the Gemma
+/// post-feed-forward norm, residual add and layer scalar. `None` under the
+/// same conditions as [`gemma_norm_add_norm`].
+///
+/// Used by: Gemma 4 (`Gemma4DecoderLayer::finish_layer`)
+pub fn gemma_norm_add_scale(
+    h: &MlxArray,
+    residual: &MlxArray,
+    norm: &RMSNorm,
+    scale: &MlxArray,
+) -> Option<UniquePtr<MlxArray>> {
+    if norm.keep_input_dtype || !gemma_fused_norms_available() {
+        return None;
+    }
+    let mut out = UniquePtr::null();
+    match ffi::gemma_norm_add_scale(h, residual, &norm.weight, norm.eps, scale, &mut out) {
+        Ok(true) => Some(out),
+        _ => None,
+    }
+}
+
+/// [`gemma_norm_add_scale`] that also returns `next_norm(out)`, the following
+/// decoder layer's input norm, from the same kernel, so that layer skips its
+/// own norm launch. `None` under the same conditions as
+/// [`gemma_norm_add_norm`], or with `MLXCEL_GEMMA_FUSED_NEXT_NORM=0`.
+///
+/// Used by: Gemma 4 (`Gemma4DecoderLayer::finish_layer`)
+pub fn gemma_norm_add_scale_norm(
+    h: &MlxArray,
+    residual: &MlxArray,
+    norm: &RMSNorm,
+    scale: &MlxArray,
+    next_norm: &RMSNorm,
+) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        !matches!(
+            std::env::var("MLXCEL_GEMMA_FUSED_NEXT_NORM")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    });
+    if !*ENABLED
+        || norm.keep_input_dtype
+        || next_norm.keep_input_dtype
+        || !gemma_fused_norms_available()
+    {
+        return None;
+    }
+    let mut out = UniquePtr::null();
+    let mut normed = UniquePtr::null();
+    match ffi::gemma_norm_add_scale_norm(
+        h,
+        residual,
+        &norm.weight,
+        norm.eps,
+        scale,
+        &next_norm.weight,
+        next_norm.eps,
+        &mut out,
+        &mut normed,
+    ) {
+        Ok(true) => Some((out, normed)),
+        _ => None,
+    }
+}
+
 /// Whether the fused RoPE + append kernel can run now. Same split between a
 /// cached port check and a per-call device check as
 /// [`fused_add_rms_norm_backend_available`].
@@ -3196,7 +3317,11 @@ impl UnifiedLinear {
             // Emitted by the direct ModelOpt transcode (issue #693); absent for
             // affine, mxfp4, mxfp8, and the dense/affine NVFP4 fallbacks.
             let global_scale_name = format!("{}.global_scale", prefix);
-            let global_scale = weights.get(&global_scale_name).map(|w| ffi::copy(w));
+            // Read by the scaled GEMV epilogue or the global-scale multiply on
+            // every step, so it is placed in device memory on CUDA.
+            let global_scale = weights
+                .get(&global_scale_name)
+                .map(|w| crate::utils::device_resident(w));
 
             // Unfused LoRA terms staged for this layer (issue #1439), pinned to
             // the logical input width, groups times the reconciled group size,
@@ -3593,6 +3718,16 @@ impl UnifiedLinear {
             // fused consumers that take this triple cannot use it.
             Self::HadamardQuantized { .. } => None,
             Self::Regular(_) => None,
+        }
+    }
+
+    /// Mutable access to the packed plane of a plain quantized linear, for a
+    /// load-time relayout that keeps the values (Gemma 4's W4A4 MLP stacks
+    /// gate and up into one plane). `None` for every other variant.
+    pub fn quantized_weight_mut(&mut self) -> Option<&mut QuantizedWeight> {
+        match self {
+            Self::Quantized { weight, .. } => Some(weight),
+            _ => None,
         }
     }
 

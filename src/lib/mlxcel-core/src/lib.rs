@@ -1129,6 +1129,25 @@ mod ffi {
             mode: &str,
         ) -> UniquePtr<MlxArray>;
 
+        /// Opt-in W4A4 NVFP4 GeGLU MLP for decode on CUDA compute capability
+        /// 10.x (`MLXCEL_NVFP4_W4A4_MLP=1`): static-scale FP4 activations, gate
+        /// and up stacked into one plane (gate rows first) as one block-scaled
+        /// FP4 GEMM, GELU x up fused into the down
+        /// projection's quantization, and `alpha` (input_scale x
+        /// weight_scale_2) in each GEMM's epilogue. Errors on a build without
+        /// the CUDA backend or on a shape the kernels do not take.
+        fn nvfp4_w4a4_gelu_mlp(
+            x: &MlxArray,
+            gate_up_w: &MlxArray,
+            gate_up_scales: &MlxArray,
+            down_w: &MlxArray,
+            down_scales: &MlxArray,
+            input_scale_gate_up: &MlxArray,
+            input_scale_down: &MlxArray,
+            alpha_gate_up: &MlxArray,
+            alpha_down: &MlxArray,
+        ) -> Result<UniquePtr<MlxArray>>;
+
         /// Compiled GeGLU SwitchGLU MLP forward for quantized MoE experts.
         /// Wraps three `gather_qmm` calls (gate/up/down) plus a tanh-approx
         /// GeGLU activation into a single `mx::core::compile` window so
@@ -1921,6 +1940,29 @@ mod ffi {
             lse_out: &mut UniquePtr<MlxArray>,
         ) -> Result<()>;
 
+        /// Whether [`paged_decode_split`] takes this query and pool pair:
+        /// CUDA, head dim 256 or 512, whole GQA groups, a bf16, f16 or f32
+        /// query and a pool of the same dtype, a 16-bit pool under an f32
+        /// query, or FP8 E4M3 bytes.
+        fn paged_decode_split_eligible(q: &MlxArray, k_pool: &MlxArray, v_pool: &MlxArray) -> bool;
+
+        /// Single-query paged decode attention on CUDA, the paged
+        /// counterpart of the dense SDPA overlay's split/combine kernels.
+        /// Reads the v2 CSR page table and returns `[B, Hq, 1, D]` in `q`'s
+        /// dtype. `scale` carries an FP8 pool's K scale as for v2; its V
+        /// scale stays with the caller.
+        #[allow(clippy::too_many_arguments)]
+        fn paged_decode_split(
+            q: &MlxArray,
+            k_pool: &MlxArray,
+            v_pool: &MlxArray,
+            indices: &MlxArray,
+            indptr: &MlxArray,
+            last_page_len: &MlxArray,
+            first_page_offset: &MlxArray,
+            scale: f32,
+        ) -> Result<UniquePtr<MlxArray>>;
+
         /// True when the resolved GPU backend has ports of all three
         /// paged-attention kernels: the v1 decode kernel, the v2 partial kernel
         /// and the merge kernel. Answered from the kernels' own `KernelPorts`
@@ -2000,6 +2042,51 @@ mod ffi {
         /// build and on the CPU device of a GPU build, where a custom kernel
         /// throws.
         fn fused_add_rms_norm_available() -> bool;
+
+        /// Fused Gemma sandwich norms, CUDA only (`gemma_norm.cpp`):
+        /// `new_residual = residual + rms_norm(h, w1)` and
+        /// `normed = rms_norm(new_residual, w2)` in one kernel. Returns false,
+        /// leaving the outputs alone, when the inputs are not eligible.
+        #[allow(clippy::too_many_arguments)]
+        fn gemma_norm_add_norm(
+            h: &MlxArray,
+            residual: &MlxArray,
+            w1: &MlxArray,
+            eps1: f32,
+            w2: &MlxArray,
+            eps2: f32,
+            new_residual_out: &mut UniquePtr<MlxArray>,
+            normed_out: &mut UniquePtr<MlxArray>,
+        ) -> Result<bool>;
+
+        /// `out = (residual + rms_norm(h, w)) * scale` in one kernel, CUDA
+        /// only. Returns false when the inputs are not eligible.
+        fn gemma_norm_add_scale(
+            h: &MlxArray,
+            residual: &MlxArray,
+            w: &MlxArray,
+            eps: f32,
+            scale: &MlxArray,
+            out: &mut UniquePtr<MlxArray>,
+        ) -> Result<bool>;
+
+        /// `gemma_norm_add_scale` plus `normed = rms_norm(out, w2)`, the next
+        /// decoder layer's input norm, in the same kernel. CUDA only.
+        #[allow(clippy::too_many_arguments)]
+        fn gemma_norm_add_scale_norm(
+            h: &MlxArray,
+            residual: &MlxArray,
+            w: &MlxArray,
+            eps: f32,
+            scale: &MlxArray,
+            w2: &MlxArray,
+            eps2: f32,
+            out: &mut UniquePtr<MlxArray>,
+            normed_out: &mut UniquePtr<MlxArray>,
+        ) -> Result<bool>;
+
+        /// Whether the fused Gemma sandwich-norm kernels can run.
+        fn gemma_norm_fused_available() -> bool;
 
         /// Fused q/k RoPE + KV-append-layout kernel (issue #905).
         ///
@@ -5364,6 +5451,9 @@ mod cuda_test_serialization_tests;
 #[cfg(test)]
 #[path = "fused_norm_parity_tests.rs"]
 mod fused_norm_parity_tests;
+#[cfg(test)]
+#[path = "gemma_norm_tests.rs"]
+mod gemma_norm_tests;
 
 // Experimental cuda-oxide route behind the fused residual-add RMSNorm kernel
 // (#2833). Present only in a build made with

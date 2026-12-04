@@ -1,0 +1,906 @@
+# Gemma 4 31B NVFP4 on sm_100: optimization report
+
+Running record of the work to raise `gemma-4-31b-it-nvfp4` throughput on NVIDIA B200 (sm_100), with B300 (sm_103) as the second target. Each step records the hypothesis, the measurement, and the outcome, including attempts that did not pay off, so the method can be reapplied to other models and other datacenter Blackwell parts.
+
+Every measurement in this report is also a row in [`Gemma4_sm100_Optimization_Runs.csv`](Gemma4_sm100_Optimization_Runs.csv) (one row per run and metric, with the step, variant, build profile and CUDA graph setting), so progress charts can be drawn from it directly. The microbenchmark used in Step 2 is `scripts/bench/fp4_gemv_microbench/fp4_gemv_bench.cu`.
+
+## Summary
+
+Release build, B200, back to back on the same checkpoint copy. "Shipped default" sets every switch this work added to its off value and turns CUDA graphs off, which is what the base commit did for Gemma 4.
+
+| Configuration | pp512 prefill | tg128 decode after 512 | pp2048 prefill | tg128 decode after 2048 |
+|---------------|---------------|------------------------|----------------|-------------------------|
+| Shipped default | 2920 tok/s | 51.7 tok/s | 4335 tok/s | 45.3 tok/s |
+| This branch, default | **4491 tok/s** (1.54x) | **83.1 tok/s** (1.61x) | **7655 tok/s** (1.77x) | **79.6 tok/s** (1.76x) |
+| This branch, `MLXCEL_NVFP4_W4A4_PREFILL=1` | 10304 tok/s (3.53x) | 83.3 tok/s | 11223 tok/s (2.59x) | 74.0 tok/s (one run) |
+
+Steps 2, 4, 5 and 6 keep W4A16 numerics and change only fp32 summation order; Step 3 changes nothing numerically; Step 7 quantizes activations and is opt-in.
+
+## Against vLLM and SGLang (serving)
+
+Same checkpoint copy, one B200, OpenAI chat endpoint, `vllm bench serve` as the client for all three engines (random dataset, 512 input and 128 output tokens, `--ignore-eos`, 16 prompts at concurrency 1 and 4x concurrency otherwise, after a warmup batch). vLLM 0.34.0 (torch 2.14 cu130) ran with `--quantization modelopt --max-model-len 8192 --gpu-memory-utilization 0.85` and chose an FP8 KV cache from the checkpoint, the FlashInfer TRT-LLM attention kernels and full CUDA graphs. SGLang 1.0.0 ran with `--quantization modelopt_fp4 --context-length 8192 --mem-fraction-static 0.85`, `trtllm_mha` attention and decode CUDA graphs. mlxcel is this branch's `test-fast` build.
+
+| Engine | TPOT, c=1 | TTFT, c=1 | Output tok/s, c=1 | c=8 | c=32 | TPOT, c=32 |
+|--------|-----------|-----------|-------------------|-----|------|------------|
+| SGLang 1.0.0 | **6.90 ms** | 67.7 ms | 135.6 | **921.8** | 2390.1 | **9.48 ms** |
+| vLLM 0.34.0 | 8.18 ms | **30.8 ms** | 119.7 | 827.4 | **2531.7** | 10.43 ms |
+| mlxcel-server, `--parallel 32 --ctx-size 65536` | 22.54 ms | 171.7 ms | 42.1 | 99.5 | 153.0 | 187.55 ms |
+| mlxcel-server, defaults (4 slots) | 24.02 ms | 631.3 ms | 34.7 | 93.1 | 91.4 | 40.65 ms |
+| mlxcel-bench-decode (engine path, not a server) | 12.0 ms | 113 ms prefill | 83 | | | |
+
+The served path is the gap. Single-stream server decode (22.5 ms) is almost twice the engine path's (12.0 ms), and batched decode cost grows close to linearly with the batch (22.5, 74.9 and 187.6 ms per step at 1, 8 and 32 rows), where vLLM and SGLang stay between 6.9 and 10.4 ms. Making mlxcel faster than vLLM starts with the server's batched decode path, then single-stream decode and prefill.
+
+Published numbers for this model on B200 or B300 at batch 1 do not exist that we could find: the only B200 figure for the NVFP4 checkpoint is NVIDIA's Dynamo / TensorRT-LLM agentic run at concurrency 192 with MTP (57 tok/s per user, 1097 output tok/s per GPU, 64K median input; https://docs.nvidia.com/dynamo/latest/recipes/gemma-4-31b). The nearest single-user points are a vendor page reporting 110 tok/s for the NVFP4 checkpoint under vLLM on one GB300 and SGLang's cookbook reporting 79.6 tok/s for 31B on two H200 at TP2.
+
+### Option mapping
+
+| vLLM | mlxcel | Notes |
+|------|--------|-------|
+| `max_num_seqs` | `--parallel` (slots) and `--max-batch-size` (concurrent decode rows) | Auto resolves to 4 slots, which capped the default run at 4 concurrent requests. |
+| `max_num_batched_tokens` | no single knob: `--prefill-chunk-size` / `-b` (2048, 512 while others decode), `--max-batch-prefill` (prompts per batched prefill, 4), `--max-batch-prefill-tokens` (padded-token cap) | vLLM mixes decode tokens and prefill chunks in one step under one token budget; mlxcel alternates decode ticks and prefill chunks (`--prefill-grant-interval`; a mixed step exists only as the experimental `MLXCEL_MIXED_STEP`). |
+| `max_model_len` | `--ctx-size` / `-c` | Split evenly over explicit `--parallel` slots; one shared budget under auto/unified. |
+| `gpu_memory_utilization` | `--kv-cache-budget` | Paged KV pool cap. |
+| `kv_cache_dtype` | `--cache-type-k` / `--cache-type-v` | vLLM took FP8 from the checkpoint; mlxcel defaulted to fp16. |
+
+### Why 32 slots ran out of memory in mlxcel but not in vLLM
+
+`--parallel 32` with the default context, and also with `--ctx-size 262144` (8192 tokens per slot), failed every request including the 2-token warmup with `cudaMallocAsync ... out of memory`, and an explicit `--kv-cache-budget 60000000000` did not help. The startup log points at the fused paged-decode slab: "8192 blocks per layer" for 32 slots of 8192 tokens, allocated for all 60 layers in fp16. At 32 tokens x 16 heads x 256 x 2 (K and V) x 2 bytes = 524 KB per block that is about 257 GB, more than the GPU. With 2048 tokens per slot (`--ctx-size 65536`) the slab is 2048 blocks per layer, about 64 GB, and the server ran at 91 GB in use.
+
+vLLM fits the same request in 0.85 of the GPU because its hybrid KV manager gives the 50 sliding-window layers only their 1024-token window, keeps the cache in FP8, and grows the pool by block rather than preallocating each slot's maximum. mlxcel sizes the slab as if every layer were full attention at the slot's whole window, in fp16, and the `auto` block budget it logs (about 2.6M blocks) does not reflect the memory actually available. Both are open items below.
+
+## Environment
+
+| Item | Value |
+|------|-------|
+| GPU | NVIDIA B200, compute capability 10.0, 179 GiB HBM3e |
+| Host | 8 CPU cores (cgroup cpuset of a 224-core host), Ubuntu 24.04.4 |
+| CUDA | 13.4 (driver 615.71.09) |
+| mlxcel | 0.9.0, branch base `339ad1f7` |
+| Build | `cargo build --release --features cuda` (auto-detected `MLX_CUDA_ARCHITECTURES=100`) |
+| Checkpoint | [`nvidia/Gemma-4-31B-IT-NVFP4`](https://huggingface.co/nvidia/Gemma-4-31B-IT-NVFP4), ModelOpt 0.37.0, copied to local disk |
+| Harness | `mlxcel-bench-decode`, synthetic 512-token prompt, 128 generated tokens, `--ignore-eos`, greedy (pp512/tg128, same shape as the GB10 sweep) |
+
+Build prerequisite found on this host: the MLX CMake configure fails with `LAPACK_INCLUDE_DIRS` NOTFOUND until `liblapacke-dev` is installed (already documented in `docs/installation.md`).
+
+## Checkpoint anatomy and the decode byte budget
+
+The checkpoint is ModelOpt NVFP4 (W4A4 calibration: `weight_scale`, `weight_scale_2` and a static `input_scale` per linear, FP8 KV cache declared). ModelOpt excluded every `self_attn` projection and the tied `lm_head` from quantization, so they stay bf16. mlxcel loads it without conversion: the direct triplet transcode turns each ModelOpt linear into MLX native NVFP4 at load, bit-exact.
+
+Bytes streamed per decoded token, from the shard headers:
+
+| Component | Format | Bytes per token |
+|-----------|--------|-----------------|
+| MLP gate/up/down, 60 layers | NVFP4 (group 16, e4m3 scales) | about 11.7 GB |
+| Attention q/k/v/o, 60 layers | bf16 | about 17 GB |
+| Tied `lm_head` (262144 x 5376) | bf16 | about 2.8 GB |
+
+At the B200's 8 TB/s that is a single-stream ceiling of roughly 250 tok/s. More than half of the bytes are the unquantized attention projections.
+
+## Step 0: baseline
+
+| Run | Prefill pp512 (tok/s) | Decode tg128 (tok/s) |
+|-----|-----------------------|----------------------|
+| release, CUDA graphs off (default for Gemma 4, #688) | 2900 | 51.3 |
+| release, `MLX_USE_CUDA_GRAPHS=1` | 2990 | 63.7 |
+| test-fast profile, graphs off | 2904 | 51.7 |
+| test-fast profile, graphs on | 2951 | 59.0 |
+
+Notes:
+
+- Greedy output with CUDA graphs on is coherent and token-identical to graphs off on this host (80-token sample). The #688 collapse did not reproduce on sm_100 at this commit; re-enabling capture for Gemma 4 is a candidate, pending a wider determinism check.
+- A first release run on the NFS-backed copy measured 60.3 tok/s with graphs off; later runs on the local copy measured 51.3 repeatedly. Unexplained so far; every comparison below uses back-to-back runs on the same copy.
+- `test-fast` matches release for prefill and for graphs-off decode, but trails it by about 7% with graphs on, where host-side graph building is a larger share. Use `test-fast` for correctness iteration only and quote release numbers.
+- Model load takes 120 to 180 s whether the checkpoint is on NFS or local disk, so the time goes into the load path itself (transcode), not I/O.
+
+## Step 1: where decode time goes
+
+`nsys profile -t cuda,nvtx` over the measured 64-token decode window (graphs off), summarized per token:
+
+| Kernel | Launches per token | GPU time per token | Share |
+|--------|--------------------|--------------------|-------|
+| `fp_qmv_single` (NVFP4 MLP GEMV) | 177 | 7.78 ms | 41.8% |
+| `gemv_single` (bf16 attention and `lm_head`) | 227 | 3.70 ms | 19.9% |
+| `rms_norm_small` | 414 | 2.44 ms | 13.1% |
+| `kernel_sdpav_1pass` | 49 | 1.33 ms | 7.1% |
+| rope, elementwise, copies | about 750 | about 2.0 ms | about 11% |
+
+The GPU is busy 97.2% of the decode window (18.6 ms of kernel time in a 19.1 ms token), so decode is kernel-time bound, not launch or host bound. The NVFP4 GEMV streams its 11.7 GB at about 1.5 TB/s, a fifth of the HBM bandwidth.
+
+Nsight Compute is not usable in this container: performance counters are restricted by the host driver (`ERR_NVGPUCTRPERM`, also under `sudo`). Kernel analysis below therefore uses a standalone microbenchmark.
+
+## Step 2: NVFP4 GEMV on tensor cores
+
+Microbenchmark: the exact decode shapes (gate/up 21504 x 5376, down 5376 x 21504, NVFP4 group 16, bf16 activations), eight weight copies rotated per iteration so every launch streams from HBM rather than the 126 MB L2, error measured against an fp64 host reference. Times are per launch.
+
+| Variant | gate/up | down | Outcome |
+|---------|---------|------|---------|
+| upstream `fp_qmv_single` (in-model, from nsys) | about 44 us | about 44 us | one warp per row, 16 B weight load per lane per step |
+| load-only, same access pattern, no math | 10.8 us (6.0 TB/s) | 10.8 us (6.0 TB/s) | memory floor |
+| V1: R rows per warp, U-step unrolled loads, f16 bit-trick dequant, fp32 FMA | 29.4 us | 33.3 us | issue bound |
+| V2: V1 with integer-only dequant into the fp32 subnormal range | 32.6 us | 35.3 us | no better; F2F was not the limit |
+| TC1: `mma.sync` bf16, A = bf16(e2m1 x e4m3) via byte-permute LUT, one warp per 16 rows | 40.7 us | 95.9 us | too few warps in flight (336 for down) |
+| TC2: TC1 with K split across the warps of a block | 29.1 us | 35.5 us | issue bound again: about 5.2 instructions per weight, 100 PRMT and 64 LOP3 per step |
+| TC3: TC2 with scales and x staged in shared memory | 30.7 us | 36.9 us | no gain |
+| **TC4: f16 `mma.sync`, hardware `cvt.rn.f16x2.e2m1x2`, x staged once per block as f16 x 2^e** | **21.4 us** | **25.6 us** | selected; about 2 instructions per weight |
+| TC5: TC4 with persistent blocks | 22.1 us | 26.7 us | no gain |
+| TC6: TC4 with several 16-row tiles per block | 20.7 us | 30.5 us | worse for down (fewer blocks) |
+| TC7: TC4 with x converted by a separate kernel | 17.5 us | 24.3 us | the separate kernel costs 3.5 to 7.1 us, so no net gain |
+
+Findings that carry over to other models:
+
+- On B200 the CUDA-core NVFP4 GEMV is bound by instruction issue, not bandwidth: integer and permute instructions issue at half the fp32 rate, and a software e2m1 decode needs several of them per weight.
+- The scattered 2-byte scale loads and the per-lane x loads cost as much as the weights: weights alone 12.2 us, plus scales 13.9 us, plus scales and x 17.4 us in the TC access pattern.
+- `cvt.rn.f16x2.e2m1x2` exists only on architecture-specific targets (`sm_100a`, `sm_103a`, `sm_120a`, `sm_121a`); `-arch=sm_100a` alone still emitted `compute_100` PTX that rejects it, so the build needs `-gencode arch=compute_100a,code=sm_100a`.
+- e2m1 times an e4m3 block scale has at most six significant bits and stays in f16's normal range (2^-10 to 2688), so pre-scaling the weight in f16 is exact and the mma k slots of one lane may come from different scale groups.
+- The activation vector is converted to f16 times a power of two chosen from its largest magnitude, which keeps every bf16 input exact; only the fp32 accumulation order differs from the stock kernel.
+
+### Integration
+
+`src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu` overlays the upstream file with TC4 as `fp_qmv_tc_single`. It is selected for compute capability 10.x, nvfp4 (group 16), a single input row, `K % 128 == 0`, `N % 16 == 0` and f16 or bf16 activations, with 4, 8 or 16 warps per block chosen from K; `MLXCEL_FP_QMV_TC=0` restores the stock kernel. `src/lib/mlxcelverse/CMakeLists.txt` adds the architecture-specific image to that one translation unit, as it already did for `fp_quantize.cu`; a plain image keeps a byte-permute software unpack so the kernel stays correct there.
+
+Model, pp512/tg128, release build, two repetitions each:
+
+| Arm | Graphs off decode | Graphs on decode | Prefill |
+|-----|-------------------|------------------|---------|
+| `MLXCEL_FP_QMV_TC=0` (stock) | 51.73, 51.29 tok/s | 63.15, 63.31 tok/s | 2904 to 2975 tok/s |
+| TC4 | 61.70, 57.24 tok/s | **79.36, 79.45 tok/s** (+26%) | 2737 to 2983 tok/s |
+
+With graphs off the decode rate moves with host state between repetitions; with graphs on it repeats to 0.1%. nsys with graphs off puts the NVFP4 GEMV at 4.53 ms per token (25.6 us per launch, against 7.78 ms before) and total kernel time at 15.32 ms per token (was 18.60).
+
+### Validation
+
+- Microbenchmark: relative error against the fp64 reference is 1.64e-3 (gate/up) and 1.66e-3 (down) for both the stock arithmetic and TC4; both are the bf16 rounding of the output.
+- Greedy generation through `mlxcel-server`, 8 prompts, up to 200 tokens, stock against TC4: 5 of 8 identical over the whole length; the other 3 first differ at tokens 76, 117 and 150, each at a near-tie (the chosen token's logprob is -0.625 to -0.75 in both arms).
+- The teacher-forced `examples/logit_trace` did not compile on the branch base (`Gemma4MtpTargetAdapter::new_with_block_size` was renamed in #3643; main fixed the same call in #3659). Once built, its absolute NLL on raw markdown looked implausible (31B mean NLL 8.3, top-1 25%; e4b 5.9, 36%) and was first read as a harness defect. It is not one: the mlx-lm reference script (`scripts/mlx_lm_logit_trace.py`, run with `mlx[cuda13]` 0.32.5 on this host) scores `gemma-4-e4b-it-4bit` at NLL 5.936 and 36% top-1 against mlxcel's 5.921 and 36%, and on easy text both checkpoints are where a healthy model is (counting: 31B NLL 0.15 and 95% top-1; README prose: 31B 75% top-1, e4b 79%). These instruction-tuned checkpoints assign high loss to raw text they do not continue; the trace is usable for comparing arms, which is what it is for.
+
+## Step 3: CUDA graphs for Gemma 4 on compute capability 10.x
+
+Gemma 4 loads forced `MLX_USE_CUDA_GRAPHS=0` on every CUDA device because of #688, a decode collapse to `<pad>` observed on GB10 (12.1) whose root cause was never found. On the B200 it does not reproduce:
+
+- Greedy output through `mlxcel-server` with graphs on is token-identical to graphs off for all 8 prompts (200 tokens each), on a first pass and on a repeated pass. A repeated pass differs from the first pass at token 38 of one prompt in both arms alike; that comes from the prompt-prefix cache changing the prefill of a repeated prompt, not from graph capture.
+- Captured decode is the faster configuration by a wide margin: 63.2 against 51.7 tok/s on the stock kernels and 79.4 against 61.7 (57.2) with TC4.
+
+A side observation that changes how to read profiles: with graphs on the step takes 12.6 ms, less than the 15.3 ms of kernel time nsys measures with graphs off. Small kernels run much shorter back to back inside a graph (a single-row 5376-wide RMSNorm measures 1.75 us in a captured microbenchmark against 6.1 us per launch in the uncaptured model), and independent nodes can overlap. Graphs-off kernel times therefore overstate the small kernels, and `--cuda-graph-trace=node` slows the captured step down to 54.6 tok/s, so neither is a faithful per-kernel breakdown of the configuration that ships.
+
+`cuda_graph_hazard_cleared_on` in `src/loading/mod.rs` now leaves capture on for Gemma 4 when the device reports compute capability 10.x (B200, B300); GB10 and every other or unknown capability keep the #688 default, and an explicit `MLX_USE_CUDA_GRAPHS` still wins either way. Result with no environment set: 80.33 tok/s decode, 2964 tok/s prefill (test-fast build).
+
+## Step 4: split short-KV decode attention across the GPU
+
+`kernel_sdpav_1pass` took about 27 us per sliding-window layer, 1.3 ms per token, to read roughly 10 MB of keys and values at a 640-token context. Its grid is one 1024-thread block per query head and row, 32 blocks for Gemma 4 31B on a 148-SM B200. Upstream switches to the 2-pass kernel (keys split over 32 more blocks) only above 1024 keys, which a 1024-token sliding window never reaches.
+
+The SDPA overlay now sends decode to the 2-pass kernel on compute capability 10.x when the 1-pass grid would be under 64 blocks and the KV length is at least `MLXCEL_SDPA_VECTOR_SPLIT_MIN_KL` (default 256; 0 restores upstream behaviour).
+
+| Arm | tg128 decode |
+|-----|--------------|
+| `MLXCEL_SDPA_VECTOR_SPLIT_MIN_KL=0` | 79.48 tok/s |
+| default (split from 256 keys) | **82.95 tok/s** (+4.4%) |
+
+The 2-pass kernel sums the softmax in a different order. With the split forced on from 16 keys (so the short validation prompts reach it), greedy output through `mlxcel-server` matches the 1-pass arm for 4 of 8 prompts; the other 4 first differ at tokens 20, 117, 119 and 150, each a near-tie (chosen-token logprob -0.625 to -1.0 in both arms).
+
+## Step 5: multi-row NVFP4 GEMV for verify blocks and small batches
+
+With the Gemma 4 31B assistant drafter (`mlx-community/gemma-4-31B-it-assistant-bf16`, 926 MiB), MTP speculative decoding measured 53.1 tok/s at block 4, below classic decode. A verify forward runs the MLP at M = 4, and the stock `fp_qmv_single` handles M > 1 by launching one grid row per input row, each streaming the whole weight again: a verify block paid four MLP weight reads.
+
+`fp_qmv_tc_multi` puts up to eight input rows in the eight columns of the mma B operand, so the weights are read once. It builds A as bf16(e2m1 x e4m3), exact like the f16 product of the single-row kernel, and takes x as bf16 directly, so it needs no shared-memory stage. Its k order, warp split and accumulation match `fp_qmv_tc_single`, and a microbenchmark confirms the outputs are bit-identical to the single-row kernel for every row (0 mismatches over both shapes, with 30x outliers in x). That keeps a verify block byte-identical to the decode steps it replaces, which the MTP exactness probe requires.
+
+| Microbenchmark | gate/up 21504 x 5376 | down 5376 x 21504 |
+|----------------|----------------------|-------------------|
+| per-row kernel, M = 2 | 431.9 us | 545.9 us |
+| `fp_qmv_tc_multi`, M = 1 to 8 | 34.4 to 34.9 us | 41.1 to 41.5 us |
+
+MTP, `speculative_bench` default prompt, 256 tokens (classic decode on the same prompt: 89.1 tok/s):
+
+| Arm | Block | tok/s | Acceptance | Mean accepted |
+|-----|-------|-------|------------|---------------|
+| stock multi-row (`MLXCEL_FP_QMV_TC=0`) | 4 | 53.1 | 59.3% | 1.78 |
+| `fp_qmv_tc_multi` | 2 | 75.3 | 83.3% | 0.83 |
+| `fp_qmv_tc_multi` | 3 | 79.6 | 67.6% | 1.35 |
+| `fp_qmv_tc_multi` | 4 | 78.8 | 61.3% | 1.84 |
+
+MTP is still slower than classic decode on this host. A round at block 4 emits about 2.84 tokens and costs about 3.2 classic steps. nsys (graphs off) shows the GPU busy only 68% of the MTP window and the multi-row kernel at 38.5 us per call against 21 to 25 us for the single-row one. The next levers are a hardware-unpack (f16) multi-row kernel that keeps the bit identity, and the host time between drafter and verify launches.
+
+An f16 multi-row variant with the hardware unpack and a per-row power-of-two x scale is also bit-identical to the single-row kernel and is 10 to 15% faster at M = 2 to 4 (31.5 against 36.0 us for gate/up at M = 4) but slower at M = 8 (49.6 against 41.6 us for down). The MTP window is host bound, so that saves about 0.7 ms of a 36 ms round; it was not integrated.
+
+The multi-row kernel also serves small decode batches in `mlxcel-server`. Eight concurrent greedy requests match their sequential outputs for 5 of 8 prompts with it, and 7 of 8 without it (`MLXCEL_FP_QMV_TC=0`); batched decode was not row-invariant before this change either, since other batched ops (cuBLAS GEMMs at M = 8, batched attention) change the arithmetic, and the multi-row kernel is row-invariant by construction.
+
+## Step 6: NVFP4 prefill through dequantize + cuBLASLt
+
+nsys over a 2048-token prefill: `qmm_sm80_kernel` is 63% of the kernel time, 1.72 ms per 2048 x 21504 x 5376 projection, about 275 TFLOPS. It is the Ampere-generation `mma.sync` kernel with the dequantization inside its mainloop. The other large item is `ternary_g_nd` (11%, 233 us per call), left for later.
+
+For NVFP4 `QuantizedMatmul` calls with at least `MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS` input rows (default 64, 0 disables) on compute capability 10.x, the quantized overlay now dequantizes the weight to the activation dtype with MLX's own `fp_dequantize` into a temporary and runs a cuBLASLt GEMM. The weights the GEMM sees are exact (e2m1 times e4m3 is exact in bf16 and f16), so the numerics stay W4A16; only the fp32 accumulation order changes. A 2D transposed weight without a global scale is required, which is how the Gemma 4 sidecar layout arrives.
+
+| Workload | `qmm_sm80` | dequant + cuBLASLt |
+|----------|------------|--------------------|
+| pp512 prefill | 2933 tok/s | **4536 tok/s** (+55%) |
+| pp2048 prefill | 4430 tok/s | **7661 tok/s** (+73%) |
+| tg128 decode after pp512 | 82.56 tok/s | 82.58 tok/s |
+
+Validation: with the path forced from 2 rows (so the short validation prompts take it), greedy output through `mlxcel-server` matches the `qmm_sm80` arm for 4 of 8 prompts over 200 tokens; the other 4 first differ at tokens 117 to 167, each a near-tie (chosen-token logprob -0.625 to -0.75).
+
+The native FP4 tensor-core path (W4A4 through cuBLASLt block-scaled `qqmm`, with the checkpoint's `input_scale`) is the next step for prefill; the GEMM above runs on bf16 tensor cores, and B200's FP4 rate is about four times that.
+
+## Step 7: native FP4 prefill (W4A4), opt-in
+
+`MLXCEL_NVFP4_W4A4_PREFILL=1` sends the same prefill-sized NVFP4 calls to the block-scaled FP4 tensor cores, following upstream `QQMatmul`: a device-side tensor amax of x, `fp_quantize` of x to NVFP4 with that amax as its global scale, both scale planes swizzled into cuBLASLt's 128 x 4 tiles, and `qqmm_impl` with alpha = amax / (448 x 6). The weight's own e4m3 block scales are absolute here because the ModelOpt `weight_scale_2` stays outside, so the weight side gets a unit global scale of 448 x 6.
+
+Two defects showed up on the way, and both generalise beyond this model:
+
+- **Scalars in the managed small pool.** The CUDA allocator serves 8-byte and smaller requests from a `cudaMallocManaged` pool. With 4-byte amax, alpha and beta buffers, the amax atomics took 7.5 ms per call and every GEMM added synchronous copies: 364 tok/s for pp512. The scalars are now 16-byte buffers. Upstream `QQMatmul` allocates its alpha and beta with `sizeof(float)` the same way.
+- **One node per registration.** The CUDA encoder clears its registered inputs and outputs every time it adds a node, and orders nodes by those registrations. Registering the amax buffer once for two launches left the reduction unordered against its initialisation and against the kernel writing x, so on some calls amax was 0 and the GEMM returned zeros; the model output collapsed. Each launch now registers its own inputs and outputs.
+
+`src/lib/mlxcel-core/examples/nvfp4_w4a4_probe.rs` checks the NVFP4 `QuantizedMatmul` paths against `x @ dequantize(w).T` in f32 for 1, 4, 64 and 256 rows (`PROBE_SHAPES`, `PROBE_ROWS`, `PROBE_OUTLIER` adjust it). With W4A4 off, every path (single-row and multi-row tensor-core GEMV, dequantize + cuBLASLt) measures 1.66e-3, the bf16 rounding of the output. With W4A4 on, the error is 9.5e-2 for gaussian x and 5.2e-2 to 6.9e-2 with 100x outlier channels, the cost of 4-bit activations, consistent over repeated runs.
+
+| Workload | W4A16 (Step 6) | W4A4 |
+|----------|----------------|------|
+| pp512 prefill | 4552 tok/s | **10069 tok/s** (2.2x) |
+| pp2048 prefill | 7662 tok/s | **11253 tok/s** (1.47x) |
+
+Greedy output with W4A4 forced from 2 rows is coherent for all 8 prompts and identical to the W4A16 arm for 2; the others first differ at tokens 5 to 25, earlier than any W4A16-preserving step, because every prompt token's MLP input is now 4-bit. Whether that costs quality needs a teacher-forced measurement; until one is recorded here, W4A4 stays off by default.
+
+## Step 8: multi-row GEMV up to 32 rows for server batched decode
+
+nsys over 25 s of the server decoding 8 concurrent requests showed the GPU busy 25% of the time. Of the kernel time, 55% was `qmm_sm80_kernel` at 212.6 us per call: a batched decode step folds its rows into M = 8, which is not below the `qmv_below` cutoff of 8, so the MLP went to the Ampere-style GEMM. The host side spent 3.45 s in 43169 `cudaFree` calls and 2.93 s in `cudaGraphExecUpdate`.
+
+`fp_qmv_tc_multi` now carries up to four groups of eight B columns that share each dequantized A fragment, so 2 to 32 rows read and unpack the weights once. `QuantizedMatmul::eval_gpu` sends NVFP4 calls with 2 to 32 rows on compute capability 10.x to it ahead of the other paths, and the dequantize + cuBLASLt path now starts at 33 rows (`MLXCEL_NVFP4_DEQUANT_GEMM_MIN_ROWS` default 33). The probe confirms every row count from 1 to 32 at 1.66e-3 relative error, with each row bit-identical to the same row launched alone.
+
+| mlxcel-server, `--parallel 32 --ctx-size 65536` | c=1 | c=8 | c=32 |
+|-------------------------------------------------|-----|-----|------|
+| TPOT before | 22.54 ms | 74.89 ms | 187.55 ms |
+| TPOT after | 23.10 ms | **50.27 ms** | **144.02 ms** |
+| Output tok/s before | 42.1 | 99.5 | 153.0 |
+| Output tok/s after | 41.1 | **142.9** | **191.9** |
+
+The remaining gap to vLLM and SGLang (8 to 10 ms TPOT at the same concurrency) is host time: synchronous frees and per-step graph updates.
+
+## Step 9: release the allocator cache between server steps only under memory pressure on CUDA
+
+The batch scheduler released MLX's whole buffer cache after every prefill (and after snapshot boundaries, model-owned slot releases and the warm-up), so the next decode step allocated its buffers again and updated every captured graph whose addresses moved. The decode loops already avoid this on CUDA (`MLXCEL_CACHE_CLEAR_INTERVAL` defaults to 0 there, #627); the scheduler's release was the remaining unconditional one. On Metal the release is the right design: it mirrors mlx-lm's `BatchGenerator` (a `mx.clear_cache()` per prefill chunk), bounds unified-memory residency, and an M1 Ultra measurement showed no decode cost even from releasing every step.
+
+`mlxcel_core::memory::clear_cache_between_steps` now takes the policy from `MLXCEL_STEP_CACHE_CLEAR`: `pressure` by default on CUDA (release only above 80% of the allocator limit), `always` elsewhere. All seven scheduler call sites use it.
+
+| mlxcel-server, `--parallel 32 --ctx-size 65536` | c=1 TPOT | c=8 TPOT | c=32 TPOT |
+|-------------------------------------------------|----------|----------|-----------|
+| `always` (before) | 23.10 ms | 48.64 ms | 153.23 ms |
+| `pressure` | **17.89 ms** | **42.58 ms** | 190.54 ms |
+| `pressure` + `MLXCEL_CACHE_LIMIT=16GB` | | 43.07 ms | **138.81 ms** |
+
+At 32 concurrent requests the GPU sat at 172 to 175 GB of 179 GB in every arm, also with `--kv-cache-budget 30000000000`, so the KV pool is not what fills memory: MLX's buffer cache keeps freed buffers up to 95% of device memory, and batched decode changes its buffer sizes every step (rows and KV lengths move), so the cache reaches the limit and the allocator releases and reallocates under load. Bounding the cache (`MLXCEL_CACHE_LIMIT=16GB`, GPU at 129 GB) brought c=32 to 138.8 ms. A profile at c=8 after this step still shows 99.7k `cudaFree` and 99.4k `cudaMallocManaged` calls and 1.04M `cudaGraphAddKernelNode` calls in the window, with graphs executing 16.6% of the time.
+
+That is the structural gap to vLLM and SGLang, which plan memory once at startup, keep a fixed KV pool sized per layer type (sliding layers hold only their window, FP8 KV), replay CUDA graphs captured per padded batch-size bucket with fixed input buffers, run each decode step's attention and GEMMs for the whole batch in single launches, and overlap the scheduler's host work with the GPU. mlxcel's server builds a new graph and new buffers per step.
+
+## Main regression from #3334 (fixed upstream in #3676)
+
+After rebasing on main the engine-path decode fell from 83 to 60 tok/s on this branch. Bisected on the stock arm (every switch this branch adds turned off, CUDA graphs on): the parent of #3334 decodes at 63.16 and 63.14 tok/s, #3334 itself at 49.94 and 51.02. #3334 put FP16 Gemma 3 and Gemma 4 sliding layers in window-bounded paged blocks on every backend. On CUDA that replaced one `sdpa_vector` per sliding layer (1.34 ms per token) with a paged-attention plus merge kernel pair (about 2.2 ms), and the paged v2 launcher builds four host arrays per layer per step, which land in managed memory and force graph updates: the GPU went from 96.6% to 77.9% busy. Issue #3675 and PR #3676 (merged) default paged sliding off on CUDA (`MLXCEL_PAGED_SLIDING`), and the branch rebased on it decodes at 83.25 and 83.15 tok/s again. Making the paged path fast on CUDA is #3667 and #3668 under epic #3671.
+
+## Step 10: requantize the bf16 attention projections (opt-in)
+
+`MLXCEL_DENSE_ATTN_QUANT=mxfp8|nvfp4` requantizes the dense text attention projections at load and registers their layout so Gemma 4's `quant_params_for` loads them (an 8-bit group-32 plane has the same packed shape as a 4-bit group-64 one, so the shapes alone cannot tell). The dequantize + cuBLASLt prefill path now also takes MXFP8.
+
+| Attention projections | pp512 prefill | tg128 decode | Resident | Trace vs bf16: top-1 changes on decided positions (gap >= 2) |
+|-----------------------|---------------|--------------|----------|----------------------------------------------------|
+| bf16 (checkpoint) | 4444 tok/s | 84.2 tok/s | 32.6 GB | |
+| MXFP8 | 3658 tok/s | 87.8 tok/s | 24.4 GB | 0.68% (2 of 295), none above a gap of 3.1 |
+| NVFP4 | 3768 tok/s | 90.6 tok/s | 20.5 GB | 14.9% (44 of 295), some above a gap of 10 |
+
+The trace uses chunk mode (64 tokens x 8 chunks of README prose, no separate prefill); the weights it compares are the same ones decode multiplies, since every dequantization involved is exact. NVFP4 attention changes decided predictions, which is presumably why ModelOpt excluded attention from quantization; MXFP8 changes only near-ties. The decode gain is small because, with CUDA graphs on, decode is no longer dominated by attention weight bytes, and prefill pays a dequantization per attention projection. It stays opt-in; MXFP8 is the safer choice.
+
+## Step 11: where the NVFP4 GEMV time goes (investigation, no code change)
+
+With CUDA graphs on, the TC4 GEMV takes 22.1 us for gate/up (21504 x 5376) and 29.5 us for down (5376 x 21504), 2.9 and 2.2 TB/s. A read-only kernel streaming the same 65 MB reaches 11.7 us (5.2 TB/s); at 1.4 GB it reaches 6.9 TB/s, so a 65 MB read cannot reach peak bandwidth on its own. Ablations of the TC4 kernel in the microbenchmark (gate/up shape, per launch):
+
+| Variant | Time | Reading |
+|---------|------|---------|
+| TC4 as shipped | 22.1 us | |
+| without the x / scale staging prologue | 22.8 to 26.0 us depending on data | the prologue costs 3 to 5 us |
+| without the e2m1 unpack and scale multiply | 25.8 us (from 27.2 in the same run) | about 1.5 us |
+| without the `mma.sync` instructions | 27.1 us (from 28.8) | about 1.7 us |
+| weight loads only (no prologue, unpack, mma or shared-memory reads) | 22.0 us (from 30.1) | the loads alone take as long as the whole kernel |
+| software prefetch, 2 or 4 steps in flight | 26.1, 24.1 us | slower |
+| each warp takes 2 to 7 consecutive steps | 22.3 to 32.2 us | no gain |
+| a block owns 2 to 8 row tiles and stages x once | 24.6 to 30.9 us | slower |
+| weights re-laid out in fragment order (each warp load reads 512 contiguous bytes) | 21.7 us (w4), 21.1 us (w8); down 23.7 us (w16) | 2 to 20%, bit-identical |
+
+The loads, not the arithmetic, set the time, and adding loads in flight per warp does not shorten it. At about 9 blocks of 4 warps per SM with 1 KB per warp step in flight, Little's law puts the observed load latency at about 1.8 us, twice what the plain read sees. The fragment-ordered layout recovers part of that (down projection 29.5 to 23.7 us) but needs every consumer of the weight, including the prefill dequantization, to read the new layout, so it is parked.
+
+The graph-node trace (`nsys --cuda-graph-trace=node`, 82 decoded tokens) also counts 1759 kernels per decoded token, 29 per layer, 651 of them averaging under 5 us. The microbenchmark floor of a near-empty kernel in a graph is 1.4 us, so kernel boundaries alone account for about 2.5 ms of the 12 ms token. Reducing the kernel count (fusing the norms, RoPE, residual adds and copies around each projection) and overlapping kernel prologues with the previous kernel's tail (programmatic dependent launch) are the next steps; each GEMV kernel's 2 to 5 us ramp is part of the same cost.
+
+## Step 12: what vLLM does differently at batch 1 (reviewed, W4A4 decode parked)
+
+`nsys --cuda-graph-trace=node` over one vLLM 0.34.0 generation (512-token prompt, 128 tokens, same checkpoint, same B200) counts 934 kernels and 8.08 ms of kernel time per decoded token; mlxcel runs 1759 kernels in about 12 ms. Per layer, vLLM runs:
+
+| vLLM kernel | Per token | Time | What it is |
+|-------------|-----------|------|-----------|
+| `Sm100BlockScaledPersistentDenseGemmKernel` (FlashInfer CUTLASS, tcgen05) | 60 | 22.0 us | MLP gate and up as one W4A4 NVFP4 GEMM (43008 x 5376) |
+| `Sm100BlockScaledSplitKGemmKernel` | 60 | 12.8 us | MLP down, W4A4, split-K |
+| `nvjet` 64x8 split-K, 128x8 (cuBLAS) | 70, 50 | 21.1, 28.5 us | bf16 attention projections, q/k/v merged |
+| `triton_red_fused_add_rms_norm_scaled_fp4_quant`, `triton_red_fused_add_mul_rms_norm` | 60 each | 7.8, 8.5 us | residual add, RMSNorm and the FP4 activation quantization in one kernel |
+| `cvt_fp16_to_fp4`, `triton_poi_fused_gelu_mul_scaled_fp4_quant` | 120, 60 | 1.9, 1.7 us | activation quantization, GELU x up fused with it |
+| `fmhaSm100f...QkvE4m3...` (TRT-LLM) | 50 + 10 | 6.9, 9.8 us | attention over an FP8 KV cache |
+| fused q/k norm + RoPE + cache write (`triton_per_fused_...rms_norm...`) | 59 x 3 | 1.4 to 3.6 us | |
+
+Three differences carry the gap. The MLP runs as W4A4 on the tensor cores' FP4 path with gate and up merged (34.8 us per layer against mlxcel's 76.9 us of W16A4 GEMV); the checkpoint's `input_scale` exists for this. Every RMSNorm is fused with the residual add before it and the quantization after it. And q/k norm, RoPE and the KV write are fused per layer.
+
+Exact kernel durations with graphs off (82 tokens) put mlxcel's decode token at: bf16 attention GEMV 3.87 ms, NVFP4 MLP GEMV 4.61 ms, RMSNorm 3.43 ms. The RMSNorm share is the surprise: `rms_norm_small` over one 5376-wide row takes 6.6 us in the model against 1.75 us in a warm-L2 microbenchmark; the norm weight and the input come from L2 or HBM cold after a 65 MB GEMV, and the kernel's two dependent load rounds each pay that latency (a 10 KB cold read adds 2.7 us in isolation). Keeping the weights in managed or device memory makes no difference (7.55 against 7.59 us).
+
+W4A4 decode was tried behind `MLXCEL_NVFP4_W4A4_DECODE=1` (not merged): one kernel computes the tensor amax, the FP4 codes, the tiled block scales and alpha (5.6 us, replacing five kernels that took 14 us), the tiled weight scales are swizzled once and cached, and cuBLASLt runs the block-scaled GEMM (gate/up 15.1 us, down 15.8 + 5.2 us split-K reduce). Kernel time per layer drops from 76.9 to 68.0 us and decode with graphs off rises from 63.8 to 66.1 tok/s, but with graphs on it falls from 83.1 to 73.1 tok/s: each cuBLASLt call is stream-captured into a child graph on every step. The weight-scale cache does not move W4A4 prefill (pp512 10214 against 10434 tok/s, pp2048 11297 against 11252). The W4A4 MLP needs a block-scaled kernel that is a plain graph node, not cuBLASLt; Step 17 replaces cuBLASLt with CUTLASS for that.
+
+## Step 13: fuse the Gemma sandwich norms
+
+Step 12 measured RMSNorm at 3.43 ms of each decoded token with CUDA graphs off: 180 single-row `rms_norm_small` launches at about 6.6 us each in the model against 1.75 us warm in a microbenchmark. The kernel reads the row and then the weight after its first reduction, so a decode step pays two dependent rounds of cold loads behind each 65 MB GEMV.
+
+A Gemma 4 dense layer runs five small ops after attention: post-attention norm, residual add, pre-feed-forward norm, then post-feed-forward norm, residual add and the layer scalar multiply. Two CUDA kernels in `src/lib/mlxcelverse/kernels/gemma_norm.cpp` now cover them, called from `finish_layer` in `src/models/gemma4.rs`:
+
+- `gemma_norm_add_norm`: `after_attn = x + norm1(h)` and `mlp_in = norm2(after_attn)`, two outputs.
+- `gemma_norm_add_scale`: `(after_attn + norm(mlp_out)) * layer_scalar`.
+
+Each block issues every load it needs (both inputs and both weights) before its first reduction and keeps the row in registers, one 16-byte vector per lane. Rounding follows the separate ops (fp32 normalize, round to bf16, multiply by the weight in bf16, round the add and the multiply), so only the order of the sum of squares differs. vLLM's `fused_add_rms_norm` instead writes the residual and re-reads it in a strided loop, which has no width limit; this one is limited to rows of at most 8192 (all Gemma 4 widths), and wider rows, MoE layers, the sub-op timer and the exactness probe take the separate ops. `MLXCEL_GEMMA_FUSED_NORMS=0` turns it off.
+
+| Run (pp512/tg256, graphs on, 3 alternating repetitions) | Decode (tok/s) |
+|---|---|
+| Separate ops | 83.00, 83.15, 83.24 |
+| Fused | 88.48, 88.67, 88.45 |
+
+Decode improves 6.5%, from 83.1 to 88.5 tok/s, and prefill is unchanged (about 4550 tok/s). Greedy output of a 62-token chat reply is byte-identical with and without the fusion. Unit tests compare both kernels with the separate ops at widths 1024 to 8192 in bf16 and f16 (at least 99% of elements bit-identical) and check that mixed dtypes and wider rows decline.
+
+Re-measured with a 200-token warmup (see Step 14 for why), the gain holds: 83.0 and 83.1 tok/s separate, 88.4 and 89.3 fused.
+
+A first version allowed two vectors per lane at 1024 lanes (rows up to 16384); that launch needs more than 64 registers per lane and failed graph instantiation with "too many resources requested for launch", which the 16384-wide test caught.
+
+## Step 14: fuse the attention prologue (rejected; CUDA graphs already hide it)
+
+After Step 13 the largest group of small kernels sat before attention: per layer, `rms_norm_small` for the q, k and v heads, `rope_single` (or `rope_single_freqs` on the full layers) for q and k, and the copies between the `[1, 1, H, D]` and `[1, H, 1, D]` views, about 3 ms per token with graphs off. A CUDA kernel `gemma_qkv_norm_rope` did all of it for a single-token step, one block per head, with MLX's rounding (normalized value rounded to bf16 before the weight multiply, `inv_freq` as `exp2(-d * log2(base))` or `1 / freqs[i]` in double, pairs `(i, i + D/2)` in fp32). Its parity test against the separate ops passed for both 31B layer shapes, and greedy output was unchanged.
+
+| Measurement (pp512/tg256 unless noted) | Separate ops | Fused prologue |
+|---|---|---|
+| Graphs off, pp64/tg64 | 61.4 tok/s | 75.4 tok/s |
+| Graphs on, warmup 20 tokens | 88.4, 88.4, 88.7 | 81.2, 82.1, 82.4, 80.7 |
+| Graphs on, warmup 200 tokens | 88.4 | 88.4 |
+| Graphs on, pp64, warmup 20 | 92.0 | 90.8 |
+
+With graphs off the kernel replaced five launches with one (median 5.5 us against about 16 us for what it replaced) and decode rose 23%. With graphs on, the path that ships, it gained nothing in steady state, so it was parked in [`src/lib/mlxcelverse/parked/`](../../src/lib/mlxcelverse/parked/README.md) rather than merged.
+
+Two measurement lessons came out of it:
+
+- **Host-written inputs produce a launch tail.** The first version passed eps, `log2(base)`, a placeholder table and the position as new one-element host arrays on every call. About 15% of its launches then took 250 to 900 us (median 9.5 us), the GPU stalling on a page the CPU had just written; MLX's own `rope_single_freqs` and `set_mm_device_pointers` show the same tail at p99. Moving the constants into template args as bit patterns and sharing one position array per step cut the slow launches from 151 to 13 per trace window. Any new custom kernel on the decode path should take its constants as template args, not as per-call arrays.
+- **Warmup length changes A/B results.** `mlxcel-bench-decode` warms up with 20 tokens by default. With that warmup the fused path measured 7 to 9% slower; with 200 tokens it measured equal. Kernel compilation is not the cause (the warmup already compiles every variant, and no template arg depends on position); the short warmup leaves first-touch costs inside the measured window. From here on, A/B comparisons use `--warmup-tokens 200`. Step 13 was re-checked that way and holds.
+
+## Step 15: deeper loads in the NVFP4 GEMV; gate and up in one GEMV (rejected)
+
+Step 11 put the MLP GEMVs at 22.1 us (gate or up, 21504 x 5376) and 29.6 us (down, 5376 x 21504), 2.9 and 2.2 TB/s against a read-only floor of 11.7 and 14.6 us. vLLM's batch-1 path reaches the down projection in 12.8 us with split-K, and CUTLASS's block-scaled GEMV (`cutlass/gemm/kernel/gemv_blockscaled.h`, shipped with FlashInfer) gets its memory depth by having each thread issue several 16-byte weight loads before using any. Four variants were microbenchmarked on random weights, timing a rotation of six weight copies so the 126 MB L2 holds none of them:
+
+| Variant | gate/up 21504 x 5376 | down 5376 x 21504 | bf16 output vs Step 2 |
+|---|---|---|---|
+| Step 2 kernel (4 warps; 16 warps for K = 21504) | 22.1 us | 29.6 us | reference |
+| TMA bulk copy + mbarrier pipeline | 31 to 50 us | 36 to 58 us | identical |
+| Split-K, partials summed by the last block | not measured | 24.5 us (7 splits) | identical |
+| Gate and up stacked into one N = 43008 GEMV | 37.6 us for both (44.2 separately) | n/a | identical |
+| `nv` steps loaded per warp iteration | 21.3 us (4 warps x 2) | **23.9 us** (8 warps x 3) | down identical; gate/up about 1 row in 1000 one ulp off |
+
+The deeper load matched split-K on the down projection without a workspace or a second pass, so it went in: `fp_qmv_tc_single` and `fp_qmv_tc_multi` take `nv` as a template argument, and `fp_qmv_tc_config` picks 8 x 3 when K / 128 is a multiple of 3 and at least 128 steps, 4 x 2 below 64 steps, and the old layouts otherwise. Both kernels use the same split, so a token verified in an MTP block still sums each row as it does alone. A new test (`nvfp4_vector_and_multi_row_paths_sum_rows_identically`) holds that: random inputs never exposed a different summation order after bf16 rounding, so it uses weight columns `[A, A, B]` against activations `[xb, -xb, xs]`, where the large terms cancel exactly and the surviving small terms depend on the partial-sum grouping. With the multi-row path given the old 16 x 1 split, the test fails at K = 16512.
+
+| pp512/tg256, graphs on, warmup 200 | Decode tok/s |
+|---|---|
+| Before (Step 13) | 88.4 to 88.9 |
+| Deeper loads | 91.0, 91.2, 91.3 |
+| Deeper loads + gate/up stacked at load | 91.4, 91.4, 91.3 |
+
+Greedy text is unchanged. Stacking gate and up at load (the projections becoming views of one plane, one GEMV per decode step) was bit-identical and worth 37.6 against 44.2 us alone, but on top of the deeper loads it added 0.15 tok/s while raising the load-time peak from 38.6 to 40.4 GB, so it was parked in [`src/lib/mlxcelverse/parked/`](../../src/lib/mlxcelverse/parked/README.md) with the other patches.
+
+## Step 16: one GEMV for q, k and v (no gain; the graph already runs them concurrently)
+
+With graphs on, the sliding layers' bf16 projections looked slow per kernel: q (N = 8192) at 26.9 us and k, v (N = 4096) at 17.4 us each, 2.5 to 3.3 TB/s, against 5.7 TB/s for the full layers' N = 16384 q. Gemma 4 already has a concatenated projection behind `MLXCEL_GEMMA4_ENABLE_FUSED_QKV`, documented as slower on 31B decode. It was slower for a plain reason: the q branch and the k/v branch each called the fused projection, and MLX does not merge two identical matmul nodes, so the whole GEMV ran twice. The attention now hands the k and v from the q branch's call to the k/v branch.
+
+With that fix the sliding layers run one N = 16384 GEMV at 29.0 us in place of 61.7 us of separate kernels (1.6 ms of kernel time per token), and greedy text is unchanged, but decode does not move:
+
+| pp512/tg256, graphs on, warmup 200 | Decode tok/s |
+|---|---|
+| Separate q/k/v | 91.21, 90.89, 90.92 |
+| Fused, one GEMV | 91.05, 91.37, 91.01 |
+
+The trace explains it. MLX's CUDA graph for a decode step spreads its nodes over about 110 streams, and about 5 ms of kernel time per token overlaps with other kernels. The q, k and v GEMVs are independent nodes, so they already run at the same time and share the memory bandwidth; their per-kernel rates understate the combined rate, and merging them only changes how the same bytes are scheduled. The same holds for the gate and up projections, which is why stacking them in Step 15 gained 0.2%. Kernel sums from `--cuda-graph-trace=node` overstate the time per token for the same reason; only the union of busy intervals or the measured tok/s says what a change is worth.
+
+The fused projection stays opt-in. The fix is kept because without it the opt-in path computes the projection twice on every backend.
+
+## Step 17: W4A4 decode through a CUTLASS graph node (opt-in, slower so far)
+
+Step 12's W4A4 decode lost with graphs on because cuBLASLt's call is captured as a child graph on every step. CUTLASS 4.4.2, which MLX already fetches, has the same sm100 block-scaled kernel vLLM and SGLang reach through FlashInfer. `mlxcel_nvfp4_w4a4_gemm` (in `fp_qmv.cu`) builds it with one CTA per 128 x 64 output tile (`KernelTmaWarpSpecialized1SmNvf4Sm100`; the block-scaled builder only takes N tiles of 64 to 256), puts the weight in operand A and the quantized rows in operand B, takes alpha as a device pointer, and adds the kernel to the graph with `add_kernel_node_ex`. The 128 x 4 tiled scale layout Step 12's activation kernel writes is the layout CUTLASS reads, so `MLXCEL_NVFP4_W4A4_DECODE=1` keeps that kernel and the cached weight scales and calls CUTLASS in place of cuBLASLt (cuBLASLt stays the fallback for shapes CUTLASS does not take).
+
+Standalone, on random data with six weight copies rotating:
+
+| Projection | CUTLASS W4A4 | W4A16 GEMV (Step 15) |
+|---|---|---|
+| gate or up, 21504 x 5376 | 17.0 us | 21.3 us |
+| gate and up stacked, 43008 x 5376 | 25.5 us | 36.5 us |
+| down, 5376 x 21504 | 20.4 us | 23.9 us |
+
+The down projection has only 42 output tiles for 148 SMs. CUTLASS's stream-K scheduler in split-K mode does not help it: 21.3 us at 2 splits and worse beyond, because the 64-wide N tile makes each split's fp32 partial 1.4 MB, which also has to be zeroed before every launch (without that reset the second launch on the same workspace hangs).
+
+| pp512/tg256, graphs on, warmup 200 | Decode tok/s |
+|---|---|
+| W4A16 (default) | 90.98, 90.94, 90.90 |
+| W4A4, cuBLASLt (Step 12, warmup 20) | 73.1 |
+| W4A4, CUTLASS node | 81.41, 82.73, 81.01 |
+
+The GEMM is faster and the path is still slower, for reasons outside the GEMM. The activation kernel runs once per projection (gate and up quantize the same row twice) at 6.3 us, since every block reads the whole row for the amax; it puts a quantize-then-GEMM dependency where W4A16's gate and up GEMVs ran concurrently; and the weight global-scale multiplies and the GELU stay separate kernels. vLLM avoids each of these: a static `input_scale` from the checkpoint instead of a dynamic amax, the FP4 quantization fused into the RMSNorm before the MLP and into GELU x up before the down projection, and gate and up as one GEMM. Those are the next steps; the trace comparison of W4A4 against W4A16 waits until the path is worth turning on.
+
+## Step 18: SGLang's decode, layer by layer; direct bf16 GEMV (default)
+
+SGLang 1.0.0 was profiled on the same B200 and checkpoint (`--quantization modelopt_fp4`, 128 greedy tokens, `nsys --cuda-graph-trace=node`). It runs a token in 6.82 ms of GPU time (union of kernel intervals) with 937 kernels; mlxcel after this step needs 11.9 ms and 1472 kernels. SGLang runs every kernel of a layer on one stream, back to back, and a layer takes 103 us. The same layer takes mlxcel 156 to 179 us across about 110 streams:
+
+| Part of one layer (sliding) | SGLang | mlxcel |
+|---|---|---|
+| q, k, v projections (bf16) | one 16384-row GEMV, 25.3 us | three concurrent GEMVs, 27.6 us span |
+| q/k norm, RoPE, KV write, attention | 15.4 us: fused q/k norm, fused RoPE, FP8 KV write, TRT-LLM FMHA on FP8 K/V | 22.4 us |
+| o projection (bf16) | 13.6 us | 16.4 us |
+| RMSNorms and residual adds | about 8 us, five kernels | about 17 us, three kernels |
+| MLP | 43 us: activation quantize 1.5, gate+up W4A4 21.8, GELU x up 2.1, quantize 2.8, down W4A4 14.9 | 71 to 94 us: gate and up W4A16 (concurrent or not, by graph order), global-scale multiplies, GELU, down |
+
+The MLP is the largest single gap, about 30 to 50 us a layer (2 to 3 ms a token). FlashInfer's persistent CuTe DSL block-scaled GEMM does the down projection in 14.9 us on 42 CTAs, where Step 17's CUTLASS kernel needs 20.4 us for the same 42 output tiles, so the tile count alone does not explain Step 17's down time.
+
+The attention projections were the cheapest gap to close. SGLang reaches them through FlashInfer's `DirectDenseGemmKernel` (https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/gemm/kernels/dense_bf16_gemm_direct.py): one or two output rows per CTA, each thread owning a fixed set of 16-byte slices of the row and requesting all of them before using any. MLX's `gemv_single` gives a 256-thread block eight rows and walks K in a loop with one load in flight per thread. The new `gemv.cu` overlay adds `gemv_direct` with the same shape as FlashInfer's kernel (96, 128 or 256 threads, two to eight slices per thread, two rows per CTA when the weight holds at least 2M values) and routes a single bf16 or f16 vector to it when K fits; other shapes, batched calls and `MLXCEL_GEMV_DIRECT=0` keep `gemv_single`. Accumulation stays fp32, in a different order, so outputs are not bit-identical to `gemv_single`; the greedy reference text is unchanged.
+
+| Projection, graphs on | gemv_single (Step 16) | gemv_direct |
+|---|---|---|
+| q, sliding (8192 x 5376) | 26.9 us | 18.5 us |
+| k or v, sliding (4096 x 5376) | 17.4 us | 10.3 to 17.4 us (concurrent) |
+| o (5376 x 8192) | 16.7 us | 16.4 us |
+
+| pp512/tg256, graphs on, warmup 200 | Decode tok/s |
+|---|---|
+| `MLXCEL_GEMV_DIRECT=0` | 90.90, 90.99 |
+| default (direct) | 92.68, 92.84, 92.80 |
+| default, fused QKV (`MLXCEL_GEMMA4_ENABLE_FUSED_QKV=1`) | 92.70 |
+
+`bf16_vector_matmul_matches_f32_reference_across_gemv_layouts` checks every layout (96 and 256 threads, one and two rows per CTA, and the `gemv_single` fallback at K = 2688) against an f32 reference; an nsys run of the test confirms each kernel variant is launched. The change is in MLX's generic GEMV, so every model decoding bf16 or f16 projections on CUDA takes it.
+
+## Step 19: W4A4 MLP as one primitive with static activation scales (opt-in)
+
+Step 17's W4A4 decode lost because everything around the GEMM stayed: a dynamic amax per projection, gate and up quantizing the same row twice, and separate global-scale and GELU kernels. Step 18's SGLang trace shows the shape that wins (43 us a layer), and `MLXCEL_NVFP4_W4A4_MLP=1` now builds it as one MLX primitive (`MlxcelNvfp4GeluMlp` in the CUDA `quantized.cpp` overlay), called from `gemma4::MLP::forward` for up to 32 rows:
+
+1. `mlxcel_nvfp4_quant_static` quantizes the MLP input once with the checkpoint's static `input_scale` (kept through the load only under this switch). With no amax pass, each thread owns one 16-value group.
+2. Gate and up run as Step 17's CUTLASS block-scaled FP4 GEMM against that one quantization. ModelOpt gives gate and up the same `input_scale` and `weight_scale_2` in every layer of this checkpoint, so one `alpha = input_scale * weight_scale_2` in the epilogue serves both; the loader declines the path for a checkpoint where they differ.
+3. The same quantization kernel, in its GeGLU form, computes gelu_tanh(gate) x up and quantizes it with the down projection's static scale.
+4. The down GEMM applies its own alpha in the epilogue.
+
+One layer, graphs on (nsys node trace):
+
+| Part | W4A16 (Step 18) | W4A4 MLP | SGLang |
+|---|---|---|---|
+| MLP, input quantization to down output | 71 to 94 us | 59 us | 43 us |
+| gate and up GEMMs | 22 us each, concurrent or not | 23.8 and 20.5 us concurrent (32 us span) | 21.8 us, one GEMM |
+| down GEMM | 25 us | 19.2 us | 14.9 us |
+| layer | 156 to 179 us | 145 us | 103 us |
+
+| pp512/tg256, graphs on, warmup 200 | Decode tok/s |
+|---|---|
+| W4A16 (default) | 92.77, 92.71 |
+| `MLXCEL_NVFP4_W4A4_MLP=1` | 98.04, 99.51 |
+
+Quality. `nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference` checks the primitive on random weights against an f32 reference of the dequantized weights: relative L2 error 0.15 to 0.17 per row of a five-row block (FP4 activation noise from two quantizations), and a doubled down alpha fails it. On the model the picture is mixed and not decisive. A 24-token chunk-mode trace (short chunks keep every forward at 32 rows or fewer, so the path is taken) disagrees with W4A16 on 16.9% of decided positions, with the candidate's perplexity 16.7% lower; the contiguous chain trace on README text was unusable (the reference predicts one token at most positions, perplexity 3.7e5). Against vLLM's greedy text on eight chat prompts, both mlxcel arms part from vLLM within the first few hundred characters (539 matching characters in total for W4A16, 595 for W4A4, out of 4266), and agree with each other longer (937) than with vLLM, since vLLM's attention and KV path differ too. W4A4 activations are what ModelOpt calibrated this checkpoint for and what vLLM and SGLang run, but the measurements here do not show it to be better or worse than W4A16, so the path stays opt-in.
+
+Remaining MLP gap to SGLang: gate and up as one GEMM (Step 17 measured 25.5 us stacked; it needs gate and up as adjacent planes, as the parked merge patch loads them), the down GEMM (19.2 against 14.9 us on the same 42 output tiles), and the GeGLU quantization kernel (4.4 us on 11 blocks).
+
+## Step 20: gate and up as one W4A4 GEMM
+
+Under `MLXCEL_NVFP4_W4A4_MLP=1` the loader now stacks each layer's gate and up NVFP4 planes into one (gate rows first) and points both projections at views of it, as the parked W4A16 merge did, so the weights are not held twice; the W16 fallback for more than 32 rows reads the views unchanged. The primitive runs one 43008-row block-scaled GEMM into a [rows, 2N] buffer, and the GeGLU quantization reads gate and up from the two halves of each row. The math is the same as two GEMMs: the primitive's test and the greedy text are identical to Step 19's.
+
+| One layer, graphs on | Step 19 | Step 20 | SGLang |
+|---|---|---|---|
+| gate and up GEMM | two, 32 us span | one, 24.6 to 27.5 us | one, 21.8 us |
+| MLP, input quantization to down output | 59 us | 55 us | 43 us |
+| layer | 145 us | 139 us | 103 us |
+
+| pp512/tg256, graphs on, warmup 200 | Decode tok/s | Load-time peak |
+|---|---|---|
+| W4A16 (default) | 93.08, 92.71 | 38.6 GB |
+| W4A4 MLP, stacked gate/up | 101.13, 103.43, 102.47, 101.39 | 40.4 GB |
+
+The two quantization kernels stay at 3.5 us (input, 336 groups) and 6.3 us (GeGLU, 1344 groups) whether a group is one thread's work or split over four lanes with a shuffle for the amax, so their time is not the per-thread arithmetic; the four-lane form is kept since it is no slower. What remains between this MLP and SGLang's is these two kernels (about 10 us against SGLang's 4.3), the down GEMM (19.3 against 14.9 us on the same 42 output tiles) and the gate/up GEMM (about 3 to 5 us).
+
+## Step 21: decode attention that reads each KV head once (default)
+
+A layer-by-layer trace put the attention core, not the MLP, at the head of the gap: on a sliding layer the q/k norms, RoPE, cache writes and `sdpa_vector`'s two passes took 27.7 us against SGLang's 15.4, and the ten full-attention layers (head dim 512, which `sdpa_vector` does not take) ran the materializing fallback: a batched cuBLAS GEMV for the scores, a softmax, a second GEMV and three elementwise kernels, about 30 us each. `kernel_sdpav_2pass_1` spent 12 to 14 us reading about 8 MB of keys and values at 513 keys. It gives each query head its own blocks, so with 32 query heads over 16 KV heads every key is read twice, and each warp walks its keys one dependent round at a time; loading four keys per warp before scoring them made it slower (15.5 us), so the time was not the load latency of a single warp.
+
+The new kernels follow FlashInfer's decode layout. `mlxcel_sdpa_decode_split` gives a block one KV head, up to four of the query heads that share it, and one slice of the keys (at least 16, about four blocks per SM); each warp takes every fourth key of the slice with 16-byte loads, two keys in flight, and keeps an online softmax per query head, and the warps meet in shared memory to write one partial per query head and slice. `mlxcel_sdpa_decode_combine` folds the slices with one block per query head, splitting the slices over four thread groups so a thread loads a quarter of them. Sinks are applied in the combine. It takes single-query decode at head dim 256 and 512 with a GQA factor of 1, 2, 4 or 8, and `supports_sdpa_vector` now accepts head dim 512 for that shape only.
+
+| Kernel time, isolated (513 keys of a 768-slot cache) | Before | After |
+|---|---|---|
+| head dim 256, 32 query / 16 KV heads | 13.9 + 4.6 us (2-pass) | 4.6 + 3.3 us |
+| head dim 512, 32 query / 4 KV heads | about 30 us (GEMV, softmax, GEMV, elementwise) | 7.1 + 3.3 us |
+| In the model (535 to 575 keys) | 16.5 us sliding, about 30 us full | 9.1 us sliding, 12.2 us full |
+
+Slices of 8 keys made the head-dim-512 split 10.2 us, because 65 slices of 4 query heads wrote 4 MB of partials; 16 keys is the default (`MLXCEL_SDPA_DECODE_MIN_CHUNK`).
+
+| pp512/tg256, graphs on, warmup 200 | `MLXCEL_SDPA_DECODE_GQA=0` | default |
+|---|---|---|
+| W4A16 | 93.36, 85.66 | **99.67, 99.34** |
+| `MLXCEL_NVFP4_W4A4_MLP=1` | 102.69, 102.96 | **110.18, 110.44** |
+
+The arithmetic is the same online softmax in fp32 with a different summation order. `single_query_decode_sdpa_matches_grouped_reference` checks four shapes (GQA 1, 2 and 8, head dim 256 and 512, a KV view into a larger cache, a key count that does not divide into the slices) against the materializing reference within 1% of the peak output, and fails when the combine drops one slice. A decode-width trace (`MLXCEL_TRACE_BATCH_ROWS=1`, 512 tokens of context, 192 positions) disagrees with the old kernels on 0 of 121 decided positions, and greedy output on three chat prompts is identical for 400 tokens.
+
+Two side findings. Split-K for the W4A4 down GEMM (CUTLASS's stream-K scheduler in split-K mode, 3 splits so 126 CTAs instead of 42) left it at 20.0 us, so that GEMM is not short of SMs; it was reverted. It needed a counter-clearing node before the GEMM, and MLX's encoder hands its pending inputs to the next node added, so the GEMM had to declare its operands again after that node or the graph ran it unordered (wrong results, sometimes a hang). Separately, every engine tried degenerates on this instruction-tuned checkpoint when given raw text without its chat template (vLLM: "when when when la la la" from the first tokens; mlxcel: repeated words after 100 to 150 tokens, the same in both attention arms), so greedy comparisons here use the chat template.
+
+The Metal backend already has its own GQA-aware decode kernels; the ROCm overlay keeps the upstream vector kernels and could take the same change, which needs hardware to measure.
+
+## Step 22: programmatic dependent launch (parked)
+
+After Step 21 a sliding layer still spends about 50 of its 137 us outside weight streaming, and single-row kernels cost far more in the model than alone: a one-block RMSNorm over 5376 values takes 1.7 to 2.0 us in an isolated graph of 200 launches but 5.6 to 6.6 us in the model, where its weight and residual come from DRAM. SGLang's kernels use programmatic dependent launch (PDL): a kernel starts while its predecessor drains, loads what the graph does not write (weights) and then issues `griddepcontrol.wait` before reading activations.
+
+The patch adds PDL to the CUDA command encoder. A launch site marks the next kernel; in a graph that kernel's edge from its kernel predecessor becomes programmatic (`cudaGraphKernelNodePortProgrammatic`), and outside graphs it gets the stream-serialization attribute. Marked: the direct bf16 GEMV (weight rows loaded before the wait when the graph does not produce the matrix), the Gemma norm kernels (weights first, inputs declared through a source tag that `custom_kernel.cpp` checks against the graph), the decode SDPA split and combine, the NVFP4 activation quantization and the W4A4 CUTLASS GEMMs (`CUTLASS_ENABLE_GDC_FOR_SM100`).
+
+| pp512/tg256, warmup 200 | `MLXCEL_CUDA_PDL=0` | PDL |
+|---|---|---|
+| W16 decode | 98.31, 98.58 | 100.31, 101.04 |
+| W4A4 decode | 108.54, 109.49 | 108.79, 108.05 |
+| pp2048 prefill | 7569, 7616 | 7569, 7604 |
+
+Greedy output was wrong with PDL on: the first chat answer turned to `<pad>` within 20 tokens. Without CUDA graphs (stream attribute) it was correct. Bisecting by launch site with a bitmask: the GEMV alone and the combine alone were correct, the SDPA split alone (three predecessors: RoPE of q and the two cache copies) was wrong, and so were the norms alone. Limiting programmatic edges to nodes with a single kernel dependency fixed the split but not the norms, and under W4A4 the GEMV and combine together were wrong again. Each kernel was checked in SASS to issue `ACQBULK` before its first load; turning off the graph-exec update, moving the norms' wait ahead of the weight loads and removing their trigger all left the output wrong. Standalone graphs with the same edge shapes (a programmatic edge plus full edges from a slower branch, an 8192-block primary that triggers at its start) ordered correctly every time, so the hazard is in how this graph's nodes rely on each other beyond their declared edges, and it was not found.
+
+With at most 2.5% on W16 decode and nothing on W4A4, the patch is parked (`src/lib/mlxcelverse/parked/cuda-pdl-graph-edges.patch`, with its site bitmask and two temporary debug switches) rather than merged. Fusing the single-row kernels removes the same latency without depending on PDL, which is the next step.
+
+## Step 23: scalars out of managed memory (default)
+
+The single-row norms cost 5.6 to 6.6 us in the model against 2 us alone, and Step 22's isolation pointed at what they read rather than how they were scheduled. The MLX CUDA allocator puts every buffer of eight bytes or less in a scalar pool of managed memory, and leaves host-created buffers under 16 KB in unified memory. On a discrete GPU a kernel read of such a buffer is a PCIe round trip: a graph of 200 one-warp kernels that each read two floats took 1.39 us per kernel from device memory and 3.36 to 3.46 us from the managed pool (B200, PCIe 5).
+
+Three things in the decode chain read managed scalars every step: the fused Gemma norms read `eps` and the row count from one-element arrays built per call (two dependent round trips per norm, two norms per layer), the post-feed-forward norm reads `layer_scalar`, and the opt-in W4A4 MLP reads its static input scales in the quantization kernels and its GEMM alphas in the CUTLASS epilogue.
+
+- The norm kernels take `eps` as a template argument (its float bits) and the row count from `h`'s shape, so they read no scalar arrays.
+- `mlxcel_core::utils::device_resident_scalar` makes a one-element array that a kernel reads through a pointer live in device memory: it computes the value broadcast to eight elements on the GPU (a GPU allocation of that size is a device buffer) and returns a view of the first element with the original shape and dtype, unchanged bit for bit. Gemma 4 uses it for `layer_scalar` and the W4A4 scales and alphas, and every NVFP4 checkpoint's `global_scale` sidecar now loads through it.
+
+| pp512/tg256, graphs on, warmup 200 | Before (Step 22 runs with `MLXCEL_CUDA_PDL=0`) | Norm eps and rows | Plus device scalars |
+|---|---|---|---|
+| W16 decode | 98.31, 98.58, 99.99 | 102.23, 101.34 | 101.27, 101.74 |
+| W4A4 decode (`MLXCEL_NVFP4_W4A4_MLP=1`) | 108.54, 109.49 | 111.57, 111.23 | **117.09, 115.46** |
+
+W16 gained from the norms only; its NVFP4 GEMV folds `global_scale` into its own scales, so moving that sidecar changed nothing there. Greedy chat output is byte-identical to the build before the change in both modes, and `device_scalar_tests` checks value, dtype and shape for f32, bf16 and f16 scalars of rank 0 to 2.
+
+Two allocator-level versions were slower and were not kept. Moving every host-created buffer above eight bytes to device memory (instead of from 16 KB) brought W16 decode from 100.0 to 76.6 tok/s, because the move synchronizes the encoder and small host arrays are created every step. Allocating every kernel-written scalar in device memory instead of the pool brought W16 from 101.3 to 72.6 and W4A4 from 111.2 to 80.9: per-step scalars the host reads (sampled tokens) then need a synchronizing move to unified memory. The fix therefore stays at the arrays that are known to be read by kernels and never by the host.
+
+Running the scoped Gemma 4 tests for this step found a regression from Step 21: `full_head_verify_rows_are_byte_equal_to_decode_queries` failed with `MLXCEL_SDPA_DECODE_GQA=1` and passed with `=0`. Speculative verify scores each draft row as one query with an array mask, and a masked query still took the materializing fallback while unmasked decode took the new split kernel, so the two summed in different orders (bf16 outputs differed in the last bit). The decode kernel now takes an additive mask in the query dtype, with broadcast dimensions read at stride 0; a zero entry leaves the score unchanged, so verify rows and decode rows go through the same arithmetic again. A masked query with a window is not routed there (the mask would need the same slice as the keys), and the head-dim-512 route is limited to bf16 and f16 queries, since an f32 query was accepted by the dispatch and then rejected by the kernel. All 316 Gemma 4 unit tests pass.
+
+The Metal backend has unified memory and does not have this cost; the helper still runs there (one eight-element multiply per scalar at load). ROCm builds share the CUDA allocator and would see the same PCIe reads on a discrete card, unmeasured.
+
+## Step 24: the next layer's input norm in the post-feed-forward kernel (default)
+
+Each dense layer ended with the fused post-feed-forward kernel (`gemma_norm_add_scale`, Step 13) writing `h`, and the next layer began with `input_layernorm(h)`, a separate `rms_norm_small` launch that read the row back (about 6 us in the decode chain). `gemma_norm_add_scale_norm` does both: it writes `h` and, from the same registers, the next layer's input norm of `h`. The layer loop in `Gemma4Model` hands each layer its successor's `input_layernorm` and passes the result on; the next layer uses it instead of its own norm. It is not used across the per-row verify path, at the layer that may trim the KV-shared tail (its input changes shape there), or where the unfused path runs (MoE layers, the per-layer input gate, the sub-op timer, the probe). `MLXCEL_GEMMA_FUSED_NEXT_NORM=0` turns it off.
+
+The first version changed greedy output from the first token. Unit tests on random rows passed (at least 99% of elements bit-identical), and in the model the fused norm matched `input_layernorm` at every decode layer but one, and differed in the last bit at two layers of a 20-token prefill. A decode-width trace disagreed with the off arm on 3 of 122 decided positions. The reason was the sum of squares: these kernels summed over 672 one-vector lanes with an xor-shuffle tree, while MLX's `rms_norm_small` sums the same row over 128 lanes of six vectors each, then with `cg::reduce`. Two equal inputs could therefore get normalizers one ulp apart, and with this fusion that difference reaches the next layer's attention input instead of staying inside one layer.
+
+All three Gemma norm kernels now reproduce MLX's order. The launch shape is chosen as MLX's `dispatch_num_chunks` chooses it (128 lanes of six vectors at 5376, bf16). Each of those lanes adds its squares in MLX's sequence, reading from shared memory, followed by MLX's two-stage `cg::reduce`. Every vector still has its own thread for the loads; running the 128-lane shape directly cost 7% of decode (W16 88 to 96 tok/s). The unit tests now require every element to be bit-identical to the separate ops (bf16 and f16, 1 to 512 rows, widths 1024 to 8192). In the model the fused norm equals `input_layernorm` at every layer in both modes, the decode-width trace agrees with the off arm at all 192 positions, and W16 greedy output is unchanged from before Step 23.
+
+| pp512/tg256, graphs on, warmup 200 | Off (`MLXCEL_GEMMA_FUSED_NEXT_NORM=0`) | On, exact |
+|---|---|---|
+| W16 decode | 100.89, 102.49 | **104.17, 104.44** |
+| W4A4 decode (`MLXCEL_NVFP4_W4A4_MLP=1`) | 110.92, 114.32 (inexact build) | **117.17, 118.16** |
+
+The inexact first version ran at 105.2 (W16) and 119.2 to 121.4 (W4A4); the exact order costs about 1%. W4A4 greedy output now differs from the Step 23 baseline. W4A4 is the mode that runs the fused norms on the prefill rows its quantization kernels see. The exact kernels make every fused norm equal the separate op, so this is the earlier kernels' rounding being removed, not a new difference: with the exact kernels, W4A4 output with fused norms equals the output with `MLXCEL_GEMMA_FUSED_NORMS=0`.
+
+The kernels are CUDA-only. Metal has its own `rms_norm` and none of these fusions, and ROCm would need the same `cg::reduce` order checked against its own `rms_norm` before reusing them.
+
+## Step 25: small checkpoint weights in device memory (no gain)
+
+Step 23 found that a kernel reading an array from MLX's managed scalar pool pays about 2 us more than one reading device memory. The same allocator also keeps every host-created array under 16 KB in unified memory, which covers every norm weight of this model (5376 or 256 values). `device_resident` (the Step 23 helper, generalized from one element to any small array; it copies through a GPU op so the result is allocated as a GPU output) was applied at load to every checkpoint weight under 16 KB, behind a temporary switch.
+
+| pp512/tg256, graphs on, warmup 200 | Small weights as loaded | Small weights in device memory |
+|---|---|---|
+| W16 decode | 104.03, 96.31 | 103.84, 104.05 |
+| W4A4 decode | 117.87, 117.93 | 117.81, 118.75 |
+
+Greedy output is unchanged and the arms are inside run-to-run noise. Unified memory that is only read stays resident on the GPU after the first touch, so only the managed scalar pool costs time. The load-time hook was removed; the generalized `device_resident` stays, with tests for one-element, small and large arrays of each dtype (`utils_device_scalar_tests.rs`).
+
+## Step 26: deterministic split-K for the W4A4 down GEMM (parked, third attempt)
+
+The down projection runs on 42 of 148 SMs, so split-K was tried again, this time with CUTLASS's stream-K scheduler in deterministic split-K mode (each split adds its partial in K order) behind `MLXCEL_NVFP4_W4A4_SPLITK=N`. This repeats Steps 17 and 21, which were found in this report only after the measurement; the result is the same.
+
+| W4A4 decode, pp512/tg256 | Splits 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| tok/s | 117.88 | 116.10 | 115.15 | 114.14 |
+
+At 3 splits the GEMM takes 20.0 us on 126 CTAs (19.5 us on 42 without split-K) and the workspace-clearing kernel adds 1.6 us per launch. Greedy output changes with any split count, as expected for a different summation order. The down GEMM is not short of SMs; its gap to SGLang's 14.9 us has to come from the kernel itself (FlashInfer's persistent CuTe DSL GEMM). The change is kept as `parked/cuda-w4a4-split-k.patch` so it is not tried a fourth time.
+
+## Step 27: L2 prefetch of the output projection (parked)
+
+At decode, the attention core and its prologue (about 15 us per layer) barely read HBM, while the output projection that follows starts cold. A CUDA kernel issuing `cp.async.bulk.prefetch.L2` over `o_proj`'s weight plane was launched once `q_proj`'s output existed and tied to the projection's output with `mlx::core::depends`, behind `MLXCEL_L2_PREFETCH=1`. Greedy output is unchanged (prefetches are hints).
+
+| pp512/tg256, graphs on, warmup 200 | Off | On |
+|---|---|---|
+| W16 decode | 103.87 | 103.35 |
+| W4A4 decode | 118.68 | 115.07 |
+
+The prefetch runs while the k and v GEMVs are still streaming, so it competes with them for HBM, and in W16 the bf16 plane is 88 MB of the 126 MB L2. Launching it later (after the attention core) would leave too little time for 88 MB at about 5 TB/s. Parked as `parked/cuda-l2-weight-prefetch.patch`; the kernel and the `depends` tie are reusable for a smaller plane.
+
+## Step 28: the W4A4 GEMMs on SM pairs (default under W4A4)
+
+The W4A4 GEMMs were timed alone, chained 40 deep so they run back to back, at the real shapes and with K or the row count cut down:
+
+| W4A4 GEMM (1SM, 128x64x256 tile) | CTAs | us |
+|---|---|---|
+| down, K = 512 | 42 | 3.3 |
+| down, K = 2048 | 42 | 4.4 |
+| down, K = 21504 | 42 | 19.1 |
+| gate+up, 512 rows | 8 | 6.0 |
+| gate+up, 43008 rows | 336 | 26.2 |
+
+The down projection grows linearly with K at about 82 GB/s per CTA over a fixed 2.8 us, so 42 CTAs reach 3.4 TB/s: it is limited by how many bytes each CTA keeps in flight, not by the HBM. This conflicts with Step 26, where splitting K over 126 CTAs left it at 20 us; that was not resolved here. The bytes in flight are set by the pipeline stages, and each stage carries a 64-column activation tile (64 is the smallest N CUTLASS accepts for block-scaled MMA; 16 and 32 fail its static assertions) of which one column is used at decode.
+
+CUTLASS's 2SM kernel (`KernelTmaWarpSpecialized2SmNvf4Sm100`, 256x64x256 tile on a 2x1 cluster) splits each 256-row tile over an SM pair, so each SM holds half the activation tile and fits more stages. The down projection still runs on 42 SMs (21 pairs).
+
+| W4A4 GEMM | 1SM | 2SM |
+|---|---|---|
+| gate+up (43008 x 5376) | 26.2 us | **22.7 us** |
+| down (5376 x 21504) | 19.1 us | **17.6 us** |
+
+| W4A4 decode, pp512/tg256, graphs on, warmup 200 | 1SM | 2SM |
+|---|---|---|
+| tok/s | 117.74, 117.79 | **121.16, 121.50** |
+
+Greedy output is identical and the logit trace agrees at every position (each output is still one MMA chain along K). It is the default for W4A4 GEMMs whose row count is a multiple of 256; `MLXCEL_NVFP4_W4A4_2SM=0` restores the 1SM kernel. Prefill is unchanged (pp512 4682 against 4668 tok/s). Apple Silicon and ROCm have no counterpart; the 2SM UMMA is specific to sm_100.
+
+## Step 29: a direct NVFP4 GEMV for the W16 path (parked)
+
+The W16 path's NVFP4 GEMV (`fp_qmv_tc_single`) runs the down projection at 2.3 TB/s (25.6 us), while the bf16 `gemv_direct` reaches 5.6 TB/s on `o_proj`. `fp4_gemv_direct` applies `gemv_direct`'s layout to NVFP4: two rows per CTA, every 16-byte weight slice and its two scale bytes loaded before use, no shared-memory staging of x, dequantization with `cvt.rn.f16x2.e2m1x2` and fp32 FMAs per scale group (`MLXCEL_FP4_GEMV_DIRECT=1`).
+
+| W16 path | `fp_qmv_tc_single` | `fp4_gemv_direct` |
+|---|---|---|
+| gate or up (21504 x 5376) | 25.3 us | 26.0 us |
+| down (5376 x 21504) | 25.6 us | 22.8 us |
+| decode tok/s | 104.07 | 99.75 |
+
+A 16-byte FP4 slice is 32 values, four times a bf16 slice, and dequantizing and multiplying them on CUDA cores costs about 100 instructions per slice, so the kernel is issue-bound before it is bandwidth-bound. Greedy text changes wording after the first paragraph (different rounding). Parked as `parked/cuda-fp4-gemv-direct.patch`; a faster W16 GEMV needs the tensor cores, as `fp_qmv_tc_single` uses them, with its weight loads pipelined across iterations.
+
+## Step 30: 32-byte weight loads in the bf16 GEMV (default on sm_100)
+
+FlashInfer's `DirectDenseGemmKernel`, which SGLang runs for the attention projections, differs from `gemv_direct` (Step 18) mainly in its cache hints (streaming loads for the weight) and a 64-register cap. A standalone graph of 60 launches over six weight copies (cold L2) measured those and Blackwell's 32-byte vector load (`ld.global.v8.u32`):
+
+| `o_proj` 5376 x 8192, bf16 | us | TB/s |
+|---|---|---|
+| `gemv_direct` (16-byte, 256 threads x 4, two rows) | 15.82 | 5.57 |
+| same with `ld.global.cs` | 15.85 | 5.56 |
+| same with `L2::256B` prefetch | 15.96 | 5.52 |
+| 32-byte slices, 256 threads x 2 | 14.70 | 5.99 |
+| 32-byte slices, 128 threads x 4 | **14.41** | **6.11** |
+
+| Shape | 16-byte | 32-byte, best layout |
+|---|---|---|
+| q, sliding (8192 x 5376) | 14.44 us | 14.92 us |
+| k or v (4096 x 5376) | 8.16 us | 8.79 us |
+| o, full (5376 x 16384) | 28.72 us | 26.37 us |
+| q, full (16384 x 5376) | 27.13 us | 27.35 us |
+
+At K = 5376 a row is 336 32-byte slices, which no warp-multiple block size divides, and the guarded layouts lose; the 16-byte kernel already reaches 6.1 to 6.5 TB/s there. `gemv_direct32` therefore takes only K = 128 x 16 x (4 to 8) with two rows per CTA, on compute capability 10.x (`MLXCEL_GEMV_DIRECT32=0` turns it off).
+
+| pp512/tg256, graphs on, warmup 200 | Off | On |
+|---|---|---|
+| W4A4 decode | 122.18, 122.18 | **123.23, 123.26** |
+| W16 decode | 104.07 | 104.41 |
+
+The summation order differs, so greedy output changes after the first sentence. Against an fp64 reference on random weights, both kernels have the same maximum error (7.6e-7 and 7.8e-7 at outputs up to 6.6), and their bf16 outputs agree on all 5376 rows. The decode-width trace disagrees with the 16-byte kernel on 2 of 123 decided positions (gap up to 8.9), the same size as Step 24's last-bit normalizer differences (3 of 122); this model amplifies one-ulp changes. `bf16_vector_matmul_matches_f32_reference_across_gemv_layouts` now also covers the 32-byte kernel at K = 8192 and 16384. The change is in MLX's generic GEMV, so every model with K in that range takes it on sm_100.
+
+## Step 31: deeper W4A4 pipelines and an L2 prefetch of the down weights (no gain)
+
+CUTLASS's stage counts for these GEMMs are 7 (1SM, 128x64x256), 8 (2SM, 256x64x256) and 17 (2SM with a 128-wide K tile, half-size stages); every variant fills the 227 KB of shared memory and keeps about the same weight bytes in flight per SM (112 to 136 KB), so the tile K does not raise the per-CTA rate. Prefetching the down projection's 58 MB plane into L2 from inside the W4A4 MLP primitive (a `cp.async.bulk.prefetch.L2` kernel node, as in Step 27) was tried at two points:
+
+| W4A4 decode, pp512/tg256 | tok/s |
+|---|---|
+| no prefetch | 122.86, 122.77 |
+| prefetch after gate+up (alongside the down quantization) | 121.43, 121.22 |
+| prefetch alongside gate+up | 119.34, 119.83 |
+
+Both lose: the copy competes with gate+up for HBM, and starting it after gate+up leaves the GEMM's own loads queued behind it. Reverted.
+
+## Step 32: rolling TMA L2 prefetch in the W4A4 mainloop (parked)
+
+FlashInfer's CuTe DSL block-scaled GEMM (`dense_blockscaled_gemm_sm100.py`, `use_prefetch`) and CUTLASS's own SM103 mainloop issue a TMA L2 prefetch (`cp.async.bulk.prefetch.tensor`) for the k-tile `prefetch_dist` steps ahead of each shared-memory load, which raises the bytes a CTA has in flight past what its stages hold. `W4A4PrefetchMainloop` subclasses CUTLASS's SM100 block-scaled collective and overrides only `load` to do the same for the weight operand and its scale factors.
+
+| W4A4 decode, pp512/tg256 | Distance 0 | 4 | 8 | 16 |
+|---|---|---|---|---|
+| prefetch in both GEMMs | 122.85, 124.01 | 109.75 | 108.79, 109.08 | 112.18, 112.09 |
+| prefetch in the down GEMM only | 125.02 | 108.82 | 110.48 | 111.43 |
+
+Greedy output is unchanged (prefetches are hints), but every distance costs 10 to 13%, even on the 42-CTA down projection alone, which loses about 13 us a layer. The cause was not isolated (no performance counters on this host); the prefetches may serialize with the loads in the TMA unit or address the 2SM tile wrongly. Parked as `parked/cuda-w4a4-tma-l2-prefetch.patch`.
+
+## Step 33: a row-wide bf16 GEMV, the norm kernel's cost, and gaps between kernels (no gain)
+
+`gemv_wide` gives each thread one 16-byte slice of a row, makes the block as wide as the row (K / 8 threads, up to 1024) and puts four rows in a CTA. A standalone graph benchmark with a cold L2 favors it at most of this model's shapes (16384 x 5376 in 25.6 against 27.2 us, 8192 x 5376 in 14.0 against 14.4, 2048 x 5376 in 4.9 against 5.8, 5376 x 8192 in 14.2 against 15.8), and in the model nsys shows the shorter kernels (sliding-layer q 19.0 to 14.6 us, k and v 16.2 to 9.4 us). Decode does not move: W4A4 123.83 and 122.52 tok/s with it, 124.43 and 122.70 without, and 122.97 and 122.71 with the fused q/k/v weight. q, k and v already run concurrently on three streams and share the bandwidth, so a faster kernel in isolation finishes the three no sooner. Parked as `parked/cuda-gemv-wide.patch`.
+
+The JIT'd post-feed-forward norm kernel (Step 24) was also compiled with nvcc from the source NVRTC saw: 4.77 us in a chained graph, the same as in the model, so NVRTC's code generation is not the cost. Removing the scale load saves 0.13 us, the bounds-checked vector loads 0.29 us and the first store 0.08 us; the rest is the two exact reductions (Step 24 measured 3.29 us for two reductions on their own).
+
+Finally, the graph-node trace puts the gaps shorter than 5 us between kernels at about 118 us per token (1.5%). The token is kernel time, not launch gaps, so fewer kernels only help where the fused kernel is shorter than the pieces.
+
+## Step 34: 8-wide activation tiles for the W4A4 decode GEMMs (default under W4A4)
+
+FlashInfer's CuTe DSL kernels, timed directly at this model's shapes (one activation row, cold weights, CUDA graph of 60 launches), show where the down projection's gap comes from:
+
+| FlashInfer tactic (swap_ab, 1x1 cluster unless noted) | down 5376 x 21504 | gate+up 43008 x 5376 |
+|---|---|---|
+| 128 x 8 tile (its default for M = 1) | 14.9 us | 22.1 us |
+| 128 x 16 | 15.6 to 15.7 us | 22.1 us |
+| 128 x 32 | 16.8 us | 23.0 us |
+| 128 x 64 | 19.0 us | 27.6 us |
+| 256 x 64, 2x1 cluster | 17.9 us | 23.9 us |
+| 128 x 8 with its rolling TMA prefetch | 19.0 us | 25.1 us |
+| 128 x 8, split-K over a 1x1x2 cluster (DSMEM reduction) | 13.3 us | n/a |
+
+Its 64-wide tiles take what mlxcel's CUTLASS kernels take (1SM 19.1, 2SM 17.6 us), so the difference is the tile width on the activation side, not the kernel. A decode step has one activation row, and a 64-wide tile spends a third of each pipeline stage on zero-filled activation rows and their scales; an 8-wide stage is almost all weight, which fits 10 stages instead of 7. The table also settles Step 32: prefetch is off in FlashInfer's default tactic and costs it the same 25% it cost here.
+
+CUTLASS v4.4.2 rejects block-scaled N tiles below 64 (`sm100_common.inl`, `sm100_blockscaled_mma_warpspecialized.hpp`), though the tcgen05 MMA takes N = 8. Whole-file overlays of the two headers (`overlays/cuda/cutlass/include`, first on the mlx target's include path) accept 8 and 16: the scale-factor TMA tensor repeats each 128-row block across the tiles it holds through a zero stride, as upstream already does for 64. The TMEM scale address is not shifted per tile, so `mlxcel_nvfp4_w4a4_gemm` only takes the narrow tiles when the rows fit in the first one (8-wide up to 8 rows, 16-wide up to 16, the 64-wide kernels above that, so prefill is unchanged). `MLXCEL_NVFP4_W4A4_NARROW=0` restores the 64-wide tiles.
+
+| W4A4 decode, pp512/tg256 | 64-wide (2SM) | 8-wide | 16-wide | 16-wide 2SM |
+|---|---|---|---|---|
+| tok/s | 124.88, 123.03, 122.55, 122.58 | 125.81, 125.50, 125.25, 126.11, 123.98 | 125.51, 125.45 | 125.20, 124.10 |
+| down GEMM (nsys) | 17.6 to 18.2 us | 15.9 us | | |
+| gate+up GEMM (nsys) | 22.7 to 23.5 us | 23.2 us | | |
+
+Greedy output and the logit trace are identical (0 of 192 positions differ, 0 of 131 decided): the tile width does not change the K order. `nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width` checks that a row comes out bit for bit the same through the 8-, 16- and 64-wide tiles, and fails when the 8-wide tile is allowed past its first tile. The W16 default is unaffected (104.03 tok/s).
+
+Split-K on top of the 8-wide tile (CUTLASS stream-K in deterministic split-K mode, 2 to 4 splits) was tried once more, since FlashInfer's split-K kernel is the fastest row in the table: the GEMM runs on 84 CTAs and still takes 15.9 us, the workspace-clearing kernel adds its node, and decode falls to 120.2, 119.0 and 118.9 tok/s. FlashInfer's split-K reduces through distributed shared memory inside a cluster, with no workspace or second kernel; CUTLASS's stream-K scheduler is not that kernel. Apple Silicon and ROCm have no counterpart (the tcgen05 block-scaled MMA is sm_100).
+
+## Step 35: one row per CTA and sm_100's mixed-precision FMA in the bf16 GEMV (default on sm_100)
+
+FlashInfer's direct bf16 GEMM, timed in the same cold-L2 graph benchmark, runs 4 to 7% ahead of mlxcel's port of it at every attention shape (5376 x 8192 in 13.67 against 14.4 us, 8192 x 5376 in 13.68 against 14.45, 4096 x 5376 in 7.62 against 8.17, 5376 x 16384 in 25.23 against 26.4), and at the same layout (256 threads, four slices, one row) mlxcel's kernel takes 16.1 us to its 13.7. The cache hint is not it (`ld.global.cs`, `.nc.L1::no_allocate`, `.lu` and `__ldg` all within 0.3 us). Its SASS is: the products are `FHFMA.BF16`, sm_100's mixed-precision FMA (PTX `fma.rn.f32.bf16`), one instruction per product, where converting both bf16 operands and an FFMA take about three (mlxcel's kernel compiled to 357 SHF, 284 PRMT and 217 IMAD around 328 FFMA). The product of two 16-bit floats is exact in fp32 and the add rounds once, so the result is bit for bit the converted FFMA's.
+
+`dot8` now uses `fma.rn.f32.bf16` (and `.f16`) on sm_100, which changes no output of the existing layouts. With the products cheap, the layout that wins also changes: one output row per CTA with three or four 16-byte slices per thread (`pick_row_layout`), against the two-row layouts and `gemv_direct32`, all with the FMA:
+
+| Shape (rows x K), cold L2 | two rows per CTA (Step 18/30) | one row, 3 or 4 slices |
+|---|---|---|
+| 8192 x 5376 (q) | 14.32 us (96 x 7) | 13.41 us (224 x 3) |
+| 4096 x 5376 (k, v) | 8.11 us | 7.41 us |
+| 2048 x 5376 (full-layer k) | 5.53 us | 4.48 us |
+| 16384 x 5376 (full-layer q) | 26.83 us | 25.10 us |
+| 5376 x 8192 (o) | 14.21 us (`gemv_direct32`) | 13.48 us (256 x 4) |
+| 5376 x 16384 (full-layer o) | 25.96 us (`gemv_direct32`) | 25.32 us (512 x 4) |
+| 4096 x 4096, 14336 x 4096, 4096 x 14336, 8192 x 2048 | 6.57, 18.20, 19.32, 6.38 us | 6.00, 17.44, 17.72, 6.07 us |
+
+Without the FMA the one-row layout is the slower one (16.1 against 15.8 us at 5376 x 8192), so it is used only on compute capability 10 and later; `MLXCEL_GEMV_ROW_CTA=0` restores the previous layouts.
+
+| Decode, pp512/tg256 | `MLXCEL_GEMV_ROW_CTA=0` | default |
+|---|---|---|
+| W16 | 105.15, 105.31 | 106.16, 106.12 |
+| W4A4 | 125.71, 125.31 | 125.63, 126.72 |
+| MTP with the bf16 assistant drafter (`MLXCEL_MTP_ALLOW_INEXACT=1`, 240 tokens) | 83.21, 82.20 | 84.66, 84.16 |
+
+The model gains less than the table: q, k and v run concurrently and share the bandwidth (Step 33), so only o_proj's 0.7 to 1 us is on the critical path. The summation order changes with the slice split: on the W16 path the logit trace disagrees at 2 of 125 decided positions (1.6%, five of nine disagreements at rank 2), the size Step 30 accepted for 32-byte loads; on the W4A4 path, whose activation quantization amplifies the difference and whose README trace is already at a perplexity near 4e5, 20 of 131. Greedy text changes wording after the first paragraph. Llama 3.2 3B and Qwen3 0.6B (4-bit) produce the same greedy text with and without it, and MTP acceptance with the drafter is unchanged (79 of 123). `bf16_vector_matmul_matches_f32_reference_across_gemv_layouts` now covers K = 4096 and 14336 and f16, and fails when the f16 FMA pairs the wrong halves. Apple Silicon and ROCm have no counterpart; the instruction is sm_100's.
+
+## Step 36: the W4A4 input quantization inside the post-attention norm kernel (parked)
+
+vLLM runs the residual add, the RMSNorm and the FP4 activation quantization as one kernel (`triton_red_fused_add_rms_norm_scaled_fp4_quant`, Step 12). The same here: `gemma_norm_add_norm_fp4` adds the NVFP4 quantization of `normed` to the add_norm kernel (Step 13), with `mlxcel_nvfp4_quant_static`'s arithmetic through inline PTX (`cvt.rn.satfinite.e4m3x2.f32` for the block scale, `cvt.rn.satfinite.e2m1x2.f32` for the values; NVRTC compiles for `sm_100a`), each 16-value group split across two threads and joined with one shuffle, scales written straight into the tiled layout. `mlxcel_nvfp4_w4a4_gelu_mlp_prequantized` takes the packed input and skips its own quantization.
+
+It is bit-identical: the W4A4 logit trace is byte for byte the same with and without it, and a unit test (rows 1, 5 and 21, bf16 and f16) gets the same MLP output from the fused quantization as from the MLP's own. It is slower:
+
+| W4A4 decode, pp512/tg256 | separate quantization | fused |
+|---|---|---|
+| tok/s | 126.84, 126.40 | 125.24, 125.39 |
+| norm kernel (nsys) | 5.2 us | 6.2 us |
+| quantization launch | 1.7 us (42 CTAs) | none |
+
+The norm kernel is one CTA per row, so at decode the scale conversion, the value conversion and the scattered scale writes run on one SM after the second reduction, on the critical path; the separate launch did the same work across 42 CTAs. The net saving per layer, 0.7 us in kernel time, does not show, and decode loses 1%. Parked as `parked/gemma4-w4a4-norm-fp4-quant.patch`; it becomes worth retrying with a norm that spans more than one CTA (a cluster sharing the reduction) or once a separate launch costs nothing (PDL).
+
+## Step 37: main's paged decode path (#3668) and a paged split-KV decode kernel
+
+Merging main brought the server refactoring epic (#3671), and with it #3668's default: Gemma 4 on CUDA keeps its sliding layers in the paged pool (`MLXCEL_PAGED_SLIDING`), so `mlxcel generate`, `mlxcel-bench-decode` and the server all decode through the paged pool and the paged v2 attention kernels. The compute path is shared, so the regression showed in the CLI as well: W4A4 decode fell from 126.3 to 75 tok/s. Three causes, fixed in this order:
+
+1. The raw-completion engine (`DirectEngine`) refused the lookahead pipeline for Gemma 4. `Engine::can_unwind_lookahead` asks a model-owned family to rewind its own state, and Gemma 4's scheduler-owned layer state does not claim that, although every layer is pool-backed and the pool trim undoes a speculative append exactly. The scheduler already accepted this case for pipelined decode-graph ticks (`pool_layer_state_unwinds`); the engine now applies the same rule. Without it the host waited for each token before building the next forward (126 to 79 tok/s with the dense ring forced on the same path).
+2. Each paged step built its page-table arrays from host data, which MLX's CUDA allocator places in managed memory. `DirectEngine` now opens a step-input scope (`MLXCEL_STEP_INPUTS`, #3667) around each submitted step, as the scheduler does, so those arrays are staged into one device buffer.
+3. The paged v2 kernels cost 17 us (partial) plus 6.5 us (merge) per sliding layer, against 5.5 plus 3.2 us for the dense ring's split `sdpa_vector`. `paged_decode_split.cpp` adds a paged counterpart of the dense split pair for head dims 256 and 512: each CTA takes a group of query heads that share a KV head (up to four) and a slice of the visible tokens, reads the slice's page rows into shared memory once, streams K and V in 16-byte vectors with two keys in flight, and a combine pass writes the output in the query's dtype. The FP8 E4M3 pool has its own kernel name (a JIT cache key per dtype). `MLXCEL_PAGED_DECODE_SPLIT=0` restores v2.
+
+| Per sliding layer (nsys, W4A4) | partial or split | merge or combine |
+|---|---|---|
+| dense ring, `mlxcel_sdpa_decode_split` | 5.5 us | 3.2 us |
+| paged v2 | 17.0 us | 6.5 us |
+| paged split, page rows read through global memory | 10.2 us | 3.6 us |
+| paged split, page rows in shared memory | 6.4 us | 3.5 us |
+
+The full-attention layers (head dim 512) went from 24.4 plus 6.5 us to 11.9 plus 6.4 us. In a standalone benchmark with the L2 flushed before each launch, the split kernel takes 8.8 us (D 256) and 14.4 us (D 512) at 80 tokens and 12.8 and 20.5 us at 689.
+
+| pp512/tg256, tok/s | paged (default) | dense ring (`MLXCEL_PAGED_SLIDING=0`) |
+|---|---|---|
+| W4A16 | 108.41, 108.50 | 109.84 |
+| W4A4 MLP | 115.60, 116.10, 116.32 | 126.48, 127.48, 127.52 |
+| W4A4 prefill | 4072 to 4098 | 4684 to 4694 |
+
+Server, `serving_compare.py` 512x128 with the default FP8 paged pool and W4A4: TPOT at one request 13.50 ms with v2 and 12.89 ms with the split kernel, TTFT 144.0 to 122.9 ms; at eight requests both give 254.4 output tok/s (27.3 against 27.5 ms TPOT).
+
+Logit trace (`MLXCEL_TRACE_BATCH_ROWS=1`), dense ring as the reference: on README.md (192 positions) the split kernel disagrees at 2 of 124 decided positions (largest gap 8.125) and v2 at 0; on docs/architecture.md (256 positions) both disagree at 1 of 168 (gaps 5.375 and 2.625), with perplexity 4.1% lower and 0.15% higher than the reference. To tell a kernel bug from rounding, a diagnostic run launched both kernels at every paged call of the README trace (11136 calls) and compared them: the largest difference was 0.0625 on outputs of magnitude about 21, half a bf16 step there (v2 returns f32, the split kernel bf16), median 0.027. That run's trace is identical to the split run's, so the two README positions come from that rounding, carried through the following layers. A unit test (`paged_decode_split_matches_the_gathered_window`, bf16 and FP8 pools, GQA groups of 2 and 8, unaligned sliding starts, lengths across page boundaries) gives RMS 4.8e-4 to 4.9e-4 against the gathered window and fails when the page row lookup is broken.
+
+The W4A4 gap that remains is not kernel time: nsys gives 7.81 ms of GPU work per token paged and 7.64 ms dense, while the walls without the profiler are 8.65 and 7.91 ms. Both arms rebuild their MLX CUDA graphs each step (about 330 `cudaGraphAddKernelNode` calls per token), and the paged step splits into 5.1 graphs per token against 4.1, so the host falls behind the GPU on the paged path. The engine's decode-graph replay (#3668), which launches a whole captured step at once, is used only by the server's scheduler; bringing it to the raw-completion engine is the next step.
+
+Two attempts on the v2 kernel changed nothing: vector loads with two keys in flight in its CUDA port (bit-identical, parked as `src/lib/mlxcelverse/parked/cuda-paged-v2-vector-loads.patch`), and passing the page-table scalars as template arguments instead of reading them from managed memory. In the standalone benchmark neither more loads in flight nor removing the page indirection moved the v2 partial kernel either, which is why the replacement is a different decomposition rather than a tuned v2.
+
+## Step 38: decode-graph replay in the raw-completion engine, and why the first replay was slower
+
+Step 37 left the W4A4 gap on the host: every paged decode step rebuilt its MLX CUDA graphs (about 330 `cudaGraphAddKernelNode` per token). #3668 already answers a server decode step by launching a captured graph (`DecodeGraphs`), and #3669 pipelines it, but only the scheduler used either. `DirectEngine::decode_pipelined` (`mlxcel generate`, `mlxcel-bench-decode`, the inference session) now submits each greedy step through `Engine::submit_graph_padded` and feeds the next step its token on the device (`step_inputs::stage_i32_from_device`), the same three halves the scheduler's `graph_pipeline` has; a pipelined replay is read from its pinned readback and waited for before any teardown. `MLXCEL_DECODE_GRAPH_PIPELINE=0` keeps the eager pipeline.
+
+Three things stood between that and a speedup:
+
+1. `MlxcelNvfp4GeluMlp` (the W4A4 MLP primitive, Step 19) had no `is_equivalent`, and the default is `false`, so the replay check refused every W4A4 step as a parameter mismatch and evaluated it. It has no parameters and now says so.
+2. With every step replayed, decode fell to 72 tok/s. nsys showed the q/k/v `rms_norm_small` kernels of each layer stretched to 150 to 225 us, together with unified-memory migrations (`copyKind` 11 and 12, cause "page fault") of about 38 pages, roughly 18 a token in each direction. Logging `cudaMallocManaged` showed the pages hold small managed allocations: the 512 and 1024-byte q/k norm weights and other arrays under 16 KB, which `cudaMallocManaged` packs several to a page. The graph reads its captured buffer of each small host-built constant (a content-keyed leaf) on every replay while the host keeps allocating and writing the next step's arrays in the same pages, so each host write pulls the page back and the graph's next read faults it in. The capture (`step_graph.cpp`) now points each such leaf at a fresh device copy for the capture and restores it afterwards; the graph keeps the copies (a capture holds every buffer it read that is not address-keyed), and the model's arrays are untouched, so the key does not change. During the capture every allocation is also a fresh device buffer, outputs of 8 bytes or less included, which otherwise come from MLX's managed scalar pool (allocator overlay, `mlxcel_set_small_outputs_on_device`). `MLXCEL_STEP_GRAPH_DEVICE_CONSTANTS=0` captures the managed buffers.
+3. Those device scalars, once freed, went into the allocator's cache, where a host scalar request took them and moved each into a new `cudaMallocManaged` allocation: 62 more such calls in the measured pass, and prefill fell from 4050 to 2000 tok/s. A device scalar is now freed instead of cached.
+
+Two dead ends on the way: moving every checkpoint weight under 16 KB to device memory at load (Step 25's hook) left replay at 80 tok/s, because the Gemma 4 q/k norm weights the graph reads are not among the loaded weights it reaches; a preferred location (CPU or GPU) on the scalar pool gave 80 and 60 tok/s. And `array::data` moves a device buffer to unified memory (`Buffer::raw_ptr`), so the first version of the copy, which read through it, put every copy back into managed memory; the copy reads the CUDA buffers directly.
+
+| pp512/tg256 | eager pipeline (`MLXCEL_DECODE_GRAPH_PIPELINE=0`) | replayed | dense ring |
+|---|---|---|---|
+| W4A4 decode, tok/s | 115.60, 115.84 | 129.46, 129.49, 129.40, 128.76 | 125.95 |
+| W4A4 prefill, tok/s | 4064, 4103 | 4246, 4233 | 4654 |
+| W4A16 decode, tok/s | 108.47, 108.46 | 107.14, 106.82 | 109.84 |
+
+W4A4 decode is the fastest this model has run here, above the dense ring. W4A16 does not gain: its step is GPU-bound, and replay is about 1% slower there. With `MLXCEL_DECODE_GRAPHS=verify`, which replays and also evaluates every step and fails it on a token mismatch, 300 greedy tokens ran without a mismatch for both W4A4 and W4A16, and the text is byte-identical to replay's. It differs from the eager pipeline's text after about 40 tokens: graph steps always take the fused paged read and plan it for the page tier, a different (equally valid) structure than the eager step's.
+
+The server did not move: TPOT at one request 12.77 ms (W4A4) and 14.69 ms (W16), at eight 254.0 and 221.6 output tok/s. `vllm bench serve` sends no temperature, so the server samples with its default and no step is a graph step; with `--client-args "--temperature 0"` it is 12.32 ms and 270.8 tok/s (25.54 ms TPOT), still far from the 7.7 ms a token the bench decodes in. The server's own per-step cost is the next thing to look at.
+
+## Step 39: the fused next-layer norm on the paged decode path
+
+The Step 38 profile had the GPU busy 7.43 ms of each 7.60 ms token, so the rest of the gap is kernel time. Norm kernels came to about 1.3 ms of it, and one stood out: a one-CTA `rms_norm_small` over the 5376-wide hidden state, 6.3 us, 61 times a token. Step 24 fused each layer's input norm into the previous layer's post-feed-forward kernel (`gemma_norm_add_scale_norm`), but only in the ordinary forward. The per-kernel counts showed prefill (512 rows) running the fused kernel and decode (1 row) running `gemma_norm_add_scale` plus a separate `rms_norm_small`: Gemma 4's paged decode goes through `forward_batched_decode` (`gemma4_batched.rs`, since #3671 made the paged pool the default), which never got the fusion. It now passes the next layer's input norm, and after the last layer the final norm, to `finish_layer_with_next`, and the next layer takes the normalized input from it. `MLXCEL_GEMMA_FUSED_NEXT_NORM=0` still turns it off.
+
+| pp512/tg256, decode replayed | Step 38 | fused next norm | `MLXCEL_GEMMA_FUSED_NEXT_NORM=0` |
+|---|---|---|---|
+| W4A4 decode, tok/s | 129.40 | 134.30 | 129.07 |
+| W4A4 prefill, tok/s | 4246 | 4170 | 4128 |
+| W4A16 decode, tok/s | 106.82 | 110.34 | |
+
+The fused norm is bit-identical: 300 greedy tokens are byte-identical with the fusion on and off, for W4A4 and W4A16, and identical to Step 38's replay.
+
+## Build times on this host
+
+The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
+
+| Build | Wall time | Shape |
+|-------|-----------|-------|
+| release, clean | 24 min 28 s | |
+| release, after a CMakeLists or overlay change | 19 min 19 s | 6.5 min on all 8 cores (MLX C++/CUDA), then 12.5 min on one core (Rust fat LTO, `codegen-units = 1`) |
+| test-fast, after a CMakeLists or overlay change | 9 min 39 s | 7 min on 8 cores, then 2.5 min on one core |
+| test-fast, Rust-only change | 1 min 48 s | |
+
+More cores shorten only the parallel MLX part; the single-core Rust phase dominates release rebuilds. Kernel work is therefore iterated in a standalone microbenchmark and in `test-fast`, and release builds are kept for the numbers quoted here.
+
+## Plan
+
+| Item | State |
+|------|-------|
+| Decode NVFP4 GEMV on tensor cores (W4A16 numerics) | done, Step 2 |
+| CUDA graph capture for Gemma 4 on compute capability 10.x | done, Step 3 |
+| Decode attention on short KV (2-pass split) | done, Step 4 |
+| Multi-row NVFP4 GEMV for MTP verify and small batches | done, Step 5; MTP itself still below classic decode |
+| MTP: hardware-unpack multi-row kernel, host time between drafter and verify | open |
+| Small kernels around attention: RMSNorm (hidden and per-head), RoPE, elementwise; fusion candidates | hidden-size sandwich norms done, Step 13 (83.1 to 88.5 tok/s); attention prologue fusion measured no gain with graphs on, Step 14 |
+| NVFP4 MLP GEMV memory depth | done, Step 15 (down 29.6 to 23.9 us, decode 88.5 to 91.2 tok/s); gate/up stacking measured +0.2%, parked |
+| bf16 attention GEMVs: q/k/v in one launch | measured, Step 16: one GEMV saves 1.6 ms of kernel time and no wall time, since the graph already runs q, k and v concurrently; stays opt-in |
+| bf16 GEMV memory depth (FlashInfer direct GEMV) | done, Step 18 (90.9 to 92.8 tok/s), all CUDA bf16/f16 single-vector GEMVs |
+| W4A4 MLP with static activation scales, one primitive | done as opt-in, Steps 19 and 20 (92.7 to 101 to 103 tok/s with gate and up as one GEMM); quality not shown better or worse than W4A16 |
+| Decode attention: KV read once per KV head, head dim 512 on a fused path | done, Step 21 (93 to 99.5 tok/s W4A16, 103 to 110 W4A4) |
+| W4A4 down GEMM split-K (stream-K scheduler) | measured, Step 21: 42 to 126 CTAs left it at 20 us; reverted |
+| Programmatic dependent launch (encoder, GEMV, norms, SDPA, W4A4) | parked, Step 22: +2.5% W16 decode, 0 on W4A4, wrong output with some site combinations |
+| Kernel-read scalars in managed memory (norm eps/rows, layer scalar, W4A4 scales, NVFP4 global scales) | done, Step 23 (W16 about 101.5, W4A4 115 to 117 tok/s) |
+| Next layer input norm fused into the post-feed-forward kernel; Gemma norm kernels made bit-identical to MLX `rms_norm` | done, Step 24 (W16 about 104.3, W4A4 about 117.7 tok/s) |
+| Every checkpoint weight under 16 KB moved to device memory at load | no gain, Step 25; hook removed, `device_resident` kept |
+| W4A4 down GEMM deterministic split-K, 2 to 4 splits | slower, Step 26 (third attempt after Steps 17 and 21); parked |
+| L2 prefetch of `o_proj` during the attention core | slower, Step 27 (W4A4 118.7 to 115.1); parked |
+| W4A4 GEMMs on SM pairs (CUTLASS 2SM, 256x64 tile) | done, Step 28 (W4A4 117.8 to 121.3 tok/s, bit-identical) |
+| Direct NVFP4 GEMV with CUDA-core dequantization (W16 path) | slower, Step 29 (104.1 to 99.8); parked |
+| 32-byte weight loads in the bf16 GEMV for K 8192 to 16384 | done, Step 30 (W4A4 122.2 to 123.3 tok/s) |
+| L2 prefetch of the W4A4 down plane; 128-wide K tile for more stages | slower or equal, Step 31; reverted |
+| Rolling TMA L2 prefetch in the W4A4 mainloop (FlashInfer `use_prefetch`) | 10 to 13% slower, Step 32; parked |
+| Row-wide bf16 GEMV (one 16-byte slice per thread, 4 rows per CTA) | faster alone, no decode change (q/k/v already concurrent), Step 33; parked |
+| 8-wide activation tile for W4A4 decode GEMMs (FlashInfer's M = 1 tactic) | +2%, down 17.6 to 15.9 us, bit-identical, Step 34; default under W4A4 |
+| Split-K on the 8-wide tile (CUTLASS stream-K) | 120.2 against 125.5 tok/s, Step 34 (fourth split-K attempt; only a cluster DSMEM reduction like FlashInfer's is left untried) |
+| bf16 GEMV with `fma.rn.f32.bf16` and one row per CTA (FlashInfer direct GEMM's SASS) | W16 +0.9%, o_proj 14.4 to 13.5 us; trace 2/125 decided, Step 35; default on sm_100 |
+| W4A4 input quantization fused into the post-attention norm (vLLM's fused add/RMSNorm/FP4 quant) | bit-identical but 125.3 against 126.6 tok/s, Step 36; parked (one-CTA norm puts the quantization on one SM) |
+| Paged decode after main's #3668 (CLI and server on the paged pool): lookahead for pool-backed layer state, step-input staging in `DirectEngine`, paged split-KV kernel | done, Step 37 (W4A4 75 to 116 tok/s; dense ring 126.5; server c=1 TPOT 13.50 to 12.89 ms) |
+| Vector loads in the paged v2 partial kernel; page-table scalars as template arguments | no gain, Step 37; parked / reverted |
+| Decode-graph replay (#3668) in the raw-completion engine, to remove the per-step MLX graph rebuild | done, Step 38 (W4A4 115.6 to 129.5 tok/s; W16 108.5 to 107); needed `is_equivalent` on the W4A4 primitive and device copies of captured constants |
+| Server per-step overhead (c=1 greedy TPOT 12.3 ms against 7.7 ms a token in the bench) | open, Step 38 |
+| Next-layer input norm fused on the paged decode path (`forward_batched_decode`), plus the final norm | done, Step 39 (W4A4 129.4 to 134.3, W16 106.8 to 110.3 tok/s; bit-identical) |
+| Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |
+| NVFP4 prefill on bf16 tensor cores (dequantize + cuBLASLt) | done, Step 6 |
+| Native NVFP4 (W4A4) prefill through cuBLASLt block-scaled FP4 | done as opt-in, Step 7; default-on waits for a quality measurement |
+| Prefill `ternary_g_nd` (11% of a 2048-token prefill) | open |
+| Reduced-precision attention projections and `lm_head` (over half the decode bytes) | open; changes numerics |
+| Arch-specific builds (`100a`, `103a`); B300 compile check | partly done: `fp_qmv.cu` and `fp_quantize.cu` already get the arch-specific image |
+| Server batched decode: MLP rows 9 to 32 fell to qmm_sm80 | done, Step 8 (TPOT at c=8 74.9 to 50.3 ms) |
+| Server batched decode host time: unconditional cache release between steps | done, Step 9 (c=8 TPOT 48.6 to 42.6 ms; c=1 23.1 to 17.9 ms) |
+| Server architecture: static memory plan, per-layer-type KV pool, bucketed CUDA graph replay with fixed buffers, whole-batch kernels, host/GPU overlap, token-budget scheduling | proposed as an epic; the remaining gap to vLLM and SGLang is structural |
+| Requantized attention projections (opt-in, Step 10) | done; MXFP8 +4% decode at near-tie-only changes, NVFP4 rejected on quality |
+| tcgen05 `kind::f8f6f4` GEMV (FP4 weights expanded inside the tensor core, FP8 activations, W4A8) | planned; changes numerics, measured with the logit trace |
+| Server single-stream decode 22.5 ms against 12.0 ms on the engine path | next |
+| Paged KV slab sized as full attention at the slot window in fp16; sliding layers and FP8 KV not used; `auto` budget unrelated to free memory | open |
+| Teacher-forced logit trace for Gemma 4 | usable; an apparent defect turned out to be the instruction-tuned checkpoints' high loss on raw text (see Step 2 validation) |

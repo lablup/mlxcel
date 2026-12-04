@@ -736,7 +736,7 @@ impl BatchScheduler {
             self.eval_failures_exhausted();
             return;
         }
-        mlxcel_core::clear_memory_cache();
+        mlxcel_core::memory::clear_cache_between_steps();
 
         // Process per-sequence results.
         for (i, mut seq) in seqs.into_iter().enumerate() {
@@ -849,7 +849,7 @@ impl BatchScheduler {
             }
         };
 
-        mlxcel_core::clear_memory_cache();
+        mlxcel_core::memory::clear_cache_between_steps();
         self.finish_prefill(seq, logits, eos_tokens, token_history, needs_history);
     }
 

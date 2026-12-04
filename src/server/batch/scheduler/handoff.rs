@@ -43,7 +43,7 @@ impl BatchScheduler {
         }
         self.engine.model().reset_runtime_state();
         self.model_owned_slot_holder = None;
-        mlxcel_core::clear_memory_cache();
+        mlxcel_core::memory::clear_cache_between_steps();
     }
 
     /// The sequence that holds the single model-owned slot, if any (tests).

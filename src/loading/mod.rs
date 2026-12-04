@@ -858,6 +858,16 @@ fn maybe_disable_cuda_graphs_for_model(model_type: ModelType) {
     if std::env::var_os("MLX_USE_CUDA_GRAPHS").is_some() {
         return;
     }
+    let capability = mlxcel_core::hardware::cuda_compute_capability();
+    if cuda_graph_hazard_cleared_on(capability) {
+        tracing::info!(
+            "{family} detected on compute capability {}.{}: keeping CUDA graph capture \
+             on; the decode collapse from issue {issue} does not reproduce there.",
+            capability.map_or(0, |c| c.0),
+            capability.map_or(0, |c| c.1)
+        );
+        return;
+    }
     // SAFETY: set_var mutates the process-global environment and is unsound under
     // Rust 2024 only when another thread runs getenv/setenv concurrently. The
     // authoritative write is hoisted to the main startup thread, upstream of any
@@ -881,6 +891,20 @@ fn maybe_disable_cuda_graphs_for_model(model_type: ModelType) {
          avoid the decode-path graph hazard from issue {issue}. Set MLX_USE_CUDA_GRAPHS \
          explicitly to override."
     );
+}
+
+/// Whether the Gemma 4 CUDA-graph hazard (#688) is known not to apply on a
+/// device of this compute capability, so capture can stay on.
+///
+/// Compute capability 10.x (B200 sm_100, B300 sm_103): on a B200 at the
+/// commit that added this, greedy Gemma 4 31B NVFP4 output through
+/// `mlxcel-server` was token-identical with capture on and off (8 prompts,
+/// 200 tokens, first and repeated passes), and captured decode ran 63.2 against
+/// 51.7 tok/s (79.4 against 61.7 with the tensor-core NVFP4 GEMV). The
+/// collapse was observed on GB10 (12.1), which keeps capture off, as does every
+/// other or unknown capability.
+pub(crate) fn cuda_graph_hazard_cleared_on(capability: Option<(u32, u32)>) -> bool {
+    matches!(capability, Some((10, _)))
 }
 
 /// Path-based entry to [`maybe_disable_cuda_graphs_for_model`] for the main-thread

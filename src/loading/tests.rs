@@ -14,9 +14,9 @@
 
 use super::{
     Qwen35VlmKind, context_window_from_config, conv1d_weight_is_channel_last,
-    conv2d_weight_is_channel_last, model_path_str, parse_eos_token_ids, qwen35_vlm_kind,
-    read_eos_token_ids, read_hidden_size, read_model_context_window, read_vocab_size,
-    require_qwen35_vlm_kind, resolve_model_dir,
+    conv2d_weight_is_channel_last, cuda_graph_hazard_cleared_on, model_path_str,
+    parse_eos_token_ids, qwen35_vlm_kind, read_eos_token_ids, read_hidden_size,
+    read_model_context_window, read_vocab_size, require_qwen35_vlm_kind, resolve_model_dir,
 };
 use crate::model_metadata::{
     DirectoryLoadRoute, ModelCapabilities, ModelKind, ModelLoadPolicy, WeightLoadRoute,
@@ -616,4 +616,18 @@ fn oxr_context_window_uses_decoder_limit_for_both_config_spellings() {
                             key: {"max_position_embeddings":32768}});
         assert_eq!(context_window_from_config(&config), Some(32768));
     }
+}
+
+#[test]
+fn gemma4_cuda_graph_hazard_is_cleared_only_on_compute_capability_10() {
+    // B200 (10.0) and B300 (10.3) keep capture on.
+    assert!(cuda_graph_hazard_cleared_on(Some((10, 0))));
+    assert!(cuda_graph_hazard_cleared_on(Some((10, 3))));
+    // GB10 (12.1), where #688 was observed, and everything else stays off.
+    assert!(!cuda_graph_hazard_cleared_on(Some((12, 1))));
+    assert!(!cuda_graph_hazard_cleared_on(Some((12, 0))));
+    assert!(!cuda_graph_hazard_cleared_on(Some((9, 0))));
+    assert!(!cuda_graph_hazard_cleared_on(Some((8, 0))));
+    // Metal, ROCm and CPU builds report no CUDA capability.
+    assert!(!cuda_graph_hazard_cleared_on(None));
 }

@@ -767,6 +767,14 @@ fn nvfp4_layer_not_repacked(
     Ok(())
 }
 
+/// Whether the opt-in W4A4 NVFP4 MLP (`MLXCEL_NVFP4_W4A4_MLP=1`) is on. It
+/// keeps each ModelOpt projection's static `input_scale` through the repack
+/// and routes Gemma 4's decode MLP through `nvfp4_w4a4_gelu_mlp`. Read once.
+pub(crate) fn nvfp4_w4a4_mlp_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MLXCEL_NVFP4_W4A4_MLP").is_ok_and(|v| v == "1"))
+}
+
 /// Repack ModelOpt NVFP4-packed weights to an MLX quantized layout in-place.
 ///
 /// Detects weight groups by the presence of `{prefix}.weight_scale_2` keys.
@@ -882,7 +890,11 @@ fn repack_nvfp4_weights_with_route(
             weights.remove(&repacked_biases_key);
             weights.remove(&scale_key);
             weights.remove(&scale2_key);
-            weights.remove(&input_scale_key);
+            // The opt-in W4A4 MLP quantizes activations with the checkpoint's
+            // static input scale, so it stays in the map for that path.
+            if !nvfp4_w4a4_mlp_enabled() {
+                weights.remove(&input_scale_key);
+            }
             profile.device_transcoded += 1;
             continue;
         }
@@ -1159,7 +1171,9 @@ fn repack_nvfp4_weights_with_route(
             weights.remove(&repacked_biases_key);
             weights.remove(&scale_key);
             weights.remove(&scale2_key);
-            weights.remove(&input_scale_key); // may not exist; remove is a no-op then
+            if !nvfp4_w4a4_mlp_enabled() {
+                weights.remove(&input_scale_key); // may not exist; remove is a no-op then
+            }
             profile.host_transcoded += 1;
             continue;
         }
@@ -1241,7 +1255,9 @@ fn repack_nvfp4_weights_with_route(
         }
         weights.remove(&scale_key);
         weights.remove(&scale2_key);
-        weights.remove(&input_scale_key); // may not exist; remove is a no-op then
+        if !nvfp4_w4a4_mlp_enabled() {
+            weights.remove(&input_scale_key); // may not exist; remove is a no-op then
+        }
     }
     profile.report(layers, repack_start.elapsed());
     Ok(())
@@ -1408,7 +1424,144 @@ pub(crate) fn sanitize_modelopt_nvfp4_weights(
     compressed_tensors_nvfp4_to_modelopt_triplets(weights)?;
     normalize_nvfp4_keys(weights);
     repack_nvfp4_weights_to_quantized(weights, config)?;
-    crate::models::modelopt_mixed_precision::repack_mixed_precision_layers(weights, config)
+    crate::models::modelopt_mixed_precision::repack_mixed_precision_layers(weights, config)?;
+    if let Some(mode) = dense_attention_quant_mode() {
+        requantize_dense_attention(weights, mode);
+    }
+    Ok(())
+}
+
+/// Block-float mode `MLXCEL_DENSE_ATTN_QUANT` asks the dense attention
+/// projections of a ModelOpt NVFP4 checkpoint to be requantized to at load:
+/// `mxfp8` (E4M3 codes, one E8M0 scale per 32 inputs) or `nvfp4` (E2M1 codes,
+/// one E4M3 scale per 16 inputs); anything else, or unset, leaves them as the
+/// checkpoint stores them. Read once.
+///
+/// ModelOpt leaves `self_attn` unquantized in exports such as
+/// `nvidia/Gemma-4-31B-IT-NVFP4`, so in bf16 those projections are more than
+/// half of the bytes a decoded token streams (17 of 31 GB for the 31B model).
+/// MXFP8 halves them and NVFP4 quarters them. Both change the numerics, so
+/// this is opt-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DenseAttnQuant {
+    Mxfp8,
+    Nvfp4,
+}
+
+impl DenseAttnQuant {
+    fn params(self) -> (i32, i32, &'static str) {
+        match self {
+            DenseAttnQuant::Mxfp8 => (32, 8, "mxfp8"),
+            DenseAttnQuant::Nvfp4 => (16, 4, "nvfp4"),
+        }
+    }
+}
+
+fn dense_attention_quant_mode() -> Option<DenseAttnQuant> {
+    static MODE: std::sync::OnceLock<Option<DenseAttnQuant>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        dense_attention_quant_mode_from(std::env::var("MLXCEL_DENSE_ATTN_QUANT").ok().as_deref())
+    })
+}
+
+/// Pure parse behind [`dense_attention_quant_mode`].
+pub(crate) fn dense_attention_quant_mode_from(value: Option<&str>) -> Option<DenseAttnQuant> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("mxfp8") => Some(DenseAttnQuant::Mxfp8),
+        Some("nvfp4") => Some(DenseAttnQuant::Nvfp4),
+        _ => None,
+    }
+}
+
+/// Module prefixes [`requantize_dense_attention`] rewrote, with their mode. A
+/// family's per-module quantization lookup consults it, because the packed
+/// shapes of an 8-bit group-32 plane also fit a 4-bit group-64 one, and the
+/// checkpoint's own defaults would pick the latter.
+fn dense_requantized_prefixes()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, DenseAttnQuant>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, DenseAttnQuant>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// The `(group_size, bits)` of a projection requantized at load, looked up
+/// with or without the multimodal `language_model.` head; `None` otherwise.
+///
+/// Used by: Gemma 4's `quant_params_for`
+pub(crate) fn dense_requantized_params(prefix: &str) -> Option<(i32, i32)> {
+    let map = dense_requantized_prefixes()
+        .lock()
+        .expect("dense requantization registry poisoned");
+    map.get(prefix)
+        .or_else(|| {
+            prefix
+                .strip_prefix("language_model.")
+                .and_then(|p| map.get(p))
+        })
+        .or_else(|| map.get(&format!("language_model.{prefix}")))
+        .map(|mode| {
+            let (group, bits, _) = mode.params();
+            (group, bits)
+        })
+}
+
+/// Requantize every dense floating-point text `self_attn.{q,k,v,o}_proj`
+/// weight in `weights` to `mode`, in place. Projections that
+/// are already quantized (they carry `.scales`) and vision-tower weights are
+/// left alone. The loader reads the `{weight, scales}` pair at the registered
+/// group size and bit width (`dense_requantized_params`).
+///
+/// Used by: [`sanitize_modelopt_nvfp4_weights`]
+fn requantize_dense_attention(weights: &mut mlxcel_core::weights::WeightMap, mode: DenseAttnQuant) {
+    let (group, bits, mode_name) = mode.params();
+    const SUFFIXES: [&str; 4] = [
+        ".self_attn.q_proj.weight",
+        ".self_attn.k_proj.weight",
+        ".self_attn.v_proj.weight",
+        ".self_attn.o_proj.weight",
+    ];
+    let keys: Vec<String> = weights
+        .keys()
+        .filter(|k| SUFFIXES.iter().any(|s| k.ends_with(s)) && !k.contains("vision"))
+        .cloned()
+        .collect();
+    let mut converted = 0usize;
+    for w_key in keys {
+        let prefix = w_key.trim_end_matches(".weight");
+        let s_key = format!("{prefix}.scales");
+        if weights.contains_key(&s_key) {
+            continue;
+        }
+        let Some(w) = weights.get(&w_key) else {
+            continue;
+        };
+        let dt = mlxcel_core::array_dtype(w);
+        let shape = mlxcel_core::array_shape(w);
+        let is_float = dt == mlxcel_core::dtype::BFLOAT16
+            || dt == mlxcel_core::dtype::FLOAT16
+            || dt == mlxcel_core::dtype::FLOAT32;
+        if !is_float || shape.len() != 2 || shape[1] % group != 0 {
+            continue;
+        }
+        let q = mlxcel_core::quantize_weights_with_mode(w, group, bits, mode_name);
+        let packed = mlxcel_core::quantized_weights_w(&q);
+        let scales = mlxcel_core::quantized_weights_scales(&q);
+        mlxcel_core::eval(&packed);
+        mlxcel_core::eval(&scales);
+        dense_requantized_prefixes()
+            .lock()
+            .expect("dense requantization registry poisoned")
+            .insert(prefix.to_string(), mode);
+        weights.insert(w_key, packed);
+        weights.insert(s_key, scales);
+        converted += 1;
+    }
+    if converted > 0 {
+        tracing::info!(
+            "MLXCEL_DENSE_ATTN_QUANT: requantized {converted} dense attention projections to {mode_name}"
+        );
+    }
 }
 
 /// The `format` a compressed-tensors (llm-compressor) checkpoint declares for

@@ -269,7 +269,7 @@ impl BatchScheduler {
                 // Return the segment's intermediates to the allocator before
                 // the next piece runs; without this they stay resident through
                 // the rest of the prefill.
-                mlxcel_core::clear_memory_cache();
+                mlxcel_core::memory::clear_cache_between_steps();
                 continue;
             }
             if !all {
@@ -327,7 +327,7 @@ impl BatchScheduler {
                 return;
             }
         };
-        mlxcel_core::clear_memory_cache();
+        mlxcel_core::memory::clear_cache_between_steps();
 
         tracing::debug!(
             "Chunked prefill: seq {} pieces {:?}..{}/{} tokens",
@@ -423,7 +423,7 @@ impl BatchScheduler {
         );
 
         if !decode_batch_live {
-            mlxcel_core::clear_memory_cache();
+            mlxcel_core::memory::clear_cache_between_steps();
         }
 
         if seq.prefill_offset < seq.prompt_tokens.len() {

@@ -1106,7 +1106,7 @@ impl BatchScheduler {
             Some(&entry),
         );
         self.release_sequence_caches(seq_id);
-        mlxcel_core::clear_memory_cache();
+        mlxcel_core::memory::clear_cache_between_steps();
 
         self.batch_observability.record_prompt_cache_warmup_run();
         tracing::debug!(

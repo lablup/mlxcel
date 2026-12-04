@@ -5462,3 +5462,305 @@ fn test_batched_rope_bf16_no_less_accurate_than_per_row() {
         }
     }
 }
+
+/// Bit-equality of two arrays of the same shape and dtype.
+fn bit_identical(a: &MlxArray, b: &MlxArray) -> bool {
+    let eq = array_equal(a, b, false);
+    eval(&eq);
+    item_bool(&eq)
+}
+
+/// The NVFP4 vector path (`fp_qmv_tc_single`, one token) and the multi-row
+/// path (`fp_qmv_tc_multi`, a speculative verify block) must sum each output
+/// row in the same order, so a token verified in a block gets the logits it
+/// would get decoded alone. The K values cover each block layout the CUDA
+/// dispatch picks (`fp_qmv_tc_config`): 4 warps x 2 steps, 8 x 1, and the
+/// 8 x 3 wide load used for Gemma 4's down projection.
+///
+/// Random data almost never shows a different summation order after bf16
+/// rounding, so the input is built to: the weight columns are `[A, A, B]` and
+/// the activations `[xb, -xb, xs]` with `|xb|` about 1e4 times `|xs|`. The
+/// large terms cancel exactly, and what survives of the small ones depends on
+/// which partial sums absorbed them. Giving the multi-row path a different
+/// warp split fails this test.
+/// The opt-in W4A4 GeGLU MLP (`nvfp4_w4a4_gelu_mlp`) quantizes activations to
+/// FP4 twice, so it cannot match the W4A16 path bit for bit; with gate and up
+/// stacked into one plane (gate rows first, as the Gemma 4 loader stacks
+/// them) it must track
+/// the dequantized-weight f32 reference to FP4 activation noise, for every row
+/// of a multi-row block. Passing the down GEMM a doubled alpha, or the rows
+/// landing in the wrong output slot, misses by the size of the output.
+#[test]
+fn nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference() {
+    if crate::cuda_arch::cuda_compute_capability().map(|c| c.0) != Some(10) {
+        eprintln!(
+            "skipping nvfp4_w4a4_gelu_mlp_tracks_the_dequantized_reference: needs CUDA compute capability 10.x"
+        );
+        return;
+    }
+    random_seed(3650);
+    let (k, n, m) = (1024, 2048, 512);
+    let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
+    let quant = |w: &MlxArray| {
+        let q = quantize_weights_with_mode(w, 16, 4, "nvfp4");
+        let (wq, sq) = (quantized_weights_w(&q), quantized_weights_scales(&q));
+        let deq = unsafe { dequantize(&wq, &sq, std::ptr::null(), 16, 4, "nvfp4") };
+        (wq, sq, astype(&deq, dtype::FLOAT32))
+    };
+    let (gw, gs, gd) = quant(&multiply(&normal(&[n, k]), &scale_scalar(0.05)));
+    let (uw, us, ud) = quant(&multiply(&normal(&[n, k]), &scale_scalar(0.05)));
+    let (dw, ds, dd) = quant(&multiply(&normal(&[m, n]), &scale_scalar(0.05)));
+    let (guw, gus) = (concatenate(&gw, &uw, 0), concatenate(&gs, &us, 0));
+    let rows = 5;
+    let x = astype(&normal(&[1, rows, k]), dtype::BFLOAT16);
+    let xf = astype(&x, dtype::FLOAT32);
+    let h = multiply(
+        &gelu_approx(&matmul(&xf, &transpose(&gd))),
+        &matmul(&xf, &transpose(&ud)),
+    );
+    let reference = matmul(&h, &transpose(&dd));
+    let enc = |a: &MlxArray| multiply(&max_all(&abs(a)), &scale_scalar(1.0 / (448.0 * 6.0)));
+    let (in_gu, in_d) = (enc(&xf), enc(&h));
+    let run = |alpha_down: &MlxArray| {
+        let out = nvfp4_w4a4_gelu_mlp(&x, &guw, &gus, &dw, &ds, &in_gu, &in_d, &in_gu, alpha_down)
+            .expect("the W4A4 MLP takes this shape on compute capability 10.x");
+        eval(&out);
+        assert_eq!(crate::array_shape(&out), vec![1, rows, m]);
+        crate::utils::array_to_vec_f32(&astype(&out, dtype::FLOAT32))
+    };
+    eval(&reference);
+    let want = crate::utils::array_to_vec_f32(&reference);
+    let rel_err = |got: &[f32], row: usize| {
+        let r = row * m as usize..(row + 1) * m as usize;
+        let (num, den) = got[r.clone()]
+            .iter()
+            .zip(&want[r])
+            .fold((0.0f64, 0.0f64), |(a, b), (g, w)| {
+                (a + f64::from(g - w).powi(2), b + f64::from(*w).powi(2))
+            });
+        (num / den).sqrt()
+    };
+    let got = run(&in_d);
+    for row in 0..rows as usize {
+        let e = rel_err(&got, row);
+        eprintln!("w4a4 mlp row {row}: relative L2 error {e:.4}");
+        assert!(
+            e < 0.25,
+            "row {row}: relative L2 error {e} against the f32 reference"
+        );
+    }
+    let doubled = run(&multiply(&in_d, &scale_scalar(2.0)));
+    assert!(
+        rel_err(&doubled, 0) > 0.5,
+        "the test must notice a wrong down-projection alpha"
+    );
+}
+
+/// Up to 8 rows run the W4A4 GEMMs on an 8-wide activation tile, up to 16 on
+/// a 16-wide one, and more on the 64-wide tiles (`W4A4Gemm` in the CUDA
+/// overlay's fp_qmv.cu, backed by the CUTLASS header overlays). The tile width
+/// does not change the K order, and the static activation scales make each
+/// row's quantization independent of the others, so a row must come out bit
+/// for bit the same in a 5-, 12- and 21-row call. A narrow tile that read the
+/// wrong scale factors, or ran past its first tile, breaks this.
+#[test]
+fn nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width() {
+    if crate::cuda_arch::cuda_compute_capability().map(|c| c.0) != Some(10) {
+        eprintln!(
+            "skipping nvfp4_w4a4_gelu_mlp_rows_do_not_depend_on_the_tile_width: needs CUDA compute capability 10.x"
+        );
+        return;
+    }
+    random_seed(3651);
+    let (k, n, m) = (1024, 2048, 512);
+    let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
+    let quant = |w: &MlxArray| {
+        let q = quantize_weights_with_mode(w, 16, 4, "nvfp4");
+        (quantized_weights_w(&q), quantized_weights_scales(&q))
+    };
+    let (gw, gs) = quant(&multiply(&normal(&[n, k]), &scale_scalar(0.05)));
+    let (uw, us) = quant(&multiply(&normal(&[n, k]), &scale_scalar(0.05)));
+    let (dw, ds) = quant(&multiply(&normal(&[m, n]), &scale_scalar(0.05)));
+    let (guw, gus) = (concatenate(&gw, &uw, 0), concatenate(&gs, &us, 0));
+    let x = astype(&normal(&[1, 21, k]), dtype::BFLOAT16);
+    let in_gu = scale_scalar(4.0 / (448.0 * 6.0));
+    let in_d = scale_scalar(1.0 / (448.0 * 6.0));
+    let run = |rows: i32| {
+        let xr = slice(&x, &[0, 0, 0], &[1, rows, k]);
+        let out = nvfp4_w4a4_gelu_mlp(&xr, &guw, &gus, &dw, &ds, &in_gu, &in_d, &in_gu, &in_d)
+            .expect("the W4A4 MLP takes this shape on compute capability 10.x");
+        eval(&out);
+        crate::utils::array_to_vec_f32(&astype(&out, dtype::FLOAT32))
+    };
+    let (narrow8, narrow16, wide) = (run(5), run(12), run(21));
+    let first = 5 * m as usize;
+    assert!(
+        narrow8.iter().any(|v| *v != 0.0),
+        "the 5-row call produced zeros"
+    );
+    assert_eq!(
+        narrow8[..],
+        wide[..first],
+        "8-wide tile against 64-wide tile"
+    );
+    assert_eq!(
+        narrow16[..first],
+        wide[..first],
+        "16-wide tile against 64-wide tile"
+    );
+    assert_eq!(
+        narrow16[..],
+        wide[..12 * m as usize],
+        "all 12 rows of the 16-wide call"
+    );
+}
+
+/// The CUDA overlay routes a 16-bit vector times a transposed weight to
+/// `gemv_direct` when K splits into 96, 128 or 256 threads with two to eight
+/// 16-byte slices each (K = 5376, 8192, 16384, 4096, 14336 here), with one or
+/// two output rows per CTA depending on the row count, and to `gemv_single`
+/// otherwise (K = 2688). On compute capability 10.x the same K values take
+/// one row per CTA with three or four slices per thread (224, 256, 512, 128
+/// and 448 threads), summed with sm_100's mixed-precision FMA, and
+/// `gemv_direct32` stays reachable with `MLXCEL_GEMV_ROW_CTA=0`. Every arm,
+/// in bf16 and f16, must agree with an f32 reference to 16-bit rounding; a
+/// CTA writing the wrong row, skipping a slice or pairing the wrong halves
+/// of a 32-bit word misses by the size of the output itself.
+#[test]
+fn bf16_vector_matmul_matches_f32_reference_across_gemv_layouts() {
+    random_seed(3650);
+    let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
+    for (k, dt) in [5376, 8192, 16384, 2688, 4096, 14336]
+        .into_iter()
+        .map(|k| (k, dtype::BFLOAT16))
+        .chain([(5376, dtype::FLOAT16), (8192, dtype::FLOAT16)])
+    {
+        for rows in [512, 301] {
+            let w = astype(&normal(&[rows, k]), dt);
+            let x = astype(&normal(&[1, k]), dt);
+            let out = matmul(&x, &transpose(&w));
+            let reference = matmul(
+                &astype(&x, dtype::FLOAT32),
+                &transpose(&astype(&w, dtype::FLOAT32)),
+            );
+            eval(&out);
+            eval(&reference);
+            let got = crate::utils::array_to_vec_f32(&astype(&out, dtype::FLOAT32));
+            let want = crate::utils::array_to_vec_f32(&reference);
+            assert_eq!(got.len(), rows as usize);
+            let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            for (i, (g, r)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (g - r).abs() <= 1.0e-2 * scale,
+                    "K={k} rows={rows} row {i}: {g} against reference {r} (max |ref| {scale})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn nvfp4_vector_and_multi_row_paths_sum_rows_identically() {
+    if !backend_runs_native_nvfp4("nvfp4_vector_and_multi_row_paths_sum_rows_identically") {
+        return;
+    }
+    random_seed(3650);
+    let (group_size, bits, mode) = (16, 4, "nvfp4");
+    let n = 512;
+    let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
+    for k in [5376, 8448, 16512] {
+        let third = k / 3;
+        let a = normal(&[n, third]);
+        let b = normal(&[n, third]);
+        let full = concatenate(&concatenate(&a, &a, 1), &b, 1);
+        let q = quantize_weights_with_mode(&full, group_size, bits, mode);
+        let (w, s) = (quantized_weights_w(&q), quantized_weights_scales(&q));
+        let xb = multiply(&normal(&[1, 3, third]), &scale_scalar(1.0e2));
+        let xs = multiply(&normal(&[1, 3, third]), &scale_scalar(1.0e-2));
+        let x = concatenate(&concatenate(&xb, &negative(&xb), 2), &xs, 2);
+        let x = astype(&x, dtype::BFLOAT16);
+        let block =
+            unsafe { quantized_matmul(&x, &w, &s, std::ptr::null(), true, group_size, bits, mode) };
+        eval(&block);
+        for r in 0..3 {
+            let row = slice(&x, &[0, r, 0], &[1, r + 1, k]);
+            let alone = unsafe {
+                quantized_matmul(&row, &w, &s, std::ptr::null(), true, group_size, bits, mode)
+            };
+            let in_block = slice(&block, &[0, r, 0], &[1, r + 1, n]);
+            eval(&alone);
+            assert!(
+                bit_identical(&alone, &in_block),
+                "K={k} row {r}: the vector path must match the multi-row path bit for bit"
+            );
+        }
+    }
+}
+
+/// Single-query decode SDPA with grouped query heads (the CUDA
+/// `sdpa_decode_gqa` kernels at head dim 256 and 512) against the
+/// materializing reference, with each KV group's query heads laid out as
+/// that group's query rows. Covers GQA factors 1, 2 and 8, a KV view into a
+/// larger cache, and a key count that is not a multiple of the split.
+#[test]
+fn single_query_decode_sdpa_matches_grouped_reference() {
+    random_seed(3650);
+    let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
+    for &(hq, hkv, d, kl, cap) in &[
+        (32, 16, 256, 513, 768),
+        (32, 4, 512, 513, 768),
+        (8, 8, 256, 37, 64),
+        (16, 2, 512, 1029, 1100),
+    ] {
+        let q = astype(&normal(&[1, hq, 1, d]), dtype::BFLOAT16);
+        let kc = astype(&normal(&[1, hkv, cap, d]), dtype::BFLOAT16);
+        let vc = astype(&normal(&[1, hkv, cap, d]), dtype::BFLOAT16);
+        let k = slice(&kc, &[0, 0, 0, 0], &[1, hkv, kl, d]);
+        let v = slice(&vc, &[0, 0, 0, 0], &[1, hkv, kl, d]);
+        let scale = 1.0 / (d as f32).sqrt();
+        let out = unsafe { fast_scaled_dot_product_attention(&q, &k, &v, scale, std::ptr::null()) };
+        let f = |a: &MlxArray| astype(a, dtype::FLOAT32);
+        let qg = reshape(&f(&q), &[1, hkv, hq / hkv, d]);
+        let reference =
+            unsafe { scaled_dot_product_attention(&qg, &f(&k), &f(&v), scale, std::ptr::null()) };
+        let reference = reshape(&reference, &[1, hq, 1, d]);
+        let got = crate::utils::array_to_vec_f32(&f(&out));
+        let want = crate::utils::array_to_vec_f32(&reference);
+        assert_eq!(got.len(), want.len());
+        let peak = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        for (i, (g, r)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                (g - r).abs() <= 1.0e-2 * peak,
+                "hq={hq} hkv={hkv} d={d} kl={kl} element {i}: {g} against reference {r} (max |ref| {peak})"
+            );
+        }
+    }
+}
+
+/// Decode-shaped SDPA timing loop for nsys (Gemma 4 31B sliding layer: 32
+/// query heads over 16 KV heads, head_dim 256, 513 keys in a 768-slot cache).
+/// Run with `--ignored` under `nsys profile`; it asserts nothing.
+#[test]
+#[ignore]
+fn sdpa_decode_timing_loop() {
+    let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
+    for &(hq, hkv, d, kl, cap) in &[(32, 16, 256, 513, 768), (32, 4, 512, 513, 768)] {
+        let q = astype(&normal(&[1, hq, 1, d]), dtype::BFLOAT16);
+        let kc = astype(&normal(&[1, hkv, cap, d]), dtype::BFLOAT16);
+        let vc = astype(&normal(&[1, hkv, cap, d]), dtype::BFLOAT16);
+        let k = slice(&kc, &[0, 0, 0, 0], &[1, hkv, kl, d]);
+        let v = slice(&vc, &[0, 0, 0, 0], &[1, hkv, kl, d]);
+        eval(&q);
+        eval(&k);
+        eval(&v);
+        let t = std::time::Instant::now();
+        for _ in 0..200 {
+            let o = unsafe { fast_scaled_dot_product_attention(&q, &k, &v, 1.0, std::ptr::null()) };
+            eval(&o);
+        }
+        eprintln!(
+            "sdpa hq={hq} hkv={hkv} d={d} kl={kl}: {:.1} us/call wall",
+            t.elapsed().as_secs_f64() * 1e6 / 200.0
+        );
+    }
+}

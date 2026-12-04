@@ -1,0 +1,388 @@
+diff --git a/src/lib/mlxcel-core/build.rs b/src/lib/mlxcel-core/build.rs
+index 002668be..80780262 100644
+--- a/src/lib/mlxcel-core/build.rs
++++ b/src/lib/mlxcel-core/build.rs
+@@ -233,6 +233,8 @@ fn main() {
+         // pre-feed-forward norm; post-feed-forward norm, residual add and
+         // layer scalar), CUDA only.
+         .file("../mlxcelverse/kernels/gemma_norm.cpp")
++        // L2 prefetch of a weight plane ahead of its projection (CUDA).
++        .file("../mlxcelverse/kernels/l2_prefetch.cpp")
+         .file("../mlxcelverse/kernels/fused_rope_append.cpp")
+         // In-place decode KV row write (#1959): a primitive whose output
+         // adopts the cache buffer, since slice_update copies it whole while the
+@@ -548,6 +550,8 @@ fn main() {
+     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm.h");
+     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/gemma_norm.h");
+     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/gemma_norm.cpp");
++    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/l2_prefetch.h");
++    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/l2_prefetch.cpp");
+     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm.cpp");
+     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm_cuda.h");
+     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/fused_norm_hip.h");
+diff --git a/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.h b/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.h
+index 35db33c4..4d681ad9 100644
+--- a/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.h
++++ b/src/lib/mlxcel-core/cpp/mlx_cxx_bridge.h
+@@ -3005,6 +3005,13 @@ bool gemma_norm_add_scale_norm(
+     std::unique_ptr<MlxArray>& out,
+     std::unique_ptr<MlxArray>& normed_out);
+ bool gemma_norm_fused_available();
++// L2 prefetch of `weight` once `trigger` exists, and a graph-only dependency
++// (`l2_prefetch.cpp`).
++bool l2_prefetch(
++    const MlxArray& weight,
++    const MlxArray& trigger,
++    std::unique_ptr<MlxArray>& out);
++std::unique_ptr<MlxArray> with_dependency(const MlxArray& x, const MlxArray& dep);
+ 
+ // Fused q/k RoPE + KV-append-layout kernel launcher (issue #905).
+ //
+diff --git a/src/lib/mlxcel-core/cpp/mlx_cxx_ext.cpp b/src/lib/mlxcel-core/cpp/mlx_cxx_ext.cpp
+index d7f66819..d0474e61 100644
+--- a/src/lib/mlxcel-core/cpp/mlx_cxx_ext.cpp
++++ b/src/lib/mlxcel-core/cpp/mlx_cxx_ext.cpp
+@@ -10,6 +10,7 @@
+ #include "paged_attention_v2.h"     // paged decode v2 + merge kernels (#898).
+ #include "fused_norm.h"
+ #include "gemma_norm.h"            // fused Gemma sandwich norms (CUDA).             // fused residual-add + RMSNorm kernel (#905).
++#include "l2_prefetch.h"            // L2 prefetch of a weight plane (CUDA).
+ #include "fused_rope_append.h"      // fused q/k RoPE + KV-append layout (#905).
+ #include "kv_inplace_write.h"       // in-place decode KV row write (#1959).
+ #include "kv_inplace_scatter.h"     // in-place batched decode KV row write (#3665).
+@@ -427,6 +428,22 @@ bool gemma_norm_fused_available() {
+     return mlxcel::turbo::gemma_norm_fused_available();
+ }
+ 
++bool l2_prefetch(
++    const MlxArray& weight,
++    const MlxArray& trigger,
++    std::unique_ptr<MlxArray>& out) {
++    auto r = mlxcel::turbo::l2_prefetch(weight.inner, trigger.inner);
++    if (!r) {
++        return false;
++    }
++    out = std::make_unique<MlxArray>(std::move(*r));
++    return true;
++}
++
++std::unique_ptr<MlxArray> with_dependency(const MlxArray& x, const MlxArray& dep) {
++    return std::make_unique<MlxArray>(mlxcel::turbo::with_dependency(x.inner, dep.inner));
++}
++
+ // Fused q/k RoPE + KV-append-layout kernel launcher (issue #905).
+ // Implementation in `src/lib/mlxcelverse/kernels/fused_rope_append.cpp`.
+ void fused_rope_qk_append(
+diff --git a/src/lib/mlxcel-core/src/layers.rs b/src/lib/mlxcel-core/src/layers.rs
+index 528faae8..a8726f76 100644
+--- a/src/lib/mlxcel-core/src/layers.rs
++++ b/src/lib/mlxcel-core/src/layers.rs
+@@ -1551,6 +1551,44 @@ pub fn gemma_norm_add_scale_norm(
+     }
+ }
+ 
++/// Whether decode prefetches weight planes into L2 ahead of their
++/// projections (`MLXCEL_L2_PREFETCH=1`, CUDA only).
++pub fn l2_prefetch_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        matches!(
++            std::env::var("MLXCEL_L2_PREFETCH")
++                .ok()
++                .map(|v| v.trim().to_ascii_lowercase())
++                .as_deref(),
++            Some("1" | "true" | "on" | "yes")
++        )
++    })
++}
++
++/// Prefetches `weight` into L2 once `trigger` has been computed, so a later
++/// projection reads it from L2 (`l2_prefetch.cpp`). Returns the array to tie
++/// into the graph with [`with_dependency`], or `None` when disabled, off
++/// CUDA, or for a plane the kernel does not take.
++///
++/// Used by: Gemma 4 (attention output projection)
++pub fn l2_prefetch(weight: &MlxArray, trigger: &MlxArray) -> Option<UniquePtr<MlxArray>> {
++    if !l2_prefetch_enabled() {
++        return None;
++    }
++    let mut out = UniquePtr::null();
++    match ffi::l2_prefetch(weight, trigger, &mut out) {
++        Ok(true) => Some(out),
++        _ => None,
++    }
++}
++
++/// `x`, with `dep` added as a graph dependency (`mlx::core::depends`), so a
++/// side computation such as [`l2_prefetch`] is evaluated with `x`.
++pub fn with_dependency(x: &MlxArray, dep: &MlxArray) -> UniquePtr<MlxArray> {
++    ffi::with_dependency(x, dep)
++}
++
+ /// Whether the fused RoPE + append kernel can run now. Same split between a
+ /// cached port check and a per-call device check as
+ /// [`fused_add_rms_norm_backend_available`].
+@@ -3721,6 +3759,18 @@ impl UnifiedLinear {
+         }
+     }
+ 
++    /// The plane a forward pass streams from memory: the packed weight of a
++    /// quantized linear, the weight of a dense one. For an L2 prefetch ahead
++    /// of the projection ([`l2_prefetch`]).
++    pub fn streamed_weight(&self) -> &MlxArray {
++        match self {
++            Self::Quantized { weight, .. } | Self::HadamardQuantized { weight, .. } => {
++                weight.weight.as_ref().expect("non-null quantized weight")
++            }
++            Self::Regular(linear) => linear.weight.as_ref().expect("non-null weight"),
++        }
++    }
++
+     /// Mutable access to the packed plane of a plain quantized linear, for a
+     /// load-time relayout that keeps the values (Gemma 4's W4A4 MLP stacks
+     /// gate and up into one plane). `None` for every other variant.
+diff --git a/src/lib/mlxcel-core/src/lib.rs b/src/lib/mlxcel-core/src/lib.rs
+index 398af68f..42a46dd5 100644
+--- a/src/lib/mlxcel-core/src/lib.rs
++++ b/src/lib/mlxcel-core/src/lib.rs
+@@ -2065,6 +2065,18 @@ mod ffi {
+         /// Whether the fused Gemma sandwich-norm kernels can run.
+         fn gemma_norm_fused_available() -> bool;
+ 
++        /// Issues L2 prefetches over `weight` once `trigger` exists (CUDA
++        /// only); `out` is a small array that completes when they are issued.
++        /// Returns false off CUDA or for a weight it cannot take.
++        fn l2_prefetch(
++            weight: &MlxArray,
++            trigger: &MlxArray,
++            out: &mut UniquePtr<MlxArray>,
++        ) -> Result<bool>;
++
++        /// `x`, depending on `dep` in the graph (`mlx::core::depends`).
++        fn with_dependency(x: &MlxArray, dep: &MlxArray) -> UniquePtr<MlxArray>;
++
+         /// Fused q/k RoPE + KV-append-layout kernel (issue #905).
+         ///
+         /// Takes the whole row-contiguous fused-QKV projection output
+diff --git a/src/lib/mlxcelverse/kernels/l2_prefetch.cpp b/src/lib/mlxcelverse/kernels/l2_prefetch.cpp
+new file mode 100644
+index 00000000..61c235cc
+--- /dev/null
++++ b/src/lib/mlxcelverse/kernels/l2_prefetch.cpp
+@@ -0,0 +1,122 @@
++// Copyright 2026 Lablup Inc.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// L2 prefetch of a weight plane ahead of the kernel that streams it.
++//
++// At decode, a layer alternates between kernels that stream weights from HBM
++// (projections) and short kernels that barely touch it (norms, RoPE, the
++// attention core). Each projection starts from cold HBM and reaches about
++// 5 TB/s on a B200, while the 126 MB L2 sits idle during the short kernels.
++// This launches `cp.async.bulk.prefetch.L2` over a weight once an earlier
++// array in the layer (the trigger) exists, so the copy engine pulls the
++// plane into L2 while the short kernels run; the projection then reads it
++// from L2. The prefetches are hints: the kernel exits once they are issued,
++// and a line evicted before use is simply read from HBM again.
++
++#include "l2_prefetch.h"
++
++#include <mlx/fast.h>
++#include <mlx/ops.h>
++
++#include <mlx/backend/cuda/cuda.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <mutex>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace mlxcel::turbo {
++
++namespace {
++
++constexpr int kChunkBytes = 32768;
++constexpr int kThreads = 128;
++
++constexpr const char* L2_PREFETCH_BODY = R"(
++    const char* base = reinterpret_cast<const char*>(w);
++    constexpr uint64_t bytes = (uint64_t)Bytes;
++    constexpr uint64_t chunk = (uint64_t)Chunk;
++    const uint64_t n = (bytes + chunk - 1) / chunk;
++    const uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
++    for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
++         i += stride) {
++        const uint64_t off = i * chunk;
++        const uint32_t sz = (uint32_t)(bytes - off < chunk ? bytes - off : chunk);
++        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;"
++                     :: "l"(base + off), "r"(sz) : "memory");
++    }
++    if (blockIdx.x == 0 && threadIdx.x < 4) {
++        done[threadIdx.x] = 0.0f;
++    }
++)";
++
++mlx::core::fast::CustomKernelFunction& prefetch_kernel() {
++    static std::optional<mlx::core::fast::CustomKernelFunction> kernel;
++    static std::once_flag flag;
++    std::call_once(flag, [] {
++        kernel = mlx::core::fast::cuda_kernel(
++            "mlxcel_l2_prefetch", {"w", "trigger"}, {"done"}, L2_PREFETCH_BODY);
++    });
++    return *kernel;
++}
++
++} // namespace
++
++std::optional<mlx::core::array> l2_prefetch(
++    const mlx::core::array& weight,
++    const mlx::core::array& trigger) {
++    using mlx::core::fast::TemplateArg;
++    if (mlx::core::default_device() != mlx::core::Device::gpu ||
++        !mlx::core::cu::is_available()) {
++        return std::nullopt;
++    }
++    const size_t bytes = weight.nbytes();
++    // Bulk prefetch sizes are multiples of 16 bytes; every plane this is used
++    // for is, and the 2 GB bound keeps `Bytes` an int template argument.
++    if (bytes == 0 || bytes % 16 != 0 || bytes >= (size_t(1) << 31)) {
++        return std::nullopt;
++    }
++    const int64_t chunks = (int64_t(bytes) + kChunkBytes - 1) / kChunkBytes;
++    const int blocks =
++        static_cast<int>(std::min<int64_t>(64, (chunks + kThreads - 1) / kThreads));
++    std::vector<std::pair<std::string, TemplateArg>> template_args = {
++        // The kernel reads neither input's values, but both dtypes key the
++        // compiled kernel (`make verify-kernel-dtype-keys`).
++        {"T", weight.dtype()},
++        {"TriggerT", trigger.dtype()},
++        {"Bytes", static_cast<int>(bytes)},
++        {"Chunk", kChunkBytes},
++    };
++    auto outs = prefetch_kernel()(
++        {weight, trigger},
++        {{4}},
++        {mlx::core::float32},
++        std::make_tuple(kThreads * blocks, 1, 1),
++        std::make_tuple(kThreads, 1, 1),
++        template_args,
++        std::nullopt,
++        false,
++        {});
++    return outs[0];
++}
++
++mlx::core::array with_dependency(
++    const mlx::core::array& x,
++    const mlx::core::array& dep) {
++    return mlx::core::depends({x}, {dep})[0];
++}
++
++} // namespace mlxcel::turbo
+diff --git a/src/lib/mlxcelverse/kernels/l2_prefetch.h b/src/lib/mlxcelverse/kernels/l2_prefetch.h
+new file mode 100644
+index 00000000..50dd4382
+--- /dev/null
++++ b/src/lib/mlxcelverse/kernels/l2_prefetch.h
+@@ -0,0 +1,39 @@
++// Copyright 2026 Lablup Inc.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// L2 prefetch of a weight plane ahead of the kernel that streams it (CUDA).
++// See l2_prefetch.cpp.
++
++#pragma once
++
++#include <mlx/array.h>
++
++#include <optional>
++
++namespace mlxcel::turbo {
++
++// Issues `cp.async.bulk.prefetch.L2` over the bytes of `weight` once
++// `trigger` has been computed, and returns a small array that completes when
++// the prefetches have been issued (not when they land). Returns nullopt off
++// CUDA or for an empty or non-contiguous weight.
++std::optional<mlx::core::array> l2_prefetch(
++    const mlx::core::array& weight,
++    const mlx::core::array& trigger);
++
++// `x`, made to depend on `dep` in the graph (mlx::core::depends).
++mlx::core::array with_dependency(
++    const mlx::core::array& x,
++    const mlx::core::array& dep);
++
++} // namespace mlxcel::turbo
+diff --git a/src/models/gemma4.rs b/src/models/gemma4.rs
+index 985c88f7..14019c47 100644
+--- a/src/models/gemma4.rs
++++ b/src/models/gemma4.rs
+@@ -2490,6 +2490,17 @@ impl Attention {
+             AttentionProjection::Separate { q_proj, .. }
+             | AttentionProjection::KvShared { q_proj } => q_proj.forward(x),
+         };
++        // At decode, pull the output projection into L2 while the attention
++        // core runs (`MLXCEL_L2_PREFETCH=1`).
++        let o_prefetch = if l == 1 {
++            mlxcel_core::layers::l2_prefetch(self.o_proj.streamed_weight(), &q_proj_out)
++        } else {
++            None
++        };
++        let tie = |out: UniquePtr<MlxArray>| match o_prefetch.as_ref() {
++            Some(dep) => mlxcel_core::layers::with_dependency(&out, dep),
++            None => out,
++        };
+ 
+         // Fast path: full-attention Gemma 4 layers run
+         // `reshape -> q_norm -> transpose -> full-head ProportionalRoPE`
+@@ -2589,7 +2600,7 @@ impl Attention {
+             && let Some((keys, values)) = shared_kv
+         {
+             let attn_out = self.attend(&queries, keys, values, mask, mtp_verify, ring_cursor);
+-            return (self.project_output(&attn_out, b, l), None);
++            return (tie(self.project_output(&attn_out, b, l)), None);
+         }
+ 
+         let (new_keys, new_values) = self.project_kv_tensors(
+@@ -2609,7 +2620,7 @@ impl Attention {
+             && cache.prefers_fused_single_decode()
+         {
+             let attn_out = cache.attend_single_decode(&queries, new_keys, new_values, self.scale);
+-            return (self.project_output(&attn_out, b, l), None);
++            return (tie(self.project_output(&attn_out, b, l)), None);
+         }
+         let (keys, values) = cache.update_and_fetch(new_keys, new_values);
+         let attn_out = self.attend(&queries, &keys, &values, mask, mtp_verify, ring_cursor);
+@@ -2619,7 +2630,7 @@ impl Attention {
+             None
+         };
+ 
+-        (self.project_output(&attn_out, b, l), stored)
++        (tie(self.project_output(&attn_out, b, l)), stored)
+     }
+ 
+     fn attend(

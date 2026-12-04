@@ -1,0 +1,610 @@
+diff --git a/src/lib/mlxcelverse/kernels/gemma_norm.cpp b/src/lib/mlxcelverse/kernels/gemma_norm.cpp
+index 5dc87309..60774984 100644
+--- a/src/lib/mlxcelverse/kernels/gemma_norm.cpp
++++ b/src/lib/mlxcelverse/kernels/gemma_norm.cpp
+@@ -93,24 +93,42 @@ constexpr const char* GEMMA_NORM_REDUCE = R"(
+         __syncthreads();
+         return r;
+     };
+-    const uint64_t rows = (uint64_t)n_rows[0];
++    // Programmatic dependent launch (sm_90+): the weights are not written by
++    // the graph (custom_kernel checks this before enabling PDL), so they load
++    // before the wait; everything else is read after it.
++#if __CUDA_ARCH__ >= 900
++    #define MLXCEL_GDC_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
++    #define MLXCEL_GDC_LAUNCH() asm volatile("griddepcontrol.launch_dependents;")
++#else
++    #define MLXCEL_GDC_WAIT()
++    #define MLXCEL_GDC_LAUNCH()
++#endif
+ )";
+ 
+ constexpr const char* GEMMA_NORM_ADD_NORM_BODY = R"(
++    // mlxcel-pdl-early-inputs: 2,3
++    MLXCEL_GDC_WAIT();
++    AlignedVector<T, NR> g1[Chunks], g2[Chunks];
++    #pragma unroll
++    for (int i = 0; i < Chunks; i++) {
++        const uint32_t v = block * (uint32_t)i + lid;
++        g1[i] = load_vector<NR>(w1, v, dim, T(0));
++        g2[i] = load_vector<NR>(w2, v, dim, T(0));
++    }
++    MLXCEL_GDC_WAIT();
++    // MLXCEL_GDC_LAUNCH();
++    const uint64_t rows = (uint64_t)n_rows[0];
+     const float e1 = eps1[0];
+     const float e2 = eps2[0];
+     for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+         const uint64_t base = row * (uint64_t)dim;
+         AlignedVector<T, NR> hv[Chunks], rv[Chunks], av[Chunks];
+-        AlignedVector<T, NR> g1[Chunks], g2[Chunks];
+         float acc = 0.0f;
+         #pragma unroll
+         for (int i = 0; i < Chunks; i++) {
+             const uint32_t v = block * (uint32_t)i + lid;
+             hv[i] = load_vector<NR>(h + base, v, dim, T(0));
+             rv[i] = load_vector<NR>(residual + base, v, dim, T(0));
+-            g1[i] = load_vector<NR>(w1, v, dim, T(0));
+-            g2[i] = load_vector<NR>(w2, v, dim, T(0));
+             #pragma unroll
+             for (int j = 0; j < NR; j++) {
+                 const float t = (float)hv[i][j];
+@@ -153,18 +171,27 @@ constexpr const char* GEMMA_NORM_ADD_NORM_BODY = R"(
+ )";
+ 
+ constexpr const char* GEMMA_NORM_ADD_SCALE_BODY = R"(
++    // mlxcel-pdl-early-inputs: 2
++    MLXCEL_GDC_WAIT();
++    AlignedVector<T, NR> g[Chunks];
++    #pragma unroll
++    for (int i = 0; i < Chunks; i++) {
++        g[i] = load_vector<NR>(w, block * (uint32_t)i + lid, dim, T(0));
++    }
++    MLXCEL_GDC_WAIT();
++    // MLXCEL_GDC_LAUNCH();
++    const uint64_t rows = (uint64_t)n_rows[0];
+     const float e = eps[0];
+     const float sc = (float)scale[0];
+     for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+         const uint64_t base = row * (uint64_t)dim;
+-        AlignedVector<T, NR> hv[Chunks], rv[Chunks], g[Chunks];
++        AlignedVector<T, NR> hv[Chunks], rv[Chunks];
+         float acc = 0.0f;
+         #pragma unroll
+         for (int i = 0; i < Chunks; i++) {
+             const uint32_t v = block * (uint32_t)i + lid;
+             hv[i] = load_vector<NR>(h + base, v, dim, T(0));
+             rv[i] = load_vector<NR>(residual + base, v, dim, T(0));
+-            g[i] = load_vector<NR>(w, v, dim, T(0));
+             #pragma unroll
+             for (int j = 0; j < NR; j++) {
+                 const float t = (float)hv[i][j];
+diff --git a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/custom_kernel.cpp b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/custom_kernel.cpp
+index dbc86a22..1f0837c2 100644
+--- a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/custom_kernel.cpp
++++ b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/custom_kernel.cpp
+@@ -9,8 +9,11 @@
+ // cooperative_groups.h, a CUDA toolkit header that is not on the CUDA EULA's
+ // redistributable list, and the `cg` namespace alias is gone with it; it
+ // includes device/mlxcel_grid.cuh instead (lablup/mlxcel#3538).
++// Modified by mlxcel: a kernel whose source issues `griddepcontrol.wait`
++// launches with programmatic dependent launch (see CommandEncoder).
+ // Modified from upstream MLX fc344c986c4169d99f76b5d95ae6b4a58a359a63 mlx/backend/cuda/custom_kernel.cpp
+ 
++#include <cctype>
+ #include <iostream>
+ 
+ #include "mlx/backend/common/compiled.h"
+@@ -448,6 +451,38 @@ void CustomKernel::eval_gpu(
+               kernel, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem);
+         }
+       });
++  // [mlxcel] A kernel whose source issues `griddepcontrol.wait` launches with
++  // programmatic dependent launch. A source line
++  // `// mlxcel-pdl-early-inputs: i,j` names the inputs (0-based) it reads
++  // before that wait; if any of them is written inside the graph being built,
++  // or was copied above, the launch stays fully ordered.
++  if (source_.find("griddepcontrol.wait") != std::string::npos) {
++    bool ok = true;
++    static const std::string tag = "mlxcel-pdl-early-inputs:";
++    if (auto at = source_.find(tag); at != std::string::npos) {
++      size_t pos = at + tag.size();
++      const size_t end = source_.find('\n', pos);
++      while (ok && pos < end) {
++        while (pos < end && !std::isdigit(static_cast<unsigned char>(source_[pos]))) {
++          ++pos;
++        }
++        if (pos >= end) {
++          break;
++        }
++        size_t idx = 0;
++        while (pos < end && std::isdigit(static_cast<unsigned char>(source_[pos]))) {
++          idx = idx * 10 + (source_[pos++] - '0');
++        }
++        ok = idx < checked_inputs.size() &&
++            checked_inputs[idx].data_shared_ptr() ==
++                inputs[idx].data_shared_ptr() &&
++            !encoder.produced_in_graph(checked_inputs[idx]);
++      }
++    }
++    if (ok && !init_value_) {
++      encoder.set_pdl_next_kernel(2);
++    }
++  }
+   encoder.add_kernel_node_raw(
+       kernel, grid, block, {}, shared_memory_, args.args());
+ }
+diff --git a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/device.cpp b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/device.cpp
+index 007ad491..f3ca497d 100644
+--- a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/device.cpp
++++ b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/device.cpp
+@@ -32,6 +32,7 @@
+ #include <cctype>
+ #include <cstdlib>
+ #include <string>
++#include <utility>
+ #include <future>
+ #include <unordered_set>
+ 
+@@ -211,6 +212,7 @@ CommandEncoder::ConcurrentContext::~ConcurrentContext() {
+   for (auto& from : enc.concurrent_nodes_) {
+     enc.from_nodes_.push_back(from.node);
+     enc.to_nodes_.push_back(empty.node);
++    enc.edge_pdl_.push_back(0);
+     enc.graph_deps_key_ += from.id;
+     enc.graph_deps_key_ += "-";
+     enc.graph_deps_key_ += empty.id;
+@@ -344,12 +346,23 @@ void CommandEncoder::insert_graph_dependencies(std::vector<GraphNode> nodes) {
+   }
+   active_outputs_.clear();
+ 
+-  for (auto& from : deps) {
++  // [mlxcel] A PDL kernel gets a programmatic edge only when its single
++  // dependency is a kernel node; with any other dependency the edges stay
++  // full. Measured on B200 (CUDA 13.4, driver 580): a node with one
++  // programmatic and further full incoming edges ran before the full-edge
++  // predecessors finished (decode output corrupted), and so did a node with
++  // several programmatic edges.
++  const size_t pdl_from =
++      (deps.size() == 1 && deps[0].node_type == "K") ? 0 : deps.size();
++  for (size_t di = 0; di < deps.size(); ++di) {
++    auto& from = deps[di];
+     for (auto& to : nodes) {
++      const bool prog = to.pdl && di == pdl_from;
+       from_nodes_.push_back(from.node);
+       to_nodes_.push_back(to.node);
++      edge_pdl_.push_back(prog ? 1 : 0);
+       graph_deps_key_ += from.id;
+-      graph_deps_key_ += "-";
++      graph_deps_key_ += prog ? "p" : "-";
+       graph_deps_key_ += to.id;
+       graph_deps_key_ += "-";
+     }
+@@ -573,15 +586,22 @@ void CommandEncoder::add_kernel_node_raw(
+     config.blockDim = block_dim;
+     config.dynamicSmemBytes = smem_bytes;
+     config.stream = stream();
+-    cudaLaunchAttribute attr = {};
++    cudaLaunchAttribute attrs[2] = {};
++    int n_attrs = 0;
+     if (use_cluster) {
+-      attr.id = cudaLaunchAttributeClusterDimension;
+-      attr.val.clusterDim.x = cluster_dim.x;
+-      attr.val.clusterDim.y = cluster_dim.y;
+-      attr.val.clusterDim.z = cluster_dim.z;
+-      config.attrs = &attr;
+-      config.numAttrs = 1;
++      attrs[n_attrs].id = cudaLaunchAttributeClusterDimension;
++      attrs[n_attrs].val.clusterDim.x = cluster_dim.x;
++      attrs[n_attrs].val.clusterDim.y = cluster_dim.y;
++      attrs[n_attrs].val.clusterDim.z = cluster_dim.z;
++      n_attrs++;
++    }
++    if (std::exchange(pdl_next_, false)) {
++      attrs[n_attrs].id = cudaLaunchAttributeProgrammaticStreamSerialization;
++      attrs[n_attrs].val.programmaticStreamSerializationAllowed = 1;
++      n_attrs++;
+     }
++    config.attrs = n_attrs ? attrs : nullptr;
++    config.numAttrs = n_attrs;
+     CHECK_CUDA_ERROR(cudaLaunchKernelExC(&config, func, params));
+     return;
+   }
+@@ -624,15 +644,22 @@ void CommandEncoder::add_kernel_node_raw(
+     config.blockDimZ = block_dim.z;
+     config.sharedMemBytes = smem_bytes;
+     config.hStream = stream();
+-    CUlaunchAttribute attr = {};
++    CUlaunchAttribute attrs[2] = {};
++    unsigned n_attrs = 0;
+     if (use_cluster) {
+-      attr.id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
+-      attr.value.clusterDim.x = cluster_dim.x;
+-      attr.value.clusterDim.y = cluster_dim.y;
+-      attr.value.clusterDim.z = cluster_dim.z;
+-      config.attrs = &attr;
+-      config.numAttrs = 1;
++      attrs[n_attrs].id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
++      attrs[n_attrs].value.clusterDim.x = cluster_dim.x;
++      attrs[n_attrs].value.clusterDim.y = cluster_dim.y;
++      attrs[n_attrs].value.clusterDim.z = cluster_dim.z;
++      n_attrs++;
++    }
++    if (std::exchange(pdl_next_, false)) {
++      attrs[n_attrs].id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
++      attrs[n_attrs].value.programmaticStreamSerializationAllowed = 1;
++      n_attrs++;
+     }
++    config.attrs = n_attrs ? attrs : nullptr;
++    config.numAttrs = n_attrs;
+     CHECK_CUDA_ERROR(cuLaunchKernelEx(&config, func, params, nullptr));
+     return;
+   }
+@@ -662,7 +689,9 @@ cudaGraphNode_t CommandEncoder::add_kernel_node_raw(
+     const cudaKernelNodeParams& params) {
+   cudaGraphNode_t node;
+   CHECK_CUDA_ERROR(cudaGraphAddKernelNode(&node, graph_, NULL, 0, &params));
+-  insert_graph_dependencies(GraphNode{node, "K"});
++  GraphNode gn{node, "K"};
++  gn.pdl = std::exchange(pdl_next_, false);
++  insert_graph_dependencies(std::move(gn));
+   return node;
+ }
+ 
+@@ -670,10 +699,37 @@ CUgraphNode CommandEncoder::add_kernel_node_raw(
+     const CUDA_KERNEL_NODE_PARAMS& params) {
+   CUgraphNode node;
+   CHECK_CUDA_ERROR(cuGraphAddKernelNode(&node, graph_, NULL, 0, &params));
+-  insert_graph_dependencies(GraphNode{node, "K"});
++  GraphNode gn{node, "K"};
++  gn.pdl = std::exchange(pdl_next_, false);
++  insert_graph_dependencies(std::move(gn));
+   return node;
+ }
+ 
++bool CommandEncoder::pdl_enabled() {
++  static const bool on = [] {
++    const char* e = std::getenv("MLXCEL_CUDA_PDL");
++    return !(e && std::string(e) == "0");
++  }();
++  return on;
++}
++
++void CommandEncoder::set_pdl_next_kernel(unsigned site) {
++  static const unsigned mask = [] {
++    const char* e = std::getenv("MLXCEL_CUDA_PDL_SITES");
++    return e ? unsigned(std::strtoul(e, nullptr, 0)) : 0xffu;
++  }();
++  pdl_next_ = pdl_enabled() && (mask & site) &&
++      device_.compute_capability_major() >= 9;
++}
++
++bool CommandEncoder::produced_in_graph(const array& arr) const {
++  if (!use_cuda_graphs()) {
++    return true;
++  }
++  auto id = reinterpret_cast<std::uintptr_t>(arr.buffer().ptr());
++  return node_map_.find(id) != node_map_.end();
++}
++
+ std::pair<std::string, bool> subgraph_to_key(cudaGraph_t graph) {
+   // Constructs a key representing the nodes of a sub-graph.
+   // Also checks if the sub-graph is updatable as CUDA graphs do not get
+@@ -847,16 +903,49 @@ void CommandEncoder::commit_impl() {
+       for (auto node : roots_) {
+         from_nodes_.push_back(root);
+         to_nodes_.push_back(node);
++        edge_pdl_.push_back(0);
+       }
+       graph_nodes_key_ += "R-";
+     }
+     if (!from_nodes_.empty()) {
+ #if CUDART_VERSION >= 13000
++      // [mlxcel] Programmatic edges for PDL-marked kernels, only between two
++      // kernel nodes (a barrier or join node keeps the full dependency).
++      std::vector<cudaGraphEdgeData> edge_data;
++      bool any_pdl = false;
++      for (auto e : edge_pdl_) {
++        any_pdl |= e != 0;
++      }
++      if (any_pdl) {
++        edge_data.resize(from_nodes_.size());
++        for (size_t i = 0; i < from_nodes_.size(); ++i) {
++          edge_data[i] = {};
++          if (i < edge_pdl_.size() && edge_pdl_[i]) {
++            cudaGraphNodeType ft, tt;
++            CHECK_CUDA_ERROR(cudaGraphNodeGetType(from_nodes_[i], &ft));
++            CHECK_CUDA_ERROR(cudaGraphNodeGetType(to_nodes_[i], &tt));
++            if (std::getenv("MLXCEL_TMP_PDL_TRACE")) {
++              auto nm = [](cudaGraphNode_t nd, cudaGraphNodeType t) -> std::string {
++                if (t != cudaGraphNodeTypeKernel) return "type" + std::to_string(int(t));
++                cudaKernelNodeParams kp{};
++                if (cudaGraphKernelNodeGetParams(nd, &kp) != cudaSuccess) { cudaGetLastError(); return "drv-kernel"; }
++                const char* n = nullptr; cudaFuncGetName(&n, kp.func); cudaGetLastError();
++                return n ? std::string(n).substr(0, 60) : "?";
++              };
++              fprintf(stderr, "[pdl-edge] %s -> %s\n", nm(from_nodes_[i], ft).c_str(), nm(to_nodes_[i], tt).c_str());
++            }
++            if (ft == cudaGraphNodeTypeKernel && tt == cudaGraphNodeTypeKernel) {
++              edge_data[i].from_port = cudaGraphKernelNodePortProgrammatic;
++              edge_data[i].type = cudaGraphDependencyTypeProgrammatic;
++            }
++          }
++        }
++      }
+       CHECK_CUDA_ERROR(cudaGraphAddDependencies(
+           graph_,
+           from_nodes_.data(),
+           to_nodes_.data(),
+-          nullptr, // edgeData
++          any_pdl ? edge_data.data() : nullptr, // edgeData
+           from_nodes_.size()));
+ #else
+       CHECK_CUDA_ERROR(cudaGraphAddDependencies(
+@@ -866,7 +955,8 @@ void CommandEncoder::commit_impl() {
+ 
+     device_.make_current();
+ 
+-    if (!is_graph_updatable_) {
++    static const bool no_update = std::getenv("MLXCEL_TMP_NO_GRAPH_UPDATE");
++    if (!is_graph_updatable_ || no_update) {
+       CudaGraphExec graph_exec;
+       graph_exec.instantiate(graph_);
+       CHECK_CUDA_ERROR(cudaGraphLaunch(graph_exec, stream_));
+@@ -927,6 +1017,7 @@ void CommandEncoder::clear_graph_state() {
+   capture_barrier_states().erase(this);
+   from_nodes_.clear();
+   to_nodes_.clear();
++  edge_pdl_.clear();
+   graph_deps_key_.clear();
+   graph_nodes_key_.clear();
+   node_map_.clear();
+diff --git a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/device.h b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/device.h
+index 9124ba59..4e325dc9 100644
+--- a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/device.h
++++ b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/device.h
+@@ -3,6 +3,13 @@
+ // Modified by mlxcel: CaptureContext holds capture_lifetime_mutex shared for
+ // the whole capture, so handle teardown that synchronizes the context waits
+ // until no capture is open (lablup/mlxcel#3574).
++// Modified by mlxcel: programmatic dependent launch. A launch site that calls
++// set_pdl_next_kernel() before adding a kernel whose code issues
++// `griddepcontrol.wait` before touching anything its predecessor writes gets
++// programmatic edges from its kernel predecessors (or the launch attribute
++// outside graphs), so it can be scheduled and run its prologue while the
++// predecessor finishes. produced_in_graph() tells a launch site whether a
++// buffer may still be written by a node of the graph being built.
+ 
+ #pragma once
+ 
+@@ -61,6 +68,13 @@ class MLX_API CommandEncoder {
+   void set_input_array(const array& arr);
+   void set_output_array(const array& arr);
+ 
++  // [mlxcel] See the header comment. MLXCEL_CUDA_PDL=0 turns it off.
++  static bool pdl_enabled();
++  void set_pdl_next_kernel(unsigned site = 0x80);
++  // True when `arr`'s buffer is the output of a node in the graph being
++  // built, or when that cannot be told (graphs off).
++  bool produced_in_graph(const array& arr) const;
++
+   template <typename F, typename... Params>
+   void
+   add_kernel_node(F* func, dim3 grid_dim, dim3 block_dim, Params&&... params) {
+@@ -149,6 +163,8 @@ class MLX_API CommandEncoder {
+     // Symbols ':', '-' are reserved as separators
+     std::string node_type;
+     std::string id;
++    // [mlxcel] Takes programmatic edges from kernel predecessors.
++    bool pdl{false};
+   };
+ 
+   void commit_impl();
+@@ -164,6 +180,9 @@ class MLX_API CommandEncoder {
+   bool in_concurrent_{false};
+   std::vector<cudaGraphNode_t> from_nodes_;
+   std::vector<cudaGraphNode_t> to_nodes_;
++  // [mlxcel] Parallel to from_nodes_/to_nodes_: 1 for a programmatic edge.
++  std::vector<unsigned char> edge_pdl_;
++  bool pdl_next_{false};
+   std::string graph_nodes_key_;
+   std::string graph_deps_key_;
+   std::vector<GraphNode> concurrent_nodes_;
+diff --git a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/gemms/gemv.cu b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/gemms/gemv.cu
+index df51f9e7..ec45105f 100644
+--- a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/gemms/gemv.cu
++++ b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/gemms/gemv.cu
+@@ -200,6 +200,18 @@ __global__ void gemv_gather(
+ // order.
+ namespace mlxcel_gemv {
+ 
++// [mlxcel] Programmatic dependent launch (see CommandEncoder in device.h).
++__device__ __forceinline__ void mlxcel_gdc_wait() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  asm volatile("griddepcontrol.wait;" ::: "memory");
++#endif
++}
++__device__ __forceinline__ void mlxcel_gdc_launch() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  asm volatile("griddepcontrol.launch_dependents;");
++#endif
++}
++
+ __device__ __forceinline__ uint4 load_stream(const void* p) {
+   uint4 r;
+   asm volatile(
+@@ -226,12 +238,18 @@ __global__ __launch_bounds__(bs) void gemv_direct(
+     const T* __restrict__ mat,
+     const T* __restrict__ vec,
+     T* __restrict__ out,
+-    int rows) {
++    int rows,
++    int mat_before_wait) {
+   constexpr int K = bs * kt * 8;
+   constexpr int warps = bs / WARP_SIZE;
+   __shared__ float partial[opb][warps];
+   const int row0 = blockIdx.x * opb;
+   const int tid = threadIdx.x;
++  // Under programmatic dependent launch a matrix the graph does not write
++  // (a weight) streams in while the kernel before this one finishes.
++  if (!mat_before_wait) {
++    mlxcel_gdc_wait();
++  }
+   uint4 w[opb][kt];
+ #pragma unroll
+   for (int o = 0; o < opb; ++o) {
+@@ -241,6 +259,10 @@ __global__ __launch_bounds__(bs) void gemv_direct(
+       w[o][t] = load_stream(r + (t * bs + tid) * 8);
+     }
+   }
++  if (mat_before_wait) {
++    mlxcel_gdc_wait();
++  }
++  mlxcel_gdc_launch();
+   float acc[opb];
+ #pragma unroll
+   for (int o = 0; o < opb; ++o) {
+@@ -386,6 +408,9 @@ void gemv(
+             auto kernel = opb == 2
+                 ? mlxcel_gemv::gemv_direct<DataType, BS, KT, 2>
+                 : mlxcel_gemv::gemv_direct<DataType, BS, KT, 1>;
++            int early =
++                encoder.produced_in_graph(M == 1 ? b : a) ? 0 : 1;
++            encoder.set_pdl_next_kernel(1);
+             encoder.add_kernel_node(
+                 kernel,
+                 dim3(rows / opb),
+@@ -393,7 +418,8 @@ void gemv(
+                 mat,
+                 vec,
+                 gpu_ptr<DataType>(out),
+-                rows);
++                rows,
++                early);
+           });
+         };
+         if (bs == 256) {
+diff --git a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu
+index fe154d8b..ff7f9129 100644
+--- a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu
++++ b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/quantized/qmm/fp_qmv.cu
+@@ -25,6 +25,12 @@
+ // block byte-identical to the decode steps it replaces. Kill switch for both:
+ // MLXCEL_FP_QMV_TC=0. Everything else is upstream.
+ 
++// [mlxcel] The block-scaled GEMMs below wait on the grid dependency before
++// their first load, so they can launch under programmatic dependent launch.
++#ifndef CUTLASS_ENABLE_GDC_FOR_SM100
++#define CUTLASS_ENABLE_GDC_FOR_SM100 1
++#endif
++
+ #include "mlx/backend/common/quantized.h"
+ #include "mlx/backend/cuda/device/utils.cuh"
+ #include "mlx/backend/cuda/kernel_utils.cuh"
+@@ -1418,6 +1424,13 @@ bool mlxcel_nvfp4_w4a4_gemm(
+       return true;
+     }();
+     (void)attr_set;
++    // Built with CUTLASS_ENABLE_GDC_FOR_SM100: the load warps wait on the
++    // grid dependency before the first TMA load. The epilogue reads alpha
++    // through a pointer without waiting, so alpha must come from outside the
++    // graph.
++    if (!encoder.produced_in_graph(alpha)) {
++      encoder.set_pdl_next_kernel(16);
++    }
+     encoder.add_kernel_node_ex(
+         kernel, grid, block, dim3{1, 1, 1}, uint32_t(smem), params);
+     launched = true;
+@@ -1450,6 +1463,18 @@ bool mlxcel_nvfp4_w4a4_gemm(
+ // reads its own row's scales and the problem's N stops at `rows`.
+ namespace cu {
+ 
++// [mlxcel] Programmatic dependent launch (see CommandEncoder in device.h).
++__device__ __forceinline__ void mlxcel_gdc_wait() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  asm volatile("griddepcontrol.wait;" ::: "memory");
++#endif
++}
++__device__ __forceinline__ void mlxcel_gdc_launch() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  asm volatile("griddepcontrol.launch_dependents;");
++#endif
++}
++
+ constexpr int quant_static_threads = 128;
+ // Four lanes share one 16-value group, four values each, so a decode row's
+ // few hundred groups spread over enough warps to hide the load and tanh
+@@ -1467,6 +1492,8 @@ __global__ __launch_bounds__(quant_static_threads) void mlxcel_nvfp4_quant_stati
+     uint8_t* __restrict__ xq,
+     uint8_t* __restrict__ scales_tiled,
+     int tiled_cols) {
++  mlxcel_gdc_wait();
++  mlxcel_gdc_launch();
+   const int64_t t = int64_t(blockIdx.x) * quant_static_threads + threadIdx.x;
+   const int64_t gi = t / quant_static_lanes;
+   const int lane = static_cast<int>(t % quant_static_lanes);
+@@ -1541,6 +1568,7 @@ void mlxcel_nvfp4_quant_static(
+     using T = cuda_type_t<MLX_GET_TYPE(type_tag)>;
+     if constexpr (std::is_same_v<T, __nv_bfloat16> || std::is_same_v<T, __half>) {
+       auto launch = [&](auto kernel) {
++        encoder.set_pdl_next_kernel(8);
+         encoder.add_kernel_node(
+             kernel,
+             dim3{blocks},
+diff --git a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/scaled_dot_product_attention.cu b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/scaled_dot_product_attention.cu
+index 949413ad..78c6989a 100644
+--- a/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/scaled_dot_product_attention.cu
++++ b/src/lib/mlxcelverse/overlays/cuda/mlx/backend/cuda/scaled_dot_product_attention.cu
+@@ -487,6 +487,18 @@ __global__ __launch_bounds__(1024) void kernel_sdpav_2pass_2(
+ // are merged through shared memory into one partial per (query head, slice),
+ // and mlxcel_sdpa_decode_combine folds the slices. Used for qL == 1 at head
+ // dim 256 and 512 (see sdpa_decode_gqa_eligible).
++// [mlxcel] Programmatic dependent launch (see CommandEncoder in device.h).
++__device__ __forceinline__ void mlxcel_gdc_wait() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  asm volatile("griddepcontrol.wait;" ::: "memory");
++#endif
++}
++__device__ __forceinline__ void mlxcel_gdc_launch() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++  asm volatile("griddepcontrol.launch_dependents;");
++#endif
++}
++
+ constexpr int kDecodeWarps = 4;
+ 
+ template <int N, typename T>
+@@ -508,6 +520,8 @@ __global__ __launch_bounds__(kDecodeWarps * 32) void mlxcel_sdpa_decode_split(
+     float2* part_ml,
+     int chunk,
+     __grid_constant__ const AttnParams params) {
++  mlxcel_gdc_wait();
++  mlxcel_gdc_launch();
+   constexpr int VPT = D / 32;
+   // Block x covers query heads [x * G, x * G + G), all of one KV head (G is
+   // the number of query heads per block, at most the GQA factor).
+@@ -657,6 +671,8 @@ __global__ __launch_bounds__(D) void mlxcel_sdpa_decode_combine(
+     T* O,
+     int splits,
+     __grid_constant__ const AttnParams params) {
++  mlxcel_gdc_wait();
++  mlxcel_gdc_launch();
+   constexpr int NW = D / 32;
+   constexpr int COLS = D / 4;
+   constexpr int GROUPS = D / COLS;
+@@ -1088,6 +1104,7 @@ void sdpa_decode_gqa(
+         encoder.set_input_array(v);
+         encoder.set_output_array(part_o);
+         encoder.set_output_array(part_ml);
++        encoder.set_pdl_next_kernel(4);
+         encoder.add_kernel_node(
+             cu::mlxcel_sdpa_decode_split<DataType, D, G>,
+             dim3(params.H / G, splits, params.B),
+@@ -1105,6 +1122,7 @@ void sdpa_decode_gqa(
+           encoder.set_input_array(*sinks);
+         }
+         encoder.set_output_array(o);
++        encoder.set_pdl_next_kernel(32);
+         encoder.add_kernel_node(
+             cu::mlxcel_sdpa_decode_combine<DataType, D>,
+             dim3(params.H, params.B, 1),

@@ -122,11 +122,13 @@ import sys
 EXPECTED_IN_SCOPE = frozenset(
     {
         "src/lib/mlxcelverse/kernels/fused_norm.cpp",
+        "src/lib/mlxcelverse/kernels/gemma_norm.cpp",
         "src/lib/mlxcelverse/kernels/fused_rope_append.cpp",
         "src/lib/mlxcelverse/kernels/gelu_tanh_f32.cpp",
         "src/lib/mlxcelverse/kernels/paged_attention.cpp",
         "src/lib/mlxcelverse/kernels/paged_attention_v2.cpp",
         "src/lib/mlxcelverse/kernels/paged_attention_v2_merge.cpp",
+        "src/lib/mlxcelverse/kernels/paged_decode_split.cpp",
         "src/lib/mlxcelverse/kernels/sampling.cpp",
         "src/lib/mlxcelverse/kernels/sampling_rejection.cpp",
         "src/lib/mlxcelverse/kernels/turbo_packed_attention.cpp",

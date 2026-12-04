@@ -550,7 +550,11 @@ CUTLASS and CuTe headers bundled with the Linux CUDA builds
 
 The same archives and image carry the CUTLASS v4.4.2 headers
 (https://github.com/NVIDIA/cutlass) under include/{cutlass,cute}, licensed
-under the BSD 3-Clause License, reproduced as required:
+under the BSD 3-Clause License, reproduced as required below. The source tree
+also carries modified copies of two of those headers under
+src/lib/mlxcelverse/overlays/cuda/cutlass/include (the SM100 block-scaled
+GEMM collective and its builder helpers), which keep their upstream license
+headers and are covered by the same terms:
 
     Copyright (c) 2017 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
     SPDX-License-Identifier: BSD-3-Clause
