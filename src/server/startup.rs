@@ -2452,6 +2452,20 @@ fn resolve_tensor_parallel_runtime_support(
     )
 }
 
+/// Folds what the resolved tensor-parallel runtime needs into the server
+/// config: the legacy worker when the runtime cannot batch, and the MoE shard
+/// mode the runtime actually uses, so the settings endpoint reports the
+/// effective mode rather than the requested default (#3781).
+fn apply_tensor_parallel_runtime_support(
+    config: &mut ServerConfig,
+    support: &crate::distributed::TensorParallelRuntimeSupport,
+) {
+    config.no_batch |= support.force_no_batch;
+    if config.tensor_parallel.tp_size > 1 {
+        config.tensor_parallel.moe_mode = support.effective_moe_mode();
+    }
+}
+
 fn validate_pipeline_parallel_startup(startup: &ServerStartupConfig) -> Result<()> {
     anyhow::ensure!(
         startup.pp_micro_batch_size > 0,
@@ -4255,8 +4269,8 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
     config.pipeline_parallel_runtime = distributed
         .pipeline_runtime
         .or(config.pipeline_parallel_runtime.take());
-    if let Some(tp_support) = tp_support {
-        config.no_batch |= tp_support.force_no_batch;
+    if let Some(tp_support) = tp_support.as_ref() {
+        apply_tensor_parallel_runtime_support(&mut config, tp_support);
     }
     if config.tensor_parallel.tp_size > 1 {
         if config.no_batch {

@@ -25,7 +25,9 @@ use super::{
     TensorParallelHunyuanV1DenseModel, TensorParallelLlamaModel, TensorParallelQwen3Model,
     TensorParallelQwen3MoeModel, TensorParallelQwen35Model, TensorParallelRuntimeKind,
     local_llama_args, local_qwen3_args, local_qwen3_moe_args, logical_weight_name,
-    shard_qwen3_moe_weight_map, validate_supported_runtime,
+    shard_ernie45_weight_map, shard_gemma3_weight_map, shard_gemma4_weight_map,
+    shard_qwen3_moe_weight_map, shard_qwen35_weight_map, shard_weight_map,
+    validate_supported_runtime,
 };
 use crate::distributed::tensor_parallel::{ShardConfig, generate_shard_plan};
 use crate::models::batched_decode_harness::{
@@ -3033,4 +3035,138 @@ fn tensor_parallel_qwen3_moe_last_row_matches_full_forward_row() {
     for tp_size in [1, 2, 4] {
         assert_last_row_matches_full_row(&make_tp_qwen3_moe_model(tp_size), true);
     }
+}
+
+const SCALAR_K_SCALE: &str = "model.layers.0.self_attn.k_proj.k_scale";
+const SCALAR_V_SCALE: &str = "model.layers.0.self_attn.v_proj.v_scale";
+
+/// Adds the 0-d per-layer `k_scale`/`v_scale` a ModelOpt NVFP4 checkpoint
+/// carries.
+fn with_scalar_scales(mut weights: WeightMap) -> WeightMap {
+    weights.insert(
+        SCALAR_K_SCALE.to_string(),
+        mlxcel_core::from_slice_f32(&[0.5], &[]),
+    );
+    weights.insert(
+        SCALAR_V_SCALE.to_string(),
+        mlxcel_core::from_slice_f32(&[0.25], &[]),
+    );
+    weights
+}
+
+/// Every rank of a tp 2 shard receives both scalars unchanged.
+fn assert_scalars_replicated(shard: impl Fn(usize) -> anyhow::Result<WeightMap>) {
+    for rank in 0..2 {
+        let sharded = shard(rank).unwrap();
+        let k = sharded.get(SCALAR_K_SCALE).expect("k_scale kept");
+        assert!(mlxcel_core::array_shape(k).is_empty());
+        assert_eq!(mlxcel_core::item_f32(k), 0.5);
+        let v = sharded.get(SCALAR_V_SCALE).expect("v_scale kept");
+        assert!(mlxcel_core::array_shape(v).is_empty());
+        assert_eq!(mlxcel_core::item_f32(v), 0.25);
+    }
+}
+
+fn assert_tp_logits_match<F: LanguageModel, T: LanguageModel>(full: &F, tp: &T) {
+    let input_ids = mlxcel_core::from_slice_i32(&[1, 2], &[1, 2]);
+    let mut full_caches = full.make_caches();
+    let mut tp_caches = tp.make_caches();
+    let want = full.forward(&input_ids, &mut full_caches, None);
+    let got = tp.forward(&input_ids, &mut tp_caches, None);
+    let diff = max_abs_diff(&want, &got);
+    assert!(diff < 1e-4, "tp 2: max_abs_diff {diff}");
+}
+
+/// #3781: the shared dense shard path (Llama, dense Qwen3, Hunyuan dense)
+/// replicates 0-d scales instead of refusing an empty shape.
+#[test]
+fn tensor_parallel_qwen3_replicates_scalar_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = make_test_qwen3_args();
+    let weights = with_scalar_scales(make_test_qwen3_weight_map());
+    let plan = generate_shard_plan(
+        "qwen3",
+        args.num_hidden_layers,
+        &ShardConfig::with_tp_size(2),
+    )
+    .unwrap();
+    assert_scalars_replicated(|rank| shard_weight_map(&weights, &plan, rank));
+
+    let full = Qwen3Model::from_weights(&weights, &args).unwrap();
+    let tp = TensorParallelQwen3Model::from_full_weights(&args, &weights, &plan).unwrap();
+    assert_tp_logits_match(&full, &tp);
+}
+
+#[test]
+fn tensor_parallel_gemma3_replicates_scalar_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = make_test_gemma3_args();
+    let weights = with_scalar_scales(make_test_gemma3_weight_map());
+    let plan = generate_shard_plan(
+        "gemma3_text",
+        args.num_hidden_layers,
+        &ShardConfig::with_tp_size(2),
+    )
+    .unwrap();
+    assert_scalars_replicated(|rank| shard_gemma3_weight_map(&weights, &plan, rank, &args));
+
+    let full =
+        Gemma3Wrapper::new(crate::models::Gemma3Model::from_weights(&weights, &args).unwrap());
+    let tp = TensorParallelGemma3Model::from_full_weights(&args, &weights, &plan).unwrap();
+    assert_tp_logits_match(&full, &tp);
+}
+
+#[test]
+fn tensor_parallel_gemma4_replicates_scalar_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = make_test_gemma4_args();
+    let weights = with_scalar_scales(make_test_gemma4_weight_map());
+    let plan = generate_shard_plan(
+        "gemma4",
+        args.text_args().num_hidden_layers,
+        &ShardConfig::with_tp_size(2),
+    )
+    .unwrap();
+    assert_scalars_replicated(|rank| shard_gemma4_weight_map(&weights, &plan, rank, &args));
+
+    let full =
+        Gemma4Wrapper::new(crate::models::Gemma4Model::from_weights(&weights, &args).unwrap());
+    let tp = TensorParallelGemma4Model::from_full_weights(&args, &weights, &plan).unwrap();
+    assert_tp_logits_match(&full, &tp);
+}
+
+#[test]
+fn tensor_parallel_qwen35_replicates_scalar_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = make_test_qwen35_args();
+    let weights = with_scalar_scales(make_test_qwen35_weight_map());
+    let plan = generate_shard_plan(
+        "qwen3_5",
+        args.num_hidden_layers,
+        &ShardConfig::with_tp_size(2),
+    )
+    .unwrap();
+    assert_scalars_replicated(|rank| shard_qwen35_weight_map(&weights, &plan, rank, &args));
+
+    let full = Qwen35Model::from_weights(&weights, &args).unwrap();
+    let tp = TensorParallelQwen35Model::from_full_weights(&args, &weights, &plan, None).unwrap();
+    assert_tp_logits_match(&full, &tp);
+}
+
+#[test]
+fn tensor_parallel_ernie45_replicates_scalar_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = make_test_ernie45_args();
+    let weights = with_scalar_scales(make_test_weight_map());
+    let plan = generate_shard_plan(
+        "ernie4_5",
+        args.num_hidden_layers,
+        &ShardConfig::with_tp_size(2),
+    )
+    .unwrap();
+    assert_scalars_replicated(|rank| shard_ernie45_weight_map(&weights, &plan, rank, &args));
+
+    let full = Ernie45Model::from_weights(&weights, &args).unwrap();
+    let tp = TensorParallelErnie45Model::from_full_weights(&args, &weights, &plan).unwrap();
+    assert_tp_logits_match(&full, &tp);
 }

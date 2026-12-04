@@ -15,11 +15,12 @@
 use std::path::PathBuf;
 
 use super::{
-    MIN_PARALLEL_CONTEXT_SIZE, ServerStartupConfig, build_cluster_init_request,
-    build_server_config, detect_model_media_support, effective_parallel_context_slots,
-    ensure_peers_can_reach_control_addr, ensure_pp_peer_not_dry_run, resolve_chat_template,
-    resolve_decode_storage_backend, resolve_default_max_tokens, resolve_disaggregated_cluster_auth,
-    resolve_dry_penalty_last_n, resolve_generation_sampling_defaults, resolve_loop_detection_env,
+    MIN_PARALLEL_CONTEXT_SIZE, ServerStartupConfig, apply_tensor_parallel_runtime_support,
+    build_cluster_init_request, build_server_config, detect_model_media_support,
+    effective_parallel_context_slots, ensure_peers_can_reach_control_addr,
+    ensure_pp_peer_not_dry_run, resolve_chat_template, resolve_decode_storage_backend,
+    resolve_default_max_tokens, resolve_disaggregated_cluster_auth, resolve_dry_penalty_last_n,
+    resolve_generation_sampling_defaults, resolve_loop_detection_env,
     resolve_parallel_context_size, resolve_pipeline_cluster_auth, resolve_pp_auto_cluster_auth,
     resolve_pp_peer_listen_addr, resolve_remote_pipeline_topology,
     resolve_tensor_parallel_runtime_support, run_zero_config_bring_up, server_distributed_request,
@@ -1214,6 +1215,56 @@ fn resolve_tensor_parallel_runtime_support_allows_server_batching_for_llama() {
     let support = resolve_tensor_parallel_runtime_support(&startup).unwrap();
     assert!(!support.force_no_batch);
 
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The `tensor_parallel.moe_mode` the settings endpoint reports for a server
+/// started on `config.json` at `--tp-size 2`.
+fn reported_tp_moe_mode(dir: &std::path::Path, config_json: &str) -> serde_json::Value {
+    std::fs::write(dir.join("config.json"), config_json).unwrap();
+    let startup = ServerStartupConfig {
+        model_path: dir.to_path_buf(),
+        tp_size: 2,
+        ..ServerStartupConfig::default()
+    };
+    let support = resolve_tensor_parallel_runtime_support(&startup).unwrap();
+    let mut config = build_server_config(&startup, crate::server::ApiKeys::default());
+    apply_tensor_parallel_runtime_support(&mut config, &support);
+    let spec = crate::server::runtime_settings::schema(&config)
+        .into_iter()
+        .find(|spec| spec.name == "tensor_parallel")
+        .expect("tensor_parallel is in the settings schema");
+    spec.default["moe_mode"].clone()
+}
+
+/// #3781: the Qwen3 MoE TP runtime always shards within experts, so the
+/// settings endpoint reports that rather than the `expert_parallel` default.
+#[test]
+fn qwen3_moe_tensor_parallel_reports_within_expert_moe_mode() {
+    let dir = temp_path("tp-qwen3-moe-moe-mode");
+    let reported = reported_tp_moe_mode(
+        &dir,
+        r#"{
+            "model_type": "qwen3_moe",
+            "num_hidden_layers": 4
+        }"#,
+    );
+    assert_eq!(reported, serde_json::json!("within_expert"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Runtimes that honor the requested mode keep reporting it.
+#[test]
+fn dense_tensor_parallel_reports_requested_moe_mode() {
+    let dir = temp_path("tp-llama-moe-mode");
+    let reported = reported_tp_moe_mode(
+        &dir,
+        r#"{
+            "model_type": "llama",
+            "num_hidden_layers": 32
+        }"#,
+    );
+    assert_eq!(reported, serde_json::json!("expert_parallel"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
