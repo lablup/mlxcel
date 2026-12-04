@@ -330,9 +330,7 @@ async fn compact_history_inner<B: CompactionBackend>(
     // windows can never fold. Refuse it before any count or generation, so a
     // crafted history cannot buy every summary pass only to fail at the pass
     // bound, nor make each search count re-tokenize an unbounded prefix.
-    let fold_limit = limits
-        .context_tokens
-        .saturating_mul(MAX_SUMMARY_PASSES + 1);
+    let fold_limit = limits.context_tokens.saturating_mul(MAX_SUMMARY_PASSES + 1);
     if limits.multi_pass && tokens_before > fold_limit {
         return Err(CompactionError::ContextLengthExceeded(format!(
             "input is {tokens_before} tokens, above the {fold_limit} tokens that \
