@@ -217,6 +217,7 @@ pub enum LoadedModel {
     Apertus(models::ApertusModel),
     SeedOss(models::SeedOssModel),
     Granite(models::GraniteModel),
+    GraniteMoe(models::GraniteMoeModel),
     BitNet(models::BitNetModel),
     ExaOne(models::ExaOneModel),
     // Sliding window model uses wrapper
@@ -443,6 +444,7 @@ macro_rules! delegate_language_model {
             LoadedModel::IQuestLoopCoder(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::SeedOss(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Granite(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::GraniteMoe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::BitNet(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::ExaOne(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::ExaOne4(inner) => LanguageModel::$method(inner, $($arg),*),

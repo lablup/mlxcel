@@ -313,6 +313,13 @@ fn fallback_architecture(model_type: ModelType) -> &'static str {
         ModelType::Apertus => "apertus",
         ModelType::SeedOss => "seed_oss",
         ModelType::Granite => "granite",
+        // Not shardable by the generic transformer plan: the experts live
+        // under `block_sparse_moe.switch_mlp` with a Granite router, neither
+        // of which the shard rules name. This arm only keeps the dispatch
+        // table total; the refusal comes from `validate_supported_runtime`,
+        // whose `runtime_kind_for` match has no `ModelType::GraniteMoe` arm and
+        // so returns `None`.
+        ModelType::GraniteMoe => "granitemoe",
         ModelType::BitNet => "bitnet",
         ModelType::ExaOne => "exaone",
         ModelType::ExaOne4 => "exaone4",

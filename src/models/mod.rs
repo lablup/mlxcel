@@ -239,6 +239,7 @@ pub mod gpt_oss;
 pub(crate) mod gpt_oss_common;
 pub mod gptj;
 pub mod granite;
+pub mod granitemoe;
 pub mod granitemoehybrid;
 pub mod helium;
 pub mod hunyuan_moe;
@@ -471,6 +472,7 @@ pub use gpt_oss::{GptOssModel, GptOssWrapper};
 pub use gpt2::Gpt2Model;
 pub use gptj::GptJModel;
 pub use granite::GraniteModel;
+pub use granitemoe::GraniteMoeModel;
 pub use granitemoehybrid::GraniteMoeHybridModel;
 pub use helium::HeliumModel;
 pub use hunyuan_moe::HunyuanMoeModel;
@@ -827,6 +829,8 @@ pub enum ModelType {
 
     // IBM Granite
     Granite,
+    // IBM GraniteMoE (Granite 3.x sparse MoE)
+    GraniteMoe,
 
     // BitNet (1.58-bit ternary)
     BitNet,
@@ -1143,6 +1147,7 @@ pub const ALL_MODEL_TYPES: &[ModelType] = &[
     ModelType::SeedOss,
     // IBM Granite
     ModelType::Granite,
+    ModelType::GraniteMoe,
     // BitNet (1.58-bit ternary)
     ModelType::BitNet,
     // Korean models
@@ -1433,6 +1438,7 @@ impl ModelType {
 
             // ----- IBM Granite -----
             ModelType::Granite => ("Granite (dense)", "Granite"),
+            ModelType::GraniteMoe => ("GraniteMoE (Granite 3.x sparse MoE)", "Granite"),
             ModelType::BitNet => ("BitNet b1.58 (ternary)", "BitNet"),
             ModelType::GraniteMoeHybrid => ("Granite 4 (Mamba2 + attention hybrid)", "Granite"),
 
@@ -1955,6 +1961,7 @@ mod metadata_tests {
             Apertus,
             SeedOss,
             Granite,
+            GraniteMoe,
             BitNet,
             ExaOne,
             ExaOne4,

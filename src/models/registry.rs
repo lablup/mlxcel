@@ -885,6 +885,7 @@ impl ModelType {
             ModelType::Apertus => "apertus",
             ModelType::SeedOss => "seed_oss",
             ModelType::Granite => "granite",
+            ModelType::GraniteMoe => "granitemoe",
             ModelType::BitNet => "bitnet",
             ModelType::ExaOne => "exaone",
             ModelType::ExaOne4 => "exaone4",
@@ -1135,6 +1136,7 @@ impl ModelType {
             | ModelType::Mixtral
             | ModelType::Qwen2Moe
             | ModelType::OLMoE
+            | ModelType::GraniteMoe
             | ModelType::Dbrx
             | ModelType::DeepSeek
             | ModelType::DeepSeekV2
@@ -1336,6 +1338,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Apertus => &["apertus"],
         ModelType::SeedOss => &["seed_oss"],
         ModelType::Granite => &["granite"],
+        ModelType::GraniteMoe => &["granitemoe"],
         ModelType::ExaOne => &["exaone"],
         ModelType::ExaOne4 => &["exaone4"],
         ModelType::ExaOneMoe => &["exaone_moe"],

@@ -65,6 +65,7 @@ const EXPECTED_NATIVE: &[&str] = &[
     "GptOssWrapper@src/models/gpt_oss.rs",
     "GraniteModel@src/models/granite.rs",
     "GraniteMoeHybridModel@src/models/granitemoehybrid.rs",
+    "GraniteMoeModel@src/models/granitemoe.rs",
     "GriffinModel@src/models/recurrent_gemma.rs",
     "HeliumModel@src/models/helium.rs",
     "HunyuanMoeModel@src/models/hunyuan_moe.rs",
@@ -310,6 +311,7 @@ fn issue_2559_moe_families_use_the_shared_native_route_and_attention() {
         "src/models/solar_open.rs",
         "src/models/exaone_moe.rs",
         "src/models/cohere2_moe.rs",
+        "src/models/granitemoe.rs",
     ] {
         let source = fs::read_to_string(root.join(relative)).expect("model source is readable");
         assert!(
