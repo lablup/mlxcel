@@ -34,6 +34,8 @@ use fancy_regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+#[path = "tiktoken_bpe.rs"]
+mod bpe;
 #[path = "tiktoken_qwen4.rs"]
 mod qwen4;
 
@@ -527,18 +529,13 @@ impl TiktokenTokenizer {
     /// reference's, and narrowing them would change the pre-tokenization and
     /// with it the ids, so they are not tuning knobs.
     ///
-    /// It does not bound [`Self::bpe_encode`], which is quadratic in the *byte*
-    /// length of a single piece while the guard counts *characters*. A
-    /// 25 000-character run of punctuation matches the
-    /// ` ?[^\s\p{L}\p{N}]+[\r\n]*` alternative as one 25 000-byte piece and
-    /// measures about 26 s; the same alternative over 25 000 four-byte
-    /// characters (emoji are neither whitespace, letter nor number) is a
-    /// 100 000-byte piece and about 160 s. Both are the pre-existing shape of
-    /// `bpe_encode`, and the guard is strictly an improvement on it: HunYuan
-    /// reaches the same loop with no bound at all, so its worst case is the
-    /// whole input rather than one run. Fixing the loop itself means replacing
-    /// the merge step (a fresh `Vec` allocation and a hash of the merged bytes
-    /// per adjacent pair per iteration) for every tiktoken checkpoint at once.
+    /// It does not bound the byte length of one piece, and it does not need
+    /// to: [`Self::bpe_encode`] is `O(n log n)` in that length (a heap of
+    /// candidate pairs over a linked list of parts), so a 1 MB run of
+    /// punctuation or emoji that matches ` ?[^\s\p{L}\p{N}]+[\r\n]*` as a single
+    /// piece encodes in well under a second. The merge loop used to be
+    /// quadratic (about 26 s for a 25 000-byte piece), which mattered most for
+    /// HunYuan and Qwen4, whose pre-tokenization has no chunk bound at all.
     fn encode_text_into(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
         match self.family {
             // Byte-identical to the pre-K3 path: one regex sweep, no chunking.
@@ -670,65 +667,16 @@ impl TiktokenTokenizer {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    /// Apply byte-pair encoding to a byte sequence using the rank-based algorithm.
+    /// Apply byte-pair encoding to one pre-tokenized piece.
     ///
-    /// The algorithm repeatedly finds the pair of adjacent tokens with the lowest
-    /// rank in the vocabulary and merges them, until no more merges are possible.
+    /// Used by: HunYuan, Kimi K3, Qwen4 (every tiktoken family reaches it
+    /// through [`Self::pretokenize_into`]).
+    ///
+    /// Lowest-rank adjacent pair first, leftmost on a tie, until nothing
+    /// merges; see `tiktoken_bpe.rs` for the `O(n log n)` implementation and
+    /// the differential tests that pin it to the original linear scan.
     fn bpe_encode(&self, piece: &[u8]) -> Vec<u32> {
-        if piece.is_empty() {
-            return vec![];
-        }
-        if piece.len() == 1 {
-            // Single byte — must be in the vocabulary (bytes 0-255)
-            return self
-                .encoder
-                .get(piece)
-                .map(|&id| vec![id])
-                .unwrap_or_default();
-        }
-
-        // Start with each byte as its own part
-        let mut parts: Vec<Vec<u8>> = piece.iter().map(|&b| vec![b]).collect();
-
-        loop {
-            if parts.len() < 2 {
-                break;
-            }
-
-            // Find the pair with the minimum rank
-            let mut min_rank = u32::MAX;
-            let mut min_idx = usize::MAX;
-
-            for i in 0..parts.len() - 1 {
-                let mut merged = parts[i].clone();
-                merged.extend_from_slice(&parts[i + 1]);
-                if let Some(&rank) = self.encoder.get(&merged)
-                    && rank < min_rank
-                {
-                    min_rank = rank;
-                    min_idx = i;
-                }
-            }
-
-            if min_idx == usize::MAX {
-                break; // No more merges possible
-            }
-
-            // Merge the pair at min_idx
-            let merged = {
-                let mut m = parts[min_idx].clone();
-                m.extend_from_slice(&parts[min_idx + 1]);
-                m
-            };
-            parts[min_idx] = merged;
-            parts.remove(min_idx + 1);
-        }
-
-        // Convert parts to token IDs
-        parts
-            .iter()
-            .filter_map(|p| self.encoder.get(p.as_slice()).copied())
-            .collect()
+        bpe::bpe_merge(&self.encoder, piece)
     }
 
     /// Split text into segments at special token boundaries (greedy longest-match-first).
