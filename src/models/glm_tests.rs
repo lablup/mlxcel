@@ -150,7 +150,7 @@ fn glm4_9b_config_rotates_half_of_each_head() {
     assert_eq!(args.partial_rotary_factor, 0.5);
     assert_eq!(args.rope_dims(), 64);
     assert!(args.attention_bias);
-    assert!(!args.tie_word_embeddings);
+    assert_eq!(args.tie_word_embeddings, Some(false));
     assert_eq!(args.rms_norm_eps, 1.5625e-07);
     assert_eq!(args.eos_token_ids().unwrap(), vec![151329, 151336, 151338]);
     args.validate().expect("9B config is supported");
@@ -161,7 +161,7 @@ fn glm_edge_config_rotates_the_whole_head_and_ties_the_head() {
     let args: ModelArgs = serde_json::from_str(GLM_EDGE_1_5B_CONFIG).expect("edge config parses");
     assert_eq!(args.partial_rotary_factor, 1.0);
     assert_eq!(args.rope_dims(), 128);
-    assert!(args.tie_word_embeddings);
+    assert_eq!(args.tie_word_embeddings, Some(true));
     assert_eq!(args.rms_norm_eps, 1e-5);
     assert_eq!(args.eos_token_ids().unwrap(), vec![59246, 59253, 59255]);
     args.validate().expect("edge config is supported");
@@ -184,7 +184,7 @@ fn missing_keys_take_the_transformers_glm_config_defaults() {
     assert_eq!(args.rope_theta, 10000.0);
     assert_eq!(args.rms_norm_eps, 1.5625e-07);
     assert!(args.attention_bias);
-    assert!(!args.tie_word_embeddings);
+    assert_eq!(args.tie_word_embeddings, None);
     assert_eq!(args.eos_token_ids().unwrap(), vec![151329, 151336, 151338]);
 }
 
@@ -588,7 +588,7 @@ fn glm_edge_v_config_parses_as_the_text_decoder() {
     assert!(args.has_vision_tower());
     // The text decoder is GLM-Edge's: whole-head rotation, tied head.
     assert_eq!(args.rope_dims(), 128);
-    assert!(args.tie_word_embeddings);
+    assert_eq!(args.tie_word_embeddings, Some(true));
     assert_eq!(args.eos_token_ids().unwrap(), vec![59246, 59253, 59255]);
     args.validate()
         .expect("a vision_config does not refuse the text decoder");
@@ -675,4 +675,43 @@ fn glm_edge_v_vision_tower_weights_are_ignored_on_load() {
     assert!(err < 1e-4, "max |mlxcel - reference| = {err}");
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Config with no `tie_word_embeddings` key, as some MLX exports write it.
+fn args_without_tie_field() -> ModelArgs {
+    let mut config = minimal(json!({
+        "num_hidden_layers": LAYERS,
+        "rms_norm_eps": EPS,
+        "attention_bias": true
+    }));
+    config
+        .as_object_mut()
+        .unwrap()
+        .remove("tie_word_embeddings");
+    let args = parse(config).unwrap();
+    assert_eq!(args.tie_word_embeddings, None);
+    args
+}
+
+#[test]
+fn absent_tie_field_without_lm_head_uses_the_tied_embedding() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let t = tables();
+    let model = GlmModel::from_weights(&t.weight_map(), &args_without_tie_field())
+        .expect("absent field and no lm_head loads tied");
+    assert!(model.lm_head.is_none());
+    let tokens = [3, 17, 5, 29, 11, 0];
+    let got = mlxcel_logits(&model, &tokens);
+    let err = max_abs_diff(&got, &reference_logits(&t, &tokens, HD / 2));
+    assert!(err < 1e-4, "tied forward vs reference: {err}");
+}
+
+#[test]
+fn absent_tie_field_with_lm_head_keeps_the_lm_head() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut t = tables();
+    t.add("lm_head.weight".into(), &[V, H], 0.0, 0.5);
+    let model = GlmModel::from_weights(&t.weight_map(), &args_without_tie_field())
+        .expect("absent field with lm_head loads");
+    assert!(model.lm_head.is_some());
 }
