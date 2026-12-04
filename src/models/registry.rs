@@ -768,6 +768,7 @@ impl ModelType {
             ModelType::Gear => "gear",
             ModelType::DiffusionGemma => "diffusion_gemma",
             ModelType::Llada2Moe => "llada2_moe",
+            ModelType::NemotronLabsDiffusion => "nemotron_labs_diffusion",
             ModelType::Gemma3VLM => "gemma3_vlm",
             ModelType::Gemma4VLM => "gemma4_vlm",
             ModelType::Gemma4Unified => "gemma4_unified",
@@ -1101,7 +1102,9 @@ impl ModelType {
             ModelType::Whisper => "asr",
             ModelType::Kokoro => "tts",
             ModelType::NemotronVoiceChat => "speech_to_speech",
-            ModelType::DiffusionGemma | ModelType::Llada2Moe => "diffusion",
+            ModelType::DiffusionGemma | ModelType::Llada2Moe | ModelType::NemotronLabsDiffusion => {
+                "diffusion"
+            }
             ModelType::BailingMoeLinear
             | ModelType::BailingHybrid
             | ModelType::BailingMoeV3
@@ -1280,6 +1283,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Gemma3n | ModelType::Gemma3nVLM => &["gemma3n", "gemma3n_text"],
         ModelType::DiffusionGemma => &["diffusion_gemma", "diffusion_gemma_text"],
         ModelType::Llada2Moe => &["llada2_moe"],
+        ModelType::NemotronLabsDiffusion => &["nemotron_labs_diffusion"],
         ModelType::Phi => &["phi", "phi-msft"],
         ModelType::Phixtral => &["phi", "phi-msft"],
         ModelType::Phi3 => &["phi3"],

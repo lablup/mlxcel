@@ -1046,6 +1046,10 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         // Generates by iterative block-wise unmasking rather than autoregressive
         // decode; served on the shared diffusion worker loop.
         "llada2_moe" => Ok(ModelType::Llada2Moe),
+        // Nemotron-Labs-Diffusion: a Ministral 3 encoder with an untied
+        // diffusion head. Autoregressive decode by default; block diffusion
+        // on request (`--generation-mode diffusion`).
+        "nemotron_labs_diffusion" => Ok(ModelType::NemotronLabsDiffusion),
         // DiffusionGemma (block-diffusion on the Gemma 4 MoE backbone). The
         // checkpoint always ships a vision tower, but phase 1 is text-only:
         // the loader skips the vision weights, so detection is by model_type

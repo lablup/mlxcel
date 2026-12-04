@@ -292,3 +292,30 @@ fn speculation_rejects_a_nested_start_and_an_out_of_range_commit() {
     aborted.abort_speculation().expect("abort");
     assert!(aborted.state_matches(&V41LayerCache::new(args.sliding_window as i32)));
 }
+
+#[test]
+fn bounded_prefill_uses_the_same_window_after_each_chunk_boundary() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let dtype = mlxcel_core::dtype::FLOAT32;
+    let q = mlxcel_core::zeros(&[1, 5, 1, 32], dtype);
+    let keys = mlxcel_core::from_slice_f32(&[1., 2., 3., 4., 5., 6., 7.], &[1, 7, 1]);
+    let keys = mlxcel_core::broadcast_to(&keys, &[1, 7, 32]);
+    let sinks = mlxcel_core::zeros(&[1], dtype);
+    let pool = mlxcel_core::full_f32(&[1, 1, 32], 9., dtype);
+    let selected = mlxcel_core::from_slice_i32(&[-1, 0, -1, 0, -1], &[1, 5, 1]);
+    for compressed in [false, true] {
+        let selected_pool = compressed.then_some((&*pool, &*selected));
+        let out = super::attention::attend_window(&q, &keys, 2, selected_pool, &sinks, 1.);
+        let values = mlxcel_core::utils::array_to_vec_f32(&out);
+        for (row, lanes) in values.chunks_exact(32).enumerate() {
+            // With zero queries each visible row and the zero-valued sink
+            // get equal probability. The two window rows start at 2 and 3.
+            let expected = if compressed && row % 2 == 1 {
+                (5. + 2. * row as f32 + 9.) / 4.
+            } else {
+                (5. + 2. * row as f32) / 3.
+            };
+            assert!(lanes.iter().all(|&v| (v - expected).abs() < 1e-5));
+        }
+    }
+}

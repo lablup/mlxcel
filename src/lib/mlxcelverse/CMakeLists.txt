@@ -175,7 +175,7 @@ function(mlx_apply_source_overlays mlx_source_dir)
   # These change dtype promotion rules (bf16+fp32→bf16) to avoid copy_v kernel
   # overhead on CUDA, but break Metal precision for bf16 vision weights
   # (e.g., SigLIP position embeddings). Apply ONLY for CUDA builds, and restore
-  # any retired or inactive top-level mlx/*.cpp overlay in a reused _deps/mlx-src
+  # retired CUDA backend and inactive top-level mlx/*.cpp overlays in a reused _deps/mlx-src
   # checkout on non-ROCm builds.
   set(_cuda_only_patches "")
   set(_cuda_mlx_patch_relpaths "")
@@ -198,9 +198,11 @@ function(mlx_apply_source_overlays mlx_source_dir)
     if(_cuda_mlx_diff_result EQUAL 0)
       string(REPLACE "\n" ";" _cuda_mlx_modified_files "${_cuda_mlx_modified_files}")
       foreach(_modified_file ${_cuda_mlx_modified_files})
-        if(_modified_file MATCHES "^mlx/[^/]+\\.cpp$"
-           AND NOT _modified_file IN_LIST _cuda_mlx_patch_relpaths
-           AND NOT _modified_file IN_LIST _core_patch_files)
+        if((_modified_file MATCHES "^mlx/[^/]+\\.cpp$"
+            AND NOT _modified_file IN_LIST _cuda_mlx_patch_relpaths
+            AND NOT _modified_file IN_LIST _core_patch_files)
+           OR (_modified_file MATCHES "^mlx/backend/cuda/"
+               AND NOT _modified_file IN_LIST _cuda_patch_files))
           execute_process(
             COMMAND "${GIT_EXECUTABLE}" -C "${mlx_source_dir}"
                     checkout -- "${_modified_file}"

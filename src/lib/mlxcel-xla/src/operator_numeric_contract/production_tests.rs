@@ -62,7 +62,7 @@ fn backend(compiler: &str, runtime: &str, device: &str) -> ProductionBackend {
 
 fn baseline_backend() -> ProductionBackend {
     backend(
-        "IREE compiler version 3.12.0rc20260721",
+        "IREE compiler version 3.14.0rc20261115",
         "libiree-runtime-sha256-aaaa",
         "cuda",
     )
@@ -178,7 +178,7 @@ fn every_contract_field_class_rejects_a_stale_cached_artifact() {
                 Precision::F16,
                 base_weights,
                 &backend(
-                    "IREE compiler version 3.12.0rc20260721",
+                    "IREE compiler version 3.14.0rc20261115",
                     "libiree-runtime-sha256-bbbb",
                     "cuda",
                 ),
@@ -190,7 +190,7 @@ fn every_contract_field_class_rejects_a_stale_cached_artifact() {
                 Precision::F16,
                 base_weights,
                 &backend(
-                    "IREE compiler version 3.12.0rc20260721",
+                    "IREE compiler version 3.14.0rc20261115",
                     "libiree-runtime-sha256-aaaa",
                     "local-task",
                 ),

@@ -1903,8 +1903,9 @@ fn token_ids_line(label: &str, ids: &[i32]) -> String {
 /// text, which can round-trip two different id sequences to the same string.
 ///
 /// Used by: the MLX tail of `run_generate` and its OpenXLA branch, which
-/// returns before that tail.
-fn print_token_ids_if_requested(prompt_tokens: &[i32], generated_tokens: &[i32]) {
+/// returns before that tail, and the Nemotron-Labs-Diffusion block-diffusion
+/// driver (`generate_nld.rs`), which also returns before it.
+pub(super) fn print_token_ids_if_requested(prompt_tokens: &[i32], generated_tokens: &[i32]) {
     if std::env::var_os("MLXCEL_PRINT_TOKEN_IDS").is_some() {
         eprintln!("{}", token_ids_line("prompt ids", prompt_tokens));
         eprintln!("{}", token_ids_line("token ids", generated_tokens));
@@ -3303,6 +3304,7 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
 
     validate_tensor_parallel_args(&args)?;
     validate_pipeline_parallel_args(&args)?;
+    super::generate_nld::validate_generation_mode(&args)?;
     let requested_kv_cache_mode = resolve_kv_cache_mode(
         args.generation.turbo.cache_type_k.as_deref(),
         args.generation.turbo.cache_type_v.as_deref(),
@@ -3734,6 +3736,21 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
         if let mlxcel::LoadedModel::Llada2Moe(llada2_model) = &model {
             return super::generate_llada2::run_llada2_generation(
                 llada2_model,
+                &args,
+                &tokenizer,
+                &prompt_tokens,
+                &user_prompt,
+            );
+        }
+        // Nemotron-Labs-Diffusion decodes autoregressively through the engine
+        // below unless the run (or the checkpoint default) asks for block
+        // diffusion, which its own driver runs.
+        if let mlxcel::LoadedModel::NemotronLabsDiffusion(nld_model) = &model
+            && super::generate_nld::resolve_generation_mode(nld_model, &args)?
+                == mlxcel::models::nemotron_labs_diffusion::NldGenerationMode::Diffusion
+        {
+            return super::generate_nld::run_nld_diffusion_generation(
+                nld_model,
                 &args,
                 &tokenizer,
                 &prompt_tokens,

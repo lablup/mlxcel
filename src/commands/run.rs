@@ -238,6 +238,10 @@ fn one_shot_stays_on_generate(generation: &GenerationOptions, model_path: &Path)
         // The raw completion path carries no media, so a raw prompt with
         // images keeps `generate`'s raw-prompt image handling.
         || (generation.no_chat_template && !generation.image.is_empty())
+        // Block diffusion (Nemotron-Labs-Diffusion) runs only in `generate`'s
+        // driver; the server would decode the prompt autoregressively and
+        // drop the flag. `generate` also refuses the mode for other families.
+        || generation.diffusion.generation_mode.as_deref() == Some("diffusion")
     {
         return true;
     }
@@ -261,6 +265,15 @@ fn one_shot_stays_on_generate(generation: &GenerationOptions, model_path: &Path)
 /// [`one_shot_stays_on_generate`] lists.
 pub(crate) fn run_run(args: RunArgs) -> Result<()> {
     if args.generation.prompt.is_none() {
+        // The REPL chats through the server, which decodes autoregressively,
+        // so a block-diffusion request would be silently ignored there.
+        if args.generation.diffusion.generation_mode.as_deref() == Some("diffusion") {
+            anyhow::bail!(
+                "--generation-mode diffusion runs only as a one-shot prompt; interactive chat \
+                 decodes autoregressively. Use: mlxcel run <model> -p \"...\" --generation-mode \
+                 diffusion"
+            );
+        }
         // `generate`'s no-prompt checks (VoiceChat, `--layout-detections`,
         // `--output-audio`) and the REPL dispatch.
         if args.generation.output_audio.is_some()

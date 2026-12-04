@@ -495,10 +495,20 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   // (E * N*K traffic) and run one CUTLASS grouped GEMM over the
   // expert-contiguous token segments -- the same grouped-GEMM path the float
   // GatherMM M == 1 right-sorted case already uses. Gated on
-  // B >= min_rows * E (env MLXCEL_GATHER_QMM_GROUPED_MIN_ROWS, default 8)
+  // B >= min_rows * E (env MLXCEL_GATHER_QMM_GROUPED_MIN_ROWS, default 22)
   // where the dequant traffic amortizes; decode is unaffected (the models
   // only set sorted_indices on the >= 64-row prefill sort, and small sorted
   // batches fail the gate). Kill switch: MLXCEL_GATHER_QMM_GROUPED=0.
+  //
+  // The dequantization is a fixed cost per call (the whole stack, whatever
+  // B is), so the gate has to sit where the per-pair path gets dearer than
+  // it, not merely where the traffic model says it might. On GB10 (sm_121)
+  // that crossover measured 19-32 pairs per expert for a single call
+  // (Gemma 4 26B-A4B and Qwen3-30B-A3B expert shapes at 3, 4 and 8 bits,
+  // an E = 8, 4096 x 4096 stack, mxfp4) and 21-23 for the whole prefill of
+  // Gemma 4 26B-A4B 4-bit and Qwen3-30B-A3B 3- and 4-bit. The earlier
+  // default of 8 put a 128-token prompt on those 128-expert top-8 models on
+  // this path at 2.1-2.6x the 127-token prefill time.
   auto use_grouped_gemm = [&]() -> bool {
     if (!(right_sorted_ && transpose_ && M == 1 && w.ndim() == 3)) {
       return false;
@@ -533,7 +543,7 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
         return false;
       }
     }
-    int64_t min_rows = 8;
+    int64_t min_rows = 22;
     if (const char* e = std::getenv("MLXCEL_GATHER_QMM_GROUPED_MIN_ROWS")) {
       min_rows = std::atoll(e);
     }

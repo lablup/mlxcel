@@ -507,6 +507,10 @@ because they are part of the trained prompt; no weights are vendored. The MIT
 License requires that its copyright notice and permission notice be included
 in substantial portions of the Software:
 
+The same license covers src/server/deepseek_v41_chat_template.jinja, copied
+from chat_template.jinja at revision 314113f8a7dadb388215396ba5fbee2c610a04d6
+of https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash.
+
     MIT License
 
     Copyright (c) 2023 DeepSeek
