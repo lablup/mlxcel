@@ -5246,6 +5246,14 @@ mod qmm_naive_tile_tests;
 #[path = "qmm_fold_batch_tests.rs"]
 mod qmm_fold_batch_tests;
 
+// One-row affine MoE gathers on CUDA keep the per-pair `gather_qmv` from eight
+// pairs on (#2784): every pair agrees bit for bit with the same pair gathered
+// alone, sorted or not, and every gather stays within a dequantized reference.
+// Needs a GPU default device; skips otherwise.
+#[cfg(all(test, feature = "cuda"))]
+#[path = "gather_qmm_one_row_tests.rs"]
+mod gather_qmm_one_row_tests;
+
 // The pre-first-token phase breakdown (#1545) reported by
 // `MLXCEL_PROFILE_TTFT`. The phases are timed around GPU work, but whether
 // they account for the reported prefill is pure arithmetic, so it is pinned
