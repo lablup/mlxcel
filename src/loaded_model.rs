@@ -45,6 +45,7 @@ pub enum LoadedModel {
     PipelineLlama(crate::distributed::pipeline::PipelineServerModel),
     TensorParallelLlama(crate::distributed::TensorParallelLlamaModel),
     TensorParallelQwen3(crate::distributed::TensorParallelQwen3Model),
+    TensorParallelQwen3Moe(crate::distributed::TensorParallelQwen3MoeModel),
     TensorParallelQwen35(crate::distributed::TensorParallelQwen35Model),
     TensorParallelGemma3(crate::distributed::TensorParallelGemma3Model),
     TensorParallelGemma4(crate::distributed::TensorParallelGemma4Model),
@@ -203,6 +204,8 @@ pub enum LoadedModel {
     BailingMoe(models::BailingMoeModel),
     BailingMoeLinear(models::BailingMoeLinearModel),
     BailingHybrid(models::BailingHybridModel),
+    /// Ling-3.0 (`bailing_hybrid` + `BailingMoeV3ForCausalLM`, issue #2385).
+    BailingMoeV3(models::BailingMoeV3Model),
     Omoikane(models::OmoikaneModel),
     Afmoe(models::AfmoeModel),
     /// Arcee AFM dense (`arcee`, issue #1719).
@@ -245,6 +248,7 @@ pub enum LoadedModel {
     Laguna(models::LagunaWrapper),
     // Sliding/global caches owned per sequence by the wrapper.
     Limite(models::LimiteWrapper),
+    Ricursive(models::RicursiveWrapper),
     MiniCPM(models::MiniCPMModel),
     MiniCPM3(models::MiniCPM3Model),
     StableLM(models::StableLMModel),
@@ -298,6 +302,7 @@ macro_rules! delegate_language_model {
             LoadedModel::PipelineLlama(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::TensorParallelLlama(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::TensorParallelQwen3(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::TensorParallelQwen3Moe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::TensorParallelQwen35(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::TensorParallelGemma3(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::TensorParallelGemma4(inner) => LanguageModel::$method(inner, $($arg),*),
@@ -426,6 +431,7 @@ macro_rules! delegate_language_model {
             LoadedModel::BailingMoe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::BailingMoeLinear(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::BailingHybrid(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::BailingMoeV3(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Omoikane(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Afmoe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Arcee(inner) => LanguageModel::$method(inner, $($arg),*),
@@ -462,6 +468,7 @@ macro_rules! delegate_language_model {
             LoadedModel::Flint(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Laguna(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Limite(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::Ricursive(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::MiniCPM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::MiniCPM3(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::StableLM(inner) => LanguageModel::$method(inner, $($arg),*),

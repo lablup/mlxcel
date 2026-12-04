@@ -1,5 +1,5 @@
 // Copyright © 2025 Apple Inc.
-// Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/layer_norm.cu
+// Modified from upstream MLX 6371f1ce724c2b48928fe5e2c32d5d16266d8c45 mlx/backend/cuda/layer_norm.cu
 // Modified by mlxcel: the tail branch of layer_norm_vjp's second reduction
 // indexes its per-thread vectors by in-vector offset (lablup/mlxcel#2759).
 // The BlockBroadcastReduce::Reduce block sync this overlay used to add

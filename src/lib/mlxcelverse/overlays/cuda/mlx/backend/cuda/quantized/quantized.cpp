@@ -12,7 +12,9 @@
 // dispatch in decode and MLX exposes no hook for it, so the one-shot trace has
 // to be emitted from the dispatch site itself; (5) fold a batch that shares
 // one 2D weight into rows in QuantizedMatmul so batched decode reads the
-// weight once instead of once per batch entry (lablup/mlxcel#2690).
+// weight once instead of once per batch entry (lablup/mlxcel#2690); (6) send
+// affine one-row GatherQMM gathers (MoE decode) that would take qmm_naive to
+// the per-pair gather_qmv instead (lablup/mlxcel#2784).
 //
 // Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/quantized/quantized.cpp
 //
@@ -111,6 +113,17 @@ array flat_view(const array& src, int64_t b0, int64_t bc) {
   array v(Shape{static_cast<int>(bc)}, src.dtype(), nullptr, {});
   v.copy_shared_buffer(src, Strides{1}, src.flags(), bc, b0);
   return v;
+}
+
+// `MLXCEL_GATHER_QMM_ONE_ROW_QMV=0` keeps one-row affine GatherQMM gathers of
+// eight or more pairs on qmm_naive (lablup/mlxcel#2784). Read once: this is on
+// the decode path.
+bool gather_qmm_one_row_qmv_enabled() {
+  static const bool enabled = []() {
+    const char* e = std::getenv("MLXCEL_GATHER_QMM_ONE_ROW_QMV");
+    return !(e && e[0] == '0' && e[1] == '\0');
+  }();
+  return enabled;
 }
 
 // Invoke call_one(x, out) split into row chunks so grid.y stays <= 65535 and
@@ -683,8 +696,22 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
+  // [mlxcel #2784] A gather whose pairs each have one row (MoE decode:
+  // [T, 1, 1, K] against [T, top_k] experts, or the same pairs flattened and
+  // sorted) is B one-row GEMMs, and qmm_naive spends a whole tile on each.
+  // `gather_qmv` reads the same expert weights, once per pair as qmm_naive
+  // does, and is the kernel a gather below eight pairs already takes, so every
+  // pair gets the bits it gets when gathered alone. On GB10 this raised
+  // Gemma 4 26B A4B 4-client decode by about a quarter (gate/up, N = 704).
+  // qmm_sm80 (N a multiple of 128) keeps its gathers. A kernel that grouped
+  // the pairs by expert to read each selected expert once was slower than
+  // this per-pair launch at 4 and 8 clients. See
+  // docs/benchmark_results/moe-gather-one-row-qmv-gb10-2026-12-03.md.
+  const bool one_row_qmv = mode_ == QuantizationMode::Affine && M == 1 &&
+      supports(supports_qmv) && gather_qmm_one_row_qmv_enabled();
+
   if (can_use_qmm_naive) {
-    if (prefer_qmv) {
+    if (prefer_qmv || one_row_qmv) {
       call_qmv();
     } else {
       call_qmm_naive();

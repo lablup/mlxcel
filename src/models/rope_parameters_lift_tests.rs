@@ -123,6 +123,7 @@ fn cases() -> Vec<(&'static str, ParseTheta)> {
         case!(apertus::ModelArgs),
         case!(baichuan::BaichuanConfig),
         case!(bailing_hybrid::ModelArgs),
+        case!(bailing_moe_v3::ModelArgs),
         case!(bailing_moe::ModelArgs),
         case!(bailing_moe_linear::ModelArgs),
         case!(bitnet::BitNetConfig),

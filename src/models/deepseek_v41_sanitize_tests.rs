@@ -263,3 +263,38 @@ fn a_wo_a_plane_that_does_not_split_evenly_is_rejected() {
         .expect("uneven split must fail");
     assert!(err.contains("cannot split"), "{err}");
 }
+
+#[test]
+fn affine_checkpoint_keeps_engram_projection_and_groups_quantized_planes() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut map = native_map();
+    for suffix in ["scales", "biases"] {
+        for expert in 0..2 {
+            put(
+                &mut map,
+                &format!("layers.0.ffn.experts.{expert}.w1.{suffix}"),
+                &[expert as f32; 4],
+                &[4, 1],
+            );
+        }
+        ones(&mut map, &format!("layers.0.attn.wo_a.{suffix}"), &[4, 1]);
+    }
+    ones(
+        &mut map,
+        "language_model.layers.0.engram.wkv.weight",
+        &[4, 4],
+    );
+    let clean = sanitize_weights(&map, &toy_args()).unwrap();
+    assert!(clean.contains_key("model.layers.0.engram.wkv.weight"));
+    for suffix in ["scales", "biases"] {
+        let experts = &clean[&format!("model.layers.0.mlp.experts.switch_mlp.gate_proj.{suffix}")];
+        assert_eq!(mlxcel_core::array_shape(experts), [2, 4, 1]);
+        assert_eq!(array_to_vec_f32(experts), [0., 0., 0., 0., 1., 1., 1., 1.]);
+        assert_eq!(
+            mlxcel_core::array_shape(
+                &clean[&format!("model.layers.0.self_attn.o_a_proj.{suffix}")]
+            ),
+            [2, 2, 1]
+        );
+    }
+}

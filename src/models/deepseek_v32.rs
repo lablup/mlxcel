@@ -1086,6 +1086,9 @@ impl DeepSeekV32Model {
     }
 
     /// Public entry point for sanitizing weights with external args (used by GLM MoE DSA)
+    ///
+    /// Used by: the GLM-MoE-DSA and DeepSeek-V3.2 pipeline stage executors,
+    /// which sanitize the whole map before trimming it to the stage range.
     pub fn sanitize_weights_with_args(
         weights: WeightMap,
         args: &ModelArgs,
@@ -1644,6 +1647,12 @@ fn load_switch_linear(
     }
 }
 
+/// Stage-local slice of the DeepSeek-V3.2 decoder for pipeline parallelism:
+/// the layers in a [`LayerFilter`] range, plus the embedding and the final norm
+/// and head when the stage hosts them.
+///
+/// Used by: the GLM-MoE-DSA and DeepSeek-V3.2 pipeline stage executors
+/// (`src/distributed/pipeline/stage_executor/{glm_moe_dsa,deepseek_v32}.rs`).
 pub(crate) struct DeepSeekV32StageModel {
     filter: LayerFilter,
     embed_tokens: Option<UnifiedEmbedding>,
