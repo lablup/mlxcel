@@ -852,6 +852,7 @@ impl ModelType {
             ModelType::BailingMoe => "bailing_moe",
             ModelType::BailingMoeLinear => "bailing_moe_linear",
             ModelType::BailingHybrid => "bailing_hybrid",
+            ModelType::BailingMoeV3 => "bailing_moe_v3",
             ModelType::Omoikane => "omoikane",
             ModelType::Afmoe => "afmoe",
             ModelType::Arcee => "arcee",
@@ -1074,6 +1075,7 @@ impl ModelType {
             ModelType::DiffusionGemma | ModelType::Llada2Moe => "diffusion",
             ModelType::BailingMoeLinear
             | ModelType::BailingHybrid
+            | ModelType::BailingMoeV3
             | ModelType::Omoikane
             | ModelType::KimiLinear
             | ModelType::KimiK3
@@ -1297,6 +1299,8 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::BailingMoe => &["bailing_moe"],
         ModelType::BailingMoeLinear => &["bailing_moe_linear"],
         ModelType::BailingHybrid => &["bailing_hybrid"],
+        // Same `model_type` as Ling-2.6-flash; `architectures` selects it.
+        ModelType::BailingMoeV3 => &["bailing_hybrid"],
         ModelType::Omoikane => &["omoikane"],
         ModelType::Afmoe => &["afmoe"],
         ModelType::Arcee => &["arcee"],

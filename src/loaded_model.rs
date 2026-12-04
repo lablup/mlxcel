@@ -203,6 +203,8 @@ pub enum LoadedModel {
     BailingMoe(models::BailingMoeModel),
     BailingMoeLinear(models::BailingMoeLinearModel),
     BailingHybrid(models::BailingHybridModel),
+    /// Ling-3.0 (`bailing_hybrid` + `BailingMoeV3ForCausalLM`, issue #2385).
+    BailingMoeV3(models::BailingMoeV3Model),
     Omoikane(models::OmoikaneModel),
     Afmoe(models::AfmoeModel),
     /// Arcee AFM dense (`arcee`, issue #1719).
@@ -425,6 +427,7 @@ macro_rules! delegate_language_model {
             LoadedModel::BailingMoe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::BailingMoeLinear(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::BailingHybrid(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::BailingMoeV3(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Omoikane(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Afmoe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Arcee(inner) => LanguageModel::$method(inner, $($arg),*),
