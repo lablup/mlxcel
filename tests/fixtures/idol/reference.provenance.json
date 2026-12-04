@@ -1,0 +1,8 @@
+{
+  "mlx": "0.32.4",
+  "mlx_vlm_commit": "e8035ae3b9740d5e3fc6cb0de4894132d60c8682",
+  "weights": "speridlabs/idol@2731c2291fc65a797c5cb627a5e5526fc1490902",
+  "python": "3.12.3",
+  "uniform_draws": 9,
+  "octree_replay_matches_sample": true
+}

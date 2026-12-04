@@ -136,6 +136,7 @@ const EXPECTED_NATIVE: &[&str] = &[
     "Qwen3VLMoeModel@src/models/qwen3_vl_moe.rs",
     "Qwen3VLMoeModel@src/vision/qwen3_vl_moe.rs",
     "Raon1MiniModel@src/models/raon1_mini_lm.rs",
+    "RicursiveWrapper@src/models/ricursive.rs",
     "Rwkv7@src/models/rwkv7.rs",
     "SeedOssModel@src/models/seed_oss.rs",
     "SmolLM3Model@src/models/smollm3.rs",
@@ -152,6 +153,7 @@ const EXPECTED_NATIVE: &[&str] = &[
     "TensorParallelLlamaModel@src/distributed/tensor_parallel/llama_runtime.rs",
     "TensorParallelQwen35Model@src/distributed/tensor_parallel/llama_runtime.rs",
     "TensorParallelQwen3Model@src/distributed/tensor_parallel/llama_runtime.rs",
+    "TensorParallelQwen3MoeModel@src/distributed/tensor_parallel/llama_runtime.rs",
     "Xing40Model@src/models/xing4_0.rs",
     "YoutuLanguageModel@src/models/youtu_vl_lm.rs",
     "Z1t@src/models/z1t.rs",
@@ -208,6 +210,7 @@ const EXPECTED_DELEGATING: &[&str] = &[
 const EXPECTED_PER_ROW_FALLBACK: &[&str] = &[
     "BaichuanModel@src/models/baichuan.rs",
     "BailingHybridModel@src/models/bailing_hybrid.rs",
+    "BailingMoeV3Model@src/models/bailing_moe_v3.rs",
     "DeepSeekV41Model@src/models/deepseek_v41.rs",
     "Granite4VisionVLModel@src/vision/granite4_vision.rs",
     "HyV4Model@src/models/hy_v4.rs",

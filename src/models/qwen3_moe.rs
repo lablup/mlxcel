@@ -117,6 +117,19 @@ impl ModelArgs {
         self.quantization.as_ref().map(|q| q.bits).unwrap_or(4)
     }
 
+    /// Whether the config declares a quantized checkpoint, from the same two
+    /// sources [`Self::group_size`] reads: an mlx-lm `quantization` block, or
+    /// a ModelOpt NVFP4 `quantization_config`.
+    ///
+    /// Used by: the tensor-parallel Qwen3 MoE runtime
+    /// (`src/distributed/tensor_parallel/llama_runtime.rs`), to decide whether
+    /// a per-rank MLP width has to land on a quantization group boundary.
+    pub fn is_quantized(&self) -> bool {
+        self.quantization.is_some()
+            || crate::models::sanitize::modelopt_nvfp4_group_size(self.quantization_config.as_ref())
+                .is_some()
+    }
+
     pub fn set_checkpoint_label(&mut self, model_dir: &Path) {
         self.checkpoint_label = model_dir
             .file_name()
@@ -126,6 +139,19 @@ impl ModelArgs {
 
     pub fn model_label(&self) -> &str {
         self.checkpoint_label.as_deref().unwrap_or(&self.model_type)
+    }
+
+    /// Whether decoder layer `layer_idx` carries the sparse MoE block rather
+    /// than the dense MLP: it is not listed in `mlp_only_layers`, the model
+    /// has experts, and the layer falls on the `decoder_sparse_step` stride.
+    ///
+    /// Used by: DecoderLayer::from_weights_with_rope, and the tensor-parallel
+    /// Qwen3 MoE runtime (`src/distributed/tensor_parallel/llama_runtime.rs`)
+    /// to decide which intermediate width each layer's MLP is sharded on.
+    pub fn is_moe_layer(&self, layer_idx: usize) -> bool {
+        !self.mlp_only_layers.contains(&layer_idx)
+            && self.num_experts > 0
+            && (layer_idx + 1).is_multiple_of(self.decoder_sparse_step)
     }
 
     /// Resolve `rope_scaling` for Qwen3-MoE attention.
@@ -909,9 +935,7 @@ impl DecoderLayer {
         )?;
 
         // Determine if this layer should be MoE or dense
-        let is_moe = !args.mlp_only_layers.contains(&layer_idx)
-            && args.num_experts > 0
-            && (layer_idx + 1).is_multiple_of(args.decoder_sparse_step);
+        let is_moe = args.is_moe_layer(layer_idx);
 
         let mlp = if is_moe {
             MLPType::MoE(SparseMoeBlock::from_weights(

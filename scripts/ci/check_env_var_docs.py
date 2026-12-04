@@ -325,6 +325,12 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "tests in imagegen/flux2/parity_tests.rs", (
         "MLXCEL_TEST_FLUX2_DIR",
     )),
+    ("test-only: package and upstream-oracle directories of the FLUX.3 "
+     "real-checkpoint parity tests in imagegen/flux3/parity_tests.rs, "
+     "documented in docs/image-generation.md", (
+        "MLXCEL_TEST_FLUX3_DIR",
+        "MLXCEL_FLUX3_ORACLE_DIR",
+    )),
     ("test-only: checkpoint directory and upstream step-0 tensor file of the "
      "Bonsai real-checkpoint parity tests in imagegen/bonsai/parity_tests.rs", (
         "MLXCEL_TEST_BONSAI_DIR",

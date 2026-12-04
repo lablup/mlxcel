@@ -24,7 +24,7 @@
 //! `max_sequence_length`, and the conditioning is the Qwen3 hidden states of
 //! layers 9, 18 and 27 stacked into `[B, T, 3 * H]`.
 //!
-//! Used by: Flux2, Bonsai.
+//! Used by: Flux2, Bonsai, and Flux3 (`Flux2Tokenizer`, `prepare_text_ids`).
 
 use std::path::Path;
 
