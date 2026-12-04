@@ -142,24 +142,43 @@ fn deepseekocr_language_args(
         .map_err(|e| anyhow::anyhow!("Failed to parse {} language_config: {}", family, e))
 }
 
+/// The CLIP encoder-layer eps a checkpoint declares in
+/// `vision_config.layer_norm_eps`, if any. mlx-vlm builds `VisionConfig` with
+/// `from_dict`, so a declared value overrides the dataclass default; the
+/// released DeepSeek-OCR and Unlimited-OCR checkpoints declare none. A value
+/// that is not a positive finite number is ignored.
+fn declared_clip_layer_norm_eps(full_config: &serde_json::Value) -> Option<f32> {
+    let eps = full_config
+        .get("vision_config")?
+        .get("layer_norm_eps")?
+        .as_f64()?;
+    (eps.is_finite() && eps > 0.0).then_some(eps as f32)
+}
+
 /// The CLIP encoder configuration [`load_deepseekocr_vlm`] builds: the
 /// DeepSeek-OCR encoder layers normalize at eps 1e-5 (mlx-vlm
 /// `deepseekocr/config.py` `VisionConfig.layer_norm_eps` since c6a0d788, and
-/// the checkpoint's own `deepencoder.py`), which is the [`ClipConfig`] default.
-fn deepseekocr_clip_config() -> ClipConfig {
-    ClipConfig::default()
+/// the checkpoint's own `deepencoder.py`), which is the [`ClipConfig`] default,
+/// unless `vision_config.layer_norm_eps` declares another value.
+fn deepseekocr_clip_config(full_config: &serde_json::Value) -> ClipConfig {
+    let base = ClipConfig::default();
+    ClipConfig {
+        layer_norm_eps: declared_clip_layer_norm_eps(full_config).unwrap_or(base.layer_norm_eps),
+        ..base
+    }
 }
 
 /// The CLIP encoder configuration [`load_unlimited_ocr_vlm`] builds. The
 /// released Unlimited-OCR encoder layers normalize at the PyTorch default eps
 /// 1e-5 (mlx-vlm `unlimited_ocr/config.py`, #3235). Neither
 /// `baidu/Unlimited-OCR` nor `mlx-community/Unlimited-OCR-4bit` declares
-/// `vision_config.layer_norm_eps`, so it is hardcoded as upstream does. It now
-/// equals [`deepseekocr_clip_config`]; it stays explicit because each follows
-/// its own upstream `config.py`.
-fn unlimited_ocr_clip_config() -> ClipConfig {
+/// `vision_config.layer_norm_eps`, so the upstream default is hardcoded and a
+/// declared value overrides it, as in mlx-vlm. The default now equals
+/// DeepSeek-OCR's; it stays explicit because each follows its own upstream
+/// `config.py`.
+fn unlimited_ocr_clip_config(full_config: &serde_json::Value) -> ClipConfig {
     ClipConfig {
-        layer_norm_eps: 1e-5,
+        layer_norm_eps: declared_clip_layer_norm_eps(full_config).unwrap_or(1e-5),
         ..ClipConfig::default()
     }
 }
@@ -178,7 +197,7 @@ pub(crate) fn load_deepseekocr_vlm(model_path: &Path) -> Result<LoadedModel> {
     let clip = ClipEncoder::from_weights(
         &weights,
         "vision_model",
-        deepseekocr_clip_config(),
+        deepseekocr_clip_config(&full_config),
         gs,
         bits,
     )
@@ -300,7 +319,7 @@ pub(crate) fn load_unlimited_ocr_vlm(model_path: &Path) -> Result<LoadedModel> {
     let clip = ClipEncoder::from_weights(
         &weights,
         "vision_model",
-        unlimited_ocr_clip_config(),
+        unlimited_ocr_clip_config(&full_config),
         gs,
         bits,
     )

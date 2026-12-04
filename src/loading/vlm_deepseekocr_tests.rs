@@ -245,10 +245,10 @@ fn unlimited_ocr_window_falls_back_and_clamps() {
 /// so the loader hardcodes it the way upstream does.
 #[test]
 fn unlimited_ocr_clip_uses_layer_norm_eps_1e5() {
-    let config = unlimited_ocr_clip_config();
+    let config = unlimited_ocr_clip_config(&json!({"vision_config": {}}));
     assert_eq!(config.layer_norm_eps, 1e-5);
     // The geometry is the DeepSeek-OCR encoder's.
-    let base = deepseekocr_clip_config();
+    let base = deepseekocr_clip_config(&json!({}));
     assert_eq!(config.hidden_size, base.hidden_size);
     assert_eq!(config.num_heads, base.num_heads);
     assert_eq!(config.num_layers, base.num_layers);
@@ -263,8 +263,31 @@ fn unlimited_ocr_clip_uses_layer_norm_eps_1e5() {
 /// that builds from it runs what the loader runs.
 #[test]
 fn deepseekocr_clip_uses_layer_norm_eps_1e5() {
-    assert_eq!(deepseekocr_clip_config().layer_norm_eps, 1e-5);
+    // The shape of the released `mlx-community/DeepSeek-OCR-4bit`
+    // `vision_config`: no `layer_norm_eps` key.
+    let released = json!({"vision_config": {
+        "model_name": "deeplip_b_l",
+        "model_type": "vision",
+        "width": {"clip-l-14-224": {"heads": 16, "layers": 24, "width": 1024}},
+    }});
+    assert_eq!(deepseekocr_clip_config(&released).layer_norm_eps, 1e-5);
+    assert_eq!(deepseekocr_clip_config(&json!({})).layer_norm_eps, 1e-5);
     assert_eq!(ClipConfig::default().layer_norm_eps, 1e-5);
+}
+
+/// A declared `vision_config.layer_norm_eps` overrides the default for both
+/// loaders, as mlx-vlm's `VisionConfig.from_dict` does; a value that is not a
+/// positive finite number falls back to the default.
+#[test]
+fn clip_layer_norm_eps_follows_declared_vision_config() {
+    let declared = json!({"vision_config": {"layer_norm_eps": 1e-6}});
+    assert_eq!(deepseekocr_clip_config(&declared).layer_norm_eps, 1e-6);
+    assert_eq!(unlimited_ocr_clip_config(&declared).layer_norm_eps, 1e-6);
+    for bad in [json!(0.0), json!(-1e-5), json!("1e-6"), json!(null)] {
+        let config = json!({"vision_config": {"layer_norm_eps": bad}});
+        assert_eq!(deepseekocr_clip_config(&config).layer_norm_eps, 1e-5);
+        assert_eq!(unlimited_ocr_clip_config(&config).layer_norm_eps, 1e-5);
+    }
 }
 
 #[test]
