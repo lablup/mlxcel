@@ -1130,7 +1130,7 @@ impl DeepSeekV32Model {
                                 }
                                 if !expert_arrays.is_empty() {
                                     let stacked = stack_arrays(&expert_arrays, 0);
-                                    let new_key = format!("{}.mlp.experts.{}.{}", prefix, m, k);
+                                    let new_key = format!("{}.mlp.switch_mlp.{}.{}", prefix, m, k);
                                     weights.insert(new_key, stacked);
                                     for e in 0..n_routed {
                                         let key =

@@ -27,7 +27,7 @@ use std::path::Path;
 
 pub use fim::{FimToken, FimTokens, FimTriple};
 pub use thinking::{THINK_EFFORT_VARIANTS, ThinkingMarkers, find_subseq, rfind_subseq};
-pub use tiktoken::{KimiK3ControlIds, TiktokenFamily, TiktokenTokenizer};
+pub use tiktoken::{KimiK3ControlIds, TiktokenFamily, TiktokenTokenizer, is_qwen4_model_type};
 
 /// Unified tokenizer supporting HuggingFace (tokenizer.json), SentencePiece (tokenizer.model),
 /// and Tiktoken (.tiktoken) formats
@@ -585,6 +585,12 @@ impl MlxcelTokenizer {
         if let Some(markers) = self.kimi_k3_thinking_markers() {
             return markers;
         }
+        // Qwen4's tiktoken vocabulary (issue #3770) holds `<think>` and
+        // `</think>` as control tokens, which `control_id` resolves the way
+        // `token_to_id` resolves an added token on the HF path.
+        if let Some(markers) = self.qwen4_tiktoken_thinking_markers() {
+            return markers;
+        }
         let Some(hf) = self.hf_tokenizer() else {
             return ThinkingMarkers::default();
         };
@@ -651,6 +657,23 @@ impl MlxcelTokenizer {
         }
 
         ThinkingMarkers::default()
+    }
+
+    /// The `<think>` / `</think>` control-token pair of a Qwen4 tiktoken
+    /// vocabulary, or `None` for every other tokenizer.
+    fn qwen4_tiktoken_thinking_markers(&self) -> Option<ThinkingMarkers> {
+        let tiktoken = self
+            .tiktoken()
+            .filter(|t| t.family() == TiktokenFamily::Qwen4)?;
+        let open = tiktoken.control_id("<think>")?;
+        let close = tiktoken.control_id("</think>")?;
+        Some(ThinkingMarkers {
+            think_start: Some("<think>".to_string()),
+            think_end: Some("</think>".to_string()),
+            think_start_tokens: Some(vec![open]),
+            think_end_tokens: Some(vec![close]),
+            ..ThinkingMarkers::default()
+        })
     }
 
     /// The Kimi K3 XTML think / tool-call marker pair, or `None` for every

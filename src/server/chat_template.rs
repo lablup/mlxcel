@@ -318,6 +318,12 @@ pub struct ChatTemplateProcessor {
     /// instead of the disaggregated router. `prepare_chat_request_with_cache`
     /// refuses the request instead of reaching that fallback when this is set.
     kimi_k3_family_unrenderable: bool,
+    /// The model is a Qwen4 one (or loaded a Qwen4 tiktoken vocabulary) but
+    /// no [`Self::qwen4_segments`] encoder could be attached (issue #3770).
+    /// The flat path would recognize control-token spellings in message
+    /// text, so request preparation refuses instead, as for
+    /// [`Self::kimi_k3_family_unrenderable`].
+    qwen4_segments_unavailable: bool,
     /// The native DeepSeek-V4 prompt encoder (#3205), the Rust port of the
     /// checkpoint family's official `encoding_dsv4.py`.
     ///
@@ -554,9 +560,6 @@ impl ChatTemplateProcessor {
             template
         };
 
-        // A conversion can legitimately lose the template. Fall back to a
-        // built-in only after every declared source has come up empty, so this
-        // can never shadow what a checkpoint actually ships.
         // Converted V4.1 packs without a template use direct chat by default.
         // Explicit thinking requests still select the full upstream reasoning prompt.
         let prefer_direct_answers = family == Some(crate::models::ModelType::MiniCPMOcrVLM)
@@ -568,9 +571,19 @@ impl ChatTemplateProcessor {
                             | crate::models::ModelType::DeepSeekV41VLM
                     )
                 ));
+
+        // A conversion can legitimately lose the template. Fall back to a
+        // built-in only after every declared source has come up empty, so this
+        // can never shadow what a checkpoint actually ships.
+        // The bundled Qwen4 template (issue #3770) is keyed on the raw
+        // `model_type` and the tiktoken-only layout, not on `family`: the
+        // `qwen4_exp` checkpoints share that `ModelType` and render a
+        // different template.
         let template = match template {
             Some(template) => template,
-            None => match builtin_chat_template(family) {
+            None => match builtin_chat_template(family)
+                .or_else(|| super::qwen4_bundled_template::bundled_qwen4_template(model_path))
+            {
                 Some(builtin) => builtin.to_string(),
                 None => return Ok(None),
             },
@@ -607,6 +620,7 @@ impl ChatTemplateProcessor {
             kimi_k3: None,
             qwen4_segments: None,
             kimi_k3_family_unrenderable: false,
+            qwen4_segments_unavailable: false,
             deepseek_v4: None,
             template_is_override: false,
             keeps_typed_media_content: family == Some(crate::models::ModelType::Lfm3Omni),
@@ -645,6 +659,7 @@ impl ChatTemplateProcessor {
             kimi_k3: None,
             qwen4_segments: None,
             kimi_k3_family_unrenderable: false,
+            qwen4_segments_unavailable: false,
             deepseek_v4: None,
             template_is_override: false,
             keeps_typed_media_content: false,
@@ -778,6 +793,18 @@ impl ChatTemplateProcessor {
         &self,
     ) -> Option<&Arc<super::qwen4_chat_segments::Qwen4SegmentEncoder>> {
         self.qwen4_segments.as_ref()
+    }
+
+    /// Record that the model needs the Qwen4 data-segment encoder but none
+    /// could be attached (issue #3770).
+    pub(crate) fn mark_qwen4_segments_unavailable(&mut self) {
+        self.qwen4_segments_unavailable = true;
+    }
+
+    /// Whether request preparation must refuse because the Qwen4
+    /// data-segment encoder is required but missing.
+    pub(crate) fn qwen4_segments_unavailable(&self) -> bool {
+        self.qwen4_segments_unavailable
     }
 
     /// The native Kimi K3 renderer, when one is attached.

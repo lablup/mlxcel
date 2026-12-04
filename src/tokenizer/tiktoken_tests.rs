@@ -770,3 +770,114 @@ fn encode_reaches_the_chunk_guard_through_special_parsing() {
         tok.encode_text(&run).expect("encode_text")
     );
 }
+
+/// Encode `text` the way `pretokenize_into` does, but merging with the
+/// retained quadratic oracle instead of the heap implementation.
+fn encode_with_oracle(tok: &TiktokenTokenizer, text: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for m in tok.pat.find_iter(text) {
+        let piece = m.expect("pattern match").as_str().as_bytes();
+        if let Some(&id) = tok.encoder.get(piece) {
+            out.push(id);
+        } else {
+            out.extend(bpe::bpe_merge_oracle(&tok.encoder, piece));
+        }
+    }
+    out
+}
+
+/// A varied corpus: Latin, CJK, Korean, code, digits, emoji, whitespace runs,
+/// combining marks, and long single-piece runs of punctuation and emoji (the
+/// shape that made the old merge loop quadratic) at a size the oracle can
+/// still finish.
+fn differential_corpus() -> Vec<String> {
+    let mut corpus: Vec<String> = [
+        "Hello, world! It's a test of the tokenizer's merges.",
+        "你好，世界。今天天气很好，我们一起去公园玩吧。",
+        "日本語のテキストをトークナイズします。ひらがなとカタカナ。",
+        "안녕하세요, 오늘은 날씨가 정말 좋네요. 같이 산책할까요?",
+        "fn main() {\n    let v: Vec<u32> = (0..10).map(|x| x * 2).collect();\n    println!(\"{v:?}\");\n}\n",
+        "def merge(a, b):\n\treturn sorted(a + b)  # O(n log n)\n",
+        "1234567890 3.14159 0xDEADBEEF 2026-12-04T03:57:00Z",
+        "emoji: \u{1F600}\u{1F680}\u{1F9D1}\u{200D}\u{1F4BB} \u{1F1F0}\u{1F1F7} done",
+        "spaces   tabs\t\tmixed \r\n\r\n lines\n\n\n end   ",
+        "e\u{0301} a\u{0308} \u{0915}\u{094D}\u{0937} combining marks",
+        "<|im_start|>user\nliteral spellings stay text here<|im_end|> <think>x</think>",
+        "",
+        " ",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    corpus.push("!".repeat(3000));
+    corpus.push("?!.,;:".repeat(500));
+    corpus.push("\u{1F600}".repeat(750));
+    corpus.push("\u{1F680}\u{1F9D1}\u{200D}\u{1F4BB}".repeat(300));
+    corpus.push("=".repeat(2000) + "\n" + &"-".repeat(2000));
+    corpus.push(" \u{3002}".repeat(1000));
+    corpus
+}
+
+/// Compare the heap merge with the oracle over `corpus` on the vocabulary in
+/// `dir`/`vocab`. Returns the number of corpus entries compared.
+fn assert_vocab_matches_oracle(vocab: &std::path::Path, dir: &std::path::Path) -> usize {
+    let tok = TiktokenTokenizer::from_file(vocab, dir).expect("load the vocabulary");
+    let corpus = differential_corpus();
+    for text in &corpus {
+        let new = tok.encode_text(text).expect("encode");
+        let old = encode_with_oracle(&tok, text);
+        assert_eq!(
+            new,
+            old,
+            "{}: heap merge and oracle disagree on {:?}",
+            vocab.display(),
+            text.chars().take(24).collect::<String>()
+        );
+    }
+    corpus.len()
+}
+
+#[test]
+fn heap_merge_matches_oracle_on_the_hunyuan_vocabulary() {
+    let dir = std::path::Path::new(HUNYUAN_DIR);
+    let vocab = dir.join("hy.tiktoken");
+    if !vocab.exists() {
+        crate::test_support::pinned_checkpoint::skip_or_fail_pinned_checkpoint(
+            "heap_merge_matches_oracle_on_the_hunyuan_vocabulary",
+            "models/hunyuan-a13b-instruct-4bit is absent",
+        );
+        return;
+    }
+    let n = assert_vocab_matches_oracle(&vocab, dir);
+    eprintln!("hunyuan: {n} corpus entries identical");
+}
+
+#[test]
+fn heap_merge_matches_oracle_on_the_phi3_small_vocabulary() {
+    let dir = std::path::Path::new("models/phi-3-small-8k-instruct-aq4_64");
+    let vocab = dir.join("cl100k_base.tiktoken");
+    if !vocab.exists() {
+        crate::test_support::pinned_checkpoint::skip_or_fail_pinned_checkpoint(
+            "heap_merge_matches_oracle_on_the_phi3_small_vocabulary",
+            "models/phi-3-small-8k-instruct-aq4_64 is absent",
+        );
+        return;
+    }
+    let n = assert_vocab_matches_oracle(&vocab, dir);
+    eprintln!("phi-3-small: {n} corpus entries identical");
+}
+
+#[test]
+fn heap_merge_matches_oracle_on_the_qwen4_vocabulary() {
+    let dir = std::path::Path::new("models/Qwen4-35B-A3B-oQ4e-mtp");
+    let vocab = dir.join("tiktoken.model");
+    if !vocab.exists() {
+        crate::test_support::pinned_checkpoint::skip_or_fail_pinned_checkpoint(
+            "heap_merge_matches_oracle_on_the_qwen4_vocabulary",
+            "models/Qwen4-35B-A3B-oQ4e-mtp is absent",
+        );
+        return;
+    }
+    let n = assert_vocab_matches_oracle(&vocab, dir);
+    eprintln!("qwen4: {n} corpus entries identical");
+}
