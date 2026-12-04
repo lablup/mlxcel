@@ -58,6 +58,8 @@
 
 #[path = "qwen4_exp_config.rs"]
 pub mod config;
+#[path = "qwen4_exp_dflash.rs"]
+pub mod dflash;
 #[path = "qwen4_exp_gated_delta.rs"]
 mod gated_delta;
 #[path = "qwen4_exp_hyper.rs"]
@@ -817,7 +819,34 @@ impl Qwen4ExpModel {
         input_embeddings: Option<&MlxArray>,
         caches: &mut [C],
         position_ids: Option<UniquePtr<MlxArray>>,
+        capture: Option<&mut Vec<LayerCapture>>,
+    ) -> UniquePtr<MlxArray> {
+        self.forward_hidden_streams_tapped(
+            input_ids,
+            input_embeddings,
+            caches,
+            position_ids,
+            capture,
+            None,
+        )
+    }
+
+    /// [`Self::forward_hidden_streams`] that also collects, after every layer
+    /// `taps` names, that layer's output collapsed by the final mixer
+    /// (`[B, L, hidden]`, upstream `Qwen4ExpModel.__call__`'s
+    /// `capture_layer_ids` hidden). The collapse is a side branch: the
+    /// streams the next layer reads are untouched.
+    ///
+    /// Used by: [`Self::forward_hidden_streams`], the DFlash target
+    /// (`dflash::Qwen4ExpDFlashOutput`).
+    pub(crate) fn forward_hidden_streams_tapped<C: Qwen4ExpLayerCache>(
+        &self,
+        input_ids: &MlxArray,
+        input_embeddings: Option<&MlxArray>,
+        caches: &mut [C],
+        position_ids: Option<UniquePtr<MlxArray>>,
         mut capture: Option<&mut Vec<LayerCapture>>,
+        mut taps: Option<&mut dflash::LayerTaps<'_>>,
     ) -> UniquePtr<MlxArray> {
         let embeddings = match input_embeddings {
             Some(embeddings) => mlxcel_core::copy(embeddings),
@@ -838,7 +867,7 @@ impl Qwen4ExpModel {
             .any(|layer| layer.ple.is_some())
             .then(|| Self::host_tokens(input_ids));
 
-        for (layer, cache) in self.layers.iter().zip(caches.iter_mut()) {
+        for (layer_idx, (layer, cache)) in self.layers.iter().zip(caches.iter_mut()).enumerate() {
             hidden = cache.with_qwen4_cache(|typed_cache| {
                 layer.forward_captured(
                     hidden,
@@ -848,6 +877,9 @@ impl Qwen4ExpModel {
                     capture.as_deref_mut(),
                 )
             });
+            if let Some(taps) = taps.as_deref_mut() {
+                taps.record(self, layer_idx, &hidden);
+            }
             if seq_len == 1 {
                 // Match mlx-vlm's decode scheduling: submit each layer while
                 // the CPU builds the next one instead of queuing the whole graph.
