@@ -1082,6 +1082,17 @@ fn mellum_model_type_is_detected() {
 }
 
 #[test]
+fn ricursive_model_type_is_detected() {
+    assert_eq!(
+        detect_config(
+            "ricursive",
+            json!({ "model_type": "ricursive", "architectures": ["RicursiveForCausalLM"] })
+        ),
+        ModelType::Ricursive
+    );
+}
+
+#[test]
 fn limite_model_type_is_detected() {
     let model_dir = temp_path("limite_text");
     fs::create_dir_all(&model_dir).unwrap();
