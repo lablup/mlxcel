@@ -37,20 +37,20 @@ for ROOT in "$OLD" "$NEW"; do
       "$IN" -o "$D/m.vmfb"
     ASM="$(ls "$D"/dump/*.rocmasm)"
     LOOP_SPILLS="$(awk '/^\.LBB0_1:/{p=1} p && /scratch_(load|store)/{n++} p && /s_cbranch_scc1 \.LBB0_1/{print n+0; exit}' "$ASM")"
-    LD_LIBRARY_PATH=/opt/rocm/lib /opt/rocm/bin/rocprofv3 --kernel-trace --output-format csv -d "$D/prof" -o r -- \
-      "$ROOT/build/tools/iree-run-module" --device=hip --module="$D/m.vmfb" --function=main \
-      "--input=256x2048xf16=@$WORK/a.bin" "--input=8192x2048xf16=@$WORK/w.bin" >/dev/null 2>&1
-    for _ in 1 2 3 4 5 6 7 8 9 10 11; do
-      LD_LIBRARY_PATH=/opt/rocm/lib /opt/rocm/bin/rocprofv3 --kernel-trace --output-format csv -d "$D/prof" -o r -- \
+    # rocprofv3 overwrites <dir>/r_kernel_trace.csv on every run, so each
+    # launch gets its own directory; run 0 is a warm-up and is not counted.
+    for RUN in 0 1 2 3 4 5 6 7 8 9 10 11; do
+      LD_LIBRARY_PATH=/opt/rocm/lib /opt/rocm/bin/rocprofv3 --kernel-trace --output-format csv -d "$D/prof-$RUN" -o r -- \
         "$ROOT/build/tools/iree-run-module" --device=hip --module="$D/m.vmfb" --function=main \
         "--input=256x2048xf16=@$WORK/a.bin" "--input=8192x2048xf16=@$WORK/w.bin" >/dev/null 2>&1
     done
-    US="$(python3 -I - "$D/prof" <<'PY'
+    US="$(python3 -I - "$D" <<'PY'
 import csv, glob, sys
 v = sorted((int(r["End_Timestamp"]) - int(r["Start_Timestamp"])) / 1e3
-           for f in glob.glob(sys.argv[1] + "/**/*kernel_trace.csv", recursive=True)
+           for run in range(1, 12)
+           for f in glob.glob(f"{sys.argv[1]}/prof-{run}/**/*kernel_trace.csv", recursive=True)
            for r in csv.DictReader(open(f)) if "matmul" in r["Kernel_Name"])
-print(f"{v[len(v) // 2]:.0f}" if v else "n/a")
+print(f"{v[len(v) // 2]:.0f} (n={len(v)})" if v else "n/a")
 PY
 )"
     printf '%-40s %-8s scratch=%-4s loop_spill_insts=%-4s median_us=%s\n' \

@@ -136,17 +136,17 @@ Candidate tiles tried on the in-graph dispatches at 3.14 (sum of one layer's pro
 
 The mamba2-130m graphs are f32 and compile to the same configs with and without the spec; its -2 to -3% batched gap is inside the spread of the 3.12 runs alone (141.6 to 149.9) and was not traced further.
 
-**Reproducer.** `spike/openxla/iree_3763_wmma_spill/` holds the reduced input (one `stablehlo.dot_general`, 256 x 2048 by 8192 x 2048 f16 into f32) and `repro.sh <old-iree-root> <new-iree-root> [spec]`, which compiles it with both builds, reports scratch size and in-loop spill instructions, and times the kernel under rocprofv3 (median of 11 process launches, so absolute times include first-launch effects):
+**Reproducer.** `spike/openxla/iree_3763_wmma_spill/` holds the reduced input (one `stablehlo.dot_general`, 256 x 2048 by 8192 x 2048 f16 into f32) and `repro.sh <old-iree-root> <new-iree-root> [spec]`, which compiles it with both builds, reports scratch size and in-loop spill instructions, and times the kernel under rocprofv3 (median of 11 process launches after one warm-up launch, one kernel per launch, so absolute times include first-launch effects; two runs of the script, first / second):
 
-| Compiler | Config | Scratch (bytes) | Spill insts in main loop | Median us |
+| Compiler | Config | Scratch (bytes) | Spill insts in main loop | Median us (run 1 / run 2) |
 |---|---|---:|---:|---:|
-| 3.12.0rc20260721 | default | 112 | 0 | 1245 |
-| 3.12.0rc20260721 | spec | 36 | 0 | 928 |
-| 3.14.0rc20261115 | default | 136 | 31 | 2753 |
-| 3.14.0rc20261115 | spec | 0 | 0 | 1018 |
+| 3.12.0rc20260721 | default | 112 | 0 | 1258 / 1315 |
+| 3.12.0rc20260721 | spec | 36 | 0 | 997 / 1065 |
+| 3.14.0rc20261115 | default | 136 | 31 | 2555 / 2515 |
+| 3.14.0rc20261115 | spec | 0 | 0 | 1217 / 1083 |
 
 **Draft upstream report (not filed).**
 
-> Title: [ROCm][gfx1151] f16 WMMA matmul spills inside the main loop after LLVM bump (3.12.0rc20260721 -> 3.14.0), 2.2x slower
+> Title: [ROCm][gfx1151] f16 WMMA matmul spills inside the main loop after LLVM bump (3.12.0rc20260721 -> 3.14.0), about 2x slower
 >
-> `iree-compile --iree-input-type=stablehlo --iree-hal-target-device=hip --iree-rocm-target=gfx1151` on a 256x2048 by 8192x2048 (transposed-B) f16 `dot_general` with an f32 result selects `WMMAR3_F32_16x16x16_F16`, `workgroup = [64, 128, 0]`, `subgroup = [2, 4, 0]`, `reduction = [0, 0, 8]`, 128 threads on both 3.12.0rc20260721 (dc9601f8) and 3.14.0rc20261115 (5332c682). The emitted LLVM IR is the same apart from the `llvm.amdgcn.make.buffer.rsrc` size operand type. Both builds use 256 VGPRs. With 3.12 the 112 bytes of scratch are touched only outside the K loop; with 3.14 the K loop gains 31 scratch loads and stores (`scratch_load_b128`/`scratch_store_b128`) per iteration and the kernel runs 2.2x slower (1245 to 2753 us median on a Radeon 8060S). Input and script attached. Two observations for the config heuristic too: the selected tile does not fit in 256 VGPRs on either build, and `workgroup = [128, 64, 0]`, `subgroup = [2, 2, 0]` on 256 threads needs no scratch and runs the same matmul at 1018 us on 3.14.
+> `iree-compile --iree-input-type=stablehlo --iree-hal-target-device=hip --iree-rocm-target=gfx1151` on a 256x2048 by 8192x2048 (transposed-B) f16 `dot_general` with an f32 result selects `WMMAR3_F32_16x16x16_F16`, `workgroup = [64, 128, 0]`, `subgroup = [2, 4, 0]`, `reduction = [0, 0, 8]`, 128 threads on both 3.12.0rc20260721 (dc9601f8) and 3.14.0rc20261115 (5332c682). The emitted LLVM IR is the same apart from the `llvm.amdgcn.make.buffer.rsrc` size operand type. Both builds use 256 VGPRs. With 3.12 the 112 bytes of scratch are touched only outside the K loop; with 3.14 the K loop gains 31 scratch loads and stores (`scratch_load_b128`/`scratch_store_b128`) per iteration and the kernel runs about 2x slower (1258 to 2555 us median over 11 launches on a Radeon 8060S). Input and script attached. Two observations for the config heuristic too: the selected tile does not fit in 256 VGPRs on either build, and `workgroup = [128, 64, 0]`, `subgroup = [2, 2, 0]` on 256 threads needs no scratch and runs the same matmul at 1083 to 1217 us on 3.14.
