@@ -206,6 +206,11 @@ pub struct DirectEngine<M: LanguageModel> {
     /// Print the `[TTFT]` line when `MLXCEL_PROFILE_TTFT` is set; off by
     /// default so a warmup run does not print a cold line of its own.
     report_ttft: bool,
+    /// The persistent step-input buffers the pipelined decode stages its
+    /// per-step index arrays in (CUDA, `MLXCEL_STEP_INPUTS`), created on the
+    /// first pipelined step: `None` until then, `Some(None)` when off or
+    /// unavailable. See [`DirectEngine::begin_step_inputs`].
+    step_inputs: Option<Option<crate::step_inputs::StepInputBuffers>>,
 }
 
 impl<M: LanguageModel> DirectEngine<M> {
@@ -220,6 +225,7 @@ impl<M: LanguageModel> DirectEngine<M> {
             generation_stream: shared_thread_local_generation_stream(),
             force_sync: force_sync_requested(),
             report_ttft: false,
+            step_inputs: None,
         }
     }
 
@@ -251,6 +257,51 @@ impl<M: LanguageModel> DirectEngine<M> {
     /// synchronous loop emit the same stream for every greedy request; see
     /// `direct_decode` for when the pipeline applies.
     #[must_use]
+    /// Open a step-input scope for one pipelined decode step, as the
+    /// scheduler does for each tick (issue #3667): page tables, write slots
+    /// and RoPE offsets are then staged into one device buffer instead of
+    /// becoming host arrays. Host arrays live in managed memory, and with the
+    /// next forward built while the GPU still runs the previous one, a paged
+    /// Gemma 4 31B step (dozens of such arrays a layer) decoded at 93 tok/s
+    /// on a B200 against 126 with staging. `None` off CUDA, with
+    /// `MLXCEL_STEP_INPUTS=0`, or when the buffers cannot be allocated.
+    pub(super) fn begin_step_inputs(&mut self) -> Option<crate::step_inputs::StepInputScope> {
+        if self.step_inputs.is_none() {
+            self.step_inputs = Some(self.create_step_inputs());
+        }
+        let buffers = self.step_inputs.as_ref()?.as_ref()?;
+        match buffers.begin_step() {
+            Ok(scope) => Some(scope),
+            Err(err) => {
+                tracing::warn!("decode step inputs: begin_step failed, using host arrays: {err}");
+                None
+            }
+        }
+    }
+
+    fn create_step_inputs(&self) -> Option<crate::step_inputs::StepInputBuffers> {
+        if !crate::step_inputs::enabled() {
+            return None;
+        }
+        let pool = self.engine.pool();
+        let uniform;
+        let slabs: &[usize] = match pool.paged_layer_slab_blocks() {
+            Some(per_layer) => per_layer,
+            None => {
+                uniform = vec![pool.paged_slab_blocks().unwrap_or(1024); 64];
+                &uniform
+            }
+        };
+        let capacity = crate::step_inputs::capacity_for(1, slabs);
+        match crate::step_inputs::StepInputBuffers::new(capacity) {
+            Ok(buffers) => Some(buffers),
+            Err(err) => {
+                tracing::debug!("decode step inputs unavailable, using host arrays: {err}");
+                None
+            }
+        }
+    }
+
     pub fn with_force_sync(mut self, force_sync: bool) -> Self {
         self.force_sync = force_sync;
         self

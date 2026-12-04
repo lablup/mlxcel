@@ -2963,6 +2963,25 @@ void paged_attention_merge_states(
     std::unique_ptr<MlxArray>& v_out,
     std::unique_ptr<MlxArray>& lse_out);
 
+// Single-query paged decode on CUDA (`mlxcel::turbo::paged_decode_split`):
+// `q` `[B, Hq, 1, D]`, pools `[blocks, page_size, Hkv, D]` in q's dtype or
+// FP8 E4M3 bytes, the v2 CSR page table; returns `[B, Hq, 1, D]` in q's
+// dtype. `paged_decode_split_eligible` says whether this build and geometry
+// take it.
+bool paged_decode_split_eligible(
+    const MlxArray& q,
+    const MlxArray& k_pool,
+    const MlxArray& v_pool);
+std::unique_ptr<MlxArray> paged_decode_split(
+    const MlxArray& q,
+    const MlxArray& k_pool,
+    const MlxArray& v_pool,
+    const MlxArray& indices,
+    const MlxArray& indptr,
+    const MlxArray& last_page_len,
+    const MlxArray& first_page_offset,
+    float scale);
+
 // Paged-attention port predicates, read from the kernels' own `KernelPorts`
 // tables through `has_kernel_port`, so a predicate cannot disagree with the
 // dispatch: all three kernels (v1 decode, v2 partial, merge); the merge kernel

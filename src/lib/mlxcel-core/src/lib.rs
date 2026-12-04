@@ -1940,6 +1940,29 @@ mod ffi {
             lse_out: &mut UniquePtr<MlxArray>,
         ) -> Result<()>;
 
+        /// Whether [`paged_decode_split`] takes this query and pool pair:
+        /// CUDA, head dim 256 or 512, whole GQA groups, a bf16, f16 or f32
+        /// query and a pool of the same dtype, a 16-bit pool under an f32
+        /// query, or FP8 E4M3 bytes.
+        fn paged_decode_split_eligible(q: &MlxArray, k_pool: &MlxArray, v_pool: &MlxArray) -> bool;
+
+        /// Single-query paged decode attention on CUDA, the paged
+        /// counterpart of the dense SDPA overlay's split/combine kernels.
+        /// Reads the v2 CSR page table and returns `[B, Hq, 1, D]` in `q`'s
+        /// dtype. `scale` carries an FP8 pool's K scale as for v2; its V
+        /// scale stays with the caller.
+        #[allow(clippy::too_many_arguments)]
+        fn paged_decode_split(
+            q: &MlxArray,
+            k_pool: &MlxArray,
+            v_pool: &MlxArray,
+            indices: &MlxArray,
+            indptr: &MlxArray,
+            last_page_len: &MlxArray,
+            first_page_offset: &MlxArray,
+            scale: f32,
+        ) -> Result<UniquePtr<MlxArray>>;
+
         /// True when the resolved GPU backend has ports of all three
         /// paged-attention kernels: the v1 decode kernel, the v2 partial kernel
         /// and the merge kernel. Answered from the kernels' own `KernelPorts`

@@ -213,6 +213,9 @@ fn main() {
         // unchanged. v1 above stays intact and remains the default path.
         .file("../mlxcelverse/kernels/paged_attention_v2.cpp")
         .file("../mlxcelverse/kernels/paged_attention_v2_merge.cpp")
+        // Single-query paged decode on CUDA: the dense SDPA overlay's
+        // split/combine kernels addressed through the page table.
+        .file("../mlxcelverse/kernels/paged_decode_split.cpp")
         // Softmax-free Gumbel-max categorical sampling kernel launcher (#900).
         // Replaces the `random::categorical` normalization pass plus the
         // `argpartition` sort on the no-filter sampling path with one
@@ -540,6 +543,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/paged_attention_v2.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/paged_attention_v2.cpp");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/paged_attention_v2_merge.cpp");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/paged_decode_split.h");
+    println!("cargo:rerun-if-changed=../mlxcelverse/kernels/paged_decode_split.cpp");
     // Gumbel-max categorical sampling kernel launcher (#900).
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/sampling.h");
     println!("cargo:rerun-if-changed=../mlxcelverse/kernels/sampling.cpp");

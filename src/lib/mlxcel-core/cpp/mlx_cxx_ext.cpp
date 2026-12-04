@@ -8,6 +8,7 @@
 #include "turbo_packed_attention.h"
 #include "paged_attention.h"        // fused paged-attention decode kernel (#123).
 #include "paged_attention_v2.h"     // paged decode v2 + merge kernels (#898).
+#include "paged_decode_split.h"     // CUDA single-query paged decode.
 #include "fused_norm.h"
 #include "gemma_norm.h"            // fused Gemma sandwich norms (CUDA).             // fused residual-add + RMSNorm kernel (#905).
 #include "fused_rope_append.h"      // fused q/k RoPE + KV-append layout (#905).
@@ -315,6 +316,33 @@ void paged_attention_merge_states(
         v_in.inner, lse_in.inner, o_indptr.inner);
     v_out = std::make_unique<MlxArray>(std::move(outs[0]));
     lse_out = std::make_unique<MlxArray>(std::move(outs[1]));
+}
+
+bool paged_decode_split_eligible(
+    const MlxArray& q,
+    const MlxArray& k_pool,
+    const MlxArray& v_pool) {
+    return mlxcel::turbo::paged_decode_split_eligible(q.inner, k_pool.inner, v_pool.inner);
+}
+
+std::unique_ptr<MlxArray> paged_decode_split(
+    const MlxArray& q,
+    const MlxArray& k_pool,
+    const MlxArray& v_pool,
+    const MlxArray& indices,
+    const MlxArray& indptr,
+    const MlxArray& last_page_len,
+    const MlxArray& first_page_offset,
+    float scale) {
+    return std::make_unique<MlxArray>(mlxcel::turbo::paged_decode_split(
+        q.inner,
+        k_pool.inner,
+        v_pool.inner,
+        indices.inner,
+        indptr.inner,
+        last_page_len.inner,
+        first_page_offset.inner,
+        scale));
 }
 
 bool paged_attention_kernels_available() {

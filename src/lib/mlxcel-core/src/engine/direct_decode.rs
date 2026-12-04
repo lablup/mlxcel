@@ -382,6 +382,7 @@ impl<M: LanguageModel> DirectEngine<M> {
             seq_ids: std::slice::from_ref(&id),
             input,
         };
+        let _scope = self.begin_step_inputs();
         self.engine_mut()
             .submit(&batch, params, &[&sampling.token_bias])
     }

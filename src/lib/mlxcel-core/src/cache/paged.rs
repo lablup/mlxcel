@@ -654,6 +654,24 @@ fn launch_v2(
 ) -> Result<UniquePtr<MlxArray>, String> {
     let q_dtype = ffi::array_dtype(q);
     let ctx = crate::paged_v2::V2Context::build(q, pool_k, pool_v, view, plan.geometry, scale)?;
+    // On CUDA a single-query step at head dim 256 or 512 takes the paged
+    // split/combine kernels, which return q's dtype directly; the v2
+    // partial kernel walked each page's keys one at a time on two warps and
+    // took 12 to 27 us a Gemma 4 31B layer on a B200 against about 9 us here
+    // (`MLXCEL_PAGED_DECODE_SPLIT=0` keeps v2).
+    if ffi::paged_decode_split_eligible(q, pool_k, pool_v) {
+        return ffi::paged_decode_split(
+            q,
+            pool_k,
+            pool_v,
+            &ctx.indices,
+            &ctx.indptr,
+            &ctx.last_page_len,
+            &ctx.first_page_offset,
+            scale,
+        )
+        .map_err(|e| format!("paged decode split: launch failed: {e}"));
+    }
     let out_f32 = ctx.launch(plan)?;
     Ok(if q_dtype == crate::dtype::FLOAT32 {
         out_f32
