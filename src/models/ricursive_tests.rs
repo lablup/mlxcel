@@ -460,6 +460,42 @@ fn full_prefill_matches_chunked_prefill_and_decode_across_the_window() {
     );
 }
 
+/// One wrapper reused across requests: after a long prompt that wraps the
+/// sliding rings and grows the full layer, `make_caches` (and
+/// `reset_runtime_state`) must clear the fallback state, so a following
+/// prompt shorter than the window gives the same logits as a fresh wrapper.
+#[test]
+fn make_caches_resets_state_for_a_short_follow_up_prompt() {
+    let _guard = mlx_test_guard();
+    let short = [8, 2, 6];
+    let fresh = tiny_wrapper();
+    let mut caches = fresh.make_caches();
+    let expected = values(&fresh.forward(&ids(&short), &mut caches, None));
+    let expected: Vec<Vec<f32>> = expected.chunks(VOCAB).map(<[f32]>::to_vec).collect();
+
+    let reused = tiny_wrapper();
+    let mut caches = reused.make_caches();
+    reused.forward(&ids(&PROMPT), &mut caches, None);
+    let mut caches = reused.make_caches();
+    let after_make = values(&reused.forward(&ids(&short), &mut caches, None));
+    assert_rows_close(
+        &after_make,
+        &expected,
+        0.0,
+        "short prompt after make_caches",
+    );
+
+    reused.forward(&ids(&PROMPT), &mut caches, None);
+    reused.reset_runtime_state();
+    let after_reset = values(&reused.forward(&ids(&short), &mut caches, None));
+    assert_rows_close(
+        &after_reset,
+        &expected,
+        0.0,
+        "short prompt after reset_runtime_state",
+    );
+}
+
 #[test]
 fn value_residual_lerp_matches_torch_lerp_below_and_above_half() {
     let _guard = mlx_test_guard();
