@@ -58,6 +58,8 @@
 
 #[path = "qwen4_exp_config.rs"]
 pub mod config;
+#[path = "qwen4_exp_fp8.rs"]
+pub mod fp8;
 #[path = "qwen4_exp_gated_delta.rs"]
 mod gated_delta;
 #[path = "qwen4_exp_hyper.rs"]
