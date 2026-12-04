@@ -737,3 +737,7 @@ impl Drafter for Qwen4ExpMtpDraftModel {
 #[cfg(test)]
 #[path = "qwen4_exp_mtp_drafter_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "qwen4_moe_mtp_checkpoint_tests.rs"]
+mod qwen4_moe_checkpoint_tests;
