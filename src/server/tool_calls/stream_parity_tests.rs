@@ -788,6 +788,38 @@ fn minimax_m3_block_leaves_no_namespace_residue_without_tools() {
 }
 
 #[test]
+fn minimax_m3_slashed_object_keys_parse_the_same_streamed() {
+    // Parameter names such as `aws:ResourceTag/team` keep their `/` on both
+    // paths, at every chunking, and the call's arguments carry the whole key.
+    const NS: &str = "]<]minimax[>[";
+    let el = |name: &str, body: &str| format!("{NS}<{name}>{body}{NS}</{name}>");
+    let keys = [
+        el("aws:ResourceTag/team", "a"),
+        el("aws:RequestTag/${TagKey}", "b"),
+        el("application/json", "c"),
+    ]
+    .concat();
+    let policy = el("policy", &el("Condition", &el("StringEquals", &keys)));
+    let raw = format!(
+        "Checking.{NS}<tool_call>{NS}<invoke name=\"validate_policy\">{policy}{NS}</invoke>{NS}</tool_call>"
+    );
+    let tools = [tool("validate_policy")];
+    let (content, _, calls) = assert_parity(&raw, Some(&tools));
+    assert_eq!(content, "Checking.");
+    let calls = calls.expect("one call");
+    assert_eq!(calls.len(), 1);
+    let arguments: serde_json::Value = serde_json::from_str(&calls[0].arguments).unwrap();
+    assert_eq!(
+        arguments,
+        serde_json::json!({"policy": {"Condition": {"StringEquals": {
+            "aws:ResourceTag/team": "a",
+            "aws:RequestTag/${TagKey}": "b",
+            "application/json": "c",
+        }}}})
+    );
+}
+
+#[test]
 fn kimi_vl_think_markers_route_to_reasoning() {
     // Item 6: Kimi-VL-Thinking writes `◁think▷...◁/think▷` before its answer.
     let raw = "◁think▷Count the shapes.◁/think▷There are 3.";
