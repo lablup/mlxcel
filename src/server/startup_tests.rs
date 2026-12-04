@@ -662,6 +662,59 @@ fn generation_config_sampling_defaults_fill_unset_server_knobs() {
     assert_eq!(defaults.temperature, 1.0);
     assert_eq!(defaults.top_p, 0.95);
     assert_eq!(defaults.top_k, 64);
+    // The file names no min_p, so it is off, as on SGLang and vLLM, rather
+    // than llama-server's 0.05.
+    assert_eq!(defaults.min_p, 0.0);
+}
+
+fn sampling_defaults_for(
+    generation_config: &str,
+    startup: ServerStartupConfig,
+) -> (f32, f32, i32, f32) {
+    let model_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        model_dir.path().join("generation_config.json"),
+        generation_config,
+    )
+    .unwrap();
+    let d = resolve_generation_sampling_defaults(&ServerStartupConfig {
+        model_path: model_dir.path().to_path_buf(),
+        ..startup
+    });
+    (d.temperature, d.top_p, d.top_k, d.min_p)
+}
+
+/// A checkpoint that names part of its sampler gets the rest switched off
+/// (SGLang `--sampling-defaults model`, vLLM `--generation-config auto`);
+/// one that names none keeps the llama-server defaults; a passed flag wins
+/// either way.
+#[test]
+fn model_sampler_fields_it_leaves_out_are_off_unless_a_flag_sets_them() {
+    let llama = ServerStartupConfig::default();
+    assert_eq!(
+        sampling_defaults_for(r#"{"temperature": 0.6}"#, llama.clone()),
+        (0.6, 1.0, 0, 0.0)
+    );
+    assert_eq!(
+        sampling_defaults_for(r#"{"top_k": 20, "min_p": 0.1}"#, llama.clone()),
+        (1.0, 1.0, 20, 0.1)
+    );
+    assert_eq!(
+        sampling_defaults_for(r#"{"eos_token_id": 2}"#, llama.clone()),
+        (0.8, 0.95, 40, 0.05)
+    );
+    let min_p_flag = ServerStartupConfig {
+        min_p: 0.02,
+        min_p_was_set: true,
+        ..ServerStartupConfig::default()
+    };
+    assert_eq!(
+        sampling_defaults_for(
+            r#"{"temperature": 1.0, "top_k": 64, "top_p": 0.95}"#,
+            min_p_flag
+        ),
+        (1.0, 0.95, 64, 0.02)
+    );
 }
 
 #[test]

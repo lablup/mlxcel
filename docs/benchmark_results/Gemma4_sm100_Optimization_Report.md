@@ -895,6 +895,21 @@ Eight keys cost one request 6%, so the kernel takes four. The summation order of
 
 Server, `serving_compare` 512x128 greedy: c=1 TPOT 7.56 and 7.55 ms (unchanged), c=8 435.5 and 435.1 output tok/s, TPOT 14.28 and 14.26 ms, against 303.8 tok/s and 21.06 ms at Step 41. The step itself only went from 10.28 to 9.83 ms; Step 41's c=8 run had a median TPOT of 16.65 ms under its 21.06 mean, so slow requests inflated it, and this run's median is 14.26. What removed them is not isolated.
 
+## Step 45: the same sampler on both servers
+
+`vllm bench serve` sends no sampling parameters unless told to, so every earlier server comparison let each engine pick its own default. SGLang 1.0.0 defaults to `--sampling-defaults model` and served Gemma 4 with the checkpoint's `generation_config.json` (temperature 1.0, top_k 64, top_p 0.95, min_p off). mlxcel read the same three values but filled the missing min_p with llama-server's 0.05. The SGLang column of the first table was therefore sampled, while most mlxcel rows since Step 30 were greedy (`--temperature 0`). Both engines were measured again with the client naming the sampler, 512x128, 16 prompts at c=1 and 32 at c=8:
+
+| Sampler (client) | Engine | TPOT c=1 | TTFT c=1 | output tok/s c=8 | TPOT c=8 |
+|---|---|---|---|---|---|
+| greedy (`--temperature 0`) | SGLang 1.0.0 | 6.86 ms | 66.6 ms | 911.4 | 7.52 ms |
+| greedy | mlxcel (Step 44) | 7.56 ms | 124.1 ms | 433.3 | 14.32 ms |
+| model (`--temperature 1.0 --top-k 64 --top-p 0.95 --min-p 0`) | SGLang 1.0.0 | 6.90 ms | 68.7 ms | 883.7 | 7.58 ms |
+| model | mlxcel (Step 44) | 9.90 ms | 125.2 ms | 311.9 | 21.46 ms |
+
+SGLang pays 0.04 ms a token for sampling; mlxcel pays 2.3 ms at c=1 and 7 ms at c=8, because a sampled step takes no decode graph (the samplers draw a fresh key from MLX's key sequence every step, a new buffer each time, so the step signature never repeats) and top-k with top-p at Gemma's 262144-entry vocabulary runs the argpartition chain.
+
+The server default now follows SGLang and vLLM: when `generation_config.json` names any of temperature, top_p, top_k or min_p, the ones it leaves out are off (top_p 1.0, top_k 0, min_p 0.0, temperature 1.0) instead of llama-server's values, and a passed flag (`--min-p` included, now tracked like the others) still wins. A checkpoint naming none of them keeps llama-server's defaults. For Gemma 4 the only change is min_p 0.05 to 0, so a request that names no sampler now samples exactly what SGLang samples. Test `model_sampler_fields_it_leaves_out_are_off_unless_a_flag_sets_them`; `--min-p` is recorded `by_design` in the b10621 manifest.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:

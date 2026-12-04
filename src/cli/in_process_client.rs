@@ -191,6 +191,7 @@ impl CliServerSettings {
             top_p: self.top_p.unwrap_or(1.0),
             top_p_was_set: self.top_p.is_some(),
             min_p: self.min_p,
+            min_p_was_set: true,
             typical_p: self.typical_p,
             top_n_sigma: self.top_n_sigma,
             seed: self.seed,

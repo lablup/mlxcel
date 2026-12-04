@@ -2692,7 +2692,11 @@ fn nvfp4_device_transcode_matches_the_host_transcode_byte_for_byte() {
         for gone in ["weight_scale", "weight_scale_2", "biases"] {
             assert!(!weights.contains_key(&format!("layer.{gone}")), "{gone}");
         }
-        assert_eq!(weights.contains_key("layer.input_scale"), w4a4, "input_scale");
+        assert_eq!(
+            weights.contains_key("layer.input_scale"),
+            w4a4,
+            "input_scale"
+        );
     }
 
     // The negative NaN code stays as stored on the device route; the host

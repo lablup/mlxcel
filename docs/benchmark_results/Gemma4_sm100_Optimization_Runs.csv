@@ -452,3 +452,7 @@ s44-03,2026-12-04,44-split-4keys,model,bench decode U=2 / U=4 / U=8,test-fast,on
 s44-04,2026-12-04,44-split-4keys,trace,W16 architecture.md vs dense ring,test-fast,on,256 positions,decided disagreements,0,of 168,Step 37 kernel 1 of 168
 s44-05,2026-12-04,44-split-4keys,trace,W4A4 README.md before vs after,test-fast,on,256 positions,decided disagreements,19,of 161,FP4 activation quantization amplifies
 s44-06,2026-12-04,44-split-4keys,server,W4A4 c=8 greedy,test-fast,on,512x128 serving_compare,output tok/s,435.5,tok/s,TPOT 14.28; repeat 435.1 / 14.26; c=1 7.56 / 7.55 ms
+s45-01,2026-12-05,45-same-sampler,server,SGLang greedy c=1 / c=8,release,n/a,512x128 serving_compare --temperature 0,TPOT c=1,6.86,ms,c=8 911.4 tok/s TPOT 7.52; TTFT 66.6
+s45-02,2026-12-05,45-same-sampler,server,mlxcel greedy c=1 / c=8,test-fast,on,512x128 serving_compare --temperature 0,TPOT c=1,7.56,ms,c=8 433.3 tok/s TPOT 14.32; TTFT 124.1
+s45-03,2026-12-05,45-same-sampler,server,SGLang model sampler c=1 / c=8,release,n/a,512x128 T1.0 k64 p0.95 minp0,TPOT c=1,6.90,ms,c=8 883.7 tok/s TPOT 7.58; TTFT 68.7
+s45-04,2026-12-05,45-same-sampler,server,mlxcel model sampler c=1 / c=8,test-fast,on,512x128 T1.0 k64 p0.95 minp0,TPOT c=1,9.90,ms,c=8 311.9 tok/s TPOT 21.46; no decode graph when sampling

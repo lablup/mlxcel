@@ -249,6 +249,7 @@ pub fn apply_section_to_startup(
         && !cli.min_p
     {
         startup.min_p = min_p;
+        startup.min_p_was_set = true;
     }
     if let Some(seed) = section.seed
         && !cli.seed

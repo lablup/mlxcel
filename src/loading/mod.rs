@@ -286,6 +286,8 @@ pub struct GenerationConfigDefaults {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub top_k: Option<i32>,
+    /// `min_p`, which Transformers' `generate` also reads from this file.
+    pub min_p: Option<f32>,
     /// Transformers' `presence_penalty`, which `generate` applies on every
     /// step (Raon-1 sets 1.5). Read for the server default only; `mlxcel
     /// generate` keeps 0.0 (issue #3457). A negative value is ignored.
@@ -298,6 +300,7 @@ fn parse_generation_config_defaults(config: &serde_json::Value) -> GenerationCon
         temperature: parse_finite_f32_field(config, "temperature"),
         top_p: parse_finite_f32_field(config, "top_p"),
         top_k: parse_i32_field(config, "top_k"),
+        min_p: parse_finite_f32_field(config, "min_p"),
         presence_penalty: parse_presence_penalty(config),
         ..Default::default()
     }

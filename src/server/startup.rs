@@ -341,6 +341,10 @@ pub struct ServerStartupConfig {
     pub top_p: f32,
     pub top_p_was_set: bool,
     pub min_p: f32,
+    /// `--min-p` was passed (or a router preset set it); otherwise
+    /// `generation_config.json` decides, see
+    /// `resolve_generation_sampling_defaults`.
+    pub min_p_was_set: bool,
     pub typical_p: f32,
     pub top_n_sigma: f32,
     pub xtc_probability: f32,
@@ -831,6 +835,7 @@ impl Default for ServerStartupConfig {
             top_p: 0.95,
             top_p_was_set: false,
             min_p: 0.05,
+            min_p_was_set: false,
             typical_p: 1.0,
             top_n_sigma: -1.0,
             xtc_probability: 0.0,
@@ -2021,7 +2026,7 @@ pub(super) fn build_server_config(
         default_temperature: sampling_defaults.temperature,
         default_top_p: sampling_defaults.top_p,
         default_top_k: sampling_defaults.top_k,
-        default_min_p: startup.min_p,
+        default_min_p: sampling_defaults.min_p,
         default_typical_p: sanitize_typical_p_default(startup.typical_p),
         default_top_n_sigma: sanitize_top_n_sigma_default(startup.top_n_sigma),
         default_xtc_probability: startup.xtc_probability,
@@ -2191,31 +2196,62 @@ pub(super) struct ResolvedGenerationSamplingDefaults {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: i32,
+    pub min_p: f32,
     pub presence_penalty: f32,
     pub repeat_penalty: f32,
     pub repeat_last_n: usize,
     pub max_new_tokens: Option<usize>,
 }
 
+/// The server's default sampler when a request names none of its own.
+///
+/// A flag that was passed always wins. Otherwise a checkpoint whose
+/// `generation_config.json` names any of `temperature`, `top_p`, `top_k` or
+/// `min_p` decides all four, the way SGLang's default
+/// (`--sampling-defaults model`) and vLLM's (`--generation-config auto`) do:
+/// a field it names is used, a field it leaves out is off (`top_p` 1.0,
+/// `top_k` 0, `min_p` 0.0, `temperature` 1.0), rather than llama-server's
+/// 0.95 / 40 / 0.05 / 0.8 filling the gaps. Gemma 4 names temperature, top_k
+/// and top_p, so its requests sample with min-p off, as they do on SGLang
+/// and vLLM. A checkpoint without those fields keeps the llama-server
+/// defaults.
 pub(super) fn resolve_generation_sampling_defaults(
     startup: &ServerStartupConfig,
 ) -> ResolvedGenerationSamplingDefaults {
     let config_defaults = crate::read_generation_config_defaults(&startup.model_path);
+    let model_sampler = config_defaults.temperature.is_some()
+        || config_defaults.top_p.is_some()
+        || config_defaults.top_k.is_some()
+        || config_defaults.min_p.is_some();
+    let from_model = |value: Option<f32>, off: f32, flag: f32| {
+        if model_sampler {
+            value.unwrap_or(off)
+        } else {
+            flag
+        }
+    };
     ResolvedGenerationSamplingDefaults {
         temperature: if startup.temperature_was_set {
             startup.temperature
         } else {
-            config_defaults.temperature.unwrap_or(startup.temperature)
+            from_model(config_defaults.temperature, 1.0, startup.temperature)
         },
         top_p: if startup.top_p_was_set {
             startup.top_p
         } else {
-            config_defaults.top_p.unwrap_or(startup.top_p)
+            from_model(config_defaults.top_p, 1.0, startup.top_p)
         },
         top_k: if startup.top_k_was_set {
             startup.top_k
+        } else if model_sampler {
+            config_defaults.top_k.unwrap_or(0)
         } else {
-            config_defaults.top_k.unwrap_or(startup.top_k)
+            startup.top_k
+        },
+        min_p: if startup.min_p_was_set {
+            startup.min_p
+        } else {
+            from_model(config_defaults.min_p, 0.0, startup.min_p)
         },
         repeat_penalty: if startup.repeat_penalty_was_set {
             startup.repeat_penalty

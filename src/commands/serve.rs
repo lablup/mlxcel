@@ -923,6 +923,7 @@ fn build_startup_input(mut args: crate::ServeArgs) -> anyhow::Result<ServerStart
         top_p: args.top_p,
         top_p_was_set: long_cli_flag_was_set("top-p"),
         min_p: args.min_p,
+        min_p_was_set: long_cli_flag_was_set("min-p"),
         typical_p: args.typical_p,
         top_n_sigma: args.top_n_sigma,
         xtc_probability: args.xtc_probability,

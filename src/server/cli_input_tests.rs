@@ -125,6 +125,7 @@ fn sample_input() -> ServerStartupInput {
         top_k_was_set: false,
         top_p: 0.9,
         top_p_was_set: false,
+        min_p_was_set: false,
         min_p: 0.1,
         typical_p: 1.0,
         top_n_sigma: -1.0,
