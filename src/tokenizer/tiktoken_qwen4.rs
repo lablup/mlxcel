@@ -121,6 +121,91 @@ pub(super) fn nonspecial_control_ids(model_path: &Path) -> HashSet<u32> {
         .collect()
 }
 
+/// What a rank file held, as [`validate_rank_file`] checks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RankFileShape {
+    /// Non-empty lines.
+    pub(super) entries: usize,
+    /// Distinct token byte strings.
+    pub(super) distinct_bytes: usize,
+    /// Distinct ranks.
+    pub(super) distinct_ranks: usize,
+    /// The largest rank, `None` for an empty file.
+    pub(super) max_rank: Option<u32>,
+}
+
+/// Refuse a Qwen4 rank file whose ranks are not exactly `0..n` with unique
+/// byte strings, or whose `n` does not leave room for the 276-slot control
+/// block in the `vocab_size` `config.json` declares.
+///
+/// The control block is numbered from the rank count, so a truncated file,
+/// a duplicated line or a gap would move every control id while the load
+/// still succeeded; the model would then read `<|im_end|>` as some other
+/// token. The declared size is the top-level `vocab_size`, else
+/// `text_config.vocab_size` (where the multimodal Qwen4 checkpoints nest
+/// it); without either only the contiguity check applies.
+pub(super) fn validate_rank_file(
+    tiktoken_path: &Path,
+    model_path: &Path,
+    shape: RankFileShape,
+) -> anyhow::Result<()> {
+    let RankFileShape {
+        entries,
+        distinct_bytes,
+        distinct_ranks,
+        max_rank,
+    } = shape;
+    let file = tiktoken_path.display();
+    if entries == 0 {
+        anyhow::bail!("Qwen4 tiktoken vocabulary {file} has no ranks");
+    }
+    if distinct_bytes != entries {
+        anyhow::bail!(
+            "Qwen4 tiktoken vocabulary {file} lists {entries} ranks but only {distinct_bytes} \
+             distinct tokens: a token appears more than once"
+        );
+    }
+    if distinct_ranks != entries {
+        anyhow::bail!(
+            "Qwen4 tiktoken vocabulary {file} lists {entries} tokens but only {distinct_ranks} \
+             distinct ranks: a rank appears more than once"
+        );
+    }
+    if max_rank.map(|rank| rank as usize + 1) != Some(entries) {
+        anyhow::bail!(
+            "Qwen4 tiktoken vocabulary {file} ranks are not contiguous from 0: {entries} ranks \
+             with a largest rank of {}",
+            max_rank.unwrap_or_default()
+        );
+    }
+    if let Some(declared) = declared_vocab_size(model_path) {
+        let expected = entries as u64 + u64::from(QWEN4_RESERVED_CONTROL_TOKENS);
+        if declared != expected {
+            anyhow::bail!(
+                "Qwen4 tiktoken vocabulary {file} has {entries} ranks, so with the \
+                 {QWEN4_RESERVED_CONTROL_TOKENS}-slot control block the vocabulary is {expected} \
+                 ids, but config.json declares vocab_size {declared}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `vocab_size` from `config.json`: top level, else `text_config`.
+fn declared_vocab_size(model_path: &Path) -> Option<u64> {
+    let content = std::fs::read_to_string(model_path.join("config.json")).ok()?;
+    let config: serde_json::Value = serde_json::from_str(&content).ok()?;
+    config
+        .get("vocab_size")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| {
+            config
+                .get("text_config")?
+                .get("vocab_size")
+                .and_then(serde_json::Value::as_u64)
+        })
+}
+
 fn read_tokenizer_config(model_path: &Path) -> Option<serde_json::Value> {
     let content = std::fs::read_to_string(model_path.join("tokenizer_config.json")).ok()?;
     serde_json::from_str(&content).ok()
@@ -129,3 +214,7 @@ fn read_tokenizer_config(model_path: &Path) -> Option<serde_json::Value> {
 #[cfg(test)]
 #[path = "tiktoken_qwen4_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tiktoken_qwen4_rank_tests.rs"]
+mod rank_tests;

@@ -215,12 +215,15 @@ impl TiktokenTokenizer {
 
         let mut encoder = HashMap::new();
         let mut decoder = HashMap::new();
+        let mut entries = 0usize;
+        let mut max_rank: Option<u32> = None;
 
         for line in content.lines() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
+            entries += 1;
             let mut parts = line.split_whitespace();
             let token_b64 = parts
                 .next()
@@ -231,9 +234,26 @@ impl TiktokenTokenizer {
 
             let token_bytes = base64::engine::general_purpose::STANDARD.decode(token_b64)?;
             let rank: u32 = rank_str.parse()?;
+            max_rank = max_rank.max(Some(rank));
 
             decoder.insert(rank, token_bytes.clone());
             encoder.insert(token_bytes, rank);
+        }
+
+        // The control block starts at `encoder.len()`, so for Qwen4 a gap or
+        // a duplicate in the rank file would silently shift all 276 control
+        // ids. HunYuan and Kimi K3 keep their historical, unchecked load.
+        if family == TiktokenFamily::Qwen4 {
+            qwen4::validate_rank_file(
+                tiktoken_path,
+                model_path,
+                qwen4::RankFileShape {
+                    entries,
+                    distinct_bytes: encoder.len(),
+                    distinct_ranks: decoder.len(),
+                    max_rank,
+                },
+            )?;
         }
 
         let special_start_id = encoder.len() as u32;
