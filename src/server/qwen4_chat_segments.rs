@@ -68,7 +68,9 @@
 //!
 //! Not reproduced: the reference also draws segment boundaries inside the
 //! template's own scaffolding (around each tool schema line, and around a
-//! historical tool call's body). Those stay tokenized as rendered. Tool
+//! historical tool call's body). Here a tool call's string argument values
+//! are marked as data and any other control spelling in a tool call is
+//! refused, so only the boundaries differ from the reference. Tool
 //! schemas (`tools`) that spell a control token are not protected either:
 //! they come from the operator or the client's developer, not from message
 //! text, and are tokenized as rendered.
