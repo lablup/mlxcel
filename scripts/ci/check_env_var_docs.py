@@ -325,6 +325,12 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "tests in imagegen/flux2/parity_tests.rs", (
         "MLXCEL_TEST_FLUX2_DIR",
     )),
+    ("test-only: package and upstream-oracle directories of the FLUX.3 "
+     "real-checkpoint parity tests in imagegen/flux3/parity_tests.rs, "
+     "documented in docs/image-generation.md", (
+        "MLXCEL_TEST_FLUX3_DIR",
+        "MLXCEL_FLUX3_ORACLE_DIR",
+    )),
     ("test-only: checkpoint directory and upstream step-0 tensor file of the "
      "Bonsai real-checkpoint parity tests in imagegen/bonsai/parity_tests.rs", (
         "MLXCEL_TEST_BONSAI_DIR",
@@ -338,6 +344,14 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "MLXCEL_TEST_EMBED_LORA_PATHS",
         "MLXCEL_TEST_EMBED_LORA_PROMPT",
         "MLXCEL_TEST_EMBED_LORA_TOLERANCE",
+    )),
+    ("test-only: checkpoint directory, mlx-whisper reference files and "
+     "openai/whisper tokenizer.json of the Whisper real-checkpoint parity "
+     "tests in models/whisper/real_tests.rs", (
+        "MLXCEL_TEST_WHISPER_DIR",
+        "MLXCEL_TEST_WHISPER_HF_TOKENIZER",
+        "MLXCEL_TEST_WHISPER_REFERENCE",
+        "MLXCEL_TEST_WHISPER_TOKENIZER_REFERENCE",
     )),
     ("test-only: input of the Qwen3-VL vision stage-dump test in "
      "qwen3_vl_stage_dump_tests.rs", (

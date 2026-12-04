@@ -252,6 +252,41 @@ pub(crate) fn tiny_gemma_model() -> crate::models::gemma::GemmaModel {
     crate::models::gemma::GemmaModel::from_weights(&w.weights, &args).expect("tiny Gemma builds")
 }
 
+pub(crate) fn tiny_glm_model() -> crate::models::glm::GlmModel {
+    // No `partial_rotary_factor`: GLM reads that as 0.5, so half of each head
+    // rotates. Q/K/V biases and a tied head, as in GLM-Edge-1.5B.
+    let args = config(json!({
+        "model_type": "glm",
+        "hidden_size": HIDDEN,
+        "num_hidden_layers": 1,
+        "intermediate_size": INTERMEDIATE,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": HEAD_DIM,
+        "rms_norm_eps": 1e-5,
+        "vocab_size": VOCAB,
+        "rope_theta": 10000.0,
+        "tie_word_embeddings": true
+    }));
+    let mut w = SyntheticWeights::new();
+    w.embedding("model.embed_tokens.weight");
+    w.norm("model.norm.weight", HIDDEN);
+    let p = "model.layers.0";
+    w.separate_attention(&format!("{p}.self_attn"));
+    w.bias(format!("{p}.self_attn.q_proj.bias"), Q_OUT);
+    w.bias(format!("{p}.self_attn.k_proj.bias"), KV_OUT);
+    w.bias(format!("{p}.self_attn.v_proj.bias"), KV_OUT);
+    w.linear(
+        format!("{p}.mlp.gate_up_proj.weight"),
+        2 * INTERMEDIATE,
+        HIDDEN,
+    );
+    w.linear(format!("{p}.mlp.down_proj.weight"), HIDDEN, INTERMEDIATE);
+    w.norm(format!("{p}.input_layernorm.weight"), HIDDEN);
+    w.norm(format!("{p}.post_attention_layernorm.weight"), HIDDEN);
+    crate::models::glm::GlmModel::from_weights(&w.weights, &args).expect("tiny GLM builds")
+}
+
 pub(crate) fn tiny_glm4_model() -> crate::models::glm4::Glm4Model {
     let args = config(json!({
         "model_type": "glm4",
@@ -543,6 +578,7 @@ dense_contract!(cohere_native_batched_decode_contract, tiny_cohere_model);
 dense_contract!(ernie45_native_batched_decode_contract, tiny_ernie45_model);
 dense_contract!(exaone_native_batched_decode_contract, tiny_exaone_model);
 dense_contract!(gemma_native_batched_decode_contract, tiny_gemma_model);
+dense_contract!(glm_native_batched_decode_contract, tiny_glm_model);
 dense_contract!(glm4_native_batched_decode_contract, tiny_glm4_model);
 dense_contract!(granite_native_batched_decode_contract, tiny_granite_model);
 dense_contract!(

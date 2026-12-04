@@ -62,19 +62,59 @@ use super::{ModelArgs, ScoringFunc, get_weight_copy};
 
 /// `silu(min(gate, limit)) * clip(up, -limit, limit)` (`_limited_swiglu`).
 /// A non-positive limit disables clamping, as in the reference.
+///
+/// Used by: DeepSeekV4 (`LimitedSwitchGlu` and `LimitedMlp` here) and
+/// DeepSeekV4.1 (`deepseek_v41_moe.rs`). Ricursive takes the same clamp
+/// through [`limited_swiglu_f32_silu`].
 pub(crate) fn limited_swiglu(gate: &MlxArray, up: &MlxArray, limit: f32) -> UniquePtr<MlxArray> {
-    if limit > 0.0 {
-        let dtype = mlxcel_core::array_dtype(gate);
-        let limit_arr = mlxcel_core::full_f32(&[1], limit, dtype);
-        let neg_limit = mlxcel_core::full_f32(&[1], -limit, dtype);
-        let gate = mlxcel_core::minimum(gate, &limit_arr);
-        let up = mlxcel_core::clip(up, &neg_limit, &limit_arr);
+    if let Some((gate, up)) = clamp_swiglu_inputs(gate, up, limit) {
         let gate = mlxcel_core::utils::silu(&gate);
         mlxcel_core::multiply(&gate, &up)
     } else {
         let gate = mlxcel_core::utils::silu(gate);
         mlxcel_core::multiply(&gate, up)
     }
+}
+
+/// [`limited_swiglu`] with the SiLU computed in FP32 and rounded once to the
+/// gate's dtype before the multiplication by `up` (Ricursive's
+/// `_clipped_swiglu`). The clamp and its non-positive-limit opt-out are the
+/// same.
+///
+/// Used by: Ricursive.
+pub(crate) fn limited_swiglu_f32_silu(
+    gate: &MlxArray,
+    up: &MlxArray,
+    limit: f32,
+) -> UniquePtr<MlxArray> {
+    let silu_rounded = |gate: &MlxArray| {
+        let silu =
+            mlxcel_core::utils::silu(&mlxcel_core::astype(gate, mlxcel_core::dtype::FLOAT32));
+        mlxcel_core::astype(&silu, mlxcel_core::array_dtype(gate))
+    };
+    if let Some((gate, up)) = clamp_swiglu_inputs(gate, up, limit) {
+        mlxcel_core::multiply(&silu_rounded(&gate), &up)
+    } else {
+        mlxcel_core::multiply(&silu_rounded(gate), up)
+    }
+}
+
+/// `(min(gate, limit), clip(up, -limit, limit))` in the gate's dtype, or
+/// `None` for a non-positive limit (no clamp).
+fn clamp_swiglu_inputs(
+    gate: &MlxArray,
+    up: &MlxArray,
+    limit: f32,
+) -> Option<(UniquePtr<MlxArray>, UniquePtr<MlxArray>)> {
+    (limit > 0.0).then(|| {
+        let dtype = mlxcel_core::array_dtype(gate);
+        let limit_arr = mlxcel_core::full_f32(&[1], limit, dtype);
+        let neg_limit = mlxcel_core::full_f32(&[1], -limit, dtype);
+        (
+            mlxcel_core::minimum(gate, &limit_arr),
+            mlxcel_core::clip(up, &neg_limit, &limit_arr),
+        )
+    })
 }
 
 /// Apply the configured scoring function to f32 logits.

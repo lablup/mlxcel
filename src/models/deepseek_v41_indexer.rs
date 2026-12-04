@@ -108,7 +108,7 @@ pub(crate) fn select_candidate_blocks(
 ) -> UniquePtr<MlxArray> {
     let shape = mlxcel_core::array_shape(scores);
     let (b, l, n) = (shape[0], shape[1], shape[2]);
-    let pad = (-n % block_size) % block_size;
+    let pad = (-n).rem_euclid(block_size);
     let padded = if pad > 0 {
         mlxcel_core::pad(scores, &[0, 0, 0, 0, 0, pad], f32::NEG_INFINITY)
     } else {

@@ -49,6 +49,7 @@ mlxcel predict \
 | MoGe3 | `predict`; `moge3` | `geometry` | `result.safetensors`, `meta.json`, `depth.png`, `normal.png`, `mask.png` |
 | SAM 3.1 | `predict`; `sam3.1_video`, `sam3.1` | `detect`, `segment`, `track` | `result.safetensors`, `meta.json`, `instances.json`; image masks such as `masks/000.png`; video masks such as `masks/f000012_o003.png`; `detect` writes no mask PNG |
 | SAM 3D Objects | `predict`; `sam3d_objects` | `mesh` | Always `result.safetensors`, `meta.json`; selected format writes `mesh.obj` or `gaussian.ply`, optionally `gaussian_4.ply` |
+| IDOL | `predict`; `idol` (detected from the `config.json` layout, which has no `model_type`) | `gaussian` | `gaussian.ply` (standard 3DGS fields, y-up), `input.png` (the prepared image), `camera.json`, `result.safetensors` (`latent`, `camera`), `meta.json` |
 | SAM 3D Body | `predict`; `sam3d_body` | `body_mesh` | `mesh.obj`, `result.safetensors`, `meta.json`, empty `instances.json`; the tensor file contains `vertices`, `keypoints_3d`, `joint_coords`, `camera`; no `keypoints.json` |
 | RF-DETR Base / Seg Small | `detect`; `rf-detr` (`rfdetr` alias) | Detection; segmentation checkpoints optionally add masks | JSON on stdout; with a segmentation checkpoint and `--masks-dir DIR`, source-resolution 8-bit `DIR/mask-000.png`, `DIR/mask-001.png`, ... in printed detection order; detection-only runs write no mask files |
 
@@ -263,6 +264,21 @@ The default uses seed 42, 25 structure steps, 25 latent steps, automatic bundled
 `mesh.obj` contains RGB vertex colors and 1-based triangular faces. `gaussian.ply` and optional `gaussian_4.ply` contain binary little-endian Gaussian records with logarithmic scales and logit opacities. Geometry remains in object-local coordinates. `result.safetensors` records `pose.rotation` (WXYZ), `pose.rotation_matrix`, `pose.translation`, `pose.scale`, integer `coords`, `latents`, and boolean `pointmap_conditioned`; `meta.json` records the seed and actual step counts. Apply the returned pose separately when placing the geometry in a scene.
 
 Masks must span at least two rows and two columns. Preprocessing checks source conversion, crop padding, square views, interpolation intermediates, and point-map normalization against a conservative 1 GiB live-buffer guard before large allocations. Extreme aspect ratios can exceed this guard even when their source pixel count is within the input limit; rejected inputs are not resized or truncated implicitly. Other prediction families reject `--mask` and `--pointmap`. The released main checkpoint stays BF16 and its bundled depth model stays F32. Shared DINO trunks are reused only after exact parameter comparison. Video, batch JSONL, streaming, scene placement, and serving are not supported for this family.
+
+## IDOL Gaussian splats
+
+Turn one object photo into a standard 3D Gaussian Splatting file:
+
+```bash
+mlxcel predict -m models/idol --image toy-castle.webp --task gaussian -o out/ \
+  --opts '{"mode": "synthetic", "dinov3": "models/dinov3-vith16plus", "flux2_vae": "models/flux2-dev"}'
+```
+
+`speridlabs/idol` (Apache-2.0) has no `model_type`; a `config.json` with a `LatentSeqMMFlowModel` denoiser, `decoder_gs` and `image_encoders` is recognized as `idol`. The image encoders are separate gated repositories: accept the DINOv3 license for `facebook/dinov3-vith16plus-pretrain-lvd1689m` and the FLUX.2-dev license for `black-forest-labs/FLUX.2-dev` on Hugging Face, then download them (only `vae/` is needed from FLUX.2-dev). Pass their local directories as `dinov3` and `flux2_vae` (a FLUX.2-dev directory or its `vae/` folder). Without the options the repository ids in `image_encoders` are looked up in `./models`, the Hugging Face cache and the mlxcel store without downloading; a miss is an error that names the gated repository.
+
+Preprocessing follows upstream: the short side is resized to 1024 with Lanczos, an image without a real alpha channel gets one from BiRefNet, the alpha is eroded by a 3x3 minimum, and a square of `crop_margin` times the object's bounding box (1.2 for `mode: synthetic`, the default, and 1.7 for `mode: real`) is resized to 1024 and composited on black. `background_removal: false` requires an RGBA input with a real alpha. Other `--opts`: `num_gaussians` (a multiple of 32 in 32,768..1,048,576, default 262,144), `steps` (default 50), `guidance` (default 3.0), `rescale_t` (default 3.0), `seed` (default 42), `batch_cfg`, `crop_margin` and `dinov3_dtype` (`bf16`, the default, `fp32` or `fp16`).
+
+`gaussian.ply` holds the 17 standard binary little-endian 3DGS fields, rotated from IDOL's z-up object frame to y-up, with logit opacities and log scales. `input.png` is the prepared image the encoders saw, `camera.json` the predicted yaw and pitch (radians), radius and vertical field of view (degrees; an orthographic camera reports radius 1000), `result.safetensors` the sampled `latent [1, 8192, 16]` and `camera [1, 1, 5]`, and `meta.json` the seed, steps, guidance, `rescale_t`, `num_gaussians`, mode, crop margin and whether the background was removed. The MLX random stream is seeded after the encoders load, as upstream seeds it. Video, mesh extraction, text conditioning and serving are not supported for this family.
 
 ## SAM 3D Body human mesh
 

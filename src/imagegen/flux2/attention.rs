@@ -20,7 +20,7 @@
 //! Heads are `[B, H, S, D]`. q/k RMS norms and RoPE run in f32 and cast back;
 //! the RoPE tables are `[S, D/2]` and rotate adjacent pairs.
 //!
-//! Used by: Flux2, Bonsai.
+//! Used by: Flux2, Bonsai, and Flux3 ([`apply_rope`] only).
 
 use anyhow::{Context, Result};
 use mlxcel_core::weights::WeightMap;
@@ -86,6 +86,9 @@ fn cat_seq(parts: &[&MlxArray]) -> UniquePtr<MlxArray> {
 
 /// `AttentionUtils.apply_rope_bshd`: rotate adjacent pairs of `x` in f32 by
 /// `cos`/`sin` (`[S, D/2]`) and cast back to `x`'s dtype.
+///
+/// Used by: Flux2, Bonsai, Flux3 (on f32 QK-normed heads, so the cast back
+/// is to f32 and the FLUX.3 block rounds once afterwards).
 pub fn apply_rope(x: &MlxArray, cos: &MlxArray, sin: &MlxArray) -> UniquePtr<MlxArray> {
     let out_dtype = mlxcel_core::array_dtype(x);
     let shape = mlxcel_core::array_shape(x);

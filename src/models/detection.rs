@@ -519,6 +519,7 @@ const ENCODER_ONLY_MODEL_TYPES: &[&str] = &[
     "embedding_gemma2",
     "embedding_gemma2_text",
     "mistral_contrastive",
+    "modernvbertr2_granite_naflex_qformer",
 ];
 
 pub(crate) fn is_encoder_only_model_type(model_type: &str) -> bool {
@@ -645,6 +646,7 @@ pub(crate) fn embedding_variant_for_model_type(model_type: &str) -> Option<Model
         "embedding_gemma2" | "embedding_gemma2_text" => ModelType::EmbeddingGemma2,
         "qwen3" => ModelType::Qwen3Embedding,
         "mistral_contrastive" => ModelType::MistralContrastive,
+        "modernvbertr2_granite_naflex_qformer" => ModelType::GraniteEmbeddingVision,
         "qwen3_vl" => ModelType::Qwen3VLEmbedding,
         "lfm2" => ModelType::Lfm2Embedding,
         "ministral3" => ModelType::Ministral3Embedding,
@@ -823,20 +825,22 @@ const BAILING_HYBRID_V2_5_ARCHITECTURE: &str = "BailingMoeV2_5ForCausalLM";
 
 /// `architectures[0]` of the Ling-3.0 / Ling-3.1-flash stack that shares the
 /// `bailing_hybrid` `model_type` but is a different architecture (#2385).
-const BAILING_HYBRID_V3_ARCHITECTURE: &str = "BailingMoeV3ForCausalLM";
+const BAILING_HYBRID_V3_ARCHITECTURE: &str =
+    crate::models::bailing_moe_v3::BAILING_MOE_V3_ARCHITECTURE;
 
 /// Classify a `bailing_hybrid` config by its `architectures[0]`.
 ///
 /// `BailingMoeV2_5ForCausalLM` (and an absent or empty list) is the GLA plus
-/// MLA stack this crate implements. `BailingMoeV3ForCausalLM` is Ling-3.0 /
-/// Ling-3.1-flash: KDA plus head-gated MLA with no GLA, tracked in #2385.
-/// Loading it here would run the wrong recurrence and wrong attention on
-/// weights that still decode fluent text, so it is refused by name rather than
-/// silently routed onto the V2.5 path.
+/// MLA stack of Ling-2.6-flash. `BailingMoeV3ForCausalLM` is Ling-3.0 /
+/// Ling-3.1-flash: KDA plus head-gated MLA with no GLA (#2385), a different
+/// decoder that the same `model_type` string cannot tell apart. Loading either
+/// on the other's decoder would run the wrong attention and recurrence on
+/// weights that still decode fluent text, which is why the dispatch reads
+/// `architectures`, as mlx-lm's `MODEL_ARCHITECTURE_REMAPPING` does.
 ///
-/// Any other architecture string under this `model_type` is likewise refused:
-/// there is no third spelling of this stack, and guessing would repeat the
-/// silent-wrong-model failure the named V3 error exists to prevent.
+/// Any other architecture string under this `model_type` is refused: there is
+/// no third spelling of these stacks, and guessing would repeat the
+/// silent-wrong-model failure the architecture dispatch exists to prevent.
 pub(crate) fn bailing_hybrid_model_type(v: &Value) -> Result<ModelType> {
     let architecture = v
         .get("architectures")
@@ -847,19 +851,12 @@ pub(crate) fn bailing_hybrid_model_type(v: &Value) -> Result<ModelType> {
         Some(BAILING_HYBRID_V2_5_ARCHITECTURE) => Ok(ModelType::BailingHybrid),
         // mlx-lm's own V2.5 reference exposes no `architectures` entry at all.
         None => Ok(ModelType::BailingHybrid),
-        Some(BAILING_HYBRID_V3_ARCHITECTURE) => Err(anyhow::anyhow!(
-            "this checkpoint declares architectures[0] = BailingMoeV3ForCausalLM under \
-             model_type \"bailing_hybrid\". Ling-3.0 (bailing_moe_v3) is not supported yet: it is \
-             a KDA plus head-gated MLA stack with no GLA, tracked in #2385, and loading it on the \
-             Ling-2.6-flash decoder would run the wrong attention and recurrence on weights that \
-             still decode plausible text. Use a Ling-2.6-flash checkpoint \
-             (BailingMoeV2_5ForCausalLM) until #2385 lands."
-        )),
+        Some(BAILING_HYBRID_V3_ARCHITECTURE) => Ok(ModelType::BailingMoeV3),
         Some(other) => Err(anyhow::anyhow!(
             "config.json declares model_type \"bailing_hybrid\" with architectures[0] = \
-             {other:?}, which is neither BailingMoeV2_5ForCausalLM (Ling-2.6-flash, supported) nor \
-             BailingMoeV3ForCausalLM (Ling-3.0, not supported yet, #2385). Refusing rather than \
-             loading an unknown architecture on the Ling-2.6-flash decoder."
+             {other:?}, which is neither BailingMoeV2_5ForCausalLM (Ling-2.6-flash) nor \
+             BailingMoeV3ForCausalLM (Ling-3.0 / Ling-3.1-flash). Refusing rather than loading \
+             an unknown architecture on either Bailing hybrid decoder."
         )),
     }
 }
@@ -922,6 +919,14 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
     // arm below.
     if v["model_type"].is_null() && is_longcat_sparse_architecture(v) {
         return Ok(ModelType::LongcatFlashSparse);
+    }
+
+    // `speridlabs/idol` publishes no `model_type`; the dense registry names it
+    // from its network layout, so point at `mlxcel predict` here as well.
+    if crate::vision::dense::idol::is_idol_config(v) {
+        return Err(anyhow::anyhow!(
+            "dense prediction checkpoint (idol): use `mlxcel predict`"
+        ));
     }
 
     let model_type_raw = v["model_type"]
@@ -1010,9 +1015,13 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
             ModelType::Qwen35Moe,
             ModelType::Qwen35MoeVLM,
         ),
-        // Qwen3.8-Flash-Next. Only the vision-language model exists; a prompt
-        // without images runs through the same wrapper.
-        "qwen4_exp" => Ok(ModelType::Qwen4ExpVLM),
+        // Qwen3.8-Flash-Next (`qwen4_exp`) and Qwen4-35B-A3B (`qwen4_moe`,
+        // `qwen4_moe_text`; issue #3767). One wrapper serves both builds: a
+        // prompt without images runs through it, and a checkpoint with no
+        // `vision_config` loads it without a vision tower.
+        mt if mlxcel_core::drafter::is_qwen4_exp_family_model_type(mt) => {
+            Ok(ModelType::Qwen4ExpVLM)
+        }
         // mlx-vlm's text-only Qwen 3.5 exports (`mlx_vlm/models/qwen3_5_text`):
         // always the text model, so no VLM weight probe (#2384).
         "qwen3_5_text" => Ok(ModelType::Qwen35),
@@ -1124,6 +1133,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "internlm3" => Ok(ModelType::InternLM3),
         "baichuan_m1" => Ok(ModelType::Baichuan),
         "bitnet" => Ok(ModelType::BitNet),
+        "glm" => Ok(ModelType::Glm),
         "glm4" => Ok(ModelType::Glm4),
         "glm4_moe" => Ok(ModelType::Glm4Moe),
         "solar_open" => Ok(ModelType::SolarOpen),
@@ -1165,6 +1175,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "apertus" => Ok(ModelType::Apertus),
         "seed_oss" => Ok(ModelType::SeedOss),
         "granite" => Ok(ModelType::Granite),
+        "granitemoe" => Ok(ModelType::GraniteMoe),
         "exaone" => Ok(ModelType::ExaOne),
         "exaone4" => Ok(ModelType::ExaOne4),
         "exaone_moe" => Ok(ModelType::ExaOneMoe),
@@ -1189,6 +1200,7 @@ pub(crate) fn detect_model_type_with_probes<P: ModelDetectionProbes + ?Sized>(
         "flint" => Ok(ModelType::Flint),
         "laguna" => Ok(ModelType::Laguna),
         "limite" => Ok(ModelType::Limite),
+        "ricursive" => Ok(ModelType::Ricursive),
         "minicpm" => Ok(ModelType::MiniCPM),
         "minicpm3" => Ok(ModelType::MiniCPM3),
         "stablelm" => Ok(ModelType::StableLM),

@@ -58,10 +58,14 @@
 
 #[path = "qwen4_exp_config.rs"]
 pub mod config;
+#[path = "qwen4_exp_fp8.rs"]
+pub mod fp8;
 #[path = "qwen4_exp_gated_delta.rs"]
 mod gated_delta;
 #[path = "qwen4_exp_hyper.rs"]
 mod hyper;
+#[path = "qwen4_exp_layout.rs"]
+pub mod layout;
 #[path = "qwen4_exp_linear.rs"]
 mod linear;
 #[path = "qwen4_exp_moe.rs"]
@@ -102,7 +106,8 @@ pub mod stream;
 pub use config::{
     Qwen4ExpConfig, Qwen4ExpConfigError, ResolvedQwen4ExpConfig, text_config_from_full,
 };
-pub use sanitize::{SanitizedWeights, sanitize_weights};
+pub use layout::{NormStorage, Qwen4ExpLayoutError};
+pub use sanitize::{SanitizeOptions, SanitizedWeights, sanitize_weights, sanitize_weights_with};
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1764,6 +1769,10 @@ impl LanguageModel for Qwen4ExpModel {
 #[cfg(test)]
 #[path = "qwen4_exp_parity_tests.rs"]
 pub(crate) mod parity_tests;
+
+#[cfg(test)]
+#[path = "qwen4_exp_layout_parity_tests.rs"]
+mod layout_parity_tests;
 
 #[cfg(test)]
 #[path = "qwen4_exp_load_tests.rs"]
