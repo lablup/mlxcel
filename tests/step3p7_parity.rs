@@ -555,17 +555,14 @@ fn text_decode_delegates_sequence_local_native_batching() {
         pool.allocate(&wrapper).unwrap(),
     ];
     let mut expected = Vec::new();
-    for row in 0..2 {
+    for (row, &id) in ids.iter().enumerate() {
         let solo = build_wrapper();
         let prompt = if row == 0 { vec![1, 2] } else { vec![3, 4, 5] };
         let input = mlxcel_core::from_slice_i32(&prompt, &[1, prompt.len() as i32]);
         let embeddings = wrapper.backbone.get_embed_tokens(&input);
         let request = LayerStateForward::tokens(&input).with_embeddings(Some(&embeddings));
         let out = wrapper
-            .forward_layer_state(
-                &request,
-                &mut pool.batch_layer_state_mut(&[ids[row]]).unwrap(),
-            )
+            .forward_layer_state(&request, &mut pool.batch_layer_state_mut(&[id]).unwrap())
             .unwrap();
         mlxcel_core::eval(&out);
         let mut solo_cache = solo.make_caches();
