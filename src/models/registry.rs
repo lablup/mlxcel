@@ -852,6 +852,7 @@ impl ModelType {
             ModelType::BailingMoe => "bailing_moe",
             ModelType::BailingMoeLinear => "bailing_moe_linear",
             ModelType::BailingHybrid => "bailing_hybrid",
+            ModelType::BailingMoeV3 => "bailing_moe_v3",
             ModelType::Omoikane => "omoikane",
             ModelType::Afmoe => "afmoe",
             ModelType::Arcee => "arcee",
@@ -883,6 +884,7 @@ impl ModelType {
             ModelType::Flint => "flint",
             ModelType::Laguna => "laguna",
             ModelType::Limite => "limite",
+            ModelType::Ricursive => "ricursive",
             ModelType::Helium => "helium",
             ModelType::Lille130m => "lille_130m",
             ModelType::K2Horizon => "k2_horizon",
@@ -1074,6 +1076,7 @@ impl ModelType {
             ModelType::DiffusionGemma | ModelType::Llada2Moe => "diffusion",
             ModelType::BailingMoeLinear
             | ModelType::BailingHybrid
+            | ModelType::BailingMoeV3
             | ModelType::Omoikane
             | ModelType::KimiLinear
             | ModelType::KimiK3
@@ -1236,7 +1239,8 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Qwen3Next => &["qwen3_next", "qwen3next"],
         ModelType::Qwen35 | ModelType::Qwen35VLM => &["qwen3_5", "qwen3_5_text"],
         ModelType::Qwen35Moe | ModelType::Qwen35MoeVLM => &["qwen3_5_moe", "qwen3_5_moe_text"],
-        ModelType::Qwen4ExpVLM => &["qwen4_exp"],
+        // The one alias list every `qwen4_exp` gate shares (issue #3767).
+        ModelType::Qwen4ExpVLM => &mlxcel_core::drafter::QWEN4_EXP_FAMILY_MODEL_TYPES,
         ModelType::Qwen2Moe => &["qwen2_moe"],
         ModelType::Gemma => &["gemma"],
         ModelType::Gear => &["gear"],
@@ -1297,6 +1301,8 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::BailingMoe => &["bailing_moe"],
         ModelType::BailingMoeLinear => &["bailing_moe_linear"],
         ModelType::BailingHybrid => &["bailing_hybrid"],
+        // Same `model_type` as Ling-2.6-flash; `architectures` selects it.
+        ModelType::BailingMoeV3 => &["bailing_hybrid"],
         ModelType::Omoikane => &["omoikane"],
         ModelType::Afmoe => &["afmoe"],
         ModelType::Arcee => &["arcee"],
@@ -1330,6 +1336,7 @@ pub(crate) fn model_type_keys(model_type: ModelType) -> &'static [&'static str] 
         ModelType::Flint => &["flint"],
         ModelType::Laguna => &["laguna"],
         ModelType::Limite => &["limite"],
+        ModelType::Ricursive => &["ricursive"],
         ModelType::MiniCPM => &["minicpm"],
         ModelType::MiniCPM3 => &["minicpm3"],
         ModelType::StableLM => &["stablelm"],
@@ -1872,6 +1879,29 @@ mod tests {
                 "mage-flow-edit-turbo",
             ]
         );
+    }
+
+    /// `mlxcel arch --json` is this registry serialized (issue #3767): the
+    /// `qwen4_exp` family lists `qwen4_moe` beside it, from the one alias
+    /// list every `qwen4_exp` gate shares.
+    #[test]
+    fn qwen4_exp_family_lists_qwen4_moe() {
+        let registry = build_architecture_registry("test");
+        let family = registry
+            .families
+            .iter()
+            .find(|family| family.model_types.contains(&"qwen4_exp"))
+            .expect("the qwen4_exp family is registered");
+        assert_eq!(
+            family.model_types,
+            mlxcel_core::drafter::QWEN4_EXP_FAMILY_MODEL_TYPES
+        );
+        let json = serde_json::to_string(&registry).unwrap();
+        assert!(
+            json.contains("\"qwen4_moe\""),
+            "arch --json must list qwen4_moe"
+        );
+        assert!(json.contains("\"qwen4_moe_text\""));
     }
 
     #[test]
