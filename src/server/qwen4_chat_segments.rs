@@ -82,8 +82,8 @@ impl DataMarkers {
     pub(crate) fn candidates() -> impl Iterator<Item = Self> {
         (0..16u32).filter_map(|pair| {
             Some(Self {
-                open: char::from_u32(0xFDD0 + 2 * pair)?,
-                close: char::from_u32(0xFDD1 + 2 * pair)?,
+                open: char::from_u32(u32::from(Self::DEFAULT.open) + 2 * pair)?,
+                close: char::from_u32(u32::from(Self::DEFAULT.close) + 2 * pair)?,
             })
         })
     }
