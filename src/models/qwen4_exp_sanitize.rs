@@ -28,6 +28,7 @@ use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::config::ResolvedQwen4ExpConfig;
+use super::fp8;
 use super::layout::{self, NormStorage};
 
 pub struct SanitizedWeights {
@@ -57,6 +58,13 @@ pub struct SanitizeOptions {
     /// Production loads leave it `None`; the layout-parity negative control
     /// sets it to show that a skipped detection is a wrong model.
     pub norm_storage_override: Option<NormStorage>,
+    /// `config.json` declares vendor block FP8 with this block extent
+    /// (issue #3768): the `.weight_scale_inv` experts and the E4M3 n-gram
+    /// table are requantized to `mxfp8`. `None` refuses any FP8 tensor.
+    pub fp8_block: Option<usize>,
+    /// Load the n-gram table without its `weight_scale`
+    /// ([`super::fp8::SKIP_NGRAM_SCALE_ENV`]). A diagnostic control only.
+    pub skip_ngram_weight_scale: bool,
 }
 
 pub(crate) fn canonical_key(key: &str) -> String {
@@ -131,10 +139,13 @@ pub fn sanitize_weights_with(
         .keys()
         .any(|key| key.starts_with("model.vision_tower."));
 
-    if let Some(key) = weights.keys().find(|key| key.ends_with("weight_scale_inv")) {
+    if options.fp8_block.is_none()
+        && let Some(key) = weights.keys().find(|key| key.ends_with("weight_scale_inv"))
+    {
         return Err(format!(
-            "Qwen4-Exp FP8 checkpoints (block-scaled `weight_scale_inv` tensors, e.g. `{key}`) \
-             are not supported; convert the checkpoint to an MLX quantization first"
+            "Qwen4-Exp checkpoint stores block-scaled FP8 tensors (`weight_scale_inv`, e.g. \
+             `{key}`), but config.json declares no supported FP8 quantization_config \
+             (quant_method \"fp8\", E4M3, weight_block_size [128, 128])"
         ));
     }
 
@@ -180,7 +191,24 @@ pub fn sanitize_weights_with(
         })
         .collect();
     for prefix in &expert_blocks {
-        canonicalize_expert_block(&mut text, prefix, config.raw.num_experts)?;
+        canonicalize_expert_block(&mut text, prefix, config.raw.num_experts, options.fp8_block)?;
+    }
+    if let Some(block) = options.fp8_block {
+        // Block-FP8 projections outside the experts (none in the released
+        // checkpoint) take the same route one tensor at a time.
+        text = crate::models::fp8_block::requantize_block_fp8_weights(text, block)?;
+        // An external table is read from its manifest; its shards are dropped
+        // below and its scale is checked by `apply_ngram_weight_scale`.
+        if config.ple_storage.is_none() {
+            fp8::convert_ngram_tables(&mut text, !options.skip_ngram_weight_scale)?;
+        }
+    }
+    if options.skip_ngram_weight_scale {
+        tracing::warn!(
+            "{}: the n-gram table loads without its weight_scale",
+            fp8::SKIP_NGRAM_SCALE_ENV
+        );
+        text.retain(|key, _| !key.ends_with(".ngram_embedding.weight_scale"));
     }
 
     layout::apply_ngram_weight_scale(&mut text, config.ple_storage.is_some())
@@ -195,6 +223,8 @@ pub fn sanitize_weights_with(
     if norm_storage == Some(NormStorage::Folded) {
         layout::unfold_zero_centered_norms(&mut text);
     }
+    fp8::reject_raw_fp8(&text, "Qwen4-Exp text model")?;
+    fp8::reject_raw_fp8(&vision, "Qwen4-Exp vision tower")?;
     Ok(SanitizedWeights {
         text,
         vision,
@@ -224,15 +254,35 @@ pub(crate) fn is_mtp_key(key: &str) -> bool {
 /// fused `experts.gate_up_proj` is split into `gate_proj` / `up_proj` with
 /// `down_proj` moved alongside.
 ///
+/// With `fp8_block` set, each projection's block-FP8 experts are first
+/// requantized to `mxfp8` and the stacked plane is realized before the next
+/// projection starts (issue #3768), so a layer never holds its per-expert
+/// planes and its stacked planes at once.
+///
 /// Used by: [`sanitize_weights`], the `qwen4_exp_mtp` drafter's sanitize
 /// (under its `layers.0.mlp` prefix).
 pub(crate) fn canonicalize_expert_block(
     weights: &mut WeightMap,
     prefix: &str,
     num_experts: usize,
+    fp8_block: Option<usize>,
 ) -> Result<(), String> {
+    let lut = fp8_block.map(|_| crate::models::fp8_block::e4m3_lookup_table());
     for projection in ["gate_proj", "up_proj", "down_proj"] {
+        if let (Some(block), Some(lut)) = (fp8_block, &lut) {
+            fp8::requantize_expert_projection(
+                weights,
+                prefix,
+                projection,
+                num_experts,
+                block,
+                lut,
+            )?;
+        }
         stack_per_expert(weights, prefix, projection, num_experts)?;
+        if fp8_block.is_some() {
+            fp8::realize_stacked(weights, prefix, projection);
+        }
     }
     split_fused_gate_up(weights, prefix)
 }

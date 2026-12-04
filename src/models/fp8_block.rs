@@ -437,6 +437,47 @@ pub fn reconstruct_block_fp8_tensor(
     })
 }
 
+/// Replace one `<prefix>.weight` / `<prefix>.weight_scale_inv` pair in
+/// `weights` with its MLX-native `mxfp8` pair (`<prefix>.weight` packed,
+/// `<prefix>.scales`), evaluated before returning.
+///
+/// A sidecar without its weight is a load error. The E4M3 bytes and the
+/// sidecar are dropped before quantizing, so the f32 reconstruction is the
+/// only transient this pair adds.
+///
+/// Used by: [`requantize_block_fp8_weights`] and the Qwen4-Exp per-expert
+/// pre-pass (`crate::models::qwen4_exp::fp8::requantize_expert_projection`),
+/// which converts one projection's experts at a time so its stacked plane
+/// can be realized before the next projection starts.
+pub(crate) fn requantize_block_fp8_pair(
+    weights: &mut WeightMap,
+    prefix: &str,
+    block: usize,
+    lut: &MlxArray,
+) -> Result<(), String> {
+    let scale_key = format!("{prefix}{FP8_BLOCK_SCALE_SUFFIX}");
+    let weight_key = format!("{prefix}.weight");
+    let scale_inv = weights
+        .remove(&scale_key)
+        .ok_or_else(|| format!("FP8 block-scale sidecar {scale_key} is missing"))?;
+    let raw = weights.remove(&weight_key).ok_or_else(|| {
+        format!(
+            "FP8 block-scale sidecar {scale_key} has no matching {weight_key} in the \
+             checkpoint; the scale cannot be applied to anything"
+        )
+    })?;
+
+    let restored = reconstruct_block_fp8_tensor(&weight_key, &raw, &scale_inv, block, block, lut)?;
+    drop(raw);
+    drop(scale_inv);
+
+    let (packed, scales) =
+        super::fp8_ct::quantize_reconstructed_fp8_to_mxfp8(&weight_key, &restored)?;
+    weights.insert(weight_key, packed);
+    weights.insert(format!("{prefix}.scales"), scales);
+    Ok(())
+}
+
 /// Reconstruct every block-scaled FP8 tensor in `weights` and replace it with
 /// an MLX-native `mxfp8` pair.
 ///
@@ -490,47 +531,7 @@ pub fn requantize_block_fp8_weights(
             .strip_suffix(FP8_BLOCK_SCALE_SUFFIX)
             .ok_or_else(|| format!("Internal error: {scale_key} lost its FP8 sidecar suffix"))?
             .to_string();
-        let weight_key = format!("{prefix}.weight");
-
-        let scale_inv = weights
-            .remove(&scale_key)
-            .ok_or_else(|| format!("Internal error: FP8 sidecar {scale_key} disappeared"))?;
-        let raw = weights.remove(&weight_key).ok_or_else(|| {
-            format!(
-                "FP8 block-scale sidecar {scale_key} has no matching {weight_key} in the \
-                 checkpoint; the scale cannot be applied to anything"
-            )
-        })?;
-
-        let restored =
-            reconstruct_block_fp8_tensor(&weight_key, &raw, &scale_inv, block, block, &lut)?;
-        // Drop the E4M3 bytes and the sidecar before quantizing so the peak
-        // holds the reconstruction and the packed result, not all four.
-        drop(raw);
-        drop(scale_inv);
-
-        let quantized = mlxcel_core::quantize_weights_with_mode(
-            &restored,
-            MXFP8_GROUP_SIZE,
-            MXFP8_BITS,
-            MXFP8_MODE,
-        );
-        if mlxcel_core::quantized_weights_has_biases(&quantized) {
-            return Err(format!(
-                "MLX returned affine biases for a {MXFP8_MODE} quantization of {weight_key}; \
-                 the block-float path must not carry a zero-point plane"
-            ));
-        }
-        let packed = mlxcel_core::quantized_weights_w(&quantized);
-        let scales = mlxcel_core::quantized_weights_scales(&quantized);
-
-        // Force realization here rather than at first forward: this is what
-        // keeps the reconstruction transient and the peak bounded.
-        mlxcel_core::eval(&packed);
-        mlxcel_core::eval(&scales);
-
-        weights.insert(weight_key, packed);
-        weights.insert(format!("{prefix}.scales"), scales);
+        requantize_block_fp8_pair(&mut weights, &prefix, block, &lut)?;
     }
 
     tracing::info!(

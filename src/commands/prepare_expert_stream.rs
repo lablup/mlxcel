@@ -60,6 +60,13 @@ fn stream_dimensions(config: &Value, model: &std::path::Path) -> Result<(usize, 
             mlxcel_core::drafter::QWEN4_EXP_FAMILY_MODEL_TYPES
         );
     }
+    if mlxcel::models::qwen4_exp::fp8::declares_fp8(config) {
+        bail!(
+            "{} stores FP8 experts, which are requantized to mxfp8 at load; a contiguous expert \
+             file would hold the raw E4M3 bytes, so expert streaming is not available for it",
+            model.display()
+        );
+    }
     mlxcel::models::qwen4_exp::stream::stream_geometry(config).ok_or_else(|| {
         anyhow!(
             "{}/config.json has no num_hidden_layers / num_experts",
@@ -101,5 +108,18 @@ mod tests {
         let error = stream_dimensions(&config, std::path::Path::new("ckpt")).unwrap_err();
         assert!(error.to_string().contains("qwen4_exp-family"), "{error}");
         assert!(error.to_string().contains("qwen4_moe"), "{error}");
+    }
+
+    /// The FP8 build's expert bytes are E4M3, not the packed experts a slot
+    /// expects, so the file is refused by name (issue #3768).
+    #[test]
+    fn an_fp8_checkpoint_is_refused_by_name() {
+        let config = json!({
+            "model_type": "qwen4_moe",
+            "text_config": {"num_hidden_layers": 40, "num_experts": 256},
+            "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]},
+        });
+        let error = stream_dimensions(&config, std::path::Path::new("ckpt")).unwrap_err();
+        assert!(error.to_string().contains("FP8"), "{error}");
     }
 }
