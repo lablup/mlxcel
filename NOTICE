@@ -923,3 +923,16 @@ reference source file is copied or redistributed here. The checkpoint
 weights (LiquidAI/d1-2B, LiquidAI/d1-Omni-2B and their MLX conversions) are
 licensed separately under the LFM Open License v1.0; no model weights are
 part of this repository.
+
+Granite Embedding Vision R2
+---------------------------
+
+The Granite Embedding Vision R2 embedder in
+src/models/granite_embedding_vision.rs, its window Q-Former connector in
+src/vision/connectors/granite_embedding_vision.rs and its image processor in
+src/vision/processors/granite_embedding_vision.rs derive from mlx-vlm
+(https://github.com/Blaizzy/mlx-vlm, commit ce13e795, MIT project license),
+mlx_vlm/models/granite_embedding_vision, which follows the checkpoint
+implementation IBM publishes under the Apache License, Version 2.0
+(https://huggingface.co/ibm-granite/granite-embedding-748m-vision-r2). No
+reference source file is copied or redistributed here.

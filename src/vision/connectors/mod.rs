@@ -21,6 +21,7 @@ pub mod aya_vision;
 pub mod deepseek_vl2;
 pub mod ernie4_5_vl;
 pub mod granite4_vision;
+pub mod granite_embedding_vision;
 pub mod identity;
 pub mod lfm2_vl;
 pub mod lfm3_vl;

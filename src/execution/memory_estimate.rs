@@ -1435,6 +1435,7 @@ fn inspect_registry_id(model_type: ModelType) -> &'static str {
         ModelType::EmbeddingGemma2 => "embedding_gemma2",
         ModelType::Qwen3Embedding => "qwen3_embedding",
         ModelType::MistralContrastive => "mistral_contrastive",
+        ModelType::GraniteEmbeddingVision => "granite_embedding_vision",
         ModelType::Qwen3VLEmbedding => "qwen3_vl_embedding",
         ModelType::Lfm2Embedding => "lfm2_embedding",
         ModelType::Ministral3Embedding => "ministral3_embedding",

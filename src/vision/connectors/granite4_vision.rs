@@ -30,7 +30,10 @@
 //! 5. Un-window to `(num_tiles, 144, 1152)`.
 //! 6. `out_linear` (1152 -> 2560).
 //!
-//! Used by: Granite 4 Vision (`granite4_vision`).
+//! Used by: Granite 4 Vision (`granite4_vision`). The QFormer layer
+//! ([`WindowQFormerLayer`]) is also used by the Granite Embedding Vision R2
+//! connector (`vision::connectors::granite_embedding_vision`), which runs it
+//! over rectangular window grids with its checkpoint's own LayerNorm epsilon.
 //! Reference: https://github.com/Blaizzy/mlx-vlm/tree/main/mlx_vlm/models/granite4_vision
 
 use mlxcel_core::layers::{LayerNorm, UnifiedLinear};
@@ -132,6 +135,7 @@ impl QFormerAttention {
         prefix: &str,
         num_heads: i32,
         head_dim: i32,
+        eps: f32,
         gs: i32,
         bits: i32,
     ) -> Result<Self, String> {
@@ -160,7 +164,7 @@ impl QFormerAttention {
                 gs,
                 bits,
             )?,
-            out_norm: load_layer_norm(weights, &format!("{prefix}.output.LayerNorm"), QFORMER_EPS)?,
+            out_norm: load_layer_norm(weights, &format!("{prefix}.output.LayerNorm"), eps)?,
             num_heads,
             head_dim,
             scale: (head_dim as f32).powf(-0.5),
@@ -204,7 +208,10 @@ impl QFormerAttention {
 }
 
 // One QFormer layer: self-attention, cross-attention, GELU FFN (all post-norm).
-struct WindowQFormerLayer {
+//
+// Used by: [`WindowQFormerProjector`] (Granite 4 Vision) and the Granite
+// Embedding Vision R2 connector (`connectors::granite_embedding_vision`).
+pub(crate) struct WindowQFormerLayer {
     self_attn: QFormerAttention,
     cross_attn: QFormerAttention,
     inter_dense: UnifiedLinear,
@@ -213,11 +220,15 @@ struct WindowQFormerLayer {
 }
 
 impl WindowQFormerLayer {
-    fn from_weights(
+    /// `eps` is the epsilon of every LayerNorm inside the layer: Granite 4
+    /// Vision uses MLX's default ([`QFORMER_EPS`]), Granite Embedding Vision
+    /// R2 its `qformer_config.layer_norm_eps`.
+    pub(crate) fn from_weights(
         weights: &WeightMap,
         prefix: &str,
         num_heads: i32,
         head_dim: i32,
+        eps: f32,
         gs: i32,
         bits: i32,
     ) -> Result<Self, String> {
@@ -227,6 +238,7 @@ impl WindowQFormerLayer {
                 &format!("{prefix}.attention"),
                 num_heads,
                 head_dim,
+                eps,
                 gs,
                 bits,
             )?,
@@ -235,6 +247,7 @@ impl WindowQFormerLayer {
                 &format!("{prefix}.crossattention"),
                 num_heads,
                 head_dim,
+                eps,
                 gs,
                 bits,
             )?,
@@ -253,14 +266,14 @@ impl WindowQFormerLayer {
             output_norm: load_layer_norm(
                 weights,
                 &format!("{prefix}.output_query.LayerNorm"),
-                QFORMER_EPS,
+                eps,
             )?,
         })
     }
 
     /// `h0`: layernormed windowed queries `(B, 16, D)`; `keys`: windowed keys
     /// `(B, 64, D)`.
-    fn forward(&self, h0: &MlxArray, keys: &MlxArray) -> UniquePtr<MlxArray> {
+    pub(crate) fn forward(&self, h0: &MlxArray, keys: &MlxArray) -> UniquePtr<MlxArray> {
         let h1 = self.self_attn.forward(h0, h0);
         let h2 = self.cross_attn.forward(&h1, keys);
         let inter = mlxcel_core::gelu(&self.inter_dense.forward(&h2));
@@ -333,6 +346,7 @@ impl WindowQFormerProjector {
                 &format!("{prefix}.qformer.encoder.layer.0"),
                 num_heads,
                 head_dim,
+                QFORMER_EPS,
                 gs,
                 bits,
             )?,
