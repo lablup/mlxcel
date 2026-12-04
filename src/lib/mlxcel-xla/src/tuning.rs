@@ -21,7 +21,7 @@
 use std::path::Path;
 
 /// ROCm lowering-tuning spec for the contraction shapes the compiler defaults
-/// lower poorly on gfx1151 (issues #2873, #2921, #2956).
+/// lower poorly on gfx1151 (issues #2873, #2921, #2956, #3763).
 ///
 /// The compiler's default tile for a rank-1 vecmat is `thread = [8, 0]`,
 /// `workgroup = [256, 0]` for every width at or above 2048, so the launch
@@ -64,6 +64,16 @@ use std::path::Path;
 /// and head_dim 64 exactly, at least 128 keys. The M predicate also keeps
 /// prefill out, since prefill's M axis carries the prompt length. Every other
 /// shape keeps the compiler default.
+///
+/// The fifth match is the batched prefill projection: an `[M, K]` f16
+/// activation by an `[N, K]` checkpoint-layout f16 weight into an f32 result,
+/// for M (the context capacity) a multiple of 128 between 128 and 512. The
+/// compiler default for that range needs more than 256 VGPRs per wave, and
+/// the LLVM AMDGPU backend of IREE 3.14 spills it inside the main loop, which
+/// cost the hip batched engine 17% on llama-3.2-1b (issue #3763). The spec's
+/// 256-thread `128 x 64` tile keeps the K step and the WMMA intrinsic, needs
+/// no scratch, and gives bit-identical results; see the asset for the
+/// measurements.
 pub(crate) const ROCM_BIGK_VECMAT_TUNING: &str =
     include_str!("../assets/rocm/bigk_vecmat_tuning.mlir");
 
@@ -88,6 +98,10 @@ pub(crate) fn rocm_tuning_spec_flag_in(dir: &Path) -> Result<String, String> {
         path.display()
     ))
 }
+
+#[cfg(test)]
+#[path = "tuning_prefill_tests.rs"]
+mod prefill_tests;
 
 #[cfg(test)]
 mod tests {

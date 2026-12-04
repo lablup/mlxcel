@@ -4,6 +4,8 @@ Paired old/new measurements for moving the IREE toolchain pin from the nightly `
 
 **Verdict: the bump is blocked by a `hip` regression.** Every correctness gate passes on both pins, but batched (`B_max=4`) Llama-3.2-1B throughput on `hip` drops 17% at v3.14.0. The cause is the v3.14.0 compiler, not the runtime (see [Regression](#regression-hip-batched-llama-throughput)).
 
+**Update (issue #3763):** the regression is an LLVM AMDGPU backend spill in the batched prefill projections; a ROCm tuning-spec entry removes it and batched Llama-3.2-1B on `hip` now runs 9.7% above the 3.12 pin. See [Follow-up](#follow-up-root-cause-and-fix-issue-3763-2026-12-04).
+
 ## Setup
 
 - Host: AMD Strix Halo, Radeon 8060S (`gfx1151`), Linux 6.18.12, HIP 7.16, 30 GiB unified memory.
@@ -98,3 +100,53 @@ Not run here (no reachable host). Each needs the paired old/new protocol above.
   - `bash scripts/iree/setup-cuda.sh` from a clean `~/.cache/mlxcel/iree-cuda-3.14.0`, then `eval "$(scripts/iree/setup-cuda.sh --env)"`.
   - `validate_arch.sh` on both models with `--device cuda`, `cargo build --release --features xla-iree --example xla_ssm_probe`, and `spike/openxla/ssm_gate.sh <out> cuda`.
   - Compare batched Llama throughput against the old pin on CUDA too: the regression above is compiler-side and may not be ROCm-specific.
+
+## Follow-up: root cause and fix (issue #3763, 2026-12-04)
+
+Measured on the same host and pins as above, on top of the v3.14.0 bump. The fix is a ROCm tuning-spec entry; with it, batched Llama-3.2-1B on `hip` runs 9.7% faster than the 3.12 pin instead of 19.7% slower.
+
+**Correction to "Not a tuning-config change" above.** The standalone microbenchmark there used an `[M, K] x [K, N]` weight (`contracting_dims = [1] x [1]` on a `[K, N]` tensor, the single-sequence `InOut` layout). The batched engine's prefill graph (`prefill_logits`) uses the checkpoint `OutIn` layout, `[M, K] x [N, K]`, which lowers to a different kernel (vectorized `ds_load_2addr_b64` B-operand reads instead of per-element `ds_load_u16`). That kernel regresses in isolation too. The lowering configs are still identical across pins.
+
+**Which dispatches.** The rocprofv3 trace holds two modules with the same `matmul_256x8192x2048` dispatch names. Split by kernel id, the single-sequence `prefill` module (`[K, N]` weights) gets slightly faster at 3.14 (dispatch 17: 2097 to 1808 us median), while the batched `prefill_logits` module gets much slower (1317 to 2374 us). Replaying the dumped `prefill_logits` dispatch benchmarks (`--iree-hal-dump-executable-files-to`, `iree-run-module` under rocprofv3, 50 launches, median us):
+
+| Dispatch (`prefill_logits`, M = 256) | 3.12 | 3.14 | 3.14 + spec |
+|---|---:|---:|---:|
+| q `matmul_256x2048x2048` | 90 | 183 | 74 |
+| k/v `matmul_256x512x2048` | 30 | 47 | 23 |
+| o `matmul_256x2048x2048` | 101 | 204 | 79 |
+| gate/up `matmul_256x8192x2048` | 585 | 1401 | 476 |
+| down `matmul_256x2048x8192` | 568 | 1724 | 378 |
+
+**Mechanism.** Both compilers pick `WMMAR3_F32_16x16x16_F16`, `workgroup = [64, 128, 0]`, `subgroup = [2, 4, 0]`, `reduction = [0, 0, 8]` on 128 threads for these shapes. That tile needs more than the 256 VGPRs a wave can address, so both builds allocate 256 VGPRs and spill. At 3.12 the spills (112 bytes of scratch) stay outside the main loop: the gate/up loop is 351 instructions with no scratch access. At 3.14 the loop is 431 instructions, with 9 `scratch_store_b128`, 9 `scratch_load_b128` and 2 `scratch_load_b32` per iteration and 126 `v_add_nc_u32` instead of 77 (scratch 136 to 172 bytes). The LLVM IR IREE hands to the backend (`*.linked.ll`) is the same on both pins apart from the `make.buffer.rsrc` intrinsic signature (i64 to i32 size operand) and value numbering, and the function attributes match, so the change is in the LLVM AMDGPU backend IREE 3.14 bundles (register allocation and scheduling), not in IREE's configuration or MLIR lowering.
+
+**Fix.** `src/lib/mlxcel-xla/assets/rocm/bigk_vecmat_tuning.mlir` gains `match_prefill_projection`: f16 `[M, K]` by f16 `[N, K]` into f32, no batch dims, M a multiple of 128 in [128, 512], N a multiple of 64, K a multiple of 128. It sets `workgroup = [128, 64, 0]`, `subgroup = [2, 2, 0]`, `reduction = [0, 0, 8]` on 256 threads with the same WMMA intrinsic, which needs no scratch on either compiler. From M = 768 the compiler default already switches to a spill-free `128 x 128` tile, so the range stops at 512. The K step and per-subgroup accumulation order do not change; on random inputs the 256 x 8192 x 2048 output is bit-identical to the default config. The spec reaches only hip Dense graphs, so `local-task`, `cuda` and `metal` compile exactly as before, and f32 graphs such as mamba2-130m's do not match (their dumped configs are unchanged).
+
+Candidate tiles tried on the in-graph dispatches at 3.14 (sum of one layer's projections, us): default 5008; `reduction` 4 with the default tile 2330 (`[64, 64]`) to 2099 (`[128, 128]`); `[64, 64]`/`[2, 2]`/128 threads 1670; `[64, 128]`/`[2, 2]`/256 threads 1821; `[128, 64]`/`[2, 2]`/256 threads 1530 (chosen). On standalone NT matmuls at 3.14 the chosen tile beats the default by 2.3x to 4x at M = 128 and 512 and on 3584-wide shapes (for example 512 x 8192 x 2048: 2672 to 909 us; 256 x 18944 x 3584: 5389 to 1345 us).
+
+**Throughput A/B.** `xla_batch_bench`, `hip`, `B_max=4`, 32 requests, maxcap 64, 3 interleaved runs per variant, warm caches, each variant with its own cache. "3.14 unfixed" is the `xla_batch_bench` binary built at the #3718 head before this change.
+
+| Model | Variant | Single-seq tok/s | Batched tok/s (runs) | Batched vs 3.12 |
+|---|---|---:|---:|---:|
+| Llama-3.2-1B | 3.12 | 56.50 | 79.11 (78.2, 80.9, 78.3) | |
+| Llama-3.2-1B | 3.14 unfixed | 57.14 | 63.53 (64.0, 64.2, 62.4) | -19.7% |
+| Llama-3.2-1B | 3.14 + spec | 57.13 | 86.75 (86.2, 88.6, 85.5) | **+9.7%** |
+| mamba2-130m | 3.12 | 85.33 | 147.10 (149.9, 141.6, 149.8) | |
+| mamba2-130m | 3.14 unfixed | 88.93 | 143.64 (145.4, 139.9, 145.6) | -2.4% |
+| mamba2-130m | 3.14 + spec | 88.58 | 143.15 (138.5, 145.2, 145.7) | -2.7% |
+
+The mamba2-130m graphs are f32 and compile to the same configs with and without the spec; its -2 to -3% batched gap is inside the spread of the 3.12 runs alone (141.6 to 149.9) and was not traced further.
+
+**Reproducer.** `spike/openxla/iree_3763_wmma_spill/` holds the reduced input (one `stablehlo.dot_general`, 256 x 2048 by 8192 x 2048 f16 into f32) and `repro.sh <old-iree-root> <new-iree-root> [spec]`, which compiles it with both builds, reports scratch size and in-loop spill instructions, and times the kernel under rocprofv3 (median of 11 process launches, so absolute times include first-launch effects):
+
+| Compiler | Config | Scratch (bytes) | Spill insts in main loop | Median us |
+|---|---|---:|---:|---:|
+| 3.12.0rc20260721 | default | 112 | 0 | 1245 |
+| 3.12.0rc20260721 | spec | 36 | 0 | 928 |
+| 3.14.0rc20261115 | default | 136 | 31 | 2753 |
+| 3.14.0rc20261115 | spec | 0 | 0 | 1018 |
+
+**Draft upstream report (not filed).**
+
+> Title: [ROCm][gfx1151] f16 WMMA matmul spills inside the main loop after LLVM bump (3.12.0rc20260721 -> 3.14.0), 2.2x slower
+>
+> `iree-compile --iree-input-type=stablehlo --iree-hal-target-device=hip --iree-rocm-target=gfx1151` on a 256x2048 by 8192x2048 (transposed-B) f16 `dot_general` with an f32 result selects `WMMAR3_F32_16x16x16_F16`, `workgroup = [64, 128, 0]`, `subgroup = [2, 4, 0]`, `reduction = [0, 0, 8]`, 128 threads on both 3.12.0rc20260721 (dc9601f8) and 3.14.0rc20261115 (5332c682). The emitted LLVM IR is the same apart from the `llvm.amdgcn.make.buffer.rsrc` size operand type. Both builds use 256 VGPRs. With 3.12 the 112 bytes of scratch are touched only outside the K loop; with 3.14 the K loop gains 31 scratch loads and stores (`scratch_load_b128`/`scratch_store_b128`) per iteration and the kernel runs 2.2x slower (1245 to 2753 us median on a Radeon 8060S). Input and script attached. Two observations for the config heuristic too: the selected tile does not fit in 256 VGPRs on either build, and `workgroup = [128, 64, 0]`, `subgroup = [2, 2, 0]` on 256 threads needs no scratch and runs the same matmul at 1018 us on 3.14.
