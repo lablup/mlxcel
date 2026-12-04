@@ -6,6 +6,9 @@
 # Usage: repro.sh <old-iree-root> <new-iree-root> [tuning-spec.mlir]
 #   An iree root holds venv/bin/iree-compile and build/tools/iree-run-module
 #   (the layout scripts/iree/setup-rocm.sh installs under ~/.cache/mlxcel).
+#   [tuning-spec.mlir] is optional, e.g. the gfx11 spec mlxcel writes to its
+#   cache as xla/vmfb/rocm-bigk-vecmat-gfx11-<hash>.mlir. That spec uses the
+#   RDNA3 WMMA intrinsic, so pass it only with a gfx11 ROCM_TARGET.
 # Needs ROCm (rocprofv3 under /opt/rocm/bin) and a gfx1151 device; set
 # ROCM_TARGET for another gfx target. On a shared host run it under
 # scripts/rocm_gpu_guard.sh --hold.

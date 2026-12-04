@@ -17,10 +17,16 @@
 
 use super::*;
 
+/// The spec a gfx11 target compiles with.
+fn gfx11_spec() -> String {
+    rocm_tuning_spec_for("gfx1151")
+        .expect("compose the gfx11 spec")
+        .into_owned()
+}
+
 /// The prefill projection body, from its definition up to the next sequence.
-fn prefill_projection_body() -> &'static str {
-    ROCM_BIGK_VECMAT_TUNING
-        .split("transform.named_sequence @match_prefill_projection")
+fn prefill_projection_body(spec: &str) -> &str {
+    spec.split("transform.named_sequence @match_prefill_projection")
         .nth(1)
         .expect("the prefill projection matcher")
         .split("transform.named_sequence")
@@ -28,7 +34,81 @@ fn prefill_projection_body() -> &'static str {
         .expect("the matcher body")
 }
 
-/// issue #3763: the batched prefill projections (activation `[M, K]` by the
+/// issue #3763: the prefill projection match names the RDNA3 WMMA intrinsic,
+/// which gfx12 cannot select and CDNA does not have, so only gfx11 targets
+/// get it. Every other target must compile with exactly the base spec, which
+/// carries no MMA config at all.
+#[test]
+fn only_gfx11_targets_get_the_prefill_projection_match() {
+    for target in ["gfx1100", "gfx1101", "gfx1150", "gfx1151"] {
+        assert!(rocm_target_gets_prefill_projection(target), "{target}");
+    }
+    for target in ["gfx1200", "gfx1201", "gfx942", "gfx950", "gfx90a", "gfx908"] {
+        assert!(!rocm_target_gets_prefill_projection(target), "{target}");
+        let spec = rocm_tuning_spec_for(target).expect("the base spec");
+        assert_eq!(
+            spec.as_ref(),
+            ROCM_BIGK_VECMAT_TUNING,
+            "{target} must get the base spec"
+        );
+        assert!(
+            !spec.contains("mma_kind") && !spec.contains("WMMA"),
+            "{target} must not get an MMA config"
+        );
+        assert!(!spec.contains("@match_prefill_projection"), "{target}");
+    }
+    let spec = gfx11_spec();
+    assert!(spec.contains("mma_kind = #iree_gpu.mma_layout<WMMAR3_F32_16x16x16_F16>"));
+    // The gfx11 spec is the base spec plus the one sequence and the one arm.
+    assert!(spec.contains(ROCM_GFX11_PREFILL_PROJECTION));
+    let rebuilt = spec
+        .replace(ROCM_GFX11_PREFILL_PROJECTION, "")
+        .replacen("\n  transform.named_sequence @__kernel_config(", "  transform.named_sequence @__kernel_config(", 1)
+        .replace(
+            "@match_gqa_context -> @apply_op_config,\n      @match_prefill_projection -> @apply_op_config\n",
+            "@match_gqa_context -> @apply_op_config\n",
+        );
+    assert_eq!(rebuilt, ROCM_BIGK_VECMAT_TUNING);
+}
+
+/// issue #3763: the two variants live under different cache names, so a cache
+/// directory shared across targets cannot hand one target the other's spec.
+#[test]
+fn spec_variants_have_distinct_cache_names() {
+    let dir = std::env::temp_dir().join(format!(
+        "mlxcel-rocm-tuning-variants-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = |target: &str| {
+        std::path::PathBuf::from(
+            rocm_tuning_spec_flag_in(&dir, target)
+                .expect("write the spec")
+                .strip_prefix("--iree-codegen-tuning-spec-path=")
+                .expect("the flag names the spec path")
+                .to_string(),
+        )
+    };
+    let (gfx11, gfx12, cdna) = (path("gfx1151"), path("gfx1201"), path("gfx942"));
+    assert_ne!(gfx11, gfx12);
+    assert_eq!(
+        gfx12, cdna,
+        "every non-gfx11 target shares the base spec file"
+    );
+    let gfx11_name = gfx11.file_name().unwrap().to_string_lossy().to_string();
+    assert!(
+        gfx11_name.starts_with("rocm-bigk-vecmat-gfx11-"),
+        "{gfx11_name}"
+    );
+    assert_eq!(std::fs::read_to_string(&gfx11).unwrap(), gfx11_spec());
+    assert_eq!(
+        std::fs::read_to_string(&gfx12).unwrap(),
+        ROCM_BIGK_VECMAT_TUNING
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// issue #3763: on gfx11 the batched prefill projections (activation `[M, K]` by the
 /// checkpoint-layout weight `[N, K]`) get the 256-thread `128 x 64` tile, which
 /// needs no scratch, in place of the compiler default that spills inside the
 /// main loop under IREE 3.14. The matcher must stay wired from the
@@ -39,7 +119,8 @@ fn prefill_projection_body() -> &'static str {
 /// the tile divide the problem.
 #[test]
 fn tuning_spec_matches_the_mid_size_prefill_projections() {
-    let entrypoint = ROCM_BIGK_VECMAT_TUNING
+    let spec = gfx11_spec();
+    let entrypoint = spec
         .split("@__kernel_config")
         .nth(1)
         .expect("the tuning-spec entrypoint");
@@ -47,7 +128,7 @@ fn tuning_spec_matches_the_mid_size_prefill_projections() {
         entrypoint.contains("@match_prefill_projection -> @apply_op_config"),
         "the prefill projection matcher must run from the tuning-spec entrypoint"
     );
-    let body = prefill_projection_body();
+    let body = prefill_projection_body(&spec);
     assert!(
         body.contains(
             "indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d2)>, affine_map<(d0, d1, d2) -> (d1, d2)>, affine_map<(d0, d1, d2) -> (d0, d1)>]"
@@ -84,28 +165,22 @@ fn tuning_spec_matches_the_mid_size_prefill_projections() {
     );
 }
 
-/// issue #3763: compile the batched prefill graph the `hip` ragged engine
-/// emits (llama-3.2-1b, checkpoint `OutIn` layout, f16, capacity 256) with the
-/// spec and read the selected configs back out of the executable dump. Every
-/// `matmul_256x<N>x<K>` projection must carry the spec's tile, so a matcher
-/// that still parses but no longer matches (the silent failure mode of a
-/// tuning spec) fails here instead of only in a throughput run.
-///
-/// Ignored by default because it needs the version-matched ROCm-capable
-/// `iree-compile`: `MLXCEL_XLA_IREE_COMPILE=<iree-compile> cargo test -p
-/// mlxcel-xla --lib tuning::prefill_tests::the_spec_reaches -- --ignored`.
-#[test]
-#[ignore = "requires MLXCEL_XLA_IREE_COMPILE pointing at an iree-compile with the ROCm target"]
-fn the_spec_reaches_the_batched_prefill_projections() {
+/// Compile the batched prefill graph the `hip` ragged engine emits
+/// (llama-3.2-1b, checkpoint `OutIn` layout, f16, capacity 256) for
+/// `rocm_target` with that target's spec, and return the lowering config of
+/// every `matmul_256x` projection from the executable dump.
+fn compile_batched_prefill(rocm_target: &str) -> Vec<(String, String)> {
     use crate::emitter::{Config, Precision, emit_prefill_with, target_flags_with_rocm_target};
     use std::process::Command;
 
     let compiler = std::env::var("MLXCEL_XLA_IREE_COMPILE").expect("set MLXCEL_XLA_IREE_COMPILE");
-    let dir =
-        std::env::temp_dir().join(format!("mlxcel-rocm-tuning-prefill-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "mlxcel-rocm-tuning-prefill-{rocm_target}-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create the scratch directory");
-    let spec = rocm_tuning_spec_flag_in(&dir).expect("write the spec");
+    let spec = rocm_tuning_spec_flag_in(&dir, rocm_target).expect("write the spec");
 
     let config = Config::llama_3_2_1b();
     let graph = emit_prefill_with(&config, false, Precision::F16);
@@ -114,12 +189,9 @@ fn the_spec_reaches_the_batched_prefill_projections() {
     let dumped = dir.join("configurations");
     std::fs::create_dir_all(&dumped).expect("create the dump directory");
 
-    let rocm_target =
-        std::env::var("MLXCEL_XLA_ROCM_TARGET").unwrap_or_else(|_| "gfx1151".to_string());
     let mut cmd = Command::new(&compiler);
     cmd.arg("--iree-input-type=stablehlo");
-    for flag in target_flags_with_rocm_target("hip", Some(&rocm_target)).expect("hip target flags")
-    {
+    for flag in target_flags_with_rocm_target("hip", Some(rocm_target)).expect("hip target flags") {
         cmd.arg(flag);
     }
     let out = cmd
@@ -135,12 +207,11 @@ fn the_spec_reaches_the_batched_prefill_projections() {
         .expect("run iree-compile");
     assert!(
         out.status.success(),
-        "iree-compile failed:\n{}",
+        "iree-compile failed for {rocm_target}:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let tuned = "subgroup = [2, 2, 0], workgroup = [128, 64, 0]";
-    let mut projections = 0usize;
+    let mut seen = Vec::new();
     for entry in std::fs::read_dir(&dumped).expect("read the dump directory") {
         let text = std::fs::read_to_string(entry.expect("dump entry").path())
             .expect("read a dumped configuration");
@@ -157,17 +228,56 @@ fn the_spec_reaches_the_batched_prefill_projections() {
             .expect("a lowering config on the projection dispatch");
         let rest = &text[start..];
         let lowering = &rest[..rest.find("}>").expect("a closed lowering config") + 2];
-        assert!(
-            lowering.contains(tuned),
-            "{export} did not pick up the prefill projection tile: {lowering}"
-        );
-        projections += 1;
+        seen.push((export.to_string(), lowering.to_string()));
     }
+    // Reached only when the compile succeeded; a failed run keeps the dump.
+    let _ = std::fs::remove_dir_all(&dir);
+    seen
+}
+
+const TUNED_TILE: &str = "subgroup = [2, 2, 0], workgroup = [128, 64, 0]";
+
+/// issue #3763: on gfx1151 every `matmul_256x<N>x<K>` projection of the
+/// batched prefill graph must carry the spec's tile, so a matcher that still
+/// parses but no longer matches (the silent failure mode of a tuning spec)
+/// fails here instead of only in a throughput run.
+///
+/// Ignored by default because it needs the version-matched ROCm-capable
+/// `iree-compile`: `MLXCEL_XLA_IREE_COMPILE=<iree-compile> cargo test -p
+/// mlxcel-xla --lib tuning::prefill_tests -- --ignored`.
+#[test]
+#[ignore = "requires MLXCEL_XLA_IREE_COMPILE pointing at an iree-compile with the ROCm target"]
+fn the_spec_reaches_the_batched_prefill_projections() {
+    let seen = compile_batched_prefill("gfx1151");
     // q, k, v, o, gate, up and down: the dispatch count depends on how the
     // compiler dedups identical shapes, so only require that some were seen.
-    assert!(
-        projections > 0,
-        "the prefill graph carried no matmul_256x projection to observe"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!seen.is_empty(), "no matmul_256x projection to observe");
+    for (export, lowering) in &seen {
+        assert!(
+            lowering.contains(TUNED_TILE),
+            "{export} did not pick up the prefill projection tile: {lowering}"
+        );
+    }
+}
+
+/// issue #3763: the WMMA-based prefill projection config must not reach a
+/// target that cannot lower it. RDNA4 (gfx1201) cannot select the RDNA3 WMMA
+/// intrinsic and CDNA (gfx942) has no WMMA; both must compile the batched
+/// prefill graph with their spec and keep the compiler's own configs.
+#[test]
+#[ignore = "requires MLXCEL_XLA_IREE_COMPILE pointing at an iree-compile with the ROCm target"]
+fn non_gfx11_targets_compile_the_batched_prefill_graph() {
+    for target in ["gfx1201", "gfx942"] {
+        let seen = compile_batched_prefill(target);
+        assert!(
+            !seen.is_empty(),
+            "{target}: no matmul_256x projection to observe"
+        );
+        for (export, lowering) in &seen {
+            assert!(
+                !lowering.contains(TUNED_TILE),
+                "{target}: {export} picked up the gfx11 tile: {lowering}"
+            );
+        }
+    }
 }
