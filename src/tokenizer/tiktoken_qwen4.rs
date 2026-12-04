@@ -15,9 +15,8 @@
 // Portions of this file are derived from tokenization_qwen4.py in
 // Qwen/Qwen4-35B-A3B
 // (https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/tokenization_qwen4.py),
-// Copyright 2026 the Qwen team, Alibaba Group, licensed under the Apache
-// License, Version 2.0. See the top-level NOTICE file for the attribution
-// carried forward under Apache-2.0 Section 4(d).
+// Copyright 2026 Alibaba Cloud, licensed under the Apache License, Version
+// 2.0. See the top-level NOTICE file for the attribution.
 
 //! The Qwen4 (`qwen4_moe`) tiktoken vocabulary (issue #3770).
 //!

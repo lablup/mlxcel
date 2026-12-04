@@ -1,5 +1,5 @@
 {
- "_comment": "Generated out-of-band by Python tiktoken 0.14.0 from tiktoken.model (sha256 0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315), the Qwen4 pat_str and the 276-slot control block. Regenerate with the script described in the PR for issue #3770; never hand-edit.",
+ "_comment": "Generated out-of-band by Python tiktoken 0.14.0 from tiktoken.model (sha256 0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315), the Qwen4 pat_str and the 276-slot control block by tests/fixtures/qwen4_moe/generate_tiktoken_reference.py; never hand-edit.",
  "tiktoken_model_sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
  "n_vocab": 248320,
  "plain": [

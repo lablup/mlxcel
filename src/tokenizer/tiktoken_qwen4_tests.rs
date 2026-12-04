@@ -358,18 +358,33 @@ fn every_id_decodes_to_its_bytes_or_spelling() {
     let Some(tokenizer) = qwen4_tiktoken("every_id_decodes_to_its_bytes_or_spelling") else {
         return;
     };
+    use base64::Engine;
     let tok = tokenizer.tiktoken().unwrap();
-    let ranks = 248_044u32;
-    for id in 0..ranks {
-        let bytes = tok
-            .piece_bytes(id)
-            .unwrap_or_else(|| panic!("rank {id} has bytes"));
+    // The expected bytes come from parsing the rank file here, independently
+    // of the loader's own tables.
+    let rank_file =
+        std::fs::read_to_string(repo_path(TIKTOKEN_DIR).join("tiktoken.model")).unwrap();
+    let mut ranks = 0u32;
+    for line in rank_file.lines().filter(|line| !line.trim().is_empty()) {
+        let (token, rank) = line.split_once(' ').expect("`<base64> <rank>` line");
+        let id: u32 = rank.trim().parse().unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(token)
+            .unwrap();
+        assert_eq!(
+            tok.piece_bytes(id).as_deref(),
+            Some(&bytes[..]),
+            "rank {id}"
+        );
         assert_eq!(
             tok.decode(&[id], false).unwrap(),
             String::from_utf8_lossy(&bytes),
             "rank {id}"
         );
+        assert_eq!(id, ranks, "ranks are contiguous from 0");
+        ranks += 1;
     }
+    assert_eq!(ranks, 248_044);
     for id in ranks..ranks + 276 {
         let spelling = String::from_utf8(tok.piece_bytes(id).unwrap()).unwrap();
         assert_eq!(tok.control_id(&spelling), Some(id));
