@@ -510,3 +510,53 @@ fn pipeline_stage_worker_loop_nemotron_h_real_model_parity() {
         None,
     );
 }
+
+// Issue #2404 families. No DeepSeek-V3.2 checkpoint is small enough to list
+// here; its two-stage parity is pinned by the synthetic-checkpoint tests in
+// `src/distributed/pipeline/stage_executor/family_parity_tests.rs`.
+
+#[test]
+#[ignore = "requires local model weights and extended real-model generation"]
+fn pipeline_stage_executor_qwen3_moe_real_model_parity() {
+    // mlx-community/Qwen3-30B-A3B-4bit — 48 layers, 128 experts (top 8).
+    assert_two_stage_model_matches_full_model(
+        &repo_model_dir("qwen3-30b-a3b-4bit"),
+        &[1, 2],
+        3,
+        None,
+    );
+}
+
+#[test]
+#[ignore = "requires local model weights and extended real-model generation"]
+fn pipeline_stage_worker_loop_qwen3_moe_real_model_parity() {
+    assert_two_stage_model_worker_loop_matches_full_model(
+        &repo_model_dir("qwen3-30b-a3b-4bit"),
+        &[1, 2],
+        3,
+        None,
+    );
+}
+
+#[test]
+#[ignore = "requires local model weights and extended real-model generation"]
+fn pipeline_stage_executor_qwen2_real_model_parity() {
+    // mlx-community/Qwen2.5-7B-Instruct-4bit — q/k/v bias, untied head.
+    assert_two_stage_model_matches_full_model(
+        &repo_model_dir("qwen2.5-7b-instruct-4bit"),
+        &[1, 2],
+        3,
+        None,
+    );
+}
+
+#[test]
+#[ignore = "requires local model weights and extended real-model generation"]
+fn pipeline_stage_worker_loop_qwen2_real_model_parity() {
+    assert_two_stage_model_worker_loop_matches_full_model(
+        &repo_model_dir("qwen2.5-7b-instruct-4bit"),
+        &[1, 2],
+        3,
+        None,
+    );
+}

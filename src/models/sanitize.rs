@@ -2382,8 +2382,9 @@ pub fn load_and_sanitize_weights<P: AsRef<std::path::Path>>(
 /// active-pipeline lookup is compiled out entirely).
 ///
 /// Used by: text model `load()` (all 60+ entry points in src/models/),
-/// stage_executor pipeline (deepseek_v3, glm4, glm_moe_dsa, llama,
-/// llama4, mistral, mixtral, qwen3), tensor_parallel llama_runtime
+/// stage_executor pipeline (deepseek_v3, deepseek_v32, glm4, glm_moe_dsa,
+/// llama (also the qwen2 stage), llama4, mistral, mixtral, qwen3,
+/// qwen3_moe), tensor_parallel llama_runtime
 pub fn load_text_weights<P: AsRef<std::path::Path>>(
     model_dir: P,
     transform: Option<&dyn mlxcel_core::weights::WeightTransform>,
