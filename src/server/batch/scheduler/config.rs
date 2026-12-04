@@ -95,7 +95,7 @@ impl BatchScheduler {
             engine: Engine::new(model, CachePool::new(pool_capacity)),
             prefill_queue: PrefillQueue::with_capacity(max_queue_depth),
             active_batch: ActiveBatch::new(max_batch_size),
-            tokenizer,
+            tokenizer: Arc::new(tokenizer),
             forced_reasoning_message: std::cell::RefCell::new(None),
             sleep_idle: None,
             idle_sleep_due: false,
@@ -213,6 +213,11 @@ impl BatchScheduler {
             decode_padding: mlxcel_core::step_inputs::padding_enabled(),
             decode_graph_mode: mlxcel_core::step_graph::mode(),
             decode_graph_max_bucket: mlxcel_core::step_graph::max_bucket(),
+            decode_graph_pipeline: mlxcel_core::step_graph::pipeline_requested(),
+            admission_join: admission_join::admission_join_requested(),
+            #[cfg(test)]
+            admission_joins: 0,
+            output_worker: None,
             decode_pad_rows: Vec::new(),
             #[cfg(test)]
             decode_padded_forwards: 0,

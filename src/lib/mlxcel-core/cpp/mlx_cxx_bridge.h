@@ -58,6 +58,20 @@ struct MlxStepGraph {
         : graph(std::move(g)) {}
 };
 
+// An asynchronous readback of a launched step graph (lablup/mlxcel#3669).
+// Holds the graph, so its pinned slot outlives an eviction of the graph.
+struct MlxStepGraphRead {
+    std::shared_ptr<::mlxcel::step_graph::Graph> graph;
+    int slot;
+    uint64_t seq;
+
+    MlxStepGraphRead(
+        std::shared_ptr<::mlxcel::step_graph::Graph> g,
+        int s,
+        uint64_t q)
+        : graph(std::move(g)), slot(s), seq(q) {}
+};
+
 struct MlxStepWalk {
     std::shared_ptr<::mlxcel::step_graph::Walk> walk;
 
@@ -3094,6 +3108,12 @@ std::unique_ptr<MlxStepGraph> step_graph_capture(
 rust::String step_graph_mismatch(const MlxStepGraph& graph, const MlxStepWalk& walk);
 void step_graph_launch(const MlxStepGraph& graph);
 void step_graph_read(const MlxStepGraph& graph, rust::Slice<uint8_t> out);
+std::unique_ptr<MlxStepGraphRead> step_graph_launch_async(const MlxStepGraph& graph);
+void step_graph_read_wait(const MlxStepGraphRead& read, rust::Slice<uint8_t> out);
+std::unique_ptr<MlxArray> step_inputs_stage_i32_from_device(
+    const MlxStepInputs& s,
+    const MlxArray& src,
+    rust::Slice<const int32_t> shape);
 void step_graph_adopt(const MlxStepGraph& graph, const MlxStepWalk& walk);
 // signature, CUDA graph nodes, lazy arrays, held bytes, output address,
 // output bytes.

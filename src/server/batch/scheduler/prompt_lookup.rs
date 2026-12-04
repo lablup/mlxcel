@@ -602,9 +602,7 @@ impl BatchScheduler {
             Some(la) => {
                 // Stale id set or no longer eligible / safe: unwind the one
                 // in-flight append (I2) and decode synchronously.
-                let failed =
-                    self.apply_lookahead_trim(&la.ids, lookahead_teardown_positions(false));
-                drop(la);
+                let failed = self.unwind_stored_lookahead(la);
                 let live: Vec<SequenceId> = seq_ids
                     .iter()
                     .copied()
@@ -656,7 +654,7 @@ impl BatchScheduler {
         la: DecodeLookahead,
         seq_ids: &[SequenceId],
     ) {
-        let toks = match super::decode_tick::read_lookahead_tokens(&la.tokens) {
+        let toks = match self.read_lookahead(&la) {
             Ok(tokens) => tokens,
             Err(msg) => {
                 self.fail_lookahead_readback(la, None, &msg);

@@ -48,6 +48,37 @@ fn decode_graphs_are_cuda_only() {
     );
 }
 
+/// Pipelined replay (issue #3669) follows the decode-graph mode, so it is
+/// unreachable on Metal, ROCm and CPU whatever the environment says, and
+/// `verify` never pipelines.
+#[test]
+fn pipelined_replay_is_cuda_only_and_has_a_kill_switch() {
+    for backend in [
+        GpuBackendKind::Metal,
+        GpuBackendKind::Rocm,
+        GpuBackendKind::None,
+    ] {
+        for graphs in [None, Some("1"), Some("always"), Some("verify")] {
+            let mode = mode_from(graphs, backend, true, true);
+            for env in [None, Some("1"), Some("on")] {
+                assert!(
+                    !pipeline_from(env, mode),
+                    "{backend:?} must never pipeline decode graphs"
+                );
+            }
+        }
+    }
+    let cuda = |graphs| mode_from(graphs, GpuBackendKind::Cuda, true, true);
+    assert!(pipeline_from(None, cuda(None)));
+    assert!(pipeline_from(Some("1"), cuda(Some("always"))));
+    for off in ["0", "false", "OFF", " no "] {
+        assert!(!pipeline_from(Some(off), cuda(None)), "{off:?}");
+    }
+    assert!(!pipeline_from(None, cuda(Some("verify"))));
+    assert!(!pipeline_from(None, cuda(Some("eager"))));
+    assert!(!pipeline_from(None, cuda(Some("0"))));
+}
+
 #[test]
 fn decode_graphs_need_step_inputs_and_a_capturing_build() {
     assert_eq!(
@@ -441,6 +472,146 @@ fn an_upload_left_to_the_capture_still_reaches_the_device() {
         f32s(&graph.read_bytes().expect("read")),
         [2.0, 4.0, 6.0, 8.0]
     );
+}
+
+fn i32s(bytes: &[u8]) -> Vec<i32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+/// One step of a token chain: the next "token" of each row is its input
+/// plus one, through enough kernels to be a real graph.
+fn token_step(input: &MlxArray) -> UniquePtr<MlxArray> {
+    let one = ffi::from_slice_i32(&[1], &[1]);
+    let zero = ffi::from_slice_i32(&[0], &[1]);
+    let mut h = ffi::add(input, &one);
+    for _ in 0..8 {
+        h = ffi::add(&h, &zero);
+    }
+    h
+}
+
+/// Issue #3669: a pipelined replay feeds the next step its tokens on the
+/// device and launches it before the previous step's tokens are read. Each
+/// step reads its own tokens from its pinned copy, although the next launch
+/// of the same graph has already overwritten the output buffer, and a read
+/// whose slot a later launch reused is refused rather than answered with
+/// the later tokens.
+#[test]
+fn a_pipelined_replay_feeds_the_next_step_on_the_device() {
+    let Some(buffers) = capture_ready() else {
+        return;
+    };
+    let first = [10, 20, 30, 40];
+    let (graph, mut prev) = {
+        let _scope = buffers.begin_step().expect("begin step");
+        let x = step_inputs::stage_i32(&first, &[ROWS as i32, 1]);
+        let out = token_step(&x);
+        let walk = StepWalk::of(&out).expect("walk");
+        step_inputs::flush_active().expect("flush");
+        let graph = StepGraph::capture(&out, walk).expect("capture");
+        graph.launch().expect("launch");
+        assert_eq!(i32s(&graph.read_bytes().expect("read")), [11, 21, 31, 41]);
+        (graph, out)
+    };
+    let signature = graph.info().signature;
+
+    let mut pending = Vec::new();
+    for _ in 0..3 {
+        let _scope = buffers.begin_step().expect("begin step");
+        let x = step_inputs::stage_i32_from_device(&prev, &[ROWS as i32, 1])
+            .expect("an evaluated int32 source is staged");
+        let out = token_step(&x);
+        let walk = StepWalk::of(&out).expect("walk");
+        assert_eq!(
+            walk.signature(),
+            signature,
+            "a device-fed step keys like the host-staged one"
+        );
+        step_inputs::flush_active().expect("flush");
+        graph.matches(&walk).expect("same primitives");
+        pending.push(graph.launch_async().expect("launch"));
+        graph.adopt(&walk).expect("adopt");
+        step_inputs::mark_active_consumed();
+        prev = out;
+    }
+    // Three launches of one graph share two slots: the first read is gone.
+    assert!(pending[0].wait(ROWS).is_err(), "a reused slot is refused");
+    assert_eq!(pending[1].wait(ROWS).expect("read"), [13, 23, 33, 43]);
+    assert_eq!(pending[2].wait(ROWS).expect("read"), [14, 24, 34, 44]);
+    assert_eq!(pending[2].wait(2).expect("read"), [14, 24], "a prefix read");
+    let stats = buffers.stats();
+    assert_eq!(stats.rejected, 0);
+}
+
+/// A source without a buffer, or of another item size, is not staged, so
+/// the caller builds the input another way.
+#[test]
+fn a_device_feed_needs_an_evaluated_source_of_the_same_item_size() {
+    let Some(buffers) = capture_ready() else {
+        return;
+    };
+    let _scope = buffers.begin_step().expect("begin step");
+    let lazy = ffi::add(
+        &ffi::from_slice_i32(&[1, 2, 3, 4], &[4]),
+        &ffi::from_slice_i32(&[1], &[1]),
+    );
+    assert!(step_inputs::stage_i32_from_device(&lazy, &[4, 1]).is_none());
+    let wide = ffi::from_slice_f32(&[1.0; 4], &[4]);
+    ffi::eval(&wide);
+    let half = crate::astype(&wide, crate::dtype::FLOAT16);
+    ffi::eval(&half);
+    assert!(step_inputs::stage_i32_from_device(&half, &[4, 1]).is_none());
+    ffi::eval(&lazy);
+    assert!(step_inputs::stage_i32_from_device(&lazy, &[8, 1]).is_none());
+    let staged = step_inputs::stage_i32_from_device(&lazy, &[4, 1]).expect("staged");
+    let read = ffi::add(&staged, &ffi::from_slice_i32(&[0], &[1]));
+    ffi::eval(&read);
+    assert_eq!(i32s(&ffi::array_to_raw_bytes(&read)), [2, 3, 4, 5]);
+}
+
+/// A device-fed region keeps its device bytes when an early upload is
+/// followed by a `flush` of a later generation in the same step: the flush
+/// re-copies the whole head from the host staging slot, whose bytes for the
+/// fed region were never written, so the feed has to be copied again after
+/// it (issue #3669 review).
+#[test]
+fn a_flush_after_an_early_upload_keeps_a_device_fed_region() {
+    let Some(buffers) = capture_ready() else {
+        return;
+    };
+    // Leave known, different bytes at the head of both staging slots.
+    for _ in 0..2 {
+        let _scope = buffers.begin_step().expect("begin step");
+        let _stale = step_inputs::stage_i32(&[-7, -7, -7, -7], &[4, 1]);
+        step_inputs::flush_active().expect("flush");
+        step_inputs::mark_active_consumed();
+    }
+    let src = ffi::from_slice_i32(&[101, 102, 103, 104], &[4]);
+    ffi::eval(&src);
+    let _scope = buffers.begin_step().expect("begin step");
+    let fed = step_inputs::stage_i32_from_device(&src, &[4, 1]).expect("staged");
+    let host = step_inputs::stage_i32(&[5, 6], &[2]);
+    // Something in the step evaluates early: the first generation uploads.
+    let early = ffi::add(&host, &ffi::from_slice_i32(&[0], &[1]));
+    ffi::eval(&early);
+    assert_eq!(i32s(&ffi::array_to_raw_bytes(&early)), [5, 6]);
+    // More inputs open a second generation, which the step then flushes.
+    let later = step_inputs::stage_i32(&[8, 9], &[2]);
+    step_inputs::flush_active().expect("flush");
+    let read = ffi::add(&fed, &ffi::from_slice_i32(&[0], &[1]));
+    let read_later = ffi::add(&later, &ffi::from_slice_i32(&[0], &[1]));
+    ffi::eval(&read);
+    ffi::eval(&read_later);
+    assert_eq!(
+        i32s(&ffi::array_to_raw_bytes(&read)),
+        [101, 102, 103, 104],
+        "the flush must not leave the staging slot's bytes in a fed region"
+    );
+    assert_eq!(i32s(&ffi::array_to_raw_bytes(&read_later)), [8, 9]);
+    step_inputs::mark_active_consumed();
 }
 
 #[path = "step_graph_failure_tests.rs"]

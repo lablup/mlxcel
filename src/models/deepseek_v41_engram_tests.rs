@@ -255,3 +255,26 @@ fn image_span_blocks_look_back_so_post_span_ids_match_a_fresh_sequence() {
     // built only from the dead tokens before it.
     assert_ne!(&span[..6], &fresh[..6]);
 }
+
+#[test]
+fn two_engram_layers_hash_each_token_with_their_own_multipliers() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let mut layout = layout();
+    layout.layer_ids.push(14);
+    layout.primes.push(layout.primes[0].clone());
+    let tokens = [1_i64, 3, 4];
+    let state = NgramHashState::from_token_map(&args(), &layout, vec![0, 1, 2, 3, 4]).unwrap();
+    let input = mlxcel_core::from_slice_i64(&tokens, &[1, 3]);
+    let got = state.forward(&input, 0, &mut EngramHistory::default(), None);
+    assert_eq!(mlxcel_core::array_shape(&got), [1, 3, 2, 6]);
+    let expected: Vec<_> = hash_multipliers(&layout.layer_ids, 4, 5)
+        .iter()
+        .map(|m| expected_ids(&tokens, m))
+        .collect();
+    let actual = ids_to_vec(&got);
+    for (position, pair) in actual.chunks_exact(12).enumerate() {
+        for (layer, row) in pair.chunks_exact(6).enumerate() {
+            assert_eq!(row, &expected[layer][position * 6..(position + 1) * 6]);
+        }
+    }
+}

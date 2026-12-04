@@ -28,6 +28,7 @@ use mlxcel_core::sampling::TokenLogprobData;
 use mlxcel_core::{FinishCause, FinishHooks, FinishInput, finish_step};
 
 use super::generation_bounds::GenerationBounds;
+use super::output_thread::RoutedOutput;
 use super::sequence::{FinishReason, SequenceInfo, SequenceState, emit_decoded_piece};
 use super::stop_matcher::StopMatcher;
 use crate::server::model_provider::GenerateEvent;
@@ -110,6 +111,9 @@ pub(crate) struct SequenceFinishHooks<'s> {
     pub(crate) stop_matcher: &'s mut StopMatcher,
     pub(crate) bounds: &'s mut GenerationBounds,
     pub(crate) response_tx: &'s mpsc::Sender<GenerateEvent>,
+    /// The request's link to the output thread when it is routed (#3669):
+    /// its tokens are pushed there and detokenized off this thread.
+    pub(crate) routed: Option<&'s RoutedOutput>,
     pub(crate) tokenizer: &'s MlxcelTokenizer,
     pub(crate) logprobs: Option<TokenLogprobData>,
     pub(crate) prompt_len: usize,
@@ -119,6 +123,14 @@ pub(crate) struct SequenceFinishHooks<'s> {
 
 impl FinishHooks for SequenceFinishHooks<'_> {
     fn stop_text(&mut self, token: i32, generated_len: usize) -> bool {
+        // A routed request has no stop strings and no generation bound
+        // (`output_thread::routable`), so its text never stops it: the output
+        // thread detokenizes and streams the token, exactly as the inactive
+        // matcher below would, and the answer here is the matcher's `false`.
+        if let Some(routed) = self.routed {
+            routed.token(token, generated_len, self.logprobs.take());
+            return false;
+        }
         // Stream through the request's stop matcher (#1466): text that could
         // still become a stop string is held back, and a completed stop string
         // ends the sequence with the match excluded.
@@ -166,6 +178,7 @@ pub(crate) fn run_finish_step(
         stop_matcher,
         bounds,
         response_tx,
+        routed,
         generated_tokens,
         sampling,
         prompt_tokens,
@@ -180,6 +193,7 @@ pub(crate) fn run_finish_step(
         stop_matcher,
         bounds,
         response_tx,
+        routed: routed.as_ref(),
         tokenizer,
         logprobs,
         prompt_len: prompt_tokens.len(),

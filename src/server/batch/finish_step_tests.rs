@@ -164,6 +164,7 @@ fn make_sequence(
     let mut sampling = SamplingConfig::greedy();
     sampling.loop_detection = s.loop_detection;
     let seq = SequenceInfo {
+        routed: None,
         bounds: GenerationBounds::new(s.n_indent, None),
         retention: Default::default(),
         seq_id: SequenceId::from_raw(2168),

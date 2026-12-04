@@ -379,7 +379,8 @@ pub struct BatchScheduler {
     active_batch: ActiveBatch,
 
     // -- Tokenizer --
-    tokenizer: MlxcelTokenizer,
+    /// Shared with the output thread (#3669), which detokenizes routed rows.
+    tokenizer: Arc<MlxcelTokenizer>,
     /// Memo for the tokenized `--reasoning-budget-message` (#1470), keyed by
     /// the message text so a changed live setting re-encodes. One entry is
     /// enough: the message is a server-wide setting delivered per request.
@@ -913,6 +914,30 @@ pub struct BatchScheduler {
     /// `MLXCEL_DECODE_GRAPH_MAX_BS` resolution, `None` for no cap.
     decode_graph_max_bucket: Option<usize>,
 
+    /// Whether `MLXCEL_DECODE_GRAPH_PIPELINE` leaves pipelined decode graphs
+    /// on (#3669). Takes effect only where `decode_graph_mode` pipelines, so
+    /// never off CUDA. See [`graph_pipeline`].
+    decode_graph_pipeline: bool,
+
+    /// Whether `MLXCEL_PIPELINE_ADMISSION_JOIN` leaves admissions joining the
+    /// pipelined decode loop on (#3669). Takes effect only with pipelined
+    /// decode graphs, so never off CUDA. See [`admission_join`].
+    admission_join: bool,
+
+    /// Admission joins this scheduler ran (#3669), for tests.
+    #[cfg(test)]
+    pub(super) admission_joins: usize,
+
+    /// The worker's output thread (#3669), started by
+    /// [`Self::enable_output_thread`] on CUDA. `None` keeps every request's
+    /// detokenization and streaming on the scheduler thread.
+    ///
+    /// Keep this field after every field that holds a `SequenceInfo`
+    /// (`active_batch`, `prefill_queue`, `chunked_prefill_seq`): fields drop
+    /// in declaration order, and the worker's drop joins its thread, which
+    /// ends only once every routed row has dropped its queue handle.
+    output_worker: Option<crate::server::batch::output_thread::OutputWorker>,
+
     /// The open pad rows of [`Self::decode_padding`], reused from step to
     /// step and closed when the batch empties.
     decode_pad_rows: Vec<SequenceId>,
@@ -945,9 +970,12 @@ struct DecodeLookahead {
     /// Active sequence id set this step was built for, in batch order. The
     /// pipeline is only consumed when the next tick decodes this identical set.
     ids: Vec<SequenceId>,
-    /// `[B]` device token-id array (uint32), one per `ids` entry, already
-    /// scheduled with `async_eval`.
+    /// Device token-id array (uint32) whose first `ids.len()` entries are
+    /// the rows' tokens: `[B]` scheduled with `async_eval`, or the `[bucket]`
+    /// tokens of a pipelined decode-graph step (#3669), pad rows last.
     tokens: UniquePtr<mlxcel_core::MlxArray>,
+    /// How the tokens reach the host; see [`graph_pipeline`].
+    read: graph_pipeline::LookaheadRead,
 }
 
 /// Pure decision: may the lookahead pipeline stay engaged for the next tick?
@@ -1163,15 +1191,18 @@ fn validate_dense_detached_kv_modes_against_table(
 }
 
 mod admission;
+mod admission_join;
 mod admission_watermark;
 mod block_reclaim;
 mod budgeted_step;
 mod config;
 mod decode_graphs;
 mod decode_tick;
+mod graph_pipeline;
 mod handoff;
 #[path = "../scheduler.rs"]
 mod mtp_dispatch;
+mod output_routing;
 mod pad_trim;
 mod paged_layout;
 mod paged_sliding;
