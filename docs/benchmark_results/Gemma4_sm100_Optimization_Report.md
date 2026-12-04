@@ -876,6 +876,25 @@ The ModelOpt NVFP4 export ships a static activation `input_scale` per projection
 
 From this step on, measurements without `MLXCEL_NVFP4_W4A4_MLP` are W4A4 and W16 arms set it to `0`.
 
+## Step 43: a multi-row direct GEMV for the eight-row step (parked)
+
+At eight requests the server's step took 10.3 ms for 9.8 ms of kernels (nsys, three rounds of eight concurrent 512x128 greedy requests). The attention projections, whose weights are bf16 in this checkpoint, leave the direct GEMV at more than one row and go to cuBLAS: split-K `nvjet` GEMMs plus `splitKreduce`, about 4.1 ms a step against 2.8 ms for the same weights at one row. `gemv_direct_rows` took 2 to 8 rows on sm_100: one weight row per CTA in `pick_row_layout`'s layout, held in registers and dotted with every activation row, each row summed in the one-row kernel's order, so a batched row is bit for bit that row alone (and its test fails under cuBLAS). At eight rows it was slower: o_proj 35.9 us against cuBLAS's 16.3, the step 14.3 ms, `serving_compare` c=8 261.4 against 303.8 tok/s. Eight FMAs per weight element on the CUDA cores cap it below the tensor-core GEMM. Parked as `cuda-gemv-multi-row.patch`; two to four rows were not measured.
+
+## Step 44: the split attention kernel scores four keys at a time
+
+The same profile had the FP8 split attention at 26.7 us per sliding layer and 33.2 us per global layer at eight rows, against 5.9 and 11.3 at one. Each warp took two keys per iteration, and each key went through its own lane reduction, running-max update and rescale of the accumulators, a serial chain per key. More CTAs per SM (8, 16) or more keys in flight alone barely moved it (U=4: 23.2 us; eight CTAs per SM: 26.0). Now each warp loads four keys, scores them together (the four reductions interleave), and folds them into the running softmax with one max and one rescale; keys past the slice are zero-filled and weighted by exp2(-inf).
+
+| Keys per warp iteration (nsys, server) | sliding, 8 rows | global, 8 rows | step, 8 rows | bench decode, 1 row |
+|---|---|---|---|---|
+| 2, per-key update (Step 41) | 26.7 us | 33.2 us | 10.28 ms | 134.57 tok/s |
+| 2, block update | 22.7 us | 31.4 us | 10.06 ms | 134.57 |
+| 4, block update (default) | 19.0 us | 27.1 us | 9.83 ms | 134.73 |
+| 8, block update | 18.8 us | 25.5 us | 9.78 ms | 126.14 |
+
+Eight keys cost one request 6%, so the kernel takes four. The summation order of the softmax changes. Logit trace at W4A16 (`MLXCEL_NVFP4_W4A4_MLP=0`) on docs/architecture.md, 256 positions, dense ring as the reference (the Step 37 reference trace): 0 of 168 decided positions disagree (largest gap at a disagreement 1.84), where the Step 37 kernel disagreed at 1 of 168. At the W4A4 default on README.md, the kernel before and after this change disagree at 19 of 161 decided positions: the FP4 activation quantization turns small attention differences into different quantized inputs, so W4A4 traces are far noisier than W4A16 ones for any change in front of the MLP. The paged split tests (RMS about 4.9e-4 against the gathered window) and the bit-identity test of Step 41 pass.
+
+Server, `serving_compare` 512x128 greedy: c=1 TPOT 7.56 and 7.55 ms (unchanged), c=8 435.5 and 435.1 output tok/s, TPOT 14.28 and 14.26 ms, against 303.8 tok/s and 21.06 ms at Step 41. The step itself only went from 10.28 to 9.83 ms; Step 41's c=8 run had a median TPOT of 16.65 ms under its 21.06 mean, so slow requests inflated it, and this run's median is 14.26. What removed them is not isolated.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
@@ -926,7 +945,7 @@ More cores shorten only the parallel MLX part; the single-core Rust phase domina
 | Decode-graph replay (#3668) in the raw-completion engine, to remove the per-step MLX graph rebuild | done, Step 38 (W4A4 115.6 to 129.5 tok/s; W16 108.5 to 107); needed `is_equivalent` on the W4A4 primitive and device copies of captured constants |
 | Server per-step overhead (c=1 greedy TPOT 12.3 ms against 7.7 ms a token in the bench) | done, Steps 40 and 41: the per-slot KV bound kept every `--parallel` launch off the pipeline, and the FP8 split kernel decoded E4M3 in software (c=1 greedy 7.56 ms) |
 | W4A4 as the default for ModelOpt NVFP4 | done, Step 42 (sm_100 only; GB10 needs an SM120 port, MXFP4 has no activation scale) |
-| Server c=8 (21 ms a step for eight rows against SGLang's about 8.7 ms) | open, Step 41 |
+| Server c=8 (21 ms a step for eight rows against SGLang's about 8.7 ms) | partly, Steps 43 and 44: multi-row GEMV slower than cuBLAS at eight rows (parked); four keys per warp with one softmax update in the split attention (c=8 303.8 to 435.5 tok/s, TPOT 14.3 ms); open: attention projections on cuBLAS split-K (about 4 ms a step), prefill interleaving |
 | Server decode graphs for sampled (non-greedy) requests | open, Step 41 (9.93 ms against 7.56 greedy) |
 | Next-layer input norm fused on the paged decode path (`forward_batched_decode`), plus the final norm | done, Step 39 (W4A4 129.4 to 134.3, W16 106.8 to 110.3 tok/s; bit-identical) |
 | Remaining gap to SGLang per layer: MLP W4A4 path (43 against 71 to 94 us), attention prologue with FP8 KV, norm count, one-stream ordering | open, Step 18 table |

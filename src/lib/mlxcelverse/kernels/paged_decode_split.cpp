@@ -24,10 +24,11 @@
 // merge kernel folds the pages. On a B200 it took 12 to 27 us per Gemma 4 31B
 // layer at 80 to 600 keys, where the dense kernels take 5.5 + 3.2 us at 768.
 // Here one CTA of four warps owns one KV head, up to four of its query heads
-// and one slice of the keys; each warp reads its keys as 16-byte vectors, two
-// keys in flight, and the number of slices is fixed by the batch and the head
-// count (about four CTAs per SM), not by the context, so a captured decode
-// graph keeps its launch shape as the context grows.
+// and one slice of the keys; each warp reads its keys as 16-byte vectors, four
+// keys in flight, scores the four together and folds them into the running
+// softmax with one max and one rescale, and the number of slices is fixed by
+// the batch and the head count (about four CTAs per SM), not by the context,
+// so a captured decode graph keeps its launch shape as the context grows.
 
 #include "paged_decode_split.h"
 
@@ -117,7 +118,10 @@ constexpr const char* SPLIT_SOURCE = R"(
     constexpr int D = Dim;
     constexpr int VPT = D / 32;
     constexpr int W = 4;
-    constexpr int U = 2;
+    // Keys per warp per iteration. Gemma 4 31B FP8 pool on a B200: at eight
+    // rows 4 takes the sliding layer from 22.7 to 19.0 us and 8 to 18.8, but
+    // 8 costs one request 6% (134.6 against 126.1 tok/s), 4 nothing.
+    constexpr int U = 4;
     constexpr int KB = VPT * (int)sizeof(k_pool[0]);
     constexpr int VEC = KB >= 16 ? 16 : 8;
     constexpr int NV = KB / VEC;
@@ -211,43 +215,78 @@ constexpr const char* SPLIT_SOURCE = R"(
                     kr[u][i] = __ldg(kp + i);
                     vr[u][i] = __ldg(vp + i);
                 }
+            } else {
+                // Past the slice: zero bytes (a finite value in every KV
+                // dtype), weighted by exp2(-inf) = 0 below.
+                #pragma unroll
+                for (int i = 0; i < NV; i++) {
+                    kr[u][i] = kv_vec_t{};
+                    vr[u][i] = kv_vec_t{};
+                }
+            }
+        }
+        // The scores of this block's U keys first, independent of each
+        // other, then one running-max update and one rescale for the block.
+        float kf[U][VPT];
+        float sc[U][G];
+        #pragma unroll
+        for (int u = 0; u < U; u++) {
+            mlxcel_kv_to_f32<VPT>(reinterpret_cast<decltype(k_pool)>(&kr[u][0]), kf[u]);
+            #pragma unroll
+            for (int g = 0; g < G; g++) {
+                float acc = 0.f;
+                #pragma unroll
+                for (int j = 0; j < VPT; j++) {
+                    acc += qv[g][j] * kf[u][j];
+                }
+                sc[u][g] = acc;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off /= 2) {
+            #pragma unroll
+            for (int u = 0; u < U; u++) {
+                #pragma unroll
+                for (int g = 0; g < G; g++) {
+                    sc[u][g] += __shfl_xor_sync(0xffffffffu, sc[u][g], off);
+                }
             }
         }
         #pragma unroll
         for (int u = 0; u < U; u++) {
-            if (t + u * W < t1) {
-                // Each key and value decoded once, for every query head.
-                float kf[VPT], vf[VPT];
-                mlxcel_kv_to_f32<VPT>(reinterpret_cast<decltype(k_pool)>(&kr[u][0]), kf);
-                mlxcel_kv_to_f32<VPT>(reinterpret_cast<decltype(v_pool)>(&vr[u][0]), vf);
-                float sc[G];
+            if (t + u * W >= t1) {
                 #pragma unroll
                 for (int g = 0; g < G; g++) {
-                    float acc = 0.f;
-                    #pragma unroll
-                    for (int j = 0; j < VPT; j++) {
-                        acc += qv[g][j] * kf[j];
-                    }
-                    sc[g] = acc;
+                    sc[u][g] = -INFINITY;
                 }
+            }
+        }
+        #pragma unroll
+        for (int g = 0; g < G; g++) {
+            float nm = m[g];
+            #pragma unroll
+            for (int u = 0; u < U; u++) {
+                nm = fmaxf(nm, sc[u][g]);
+            }
+            const float f = exp2f(m[g] - nm);
+            m[g] = nm;
+            l[g] *= f;
+            #pragma unroll
+            for (int j = 0; j < VPT; j++) {
+                o[g][j] *= f;
+            }
+        }
+        #pragma unroll
+        for (int u = 0; u < U; u++) {
+            float vf[VPT];
+            mlxcel_kv_to_f32<VPT>(reinterpret_cast<decltype(v_pool)>(&vr[u][0]), vf);
+            #pragma unroll
+            for (int g = 0; g < G; g++) {
+                const float p = exp2f(sc[u][g] - m[g]);
+                l[g] += p;
                 #pragma unroll
-                for (int off = 16; off > 0; off /= 2) {
-                    #pragma unroll
-                    for (int g = 0; g < G; g++) {
-                        sc[g] += __shfl_xor_sync(0xffffffffu, sc[g], off);
-                    }
-                }
-                #pragma unroll
-                for (int g = 0; g < G; g++) {
-                    const float nm = fmaxf(m[g], sc[g]);
-                    const float f = exp2f(m[g] - nm);
-                    const float p = exp2f(sc[g] - nm);
-                    m[g] = nm;
-                    l[g] = l[g] * f + p;
-                    #pragma unroll
-                    for (int j = 0; j < VPT; j++) {
-                        o[g][j] = o[g][j] * f + p * vf[j];
-                    }
+                for (int j = 0; j < VPT; j++) {
+                    o[g][j] += p * vf[j];
                 }
             }
         }
