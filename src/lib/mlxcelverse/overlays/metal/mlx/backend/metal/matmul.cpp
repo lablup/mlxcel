@@ -3,10 +3,13 @@
 // Modified from upstream MLX 6371f1ce724c2b48928fe5e2c32d5d16266d8c45 mlx/backend/metal/matmul.cpp
 //
 // Why it exists (lablup/mlxcel#2587). Generation 15 and later send a dense
-// float16/bfloat16 product with M >= 2 rows to `gemv_wide`. Older generations
-// are excluded from it and fall to the steel GEMM tile, whose cost is flat in
-// M but 2.5 to 5 times a one-row GEMV at batched decode shapes on M1 Ultra, so
-// a two-row decode step cost more than two one-row steps. This runs those few
+// float16/bfloat16/float32 product with M >= 2 rows to `gemv_wide` (float32
+// since ml-explore/mlx#4977). Older generations are excluded from it and fall
+// to the steel GEMM tile, whose cost is flat in M but 2.5 to 5 times a one-row
+// GEMV at batched decode shapes on M1 Ultra, so a two-row decode step cost
+// more than two one-row steps. That was measured before ml-explore/mlx#4961
+// gave few-row products a 32x32 steel tile; this branch runs first, so rows up
+// to the cap never reach that tile. This runs those few
 // rows through the existing GEMV kernel as a batch: one dispatch, grid depth M,
 // the vector stride set to a row and the matrix stride to 0. Each row is
 // computed exactly as it is alone.
