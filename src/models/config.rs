@@ -253,7 +253,8 @@ where
 /// the accessors below rather than failing deserialization, which matters for a
 /// family that reads the block out of an inherited sub-config.
 ///
-/// Used by: `crate::models::deepseek::ModelArgs` (issue #975)
+/// Used by: `crate::models::deepseek::ModelArgs` (issue #975),
+///          `crate::models::whisper::WhisperQuantization::from_config`
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct QuantizationArgs {
     #[serde(default)]
@@ -295,7 +296,8 @@ impl QuantizationArgs {
     ///
     /// Used by: `crate::models::deepseek::ModelArgs::quantization_mode`
     ///          (issue #975), which is also the family that adopted this whole
-    ///          struct rather than declaring another private `Quantization`
+    ///          struct rather than declaring another private `Quantization`;
+    ///          `crate::models::whisper::WhisperQuantization::from_config`
     pub fn get_mode(&self) -> Result<&str, String> {
         let mode = self.mode.as_deref().unwrap_or("affine");
         mlxcel_core::layers::validate_quantization_mode(mode)?;

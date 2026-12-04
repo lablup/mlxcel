@@ -217,7 +217,11 @@ mod tests {
             "normalizer": null, "pre_tokenizer": null, "post_processor": null, "decoder": null,
             "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null, "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false, "vocab": {"a": 0, " ": 1, "b": 2}, "merges": []}
         }"#;
-        WhisperTokenizer::from_tokenizer(Tokenizer::from_bytes(json.as_bytes()).unwrap()).unwrap()
+        WhisperTokenizer::from_tokenizer(
+            Tokenizer::from_bytes(json.as_bytes()).unwrap(),
+            crate::models::whisper::tokenizer::MULTILINGUAL_MIN_N_VOCAB,
+        )
+        .unwrap()
     }
 
     #[test]

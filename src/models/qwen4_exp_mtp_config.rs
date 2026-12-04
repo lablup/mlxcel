@@ -37,7 +37,8 @@
 use serde_json::{Map, Value, json};
 
 use mlxcel_core::drafter::{
-    DrafterError, QWEN4_EXP_MODEL_TYPE, QWEN4_EXP_MTP_MODEL_TYPE, strip_qwen4_exp_mtp_prefix,
+    DrafterError, QWEN4_EXP_FAMILY_MODEL_TYPES, QWEN4_EXP_MODEL_TYPE, QWEN4_EXP_MTP_MODEL_TYPE,
+    is_qwen4_exp_family_model_type, strip_qwen4_exp_mtp_prefix,
 };
 
 use super::qwen4_exp::config::QWEN_SPARSE_ATTENTION;
@@ -67,6 +68,10 @@ pub struct Qwen4ExpMtpConfig {
     /// The target text config resolved with the head's layer layout: one QSA
     /// layer at index 0, no PLE.
     pub layer: ResolvedQwen4ExpConfig,
+    /// Block extent of the vendor block FP8 the config declares (issue
+    /// #3768): the head's `.weight_scale_inv` experts are requantized to
+    /// `mxfp8` before stacking. `None` for every other checkpoint.
+    pub fp8_block: Option<usize>,
 }
 
 impl Qwen4ExpMtpConfig {
@@ -129,6 +134,14 @@ impl Qwen4ExpMtpConfig {
         {
             text.insert("quantization".to_string(), quantization.clone());
         }
+        // A vendor block-FP8 head loads its requantized experts as mxfp8 and
+        // everything else dense, as the target does.
+        let fp8 = super::qwen4_exp::fp8::detect(full)?;
+        if let Some(detected) = fp8
+            && !text.contains_key("quantization")
+        {
+            text.insert("quantization".to_string(), detected.effective_config());
+        }
         text.insert("num_hidden_layers".to_string(), json!(1));
         text.insert("layer_types".to_string(), json!([QWEN_SPARSE_ATTENTION]));
         text.insert("full_attention_interval".to_string(), json!(1));
@@ -139,7 +152,9 @@ impl Qwen4ExpMtpConfig {
             .and_then(Value::as_bool)
             .or_else(|| object.get("tie_word_embeddings").and_then(Value::as_bool))
             .unwrap_or(false);
-        let config: Qwen4ExpConfig = serde_json::from_value(Value::Object(text))
+        let mut text = Value::Object(text);
+        super::qwen4_exp::config::normalize_qwen4_moe_text_config(&mut text);
+        let config: Qwen4ExpConfig = serde_json::from_value(text)
             .map_err(|error| format!("Qwen4ExpMtpConfig.text_config: {error}"))?;
         let layer = config
             .resolve()
@@ -148,6 +163,7 @@ impl Qwen4ExpMtpConfig {
             block_size,
             tie_word_embeddings,
             layer,
+            fp8_block: fp8.map(|detected| detected.block_rows),
         })
     }
 
@@ -168,10 +184,11 @@ impl Qwen4ExpMtpConfig {
             .as_object()
             .ok_or_else(|| "Qwen4ExpMtpConfig: config.json must be a JSON object".to_string())?;
         let model_type = object.get("model_type").and_then(Value::as_str);
-        if model_type != Some(QWEN4_EXP_MODEL_TYPE) {
+        if !model_type.is_some_and(is_qwen4_exp_family_model_type) {
             return Err(format!(
                 "Qwen4ExpMtpConfig: an embedded MTP head is read from a {QWEN4_EXP_MODEL_TYPE:?} \
-                 target config, got model_type {model_type:?}"
+                 family target config ({QWEN4_EXP_FAMILY_MODEL_TYPES:?}), got model_type \
+                 {model_type:?}"
             ));
         }
         let mut text: Map<String, Value> = object
@@ -197,6 +214,9 @@ impl Qwen4ExpMtpConfig {
         drafter.insert("block_size".to_string(), json!(EMBEDDED_HEAD_BLOCK_SIZE));
         if let Some(tie) = object.get("tie_word_embeddings") {
             drafter.insert("tie_word_embeddings".to_string(), tie.clone());
+        }
+        if let Some(fp8) = object.get("quantization_config") {
+            drafter.insert("quantization_config".to_string(), fp8.clone());
         }
         drafter.insert("text_config".to_string(), Value::Object(text));
         Self::from_json(&Value::Object(drafter))

@@ -362,6 +362,53 @@ impl Attention {
         self.o_proj.forward(&attn_out)
     }
 
+    /// One-shot attention over the whole sequence at explicit positions, with
+    /// no KV cache: `cos` and `sin` are `[B, 1, T, head_dim]` rotate-half
+    /// tables in the activation dtype (see
+    /// [`Qwen3TextEncoder::hidden_states_at`](crate::imagegen::Qwen3TextEncoder::hidden_states_at)),
+    /// applied as `q * cos + rotate_half(q) * sin` in that dtype, which is how
+    /// mlx-vlm's Qwen3-VL language model applies a position table. `mask` is
+    /// an additive `[B, 1, T, T]` bias. The tables replace this layer's own
+    /// RoPE settings: `rope_freqs` and `rope_mscale` are not applied, so a
+    /// caller with a scaled RoPE builds them into the tables.
+    ///
+    /// Used by: `TransformerBlock::forward_at_positions` (image-generation
+    /// text conditioners whose padded tokens sit at chosen positions).
+    pub fn forward_at_positions(
+        &self,
+        x: &MlxArray,
+        cos: &MlxArray,
+        sin: &MlxArray,
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        let shape = mlxcel_core::array_shape(x);
+        let (b, l) = (shape[0], shape[1]);
+        let (q, k, v) = self.qkv_proj.forward(x);
+        let q = mlxcel_core::reshape(&q, &[b, l, self.num_heads, self.head_dim]);
+        let k = mlxcel_core::reshape(&k, &[b, l, self.num_kv_heads, self.head_dim]);
+        let v = mlxcel_core::reshape(&v, &[b, l, self.num_kv_heads, self.head_dim]);
+        let q = mlxcel_core::transpose_axes(&self.q_norm.forward(&q), &[0, 2, 1, 3]);
+        let k = mlxcel_core::transpose_axes(&self.k_norm.forward(&k), &[0, 2, 1, 3]);
+        let v = mlxcel_core::transpose_axes(&v, &[0, 2, 1, 3]);
+        let rotate = |t: &MlxArray| {
+            let half = self.head_dim / 2;
+            let s = mlxcel_core::array_shape(t);
+            let x1 = mlxcel_core::slice(t, &[0, 0, 0, 0], &[s[0], s[1], s[2], half]);
+            let x2 = mlxcel_core::slice(t, &[0, 0, 0, half], &[s[0], s[1], s[2], s[3]]);
+            let rotated = mlxcel_core::concatenate(&mlxcel_core::negative(&x2), &x1, -1);
+            mlxcel_core::add(
+                &mlxcel_core::multiply(t, cos),
+                &mlxcel_core::multiply(&rotated, sin),
+            )
+        };
+        let (q, k) = (rotate(&q), rotate(&k));
+        let mask = mask.map(|m| mlxcel_core::astype(m, mlxcel_core::array_dtype(&q)));
+        let out = mlxcel_core::layers::attention(&q, &k, &v, self.scale, mask.as_deref(), 0.0, 0);
+        let out = mlxcel_core::transpose_axes(&out, &[0, 2, 1, 3]);
+        let out = mlxcel_core::reshape(&out, &[b, l, self.num_heads * self.head_dim]);
+        self.o_proj.forward(&out)
+    }
+
     pub fn from_weights(
         weights: &WeightMap,
         args: &ModelArgs,
@@ -515,6 +562,25 @@ impl TransformerBlock {
         let h = mlxcel_core::add(x, &attn_out);
 
         // Pre-norm FFN
+        let normed = self.post_attention_layernorm.forward(&h);
+        let ff_out = self.mlp.forward(&normed);
+        mlxcel_core::add(&h, &ff_out)
+    }
+
+    /// [`Self::forward`] with the attention at explicit positions and no KV
+    /// cache; see [`Attention::forward_at_positions`].
+    ///
+    /// Used by: `imagegen::Qwen3TextEncoder::hidden_states_at` (FLUX.3).
+    pub fn forward_at_positions(
+        &self,
+        x: &MlxArray,
+        cos: &MlxArray,
+        sin: &MlxArray,
+        mask: Option<&MlxArray>,
+    ) -> UniquePtr<MlxArray> {
+        let normed = self.input_layernorm.forward(x);
+        let attn_out = self.self_attn.forward_at_positions(&normed, cos, sin, mask);
+        let h = mlxcel_core::add(x, &attn_out);
         let normed = self.post_attention_layernorm.forward(&h);
         let ff_out = self.mlp.forward(&normed);
         mlxcel_core::add(&h, &ff_out)

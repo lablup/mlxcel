@@ -169,3 +169,12 @@ fn candidate_selection_newest_is_the_last_visible_block() {
         assert_eq!(got[index], expected, "index {index}: {got:?}");
     }
 }
+
+#[test]
+fn candidate_selection_pads_a_partial_final_block() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let scores = mlxcel_core::full_f32(&[1, 1, 9], 1.0, mlxcel_core::dtype::FLOAT32);
+    let lens = mlxcel_core::from_slice_i32(&[9], &[1]);
+    let mask = select_candidate_blocks(&scores, &lens, 8, 1);
+    assert_eq!(mask_values(&mask), [0., 0., 0., 0., 0., 0., 0., 0., 1.]);
+}

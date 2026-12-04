@@ -26,8 +26,9 @@
 //!    it. The test asserts the selected set, so a zero fill fails it.
 //! 4. **Sanitize**, which splits `kv_b_proj` and drops the MTP trailer layer.
 //!
-//! A fifth test pins the named refusal of `BailingMoeV3ForCausalLM`, the
-//! Ling-3.x stack that shares this `model_type`.
+//! A fifth test pins the dispatch of `BailingMoeV3ForCausalLM`, the Ling-3.x
+//! stack that shares this `model_type`, to the separate `bailing_moe_v3`
+//! decoder.
 
 use super::{
     ModelArgs, Quantization, TokenIdField, chunked_prefill_enabled_from, sanitize_weights,
@@ -479,20 +480,20 @@ fn sanitize_splits_kv_b_proj_and_drops_the_mtp_layer() {
     );
 }
 
-// 5. The Ling-3.x refusal.
+// 5. The Ling-3.x dispatch.
 
 #[test]
-fn bailing_moe_v3_config_is_refused_by_name() {
+fn bailing_moe_v3_config_selects_the_v3_decoder() {
+    // Ling-3.0 shares this `model_type` but is the KDA + head-gated MLA stack
+    // (#2385); `architectures` routes it to its own decoder, never this one.
     let v = json!({
         "model_type": "bailing_hybrid",
         "architectures": ["BailingMoeV3ForCausalLM"],
     });
-    let error = bailing_hybrid_model_type(&v).unwrap_err().to_string();
-    assert!(
-        error.contains("Ling-3.0 (bailing_moe_v3) is not supported yet"),
-        "{error}"
+    assert_eq!(
+        bailing_hybrid_model_type(&v).unwrap(),
+        crate::models::ModelType::BailingMoeV3
     );
-    assert!(!error.is_empty());
 }
 
 #[test]
@@ -532,7 +533,7 @@ fn bailing_hybrid_detection_reads_architectures() {
 #[test]
 fn detection_end_to_end_does_not_load_v3_as_bailing_hybrid() {
     // The dispatch path, not just the helper: a directory whose config.json is
-    // the V3 architecture under this model_type must fail detection.
+    // the V3 architecture under this model_type must not detect as this family.
     let dir = temp_path("v3");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -544,12 +545,9 @@ fn detection_end_to_end_does_not_load_v3_as_bailing_hybrid() {
         .to_string(),
     )
     .unwrap();
-    let error = crate::models::detection::get_model_type(&dir)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("Ling-3.0 (bailing_moe_v3) is not supported yet"),
-        "{error}"
+    assert_eq!(
+        crate::models::detection::get_model_type(&dir).unwrap(),
+        crate::models::ModelType::BailingMoeV3
     );
     std::fs::remove_dir_all(&dir).unwrap();
 
@@ -720,6 +718,67 @@ fn validate_weights_rejects_a_mis_shaped_absorbed_plane_and_expert_bias() {
     weights.insert("model.layers.1.mlp.gate.expert_bias".into(), zeros(&[3]));
     let error = validate_weights(&weights, &args).unwrap_err();
     assert!(error.contains("expert_bias"), "{error}");
+}
+
+/// `embed_q` is `[H, kv_lora_rank, qk_nope_head_dim]`, the layout
+/// `split_kv_b_proj` produces and mlx-lm's `MultiLinear(nope, kv_lora, H)`
+/// stores. `tiny_config` sets `kv_lora_rank == qk_nope_head_dim`, which hides
+/// an axis swap, so this walks unequal pairs on both sides plus Ling-2.6-flash's
+/// 4:1 ratio (512 / 128) and an extreme 8:1, for the pre-split layout the
+/// mlx-community conversion ships and for a raw `kv_b_proj` that
+/// `sanitize_weights` splits itself.
+#[test]
+fn validate_weights_reads_embed_q_as_kv_lora_by_nope() {
+    for (kv_lora, nope) in [(2, 2), (4, 2), (2, 4), (8, 2), (8, 1)] {
+        let mut args = tiny_config();
+        args.kv_lora_rank = kv_lora;
+        args.qk_nope_head_dim = nope;
+        args.validate().unwrap();
+        let heads = args.num_attention_heads as i32;
+        let v = args.v_head_dim as i32;
+        let (kv_lora, nope) = (kv_lora as i32, nope as i32);
+        let case = format!("kv_lora_rank {kv_lora}, qk_nope_head_dim {nope}");
+
+        // Pre-split planes.
+        let mut weights = tiny_weights(&args);
+        assert_eq!(
+            mlxcel_core::array_shape(&weights["model.layers.1.attention.embed_q.weight"]),
+            vec![heads, kv_lora, nope],
+            "{case}"
+        );
+        validate_weights(&weights, &args).unwrap_or_else(|e| panic!("{case}: {e}"));
+        // The transposed plane is a different matmul, so it must still be
+        // refused whenever the two widths differ.
+        if kv_lora != nope {
+            weights.insert(
+                "model.layers.1.attention.embed_q.weight".into(),
+                filled(&[heads, nope, kv_lora]),
+            );
+            let error = validate_weights(&weights, &args).unwrap_err();
+            assert!(error.contains("embed_q"), "{case}: {error}");
+        }
+
+        // Raw `kv_b_proj` (`[H * (nope + v), kv_lora]`), split by sanitize.
+        let mut weights = tiny_weights(&args);
+        weights.remove("model.layers.1.attention.embed_q.weight");
+        weights.remove("model.layers.1.attention.unembed_out.weight");
+        weights.insert(
+            "model.layers.1.attention.kv_b_proj.weight".into(),
+            filled(&[heads * (nope + v), kv_lora]),
+        );
+        let weights = sanitize_weights(weights, &args).unwrap();
+        assert_eq!(
+            mlxcel_core::array_shape(&weights["model.layers.1.attention.embed_q.weight"]),
+            vec![heads, kv_lora, nope],
+            "{case}"
+        );
+        assert_eq!(
+            mlxcel_core::array_shape(&weights["model.layers.1.attention.unembed_out.weight"]),
+            vec![heads, v, kv_lora],
+            "{case}"
+        );
+        validate_weights(&weights, &args).unwrap_or_else(|e| panic!("{case}: {e}"));
+    }
 }
 
 #[test]
@@ -972,6 +1031,40 @@ fn synthetic_forward_runs_prefill_and_decode_over_both_layer_kinds() {
     assert!(model.supports_snapshot_reuse());
     assert!(!model.supports_padded_prefill());
     assert!(!model.supports_chunked_prefill());
+}
+
+/// Ling-2.6-flash has `kv_lora_rank` 512 and `qk_nope_head_dim` 128. With the
+/// two widths unequal the model has to load and run both MLA paths: the
+/// materializing prefill (`embed_q` applied to the latent without a transpose)
+/// and the absorbed decode (`embed_q` applied to the nope query).
+#[test]
+fn synthetic_forward_runs_with_kv_lora_rank_unequal_to_nope() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    use mlxcel_core::generate::LanguageModel;
+
+    let mut args = tiny_config();
+    args.kv_lora_rank = 8;
+    args.qk_nope_head_dim = 2;
+    args.validate().unwrap();
+    let weights = tiny_weights(&args);
+    let model = super::BailingHybridModel::from_weights(&weights, &args).unwrap();
+
+    let prompt = mlxcel_core::from_slice_i32(&[1, 2, 3], &[1, 3]);
+    let mut caches = model.make_caches();
+    let logits = model.forward(&prompt, &mut caches, None);
+    assert_eq!(
+        mlxcel_core::array_shape(&logits),
+        vec![1, 3, args.vocab_size as i32]
+    );
+    assert_finite(&logits, "prefill logits");
+
+    let token = mlxcel_core::from_slice_i32(&[4], &[1, 1]);
+    let logits = model.forward(&token, &mut caches, None);
+    assert_eq!(
+        mlxcel_core::array_shape(&logits),
+        vec![1, 1, args.vocab_size as i32]
+    );
+    assert_finite(&logits, "decode logits");
 }
 
 #[test]

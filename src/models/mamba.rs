@@ -35,7 +35,7 @@ use super::ssm_layer_state::{LayerStateCodec, LentStates, check_forward_rows, re
 use crate::models::gpt2::validate_embedding_table;
 
 /// Parse eos_token_id from config.json. Can be a single int, an array of ints, or absent.
-/// Used by: Mamba, Mamba2
+/// Used by: Mamba, Mamba2, Falcon-H1, PLaMo 2, GraniteMoeHybrid, GraniteMoE
 pub fn parse_eos_token_ids(value: &Option<serde_json::Value>, default: i32) -> Vec<i32> {
     match value {
         Some(serde_json::Value::Number(n)) => vec![n.as_i64().unwrap_or(default as i64) as i32],

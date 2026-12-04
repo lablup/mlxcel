@@ -1806,6 +1806,8 @@ pub(crate) fn dflash_target_exactness_allows(
         LoadedModel::MuseGlimmerVLM(m) => m.exactness_allows(bs),
         LoadedModel::Laguna(m) => m.exactness_allows(bs),
         LoadedModel::Inkling2VLM(m) => m.exactness_allows(bs),
+        LoadedModel::DeepSeekV41(m) => m.exactness_allows(bs),
+        LoadedModel::DeepSeekV41VLM(m) => m.exactness_allows(bs),
         LoadedModel::Raon1Mini(m) => m.exactness_allows(bs),
         _ => return None,
     })
@@ -1846,6 +1848,12 @@ pub(crate) fn dflash_target_supports_batched(model: &LoadedModel) -> Option<bool
         }
         LoadedModel::Inkling2VLM(_) => {
             <crate::vision::Inkling2VlModel as DFlashTargetModel>::supports_batched()
+        }
+        LoadedModel::DeepSeekV41(_) => {
+            <crate::models::DeepSeekV41Model as DFlashTargetModel>::supports_batched()
+        }
+        LoadedModel::DeepSeekV41VLM(_) => {
+            <crate::vision::DeepSeekV41VlModel as DFlashTargetModel>::supports_batched()
         }
         LoadedModel::Raon1Mini(_) => {
             <crate::models::Raon1MiniModel as DFlashTargetModel>::supports_batched()
@@ -2095,6 +2103,8 @@ fn run_dflash_burst(
         LoadedModel::MuseGlimmerVLM(m) => drive!(m),
         LoadedModel::Laguna(m) => drive!(m),
         LoadedModel::Inkling2VLM(m) => drive!(m),
+        LoadedModel::DeepSeekV41(m) => drive!(m),
+        LoadedModel::DeepSeekV41VLM(m) => drive!(m),
         LoadedModel::Raon1Mini(m) => drive!(m),
         _ => {
             // Unreachable per the variant gate above. Defensive arm

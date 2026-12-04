@@ -170,3 +170,83 @@ fn depth_pro_2_resolves_to_its_dense_loader() {
         crate::vision::dense::depth_pro_2::load as FamilyLoader
     ));
 }
+
+/// The published `speridlabs/idol` config (revision 2731c229), which has no
+/// `model_type`.
+const IDOL_CONFIG: &str = r#"{
+  "denoiser": {"name": "LatentSeqMMFlowModel", "args": {"q_token_length": 8192,
+    "in_channels": 16, "cam_channels": 5, "model_channels": 1024, "cond_channels": 1280,
+    "cond2_channels": 128, "num_blocks": 24, "num_refiner_blocks": 2, "num_heads": 16,
+    "mlp_ratio": 4}},
+  "decoder": {"name": "OctreeProbabilityFixedlenDecoder", "args": {"model_channels": 1024,
+    "cond_channels": 16, "num_blocks": 4, "num_heads": 16, "mlp_ratio": 4}},
+  "decoder_gs": {"name": "GaussianFixedlenDecoder", "args": {"in_channels": 3,
+    "model_channels": 1024, "cond_channels": 16, "num_blocks": 16, "num_heads": 16,
+    "mlp_ratio": 4, "representation_config": {"num_gaussians": 32, "lr": {"_xyz": 1.0,
+    "_features_dc": 1.0, "_opacity": 1.0, "_scaling": 1.0, "_rotation": 0.1},
+    "perturbe_size": 1.5, "3d_filter_kernel_size": 0.0009, "scaling_bias": 0.004,
+    "opacity_bias": 0.1}}},
+  "image_size": 1024,
+  "max_voxel_level": 8,
+  "image_encoders": {"dinov3": "facebook/dinov3-vith16plus-pretrain-lvd1689m",
+    "flux2_vae": "black-forest-labs/FLUX.2-dev"}
+}"#;
+
+#[test]
+fn idol_config_without_model_type_resolves_structurally() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("config.json"), IDOL_CONFIG)?;
+    assert_eq!(checkpoint_model_type(dir.path())?, "idol");
+    let family = resolve_family(dir.path(), FAMILIES)?;
+    assert_eq!(family.model_type, "idol");
+    assert!(!family.supports_prompts && !family.supports_sidecars);
+    assert!(std::ptr::fn_addr_eq(
+        family.load,
+        crate::vision::dense::idol::load as FamilyLoader
+    ));
+    let config: crate::vision::dense::idol::config::Config = serde_json::from_str(IDOL_CONFIG)?;
+    config.validate()?;
+    let arch = crate::models::registry::build_architecture_registry("test")
+        .families
+        .into_iter()
+        .find(|f| f.id == "idol")
+        .expect("idol in the architecture registry");
+    assert_eq!(
+        arch.output,
+        crate::models::registry::OutputKind::GaussianSplats
+    );
+    Ok(())
+}
+
+#[test]
+fn configs_without_model_type_or_idol_keys_still_fail() -> Result<()> {
+    let full: serde_json::Value = serde_json::from_str(IDOL_CONFIG)?;
+    let mut cases = vec![
+        serde_json::json!({}),
+        serde_json::json!({"image_size": 1024}),
+    ];
+    for drop in ["decoder_gs", "image_encoders", "denoiser"] {
+        let mut partial = full.clone();
+        partial.as_object_mut().unwrap().remove(drop);
+        cases.push(partial);
+    }
+    let mut renamed = full.clone();
+    renamed["denoiser"]["name"] = "OtherFlowModel".into();
+    cases.push(renamed);
+    for case in cases {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("config.json"), case.to_string())?;
+        let error = checkpoint_model_type(dir.path()).expect_err("not an IDOL layout");
+        assert!(
+            error.to_string().contains("model_type not found"),
+            "{error:#}"
+        );
+    }
+    // An explicit `model_type` wins over the IDOL layout.
+    let mut typed = full;
+    typed["model_type"] = "moge3".into();
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("config.json"), typed.to_string())?;
+    assert_eq!(checkpoint_model_type(dir.path())?, "moge3");
+    Ok(())
+}
