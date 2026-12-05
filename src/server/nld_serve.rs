@@ -96,15 +96,22 @@ pub(crate) struct NldServeStartup<'a> {
     pub model_path: &'a Path,
     pub generation_mode: Option<&'a str>,
     pub options: &'a NldServeOptions,
+    /// Tensor or pipeline parallelism in any form (`--tp-size`,
+    /// `--pp-layers`, `--pp-auto`, `--pp-peer`, `--distributed-config`).
     pub parallel: bool,
     pub draft_model: bool,
+    /// `--no-batch`: the legacy sequential worker.
+    pub no_batch: bool,
     pub serving_mode: ServingMode,
 }
 
 /// Refuse, before loading, a `--generation-mode` or sampler flag the server
 /// cannot honor: any non-`ar` mode on another model family, with tensor or
 /// pipeline parallelism, with a draft model, or on a non-hybrid serving
-/// role; and a sampler flag outside `diffusion` mode.
+/// role; a sampler flag outside `diffusion` mode; and either kind of flag
+/// with `--no-batch`, whose legacy worker serves a Nemotron-Labs-Diffusion
+/// checkpoint in its own default mode with the engine defaults and would
+/// drop them silently.
 pub(crate) fn validate_startup(startup: &NldServeStartup<'_>) -> Result<()> {
     let mode = validate_mode_request(
         startup.model_path,
@@ -116,6 +123,18 @@ pub(crate) fn validate_startup(startup: &NldServeStartup<'_>) -> Result<()> {
         },
     )
     .map_err(|message| anyhow::anyhow!("{message}"))?;
+    if mode.is_some() && startup.no_batch {
+        let flag = match startup.generation_mode {
+            Some(_) => Some("--generation-mode"),
+            None => startup.options.first_set(),
+        };
+        if let Some(flag) = flag {
+            anyhow::bail!(
+                "{flag} is not read by the legacy sequential worker; remove --no-batch (the \
+                 diffusion and linear_speculative modes already serve one request at a time)"
+            );
+        }
+    }
     if let Some(mode) = mode.filter(|&mode| mode != NldGenerationMode::Ar)
         && startup.serving_mode != ServingMode::Hybrid
     {

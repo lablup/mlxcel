@@ -22,7 +22,7 @@
 //!
 //! ```text
 //! MLX_ENABLE_TF32=0 MLXCEL_NLD_MODEL=<checkpoint> cargo test --profile test-fast \
-//!   --features cuda --lib models::nemotron_labs_diffusion::tests_real_followups \
+//!   --features cuda --lib models::nemotron_labs_diffusion::tests::real_model \
 //!   -- --ignored --test-threads=1 --nocapture
 //! ```
 //!
@@ -70,16 +70,14 @@ const MAX_DIFFERING_REVEAL_STEPS: [[usize; 4]; 6] = [
 /// bf16 levels plus the rounding of `exp` (measured at most 0.311).
 const CONFIDENCE_GAP: f32 = 0.375 + 1.0 / 128.0;
 
-/// A draft token that differs from the reference's away from a reference
-/// near-tie must still be this close to mlxcel's own top logit. The draft
-/// forward's far positions are low-confidence guesses over mask tokens, and
-/// its bf16 LoRA term adds rounding the verify forward does not have
-/// (measured: 3 such rows of 405, at most 0.312).
+/// Past the accepted count of a round, a draft token that differs from the
+/// reference's away from a reference near-tie must still be this close to
+/// mlxcel's own top logit. Those positions are the draft's low-confidence
+/// guesses over mask tokens (the round rejected them), and its bf16 LoRA
+/// term adds rounding the verify forward does not have (measured: 3 such
+/// rows of 405, at most 0.312). Before the accepted count there is no
+/// relaxation.
 const DRAFT_LOGIT_GAP: f32 = 0.5;
-
-fn guard() -> crate::models::embedding_test_support::MlxTestGuard {
-    crate::models::embedding_test_support::mlx_test_guard()
-}
 
 fn fixture() -> Value {
     serde_json::from_str(FOLLOWUPS_FIXTURE).expect("fixture is JSON")
@@ -432,6 +430,14 @@ fn replay_linear_spec(
                     tally.draft_differences += 1;
                     identical = false;
                     if !is_tie(&ties, row) {
+                        // The rows before the accepted count are the ones
+                        // the round reproduced: no relaxation there.
+                        if row < want_accepted {
+                            failures.push(format!(
+                                "{name} round {index}: accepted draft row {row} is {}, reference {} (no near-tie)",
+                                draft[row], canvas[row]
+                            ));
+                        }
                         // How far mlxcel's own logits put the reference's
                         // token below its pick.
                         let r = row as i32;
@@ -619,19 +625,20 @@ fn free_run_spec(
 ///
 /// Self-speculative runs, for every reference round, from the reference's
 /// cache state: the verify tokens and the accepted count equal the
-/// reference's except at near-ties, and so do the draft tokens, except that
-/// a draft token may also differ where mlxcel's own logits put the
-/// reference's token within [`DRAFT_LOGIT_GAP`] of its pick. Free-running, the tokens equal
+/// reference's except at near-ties, and so do the draft tokens the round
+/// accepted. A draft token past the accepted count may also differ where
+/// mlxcel's own logits put the reference's token within
+/// [`DRAFT_LOGIT_GAP`] of its pick. Free-running, the tokens equal
 /// the reference's up to its first near-tie and mlxcel's own greedy
 /// autoregressive tokens up to their first near-tie.
 ///
 /// Set `MLXCEL_NLD_MODEL` to the checkpoint directory. With
 /// `MLXCEL_NLD_DUMP_DIR` set, the tallies are written to
 /// `followups_report.json`.
-#[test]
-#[ignore = "real-model parity test; needs MLXCEL_NLD_MODEL (nvidia/Nemotron-Labs-Diffusion-3B)"]
-fn real_model_followups_match_mlx_vlm_teacher_forced() {
-    let _guard = guard();
+///
+/// The `#[test]` is `tests::real_model_followups_match_mlx_vlm_teacher_forced`,
+/// beside the PR #3759 test, so one `tests::real_model` filter runs both.
+pub(super) fn teacher_forced_followups() {
     let model = load_model("MLXCEL_NLD_MODEL");
     let fixture = fixture();
     let cases = fixture["cases"].as_array().unwrap();
@@ -777,7 +784,7 @@ fn real_model_followups_match_mlx_vlm_teacher_forced() {
 #[test]
 #[ignore = "real-model f32 cross-check; needs MLXCEL_NLD_F32_MODEL and MLXCEL_NLD_F32_REFERENCE"]
 fn real_model_followups_match_mlx_vlm_end_to_end_in_f32() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = load_model("MLXCEL_NLD_F32_MODEL");
     let path = std::env::var("MLXCEL_NLD_F32_REFERENCE").expect("MLXCEL_NLD_F32_REFERENCE");
     let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();

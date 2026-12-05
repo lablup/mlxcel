@@ -36,6 +36,7 @@ fn startup<'a>(
         options,
         parallel: false,
         draft_model: false,
+        no_batch: false,
         serving_mode: ServingMode::Hybrid,
     }
 }
@@ -141,6 +142,43 @@ fn the_sampler_flags_need_diffusion_mode() {
         validate_startup(&startup(nld.path(), Some("diffusion"), options)).unwrap();
     }
     assert_eq!(NldServeOptions::default().first_set(), None);
+}
+
+#[test]
+fn the_legacy_worker_refuses_flags_it_would_drop() {
+    let none = NldServeOptions::default();
+    let nld = nld_config_dir("");
+    // `--no-batch` alone is fine: the legacy worker serves the checkpoint's
+    // default mode.
+    let mut legacy = startup(nld.path(), None, &none);
+    legacy.no_batch = true;
+    validate_startup(&legacy).unwrap();
+    for mode in ["ar", "diffusion", "linear_speculative"] {
+        let mut legacy = startup(nld.path(), Some(mode), &none);
+        legacy.no_batch = true;
+        let err = refusal(&legacy);
+        assert!(
+            err.contains("--generation-mode") && err.contains("--no-batch"),
+            "{err}"
+        );
+    }
+    let diffusion = nld_config_dir(r#", "default_generation_mode": "diffusion""#);
+    let weighted = NldServeOptions {
+        ar_weight: Some(0.5),
+        ..NldServeOptions::default()
+    };
+    let mut legacy = startup(diffusion.path(), None, &weighted);
+    legacy.no_batch = true;
+    let err = refusal(&legacy);
+    assert!(
+        err.contains("--ar-weight") && err.contains("--no-batch"),
+        "{err}"
+    );
+    // Other families keep `--generation-mode ar --no-batch`.
+    let other = other_dir();
+    let mut legacy = startup(other.path(), Some("ar"), &none);
+    legacy.no_batch = true;
+    validate_startup(&legacy).unwrap();
 }
 
 #[test]

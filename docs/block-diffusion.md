@@ -296,8 +296,10 @@ self-speculative round.
   text-only.
 
 Startup refuses a non-`ar` mode for any other model family, with tensor or
-pipeline parallelism, with `--draft-model`, and on a non-hybrid
-`--node-role`.
+pipeline parallelism, with a draft model, and on a non-hybrid `--node-role`.
+It also refuses `--generation-mode` and the sampler flags together with
+`--no-batch`: the legacy sequential worker serves the checkpoint in its own
+default mode with the engine defaults and does not read them.
 
 ### `run` and `chat`
 

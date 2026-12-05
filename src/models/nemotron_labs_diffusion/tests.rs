@@ -1437,6 +1437,20 @@ const MAX_DIFFERING_CONFIDENCES: [usize; 4] = [20, 696, 679, 787];
 const MAX_DIFFERING_REVEALS: [usize; 4] = [3, 8, 10, 20];
 
 /// Logits `[1, 1, vocab]` of the last row of `hidden` `[1, L, hidden]`.
+/// Teacher-forced parity of the samplers, `ar_weight` and self-speculative
+/// decoding with mlx-vlm (#3792). The body and its contract are
+/// [`super::tests_real_followups::teacher_forced_followups`]; the test sits
+/// here so the `tests::real_model` filter runs it with the test above.
+///
+/// Run it with `MLX_ENABLE_TF32=0`, the setting both fixtures were recorded
+/// with.
+#[test]
+#[ignore = "real-model parity test; needs MLXCEL_NLD_MODEL (nvidia/Nemotron-Labs-Diffusion-3B)"]
+fn real_model_followups_match_mlx_vlm_teacher_forced() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    super::tests_real_followups::teacher_forced_followups();
+}
+
 pub(super) fn last_row_logits(
     model: &NemotronLabsDiffusionModel,
     hidden: &MlxArray,

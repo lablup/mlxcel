@@ -91,8 +91,8 @@ pub fn validate_mode_request(
         }
         if request.draft_model {
             return Err(format!(
-                "--generation-mode {name} does not support --draft-model; the mode already \
-                 decodes several tokens per forward"
+                "--generation-mode {name} does not support a draft model (--draft-model, \
+                 --model-draft); the mode already decodes several tokens per forward"
             ));
         }
     }

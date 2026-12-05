@@ -35,10 +35,6 @@ use super::{
     NldGenerationMode, NldSpecRound, NldStepTrace, normalize_config, sanitize_weight_keys,
 };
 
-fn guard() -> crate::models::embedding_test_support::MlxTestGuard {
-    crate::models::embedding_test_support::mlx_test_guard()
-}
-
 fn rule(sampler: NldSampler) -> RevealRule {
     RevealRule {
         sampler,
@@ -70,7 +66,7 @@ fn bf16(values: &[f32]) -> UniquePtr<MlxArray> {
 
 #[test]
 fn fast_and_eager_forwards_agree_in_every_cache_mode() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let prefix = mlxcel_core::from_slice_i32(&[1, 7, 9, 2, 5], &[1, 5]);
     let block = mlxcel_core::from_slice_i32(&[6, TINY_MASK, TINY_MASK, 12], &[1, 4]);
@@ -106,7 +102,7 @@ fn fast_and_eager_forwards_agree_in_every_cache_mode() {
 
 #[test]
 fn a_single_position_block_is_the_same_in_every_mode() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let prefix = mlxcel_core::from_slice_i32(&[1, 7, 9], &[1, 3]);
     let one = mlxcel_core::from_slice_i32(&[6], &[1, 1]);
@@ -299,7 +295,7 @@ fn cumulative_error_keeps_the_run_whose_joint_probability_clears_the_threshold()
 
 #[test]
 fn device_masks_match_the_host_rule_on_bf16_confidences() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // Multiples of 1/64, exact in bf16 and away from every threshold but
     // the exactly representable positional ones.
     let vectors: [&[f32]; 4] = [
@@ -337,7 +333,7 @@ fn device_masks_match_the_host_rule_on_bf16_confidences() {
 
 #[test]
 fn device_comparisons_run_in_the_confidence_dtype() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // bf16(0.9) is 0.8984375: a bf16 confidence of that value clears the
     // threshold on device, where f32 arithmetic would not.
     let r = rule(NldSampler::Native);
@@ -361,7 +357,7 @@ fn device_comparisons_run_in_the_confidence_dtype() {
 
 #[test]
 fn select_maps_ranks_back_to_positions_with_ties_in_position_order() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let conf = [0.5f32, 0.953_125, 0.953_125, 0.25];
     let device = bf16(&conf);
     let native = rule(NldSampler::Native);
@@ -402,7 +398,7 @@ fn masked_per_step(trace: &[NldStepTrace]) -> Vec<Vec<usize>> {
 
 #[test]
 fn every_sampler_generates_on_the_tiny_model() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let prompt = [1, 4, 9, 2];
     for sampler in [
@@ -478,7 +474,7 @@ fn model_with(config_edit: impl FnOnce(&mut serde_json::Value)) -> NemotronLabsD
 
 #[test]
 fn settings_fall_back_to_the_checkpoint_then_the_reference_defaults() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let defaults = NldGenerateOptions::default();
     let settings = tiny_model().resolve_diffusion_settings(&defaults).unwrap();
     assert_eq!(settings.rule.sampler, NldSampler::Native);
@@ -552,7 +548,7 @@ fn settings_fall_back_to_the_checkpoint_then_the_reference_defaults() {
 
 #[test]
 fn an_invalid_default_sampler_fails_the_diffusion_run_not_the_load() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     for name in ["entropy-bound", "default"] {
         let model = model_with(|c| c["default_diffusion_sampler"] = json!(name));
         let err = model
@@ -598,7 +594,7 @@ fn an_absent_threshold_is_0_9_and_an_explicit_null_is_0_95() {
 
 #[test]
 fn the_engine_decodes_at_the_checkpoint_threshold_without_a_request_value() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let none = NldGenerateOptions::default();
     for (edit, want) in [
         (None, 0.9),
@@ -621,7 +617,7 @@ fn the_engine_decodes_at_the_checkpoint_threshold_without_a_request_value() {
 
 #[test]
 fn ar_weight_outside_the_unit_interval_is_refused() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     for bad in [-0.1, 1.1, f32::NAN] {
         let opts = NldGenerateOptions {
@@ -652,7 +648,7 @@ fn ar_weight_outside_the_unit_interval_is_refused() {
 
 #[test]
 fn ar_weight_zero_runs_no_causal_forward_and_changes_nothing() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let prompt = [1, 4, 9, 2];
     let base = NldGenerateOptions {
@@ -683,7 +679,7 @@ fn ar_weight_zero_runs_no_causal_forward_and_changes_nothing() {
 
 #[test]
 fn ar_weight_mixes_the_shifted_causal_hidden_states() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let prefix = mlxcel_core::from_slice_i32(&[1, 7, 9, 2, 5], &[1, 5]);
     let block = mlxcel_core::from_slice_i32(&[6, TINY_MASK, TINY_MASK, 12], &[1, 4]);
@@ -786,7 +782,7 @@ fn adapter(layers: usize, a: &[f32], a_shape: [i32; 2], b: &[f32], b_shape: [i32
 
 #[test]
 fn the_lora_term_is_the_scaled_low_rank_product_in_the_activation_dtype() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     // in = 4, r = 2, out = 3; PEFT stores A as [r, in] and B as [out, r].
     // Every value and product is exact in bf16 except A[0][1] = 0.1.
     let a = [1.0, 0.1, -2.0, 0.5, 0.25, 4.0, 0.0, -1.0];
@@ -839,7 +835,7 @@ fn the_lora_term_is_the_scaled_low_rank_product_in_the_activation_dtype() {
 
 #[test]
 fn adapter_refusals_name_what_is_wrong() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let a = [0.0f32; 8];
     let b = [0.0f32; 6];
     let layout = [(dtype::FLOAT32, 3, 4)];
@@ -874,7 +870,7 @@ fn adapter_refusals_name_what_is_wrong() {
 
 #[test]
 fn a_missing_adapter_is_an_error_that_names_its_path() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let layout = [(dtype::FLOAT32, 8, 8)];
     let expected = "linear_spec_lora/adapter_model.safetensors";
@@ -958,7 +954,7 @@ fn greedy_ar(model: &NemotronLabsDiffusionModel, prompt: &[i32], count: usize) -
 
 #[test]
 fn a_multi_token_fast_append_matches_one_token_per_forward() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let prompt = [1, 4, 9, 2];
     let (tokens, _) = greedy_ar_with_margins(&model, &prompt, 30);
@@ -1016,7 +1012,7 @@ fn run_spec(
 
 #[test]
 fn the_draft_forward_adds_the_lora_and_nothing_else_sees_it() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model_with_lora(1.0);
     let lora = model.draft_lora().unwrap();
     let prefix = mlxcel_core::from_slice_i32(&[1, 7, 9], &[1, 3]);
@@ -1043,7 +1039,7 @@ fn the_draft_forward_adds_the_lora_and_nothing_else_sees_it() {
 
 #[test]
 fn trimming_a_verified_window_restores_the_accepted_offset() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model();
     let prefix = mlxcel_core::from_slice_i32(&[1, 7, 9, 2, 5], &[1, 5]);
     let window = mlxcel_core::from_slice_i32(&[6, 8, 4, 12], &[1, 4]);
@@ -1072,7 +1068,7 @@ fn trimming_a_verified_window_restores_the_accepted_offset() {
 
 #[test]
 fn greedy_self_speculative_output_is_greedy_autoregressive_output() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let prompt = [1, 4, 9, 2];
     for gain in [0.0, 1.0, 3.0] {
         let model = tiny_model_with_lora(gain);
@@ -1131,7 +1127,7 @@ fn greedy_self_speculative_output_is_greedy_autoregressive_output() {
 
 #[test]
 fn self_speculative_stops_at_eos_cancel_and_the_callback() {
-    let _guard = guard();
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
     let model = tiny_model_with_lora(1.0);
     let prompt = [1, 4, 9, 2];
     let want = greedy_ar(&model, &prompt, 12);
