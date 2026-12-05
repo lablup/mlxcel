@@ -1035,6 +1035,33 @@ After Step 51 the eight-row layer's critical path runs: q projection (27 us, k a
 
 One launch waits for the q projection, which puts the FP8 conversion and KV scatter (about 4 us) behind it on the critical path. Split in two, the k/v half runs while q is still projecting, as the separate ops already did, and the q launch takes 4 to 5 us, as long as the RMSNorm and RoPE it replaces (2.3 and 2.8 us plus the gap between them). No gain; the batched version replaces the parked Step 14 patch, with a parity test at one row and at four rows with mixed offsets (bf16 and f16, the sliding and global head shapes).
 
+## Step 53: sixteen lanes per key in the paged split attention
+
+After Step 51 the largest per-layer gap at eight requests is the sliding-layer attention: the split kernel takes 17.4 us (plus a 2.3 us combine) and moves 37.7 MB of FP8 K/V, about 2.2 TB/s. SGLang runs TRT-LLM's `fmhaSm100f` kernel (`QkvE4m3`, paged, `SwapsAb`, persistent at 128 CTAs of 512 threads, tensor cores) in 9.5 us. Its prologue (`fused_fp8_qkv_kv_cache` 5.9 us, `fused_rope` 5.9 us) is no faster than ours.
+
+Three changes to the split kernel at eight rows, from the server's nsys (c=8, greedy):
+
+| Variant | sliding split | global split | step |
+|---|---|---|---|
+| Step 51 (one key per warp, 5-level reduction per key) | 17.4 us | 26.3 us | 8.42 ms |
+| Next K/V block loaded into registers before scoring the current one | 25.8 us | 31.1 us | 8.89 ms |
+| Same loop restructure, prefetch off | 24.8 us | 27.7 us | 8.80 ms |
+| 8 CTAs per SM instead of 4 (9 splits) | 18.3 us | 33.9 us | 8.60 ms |
+| 16 lanes per key, both head dims | 14.4 us | 45.4 us | 8.55 ms |
+| 8 lanes per key at head dim 256 | 19.7 us | 26.3 us | 8.57 ms |
+| 16 lanes per key at head dim 256, 32 at 512 | 14.3 us | 26.3 us | 8.26 ms |
+
+Hoisting the K/V register arrays out of the loop for the prefetch cost more than the prefetch could save, and more splits did not shorten the kernel, so serial memory latency per CTA is not what bounds it. What helped is vLLM's thread-group layout: with 16 lanes per key a warp scores two keys at once, their dot products share one 4-level shuffle reduction (2 shuffles per key and head instead of 5), and the warp merges its two partial softmax states once at the end. Head dim 512 at 16 lanes puts 32 values per lane for four heads per CTA in registers and slows down, so it stays at 32. At one row the launcher picks 37 splits, a CTA sees about 16 keys, and the merge costs more than it saves (c=1 TPOT 7.62 against 7.49 ms), so a single row stays at 32 as well. `MLXCEL_PAGED_SPLIT_LPT` (8, 16, 32) overrides the choice.
+
+Logit trace (W16 MLP, eight rows against the one-row reference, 512 positions): 16 lanes 5.86% top-1 disagreement, 32 lanes 5.27%; the two arms disagree with each other at 11 positions, all decided by less than 0.66. Negative control (the intra-warp merge removed, so half the keys drop out): 33.4%, perplexity +134%. The paged split tests (both head shapes, ragged lengths, native and FP8 pools) pass at 8, 16 and 32 lanes.
+
+| `serving_compare` 512x128, Gemma sampling | c=1 TPOT | c=1 TTFT | c=8 tok/s | c=8 TPOT |
+|---|---|---|---|---|
+| 32 lanes forced | 7.58 ms | 56.2 ms | 620.5 | 10.72 ms |
+| Default (16 lanes from two rows at head dim 256) | 7.58 ms | 57.6 ms | 628.2 | 10.53 ms |
+
+One default run gave 400.8 tok/s at c=8 (TPOT 16.55 ms); the rerun right after gave 628.2, and no other process held the GPU, so it is recorded here and not counted.
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:

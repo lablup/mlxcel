@@ -42,6 +42,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -116,7 +117,11 @@ __device__ __forceinline__ void mlxcel_kv_to_f32(const T* x, float* out) {
 // ScaleBits (the softmax scale's f32 bit pattern).
 constexpr const char* SPLIT_SOURCE = R"(
     constexpr int D = Dim;
-    constexpr int VPT = D / 32;
+    // `Lpt` lanes hold one key (`VPT` values each), so a warp scores
+    // `32 / Lpt` keys at a time and their dot products share one
+    // `log2(Lpt)`-level reduction (Report Step 53).
+    constexpr int VPT = D / Lpt;
+    constexpr int KPW = 32 / Lpt;
     constexpr int W = 4;
     // Keys per warp per iteration. Gemma 4 31B FP8 pool on a B200: at eight
     // rows 4 takes the sliding layer from 22.7 to 19.0 us and 8 to 18.8, but
@@ -132,6 +137,8 @@ constexpr const char* SPLIT_SOURCE = R"(
 
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
+    const int sub = lane / Lpt;
+    const int li = lane % Lpt;
     const int h0 = blockIdx.x * G;
     const int kvh = h0 / NRep;
     const int split = blockIdx.y;
@@ -156,7 +163,7 @@ constexpr const char* SPLIT_SOURCE = R"(
     for (int g = 0; g < G; g++) {
         q_vec_t qr[VPT * (int)sizeof(q[0]) / 16];
         const q_vec_t* qp = reinterpret_cast<const q_vec_t*>(
-            q + ((size_t)b * hq + h0 + g) * D + lane * VPT);
+            q + ((size_t)b * hq + h0 + g) * D + li * VPT);
         #pragma unroll
         for (int i = 0; i < VPT * (int)sizeof(q[0]) / 16; i++) {
             qr[i] = qp[i];
@@ -180,7 +187,7 @@ constexpr const char* SPLIT_SOURCE = R"(
     }
 
     const size_t token_stride = (size_t)hkv * D;
-    const size_t head_off = (size_t)kvh * D + lane * VPT;
+    const size_t head_off = (size_t)kvh * D + li * VPT;
 
     // The pool rows of the pages this slice touches, read once into shared
     // memory, so a key's address waits on no global load of its own.
@@ -195,11 +202,11 @@ constexpr const char* SPLIT_SOURCE = R"(
         }
     }
     __syncthreads();
-    for (int t = t0 + warp; t < t1; t += U * W) {
+    for (int t = t0 + warp * KPW + sub; t - sub < t1; t += U * W * KPW) {
         kv_vec_t kr[U][NV], vr[U][NV];
         #pragma unroll
         for (int u = 0; u < U; u++) {
-            const int tt = t + u * W;
+            const int tt = t + u * W * KPW;
             if (tt < t1) {
                 const int a = fpo + tt;
                 const int pg = a / PageSize;
@@ -243,7 +250,7 @@ constexpr const char* SPLIT_SOURCE = R"(
             }
         }
         #pragma unroll
-        for (int off = 16; off > 0; off /= 2) {
+        for (int off = Lpt / 2; off > 0; off /= 2) {
             #pragma unroll
             for (int u = 0; u < U; u++) {
                 #pragma unroll
@@ -254,7 +261,7 @@ constexpr const char* SPLIT_SOURCE = R"(
         }
         #pragma unroll
         for (int u = 0; u < U; u++) {
-            if (t + u * W >= t1) {
+            if (t + u * W * KPW >= t1) {
                 #pragma unroll
                 for (int g = 0; g < G; g++) {
                     sc[u][g] = -INFINITY;
@@ -292,6 +299,26 @@ constexpr const char* SPLIT_SOURCE = R"(
         }
     }
 
+    // Merge the warp's KPW partial states (one per key slot) into slot 0.
+    #pragma unroll
+    for (int off = Lpt; off < 32; off *= 2) {
+        #pragma unroll
+        for (int g = 0; g < G; g++) {
+            const float om = __shfl_xor_sync(0xffffffffu, m[g], off);
+            const float ol = __shfl_xor_sync(0xffffffffu, l[g], off);
+            const float nm = fmaxf(m[g], om);
+            const float fa = exp2f(m[g] - nm);
+            const float fb = exp2f(om - nm);
+            m[g] = nm;
+            l[g] = l[g] * fa + ol * fb;
+            #pragma unroll
+            for (int j = 0; j < VPT; j++) {
+                const float oo = __shfl_xor_sync(0xffffffffu, o[g][j], off);
+                o[g][j] = o[g][j] * fa + oo * fb;
+            }
+        }
+    }
+
     __shared__ float s_m[W][G];
     __shared__ float s_l[W][G];
     __shared__ float s_o[W][D];
@@ -311,9 +338,11 @@ constexpr const char* SPLIT_SOURCE = R"(
             bm = fmaxf(bm, s_m[w][g]);
         }
         const float f = exp2f(m[g] - bm);
-        #pragma unroll
-        for (int j = 0; j < VPT; j++) {
-            s_o[warp][lane * VPT + j] = o[g][j] * f;
+        if (sub == 0) {
+            #pragma unroll
+            for (int j = 0; j < VPT; j++) {
+                s_o[warp][li * VPT + j] = o[g][j] * f;
+            }
         }
         __syncthreads();
         const size_t p = ((size_t)b * hq + h0 + g) * Splits + split;
@@ -551,6 +580,23 @@ mlx::core::array paged_decode_split(
     const int head_blocks = hq / g;
     int splits = std::max(1, (4 * sm_count()) / std::max(1, head_blocks * b));
     splits = std::min(splits, 256);
+    // Lanes per key. Sixteen for two or more rows where a lane then holds at
+    // most 16 values (head dim 256: the Gemma 4 31B sliding layer goes from
+    // 17.4 to 14.4 us at eight rows on a B200); 32 above that, where 32
+    // values per lane spill (head dim 512: 26 to 45 us), and for one row,
+    // where a CTA's slice is about 16 keys and the warp merge at the end
+    // costs more than it saves (TPOT 7.49 against 7.62 ms).
+    // `MLXCEL_PAGED_SPLIT_LPT` (8, 16 or 32) overrides it where the head
+    // divides into at most 32 values per lane.
+    static const int lpt_env = [] {
+        const char* v = std::getenv("MLXCEL_PAGED_SPLIT_LPT");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    int lpt = b >= 2 && d % 16 == 0 && d / 16 <= 16 ? 16 : 32;
+    if ((lpt_env == 8 || lpt_env == 16 || lpt_env == 32) && d / lpt_env <= 32 &&
+        d % lpt_env == 0) {
+        lpt = lpt_env;
+    }
     int scale_bits = 0;
     std::memcpy(&scale_bits, &scale, sizeof(scale_bits));
     const bool fp8 = k_pool.dtype() == mlx::core::uint8;
@@ -562,6 +608,7 @@ mlx::core::array paged_decode_split(
         {"NRep", n_rep},
         {"PageSize", page_size},
         {"Splits", splits},
+        {"Lpt", lpt},
         {"ScaleBits", scale_bits},
         {"QType", q.dtype()},
         {"KVType", k_pool.dtype()},

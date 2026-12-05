@@ -481,3 +481,13 @@ s51-05,2026-12-06,51-gemm-rows-cp,trace,W16 MLP batch rows 8 vs 1,test-fast,on,a
 s51-06,2026-12-06,51-gemm-rows-cp,sglang,SGLang c=8 kernels per sliding layer,n/a,on,c=8 greedy nsys,qkv GEMM,27.0,us,o 16.7; gate/up 22.2; down 15.5; attention 9.6 (global 11.1)
 s52-01,2026-12-06,52-batched-qkv-prologue,server,one fused q/k/v prologue launch,test-fast,on,c=8 greedy nsys,median layer,130.0,us,separate ops 126.3; step 8.62 vs 8.39 ms
 s52-02,2026-12-06,52-batched-qkv-prologue,server,two launches (k/v then q),test-fast,on,c=8 greedy nsys,median layer,126.2,us,step 8.40 vs 8.39 ms; q launch 4-5 us; parked
+s53-01,2026-12-06,53-paged-split-lpt,server,register prefetch of next K/V block,test-fast,on,c=8 greedy nsys,sliding split,25.8,us,baseline 17.4; step 8.89 vs 8.42 ms; rejected
+s53-02,2026-12-06,53-paged-split-lpt,server,loop restructure prefetch off,test-fast,on,c=8 greedy nsys,sliding split,24.8,us,step 8.80 ms; rejected
+s53-03,2026-12-06,53-paged-split-lpt,server,8 CTAs per SM (9 splits),test-fast,on,c=8 greedy nsys,sliding split,18.3,us,step 8.60 ms; 16 per SM worse; rejected
+s53-04,2026-12-06,53-paged-split-lpt,server,Lpt 16 both head dims,test-fast,on,c=8 greedy nsys,global split,45.4,us,sliding 14.4; step 8.55 ms
+s53-05,2026-12-06,53-paged-split-lpt,server,Lpt 8 head dim 256,test-fast,on,c=8 greedy nsys,sliding split,19.7,us,step 8.57 ms
+s53-06,2026-12-06,53-paged-split-lpt,server,Lpt 16 at D256 / 32 at D512,test-fast,on,c=8 greedy nsys,step period,8.26,ms,sliding 14.3 us; baseline 8.42
+s53-07,2026-12-06,53-paged-split-lpt,trace,Lpt 16 vs 1-row ref W16,test-fast,off,8-row batch trace,top-1 disagreement,5.86,%,Lpt 32 5.27%; arms differ at 11/512 (gap<0.66); negative control 33.4%
+s53-08,2026-12-06,53-paged-split-lpt,serving,default (Lpt 16 from 2 rows),test-fast,on,512x128 c=8,throughput,628.2,tok/s,TPOT 10.53 ms; c=1 TPOT 7.58 TTFT 57.6
+s53-09,2026-12-06,53-paged-split-lpt,serving,Lpt 32 forced,test-fast,on,512x128 c=8,throughput,620.5,tok/s,TPOT 10.72 ms; c=1 TPOT 7.58 TTFT 56.2
+s53-10,2026-12-06,53-paged-split-lpt,serving,Lpt 16 all batch sizes,test-fast,on,512x128 c=1,TPOT,7.62,ms,Lpt 32 7.49; c=8 630.3 vs 628.1 tok/s
