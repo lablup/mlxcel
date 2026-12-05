@@ -28,7 +28,7 @@ use mlxcel_core::{MlxArray, UniquePtr};
 use crate::models::{self, ModelType};
 
 use super::{
-    EmbeddingMode, ModelShardPlan, ShardConfig, ShardSpec, ShardStrategy,
+    EmbeddingMode, ModelShardPlan, MoeShardMode, ShardConfig, ShardSpec, ShardStrategy,
     TensorParallelPlanSummary, compute_shard_spec, resolve_model_shard_plan,
 };
 
@@ -60,6 +60,20 @@ pub struct TensorParallelRuntimeSupport {
     pub kind: TensorParallelRuntimeKind,
     pub summary: TensorParallelPlanSummary,
     pub force_no_batch: bool,
+}
+
+impl TensorParallelRuntimeSupport {
+    /// The MoE shard mode the resolved runtime actually runs, which is what a
+    /// caller should report. The Qwen3 MoE runtime always splits each expert's
+    /// FFN across ranks (#3730), whatever `--tp-moe-mode` asked for; every
+    /// other runtime keeps the requested mode.
+    #[must_use]
+    pub fn effective_moe_mode(&self) -> MoeShardMode {
+        match self.kind {
+            TensorParallelRuntimeKind::Qwen3Moe => MoeShardMode::WithinExpert,
+            _ => self.summary.shard_config.moe_mode,
+        }
+    }
 }
 
 pub struct TensorParallelLlamaModel {
@@ -3575,6 +3589,14 @@ fn reduce_sum_f32(parts: Vec<UniquePtr<MlxArray>>) -> UniquePtr<MlxArray> {
     acc
 }
 
+/// A 0-d tensor (the per-layer `k_scale`/`v_scale` scalars a ModelOpt NVFP4
+/// checkpoint carries) has no axis to shard and every rank needs the same
+/// value. The shard plan refuses an empty shape, so every shard function
+/// copies such a tensor to each rank before consulting the plan.
+fn replicated_scalar(tensor: &MlxArray, shape: &[usize]) -> Option<UniquePtr<MlxArray>> {
+    shape.is_empty().then(|| mlxcel_core::copy(tensor))
+}
+
 fn shard_weight_map(weights: &WeightMap, plan: &ModelShardPlan, rank: usize) -> Result<WeightMap> {
     let mut sharded = HashMap::with_capacity(weights.len());
     for (name, tensor) in weights {
@@ -3584,6 +3606,10 @@ fn shard_weight_map(weights: &WeightMap, plan: &ModelShardPlan, rank: usize) -> 
             .into_iter()
             .map(|dim| usize::try_from(dim).context("negative tensor dimension"))
             .collect::<Result<_>>()?;
+        if let Some(scalar) = replicated_scalar(tensor, &shape) {
+            sharded.insert(name.clone(), scalar);
+            continue;
+        }
         let spec = compute_shard_spec(&logical_name, &shape, plan, rank)?;
         let sharded_tensor = shard_tensor(tensor, &spec)?;
         sharded.insert(name.clone(), sharded_tensor);
@@ -3607,6 +3633,10 @@ fn shard_gemma3_weight_map(
             .into_iter()
             .map(|dim| usize::try_from(dim).context("negative tensor dimension"))
             .collect::<Result<_>>()?;
+        if let Some(scalar) = replicated_scalar(tensor, &shape) {
+            sharded.insert(name.clone(), scalar);
+            continue;
+        }
 
         let spec = if replicate_kv
             && (logical_name.ends_with(".self_attn.k_proj.weight")
@@ -3785,6 +3815,10 @@ fn shard_gemma4_weight_map(
             .into_iter()
             .map(|dim| usize::try_from(dim).context("negative tensor dimension"))
             .collect::<Result<_>>()?;
+        if let Some(scalar) = replicated_scalar(tensor, &shape) {
+            sharded.insert(name.clone(), scalar);
+            continue;
+        }
 
         let spec = if let Some(spec) =
             gemma4_kv_shard_spec(&logical_name, &shape, plan, rank, &text_config)
@@ -3948,12 +3982,8 @@ fn shard_qwen3_moe_weight_map(
             .into_iter()
             .map(|dim| usize::try_from(dim).context("negative tensor dimension"))
             .collect::<Result<_>>()?;
-
-        // A 0-d tensor (the per-layer `k_scale`/`v_scale` scalars a ModelOpt
-        // NVFP4 checkpoint carries) has no axis to shard and every rank needs
-        // the same value; the shard plan refuses an empty shape, so copy it.
-        if shape.is_empty() {
-            sharded.insert(name.clone(), mlxcel_core::copy(tensor));
+        if let Some(scalar) = replicated_scalar(tensor, &shape) {
+            sharded.insert(name.clone(), scalar);
             continue;
         }
 
@@ -4007,6 +4037,10 @@ fn shard_qwen35_weight_map(
             .into_iter()
             .map(|dim| usize::try_from(dim).context("negative tensor dimension"))
             .collect::<Result<_>>()?;
+        if let Some(scalar) = replicated_scalar(tensor, &shape) {
+            sharded.insert(name.clone(), scalar);
+            continue;
+        }
 
         let sharded_tensor = if logical_name.ends_with(".linear_attn.in_proj_qkv.weight")
             || logical_name.ends_with(".linear_attn.conv1d.weight")
@@ -4073,6 +4107,10 @@ fn shard_ernie45_weight_map(
             .into_iter()
             .map(|dim| usize::try_from(dim).context("negative tensor dimension"))
             .collect::<Result<_>>()?;
+        if let Some(scalar) = replicated_scalar(tensor, &shape) {
+            sharded.insert(name.clone(), scalar);
+            continue;
+        }
 
         let spec = if replicate_kv
             && (logical_name.ends_with(".self_attn.k_proj.weight")
