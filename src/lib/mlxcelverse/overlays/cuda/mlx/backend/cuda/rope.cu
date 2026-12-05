@@ -7,6 +7,15 @@
 // the broadcast axis shared one output element: eight rows broadcast along
 // the sequence axis and rotated at positions 16..23 all came back as the
 // rotation at position 16.
+// Modified by mlxcel (lablup/mlxcel#3724): every kernel computes the angle and
+// the rotation through `rope_angle` and `rope_rotate`, whose products and sums
+// are explicitly rounded, so the compiler cannot contract them into FMAs
+// differently per kernel. Upstream wrote the same expressions in
+// `rope_single_impl` and `rope_impl`, but the two compiled to different
+// roundings: a row rotated alone (`rope_single*`, B == 1) and the same row in
+// an array-offset batch (`rope*`) differed by one ulp in about 1 in 100k
+// elements, enough to change greedy decode tokens on an FP8 KV pool depending
+// on how many requests shared the step.
 
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/kernel_utils.cuh"
@@ -20,6 +29,34 @@ namespace mlx::core {
 
 namespace cu {
 
+// mlxcel (#3724): the cos and sin of position `L` at `inv_freq`, the same
+// operations in every kernel.
+__device__ __forceinline__ void
+rope_angle(float L, float inv_freq, float& costheta, float& sintheta) {
+  float theta = __fmul_rn(L, inv_freq);
+  costheta = cos(theta);
+  sintheta = sin(theta);
+}
+
+// mlxcel (#3724): rotate one pair with explicitly rounded products and sums,
+// so the result does not depend on which kernel the rotation was inlined into.
+template <bool forward>
+__device__ __forceinline__ void rope_rotate(
+    float x1,
+    float x2,
+    float costheta,
+    float sintheta,
+    float& rx1,
+    float& rx2) {
+  if (forward) {
+    rx1 = __fsub_rn(__fmul_rn(x1, costheta), __fmul_rn(x2, sintheta));
+    rx2 = __fadd_rn(__fmul_rn(x1, sintheta), __fmul_rn(x2, costheta));
+  } else {
+    rx1 = __fadd_rn(__fmul_rn(x2, sintheta), __fmul_rn(x1, costheta));
+    rx2 = __fsub_rn(__fmul_rn(x2, costheta), __fmul_rn(x1, sintheta));
+  }
+}
+
 template <typename T, bool traditional, bool forward>
 __device__ void rope_single_impl(
     const T* in,
@@ -30,12 +67,12 @@ __device__ void rope_single_impl(
     int64_t stride,
     uint2 pos,
     uint2 dims) {
-  float L = scale * static_cast<float>(offset);
+  float L = __fmul_rn(scale, static_cast<float>(offset));
 
   // Compute costheta, sintheta
-  float theta = L * inv_freq;
-  float costheta = cos(theta);
-  float sintheta = sin(theta);
+  float costheta;
+  float sintheta;
+  rope_angle(L, inv_freq, costheta, sintheta);
 
   // Compute the input and output indices
   uint32_t index_1, index_2;
@@ -52,13 +89,7 @@ __device__ void rope_single_impl(
   float x2 = static_cast<float>(in[index_2]);
   float rx1;
   float rx2;
-  if (forward) {
-    rx1 = x1 * costheta - x2 * sintheta;
-    rx2 = x1 * sintheta + x2 * costheta;
-  } else {
-    rx1 = x2 * sintheta + x1 * costheta;
-    rx2 = x2 * costheta - x1 * sintheta;
-  }
+  rope_rotate<forward>(x1, x2, costheta, sintheta, rx1, rx2);
   out[index_1] = static_cast<T>(rx1);
   out[index_2] = static_cast<T>(rx2);
 }
@@ -124,12 +155,12 @@ __device__ void rope_impl(
   auto head_idx = static_cast<int>((pos.z * N) % n_head_up);
   auto batch_idx = (pos.z * N) / n_head_up;
   auto batch_offset = offset[batch_idx * offset_stride];
-  float L = scale * static_cast<float>(pos.y + batch_offset);
+  float L = __fmul_rn(scale, static_cast<float>(pos.y + batch_offset));
 
   // Compute costheta, sintheta
-  float theta = L * inv_freq;
-  float costheta = cos(theta);
-  float sintheta = sin(theta);
+  float costheta;
+  float sintheta;
+  rope_angle(L, inv_freq, costheta, sintheta);
 
   size_t in_batch_head = batch_idx * strides[0] + head_idx * strides[1];
   size_t out_batch_head =
@@ -157,13 +188,7 @@ __device__ void rope_impl(
     float x2 = static_cast<float>(in[in_index_2]);
     float rx1;
     float rx2;
-    if (forward) {
-      rx1 = x1 * costheta - x2 * sintheta;
-      rx2 = x1 * sintheta + x2 * costheta;
-    } else {
-      rx1 = x2 * sintheta + x1 * costheta;
-      rx2 = x2 * costheta - x1 * sintheta;
-    }
+    rope_rotate<forward>(x1, x2, costheta, sintheta, rx1, rx2);
     out[out_index_1] = static_cast<T>(rx1);
     out[out_index_2] = static_cast<T>(rx2);
     in_index_1 += strides[1];

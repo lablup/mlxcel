@@ -5462,3 +5462,54 @@ fn test_batched_rope_bf16_no_less_accurate_than_per_row() {
         }
     }
 }
+
+/// Issue #3724: on CUDA a row rotated alone (MLX's `rope_single*` kernels,
+/// `B == 1`) and the same row in an array-offset batch (`rope*`, the
+/// batched decode launch of #3665) are bit-identical, with a frequency table
+/// and with a base. Before the overlay's explicitly rounded rotation, about 1
+/// in 100k bf16 elements differed by one ulp, and an FP8 KV pool turned that
+/// into greedy tokens that depended on how many requests shared the step.
+#[test]
+fn test_fast_rope_single_row_matches_offsets_batch_bitwise_on_cuda() {
+    if crate::hardware::gpu_backend_kind() != crate::hardware::GpuBackendKind::Cuda {
+        return;
+    }
+    let (b, h, d) = (3, 32, 64);
+    let vals: Vec<f32> = (0..b * h * d)
+        .map(|i| ((i as f32) * 0.37).sin() * 3.0)
+        .collect();
+    let x = astype(&from_slice_f32(&vals, &[b, 1, h, d]), dtype::BFLOAT16);
+    let x_t = transpose_axes(&x, &[0, 2, 1, 3]);
+    let table: Vec<f32> = (0..d / 2)
+        .map(|i| 500000f32.powf(2.0 * i as f32 / d as f32))
+        .collect();
+    let freqs = from_slice_f32(&table, &[d / 2]);
+    let differing = |a: &MlxArray, w: &MlxArray| {
+        let ne = sum_all(&astype(&not_equal(a, w), dtype::INT32));
+        eval(&ne);
+        item_i32(&ne)
+    };
+    let row0 = |a: &MlxArray| slice(a, &[0, 0, 0, 0], &[1, i32::MAX, i32::MAX, i32::MAX]);
+    let (mut with_freqs, mut with_base) = (0, 0);
+    // Upstream's kernels differed on 52 and 40 of these 6.1M elements.
+    for offset in 1..3000 {
+        let off = from_slice_i32(&[offset, offset - 1, offset + 1], &[b]);
+        let x_c = contiguous(&x_t, false);
+        let row = row0(&x_t);
+        with_freqs += differing(
+            &row0(&fast_rope_offsets_with_freqs(
+                &x_c, d, false, 1.0, &off, &freqs,
+            )),
+            &fast_rope_with_freqs(&row, d, false, 1.0, offset, &freqs),
+        );
+        with_base += differing(
+            &row0(&fast_rope_offsets(&x_c, d, false, 500000.0, 1.0, &off)),
+            &fast_rope(&row, d, false, 500000.0, 1.0, offset),
+        );
+    }
+    assert_eq!(
+        (with_freqs, with_base),
+        (0, 0),
+        "elements where the batched rotation differs from the single-row one"
+    );
+}
