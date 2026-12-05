@@ -164,3 +164,26 @@ fn profile_rejects_model_kv_substitution_and_read_only_distributed_geometry() {
             .is_err()
     );
 }
+
+#[test]
+fn profile_revalidates_inherited_nld_generation_mode() {
+    let temp = tempfile::tempdir().expect("temp model");
+    std::fs::write(temp.path().join("config.json"), r#"{"model_type":"llama"}"#).expect("config");
+    let mut startup = ServerStartupConfig {
+        model_path: temp.path().to_path_buf(),
+        nld_generation_mode: Some("diffusion".to_string()),
+        ..Default::default()
+    };
+    assert!(
+        profile(serde_json::json!({"ctx_size": 8192}))
+            .apply(&mut startup, &Default::default())
+            .is_err(),
+        "a non-ar generation mode on another family is refused as at startup"
+    );
+    startup.nld_generation_mode = Some("ar".to_string());
+    assert!(
+        profile(serde_json::json!({"ctx_size": 8192}))
+            .apply(&mut startup, &Default::default())
+            .is_ok()
+    );
+}

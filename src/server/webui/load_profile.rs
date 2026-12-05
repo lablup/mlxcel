@@ -173,6 +173,15 @@ impl UiLoadProfile {
                 )
             },
         )?;
+        // The same Nemotron-Labs-Diffusion mode and sampler checks as
+        // startup (#3792), so a next-load profile cannot admit a combination
+        // the startup path refuses.
+        crate::server::startup::validate_nld_generation_mode_startup(startup).map_err(|_| {
+            ProfileError::unsupported(
+                "load_profile",
+                "the resolved startup generation mode or diffusion sampler settings are not supported",
+            )
+        })?;
         Ok(())
     }
 }
