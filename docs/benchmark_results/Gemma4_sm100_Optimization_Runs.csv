@@ -479,3 +479,5 @@ s51-03,2026-12-06,51-gemm-rows-cp,server,RoPE one head per thread,test-fast,on,c
 s51-04,2026-12-06,51-gemm-rows-cp,server,model sampler c=1 / c=8,test-fast,on,512x128 T1.0 k64 p0.95 minp0,output tok/s c=8,619.7,tok/s,618.7 repeat; TPOT c=8 10.71 / 10.74; TPOT c=1 7.57 / 7.58
 s51-05,2026-12-06,51-gemm-rows-cp,trace,W16 MLP batch rows 8 vs 1,test-fast,on,architecture.md 512 positions,top-1 disagreement,5.27,%,p99 1.50 max 4.88
 s51-06,2026-12-06,51-gemm-rows-cp,sglang,SGLang c=8 kernels per sliding layer,n/a,on,c=8 greedy nsys,qkv GEMM,27.0,us,o 16.7; gate/up 22.2; down 15.5; attention 9.6 (global 11.1)
+s52-01,2026-12-06,52-batched-qkv-prologue,server,one fused q/k/v prologue launch,test-fast,on,c=8 greedy nsys,median layer,130.0,us,separate ops 126.3; step 8.62 vs 8.39 ms
+s52-02,2026-12-06,52-batched-qkv-prologue,server,two launches (k/v then q),test-fast,on,c=8 greedy nsys,median layer,126.2,us,step 8.40 vs 8.39 ms; q launch 4-5 us; parked

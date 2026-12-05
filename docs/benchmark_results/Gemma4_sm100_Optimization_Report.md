@@ -1023,6 +1023,18 @@ Numerics: W16 MLP trace at eight batched rows against one row, 5.3% top-1 disagr
 
 What is left at eight rows, per sliding layer against SGLang: decode attention about 22 against 9.6 us, q/k norm and RoPE about 10 against 3.7 us on the critical path, and the two sandwich-norm kernels 5.6 to 5.8 against about 2.5 us each (one CTA per row, eight CTAs).
 
+## Step 52: the q/k/v norm and RoPE prologue at eight rows (parked again)
+
+After Step 51 the eight-row layer's critical path runs: q projection (27 us, k and v finish beside it), q norm and RoPE (about 5 us), split attention and combine (21 us), o_proj, the post-attention norm and the MLP. The Step 14 prologue kernel was revived for the batched decode path (`Attention::forward_batched_decode`) and generalized to B rows at per-row positions (read from the step-input buffer, so a replayed decode graph sees the new positions).
+
+| c=8 server (nsys, greedy) | median layer | step |
+|---|---|---|
+| Separate ops (Step 51) | 126.3 us | 8.39 ms |
+| One launch for q, k and v | 130.0 us | 8.62 ms |
+| Two launches: k/v after their projections, q after its own | 126.2 us | 8.40 ms |
+
+One launch waits for the q projection, which puts the FP8 conversion and KV scatter (about 4 us) behind it on the critical path. Split in two, the k/v half runs while q is still projecting, as the separate ops already did, and the q launch takes 4 to 5 us, as long as the RMSNorm and RoPE it replaces (2.3 and 2.8 us plus the gap between them). No gain; the batched version replaces the parked Step 14 patch, with a parity test at one row and at four rows with mixed offsets (bf16 and f16, the sliding and global head shapes).
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:
