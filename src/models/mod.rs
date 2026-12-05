@@ -2246,6 +2246,10 @@ mod phimoe_tests;
 pub(crate) mod falcon_h1_tests;
 
 #[cfg(test)]
+#[path = "falcon_h1_mup_tests.rs"]
+mod falcon_h1_mup_tests;
+
+#[cfg(test)]
 #[path = "plamo2_tests.rs"]
 mod plamo2_tests;
 
