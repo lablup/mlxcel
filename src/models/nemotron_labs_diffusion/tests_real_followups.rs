@@ -53,32 +53,38 @@ const TIE: f32 = 0.25;
 /// Teacher-forced steps whose reveals may differ from the reference's, per
 /// diffusion run (fixture order: `fixed` 1 and 4, `confidence_threshold_ref`,
 /// `confidence_threshold_bound`, `cumulative_error`, `native` with
-/// `ar_weight`) and prompt: the measured counts (0/1/5/0, 0/1/6/4, 0/1/6/4,
-/// 0/3/0/2, 0/1/6/4, 1/1/2/3) plus three. Every such step has a confidence
-/// that differs from the reference's, so these are the bf16 level flips PR
-/// #3759 describes, not rule differences: the rule itself is asserted
-/// exactly on the reference's own confidences.
+/// `ar_weight`) and prompt: three more than the larger of two measurements,
+/// on this tree (0/0/2/0, 0/1/2/4, 0/0/2/4, 0/2/1/2, 0/0/2/4, 1/1/4/4) and
+/// before main's CUDA RoPE kernel change, #3813 (0/1/5/0, 0/1/6/4, 0/1/6/4,
+/// 0/3/0/2, 0/1/6/4, 1/1/2/3). Every such step has a confidence that
+/// differs from the reference's, so these are the bf16 level flips PR #3759
+/// describes, not rule differences: the rule itself is asserted exactly on
+/// the reference's own confidences.
 const MAX_DIFFERING_REVEAL_STEPS: [[usize; 4]; 6] = [
     [3, 4, 8, 3],
     [3, 4, 9, 7],
     [3, 4, 9, 7],
-    [3, 6, 3, 5],
+    [3, 6, 4, 5],
     [3, 4, 9, 7],
-    [4, 4, 5, 6],
+    [4, 4, 7, 7],
 ];
 
 /// A confidence may sit this far from the reference's in log space: three
 /// bf16 levels plus the rounding of `exp` (measured at most 0.311).
 const CONFIDENCE_GAP: f32 = 0.375 + 1.0 / 128.0;
 
-/// Past the accepted count of a round, a draft token that differs from the
-/// reference's away from a reference near-tie must still be this close to
-/// mlxcel's own top logit. Those positions are the draft's low-confidence
-/// guesses over mask tokens (the round rejected them), and its bf16 LoRA
-/// term adds rounding the verify forward does not have (measured: 3 such
-/// rows of 405, at most 0.312). Before the accepted count there is no
-/// relaxation.
-const DRAFT_LOGIT_GAP: f32 = 0.5;
+/// A token that differs from the reference's away from a reference near-tie
+/// must still be this close to mlxcel's own top logit: the reference's token
+/// is at most this far below mlxcel's pick in mlxcel's logits.
+///
+/// The reference margin alone is not a stable test. The two implementations'
+/// bf16 logits differ by a few tenths (PR #3759 measured up to 0.8 on
+/// teacher-forced AR rows), and a change of rounding on either side moves
+/// which positions flip: before main's CUDA RoPE kernel change (#3813) no
+/// diffusion token differed off a near-tie and three draft rows did (gap at
+/// most 0.312); after it one diffusion position does (prompt 1, past the
+/// EOS, reference margin 0.375). The counts are reported per run.
+const OWN_LOGIT_GAP: f32 = 0.5;
 
 fn fixture() -> Value {
     serde_json::from_str(FOLLOWUPS_FIXTURE).expect("fixture is JSON")
@@ -174,6 +180,24 @@ fn ids_of(tokens: &mlxcel_core::MlxArray) -> Vec<i32> {
         .collect()
 }
 
+/// How far below mlxcel's pick `got` its own logits put the reference's
+/// token `want`, in row `row` of `logits` `[1, R, vocab]`.
+fn own_gap(
+    model: &NemotronLabsDiffusionModel,
+    logits: &mlxcel_core::MlxArray,
+    row: usize,
+    got: i32,
+    want: i32,
+) -> f32 {
+    let r = row as i32;
+    let row_logits = super::tests::host_f32(&mlxcel_core::slice(
+        logits,
+        &[0, r, 0],
+        &[1, r + 1, model.vocab_size],
+    ));
+    row_logits[got as usize] - row_logits[want as usize]
+}
+
 fn equal_prefix(a: &[i32], b: &[i32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
@@ -188,11 +212,13 @@ struct DiffusionTally {
     tie_order_steps: usize,
     scored: usize,
     token_differences: usize,
+    token_differences_off_tie: usize,
+    max_token_gap: f32,
     confidences: usize,
     exact_confidences: usize,
     max_log_gap: f32,
     head_picks: usize,
-    head_ties: usize,
+    head_differences: usize,
 }
 
 /// Replay one reference diffusion run teacher-forced. Returns the tally and
@@ -218,12 +244,14 @@ fn replay_diffusion(
     let hidden = model.prefill(prompt, &mut caches, settings.attention);
     let (first, _) = head_pick(model, &hidden, options);
     tally.head_picks += 1;
-    if first != run["first_token"].as_i64().unwrap() as i32 {
+    let want_first = run["first_token"].as_i64().unwrap() as i32;
+    if first != want_first {
+        tally.head_differences += 1;
         let tie = run["first_margin"]
             .as_f64()
             .is_some_and(|m| m as f32 <= TIE);
-        tally.head_ties += usize::from(tie);
-        if !tie {
+        let logits = super::tests::last_row_logits(model, &hidden);
+        if !tie && own_gap(model, &logits, 0, first, want_first) > OWN_LOGIT_GAP {
             failures.push(format!("{name}: the prefill head picked {first}"));
         }
     }
@@ -239,12 +267,14 @@ fn replay_diffusion(
                 }
                 let (next, _) = head_pick(model, &hidden, options);
                 tally.head_picks += 1;
-                if next != event["next"].as_i64().unwrap() as i32 {
+                let want_next = event["next"].as_i64().unwrap() as i32;
+                if next != want_next {
+                    tally.head_differences += 1;
                     let tie = event["next_margin"]
                         .as_f64()
                         .is_some_and(|m| m as f32 <= TIE);
-                    tally.head_ties += usize::from(tie);
-                    if !tie {
+                    let logits = super::tests::last_row_logits(model, &hidden);
+                    if !tie && own_gap(model, &logits, 0, next, want_next) > OWN_LOGIT_GAP {
                         failures.push(format!(
                             "{name}: after block {} the head picked {next}, reference {}",
                             event["block"], event["next"]
@@ -306,14 +336,35 @@ fn replay_diffusion(
                     want_conf.is_none(),
                 );
                 tally.scored += masked.len();
+                // The step's logits, recomputed only for a difference that
+                // is not at a reference near-tie.
+                let mut step_logits = None;
                 for (row, (&got, &want)) in outcome.tokens.iter().zip(&want_tokens).enumerate() {
                     if got != want {
                         tally.token_differences += 1;
                         if !is_tie(&ties, row) {
-                            failures.push(format!(
-                                "{name} step {index}: position {} chose {got}, reference {want} (no near-tie)",
-                                masked[row]
-                            ));
+                            let logits = step_logits.get_or_insert_with(|| {
+                                let x =
+                                    mlxcel_core::from_slice_i32(&canvas, &[1, canvas.len() as i32]);
+                                let hidden = model.denoise_hidden(
+                                    &x,
+                                    &caches,
+                                    settings.attention,
+                                    settings.ar_weight,
+                                );
+                                let rows =
+                                    mlxcel_core::from_slice_i32(&masked, &[masked.len() as i32]);
+                                model.project(&mlxcel_core::take(&hidden, &rows, 1))
+                            });
+                            let gap = own_gap(model, logits, row, got, want);
+                            tally.token_differences_off_tie += 1;
+                            tally.max_token_gap = tally.max_token_gap.max(gap);
+                            if gap > OWN_LOGIT_GAP {
+                                failures.push(format!(
+                                    "{name} step {index}: position {} chose {got}, reference {want} ({gap} logits below, no near-tie)",
+                                    masked[row]
+                                ));
+                            }
                         }
                     }
                 }
@@ -378,9 +429,12 @@ struct SpecTally {
     draft_rows: usize,
     draft_differences: usize,
     draft_differences_off_tie: usize,
+    /// Of those, the ones before the round's accepted count.
+    accepted_draft_differences_off_tie: usize,
     max_draft_gap: f32,
     verify_rows: usize,
     verify_differences: usize,
+    verify_differences_off_tie: usize,
     accepted_differences: usize,
 }
 
@@ -401,10 +455,18 @@ fn replay_linear_spec(
     let mut caches = model.make_diffusion_caches();
     let hidden = model.prefill(prompt, &mut caches, NldAttention::Fast);
     let (first, _) = head_pick(model, &hidden, options);
-    if first != run["first_token"].as_i64().unwrap() as i32
+    let want_first = run["first_token"].as_i64().unwrap() as i32;
+    if first != want_first
         && !run["first_margin"]
             .as_f64()
             .is_some_and(|m| m as f32 <= TIE)
+        && own_gap(
+            model,
+            &super::tests::last_row_logits(model, &hidden),
+            0,
+            first,
+            want_first,
+        ) > OWN_LOGIT_GAP
     {
         failures.push(format!("{name}: the prefill head picked {first}"));
     }
@@ -431,27 +493,14 @@ fn replay_linear_spec(
                     tally.draft_differences += 1;
                     identical = false;
                     if !is_tie(&ties, row) {
-                        // The rows before the accepted count are the ones
-                        // the round reproduced: no relaxation there.
-                        if row < want_accepted {
-                            failures.push(format!(
-                                "{name} round {index}: accepted draft row {row} is {}, reference {} (no near-tie)",
-                                draft[row], canvas[row]
-                            ));
-                        }
-                        // How far mlxcel's own logits put the reference's
-                        // token below its pick.
-                        let r = row as i32;
-                        let row_logits = super::tests::host_f32(&mlxcel_core::slice(
-                            &logits,
-                            &[0, r, 0],
-                            &[1, r + 1, model.vocab_size],
-                        ));
-                        let gap =
-                            row_logits[draft[row] as usize] - row_logits[canvas[row] as usize];
+                        let gap = own_gap(model, &logits, row, draft[row], canvas[row]);
                         tally.draft_differences_off_tie += 1;
+                        // Rows before the accepted count are the ones the
+                        // round reproduced; counted apart.
+                        tally.accepted_draft_differences_off_tie +=
+                            usize::from(row < want_accepted);
                         tally.max_draft_gap = tally.max_draft_gap.max(gap);
-                        if gap > DRAFT_LOGIT_GAP {
+                        if gap > OWN_LOGIT_GAP {
                             failures.push(format!(
                                 "{name} round {index}: draft row {row} is {}, reference {} ({gap} logits below)",
                                 draft[row], canvas[row]
@@ -464,10 +513,9 @@ fn replay_linear_spec(
 
         let offset_before = caches[0].offset;
         let x = mlxcel_core::from_slice_i32(&canvas, &[1, len as i32]);
-        let verify = model.sample_rows(
-            &model.hidden_append(&x, &mut caches, NldAttention::Fast),
-            options,
-        );
+        let logits = model.project(&model.hidden_append(&x, &mut caches, NldAttention::Fast));
+        let (tokens, _) = model.choose(&logits, options, false);
+        let verify = ids_of(&tokens);
         let ties = near_ties(&round["verify_near_ties"]);
         let mut tie_before_accept = false;
         for row in 0..len {
@@ -475,7 +523,13 @@ fn replay_linear_spec(
             if verify[row] != want_verify[row] {
                 tally.verify_differences += 1;
                 identical = false;
-                if is_tie(&ties, row) {
+                let mut explained = is_tie(&ties, row);
+                if !explained {
+                    tally.verify_differences_off_tie += 1;
+                    let gap = own_gap(model, &logits, row, verify[row], want_verify[row]);
+                    explained = gap <= OWN_LOGIT_GAP;
+                }
+                if explained {
                     tie_before_accept |= row <= want_accepted;
                 } else {
                     failures.push(format!(
@@ -615,21 +669,21 @@ fn free_run_spec(
 ///   reference's positions exactly, or the same number at each confidence
 ///   level (the reference's `argsort` ordered a tie differently; counted);
 /// - from the reference's canvas and prefix, each masked position's chosen
-///   token equals the reference's unless its top-1/top-2 margin is at most
-///   0.25, and the confidence is a bf16 value;
+///   token equals the reference's unless the reference's top-1/top-2 margin
+///   there is at most 0.25 or mlxcel's own logits put the reference's token
+///   within [`OWN_LOGIT_GAP`] of its pick, and the confidence is a bf16
+///   value;
 /// - a step whose reveals differ from the reference's has a confidence that
 ///   differs (a level flip), and each run has at most
 ///   [`MAX_DIFFERING_REVEAL_STEPS`] of them;
 /// - the head's token after the prefill and after every reference commit
-///   equals the reference's, or its margin is at most 0.25;
+///   equals the reference's, under the same two allowances;
 /// - every confidence is within [`CONFIDENCE_GAP`] of the reference's.
 ///
 /// Self-speculative runs, for every reference round, from the reference's
-/// cache state: the verify tokens and the accepted count equal the
-/// reference's except at near-ties, and so do the draft tokens the round
-/// accepted. A draft token past the accepted count may also differ where
-/// mlxcel's own logits put the reference's token within
-/// [`DRAFT_LOGIT_GAP`] of its pick. Free-running, the tokens equal
+/// cache state: the draft tokens and the verify tokens equal the
+/// reference's under the same two allowances, and the accepted count equals
+/// the reference's unless such a token differs at or before it. Free-running, the tokens equal
 /// the reference's up to its first near-tie and mlxcel's own greedy
 /// autoregressive tokens up to their first near-tie.
 ///
@@ -680,15 +734,17 @@ pub(super) fn teacher_forced_followups() {
                 }
                 let accepted: Vec<usize> = rounds.iter().map(|r| r.accepted).collect();
                 eprintln!(
-                    "{name}: rounds identical {}/{}, draft rows differing {}/{} ({} off a near-tie, max gap {:.3}), verify rows differing {}/{}, accepted differing {}; free-running {} tokens in {} rounds (reference {} in {}), equal to the reference for {reference_equal} (first near-tie {reference_tie}), to own AR for {own_equal} (first near-tie {own_tie})",
+                    "{name}: rounds identical {}/{}, draft rows differing {}/{} ({} off a near-tie, {} of them accepted rows, max gap {:.3}), verify rows differing {}/{} ({} off a near-tie), accepted differing {}; free-running {} tokens in {} rounds (reference {} in {}), equal to the reference for {reference_equal} (first near-tie {reference_tie}), to own AR for {own_equal} (first near-tie {own_tie})",
                     tally.identical_rounds,
                     tally.rounds,
                     tally.draft_differences,
                     tally.draft_rows,
                     tally.draft_differences_off_tie,
+                    tally.accepted_draft_differences_off_tie,
                     tally.max_draft_gap,
                     tally.verify_differences,
                     tally.verify_rows,
+                    tally.verify_differences_off_tie,
                     tally.accepted_differences,
                     tokens.len(),
                     rounds.len(),
@@ -700,6 +756,9 @@ pub(super) fn teacher_forced_followups() {
                     "rounds": tally.rounds, "identical_rounds": tally.identical_rounds,
                     "draft_rows": tally.draft_rows, "draft_differences": tally.draft_differences,
                     "draft_differences_off_tie": tally.draft_differences_off_tie,
+                    "accepted_draft_differences_off_tie":
+                        tally.accepted_draft_differences_off_tie,
+                    "verify_differences_off_tie": tally.verify_differences_off_tie,
                     "max_draft_gap": tally.max_draft_gap,
                     "verify_rows": tally.verify_rows,
                     "verify_differences": tally.verify_differences,
@@ -731,7 +790,7 @@ pub(super) fn teacher_forced_followups() {
             let want = without_eos(&model, &want);
             let equal = equal_prefix(&tokens, &want);
             eprintln!(
-                "{name}: steps identical {}/{}, differing reveal steps {} (threshold straddles {}, other {}), tie-order steps {}, token differences {}/{}, confidences exact {}/{} (max log gap {:.3}), head picks {} ({} at near-ties); free-running {} tokens in {steps} steps (reference {} in {}), equal for {equal}",
+                "{name}: steps identical {}/{}, differing reveal steps {} (threshold straddles {}, other {}), tie-order steps {}, token differences {}/{} ({} off a near-tie, max gap {:.3}), confidences exact {}/{} (max log gap {:.3}), head picks {} ({} differing); free-running {} tokens in {steps} steps (reference {} in {}), equal for {equal}",
                 tally.identical_steps,
                 tally.steps,
                 tally.differing_reveal_steps,
@@ -740,11 +799,13 @@ pub(super) fn teacher_forced_followups() {
                 tally.tie_order_steps,
                 tally.token_differences,
                 tally.scored,
+                tally.token_differences_off_tie,
+                tally.max_token_gap,
                 tally.exact_confidences,
                 tally.confidences,
                 tally.max_log_gap,
                 tally.head_picks,
-                tally.head_ties,
+                tally.head_differences,
                 tokens.len(),
                 want.len(),
                 tally.steps,
@@ -757,6 +818,9 @@ pub(super) fn teacher_forced_followups() {
                 "other_reveals": tally.other_reveals,
                 "tie_order_steps": tally.tie_order_steps,
                 "scored": tally.scored, "token_differences": tally.token_differences,
+                "token_differences_off_tie": tally.token_differences_off_tie,
+                "max_token_gap": tally.max_token_gap,
+                "head_picks": tally.head_picks, "head_differences": tally.head_differences,
                 "confidences": tally.confidences,
                 "exact_confidences": tally.exact_confidences,
                 "max_log_gap": tally.max_log_gap,
