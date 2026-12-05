@@ -36,6 +36,7 @@ use super::deepseek_v32_tests::{f32_weight, synthetic_mla_weights};
 
 #[path = "deepseek_v32_latent_option_tests.rs"]
 mod latent_option;
+use super::share::RowSelection;
 use super::{DeepSeekV32Model, MLAAttention, ModelArgs, gather_topk_kv, load_mla_attention};
 
 /// Quantized decode against dense attention over the dequantized window.
@@ -225,13 +226,18 @@ fn sparse_decode_over_a_quantized_window_equals_sparse_decode_over_its_dequantiz
     let q = query();
 
     let (got, counts) = mlxcel_core::mla::stats::scoped(|| {
-        values(&attn.quantized_decode(
-            quantized_window(&attn, 6),
-            &q.q_projected,
-            &q.q_pe,
-            Some((&q.index_q, &q.index_w)),
-            None,
-        ))
+        values(
+            &attn
+                .quantized_decode(
+                    quantized_window(&attn, 6),
+                    &q.q_projected,
+                    &q.q_pe,
+                    Some((&q.index_q, &q.index_w)),
+                    None,
+                    RowSelection::Own,
+                )
+                .0,
+        )
     });
     assert!(
         counts.get(MlaDecodePath::AbsorbedComposed) + counts.get(MlaDecodePath::AbsorbedFused) > 0,
@@ -258,10 +264,11 @@ fn the_packed_gather_equals_gathering_after_dequantize() {
     let attn = attention(&args);
     let q = query();
 
-    let (selected, sparse) = attn.select_quantized_window(
+    let (selected, sparse, _) = attn.select_quantized_window(
         quantized_window(&attn, 6),
         Some((&q.index_q, &q.index_w)),
         None,
+        RowSelection::Own,
     );
     assert!(sparse, "six keys behind a top-k of two must select");
     assert!(selected.is_quantized(), "the gather must not dequantize");
@@ -295,10 +302,11 @@ fn a_short_quantized_window_is_attended_whole() {
     let args = config(8, INDEX_DIM);
     let attn = attention(&args);
     let q = query();
-    let (selected, sparse) = attn.select_quantized_window(
+    let (selected, sparse, _) = attn.select_quantized_window(
         quantized_window(&attn, 6),
         Some((&q.index_q, &q.index_w)),
         None,
+        RowSelection::Own,
     );
     assert!(!sparse);
     assert!(selected.is_quantized());

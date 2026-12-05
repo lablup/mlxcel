@@ -254,8 +254,8 @@ pub struct ChatTemplateProcessor {
     /// path that constructs a processor without a corresponding tokenizer
     /// (template-string overrides, `Default`, tests).
     default_enable_thinking: bool,
-    /// The OCR checkpoint primes document transcription with a closed think block.
-    minicpm_ocr: bool,
+    /// The model uses the closed thinking block for ordinary chat or transcription.
+    prefer_direct_answers: bool,
     /// Text appended to a *generation* render whose output stops at a bare
     /// role opener the checkpoint's own processor completes in Python.
     ///
@@ -299,6 +299,12 @@ pub struct ChatTemplateProcessor {
     /// loaded tokenizer, so every route and every test that builds an
     /// `AppState` gets the same wiring.
     kimi_k3: Option<Arc<super::kimi_k3_chat::KimiK3Renderer>>,
+    /// Qwen4 (`qwen4_moe`) data-segment encoder (issue #3767). The Jinja
+    /// template still renders; this encodes a render whose message text was
+    /// marked as data, so control-token spellings a user typed stay ordinary
+    /// text as they do in the reference tokenizer. `None` for every other
+    /// family. Attached by `AppState` beside the native renderers.
+    qwen4_segments: Option<Arc<super::qwen4_chat_segments::Qwen4SegmentEncoder>>,
     /// The loaded tokenizer's vocabulary family is Kimi K3 but [`Self::kimi_k3`]
     /// is `None` (#1743 security review).
     ///
@@ -312,6 +318,12 @@ pub struct ChatTemplateProcessor {
     /// instead of the disaggregated router. `prepare_chat_request_with_cache`
     /// refuses the request instead of reaching that fallback when this is set.
     kimi_k3_family_unrenderable: bool,
+    /// The model is a Qwen4 one (or loaded a Qwen4 tiktoken vocabulary) but
+    /// no [`Self::qwen4_segments`] encoder could be attached (issue #3770).
+    /// The flat path would recognize control-token spellings in message
+    /// text, so request preparation refuses instead, as for
+    /// [`Self::kimi_k3_family_unrenderable`].
+    qwen4_segments_unavailable: bool,
     /// The native DeepSeek-V4 prompt encoder (#3205), the Rust port of the
     /// checkpoint family's official `encoding_dsv4.py`.
     ///
@@ -468,7 +480,14 @@ impl ChatTemplateProcessor {
             processor.deepseek_vl2 = Some(renderer);
             return Ok(Some(processor));
         }
-        let config_path = model_path.join("tokenizer_config.json");
+        // The Qwen4 official layout keeps its conventional tokenizer config
+        // and Jinja template in `tokenizer-compat/` (issue #3767). When the
+        // tokenizer is loaded from there, the template and the special-token
+        // names are read from there too; the root `tokenizer_config.json`
+        // describes the remote-code tokenizer and carries no template.
+        let compat_dir = crate::tokenizer::tokenizer_compat_dir(model_path);
+        let template_dir = compat_dir.as_deref().unwrap_or(model_path);
+        let config_path = template_dir.join("tokenizer_config.json");
         let config: Option<serde_json::Value> = if config_path.exists() {
             let content = std::fs::read_to_string(&config_path)
                 .with_context(|| format!("Failed to read {:?}", config_path))?;
@@ -497,10 +516,10 @@ impl ChatTemplateProcessor {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(String::from);
-        let jinja_template = std::fs::read_to_string(model_path.join("chat_template.jinja"))
+        let jinja_template = std::fs::read_to_string(template_dir.join("chat_template.jinja"))
             .ok()
             .filter(|s| !s.trim().is_empty());
-        let json_template = std::fs::read_to_string(model_path.join("chat_template.json"))
+        let json_template = std::fs::read_to_string(template_dir.join("chat_template.json"))
             .ok()
             .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
             .and_then(|value| value.get("chat_template")?.as_str().map(String::from))
@@ -541,12 +560,30 @@ impl ChatTemplateProcessor {
             template
         };
 
+        // Converted V4.1 packs without a template use direct chat by default.
+        // Explicit thinking requests still select the full upstream reasoning prompt.
+        let prefer_direct_answers = family == Some(crate::models::ModelType::MiniCPMOcrVLM)
+            || (template.is_none()
+                && matches!(
+                    family,
+                    Some(
+                        crate::models::ModelType::DeepSeekV41
+                            | crate::models::ModelType::DeepSeekV41VLM
+                    )
+                ));
+
         // A conversion can legitimately lose the template. Fall back to a
         // built-in only after every declared source has come up empty, so this
         // can never shadow what a checkpoint actually ships.
+        // The bundled Qwen4 template (issue #3770) is keyed on the raw
+        // `model_type` and the tiktoken-only layout, not on `family`: the
+        // `qwen4_exp` checkpoints share that `ModelType` and render a
+        // different template.
         let template = match template {
             Some(template) => template,
-            None => match builtin_chat_template(family) {
+            None => match builtin_chat_template(family)
+                .or_else(|| super::qwen4_bundled_template::bundled_qwen4_template(model_path))
+            {
                 Some(builtin) => builtin.to_string(),
                 None => return Ok(None),
             },
@@ -575,13 +612,15 @@ impl ChatTemplateProcessor {
             supports_tools_cached: None,
             forced_tool_call_format,
             default_enable_thinking: false,
-            minicpm_ocr: family == Some(crate::models::ModelType::MiniCPMOcrVLM),
+            prefer_direct_answers,
             generation_prompt_suffix: family.and_then(generation_prompt_suffix_for),
             numbered_image_tags: None,
             deepseek_vl2: None,
             image_count_validator: family.and_then(image_count_validator_for),
             kimi_k3: None,
+            qwen4_segments: None,
             kimi_k3_family_unrenderable: false,
+            qwen4_segments_unavailable: false,
             deepseek_v4: None,
             template_is_override: false,
             keeps_typed_media_content: family == Some(crate::models::ModelType::Lfm3Omni),
@@ -612,13 +651,15 @@ impl ChatTemplateProcessor {
             supports_tools_cached: None,
             forced_tool_call_format,
             default_enable_thinking: false,
-            minicpm_ocr: false,
+            prefer_direct_answers: false,
             generation_prompt_suffix: None,
             numbered_image_tags: None,
             deepseek_vl2: None,
             image_count_validator: None,
             kimi_k3: None,
+            qwen4_segments: None,
             kimi_k3_family_unrenderable: false,
+            qwen4_segments_unavailable: false,
             deepseek_v4: None,
             template_is_override: false,
             keeps_typed_media_content: false,
@@ -738,6 +779,34 @@ impl ChatTemplateProcessor {
         self.reasoning_effort_steering.as_deref()
     }
 
+    /// Attach the Qwen4 data-segment encoder (issue #3767).
+    pub(crate) fn attach_qwen4_segments(
+        &mut self,
+        encoder: Arc<super::qwen4_chat_segments::Qwen4SegmentEncoder>,
+    ) {
+        self.qwen4_segments = Some(encoder);
+    }
+
+    /// The Qwen4 data-segment encoder, when the loaded checkpoint is one
+    /// whose reference tokenizer encodes message text as data.
+    pub(crate) fn qwen4_segments(
+        &self,
+    ) -> Option<&Arc<super::qwen4_chat_segments::Qwen4SegmentEncoder>> {
+        self.qwen4_segments.as_ref()
+    }
+
+    /// Record that the model needs the Qwen4 data-segment encoder but none
+    /// could be attached (issue #3770).
+    pub(crate) fn mark_qwen4_segments_unavailable(&mut self) {
+        self.qwen4_segments_unavailable = true;
+    }
+
+    /// Whether request preparation must refuse because the Qwen4
+    /// data-segment encoder is required but missing.
+    pub(crate) fn qwen4_segments_unavailable(&self) -> bool {
+        self.qwen4_segments_unavailable
+    }
+
     /// The native Kimi K3 renderer, when one is attached.
     ///
     /// This is the single "is the native XTML path active" predicate for the
@@ -808,6 +877,31 @@ impl ChatTemplateProcessor {
     /// default for thinking models.
     pub fn set_default_enable_thinking(&mut self, value: bool) {
         self.default_enable_thinking = value;
+    }
+
+    /// The `enable_thinking` default the template context starts from, or
+    /// `None` to leave the key undefined.
+    ///
+    /// Every template gets the tokenizer-derived default, with one exception
+    /// (issue #3767). The Qwen4 template treats `enable_thinking` as
+    /// tri-state: it opens with `enable_thinking | default(none)`, and an
+    /// unset value defers to `reasoning_effort`, while an explicit `true`
+    /// next to `reasoning_effort="off"` is a conflict the template raises on.
+    /// Injecting the thinking default `true` there would turn the documented
+    /// `reasoning_effort="off"` kwarg into that conflict. For such a template
+    /// a `true` default is therefore left undefined, which renders the same
+    /// prompt whenever no effort is given (the template's own default is
+    /// `high`). A `false` default is the operator's or the tokenizer's "no
+    /// thinking" and still reaches the template as `false`. An explicit
+    /// kwarg always overrides either.
+    fn context_enable_thinking_default(&self) -> Option<bool> {
+        let tri_state = self.template.contains("enable_thinking | default(none)")
+            || self.template.contains("enable_thinking|default(none)");
+        if tri_state && self.default_enable_thinking {
+            None
+        } else {
+            Some(self.default_enable_thinking)
+        }
     }
 
     /// Read the default value of the `enable_thinking` Jinja kwarg.
@@ -962,7 +1056,7 @@ impl ChatTemplateProcessor {
     /// Used by: `commands::generate` and `server::startup` before flipping the
     /// `enable_thinking` default for a thinking-marker tokenizer.
     pub fn wants_thinking_default_off(&self) -> bool {
-        self.minicpm_ocr || self.is_gemma4_thinking_channel_template()
+        self.prefer_direct_answers || self.is_gemma4_thinking_channel_template()
     }
 
     /// Detect a chat template that gates its `<think>` block on a bare
@@ -1345,7 +1439,7 @@ impl ChatTemplateProcessor {
             add_generation_prompt,
             tools_val,
             kwargs,
-            self.default_enable_thinking,
+            self.context_enable_thinking_default(),
             self.wants_bare_thinking_alias(),
             self.thinking_mode_sentinel().as_deref(),
         );
@@ -1446,7 +1540,7 @@ impl ChatTemplateProcessor {
             add_generation_prompt,
             tools_val,
             kwargs,
-            self.default_enable_thinking,
+            self.context_enable_thinking_default(),
             self.wants_bare_thinking_alias(),
             self.thinking_mode_sentinel().as_deref(),
         );
@@ -1612,7 +1706,7 @@ fn build_template_context(
     add_generation_prompt: bool,
     tools: Option<minijinja::Value>,
     kwargs: &ChatTemplateKwargs,
-    default_enable_thinking: bool,
+    default_enable_thinking: Option<bool>,
     bare_thinking_alias: bool,
     thinking_mode_sentinel: Option<&str>,
 ) -> minijinja::Value {
@@ -1649,10 +1743,17 @@ fn build_template_context(
     // Tokenizer-derived default: `has_thinking` for thinking models, `false`
     // otherwise (upstream PR #1114). Overridden below by any
     // matching kwarg from the request / server-default merge.
-    ctx.insert(
-        "enable_thinking",
-        minijinja::Value::from(default_enable_thinking),
-    );
+    //
+    // `None` leaves the key undefined: a template that reads an unset
+    // `enable_thinking` as a third state (Qwen4, issue #3767) must not be
+    // handed the thinking default as if the caller had asked for it. See
+    // `ChatTemplateProcessor::context_enable_thinking_default`.
+    if let Some(default_enable_thinking) = default_enable_thinking {
+        ctx.insert(
+            "enable_thinking",
+            minijinja::Value::from(default_enable_thinking),
+        );
+    }
 
     // Overlay kwargs. Canonical prompt-construction keys are reserved so a
     // client cannot smuggle a replacement `messages` array, swap `tools`, or
@@ -1707,7 +1808,8 @@ fn build_template_context(
     let effective_enable_thinking = kwargs
         .get("enable_thinking")
         .and_then(serde_json::Value::as_bool)
-        .unwrap_or(default_enable_thinking);
+        // An undefined default is only ever chosen for a `true` one.
+        .unwrap_or(default_enable_thinking.unwrap_or(true));
 
     // Model-aware `thinking` alias (issue #512): templates detected by
     // `wants_bare_thinking_alias` (e.g. the upstream deepseek_v32 template)
@@ -2512,6 +2614,9 @@ const MINICPM_CHATML_TEMPLATE: &str = concat!(
 /// every request at the task-marker parse.
 fn builtin_chat_template(family: Option<crate::models::ModelType>) -> Option<&'static str> {
     match family? {
+        crate::models::ModelType::DeepSeekV41 | crate::models::ModelType::DeepSeekV41VLM => {
+            Some(include_str!("deepseek_v41_chat_template.jinja"))
+        }
         crate::models::ModelType::JinaVLM => Some(JINA_VLM_CHAT_TEMPLATE),
         crate::models::ModelType::Florence2VLM => Some(FLORENCE2_CHAT_TEMPLATE),
         // Same text-verbatim contract: the rendered text is the task prompt
@@ -2679,6 +2784,35 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_v41_missing_template_renders_the_trained_chat_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"deepseek_v41_text"}"#,
+        )
+        .unwrap();
+        let processor = ChatTemplateProcessor::from_model_path(dir.path())
+            .unwrap()
+            .unwrap();
+        assert!(processor.wants_thinking_default_off());
+        let messages = serde_json::json!([{"role":"user", "content":"Hello"}]);
+        let mut kwargs = ChatTemplateKwargs::new();
+        let prompt = processor
+            .apply_raw_with_kwargs(&messages, None, &kwargs)
+            .unwrap();
+        assert_eq!(
+            prompt,
+            "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜></think>"
+        );
+        kwargs.set("enable_thinking", true.into());
+        let prompt = processor
+            .apply_raw_with_kwargs(&messages, None, &kwargs)
+            .unwrap();
+        assert!(prompt.contains("Reasoning Effort: 75"));
+        assert!(prompt.ends_with("<｜User｜>Hello<｜Assistant｜><think>"));
+    }
+
+    #[test]
     fn generic_default_is_true_only_for_the_fallback_template() {
         assert!(ChatTemplateProcessor::default().is_generic_default());
         let custom = ChatTemplateProcessor::with_template(
@@ -2734,7 +2868,7 @@ mod tests {
             add_generation_prompt,
             tools_val,
             kwargs,
-            processor.default_enable_thinking,
+            processor.context_enable_thinking_default(),
             processor.wants_bare_thinking_alias(),
             processor.thinking_mode_sentinel().as_deref(),
         );

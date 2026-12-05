@@ -355,7 +355,8 @@ impl PrefillAttention {
 /// Ministral3, Exaone4, ExaoneMoe, Mellum, Step3P5, AFMoE and Gemma3n
 /// (#3072); GptOss, FalconOcr and the sink full layers of MiMoV2 (#3098);
 /// the NoPE global layers of Limite (#2360); the full layers of OlmoHybrid,
-/// Plamo3 (#2374) and Spark-X2.5 (#2372); and Gear's full-attention layers (#2376).
+/// Plamo3 (#2374) and Spark-X2.5 (#2372); Gear's full-attention layers (#2376);
+/// and the NoPE full layers of Ricursive (#3224).
 pub fn prefill_causal_mask(
     seq_len: i32,
     offset: i32,
@@ -438,7 +439,8 @@ pub enum SlidingPrefillKeys {
 /// ExaoneMoe, Mellum, Step3P5, AFMoE, Gemma3n; GptOss, MiMoV2 and an all-local
 /// DeepSeekV4 stack (#3098); Limite, whose window is `sliding_window + 1`
 /// (#2360); Spark-X2.5, whose window is `sliding_window`
-/// (#2372); and Gear's sliding-attention layers (#2376).
+/// (#2372); Gear's sliding-attention layers (#2376); and Ricursive's sliding
+/// layers (#3224).
 pub fn prefill_sliding_window_mask(
     seq_len: i32,
     prior: i32,

@@ -17,8 +17,10 @@
 //!
 //! Canonical text keys are `model.*` and `lm_head.*`, vision keys are
 //! `vision_tower.*`. Hugging Face (`model.language_model.*`, `model.visual.*`),
-//! mlx-vlm (`language_model.model.*`) and mlx-lm/OptiQ (`model.*`) layouts all
-//! map onto them.
+//! mlx-vlm (`language_model.model.*`) and mlx-lm/OptiQ (`model.*`,
+//! `model.vision_tower.*`) layouts all map onto them. What the layouts
+//! disagree on beyond key names (norm storage, the merged block inject, the
+//! n-gram `weight_scale`) is resolved in [`super::layout`].
 
 use std::collections::BTreeSet;
 
@@ -26,10 +28,43 @@ use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
 
 use super::config::ResolvedQwen4ExpConfig;
+use super::fp8;
+use super::layout::{self, NormStorage};
 
 pub struct SanitizedWeights {
     pub text: WeightMap,
     pub vision: WeightMap,
+    /// How the checkpoint stored its zero-centered norms, as decided from the
+    /// key layout. `text` always holds `w`; this records what was undone.
+    /// `None` when the checkpoint has no such norm.
+    pub norm_storage: Option<NormStorage>,
+    /// `(block_inject_weight module, input_mix_weight_down module)` for every
+    /// hyper-connection whose inject was split out of a merged mix-down. The
+    /// inject has no `quantization` entry of its own, so the loader hands
+    /// these to [`super::config::QuantizationTable::inherit`].
+    pub split_injects: Vec<(String, String)>,
+    /// The vision tower came in mlx-lm's layout (`model.vision_tower.*`),
+    /// whose patch embedding is a 2-D `Linear` in `[C, T, H, W]` order.
+    pub mlx_lm_vision: bool,
+}
+
+/// What the caller knows about the checkpoint beyond its tensors.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SanitizeOptions {
+    /// `config.json` carries an `optiq_vision` block: OptiQ's converter
+    /// folded `1 + w` into the stored norms.
+    pub optiq_marker: bool,
+    /// Skip the layout detection and treat the norms as stored this way.
+    /// Production loads leave it `None`; the layout-parity negative control
+    /// sets it to show that a skipped detection is a wrong model.
+    pub norm_storage_override: Option<NormStorage>,
+    /// `config.json` declares vendor block FP8 with this block extent
+    /// (issue #3768): the `.weight_scale_inv` experts and the E4M3 n-gram
+    /// table are requantized to `mxfp8`. `None` refuses any FP8 tensor.
+    pub fp8_block: Option<usize>,
+    /// Load the n-gram table without its `weight_scale`
+    /// ([`super::fp8::SKIP_NGRAM_SCALE_ENV`]). A diagnostic control only.
+    pub skip_ngram_weight_scale: bool,
 }
 
 pub(crate) fn canonical_key(key: &str) -> String {
@@ -42,6 +77,9 @@ pub(crate) fn canonical_key(key: &str) -> String {
     } else if let Some(rest) = key.strip_prefix("language_model.lm_head") {
         format!("lm_head{rest}")
     } else if let Some(rest) = key.strip_prefix("model.visual.") {
+        format!("vision_tower.{rest}")
+    } else if let Some(rest) = key.strip_prefix("model.vision_tower.") {
+        // mlx-lm keeps the tower inside the text model (ml-explore/mlx-lm#2141).
         format!("vision_tower.{rest}")
     } else {
         key.to_string()
@@ -79,10 +117,48 @@ pub fn sanitize_weights(
     weights: WeightMap,
     config: &ResolvedQwen4ExpConfig,
 ) -> Result<SanitizedWeights, String> {
-    if let Some(key) = weights.keys().find(|key| key.ends_with("weight_scale_inv")) {
+    sanitize_weights_with(weights, config, SanitizeOptions::default())
+}
+
+/// [`sanitize_weights`] with the loader's knowledge of `config.json`.
+pub fn sanitize_weights_with(
+    weights: WeightMap,
+    config: &ResolvedQwen4ExpConfig,
+    options: SanitizeOptions,
+) -> Result<SanitizedWeights, String> {
+    // Decided on the original keys: canonicalization erases the prefix that
+    // tells a `w` checkpoint from a `1 + w` one.
+    let norm_storage = match options.norm_storage_override {
+        Some(storage) => Some(storage),
+        None => {
+            layout::detect_norm_storage(weights.keys().map(String::as_str), options.optiq_marker)
+                .map_err(|error| error.to_string())?
+        }
+    };
+    let mlx_lm_vision = weights
+        .keys()
+        .any(|key| key.starts_with("model.vision_tower."));
+
+    if options.fp8_block.is_none()
+        && let Some(key) = weights.keys().find(|key| key.ends_with("weight_scale_inv"))
+    {
         return Err(format!(
-            "Qwen4-Exp FP8 checkpoints (block-scaled `weight_scale_inv` tensors, e.g. `{key}`) \
-             are not supported; convert the checkpoint to an MLX quantization first"
+            "Qwen4-Exp checkpoint stores block-scaled FP8 tensors (`weight_scale_inv`, e.g. \
+             `{key}`), but config.json declares no supported FP8 quantization_config \
+             (quant_method \"fp8\", E4M3, weight_block_size [128, 128])"
+        ));
+    }
+
+    // The row scale is written only by the FP8 pass; a checkpoint tensor
+    // under that name would otherwise rescale the n-gram table.
+    if let Some(key) = weights
+        .keys()
+        .find(|key| key.ends_with(fp8::ROW_SCALE_SUFFIX))
+    {
+        return Err(format!(
+            "Qwen4-Exp checkpoint tensor `{key}` uses the reserved suffix `{}`, which only the \
+             loader's FP8 n-gram pass may write",
+            fp8::ROW_SCALE_SUFFIX
         ));
     }
 
@@ -103,11 +179,6 @@ pub fn sanitize_weights(
         }
         if key.starts_with("vision_tower.") {
             vision.insert(key, value);
-            continue;
-        }
-        // An external table is read from its manifest, whatever the shards
-        // still hold.
-        if config.ple_storage.is_some() && key.contains(".ple.ple_embedding.ngram_embedding.") {
             continue;
         }
         if config.raw.tie_word_embeddings && key.starts_with("lm_head.") {
@@ -133,9 +204,57 @@ pub fn sanitize_weights(
         })
         .collect();
     for prefix in &expert_blocks {
-        canonicalize_expert_block(&mut text, prefix, config.raw.num_experts)?;
+        canonicalize_expert_block(&mut text, prefix, config.raw.num_experts, options.fp8_block)?;
     }
-    Ok(SanitizedWeights { text, vision })
+    if let Some(block) = options.fp8_block {
+        // Block-FP8 projections outside the experts (none in the released
+        // checkpoint) take the same route one tensor at a time.
+        text = crate::models::fp8_block::requantize_block_fp8_weights(text, block)?;
+        // An external table is read from its manifest; its shards are dropped
+        // below and its scale is checked by `apply_ngram_weight_scale`.
+        if config.ple_storage.is_none() {
+            fp8::convert_ngram_tables(&mut text, !options.skip_ngram_weight_scale)?;
+        }
+    }
+    // The switch is scoped to the FP8 table, whose scale `convert_ngram_tables`
+    // consumes above. A dense or affine table keeps its scale, and with
+    // `ple_storage` a non-unit scale is still refused below.
+    if options.skip_ngram_weight_scale {
+        if options.fp8_block.is_some() && config.ple_storage.is_none() {
+            tracing::warn!(
+                "{}: the FP8 n-gram table loads without its weight_scale",
+                fp8::SKIP_NGRAM_SCALE_ENV
+            );
+        } else {
+            tracing::warn!(
+                "{} has no effect: it applies only to a vendor FP8 n-gram table loaded from the \
+                 checkpoint shards",
+                fp8::SKIP_NGRAM_SCALE_ENV
+            );
+        }
+    }
+
+    layout::apply_ngram_weight_scale(&mut text, config.ple_storage.is_some())
+        .map_err(|error| error.to_string())?;
+    // An external table is read from its manifest, whatever the shards
+    // still hold.
+    if config.ple_storage.is_some() {
+        text.retain(|key, _| !key.contains(".ple.ple_embedding.ngram_embedding."));
+    }
+    let split_injects =
+        layout::split_merged_block_inject(&mut text, config).map_err(|error| error.to_string())?;
+    if norm_storage == Some(NormStorage::Folded) {
+        layout::unfold_zero_centered_norms(&mut text);
+    }
+    fp8::reject_raw_fp8(&text, "Qwen4-Exp text model")?;
+    fp8::reject_raw_fp8(&vision, "Qwen4-Exp vision tower")?;
+    Ok(SanitizedWeights {
+        text,
+        vision,
+        norm_storage,
+        split_injects,
+        mlx_lm_vision,
+    })
 }
 
 /// The MTP head's prefixes in every checkpoint layout: raw Hugging Face
@@ -158,15 +277,35 @@ pub(crate) fn is_mtp_key(key: &str) -> bool {
 /// fused `experts.gate_up_proj` is split into `gate_proj` / `up_proj` with
 /// `down_proj` moved alongside.
 ///
+/// With `fp8_block` set, each projection's block-FP8 experts are first
+/// requantized to `mxfp8` and the stacked plane is realized before the next
+/// projection starts (issue #3768), so a layer never holds its per-expert
+/// planes and its stacked planes at once.
+///
 /// Used by: [`sanitize_weights`], the `qwen4_exp_mtp` drafter's sanitize
 /// (under its `layers.0.mlp` prefix).
 pub(crate) fn canonicalize_expert_block(
     weights: &mut WeightMap,
     prefix: &str,
     num_experts: usize,
+    fp8_block: Option<usize>,
 ) -> Result<(), String> {
+    let lut = fp8_block.map(|_| crate::models::fp8_block::e4m3_lookup_table());
     for projection in ["gate_proj", "up_proj", "down_proj"] {
+        if let (Some(block), Some(lut)) = (fp8_block, &lut) {
+            fp8::requantize_expert_projection(
+                weights,
+                prefix,
+                projection,
+                num_experts,
+                block,
+                lut,
+            )?;
+        }
         stack_per_expert(weights, prefix, projection, num_experts)?;
+        if fp8_block.is_some() {
+            fp8::realize_stacked(weights, prefix, projection);
+        }
     }
     split_fused_gate_up(weights, prefix)
 }

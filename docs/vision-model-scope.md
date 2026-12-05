@@ -35,7 +35,7 @@ The maintainer asked for image generation, depth, pose and 3D support, so these 
 
 ### Image generation, epic `lablup/mlxcel#2348`
 
-The shared runtime from `lablup/mlxcel#2341` (PR `lablup/mlxcel#2497`) is merged. `src/imagegen/registry.rs::FAMILIES` registers `z_image` (`lablup/mlxcel#2425`), `ernie_image` (`lablup/mlxcel#2345`), `mage_flow` (`lablup/mlxcel#2426`), `qwen_image` (`lablup/mlxcel#2342`), `ideogram4` (`lablup/mlxcel#2427`) and `ming_image` (`lablup/mlxcel#2347`). `src/imagegen/probe.rs::IMAGE_FAMILIES` recognizes `bonsai`, `flux2`, `z_image`, `ming_image`, `ernie_image`, `qwen_image`, `mage_flow` and `ideogram4`. A recognized checkpoint of an unregistered family therefore fails in one of two ways depending on the command:
+The shared runtime from `lablup/mlxcel#2341` (PR `lablup/mlxcel#2497`) is merged. `src/imagegen/registry.rs::FAMILIES` registers `z_image` (`lablup/mlxcel#2425`), `ernie_image` (`lablup/mlxcel#2345`), `mage_flow` (`lablup/mlxcel#2426`), `qwen_image` (`lablup/mlxcel#2342`), `ideogram4` (`lablup/mlxcel#2427`), `ming_image` (`lablup/mlxcel#2347`) and `flux3` (`lablup/mlxcel#3230`). `src/imagegen/probe.rs::IMAGE_FAMILIES` recognizes `bonsai`, `flux2`, `flux3`, `z_image`, `ming_image`, `ernie_image`, `qwen_image`, `mage_flow` and `ideogram4`. A recognized checkpoint of an unregistered family therefore fails in one of two ways depending on the command:
 
 - `mlxcel generate`, `mlxcel serve` and the other text-model loaders stop in `src/models/detection.rs` with `image generation checkpoint (<name>): use mlxcel generate-image` (`src/imagegen/probe.rs::image_checkpoint_redirect_error`).
 - `mlxcel generate-image` fails with `image generation family <name> is not supported by this build` (`src/imagegen/registry.rs::resolve_family`) until the port issue registers the family.
@@ -45,6 +45,7 @@ A checkpoint the probe does not recognize keeps the `model_type not found` or fi
 | Family | Port issue | What it is | Probe today |
 |---|---|---|---|
 | `flux2` | `lablup/mlxcel#2424` | FLUX.2 Klein (4B, 9B): dual-stream plus single-stream MMDiT flow-matching text-to-image and editing, bundled text encoder, VAE. | Recognized, not registered. |
+| `flux3` | `lablup/mlxcel#3230` | FLUX.3 Image Klein (distilled flow map and base): three per-mode early streams and a joint single stream, Qwen3-VL conditioner tapping eight layers, FLUX.2 VAE. | Registered: `mlxcel generate-image` and `mlxcel-server --image-model` run text-to-image and editing with 1 to 10 references (no prompt expansion). |
 | `z_image` | `lablup/mlxcel#2425` | Z-Image / Z-Image-Turbo: Qwen3-style text encoder, diffusion transformer, VAE, flow-matching scheduler. | Registered: `mlxcel generate-image` and `mlxcel-server --image-model` run text-to-image and img2img. |
 | `mage_flow` | `lablup/mlxcel#2426` | Mage-Flow and Mage-Flow-Edit (4B, six variants): Qwen3-VL conditioner, NR-MMDiT transformer, Mage-VAE, flow-matching sampler. | Registered: `mlxcel generate-image` and `mlxcel-server --image-model` run text-to-image or editing, fixed by the variant. |
 | `ideogram4` | `lablup/mlxcel#2427` | Ideogram 4: 34-layer DiT over VAE latents with an external LLM text encoder; FP8, license-gated checkpoint keyed by `model_index.json`. | Registered: `mlxcel generate-image` and `mlxcel-server --image-model` run text-to-image (generation only). |
@@ -69,6 +70,7 @@ family below is now implemented through one of those native runtimes.
 | `sam3` | `sam3_video` or `sam3` | `lablup/mlxcel#2429` | Native `mlxcel predict` detector, instance masks and memory tracker with text or pixel-box prompts. |
 | `sam3_1` | `sam3.1_video` or `sam3.1` | `lablup/mlxcel#2430` | Same as `sam3`, plus Object Multiplex tracking of up to 16 objects per pass. The video checkpoint contains a `sam3.1` detector sub-config and shares most components with `sam3`. |
 | `sam3d_objects` | `sam3d_objects` | `lablup/mlxcel#2381` | Native image-and-mask object reconstruction to RGB OBJ or Gaussian PLY. |
+| `idol` | none; detected from the `LatentSeqMMFlowModel` denoiser, `decoder_gs` and `image_encoders` | `lablup/mlxcel#3232` | Native single-image object to 3D Gaussian splats (`gaussian.ply`), with BiRefNet background removal and the gated DINOv3-H+ and FLUX.2-dev VAE encoders. |
 | `sam3d_body` | `sam3d_body` with a `dinov3` vision sub-config | `lablup/mlxcel#2432` | Native human mesh, 3D keypoint, joint-coordinate, and camera prediction. |
 | `rf-detr` | `rf-detr` (alias `rfdetr`) | `lablup/mlxcel#2431` | Native `mlxcel detect` implementation with the released windowed DINOv2 backbone, C2f projector, deformable decoder, COCO boxes, and optional source-resolution segmentation masks through `--masks-dir`. |
 
@@ -79,7 +81,7 @@ Neither epic names these families, so the 2026-10-16 re-scoping does not affect 
 | Family | Disposition | Evidence |
 |---|---|---|
 | `minimax_h3` | Out of scope. | MiniMax-H3 is joint video and audio generation (T2VA, FL2VA, Ref2VA): a 50-block rectified-flow transformer, a causal 3D-conv video VAE, a DAC/BigVGAN-style audio VAE and a Qwen3-VL-32B conditioner, about 130 GB bf16 per workflow. The image runtime excludes video generation ([image-generation.md](image-generation.md)), no port issue exists, and no detection entry matches it. |
-| `nemotron_labs_diffusion` | In scope, awaiting a port issue. | Not a vision model despite the name: an 8B text-only diffusion language model (GQA, SwiGLU, YaRN RoPE, untied diffusion head, mask token) with autoregressive, block-diffusion (block size 32) and self-speculative decode modes. DiffusionGemma (`src/models/diffusion_gemma/`, `"diffusion_gemma" \| "diffusion_gemma_text"` in `src/models/detection.rs`, [block-diffusion.md](block-diffusion.md)) is the in-tree precedent for its runtime shape. `src/models/detection.rs` has no arm for it, so loading fails with `Unsupported model type`. No port issue exists: a repository issue search for the family name matches only this record, the f32 attention-guard fix `lablup/mlxcel#1710` (which lists it among the families to check) and the audit `lablup/mlxcel#1829` (`docs/f32-attention-widen-audit.md`), which records it as not ported. |
+| `nemotron_labs_diffusion` | Ported. | Not a vision model despite the name: a 3B/8B/14B text-only diffusion language model (GQA, SwiGLU, YaRN RoPE, untied diffusion head, mask token) with autoregressive, block-diffusion (block size 32) and self-speculative decode modes. `src/models/nemotron_labs_diffusion/` loads it onto the Ministral 3 decoder for the autoregressive mode and runs block diffusion through `mlxcel generate --generation-mode diffusion`; see [block-diffusion.md](block-diffusion.md#nemotron-labs-diffusion). The self-speculative mode is not ported. |
 
 ## Re-scoping a family
 

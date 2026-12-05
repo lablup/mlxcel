@@ -19,9 +19,11 @@
 //! reuse the same [`MultiHeadAttention`] and [`ResidualAttentionBlock`] here,
 //! differing only in whether the cross-attention sublayer is present.
 
-use mlxcel_core::layers::{LayerNorm, Linear};
+use mlxcel_core::layers::{LayerNorm, UnifiedLinear};
 use mlxcel_core::weights::WeightMap;
 use mlxcel_core::{MlxArray, UniquePtr};
+
+use super::WhisperQuantization;
 
 /// Per-sublayer key/value cache. Holds `[batch, length, n_state]` tensors that
 /// are appended to (self-attention) or computed once (cross-attention).
@@ -30,8 +32,17 @@ pub(crate) struct KvCache {
     pub v: UniquePtr<MlxArray>,
 }
 
-fn linear(weights: &WeightMap, prefix: &str) -> Result<Linear, String> {
-    Linear::from_weights(weights, prefix)
+/// A projection that is quantized when the checkpoint ships `{prefix}.scales`
+/// and dense otherwise, matching the reference `nn.quantize` class predicate
+/// (`isinstance(m, nn.Linear) and f"{p}.scales" in weights`). The dense branch
+/// is the plain `Linear` this port always built.
+fn linear(
+    weights: &WeightMap,
+    prefix: &str,
+    quant: WhisperQuantization,
+) -> Result<UnifiedLinear, String> {
+    UnifiedLinear::from_weights(weights, prefix, quant.group_size, quant.bits)
+        .map_err(|e| format!("Whisper {prefix}: {e}"))
 }
 
 fn layer_norm(weights: &WeightMap, prefix: &str) -> Result<LayerNorm, String> {
@@ -109,20 +120,25 @@ fn qkv_attention(
 /// automatically because [`Linear`] treats `.bias` as optional.
 pub(crate) struct MultiHeadAttention {
     n_head: i32,
-    query: Linear,
-    key: Linear,
-    value: Linear,
-    out: Linear,
+    query: UnifiedLinear,
+    key: UnifiedLinear,
+    value: UnifiedLinear,
+    out: UnifiedLinear,
 }
 
 impl MultiHeadAttention {
-    fn from_weights(weights: &WeightMap, prefix: &str, n_head: i32) -> Result<Self, String> {
+    fn from_weights(
+        weights: &WeightMap,
+        prefix: &str,
+        n_head: i32,
+        quant: WhisperQuantization,
+    ) -> Result<Self, String> {
         Ok(Self {
             n_head,
-            query: linear(weights, &format!("{prefix}.query"))?,
-            key: linear(weights, &format!("{prefix}.key"))?,
-            value: linear(weights, &format!("{prefix}.value"))?,
-            out: linear(weights, &format!("{prefix}.out"))?,
+            query: linear(weights, &format!("{prefix}.query"), quant)?,
+            key: linear(weights, &format!("{prefix}.key"), quant)?,
+            value: linear(weights, &format!("{prefix}.value"), quant)?,
+            out: linear(weights, &format!("{prefix}.out"), quant)?,
         })
     }
 
@@ -175,8 +191,8 @@ pub(crate) struct ResidualAttentionBlock {
     attn_ln: LayerNorm,
     cross_attn: Option<MultiHeadAttention>,
     cross_attn_ln: Option<LayerNorm>,
-    mlp1: Linear,
-    mlp2: Linear,
+    mlp1: UnifiedLinear,
+    mlp2: UnifiedLinear,
     mlp_ln: LayerNorm,
 }
 
@@ -186,6 +202,7 @@ impl ResidualAttentionBlock {
         prefix: &str,
         n_head: i32,
         cross_attention: bool,
+        quant: WhisperQuantization,
     ) -> Result<Self, String> {
         let (cross_attn, cross_attn_ln) = if cross_attention {
             (
@@ -193,6 +210,7 @@ impl ResidualAttentionBlock {
                     weights,
                     &format!("{prefix}.cross_attn"),
                     n_head,
+                    quant,
                 )?),
                 Some(layer_norm(weights, &format!("{prefix}.cross_attn_ln"))?),
             )
@@ -200,12 +218,17 @@ impl ResidualAttentionBlock {
             (None, None)
         };
         Ok(Self {
-            attn: MultiHeadAttention::from_weights(weights, &format!("{prefix}.attn"), n_head)?,
+            attn: MultiHeadAttention::from_weights(
+                weights,
+                &format!("{prefix}.attn"),
+                n_head,
+                quant,
+            )?,
             attn_ln: layer_norm(weights, &format!("{prefix}.attn_ln"))?,
             cross_attn,
             cross_attn_ln,
-            mlp1: linear(weights, &format!("{prefix}.mlp1"))?,
-            mlp2: linear(weights, &format!("{prefix}.mlp2"))?,
+            mlp1: linear(weights, &format!("{prefix}.mlp1"), quant)?,
+            mlp2: linear(weights, &format!("{prefix}.mlp2"), quant)?,
             mlp_ln: layer_norm(weights, &format!("{prefix}.mlp_ln"))?,
         })
     }

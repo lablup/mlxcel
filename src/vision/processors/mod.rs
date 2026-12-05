@@ -29,6 +29,7 @@ pub mod gemma4;
 pub mod gemma4_unified;
 pub mod got_ocr;
 pub mod granite_docling;
+pub mod granite_embedding_vision;
 pub mod hunyuan_vl;
 pub mod idefics2;
 pub mod inkling;

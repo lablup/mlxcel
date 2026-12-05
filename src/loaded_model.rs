@@ -45,6 +45,7 @@ pub enum LoadedModel {
     PipelineLlama(crate::distributed::pipeline::PipelineServerModel),
     TensorParallelLlama(crate::distributed::TensorParallelLlamaModel),
     TensorParallelQwen3(crate::distributed::TensorParallelQwen3Model),
+    TensorParallelQwen3Moe(crate::distributed::TensorParallelQwen3MoeModel),
     TensorParallelQwen35(crate::distributed::TensorParallelQwen35Model),
     TensorParallelGemma3(crate::distributed::TensorParallelGemma3Model),
     TensorParallelGemma4(crate::distributed::TensorParallelGemma4Model),
@@ -74,6 +75,11 @@ pub enum LoadedModel {
     /// DiffusionGemma it is a model-owned batch-1 block generator; the CLI and
     /// server route it to the shared diffusion worker loop.
     Llada2Moe(models::Llada2MoeModel),
+    /// Nemotron-Labs-Diffusion (`nemotron_labs_diffusion`). Decodes
+    /// autoregressively through its Ministral 3 decoder (the dispatch below
+    /// forwards to it); `mlxcel generate --generation-mode diffusion` runs
+    /// the model-owned block-diffusion loop instead.
+    NemotronLabsDiffusion(models::NemotronLabsDiffusionModel),
     // Vision-language models
     Gemma3VLM(vision::VisionLanguageModel),
     Gemma4VLM(vision::Gemma4VLModel),
@@ -188,6 +194,7 @@ pub enum LoadedModel {
     InternLM2(models::InternLM2Model),
     InternLM3(models::InternLM3Model),
     Baichuan(models::BaichuanModel),
+    Glm(models::GlmModel),
     Glm4(models::Glm4Model),
     Glm4Moe(models::Glm4MoeModel),
     Glm4MoeLite(models::Glm4MoeLiteModel),
@@ -203,6 +210,8 @@ pub enum LoadedModel {
     BailingMoe(models::BailingMoeModel),
     BailingMoeLinear(models::BailingMoeLinearModel),
     BailingHybrid(models::BailingHybridModel),
+    /// Ling-3.0 (`bailing_hybrid` + `BailingMoeV3ForCausalLM`, issue #2385).
+    BailingMoeV3(models::BailingMoeV3Model),
     Omoikane(models::OmoikaneModel),
     Afmoe(models::AfmoeModel),
     /// Arcee AFM dense (`arcee`, issue #1719).
@@ -213,6 +222,7 @@ pub enum LoadedModel {
     Apertus(models::ApertusModel),
     SeedOss(models::SeedOssModel),
     Granite(models::GraniteModel),
+    GraniteMoe(models::GraniteMoeModel),
     BitNet(models::BitNetModel),
     ExaOne(models::ExaOneModel),
     // Sliding window model uses wrapper
@@ -244,6 +254,7 @@ pub enum LoadedModel {
     Laguna(models::LagunaWrapper),
     // Sliding/global caches owned per sequence by the wrapper.
     Limite(models::LimiteWrapper),
+    Ricursive(models::RicursiveWrapper),
     MiniCPM(models::MiniCPMModel),
     MiniCPM3(models::MiniCPM3Model),
     StableLM(models::StableLMModel),
@@ -297,6 +308,7 @@ macro_rules! delegate_language_model {
             LoadedModel::PipelineLlama(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::TensorParallelLlama(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::TensorParallelQwen3(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::TensorParallelQwen3Moe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::TensorParallelQwen35(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::TensorParallelGemma3(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::TensorParallelGemma4(inner) => LanguageModel::$method(inner, $($arg),*),
@@ -319,6 +331,7 @@ macro_rules! delegate_language_model {
             LoadedModel::Gemma4(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::DiffusionGemma(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Llada2Moe(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::NemotronLabsDiffusion(inner) => LanguageModel::$method(inner.language_model(), $($arg),*),
             LoadedModel::Gemma3VLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Gemma4VLM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Gemma4Unified(inner) => LanguageModel::$method(inner, $($arg),*),
@@ -411,6 +424,7 @@ macro_rules! delegate_language_model {
             LoadedModel::InternLM2(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::InternLM3(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Baichuan(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::Glm(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Glm4(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Glm4Moe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Glm4MoeLite(inner) => LanguageModel::$method(inner, $($arg),*),
@@ -425,6 +439,7 @@ macro_rules! delegate_language_model {
             LoadedModel::BailingMoe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::BailingMoeLinear(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::BailingHybrid(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::BailingMoeV3(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Omoikane(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Afmoe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Arcee(inner) => LanguageModel::$method(inner, $($arg),*),
@@ -435,6 +450,7 @@ macro_rules! delegate_language_model {
             LoadedModel::IQuestLoopCoder(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::SeedOss(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Granite(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::GraniteMoe(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::BitNet(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::ExaOne(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::ExaOne4(inner) => LanguageModel::$method(inner, $($arg),*),
@@ -460,6 +476,7 @@ macro_rules! delegate_language_model {
             LoadedModel::Flint(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Laguna(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::Limite(inner) => LanguageModel::$method(inner, $($arg),*),
+            LoadedModel::Ricursive(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::MiniCPM(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::MiniCPM3(inner) => LanguageModel::$method(inner, $($arg),*),
             LoadedModel::StableLM(inner) => LanguageModel::$method(inner, $($arg),*),

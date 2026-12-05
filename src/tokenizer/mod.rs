@@ -27,7 +27,7 @@ use std::path::Path;
 
 pub use fim::{FimToken, FimTokens, FimTriple};
 pub use thinking::{THINK_EFFORT_VARIANTS, ThinkingMarkers, find_subseq, rfind_subseq};
-pub use tiktoken::{KimiK3ControlIds, TiktokenFamily, TiktokenTokenizer};
+pub use tiktoken::{KimiK3ControlIds, TiktokenFamily, TiktokenTokenizer, is_qwen4_model_type};
 
 /// Unified tokenizer supporting HuggingFace (tokenizer.json), SentencePiece (tokenizer.model),
 /// and Tiktoken (.tiktoken) formats
@@ -585,6 +585,12 @@ impl MlxcelTokenizer {
         if let Some(markers) = self.kimi_k3_thinking_markers() {
             return markers;
         }
+        // Qwen4's tiktoken vocabulary (issue #3770) holds `<think>` and
+        // `</think>` as control tokens, which `control_id` resolves the way
+        // `token_to_id` resolves an added token on the HF path.
+        if let Some(markers) = self.qwen4_tiktoken_thinking_markers() {
+            return markers;
+        }
         let Some(hf) = self.hf_tokenizer() else {
             return ThinkingMarkers::default();
         };
@@ -651,6 +657,23 @@ impl MlxcelTokenizer {
         }
 
         ThinkingMarkers::default()
+    }
+
+    /// The `<think>` / `</think>` control-token pair of a Qwen4 tiktoken
+    /// vocabulary, or `None` for every other tokenizer.
+    fn qwen4_tiktoken_thinking_markers(&self) -> Option<ThinkingMarkers> {
+        let tiktoken = self
+            .tiktoken()
+            .filter(|t| t.family() == TiktokenFamily::Qwen4)?;
+        let open = tiktoken.control_id("<think>")?;
+        let close = tiktoken.control_id("</think>")?;
+        Some(ThinkingMarkers {
+            think_start: Some("<think>".to_string()),
+            think_end: Some("</think>".to_string()),
+            think_start_tokens: Some(vec![open]),
+            think_end_tokens: Some(vec![close]),
+            ..ThinkingMarkers::default()
+        })
     }
 
     /// The Kimi K3 XTML think / tool-call marker pair, or `None` for every
@@ -1132,6 +1155,40 @@ fn remote_tokenizer_repo_for_model_type(model_type: &str) -> Option<&'static str
 fn remote_tokenizer_repo_for_model(model_path: &Path) -> Option<&'static str> {
     let model_type = read_config_model_type(model_path)?;
     remote_tokenizer_repo_for_model_type(&model_type)
+}
+
+/// The directory name the Qwen4 release keeps its conventional Hugging Face
+/// tokenizer and Jinja chat template under.
+pub(crate) const TOKENIZER_COMPAT_DIR: &str = "tokenizer-compat";
+
+/// `<model>/tokenizer-compat` when the checkpoint has no root
+/// `tokenizer.json` but ships a conventional tokenizer there, as
+/// `Qwen/Qwen4-35B-A3B` does (see its `README-tokenizer.md`,
+/// <https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/README-tokenizer.md>).
+/// A root `tokenizer.json` always wins, so conversions that copied the
+/// tokenizer to the root are unaffected.
+///
+/// Used by: [`load_tokenizer`], the chat-template loader
+/// (`ChatTemplateProcessor::from_model_path`).
+pub(crate) fn tokenizer_compat_dir(model_path: &Path) -> Option<std::path::PathBuf> {
+    if model_path.join("tokenizer.json").exists() {
+        return None;
+    }
+    let compat = model_path.join(TOKENIZER_COMPAT_DIR);
+    compat.join("tokenizer.json").is_file().then_some(compat)
+}
+
+/// The `tokenizer.json` the loader reads for `model_path`: the root file, or
+/// `tokenizer-compat/tokenizer.json` when only that one exists
+/// ([`tokenizer_compat_dir`]). Callers that hash or re-read the tokenizer file
+/// (the `--lang-bias` vocabulary cache key) must use this so they see the
+/// bytes the loaded tokenizer came from.
+///
+/// Used by: `resolve_worker_token_bias`.
+pub(crate) fn resolved_tokenizer_json_path(model_path: &Path) -> std::path::PathBuf {
+    tokenizer_compat_dir(model_path)
+        .unwrap_or_else(|| model_path.to_path_buf())
+        .join("tokenizer.json")
 }
 
 pub(crate) fn read_config_model_type(model_path: &Path) -> Option<String> {
@@ -2470,6 +2527,19 @@ pub fn load_tokenizer(model_path: &Path) -> Result<MlxcelTokenizer> {
         return Ok(MlxcelTokenizer::HuggingFace(tokenizer));
     }
 
+    // Qwen4-35B-A3B's official repository ships no root `tokenizer.json`: its
+    // reference tokenizer is remote Python code over `tiktoken.model`, which
+    // mlxcel does not run. The conventional tokenizer lives in
+    // `tokenizer-compat/` (issue #3767).
+    if let Some(compat_dir) = tokenizer_compat_dir(model_path) {
+        let mut tokenizer = tokenizers::Tokenizer::from_file(compat_dir.join("tokenizer.json"))
+            .map_err(|e| anyhow::anyhow!(e))?;
+        clear_serialized_padding_and_truncation(&mut tokenizer);
+        added_tokens::reconcile_config_added_tokens(&mut tokenizer, &compat_dir);
+        ensure_bos_post_processor(&mut tokenizer, &compat_dir);
+        return Ok(MlxcelTokenizer::HuggingFace(tokenizer));
+    }
+
     // Fall back to SentencePiece tokenizer.model
     let tokenizer_model_path = model_path.join("tokenizer.model");
     if tokenizer_model_path.exists() {
@@ -2482,6 +2552,16 @@ pub fn load_tokenizer(model_path: &Path) -> Result<MlxcelTokenizer> {
         let sp_tokenizer =
             SentencePieceTokenizer::new(processor, config.added_tokens, bos_id, config.add_bos);
         return Ok(MlxcelTokenizer::SentencePiece(sp_tokenizer));
+    }
+
+    // A Whisper MLX export ships the openai/whisper rank file
+    // (`multilingual.tiktoken` / `gpt2.tiktoken`) instead of tokenizer.json.
+    // Its layout is neither tiktoken family below: the generic loader fails on
+    // its `=` placeholder line and would misnumber the Whisper special tokens.
+    if read_config_model_type(model_path).as_deref() == Some("whisper") {
+        return Ok(MlxcelTokenizer::HuggingFace(
+            crate::models::whisper::rank_file_tokenizer_for_dir(model_path)?,
+        ));
     }
 
     // Fall back to tiktoken (.tiktoken files)
@@ -2721,6 +2801,80 @@ mod tests {
         assert!(err.to_string().contains("No tokenizer found"), "{err}");
 
         for path in [dir, qwen, bare] {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
+    /// Write a Whisper MLX export's tokenizer side: `config.json` and a rank
+    /// file shaped like openai/whisper's (256 single bytes, two-byte tokens,
+    /// and for `multilingual.tiktoken` the closing `=` placeholder rank).
+    fn write_whisper_rank_file_dir(
+        dir: &std::path::Path,
+        n_vocab: i32,
+        name: &str,
+        n_ranks: usize,
+    ) {
+        use base64::Engine;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let placeholder = name == "multilingual.tiktoken";
+        let real = n_ranks - usize::from(placeholder);
+        let singles = (0..=255u8).map(|b| vec![b]);
+        let pairs = (0..=255u8).flat_map(|a| (0..=255u8).map(move |b| vec![a, b]));
+        let mut out: String = singles
+            .chain(pairs)
+            .take(real)
+            .enumerate()
+            .map(|(rank, token)| format!("{} {rank}\n", engine.encode(token)))
+            .collect();
+        if placeholder {
+            out.push_str(&format!("= {real}\n"));
+        }
+        std::fs::write(dir.join(name), out).unwrap();
+        let config = serde_json::json!({
+            "model_type": "whisper", "n_mels": 80, "n_audio_ctx": 1500, "n_audio_state": 384,
+            "n_audio_head": 6, "n_audio_layer": 4, "n_vocab": n_vocab, "n_text_ctx": 448,
+            "n_text_state": 384, "n_text_head": 6, "n_text_layer": 4,
+            "quantization": { "group_size": 64, "bits": 4 }
+        });
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    }
+
+    /// A Whisper MLX export (`mlx-community/whisper-*-4bit`) ships
+    /// `multilingual.tiktoken` or `gpt2.tiktoken` and no `tokenizer.json`. The
+    /// server's tokenizer must load it with openai/whisper's numbering instead
+    /// of sending it to the HunYuan rank-file reader, which stopped the server
+    /// at startup on the file's `= 50256` placeholder line.
+    #[test]
+    fn load_tokenizer_reads_a_whisper_rank_file() {
+        let dir = temp_dir("whisper-multilingual");
+        write_whisper_rank_file_dir(&dir, 51865, "multilingual.tiktoken", 50257);
+        let tokenizer = load_tokenizer(&dir).expect("a Whisper rank file must load");
+        let hf = tokenizer.hf_tokenizer().expect("HuggingFace backend");
+        assert_eq!(hf.token_to_id("<|endoftext|>"), Some(50257));
+        assert_eq!(hf.token_to_id("<|startoftranscript|>"), Some(50258));
+        assert_eq!(hf.token_to_id("<|en|>"), Some(50259));
+        assert_eq!(hf.token_to_id("<|notimestamps|>"), Some(50363));
+        assert_eq!(hf.get_vocab_size(true), 51865);
+        let ids = hf.encode(" hi", false).unwrap().get_ids().to_vec();
+        assert_eq!(hf.decode(&ids, false).unwrap(), " hi");
+
+        let en = temp_dir("whisper-english");
+        write_whisper_rank_file_dir(&en, 51864, "gpt2.tiktoken", 50256);
+        let tokenizer = load_tokenizer(&en).expect("an English-only rank file must load");
+        let hf = tokenizer.hf_tokenizer().expect("HuggingFace backend");
+        assert_eq!(hf.token_to_id("<|endoftext|>"), Some(50256));
+        assert_eq!(hf.token_to_id("<|notimestamps|>"), Some(50362));
+
+        // The rank file the vocabulary needs is missing: a Whisper error, not
+        // the HunYuan reader on whatever `.tiktoken` happens to be there.
+        let wrong = temp_dir("whisper-wrong-file");
+        write_whisper_rank_file_dir(&wrong, 51865, "gpt2.tiktoken", 50256);
+        let err = load_tokenizer(&wrong)
+            .err()
+            .expect("no multilingual.tiktoken");
+        assert!(err.to_string().contains("multilingual.tiktoken"), "{err}");
+
+        for path in [dir, en, wrong] {
             let _ = std::fs::remove_dir_all(path);
         }
     }

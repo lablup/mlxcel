@@ -1471,7 +1471,7 @@ pub(crate) fn resolve_worker_token_bias(
         );
         return mlxcel_core::sampling::TokenBiasMap::default();
     };
-    let json_path = model_path.join("tokenizer.json");
+    let json_path = crate::tokenizer::resolved_tokenizer_json_path(model_path);
     let json_bytes = match std::fs::read(&json_path) {
         Ok(bytes) => bytes,
         Err(err) => {

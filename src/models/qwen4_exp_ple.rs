@@ -216,15 +216,42 @@ impl NgramHasher {
     }
 }
 
-/// The n-gram table, kept as the checkpoint's row shards.
+/// The n-gram table, kept as the checkpoint stores it: equal row shards
+/// (`shards.{i}`, Hugging Face and mlx-vlm) or one table per n-gram head
+/// (`{h}`, ml-explore/mlx-lm#2140). Both are consecutive row ranges of the
+/// same logical table, so one lookup serves them.
 pub(crate) struct ShardedEmbedding {
     shards: Vec<UnifiedEmbedding>,
-    /// Row offset of each shard, plus the total row count.
+    /// Row offset of each part, plus the total row count.
     offsets: Vec<i64>,
     row_width: i32,
+    /// Per-tensor scale multiplied into every looked-up row: the
+    /// `weight_scale` of an FP8 table requantized from its unscaled values
+    /// (issue #3768, [`super::fp8::ngram_row_scale`]). `None` when the scale
+    /// was folded into the stored rows or is 1.
+    row_scale: Option<f32>,
 }
 
 impl ShardedEmbedding {
+    /// Whether the checkpoint stores one table per n-gram head under
+    /// `prefix` rather than `shards.{i}` row shards.
+    pub(crate) fn is_per_head(weights: &WeightMap, prefix: &str) -> bool {
+        weights.contains_key(&format!("{prefix}.0.weight"))
+            && !weights.contains_key(&format!("{prefix}.shards.0.weight"))
+    }
+
+    fn part_rows(weights: &WeightMap, part: &str) -> Result<u64, String> {
+        let key = format!("{part}.weight");
+        let weight = weights
+            .get(&key)
+            .ok_or_else(|| format!("Qwen4-Exp checkpoint is missing {key}"))?;
+        let shape = mlxcel_core::array_shape(weight);
+        if shape.len() != 2 {
+            return Err(format!("{key} has shape {shape:?}, expected a 2-D table"));
+        }
+        Ok(shape[0] as u64)
+    }
+
     pub(crate) fn stored_rows(
         weights: &WeightMap,
         prefix: &str,
@@ -232,15 +259,20 @@ impl ShardedEmbedding {
     ) -> Result<u64, String> {
         let mut rows: u64 = 0;
         for index in 0..num_shards {
-            let key = format!("{prefix}.shards.{index}.weight");
-            let weight = weights
-                .get(&key)
-                .ok_or_else(|| format!("Qwen4-Exp checkpoint is missing {key}"))?;
-            let shape = mlxcel_core::array_shape(weight);
-            if shape.len() != 2 {
-                return Err(format!("{key} has shape {shape:?}, expected a 2-D table"));
-            }
-            rows += shape[0] as u64;
+            rows += Self::part_rows(weights, &format!("{prefix}.shards.{index}"))?;
+        }
+        Ok(rows)
+    }
+
+    /// Rows stored across the `ngram_heads` per-head tables under `prefix`.
+    pub(crate) fn stored_head_rows(
+        weights: &WeightMap,
+        prefix: &str,
+        ngram_heads: usize,
+    ) -> Result<u64, String> {
+        let mut rows: u64 = 0;
+        for head in 0..ngram_heads {
+            rows += Self::part_rows(weights, &format!("{prefix}.{head}"))?;
         }
         Ok(rows)
     }
@@ -259,11 +291,49 @@ impl ShardedEmbedding {
             ));
         }
         let (base, remainder) = (rows / num_shards, rows % num_shards);
-        let mut shards = Vec::with_capacity(num_shards as usize);
+        let parts = (0..num_shards)
+            .map(|index| {
+                (
+                    format!("{prefix}.shards.{index}"),
+                    base + u64::from(index < remainder),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut table = Self::from_parts(weights, config, &parts, row_width)?;
+        table.row_scale = super::fp8::ngram_row_scale(weights, prefix)?;
+        Ok(table)
+    }
+
+    /// The per-head layout: table `h` holds exactly the `head_vocab_sizes[h]`
+    /// rows head `h` hashes into, so the head offsets are the part offsets
+    /// and the padding rows of the sharded layout do not exist.
+    pub(crate) fn from_head_tables(
+        weights: &WeightMap,
+        config: &ResolvedQwen4ExpConfig,
+        prefix: &str,
+        head_vocab_sizes: &[i64],
+        row_width: usize,
+    ) -> Result<Self, String> {
+        let parts = head_vocab_sizes
+            .iter()
+            .enumerate()
+            .map(|(head, &rows)| (format!("{prefix}.{head}"), rows as u64))
+            .collect::<Vec<_>>();
+        let mut table = Self::from_parts(weights, config, &parts, row_width)?;
+        table.row_scale = super::fp8::ngram_row_scale(weights, prefix)?;
+        Ok(table)
+    }
+
+    fn from_parts(
+        weights: &WeightMap,
+        config: &ResolvedQwen4ExpConfig,
+        parts: &[(String, u64)],
+        row_width: usize,
+    ) -> Result<Self, String> {
+        let mut shards = Vec::with_capacity(parts.len());
         let mut offsets = vec![0i64];
-        for index in 0..num_shards {
-            let expected_rows = base + u64::from(index < remainder);
-            let shard_prefix = format!("{prefix}.shards.{index}");
+        for (index, (shard_prefix, expected_rows)) in parts.iter().enumerate() {
+            let expected_rows = *expected_rows;
             let weight_key = format!("{shard_prefix}.weight");
             let weight = weights
                 .get(&weight_key)
@@ -274,7 +344,7 @@ impl ShardedEmbedding {
                     "{weight_key} has shape {shape:?}, expected {expected_rows} rows"
                 ));
             }
-            let (group_size, bits) = config.quantization.for_module(&shard_prefix);
+            let (group_size, bits) = config.quantization.for_module(shard_prefix);
             let quantized = weights.contains_key(&format!("{shard_prefix}.scales"));
             let width = if quantized {
                 shape[1] as usize * 32 / bits.max(1) as usize
@@ -290,22 +360,23 @@ impl ShardedEmbedding {
             // Check scale/bias rows before the first embedding lookup.
             shapes::expect_matrix(
                 weights,
-                &shard_prefix,
+                shard_prefix,
                 (group_size, bits),
                 &[expected_rows as usize, row_width],
             )?;
             shards.push(UnifiedEmbedding::from_weights(
                 weights,
-                &shard_prefix,
+                shard_prefix,
                 group_size,
                 bits,
             )?);
-            offsets.push(offsets[index as usize] + expected_rows as i64);
+            offsets.push(offsets[index] + expected_rows as i64);
         }
         Ok(Self {
             shards,
             offsets,
             row_width: row_width as i32,
+            row_scale: None,
         })
     }
 
@@ -341,7 +412,17 @@ impl ShardedEmbedding {
         let parts: Vec<&MlxArray> = parts.iter().map(|part| &**part).collect();
         let gathered = mlxcel_core::concatenate_many(&parts, 0);
         let order = mlxcel_core::from_slice_i32(&source_row, &[source_row.len() as i32]);
-        mlxcel_core::take(&gathered, &order, 0)
+        let rows = mlxcel_core::take(&gathered, &order, 0);
+        match self.row_scale {
+            None => rows,
+            Some(scale) => {
+                let scale = mlxcel_core::astype(
+                    &mlxcel_core::from_slice_f32(&[scale], &[1]),
+                    mlxcel_core::array_dtype(&rows),
+                );
+                mlxcel_core::multiply(&rows, &scale)
+            }
+        }
     }
 }
 
@@ -419,6 +500,32 @@ impl PleLayer {
                         table.row_width()
                     ));
                 }
+                (hasher, Box::new(table))
+            }
+            None if ShardedEmbedding::is_per_head(
+                weights,
+                &format!("{prefix}.ple_embedding.ngram_embedding"),
+            ) =>
+            {
+                // ml-explore/mlx-lm#2140 keeps one table per head and drops
+                // the hash-state tensors, so the hash is derived from the
+                // config alone and each table must hold exactly its head's
+                // vocabulary.
+                let table_prefix = format!("{prefix}.ple_embedding.ngram_embedding");
+                let table_rows = ShardedEmbedding::stored_head_rows(
+                    weights,
+                    &table_prefix,
+                    config.ngram_heads(),
+                )?;
+                let hasher = NgramHasher::new(config, ple_layer_index, table_rows)?;
+                let row_width = config.ple_embed_dim / hasher.ngram_heads();
+                let table = ShardedEmbedding::from_head_tables(
+                    weights,
+                    config,
+                    &table_prefix,
+                    &hasher.head_vocab_sizes,
+                    row_width,
+                )?;
                 (hasher, Box::new(table))
             }
             None => {

@@ -124,6 +124,17 @@ pub trait EmbeddingModel {
         None
     }
 
+    /// Token ids a text or token-id row must not contain: image placeholders
+    /// the family only produces itself when it expands an image item. A
+    /// literal `<image>` in user text tokenizes to one, and the forward pass
+    /// would have no image to put there, so the engine rejects the row as a
+    /// client error naming its index instead. Empty by default.
+    ///
+    /// Used by: Granite Embedding Vision R2 (`models/granite_embedding_vision.rs`).
+    fn reserved_text_tokens(&self) -> &[u32] {
+        &[]
+    }
+
     /// Whether the batch must carry `token_type_ids` (BERT pairs).
     fn needs_token_type_ids(&self) -> bool {
         false

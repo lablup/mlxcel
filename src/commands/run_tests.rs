@@ -252,3 +252,47 @@ fn a_raw_prompt_with_images_stays_on_the_generate_flow() {
         model
     ));
 }
+
+#[test]
+fn block_diffusion_one_shot_stays_on_the_generate_flow() {
+    // The server decodes Nemotron-Labs-Diffusion autoregressively, so
+    // `--generation-mode diffusion` must reach `generate`'s block-diffusion
+    // driver (which also refuses the mode for other families) instead of
+    // being dropped by the in-process server.
+    let model = std::path::Path::new("/nonexistent/model");
+    let diffusion = parse_run(&[
+        "mlxcel",
+        "run",
+        "m",
+        "-p",
+        "x",
+        "--generation-mode",
+        "diffusion",
+    ]);
+    assert!(super::one_shot_stays_on_generate(
+        &diffusion.generation,
+        model
+    ));
+    assert_eq!(
+        diffusion
+            .into_generate_args()
+            .generation
+            .diffusion
+            .generation_mode
+            .as_deref(),
+        Some("diffusion")
+    );
+    let ar = parse_run(&["mlxcel", "run", "m", "-p", "x", "--generation-mode", "ar"]);
+    assert!(!super::one_shot_stays_on_generate(&ar.generation, model));
+}
+
+#[test]
+fn block_diffusion_without_a_prompt_is_refused_before_loading() {
+    // The REPL would chat autoregressively and ignore the flag.
+    let args = parse_run(&["mlxcel", "run", "m", "--generation-mode", "diffusion"]);
+    let err = super::run_run(args).expect_err("diffusion REPL must be refused");
+    assert!(
+        err.to_string().contains("one-shot prompt"),
+        "unexpected error: {err}"
+    );
+}

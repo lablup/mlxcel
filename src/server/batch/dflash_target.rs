@@ -155,6 +155,24 @@ impl DFlashVerifyOutput for crate::models::raon1_mini::speculative::Raon1MiniVer
     }
 }
 
+impl DFlashVerifyOutput for crate::models::qwen4_exp::dflash::Qwen4ExpDFlashOutput {
+    fn logits(&self) -> &MlxArray {
+        &self.logits
+    }
+    fn hidden_states(&self) -> &[UniquePtr<MlxArray>] {
+        &self.hidden_states
+    }
+}
+
+impl DFlashVerifyOutput for crate::models::deepseek_v41::DeepSeekV41VerifyOutput {
+    fn logits(&self) -> &MlxArray {
+        &self.logits
+    }
+    fn hidden_states(&self) -> &[UniquePtr<MlxArray>] {
+        &self.hidden_states
+    }
+}
+
 impl DFlashVerifyOutput for crate::models::muse_glimmer::VerifyOutput {
     fn logits(&self) -> &MlxArray {
         self.logits
@@ -188,8 +206,14 @@ pub(crate) enum DFlashDrafterFamily {
     Laguna,
     /// The DSpark drafter bundled with an Inkling 2 checkpoint (issue #3374).
     Inkling2DSpark,
+    /// The DSpark drafter bundled with a DeepSeek-V4.1 checkpoint (issue
+    /// #3262).
+    DeepseekV41DSpark,
     /// The Raon-1 mini DFlash2 drafter (issue #3436).
     RaonDFlash2,
+    /// A DFlash2 drafter reading each tap layer's mixed hidden, the SpecForge
+    /// Qwen4-35B-A3B one (issue #3771).
+    MixedHiddenDFlash2,
 }
 
 impl DFlashDrafterFamily {
@@ -197,8 +221,12 @@ impl DFlashDrafterFamily {
     fn of(drafter: &dyn Drafter) -> Self {
         if drafter.is_inkling2_dspark() {
             Self::Inkling2DSpark
+        } else if drafter.is_deepseek_v41_dspark() {
+            Self::DeepseekV41DSpark
         } else if drafter.is_raon_dflash2() {
             Self::RaonDFlash2
+        } else if drafter.is_mixed_hidden_dflash2() {
+            Self::MixedHiddenDFlash2
         } else if drafter.is_dspark() {
             Self::DSpark
         } else if drafter.is_muse_assistant() {
@@ -599,6 +627,49 @@ impl DFlashTargetModel for crate::models::Raon1MiniModel {
     }
 }
 
+/// Qwen4-35B-A3B (`qwen4_moe` on the `qwen4_exp` path, issue #3771), driven
+/// by a DFlash2 drafter that reads the mixed hidden of its tap layers. Both
+/// checkpoints load as the VLM wrapper, which serves a text-only request
+/// through its text backbone: every prompt row seeds the drafter context, the
+/// prefill follows the classic partition, the width is gated by the MTP
+/// block-versus-chain probe (the verify block is the MTP verify forward plus
+/// side-branch captures), and the burst is B = 1 only.
+impl DFlashTargetModel for crate::vision::Qwen4ExpVLModel {
+    fn make_dflash_caches(&self) -> Vec<crate::models::qwen4_exp::dflash::Qwen4ExpDFlashCache> {
+        self.text_model.make_dflash_caches()
+    }
+    fn limit_prefill_capture(
+        &self,
+        caches: &mut [crate::models::qwen4_exp::dflash::Qwen4ExpDFlashCache],
+        rows: usize,
+    ) {
+        self.text_model.limit_dflash_prefill_capture(caches, rows);
+    }
+    fn prefill_burst(
+        &self,
+        prompt: &MlxArray,
+        caches: &mut [crate::models::qwen4_exp::dflash::Qwen4ExpDFlashCache],
+        capture_layer_ids: &[usize],
+        chunk: usize,
+        boundary: mlxcel_core::prefill_plan::PrefillSplits,
+    ) -> Self::VerifyOut {
+        self.text_model
+            .dflash_prefill(prompt, caches, capture_layer_ids, chunk, boundary)
+    }
+    fn first_hidden_rows() -> FirstHiddenRows {
+        FirstHiddenRows::EveryPromptRow
+    }
+    fn exactness_allows(&self, block_size: usize) -> bool {
+        self.text_model.mtp_exactness_allows(block_size)
+    }
+    fn required_drafter_family() -> Option<DFlashDrafterFamily> {
+        Some(DFlashDrafterFamily::MixedHiddenDFlash2)
+    }
+    fn supports_batched() -> bool {
+        false
+    }
+}
+
 /// Inkling 2 (issue #3374), driven by the DSpark drafter bundled in its own
 /// checkpoint: every prompt row seeds the drafter context, the block width is
 /// gated by the exactness probe, and the burst is B = 1 only.
@@ -634,6 +705,49 @@ impl DFlashTargetModel for crate::vision::Inkling2VlModel {
     }
     fn required_drafter_family() -> Option<DFlashDrafterFamily> {
         Some(DFlashDrafterFamily::Inkling2DSpark)
+    }
+    fn supports_batched() -> bool {
+        false
+    }
+}
+
+/// DeepSeek-V4.1 (issue #3262): fresh model-owned `V41LayerCache`s, every
+/// prompt row as the first draft input, the bundled DSpark head only, and
+/// B = 1 only. Verification replays each row as a classic decode step, so the
+/// block-versus-chain exactness gate is true by construction.
+impl DFlashTargetModel for crate::models::DeepSeekV41Model {
+    fn make_dflash_caches(&self) -> Vec<crate::models::deepseek_v41::V41LayerCache> {
+        self.make_speculative_caches()
+    }
+    fn first_hidden_rows() -> FirstHiddenRows {
+        FirstHiddenRows::EveryPromptRow
+    }
+    fn exactness_allows(&self, _block_size: usize) -> bool {
+        // `SpeculativeTarget::verify_forward_with_capture_layers` runs one
+        // classic decode step per verify row, so the block is the chain.
+        true
+    }
+    fn required_drafter_family() -> Option<DFlashDrafterFamily> {
+        Some(DFlashDrafterFamily::DeepseekV41DSpark)
+    }
+    fn supports_batched() -> bool {
+        false
+    }
+}
+
+/// The VL wrapper serves a text-only request through its text decoder.
+impl DFlashTargetModel for crate::vision::DeepSeekV41VlModel {
+    fn make_dflash_caches(&self) -> Vec<crate::models::deepseek_v41::V41LayerCache> {
+        self.text_model.make_speculative_caches()
+    }
+    fn first_hidden_rows() -> FirstHiddenRows {
+        FirstHiddenRows::EveryPromptRow
+    }
+    fn exactness_allows(&self, _block_size: usize) -> bool {
+        true
+    }
+    fn required_drafter_family() -> Option<DFlashDrafterFamily> {
+        Some(DFlashDrafterFamily::DeepseekV41DSpark)
     }
     fn supports_batched() -> bool {
         false
@@ -719,7 +833,11 @@ fn required_family_pairing_error(
         DFlashDrafterFamily::MuseAssistant => "the Muse Glimmer assistant drafter",
         DFlashDrafterFamily::Laguna => "a Laguna DFlash drafter",
         DFlashDrafterFamily::Inkling2DSpark => "the DSpark drafter bundled with Inkling 2",
+        DFlashDrafterFamily::DeepseekV41DSpark => "the DSpark drafter bundled with DeepSeek-V4.1",
         DFlashDrafterFamily::RaonDFlash2 => "the Raon-1 mini DFlash2 drafter",
+        DFlashDrafterFamily::MixedHiddenDFlash2 => {
+            "a mixed-hidden DFlash2 drafter (one trained on a qwen4_exp target)"
+        }
     };
     Some(match required {
         DFlashDrafterFamily::DSpark => format!(
@@ -757,12 +875,28 @@ fn required_family_pairing_error(
              mtp.safetensors shipped in its own checkpoint: pass the same directory to \
              --model-draft, or drop it to serve this model with classic decode."
         ),
+        DFlashDrafterFamily::DeepseekV41DSpark => format!(
+            "the target is a DeepSeek-V4.1 checkpoint and the drafter passed to --model-draft is \
+             {got}, not its bundled DSpark drafter. A DeepSeek-V4.1 target drafts with the \
+             mtp.{{0..num_nextn_predict_layers}}.markov_head.* stages shipped in its own \
+             checkpoint: pass the same directory to --model-draft (or a split \
+             deepseek_v41_dspark directory built from it), or drop it to serve this model with \
+             classic decode."
+        ),
         DFlashDrafterFamily::RaonDFlash2 => format!(
             "the target is a Raon-1 mini checkpoint and the drafter passed to --model-draft is \
              {got}, not KRAFTON/Raon-1-mini-dflash2. A Raon-1 mini target drafts with that \
              speculator only: another drafter's fc projection reads residual streams of a width \
              this target does not produce. Point --model-draft at Raon-1-mini-dflash2, or drop \
              it to serve this model with classic decode."
+        ),
+        DFlashDrafterFamily::MixedHiddenDFlash2 => format!(
+            "the target is a Qwen4-35B-A3B (qwen4_moe) checkpoint and the drafter passed to \
+             --model-draft is {got}, not a DFlash2 drafter that reads the mixed hidden of its \
+             tap layers. A qwen4_exp target drafts with such a drafter only \
+             (RadixArk/Qwen4-35B-A3B-Dflash2): another drafter's fc projection reads target \
+             features of a width or kind this target does not produce. Point --model-draft at \
+             that drafter, or drop it to serve this model with classic decode."
         ),
         DFlashDrafterFamily::Dflash => format!(
             "the target admits only the Qwen 3.5 DFlash drafter and the drafter passed to \
@@ -1394,6 +1528,75 @@ mod tests {
                 "the Qwen 3.5 DFlash pairing must be untouched by this gate: {family:?}"
             );
         }
+    }
+
+    /// Issue #3771: a Qwen4-35B-A3B target admits only a mixed-hidden DFlash2
+    /// drafter and a Raon-1 mini target only the stream-layout one; neither
+    /// admits the other, though both are `DFlash2DraftModel` checkpoints.
+    #[test]
+    fn qwen4_and_raon_targets_decline_each_others_dflash2_drafter() {
+        use DFlashDrafterFamily::{Dflash, MixedHiddenDFlash2, RaonDFlash2};
+        assert_eq!(
+            <crate::vision::Qwen4ExpVLModel as DFlashTargetModel>::required_drafter_family(),
+            Some(MixedHiddenDFlash2)
+        );
+        assert_eq!(
+            <crate::vision::Qwen4ExpVLModel as DFlashTargetModel>::first_hidden_rows(),
+            FirstHiddenRows::EveryPromptRow
+        );
+        assert!(!<crate::vision::Qwen4ExpVLModel as DFlashTargetModel>::supports_batched());
+        assert_eq!(
+            <crate::models::Raon1MiniModel as DFlashTargetModel>::required_drafter_family(),
+            Some(RaonDFlash2)
+        );
+
+        let reason = required_family_pairing_error(Some(MixedHiddenDFlash2), RaonDFlash2)
+            .expect("a qwen4_exp target with the Raon drafter must decline");
+        assert!(reason.contains("Qwen4-35B-A3B"), "{reason}");
+        assert!(reason.contains("Raon-1 mini DFlash2 drafter"), "{reason}");
+        let reason = required_family_pairing_error(Some(MixedHiddenDFlash2), Dflash)
+            .expect("a qwen4_exp target with a plain DFlash drafter must decline");
+        assert!(reason.contains("plain DFlash drafter"), "{reason}");
+        let reason = required_family_pairing_error(Some(RaonDFlash2), MixedHiddenDFlash2)
+            .expect("a Raon target with the qwen4_exp drafter must decline");
+        assert!(reason.contains("mixed-hidden DFlash2 drafter"), "{reason}");
+        assert!(
+            required_family_pairing_error(Some(MixedHiddenDFlash2), MixedHiddenDFlash2).is_none()
+        );
+    }
+
+    /// Issue #3262: a DeepSeek-V4.1 target requires its own bundled DSpark
+    /// drafter and declines an LFM2 DSpark drafter (both are DSpark-family
+    /// drafters, but their `main_proj` reads different residual streams), with
+    /// a message naming both.
+    #[test]
+    fn a_v41_target_requires_its_bundled_dspark_and_declines_lfm2() {
+        use DFlashDrafterFamily::DeepseekV41DSpark;
+        assert_eq!(
+            <crate::models::DeepSeekV41Model as DFlashTargetModel>::required_drafter_family(),
+            Some(DeepseekV41DSpark)
+        );
+        assert_eq!(
+            <crate::vision::DeepSeekV41VlModel as DFlashTargetModel>::required_drafter_family(),
+            Some(DeepseekV41DSpark)
+        );
+        assert!(
+            required_family_pairing_error(Some(DeepseekV41DSpark), DeepseekV41DSpark).is_none(),
+            "the V4.1 target must admit its bundled head"
+        );
+        let reason =
+            required_family_pairing_error(Some(DeepseekV41DSpark), DFlashDrafterFamily::DSpark)
+                .expect("a V4.1 target with an LFM2 DSpark drafter must decline");
+        assert!(reason.contains("DeepSeek-V4.1"), "{reason}");
+        assert!(reason.contains("a DSpark drafter"), "{reason}");
+        assert!(reason.contains("--model-draft"), "{reason}");
+        // A V4.1 head also cannot drive an LFM2 target, and the LFM2 message
+        // still names the drafter it received.
+        let reason =
+            required_family_pairing_error(Some(DFlashDrafterFamily::DSpark), DeepseekV41DSpark)
+                .expect("an LFM2 target with the V4.1 head must decline");
+        assert!(reason.contains("DSpark drafter"), "{reason}");
+        assert!(reason.contains("LFM2"), "{reason}");
     }
 
     /// The batched variant gate reads its policy off the trait (issue
