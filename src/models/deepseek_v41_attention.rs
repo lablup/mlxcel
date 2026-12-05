@@ -254,6 +254,8 @@ impl V41Attention {
             &out,
             &[b, l, self.o_groups, heads_per_group * self.head_dim],
         );
+        // The native model rounds each group's activations before the wo_a einsum.
+        let grouped = linear_input_fp8(&grouped);
         let grouped = mlxcel_core::transpose_axes(&grouped, &[0, 2, 1, 3]);
         let projected = self.o_a_proj.forward(&grouped);
         let projected = mlxcel_core::transpose_axes(&projected, &[0, 2, 1, 3]);

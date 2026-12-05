@@ -164,7 +164,7 @@ impl Qwen4ExpModel {
         input_ids: &MlxArray,
         caches: &mut [Qwen4ExpDFlashCache],
         taps: &[usize],
-        chunk: usize,
+        chunk: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
         boundary: PrefillSplits,
     ) -> Qwen4ExpDFlashOutput {
         let shape = mlxcel_core::array_shape(input_ids);

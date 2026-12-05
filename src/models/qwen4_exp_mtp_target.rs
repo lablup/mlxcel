@@ -74,7 +74,7 @@ pub struct Qwen4ExpMtpTargetAdapter<'a> {
     /// Chunk the prompt prefill runs in. The server sets its configured
     /// `prefill_chunk_size`, which the classic decode it must match byte for
     /// byte also uses; the offline CLI keeps the process default.
-    prefill_chunk_size: usize,
+    prefill_chunk_size: mlxcel_core::prefill_plan::PrefillChunk,
 }
 
 impl<'a> Qwen4ExpMtpTargetAdapter<'a> {
@@ -86,7 +86,7 @@ impl<'a> Qwen4ExpMtpTargetAdapter<'a> {
             seq_id: None,
             state: RefCell::new(None),
             prefill_start_offset: 0,
-            prefill_chunk_size: mlxcel_core::generate::prefill_chunk_len(),
+            prefill_chunk_size: mlxcel_core::prefill_plan::PrefillChunk::process_default(),
         }
     }
 
@@ -102,7 +102,7 @@ impl<'a> Qwen4ExpMtpTargetAdapter<'a> {
             seq_id: Some(seq_id),
             state: RefCell::new(state),
             prefill_start_offset: 0,
-            prefill_chunk_size: mlxcel_core::generate::prefill_chunk_len(),
+            prefill_chunk_size: mlxcel_core::prefill_plan::PrefillChunk::process_default(),
         }
     }
 
@@ -114,8 +114,11 @@ impl<'a> Qwen4ExpMtpTargetAdapter<'a> {
 
     /// Run the prompt prefill in `chunk_size` pieces (`0` is one call).
     #[must_use]
-    pub fn with_prefill_chunk_size(mut self, chunk_size: usize) -> Self {
-        self.prefill_chunk_size = chunk_size;
+    pub fn with_prefill_chunk_size(
+        mut self,
+        chunk_size: impl Into<mlxcel_core::prefill_plan::PrefillChunk>,
+    ) -> Self {
+        self.prefill_chunk_size = chunk_size.into();
         self
     }
 

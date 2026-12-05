@@ -41,7 +41,9 @@
 //! `MLXCEL_DISABLE_BOUNDARY_SNAPSHOT=1`.
 
 use super::*;
-use mlxcel_core::prefill_plan::{PrefillCaps, PrefillInput, PrefillPiece, PrefillPlan};
+use mlxcel_core::prefill_plan::{
+    PrefillCaps, PrefillChunk, PrefillInput, PrefillPiece, PrefillPlan,
+};
 
 /// Why a prefill piece did not complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +63,34 @@ pub(super) fn prefill_piece_failure(err: EngineError) -> PieceFailure {
         EngineError::Forward(msg) => PieceFailure::Abort(msg),
         _ => PieceFailure::Abort("Cache not found for sequence during prefill".into()),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TAIL_MERGE_BACKEND_OVERRIDE: std::cell::Cell<Option<mlxcel_core::hardware::GpuBackendKind>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The GPU backend the short-tail merge decision reads (#3052): the one MLX
+/// resolved. Tests pin it per thread through
+/// [`set_tail_merge_backend_for_test`], so the Metal partition is exercised
+/// on every host.
+#[inline]
+pub(super) fn tail_merge_backend() -> mlxcel_core::hardware::GpuBackendKind {
+    #[cfg(test)]
+    if let Some(forced) = TAIL_MERGE_BACKEND_OVERRIDE.with(std::cell::Cell::get) {
+        return forced;
+    }
+    mlxcel_core::hardware::gpu_backend_kind()
+}
+
+/// Pin [`tail_merge_backend`] for the current thread (`None` restores the
+/// probed backend). Thread-local so concurrent tests cannot see it.
+#[cfg(test)]
+pub(crate) fn set_tail_merge_backend_for_test(
+    value: Option<mlxcel_core::hardware::GpuBackendKind>,
+) {
+    TAIL_MERGE_BACKEND_OVERRIDE.with(|cell| cell.set(value));
 }
 
 impl BatchScheduler {
@@ -90,15 +120,42 @@ impl BatchScheduler {
         )
     }
 
-    /// Chunk selected for this scheduler tick.
-    pub(super) fn prefill_chunk_for_tick(&self) -> usize {
+    /// Chunk selected for this scheduler tick, with the short-tail merge
+    /// decision the plan follows (#3052).
+    ///
+    /// The merge is the adaptive default's on an idle Metal tick
+    /// ([`mlxcel_core::prefill_plan::PrefillChunk::decide_on`]). A token
+    /// budget never merges: a budgeted step sizes each piece from
+    /// `--max-num-batched-tokens`, and a piece grown by a folded tail would
+    /// run past it (#3670).
+    ///
+    /// Used by: `prefill_plan_for`, `chunked_prefill_reserved_blocks`,
+    /// `start_chunked_prefill`.
+    pub(super) fn prefill_chunk_for_tick(&self) -> PrefillChunk {
         // A budgeted step (issue #3670) sizes each piece from its token
         // budget; the override is set only for the prefill half of that step.
         if let Some(chunk) = self.prefill_chunk_override {
-            return chunk;
+            return PrefillChunk::fixed(chunk);
+        }
+        let others_decoding = !self.active_batch.is_empty();
+        if self.budget_engaged() {
+            return PrefillChunk::fixed(self.prefill_chunk_policy.chunk(others_decoding));
         }
         self.prefill_chunk_policy
-            .chunk(!self.active_batch.is_empty())
+            .planned_chunk(others_decoding, tail_merge_backend())
+    }
+
+    /// The chunk a speculative burst mirrors: the classic plan of an idle
+    /// tick, merge decision included, so the burst's prefill forwards the
+    /// pieces classic decode forwards and leaves the same KV (#2160, #2170,
+    /// #2190). Speculative dispatch and the token budget exclude each other
+    /// (`budget_inactive_reason`), so no budget applies here.
+    ///
+    /// Used by: the MTP adapters `try_run_speculative_burst` builds and the
+    /// `BurstContext` of the DFlash and batched bursts.
+    pub(super) fn speculative_prefill_chunk(&self) -> PrefillChunk {
+        self.prefill_chunk_policy
+            .planned_chunk(false, tail_merge_backend())
     }
 
     /// [`Self::prefill_plan_for`] with an explicit chunk; `0` keeps every
@@ -306,7 +363,8 @@ impl BatchScheduler {
             "chunked_prefill_start",
             seq_id = %seq.seq_id,
             prompt_len = seq.prompt_tokens.len(),
-            chunk_size = selected_chunk,
+            chunk_size = selected_chunk.len(),
+            merge_short_tail = selected_chunk.merges_short_tail(),
             cached = seq.already_cached_tokens,
             start = seq.prefill_start_offset,
             boundary = plan.boundary(),

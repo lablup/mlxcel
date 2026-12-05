@@ -1542,3 +1542,41 @@ fn mtp_prefill_ranges_mirror_classic_history_boundary_split() {
         vec![0..512, 512..1024, 1024..1100]
     );
 }
+
+/// #3052: the mirror takes the classic chunk with its short-tail merge
+/// decision, so a prompt whose classic plan folds its stub tail is forwarded
+/// in the same pieces here. The hold on PR #3762 was exactly this split: a
+/// 2100-token prompt was `[0..2100]` classic and `[0..2048, 2048..2100]` in
+/// the burst.
+#[test]
+fn mtp_prefill_ranges_mirror_the_classic_short_tail_merge() {
+    use mlxcel_core::hardware::GpuBackendKind;
+    use mlxcel_core::prefill_plan::{DEFAULT_PREFILL_CHUNK, PrefillChunk};
+    let merging = PrefillChunk::decide_on(DEFAULT_PREFILL_CHUNK, false, GpuBackendKind::Metal);
+    assert_eq!(mtp_prefill_ranges(0, 2100, merging, None), vec![0..2100]);
+    assert_eq!(
+        mtp_prefill_ranges(0, 4548, merging, None),
+        vec![0..2048, 2048..4548]
+    );
+    // A snapshot boundary still ends its piece, and an adopted prefix moves
+    // the grid the tail is measured on.
+    assert_eq!(
+        mtp_prefill_ranges(0, 5200, merging, Some(2800)),
+        vec![0..2048, 2048..2800, 2800..5200]
+    );
+    assert_eq!(
+        mtp_prefill_ranges(100, 4648, merging, None),
+        vec![100..2148, 2148..4648]
+    );
+    // The plain chunk of every other backend and of an explicit size.
+    for plain in [
+        PrefillChunk::decide_on(DEFAULT_PREFILL_CHUNK, false, GpuBackendKind::Cuda),
+        PrefillChunk::decide_on(DEFAULT_PREFILL_CHUNK, true, GpuBackendKind::Metal),
+        PrefillChunk::fixed(DEFAULT_PREFILL_CHUNK),
+    ] {
+        assert_eq!(
+            mtp_prefill_ranges(0, 4548, plain, None),
+            vec![0..2048, 2048..4096, 4096..4548]
+        );
+    }
+}

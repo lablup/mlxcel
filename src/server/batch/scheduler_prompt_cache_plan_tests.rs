@@ -146,10 +146,115 @@ fn finish_recorded_prefill(sched: &mut BatchScheduler, rx: &mpsc::Receiver<Gener
     }
 }
 
+/// Pins the backend the short-tail merge decision reads for this thread and
+/// restores the probed one on drop, so the Metal partition (#3052) and the
+/// plain one are both exercised on every host.
+struct TailMergeBackend;
+
+impl TailMergeBackend {
+    fn pin(backend: mlxcel_core::hardware::GpuBackendKind) -> Self {
+        super::planned_prefill::set_tail_merge_backend_for_test(Some(backend));
+        Self
+    }
+}
+
+impl Drop for TailMergeBackend {
+    fn drop(&mut self) {
+        super::planned_prefill::set_tail_merge_backend_for_test(None);
+    }
+}
+
+/// Prefill a `prompt_len`-token prompt alone on `sched` and return the
+/// lengths of the forwards it ran.
+fn forward_lengths_alone(mut sched: BatchScheduler, prompt_len: usize) -> Vec<usize> {
+    let (alone, rx) = queued_prompt(&mut sched, prompt_len);
+    start_recorded_prefill(&mut sched, alone);
+    finish_recorded_prefill(&mut sched, &rx);
+    sched.prefill_forward_lengths.clone()
+}
+
 #[test]
 fn adaptive_chunk_policy_executes_and_resumes_real_prefill_forwards() {
-    // A live decode row selects 512 for every executed piece, including the
-    // one-token terminal continuation.
+    use mlxcel_core::hardware::GpuBackendKind;
+    // The merge is Metal only (#3052): CUDA, ROCm and the CPU keep the plain
+    // split, a stub tail included.
+    for backend in [
+        GpuBackendKind::Cuda,
+        GpuBackendKind::Rocm,
+        GpuBackendKind::None,
+    ] {
+        let _backend = TailMergeBackend::pin(backend);
+        // A live decode row selects 512 for every executed piece, including
+        // the one-token terminal continuation.
+        {
+            let mut sched = adaptive_plan_scheduler();
+            let (live, _live_rx) = queued_prompt(&mut sched, 8);
+            sched.active_batch.add(live).expect("decode row fits");
+            let (contended, rx) = queued_prompt(&mut sched, 1537);
+            start_recorded_prefill(&mut sched, contended);
+            finish_recorded_prefill(&mut sched, &rx);
+            assert_eq!(sched.prefill_forward_lengths, vec![512, 512, 512, 1]);
+        }
+
+        // With no other row decoding, the same execution path selects 2048.
+        assert_eq!(
+            forward_lengths_alone(adaptive_plan_scheduler(), 3000),
+            vec![2048, 952],
+            "{backend:?}"
+        );
+
+        // The decode row drains after the first forward. The parked request
+        // is repartitioned at its live 512-token cursor and completes without
+        // the old "no remaining tokens" abort.
+        {
+            let mut sched = adaptive_plan_scheduler();
+            let (live, _live_rx) = queued_prompt(&mut sched, 8);
+            let live_id = live.seq_id;
+            sched.active_batch.add(live).expect("decode row fits");
+            let (changing, rx) = queued_prompt(&mut sched, 5000);
+            start_recorded_prefill(&mut sched, changing);
+            assert_eq!(sched.prefill_forward_lengths, vec![512]);
+            assert!(sched.chunked_prefill_seq.is_some());
+
+            sched
+                .active_batch
+                .remove(live_id)
+                .expect("decode row exists");
+            finish_recorded_prefill(&mut sched, &rx);
+            assert_eq!(
+                sched.prefill_forward_lengths,
+                vec![512, 2048, 2048, 392],
+                "{backend:?}"
+            );
+        }
+    }
+}
+
+/// #3052 item 1 on Metal: under the adaptive default a tail shorter than half
+/// a chunk folds into the piece before it, on the first plan and on the plan
+/// rebuilt at a parked cursor. The decode-contended chunk is never grown.
+#[test]
+fn the_adaptive_policy_folds_a_short_tail_on_metal() {
+    let _backend = TailMergeBackend::pin(mlxcel_core::hardware::GpuBackendKind::Metal);
+
+    // 952 is under half of 2048, so 3000 tokens are one forward.
+    assert_eq!(
+        forward_lengths_alone(adaptive_plan_scheduler(), 3000),
+        vec![3000]
+    );
+    // The issue's case: 2048 + 2500, not 2048 + 2048 + 452. The second piece
+    // is planned by `resume_at` from the parked cursor.
+    assert_eq!(
+        forward_lengths_alone(adaptive_plan_scheduler(), 4548),
+        vec![2048, 2500]
+    );
+    // A tail of exactly half a chunk stands on its own.
+    assert_eq!(
+        forward_lengths_alone(adaptive_plan_scheduler(), 5120),
+        vec![2048, 2048, 1024]
+    );
+
+    // A live decode row keeps every piece at the contended chunk.
     {
         let mut sched = adaptive_plan_scheduler();
         let (live, _live_rx) = queued_prompt(&mut sched, 8);
@@ -160,18 +265,8 @@ fn adaptive_chunk_policy_executes_and_resumes_real_prefill_forwards() {
         assert_eq!(sched.prefill_forward_lengths, vec![512, 512, 512, 1]);
     }
 
-    // With no other row decoding, the same execution path selects 2048.
-    {
-        let mut sched = adaptive_plan_scheduler();
-        let (alone, rx) = queued_prompt(&mut sched, 3000);
-        start_recorded_prefill(&mut sched, alone);
-        finish_recorded_prefill(&mut sched, &rx);
-        assert_eq!(sched.prefill_forward_lengths, vec![2048, 952]);
-    }
-
-    // The decode row drains after the first forward. The parked request is
-    // repartitioned at its live 512-token cursor and completes without the old
-    // "no remaining tokens" abort.
+    // A chunk change mid-prefill: the cursor parks at 512, and the tail of
+    // the plan rebuilt there (392 tokens) folds into the 2048 before it.
     {
         let mut sched = adaptive_plan_scheduler();
         let (live, _live_rx) = queued_prompt(&mut sched, 8);
@@ -180,15 +275,183 @@ fn adaptive_chunk_policy_executes_and_resumes_real_prefill_forwards() {
         let (changing, rx) = queued_prompt(&mut sched, 5000);
         start_recorded_prefill(&mut sched, changing);
         assert_eq!(sched.prefill_forward_lengths, vec![512]);
-        assert!(sched.chunked_prefill_seq.is_some());
-
         sched
             .active_batch
             .remove(live_id)
             .expect("decode row exists");
         finish_recorded_prefill(&mut sched, &rx);
-        assert_eq!(sched.prefill_forward_lengths, vec![512, 2048, 2048, 392]);
+        assert_eq!(sched.prefill_forward_lengths, vec![512, 2048, 2440]);
     }
+}
+
+/// An explicit `--prefill-chunk-size 2048` is the operator's shape, also
+/// though its value is the default: `PrefillChunkPolicy::resolve` gives it
+/// the same size in both states, and the plan keeps the plain split on Metal.
+#[test]
+fn an_explicit_default_sized_chunk_is_pinned_on_metal() {
+    let _backend = TailMergeBackend::pin(mlxcel_core::hardware::GpuBackendKind::Metal);
+    let explicit = || {
+        adaptive_plan_scheduler().with_prefill_chunk_policy(
+            mlxcel_core::prefill_plan::PrefillChunkPolicy::resolve(Some(
+                mlxcel_core::prefill_plan::DEFAULT_PREFILL_CHUNK,
+            )),
+        )
+    };
+    assert!(!explicit().prefill_chunk_for_tick().merges_short_tail());
+    assert_eq!(
+        forward_lengths_alone(explicit(), 4548),
+        vec![2048, 2048, 452]
+    );
+    // The scheduler built without a policy pins its constructor chunk too.
+    let constructed = plan_scheduler(
+        test_store(),
+        mlxcel_core::prefill_plan::DEFAULT_PREFILL_CHUNK,
+    );
+    assert!(!constructed.prefill_chunk_for_tick().merges_short_tail());
+}
+
+/// A token budget never merges (#3670). A budgeted step pins the piece to
+/// what the budget grants through `prefill_chunk_override`; a grant of
+/// exactly the default chunk used to look like the unpinned default and grow
+/// by a folded tail of up to 1023 tokens past `--max-num-batched-tokens`.
+#[test]
+fn a_token_budget_piece_is_never_grown_by_a_folded_tail() {
+    use mlxcel_core::prefill_plan::{DEFAULT_PREFILL_CHUNK, PrefillChunk};
+    let _backend = TailMergeBackend::pin(mlxcel_core::hardware::GpuBackendKind::Metal);
+
+    // The override of a budgeted step, at the default size.
+    let mut sched = adaptive_plan_scheduler();
+    let (seq, _rx) = queued_prompt(&mut sched, 4548);
+    assert!(sched.prefill_chunk_for_tick().merges_short_tail());
+    assert_eq!(
+        sched.prefill_plan_for(&seq).ranges(),
+        vec![0..2048, 2048..4548],
+        "the unbudgeted Metal default merges"
+    );
+    sched.prefill_chunk_override = Some(DEFAULT_PREFILL_CHUNK);
+    assert_eq!(
+        sched.prefill_chunk_for_tick(),
+        PrefillChunk::fixed(DEFAULT_PREFILL_CHUNK)
+    );
+    let budgeted = sched.prefill_plan_for(&seq);
+    assert_eq!(budgeted.ranges(), vec![0..2048, 2048..4096, 4096..4548]);
+    assert!(
+        budgeted
+            .pieces()
+            .iter()
+            .all(|piece| piece.len() <= DEFAULT_PREFILL_CHUNK)
+    );
+    sched.prefill_chunk_override = None;
+
+    // An engaged budget outside the override window (a classic path such as
+    // the prefill-role handoff) keeps the plain split too.
+    let sched = adaptive_plan_scheduler().with_max_num_batched_tokens(Some(DEFAULT_PREFILL_CHUNK));
+    assert!(sched.budget_engaged(), "the fixture's budget applies");
+    assert_eq!(
+        sched.prefill_chunk_for_tick(),
+        PrefillChunk::fixed(DEFAULT_PREFILL_CHUNK)
+    );
+}
+
+/// The speculative bursts rebuild the classic plan so their KV equals classic
+/// decode's bit for bit (#2160, #2170, #2190). The chunk they mirror carries
+/// the classic idle tick's merge decision, so the Gemma 4 MTP ranges are the
+/// classic pieces with the merge on, off, and under an explicit size.
+#[test]
+fn the_speculative_mirror_chunk_carries_the_classic_merge_decision() {
+    use crate::models::gemma4_mtp_target::mtp_prefill_ranges;
+    use mlxcel_core::hardware::GpuBackendKind;
+    use mlxcel_core::prefill_plan::{DEFAULT_PREFILL_CHUNK, PrefillChunkPolicy};
+
+    let explicit = || {
+        adaptive_plan_scheduler()
+            .with_prefill_chunk_policy(PrefillChunkPolicy::resolve(Some(DEFAULT_PREFILL_CHUNK)))
+    };
+    for (backend, mut sched, merged) in [
+        (GpuBackendKind::Metal, adaptive_plan_scheduler(), true),
+        (GpuBackendKind::Cuda, adaptive_plan_scheduler(), false),
+        (GpuBackendKind::Metal, explicit(), false),
+    ] {
+        let _backend = TailMergeBackend::pin(backend);
+        let mirror = sched.speculative_prefill_chunk();
+        assert_eq!(mirror, sched.prefill_chunk_for_tick(), "{backend:?}");
+        assert_eq!(mirror.merges_short_tail(), merged, "{backend:?}");
+        for prompt_len in [2100, 4548, 6500, 9000] {
+            let (seq, _rx) = queued_prompt(&mut sched, prompt_len);
+            let classic = sched.prefill_plan_for(&seq).ranges();
+            assert_eq!(
+                mtp_prefill_ranges(0, prompt_len, mirror, sched.snapshot_splits(&seq)),
+                classic,
+                "{backend:?}, prompt_len={prompt_len}"
+            );
+        }
+        let (seq, _rx) = queued_prompt(&mut sched, 4548);
+        assert_eq!(
+            sched.prefill_plan_for(&seq).ranges().len(),
+            if merged { 2 } else { 3 },
+            "{backend:?}"
+        );
+    }
+}
+
+/// The parked chunked prefill's block reservation counts the padding of the
+/// piece the next tick forwards (#2088), sized by `next_piece_at`. With the
+/// tail merged that piece is the 2500-token one (#3052), so the reservation
+/// must size it with the tick's chunk, merge decision included; under a
+/// token budget it keeps the plain planner ceiling.
+#[test]
+fn the_block_reservation_sizes_the_merged_piece() {
+    use super::pad_trim::set_alignment_override_for_test;
+    use mlxcel_core::prefill_plan::{
+        DEFAULT_PREFILL_CHUNK, PrefillCaps, PrefillChunk, PrefillPlan, PrefillSplits,
+    };
+    let _backend = TailMergeBackend::pin(mlxcel_core::hardware::GpuBackendKind::Metal);
+
+    let mut sched = adaptive_plan_scheduler();
+    let reservation = sched.chunked_prefill_reservation_chunk();
+    assert_eq!(reservation, sched.prefill_chunk_for_tick());
+    assert!(reservation.merges_short_tail());
+
+    // Park a 4548-token prompt after its first piece: the piece the next
+    // tick forwards and the piece the reservation sizes are the same one.
+    set_alignment_override_for_test(Some(true));
+    let (seq, _rx) = queued_prompt(&mut sched, 4548);
+    start_recorded_prefill(&mut sched, seq);
+    let parked = sched
+        .chunked_prefill_seq
+        .as_ref()
+        .expect("the prompt parks after its first piece");
+    assert_eq!(parked.prefill_offset, 2048);
+    let next = sched
+        .prefill_plan_for(parked)
+        .piece_starting_at(2048)
+        .cloned()
+        .expect("a piece starts at the cursor");
+    let caps = PrefillCaps::for_model(sched.engine.model(), true);
+    let sized = PrefillPlan::next_piece_at(
+        4548,
+        0,
+        PrefillSplits::NONE,
+        2048,
+        sched.chunked_prefill_reservation_chunk(),
+        caps,
+    );
+    set_alignment_override_for_test(None);
+    assert_eq!(
+        next.range,
+        2048..4548,
+        "the next forward is the merged piece"
+    );
+    assert_eq!(sized, Some(next));
+
+    // A token budget sizes the plain ceiling.
+    let budgeted =
+        adaptive_plan_scheduler().with_max_num_batched_tokens(Some(DEFAULT_PREFILL_CHUNK));
+    assert!(budgeted.budget_engaged());
+    assert_eq!(
+        budgeted.chunked_prefill_reservation_chunk(),
+        PrefillChunk::fixed(DEFAULT_PREFILL_CHUNK)
+    );
 }
 
 /// A chat turn's cache context: `history` is the rendering without the

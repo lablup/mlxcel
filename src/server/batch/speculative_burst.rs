@@ -1138,7 +1138,9 @@ pub(crate) struct BurstContext<'a> {
     /// [`super::mtp_policy::MtpPolicy::profile_probe_rounds`]. Ignored by
     /// the DFlash and batched burst arms.
     pub(crate) profile_probe_rounds: usize,
-    pub(crate) prefill_chunk_size: usize,
+    /// The classic prefill chunk the burst mirrors, with its short-tail
+    /// merge decision (#3052).
+    pub(crate) prefill_chunk_size: mlxcel_core::prefill_plan::PrefillChunk,
     /// Classic snapshot-boundary prefill splits for the B=1 sequence (issue
     /// #2160, #2885); empty for batched bursts and requests without one.
     pub(crate) prefill_boundary: mlxcel_core::prefill_plan::PrefillSplits,
