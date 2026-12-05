@@ -935,13 +935,16 @@ impl Ministral3Model {
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
         let mut config: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
+        let per_tensor_fp8 = crate::models::per_tensor_fp8_declared(&config);
         crate::models::merge_per_tensor_fp8_quantization(&mut config)?;
         let args: ModelArgs = serde_json::from_value(config)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
         // Load weights
         let mut weights = crate::models::load_text_weights(model_dir, None)?;
-        crate::models::rewrite_per_tensor_fp8(&mut weights)?;
+        if per_tensor_fp8 {
+            crate::models::rewrite_per_tensor_fp8(&mut weights)?;
+        }
 
         // Create model
         let model = Self::from_weights(&weights, &args)?;
@@ -968,15 +971,19 @@ impl Ministral3Model {
             .ok_or("Missing text_config in VLM wrapper config")?;
         // A per-tensor FP8 checkpoint declares its quantization as
         // `quantization_config` on the wrapper, which this route does not
-        // inherit; insert the `mxfp8` block the rewritten planes are read with
+        // inherit, so the declaration is read from the wrapper and the `mxfp8`
+        // block the rewritten planes are read with goes into the text config
         // (issue #3239). An explicit `quantization` still wins.
-        crate::models::merge_per_tensor_fp8_quantization(&mut text_config)?;
+        let per_tensor_fp8 = crate::models::per_tensor_fp8_declared(&config);
+        crate::models::merge_per_tensor_fp8_quantization_into(&config, &mut text_config)?;
         let args: ModelArgs = serde_json::from_value(text_config)
             .map_err(|e| format!("Failed to parse text_config: {}", e))?;
 
         // Load weights - VLM weights have language_model. prefix
         let mut weights = crate::models::load_text_weights(model_dir, None)?;
-        crate::models::rewrite_per_tensor_fp8(&mut weights)?;
+        if per_tensor_fp8 {
+            crate::models::rewrite_per_tensor_fp8(&mut weights)?;
+        }
 
         // Create model with language_model. prefix
         let model = Self::from_weights_with_prefix(&weights, &args, "language_model.")?;

@@ -534,3 +534,104 @@ fn e4m3_table_round_trips_the_codes_the_fixture_uses() {
     }
     let _ = temp_dir("fp8_tensor");
 }
+
+/// The split is exact at the edges a `log2`-based split gets wrong: every
+/// exact power of two across the f32 exponent range (residual exactly 1), the
+/// value one ulp below each power (residual just under 2, never 2), and f32
+/// subnormals, which are normalized from their leading bit.
+#[test]
+fn scale_split_is_exact_at_powers_of_two_and_subnormals() {
+    for exponent in -126..=127 {
+        let power = 2f32.powi(exponent);
+        assert_eq!(split_scale(power), Some((exponent, 1.0)), "2^{exponent}");
+
+        let below = f32::from_bits(power.to_bits() - 1);
+        let (e, residual) = split_scale(below).expect("positive finite");
+        assert!(
+            (1.0..2.0).contains(&residual),
+            "2^{exponent} - ulp: {residual}"
+        );
+        assert_eq!(2f32.powi(e) * residual, below, "2^{exponent} - ulp");
+    }
+    // f32 subnormals: 2^-149 is the smallest, 2^-127 the largest power.
+    assert_eq!(split_scale(f32::from_bits(1)), Some((-149, 1.0)));
+    assert_eq!(split_scale(2f32.powi(-127)), Some((-127, 1.0)));
+    let (e, residual) = split_scale(f32::from_bits(0x0050_0000)).expect("subnormal");
+    assert_eq!((e, residual), (-127, 1.25));
+    // The largest finite scale.
+    let (e, residual) = split_scale(f32::MAX).expect("finite");
+    assert_eq!(e, 127);
+    assert!((1.0..2.0).contains(&residual));
+}
+
+/// The E8M0 byte must stay in 0..=254 (255 is NaN). The rewrite refuses a
+/// scale outside that range by name rather than clamping it, since a clamped
+/// exponent would silently mis-scale the tensor by a power of two.
+#[test]
+fn rewrite_honours_the_e8m0_range() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let prefix = "model.layers.0.self_attn.q_proj";
+    let byte_for = |scale: f32| -> Result<u8, String> {
+        let mut weights = per_tensor_fixture(prefix, 2, 32, 1.0);
+        weights.insert(
+            format!("{prefix}.weight_scale_inv"),
+            mlxcel_core::from_slice_f32(&[scale], &[]),
+        );
+        rewrite_per_tensor_fp8(&mut weights)?;
+        Ok(read_u8(&weights[&format!("{prefix}.scales")])[0])
+    };
+    // The top of the range: 2^127 is byte 254, still finite.
+    assert_eq!(byte_for(2f32.powi(127) * 1.5), Ok(254));
+    // The bottom of the f32 normal range and the deepest representable byte.
+    assert_eq!(byte_for(f32::MIN_POSITIVE), Ok(1));
+    assert_eq!(byte_for(2f32.powi(-127)), Ok(0));
+    // Below byte 0 there is no encoding.
+    let error = byte_for(2f32.powi(-130)).unwrap_err();
+    assert!(
+        error.contains(prefix) && error.contains("E8M0 range"),
+        "unhelpful error: {error}"
+    );
+}
+
+/// Malformed planes are refused by name: a weight that is not a 2-D
+/// `[out, in]` plane, an empty plane, and a raw E4M3 weight whose scale is
+/// missing (which would otherwise load as a dense `uint8` matrix and produce
+/// wrong numbers without an error).
+#[test]
+fn rewrite_refuses_malformed_planes_and_missing_scales() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let prefix = "model.layers.0.mlp.gate_proj";
+    for shape in [vec![64], vec![2, 2, 32], vec![0, 32]] {
+        let mut weights = per_tensor_fixture(prefix, 2, 32, 1e-3);
+        let elements = shape.iter().product::<i32>() as usize;
+        weights.insert(
+            format!("{prefix}.weight"),
+            mlxcel_core::from_bytes(&vec![0x38u8; elements], &shape, dtype::UINT8),
+        );
+        let error = rewrite_per_tensor_fp8(&mut weights).unwrap_err();
+        assert!(
+            error.contains(&format!("{prefix}.weight")),
+            "shape {shape:?}: unhelpful error: {error}"
+        );
+    }
+
+    // One plane rewritten, a second plane's scale missing.
+    let mut weights = per_tensor_fixture(prefix, 2, 32, 1e-3);
+    weights.insert(
+        "model.layers.0.mlp.up_proj.weight".into(),
+        mlxcel_core::from_bytes(&[0x38u8; 64], &[2, 32], dtype::UINT8),
+    );
+    let error = rewrite_per_tensor_fp8(&mut weights).unwrap_err();
+    assert!(
+        error.contains("model.layers.0.mlp.up_proj.weight") && error.contains("weight_scale_inv"),
+        "unhelpful error: {error}"
+    );
+
+    // No sidecar at all in the map: the raw plane is still refused.
+    let mut lone = WeightMap::new();
+    lone.insert(
+        "model.layers.0.mlp.down_proj.weight".into(),
+        mlxcel_core::from_bytes(&[0x38u8; 64], &[2, 32], dtype::UINT8),
+    );
+    assert!(rewrite_per_tensor_fp8(&mut lone).is_err());
+}

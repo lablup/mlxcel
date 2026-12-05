@@ -3049,7 +3049,18 @@ fn ministral3_fp8_plan_shards_scales_with_the_weight_and_replicates_global_scale
         tp_size: 2,
         ..ShardConfig::default()
     };
-    let plan = generate_shard_plan("llama", 1, &config).expect("a two-rank llama plan");
+    // The architecture strings this checkpoint reports: the wrapper's
+    // `mistral3` and the text tower's `ministral3`.
+    for architecture in ["ministral3", "mistral3"] {
+        let plan = generate_shard_plan(architecture, 1, &config)
+            .unwrap_or_else(|e| panic!("a two-rank {architecture} plan: {e}"));
+        assert_fp8_companions_follow_their_weight(&plan);
+    }
+}
+
+fn assert_fp8_companions_follow_their_weight(
+    plan: &crate::distributed::tensor_parallel::ModelShardPlan,
+) {
     let q = "model.layers.0.self_attn.q_proj";
     let o = "model.layers.0.self_attn.o_proj";
     let down = "model.layers.0.mlp.down_proj";

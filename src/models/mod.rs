@@ -589,8 +589,8 @@ pub use fp8_ct::{
     has_compressed_tensors_fp8_weights, requantize_compressed_tensors_fp8_weights,
 };
 pub use fp8_tensor::{
-    is_per_tensor_fp8_sidecar, merge_per_tensor_fp8_quantization, per_tensor_fp8_declared,
-    rewrite_per_tensor_fp8,
+    is_per_tensor_fp8_sidecar, merge_per_tensor_fp8_quantization,
+    merge_per_tensor_fp8_quantization_into, per_tensor_fp8_declared, rewrite_per_tensor_fp8,
 };
 /// E4M3 decoder shared with the image-generation FP8 loaders.
 ///

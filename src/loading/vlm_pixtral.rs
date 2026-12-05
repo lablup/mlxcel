@@ -246,8 +246,12 @@ fn build_pixtral_family_context(model_path: &Path) -> Result<PixtralFamilyContex
     remap_transformers_five_prefixes(&mut weights);
     let mut weights = strip_language_model_prefix(weights);
     // Per-tensor FP8 is rewritten before the vision sanitizer so it sees the
-    // same key names on both layouts.
-    crate::models::rewrite_per_tensor_fp8(&mut weights).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // same key names on both layouts. Only a declared checkpoint is touched: a
+    // block FP8 export (`weight_block_size` set) carries `.weight_scale_inv`
+    // too, and the rewrite would refuse its non-scalar scales.
+    if crate::models::per_tensor_fp8_declared(&full_config) {
+        crate::models::rewrite_per_tensor_fp8(&mut weights).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
     vision::encoders::pixtral::sanitize_pixtral_weights(&mut weights);
     models::sanitize_tied_embeddings(&mut weights, &full_config);
 

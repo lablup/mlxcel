@@ -143,6 +143,28 @@ pub fn merge_per_tensor_fp8_quantization(config: &mut Value) -> Result<bool, Str
     if !per_tensor_fp8_declared(config) {
         return Ok(false);
     }
+    insert_mxfp8_block(config)
+}
+
+/// Insert the `mxfp8` block into `target` when `declaring` declares a
+/// per-tensor FP8 checkpoint.
+///
+/// For a route that parses a nested config on its own: the text-only Mistral 3
+/// loader reads `text_config`, while the checkpoint declares its
+/// `quantization_config` on the wrapper beside it, so checking the nested
+/// config alone never sees the declaration. An explicit `quantization` on
+/// `target` still wins.
+pub fn merge_per_tensor_fp8_quantization_into(
+    declaring: &Value,
+    target: &mut Value,
+) -> Result<bool, String> {
+    if !per_tensor_fp8_declared(declaring) {
+        return Ok(false);
+    }
+    insert_mxfp8_block(target)
+}
+
+fn insert_mxfp8_block(config: &mut Value) -> Result<bool, String> {
     super::fp8_block::merge_quantization_block(
         config,
         serde_json::json!({
@@ -164,21 +186,29 @@ pub fn merge_per_tensor_fp8_quantization(config: &mut Value) -> Result<bool, Str
 ///
 /// Returns `None` for a scale that is not a positive finite number: no E8M0
 /// byte can carry it, and guessing one would silently mis-scale the tensor.
+///
+/// The split reads the f32 bit pattern instead of `log2`, so it is exact for
+/// every input: an exact power of two always gets residual `1.0` (a rounded
+/// `log2` could land one ulp either side of the integer and give residual
+/// `2.0` or `0.5`), and an f32 subnormal is normalized from its leading bit.
 fn split_scale(scale: f32) -> Option<(i32, f32)> {
     if !scale.is_finite() || scale <= 0.0 {
         return None;
     }
-    let exponent = scale.log2().floor();
-    // `log2` is correctly rounded, so a scale that is exactly a power of two
-    // can land one ulp below the integer; `2f32.powf(exponent)` re-checks it
-    // against the input rather than trusting the floor.
-    let exponent = if 2f32.powf(exponent) > scale {
-        exponent - 1.0
-    } else {
-        exponent
-    };
-    let residual = scale / 2f32.powf(exponent);
-    Some((exponent as i32, residual))
+    const MANTISSA_BITS: u32 = 23;
+    const MANTISSA_MASK: u32 = (1 << MANTISSA_BITS) - 1;
+    const ONE_BITS: u32 = 127 << MANTISSA_BITS;
+    let bits = scale.to_bits();
+    let biased = (bits >> MANTISSA_BITS) as i32;
+    let mantissa = bits & MANTISSA_MASK;
+    if biased == 0 {
+        // Subnormal: the value is `mantissa * 2^-149`, and `mantissa` is
+        // nonzero because the scale is positive.
+        let leading = 31 - mantissa.leading_zeros() as i32;
+        let residual = mantissa as f32 / (1u32 << leading) as f32;
+        return Some((leading - 149, residual));
+    }
+    Some((biased - 127, f32::from_bits(ONE_BITS | mantissa)))
 }
 
 /// Rewrite every per-tensor FP8 tensor in `weights` into an MLX-native
@@ -207,6 +237,7 @@ pub fn rewrite_per_tensor_fp8(weights: &mut WeightMap) -> Result<usize, String> 
     // Deterministic order so a failure names the same tensor on every run.
     prefixes.sort();
     if prefixes.is_empty() {
+        reject_unscaled_fp8_weights(weights)?;
         return Ok(0);
     }
     super::fp8_block::require_native_mxfp8("per-tensor FP8")?;
@@ -258,21 +289,25 @@ pub fn rewrite_per_tensor_fp8(weights: &mut WeightMap) -> Result<usize, String> 
             ));
         }
         let shape = mlxcel_core::array_shape(&raw);
-        let Some(&in_features) = shape.last() else {
-            return Err(format!("{weight_key} is a scalar, not a weight matrix"));
-        };
-        if in_features <= 0 || in_features % MXFP8_GROUP_SIZE != 0 {
+        let [out_features, in_features] = shape[..] else {
             return Err(format!(
-                "{weight_key} has last axis {in_features}, which is not a multiple of the mxfp8 \
-                 group size {MXFP8_GROUP_SIZE}"
+                "{weight_key} has shape {shape:?}; a per-tensor FP8 weight is a two-dimensional \
+                 [out, in] plane"
+            ));
+        };
+        if out_features <= 0 || in_features <= 0 || in_features % MXFP8_GROUP_SIZE != 0 {
+            return Err(format!(
+                "{weight_key} has shape {shape:?}; its last axis must be a positive multiple of \
+                 the mxfp8 group size {MXFP8_GROUP_SIZE}"
             ));
         }
-        let mut groups_shape = shape.clone();
-        if let Some(last) = groups_shape.last_mut() {
-            *last = in_features / MXFP8_GROUP_SIZE;
-        }
-        let groups = groups_shape.iter().product::<i32>().max(0);
-        let scale_bytes: Vec<u8> = std::iter::repeat_n(byte as u8, groups as usize).collect();
+        let groups_shape = [out_features, in_features / MXFP8_GROUP_SIZE];
+        // Both factors are positive i32 values, so the product fits in i64;
+        // the scale plane is 1/32 of the weight bytes the checkpoint already
+        // holds, so this allocation is bounded by data that was read.
+        let groups = usize::try_from(i64::from(groups_shape[0]) * i64::from(groups_shape[1]))
+            .map_err(|_| format!("{weight_key} has shape {shape:?}, too large to address"))?;
+        let scale_bytes = vec![byte as u8; groups];
 
         weights.insert(
             weight_key,
@@ -290,7 +325,36 @@ pub fn rewrite_per_tensor_fp8(weights: &mut WeightMap) -> Result<usize, String> 
         weights.remove(&format!("{prefix}{PER_TENSOR_FP8_ACTIVATION_SUFFIX}"));
         rewritten += 1;
     }
+    reject_unscaled_fp8_weights(weights)?;
     Ok(rewritten)
+}
+
+/// Refuse a raw one-byte `.weight` that has no scale after the rewrite.
+///
+/// In a declared per-tensor FP8 checkpoint such a tensor is an E4M3 plane whose
+/// `weight_scale_inv` is missing. Loaded as is, `UnifiedLinear` would treat the
+/// bytes as a dense `uint8` matrix and every output would be wrong without an
+/// error, so the load stops and names the tensor.
+fn reject_unscaled_fp8_weights(weights: &WeightMap) -> Result<(), String> {
+    let mut unscaled: Vec<&str> = weights
+        .iter()
+        .filter(|(key, value)| {
+            key.strip_suffix(".weight").is_some_and(|prefix| {
+                mlxcel_core::array_dtype(value) == dtype::UINT8
+                    && !weights.contains_key(&format!("{prefix}.scales"))
+            })
+        })
+        .map(|(key, _)| key.as_str())
+        .collect();
+    unscaled.sort_unstable();
+    match unscaled.first() {
+        None => Ok(()),
+        Some(first) => Err(format!(
+            "{first} holds raw E4M3 bytes but the checkpoint has no {first}_scale_inv beside it \
+             ({} such tensors); a per-tensor FP8 weight cannot be used without its scale",
+            unscaled.len()
+        )),
+    }
 }
 
 #[cfg(test)]
