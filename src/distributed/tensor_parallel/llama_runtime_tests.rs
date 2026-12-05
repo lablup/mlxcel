@@ -3034,3 +3034,53 @@ fn tensor_parallel_qwen3_moe_last_row_matches_full_forward_row() {
         assert_last_row_matches_full_row(&make_tp_qwen3_moe_model(tp_size), true);
     }
 }
+
+/// Issue #3239 change 7: a two-rank plan must shard the mxfp8 `{p}.scales`
+/// plane with `{p}.weight` and replicate the `[1]` `{p}.global_scale` sidecar.
+///
+/// The plan names weights only; `logical_weight_name` is what routes a
+/// companion key to its weight's shard spec, so the two halves of the check
+/// are "the weight is column/row parallel as expected" and "the companion key
+/// resolves to that same weight name". A replica of a `[1]` scalar is what
+/// makes the per-tensor residual correct on every rank.
+#[test]
+fn ministral3_fp8_plan_shards_scales_with_the_weight_and_replicates_global_scale() {
+    let config = ShardConfig {
+        tp_size: 2,
+        ..ShardConfig::default()
+    };
+    let plan = generate_shard_plan("llama", 1, &config).expect("a two-rank llama plan");
+    let q = "model.layers.0.self_attn.q_proj";
+    let o = "model.layers.0.self_attn.o_proj";
+    let down = "model.layers.0.mlp.down_proj";
+
+    // q_proj is column parallel on axis 0, o_proj and down_proj row parallel on
+    // axis 1: the scale plane `[out, in / 32]` shares the weight's axis, so a
+    // row shard of the weight always pairs with the same rows of scales.
+    for (prefix, axis) in [(q, 0usize), (o, 1), (down, 1)] {
+        let scales = format!("{prefix}.scales");
+        assert_eq!(
+            logical_weight_name(&scales),
+            format!("{prefix}.weight"),
+            "{scales} must route to its weight's shard spec"
+        );
+        let (_, spec) = plan
+            .expand_weight_names()
+            .into_iter()
+            .find(|(name, _)| *name == format!("{prefix}.weight"))
+            .unwrap_or_else(|| panic!("{prefix}.weight is in the plan"));
+        assert_eq!(spec.shard_axis, axis, "{prefix} shards on axis {axis}");
+    }
+
+    // The global scale is a `[1]` sidecar: it has no `.weight` companion, so
+    // nothing shards it and every rank keeps its own copy.
+    let global = format!("{q}.global_scale");
+    assert_eq!(logical_weight_name(&global), global);
+    assert!(
+        !plan
+            .expand_weight_names()
+            .iter()
+            .any(|(name, _)| *name == global),
+        "a global_scale sidecar must not be listed as a shard target"
+    );
+}

@@ -933,11 +933,15 @@ impl Ministral3Model {
         let config_path = model_dir.join("config.json");
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
-        let args: ModelArgs = serde_json::from_str(&config_str)
+        let mut config: serde_json::Value = serde_json::from_str(&config_str)
+            .map_err(|e| format!("Failed to parse config.json: {}", e))?;
+        crate::models::merge_per_tensor_fp8_quantization(&mut config)?;
+        let args: ModelArgs = serde_json::from_value(config)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
         // Load weights
-        let weights = crate::models::load_text_weights(model_dir, None)?;
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        crate::models::rewrite_per_tensor_fp8(&mut weights)?;
 
         // Create model
         let model = Self::from_weights(&weights, &args)?;
@@ -958,14 +962,21 @@ impl Ministral3Model {
         let config: serde_json::Value = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
-        let text_config = config
+        let mut text_config = config
             .get("text_config")
+            .cloned()
             .ok_or("Missing text_config in VLM wrapper config")?;
-        let args: ModelArgs = serde_json::from_value(text_config.clone())
+        // A per-tensor FP8 checkpoint declares its quantization as
+        // `quantization_config` on the wrapper, which this route does not
+        // inherit; insert the `mxfp8` block the rewritten planes are read with
+        // (issue #3239). An explicit `quantization` still wins.
+        crate::models::merge_per_tensor_fp8_quantization(&mut text_config)?;
+        let args: ModelArgs = serde_json::from_value(text_config)
             .map_err(|e| format!("Failed to parse text_config: {}", e))?;
 
         // Load weights - VLM weights have language_model. prefix
-        let weights = crate::models::load_text_weights(model_dir, None)?;
+        let mut weights = crate::models::load_text_weights(model_dir, None)?;
+        crate::models::rewrite_per_tensor_fp8(&mut weights)?;
 
         // Create model with language_model. prefix
         let model = Self::from_weights_with_prefix(&weights, &args, "language_model.")?;
