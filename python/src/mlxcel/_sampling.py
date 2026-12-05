@@ -13,7 +13,9 @@ from __future__ import annotations
 from typing import Any, Dict, Tuple
 
 # Sampling kwargs accepted as top-level fields by BOTH the completions and the
-# chat-completions endpoints.
+# chat-completions endpoints. ``logprobs`` is passed through unchanged but its
+# type differs: an integer top-k (0-5) on completions, a boolean on chat (where
+# ``top_logprobs`` then picks the count).
 _OPENAI_FIELDS: Tuple[str, ...] = (
     "max_tokens",
     "temperature",
@@ -25,14 +27,17 @@ _OPENAI_FIELDS: Tuple[str, ...] = (
     "logit_bias",
     "n",
     "logprobs",
-    "top_logprobs",
 )
 
 # Fields the OpenAI SDK accepts only on ``chat.completions.create``. For the
 # plain ``completions.create`` endpoint the SDK raises ``TypeError`` on these,
-# so they are routed through ``extra_body`` instead (the mlxcel/llguidance
-# server reads constrained-decoding settings from the raw request body).
-_CHAT_ONLY_FIELDS: Tuple[str, ...] = ("response_format",)
+# so they are routed through ``extra_body`` instead. The server's
+# ``/v1/completions`` route reads ``response_format`` from the raw body. It has
+# no ``top_logprobs`` field and ignores it there: the legacy completions shape
+# selects the top-k alternatives with the integer ``logprobs`` (0-5), which
+# ``_OPENAI_FIELDS`` already forwards. ``top_logprobs`` is listed here so a
+# chat-style call on ``generate``/``stream`` does not crash in the SDK.
+_CHAT_ONLY_FIELDS: Tuple[str, ...] = ("response_format", "top_logprobs")
 
 # Server-specific sampling knobs forwarded via ``extra_body``. These are not in
 # the OpenAI schema; the server reads them from the raw request body.
@@ -76,10 +81,10 @@ def build_params(kwargs: Dict[str, Any], *, chat: bool = True) -> Dict[str, Any]
     extra_body: Dict[str, Any] = {}
 
     # A caller-provided extra_body is applied last so it wins on conflicts.
-    caller_extra_body = kwargs.pop("extra_body", None)
+    caller_extra_body = kwargs.get("extra_body")
 
     for key, value in kwargs.items():
-        if value is None:
+        if key == "extra_body" or value is None:
             continue
         if key in _OPENAI_FIELDS:
             params[key] = value
