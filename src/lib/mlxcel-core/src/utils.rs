@@ -1902,9 +1902,9 @@ pub fn align_to_na_tile(len: usize) -> usize {
 ///
 /// The floor counterpart to [`align_to_na_tile`], for a length that is a
 /// stride rather than a padded extent: rounding such a value up would push it
-/// past the bound it came from. A query-chunk row count is the case (#3052) —
-/// the budget decided how many rows fit, so the tile-aligned count has to stay
-/// inside that budget.
+/// past the bound it came from. The Metal query-chunk row count is the case
+/// (#3052): the budget decided how many rows fit, so the tile-aligned count has
+/// to stay inside that budget.
 ///
 /// A length below one tile is returned unchanged. Rounding it up to a tile
 /// would exceed the bound the caller derived it from, and rounding it to zero
