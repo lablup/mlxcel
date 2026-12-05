@@ -279,3 +279,72 @@ fn indexshare_batched_decode_rows_match_their_own_reference() {
     assert_matches("batched decode row A", &got_a, &want_a, Some(&dense_a));
     assert_matches("batched decode row B", &got_b, &want_b, None);
 }
+
+/// Prefill, decode and batched decode logits over the A/B prompts.
+fn run_requests(model: &GlmMoeDsaModel, exp: &Value) -> Vec<Vec<f32>> {
+    let mut caches_a = model.make_caches();
+    let mut caches_b = model.make_caches();
+    let mut out = forward(model, &tokens(exp, "prompt_a"), &mut caches_a);
+    out.extend(forward(model, &tokens(exp, "prompt_b"), &mut caches_b));
+    out.extend(decode(model, &tokens(exp, "decode_a")[..2], &mut caches_a));
+    for (&ta, &tb) in tokens(exp, "decode_a")[2..]
+        .iter()
+        .zip(&tokens(exp, "decode_b")[2..])
+    {
+        out.extend(decode(model, &[tb], &mut caches_b));
+        let input = mlxcel_core::from_slice_i32(&[ta, tb], &[2, 1]);
+        let mut batch: Vec<&mut [KVCache]> = vec![caches_a.as_mut_slice(), caches_b.as_mut_slice()];
+        out.extend(logit_rows(&model.forward_batched(&input, &mut batch, None)));
+    }
+    out
+}
+
+/// `MLXCEL_DSA_DENSE` drops every producer's indexer at load. The consumers
+/// then follow their dense producers instead of refusing for want of a
+/// selection, and the model runs exactly as one with no indexers at all.
+#[test]
+fn indexshare_under_the_dense_diagnostic_runs_fully_dense() {
+    let _rt = runtime();
+    let exp = expected();
+    let config: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture_dir().join("config.json")).expect("read config"),
+    )
+    .expect("parse config");
+    let weights = crate::models::load_text_weights(fixture_dir(), None).expect("fixture weights");
+
+    let forced = {
+        let _env = crate::test_support::env_lock::env_lock();
+        let saved = std::env::var_os("MLXCEL_DSA_DENSE");
+        // SAFETY: the env lock serializes environment access in tests.
+        unsafe { std::env::set_var("MLXCEL_DSA_DENSE", "1") };
+        let args: super::ModelArgs = serde_json::from_value(config.clone()).unwrap();
+        let model = GlmMoeDsaModel::from_weights(&weights, &args);
+        // SAFETY: as above.
+        unsafe {
+            match saved {
+                Some(v) => std::env::set_var("MLXCEL_DSA_DENSE", v),
+                None => std::env::remove_var("MLXCEL_DSA_DENSE"),
+            }
+        }
+        model.expect("the dense diagnostic loads a shared schedule")
+    };
+
+    let mut legacy_config = config;
+    legacy_config["indexer_types"] = serde_json::json!(vec!["full"; 8]);
+    let legacy_args: super::ModelArgs = serde_json::from_value(legacy_config).unwrap();
+    let mut legacy_weights = crate::models::load_text_weights(fixture_dir(), None).unwrap();
+    legacy_weights.retain(|k, _| !k.contains(".self_attn.indexer."));
+    let dense = GlmMoeDsaModel::from_weights(&legacy_weights, &legacy_args)
+        .expect("indexer-free legacy model");
+
+    let got = run_requests(&forced, &exp);
+    let want = run_requests(&dense, &exp);
+    let diff = max_abs_diff(&got, &want);
+    assert!(
+        diff < 1e-5,
+        "dense diagnostic vs indexer-free model: {diff}"
+    );
+    // And it is not the sharing result.
+    let sharing = run_requests(&load(), &exp);
+    assert!(max_abs_diff(&got, &sharing) > DENSE_SEPARATION);
+}
