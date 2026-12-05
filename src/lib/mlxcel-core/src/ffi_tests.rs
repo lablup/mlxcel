@@ -5497,7 +5497,9 @@ fn test_fast_rope_single_row_matches_offsets_batch_bitwise_on_cuda() {
         let x_c = contiguous(&x_t, false);
         let row = row0(&x_t);
         with_freqs += differing(
-            &row0(&fast_rope_offsets_with_freqs(&x_c, d, false, 1.0, &off, &freqs)),
+            &row0(&fast_rope_offsets_with_freqs(
+                &x_c, d, false, 1.0, &off, &freqs,
+            )),
             &fast_rope_with_freqs(&row, d, false, 1.0, offset, &freqs),
         );
         with_base += differing(

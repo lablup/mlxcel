@@ -469,9 +469,10 @@ fn drain_results(
 /// Three requests decode in the 4-row bucket with one pad row. Their greedy
 /// token streams must equal the ones the same scheduler produces with
 /// padding off, where the forward runs three rows.
-fn padded_matches_unpadded(name: &str, filler_words: usize, lookahead: bool) {
-    // The FP8 arm runs under the pinned plan; see the comparison below.
-    if fp8_arm() && !run_pinned(name, &[]) {
+fn padded_matches_unpadded(name: &str, filler_words: usize, lookahead: bool, pinned: bool) {
+    // A batch near the fused read's floor runs under the pinned plan; see the
+    // comparison below.
+    if pinned && !run_pinned(name, &[]) {
         return;
     }
     if mlxcel_core::memory::unified_alloc_stats().is_none() {
@@ -523,7 +524,7 @@ fn padded_matches_unpadded(name: &str, filler_words: usize, lookahead: bool) {
             .map(|(a, b)| first_divergence(a, b))
             .collect::<Vec<_>>(),
     );
-    if fp8_arm() {
+    if pinned {
         assert!(
             padded_gathers == 0 && unpadded_gathers == 0 && padded_v2 > 0 && unpadded_v2 > 0,
             "the pinned plan served both runs with the fused read"
@@ -540,15 +541,17 @@ fn padded_matches_unpadded(name: &str, filler_words: usize, lookahead: bool) {
             MAX_TOKENS,
             "request {row} ran to max_tokens"
         );
-        // Every token, on both pools. Unpinned, the FP8 arm parts ways
-        // between tokens 43 and 52 (issue #3724, measured at 600 filler
-        // words): the 4-row padded bucket faces a 4 x 512 visible-token floor
-        // its pad row barely adds to, so it gathers for its first 68 steps
-        // while the 3-row unpadded batch takes the fused read, and E4M3
-        // storage turns that rounding difference into a token flip at a
-        // near-tie. The f16 pool rounds the same way but held all tokens. So
-        // the FP8 arm runs with the plan pinned (`run_pinned`), where both
-        // runs take the fused read with one chunk per request.
+        // Every token, on both pools. Unpinned, the 4-row padded bucket
+        // faces a 4 x 512 visible-token floor its pad row barely adds to, so
+        // at 600 filler words it gathers for its first 68 steps while the
+        // 3-row unpadded batch takes the fused read (issue #3724). The two
+        // round differently in the last bit, and the streams part at the
+        // first near-tie: tokens 43 to 52 on an FP8 pool, whose E4M3 storage
+        // amplifies the difference, and token 42 of request 0 on f16 since
+        // the RoPE fix of #3724 moved its rounding onto a dead tie. So the
+        // fused-path tests run with the plan pinned (`run_pinned`), where
+        // both runs take the fused read with one chunk per request; the
+        // gather-path test, where both runs gather, is not pinned.
         assert_eq!(
             with_pad, without,
             "request {row}: the padded step changed a real row's tokens"
@@ -568,6 +571,7 @@ fn padded_rows_leave_real_rows_unchanged_on_the_gather_path() {
         "padded_rows_leave_real_rows_unchanged_on_the_gather_path",
         8,
         false,
+        false,
     );
 }
 
@@ -578,6 +582,7 @@ fn padded_rows_leave_real_rows_unchanged_on_the_fused_path() {
         "padded_rows_leave_real_rows_unchanged_on_the_fused_path",
         600,
         false,
+        true,
     );
 }
 
@@ -587,6 +592,7 @@ fn padded_rows_leave_real_rows_unchanged_with_the_lookahead_pipeline() {
     padded_matches_unpadded(
         "padded_rows_leave_real_rows_unchanged_with_the_lookahead_pipeline",
         600,
+        true,
         true,
     );
 }
