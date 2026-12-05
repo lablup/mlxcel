@@ -12,16 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! GLM MoE DSA (GLM5) model implementation
+//! GLM MoE DSA (GLM5, GLM-5.2) model implementation
 //!
 //! A thin wrapper around DeepSeek V3.2 with GLM-specific config mapping.
 //! The key difference is that GLM MoE DSA uses `rope_parameters` dict
-//! instead of separate `rope_scaling` and `rope_theta` fields.
+//! instead of separate `rope_scaling` and `rope_theta` fields. GLM-5.2 adds
+//! IndexShare: `shared` layers own no DSA indexer and reuse the selection of
+//! the nearest earlier `full` layer ([`indexshare`] resolves the schedule,
+//! `deepseek_v32::share` runs it).
 //!
-//! Reference: https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/glm_moe_dsa.py
+//! Reference: https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/glm_moe_dsa/
+
+#[path = "glm_moe_dsa_indexshare.rs"]
+pub mod indexshare;
 
 use crate::models::deepseek_v32::{self, DeepSeekV32Model};
 use crate::models::rope_utils::RopeScalingSpec;
+use indexshare::IndexShareConfig;
 use mlxcel_core::generate::LanguageModel;
 use mlxcel_core::layers::KVCache;
 use mlxcel_core::weights::WeightMap;
@@ -109,6 +116,13 @@ pub struct ModelArgs {
     /// glm_moe_dsa, unlike deepseek_v32 which defaults to `false`.
     #[serde(default = "default_indexer_rope_interleave")]
     pub indexer_rope_interleave: bool,
+
+    /// GLM-5.2 IndexShare schedule (`indexer_types`, `index_topk_pattern`,
+    /// `index_topk_freq`, `index_skip_topk_offset`,
+    /// `index_share_for_mtp_iteration`). Absent on GLM-5, where every layer
+    /// owns its indexer.
+    #[serde(flatten)]
+    pub index_share: IndexShareConfig,
 }
 
 fn default_routed_scaling_factor() -> f32 {
@@ -165,8 +179,22 @@ fn default_indexer_rope_interleave() -> bool {
 
 impl ModelArgs {
     /// Convert GLM MoE DSA config to DeepSeek V3.2 config.
-    /// Extracts rope_theta from rope_parameters and maps rope_parameters → rope_scaling.
-    pub fn to_dsv32_args(&self) -> deepseek_v32::ModelArgs {
+    /// Extracts rope_theta from rope_parameters and maps rope_parameters → rope_scaling,
+    /// and resolves and validates the IndexShare schedule ([`indexshare`]).
+    pub fn to_dsv32_args(&self) -> Result<deepseek_v32::ModelArgs, String> {
+        let indexer_types = self.index_share.resolve(self.num_hidden_layers)?;
+        let disagreement = self
+            .index_share
+            .explicit_list_disagreement(self.num_hidden_layers);
+        if !disagreement.is_empty() {
+            tracing::warn!(
+                layers = ?disagreement,
+                "glm_moe_dsa: `indexer_types` disagrees with the schedule `index_topk_pattern` / \
+                 `index_topk_freq` / `index_skip_topk_offset` describe; the explicit list wins, \
+                 as in the reference"
+            );
+        }
+
         // Extract rope_theta from rope_parameters if available
         let rope_theta = self
             .rope_parameters
@@ -185,7 +213,7 @@ impl ModelArgs {
             self.rope_scaling.clone()
         };
 
-        deepseek_v32::ModelArgs {
+        Ok(deepseek_v32::ModelArgs {
             model_type: self.model_type.clone(),
             vocab_size: self.vocab_size,
             hidden_size: self.hidden_size,
@@ -227,7 +255,8 @@ impl ModelArgs {
             attention_bias: self.attention_bias,
             tie_word_embeddings: self.tie_word_embeddings,
             quantization: self.quantization.clone(),
-        }
+            indexer_types,
+        })
     }
 }
 
@@ -246,7 +275,7 @@ impl GlmMoeDsaModel {
         let args: ModelArgs = serde_json::from_str(&config_str)
             .map_err(|e| format!("Failed to parse config.json: {}", e))?;
 
-        let dsv32_args = args.to_dsv32_args();
+        let dsv32_args = args.to_dsv32_args()?;
         let weights = crate::models::load_text_weights(model_dir, None)?;
         let weights = DeepSeekV32Model::sanitize_weights_with_args(weights, &dsv32_args)?;
         let inner = DeepSeekV32Model::from_weights(&weights, &dsv32_args)?;
@@ -255,7 +284,7 @@ impl GlmMoeDsaModel {
     }
 
     pub fn from_weights(weights: &WeightMap, args: &ModelArgs) -> Result<Self, String> {
-        let dsv32_args = args.to_dsv32_args();
+        let dsv32_args = args.to_dsv32_args()?;
         let inner = DeepSeekV32Model::from_weights(weights, &dsv32_args)?;
         Ok(Self { inner })
     }
@@ -322,6 +351,14 @@ impl LanguageModel for GlmMoeDsaModel {
 }
 
 #[cfg(test)]
+#[path = "glm_moe_dsa_indexshare_parity_tests.rs"]
+mod indexshare_parity_tests;
+
+#[cfg(test)]
+#[path = "glm_moe_dsa_indexshare_tests.rs"]
+mod indexshare_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -363,6 +400,7 @@ mod tests {
             index_n_heads: None,
             index_topk: None,
             indexer_rope_interleave: default_indexer_rope_interleave(),
+            index_share: IndexShareConfig::default(),
         }
     }
 
@@ -383,7 +421,7 @@ mod tests {
             ..Default::default()
         });
 
-        let mapped = args.to_dsv32_args();
+        let mapped = args.to_dsv32_args().unwrap();
 
         assert_eq!(mapped.rope_theta, 500000.0);
         let rope_scaling = mapped.rope_scaling.expect("rope scaling");
@@ -402,7 +440,7 @@ mod tests {
             ..Default::default()
         });
 
-        let mapped = args.to_dsv32_args();
+        let mapped = args.to_dsv32_args().unwrap();
 
         assert_eq!(mapped.rope_theta, 320000.0);
         let rope_scaling = mapped.rope_scaling.expect("rope scaling");
@@ -422,7 +460,7 @@ mod tests {
             "glm_moe_dsa default indexer_rope_interleave must be true"
         );
         assert!(
-            args.to_dsv32_args().indexer_rope_interleave,
+            args.to_dsv32_args().unwrap().indexer_rope_interleave,
             "interleave flag must be threaded into the DeepSeek V3.2 args"
         );
     }
@@ -431,7 +469,7 @@ mod tests {
     fn glm_moe_dsa_indexer_config_defaults_thread_through() {
         // Absent explicit index_* fields, the DeepSeek V3.2 indexer defaults
         // (topk 2048, 64 heads, head_dim 128) must be supplied.
-        let mapped = sample_args().to_dsv32_args();
+        let mapped = sample_args().to_dsv32_args().unwrap();
         assert_eq!(mapped.index_topk, 2048);
         assert_eq!(mapped.index_n_heads, 64);
         assert_eq!(mapped.index_head_dim, 128);
@@ -444,7 +482,7 @@ mod tests {
         args.index_n_heads = Some(32);
         args.index_head_dim = Some(96);
         args.indexer_rope_interleave = false;
-        let mapped = args.to_dsv32_args();
+        let mapped = args.to_dsv32_args().unwrap();
         assert_eq!(mapped.index_topk, 4096);
         assert_eq!(mapped.index_n_heads, 32);
         assert_eq!(mapped.index_head_dim, 96);

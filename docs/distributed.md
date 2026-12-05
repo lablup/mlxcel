@@ -120,6 +120,12 @@ in `src/distributed/pipeline/stage_executor/mod.rs`): `deepseek_v3`,
 `model_type` at load. Only the `llama` family composes a LoRA adapter on a
 pipeline stage.
 
+On `glm_moe_dsa` a checkpoint with a GLM-5.2 IndexShare schedule has `shared`
+layers that attend with the DSA top-k selection of the nearest earlier `full`
+layer. That selection is not sent between stages, so a stage whose first layer
+is `shared` is refused at load; place the stage boundaries on `full` layers
+(layers 0, 1, 2, then every fourth from 6 on GLM-5.2).
+
 ### In-process CLI path
 
 ```bash
