@@ -23,7 +23,10 @@ use mlxcel_core::weights::WeightMap;
 use super::{
     TensorParallelErnie45Model, TensorParallelGemma3Model, TensorParallelGemma4Model,
     TensorParallelHunyuanV1DenseModel, TensorParallelLlamaModel, TensorParallelQwen3Model,
-    TensorParallelQwen35Model, local_llama_args, local_qwen3_args, logical_weight_name,
+    TensorParallelQwen3MoeModel, TensorParallelQwen35Model, TensorParallelRuntimeKind,
+    local_llama_args, local_qwen3_args, local_qwen3_moe_args, logical_weight_name,
+    shard_ernie45_weight_map, shard_gemma3_weight_map, shard_gemma4_weight_map,
+    shard_qwen3_moe_weight_map, shard_qwen35_weight_map, shard_weight_map,
     validate_supported_runtime,
 };
 use crate::distributed::tensor_parallel::{ShardConfig, generate_shard_plan};
@@ -41,6 +44,10 @@ use crate::models::llama3::{Llama3Model, ModelArgs as LlamaModelArgs};
 use crate::models::qwen2::Qwen2Model;
 use crate::models::qwen3::{ModelArgs as Qwen3ModelArgs, Qwen3Model};
 use crate::models::qwen3_5::{Qwen35Config, Qwen35Model};
+use crate::models::qwen3_moe::{
+    MLPType as Qwen3MoeMlp, ModelArgs as Qwen3MoeModelArgs, Quantization as Qwen3MoeQuantization,
+    Qwen3MoeModel,
+};
 
 fn make_test_model_args() -> LlamaModelArgs {
     LlamaModelArgs {
@@ -2424,4 +2431,803 @@ fn gemma4_kv_shard_spec_follows_per_layer_config() {
     );
     let legacy = legacy.text_args();
     assert!(super::gemma4_kv_shard_spec(full_layer, &[8, 4], &plan, 0, &legacy).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Qwen3 MoE (#2405)
+// ---------------------------------------------------------------------------
+
+/// Three layers: 0 and 2 sparse (8 experts, top-2), 1 dense through
+/// `mlp_only_layers`. `moe_intermediate_size` and `intermediate_size` split
+/// over 1, 2 and 4 ranks, and four KV heads give every rank one at tp 4.
+fn make_test_qwen3_moe_args() -> Qwen3MoeModelArgs {
+    Qwen3MoeModelArgs {
+        model_type: "qwen3_moe".to_string(),
+        vocab_size: 32,
+        hidden_size: 16,
+        intermediate_size: 32,
+        num_hidden_layers: 3,
+        num_attention_heads: 4,
+        num_experts: 8,
+        num_experts_per_tok: 2,
+        decoder_sparse_step: 1,
+        moe_intermediate_size: 16,
+        rms_norm_eps: 1e-6,
+        num_key_value_heads: 4,
+        head_dim: 4,
+        rope_theta: 10_000.0,
+        max_position_embeddings: None,
+        rope_scaling: None,
+        checkpoint_label: None,
+        tie_word_embeddings: false,
+        norm_topk_prob: true,
+        mlp_only_layers: vec![1],
+        quantization: None,
+        quantization_config: None,
+    }
+}
+
+/// Deterministic values uniform in `[-scale, scale)` (64-bit LCG).
+fn lcg_values(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut state = seed
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    (0..len)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let unit = (state >> 40) as f32 / (1u64 << 24) as f32;
+            (unit * 2.0 - 1.0) * scale
+        })
+        .collect()
+}
+
+fn insert_random(weights: &mut WeightMap, name: &str, shape: &[i32], seed: &mut u64, scale: f32) {
+    *seed += 1;
+    let len = shape.iter().product::<i32>() as usize;
+    insert_tensor(weights, name, &lcg_values(len, *seed, scale), shape);
+}
+
+fn insert_norm(weights: &mut WeightMap, name: &str, len: i32, seed: &mut u64) {
+    *seed += 1;
+    let values: Vec<f32> = lcg_values(len as usize, *seed, 0.1)
+        .into_iter()
+        .map(|v| 1.0 + v)
+        .collect();
+    insert_tensor(weights, name, &values, &[len]);
+}
+
+/// Random f32 weights in the stacked `switch_mlp` layout mlx-lm exports.
+fn make_test_qwen3_moe_weight_map(args: &Qwen3MoeModelArgs) -> WeightMap {
+    let mut weights = HashMap::new();
+    let mut seed = 2405u64;
+    let h = args.hidden_size as i32;
+    let q_out = (args.num_attention_heads * args.head_dim) as i32;
+    let kv_out = (args.num_key_value_heads * args.head_dim) as i32;
+    let head_dim = args.head_dim as i32;
+    let experts = args.num_experts as i32;
+    let moe_i = args.moe_intermediate_size as i32;
+    let dense_i = args.intermediate_size as i32;
+    let vocab = args.vocab_size as i32;
+    let w = |fan_in: i32| 1.0 / (fan_in as f32).sqrt();
+
+    insert_random(
+        &mut weights,
+        "model.embed_tokens.weight",
+        &[vocab, h],
+        &mut seed,
+        1.0,
+    );
+    for layer in 0..args.num_hidden_layers {
+        let p = format!("model.layers.{layer}");
+        insert_random(
+            &mut weights,
+            &format!("{p}.self_attn.q_proj.weight"),
+            &[q_out, h],
+            &mut seed,
+            w(h),
+        );
+        insert_random(
+            &mut weights,
+            &format!("{p}.self_attn.k_proj.weight"),
+            &[kv_out, h],
+            &mut seed,
+            w(h),
+        );
+        insert_random(
+            &mut weights,
+            &format!("{p}.self_attn.v_proj.weight"),
+            &[kv_out, h],
+            &mut seed,
+            w(h),
+        );
+        insert_random(
+            &mut weights,
+            &format!("{p}.self_attn.o_proj.weight"),
+            &[h, q_out],
+            &mut seed,
+            w(q_out),
+        );
+        insert_norm(
+            &mut weights,
+            &format!("{p}.self_attn.q_norm.weight"),
+            head_dim,
+            &mut seed,
+        );
+        insert_norm(
+            &mut weights,
+            &format!("{p}.self_attn.k_norm.weight"),
+            head_dim,
+            &mut seed,
+        );
+        insert_norm(
+            &mut weights,
+            &format!("{p}.input_layernorm.weight"),
+            h,
+            &mut seed,
+        );
+        insert_norm(
+            &mut weights,
+            &format!("{p}.post_attention_layernorm.weight"),
+            h,
+            &mut seed,
+        );
+        if args.is_moe_layer(layer) {
+            // A wide router spread so different tokens pick different experts.
+            insert_random(
+                &mut weights,
+                &format!("{p}.mlp.gate.weight"),
+                &[experts, h],
+                &mut seed,
+                1.0,
+            );
+            for proj in ["gate_proj", "up_proj"] {
+                insert_random(
+                    &mut weights,
+                    &format!("{p}.mlp.switch_mlp.{proj}.weight"),
+                    &[experts, moe_i, h],
+                    &mut seed,
+                    w(h),
+                );
+            }
+            insert_random(
+                &mut weights,
+                &format!("{p}.mlp.switch_mlp.down_proj.weight"),
+                &[experts, h, moe_i],
+                &mut seed,
+                w(moe_i),
+            );
+        } else {
+            insert_random(
+                &mut weights,
+                &format!("{p}.mlp.gate_proj.weight"),
+                &[dense_i, h],
+                &mut seed,
+                w(h),
+            );
+            insert_random(
+                &mut weights,
+                &format!("{p}.mlp.up_proj.weight"),
+                &[dense_i, h],
+                &mut seed,
+                w(h),
+            );
+            insert_random(
+                &mut weights,
+                &format!("{p}.mlp.down_proj.weight"),
+                &[h, dense_i],
+                &mut seed,
+                w(dense_i),
+            );
+        }
+    }
+    insert_norm(&mut weights, "model.norm.weight", h, &mut seed);
+    // Small head so f16 logits stay well below 1, where an f16 ulp is < 1e-3.
+    insert_random(&mut weights, "lm_head.weight", &[vocab, h], &mut seed, 0.05);
+    weights
+}
+
+fn cast_weight_map(weights: &WeightMap, dtype: i32) -> WeightMap {
+    weights
+        .iter()
+        .map(|(name, tensor)| (name.clone(), mlxcel_core::astype(tensor, dtype)))
+        .collect()
+}
+
+/// The same tensors in the unstacked per-expert layout
+/// (`mlp.experts.{e}.{proj}.weight`) that `SwitchGLU` stacks at load.
+fn unstack_qwen3_moe_experts(weights: &WeightMap) -> WeightMap {
+    let mut out = WeightMap::new();
+    for (name, tensor) in weights {
+        let Some((prefix, rest)) = name.split_once(".mlp.switch_mlp.") else {
+            out.insert(name.clone(), mlxcel_core::copy(tensor));
+            continue;
+        };
+        let shape = mlxcel_core::array_shape(tensor);
+        for expert in 0..shape[0] {
+            let mut starts = vec![0; shape.len()];
+            let mut stops = shape.clone();
+            starts[0] = expert;
+            stops[0] = expert + 1;
+            let one = mlxcel_core::slice(tensor, &starts, &stops);
+            out.insert(
+                format!("{prefix}.mlp.experts.{expert}.{rest}"),
+                mlxcel_core::squeeze_axis(&one, 0),
+            );
+        }
+    }
+    out
+}
+
+fn make_tp_qwen3_moe_model_from(
+    args: &Qwen3MoeModelArgs,
+    weights: &WeightMap,
+    tp_size: usize,
+) -> TensorParallelQwen3MoeModel {
+    let plan = generate_shard_plan(
+        "qwen3_moe",
+        args.num_hidden_layers,
+        &ShardConfig::with_tp_size(tp_size),
+    )
+    .unwrap();
+    TensorParallelQwen3MoeModel::from_full_weights(args, weights, &plan).unwrap()
+}
+
+fn make_tp_qwen3_moe_model(tp_size: usize) -> TensorParallelQwen3MoeModel {
+    let args = make_test_qwen3_moe_args();
+    let weights = make_test_qwen3_moe_weight_map(&args);
+    make_tp_qwen3_moe_model_from(&args, &weights, tp_size)
+}
+
+fn max_abs_diff(a: &mlxcel_core::MlxArray, b: &mlxcel_core::MlxArray) -> f32 {
+    assert_eq!(mlxcel_core::array_shape(a), mlxcel_core::array_shape(b));
+    let a = mlxcel_core::astype(a, mlxcel_core::dtype::FLOAT32);
+    let b = mlxcel_core::astype(b, mlxcel_core::dtype::FLOAT32);
+    let diff = mlxcel_core::abs(&mlxcel_core::subtract(&a, &b));
+    mlxcel_core::item_f32(&mlxcel_core::max_all(&diff))
+}
+
+/// The distinct experts the full model's first layer (sparse) routes the
+/// prompt to.
+fn qwen3_moe_first_layer_experts(
+    full: &Qwen3MoeModel,
+    input_ids: &mlxcel_core::MlxArray,
+) -> std::collections::BTreeSet<i32> {
+    let layer = &full.layers[0];
+    let Qwen3MoeMlp::MoE(moe) = &layer.mlp else {
+        panic!("layer 0 of the test config is sparse");
+    };
+    let h = full.embed_tokens.forward(input_ids);
+    let mut cache = KVCache::new();
+    let attn = layer
+        .self_attn
+        .forward(&layer.input_layernorm.forward(&h), &mut cache, None);
+    let h = mlxcel_core::add(&h, &attn);
+    let logits = moe
+        .router
+        .forward(&layer.post_attention_layernorm.forward(&h));
+    let shape = mlxcel_core::array_shape(&logits);
+    let experts = shape[shape.len() - 1];
+    let kth = experts - moe.num_experts_per_tok as i32;
+    let order = mlxcel_core::argpartition(&logits, kth, -1);
+    let mut starts = vec![0; shape.len()];
+    starts[shape.len() - 1] = kth;
+    let top_k = mlxcel_core::slice(&order, &starts, &shape);
+    mlxcel_core::utils::array_to_vec_f32(&mlxcel_core::astype(&top_k, mlxcel_core::dtype::FLOAT32))
+        .into_iter()
+        .map(|idx| idx as i32)
+        .collect()
+}
+
+#[test]
+fn runtime_kind_for_maps_qwen3_moe_to_its_runtime() {
+    let dir = std::env::temp_dir().join(format!("mlxcel-tp-qwen3-moe-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("config.json"),
+        r#"{
+            "model_type": "qwen3_moe",
+            "num_hidden_layers": 48
+        }"#,
+    )
+    .unwrap();
+
+    for tp_size in [1, 2, 4] {
+        let support =
+            validate_supported_runtime(&dir, ShardConfig::with_tp_size(tp_size), None).unwrap();
+        assert_eq!(support.kind, TensorParallelRuntimeKind::Qwen3Moe);
+        assert_eq!(support.summary.architecture, "qwen3_moe");
+        assert!(!support.force_no_batch, "tp {tp_size}");
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// #2405 acceptance: an f16 Qwen3 MoE (8 experts, a dense layer between two
+/// sparse ones) gives the single-rank logits at tp 2 and 4 within 1e-3, on a
+/// prompt whose tokens route to more experts than any one token picks.
+#[test]
+fn tensor_parallel_qwen3_moe_f16_matches_single_rank_logits() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = make_test_qwen3_moe_args();
+    let weights = cast_weight_map(
+        &make_test_qwen3_moe_weight_map(&args),
+        mlxcel_core::dtype::FLOAT16,
+    );
+    let full = Qwen3MoeModel::from_weights(&weights, &args).unwrap();
+    let input_ids = mlxcel_core::from_slice_i32(&[3, 17, 9, 28, 1, 22], &[1, 6]);
+
+    let routed = qwen3_moe_first_layer_experts(&full, &input_ids);
+    assert!(
+        routed.len() > args.num_experts_per_tok,
+        "the prompt must route to more than one top-{} set, got {routed:?}",
+        args.num_experts_per_tok
+    );
+
+    let mut full_caches = full.make_caches();
+    let want = full.forward(&input_ids, &mut full_caches, None);
+    assert_eq!(mlxcel_core::array_dtype(&want), mlxcel_core::dtype::FLOAT16);
+    for tp_size in [1, 2, 4] {
+        let tp = make_tp_qwen3_moe_model_from(&args, &weights, tp_size);
+        let mut caches = tp.make_caches();
+        let got = tp.forward(&input_ids, &mut caches, None);
+        assert_eq!(mlxcel_core::array_dtype(&got), mlxcel_core::dtype::FLOAT16);
+        let diff = max_abs_diff(&want, &got);
+        eprintln!("qwen3_moe f16 tp {tp_size}: max_abs_diff {diff:e}, experts routed {routed:?}");
+        assert!(diff < 1e-3, "tp {tp_size}: max_abs_diff {diff}");
+    }
+}
+
+/// The per-expert checkpoint layout shards to the same model as the stacked
+/// one.
+#[test]
+fn tensor_parallel_qwen3_moe_per_expert_layout_matches_stacked() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = make_test_qwen3_moe_args();
+    let stacked = make_test_qwen3_moe_weight_map(&args);
+    let unstacked = unstack_qwen3_moe_experts(&stacked);
+    assert!(unstacked.contains_key("model.layers.0.mlp.experts.7.down_proj.weight"));
+    let full = Qwen3MoeModel::from_weights(&stacked, &args).unwrap();
+    let input_ids = mlxcel_core::from_slice_i32(&[3, 17, 9, 28], &[1, 4]);
+    let mut full_caches = full.make_caches();
+    let want = full.forward(&input_ids, &mut full_caches, None);
+    for tp_size in [2, 4] {
+        let tp = make_tp_qwen3_moe_model_from(&args, &unstacked, tp_size);
+        let mut caches = tp.make_caches();
+        let got = tp.forward(&input_ids, &mut caches, None);
+        let diff = max_abs_diff(&want, &got);
+        assert!(diff < 1e-4, "tp {tp_size}: max_abs_diff {diff}");
+    }
+}
+
+/// A ModelOpt NVFP4 Qwen3 MoE checkpoint carries 0-d `k_scale`/`v_scale`
+/// scalars on every attention layer. The shard plan refuses an empty shape,
+/// so before the fix `--tp-size 2` on `qwen3-30b-a3b-nvfp4` failed with
+/// "weight '...v_proj.v_scale' has empty shape". Every rank must get the
+/// scalar unchanged, and the logits must still match the single-rank model.
+#[test]
+fn tensor_parallel_qwen3_moe_replicates_scalar_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = make_test_qwen3_moe_args();
+    let mut weights = make_test_qwen3_moe_weight_map(&args);
+    let k_scale = "model.layers.0.self_attn.k_proj.k_scale";
+    let v_scale = "model.layers.0.self_attn.v_proj.v_scale";
+    weights.insert(
+        k_scale.to_string(),
+        mlxcel_core::from_slice_f32(&[0.5], &[]),
+    );
+    weights.insert(
+        v_scale.to_string(),
+        mlxcel_core::from_slice_f32(&[0.25], &[]),
+    );
+
+    let plan = generate_shard_plan(
+        "qwen3_moe",
+        args.num_hidden_layers,
+        &ShardConfig::with_tp_size(2),
+    )
+    .unwrap();
+    for rank in 0..2 {
+        let sharded = shard_qwen3_moe_weight_map(&weights, &plan, rank, &args).unwrap();
+        let k = sharded.get(k_scale).expect("k_scale kept");
+        assert!(mlxcel_core::array_shape(k).is_empty());
+        assert_eq!(mlxcel_core::item_f32(k), 0.5);
+        assert_eq!(mlxcel_core::item_f32(sharded.get(v_scale).unwrap()), 0.25);
+    }
+
+    let full = Qwen3MoeModel::from_weights(&weights, &args).unwrap();
+    let input_ids = mlxcel_core::from_slice_i32(&[3, 17, 9, 28], &[1, 4]);
+    let mut full_caches = full.make_caches();
+    let want = full.forward(&input_ids, &mut full_caches, None);
+    let tp = make_tp_qwen3_moe_model_from(&args, &weights, 2);
+    let mut caches = tp.make_caches();
+    let got = tp.forward(&input_ids, &mut caches, None);
+    let diff = max_abs_diff(&want, &got);
+    assert!(diff < 1e-4, "tp 2: max_abs_diff {diff}");
+}
+
+fn quantize_into(weights: &mut WeightMap, name: &str, group_size: i32, bits: i32) {
+    let dense = weights.remove(&format!("{name}.weight")).unwrap();
+    let q = mlxcel_core::quantize_weights(&dense, group_size, bits);
+    weights.insert(
+        format!("{name}.weight"),
+        mlxcel_core::quantized_weights_w(&q),
+    );
+    weights.insert(
+        format!("{name}.scales"),
+        mlxcel_core::quantized_weights_scales(&q),
+    );
+    weights.insert(
+        format!("{name}.biases"),
+        mlxcel_core::quantized_weights_biases(&q),
+    );
+}
+
+/// One sparse layer whose 4-bit experts split into exactly one quantization
+/// group per rank at tp 2 (the narrowest legal split).
+fn make_test_qwen3_moe_quantized_args() -> Qwen3MoeModelArgs {
+    let mut args = make_test_qwen3_moe_args();
+    args.hidden_size = 64;
+    args.num_hidden_layers = 1;
+    args.mlp_only_layers = Vec::new();
+    args.head_dim = 16;
+    args.moe_intermediate_size = 128;
+    args.quantization = Some(Qwen3MoeQuantization {
+        group_size: 64,
+        bits: 4,
+    });
+    args
+}
+
+/// Quantized experts: the `.scales`/`.biases` of the row-parallel
+/// `down_proj` split on group boundaries, so tp 2 reproduces the single-rank
+/// logits of the same quantized checkpoint.
+#[test]
+fn tensor_parallel_qwen3_moe_quantized_experts_match_single_rank() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = make_test_qwen3_moe_quantized_args();
+    let mut weights = make_test_qwen3_moe_weight_map(&args);
+    for proj in ["gate_proj", "up_proj", "down_proj"] {
+        quantize_into(
+            &mut weights,
+            &format!("model.layers.0.mlp.switch_mlp.{proj}"),
+            64,
+            4,
+        );
+    }
+    assert_eq!(
+        mlxcel_core::array_shape(&weights["model.layers.0.mlp.switch_mlp.down_proj.scales"]),
+        vec![8, 64, 2]
+    );
+    let full = Qwen3MoeModel::from_weights(&weights, &args).unwrap();
+    let input_ids = mlxcel_core::from_slice_i32(&[3, 17, 9, 28, 1], &[1, 5]);
+    let mut full_caches = full.make_caches();
+    let want = full.forward(&input_ids, &mut full_caches, None);
+
+    let tp = make_tp_qwen3_moe_model_from(&args, &weights, 2);
+    let rank_scales = match &tp.ranks[1].layers[0].mlp {
+        Qwen3MoeMlp::MoE(moe) => moe.experts.projections()[2]
+            .quantized_parts()
+            .map(|parts| mlxcel_core::array_shape(parts.scales)),
+        Qwen3MoeMlp::Dense(_) => None,
+    };
+    assert_eq!(rank_scales, Some(vec![8, 64, 1]));
+    let mut caches = tp.make_caches();
+    let got = tp.forward(&input_ids, &mut caches, None);
+    let diff = max_abs_diff(&want, &got);
+    assert!(diff < 1e-4, "max_abs_diff {diff}");
+}
+
+/// #2405: a quantized config whose per-rank expert width is not a whole
+/// number of quantization groups is refused, naming both numbers, from
+/// `config.json` alone, before any weight is read.
+#[test]
+fn tensor_parallel_qwen3_moe_refuses_split_inside_a_quantization_group() {
+    let args = make_test_qwen3_moe_quantized_args();
+    for tp_size in [1, 2] {
+        let plan =
+            generate_shard_plan("qwen3_moe", 1, &ShardConfig::with_tp_size(tp_size)).unwrap();
+        let local = local_qwen3_moe_args(&args, &plan).unwrap();
+        assert_eq!(local.moe_intermediate_size, 128 / tp_size);
+        assert_eq!(local.num_key_value_heads, 4 / tp_size);
+    }
+
+    let plan = generate_shard_plan("qwen3_moe", 1, &ShardConfig::with_tp_size(4)).unwrap();
+    let message = local_qwen3_moe_args(&args, &plan).unwrap_err().to_string();
+    for needle in [
+        "moe_intermediate_size (128)",
+        "32 columns per rank",
+        "tp_size 4",
+        "group_size (64)",
+    ] {
+        assert!(
+            message.contains(needle),
+            "{needle:?} missing from {message:?}"
+        );
+    }
+
+    let dir = std::env::temp_dir().join(format!("mlxcel-tp-qwen3-moe-q-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("config.json"),
+        r#"{
+            "model_type": "qwen3_moe",
+            "vocab_size": 32,
+            "hidden_size": 64,
+            "intermediate_size": 96,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "head_dim": 16,
+            "num_experts": 8,
+            "num_experts_per_tok": 2,
+            "decoder_sparse_step": 1,
+            "moe_intermediate_size": 128,
+            "rms_norm_eps": 1e-6,
+            "quantization": {"group_size": 64, "bits": 4}
+        }"#,
+    )
+    .unwrap();
+    // No safetensors in the directory: the refusal has to come first.
+    let error =
+        match TensorParallelQwen3MoeModel::from_model_dir(&dir, ShardConfig::with_tp_size(4)) {
+            Ok(_) => panic!("tp 4 must be refused"),
+            Err(error) => format!("{error:#}"),
+        };
+    assert!(
+        error.contains("moe_intermediate_size (128)") && error.contains("group_size (64)"),
+        "{error}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Boundaries of the per-rank geometry check.
+#[test]
+fn local_qwen3_moe_args_boundaries() {
+    let plan =
+        |tp: usize| generate_shard_plan("qwen3_moe", 3, &ShardConfig::with_tp_size(tp)).unwrap();
+
+    // Unquantized: any even split is fine, down to one column per rank.
+    let mut args = make_test_qwen3_moe_args();
+    args.moe_intermediate_size = 4;
+    let local = local_qwen3_moe_args(&args, &plan(4)).unwrap();
+    assert_eq!(local.moe_intermediate_size, 1);
+    assert_eq!(local.intermediate_size, 8);
+    assert_eq!(local.num_attention_heads, 1);
+
+    // An uneven split is refused even without quantization.
+    args.moe_intermediate_size = 18;
+    let message = local_qwen3_moe_args(&args, &plan(4))
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("moe_intermediate_size (18)"), "{message}");
+
+    // `intermediate_size` is checked only when a dense layer reads it.
+    let mut args = make_test_qwen3_moe_args();
+    args.intermediate_size = 6;
+    assert!(local_qwen3_moe_args(&args, &plan(4)).is_err());
+    args.mlp_only_layers = Vec::new();
+    let local = local_qwen3_moe_args(&args, &plan(4)).unwrap();
+    assert_eq!(local.intermediate_size, 6);
+
+    // Fewer KV heads than ranks is refused, as in the dense Qwen3 kind.
+    let mut args = make_test_qwen3_moe_args();
+    args.num_key_value_heads = 2;
+    assert!(local_qwen3_moe_args(&args, &plan(4)).is_err());
+    assert!(local_qwen3_moe_args(&args, &plan(2)).is_ok());
+}
+
+tp_batched_decode_test!(
+    tensor_parallel_qwen3_moe_tp2_native_batched_decode,
+    make_tp_qwen3_moe_model,
+    2
+);
+tp_batched_decode_test!(
+    tensor_parallel_qwen3_moe_tp1_native_batched_decode,
+    make_tp_qwen3_moe_model,
+    1
+);
+
+#[test]
+fn tensor_parallel_qwen3_moe_last_row_matches_full_forward_row() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    for tp_size in [1, 2, 4] {
+        assert_last_row_matches_full_row(&make_tp_qwen3_moe_model(tp_size), true);
+    }
+}
+
+/// Issue #3239 change 7: a two-rank plan must shard the mxfp8 `{p}.scales`
+/// plane with `{p}.weight` and replicate the `[1]` `{p}.global_scale` sidecar.
+///
+/// The plan names weights only; `logical_weight_name` is what routes a
+/// companion key to its weight's shard spec, so the two halves of the check
+/// are "the weight is column/row parallel as expected" and "the companion key
+/// resolves to that same weight name". A replica of a `[1]` scalar is what
+/// makes the per-tensor residual correct on every rank.
+#[test]
+fn ministral3_fp8_plan_shards_scales_with_the_weight_and_replicates_global_scale() {
+    let config = ShardConfig {
+        tp_size: 2,
+        ..ShardConfig::default()
+    };
+    // The architecture strings this checkpoint reports: the wrapper's
+    // `mistral3` and the text tower's `ministral3`.
+    for architecture in ["ministral3", "mistral3"] {
+        let plan = generate_shard_plan(architecture, 1, &config)
+            .unwrap_or_else(|e| panic!("a two-rank {architecture} plan: {e}"));
+        assert_fp8_companions_follow_their_weight(&plan);
+    }
+}
+
+fn assert_fp8_companions_follow_their_weight(
+    plan: &crate::distributed::tensor_parallel::ModelShardPlan,
+) {
+    let q = "model.layers.0.self_attn.q_proj";
+    let o = "model.layers.0.self_attn.o_proj";
+    let down = "model.layers.0.mlp.down_proj";
+
+    // q_proj is column parallel on axis 0, o_proj and down_proj row parallel on
+    // axis 1: the scale plane `[out, in / 32]` shares the weight's axis, so a
+    // row shard of the weight always pairs with the same rows of scales.
+    for (prefix, axis) in [(q, 0usize), (o, 1), (down, 1)] {
+        let scales = format!("{prefix}.scales");
+        assert_eq!(
+            logical_weight_name(&scales),
+            format!("{prefix}.weight"),
+            "{scales} must route to its weight's shard spec"
+        );
+        let (_, spec) = plan
+            .expand_weight_names()
+            .into_iter()
+            .find(|(name, _)| *name == format!("{prefix}.weight"))
+            .unwrap_or_else(|| panic!("{prefix}.weight is in the plan"));
+        assert_eq!(spec.shard_axis, axis, "{prefix} shards on axis {axis}");
+    }
+
+    // The global scale is a `[1]` sidecar: it has no `.weight` companion, so
+    // nothing shards it and every rank keeps its own copy.
+    let global = format!("{q}.global_scale");
+    assert_eq!(logical_weight_name(&global), global);
+    assert!(
+        !plan
+            .expand_weight_names()
+            .iter()
+            .any(|(name, _)| *name == global),
+        "a global_scale sidecar must not be listed as a shard target"
+    );
+}
+
+const SCALAR_K_SCALE: &str = "model.layers.0.self_attn.k_proj.k_scale";
+const SCALAR_V_SCALE: &str = "model.layers.0.self_attn.v_proj.v_scale";
+
+/// Adds the 0-d per-layer `k_scale`/`v_scale` a ModelOpt NVFP4 checkpoint
+/// carries.
+fn with_scalar_scales(mut weights: WeightMap) -> WeightMap {
+    weights.insert(
+        SCALAR_K_SCALE.to_string(),
+        mlxcel_core::from_slice_f32(&[0.5], &[]),
+    );
+    weights.insert(
+        SCALAR_V_SCALE.to_string(),
+        mlxcel_core::from_slice_f32(&[0.25], &[]),
+    );
+    weights
+}
+
+/// Every rank of a tp 2 shard receives both scalars unchanged.
+fn assert_scalars_replicated(shard: impl Fn(usize) -> anyhow::Result<WeightMap>) {
+    for rank in 0..2 {
+        let sharded = shard(rank).unwrap();
+        let k = sharded.get(SCALAR_K_SCALE).expect("k_scale kept");
+        assert!(mlxcel_core::array_shape(k).is_empty());
+        assert_eq!(mlxcel_core::item_f32(k), 0.5);
+        let v = sharded.get(SCALAR_V_SCALE).expect("v_scale kept");
+        assert!(mlxcel_core::array_shape(v).is_empty());
+        assert_eq!(mlxcel_core::item_f32(v), 0.25);
+    }
+}
+
+fn assert_tp_logits_match<F: LanguageModel, T: LanguageModel>(full: &F, tp: &T) {
+    let input_ids = mlxcel_core::from_slice_i32(&[1, 2], &[1, 2]);
+    let mut full_caches = full.make_caches();
+    let mut tp_caches = tp.make_caches();
+    let want = full.forward(&input_ids, &mut full_caches, None);
+    let got = tp.forward(&input_ids, &mut tp_caches, None);
+    let diff = max_abs_diff(&want, &got);
+    assert!(diff < 1e-4, "tp 2: max_abs_diff {diff}");
+}
+
+/// #3781: the shared dense shard path (Llama, dense Qwen3, Hunyuan dense)
+/// replicates 0-d scales instead of refusing an empty shape.
+#[test]
+fn tensor_parallel_qwen3_replicates_scalar_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = make_test_qwen3_args();
+    let weights = with_scalar_scales(make_test_qwen3_weight_map());
+    let plan = generate_shard_plan(
+        "qwen3",
+        args.num_hidden_layers,
+        &ShardConfig::with_tp_size(2),
+    )
+    .unwrap();
+    assert_scalars_replicated(|rank| shard_weight_map(&weights, &plan, rank));
+
+    let full = Qwen3Model::from_weights(&weights, &args).unwrap();
+    let tp = TensorParallelQwen3Model::from_full_weights(&args, &weights, &plan).unwrap();
+    assert_tp_logits_match(&full, &tp);
+}
+
+#[test]
+fn tensor_parallel_gemma3_replicates_scalar_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = make_test_gemma3_args();
+    let weights = with_scalar_scales(make_test_gemma3_weight_map());
+    let plan = generate_shard_plan(
+        "gemma3_text",
+        args.num_hidden_layers,
+        &ShardConfig::with_tp_size(2),
+    )
+    .unwrap();
+    assert_scalars_replicated(|rank| shard_gemma3_weight_map(&weights, &plan, rank, &args));
+
+    let full =
+        Gemma3Wrapper::new(crate::models::Gemma3Model::from_weights(&weights, &args).unwrap());
+    let tp = TensorParallelGemma3Model::from_full_weights(&args, &weights, &plan).unwrap();
+    assert_tp_logits_match(&full, &tp);
+}
+
+#[test]
+fn tensor_parallel_gemma4_replicates_scalar_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = make_test_gemma4_args();
+    let weights = with_scalar_scales(make_test_gemma4_weight_map());
+    let plan = generate_shard_plan(
+        "gemma4",
+        args.text_args().num_hidden_layers,
+        &ShardConfig::with_tp_size(2),
+    )
+    .unwrap();
+    assert_scalars_replicated(|rank| shard_gemma4_weight_map(&weights, &plan, rank, &args));
+
+    let full =
+        Gemma4Wrapper::new(crate::models::Gemma4Model::from_weights(&weights, &args).unwrap());
+    let tp = TensorParallelGemma4Model::from_full_weights(&args, &weights, &plan).unwrap();
+    assert_tp_logits_match(&full, &tp);
+}
+
+#[test]
+fn tensor_parallel_qwen35_replicates_scalar_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = make_test_qwen35_args();
+    let weights = with_scalar_scales(make_test_qwen35_weight_map());
+    let plan = generate_shard_plan(
+        "qwen3_5",
+        args.num_hidden_layers,
+        &ShardConfig::with_tp_size(2),
+    )
+    .unwrap();
+    assert_scalars_replicated(|rank| shard_qwen35_weight_map(&weights, &plan, rank, &args));
+
+    let full = Qwen35Model::from_weights(&weights, &args).unwrap();
+    let tp = TensorParallelQwen35Model::from_full_weights(&args, &weights, &plan, None).unwrap();
+    assert_tp_logits_match(&full, &tp);
+}
+
+#[test]
+fn tensor_parallel_ernie45_replicates_scalar_weights() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = make_test_ernie45_args();
+    let weights = with_scalar_scales(make_test_weight_map());
+    let plan = generate_shard_plan(
+        "ernie4_5",
+        args.num_hidden_layers,
+        &ShardConfig::with_tp_size(2),
+    )
+    .unwrap();
+    assert_scalars_replicated(|rank| shard_ernie45_weight_map(&weights, &plan, rank, &args));
+
+    let full = Ernie45Model::from_weights(&weights, &args).unwrap();
+    let tp = TensorParallelErnie45Model::from_full_weights(&args, &weights, &plan).unwrap();
+    assert_tp_logits_match(&full, &tp);
 }

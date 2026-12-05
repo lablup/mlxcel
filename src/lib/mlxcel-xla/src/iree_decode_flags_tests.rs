@@ -186,3 +186,30 @@ fn gemma3n_cuda_decode_compiles() {
         panic!("Gemma3n CUDA decode failed to compile with {decode_flags:?}:\n{head}");
     }
 }
+
+/// issue #3763: the spec attached for a hip compile follows the flags' own
+/// `--iree-rocm-target`: gfx11 gets the prefill projection variant, other
+/// targets the base spec, and flags with no target are an error.
+#[test]
+fn hip_tuning_spec_follows_the_rocm_target_flag() {
+    let dir = std::env::temp_dir().join(format!("mlxcel-hip-spec-flag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let spec_name = |target: &str| {
+        let flags = crate::emitter::target_flags_with_rocm_target("hip", Some(target))
+            .expect("hip target flags");
+        let flag = hip_tuning_spec_flag(&flags, &dir).expect("tuning spec flag");
+        let path = flag
+            .strip_prefix("--iree-codegen-tuning-spec-path=")
+            .expect("spec path flag")
+            .to_string();
+        std::path::Path::new(&path)
+            .file_name()
+            .expect("file name")
+            .to_string_lossy()
+            .into_owned()
+    };
+    assert!(spec_name("gfx1151").starts_with("rocm-bigk-vecmat-gfx11-"));
+    assert!(!spec_name("gfx942").contains("gfx11"));
+    assert!(hip_tuning_spec_flag(&["--iree-hal-target-device=hip".to_string()], &dir).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

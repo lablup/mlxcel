@@ -2751,3 +2751,96 @@ fn nvfp4_device_transcode_declines_a_scale_plane_of_the_wrong_shape() {
     assert_eq!(mlxcel_core::array_dtype(weight), dtype::UINT8);
     assert!(!weights.contains_key("layer.global_scale"));
 }
+
+/// Issue #3239: both bf16-to-f16 funnels (`load_text_weights` and the VLM
+/// `finish_vlm_weights_common`) convert a declared per-tensor FP8 checkpoint
+/// with `convert_bf16_weights_with_keep(.., is_per_tensor_fp8_sidecar)`, so a
+/// BF16 `weight_scale_inv` must reach the rewrite with its BF16 value. A
+/// 1.0e-6 scale read through f16 is a subnormal and moves by more than 1%,
+/// which the plain conversion arm demonstrates.
+#[test]
+fn per_tensor_fp8_scale_skips_bf16_to_f16() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let fixture = || {
+        let mut weights = WeightMap::new();
+        weights.insert(
+            "model.layers.0.mlp.up_proj.weight".to_string(),
+            mlxcel_core::from_bytes(&[0x38u8; 4 * 32], &[4, 32], dtype::UINT8),
+        );
+        weights.insert(
+            "model.layers.0.mlp.up_proj.weight_scale_inv".to_string(),
+            mlxcel_core::astype(
+                &mlxcel_core::from_slice_f32(&[1.0e-6], &[]),
+                dtype::BFLOAT16,
+            ),
+        );
+        weights.insert(
+            "model.layers.0.mlp.up_proj.activation_scale".to_string(),
+            mlxcel_core::astype(&mlxcel_core::from_slice_f32(&[2.0], &[]), dtype::BFLOAT16),
+        );
+        weights.insert(
+            "model.norm.weight".to_string(),
+            mlxcel_core::astype(&mlxcel_core::ones(&[32], dtype::FLOAT32), dtype::BFLOAT16),
+        );
+        weights
+    };
+    let bf16_value = {
+        let w = fixture();
+        let f = mlxcel_core::astype(
+            &w["model.layers.0.mlp.up_proj.weight_scale_inv"],
+            dtype::FLOAT32,
+        );
+        mlxcel_core::eval(&f);
+        mlxcel_core::item_f32(&f)
+    };
+    // The scale the rewrite carried: the E8M0 byte's power of two times the
+    // f32 residual.
+    let carried = |weights: &WeightMap| {
+        let byte = {
+            let s = &weights["model.layers.0.mlp.up_proj.scales"];
+            mlxcel_core::eval(s);
+            mlxcel_core::array_to_raw_bytes(s)[0]
+        };
+        let residual = {
+            let g = &weights["model.layers.0.mlp.up_proj.global_scale"];
+            mlxcel_core::eval(g);
+            mlxcel_core::item_f32(g)
+        };
+        2f32.powi(i32::from(byte) - 127) * residual
+    };
+
+    // The declared funnels' call: the sidecars stay BF16 and everything else
+    // converts.
+    let declaration =
+        json!({"quantization_config": {"quant_method": "fp8", "weight_block_size": null}});
+    assert!(crate::models::per_tensor_fp8_declared(&declaration));
+    let mut kept = fixture();
+    assert!(crate::models::convert_bf16_weights_with_keep(
+        &mut kept,
+        crate::models::is_per_tensor_fp8_sidecar
+    ));
+    assert_eq!(
+        mlxcel_core::array_dtype(&kept["model.layers.0.mlp.up_proj.weight_scale_inv"]),
+        dtype::BFLOAT16
+    );
+    assert_eq!(
+        mlxcel_core::array_dtype(&kept["model.norm.weight"]),
+        dtype::FLOAT16
+    );
+    crate::models::rewrite_per_tensor_fp8(&mut kept).expect("rewrite");
+    assert_eq!(
+        carried(&kept),
+        bf16_value,
+        "the rewrite must carry the BF16 scale exactly"
+    );
+
+    // The undifferentiated conversion moves the same scale by more than 1%.
+    let mut converted = fixture();
+    assert!(crate::models::convert_bf16_weights(&mut converted));
+    crate::models::rewrite_per_tensor_fp8(&mut converted).expect("rewrite");
+    let drift = ((carried(&converted) - bf16_value) / bf16_value).abs();
+    assert!(
+        drift > 0.01,
+        "through f16 the scale should drift by more than 1%, drifted {drift}"
+    );
+}

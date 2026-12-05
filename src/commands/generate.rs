@@ -603,6 +603,30 @@ fn kv_cache_mode_banner_suffix(
     }
 }
 
+/// Collects up to `max_tokens` sampled tokens. `next_token` receives the
+/// previously accepted token (`None` for the first sample, which reads the
+/// prefill logits) and returns the next sample. An EOS sample ends generation
+/// without being appended, matching the single-process loop, so the caller
+/// neither prints nor counts it (#3781). The model is advanced only when one
+/// more token is needed.
+fn collect_tokens_until_eos(
+    max_tokens: usize,
+    eos_token_ids: &[i32],
+    mut next_token: impl FnMut(Option<i32>) -> Result<i32>,
+) -> Result<Vec<i32>> {
+    let mut tokens = Vec::with_capacity(max_tokens);
+    let mut previous = None;
+    while tokens.len() < max_tokens {
+        let token = next_token(previous)?;
+        if eos_token_ids.contains(&token) {
+            break;
+        }
+        tokens.push(token);
+        previous = Some(token);
+    }
+    Ok(tokens)
+}
+
 fn generate_pipeline_text(
     model_dir: &Path,
     num_layers: usize,
@@ -653,36 +677,32 @@ fn generate_pipeline_text(
     );
     let mut token_history =
         initial_token_history(prompt_tokens, sampling_config.needs_token_history());
-    let mut generated_tokens = Vec::with_capacity(max_tokens);
     let decode_start = Instant::now();
 
-    for _ in 0..max_tokens {
-        let (token_arr, _processed_logits) = sample_token_optimized(
-            current_logits.as_ref().unwrap(),
-            sampling_config,
-            &token_history,
-        );
+    let generated_tokens = collect_tokens_until_eos(max_tokens, &eos_token_ids, |previous| {
+        if let Some(previous) = previous {
+            if sampling_config.needs_token_history() {
+                token_history.push(previous);
+            }
+            let next_input = mlxcel_core::from_slice_i32(&[previous], &[1, 1]);
+            current_logits = worker_loop
+                .run_to_completion(vec![PipelineWorkerInput::new(
+                    request_id.clone(),
+                    next_input,
+                )])?
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("Pipeline worker loop did not return a decode output"))?
+                .logits;
+        }
+        let logits = current_logits
+            .as_ref()
+            .ok_or_else(|| anyhow!("Pipeline worker loop returned no logits"))?;
+        let (token_arr, _processed_logits) =
+            sample_token_optimized(logits, sampling_config, &token_history);
         mlxcel_core::eval(&token_arr);
-        let token_id = mlxcel_core::item_i32(&token_arr);
-        generated_tokens.push(token_id);
-        if sampling_config.needs_token_history() {
-            token_history.push(token_id);
-        }
-        if eos_token_ids.contains(&token_id) {
-            break;
-        }
-
-        let next_input = mlxcel_core::from_slice_i32(&[token_id], &[1, 1]);
-        current_logits = worker_loop
-            .run_to_completion(vec![PipelineWorkerInput::new(
-                request_id.clone(),
-                next_input,
-            )])?
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("Pipeline worker loop did not return a decode output"))?
-            .logits;
-    }
+        Ok(mlxcel_core::item_i32(&token_arr))
+    })?;
 
     let decode_elapsed = decode_start.elapsed();
     let stats = GenerationStats {
@@ -1903,8 +1923,9 @@ fn token_ids_line(label: &str, ids: &[i32]) -> String {
 /// text, which can round-trip two different id sequences to the same string.
 ///
 /// Used by: the MLX tail of `run_generate` and its OpenXLA branch, which
-/// returns before that tail.
-fn print_token_ids_if_requested(prompt_tokens: &[i32], generated_tokens: &[i32]) {
+/// returns before that tail, and the Nemotron-Labs-Diffusion block-diffusion
+/// driver (`generate_nld.rs`), which also returns before it.
+pub(super) fn print_token_ids_if_requested(prompt_tokens: &[i32], generated_tokens: &[i32]) {
     if std::env::var_os("MLXCEL_PRINT_TOKEN_IDS").is_some() {
         eprintln!("{}", token_ids_line("prompt ids", prompt_tokens));
         eprintln!("{}", token_ids_line("token ids", generated_tokens));
@@ -3303,6 +3324,7 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
 
     validate_tensor_parallel_args(&args)?;
     validate_pipeline_parallel_args(&args)?;
+    super::generate_nld::validate_generation_mode(&args)?;
     let requested_kv_cache_mode = resolve_kv_cache_mode(
         args.generation.turbo.cache_type_k.as_deref(),
         args.generation.turbo.cache_type_v.as_deref(),
@@ -3734,6 +3756,21 @@ fn run_generate_once(mut args: GenerateArgs) -> Result<()> {
         if let mlxcel::LoadedModel::Llada2Moe(llada2_model) = &model {
             return super::generate_llada2::run_llada2_generation(
                 llada2_model,
+                &args,
+                &tokenizer,
+                &prompt_tokens,
+                &user_prompt,
+            );
+        }
+        // Nemotron-Labs-Diffusion decodes autoregressively through the engine
+        // below unless the run (or the checkpoint default) asks for block
+        // diffusion, which its own driver runs.
+        if let mlxcel::LoadedModel::NemotronLabsDiffusion(nld_model) = &model
+            && super::generate_nld::resolve_generation_mode(nld_model, &args)?
+                == mlxcel::models::nemotron_labs_diffusion::NldGenerationMode::Diffusion
+        {
+            return super::generate_nld::run_nld_diffusion_generation(
+                nld_model,
                 &args,
                 &tokenizer,
                 &prompt_tokens,

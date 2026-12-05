@@ -1806,7 +1806,10 @@ pub(crate) fn dflash_target_exactness_allows(
         LoadedModel::MuseGlimmerVLM(m) => m.exactness_allows(bs),
         LoadedModel::Laguna(m) => m.exactness_allows(bs),
         LoadedModel::Inkling2VLM(m) => m.exactness_allows(bs),
+        LoadedModel::DeepSeekV41(m) => m.exactness_allows(bs),
+        LoadedModel::DeepSeekV41VLM(m) => m.exactness_allows(bs),
         LoadedModel::Raon1Mini(m) => m.exactness_allows(bs),
+        LoadedModel::Qwen4ExpVLM(m) => DFlashTargetModel::exactness_allows(m, bs),
         _ => return None,
     })
 }
@@ -1847,8 +1850,17 @@ pub(crate) fn dflash_target_supports_batched(model: &LoadedModel) -> Option<bool
         LoadedModel::Inkling2VLM(_) => {
             <crate::vision::Inkling2VlModel as DFlashTargetModel>::supports_batched()
         }
+        LoadedModel::DeepSeekV41(_) => {
+            <crate::models::DeepSeekV41Model as DFlashTargetModel>::supports_batched()
+        }
+        LoadedModel::DeepSeekV41VLM(_) => {
+            <crate::vision::DeepSeekV41VlModel as DFlashTargetModel>::supports_batched()
+        }
         LoadedModel::Raon1Mini(_) => {
             <crate::models::Raon1MiniModel as DFlashTargetModel>::supports_batched()
+        }
+        LoadedModel::Qwen4ExpVLM(_) => {
+            <crate::vision::Qwen4ExpVLModel as DFlashTargetModel>::supports_batched()
         }
         _ => return None,
     })
@@ -1956,8 +1968,9 @@ fn run_dflash_burst(
              text or VLM-wrapped text-only (DFlash drafter), LFM2 / LFM2.5 text or \
              LFM2-VL text-only (DSpark drafter), dense Qwen3 or Llama (DSpark drafter), Muse \
              Glimmer text-only (Muse Glimmer assistant drafter), Laguna (Laguna DFlash \
-             drafter), Inkling 2 (its bundled DSpark drafter), or Raon-1 mini (DFlash2 \
-             drafter); falling back to classic decode",
+             drafter), Inkling 2 (its bundled DSpark drafter), Raon-1 mini (DFlash2 \
+             drafter), or Qwen4-35B-A3B (mixed-hidden DFlash2 drafter); falling back to \
+             classic decode",
             model_variant_label(ctx.model),
         );
         return Err(BurstOutcome::DeclineToClassic);
@@ -2095,7 +2108,10 @@ fn run_dflash_burst(
         LoadedModel::MuseGlimmerVLM(m) => drive!(m),
         LoadedModel::Laguna(m) => drive!(m),
         LoadedModel::Inkling2VLM(m) => drive!(m),
+        LoadedModel::DeepSeekV41(m) => drive!(m),
+        LoadedModel::DeepSeekV41VLM(m) => drive!(m),
         LoadedModel::Raon1Mini(m) => drive!(m),
+        LoadedModel::Qwen4ExpVLM(m) => drive!(m),
         _ => {
             // Unreachable per the variant gate above. Defensive arm
             // rather than `unreachable!()` so a future LoadedModel

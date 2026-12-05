@@ -5353,7 +5353,8 @@ impl Attention {
 /// - `unembed_out`: projects attention output from latent space to V dimensions
 ///
 /// Supports both quantized and non-quantized weights.
-/// Used by: DeepSeek V3, DeepSeek V3.2, GLM4 MoE Lite, LongCat Flash NGram
+/// Used by: DeepSeek V3, DeepSeek V3.2, GLM4 MoE Lite, LongCat Flash NGram, Bailing Hybrid,
+/// BailingMoeV3
 pub enum MultiLinear {
     Quantized(QuantizedMultiLinear),
     Regular(RegularMultiLinear),
@@ -5790,11 +5791,13 @@ pub fn metal4_causal_attention(
 /// (`mla/decode.rs`, `mla/prefill.rs`), `prefill_sdpa.rs`, `window_sdpa.rs`,
 /// the image-generation blocks, the encoder-only models (BERT, ModernBERT,
 /// EmbeddingGemma2, MistralContrastive), Gemma4, LLaDA2-MoE, Qwen3-Next, Qwen4-Exp, and several
-/// vision encoders and detectors.
+/// vision encoders and detectors. Qwen3 calls it directly only from its
+/// cache-free explicit-position path (`Attention::forward_at_positions`, the
+/// FLUX.3 text conditioner); its generation path goes through `cache.attend`.
 ///
-/// Not used by Llama3, Qwen3, Gemma2 or Gemma3 directly: the first, second
-/// and fourth call `cache.attend`, and Gemma2 calls [`attention_from_ptr`] and
-/// `causal_attention`. A change here still reaches all four.
+/// Not used by Llama3, Gemma2 or Gemma3 directly: the first and third call
+/// `cache.attend`, and Gemma2 calls [`attention_from_ptr`] and
+/// `causal_attention`. A change here still reaches all three.
 ///
 /// The direct caller set is too large to enumerate by name without going
 /// stale, so the groups above are a summary. Regenerate the exact list with
@@ -6205,6 +6208,32 @@ fn query_chunk_len(per_row_bytes: usize, q_len: i32, budget: usize) -> Option<i3
     Some(chunk as i32)
 }
 
+/// [`query_chunk_len`] as the chunk gate applies it on `backend`.
+///
+/// Metal rounds the budget-derived row count down to a whole Neural
+/// Accelerator tile (#3052): a chunk that is not a tile multiple is the
+/// suspected cause of a 1 to 2 fp16 ulp difference against the single call on
+/// M5. The floor never exceeds the budget-derived count and leaves a sub-tile
+/// count unchanged, so it stays inside the budget and never returns 0.
+///
+/// CUDA has no Neural Accelerator tile, so the floor would only add chunks
+/// there; it keeps the raw count. `Unchunked` never chunks.
+fn gate_query_chunk_len(
+    per_row_bytes: usize,
+    q_len: i32,
+    budget: usize,
+    backend: ChunkGateBackend,
+) -> Option<i32> {
+    let chunk = query_chunk_len(per_row_bytes, q_len, budget)?;
+    match backend {
+        ChunkGateBackend::Metal => {
+            Some(crate::utils::align_to_na_tile_floor(chunk as usize) as i32)
+        }
+        ChunkGateBackend::Cuda => Some(chunk),
+        ChunkGateBackend::Unchunked => None,
+    }
+}
+
 /// Query-chunk length for a prefill SDPA that would materialize a score
 /// matrix larger than the chunk budget, or `None` to run unchunked.
 ///
@@ -6282,7 +6311,7 @@ fn sdpa_query_chunk_within_budget(
         .saturating_mul(q_shape[1].max(1) as usize)
         .saturating_mul(k_len.max(1) as usize)
         .saturating_mul(bytes);
-    let chunk = query_chunk_len(per_row, q_len, budget)?;
+    let chunk = gate_query_chunk_len(per_row, q_len, budget, backend)?;
     let materializes = match backend {
         ChunkGateBackend::Cuda => {
             cuda_sdpa_materializes_scores(q, v, attention_dtype, softcap)
@@ -7160,6 +7189,7 @@ pub fn compiled_gelu_mlp_fp16(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::NA_TILE_SIZE;
 
     fn seeded(shape: &[i32], seed: u64) -> UniquePtr<MlxArray> {
         let len: usize = shape.iter().map(|d| *d as usize).product();
@@ -9535,6 +9565,88 @@ mod tests {
         // Every chunk's scores stay within budget.
         let chunk = query_chunk_len(1000, 100, 7000).unwrap();
         assert!(chunk as usize * 1000 <= 7000);
+        // The raw count is not tile-aligned: the #3052 floor is applied only
+        // by the Metal gate (`gate_query_chunk_len`).
+        assert_eq!(query_chunk_len(1_280_000, 20000, 256 << 20), Some(209));
+    }
+
+    #[test]
+    fn gate_query_chunk_len_floors_to_a_tile_only_on_metal() {
+        // (per_row, q_len, budget, raw count from `query_chunk_len`).
+        // The first two cells are above one tile and not a tile multiple, so
+        // the Metal floor does work: the head_dim 512 shape from #3052 (209
+        // rows) and a smaller one (100 rows). The next two are sub-tile
+        // counts, which the floor must leave alone because rounding up would
+        // overspend the budget. The last is already a whole tile.
+        for (per_row, q_len, budget, raw) in [
+            (1_280_000, 20000, 256 << 20, 209),
+            (1000, 2000, 100_000, 100),
+            (100, 10, 400, 4),
+            (1000, 100, 7000, 7),
+            (100, 128, 6400, 64),
+        ] {
+            let cell = format!("per_row {per_row}, q_len {q_len}, budget {budget}");
+            assert_eq!(query_chunk_len(per_row, q_len, budget), Some(raw), "{cell}");
+
+            // CUDA (and every backend other than Metal) keeps the count that
+            // main produced: CUDA has no Neural Accelerator tile.
+            assert_eq!(
+                gate_query_chunk_len(per_row, q_len, budget, ChunkGateBackend::Cuda),
+                Some(raw),
+                "CUDA chunk moved ({cell})"
+            );
+            // ROCm and Metal-with-chunking-off resolve to `Unchunked`, which
+            // never chunks, as before.
+            assert_eq!(
+                gate_query_chunk_len(per_row, q_len, budget, ChunkGateBackend::Unchunked),
+                None,
+                "{cell}"
+            );
+
+            let metal = gate_query_chunk_len(per_row, q_len, budget, ChunkGateBackend::Metal)
+                .expect("Metal chunks whenever the raw count does")
+                as usize;
+            let raw = raw as usize;
+            assert!(metal >= 1, "Metal chunk is 0 ({cell})");
+            assert!(
+                metal <= raw,
+                "Metal chunk {metal} exceeds raw {raw} ({cell})"
+            );
+            assert!(
+                metal * per_row <= budget.max(per_row),
+                "Metal chunk {metal} of {per_row} B rows leaves the budget ({cell})"
+            );
+            if raw >= NA_TILE_SIZE {
+                assert_eq!(
+                    metal % NA_TILE_SIZE,
+                    0,
+                    "Metal chunk {metal} untiled ({cell})"
+                );
+                assert!(
+                    raw - metal < NA_TILE_SIZE,
+                    "Metal floor dropped a tile ({cell})"
+                );
+            } else {
+                assert_eq!(metal, raw, "sub-tile Metal chunk changed ({cell})");
+            }
+        }
+        // The two cells where the floor moves the Metal count.
+        assert_eq!(
+            gate_query_chunk_len(1_280_000, 20000, 256 << 20, ChunkGateBackend::Metal),
+            Some(192)
+        );
+        assert_eq!(
+            gate_query_chunk_len(1000, 2000, 100_000, ChunkGateBackend::Metal),
+            Some(96)
+        );
+        // No chunking when the scores fit, on any backend.
+        for backend in [
+            ChunkGateBackend::Cuda,
+            ChunkGateBackend::Metal,
+            ChunkGateBackend::Unchunked,
+        ] {
+            assert_eq!(gate_query_chunk_len(100, 10, 1000, backend), None);
+        }
     }
 
     #[test]
@@ -9730,6 +9842,28 @@ mod tests {
             assert_eq!(decide(256, dt, dt), cuda.then_some(32));
         }
         assert_eq!(decide(128, FLOAT32, FLOAT32), cuda.then_some(16));
+
+        // The full gate keeps a non-tile chunk on CUDA: the #3052 tile floor
+        // is Metal-only. [1, 2, 100, 256] fp16 over 100 keys is 400 B a row,
+        // 40 000 B in all, so a 20 000 B budget splits it into 2 chunks of 50
+        // (the Metal floor would make it 32).
+        if cuda {
+            let qkv = || ffi::astype(&test_tensor(&[1, 2, 100, 256]), FLOAT16);
+            let (q, k, v) = (qkv(), qkv(), qkv());
+            assert_eq!(
+                sdpa_query_chunk_within_budget(
+                    &q,
+                    &k,
+                    &v,
+                    0.0,
+                    false,
+                    false,
+                    20_000,
+                    ChunkGateBackend::Cuda
+                ),
+                Some(50)
+            );
+        }
 
         // The chunk the gate picks runs the mixed attention correctly.
         let (q, k, v) = qkv(128, BFLOAT16, FLOAT16);

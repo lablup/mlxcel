@@ -695,8 +695,9 @@ pub(crate) struct ModelOptions {
     /// (`--draft-kind full-model`, auto-detected for any other model directory),
     /// which drafts from its own KV caches on the engine's token-only loop.
     /// A target checkpoint that keeps its own MTP head (Inkling, or a
-    /// Qwen3.8-Flash-Next `qwen4_exp` conversion with `mtp.*` tensors) is
-    /// passed again here, as the same directory as `-m`.
+    /// Qwen3.8-Flash-Next `qwen4_exp` or Qwen4-35B-A3B `qwen4_moe` checkpoint
+    /// with `mtp.*` tensors) is passed again here, as the same directory as
+    /// `-m`.
     /// `--prompt-lookup` needs no checkpoint.
     #[arg(long, value_name = "PATH")]
     pub(crate) draft_model: Option<PathBuf>,
@@ -1429,6 +1430,17 @@ pub(crate) struct DiffusionCliOptions {
     /// only)
     #[arg(long = "diffusion-full-canvas", default_value_t = false)]
     pub(crate) diffusion_full_canvas: bool,
+
+    /// Decode mode for models trained for both autoregressive and block
+    /// diffusion decoding (Nemotron-Labs-Diffusion; default: the
+    /// checkpoint's `default_generation_mode`, `ar` when absent). Other
+    /// models refuse `diffusion` and ignore `ar`.
+    #[arg(
+        long = "generation-mode",
+        value_name = "MODE",
+        value_parser = ["ar", "diffusion"]
+    )]
+    pub(crate) generation_mode: Option<String>,
 }
 
 // Manual `Default` kept in lock-step with the `#[arg(default_value*)]`
@@ -1442,6 +1454,7 @@ impl Default for DiffusionCliOptions {
             diffusion_min_canvas_length: 64,
             diffusion_max_canvas_length: None,
             diffusion_full_canvas: false,
+            generation_mode: None,
         }
     }
 }
@@ -1454,7 +1467,8 @@ pub(crate) struct TensorParallelOptions {
     ///
     /// Current multi-rank runtime support is limited to dense Llama, Qwen2/2.5,
     /// Qwen3, Qwen3.5 text, Gemma 3 text, Gemma 4 text, ERNIE 4.5, and
-    /// Hunyuan v1 Dense models.
+    /// Hunyuan v1 Dense models, plus Qwen3 MoE (experts sharded within each
+    /// expert whatever `--tp-moe-mode` says).
     #[arg(long = "tp-size", default_value_t = 1, value_name = "N")]
     pub(crate) tp_size: usize,
 
@@ -2970,7 +2984,8 @@ pub(crate) struct ServeArgs {
     /// When set to N > 1, model weights are sharded across N in-process ranks.
     /// Current multi-rank runtime support is limited to dense Llama, Qwen2/2.5,
     /// Qwen3, Qwen3.5 text, Gemma 3 text, Gemma 4 text, ERNIE 4.5, and
-    /// Hunyuan v1 Dense models.
+    /// Hunyuan v1 Dense models, plus Qwen3 MoE (experts sharded within each
+    /// expert whatever `--tp-moe-mode` says).
     #[arg(long = "tp-size", default_value_t = 1, value_name = "N")]
     tp_size: usize,
 

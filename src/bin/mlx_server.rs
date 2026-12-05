@@ -709,8 +709,9 @@ struct ServerArgs {
     /// the mlx-lm-style `--draft-model` spelling (alias, matches `mlxcel
     /// serve`) so commands copied between the two binaries work unchanged.
     /// A target checkpoint that keeps its own MTP head (Inkling, a
-    /// Qwen3.8-Flash-Next `qwen4_exp` conversion with `mtp.*` tensors, or a
-    /// dense Qwen 3.5 / 3.6 / 3.8 base checkpoint, issue #2400) is
+    /// Qwen3.8-Flash-Next `qwen4_exp` or Qwen4-35B-A3B `qwen4_moe` checkpoint
+    /// with `mtp.*` tensors, or a dense Qwen 3.5 / 3.6 / 3.8 base checkpoint,
+    /// issue #2400) is
     /// passed again here, as the same directory as `--model`.
     ///
     /// Whether the singleton (B=1) speculative burst runs is decided by an
@@ -1697,7 +1698,8 @@ struct ServerArgs {
     ///
     /// Current multi-rank runtime support is limited to dense Llama, Qwen2/2.5,
     /// Qwen3, Qwen3.5 text, Gemma 3 text, Gemma 4 text, ERNIE 4.5, and
-    /// Hunyuan v1 Dense models.
+    /// Hunyuan v1 Dense models, plus Qwen3 MoE (experts sharded within each
+    /// expert whatever `--tp-moe-mode` says).
     #[arg(long = "tp-size", default_value_t = 1, value_name = "N")]
     tp_size: usize,
 

@@ -68,3 +68,16 @@ fn absent_bias_vl_ignores_the_image_mask() {
     assert_eq!(selected(&router, false), selected(&router, true));
     assert_eq!(selected(&router, true), vec![2, 3]);
 }
+
+#[test]
+fn routing_weights_round_inside_each_expert_activation() {
+    let _guard = mlx_test_guard();
+    let gate = mlxcel_core::full_f32(&[1, 2, 1, 3], 1.0, mlxcel_core::dtype::FLOAT32);
+    let up = mlxcel_core::full_f32(&[1, 2, 1, 3], 1.46, mlxcel_core::dtype::FLOAT32);
+    let weights = mlxcel_core::from_slice_f32(&[1.0, 0.3], &[1, 2]);
+    let h = super::expert_activation(&gate, &up, 10.0, Some(&weights));
+    assert_eq!(
+        array_to_vec_f32(&h),
+        [1.125, 1.125, 1.125, 0.3125, 0.3125, 0.3125]
+    );
+}

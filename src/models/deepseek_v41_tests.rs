@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::ModelArgs;
+use super::{ModelArgs, V41LayerCache};
 use crate::models::{ModelType, get_model_type};
 
 fn detect(config: &str) -> ModelType {
@@ -172,4 +172,150 @@ fn validate_does_not_index_a_short_ratio_table() {
         ..ModelArgs::default()
     };
     assert!(args.validate().is_err());
+}
+
+/// A toy V4.1 config with compression and engram (issue #3262). Only the
+/// fields the cache transaction cares about are read by the simulated forward
+/// below; the geometry is minimal but valid.
+fn toy_speculation_config() -> ModelArgs {
+    ModelArgs {
+        num_hidden_layers: 2,
+        compress_ratios: vec![0, 2],
+        kv_source_layer_ids: vec![1],
+        index_source_layer_ids: vec![1],
+        engram_layer_ids: vec![0],
+        engram_num_embeddings: vec![512],
+        engram_vocab_size: 32,
+        sliding_window: 8,
+        hc_mult: 2,
+        o_groups: 2,
+        num_attention_heads: 2,
+        head_dim: 32,
+        q_lora_rank: 32,
+        qk_rope_head_dim: 8,
+        o_lora_rank: 4,
+        hidden_size: 32,
+        moe_intermediate_size: 8,
+        n_routed_experts: 2,
+        num_experts_per_tok: 1,
+        ..ModelArgs::default()
+    }
+}
+
+/// Advance one cache by a token the way a forward would: append the window
+/// row, close a compressed group on the layer's ratio boundary, and extend the
+/// engram history.
+fn advance_cache(cache: &mut V41LayerCache, args: &ModelArgs, step: i32) {
+    let dimension = args.head_dim as i32;
+    let row: Vec<f32> = (0..dimension)
+        .map(|i| ((i + step * 3) % 17) as f32 * 0.01)
+        .collect();
+    cache.update_window(&mlxcel_core::from_slice_f32(&row, &[1, 1, dimension]));
+    let ratio = args.compress_ratios[1] as i32;
+    if ratio > 0 && step % ratio == 0 {
+        let compressed = mlxcel_core::from_slice_f32(&row, &[1, 1, dimension]);
+        cache.compress_kv = Some(match cache.compress_kv.take() {
+            Some(previous) => mlxcel_core::concatenate(&previous, &compressed, 1),
+            None => compressed,
+        });
+        let pending = mlxcel_core::from_slice_f32(&row, &[1, 1, dimension]);
+        cache.pending_kv = Some(pending);
+        let gate = mlxcel_core::from_slice_f32(&[step as f32 * 0.01], &[1, 1, 1]);
+        cache.pending_gate = Some(gate);
+        cache.index_k = Some(mlxcel_core::from_slice_f32(&row, &[1, 1, dimension]));
+    }
+    cache.engram_history.push_tokens(&[i64::from(step) + 1]);
+}
+
+/// Committing a 4-token speculation transaction must leave the cache exactly
+/// where a plain forward over the same number of tokens would (issue #3262).
+/// The toy config has a compression ratio and an engram layer, so every field
+/// the snapshot restores is exercised.
+#[test]
+fn speculation_commit_equals_shorter_forward() {
+    let args = toy_speculation_config();
+    let window = args.sliding_window as i32;
+    for accepted in 0..=4 {
+        let mut speculative = V41LayerCache::new(window);
+        speculative
+            .start_speculation(4)
+            .expect("open the transaction");
+        for step in 0..4 {
+            advance_cache(&mut speculative, &args, step);
+            speculative
+                .record_speculation_step()
+                .expect("record the step");
+        }
+        speculative
+            .commit_speculation(accepted)
+            .expect("commit the accepted prefix");
+
+        let mut plain = V41LayerCache::new(window);
+        for step in 0..accepted as i32 {
+            advance_cache(&mut plain, &args, step);
+        }
+        assert!(
+            speculative.state_matches(&plain),
+            "committing {accepted} of 4 tokens must equal a plain forward over {accepted}"
+        );
+        assert_eq!(speculative.offset, accepted as i32);
+    }
+}
+
+#[test]
+fn speculation_rejects_a_nested_start_and_an_out_of_range_commit() {
+    let args = toy_speculation_config();
+    let mut cache = V41LayerCache::new(args.sliding_window as i32);
+    cache.start_speculation(4).expect("open");
+    let err = cache.start_speculation(4).expect_err("nested start");
+    assert!(err.contains("already active"), "{err}");
+    for step in 0..4 {
+        advance_cache(&mut cache, &args, step);
+        cache.record_speculation_step().expect("record");
+    }
+    let err = cache.commit_speculation(5).expect_err("out of range");
+    assert!(err.contains("outside 0..=4"), "{err}");
+    // The failed commit must not consume the transaction: a valid commit still
+    // works and lands on the accepted prefix.
+    cache.commit_speculation(2).expect("commit 2");
+    let mut plain = V41LayerCache::new(args.sliding_window as i32);
+    for step in 0..2 {
+        advance_cache(&mut plain, &args, step);
+    }
+    assert!(cache.state_matches(&plain));
+
+    // Aborting a fresh transaction restores the pre-transaction state.
+    let mut aborted = V41LayerCache::new(args.sliding_window as i32);
+    aborted.start_speculation(3).expect("open");
+    advance_cache(&mut aborted, &args, 0);
+    aborted.record_speculation_step().expect("record");
+    aborted.abort_speculation().expect("abort");
+    assert!(aborted.state_matches(&V41LayerCache::new(args.sliding_window as i32)));
+}
+
+#[test]
+fn bounded_prefill_uses_the_same_window_after_each_chunk_boundary() {
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let dtype = mlxcel_core::dtype::FLOAT32;
+    let q = mlxcel_core::zeros(&[1, 5, 1, 32], dtype);
+    let keys = mlxcel_core::from_slice_f32(&[1., 2., 3., 4., 5., 6., 7.], &[1, 7, 1]);
+    let keys = mlxcel_core::broadcast_to(&keys, &[1, 7, 32]);
+    let sinks = mlxcel_core::zeros(&[1], dtype);
+    let pool = mlxcel_core::full_f32(&[1, 1, 32], 9., dtype);
+    let selected = mlxcel_core::from_slice_i32(&[-1, 0, -1, 0, -1], &[1, 5, 1]);
+    for compressed in [false, true] {
+        let selected_pool = compressed.then_some((&*pool, &*selected));
+        let out = super::attention::attend_window(&q, &keys, 2, selected_pool, &sinks, 1.);
+        let values = mlxcel_core::utils::array_to_vec_f32(&out);
+        for (row, lanes) in values.chunks_exact(32).enumerate() {
+            // With zero queries each visible row and the zero-valued sink
+            // get equal probability. The two window rows start at 2 and 3.
+            let expected = if compressed && row % 2 == 1 {
+                (5. + 2. * row as f32 + 9.) / 4.
+            } else {
+                (5. + 2. * row as f32) / 3.
+            };
+            assert!(lanes.iter().all(|&v| (v - expected).abs() < 1e-5));
+        }
+    }
 }

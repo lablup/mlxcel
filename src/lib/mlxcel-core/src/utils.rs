@@ -355,7 +355,8 @@ impl PrefillAttention {
 /// Ministral3, Exaone4, ExaoneMoe, Mellum, Step3P5, AFMoE and Gemma3n
 /// (#3072); GptOss, FalconOcr and the sink full layers of MiMoV2 (#3098);
 /// the NoPE global layers of Limite (#2360); the full layers of OlmoHybrid,
-/// Plamo3 (#2374) and Spark-X2.5 (#2372); and Gear's full-attention layers (#2376).
+/// Plamo3 (#2374) and Spark-X2.5 (#2372); Gear's full-attention layers (#2376);
+/// and the NoPE full layers of Ricursive (#3224).
 pub fn prefill_causal_mask(
     seq_len: i32,
     offset: i32,
@@ -438,7 +439,8 @@ pub enum SlidingPrefillKeys {
 /// ExaoneMoe, Mellum, Step3P5, AFMoE, Gemma3n; GptOss, MiMoV2 and an all-local
 /// DeepSeekV4 stack (#3098); Limite, whose window is `sliding_window + 1`
 /// (#2360); Spark-X2.5, whose window is `sliding_window`
-/// (#2372); and Gear's sliding-attention layers (#2376).
+/// (#2372); Gear's sliding-attention layers (#2376); and Ricursive's sliding
+/// layers (#3224).
 pub fn prefill_sliding_window_mask(
     seq_len: i32,
     prior: i32,
@@ -1895,6 +1897,36 @@ pub fn align_to_na_tile(len: usize) -> usize {
     len.div_ceil(NA_TILE_SIZE) * NA_TILE_SIZE
 }
 
+/// Round a length down to the nearest multiple of `NA_TILE_SIZE`, never above
+/// the input.
+///
+/// The floor counterpart to [`align_to_na_tile`], for a length that is a
+/// stride rather than a padded extent: rounding such a value up would push it
+/// past the bound it came from. The Metal query-chunk row count is the case
+/// (#3052): the budget decided how many rows fit, so the tile-aligned count has
+/// to stay inside that budget.
+///
+/// A length below one tile is returned unchanged. Rounding it up to a tile
+/// would exceed the bound the caller derived it from, and rounding it to zero
+/// would make a chunk that never advances.
+///
+/// # Examples
+/// ```ignore
+/// assert_eq!(align_to_na_tile_floor(10),  10);
+/// assert_eq!(align_to_na_tile_floor(32),  32);
+/// assert_eq!(align_to_na_tile_floor(63),  32);
+/// assert_eq!(align_to_na_tile_floor(64),  64);
+/// assert_eq!(align_to_na_tile_floor(419), 416);
+/// assert_eq!(align_to_na_tile_floor(0),   0);
+/// ```
+#[inline]
+pub fn align_to_na_tile_floor(len: usize) -> usize {
+    if len < NA_TILE_SIZE {
+        return len;
+    }
+    (len / NA_TILE_SIZE) * NA_TILE_SIZE
+}
+
 /// Create a causal attention mask for a tile-aligned padded prefill.
 ///
 /// The input sequence has `actual_len` real tokens followed by `pad_len =
@@ -2140,6 +2172,31 @@ mod tests {
         assert_eq!(align_to_na_tile(33), 64);
         assert_eq!(align_to_na_tile(63), 64);
         assert_eq!(align_to_na_tile(65), 96);
+    }
+
+    #[test]
+    fn test_align_to_na_tile_floor_never_exceeds_its_input() {
+        // The floor exists so a budget-derived count can be tiled without
+        // leaving the budget (#3052), which is where it differs from
+        // `align_to_na_tile`: never above the input, for any input.
+        for len in 0..=1024usize {
+            let floored = align_to_na_tile_floor(len);
+            assert!(floored <= len, "{len} -> {floored} grew");
+            if len < NA_TILE_SIZE {
+                assert_eq!(floored, len, "{len} below one tile must be unchanged");
+            } else {
+                assert_eq!(floored % NA_TILE_SIZE, 0, "{len} -> {floored} is not tiled");
+                let distance = align_to_na_tile(len) - floored;
+                assert!(
+                    distance == 0 || distance == NA_TILE_SIZE,
+                    "{len} -> {floored} is {} tiles from the ceiling",
+                    distance as f64 / NA_TILE_SIZE as f64
+                );
+            }
+        }
+        assert_eq!(align_to_na_tile_floor(419), 416);
+        assert_eq!(align_to_na_tile_floor(32), 32);
+        assert_eq!(align_to_na_tile_floor(31), 31);
     }
 
     #[test]
