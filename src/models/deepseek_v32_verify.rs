@@ -28,20 +28,24 @@ use mlxcel_core::mla::LatentWindow;
 use mlxcel_core::utils::slice_axis;
 use mlxcel_core::{MlxArray, UniquePtr};
 
+use super::share::{DsaHandoff, RowSelection, Selected};
 use super::{MLAAttention, gather_topk_kv, latent};
 
 impl MLAAttention {
     /// One query `[B, H, 1, ..]` against a `[kv_latent | indexer key]`
     /// window, absorbed: the output `[B, H, 1, v_head_dim]` after
     /// `unembed_out`. `index_query` is the step's `(indexer query, indexer
-    /// weights)`, absent when the layer has no indexer.
+    /// weights)`, absent when the layer has no indexer. `selection` picks the
+    /// keys with this layer's indexer or with its producer's selection (a
+    /// `shared` layer, whose window holds the latent alone). Also returns the
+    /// layer's own selection, `None` on a `shared` layer.
     ///
     /// A quantized window stays packed (`latent.rs`) and its attention
     /// records its own path. A dense window takes the indexer's top-k rows
     /// when it selects any and the composed absorbed decode.
     ///
-    /// Used by: `MLAAttention::forward`, for a decode step and for every row
-    /// of a verify block.
+    /// Used by: `MLAAttention::forward_with_handoff`, for a decode step and
+    /// for every row of a verify block.
     pub(super) fn single_query_attention(
         &self,
         q_nope: &MlxArray,
@@ -49,11 +53,13 @@ impl MLAAttention {
         window: LatentWindow,
         index_query: Option<(&MlxArray, &MlxArray)>,
         mask: Option<&MlxArray>,
-    ) -> UniquePtr<MlxArray> {
+        selection: RowSelection<'_>,
+    ) -> (UniquePtr<MlxArray>, Option<UniquePtr<MlxArray>>) {
         if window.is_quantized() {
             let q_projected = self.embed_q.forward(q_nope);
-            let output = self.quantized_decode(window, &q_projected, q_pe, index_query, mask);
-            return self.unembed_out.forward(&output);
+            let (output, own) =
+                self.quantized_decode(window, &q_projected, q_pe, index_query, mask, selection);
+            return (self.unembed_out.forward(&output), own);
         }
         let (cache_keys, k_pe) = window.into_dense();
 
@@ -68,20 +74,25 @@ impl MLAAttention {
         };
 
         // Top-k key selection. `None` at short context (kv_len <= index_topk),
-        // in which case the step attends over the whole window.
-        let topk_indices = match (&self.indexer, index_query, &indexer_keys) {
-            (Some(idx), Some((idx_q, idx_w)), Some(idx_k)) => {
+        // in which case the step attends over the whole window. A `shared`
+        // layer attends with its producer's selection.
+        let own = match (selection, &self.indexer, index_query, &indexer_keys) {
+            (RowSelection::Own, Some(idx), Some((idx_q, idx_w)), Some(idx_k)) => {
                 idx.top_indices(idx_q, idx_k, idx_w, mask)
             }
             _ => None,
         };
-        if let Some(indices) = &topk_indices {
+        if let Some(indices) = &own {
             latent::trace_topk(
                 self.layer,
                 || mlxcel_core::array_shape(&kv_latent)[2],
                 indices,
             );
         }
+        let topk_indices = match selection {
+            RowSelection::Own => own.as_deref(),
+            RowSelection::Shared(indices) => indices,
+        };
         mlxcel_core::mla::stats::record(mlxcel_core::mla::MlaDecodePath::AbsorbedComposed);
 
         // Single-token decode keeps the rope term as an additive mask over
@@ -91,7 +102,7 @@ impl MLAAttention {
         let q_pe_scaled = mlxcel_core::multiply(q_pe, &scale_scalar);
         // Absorbed: project Q into latent space, use kv_latent as K=V
         let q_projected = self.embed_q.forward(q_nope);
-        if let Some(indices) = &topk_indices {
+        if let Some(indices) = topk_indices {
             // Sparse decode fast path: gather the selected KV subset with
             // take_along_axis (no per-step sparse mask). Decode is always
             // called with `mask == None` here, and every gathered position is
@@ -120,7 +131,7 @@ impl MLAAttention {
                     0,
                 )
             };
-            return self.unembed_out.forward(&output);
+            return (self.unembed_out.forward(&output), own);
         }
         let k_pe_t = mlxcel_core::transpose_axes(&k_pe, &[0, 1, 3, 2]);
         let pe_scores = mlxcel_core::matmul(&q_pe_scaled, &k_pe_t);
@@ -143,7 +154,7 @@ impl MLAAttention {
             )
         };
         // Project output from latent space to v_head_dim
-        self.unembed_out.forward(&output)
+        (self.unembed_out.forward(&output), own)
     }
 
     /// A verify block's attention `[1, H, L, v_head_dim]`: row `r` is the
@@ -151,35 +162,55 @@ impl MLAAttention {
     /// `total - L + r`, over the first `total - L + r + 1` stored positions
     /// and with its own indexer selection. The block's window already holds
     /// every row's key, so each row reads a prefix of it. The rows count as
-    /// one MLA call in the path stats.
+    /// one MLA call in the path stats. A `full` layer records every row's
+    /// selection in `handoff`; a `shared` layer attends each row with its
+    /// producer's selection for that row.
     ///
-    /// Used by: `MLAAttention::forward` inside the row-invariant scope.
+    /// Used by: `MLAAttention::forward_with_handoff` inside the row-invariant
+    /// scope.
     pub(super) fn verify_block_attention(
         &self,
         q_nope: &MlxArray,
         q_pe: &MlxArray,
         window: &LatentWindow,
         index_query: Option<(&MlxArray, &MlxArray)>,
+        handoff: &mut DsaHandoff,
     ) -> UniquePtr<MlxArray> {
         let l = mlxcel_core::array_shape(q_nope)[2];
         let total = window.seq_len();
-        let rows: Vec<UniquePtr<MlxArray>> = mlxcel_core::mla::stats::as_one_call(|| {
-            (0..l)
-                .map(|r| {
-                    // Indexer query `[B, heads, L, D]`, weights `[B, L, heads]`.
-                    let row_query = index_query
-                        .map(|(q, w)| (slice_axis(q, 2, r, r + 1), slice_axis(w, 1, r, r + 1)));
-                    self.single_query_attention(
-                        &slice_axis(q_nope, 2, r, r + 1),
-                        &slice_axis(q_pe, 2, r, r + 1),
-                        crate::models::mla_batched::latent_window_prefix(window, total - l + r + 1),
-                        row_query.as_ref().map(|(q, w)| (&**q, &**w)),
-                        None,
-                    )
-                })
-                .collect()
-        });
-        let refs: Vec<&MlxArray> = rows.iter().map(|row| &**row).collect();
-        mlxcel_core::concatenate_many(&refs, 2)
+        let consumed: &DsaHandoff = handoff;
+        let rows: Vec<(UniquePtr<MlxArray>, Selected)> =
+            mlxcel_core::mla::stats::as_one_call(|| {
+                (0..l)
+                    .map(|r| {
+                        // Indexer query `[B, heads, L, D]`, weights `[B, L, heads]`.
+                        let row_query = index_query
+                            .map(|(q, w)| (slice_axis(q, 2, r, r + 1), slice_axis(w, 1, r, r + 1)));
+                        let kv_len = total - l + r + 1;
+                        let selection = if self.shares_indexer {
+                            RowSelection::Shared(
+                                consumed.consume_row(self.layer, r as usize, kv_len),
+                            )
+                        } else {
+                            RowSelection::Own
+                        };
+                        let (output, indices) = self.single_query_attention(
+                            &slice_axis(q_nope, 2, r, r + 1),
+                            &slice_axis(q_pe, 2, r, r + 1),
+                            crate::models::mla_batched::latent_window_prefix(window, kv_len),
+                            row_query.as_ref().map(|(q, w)| (&**q, &**w)),
+                            None,
+                            selection,
+                        );
+                        (output, Selected { indices, kv_len })
+                    })
+                    .collect()
+            });
+        let refs: Vec<&MlxArray> = rows.iter().map(|(row, _)| &**row).collect();
+        let output = mlxcel_core::concatenate_many(&refs, 2);
+        if !self.shares_indexer {
+            handoff.produce_rows(rows.into_iter().map(|(_, selected)| selected).collect());
+        }
+        output
     }
 }
