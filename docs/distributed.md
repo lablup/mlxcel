@@ -62,7 +62,9 @@ replicated so all ranks pick the same experts, and each MoE layer reduces its
 weighted expert sum once. Attention and any dense MLP layer
 (`mlp_only_layers`, `decoder_sparse_step`) shard as in the dense Qwen 3 runtime.
 `--tp-moe-mode` does not change this; whole-expert placement would need
-token all-to-all dispatch, which the runtime does not have. A quantized
+token all-to-all dispatch, which the runtime does not have. The server's
+settings endpoint therefore reports `tensor_parallel.moe_mode` as
+`within_expert` for this runtime whatever the flag asked for. A quantized
 checkpoint can only split its expert `down_proj` scales on whole quantization
 groups, so startup refuses a rank count for which `moe_intermediate_size /
 tp_size` is not a multiple of the group size and names both numbers
