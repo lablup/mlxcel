@@ -12,7 +12,7 @@
 #
 # This test drives the real script inside a throwaway repository with a `cargo`
 # stub, so it needs no toolchain, no GPU and no model. It checks the normal
-# exit, a SIGTERM during a build, and the round-count guard.
+# exit, a SIGTERM during a build, the round-count guard, and missing option values.
 
 set -uo pipefail
 
@@ -102,6 +102,28 @@ worktree_count() {
 ab_dirs() {
   find "$TMPDIR" -maxdepth 1 -name 'mlxcel-ab-*' -type d | wc -l
 }
+
+# Bound the run so a parser regression fails the test instead of hanging CI.
+if python3 - "$ab" "$repo" <<'PY'
+import subprocess
+import sys
+
+script, repo = sys.argv[1:]
+for option in ("--model", "--tokens"):
+    try:
+        result = subprocess.run(
+            ["bash", script, option], cwd=repo, capture_output=True, text=True, timeout=5,
+        )
+    except subprocess.TimeoutExpired:
+        sys.exit(f"{option}: the script did not exit")
+    if result.returncode != 1 or f"{option} requires a value" not in result.stderr:
+        sys.exit(f"{option}: expected a missing-value error, got {result.returncode}: {result.stderr}")
+PY
+then
+  echo "ok   [missing-option-value]"
+else
+  fail missing-option-value "expected a usage error"
+fi
 
 # --- 1. normal exit ---------------------------------------------------------
 rc=$(run_ab "$work/normal.log" --rounds 2)
