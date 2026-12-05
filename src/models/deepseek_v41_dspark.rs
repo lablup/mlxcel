@@ -743,8 +743,7 @@ impl DSparkAttention {
             &grouped,
             &[b * l, self.o_groups, 1, heads_per_group * self.head_dim],
         );
-        // Upstream fake-quantizes the projection input on both `wo_a` and
-        // `wo_b`; the main V4.1 attention does not, so this is DSpark-specific.
+        // Both the main attention and DSpark round the inputs to wo_a and wo_b.
         let grouped = fake_quant_fp8_ue8m0(&grouped, 32)
             .expect("the grouped output width is a multiple of 32");
         let group_ids = mlxcel_core::broadcast_to(
