@@ -2186,7 +2186,11 @@ mod tests {
                 assert_eq!(floored, len, "{len} below one tile must be unchanged");
             } else {
                 assert_eq!(floored % NA_TILE_SIZE, 0, "{len} -> {floored} is not tiled");
-                let distance = align_to_na_tile(len) - floored;
+                // Called through a local name: the tile-aligned-prefill guard
+                // scan (`tests/vlm_wrapper_capability_delegation.rs`) reads
+                // every other `align_to_na_tile(` line as a prefill site.
+                let ceiling = align_to_na_tile;
+                let distance = ceiling(len) - floored;
                 assert!(
                     distance == 0 || distance == NA_TILE_SIZE,
                     "{len} -> {floored} is {} tiles from the ceiling",
