@@ -141,8 +141,11 @@ pub const ACTIVATION_MULT_ENV: &str = "MLXCEL_ACTIVATION_MULT";
 /// not the full context. It is the one prefill chunk policy the CLI and the
 /// server share (`prefill_chunk_len()`: `MLXCEL_PREFILL_CHUNK`, else 2048,
 /// ADR 0007 and #2170); an explicit `--prefill-chunk-size` is not seen here.
+/// Where that policy folds a short trailing piece into the piece before it
+/// (Metal, #3052), the longest piece is just under one and a half chunks, and
+/// that is the bound.
 pub fn activation_prefill_tokens() -> u64 {
-    mlxcel_core::prefill_plan::prefill_chunk_len() as u64
+    mlxcel_core::prefill_plan::PrefillChunk::process_default().max_piece_len() as u64
 }
 
 /// Prompt tokens one prefill forward spans at `ctx_len` under `chunk`
@@ -3218,7 +3221,9 @@ mod tests {
         // Below the chunk, it is smaller (prefill = ctx).
         let at_256 = compute_activation_bytes(&dims, 256, 1, 2.0);
         assert!(at_256 < at_8k);
-        assert_eq!(at_256 * (activation_prefill_tokens() / 256), at_8k);
+        // Linear in the prefill span. Cross-multiplied, because the bound is
+        // not a multiple of 256 where the short tail merges (3071 on Metal).
+        assert_eq!(at_256 * activation_prefill_tokens(), at_8k * 256);
     }
 
     #[test]

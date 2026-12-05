@@ -255,7 +255,7 @@ fn drafted_rowwise<T: DenseSpeculativeTarget + DenseSpeculativeBackbone>(
         &input(prompt),
         &mut caches,
         &taps,
-        mlxcel_core::prefill_plan::DEFAULT_PREFILL_CHUNK,
+        mlxcel_core::prefill_plan::PrefillChunk::process_default(),
     );
     let first = last_argmax(&out.logits);
     let rowwise = RowwiseVerify(target);

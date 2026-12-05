@@ -298,7 +298,7 @@ pub(crate) trait DFlashTargetModel:
         prompt: &MlxArray,
         caches: &mut [Self::Cache],
         capture_layer_ids: &[usize],
-        chunk: usize,
+        chunk: mlxcel_core::prefill_plan::PrefillChunk,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
     ) -> Self::VerifyOut {
         let _ = (chunk, boundary);
@@ -450,7 +450,7 @@ impl DFlashTargetModel for crate::models::Qwen3Model {
         prompt: &MlxArray,
         caches: &mut [mlxcel_core::layers::KVCache],
         capture_layer_ids: &[usize],
-        chunk: usize,
+        chunk: mlxcel_core::prefill_plan::PrefillChunk,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
     ) -> Self::VerifyOut {
         crate::models::dense_speculative::prefill_planned(
@@ -488,7 +488,7 @@ impl DFlashTargetModel for crate::models::Llama3Model {
         prompt: &MlxArray,
         caches: &mut [mlxcel_core::layers::KVCache],
         capture_layer_ids: &[usize],
-        chunk: usize,
+        chunk: mlxcel_core::prefill_plan::PrefillChunk,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
     ) -> Self::VerifyOut {
         crate::models::dense_speculative::prefill_planned(
@@ -608,7 +608,7 @@ impl DFlashTargetModel for crate::models::Raon1MiniModel {
         prompt: &MlxArray,
         caches: &mut [crate::models::raon1_mini::speculative::Raon1MiniSpecCache],
         capture_layer_ids: &[usize],
-        chunk: usize,
+        chunk: mlxcel_core::prefill_plan::PrefillChunk,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
     ) -> Self::VerifyOut {
         self.prefill_speculative_planned(prompt, caches, capture_layer_ids, chunk, boundary)
@@ -650,7 +650,7 @@ impl DFlashTargetModel for crate::vision::Qwen4ExpVLModel {
         prompt: &MlxArray,
         caches: &mut [crate::models::qwen4_exp::dflash::Qwen4ExpDFlashCache],
         capture_layer_ids: &[usize],
-        chunk: usize,
+        chunk: mlxcel_core::prefill_plan::PrefillChunk,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
     ) -> Self::VerifyOut {
         self.text_model
@@ -685,7 +685,7 @@ impl DFlashTargetModel for crate::vision::Inkling2VlModel {
         prompt: &MlxArray,
         caches: &mut [mlxcel_core::inkling_layer::InklingLayerCache],
         capture_layer_ids: &[usize],
-        chunk: usize,
+        chunk: mlxcel_core::prefill_plan::PrefillChunk,
         boundary: mlxcel_core::prefill_plan::PrefillSplits,
     ) -> Self::VerifyOut {
         let suppressed = crate::models::inkling2::speculative::suppression_map(
@@ -988,7 +988,10 @@ pub(crate) fn run_dflash_on_target<T>(
     drafter_slot: &mut WorkerDrafterSlot,
     cancel: &AtomicBool,
     logprobs_config: &mlxcel_core::sampling::LogprobsConfig,
-    prefill_partition: (usize, mlxcel_core::prefill_plan::PrefillSplits),
+    prefill_partition: (
+        mlxcel_core::prefill_plan::PrefillChunk,
+        mlxcel_core::prefill_plan::PrefillSplits,
+    ),
     seq_id: Option<mlxcel_core::cache::SequenceId>,
 ) -> Result<DFlashTargetRun, BurstOutcome>
 where
