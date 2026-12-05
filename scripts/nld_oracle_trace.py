@@ -170,7 +170,7 @@ class Recorder:
                 "confidence": (
                     None
                     if probs is None
-                    else [round(float(v), 6) for v in probs[0].astype(mx.float32).tolist()]
+                    else [float(f"{v:.9g}") for v in probs[0].astype(mx.float32).tolist()]
                 ),
                 "near_ties": near_ties(margins[0].tolist()),
             }

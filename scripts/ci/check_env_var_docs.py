@@ -436,6 +436,13 @@ _ALLOWLIST_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
      "models/nemotron_labs_diffusion/tests.rs writes", (
         "MLXCEL_NLD_DUMP_DIR",
     )),
+    ("test-only: the float32 checkpoint copy and the float32 mlx-vlm "
+     "reference (scripts/nld_oracle_trace.py --dtype f32) of the opt-in "
+     "Nemotron-Labs-Diffusion end-to-end cross-check in "
+     "models/nemotron_labs_diffusion/tests_real_followups.rs", (
+        "MLXCEL_NLD_F32_MODEL",
+        "MLXCEL_NLD_F32_REFERENCE",
+    )),
     ("test-only: checkpoint, image or device input of an opt-in real-model "
      "test in a *_tests.rs or tests.rs module", (
         "MLXCEL_BUDGET_TEST_MODEL",

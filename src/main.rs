@@ -1405,13 +1405,15 @@ pub(crate) struct DiffusionCliOptions {
     pub(crate) diffusion_sampler: String,
 
     /// Confidence threshold for `--diffusion-sampler confidence-threshold`
+    /// and for Nemotron-Labs-Diffusion block diffusion (default 0.9;
+    /// Nemotron-Labs-Diffusion takes the checkpoint's
+    /// `default_diffusion_threshold` first)
     #[arg(
         long = "diffusion-threshold",
         value_name = "FLOAT",
-        default_value_t = 0.9,
         value_parser = parse_unit_interval
     )]
-    pub(crate) diffusion_threshold: f32,
+    pub(crate) diffusion_threshold: Option<f32>,
 
     /// Smallest canvas allocated for the generation tail (diffusion only)
     #[arg(
@@ -1431,16 +1433,107 @@ pub(crate) struct DiffusionCliOptions {
     #[arg(long = "diffusion-full-canvas", default_value_t = false)]
     pub(crate) diffusion_full_canvas: bool,
 
-    /// Decode mode for models trained for both autoregressive and block
-    /// diffusion decoding (Nemotron-Labs-Diffusion; default: the
+    /// Decode mode for models trained for autoregressive, block-diffusion
+    /// and self-speculative decoding (Nemotron-Labs-Diffusion; default: the
     /// checkpoint's `default_generation_mode`, `ar` when absent). Other
-    /// models refuse `diffusion` and ignore `ar`.
+    /// models refuse `diffusion` and `linear_speculative` and ignore `ar`.
     #[arg(
         long = "generation-mode",
         value_name = "MODE",
-        value_parser = ["ar", "diffusion"]
+        value_parser = ["ar", "diffusion", "linear_speculative"]
     )]
     pub(crate) generation_mode: Option<String>,
+
+    #[command(flatten)]
+    pub(crate) nld: NldDiffusionCliOptions,
+}
+
+/// Block-diffusion sampler flags of Nemotron-Labs-Diffusion, shared by
+/// `generate`/`run` and `serve`. They apply with `--generation-mode
+/// diffusion` only and are refused for every other family and mode.
+#[derive(Args, Debug, Clone, Default, PartialEq)]
+pub(crate) struct NldDiffusionCliOptions {
+    /// Reveal rule of Nemotron-Labs-Diffusion block diffusion: native,
+    /// fixed, confidence_threshold_ref, confidence_threshold_bound or
+    /// cumulative_error (default: the checkpoint's
+    /// `default_diffusion_sampler`, `native` when absent)
+    #[arg(
+        long = "diffusion-transfer-sampler",
+        value_name = "NAME",
+        value_parser = parse_nld_sampler
+    )]
+    pub(crate) diffusion_transfer_sampler: Option<String>,
+
+    /// Lower confidence bound of the confidence_threshold_bound sampler
+    /// (default: the checkpoint's `default_diffusion_min_threshold`, else
+    /// 0.45)
+    #[arg(
+        long = "diffusion-min-threshold",
+        value_name = "FLOAT",
+        value_parser = parse_unit_interval
+    )]
+    pub(crate) diffusion_min_threshold: Option<f32>,
+
+    /// Factor of the positional threshold `1 - factor / (rank + 2)` of the
+    /// confidence_threshold_ref and confidence_threshold_bound samplers
+    /// (default: 2.0 for confidence_threshold_bound, else 1.0)
+    #[arg(long = "diffusion-scaling-factor", value_name = "FLOAT")]
+    pub(crate) diffusion_scaling_factor: Option<f32>,
+
+    /// Positions the fixed sampler reveals per denoising step (default 1)
+    #[arg(long = "diffusion-num-to-transfer", value_name = "N")]
+    pub(crate) diffusion_num_to_transfer: Option<usize>,
+
+    /// Cap on the positions one denoising step reveals (the native sampler
+    /// ignores it; default: none)
+    #[arg(long = "diffusion-max-transfer-per-step", value_name = "N")]
+    pub(crate) diffusion_max_transfer_per_step: Option<usize>,
+
+    /// Weight in [0, 1] of the causal hidden states mixed into each
+    /// denoising step (default 0: no extra forward)
+    #[arg(
+        long = "ar-weight",
+        value_name = "FLOAT",
+        value_parser = parse_unit_interval
+    )]
+    pub(crate) ar_weight: Option<f32>,
+}
+
+impl NldDiffusionCliOptions {
+    /// The first of these flags the command line set, as it is spelled.
+    pub(crate) fn first_set(&self) -> Option<&'static str> {
+        [
+            (
+                self.diffusion_transfer_sampler.is_some(),
+                "--diffusion-transfer-sampler",
+            ),
+            (
+                self.diffusion_min_threshold.is_some(),
+                "--diffusion-min-threshold",
+            ),
+            (
+                self.diffusion_scaling_factor.is_some(),
+                "--diffusion-scaling-factor",
+            ),
+            (
+                self.diffusion_num_to_transfer.is_some(),
+                "--diffusion-num-to-transfer",
+            ),
+            (
+                self.diffusion_max_transfer_per_step.is_some(),
+                "--diffusion-max-transfer-per-step",
+            ),
+            (self.ar_weight.is_some(), "--ar-weight"),
+        ]
+        .into_iter()
+        .find_map(|(set, flag)| set.then_some(flag))
+    }
+}
+
+/// Validate `--diffusion-transfer-sampler` at parse time against the
+/// Nemotron-Labs-Diffusion sampler names and aliases.
+fn parse_nld_sampler(s: &str) -> Result<String, String> {
+    mlxcel::models::nemotron_labs_diffusion::NldSampler::parse(s).map(|_| s.to_string())
 }
 
 // Manual `Default` kept in lock-step with the `#[arg(default_value*)]`
@@ -1450,11 +1543,12 @@ impl Default for DiffusionCliOptions {
         Self {
             max_denoising_steps: None,
             diffusion_sampler: "entropy-bound".to_string(),
-            diffusion_threshold: 0.9,
+            diffusion_threshold: None,
             diffusion_min_canvas_length: 64,
             diffusion_max_canvas_length: None,
             diffusion_full_canvas: false,
             generation_mode: None,
+            nld: NldDiffusionCliOptions::default(),
         }
     }
 }
@@ -3576,14 +3670,30 @@ pub(crate) struct DiffusionServeOptions {
     pub(crate) diffusion_sampler: String,
 
     /// Confidence threshold for `--diffusion-sampler confidence-threshold`
-    /// (diffusion models only)
+    /// and for Nemotron-Labs-Diffusion block diffusion (diffusion models
+    /// only; default 0.9, and Nemotron-Labs-Diffusion takes the checkpoint's
+    /// `default_diffusion_threshold` first)
     #[arg(
         long = "diffusion-threshold",
         value_name = "FLOAT",
-        default_value_t = 0.9,
         value_parser = parse_unit_interval
     )]
-    pub(crate) diffusion_threshold: f32,
+    pub(crate) diffusion_threshold: Option<f32>,
+
+    /// Decode mode the server runs a Nemotron-Labs-Diffusion checkpoint in
+    /// for every request (default: the checkpoint's
+    /// `default_generation_mode`, `ar` when absent). `ar` keeps the batched
+    /// scheduler; `diffusion` and `linear_speculative` serve one request at
+    /// a time. Other models refuse them.
+    #[arg(
+        long = "generation-mode",
+        value_name = "MODE",
+        value_parser = ["ar", "diffusion", "linear_speculative"]
+    )]
+    pub(crate) generation_mode: Option<String>,
+
+    #[command(flatten)]
+    pub(crate) nld: NldDiffusionCliOptions,
 }
 
 // Manual `Default` kept in lock-step with the `#[arg(default_value*)]`
@@ -3594,7 +3704,9 @@ impl Default for DiffusionServeOptions {
             max_denoising_steps: None,
             diffusing_interval: std::num::NonZeroUsize::MIN,
             diffusion_sampler: "entropy-bound".to_string(),
-            diffusion_threshold: 0.9,
+            diffusion_threshold: None,
+            generation_mode: None,
+            nld: NldDiffusionCliOptions::default(),
         }
     }
 }

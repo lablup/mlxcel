@@ -702,8 +702,13 @@ pub struct ServerStartupConfig {
     pub diffusing_interval: usize,
     /// `--diffusion-sampler` (issue #217 phase 3).
     pub diffusion_sampler: String,
-    /// `--diffusion-threshold` (issue #217 phase 3).
-    pub diffusion_threshold: f32,
+    /// `--diffusion-threshold` (issue #217 phase 3), `None` when not given.
+    pub diffusion_threshold: Option<f32>,
+    /// `--generation-mode` (#3792): the decode mode of a
+    /// Nemotron-Labs-Diffusion checkpoint, `None` for the checkpoint default.
+    pub nld_generation_mode: Option<String>,
+    /// The block-diffusion sampler flags of Nemotron-Labs-Diffusion (#3792).
+    pub nld_diffusion: crate::server::nld_serve::NldServeOptions,
 
     /// Resolved llama-server b10621 RoPE override (`--rope-scaling`,
     /// `--rope-scale`, `--rope-freq-base`, `--rope-freq-scale`), or `None` when
@@ -941,7 +946,9 @@ impl Default for ServerStartupConfig {
             max_denoising_steps: None,
             diffusing_interval: 1,
             diffusion_sampler: "entropy-bound".to_string(),
-            diffusion_threshold: 0.9,
+            diffusion_threshold: None,
+            nld_generation_mode: None,
+            nld_diffusion: crate::server::nld_serve::NldServeOptions::default(),
             rope_override: None,
         }
     }
@@ -1546,6 +1553,22 @@ fn muse_glimmer_distributed_requested(startup: &ServerStartupConfig) -> bool {
         || !startup.prefill_peers.is_empty()
         || !startup.decode_peers.is_empty()
         || startup.serving_bind.is_some()
+}
+
+/// Refuse `--generation-mode` and the Nemotron-Labs-Diffusion sampler flags
+/// before loading when the server cannot honor them (#3792): a non-`ar` mode
+/// on another model family, with tensor or pipeline parallelism, with a
+/// draft model or on a non-hybrid serving role, and a sampler flag outside
+/// `diffusion` mode.
+pub(super) fn validate_nld_generation_mode_startup(startup: &ServerStartupConfig) -> Result<()> {
+    crate::server::nld_serve::validate_startup(&crate::server::nld_serve::NldServeStartup {
+        model_path: &startup.model_path,
+        generation_mode: startup.nld_generation_mode.as_deref(),
+        options: &startup.nld_diffusion,
+        parallel: startup.tp_size > 1 || startup.pp_layers.is_some(),
+        draft_model: startup.draft_model_path.is_some(),
+        serving_mode: resolve_serving_mode(startup),
+    })
 }
 
 // Used by: server startup, WebUI next-load profile admission.
@@ -2175,6 +2198,8 @@ pub(super) fn build_server_config(
         diffusing_interval: startup.diffusing_interval,
         diffusion_sampler: startup.diffusion_sampler.clone(),
         diffusion_threshold: startup.diffusion_threshold,
+        nld_generation_mode: startup.nld_generation_mode.clone(),
+        nld_diffusion: startup.nld_diffusion.clone(),
         // Global loop-detection override (issue #432) from `MLXCEL_LOOP_DETECTION`.
         // `None` means the per-family auto-enable policy applies.
         loop_detection: resolve_loop_detection_env(),
@@ -3986,6 +4011,7 @@ pub async fn start_server(mut startup: ServerStartupConfig) -> Result<()> {
     if !image_only {
         crate::loading::maybe_disable_cuda_graphs_for_model_for_path(&startup.model_path);
         validate_muse_glimmer_unsupported_startup(&startup)?;
+        validate_nld_generation_mode_startup(&startup)?;
     }
 
     super::media::configure_image_input_limits(super::media::ImageInputLimits {

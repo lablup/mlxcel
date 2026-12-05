@@ -226,8 +226,16 @@ pub(crate) struct WorkerSchedulerConfig {
     /// the worker thread. Ignored by non-diffusion models.
     pub diffusion_sampler: String,
     /// serve-level `--diffusion-threshold` for the confidence-threshold
-    /// sampler (diffusion models only). Ignored by non-diffusion models.
-    pub diffusion_threshold: f32,
+    /// sampler (diffusion models only), `None` when the flag was not given.
+    /// DiffusionGemma then uses 0.9; Nemotron-Labs-Diffusion its checkpoint's
+    /// `default_diffusion_threshold`. Ignored by non-diffusion models.
+    pub diffusion_threshold: Option<f32>,
+    /// serve-level `--generation-mode` (Nemotron-Labs-Diffusion only). `None`
+    /// takes the checkpoint's `default_generation_mode`; `ar` keeps the
+    /// batched scheduler, the other modes serve on the single-stream loop.
+    pub nld_generation_mode: Option<String>,
+    /// serve-level block-diffusion sampler flags of Nemotron-Labs-Diffusion.
+    pub nld_diffusion: crate::server::nld_serve::NldServeOptions,
 }
 
 pub(crate) fn resolve_worker_effective_max_kv_size(
@@ -512,12 +520,13 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                             tracing::warn!("{err}; defaulting to entropy-bound");
                             crate::models::diffusion_gemma::DiffusionSamplerKind::EntropyBound
                         });
-                        let defaults = crate::server::diffusion_worker::DiffusionServeDefaults {
-                            sampler,
-                            confidence_threshold: sched_config.diffusion_threshold,
-                            max_denoising_steps: sched_config.max_denoising_steps,
-                            diffusing_interval: sched_config.diffusing_interval,
-                        };
+                        let defaults =
+                            crate::server::diffusion_worker::DiffusionServeDefaults::from_flags(
+                                sampler,
+                                sched_config.diffusion_threshold,
+                                sched_config.max_denoising_steps,
+                                sched_config.diffusing_interval,
+                            );
                         crate::server::diffusion_worker::run_diffusion_worker_loop(
                             &diffusion,
                             &tokenizer,
@@ -539,6 +548,44 @@ pub(crate) fn spawn_model_worker_with_batch_config(
                             &tokenizer,
                             request_rx,
                             sched_config.max_denoising_steps,
+                            &config_eos,
+                        );
+                        return;
+                    }
+                    // Nemotron-Labs-Diffusion (#3792): `ar`, the published
+                    // checkpoints' default, falls through to the batched
+                    // scheduler below. Block diffusion and self-speculative
+                    // decoding are model-owned loops, served one request at
+                    // a time. The mode is fixed here for the whole server.
+                    LoadedModel::NemotronLabsDiffusion(nld)
+                        if nld_serve_mode(&nld, sched_config.nld_generation_mode.as_deref())
+                            != crate::models::nemotron_labs_diffusion::NldGenerationMode::Ar =>
+                    {
+                        single_stream_queue_admission.store(true, Ordering::Release);
+                        let mode =
+                            nld_serve_mode(&nld, sched_config.nld_generation_mode.as_deref());
+                        let settings =
+                            crate::server::diffusion_worker::NldServeSettings::from_options(
+                                &sched_config.nld_diffusion,
+                            )
+                            .unwrap_or_else(|err| {
+                                tracing::warn!("{err}; using the checkpoint's diffusion sampler");
+                                crate::server::diffusion_worker::NldServeSettings::default()
+                            });
+                        let defaults =
+                            crate::server::diffusion_worker::DiffusionServeDefaults::from_flags(
+                                crate::models::diffusion_gemma::DiffusionSamplerKind::EntropyBound,
+                                sched_config.diffusion_threshold,
+                                sched_config.max_denoising_steps,
+                                sched_config.diffusing_interval,
+                            );
+                        crate::server::diffusion_worker::run_nld_worker_loop(
+                            &nld,
+                            &tokenizer,
+                            request_rx,
+                            mode,
+                            defaults,
+                            settings,
                             &config_eos,
                         );
                         return;
@@ -1654,6 +1701,26 @@ pub(crate) fn spawn_legacy_model_worker(
                         &tokenizer,
                         request_rx,
                         None,
+                        &config_eos,
+                    );
+                    return;
+                }
+                // Nemotron-Labs-Diffusion (#3792): a checkpoint whose
+                // `default_generation_mode` is not `ar` is served on the
+                // single-stream loop with the engine defaults; the legacy
+                // worker has no serve-level mode or sampler flags.
+                LoadedModel::NemotronLabsDiffusion(nld)
+                    if nld_serve_mode(&nld, None)
+                        != crate::models::nemotron_labs_diffusion::NldGenerationMode::Ar =>
+                {
+                    single_stream_queue_admission.store(true, Ordering::Release);
+                    crate::server::diffusion_worker::run_nld_worker_loop(
+                        &nld,
+                        &tokenizer,
+                        request_rx,
+                        nld_serve_mode(&nld, None),
+                        crate::server::diffusion_worker::DiffusionServeDefaults::default(),
+                        crate::server::diffusion_worker::NldServeSettings::default(),
                         &config_eos,
                     );
                     return;
@@ -5166,3 +5233,18 @@ impl StreamingDecodeState {
 #[cfg(test)]
 #[path = "model_worker_tests.rs"]
 mod tests;
+
+/// The mode a server decodes a loaded Nemotron-Labs-Diffusion model in: the
+/// `--generation-mode` flag, else the checkpoint's `default_generation_mode`.
+/// Startup validated the flag, so an unparsable one cannot reach here; it
+/// falls back to the checkpoint default.
+fn nld_serve_mode(
+    model: &crate::models::NemotronLabsDiffusionModel,
+    generation_mode: Option<&str>,
+) -> crate::models::nemotron_labs_diffusion::NldGenerationMode {
+    generation_mode
+        .and_then(|mode| {
+            crate::models::nemotron_labs_diffusion::NldGenerationMode::parse(mode).ok()
+        })
+        .unwrap_or_else(|| model.default_generation_mode())
+}

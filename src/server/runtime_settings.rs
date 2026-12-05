@@ -354,7 +354,11 @@ pub fn mutable_values(live: &LiveSettings) -> Map<String, Value> {
     );
     out.insert(
         "diffusion_threshold".to_string(),
-        json!(live.diffusion_threshold),
+        // Unset reads as the DiffusionGemma default the flag used to carry.
+        json!(
+            live.diffusion_threshold
+                .unwrap_or(crate::server::diffusion_worker::DEFAULT_CONFIDENCE_THRESHOLD)
+        ),
     );
     out
 }
@@ -1090,7 +1094,7 @@ fn apply_one(
             if !(0.0..=1.0).contains(&parsed) {
                 return Err("diffusion_threshold must be in [0, 1]".to_string());
             }
-            next.diffusion_threshold = parsed;
+            next.diffusion_threshold = Some(parsed);
         }
         _ => return Err(format!("unknown setting: {name}")),
     }
