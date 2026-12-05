@@ -5675,7 +5675,8 @@ fn bf16_vector_matmul_matches_f32_reference_across_gemv_layouts() {
 }
 
 /// Two to eight activation rows against a 16-bit weight take the tensor-core
-/// skinny GEMM on CUDA (`gemv_mma_rows`). Its fragments read k in a permuted
+/// skinny GEMMs on CUDA (`gemm_rows_cp` when K is a multiple of 256 and N of
+/// 32, `gemv_mma_rows` otherwise: N = 400 and K = 4128 below). Its fragments read k in a permuted
 /// order shared by both operands, so a wrong lane mapping shows up as a
 /// product far from the f32 reference. A row's result does not depend on the
 /// other rows in the batch (each is its own mma column), which the last check

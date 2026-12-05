@@ -1,6 +1,7 @@
 // Copyright © 2025 Apple Inc.
 // Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/rope.cu
-// Modified by mlxcel: a broadcast input (a zero stride on an axis longer than
+// Modified by mlxcel: the general kernel rotates one head per thread at a
+// single position (it rotated four in turn). A broadcast input (a zero stride on an axis longer than
 // one, as `tile` and `broadcast_to` produce) is copied into a dense output and
 // rotated there. Upstream rotates a donatable input in place and otherwise
 // gives the output the input's strides and data size, so every index along
@@ -173,7 +174,7 @@ __device__ void rope_impl(
   }
 }
 
-template <typename T, bool traditional, bool forward>
+template <typename T, bool traditional, bool forward, int NH = 4>
 __global__ void rope(
     const T* in,
     T* out,
@@ -195,7 +196,7 @@ __global__ void rope(
 
   float d = static_cast<float>(pos.x) / static_cast<float>(dims.x);
   float inv_freq = exp2(-d * base);
-  rope_impl<T, traditional, forward>(
+  rope_impl<T, traditional, forward, NH>(
       in,
       out,
       offset,
@@ -409,8 +410,14 @@ void RoPE::eval_gpu(
               dims,
               inputs[2].strides(0));
         } else {
-          auto kernel = cu::rope<DataType, traditional.value, forward.value>;
-          int n_per_thread = 4;
+          // [mlxcel] One head per thread for a single position (batched
+          // decode): with four, eight rows of 32 heads ran 8192 threads, each
+          // rotating four heads in turn (Report Step 51).
+          const bool one_head = T == 1;
+          auto kernel = one_head
+              ? cu::rope<DataType, traditional.value, forward.value, 1>
+              : cu::rope<DataType, traditional.value, forward.value, 4>;
+          int n_per_thread = one_head ? 1 : 4;
           uint32_t dimz = B * ((N + n_per_thread - 1) / n_per_thread);
           uint3 dims = make_uint3(dims_ / 2, T, dimz);
           auto [grid, block] = get_grid_and_block(dims.x, dims.y, dims.z);

@@ -995,6 +995,34 @@ The overlapped variant (register double buffering) is slower at every shape trie
 
 Numerics. Teacher-forced trace of `docs/architecture.md`, 512 positions, every position a batched decode step (`MLXCEL_TRACE_BATCH_ROWS`), against the one-row trace. With the W16 MLP, which isolates the projections: cuBLAS at eight rows disagrees on 7.6% of positions (logit delta on the reference's choice p99 2.75, max 14.6), `gemv_mma_rows` on 5.3% (p99 1.16, max 3.25). With the default W4A4 MLP every arm is noisier, because the FP4 activation quantization amplifies small differences: cuBLAS 29.9%, `gemv_mma_rows` 31.3%, and the two eight-row arms disagree with each other on 26.8%. `skinny_matmul_rows_match_f32_reference` checks 2, 3, 5, 8 and 9 rows at four shapes against an f32 product and checks that a row does not depend on the rest of the batch; with the lane mapping broken (a1 and a2 swapped) it fails (62.25 against 86.90).
 
+## Step 51: the eight-row GEMM fed from a cp.async ring, and RoPE one head per thread
+
+An nsys profile of SGLang at eight requests (same greedy client) shows its eight-row bf16 projections in FlashInfer's warp split-K GEMM (`dense_bf16_gemm_warp_splitk`): q, k and v as one N = 16384 GEMM in 27.0 us (about 6.5 TB/s) and o_proj in 16.7 us, with loader warps streaming weight tiles through a deep cp.async ring in shared memory. Its other per-layer kernels: gate/up 22.2 us, down 15.5 us, decode attention 9.6 us (trtllm-gen FMHA, sliding) and 11.1 us (global), and about 24 us of norms, RoPE, quantization and the KV write.
+
+`gemm_rows_cp` follows that design without warp specialization: a CTA of four warps owns 32 output columns, copies each K tile of 256 (16 KB of weight plus the activation rows) into one of five shared-memory stages with `cp.async` (weights with an L2 evict_first hint) and computes on older stages, so four tiles are in flight per CTA without holding registers; each warp takes a quarter of a tile's k with the same mma fragments as `gemv_mma_rows`, and the four partial tiles are added in shared memory. It takes K a multiple of 256 and N of 32; other shapes keep `gemv_mma_rows`.
+
+| c=8 server step (nsys, greedy) | period |
+|---|---|
+| `gemv_mma_rows` (Step 50) | 8.78 ms |
+| `gemm_rows_cp`, 4 stages | 8.56 ms |
+| `gemm_rows_cp`, 5 stages (default) | 8.47 ms |
+| `gemm_rows_cp`, 8 stages (one CTA per SM) | 9.18 ms |
+| 5 stages, q/k/v as one projection (`MLXCEL_GEMMA4_ENABLE_FUSED_QKV`) | 8.82 ms |
+| 5 stages, RoPE one head per thread (default) | 8.39 ms |
+
+Per sliding layer, q, k and v (separate graph nodes that run concurrently) now take 28.1 us of wall time from the first launch to the last end, and o_proj 16.4 us: the projections match SGLang's. One fused q/k/v projection (176 MB in 28.5 us) lowers the summed kernel time (11.38 to 9.76 ms a step) but serializes the three branches and adds `copy_g_nd` for the slices (0.28 ms), so the step is slower; not pursued. At one row fused QKV was also slower (133.4 against 134.0 tok/s, two runs each).
+
+MLX's array-offset RoPE kernel had each thread rotate four heads in turn, so eight rows of 32 heads ran 8192 threads; with one head per thread at a single position the kernel went from 4.8 to 3.7 us.
+
+| `serving_compare` 512x128, model sampler | TPOT c=1 | TTFT c=1 | output tok/s c=8 | TPOT c=8 |
+|---|---|---|---|---|
+| Step 50 | 7.59 to 7.60 ms | 55.2 to 58.1 ms | 583.5 to 610.7 | 11.02 to 11.25 ms |
+| Step 51 (two runs) | 7.57, 7.58 ms | 56.5, 57.4 ms | 618.7, 619.7 | 10.74, 10.71 ms |
+
+Numerics: W16 MLP trace at eight batched rows against one row, 5.3% top-1 disagreement (p99 logit delta 1.50, max 4.88), as for `gemv_mma_rows` and below cuBLAS's 7.6%. `skinny_matmul_rows_match_f32_reference` now covers both kernels (N = 400 and K = 4128 take `gemv_mma_rows`); mlxcel-core rope and GEMM tests (61) and the root rope tests (381) pass.
+
+What is left at eight rows, per sliding layer against SGLang: decode attention about 22 against 9.6 us, q/k norm and RoPE about 10 against 3.7 us on the critical path, and the two sandwich-norm kernels 5.6 to 5.8 against about 2.5 us each (one CTA per row, eight CTAs).
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:

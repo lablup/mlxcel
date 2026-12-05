@@ -473,3 +473,9 @@ s50-02,2026-12-05,50-gemv-mma-rows,server,config sweep W x U,test-fast,on,c=8 gr
 s50-03,2026-12-05,50-gemv-mma-rows,server,register double buffering (rejected),test-fast,on,c=8 greedy nsys,step period,11.21,ms,4x4 11.19; 4x8 12.07
 s50-04,2026-12-05,50-gemv-mma-rows,server,model sampler c=1 / c=8,test-fast,on,512x128 T1.0 k64 p0.95 minp0,output tok/s c=8,601.5,tok/s,583.5 / 610.7 repeats; cuBLAS 566.9 / 562.6; TPOT c=8 11.1 vs 11.98
 s50-05,2026-12-05,50-gemv-mma-rows,trace,W16 MLP batch rows 8 vs 1,test-fast,on,architecture.md 512 positions,top-1 disagreement,5.27,%,cuBLAS 7.62; W4A4 31.25 vs cuBLAS 29.88
+s51-01,2026-12-06,51-gemm-rows-cp,server,cp.async ring stages 4/5/8,test-fast,on,c=8 greedy nsys,step period,8.47,ms,4 stages 8.56; 8 stages 9.18; gemv_mma_rows 8.78
+s51-02,2026-12-06,51-gemm-rows-cp,server,fused QKV projection (not pursued),test-fast,on,c=8 greedy nsys,step period,8.82,ms,kernel sum 9.76 vs 11.38; c=1 bench 133.4 vs 134.0 tok/s
+s51-03,2026-12-06,51-gemm-rows-cp,server,RoPE one head per thread,test-fast,on,c=8 greedy nsys,step period,8.39,ms,rope 4.8 -> 3.7 us
+s51-04,2026-12-06,51-gemm-rows-cp,server,model sampler c=1 / c=8,test-fast,on,512x128 T1.0 k64 p0.95 minp0,output tok/s c=8,619.7,tok/s,618.7 repeat; TPOT c=8 10.71 / 10.74; TPOT c=1 7.57 / 7.58
+s51-05,2026-12-06,51-gemm-rows-cp,trace,W16 MLP batch rows 8 vs 1,test-fast,on,architecture.md 512 positions,top-1 disagreement,5.27,%,p99 1.50 max 4.88
+s51-06,2026-12-06,51-gemm-rows-cp,sglang,SGLang c=8 kernels per sliding layer,n/a,on,c=8 greedy nsys,qkv GEMM,27.0,us,o 16.7; gate/up 22.2; down 15.5; attention 9.6 (global 11.1)

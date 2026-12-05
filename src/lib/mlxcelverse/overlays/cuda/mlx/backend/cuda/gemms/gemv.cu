@@ -2,7 +2,7 @@
 // Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/gemms/gemv.cu
 // Patched by mlxcel: a direct one-row-per-CTA kernel for 16-bit vectors
 // against wide weights (gemv_direct), after FlashInfer's DirectDenseGemmKernel.
-// Also a tensor-core skinny GEMM for 2 to 8 rows (gemv_mma_rows).
+// Also tensor-core skinny GEMMs for 2 to 8 rows (gemm_rows_cp, gemv_mma_rows).
 
 #include "mlx/backend/cuda/gemms/gemv.h"
 #include "mlx/backend/cuda/kernel_utils.cuh"
@@ -607,6 +607,159 @@ __global__ __launch_bounds__(WARPS * WARP_SIZE) void gemv_mma_rows(
   }
 }
 
+// [mlxcel] The same mma tiling fed from a multistage cp.async ring in
+// shared memory, after FlashInfer's warp split-K bf16 GEMM
+// (https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/gemm/kernels/dense_bf16_gemm_warp_splitk.py),
+// which SGLang runs for Gemma 4 31B's eight-row projections. A CTA of four
+// warps owns 32 output columns; every K tile of 256 (32 weight rows and up
+// to eight activation rows) is copied into stage `kt % S` while the warps
+// compute on older stages, so up to S - 1 tiles (16 KB of weight each) are in
+// flight per CTA without holding registers. Each warp takes a quarter of a
+// tile's k; the four partial tiles are added in shared memory at the end.
+// Shared-memory rows are 32 16-byte units, XOR-swizzled by (row % 8) * 4 so
+// the eight lanes of a quarter warp (two rows, four units each) hit distinct
+// banks. Weight copies carry an L2 evict_first hint.
+__device__ __forceinline__ uint32_t smem_u32(const void* p) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+
+__device__ __forceinline__ void cp_async_16_ef(void* dst, const void* src, uint64_t pol) {
+  asm volatile(
+      "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;" ::"r"(
+          smem_u32(dst)),
+      "l"(src),
+      "l"(pol));
+}
+
+__device__ __forceinline__ void cp_async_16_zfill(void* dst, const void* src, bool valid) {
+  asm volatile(
+      "cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem_u32(dst)),
+      "l"(src),
+      "r"(valid ? 16 : 0));
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+  asm volatile("cp.async.commit_group;");
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;" ::"n"(N));
+}
+
+constexpr int kCpCols = 32;
+constexpr int kCpKt = 256;
+constexpr int kCpUnits = kCpKt / 8;
+constexpr int kCpThreads = 128;
+
+__device__ __forceinline__ int cp_swz(int unit, int row) {
+  return unit ^ ((row & 7) << 2);
+}
+
+template <typename T, int S>
+__global__ __launch_bounds__(kCpThreads) void gemm_rows_cp(
+    const T* __restrict__ mat,
+    const T* __restrict__ x,
+    T* __restrict__ out,
+    int N,
+    int K,
+    int M) {
+  extern __shared__ uint4 smem[];
+  uint4* sa = smem;
+  uint4* sb = smem + S * kCpCols * kCpUnits;
+  __shared__ float red[4][kCpCols][8];
+  const int tid = threadIdx.x;
+  const int lane = tid % WARP_SIZE;
+  const int warp = tid / WARP_SIZE;
+  const int g = lane / 4;
+  const int q = lane % 4;
+  const int col0 = blockIdx.x * kCpCols;
+  const int ktiles = K / kCpKt;
+  uint64_t pol;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+  auto issue = [&](int kt, int stage) {
+    uint4* a = sa + stage * kCpCols * kCpUnits;
+    uint4* b = sb + stage * 8 * kCpUnits;
+#pragma unroll
+    for (int i = tid; i < kCpCols * kCpUnits; i += kCpThreads) {
+      const int row = i / kCpUnits;
+      const int u = i % kCpUnits;
+      cp_async_16_ef(
+          a + row * kCpUnits + cp_swz(u, row),
+          mat + size_t(col0 + row) * K + kt * kCpKt + u * 8,
+          pol);
+    }
+#pragma unroll
+    for (int i = tid; i < 8 * kCpUnits; i += kCpThreads) {
+      const int row = i / kCpUnits;
+      const int u = i % kCpUnits;
+      const bool valid = row < M;
+      cp_async_16_zfill(
+          b + row * kCpUnits + cp_swz(u, row),
+          x + size_t(valid ? row : 0) * K + kt * kCpKt + u * 8,
+          valid);
+    }
+  };
+#pragma unroll
+  for (int s = 0; s < S - 1; ++s) {
+    if (s < ktiles) {
+      issue(s, s);
+    }
+    cp_async_commit();
+  }
+  float c[2][4] = {};
+  for (int kt = 0; kt < ktiles; ++kt) {
+    cp_async_wait<S - 2>();
+    __syncthreads();
+    const int nk = kt + S - 1;
+    if (nk < ktiles) {
+      issue(nk, nk % S);
+    }
+    cp_async_commit();
+    const int stage = kt % S;
+    const uint4* a = sa + stage * kCpCols * kCpUnits;
+    const uint4* b = sb + stage * 8 * kCpUnits;
+#pragma unroll
+    for (int j = 0; j < kCpUnits / 16; ++j) {
+      // Chunk of 32 k: units 4 * chunk .. 4 * chunk + 3; warp w takes chunks
+      // 2w and 2w + 1 of the tile's eight.
+      const int u = (warp * (kCpUnits / 16) + j) * 4 + q;
+      const uint4 v = b[g * kCpUnits + cp_swz(u, g)];
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt) {
+        const int r0 = mt * 16 + g;
+        const int r1 = r0 + 8;
+        const uint4 w0 = a[r0 * kCpUnits + cp_swz(u, r0)];
+        const uint4 w1 = a[r1 * kCpUnits + cp_swz(u, r1)];
+        mma_16816<T>(c[mt], w0.x, w1.x, w0.y, w1.y, v.x, v.y);
+        mma_16816<T>(c[mt], w0.z, w1.z, w0.w, w1.w, v.z, v.w);
+      }
+    }
+  }
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt) {
+    red[warp][mt * 16 + g][2 * q] = c[mt][0];
+    red[warp][mt * 16 + g][2 * q + 1] = c[mt][1];
+    red[warp][mt * 16 + g + 8][2 * q] = c[mt][2];
+    red[warp][mt * 16 + g + 8][2 * q + 1] = c[mt][3];
+  }
+  __syncthreads();
+  for (int i = tid; i < kCpCols * 8; i += kCpThreads) {
+    const int row = i / kCpCols;
+    const int col = i % kCpCols;
+    if (row < M) {
+      const float s = red[0][col][row] + red[1][col][row] +
+          red[2][col][row] + red[3][col][row];
+      out[size_t(row) * N + col0 + col] = static_cast<T>(s);
+    }
+  }
+}
+
+template <int S>
+constexpr uint32_t cp_smem_bytes() {
+  return S * (kCpCols + 8) * kCpUnits * 16;
+}
+
 inline bool mma_rows_enabled() {
   static const bool on = [] {
     const char* e = std::getenv("MLXCEL_GEMV_MMA");
@@ -664,7 +817,35 @@ bool mlxcel_gemv_mma_rows(
       encoder.set_input_array(a);
       encoder.set_input_array(b);
       encoder.set_output_array(out);
-      // Eight warps, four chunks in flight per warp: c=8 server step 8.78 ms
+      // K a multiple of 256 and N of 32: the cp.async ring, five stages
+      // (c=8 server step 8.47 ms against 8.56 with four, 9.18 with eight and
+      // 8.78 for gemv_mma_rows; Report Step 51).
+      if (K % mlxcel_gemv::kCpKt == 0 && N % mlxcel_gemv::kCpCols == 0) {
+        constexpr int S = 5;
+        constexpr uint32_t smem = mlxcel_gemv::cp_smem_bytes<S>();
+        auto kernel = mlxcel_gemv::gemm_rows_cp<DataType, S>;
+        static const bool attr = [&] {
+          cudaFuncSetAttribute(
+              kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+          return true;
+        }();
+        (void)attr;
+        encoder.add_kernel_node_ex(
+            kernel,
+            dim3(N / mlxcel_gemv::kCpCols),
+            dim3(mlxcel_gemv::kCpThreads),
+            {},
+            smem,
+            mat,
+            vec,
+            gpu_ptr<DataType>(out),
+            N,
+            K,
+            M);
+        done = true;
+        return;
+      }
+      // Other shapes: eight warps, four chunks in flight per warp: c=8 server step 8.78 ms
       // against 9.01 (8 warps, 8 chunks), 9.18 (4, 4), 9.20 (16, 2) and
       // 8.77 (4, 8); 11.2 ms when the next group's loads were issued before
       // the current group's mmas (Report Step 50).
