@@ -2,6 +2,7 @@
 // Modified from upstream MLX 5a48f9cc2631804ea985c4289e34f0b1e4f66c60 mlx/backend/cuda/gemms/gemv.cu
 // Patched by mlxcel: a direct one-row-per-CTA kernel for 16-bit vectors
 // against wide weights (gemv_direct), after FlashInfer's DirectDenseGemmKernel.
+// Also a tensor-core skinny GEMM for 2 to 8 rows (gemv_mma_rows).
 
 #include "mlx/backend/cuda/gemms/gemv.h"
 #include "mlx/backend/cuda/kernel_utils.cuh"
@@ -507,10 +508,182 @@ inline bool enabled() {
   return on;
 }
 
+// [mlxcel] 2 to 8 activation rows against a 16-bit weight stored [N, K], on
+// the tensor cores (`mma.sync` m16n8k16, fp32 accumulators). The activation
+// rows are the mma's n = 8 columns and a warp's 16 weight rows its m, so an
+// eight-row step pads nothing. A lane reads 16 contiguous bytes of each of
+// its two weight rows and of its activation row per 32-wide k chunk and
+// feeds them to two mmas as they are: the fragments' k order is a
+// permutation of memory order, the same one for both operands, which leaves
+// the dot products unchanged and needs no shared memory or repacked weight.
+// A CTA owns 16 output columns, its warps split K and add their partial
+// tiles in shared memory. Rows past M read zeros and are not written.
+template <typename T>
+__device__ __forceinline__ void mma_16816(
+    float (&c)[4],
+    uint32_t a0,
+    uint32_t a1,
+    uint32_t a2,
+    uint32_t a3,
+    uint32_t b0,
+    uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+  } else {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+  }
+#endif
+}
+
+template <typename T, int WARPS, int U>
+__global__ __launch_bounds__(WARPS * WARP_SIZE) void gemv_mma_rows(
+    const T* __restrict__ mat,
+    const T* __restrict__ x,
+    T* __restrict__ out,
+    int N,
+    int K,
+    int M) {
+  const int lane = threadIdx.x % WARP_SIZE;
+  const int warp = threadIdx.x / WARP_SIZE;
+  const int g = lane / 4;
+  const int q = lane % 4;
+  const int col0 = blockIdx.x * 16;
+  const T* w0 = mat + size_t(col0 + g) * K + q * 8;
+  const T* w1 = w0 + size_t(8) * K;
+  const bool has_row = g < M;
+  const T* xr = x + size_t(has_row ? g : 0) * K + q * 8;
+  const int chunks = K / 32;
+  float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (int base = warp; base < chunks; base += WARPS * U) {
+    uint4 a[U];
+    uint4 b[U];
+    uint4 v[U];
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      const int ch = base + u * WARPS;
+      if (ch < chunks) {
+        a[u] = load_stream(w0 + ch * 32);
+        b[u] = load_stream(w1 + ch * 32);
+        v[u] = has_row ? __ldg(reinterpret_cast<const uint4*>(xr + ch * 32))
+                       : make_uint4(0, 0, 0, 0);
+      } else {
+        a[u] = make_uint4(0, 0, 0, 0);
+        b[u] = a[u];
+        v[u] = a[u];
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      mma_16816<T>(c, a[u].x, b[u].x, a[u].y, b[u].y, v[u].x, v[u].y);
+      mma_16816<T>(c, a[u].z, b[u].z, a[u].w, b[u].w, v[u].z, v[u].w);
+    }
+  }
+  __shared__ float red[WARPS][16][8];
+  red[warp][g][2 * q] = c[0];
+  red[warp][g][2 * q + 1] = c[1];
+  red[warp][g + 8][2 * q] = c[2];
+  red[warp][g + 8][2 * q + 1] = c[3];
+  __syncthreads();
+  for (int i = threadIdx.x; i < 16 * 8; i += WARPS * WARP_SIZE) {
+    const int row = i / 16;
+    const int col = i % 16;
+    if (row < M) {
+      float s = 0.0f;
+#pragma unroll
+      for (int w = 0; w < WARPS; ++w) {
+        s += red[w][col][row];
+      }
+      out[size_t(row) * N + col0 + col] = static_cast<T>(s);
+    }
+  }
+}
+
+inline bool mma_rows_enabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("MLXCEL_GEMV_MMA");
+    return !(e && e[0] == '0' && e[1] == '\0');
+  }();
+  return on;
+}
+
 } // namespace mlxcel_gemv
 
 bool can_use_gemv(int M, int N, int K, bool a_transposed, bool b_transposed) {
   return (M == 1 && b_transposed) || (N == 1 && !a_transposed);
+}
+
+// [mlxcel] `gemv_mma_rows` for 2 to 8 rows of `a` ([M, K], row-major) against
+// `b` stored as [N, K] (`b_transposed`). Returns false, encoding nothing,
+// when the call does not fit; the caller then takes cuBLAS.
+// `MLXCEL_GEMV_MMA=0` turns it off.
+bool mlxcel_gemv_mma_rows(
+    const array& a,
+    const array& b,
+    array& out,
+    int M,
+    int N,
+    int K,
+    bool a_transposed,
+    int64_t lda,
+    bool b_transposed,
+    int64_t ldb,
+    int64_t batch_count,
+    CommandEncoder& encoder) {
+  if (M < 2 || M > 8 || batch_count != 1 || a_transposed || !b_transposed ||
+      lda != K || ldb != K || N % 16 != 0 || K % 32 != 0 ||
+      !out.flags().row_contiguous || !mlxcel_gemv::mma_rows_enabled() ||
+      encoder.device().compute_capability_major() < 8) {
+    return false;
+  }
+  if (out.dtype() != bfloat16 && out.dtype() != float16) {
+    return false;
+  }
+  if (a.dtype() != out.dtype() || b.dtype() != out.dtype()) {
+    return false;
+  }
+  bool done = false;
+  dispatch_inexact_types(out.dtype(), "gemv_mma_rows", [&](auto type_tag) {
+    using DataType = cuda_type_t<MLX_GET_TYPE(type_tag)>;
+    if constexpr (
+        std::is_same_v<DataType, __nv_bfloat16> ||
+        std::is_same_v<DataType, __half>) {
+      const DataType* mat = gpu_ptr<DataType>(b);
+      const DataType* vec = gpu_ptr<DataType>(a);
+      if (!is_aligned<16>(mat) || !is_aligned<16>(vec)) {
+        return;
+      }
+      encoder.set_input_array(a);
+      encoder.set_input_array(b);
+      encoder.set_output_array(out);
+      // Eight warps, four chunks in flight per warp: c=8 server step 8.78 ms
+      // against 9.01 (8 warps, 8 chunks), 9.18 (4, 4), 9.20 (16, 2) and
+      // 8.77 (4, 8); 11.2 ms when the next group's loads were issued before
+      // the current group's mmas (Report Step 50).
+      constexpr int W = 8;
+      constexpr int U = 4;
+      encoder.add_kernel_node(
+          mlxcel_gemv::gemv_mma_rows<DataType, W, U>,
+          dim3(N / 16),
+          dim3(W * WARP_SIZE),
+          mat,
+          vec,
+          gpu_ptr<DataType>(out),
+          N,
+          K,
+          M);
+      done = true;
+    }
+  });
+  return done;
 }
 
 template <typename F>

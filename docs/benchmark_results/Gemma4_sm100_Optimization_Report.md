@@ -970,6 +970,31 @@ Negative results. One MLX `scatter` per slab instead of the runs: `serving_compa
 
 The c=8 figure moves by 10% between runs of one build, so this step is judged on the request timeline. Tests: the cache suite (715) passes through the run path; merging blocks whose rows are not contiguous into one run fails `write_prefill_cow_forks_shared_partial_tail_block`, where the copy-on-write fork breaks the row order.
 
+## Step 50: eight-row bf16 projections on the tensor cores
+
+At eight requests the attention projections (bf16 in this checkpoint) were the largest item of the decode step: cuBLAS split-K `nvjet` GEMMs plus `splitKreduce`, about 3.7 ms of a 9.7 ms step, where the same weights take 2.5 ms at one row in `gemv_direct`. Step 43's CUDA-core multi-row GEMV was compute bound (eight FMAs per weight element).
+
+`gemv_mma_rows` (in `gemms/gemv.cu`, taken from `gemm_and_bias` for 2 to 8 rows, bf16 or f16, weight contiguous as [N, K]) puts the rows in the n = 8 columns of an `mma.sync` m16n8k16 and 16 weight rows in its m, so eight rows pad nothing. Each lane reads 16 contiguous bytes of each of its two weight rows and of its activation row per 32-wide k chunk and splits them across two mmas as they are: the fragments' k order is a permutation of memory order shared by both operands, so the dot product is unchanged and neither shared memory nor a repacked weight is needed. A CTA of eight warps owns 16 output columns and splits K across its warps; they add their partial tiles in shared memory. Each warp keeps four chunks (4 KB) in flight.
+
+| Variant (warps per CTA, chunks per warp) | c=8 server step (nsys, greedy, 380 steps) |
+|---|---|
+| cuBLAS (`MLXCEL_GEMV_MMA=0`) | 9.67 ms |
+| 8, 4 (default) | 8.78 ms |
+| 4, 8 | 8.77 ms |
+| 8, 8 | 9.02 ms |
+| 4, 4 | 9.18 ms |
+| 16, 2 | 9.20 ms |
+| 8, 4 with the next group's loads issued before the current group's mmas | 11.21 ms |
+
+The overlapped variant (register double buffering) is slower at every shape tried (11.2 to 12.1 ms); not investigated further. Per-kernel durations in these traces overlap (q, k and v are independent graph nodes and run concurrently), so the step period is the measure.
+
+| `serving_compare` 512x128, model sampler | TPOT c=1 | TTFT c=1 | output tok/s c=8 | TPOT c=8 |
+|---|---|---|---|---|
+| cuBLAS (two runs) | 7.57 ms | 56.6 ms | 566.9, 562.6 | 11.98 ms |
+| `gemv_mma_rows` (three runs) | 7.59, 7.60, 7.59 ms | 58.1, 56.9, 55.2 ms | 583.5, 601.5, 610.7 | 11.25, 11.12, 11.02 ms |
+
+Numerics. Teacher-forced trace of `docs/architecture.md`, 512 positions, every position a batched decode step (`MLXCEL_TRACE_BATCH_ROWS`), against the one-row trace. With the W16 MLP, which isolates the projections: cuBLAS at eight rows disagrees on 7.6% of positions (logit delta on the reference's choice p99 2.75, max 14.6), `gemv_mma_rows` on 5.3% (p99 1.16, max 3.25). With the default W4A4 MLP every arm is noisier, because the FP4 activation quantization amplifies small differences: cuBLAS 29.9%, `gemv_mma_rows` 31.3%, and the two eight-row arms disagree with each other on 26.8%. `skinny_matmul_rows_match_f32_reference` checks 2, 3, 5, 8 and 9 rows at four shapes against an f32 product and checks that a row does not depend on the rest of the batch; with the lane mapping broken (a1 and a2 swapped) it fails (62.25 against 86.90).
+
 ## Build times on this host
 
 The container is limited to 8 cores of a 224-core host (cgroup cpuset). Measured from the cgroup's CPU counter:

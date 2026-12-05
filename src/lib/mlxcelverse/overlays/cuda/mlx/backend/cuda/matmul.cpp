@@ -21,6 +21,23 @@
 #include <cstdlib>
 #include <numeric>
 
+namespace mlx::core::cu {
+// [mlxcel] Defined in gemms/gemv.cu.
+bool mlxcel_gemv_mma_rows(
+    const array& a,
+    const array& b,
+    array& out,
+    int M,
+    int N,
+    int K,
+    bool a_transposed,
+    int64_t lda,
+    bool b_transposed,
+    int64_t ldb,
+    int64_t batch_count,
+    CommandEncoder& encoder);
+} // namespace mlx::core::cu
+
 namespace mlx::core {
 
 namespace {
@@ -127,6 +144,15 @@ void gemm_and_bias(
         a_batch_strides,
         b_batch_strides,
         encoder);
+    return;
+  }
+
+  // [mlxcel] 2 to 8 rows against a contiguous 16-bit weight: the tensor-core
+  // skinny GEMM (gemms/gemv.cu), which streams the weight once.
+  if (!bias && !disable_gemv && alpha == 1.0f &&
+      cu::mlxcel_gemv_mma_rows(
+          a, b, out, M, N, K, a_transposed, lda, b_transposed, ldb,
+          batch_count, encoder)) {
     return;
   }
 

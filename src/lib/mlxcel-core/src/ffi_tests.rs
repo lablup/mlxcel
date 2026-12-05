@@ -5674,6 +5674,58 @@ fn bf16_vector_matmul_matches_f32_reference_across_gemv_layouts() {
     }
 }
 
+/// Two to eight activation rows against a 16-bit weight take the tensor-core
+/// skinny GEMM on CUDA (`gemv_mma_rows`). Its fragments read k in a permuted
+/// order shared by both operands, so a wrong lane mapping shows up as a
+/// product far from the f32 reference. A row's result does not depend on the
+/// other rows in the batch (each is its own mma column), which the last check
+/// compares against eight rows. Nine rows is past the kernel and goes to
+/// cuBLAS, held to the same bound.
+#[test]
+fn skinny_matmul_rows_match_f32_reference() {
+    random_seed(3652);
+    let normal = |shape: &[i32]| unsafe { random_normal(shape, dtype::FLOAT32, std::ptr::null()) };
+    for (k, n, dt) in [
+        (5376, 400, dtype::BFLOAT16),
+        (8192, 256, dtype::BFLOAT16),
+        (16384, 128, dtype::BFLOAT16),
+        (4128, 96, dtype::FLOAT16),
+    ] {
+        let w = astype(&normal(&[n, k]), dt);
+        let x8 = astype(&normal(&[9, k]), dt);
+        let full = matmul(&slice(&x8, &[0, 0], &[8, k]), &transpose(&w));
+        eval(&full);
+        let full = crate::utils::array_to_vec_f32(&astype(&full, dtype::FLOAT32));
+        for m in [2, 3, 5, 8, 9] {
+            let x = contiguous(&slice(&x8, &[0, 0], &[m, k]), false);
+            let out = matmul(&x, &transpose(&w));
+            let reference = matmul(
+                &astype(&x, dtype::FLOAT32),
+                &transpose(&astype(&w, dtype::FLOAT32)),
+            );
+            eval(&out);
+            eval(&reference);
+            let got = crate::utils::array_to_vec_f32(&astype(&out, dtype::FLOAT32));
+            let want = crate::utils::array_to_vec_f32(&reference);
+            assert_eq!(got.len(), (m * n) as usize);
+            let scale = want.iter().fold(0.0f32, |acc, v| acc.max(v.abs()));
+            for (i, (g, r)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (g - r).abs() <= 1.0e-2 * scale,
+                    "K={k} N={n} M={m} element {i}: {g} against reference {r} (max |ref| {scale})"
+                );
+            }
+            if m <= 8 {
+                assert_eq!(
+                    &got[..],
+                    &full[..(m * n) as usize],
+                    "K={k} M={m}: rows depend on the batch"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn nvfp4_vector_and_multi_row_paths_sum_rows_identically() {
     if !backend_runs_native_nvfp4("nvfp4_vector_and_multi_row_paths_sum_rows_identically") {
