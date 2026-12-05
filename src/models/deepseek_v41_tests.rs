@@ -22,6 +22,35 @@ fn detect(config: &str) -> ModelType {
 }
 
 #[test]
+fn flattened_flash_exports_recover_only_missing_yarn_settings() {
+    use serde_json::{Value, json};
+    let config = json!({
+        "model_type": "deepseek_v41", "hidden_size": 5120, "num_hidden_layers": 40,
+        "vision_num_layers": 32, "max_position_embeddings": 1048576,
+        "compress_rope_theta": 160000.0, "quantization": {"bits": 4, "group_size": 64}
+    });
+    let parse = |v| serde_json::from_value::<ModelArgs>(v).unwrap().rope_scaling;
+    let yarn = parse(config.clone()).unwrap();
+    assert_eq!(yarn.scaling_type.as_deref(), Some("yarn"));
+    assert_eq!(yarn.factor, Some(16.0));
+    assert_eq!(yarn.original_max_position_embeddings, Some(65536));
+    assert_eq!((yarn.beta_fast, yarn.beta_slow), (Some(32.0), Some(1.0)));
+    for (key, value) in [
+        ("rope_scaling", Value::Null),
+        ("rope_parameters", json!({"rope_type": "default"})),
+        ("max_position_embeddings", json!(4096)),
+        ("text_config", json!({})),
+    ] {
+        let mut other = config.clone();
+        other[key] = value;
+        assert!(parse(other).is_none(), "{key}");
+    }
+    let mut explicit = config;
+    explicit["rope_scaling"] = json!({"rope_type":"yarn", "factor": 8});
+    assert_eq!(parse(explicit).unwrap().factor, Some(8.0));
+}
+
+#[test]
 fn a_top_level_vlm_config_routes_to_the_vlm() {
     // The VLM checkpoint names the decoder under `text_config` and carries a
     // `vision_config`. With no weight source to contradict it, the config
@@ -318,4 +347,52 @@ fn bounded_prefill_uses_the_same_window_after_each_chunk_boundary() {
             assert!(lanes.iter().all(|&v| (v - expected).abs() < 1e-5));
         }
     }
+}
+
+#[test]
+fn attention_rounds_the_input_of_the_grouped_output_projection() {
+    use super::attention::{SharedState, V41Attention};
+    use mlxcel_core::weights::WeightMap;
+
+    let _guard = crate::models::embedding_test_support::mlx_test_guard();
+    let args = ModelArgs {
+        num_attention_heads: 1,
+        head_dim: 32,
+        qk_rope_head_dim: 2,
+        o_groups: 1,
+        o_lora_rank: 1,
+        compress_ratios: vec![0],
+        kv_source_layer_ids: vec![],
+        index_source_layer_ids: vec![],
+        ..Default::default()
+    };
+    let mut weights = WeightMap::new();
+    let mut put = |key: &str, shape: &[i32], values: &[f32]| {
+        weights.insert(
+            format!("attn.{key}"),
+            mlxcel_core::from_slice_f32(values, shape),
+        );
+    };
+    put("q_a_proj.weight", &[1, 1], &[0.0]);
+    put("q_a_norm.weight", &[1], &[1.0]);
+    put("q_b_proj.weight", &[32, 1], &[0.0; 32]);
+    put("kv_proj.weight", &[32, 1], &[1.0; 32]);
+    put("kv_norm.weight", &[32], &[1.0; 32]);
+    put("sinks", &[1], &[2.0_f32.ln()]);
+    let mut first_lane = [0.0; 32];
+    first_lane[0] = 3.125;
+    put("o_a_proj.weight", &[1, 1, 32], &first_lane);
+    put("o_b_proj.weight", &[1, 1], &[1.0]);
+
+    let attention = V41Attention::from_weights(&weights, &args, "attn", 0).unwrap();
+    let x = mlxcel_core::from_slice_f32(&[1.0], &[1, 1, 1]);
+    let out = attention.forward(
+        &x,
+        0,
+        &mut V41LayerCache::new(8),
+        &mut SharedState::default(),
+    );
+    // The sink leaves 1/3 in each lane. Rounding before wo_a gives
+    // 0.34375 * 3.125, which rounds to 1.125 at wo_b. Skipping it gives 1.0.
+    assert_eq!(mlxcel_core::utils::array_to_vec_f32(&out), [1.125]);
 }

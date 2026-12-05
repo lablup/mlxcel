@@ -185,6 +185,7 @@ impl<'de> Deserialize<'de> for ModelArgs {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut value = serde_json::Value::deserialize(deserializer)?;
         mlxcel_core::rope_parameters::lift_rope_parameters(&mut value);
+        let flattened = value.get("text_config").is_none() && value.get("vision_config").is_none();
         if let serde_json::Value::Object(top) = &mut value {
             if let Some(serde_json::Value::Object(text)) = top.get("text_config").cloned() {
                 let model_type = top.get("model_type").cloned();
@@ -213,7 +214,30 @@ impl<'de> Deserialize<'de> for ModelArgs {
                 }
             }
         }
-        <Self>::deserialize(value.into_deserializer()).map_err(serde::de::Error::custom)
+        // The flattened MLX Flash exports omit the native compressed-layer YaRN
+        // block. Match their explicit geometry before serde fills missing fields.
+        let flash_export = flattened
+            && value["model_type"] == "deepseek_v41"
+            && value["quantization"].is_object()
+            && value["vision_num_layers"] == 32
+            && value["hidden_size"] == 5120
+            && value["num_hidden_layers"] == 40
+            && value["max_position_embeddings"] == 1_048_576
+            && value["compress_rope_theta"].as_f64() == Some(160_000.0)
+            && value.get("rope_parameters").is_none()
+            && value.get("rope_scaling").is_none();
+        let mut args =
+            <Self>::deserialize(value.into_deserializer()).map_err(serde::de::Error::custom)?;
+        if flash_export {
+            args.rope_scaling = Some(RopeScalingV4 {
+                scaling_type: Some("yarn".into()),
+                factor: Some(16.0),
+                original_max_position_embeddings: Some(65_536),
+                beta_fast: Some(32.0),
+                beta_slow: Some(1.0),
+            });
+        }
+        Ok(args)
     }
 }
 
